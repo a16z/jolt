@@ -1,3 +1,5 @@
+use bytemuck::NoUninit;
+
 use super::message::MessageBuffers;
 use super::*;
 
@@ -28,6 +30,137 @@ struct Sparse<V = F, B = [u64; 2], C = u32> {
     inc: DeviceBuffer<V>,
 }
 
+#[derive(Default)]
+struct RetiredPayload {
+    values: Option<DeviceBuffer<F>>,
+    boundaries: Option<DeviceBuffer<[u64; 2]>>,
+    codes: Option<DeviceBuffer<u32>>,
+    ra: Option<DeviceBuffer<F>>,
+    wa: Option<DeviceBuffer<F>>,
+}
+
+impl RetiredPayload {
+    fn from_sparse(state: Sparse) -> Self {
+        let mut spare = Self {
+            values: Some(state.values),
+            boundaries: Some(state.boundaries),
+            ..Self::default()
+        };
+        match state.coeffs {
+            Coefficients::Indexed(codes) => spare.codes = Some(codes),
+            Coefficients::Direct { ra, wa, .. } => {
+                spare.ra = Some(ra);
+                spare.wa = Some(wa);
+            }
+        }
+        // Retain entry planes only. Fresh increment lengths preserve the admitted
+        // transition peak even when entry capacities outlive several halvings.
+        // Old topology, increments and inactive dummy drop here.
+        spare
+    }
+
+    fn trim<T>(buffer: &mut Option<DeviceBuffer<T>>, len: usize) -> Result<(), MetalError> {
+        let bytes = len
+            .checked_mul(size_of::<T>())
+            .ok_or_else(|| invalid("reuse logical size overflow"))?;
+        if buffer.as_ref().is_some_and(|value| {
+            let capacity = value.allocation_bytes();
+            capacity < bytes || bytes == 0
+        }) {
+            *buffer = None;
+        }
+        Ok(())
+    }
+
+    fn planned<T>(buffer: &Option<DeviceBuffer<T>>, len: usize) -> Result<usize, MetalError> {
+        match buffer {
+            Some(buffer) => Ok(buffer.allocation_bytes()),
+            None => len
+                .checked_mul(size_of::<T>())
+                .ok_or_else(|| invalid("reuse logical size overflow")),
+        }
+    }
+
+    fn planned_bytes(&self, entries: usize, inc: usize, direct: bool) -> Result<usize, MetalError> {
+        let mut bytes = 0usize;
+        for plane in [
+            Self::planned(&self.values, entries)?,
+            Self::planned(&self.boundaries, entries)?,
+            inc.checked_mul(size_of::<F>())
+                .ok_or_else(|| invalid("increment output size overflow"))?,
+            Self::planned(&self.codes, if direct { 0 } else { entries })?,
+            Self::planned(&self.ra, if direct { entries } else { 0 })?,
+            Self::planned(&self.wa, if direct { entries } else { 0 })?,
+        ] {
+            bytes = bytes
+                .checked_add(plane)
+                .ok_or_else(|| invalid("reuse capacity overflow"))?;
+        }
+        Ok(bytes)
+    }
+
+    fn prepare(
+        &mut self,
+        entries: usize,
+        inc: usize,
+        direct: bool,
+        input: usize,
+        budget: usize,
+    ) -> Result<(), MetalError> {
+        Self::trim(&mut self.values, entries)?;
+        Self::trim(&mut self.boundaries, entries)?;
+        Self::trim(&mut self.codes, if direct { 0 } else { entries })?;
+        Self::trim(&mut self.ra, if direct { entries } else { 0 })?;
+        Self::trim(&mut self.wa, if direct { entries } else { 0 })?;
+        let available = budget
+            .checked_sub(input)
+            .ok_or_else(|| invalid("resident input exceeds payload budget"))?;
+        if self.planned_bytes(entries, inc, direct)? > available {
+            // Evict before allocating anything missing, never a third payload.
+            *self = Self::default();
+        }
+        if self.planned_bytes(entries, inc, direct)? > available {
+            return Err(invalid("resident outputs exceed admitted payload budget"));
+        }
+        // Retained capacities are exact. Minimum backing for fresh empty planes
+        // and shared inactive dummies remain within the existing scratch allowance.
+        Ok(())
+    }
+
+    fn allocate<T: NoUninit>(
+        gpu: &RegisterGpu,
+        buffer: Option<DeviceBuffer<T>>,
+        len: usize,
+    ) -> Result<DeviceBuffer<MaybeUninit<T>>, MetalError> {
+        match buffer {
+            Some(buffer) => buffer.recycle_uninit(len),
+            None => DeviceBuffer::uninit_private(&gpu.device, len),
+        }
+    }
+}
+
+impl Sparse {
+    fn payload_bytes(&self) -> Result<usize, MetalError> {
+        let mut bytes = self
+            .values
+            .allocation_bytes()
+            .checked_add(self.boundaries.allocation_bytes())
+            .and_then(|bytes| bytes.checked_add(self.inc.allocation_bytes()))
+            .ok_or_else(|| invalid("resident capacity overflow"))?;
+        let coefficient_bytes = match &self.coeffs {
+            Coefficients::Indexed(codes) => codes.allocation_bytes(),
+            Coefficients::Direct { ra, wa, .. } => ra
+                .allocation_bytes()
+                .checked_add(wa.allocation_bytes())
+                .ok_or_else(|| invalid("resident capacity overflow"))?,
+        };
+        bytes = bytes
+            .checked_add(coefficient_bytes)
+            .ok_or_else(|| invalid("resident capacity overflow"))?;
+        Ok(bytes)
+    }
+}
+
 /// Output storage stays uninitialized in the type until its full GPU writer
 /// has completed. Inactive arguments remain ordinary initialized placeholders.
 type PendingSparse = Sparse<MaybeUninit<F>, MaybeUninit<[u64; 2]>, MaybeUninit<u32>>;
@@ -38,22 +171,26 @@ impl PendingSparse {
         topology: Topology,
         inc_len: usize,
         direct: bool,
+        mut spare: RetiredPayload,
+        input_bytes: usize,
+        budget: usize,
     ) -> Result<Self, MetalError> {
         let _span = tracing::info_span!("metal_registers_sparse_allocate").entered();
         if inc_len > topology.rows {
             return Err(invalid("increment output exceeds dispatched topology rows"));
         }
         let entries = topology.entries;
-        let values = DeviceBuffer::uninit_private(&gpu.device, entries)?;
-        let boundaries = DeviceBuffer::uninit_private(&gpu.device, entries)?;
+        spare.prepare(entries, inc_len, direct, input_bytes, budget)?;
+        let values = RetiredPayload::allocate(gpu, spare.values.take(), entries)?;
+        let boundaries = RetiredPayload::allocate(gpu, spare.boundaries.take(), entries)?;
         let coeffs = if direct {
             Coefficients::Direct {
-                ra: DeviceBuffer::uninit_private(&gpu.device, entries)?,
-                wa: DeviceBuffer::uninit_private(&gpu.device, entries)?,
+                ra: RetiredPayload::allocate(gpu, spare.ra.take(), entries)?,
+                wa: RetiredPayload::allocate(gpu, spare.wa.take(), entries)?,
                 unused_codes: DeviceBuffer::zeroed(&gpu.device, 1)?,
             }
         } else {
-            Coefficients::Indexed(DeviceBuffer::uninit_private(&gpu.device, entries)?)
+            Coefficients::Indexed(RetiredPayload::allocate(gpu, spare.codes.take(), entries)?)
         };
         Ok(Self {
             topology,
@@ -132,6 +269,8 @@ pub(super) struct DeviceCycle {
     ra_lut: CoeffLut<F>,
     wa_lut: CoeffLut<F>,
     topology: TopologyQueue,
+    spare: Option<RetiredPayload>,
+    payload_budget: usize,
 }
 
 pub(super) struct BoundCycle {
@@ -144,6 +283,7 @@ impl DeviceCycle {
         gpu: &RegisterGpu,
         seed: SeedTransfer<F, NativeRows>,
         log_t: usize,
+        payload_budget: usize,
     ) -> Result<PreparedDeviceCycle, MetalError> {
         let _span = tracing::info_span!("metal_registers_upload").entered();
         let SeedTransfer {
@@ -170,6 +310,8 @@ impl DeviceCycle {
                 ra_lut,
                 wa_lut,
                 topology,
+                spare: None,
+                payload_budget,
             },
             increments: raw_inc,
         })
@@ -212,6 +354,9 @@ impl DeviceCycle {
                     self.topology.take_next()?,
                     raw_inc.len().div_ceil(4),
                     false,
+                    RetiredPayload::default(),
+                    0,
+                    self.payload_budget,
                 )?;
                 let first = seed
                     .first
@@ -272,11 +417,21 @@ impl DeviceCycle {
                     "indexed"
                 };
                 let _ = span.record("phase", phase);
+                let topology = self.topology.take_next()?;
+                let mut spare = self.spare.take().unwrap_or_default();
+                if direct && (topology.entries <= tail_entries || weights.is_none()) {
+                    // Final private state uses exact fresh sizes so the existing
+                    // bounded readback/CPU reconstruction peak is unchanged.
+                    spare = RetiredPayload::default();
+                }
                 let next = PendingSparse::new(
                     gpu,
-                    self.topology.take_next()?,
+                    topology,
                     old.inc.len().div_ceil(2),
                     direct,
+                    spare,
+                    old.payload_bytes()?,
+                    self.payload_budget,
                 )?;
                 let ra_bits = self.ra_lut.bits();
                 let wa_bits = self.wa_lut.bits();
@@ -375,7 +530,9 @@ impl DeviceCycle {
                 }
                 // SAFETY: the completed sparse bind writes each union cell,
                 // both active coefficient planes and every bound increment.
-                unsafe { next.finish()? }
+                let next = unsafe { next.finish()? };
+                self.spare = Some(RetiredPayload::from_sparse(*old));
+                next
             }
         };
         if !next.direct() && !lut_advanced {
@@ -503,6 +660,8 @@ impl DeviceCycle {
 
     pub(super) fn restore(self, gpu: &RegisterGpu) -> Result<CycleState<F>, MetalError> {
         let _span = tracing::info_span!("metal_registers_restore").entered();
+        // No retired capacity may overlap staging or CPU reconstruction.
+        drop(self.spare);
         let Phase::Sparse(mut state) = self.phase else {
             return Err(invalid("CPU restoration before sparse materialization"));
         };

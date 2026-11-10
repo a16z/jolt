@@ -109,7 +109,8 @@ impl PrepareKernel<F, RegistersReadWriteChecking<F>> for MetalRegistersReadWrite
         let cycles = 1usize << dimensions.log_t();
         let access = witness.random_access();
         let prefix = CollectRegisterEntries::retained_cycles(witness, cycles)?;
-        let peak = NativeRows::peak_bytes(prefix, dimensions.log_t(), self.tail_entries);
+        let plan = NativeRows::memory_plan(prefix, dimensions.log_t(), self.tail_entries);
+        let peak = plan.as_ref().map(|plan| plan.additional_peak);
         let admit = (5..=32).contains(&dimensions.log_t())
             && prefix
                 .checked_mul(3)
@@ -158,7 +159,14 @@ impl PrepareKernel<F, RegistersReadWriteChecking<F>> for MetalRegistersReadWrite
         let state::PreparedDeviceCycle {
             cycle: device,
             increments,
-        } = DeviceCycle::prepare(&self.gpu, seed, dimensions.log_t()).map_err(compute_error)?;
+        } = DeviceCycle::prepare(
+            &self.gpu,
+            seed,
+            dimensions.log_t(),
+            plan.ok_or_else(|| compute_error(invalid("admitted memory plan disappeared")))?
+                .payload_bytes,
+        )
+        .map_err(compute_error)?;
         let increment_bytes = increments
             .lock()
             .map_err(|_| compute_error(invalid("increment source lock poisoned")))?

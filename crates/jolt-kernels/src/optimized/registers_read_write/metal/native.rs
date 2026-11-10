@@ -39,10 +39,19 @@ pub(super) struct NativeRows {
     pub values: DeviceBuffer<NativeRow>,
 }
 
+pub(super) struct MemoryPlan {
+    pub additional_peak: usize,
+    pub payload_bytes: usize,
+}
+
 impl NativeRows {
     /// Additional peak, not a sum of disjoint phases. Exact GPU cell counts
     /// size the actual allocations; this bound permits CPU admission beforehand.
-    pub(super) fn peak_bytes(prefix: usize, log_t: usize, tail_entries: usize) -> Option<usize> {
+    pub(super) fn memory_plan(
+        prefix: usize,
+        log_t: usize,
+        tail_entries: usize,
+    ) -> Option<MemoryPlan> {
         let claims_and_carry = prefix.checked_mul(3 * size_of::<Option<u8>>() + 16)?;
         let mut geometry = 0usize;
         let mut rows = prefix.div_ceil(4);
@@ -90,7 +99,10 @@ impl NativeRows {
         let handoff = entries
             .checked_mul(128usize.checked_add(size_of::<SparseEntry<F, F>>())?)?
             .checked_add(rows.checked_mul(64)?)?;
-        base.checked_add(peak.max(handoff))
+        Some(MemoryPlan {
+            additional_peak: base.checked_add(peak.max(handoff))?,
+            payload_bytes: peak,
+        })
     }
 
     pub(super) fn capture(

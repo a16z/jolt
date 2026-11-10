@@ -1,0 +1,14 @@
+{
+  "status": "Isolated source candidate; no compilation or measurement",
+  "base": "53802547c9f67dea47ae99b50c0f66d2427b5da6 private-only plus Mach clocks, preserved frozen",
+  "scope": "One proof-local retired entry-plane bundle. Same typed roles values, boundaries, indexed codes or direct ra/wa only. No cross-proof state, storage changes, new queues or shader math.",
+  "memory_owner": "NativeRows::memory_plan returns the original additional_peak and its payload-only maximum from the same existing geometry loop. Prepare admission and DeviceCycle consume that one result; no repeated sizing law.",
+  "allocation": "Before allocating missing output planes, trim insufficient/unused role capacities. Compare current actual private allocation bytes plus retained candidate actual bytes and fresh logical output bytes against admitted payload maximum. Evict entire unused candidate if it does not fit, before any fresh allocation. Fresh minimum backing/dummies remain covered by original64MiB allowance.",
+  "retirement": "After successful existing synchronous bind/message completion and typed next publication, drop old topology/increments/dummy; retain at most old entry planes. The consumed previous spare is next output, never a third resident bundle.",
+  "increment_policy": "Keep increment outputs fresh and exact. Allowing an early large increment capacity to persist into the first two direct states can exceed the original peak when both entry planes meet3P; omitting increment reuse preserves existing admission without enlarging it. This bounded choice is explicit, not a claim all payloads reuse.",
+  "bound_proof": "Each entry-plane capacity derives from at most3P cells. The existing width16-to32 direct bound includes2*64*3P entry bytes plus exact shrinking increments. Indexed-to-direct needs at most(36+64)*3P, below that bound. Fresh increment lengths therefore leave sufficient original payload budget; runtime/checked additions still validate actual capacities.",
+  "handoff": "When producing the existing CPU handoff state (direct entry threshold or final cycle), evict spare before allocation and produce exact fresh outputs. Drop retired spare before staging. Thus private-only handoff accounting and reconstruction remain unchanged.",
+  "initialization": "Consuming recycle_uninit preserves same T/access state but marks the entire new logical range pending; existing native/cooperative kernels still write each logical element. Backing suffix is neither read nor copied.",
+  "validation": "Existing independent Registers oracle normal/MTL plus scoped Clippy, root only. No new fixture or test-only math. Peer review pending. Parent measurement and all evidence remain untouched.",
+  "performance": "Unmeasured; may retain capacity and change destruction work. Root decides experiment after private-only evidence. No speedup claim."
+}
