@@ -51,6 +51,10 @@ where
         group_hints.push(&field_inc.hint);
         group_hints.push(&fused_inc.hint);
         let precommitted_hints = group_hints.as_slice();
+        #[cfg(feature = "metal")]
+        let mut request = request;
+        #[cfg(feature = "metal")]
+        request.start_trace_commit();
         let committed = PCS::commit_trace_one_hot(
             request.setup(),
             request.plan().layout_digest(),

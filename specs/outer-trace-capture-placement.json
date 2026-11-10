@@ -1,0 +1,41 @@
+{
+  "status": "Implementation placement specification; source-only, no execution",
+  "base": "d34c8a5012a597c9bbb68ce64d7cf283526a83a1",
+  "worktree": "/Users/jthaler/jolt-metal-outer-trace-capture-20261110.noindex",
+  "evidence": {
+    "source": "outer-early-capture/comparison.json",
+    "stage0_plus_stage1_s": [
+      5.33968,
+      5.30917
+    ],
+    "capture_s": 0.576,
+    "fused_inc_s": [
+      0.58269,
+      1.10846
+    ],
+    "capture_commit_overlap_s": 0,
+    "decision": "Hold original early launch; it contends with FusedInc CPU work."
+  },
+  "placement": {
+    "source_preparation": "Keep InstructionCycleRow::prepare_for_commit at the beginning of SharedInstructionCommit. ReferenceBackend obtains this same Arc for FusedInc; no second extraction.",
+    "notification": "A private optional one-shot notification on WitnessCommitRequest, borrowed for this call only. ReferenceBackend invokes it after commit_fused_inc and precommitted-hint assembly, immediately before PCS::commit_trace_one_hot. The public CommitWitness trait is unchanged.",
+    "launch": "SharedInstructionCommit installs a closure that starts the existing scoped worker only when notified. It keeps commitment/session on the caller and joins after inner commitment returns. Custom commit backends that never notify simply retain sequential stage1 capture.",
+    "limits": "The launch precedes trace commitment, not an asserted GPU-start timestamp. CPU key/source preparation inside PCS may still delay useful GPU work; only a profile can establish overlap. No additional PCS callback or scheduler framework."
+  },
+  "memory": {
+    "unchanged_owner": "Same OuterCaptureJob/OuterSource, source identity, checked CaptureSizing, Weak factory and publication. No layout/source-size/copy or shader changes.",
+    "capture_device_bytes": "138*(p+1); T27 p=134217720 gives18522045498 bytes.",
+    "outer_phase_admission": "Existing202*(p+2)+64MiB advisory peak, then stage1 remaining-peak check excluding retained source. Every actual allocation still checks runtime limits.",
+    "co_live": "Prepared instruction CPU rows5368708800 bytes remain; stage0 device coexistence is C(t)+18522045498 where C(t) includes retained selectors5398068936 bytes, transformed key1GiB and current workspace. Do not count source windows twice.",
+    "fused_inc": "Launch is after bounded FusedInc commitment returns, so it cannot contend with that computation or its stack-owned temporaries. Canonical FusedInc hint/setup storage may remain and is not assumed freed. No new hint retention or lifecycle change.",
+    "capacity_decline": "The same advisory check now sees later commitment state. A pre-fill decline parks nothing; stage1 retries admission without duplicate completed capture. Concurrent allocation remains advisory, not a hard total-process reservation."
+  },
+  "failure": "No notification means no worker. Spawn failure leaves ordinary stage1 fallback. Join occurs even on commitment error; preserve deterministic commitment-error precedence; capture error/panic aborts after join. Only completed exact identity source is parked. No session reference goes to worker.",
+  "files": [
+    "crates/jolt-kernels/src/akita/commitment.rs",
+    "crates/jolt-kernels/src/reference/akita/commitment.rs",
+    "crates/jolt-kernels/src/metal.rs",
+    "specs/outer-trace-capture-placement.json"
+  ],
+  "validation": "Existing Outer/Product/Input oracle and scoped native/composed/integrated Clippy remain owners; no new fixture. Review callback lifetime/default-none behavior and source ordering. Root alone executes; stage0+1 union, FusedInc time, actual commit overlap, join and memory determine outcome."
+}

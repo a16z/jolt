@@ -89,22 +89,32 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> CommitWitness<AkitaField, PCS>
         };
         let parent = tracing::Span::current();
         std::thread::scope(|scope| {
-            let worker = Builder::new()
-                .name("jolt-outer-capture".into())
-                .spawn_scoped(scope, move || parent.in_scope(|| capture.capture()));
-            // Keep the non-Sync commitment implementation and the only mutable
-            // session reference on this thread. Join even when commitment fails.
+            let mut capture = Some(capture);
+            let mut worker = None;
+            let mut start = || {
+                if let Some(capture) = capture.take() {
+                    let parent = parent.clone();
+                    worker = Some(
+                        Builder::new()
+                            .name("jolt-outer-capture".into())
+                            .spawn_scoped(scope, move || parent.in_scope(|| capture.capture())),
+                    );
+                }
+            };
+            // The backend notifies only after FusedInc has finished. Keep its
+            // non-Sync implementation and mutable session here; join on errors too.
+            let request = request.with_trace_commit_start(&mut start)?;
             let committed = self.inner.commit_witness(session, witness, request);
             let captured = {
                 let _span = tracing::info_span!("metal_outer_capture_join").entered();
                 match worker {
-                    Ok(worker) => worker
+                    Some(Ok(worker)) => worker
                         .join()
                         .map_err(|_| KernelError::InvariantViolation {
                             reason: "Outer capture worker panicked",
                         })
                         .and_then(|result| result),
-                    Err(_) => Ok(None),
+                    Some(Err(_)) | None => Ok(None),
                 }
             };
             let committed = committed?;

@@ -28,6 +28,8 @@ pub struct WitnessCommitRequest<'a, PCS: CommitmentScheme> {
     shape: OneHotTraceShape,
     plan: OneHotTraceLayoutPlan,
     precommitted_hints: &'a [&'a PCS::OpeningHint],
+    #[cfg(feature = "metal")]
+    trace_commit_start: Option<&'a mut dyn FnMut()>,
 }
 
 impl<'a, PCS: CommitmentScheme> WitnessCommitRequest<'a, PCS> {
@@ -66,7 +68,40 @@ impl<'a, PCS: CommitmentScheme> WitnessCommitRequest<'a, PCS> {
             shape,
             plan,
             precommitted_hints,
+            #[cfg(feature = "metal")]
+            trace_commit_start: None,
         })
+    }
+
+    /// Schedule proof-local preparation after auxiliary commitments finish.
+    /// A backend that does not notify leaves preparation to its ordinary stage.
+    #[cfg(feature = "metal")]
+    pub(crate) fn with_trace_commit_start<'b>(
+        self,
+        start: &'b mut dyn FnMut(),
+    ) -> Result<WitnessCommitRequest<'b, PCS>, KernelError<PCS::Field>>
+    where
+        'a: 'b,
+    {
+        if self.trace_commit_start.is_some() {
+            return Err(KernelError::InvariantViolation {
+                reason: "trace commitment preparation hook already installed",
+            });
+        }
+        Ok(WitnessCommitRequest {
+            setup: self.setup,
+            shape: self.shape,
+            plan: self.plan,
+            precommitted_hints: self.precommitted_hints,
+            trace_commit_start: Some(start),
+        })
+    }
+
+    #[cfg(feature = "metal")]
+    pub(crate) fn start_trace_commit(&mut self) {
+        if let Some(start) = self.trace_commit_start.take() {
+            start();
+        }
     }
 
     pub fn setup(&self) -> &'a PCS::ProverSetup {
