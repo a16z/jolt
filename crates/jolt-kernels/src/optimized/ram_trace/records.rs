@@ -197,7 +197,7 @@ pub(super) fn collect<F: JoltField>(
                     records.increments.push((cycle as u32, increment));
                 }
             }
-            value_prefix.fetch_max(local_prefix, Ordering::Relaxed);
+            let _ = value_prefix.fetch_max(local_prefix, Ordering::Relaxed);
             Ok(records)
         };
     #[cfg(feature = "parallel")]

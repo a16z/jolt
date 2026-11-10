@@ -117,7 +117,7 @@ impl TopologyQueue {
             };
             let mut bases = Vec::with_capacity(counts.len());
             let mut entries = 0usize;
-            for &count in counts.read()?.iter() {
+            for &count in counts.read()? {
                 if count > 128 * THREADS as u32 {
                     return Err(invalid("topology tile exceeds 128 columns"));
                 }

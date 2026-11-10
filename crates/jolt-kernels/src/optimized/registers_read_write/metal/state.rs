@@ -119,7 +119,7 @@ impl<V, B, C> Sparse<V, B, C> {
 
 enum Phase {
     Native(Native),
-    Sparse(Sparse),
+    Sparse(Box<Sparse>),
 }
 
 pub(super) struct PreparedDeviceCycle {
@@ -386,7 +386,7 @@ impl DeviceCycle {
             self.ra_lut = CoeffLut::new(vec![F::zero()]);
             self.wa_lut = CoeffLut::new(vec![F::zero()]);
         }
-        self.phase = Phase::Sparse(next);
+        self.phase = Phase::Sparse(Box::new(next));
         Ok(BoundCycle {
             cycle: self,
             message,
