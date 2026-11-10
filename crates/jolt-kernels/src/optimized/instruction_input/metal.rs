@@ -293,7 +293,7 @@ unsafe fn sum_partials(partials: DeviceBuffer<MaybeUninit<F>>) -> Result<[F; 3],
     // SAFETY: forwarded full-write contract; completion is checked by runtime.
     let mut partials = unsafe { partials.assume_init()? };
     let mut sum = [F::zero(); 3];
-    for row in partials.read()?.chunks_exact(3) {
+    for row in partials.read()?.as_chunks::<3>().0 {
         for (sum, value) in sum.iter_mut().zip(row) {
             *sum += *value;
         }

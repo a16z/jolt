@@ -108,7 +108,7 @@ fn compact_ra_rounds_match_dense_multilinears_through_handoff() {
                         .map(|pair| {
                             let mut sum = AkitaField::zero();
                             let mut weight = AkitaField::from_u64(1);
-                            for group in dense.chunks_exact(4) {
+                            for group in dense.as_chunks::<4>().0 {
                                 sum += weight
                                     * group
                                         .iter()

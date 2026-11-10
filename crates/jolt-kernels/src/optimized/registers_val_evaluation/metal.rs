@@ -210,7 +210,7 @@ impl MetalValueKernel {
         let pairs = dense.read().map_err(compute_error)?;
         let mut increments = Vec::with_capacity(self.prefix);
         let mut writes = Vec::with_capacity(self.prefix);
-        for pair in pairs.chunks_exact(2) {
+        for pair in pairs.as_chunks::<2>().0 {
             increments.push(pair[0]);
             writes.push(pair[1]);
         }
@@ -341,7 +341,7 @@ impl MetalValueKernel {
         // SAFETY: every dispatched group wrote its three scalar partials.
         let mut partials = unsafe { partials.assume_init() }.map_err(compute_error)?;
         let mut totals = [F::zero(); 3];
-        for values in partials.read().map_err(compute_error)?.chunks_exact(3) {
+        for values in partials.read().map_err(compute_error)?.as_chunks::<3>().0 {
             for (total, value) in totals.iter_mut().zip(values) {
                 *total += *value;
             }

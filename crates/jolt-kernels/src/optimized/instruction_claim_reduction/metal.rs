@@ -172,7 +172,7 @@ impl Combined {
         // SAFETY: successful completion initialized every output and partial.
         let mut partials = unsafe { partials.assume_init() }.map_err(compute_error)?;
         let mut sums = [eq.suffix_weight(pairs) * self.tail; 3];
-        for partial in partials.read().map_err(compute_error)?.chunks_exact(3) {
+        for partial in partials.read().map_err(compute_error)?.as_chunks::<3>().0 {
             for (sum, value) in sums.iter_mut().zip(partial) {
                 *sum += *value;
             }

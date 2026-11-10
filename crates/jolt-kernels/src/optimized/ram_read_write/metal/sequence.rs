@@ -466,7 +466,7 @@ impl Sequence {
         if cycle_to_cpu {
             let mut h = Vec::with_capacity(cycle_rows);
             let mut inc = Vec::with_capacity(cycle_rows);
-            for pair in cycle_roots.read()?.chunks_exact(2) {
+            for pair in cycle_roots.read()?.as_chunks::<2>().0 {
                 h.push(pair[0]);
                 inc.push(pair[1]);
             }

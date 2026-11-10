@@ -252,7 +252,7 @@ impl MetalValueKernel {
         // SAFETY: successful completion wrote every partial, including empty lanes.
         let mut partials = unsafe { partials.assume_init() }.map_err(compute_error)?;
         let mut totals = [F::zero(); 3];
-        for partial in partials.read().map_err(compute_error)?.chunks_exact(3) {
+        for partial in partials.read().map_err(compute_error)?.as_chunks::<3>().0 {
             for (total, value) in totals.iter_mut().zip(partial) {
                 *total += *value;
             }

@@ -316,8 +316,10 @@ impl HistogramGpu {
         let mut output = unsafe { output.assume_init()? };
         let mut masses: Vec<Vec<F>> = output
             .read()?
-            .chunks_exact(RADIX)
-            .map(<[F]>::to_vec)
+            .as_chunks::<RADIX>()
+            .0
+            .iter()
+            .map(|row| row.to_vec())
             .collect();
         add_tail(
             &mut masses,

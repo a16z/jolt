@@ -427,7 +427,7 @@ impl ProductCompute<AkitaField> for ResidentProduct {
         if prefix < 1usize << point.len() {
             let mass = EqPolynomial::suffix_sum(point, prefix);
             let row = rows.row(prefix)?;
-            for (total, weights) in totals.iter_mut().zip(weights.chunks_exact(3)) {
+            for (total, weights) in totals.iter_mut().zip(weights.as_chunks::<3>().0) {
                 let [a, b] = factors(&row, weights);
                 *total += mass * a * b;
             }
@@ -588,7 +588,12 @@ impl PrefixProductDevice<AkitaField> for ResidentPair {
             .entered();
             let values = self.values.read().map_err(compute_error)?;
             let columns = std::array::from_fn(|column| PrefixColumn {
-                values: values.chunks_exact(2).map(|row| row[column]).collect(),
+                values: values
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|row| row[column])
+                    .collect(),
                 tail: [self.tails[column]; 2],
             });
             return Ok(Some(columns));

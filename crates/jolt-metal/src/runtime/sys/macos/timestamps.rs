@@ -115,7 +115,7 @@ impl TimestampSamples {
     #[expect(
         clippy::arithmetic_side_effects,
         clippy::indexing_slicing,
-        reason = "sample bytes are bounded by capacity <= maxBufferLength/8; chunks_exact(16) bounds both 8-byte slices"
+        reason = "sample bytes are bounded by capacity <= maxBufferLength/8; as_chunks::<16>() bounds both 8-byte slices"
     )]
     pub(super) fn resolve(&self) -> Result<Vec<[u64; 2]>, MetalError> {
         if self.used == 0 {
@@ -139,7 +139,7 @@ impl TimestampSamples {
             let mut result = Vec::with_capacity(self.used / 2);
             let mut previous_start = 0;
             let mut previous = 0;
-            for (index, pair) in bytes.chunks_exact(16).enumerate() {
+            for (index, pair) in bytes.as_chunks::<16>().0.iter().enumerate() {
                 let mut start = [0; 8];
                 let mut end = [0; 8];
                 start.copy_from_slice(&pair[..8]);

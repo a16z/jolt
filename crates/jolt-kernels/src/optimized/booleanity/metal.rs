@@ -516,7 +516,7 @@ impl MetalBooleanityKernel {
             }
             let gpu_time = batch.commit_and_wait().map_err(compute_error)?;
             let _ = span.record("gpu_s", gpu_time.as_secs_f64());
-            for partial in partials.read().map_err(compute_error)?.chunks_exact(3) {
+            for partial in partials.read().map_err(compute_error)?.as_chunks::<3>().0 {
                 for (total, value) in totals.iter_mut().zip(partial) {
                     *total += *value;
                 }

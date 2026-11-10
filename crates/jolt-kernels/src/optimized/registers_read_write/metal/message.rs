@@ -57,7 +57,7 @@ impl MessageBuffers {
 
     pub(super) fn totals(&mut self) -> Result<[F; 3], MetalError> {
         let mut sums = [F::zero(); 3];
-        for part in self.partials.read()?.chunks_exact(3) {
+        for part in self.partials.read()?.as_chunks::<3>().0 {
             for (sum, value) in sums.iter_mut().zip(part) {
                 *sum += *value;
             }

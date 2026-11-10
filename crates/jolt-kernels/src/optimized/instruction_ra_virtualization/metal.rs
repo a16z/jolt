@@ -250,7 +250,7 @@ impl MetalInstructionRaKernel {
             }
             let gpu_time = batch.commit_and_wait().map_err(compute_error)?;
             let _ = span.record("gpu_s", gpu_time.as_secs_f64());
-            for partial in partials.read().map_err(compute_error)?.chunks_exact(5) {
+            for partial in partials.read().map_err(compute_error)?.as_chunks::<5>().0 {
                 for (total, value) in totals.iter_mut().zip(partial) {
                     *total += *value;
                 }
@@ -258,7 +258,9 @@ impl MetalInstructionRaKernel {
         }
         let suffix = eq.suffix_weight(pairs)
             * tails
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .take(self.cpu.active_virtuals)
                 .map(|group| group.iter().copied().product::<AkitaField>())
                 .sum::<AkitaField>();
