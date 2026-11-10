@@ -30,10 +30,22 @@ pub(super) struct Sequence {
     gpu: Arc<Gpu>,
     pub(super) address: Arc<Mutex<AddressPlane>>,
     cycle: CycleState,
+    scratch: Option<MessageScratch>,
     pending: Option<F>,
     bound: usize,
     log_t: usize,
     gamma: F,
+}
+
+struct MessageScratch {
+    address: Reduction,
+    hot: Reduction,
+    endpoint: Option<Reduction>,
+    cycle: Option<CycleScratch>,
+}
+struct CycleScratch {
+    message: Reduction,
+    endpoint: Option<Reduction>,
 }
 
 struct Reduction {
@@ -119,6 +131,7 @@ impl Sequence {
                 gpu,
                 address: Arc::new(Mutex::new(address)),
                 cycle,
+                scratch: None,
                 pending: None,
                 bound: 0,
                 log_t,
@@ -146,13 +159,43 @@ impl Sequence {
             .address
             .lock()
             .map_err(|_| invalid("RAM address lock poisoned"))?;
-        let mut a = Reduction::new(&self.gpu, address.segments.len(), 2)?;
-        let mut hot = Reduction::new(&self.gpu, address.chunks.len(), 2)?;
-        let mut endpoint = Reduction::new(
-            &self.gpu,
-            if need_one { address.segments.len() } else { 0 },
-            1,
-        )?;
+        let cycle_rows = match &self.cycle {
+            CycleState::Device(cycle) => cycle.segments.len(),
+            CycleState::Cpu { .. } => 0,
+        };
+        let cycle_to_cpu =
+            matches!(self.cycle, CycleState::Device(_)) && self.bound >= 12.min(self.log_t);
+        let cycle_emit = emit && !cycle_to_cpu;
+        if self.scratch.is_none() {
+            // Allocate after capture temporaries are gone. Hot address slots
+            // start at zero and only hot_prefix writes them, also as zero.
+            self.scratch = Some(MessageScratch {
+                address: Reduction::new(&self.gpu, address.segments.len(), 2)?,
+                hot: Reduction::new(&self.gpu, address.chunks.len(), 2)?,
+                endpoint: None,
+                cycle: match self.cycle {
+                    CycleState::Device(_) => Some(CycleScratch {
+                        message: Reduction::new(&self.gpu, cycle_rows, 2)?,
+                        endpoint: None,
+                    }),
+                    CycleState::Cpu { .. } => None,
+                },
+            });
+        }
+        let scratch = self
+            .scratch
+            .as_mut()
+            .ok_or_else(|| invalid("RAM message scratch absent"))?;
+        if need_one && scratch.endpoint.is_none() {
+            scratch.endpoint = Some(Reduction::new(&self.gpu, address.segments.len(), 1)?);
+        }
+        if need_one && !cycle_to_cpu {
+            if let Some(cycle) = &mut scratch.cycle {
+                if cycle.endpoint.is_none() {
+                    cycle.endpoint = Some(Reduction::new(&self.gpu, cycle_rows, 1)?);
+                }
+            }
+        }
         let address_params = PhaseParams {
             work_items: u32_len(address.segments.len())?,
             output_stride: u32_len(address.segments.len())?,
@@ -187,23 +230,6 @@ impl Sequence {
             hot_threshold: TILE as u32,
             raf: 0,
         };
-        let cycle_rows = match &self.cycle {
-            CycleState::Device(cycle) => cycle.segments.len(),
-            CycleState::Cpu { .. } => 0,
-        };
-        let cycle_to_cpu =
-            matches!(self.cycle, CycleState::Device(_)) && self.bound >= 12.min(self.log_t);
-        let cycle_emit = emit && !cycle_to_cpu;
-        let mut c = Reduction::new(&self.gpu, cycle_rows, 2)?;
-        let mut cycle_endpoint = Reduction::new(
-            &self.gpu,
-            if need_one && !cycle_to_cpu {
-                cycle_rows
-            } else {
-                0
-            },
-            1,
-        )?;
         let cycle_params = PhaseParams {
             work_items: u32_len(cycle_rows)?,
             output_stride: u32_len(cycle_rows)?,
@@ -243,7 +269,7 @@ impl Sequence {
                 Binding::buffer(&a_fields.ra),
                 Binding::buffer(&e_in),
                 Binding::buffer(&e_out),
-                Binding::buffer(&a.partials),
+                Binding::buffer(&scratch.address.partials),
                 Binding::value(&challenge),
                 Binding::value(&address_params),
             ],
@@ -262,7 +288,7 @@ impl Sequence {
                 Binding::buffer(&a_fields.ra),
                 Binding::buffer(&e_in),
                 Binding::buffer(&e_out),
-                Binding::buffer(&a.partials),
+                Binding::buffer(&scratch.address.partials),
                 Binding::value(&challenge),
                 Binding::value(&bounded_params),
             ],
@@ -292,7 +318,7 @@ impl Sequence {
                     Binding::buffer(&address.counts),
                     Binding::buffer(&address.offsets),
                     Binding::buffer(&address.lengths),
-                    Binding::buffer(&a.partials),
+                    Binding::buffer(&scratch.address.partials),
                     Binding::value(&prefix_params),
                 ],
                 address.hot.len() * THREADS,
@@ -342,15 +368,19 @@ impl Sequence {
                     Binding::buffer(&aux.ra),
                     Binding::buffer(&e_in),
                     Binding::buffer(&e_out),
-                    Binding::buffer(&hot.partials),
+                    Binding::buffer(&scratch.hot.partials),
                     Binding::value(&hot_params),
                 ],
                 address.chunks.len() * THREADS,
             )?;
-            a.encode(&self.gpu, &mut batch)?;
-            hot.encode(&self.gpu, &mut batch)?;
+            scratch.address.encode(&self.gpu, &mut batch)?;
+            scratch.hot.encode(&self.gpu, &mut batch)?;
         }
         if need_one {
+            let endpoint = scratch
+                .endpoint
+                .as_ref()
+                .ok_or_else(|| invalid("RAM address endpoint scratch absent"))?;
             address.endpoint(
                 &self.gpu,
                 &mut batch,
@@ -362,6 +392,10 @@ impl Sequence {
             endpoint.encode(&self.gpu, &mut batch)?;
         }
         if let CycleState::Device(cycle) = &self.cycle {
+            let cycle_scratch = scratch
+                .cycle
+                .as_ref()
+                .ok_or_else(|| invalid("RAM cycle scratch absent"))?;
             let f = &cycle.fields;
             self.gpu.encode(
                 &mut batch,
@@ -373,16 +407,20 @@ impl Sequence {
                     Binding::buffer(&f.inc),
                     Binding::buffer(&e_in),
                     Binding::buffer(&e_out),
-                    Binding::buffer(&c.partials),
+                    Binding::buffer(&cycle_scratch.message.partials),
                     Binding::value(&challenge),
                     Binding::value(&cycle_params),
                 ],
                 cycle_rows * THREADS,
             )?;
             if cycle_emit {
-                c.encode(&self.gpu, &mut batch)?;
+                cycle_scratch.message.encode(&self.gpu, &mut batch)?;
             }
             if need_one && !cycle_to_cpu {
+                let cycle_endpoint = cycle_scratch
+                    .endpoint
+                    .as_ref()
+                    .ok_or_else(|| invalid("RAM cycle endpoint scratch absent"))?;
                 self.gpu.encode(
                     &mut batch,
                     "ram_read_write_endpoint",
@@ -442,26 +480,39 @@ impl Sequence {
                     tail: [F::zero(); 2],
                 },
             };
+            drop(scratch.cycle.take());
         } else if let (CycleState::Cpu { h, inc }, Some(challenge)) = (&mut self.cycle, bind) {
             let _ = h.bind(challenge);
             let _ = inc.bind(challenge);
         }
         if let Some(eq) = eq {
-            let address = a.totals()?;
-            let hot = hot.totals()?;
+            let address = scratch.address.totals()?;
+            let hot = scratch.hot.totals()?;
             let one = if need_one {
-                endpoint.totals()?[0]
+                scratch
+                    .endpoint
+                    .as_mut()
+                    .ok_or_else(|| invalid("RAM address endpoint scratch absent"))?
+                    .totals()?[0]
             } else {
                 F::zero()
             };
             let cycle = match &self.cycle {
                 CycleState::Device(_) => {
-                    let c = c.totals()?;
+                    let cycle_scratch = scratch
+                        .cycle
+                        .as_mut()
+                        .ok_or_else(|| invalid("RAM cycle scratch absent"))?;
+                    let c = cycle_scratch.message.totals()?;
                     [
                         c[0],
                         c[1],
                         if need_one {
-                            cycle_endpoint.totals()?[0]
+                            cycle_scratch
+                                .endpoint
+                                .as_mut()
+                                .ok_or_else(|| invalid("RAM cycle endpoint scratch absent"))?
+                                .totals()?[0]
                         } else {
                             F::zero()
                         },
@@ -515,6 +566,8 @@ impl ResidentCycle<F> for Sequence {
             return Err(compute_error(invalid("RAM cycle roots absent")));
         };
         let value = inc.value(0);
+        // Admission takes max(round scratch, final roots), not their sum.
+        drop(self.scratch.take());
         let matrix = self
             .address
             .lock()

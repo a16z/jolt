@@ -1,0 +1,17 @@
+{
+  "purpose": "Reuse fixed RAM RW message reductions within one proof. Preserve all canonical source, shader arithmetic, equality points, progression, RAF and CPU handoff behavior.",
+  "base": "b808bebf7cdbef022e7ecc1adc37888aa1b2eedd",
+  "ownership": "Sequence lazily initializes MessageScratch on its first execute, after capture temporaries have dropped. Address and hot reductions have fixed strides; cycle scratch is dropped immediately after the existing completed CPU cycle handoff. Exceptional endpoint reductions allocate on first need_one and then reuse their fixed extents.",
+  "initialization": [
+    "All buffers retain the existing zeroed DeviceBuffer<F> allocation policy. No uninitialized or private storage is introduced.",
+    "Address capacity classes never change. Cold and bounded writers overwrite both endpoints on every emit, including empty segments. Hot slots in the address partials remain zero: their initial zero values survive the first message, and hot_prefix writes zero on each bind.",
+    "Hot-message and cycle producers overwrite every original chunk/tile slot before any reduction, including chunks made empty by prior binds. emit=false skips reduction and readback. The cycle handoff does not consume cycle message partials.",
+    "Each exceptional endpoint writes every segment result before its reduction. A retained endpoint is ignored when need_one is false. Each reduction completely overwrites its reduced output before totals reads it.",
+    "Every batch still completes synchronously before checked readback or scratch reuse. GPU failures propagate without a CPU retry after state mutation."
+  ],
+  "memory": "Scratch replaces existing per-call owners rather than adding a copy. Existing Layout round_scratch admission covers simultaneous regular and exceptional reductions. Lazy allocation avoids capture overlap. Sequence::finish drops all scratch after the final bind and before address roots, preserving max(round_scratch,final_roots). Equality uploads and one-off cycle roots retain their current policy.",
+  "unchanged_retirement": "The bound12 CycleState::Device replacement and release of its large payload remain at the original statement. Only its small message scratch is additionally released there; no retention or deferral of the large plane.",
+  "evidence": "BTree has K=2097152: address partials plus reduced output allocate67174400 bytes on each of28 calls. Reuse removes27 repeat allocations/zero fills. No time saving is inferred from wall-minus-GPU. The separately observed bound12 handoff gap is not assigned to this change.",
+  "validation": "Reuse captured_ram_sparse_rounds_match_reference_through_handoff normally and with Metal validation. Its existing cold/bounded/hot, exceptional challenge, CPU handoff and coupled RAF/RamVal cases remain the independent oracle. No new fixture or shader variant. Root owns all Cargo/GPU checks.",
+  "performance": "Unmeasured. Charge initial allocation and final destruction within the complete RAM family."
+}
