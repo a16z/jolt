@@ -69,6 +69,8 @@ impl TopologyQueue {
             return Err(invalid("topology encoded twice"));
         };
         for (index, level) in pending.levels.iter().enumerate() {
+            // Geometry scans require all eight SIMD groups, including the
+            // rounded final tile. Shader guards limit stores to logical rows.
             // First mode only reads native rows; the masks argument still needs
             // a full uint4 element. Its own pending output supplies that unused binding.
             let previous = if index == 0 {
@@ -87,7 +89,10 @@ impl TopologyQueue {
                     Binding::buffer(&level.counts),
                     Binding::value(&level.params),
                 ],
-                level.params[1] as usize,
+                (level.params[1] as usize)
+                    .div_ceil(THREADS)
+                    .checked_mul(THREADS)
+                    .ok_or_else(|| invalid("topology grid size overflows"))?,
             )?;
         }
         Ok(())
