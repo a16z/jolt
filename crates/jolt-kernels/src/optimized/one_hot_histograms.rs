@@ -299,6 +299,8 @@ mod pushforward_tests {
     use crate::constant_suffix::ConstantSuffix;
     #[cfg(feature = "akita")]
     use jolt_field::Prime128OffsetA7F7;
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    use jolt_field::Ring;
     use jolt_field::{Accumulator, Fr, JoltField};
     use jolt_poly::EqPolynomial;
     #[cfg(feature = "akita")]

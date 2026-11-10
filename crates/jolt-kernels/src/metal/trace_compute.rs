@@ -619,9 +619,6 @@ impl TraceOneHotComputeKernel for MetalTraceCompute {
             let _ = dispatch.record("algorithm", algorithm);
             let _ = dispatch.record("gpu_s", gpu_time.as_secs_f64());
             let result = result.read().map_err(compute_error)?;
-            if one_hot_k == 256 {
-                let _ = dispatch.record("panel_tasks_per_group", panel_workspace.tasks_per_group());
-            }
             let per_column = blocks * block_coefficients;
             if result.len() != per_column * columns {
                 return Err(compute_error(
@@ -634,6 +631,9 @@ impl TraceOneHotComputeKernel for MetalTraceCompute {
                     .get_mut(offset..offset + per_column)
                     .ok_or_else(|| compute_error("commitment output window exceeds plan"))?;
                 destination.copy_from_slice(coefficients);
+            }
+            if one_hot_k == 256 {
+                let _ = dispatch.record("panel_tasks_per_group", panel_workspace.tasks_per_group());
             }
             if let Some(retained) = &mut retained {
                 retained.windows.push((first_block, sources));
