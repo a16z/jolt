@@ -128,9 +128,19 @@ fn small_ring_catalog_binds_policy_through_grouped_verifier_transport() {
         .one_hot_catalog_for_family(family, profile)
         .unwrap();
     let native = PolynomialGroupLayout::new(35, 20);
-    let _row = catalog
+    let row = catalog
         .resolve_key(&ScheduleLookupKey::single(native))
         .unwrap();
+    let group = &row.profiles().final_group;
+    assert_eq!(
+        (
+            group.inner.matrix.ring_dimension(),
+            group.inner.matrix.output_rank(),
+            group.blocks.positions_per_block,
+            group.blocks.live_blocks
+        ),
+        (128, 4, 262_144, 1024),
+    );
     let bytes = catalog.to_artifact_bytes().unwrap();
     assert!(
         TrustedScheduleCatalog::<JoltOneHotK256>::from_artifact_bytes(
