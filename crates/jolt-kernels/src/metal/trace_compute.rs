@@ -19,6 +19,9 @@ use jolt_akita::{
 use jolt_field::Zero;
 use jolt_metal::runtime::DeviceBuffer;
 
+mod timestamps;
+use timestamps::CommitSampling;
+
 // Target logical window size. Source initialization uses bounded worker scratch.
 const STAGING_BYTES: usize = 1 << 28;
 // At most 1/16 of the device's recommended working set, capped at 8 GiB.
@@ -450,6 +453,7 @@ impl TraceOneHotComputeKernel for MetalTraceCompute {
         {
             return Ok(None);
         }
+        let sampling = CommitSampling::from_env(one_hot_k)?;
         let _span = tracing::info_span!(
             "metal_trace_commitment",
             columns = rows.num_columns(),
@@ -591,12 +595,18 @@ impl TraceOneHotComputeKernel for MetalTraceCompute {
             let _dispatch = dispatch.enter();
             let (result, gpu_time, algorithm) = match (key, &sources) {
                 (PreparedKey::Ntt(key), TraceSources::K16(sources)) => {
-                    if let Some((result, gpu_time)) = shared_workspace
-                        .try_commit(key, sources, shape)
+                    if let Some((result, timings)) = shared_workspace
+                        .try_commit(key, sources, shape, sampling.mode())
                         .map_err(compute_error)?
                     {
-                        (result, gpu_time, "shared_key")
+                        sampling.report(first_block, blocks, &timings)?;
+                        (result, timings.gpu_time, "shared_key")
                     } else {
+                        if sampling.mode().is_some() {
+                            return Err(compute_error(
+                                "requested K16 sampling requires shared-key admission",
+                            ));
+                        }
                         let (result, gpu_time) = workspace
                             .commit(key, sources, shape)
                             .map_err(compute_error)?;
