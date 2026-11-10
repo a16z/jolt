@@ -15,12 +15,15 @@ use crate::reference::instruction_read_raf::InstructionReadRafKernel;
 fn compact_read_raf_matches_reference_through_device_handoff() {
     let gpu = MetalInstructionReadRaf::new().unwrap();
     address::check_suffixes(&gpu.0).unwrap();
+    // Five factors covers virtual32 as branch-local pairs of 16-bit tables.
     // Nine factors covers the cached constant products; seventeen factors
     // reaches width four on a small domain with the production lazy policy.
     // Its aligned prefix puts the constant-suffix weight in a tail-only block.
-    for (log_t, virtuals, prefix, zero_tail) in
-        [(10, 8, 1001, true), (16, 16, 40 * SCAN_BLOCK, false)]
-    {
+    for (log_t, virtuals, prefix, zero_tail) in [
+        (10, 4, 1001, false),
+        (10, 8, 1001, true),
+        (16, 16, 40 * SCAN_BLOCK, false),
+    ] {
         let dimensions = InstructionReadRafDimensions::new(
             log_t,
             2 * RISCV_XLEN,
@@ -96,6 +99,7 @@ fn compact_read_raf_matches_reference_through_device_handoff() {
             let actual = kernel.round_with_cutoff(bind, round, claim, 0).unwrap();
             if round == kernel.cpu.address_bits() {
                 assert!(kernel.device.is_none());
+                assert!(kernel.lazy_geometry().is_some());
                 let cycle = kernel.cpu.cycle.as_ref().unwrap();
                 assert!(matches!(&cycle.ra, LazyFoldedRa::Lazy { width: 1, .. }));
                 assert!(cycle.gruen.current_linear_evals().0.is_zero());
@@ -106,6 +110,9 @@ fn compact_read_raf_matches_reference_through_device_handoff() {
                 expected.coefficients(),
                 "virtuals={virtuals}, round={round}"
             );
+            if let Some(device) = &kernel.device {
+                assert_eq!(device.tails.len(), virtuals + 1);
+            }
             saw_device |= kernel.device.is_some();
             saw_dense_bind |= was_resident;
             if let Some(CycleState {

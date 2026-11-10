@@ -30,6 +30,7 @@ impl MetalInstructionReadRaf {
                 &format!("#define READ_RAF_MAX_SIMDGROUPS {MAX_SIMDGROUPS}"),
             )
             .source("read_raf.metal", include_str!("read_raf.metal"))
+            .instantiate::<AkitaField>("read_raf_round5")
             .instantiate::<AkitaField>("read_raf_round9")
             .instantiate::<AkitaField>("read_raf_round17");
         spec = spec.source(
@@ -173,6 +174,8 @@ enum RoundSource<'a> {
         claims: &'a [AkitaField],
         width: usize,
         bits: usize,
+        // Base tables per virtual RA; only each lead table carries branches.
+        factors: usize,
         bind: Option<AkitaField>,
     },
     Dense {
@@ -199,6 +202,7 @@ impl ReadRafGpu {
     ) -> Result<RoundOutput, SumcheckError<AkitaField>> {
         let n = tails.len();
         let template = match n {
+            5 => "read_raf_round5",
             9 => "read_raf_round9",
             17 => "read_raf_round17",
             _ => return Err(compute_error(invalid("unsupported product factor count"))),
@@ -212,11 +216,12 @@ impl ReadRafGpu {
             )));
         }
         let need_zero = eq.current_linear_evals().0.is_zero() && !eq.current_scalar().is_zero();
-        let (mode, input_prefix, width, bits, bind) = match &source {
+        let (mode, input_prefix, width, bits, factors, bind) = match &source {
             RoundSource::Lazy {
                 rows,
                 width,
                 bits,
+                factors,
                 bind,
                 ..
             } => (
@@ -224,9 +229,10 @@ impl ReadRafGpu {
                 rows.prefix.len(),
                 *width,
                 *bits,
+                *factors,
                 bind.unwrap_or_else(AkitaField::zero),
             ),
-            RoundSource::Dense { prefix, bind, .. } => (2, *prefix, 0, 0, *bind),
+            RoundSource::Dense { prefix, bind, .. } => (2, *prefix, 0, 0, 1, *bind),
         };
         let output_len = if mode == 0 {
             // Metal validates one pointee even when this mode never writes it.
@@ -244,10 +250,12 @@ impl ReadRafGpu {
                 "metal_read_raf_dispatch",
                 mode,
                 width,
+                product_factors = n,
+                base_factors = factors,
                 gpu_s = tracing::field::Empty
             );
             let _span = span.enter();
-            let mut params = [0u32; 9];
+            let mut params = [0u32; 10];
             for (out, value) in params.iter_mut().zip([
                 input_prefix,
                 pairs,
@@ -258,6 +266,7 @@ impl ReadRafGpu {
                 mode,
                 prefix,
                 usize::from(need_zero),
+                factors,
             ]) {
                 *out = u32::try_from(value)
                     .map_err(|_| compute_error(invalid("shape exceeds 32-bit indexing")))?;
@@ -394,7 +403,7 @@ impl MetalReadRafKernel {
             LazyFoldedRa::Lazy {
                 tables: ra,
                 width,
-                factors: 1,
+                factors,
                 prefix_len,
                 source,
                 ..
@@ -410,7 +419,7 @@ impl MetalReadRafKernel {
             return None;
         };
         let columns = ra.len();
-        if !matches!(columns, 8 | 16)
+        if !matches!((columns, *factors), (8 | 16, 1) | (8, 2))
             || !matches!(*width, 1 | 2 | 4)
             || claim_width != width
             || claims.len() != 1
@@ -418,9 +427,14 @@ impl MetalReadRafKernel {
             || !matches!(source.chunk_bits, 8 | 16)
             || source.chunks != columns
             || columns * source.chunk_bits != 128
-            || ra
-                .iter()
-                .any(|table| table.len() != width * (1 << source.chunk_bits))
+            || ra.iter().enumerate().any(|(column, table)| {
+                let branches = if column.is_multiple_of(*factors) {
+                    *width
+                } else {
+                    1
+                };
+                table.len() != branches * (1 << source.chunk_bits)
+            })
         {
             return None;
         }
@@ -456,6 +470,7 @@ impl MetalReadRafKernel {
             LazyFoldedRa::Lazy {
                 tables: ra,
                 width,
+                factors,
                 source,
                 ..
             },
@@ -499,6 +514,7 @@ impl MetalReadRafKernel {
                 claims: &claims[0],
                 width: *width,
                 bits: source.chunk_bits,
+                factors: *factors,
                 bind,
             },
             &gruen,

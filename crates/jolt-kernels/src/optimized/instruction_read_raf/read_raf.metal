@@ -1,5 +1,6 @@
+// columns counts virtual RA polynomials; factors counts base tables per RA.
 struct ReadRafParams {
-    uint prefix, pairs, width, columns, bits, in_len, mode, output_rows, need_zero;
+    uint prefix, pairs, width, columns, bits, in_len, mode, output_rows, need_zero, factors;
 };
 
 template <typename F>
@@ -12,11 +13,23 @@ F read_raf_gather(device const ulong4* rows, device const F* ra, device const F*
         if (factor == 0) {
             value = value + claims[branch * 256u + uint(packed.z >> 56)];
         } else {
-            uint column = factor - 1, shift = (p.columns - 1 - column) * p.bits;
+            // Canonical LazyFoldedRa groups base tables into virtual RAs.
+            // Only the lead table carries branch weights; trailing tables
+            // stay radix-sized. Multiply inside a branch, then sum branches.
+            uint polynomial = factor - 1, column = polynomial * p.factors;
+            uint shift = (p.columns * p.factors - 1 - column) * p.bits;
             ulong limb = shift < 64 ? packed.x : packed.y;
             uint radix = 1u << p.bits;
             uint hot = uint(limb >> (shift & 63)) & (radix - 1);
-            value = value + ra[(column * p.width + branch) * radix + hot];
+            uint offset = polynomial * (p.width + p.factors - 1) * radix;
+            F term = ra[offset + branch * radix + hot];
+            for (uint part = 1; part < p.factors; part++) {
+                shift -= p.bits;
+                limb = shift < 64 ? packed.x : packed.y;
+                hot = uint(limb >> (shift & 63)) & (radix - 1);
+                term = term * ra[offset + (p.width + part - 1) * radix + hot];
+            }
+            value = value + term;
         }
     }
     return value;
@@ -151,6 +164,7 @@ template <typename F> kernel void NAME( \
     read_raf_round_impl<F, N>(rows, ra, claims, previous, next, tails, cached, e_in, e_out, \
         partials, p, tail, challenge, group, local, threads, lane, simdgroup, simdgroups, simdwidth, scratch); \
 }
+READ_RAF_KERNEL(read_raf_round5, 5)
 READ_RAF_KERNEL(read_raf_round9, 9)
 READ_RAF_KERNEL(read_raf_round17, 17)
 #undef READ_RAF_KERNEL
