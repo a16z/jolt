@@ -3,23 +3,22 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use jolt_field::Ring;
 use jolt_poly::EqPolynomial;
 use jolt_utils::unsafe_allocate_zero_vec;
-use jolt_verifier::stages::stage2::ram_read_write_checking::RamReadWriteChecking;
 use jolt_witness::RandomAccessRows;
 
 use super::super::super::ram_trace::RamCycleRecords;
 use super::*;
 
-const CHUNK: usize = 1 << 14;
-const CAPTURE_BYTES: usize = 512 << 20;
+pub(crate) const CHUNK: usize = 1 << 14;
+pub(crate) const CAPTURE_BYTES: usize = 512 << 20;
 
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-struct Chunk {
-    cycles: Vec<u32>,
-    values: Vec<F>,
+pub(crate) struct Chunk {
+    pub(crate) cycles: Vec<u32>,
+    pub(crate) values: Vec<F>,
 }
 
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-pub(super) struct SparseSource {
+pub(crate) struct SparseSource {
     chunks: Vec<Chunk>,
     pub(super) addresses: Arc<RamAddresses>,
     #[cfg_attr(feature = "allocative", allocative(skip))]
@@ -34,56 +33,28 @@ pub(super) struct UploadedIncrements {
     pub(super) values: DeviceBuffer<F>,
 }
 
-/// Installed together with the value consumer; ordinary CPU preparation has no carry.
-pub(crate) struct CaptureRamReadWrite {
-    pub(super) min_prefix: usize,
-}
-impl PrepareKernel<F, RamReadWriteChecking<F>> for CaptureRamReadWrite {
-    fn prepare(
-        &self,
-        session: &mut ProofSession,
-        witness: &dyn JoltWitnessPlane<F>,
-        inputs: ProverInputs<'_, F, RamReadWriteChecking<F>>,
-    ) -> Result<Box<dyn SumcheckKernel<F, Relation = RamReadWriteChecking<F>>>, KernelError<F>>
-    {
-        drop(session.take::<SparseSource>());
-        let log_t = inputs.relation.dimensions().log_t();
-        let Some(source) = witness.random_access() else {
-            return OptimizedBackend.prepare(session, witness, inputs);
-        };
-        if !(6..=31).contains(&log_t) {
-            return OptimizedBackend.prepare(session, witness, inputs);
-        }
-        OptimizedBackend::prepare_ram_with_increments(
-            session,
-            witness,
-            inputs,
-            |session, columns| {
-                if columns.value_prefix_len() < self.min_prefix {
-                    return map_indices(columns.value_prefix_len(), |cycle| {
-                        columns.increment(cycle)
-                    });
-                }
-                let (values, carry) =
-                    SparseSource::capture(columns, source, 1 << log_t, CAPTURE_BYTES);
-                if let Some(carry) = carry {
-                    session.park(carry);
-                }
-                values
-            },
-            |session, records| {
-                if records.value_prefix >= self.min_prefix {
-                    if let Some(carry) = SparseSource::from_records(records, CAPTURE_BYTES) {
-                        session.park(carry);
-                    }
-                }
-            },
-        )
-    }
-}
-
 impl SparseSource {
-    pub(super) fn from_records(source: &RamCycleRecords, cap: usize) -> Option<Self> {
+    pub(crate) fn from_chunks(
+        columns: &RamAccessColumns,
+        source: RandomAccessRows,
+        chunks: Vec<Chunk>,
+    ) -> Self {
+        let records = chunks.iter().map(|chunk| chunk.values.len()).sum();
+        let prefix = chunks
+            .iter()
+            .rev()
+            .find_map(|chunk| chunk.cycles.last())
+            .map_or(0, |row| *row as usize + 1);
+        Self {
+            chunks,
+            addresses: Arc::clone(&columns.addresses),
+            source,
+            cycles: columns.addresses.len(),
+            records,
+            prefix,
+        }
+    }
+    pub(crate) fn from_records(source: &RamCycleRecords, cap: usize) -> Option<Self> {
         let prefix = source
             .increments()
             .last()
@@ -122,7 +93,7 @@ impl SparseSource {
         })
     }
     #[tracing::instrument(name = "metal_ram_val_capture", skip_all, fields(records = tracing::field::Empty, admitted = tracing::field::Empty))]
-    pub(super) fn capture(
+    pub(crate) fn capture(
         columns: &RamAccessColumns,
         source: RandomAccessRows,
         cycles: usize,

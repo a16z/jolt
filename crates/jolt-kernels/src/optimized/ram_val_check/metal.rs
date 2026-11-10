@@ -14,8 +14,7 @@ use jolt_metal::MetalError;
 use rayon::prelude::*;
 
 use super::*;
-mod source;
-pub(crate) use source::CaptureRamReadWrite;
+pub(crate) mod source;
 use source::{branch_weights, SparseSource};
 
 const KERNEL: &str = "ram_val_sparse_round";
@@ -53,11 +52,6 @@ impl MetalRamVal {
             gpu: Arc::new(Gpu { device, library }),
             min_prefix: MIN_PREFIX,
         })
-    }
-    pub(crate) fn preparation(&self) -> CaptureRamReadWrite {
-        CaptureRamReadWrite {
-            min_prefix: self.min_prefix,
-        }
     }
 }
 impl PrepareKernel<F, RamValCheck<F>> for MetalRamVal {

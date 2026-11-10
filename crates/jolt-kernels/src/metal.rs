@@ -8,6 +8,7 @@ use crate::optimized::bytecode_read_raf::metal::MetalBytecodeReadRafAddress;
 use crate::optimized::instruction_ra_virtualization::metal::MetalInstructionRa;
 use crate::optimized::instruction_read_raf::metal::MetalInstructionReadRaf;
 use crate::optimized::metal_histograms::MetalHistogramAddress;
+use crate::optimized::ram_read_write::metal::MetalRamReadWrite;
 use crate::optimized::ram_val_check::metal::MetalRamVal;
 use crate::optimized::registers_read_write::metal::MetalRegistersReadWrite;
 use crate::optimized::spartan_product::metal::MetalProductUniskip;
@@ -34,7 +35,8 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> JoltBackend<AkitaField, PCS> {
         self.registers_val_evaluation = Box::new(registers.value_evaluation()?);
         self.registers_read_write = Box::new(registers);
         let ram = MetalRamVal::new()?;
-        self.ram_read_write = Box::new(ram.preparation());
+        let ram_rw = MetalRamReadWrite::new()?;
+        self.ram_read_write = Box::new(ram_rw);
         self.ram_val_check = Box::new(ram);
         let operands = MetalProductUniskip::new()?;
         self.spartan_outer_uniskip = Box::new(operands.outer()?);

@@ -90,6 +90,11 @@ pub(crate) struct RamAddresses {
 }
 
 impl RamAddresses {
+    #[cfg(feature = "metal")]
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.values.capacity() * size_of::<u32>()
+    }
+
     fn new(mut values: Vec<u32>, cycles: usize) -> Self {
         assert!(values.len() <= cycles);
         let prefix = values

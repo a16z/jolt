@@ -30,6 +30,8 @@
 //! Mixed cycle/address schedules are explicitly unsupported.
 
 mod increments;
+#[cfg(feature = "metal")]
+pub(crate) mod metal;
 use increments::Increments;
 
 use jolt_claims::protocols::jolt::geometry::ram::ram_inc;
@@ -64,8 +66,23 @@ use crate::{
     KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
 };
 
+/// Device arithmetic stops at the canonical cycle/address boundary. The CPU
+/// retains equality progression, address scheduling, and final claim ownership.
+#[cfg(feature = "metal")]
+trait ResidentCycle<F: JoltField>: Send {
+    fn bind(&mut self, challenge: F) -> Result<(), SumcheckError<F>>;
+    fn message(&mut self, eq: &GruenSplitEqPolynomial<F>) -> Result<[F; 3], SumcheckError<F>>;
+    fn finish(self: Box<Self>) -> Result<(AddressMajorMatrix<F>, F), SumcheckError<F>>;
+}
+
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 enum Phase<F: JoltField> {
+    #[cfg(feature = "metal")]
+    Resident {
+        #[cfg_attr(feature = "allocative", allocative(skip))]
+        cycle: Box<dyn ResidentCycle<F>>,
+        gruen: GruenSplitEqPolynomial<F>,
+    },
     AddressFirst {
         matrix: AddressMajorMatrix<F>,
         eq: Vec<F>,
@@ -121,6 +138,29 @@ const LATE_PURGE_CYCLE_ROUNDS: usize = 6;
 impl<F: JoltField> RamReadWriteKernel<F> {
     fn ingest(&mut self, r: F, round: usize) -> Result<(), SumcheckError<F>> {
         self.phase = Some(match self.phase.take().ok_or_else(Phase::error)? {
+            #[cfg(feature = "metal")]
+            Phase::Resident {
+                mut cycle,
+                mut gruen,
+            } => {
+                cycle.bind(r)?;
+                gruen.bind(r);
+                if round + 1 == self.log_t {
+                    let (matrix, increment) = cycle.finish()?;
+                    self.inc = Increments::Dense(PrefixColumn {
+                        values: vec![increment],
+                        tail: [F::zero(); 2],
+                    });
+                    let merged_eq = vec![gruen.current_scalar()];
+                    if self.log_k == 0 {
+                        self.finish_address(matrix, merged_eq)
+                    } else {
+                        Phase::Address { matrix, merged_eq }
+                    }
+                } else {
+                    Phase::Resident { cycle, gruen }
+                }
+            }
             Phase::Round0 { columns, gruen } => {
                 let matrix = round0_bind(&columns, r);
                 crate::mem::drop_in_background_thread(columns);
@@ -220,6 +260,8 @@ impl<F: JoltField> RamReadWriteKernel<F> {
         round: usize,
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+        let inc = &self.inc;
+        let gamma = self.gamma;
         let (gruen, [q_0, q_infty]) = match &self.phase {
             Some(Phase::Round0 { columns, gruen }) => {
                 let e_in = gruen.e_in_current();
@@ -261,10 +303,10 @@ impl<F: JoltField> RamReadWriteKernel<F> {
                         };
                         let ra = pair(ra);
                         let val = pair(val);
-                        let inc_0 = self.inc.value(2 * row);
-                        let inc = [inc_0, self.inc.value(2 * row + 1) - inc_0];
+                        let inc_0 = inc.value(2 * row);
+                        let inc = [inc_0, inc.value(2 * row + 1) - inc_0];
                         for i in 0..2 {
-                            acc[i] += e_in * ra[i] * val_slope_term(val[i], inc[i], self.gamma);
+                            acc[i] += e_in * ra[i] * val_slope_term(val[i], inc[i], gamma);
                         }
                     },
                     |_x_out, e_out, acc| acc.map(|value| e_out * value),
@@ -326,7 +368,14 @@ impl<F: JoltField> ProveRounds<F> for RamReadWriteKernel<F> {
         if let Some(challenge) = bind {
             self.ingest(challenge, round - 1)?;
         }
+        #[cfg(feature = "metal")]
+        if let Some(Phase::Resident { cycle, gruen }) = &mut self.phase {
+            let [q0, q_inf, q1] = cycle.message(gruen)?;
+            return gruen.checked_cubic(q0, q_inf, previous_claim, round, || q1);
+        }
         match &self.phase {
+            #[cfg(feature = "metal")]
+            Some(Phase::Resident { .. }) => unreachable!("resident message handled above"),
             Some(Phase::Round0 { .. } | Phase::Cycle { .. } | Phase::DenseCycle { .. }) => {
                 self.cycle_round_message(round, previous_claim)
             }
