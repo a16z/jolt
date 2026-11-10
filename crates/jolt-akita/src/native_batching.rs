@@ -165,7 +165,7 @@ fn validate_trace_batch_statement(
     }
     validate_grouped_claim("main-trace", main)?;
     if main.commitment.backend_flavor != AkitaBackendFlavor::OneHot
-        || main.commitment.one_hot_k != setup.one_hot_k
+        || main.commitment.one_hot_k != setup.one_hot_k()
         || main.commitment.poly_count != setup.max_num_polys_per_commitment_group
     {
         return Err(invalid_batch(
@@ -173,7 +173,7 @@ fn validate_trace_batch_statement(
         ));
     }
     let supported_grouped_config =
-        setup.one_hot_k == AKITA_ONE_HOT_K256 || setup.one_hot_k == AKITA_ONE_HOT_K16;
+        setup.one_hot_k() == AKITA_ONE_HOT_K256 || setup.one_hot_k() == AKITA_ONE_HOT_K16;
     if !supported_grouped_config
         || main.commitment.num_vars != setup.max_num_vars
         || main.commitment.layout_digest != setup.default_layout_digest
@@ -717,7 +717,7 @@ impl BatchOpeningScheme for AkitaNativeBatching {
             statement,
             setup.max_num_vars,
             setup.max_num_polys_per_commitment_group,
-            setup.one_hot_k,
+            setup.one_hot_k(),
         )?;
         let backend_point = reverse_point(point);
         // Deserializes the proof-controlled backend commitment only after its
