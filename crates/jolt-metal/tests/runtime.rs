@@ -20,6 +20,7 @@ mod gpu {
 
     use jolt_metal::runtime::{
         host_name, Batch, Binding, DeviceBuffer, Grid, LibrarySpec, Pipeline, ShaderLibrary,
+        TimestampSampling,
     };
     use jolt_metal::CapacityLimit;
 
@@ -89,7 +90,10 @@ mod gpu {
         let out = DeviceBuffer::<std::mem::MaybeUninit<u64>>::uninit(&device, LEN).unwrap();
         let mut out32 = DeviceBuffer::<u32>::zeroed(&device, LEN).unwrap();
 
-        let mut batch = Batch::new(&device).unwrap();
+        let timestamped =
+            Batch::with_timestamps(&device, 2, TimestampSampling::EncoderBoundary).unwrap();
+        let supported = timestamped.is_some();
+        let mut batch = timestamped.unwrap_or_else(|| Batch::new(&device).unwrap());
         let bindings = [
             Binding::buffer(&a_dev),
             Binding::buffer(&b_dev),
@@ -114,7 +118,17 @@ mod gpu {
             )
         }
         .unwrap();
-        let _ = batch.commit_and_wait().unwrap();
+        let timings = batch.commit_and_wait_profiled().unwrap();
+        assert_eq!(timings.dispatch_timestamps.is_some(), supported);
+        if let Some(samples) = timings.dispatch_timestamps {
+            assert_eq!(samples.len(), 2);
+            assert_eq!(&*samples[0].pipeline, pipeline64.name());
+            assert_eq!(&*samples[1].pipeline, pipeline32.name());
+            assert!(samples[0].start <= samples[0].end);
+            assert_ne!(samples[0].end, u64::MAX);
+            assert_ne!(samples[1].end, u64::MAX);
+            assert!(samples[1].start < samples[1].end);
+        }
         // SAFETY: vec_add completed and wrote every logical u64 output once.
         let mut out = unsafe { out.assume_init() }.unwrap();
 
@@ -169,6 +183,53 @@ mod gpu {
             Duration::ZERO < gpu_time && gpu_time <= wall_time,
             "gpu {gpu_time:?}, wall {wall_time:?}"
         );
+
+        const DISPATCHES: usize = 264;
+        // Reuse three scratch buffers across dependent four-stage waves.
+        // SOURCE(w+1) must wait for DOT(w) to finish reading source scratch,
+        // but has no data dependency on INVERSE(w) or COMBINE(w). These 66
+        // four-stage waves permit independent work across encoders.
+        let inverse = DeviceBuffer::<u32>::zeroed(&device, LEN).unwrap();
+        let mut accumulated = DeviceBuffer::<u32>::zeroed(&device, LEN).unwrap();
+        let Some(mut batch) =
+            Batch::with_timestamps(&device, DISPATCHES, TimestampSampling::EncoderBoundary)
+                .unwrap()
+        else {
+            return;
+        };
+        for _ in 0..DISPATCHES / 4 {
+            // SOURCE = 2*a, DOT = 3*a, INVERSE = 4*a, COMBINE += INVERSE.
+            // Dispatch indices modulo four identify these stages in errors.
+            for (left, right, output) in [
+                (&a_dev, &a_dev, &sum),
+                (&sum, &a_dev, &triple),
+                (&triple, &a_dev, &inverse),
+                (&inverse, &accumulated, &accumulated),
+            ] {
+                let bindings = [
+                    Binding::buffer(left),
+                    Binding::buffer(right),
+                    Binding::buffer(output),
+                ];
+                // SAFETY: all accesses use their same in-bounds lane. The
+                // final stage reads/writes its own accumulated lane, with no
+                // cross-lane aliasing. Tracked buffers enforce DAG edges.
+                unsafe { batch.dispatch_unchecked(pipeline, &bindings, grid) }.unwrap();
+            }
+        }
+        let timings = batch.commit_and_wait_profiled();
+        let expected: Vec<u32> = a
+            .iter()
+            .map(|x| x.wrapping_mul(u32::try_from(DISPATCHES).unwrap()))
+            .collect();
+        assert_eq!(accumulated.read().unwrap(), expected);
+        let samples = timings.unwrap().dispatch_timestamps.unwrap();
+        assert_eq!(samples.len(), DISPATCHES);
+        for sample in &samples {
+            assert_eq!(&*sample.pipeline, pipeline.name());
+            assert!(sample.start <= sample.end);
+            assert_ne!(sample.end, u64::MAX);
+        }
     }
 
     #[test]

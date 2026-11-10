@@ -44,6 +44,8 @@ objc2 = { workspace = true, features = ["std", "exception"] }
 objc2-foundation = { workspace = true, features = [
   "std",
   "NSArray",
+  "NSData",
+  "NSRange",
   "NSError",
   "NSString",
 ] }
@@ -56,7 +58,9 @@ objc2-metal = { workspace = true, features = [
   "MTLCommandEncoder",
   "MTLCommandQueue",
   "MTLComputeCommandEncoder",
+  "MTLComputePass",
   "MTLComputePipeline",
+  "MTLCounters",
   "MTLDevice",
   "MTLLibrary",
   "MTLResource",

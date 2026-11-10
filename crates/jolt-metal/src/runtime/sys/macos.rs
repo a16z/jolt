@@ -20,16 +20,19 @@ use objc2_foundation::{NSError, NSString};
 use objc2_metal::{
     MTLBinding, MTLBindingType, MTLBuffer, MTLBufferBinding, MTLCommandBuffer,
     MTLCommandBufferErrorDomain, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
-    MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePipelineState,
+    MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePassDescriptor, MTLComputePipelineState,
     MTLCreateSystemDefaultDevice, MTLDevice, MTLDispatchType, MTLGPUFamily, MTLLanguageVersion,
     MTLLibrary, MTLPipelineOption, MTLResourceOptions, MTLSize,
 };
 
 use crate::error::{CommandBufferError, MetalError};
-use crate::runtime::batch::{Binding, BindingKind};
+use crate::runtime::batch::{Binding, BindingKind, TimestampSampling};
 use crate::runtime::device::{DeviceInfo, DeviceLimits};
 use crate::runtime::library::{ArgumentSlot, PipelineInfo};
-use crate::runtime::sys::RawBatchOutcome;
+use crate::runtime::sys::{RawBatchOutcome, RawBatchTimings};
+
+mod timestamps;
+use timestamps::TimestampSamples;
 
 // `MTLCreateSystemDefaultDevice` returns nil unless CoreGraphics is linked
 // (see the `objc2-metal` crate docs). Headless command-line processes do not
@@ -161,20 +164,50 @@ impl RawDevice {
         })?
     }
 
+    pub(crate) fn timestamped_command_batch(
+        &self,
+        max_dispatches: usize,
+        mode: TimestampSampling,
+    ) -> Result<Option<RawCommandBatch>, MetalError> {
+        let Some(counters) = TimestampSamples::new(&self.raw, max_dispatches, mode)? else {
+            return Ok(None);
+        };
+        self.command_batch_with_counters(Some(counters)).map(Some)
+    }
+
     pub(crate) fn command_batch(&self) -> Result<RawCommandBatch, MetalError> {
+        self.command_batch_with_counters(None)
+    }
+
+    fn command_batch_with_counters(
+        &self,
+        timestamps: Option<TimestampSamples>,
+    ) -> Result<RawCommandBatch, MetalError> {
         objc("command batch creation", || {
             let buffer = self.queue.commandBuffer().ok_or(MetalError::NilObject {
                 object: "command buffer",
             })?;
-            let encoder = buffer
-                .computeCommandEncoderWithDispatchType(MTLDispatchType::Serial)
-                .ok_or(MetalError::NilObject {
-                    object: "compute command encoder",
-                })?;
+            // Stage diagnostics create the encoder alongside each dispatch's
+            // attachment indices. Counter-free and dispatch-boundary batches
+            // retain their original single serial encoder.
+            let encoder = if timestamps
+                .as_ref()
+                .is_some_and(|samples| samples.mode == TimestampSampling::EncoderBoundary)
+            {
+                None
+            } else {
+                Some(
+                    buffer
+                        .computeCommandEncoderWithDispatchType(MTLDispatchType::Serial)
+                        .ok_or(MetalError::NilObject {
+                            object: "compute command encoder",
+                        })?,
+                )
+            };
             Ok(RawCommandBatch {
                 buffer,
                 encoder,
-                encoding: true,
+                timestamps,
             })
         })?
     }
@@ -313,10 +346,11 @@ impl RawBuffer {
 
 pub(crate) struct RawCommandBatch {
     buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
-    encoder: Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
-    /// Whether `endEncoding` is still owed. Metal raises if an encoder is
-    /// released while encoding, so [`Drop`] ends it for uncommitted batches.
-    encoding: bool,
+    /// An active encoder, if any. Stage diagnostics close it after every
+    /// dispatch; ordinary batches keep it through submission. Drop ends an
+    /// active encoder if encoding failed or the batch was never submitted.
+    encoder: Option<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>>,
+    timestamps: Option<TimestampSamples>,
 }
 
 impl RawCommandBatch {
@@ -329,21 +363,64 @@ impl RawCommandBatch {
         threads: usize,
         threads_per_threadgroup: usize,
     ) -> Result<(), MetalError> {
+        let indices = self
+            .timestamps
+            .as_mut()
+            .map(TimestampSamples::reserve_pair)
+            .transpose()?;
+        let stage = self
+            .timestamps
+            .as_ref()
+            .is_some_and(|samples| samples.mode == TimestampSampling::EncoderBoundary);
+        if stage {
+            let samples = self.timestamps.as_ref().ok_or(MetalError::InvalidBatch {
+                reason: "missing stage timestamp buffer",
+            })?;
+            let [start, end] = indices.ok_or(MetalError::InvalidBatch {
+                reason: "missing stage timestamp indices",
+            })?;
+            let encoder = objc("sampled compute encoder creation", || {
+                let descriptor = MTLComputePassDescriptor::new();
+                descriptor.setDispatchType(MTLDispatchType::Serial);
+                // SAFETY: Metal compute passes have attachment slot zero. The
+                // reserved start/end indices fit the retained sample buffer,
+                // and AtStageBoundary support was checked at batch creation.
+                let attachment = unsafe {
+                    descriptor
+                        .sampleBufferAttachments()
+                        .objectAtIndexedSubscript(0)
+                };
+                attachment.setSampleBuffer(Some(&samples.buffer));
+                // SAFETY: reserve_pair bounded both indices by sample capacity.
+                unsafe {
+                    attachment.setStartOfEncoderSampleIndex(start);
+                    attachment.setEndOfEncoderSampleIndex(end);
+                }
+                self.buffer
+                    .computeCommandEncoderWithDescriptor(&descriptor)
+                    .ok_or(MetalError::NilObject {
+                        object: "sampled compute command encoder",
+                    })
+            })??;
+            self.encoder = Some(encoder);
+        }
+        let encoder = self.encoder.as_ref().ok_or(MetalError::InvalidBatch {
+            reason: "missing compute encoder",
+        })?;
         objc("dispatch encoding", || {
-            self.encoder.setComputePipelineState(&pipeline.0);
+            encoder.setComputePipelineState(&pipeline.0);
             for (index, binding) in bindings.iter().enumerate() {
                 match binding.kind {
                     // SAFETY: the buffer outlives the batch (borrowed for its
                     // lifetime) and offset 0 is in bounds of every buffer.
                     BindingKind::Buffer { buffer, .. } => unsafe {
-                        self.encoder
-                            .setBuffer_offset_atIndex(Some(&buffer.raw), 0, index);
+                        encoder.setBuffer_offset_atIndex(Some(&buffer.raw), 0, index);
                     },
                     // SAFETY: `bytes` is a live slice of `bytes.len()`
                     // initialized bytes (at most 4 KiB, checked by the
                     // caller); Metal copies them during this call.
                     BindingKind::Bytes(bytes) => unsafe {
-                        self.encoder.setBytes_length_atIndex(
+                        encoder.setBytes_length_atIndex(
                             NonNull::from(bytes).cast(),
                             bytes.len(),
                             index,
@@ -351,7 +428,23 @@ impl RawCommandBatch {
                     },
                 }
             }
-            self.encoder.dispatchThreads_threadsPerThreadgroup(
+            if let (Some(samples), Some([start, _])) = (
+                self.timestamps
+                    .as_ref()
+                    .filter(|samples| samples.mode == TimestampSampling::DispatchBoundary),
+                indices,
+            ) {
+                // SAFETY: the capacity check reserves both sample indices;
+                // the batch retains the sample buffer through completion.
+                unsafe {
+                    encoder.sampleCountersInBuffer_atSampleIndex_withBarrier(
+                        &samples.buffer,
+                        start,
+                        true,
+                    );
+                }
+            }
+            encoder.dispatchThreads_threadsPerThreadgroup(
                 MTLSize {
                     width: threads,
                     height: 1,
@@ -363,23 +456,51 @@ impl RawCommandBatch {
                     depth: 1,
                 },
             );
-        })
+            if let (Some(samples), Some([_, end])) = (
+                self.timestamps
+                    .as_ref()
+                    .filter(|samples| samples.mode == TimestampSampling::DispatchBoundary),
+                indices,
+            ) {
+                // SAFETY: same checked reservation as the start sample.
+                unsafe {
+                    encoder.sampleCountersInBuffer_atSampleIndex_withBarrier(
+                        &samples.buffer,
+                        end,
+                        true,
+                    );
+                }
+            }
+        })?;
+        if stage {
+            self.end_encoder()?;
+        }
+        Ok(())
+    }
+
+    fn end_encoder(&mut self) -> Result<(), MetalError> {
+        if let Some(encoder) = &self.encoder {
+            objc("end compute encoder", || encoder.endEncoding())?;
+            self.encoder = None;
+        }
+        Ok(())
     }
 
     /// Submits the batch and blocks until the GPU finishes it.
     ///
     pub(crate) fn commit_and_wait(mut self) -> RawBatchOutcome {
-        self.encoding = false;
+        if let Err(error) = self.end_encoder() {
+            return RawBatchOutcome::CompletionUncertain(error);
+        }
         match objc("command buffer submission", || {
-            self.encoder.endEncoding();
             self.buffer.commit();
             self.buffer.waitUntilCompleted();
             let status = self.buffer.status();
             if status == MTLCommandBufferStatus::Completed {
-                return RawBatchOutcome::CompletionConfirmed(Ok(gpu_time(
-                    self.buffer.GPUStartTime(),
-                    self.buffer.GPUEndTime(),
-                )));
+                return RawBatchOutcome::CompletionConfirmed(Ok(RawBatchTimings {
+                    gpu_time: gpu_time(self.buffer.GPUStartTime(), self.buffer.GPUEndTime()),
+                    dispatch_timestamps: None,
+                }));
             }
             let (code, description) = match self.buffer.error() {
                 Some(error) => {
@@ -409,6 +530,17 @@ impl RawCommandBatch {
                 RawBatchOutcome::CompletionUncertain(error)
             }
         }) {
+            Ok(RawBatchOutcome::CompletionConfirmed(Ok(mut timings))) => {
+                // Resolve separately: a counter error or Objective-C exception
+                // here cannot revoke the already-confirmed GPU completion.
+                if let Some(samples) = &self.timestamps {
+                    match samples.resolve() {
+                        Ok(samples) => timings.dispatch_timestamps = Some(samples),
+                        Err(error) => return RawBatchOutcome::CompletionConfirmed(Err(error)),
+                    }
+                }
+                RawBatchOutcome::CompletionConfirmed(Ok(timings))
+            }
             Ok(outcome) => outcome,
             Err(error) => RawBatchOutcome::CompletionUncertain(error),
         }
@@ -426,10 +558,8 @@ fn gpu_time(start: f64, end: f64) -> Duration {
 
 impl Drop for RawCommandBatch {
     fn drop(&mut self) {
-        if self.encoding {
-            // Nothing to report from a destructor: a failure here means the
-            // batch was never submitted, which is what dropping it asks for.
-            let _ = objc("endEncoding on drop", || self.encoder.endEncoding());
-        }
+        // Nothing to report from a destructor: an unsubmitted batch simply
+        // releases its encoders and command buffer without executing them.
+        let _ = self.end_encoder();
     }
 }

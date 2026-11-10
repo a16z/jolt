@@ -8,7 +8,7 @@ mod device;
 mod library;
 mod sys;
 
-pub use batch::{Batch, Binding, Grid};
+pub use batch::{Batch, BatchTimings, Binding, DispatchTimestamps, Grid, TimestampSampling};
 pub use buffer::DeviceBuffer;
 pub use device::{Device, DeviceLimits};
 pub use library::{host_name, LibrarySpec, MslType, Pipeline, ShaderLibrary};

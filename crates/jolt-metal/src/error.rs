@@ -165,6 +165,9 @@ pub enum MetalError {
     #[error("device buffer failed read-back validation: {reason}")]
     InvalidReadback { reason: String },
 
+    #[error("GPU timestamp sampling failed: {reason}")]
+    TimestampSampling { reason: String },
+
     #[error("device buffers require non-zero-sized element types")]
     ZeroSizedElement,
 }
@@ -185,6 +188,7 @@ impl MetalError {
             | Self::NilObject { .. }
             | Self::ObjcException { .. }
             | Self::InvalidReadback { .. }
+            | Self::TimestampSampling { .. }
             | Self::ZeroSizedElement => ErrorClass::Fault,
         }
     }

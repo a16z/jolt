@@ -6,8 +6,13 @@ use std::time::Duration;
 
 use crate::error::MetalError;
 
+pub(crate) struct RawBatchTimings {
+    pub gpu_time: Duration,
+    pub dispatch_timestamps: Option<Vec<[u64; 2]>>,
+}
+
 pub(crate) enum RawBatchOutcome {
-    CompletionConfirmed(Result<Duration, MetalError>),
+    CompletionConfirmed(Result<RawBatchTimings, MetalError>),
     CompletionUncertain(MetalError),
 }
 

@@ -9,6 +9,7 @@ use crate::runtime::batch::Binding;
 use crate::runtime::device::DeviceInfo;
 use crate::runtime::library::PipelineInfo;
 use crate::runtime::sys::RawBatchOutcome;
+use crate::runtime::TimestampSampling;
 
 pub(crate) enum RawDevice {}
 
@@ -35,6 +36,14 @@ impl RawDevice {
     }
 
     pub(crate) fn compile(&self, _source: &str) -> Result<RawLibrary, MetalError> {
+        match *self {}
+    }
+
+    pub(crate) fn timestamped_command_batch(
+        &self,
+        _max_dispatches: usize,
+        _mode: TimestampSampling,
+    ) -> Result<Option<RawCommandBatch>, MetalError> {
         match *self {}
     }
 

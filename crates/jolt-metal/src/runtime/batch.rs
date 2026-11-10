@@ -72,9 +72,40 @@ impl Grid {
     }
 }
 
+/// Explicit sampling structure for a diagnostic batch. Neither mode adds
+/// command buffers or host waits; both can perturb execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimestampSampling {
+    /// Sample immediately around dispatches in one serial compute encoder.
+    DispatchBoundary,
+    /// Put each dispatch in its own serial compute encoder and sample the
+    /// encoder boundaries. The command buffer is still submitted only once.
+    /// Independent encoders may overlap; their sampled intervals need not be
+    /// disjoint or appear in chronological order.
+    EncoderBoundary,
+}
+
+/// Raw GPU timestamps around one dispatch or its diagnostic encoder. The clock
+/// unit is device-specific. Encoder intervals may overlap: summed durations do
+/// not measure occupied GPU time or partition the command-buffer duration.
+#[derive(Clone, Debug)]
+pub struct DispatchTimestamps {
+    pub pipeline: Arc<str>,
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Command-buffer duration and optional diagnostic samples around each dispatch.
+#[derive(Debug)]
+pub struct BatchTimings {
+    pub gpu_time: Duration,
+    pub dispatch_timestamps: Option<Vec<DispatchTimestamps>>,
+}
+
 /// A sequence of dispatches submitted as one command buffer.
 ///
-/// Dispatches run in order, and each sees the writes of the ones before it.
+/// Dispatches observe prior writes to tracked resources. Diagnostic encoder
+/// sampling may allow independent work in different encoders to overlap.
 /// Nothing runs until [`Batch::commit_and_wait`]. Dropping a batch discards
 /// it without running anything.
 pub struct Batch<'a> {
@@ -101,6 +132,29 @@ impl<'a> Batch<'a> {
             encoding_failed: false,
             _bindings: PhantomData,
         })
+    }
+
+    /// Requests the exact diagnostic structure, returning `None` if that
+    /// sampling point or the timestamp counter set is unsupported. Encoder
+    /// sampling creates one serial encoder per dispatch in one command buffer.
+    /// Use counter-free runs for performance comparisons; raw intervals include
+    /// sampling and encoder-boundary effects and are not production fractions.
+    pub fn with_timestamps(
+        device: &Device,
+        max_dispatches: usize,
+        mode: TimestampSampling,
+    ) -> Result<Option<Self>, MetalError> {
+        let Some(sys) = device.sys.timestamped_command_batch(max_dispatches, mode)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            sys,
+            device_id: device.registry_id,
+            dispatched: Vec::new(),
+            bound_buffers: Vec::new(),
+            encoding_failed: false,
+            _bindings: PhantomData,
+        }))
     }
 
     /// Encodes `pipeline` over `grid` with `bindings`.
@@ -233,6 +287,14 @@ impl<'a> Batch<'a> {
     /// On a GPU failure the error names every pipeline in the batch; split
     /// the batch to attribute a fault to a single dispatch.
     pub fn commit_and_wait(self) -> Result<Duration, MetalError> {
+        self.commit_and_wait_profiled()
+            .map(|timings| timings.gpu_time)
+    }
+
+    /// Completes the same ordered batch and returns any requested timestamps.
+    /// All buffer borrows are released once completion is confirmed, including
+    /// when subsequent counter resolution reports an error.
+    pub fn commit_and_wait_profiled(self) -> Result<BatchTimings, MetalError> {
         if self.encoding_failed {
             return Err(MetalError::InvalidBatch {
                 reason: "a dispatch failed while it was being encoded",
@@ -252,16 +314,32 @@ impl<'a> Batch<'a> {
             }
             RawBatchOutcome::CompletionUncertain(error) => Err(error),
         };
-        result.map_err(|mut error| {
-            if let MetalError::CommandBuffer { pipelines, .. } = &mut error {
-                for name in &dispatched {
-                    if !pipelines.iter().any(|seen| **seen == **name) {
-                        pipelines.push(name.to_string());
+        result
+            .map(|timings| BatchTimings {
+                gpu_time: timings.gpu_time,
+                dispatch_timestamps: timings.dispatch_timestamps.map(|samples| {
+                    dispatched
+                        .iter()
+                        .cloned()
+                        .zip(samples)
+                        .map(|(pipeline, [start, end])| DispatchTimestamps {
+                            pipeline,
+                            start,
+                            end,
+                        })
+                        .collect()
+                }),
+            })
+            .map_err(|mut error| {
+                if let MetalError::CommandBuffer { pipelines, .. } = &mut error {
+                    for name in &dispatched {
+                        if !pipelines.iter().any(|seen| **seen == **name) {
+                            pipelines.push(name.to_string());
+                        }
                     }
                 }
-            }
-            error
-        })
+                error
+            })
     }
 }
 
