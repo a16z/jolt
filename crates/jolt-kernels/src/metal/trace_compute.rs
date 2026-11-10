@@ -160,8 +160,7 @@ impl MetalTraceCompute {
         k == self.shared.family.k()
             && matches!(
                 (self.shared.family, degree),
-                (AkitaOneHotFamily::K16, 512)
-                    | (AkitaOneHotFamily::K256, 512)
+                (AkitaOneHotFamily::K16 | AkitaOneHotFamily::K256, 512)
                     | (AkitaOneHotFamily::K256SmallRing, 128)
             )
     }
