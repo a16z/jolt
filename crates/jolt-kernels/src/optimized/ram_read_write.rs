@@ -411,6 +411,56 @@ impl<F: JoltField> PrepareKernel<F, RamReadWriteChecking<F>> for OptimizedBacken
     }
 }
 
+/// Fully validated native columns, consumed by either the CPU or Metal cycle owner.
+pub(super) struct RamReadWriteSeed<F: JoltField> {
+    pub(super) columns: RamAccessColumns,
+    pub(super) val_init: Polynomial<F>,
+    pub(super) gruen: GruenSplitEqPolynomial<F>,
+    point: Vec<F>,
+    pub(super) gamma: F,
+    pub(super) log_t: usize,
+    pub(super) log_k: usize,
+    pub(super) order: ReadWriteOrder,
+}
+pub(super) enum RamReadWritePreparation<F: JoltField> {
+    Ready(Box<dyn SumcheckKernel<F, Relation = RamReadWriteChecking<F>>>),
+    Native(RamReadWriteSeed<F>),
+}
+impl<F: JoltField> RamReadWriteSeed<F> {
+    pub(super) fn into_cpu(self, increments: Vec<F>) -> RamReadWriteKernel<F> {
+        let Self {
+            columns,
+            val_init,
+            gruen,
+            point,
+            gamma,
+            log_t,
+            log_k,
+            order,
+        } = self;
+        let inc = Increments::Dense(PrefixColumn {
+            values: increments,
+            tail: [F::zero(); 2],
+        });
+        let phase = match order {
+            ReadWriteOrder::CycleFirst => Phase::Round0 { columns, gruen },
+            ReadWriteOrder::AddressFirst => {
+                let matrix = AddressMajorMatrix::from_columns(&columns);
+                let eq = TensorEqTable::new(&point);
+                let eq = map_indices(columns.addresses.prefix_len(), |row| eq.evaluate_index(row));
+                Phase::AddressFirst { matrix, eq, gruen }
+            }
+        };
+        RamReadWriteKernel {
+            phase: Some(phase),
+            inc,
+            val_init,
+            gamma,
+            log_t,
+            log_k,
+        }
+    }
+}
 impl OptimizedBackend {
     pub(super) fn prepare_ram_with_increments<F: JoltField>(
         session: &mut ProofSession,
@@ -420,6 +470,21 @@ impl OptimizedBackend {
         retain_sparse: impl FnOnce(&mut ProofSession, &RamCycleRecords),
     ) -> Result<Box<dyn SumcheckKernel<F, Relation = RamReadWriteChecking<F>>>, KernelError<F>>
     {
+        match Self::prepare_ram_source(session, witness, inputs, retain_sparse)? {
+            RamReadWritePreparation::Ready(kernel) => Ok(kernel),
+            RamReadWritePreparation::Native(seed) => {
+                let increments = produce(session, &seed.columns);
+                Ok(Box::new(seed.into_cpu(increments)))
+            }
+        }
+    }
+
+    pub(super) fn prepare_ram_source<F: JoltField>(
+        session: &mut ProofSession,
+        witness: &dyn JoltWitnessPlane<F>,
+        inputs: ProverInputs<'_, F, RamReadWriteChecking<F>>,
+        retain_sparse: impl FnOnce(&mut ProofSession, &RamCycleRecords),
+    ) -> Result<RamReadWritePreparation<F>, KernelError<F>> {
         let relation = inputs.relation;
         let dimensions = relation.dimensions();
         let log_t = dimensions.log_t();
@@ -521,27 +586,25 @@ impl OptimizedBackend {
                 let inc = Increments::Sparse(increment_values);
                 retain_sparse(session, &records);
                 RamCycleRecords::consumed(session, true);
-                return Ok(Box::new(RamReadWriteKernel {
-                    phase: Some(Phase::Cycle {
-                        matrix: CycleMajorMatrix { entries },
-                        gruen: GruenSplitEqPolynomial::new(tau_low, BindingOrder::LowToHigh),
-                    }),
-                    inc,
-                    val_init: Polynomial::new(val_init),
-                    gamma: inputs.challenges.gamma,
-                    log_t,
-                    log_k,
-                }));
+                return Ok(RamReadWritePreparation::Ready(Box::new(
+                    RamReadWriteKernel {
+                        phase: Some(Phase::Cycle {
+                            matrix: CycleMajorMatrix { entries },
+                            gruen: GruenSplitEqPolynomial::new(tau_low, BindingOrder::LowToHigh),
+                        }),
+                        inc,
+                        val_init: Polynomial::new(val_init),
+                        gamma: inputs.challenges.gamma,
+                        log_t,
+                        log_k,
+                    },
+                )));
             }
         }
         let columns = RamAccessColumns::collect_full(session, witness, log_t)?;
         super::ram_trace::validate_addresses(&columns.addresses, 1usize << log_k)?;
 
         let inc_rows = witness.shape(ram_inc().polynomial_id())?.rows();
-        let inc = Increments::Dense(PrefixColumn {
-            values: produce(session, &columns),
-            tail: [F::zero(); 2],
-        });
         let val_final = witness.oracle_table(JoltPolynomialId::Virtual(
             JoltVirtualPolynomial::RamValFinal,
         ))?;
@@ -553,28 +616,16 @@ impl OptimizedBackend {
         let val_init = Polynomial::new(columns.reconstruct_val_init(val_final));
 
         let gruen = GruenSplitEqPolynomial::new(tau_low, BindingOrder::LowToHigh);
-        let phase = match order {
-            ReadWriteOrder::CycleFirst => Phase::Round0 { columns, gruen },
-            ReadWriteOrder::AddressFirst => {
-                let matrix = AddressMajorMatrix::from_columns(&columns);
-                Phase::AddressFirst {
-                    matrix,
-                    eq: {
-                        let eq = TensorEqTable::new(tau_low);
-                        map_indices(columns.addresses.prefix_len(), |row| eq.evaluate_index(row))
-                    },
-                    gruen,
-                }
-            }
-        };
         RamCycleRecords::consumed(session, true);
-        Ok(Box::new(RamReadWriteKernel {
-            phase: Some(phase),
-            inc,
+        Ok(RamReadWritePreparation::Native(RamReadWriteSeed {
+            columns,
             val_init,
+            gruen,
+            point: tau_low.to_vec(),
             gamma: inputs.challenges.gamma,
             log_t,
             log_k,
+            order,
         }))
     }
 }
