@@ -111,6 +111,16 @@ impl ResidentInstructionRows {
         session.park(NextMetalRows(self));
     }
 
+    /// Borrow an already completed upload without recollecting an expired CPU source.
+    pub(crate) fn resident_only(&self) -> Result<MutexGuard<'_, Option<UploadedRows>>, MetalError> {
+        self.uploaded
+            .lock()
+            .map_err(|_| MetalError::InvalidDispatch {
+                pipeline: "compact RA rows".into(),
+                reason: "row cache lock poisoned".into(),
+            })
+    }
+
     pub(crate) fn resident(
         &self,
         device: &Device,

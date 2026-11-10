@@ -31,7 +31,9 @@ use jolt_verifier::stages::relations::{
 use jolt_verifier::stages::stage7::hamming_weight_claim_reduction::HammingWeightClaimReduction;
 use jolt_witness::JoltWitnessPlane;
 
-use super::one_hot_histograms::{pushforward_access, pushforwards, FamilySelectors, HistogramRow};
+use super::one_hot_histograms::{
+    pushforward_access, pushforwards, FamilySelectors, HistogramInput, HistogramRow,
+};
 use super::support::{
     bind_all, eq_table, gamma_powers, pair, par_sum_pair_groups, round_poly_from_skipped_evals,
     BundleAccess, RoundProgress,
@@ -55,6 +57,22 @@ impl<F: JoltField> PrepareKernel<F, HammingWeightClaimReduction<F>>
         inputs: ProverInputs<'_, F, HammingWeightClaimReduction<F>>,
     ) -> Result<Box<dyn SumcheckKernel<F, Relation = HammingWeightClaimReduction<F>>>, KernelError<F>>
     {
+        Self::prepare_with_histogram(session, witness, inputs, |_, _, _| Ok(None))
+    }
+}
+
+impl OptimizedHammingWeightClaimReduction {
+    pub(super) fn prepare_with_histogram<F: JoltField>(
+        session: &mut ProofSession,
+        witness: &dyn JoltWitnessPlane<F>,
+        inputs: ProverInputs<'_, F, HammingWeightClaimReduction<F>>,
+        histogram: impl FnOnce(
+            &mut ProofSession,
+            &dyn JoltWitnessPlane<F>,
+            &HistogramInput<'_, F>,
+        ) -> Result<Option<Vec<Vec<F>>>, KernelError<F>>,
+    ) -> Result<Box<dyn SumcheckKernel<F, Relation = HammingWeightClaimReduction<F>>>, KernelError<F>>
+    {
         let relation = inputs.relation;
         let dimensions = relation.dimensions();
         let layout = dimensions.layout;
@@ -75,24 +93,37 @@ impl<F: JoltField> PrepareKernel<F, HammingWeightClaimReduction<F>>
             (layout.instruction(), layout.bytecode(), layout.ram()),
             dimensions.log_k_chunk,
         )?;
-        let cached = InstructionCycleRow::cached(session, witness, cycles);
-        let direct = witness
-            .random_access()
-            .filter(|access| cycles <= access.cycles() && cached.is_none());
-        let g_evals = if let Some(view) = direct {
-            let access = BundleAccess::<HistogramRow>::View(&view);
-            let prefix = access.constant_suffix_start(cycles)?.min(cycles - 1);
-            pushforward_access(
-                |index| access.row(index),
-                prefix,
-                r_cycle,
-                &selectors,
-                k_chunk,
-                cfg!(feature = "akita"),
-            )?
-        } else {
-            let rows = InstructionCycleRow::shared(session, witness, cycles)?;
-            pushforwards(&rows, r_cycle, &selectors, k_chunk, cfg!(feature = "akita"))?
+        let g_evals = match histogram(
+            session,
+            witness,
+            &HistogramInput {
+                selectors: &selectors,
+                point: r_cycle,
+                radix: k_chunk,
+            },
+        )? {
+            Some(tables) => tables,
+            None => {
+                let cached = InstructionCycleRow::cached(session, witness, cycles);
+                let direct = witness
+                    .random_access()
+                    .filter(|access| cycles <= access.cycles() && cached.is_none());
+                if let Some(view) = direct {
+                    let access = BundleAccess::<HistogramRow>::View(&view);
+                    let prefix = access.constant_suffix_start(cycles)?.min(cycles - 1);
+                    pushforward_access(
+                        |index| access.row(index),
+                        prefix,
+                        r_cycle,
+                        &selectors,
+                        k_chunk,
+                        cfg!(feature = "akita"),
+                    )?
+                } else {
+                    let rows = InstructionCycleRow::shared(session, witness, cycles)?;
+                    pushforwards(&rows, r_cycle, &selectors, k_chunk, cfg!(feature = "akita"))?
+                }
+            }
         };
         let g_tables = g_evals.into_iter().map(Polynomial::new).collect();
 

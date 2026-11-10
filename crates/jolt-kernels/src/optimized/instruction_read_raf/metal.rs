@@ -40,6 +40,10 @@ impl MetalInstructionReadRaf {
                 address::JOB_LANES
             ),
         );
+        spec = spec.source(
+            "one_hot_atomic.metal",
+            include_str!("../one_hot_atomic.metal"),
+        );
         spec = spec.source("address.metal", include_str!("metal/address.metal"));
         for name in address::KERNELS {
             spec = spec.instantiate::<AkitaField>(name);

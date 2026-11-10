@@ -7,6 +7,7 @@ use crate::optimized::booleanity::metal::MetalBooleanity;
 use crate::optimized::bytecode_read_raf::metal::MetalBytecodeReadRafAddress;
 use crate::optimized::instruction_ra_virtualization::metal::MetalInstructionRa;
 use crate::optimized::instruction_read_raf::metal::MetalInstructionReadRaf;
+use crate::optimized::metal_histograms::MetalHistogramAddress;
 use crate::optimized::ram_val_check::metal::MetalRamVal;
 use crate::optimized::registers_read_write::metal::MetalRegistersReadWrite;
 use crate::optimized::spartan_product::metal::MetalProductUniskip;
@@ -42,6 +43,9 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> JoltBackend<AkitaField, PCS> {
         self.instruction_read_raf = Box::new(MetalInstructionReadRaf::new()?);
         self.instruction_ra_virtualization = Box::new(MetalInstructionRa::new()?);
         self.booleanity_cycle = Box::new(MetalBooleanity::new()?);
+        let histograms = MetalHistogramAddress::new()?;
+        self.hamming_weight_claim_reduction = Box::new(histograms.hamming());
+        self.booleanity_address = Box::new(histograms);
         let bytecode = MetalBytecodeReadRafAddress::new()?;
         self.bytecode_read_raf_cycle = Box::new(bytecode.cycle());
         self.bytecode_read_raf_address = Box::new(bytecode);

@@ -68,6 +68,8 @@ mod lazy_ra;
 #[cfg(feature = "metal")]
 mod metal_rows;
 mod one_hot_histograms;
+#[cfg(feature = "metal")]
+pub(crate) mod metal_histograms;
 #[cfg(not(feature = "akita"))]
 pub mod opening;
 pub mod precommitted_reduction;

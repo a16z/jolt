@@ -28,6 +28,10 @@ impl MetalBooleanity {
         }
         let spec = spec
             .source(
+                "one_hot_selectors.metal",
+                include_str!("../one_hot_selectors.metal"),
+            )
+            .source(
                 "lazy_booleanity.metal",
                 include_str!("lazy_booleanity.metal"),
             )
@@ -552,20 +556,7 @@ impl MetalBooleanityKernel {
         source
             .selectors
             .iter()
-            .map(|selector| {
-                let (word, shift) = match selector {
-                    ColumnSelector::Instruction(selector) => {
-                        let shift = selector.shift();
-                        if shift >= 128 {
-                            return None;
-                        }
-                        (u32::from(shift >= 64), shift % 64)
-                    }
-                    ColumnSelector::Bytecode(selector) => (2, selector.shift()),
-                    ColumnSelector::Ram(selector) => (3, selector.shift()),
-                };
-                (shift + source.chunk_bits <= 64).then_some([word, shift as u32])
-            })
+            .map(|selector| selector.metal(source.chunk_bits))
             .collect()
     }
 

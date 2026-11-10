@@ -60,7 +60,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use jolt_claims::protocols::jolt::geometry::booleanity::BooleanityDimensions;
-use jolt_claims::protocols::jolt::geometry::ra::{JoltRaPolynomial, JoltRaPolynomialLayout};
+use jolt_claims::protocols::jolt::geometry::ra::JoltRaPolynomial;
+#[cfg(test)]
+use jolt_claims::protocols::jolt::geometry::ra::JoltRaPolynomialLayout;
 use jolt_claims::protocols::jolt::JoltRelationId;
 use jolt_claims::protocols::jolt::{BooleanityPublic, JoltDerivedId, JoltOpeningId};
 use jolt_claims::OutputClaims;
@@ -79,7 +81,9 @@ use jolt_witness::witnesses::RaChunkSelector;
 use jolt_witness::JoltWitnessPlane;
 
 use super::lazy_ra::{ChunkIndexSource, LazyFoldedRa};
-use super::one_hot_histograms::{pushforwards, FamilySelectors};
+#[cfg(test)]
+use super::one_hot_histograms::pushforwards;
+use super::one_hot_histograms::{ColumnSelector, FamilySelectors, HistogramInput};
 use super::support::{gamma_powers, pin_derived_term_if_derived, GruenRoundMessage, RoundProgress};
 use crate::constant_suffix::ConstantSuffix;
 use crate::instruction_rows::InstructionCycleRow;
@@ -87,31 +91,6 @@ use crate::reference::views::eq_table;
 use crate::{
     KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
 };
-
-/// One checked polynomial's chunk selector over the packed per-cycle rows
-/// (canonical layout order: instruction, bytecode, ram).
-enum ColumnSelector {
-    Instruction(RaChunkSelector),
-    Bytecode(RaChunkSelector),
-    Ram(RaChunkSelector),
-}
-
-impl ColumnSelector {
-    /// The selected row at `row`; `None` is a cold cycle. Mirrors the
-    /// trace oracle's grid materializers (`materialize_one_hot`), so
-    /// gathered indices and the reference tier's dense grids describe the
-    /// same one-hot polynomials.
-    #[inline]
-    fn index(&self, row: &InstructionCycleRow) -> Option<usize> {
-        match self {
-            Self::Instruction(selector) => Some(selector.chunk_u128(row.lookup_index())),
-            Self::Bytecode(selector) => Some(selector.chunk_usize(row.bytecode_pc())),
-            Self::Ram(selector) => row
-                .remapped_ram_address()
-                .map(|address| selector.chunk_usize(address as usize)),
-        }
-    }
-}
 
 struct BooleanityColumns {
     openings: Vec<JoltOpeningId>,
@@ -166,6 +145,7 @@ impl BooleanityColumns {
 /// Canonical-layout masses `G_i[k] = Σ_{j : hot_i(j) = k} eq(point, j)`.
 /// Instruction and bytecode digit-zero masses follow from total weight one;
 /// RAM may be cold, so every RAM bucket is accumulated directly.
+#[cfg(test)]
 fn cycle_pushforward<F: JoltField>(
     rows: &ConstantSuffix<InstructionCycleRow>,
     layout: JoltRaPolynomialLayout,
@@ -177,10 +157,14 @@ fn cycle_pushforward<F: JoltField>(
         k_chunk.trailing_zeros() as usize,
     )?;
     let mut masses = pushforwards(rows, point, &families, k_chunk, true)?;
-    for mass in &mut masses[..layout.instruction() + layout.bytecode()] {
+    recover_zero_masses(&mut masses, layout.instruction() + layout.bytecode());
+    Ok(masses)
+}
+
+fn recover_zero_masses<F: JoltField>(masses: &mut [Vec<F>], total: usize) {
+    for mass in &mut masses[..total] {
         mass[0] = F::one() - mass[1..].iter().copied().sum::<F>();
     }
-    Ok(masses)
 }
 
 pub struct OptimizedBooleanityAddress;
@@ -191,6 +175,22 @@ impl<F: JoltField> PrepareKernel<F, BooleanityAddressPhase<F>> for OptimizedBool
         session: &mut ProofSession,
         witness: &dyn JoltWitnessPlane<F>,
         inputs: ProverInputs<'_, F, BooleanityAddressPhase<F>>,
+    ) -> Result<Box<dyn SumcheckKernel<F, Relation = BooleanityAddressPhase<F>>>, KernelError<F>>
+    {
+        Self::prepare_with_histogram(session, witness, inputs, |_, _, _| Ok(None))
+    }
+}
+
+impl OptimizedBooleanityAddress {
+    pub(super) fn prepare_with_histogram<F: JoltField>(
+        session: &mut ProofSession,
+        witness: &dyn JoltWitnessPlane<F>,
+        inputs: ProverInputs<'_, F, BooleanityAddressPhase<F>>,
+        histogram: impl FnOnce(
+            &mut ProofSession,
+            &dyn JoltWitnessPlane<F>,
+            &HistogramInput<'_, F>,
+        ) -> Result<Option<Vec<Vec<F>>>, KernelError<F>>,
     ) -> Result<Box<dyn SumcheckKernel<F, Relation = BooleanityAddressPhase<F>>>, KernelError<F>>
     {
         let relation = inputs.relation;
@@ -214,12 +214,35 @@ impl<F: JoltField> PrepareKernel<F, BooleanityAddressPhase<F>> for OptimizedBool
             witness,
             1usize << dimensions.log_t,
         )?;
-        let masses = cycle_pushforward(
-            &rows,
-            dimensions.layout,
-            1usize << dimensions.log_k_chunk,
-            &reference_cycle,
+        let families = FamilySelectors::new::<F>(
+            (
+                dimensions.layout.instruction(),
+                dimensions.layout.bytecode(),
+                dimensions.layout.ram(),
+            ),
+            dimensions.log_k_chunk,
         )?;
+        let mut masses = match histogram(
+            session,
+            witness,
+            &HistogramInput {
+                selectors: &families,
+                point: &reference_cycle,
+                radix: 1 << dimensions.log_k_chunk,
+            },
+        )? {
+            Some(masses) => masses,
+            None => HistogramInput {
+                selectors: &families,
+                point: &reference_cycle,
+                radix: 1 << dimensions.log_k_chunk,
+            }
+            .cpu(&rows)?,
+        };
+        recover_zero_masses(
+            &mut masses,
+            dimensions.layout.instruction() + dimensions.layout.bytecode(),
+        );
 
         Ok(Box::new(OptimizedBooleanityAddressKernel::new(
             relation.rounds(),
