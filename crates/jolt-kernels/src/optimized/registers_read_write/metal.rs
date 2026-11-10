@@ -156,17 +156,13 @@ impl PrepareKernel<F, RegistersReadWriteChecking<F>> for MetalRegistersReadWrite
             PreparedReadWrite::Cycle { kernel, seed } => (kernel, seed),
             PreparedReadWrite::Address(cpu) => return Ok(Box::new(cpu)),
         };
+        let memory =
+            plan.ok_or_else(|| compute_error(invalid("admitted memory plan disappeared")))?;
         let state::PreparedDeviceCycle {
             cycle: device,
             increments,
-        } = DeviceCycle::prepare(
-            &self.gpu,
-            seed,
-            dimensions.log_t(),
-            plan.ok_or_else(|| compute_error(invalid("admitted memory plan disappeared")))?
-                .payload_bytes,
-        )
-        .map_err(compute_error)?;
+        } = DeviceCycle::prepare(&self.gpu, seed, dimensions.log_t(), memory)
+            .map_err(compute_error)?;
         let increment_bytes = increments
             .lock()
             .map_err(|_| compute_error(invalid("increment source lock poisoned")))?

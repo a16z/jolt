@@ -3,7 +3,7 @@ use bytemuck::NoUninit;
 use super::message::MessageBuffers;
 use super::*;
 
-use super::native::{NativeRow, NativeRows};
+use super::native::{MemoryPlan, NativeRow, NativeRows};
 use super::topology::{Topology, TopologyQueue};
 
 struct Native {
@@ -37,6 +37,7 @@ struct RetiredPayload {
     codes: Option<DeviceBuffer<u32>>,
     ra: Option<DeviceBuffer<F>>,
     wa: Option<DeviceBuffer<F>>,
+    inc: Option<DeviceBuffer<F>>,
 }
 
 impl RetiredPayload {
@@ -44,6 +45,7 @@ impl RetiredPayload {
         let mut spare = Self {
             values: Some(state.values),
             boundaries: Some(state.boundaries),
+            inc: Some(state.inc),
             ..Self::default()
         };
         match state.coeffs {
@@ -53,9 +55,7 @@ impl RetiredPayload {
                 spare.wa = Some(wa);
             }
         }
-        // Retain entry planes only. Fresh increment lengths preserve the admitted
-        // transition peak even when entry capacities outlive several halvings.
-        // Old topology, increments and inactive dummy drop here.
+        // Old topology and inactive dummy are not reusable payloads.
         spare
     }
 
@@ -86,8 +86,7 @@ impl RetiredPayload {
         for plane in [
             Self::planned(&self.values, entries)?,
             Self::planned(&self.boundaries, entries)?,
-            inc.checked_mul(size_of::<F>())
-                .ok_or_else(|| invalid("increment output size overflow"))?,
+            Self::planned(&self.inc, inc)?,
             Self::planned(&self.codes, if direct { 0 } else { entries })?,
             Self::planned(&self.ra, if direct { entries } else { 0 })?,
             Self::planned(&self.wa, if direct { entries } else { 0 })?,
@@ -106,9 +105,21 @@ impl RetiredPayload {
         direct: bool,
         input: usize,
         budget: usize,
+        increment_budget: usize,
     ) -> Result<(), MetalError> {
         Self::trim(&mut self.values, entries)?;
         Self::trim(&mut self.boundaries, entries)?;
+        Self::trim(&mut self.inc, inc)?;
+        // Preserve room for any later fresh direct output even if the current
+        // entry planes retain their maximal capacities. Early increments may
+        // exceed this bound; the first-direct and later buffers can be reused.
+        if self
+            .inc
+            .as_ref()
+            .is_some_and(|buffer| buffer.allocation_bytes() > increment_budget)
+        {
+            self.inc = None;
+        }
         Self::trim(&mut self.codes, if direct { 0 } else { entries })?;
         Self::trim(&mut self.ra, if direct { entries } else { 0 })?;
         Self::trim(&mut self.wa, if direct { entries } else { 0 })?;
@@ -173,14 +184,21 @@ impl PendingSparse {
         direct: bool,
         mut spare: RetiredPayload,
         input_bytes: usize,
-        budget: usize,
+        memory: &MemoryPlan,
     ) -> Result<Self, MetalError> {
         let _span = tracing::info_span!("metal_registers_sparse_allocate").entered();
         if inc_len > topology.rows {
             return Err(invalid("increment output exceeds dispatched topology rows"));
         }
         let entries = topology.entries;
-        spare.prepare(entries, inc_len, direct, input_bytes, budget)?;
+        spare.prepare(
+            entries,
+            inc_len,
+            direct,
+            input_bytes,
+            memory.payload_bytes,
+            memory.reused_increment_bytes,
+        )?;
         let values = RetiredPayload::allocate(gpu, spare.values.take(), entries)?;
         let boundaries = RetiredPayload::allocate(gpu, spare.boundaries.take(), entries)?;
         let coeffs = if direct {
@@ -197,7 +215,7 @@ impl PendingSparse {
             values,
             boundaries,
             coeffs,
-            inc: DeviceBuffer::uninit_private(&gpu.device, inc_len)?,
+            inc: RetiredPayload::allocate(gpu, spare.inc.take(), inc_len)?,
         })
     }
     /// The caller must have completed a native bind/message, sparse bind or cooperative
@@ -270,7 +288,7 @@ pub(super) struct DeviceCycle {
     wa_lut: CoeffLut<F>,
     topology: TopologyQueue,
     spare: Option<RetiredPayload>,
-    payload_budget: usize,
+    memory: MemoryPlan,
 }
 
 pub(super) struct BoundCycle {
@@ -283,7 +301,7 @@ impl DeviceCycle {
         gpu: &RegisterGpu,
         seed: SeedTransfer<F, NativeRows>,
         log_t: usize,
-        payload_budget: usize,
+        memory: MemoryPlan,
     ) -> Result<PreparedDeviceCycle, MetalError> {
         let _span = tracing::info_span!("metal_registers_upload").entered();
         let SeedTransfer {
@@ -311,7 +329,7 @@ impl DeviceCycle {
                 wa_lut,
                 topology,
                 spare: None,
-                payload_budget,
+                memory,
             },
             increments: raw_inc,
         })
@@ -356,7 +374,7 @@ impl DeviceCycle {
                     false,
                     RetiredPayload::default(),
                     0,
-                    self.payload_budget,
+                    &self.memory,
                 )?;
                 let first = seed
                     .first
@@ -431,7 +449,7 @@ impl DeviceCycle {
                     direct,
                     spare,
                     old.payload_bytes()?,
-                    self.payload_budget,
+                    &self.memory,
                 )?;
                 let ra_bits = self.ra_lut.bits();
                 let wa_bits = self.wa_lut.bits();

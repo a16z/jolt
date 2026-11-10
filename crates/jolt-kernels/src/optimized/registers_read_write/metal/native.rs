@@ -42,6 +42,7 @@ pub(super) struct NativeRows {
 pub(super) struct MemoryPlan {
     pub additional_peak: usize,
     pub payload_bytes: usize,
+    pub reused_increment_bytes: usize,
 }
 
 impl NativeRows {
@@ -102,6 +103,7 @@ impl NativeRows {
         Some(MemoryPlan {
             additional_peak: base.checked_add(peak.max(handoff))?,
             payload_bytes: peak,
+            reused_increment_bytes: rows.checked_mul(size_of::<F>())?,
         })
     }
 
