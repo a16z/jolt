@@ -173,7 +173,7 @@ pub(super) fn collect<F: JoltField>(
                 if records.accesses.capacity() == 0 {
                     let bytes = length * (size_of::<AccessRecord>() + size_of::<(u32, i128)>());
                     if remaining
-                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
                             left.checked_sub(bytes)
                         })
                         .is_err()

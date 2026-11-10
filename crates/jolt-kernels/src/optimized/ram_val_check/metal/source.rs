@@ -119,7 +119,7 @@ impl SparseSource {
             let bytes = count * (size_of::<u32>() + size_of::<F>());
             if overflow.load(Ordering::Relaxed)
                 || remaining
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
                         left.checked_sub(bytes)
                     })
                     .is_err()
