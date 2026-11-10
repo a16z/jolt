@@ -99,6 +99,20 @@ impl OptimizedRegistersReadWrite {
         inputs: ProverInputs<'_, F, RegistersReadWriteChecking<F>>,
         produce: impl FnOnce(SeedEntryProducer<'_>) -> Result<E, KernelError<F>>,
     ) -> Result<PreparedReadWrite<F, E>, KernelError<F>> {
+        Self::prepare_with_collector(session, witness, inputs, |witness, cycles| {
+            CollectRegisterEntries::collect(witness, cycles, produce)
+        })
+    }
+
+    fn prepare_with_collector<F: JoltField, E>(
+        session: &mut ProofSession,
+        witness: &dyn JoltWitnessPlane<F>,
+        inputs: ProverInputs<'_, F, RegistersReadWriteChecking<F>>,
+        collect: impl FnOnce(
+            &dyn JoltWitnessPlane<F>,
+            usize,
+        ) -> Result<CollectRegisterEntries<E>, KernelError<F>>,
+    ) -> Result<PreparedReadWrite<F, E>, KernelError<F>> {
         let dimensions = inputs.relation.register_dimensions();
         let order = ReadWriteOrder::new::<F>(dimensions)?;
         let log_t = dimensions.log_t();
@@ -134,7 +148,7 @@ impl OptimizedRegistersReadWrite {
             rs2_indices,
             rd_indices,
             rd_inc,
-        } = CollectRegisterEntries::collect(witness, cycles, produce)?;
+        } = collect(witness, cycles)?;
         let seed = SeedTransfer::new(entries, inputs.challenges.gamma, rd_inc);
 
         // Park the rd hot indices for the stage-5 val-evaluation kernel.

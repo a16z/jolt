@@ -1,11 +1,24 @@
 // Field order matches each host u32 parameter array. Struct references expose
 // the complete inline argument size to Metal reflection.
 struct RegisterSeedMessageParams { uint rows, pairs, in_len, inc_len, first_bound, need_one; };
-struct RegisterSeedBindParams { uint rows, inc_len; };
+struct RegisterNativeBindParams { uint rows, out_rows, inc_len, pairs, in_len, need_one; };
+struct RegisterGeometryParams { uint input_rows, output_rows, native; };
 struct RegisterSparseBindParams { uint rows, out_rows, inc_len, direct, out_direct, ra_bits, wa_bits; };
 struct RegisterSparseMessageParams { uint rows, pairs, in_len, inc_len, direct, need_one; };
 
-struct RegisterSeed { ulong prev, next, meta; };
+struct RegisterNative { ulong rs1, rs2, rd_pre, rd_post, meta; };
+uint register_index(device const ushort* offsets, device const uint* bases, uint row) {
+    return bases[row / 256u] + uint(offsets[row]);
+}
+uint4 register_native_mask(RegisterNative row) {
+    uint4 mask = uint4(0);
+    for (uint i = 0; i < 3; i++) {
+        uint column = uint((row.meta >> (8 * i)) & 255ul);
+        if (column < 128) mask[column / 32] |= 1u << (column % 32);
+    }
+    return mask;
+}
+
 
 uint register_rank(uint4 mask, uint col) {
     uint word = col / 32, bit = col % 32, rank = 0;
@@ -39,19 +52,20 @@ F register_raw_inc(device const ulong2* raw, uint count, uint row) {
     return F::from_u64(value.x) + F::from_i64(long(value.y)) * F{uint4(0, 0, 1, 0)};
 }
 template <typename F>
-RegisterCell<F> register_seed_cell(device const RegisterSeed* entries, uint begin, uint end, uint row, uint col) {
+RegisterCell<F> register_native_cell(device const RegisterNative* rows, uint count, uint row, uint col) {
     RegisterCell<F> cell = register_empty<F>();
-    for (uint i = begin; i < end; i++) {
-        RegisterSeed entry = entries[i];
-        if (uint(entry.meta) == row && uint((entry.meta >> 48) & 255ul) == col) {
-            cell.present = true;
-            cell.prev = entry.prev; cell.next = entry.next;
-            cell.val = F::from_u64(entry.prev);
-            cell.ra_code = uint((entry.meta >> 32) & 255ul);
-            cell.wa_code = uint((entry.meta >> 40) & 255ul);
-            break;
-        }
-    }
+    if (row >= count) return cell;
+    RegisterNative native = rows[row];
+    bool rs1 = uint(native.meta & 255ul) == col;
+    bool rs2 = uint((native.meta >> 8) & 255ul) == col;
+    bool rd = uint((native.meta >> 16) & 255ul) == col;
+    if (!(rs1 || rs2 || rd)) return cell;
+    cell.present = true;
+    cell.prev = rs1 ? native.rs1 : (rs2 ? native.rs2 : native.rd_pre);
+    cell.next = rd ? native.rd_post : cell.prev;
+    cell.val = F::from_u64(cell.prev);
+    cell.ra_code = (rs1 ? REGISTER_RA_RS1 : 0u) | (rs2 ? REGISTER_RA_RS2 : 0u);
+    cell.wa_code = rd ? REGISTER_WA_HOT : 0u;
     return cell;
 }
 template <typename F>
@@ -71,18 +85,19 @@ RegisterCell<F> register_bind_cell(RegisterCell<F> even, RegisterCell<F> odd, F 
     return out;
 }
 template <typename F>
-RegisterCell<F> register_seed_pair(device const RegisterSeed* entries, uint begin, uint end, uint row, uint col, F r) {
-    return register_bind_cell(register_seed_cell<F>(entries, begin, end, row, col), register_seed_cell<F>(entries, begin, end, row + 1, col), r, 2, 1, false);
+RegisterCell<F> register_native_pair(device const RegisterNative* rows, uint count, uint row, uint col, F r) {
+    return register_bind_cell(register_native_cell<F>(rows,count,row,col),
+        register_native_cell<F>(rows,count,row+1,col), r, 2, 1, false);
 }
 template <typename F>
 RegisterCell<F> register_sparse_cell(
     device const F* values, device const ulong2* boundaries, device const uint* codes,
-    device const F* ra, device const F* wa, device const uint4* masks, device const uint* offsets,
+    device const F* ra, device const F* wa, device const uint4* masks, device const ushort* offsets, device const uint* bases,
     device const F* ra_lut, device const F* wa_lut,
     uint rows, uint row, uint col, bool direct, bool resolve) {
     RegisterCell<F> cell = register_empty<F>();
     if (row >= rows || !register_present(masks[row], col)) return cell;
-    uint index = offsets[row] + register_rank(masks[row], col);
+    uint index = register_index(offsets,bases,row) + register_rank(masks[row], col);
     cell.present = true; cell.val = values[index];
     cell.prev = boundaries[index].x; cell.next = boundaries[index].y;
     if (direct) { cell.ra = ra[index]; cell.wa = wa[index]; }
@@ -105,90 +120,82 @@ void register_pair_evals(RegisterCell<F> even, RegisterCell<F> odd, F inc0, F in
 }
 
 template <typename F>
-kernel void rw_seed_message(
-    device const RegisterSeed* entries [[buffer(0)]],
-    device const uint* offsets [[buffer(1)]],
-    device const ulong2* raw_inc [[buffer(2)]],
-    device const uint4* masks [[buffer(3)]],
-    device const F* ra_lut [[buffer(4)]],
-    device const F* wa_lut [[buffer(5)]],
-    device const F* e_in [[buffer(6)]],
-    device const F* e_out [[buffer(7)]],
-    device F* partials [[buffer(8)]],
-    constant RegisterSeedMessageParams& p [[buffer(9)]],
-    constant F& r1 [[buffer(10)]],
-    uint group [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    ushort lane [[thread_index_in_simdgroup]],
-    ushort simdgroup [[simdgroup_index_in_threadgroup]],
-    ushort simdgroups [[simdgroups_per_threadgroup]],
+kernel void rw_native_message(
+    device const RegisterNative* rows [[buffer(0)]], device const ulong2* raw_inc [[buffer(1)]],
+    device const F* ra_lut [[buffer(2)]], device const F* wa_lut [[buffer(3)]],
+    device const F* e_in [[buffer(4)]], device const F* e_out [[buffer(5)]],
+    device F* partials [[buffer(6)]], constant RegisterSeedMessageParams& p [[buffer(7)]],
+    constant F& r1 [[buffer(8)]], uint group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]],
+    ushort simdgroup [[simdgroup_index_in_threadgroup]], ushort simdgroups [[simdgroups_per_threadgroup]],
     ushort simdwidth [[threads_per_simdgroup]]) {
     using Acc = jolt::Accumulator<F>;
-    static_assert(Acc::CAPACITY >= 1024ul, "128 sparse cells and 1024 pair contributions fit");
-    threadgroup Acc scratch[3][32];
-    Acc sums[3] = {Acc::zero(), Acc::zero(), Acc::zero()};
-    for (uint task = tid; task < 1024; task += 256) {
-        uint pair = group * 1024 + task;
-        if (pair >= p.pairs) break;
-        uint seed_group = p.first_bound ? pair : pair / 2;
-        uint begin = offsets[seed_group], end = offsets[seed_group + 1];
-        uint4 mask = masks[seed_group];
-        F inc0, inc1;
-        if (p.first_bound) {
-            F a = register_raw_inc<F>(raw_inc,p.inc_len,4*pair), b = register_raw_inc<F>(raw_inc,p.inc_len,4*pair+1);
-            F c = register_raw_inc<F>(raw_inc,p.inc_len,4*pair+2), d = register_raw_inc<F>(raw_inc,p.inc_len,4*pair+3);
-            inc0 = a + r1 * (b-a); inc1 = c + r1 * (d-c);
-        } else { inc0 = register_raw_inc<F>(raw_inc,p.inc_len,2*pair); inc1 = register_raw_inc<F>(raw_inc,p.inc_len,2*pair+1); }
-        Acc inner[3] = {Acc::zero(), Acc::zero(), Acc::zero()};
-        while (register_any(mask)) {
-            uint col = register_next(mask);
-            RegisterCell<F> even = p.first_bound ? register_seed_pair<F>(entries,begin,end,4*pair,col,r1) : register_seed_cell<F>(entries,begin,end,2*pair,col);
-            RegisterCell<F> odd = p.first_bound ? register_seed_pair<F>(entries,begin,end,4*pair+2,col,r1) : register_seed_cell<F>(entries,begin,end,2*pair+1,col);
-            even.ra = ra_lut[even.ra_code]; even.wa = wa_lut[even.wa_code];
-            odd.ra = ra_lut[odd.ra_code]; odd.wa = wa_lut[odd.wa_code];
+    threadgroup Acc scratch[3][8];
+    Acc sums[3] = {Acc::zero(),Acc::zero(),Acc::zero()};
+    for (uint task=tid;task<1024;task+=256) {
+        uint pair=group*1024+task;
+        if (pair>=p.pairs) break;
+        uint start=pair*(p.first_bound?4u:2u);
+        uint count=p.first_bound?4u:2u;
+        uint4 mask=uint4(0);
+        for(uint i=0;i<count;i++) if(start+i<p.rows) mask|=register_native_mask(rows[start+i]);
+        F inc0=register_raw_inc<F>(raw_inc,p.inc_len,start);
+        F inc1=register_raw_inc<F>(raw_inc,p.inc_len,start+1);
+        if(p.first_bound) {
+            F inc2=register_raw_inc<F>(raw_inc,p.inc_len,start+2),inc3=register_raw_inc<F>(raw_inc,p.inc_len,start+3);
+            inc0=inc0+r1*(inc1-inc0); inc1=inc2+r1*(inc3-inc2);
+        }
+        Acc inner[3]={Acc::zero(),Acc::zero(),Acc::zero()};
+        while(register_any(mask)) {
+            uint col=register_next(mask);
+            RegisterCell<F> even,odd;
+            if(p.first_bound) {
+                even=register_native_pair<F>(rows,p.rows,start,col,r1);
+                odd=register_native_pair<F>(rows,p.rows,start+2,col,r1);
+            } else {
+                even=register_native_cell<F>(rows,p.rows,start,col);
+                odd=register_native_cell<F>(rows,p.rows,start+1,col);
+            }
+            even.ra=ra_lut[even.ra_code];even.wa=wa_lut[even.wa_code];
+            odd.ra=ra_lut[odd.ra_code];odd.wa=wa_lut[odd.wa_code];
             register_pair_evals(even,odd,inc0,inc1,p.need_one!=0,inner);
         }
-        F weight = e_in[pair % p.in_len] * e_out[pair / p.in_len];
-        for (uint k=0;k<3;k++) sums[k].fmadd(weight,inner[k].reduce());
+        F weight=e_in[pair%p.in_len]*e_out[pair/p.in_len];
+        for(uint k=0;k<3;k++) sums[k].fmadd(weight,inner[k].reduce());
     }
     for(uint k=0;k<3;k++) {
-        Acc sum = jolt::threadgroup_merge(sums[k],scratch[k],lane,simdgroup,simdgroups,simdwidth);
-        if(simdgroup==0 && lane==0) partials[3*group+k]=sum.reduce();
+        Acc sum=jolt::threadgroup_merge(sums[k],scratch[k],lane,simdgroup,simdgroups,simdwidth);
+        if(simdgroup==0&&lane==0) partials[3*group+k]=sum.reduce();
     }
 }
 
+// Challenge-independent unions use donor tile-local geometry. Every256-row
+// tile has at most32768 cells even with all128 registers, so ushort offsets fit.
 template <typename F>
-kernel void rw_seed_bind(
-    device const RegisterSeed* entries [[buffer(0)]],
-    device const uint* offsets [[buffer(1)]],
-    device const ulong2* raw_inc [[buffer(2)]],
-    device const uint4* masks [[buffer(3)]],
-    device const uint* out_offsets [[buffer(4)]],
-    device F* values [[buffer(5)]],
-    device ulong2* boundaries [[buffer(6)]],
-    device uint* codes [[buffer(7)]],
-    device F* inc [[buffer(8)]],
-    constant RegisterSeedBindParams& p [[buffer(9)]],
-    constant F& r1 [[buffer(10)]],
-    constant F& r2 [[buffer(11)]],
-    uint row [[thread_position_in_grid]]) {
-    if (row >= p.rows) return;
-    uint begin=offsets[row],end=offsets[row+1], index=out_offsets[row];
-    uint4 mask=masks[row];
-    while(register_any(mask)) {
-        uint col=register_next(mask);
-        RegisterCell<F> even=register_seed_pair<F>(entries,begin,end,4*row,col,r1);
-        RegisterCell<F> odd=register_seed_pair<F>(entries,begin,end,4*row+2,col,r1);
-        RegisterCell<F> cell=register_bind_cell(even,odd,r2,4,2,false);
-        values[index]=cell.val; boundaries[index]=ulong2(cell.prev,cell.next);
-        codes[index]=(cell.wa_code<<16)|cell.ra_code; index++;
+kernel void rw_native_geometry(
+    device const RegisterNative* native [[buffer(0)]], device const uint4* previous [[buffer(1)]],
+    device uint4* masks [[buffer(2)]], device ushort* offsets [[buffer(3)]],
+    device uint* counts [[buffer(4)]], constant RegisterGeometryParams& p [[buffer(5)]],
+    uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]], ushort simdgroup [[simdgroup_index_in_threadgroup]]) {
+    uint row=group*256+tid;
+    uint4 mask=uint4(0);
+    if(row<p.output_rows) {
+        uint width=p.native?4u:2u;
+        for(uint i=0;i<width;i++) if(row*width+i<p.input_rows) {
+            if(p.native) mask|=register_native_mask(native[row*width+i]);
+            else mask|=previous[row*width+i];
+        }
     }
-    if (row < ((p.inc_len>>2)+uint((p.inc_len&3)!=0))) {
-        F a=register_raw_inc<F>(raw_inc,p.inc_len,4*row),b=register_raw_inc<F>(raw_inc,p.inc_len,4*row+1);
-        F c=register_raw_inc<F>(raw_inc,p.inc_len,4*row+2),d=register_raw_inc<F>(raw_inc,p.inc_len,4*row+3);
-        F lo=a+r1*(b-a),hi=c+r1*(d-c);
-        inc[row]=lo+r2*(hi-lo);
-    }
+    uint count=metal::popcount(mask.x)+metal::popcount(mask.y)+metal::popcount(mask.z)+metal::popcount(mask.w);
+    uint offset=metal::simd_prefix_exclusive_sum(count);
+    uint total=metal::simd_sum(count);
+    threadgroup uint tile[8];
+    if(lane==0) tile[simdgroup]=total;
+    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    for(uint i=0;i<simdgroup;i++) offset+=tile[i];
+    if(row<p.output_rows) { masks[row]=mask; offsets[row]=ushort(offset); }
+    if(tid==0) { uint sum=0;for(uint i=0;i<8;i++)sum+=tile[i]; counts[group]=sum; }
 }
 
 template <typename F>
@@ -209,6 +216,66 @@ void register_store_sparse(RegisterCell<F> cell, uint index, bool direct,
 }
 
 template <typename F>
+kernel void rw_native_bind_message(
+    device const RegisterNative* native [[buffer(0)]], device const ulong2* raw_inc [[buffer(1)]],
+    device const uint4* masks [[buffer(2)]], device const ushort* offsets [[buffer(3)]],
+    device const uint* bases [[buffer(4)]], device F* values [[buffer(5)]],
+    device ulong2* boundaries [[buffer(6)]], device uint* codes [[buffer(7)]], device F* inc [[buffer(8)]],
+    device const F* ra_lut [[buffer(9)]], device const F* wa_lut [[buffer(10)]],
+    device const F* e_in [[buffer(11)]], device const F* e_out [[buffer(12)]],
+    device F* partials [[buffer(13)]], constant RegisterNativeBindParams& p [[buffer(14)]],
+    constant F& r1 [[buffer(15)]], constant F& r2 [[buffer(16)]],
+    uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]], ushort simdgroup [[simdgroup_index_in_threadgroup]],
+    ushort simdgroups [[simdgroups_per_threadgroup]], ushort simdwidth [[threads_per_simdgroup]]) {
+    using Acc=jolt::Accumulator<F>;
+    static_assert(Acc::CAPACITY>=256ul,"128 columns contribute at most256 products");
+    threadgroup Acc scratch[3][8];
+    Acc sums[3]={Acc::zero(),Acc::zero(),Acc::zero()};
+    for(uint task=tid;task<1024;task+=256) {
+        uint pair=group*1024+task;if(pair>=p.pairs)break;
+        uint4 low_mask=masks[2*pair], high_mask=uint4(0);
+        if(2*pair+1<p.out_rows) high_mask=masks[2*pair+1];
+        uint4 remaining=low_mask|high_mask;
+        F increments[2];
+        for(uint side=0;side<2;side++) {
+            uint row=2*pair+side;
+            F a=register_raw_inc<F>(raw_inc,p.inc_len,4*row),b=register_raw_inc<F>(raw_inc,p.inc_len,4*row+1);
+            F c=register_raw_inc<F>(raw_inc,p.inc_len,4*row+2),d=register_raw_inc<F>(raw_inc,p.inc_len,4*row+3);
+            F lo=a+r1*(b-a),hi=c+r1*(d-c);
+            increments[side]=lo+r2*(hi-lo);
+            if(row<((p.inc_len>>2)+uint((p.inc_len&3)!=0)))inc[row]=increments[side];
+        }
+        Acc inner[3]={Acc::zero(),Acc::zero(),Acc::zero()};
+        while(register_any(remaining)) {
+            uint col=register_next(remaining);
+            RegisterCell<F> cells[2];
+            for(uint side=0;side<2;side++) {
+                uint row=2*pair+side;
+                RegisterCell<F> a=register_native_pair<F>(native,p.rows,4*row,col,r1);
+                RegisterCell<F> b=register_native_pair<F>(native,p.rows,4*row+2,col,r1);
+                RegisterCell<F> cell=register_bind_cell(a,b,r2,4,2,false);
+                if(cell.present) {
+                    uint4 mask=side==0?low_mask:high_mask;
+                    uint index=register_index(offsets,bases,row)+register_rank(mask,col);
+                    // Indexed mode never dereferences inactive ra/wa destinations.
+                    register_store_sparse(cell,index,false,values,boundaries,codes,values,values);
+                }
+                cell.ra=ra_lut[cell.ra_code];cell.wa=wa_lut[cell.wa_code];
+                cells[side]=cell;
+            }
+            register_pair_evals(cells[0],cells[1],increments[0],increments[1],p.need_one!=0,inner);
+        }
+        F weight=e_in[pair%p.in_len]*e_out[pair/p.in_len];
+        for(uint k=0;k<3;k++)sums[k].fmadd(weight,inner[k].reduce());
+    }
+    for(uint k=0;k<3;k++) {
+        Acc sum=jolt::threadgroup_merge(sums[k],scratch[k],lane,simdgroup,simdgroups,simdwidth);
+        if(simdgroup==0&&lane==0)partials[3*group+k]=sum.reduce();
+    }
+}
+
+template <typename F>
 kernel void rw_sparse_bind(
     device const F* values [[buffer(0)]],
     device const ulong2* boundaries [[buffer(1)]],
@@ -216,7 +283,7 @@ kernel void rw_sparse_bind(
     device const F* ra [[buffer(3)]],
     device const F* wa [[buffer(4)]],
     device const uint4* masks [[buffer(5)]],
-    device const uint* offsets [[buffer(6)]],
+    device const ushort* offsets [[buffer(6)]],
     device const F* inc [[buffer(7)]],
     device const F* ra_lut [[buffer(8)]],
     device const F* wa_lut [[buffer(9)]],
@@ -226,17 +293,18 @@ kernel void rw_sparse_bind(
     device F* out_ra [[buffer(13)]],
     device F* out_wa [[buffer(14)]],
     device const uint4* out_masks [[buffer(15)]],
-    device const uint* out_offsets [[buffer(16)]],
+    device const ushort* out_offsets [[buffer(16)]],
     device F* out_inc [[buffer(17)]],
     constant RegisterSparseBindParams& p [[buffer(18)]],
     constant F& r [[buffer(19)]],
+    device const uint* bases [[buffer(20)]], device const uint* out_bases [[buffer(21)]],
     uint row [[thread_position_in_grid]]) {
     if(row>=p.out_rows) return;
-    uint4 mask=out_masks[row]; uint index=out_offsets[row];
+    uint4 mask=out_masks[row]; uint index=register_index(out_offsets,out_bases,row);
     while(register_any(mask)) {
         uint col=register_next(mask);
-        RegisterCell<F> even=register_sparse_cell(values,boundaries,codes,ra,wa,masks,offsets,ra_lut,wa_lut,p.rows,2*row,col,p.direct!=0,p.out_direct!=0);
-        RegisterCell<F> odd=register_sparse_cell(values,boundaries,codes,ra,wa,masks,offsets,ra_lut,wa_lut,p.rows,2*row+1,col,p.direct!=0,p.out_direct!=0);
+        RegisterCell<F> even=register_sparse_cell(values,boundaries,codes,ra,wa,masks,offsets,bases,ra_lut,wa_lut,p.rows,2*row,col,p.direct!=0,p.out_direct!=0);
+        RegisterCell<F> odd=register_sparse_cell(values,boundaries,codes,ra,wa,masks,offsets,bases,ra_lut,wa_lut,p.rows,2*row+1,col,p.direct!=0,p.out_direct!=0);
         RegisterCell<F> cell=register_bind_cell(even,odd,r,p.ra_bits,p.wa_bits,p.out_direct!=0);
         register_store_sparse(cell,index,p.out_direct!=0,out_values,out_boundaries,out_codes,out_ra,out_wa);
         index++;
@@ -254,7 +322,7 @@ kernel void rw_sparse_message(
     device const F* ra [[buffer(3)]],
     device const F* wa [[buffer(4)]],
     device const uint4* masks [[buffer(5)]],
-    device const uint* offsets [[buffer(6)]],
+    device const ushort* offsets [[buffer(6)]],
     device const F* inc [[buffer(7)]],
     device const F* ra_lut [[buffer(8)]],
     device const F* wa_lut [[buffer(9)]],
@@ -262,6 +330,7 @@ kernel void rw_sparse_message(
     device const F* e_out [[buffer(11)]],
     device F* partials [[buffer(12)]],
     constant RegisterSparseMessageParams& p [[buffer(13)]],
+    device const uint* bases [[buffer(14)]],
     uint group [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]],
@@ -279,8 +348,8 @@ kernel void rw_sparse_message(
         Acc inner[3]={Acc::zero(),Acc::zero(),Acc::zero()};
         while(register_any(mask)) {
             uint col=register_next(mask);
-            RegisterCell<F> even=register_sparse_cell(values,boundaries,codes,ra,wa,masks,offsets,ra_lut,wa_lut,p.rows,2*pair,col,p.direct!=0,true);
-            RegisterCell<F> odd=register_sparse_cell(values,boundaries,codes,ra,wa,masks,offsets,ra_lut,wa_lut,p.rows,2*pair+1,col,p.direct!=0,true);
+            RegisterCell<F> even=register_sparse_cell(values,boundaries,codes,ra,wa,masks,offsets,bases,ra_lut,wa_lut,p.rows,2*pair,col,p.direct!=0,true);
+            RegisterCell<F> odd=register_sparse_cell(values,boundaries,codes,ra,wa,masks,offsets,bases,ra_lut,wa_lut,p.rows,2*pair+1,col,p.direct!=0,true);
             register_pair_evals(even,odd,lo_inc,hi_inc,p.need_one!=0,inner);
         }
         F weight=e_in[pair%p.in_len]*e_out[pair/p.in_len];
@@ -316,7 +385,7 @@ kernel void rw_sparse_bind_message_cooperative(
     device const F* ra [[buffer(3)]],
     device const F* wa [[buffer(4)]],
     device const uint4* masks [[buffer(5)]],
-    device const uint* offsets [[buffer(6)]],
+    device const ushort* offsets [[buffer(6)]],
     device const F* inc [[buffer(7)]],
     device const F* ra_lut [[buffer(8)]],
     device const F* wa_lut [[buffer(9)]],
@@ -326,13 +395,14 @@ kernel void rw_sparse_bind_message_cooperative(
     device F* out_ra [[buffer(13)]],
     device F* out_wa [[buffer(14)]],
     device const uint4* out_masks [[buffer(15)]],
-    device const uint* out_offsets [[buffer(16)]],
+    device const ushort* out_offsets [[buffer(16)]],
     device F* out_inc [[buffer(17)]],
     constant RegisterCooperativeParams& params [[buffer(18)]],
     constant F& r [[buffer(19)]],
     device const F* e_in [[buffer(20)]],
     device const F* e_out [[buffer(21)]],
     device F* partials [[buffer(22)]],
+    device const uint* bases [[buffer(23)]], device const uint* out_bases [[buffer(24)]],
     uint group [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]],
@@ -373,13 +443,13 @@ kernel void rw_sparse_bind_message_cooperative(
                 for (uint side = 0; side < 2; side++) {
                     uint row = low_row + side;
                     RegisterCell<F> a = register_sparse_cell(values,boundaries,codes,ra,wa,
-                        masks,offsets,ra_lut,wa_lut,p.rows,2*row,col,p.direct!=0,p.out_direct!=0);
+                        masks,offsets,bases,ra_lut,wa_lut,p.rows,2*row,col,p.direct!=0,p.out_direct!=0);
                     RegisterCell<F> b = register_sparse_cell(values,boundaries,codes,ra,wa,
-                        masks,offsets,ra_lut,wa_lut,p.rows,2*row+1,col,p.direct!=0,p.out_direct!=0);
+                        masks,offsets,bases,ra_lut,wa_lut,p.rows,2*row+1,col,p.direct!=0,p.out_direct!=0);
                     RegisterCell<F> cell = register_bind_cell(a,b,r,p.ra_bits,p.wa_bits,p.out_direct!=0);
                     if (cell.present) {
                         uint4 mask = side == 0 ? low_mask : high_mask;
-                        uint index = out_offsets[row] + register_rank(mask,col);
+                        uint index = register_index(out_offsets,out_bases,row) + register_rank(mask,col);
                         register_store_sparse(cell,index,p.out_direct!=0,
                             out_values,out_boundaries,out_codes,out_ra,out_wa);
                     }

@@ -15,7 +15,7 @@ fn sparse_metal_rounds_preserve_boundaries_and_lut_transition() {
     slot.min_rows = 0;
     // Exercise resident direct folds before transferring the surviving prefix.
     slot.tail_entries = 16;
-    let log_t = 7;
+    let log_t = 11;
     let sequence = |len: usize, seed: u64| {
         (0..len)
             .map(|i| F::from_u64(seed + 2 * i as u64))
@@ -29,9 +29,9 @@ fn sparse_metal_rounds_preserve_boundaries_and_lut_transition() {
         Some(ExceptionalEq::ZeroPrefix),
     ] {
         // Includes duplicate operands, absent sides, writes, high addresses,
-        // interleaved no-ops, and 65 live rows: the first sparse fold has an
-        // odd 9-row prefix, so the fused message must fill a missing high row.
-        structured_fixture(65).with_plane(log_t, |witness| {
+        // interleaved no-ops, and 1025 live rows. The 257-row initial topology
+        // crosses a 256-row tile; the next 129-row prefix has a missing high row.
+        structured_fixture(1025).with_plane(log_t, |witness| {
             let point = exceptional.map_or_else(
                 || sequence(log_t, 47),
                 |case| case.point(log_t, round_challenges[0]),

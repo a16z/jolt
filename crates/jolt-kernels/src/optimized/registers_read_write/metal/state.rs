@@ -1,56 +1,13 @@
 use super::message::MessageBuffers;
 use super::*;
 
-// Rows cover the explicit prefix, including empty rows. Values are compact:
-// ascending set bits name the cells in offsets[row]..offsets[row + 1].
-// Host masks alone advance the structural union; field values stay on device.
-struct Topology {
-    masks: Vec<u128>,
-    offsets: Vec<u32>,
-    device_masks: DeviceBuffer<u128>,
-    device_offsets: DeviceBuffer<u32>,
-}
+use super::native::{NativeRow, NativeRows};
+use super::topology::{Topology, TopologyQueue};
 
-impl Topology {
-    fn new(gpu: &RegisterGpu, masks: Vec<u128>) -> Result<Self, MetalError> {
-        let mut offsets = Vec::with_capacity(masks.len() + 1);
-        let mut count = 0usize;
-        for mask in &masks {
-            offsets.push(u32_shape(count)?);
-            count = count
-                .checked_add(mask.count_ones() as usize)
-                .ok_or_else(|| invalid("sparse count overflow"))?;
-        }
-        offsets.push(u32_shape(count)?);
-        let _ = u32_shape(masks.len())?;
-        let device_masks = DeviceBuffer::from_slice(&gpu.device, &masks)?;
-        let device_offsets = DeviceBuffer::from_slice(&gpu.device, &offsets)?;
-        Ok(Self {
-            masks,
-            offsets,
-            device_masks,
-            device_offsets,
-        })
-    }
-    fn bound(&self, gpu: &RegisterGpu) -> Result<Self, MetalError> {
-        let _span = tracing::info_span!("metal_registers_topology").entered();
-        let source = self.masks.as_slice();
-        let masks = super::super::super::support::map_indices(source.len().div_ceil(2), |row| {
-            source[2 * row] | source.get(2 * row + 1).copied().unwrap_or(0)
-        });
-        Self::new(gpu, masks)
-    }
-    fn entries(&self) -> usize {
-        self.offsets.last().copied().unwrap_or(0) as usize
-    }
-}
-
-struct Seed {
-    entries: DeviceBuffer<SeedEntry>,
-    offsets: DeviceBuffer<u32>,
+struct Native {
+    entries: DeviceBuffer<NativeRow>,
     raw_inc: Arc<Mutex<DeviceBuffer<i128>>>,
     rows: usize,
-    topology: Topology,
     first: Option<F>,
 }
 
@@ -83,10 +40,10 @@ impl PendingSparse {
         direct: bool,
     ) -> Result<Self, MetalError> {
         let _span = tracing::info_span!("metal_registers_sparse_allocate").entered();
-        if inc_len > topology.masks.len() {
+        if inc_len > topology.rows {
             return Err(invalid("increment output exceeds dispatched topology rows"));
         }
-        let entries = topology.entries();
+        let entries = topology.entries;
         let values = DeviceBuffer::uninit(&gpu.device, entries)?;
         let boundaries = DeviceBuffer::uninit(&gpu.device, entries)?;
         let coeffs = if direct {
@@ -106,7 +63,7 @@ impl PendingSparse {
             inc: DeviceBuffer::uninit(&gpu.device, inc_len)?,
         })
     }
-    /// The caller must have completed a seed bind, sparse bind or cooperative
+    /// The caller must have completed a native bind/message, sparse bind or cooperative
     /// sparse bind/message over every topology row with matching extents.
     unsafe fn finish(self) -> Result<Sparse, MetalError> {
         // SAFETY: the caller supplies the completed full-write dispatch;
@@ -161,7 +118,7 @@ impl<V, B, C> Sparse<V, B, C> {
 }
 
 enum Phase {
-    Seed(Seed),
+    Native(Native),
     Sparse(Sparse),
 }
 
@@ -174,6 +131,7 @@ pub(super) struct DeviceCycle {
     phase: Phase,
     ra_lut: CoeffLut<F>,
     wa_lut: CoeffLut<F>,
+    topology: TopologyQueue,
 }
 
 pub(super) struct BoundCycle {
@@ -184,74 +142,41 @@ pub(super) struct BoundCycle {
 impl DeviceCycle {
     pub(super) fn prepare(
         gpu: &RegisterGpu,
-        seed: SeedTransfer<F, DeviceBuffer<SeedEntry>>,
+        seed: SeedTransfer<F, NativeRows>,
+        log_t: usize,
     ) -> Result<PreparedDeviceCycle, MetalError> {
         let _span = tracing::info_span!("metal_registers_upload").entered();
         let SeedTransfer {
-            entries: mut device_entries,
+            entries,
             ra_lut,
             wa_lut,
-            rd_inc: raw_inc,
+            rd_inc,
         } = seed;
-        let entries = device_entries.read()?;
-        let _ = u32_shape(entries.len())?;
-        let _ = u32_shape(raw_inc.len())?;
-        let rows = entries.last().map_or(0, |entry| entry.row as usize + 1);
-        if raw_inc.len() > rows {
-            return Err(invalid("increment prefix exceeds represented seed rows"));
+        let rows = entries.values.len();
+        let _ = u32_shape(rows)?;
+        if rd_inc.len() > rows {
+            return Err(invalid("increment prefix exceeds native rows"));
         }
-        let groups = rows.div_ceil(4);
-        let topology_span = tracing::info_span!("metal_registers_topology").entered();
-        let mut offsets = vec![0u32; groups + 1];
-        let mut masks = vec![0u128; groups];
-        let fill = |(tile, (offsets, masks)): (usize, (&mut [u32], &mut [u128]))| {
-            let first = tile * 1024;
-            let mut cursor = entries.partition_point(|entry| (entry.row as usize / 4) < first);
-            for (local, (offset, mask)) in offsets.iter_mut().zip(masks).enumerate() {
-                *offset = cursor as u32;
-                let group = first + local;
-                while cursor < entries.len() && entries[cursor].row as usize / 4 == group {
-                    *mask |= 1u128 << entries[cursor].col;
-                    cursor += 1;
-                }
-            }
-        };
-        #[cfg(feature = "parallel")]
-        offsets[..groups]
-            .par_chunks_mut(1024)
-            .zip(masks.par_chunks_mut(1024))
-            .enumerate()
-            .for_each(fill);
-        #[cfg(not(feature = "parallel"))]
-        offsets[..groups]
-            .chunks_mut(1024)
-            .zip(masks.chunks_mut(1024))
-            .enumerate()
-            .for_each(fill);
-        offsets[groups] = entries.len() as u32;
-        let topology = Topology::new(gpu, masks)?;
-        drop(topology_span);
-        let raw_inc = Arc::new(Mutex::new(DeviceBuffer::from_slice(&gpu.device, &raw_inc)?));
-        let seed = Seed {
-            entries: device_entries,
-            offsets: DeviceBuffer::from_slice(&gpu.device, &offsets)?,
-            raw_inc: Arc::clone(&raw_inc),
-            rows,
-            topology,
-            first: None,
-        };
+        let topology = TopologyQueue::new(gpu, rows, log_t)?;
+        let raw_inc = Arc::new(Mutex::new(DeviceBuffer::from_slice(&gpu.device, &rd_inc)?));
         Ok(PreparedDeviceCycle {
             cycle: Self {
-                phase: Phase::Seed(seed),
+                phase: Phase::Native(Native {
+                    entries: entries.values,
+                    raw_inc: Arc::clone(&raw_inc),
+                    rows,
+                    first: None,
+                }),
                 ra_lut,
                 wa_lut,
+                topology,
             },
             increments: raw_inc,
         })
     }
 
     pub(super) fn ready_for_cpu(&self, entries: usize) -> bool {
-        matches!(&self.phase, Phase::Sparse(state) if state.direct() && state.topology.entries() <= entries)
+        matches!(&self.phase, Phase::Sparse(state) if state.direct() && state.topology.entries <= entries)
     }
 
     pub(super) fn bind(
@@ -261,9 +186,9 @@ impl DeviceCycle {
         weights: Option<RoundWeights<'_>>,
         tail_entries: usize,
     ) -> Result<BoundCycle, MetalError> {
-        let span = tracing::info_span!("metal_registers_bind", phase = "seed", fused = false);
+        let span = tracing::info_span!("metal_registers_bind", phase = "native", fused = false);
         let _span = span.enter();
-        if let Phase::Seed(seed) = &mut self.phase {
+        if let Phase::Native(seed) = &mut self.phase {
             if seed.first.is_none() {
                 seed.first = Some(r);
                 self.ra_lut.bind(r);
@@ -277,41 +202,64 @@ impl DeviceCycle {
         let mut message = None;
         let mut lut_advanced = false;
         let next = match self.phase {
-            Phase::Seed(seed) => {
+            Phase::Native(seed) => {
                 let raw_inc = seed
                     .raw_inc
                     .lock()
                     .map_err(|_| invalid("increment source lock poisoned"))?;
-                // Structural topology is independent of either binding challenge.
-                let params = [
-                    u32_shape(seed.topology.masks.len())?,
-                    u32_shape(raw_inc.len())?,
-                ];
-                let next =
-                    PendingSparse::new(gpu, seed.topology, raw_inc.len().div_ceil(4), false)?;
+                let next = PendingSparse::new(
+                    gpu,
+                    self.topology.take_next()?,
+                    raw_inc.len().div_ceil(4),
+                    false,
+                )?;
                 let first = seed
                     .first
                     .ok_or_else(|| invalid("second bind lacks first challenge"))?;
+                let weights =
+                    weights.ok_or_else(|| invalid("native bootstrap requires a cycle message"))?;
+                self.ra_lut.bind(r);
+                self.wa_lut.bind(r);
+                lut_advanced = true;
+                let ra_lut = DeviceBuffer::from_slice(&gpu.device, &self.ra_lut.values)?;
+                let wa_lut = DeviceBuffer::from_slice(&gpu.device, &self.wa_lut.values)?;
+                let mut buffers =
+                    MessageBuffers::new(gpu, next.topology.rows, weights, PAIRS_PER_GROUP)?;
+                let params = [
+                    u32_shape(seed.rows)?,
+                    u32_shape(next.topology.rows)?,
+                    u32_shape(raw_inc.len())?,
+                    u32_shape(buffers.pairs)?,
+                    u32_shape(weights.e_in.len())?,
+                    u32::from(weights.need_one),
+                ];
+                let _ = span.record("fused", true);
                 gpu.dispatch(
-                    "rw_seed_bind",
+                    "rw_native_bind_message",
                     &[
                         Binding::buffer(&seed.entries),
-                        Binding::buffer(&seed.offsets),
                         Binding::buffer(&*raw_inc),
-                        Binding::buffer(&next.topology.device_masks),
-                        Binding::buffer(&next.topology.device_offsets),
+                        Binding::buffer(&next.topology.masks),
+                        Binding::buffer(&next.topology.offsets),
+                        Binding::buffer(&next.topology.bases),
                         Binding::buffer(&next.values),
                         Binding::buffer(&next.boundaries),
                         next.codes(),
                         Binding::buffer(&next.inc),
+                        Binding::buffer(&ra_lut),
+                        Binding::buffer(&wa_lut),
+                        Binding::buffer(&buffers.e_in),
+                        Binding::buffer(&buffers.e_out),
+                        Binding::buffer(&buffers.partials),
                         Binding::value(&params),
                         Binding::value(&first),
                         Binding::value(&r),
                     ],
-                    next.topology.masks.len(),
+                    buffers.groups * THREADS,
                 )?;
-                // SAFETY: the completed seed bind writes each union cell and
-                // every ceil(raw_inc.len()/4) increment, including empty rows.
+                message = Some(buffers.totals()?);
+                // SAFETY: completed native bind/message writes each union cell
+                // once, and every bound increment, including odd/absent siblings.
                 unsafe { next.finish()? }
             }
             Phase::Sparse(old) => {
@@ -326,14 +274,14 @@ impl DeviceCycle {
                 let _ = span.record("phase", phase);
                 let next = PendingSparse::new(
                     gpu,
-                    old.topology.bound(gpu)?,
+                    self.topology.take_next()?,
                     old.inc.len().div_ceil(2),
                     direct,
                 )?;
                 let ra_bits = self.ra_lut.bits();
                 let wa_bits = self.wa_lut.bits();
                 let fused_weights =
-                    weights.filter(|_| !(direct && next.topology.entries() <= tail_entries));
+                    weights.filter(|_| !(direct && next.topology.entries <= tail_entries));
                 if fused_weights.is_some() && !direct {
                     // Indexed outputs use the bound codebook in their message;
                     // transition outputs instead resolve the old saturated LUT.
@@ -346,18 +294,13 @@ impl DeviceCycle {
                 let lanes = if old.direct() { 8 } else { 4 };
                 let mut buffers = fused_weights
                     .map(|weights| {
-                        MessageBuffers::new(
-                            gpu,
-                            next.topology.masks.len(),
-                            weights,
-                            THREADS / lanes,
-                        )
+                        MessageBuffers::new(gpu, next.topology.rows, weights, THREADS / lanes)
                     })
                     .transpose()?;
                 let _ = span.record("fused", buffers.is_some());
                 let params = [
-                    u32_shape(old.topology.masks.len())?,
-                    u32_shape(next.topology.masks.len())?,
+                    u32_shape(old.topology.rows)?,
+                    u32_shape(next.topology.rows)?,
                     u32_shape(old.inc.len())?,
                     u32::from(old.direct()),
                     u32::from(direct),
@@ -392,8 +335,8 @@ impl DeviceCycle {
                     old.codes(),
                     old.ra(),
                     old.wa(),
-                    Binding::buffer(&old.topology.device_masks),
-                    Binding::buffer(&old.topology.device_offsets),
+                    Binding::buffer(&old.topology.masks),
+                    Binding::buffer(&old.topology.offsets),
                     Binding::buffer(&old.inc),
                     Binding::buffer(&ra_lut),
                     Binding::buffer(&wa_lut),
@@ -402,8 +345,8 @@ impl DeviceCycle {
                     next.codes(),
                     next.ra(),
                     next.wa(),
-                    Binding::buffer(&next.topology.device_masks),
-                    Binding::buffer(&next.topology.device_offsets),
+                    Binding::buffer(&next.topology.masks),
+                    Binding::buffer(&next.topology.offsets),
                     Binding::buffer(&next.inc),
                     constants,
                     Binding::value(&r),
@@ -419,8 +362,12 @@ impl DeviceCycle {
                         buffers.groups * THREADS,
                     )
                 } else {
-                    ("rw_sparse_bind", next.topology.masks.len())
+                    ("rw_sparse_bind", next.topology.rows)
                 };
+                bindings.extend([
+                    Binding::buffer(&old.topology.bases),
+                    Binding::buffer(&next.topology.bases),
+                ]);
                 gpu.dispatch(name, &bindings, threads)?;
                 drop(bindings);
                 if let Some(buffers) = &mut buffers {
@@ -452,14 +399,14 @@ impl DeviceCycle {
         weights: RoundWeights<'_>,
     ) -> Result<[F; 3], MetalError> {
         let rows = match &self.phase {
-            Phase::Seed(seed) => {
+            Phase::Native(seed) => {
                 if seed.first.is_some() {
                     seed.rows.div_ceil(2)
                 } else {
                     seed.rows
                 }
             }
-            Phase::Sparse(state) => state.topology.masks.len(),
+            Phase::Sparse(state) => state.topology.rows,
         };
         let mut buffers = MessageBuffers::new(gpu, rows, weights, PAIRS_PER_GROUP)?;
         if buffers.groups == 0 {
@@ -468,13 +415,13 @@ impl DeviceCycle {
         let ra_lut = DeviceBuffer::from_slice(&gpu.device, &self.ra_lut.values)?;
         let wa_lut = DeviceBuffer::from_slice(&gpu.device, &self.wa_lut.values)?;
         match &self.phase {
-            Phase::Seed(seed) => {
+            Phase::Native(seed) => {
                 let raw_inc = seed
                     .raw_inc
                     .lock()
                     .map_err(|_| invalid("increment source lock poisoned"))?;
                 let params = [
-                    u32_shape(rows)?,
+                    u32_shape(seed.rows)?,
                     u32_shape(buffers.pairs)?,
                     u32_shape(weights.e_in.len())?,
                     u32_shape(raw_inc.len())?,
@@ -482,23 +429,42 @@ impl DeviceCycle {
                     u32::from(weights.need_one),
                 ];
                 let first = seed.first.unwrap_or_else(F::zero);
-                gpu.dispatch(
-                    "rw_seed_message",
-                    &[
-                        Binding::buffer(&seed.entries),
-                        Binding::buffer(&seed.offsets),
-                        Binding::buffer(&*raw_inc),
-                        Binding::buffer(&seed.topology.device_masks),
-                        Binding::buffer(&ra_lut),
-                        Binding::buffer(&wa_lut),
-                        Binding::buffer(&buffers.e_in),
-                        Binding::buffer(&buffers.e_out),
-                        Binding::buffer(&buffers.partials),
-                        Binding::value(&params),
-                        Binding::value(&first),
-                    ],
-                    buffers.groups * THREADS,
-                )?;
+                let bindings = [
+                    Binding::buffer(&seed.entries),
+                    Binding::buffer(&*raw_inc),
+                    Binding::buffer(&ra_lut),
+                    Binding::buffer(&wa_lut),
+                    Binding::buffer(&buffers.e_in),
+                    Binding::buffer(&buffers.e_out),
+                    Binding::buffer(&buffers.partials),
+                    Binding::value(&params),
+                    Binding::value(&first),
+                ];
+                if seed.first.is_none() {
+                    let span = tracing::info_span!(
+                        "metal_registers_dispatch",
+                        kernel = "rw_native_message_geometry",
+                        gpu_s = tracing::field::Empty
+                    )
+                    .entered();
+                    let mut batch = Batch::new(&gpu.device)?;
+                    gpu.encode(
+                        &mut batch,
+                        "rw_native_message",
+                        &bindings,
+                        buffers.groups * THREADS,
+                    )?;
+                    self.topology.encode(gpu, &mut batch, &seed.entries)?;
+                    let elapsed = batch.commit_and_wait()?;
+                    let _ = span.record("gpu_s", elapsed.as_secs_f64());
+                    // SAFETY: the tracked geometry chain completed in the same
+                    // batch as the first message before any topology publication.
+                    unsafe {
+                        self.topology.complete(gpu)?;
+                    }
+                } else {
+                    gpu.dispatch("rw_native_message", &bindings, buffers.groups * THREADS)?;
+                }
             }
             Phase::Sparse(state) => {
                 let params = [
@@ -517,8 +483,8 @@ impl DeviceCycle {
                         state.codes(),
                         state.ra(),
                         state.wa(),
-                        Binding::buffer(&state.topology.device_masks),
-                        Binding::buffer(&state.topology.device_offsets),
+                        Binding::buffer(&state.topology.masks),
+                        Binding::buffer(&state.topology.offsets),
                         Binding::buffer(&state.inc),
                         Binding::buffer(&ra_lut),
                         Binding::buffer(&wa_lut),
@@ -526,6 +492,7 @@ impl DeviceCycle {
                         Binding::buffer(&buffers.e_out),
                         Binding::buffer(&buffers.partials),
                         Binding::value(&params),
+                        Binding::buffer(&state.topology.bases),
                     ],
                     buffers.groups * THREADS,
                 )?;
@@ -547,9 +514,12 @@ impl DeviceCycle {
         let ra = ra.read()?;
         let wa = wa.read()?;
         let mut entries = Vec::with_capacity(values.len());
-        for (row, &mask) in state.topology.masks.iter().enumerate() {
+        let masks = state.topology.masks.read()?;
+        let offsets = state.topology.offsets.read()?;
+        let bases = state.topology.bases.read()?;
+        for (row, &mask) in masks.iter().enumerate() {
             let mut mask = mask;
-            let mut index = state.topology.offsets[row] as usize;
+            let mut index = bases[row / THREADS] as usize + usize::from(offsets[row]);
             while mask != 0 {
                 let col = mask.trailing_zeros() as u8;
                 mask &= mask - 1;
@@ -570,10 +540,11 @@ impl DeviceCycle {
 }
 
 impl RegisterGpu {
-    fn dispatch(
-        &self,
+    fn encode<'a>(
+        &'a self,
+        batch: &mut Batch<'a>,
         name: &str,
-        bindings: &[Binding<'_>],
+        bindings: &[Binding<'a>],
         threads: usize,
     ) -> Result<(), MetalError> {
         if threads == 0 {
@@ -582,30 +553,35 @@ impl RegisterGpu {
         let _ = u32_shape(threads)?;
         let pipeline = self.library.pipeline(&host_name::<F>(name))?;
         let width = pipeline.thread_execution_width();
-        if width == 0
-            || !THREADS.is_multiple_of(width)
-            || THREADS / width > 32
-            || THREADS / width > width
-            || (name == "rw_sparse_bind_message_cooperative"
-                && (width < 8 || !width.is_multiple_of(8)))
+        if width != 32
             || pipeline.max_total_threads_per_threadgroup() < THREADS
             || pipeline.static_threadgroup_memory_length()
                 > self.device.limits().max_threadgroup_memory_length
         {
             return Err(invalid("unsupported SIMD reduction geometry"));
         }
+        // SAFETY: callers check extents; topology and field writers own disjoint
+        // outputs. Every dispatched lane participates in geometry/reduction barriers.
+        unsafe {
+            batch.dispatch_unchecked(pipeline, bindings, Grid::linear(threads, THREADS))?;
+        }
+        Ok(())
+    }
+
+    fn dispatch(
+        &self,
+        name: &str,
+        bindings: &[Binding<'_>],
+        threads: usize,
+    ) -> Result<(), MetalError> {
         let span = tracing::info_span!(
             "metal_registers_dispatch",
             kernel = name,
             gpu_s = tracing::field::Empty
-        );
-        let _span = span.enter();
+        )
+        .entered();
         let mut batch = Batch::new(&self.device)?;
-        // SAFETY: callers check 32-bit extents, topology offsets describe exact
-        // allocations, and shaders guard prefix loads and uniquely own outputs.
-        unsafe {
-            batch.dispatch_unchecked(pipeline, bindings, Grid::linear(threads, THREADS))?;
-        }
+        self.encode(&mut batch, name, bindings, threads)?;
         let time = batch.commit_and_wait()?;
         let _ = span.record("gpu_s", time.as_secs_f64());
         Ok(())

@@ -130,7 +130,7 @@ pub(super) enum SeedEntryProducer<'a> {
 }
 
 impl SeedEntryProducer<'_> {
-    #[cfg(any(feature = "parallel", feature = "metal"))]
+    #[cfg(feature = "parallel")]
     pub(super) fn len(&self) -> usize {
         match self {
             Self::Stored(entries) => entries.len(),
@@ -141,7 +141,7 @@ impl SeedEntryProducer<'_> {
 
     /// On success every slot is initialized, including the seed's explicit
     /// reserved byte. An error leaves an unspecified subset initialized.
-    #[cfg(any(feature = "parallel", feature = "metal"))]
+    #[cfg(feature = "parallel")]
     pub(super) fn write<F: JoltField>(
         &self,
         destination: &mut [MaybeUninit<SeedEntry>],
@@ -269,18 +269,9 @@ impl CollectRegisterEntries {
                 reason: "cycle count exceeds the seed entries' packed u32 row domain",
             });
         }
-        let mut retained = cycles;
+        let retained = Self::retained_cycles(witness, cycles)?;
+        #[cfg(feature = "parallel")]
         if let Some(access) = witness.random_access() {
-            if cycles <= access.cycles() {
-                let prefix = BundleAccess::<RegisterCycleRow>::View(&access)
-                    .constant_suffix_start(cycles)?;
-                if prefix < cycles
-                    && access.window::<RegisterCycleRow>(prefix)? == RegisterCycleRow::default()
-                {
-                    retained = prefix;
-                }
-            }
-            #[cfg(feature = "parallel")]
             if cycles <= access.cycles() {
                 return Self::collect_par(&access, retained, produce);
             }
@@ -308,6 +299,24 @@ impl CollectRegisterEntries {
             rd_indices,
             rd_inc,
         })
+    }
+
+    pub(super) fn retained_cycles<F: JoltField>(
+        witness: &dyn JoltWitnessPlane<F>,
+        cycles: usize,
+    ) -> Result<usize, KernelError<F>> {
+        if let Some(access) = witness.random_access() {
+            if cycles <= access.cycles() {
+                let prefix = BundleAccess::<RegisterCycleRow>::View(&access)
+                    .constant_suffix_start(cycles)?;
+                if prefix < cycles
+                    && access.window::<RegisterCycleRow>(prefix)? == RegisterCycleRow::default()
+                {
+                    return Ok(prefix);
+                }
+            }
+        }
+        Ok(cycles)
     }
 
     /// Two-pass parallel build: count and fill columns, then scatter entries.

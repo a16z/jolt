@@ -13,11 +13,14 @@ use jolt_metal::runtime::{
 use jolt_metal::shaders::FIELD_HEADERS;
 use jolt_metal::MetalError;
 
-use super::sparse::layout::SparseEntry;
-use super::sparse::{CoeffLut, SeedEntry};
+use super::sparse::layout::{SparseEntry, RA_RS1, RA_RS2, WA_HOT};
+use super::sparse::CoeffLut;
 use super::*;
 
 mod message;
+mod native;
+mod topology;
+use native::NativeRows;
 mod state;
 use message::RoundWeights;
 use state::DeviceCycle;
@@ -41,10 +44,14 @@ impl MetalRegistersReadWrite {
         for (name, source) in FIELD_HEADERS {
             spec = spec.source(name, source);
         }
+        spec = spec.source("registers_codes", &format!(
+            "#define REGISTER_RA_RS1 {RA_RS1}u\n#define REGISTER_RA_RS2 {RA_RS2}u\n#define REGISTER_WA_HOT {WA_HOT}u"
+        ));
         spec = spec.source("registers_sparse.metal", include_str!("metal/sparse.metal"));
         for name in [
-            "rw_seed_message",
-            "rw_seed_bind",
+            "rw_native_message",
+            "rw_native_geometry",
+            "rw_native_bind_message",
             "rw_sparse_message",
             "rw_sparse_bind",
             "rw_sparse_bind_message_cooperative",
@@ -85,11 +92,6 @@ impl MetalRegistersReadWrite {
     }
 }
 
-enum SeedStorage {
-    Host(Vec<SeedEntry>),
-    Device(DeviceBuffer<SeedEntry>),
-}
-
 struct RegisterGpu {
     device: Arc<Device>,
     library: ShaderLibrary,
@@ -104,76 +106,59 @@ impl PrepareKernel<F, RegistersReadWriteChecking<F>> for MetalRegistersReadWrite
     ) -> Result<Box<dyn SumcheckKernel<F, Relation = RegistersReadWriteChecking<F>>>, KernelError<F>>
     {
         let dimensions = inputs.relation.register_dimensions();
-        let admit =
-            dimensions.log_t() >= 5 && (1usize << dimensions.log_k()) <= u128::BITS as usize;
-        let prepared =
-            OptimizedRegistersReadWrite::prepare_state(session, witness, inputs, |producer| {
-                if !admit || producer.len() == 0 || producer.len() < self.min_rows {
-                    return producer.into_vec().map(SeedStorage::Host);
-                }
-                let allocation = tracing::info_span!("metal_registers_seed_allocate").entered();
-                let mut entries = DeviceBuffer::<MaybeUninit<SeedEntry>>::uninit(
-                    &self.gpu.device,
-                    producer.len(),
-                )
-                .map_err(compute_error)?;
-                drop(allocation);
-                let fill = tracing::info_span!("metal_registers_seed_fill").entered();
-                producer.write(entries.write_uninit().map_err(compute_error)?)?;
-                drop(fill);
-                // SAFETY: the canonical producer initialized every entry and
-                // its explicit reserved byte before returning success.
-                let mut entries = unsafe { entries.assume_init() }.map_err(compute_error)?;
-                let rows = entries
-                    .read()
-                    .map_err(compute_error)?
-                    .last()
-                    .map_or(0, |entry| entry.row as usize + 1);
-                if rows < self.min_rows {
-                    return Ok(SeedStorage::Host(
-                        entries.read().map_err(compute_error)?.to_vec(),
-                    ));
-                }
-                Ok(SeedStorage::Device(entries))
-            })?;
-        let (mut cpu, seed) = match prepared {
+        let cycles = 1usize << dimensions.log_t();
+        let access = witness.random_access();
+        let prefix = CollectRegisterEntries::retained_cycles(witness, cycles)?;
+        let peak = NativeRows::peak_bytes(prefix, dimensions.log_t());
+        let admit = (5..=32).contains(&dimensions.log_t())
+            && prefix
+                .checked_mul(3)
+                .is_some_and(|cells| u32::try_from(cells).is_ok())
+            && (1usize << dimensions.log_k()) <= 128
+            && ReadWriteOrder::new::<F>(dimensions)? == ReadWriteOrder::CycleFirst
+            && access
+                .as_ref()
+                .is_some_and(|source| source.cycles() >= cycles)
+            && prefix > 0
+            && prefix >= self.min_rows
+            && peak.is_some();
+        let capacity = if admit {
+            match self
+                .gpu
+                .device
+                .check_additional_peak(peak.unwrap_or(usize::MAX))
+            {
+                Ok(()) => true,
+                Err(MetalError::CapacityExceeded { .. }) => false,
+                Err(error) => return Err(compute_error(error).into()),
+            }
+        } else {
+            false
+        };
+        tracing::info!(
+            native_registers = capacity,
+            prefix,
+            additional_peak_bytes = peak,
+            "Metal registers source admission"
+        );
+        if !capacity {
+            return OptimizedRegistersReadWrite.prepare(session, witness, inputs);
+        }
+        let access = access.ok_or_else(|| compute_error(invalid("native source disappeared")))?;
+        let prepared = OptimizedRegistersReadWrite::prepare_with_collector(
+            session,
+            witness,
+            inputs,
+            |_, _| NativeRows::capture(&self.gpu, &access, prefix),
+        )?;
+        let (cpu, seed) = match prepared {
             PreparedReadWrite::Cycle { kernel, seed } => (kernel, seed),
             PreparedReadWrite::Address(cpu) => return Ok(Box::new(cpu)),
-        };
-        let SeedTransfer {
-            entries,
-            ra_lut,
-            wa_lut,
-            rd_inc,
-        } = seed;
-        let entries = match entries {
-            SeedStorage::Host(entries) => {
-                cpu.cycle = Some(
-                    SeedTransfer {
-                        entries,
-                        ra_lut,
-                        wa_lut,
-                        rd_inc,
-                    }
-                    .into_cycle(),
-                );
-                return Ok(cpu);
-            }
-            SeedStorage::Device(entries) => entries,
         };
         let state::PreparedDeviceCycle {
             cycle: device,
             increments,
-        } = DeviceCycle::prepare(
-            &self.gpu,
-            SeedTransfer {
-                entries,
-                ra_lut,
-                wa_lut,
-                rd_inc,
-            },
-        )
-        .map_err(compute_error)?;
+        } = DeviceCycle::prepare(&self.gpu, seed, dimensions.log_t()).map_err(compute_error)?;
         let increment_bytes = increments
             .lock()
             .map_err(|_| compute_error(invalid("increment source lock poisoned")))?
