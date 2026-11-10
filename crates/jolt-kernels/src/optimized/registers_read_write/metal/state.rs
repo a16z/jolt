@@ -703,7 +703,7 @@ impl DeviceCycle {
         batch.copy_buffer(&wa, &staged_wa)?;
         batch.copy_buffer(&state.inc, &increments)?;
         batch.copy_buffer(&state.topology.masks, &masks)?;
-        batch.commit_and_wait()?;
+        let _ = batch.commit_and_wait()?;
         // SAFETY: the completed tracked copies wrote every logical element;
         // all source planes were published only after their complete GPU writers.
         let (mut values, mut boundaries, mut staged_ra, mut staged_wa, mut increments, mut masks) = unsafe {
