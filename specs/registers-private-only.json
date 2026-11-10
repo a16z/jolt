@@ -1,0 +1,24 @@
+{
+  "status": "Private-only Registers candidate; source review pending, no execution",
+  "base_runtime": "fb1c4b7834163f0fe6edb577225faf65e41a9e50",
+  "ordinary_companion": "4192eec8b0e8b03594c1edcc9d1ec421df68a67a",
+  "scope": "Fresh exact-size GPU-written payloads and masks become private. No reuse, pool, arithmetic, shader, scheduling or transcript change.",
+  "shared_owners": [
+    "Canonical NativeRow and raw_inc uploads/carry",
+    "Topology u16 offsets (odd logical byte counts cannot use four-byte-aligned copy API)",
+    "Topology counts and CPU bases",
+    "LUT/equality uploads, message outputs, initialized inactive bindings"
+  ],
+  "handoff": {
+    "trigger": "Existing direct entries<=tail_entries or final cycle",
+    "copy": "After existing completed bind, one tracked batch copies values, boundaries, ra, wa, inc and masks to exact shared pending buffers. One additional completion; full-write publication then unchanged checked field reads/CPU construction. Zero lengths encode no copy.",
+    "bytes": "Shared copies64E+16I+16R. Old private planes64E+16I remain until restore completes; CPU entries E*sizeof(SparseEntry<F,F>) and increments16I coexist. Queued geometry, offsets and bases already charged in base.",
+    "admission": "NativeRows::peak_bytes adds a separate max phase: (128+sizeof(SparseEntry<F,F>))*min(cells(16),max(tail_entries,128))+64*ceil(P/16). R and I bounded independently of E, earliest direct width16. Existing64MiB scratch allowance covers minimum allocation rounding/headers. Actual runtime allocations remain checked.",
+    "failure": "Copy or completion error aborts without CPU fallback or partial publication. No new raw trace walk."
+  },
+  "evidence": {
+    "mach": "16 aligned timestamp rows: wait.90734s; preGPU.549485/GPU.356747/postGPU.001103; overlapping driver interval.543638. Supports experiment, does not identify residency or promise benefit.",
+    "tests": "Reuse existing sparse_metal_rounds_preserve_boundaries_and_lut_transition oracle normal+MTL; no new fixture. Root only.",
+    "performance": "Compare complete Registers prepare/rounds/handoff and full proof; no zeroing or allocation-only prediction."
+  }
+}

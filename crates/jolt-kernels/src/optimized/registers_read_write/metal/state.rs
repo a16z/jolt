@@ -44,23 +44,23 @@ impl PendingSparse {
             return Err(invalid("increment output exceeds dispatched topology rows"));
         }
         let entries = topology.entries;
-        let values = DeviceBuffer::uninit(&gpu.device, entries)?;
-        let boundaries = DeviceBuffer::uninit(&gpu.device, entries)?;
+        let values = DeviceBuffer::uninit_private(&gpu.device, entries)?;
+        let boundaries = DeviceBuffer::uninit_private(&gpu.device, entries)?;
         let coeffs = if direct {
             Coefficients::Direct {
-                ra: DeviceBuffer::uninit(&gpu.device, entries)?,
-                wa: DeviceBuffer::uninit(&gpu.device, entries)?,
+                ra: DeviceBuffer::uninit_private(&gpu.device, entries)?,
+                wa: DeviceBuffer::uninit_private(&gpu.device, entries)?,
                 unused_codes: DeviceBuffer::zeroed(&gpu.device, 1)?,
             }
         } else {
-            Coefficients::Indexed(DeviceBuffer::uninit(&gpu.device, entries)?)
+            Coefficients::Indexed(DeviceBuffer::uninit_private(&gpu.device, entries)?)
         };
         Ok(Self {
             topology,
             values,
             boundaries,
             coeffs,
-            inc: DeviceBuffer::uninit(&gpu.device, inc_len)?,
+            inc: DeviceBuffer::uninit_private(&gpu.device, inc_len)?,
         })
     }
     /// The caller must have completed a native bind/message, sparse bind or cooperative
@@ -501,20 +501,50 @@ impl DeviceCycle {
         buffers.totals()
     }
 
-    pub(super) fn restore(self) -> Result<CycleState<F>, MetalError> {
+    pub(super) fn restore(self, gpu: &RegisterGpu) -> Result<CycleState<F>, MetalError> {
         let _span = tracing::info_span!("metal_registers_restore").entered();
         let Phase::Sparse(mut state) = self.phase else {
             return Err(invalid("CPU restoration before sparse materialization"));
         };
-        let Coefficients::Direct { mut ra, mut wa, .. } = state.coeffs else {
+        let Coefficients::Direct { ra, wa, .. } = state.coeffs else {
             return Err(invalid("CPU restoration before LUT transition"));
         };
-        let values = state.values.read()?;
-        let boundaries = state.boundaries.read()?;
-        let ra = ra.read()?;
-        let wa = wa.read()?;
+        // Payloads and masks are GPU-only until this bounded handoff. Offsets
+        // stay shared because an odd u16 prefix is not a four-byte blit extent.
+        let values = DeviceBuffer::<MaybeUninit<F>>::uninit(&gpu.device, state.values.len())?;
+        let boundaries =
+            DeviceBuffer::<MaybeUninit<[u64; 2]>>::uninit(&gpu.device, state.boundaries.len())?;
+        let staged_ra = DeviceBuffer::<MaybeUninit<F>>::uninit(&gpu.device, ra.len())?;
+        let staged_wa = DeviceBuffer::<MaybeUninit<F>>::uninit(&gpu.device, wa.len())?;
+        let increments = DeviceBuffer::<MaybeUninit<F>>::uninit(&gpu.device, state.inc.len())?;
+        let masks =
+            DeviceBuffer::<MaybeUninit<u128>>::uninit(&gpu.device, state.topology.masks.len())?;
+        let mut batch = Batch::new(&gpu.device)?;
+        batch.copy_buffer(&state.values, &values)?;
+        batch.copy_buffer(&state.boundaries, &boundaries)?;
+        batch.copy_buffer(&ra, &staged_ra)?;
+        batch.copy_buffer(&wa, &staged_wa)?;
+        batch.copy_buffer(&state.inc, &increments)?;
+        batch.copy_buffer(&state.topology.masks, &masks)?;
+        batch.commit_and_wait()?;
+        // SAFETY: the completed tracked copies wrote every logical element;
+        // all source planes were published only after their complete GPU writers.
+        let (mut values, mut boundaries, mut staged_ra, mut staged_wa, mut increments, mut masks) = unsafe {
+            (
+                values.assume_init()?,
+                boundaries.assume_init()?,
+                staged_ra.assume_init()?,
+                staged_wa.assume_init()?,
+                increments.assume_init()?,
+                masks.assume_init()?,
+            )
+        };
+        let values = values.read()?;
+        let boundaries = boundaries.read()?;
+        let ra = staged_ra.read()?;
+        let wa = staged_wa.read()?;
         let mut entries = Vec::with_capacity(values.len());
-        let masks = state.topology.masks.read()?;
+        let masks = masks.read()?;
         let offsets = state.topology.offsets.read()?;
         let bases = state.topology.bases.read()?;
         for (row, &mask) in masks.iter().enumerate() {
@@ -535,7 +565,10 @@ impl DeviceCycle {
                 index += 1;
             }
         }
-        Ok(CycleState::from_direct(entries, state.inc.read()?.to_vec()))
+        Ok(CycleState::from_direct(
+            entries,
+            increments.read()?.to_vec(),
+        ))
     }
 }
 

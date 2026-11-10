@@ -109,7 +109,7 @@ impl PrepareKernel<F, RegistersReadWriteChecking<F>> for MetalRegistersReadWrite
         let cycles = 1usize << dimensions.log_t();
         let access = witness.random_access();
         let prefix = CollectRegisterEntries::retained_cycles(witness, cycles)?;
-        let peak = NativeRows::peak_bytes(prefix, dimensions.log_t());
+        let peak = NativeRows::peak_bytes(prefix, dimensions.log_t(), self.tail_entries);
         let admit = (5..=32).contains(&dimensions.log_t())
             && prefix
                 .checked_mul(3)
@@ -218,7 +218,7 @@ impl ProveRounds<F> for MetalRegisterKernel {
                     .map_err(compute_error)?;
                 fused_message = bound.message;
                 if bound.cycle.ready_for_cpu(self.tail_entries) || final_cycle {
-                    self.cpu.cycle = Some(bound.cycle.restore().map_err(compute_error)?);
+                    self.cpu.cycle = Some(bound.cycle.restore(&self.gpu).map_err(compute_error)?);
                 } else {
                     self.device = Some(bound.cycle);
                 }

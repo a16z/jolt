@@ -42,7 +42,7 @@ pub(super) struct NativeRows {
 impl NativeRows {
     /// Additional peak, not a sum of disjoint phases. Exact GPU cell counts
     /// size the actual allocations; this bound permits CPU admission beforehand.
-    pub(super) fn peak_bytes(prefix: usize, log_t: usize) -> Option<usize> {
+    pub(super) fn peak_bytes(prefix: usize, log_t: usize, tail_entries: usize) -> Option<usize> {
         let claims_and_carry = prefix.checked_mul(3 * size_of::<Option<u8>>() + 16)?;
         let mut geometry = 0usize;
         let mut rows = prefix.div_ceil(4);
@@ -81,7 +81,16 @@ impl NativeRows {
             peak = peak.max(old_bytes.checked_add(next_bytes)?.checked_add(increments)?);
             width = next;
         }
-        base.checked_add(peak)
+        // Direct handoff starts no earlier than width16. Entry count alone
+        // does not bound the topology or increment prefixes. Charge old private
+        // planes, exact shared copies and CPU reconstruction simultaneously;
+        // shared offsets/bases and all queued geometry are already in base.
+        let rows = prefix.div_ceil(16);
+        let entries = cells(16)?.min(tail_entries.max(128));
+        let handoff = entries
+            .checked_mul(128usize.checked_add(size_of::<SparseEntry<F, F>>())?)?
+            .checked_add(rows.checked_mul(64)?)?;
+        base.checked_add(peak.max(handoff))
     }
 
     pub(super) fn capture(

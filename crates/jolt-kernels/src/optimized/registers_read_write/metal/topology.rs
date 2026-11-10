@@ -33,7 +33,7 @@ impl TopologyQueue {
         let mut rows = prefix.div_ceil(4);
         for _ in 2..=log_t {
             levels.push(PendingLevel {
-                masks: DeviceBuffer::uninit(&gpu.device, rows)?,
+                masks: DeviceBuffer::uninit_private(&gpu.device, rows)?,
                 offsets: DeviceBuffer::uninit(&gpu.device, rows)?,
                 counts: DeviceBuffer::uninit(&gpu.device, rows.div_ceil(THREADS))?,
                 params: [
