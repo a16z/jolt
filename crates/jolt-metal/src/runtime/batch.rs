@@ -188,7 +188,7 @@ impl<'a> Batch<'a> {
                 reason: "macOS buffer copies require a multiple of four bytes",
             });
         }
-        if std::ptr::eq(&source.access, &destination.access) {
+        if std::ptr::eq(&raw const source.access, &raw const destination.access) {
             return Err(MetalError::InvalidBatch {
                 reason: "copy requires distinct allocations",
             });
