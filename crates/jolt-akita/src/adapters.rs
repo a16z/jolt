@@ -401,10 +401,12 @@ impl AkitaProverSetup {
         mut self,
         create: impl FnOnce(
             Arc<AkitaExpandedSetup<AkitaField>>,
+            AkitaOneHotFamily,
         ) -> Result<Arc<dyn TraceOneHotComputeKernel>, AkitaError>,
     ) -> Result<Self, OpeningsError> {
         let expanded = Arc::clone(&self.one_hot_backend()?.0.expanded);
-        self.trace_compute_kernel = Some(create(expanded).map_err(akita_error)?);
+        self.trace_compute_kernel =
+            Some(create(expanded, self.verifier.one_hot_family()).map_err(akita_error)?);
         Ok(self)
     }
 

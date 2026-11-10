@@ -1246,8 +1246,9 @@ fn prove_workload(
     #[cfg(feature = "metal")]
     let pcs_setup = if use_metal {
         use jolt_kernels::MetalTraceCompute;
-        pcs_setup
-            .with_trace_compute_kernel(|expanded| Ok(Arc::new(MetalTraceCompute::new(expanded)?)))?
+        pcs_setup.with_trace_compute_kernel(|expanded, family| {
+            Ok(Arc::new(MetalTraceCompute::new(expanded, family)?))
+        })?
     } else {
         pcs_setup
     };

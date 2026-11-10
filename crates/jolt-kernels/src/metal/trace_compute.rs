@@ -4,21 +4,21 @@ use std::{
 };
 
 use akita_error::{checked, AkitaError};
-use akita_metal::onehot::{DeviceK16Sources, OneHotCommitShape};
+use akita_metal::onehot::{DeviceK16Sources, DeviceK256Sources, OneHotCommitShape, OneHotSources};
 use akita_metal::onehot_fold::{OneHotFoldChallenge, OneHotFoldShape, OneHotFoldWorkspace};
 use akita_metal::onehot_ntt::{DeviceOneHotNttKey, OneHotNttWorkspace, SharedKeyNttWorkspace};
 use akita_metal::onehot_packing::{OneHotPackingShape, OneHotPackingWorkspace};
+use akita_metal::onehot_panel::{self, OneHotPanelWorkspace, RawDeviceOneHotPanelKey};
 use akita_metal::{AkitaMetal, AkitaMetalError};
 use akita_pcs::custom_source::CommitInnerPlan;
 use akita_types::{AkitaExpandedSetup, RingVec};
 use jolt_akita::{
-    AkitaField, TraceOneHotComputeKernel, TraceOneHotFoldPlan, TraceOneHotPackingPlan,
-    TraceOneHotRows,
+    AkitaField, AkitaOneHotFamily, TraceOneHotComputeKernel, TraceOneHotFoldPlan,
+    TraceOneHotPackingPlan, TraceOneHotRows,
 };
 use jolt_field::Zero;
+use jolt_metal::runtime::DeviceBuffer;
 
-const D: usize = 512;
-const K: usize = 16;
 // Target logical window size. Source initialization uses bounded worker scratch.
 const STAGING_BYTES: usize = 1 << 28;
 // At most 1/16 of the device's recommended working set, capped at 8 GiB.
@@ -35,7 +35,8 @@ pub struct MetalTraceCompute {
 struct MetalTraceSetup {
     expanded: Arc<AkitaExpandedSetup<AkitaField>>,
     metal: AkitaMetal,
-    key: Mutex<Option<(usize, DeviceOneHotNttKey)>>,
+    family: AkitaOneHotFamily,
+    key: Mutex<Option<PreparedTraceKey>>,
 }
 
 struct ProofTraceSources {
@@ -44,19 +45,65 @@ struct ProofTraceSources {
     windows: Mutex<Option<RetainedWindows>>,
 }
 
+enum TraceSources {
+    K16(DeviceK16Sources),
+    K256(DeviceK256Sources),
+}
+
+impl TraceSources {
+    fn view(&self) -> OneHotSources<'_> {
+        match self {
+            Self::K16(source) => source.into(),
+            Self::K256(source) => source.into(),
+        }
+    }
+}
+
+enum PreparedKey {
+    Ntt(DeviceOneHotNttKey),
+    Raw(DeviceBuffer<AkitaField>),
+}
+
+struct PreparedTraceKey {
+    len: usize,
+    degree: usize,
+    key: PreparedKey,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SourceGeometry {
+    k: usize,
+    degree: usize,
+    positions: usize,
+    blocks: usize,
+}
+
+impl SourceGeometry {
+    fn rows_per_block(self) -> Result<usize, AkitaError> {
+        checked::product([self.positions, self.degree])
+            .and_then(|fields| checked::exact_div(fields, self.k))
+            .filter(|rows| *rows > 0)
+            .ok_or_else(|| compute_error("source block rows overflow or are fractional"))
+    }
+}
+
 struct RetainedWindows {
-    rows_per_block: usize,
-    windows: Vec<(usize, DeviceK16Sources)>,
+    geometry: SourceGeometry,
+    windows: Vec<(usize, TraceSources)>,
 }
 
 impl ProofTraceSources {
-    fn new(rows: &Arc<dyn TraceOneHotRows>, limit: usize) -> Result<Self, AkitaError> {
+    fn new(rows: &Arc<dyn TraceOneHotRows>, k: usize, limit: usize) -> Result<Self, AkitaError> {
         let prefix = rows.nonzero_prefix_len();
         let columns = rows.num_columns();
         let bytes = checked::product([prefix, columns])
             .and_then(|hot| {
-                checked::product([prefix.div_ceil(32), columns])
-                    .and_then(|kinds| checked::sum([hot, kinds]))
+                let metadata = if k == 256 {
+                    checked::product([prefix, size_of::<u64>()])
+                } else {
+                    checked::product([prefix.div_ceil(32), columns])
+                };
+                metadata.and_then(|metadata| checked::sum([hot, metadata]))
             })
             .ok_or_else(|| compute_error("retained selector size overflows"))?;
         let retained_bytes = (bytes <= limit).then_some(bytes);
@@ -94,10 +141,14 @@ impl fmt::Debug for MetalTraceCompute {
 }
 
 impl MetalTraceCompute {
-    pub fn new(expanded: Arc<AkitaExpandedSetup<AkitaField>>) -> Result<Self, AkitaError> {
+    pub fn new(
+        expanded: Arc<AkitaExpandedSetup<AkitaField>>,
+        family: AkitaOneHotFamily,
+    ) -> Result<Self, AkitaError> {
         Ok(Self {
             shared: Arc::new(MetalTraceSetup {
                 expanded,
+                family,
                 metal: AkitaMetal::new().map_err(compute_error)?,
                 key: Mutex::new(None),
             }),
@@ -105,29 +156,52 @@ impl MetalTraceCompute {
         })
     }
 
+    fn supports(&self, k: usize, degree: usize) -> bool {
+        k == self.shared.family.k()
+            && matches!(
+                (self.shared.family, degree),
+                (AkitaOneHotFamily::K16, 512)
+                    | (AkitaOneHotFamily::K256, 512)
+                    | (AkitaOneHotFamily::K256SmallRing, 128)
+            )
+    }
+
     fn pack_rows(
         &self,
         rows: &dyn TraceOneHotRows,
         first_row: usize,
         window_rows: usize,
-    ) -> Result<DeviceK16Sources, AkitaError> {
+    ) -> Result<TraceSources, AkitaError> {
         let columns = rows.num_columns();
         let stored_rows = rows
             .nonzero_prefix_len()
             .saturating_sub(first_row)
             .min(window_rows);
-        DeviceK16Sources::from_row_major_producer(
-            &self.shared.metal,
-            columns,
-            stored_rows,
-            window_rows,
-            |offset, selected, masks| {
-                let row = checked::sum([first_row, offset])
-                    .ok_or_else(|| AkitaMetalError::Shape("trace row offset overflows".into()))?;
-                rows.fill_rows_with_masks(row, selected, masks);
-                Ok(())
-            },
-        )
+        let fill = |offset, selected: &mut [u8], masks: &mut [u64]| {
+            let row = checked::sum([first_row, offset])
+                .ok_or_else(|| AkitaMetalError::Shape("trace row offset overflows".into()))?;
+            rows.fill_rows_with_masks(row, selected, masks);
+            Ok(())
+        };
+        match self.shared.family.k() {
+            16 => DeviceK16Sources::from_row_major_producer(
+                &self.shared.metal,
+                columns,
+                stored_rows,
+                window_rows,
+                fill,
+            )
+            .map(TraceSources::K16),
+            256 => DeviceK256Sources::from_row_major_producer(
+                &self.shared.metal,
+                columns,
+                stored_rows,
+                window_rows,
+                fill,
+            )
+            .map(TraceSources::K256),
+            _ => return Err(compute_error("unsupported setup one-hot family")),
+        }
         .map_err(compute_error)
     }
 }
@@ -147,7 +221,11 @@ impl TraceOneHotComputeKernel for MetalTraceCompute {
         let limit =
             usize::try_from(MAX_RETAINED_SOURCE_BYTES.min(device_limit)).unwrap_or(usize::MAX);
         Ok(Arc::new(Self {
-            source: Some(ProofTraceSources::new(&rows, limit)?),
+            source: Some(ProofTraceSources::new(
+                &rows,
+                self.shared.family.k(),
+                limit,
+            )?),
             shared: Arc::clone(&self.shared),
         }))
     }
@@ -163,34 +241,40 @@ impl TraceOneHotComputeKernel for MetalTraceCompute {
         };
         source.check_owner(rows)?;
         let shape = OneHotPackingShape {
+            one_hot_k,
+            ring_dimension: plan.ring_dimension(),
             num_positions: plan.num_positions(),
             blocks_per_column: plan.blocks_per_column(),
             num_columns: rows.num_columns(),
             subring_dimension: plan.subring_dimension(),
         };
-        if one_hot_k != K
-            || plan.ring_dimension() != D
+        if !self.supports(one_hot_k, plan.ring_dimension())
             || !shape.is_supported()
             || plan.segment_rings() < plan.num_positions()
             || !plan.segment_rings().is_multiple_of(plan.num_positions())
         {
             return Ok(None);
         }
-        let rows_per_block = checked::product([plan.num_positions(), D / K])
-            .ok_or_else(|| compute_error("packing block size overflows"))?;
+        let geometry = SourceGeometry {
+            k: one_hot_k,
+            degree: plan.ring_dimension(),
+            positions: plan.num_positions(),
+            blocks: plan.blocks_per_column(),
+        };
         let cache = source
             .windows
             .lock()
             .map_err(|_| compute_error("source cache lock poisoned"))?;
-        let Some(retained) = cache
-            .as_ref()
-            .filter(|cache| cache.rows_per_block == rows_per_block)
-        else {
+        let Some(retained) = cache.as_ref().filter(|cache| cache.geometry == geometry) else {
             return Ok(None);
         };
         let _span = tracing::info_span!(
             "metal_trace_coefficient_packing",
-            resident_windows = retained.windows.len()
+            resident_windows = retained.windows.len(),
+            one_hot_k,
+            ring_dimension = plan.ring_dimension(),
+            positions = plan.num_positions(),
+            blocks = plan.blocks_per_column()
         )
         .entered();
         let mut workspace = OneHotPackingWorkspace::new(
@@ -209,7 +293,7 @@ impl TraceOneHotComputeKernel for MetalTraceCompute {
             );
             let _dispatch = dispatch.enter();
             let gpu_time = workspace
-                .accumulate(sources, *first_block)
+                .accumulate(sources.view(), *first_block)
                 .map_err(compute_error)?;
             let _ = dispatch.record("gpu_s", gpu_time.as_secs_f64());
         }
@@ -233,8 +317,7 @@ impl TraceOneHotComputeKernel for MetalTraceCompute {
         if let Some(source) = &self.source {
             source.check_owner(rows)?;
         }
-        if one_hot_k != K
-            || plan.ring_dimension() != D
+        if !self.supports(one_hot_k, plan.ring_dimension())
             || plan.segment_rings() < plan.num_positions()
             || !plan.segment_rings().is_multiple_of(plan.num_positions())
         {
@@ -268,7 +351,14 @@ impl TraceOneHotComputeKernel for MetalTraceCompute {
                 return Ok(None);
             }
         }
-        let _span = tracing::info_span!("metal_trace_decompose_fold").entered();
+        let _span = tracing::info_span!(
+            "metal_trace_decompose_fold",
+            one_hot_k,
+            ring_dimension = plan.ring_dimension(),
+            positions = plan.num_positions(),
+            blocks = plan.blocks_per_column()
+        )
+        .entered();
         let challenges: Vec<_> = plan
             .challenges()
             .iter()
@@ -278,12 +368,19 @@ impl TraceOneHotComputeKernel for MetalTraceCompute {
             })
             .collect();
         let shape = OneHotFoldShape {
+            one_hot_k,
+            ring_dimension: plan.ring_dimension(),
             num_positions: plan.num_positions(),
             blocks_per_column: plan.blocks_per_column(),
             num_columns: columns,
         };
-        let rows_per_block = checked::product([plan.num_positions(), D / K])
-            .ok_or_else(|| compute_error("fold block size overflows"))?;
+        let geometry = SourceGeometry {
+            k: one_hot_k,
+            degree: plan.ring_dimension(),
+            positions: plan.num_positions(),
+            blocks: plan.blocks_per_column(),
+        };
+        let rows_per_block = geometry.rows_per_block()?;
         let retained = self
             .source
             .as_ref()
@@ -296,16 +393,16 @@ impl TraceOneHotComputeKernel for MetalTraceCompute {
             })
             .transpose()?
             .flatten()
-            .filter(|cache| cache.rows_per_block == rows_per_block);
+            .filter(|cache| cache.geometry == geometry);
         let mut workspace =
             OneHotFoldWorkspace::new(&self.shared.metal, shape, &challenges, plan.chunk_ranges())
                 .map_err(compute_error)?;
-        let mut accumulate = |sources: &DeviceK16Sources, first_block| {
+        let mut accumulate = |sources: &TraceSources, first_block| {
             let dispatch =
                 tracing::info_span!("metal_trace_fold_dispatch", gpu_s = tracing::field::Empty);
             let _dispatch = dispatch.enter();
             let gpu_time = workspace
-                .accumulate(sources, first_block)
+                .accumulate(sources.view(), first_block)
                 .map_err(compute_error)?;
             let _ = dispatch.record("gpu_s", gpu_time.as_secs_f64());
             Ok::<_, AkitaError>(())
@@ -349,8 +446,7 @@ impl TraceOneHotComputeKernel for MetalTraceCompute {
         // Retained sources may be imported by another backend. Only this
         // owner may use the cached key; all other owners use their CPU path.
         if !std::ptr::eq(expanded, self.shared.expanded.as_ref())
-            || one_hot_k != K
-            || plan.ring_dimension != D
+            || !self.supports(one_hot_k, plan.ring_dimension)
         {
             return Ok(None);
         }
@@ -372,7 +468,8 @@ impl TraceOneHotComputeKernel for MetalTraceCompute {
         let prefix = rows.nonzero_prefix_len();
         if !(1..=64).contains(&columns)
             || prefix > logical_rows
-            || !logical_rows.is_multiple_of(D / K)
+            || checked::product([logical_rows, one_hot_k])
+                .is_none_or(|fields| !fields.is_multiple_of(plan.ring_dimension))
             || !plan.num_positions_per_block.is_power_of_two()
             || plan.n_a == 0
             || plan.num_digits_inner == 0
@@ -381,8 +478,13 @@ impl TraceOneHotComputeKernel for MetalTraceCompute {
                 "invalid Metal trace commitment geometry".into(),
             ));
         }
-        let rows_per_block = checked::product([plan.num_positions_per_block, D / K])
-            .ok_or_else(|| AkitaError::InvalidInput("trace block size overflows".into()))?;
+        let geometry = SourceGeometry {
+            k: one_hot_k,
+            degree: plan.ring_dimension,
+            positions: plan.num_positions_per_block,
+            blocks: plan.num_live_blocks,
+        };
+        let rows_per_block = geometry.rows_per_block()?;
         if logical_rows.div_ceil(rows_per_block) != plan.num_live_blocks {
             return Err(AkitaError::InvalidInput(
                 "trace commitment live-block extent disagrees with its columns".into(),
@@ -390,7 +492,7 @@ impl TraceOneHotComputeKernel for MetalTraceCompute {
         }
         let active_a_cols = checked::product([plan.num_positions_per_block, plan.num_digits_inner])
             .ok_or_else(|| AkitaError::InvalidSetup("active A width overflows".into()))?;
-        let key_len = checked::product([plan.n_a, active_a_cols, D])
+        let key_len = checked::product([plan.n_a, active_a_cols, plan.ring_dimension])
             .ok_or_else(|| AkitaError::InvalidSetup("active A prefix overflows".into()))?;
         let key_coefficients = expanded
             .shared_matrix()
@@ -402,7 +504,7 @@ impl TraceOneHotComputeKernel for MetalTraceCompute {
             active_a_cols,
             num_digits_inner: plan.num_digits_inner,
         };
-        let block_coefficients = checked::product([plan.n_a, D])
+        let block_coefficients = checked::product([plan.n_a, plan.ring_dimension])
             .ok_or_else(|| AkitaError::InvalidInput("commitment block size overflows".into()))?;
         let output_len = checked::product([plan.num_live_blocks, block_coefficients])
             .ok_or_else(|| AkitaError::InvalidInput("commitment output size overflows".into()))?;
@@ -425,7 +527,7 @@ impl TraceOneHotComputeKernel for MetalTraceCompute {
             .as_ref()
             .and_then(|source| source.retained_bytes)
             .map(|_| RetainedWindows {
-                rows_per_block,
+                geometry,
                 windows: Vec::new(),
             });
         let mut cached = self
@@ -433,21 +535,40 @@ impl TraceOneHotComputeKernel for MetalTraceCompute {
             .key
             .lock()
             .map_err(|_| compute_error("key cache lock poisoned"))?;
-        if cached.as_ref().is_none_or(|(len, _)| *len != key_len) {
-            let _prepare = tracing::info_span!("metal_trace_commit_prepare_key").entered();
-            *cached = Some((
-                key_len,
-                DeviceOneHotNttKey::new(&self.shared.metal, key_coefficients)
-                    .map_err(compute_error)?,
-            ));
+        if one_hot_k == 256 && !onehot_panel::supports_shape(plan.ring_dimension, shape) {
+            return Ok(None);
         }
-        let (_, key) = cached
+        if cached
             .as_ref()
-            .ok_or_else(|| compute_error("missing prepared key"))?;
+            .is_none_or(|cached| cached.len != key_len || cached.degree != plan.ring_dimension)
+        {
+            let _prepare = tracing::info_span!("metal_trace_commit_prepare_key").entered();
+            let key = if one_hot_k == 16 {
+                PreparedKey::Ntt(
+                    DeviceOneHotNttKey::new(&self.shared.metal, key_coefficients)
+                        .map_err(compute_error)?,
+                )
+            } else {
+                PreparedKey::Raw(
+                    DeviceBuffer::from_slice(self.shared.metal.device(), key_coefficients)
+                        .map_err(compute_error)?,
+                )
+            };
+            *cached = Some(PreparedTraceKey {
+                len: key_len,
+                degree: plan.ring_dimension,
+                key,
+            });
+        }
+        let key = &cached
+            .as_ref()
+            .ok_or_else(|| compute_error("missing prepared key"))?
+            .key;
         let blocks_per_window = staging_blocks(rows_per_block, columns)?;
         let active_blocks = prefix.div_ceil(rows_per_block);
         let mut workspace = OneHotNttWorkspace::new(&self.shared.metal);
         let mut shared_workspace = SharedKeyNttWorkspace::new(&self.shared.metal);
+        let mut panel_workspace = OneHotPanelWorkspace::new(&self.shared.metal);
         for first_block in (0..active_blocks).step_by(blocks_per_window) {
             let blocks = blocks_per_window.min(active_blocks - first_block);
             let first_row = first_block * rows_per_block;
@@ -458,21 +579,41 @@ impl TraceOneHotComputeKernel for MetalTraceCompute {
             let dispatch = tracing::info_span!(
                 "metal_trace_commit_dispatch",
                 first_block,
+                one_hot_k,
+                ring_dimension = plan.ring_dimension,
+                positions = plan.num_positions_per_block,
+                columns,
                 window_blocks = blocks,
                 algorithm = tracing::field::Empty,
                 gpu_s = tracing::field::Empty
             );
             let _dispatch = dispatch.enter();
-            let (result, gpu_time, algorithm) = if let Some((result, gpu_time)) = shared_workspace
-                .try_commit(key, &sources, shape)
-                .map_err(compute_error)?
-            {
-                (result, gpu_time, "shared_key")
-            } else {
-                let (result, gpu_time) = workspace
-                    .commit(key, &sources, shape)
-                    .map_err(compute_error)?;
-                (result, gpu_time, "fused_ntt")
+            let (result, gpu_time, algorithm) = match (key, &sources) {
+                (PreparedKey::Ntt(key), TraceSources::K16(sources)) => {
+                    if let Some((result, gpu_time)) = shared_workspace
+                        .try_commit(key, sources, shape)
+                        .map_err(compute_error)?
+                    {
+                        (result, gpu_time, "shared_key")
+                    } else {
+                        let (result, gpu_time) = workspace
+                            .commit(key, sources, shape)
+                            .map_err(compute_error)?;
+                        (result, gpu_time, "fused_ntt")
+                    }
+                }
+                (PreparedKey::Raw(key), TraceSources::K256(sources)) => {
+                    let key = RawDeviceOneHotPanelKey::new(key, plan.ring_dimension)
+                        .map_err(compute_error)?;
+                    let Some((result, gpu_time)) = panel_workspace
+                        .try_commit(&key, sources, shape)
+                        .map_err(compute_error)?
+                    else {
+                        return Ok(None);
+                    };
+                    (result, gpu_time, "k256_radix26_panel")
+                }
+                _ => return Err(compute_error("prepared key and source family disagree")),
             };
             let _ = dispatch.record("algorithm", algorithm);
             let _ = dispatch.record("gpu_s", gpu_time.as_secs_f64());
@@ -496,7 +637,9 @@ impl TraceOneHotComputeKernel for MetalTraceCompute {
         }
         let output = output
             .into_iter()
-            .map(|coefficients| RingVec::from_coeffs_with_ring_dim(coefficients, D))
+            .map(|coefficients| {
+                RingVec::from_coeffs_with_ring_dim(coefficients, plan.ring_dimension)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         if let Some(cache) = &mut retained_cache {
             **cache = retained;
@@ -541,11 +684,13 @@ mod tests {
         let rows: Arc<dyn TraceOneHotRows> = Arc::new(Rows);
         let other: Arc<dyn TraceOneHotRows> = Arc::new(Rows);
         // 33 selectors and two ring kinds; the implicit suffix costs no bytes.
-        let retained = ProofTraceSources::new(&rows, 35)?;
+        let retained = ProofTraceSources::new(&rows, 16, 35)?;
         assert_eq!(retained.retained_bytes, Some(35));
         assert!(retained.check_owner(rows.as_ref()).is_ok());
         assert!(retained.check_owner(other.as_ref()).is_err());
-        assert!(ProofTraceSources::new(&rows, 34)?.retained_bytes.is_none());
+        assert!(ProofTraceSources::new(&rows, 16, 34)?
+            .retained_bytes
+            .is_none());
         drop(rows);
         assert!(retained.owner.upgrade().is_none());
         Ok(())
