@@ -8,6 +8,7 @@
 //! into the setup's immutable catalog; runtime proving and verification never
 //! plan schedules.
 
+use crate::AkitaOneHotFamily;
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 
@@ -144,10 +145,10 @@ impl GroupedScheduleParams {
         dense_catalog: &ValidatedScheduleCatalog,
         full_dense_catalog: &ValidatedScheduleCatalog,
         one_hot_catalog: &ValidatedScheduleCatalog,
-        one_hot_k: usize,
+        kind: AkitaOneHotFamily,
         profile: AkitaChunkProfile,
     ) -> Result<ValidatedScheduleCatalog, GroupedScheduleError> {
-        let family = OneHotFamily::from_parts(one_hot_k, profile)?;
+        let family = OneHotFamily::new(kind, profile)?;
         family.validate_num_vars(
             self.final_group.num_vars(),
             self.final_group.num_polynomials(),
@@ -160,7 +161,7 @@ impl GroupedScheduleParams {
                 full_dense_catalog,
                 &catalog,
                 self,
-                one_hot_k,
+                kind.k(),
             )?;
             Ok(extend_catalog::<Cfg>(&catalog, &rows)?)
         })
@@ -475,7 +476,13 @@ mod tests {
             );
             for requested in [AkitaChunkProfile::new(2, 3), AkitaChunkProfile::new(8, 3)] {
                 let error = params
-                    .extend_catalog(&dense, &full_dense, &base, AKITA_ONE_HOT_K16, requested)
+                    .extend_catalog(
+                        &dense,
+                        &full_dense,
+                        &base,
+                        AkitaOneHotFamily::K16,
+                        requested,
+                    )
                     .unwrap_err();
                 assert!(matches!(
                     error,
@@ -483,7 +490,7 @@ mod tests {
                 ));
             }
             let admitted = params
-                .extend_catalog(&dense, &full_dense, &base, AKITA_ONE_HOT_K16, profile)
+                .extend_catalog(&dense, &full_dense, &base, AkitaOneHotFamily::K16, profile)
                 .unwrap();
             assert_eq!(admitted.policy().witness_chunk, profile.witness_cfg());
             let precommitteds = advice
@@ -523,7 +530,13 @@ mod tests {
                 PolynomialGroupLayout::singleton(arity),
             );
             let extended = params
-                .extend_catalog(&dense, &full_dense, &catalog, AKITA_ONE_HOT_K16, profile)
+                .extend_catalog(
+                    &dense,
+                    &full_dense,
+                    &catalog,
+                    AkitaOneHotFamily::K16,
+                    profile,
+                )
                 .unwrap();
             for row in catalog.rows() {
                 let key = ScheduleLookupKey {
@@ -558,7 +571,13 @@ mod tests {
                     PolynomialGroupLayout::new(final_arity, 1),
                 );
                 let error = params
-                    .extend_catalog(&dense, &full_dense, &base, k, AkitaChunkProfile::new(1, 0))
+                    .extend_catalog(
+                        &dense,
+                        &full_dense,
+                        &base,
+                        AkitaOneHotFamily::for_k(k).unwrap(),
+                        AkitaChunkProfile::new(1, 0),
+                    )
                     .unwrap_err();
                 assert!(matches!(
                     error,
@@ -590,7 +609,13 @@ mod tests {
                             PolynomialGroupLayout::new(final_num_vars, num_polys),
                         );
                         let catalog = params
-                            .extend_catalog(&dense, &full_dense, &base, AKITA_ONE_HOT_K16, profile)
+                            .extend_catalog(
+                                &dense,
+                                &full_dense,
+                                &base,
+                                AkitaOneHotFamily::K16,
+                                profile,
+                            )
                             .unwrap();
                         let key = ScheduleLookupKey {
                             root_accumulated_setup_prefix_len: 0,
@@ -646,7 +671,13 @@ mod tests {
                         PolynomialGroupLayout::new(final_num_vars, 1),
                     );
                     let catalog = params
-                        .extend_catalog(&dense, &full_dense, &base, one_hot_k, profile)
+                        .extend_catalog(
+                            &dense,
+                            &full_dense,
+                            &base,
+                            AkitaOneHotFamily::for_k(one_hot_k).unwrap(),
+                            profile,
+                        )
                         .unwrap();
                     for mut precommitteds in
                         [vec![producers[0]], vec![producers[1]], producers.to_vec()]

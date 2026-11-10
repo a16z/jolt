@@ -7,7 +7,9 @@
 //!
 //! # Verifier setup wire compatibility
 //!
-//! `AkitaVerifierSetup` now encodes catalog and prepared payloads as optional
+//! Setup recipes and verifier setups carry a typed one-hot policy family, not
+//! a numeric alphabet size. Artifact keys also include this family.
+//! `AkitaVerifierSetup` encodes catalog and prepared payloads as optional
 //! byte strings and includes an optional prepared-verifier record. This breaks
 //! older bincode setup encodings, including the legacy single-profile encoding
 //! and enclosing verifier preprocessing. Serde defaults do not make positional
@@ -65,6 +67,7 @@ pub use deferred::AkitaVerificationContext;
 pub use native_batching::{
     AkitaNativeBatchPolynomials, AkitaNativeBatchStatement, AkitaNativeBatching,
 };
+pub use one_hot_family::AkitaOneHotFamily;
 pub use schedule_artifacts::{AkitaOneHotScheduleArtifact, AkitaScheduleArtifacts};
 pub use schedule_registry::{DenseGroupLayout, GroupedScheduleParams};
 pub use scheme::{

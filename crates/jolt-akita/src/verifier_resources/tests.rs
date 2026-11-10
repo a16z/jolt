@@ -4,6 +4,7 @@
     reason = "fixtures assert provisioning outcomes and fail loudly"
 )]
 use super::*;
+use crate::AkitaOneHotFamily;
 use crate::{
     AkitaBatchProof, AkitaChunkProfile, AkitaCommitment, AkitaScheduleArtifacts, AkitaScheme,
     AkitaSetupParams,
@@ -151,8 +152,15 @@ fn prepared_setup_verifies_after_the_resources_are_dropped() {
 #[test]
 fn one_hot_proofs_use_the_same_warm_backend_at_different_arities() {
     let artifacts = params(14).schedule_artifacts;
-    let request =
-        |vars| AkitaSetupParams::one_hot_only(vars, 1, [5; 32], 16, Arc::clone(&artifacts));
+    let request = |vars| {
+        AkitaSetupParams::one_hot_only(
+            vars,
+            1,
+            [5; 32],
+            AkitaOneHotFamily::K16,
+            Arc::clone(&artifacts),
+        )
+    };
     let registry = PreparedRegistry::new();
     let _state = prepared(
         &registry,
@@ -203,7 +211,7 @@ fn prepared_resources_hold_every_required_prefix_and_only_the_verifier_matrix() 
         25,
         51,
         [0; 32],
-        16,
+        AkitaOneHotFamily::K16,
         params(14).schedule_artifacts,
     ));
     let requirements = AkitaVerifierRequirements::for_setups(std::slice::from_ref(&setup)).unwrap();
@@ -228,7 +236,7 @@ fn every_catalog_holds_the_prefixes_of_the_rows_its_state_admits() {
         20,
         1,
         [0; 32],
-        16,
+        AkitaOneHotFamily::K16,
         Arc::clone(&artifacts),
     ));
     let dense = metadata(&AkitaSetupParams::dense_only(30, 1, [0; 32], artifacts));
@@ -299,7 +307,7 @@ fn setups_attach_up_to_the_state_capacity() {
             vars,
             polys,
             [0; 32],
-            16,
+            AkitaOneHotFamily::K16,
             Arc::clone(&artifacts),
         ))
     };
@@ -331,7 +339,13 @@ fn transported_setups_verify_a_proof_through_a_setup_prefix_fold() {
     // One polynomial at 27 variables selects a shipped one-hot row that offloads a
     // setup contribution; the assertion below checks it.
     let artifacts = params(14).schedule_artifacts;
-    let request = AkitaSetupParams::one_hot_only(27, 1, [5; 32], 16, Arc::clone(&artifacts));
+    let request = AkitaSetupParams::one_hot_only(
+        27,
+        1,
+        [5; 32],
+        AkitaOneHotFamily::K16,
+        Arc::clone(&artifacts),
+    );
     let (prover, verifier) = AkitaScheme::setup(request).unwrap();
     let polynomial =
         OneHotPolynomial::new(16, (0..1 << 23).map(|i| Some((i % 16) as u8)).collect());

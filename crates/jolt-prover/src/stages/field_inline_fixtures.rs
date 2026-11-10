@@ -440,6 +440,8 @@ pub(crate) fn test_prover_config() -> ProverConfig {
         trace_polynomial_order: Default::default(),
         #[cfg(feature = "akita")]
         akita_chunk_profile: Default::default(),
+        #[cfg(feature = "akita")]
+        akita_one_hot_family: None,
     }
 }
 

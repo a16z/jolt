@@ -1,5 +1,6 @@
 #![expect(clippy::expect_used, reason = "tests assert successful proof setup")]
 
+use jolt_akita::AkitaOneHotFamily;
 use std::sync::Arc;
 
 use crate::support::{
@@ -13,7 +14,7 @@ use jolt_akita::{
     AkitaBatchProof, AkitaChunkProfile, AkitaCommitment, AkitaError, AkitaField,
     AkitaNativeBatching, AkitaProverHint, AkitaProverSetup, AkitaScheduleArtifacts, AkitaScheme,
     AkitaSetupParams, AkitaVerificationContext, AkitaVerifierSetup, GroupedScheduleParams,
-    TraceOneHotRows, AKITA_ONE_HOT_K16, AKITA_ONE_HOT_K256,
+    TraceOneHotRows, AKITA_ONE_HOT_K16,
 };
 use jolt_openings::{
     BatchOpeningScheme, CommitmentScheme, EvaluationClaim, GroupBatchOpening, GroupOpeningClaim,
@@ -64,7 +65,7 @@ fn akita_streamed_trace_batch_rejects_swapped_evaluations() {
             2,
             2,
             layout(7),
-            AKITA_ONE_HOT_K16,
+            AkitaOneHotFamily::K16,
             Some(GroupedScheduleParams::new(
                 None,
                 None,
@@ -164,7 +165,7 @@ fn akita_streamed_trace_batch_rejects_swapped_evaluations() {
         ("max_num_vars", serde_json::json!(NUM_VARS + 1)),
         ("max_num_polys_per_commitment_group", serde_json::json!(3)),
         ("default_layout_digest", serde_json::json!(layout(8))),
-        ("one_hot_k", serde_json::json!(AKITA_ONE_HOT_K256)),
+        ("one_hot_family", serde_json::json!(AkitaOneHotFamily::K256)),
     ] {
         let mut changed = setup_json.clone();
         *changed.get_mut(field).expect("verifier setup field") = value;
@@ -673,7 +674,7 @@ fn akita_native_batching_rejects_dense_witnesses_for_one_hot_hints() {
         12,
         1,
         layout(7),
-        AKITA_ONE_HOT_K16,
+        AkitaOneHotFamily::K16,
         AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::new(8, 2)),
     ))
     .expect("one-hot setup should build");

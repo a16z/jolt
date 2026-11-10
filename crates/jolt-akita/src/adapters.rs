@@ -1,3 +1,4 @@
+use crate::AkitaOneHotFamily;
 use std::{collections::BTreeMap, fmt, io::Cursor, sync::Arc, sync::OnceLock};
 
 #[cfg(feature = "parallel")]
@@ -241,7 +242,7 @@ pub struct AkitaSetupParams {
     /// separate group-local limit above.
     pub(crate) max_total_batch_polys: usize,
     pub(crate) default_layout_digest: AkitaLayoutDigest,
-    pub(crate) one_hot_k: usize,
+    pub(crate) one_hot_family: AkitaOneHotFamily,
     pub(crate) akita_chunk_profile: AkitaChunkProfile,
     pub(crate) flavor: AkitaSetupFlavor,
     /// Recipe for the dynamic grouped rows accepted by this setup.
@@ -273,7 +274,7 @@ impl AkitaSetupParams {
             max_num_polys_per_commitment_group,
             max_total_batch_polys: max_num_polys_per_commitment_group,
             default_layout_digest,
-            one_hot_k: AKITA_ONE_HOT_K256,
+            one_hot_family: AkitaOneHotFamily::K256,
             akita_chunk_profile: AkitaChunkProfile::new(1, 0),
             flavor: AkitaSetupFlavor::Both,
             grouped_schedule: None,
@@ -288,7 +289,7 @@ impl AkitaSetupParams {
         max_num_vars: usize,
         max_num_polys_per_commitment_group: usize,
         default_layout_digest: AkitaLayoutDigest,
-        one_hot_k: usize,
+        one_hot_family: AkitaOneHotFamily,
         schedule_artifacts: Arc<AkitaScheduleArtifacts>,
     ) -> Self {
         Self {
@@ -296,7 +297,7 @@ impl AkitaSetupParams {
             max_num_polys_per_commitment_group,
             max_total_batch_polys: max_num_polys_per_commitment_group,
             default_layout_digest,
-            one_hot_k,
+            one_hot_family,
             akita_chunk_profile: AkitaChunkProfile::new(1, 0),
             flavor: AkitaSetupFlavor::OneHot,
             grouped_schedule: None,
@@ -311,7 +312,7 @@ impl AkitaSetupParams {
         max_num_polys_per_commitment_group: usize,
         max_total_batch_polys: usize,
         default_layout_digest: AkitaLayoutDigest,
-        one_hot_k: usize,
+        one_hot_family: AkitaOneHotFamily,
         grouped_schedule: Option<GroupedScheduleParams>,
         schedule_artifacts: Arc<AkitaScheduleArtifacts>,
     ) -> Self {
@@ -320,7 +321,7 @@ impl AkitaSetupParams {
             max_num_polys_per_commitment_group,
             max_total_batch_polys,
             default_layout_digest,
-            one_hot_k,
+            one_hot_family,
             akita_chunk_profile: AkitaChunkProfile::new(1, 0),
             flavor: AkitaSetupFlavor::OneHot,
             grouped_schedule,
@@ -341,7 +342,7 @@ impl AkitaSetupParams {
             max_num_polys_per_commitment_group,
             max_total_batch_polys: max_num_polys_per_commitment_group,
             default_layout_digest,
-            one_hot_k: AKITA_ONE_HOT_K256,
+            one_hot_family: AkitaOneHotFamily::K256,
             akita_chunk_profile: AkitaChunkProfile::new(1, 0),
             flavor: AkitaSetupFlavor::Dense,
             grouped_schedule: None,
@@ -350,7 +351,11 @@ impl AkitaSetupParams {
     }
 
     pub fn one_hot_k(&self) -> usize {
-        self.one_hot_k
+        self.one_hot_family.k()
+    }
+
+    pub fn one_hot_family(&self) -> AkitaOneHotFamily {
+        self.one_hot_family
     }
 
     /// Selects the one-hot trace chunking policy, including runtime geometry.
@@ -479,7 +484,7 @@ impl AkitaProverSetup {
     }
 
     pub fn one_hot_k(&self) -> usize {
-        self.verifier.one_hot_k
+        self.verifier.one_hot_k()
     }
 
     /// Releases transformed setup slots after the trace commitment. Later
@@ -546,7 +551,7 @@ pub struct AkitaVerifierSetup {
     pub(crate) max_num_polys_per_commitment_group: usize,
     pub(crate) max_total_batch_polys: usize,
     pub(crate) default_layout_digest: AkitaLayoutDigest,
-    pub(crate) one_hot_k: usize,
+    pub(crate) one_hot_family: AkitaOneHotFamily,
     pub(crate) schedule_artifacts: Arc<AkitaVerifierScheduleArtifacts>,
     /// Trusted host state for the single schedule row used by a guest.
     #[serde(default)]
@@ -684,7 +689,11 @@ impl AkitaVerifierSetup {
     }
 
     pub fn one_hot_k(&self) -> usize {
-        self.one_hot_k
+        self.one_hot_family.k()
+    }
+
+    pub fn one_hot_family(&self) -> AkitaOneHotFamily {
+        self.one_hot_family
     }
 
     pub fn akita_chunk_profile(&self) -> AkitaChunkProfile {
@@ -789,7 +798,7 @@ impl AkitaVerifierSetup {
                 }
             }
             let source = self.catalog_source(AkitaBackendFlavor::OneHot)?;
-            OneHotFamily::from_parts(self.one_hot_k, self.akita_chunk_profile())
+            OneHotFamily::new(self.one_hot_family, self.akita_chunk_profile())
                 .and_then(|family| match source {
                     CatalogSource::Artifact(bytes) => {
                         AkitaOneHotBackendScheme::from_artifact(family, bytes)
@@ -874,7 +883,7 @@ impl AkitaVerifierSetup {
                     .one_hot
                     .get_or_init(|| Arc::new(verifier));
             } else {
-                let log_k = validate_one_hot_k(self.one_hot_k)?;
+                let log_k = validate_one_hot_k(self.one_hot_k())?;
                 if self.max_num_vars < log_k {
                     return Err(invalid_batch("Akita verifier setup has no one-hot backend"));
                 }
@@ -904,7 +913,7 @@ impl AkitaVerifierSetup {
                 .map_err(invalid_setup)
             }
             AkitaBackendFlavor::OneHot => {
-                let log_k = validate_one_hot_k(self.one_hot_k)?;
+                let log_k = validate_one_hot_k(self.one_hot_k())?;
                 if self.max_num_vars < log_k {
                     return Err(invalid_batch("Akita verifier setup has no one-hot backend"));
                 }

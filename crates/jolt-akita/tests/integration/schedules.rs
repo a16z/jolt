@@ -4,6 +4,7 @@
 )]
 
 use jolt_akita::schedule_registry::GroupedScheduleParams;
+use jolt_akita::AkitaOneHotFamily;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
@@ -89,7 +90,7 @@ fn four_file_directory_supports_single_profile() {
         .one_hot_catalog(AKITA_ONE_HOT_K16)
         .expect("Single catalog must remain available");
     let error = AkitaScheme::setup(
-        AkitaSetupParams::one_hot_only(16, 1, [3; 32], AKITA_ONE_HOT_K16, Arc::new(loaded))
+        AkitaSetupParams::one_hot_only(16, 1, [3; 32], AkitaOneHotFamily::K16, Arc::new(loaded))
             .with_akita_chunk_profile(AkitaChunkProfile::new(8, 2)),
     )
     .expect_err("selecting a missing companion catalog must fail setup");
@@ -155,7 +156,7 @@ fn k256_catalogs_reject_unprovisioned_trace_shapes() {
                 unused_trace.final_group.num_polynomials(),
                 unused_trace.final_group.num_polynomials() + 1,
                 [3; 32],
-                AKITA_ONE_HOT_K256,
+                AkitaOneHotFamily::K256,
                 Some(params),
                 Arc::new(artifacts()),
             )
@@ -445,7 +446,7 @@ fn grouped_provisioning_rejects_unadmitted_final_shape() {
         34,
         52,
         [3; 32],
-        AKITA_ONE_HOT_K16,
+        AkitaOneHotFamily::K16,
         Some(request),
         Arc::new(artifacts()),
     ))
@@ -475,7 +476,7 @@ fn grouped_provisioning_rejects_out_of_family_final_arity() {
                         1,
                         2,
                         [3; 32],
-                        one_hot_k,
+                        AkitaOneHotFamily::for_k(one_hot_k).unwrap(),
                         request,
                         Arc::new(artifacts()),
                     )
@@ -616,7 +617,7 @@ mod field_inc {
                     final_group,
                 );
                 let setup_catalog = params
-                    .extend_catalog(&dense, &full_dense, &base, one_hot_k, profile)
+                    .extend_catalog(&dense, &full_dense, &base, AkitaOneHotFamily::for_k(one_hot_k).unwrap(), profile)
                     .unwrap_or_else(|error| {
                         panic!("K={one_hot_k} {profile:?} {final_group:?}: field-inline provisioning failed: {error}")
                     });

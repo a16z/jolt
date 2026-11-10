@@ -11,7 +11,7 @@ use std::num::NonZeroU64;
 use common::constants::{ONEHOT_CHUNK_THRESHOLD_LOG_T, REGISTER_COUNT, XLEN};
 use common::jolt_device::MemoryLayout;
 #[cfg(feature = "akita")]
-use jolt_akita::AkitaChunkProfile;
+use jolt_akita::{AkitaChunkProfile, AkitaOneHotFamily};
 use jolt_claims::protocols::jolt::{JoltOneHotConfig, JoltReadWriteConfig, TracePolynomialOrder};
 use jolt_field::JoltField;
 use jolt_program::execution::ExecutionDimensions;
@@ -43,6 +43,10 @@ pub struct ProverConfig {
     /// setup carries this choice; it is not part of the proof's wire config block.
     #[cfg(feature = "akita")]
     pub akita_chunk_profile: AkitaChunkProfile,
+    /// Explicit preprocessing policy; None selects the default family for the
+    /// configured alphabet size. The verifier carries the finalized policy.
+    #[cfg(feature = "akita")]
+    pub akita_one_hot_family: Option<AkitaOneHotFamily>,
 }
 
 impl ProverConfig {
@@ -142,7 +146,20 @@ impl ProverConfig {
             trace_polynomial_order: TracePolynomialOrder::CycleMajor,
             #[cfg(feature = "akita")]
             akita_chunk_profile: AkitaChunkProfile::new(1, 0),
+            #[cfg(feature = "akita")]
+            akita_one_hot_family: None,
         })
+    }
+
+    /// Select the catalog policy and its committed/virtual chunking before preprocessing.
+    #[cfg(feature = "akita")]
+    pub fn with_akita_one_hot_family(mut self, family: AkitaOneHotFamily) -> Self {
+        self.one_hot_config = one_hot_config_with_large_chunks(matches!(
+            family,
+            AkitaOneHotFamily::K256 | AkitaOneHotFamily::K256SmallRing
+        ));
+        self.akita_one_hot_family = Some(family);
+        self
     }
 
     /// The shared commitment-embedding variable count: the one-hot main matrix
@@ -201,15 +218,21 @@ pub(crate) fn read_write_config(log_T: usize, ram_log_K: usize) -> JoltReadWrite
 /// chunks below `log_T = 25` and 8/32-bit chunks at or above it.
 #[expect(non_snake_case)]
 pub(crate) fn one_hot_config(log_T: usize) -> JoltOneHotConfig {
-    if cfg!(feature = "akita") || log_T < ONEHOT_CHUNK_THRESHOLD_LOG_T {
-        JoltOneHotConfig {
-            log_k_chunk: 4,
-            lookups_ra_virtual_log_k_chunk: (LOOKUP_ADDRESS_BITS / 8) as u8,
-        }
-    } else {
+    one_hot_config_with_large_chunks(
+        !cfg!(feature = "akita") && log_T >= ONEHOT_CHUNK_THRESHOLD_LOG_T,
+    )
+}
+
+fn one_hot_config_with_large_chunks(large: bool) -> JoltOneHotConfig {
+    if large {
         JoltOneHotConfig {
             log_k_chunk: 8,
             lookups_ra_virtual_log_k_chunk: (LOOKUP_ADDRESS_BITS / 4) as u8,
+        }
+    } else {
+        JoltOneHotConfig {
+            log_k_chunk: 4,
+            lookups_ra_virtual_log_k_chunk: (LOOKUP_ADDRESS_BITS / 8) as u8,
         }
     }
 }
@@ -380,6 +403,16 @@ mod dimension_tests {
             if cfg!(feature = "akita") { 4 } else { 8 }
         );
         assert_eq!(derive((1 << 24) - 1, None, 0).one_hot_config.log_k_chunk, 4);
+        #[cfg(feature = "akita")]
+        {
+            let original = derive((1 << 25) - 1, None, 0);
+            assert_eq!(original.akita_one_hot_family, None);
+            let selected = original.with_akita_one_hot_family(AkitaOneHotFamily::K256SmallRing);
+            assert_eq!(selected.one_hot_config.log_k_chunk, 8);
+            assert_eq!(selected.one_hot_config.lookups_ra_virtual_log_k_chunk, 32);
+            assert_eq!(selected.trace_length, original.trace_length);
+            assert_eq!(selected.ram_K, original.ram_K);
+        }
     }
 
     /// Akita keeps 4/16-bit chunks across the `log_T = 25` threshold;

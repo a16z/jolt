@@ -45,7 +45,7 @@ use std::time::{Duration, Instant};
 use blake2::{Blake2b512, Digest};
 use clap::ValueEnum;
 #[cfg(feature = "akita")]
-use jolt_akita::{AkitaChunkProfile, AkitaField};
+use jolt_akita::{AkitaChunkProfile, AkitaField, AkitaOneHotFamily};
 #[cfg(not(feature = "akita"))]
 use jolt_crypto::{Bn254G1, Pedersen};
 #[cfg(not(feature = "akita"))]
@@ -322,6 +322,18 @@ fn parse_akita_chunk_profile(value: &str) -> StdResult<AkitaChunkProfile, String
     Ok(profile)
 }
 
+#[cfg(feature = "akita")]
+fn parse_akita_one_hot_family(value: &str) -> StdResult<AkitaOneHotFamily, String> {
+    match value {
+        "k16" => Ok(AkitaOneHotFamily::K16),
+        "k256" => Ok(AkitaOneHotFamily::K256),
+        "k256-small-ring" => Ok(AkitaOneHotFamily::K256SmallRing),
+        _ => Err(format!(
+            "expected k16, k256 or k256-small-ring, got {value:?}"
+        )),
+    }
+}
+
 /// `profile` subcommand arguments.
 #[derive(Debug, clap::Args)]
 pub struct ProfileArgs {
@@ -356,6 +368,11 @@ pub struct ProfileArgs {
     #[cfg(feature = "akita")]
     #[clap(long, value_parser = parse_akita_chunk_profile, default_value = "w1r0")]
     pub akita_chunk_profile: AkitaChunkProfile,
+
+    /// Explicit catalog family and chunk widths, selected before preprocessing.
+    #[cfg(feature = "akita")]
+    #[clap(long, value_parser = parse_akita_one_hot_family)]
+    pub akita_one_hot_family: Option<AkitaOneHotFamily>,
 
     /// Explicit memory budget in bytes: an integer with an optional binary
     /// suffix (KiB, MiB, GiB or TiB; e.g. 32GiB). Requires `--backend
@@ -400,24 +417,46 @@ impl ProfileArgs {
         }
     }
 
+    #[cfg(feature = "akita")]
+    fn one_hot_family_suffix(&self) -> &'static str {
+        match self.akita_one_hot_family {
+            None => "",
+            Some(AkitaOneHotFamily::K16) => "_k16",
+            Some(AkitaOneHotFamily::K256) => "_k256",
+            Some(AkitaOneHotFamily::K256SmallRing) => "_k256_small_ring",
+        }
+    }
+
     fn workload_name(&self) -> String {
         let name = self.name.as_str().to_string();
         #[cfg(feature = "akita")]
-        let name = format!("{name}{}", self.chunk_profile_suffix());
+        let name = format!(
+            "{name}{}{}",
+            self.chunk_profile_suffix(),
+            self.one_hot_family_suffix()
+        );
         name
     }
 
     fn benchmark_name(&self) -> String {
         let name = format!("{}{PROTOCOL_SUFFIX}", self.name.as_str());
         #[cfg(feature = "akita")]
-        let name = format!("{name}{}", self.chunk_profile_suffix());
+        let name = format!(
+            "{name}{}{}",
+            self.chunk_profile_suffix(),
+            self.one_hot_family_suffix()
+        );
         name
     }
 
     fn trace_name(&self, scale: u32) -> String {
         let name = trace_name(self.name, scale, self.backend);
         #[cfg(feature = "akita")]
-        let name = format!("{name}{}", self.chunk_profile_suffix());
+        let name = format!(
+            "{name}{}{}",
+            self.chunk_profile_suffix(),
+            self.one_hot_family_suffix()
+        );
         name
     }
 }
@@ -888,7 +927,7 @@ fn run_workload(args: &ProfileArgs, scale: u32, run_dir: &Path) -> ProfileResult
         e2e_start,
         memory_budget,
         #[cfg(feature = "akita")]
-        args.akita_chunk_profile,
+        args,
     )?;
     let (duration, proof_size) = (run.duration, run.proof_size);
 
@@ -1128,7 +1167,7 @@ fn prove_workload(
     backend: BackendKind,
     e2e_start: Instant,
     memory_budget: Option<MemoryBudget>,
-    chunk_profile: AkitaChunkProfile,
+    profile: &ProfileArgs,
 ) -> ProfileResult<ProvenRun> {
     use crate::akita::preprocessing::AkitaVc;
     use crate::JoltProverPreprocessing;
@@ -1159,7 +1198,10 @@ fn prove_workload(
         max_trace_length,
     )
     .expect("derive config");
-    config.akita_chunk_profile = chunk_profile;
+    config.akita_chunk_profile = profile.akita_chunk_profile;
+    if let Some(family) = profile.akita_one_hot_family {
+        config = config.with_akita_one_hot_family(family);
+    }
     let budget = memory_budget
         .map(|budget| {
             reserve_profile_owners::<AkitaField>(
@@ -1183,7 +1225,8 @@ fn prove_workload(
     )
     .expect("Akita setup parameters");
     let shared = JoltSharedPreprocessing::new(program_preprocessing).expect("shared preprocessing");
-    let setup_span = tracing::info_span!("profile_pcs_setup", protocol = "akita");
+    let setup_span = tracing::info_span!("profile_pcs_setup", protocol = "akita",
+        one_hot_family = ?params.one_hot_family(), one_hot_k = params.one_hot_k());
     let setup_guard = setup_span.enter();
     let setup_now = Instant::now();
     let (pcs_setup, verifier_setup) = match budget {

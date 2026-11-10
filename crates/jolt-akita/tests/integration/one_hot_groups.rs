@@ -1,6 +1,7 @@
 #![expect(clippy::expect_used, reason = "tests assert successful proof setup")]
 
 use crate::support::{f, layout, native_statement};
+use jolt_akita::AkitaOneHotFamily;
 use jolt_akita::{
     AkitaChunkProfile, AkitaField, AkitaNativeBatchPolynomials, AkitaNativeBatching,
     AkitaScheduleArtifacts, AkitaScheme, AkitaSetupParams, AKITA_ONE_HOT_K16,
@@ -24,7 +25,7 @@ fn one_hot_setup(
         NUM_VARS,
         max_polys,
         layout(3),
-        AKITA_ONE_HOT_K16,
+        AkitaOneHotFamily::K16,
         AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::new(8, 2)),
     ))
     .expect("one-hot-only setup should build")

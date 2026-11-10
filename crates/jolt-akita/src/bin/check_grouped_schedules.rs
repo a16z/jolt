@@ -2,6 +2,7 @@
 //!
 //! cargo run --release -p jolt-akita --bin check_grouped_schedules -- <catalog-dir> <report.csv> [full|boundary]
 
+use jolt_akita::AkitaOneHotFamily;
 use std::error::Error;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -57,6 +58,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut failed = 0usize;
     let mut unsupported = 0usize;
     for k in [AKITA_ONE_HOT_K16, AKITA_ONE_HOT_K256] {
+        let family = AkitaOneHotFamily::for_k(k)?;
         for profile in [AkitaChunkProfile::new(1, 0), AkitaChunkProfile::new(8, 2)] {
             if mode == "boundary"
                 && (k != AKITA_ONE_HOT_K16 || profile == AkitaChunkProfile::new(1, 0))
@@ -89,7 +91,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                         PolynomialGroupLayout::new(final_arity, 1),
                     );
                     if let Ok(extended) =
-                        params.extend_catalog(&dense, &full_dense, &catalog, k, profile)
+                        params.extend_catalog(&dense, &full_dense, &catalog, family, profile)
                     {
                         catalog = extended;
                     }
@@ -125,7 +127,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                                     Vec::new(),
                                     PolynomialGroupLayout::new(final_arity, 1),
                                 );
-                                let result = params.extend_catalog(&dense, &full_dense, &catalog, k, profile)
+                                let result = params.extend_catalog(&dense, &full_dense, &catalog, family, profile)
                                     .and_then(|extended| {
                                         let key = ScheduleLookupKey {
                                             root_accumulated_setup_prefix_len: 0,
@@ -206,7 +208,7 @@ mod tests {
                 &artifacts.dense_catalog()?,
                 &artifacts.full_dense_catalog()?,
                 &artifacts.one_hot_catalog(AKITA_ONE_HOT_K16)?,
-                AKITA_ONE_HOT_K16,
+                AkitaOneHotFamily::K16,
                 AkitaChunkProfile::new(1, 0),
             )
             .map(|_| ());

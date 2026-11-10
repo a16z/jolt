@@ -5,6 +5,7 @@
 #![expect(clippy::expect_used, reason = "tests assert successful proof setup")]
 
 use akita_params::PolynomialGroupLayout;
+use jolt_akita::AkitaOneHotFamily;
 use std::sync::Arc;
 
 use crate::support::{f, layout, polynomial};
@@ -62,7 +63,7 @@ fn grouped_opening_proves_advice_larger_than_the_trace_group() {
             1,
             2,
             layout(5),
-            AKITA_ONE_HOT_K16,
+            AkitaOneHotFamily::K16,
             Some(GroupedScheduleParams::new(
                 None,
                 Some(ADVICE_NUM_VARS),

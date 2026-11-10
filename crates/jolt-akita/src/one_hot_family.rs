@@ -13,6 +13,7 @@ macro_rules! one_hot_families {
             $($args)*;
             (K16, $crate::one_hot_family::AKITA_ONE_HOT_K16, $crate::configs::JoltOneHotK16),
             (K256, $crate::one_hot_family::AKITA_ONE_HOT_K256, $crate::configs::JoltOneHotK256),
+            (K256SmallRing, $crate::one_hot_family::AKITA_ONE_HOT_K256, $crate::configs::JoltOneHotK256SmallRing),
         }
     };
 }
@@ -20,14 +21,15 @@ pub(crate) use one_hot_families;
 
 macro_rules! define_family_types {
     (; $(($variant:ident, $k:path, $cfg:ty)),+ $(,)?) => {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub(crate) enum OneHotFamilyKind {
+        /// Trusted one-hot schedule policy, independent of witness chunking.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+        pub enum AkitaOneHotFamily {
             $($variant),+
         }
 
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub(crate) struct OneHotFamily {
-            pub(crate) kind: OneHotFamilyKind,
+            pub(crate) kind: AkitaOneHotFamily,
             profile: AkitaChunkProfile,
         }
 
@@ -39,24 +41,39 @@ macro_rules! define_family_types {
             $($variant(AkitaVerifier<$cfg>)),+
         }
 
-        impl OneHotFamily {
-            pub(crate) fn from_parts(
-                k: usize,
-                profile: AkitaChunkProfile,
-            ) -> Result<Self, AkitaError> {
-                profile.witness_cfg().validate()?;
+        impl AkitaOneHotFamily {
+            /// Select the default policy for a numeric one-hot alphabet size.
+            /// Small-ring planning is always an explicit selection.
+            pub fn for_k(k: usize) -> Result<Self, AkitaError> {
                 match k {
-                    $($k => Ok(Self { kind: OneHotFamilyKind::$variant, profile })),+,
-                    _ => Err(AkitaError::InvalidSetup(format!(
-                        "unsupported Akita one-hot K={k} with profile {profile:?}"
-                    ))),
+                    AKITA_ONE_HOT_K16 => Ok(Self::K16),
+                    AKITA_ONE_HOT_K256 => Ok(Self::K256),
+                    _ => Err(AkitaError::InvalidSetup(format!("unsupported Akita one-hot K={k}"))),
                 }
             }
 
-            pub(crate) const fn k(self) -> usize {
-                match self.kind {
-                    $(OneHotFamilyKind::$variant => $k),+
+            pub const fn k(self) -> usize {
+                match self {
+                    $(Self::$variant => $k),+
                 }
+            }
+        }
+
+        impl OneHotFamily {
+            pub(crate) fn new(
+                kind: AkitaOneHotFamily,
+                profile: AkitaChunkProfile,
+            ) -> Result<Self, AkitaError> {
+                profile.witness_cfg().validate()?;
+                Ok(Self { kind, profile })
+            }
+
+            pub(crate) fn from_parts(k: usize, profile: AkitaChunkProfile) -> Result<Self, AkitaError> {
+                Self::new(AkitaOneHotFamily::for_k(k)?, profile)
+            }
+
+            pub(crate) const fn k(self) -> usize {
+                self.kind.k()
             }
 
             pub(crate) const fn profile(self) -> AkitaChunkProfile {
@@ -96,7 +113,7 @@ macro_rules! define_family_types {
                 bytes: &[u8],
             ) -> Result<Self, AkitaError> {
                 match family.kind {
-                    $(OneHotFamilyKind::$variant =>
+                    $(AkitaOneHotFamily::$variant =>
                         TrustedScheduleCatalog::<$cfg>::from_artifact_bytes(
                             bytes, family.profile().witness_cfg(),
                         ).map(AkitaCommitmentScheme::new).map(Self::$variant)),+
@@ -110,7 +127,7 @@ macro_rules! define_family_types {
                 view: &[u8],
             ) -> Result<Self, AkitaError> {
                 match family.kind {
-                    $(OneHotFamilyKind::$variant =>
+                    $(AkitaOneHotFamily::$variant =>
                         TrustedScheduleCatalog::<$cfg>::from_verifier_view(
                             view, family.profile().witness_cfg(),
                         )
@@ -156,7 +173,7 @@ macro_rules! dispatch_family {
     ($family:expr, |$cfg:ident| $body:expr; $(($variant:ident, $k:path, $family_cfg:ty)),+ $(,)?) => {{
         match $family.kind {
             $(
-                $crate::one_hot_family::OneHotFamilyKind::$variant => {
+                $crate::one_hot_family::AkitaOneHotFamily::$variant => {
                     type $cfg = $family_cfg;
                     $body
                 }

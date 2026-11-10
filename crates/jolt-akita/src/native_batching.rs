@@ -18,6 +18,9 @@
 //! and single-polynomial paths run Akita standalone (see
 //! [`standalone_session`]).
 
+#[cfg(test)]
+use crate::AkitaOneHotFamily;
+
 use crate::deferred::SetupMode;
 use akita_config::{CommitmentConfig, TrustedScheduleCatalog};
 use akita_params::{BasisMode, OpeningScheduleSelection};
@@ -821,7 +824,7 @@ mod tests {
             max_num_polys_per_commitment_group: 1,
             max_total_batch_polys: 1,
             default_layout_digest: [9; 32],
-            one_hot_k: AKITA_ONE_HOT_K16,
+            one_hot_family: AkitaOneHotFamily::K16,
             schedule_artifacts: AkitaVerifierScheduleArtifacts::OneHot {
                 profile: AkitaChunkProfile::default(),
                 one_hot: PreparedBytes::Owned(Vec::new()),
@@ -831,7 +834,9 @@ mod tests {
             backend_cache: Default::default(),
         };
         let mut serialized = serde_json::to_value(setup).unwrap();
-        *serialized.get_mut("one_hot_k").unwrap() = serde_json::json!(8);
+        *serialized.get_mut("one_hot_family").unwrap() = serde_json::json!("Unsupported");
+        assert!(serde_json::from_value::<AkitaVerifierSetup>(serialized.clone()).is_err());
+        *serialized.get_mut("one_hot_family").unwrap() = serde_json::json!("K256");
         let transported: AkitaVerifierSetup = serde_json::from_value(serialized).unwrap();
         let statement = vec![VerifierOpeningClaim {
             commitment: commitment(AkitaBackendFlavor::OneHot, 4, [9; 32], 8),
@@ -861,7 +866,7 @@ mod tests {
             max_num_polys_per_commitment_group: 1,
             max_total_batch_polys: 260,
             default_layout_digest: layout_digest,
-            one_hot_k: AKITA_ONE_HOT_K256,
+            one_hot_family: AkitaOneHotFamily::K256,
             schedule_artifacts: AkitaVerifierScheduleArtifacts::Both {
                 dense_profile: AkitaChunkProfile::new(8, 2),
                 profile: AkitaChunkProfile::default(),
@@ -902,7 +907,7 @@ mod tests {
             max_num_polys_per_commitment_group: 1,
             max_total_batch_polys: 1,
             default_layout_digest: [7; 32],
-            one_hot_k: AKITA_ONE_HOT_K256,
+            one_hot_family: AkitaOneHotFamily::K256,
             schedule_artifacts: AkitaVerifierScheduleArtifacts::Both {
                 dense_profile: artifacts.dense_profile(),
                 profile: AkitaChunkProfile::default(),

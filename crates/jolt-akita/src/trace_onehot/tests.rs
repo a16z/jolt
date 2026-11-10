@@ -5,6 +5,7 @@
 )]
 
 use super::*;
+use crate::AkitaOneHotFamily;
 use std::{ops::Range, sync::Arc};
 
 use akita_algebra::CyclotomicRing;
@@ -849,7 +850,7 @@ fn small_k256_blocks_commit_like_materialized_onehot() {
         source.num_vars,
         COLUMNS,
         [9; 32],
-        K,
+        AkitaOneHotFamily::for_k(K).unwrap(),
         AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::new(8, 2)),
     ))
     .unwrap();

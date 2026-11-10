@@ -1,6 +1,7 @@
 #![expect(clippy::expect_used, reason = "tests assert successful proof setup")]
 
 use crate::support::{f, layout, polynomial, setup_for};
+use jolt_akita::AkitaOneHotFamily;
 use jolt_akita::{
     AkitaBackendFlavor, AkitaChunkProfile, AkitaScheduleArtifacts, AkitaScheme, AkitaSetupParams,
     AKITA_ONE_HOT_K16,
@@ -34,7 +35,7 @@ fn k16_setup() -> (
         ONE_HOT_VARS,
         1,
         layout(2),
-        AKITA_ONE_HOT_K16,
+        AkitaOneHotFamily::K16,
         AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::new(8, 2)),
     ))
     .expect("one-hot setup should build")
@@ -43,16 +44,10 @@ fn k16_setup() -> (
 #[test]
 fn setup_rejects_unsupported_one_hot_chunk_sizes() {
     for bad_k in [0, 4, 32, 512] {
-        let err = AkitaScheme::setup(AkitaSetupParams::one_hot_only(
-            6,
-            1,
-            layout(1),
-            bad_k,
-            AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::new(8, 2)),
-        ))
-        .expect_err("only K=16 and K=256 are supported");
+        let err =
+            AkitaOneHotFamily::for_k(bad_k).expect_err("only K=16 and K=256 have default families");
         assert!(
-            matches!(&err, OpeningsError::InvalidSetup(message) if message.contains("unsupported Akita one-hot K")),
+            err.to_string().contains("unsupported Akita one-hot K"),
             "unexpected error for K={bad_k}: {err}"
         );
     }

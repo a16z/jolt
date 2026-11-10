@@ -3,6 +3,7 @@
     reason = "integration fixture failures must be explicit"
 )]
 
+use jolt_akita::AkitaOneHotFamily;
 use std::{fs, process::Command, sync::Arc};
 
 use akita_config::{policy_of, CommitmentConfig};
@@ -121,8 +122,14 @@ fn external_multichunk_catalog_survives_transport() {
             .expect("load external catalogs"),
     );
     let (prover, verifier) = AkitaScheme::setup(
-        AkitaSetupParams::one_hot_only(NUM_VARS, 1, support::layout(3), 16, artifacts)
-            .with_akita_chunk_profile(AkitaChunkProfile::new(2, 4)),
+        AkitaSetupParams::one_hot_only(
+            NUM_VARS,
+            1,
+            support::layout(3),
+            AkitaOneHotFamily::K16,
+            artifacts,
+        )
+        .with_akita_chunk_profile(AkitaChunkProfile::new(2, 4)),
     )
     .expect("prepare multi-chunk setup");
     let polynomials = vec![OneHotPolynomial::new(

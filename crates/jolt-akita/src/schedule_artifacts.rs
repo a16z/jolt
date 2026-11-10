@@ -1,8 +1,9 @@
-//! Catalog byte storage with unique, sorted (K, geometry) keys.
+//! Catalog byte storage with unique, sorted (family, geometry) keys.
 //! Filesystem and deserialization inputs share the same collection validation.
 
-use crate::configs::{AkitaChunkProfile, JoltDenseBounded, JoltDenseFull};
+use crate::configs::{AkitaChunkProfile, JoltDenseBounded, JoltDenseFull, JoltOneHotK256SmallRing};
 use crate::one_hot_family::{with_one_hot_family, OneHotFamily};
+use crate::AkitaOneHotFamily;
 use akita_config::{CommitmentConfig, TrustedScheduleCatalog};
 use akita_pcs::{AkitaCommitmentScheme, AkitaError};
 use akita_schedules::ValidatedScheduleCatalog;
@@ -31,7 +32,7 @@ pub struct AkitaScheduleArtifacts {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AkitaOneHotScheduleArtifact {
-    pub k: usize,
+    pub family: AkitaOneHotFamily,
     pub profile: AkitaChunkProfile,
     pub bytes: Vec<u8>,
 }
@@ -49,15 +50,15 @@ impl AkitaScheduleArtifacts {
         dense_profile.witness_cfg().validate()?;
         let mut one_hot = one_hot;
         for entry in &one_hot {
-            let _family = OneHotFamily::from_parts(entry.k, entry.profile)?;
+            let _family = OneHotFamily::new(entry.family, entry.profile)?;
         }
-        one_hot.sort_by_key(|entry| (entry.k, entry.profile.chunks, entry.profile.levels));
+        one_hot.sort_by_key(|entry| (entry.family, entry.profile.chunks, entry.profile.levels));
         for pair in one_hot.windows(2) {
             if let [a, b] = pair {
-                if (a.k, a.profile) == (b.k, b.profile) {
+                if (a.family, a.profile) == (b.family, b.profile) {
                     return Err(AkitaError::InvalidSetup(format!(
-                        "duplicate one-hot catalog for K={} profile {}",
-                        a.k, a.profile
+                        "duplicate one-hot catalog for family {:?} profile {}",
+                        a.family, a.profile
                     )));
                 }
             }
@@ -73,6 +74,8 @@ impl AkitaScheduleArtifacts {
     /// Load dense catalogs and discover one-hot catalogs named
     /// `jolt-fp128-onehot-k<K>-w<chunks>r<levels>.aks`.
     /// The unsuffixed one-hot filename denotes one chunk and zero chunked folds.
+    /// `jolt-fp128-onehot-k256-a64-128-candidate.aks` selects the distinct
+    /// small-ring family at that same witness profile.
     /// `dense_profile` is the caller-trusted geometry for both dense catalogs.
     pub fn from_directory(
         directory: impl AsRef<Path>,
@@ -95,6 +98,14 @@ impl AkitaScheduleArtifacts {
             let entry = entry.map_err(|error| OpeningsError::InvalidSetup(error.to_string()))?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
+            if name == format!("{}.aks", JoltOneHotK256SmallRing::schedule_family_name()) {
+                one_hot.push(AkitaOneHotScheduleArtifact {
+                    family: AkitaOneHotFamily::K256SmallRing,
+                    profile: AkitaChunkProfile::default(),
+                    bytes: read(&entry.path())?,
+                });
+                continue;
+            }
             let Some(stem) = name
                 .strip_prefix("jolt-fp128-onehot-k")
                 .and_then(|name| name.strip_suffix(".aks"))
@@ -121,7 +132,8 @@ impl AkitaScheduleArtifacts {
                 }
             };
             one_hot.push(AkitaOneHotScheduleArtifact {
-                k,
+                family: AkitaOneHotFamily::for_k(k)
+                    .map_err(|error| OpeningsError::InvalidSetup(error.to_string()))?,
                 profile,
                 bytes: read(&entry.path())?,
             });
@@ -227,15 +239,24 @@ impl AkitaScheduleArtifacts {
         one_hot_k: usize,
         profile: AkitaChunkProfile,
     ) -> Result<ValidatedScheduleCatalog, AkitaError> {
-        let family = OneHotFamily::from_parts(one_hot_k, profile)?;
+        self.one_hot_catalog_for_family(AkitaOneHotFamily::for_k(one_hot_k)?, profile)
+    }
+
+    /// Admit bytes against the selected policy, including its exact family name.
+    pub fn one_hot_catalog_for_family(
+        &self,
+        kind: AkitaOneHotFamily,
+        profile: AkitaChunkProfile,
+    ) -> Result<ValidatedScheduleCatalog, AkitaError> {
+        let family = OneHotFamily::new(kind, profile)?;
         let index = self
             .one_hot
-            .binary_search_by_key(&(one_hot_k, profile.chunks, profile.levels), |entry| {
-                (entry.k, entry.profile.chunks, entry.profile.levels)
+            .binary_search_by_key(&(kind, profile.chunks, profile.levels), |entry| {
+                (entry.family, entry.profile.chunks, entry.profile.levels)
             })
             .map_err(|_| {
                 AkitaError::InvalidSetup(format!(
-                    "missing one-hot catalog for K={one_hot_k} profile {profile}"
+                    "missing one-hot catalog for family {kind:?} profile {profile}"
                 ))
             })?;
         let entry = self.one_hot.get(index).ok_or_else(|| {

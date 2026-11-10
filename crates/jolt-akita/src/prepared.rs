@@ -415,7 +415,7 @@ mod wire_tests {
     )]
     use super::*;
     use crate::adapters::AkitaVerifierScheduleArtifacts;
-    use crate::AkitaChunkProfile;
+    use crate::{AkitaChunkProfile, AkitaOneHotFamily};
 
     #[test]
     fn current_setup_encoding_decodes_with_optional_payloads() {
@@ -424,7 +424,7 @@ mod wire_tests {
         // is checked by the backend separately from this wire-format contract.
         const BYTES: &[u8] = &[
             2, 1, 1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
-            3, 3, 3, 3, 3, 3, 16, 1, 1, 0, 1, 3, 97, 98, 99, 0,
+            3, 3, 3, 3, 3, 3, 0, 1, 1, 0, 1, 3, 97, 98, 99, 0,
         ];
         let config = bincode::config::standard();
         let (setup, consumed): (AkitaVerifierSetup, _) =
@@ -434,7 +434,7 @@ mod wire_tests {
             max_num_polys_per_commitment_group: 1,
             max_total_batch_polys: 1,
             default_layout_digest: [3; 32],
-            one_hot_k: 16,
+            one_hot_family: AkitaOneHotFamily::K16,
             schedule_artifacts: AkitaVerifierScheduleArtifacts::OneHot {
                 profile: AkitaChunkProfile::new(1, 0),
                 one_hot: PreparedBytes::Decoded(b"abc".to_vec()),

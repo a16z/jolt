@@ -10,6 +10,7 @@ use akita_params::{
 };
 use akita_schedules::ValidatedScheduleCatalog;
 use jolt_akita::configs::{JoltOneHotK16, JoltOneHotK16Direct};
+use jolt_akita::AkitaOneHotFamily;
 use jolt_akita::{
     AkitaChunkProfile, AkitaOneHotScheduleArtifact, AkitaScheduleArtifacts, AkitaScheme,
     AkitaSetupParams, AkitaVerifierSetup,
@@ -74,7 +75,7 @@ fn one_hot_bundle(bytes: Vec<u8>, profile: AkitaChunkProfile) -> AkitaScheduleAr
         Vec::new(),
         Vec::new(),
         vec![AkitaOneHotScheduleArtifact {
-            k: 16,
+            family: AkitaOneHotFamily::K16,
             profile,
             bytes,
         }],

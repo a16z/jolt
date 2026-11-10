@@ -28,7 +28,7 @@ impl AkitaScheme {
             ));
         }
         if params.flavor != AkitaSetupFlavor::Dense {
-            OneHotFamily::from_parts(params.one_hot_k, params.akita_chunk_profile)
+            OneHotFamily::new(params.one_hot_family, params.akita_chunk_profile)
                 .and_then(|family| {
                     family.validate_num_vars(
                         params.max_num_vars,
@@ -48,13 +48,13 @@ impl AkitaScheme {
                 "the grouped schedule request final shape must equal setup shape".to_owned(),
             ));
         }
-        let _ = validate_one_hot_k(params.one_hot_k).map_err(invalid_setup)?;
+        let _ = validate_one_hot_k(params.one_hot_k()).map_err(invalid_setup)?;
         let artifacts = &params.schedule_artifacts;
         let dense_catalog = artifacts.dense_catalog().map_err(invalid_setup)?;
         let dense_schedule_artifact = || dense_catalog.to_artifact_bytes().map_err(invalid_setup);
         let one_hot_schedule_artifact = || {
             let base = artifacts
-                .one_hot_catalog_for_profile(params.one_hot_k, params.akita_chunk_profile)
+                .one_hot_catalog_for_family(params.one_hot_family, params.akita_chunk_profile)
                 .map_err(invalid_setup)?;
             let catalog = params
                 .grouped_schedule
@@ -66,7 +66,7 @@ impl AkitaScheme {
                             &dense_catalog,
                             &artifacts.full_dense_catalog()?,
                             &base,
-                            params.one_hot_k,
+                            params.one_hot_family,
                             params.akita_chunk_profile,
                         )
                     },
@@ -96,7 +96,7 @@ impl AkitaScheme {
             max_num_polys_per_commitment_group: params.max_num_polys_per_commitment_group,
             max_total_batch_polys: params.max_total_batch_polys,
             default_layout_digest: params.default_layout_digest,
-            one_hot_k: params.one_hot_k,
+            one_hot_family: params.one_hot_family,
             schedule_artifacts: schedule_artifacts.into(),
             prepared: None,
             backend_cache: BackendVerifierCache::default(),

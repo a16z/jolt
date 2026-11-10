@@ -111,7 +111,9 @@ fn artifacts(
         publish_artifact_outputs, render_schedule_artifact_outputs_with_validation,
         MaterializationDiagnostics,
     };
-    use jolt_akita::{schedules::emit::family_specs, AkitaOneHotScheduleArtifact};
+    use jolt_akita::{
+        schedules::emit::family_specs, AkitaOneHotFamily, AkitaOneHotScheduleArtifact,
+    };
     let (shape, _, k) = akita::one_hot_trace_setup_shape(config, program.bytecode.code_size)?;
     fs::create_dir_all(directory)?;
     let filename = format!("jolt-fp128-onehot-k{k}.aks");
@@ -151,7 +153,7 @@ fn artifacts(
         fs::read(path.join("jolt-fp128-dense-bounded.aks"))?,
         fs::read(path.join("jolt-fp128-dense-full.aks"))?,
         vec![AkitaOneHotScheduleArtifact {
-            k,
+            family: AkitaOneHotFamily::for_k(k)?,
             profile: config.akita_chunk_profile,
             bytes: fs::read(directory.join(filename))?,
         }],

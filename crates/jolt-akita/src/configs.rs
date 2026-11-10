@@ -9,6 +9,7 @@ use akita_config::recursive_commitment::RecursiveScheduleConfig;
 use akita_config::{CommitmentConfig, RecursiveCommitmentConfig};
 use akita_params::sis::CommittedSourceClass;
 use akita_params::ChunkedWitnessCfg;
+use akita_schedules::RingDimensionSchedule;
 
 use std::fmt::{Display, Formatter, Result as FormatResult};
 
@@ -20,7 +21,7 @@ macro_rules! delegate_preset {
         $name:ident,
         $base:ty,
         $committed_source_class:expr,
-        $family_name:literal
+        $family_name:literal $(, $ring_schedule:expr)?
     ) => {
         $(#[$doc])*
         #[derive(Clone, Copy, Debug, Default)]
@@ -30,7 +31,7 @@ macro_rules! delegate_preset {
             type Field = <$base as CommitmentConfig>::Field;
             type ExtField = <$base as CommitmentConfig>::ExtField;
             const RING_DIMENSION_SCHEDULE: akita_schedules::RingDimensionSchedule =
-                <$base as CommitmentConfig>::RING_DIMENSION_SCHEDULE;
+                delegate_preset!(@ring_schedule $base $(, $ring_schedule)?);
             const EXT_DEGREE: usize = <$base as CommitmentConfig>::EXT_DEGREE;
 
             fn schedule_family_name() -> &'static str {
@@ -73,6 +74,9 @@ macro_rules! delegate_preset {
             }
         }
     };
+    (@ring_schedule $base:ty) => { <$base as CommitmentConfig>::RING_DIMENSION_SCHEDULE };
+    (@ring_schedule $base:ty, $schedule:expr) => { $schedule };
+
 }
 
 delegate_preset!(
@@ -102,6 +106,25 @@ impl RecursiveScheduleConfig for JoltOneHotK16Direct {
 impl RecursiveScheduleConfig for JoltOneHotK256Direct {
     const RECURSIVE_SCHEDULE_FAMILY_NAME: &'static str = "jolt-fp128-onehot-k256";
 }
+
+delegate_preset!(
+    /// Canonical K256 policy restricted to A-ring dimensions 64 and 128.
+    JoltOneHotK256SmallRingDirect,
+    OneHot,
+    CommittedSourceClass::UnitOneHot { source_chunk_size: AKITA_ONE_HOT_K256 },
+    "jolt-fp128-onehot-k256-a64-128-direct-planner",
+    RingDimensionSchedule {
+        potential_a_dimensions: &[64, 128],
+        ..<OneHot as CommitmentConfig>::RING_DIMENSION_SCHEDULE
+    }
+);
+
+impl RecursiveScheduleConfig for JoltOneHotK256SmallRingDirect {
+    const RECURSIVE_SCHEDULE_FAMILY_NAME: &'static str = "jolt-fp128-onehot-k256-a64-128-candidate";
+}
+
+/// Explicit small-ring policy; never substituted for the default K256 family.
+pub type JoltOneHotK256SmallRing = RecursiveCommitmentConfig<JoltOneHotK256SmallRingDirect>;
 
 /// Runtime K=16 policy. Its catalog may contain either direct or setup-offloaded
 /// rows; the exact admitted row decides the contribution mode for each shape.

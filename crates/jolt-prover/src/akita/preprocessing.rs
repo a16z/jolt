@@ -3,8 +3,8 @@ use jolt_claims::protocols::jolt::lattice::increments::FusedIncLayout;
 use std::sync::Arc;
 
 use jolt_akita::{
-    AkitaField, AkitaProverSetup, AkitaScheduleArtifacts, AkitaScheme, AkitaSetupParams,
-    AkitaVerifierSetup, DenseGroupLayout, GroupedScheduleParams,
+    AkitaField, AkitaOneHotFamily, AkitaProverSetup, AkitaScheduleArtifacts, AkitaScheme,
+    AkitaSetupParams, AkitaVerifierSetup, DenseGroupLayout, GroupedScheduleParams,
 };
 #[cfg(feature = "field-inline")]
 use jolt_claims::protocols::field_inline::lattice::FieldIncLayout;
@@ -100,6 +100,17 @@ pub(crate) fn grouped_setup_params(
                 reason: error.to_string(),
             }
         })?;
+    let family = config
+        .akita_one_hot_family
+        .map_or_else(|| AkitaOneHotFamily::for_k(one_hot_k), Ok)
+        .map_err(|error| PreprocessingError::InvalidConfiguration {
+            reason: error.to_string(),
+        })?;
+    if family.k() != one_hot_k {
+        return Err(PreprocessingError::InvalidConfiguration {
+            reason: "Akita family alphabet differs from the configured committed chunks".to_owned(),
+        });
+    }
     let untrusted_physical_vars = untrusted_advice
         .then(|| advice_physical_num_vars(program, JoltAdviceKind::Untrusted))
         .transpose()?;
@@ -137,7 +148,7 @@ pub(crate) fn grouped_setup_params(
         shape.num_polys,
         shape.num_polys + group_count,
         layout_digest,
-        one_hot_k,
+        family,
         grouped_schedule,
         Arc::clone(schedule_artifacts),
     )

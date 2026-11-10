@@ -1,3 +1,5 @@
+#[cfg(test)]
+use crate::AkitaOneHotFamily;
 use crate::{AkitaScheduleArtifacts, AkitaVerificationContext};
 use akita_config::{CommitmentConfig, TrustedScheduleCatalog};
 use akita_params::PrecommittedGroupProfiles;
@@ -481,7 +483,7 @@ impl AkitaScheme {
     ) -> Result<(AkitaProverSetup, AkitaVerifierSetup), OpeningsError> {
         let verifier = Self::verifier_setup_from_params(&params)?;
         let artifacts = &params.schedule_artifacts;
-        let one_hot_log_k = validate_one_hot_k(params.one_hot_k).map_err(invalid_setup)?;
+        let one_hot_log_k = validate_one_hot_k(params.one_hot_k()).map_err(invalid_setup)?;
         let (backend_prover_setup, cpu_backend, backend_verifier_setup) =
             if params.flavor == AkitaSetupFlavor::OneHot {
                 (None, None, None)
@@ -949,9 +951,14 @@ mod tests {
     ) {
         let artifacts =
             AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::new(8, 2));
-        let setup_params =
-            AkitaSetupParams::one_hot_only(num_vars, num_polys, [4; 32], one_hot_k, artifacts)
-                .with_akita_chunk_profile(profile);
+        let setup_params = AkitaSetupParams::one_hot_only(
+            num_vars,
+            num_polys,
+            [4; 32],
+            AkitaOneHotFamily::for_k(one_hot_k).unwrap(),
+            artifacts,
+        )
+        .with_akita_chunk_profile(profile);
         let (prover_setup, verifier_setup) = AkitaScheme::setup(setup_params).unwrap();
         let row_count = 1usize << (num_vars - one_hot_k.ilog2() as usize);
         let polynomials = (0..num_polys)
@@ -1145,7 +1152,7 @@ mod tests {
             final_group.num_polynomials(),
             final_group.num_polynomials() + 1,
             [3; 32],
-            AKITA_ONE_HOT_K16,
+            AkitaOneHotFamily::K16,
             Some(grouped_schedule),
             AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::new(8, 2)),
         ))
@@ -1190,7 +1197,7 @@ mod tests {
             1,
             2,
             [3; 32],
-            AKITA_ONE_HOT_K16,
+            AkitaOneHotFamily::K16,
             Some(request),
             AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::new(8, 2)),
         ))
@@ -1268,7 +1275,7 @@ mod tests {
                 [AKITA_ONE_HOT_K16, AKITA_ONE_HOT_K256]
                     .into_iter()
                     .map(|k| AkitaOneHotScheduleArtifact {
-                        k,
+                        family: AkitaOneHotFamily::for_k(k).unwrap(),
                         profile: AkitaChunkProfile::default(),
                         bytes: artifacts
                             .one_hot_catalog(k)
@@ -1486,7 +1493,7 @@ mod tests {
                 RECURSIVE_TRACE_LOG_T_CUTOVER + K16_COLUMN_VARIABLES,
                 51,
                 [5; 32],
-                AKITA_ONE_HOT_K16,
+                AkitaOneHotFamily::K16,
                 AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::new(8, 2)),
             )
         };
@@ -1535,7 +1542,7 @@ mod tests {
                 chunked_vars,
                 1,
                 [5; 32],
-                AKITA_ONE_HOT_K16,
+                AkitaOneHotFamily::K16,
                 Arc::clone(&artifacts),
             )
             .with_akita_chunk_profile(AkitaChunkProfile::new(8, 2)),
@@ -1544,7 +1551,7 @@ mod tests {
                 2,
                 2,
                 [5; 32],
-                AKITA_ONE_HOT_K16,
+                AkitaOneHotFamily::K16,
                 Some(GroupedScheduleParams::new(
                     None,
                     None,

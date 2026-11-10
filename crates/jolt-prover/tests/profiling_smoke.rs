@@ -41,6 +41,8 @@ fn profile_run_emits_conformant_artifacts() {
         result_json: None,
         #[cfg(feature = "akita")]
         akita_chunk_profile: AkitaChunkProfile::new(1, 0),
+        #[cfg(feature = "akita")]
+        akita_one_hot_family: None,
         memory_budget: None,
     })
     .unwrap();

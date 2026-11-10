@@ -2,6 +2,7 @@
 //! payloads detached from the record and attached back in place.
 #![expect(clippy::unwrap_used, reason = "tests unwrap successful PCS operations")]
 
+use jolt_akita::AkitaOneHotFamily;
 use std::sync::Arc;
 
 use akita_params::FlatMatrix;
@@ -102,7 +103,7 @@ impl ScalarFixture {
         let artifacts =
             AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::new(8, 2));
         let params = if one_hot {
-            AkitaSetupParams::one_hot_only(variables, 1, [7; 32], 16, artifacts)
+            AkitaSetupParams::one_hot_only(variables, 1, [7; 32], AkitaOneHotFamily::K16, artifacts)
         } else {
             AkitaSetupParams::dense_only(variables, 1, [7; 32], artifacts)
         };
