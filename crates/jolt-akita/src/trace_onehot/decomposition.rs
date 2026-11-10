@@ -945,7 +945,7 @@ fn finish_decompose_fold<const D: usize>(
             .map(|_| Vec::with_capacity(expanded_len))
             .collect::<Vec<_>>();
         for position in compressed.chunks_exact(num_chunks * D) {
-            for (expanded, coeffs) in expanded.iter_mut().zip(position.chunks_exact(D)) {
+            for (expanded, coeffs) in expanded.iter_mut().zip(position.as_chunks::<D>().0) {
                 expanded.extend_from_slice(coeffs);
                 expanded.resize(expanded.len() + (num_digits - 1) * D, 0);
             }
