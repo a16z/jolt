@@ -224,7 +224,7 @@ impl Sequence {
             hot_threshold: 0,
             reserved: 0,
         };
-        let mut cycle_roots = DeviceBuffer::zeroed(
+        let mut cycle_roots = DeviceBuffer::<F>::zeroed(
             &self.gpu.device,
             if cycle_to_cpu { 2 * cycle_rows } else { 0 },
         )?;
@@ -607,7 +607,7 @@ impl AddressPlane {
     }
     #[tracing::instrument(name = "metal_ram_rw_address_handoff", skip_all)]
     fn roots(&mut self, gpu: &Gpu) -> Result<AddressMajorMatrix<F>, MetalError> {
-        let mut output = DeviceBuffer::zeroed(&gpu.device, self.segments.len() * 4)?;
+        let mut output = DeviceBuffer::<F>::zeroed(&gpu.device, self.segments.len() * 4)?;
         let params = RootsParams {
             segments: u32_len(self.segments.len())?,
             source_aux: u32::from(self.source_aux),
