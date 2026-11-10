@@ -15,7 +15,7 @@ use jolt_witness::{JoltVmWitnessConfig, JoltVmWitnessInputs, JoltWitnessPlane, T
 
 use crate::optimized::testing::trimmed;
 use crate::reference::ReferenceBackend;
-use crate::{PrepareKernel, ProofSession, ProverInputs};
+use crate::{PrepareKernel, ProofSession, ProverInputs, SumcheckKernel};
 
 pub(crate) fn challenge_sequence(len: usize, seed: u64) -> Vec<Fr> {
     let mut state = seed;
@@ -228,7 +228,7 @@ pub(crate) fn assert_kernel_parity_with_session<F: JoltField, R>(
     ConcreteSumcheckChallenges<F, R>: SumcheckChallenges<F, ChallengeIdOf<F, R>>,
 {
     let mut reference_session = ProofSession::default();
-    let mut reference = ReferenceBackend
+    let reference = ReferenceBackend
         .prepare(
             &mut reference_session,
             witness,
@@ -240,7 +240,7 @@ pub(crate) fn assert_kernel_parity_with_session<F: JoltField, R>(
             },
         )
         .unwrap();
-    let mut optimized = optimized_slot
+    let optimized = optimized_slot
         .prepare(
             optimized_session,
             witness,
@@ -253,6 +253,38 @@ pub(crate) fn assert_kernel_parity_with_session<F: JoltField, R>(
         )
         .unwrap();
 
+    assert_prepared_kernel_parity(
+        reference,
+        optimized,
+        relation,
+        claims,
+        points,
+        challenges,
+        input_claim,
+        round_challenges,
+    );
+}
+
+/// The same oracle after coupled stage members have all prepared their carries.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors the seam's input decomposition"
+)]
+pub(crate) fn assert_prepared_kernel_parity<F: JoltField, R>(
+    mut reference: Box<dyn SumcheckKernel<F, Relation = R>>,
+    mut optimized: Box<dyn SumcheckKernel<F, Relation = R>>,
+    relation: &R,
+    claims: &SumcheckInputClaims<F, R>,
+    points: &SumcheckInputPoints<F, R>,
+    challenges: &ConcreteSumcheckChallenges<F, R>,
+    input_claim: F,
+    round_challenges: &[F],
+) where
+    R: ConcreteSumcheck<F>,
+    SumcheckInputClaims<F, R>: InputClaims<F, OpeningIdOf<F, R>>,
+    SumcheckOutputClaims<F, R>: OutputClaims<F, OpeningIdOf<F, R>> + PartialEq + Debug,
+    ConcreteSumcheckChallenges<F, R>: SumcheckChallenges<F, ChallengeIdOf<F, R>>,
+{
     let rounds = relation.rounds();
     assert_eq!(reference.num_rounds(), rounds);
     assert_eq!(optimized.num_rounds(), rounds);

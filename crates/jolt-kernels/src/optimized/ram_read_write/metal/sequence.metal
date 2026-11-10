@@ -1207,3 +1207,43 @@ kernel void ram_read_write_cycle_roots(
     output[ulong(index)*2] = h; output[ulong(index)*2+1] = inc;
 }
 
+// Split RAF's large address segments by the same existing hot-chunk map.
+// This avoids serializing a frequently accessed address onto one threadgroup.
+template <typename F>
+kernel void ram_read_write_raf_hot(
+    device const RamReadWriteHotChunk* chunks [[buffer(0)]],
+    device const RamReadWriteHotSegment* hot [[buffer(1)]],
+    device const RamReadWriteSegment* segments [[buffer(2)]],
+    device const uint* blocks [[buffer(3)]], device const F* e_in [[buffer(4)]],
+    device const F* e_out [[buffer(5)]], device F* partials [[buffer(6)]],
+    constant RamReadWriteEndpointParams& p [[buffer(7)]],
+    uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    using Sum = jolt::SumAccumulator<F>;
+    static_assert(Sum::CAPACITY >= RAM_READ_WRITE_HOT_CHUNK_SIZE);
+    threadgroup Sum scratch[8];
+    auto chunk = chunks[group];
+    auto segment = segments[hot[chunk.hot_index].segment_index];
+    auto sum = Sum::zero();
+    uint end = metal::min(segment.length,chunk.local_offset + RAM_READ_WRITE_HOT_CHUNK_SIZE);
+    for (uint i=chunk.local_offset+tid;i<end;i+=256)
+        sum.add(ram_read_write_head(blocks[segment.offset+i],e_in,e_out,p.e_in_length));
+    sum=jolt::threadgroup_merge(sum,scratch,lane,sg,8,32);
+    if(tid==0) partials[group]=sum.reduce();
+}
+
+template <typename F>
+kernel void ram_read_write_raf_hot_reduce(
+    device const RamReadWriteHotSegment* hot [[buffer(0)]],
+    device const F* partials [[buffer(1)]], device F* output [[buffer(2)]],
+    uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    using Sum=jolt::SumAccumulator<F>;
+    static_assert(Sum::CAPACITY >= (1u << 19));
+    threadgroup Sum scratch[8];
+    auto segment=hot[group];
+    auto sum=Sum::zero();
+    for(uint i=tid;i<segment.chunk_count;i+=256) sum.add(partials[segment.first_chunk+i]);
+    sum=jolt::threadgroup_merge(sum,scratch,lane,sg,8,32);
+    if(tid==0) output[segment.segment_index]=sum.reduce();
+}

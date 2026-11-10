@@ -35,7 +35,6 @@ impl<F: JoltField> PrepareKernel<F, RamRafEvaluation<F>> for OptimizedBackend {
         let relation = inputs.relation;
         let dimensions = relation.read_write_dimensions();
         let ram_log_k = relation.ram_log_k();
-        let lowest_address = relation.lowest_address();
         let tau_low = relation.tau_low();
         if tau_low.len() != dimensions.log_t() || ram_log_k != dimensions.log_k() {
             return Err(KernelError::InvariantViolation {
@@ -53,6 +52,25 @@ impl<F: JoltField> PrepareKernel<F, RamRafEvaluation<F>> for OptimizedBackend {
             super::ram_trace::fold_cycles(&address_column, tau_low, addresses)
         };
         RamCycleRecords::consumed(session, false);
+        Self::prepare_ram_raf_folded(inputs, ra_folded)
+    }
+}
+
+impl OptimizedBackend {
+    pub(super) fn prepare_ram_raf_folded<F: JoltField>(
+        inputs: ProverInputs<'_, F, RamRafEvaluation<F>>,
+        ra_folded: Vec<F>,
+    ) -> Result<Box<dyn SumcheckKernel<F, Relation = RamRafEvaluation<F>>>, KernelError<F>> {
+        let relation = inputs.relation;
+        let dimensions = relation.read_write_dimensions();
+        let ram_log_k = relation.ram_log_k();
+        let addresses = 1usize << ram_log_k;
+        let lowest_address = relation.lowest_address();
+        if ra_folded.len() != addresses {
+            return Err(KernelError::InvariantViolation {
+                reason: "RAM RAF folded address length",
+            });
+        }
         let unmap: Vec<F> = (0..addresses as u64)
             .map(|k| F::from_u64(8 * k + lowest_address))
             .collect();

@@ -62,8 +62,18 @@ impl FixtureShape {
 /// so scripts stay trace-consistent by construction.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum RamOp {
-    Read { word: u64 },
-    Write { word: u64, post: u64 },
+    Read {
+        word: u64,
+    },
+    Write {
+        word: u64,
+        post: u64,
+    },
+    /// Address zero has no selector, but its increment remains independent.
+    UnmappedWrite {
+        pre: u64,
+        post: u64,
+    },
     None,
 }
 
@@ -222,6 +232,25 @@ pub(crate) fn with_ram_fixture_field<F: JoltField, R>(
                         }),
                     )
                 }
+                RamOp::UnmappedWrite { pre, post } => (
+                    store,
+                    RegisterState {
+                        rs1: Some(RegisterRead {
+                            register: 2,
+                            value: 0,
+                        }),
+                        rs2: Some(RegisterRead {
+                            register: 3,
+                            value: post,
+                        }),
+                        ..Default::default()
+                    },
+                    RamAccess::Write(RamWrite {
+                        address: 0,
+                        pre_value: pre,
+                        post_value: post,
+                    }),
+                ),
                 RamOp::None => (
                     JoltInstructionRow::default(),
                     RegisterState::default(),

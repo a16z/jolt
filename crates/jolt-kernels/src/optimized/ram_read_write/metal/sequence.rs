@@ -525,6 +525,15 @@ impl ResidentCycle<F> for Sequence {
     }
 }
 impl AddressPlane {
+    #[cfg(test)]
+    pub(super) fn route_counts(&self) -> (usize, usize, usize) {
+        (
+            self.occupied.len() - self.bounded.len() - self.hot.len(),
+            self.bounded.len(),
+            self.hot.len(),
+        )
+    }
+
     fn endpoint<'a>(
         &'a self,
         gpu: &'a Gpu,
@@ -552,6 +561,49 @@ impl AddressPlane {
             ],
             self.segments.len() * THREADS,
         )
+    }
+    #[tracing::instrument(name="metal_ram_raf_prepare",skip_all,fields(addresses=self.segments.len()))]
+    pub(super) fn raf(&mut self, gpu: &Gpu, e_in: &[F], e_out: &[F]) -> Result<Vec<F>, MetalError> {
+        let e_in = DeviceBuffer::from_slice(&gpu.device, e_in)?;
+        let e_out = DeviceBuffer::from_slice(&gpu.device, e_out)?;
+        let mut output = DeviceBuffer::zeroed(&gpu.device, self.segments.len())?;
+        let params = EndpointParams {
+            segments: u32_len(self.segments.len())?,
+            e_in_length: u32_len(e_in.len())?,
+            source_aux: 0,
+            hot_threshold: TILE as u32,
+            raf: 1,
+        };
+        let hot_partials = DeviceBuffer::<F>::zeroed(&gpu.device, self.chunks.len())?;
+        let mut batch = Batch::new(&gpu.device)?;
+        self.endpoint(gpu, &mut batch, &e_in, &e_out, &output, &params)?;
+        gpu.encode(
+            &mut batch,
+            "ram_read_write_raf_hot",
+            &[
+                Binding::buffer(&self.chunks),
+                Binding::buffer(&self.hot),
+                Binding::buffer(&self.segments),
+                Binding::buffer(&self.primary.blocks),
+                Binding::buffer(&e_in),
+                Binding::buffer(&e_out),
+                Binding::buffer(&hot_partials),
+                Binding::value(&params),
+            ],
+            self.chunks.len() * THREADS,
+        )?;
+        gpu.encode(
+            &mut batch,
+            "ram_read_write_raf_hot_reduce",
+            &[
+                Binding::buffer(&self.hot),
+                Binding::buffer(&hot_partials),
+                Binding::buffer(&output),
+            ],
+            self.hot.len() * THREADS,
+        )?;
+        let _ = batch.commit_and_wait()?;
+        Ok(output.read()?.to_vec())
     }
     #[tracing::instrument(name = "metal_ram_rw_address_handoff", skip_all)]
     fn roots(&mut self, gpu: &Gpu) -> Result<AddressMajorMatrix<F>, MetalError> {

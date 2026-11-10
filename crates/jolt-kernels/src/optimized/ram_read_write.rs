@@ -922,6 +922,10 @@ mod tests {
                 RamOp::Read { word: 3 },
                 RamOp::Write { word: 3, post: 9 },
                 RamOp::Read { word: 7 },
+                RamOp::UnmappedWrite {
+                    pre: u64::MAX,
+                    post: 3,
+                },
                 RamOp::None,
                 RamOp::Write { word: 4, post: 2 },
                 RamOp::Read { word: 3 },

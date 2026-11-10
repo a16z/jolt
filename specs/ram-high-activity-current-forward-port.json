@@ -1,0 +1,82 @@
+{
+  "status": "source implemented and peer-reviewed; Cargo, shader execution and performance pending",
+  "correction": "Earlier no-large-missing-CPU-owner conclusions were based on Fibonacci. They do not cover BTree high-activity RAM. Preserve those historical observations; this profile establishes a substantial missing donor GPU family.",
+  "sources": {
+    "current": "65aa13f2411d724ead9615388c077be82f51e0b1",
+    "donor": "7aa549cc9ffce0abe1578609b233d8133d6c14f8",
+    "profile_location": "current-four-workload-regression-check/candidate-btreemap-chrome-profile-location.json",
+    "trace_sha256": "344d60139fd45b4c9747498a12d5b51d1bf5706ecc88d5be9ec7a5d5e2671ad9"
+  },
+  "evidence": {
+    "stage2_s": 3.095288791,
+    "ram_rw_prepare_s": 0.305873,
+    "ram_rw_rounds_s": 1.61565096,
+    "first27_cycle_calls_s": 1.551201795,
+    "last21_address_calls_s": 0.064449165,
+    "ram_raf_prepare_s": 0.299766,
+    "ram_raf_rounds_s": 0.029361,
+    "record_collection_s": 0.035304,
+    "raw_record_collection_admitted": false,
+    "later_ram_val_increment_capture_s": 0.050459,
+    "later_ram_val_increment_records": 5371658,
+    "scope": "These are inclusive named-owner intervals in one verified Chrome observation. Preparation includes its nested record collection and increment carry, so those must not be added again. Cycle calls include previous binds; they are not isolated message costs. No predicted GPU saving."
+  },
+  "confirmed_missing_routes": [
+    "with_metal_compute installs CaptureRamReadWrite, whose only production result is OptimizedBackend::prepare_ram_with_increments. It captures a later RamValCheck source; it never creates a GPU RAM read/write sumcheck.",
+    "Current RamReadWriteKernel cycle phase runs round0_bind/CycleMajorMatrix::bind and quadratic_coefficients on CPU. The raw64MiB sparse-record collector can decline, but this selects the existing native-column CPU path, not a GPU fallback.",
+    "The registry leaves RamRafEvaluation on OptimizedBackend. ram_trace::fold_cycles forms equality weights for every explicit address-prefix cycle and then serially adds each accessed weight into K fields. The0.300s preparation is another missing GPU owner; its0.029s address rounds are already small."
+  ],
+  "donor_transplants": {
+    "host": "metal/ram_read_write.rs::prepare_high_activity_ram_read_write, MetalRamReadWriteKernel::cycle_round_message, enter_address_phase; donor register installs this high-activity route before its sparse host path.",
+    "geometry": "metal/solinas/ram_read_write/runtime.rs::bucket_plan/finish_bucket_plan, prepare_ram_read_write_sequence_with_options, scatter_direct_buckets; count/prefix/scatter chronological accesses into address segments and cycle tiles.",
+    "resident_sequence": "RamReadWriteSequence::{message,bind_and_message,finish}; shader address_bounded and address_hot_{count,prefix,scatter,message} handle different segment lengths, cycle handles the hamming/increment plane, reduce contracts partials. The sequence keeps mutable sparse planes resident and fuses bind+message.",
+    "handoff": "After final cycle bind, donor read_address_roots/read_cycle_roots creates the small AddressMajorMatrix and terminal increment; existing CPU address rounds and output claims finish.",
+    "raf": "RamRafSegmentedAddressPlane and ram_raf_evaluation/runtime.rs::prepare_ram_raf_segmented_sequence reuse the initial sorted cycle-index plane for address pushforward; do not copy donor async-prefetch framework or entire Solinas arithmetic."
+  },
+  "math": {
+    "identity": "For each remaining cycle assignment, sum_k RA_k*(V_k+gamma*(V_k+I)) = (1+gamma)*A + gamma*H*I, where A=sum_k RA_k*V_k and H=sum_k RA_k. Linear cycle binding commutes with the sum defining H. Address segments compute A; the cycle plane computes H*I.",
+    "canonical_owner": "Current rw_matrix::{CycleMajorEntry::bind,quadratic_evals,round0_*,val_slope_term}, RamReadWriteKernel progression, GruenSplitEqPolynomial::checked_cubic and existing AddressMajorMatrix own the semantics. Use current jolt-metal Fp128/Accumulator/SumAccumulator; do not import donor field code.",
+    "independent_increments": "Do not inherit donor assumption that each cycle-plane record is a RAM access. Current increments are an independent post-pre column. Construct cycle-plane support from the UNION of accesses and nonzero increments: H=1 at an access,0 otherwise; I is the canonical increment even on a non-access row. Zero-increment accesses still contribute H and can interact with another row after binding.",
+    "checkpoints": "Missing adjacent entries recover V from raw prev/next checkpoints exactly as CycleMajorEntry::bind. Absence is never an explicit zero value. Address selectors have a no-access suffix; memory values have constant final checkpoints. No power-of-two padding or K*T fields are materialized.",
+    "exceptional_equality": "Donor gruen_poly_deg_3 call alone is insufficient. Preserve current checked_cubic with explicit q(1) when required; both A and H*I must provide the needed endpoint. Zero/one challenges, gamma0/-1 and odd pairs remain exact.",
+    "claims": "Keep current value-init reconstruction from first accesses and RamValFinal, merged equality, final_ra/final_val/final_increment and current derived-table checks. The GPU-to-CPU handoff occurs before address rounds and returns the exact typed current state."
+  },
+  "implementation_sequence": [
+    "1. Factor the existing native-column preparation into a private consumable seed shared by CPU and the actual Metal RAM factory: validated RamAccessColumns, canonical val_init, dimensions/order/point/gamma. Keep current small/sparse CPU selection unchanged. A declined GPU admission consumes that same seed through the existing CPU constructor, without recapture. Preserve the existing bounded RamVal increment carry during this pass.",
+    "2. Count accesses, independent nonzero increments and per-address/per-cycle-tile lengths from those already-produced columns. Compute exact checked phase bytes before allocating the GPU owner. Directly fill typed final buffers through bounded/disjoint producer chunks; no host Vec mirror, no new raw trace walk. Retain SharedRamAddresses for later existing consumers.",
+    "3. Port donor segmented resident cycle sequence with bounded and hot-address paths. Use one private device-cycle variant/interface in RamReadWriteKernel so existing Gruen progression, current checked_cubic and CPU address/final claims stay canonical. The actual GPU implementation supplies coefficient endpoints and a typed final AddressMajorMatrix plus scalar increment; it does not become a second protocol scheduler. Bind+next-message stays fused in one ordinary Batch/wait.",
+    "4. Add the second actual consumer: RamRafEvaluation GPU preparation over the immutable initial segmented address indices. Capture the existing relation tau_low explicitly; do not assume equality with RW point or reuse a claim based on shape. Complete this pushforward before any mutable RW bind overwrites those indices, then park only the K-field result with exact witness/domain/point identity. Existing CPU naive address rounds consume it unchanged. If the source is unavailable or not admitted, keep fold_cycles/fold_record_cycles.",
+    "5. Preserve source-only incremental commits for shared canonical preparation, resident RW, and RAF result consumer. Measure the complete stage2 inclusive envelope and both families, across BTree/SHA as well as sparse Fibonacci. Root chooses execution order."
+  ],
+  "ownership_and_memory": {
+    "no_full_trace_cache": "Existing RamAccessColumns already owns native pre/post prefixes and shared remapped addresses. OuterExtra is released after stage1 openings, so this plan does not extend its lifetime or invent recoverability from lookup indices. No dense field column per RAM address.",
+    "count_symbols": "A=actual accesses; I=nonzero independent increments; U=union support<=A+I; H=hot address-state capacity<=A; K=RAM address domain; J=cycle tiles. Actual A is not in the current trace metadata and must not be inferred from5,371,658 increment records.",
+    "payload_bound": "Address planes use52*A bytes (u32 block +2u64 checkpoints +2F), with at most52*H auxiliary hot storage. Cycle planes use36*U (u32 block +H-field+I-field), plus any explicitly priced out-of-place cycle frontier if needed. Descriptor16*K, tile16*J, hot counts/chunks, equality, endpoint partials/reducers and immutable RAF alias lifetime are charged by exact counts. All arithmetic uses checked sums/products.",
+    "phase_bound": "Charge retained CPU columns4*address_prefix+16*value_prefix, canonical val_init16*K, the existing bounded RamVal carry, count/scatter scratch, initial GPU allocations and simultaneous ping-pong/compaction outputs. Drop count arenas and raw value columns after completed initialization, retaining only the shared addresses/necessary carries. Do not add mutually exclusive initial and later states, or assume their drops without an explicit scope.",
+    "admission": "Explicit capacity/shape decline before source ownership and transcript progress selects current CPU from the prepared seed. Device checks remain advisory with actual allocation checks. Runtime/encoding/computation errors after GPU admission abort; no silent partially bound fallback. Preserve low-activity CPU path rather than forcing small RAM traffic through this owner.",
+    "raf_lifetime": "Borrowed immutable source must outlive its completed pushforward and be released before RW overwrites initial indices. Keep one actual completion dependency through current Batch; no detached worker or hidden cross-session map. Carry only the ready K-field pushforward after that point."
+  },
+  "validation": "Extend existing RAM mixed-traffic/reference oracle only to force device admission and cover a hot segment boundary, independent increment on an absent access, odd live prefix, zero/one equality and final CPU-address handoff/claims. Existing RamRAF reference oracle checks the shared pushforward at its own point. Root runs normal/MTL and relevant Clippy; no new fixture family or broad validation framework.",
+  "priority": "This is a substantive donor family forward-port supported by BTree evidence (~1.55s cycle rounds plus preparation and~0.30s RAF preparation), not another parameter microbenchmark. Source alone does not promise those intervals disappear or establish a20MHz path.",
+  "implementation": {
+    "commits": {
+      "canonical_seed": "5dd86b81f",
+      "resident_rw": "f2d929152",
+      "raf_and_existing_oracle": "this commit"
+    },
+    "source_owner": "RamReadWriteSeed owns the already collected canonical columns and val_init. Low-density prepared sparse kernels remain on CPU; cycle-first native prefixes at least65536 use exact-count GPU admission. A decline consumes the same seed, with no second witness collection.",
+    "address_sequence": "Donor cold<=64, bounded<=4096 and hot4096-entry chunks. Preserve raw pre/post checkpoints and structural support even when RA=0. Primary/auxiliary hot planes alternate only after completed binds.",
+    "cycle_sequence": "H/I support is union(access, nonzero increment), with explicit H=0 for increment-only rows. Aligned4096-cycle tiles compact in place. At bind min(logT,12), fully written per-tile roots become current PrefixColumns, including empty tile positions. Their existing product_endpoints/product_at_one/bind methods finish cycle arithmetic.",
+    "generic_protocol": "RamReadWriteKernel::Phase::Resident advances Gruen exactly once and uses current checked_cubic. The private ResidentCycle interface returns endpoints and final AddressMajorMatrix/terminal increment. The original CPU address scheduler and claims finish unchanged.",
+    "raf": "A proof-local Weak reference to the initialized address plane carries exact witness/device/address/domain identity. RAF upgrades before any RW bind at its actual supplied point. Cold/bounded sums plus hot chunk/final reductions produce the K-vector; prepare_ram_raf_folded owns unchanged unmap, tables and CPU address rounds. A replaced RAF registry slot cannot prolong device-plane lifetime.",
+    "capacity": "Layout uses actual counts A,U,H and actual host Vec capacities; at most64MiB of per-worker K counters. Count cursors are mutated in place. Typed final shared-storage buffers receive disjoint ordered prefix scatter before assume_init. Bounds check all maximal launch/buffer extents before device allocation.",
+    "peak": "max(initial capture/copy phase, resident-round/final-root phase), including simultaneous host/device metadata, occupied indices, exact carry chunk metadata/flatten overlap, shared CPU addresses, val_init and both RAF K-field tables, per-round partials/reductions, CPU cycle roots, final address readback+matrix and64MiB bounded equality/fixed scratch. RamVal carry remains globally capped512MiB. Runtime allocation checks remain advisory/concurrent.",
+    "errors": "No GPU error falls back after admission. Failed encoding/completion/readback aborts; publication follows complete source fill. Unsupported deterministic geometry/capacity declines before GPU source ownership.",
+    "oracle": "The existing captured_ram_sparse_rounds_match_reference_through_handoff fixture now prepares resident RW and RAF before binding; asserts nonempty cold/bounded/hot routes, compares all rounds/typed claims against ReferenceBackend, exercises exceptional q1 and zero/one binds, and verifies Weak source release. Two unmapped address-zero writes exercise independent increments. Fresh-session capture comparison retains and feeds the actual stage2 increment carry into existing RamVal parity. The existing CPU mixed-traffic case also includes one unmapped write.",
+    "reviews": {
+      "pcs": "resident math, checkpoints, q1, handoff and final oracle passed source review",
+      "perf": "host scatter/lifetime passed; requested peak/extent and oracle-continuation fixes applied; final narrow confirmation pending"
+    },
+    "execution": "No Cargo, GPU, tests or benchmarks were run by this agent. Source formatting and diff checks only. No speedup or target achievement claimed."
+  }
+}

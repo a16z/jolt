@@ -1,7 +1,7 @@
 //! Markos' address-segment/cycle-tile sequence over the current native RAM seed.
 //! The generic kernel retains Gruen, the CPU address rounds and all claims.
 use std::mem::MaybeUninit;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use bytemuck_derive::{Pod, Zeroable};
 use jolt_akita::AkitaField as F;
@@ -11,9 +11,11 @@ use jolt_metal::runtime::{
 };
 use jolt_metal::shaders::FIELD_HEADERS;
 use jolt_metal::MetalError;
+use jolt_poly::EqPolynomial;
+use jolt_verifier::stages::stage2::ram_raf_evaluation::RamRafEvaluation;
 use jolt_witness::RandomAccessRows;
 
-use super::super::ram_trace::NO_ACCESS;
+use super::super::ram_trace::{RamAddresses, NO_ACCESS};
 use super::super::ram_val_check::metal::source::{SparseSource, CAPTURE_BYTES};
 use super::super::rw_matrix::AddressMajorEntry;
 use super::*;
@@ -39,6 +41,8 @@ const KERNELS: &[&str] = &[
     "ram_read_write_reduce",
     "ram_read_write_roots",
     "ram_read_write_cycle_roots",
+    "ram_read_write_raf_hot",
+    "ram_read_write_raf_hot_reduce",
 ];
 
 #[repr(C)]
@@ -131,6 +135,9 @@ pub(crate) struct MetalRamReadWrite {
     gpu: Arc<Gpu>,
     min_prefix: usize,
 }
+pub(crate) struct MetalRamRaf {
+    gpu: Arc<Gpu>,
+}
 impl MetalRamReadWrite {
     pub(crate) fn new() -> Result<Self, MetalError> {
         let device = Device::system_default()?;
@@ -161,6 +168,11 @@ impl MetalRamReadWrite {
             min_prefix: MIN_PREFIX,
         })
     }
+    pub(crate) fn raf(&self) -> MetalRamRaf {
+        MetalRamRaf {
+            gpu: Arc::clone(&self.gpu),
+        }
+    }
 }
 
 impl PrepareKernel<F, RamReadWriteChecking<F>> for MetalRamReadWrite {
@@ -172,6 +184,7 @@ impl PrepareKernel<F, RamReadWriteChecking<F>> for MetalRamReadWrite {
     ) -> Result<Box<dyn SumcheckKernel<F, Relation = RamReadWriteChecking<F>>>, KernelError<F>>
     {
         drop(session.take::<SparseSource>());
+        drop(session.take::<RafSource>());
         let Some(rows) = witness.random_access() else {
             return OptimizedBackend.prepare(session, witness, inputs);
         };
@@ -227,7 +240,7 @@ impl PrepareKernel<F, RamReadWriteChecking<F>> for MetalRamReadWrite {
             Arc::clone(&self.gpu),
             layout,
             &seed.columns,
-            rows,
+            rows.clone(),
             seed.log_t,
             seed.gamma,
         )
@@ -235,6 +248,14 @@ impl PrepareKernel<F, RamReadWriteChecking<F>> for MetalRamReadWrite {
         if let Some(carry) = carry {
             session.park(carry);
         }
+        session.park(RafSource {
+            plane: Arc::downgrade(&sequence.address),
+            gpu: Arc::clone(&self.gpu),
+            source: rows,
+            addresses: Arc::clone(&seed.columns.addresses),
+            log_t: seed.log_t,
+            log_k: seed.log_k,
+        });
         Ok(Box::new(RamReadWriteKernel {
             phase: Some(Phase::Resident {
                 cycle: Box::new(sequence),
@@ -246,6 +267,75 @@ impl PrepareKernel<F, RamReadWriteChecking<F>> for MetalRamReadWrite {
             log_t: seed.log_t,
             log_k: seed.log_k,
         }))
+    }
+}
+
+// Published only after complete source initialization. Stage2 prepares RAF before
+// it binds RW, so this borrow needs no duplicate source or challenge callback.
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+struct RafSource {
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    plane: Weak<Mutex<sequence::AddressPlane>>,
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    gpu: Arc<Gpu>,
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    source: RandomAccessRows,
+    addresses: Arc<RamAddresses>,
+    log_t: usize,
+    log_k: usize,
+}
+impl PrepareKernel<F, RamRafEvaluation<F>> for MetalRamRaf {
+    fn prepare(
+        &self,
+        session: &mut ProofSession,
+        witness: &dyn JoltWitnessPlane<F>,
+        inputs: ProverInputs<'_, F, RamRafEvaluation<F>>,
+    ) -> Result<Box<dyn SumcheckKernel<F, Relation = RamRafEvaluation<F>>>, KernelError<F>> {
+        let Some(source) = session.take::<RafSource>() else {
+            return OptimizedBackend.prepare(session, witness, inputs);
+        };
+        let relation = inputs.relation;
+        let dims = relation.read_write_dimensions();
+        if source.log_t != dims.log_t()
+            || source.log_k != dims.log_k()
+            || relation.ram_log_k() != dims.log_k()
+            || relation.tau_low().len() != dims.log_t()
+            || !Arc::ptr_eq(&source.gpu, &self.gpu)
+            || !witness
+                .random_access()
+                .is_some_and(|rows| rows.same_source(&source.source))
+        {
+            return Err(KernelError::InvariantViolation {
+                reason: "resident RAM RAF source/domain mismatch",
+            });
+        }
+        let addresses = SharedRamAddresses::shared(session, witness, dims.log_t())?;
+        if !Arc::ptr_eq(&addresses, &source.addresses) {
+            return Err(KernelError::InvariantViolation {
+                reason: "resident RAM RAF address identity mismatch",
+            });
+        }
+        let plane = source
+            .plane
+            .upgrade()
+            .ok_or(KernelError::InvariantViolation {
+                reason: "resident RAM source retired before RAF preparation",
+            })?;
+        let mut plane = plane.lock().map_err(|_| KernelError::InvariantViolation {
+            reason: "resident RAM source lock poisoned",
+        })?;
+        if plane.bound != 0 {
+            return Err(KernelError::InvariantViolation {
+                reason: "RAM RAF prepared after resident source binding",
+            });
+        }
+        let split = relation.tau_low().len() / 2;
+        let e_out = EqPolynomial::evals(&relation.tau_low()[..split], None);
+        let e_in = EqPolynomial::evals(&relation.tau_low()[split..], None);
+        let folded = plane.raf(&self.gpu, &e_in, &e_out).map_err(compute_error)?;
+        drop(plane);
+        RamCycleRecords::consumed(session, false);
+        OptimizedBackend::prepare_ram_raf_folded(inputs, folded)
     }
 }
 
@@ -263,3 +353,11 @@ fn compute_error(error: MetalError) -> SumcheckError<F> {
         reason: error.to_string(),
     }
 }
+
+#[cfg(test)]
+#[expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "existing reference oracle fails immediately"
+)]
+pub(crate) mod tests;

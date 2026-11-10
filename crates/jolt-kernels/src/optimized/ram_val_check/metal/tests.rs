@@ -1,4 +1,5 @@
 use super::*;
+use crate::optimized::ram_read_write::metal::tests::check_stage2;
 use crate::optimized::ram_trace::RamCycleRecords;
 use crate::optimized::registers_read_write::test_support::assert_kernel_parity_with_session;
 use crate::optimized::testing::{with_ram_fixture_field, FixtureShape, RamOp};
@@ -33,12 +34,30 @@ fn captured_ram_sparse_rounds_match_reference_through_handoff() {
             _ => RamOp::None,
         };
     }
+    ops[7] = RamOp::UnmappedWrite {
+        pre: u64::MAX,
+        post: 3,
+    };
+    ops[8] = RamOp::UnmappedWrite {
+        pre: 1,
+        post: u64::MAX,
+    };
+    for op in &mut ops[100..200] {
+        *op = RamOp::Read { word: 5 };
+    }
+    ops[301] = RamOp::Read { word: 6 };
     let sequence = |len: usize, seed: u64| {
         (0..len)
             .map(|i| F::from_u64(seed + i as u64 * 2))
             .collect::<Vec<_>>()
     };
-    with_ram_fixture_field::<F, _>(shape, Vec::new(), ops, |witness| {
+    with_ram_fixture_field::<F, _>(shape, vec![9, 12, 21, 0, 37, 53], ops, |witness| {
+        let mut session = ProofSession::default();
+        RamCycleRecords::prepare(&mut session, witness, 1 << shape.log_t).unwrap();
+        check_stage2(&mut session, witness, shape);
+        let resident_carry = session.take::<SparseSource>().unwrap();
+        // The stage2 consumers retire their raw-record owner. Keep the original
+        // capture comparison in a fresh session while testing the actual carry below.
         let mut session = ProofSession::default();
         RamCycleRecords::prepare(&mut session, witness, 1 << shape.log_t).unwrap();
         let columns = RamAccessColumns::collect_full(&mut session, witness, shape.log_t).unwrap();
@@ -64,7 +83,12 @@ fn captured_ram_sparse_rounds_match_reference_through_handoff() {
             .unwrap();
         assert_eq!(inc, expected[..inc.len()]);
         assert_eq!(fallback, expected[..fallback.len()]);
-        session.park(carry);
+        assert_eq!(resident_carry.records, carry.records);
+        assert_eq!(
+            resident_carry.materialize(&[F::one()]),
+            carry.materialize(&[F::one()])
+        );
+        session.park(resident_carry);
         drop(columns);
         let r_address = sequence(shape.log_k(), 7);
         let r_cycle = sequence(shape.log_t, 23);
