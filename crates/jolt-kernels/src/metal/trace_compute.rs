@@ -160,7 +160,8 @@ impl MetalTraceCompute {
         k == self.shared.family.k()
             && matches!(
                 (self.shared.family, degree),
-                (AkitaOneHotFamily::K16 | AkitaOneHotFamily::K256, 512)
+                (AkitaOneHotFamily::K16, 512)
+                    | (AkitaOneHotFamily::K256, 256 | 512)
                     | (AkitaOneHotFamily::K256SmallRing, 128)
             )
     }
@@ -584,6 +585,7 @@ impl TraceOneHotComputeKernel for MetalTraceCompute {
                 columns,
                 window_blocks = blocks,
                 algorithm = tracing::field::Empty,
+                panel_tasks_per_group = tracing::field::Empty,
                 gpu_s = tracing::field::Empty
             );
             let _dispatch = dispatch.enter();
@@ -617,6 +619,9 @@ impl TraceOneHotComputeKernel for MetalTraceCompute {
             let _ = dispatch.record("algorithm", algorithm);
             let _ = dispatch.record("gpu_s", gpu_time.as_secs_f64());
             let result = result.read().map_err(compute_error)?;
+            if one_hot_k == 256 {
+                let _ = dispatch.record("panel_tasks_per_group", panel_workspace.tasks_per_group());
+            }
             let per_column = blocks * block_coefficients;
             if result.len() != per_column * columns {
                 return Err(compute_error(
