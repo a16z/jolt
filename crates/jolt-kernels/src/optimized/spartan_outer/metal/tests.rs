@@ -9,7 +9,7 @@ use crate::ReferenceBackend;
 use jolt_claims::NoChallenges;
 use jolt_field::One;
 use jolt_verifier::stages::stage1::outer_remainder::outer_remainder_input_values_from_uniskip_output;
-use jolt_witness::collect_bundles;
+use jolt_witness::{collect_bundles, RowSource};
 
 #[test]
 fn shared_outer_source_matches_reference_and_hands_off() {
@@ -35,7 +35,30 @@ fn shared_outer_source_matches_reference_and_hands_off() {
         )
         .unwrap();
         let mut session = ProofSession::default();
+        let prepared = slot
+            .early_capture()
+            .prepare(witness, log_t)
+            .unwrap()
+            .capture()
+            .unwrap()
+            .unwrap();
+        let identity = witness.random_access().unwrap();
+        assert!(prepared
+            .validate(&slot.0, &identity, 1 << (log_t + 1))
+            .is_err());
+        structured_fixture(1).with_plane(log_t, |other| {
+            assert!(prepared
+                .validate(&slot.0, &other.random_access().unwrap(), 1 << log_t)
+                .is_err());
+        });
+        let prepared_source = Arc::downgrade(&prepared.source.shared);
+        session.park(prepared);
         slot.prepare(&mut session, log_t, &tau, witness).unwrap();
+        assert!(session.state::<PreparedOuterSource>().is_none());
+        assert!(Arc::ptr_eq(
+            &prepared_source.upgrade().unwrap(),
+            &session.state::<ForProduct>().unwrap().0
+        ));
         assert!(session
             .state::<SpartanOuterCarry<F>>()
             .unwrap()
@@ -115,5 +138,8 @@ fn shared_outer_source_matches_reference_and_hands_off() {
         drop(shared);
         drop(session);
         assert!(weak_shared.upgrade().is_none());
+        let capability = slot.early_capture();
+        drop(slot);
+        assert!(capability.prepare(witness, log_t).is_none());
     });
 }

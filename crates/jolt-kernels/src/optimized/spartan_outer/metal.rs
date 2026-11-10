@@ -15,8 +15,9 @@ use jolt_metal::runtime::{
 };
 use jolt_metal::shaders::FIELD_HEADERS;
 use jolt_metal::MetalError;
+use jolt_witness::RandomAccessRows;
 use std::mem::MaybeUninit;
-use std::sync::Mutex;
+use std::sync::{Mutex, Weak};
 
 #[cfg(not(feature = "field-inline"))]
 mod remainder;
@@ -56,7 +57,94 @@ struct OuterGpu {
 }
 #[derive(Clone)]
 pub(crate) struct MetalOuterUniskip(Arc<OuterGpu>);
+/// A replaced Outer slot must not retain a source through its commit wrapper.
+pub(crate) struct EarlyOuterCapture(Weak<OuterGpu>);
+pub(crate) struct OuterCaptureJob {
+    gpu: Arc<OuterGpu>,
+    identity: RandomAccessRows,
+    cycles: usize,
+}
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+pub(crate) struct PreparedOuterSource {
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    gpu: Weak<OuterGpu>,
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    source: Arc<OuterSource>,
+}
+impl EarlyOuterCapture {
+    pub(crate) fn prepare(
+        &self,
+        witness: &dyn JoltWitnessPlane<F>,
+        log_t: usize,
+    ) -> Option<OuterCaptureJob> {
+        let gpu = self.0.upgrade()?;
+        let identity = gpu.source_identity(witness, log_t)?;
+        Some(OuterCaptureJob {
+            gpu,
+            identity,
+            cycles: 1 << log_t,
+        })
+    }
+}
+impl OuterCaptureJob {
+    #[tracing::instrument(skip_all, name = "metal_outer_early_capture")]
+    pub(crate) fn capture(self) -> Result<Option<PreparedOuterSource>, KernelError<F>> {
+        let source = OuterSource::capture(
+            &self.gpu.device,
+            self.identity,
+            self.cycles,
+            self.gpu.min_prefix,
+        )?;
+        Ok(source.map(|source| PreparedOuterSource {
+            gpu: Arc::downgrade(&self.gpu),
+            source,
+        }))
+    }
+}
+impl PreparedOuterSource {
+    fn validate(
+        &self,
+        gpu: &Arc<OuterGpu>,
+        identity: &RandomAccessRows,
+        cycles: usize,
+    ) -> Result<(), KernelError<F>> {
+        let core = self
+            .source
+            .shared
+            .core
+            .lock()
+            .map_err(|_| compute_error(invalid("Outer core lock poisoned")))?;
+        if !self.gpu.ptr_eq(&Arc::downgrade(gpu))
+            || core.cycles != cycles
+            || !core.identity.same_source(identity)
+        {
+            return Err(KernelError::InvariantViolation {
+                reason: "prepared Outer source belongs to a different witness or factory",
+            });
+        }
+        Ok(())
+    }
+}
+impl OuterGpu {
+    fn source_identity(
+        &self,
+        witness: &dyn JoltWitnessPlane<F>,
+        log_t: usize,
+    ) -> Option<RandomAccessRows> {
+        #[cfg(feature = "field-inline")]
+        if witness.field_inline().is_some() {
+            return None;
+        }
+        if self.columns.is_none() || !(6..=31).contains(&log_t) {
+            return None;
+        }
+        witness.random_access()
+    }
+}
 impl MetalOuterUniskip {
+    pub(crate) fn early_capture(&self) -> EarlyOuterCapture {
+        EarlyOuterCapture(Arc::downgrade(&self.0))
+    }
     pub(crate) fn with_product(pairs: Arc<ProductGpu>) -> Result<Self, MetalError> {
         let device = Arc::clone(&pairs.device);
         let terms = pairs.terms;
@@ -105,7 +193,11 @@ impl MetalOuterUniskip {
     }
 }
 impl UniskipKernel<F, OuterRemainder<F>> for MetalOuterUniskip {
-    #[tracing::instrument(skip_all, name = "SpartanOuterUniskip::prepare")]
+    #[tracing::instrument(
+        skip_all,
+        name = "SpartanOuterUniskip::prepare",
+        fields(early_capture = false)
+    )]
     fn prepare(
         &self,
         session: &mut ProofSession,
@@ -113,20 +205,36 @@ impl UniskipKernel<F, OuterRemainder<F>> for MetalOuterUniskip {
         tau: &[F],
         witness: &dyn JoltWitnessPlane<F>,
     ) -> Result<(), KernelError<F>> {
-        #[cfg(feature = "field-inline")]
-        if witness.field_inline().is_some() {
-            return OptimizedOuterUniskip.prepare(session, log_t, tau, witness);
-        }
-        if self.0.columns.is_none() || !(6..=31).contains(&log_t) {
-            return OptimizedOuterUniskip.prepare(session, log_t, tau, witness);
-        }
-        let Some(identity) = witness.random_access() else {
+        let prepared = session.take::<PreparedOuterSource>();
+        let Some(identity) = self.0.source_identity(witness, log_t) else {
+            if prepared.is_some() {
+                return Err(KernelError::InvariantViolation {
+                    reason: "prepared Outer source supplied to an unsupported witness or domain",
+                });
+            }
             return OptimizedOuterUniskip.prepare(session, log_t, tau, witness);
         };
-        let Some(source) =
-            OuterSource::capture(&self.0.device, identity, 1 << log_t, self.0.min_prefix)?
-        else {
-            return OptimizedOuterUniskip.prepare(session, log_t, tau, witness);
+        let source = if let Some(prepared) = prepared {
+            prepared.validate(&self.0, &identity, 1 << log_t)?;
+            if !prepared
+                .source
+                .admit_continuation(&self.0.device)
+                .map_err(compute_error)?
+            {
+                drop(prepared);
+                return OptimizedOuterUniskip.prepare(session, log_t, tau, witness);
+            }
+            let _ = tracing::Span::current().record("early_capture", true);
+            prepared.source
+        } else {
+            // Early capacity or thread-creation decline is retried here after
+            // stage0 temporaries drop. No completed source is captured twice.
+            let Some(source) =
+                OuterSource::capture(&self.0.device, identity, 1 << log_t, self.0.min_prefix)?
+            else {
+                return OptimizedOuterUniskip.prepare(session, log_t, tau, witness);
+            };
+            source
         };
         let prefix = source
             .shared

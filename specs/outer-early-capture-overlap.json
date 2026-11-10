@@ -1,0 +1,57 @@
+{
+  "status": "isolated implementation; source review pending; no Cargo/GPU execution",
+  "source": "Jolt65aa13f2411d724ead9615388c077be82f51e0b1; current complete Outer and shared stage2 owners",
+  "purpose": "Overlap the existing challenge-independent Outer source capture with stage0. Do not change its representation, canonical extraction, arithmetic, grouping or transcript.",
+  "evidence": {
+    "held_release_capture_s": 0.479769209,
+    "source": "outer-simd-current-release-k16-proof/attribution.json",
+    "limit": "This is an inclusive capture interval, not removable CPU time. FusedInc runs before the GPU commitment and can contend for the same CPU workers and memory bandwidth. No benefit is predicted."
+  },
+  "schedule": [
+    "Construct the actual MetalOuterUniskip once in with_metal_compute. Give SharedInstructionCommit a private Weak capability to that factory; replacing the Outer backend then disables early capture rather than retaining an unused17GiB owner.",
+    "Keep InstructionCycleRow::prepare_for_commit first and unchanged. Validate the same native-mode, descriptor, log_t and random-access conditions used by MetalOuterUniskip::prepare before launching any worker.",
+    "Use one scoped worker for OuterSource::capture and run inner.commit_witness on the calling thread with the only mutable ProofSession reference. CommitWitness has no Sync contract; do not move its trait object or add Sync to it. The existing capture uses the same global Rayon pool; do not create another pool.",
+    "Join before SharedInstructionCommit returns, even when commitment fails. On two successes, park one completed prepared-Outer carry in the session. No pending device buffer or worker escapes stage0.",
+    "MetalOuterUniskip::prepare takes and validates a completed carry and uses it once. No carry is parked on early capacity/thread-creation decline, so the ordinary stage1 capture retries admission after stage0 temporaries drop; these declines occur before the full fill. Completed source is never recopied.",
+    "Keep ForProduct publication at its current point after successful Outer preparation. Keep OuterExtra/category release after completed35-claim openings and the existing Stage2/core-only Input lifetimes."
+  ],
+  "private_seams": {
+    "metal.rs": "Move wrapper construction after the actual Outer factory exists; add its weak capture capability. No change to the public CommitWitness trait.",
+    "spartan_outer/metal.rs": "Private early-capture capability and session carry; share admission/source-consumption logic with normal prepare. Capture carries no tau/challenge.",
+    "spartan_outer/native.rs": "Reuse OuterSource::capture unchanged except factoring its existing checked byte calculation if needed for a second preflight. No second witness projection or copied protocol formulas."
+  },
+  "identity": "RandomAccessRows::same_source binds trace Arc, preprocessing Arc and logical cycles. Also require exact requested cycles and same Outer factory/device capability; a mismatched carry is an error, never a source for another proof.",
+  "fallback_and_errors": [
+    "Unsupported field-inline witness, unsupported columns/domain, missing random-access or expired paired factory: do not launch; retain the existing path.",
+    "A scoped-thread creation failure can leave capture unscheduled and retain sequential preparation. Witness, compute and join failures after launch abort this proof after joining; do not hide them as capacity fallback.",
+    "A commitment failure drops the completed capture result. A capture failure drops the successful commitment result. Preserve the first operation error deterministically and do not return a partially successful transcript.",
+    "Capture and GPU allocations keep all existing checked limits. The runtime working-set preflight is advisory, not a reservation; concurrent commitment allocations can still cause a checked capacity error. Do not promise a hard process cap."
+  ],
+  "memory": {
+    "notation": "p is canonical Outer explicit prefix; s=p+1 includes its stored tail. C(t) is other live stage0 device storage, counted once. H(t) is other live host storage.",
+    "capture_bytes": "138*s =64*s core +24*s lookup +48*s OuterExtra +2*s categories. During stage0 exact additional retained payload is138*s, not202*s.",
+    "stage1_component_peak": "Existing202*(p+2)+64MiB bound remains: grouping indices/descriptors drop before B-pair plus collapsed A/B coexist. Do not add138*s again to this bound.",
+    "stage0_coexistence": "C(t)+138*s on device, plus H(t). For current T27/K16 retained selector payload is5,398,068,936B and transformed key1GiB. Source windows retained for openings are those same selector allocations, not another copy. Shared-NTT workspace and per-window readback remain owned by the commit implementation.",
+    "known_t27_bytes": {
+      "p": 134217720,
+      "capture": 18522045498,
+      "categories_in_capture": 268435442,
+      "later_outer_peak_with_scratch": 27179088708,
+      "retained_selectors": 5398068936,
+      "prepared_instruction_host_rows": 5368708800,
+      "fused_inc_host_values": 2147483520
+    },
+    "additional_overlap": "The2GiB FusedInc field vector and its canonical bounded-PCS temporaries can now overlap capture; prepared instruction rows (~5GiB), the raw trace and setup are already live. GPU preflight does not count these CPU allocations.",
+    "admission": "Retain the existing18GiB source cap and202-row-byte+64MiB advisory preflight before capture; every actual allocation checks the current device working set. A single CaptureSizing owner now computes source, retained and peak bytes. At stage1, an early source checks only peak minus retained bytes. Capacity decline releases that source and selects CPU before Outer arithmetic. The normal stage1 capture path remains unchanged when no early source completed.",
+    "limit": "SharedInstructionCommit deliberately wraps an opaque CommitWitness and cannot derive an exact whole-process peak for arbitrary custom implementations. Do not add a generic resource-query framework for this experiment. Report the exact known co-live components above and measured RSS/footprint; early scheduling does not establish a universal total-memory bound."
+  },
+  "no_first_gpu_hook": "ReferenceBackend::commit_witness assembles rows, commits FusedInc, then calls PCS::commit_trace_one_hot. MetalTraceCompute has no ProofSession or Outer capability. There is no existing hook to launch exactly at first GPU dispatch; adding an indirect callback solely for this experiment is out of scope.",
+  "measurement": "One ordinary matched full proof plus separate Chrome profile using the existing frozen workload. Inspect worker capture interval against FusedInc and first commitment dispatch: capture finishing before GPU starts is no GPU overlap. Compare complete stage0+stage1 union and full proof, not relocated stage1 time. Record join wait, RSS/footprint, one source capture, unchanged35 claims and stage2 no-recapture. Existing Outer/Product/Input reference oracle remains the correctness owner; add only carry identity/release coverage to that existing test if needed.",
+  "base": "65aa13f2411d724ead9615388c077be82f51e0b1",
+  "worktree": "/Users/jthaler/jolt-metal-outer-early-capture-20261110.noindex",
+  "checks_pending": [
+    "Existing shared_outer_source_matches_reference_and_hands_off normal and Metal validation: now consumes an early carry, rejects wrong trace/domain, checks same Stage2 Arc and weak-factory release.",
+    "Native/composed/serial kernel Clippy plus integrated prover Clippy, checking scoped-thread Send and feature-gated ownership.",
+    "Verified ordinary whole proof and separate Chrome attribution; no new benchmark or fixture family."
+  ]
+}

@@ -1,6 +1,7 @@
 use jolt_akita::AkitaField;
 use jolt_metal::MetalError;
 use jolt_openings::CommitmentScheme;
+use std::thread::Builder;
 
 use crate::instruction_rows::InstructionCycleRow;
 use crate::optimized::booleanity::metal::MetalBooleanity;
@@ -11,6 +12,7 @@ use crate::optimized::metal_histograms::MetalHistogramAddress;
 use crate::optimized::ram_read_write::metal::MetalRamReadWrite;
 use crate::optimized::ram_val_check::metal::MetalRamVal;
 use crate::optimized::registers_read_write::metal::MetalRegistersReadWrite;
+use crate::optimized::spartan_outer::metal::EarlyOuterCapture;
 use crate::optimized::spartan_product::metal::MetalProductUniskip;
 use crate::{
     CommitWitness, JoltBackend, KernelError, ProofSession, WitnessCommitRequest, WitnessCommitment,
@@ -22,15 +24,11 @@ pub use trace_compute::MetalTraceCompute;
 
 impl<PCS: CommitmentScheme<Field = AkitaField>> JoltBackend<AkitaField, PCS> {
     /// Use Metal for admitted instruction, bytecode, Booleanity and register kernels.
-    /// The commitment slot also shares a bounded canonical CPU row projection
-    /// with later instruction kernels; other slots retain their implementations.
+    /// The commitment slot shares the canonical CPU instruction projection and
+    /// overlaps native Outer capture with commitment before publishing its carry.
     /// Compiles the shaders before any proof starts; device/setup errors are
     /// returned to the caller rather than silently selecting the CPU backend.
     pub fn with_metal_compute(mut self) -> Result<Self, MetalError> {
-        self.commit = Box::new(SharedInstructionCommit {
-            inner: self.commit,
-            byte_limit: 6 << 30,
-        });
         let mut registers = MetalRegistersReadWrite::new()?;
         self.registers_val_evaluation = Box::new(registers.value_evaluation()?);
         self.registers_read_write = Box::new(registers);
@@ -40,7 +38,13 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> JoltBackend<AkitaField, PCS> {
         self.ram_read_write = Box::new(ram_rw);
         self.ram_val_check = Box::new(ram);
         let operands = MetalProductUniskip::new()?;
-        self.spartan_outer_uniskip = Box::new(operands.outer()?);
+        let outer = operands.outer()?;
+        self.commit = Box::new(SharedInstructionCommit {
+            inner: self.commit,
+            byte_limit: 6 << 30,
+            outer: outer.early_capture(),
+        });
+        self.spartan_outer_uniskip = Box::new(outer);
         self.instruction_claim_reduction = Box::new(operands.claim_reduction());
         self.instruction_input = Box::new(operands.input()?);
         self.spartan_product_uniskip = Box::new(operands);
@@ -62,6 +66,7 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> JoltBackend<AkitaField, PCS> {
 struct SharedInstructionCommit<PCS: CommitmentScheme<Field = AkitaField>> {
     inner: Box<dyn CommitWitness<AkitaField, PCS>>,
     byte_limit: u64,
+    outer: EarlyOuterCapture,
 }
 
 impl<PCS: CommitmentScheme<Field = AkitaField>> CommitWitness<AkitaField, PCS>
@@ -79,6 +84,34 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> CommitWitness<AkitaField, PCS>
             1 << request.shape().log_t,
             self.byte_limit,
         )?;
-        self.inner.commit_witness(session, witness, request)
+        let Some(capture) = self.outer.prepare(witness, request.shape().log_t) else {
+            return self.inner.commit_witness(session, witness, request);
+        };
+        let parent = tracing::Span::current();
+        std::thread::scope(|scope| {
+            let worker = Builder::new()
+                .name("jolt-outer-capture".into())
+                .spawn_scoped(scope, move || parent.in_scope(|| capture.capture()));
+            // Keep the non-Sync commitment implementation and the only mutable
+            // session reference on this thread. Join even when commitment fails.
+            let committed = self.inner.commit_witness(session, witness, request);
+            let captured = {
+                let _span = tracing::info_span!("metal_outer_capture_join").entered();
+                match worker {
+                    Ok(worker) => worker
+                        .join()
+                        .map_err(|_| KernelError::InvariantViolation {
+                            reason: "Outer capture worker panicked",
+                        })
+                        .and_then(|result| result),
+                    Err(_) => Ok(None),
+                }
+            };
+            let committed = committed?;
+            if let Some(source) = captured? {
+                session.park(source);
+            }
+            Ok(committed)
+        })
     }
 }

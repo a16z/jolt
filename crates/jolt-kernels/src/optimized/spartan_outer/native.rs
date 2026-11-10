@@ -163,6 +163,31 @@ pub(super) struct OuterSource {
     pub(super) categories: Mutex<Option<DeviceBuffer<u16>>>,
     pub(super) tail: SpartanOuterRow,
 }
+struct CaptureSizing {
+    stored: usize,
+    source: usize,
+    retained: usize,
+    peak: usize,
+}
+impl CaptureSizing {
+    fn new(prefix: usize) -> Option<Self> {
+        let source_row =
+            size_of::<NativeCore>() + size_of::<NativeLookup>() + size_of::<OuterExtra>();
+        let retained_row = source_row + size_of::<u16>();
+        // Grouping metadata drops before B-pair and collapsed A/B coexist.
+        let peak_row = retained_row + 4 * size_of::<AkitaField>();
+        let stored = prefix.checked_add(1)?;
+        Some(Self {
+            stored,
+            source: stored.checked_mul(source_row)?,
+            retained: stored.checked_mul(retained_row)?,
+            peak: prefix
+                .checked_add(2)?
+                .checked_mul(peak_row)?
+                .checked_add(SCRATCH_BYTES)?,
+        })
+    }
+}
 impl OuterSource {
     #[tracing::instrument(name="metal_outer_native_capture", skip_all, fields(prefix=tracing::field::Empty, bytes=tracing::field::Empty, peak_bytes=tracing::field::Empty))]
     pub(super) fn capture(
@@ -175,21 +200,15 @@ impl OuterSource {
             return Ok(None);
         }
         let prefix = identity.constant_suffix_start::<Projection>(cycles)?;
-        let Some(stored) = prefix.checked_add(1) else {
+        let Some(sizing) = CaptureSizing::new(prefix) else {
             return Ok(None);
         };
-        let Some(bytes) = stored.checked_mul(136) else {
-            return Ok(None);
-        };
-        // Native source136 + category2 + B pair32 + first collapsed A/B32.
-        // Uniskip grouping metadata must be released before this overlap.
-        let Some(peak) = prefix
-            .checked_add(2)
-            .and_then(|n| n.checked_mul(202))
-            .and_then(|n| n.checked_add(SCRATCH_BYTES))
-        else {
-            return Ok(None);
-        };
+        let CaptureSizing {
+            stored,
+            source: bytes,
+            peak,
+            ..
+        } = sizing;
         if prefix < min_prefix
             || prefix >= u32::MAX as usize
             || bytes > SOURCE_BYTES
@@ -287,6 +306,25 @@ impl OuterSource {
             categories: Mutex::new(Some(categories)),
             tail,
         })))
+    }
+    pub(super) fn admit_continuation(&self, device: &Device) -> Result<bool, MetalError> {
+        let prefix = self
+            .shared
+            .core
+            .lock()
+            .map_err(|_| invalid("Outer core lock poisoned"))?
+            .prefix;
+        let sizing =
+            CaptureSizing::new(prefix).ok_or_else(|| invalid("Outer capture sizing overflow"))?;
+        let remaining = sizing
+            .peak
+            .checked_sub(sizing.retained)
+            .ok_or_else(|| invalid("Outer retained allocation exceeds its peak"))?;
+        match device.check_additional_peak(remaining) {
+            Ok(()) => Ok(true),
+            Err(error) if error.class() == ErrorClass::Capacity => Ok(false),
+            Err(error) => Err(error),
+        }
     }
     pub(super) fn release_outer(&self) -> Result<(), MetalError> {
         let _ = self
