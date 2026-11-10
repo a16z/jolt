@@ -23,7 +23,7 @@ lookup sidecar and core retain their existing stage2/stage3 release points.
 
 Uniskip groups rows by the canonical fifteen-bit guard category. A bounded
 count/scatter pass over compact categories writes row indices directly to their
-final device buffer. Each group contains at most256 rows; weighted native
+final device buffer. Each group contains at most 256 rows; weighted native
 columns are reduced before applying the nine canonical B-node descriptors and
 extended A guards. The four conditional constant masses preserve both B flag
 selectors without assuming those flags are fixed within a guard category.
@@ -42,7 +42,7 @@ hands off to CPU below4096 rows. Existing pair profiling spans record
 `owner=outer` or `owner=product` to distinguish the two actual callers.
 
 The first-bind overlap is136-byte source,2-byte category,32-byte B pair and
-32-byte next A/B output:202 bytes per cycle (25.25GiB at2^27), plus64MiB
+32-byte next A/B output:202 bytes per cycle (25.25GiB at2^27), plus 64MiB
 combined scratch. The initial opening-only commit used the CPU remainder's
 canonical allocation bound (approximately218 bytes per row); the complete
 candidate bypasses those CPU allocations before they occur.
@@ -59,3 +59,32 @@ The independent oracle reuses the existing structured trace fixture and canonica
 matrix reference. It covers an odd physical prefix, exceptional equality,
 native-to-CPU handoff, all Outer opening values, and exact source identity through Product handoff.
 No Cargo, shader compilation or GPU checks were run while preparing this source.
+
+
+## Current isolated SIMD-column candidate
+
+Restored on combined source `72e1d426b` without changing its Registers, RAM,
+weighted-histogram or K256 owners. The restored files match held `d4c6bde2`,
+including its bounded GPU partial reduction; the registry adds only the paired
+Outer factory. This remains an isolated measurement candidate.
+
+The uniskip kernel assigns column `sg + 8*k` to SIMD group `sg`. Its 32 lanes
+sum the same at-most 256 category rows in lane-strided order, then use the existing
+canonical `simd_merge`. All 256 threads first publish cycle weights, row indices
+and mass categories; one final barrier publishes all 21 weighted columns before
+the unchanged nine-node formulas read them. Thus 42 full-threadgroup barriers
+become two. Each column still contains at most 256 canonical accumulator terms.
+
+Shared memory is 6,480 bytes: 256 field weights, two 256-word index arrays and 21
+field outputs. Existing reflected SIMD32 / 256-thread and device memory admission
+remains authoritative. Source 136B/row, the 202B/row phase peak plus 64MiB scratch,
+category grouping, stage1-to-stage2 carry, analytical tails, all 35 openings and
+resident continuation retain their held owners and lifetimes. No extra witness
+pass, descriptor formula, dispatch, wait or diagnostic selector is added.
+
+The earlier diagnostic measured uniskip read/sum at roughly47 microseconds and
+wait intervals totaling 0.518 seconds, including submission and GPU execution.
+It explains why smaller readback did not improve the complete interval; it does
+not identify a CPU residual. This change targets synchronization within the
+existing GPU operation. No gain is claimed before current-source verification
+and inclusive stage1+stage2+Input/full-proof measurement.

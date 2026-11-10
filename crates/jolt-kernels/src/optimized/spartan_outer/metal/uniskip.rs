@@ -298,8 +298,10 @@ impl ResidentOuter {
             };
             let mut batch = Batch::new(&self.gpu.device)?;
             // SAFETY: bounded category groups contain at most256 valid indices;
-            // all threads participate in scalar reductions, and each group
-            // writes all nine partials. Canonical descriptors cover every term.
+            // all256 threads publish initialized row data. Each SIMD owns
+            // disjoint columns, and all lanes participate in its reduction.
+            // The final group barrier publishes all columns before the nine
+            // node writers read them. Canonical descriptors cover every term.
             unsafe {
                 batch.dispatch_unchecked(
                     self.gpu.library.pipeline(&host_name::<F>(UNISKIP))?,

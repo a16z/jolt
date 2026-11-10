@@ -191,35 +191,43 @@ kernel void spartan_outer_uniskip(
     ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
     using Acc = jolt::Accumulator<F>;
     static_assert(Acc::CAPACITY >= 256, "one category group has at most256 rows");
-    threadgroup Acc scratch[8];
+    // Eight SIMD groups own disjoint columns. Publish the common row data
+    // once, then publish all weighted columns together for the node consumers.
+    threadgroup F cycle_weights[256];
+    threadgroup uint row_indices[256];
+    threadgroup uint constant_indices[256];
     threadgroup F weighted[21]; // seventeen native scalars plus four d/c masses
     OuterGroup source = groups[p.first_group + group];
     uint category = categories[indices[source.first]];
-    bool active = local < source.len;
     uint row = 0, constant_index = 0;
     F e = F::zero();
-    if (active) {
+    if (local < source.len) {
         row = indices[source.first + local];
         e = e_in[row % p.fold.rows.in_len] * e_out[row / p.fold.rows.in_len];
         uint flags = core[row].flags;
         constant_index = ((flags >> p.fold.d_bit) & 1u) + 2 * ((flags >> p.fold.c_bit) & 1u);
     }
-    for (uint column = 0; column < p.unique_columns + 4; column++) {
+    cycle_weights[local] = e;
+    row_indices[local] = row;
+    constant_indices[local] = constant_index;
+    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    for (uint column = sg; column < p.unique_columns + 4; column += 8) {
         Acc sum = Acc::zero();
-        if (active) {
+        for (uint offset = lane; offset < source.len; offset += 32) {
+            F weight = cycle_weights[offset];
             if (column < p.unique_columns) {
-                F value = outer_column<F>(core, lookup, extra, row, columns[column], p.fold.rows, terms);
-                sum.fmadd(e, value);
-            } else if (column - p.unique_columns == constant_index) {
-                sum.add(e);
+                F value = outer_column<F>(core, lookup, extra, row_indices[offset], columns[column], p.fold.rows, terms);
+                sum.fmadd(weight, value);
+            } else if (column - p.unique_columns == constant_indices[offset]) {
+                sum.add(weight);
             }
         }
-        Acc merged = jolt::threadgroup_merge(sum, scratch, lane, sg, 8, 32);
-        if (local == 0) weighted[column] = merged.reduce();
-        // The same scratch is reused; no group may overwrite it while another
-        // is still reading the preceding merge. Also publishes weighted[column].
-        metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        // All32 lanes participate, even when the category group has fewer rows.
+        // Each lane adds at most8 terms; the merged bound remains256 terms.
+        Acc merged = jolt::simd_merge(sum, 32);
+        if (lane == 0) weighted[column] = merged.reduce();
     }
+    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     if (local < p.nodes) {
         uint constants = p.fold.first_terms + p.fold.second_terms;
         device const F* node_weights = weights + ulong(local) * p.weight_stride;
