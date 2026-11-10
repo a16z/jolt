@@ -36,7 +36,8 @@ impl BufferAccess {
     }
 }
 
-/// A shared-storage Metal buffer holding `len` values of `T`.
+/// A Metal buffer holding `len` logical values of `T`. Shared storage permits
+/// host views; explicit private storage requires a copy to shared storage.
 /// Zero-sized element types are rejected at construction.
 ///
 /// # Host and GPU access
@@ -54,7 +55,7 @@ pub struct DeviceBuffer<T> {
     pub(crate) sys: RawBuffer,
     pub(crate) access: BufferAccess,
     len: usize,
-    byte_len: usize,
+    pub(crate) byte_len: usize,
     pub(crate) device_id: u64,
     _element: PhantomData<T>,
 }
@@ -68,7 +69,12 @@ impl<T> DeviceBuffer<T> {
         self.len == 0
     }
 
-    fn byte_len(device: &Device, len: usize) -> Result<usize, MetalError> {
+    /// Actual backing allocation bytes, which may exceed the logical prefix.
+    pub fn allocation_bytes(&self) -> usize {
+        self.sys.allocation_bytes()
+    }
+
+    fn checked_byte_len(len: usize) -> Result<usize, MetalError> {
         if size_of::<T>() == 0 {
             return Err(MetalError::ZeroSizedElement);
         }
@@ -79,8 +85,22 @@ impl<T> DeviceBuffer<T> {
                 requested: (len as u128).saturating_mul(size_of::<T>() as u128),
                 available: usize::MAX as u128,
             })?;
-        device.admit_allocation(byte_len)?;
         Ok(byte_len)
+    }
+
+    fn byte_len(device: &Device, len: usize) -> Result<usize, MetalError> {
+        let bytes = Self::checked_byte_len(len)?;
+        device.admit_allocation(bytes)?;
+        Ok(bytes)
+    }
+
+    fn require_host_storage(&self) -> Result<(), MetalError> {
+        if self.sys.is_private() {
+            return Err(MetalError::InvalidReadback {
+                reason: "private storage requires an explicit copy to shared storage".into(),
+            });
+        }
+        Ok(())
     }
 
     fn from_sys(device: &Device, sys: RawBuffer, len: usize, byte_len: usize) -> Self {
@@ -96,6 +116,33 @@ impl<T> DeviceBuffer<T> {
 }
 
 impl<T: NoUninit> DeviceBuffer<T> {
+    /// Reuses available private storage for a new, wholly uninitialized logical
+    /// prefix of the same element type. This allocates nothing and preserves the
+    /// completion guard. The caller must overwrite every new logical element
+    /// before publishing it, even if the old allocation held initialized data.
+    pub fn recycle_uninit(self, len: usize) -> Result<DeviceBuffer<MaybeUninit<T>>, MetalError> {
+        self.access.require_available("private storage reuse")?;
+        if !self.sys.is_private() {
+            return Err(MetalError::InvalidReadback {
+                reason: "only private storage supports consuming reuse".into(),
+            });
+        }
+        let byte_len = Self::checked_byte_len(len)?;
+        if byte_len > self.allocation_bytes() {
+            return Err(MetalError::InvalidReadback {
+                reason: "reused logical prefix exceeds allocation capacity".into(),
+            });
+        }
+        Ok(DeviceBuffer {
+            sys: self.sys,
+            access: self.access,
+            len,
+            byte_len,
+            device_id: self.device_id,
+            _element: PhantomData,
+        })
+    }
+
     /// Copies `data` into a new device buffer.
     pub fn from_slice(device: &Device, data: &[T]) -> Result<Self, MetalError> {
         let byte_len = Self::byte_len(device, data.len())?;
@@ -135,10 +182,19 @@ impl<T> DeviceBuffer<MaybeUninit<T>> {
         Ok(Self::from_sys(device, sys, len, byte_len))
     }
 
+    /// Allocates GPU-only storage. Host initialization/readback is unavailable;
+    /// a GPU writer must initialize the logical prefix before publication.
+    pub fn uninit_private(device: &Device, len: usize) -> Result<Self, MetalError> {
+        let byte_len = Self::byte_len(device, len)?;
+        let sys = device.sys.new_private_buffer(byte_len)?;
+        Ok(Self::from_sys(device, sys, len, byte_len))
+    }
+
     /// Exclusive storage for host initialization. It cannot overlap an encoded
     /// batch borrow, and uncertain GPU completion prevents access.
     pub fn write_uninit(&mut self) -> Result<&mut [MaybeUninit<T>], MetalError> {
         self.access.require_available("host initialization")?;
+        self.require_host_storage()?;
         self.sys
             .host_uninit(self.len)
             .ok_or_else(|| MetalError::InvalidReadback {
@@ -171,6 +227,7 @@ impl<T: CheckedBitPattern + NoUninit> DeviceBuffer<T> {
     /// a non-canonical one) yields [`MetalError::InvalidReadback`].
     pub fn read(&mut self) -> Result<&[T], MetalError> {
         self.access.require_available("host read")?;
+        self.require_host_storage()?;
         let byte_len = self.byte_len;
         let bytes = self
             .sys

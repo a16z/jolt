@@ -14,6 +14,9 @@ use crate::runtime::TimestampSampling;
 pub(crate) enum RawDevice {}
 
 impl RawDevice {
+    pub(crate) fn new_private_buffer(&self, _bytes: usize) -> Result<RawBuffer, MetalError> {
+        match *self {}
+    }
     pub(crate) fn new_uninit_buffer(&self, _bytes: usize) -> Result<RawBuffer, MetalError> {
         match *self {}
     }
@@ -69,6 +72,13 @@ pub(crate) enum RawPipeline {}
 pub(crate) enum RawBuffer {}
 
 impl RawBuffer {
+    pub(crate) fn allocation_bytes(&self) -> usize {
+        match *self {}
+    }
+    pub(crate) fn is_private(&self) -> bool {
+        match *self {}
+    }
+
     pub(crate) fn host_uninit<T>(&mut self, _len: usize) -> Option<&mut [MaybeUninit<T>]> {
         match *self {}
     }
@@ -80,6 +90,15 @@ impl RawBuffer {
 pub(crate) enum RawCommandBatch {}
 
 impl RawCommandBatch {
+    pub(crate) fn copy_buffer(
+        &mut self,
+        _source: &RawBuffer,
+        _destination: &RawBuffer,
+        _bytes: usize,
+    ) -> Result<(), MetalError> {
+        match *self {}
+    }
+
     pub(crate) fn dispatch(
         &mut self,
         _pipeline: &RawPipeline,

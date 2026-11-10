@@ -1,0 +1,11 @@
+{
+  "scope": "Runtime capability only, child of65aa13. No Registers routing, allocation policy, pool or performance claim.",
+  "private": "Explicit DeviceBuffer<MaybeUninit<T>>::uninit_private uses tracked private storage and never calls contents. Existing shared constructors remain shared. Private read/write_uninit fail explicitly.",
+  "copy": "Batch::copy_buffer<T:NoUninit> requires available distinct same-device buffers, equal logical lengths, and logical bytes multiple4 as required by macOS Metal. It borrows both through completion, ends compute before tracked blit, and reopens serial compute if needed. Only logical bytes are copied; no uninitialized padding. Pending destination publication remains caller unsafe assume_init after successful wait.",
+  "capacity": "allocation_bytes reports physical length separately from logical len. Consuming recycle_uninit accepts private same-T storage only, checks new logical prefix against capacity, preserves access guard, and makes the whole prefix pending. It allocates nothing or exposes stale data.",
+  "errors": "Validation failures precede encoding and leave batch usable. Backend encoding errors poison batch; uncertain completion leaves bound buffers unavailable. Existing counter samples still cover compute dispatches, not blits.",
+  "alignment_limit": "An odd u16 logical prefix is unsupported by the exact blit API. A future Registers consumer can keep offsets shared or explicitly initialize padded metadata; this change does not add a generic tail-copy shader.",
+  "oracle": "Existing vec_add_matches_wrapping_add_for_every_instance now checks private writer/read rejection, typed copy, compute reopening, logical shrink/zero/regrowth with changed data, capacity preservation/rejection, and copy length/alignment rejection. No new test family.",
+  "root_validation_pending": "Runtime Clippy and existing wrapping-add normal/Metal-validation; no Cargo/GPU executed by agent.",
+  "official_copy_contract": "https://developer.apple.com/documentation/metal/mtlblitcommandencoder/copy(from:sourceoffset:to:destinationoffset:size:)"
+}

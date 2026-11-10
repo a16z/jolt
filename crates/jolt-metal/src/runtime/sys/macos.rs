@@ -18,11 +18,11 @@ use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::ProtocolType;
 use objc2_foundation::{NSError, NSString};
 use objc2_metal::{
-    MTLBinding, MTLBindingType, MTLBuffer, MTLBufferBinding, MTLCommandBuffer,
-    MTLCommandBufferErrorDomain, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
-    MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePassDescriptor, MTLComputePipelineState,
-    MTLCreateSystemDefaultDevice, MTLDevice, MTLDispatchType, MTLGPUFamily, MTLLanguageVersion,
-    MTLLibrary, MTLPipelineOption, MTLResourceOptions, MTLSize,
+    MTLBinding, MTLBindingType, MTLBlitCommandEncoder, MTLBuffer, MTLBufferBinding,
+    MTLCommandBuffer, MTLCommandBufferErrorDomain, MTLCommandBufferStatus, MTLCommandEncoder,
+    MTLCommandQueue, MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePassDescriptor,
+    MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice, MTLDispatchType,
+    MTLGPUFamily, MTLLanguageVersion, MTLLibrary, MTLPipelineOption, MTLResourceOptions, MTLSize,
 };
 
 use crate::error::{CommandBufferError, MetalError};
@@ -121,11 +121,32 @@ impl RawDevice {
         RawBuffer::new(raw)
     }
 
+    pub(crate) fn new_private_buffer(&self, bytes: usize) -> Result<RawBuffer, MetalError> {
+        let length = bytes.max(MIN_ALLOCATION);
+        let raw = objc("new private buffer", || {
+            self.raw.newBufferWithLength_options(
+                length,
+                MTLResourceOptions::StorageModePrivate
+                    | MTLResourceOptions::HazardTrackingModeTracked,
+            )
+        })?
+        .ok_or(MetalError::AllocationFailed { bytes })?;
+        let allocated = objc("private buffer length", || raw.length())?;
+        Ok(RawBuffer {
+            raw,
+            contents: None,
+            allocated,
+        })
+    }
+
     pub(crate) fn new_zeroed_buffer(&self, bytes: usize) -> Result<RawBuffer, MetalError> {
         let buffer = self.new_uninit_buffer(bytes)?;
+        let contents = buffer.contents.ok_or(MetalError::InvalidReadback {
+            reason: "new shared buffer has no host storage".into(),
+        })?;
         // SAFETY: `contents` points to `allocated` writable bytes of a
         // shared-storage buffer that no command buffer references yet.
-        unsafe { buffer.contents.write_bytes(0, buffer.allocated) };
+        unsafe { contents.write_bytes(0, buffer.allocated) };
         Ok(buffer)
     }
 
@@ -289,14 +310,14 @@ pub(crate) struct RawPipeline(Retained<ProtocolObject<dyn MTLComputePipelineStat
 
 pub(crate) struct RawBuffer {
     raw: Retained<ProtocolObject<dyn MTLBuffer>>,
-    /// Cached `contents()`; stable for the buffer's lifetime (shared storage).
-    contents: NonNull<u8>,
+    /// Only shared storage has a host pointer. Never call contents on private storage.
+    contents: Option<NonNull<u8>>,
     /// Allocation size in bytes (at least [`MIN_ALLOCATION`]).
     allocated: usize,
 }
 
-// SAFETY: this owns a retained, shared-storage Metal allocation with no
-// thread affinity. Moving it preserves the stable contents pointer and does
+// SAFETY: this owns a retained Metal allocation with no thread affinity.
+// Moving it preserves the shared-storage pointer, if present, and does
 // not create another host owner. Host views require an exclusive borrow and
 // DeviceBuffer checks GPU completion before exposing them. RawBuffer remains
 // !Sync, so this does not permit simultaneous host access from several threads.
@@ -307,23 +328,32 @@ impl RawBuffer {
         let (contents, allocated) = objc("buffer contents", || (raw.contents(), raw.length()))?;
         Ok(Self {
             raw,
-            contents: contents.cast(),
+            contents: Some(contents.cast()),
             allocated,
         })
     }
 
+    pub(crate) fn allocation_bytes(&self) -> usize {
+        self.allocated
+    }
+
+    pub(crate) fn is_private(&self) -> bool {
+        self.contents.is_none()
+    }
+
     pub(crate) fn host_uninit<T>(&mut self, len: usize) -> Option<&mut [MaybeUninit<T>]> {
+        let contents = self.contents?;
         let bytes = len.checked_mul(size_of::<T>())?;
         if bytes > self.allocated
             || bytes > isize::MAX as usize
-            || !(self.contents.as_ptr() as usize).is_multiple_of(align_of::<T>())
+            || !(contents.as_ptr() as usize).is_multiple_of(align_of::<T>())
         {
             return None;
         }
         // SAFETY: the checked allocation covers this aligned slice. Its
         // elements may be uninitialized; the exclusive borrow and the caller's
         // completion check prevent host/GPU overlap.
-        Some(unsafe { slice::from_raw_parts_mut(self.contents.as_ptr().cast(), len) })
+        Some(unsafe { slice::from_raw_parts_mut(contents.as_ptr().cast(), len) })
     }
 
     /// The first `len` bytes of the buffer, for the host.
@@ -332,6 +362,7 @@ impl RawBuffer {
     /// batch borrow and the buffer's completion state. `None` if `len`
     /// exceeds the allocation.
     pub(crate) fn host_bytes(&mut self, len: usize) -> Option<&[u8]> {
+        let contents = self.contents?;
         if len > self.allocated {
             return None;
         }
@@ -340,7 +371,7 @@ impl RawBuffer {
         // and since written only by completed GPU work. The caller checked
         // that no GPU access is in flight. The slice borrows self, so the
         // buffer outlives it.
-        Some(unsafe { slice::from_raw_parts(self.contents.as_ptr(), len) })
+        Some(unsafe { slice::from_raw_parts(contents.as_ptr(), len) })
     }
 }
 
@@ -403,6 +434,15 @@ impl RawCommandBatch {
                     })
             })??;
             self.encoder = Some(encoder);
+        }
+        if self.encoder.is_none() {
+            self.encoder = Some(objc("compute encoder after copy", || {
+                self.buffer
+                    .computeCommandEncoderWithDispatchType(MTLDispatchType::Serial)
+                    .ok_or(MetalError::NilObject {
+                        object: "compute command encoder",
+                    })
+            })??);
         }
         let encoder = self.encoder.as_ref().ok_or(MetalError::InvalidBatch {
             reason: "missing compute encoder",
@@ -476,6 +516,37 @@ impl RawCommandBatch {
             self.end_encoder()?;
         }
         Ok(())
+    }
+
+    pub(crate) fn copy_buffer(
+        &mut self,
+        source: &RawBuffer,
+        destination: &RawBuffer,
+        bytes: usize,
+    ) -> Result<(), MetalError> {
+        self.end_encoder()?;
+        objc("buffer copy encoding", || {
+            let encoder = self
+                .buffer
+                .blitCommandEncoder()
+                .ok_or(MetalError::NilObject {
+                    object: "blit command encoder",
+                })?;
+            // SAFETY: Batch checks matching logical byte extents, device and
+            // distinct allocations, and retains both borrows through completion.
+            // Both resources are tracked; prior encoders have ended.
+            unsafe {
+                encoder.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                    &source.raw,
+                    0,
+                    &destination.raw,
+                    0,
+                    bytes,
+                );
+            }
+            encoder.endEncoding();
+            Ok(())
+        })?
     }
 
     fn end_encoder(&mut self) -> Result<(), MetalError> {

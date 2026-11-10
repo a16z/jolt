@@ -54,6 +54,7 @@ objc2-metal = { workspace = true, features = [
   "MTLAllocation",
   "MTLArgument",
   "MTLBuffer",
+  "MTLBlitCommandEncoder",
   "MTLCommandBuffer",
   "MTLCommandEncoder",
   "MTLCommandQueue",

@@ -1,6 +1,6 @@
 use std::cell::Cell;
 use std::marker::PhantomData;
-use std::mem::size_of;
+use std::mem::{size_of, MaybeUninit};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -157,6 +157,63 @@ impl<'a> Batch<'a> {
         }))
     }
 
+    /// Copies the complete initialized logical prefix into equal-length pending
+    /// storage. Both buffers remain borrowed through batch completion. Publication
+    /// of the destination still requires a successful wait and `assume_init`.
+    /// The logical byte count must be a multiple of four, as required by
+    /// macOS Metal blits. A zero-length copy encodes nothing. GPU samples cover compute
+    /// dispatches only; the command-buffer duration also includes these copies.
+    pub fn copy_buffer<T: NoUninit>(
+        &mut self,
+        source: &'a DeviceBuffer<T>,
+        destination: &'a DeviceBuffer<MaybeUninit<T>>,
+    ) -> Result<(), MetalError> {
+        if self.encoding_failed {
+            return Err(MetalError::InvalidBatch {
+                reason: "an earlier encoding operation failed",
+            });
+        }
+        if source.device_id != self.device_id || destination.device_id != self.device_id {
+            return Err(MetalError::InvalidBatch {
+                reason: "copy buffer belongs to a different device",
+            });
+        }
+        if source.len() != destination.len() || source.byte_len != destination.byte_len {
+            return Err(MetalError::InvalidBatch {
+                reason: "copy requires equal logical buffer lengths",
+            });
+        }
+        if !source.byte_len.is_multiple_of(4) {
+            return Err(MetalError::InvalidBatch {
+                reason: "macOS buffer copies require a multiple of four bytes",
+            });
+        }
+        if std::ptr::eq(&source.access, &destination.access) {
+            return Err(MetalError::InvalidBatch {
+                reason: "copy requires distinct allocations",
+            });
+        }
+        source.access.require_available("buffer copy")?;
+        destination.access.require_available("buffer copy")?;
+        if source.is_empty() {
+            return Ok(());
+        }
+        self.encoding_failed = true;
+        self.sys
+            .copy_buffer(&source.sys, &destination.sys, source.byte_len)?;
+        self.encoding_failed = false;
+        for access in [&source.access, &destination.access] {
+            if !self
+                .bound_buffers
+                .iter()
+                .any(|bound| std::ptr::eq(*bound, access))
+            {
+                self.bound_buffers.push(access);
+            }
+        }
+        Ok(())
+    }
+
     /// Encodes `pipeline` over `grid` with `bindings`.
     ///
     /// The bindings are checked against the kernel's reflected signature
@@ -168,7 +225,7 @@ impl<'a> Batch<'a> {
     /// # Safety
     ///
     /// For every dispatched thread, the kernel must confine device-memory
-    /// accesses to the allocations supplied in `bindings` and keep all device
+    /// accesses to the logical extents supplied in `bindings` and keep all device
     /// and threadgroup accesses within their respective allocations. Every
     /// bound buffer must be large enough for the kernel's complete access
     /// pattern, including access derived from inline values. Aliasing between
@@ -297,7 +354,7 @@ impl<'a> Batch<'a> {
     pub fn commit_and_wait_profiled(self) -> Result<BatchTimings, MetalError> {
         if self.encoding_failed {
             return Err(MetalError::InvalidBatch {
-                reason: "a dispatch failed while it was being encoded",
+                reason: "an operation failed while it was being encoded",
             });
         }
         let Self {

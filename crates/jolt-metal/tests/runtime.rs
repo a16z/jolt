@@ -16,6 +16,7 @@ fn device_is_unavailable_off_macos() {
 
 #[cfg(target_os = "macos")]
 mod gpu {
+    use std::mem::MaybeUninit;
     use std::time::{Duration, Instant};
 
     use jolt_metal::runtime::{
@@ -87,7 +88,11 @@ mod gpu {
             DeviceBuffer::from_slice(&device, &a32).unwrap(),
             DeviceBuffer::from_slice(&device, &b32).unwrap(),
         );
-        let out = DeviceBuffer::<std::mem::MaybeUninit<u64>>::uninit(&device, LEN).unwrap();
+        let mut out = DeviceBuffer::<MaybeUninit<u64>>::uninit_private(&device, LEN).unwrap();
+        assert!(matches!(
+            out.write_uninit(),
+            Err(MetalError::InvalidReadback { .. })
+        ));
         let mut out32 = DeviceBuffer::<u32>::zeroed(&device, LEN).unwrap();
 
         let timestamped =
@@ -130,6 +135,37 @@ mod gpu {
             assert!(samples[1].start < samples[1].end);
         }
         // SAFETY: vec_add completed and wrote every logical u64 output once.
+        let mut private_out = unsafe { out.assume_init() }.unwrap();
+        assert!(matches!(
+            private_out.read(),
+            Err(MetalError::InvalidReadback { .. })
+        ));
+        let out = DeviceBuffer::<MaybeUninit<u64>>::uninit(&device, LEN).unwrap();
+        let mut batch = Batch::new(&device).unwrap();
+        let odd_bytes = DeviceBuffer::from_slice(&device, &[1u8]).unwrap();
+        let odd_output = DeviceBuffer::<MaybeUninit<u8>>::uninit(&device, 1).unwrap();
+        assert!(matches!(
+            batch.copy_buffer(&odd_bytes, &odd_output),
+            Err(MetalError::InvalidBatch { .. })
+        ));
+        let short = DeviceBuffer::<MaybeUninit<u64>>::uninit(&device, LEN - 1).unwrap();
+        assert!(matches!(
+            batch.copy_buffer(&private_out, &short),
+            Err(MetalError::InvalidBatch { .. })
+        ));
+        batch.copy_buffer(&private_out, &out).unwrap();
+        // SAFETY: all LEN lanes use the same initialized inputs and output as
+        // above. This also exercises reopening compute after a tracked blit.
+        unsafe {
+            batch.dispatch_unchecked(
+                pipeline32,
+                &bindings32,
+                Grid::linear(LEN, group(pipeline32)),
+            )
+        }
+        .unwrap();
+        let _ = batch.commit_and_wait().unwrap();
+        // SAFETY: the successful full-prefix copy initialized every u64.
         let mut out = unsafe { out.assume_init() }.unwrap();
 
         let expected: Vec<u64> = a.iter().zip(&b).map(|(x, y)| x.wrapping_add(*y)).collect();
@@ -143,6 +179,53 @@ mod gpu {
             .unwrap();
         assert_eq!(actual, expected);
         assert_eq!(out32.read().unwrap(), expected32);
+
+        let capacity = private_out.allocation_bytes();
+        for len in [LEN / 2, 0, LEN] {
+            let mut pending = private_out.recycle_uninit(len).unwrap();
+            assert_eq!(pending.len(), len);
+            assert_eq!(pending.allocation_bytes(), capacity);
+            assert!(matches!(
+                pending.write_uninit(),
+                Err(MetalError::InvalidReadback { .. })
+            ));
+            let (input, expected) = if len == LEN {
+                (&b_dev, &b)
+            } else {
+                (&a_dev, &a)
+            };
+            let mut batch = Batch::new(&device).unwrap();
+            // SAFETY: len never exceeds either input or the logical output;
+            // vec_add writes each active element, including after regrowth.
+            unsafe {
+                batch.dispatch_unchecked(
+                    pipeline64,
+                    &[
+                        Binding::buffer(input),
+                        Binding::buffer(input),
+                        Binding::buffer(&pending),
+                    ],
+                    Grid::linear(len, group(pipeline64)),
+                )
+            }
+            .unwrap();
+            let _ = batch.commit_and_wait().unwrap();
+            // SAFETY: all logical elements were written; len zero is vacuous.
+            private_out = unsafe { pending.assume_init() }.unwrap();
+            let readback = DeviceBuffer::<MaybeUninit<u64>>::uninit(&device, len).unwrap();
+            let mut batch = Batch::new(&device).unwrap();
+            batch.copy_buffer(&private_out, &readback).unwrap();
+            let _ = batch.commit_and_wait().unwrap();
+            // SAFETY: the completed copy covers exactly the logical prefix.
+            let mut readback = unsafe { readback.assume_init() }.unwrap();
+            let expected: Vec<u64> = expected[..len].iter().map(|x| x.wrapping_add(*x)).collect();
+            assert_eq!(readback.read().unwrap(), expected);
+        }
+        let too_large = capacity / std::mem::size_of::<u64>() + 1;
+        assert!(matches!(
+            private_out.recycle_uninit(too_large),
+            Err(MetalError::InvalidReadback { .. })
+        ));
     }
 
     #[test]
