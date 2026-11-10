@@ -56,7 +56,7 @@ use jolt_witness::{JoltWitnessPlane, WitnessBundle, WitnessError};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
-use super::prefix_product::PrefixColumn;
+use super::prefix_product::{PrefixColumn, PrefixProductDevice, PrefixProducts};
 #[cfg(feature = "field-inline")]
 use super::spartan_outer::{FieldInlineRowCursor, FieldSpartanCarry};
 #[cfg(feature = "field-inline")]
@@ -67,8 +67,7 @@ use super::support::{
 };
 use crate::uniskip::UniskipKernel;
 use crate::{
-    KernelError, MaybeAllocative, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel,
-    SumcheckKernelError,
+    KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
 };
 
 #[cfg(feature = "metal")]
@@ -121,7 +120,7 @@ trait ProductCompute<F: JoltField>: Send + Sync {
         cycles: usize,
         weights: &[F],
         eq: &GruenSplitEqPolynomial<F>,
-    ) -> Result<Box<dyn ProductDeviceColumns<F>>, KernelError<F>>;
+    ) -> Result<Box<dyn PrefixProductDevice<F>>, KernelError<F>>;
     fn finish_openings(&self, point: &[F]) -> Result<(), SumcheckError<F>>;
     fn claimed_inputs(
         &self,
@@ -129,51 +128,6 @@ trait ProductCompute<F: JoltField>: Send + Sync {
         weights: &PrefixCycleWeights<F>,
         point: &[F],
     ) -> Result<Vec<F>, SumcheckKernelError<F>>;
-}
-
-trait ProductDeviceColumns<F: JoltField>: MaybeAllocative + Send {
-    /// Return a small CPU tail only after the device bind completes.
-    fn bind(&mut self, challenge: F) -> Result<Option<[PrefixColumn<F>; 2]>, SumcheckError<F>>;
-    fn products(&mut self, eq: &GruenSplitEqPolynomial<F>) -> Result<[F; 3], SumcheckError<F>>;
-}
-
-#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-enum ProductColumns<F: JoltField> {
-    Cpu {
-        left: PrefixColumn<F>,
-        right: PrefixColumn<F>,
-        purged: bool,
-    },
-    Device(Box<dyn ProductDeviceColumns<F>>),
-}
-
-impl<F: JoltField> ProductColumns<F> {
-    fn bind(&mut self, challenge: F, rounds: usize) -> Result<(), SumcheckError<F>> {
-        match self {
-            Self::Cpu {
-                left,
-                right,
-                purged,
-            } => {
-                let shrunk = left.bind(challenge);
-                let _ = right.bind(challenge);
-                if shrunk && !*purged {
-                    *purged = true;
-                    crate::mem::purge_retained_memory(rounds);
-                }
-            }
-            Self::Device(device) => {
-                if let Some([left, right]) = device.bind(challenge)? {
-                    *self = Self::Cpu {
-                        left,
-                        right,
-                        purged: true,
-                    };
-                }
-            }
-        }
-        Ok(())
-    }
 }
 
 fn extension_positions() -> impl Iterator<Item = usize> {
@@ -603,7 +557,7 @@ impl<F: JoltField> PrepareKernel<F, ProductRemainder<F>> for OptimizedProductRem
 
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 struct ProductRemainderKernel<F: JoltField> {
-    columns: ProductColumns<F>,
+    columns: PrefixProducts<F>,
     prefix_cycles: usize,
     #[cfg_attr(feature = "allocative", allocative(skip))]
     compute: Option<Arc<dyn ProductCompute<F>>>,
@@ -657,7 +611,7 @@ impl<F: JoltField> ProductRemainderKernel<F> {
                 &split_eq,
             )?;
             return Ok(Self {
-                columns: ProductColumns::Device(columns),
+                columns: PrefixProducts::Device(columns),
                 prefix_cycles,
                 compute,
                 split_eq,
@@ -791,7 +745,7 @@ impl<F: JoltField> ProductRemainderKernel<F> {
             endpoints.1,
         );
         Ok(Self {
-            columns: ProductColumns::Cpu {
+            columns: PrefixProducts::Cpu {
                 left: PrefixColumn {
                     values: left,
                     tail: [left_tail; 2],
@@ -910,7 +864,7 @@ impl<F: JoltField> ProveRounds<F> for ProductRemainderKernel<F> {
         let eq = &self.split_eq;
         let need_one = eq.current_linear_evals().1.is_zero() && !eq.current_scalar().is_zero();
         let [q_zero, q_infinity, q_one] = match &mut self.columns {
-            ProductColumns::Cpu { left, right, .. } => {
+            PrefixProducts::Cpu { left, right, .. } => {
                 let (zero, infinity) = self
                     .pending_endpoints
                     .take()
@@ -925,7 +879,7 @@ impl<F: JoltField> ProveRounds<F> for ProductRemainderKernel<F> {
                     },
                 ]
             }
-            ProductColumns::Device(device) => device.products(eq)?,
+            PrefixProducts::Device(device) => device.products(eq)?,
         };
         eq.checked_cubic(q_zero, q_infinity, previous_claim, round, || q_one)
     }

@@ -1,0 +1,335 @@
+//! Proof-local native source and the complete Outer opening consumer.
+use super::super::native_operands::{
+    compute_error, invalid, ForProduct, InputTerms, SOURCE_HEADER,
+};
+use super::super::spartan_product::metal::ProductGpu;
+#[cfg(not(feature = "field-inline"))]
+use super::super::spartan_product::metal::ResidentPair;
+use super::native::{self, OuterSource, SCRATCH_BYTES};
+use super::*;
+use bytemuck_derive::{Pod, Zeroable};
+use jolt_akita::AkitaField as F;
+use jolt_field::{Ring, Zero};
+use jolt_metal::runtime::{
+    host_name, Batch, Binding, Device, DeviceBuffer, Grid, LibrarySpec, ShaderLibrary,
+};
+use jolt_metal::shaders::FIELD_HEADERS;
+use jolt_metal::MetalError;
+use std::mem::MaybeUninit;
+use std::sync::Mutex;
+
+#[cfg(not(feature = "field-inline"))]
+mod remainder;
+#[cfg(not(feature = "field-inline"))]
+mod uniskip;
+const UNISKIP: &str = "spartan_outer_uniskip";
+const REDUCE: &str = "spartan_outer_reduce";
+const REDUCE_ROWS: usize = 1024;
+const PREPARE: &str = "spartan_outer_prepare";
+const COLLAPSE: &str = "spartan_outer_collapse";
+const OPENINGS: &str = "spartan_outer_openings";
+const THREADS: usize = 256;
+const MIN_PREFIX: usize = 1 << 16;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct OuterParams {
+    first_block: u32,
+    blocks: u32,
+    count: u32,
+    in_len: u32,
+    prefix: u32,
+    cycles: u32,
+    columns: u32,
+    need_one: u32,
+}
+struct OuterGpu {
+    #[cfg(not(feature = "field-inline"))]
+    pairs: Arc<ProductGpu>,
+    device: Arc<Device>,
+    library: ShaderLibrary,
+    terms: InputTerms,
+    columns: Option<Vec<u32>>,
+    min_prefix: usize,
+    #[cfg(not(feature = "field-inline"))]
+    reduce_rows: usize,
+}
+#[derive(Clone)]
+pub(crate) struct MetalOuterUniskip(Arc<OuterGpu>);
+impl MetalOuterUniskip {
+    pub(crate) fn with_product(pairs: Arc<ProductGpu>) -> Result<Self, MetalError> {
+        let device = Arc::clone(&pairs.device);
+        let terms = pairs.terms;
+        let columns = SPARTAN_OUTER_R1CS_INPUTS
+            .into_iter()
+            .map(native::column)
+            .collect();
+        let mut spec = LibrarySpec::new();
+        for (name, source) in FIELD_HEADERS {
+            spec = spec.source(name, source);
+        }
+        spec = spec
+            .source("native_operands.metal", SOURCE_HEADER)
+            .source(
+                "outer_reduce_geometry",
+                &format!("#define OUTER_REDUCE_ROWS {REDUCE_ROWS}"),
+            )
+            .source("spartan_outer.metal", include_str!("outer.metal"))
+            .instantiate::<F>(OPENINGS)
+            .instantiate::<F>(UNISKIP)
+            .instantiate::<F>(REDUCE)
+            .instantiate::<F>(PREPARE)
+            .instantiate::<F>(COLLAPSE);
+        let library = ShaderLibrary::compile(&device, &spec)?;
+        for name in [OPENINGS, UNISKIP, REDUCE, PREPARE, COLLAPSE] {
+            let pipeline = library.pipeline(&host_name::<F>(name))?;
+            if pipeline.thread_execution_width() != 32
+                || pipeline.max_total_threads_per_threadgroup() < THREADS
+                || pipeline.static_threadgroup_memory_length()
+                    > device.limits().max_threadgroup_memory_length
+            {
+                return Err(invalid("Outer requires SIMD32 and 256 threads"));
+            }
+        }
+        Ok(Self(Arc::new(OuterGpu {
+            #[cfg(not(feature = "field-inline"))]
+            pairs,
+            device,
+            library,
+            terms,
+            columns,
+            min_prefix: MIN_PREFIX,
+            #[cfg(not(feature = "field-inline"))]
+            reduce_rows: REDUCE_ROWS,
+        })))
+    }
+}
+impl UniskipKernel<F, OuterRemainder<F>> for MetalOuterUniskip {
+    #[tracing::instrument(skip_all, name = "SpartanOuterUniskip::prepare")]
+    fn prepare(
+        &self,
+        session: &mut ProofSession,
+        log_t: usize,
+        tau: &[F],
+        witness: &dyn JoltWitnessPlane<F>,
+    ) -> Result<(), KernelError<F>> {
+        #[cfg(feature = "field-inline")]
+        if witness.field_inline().is_some() {
+            return OptimizedOuterUniskip.prepare(session, log_t, tau, witness);
+        }
+        if self.0.columns.is_none() || !(6..=31).contains(&log_t) {
+            return OptimizedOuterUniskip.prepare(session, log_t, tau, witness);
+        }
+        let Some(identity) = witness.random_access() else {
+            return OptimizedOuterUniskip.prepare(session, log_t, tau, witness);
+        };
+        let Some(source) =
+            OuterSource::capture(&self.0.device, identity, 1 << log_t, self.0.min_prefix)?
+        else {
+            return OptimizedOuterUniskip.prepare(session, log_t, tau, witness);
+        };
+        let prefix = source
+            .shared
+            .core
+            .lock()
+            .map_err(|_| compute_error(invalid("Outer core lock poisoned")))?
+            .prefix;
+        let compute = Arc::new(ResidentOuter {
+            gpu: Arc::clone(&self.0),
+            source: Arc::clone(&source),
+            prefix,
+            claims: Mutex::new(None),
+        });
+        OptimizedOuterUniskip::prepare_from_store(
+            session,
+            log_t,
+            tau,
+            BundleStore::resolve(witness, 1 << log_t)?,
+            Some(compute),
+            #[cfg(feature = "field-inline")]
+            Vec::new(),
+        )?;
+        // The source is complete and uniskip preparation succeeded. Protocol
+        // ordering keeps Product after Outer; any later compute error aborts
+        // the proof/session, rather than falling back after transcript progress.
+        session.park(ForProduct(Arc::clone(&source.shared)));
+        Ok(())
+    }
+    fn first_round_poly(
+        &self,
+        session: &mut ProofSession,
+        late_tau: &[F],
+        inputs: &(),
+    ) -> Result<UnivariatePoly<F>, KernelError<F>> {
+        OptimizedOuterUniskip.first_round_poly(session, late_tau, inputs)
+    }
+}
+struct OuterClaims {
+    point: Vec<F>,
+    values: Vec<F>,
+}
+struct ResidentOuter {
+    gpu: Arc<OuterGpu>,
+    source: Arc<OuterSource>,
+    prefix: usize,
+    claims: Mutex<Option<OuterClaims>>,
+}
+impl OuterCompute<F> for ResidentOuter {
+    fn prefix_cycles(&self) -> usize {
+        self.prefix
+    }
+    #[cfg(not(feature = "field-inline"))]
+    fn extension_values(&self, tau_low: &[F]) -> Result<Vec<F>, KernelError<F>> {
+        self.extended_values(tau_low)
+    }
+    #[cfg(not(feature = "field-inline"))]
+    fn prepare_columns(
+        &self,
+        folds: &PreparedBFolds<F>,
+        lagrange: &[F],
+        eq: &GruenSplitEqPolynomial<F>,
+    ) -> Result<Box<dyn PrefixProductDevice<F>>, KernelError<F>> {
+        self.prepare_remainder(folds, lagrange, eq)
+            .map_err(|error| compute_error(error).into())
+    }
+    fn finish_openings(&self, point: &[F]) -> Result<(), SumcheckError<F>> {
+        self.openings(point).map_err(compute_error)
+    }
+    fn cached_openings(&self, point: &[F]) -> Result<Vec<F>, SumcheckKernelError<F>> {
+        let invalid = || SumcheckKernelError::InvariantViolation {
+            reason: "Outer opening cache is absent, poisoned or has a different point",
+        };
+        let cache = self.claims.lock().map_err(|_| invalid())?;
+        let claims = cache.as_ref().ok_or_else(invalid)?;
+        if claims.point != point {
+            return Err(invalid());
+        }
+        Ok(claims.values.clone())
+    }
+}
+impl ResidentOuter {
+    fn openings(&self, point: &[F]) -> Result<(), MetalError> {
+        let mut cache = self
+            .claims
+            .lock()
+            .map_err(|_| invalid("Outer opening cache poisoned"))?;
+        if let Some(claims) = cache.as_ref() {
+            if claims.point != point {
+                return Err(invalid("Outer opening point changed"));
+            }
+            return Ok(());
+        }
+        let span = tracing::info_span!("metal_outer_openings", gpu_s = tracing::field::Empty);
+        let _span = span.enter();
+        let core = self
+            .source
+            .shared
+            .core
+            .lock()
+            .map_err(|_| invalid("Outer core lock poisoned"))?;
+        if point.len() != core.cycles.ilog2() as usize {
+            return Err(invalid("Outer opening point dimension"));
+        }
+        let columns = self
+            .gpu
+            .columns
+            .as_ref()
+            .ok_or_else(|| invalid("unsupported Outer columns"))?;
+        let weights = PrefixCycleWeights::new(point, core.prefix);
+        let tail = weights.block(weights.blocks() - 1);
+        let (inner, outer) = weights.split_evals();
+        let inner_buffer = DeviceBuffer::from_slice(&self.gpu.device, inner)?;
+        let outer_buffer = DeviceBuffer::from_slice(&self.gpu.device, outer)?;
+        let columns_buffer = DeviceBuffer::from_slice(&self.gpu.device, columns)?;
+        let lookup = self
+            .source
+            .shared
+            .lookup
+            .lock()
+            .map_err(|_| invalid("Outer lookup lock poisoned"))?;
+        let extra = self
+            .source
+            .extra
+            .lock()
+            .map_err(|_| invalid("Outer extra lock poisoned"))?;
+        let extra_buffer = extra
+            .as_ref()
+            .ok_or_else(|| invalid("Outer source released before openings"))?;
+        let blocks = tail.start.div_ceil(inner.len());
+        let window = (SCRATCH_BYTES / 2 / (columns.len() * size_of::<F>())).max(1);
+        let mut values = vec![F::zero(); columns.len()];
+        let mut gpu_s = 0.0;
+        for first in (0..blocks).step_by(window) {
+            let count = window.min(blocks - first);
+            let partials =
+                DeviceBuffer::<MaybeUninit<F>>::uninit(&self.gpu.device, count * columns.len())?;
+            let params = OuterParams {
+                first_block: word(first)?,
+                blocks: word(count)?,
+                count: word(tail.start)?,
+                in_len: word(inner.len())?,
+                prefix: word(core.prefix)?,
+                cycles: word(core.cycles)?,
+                columns: word(columns.len())?,
+                need_one: 0,
+            };
+            let mut batch = Batch::new(&self.gpu.device)?;
+            // SAFETY: each canonical column/block group writes one partial;
+            // source includes its tail representative and guards logical-end successors.
+            unsafe {
+                batch.dispatch_unchecked(
+                    self.gpu.library.pipeline(&host_name::<F>(OPENINGS))?,
+                    &[
+                        Binding::buffer(&core.buffer),
+                        Binding::buffer(&*lookup),
+                        Binding::buffer(extra_buffer),
+                        Binding::buffer(&columns_buffer),
+                        Binding::buffer(&inner_buffer),
+                        Binding::buffer(&outer_buffer),
+                        Binding::buffer(&partials),
+                        Binding::value(&params),
+                        Binding::value(&self.gpu.terms),
+                    ],
+                    Grid::linear(count * columns.len() * THREADS, THREADS),
+                )?;
+            }
+            gpu_s += batch.commit_and_wait()?.as_secs_f64();
+            // SAFETY: completed groups wrote every scalar partial.
+            let mut partials = unsafe { partials.assume_init() }?;
+            for row in partials.read()?.chunks_exact(columns.len()) {
+                for (sum, &value) in values.iter_mut().zip(row) {
+                    *sum += value;
+                }
+            }
+        }
+        let mass = tail.inner[0] * tail.outer;
+        let mut flags = vec![F::zero(); columns.len()];
+        let mut scalars = vec![F::zero(); columns.len()];
+        self.source.tail.visit_claims(
+            |index, flag| flags[index] = F::from_bool(flag),
+            |index, magnitude, positive| {
+                let value = F::from_u128(magnitude);
+                scalars[index] = if positive { value } else { -value };
+            },
+        );
+        for ((value, flag), scalar) in values.iter_mut().zip(flags).zip(scalars) {
+            *value += mass * (flag + scalar);
+        }
+        let _ = span.record("gpu_s", gpu_s);
+        *cache = Some(OuterClaims {
+            point: point.to_vec(),
+            values,
+        });
+        drop(extra);
+        drop(lookup);
+        drop(core);
+        self.source.release_outer()?;
+        Ok(())
+    }
+}
+fn word(value: usize) -> Result<u32, MetalError> {
+    u32::try_from(value).map_err(|_| invalid("Outer index exceeds uint"))
+}
+
+#[cfg(all(test, not(feature = "field-inline")))]
+mod tests;

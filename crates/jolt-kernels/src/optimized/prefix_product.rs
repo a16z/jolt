@@ -1,5 +1,7 @@
+use crate::MaybeAllocative;
 use jolt_field::{Accumulator, JoltField};
 use jolt_poly::{bind_prefix_in_place, GruenSplitEqPolynomial};
+use jolt_sumcheck::SumcheckError;
 
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 pub(crate) struct PrefixColumn<F: JoltField> {
@@ -67,6 +69,51 @@ impl<F: JoltField> PrefixColumn<F> {
             zero + mass * self.tail[0] * other.tail[0],
             infinity + mass * (self.tail[1] - self.tail[0]) * (other.tail[1] - other.tail[0]),
         )
+    }
+}
+
+pub(crate) trait PrefixProductDevice<F: JoltField>: MaybeAllocative + Send {
+    /// Return a small CPU tail only after the device bind completes.
+    fn bind(&mut self, challenge: F) -> Result<Option<[PrefixColumn<F>; 2]>, SumcheckError<F>>;
+    fn products(&mut self, eq: &GruenSplitEqPolynomial<F>) -> Result<[F; 3], SumcheckError<F>>;
+}
+
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+pub(crate) enum PrefixProducts<F: JoltField> {
+    Cpu {
+        left: PrefixColumn<F>,
+        right: PrefixColumn<F>,
+        purged: bool,
+    },
+    Device(Box<dyn PrefixProductDevice<F>>),
+}
+
+impl<F: JoltField> PrefixProducts<F> {
+    pub(crate) fn bind(&mut self, challenge: F, rounds: usize) -> Result<(), SumcheckError<F>> {
+        match self {
+            Self::Cpu {
+                left,
+                right,
+                purged,
+            } => {
+                let shrunk = left.bind(challenge);
+                let _ = right.bind(challenge);
+                if shrunk && !*purged {
+                    *purged = true;
+                    crate::mem::purge_retained_memory(rounds);
+                }
+            }
+            Self::Device(device) => {
+                if let Some([left, right]) = device.bind(challenge)? {
+                    *self = Self::Cpu {
+                        left,
+                        right,
+                        purged: true,
+                    };
+                }
+            }
+        }
+        Ok(())
     }
 }
 

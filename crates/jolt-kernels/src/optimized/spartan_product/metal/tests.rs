@@ -87,7 +87,7 @@ fn resident_operands_share_reference_claims_and_input_handoff() {
             )
             .unwrap();
         let mut metal = ProductRemainderKernel::prepare(session.take().unwrap(), &inputs).unwrap();
-        assert!(matches!(metal.columns, ProductColumns::Device(_)));
+        assert!(matches!(metal.columns, PrefixProducts::Device(_)));
         for (round, &challenge) in challenges.iter().enumerate() {
             let bind = (round > 0).then(|| challenges[round - 1]);
             let expected = reference.prove_round(bind, round, previous).unwrap();
@@ -100,7 +100,7 @@ fn resident_operands_share_reference_claims_and_input_handoff() {
         }
         reference.finish_rounds(challenges[log_t - 1]).unwrap();
         metal.finish_rounds(challenges[log_t - 1]).unwrap();
-        assert!(matches!(metal.columns, ProductColumns::Cpu { .. }));
+        assert!(matches!(metal.columns, PrefixProducts::Cpu { .. }));
         let output = metal.output_claims(&claims).unwrap();
         assert_eq!(output, reference.output_claims(&claims).unwrap());
         #[cfg(feature = "field-inline")]

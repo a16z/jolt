@@ -1,0 +1,61 @@
+# Shared native Outer source
+
+This isolated candidate extends the validated Product/ICR/Input source to stage 1.
+It is not an accepted performance change. Adoption requires all three Outer
+phases, the downstream consumers, and an inclusive verified full-proof comparison.
+
+The canonical Outer extractor runs once per projected row. It produces the
+existing64-byte Input/Product core,24-byte lookup sidecar and48-byte Outer
+supplement. The supplement holds mapped PC, RAM address/read/write and the
+canonical truncated Product magnitude. Packed flags preserve the existing low
+ten bits, add the exact Outer booleans, and carry Product sign. In particular,
+Outer ShouldJump on a missing successor is not inferred from Product NextIsNoop.
+The two successor PC columns use guarded source reads inside the logical domain.
+
+The source contains its explicit joint prefix and one tail representative.
+Final buffers are initialized directly, without a full host source mirror.
+A capacity decline happens before publication and retains CPU Outer; Product can
+then attempt its smaller independent source. Other failures abort the proof.
+Only the fully initialized core/lookup owner is parked for Product during Outer
+preparation. Product checks exact trace/preprocessing identity and logical cycles.
+The Outer-only supplement is released after completed opening evaluation; the
+lookup sidecar and core retain their existing stage2/stage3 release points.
+
+Uniskip groups rows by the canonical fifteen-bit guard category. A bounded
+count/scatter pass over compact categories writes row indices directly to their
+final device buffer. Each group contains at most256 rows; weighted native
+columns are reduced before applying the nine canonical B-node descriptors and
+extended A guards. The four conditional constant masses preserve both B flag
+selectors without assuming those flags are fixed within a guard category.
+
+Group metadata is bounded:4 bytes per row for device indices, at most8 bytes
+per row each for host and device descriptors. At most64 count/scatter jobs use
+two128KiB histograms each. Native source/category plus overlapping metadata is
+at most158 bytes per row; histograms and bounded partial windows fit the64MiB
+scratch allowance. All group metadata drops before remainder preparation.
+
+Remainder preparation keeps only a category and two B values per explicit row.
+Its first bind collapses the stream bit and produces the next message together.
+The result uses the existing resident pair implementation shared with Product;
+no second dense bind or product-endpoint shader is introduced. The pair owner
+hands off to CPU below4096 rows. Existing pair profiling spans record
+`owner=outer` or `owner=product` to distinguish the two actual callers.
+
+The first-bind overlap is136-byte source,2-byte category,32-byte B pair and
+32-byte next A/B output:202 bytes per cycle (25.25GiB at2^27), plus64MiB
+combined scratch. The initial opening-only commit used the CPU remainder's
+canonical allocation bound (approximately218 bytes per row); the complete
+candidate bypasses those CPU allocations before they occur.
+
+Opening columns follow the canonical declaration. The CPU retains its
+small-scalar and signed-product accumulators through a shared native-value
+visitor. The GPU resolves compact column locations, uses the existing field
+conversions, and reduces split equality blocks. PrefixCycleWeights supplies the
+constant-suffix singleton, including the final actual row for a full prefix.
+Fallible GPU work completes in finish_rounds; output_claims reads an exact-point
+cache and performs no device work.
+
+The independent oracle reuses the existing structured trace fixture and canonical
+matrix reference. It covers an odd physical prefix, exceptional equality,
+native-to-CPU handoff, all Outer opening values, and exact source identity through Product handoff.
+No Cargo, shader compilation or GPU checks were run while preparing this source.

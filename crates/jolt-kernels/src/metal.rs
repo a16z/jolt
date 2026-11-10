@@ -37,6 +37,7 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> JoltBackend<AkitaField, PCS> {
         self.ram_read_write = Box::new(ram.preparation());
         self.ram_val_check = Box::new(ram);
         let operands = MetalProductUniskip::new()?;
+        self.spartan_outer_uniskip = Box::new(operands.outer()?);
         self.instruction_claim_reduction = Box::new(operands.claim_reduction());
         self.instruction_input = Box::new(operands.input()?);
         self.spartan_product_uniskip = Box::new(operands);

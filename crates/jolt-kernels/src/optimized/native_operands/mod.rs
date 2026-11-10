@@ -38,6 +38,26 @@ pub(crate) struct NativeCore {
     reserved: u32,
 }
 impl NativeCore {
+    pub(crate) fn pack(input: &InstructionInputRow, lookup: u64, product_flags: [bool; 5]) -> Self {
+        let flags = input
+            .flags()
+            .into_iter()
+            .chain(product_flags)
+            .enumerate()
+            .fold(0, |bits, (index, value)| bits | (u32::from(value) << index));
+        let imm = input.imm.0 as u128;
+        Self {
+            rs1: input.rs1_value.0,
+            pc: input.unexpanded_pc.0,
+            rs2: input.rs2_value.0,
+            rd: input.rd_write_value.0,
+            imm_lo: imm as u64,
+            imm_hi: (imm >> 64) as u64,
+            lookup,
+            flags,
+            reserved: 0,
+        }
+    }
     pub(crate) fn operand(&self, column: u32) -> F {
         match column {
             0 => F::from_u64(self.rs1),
@@ -85,25 +105,8 @@ impl WitnessBundle for NativeBundle {
             NextIsNoop::extract(row, next, env)?.0,
             circuit[CircuitFlags::VirtualInstruction],
         ];
-        let flags = input
-            .flags()
-            .into_iter()
-            .chain(product_flags)
-            .enumerate()
-            .fold(0, |bits, (i, value)| bits | (u32::from(value) << i));
-        let imm = input.imm.0 as u128;
         Ok(Self {
-            core: NativeCore {
-                rs1: input.rs1_value.0,
-                pc: input.unexpanded_pc.0,
-                rs2: input.rs2_value.0,
-                rd: input.rd_write_value.0,
-                imm_lo: imm as u64,
-                imm_hi: (imm >> 64) as u64,
-                lookup: output,
-                flags,
-                reserved: 0,
-            },
+            core: NativeCore::pack(&input, output, product_flags),
             lookup: NativeLookup {
                 left,
                 right_lo: right as u64,
@@ -129,6 +132,11 @@ pub(crate) struct ForInput(
 );
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 pub(crate) struct ForClaimReduction(
+    #[cfg_attr(feature = "allocative", allocative(skip))] pub(crate) Arc<Stage2Source>,
+);
+/// Fully initialized stage-1 projection, consumed only by the paired Product slot.
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+pub(crate) struct ForProduct(
     #[cfg_attr(feature = "allocative", allocative(skip))] pub(crate) Arc<Stage2Source>,
 );
 pub(crate) struct OpeningClaims {

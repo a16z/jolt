@@ -2,7 +2,7 @@
 use super::super::instruction_claim_reduction::metal::MetalInstructionClaimReduction;
 use super::super::instruction_input::metal::MetalInstructionInput;
 use super::super::native_operands::{
-    ForClaimReduction, ForInput, InputTerms, OpeningClaims, Stage2Source, SOURCE_HEADER,
+    ForClaimReduction, ForInput, ForProduct, InputTerms, OpeningClaims, Stage2Source, SOURCE_HEADER,
 };
 use std::mem::MaybeUninit;
 
@@ -15,6 +15,7 @@ use jolt_metal::runtime::{
 use jolt_metal::shaders::FIELD_HEADERS;
 use jolt_metal::MetalError;
 
+use super::super::spartan_outer::metal::MetalOuterUniskip;
 use super::*;
 use jolt_verifier::stages::stage2::instruction_claim_reduction::InstructionClaimReduction;
 
@@ -62,6 +63,9 @@ pub(crate) struct ProductGpu {
 pub(crate) struct MetalProductUniskip(Arc<ProductGpu>);
 
 impl MetalProductUniskip {
+    pub(crate) fn outer(&self) -> Result<MetalOuterUniskip, MetalError> {
+        MetalOuterUniskip::with_product(Arc::clone(&self.0))
+    }
     pub(crate) fn claim_reduction(&self) -> MetalInstructionClaimReduction {
         MetalInstructionClaimReduction(Arc::clone(&self.0))
     }
@@ -140,9 +144,31 @@ impl
         let Some(identity) = witness.random_access() else {
             return OptimizedProductUniskip.prepare(session, log_t, tau_low, witness);
         };
-        let Some(source) = Stage2Source::capture(&self.0.device, identity, 1 << log_t, MIN_PREFIX)?
-        else {
-            return OptimizedProductUniskip.prepare(session, log_t, tau_low, witness);
+        let source = if let Some(prepared) = session.state::<ForProduct>() {
+            let core = prepared
+                .0
+                .core
+                .lock()
+                .map_err(|_| compute_error(invalid("Outer/Product source lock poisoned")))?;
+            if core.cycles != 1 << log_t || !identity.same_source(&core.identity) {
+                return Err(KernelError::InvariantViolation {
+                    reason: "Outer/Product source identity or domain differs",
+                });
+            }
+            drop(core);
+            session
+                .take::<ForProduct>()
+                .ok_or(KernelError::InvariantViolation {
+                    reason: "validated Outer/Product carry disappeared",
+                })?
+                .0
+        } else {
+            let Some(source) =
+                Stage2Source::capture(&self.0.device, identity, 1 << log_t, MIN_PREFIX)?
+            else {
+                return OptimizedProductUniskip.prepare(session, log_t, tau_low, witness);
+            };
+            source
         };
         let compute = Arc::new(ResidentProduct {
             gpu: Arc::clone(&self.0),
@@ -197,14 +223,14 @@ pub(crate) struct ResidentProduct {
     pub(crate) source: Arc<Stage2Source>,
 }
 
-struct Equality {
-    inner: DeviceBuffer<AkitaField>,
-    outer: DeviceBuffer<AkitaField>,
-    inner_len: usize,
-    outer_len: usize,
+pub(crate) struct SplitWeights {
+    pub(crate) inner: DeviceBuffer<AkitaField>,
+    pub(crate) outer: DeviceBuffer<AkitaField>,
+    pub(crate) inner_len: usize,
+    pub(crate) outer_len: usize,
 }
-impl Equality {
-    fn new(
+impl SplitWeights {
+    pub(crate) fn new(
         device: &Device,
         inner: &[AkitaField],
         outer: &[AkitaField],
@@ -222,7 +248,7 @@ impl Equality {
     }
 }
 
-fn sum_partials(
+pub(crate) fn sum_partials(
     partials: &mut DeviceBuffer<AkitaField>,
     outputs: usize,
 ) -> Result<Vec<AkitaField>, MetalError> {
@@ -240,7 +266,7 @@ struct NativeRequest<'a> {
     mode: u32,
     outputs: usize,
     weights: &'a [AkitaField],
-    eq: &'a Equality,
+    eq: &'a SplitWeights,
     values: &'a DeviceBuffer<MaybeUninit<AkitaField>>,
     need_one: bool,
 }
@@ -379,7 +405,7 @@ impl ProductCompute<AkitaField> for ResidentProduct {
         let split = point.len() / 2;
         let outer = EqPolynomial::evals(&point[..split], None);
         let inner = EqPolynomial::evals(&point[split..], None);
-        let eq = Equality::new(&self.gpu.device, &inner, &outer).map_err(kernel_error)?;
+        let eq = SplitWeights::new(&self.gpu.device, &inner, &outer).map_err(kernel_error)?;
         let weights: Vec<_> = coefficients
             .iter()
             .flat_map(|row| row[..3].iter().copied().map(AkitaField::from_i64))
@@ -415,7 +441,7 @@ impl ProductCompute<AkitaField> for ResidentProduct {
         cycles: usize,
         weights: &[AkitaField],
         eq: &GruenSplitEqPolynomial<AkitaField>,
-    ) -> Result<Box<dyn ProductDeviceColumns<AkitaField>>, KernelError<AkitaField>> {
+    ) -> Result<Box<dyn PrefixProductDevice<AkitaField>>, KernelError<AkitaField>> {
         let _span = tracing::info_span!("metal_spartan_product_prepare").entered();
         let stored = prefix.div_ceil(2) * 2;
         let tails = if prefix < cycles {
@@ -428,7 +454,7 @@ impl ProductCompute<AkitaField> for ResidentProduct {
             field_len(stored).map_err(kernel_error)?,
         )
         .map_err(kernel_error)?;
-        let equality = Equality::new(&self.gpu.device, eq.e_in_current(), eq.e_out_current())
+        let equality = SplitWeights::new(&self.gpu.device, eq.e_in_current(), eq.e_out_current())
             .map_err(kernel_error)?;
         let need_one = eq.current_linear_evals().1.is_zero() && !eq.current_scalar().is_zero();
         let result = self.gpu.native(
@@ -449,7 +475,8 @@ impl ProductCompute<AkitaField> for ResidentProduct {
             result[1],
             result[2] + if need_one { tail } else { AkitaField::zero() },
         ];
-        Ok(Box::new(DeviceProduct {
+        Ok(Box::new(ResidentPair {
+            owner: "product",
             gpu: Arc::clone(&self.gpu),
             // SAFETY: native mode1 completed writes to both fields of every stored row.
             values: unsafe { values.assume_init() }.map_err(kernel_error)?,
@@ -473,7 +500,8 @@ impl ProductCompute<AkitaField> for ResidentProduct {
 }
 
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-struct DeviceProduct {
+pub(crate) struct ResidentPair {
+    owner: &'static str,
     #[cfg_attr(feature = "allocative", allocative(skip))]
     gpu: Arc<ProductGpu>,
     #[cfg_attr(feature = "allocative", allocative(skip))]
@@ -483,13 +511,35 @@ struct DeviceProduct {
     pending: Option<[AkitaField; 3]>,
 }
 
-impl ProductDeviceColumns<AkitaField> for DeviceProduct {
+impl ResidentPair {
+    /// Already-bound A/B columns with a constant suffix, shared by Product
+    /// and Outer after its stream-bit collapse. No challenge is advanced here.
+    #[cfg(not(feature = "field-inline"))]
+    pub(crate) fn from_bound(
+        gpu: Arc<ProductGpu>,
+        values: DeviceBuffer<AkitaField>,
+        prefix: usize,
+        tails: [AkitaField; 2],
+    ) -> Self {
+        Self {
+            owner: "outer",
+            gpu,
+            values,
+            prefix,
+            tails,
+            pending: None,
+        }
+    }
+}
+
+impl PrefixProductDevice<AkitaField> for ResidentPair {
     fn bind(
         &mut self,
         challenge: AkitaField,
     ) -> Result<Option<[PrefixColumn<AkitaField>; 2]>, SumcheckError<AkitaField>> {
         let span = tracing::info_span!(
             "metal_spartan_product_bind",
+            owner = self.owner,
             prefix = self.prefix,
             gpu_s = tracing::field::Empty
         );
@@ -530,8 +580,12 @@ impl ProductDeviceColumns<AkitaField> for DeviceProduct {
         self.prefix = next_prefix;
         self.pending = None;
         if next_prefix <= CPU_TAIL {
-            let _span =
-                tracing::info_span!("metal_spartan_product_restore", rows = next_prefix).entered();
+            let _span = tracing::info_span!(
+                "metal_spartan_product_restore",
+                owner = self.owner,
+                rows = next_prefix
+            )
+            .entered();
             let values = self.values.read().map_err(compute_error)?;
             let columns = std::array::from_fn(|column| PrefixColumn {
                 values: values.chunks_exact(2).map(|row| row[column]).collect(),
@@ -550,12 +604,13 @@ impl ProductDeviceColumns<AkitaField> for DeviceProduct {
         }
         let span = tracing::info_span!(
             "metal_spartan_product_round",
+            owner = self.owner,
             prefix = self.prefix,
             gpu_s = tracing::field::Empty
         );
         let _span = span.enter();
         let pairs = self.prefix.div_ceil(2);
-        let equality = Equality::new(&self.gpu.device, eq.e_in_current(), eq.e_out_current())
+        let equality = SplitWeights::new(&self.gpu.device, eq.e_in_current(), eq.e_out_current())
             .map_err(compute_error)?;
         let groups = pairs.div_ceil(equality.inner_len);
         if groups > equality.outer_len {
@@ -667,7 +722,7 @@ impl ResidentProduct {
         let weights = PrefixCycleWeights::new(point, core.prefix);
         let final_block = weights.block(weights.blocks() - 1);
         let (inner, outer) = weights.split_evals();
-        let eq = Equality::new(&self.gpu.device, inner, outer)?;
+        let eq = SplitWeights::new(&self.gpu.device, inner, outer)?;
         let count = final_block.start;
         let groups = count.div_ceil(eq.inner_len);
         let partials =

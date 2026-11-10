@@ -102,7 +102,9 @@ use jolt_witness::{JoltWitnessPlane, WitnessBundle, WitnessError};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
-use super::prefix_product::PrefixColumn;
+#[cfg(not(feature = "field-inline"))]
+use super::prefix_product::PrefixProductDevice;
+use super::prefix_product::{PrefixColumn, PrefixProducts};
 #[cfg(feature = "field-inline")]
 use super::support::map_reduce_chunks;
 use super::support::{
@@ -116,6 +118,29 @@ use crate::{
 
 #[cfg(not(feature = "field-inline"))]
 mod b_folds;
+#[cfg(feature = "metal")]
+pub(crate) mod metal;
+#[cfg(feature = "metal")]
+mod native;
+use std::sync::Arc;
+
+trait OuterCompute<F: JoltField>: Send + Sync {
+    fn prefix_cycles(&self) -> usize;
+    #[cfg(not(feature = "field-inline"))]
+    fn extension_values(&self, tau_low: &[F]) -> Result<Vec<F>, KernelError<F>>;
+    #[cfg(not(feature = "field-inline"))]
+    fn prepare_columns(
+        &self,
+        folds: &PreparedBFolds<F>,
+        lagrange: &[F],
+        eq: &GruenSplitEqPolynomial<F>,
+    ) -> Result<Box<dyn PrefixProductDevice<F>>, KernelError<F>>;
+    fn finish_openings(&self, point: &[F]) -> Result<(), SumcheckError<F>>;
+    fn cached_openings(&self, point: &[F]) -> Result<Vec<F>, SumcheckKernelError<F>>;
+}
+
+mod guards;
+use guards::GuardInputs;
 mod guard_groups;
 #[cfg(not(feature = "field-inline"))]
 use b_folds::PreparedBFolds;
@@ -403,42 +428,9 @@ impl SpartanOuterRow {
     /// Evaluate A guards without constructing the integer B values.
     #[inline(always)]
     fn guard_values(&self) -> ([i64; DOMAIN], [i64; SECOND_GROUP_LEN]) {
+        let (rv64_a_first, rv64_a_second) = GuardInputs::from_row(self).values();
+        #[cfg(feature = "field-inline")]
         let flag = |value: bool| i64::from(value);
-        let load = flag(self.circuit_flags[CircuitFlags::Load]);
-        let store = flag(self.circuit_flags[CircuitFlags::Store]);
-        let add = flag(self.circuit_flags[CircuitFlags::AddOperands]);
-        let sub = flag(self.circuit_flags[CircuitFlags::SubtractOperands]);
-        let mul = flag(self.circuit_flags[CircuitFlags::MultiplyOperands]);
-        let jump = flag(self.circuit_flags[CircuitFlags::Jump]);
-        let should_branch = flag(self.should_branch.0);
-
-        // Rows 1, 2, 3, 4, 5, 6, 11, 14, 17, 18.
-        let rv64_a_first = [
-            1 - load - store,
-            load,
-            load,
-            store,
-            add + sub + mul,
-            1 - add - sub - mul,
-            flag(self.circuit_flags[CircuitFlags::Assert]),
-            flag(self.should_jump.0),
-            flag(self.circuit_flags[CircuitFlags::VirtualInstruction])
-                - flag(self.circuit_flags[CircuitFlags::IsLastInSequence]),
-            flag(self.next_is_virtual.0) - flag(self.next_is_first_in_sequence.0),
-        ];
-        // Rows 0, 7, 8, 9, 10, 12, 13, 15, 16.
-        let rv64_a_second = [
-            load + store,
-            add,
-            sub,
-            mul,
-            1 - add - sub - mul - flag(self.circuit_flags[CircuitFlags::Advice]),
-            flag(self.circuit_flags[CircuitFlags::WriteLookupOutputToRD]),
-            jump,
-            should_branch,
-            1 - should_branch - jump,
-        ];
-
         let mut first = [0; DOMAIN];
         let mut second = [0; SECOND_GROUP_LEN];
         first[..RV64_FIRST_GROUP_LEN].copy_from_slice(&rv64_a_first);
@@ -773,6 +765,8 @@ fn accumulate_group_value<F: JoltField>(
 /// and the extended-node evaluations of `t1`.
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 struct SpartanOuterCarry<F: JoltField> {
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    compute: Option<Arc<dyn OuterCompute<F>>>,
     log_t: usize,
     prefix_cycles: usize,
     tau: Vec<F>,
@@ -808,6 +802,7 @@ impl OptimizedOuterUniskip {
             log_t,
             tau,
             BundleStore::Retained(rows),
+            None,
             #[cfg(feature = "field-inline")]
             field_rows,
         )
@@ -818,6 +813,7 @@ impl OptimizedOuterUniskip {
         log_t: usize,
         tau: &[F],
         rows: BundleStore<SpartanOuterRow>,
+        compute: Option<Arc<dyn OuterCompute<F>>>,
         #[cfg(feature = "field-inline")] field_rows: Vec<(usize, FieldInlineSpartanRow<F>)>,
     ) -> Result<(), KernelError<F>> {
         if tau.len() != log_t + 2 {
@@ -827,19 +823,24 @@ impl OptimizedOuterUniskip {
         }
         let (tau_low, _) = tau.split_at(log_t + 1);
         #[cfg_attr(not(feature = "field-inline"), expect(unused_mut))]
-        let mut prefix_cycles = rows.access().constant_suffix_start(1 << log_t)?;
+        let mut prefix_cycles = match &compute {
+            Some(compute) => compute.prefix_cycles(),
+            None => rows.access().constant_suffix_start(1 << log_t)?,
+        };
         #[cfg(feature = "field-inline")]
         if let Some((cycle, _)) = field_rows.last() {
             prefix_cycles = prefix_cycles.max(cycle.saturating_add(1)).min(1 << log_t);
         }
-        let t1_values = Self::extended_t1_values(
-            &rows.access(),
-            prefix_cycles,
-            tau_low,
-            #[cfg(feature = "field-inline")]
-            &field_rows,
-        )?;
+        #[cfg(not(feature = "field-inline"))]
+        let t1_values = match &compute {
+            Some(compute) => compute.extension_values(tau_low)?,
+            None => Self::extended_t1_values(&rows.access(), prefix_cycles, tau_low)?,
+        };
+        #[cfg(feature = "field-inline")]
+        let t1_values =
+            Self::extended_t1_values(&rows.access(), prefix_cycles, tau_low, &field_rows)?;
         session.park(SpartanOuterCarry {
+            compute,
             log_t,
             prefix_cycles,
             tau: tau.to_vec(),
@@ -986,6 +987,7 @@ impl<F: JoltField> UniskipKernel<F, OuterRemainder<F>> for OptimizedOuterUniskip
             log_t,
             tau,
             rows,
+            None,
             #[cfg(feature = "field-inline")]
             field_rows,
         )
@@ -1072,10 +1074,10 @@ struct DerivedWeights<F> {
 /// domain (stream = index LSB, bound `LowToHigh`).
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 struct OuterRemainderKernel<F: JoltField> {
-    az: PrefixColumn<F>,
-    bz: PrefixColumn<F>,
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    compute: Option<Arc<dyn OuterCompute<F>>>,
+    columns: PrefixProducts<F>,
     prefix_cycles: usize,
-    purged: bool,
     split_eq: GruenSplitEqPolynomial<F>,
     #[cfg_attr(feature = "allocative", allocative(skip))]
     pending_endpoints: Option<(F, F)>,
@@ -1094,6 +1096,7 @@ impl<F: JoltField> OuterRemainderKernel<F> {
         inputs: &ProverInputs<'_, F, OuterRemainder<F>>,
     ) -> Result<Self, KernelError<F>> {
         let SpartanOuterCarry {
+            compute,
             log_t,
             prefix_cycles,
             tau,
@@ -1129,6 +1132,21 @@ impl<F: JoltField> OuterRemainderKernel<F> {
         #[cfg(not(feature = "field-inline"))]
         let b_folds = PreparedBFolds::new(&derived)?;
 
+        #[cfg(not(feature = "field-inline"))]
+        if let Some(device) = &compute {
+            let columns = device.prepare_columns(&b_folds, &lagrange_r0, &split_eq)?;
+            return Ok(Self {
+                compute,
+                columns: PrefixProducts::Device(columns),
+                prefix_cycles,
+                split_eq,
+                pending_endpoints: None,
+                challenges: RoundChallenges::new(rounds),
+                rows,
+                opening_ids,
+                derived,
+            });
+        }
         let cycles = 1usize << log_t;
         let mut az: Vec<F> = unsafe_allocate_zero_vec(2 * prefix_cycles);
         let mut bz: Vec<F> = unsafe_allocate_zero_vec(2 * prefix_cycles);
@@ -1216,16 +1234,19 @@ impl<F: JoltField> OuterRemainderKernel<F> {
             endpoints.1 + tail_mass * (az_tail[1] - az_tail[0]) * (bz_tail[1] - bz_tail[0]),
         );
         Ok(Self {
-            az: PrefixColumn {
-                values: az,
-                tail: az_tail,
-            },
-            bz: PrefixColumn {
-                values: bz,
-                tail: bz_tail,
+            compute,
+            columns: PrefixProducts::Cpu {
+                left: PrefixColumn {
+                    values: az,
+                    tail: az_tail,
+                },
+                right: PrefixColumn {
+                    values: bz,
+                    tail: bz_tail,
+                },
+                purged: false,
             },
             prefix_cycles,
-            purged: false,
             split_eq,
             pending_endpoints: Some(endpoints),
             challenges: RoundChallenges::new(rounds),
@@ -1265,16 +1286,12 @@ impl<F: JoltField> OuterRemainderKernel<F> {
         })
     }
 
-    fn bind(&mut self, challenge: F) {
-        let shrunk = self.az.bind(challenge);
-        let _ = self.bz.bind(challenge);
-        if shrunk && !self.purged {
-            self.purged = true;
-            crate::mem::purge_retained_memory(self.challenges.total() - 1);
-        }
+    fn bind(&mut self, challenge: F) -> Result<(), SumcheckError<F>> {
+        self.columns.bind(challenge, self.challenges.total() - 1)?;
         self.split_eq.bind(challenge);
         self.challenges.push(challenge);
         self.pending_endpoints = None;
+        Ok(())
     }
 
     fn cycle_weights(&self) -> PrefixCycleWeights<F> {
@@ -1316,12 +1333,13 @@ impl<F: JoltField> OuterRemainderKernel<F> {
     /// composed remainder relation folds).
     #[cfg(feature = "field-inline")]
     fn field_claimed_inputs(&self, weights: &PrefixCycleWeights<F>) -> Vec<F> {
+        let field_rows = self.field_rows.as_slice();
         map_reduce_chunks(
-            self.field_rows.len(),
+            field_rows.len(),
             1 << 12,
             |range| {
                 let mut values = [F::zero(); FIELD_INLINE_SPARTAN_OUTER_R1CS_INPUT_COUNT];
-                for (cycle, row) in &self.field_rows[range] {
+                for (cycle, row) in &field_rows[range] {
                     let weight = weights.evaluate(*cycle);
                     for (value, column) in values.iter_mut().zip(row.columns()) {
                         *value += weight * column;
@@ -1357,6 +1375,85 @@ const BOOLEAN_INPUT: [bool; VARIABLE_COUNT] = {
     mask
 };
 
+impl SpartanOuterRow {
+    /// Native opening values in the canonical declared order. Callers retain
+    /// their own small/wide accumulator specialization; no field expansion.
+    fn visit_claims(
+        &self,
+        mut flag: impl FnMut(usize, bool),
+        mut word: impl FnMut(usize, u128, bool),
+    ) {
+        flag(3, self.should_branch.0);
+        flag(17, self.next_is_virtual.0);
+        flag(18, self.next_is_first_in_sequence.0);
+        flag(20, self.should_jump.0);
+        flag(21, self.circuit_flags[CircuitFlags::AddOperands]);
+        flag(22, self.circuit_flags[CircuitFlags::SubtractOperands]);
+        flag(23, self.circuit_flags[CircuitFlags::MultiplyOperands]);
+        flag(24, self.circuit_flags[CircuitFlags::Load]);
+        flag(25, self.circuit_flags[CircuitFlags::Store]);
+        flag(26, self.circuit_flags[CircuitFlags::Jump]);
+        flag(27, self.circuit_flags[CircuitFlags::WriteLookupOutputToRD]);
+        flag(28, self.circuit_flags[CircuitFlags::VirtualInstruction]);
+        flag(29, self.circuit_flags[CircuitFlags::Assert]);
+        flag(
+            30,
+            self.circuit_flags[CircuitFlags::DoNotUpdateUnexpandedPC],
+        );
+        flag(31, self.circuit_flags[CircuitFlags::Advice]);
+        flag(32, self.circuit_flags[CircuitFlags::IsCompressed]);
+        flag(33, self.circuit_flags[CircuitFlags::IsFirstInSequence]);
+        flag(34, self.circuit_flags[CircuitFlags::IsLastInSequence]);
+        #[cfg(feature = "field-inline")]
+        {
+            flag(35, self.circuit_flags[CircuitFlags::FieldAdd]);
+            flag(36, self.circuit_flags[CircuitFlags::FieldSub]);
+            flag(37, self.circuit_flags[CircuitFlags::FieldMul]);
+            flag(38, self.circuit_flags[CircuitFlags::FieldInv]);
+            flag(39, self.circuit_flags[CircuitFlags::FieldAssertEq]);
+            flag(
+                40,
+                self.circuit_flags[CircuitFlags::FieldLoadAccumulateFromRegister],
+            );
+            flag(41, self.circuit_flags[CircuitFlags::FieldAssertZero]);
+            flag(42, self.circuit_flags[CircuitFlags::FieldLoadImm]);
+            flag(
+                43,
+                self.circuit_flags[CircuitFlags::FieldLoadAccumulateFromMemory],
+            );
+            flag(44, self.circuit_flags[CircuitFlags::FieldAdviceLimb]);
+        }
+
+        word(0, u128::from(self.left_instruction_input.0), true);
+        word(4, u128::from(self.pc.0), true);
+        word(5, u128::from(self.unexpanded_pc.0), true);
+        word(7, u128::from(self.ram_address.0), true);
+        word(8, u128::from(self.rs1_value.0), true);
+        word(9, u128::from(self.rs2_value.0), true);
+        word(10, u128::from(self.rd_write_value.0), true);
+        word(11, u128::from(self.ram_read_value.0), true);
+        word(12, u128::from(self.ram_write_value.0), true);
+        word(13, u128::from(self.left_lookup_operand.0), true);
+        word(15, u128::from(self.next_unexpanded_pc.0), true);
+        word(16, u128::from(self.next_pc.0), true);
+        word(19, u128::from(self.lookup_output.0), true);
+
+        let product_limbs = self.product.0.magnitude_limbs();
+        word(
+            1,
+            self.right_instruction_input.0.unsigned_abs(),
+            self.right_instruction_input.0 >= 0,
+        );
+        word(
+            2,
+            (u128::from(product_limbs[1]) << 64) | u128::from(product_limbs[0]),
+            self.product.0.is_positive,
+        );
+        word(6, self.imm.0.unsigned_abs(), self.imm.0 >= 0);
+        word(14, self.right_lookup_operand.0, true);
+    }
+}
+
 struct ClaimAccumulator<F: JoltField> {
     small: Vec<<F as WithAccumulator>::SmallScalarAccumulator>,
     wide: Vec<<F as WithAccumulator>::SignedProductAccumulator>,
@@ -1373,48 +1470,10 @@ impl<F: JoltField> Default for ClaimAccumulator<F> {
 
 impl<F: JoltField> ClaimAccumulator<F> {
     fn add_row(&mut self, weight: F, row: &SpartanOuterRow) {
-        let mut flag = |index: usize, value: bool| {
+        let flag = |index: usize, value: bool| {
             self.small[index].fmadd_u64(weight, u64::from(value));
         };
-        flag(3, row.should_branch.0);
-        flag(17, row.next_is_virtual.0);
-        flag(18, row.next_is_first_in_sequence.0);
-        flag(20, row.should_jump.0);
-        flag(21, row.circuit_flags[CircuitFlags::AddOperands]);
-        flag(22, row.circuit_flags[CircuitFlags::SubtractOperands]);
-        flag(23, row.circuit_flags[CircuitFlags::MultiplyOperands]);
-        flag(24, row.circuit_flags[CircuitFlags::Load]);
-        flag(25, row.circuit_flags[CircuitFlags::Store]);
-        flag(26, row.circuit_flags[CircuitFlags::Jump]);
-        flag(27, row.circuit_flags[CircuitFlags::WriteLookupOutputToRD]);
-        flag(28, row.circuit_flags[CircuitFlags::VirtualInstruction]);
-        flag(29, row.circuit_flags[CircuitFlags::Assert]);
-        flag(30, row.circuit_flags[CircuitFlags::DoNotUpdateUnexpandedPC]);
-        flag(31, row.circuit_flags[CircuitFlags::Advice]);
-        flag(32, row.circuit_flags[CircuitFlags::IsCompressed]);
-        flag(33, row.circuit_flags[CircuitFlags::IsFirstInSequence]);
-        flag(34, row.circuit_flags[CircuitFlags::IsLastInSequence]);
-        #[cfg(feature = "field-inline")]
-        {
-            flag(35, row.circuit_flags[CircuitFlags::FieldAdd]);
-            flag(36, row.circuit_flags[CircuitFlags::FieldSub]);
-            flag(37, row.circuit_flags[CircuitFlags::FieldMul]);
-            flag(38, row.circuit_flags[CircuitFlags::FieldInv]);
-            flag(39, row.circuit_flags[CircuitFlags::FieldAssertEq]);
-            flag(
-                40,
-                row.circuit_flags[CircuitFlags::FieldLoadAccumulateFromRegister],
-            );
-            flag(41, row.circuit_flags[CircuitFlags::FieldAssertZero]);
-            flag(42, row.circuit_flags[CircuitFlags::FieldLoadImm]);
-            flag(
-                43,
-                row.circuit_flags[CircuitFlags::FieldLoadAccumulateFromMemory],
-            );
-            flag(44, row.circuit_flags[CircuitFlags::FieldAdviceLimb]);
-        }
-
-        let mut word = |index: usize, magnitude: u128, is_positive: bool| {
+        let word = |index: usize, magnitude: u128, is_positive: bool| {
             if let Ok(magnitude) = u64::try_from(magnitude) {
                 self.wide[index].fmadd_signed_u64(weight, magnitude, is_positive);
             } else {
@@ -1427,33 +1486,7 @@ impl<F: JoltField> ClaimAccumulator<F> {
                 );
             }
         };
-        word(0, u128::from(row.left_instruction_input.0), true);
-        word(4, u128::from(row.pc.0), true);
-        word(5, u128::from(row.unexpanded_pc.0), true);
-        word(7, u128::from(row.ram_address.0), true);
-        word(8, u128::from(row.rs1_value.0), true);
-        word(9, u128::from(row.rs2_value.0), true);
-        word(10, u128::from(row.rd_write_value.0), true);
-        word(11, u128::from(row.ram_read_value.0), true);
-        word(12, u128::from(row.ram_write_value.0), true);
-        word(13, u128::from(row.left_lookup_operand.0), true);
-        word(15, u128::from(row.next_unexpanded_pc.0), true);
-        word(16, u128::from(row.next_pc.0), true);
-        word(19, u128::from(row.lookup_output.0), true);
-
-        let product_limbs = row.product.0.magnitude_limbs();
-        word(
-            1,
-            row.right_instruction_input.0.unsigned_abs(),
-            row.right_instruction_input.0 >= 0,
-        );
-        word(
-            2,
-            (u128::from(product_limbs[1]) << 64) | u128::from(product_limbs[0]),
-            row.product.0.is_positive,
-        );
-        word(6, row.imm.0.unsigned_abs(), row.imm.0 >= 0);
-        word(14, row.right_lookup_operand.0, true);
+        row.visit_claims(flag, word);
     }
 
     fn finish(self) -> Vec<F> {
@@ -1484,20 +1517,41 @@ impl<F: JoltField> ProveRounds<F> for OuterRemainderKernel<F> {
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
         if let Some(challenge) = bind {
-            self.bind(challenge);
+            self.bind(challenge)?;
         }
-        let (q_zero, q_infinity) = match self.pending_endpoints.take() {
-            Some(endpoints) => endpoints,
-            None => self.az.product_endpoints(&self.bz, &self.split_eq),
+        let eq = &self.split_eq;
+        let need_one = eq.current_linear_evals().1.is_zero() && !eq.current_scalar().is_zero();
+        let [q_zero, q_infinity, q_one] = match &mut self.columns {
+            PrefixProducts::Cpu { left, right, .. } => {
+                let (zero, infinity) = self
+                    .pending_endpoints
+                    .take()
+                    .unwrap_or_else(|| left.product_endpoints(right, eq));
+                [
+                    zero,
+                    infinity,
+                    if need_one {
+                        left.product_at_one(right, eq)
+                    } else {
+                        F::zero()
+                    },
+                ]
+            }
+            PrefixProducts::Device(device) => device.products(eq)?,
         };
-        self.split_eq
-            .checked_cubic(q_zero, q_infinity, previous_claim, round, || {
-                self.az.product_at_one(&self.bz, &self.split_eq)
-            })
+        eq.checked_cubic(q_zero, q_infinity, previous_claim, round, || q_one)
     }
 
     fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
-        self.bind(bind);
+        self.bind(bind)?;
+        if let Some(compute) = &self.compute {
+            let point: Vec<_> = self.challenges.as_slice()[1..]
+                .iter()
+                .rev()
+                .copied()
+                .collect();
+            compute.finish_openings(&point)?;
+        }
         Ok(())
     }
 }
@@ -1524,11 +1578,19 @@ impl<F: JoltField> SumcheckKernel<F> for OuterRemainderKernel<F> {
     ) -> Result<SumcheckOutputClaims<F, Self::Relation>, SumcheckKernelError<F>> {
         self.challenges.require_complete()?;
         let weights = self.cycle_weights();
-        let claimed =
+        let claimed = if let Some(compute) = &self.compute {
+            let point: Vec<_> = self.challenges.as_slice()[1..]
+                .iter()
+                .rev()
+                .copied()
+                .collect();
+            compute.cached_openings(&point)?
+        } else {
             self.claimed_inputs(&weights)
                 .map_err(|_| SumcheckKernelError::InvariantViolation {
                     reason: "outer opening walk re-extraction failed after the rounds",
-                })?;
+                })?
+        };
         let claims: BTreeMap<OpeningIdOf<F, Self::Relation>, F> = self
             .opening_ids
             .iter()
@@ -1847,20 +1909,20 @@ mod tests {
     /// `Σ_{t,s} kernel · eq(τ_low, (t,s)) · Az(t,s) · Bz(t,s)`, computed
     /// through the public `jolt-claims` column-weight path over the COMPOSED
     /// opening selection (independent of both kernels' row-value pipelines).
-    fn true_input_claim(
+    pub(super) fn true_input_claim<F: JoltField>(
         rows: &[SpartanOuterRow],
-        #[cfg(feature = "field-inline")] field_rows: &[(usize, FieldInlineSpartanRow<Fr>)],
-        tau: &[Fr],
-        r0: Fr,
+        #[cfg(feature = "field-inline")] field_rows: &[(usize, FieldInlineSpartanRow<F>)],
+        tau: &[F],
+        r0: F,
         log_t: usize,
-    ) -> Fr {
+    ) -> F {
         let tau_low = &tau[..=log_t];
         let tau_high = tau[log_t + 1];
         let eq = EqPolynomial::new(tau_low.to_vec()).evaluations();
-        let kernel = centered_lagrange_kernel::<Fr>(DOMAIN, tau_high, r0).unwrap();
-        let matrices = spartan_outer_constraints::<Fr>();
+        let kernel = centered_lagrange_kernel::<F>(DOMAIN, tau_high, r0).unwrap();
+        let matrices = spartan_outer_constraints::<F>();
         let columns: Vec<usize> = spartan_outer_opening_columns();
-        let value = |t: usize, position: usize| -> Fr {
+        let value = |t: usize, position: usize| -> F {
             if position < VARIABLE_COUNT {
                 return variable_field_value(&rows[t], position);
             }
@@ -1870,19 +1932,19 @@ mod tests {
                     .iter()
                     .find(|(cycle, _)| *cycle == t)
                     .map_or_else(
-                        || Fr::from_u64(0),
+                        || F::from_u64(0),
                         |(_, row)| row.columns()[position - VARIABLE_COUNT],
                     )
             }
             #[cfg(not(feature = "field-inline"))]
             unreachable!("the rv64 selection has exactly 35 columns")
         };
-        let mut total = Fr::from_u64(0);
-        for (s, stream) in [Fr::from_u64(0), Fr::from_u64(1)].into_iter().enumerate() {
+        let mut total = F::from_u64(0);
+        for (s, stream) in [F::from_u64(0), F::from_u64(1)].into_iter().enumerate() {
             let weights = spartan_outer_row_weights(r0, stream).unwrap();
             let weighted = matrices.weighted_columns(&weights, &columns).unwrap();
             let constants = matrices
-                .public_column_contributions(&weights, 0, Fr::from_u64(1))
+                .public_column_contributions(&weights, 0, F::from_u64(1))
                 .unwrap();
             for t in 0..rows.len() {
                 let mut az = constants.a;

@@ -55,7 +55,32 @@ pub(super) struct PreparedBFolds<F: JoltField> {
     first_constant: [F; 2],
     second_constant: [F; 4],
 }
+#[cfg(feature = "metal")]
+pub(super) struct BDescriptor<'a, F> {
+    pub(super) first_columns: &'a [usize],
+    pub(super) first_weights: &'a [F],
+    pub(super) second_word_columns: &'a [usize],
+    pub(super) second_word_weights: &'a [F],
+    pub(super) second_wide_columns: &'a [usize],
+    pub(super) second_wide_weights: &'a [F],
+    pub(super) first_constant: &'a [F; 2],
+    pub(super) second_constant: &'a [F; 4],
+}
 impl<F: JoltField> PreparedBFolds<F> {
+    #[cfg(feature = "metal")]
+    pub(super) fn descriptor(&self) -> BDescriptor<'_, F> {
+        BDescriptor {
+            first_columns: &FIRST_COLUMNS,
+            first_weights: &self.first,
+            second_word_columns: &SECOND_WORD_COLUMNS,
+            second_word_weights: &self.second_word,
+            second_wide_columns: &SECOND_WIDE_COLUMNS,
+            second_wide_weights: &self.second_wide,
+            first_constant: &self.first_constant,
+            second_constant: &self.second_constant,
+        }
+    }
+
     pub(super) fn new(derived: &DerivedWeights<F>) -> Result<Self, KernelError<F>> {
         // Reuse the canonical matrix's already-combined coefficients. No second
         // list of constraint formulas or assumptions about satisfying rows.
