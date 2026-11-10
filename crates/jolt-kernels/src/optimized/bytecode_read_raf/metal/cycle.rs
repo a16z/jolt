@@ -1,3 +1,5 @@
+use std::mem::MaybeUninit;
+
 use jolt_field::{One, Ring, Zero};
 
 use super::*;
@@ -277,7 +279,7 @@ impl CycleState {
         let dummy_field = DeviceBuffer::<AkitaField>::zeroed(device, 1).map_err(compute_error)?;
         let dummy_rows = DeviceBuffer::<[u64; 4]>::zeroed(device, 1).map_err(compute_error)?;
         let dummy_u64 = DeviceBuffer::<u64>::zeroed(device, 1).map_err(compute_error)?;
-        let next_ra = DeviceBuffer::<AkitaField>::zeroed(
+        let next_ra = DeviceBuffer::<MaybeUninit<AkitaField>>::uninit(
             device,
             if ra_mode > 0 {
                 self.prefix * columns
@@ -286,10 +288,12 @@ impl CycleState {
             },
         )
         .map_err(compute_error)?;
-        let next_inc =
-            DeviceBuffer::<AkitaField>::zeroed(device, if inc_mode > 0 { self.prefix } else { 1 })
-                .map_err(compute_error)?;
-        let next_coefficients = DeviceBuffer::<AkitaField>::zeroed(
+        let next_inc = DeviceBuffer::<MaybeUninit<AkitaField>>::uninit(
+            device,
+            if inc_mode > 0 { self.prefix } else { 1 },
+        )
+        .map_err(compute_error)?;
+        let next_coefficients = DeviceBuffer::<MaybeUninit<AkitaField>>::uninit(
             device,
             if coefficient_mode > 0 {
                 self.prefix * 2
@@ -300,8 +304,9 @@ impl CycleState {
         .map_err(compute_error)?;
         let pairs = self.prefix.div_ceil(2);
         let groups = pairs.div_ceil(GROUP_ROWS);
-        let mut partials = DeviceBuffer::<AkitaField>::zeroed(device, groups * self.degree)
-            .map_err(compute_error)?;
+        let partials =
+            DeviceBuffer::<MaybeUninit<AkitaField>>::uninit(device, groups * self.degree)
+                .map_err(compute_error)?;
         let resident = self
             .sources
             .as_ref()
@@ -405,6 +410,10 @@ impl CycleState {
         }
         let elapsed = batch.commit_and_wait().map_err(compute_error)?;
         let _ = span.record("gpu_s", elapsed.as_secs_f64());
+        // SAFETY: every full 64-thread group writes all degree partials after
+        // its reduction. Successful completion precedes publication; a zero
+        // group count exposes zero logical elements.
+        let mut partials = unsafe { partials.assume_init() }.map_err(compute_error)?;
         let mut evals = vec![AkitaField::zero(); self.degree];
         for values in partials
             .read()
@@ -418,14 +427,25 @@ impl CycleState {
         // Release guards before moving/dropping the source owner.
         drop(resident);
         if ra_mode > 0 {
+            // SAFETY: each pair owns both sides and writes every column for
+            // each row<prefix in modes 1/2. Odd siblings beyond prefix are not
+            // part of this allocation. The dispatch completed successfully.
+            let next_ra = unsafe { next_ra.assume_init() }.map_err(compute_error)?;
             self.ra = None;
             self.device_ra = Some(next_ra);
         }
         if inc_mode > 0 {
+            // SAFETY: the completed dispatch writes one increment for every
+            // row<prefix in modes 1/2, using the compact/old tail for odd binds.
+            let next_inc = unsafe { next_inc.assume_init() }.map_err(compute_error)?;
             self.inc = None;
             self.device_inc = Some(next_inc);
         }
         if coefficient_mode > 0 {
+            // SAFETY: the completed dispatch writes both coefficient columns
+            // for every row<prefix. Mode 0 placeholders are never published.
+            let next_coefficients =
+                unsafe { next_coefficients.assume_init() }.map_err(compute_error)?;
             self.coefficients = Some(next_coefficients);
         }
         if self.ra.is_none() && self.inc.is_none() {
