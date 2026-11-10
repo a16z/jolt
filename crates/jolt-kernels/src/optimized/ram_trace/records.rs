@@ -1,0 +1,234 @@
+//! Bounded raw RAM records collected beside the existing address column.
+use std::mem::MaybeUninit;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use jolt_witness::{RandomAccessRows, WitnessBundle};
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
+
+use super::*;
+
+const CHUNK: usize = 1 << 14;
+pub(crate) const CAP: usize = 64 << 20;
+#[derive(Clone, Copy, PartialEq, Eq, WitnessBundle)]
+struct RecordBundle {
+    address: RemappedRamAddress,
+    pre: RamReadValue,
+    post: RamWriteValue,
+}
+#[derive(Clone, Copy)]
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+pub(crate) struct AccessRecord {
+    pub cycle: u32,
+    pub address: u32,
+    pub pre: u64,
+    pub post: u64,
+}
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+pub(crate) struct RecordChunk {
+    pub accesses: Vec<AccessRecord>,
+    pub increments: Vec<(u32, i128)>,
+}
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+pub(crate) struct RamCycleRecords {
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    pub source: RandomAccessRows,
+    pub addresses: Arc<RamAddresses>,
+    pub chunks: Vec<RecordChunk>,
+    pub value_prefix: usize,
+}
+#[derive(Default)]
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+struct RecordUsage {
+    read_write: bool,
+    raf: bool,
+}
+impl RamCycleRecords {
+    pub fn prepare<F: JoltField>(
+        session: &mut ProofSession,
+        witness: &dyn JoltWitnessPlane<F>,
+        cycles: usize,
+    ) -> Result<(), KernelError<F>> {
+        if let Some(records) = session.state::<Arc<Self>>() {
+            return records.validate(witness, cycles);
+        }
+        if session.state::<SharedRamAddresses>().is_some() {
+            return Ok(());
+        }
+        let Some(source) = witness
+            .random_access()
+            .filter(|source| source.cycles() == cycles && cycles <= u32::MAX as usize)
+        else {
+            return Ok(());
+        };
+        let (addresses, records) = collect::<F>(source, cycles, CAP)?;
+        session.park(SharedRamAddresses(addresses));
+        if let Some(records) = records {
+            session.park(Arc::new(records));
+        }
+        Ok(())
+    }
+    /// The record owner is needed only through both stage-2 preparations.
+    pub fn consumed(session: &mut ProofSession, read_write: bool) {
+        let mut usage = session.take::<RecordUsage>().unwrap_or_default();
+        if read_write {
+            usage.read_write = true;
+        } else {
+            usage.raf = true;
+        }
+        if usage.read_write && usage.raf {
+            drop(session.take::<Arc<Self>>());
+        } else {
+            session.park(usage);
+        }
+    }
+
+    pub fn accesses(&self) -> impl Iterator<Item = &AccessRecord> {
+        self.chunks.iter().flat_map(|chunk| &chunk.accesses)
+    }
+    pub fn increments(&self) -> impl Iterator<Item = &(u32, i128)> {
+        self.chunks.iter().flat_map(|chunk| &chunk.increments)
+    }
+    pub fn heap_bytes(&self) -> usize {
+        self.chunks.capacity() * size_of::<RecordChunk>()
+            + self
+                .chunks
+                .iter()
+                .map(|chunk| {
+                    chunk.accesses.capacity() * size_of::<AccessRecord>()
+                        + chunk.increments.capacity() * size_of::<(u32, i128)>()
+                })
+                .sum::<usize>()
+    }
+    pub fn validate<F: JoltField>(
+        &self,
+        witness: &dyn JoltWitnessPlane<F>,
+        cycles: usize,
+    ) -> Result<(), KernelError<F>> {
+        if self.addresses.len() != cycles
+            || !witness
+                .random_access()
+                .is_some_and(|source| source.same_source(&self.source))
+        {
+            return Err(KernelError::InvariantViolation {
+                reason: "RAM records belong to another source or domain",
+            });
+        }
+        Ok(())
+    }
+}
+
+#[tracing::instrument(name = "ram_cycle_records_collect", skip_all, fields(accesses = tracing::field::Empty, increments = tracing::field::Empty, bytes = tracing::field::Empty, admitted = tracing::field::Empty))]
+pub(super) fn collect<F: JoltField>(
+    source: RandomAccessRows,
+    cycles: usize,
+    cap: usize,
+) -> Result<(Arc<RamAddresses>, Option<RamCycleRecords>), KernelError<F>> {
+    let prefix = source.constant_suffix_start::<RecordBundle>(cycles)?;
+    let retained = if prefix < cycles {
+        let tail = source.window::<RecordBundle>(prefix)?;
+        if tail.address.0.is_none() && tail.pre.0 == 0 && tail.post.0 == 0 {
+            prefix
+        } else {
+            cycles
+        }
+    } else {
+        cycles
+    };
+    let metadata = retained
+        .div_ceil(CHUNK)
+        .saturating_mul(2 * size_of::<RecordChunk>());
+    let remaining = AtomicUsize::new(cap.saturating_sub(metadata));
+    let declined = AtomicBool::new(metadata > cap);
+    let value_prefix = AtomicUsize::new(0);
+    let mut addresses = Vec::<u32>::with_capacity(retained);
+    let slots = &mut addresses.spare_capacity_mut()[..retained];
+    let fill =
+        |(chunk, output): (usize, &mut [MaybeUninit<u32>])| -> Result<RecordChunk, KernelError<F>> {
+            let mut records = RecordChunk {
+                accesses: Vec::new(),
+                increments: Vec::new(),
+            };
+            let first = chunk * CHUNK;
+            let length = output.len();
+            let mut local_prefix = 0;
+            for (offset, out) in output.iter_mut().enumerate() {
+                let cycle = first + offset;
+                if declined.load(Ordering::Relaxed) {
+                    let row = source.window::<RamAddressBundle>(cycle)?;
+                    let _ = out.write(encode_address::<F>(row.address.0)?);
+                    continue;
+                }
+                let row = source.window::<RecordBundle>(cycle)?;
+                let address = encode_address::<F>(row.address.0)?;
+                let _ = out.write(address);
+                if row.pre.0 != 0 || row.post.0 != 0 {
+                    local_prefix = cycle + 1;
+                }
+                let increment = i128::from(row.post.0) - i128::from(row.pre.0);
+                if (address == NO_ACCESS && increment == 0) || declined.load(Ordering::Relaxed) {
+                    continue;
+                }
+                if records.accesses.capacity() == 0 {
+                    let bytes = length * (size_of::<AccessRecord>() + size_of::<(u32, i128)>());
+                    if remaining
+                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                            left.checked_sub(bytes)
+                        })
+                        .is_err()
+                    {
+                        declined.store(true, Ordering::Relaxed);
+                        continue;
+                    }
+                    records.accesses = Vec::with_capacity(length);
+                    records.increments = Vec::with_capacity(length);
+                }
+                if address != NO_ACCESS {
+                    records.accesses.push(AccessRecord {
+                        cycle: cycle as u32,
+                        address,
+                        pre: row.pre.0,
+                        post: row.post.0,
+                    });
+                }
+                // An unremappable access may still have a nonzero committed increment.
+                if increment != 0 {
+                    records.increments.push((cycle as u32, increment));
+                }
+            }
+            value_prefix.fetch_max(local_prefix, Ordering::Relaxed);
+            Ok(records)
+        };
+    #[cfg(feature = "parallel")]
+    let chunks = slots
+        .par_chunks_mut(CHUNK)
+        .enumerate()
+        .map(fill)
+        .collect::<Result<Vec<_>, _>>()?;
+    #[cfg(not(feature = "parallel"))]
+    let chunks = slots
+        .chunks_mut(CHUNK)
+        .enumerate()
+        .map(fill)
+        .collect::<Result<Vec<_>, _>>()?;
+    // SAFETY: every disjoint destination slot was written before successful collection.
+    unsafe {
+        addresses.set_len(retained);
+    }
+    let addresses = Arc::new(RamAddresses::new(addresses, cycles));
+    let records = (!declined.load(Ordering::Relaxed)).then(|| RamCycleRecords {
+        source,
+        addresses: Arc::clone(&addresses),
+        chunks,
+        value_prefix: value_prefix.load(Ordering::Relaxed),
+    });
+    let span = tracing::Span::current();
+    let _ = span.record("admitted", records.is_some());
+    if let Some(records) = &records {
+        let _ = span.record("accesses", records.accesses().count());
+        let _ = span.record("increments", records.increments().count());
+        let _ = span.record("bytes", records.heap_bytes());
+    }
+    Ok((addresses, records))
+}

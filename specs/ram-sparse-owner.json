@@ -1,0 +1,25 @@
+{
+  "status": "Implemented in an isolated source candidate. Compilation, tests and measurement are pending root execution.",
+  "scope": "One canonical bounded RAM record owner feeds RAM read/write, RAM RAF and the existing Metal RAM value carry. No protocol, transcript, GPU arithmetic or catalog change.",
+  "collector": {
+    "source": "Canonical RemappedRamAddress, RamReadValue and RamWriteValue extraction. Exact RandomAccessRows identity and logical domain are retained.",
+    "access": "Store every remapped access, including zero increments.",
+    "increment": "Store every nonzero signed post-minus-pre value independently of address presence.",
+    "padding": "Omit only the canonical no-address, zero-value constant suffix. Existing dense address storage and implicit suffix semantics remain authoritative.",
+    "bound": "64 MiB of record capacities and chunk metadata. An atomic shared reservation bounds parallel chunks. On decline, finish the ordinary address destination and discard records; dense preparation remains available."
+  },
+  "admission": {
+    "order": "Cycle-first only. Address-first remains unchanged.",
+    "density": "Access count plus increment count must not exceed max(128, ceil(max(address prefix, value prefix)/8)).",
+    "expansion_peak": "At most 512 MiB for retained raw records, existing canonical parallel matrix-bind accounting, exact-capacity increment owner, optional increment carry including chunk/count metadata, and initial memory plus seen flags. Existing shared address and equality tables retain their ordinary eager budget."
+  },
+  "arithmetic": [
+    "Initialize the existing CycleMajorMatrix directly from ordered accesses. First recorded pre-value reconstructs each accessed initial-memory cell. Untouched cells retain the final image.",
+    "The same rw_matrix methods consume a read-only IncrementValues accessor. Sparse increments bind in place by low + r*(high-low), with implicit zero siblings and suffix.",
+    "RAM RAF contracts the existing high/low equality tables at recorded cycle positions; no new relation formula.",
+    "The existing stage4 SparseSource receives the same independent increment sequence and exact address Arc. Its lazy policy, shader, final RA claim and fallback are unchanged."
+  ],
+  "lifetime": "Records are published only after complete collection, and released after both stage2 preparations have consumed them. Stage4 retains only its existing sparse increment owner and addresses. A prior ordinary address owner causes record capture to decline rather than adding a second scan.",
+  "verification": "Existing RAM collection and captured-RAM reference oracles are extended. Current mixed, sparse, empty, exceptional and address-first parity cases are reused. Independent source review passed after correcting parallel-allocation accounting. No Cargo or GPU execution by this agent.",
+  "measurement": "Charge source collection, stage2 preparation and rounds, plus stage4 carry/prepare together. Require exact frozen inputs, output and verified proofs. Record sparse admission honestly on all workloads. The approximately 0.3699 s matched stage2 envelope is not predicted savings."
+}

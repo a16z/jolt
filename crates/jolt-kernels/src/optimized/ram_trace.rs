@@ -2,6 +2,10 @@
 //! [`SharedRamAddresses`] survives stages 2–6b; each [`RamAccessColumns`] owns
 //! one generation of values, collected in stage 2 and again in stage 4.
 
+mod records;
+pub(crate) use records::RamCycleRecords;
+pub(crate) use records::CAP as RAM_RECORD_CAP;
+
 use core::marker::PhantomData;
 use std::ops::{Index, Range};
 use std::sync::Arc;
@@ -484,10 +488,28 @@ pub(crate) fn fold_cycles<F: JoltField>(
     out
 }
 
+/// The same cycle equality contraction over explicit access records.
+#[tracing::instrument(name = "ram_sparse_raf_prepare", skip_all)]
+pub(crate) fn fold_record_cycles<F: JoltField>(
+    records: &RamCycleRecords,
+    point: &[F],
+    ram_k: usize,
+) -> Vec<F> {
+    let (hi, lo) = point.split_at(point.len() / 2);
+    let e_hi = EqPolynomial::<F>::evals(hi, None);
+    let e_lo = EqPolynomial::<F>::evals(lo, None);
+    let mut out = vec![F::zero(); ram_k];
+    for record in records.accesses() {
+        let cycle = record.cycle as usize;
+        out[record.address as usize] += e_hi[cycle >> lo.len()] * e_lo[cycle & (e_lo.len() - 1)];
+    }
+    out
+}
+
 #[cfg(test)]
 #[expect(clippy::panic, clippy::unwrap_used, reason = "test module")]
 mod tests {
-    use jolt_field::Fr;
+    use jolt_field::{Fr, Ring, Zero};
     use jolt_witness::testing::with_sample_backend;
 
     use super::*;
@@ -519,6 +541,7 @@ mod tests {
             let prefix_cycles = witness.random_access().unwrap().physical_cycles();
             assert!(prefix_cycles < 1 << shape.log_t);
             let mut session = ProofSession::default();
+            RamCycleRecords::prepare(&mut session, witness, 1 << shape.log_t).unwrap();
             let stage2 =
                 RamAccessColumns::collect_full::<Fr>(&mut session, witness, shape.log_t).unwrap();
             let addresses =
@@ -527,6 +550,39 @@ mod tests {
                 requested_bytes(&columns.pre_values) + requested_bytes(&columns.post_values)
             };
             assert!(Arc::ptr_eq(&stage2.addresses, &addresses));
+            let records = session.state::<Arc<RamCycleRecords>>().unwrap();
+            records.validate(witness, 1 << shape.log_t).unwrap();
+            assert!(Arc::ptr_eq(&records.addresses, &addresses));
+            for record in records.accesses() {
+                let cycle = record.cycle as usize;
+                assert_eq!(record.address, addresses[cycle]);
+                assert_eq!(
+                    (record.pre, record.post),
+                    (stage2.pre_value(cycle), stage2.post_value(cycle))
+                );
+            }
+            let recorded: Vec<_> = records
+                .increments()
+                .map(|&(cycle, value)| (cycle, Fr::from_i128(value)))
+                .collect();
+            let expected: Vec<_> = (0..stage2.value_prefix_len())
+                .filter_map(|cycle| {
+                    let value = stage2.increment::<Fr>(cycle);
+                    (value != Fr::zero()).then_some((cycle as u32, value))
+                })
+                .collect();
+            assert_eq!(recorded, expected);
+            let point = vec![Fr::from_u64(3); shape.log_t];
+            assert_eq!(
+                fold_record_cycles(records, &point, shape.ram_k),
+                fold_cycles(&addresses, &point, shape.ram_k)
+            );
+            let (declined_addresses, declined) =
+                records::collect::<Fr>(witness.random_access().unwrap(), 1 << shape.log_t, 0)
+                    .unwrap();
+            assert!(declined.is_none());
+            assert_eq!(declined_addresses.prefix(), addresses.prefix());
+
             assert_eq!(
                 requested_bytes(&addresses.values) + values(&stage2),
                 ram_access_columns_bytes(prefix_cycles, 1).unwrap()

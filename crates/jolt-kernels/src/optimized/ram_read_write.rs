@@ -29,6 +29,9 @@
 //! a constant suffix equal to the final checkpoint; both remain implicit.
 //! Mixed cycle/address schedules are explicitly unsupported.
 
+mod increments;
+use increments::Increments;
+
 use jolt_claims::protocols::jolt::geometry::ram::ram_inc;
 use jolt_claims::protocols::jolt::{
     JoltDerivedId, JoltPolynomialId, JoltVirtualPolynomial, RamReadWritePublic, ReadWriteDimensions,
@@ -44,13 +47,16 @@ use jolt_verifier::stages::stage2::ram_read_write_checking::{
     RamReadWriteChecking, RamReadWriteOutputClaims,
 };
 use jolt_witness::JoltWitnessPlane;
+use std::sync::Arc;
 
 use super::prefix_product::PrefixColumn;
-use super::ram_trace::{ram_access_columns_bytes, RamAccessColumns};
+use super::ram_trace::{
+    ram_access_columns_bytes, RamAccessColumns, RamCycleRecords, SharedRamAddresses,
+};
 use super::read_write::ReadWriteOrder;
 use super::rw_matrix::{
     round0_bind, round0_bind_bytes, round0_q_at_one, round0_quadratic_coefficients, val_slope_term,
-    AddressMajorMatrix, CycleMajorMatrix,
+    AddressMajorMatrix, CycleMajorEntry, CycleMajorMatrix, IncrementValues,
 };
 use super::support::{map_indices, pin_derived_term_if_derived, GruenRoundMessage};
 use super::OptimizedBackend;
@@ -94,7 +100,7 @@ enum Phase<F: JoltField> {
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 pub(crate) struct RamReadWriteKernel<F: JoltField> {
     phase: Option<Phase<F>>,
-    inc: PrefixColumn<F>,
+    inc: Increments<F>,
     val_init: Polynomial<F>,
     #[cfg_attr(feature = "allocative", allocative(skip))]
     gamma: F,
@@ -156,7 +162,7 @@ impl<F: JoltField> RamReadWriteKernel<F> {
             } => {
                 let _ = ra.bind(r);
                 let _ = val.bind(r);
-                let _ = self.inc.bind(r);
+                self.inc.bind(r);
                 gruen.bind(r);
                 if round + 1 == self.log_t + self.log_k {
                     Phase::Done {
@@ -181,7 +187,7 @@ impl<F: JoltField> RamReadWriteKernel<F> {
         round: usize,
     ) -> Phase<F> {
         gruen.bind(r);
-        let _ = self.inc.bind(r);
+        self.inc.bind(r);
         let phase = if round + 1 == self.log_t {
             let matrix = matrix.into_address_major();
             let merged_eq = vec![gruen.current_scalar()];
@@ -255,7 +261,8 @@ impl<F: JoltField> RamReadWriteKernel<F> {
                         };
                         let ra = pair(ra);
                         let val = pair(val);
-                        let inc = pair(&self.inc);
+                        let inc_0 = self.inc.value(2 * row);
+                        let inc = [inc_0, self.inc.value(2 * row + 1) - inc_0];
                         for i in 0..2 {
                             acc[i] += e_in * ra[i] * val_slope_term(val[i], inc[i], self.gamma);
                         }
@@ -394,9 +401,13 @@ impl<F: JoltField> PrepareKernel<F, RamReadWriteChecking<F>> for OptimizedBacken
         inputs: ProverInputs<'_, F, RamReadWriteChecking<F>>,
     ) -> Result<Box<dyn SumcheckKernel<F, Relation = RamReadWriteChecking<F>>>, KernelError<F>>
     {
-        Self::prepare_ram_with_increments(session, witness, inputs, |_, columns| {
-            map_indices(columns.value_prefix_len(), |cycle| columns.increment(cycle))
-        })
+        Self::prepare_ram_with_increments(
+            session,
+            witness,
+            inputs,
+            |_, columns| map_indices(columns.value_prefix_len(), |cycle| columns.increment(cycle)),
+            |_, _| {},
+        )
     }
 }
 
@@ -406,6 +417,7 @@ impl OptimizedBackend {
         witness: &dyn JoltWitnessPlane<F>,
         inputs: ProverInputs<'_, F, RamReadWriteChecking<F>>,
         produce: impl FnOnce(&mut ProofSession, &RamAccessColumns) -> Vec<F>,
+        retain_sparse: impl FnOnce(&mut ProofSession, &RamCycleRecords),
     ) -> Result<Box<dyn SumcheckKernel<F, Relation = RamReadWriteChecking<F>>>, KernelError<F>>
     {
         let relation = inputs.relation;
@@ -426,14 +438,110 @@ impl OptimizedBackend {
             });
         }
 
+        if matches!(order, ReadWriteOrder::CycleFirst) {
+            RamCycleRecords::prepare(session, witness, 1 << log_t)?;
+        }
+        let addresses = SharedRamAddresses::shared(session, witness, log_t)?;
+        if let Some(records) = session.state::<Arc<RamCycleRecords>>().cloned() {
+            records.validate(witness, 1 << log_t)?;
+            let accesses = records.accesses().count();
+            let increments = records.increments().count();
+            // Bound sparse matrix binding (including worker-vector growth),
+            // independent increments and their retained Metal carry, raw records,
+            // and initial-memory construction. Existing dense tables are budgeted
+            // separately by RamReadWriteBytes.
+            let carry_metadata = records
+                .chunks
+                .len()
+                .checked_mul(2 * size_of::<Vec<F>>() + size_of::<usize>());
+            let peak =
+                CycleMajorMatrix::<F>::bind_bytes(accesses)
+                    .and_then(|bytes| bytes.checked_add(records.heap_bytes()))
+                    .and_then(|bytes| {
+                        bytes.checked_add(increments.checked_mul(
+                            size_of::<(u32, F)>() + size_of::<u32>() + size_of::<F>(),
+                        )?)
+                    })
+                    .and_then(|bytes| bytes.checked_add(carry_metadata?))
+                    .and_then(|bytes| {
+                        bytes.checked_add((1usize << log_k).checked_mul(size_of::<F>() + 1)?)
+                    });
+            let sparse_enough = accesses.saturating_add(increments)
+                <= records
+                    .addresses
+                    .prefix_len()
+                    .max(records.value_prefix)
+                    .div_ceil(8)
+                    .max(128);
+            if matches!(order, ReadWriteOrder::CycleFirst)
+                && sparse_enough
+                && peak.is_some_and(|bytes| bytes <= 512 << 20)
+            {
+                let _span = tracing::info_span!(
+                    "ram_sparse_read_write_prepare",
+                    accesses,
+                    increments,
+                    peak_bytes = peak
+                )
+                .entered();
+                super::ram_trace::validate_addresses(&addresses, 1 << log_k)?;
+                let mut val_init = witness.oracle_table(JoltPolynomialId::Virtual(
+                    JoltVirtualPolynomial::RamValFinal,
+                ))?;
+                if witness.shape(ram_inc().polynomial_id())?.rows() != 1usize << log_t
+                    || val_init.len() != 1usize << log_k
+                {
+                    return Err(KernelError::InvariantViolation {
+                        reason: "sparse RAM witness dimensions disagree",
+                    });
+                }
+                let mut seen = vec![false; val_init.len()];
+                let mut entries = Vec::with_capacity(accesses);
+                for record in records.accesses() {
+                    let address = record.address as usize;
+                    if !seen[address] {
+                        seen[address] = true;
+                        val_init[address] = F::from_u64(record.pre);
+                    }
+                    entries.push(CycleMajorEntry {
+                        row: record.cycle,
+                        col: record.address,
+                        prev_val: record.pre,
+                        next_val: record.post,
+                        val: F::from_u64(record.pre),
+                        ra: F::one(),
+                    });
+                }
+                let mut increment_values = Vec::with_capacity(increments);
+                increment_values.extend(
+                    records
+                        .increments()
+                        .map(|&(cycle, value)| (cycle, F::from_i128(value))),
+                );
+                let inc = Increments::Sparse(increment_values);
+                retain_sparse(session, &records);
+                RamCycleRecords::consumed(session, true);
+                return Ok(Box::new(RamReadWriteKernel {
+                    phase: Some(Phase::Cycle {
+                        matrix: CycleMajorMatrix { entries },
+                        gruen: GruenSplitEqPolynomial::new(tau_low, BindingOrder::LowToHigh),
+                    }),
+                    inc,
+                    val_init: Polynomial::new(val_init),
+                    gamma: inputs.challenges.gamma,
+                    log_t,
+                    log_k,
+                }));
+            }
+        }
         let columns = RamAccessColumns::collect_full(session, witness, log_t)?;
         super::ram_trace::validate_addresses(&columns.addresses, 1usize << log_k)?;
 
         let inc_rows = witness.shape(ram_inc().polynomial_id())?.rows();
-        let inc = PrefixColumn {
+        let inc = Increments::Dense(PrefixColumn {
             values: produce(session, &columns),
             tail: [F::zero(); 2],
-        };
+        });
         let val_final = witness.oracle_table(JoltPolynomialId::Virtual(
             JoltVirtualPolynomial::RamValFinal,
         ))?;
@@ -459,6 +567,7 @@ impl OptimizedBackend {
                 }
             }
         };
+        RamCycleRecords::consumed(session, true);
         Ok(Box::new(RamReadWriteKernel {
             phase: Some(phase),
             inc,
@@ -492,7 +601,9 @@ impl RamReadWriteBytes {
     /// Both orders count the increment prefix (at most `prefix_cycles`
     /// entries), `val_init` (at least four slots), the split-eq tables
     /// ([`GruenSplitEqPolynomial::low_to_high_bytes`]) and RAF's two `K`-entry
-    /// tables. Cycle-first adds one generation of access columns
+    /// tables. Cycle-first also reserves the bounded raw-record scratch during
+    /// preparation; the record owner retires after both stage-2 preparations.
+    /// It adds one generation of access columns
     /// ([`ram_access_columns_bytes`]), queued for a background drop only after
     /// round 0 returns; its first bind adds the round-0 collect at its largest
     /// entry count (`round0_bind_bytes`), then one half-length copy of a RAF
@@ -543,7 +654,7 @@ impl RamReadWriteBytes {
             ReadWriteOrder::CycleFirst => {
                 let prepared = shared.checked_add(ram_access_columns_bytes(prefix_cycles, 1)?)?;
                 Some(Self {
-                    prepared,
+                    prepared: prepared.checked_add(super::ram_trace::RAM_RECORD_CAP)?,
                     first_bind: prepared
                         .checked_add(round0_bind_bytes::<F>(prefix_cycles, log_k)?)?
                         .checked_add(half_copy)?,

@@ -26,6 +26,16 @@ use rayon::prelude::*;
 use super::prefix_product::PrefixColumn;
 use super::ram_trace::{RamAccessColumns, NO_ACCESS};
 
+/// Read-only increment samples shared by dense and sparse cycle owners.
+pub(crate) trait IncrementValues<F: JoltField>: Sync {
+    fn value(&self, row: usize) -> F;
+}
+impl<F: JoltField> IncrementValues<F> for PrefixColumn<F> {
+    fn value(&self, row: usize) -> F {
+        PrefixColumn::value(self, row)
+    }
+}
+
 /// One explicit matrix entry while cycle variables bind (row-major order).
 /// `prev_val`/`next_val` stay raw `u64`s: cycle binding always starts from
 /// the unbound trace, so implicit neighbors are unbound memory values.
@@ -257,6 +267,17 @@ pub(crate) struct CycleMajorMatrix<F> {
 }
 
 impl<F: JoltField> CycleMajorMatrix<F> {
+    /// Peak entry storage for a bind starting from an exact-capacity matrix.
+    /// Includes the old matrix, worker-vector growth, and concatenated output.
+    pub fn bind_bytes(entries: usize) -> Option<usize> {
+        entries
+            .checked_mul(size_of::<CycleMajorEntry<F>>())?
+            .checked_add(fold_concat_bytes::<CycleMajorEntry<F>>(
+                entries,
+                entries.max(1),
+            )?)
+    }
+
     /// Bind one cycle variable low-to-high: merge every adjacent row pair.
     pub fn bind(&mut self, r: F) {
         #[cfg(feature = "parallel")]
@@ -290,7 +311,7 @@ impl<F: JoltField> CycleMajorMatrix<F> {
     pub fn quadratic_coefficients(
         &self,
         eq_head: impl Fn(usize) -> F + Sync,
-        inc: &PrefixColumn<F>,
+        inc: &(impl IncrementValues<F> + ?Sized),
         gamma: F,
     ) -> [F; 2] {
         let per_group = |group: &[CycleMajorEntry<F>]| -> [F; 2] {
@@ -319,7 +340,12 @@ impl<F: JoltField> CycleMajorMatrix<F> {
         }
     }
 
-    pub fn q_at_one(&self, eq_head: impl Fn(usize) -> F, inc: &PrefixColumn<F>, gamma: F) -> F {
+    pub fn q_at_one(
+        &self,
+        eq_head: impl Fn(usize) -> F,
+        inc: &(impl IncrementValues<F> + ?Sized),
+        gamma: F,
+    ) -> F {
         self.entries
             .iter()
             .filter(|entry| entry.row % 2 == 1)
@@ -378,7 +404,7 @@ fn round0_entry<F: JoltField>(
 pub(crate) fn round0_q_at_one<F: JoltField>(
     columns: &RamAccessColumns,
     eq_head: impl Fn(usize) -> F,
-    inc: &PrefixColumn<F>,
+    inc: &(impl IncrementValues<F> + ?Sized),
     gamma: F,
 ) -> F {
     (1..columns.addresses.prefix_len())
@@ -400,7 +426,7 @@ pub(crate) fn round0_q_at_one<F: JoltField>(
 pub(crate) fn round0_quadratic_coefficients<F: JoltField>(
     columns: &RamAccessColumns,
     eq_head: impl Fn(usize) -> F + Sync,
-    inc: &PrefixColumn<F>,
+    inc: &(impl IncrementValues<F> + ?Sized),
     gamma: F,
 ) -> [F; 2] {
     let pairs = columns.addresses.prefix_len().div_ceil(2);
@@ -678,7 +704,7 @@ fn merge_address_round_evals<F: JoltField>(
     odd: &[AddressMajorEntry<F>],
     mut even_checkpoint: F,
     mut odd_checkpoint: F,
-    inc: &PrefixColumn<F>,
+    inc: &(impl IncrementValues<F> + ?Sized),
     eq: &[F],
     gamma: F,
 ) -> [F; 2] {
@@ -891,7 +917,7 @@ impl<F: JoltField> AddressMajorMatrix<F> {
     pub fn address_round_evals(
         &self,
         val_init: &Polynomial<F>,
-        inc: &PrefixColumn<F>,
+        inc: &(impl IncrementValues<F> + ?Sized),
         eq: &[F],
         gamma: F,
     ) -> [F; 2] {

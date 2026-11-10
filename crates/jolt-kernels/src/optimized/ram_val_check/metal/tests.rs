@@ -1,4 +1,5 @@
 use super::*;
+use crate::optimized::ram_trace::RamCycleRecords;
 use crate::optimized::registers_read_write::test_support::assert_kernel_parity_with_session;
 use crate::optimized::testing::{with_ram_fixture_field, FixtureShape, RamOp};
 use crate::reference::views::address_fold;
@@ -39,11 +40,21 @@ fn captured_ram_sparse_rounds_match_reference_through_handoff() {
     };
     with_ram_fixture_field::<F, _>(shape, Vec::new(), ops, |witness| {
         let mut session = ProofSession::default();
+        RamCycleRecords::prepare(&mut session, witness, 1 << shape.log_t).unwrap();
         let columns = RamAccessColumns::collect_full(&mut session, witness, shape.log_t).unwrap();
         let rows = witness.random_access().unwrap();
         let (inc, carry) =
             SparseSource::capture(&columns, rows.clone(), 1 << shape.log_t, 512 << 20);
-        let carry = carry.unwrap();
+        let original = carry.unwrap();
+        let records = session.state::<Arc<RamCycleRecords>>().unwrap();
+        let carry = SparseSource::from_records(records, 512 << 20).unwrap();
+        assert_eq!(carry.prefix, original.prefix);
+        assert_eq!(carry.records, original.records);
+        assert!(Arc::ptr_eq(&carry.addresses, &original.addresses));
+        assert_eq!(
+            carry.materialize(&[F::one()]),
+            original.materialize(&[F::one()])
+        );
         assert_eq!(carry.prefix % 2, 1);
         let (fallback, declined) =
             SparseSource::capture(&columns, rows, 1 << shape.log_t, 128 << 10);

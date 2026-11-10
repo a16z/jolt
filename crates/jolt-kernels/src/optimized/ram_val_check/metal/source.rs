@@ -5,6 +5,7 @@ use jolt_utils::unsafe_allocate_zero_vec;
 use jolt_verifier::stages::stage2::ram_read_write_checking::RamReadWriteChecking;
 use jolt_witness::RandomAccessRows;
 
+use super::super::super::ram_trace::RamCycleRecords;
 use super::*;
 
 const CHUNK: usize = 1 << 14;
@@ -69,11 +70,56 @@ impl PrepareKernel<F, RamReadWriteChecking<F>> for CaptureRamReadWrite {
                 }
                 values
             },
+            |session, records| {
+                if records.value_prefix >= self.min_prefix {
+                    if let Some(carry) = SparseSource::from_records(records, CAPTURE_BYTES) {
+                        session.park(carry);
+                    }
+                }
+            },
         )
     }
 }
 
 impl SparseSource {
+    pub(super) fn from_records(source: &RamCycleRecords, cap: usize) -> Option<Self> {
+        let prefix = source
+            .increments()
+            .last()
+            .map_or(0, |(cycle, _)| *cycle as usize + 1);
+        let count = source.increments().count();
+        let chunks_len = prefix.div_ceil(CHUNK);
+        let bytes = chunks_len
+            .checked_mul(size_of::<Chunk>() + size_of::<usize>())?
+            .checked_add(count.checked_mul(size_of::<u32>() + size_of::<F>())?)?;
+        if bytes > cap {
+            return None;
+        }
+        let mut counts = vec![0usize; chunks_len];
+        for &(cycle, _) in source.increments() {
+            counts[cycle as usize / CHUNK] += 1;
+        }
+        let mut chunks: Vec<_> = counts
+            .iter()
+            .map(|&count| Chunk {
+                cycles: Vec::with_capacity(count),
+                values: Vec::with_capacity(count),
+            })
+            .collect();
+        for &(cycle, value) in source.increments() {
+            let chunk = &mut chunks[cycle as usize / CHUNK];
+            chunk.cycles.push(cycle);
+            chunk.values.push(F::from_i128(value));
+        }
+        Some(Self {
+            chunks,
+            addresses: Arc::clone(&source.addresses),
+            source: source.source.clone(),
+            cycles: source.addresses.len(),
+            records: count,
+            prefix,
+        })
+    }
     #[tracing::instrument(name = "metal_ram_val_capture", skip_all, fields(records = tracing::field::Empty, admitted = tracing::field::Empty))]
     pub(super) fn capture(
         columns: &RamAccessColumns,

@@ -17,12 +17,13 @@ use jolt_poly::{BindingOrder, Polynomial};
 use jolt_verifier::stages::stage2::ram_raf_evaluation::RamRafEvaluation;
 use jolt_witness::JoltWitnessPlane;
 
-use super::ram_trace::SharedRamAddresses;
+use super::ram_trace::{RamCycleRecords, SharedRamAddresses};
 use super::read_write::RamAddressKernel;
 use super::OptimizedBackend;
 use crate::{
     KernelError, NaiveSumcheckProver, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel,
 };
+use std::sync::Arc;
 
 impl<F: JoltField> PrepareKernel<F, RamRafEvaluation<F>> for OptimizedBackend {
     fn prepare(
@@ -45,7 +46,13 @@ impl<F: JoltField> PrepareKernel<F, RamRafEvaluation<F>> for OptimizedBackend {
         let addresses = 1usize << ram_log_k;
         let address_column = SharedRamAddresses::shared(session, witness, dimensions.log_t())?;
         super::ram_trace::validate_addresses(&address_column, addresses)?;
-        let ra_folded = super::ram_trace::fold_cycles(&address_column, tau_low, addresses);
+        let ra_folded = if let Some(records) = session.state::<Arc<RamCycleRecords>>() {
+            records.validate(witness, 1 << dimensions.log_t())?;
+            super::ram_trace::fold_record_cycles(records, tau_low, addresses)
+        } else {
+            super::ram_trace::fold_cycles(&address_column, tau_low, addresses)
+        };
+        RamCycleRecords::consumed(session, false);
         let unmap: Vec<F> = (0..addresses as u64)
             .map(|k| F::from_u64(8 * k + lowest_address))
             .collect();
