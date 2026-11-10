@@ -93,7 +93,7 @@ impl OptimizedHammingWeightClaimReduction {
             (layout.instruction(), layout.bytecode(), layout.ram()),
             dimensions.log_k_chunk,
         )?;
-        let g_evals = match histogram(
+        let g_evals = if let Some(tables) = histogram(
             session,
             witness,
             &HistogramInput {
@@ -102,27 +102,26 @@ impl OptimizedHammingWeightClaimReduction {
                 radix: k_chunk,
             },
         )? {
-            Some(tables) => tables,
-            None => {
-                let cached = InstructionCycleRow::cached(session, witness, cycles);
-                let direct = witness
-                    .random_access()
-                    .filter(|access| cycles <= access.cycles() && cached.is_none());
-                if let Some(view) = direct {
-                    let access = BundleAccess::<HistogramRow>::View(&view);
-                    let prefix = access.constant_suffix_start(cycles)?.min(cycles - 1);
-                    pushforward_access(
-                        |index| access.row(index),
-                        prefix,
-                        r_cycle,
-                        &selectors,
-                        k_chunk,
-                        cfg!(feature = "akita"),
-                    )?
-                } else {
-                    let rows = InstructionCycleRow::shared(session, witness, cycles)?;
-                    pushforwards(&rows, r_cycle, &selectors, k_chunk, cfg!(feature = "akita"))?
-                }
+            tables
+        } else {
+            let cached = InstructionCycleRow::cached(session, witness, cycles);
+            let direct = witness
+                .random_access()
+                .filter(|access| cycles <= access.cycles() && cached.is_none());
+            if let Some(view) = direct {
+                let access = BundleAccess::<HistogramRow>::View(&view);
+                let prefix = access.constant_suffix_start(cycles)?.min(cycles - 1);
+                pushforward_access(
+                    |index| access.row(index),
+                    prefix,
+                    r_cycle,
+                    &selectors,
+                    k_chunk,
+                    cfg!(feature = "akita"),
+                )?
+            } else {
+                let rows = InstructionCycleRow::shared(session, witness, cycles)?;
+                pushforwards(&rows, r_cycle, &selectors, k_chunk, cfg!(feature = "akita"))?
             }
         };
         let g_tables = g_evals.into_iter().map(Polynomial::new).collect();

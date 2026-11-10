@@ -292,6 +292,113 @@ fn add_instruction_digits<A: Accumulator, B: AsMut<[A]>>(
     }
 }
 
+/// One checked polynomial's chunk selector over the packed per-cycle rows
+/// (canonical layout order: instruction, bytecode, ram).
+pub(super) enum ColumnSelector {
+    Instruction(RaChunkSelector),
+    Bytecode(RaChunkSelector),
+    Ram(RaChunkSelector),
+}
+
+impl ColumnSelector {
+    /// The selected row at `row`; `None` is a cold cycle. Mirrors the
+    /// trace oracle's grid materializers (`materialize_one_hot`), so
+    /// gathered indices and the reference tier's dense grids describe the
+    /// same one-hot polynomials.
+    #[inline]
+    pub(super) fn index(&self, row: &InstructionCycleRow) -> Option<usize> {
+        self.index_values(
+            row.lookup_index(),
+            row.bytecode_pc(),
+            row.remapped_ram_address(),
+        )
+    }
+
+    fn index_values(&self, lookup: u128, pc: usize, ram: Option<u64>) -> Option<usize> {
+        match self {
+            Self::Instruction(selector) => Some(selector.chunk_u128(lookup)),
+            Self::Bytecode(selector) => Some(selector.chunk_usize(pc)),
+            Self::Ram(selector) => ram.map(|address| selector.chunk_usize(address as usize)),
+        }
+    }
+}
+
+/// Shared preparation request; the CPU and Metal implementations return the same
+/// layout-ordered, digit-zero-omitted tables.
+pub(super) struct HistogramInput<'a, F: JoltField> {
+    pub(super) selectors: &'a FamilySelectors,
+    pub(super) point: &'a [F],
+    pub(super) radix: usize,
+}
+impl FamilySelectors {
+    pub(super) fn ordered(&self) -> impl Iterator<Item = ColumnSelector> + '_ {
+        self.instruction
+            .iter()
+            .copied()
+            .map(ColumnSelector::Instruction)
+            .chain(self.bytecode.iter().copied().map(ColumnSelector::Bytecode))
+            .chain(self.ram.iter().copied().map(ColumnSelector::Ram))
+    }
+}
+impl ColumnSelector {
+    #[cfg(feature = "metal")]
+    pub(super) fn metal(&self, bits: usize) -> Option<[u32; 2]> {
+        let (word, shift) = match self {
+            Self::Instruction(selector) => {
+                let shift = selector.shift();
+                if shift >= 128 {
+                    return None;
+                }
+                (u32::from(shift >= 64), shift % 64)
+            }
+            Self::Bytecode(selector) => (2, selector.shift()),
+            Self::Ram(selector) => (3, selector.shift()),
+        };
+        (shift + bits <= 64).then_some([word, shift as u32])
+    }
+}
+
+pub(super) fn add_tail<F: JoltField>(
+    masses: &mut [Vec<F>],
+    tail: &HistogramRow,
+    point: &[F],
+    prefix: usize,
+    selectors: &FamilySelectors,
+    omit_digit_zero: bool,
+) {
+    let weight = EqPolynomial::suffix_sum(point, prefix);
+    for (mass, selector) in masses.iter_mut().zip(selectors.ordered()) {
+        if let Some(digit) = selector.index_values(
+            tail.lookup_index.0,
+            tail.bytecode_pc.0,
+            tail.remapped_ram_address.0,
+        ) {
+            if !omit_digit_zero || digit != 0 || matches!(selector, ColumnSelector::Ram(_)) {
+                mass[digit] += weight;
+            }
+        }
+    }
+}
+#[cfg(feature = "metal")]
+impl From<&InstructionCycleRow> for HistogramRow {
+    fn from(row: &InstructionCycleRow) -> Self {
+        Self {
+            lookup_index: LookupIndex(row.lookup_index()),
+            bytecode_pc: BytecodePc(row.bytecode_pc()),
+            remapped_ram_address: RemappedRamAddress(row.remapped_ram_address()),
+        }
+    }
+}
+
+impl<F: JoltField> HistogramInput<'_, F> {
+    pub(super) fn cpu(
+        &self,
+        rows: &ConstantSuffix<InstructionCycleRow>,
+    ) -> Result<Vec<Vec<F>>, WitnessError> {
+        pushforwards(rows, self.point, self.selectors, self.radix, true)
+    }
+}
+
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "test module")]
 mod pushforward_tests {
@@ -548,112 +655,5 @@ mod pushforward_tests {
                 assert_eq!(actual, expected);
             }
         }
-    }
-}
-
-/// One checked polynomial's chunk selector over the packed per-cycle rows
-/// (canonical layout order: instruction, bytecode, ram).
-pub(super) enum ColumnSelector {
-    Instruction(RaChunkSelector),
-    Bytecode(RaChunkSelector),
-    Ram(RaChunkSelector),
-}
-
-impl ColumnSelector {
-    /// The selected row at `row`; `None` is a cold cycle. Mirrors the
-    /// trace oracle's grid materializers (`materialize_one_hot`), so
-    /// gathered indices and the reference tier's dense grids describe the
-    /// same one-hot polynomials.
-    #[inline]
-    pub(super) fn index(&self, row: &InstructionCycleRow) -> Option<usize> {
-        self.index_values(
-            row.lookup_index(),
-            row.bytecode_pc(),
-            row.remapped_ram_address(),
-        )
-    }
-
-    fn index_values(&self, lookup: u128, pc: usize, ram: Option<u64>) -> Option<usize> {
-        match self {
-            Self::Instruction(selector) => Some(selector.chunk_u128(lookup)),
-            Self::Bytecode(selector) => Some(selector.chunk_usize(pc)),
-            Self::Ram(selector) => ram.map(|address| selector.chunk_usize(address as usize)),
-        }
-    }
-}
-
-/// Shared preparation request; the CPU and Metal implementations return the same
-/// layout-ordered, digit-zero-omitted tables.
-pub(super) struct HistogramInput<'a, F: JoltField> {
-    pub(super) selectors: &'a FamilySelectors,
-    pub(super) point: &'a [F],
-    pub(super) radix: usize,
-}
-impl FamilySelectors {
-    pub(super) fn ordered(&self) -> impl Iterator<Item = ColumnSelector> + '_ {
-        self.instruction
-            .iter()
-            .copied()
-            .map(ColumnSelector::Instruction)
-            .chain(self.bytecode.iter().copied().map(ColumnSelector::Bytecode))
-            .chain(self.ram.iter().copied().map(ColumnSelector::Ram))
-    }
-}
-impl ColumnSelector {
-    #[cfg(feature = "metal")]
-    pub(super) fn metal(&self, bits: usize) -> Option<[u32; 2]> {
-        let (word, shift) = match self {
-            Self::Instruction(selector) => {
-                let shift = selector.shift();
-                if shift >= 128 {
-                    return None;
-                }
-                (u32::from(shift >= 64), shift % 64)
-            }
-            Self::Bytecode(selector) => (2, selector.shift()),
-            Self::Ram(selector) => (3, selector.shift()),
-        };
-        (shift + bits <= 64).then_some([word, shift as u32])
-    }
-}
-
-pub(super) fn add_tail<F: JoltField>(
-    masses: &mut [Vec<F>],
-    tail: &HistogramRow,
-    point: &[F],
-    prefix: usize,
-    selectors: &FamilySelectors,
-    omit_digit_zero: bool,
-) {
-    let weight = EqPolynomial::suffix_sum(point, prefix);
-    for (mass, selector) in masses.iter_mut().zip(selectors.ordered()) {
-        if let Some(digit) = selector.index_values(
-            tail.lookup_index.0,
-            tail.bytecode_pc.0,
-            tail.remapped_ram_address.0,
-        ) {
-            if !omit_digit_zero || digit != 0 || matches!(selector, ColumnSelector::Ram(_)) {
-                mass[digit] += weight;
-            }
-        }
-    }
-}
-#[cfg(feature = "metal")]
-impl From<&InstructionCycleRow> for HistogramRow {
-    fn from(row: &InstructionCycleRow) -> Self {
-        Self {
-            lookup_index: LookupIndex(row.lookup_index()),
-            bytecode_pc: BytecodePc(row.bytecode_pc()),
-            remapped_ram_address: RemappedRamAddress(row.remapped_ram_address()),
-        }
-    }
-}
-
-impl<F: JoltField> HistogramInput<'_, F> {
-    pub(super) fn cpu(
-        &self,
-        rows: &ConstantSuffix<InstructionCycleRow>,
-    ) -> Result<Vec<Vec<F>>, WitnessError> {
-        pushforwards(rows, self.point, self.selectors, self.radix, true)
     }
 }
