@@ -8,7 +8,7 @@ use jolt_claims::protocols::jolt::geometry::ram::{
     ram_inc_val_check, ram_ra_val_check, RamValCheckInit,
 };
 use jolt_claims::protocols::jolt::relations::ram::{RamValCheckChallenges, RamValCheckInputClaims};
-use jolt_field::Ring;
+use jolt_field::{One, Ring};
 use jolt_poly::LtPolynomial;
 
 #[test]

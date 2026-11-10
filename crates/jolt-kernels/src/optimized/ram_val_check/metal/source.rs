@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use jolt_field::Ring;
 use jolt_poly::EqPolynomial;
 use jolt_utils::unsafe_allocate_zero_vec;
 use jolt_verifier::stages::stage2::ram_read_write_checking::RamReadWriteChecking;

@@ -540,7 +540,7 @@ impl DeviceCycle {
 }
 
 impl RegisterGpu {
-    fn encode<'a>(
+    pub(super) fn encode<'a>(
         &'a self,
         batch: &mut Batch<'a>,
         name: &str,
