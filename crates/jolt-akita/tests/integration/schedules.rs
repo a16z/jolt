@@ -456,7 +456,8 @@ fn grouped_provisioning_rejects_unadmitted_final_shape() {
 
 #[test]
 fn grouped_provisioning_rejects_out_of_family_final_arity() {
-    for one_hot_k in [AKITA_ONE_HOT_K16, AKITA_ONE_HOT_K256] {
+    for family in [AkitaOneHotFamily::K16, AkitaOneHotFamily::K256] {
+        let one_hot_k = family.k();
         for (profile, final_num_vars) in [
             (AkitaChunkProfile::new(1, 0), 11),
             (AkitaChunkProfile::new(8, 2), 13),
@@ -476,7 +477,7 @@ fn grouped_provisioning_rejects_out_of_family_final_arity() {
                         1,
                         2,
                         [3; 32],
-                        AkitaOneHotFamily::for_k(one_hot_k).unwrap(),
+                        family,
                         request,
                         Arc::new(artifacts()),
                     )
