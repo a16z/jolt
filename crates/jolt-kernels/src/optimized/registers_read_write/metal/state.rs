@@ -72,7 +72,7 @@ impl RetiredPayload {
         Ok(())
     }
 
-    fn planned<T>(buffer: &Option<DeviceBuffer<T>>, len: usize) -> Result<usize, MetalError> {
+    fn planned<T>(buffer: Option<&DeviceBuffer<T>>, len: usize) -> Result<usize, MetalError> {
         match buffer {
             Some(buffer) => Ok(buffer.allocation_bytes()),
             None => len
@@ -84,12 +84,12 @@ impl RetiredPayload {
     fn planned_bytes(&self, entries: usize, inc: usize, direct: bool) -> Result<usize, MetalError> {
         let mut bytes = 0usize;
         for plane in [
-            Self::planned(&self.values, entries)?,
-            Self::planned(&self.boundaries, entries)?,
-            Self::planned(&self.inc, inc)?,
-            Self::planned(&self.codes, if direct { 0 } else { entries })?,
-            Self::planned(&self.ra, if direct { entries } else { 0 })?,
-            Self::planned(&self.wa, if direct { entries } else { 0 })?,
+            Self::planned(self.values.as_ref(), entries)?,
+            Self::planned(self.boundaries.as_ref(), entries)?,
+            Self::planned(self.inc.as_ref(), inc)?,
+            Self::planned(self.codes.as_ref(), if direct { 0 } else { entries })?,
+            Self::planned(self.ra.as_ref(), if direct { entries } else { 0 })?,
+            Self::planned(self.wa.as_ref(), if direct { entries } else { 0 })?,
         ] {
             bytes = bytes
                 .checked_add(plane)
