@@ -114,8 +114,7 @@ impl TimestampSamples {
 
     #[expect(
         clippy::arithmetic_side_effects,
-        clippy::indexing_slicing,
-        reason = "sample bytes are bounded by capacity <= maxBufferLength/8; as_chunks::<16>() bounds both 8-byte slices"
+        reason = "sample bytes are bounded by capacity <= maxBufferLength/8"
     )]
     pub(super) fn resolve(&self) -> Result<Vec<[u64; 2]>, MetalError> {
         if self.used == 0 {
