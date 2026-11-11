@@ -45,6 +45,9 @@ use crate::{
     KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
 };
 
+#[cfg(feature = "metal")]
+pub(crate) mod metal;
+
 impl<F: JoltField> PrepareKernel<F, RamRaVirtualization<F>> for OptimizedBackend {
     fn prepare(
         &self,
@@ -52,60 +55,9 @@ impl<F: JoltField> PrepareKernel<F, RamRaVirtualization<F>> for OptimizedBackend
         witness: &dyn JoltWitnessPlane<F>,
         inputs: ProverInputs<'_, F, RamRaVirtualization<F>>,
     ) -> Result<Box<dyn SumcheckKernel<F, Relation = RamRaVirtualization<F>>>, KernelError<F>> {
-        let relation = inputs.relation;
-        let dimensions = relation.dimensions();
-        let log_t = dimensions.log_t();
-        let ram_reduced_address = relation.ram_reduced_address();
-        let committed_chunk_bits = relation.committed_chunk_bits();
-        let chunks = committed_address_chunks(ram_reduced_address, committed_chunk_bits);
-        let num_committed = dimensions.num_committed_ra_polys();
-        if chunks.len() != num_committed {
-            return Err(KernelError::InvariantViolation {
-                reason: "RAM address chunk count disagrees with the committed RA count",
-            });
-        }
-        if committed_chunk_bits == 0 || committed_chunk_bits > 32 {
-            return Err(KernelError::Unsupported {
-                reason: "committed RAM RA chunk width outside the supported one-hot range",
-            });
-        }
-        if num_committed > MAX_GRID_FACTORS {
-            return Err(KernelError::Unsupported {
-                reason: "more committed RAM RA chunks than the product grid supports",
-            });
-        }
-        let ram_reduced_cycle = relation.ram_reduced_cycle();
-        if ram_reduced_cycle.len() != log_t {
-            return Err(KernelError::TableSizeMismatch {
-                table: "RAM RA reduced cycle point".to_owned(),
-                expected: log_t,
-                got: ram_reduced_cycle.len(),
-            });
-        }
-
-        let addresses = SharedRamAddresses::shared(session, witness, log_t)?;
-        // Last RAM consumer: release the session's address handle.
-        let _ = session.take::<SharedRamAddresses>();
-        super::ram_trace::validate_addresses(&addresses, 1usize << ram_reduced_address.len())?;
-
-        // One eq table per committed chunk point (each `2^w` entries); the
-        // point-mass fold stays lazy — one table lookup per accessed cycle —
-        // instead of materializing `N × T` dense selectors up front.
-        let chunk_tables: Vec<Vec<F>> = chunks.iter().map(|chunk| eq_table(chunk)).collect();
-        let folded_ra = LazyFoldedRa::new(
-            chunk_tables,
-            RamAddressChunks {
-                addresses,
-                num_committed,
-                committed_chunk_bits,
-            },
-        );
-
-        Ok(Box::new(RamRaVirtualizationKernel {
-            progress: RoundProgress::new(log_t),
-            folded_ra,
-            gruen: GruenSplitEqPolynomial::new(ram_reduced_cycle, BindingOrder::LowToHigh),
-        }))
+        Ok(Box::new(RamRaVirtualizationKernel::prepare(
+            session, witness, inputs,
+        )?))
     }
 }
 
@@ -169,6 +121,67 @@ struct RamRaVirtualizationKernel<F: JoltField> {
 }
 
 impl<F: JoltField> RamRaVirtualizationKernel<F> {
+    fn prepare(
+        session: &mut ProofSession,
+        witness: &dyn JoltWitnessPlane<F>,
+        inputs: ProverInputs<'_, F, RamRaVirtualization<F>>,
+    ) -> Result<Self, KernelError<F>> {
+        let relation = inputs.relation;
+        let dimensions = relation.dimensions();
+        let log_t = dimensions.log_t();
+        let ram_reduced_address = relation.ram_reduced_address();
+        let committed_chunk_bits = relation.committed_chunk_bits();
+        let chunks = committed_address_chunks(ram_reduced_address, committed_chunk_bits);
+        let num_committed = dimensions.num_committed_ra_polys();
+        if chunks.len() != num_committed {
+            return Err(KernelError::InvariantViolation {
+                reason: "RAM address chunk count disagrees with the committed RA count",
+            });
+        }
+        if committed_chunk_bits == 0 || committed_chunk_bits > 32 {
+            return Err(KernelError::Unsupported {
+                reason: "committed RAM RA chunk width outside the supported one-hot range",
+            });
+        }
+        if num_committed > MAX_GRID_FACTORS {
+            return Err(KernelError::Unsupported {
+                reason: "more committed RAM RA chunks than the product grid supports",
+            });
+        }
+        let ram_reduced_cycle = relation.ram_reduced_cycle();
+        if ram_reduced_cycle.len() != log_t {
+            return Err(KernelError::TableSizeMismatch {
+                table: "RAM RA reduced cycle point".to_owned(),
+                expected: log_t,
+                got: ram_reduced_cycle.len(),
+            });
+        }
+
+        let addresses = SharedRamAddresses::shared(session, witness, log_t)?;
+        // Last RAM consumer: release the session's address handle.
+        let _ = session.take::<SharedRamAddresses>();
+        super::ram_trace::validate_addresses(&addresses, 1usize << ram_reduced_address.len())?;
+
+        // One eq table per committed chunk point (each `2^w` entries); the
+        // point-mass fold stays lazy — one table lookup per accessed cycle —
+        // instead of materializing `N × T` dense selectors up front.
+        let chunk_tables: Vec<Vec<F>> = chunks.iter().map(|chunk| eq_table(chunk)).collect();
+        let folded_ra = LazyFoldedRa::new(
+            chunk_tables,
+            RamAddressChunks {
+                addresses,
+                num_committed,
+                committed_chunk_bits,
+            },
+        );
+
+        Ok(Self {
+            progress: RoundProgress::new(log_t),
+            folded_ra,
+            gruen: GruenSplitEqPolynomial::new(ram_reduced_cycle, BindingOrder::LowToHigh),
+        })
+    }
+
     /// `s(t) = ℓ(t) · q(t)` with `q(t) = Σ_y E(y) · Π_i ra_i(t, y)`,
     /// evaluated on the grid `[1, …, N−1, ∞]` through
     /// [`accumulate_product_grid`]: `e_in` rides in the first factor, so the

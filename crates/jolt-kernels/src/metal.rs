@@ -11,6 +11,7 @@ use crate::optimized::bytecode_read_raf::metal::MetalBytecodeReadRafAddress;
 use crate::optimized::instruction_ra_virtualization::metal::MetalInstructionRa;
 use crate::optimized::instruction_read_raf::metal::MetalInstructionReadRaf;
 use crate::optimized::metal_histograms::MetalHistogramAddress;
+use crate::optimized::ram_ra_virtualization::metal::MetalRamRa;
 use crate::optimized::ram_read_write::metal::MetalRamReadWrite;
 use crate::optimized::ram_val_check::metal::MetalRamVal;
 use crate::optimized::registers_read_write::metal::MetalRegistersReadWrite;
@@ -25,7 +26,7 @@ mod trace_compute;
 pub use trace_compute::MetalTraceCompute;
 
 impl<PCS: CommitmentScheme<Field = AkitaField>> JoltBackend<AkitaField, PCS> {
-    /// Use Metal for admitted instruction, bytecode, Booleanity and register kernels.
+    /// Use Metal for admitted Jolt kernels, including lazy RAM RA messages.
     /// The commitment slot shares the canonical CPU instruction projection and
     /// overlaps native Outer capture with commitment before publishing its carry.
     /// Compiles the shaders before any proof starts; device/setup errors are
@@ -52,6 +53,7 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> JoltBackend<AkitaField, PCS> {
         self.spartan_product_uniskip = Box::new(operands);
         self.instruction_read_raf = Box::new(MetalInstructionReadRaf::new()?);
         self.instruction_ra_virtualization = Box::new(MetalInstructionRa::new()?);
+        self.ram_ra_virtualization = Box::new(MetalRamRa::new()?);
         self.booleanity_cycle = Box::new(MetalBooleanity::new()?);
         let histograms = MetalHistogramAddress::new()?;
         self.hamming_weight_claim_reduction = Box::new(histograms.hamming());
