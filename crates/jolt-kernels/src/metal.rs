@@ -1,6 +1,8 @@
 use jolt_akita::AkitaField;
+use jolt_metal::runtime::{BufferHeap, Device};
 use jolt_metal::MetalError;
 use jolt_openings::CommitmentScheme;
+use std::sync::Arc;
 use std::thread::Builder;
 
 use crate::instruction_rows::InstructionCycleRow;
@@ -123,5 +125,35 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> CommitWitness<AkitaField, PCS>
             }
             Ok(committed)
         })
+    }
+}
+
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+pub(crate) struct ProofScratch(
+    #[cfg_attr(feature = "allocative", allocative(skip))] Option<Arc<BufferHeap>>,
+);
+
+impl ProofScratch {
+    pub(crate) fn for_session(
+        session: &mut ProofSession,
+        device: &Device,
+        log_t: usize,
+    ) -> Result<Option<Arc<BufferHeap>>, MetalError> {
+        if let Some(state) = session.state::<Self>() {
+            return Ok(state.0.clone());
+        }
+        let bytes = if log_t >= 27 {
+            8usize << 30
+        } else {
+            ((1usize << log_t) * 64).max(1 << 16)
+        };
+        let _span = tracing::info_span!("metal_proof_heap_create", bytes).entered();
+        let heap = match BufferHeap::new(device, bytes) {
+            Ok(heap) => Some(Arc::new(heap)),
+            Err(MetalError::CapacityExceeded { .. } | MetalError::AllocationFailed { .. }) => None,
+            Err(error) => return Err(error),
+        };
+        session.park(Self(heap.clone()));
+        Ok(heap)
     }
 }

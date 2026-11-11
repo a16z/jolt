@@ -7,9 +7,11 @@ use super::super::spartan_product::metal::ProductGpu;
 use super::super::spartan_product::metal::ResidentPair;
 use super::native::{self, OuterSource, SCRATCH_BYTES};
 use super::*;
+use crate::metal::ProofScratch;
 use bytemuck_derive::{Pod, Zeroable};
 use jolt_akita::AkitaField as F;
 use jolt_field::{Ring, Zero};
+use jolt_metal::runtime::BufferHeap;
 use jolt_metal::runtime::{
     host_name, Batch, Binding, Device, DeviceBuffer, Grid, LibrarySpec, ShaderLibrary,
 };
@@ -243,6 +245,8 @@ impl UniskipKernel<F, OuterRemainder<F>> for MetalOuterUniskip {
             .map_err(|_| compute_error(invalid("Outer core lock poisoned")))?
             .prefix;
         let compute = Arc::new(ResidentOuter {
+            heap: ProofScratch::for_session(session, &self.0.device, log_t)
+                .map_err(compute_error)?,
             gpu: Arc::clone(&self.0),
             source: Arc::clone(&source),
             prefix,
@@ -277,6 +281,7 @@ struct OuterClaims {
     values: Vec<F>,
 }
 struct ResidentOuter {
+    heap: Option<Arc<BufferHeap>>,
     gpu: Arc<OuterGpu>,
     source: Arc<OuterSource>,
     prefix: usize,

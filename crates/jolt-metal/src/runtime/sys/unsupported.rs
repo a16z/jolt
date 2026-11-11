@@ -14,6 +14,10 @@ use crate::runtime::TimestampSampling;
 pub(crate) enum RawDevice {}
 
 impl RawDevice {
+    pub(crate) fn new_shared_heap(&self, _bytes: usize) -> Result<RawHeap, MetalError> {
+        match *self {}
+    }
+
     pub(crate) fn new_private_buffer(&self, _bytes: usize) -> Result<RawBuffer, MetalError> {
         match *self {}
     }
@@ -68,6 +72,13 @@ impl RawLibrary {
 }
 
 pub(crate) enum RawPipeline {}
+
+pub(crate) enum RawHeap {}
+impl RawHeap {
+    pub(crate) fn new_buffer(&self, _bytes: usize) -> Result<Option<RawBuffer>, MetalError> {
+        match *self {}
+    }
+}
 
 pub(crate) enum RawBuffer {}
 

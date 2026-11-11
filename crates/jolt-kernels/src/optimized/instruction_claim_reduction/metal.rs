@@ -1,6 +1,7 @@
 use super::super::native_operands::{compute_error, invalid, ForClaimReduction};
 use super::super::spartan_product::metal::{ProductGpu, ProductParams, ResidentProduct};
 use super::*;
+use crate::metal::ProofScratch;
 use jolt_akita::AkitaField as F;
 use jolt_field::Zero;
 use jolt_metal::runtime::{host_name, Batch, Binding, DeviceBuffer, Grid};
@@ -43,6 +44,8 @@ impl PrepareKernel<F, InstructionClaimReduction<F>> for MetalInstructionClaimRed
             return OptimizedInstructionClaimReduction.prepare(session, witness, inputs);
         }
         let native = ResidentProduct {
+            heap: ProofScratch::for_session(session, &self.0.device, tau.len())
+                .map_err(compute_error)?,
             gpu: Arc::clone(&self.0),
             source,
         };

@@ -2,6 +2,7 @@ use super::super::super::native_operands::SharedCore;
 use super::*;
 
 pub(super) struct SharedInput {
+    pub(super) heap: Option<Arc<BufferHeap>>,
     pub(super) gpu: Arc<Gpu>,
     pub(super) source: Mutex<Option<SharedCore>>,
 }
@@ -47,7 +48,7 @@ impl SharedInput {
         let unused_lut = DeviceBuffer::zeroed(device, 1).map_err(compute_error)?;
         let dummy_output = DeviceBuffer::<F>::zeroed(device, 1).map_err(compute_error)?;
         let pending = challenge
-            .map(|_| Pending::new(&self.gpu, output_len, true))
+            .map(|_| Pending::new(&self.gpu, output_len, true, self.heap.as_ref()))
             .transpose()
             .map_err(compute_error)?;
         let pairs = output_len.div_ceil(2);
@@ -108,6 +109,7 @@ impl SharedInput {
         let terms = unsafe { sum_partials(partials) }.map_err(compute_error)?;
         let columns = if let Some(pending) = pending {
             Some(ResidentInput {
+                heap: self.heap.clone(),
                 gpu: Arc::clone(&self.gpu),
                 // SAFETY: bind mode wrote every output row, column and packed word.
                 columns: unsafe { pending.complete() }.map_err(compute_error)?,

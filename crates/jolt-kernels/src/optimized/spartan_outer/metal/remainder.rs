@@ -147,7 +147,11 @@ impl ResidentOuter {
         let categories = category_owner
             .as_ref()
             .ok_or_else(|| invalid("Outer categories already consumed"))?;
-        let values = DeviceBuffer::<MaybeUninit<F>>::uninit(&self.gpu.device, self.prefix * 2)?;
+        let values = DeviceBuffer::<MaybeUninit<F>>::uninit_in(
+            &self.gpu.device,
+            self.prefix * 2,
+            self.heap.as_ref(),
+        )?;
         let equality = SplitWeights::new(&self.gpu.device, eq.e_in_current(), eq.e_out_current())?;
         let blocks = self.prefix.div_ceil(equality.inner_len);
         if blocks > equality.outer_len {
@@ -218,6 +222,7 @@ impl ResidentOuter {
             .take()
             .ok_or_else(|| invalid("Outer categories disappeared"))?;
         Ok(Box::new(DeviceOuter::Stream(Box::new(StreamColumns {
+            heap: self.heap.clone(),
             gpu: Arc::clone(&self.gpu),
             values,
             categories,
@@ -237,6 +242,8 @@ enum StreamProgress {
 }
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 struct StreamColumns {
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    heap: Option<Arc<BufferHeap>>,
     #[cfg_attr(feature = "allocative", allocative(skip))]
     gpu: Arc<OuterGpu>,
     #[cfg_attr(feature = "allocative", allocative(skip))]
@@ -312,7 +319,11 @@ impl StreamColumns {
         if groups > equality.outer_len {
             return Err(invalid("Outer collapsed equality extent"));
         }
-        let values = DeviceBuffer::<MaybeUninit<F>>::uninit(&self.gpu.device, self.prefix * 2)?;
+        let values = DeviceBuffer::<MaybeUninit<F>>::uninit_in(
+            &self.gpu.device,
+            self.prefix * 2,
+            self.heap.as_ref(),
+        )?;
         let partials = DeviceBuffer::<MaybeUninit<F>>::uninit(&self.gpu.device, groups * 3)?;
         let need_one = eq.current_linear_evals().1.is_zero() && !eq.current_scalar().is_zero();
         let params = OuterParams {
@@ -361,8 +372,13 @@ impl StreamColumns {
         }
         // This message is returned now; the shared pair starts without a
         // pending copy and retains only already-bound columns and their tail.
-        let pair =
-            ResidentPair::from_bound(Arc::clone(&self.gpu.pairs), values, self.prefix, tails);
+        let pair = ResidentPair::from_bound(
+            Arc::clone(&self.gpu.pairs),
+            values,
+            self.prefix,
+            tails,
+            self.heap.clone(),
+        );
         Ok((pair, result))
     }
 }

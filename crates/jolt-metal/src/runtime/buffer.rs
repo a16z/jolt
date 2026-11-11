@@ -1,6 +1,8 @@
+use crate::runtime::BufferHeap;
 use std::marker::PhantomData;
 use std::mem::{size_of, MaybeUninit};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use bytemuck::checked::{self, CheckedBitPattern};
 use bytemuck::{NoUninit, Zeroable};
@@ -58,9 +60,15 @@ pub struct DeviceBuffer<T> {
     pub(crate) byte_len: usize,
     pub(crate) device_id: u64,
     _element: PhantomData<T>,
+    pub(crate) heap: Option<Arc<BufferHeap>>,
 }
 
 impl<T> DeviceBuffer<T> {
+    /// Heap backing this allocation, if it was admitted by a heap.
+    pub fn heap(&self) -> Option<&Arc<BufferHeap>> {
+        self.heap.as_ref()
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }
@@ -74,7 +82,7 @@ impl<T> DeviceBuffer<T> {
         self.sys.allocation_bytes()
     }
 
-    fn checked_byte_len(len: usize) -> Result<usize, MetalError> {
+    pub(crate) fn checked_byte_len(len: usize) -> Result<usize, MetalError> {
         if size_of::<T>() == 0 {
             return Err(MetalError::ZeroSizedElement);
         }
@@ -103,7 +111,7 @@ impl<T> DeviceBuffer<T> {
         Ok(())
     }
 
-    fn from_sys(device: &Device, sys: RawBuffer, len: usize, byte_len: usize) -> Self {
+    pub(crate) fn from_sys(device: &Device, sys: RawBuffer, len: usize, byte_len: usize) -> Self {
         Self {
             sys,
             access: BufferAccess::default(),
@@ -111,22 +119,18 @@ impl<T> DeviceBuffer<T> {
             byte_len,
             device_id: device.registry_id,
             _element: PhantomData,
+            heap: None,
         }
     }
 }
 
 impl<T: NoUninit> DeviceBuffer<T> {
-    /// Reuses available private storage for a new, wholly uninitialized logical
+    /// Reuses available storage for a new, wholly uninitialized logical
     /// prefix of the same element type. This allocates nothing and preserves the
     /// completion guard. The caller must overwrite every new logical element
     /// before publishing it, even if the old allocation held initialized data.
     pub fn recycle_uninit(self, len: usize) -> Result<DeviceBuffer<MaybeUninit<T>>, MetalError> {
-        self.access.require_available("private storage reuse")?;
-        if !self.sys.is_private() {
-            return Err(MetalError::InvalidReadback {
-                reason: "only private storage supports consuming reuse".into(),
-            });
-        }
+        self.access.require_available("storage reuse")?;
         let byte_len = Self::checked_byte_len(len)?;
         if byte_len > self.allocation_bytes() {
             return Err(MetalError::InvalidReadback {
@@ -140,6 +144,7 @@ impl<T: NoUninit> DeviceBuffer<T> {
             byte_len,
             device_id: self.device_id,
             _element: PhantomData,
+            heap: self.heap,
         })
     }
 
@@ -182,6 +187,21 @@ impl<T> DeviceBuffer<MaybeUninit<T>> {
         Ok(Self::from_sys(device, sys, len, byte_len))
     }
 
+    /// Tries the bounded heap, then uses an ordinary checked allocation if
+    /// there is insufficient free heap space. Both paths are uninitialized.
+    pub fn uninit_in(
+        device: &Device,
+        len: usize,
+        heap: Option<&Arc<BufferHeap>>,
+    ) -> Result<Self, MetalError> {
+        if let Some(heap) = heap {
+            if let Some(buffer) = heap.allocate(device, len)? {
+                return Ok(buffer);
+            }
+        }
+        Self::uninit(device, len)
+    }
+
     /// Allocates GPU-only storage. Host initialization/readback is unavailable;
     /// a GPU writer must initialize the logical prefix before publication.
     pub fn uninit_private(device: &Device, len: usize) -> Result<Self, MetalError> {
@@ -217,6 +237,7 @@ impl<T> DeviceBuffer<MaybeUninit<T>> {
             byte_len: self.byte_len,
             device_id: self.device_id,
             _element: PhantomData,
+            heap: self.heap,
         })
     }
 }

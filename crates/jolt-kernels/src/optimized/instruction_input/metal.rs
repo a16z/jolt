@@ -6,9 +6,11 @@ mod state;
 use std::mem::MaybeUninit;
 use std::sync::Arc;
 
+use crate::metal::ProofScratch;
 use bytemuck_derive::{NoUninit, Pod, Zeroable};
 use jolt_akita::AkitaField as F;
 use jolt_field::{One, Zero};
+use jolt_metal::runtime::BufferHeap;
 use jolt_metal::runtime::{
     host_name, Batch, Binding, Device, DeviceBuffer, Grid, LibrarySpec, ShaderLibrary,
 };
@@ -161,6 +163,8 @@ impl PrepareKernel<F, InstructionInput<F>> for MetalInstructionInput {
             }
             if self.admits(kernel.prefix_len, point.len()) {
                 Some(Arc::new(SharedInput {
+                    heap: ProofScratch::for_session(session, &self.0.device, point.len())
+                        .map_err(compute_error)?,
                     gpu: Arc::clone(&self.0),
                     source: Mutex::new(Some(source)),
                 }))
@@ -240,11 +244,16 @@ struct Pending {
     words: Option<DeviceBuffer<MaybeUninit<[u32; 4]>>>,
 }
 impl Pending {
-    fn new(gpu: &Gpu, rows: usize, packed: bool) -> Result<Self, MetalError> {
+    fn new(
+        gpu: &Gpu,
+        rows: usize,
+        packed: bool,
+        heap: Option<&Arc<BufferHeap>>,
+    ) -> Result<Self, MetalError> {
         Ok(Self {
-            values: DeviceBuffer::uninit(&gpu.device, field_len(rows, packed)?)?,
+            values: DeviceBuffer::uninit_in(&gpu.device, field_len(rows, packed)?, heap)?,
             words: if packed {
-                Some(DeviceBuffer::uninit(&gpu.device, rows)?)
+                Some(DeviceBuffer::uninit_in(&gpu.device, rows, heap)?)
             } else {
                 None
             },

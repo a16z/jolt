@@ -5,8 +5,10 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use crate::metal::ProofScratch;
 use jolt_akita::AkitaField as F;
 use jolt_field::Zero;
+use jolt_metal::runtime::BufferHeap;
 use jolt_metal::runtime::{
     host_name, Batch, Binding, Device, DeviceBuffer, Grid, LibrarySpec, ShaderLibrary,
 };
@@ -161,8 +163,15 @@ impl PrepareKernel<F, RegistersReadWriteChecking<F>> for MetalRegistersReadWrite
         let state::PreparedDeviceCycle {
             cycle: device,
             increments,
-        } = DeviceCycle::prepare(&self.gpu, seed, dimensions.log_t(), memory)
-            .map_err(compute_error)?;
+        } = DeviceCycle::prepare(
+            &self.gpu,
+            seed,
+            dimensions.log_t(),
+            memory,
+            ProofScratch::for_session(session, &self.gpu.device, dimensions.log_t())
+                .map_err(compute_error)?,
+        )
+        .map_err(compute_error)?;
         let increment_bytes = increments
             .lock()
             .map_err(|_| compute_error(invalid("increment source lock poisoned")))?

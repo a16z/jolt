@@ -22,7 +22,8 @@ use objc2_metal::{
     MTLCommandBuffer, MTLCommandBufferErrorDomain, MTLCommandBufferStatus, MTLCommandEncoder,
     MTLCommandQueue, MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePassDescriptor,
     MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice, MTLDispatchType,
-    MTLGPUFamily, MTLLanguageVersion, MTLLibrary, MTLPipelineOption, MTLResourceOptions, MTLSize,
+    MTLGPUFamily, MTLHazardTrackingMode, MTLHeap, MTLHeapDescriptor, MTLLanguageVersion,
+    MTLLibrary, MTLPipelineOption, MTLResourceOptions, MTLSize, MTLStorageMode,
 };
 
 use crate::error::{CommandBufferError, MetalError};
@@ -104,6 +105,19 @@ impl RawDevice {
                 },
             };
             Ok((Self { raw, queue }, info))
+        })?
+    }
+
+    pub(crate) fn new_shared_heap(&self, bytes: usize) -> Result<RawHeap, MetalError> {
+        objc("new shared heap", || {
+            let descriptor = MTLHeapDescriptor::new();
+            descriptor.setSize(bytes.max(MIN_ALLOCATION));
+            descriptor.setStorageMode(MTLStorageMode::Shared);
+            descriptor.setHazardTrackingMode(MTLHazardTrackingMode::Tracked);
+            self.raw
+                .newHeapWithDescriptor(&descriptor)
+                .map(RawHeap)
+                .ok_or(MetalError::AllocationFailed { bytes })
         })?
     }
 
@@ -307,6 +321,31 @@ impl RawLibrary {
 }
 
 pub(crate) struct RawPipeline(Retained<ProtocolObject<dyn MTLComputePipelineState>>);
+
+pub(crate) struct RawHeap(Retained<ProtocolObject<dyn MTLHeap>>);
+
+// SAFETY: a retained Metal heap has no thread affinity. The public owner
+// serializes allocation through a Mutex; individual buffer access remains
+// governed by exclusive borrows and the existing completion guard.
+unsafe impl Send for RawHeap {}
+
+impl RawHeap {
+    pub(crate) fn new_buffer(&self, bytes: usize) -> Result<Option<RawBuffer>, MetalError> {
+        objc("new heap buffer", || {
+            let length = bytes.max(MIN_ALLOCATION);
+            let needed = self
+                .0
+                .device()
+                .heapBufferSizeAndAlignWithLength_options(length, buffer_options());
+            if needed.size > self.0.maxAvailableSizeWithAlignment(needed.align) {
+                return None;
+            }
+            self.0.newBufferWithLength_options(length, buffer_options())
+        })?
+        .map(RawBuffer::new)
+        .transpose()
+    }
+}
 
 pub(crate) struct RawBuffer {
     raw: Retained<ProtocolObject<dyn MTLBuffer>>,

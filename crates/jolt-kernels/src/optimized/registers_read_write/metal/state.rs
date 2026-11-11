@@ -142,10 +142,14 @@ impl RetiredPayload {
         gpu: &RegisterGpu,
         buffer: Option<DeviceBuffer<T>>,
         len: usize,
+        heap: Option<&Arc<BufferHeap>>,
     ) -> Result<DeviceBuffer<MaybeUninit<T>>, MetalError> {
         match buffer {
             Some(buffer) => buffer.recycle_uninit(len),
-            None => DeviceBuffer::uninit_private(&gpu.device, len),
+            None => match heap {
+                Some(heap) => DeviceBuffer::uninit_in(&gpu.device, len, Some(heap)),
+                None => DeviceBuffer::uninit_private(&gpu.device, len),
+            },
         }
     }
 }
@@ -176,6 +180,11 @@ impl Sparse {
 /// has completed. Inactive arguments remain ordinary initialized placeholders.
 type PendingSparse = Sparse<MaybeUninit<F>, MaybeUninit<[u64; 2]>, MaybeUninit<u32>>;
 
+struct SparseAllocation {
+    memory: MemoryPlan,
+    heap: Option<Arc<BufferHeap>>,
+}
+
 impl PendingSparse {
     fn new(
         gpu: &RegisterGpu,
@@ -184,13 +193,15 @@ impl PendingSparse {
         direct: bool,
         mut spare: RetiredPayload,
         input_bytes: usize,
-        memory: &MemoryPlan,
+        allocation: &SparseAllocation,
     ) -> Result<Self, MetalError> {
         let _span = tracing::info_span!("metal_registers_sparse_allocate").entered();
         if inc_len > topology.rows {
             return Err(invalid("increment output exceeds dispatched topology rows"));
         }
         let entries = topology.entries;
+        let memory = &allocation.memory;
+        let heap = allocation.heap.as_ref();
         spare.prepare(
             entries,
             inc_len,
@@ -199,23 +210,28 @@ impl PendingSparse {
             memory.payload_bytes,
             memory.reused_increment_bytes,
         )?;
-        let values = RetiredPayload::allocate(gpu, spare.values.take(), entries)?;
-        let boundaries = RetiredPayload::allocate(gpu, spare.boundaries.take(), entries)?;
+        let values = RetiredPayload::allocate(gpu, spare.values.take(), entries, heap)?;
+        let boundaries = RetiredPayload::allocate(gpu, spare.boundaries.take(), entries, heap)?;
         let coeffs = if direct {
             Coefficients::Direct {
-                ra: RetiredPayload::allocate(gpu, spare.ra.take(), entries)?,
-                wa: RetiredPayload::allocate(gpu, spare.wa.take(), entries)?,
+                ra: RetiredPayload::allocate(gpu, spare.ra.take(), entries, heap)?,
+                wa: RetiredPayload::allocate(gpu, spare.wa.take(), entries, heap)?,
                 unused_codes: DeviceBuffer::zeroed(&gpu.device, 1)?,
             }
         } else {
-            Coefficients::Indexed(RetiredPayload::allocate(gpu, spare.codes.take(), entries)?)
+            Coefficients::Indexed(RetiredPayload::allocate(
+                gpu,
+                spare.codes.take(),
+                entries,
+                heap,
+            )?)
         };
         Ok(Self {
             topology,
             values,
             boundaries,
             coeffs,
-            inc: RetiredPayload::allocate(gpu, spare.inc.take(), inc_len)?,
+            inc: RetiredPayload::allocate(gpu, spare.inc.take(), inc_len, heap)?,
         })
     }
     /// The caller must have completed a native bind/message, sparse bind or cooperative
@@ -283,12 +299,12 @@ pub(super) struct PreparedDeviceCycle {
 }
 
 pub(super) struct DeviceCycle {
+    allocation: SparseAllocation,
     phase: Phase,
     ra_lut: CoeffLut<F>,
     wa_lut: CoeffLut<F>,
     topology: TopologyQueue,
     spare: Option<RetiredPayload>,
-    memory: MemoryPlan,
 }
 
 pub(super) struct BoundCycle {
@@ -302,6 +318,7 @@ impl DeviceCycle {
         seed: SeedTransfer<F, NativeRows>,
         log_t: usize,
         memory: MemoryPlan,
+        heap: Option<Arc<BufferHeap>>,
     ) -> Result<PreparedDeviceCycle, MetalError> {
         let _span = tracing::info_span!("metal_registers_upload").entered();
         let SeedTransfer {
@@ -319,6 +336,7 @@ impl DeviceCycle {
         let raw_inc = Arc::new(Mutex::new(DeviceBuffer::from_slice(&gpu.device, &rd_inc)?));
         Ok(PreparedDeviceCycle {
             cycle: Self {
+                allocation: SparseAllocation { memory, heap },
                 phase: Phase::Native(Native {
                     entries: entries.values,
                     raw_inc: Arc::clone(&raw_inc),
@@ -329,7 +347,6 @@ impl DeviceCycle {
                 wa_lut,
                 topology,
                 spare: None,
-                memory,
             },
             increments: raw_inc,
         })
@@ -374,7 +391,7 @@ impl DeviceCycle {
                     false,
                     RetiredPayload::default(),
                     0,
-                    &self.memory,
+                    &self.allocation,
                 )?;
                 let first = seed
                     .first
@@ -449,7 +466,7 @@ impl DeviceCycle {
                     direct,
                     spare,
                     old.payload_bytes()?,
-                    &self.memory,
+                    &self.allocation,
                 )?;
                 let ra_bits = self.ra_lut.bits();
                 let wa_bits = self.wa_lut.bits();

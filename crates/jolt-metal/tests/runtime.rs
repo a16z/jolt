@@ -17,11 +17,12 @@ fn device_is_unavailable_off_macos() {
 #[cfg(target_os = "macos")]
 mod gpu {
     use std::mem::MaybeUninit;
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use jolt_metal::runtime::{
-        host_name, Batch, Binding, DeviceBuffer, Grid, LibrarySpec, Pipeline, ShaderLibrary,
-        TimestampSampling,
+        host_name, Batch, Binding, BufferHeap, DeviceBuffer, Grid, LibrarySpec, Pipeline,
+        ShaderLibrary, TimestampSampling,
     };
     use jolt_metal::CapacityLimit;
 
@@ -226,6 +227,71 @@ mod gpu {
             private_out.recycle_uninit(too_large),
             Err(MetalError::InvalidReadback { .. })
         ));
+    }
+
+    #[test]
+    fn heap_preserves_live_buffers_and_reclaims_different_sizes() {
+        let (_gpu, device) = gpu("heap_preserves_live_buffers_and_reclaims_different_sizes");
+        let library = runtime_library(&device);
+        let pipeline = library.pipeline(FILL_BYTES).unwrap();
+        let heap = Arc::new(BufferHeap::new(&device, 1 << 20).unwrap());
+        let weak = Arc::downgrade(&heap);
+        let mut previous: Option<(DeviceBuffer<u8>, u8)> = None;
+        for (index, len) in [300_003, 100_001, 200_007, 400_009, 100_003]
+            .into_iter()
+            .enumerate()
+        {
+            let output =
+                DeviceBuffer::<MaybeUninit<u8>>::uninit_in(&device, len, Some(&heap)).unwrap();
+            assert!(output.heap().is_some());
+            let value = 31 + index as u8;
+            let mut batch = Batch::new(&device).unwrap();
+            // SAFETY: fill_bytes writes every byte of the distinct output;
+            // the preceding allocation remains live throughout this dispatch.
+            unsafe {
+                batch.dispatch_unchecked(
+                    pipeline,
+                    &[Binding::buffer(&output), Binding::value(&value)],
+                    Grid::linear(len, group(pipeline)),
+                )
+            }
+            .unwrap();
+            let _ = batch.commit_and_wait().unwrap();
+            if let Some((old, old_value)) = &mut previous {
+                assert!(old.read().unwrap().iter().all(|byte| byte == old_value));
+            }
+            // SAFETY: the successful full-prefix fill initialized every u8.
+            let mut output = unsafe { output.assume_init() }.unwrap();
+            assert!(output.read().unwrap().iter().all(|byte| *byte == value));
+            previous = Some((output, value));
+        }
+        let fallback =
+            DeviceBuffer::<MaybeUninit<u8>>::uninit_in(&device, 2 << 20, Some(&heap)).unwrap();
+        assert!(fallback.heap().is_none());
+        let held =
+            DeviceBuffer::<MaybeUninit<u8>>::uninit_in(&device, 700_000, Some(&heap)).unwrap();
+        assert!(held.heap().is_some());
+        let exhausted =
+            DeviceBuffer::<MaybeUninit<u8>>::uninit_in(&device, 700_000, Some(&heap)).unwrap();
+        assert!(exhausted.heap().is_none());
+        drop(held);
+        let reclaimed =
+            DeviceBuffer::<MaybeUninit<u8>>::uninit_in(&device, 700_000, Some(&heap)).unwrap();
+        assert!(reclaimed.heap().is_some());
+        drop(reclaimed);
+        drop(heap);
+        assert!(weak.upgrade().is_some());
+        let (buffer, _) = previous.take().unwrap();
+        let len = buffer.len() / 2;
+        let mut pending = buffer.recycle_uninit(len).unwrap();
+        for byte in pending.write_uninit().unwrap() {
+            let _ = byte.write(113);
+        }
+        // SAFETY: the exclusive host initialization filled the logical prefix.
+        let mut initialized = unsafe { pending.assume_init() }.unwrap();
+        assert!(initialized.read().unwrap().iter().all(|byte| *byte == 113));
+        drop(initialized);
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]

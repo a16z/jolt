@@ -264,9 +264,10 @@ impl ResidentOuter {
         let mut gpu_s = 0.0;
         for first in (0..grouping.groups.len()).step_by(window) {
             let count = window.min(grouping.groups.len() - first);
-            let partials = DeviceBuffer::<MaybeUninit<F>>::uninit(
+            let partials = DeviceBuffer::<MaybeUninit<F>>::uninit_in(
                 &self.gpu.device,
                 count * EXTENDED_NODE_COUNT,
+                self.heap.as_ref(),
             )?;
             let reduced_groups = count.div_ceil(reduce_rows) * EXTENDED_NODE_COUNT;
             let reduced = DeviceBuffer::<MaybeUninit<F>>::uninit(&self.gpu.device, reduced_groups)?;

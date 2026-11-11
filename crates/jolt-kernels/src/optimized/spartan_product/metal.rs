@@ -6,9 +6,11 @@ use super::super::native_operands::{
 };
 use std::mem::MaybeUninit;
 
+use crate::metal::ProofScratch;
 use bytemuck_derive::{NoUninit, Pod, Zeroable};
 use jolt_akita::AkitaField;
 use jolt_field::{Ring, Zero};
+use jolt_metal::runtime::BufferHeap;
 use jolt_metal::runtime::{
     host_name, Batch, Binding, Device, DeviceBuffer, Grid, LibrarySpec, ShaderLibrary,
 };
@@ -171,6 +173,8 @@ impl
             source
         };
         let compute = Arc::new(ResidentProduct {
+            heap: ProofScratch::for_session(session, &self.0.device, log_t)
+                .map_err(compute_error)?,
             gpu: Arc::clone(&self.0),
             source: Arc::clone(&source),
         });
@@ -219,6 +223,7 @@ fn kernel_error(error: MetalError) -> KernelError<AkitaField> {
 }
 
 pub(crate) struct ResidentProduct {
+    pub(crate) heap: Option<Arc<BufferHeap>>,
     pub(crate) gpu: Arc<ProductGpu>,
     pub(crate) source: Arc<Stage2Source>,
 }
@@ -449,9 +454,10 @@ impl ProductCompute<AkitaField> for ResidentProduct {
         } else {
             [AkitaField::zero(); 2]
         };
-        let values = DeviceBuffer::<MaybeUninit<AkitaField>>::uninit(
+        let values = DeviceBuffer::<MaybeUninit<AkitaField>>::uninit_in(
             &self.gpu.device,
             field_len(stored).map_err(kernel_error)?,
+            self.heap.as_ref(),
         )
         .map_err(kernel_error)?;
         let equality = SplitWeights::new(&self.gpu.device, eq.e_in_current(), eq.e_out_current())
@@ -476,6 +482,7 @@ impl ProductCompute<AkitaField> for ResidentProduct {
             result[2] + if need_one { tail } else { AkitaField::zero() },
         ];
         Ok(Box::new(ResidentPair {
+            heap: self.heap.clone(),
             owner: "product",
             gpu: Arc::clone(&self.gpu),
             // SAFETY: native mode1 completed writes to both fields of every stored row.
@@ -501,6 +508,8 @@ impl ProductCompute<AkitaField> for ResidentProduct {
 
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 pub(crate) struct ResidentPair {
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    heap: Option<Arc<BufferHeap>>,
     owner: &'static str,
     #[cfg_attr(feature = "allocative", allocative(skip))]
     gpu: Arc<ProductGpu>,
@@ -520,9 +529,11 @@ impl ResidentPair {
         values: DeviceBuffer<AkitaField>,
         prefix: usize,
         tails: [AkitaField; 2],
+        heap: Option<Arc<BufferHeap>>,
     ) -> Self {
         Self {
             owner: "outer",
+            heap,
             gpu,
             values,
             prefix,
@@ -545,9 +556,10 @@ impl PrefixProductDevice<AkitaField> for ResidentPair {
         );
         let _span = span.enter();
         let next_prefix = self.prefix.div_ceil(2);
-        let output = DeviceBuffer::<MaybeUninit<AkitaField>>::uninit(
+        let output = DeviceBuffer::<MaybeUninit<AkitaField>>::uninit_in(
             &self.gpu.device,
             field_len(next_prefix).map_err(compute_error)?,
+            self.heap.as_ref(),
         )
         .map_err(compute_error)?;
         let prefix = word(self.prefix).map_err(compute_error)?;

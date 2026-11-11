@@ -63,6 +63,7 @@ objc2-metal = { workspace = true, features = [
   "MTLComputePipeline",
   "MTLCounters",
   "MTLDevice",
+  "MTLHeap",
   "MTLLibrary",
   "MTLResource",
   "MTLTypes",

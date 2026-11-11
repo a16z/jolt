@@ -3,6 +3,8 @@ use super::*;
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 pub(super) struct ResidentInput {
     #[cfg_attr(feature = "allocative", allocative(skip))]
+    pub(super) heap: Option<Arc<BufferHeap>>,
+    #[cfg_attr(feature = "allocative", allocative(skip))]
     pub(super) gpu: Arc<Gpu>,
     // Even unused typed bindings are mutable device storage. They belong to
     // this proof, not the shared Send+Sync device/pipeline factory.
@@ -60,7 +62,8 @@ impl InputDevice<F> for ResidentInput {
         let pairs = next_prefix.div_ceil(2);
         let groups = equality.groups(0, pairs).map_err(compute_error)?;
         let allocate = tracing::info_span!("metal_input_allocate", rows = next_prefix).entered();
-        let pending = Pending::new(&self.gpu, next_prefix, new_bits != 0).map_err(compute_error)?;
+        let pending = Pending::new(&self.gpu, next_prefix, new_bits != 0, self.heap.as_ref())
+            .map_err(compute_error)?;
         let partials = partials(groups, &self.gpu.device).map_err(compute_error)?;
         drop(allocate);
         let constants = Constants::new(self.tails, tail_word, challenge, self.gamma);

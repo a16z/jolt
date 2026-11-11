@@ -107,6 +107,7 @@ fn resident_operands_share_reference_claims_and_input_handoff() {
         let output = output.base;
         let bound_point: Vec<_> = challenges.iter().rev().copied().collect();
         let shared = ResidentProduct {
+            heap: None,
             gpu: Arc::clone(&slot.0),
             source: weak_stage2.upgrade().unwrap(),
         };

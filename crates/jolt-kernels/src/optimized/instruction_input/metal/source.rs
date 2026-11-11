@@ -95,7 +95,7 @@ pub(super) fn materialize(
     let tile_rows = (gpu.tile_rows / block_rows).max(1) * block_rows;
     let tile_outputs = (tile_rows / 2).min(output_len);
     let allocate = tracing::info_span!("metal_input_allocate", rows = output_len).entered();
-    let pending = Pending::new(&gpu, output_len, true).map_err(compute_error)?;
+    let pending = Pending::new(&gpu, output_len, true, None).map_err(compute_error)?;
     let unused_words = DeviceBuffer::zeroed(&gpu.device, 1).map_err(compute_error)?;
     let unused_lut = DeviceBuffer::zeroed(&gpu.device, 1).map_err(compute_error)?;
     let mut source =
@@ -169,6 +169,7 @@ pub(super) fn materialize(
     let columns = unsafe { pending.complete() }.map_err(compute_error)?;
     Ok(InputPrepared {
         device: Box::new(ResidentInput {
+            heap: columns.values.heap().cloned(),
             gpu,
             columns,
             unused_words,
