@@ -29,6 +29,12 @@ where
         pipelined: bool,
         mut consume: impl FnMut(T) -> Result<bool, AkitaError>,
     ) -> Result<bool, AkitaError> {
+        // A source producer may use Rayon. Do not block the only worker of
+        // the pool that its parallel source work would need to enter.
+        #[cfg(feature = "parallel")]
+        let pipelined = pipelined
+            && (rayon::current_thread_index().is_none() || rayon::current_num_threads() > 1);
+        let _pipeline = tracing::info_span!("metal_trace_commit_windows", pipelined).entered();
         if !pipelined {
             for window in self.windows {
                 if !consume(window?)? {
@@ -128,5 +134,32 @@ mod tests {
                 }
             }
         }
+    }
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn single_rayon_worker_can_prepare_parallel_windows() -> Result<(), AkitaError> {
+        use rayon::prelude::*;
+        use rayon::ThreadPoolBuilder;
+
+        let pool = ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .map_err(compute_error)?;
+        let mut seen = Vec::new();
+        let completed = pool.install(|| {
+            let windows = (0..4).map(|index| {
+                Ok((0..16)
+                    .into_par_iter()
+                    .map(|value| value + index)
+                    .sum::<usize>())
+            });
+            WindowStream::new(windows).visit(true, |value| {
+                seen.push(value);
+                Ok(true)
+            })
+        })?;
+        assert!(completed);
+        assert_eq!(seen, [120, 136, 152, 168]);
+        Ok(())
     }
 }

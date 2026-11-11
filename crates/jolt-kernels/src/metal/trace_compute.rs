@@ -585,9 +585,7 @@ impl TraceOneHotComputeKernel for MetalTraceCompute {
                 self.pack_rows(rows, first_row, window_rows)
                     .map(|sources| (first_block, blocks, sources))
             });
-        let pipelined = std::env::var("JOLT_METAL_COMMIT_PIPELINE").is_ok_and(|value| value == "1")
-            && active_blocks > blocks_per_window;
-        let _pipeline = tracing::info_span!("metal_trace_commit_windows", pipelined).entered();
+        let pipelined = active_blocks > blocks_per_window;
         let completed =
             WindowStream::new(windows).visit(pipelined, |(first_block, blocks, sources)| {
                 let dispatch = tracing::info_span!(
