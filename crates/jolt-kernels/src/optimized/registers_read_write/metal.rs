@@ -173,7 +173,7 @@ impl PrepareKernel<F, RegistersReadWriteChecking<F>> for MetalRegistersReadWrite
             witness,
             inputs,
             |_, _| match shared {
-                Some(rows) => rows.collect_shared(),
+                Some(rows) => rows.collect_shared(&self.gpu.device),
                 None => NativeRows::capture(&self.gpu, &access, prefix),
             },
         )?;

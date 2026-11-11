@@ -4,6 +4,7 @@ use bytemuck_derive::{Pod, Zeroable};
 use jolt_utils::FirstErrorLatch;
 use jolt_witness::RandomAccessRows;
 
+use super::super::sparse::{increment_prefix, SeedIncrements};
 use super::*;
 
 /// Four raw values and three optional register indices. Every reserved byte is
@@ -32,6 +33,87 @@ impl NativeRow {
                 row.rd.map_or(u8::MAX, |(index, ..)| index),
             ],
             reserved: [0; 5],
+        }
+    }
+}
+
+/// Host staging or the final GPU allocation; the seed owns exactly one.
+pub(super) enum NativeIncrements {
+    Staged(Vec<i128>),
+    Direct(DeviceBuffer<i128>),
+}
+
+impl SeedIncrements<F> for NativeIncrements {
+    fn trim(self) -> Result<Self, KernelError<F>> {
+        match self {
+            Self::Staged(values) => Ok(Self::Staged(SeedIncrements::<F>::trim(values)?)),
+            Self::Direct(mut values) => {
+                let prefix = increment_prefix(values.read().map_err(compute_error)?);
+                let values = values.recycle_uninit(prefix).map_err(compute_error)?;
+                // SAFETY: shortening preserves the previously initialized prefix;
+                // no GPU access or writer is outstanding.
+                Ok(Self::Direct(
+                    unsafe { values.assume_init() }.map_err(compute_error)?,
+                ))
+            }
+        }
+    }
+}
+
+impl NativeIncrements {
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Staged(values) => values.len(),
+            Self::Direct(values) => values.len(),
+        }
+    }
+
+    #[tracing::instrument(skip_all, name = "metal_registers_increment_handoff", fields(direct = matches!(&self, Self::Direct(_)), prefix = self.len()))]
+    pub(super) fn into_device(self, device: &Device) -> Result<DeviceBuffer<i128>, MetalError> {
+        match self {
+            Self::Staged(values) => DeviceBuffer::from_slice(device, &values),
+            Self::Direct(values) => Ok(values),
+        }
+    }
+}
+
+enum IncrementWriter {
+    Staged(Vec<i128>),
+    Direct(DeviceBuffer<MaybeUninit<i128>>),
+}
+
+impl IncrementWriter {
+    fn new(device: &Device, prefix: usize) -> Result<Self, KernelError<F>> {
+        if std::env::var("JOLT_METAL_REGISTERS_DIRECT_INCREMENT").as_deref() == Ok("1") {
+            Ok(Self::Direct(
+                DeviceBuffer::uninit(device, prefix).map_err(compute_error)?,
+            ))
+        } else {
+            Ok(Self::Staged(Vec::with_capacity(prefix)))
+        }
+    }
+
+    fn slots(&mut self, prefix: usize) -> Result<&mut [MaybeUninit<i128>], KernelError<F>> {
+        match self {
+            Self::Staged(values) => Ok(&mut values.spare_capacity_mut()[..prefix]),
+            Self::Direct(values) => Ok(values.write_uninit().map_err(compute_error)?),
+        }
+    }
+
+    /// Every slot in the prefix must have been initialized by the joined collector.
+    unsafe fn finish(self, prefix: usize) -> Result<NativeIncrements, KernelError<F>> {
+        match self {
+            Self::Staged(mut values) => {
+                // SAFETY: the caller initialized the complete prefix.
+                unsafe { values.set_len(prefix) };
+                Ok(NativeIncrements::Staged(values))
+            }
+            Self::Direct(values) => {
+                // SAFETY: the caller initialized the complete allocation.
+                Ok(NativeIncrements::Direct(
+                    unsafe { values.assume_init() }.map_err(compute_error)?,
+                ))
+            }
         }
     }
 }
@@ -185,7 +267,10 @@ impl NativeRows {
     }
 
     #[tracing::instrument(skip_all, name = "metal_registers_shared_claims")]
-    pub(super) fn collect_shared(mut self) -> Result<CollectRegisterEntries<Self>, KernelError<F>> {
+    pub(super) fn collect_shared(
+        mut self,
+        device: &Device,
+    ) -> Result<CollectRegisterEntries<Self, NativeIncrements>, KernelError<F>> {
         let Self::Shared { values, rows, .. } = &mut self else {
             return Err(KernelError::InvariantViolation {
                 reason: "shared claims require native core rows",
@@ -196,7 +281,8 @@ impl NativeRows {
         let mut rs1_indices = Vec::with_capacity(prefix);
         let mut rs2_indices = Vec::with_capacity(prefix);
         let mut rd_indices = Vec::with_capacity(prefix);
-        let mut rd_inc = Vec::with_capacity(prefix);
+        let mut increments = IncrementWriter::new(device, prefix)?;
+        let rd_inc = increments.slots(prefix)?;
         #[cfg(feature = "parallel")]
         {
             (
@@ -204,7 +290,7 @@ impl NativeRows {
                 rs1_indices.spare_capacity_mut()[..prefix].par_chunks_mut(1 << 14),
                 rs2_indices.spare_capacity_mut()[..prefix].par_chunks_mut(1 << 14),
                 rd_indices.spare_capacity_mut()[..prefix].par_chunks_mut(1 << 14),
-                rd_inc.spare_capacity_mut()[..prefix].par_chunks_mut(1 << 14),
+                rd_inc.par_chunks_mut(1 << 14),
             )
                 .into_par_iter()
                 .for_each(|(source, rs1, rs2, rd, inc)| {
@@ -222,23 +308,23 @@ impl NativeRows {
                 rs1_indices.set_len(prefix);
                 rs2_indices.set_len(prefix);
                 rd_indices.set_len(prefix);
-                rd_inc.set_len(prefix);
             }
         }
         #[cfg(not(feature = "parallel"))]
-        for core in source {
+        for (core, inc) in source.iter().zip(rd_inc) {
             let row = core.register_row();
             rs1_indices.push(row.rs1.map(|(index, _)| index));
             rs2_indices.push(row.rs2.map(|(index, _)| index));
             rd_indices.push(row.rd.map(|(index, ..)| index));
-            rd_inc.push(row.write_increment());
+            let _ = inc.write(row.write_increment());
         }
         Ok(CollectRegisterEntries {
             entries: self,
             rs1_indices,
             rs2_indices,
             rd_indices,
-            rd_inc,
+            // SAFETY: all source slots were initialized by the joined collector.
+            rd_inc: unsafe { increments.finish(prefix)? },
         })
     }
 
@@ -246,7 +332,7 @@ impl NativeRows {
         gpu: &RegisterGpu,
         access: &RandomAccessRows,
         prefix: usize,
-    ) -> Result<CollectRegisterEntries<Self>, KernelError<F>> {
+    ) -> Result<CollectRegisterEntries<Self, NativeIncrements>, KernelError<F>> {
         let span = tracing::info_span!(
             "metal_registers_native_capture",
             prefix,
@@ -259,7 +345,8 @@ impl NativeRows {
         let mut rs1 = Vec::with_capacity(prefix);
         let mut rs2 = Vec::with_capacity(prefix);
         let mut rd = Vec::with_capacity(prefix);
-        let mut inc = Vec::with_capacity(prefix);
+        let mut increments = IncrementWriter::new(&gpu.device, prefix)?;
+        let inc = increments.slots(prefix)?;
         #[cfg(feature = "parallel")]
         {
             let error = FirstErrorLatch::new();
@@ -268,7 +355,7 @@ impl NativeRows {
                 rs1.spare_capacity_mut()[..prefix].par_chunks_mut(1 << 14),
                 rs2.spare_capacity_mut()[..prefix].par_chunks_mut(1 << 14),
                 rd.spare_capacity_mut()[..prefix].par_chunks_mut(1 << 14),
-                inc.spare_capacity_mut()[..prefix].par_chunks_mut(1 << 14),
+                inc.par_chunks_mut(1 << 14),
             )
                 .into_par_iter()
                 .enumerate()
@@ -294,12 +381,11 @@ impl NativeRows {
                 return Err(failure.into());
             }
             // SAFETY: the joined disjoint writers initialized every slot of all
-            // four CPU columns; an extraction failure returned before this point.
+            // three CPU index columns; extraction failure returned before this point.
             unsafe {
                 rs1.set_len(prefix);
                 rs2.set_len(prefix);
                 rd.set_len(prefix);
-                inc.set_len(prefix);
             }
         }
         #[cfg(not(feature = "parallel"))]
@@ -309,7 +395,7 @@ impl NativeRows {
             rs1.push(row.rs1.map(|(index, _)| index));
             rs2.push(row.rs2.map(|(index, _)| index));
             rd.push(row.rd.map(|(index, ..)| index));
-            inc.push(row.write_increment());
+            let _ = inc[index].write(row.write_increment());
         }
         // SAFETY: every complete 40B row, including reserved bytes, was written
         // through the exclusive host slice before publication or any GPU access.
@@ -323,7 +409,9 @@ impl NativeRows {
             rs1_indices: rs1,
             rs2_indices: rs2,
             rd_indices: rd,
-            rd_inc: inc,
+            // SAFETY: extraction failures return before publication; all joined
+            // writers otherwise initialized the entire increment prefix.
+            rd_inc: unsafe { increments.finish(prefix)? },
         })
     }
 }

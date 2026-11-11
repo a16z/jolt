@@ -5,6 +5,7 @@ use rayon::prelude::*;
 use super::rows::CollectRegisterEntries;
 use crate::optimized::prefix_product::PrefixColumn;
 use crate::optimized::support::{bound_pair, map_indices, mul_0_optimized, pool_workers};
+use crate::KernelError;
 
 /// Values a coefficient LUT may hold: it squares only while the square fits.
 const MAX_LUT_VALUES: usize = 1 << 16;
@@ -214,30 +215,43 @@ pub(super) struct CycleState<F: JoltField>(CyclePhase<F>);
 
 /// The canonical initial coefficient tables and increment prefix, independent
 /// of the consumer's entry storage.
-pub(super) struct SeedTransfer<F, E = Vec<SeedEntry>> {
+pub(super) struct SeedTransfer<F, E = Vec<SeedEntry>, I = Vec<i128>> {
     pub(super) entries: E,
     pub(super) ra_lut: CoeffLut<F>,
     pub(super) wa_lut: CoeffLut<F>,
-    pub(super) rd_inc: Vec<i128>,
+    pub(super) rd_inc: I,
 }
 
-impl<F: JoltField, E> SeedTransfer<F, E> {
-    pub(super) fn new(entries: E, gamma: F, mut rd_inc: Vec<i128>) -> Self {
+pub(super) fn increment_prefix(increments: &[i128]) -> usize {
+    increments
+        .iter()
+        .rposition(|&inc| inc != 0)
+        .map_or(0, |i| i + 1)
+}
+
+pub(super) trait SeedIncrements<F: JoltField>: Sized {
+    fn trim(self) -> Result<Self, KernelError<F>>;
+}
+
+impl<F: JoltField> SeedIncrements<F> for Vec<i128> {
+    fn trim(mut self) -> Result<Self, KernelError<F>> {
+        self.truncate(increment_prefix(&self));
+        self.shrink_to_fit();
+        Ok(self)
+    }
+}
+
+impl<F: JoltField, E, I: SeedIncrements<F>> SeedTransfer<F, E, I> {
+    pub(super) fn new(entries: E, gamma: F, rd_inc: I) -> Result<Self, KernelError<F>> {
         let gamma_sq = gamma * gamma;
         let read: [F; READ_SEED_VALUES] = [F::zero(), gamma, gamma_sq, gamma + gamma_sq];
         let write: [F; WRITE_SEED_VALUES] = [F::zero(), F::one()];
-        let prefix = rd_inc
-            .iter()
-            .rposition(|&inc| inc != 0)
-            .map_or(0, |i| i + 1);
-        rd_inc.truncate(prefix);
-        rd_inc.shrink_to_fit();
-        Self {
+        Ok(Self {
             entries,
             ra_lut: CoeffLut::new(read.to_vec()),
             wa_lut: CoeffLut::new(write.to_vec()),
-            rd_inc,
-        }
+            rd_inc: rd_inc.trim()?,
+        })
     }
 }
 

@@ -49,7 +49,7 @@ pub(crate) use rows::{RegisterCycleRow, SharedRdIndices};
 
 use address_first::AddressFirstKernel;
 use rows::{CollectRegisterEntries, SeedEntryProducer};
-use sparse::{CycleState, SeedTransfer};
+use sparse::{CycleState, SeedIncrements, SeedTransfer};
 
 pub struct OptimizedRegistersReadWrite;
 
@@ -84,10 +84,10 @@ impl OptimizedRegistersReadWrite {
     }
 }
 
-enum PreparedReadWrite<F: JoltField, E> {
+enum PreparedReadWrite<F: JoltField, E, I = Vec<i128>> {
     Cycle {
         kernel: Box<ReadWriteKernel<F>>,
-        seed: SeedTransfer<F, E>,
+        seed: SeedTransfer<F, E, I>,
     },
     Address(AddressFirstKernel<F>),
 }
@@ -104,15 +104,15 @@ impl OptimizedRegistersReadWrite {
         })
     }
 
-    fn prepare_with_collector<F: JoltField, E>(
+    fn prepare_with_collector<F: JoltField, E, I: SeedIncrements<F>>(
         session: &mut ProofSession,
         witness: &dyn JoltWitnessPlane<F>,
         inputs: ProverInputs<'_, F, RegistersReadWriteChecking<F>>,
         collect: impl FnOnce(
             &dyn JoltWitnessPlane<F>,
             usize,
-        ) -> Result<CollectRegisterEntries<E>, KernelError<F>>,
-    ) -> Result<PreparedReadWrite<F, E>, KernelError<F>> {
+        ) -> Result<CollectRegisterEntries<E, I>, KernelError<F>>,
+    ) -> Result<PreparedReadWrite<F, E, I>, KernelError<F>> {
         let dimensions = inputs.relation.register_dimensions();
         let order = ReadWriteOrder::new::<F>(dimensions)?;
         let log_t = dimensions.log_t();
@@ -149,7 +149,7 @@ impl OptimizedRegistersReadWrite {
             rd_indices,
             rd_inc,
         } = collect(witness, cycles)?;
-        let seed = SeedTransfer::new(entries, inputs.challenges.gamma, rd_inc);
+        let seed = SeedTransfer::new(entries, inputs.challenges.gamma, rd_inc)?;
 
         // Park the rd hot indices for the stage-5 val-evaluation kernel.
         session.park(SharedRdIndices::new(rd_indices, cycles));

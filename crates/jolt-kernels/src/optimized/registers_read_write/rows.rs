@@ -108,12 +108,12 @@ impl RegisterCycleRow {
     }
 }
 
-pub(super) struct CollectRegisterEntries<E = Vec<SeedEntry>> {
+pub(super) struct CollectRegisterEntries<E = Vec<SeedEntry>, I = Vec<i128>> {
     pub(super) entries: E,
     pub(super) rs1_indices: Vec<Option<u8>>,
     pub(super) rs2_indices: Vec<Option<u8>>,
     pub(super) rd_indices: Vec<Option<u8>>,
-    pub(super) rd_inc: Vec<i128>,
+    pub(super) rd_inc: I,
 }
 
 /// The canonical collector's entry writer. Allocation belongs to the consumer;

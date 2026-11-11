@@ -3,7 +3,7 @@ use bytemuck::NoUninit;
 use super::message::MessageBuffers;
 use super::*;
 
-use super::native::{MemoryPlan, NativeRows};
+use super::native::{MemoryPlan, NativeIncrements, NativeRows};
 use super::topology::{Topology, TopologyQueue};
 
 struct Native {
@@ -315,7 +315,7 @@ pub(super) struct BoundCycle {
 impl DeviceCycle {
     pub(super) fn prepare(
         gpu: &RegisterGpu,
-        seed: SeedTransfer<F, NativeRows>,
+        seed: SeedTransfer<F, NativeRows, NativeIncrements>,
         log_t: usize,
         memory: MemoryPlan,
         heap: Option<Arc<BufferHeap>>,
@@ -333,7 +333,7 @@ impl DeviceCycle {
             return Err(invalid("increment prefix exceeds native rows"));
         }
         let topology = TopologyQueue::new(gpu, rows, log_t, entries.shared())?;
-        let raw_inc = Arc::new(Mutex::new(DeviceBuffer::from_slice(&gpu.device, &rd_inc)?));
+        let raw_inc = Arc::new(Mutex::new(rd_inc.into_device(&gpu.device)?));
         Ok(PreparedDeviceCycle {
             cycle: Self {
                 allocation: SparseAllocation { memory, heap },
