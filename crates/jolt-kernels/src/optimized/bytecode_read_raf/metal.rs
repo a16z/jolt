@@ -44,7 +44,8 @@ impl MetalBytecodeReadRafAddress {
             .instantiate::<AkitaField>("bytecode_pushforward")
             .instantiate::<AkitaField>("bytecode_pushforward_finish")
             .source("bytecode_cycle.metal", include_str!("cycle.metal"))
-            .instantiate::<AkitaField>("bytecode_cycle_round");
+            .instantiate::<AkitaField>("bytecode_cycle_round")
+            .instantiate::<AkitaField>("bytecode_cycle_first_grouped");
         let library = ShaderLibrary::compile(&device, &spec)?;
         let fits = |name, threads| -> Result<bool, MetalError> {
             let pipeline = library.pipeline(&host_name::<AkitaField>(name))?;

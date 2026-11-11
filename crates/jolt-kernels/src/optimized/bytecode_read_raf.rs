@@ -2271,7 +2271,10 @@ mod akita_tests {
     fn metal_bytecode_cycle_matches_reference_through_resident_handoff() {
         let gpu = metal::MetalBytecodeReadRafAddress::new().unwrap();
         for chunk in [4, 8] {
-            cycle_parity_with::<jolt_akita::AkitaField>(6, chunk, &gpu.cycle_for_oracle());
+            // Cross the grouped first-message boundary as well as partial groups.
+            for log_t in [6, 12] {
+                cycle_parity_with::<jolt_akita::AkitaField>(log_t, chunk, &gpu.cycle_for_oracle());
+            }
         }
     }
 

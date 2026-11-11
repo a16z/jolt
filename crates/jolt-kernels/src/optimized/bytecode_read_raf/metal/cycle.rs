@@ -303,7 +303,22 @@ impl CycleState {
         )
         .map_err(compute_error)?;
         let pairs = self.prefix.div_ceil(2);
-        let groups = pairs.div_ceil(GROUP_ROWS);
+        let grouped_first = bind.is_none()
+            && self.progress.bound() == 0
+            && ra_mode == 0
+            && inc_mode == 0
+            && coefficient_mode == 0
+            && ra_width == 1
+            && inc_width == 1
+            && std::env::var("JOLT_METAL_BYTECODE_FIRST_GROUPED").as_deref() == Ok("1");
+        let group_pairs = if grouped_first { 1024 } else { GROUP_ROWS };
+        let threads = if grouped_first { 128 } else { 64 };
+        let kernel = if grouped_first {
+            "bytecode_cycle_first_grouped"
+        } else {
+            "bytecode_cycle_round"
+        };
+        let groups = pairs.div_ceil(group_pairs);
         let partials =
             DeviceBuffer::<MaybeUninit<AkitaField>>::uninit(device, groups * self.degree)
                 .map_err(compute_error)?;
@@ -355,11 +370,13 @@ impl CycleState {
         let challenge = bind.unwrap_or_else(AkitaField::zero);
         let pipeline = gpu
             .library
-            .pipeline(&host_name::<AkitaField>("bytecode_cycle_round"))
+            .pipeline(&host_name::<AkitaField>(kernel))
             .map_err(compute_error)?;
         if !gpu.cycle_supported
             || pipeline.thread_execution_width() != 32
-            || pipeline.max_total_threads_per_threadgroup() < 64
+            || pipeline.max_total_threads_per_threadgroup() < threads
+            || pipeline.static_threadgroup_memory_length()
+                > device.limits().max_threadgroup_memory_length
         {
             return Err(compute_error(invalid(
                 "unsupported bytecode reduction geometry",
@@ -372,6 +389,9 @@ impl CycleState {
             ra_mode,
             inc_mode,
             coefficient_mode,
+            kernel,
+            group_pairs,
+            groups,
             gpu_s = tracing::field::Empty
         );
         let _entered = span.enter();
@@ -404,13 +424,13 @@ impl CycleState {
                         Binding::value(&source_tail),
                         Binding::value(&challenge),
                     ],
-                    Grid::linear(groups * 64, 64),
+                    Grid::linear(groups * threads, threads),
                 )
                 .map_err(compute_error)?;
         }
         let elapsed = batch.commit_and_wait().map_err(compute_error)?;
         let _ = span.record("gpu_s", elapsed.as_secs_f64());
-        // SAFETY: every full 64-thread group writes all degree partials after
+        // SAFETY: every full threadgroup writes all degree partials after
         // its reduction. Successful completion precedes publication; a zero
         // group count exposes zero logical elements.
         let mut partials = unsafe { partials.assume_init() }.map_err(compute_error)?;

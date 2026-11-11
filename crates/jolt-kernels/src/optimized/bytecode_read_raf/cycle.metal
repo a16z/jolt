@@ -212,3 +212,59 @@ template <typename F> kernel void bytecode_cycle_round(
         if (local == 0) partials[ulong(group) * p.degree + i] = sum.reduce();
     }
 }
+
+// Donor bytecode_row_first_message traversal, adapted to the current relation.
+// Each group owns 1024 pairs, with 128 lanes and no per-pair dictionary.
+// Gather helpers preserve physical-prefix and constant-suffix semantics.
+template <typename F> kernel void bytecode_cycle_first_grouped(
+    device const ulong4* rows [[buffer(0)]], device const ulong* magnitude [[buffer(1)]],
+    device const ulong* signs [[buffer(2)]], device const F* ra_tables [[buffer(3)]],
+    device const uint* shifts [[buffer(4)]], device const F* weights [[buffer(5)]],
+    device const F* previous_ra [[buffer(6)]], device const F* previous_inc [[buffer(7)]],
+    device const F* previous_coefficients [[buffer(8)]], device F* next_ra [[buffer(9)]],
+    device F* next_inc [[buffer(10)]], device F* next_coefficients [[buffer(11)]],
+    device const F* e_lo [[buffer(12)]], device const F* e_hi [[buffer(13)]],
+    device const F* tails [[buffer(14)]], device F* partials [[buffer(15)]],
+    constant BytecodeCycleParams& p [[buffer(16)]], constant ulong4& source_tail [[buffer(17)]],
+    constant F& challenge [[buffer(18)]], uint group [[threadgroup_position_in_grid]],
+    uint local [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]],
+    ushort simdgroup [[simdgroup_index_in_threadgroup]]) {
+    using Acc = jolt::Accumulator<F>;
+    static_assert(Acc::CAPACITY >= 1024ul, "group sums fit the accumulator");
+    threadgroup Acc scratch[10][4];
+    Acc sums[10];
+    for (uint i = 0; i < p.degree; i++) sums[i] = Acc::zero();
+    for (uint offset = local; offset < 1024; offset += 128) {
+        ulong pair = ulong(group) * 1024 + offset;
+        if (pair >= (ulong(p.prefix) + 1) / 2) break;
+        F ra_lo[8], ra_hi[8], coeff_lo[2], coeff_hi[2], inc[2];
+        for (uint side = 0; side < 2; side++) {
+            ulong row = 2 * pair + side;
+            for (uint column = 0; column < p.columns; column++) {
+                F value = row < p.prefix
+                    ? bytecode_ra_gather(rows, ra_tables, shifts, source_tail, p, row, column)
+                    : tails[column];
+                if (side == 0) ra_lo[column] = value; else ra_hi[column] = value;
+            }
+            inc[side] = row < p.prefix
+                ? bytecode_inc_gather(magnitude, signs, weights, source_tail, p, row)
+                : tails[p.columns];
+            for (uint column = 0; column < 2; column++) {
+                F value = bytecode_coefficient(e_lo, e_hi, p, row, column);
+                if (column == 0 && row == 0) value = value + tails[p.columns + 5];
+                if (side == 0) coeff_lo[column] = value; else coeff_hi[column] = value;
+            }
+        }
+        F df = coeff_hi[1] - coeff_lo[1], di = inc[1] - inc[0];
+        F c0 = coeff_lo[0] + inc[0] * coeff_lo[1];
+        F c1 = coeff_hi[0] - coeff_lo[0] + inc[0] * df + di * coeff_lo[1];
+        F c2 = di * df;
+        F output[10];
+        bytecode_product(ra_lo, ra_hi, c0, c1, c2, p, output);
+        for (uint i = 0; i < p.degree; i++) sums[i].add(output[i]);
+    }
+    for (uint i = 0; i < p.degree; i++) {
+        Acc sum = jolt::threadgroup_merge(sums[i], scratch[i], lane, simdgroup, 4, 32);
+        if (local == 0) partials[ulong(group) * p.degree + i] = sum.reduce();
+    }
+}
