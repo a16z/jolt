@@ -15,4 +15,6 @@ pub(crate) fn finish_stage(
     });
     let _span = tracing::info_span!("release_retained_memory", stage).entered();
     jolt_kernels::mem::purge_retained_memory(log_t);
+    #[cfg(feature = "metal")]
+    jolt_kernels::metal_batch_audit_marker(stage);
 }

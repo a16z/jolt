@@ -1281,6 +1281,8 @@ fn prove_workload(
     // and native commit, all sumcheck stages, and the native grouped opening).
     // The `jolt_prover::prove` root span covers exactly
     // this interval; the Instant is the `--format none` baseline.
+    #[cfg(feature = "metal")]
+    jolt_kernels::metal_batch_audit_marker("proof_begin");
     let now = Instant::now();
     let proof = crate::akita::prove::<AkitaField, AkitaScheme, AkitaVc, ProverState<Keccak>>(
         backend.with_witness(&witness),
@@ -1291,6 +1293,8 @@ fn prove_workload(
     )
     .expect("modular Akita prove");
     let duration = now.elapsed();
+    #[cfg(feature = "metal")]
+    jolt_kernels::metal_batch_audit_marker("proof_end");
 
     // Akita's opening is the argument string's suffix, after the stage 1-7
     // prover messages.

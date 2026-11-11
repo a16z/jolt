@@ -79,3 +79,6 @@ pub use kernel::{ProverInputs, SumcheckKernel, SumcheckKernelError};
 pub use optimized::OptimizedBackend;
 pub use reference::naive::NaiveSumcheckProver;
 pub use reference::ReferenceBackend;
+
+#[cfg(feature = "metal")]
+pub use jolt_metal::runtime::batch_audit_marker as metal_batch_audit_marker;

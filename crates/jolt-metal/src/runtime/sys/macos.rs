@@ -27,6 +27,7 @@ use objc2_metal::{
 };
 
 use crate::error::{CommandBufferError, MetalError};
+use crate::runtime::audit::{ticks, HostTimes};
 use crate::runtime::batch::{Binding, BindingKind, TimestampSampling};
 use crate::runtime::device::{DeviceInfo, DeviceLimits};
 use crate::runtime::library::{ArgumentSlot, PipelineInfo};
@@ -218,6 +219,7 @@ impl RawDevice {
         &self,
         timestamps: Option<TimestampSamples>,
     ) -> Result<RawCommandBatch, MetalError> {
+        let audit = HostTimes::begin();
         objc("command batch creation", || {
             let buffer = self.queue.commandBuffer().ok_or(MetalError::NilObject {
                 object: "command buffer",
@@ -240,6 +242,7 @@ impl RawDevice {
                 )
             };
             Ok(RawCommandBatch {
+                audit,
                 buffer,
                 encoder,
                 timestamps,
@@ -415,6 +418,7 @@ impl RawBuffer {
 }
 
 pub(crate) struct RawCommandBatch {
+    audit: Option<HostTimes>,
     buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
     /// An active encoder, if any. Stage diagnostics close it after every
     /// dispatch; ordinary batches keep it through submission. Drop ends an
@@ -603,11 +607,28 @@ impl RawCommandBatch {
             return RawBatchOutcome::CompletionUncertain(error);
         }
         match objc("command buffer submission", || {
+            if let Some(t) = &mut self.audit {
+                t.commit_start = ticks();
+            }
             self.buffer.commit();
+            if let Some(t) = &mut self.audit {
+                t.commit_end = ticks();
+                t.wait_start = ticks();
+            }
             self.buffer.waitUntilCompleted();
+            if let Some(t) = &mut self.audit {
+                t.wait_end = ticks();
+            }
             let status = self.buffer.status();
             if status == MTLCommandBufferStatus::Completed {
+                if let Some(t) = &mut self.audit {
+                    t.kernel_start_s = self.buffer.kernelStartTime();
+                    t.kernel_end_s = self.buffer.kernelEndTime();
+                    t.gpu_start_s = self.buffer.GPUStartTime();
+                    t.gpu_end_s = self.buffer.GPUEndTime();
+                }
                 return RawBatchOutcome::CompletionConfirmed(Ok(RawBatchTimings {
+                    audit: self.audit.take(),
                     gpu_time: gpu_time(self.buffer.GPUStartTime(), self.buffer.GPUEndTime()),
                     dispatch_timestamps: None,
                 }));

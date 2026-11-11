@@ -371,6 +371,12 @@ impl<'a> Batch<'a> {
             }
             RawBatchOutcome::CompletionUncertain(error) => Err(error),
         };
+        #[cfg(target_os = "macos")]
+        if let Ok(timings) = &result {
+            if let Some(audit) = &timings.audit {
+                super::audit::emit(audit, &dispatched);
+            }
+        }
         result
             .map(|timings| BatchTimings {
                 gpu_time: timings.gpu_time,

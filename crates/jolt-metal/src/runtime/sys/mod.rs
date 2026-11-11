@@ -7,6 +7,8 @@ use std::time::Duration;
 use crate::error::MetalError;
 
 pub(crate) struct RawBatchTimings {
+    #[cfg(target_os = "macos")]
+    pub audit: Option<super::audit::HostTimes>,
     pub gpu_time: Duration,
     pub dispatch_timestamps: Option<Vec<[u64; 2]>>,
 }
