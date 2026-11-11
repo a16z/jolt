@@ -5,19 +5,19 @@ struct CachedBooleanityParams {
     uint mode, states, square_stride;
 };
 
-template <typename F, bool Weighted>
+template <typename F, bool Weighted, bool Categorical, typename TermAcc>
 inline void cached_booleanity_pair(
     device const ulong4* rows, device const F* rho, device const uint2* selectors,
     constant CachedBooleanityParams& params, constant ulong4& tail,
     device const F* values, device const F* squares, device const F* weighted,
     ulong pair, uint phase, ushort lane, ushort simdwidth,
-    thread jolt::Accumulator<F>* terms) {
+    thread TermAcc* terms) {
     constant BooleanityParams& p = params.base;
     uint radix = p.radix + 1;
     uint values_len = p.columns * params.states;
     uint weighted_base = phase * (values_len + p.columns * params.square_stride);
     for (uint column = lane; column < p.columns; column += simdwidth) {
-        if (params.mode <= 2) {
+        if constexpr (Categorical) {
             uint lo = 0, hi = 0, power = 1;
             for (uint branch = 0; branch < p.width; branch++) {
                 ulong lrow = 2 * pair * p.width + branch, hrow = lrow + p.width;
@@ -60,7 +60,7 @@ inline void cached_booleanity_pair(
     }
 }
 
-template <typename F, uint BlockPairs>
+template <typename F, uint BlockPairs, bool Categorical, typename TermAcc>
 inline void cached_booleanity_reduce(
     device const ulong4* rows, device const F* rho, device const uint2* selectors,
     device const F* e_in, device const F* e_out, device F* partials,
@@ -70,20 +70,23 @@ inline void cached_booleanity_reduce(
     threadgroup jolt::Accumulator<F> (*scratch)[32]) {
     using Acc = jolt::Accumulator<F>;
     static_assert(Acc::CAPACITY >= 0xFFFFFFFFul, "group sums fit the accumulator");
+    // Categorical tables contain canonical values, so their per-block sums
+    // need no product limbs. Equality-weight products retain the full accumulator.
+    static_assert(TermAcc::CAPACITY >= 0xFFFFFFFFul, "block terms fit the accumulator");
     constant BooleanityParams& p = params.base;
     Acc sums[3] = {Acc::zero(), Acc::zero(), Acc::zero()};
     for (uint block = simdgroup * BlockPairs; block < p.in_len; block += simdgroups * BlockPairs) {
         ulong first_pair = ulong(group) * p.in_len + block;
         if (first_pair >= p.pairs) break;
-        Acc terms[3] = {Acc::zero(), Acc::zero(), Acc::zero()};
+        TermAcc terms[3] = {TermAcc::zero(), TermAcc::zero(), TermAcc::zero()};
         for (uint phase = 0; phase < BlockPairs; phase++) {
             ulong pair = first_pair + phase;
             if (pair >= p.pairs) break;
-            cached_booleanity_pair<F, (BlockPairs != 1)>(rows, rho, selectors, params,
+            cached_booleanity_pair<F, (BlockPairs != 1), Categorical>(rows, rho, selectors, params,
                 tail, values, squares, weighted, pair, phase, lane, simdwidth, terms);
         }
         for (uint k = 0; k < 3; k++) {
-            Acc value = jolt::simd_merge(terms[k], simdwidth);
+            TermAcc value = jolt::simd_merge(terms[k], simdwidth);
             if (lane == 0) sums[k].fmadd(e_in[block / BlockPairs], value.reduce());
         }
     }
@@ -110,9 +113,14 @@ kernel void lazy_booleanity_cached(
     ushort simdgroups [[simdgroups_per_threadgroup]],
     ushort simdwidth [[threads_per_simdgroup]]) {
     threadgroup jolt::Accumulator<F> scratch[3][32];
-    cached_booleanity_reduce<F, 1>(rows, rho, selectors, e_in, e_out, partials,
-        params, tail, values, squares, values,
-        group, lane, simdgroup, simdgroups, simdwidth, scratch);
+    if (params.mode <= 2)
+        cached_booleanity_reduce<F, 1, true, jolt::SumAccumulator<F>>(
+            rows, rho, selectors, e_in, e_out, partials, params, tail, values, squares, values,
+            group, lane, simdgroup, simdgroups, simdwidth, scratch);
+    else
+        cached_booleanity_reduce<F, 1, false, jolt::Accumulator<F>>(
+            rows, rho, selectors, e_in, e_out, partials, params, tail, values, squares, values,
+            group, lane, simdgroup, simdgroups, simdwidth, scratch);
 }
 
 template <typename F>
@@ -134,9 +142,14 @@ kernel void lazy_booleanity_factored(
     ushort simdgroups [[simdgroups_per_threadgroup]],
     ushort simdwidth [[threads_per_simdgroup]]) {
     threadgroup jolt::Accumulator<F> scratch[3][32];
-    cached_booleanity_reduce<F, 16>(rows, rho, selectors, e_in, e_out, partials,
-        params, tail, values, squares, weighted,
-        group, lane, simdgroup, simdgroups, simdwidth, scratch);
+    if (params.mode <= 2)
+        cached_booleanity_reduce<F, 16, true, jolt::SumAccumulator<F>>(
+            rows, rho, selectors, e_in, e_out, partials, params, tail, values, squares, weighted,
+            group, lane, simdgroup, simdgroups, simdwidth, scratch);
+    else
+        cached_booleanity_reduce<F, 16, false, jolt::Accumulator<F>>(
+            rows, rho, selectors, e_in, e_out, partials, params, tail, values, squares, weighted,
+            group, lane, simdgroup, simdgroups, simdwidth, scratch);
 }
 
 struct BooleanityWeightParams { uint values, squares, phases; };
