@@ -20,7 +20,9 @@ use jolt_field::Zero;
 use jolt_metal::runtime::DeviceBuffer;
 
 mod timestamps;
+mod windows;
 use timestamps::CommitSampling;
+use windows::WindowStream;
 
 // Target logical window size. Source initialization uses bounded worker scratch.
 const STAGING_BYTES: usize = 1 << 28;
@@ -573,81 +575,95 @@ impl TraceOneHotComputeKernel for MetalTraceCompute {
         let mut workspace = OneHotNttWorkspace::new(&self.shared.metal);
         let mut shared_workspace = SharedKeyNttWorkspace::new(&self.shared.metal);
         let mut panel_workspace = OneHotPanelWorkspace::new(&self.shared.metal);
-        for first_block in (0..active_blocks).step_by(blocks_per_window) {
-            let blocks = blocks_per_window.min(active_blocks - first_block);
-            let first_row = first_block * rows_per_block;
-            let window_rows = (blocks * rows_per_block).min(logical_rows - first_row);
-            let pack_span = tracing::info_span!("metal_trace_commit_pack").entered();
-            let sources = self.pack_rows(rows, first_row, window_rows)?;
-            drop(pack_span);
-            let dispatch = tracing::info_span!(
-                "metal_trace_commit_dispatch",
-                first_block,
-                one_hot_k,
-                ring_dimension = plan.ring_dimension,
-                positions = plan.num_positions_per_block,
-                columns,
-                window_blocks = blocks,
-                algorithm = tracing::field::Empty,
-                panel_tasks_per_group = tracing::field::Empty,
-                gpu_s = tracing::field::Empty
-            );
-            let _dispatch = dispatch.enter();
-            let (result, gpu_time, algorithm) = match (key, &sources) {
-                (PreparedKey::Ntt(key), TraceSources::K16(sources)) => {
-                    if let Some((result, timings)) = shared_workspace
-                        .try_commit(key, sources, shape, sampling.mode())
-                        .map_err(compute_error)?
-                    {
-                        sampling.report(first_block, blocks, &timings)?;
-                        (result, timings.gpu_time, "shared_key")
-                    } else {
-                        if sampling.mode().is_some() {
-                            return Err(compute_error(
-                                "requested K16 sampling requires shared-key admission",
-                            ));
+        let windows = (0..active_blocks)
+            .step_by(blocks_per_window)
+            .map(|first_block| {
+                let blocks = blocks_per_window.min(active_blocks - first_block);
+                let first_row = first_block * rows_per_block;
+                let window_rows = (blocks * rows_per_block).min(logical_rows - first_row);
+                let _pack = tracing::info_span!("metal_trace_commit_pack").entered();
+                self.pack_rows(rows, first_row, window_rows)
+                    .map(|sources| (first_block, blocks, sources))
+            });
+        let pipelined = std::env::var("JOLT_METAL_COMMIT_PIPELINE").is_ok_and(|value| value == "1")
+            && active_blocks > blocks_per_window;
+        let _pipeline = tracing::info_span!("metal_trace_commit_windows", pipelined).entered();
+        let completed =
+            WindowStream::new(windows).visit(pipelined, |(first_block, blocks, sources)| {
+                let dispatch = tracing::info_span!(
+                    "metal_trace_commit_dispatch",
+                    first_block,
+                    one_hot_k,
+                    ring_dimension = plan.ring_dimension,
+                    positions = plan.num_positions_per_block,
+                    columns,
+                    window_blocks = blocks,
+                    algorithm = tracing::field::Empty,
+                    panel_tasks_per_group = tracing::field::Empty,
+                    gpu_s = tracing::field::Empty
+                );
+                let _dispatch = dispatch.enter();
+                let (result, gpu_time, algorithm) = match (key, &sources) {
+                    (PreparedKey::Ntt(key), TraceSources::K16(sources)) => {
+                        if let Some((result, timings)) = shared_workspace
+                            .try_commit(key, sources, shape, sampling.mode())
+                            .map_err(compute_error)?
+                        {
+                            sampling.report(first_block, blocks, &timings)?;
+                            (result, timings.gpu_time, "shared_key")
+                        } else {
+                            if sampling.mode().is_some() {
+                                return Err(compute_error(
+                                    "requested K16 sampling requires shared-key admission",
+                                ));
+                            }
+                            let (result, gpu_time) = workspace
+                                .commit(key, sources, shape)
+                                .map_err(compute_error)?;
+                            (result, gpu_time, "fused_ntt")
                         }
-                        let (result, gpu_time) = workspace
-                            .commit(key, sources, shape)
-                            .map_err(compute_error)?;
-                        (result, gpu_time, "fused_ntt")
                     }
+                    (PreparedKey::Raw(key), TraceSources::K256(sources)) => {
+                        let key = RawDeviceOneHotPanelKey::new(key, plan.ring_dimension)
+                            .map_err(compute_error)?;
+                        let Some((result, gpu_time)) = panel_workspace
+                            .try_commit(&key, sources, shape)
+                            .map_err(compute_error)?
+                        else {
+                            return Ok(false);
+                        };
+                        (result, gpu_time, "k256_radix26_panel")
+                    }
+                    _ => return Err(compute_error("prepared key and source family disagree")),
+                };
+                let _ = dispatch.record("algorithm", algorithm);
+                let _ = dispatch.record("gpu_s", gpu_time.as_secs_f64());
+                let result = result.read().map_err(compute_error)?;
+                let per_column = blocks * block_coefficients;
+                if result.len() != per_column * columns {
+                    return Err(compute_error(
+                        "commitment output length disagrees with plan",
+                    ));
                 }
-                (PreparedKey::Raw(key), TraceSources::K256(sources)) => {
-                    let key = RawDeviceOneHotPanelKey::new(key, plan.ring_dimension)
-                        .map_err(compute_error)?;
-                    let Some((result, gpu_time)) = panel_workspace
-                        .try_commit(&key, sources, shape)
-                        .map_err(compute_error)?
-                    else {
-                        return Ok(None);
-                    };
-                    (result, gpu_time, "k256_radix26_panel")
+                let offset = first_block * block_coefficients;
+                for (column, coefficients) in output.iter_mut().zip(result.chunks_exact(per_column))
+                {
+                    let destination = column
+                        .get_mut(offset..offset + per_column)
+                        .ok_or_else(|| compute_error("commitment output window exceeds plan"))?;
+                    destination.copy_from_slice(coefficients);
                 }
-                _ => return Err(compute_error("prepared key and source family disagree")),
-            };
-            let _ = dispatch.record("algorithm", algorithm);
-            let _ = dispatch.record("gpu_s", gpu_time.as_secs_f64());
-            let result = result.read().map_err(compute_error)?;
-            let per_column = blocks * block_coefficients;
-            if result.len() != per_column * columns {
-                return Err(compute_error(
-                    "commitment output length disagrees with plan",
-                ));
-            }
-            let offset = first_block * block_coefficients;
-            for (column, coefficients) in output.iter_mut().zip(result.chunks_exact(per_column)) {
-                let destination = column
-                    .get_mut(offset..offset + per_column)
-                    .ok_or_else(|| compute_error("commitment output window exceeds plan"))?;
-                destination.copy_from_slice(coefficients);
-            }
-            if one_hot_k == 256 {
-                let _ = dispatch.record("panel_tasks_per_group", panel_workspace.tasks_per_group());
-            }
-            if let Some(retained) = &mut retained {
-                retained.windows.push((first_block, sources));
-            }
+                if one_hot_k == 256 {
+                    let _ =
+                        dispatch.record("panel_tasks_per_group", panel_workspace.tasks_per_group());
+                }
+                if let Some(retained) = &mut retained {
+                    retained.windows.push((first_block, sources));
+                }
+                Ok(true)
+            })?;
+        if !completed {
+            return Ok(None);
         }
         let output = output
             .into_iter()
