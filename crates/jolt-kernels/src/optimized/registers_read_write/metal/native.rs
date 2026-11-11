@@ -49,12 +49,8 @@ impl SeedIncrements<F> for NativeIncrements {
             Self::Staged(values) => Ok(Self::Staged(SeedIncrements::<F>::trim(values)?)),
             Self::Direct(mut values) => {
                 let prefix = increment_prefix(values.read().map_err(compute_error)?);
-                let values = values.recycle_uninit(prefix).map_err(compute_error)?;
-                // SAFETY: shortening preserves the previously initialized prefix;
-                // no GPU access or writer is outstanding.
-                Ok(Self::Direct(
-                    unsafe { values.assume_init() }.map_err(compute_error)?,
-                ))
+                values.truncate(prefix).map_err(compute_error)?;
+                Ok(Self::Direct(values))
             }
         }
     }

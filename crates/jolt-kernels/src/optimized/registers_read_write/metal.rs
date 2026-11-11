@@ -198,9 +198,8 @@ impl PrepareKernel<F, RegistersReadWriteChecking<F>> for MetalRegistersReadWrite
         let increment_bytes = increments
             .lock()
             .map_err(|_| compute_error(invalid("increment source lock poisoned")))?
-            .len()
-            .checked_mul(size_of::<i128>());
-        if self.retain_value_source && increment_bytes.is_some_and(|bytes| bytes <= 2usize << 30) {
+            .allocation_bytes();
+        if self.retain_value_source && increment_bytes <= 2usize << 30 {
             if let Some(source) = witness.random_access() {
                 session.park(SharedRdIncrements {
                     values: increments,

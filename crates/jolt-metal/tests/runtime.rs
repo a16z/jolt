@@ -569,6 +569,20 @@ mod gpu {
     }
 
     #[test]
+    fn truncation_preserves_values_and_cannot_expose_retired_elements() {
+        let (_gpu, device) = gpu("truncation_preserves_values_and_cannot_expose_retired_elements");
+        let mut buffer = DeviceBuffer::from_slice(&device, &[3u32, 5, 7]).unwrap();
+        let capacity = buffer.allocation_bytes();
+        buffer.truncate(2).unwrap();
+        assert_eq!(buffer.read().unwrap(), [3, 5]);
+        buffer.truncate(3).unwrap();
+        assert_eq!(buffer.read().unwrap(), [3, 5]);
+        buffer.truncate(0).unwrap();
+        assert!(buffer.read().unwrap().is_empty());
+        assert_eq!(buffer.allocation_bytes(), capacity);
+    }
+
+    #[test]
     fn empty_buffers_and_grids_are_no_ops() {
         let (_gpu, device) = gpu("empty_buffers_and_grids_are_no_ops");
         let library = runtime_library(&device);

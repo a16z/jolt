@@ -73,6 +73,17 @@ impl<T> DeviceBuffer<T> {
         self.len
     }
 
+    /// Shortens the logical prefix without reallocating or changing its initialized
+    /// state. A length above the current length leaves the buffer unchanged.
+    pub fn truncate(&mut self, len: usize) -> Result<(), MetalError> {
+        self.access.require_available("prefix truncation")?;
+        let len = len.min(self.len);
+        let byte_len = Self::checked_byte_len(len)?;
+        self.len = len;
+        self.byte_len = byte_len;
+        Ok(())
+    }
+
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
