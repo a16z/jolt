@@ -5,7 +5,7 @@ struct CachedBooleanityParams {
     uint mode, states, square_stride;
 };
 
-template <typename F, bool Weighted, bool Categorical, typename TermAcc>
+template <typename F, bool Weighted, bool CanonicalTerms, typename TermAcc>
 inline void cached_booleanity_pair(
     device const ulong4* rows, device const F* rho, device const uint2* selectors,
     constant CachedBooleanityParams& params, constant ulong4& tail,
@@ -17,7 +17,7 @@ inline void cached_booleanity_pair(
     uint values_len = p.columns * params.states;
     uint weighted_base = phase * (values_len + p.columns * params.square_stride);
     for (uint column = lane; column < p.columns; column += simdwidth) {
-        if constexpr (Categorical) {
+        if (params.mode <= 2) {
             uint lo = 0, hi = 0, power = 1;
             for (uint branch = 0; branch < p.width; branch++) {
                 ulong lrow = 2 * pair * p.width + branch, hrow = lrow + p.width;
@@ -33,7 +33,7 @@ inline void cached_booleanity_pair(
             uint square_index = column * params.square_stride + square;
             terms[1].add(Weighted ? weighted[weighted_base + values_len + square_index] : squares[square_index]);
             if (p.need_one) terms[2].add(Weighted ? weighted[weighted_base + base + hi] : values[base + hi]);
-        } else {
+        } else if constexpr (!CanonicalTerms) {
             F lo = F::zero(), hi = F::zero();
             F weighted_lo = F::zero(), weighted_hi = F::zero();
             for (uint branch = 0; branch < p.width; branch += 2) {
@@ -60,7 +60,7 @@ inline void cached_booleanity_pair(
     }
 }
 
-template <typename F, uint BlockPairs, bool Categorical, typename TermAcc>
+template <typename F, uint BlockPairs, bool CanonicalTerms, typename TermAcc>
 inline void cached_booleanity_reduce(
     device const ulong4* rows, device const F* rho, device const uint2* selectors,
     device const F* e_in, device const F* e_out, device F* partials,
@@ -82,7 +82,7 @@ inline void cached_booleanity_reduce(
         for (uint phase = 0; phase < BlockPairs; phase++) {
             ulong pair = first_pair + phase;
             if (pair >= p.pairs) break;
-            cached_booleanity_pair<F, (BlockPairs != 1), Categorical>(rows, rho, selectors, params,
+            cached_booleanity_pair<F, (BlockPairs != 1), CanonicalTerms>(rows, rho, selectors, params,
                 tail, values, squares, weighted, pair, phase, lane, simdwidth, terms);
         }
         for (uint k = 0; k < 3; k++) {
@@ -142,14 +142,9 @@ kernel void lazy_booleanity_factored(
     ushort simdgroups [[simdgroups_per_threadgroup]],
     ushort simdwidth [[threads_per_simdgroup]]) {
     threadgroup jolt::Accumulator<F> scratch[3][32];
-    if (params.mode <= 2)
-        cached_booleanity_reduce<F, 16, true, jolt::SumAccumulator<F>>(
-            rows, rho, selectors, e_in, e_out, partials, params, tail, values, squares, weighted,
-            group, lane, simdgroup, simdgroups, simdwidth, scratch);
-    else
-        cached_booleanity_reduce<F, 16, false, jolt::Accumulator<F>>(
-            rows, rho, selectors, e_in, e_out, partials, params, tail, values, squares, weighted,
-            group, lane, simdgroup, simdgroups, simdwidth, scratch);
+    cached_booleanity_reduce<F, 16, false, jolt::Accumulator<F>>(
+        rows, rho, selectors, e_in, e_out, partials, params, tail, values, squares, weighted,
+        group, lane, simdgroup, simdgroups, simdwidth, scratch);
 }
 
 struct BooleanityWeightParams { uint values, squares, phases; };
