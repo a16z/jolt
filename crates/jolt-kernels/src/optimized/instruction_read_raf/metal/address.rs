@@ -391,8 +391,7 @@ impl DeviceAddressScan {
         &mut self,
         request: &PhaseScan<'_, AkitaField>,
     ) -> Result<PhaseSums<AkitaField>, MetalError> {
-        let shared_histograms =
-            std::env::var_os("JOLT_METAL_READRAF_ALIAS").is_some_and(|value| value == "1");
+        let shared_histograms = std::env::var("JOLT_METAL_READRAF_ALIAS").as_deref() != Ok("0");
         let phase_jobs = aliases::phase_jobs(
             &self.jobs,
             self.raf_job_count,

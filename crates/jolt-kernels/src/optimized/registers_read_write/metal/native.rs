@@ -80,7 +80,7 @@ enum IncrementWriter {
 
 impl IncrementWriter {
     fn new(device: &Device, prefix: usize) -> Result<Self, KernelError<F>> {
-        if std::env::var("JOLT_METAL_REGISTERS_DIRECT_INCREMENT").as_deref() == Ok("1") {
+        if std::env::var("JOLT_METAL_REGISTERS_DIRECT_INCREMENT").as_deref() != Ok("0") {
             Ok(Self::Direct(
                 DeviceBuffer::uninit(device, prefix).map_err(compute_error)?,
             ))

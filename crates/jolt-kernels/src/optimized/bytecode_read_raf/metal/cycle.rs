@@ -310,7 +310,7 @@ impl CycleState {
             && coefficient_mode == 0
             && ra_width == 1
             && inc_width == 1
-            && std::env::var("JOLT_METAL_BYTECODE_FIRST_GROUPED").as_deref() == Ok("1");
+            && std::env::var("JOLT_METAL_BYTECODE_FIRST_GROUPED").as_deref() != Ok("0");
         let group_pairs = if grouped_first { 1024 } else { GROUP_ROWS };
         let threads = if grouped_first { 128 } else { 64 };
         let kernel = if grouped_first {
