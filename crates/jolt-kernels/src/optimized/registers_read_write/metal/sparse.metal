@@ -1,3 +1,12 @@
+// Static sample calls avoid the looped-reduction fault in the M5 shader-validation
+// reproducer; a loop with #pragma unroll still faults.
+template <uint Sample, typename F>
+void register_finish_sample(thread jolt::Accumulator<F>* sums, threadgroup jolt::Accumulator<F>* scratch,
+    device F* partials, uint group, ushort lane, ushort sg, ushort simdgroups, ushort width) {
+    auto sum = jolt::threadgroup_merge(sums[Sample], scratch, lane, sg, simdgroups, width);
+    if (sg == 0 && lane == 0) partials[3 * group + Sample] = sum.reduce();
+}
+
 // Field order matches each host u32 parameter array. Struct references expose
 // the complete inline argument size to Metal reflection.
 struct RegisterSeedMessageParams { uint rows, pairs, in_len, inc_len, first_bound, need_one, shared; };
@@ -172,10 +181,9 @@ kernel void rw_native_message(
         F weight=e_in[pair%p.in_len]*e_out[pair/p.in_len];
         for(uint k=0;k<3;k++) sums[k].fmadd(weight,inner[k].reduce());
     }
-    for(uint k=0;k<3;k++) {
-        Acc sum=jolt::threadgroup_merge(sums[k],scratch[k],lane,simdgroup,simdgroups,simdwidth);
-        if(simdgroup==0&&lane==0) partials[3*group+k]=sum.reduce();
-    }
+    register_finish_sample<0>(sums, scratch[0], partials, group, lane, simdgroup, simdgroups, simdwidth);
+    register_finish_sample<1>(sums, scratch[1], partials, group, lane, simdgroup, simdgroups, simdwidth);
+    register_finish_sample<2>(sums, scratch[2], partials, group, lane, simdgroup, simdgroups, simdwidth);
 }
 
 // Challenge-independent unions use donor tile-local geometry. Every256-row
@@ -280,10 +288,9 @@ kernel void rw_native_bind_message(
         F weight=e_in[pair%p.in_len]*e_out[pair/p.in_len];
         for(uint k=0;k<3;k++)sums[k].fmadd(weight,inner[k].reduce());
     }
-    for(uint k=0;k<3;k++) {
-        Acc sum=jolt::threadgroup_merge(sums[k],scratch[k],lane,simdgroup,simdgroups,simdwidth);
-        if(simdgroup==0&&lane==0)partials[3*group+k]=sum.reduce();
-    }
+    register_finish_sample<0>(sums, scratch[0], partials, group, lane, simdgroup, simdgroups, simdwidth);
+    register_finish_sample<1>(sums, scratch[1], partials, group, lane, simdgroup, simdgroups, simdwidth);
+    register_finish_sample<2>(sums, scratch[2], partials, group, lane, simdgroup, simdgroups, simdwidth);
 }
 
 template <typename F>
@@ -366,10 +373,9 @@ kernel void rw_sparse_message(
         F weight=e_in[pair%p.in_len]*e_out[pair/p.in_len];
         for(uint k=0;k<3;k++)sums[k].fmadd(weight,inner[k].reduce());
     }
-    for(uint k=0;k<3;k++) {
-        Acc sum=jolt::threadgroup_merge(sums[k],scratch[k],lane,simdgroup,simdgroups,simdwidth);
-        if(simdgroup==0&&lane==0)partials[3*group+k]=sum.reduce();
-    }
+    register_finish_sample<0>(sums, scratch[0], partials, group, lane, simdgroup, simdgroups, simdwidth);
+    register_finish_sample<1>(sums, scratch[1], partials, group, lane, simdgroup, simdgroups, simdwidth);
+    register_finish_sample<2>(sums, scratch[2], partials, group, lane, simdgroup, simdgroups, simdwidth);
 }
 
 struct RegisterCooperativeParams {

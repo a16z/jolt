@@ -1,3 +1,12 @@
+// Static sample calls avoid the looped-reduction fault in the M5 shader-validation
+// reproducer; a loop with #pragma unroll still faults.
+template <uint Sample, typename F>
+void outer_finish_sample(thread jolt::Accumulator<F>* sums, threadgroup jolt::Accumulator<F>* scratch,
+    F outer, device F* partials, uint group, ushort lane, ushort sg) {
+    auto sum = jolt::threadgroup_merge(sums[Sample], scratch, lane, sg, 8, 32);
+    if (sg == 0 && lane == 0) partials[ulong(group) * 3 + Sample] = outer * sum.reduce();
+}
+
 struct OuterExtra { ulong pc, ram_address, ram_read, ram_write, product_lo, product_hi; };
 struct OuterParams { uint first_block, blocks, count, in_len, prefix, cycles, columns, need_one; };
 
@@ -116,10 +125,9 @@ kernel void spartan_outer_prepare(
         sums[1].fmadd(e * (a1 - a0), b1 - b0);
         if (p.rows.need_one) sums[2].fmadd(e * a1, b1);
     }
-    for (uint i = 0; i < 3; i++) {
-        Acc sum = jolt::threadgroup_merge(sums[i], scratch[i], lane, sg, 8, 32);
-        if (sg == 0 && lane == 0) partials[ulong(group) * 3 + i] = e_out[block] * sum.reduce();
-    }
+    outer_finish_sample<0>(sums, scratch[0], e_out[block], partials, group, lane, sg);
+    outer_finish_sample<1>(sums, scratch[1], e_out[block], partials, group, lane, sg);
+    outer_finish_sample<2>(sums, scratch[2], e_out[block], partials, group, lane, sg);
 }
 
 template <typename F>
@@ -164,10 +172,9 @@ kernel void spartan_outer_collapse(
         sums[1].fmadd(e * (a1 - a0), b1 - b0);
         if (p.need_one) sums[2].fmadd(e * a1, b1);
     }
-    for (uint i = 0; i < 3; i++) {
-        Acc sum = jolt::threadgroup_merge(sums[i], scratch[i], lane, sg, 8, 32);
-        if (sg == 0 && lane == 0) partials[ulong(group) * 3 + i] = e_out[block] * sum.reduce();
-    }
+    outer_finish_sample<0>(sums, scratch[0], e_out[block], partials, group, lane, sg);
+    outer_finish_sample<1>(sums, scratch[1], e_out[block], partials, group, lane, sg);
+    outer_finish_sample<2>(sums, scratch[2], e_out[block], partials, group, lane, sg);
 }
 
 struct OuterGroup { uint first, len; };
