@@ -2150,36 +2150,41 @@ mod akita_tests {
     fn cycle_parity_with<F: JoltField>(
         log_t: usize,
         log_k_chunk: u8,
+        physical_rows: usize,
         executor: &dyn PrepareKernel<F, BytecodeReadRafCycle<F>>,
     ) {
         use crate::optimized::parity::synthetic_point_for;
 
-        with_booleanity_backend(log_t, log_k_chunk, |backend, base_dimensions| {
-            let program = backend.program_preprocessing();
-            let bytecode_len = program.bytecode.bytecode.len();
-            let dimensions = BytecodeReadRafDimensions::new(
-                log_t,
-                bytecode_len.ilog2() as usize,
-                base_dimensions.layout.bytecode(),
-            );
-            let stage_cycle_points =
-                std::array::from_fn(|stage| synthetic_point_for::<F>(log_t, 11 + stage as u64));
-            let address_challenges = BytecodeReadRafAddressPhaseChallenges {
-                gamma: F::from_u64(3),
-                stage1_gamma: F::from_u64(5),
-                stage2_gamma: F::from_u64(7),
-                stage3_gamma: F::from_u64(11),
-                stage4_gamma: F::from_u64(13),
-                stage5_gamma: F::from_u64(17),
-            };
-            let stage_gammas = address_challenges.stage_gamma_powers();
-            #[cfg(feature = "field-inline")]
-            let field_read_write_point =
-                synthetic_point_for::<F>(FIELD_REGISTERS_LOG_K + log_t, 41);
-            #[cfg(feature = "field-inline")]
-            let field_val_evaluation_point =
-                synthetic_point_for::<F>(FIELD_REGISTERS_LOG_K + log_t, 43);
-            let relation = BytecodeReadRafCycle::full(BytecodeReadRafCycleInputs {
+        crate::optimized::booleanity::testing::with_booleanity_backend_prefix(
+            log_t,
+            log_k_chunk,
+            physical_rows,
+            |backend, base_dimensions| {
+                let program = backend.program_preprocessing();
+                let bytecode_len = program.bytecode.bytecode.len();
+                let dimensions = BytecodeReadRafDimensions::new(
+                    log_t,
+                    bytecode_len.ilog2() as usize,
+                    base_dimensions.layout.bytecode(),
+                );
+                let stage_cycle_points =
+                    std::array::from_fn(|stage| synthetic_point_for::<F>(log_t, 11 + stage as u64));
+                let address_challenges = BytecodeReadRafAddressPhaseChallenges {
+                    gamma: F::from_u64(3),
+                    stage1_gamma: F::from_u64(5),
+                    stage2_gamma: F::from_u64(7),
+                    stage3_gamma: F::from_u64(11),
+                    stage4_gamma: F::from_u64(13),
+                    stage5_gamma: F::from_u64(17),
+                };
+                let stage_gammas = address_challenges.stage_gamma_powers();
+                #[cfg(feature = "field-inline")]
+                let field_read_write_point =
+                    synthetic_point_for::<F>(FIELD_REGISTERS_LOG_K + log_t, 41);
+                #[cfg(feature = "field-inline")]
+                let field_val_evaluation_point =
+                    synthetic_point_for::<F>(FIELD_REGISTERS_LOG_K + log_t, 43);
+                let relation = BytecodeReadRafCycle::full(BytecodeReadRafCycleInputs {
                 dimensions,
                 r_address: synthetic_point_for::<F>(dimensions.log_k(), 19),
                 stage_cycle_points,
@@ -2216,54 +2221,55 @@ mod akita_tests {
                     },
             })
             .unwrap();
-            let challenges = BytecodeReadRafCyclePhaseCommittedChallenges {
-                gamma: F::from_u64(31),
-            };
-            let claims = BytecodeReadRafInputClaims::<F>::default();
-            let input_points = BytecodeReadRafInputClaims::<Vec<F>>::default();
+                let challenges = BytecodeReadRafCyclePhaseCommittedChallenges {
+                    gamma: F::from_u64(31),
+                };
+                let claims = BytecodeReadRafInputClaims::<F>::default();
+                let input_points = BytecodeReadRafInputClaims::<Vec<F>>::default();
 
-            let mut session = ProofSession::default();
-            let mut reference = ReferenceBackend
-                .prepare(
-                    &mut session,
-                    backend,
-                    ProverInputs {
-                        relation: &relation,
-                        claims: &claims,
-                        points: &input_points,
-                        challenges: &challenges,
-                    },
-                )
-                .unwrap();
-            let mut optimized = executor
-                .prepare(
-                    &mut session,
-                    backend,
-                    ProverInputs {
-                        relation: &relation,
-                        claims: &claims,
-                        points: &input_points,
-                        challenges: &challenges,
-                    },
-                )
-                .unwrap();
+                let mut session = ProofSession::default();
+                let mut reference = ReferenceBackend
+                    .prepare(
+                        &mut session,
+                        backend,
+                        ProverInputs {
+                            relation: &relation,
+                            claims: &claims,
+                            points: &input_points,
+                            challenges: &challenges,
+                        },
+                    )
+                    .unwrap();
+                let mut optimized = executor
+                    .prepare(
+                        &mut session,
+                        backend,
+                        ProverInputs {
+                            relation: &relation,
+                            claims: &claims,
+                            points: &input_points,
+                            challenges: &challenges,
+                        },
+                    )
+                    .unwrap();
 
-            let claim = probe_input_claim(reference.as_mut());
-            let mut bindings = synthetic_point_for::<F>(log_t, 211);
-            if bindings.len() > 2 {
-                bindings[0] = F::zero();
-                bindings[1] = F::one();
-            }
-            run_lockstep(reference.as_mut(), optimized.as_mut(), claim, &bindings);
-            assert_eq!(
-                reference.output_claims(&claims).unwrap(),
-                optimized.output_claims(&claims).unwrap()
-            );
-        });
+                let claim = probe_input_claim(reference.as_mut());
+                let mut bindings = synthetic_point_for::<F>(log_t, 211);
+                if bindings.len() > 2 {
+                    bindings[0] = F::zero();
+                    bindings[1] = F::one();
+                }
+                run_lockstep(reference.as_mut(), optimized.as_mut(), claim, &bindings);
+                assert_eq!(
+                    reference.output_claims(&claims).unwrap(),
+                    optimized.output_claims(&claims).unwrap()
+                );
+            },
+        );
     }
 
     fn cycle_parity(log_t: usize, log_k_chunk: u8) {
-        cycle_parity_with::<Fr>(log_t, log_k_chunk, &OptimizedBytecodeReadRafCycle);
+        cycle_parity_with::<Fr>(log_t, log_k_chunk, 4, &OptimizedBytecodeReadRafCycle);
     }
 
     #[cfg(all(feature = "metal", target_os = "macos"))]
@@ -2273,7 +2279,12 @@ mod akita_tests {
         for chunk in [4, 8] {
             // Cross the grouped first-message boundary as well as partial groups.
             for log_t in [6, 12] {
-                cycle_parity_with::<jolt_akita::AkitaField>(log_t, chunk, &gpu.cycle_for_oracle());
+                cycle_parity_with::<jolt_akita::AkitaField>(
+                    log_t,
+                    chunk,
+                    if log_t == 12 { 4093 } else { 4 },
+                    &gpu.cycle_for_oracle(),
+                );
             }
         }
     }

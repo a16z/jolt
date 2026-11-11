@@ -1068,6 +1068,16 @@ pub(crate) mod testing {
         log_k_chunk: u8,
         f: impl FnOnce(&TraceBackend, BooleanityDimensions) -> R,
     ) -> R {
+        with_booleanity_backend_prefix(log_t, log_k_chunk, 4, f)
+    }
+
+    /// Repeat the canonical fixture rows to exercise physical-prefix boundaries.
+    pub(crate) fn with_booleanity_backend_prefix<R>(
+        log_t: usize,
+        log_k_chunk: u8,
+        physical_rows: usize,
+        f: impl FnOnce(&TraceBackend, BooleanityDimensions) -> R,
+    ) -> R {
         let alu = TraceRow::new(
             ALU,
             RegisterState {
@@ -1086,13 +1096,17 @@ pub(crate) mod testing {
             3,
         )
         .unwrap();
-        let mut rows = vec![
+        let rows = vec![
             load_row(0x8000_1000),
             store_row(0x8000_1008),
             no_op_row(),
             alu,
         ];
-        rows.truncate(1 << log_t);
+        let rows = rows
+            .into_iter()
+            .cycle()
+            .take(physical_rows.min(1 << log_t))
+            .collect();
         with_trace_backend(log_t, log_k_chunk, rows, f)
     }
 
