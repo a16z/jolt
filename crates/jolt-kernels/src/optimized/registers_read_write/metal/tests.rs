@@ -10,7 +10,7 @@ use jolt_poly::Polynomial;
 use jolt_verifier::stages::stage4::registers_read_write_checking::{
     RegistersReadWriteChallenges, RegistersReadWriteInputClaims,
 };
-use jolt_witness::JoltWitnessOracle;
+use jolt_witness::{JoltWitnessOracle, RowSource};
 
 #[test]
 fn sparse_metal_rounds_preserve_boundaries_and_lut_transition() {

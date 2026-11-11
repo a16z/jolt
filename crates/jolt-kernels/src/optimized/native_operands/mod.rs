@@ -311,6 +311,7 @@ pub(crate) fn compute_error(error: MetalError) -> SumcheckError<F> {
 #[expect(clippy::unwrap_used, reason = "native encoding boundary oracle")]
 mod tests {
     use super::*;
+    use jolt_field::One;
     use jolt_witness::witnesses::{
         Imm, InstructionFlag, RdWriteValue, Rs1Value, Rs2Value, UnexpandedPc,
     };
