@@ -4,6 +4,8 @@ use std::mem::MaybeUninit;
 
 use super::*;
 
+mod aliases;
+
 pub(super) const KERNELS: [&str; 4] = [
     "address_cache",
     "address_histogram",
@@ -183,7 +185,7 @@ impl DeviceAddressScan {
             table_lanes[index] = Some((lanes, opcodes[index].len()));
             lanes += opcodes[index].len();
         }
-        for name in KERNELS {
+        for name in KERNELS.into_iter().chain(["address_combine_aliased"]) {
             let pipeline = gpu.library.pipeline(&host_name::<AkitaField>(name))?;
             if pipeline.thread_execution_width() != 32
                 || pipeline.max_total_threads_per_threadgroup() < THREADS
@@ -389,10 +391,29 @@ impl DeviceAddressScan {
         &mut self,
         request: &PhaseScan<'_, AkitaField>,
     ) -> Result<PhaseSums<AkitaField>, MetalError> {
+        let shared_histograms =
+            std::env::var_os("JOLT_METAL_READRAF_ALIAS").is_some_and(|value| value == "1");
+        let phase_jobs = aliases::phase_jobs(
+            &self.jobs,
+            self.raf_job_count,
+            request.suffix_len,
+            shared_histograms,
+        );
         let span = tracing::info_span!(
             "metal_read_raf_address_phase",
             suffix_len = request.suffix_len,
-            algorithm = "fused_condense",
+            algorithm = if shared_histograms {
+                "shared_histograms"
+            } else {
+                "fused_condense"
+            },
+            jobs = phase_jobs.len(),
+            removed_jobs = self.jobs.len() - phase_jobs.len(),
+            aliases = phase_jobs
+                .iter()
+                .flat_map(|job| &job[11..])
+                .filter(|&&lane| lane != NONE)
+                .count(),
             gpu_s = tracing::field::Empty,
         );
         let _span = span.enter();
@@ -441,7 +462,7 @@ impl DeviceAddressScan {
         ];
         // Job descriptors and their output-lane lists remain alive until the
         // single ordered command buffer completes. Partial storage is reused.
-        let (raf_jobs, suffix_jobs) = self.jobs.split_at(self.raf_job_count);
+        let (raf_jobs, suffix_jobs) = phase_jobs.split_at(self.raf_job_count);
         let job_slices: Vec<_> = raf_jobs
             .chunks(JOB_BATCH)
             .chain(suffix_jobs.chunks(JOB_BATCH))
@@ -486,7 +507,11 @@ impl DeviceAddressScan {
             dispatch(
                 &self.gpu,
                 &mut batch,
-                "address_combine",
+                if shared_histograms {
+                    "address_combine_aliased"
+                } else {
+                    "address_combine"
+                },
                 &[
                     Binding::buffer(jobs),
                     Binding::buffer(&self.partials),

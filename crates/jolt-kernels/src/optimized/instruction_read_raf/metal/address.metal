@@ -8,6 +8,7 @@ struct AddressJob {
     uint start, end, raf_flag, emit_raf, suffix_count;
     uint opcodes[ADDRESS_JOB_LANES];
     uint outputs[ADDRESS_JOB_LANES];
+    uint aliases[ADDRESS_JOB_LANES];
 };
 struct AddressWindow { uint jobs, first; };
 struct AddressCacheOutputs { uint lanes[5]; };
@@ -245,7 +246,7 @@ kernel void address_histogram(
         partials[group * ADDRESS_JOB_LANES * ADDRESS_BINS + i] = address_atomic_reduce(bins, i, F::zero());
 }
 
-template <typename F>
+template <typename F, bool ALIASES = false>
 kernel void address_combine(
     device const AddressJob* jobs [[buffer(0)]], device const F* partials [[buffer(1)]],
     device F* output [[buffer(2)]], constant AddressWindow& window [[buffer(3)]],
@@ -255,7 +256,7 @@ kernel void address_combine(
     F sum = window.first ? F::zero() : output[i];
     for (uint job = 0; job < window.jobs; job++)
         for (uint k = 0; k < ADDRESS_JOB_LANES; k++)
-            if (jobs[job].outputs[k] == lane) sum = sum + partials[(job * ADDRESS_JOB_LANES + k) * ADDRESS_BINS + bin];
+            if (jobs[job].outputs[k] == lane || (ALIASES && jobs[job].aliases[k] == lane)) sum = sum + partials[(job * ADDRESS_JOB_LANES + k) * ADDRESS_BINS + bin];
     output[i] = sum;
 }
 

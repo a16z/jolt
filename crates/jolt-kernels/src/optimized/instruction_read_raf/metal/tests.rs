@@ -11,6 +11,49 @@ use super::super::tests::{challenge, fixture_rows, input_claim, pack};
 use super::*;
 use crate::reference::instruction_read_raf::InstructionReadRafKernel;
 
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+struct CheckedAddressScan {
+    host: HostAddressScan<AkitaField>,
+    device: address::DeviceAddressScan,
+}
+
+impl AddressPhaseScanner<AkitaField> for CheckedAddressScan {
+    fn scan(
+        &mut self,
+        request: &PhaseScan<'_, AkitaField>,
+    ) -> Result<PhaseSums<AkitaField>, SumcheckError<AkitaField>> {
+        let expected = self.host.scan(request)?;
+        let actual = self.device.scan(request)?;
+        let lanes = |r: RafSums<AkitaField>| {
+            [
+                r.shift_half,
+                r.left,
+                r.right,
+                r.shift_full,
+                r.identity,
+                r.upper_all_ones,
+            ]
+        };
+        // Compare every bin before relation folding, so accidentally sharing
+        // different classes cannot hide behind a final polynomial equality.
+        assert_eq!(actual.suffixes, expected.suffixes);
+        let actual_raf = lanes(actual.raf);
+        assert_eq!(actual_raf, lanes(expected.raf));
+        let [shift_half, left, right, shift_full, identity, upper_all_ones] = actual_raf;
+        Ok(PhaseSums {
+            raf: RafSums {
+                shift_half,
+                left,
+                right,
+                shift_full,
+                identity,
+                upper_all_ones,
+            },
+            suffixes: actual.suffixes,
+        })
+    }
+}
+
 #[test]
 fn compact_read_raf_matches_reference_through_device_handoff() {
     let gpu = MetalInstructionReadRaf::new().unwrap();
@@ -67,7 +110,7 @@ fn compact_read_raf_matches_reference_through_device_handoff() {
                     address::DeviceAddressScan::try_new(Arc::clone(&gpu.0), &mut session, &host, 0)
                         .map_err(compute_error)?
                         .unwrap();
-                Ok(Box::new(device))
+                Ok(Box::new(CheckedAddressScan { host, device }))
             },
         )
         .unwrap();

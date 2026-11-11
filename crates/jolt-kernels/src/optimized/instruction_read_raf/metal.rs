@@ -48,6 +48,17 @@ impl MetalInstructionReadRaf {
         for name in address::KERNELS {
             spec = spec.instantiate::<AkitaField>(name);
         }
+        let alias_name = host_name::<AkitaField>("address_combine_aliased");
+        let field = <AkitaField as jolt_metal::runtime::MslType>::MSL_NAME;
+        spec = spec
+            .source(
+                "address_combine_alias.metal",
+                &format!(
+                    "template [[host_name(\"{alias_name}\")]] [[kernel]] \
+                 decltype(address_combine<{field}, true>) address_combine<{field}, true>;"
+                ),
+            )
+            .kernel(&alias_name);
         #[cfg(test)]
         {
             spec = spec.instantiate::<AkitaField>("address_suffix_oracle");
