@@ -3,6 +3,7 @@ use super::super::instruction_input::InstructionInputRow;
 use super::super::native_operands::{
     compute_error, invalid, CoreSource, NativeCore, NativeLookup, Stage2Source,
 };
+use super::super::registers_read_write::RegisterCycleRow;
 use super::*;
 use bytemuck_derive::{Pod, Zeroable};
 use jolt_akita::AkitaField;
@@ -111,7 +112,8 @@ impl WitnessBundle for Projection {
                 NextIsNoop::extract(row, next, env)?.0,
                 outer.circuit_flags[CircuitFlags::VirtualInstruction],
             ],
-        );
+            RegisterCycleRow::from_row(row, next, env)?,
+        )?;
         outer.visit_claims(
             |index, value| {
                 if let Some(bit) = flag_bit(SPARTAN_OUTER_R1CS_INPUTS[index]) {

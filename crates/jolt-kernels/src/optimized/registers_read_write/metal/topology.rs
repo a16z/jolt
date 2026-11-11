@@ -1,4 +1,4 @@
-use super::native::NativeRow;
+use super::native::NativeRows;
 use super::*;
 use std::collections::VecDeque;
 
@@ -27,7 +27,12 @@ pub(super) struct PendingTopology {
 }
 
 impl TopologyQueue {
-    pub(super) fn new(gpu: &RegisterGpu, prefix: usize, log_t: usize) -> Result<Self, MetalError> {
+    pub(super) fn new(
+        gpu: &RegisterGpu,
+        prefix: usize,
+        log_t: usize,
+        shared: u32,
+    ) -> Result<Self, MetalError> {
         let mut levels = Vec::new();
         let mut input_rows = prefix;
         let mut rows = prefix.div_ceil(4);
@@ -39,7 +44,7 @@ impl TopologyQueue {
                 params: [
                     u32_shape(input_rows)?,
                     u32_shape(rows)?,
-                    u32::from(levels.is_empty()),
+                    u32::from(levels.is_empty()) * (1 + shared),
                 ],
             });
             input_rows = rows;
@@ -63,7 +68,7 @@ impl TopologyQueue {
         &'a self,
         gpu: &'a RegisterGpu,
         batch: &mut Batch<'a>,
-        native: &'a DeviceBuffer<NativeRow>,
+        native: &'a NativeRows,
     ) -> Result<(), MetalError> {
         let Self::Pending(pending) = self else {
             return Err(invalid("topology encoded twice"));
@@ -82,7 +87,7 @@ impl TopologyQueue {
                 batch,
                 "rw_native_geometry",
                 &[
-                    Binding::buffer(native),
+                    native.binding(),
                     Binding::buffer(previous),
                     Binding::buffer(&level.masks),
                     Binding::buffer(&level.offsets),

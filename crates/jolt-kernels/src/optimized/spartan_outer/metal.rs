@@ -1,6 +1,6 @@
 //! Proof-local native source and the complete Outer opening consumer.
 use super::super::native_operands::{
-    compute_error, invalid, ForProduct, InputTerms, SOURCE_HEADER,
+    compute_error, invalid, ForProduct, ForRegisters, InputTerms, SOURCE_HEADER,
 };
 use super::super::spartan_product::metal::ProductGpu;
 #[cfg(not(feature = "field-inline"))]
@@ -265,6 +265,9 @@ impl UniskipKernel<F, OuterRemainder<F>> for MetalOuterUniskip {
         // ordering keeps Product after Outer; any later compute error aborts
         // the proof/session, rather than falling back after transcript progress.
         session.park(ForProduct(Arc::clone(&source.shared)));
+        if std::env::var("JOLT_METAL_REGISTERS_SHARED_CORE").as_deref() == Ok("1") {
+            session.park(ForRegisters(Arc::clone(&source.shared.core)));
+        }
         Ok(())
     }
     fn first_round_poly(

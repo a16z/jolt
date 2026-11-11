@@ -3,11 +3,11 @@ use bytemuck::NoUninit;
 use super::message::MessageBuffers;
 use super::*;
 
-use super::native::{MemoryPlan, NativeRow, NativeRows};
+use super::native::{MemoryPlan, NativeRows};
 use super::topology::{Topology, TopologyQueue};
 
 struct Native {
-    entries: DeviceBuffer<NativeRow>,
+    entries: NativeRows,
     raw_inc: Arc<Mutex<DeviceBuffer<i128>>>,
     rows: usize,
     first: Option<F>,
@@ -327,18 +327,18 @@ impl DeviceCycle {
             wa_lut,
             rd_inc,
         } = seed;
-        let rows = entries.values.len();
+        let rows = entries.len();
         let _ = u32_shape(rows)?;
         if rd_inc.len() > rows {
             return Err(invalid("increment prefix exceeds native rows"));
         }
-        let topology = TopologyQueue::new(gpu, rows, log_t)?;
+        let topology = TopologyQueue::new(gpu, rows, log_t, entries.shared())?;
         let raw_inc = Arc::new(Mutex::new(DeviceBuffer::from_slice(&gpu.device, &rd_inc)?));
         Ok(PreparedDeviceCycle {
             cycle: Self {
                 allocation: SparseAllocation { memory, heap },
                 phase: Phase::Native(Native {
-                    entries: entries.values,
+                    entries,
                     raw_inc: Arc::clone(&raw_inc),
                     rows,
                     first: None,
@@ -412,12 +412,13 @@ impl DeviceCycle {
                     u32_shape(buffers.pairs)?,
                     u32_shape(weights.e_in.len())?,
                     u32::from(weights.need_one),
+                    seed.entries.shared(),
                 ];
                 let _ = span.record("fused", true);
                 gpu.dispatch(
                     "rw_native_bind_message",
                     &[
-                        Binding::buffer(&seed.entries),
+                        seed.entries.binding(),
                         Binding::buffer(&*raw_inc),
                         Binding::buffer(&next.topology.masks),
                         Binding::buffer(&next.topology.offsets),
@@ -619,10 +620,11 @@ impl DeviceCycle {
                     u32_shape(raw_inc.len())?,
                     u32::from(seed.first.is_some()),
                     u32::from(weights.need_one),
+                    seed.entries.shared(),
                 ];
                 let first = seed.first.unwrap_or_else(F::zero);
                 let bindings = [
-                    Binding::buffer(&seed.entries),
+                    seed.entries.binding(),
                     Binding::buffer(&*raw_inc),
                     Binding::buffer(&ra_lut),
                     Binding::buffer(&wa_lut),

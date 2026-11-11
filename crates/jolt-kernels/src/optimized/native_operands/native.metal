@@ -1,4 +1,4 @@
-struct NativeCore { ulong rs1, pc, rs2, rd, imm_lo, imm_hi, lookup; uint flags, reserved; };
+struct NativeCore { ulong rs1, pc, rs2, rd, imm_abs, rd_pre, lookup; uint flags, registers; };
 struct NativeLookup { ulong left, right_lo, right_hi; };
 struct InputTerms { uint left, right; uint terms[5][2]; };
 template <typename F> F native_operand(NativeCore row, uint column) {
@@ -6,7 +6,7 @@ template <typename F> F native_operand(NativeCore row, uint column) {
         case 0: return F::from_u64(row.rs1);
         case 1: return F::from_u64(row.pc);
         case 2: return F::from_u64(row.rs2);
-        case 3: return jolt::from_i128<F>(ulong2(row.imm_lo, row.imm_hi));
+        case 3: { F value = F::from_u64(row.imm_abs); return row.flags & (1u << 31) ? -value : value; }
         default: return F::from_u64(row.rd);
     }
 }

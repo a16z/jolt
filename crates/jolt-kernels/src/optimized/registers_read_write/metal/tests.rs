@@ -1,5 +1,8 @@
-use super::super::test_support::{assert_kernel_parity, structured_fixture};
+use super::super::test_support::{
+    assert_kernel_parity, assert_kernel_parity_with_session, structured_fixture,
+};
 use super::*;
+use crate::optimized::native_operands::Stage2Source;
 use crate::optimized::parity::ExceptionalEq;
 use jolt_claims::protocols::jolt::{JoltPolynomialId, JoltVirtualPolynomial};
 use jolt_field::Ring;
@@ -75,6 +78,31 @@ fn sparse_metal_rounds_preserve_boundaries_and_lut_transition() {
                     input_claim,
                     &round_challenges,
                 );
+                let source = Stage2Source::capture(
+                    &slot.gpu.device,
+                    witness.random_access().unwrap(),
+                    1 << log_t,
+                    0,
+                )
+                .unwrap()
+                .unwrap();
+                let core = Arc::clone(&source.core);
+                drop(source);
+                assert_eq!(Arc::strong_count(&core), 1);
+                let mut session = ProofSession::default();
+                session.park(ForRegisters(core));
+                assert_kernel_parity_with_session(
+                    &mut session,
+                    &slot,
+                    witness,
+                    &relation,
+                    &claims,
+                    &points,
+                    &challenges,
+                    input_claim,
+                    &round_challenges,
+                );
+                assert!(session.state::<ForRegisters>().is_none());
             }
         });
     }

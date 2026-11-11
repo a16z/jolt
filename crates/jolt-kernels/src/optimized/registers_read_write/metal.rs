@@ -6,6 +6,7 @@ use std::{
 };
 
 use crate::metal::ProofScratch;
+use crate::optimized::native_operands::{ForRegisters, SOURCE_HEADER};
 use jolt_akita::AkitaField as F;
 use jolt_field::Zero;
 use jolt_metal::runtime::BufferHeap;
@@ -49,6 +50,7 @@ impl MetalRegistersReadWrite {
         spec = spec.source("registers_codes", &format!(
             "#define REGISTER_RA_RS1 {RA_RS1}u\n#define REGISTER_RA_RS2 {RA_RS2}u\n#define REGISTER_WA_HOT {WA_HOT}u"
         ));
+        spec = spec.source("native_operands.metal", SOURCE_HEADER);
         spec = spec.source("registers_sparse.metal", include_str!("metal/sparse.metal"));
         for name in [
             "rw_native_message",
@@ -111,7 +113,23 @@ impl PrepareKernel<F, RegistersReadWriteChecking<F>> for MetalRegistersReadWrite
         let cycles = 1usize << dimensions.log_t();
         let access = witness.random_access();
         let prefix = CollectRegisterEntries::retained_cycles(witness, cycles)?;
-        let plan = NativeRows::memory_plan(prefix, dimensions.log_t(), self.tail_entries);
+        let shared = match (session.take::<ForRegisters>(), access.as_ref()) {
+            (Some(source), Some(access)) => {
+                NativeRows::take_shared(source, access, cycles, prefix)?
+            }
+            (Some(_), None) => {
+                return Err(KernelError::InvariantViolation {
+                    reason: "shared Registers source has no random-access witness",
+                })
+            }
+            (None, _) => None,
+        };
+        let plan = NativeRows::memory_plan(
+            prefix,
+            dimensions.log_t(),
+            self.tail_entries,
+            shared.as_ref().and_then(NativeRows::shared_bytes),
+        );
         let peak = plan.as_ref().map(|plan| plan.additional_peak);
         let admit = (5..=32).contains(&dimensions.log_t())
             && prefix
@@ -140,11 +158,13 @@ impl PrepareKernel<F, RegistersReadWriteChecking<F>> for MetalRegistersReadWrite
         };
         tracing::info!(
             native_registers = capacity,
+            shared_core = shared.is_some(),
             prefix,
             additional_peak_bytes = peak,
             "Metal registers source admission"
         );
         if !capacity {
+            drop(shared);
             return OptimizedRegistersReadWrite.prepare(session, witness, inputs);
         }
         let access = access.ok_or_else(|| compute_error(invalid("native source disappeared")))?;
@@ -152,7 +172,10 @@ impl PrepareKernel<F, RegistersReadWriteChecking<F>> for MetalRegistersReadWrite
             session,
             witness,
             inputs,
-            |_, _| NativeRows::capture(&self.gpu, &access, prefix),
+            |_, _| match shared {
+                Some(rows) => rows.collect_shared(),
+                None => NativeRows::capture(&self.gpu, &access, prefix),
+            },
         )?;
         let (cpu, seed) = match prepared {
             PreparedReadWrite::Cycle { kernel, seed } => (kernel, seed),

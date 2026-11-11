@@ -3,6 +3,7 @@ mod terms;
 pub(crate) use terms::InputTerms;
 
 use super::instruction_input::InstructionInputRow;
+use super::registers_read_write::RegisterCycleRow;
 use crate::KernelError;
 use bytemuck_derive::{Pod, Zeroable};
 use jolt_akita::AkitaField as F;
@@ -21,6 +22,7 @@ use std::sync::{Arc, Mutex};
 use tracing::Span;
 
 pub(crate) const SOURCE_HEADER: &str = include_str!("native.metal");
+const IMM_NEGATIVE: u32 = 31;
 const SOURCE_CAP: usize = 12 << 30;
 const SCRATCH_CAP: usize = 64 << 20;
 const _: () = assert!(size_of::<NativeCore>() == 64 && size_of::<NativeLookup>() == 24);
@@ -31,44 +33,77 @@ pub(crate) struct NativeCore {
     pub(crate) pc: u64,
     pub(crate) rs2: u64,
     pub(crate) rd: u64,
-    pub(crate) imm_lo: u64,
-    pub(crate) imm_hi: u64,
+    pub(crate) imm_abs: u64,
+    pub(crate) rd_pre: u64,
     pub(crate) lookup: u64,
     pub(crate) flags: u32,
-    reserved: u32,
+    registers: u32,
 }
 impl NativeCore {
-    pub(crate) fn pack(input: &InstructionInputRow, lookup: u64, product_flags: [bool; 5]) -> Self {
+    pub(crate) fn pack(
+        input: &InstructionInputRow,
+        lookup: u64,
+        product_flags: [bool; 5],
+        registers: RegisterCycleRow,
+    ) -> Result<Self, WitnessError> {
         let flags = input
             .flags()
             .into_iter()
             .chain(product_flags)
             .enumerate()
             .fold(0, |bits, (index, value)| bits | (u32::from(value) << index));
-        let imm = input.imm.0 as u128;
-        Self {
+        // JoltTraceRow checks this magnitude at construction. Keep the check
+        // here too: this adapter must never truncate a wider immediate.
+        let imm_abs = u64::try_from(input.imm.0.unsigned_abs()).map_err(|_| {
+            WitnessError::InvalidWitnessData {
+                label: "native Metal operands",
+                reason: "immediate magnitude exceeds the trace's u64 representation".into(),
+            }
+        })?;
+        let indices = [
+            registers.rs1.map_or(u8::MAX, |(index, _)| index),
+            registers.rs2.map_or(u8::MAX, |(index, _)| index),
+            registers.rd.map_or(u8::MAX, |(index, ..)| index),
+            0,
+        ];
+        Ok(Self {
             rs1: input.rs1_value.0,
             pc: input.unexpanded_pc.0,
             rs2: input.rs2_value.0,
             rd: input.rd_write_value.0,
-            imm_lo: imm as u64,
-            imm_hi: (imm >> 64) as u64,
+            imm_abs,
+            rd_pre: registers.rd.map_or(0, |(_, pre, _)| pre),
             lookup,
-            flags,
-            reserved: 0,
-        }
+            flags: flags | (u32::from(input.imm.0 < 0) << IMM_NEGATIVE),
+            registers: u32::from_le_bytes(indices),
+        })
     }
     pub(crate) fn operand(&self, column: u32) -> F {
         match column {
             0 => F::from_u64(self.rs1),
             1 => F::from_u64(self.pc),
             2 => F::from_u64(self.rs2),
-            3 => F::from_i128((u128::from(self.imm_lo) | (u128::from(self.imm_hi) << 64)) as i128),
+            3 => {
+                let value = i128::from(self.imm_abs);
+                F::from_i128(if self.flags & (1 << IMM_NEGATIVE) != 0 {
+                    -value
+                } else {
+                    value
+                })
+            }
             _ => F::from_u64(self.rd),
         }
     }
     pub(crate) fn product_flag(&self, index: usize) -> F {
         F::from_bool(self.flags & (1 << (index + 5)) != 0)
+    }
+    pub(crate) fn register_row(&self) -> RegisterCycleRow {
+        let [rs1, rs2, rd, _] = self.registers.to_le_bytes();
+        RegisterCycleRow {
+            rs1: (rs1 != u8::MAX).then_some((rs1, self.rs1)),
+            rs2: (rs2 != u8::MAX).then_some((rs2, self.rs2)),
+            rd: (rd != u8::MAX).then_some((rd, self.rd_pre, self.rd)),
+        }
     }
 }
 #[repr(C)]
@@ -106,7 +141,12 @@ impl WitnessBundle for NativeBundle {
             circuit[CircuitFlags::VirtualInstruction],
         ];
         Ok(Self {
-            core: NativeCore::pack(&input, output, product_flags),
+            core: NativeCore::pack(
+                &input,
+                output,
+                product_flags,
+                RegisterCycleRow::from_row(row, next, env)?,
+            )?,
             lookup: NativeLookup {
                 left,
                 right_lo: right as u64,
@@ -126,6 +166,10 @@ pub(crate) struct CoreSource {
     pub(crate) tail: NativeCore,
 }
 pub(crate) type SharedCore = Arc<Mutex<CoreSource>>;
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+pub(crate) struct ForRegisters(
+    #[cfg_attr(feature = "allocative", allocative(skip))] pub(crate) SharedCore,
+);
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 pub(crate) struct ForInput(
     #[cfg_attr(feature = "allocative", allocative(skip))] pub(crate) SharedCore,
@@ -260,5 +304,48 @@ pub(crate) fn compute_error(error: MetalError) -> SumcheckError<F> {
     SumcheckError::Compute {
         backend: "Metal native operands",
         reason: error.to_string(),
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "native encoding boundary oracle")]
+mod tests {
+    use super::*;
+    use jolt_witness::witnesses::{
+        Imm, InstructionFlag, RdWriteValue, Rs1Value, Rs2Value, UnexpandedPc,
+    };
+
+    #[test]
+    fn shared_core_preserves_immediate_and_register_boundaries() {
+        let registers = RegisterCycleRow {
+            rs1: Some((127, u64::MAX)),
+            rs2: None,
+            rd: Some((0, u64::MAX, 0)),
+        };
+        let mut input = InstructionInputRow {
+            is_rs1: InstructionFlag(true),
+            rs1_value: Rs1Value(u64::MAX),
+            is_pc: InstructionFlag(false),
+            unexpanded_pc: UnexpandedPc(1),
+            is_rs2: InstructionFlag(false),
+            rs2_value: Rs2Value(0),
+            is_imm: InstructionFlag(true),
+            imm: Imm(0),
+            is_rd: InstructionFlag(true),
+            rd_write_value: RdWriteValue(0),
+        };
+        for imm in [0, 1, -1, i128::from(u64::MAX), -i128::from(u64::MAX)] {
+            input.imm = Imm(imm);
+            let core = NativeCore::pack(&input, 37, [true; 5], registers).unwrap();
+            assert_eq!(core.operand(3), F::from_i128(imm));
+            assert_eq!(core.register_row(), registers);
+            for index in 0..5 {
+                assert_eq!(core.product_flag(index), F::one());
+            }
+        }
+        for imm in [i128::MIN, i128::MAX, i128::from(u64::MAX) + 1] {
+            input.imm = Imm(imm);
+            assert!(NativeCore::pack(&input, 37, [true; 5], registers).is_err());
+        }
     }
 }

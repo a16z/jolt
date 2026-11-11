@@ -1,3 +1,4 @@
+use crate::optimized::native_operands::{ForRegisters, NativeCore};
 use bytemuck_derive::{Pod, Zeroable};
 #[cfg(feature = "parallel")]
 use jolt_utils::FirstErrorLatch;
@@ -35,8 +36,12 @@ impl NativeRow {
     }
 }
 
-pub(super) struct NativeRows {
-    pub values: DeviceBuffer<NativeRow>,
+pub(super) enum NativeRows {
+    Captured(DeviceBuffer<NativeRow>),
+    Shared {
+        values: DeviceBuffer<NativeCore>,
+        rows: usize,
+    },
 }
 
 pub(super) struct MemoryPlan {
@@ -52,6 +57,7 @@ impl NativeRows {
         prefix: usize,
         log_t: usize,
         tail_entries: usize,
+        shared_bytes: Option<usize>,
     ) -> Option<MemoryPlan> {
         let claims_and_carry = prefix.checked_mul(3 * size_of::<Option<u8>>() + 16)?;
         let mut geometry = 0usize;
@@ -65,7 +71,7 @@ impl NativeRows {
         let base = claims_and_carry
             .checked_add(geometry)?
             .checked_add(64 << 20)?;
-        let native = prefix.checked_mul(size_of::<NativeRow>())?;
+        let native = shared_bytes.unwrap_or(prefix.checked_mul(size_of::<NativeRow>())?);
         let mut peak = native.checked_add(prefix.checked_mul(16)?)?;
         let cells = |width: usize| -> Option<usize> {
             Some(
@@ -101,9 +107,99 @@ impl NativeRows {
             .checked_mul(128usize.checked_add(size_of::<SparseEntry<F, F>>())?)?
             .checked_add(rows.checked_mul(64)?)?;
         Some(MemoryPlan {
-            additional_peak: base.checked_add(peak.max(handoff))?,
+            additional_peak: base
+                .checked_add(peak.max(handoff))?
+                .checked_sub(shared_bytes.unwrap_or(0))?,
             payload_bytes: peak,
             reused_increment_bytes: rows.checked_mul(size_of::<F>())?,
+        })
+    }
+
+    pub(super) fn take_shared(
+        source: ForRegisters,
+        access: &RandomAccessRows,
+        cycles: usize,
+        prefix: usize,
+    ) -> Result<Option<Self>, KernelError<F>> {
+        {
+            let core = source
+                .0
+                .lock()
+                .map_err(|_| compute_error(invalid("shared register source lock poisoned")))?;
+            if core.cycles != cycles || core.prefix < prefix || !core.identity.same_source(access) {
+                return Err(KernelError::InvariantViolation {
+                    reason: "Registers received a different native source/domain",
+                });
+            }
+        }
+        // Earlier stage owners normally retire before stage4. If a replaced
+        // slot retains one, decline before collecting any new claims or data.
+        let Ok(source) = Arc::try_unwrap(source.0) else {
+            return Ok(None);
+        };
+        let core = source
+            .into_inner()
+            .map_err(|_| compute_error(invalid("shared register source lock poisoned")))?;
+        Ok(Some(Self::Shared {
+            values: core.buffer,
+            rows: prefix,
+        }))
+    }
+
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Captured(values) => values.len(),
+            Self::Shared { rows, .. } => *rows,
+        }
+    }
+
+    pub(super) fn binding(&self) -> Binding<'_> {
+        match self {
+            Self::Captured(values) => Binding::buffer(values),
+            Self::Shared { values, .. } => Binding::buffer(values),
+        }
+    }
+
+    pub(super) fn shared_bytes(&self) -> Option<usize> {
+        match self {
+            Self::Captured(_) => None,
+            Self::Shared { values, .. } => Some(values.allocation_bytes()),
+        }
+    }
+
+    pub(super) fn shared(&self) -> u32 {
+        u32::from(matches!(self, Self::Shared { .. }))
+    }
+
+    #[tracing::instrument(skip_all, name = "metal_registers_shared_claims")]
+    pub(super) fn collect_shared(mut self) -> Result<CollectRegisterEntries<Self>, KernelError<F>> {
+        let Self::Shared { values, rows } = &mut self else {
+            return Err(KernelError::InvariantViolation {
+                reason: "shared claims require native core rows",
+            });
+        };
+        let source = &values.read().map_err(compute_error)?[..*rows];
+        let project = |core: &NativeCore| {
+            let row = core.register_row();
+            (
+                (
+                    row.rs1.map(|(index, _)| index),
+                    row.rs2.map(|(index, _)| index),
+                ),
+                (row.rd.map(|(index, ..)| index), row.write_increment()),
+            )
+        };
+        #[cfg(feature = "parallel")]
+        let ((rs1_indices, rs2_indices), (rd_indices, rd_inc)) =
+            source.par_iter().map(project).unzip();
+        #[cfg(not(feature = "parallel"))]
+        let ((rs1_indices, rs2_indices), (rd_indices, rd_inc)) = source.iter().map(project).unzip();
+        Ok(CollectRegisterEntries {
+            entries: self,
+            rs1_indices,
+            rs2_indices,
+            rd_indices,
+            rd_inc,
         })
     }
 
@@ -181,7 +277,7 @@ impl NativeRows {
         let values = unsafe { values.assume_init() }.map_err(compute_error)?;
         drop(span);
         Ok(CollectRegisterEntries {
-            entries: Self { values },
+            entries: Self::Captured(values),
             rs1_indices: rs1,
             rs2_indices: rs2,
             rd_indices: rd,
