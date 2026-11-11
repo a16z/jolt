@@ -1,10 +1,21 @@
-use bytemuck::NoUninit;
+use std::path::Path;
+
+use bytemuck::{CheckedBitPattern, NoUninit};
 
 use super::message::MessageBuffers;
 use super::*;
 
 use super::native::{MemoryPlan, NativeIncrements, NativeRows};
 use super::topology::{Topology, TopologyQueue};
+
+fn capture_register_buffer<T: CheckedBitPattern + NoUninit>(
+    root: &Path,
+    name: &str,
+    buffer: &mut DeviceBuffer<T>,
+) -> Result<(), MetalError> {
+    std::fs::write(root.join(name), bytemuck::cast_slice(buffer.read()?))
+        .map_err(|error| invalid(&format!("register capture: {error}")))
+}
 
 struct Native {
     entries: NativeRows,
@@ -606,11 +617,11 @@ impl DeviceCycle {
         if buffers.groups == 0 {
             return Ok([F::zero(); 3]);
         }
-        let ra_lut = DeviceBuffer::from_slice(&gpu.device, &self.ra_lut.values)?;
-        let wa_lut = DeviceBuffer::from_slice(&gpu.device, &self.wa_lut.values)?;
-        match &self.phase {
+        let mut ra_lut = DeviceBuffer::from_slice(&gpu.device, &self.ra_lut.values)?;
+        let mut wa_lut = DeviceBuffer::from_slice(&gpu.device, &self.wa_lut.values)?;
+        match &mut self.phase {
             Phase::Native(seed) => {
-                let raw_inc = seed
+                let mut raw_inc = seed
                     .raw_inc
                     .lock()
                     .map_err(|_| invalid("increment source lock poisoned"))?;
@@ -666,6 +677,61 @@ impl DeviceCycle {
                 }
                 let elapsed = batch.commit_and_wait()?;
                 let _ = span.record("gpu_s", elapsed.as_secs_f64());
+                if let Some(directory) = std::env::var_os("JOLT_CAPTURE_REGISTER_NATIVE") {
+                    let directory = Path::new(&directory);
+                    let root = directory.join(if first_message {
+                        "native-0"
+                    } else {
+                        "native-1"
+                    });
+                    std::fs::create_dir_all(&root)
+                        .map_err(|error| invalid(&format!("register capture: {error}")))?;
+                    if first_message {
+                        match &mut seed.entries {
+                            NativeRows::Captured {
+                                values,
+                                unused_core,
+                            } => {
+                                capture_register_buffer(&root, "0.bin", values)?;
+                                capture_register_buffer(&root, "9.bin", unused_core)?;
+                            }
+                            NativeRows::Shared {
+                                values,
+                                unused_rows,
+                                ..
+                            } => {
+                                capture_register_buffer(&root, "0.bin", unused_rows)?;
+                                capture_register_buffer(&root, "9.bin", values)?;
+                            }
+                        }
+                        capture_register_buffer(&root, "1.bin", &mut raw_inc)?;
+                    } else {
+                        // Both native messages read the same immutable seed and increments.
+                        for name in ["0.bin", "1.bin", "9.bin"] {
+                            std::fs::hard_link(
+                                directory.join("native-0").join(name),
+                                root.join(name),
+                            )
+                            .map_err(|error| invalid(&format!("register capture: {error}")))?;
+                        }
+                    }
+                    capture_register_buffer(&root, "2.bin", &mut ra_lut)?;
+                    capture_register_buffer(&root, "3.bin", &mut wa_lut)?;
+                    capture_register_buffer(&root, "4.bin", &mut buffers.e_in)?;
+                    capture_register_buffer(&root, "5.bin", &mut buffers.e_out)?;
+                    capture_register_buffer(&root, "6.bin", &mut buffers.partials)?;
+                    for (name, bytes) in [
+                        ("7.bin", bytemuck::bytes_of(&params)),
+                        ("8.bin", bytemuck::bytes_of(&first)),
+                        (
+                            "need-one.bin",
+                            bytemuck::bytes_of(&u32::from(weights.need_one)),
+                        ),
+                    ] {
+                        std::fs::write(root.join(name), bytes)
+                            .map_err(|error| invalid(&format!("register capture: {error}")))?;
+                    }
+                }
                 if first_message {
                     // SAFETY: the tracked geometry chain completed in the same
                     // batch as the first message before any topology publication.
