@@ -11,6 +11,7 @@ use jolt_metal::MetalError;
 use super::super::lazy_ra::ChunkIndexSource;
 use super::super::metal_ra::{DeviceRa, MetalRaFold, CPU_TAIL_ROWS};
 use super::super::metal_rows::ResidentInstructionRows;
+use super::categorical::pair_products;
 use super::*;
 
 const MIN_GPU_PREFIX: usize = 1 << 16;
@@ -26,7 +27,8 @@ impl MetalInstructionRa {
         }
         let spec = spec
             .source("lazy_product.metal", include_str!("lazy_product.metal"))
-            .instantiate::<AkitaField>("lazy_ra_product");
+            .instantiate::<AkitaField>("lazy_ra_product")
+            .instantiate::<AkitaField>("lazy_ra_categorical");
         let library = ShaderLibrary::compile(&device, &spec)?;
         Ok(Self(Arc::new(RaGpu {
             device,
@@ -158,6 +160,10 @@ impl MetalInstructionRaKernel {
                 "equality factors do not cover the prefix",
             )));
         }
+        let categorical = width == 1
+            && bits == 4
+            && self.device.is_none()
+            && std::env::var("JOLT_METAL_RA_CATEGORICAL").as_deref() != Ok("0");
         let need_zero = eq
             .round()
             .is_some_and(|round| round.linear_evals().0.is_zero())
@@ -167,6 +173,7 @@ impl MetalInstructionRaKernel {
             let span = tracing::info_span!(
                 "metal_instruction_ra_dispatch",
                 width,
+                categorical,
                 gpu_s = tracing::field::Empty
             );
             let _span = span.enter();
@@ -186,7 +193,16 @@ impl MetalInstructionRaKernel {
                 *out = u32::try_from(value)
                     .map_err(|_| compute_error(invalid("shape exceeds 32-bit indexing")))?;
             }
-            let flat: Vec<_> = tables.iter().flatten().copied().collect();
+            let flat: Vec<_> = if categorical {
+                tables
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .flat_map(|pair| pair_products(&pair[0], &pair[1]))
+                    .collect()
+            } else {
+                tables.iter().flatten().copied().collect()
+            };
             let placeholder = [AkitaField::zero()];
             let tables = DeviceBuffer::from_slice(
                 &self.gpu.device,
@@ -214,7 +230,11 @@ impl MetalInstructionRaKernel {
             let pipeline = self
                 .gpu
                 .library
-                .pipeline(&host_name::<AkitaField>("lazy_ra_product"))
+                .pipeline(&host_name::<AkitaField>(if categorical {
+                    "lazy_ra_categorical"
+                } else {
+                    "lazy_ra_product"
+                }))
                 .map_err(compute_error)?;
             let simd_width = pipeline.thread_execution_width();
             if simd_width == 0 {

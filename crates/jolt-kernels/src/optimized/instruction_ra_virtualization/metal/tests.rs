@@ -15,6 +15,7 @@ fn compact_ra_rounds_match_dense_multilinears_through_handoff() {
     for (bits, prefix, gamma, exceptional) in [
         (4, 33, 0, false),
         (4, 4093, 13, true),
+        (4, 4093, 13, false),
         (4, 0, 13, false),
         (8, 253, 13, true),
     ] {
@@ -29,12 +30,16 @@ fn compact_ra_rounds_match_dense_multilinears_through_handoff() {
             .collect();
         if exceptional {
             cycle_point[log_t - 2] = AkitaField::from_u64(1);
+            cycle_point[log_t - 1] = AkitaField::from_u64(1);
         }
         let tail = 0x9876_5432_10fe_dcba_7654_3210_9abc_def0_u128;
         let mut state = 901u128;
         let indices: Vec<_> = (0..cycles)
             .map(|row| {
-                state = state.wrapping_mul(0xda94_2042_e4dd_58b5).wrapping_add(1);
+                // Include constant, non-tail cycle pairs as well as changing pairs.
+                if row % 4 != 1 {
+                    state = state.wrapping_mul(0xda94_2042_e4dd_58b5).wrapping_add(1);
+                }
                 if row < prefix {
                     state
                 } else {

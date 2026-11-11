@@ -85,3 +85,86 @@ kernel void lazy_ra_product(
     Acc result4 = jolt::threadgroup_merge(sum4, scratch[4], lane, simdgroup, simdgroups, simdwidth);
     if (simdgroup == 0 && lane == 0) partials[5 * group + 4] = e_out[group] * result4.reduce();
 }
+
+// The CPU categorical evaluator supplies these same endpoint product tables.
+// Four reads give the quadratic at 0, 1, 2 and infinity.
+template <typename F>
+void ra_categorical_samples(device const F* table, uint low, uint high, uint radix, thread F* out) {
+    uint mask = radix - 1;
+    F ll = table[low], hh = table[high];
+    F lh = table[(low & ~mask) | (high & mask)];
+    F hl = table[(high & ~mask) | (low & mask)];
+    F leading = hh + ll - lh - hl;
+    F next = hh + leading;
+    out[0] = ll; out[1] = hh; out[2] = next + next - ll; out[3] = leading;
+}
+
+template <typename F>
+kernel void lazy_ra_categorical(
+    device const ulong4* indices [[buffer(0)]],
+    device const F* tables [[buffer(1)]],
+    device const F* e_in [[buffer(2)]],
+    device const F* e_out [[buffer(3)]],
+    device F* partials [[buffer(4)]],
+    constant LazyRaParams& p [[buffer(5)]],
+    constant ulong4& tail [[buffer(6)]],
+    device const F* dense [[buffer(7)]],
+    device const F* tails [[buffer(8)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint local [[thread_index_in_threadgroup]],
+    uint threads [[threads_per_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort simdgroup [[simdgroup_index_in_threadgroup]],
+    ushort simdgroups [[simdgroups_per_threadgroup]],
+    ushort simdwidth [[threads_per_simdgroup]]) {
+    using Acc = jolt::Accumulator<F>;
+    static_assert(Acc::CAPACITY >= 0xFFFFFFFFul, "group sums fit the accumulator");
+    threadgroup Acc scratch[5][32];
+    Acc sum0 = Acc::zero(), sum1 = Acc::zero(), sum2 = Acc::zero(), sum3 = Acc::zero(), sum4 = Acc::zero();
+    uint radix = 1u << p.chunk_bits;
+    for (uint inner = local; inner < p.in_len; inner += threads) {
+        ulong pair = ulong(group) * p.in_len + inner;
+        if (pair >= p.pairs) break;
+        F row0 = F::zero(), row1 = F::zero(), row2 = F::zero(), row3 = F::zero(), row4 = F::zero();
+        for (uint batch = 0; batch < p.active_virtuals; batch++) {
+            ulong2 lo = 2 * pair < p.prefix ? indices[2 * pair].xy : tail.xy;
+            ulong2 hi = 2 * pair + 1 < p.prefix ? indices[2 * pair + 1].xy : tail.xy;
+            uint column = 4 * batch;
+            uint llo = ra_chunk(lo, column, p) * radix + ra_chunk(lo, column + 1, p);
+            uint lhi = ra_chunk(hi, column, p) * radix + ra_chunk(hi, column + 1, p);
+            uint rlo = ra_chunk(lo, column + 2, p) * radix + ra_chunk(lo, column + 3, p);
+            uint rhi = ra_chunk(hi, column + 2, p) * radix + ra_chunk(hi, column + 3, p);
+            device const F* left_table = tables + 2 * batch * radix * radix;
+            device const F* right_table = left_table + radix * radix;
+            if (llo == lhi && rlo == rhi) {
+                F value = left_table[llo] * right_table[rlo];
+                row0 = row0 + value; row1 = row1 + value; row2 = row2 + value;
+                if (p.need_zero) row4 = row4 + value;
+            } else {
+                F left[4], right[4];
+                ra_categorical_samples(left_table, llo, lhi, radix, left);
+                ra_categorical_samples(right_table, rlo, rhi, radix, right);
+                F lnext = left[2] + left[3], rnext = right[2] + right[3];
+                F l3 = lnext + lnext - left[1], r3 = rnext + rnext - right[1];
+                row0 = row0 + left[1] * right[1];
+                row1 = row1 + left[2] * right[2];
+                row2 = row2 + l3 * r3;
+                row3 = row3 + left[3] * right[3];
+                if (p.need_zero) row4 = row4 + left[0] * right[0];
+            }
+        }
+        F weight = e_in[inner];
+        sum0.fmadd(weight, row0); sum1.fmadd(weight, row1); sum2.fmadd(weight, row2); sum3.fmadd(weight, row3);
+        if (p.need_zero) sum4.fmadd(weight, row4);
+    }
+    Acc result0 = jolt::threadgroup_merge(sum0, scratch[0], lane, simdgroup, simdgroups, simdwidth);
+    if (simdgroup == 0 && lane == 0) partials[5 * group + 0] = e_out[group] * result0.reduce();
+    Acc result1 = jolt::threadgroup_merge(sum1, scratch[1], lane, simdgroup, simdgroups, simdwidth);
+    if (simdgroup == 0 && lane == 0) partials[5 * group + 1] = e_out[group] * result1.reduce();
+    Acc result2 = jolt::threadgroup_merge(sum2, scratch[2], lane, simdgroup, simdgroups, simdwidth);
+    if (simdgroup == 0 && lane == 0) partials[5 * group + 2] = e_out[group] * result2.reduce();
+    Acc result3 = jolt::threadgroup_merge(sum3, scratch[3], lane, simdgroup, simdgroups, simdwidth);
+    if (simdgroup == 0 && lane == 0) partials[5 * group + 3] = e_out[group] * result3.reduce();
+    Acc result4 = jolt::threadgroup_merge(sum4, scratch[4], lane, simdgroup, simdgroups, simdwidth);
+    if (simdgroup == 0 && lane == 0) partials[5 * group + 4] = e_out[group] * result4.reduce();
+}

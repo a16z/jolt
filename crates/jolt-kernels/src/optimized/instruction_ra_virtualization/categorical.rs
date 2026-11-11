@@ -8,6 +8,12 @@ use super::super::lazy_ra::ChunkIndexSource;
 use super::{LazyFoldedRa, OptimizedInstructionRaVirtualizationKernel};
 use jolt_field::{Accumulator, JoltField};
 
+pub(super) fn pair_products<F: JoltField>(left: &[F], right: &[F]) -> Vec<F> {
+    left.iter()
+        .flat_map(|a| right.iter().map(|b| *a * *b))
+        .collect()
+}
+
 struct Quartet<F> {
     products: [Vec<F>; 2],
     tail_index: usize,
@@ -67,10 +73,7 @@ impl<F: JoltField> OptimizedInstructionRaVirtualizationKernel<F> {
                 let shift = (source.num_columns() - 4 * (g + 1)) * bits;
                 Quartet {
                     products: std::array::from_fn(|pair| {
-                        tables[2 * pair]
-                            .iter()
-                            .flat_map(|a| tables[2 * pair + 1].iter().map(|b| *a * *b))
-                            .collect()
+                        pair_products(&tables[2 * pair], &tables[2 * pair + 1])
                     }),
                     tail_index: ((tail_index >> shift) & group_mask) as usize,
                     tail_value: folded_ra.tail_values()[4 * g..4 * g + 4]
