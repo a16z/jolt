@@ -60,16 +60,16 @@ pub mod hamming_weight_claim_reduction;
 pub mod inc_claim_reduction;
 pub mod instruction_claim_reduction;
 pub mod instruction_input;
-#[cfg(feature = "metal")]
-pub(crate) mod native_operands;
 pub mod instruction_ra_virtualization;
 pub mod instruction_read_raf;
 mod lazy_ra;
 #[cfg(feature = "metal")]
-mod metal_rows;
-mod one_hot_histograms;
-#[cfg(feature = "metal")]
 pub(crate) mod metal_histograms;
+#[cfg(feature = "metal")]
+mod metal_rows;
+#[cfg(feature = "metal")]
+pub(crate) mod native_operands;
+mod one_hot_histograms;
 #[cfg(not(feature = "akita"))]
 pub mod opening;
 pub mod precommitted_reduction;
