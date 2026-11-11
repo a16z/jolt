@@ -170,6 +170,16 @@ impl PrepareKernel<F, RegistersReadWriteChecking<F>> for MetalRegistersReadWrite
             return OptimizedRegistersReadWrite.prepare(session, witness, inputs);
         }
         let access = access.ok_or_else(|| compute_error(invalid("native source disappeared")))?;
+        let oracle = OptimizedRegistersReadWrite.prepare(
+            &mut ProofSession::default(),
+            witness,
+            ProverInputs {
+                relation: inputs.relation,
+                claims: inputs.claims,
+                points: inputs.points,
+                challenges: inputs.challenges,
+            },
+        )?;
         let prepared = OptimizedRegistersReadWrite::prepare_with_collector(
             session,
             witness,
@@ -213,6 +223,7 @@ impl PrepareKernel<F, RegistersReadWriteChecking<F>> for MetalRegistersReadWrite
         }
         Ok(Box::new(MetalRegisterKernel {
             cpu,
+            oracle,
             device: Some(device),
             gpu: Arc::clone(&self.gpu),
             tail_entries: self.tail_entries,
@@ -224,12 +235,18 @@ impl PrepareKernel<F, RegistersReadWriteChecking<F>> for MetalRegistersReadWrite
 struct MetalRegisterKernel {
     cpu: Box<ReadWriteKernel<F>>,
     #[cfg_attr(feature = "allocative", allocative(skip))]
+    oracle: Box<dyn SumcheckKernel<F, Relation = RegistersReadWriteChecking<F>>>,
+    #[cfg_attr(feature = "allocative", allocative(skip))]
     device: Option<DeviceCycle>,
     #[cfg_attr(feature = "allocative", allocative(skip))]
     gpu: Arc<RegisterGpu>,
     tail_entries: usize,
 }
 
+#[expect(
+    clippy::print_stderr,
+    reason = "temporary CPU register oracle diagnostic"
+)]
 impl ProveRounds<F> for MetalRegisterKernel {
     fn num_rounds(&self) -> usize {
         self.cpu.num_rounds()
@@ -241,6 +258,7 @@ impl ProveRounds<F> for MetalRegisterKernel {
         round: usize,
         claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+        let expected = self.oracle.prove_round(bind, round, claim);
         let mut fused_message = None;
         if let Some(r) = bind {
             if let Some(device) = self.device.take() {
@@ -275,17 +293,27 @@ impl ProveRounds<F> for MetalRegisterKernel {
             ),
             (None, None) => None,
         };
-        match message {
+        let actual = match message {
             Some([q0, leading, q1]) => {
                 self.cpu
                     .gruen
                     .checked_cubic(q0, leading, claim, round, || q1)
             }
             None => self.cpu.prove_round(None, round, claim),
+        };
+        eprintln!("REGISTER_ORACLE round={round} expected={expected:?} actual={actual:?}");
+        let expected = expected?;
+        let actual = actual?;
+        if actual != expected {
+            return Err(compute_error(invalid(
+                "diagnostic CPU oracle round mismatch",
+            )));
         }
+        Ok(actual)
     }
 
     fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
+        self.oracle.finish_rounds(bind)?;
         self.cpu.finish_rounds(bind)
     }
 }
