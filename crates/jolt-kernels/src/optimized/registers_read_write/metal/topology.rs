@@ -93,6 +93,7 @@ impl TopologyQueue {
                     Binding::buffer(&level.offsets),
                     Binding::buffer(&level.counts),
                     Binding::value(&level.params),
+                    native.core_binding(),
                 ],
                 (level.params[1] as usize)
                     .div_ceil(THREADS)

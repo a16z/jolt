@@ -435,6 +435,7 @@ impl DeviceCycle {
                         Binding::value(&params),
                         Binding::value(&first),
                         Binding::value(&r),
+                        seed.entries.core_binding(),
                     ],
                     buffers.groups * THREADS,
                 )?;
@@ -633,6 +634,7 @@ impl DeviceCycle {
                     Binding::buffer(&buffers.partials),
                     Binding::value(&params),
                     Binding::value(&first),
+                    seed.entries.core_binding(),
                 ];
                 if seed.first.is_none() {
                     let span = tracing::info_span!(

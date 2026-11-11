@@ -7,12 +7,13 @@ struct RegisterSparseBindParams { uint rows, out_rows, inc_len, direct, out_dire
 struct RegisterSparseMessageParams { uint rows, pairs, in_len, inc_len, direct, need_one; };
 
 struct RegisterNative { ulong rs1, rs2, rd_pre, rd_post, meta; };
-RegisterNative register_load(device const uchar* rows, uint row, uint shared) {
-    if (shared) {
-        NativeCore core = reinterpret_cast<device const NativeCore*>(rows)[row];
+struct RegisterSource { device const RegisterNative* rows; device const NativeCore* core; uint shared; };
+RegisterNative register_load(RegisterSource source, uint row) {
+    if (source.shared) {
+        NativeCore core = source.core[row];
         return {core.rs1, core.rs2, core.rd_pre, core.rd, ulong(core.registers)};
     }
-    return reinterpret_cast<device const RegisterNative*>(rows)[row];
+    return source.rows[row];
 }
 uint register_index(device const ushort* offsets, device const uint* bases, uint row) {
     return bases[row / 256u] + uint(offsets[row]);
@@ -59,10 +60,10 @@ F register_raw_inc(device const ulong2* raw, uint count, uint row) {
     return F::from_u64(value.x) + F::from_i64(long(value.y)) * F{uint4(0, 0, 1, 0)};
 }
 template <typename F>
-RegisterCell<F> register_native_cell(device const uchar* rows, uint count, uint row, uint col, uint shared) {
+RegisterCell<F> register_native_cell(RegisterSource rows, uint count, uint row, uint col) {
     RegisterCell<F> cell = register_empty<F>();
     if (row >= count) return cell;
-    RegisterNative native = register_load(rows, row, shared);
+    RegisterNative native = register_load(rows, row);
     bool rs1 = uint(native.meta & 255ul) == col;
     bool rs2 = uint((native.meta >> 8) & 255ul) == col;
     bool rd = uint((native.meta >> 16) & 255ul) == col;
@@ -92,9 +93,9 @@ RegisterCell<F> register_bind_cell(RegisterCell<F> even, RegisterCell<F> odd, F 
     return out;
 }
 template <typename F>
-RegisterCell<F> register_native_pair(device const uchar* rows, uint count, uint row, uint col, F r, uint shared) {
-    return register_bind_cell(register_native_cell<F>(rows,count,row,col,shared),
-        register_native_cell<F>(rows,count,row+1,col,shared), r, 2, 1, false);
+RegisterCell<F> register_native_pair(RegisterSource rows, uint count, uint row, uint col, F r) {
+    return register_bind_cell(register_native_cell<F>(rows,count,row,col),
+        register_native_cell<F>(rows,count,row+1,col), r, 2, 1, false);
 }
 template <typename F>
 RegisterCell<F> register_sparse_cell(
@@ -128,14 +129,15 @@ void register_pair_evals(RegisterCell<F> even, RegisterCell<F> odd, F inc0, F in
 
 template <typename F>
 kernel void rw_native_message(
-    device const uchar* rows [[buffer(0)]], device const ulong2* raw_inc [[buffer(1)]],
+    device const RegisterNative* rows [[buffer(0)]], device const ulong2* raw_inc [[buffer(1)]],
     device const F* ra_lut [[buffer(2)]], device const F* wa_lut [[buffer(3)]],
     device const F* e_in [[buffer(4)]], device const F* e_out [[buffer(5)]],
     device F* partials [[buffer(6)]], constant RegisterSeedMessageParams& p [[buffer(7)]],
-    constant F& r1 [[buffer(8)]], uint group [[threadgroup_position_in_grid]],
+    constant F& r1 [[buffer(8)]], device const NativeCore* core [[buffer(9)]], uint group [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]],
     ushort simdgroup [[simdgroup_index_in_threadgroup]], ushort simdgroups [[simdgroups_per_threadgroup]],
     ushort simdwidth [[threads_per_simdgroup]]) {
+    RegisterSource source = {rows, core, p.shared};
     using Acc = jolt::Accumulator<F>;
     threadgroup Acc scratch[3][8];
     Acc sums[3] = {Acc::zero(),Acc::zero(),Acc::zero()};
@@ -145,7 +147,7 @@ kernel void rw_native_message(
         uint start=pair*(p.first_bound?4u:2u);
         uint count=p.first_bound?4u:2u;
         uint4 mask=uint4(0);
-        for(uint i=0;i<count;i++) if(start+i<p.rows) mask|=register_native_mask(register_load(rows,start+i,p.shared));
+        for(uint i=0;i<count;i++) if(start+i<p.rows) mask|=register_native_mask(register_load(source,start+i));
         F inc0=register_raw_inc<F>(raw_inc,p.inc_len,start);
         F inc1=register_raw_inc<F>(raw_inc,p.inc_len,start+1);
         if(p.first_bound) {
@@ -157,11 +159,11 @@ kernel void rw_native_message(
             uint col=register_next(mask);
             RegisterCell<F> even,odd;
             if(p.first_bound) {
-                even=register_native_pair<F>(rows,p.rows,start,col,r1,p.shared);
-                odd=register_native_pair<F>(rows,p.rows,start+2,col,r1,p.shared);
+                even=register_native_pair<F>(source,p.rows,start,col,r1);
+                odd=register_native_pair<F>(source,p.rows,start+2,col,r1);
             } else {
-                even=register_native_cell<F>(rows,p.rows,start,col,p.shared);
-                odd=register_native_cell<F>(rows,p.rows,start+1,col,p.shared);
+                even=register_native_cell<F>(source,p.rows,start,col);
+                odd=register_native_cell<F>(source,p.rows,start+1,col);
             }
             even.ra=ra_lut[even.ra_code];even.wa=wa_lut[even.wa_code];
             odd.ra=ra_lut[odd.ra_code];odd.wa=wa_lut[odd.wa_code];
@@ -180,17 +182,18 @@ kernel void rw_native_message(
 // tile has at most32768 cells even with all128 registers, so ushort offsets fit.
 template <typename F>
 kernel void rw_native_geometry(
-    device const uchar* native [[buffer(0)]], device const uint4* previous [[buffer(1)]],
+    device const RegisterNative* native [[buffer(0)]], device const uint4* previous [[buffer(1)]],
     device uint4* masks [[buffer(2)]], device ushort* offsets [[buffer(3)]],
-    device uint* counts [[buffer(4)]], constant RegisterGeometryParams& p [[buffer(5)]],
+    device uint* counts [[buffer(4)]], constant RegisterGeometryParams& p [[buffer(5)]], device const NativeCore* core [[buffer(6)]],
     uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]], ushort simdgroup [[simdgroup_index_in_threadgroup]]) {
+    RegisterSource source = {native, core, uint(p.native==2)};
     uint row=group*256+tid;
     uint4 mask=uint4(0);
     if(row<p.output_rows) {
         uint width=p.native?4u:2u;
         for(uint i=0;i<width;i++) if(row*width+i<p.input_rows) {
-            if(p.native) mask|=register_native_mask(register_load(native,row*width+i,uint(p.native==2)));
+            if(p.native) mask|=register_native_mask(register_load(source,row*width+i));
             else mask|=previous[row*width+i];
         }
     }
@@ -224,17 +227,18 @@ void register_store_sparse(RegisterCell<F> cell, uint index, bool direct,
 
 template <typename F>
 kernel void rw_native_bind_message(
-    device const uchar* native [[buffer(0)]], device const ulong2* raw_inc [[buffer(1)]],
+    device const RegisterNative* native [[buffer(0)]], device const ulong2* raw_inc [[buffer(1)]],
     device const uint4* masks [[buffer(2)]], device const ushort* offsets [[buffer(3)]],
     device const uint* bases [[buffer(4)]], device F* values [[buffer(5)]],
     device ulong2* boundaries [[buffer(6)]], device uint* codes [[buffer(7)]], device F* inc [[buffer(8)]],
     device const F* ra_lut [[buffer(9)]], device const F* wa_lut [[buffer(10)]],
     device const F* e_in [[buffer(11)]], device const F* e_out [[buffer(12)]],
     device F* partials [[buffer(13)]], constant RegisterNativeBindParams& p [[buffer(14)]],
-    constant F& r1 [[buffer(15)]], constant F& r2 [[buffer(16)]],
+    constant F& r1 [[buffer(15)]], constant F& r2 [[buffer(16)]], device const NativeCore* core [[buffer(17)]],
     uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]], ushort simdgroup [[simdgroup_index_in_threadgroup]],
     ushort simdgroups [[simdgroups_per_threadgroup]], ushort simdwidth [[threads_per_simdgroup]]) {
+    RegisterSource source = {native, core, p.shared};
     using Acc=jolt::Accumulator<F>;
     static_assert(Acc::CAPACITY>=256ul,"128 columns contribute at most256 products");
     threadgroup Acc scratch[3][8];
@@ -259,8 +263,8 @@ kernel void rw_native_bind_message(
             RegisterCell<F> cells[2];
             for(uint side=0;side<2;side++) {
                 uint row=2*pair+side;
-                RegisterCell<F> a=register_native_pair<F>(native,p.rows,4*row,col,r1,p.shared);
-                RegisterCell<F> b=register_native_pair<F>(native,p.rows,4*row+2,col,r1,p.shared);
+                RegisterCell<F> a=register_native_pair<F>(source,p.rows,4*row,col,r1);
+                RegisterCell<F> b=register_native_pair<F>(source,p.rows,4*row+2,col,r1);
                 RegisterCell<F> cell=register_bind_cell(a,b,r2,4,2,false);
                 if(cell.present) {
                     uint4 mask=side==0?low_mask:high_mask;

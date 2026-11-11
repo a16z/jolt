@@ -37,10 +37,14 @@ impl NativeRow {
 }
 
 pub(super) enum NativeRows {
-    Captured(DeviceBuffer<NativeRow>),
+    Captured {
+        values: DeviceBuffer<NativeRow>,
+        unused_core: DeviceBuffer<NativeCore>,
+    },
     Shared {
         values: DeviceBuffer<NativeCore>,
         rows: usize,
+        unused_rows: DeviceBuffer<NativeRow>,
     },
 }
 
@@ -117,6 +121,7 @@ impl NativeRows {
 
     pub(super) fn take_shared(
         source: ForRegisters,
+        device: &Device,
         access: &RandomAccessRows,
         cycles: usize,
         prefix: usize,
@@ -143,26 +148,34 @@ impl NativeRows {
         Ok(Some(Self::Shared {
             values: core.buffer,
             rows: prefix,
+            unused_rows: DeviceBuffer::zeroed(device, 1).map_err(compute_error)?,
         }))
     }
 
     pub(super) fn len(&self) -> usize {
         match self {
-            Self::Captured(values) => values.len(),
+            Self::Captured { values, .. } => values.len(),
             Self::Shared { rows, .. } => *rows,
         }
     }
 
     pub(super) fn binding(&self) -> Binding<'_> {
         match self {
-            Self::Captured(values) => Binding::buffer(values),
+            Self::Captured { values, .. } => Binding::buffer(values),
+            Self::Shared { unused_rows, .. } => Binding::buffer(unused_rows),
+        }
+    }
+
+    pub(super) fn core_binding(&self) -> Binding<'_> {
+        match self {
+            Self::Captured { unused_core, .. } => Binding::buffer(unused_core),
             Self::Shared { values, .. } => Binding::buffer(values),
         }
     }
 
     pub(super) fn shared_bytes(&self) -> Option<usize> {
         match self {
-            Self::Captured(_) => None,
+            Self::Captured { .. } => None,
             Self::Shared { values, .. } => Some(values.allocation_bytes()),
         }
     }
@@ -173,7 +186,7 @@ impl NativeRows {
 
     #[tracing::instrument(skip_all, name = "metal_registers_shared_claims")]
     pub(super) fn collect_shared(mut self) -> Result<CollectRegisterEntries<Self>, KernelError<F>> {
-        let Self::Shared { values, rows } = &mut self else {
+        let Self::Shared { values, rows, .. } = &mut self else {
             return Err(KernelError::InvariantViolation {
                 reason: "shared claims require native core rows",
             });
@@ -277,7 +290,10 @@ impl NativeRows {
         let values = unsafe { values.assume_init() }.map_err(compute_error)?;
         drop(span);
         Ok(CollectRegisterEntries {
-            entries: Self::Captured(values),
+            entries: Self::Captured {
+                values,
+                unused_core: DeviceBuffer::zeroed(&gpu.device, 1).map_err(compute_error)?,
+            },
             rs1_indices: rs1,
             rs2_indices: rs2,
             rd_indices: rd,

@@ -115,7 +115,7 @@ impl PrepareKernel<F, RegistersReadWriteChecking<F>> for MetalRegistersReadWrite
         let prefix = CollectRegisterEntries::retained_cycles(witness, cycles)?;
         let shared = match (session.take::<ForRegisters>(), access.as_ref()) {
             (Some(source), Some(access)) => {
-                NativeRows::take_shared(source, access, cycles, prefix)?
+                NativeRows::take_shared(source, &self.gpu.device, access, cycles, prefix)?
             }
             (Some(_), None) => {
                 return Err(KernelError::InvariantViolation {
