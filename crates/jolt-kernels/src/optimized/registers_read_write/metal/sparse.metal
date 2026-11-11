@@ -176,20 +176,24 @@ kernel void rw_native_message(
         }
         Acc inner[samples];
         for (uint k = 0; k < samples; k++) inner[k] = Acc::zero();
-        while(register_any(mask)) {
-            uint col=register_next(mask);
-            RegisterCell<F> even,odd;
-            if(p.first_bound) {
-                even=register_native_pair<F>(source,p.rows,start,col,r1);
-                odd=register_native_pair<F>(source,p.rows,start+2,col,r1);
-            } else {
-                even=register_native_cell<F>(source,p.rows,start,col);
-                odd=register_native_cell<F>(source,p.rows,start+1,col);
+        // Three columns per input row bound the traversal. Uniform loop exit
+        // avoids the live-accumulator zeroing seen in validated divergent replays.
+        for (uint column_index = 0; column_index < 3 * count; column_index++) {
+            if (register_any(mask)) {
+                uint col=register_next(mask);
+                RegisterCell<F> even,odd;
+                if(p.first_bound) {
+                    even=register_native_pair<F>(source,p.rows,start,col,r1);
+                    odd=register_native_pair<F>(source,p.rows,start+2,col,r1);
+                } else {
+                    even=register_native_cell<F>(source,p.rows,start,col);
+                    odd=register_native_cell<F>(source,p.rows,start+1,col);
+                }
+                even.ra=ra_lut[even.ra_code];even.wa=wa_lut[even.wa_code];
+                odd.ra=ra_lut[odd.ra_code];odd.wa=wa_lut[odd.wa_code];
+                if constexpr (AtOne) register_pair_one(even, odd, inc1, inner[0]);
+                else register_pair_evals(even, odd, inc0, inc1, false, inner);
             }
-            even.ra=ra_lut[even.ra_code];even.wa=wa_lut[even.wa_code];
-            odd.ra=ra_lut[odd.ra_code];odd.wa=wa_lut[odd.wa_code];
-            if constexpr (AtOne) register_pair_one(even, odd, inc1, inner[0]);
-            else register_pair_evals(even, odd, inc0, inc1, false, inner);
         }
         F weight=e_in[pair%p.in_len]*e_out[pair/p.in_len];
         for(uint k=0;k<samples;k++) sums[k].fmadd(weight,inner[k].reduce());
