@@ -620,15 +620,9 @@ impl DeviceCycle {
                     u32_shape(weights.e_in.len())?,
                     u32_shape(raw_inc.len())?,
                     u32::from(seed.first.is_some()),
-                    u32::from(weights.need_one),
                     seed.entries.shared(),
                 ];
                 let first = seed.first.unwrap_or_else(F::zero);
-                let name = if weights.need_one {
-                    "rw_native_message_one"
-                } else {
-                    "rw_native_message"
-                };
                 let bindings = [
                     seed.entries.binding(),
                     Binding::buffer(&*raw_inc),
@@ -641,25 +635,43 @@ impl DeviceCycle {
                     Binding::value(&first),
                     seed.entries.core_binding(),
                 ];
-                if seed.first.is_none() {
-                    let span = tracing::info_span!(
-                        "metal_registers_dispatch",
-                        kernel = "rw_native_message_geometry",
-                        gpu_s = tracing::field::Empty
-                    )
-                    .entered();
-                    let mut batch = Batch::new(&gpu.device)?;
-                    gpu.encode(&mut batch, name, &bindings, buffers.groups * THREADS)?;
+                let first_message = seed.first.is_none();
+                let span = tracing::info_span!(
+                    "metal_registers_dispatch",
+                    kernel = if first_message {
+                        "rw_native_message_geometry"
+                    } else {
+                        "rw_native_message"
+                    },
+                    gpu_s = tracing::field::Empty
+                )
+                .entered();
+                let mut batch = Batch::new(&gpu.device)?;
+                gpu.encode(
+                    &mut batch,
+                    "rw_native_message",
+                    &bindings,
+                    buffers.groups * THREADS,
+                )?;
+                if weights.need_one {
+                    gpu.encode(
+                        &mut batch,
+                        "rw_native_message_one",
+                        &bindings,
+                        buffers.groups * THREADS,
+                    )?;
+                }
+                if first_message {
                     self.topology.encode(gpu, &mut batch, &seed.entries)?;
-                    let elapsed = batch.commit_and_wait()?;
-                    let _ = span.record("gpu_s", elapsed.as_secs_f64());
+                }
+                let elapsed = batch.commit_and_wait()?;
+                let _ = span.record("gpu_s", elapsed.as_secs_f64());
+                if first_message {
                     // SAFETY: the tracked geometry chain completed in the same
                     // batch as the first message before any topology publication.
                     unsafe {
                         self.topology.complete(gpu)?;
                     }
-                } else {
-                    gpu.dispatch(name, &bindings, buffers.groups * THREADS)?;
                 }
             }
             Phase::Sparse(state) => {

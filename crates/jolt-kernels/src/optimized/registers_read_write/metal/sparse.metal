@@ -9,7 +9,7 @@ void register_finish_sample(thread jolt::Accumulator<F>* sums, threadgroup jolt:
 
 // Field order matches each host u32 parameter array. Struct references expose
 // the complete inline argument size to Metal reflection.
-struct RegisterSeedMessageParams { uint rows, pairs, in_len, inc_len, first_bound, need_one, shared; };
+struct RegisterSeedMessageParams { uint rows, pairs, in_len, inc_len, first_bound, shared; };
 struct RegisterNativeBindParams { uint rows, out_rows, inc_len, pairs, in_len, need_one, shared; };
 struct RegisterGeometryParams { uint input_rows, output_rows, native; };
 struct RegisterSparseBindParams { uint rows, out_rows, inc_len, direct, out_direct, ra_bits, wa_bits; };
@@ -126,6 +126,13 @@ RegisterCell<F> register_sparse_cell(
     return cell;
 }
 template <typename F>
+void register_pair_one(RegisterCell<F> even, RegisterCell<F> odd, F inc1,
+    thread jolt::Accumulator<F>& sum) {
+    if (!even.present && !odd.present) return;
+    F high = odd.present ? odd.val : F::from_u64(even.next);
+    sum.fmadd(odd.ra, high); sum.fmadd(odd.wa, high + inc1);
+}
+template <typename F>
 void register_pair_evals(RegisterCell<F> even, RegisterCell<F> odd, F inc0, F inc1, bool need_one, thread jolt::Accumulator<F>* sums) {
     if (!even.present && !odd.present) return;
     F low = even.present ? even.val : F::from_u64(odd.prev);
@@ -133,13 +140,12 @@ void register_pair_evals(RegisterCell<F> even, RegisterCell<F> odd, F inc0, F in
     F dv = high - low, dra = odd.ra - even.ra, dwa = odd.wa - even.wa;
     sums[0].fmadd(even.ra, low); sums[0].fmadd(even.wa, low + inc0);
     sums[1].fmadd(dra, dv); sums[1].fmadd(dwa, dv + inc1 - inc0);
-    if (need_one) { sums[2].fmadd(odd.ra, high); sums[2].fmadd(odd.wa, high + inc1); }
+    if (need_one) register_pair_one(even, odd, inc1, sums[2]);
 }
 
-// Keep the exceptional third sample out of the ordinary native message's
-// live accumulator state. The dynamic variant produces incorrect leading terms
-// in the full-size M5 shader-validation replay.
-template <typename F, bool NeedOne>
+// Separate the exceptional at-one sample so each specialization keeps at most
+// two sample accumulators live, including under shader instrumentation.
+template <typename F, bool AtOne>
 kernel void rw_native_message(
     device const RegisterNative* rows [[buffer(0)]], device const ulong2* raw_inc [[buffer(1)]],
     device const F* ra_lut [[buffer(2)]], device const F* wa_lut [[buffer(3)]],
@@ -151,8 +157,10 @@ kernel void rw_native_message(
     ushort simdwidth [[threads_per_simdgroup]]) {
     RegisterSource source = {rows, core, p.shared};
     using Acc = jolt::Accumulator<F>;
-    threadgroup Acc scratch[3][8];
-    Acc sums[3] = {Acc::zero(),Acc::zero(),Acc::zero()};
+    constexpr uint samples = AtOne ? 1 : 2;
+    threadgroup Acc scratch[samples][8];
+    Acc sums[samples];
+    for (uint k = 0; k < samples; k++) sums[k] = Acc::zero();
     for (uint task=tid;task<1024;task+=256) {
         uint pair=group*1024+task;
         if (pair>=p.pairs) break;
@@ -166,7 +174,8 @@ kernel void rw_native_message(
             F inc2=register_raw_inc<F>(raw_inc,p.inc_len,start+2),inc3=register_raw_inc<F>(raw_inc,p.inc_len,start+3);
             inc0=inc0+r1*(inc1-inc0); inc1=inc2+r1*(inc3-inc2);
         }
-        Acc inner[3]={Acc::zero(),Acc::zero(),Acc::zero()};
+        Acc inner[samples];
+        for (uint k = 0; k < samples; k++) inner[k] = Acc::zero();
         while(register_any(mask)) {
             uint col=register_next(mask);
             RegisterCell<F> even,odd;
@@ -179,14 +188,16 @@ kernel void rw_native_message(
             }
             even.ra=ra_lut[even.ra_code];even.wa=wa_lut[even.wa_code];
             odd.ra=ra_lut[odd.ra_code];odd.wa=wa_lut[odd.wa_code];
-            register_pair_evals(even,odd,inc0,inc1,NeedOne,inner);
+            if constexpr (AtOne) register_pair_one(even, odd, inc1, inner[0]);
+            else register_pair_evals(even, odd, inc0, inc1, false, inner);
         }
         F weight=e_in[pair%p.in_len]*e_out[pair/p.in_len];
-        for(uint k=0;k<3;k++) sums[k].fmadd(weight,inner[k].reduce());
+        for(uint k=0;k<samples;k++) sums[k].fmadd(weight,inner[k].reduce());
     }
-    register_finish_sample<0>(sums, scratch[0], partials, group, lane, simdgroup, simdgroups, simdwidth);
-    register_finish_sample<1>(sums, scratch[1], partials, group, lane, simdgroup, simdgroups, simdwidth);
-    register_finish_sample<2>(sums, scratch[2], partials, group, lane, simdgroup, simdgroups, simdwidth);
+    register_finish_sample<0>(sums, scratch[0], AtOne ? partials + 2 : partials,
+        group, lane, simdgroup, simdgroups, simdwidth);
+    if constexpr (!AtOne)
+        register_finish_sample<1>(sums, scratch[1], partials, group, lane, simdgroup, simdgroups, simdwidth);
 }
 
 // Challenge-independent unions use donor tile-local geometry. Every256-row
