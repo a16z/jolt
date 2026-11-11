@@ -192,21 +192,47 @@ impl NativeRows {
             });
         };
         let source = &values.read().map_err(compute_error)?[..*rows];
-        let project = |core: &NativeCore| {
-            let row = core.register_row();
-            (
-                (
-                    row.rs1.map(|(index, _)| index),
-                    row.rs2.map(|(index, _)| index),
-                ),
-                (row.rd.map(|(index, ..)| index), row.write_increment()),
-            )
-        };
+        let prefix = source.len();
+        let mut rs1_indices = Vec::with_capacity(prefix);
+        let mut rs2_indices = Vec::with_capacity(prefix);
+        let mut rd_indices = Vec::with_capacity(prefix);
+        let mut rd_inc = Vec::with_capacity(prefix);
         #[cfg(feature = "parallel")]
-        let ((rs1_indices, rs2_indices), (rd_indices, rd_inc)) =
-            source.par_iter().map(project).unzip();
+        {
+            (
+                source.par_chunks(1 << 14),
+                rs1_indices.spare_capacity_mut()[..prefix].par_chunks_mut(1 << 14),
+                rs2_indices.spare_capacity_mut()[..prefix].par_chunks_mut(1 << 14),
+                rd_indices.spare_capacity_mut()[..prefix].par_chunks_mut(1 << 14),
+                rd_inc.spare_capacity_mut()[..prefix].par_chunks_mut(1 << 14),
+            )
+                .into_par_iter()
+                .for_each(|(source, rs1, rs2, rd, inc)| {
+                    for (offset, core) in source.iter().enumerate() {
+                        let row = core.register_row();
+                        let _ = rs1[offset].write(row.rs1.map(|(index, _)| index));
+                        let _ = rs2[offset].write(row.rs2.map(|(index, _)| index));
+                        let _ = rd[offset].write(row.rd.map(|(index, ..)| index));
+                        let _ = inc[offset].write(row.write_increment());
+                    }
+                });
+            // SAFETY: all disjoint slices have the source's exact length, and
+            // the joined, infallible writers initialized every claimed element.
+            unsafe {
+                rs1_indices.set_len(prefix);
+                rs2_indices.set_len(prefix);
+                rd_indices.set_len(prefix);
+                rd_inc.set_len(prefix);
+            }
+        }
         #[cfg(not(feature = "parallel"))]
-        let ((rs1_indices, rs2_indices), (rd_indices, rd_inc)) = source.iter().map(project).unzip();
+        for core in source {
+            let row = core.register_row();
+            rs1_indices.push(row.rs1.map(|(index, _)| index));
+            rs2_indices.push(row.rs2.map(|(index, _)| index));
+            rd_indices.push(row.rd.map(|(index, ..)| index));
+            rd_inc.push(row.write_increment());
+        }
         Ok(CollectRegisterEntries {
             entries: self,
             rs1_indices,
