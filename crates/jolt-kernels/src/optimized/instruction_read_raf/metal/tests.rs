@@ -80,6 +80,16 @@ fn compact_read_raf_matches_reference_through_device_handoff() {
                 row.raf_flag = InstructionRafFlag(true);
             }
         }
+        // Distinct keys survive coalescing but share the first address byte.
+        // The class-ordered record stream contains a complete SIMD group even
+        // when this run begins at an unaligned record offset.
+        for (index, row) in witness[64..128].iter_mut().enumerate() {
+            row.lookup_index = LookupIndex((0x53u128 << 120) | (index as u128 + 1));
+            row.table_index = TableIndex(Some(
+                LookupTableKind::<RISCV_XLEN>::And(Default::default()).index(),
+            ));
+            row.raf_flag = InstructionRafFlag(false);
+        }
         let mut tail = witness[0];
         if zero_tail {
             tail.lookup_index = LookupIndex(0);

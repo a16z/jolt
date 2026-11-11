@@ -36,8 +36,9 @@ impl MetalInstructionReadRaf {
         spec = spec.source(
             "address_geometry",
             &format!(
-                "#define ADDRESS_BINS {CHUNK_SIZE}u\n#define ADDRESS_JOB_LANES {}u",
-                address::JOB_LANES
+                "#define ADDRESS_BINS {CHUNK_SIZE}u\n#define ADDRESS_JOB_LANES {}u\n#define ADDRESS_UNIFORM_SIMD {}",
+                address::JOB_LANES,
+                u8::from(std::env::var("JOLT_METAL_READRAF_UNIFORM_SIMD").as_deref() == Ok("1")),
             ),
         );
         spec = spec.source(

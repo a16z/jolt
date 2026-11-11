@@ -195,6 +195,25 @@ kernel void address_cache(
 }
 
 
+// Every lane calls this helper at a converged emission site. A uniform bin
+// needs at most 32 canonical terms, within SumAccumulator's exact capacity.
+template <typename F>
+inline void address_emit(threadgroup metal::atomic_uint* bins, uint field,
+    F value, bool present, bool uniform_bin, ushort lane) {
+#if ADDRESS_UNIFORM_SIMD
+    if (uniform_bin) {
+        if (metal::simd_any(present)) {
+            auto sum = jolt::SumAccumulator<F>::zero();
+            sum.add(present ? value : F::zero());
+            sum = jolt::simd_merge(sum, 32);
+            if (lane == 0) address_atomic_add(bins, field, sum.reduce());
+        }
+        return;
+    }
+#endif
+    if (present) address_atomic_add(bins, field, value);
+}
+
 template <typename F>
 kernel void address_histogram(
     device const uint2* records [[buffer(0)]], device F* weights [[buffer(1)]],
@@ -202,43 +221,67 @@ kernel void address_histogram(
     device const uint4* metadata [[buffer(4)]], device const AddressJob* jobs [[buffer(5)]],
     device F* partials [[buffer(6)]], constant AddressParams& p [[buffer(7)]],
     device const F* previous [[buffer(8)]],
-    uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
     // Three lanes use 15,360 bytes; Metal validation doubles this allocation.
     // RAF and suffix jobs reuse the same bounded histogram layout.
     threadgroup metal::atomic_uint bins[ADDRESS_JOB_LANES * ADDRESS_BINS * 5];
     for (uint i = tid; i < ADDRESS_JOB_LANES * ADDRESS_BINS * 5; i += 256) metal::atomic_store_explicit(&bins[i], 0, metal::memory_order_relaxed);
     metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     AddressJob job = jobs[group];
-    for (uint i = job.start + tid; i < job.end; i += 256) {
-        uint2 record = records[i];
-        bool cached = record.y != 0xffffffffu && address_cached(metadata[record.y].z, p);
-        if (cached && !(job.emit_raf && p.condense)) continue;
-        ulong2 key = (record.x < p.prefix ? rows[record.x] : tail).xy;
-        F weight = weights[i];
-        // Cached representatives still need the next weight: a later phase
-        // can leave the cache. RAF jobs uniquely own these writes.
-        if (job.emit_raf && p.condense) {
-            weight = weight * previous[address_chunk(key, p.previous_shift)];
-            weights[i] = weight;
+    for (uint offset = 0; offset < job.end - job.start; offset += 256) {
+        bool live = tid < job.end - job.start - offset;
+        bool active = false;
+        ulong2 key = ulong2(0);
+        F weight = F::zero();
+        if (live) {
+            uint i = job.start + offset + tid;
+            uint2 record = records[i];
+            bool cached = record.y != 0xffffffffu && address_cached(metadata[record.y].z, p);
+            active = !cached;
+            if (active || (job.emit_raf && p.condense)) {
+                key = (record.x < p.prefix ? rows[record.x] : tail).xy;
+                weight = weights[i];
+                // RAF jobs uniquely update even cached representatives: later
+                // phases can leave the cache and need their condensed weights.
+                if (job.emit_raf && p.condense) {
+                    weight = weight * previous[address_chunk(key, p.previous_shift)];
+                    weights[i] = weight;
+                }
+            }
         }
-        if (cached) continue;
         uint chunk = address_chunk(key, p.suffix_bits);
+        bool uniform_bin = false;
+#if ADDRESS_UNIFORM_SIMD
+        bool full = metal::simd_all(active);
+        uint first_chunk = metal::simd_broadcast_first(chunk);
+        bool same_chunk = metal::simd_all(chunk == first_chunk);
+        uniform_bin = full && same_chunk;
+#endif
         ulong2 suffix = address_suffix(key, p.suffix_bits);
         ulong2 operands = address_operands(suffix);
         if (job.emit_raf) {
-            address_atomic_add(bins, chunk, weight);
+            address_emit(bins, chunk, weight, active, uniform_bin, lane);
             if (!job.raf_flag) {
-                if (operands.x) address_atomic_add(bins, ADDRESS_BINS + chunk, mul_u64(weight, operands.x));
-                if (operands.y) address_atomic_add(bins, 2 * ADDRESS_BINS + chunk, mul_u64(weight, operands.y));
+                bool present = active && operands.x != 0;
+                F value = present ? mul_u64(weight, operands.x) : F::zero();
+                address_emit(bins, ADDRESS_BINS + chunk, value, present, uniform_bin, lane);
+                present = active && operands.y != 0;
+                value = present ? mul_u64(weight, operands.y) : F::zero();
+                address_emit(bins, 2 * ADDRESS_BINS + chunk, value, present, uniform_bin, lane);
             } else {
-                if (suffix.x || suffix.y) address_atomic_add(bins, ADDRESS_BINS + chunk, weight * address_from_u128<F>(suffix));
-                if (p.canonical && (p.upper_bits == 0 || suffix.y == address_mask(p.upper_bits)))
-                    address_atomic_add(bins, 2 * ADDRESS_BINS + chunk, weight);
+                bool present = active && (suffix.x || suffix.y);
+                F value = present ? weight * address_from_u128<F>(suffix) : F::zero();
+                address_emit(bins, ADDRESS_BINS + chunk, value, present, uniform_bin, lane);
+                present = active && p.canonical && (p.upper_bits == 0 || suffix.y == address_mask(p.upper_bits));
+                address_emit(bins, 2 * ADDRESS_BINS + chunk, weight, present, uniform_bin, lane);
             }
         }
         for (uint k = 0; k < job.suffix_count; k++) {
-            ulong scalar = address_scalar(job.opcodes[k], suffix, operands, p.suffix_bits);
-            if (scalar) address_atomic_add(bins, k * ADDRESS_BINS + chunk, scalar == 1 ? weight : mul_u64(weight, scalar));
+            ulong scalar = active ? address_scalar(job.opcodes[k], suffix, operands, p.suffix_bits) : 0;
+            bool present = active && scalar != 0;
+            F value = present ? (scalar == 1 ? weight : mul_u64(weight, scalar)) : F::zero();
+            address_emit(bins, k * ADDRESS_BINS + chunk, value, present, uniform_bin, lane);
         }
     }
     metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
