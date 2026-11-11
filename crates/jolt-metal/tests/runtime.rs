@@ -578,7 +578,7 @@ mod gpu {
         buffer.truncate(3).unwrap();
         assert_eq!(buffer.read().unwrap(), [3, 5]);
         buffer.truncate(0).unwrap();
-        assert!(buffer.read().unwrap().is_empty());
+        assert_eq!(buffer.read().unwrap(), []);
         assert_eq!(buffer.allocation_bytes(), capacity);
     }
 
