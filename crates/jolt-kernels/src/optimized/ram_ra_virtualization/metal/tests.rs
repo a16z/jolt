@@ -24,7 +24,7 @@ fn lazy_ram_rounds_match_dense_multilinears_through_cpu_handoff() {
             .map(|i| AkitaField::from_u64(7000 + 29 * i as u64))
             .collect();
         if exceptional {
-            cycle_point[log_t - 2] = AkitaField::one();
+            cycle_point[log_t - 2] = AkitaField::from_u64(1);
         }
         let mask = if columns == 8 {
             u32::MAX
@@ -36,7 +36,7 @@ fn lazy_ram_rounds_match_dense_multilinears_through_cpu_handoff() {
                 if row >= prefix || (sparse && row % 4 != 3) || (!sparse && row % 7 == 0) {
                     NO_ACCESS
                 } else {
-                    ((row as u32).wrapping_mul(2654435761) ^ (row as u32 >> 4)) & mask
+                    ((row as u32).wrapping_mul(2_654_435_761) ^ (row as u32 >> 4)) & mask
                 }
             })
             .collect();
