@@ -136,7 +136,10 @@ void register_pair_evals(RegisterCell<F> even, RegisterCell<F> odd, F inc0, F in
     if (need_one) { sums[2].fmadd(odd.ra, high); sums[2].fmadd(odd.wa, high + inc1); }
 }
 
-template <typename F>
+// Keep the exceptional third sample out of the ordinary native message's
+// live accumulator state. The dynamic variant produces incorrect leading terms
+// in the full-size M5 shader-validation replay.
+template <typename F, bool NeedOne>
 kernel void rw_native_message(
     device const RegisterNative* rows [[buffer(0)]], device const ulong2* raw_inc [[buffer(1)]],
     device const F* ra_lut [[buffer(2)]], device const F* wa_lut [[buffer(3)]],
@@ -176,7 +179,7 @@ kernel void rw_native_message(
             }
             even.ra=ra_lut[even.ra_code];even.wa=wa_lut[even.wa_code];
             odd.ra=ra_lut[odd.ra_code];odd.wa=wa_lut[odd.wa_code];
-            register_pair_evals(even,odd,inc0,inc1,p.need_one!=0,inner);
+            register_pair_evals(even,odd,inc0,inc1,NeedOne,inner);
         }
         F weight=e_in[pair%p.in_len]*e_out[pair/p.in_len];
         for(uint k=0;k<3;k++) sums[k].fmadd(weight,inner[k].reduce());

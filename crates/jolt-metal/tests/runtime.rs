@@ -63,6 +63,34 @@ mod gpu {
     const LEN: usize = (1 << 20) + 3;
 
     #[test]
+    fn boolean_specializations_preserve_distinct_entry_points() {
+        let (_gpu, device) = gpu("boolean_specializations_preserve_distinct_entry_points");
+        let spec = LibrarySpec::new()
+            .source("runtime.metal", RUNTIME_METAL)
+            .instantiate_with_bool::<u32>("jolt_test_bool", "double", false)
+            .instantiate_with_bool::<u32>("jolt_test_bool", "increment", true);
+        let library = ShaderLibrary::compile(&device, &spec).unwrap();
+        let input = DeviceBuffer::from_slice(&device, &[3u32, 10, 20]).unwrap();
+        for (name, expected) in [("double", [6u32, 20, 40]), ("increment", [4, 11, 21])] {
+            let pipeline = library.pipeline(&host_name::<u32>(name)).unwrap();
+            let mut output = DeviceBuffer::<u32>::zeroed(&device, expected.len()).unwrap();
+            let mut batch = Batch::new(&device).unwrap();
+            // SAFETY: both arguments contain three u32s; each lane accesses
+            // only its own index in this three-thread dispatch.
+            unsafe {
+                batch.dispatch_unchecked(
+                    pipeline,
+                    &[Binding::buffer(&input), Binding::buffer(&output)],
+                    Grid::linear(expected.len(), group(pipeline)),
+                )
+            }
+            .unwrap();
+            let _ = batch.commit_and_wait().unwrap();
+            assert_eq!(output.read().unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn vec_add_matches_wrapping_add_for_every_instance() {
         let (_gpu, device) = gpu("vec_add_matches_wrapping_add_for_every_instance");
         assert!(device.limits().apple_family >= 7);

@@ -624,6 +624,11 @@ impl DeviceCycle {
                     seed.entries.shared(),
                 ];
                 let first = seed.first.unwrap_or_else(F::zero);
+                let name = if weights.need_one {
+                    "rw_native_message_one"
+                } else {
+                    "rw_native_message"
+                };
                 let bindings = [
                     seed.entries.binding(),
                     Binding::buffer(&*raw_inc),
@@ -644,12 +649,7 @@ impl DeviceCycle {
                     )
                     .entered();
                     let mut batch = Batch::new(&gpu.device)?;
-                    gpu.encode(
-                        &mut batch,
-                        "rw_native_message",
-                        &bindings,
-                        buffers.groups * THREADS,
-                    )?;
+                    gpu.encode(&mut batch, name, &bindings, buffers.groups * THREADS)?;
                     self.topology.encode(gpu, &mut batch, &seed.entries)?;
                     let elapsed = batch.commit_and_wait()?;
                     let _ = span.record("gpu_s", elapsed.as_secs_f64());
@@ -659,7 +659,7 @@ impl DeviceCycle {
                         self.topology.complete(gpu)?;
                     }
                 } else {
-                    gpu.dispatch("rw_native_message", &bindings, buffers.groups * THREADS)?;
+                    gpu.dispatch(name, &bindings, buffers.groups * THREADS)?;
                 }
             }
             Phase::Sparse(state) => {

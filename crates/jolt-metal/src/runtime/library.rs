@@ -37,6 +37,7 @@ enum KernelDecl {
     Instance {
         template: String,
         msl_type: &'static str,
+        bool_argument: Option<bool>,
         host_name: String,
     },
 }
@@ -86,11 +87,32 @@ impl LibrarySpec {
     }
 
     /// Declares `template<T>`, reachable as [`host_name::<T>(template)`](host_name).
-    pub fn instantiate<T: MslType>(mut self, template: &str) -> Self {
+    pub fn instantiate<T: MslType>(self, template: &str) -> Self {
+        self.instantiate_arguments::<T>(template, template, None)
+    }
+
+    /// Instantiates `template<T, argument>` under `{host_base}_{T::HOST_SUFFIX}`.
+    /// Distinct host bases let both boolean specializations coexist in one library.
+    pub fn instantiate_with_bool<T: MslType>(
+        self,
+        template: &str,
+        host_base: &str,
+        argument: bool,
+    ) -> Self {
+        self.instantiate_arguments::<T>(template, host_base, Some(argument))
+    }
+
+    fn instantiate_arguments<T: MslType>(
+        mut self,
+        template: &str,
+        host_base: &str,
+        bool_argument: Option<bool>,
+    ) -> Self {
         self.kernels.push(KernelDecl::Instance {
             template: template.to_owned(),
             msl_type: T::MSL_NAME,
-            host_name: host_name::<T>(template),
+            bool_argument,
+            host_name: host_name::<T>(host_base),
         });
         self
     }
@@ -129,13 +151,18 @@ impl LibrarySpec {
             if let KernelDecl::Instance {
                 template,
                 msl_type,
+                bool_argument,
                 host_name,
             } = decl
             {
+                let arguments = match bool_argument {
+                    Some(value) => format!("{msl_type}, {value}"),
+                    None => (*msl_type).to_owned(),
+                };
                 let _ = writeln!(
                     source,
                     "template [[host_name(\"{host_name}\")]] [[kernel]] \
-                     decltype({template}<{msl_type}>) {template}<{msl_type}>;"
+                     decltype({template}<{arguments}>) {template}<{arguments}>;"
                 );
             }
         }

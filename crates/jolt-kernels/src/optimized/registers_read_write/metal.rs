@@ -52,8 +52,10 @@ impl MetalRegistersReadWrite {
         ));
         spec = spec.source("native_operands.metal", SOURCE_HEADER);
         spec = spec.source("registers_sparse.metal", include_str!("metal/sparse.metal"));
+        spec = spec
+            .instantiate_with_bool::<F>("rw_native_message", "rw_native_message", false)
+            .instantiate_with_bool::<F>("rw_native_message", "rw_native_message_one", true);
         for name in [
-            "rw_native_message",
             "rw_native_geometry",
             "rw_native_bind_message",
             "rw_sparse_message",
