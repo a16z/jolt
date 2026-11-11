@@ -14,6 +14,7 @@ fn lazy_ram_rounds_match_dense_multilinears_through_cpu_handoff() {
     for (columns, prefix, exceptional, sparse) in [
         (2, 4093, false, true),
         (5, 4093, true, false),
+        (5, 4096, false, false),
         (8, 33, true, true),
         (5, 0, false, false),
     ] {
@@ -33,7 +34,9 @@ fn lazy_ram_rounds_match_dense_multilinears_through_cpu_handoff() {
         };
         let addresses: Vec<_> = (0..cycles)
             .map(|row| {
-                if row >= prefix || (sparse && row % 4 != 3) || (!sparse && row % 7 == 0) {
+                if prefix == cycles && row + 1 == cycles {
+                    0x0001_2345 & mask
+                } else if row >= prefix || (sparse && row % 4 != 3) || (!sparse && row % 7 == 0) {
                     NO_ACCESS
                 } else {
                     ((row as u32).wrapping_mul(2_654_435_761) ^ (row as u32 >> 4)) & mask
@@ -120,7 +123,7 @@ fn lazy_ram_rounds_match_dense_multilinears_through_cpu_handoff() {
                     "CPU handoff releases GPU addresses"
                 );
             }
-            let challenge = AkitaField::from_u64([0, 1, 43][round % 3]);
+            let challenge = AkitaField::from_u64([43, 1, 0][round % 3]);
             claim = Some(actual.evaluate(challenge));
             for poly in &mut dense {
                 poly.bind_with_order(challenge, BindingOrder::LowToHigh);

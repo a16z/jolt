@@ -99,7 +99,7 @@ impl MetalRamRaKernel {
         if source.num_columns() != columns
             || tables.iter().any(|table| table.len() != width * 16)
             || tail.len() != columns
-            || tail.iter().any(|value| !value.is_zero())
+            || (*prefix_len < source.cycles() && tail.iter().any(|value| !value.is_zero()))
         {
             return Err(compute_error(invalid("invalid lazy RAM selector geometry")));
         }
