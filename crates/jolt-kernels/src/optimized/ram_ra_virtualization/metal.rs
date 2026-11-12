@@ -130,7 +130,10 @@ impl MetalRamRaKernel {
                 "equality factors do not cover RAM prefix",
             )));
         }
-        let need_zero = eq.current_linear_evals().0.is_zero() && !eq.current_scalar().is_zero();
+        let need_zero = eq
+            .round()
+            .is_some_and(|round| round.linear_evals().0.is_zero())
+            && !eq.current_scalar().is_zero();
         let evaluations = columns + usize::from(need_zero);
         let groups = pairs.div_ceil(in_len);
         let output_len = groups
@@ -236,7 +239,9 @@ impl MetalRamRaKernel {
         {
             self.widths |= *width;
         }
-        eq.checked_toom(&totals[..columns], claim, round, || totals[columns])
+        eq.round()
+            .ok_or(SumcheckError::InvalidEqRoundState { round })?
+            .checked_toom(&totals[..columns], claim, round, || totals[columns])
             .map(Some)
     }
 
@@ -248,7 +253,7 @@ impl MetalRamRaKernel {
         minimum: usize,
     ) -> Result<UnivariatePoly<AkitaField>, SumcheckError<AkitaField>> {
         if let Some(challenge) = bind {
-            self.cpu.bind(challenge);
+            self.cpu.bind(challenge)?;
         }
         if let Some(message) = self.gpu_message(round, claim, minimum)? {
             return Ok(message);

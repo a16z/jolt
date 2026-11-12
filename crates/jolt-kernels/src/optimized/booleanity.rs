@@ -43,7 +43,7 @@
 //!   deferred-reduction lanes at every level (per-row products, per-block
 //!   `e_in` folds, cross-block `e_out` folds); the cubic is reconstructed
 //!   from `s(0)+s(1) = previous_claim` via
-//!   [`GruenSplitEqPolynomial::gruen_poly_deg_3`]. The stage-6a
+//!   [`jolt_poly::GruenRound::gruen_poly_deg_3`]. The stage-6a
 //!   `eq(r_address, reference_address)` scalar rides in the split-eq
 //!   scaling factor, mirroring the reference's `EqAddressCycle` derived
 //!   table exactly.
@@ -56,6 +56,7 @@
 //! Cross-stage carry: both prepares share the packed stage-5 rows through
 //! `SharedInstructionRows`, whose docs own the carry protocol.
 
+use crate::optimized::support::eq_round_error;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -515,12 +516,16 @@ impl<F: JoltField> OptimizedBooleanityCycleKernel<F> {
                 kind: "booleanity host state",
             })?
             .bind(challenge);
-        self.advance_bind(challenge);
+        self.advance_bind(challenge)?;
         Ok(())
     }
-    fn advance_bind(&mut self, challenge: F) {
-        self.eq.bind(challenge);
+    fn advance_bind(&mut self, challenge: F) -> Result<(), SumcheckError<F>> {
+        self.eq
+            .round_mut()
+            .ok_or_else(|| eq_round_error(self.progress.bound()))?
+            .bind(challenge);
         self.progress.advance();
+        Ok(())
     }
 }
 
@@ -691,30 +696,32 @@ impl<'a, F: JoltField, S: ChunkIndexSource, const TRIANGULAR: bool>
                 a
             },
         );
-        eq.checked_cubic(
-            lanes[0].reduce() + tail_mass,
-            lanes[1].reduce(),
-            claim,
-            round,
-            || {
-                tail_mass
-                    + eq.par_fold_out_in_prefix(
-                        prefix_pairs,
-                        F::zero,
-                        |sum, row, _, weight| {
-                            let value = self.products.iter().enumerate().fold(
-                                F::zero(),
-                                |value, (family, (constants, _))| {
-                                    value + constants[self.state(family, 2 * row + 1)]
-                                },
-                            );
-                            *sum += weight * value;
-                        },
-                        |_, weight, sum| weight * sum,
-                        |a, b| a + b,
-                    )
-            },
-        )
+        eq.round()
+            .ok_or_else(|| eq_round_error(round))?
+            .checked_cubic(
+                lanes[0].reduce() + tail_mass,
+                lanes[1].reduce(),
+                claim,
+                round,
+                || {
+                    tail_mass
+                        + eq.par_fold_out_in_prefix(
+                            prefix_pairs,
+                            F::zero,
+                            |sum, row, _, weight| {
+                                let value = self.products.iter().enumerate().fold(
+                                    F::zero(),
+                                    |value, (family, (constants, _))| {
+                                        value + constants[self.state(family, 2 * row + 1)]
+                                    },
+                                );
+                                *sum += weight * value;
+                            },
+                            |_, weight, sum| weight * sum,
+                            |a, b| a + b,
+                        )
+                },
+            )
     }
 }
 
@@ -862,39 +869,43 @@ impl<F: JoltField> OptimizedBooleanityCycleKernel<F> {
                 a
             },
         );
-        self.eq.checked_cubic(
-            block_lanes[0].reduce() + tail_mass,
-            block_lanes[1].reduce(),
-            previous_claim,
-            round,
-            || {
-                tail_mass
-                    + self.eq.par_fold_out_in_prefix(
-                        prefix_pairs,
-                        || {
-                            (
-                                vec![(F::zero(), F::zero()); num_polys],
-                                F::Accumulator::default(),
-                            )
-                        },
-                        |(pairs, sum), row, _, weight| {
-                            if let Some(paired) = &paired {
-                                paired.gather(row, pairs);
-                            } else {
-                                tables.lo_hi_all(row, pairs);
-                            }
-                            let mut value = F::Accumulator::default();
-                            for ((_, hi), rho) in pairs.iter().zip(gamma_powers).take(active_polys)
-                            {
-                                value.fmadd(*hi, *hi - *rho);
-                            }
-                            sum.fmadd(weight, value.reduce());
-                        },
-                        |_, weight, (_, sum)| weight * sum.reduce(),
-                        |a, b| a + b,
-                    )
-            },
-        )
+        self.eq
+            .round()
+            .ok_or_else(|| eq_round_error(round))?
+            .checked_cubic(
+                block_lanes[0].reduce() + tail_mass,
+                block_lanes[1].reduce(),
+                previous_claim,
+                round,
+                || {
+                    tail_mass
+                        + self.eq.par_fold_out_in_prefix(
+                            prefix_pairs,
+                            || {
+                                (
+                                    vec![(F::zero(), F::zero()); num_polys],
+                                    F::Accumulator::default(),
+                                )
+                            },
+                            |(pairs, sum), row, _, weight| {
+                                if let Some(paired) = &paired {
+                                    paired.gather(row, pairs);
+                                } else {
+                                    tables.lo_hi_all(row, pairs);
+                                }
+                                let mut value = F::Accumulator::default();
+                                for ((_, hi), rho) in
+                                    pairs.iter().zip(gamma_powers).take(active_polys)
+                                {
+                                    value.fmadd(*hi, *hi - *rho);
+                                }
+                                sum.fmadd(weight, value.reduce());
+                            },
+                            |_, weight, (_, sum)| weight * sum.reduce(),
+                            |a, b| a + b,
+                        )
+                },
+            )
     }
 }
 
@@ -1183,7 +1194,7 @@ mod tests {
     use jolt_claims::protocols::jolt::JoltChallengeId;
     use jolt_claims::{InputClaims, OutputClaims, SumcheckChallenges};
     #[cfg(feature = "akita")]
-    use jolt_field::Prime128OffsetA7F7;
+    use jolt_field::Prime128Offset6A23801F;
     use jolt_field::{Fr, Ring, Zero};
     use jolt_poly::EqPolynomial;
     use jolt_verifier::stages::relations::ConcreteSumcheckChallenges;
@@ -1241,7 +1252,7 @@ mod tests {
     #[cfg(feature = "akita")]
     #[test]
     fn address_masses_include_constant_suffix_at_exceptional_points_akita() {
-        check_address_masses::<Prime128OffsetA7F7>();
+        check_address_masses::<Prime128Offset6A23801F>();
     }
 
     #[expect(clippy::type_complexity)]
@@ -1703,7 +1714,7 @@ mod tests {
 mod categorical_tests {
     use crate::optimized::parity::ExceptionalEq;
     #[cfg(feature = "akita")]
-    use jolt_field::Prime128OffsetA7F7;
+    use jolt_field::Prime128Offset6A23801F;
     use jolt_field::{Fr, JoltField, Ring, Zero};
     use jolt_poly::{BindingOrder, GruenSplitEqPolynomial};
 
@@ -1868,7 +1879,7 @@ mod categorical_tests {
                         column.truncate(column.len() / 2);
                     }
                     lazy.bind(bind);
-                    eq.bind(bind);
+                    eq.round_mut().unwrap().bind(bind);
                     prefix *= bit * bind + (F::one() - bit) * (F::one() - bind);
                 }
             }
@@ -1884,7 +1895,7 @@ mod categorical_tests {
     #[test]
     #[cfg(feature = "akita")]
     fn categorical_booleanity_matches_direct_cubic_akita() {
-        check_categorical_cubics::<Prime128OffsetA7F7>(Prime128OffsetA7F7::zero());
-        check_categorical_cubics::<Prime128OffsetA7F7>(Prime128OffsetA7F7::from_u64(3));
+        check_categorical_cubics::<Prime128Offset6A23801F>(Prime128Offset6A23801F::zero());
+        check_categorical_cubics::<Prime128Offset6A23801F>(Prime128Offset6A23801F::from_u64(3));
     }
 }

@@ -266,6 +266,10 @@ pub enum SumcheckError<F: Field> {
         backend: &'static str,
         reason: String,
     },
+    /// A kernel asked its split-eq state for a round handle at `round`, and the
+    /// state returned `None` because every one of its rounds is already bound.
+    #[error("round {round}: the equality state has no unbound round")]
+    InvalidEqRoundState { round: usize },
 }
 
 impl<F: Field> From<VerificationError> for SumcheckError<F> {

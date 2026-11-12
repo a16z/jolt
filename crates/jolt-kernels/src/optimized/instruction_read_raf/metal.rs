@@ -231,7 +231,10 @@ impl ReadRafGpu {
                 "equality factors do not cover the prefix",
             )));
         }
-        let need_zero = eq.current_linear_evals().0.is_zero() && !eq.current_scalar().is_zero();
+        let need_zero = eq
+            .round()
+            .is_some_and(|round| round.linear_evals().0.is_zero())
+            && !eq.current_scalar().is_zero();
         let (mode, input_prefix, width, bits, factors, bind) = match &source {
             RoundSource::Lazy {
                 rows,
@@ -394,7 +397,10 @@ impl ReadRafGpu {
             *value += suffix;
         }
         totals[n] += suffix;
-        let polynomial = eq.checked_toom(&totals[..n], claim, round, || totals[n])?;
+        let polynomial = eq
+            .round()
+            .ok_or(SumcheckError::InvalidEqRoundState { round })?
+            .checked_toom(&totals[..n], claim, round, || totals[n])?;
         let bound_prefix = if mode == 0 {
             // This mode never writes its one-element binding placeholder.
             None
@@ -518,7 +524,10 @@ impl MetalReadRafKernel {
             .collect();
         let mut gruen = cycle.gruen.clone();
         if let Some(challenge) = bind {
-            gruen.bind(challenge);
+            gruen
+                .round_mut()
+                .ok_or(SumcheckError::InvalidEqRoundState { round })?
+                .bind(challenge);
         }
         let RoundOutput {
             polynomial: message,
@@ -601,7 +610,10 @@ impl MetalReadRafKernel {
                 bind.ok_or_else(|| compute_error(invalid("resident round has no bind")))?;
             let prefixes = device.prefixes.map(|length| length.div_ceil(2));
             let mut gruen = device.gruen.clone();
-            gruen.bind(challenge);
+            gruen
+                .round_mut()
+                .ok_or(SumcheckError::InvalidEqRoundState { round })?
+                .bind(challenge);
             let RoundOutput {
                 polynomial: message,
                 bound_prefix: values,

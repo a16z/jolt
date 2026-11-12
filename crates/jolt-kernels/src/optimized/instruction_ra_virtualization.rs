@@ -34,6 +34,7 @@
 //! the fully-bound Gruen scalar must equal `derive_output_term(EqCycle)`,
 //! exactly as the naive tier's bound `EqCycle` table is checked.
 
+use crate::optimized::support::eq_round_error;
 mod categorical;
 #[cfg(feature = "metal")]
 pub(crate) mod metal;
@@ -218,7 +219,7 @@ impl<F: JoltField> OptimizedInstructionRaVirtualizationKernel<F> {
     /// `[1, …, N−1, ∞]` with deferred-reduction accumulation at every level
     /// (per-row product lanes, per-block `e_in` folds, cross-block `e_out`
     /// folds), `q(0)` is recovered from `s(0) + s(1) = previous_claim`, and
-    /// [`GruenSplitEqPolynomial::gruen_poly_from_evals`] recomposes the
+    /// [`jolt_poly::GruenRound::gruen_poly_from_evals`] recomposes the
     /// unique degree-`(N+1)` coefficient vector.
     fn message(
         &self,
@@ -346,6 +347,8 @@ impl<F: JoltField> OptimizedInstructionRaVirtualizationKernel<F> {
             *value += tail_mass;
         }
         self.gruen
+            .round()
+            .ok_or_else(|| eq_round_error(round))?
             .checked_toom(&q_evals, previous_claim, round, || {
                 tail_mass
                     + self.gruen.par_fold_out_in_prefix(
@@ -432,6 +435,8 @@ impl<F: JoltField> OptimizedInstructionRaVirtualizationKernel<F> {
         }
 
         self.gruen
+            .round()
+            .ok_or_else(|| eq_round_error(round))?
             .checked_round_poly(&mut q_evals, previous_claim, round)
     }
 
@@ -442,13 +447,17 @@ impl<F: JoltField> OptimizedInstructionRaVirtualizationKernel<F> {
                 kind: "instruction RA host state",
             })?
             .bind(challenge);
-        self.advance_bind(challenge);
+        self.advance_bind(challenge)?;
         Ok(())
     }
 
-    fn advance_bind(&mut self, challenge: F) {
-        self.gruen.bind(challenge);
+    fn advance_bind(&mut self, challenge: F) -> Result<(), SumcheckError<F>> {
+        self.gruen
+            .round_mut()
+            .ok_or_else(|| eq_round_error(self.progress.bound()))?
+            .bind(challenge);
         self.progress.advance();
+        Ok(())
     }
 }
 

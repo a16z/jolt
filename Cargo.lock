@@ -93,7 +93,6 @@ dependencies = [
 [[package]]
 name = "akita-algebra"
 version = "0.1.0"
-source = "git+https://github.com/GUJustin/akita.git?rev=5668262bcc0e8ddef005051fa66ad84255431294#5668262bcc0e8ddef005051fa66ad84255431294"
 dependencies = [
  "akita-error",
  "akita-serialization",
@@ -108,7 +107,6 @@ dependencies = [
 [[package]]
 name = "akita-challenges"
 version = "0.1.0"
-source = "git+https://github.com/GUJustin/akita.git?rev=5668262bcc0e8ddef005051fa66ad84255431294#5668262bcc0e8ddef005051fa66ad84255431294"
 dependencies = [
  "akita-error",
  "akita-transcript",
@@ -120,7 +118,6 @@ dependencies = [
 [[package]]
 name = "akita-config"
 version = "0.1.0"
-source = "git+https://github.com/GUJustin/akita.git?rev=5668262bcc0e8ddef005051fa66ad84255431294#5668262bcc0e8ddef005051fa66ad84255431294"
 dependencies = [
  "akita-challenges",
  "akita-error",
@@ -135,7 +132,6 @@ dependencies = [
 [[package]]
 name = "akita-cpu-backend"
 version = "0.1.0"
-source = "git+https://github.com/GUJustin/akita.git?rev=5668262bcc0e8ddef005051fa66ad84255431294#5668262bcc0e8ddef005051fa66ad84255431294"
 dependencies = [
  "akita-algebra",
  "akita-challenges",
@@ -156,7 +152,6 @@ dependencies = [
 [[package]]
 name = "akita-error"
 version = "0.1.0"
-source = "git+https://github.com/GUJustin/akita.git?rev=5668262bcc0e8ddef005051fa66ad84255431294#5668262bcc0e8ddef005051fa66ad84255431294"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -164,7 +159,6 @@ dependencies = [
 [[package]]
 name = "akita-metal"
 version = "0.1.0"
-source = "git+https://github.com/GUJustin/akita.git?rev=5668262bcc0e8ddef005051fa66ad84255431294#5668262bcc0e8ddef005051fa66ad84255431294"
 dependencies = [
  "akita-algebra",
  "akita-error",
@@ -179,7 +173,6 @@ dependencies = [
 [[package]]
 name = "akita-params"
 version = "0.1.0"
-source = "git+https://github.com/GUJustin/akita.git?rev=5668262bcc0e8ddef005051fa66ad84255431294#5668262bcc0e8ddef005051fa66ad84255431294"
 dependencies = [
  "akita-algebra",
  "akita-challenges",
@@ -196,7 +189,6 @@ dependencies = [
 [[package]]
 name = "akita-pcs"
 version = "0.1.0"
-source = "git+https://github.com/GUJustin/akita.git?rev=5668262bcc0e8ddef005051fa66ad84255431294#5668262bcc0e8ddef005051fa66ad84255431294"
 dependencies = [
  "akita-algebra",
  "akita-challenges",
@@ -218,7 +210,6 @@ dependencies = [
 [[package]]
 name = "akita-planner"
 version = "0.1.0"
-source = "git+https://github.com/GUJustin/akita.git?rev=5668262bcc0e8ddef005051fa66ad84255431294#5668262bcc0e8ddef005051fa66ad84255431294"
 dependencies = [
  "akita-challenges",
  "akita-error",
@@ -230,7 +221,6 @@ dependencies = [
 [[package]]
 name = "akita-prover"
 version = "0.1.0"
-source = "git+https://github.com/GUJustin/akita.git?rev=5668262bcc0e8ddef005051fa66ad84255431294#5668262bcc0e8ddef005051fa66ad84255431294"
 dependencies = [
  "akita-algebra",
  "akita-challenges",
@@ -249,7 +239,6 @@ dependencies = [
 [[package]]
 name = "akita-schedules"
 version = "0.1.0"
-source = "git+https://github.com/GUJustin/akita.git?rev=5668262bcc0e8ddef005051fa66ad84255431294#5668262bcc0e8ddef005051fa66ad84255431294"
 dependencies = [
  "akita-challenges",
  "akita-error",
@@ -263,7 +252,6 @@ dependencies = [
 [[package]]
 name = "akita-serialization"
 version = "0.1.0"
-source = "git+https://github.com/GUJustin/akita.git?rev=5668262bcc0e8ddef005051fa66ad84255431294#5668262bcc0e8ddef005051fa66ad84255431294"
 dependencies = [
  "jolt-field",
  "jolt-poly",
@@ -273,7 +261,6 @@ dependencies = [
 [[package]]
 name = "akita-setup"
 version = "0.1.0"
-source = "git+https://github.com/GUJustin/akita.git?rev=5668262bcc0e8ddef005051fa66ad84255431294#5668262bcc0e8ddef005051fa66ad84255431294"
 dependencies = [
  "akita-config",
  "akita-cpu-backend",
@@ -288,7 +275,6 @@ dependencies = [
 [[package]]
 name = "akita-sumcheck"
 version = "0.1.0"
-source = "git+https://github.com/GUJustin/akita.git?rev=5668262bcc0e8ddef005051fa66ad84255431294#5668262bcc0e8ddef005051fa66ad84255431294"
 dependencies = [
  "akita-algebra",
  "akita-error",
@@ -301,7 +287,6 @@ dependencies = [
 [[package]]
 name = "akita-transcript"
 version = "0.1.0"
-source = "git+https://github.com/GUJustin/akita.git?rev=5668262bcc0e8ddef005051fa66ad84255431294#5668262bcc0e8ddef005051fa66ad84255431294"
 dependencies = [
  "akita-error",
  "jolt-field",
@@ -313,7 +298,6 @@ dependencies = [
 [[package]]
 name = "akita-types"
 version = "0.1.0"
-source = "git+https://github.com/GUJustin/akita.git?rev=5668262bcc0e8ddef005051fa66ad84255431294#5668262bcc0e8ddef005051fa66ad84255431294"
 dependencies = [
  "akita-algebra",
  "akita-challenges",
@@ -332,7 +316,6 @@ dependencies = [
 [[package]]
 name = "akita-verifier"
 version = "0.1.0"
-source = "git+https://github.com/GUJustin/akita.git?rev=5668262bcc0e8ddef005051fa66ad84255431294#5668262bcc0e8ddef005051fa66ad84255431294"
 dependencies = [
  "akita-algebra",
  "akita-challenges",
@@ -3431,6 +3414,7 @@ dependencies = [
  "cc",
  "criterion",
  "jolt-riscv",
+ "jolt-utils",
  "num-bigint",
  "num-traits",
  "rand 0.8.7",
@@ -3443,12 +3427,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "jolt-claim-expr"
+version = "0.1.0"
+dependencies = [
+ "jolt-algebra",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "jolt-claims"
 version = "0.1.0"
 dependencies = [
  "allocative",
  "bincode 2.0.1",
  "derive_more",
+ "jolt-claim-expr",
  "jolt-claims-derive",
  "jolt-field",
  "jolt-lookup-tables",
@@ -3561,6 +3555,7 @@ dependencies = [
  "libc",
  "postcard",
  "rand 0.8.7",
+ "rayon",
  "rust-code-analysis",
  "schemars 1.2.3",
  "serde",
@@ -4105,6 +4100,7 @@ dependencies = [
  "postcard",
  "rand 0.8.7",
  "tracer",
+ "tracing",
 ]
 
 [[package]]
@@ -4118,6 +4114,7 @@ dependencies = [
  "getrandom 0.4.3",
  "jolt-field",
  "jolt-inlines-blake2",
+ "jolt-transcript",
  "light-poseidon",
  "num-bigint",
  "sha3 0.12.0",
@@ -8099,3 +8096,11 @@ name = "zmij"
 version = "1.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b8848ee67ecc8aedbaf3e4122217aff892639231befc6a1b58d29fff4c2cabaa"
+
+[[patch.unused]]
+name = "akita-sis-estimator"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "akita-sis-estimator"
+version = "0.1.0"

@@ -462,7 +462,10 @@ impl ProductCompute<AkitaField> for ResidentProduct {
         .map_err(kernel_error)?;
         let equality = SplitWeights::new(&self.gpu.device, eq.e_in_current(), eq.e_out_current())
             .map_err(kernel_error)?;
-        let need_one = eq.current_linear_evals().1.is_zero() && !eq.current_scalar().is_zero();
+        let need_one = eq
+            .round()
+            .is_some_and(|round| round.linear_evals().1.is_zero())
+            && !eq.current_scalar().is_zero();
         let result = self.gpu.native(
             &self.source,
             NativeRequest {
@@ -637,7 +640,10 @@ impl PrefixProductDevice<AkitaField> for ResidentPair {
         }
         let mut partials =
             DeviceBuffer::zeroed(&self.gpu.device, groups * 3).map_err(compute_error)?;
-        let need_one = eq.current_linear_evals().1.is_zero() && !eq.current_scalar().is_zero();
+        let need_one = eq
+            .round()
+            .is_some_and(|round| round.linear_evals().1.is_zero())
+            && !eq.current_scalar().is_zero();
         let params = ProductParams {
             first: 0,
             count: 0,

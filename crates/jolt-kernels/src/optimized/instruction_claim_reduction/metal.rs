@@ -227,7 +227,7 @@ impl ProveRounds<F> for MetalClaimKernel {
             )));
         }
         let mut evaluations = if let Some(challenge) = bind {
-            self.cpu.bind(challenge);
+            self.cpu.bind(challenge)?;
             let previous = self.device.prefix;
             self.device.prefix = previous.div_ceil(2);
             self.device
@@ -239,6 +239,8 @@ impl ProveRounds<F> for MetalClaimKernel {
         };
         self.cpu
             .gruen
+            .round()
+            .ok_or(SumcheckError::InvalidEqRoundState { round })?
             .checked_round_poly(&mut evaluations, claim, round)
     }
     fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {

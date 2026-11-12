@@ -152,7 +152,9 @@ impl Sequence {
         let e_in = DeviceBuffer::from_slice(&self.gpu.device, e_in)?;
         let e_out = DeviceBuffer::from_slice(&self.gpu.device, e_out)?;
         let need_one = eq.is_some_and(|eq| {
-            eq.current_linear_evals().1.is_zero() && !eq.current_scalar().is_zero()
+            eq.round()
+                .is_some_and(|round| round.linear_evals().1.is_zero())
+                && !eq.current_scalar().is_zero()
         });
         let emit = eq.is_some();
         let mut address = self

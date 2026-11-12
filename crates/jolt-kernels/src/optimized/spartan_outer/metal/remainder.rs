@@ -158,7 +158,10 @@ impl ResidentOuter {
             return Err(invalid("Outer prepare equality extent"));
         }
         let partials = DeviceBuffer::<MaybeUninit<F>>::uninit(&self.gpu.device, blocks * 3)?;
-        let need_one = eq.current_linear_evals().1.is_zero() && !eq.current_scalar().is_zero();
+        let need_one = eq
+            .round()
+            .is_some_and(|round| round.linear_evals().1.is_zero())
+            && !eq.current_scalar().is_zero();
         let params = FoldParams {
             rows: OuterParams {
                 first_block: 0,
@@ -325,7 +328,10 @@ impl StreamColumns {
             self.heap.as_ref(),
         )?;
         let partials = DeviceBuffer::<MaybeUninit<F>>::uninit(&self.gpu.device, groups * 3)?;
-        let need_one = eq.current_linear_evals().1.is_zero() && !eq.current_scalar().is_zero();
+        let need_one = eq
+            .round()
+            .is_some_and(|round| round.linear_evals().1.is_zero())
+            && !eq.current_scalar().is_zero();
         let params = OuterParams {
             first_block: 0,
             blocks: word(groups)?,

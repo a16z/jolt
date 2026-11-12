@@ -276,11 +276,12 @@ impl ProveRounds<F> for MetalRegisterKernel {
             (None, None) => None,
         };
         match message {
-            Some([q0, leading, q1]) => {
-                self.cpu
-                    .gruen
-                    .checked_cubic(q0, leading, claim, round, || q1)
-            }
+            Some([q0, leading, q1]) => self
+                .cpu
+                .gruen
+                .round()
+                .ok_or(SumcheckError::InvalidEqRoundState { round })?
+                .checked_cubic(q0, leading, claim, round, || q1),
             None => self.cpu.prove_round(None, round, claim),
         }
     }

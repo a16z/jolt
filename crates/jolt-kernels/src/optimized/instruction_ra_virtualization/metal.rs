@@ -158,7 +158,10 @@ impl MetalInstructionRaKernel {
                 "equality factors do not cover the prefix",
             )));
         }
-        let need_zero = eq.current_linear_evals().0.is_zero() && !eq.current_scalar().is_zero();
+        let need_zero = eq
+            .round()
+            .is_some_and(|round| round.linear_evals().0.is_zero())
+            && !eq.current_scalar().is_zero();
         let mut totals = [AkitaField::zero(); 5];
         if pairs != 0 {
             let span = tracing::info_span!(
@@ -268,7 +271,9 @@ impl MetalInstructionRaKernel {
             *value += suffix;
         }
         totals[4] += suffix;
-        eq.checked_toom(&totals[..4], previous_claim, round, || totals[4])
+        eq.round()
+            .ok_or(SumcheckError::InvalidEqRoundState { round })?
+            .checked_toom(&totals[..4], previous_claim, round, || totals[4])
             .map(Some)
     }
 }
@@ -344,7 +349,7 @@ impl MetalInstructionRaKernel {
         crate::mem::drop_in_background_thread(self.cpu.folded_ra.take());
         self.device = Some(device);
         self.indices = None;
-        self.cpu.advance_bind(challenge);
+        self.cpu.advance_bind(challenge)?;
         Ok(true)
     }
 
@@ -370,7 +375,7 @@ impl MetalInstructionRaKernel {
                         .bind(device, challenge)
                         .map_err(compute_error)?,
                 );
-                self.cpu.advance_bind(challenge);
+                self.cpu.advance_bind(challenge)?;
             } else if !self.try_materialize(challenge, minimum)? {
                 self.cpu.bind(challenge)?;
             }

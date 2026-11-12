@@ -155,7 +155,7 @@ fn compact_read_raf_matches_reference_through_device_handoff() {
                 assert!(kernel.lazy_geometry().is_some());
                 let cycle = kernel.cpu.cycle.as_ref().unwrap();
                 assert!(matches!(&cycle.ra, LazyFoldedRa::Lazy { width: 1, .. }));
-                assert!(cycle.gruen.current_linear_evals().0.is_zero());
+                assert!(cycle.gruen.round().unwrap().linear_evals().0.is_zero());
                 assert!(!cycle.gruen.current_scalar().is_zero());
             }
             assert_eq!(

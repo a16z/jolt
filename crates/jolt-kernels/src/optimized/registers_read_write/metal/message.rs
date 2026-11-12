@@ -12,7 +12,10 @@ impl<'a> RoundWeights<'a> {
         Self {
             e_in: eq.e_in_current(),
             e_out: eq.e_out_current(),
-            need_one: eq.current_linear_evals().1.is_zero() && !eq.current_scalar().is_zero(),
+            need_one: eq
+                .round()
+                .is_some_and(|round| round.linear_evals().1.is_zero())
+                && !eq.current_scalar().is_zero(),
         }
     }
 }

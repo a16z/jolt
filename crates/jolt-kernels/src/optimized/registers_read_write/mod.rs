@@ -10,6 +10,7 @@
 //!
 //! Supports cycle-first and full address-first binding.
 
+use crate::optimized::support::eq_round_error;
 use jolt_claims::protocols::jolt::geometry::dimensions::REGISTER_ADDRESS_BITS;
 use jolt_claims::protocols::jolt::{JoltDerivedId, ReadWriteDimensions, RegistersReadWritePublic};
 use jolt_field::{Accumulator, JoltField};
@@ -210,6 +211,8 @@ impl<F: JoltField> ReadWriteKernel<F> {
         let cycle = self.cycle.as_ref().ok_or_else(missing_cycle)?;
         let quadratic = cycle.quadratic(e_in, e_out);
         self.gruen
+            .round()
+            .ok_or_else(|| eq_round_error(round))?
             .checked_cubic(quadratic[0], quadratic[1], previous_claim, round, || {
                 cycle.q_at_one(self.gruen.e_in_current(), self.gruen.e_out_current())
             })
@@ -231,7 +234,10 @@ impl<F: JoltField> ReadWriteKernel<F> {
 
     /// Advance the relation after its cycle data owner has consumed the bind.
     fn advance_cycle(&mut self, r: F) -> Result<(), SumcheckError<F>> {
-        self.gruen.bind(r);
+        self.gruen
+            .round_mut()
+            .ok_or_else(|| eq_round_error(self.challenges.bound()))?
+            .bind(r);
         self.challenges.push(r);
         if self.challenges.bound() == self.dimensions.log_t() {
             (

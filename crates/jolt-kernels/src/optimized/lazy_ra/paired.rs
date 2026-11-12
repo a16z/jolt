@@ -208,7 +208,7 @@ mod tests {
     use crate::instruction_rows::InstructionCycleRow;
     use crate::optimized::instruction_read_raf::LookupIndexChunks;
     #[cfg(feature = "akita")]
-    use jolt_field::Prime128OffsetA7F7;
+    use jolt_field::Prime128Offset6A23801F;
     use jolt_field::{Fr, JoltField};
     #[cfg(feature = "akita")]
     use jolt_witness::witnesses::FusedInc;
@@ -300,6 +300,6 @@ mod tests {
     fn paired_instruction_gathers_match_multilinear_definition() {
         check::<Fr>();
         #[cfg(feature = "akita")]
-        check::<Prime128OffsetA7F7>();
+        check::<Prime128Offset6A23801F>();
     }
 }

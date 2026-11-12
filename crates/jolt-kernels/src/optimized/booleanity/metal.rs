@@ -199,7 +199,10 @@ impl MetalBooleanityKernel {
                 "equality factors do not cover the prefix",
             )));
         }
-        let need_one = eq.current_linear_evals().1.is_zero() && !eq.current_scalar().is_zero();
+        let need_one = eq
+            .round()
+            .is_some_and(|round| round.linear_evals().1.is_zero())
+            && !eq.current_scalar().is_zero();
         let mut totals = [AkitaField::zero(); 3];
         if pairs != 0 {
             let span = tracing::info_span!(
@@ -529,10 +532,12 @@ impl MetalBooleanityKernel {
             .map(|(value, rho)| *value * (*value - *rho))
             .sum::<AkitaField>();
         let suffix = eq.suffix_weight(pairs) * tail;
-        eq.checked_cubic(totals[0] + suffix, totals[1], claim, round, || {
-            totals[2] + suffix
-        })
-        .map(Some)
+        eq.round()
+            .ok_or(SumcheckError::InvalidEqRoundState { round })?
+            .checked_cubic(totals[0] + suffix, totals[1], claim, round, || {
+                totals[2] + suffix
+            })
+            .map(Some)
     }
 }
 
@@ -617,7 +622,7 @@ impl MetalBooleanityKernel {
         crate::mem::drop_in_background_thread(self.cpu.tables.take());
         self.device = Some(device);
         self.rows = None;
-        self.cpu.advance_bind(challenge);
+        self.cpu.advance_bind(challenge)?;
         Ok(true)
     }
     fn round_with_cutoff(
@@ -642,7 +647,7 @@ impl MetalBooleanityKernel {
                         .bind(device, challenge)
                         .map_err(compute_error)?,
                 );
-                self.cpu.advance_bind(challenge);
+                self.cpu.advance_bind(challenge)?;
             } else if !self.try_materialize(challenge, minimum)? {
                 self.cpu.bind(challenge)?;
             }

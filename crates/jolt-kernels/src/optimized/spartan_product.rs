@@ -10,6 +10,7 @@
 //! Only extension nodes are computed from the witness; the supplied claims
 //! fill the base nodes when the first-round polynomial is assembled.
 
+use crate::optimized::support::eq_round_error;
 #[cfg(feature = "field-inline")]
 use jolt_claims::protocols::composed::ComposedOpeningId;
 #[cfg(feature = "field-inline")]
@@ -770,7 +771,10 @@ impl<F: JoltField> ProductRemainderKernel<F> {
 
     fn bind(&mut self, challenge: F) -> Result<(), SumcheckError<F>> {
         self.columns.bind(challenge, self.challenges.total())?;
-        self.split_eq.bind(challenge);
+        self.split_eq
+            .round_mut()
+            .ok_or_else(|| eq_round_error(self.challenges.bound()))?
+            .bind(challenge);
         self.challenges.push(challenge);
         self.pending_endpoints = None;
         Ok(())
@@ -862,7 +866,8 @@ impl<F: JoltField> ProveRounds<F> for ProductRemainderKernel<F> {
             self.bind(challenge)?;
         }
         let eq = &self.split_eq;
-        let need_one = eq.current_linear_evals().1.is_zero() && !eq.current_scalar().is_zero();
+        let gruen_round = eq.round().ok_or_else(|| eq_round_error(round))?;
+        let need_one = gruen_round.linear_evals().1.is_zero() && !eq.current_scalar().is_zero();
         let [q_zero, q_infinity, q_one] = match &mut self.columns {
             PrefixProducts::Cpu { left, right, .. } => {
                 let (zero, infinity) = self
@@ -881,7 +886,7 @@ impl<F: JoltField> ProveRounds<F> for ProductRemainderKernel<F> {
             }
             PrefixProducts::Device(device) => device.products(eq)?,
         };
-        eq.checked_cubic(q_zero, q_infinity, previous_claim, round, || q_one)
+        gruen_round.checked_cubic(q_zero, q_infinity, previous_claim, round, || q_one)
     }
 
     fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {

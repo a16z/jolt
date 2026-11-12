@@ -8,6 +8,7 @@
 //! contributes its summed equality weight. The bound eq scalar is checked
 //! against the verifier.
 
+use crate::optimized::support::eq_round_error;
 mod flags;
 use flags::{FlagTable, PackedFlags};
 use std::sync::Arc;
@@ -434,26 +435,29 @@ impl<F: JoltField> OptimizedInstructionInputKernel<F> {
             |a, b| [a[0] + b[0], a[1] + b[1]],
         );
         let suffix = gruen.suffix_weight(pairs) * Self::operand_product(gamma, &self.tail);
-        gruen.checked_cubic(
-            coefficients[0] + suffix,
-            coefficients[1],
-            previous_claim,
-            round,
-            || {
-                // Exceptional equality challenges require q(1) explicitly.
-                suffix
-                    + gruen.par_fold_out_in_prefix(
-                        pairs,
-                        F::Accumulator::default,
-                        |sum, row, _x_in, e_in| {
-                            let values = core::array::from_fn(|i| pair_at(i, row).1);
-                            sum.fmadd(e_in, Self::operand_product(gamma, &values));
-                        },
-                        |_x_out, e_out, sum| e_out * sum.reduce(),
-                        |a, b| a + b,
-                    )
-            },
-        )
+        gruen
+            .round()
+            .ok_or_else(|| eq_round_error(round))?
+            .checked_cubic(
+                coefficients[0] + suffix,
+                coefficients[1],
+                previous_claim,
+                round,
+                || {
+                    // Exceptional equality challenges require q(1) explicitly.
+                    suffix
+                        + gruen.par_fold_out_in_prefix(
+                            pairs,
+                            F::Accumulator::default,
+                            |sum, row, _x_in, e_in| {
+                                let values = core::array::from_fn(|i| pair_at(i, row).1);
+                                sum.fmadd(e_in, Self::operand_product(gamma, &values));
+                            },
+                            |_x_out, e_out, sum| e_out * sum.reduce(),
+                            |a, b| a + b,
+                        )
+                },
+            )
     }
 
     fn message(
@@ -468,13 +472,14 @@ impl<F: JoltField> OptimizedInstructionInputKernel<F> {
                 reason: "resident round requires its fused bind terms".into(),
             }),
             InputState::Native(rows) => {
+                let gruen_round = self.gruen.round().ok_or_else(|| eq_round_error(round))?;
                 let suffix = self.gruen.suffix_weight(self.prefix_len.div_ceil(2))
                     * Self::operand_product(self.gamma, &self.tail);
-                if self.gruen.current_linear_evals().1.is_zero() {
+                if gruen_round.linear_evals().1.is_zero() {
                     let [q_zero, q_leading, q_one] = self
                         .native_q_terms::<3>(rows)
                         .map_err(row_extraction_error)?;
-                    self.gruen.checked_cubic(
+                    gruen_round.checked_cubic(
                         q_zero + suffix,
                         q_leading,
                         previous_claim,
@@ -486,7 +491,7 @@ impl<F: JoltField> OptimizedInstructionInputKernel<F> {
                         .native_q_terms::<2>(rows)
                         .map_err(row_extraction_error)?;
                     // The nonzero equality factor recovers q(1) from the claim.
-                    self.gruen.checked_cubic(
+                    gruen_round.checked_cubic(
                         q_zero + suffix,
                         q_leading,
                         previous_claim,
@@ -587,7 +592,10 @@ impl<F: JoltField> OptimizedInstructionInputKernel<F> {
 
     fn bind(&mut self, challenge: F) -> Result<Option<[F; 3]>, SumcheckError<F>> {
         let mut terms = None;
-        self.gruen.bind(challenge);
+        self.gruen
+            .round_mut()
+            .ok_or_else(|| eq_round_error(self.progress.bound()))?
+            .bind(challenge);
         match &mut self.state {
             InputState::Device(device) => {
                 let step = device.bind_round(challenge, &self.gruen)?;
@@ -693,6 +701,8 @@ impl<F: JoltField> ProveRounds<F> for OptimizedInstructionInputKernel<F> {
                     * Self::operand_product(self.gamma, &self.tail);
                 return self
                     .gruen
+                    .round()
+                    .ok_or_else(|| eq_round_error(round))?
                     .checked_cubic(q0 + suffix, q2, previous_claim, round, || q1 + suffix);
             }
         }
@@ -703,13 +713,11 @@ impl<F: JoltField> ProveRounds<F> for OptimizedInstructionInputKernel<F> {
                 {
                     let suffix = self.gruen.suffix_weight(self.prefix_len.div_ceil(2))
                         * Self::operand_product(self.gamma, &self.tail);
-                    return self.gruen.checked_cubic(
-                        q0 + suffix,
-                        q2,
-                        previous_claim,
-                        round,
-                        || q1 + suffix,
-                    );
+                    return self
+                        .gruen
+                        .round()
+                        .ok_or_else(|| eq_round_error(round))?
+                        .checked_cubic(q0 + suffix, q2, previous_claim, round, || q1 + suffix);
                 }
             }
         }
@@ -782,7 +790,7 @@ mod tests {
     };
     use jolt_claims::protocols::jolt::{InstructionInputPublic, JoltDerivedId, TraceDimensions};
     #[cfg(feature = "akita")]
-    use jolt_field::Prime128OffsetA7F7;
+    use jolt_field::Prime128Offset6A23801F;
     use jolt_field::{Fr, JoltField};
     use jolt_poly::{BindingOrder, Polynomial};
     use jolt_sumcheck::ProveRounds;
@@ -1032,7 +1040,7 @@ mod tests {
             for prefix in [0, 1, 2, 15, 16, 17, size - 1, size] {
                 for exceptional in [false, true] {
                     for gamma in [0, 1, 0xDADA_CAFE] {
-                        assert_parity_field::<Prime128OffsetA7F7>(
+                        assert_parity_field::<Prime128Offset6A23801F>(
                             log_t,
                             717,
                             prefix,

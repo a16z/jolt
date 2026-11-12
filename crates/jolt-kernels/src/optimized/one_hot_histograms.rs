@@ -405,7 +405,7 @@ mod pushforward_tests {
     use super::{pushforwards, FamilySelectors, InstructionCycleRow, InstructionHistogram};
     use crate::constant_suffix::ConstantSuffix;
     #[cfg(feature = "akita")]
-    use jolt_field::Prime128OffsetA7F7;
+    use jolt_field::Prime128Offset6A23801F;
     #[cfg(all(feature = "metal", target_os = "macos"))]
     use jolt_field::Ring;
     use jolt_field::{Accumulator, Fr, JoltField};
@@ -583,7 +583,7 @@ mod pushforward_tests {
     #[cfg(feature = "akita")]
     #[test]
     fn paired_instruction_marginals_match_direct_buckets_akita() {
-        check_marginals::<Prime128OffsetA7F7>();
+        check_marginals::<Prime128Offset6A23801F>();
     }
 
     #[cfg(feature = "akita")]
@@ -609,7 +609,7 @@ mod pushforward_tests {
     #[cfg(feature = "akita")]
     #[test]
     fn paired_histograms_match_dense_equality_through_pushforwards() {
-        check_paired::<Prime128OffsetA7F7>();
+        check_paired::<Prime128Offset6A23801F>();
     }
 
     #[test]
@@ -619,7 +619,7 @@ mod pushforward_tests {
     #[cfg(feature = "akita")]
     #[test]
     fn tensor_histograms_match_dense_equality_akita() {
-        check::<Prime128OffsetA7F7>();
+        check::<Prime128Offset6A23801F>();
         #[cfg(all(feature = "metal", target_os = "macos"))]
         check_metal();
     }
@@ -629,7 +629,7 @@ mod pushforward_tests {
         use super::HistogramInput;
         use crate::optimized::metal_histograms::MetalHistogramAddress;
         let gpu = MetalHistogramAddress::new().unwrap();
-        let selectors = FamilySelectors::new::<Prime128OffsetA7F7>((16, 2, 2), 8).unwrap();
+        let selectors = FamilySelectors::new::<Prime128Offset6A23801F>((16, 2, 2), 8).unwrap();
         for (prefix, hot) in [(0, true), (32769, true), (32769, false)] {
             let tail = if hot {
                 row(u128::MAX, 255, Some(0))
@@ -639,7 +639,7 @@ mod pushforward_tests {
             let rows = trace(prefix, 1 << 16, tail);
             for endpoint in [None, Some(0), Some(1)] {
                 let point: Vec<_> = (0..16)
-                    .map(|i| Prime128OffsetA7F7::from_u64(endpoint.unwrap_or(17 + i * 3)))
+                    .map(|i| Prime128Offset6A23801F::from_u64(endpoint.unwrap_or(17 + i * 3)))
                     .collect();
                 let expected = dense_pushforwards(&rows, &point, &selectors, 256, true);
                 let actual = gpu

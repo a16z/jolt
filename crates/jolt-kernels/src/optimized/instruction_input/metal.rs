@@ -222,7 +222,9 @@ impl Equality {
             inner_len: inner.len(),
             outer_len: outer.len(),
             need_one: u32::from(
-                eq.current_linear_evals().1.is_zero() && !eq.current_scalar().is_zero(),
+                eq.round()
+                    .is_some_and(|round| round.linear_evals().1.is_zero())
+                    && !eq.current_scalar().is_zero(),
             ),
         })
     }
