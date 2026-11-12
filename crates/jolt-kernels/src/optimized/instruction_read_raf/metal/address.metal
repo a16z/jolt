@@ -195,40 +195,131 @@ kernel void address_cache(
 }
 
 
+#if ADDRESS_SELECTED
+constant uint ADDRESS_LOCAL_BINS = ADDRESS_BINS / 2;
+constant uint ADDRESS_ACC_WORDS = 8;
+
+// Each job has at most 65,536 rows and emits at most one canonical value
+// per row and histogram lane. Every independent radix-2^16 digit sum is
+// therefore <= 65,536 * 65,535 < 2^32, with no atomic carry dependency.
+template <typename F>
+inline void address_radix16_add(threadgroup metal::atomic_uint* bins, uint field, F value) {
+    uint local = (field / ADDRESS_BINS) * ADDRESS_LOCAL_BINS + field % ADDRESS_LOCAL_BINS;
+    for (uint limb = 0; limb < 4; limb++) {
+        metal::atomic_fetch_add_explicit(&bins[8 * local + 2 * limb], value.limb[limb] & 65535u, metal::memory_order_relaxed);
+        metal::atomic_fetch_add_explicit(&bins[8 * local + 2 * limb + 1], value.limb[limb] >> 16, metal::memory_order_relaxed);
+    }
+}
+
+template <uint C>
+inline jolt::Fp128<C> address_radix16_reduce(threadgroup metal::atomic_uint* bins, uint field, jolt::Fp128<C>) {
+    using F = jolt::Fp128<C>;
+    uint4 low;
+    ulong carry = 0;
+    for (uint limb = 0; limb < 4; limb++) {
+        uint a = metal::atomic_load_explicit(&bins[8 * field + 2 * limb], metal::memory_order_relaxed);
+        uint b = metal::atomic_load_explicit(&bins[8 * field + 2 * limb + 1], metal::memory_order_relaxed);
+        ulong total = ulong(a) + (ulong(b) << 16) + carry;
+        low[limb] = uint(total);
+        carry = total >> 32;
+    }
+    // The exact sum is below 2^144, so carry <= 65,535 and carry*C fits u64.
+    return F{jolt::fp128_detail::fold2_canonicalize<C>(low, 0)} + F::from_u64(carry * C);
+}
+#else
+constant uint ADDRESS_LOCAL_BINS = ADDRESS_BINS;
+constant uint ADDRESS_ACC_WORDS = 5;
+#endif
+
 // Every lane calls this helper at a converged emission site. A uniform bin
 // needs at most 32 canonical terms, within SumAccumulator's exact capacity.
 template <typename F>
 inline void address_emit(threadgroup metal::atomic_uint* bins, uint field,
-    F value, bool present, bool uniform_bin, ushort lane) {
+    F value, bool present, bool uniform_bin, ushort lane, bool radix16 = ADDRESS_SELECTED != 0) {
 #if ADDRESS_UNIFORM_SIMD
     if (uniform_bin) {
         if (metal::simd_any(present)) {
             auto sum = jolt::SumAccumulator<F>::zero();
             sum.add(present ? value : F::zero());
             sum = jolt::simd_merge(sum, 32);
-            if (lane == 0) address_atomic_add(bins, field, sum.reduce());
+            if (lane == 0) {
+#if ADDRESS_SELECTED
+                if (radix16) address_radix16_add(bins, field, sum.reduce());
+                else address_atomic_add(bins, field, sum.reduce());
+#else
+                address_atomic_add(bins, field, sum.reduce());
+#endif
+            }
         }
         return;
     }
 #endif
-    if (present) address_atomic_add(bins, field, value);
+    if (present) {
+#if ADDRESS_SELECTED
+        if (radix16) address_radix16_add(bins, field, value);
+        else address_atomic_add(bins, field, value);
+#else
+        address_atomic_add(bins, field, value);
+#endif
+    }
 }
 
+// Test-only instantiation: stress the full per-job digit bound independently
+// of class coalescing and the equality weights selected by a proof fixture.
 template <typename F>
-kernel void address_histogram(
-    device const uint2* records [[buffer(0)]], device F* weights [[buffer(1)]],
-    device const ulong4* rows [[buffer(2)]], constant ulong4& tail [[buffer(3)]],
-    device const uint4* metadata [[buffer(4)]], device const AddressJob* jobs [[buffer(5)]],
-    device F* partials [[buffer(6)]], constant AddressParams& p [[buffer(7)]],
-    device const F* previous [[buffer(8)]],
-    uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-    ushort lane [[thread_index_in_simdgroup]]) {
-    // Three lanes use 15,360 bytes; Metal validation doubles this allocation.
-    // RAF and suffix jobs reuse the same bounded histogram layout.
-    threadgroup metal::atomic_uint bins[ADDRESS_JOB_LANES * ADDRESS_BINS * 5];
-    for (uint i = tid; i < ADDRESS_JOB_LANES * ADDRESS_BINS * 5; i += 256) metal::atomic_store_explicit(&bins[i], 0, metal::memory_order_relaxed);
+kernel void address_accumulator_oracle(device const F* input [[buffer(0)]],
+    device F* output [[buffer(1)]], constant uint& count [[buffer(2)]],
+    uint tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup metal::atomic_uint bins[ADDRESS_ACC_WORDS];
+    if (tid < ADDRESS_ACC_WORDS) metal::atomic_store_explicit(&bins[tid], 0u, metal::memory_order_relaxed);
     metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    AddressJob job = jobs[group];
+    for (uint i = tid; i < count; i += 256)
+        address_emit(bins, 0u, input[i], true, false, lane);
+    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    if (tid == 0) {
+#if ADDRESS_SELECTED
+        output[0] = address_radix16_reduce(bins, 0u, F::zero());
+#else
+        output[0] = address_atomic_reduce(bins, 0u, F::zero());
+#endif
+    }
+}
+
+inline bool address_histogram_choice(device const uint2* records,
+    device const ulong4* rows, constant ulong4& tail, constant AddressParams& p,
+    AddressJob job, ushort lane) {
+    uint groups = (job.end - job.start + 31) / 32;
+    bool uniform = true;
+    for (uint sample = 0; sample < 3; sample++) {
+        uint block = sample == 0 ? 0 : (sample == 1 ? groups / 2 : groups - 1);
+        uint offset = block * 32 + lane;
+        bool live = offset < job.end - job.start;
+        uint chunk = 0;
+        if (live) {
+            uint row = records[job.start + offset].x;
+            chunk = address_chunk((row < p.prefix ? rows[row] : tail).xy, p.suffix_bits);
+        }
+        uint first = metal::simd_broadcast_first(chunk);
+        uniform &= metal::simd_all(!live || chunk == first);
+    }
+    return !uniform;
+}
+
+template <typename F, bool Radix16>
+inline void address_histogram_impl(
+    device const uint2* records, device F* weights, device const ulong4* rows,
+    constant ulong4& tail, device const uint4* metadata, device const AddressJob* jobs,
+    device F* partials, constant AddressParams& p, device const F* previous,
+    uint group, uint job_index, uint tid, ushort lane,
+    threadgroup metal::atomic_uint* bins) {
+    constexpr bool use_radix = Radix16;
+    AddressJob job = jobs[job_index];
+    uint local_bins = use_radix ? ADDRESS_BINS / 2 : ADDRESS_BINS;
+    uint words = use_radix ? 8 : 5;
+    uint first_bin = use_radix ? (group % 2) * local_bins : 0;
+    for (uint i = tid; i < ADDRESS_JOB_LANES * local_bins * words; i += 256)
+        metal::atomic_store_explicit(&bins[i], 0, metal::memory_order_relaxed);
+    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     for (uint offset = 0; offset < job.end - job.start; offset += 256) {
         bool live = tid < job.end - job.start - offset;
         bool active = false;
@@ -241,6 +332,11 @@ kernel void address_histogram(
             active = !cached;
             if (active || (job.emit_raf && p.condense)) {
                 key = (record.x < p.prefix ? rows[record.x] : tail).xy;
+#if ADDRESS_SELECTED
+                bool owns_bin = !use_radix || address_chunk(key, p.suffix_bits) / ADDRESS_LOCAL_BINS == group % 2;
+                active = active && owns_bin;
+                if (owns_bin) {
+#endif
                 weight = weights[i];
                 // RAF jobs uniquely update even cached representatives: later
                 // phases can leave the cache and need their condensed weights.
@@ -248,6 +344,9 @@ kernel void address_histogram(
                     weight = weight * previous[address_chunk(key, p.previous_shift)];
                     weights[i] = weight;
                 }
+#if ADDRESS_SELECTED
+                }
+#endif
             }
         }
         uint chunk = address_chunk(key, p.suffix_bits);
@@ -261,33 +360,84 @@ kernel void address_histogram(
         ulong2 suffix = address_suffix(key, p.suffix_bits);
         ulong2 operands = address_operands(suffix);
         if (job.emit_raf) {
-            address_emit(bins, chunk, weight, active, uniform_bin, lane);
+            address_emit(bins, chunk, weight, active, uniform_bin, lane, use_radix);
             if (!job.raf_flag) {
                 bool present = active && operands.x != 0;
                 F value = present ? mul_u64(weight, operands.x) : F::zero();
-                address_emit(bins, ADDRESS_BINS + chunk, value, present, uniform_bin, lane);
+                address_emit(bins, ADDRESS_BINS + chunk, value, present, uniform_bin, lane, use_radix);
                 present = active && operands.y != 0;
                 value = present ? mul_u64(weight, operands.y) : F::zero();
-                address_emit(bins, 2 * ADDRESS_BINS + chunk, value, present, uniform_bin, lane);
+                address_emit(bins, 2 * ADDRESS_BINS + chunk, value, present, uniform_bin, lane, use_radix);
             } else {
                 bool present = active && (suffix.x || suffix.y);
                 F value = present ? weight * address_from_u128<F>(suffix) : F::zero();
-                address_emit(bins, ADDRESS_BINS + chunk, value, present, uniform_bin, lane);
+                address_emit(bins, ADDRESS_BINS + chunk, value, present, uniform_bin, lane, use_radix);
                 present = active && p.canonical && (p.upper_bits == 0 || suffix.y == address_mask(p.upper_bits));
-                address_emit(bins, 2 * ADDRESS_BINS + chunk, weight, present, uniform_bin, lane);
+                address_emit(bins, 2 * ADDRESS_BINS + chunk, weight, present, uniform_bin, lane, use_radix);
             }
         }
         for (uint k = 0; k < job.suffix_count; k++) {
             ulong scalar = active ? address_scalar(job.opcodes[k], suffix, operands, p.suffix_bits) : 0;
             bool present = active && scalar != 0;
             F value = present ? (scalar == 1 ? weight : mul_u64(weight, scalar)) : F::zero();
-            address_emit(bins, k * ADDRESS_BINS + chunk, value, present, uniform_bin, lane);
+            address_emit(bins, k * ADDRESS_BINS + chunk, value, present, uniform_bin, lane, use_radix);
         }
     }
     metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    for (uint i = tid; i < ADDRESS_JOB_LANES * ADDRESS_BINS; i += 256)
-        partials[group * ADDRESS_JOB_LANES * ADDRESS_BINS + i] = address_atomic_reduce(bins, i, F::zero());
+    for (uint i = tid; i < ADDRESS_JOB_LANES * local_bins; i += 256) {
+        uint output = job_index * ADDRESS_JOB_LANES * ADDRESS_BINS
+            + (i / local_bins) * ADDRESS_BINS + first_bin + i % local_bins;
+#if ADDRESS_SELECTED
+        partials[output] = use_radix ? address_radix16_reduce(bins, i, F::zero())
+            : address_atomic_reduce(bins, i, F::zero());
+#else
+        partials[output] = address_atomic_reduce(bins, i, F::zero());
+#endif
+    }
 }
+
+template <typename F>
+kernel void address_histogram(
+    device const uint2* records [[buffer(0)]], device F* weights [[buffer(1)]],
+    device const ulong4* rows [[buffer(2)]], constant ulong4& tail [[buffer(3)]],
+    device const uint4* metadata [[buffer(4)]], device const AddressJob* jobs [[buffer(5)]],
+    device F* partials [[buffer(6)]], constant AddressParams& p [[buffer(7)]],
+    device const F* previous [[buffer(8)]],
+    uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup metal::atomic_uint bins[ADDRESS_JOB_LANES * ADDRESS_BINS * 5];
+    address_histogram_impl<F, false>(records, weights, rows, tail, metadata, jobs,
+        partials, p, previous, group, group, tid, lane, bins);
+}
+
+#if ADDRESS_SELECTED
+template <typename F>
+kernel void address_histogram_classify(device const uint2* records [[buffer(0)]],
+    device const ulong4* rows [[buffer(1)]], constant ulong4& tail [[buffer(2)]],
+    device const AddressJob* jobs [[buffer(3)]], constant AddressParams& p [[buffer(4)]],
+    device uint* choices [[buffer(5)]], uint group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    if (tid >= 32) return;
+    bool radix = address_histogram_choice(records, rows, tail, p, jobs[group], lane);
+    if (tid == 0) choices[group] = uint(radix);
+}
+
+template <typename F, bool Radix16>
+kernel void address_histogram_selected(
+    device const uint2* records [[buffer(0)]], device F* weights [[buffer(1)]],
+    device const ulong4* rows [[buffer(2)]], constant ulong4& tail [[buffer(3)]],
+    device const uint4* metadata [[buffer(4)]], device const AddressJob* jobs [[buffer(5)]],
+    device F* partials [[buffer(6)]], constant AddressParams& p [[buffer(7)]],
+    device const F* previous [[buffer(8)]], device const uint* choices [[buffer(9)]],
+    uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+    uint job_index = Radix16 ? group / 2 : group;
+    if ((choices[job_index] != 0) != Radix16) return;
+    threadgroup metal::atomic_uint bins[ADDRESS_JOB_LANES * (Radix16 ? ADDRESS_BINS / 2 * 8 : ADDRESS_BINS * 5)];
+    address_histogram_impl<F, Radix16>(records, weights, rows, tail, metadata, jobs,
+        partials, p, previous, group, job_index, tid, lane, bins);
+}
+#endif
 
 template <typename F, bool ALIASES = false>
 kernel void address_combine(

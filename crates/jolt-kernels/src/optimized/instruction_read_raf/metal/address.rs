@@ -12,6 +12,11 @@ pub(super) const KERNELS: [&str; 4] = [
     "address_combine",
     "address_cache_finish",
 ];
+const SPLIT_KERNELS: [&str; 3] = [
+    "address_histogram_classify",
+    "address_histogram_full",
+    "address_histogram_radix16",
+];
 const THREADS: usize = 256;
 const JOB_ROWS: usize = 1 << 16;
 const JOB_BATCH: usize = 256;
@@ -107,6 +112,8 @@ pub(super) struct DeviceAddressScan {
     partials: DeviceBuffer<AkitaField>,
     #[cfg_attr(feature = "allocative", allocative(skip))]
     output: DeviceBuffer<AkitaField>,
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    histogram_choices: Option<DeviceBuffer<u32>>,
     jobs: Vec<[u32; 5 + 2 * JOB_LANES]>,
     raf_job_count: usize,
     table_lanes: Vec<Option<(usize, usize)>>,
@@ -185,7 +192,15 @@ impl DeviceAddressScan {
             table_lanes[index] = Some((lanes, opcodes[index].len()));
             lanes += opcodes[index].len();
         }
-        for name in KERNELS.into_iter().chain(["address_combine_aliased"]) {
+        for name in KERNELS
+            .into_iter()
+            .chain(["address_combine_aliased"])
+            .chain(
+                SPLIT_KERNELS
+                    .into_iter()
+                    .filter(|_| gpu.histogram_mode == HistogramMode::Split),
+            )
+        {
             let pipeline = gpu.library.pipeline(&host_name::<AkitaField>(name))?;
             if pipeline.thread_execution_width() != 32
                 || pipeline.max_total_threads_per_threadgroup() < THREADS
@@ -368,6 +383,9 @@ impl DeviceAddressScan {
             lanes,
             "prepared resident ReadRAF address scan"
         );
+        let histogram_choices = (gpu.histogram_mode == HistogramMode::Split)
+            .then(|| DeviceBuffer::zeroed(device, JOB_BATCH))
+            .transpose()?;
         Ok(Some(Self {
             gpu,
             rows,
@@ -380,6 +398,7 @@ impl DeviceAddressScan {
             output,
             jobs,
             raf_job_count,
+            histogram_choices,
             table_lanes,
             caches,
             cache_outputs,
@@ -486,23 +505,57 @@ impl DeviceAddressScan {
                     self.caches * THREADS,
                 )?;
             }
-            dispatch(
-                &self.gpu,
-                &mut batch,
-                "address_histogram",
-                &[
-                    Binding::buffer(&self.records),
-                    Binding::buffer(&self.weights),
-                    Binding::buffer(&rows.prefix),
-                    Binding::value(&rows.tail),
-                    Binding::buffer(&self.cache_meta),
-                    Binding::buffer(jobs),
-                    Binding::buffer(&self.partials),
-                    Binding::value(&params),
-                    Binding::buffer(&previous),
-                ],
-                jobs.len() * THREADS,
-            )?;
+            let histogram_bindings = [
+                Binding::buffer(&self.records),
+                Binding::buffer(&self.weights),
+                Binding::buffer(&rows.prefix),
+                Binding::value(&rows.tail),
+                Binding::buffer(&self.cache_meta),
+                Binding::buffer(jobs),
+                Binding::buffer(&self.partials),
+                Binding::value(&params),
+                Binding::buffer(&previous),
+            ];
+            if let Some(choices) = &self.histogram_choices {
+                // The same ordered batch reuses this bounded flag buffer only
+                // after both selected kernels and their combine have finished.
+                dispatch(
+                    &self.gpu,
+                    &mut batch,
+                    "address_histogram_classify",
+                    &[
+                        Binding::buffer(&self.records),
+                        Binding::buffer(&rows.prefix),
+                        Binding::value(&rows.tail),
+                        Binding::buffer(jobs),
+                        Binding::value(&params),
+                        Binding::buffer(choices),
+                    ],
+                    jobs.len() * THREADS,
+                )?;
+                let mut bindings = histogram_bindings.to_vec();
+                bindings.push(Binding::buffer(choices));
+                for (name, groups) in [
+                    ("address_histogram_full", 1),
+                    ("address_histogram_radix16", 2),
+                ] {
+                    dispatch(
+                        &self.gpu,
+                        &mut batch,
+                        name,
+                        &bindings,
+                        jobs.len() * THREADS * groups,
+                    )?;
+                }
+            } else {
+                dispatch(
+                    &self.gpu,
+                    &mut batch,
+                    "address_histogram",
+                    &histogram_bindings,
+                    jobs.len() * THREADS,
+                )?;
+            }
             dispatch(
                 &self.gpu,
                 &mut batch,

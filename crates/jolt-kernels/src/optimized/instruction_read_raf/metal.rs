@@ -15,11 +15,31 @@ const MIN_GPU_PREFIX: usize = 1 << 16;
 const CPU_TAIL_ROWS: usize = 1 << 12;
 const MAX_SIMDGROUPS: usize = 8;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HistogramMode {
+    Full,
+    Split,
+}
+
+impl HistogramMode {
+    fn shader_mode(self) -> u8 {
+        match self {
+            Self::Full => 0,
+            Self::Split => 1,
+        }
+    }
+}
+
 pub(crate) struct MetalInstructionReadRaf(Arc<ReadRafGpu>);
 
 impl MetalInstructionReadRaf {
     pub(crate) fn new() -> Result<Self, MetalError> {
         let device = Device::system_default()?;
+        let histogram_mode = if std::env::var("JOLT_METAL_READRAF_SELECTED").as_deref() == Ok("0") {
+            HistogramMode::Full
+        } else {
+            HistogramMode::Split
+        };
         let mut spec = LibrarySpec::new();
         for (name, source) in FIELD_HEADERS {
             spec = spec.source(name, source);
@@ -36,9 +56,10 @@ impl MetalInstructionReadRaf {
         spec = spec.source(
             "address_geometry",
             &format!(
-                "#define ADDRESS_BINS {CHUNK_SIZE}u\n#define ADDRESS_JOB_LANES {}u\n#define ADDRESS_UNIFORM_SIMD {}",
+                "#define ADDRESS_BINS {CHUNK_SIZE}u\n#define ADDRESS_JOB_LANES {}u\n#define ADDRESS_UNIFORM_SIMD {}\n#define ADDRESS_SELECTED {}",
                 address::JOB_LANES,
                 u8::from(std::env::var("JOLT_METAL_READRAF_UNIFORM_SIMD").as_deref() != Ok("0")),
+                histogram_mode.shader_mode(),
             ),
         );
         spec = spec.source(
@@ -63,9 +84,26 @@ impl MetalInstructionReadRaf {
         #[cfg(test)]
         {
             spec = spec.instantiate::<AkitaField>("address_suffix_oracle");
+            spec = spec.instantiate::<AkitaField>("address_accumulator_oracle");
+        }
+        if histogram_mode == HistogramMode::Split {
+            spec = spec.instantiate::<AkitaField>("address_histogram_classify");
+            for (name, radix) in [
+                ("address_histogram_full", false),
+                ("address_histogram_radix16", true),
+            ] {
+                let host = host_name::<AkitaField>(name);
+                spec = spec.source(name, &format!(
+                    "template [[host_name(\"{host}\")]] [[kernel]] decltype(address_histogram_selected<{field}, {radix}>) address_histogram_selected<{field}, {radix}>;"
+                )).kernel(&host);
+            }
         }
         let library = ShaderLibrary::compile(&device, &spec)?;
-        Ok(Self(Arc::new(ReadRafGpu { device, library })))
+        Ok(Self(Arc::new(ReadRafGpu {
+            device,
+            library,
+            histogram_mode,
+        })))
     }
 }
 
@@ -159,6 +197,7 @@ fn build_projected_scan(
 struct ReadRafGpu {
     device: Device,
     library: ShaderLibrary,
+    histogram_mode: HistogramMode,
 }
 
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]

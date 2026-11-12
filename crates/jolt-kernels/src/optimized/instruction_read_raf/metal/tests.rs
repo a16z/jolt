@@ -17,6 +17,58 @@ struct CheckedAddressScan {
     device: address::DeviceAddressScan,
 }
 
+#[test]
+fn address_histogram_accumulator_full_job_matches_field_sum() {
+    let gpu = MetalInstructionReadRaf::new().unwrap();
+    for (count, repeated) in [(0usize, true), (65535, true), (65536, true), (65536, false)] {
+        let input: Vec<_> = (0..count.max(1))
+            .map(|i| {
+                if repeated {
+                    -AkitaField::from_u64(1)
+                } else {
+                    AkitaField::from_u128(
+                        (i as u128).wrapping_mul(0xda71_c350_286e_b49f_8721_1a05_98bf_a37d),
+                    )
+                }
+            })
+            .collect();
+        let expected = input[..count]
+            .iter()
+            .fold(AkitaField::zero(), |sum, value| sum + *value);
+        let input = DeviceBuffer::from_slice(&gpu.0.device, &input).unwrap();
+        let mut output =
+            DeviceBuffer::from_slice(&gpu.0.device, &[AkitaField::from_u64(97)]).unwrap();
+        let count_u32 = count as u32;
+        let mut batch = Batch::new(&gpu.0.device).unwrap();
+        let pipeline = gpu
+            .0
+            .library
+            .pipeline(&host_name::<AkitaField>("address_accumulator_oracle"))
+            .unwrap();
+        // SAFETY: one 256-thread group initializes all accumulator words and
+        // writes the one output. The admitted count is at most 65,536 entries.
+        unsafe {
+            batch
+                .dispatch_unchecked(
+                    pipeline,
+                    &[
+                        Binding::buffer(&input),
+                        Binding::buffer(&output),
+                        Binding::value(&count_u32),
+                    ],
+                    Grid::linear(256, 256),
+                )
+                .unwrap();
+        }
+        let _ = batch.commit_and_wait().unwrap();
+        assert_eq!(
+            output.read().unwrap(),
+            &[expected],
+            "count={count}, repeated={repeated}"
+        );
+    }
+}
+
 impl AddressPhaseScanner<AkitaField> for CheckedAddressScan {
     fn scan(
         &mut self,
