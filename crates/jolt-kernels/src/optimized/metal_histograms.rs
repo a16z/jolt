@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use bytemuck_derive::NoUninit;
 use jolt_akita::AkitaField;
+use jolt_field::Zero;
 use jolt_metal::runtime::{
     host_name, Batch, Binding, Device, DeviceBuffer, Grid, LibrarySpec, ShaderLibrary,
 };
@@ -30,6 +31,62 @@ const MAX_BLOCKS: usize = 4096;
 const BUDGET: usize = 64 << 20;
 const MIN_PREFIX: usize = 1 << 16;
 const KERNELS: [&str; 2] = ["onehot_histogram_tile", "onehot_histogram_finalize"];
+
+/// Accumulate adjacent four-bit selectors together, as the CPU paired
+/// histogram does. Project the small completed byte tables back to the
+/// original column order instead of doubling the GPU's atomic updates.
+struct HistogramColumns {
+    physical: Vec<[u32; 2]>,
+    logical: Vec<(usize, u32, bool)>,
+}
+
+impl HistogramColumns {
+    fn new(input: &HistogramInput<'_, F>) -> Option<Self> {
+        let bits = match input.radix {
+            16 => 4,
+            256 => 8,
+            _ => return None,
+        };
+        let mut physical = Vec::new();
+        let mut logical = Vec::new();
+        for selector in input.selectors.ordered() {
+            let [word, shift] = selector.metal(bits)?;
+            if shift % bits as u32 != 0 {
+                return None;
+            }
+            let byte = [word, shift & !7];
+            let index = physical
+                .iter()
+                .position(|value| *value == byte)
+                .unwrap_or_else(|| {
+                    physical.push(byte);
+                    physical.len() - 1
+                });
+            logical.push((index, shift & 7, word == 3));
+        }
+        (!logical.is_empty()).then_some(Self { physical, logical })
+    }
+
+    fn project(&self, bytes: &[F], radix: usize) -> Vec<Vec<F>> {
+        self.logical
+            .iter()
+            .map(|&(index, shift, keep_zero)| {
+                let byte = &bytes[index * RADIX..(index + 1) * RADIX];
+                if radix == RADIX {
+                    return byte.to_vec();
+                }
+                let mut output = vec![F::zero(); radix];
+                for (digit, &weight) in byte.iter().enumerate() {
+                    let digit = (digit >> shift) & (radix - 1);
+                    if digit != 0 || keep_zero {
+                        output[digit] += weight;
+                    }
+                }
+                output
+            })
+            .collect()
+    }
+}
 
 pub(crate) struct MetalHistogramAddress(Arc<HistogramGpu>);
 pub(crate) struct MetalHistogramHamming(Arc<HistogramGpu>);
@@ -174,12 +231,10 @@ impl PrepareKernel<F, HammingWeightClaimReduction<F>> for MetalHistogramHamming 
 
 impl HistogramGpu {
     fn admits(&self, input: &HistogramInput<'_, F>) -> Result<bool, MetalError> {
-        if input.radix != RADIX || input.point.len() > 27 || input.point.is_empty() {
+        if input.point.len() > 27 || input.point.is_empty() {
             return Ok(false);
         }
-        if input.selectors.ordered().count() == 0
-            || input.selectors.ordered().any(|s| s.metal(8).is_none())
-        {
+        if HistogramColumns::new(input).is_none() {
             return Ok(false);
         }
         for name in KERNELS {
@@ -219,15 +274,9 @@ impl HistogramGpu {
         if blocks > MAX_BLOCKS {
             return Ok(None);
         }
-        let selectors: Vec<_> = input
-            .selectors
-            .ordered()
-            .map(|s| {
-                s.metal(8)
-                    .ok_or_else(|| invalid("invalid histogram selector"))
-            })
-            .collect::<Result<_, _>>()?;
-        let columns = selectors.len();
+        let projection =
+            HistogramColumns::new(input).ok_or_else(|| invalid("invalid histogram selector"))?;
+        let columns = projection.physical.len();
         let partial_len = blocks * TILE * RADIX;
         let output_len = columns
             .checked_mul(RADIX)
@@ -243,7 +292,8 @@ impl HistogramGpu {
             "metal_onehot_histogram",
             prefix = prefix,
             columns,
-            radix = RADIX,
+            radix = input.radix,
+            logical_columns = projection.logical.len(),
             blocks,
             row_upload_bytes = 0,
             workspace_bytes = bytes,
@@ -258,7 +308,7 @@ impl HistogramGpu {
             &self.device,
             &EqPolynomial::<F>::evals(&input.point[..split], None),
         )?;
-        let selectors = DeviceBuffer::from_slice(&self.device, &selectors)?;
+        let selectors = DeviceBuffer::from_slice(&self.device, &projection.physical)?;
         let partials = DeviceBuffer::<MaybeUninit<F>>::uninit(&self.device, partial_len)?;
         let output = DeviceBuffer::<MaybeUninit<F>>::uninit(&self.device, output_len)?;
         let params: Vec<_> = (0..columns)
@@ -314,13 +364,7 @@ impl HistogramGpu {
         let _ = batch.commit_and_wait()?;
         // SAFETY: every column/bin was written once by finalize, after successful completion.
         let mut output = unsafe { output.assume_init()? };
-        let mut masses: Vec<Vec<F>> = output
-            .read()?
-            .as_chunks::<RADIX>()
-            .0
-            .iter()
-            .map(|row| row.to_vec())
-            .collect();
+        let mut masses = projection.project(output.read()?, input.radix);
         add_tail(
             &mut masses,
             tail,

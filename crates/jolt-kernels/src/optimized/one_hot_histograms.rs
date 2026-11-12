@@ -629,30 +629,42 @@ mod pushforward_tests {
         use super::HistogramInput;
         use crate::optimized::metal_histograms::MetalHistogramAddress;
         let gpu = MetalHistogramAddress::new().unwrap();
-        let selectors = FamilySelectors::new::<Prime128Offset6A23801F>((16, 2, 2), 8).unwrap();
-        for (prefix, hot) in [(0, true), (32769, true), (32769, false)] {
-            let tail = if hot {
-                row(u128::MAX, 255, Some(0))
-            } else {
-                row(0, 0, None)
-            };
-            let rows = trace(prefix, 1 << 16, tail);
-            for endpoint in [None, Some(0), Some(1)] {
-                let point: Vec<_> = (0..16)
-                    .map(|i| Prime128Offset6A23801F::from_u64(endpoint.unwrap_or(17 + i * 3)))
-                    .collect();
-                let expected = dense_pushforwards(&rows, &point, &selectors, 256, true);
-                let actual = gpu
-                    .masses_for_test(
-                        rows.clone(),
-                        &HistogramInput {
-                            selectors: &selectors,
-                            point: &point,
-                            radix: 256,
-                        },
-                    )
-                    .unwrap();
-                assert_eq!(actual, expected);
+        for (bits, counts) in [(8, (16, 2, 2)), (4, (32, 3, 5)), (4, (31, 14, 16))] {
+            let radix = 1 << bits;
+            let selectors = FamilySelectors::new::<Prime128Offset6A23801F>(counts, bits).unwrap();
+            for (prefix, hot) in [(0, true), (32769, true), (32769, false)] {
+                let tail = if hot {
+                    row(u128::MAX, 255, Some(0))
+                } else {
+                    row(0, 0, None)
+                };
+                let mut rows = trace(prefix, 1 << 16, tail);
+                if prefix > 17 {
+                    // Exercise upper nibble extraction, odd column counts, and
+                    // RAM digit zero without colliding with the absent sentinel.
+                    rows[17] = row(
+                        0xf0e0_d0c0_b0a0_9080_7060_5040_3020_1000,
+                        (1 << 55) + 0xf0,
+                        Some(u64::MAX - 1),
+                    );
+                }
+                for endpoint in [None, Some(0), Some(1)] {
+                    let point: Vec<_> = (0..16)
+                        .map(|i| Prime128Offset6A23801F::from_u64(endpoint.unwrap_or(17 + i * 3)))
+                        .collect();
+                    let expected = dense_pushforwards(&rows, &point, &selectors, radix, true);
+                    let actual = gpu
+                        .masses_for_test(
+                            rows.clone(),
+                            &HistogramInput {
+                                selectors: &selectors,
+                                point: &point,
+                                radix,
+                            },
+                        )
+                        .unwrap();
+                    assert_eq!(actual, expected);
+                }
             }
         }
     }
