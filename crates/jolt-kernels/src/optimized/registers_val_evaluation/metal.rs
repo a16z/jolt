@@ -358,6 +358,10 @@ impl MetalValueKernel {
 }
 
 impl ProveRounds<F> for MetalValueKernel {
+    fn concurrent(&mut self) -> Option<&mut (dyn ProveRounds<F> + Send)> {
+        (self.state.is_some()).then_some(self)
+    }
+
     fn num_rounds(&self) -> usize {
         self.cpu.num_rounds()
     }

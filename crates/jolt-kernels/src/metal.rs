@@ -22,6 +22,7 @@ use crate::{
 };
 use jolt_witness::JoltWitnessPlane;
 
+mod host_overlap;
 mod trace_compute;
 pub use trace_compute::MetalTraceCompute;
 
@@ -61,6 +62,9 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> JoltBackend<AkitaField, PCS> {
         let bytecode = MetalBytecodeReadRafAddress::new()?;
         self.bytecode_read_raf_cycle = Box::new(bytecode.cycle());
         self.bytecode_read_raf_address = Box::new(bytecode);
+        if std::env::var("JOLT_METAL_HOST_OVERLAP").as_deref() == Ok("1") {
+            self.round_scheduler = Box::new(host_overlap::HostOverlap);
+        }
         Ok(self)
     }
 }

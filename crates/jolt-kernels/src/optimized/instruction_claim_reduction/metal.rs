@@ -201,6 +201,10 @@ struct MetalClaimKernel {
     device: Combined,
 }
 impl ProveRounds<F> for MetalClaimKernel {
+    fn concurrent(&mut self) -> Option<&mut (dyn ProveRounds<F> + Send)> {
+        (self.device.values.is_some()).then_some(self)
+    }
+
     fn num_rounds(&self) -> usize {
         self.cpu.num_rounds()
     }

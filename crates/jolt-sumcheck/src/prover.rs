@@ -60,6 +60,14 @@ use crate::round_proof::RoundMessage;
 /// [`SumcheckError`]; [`prove_single`](crate::prove_single) takes any error
 /// that embeds one, so a kernel can report its own failures.
 pub trait ProveRounds<F: Field, Err = SumcheckError<F>> {
+    /// Opt in to concurrent execution of independent batch members. The
+    /// scheduler joins all work before the engine checks or absorbs messages.
+    /// Returning `None` retains sequential execution; this query must not bind
+    /// challenges or otherwise change member state.
+    fn concurrent(&mut self) -> Option<&mut (dyn ProveRounds<F, Err> + Send)> {
+        None
+    }
+
     fn num_rounds(&self) -> usize;
 
     /// Bind `bind` — the member's previous active round's challenge (`None`

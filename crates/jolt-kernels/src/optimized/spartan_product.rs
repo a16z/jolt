@@ -852,6 +852,10 @@ impl<F: JoltField> ProductRemainderKernel<F> {
 }
 
 impl<F: JoltField> ProveRounds<F> for ProductRemainderKernel<F> {
+    fn concurrent(&mut self) -> Option<&mut (dyn ProveRounds<F> + Send)> {
+        (matches!(self.columns, PrefixProducts::Device(_))).then_some(self)
+    }
+
     fn num_rounds(&self) -> usize {
         self.challenges.total()
     }

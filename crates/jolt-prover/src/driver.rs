@@ -141,10 +141,14 @@ pub struct SpannedRounds<K, SR, SF> {
 impl<F, K, SR, SF> ProveRounds<F> for SpannedRounds<Box<K>, SR, SF>
 where
     F: JoltField,
-    K: ProveRounds<F> + ?Sized,
-    SR: Fn() -> tracing::Span,
-    SF: Fn() -> tracing::Span,
+    K: ProveRounds<F> + Send + ?Sized,
+    SR: Fn() -> tracing::Span + Send,
+    SF: Fn() -> tracing::Span + Send,
 {
+    fn concurrent(&mut self) -> Option<&mut (dyn ProveRounds<F> + Send)> {
+        self.inner.concurrent().is_some().then_some(self)
+    }
+
     fn num_rounds(&self) -> usize {
         self.inner.num_rounds()
     }

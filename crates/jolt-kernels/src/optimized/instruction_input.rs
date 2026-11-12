@@ -685,6 +685,10 @@ impl<F: JoltField> OptimizedInstructionInputKernel<F> {
 }
 
 impl<F: JoltField> ProveRounds<F> for OptimizedInstructionInputKernel<F> {
+    fn concurrent(&mut self) -> Option<&mut (dyn ProveRounds<F> + Send)> {
+        (self.compute.is_some() && !matches!(self.state, InputState::Dense(_))).then_some(self)
+    }
+
     fn num_rounds(&self) -> usize {
         self.progress.total()
     }
