@@ -40,11 +40,54 @@ F read_raf_dense(device const F* values, device const F* tails, uint prefix, ulo
     return row < prefix ? values[row * N + factor] : tails[factor];
 }
 
+template <typename F>
+void read_raf_quadratic_product9(thread F* lo, thread F* hi, bool need_zero, thread F* out) {
+    // Pair linear factors; successive evaluations of each quadratic need only additions.
+    F values[4], steps[4], second[4];
+    F leading = F::one(), at_zero = F::one();
+    #pragma unroll
+    for (uint j = 0; j < 4; j++) {
+        F da = hi[2*j] - lo[2*j], db = hi[2*j+1] - lo[2*j+1];
+        F top = da * db;
+        F q0 = lo[2*j] * lo[2*j+1];
+        values[j] = hi[2*j] * hi[2*j+1];
+        second[j] = top + top;
+        steps[j] = values[j] - q0 + second[j];
+        leading = j == 0 ? top : leading * top;
+        if (need_zero) at_zero = j == 0 ? q0 : at_zero * q0;
+    }
+    F last = hi[8], delta = hi[8] - lo[8];
+    out[8] = leading * delta;
+    out[9] = need_zero ? at_zero * lo[8] : F::zero();
+    for (uint point = 0; point < 8; point++) {
+        F product = values[0];
+        #pragma unroll
+        for (uint j = 1; j < 4; j++) product = product * values[j];
+        out[point] = product * last;
+        if (point + 1 < 8) {
+            #pragma unroll
+            for (uint j = 0; j < 4; j++) {
+                values[j] = values[j] + steps[j];
+                steps[j] = steps[j] + second[j];
+            }
+            last = last + delta;
+        }
+    }
+}
 // Constant factors are removed before sampling. Low-degree products need only
 // degree samples and their leading coefficient; finite differences extend them.
 template <typename F, uint N>
 void read_raf_product(thread F* lo, thread F* hi, device const F* tails,
                       device const F* cached, bool need_zero, thread F* out) {
+    if constexpr (N == 9) {
+        uint active = 0;
+        for (uint i = 0; i < N; i++) active += metal::any(lo[i].limb != hi[i].limb);
+        // All active SIMD lanes select the same product algorithm.
+        if (metal::simd_max(active) >= 7) {
+            read_raf_quadratic_product9(lo, hi, need_zero, out);
+            return;
+        }
+    }
     F values[N], slopes[N], scale = F::one();
     uint degree = 0, mask = 0;
     for (uint i = 0; i < N; i++) {
