@@ -1,5 +1,7 @@
 //! Packed trace assembly for the reference Akita commitment kernel.
 
+mod compact;
+
 use crate::constant_suffix::ConstantSuffix;
 #[cfg(feature = "field-inline")]
 use crate::field_inline::FieldIncrementColumn;
@@ -213,6 +215,28 @@ impl OneHotTraceRows {
 }
 
 impl TraceOneHotRows for OneHotTraceRows {
+    fn compact_k16_source(&self) -> Option<Box<dyn jolt_akita::CompactTraceRows>> {
+        if !matches!(self.columns.bits, TraceChunkBits::Four) {
+            return None;
+        }
+        let groups = [
+            self.columns.layout.instruction(),
+            self.columns.layout.bytecode(),
+            self.columns.layout.ram(),
+        ];
+        if groups[0] > 32 || groups[1] > 14 || groups[2] > 16 {
+            return None;
+        }
+        let SelectedRows::Extracted(source) = &self.selected_rows else {
+            return None;
+        };
+        Some(Box::new(compact::PreparedCompactRows {
+            rows: source.prepared.upgrade()?,
+            prefix: source.access.physical_cycles(),
+            groups,
+        }))
+    }
+
     fn nonzero_prefix_len(&self) -> usize {
         match &self.selected_rows {
             SelectedRows::Extracted(rows) => rows.access.physical_cycles(),
@@ -493,12 +517,34 @@ mod tests {
                 assert_eq!(actual, expected);
                 assert_eq!(masks, expected_masks);
                 assert_eq!(provider.nonzero_prefix_len(), physical);
+                let compact = provider
+                    .compact_k16_source()
+                    .ok_or("missing compact source")?;
+                assert_eq!(compact.column_groups(), [32, 3, 4]);
+                let mut packed = vec![[0; 4]; physical];
+                compact.fill_rows(0, &mut packed)?;
+                assert!(compact.fill_rows(physical, &mut [[0; 4]]).is_err());
+                for (row, words) in packed.iter().enumerate() {
+                    let semantic = OneHotTraceSourceRow {
+                        lookup_index: LookupIndex(
+                            u128::from(words[0]) | (u128::from(words[1]) << 64),
+                        ),
+                        bytecode_pc: BytecodePc((words[2] & ((1u64 << 56) - 1)) as usize),
+                        ram_address: RemappedRamAddress(words[3].checked_sub(1)),
+                    };
+                    let start = row * provider.num_columns();
+                    let mut selected = vec![0; provider.num_columns()];
+                    let active = provider.columns.fill(semantic, &mut selected);
+                    assert_eq!(selected, expected[start..start + selected.len()]);
+                    assert_eq!(active, expected_masks[row] != 0);
+                }
                 for (row, &mask) in expected_masks.iter().enumerate() {
                     assert_eq!(provider.committed_digit_zero_mask(row), mask);
                 }
             }
             drop(cached);
             assert!(weak.upgrade().is_none());
+            assert!(provider.compact_k16_source().is_none());
             let mut fallback = vec![0; expected.len()];
             let mut fallback_masks = vec![0; cycles];
             provider.fill_rows_with_masks(0, &mut fallback, &mut fallback_masks);

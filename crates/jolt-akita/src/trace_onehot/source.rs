@@ -20,6 +20,20 @@ use super::packing::TraceOneHotPackingPlan;
 use super::NO_SELECTED_ROW;
 use crate::AkitaField;
 
+/// Optional prepared Jolt trace projection. Words are lookup low/high limbs,
+/// a low-56-bit PC with claim flags above it, and RAM-address-plus-one (zero
+/// means absent). Column groups remain instruction, bytecode, RAM in that order.
+/// Each group selects its requested low nibbles, most-significant first.
+/// Zero lookup/PC nibbles are absent; a present RAM address retains zero nibbles.
+/// This capability owns its prepared rows only while a source window is filled.
+pub trait CompactTraceRows: Send + Sync {
+    fn column_groups(&self) -> [usize; 3];
+
+    /// Overwrites initialized rows. Calls may run concurrently and out of order.
+    /// Reject ranges outside the physical prefix; never extract a fresh trace.
+    fn fill_rows(&self, first: usize, rows: &mut [[u64; 4]]) -> Result<(), AkitaError>;
+}
+
 /// Row-major source for the native columns in `OneHotTrace`.
 ///
 /// `fill_row` must overwrite all of `selected_rows`. Byte zero means no committed
@@ -28,6 +42,12 @@ pub trait TraceOneHotRows: Send + Sync + 'static {
     fn num_rows(&self) -> usize;
     fn num_columns(&self) -> usize;
     fn fill_row(&self, row: usize, selected_rows: &mut [u8]);
+
+    /// An exact prepared-owner projection for four-bit selectors.
+    /// Unsupported or unprepared sources retain the ordinary row producer.
+    fn compact_k16_source(&self) -> Option<Box<dyn CompactTraceRows>> {
+        None
+    }
 
     /// All committed coefficients after this row are zero, including every
     /// column's committed-zero mask. This bounds computation, not the logical

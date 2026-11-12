@@ -96,6 +96,17 @@ impl InstructionCycleRow {
         u128::from(self.lookup_index_lo) | (u128::from(self.lookup_index_hi) << 64)
     }
 
+    /// Explicit four-word selector transport; never reinterpret the Rust row.
+    #[cfg(feature = "akita")]
+    pub(crate) fn compact_selectors(&self) -> [u64; 4] {
+        [
+            self.lookup_index_lo,
+            self.lookup_index_hi,
+            self.bytecode_pc() as u64 | (u64::from(self.claim_byte()) << 56),
+            self.ram_address_plus_one,
+        ]
+    }
+
     #[inline]
     pub(crate) fn claim_byte(&self) -> u8 {
         let table = self.table_index().map_or(0, |index| index as u8 + 1);

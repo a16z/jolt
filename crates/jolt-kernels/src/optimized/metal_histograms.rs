@@ -406,11 +406,13 @@ impl MetalHistogramAddress {
         let owner = ResidentInstructionRows::shared(&mut session, &rows)?;
         let prefix = rows.prefix_len();
         let tail = HistogramRow::from(&rows[prefix]);
-        let packed: Vec<_> = (0..prefix).map(|i| UploadedRows::pack(&rows[i])).collect();
+        let packed: Vec<_> = (0..prefix)
+            .map(|i| InstructionCycleRow::compact_selectors(&rows[i]))
+            .collect();
         owner
             .initialize(UploadedRows {
                 prefix: DeviceBuffer::from_slice(&self.0.device, &packed).map_err(compute_error)?,
-                tail: UploadedRows::pack(&rows[prefix]),
+                tail: InstructionCycleRow::compact_selectors(&rows[prefix]),
             })
             .map_err(compute_error)?;
         drop(rows);

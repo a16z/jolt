@@ -31,19 +31,6 @@ pub(crate) struct UploadedRows {
     pub(crate) tail: [u64; 4],
 }
 
-impl UploadedRows {
-    /// Explicit transport fields derived only from the canonical typed row.
-    pub(crate) fn pack(row: &InstructionCycleRow) -> [u64; 4] {
-        let index = row.lookup_index();
-        [
-            index as u64,
-            (index >> 64) as u64,
-            row.bytecode_pc() as u64 | (u64::from(row.claim_byte()) << 56),
-            row.remapped_ram_address().map_or(0, |address| address + 1),
-        ]
-    }
-}
-
 impl ResidentInstructionRows {
     pub(crate) fn shared(
         session: &mut ProofSession,
@@ -90,7 +77,11 @@ impl ResidentInstructionRows {
             .upgrade()
             .ok_or_else(|| invalid("instruction source expired"))?;
         if values.prefix.len() != rows.prefix_len()
-            || rows.representatives().last().map(UploadedRows::pack) != Some(values.tail)
+            || rows
+                .representatives()
+                .last()
+                .map(InstructionCycleRow::compact_selectors)
+                != Some(values.tail)
         {
             return Err(invalid(
                 "instruction projection disagrees with source prefix/tail",
@@ -143,10 +134,12 @@ impl ResidentInstructionRows {
                 .representatives()
                 .last()
                 .ok_or_else(|| invalid("empty instruction domain"))?;
-            let values = map_indices(rows.prefix_len(), |row| UploadedRows::pack(&rows[row]));
+            let values = map_indices(rows.prefix_len(), |row| {
+                InstructionCycleRow::compact_selectors(&rows[row])
+            });
             *uploaded = Some(UploadedRows {
                 prefix: DeviceBuffer::from_slice(device, &values)?,
-                tail: UploadedRows::pack(tail),
+                tail: InstructionCycleRow::compact_selectors(tail),
             });
         }
         Ok(uploaded)

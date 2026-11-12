@@ -34,7 +34,9 @@ mod tests;
 
 pub use decomposition::TraceOneHotFoldPlan;
 pub use packing::TraceOneHotPackingPlan;
-pub use source::{no_selected_row, TraceOneHotColumn, TraceOneHotComputeKernel, TraceOneHotRows};
+pub use source::{
+    no_selected_row, CompactTraceRows, TraceOneHotColumn, TraceOneHotComputeKernel, TraceOneHotRows,
+};
 
 #[cfg(test)]
 use decomposition::{decompose_fold_columns_with_mode, DecomposeRotationMode};

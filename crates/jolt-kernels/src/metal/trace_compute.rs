@@ -6,6 +6,7 @@ use std::{
 use akita_error::{checked, AkitaError};
 use akita_metal::onehot::{DeviceK16Sources, DeviceK256Sources, OneHotCommitShape, OneHotSources};
 use akita_metal::onehot_fold::{OneHotFoldChallenge, OneHotFoldShape, OneHotFoldWorkspace};
+use akita_metal::onehot_native::{DeviceNativeK16Sources, NativeK16Column, NativeK16Mode};
 use akita_metal::onehot_ntt::{DeviceOneHotNttKey, OneHotNttWorkspace, SharedKeyNttWorkspace};
 use akita_metal::onehot_packing::{OneHotPackingShape, OneHotPackingWorkspace};
 use akita_metal::onehot_panel::{self, OneHotPanelWorkspace, RawDeviceOneHotPanelKey};
@@ -47,11 +48,13 @@ struct MetalTraceSetup {
 struct ProofTraceSources {
     owner: Weak<dyn TraceOneHotRows>,
     retained_bytes: Option<usize>,
+    retention_limit: usize,
     windows: Mutex<Option<RetainedWindows>>,
 }
 
 enum TraceSources {
     K16(DeviceK16Sources),
+    NativeK16(DeviceNativeK16Sources),
     K256(DeviceK256Sources),
 }
 
@@ -59,6 +62,7 @@ impl TraceSources {
     fn view(&self) -> OneHotSources<'_> {
         match self {
             Self::K16(source) => source.into(),
+            Self::NativeK16(source) => source.into(),
             Self::K256(source) => source.into(),
         }
     }
@@ -101,8 +105,12 @@ impl ProofTraceSources {
     fn new(rows: &Arc<dyn TraceOneHotRows>, k: usize, limit: usize) -> Result<Self, AkitaError> {
         let prefix = rows.nonzero_prefix_len();
         let columns = rows.num_columns();
-        let bytes = checked::product([prefix, columns])
-            .and_then(|hot| {
+        let native = k == 16 && rows.compact_k16_source().is_some();
+        let bytes = if native {
+            // Per-window descriptors are charged once geometry is known.
+            checked::product([prefix, size_of::<[u64; 4]>()])
+        } else {
+            checked::product([prefix, columns]).and_then(|hot| {
                 let metadata = if k == 256 {
                     checked::product([prefix, size_of::<u64>()])
                 } else {
@@ -110,7 +118,8 @@ impl ProofTraceSources {
                 };
                 metadata.and_then(|metadata| checked::sum([hot, metadata]))
             })
-            .ok_or_else(|| compute_error("retained selector size overflows"))?;
+        }
+        .ok_or_else(|| compute_error("retained selector size overflows"))?;
         let retained_bytes = (bytes <= limit).then_some(bytes);
         tracing::info!(
             bytes,
@@ -121,6 +130,7 @@ impl ProofTraceSources {
         Ok(Self {
             owner: Arc::downgrade(rows),
             retained_bytes,
+            retention_limit: limit,
             windows: Mutex::new(None),
         })
     }
@@ -182,6 +192,57 @@ impl MetalTraceCompute {
             .nonzero_prefix_len()
             .saturating_sub(first_row)
             .min(window_rows);
+        if self.shared.family.k() == 16 {
+            if let Some(compact) = rows.compact_k16_source() {
+                let groups = compact.column_groups();
+                if groups[0] > 32
+                    || groups[1] > 14
+                    || groups[2] > 16
+                    || checked::sum(groups) != Some(columns)
+                {
+                    return Err(compute_error(
+                        "packed trace column groups disagree with source",
+                    ));
+                }
+                let mut descriptors = Vec::with_capacity(columns);
+                for (group, count) in groups.into_iter().enumerate() {
+                    for column in 0..count {
+                        let (word, shift, mode) = match group {
+                            0 => {
+                                let bit = (count - 1 - column) * 4;
+                                (bit / 64, bit % 64, NativeK16Mode::Raw64)
+                            }
+                            1 => (2, (count - 1 - column) * 4, NativeK16Mode::Low56),
+                            _ => (
+                                3,
+                                (count - 1 - column) * 4,
+                                NativeK16Mode::OptionalPlusOne64,
+                            ),
+                        };
+                        descriptors.push(
+                            NativeK16Column::new(word as u32, shift as u32, mode)
+                                .map_err(compute_error)?,
+                        );
+                    }
+                }
+                return DeviceNativeK16Sources::from_row_major_producer(
+                    &self.shared.metal,
+                    &descriptors,
+                    stored_rows,
+                    window_rows,
+                    |offset, destination| {
+                        let first = checked::sum([first_row, offset]).ok_or_else(|| {
+                            AkitaMetalError::Shape("packed trace offset overflows".into())
+                        })?;
+                        compact
+                            .fill_rows(first, destination)
+                            .map_err(|error| AkitaMetalError::Shape(error.to_string()))
+                    },
+                )
+                .map(TraceSources::NativeK16)
+                .map_err(compute_error);
+            }
+        }
         let fill = |offset, selected: &mut [u8], masks: &mut [u64]| {
             let row = checked::sum([first_row, offset])
                 .ok_or_else(|| AkitaMetalError::Shape("trace row offset overflows".into()))?;
@@ -423,7 +484,11 @@ impl TraceOneHotComputeKernel for MetalTraceCompute {
                 accumulate(&sources, first_block)?;
             }
         } else {
-            let blocks_per_window = staging_blocks(rows_per_block, columns)?;
+            let blocks_per_window = staging_blocks(
+                rows_per_block,
+                columns,
+                self.shared.family.k() == 16 && rows.compact_k16_source().is_some(),
+            )?;
             let active_blocks = prefix.div_ceil(rows_per_block);
             for first_block in (0..active_blocks).step_by(blocks_per_window) {
                 let blocks = blocks_per_window.min(active_blocks - first_block);
@@ -528,10 +593,31 @@ impl TraceOneHotComputeKernel for MetalTraceCompute {
         if let Some(cache) = &mut retained_cache {
             **cache = None;
         }
+        let blocks_per_window = staging_blocks(
+            rows_per_block,
+            columns,
+            self.shared.family.k() == 16 && rows.compact_k16_source().is_some(),
+        )?;
+        let active_blocks = prefix.div_ceil(rows_per_block);
+        let descriptor_bytes = if one_hot_k == 16 && rows.compact_k16_source().is_some() {
+            checked::product([
+                active_blocks.div_ceil(blocks_per_window),
+                columns,
+                size_of::<[u32; 2]>(),
+            ])
+            .ok_or_else(|| compute_error("retained descriptor size overflows"))?
+        } else {
+            0
+        };
         let mut retained = self
             .source
             .as_ref()
-            .and_then(|source| source.retained_bytes)
+            .and_then(|source| {
+                source
+                    .retained_bytes
+                    .and_then(|bytes| checked::sum([bytes, descriptor_bytes]))
+                    .filter(|&bytes| bytes <= source.retention_limit)
+            })
             .map(|_| RetainedWindows {
                 geometry,
                 windows: Vec::new(),
@@ -570,8 +656,6 @@ impl TraceOneHotComputeKernel for MetalTraceCompute {
             .as_ref()
             .ok_or_else(|| compute_error("missing prepared key"))?
             .key;
-        let blocks_per_window = staging_blocks(rows_per_block, columns)?;
-        let active_blocks = prefix.div_ceil(rows_per_block);
         let mut workspace = OneHotNttWorkspace::new(&self.shared.metal);
         let mut shared_workspace = SharedKeyNttWorkspace::new(&self.shared.metal);
         let mut panel_workspace = OneHotPanelWorkspace::new(&self.shared.metal);
@@ -603,21 +687,32 @@ impl TraceOneHotComputeKernel for MetalTraceCompute {
                 );
                 let _dispatch = dispatch.enter();
                 let (result, gpu_time, algorithm) = match (key, &sources) {
-                    (PreparedKey::Ntt(key), TraceSources::K16(sources)) => {
+                    (
+                        PreparedKey::Ntt(key),
+                        source @ (TraceSources::K16(_) | TraceSources::NativeK16(_)),
+                    ) => {
                         if let Some((result, timings)) = shared_workspace
-                            .try_commit(key, sources, shape, sampling.mode())
+                            .try_commit(key, source.view(), shape, sampling.mode())
                             .map_err(compute_error)?
                         {
                             sampling.report(first_block, blocks, &timings)?;
-                            (result, timings.gpu_time, "shared_key")
+                            let algorithm = if matches!(source, TraceSources::NativeK16(_)) {
+                                "shared_key_native"
+                            } else {
+                                "shared_key"
+                            };
+                            (result, timings.gpu_time, algorithm)
                         } else {
                             if sampling.mode().is_some() {
                                 return Err(compute_error(
                                     "requested K16 sampling requires shared-key admission",
                                 ));
                             }
+                            let TraceSources::K16(byte_sources) = source else {
+                                return Ok(false);
+                            };
                             let (result, gpu_time) = workspace
-                                .commit(key, sources, shape)
+                                .commit(key, byte_sources, shape)
                                 .map_err(compute_error)?;
                             (result, gpu_time, "fused_ntt")
                         }
@@ -677,10 +772,20 @@ impl TraceOneHotComputeKernel for MetalTraceCompute {
     }
 }
 
-fn staging_blocks(rows_per_block: usize, columns: usize) -> Result<usize, AkitaError> {
-    let bytes_per_block = checked::product([rows_per_block, columns + size_of::<u64>()])
+fn staging_blocks(
+    rows_per_block: usize,
+    columns: usize,
+    native: bool,
+) -> Result<usize, AkitaError> {
+    let row_bytes = if native {
+        size_of::<[u64; 4]>()
+    } else {
+        columns + size_of::<u64>()
+    };
+    let budget = if native { 128 << 20 } else { STAGING_BYTES };
+    let bytes_per_block = checked::product([rows_per_block, row_bytes])
         .ok_or_else(|| compute_error("trace staging size overflows"))?;
-    Ok((STAGING_BYTES / bytes_per_block).max(1))
+    Ok((budget / bytes_per_block).max(1))
 }
 
 fn compute_error(error: impl fmt::Display) -> AkitaError {

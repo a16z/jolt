@@ -174,7 +174,7 @@ fn build_projected_scan(
     drop(allocation);
     let host = input.build_with_projection(
         projection.write_uninit().map_err(compute_error)?,
-        UploadedRows::pack,
+        InstructionCycleRow::compact_selectors,
     )?;
     let tail = host
         .rows
@@ -188,7 +188,7 @@ fn build_projected_scan(
     owner
         .initialize(UploadedRows {
             prefix,
-            tail: UploadedRows::pack(tail),
+            tail: InstructionCycleRow::compact_selectors(tail),
         })
         .map_err(compute_error)?;
     Ok((host, owner))
