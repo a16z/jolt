@@ -307,6 +307,11 @@ impl<const P: u128> Unreduced for Fp128<P> {
     type SmallProduct = Fp128MulU64Accum;
     type Wide = Fp128x8i32;
 
+    // Each product contributes four nonnegative u64 limbs. For at most
+    // 2^64 - 1 products, their u128 slot sums and the final carry chain
+    // remain exact; `reduce_product` then reduces the represented integer.
+    const SUM_IS_EXACT: bool = true;
+
     #[inline]
     fn mul_unreduced(self, other: Self) -> Fp128ProductAccum {
         let [r0, r1, r2, r3] = self.mul_wide(other);

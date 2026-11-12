@@ -157,7 +157,7 @@ fn submod(a: u128, b: u128, p: u128) -> u128 {
 }
 
 macro_rules! base_field_suite {
-    ($name:ident, $F2:ty, $p:expr, $seed:expr) => {
+    ($name:ident, $F2:ty, $p:expr, $seed:expr, $exact:expr) => {
         #[test]
         fn $name() {
             let p: u128 = $p;
@@ -165,7 +165,7 @@ macro_rules! base_field_suite {
             let f2 = |v: u128| <$F2 as CanonicalEncoding>::from_u128_checked(v).unwrap();
             let val2 = |x: &$F2| x.to_u128_checked().unwrap();
 
-            assert!(!<$F2 as Unreduced>::SUM_IS_EXACT);
+            assert_eq!(<$F2 as Unreduced>::SUM_IS_EXACT, $exact);
 
             let check_products = |pairs: &[(u128, u128)]| {
                 let expect = pairs
@@ -289,38 +289,77 @@ base_field_suite!(
     fp32_prime24_unreduced,
     two::Prime24Offset3,
     (1 << 24) - 3,
-    0x0724_0001
+    0x0724_0001,
+    false
 );
 base_field_suite!(
     fp32_prime32_unreduced,
     two::Prime32Offset99,
     (1 << 32) - 99,
-    0x0732_0002
+    0x0732_0002,
+    false
 );
 base_field_suite!(
     fp64_prime40_unreduced,
     two::Prime40Offset195,
     (1 << 40) - 195,
-    0x0740_0003
+    0x0740_0003,
+    false
 );
 base_field_suite!(
     fp64_prime64_unreduced,
     two::Prime64Offset59,
     u64::MAX as u128 - 58,
-    0x0764_0004
+    0x0764_0004,
+    false
 );
 base_field_suite!(
     fp128_prime275_unreduced,
     two::Prime128Offset275,
     u128::MAX - 274,
-    0x0728_0005
+    0x0728_0005,
+    true
 );
 base_field_suite!(
     fp128_prime_6a23801f_unreduced,
     two::Prime128Offset6A23801F,
     u128::MAX - 0x6A23_801E,
-    0x0728_0007
+    0x0728_0007,
+    true
 );
+
+/// Repeated identical products let us reach the documented headroom without
+/// allocating or iterating over 2^64 entries. The oracle scales independent
+/// schoolbook limbs and reduces by binary long division.
+#[test]
+fn fp128_product_sums_reach_the_documented_headroom() {
+    fn check<const P: u128>() {
+        let values = [0, 1, P - 1, P - 2, 1u128 << 127, u64::MAX as u128];
+        for a in values {
+            for b in values {
+                let lhs = <two::Fp128<P> as Ring>::from_u128(a);
+                let rhs = <two::Fp128<P> as Ring>::from_u128(b);
+                let product = lhs.mul_unreduced(rhs);
+                for count in [0, 1, 1u64 << 32, 1u64 << 63, u64::MAX] {
+                    let accum =
+                        two::Fp128ProductAccum(product.0.map(|limb| limb * u128::from(count)));
+                    let mut scaled = [0u64; 5];
+                    let mut carry = 0u128;
+                    for (out, limb) in scaled.iter_mut().zip(oracle_mul_256(a, b)) {
+                        let value = u128::from(limb) * u128::from(count) + carry;
+                        *out = value as u64;
+                        carry = value >> 64;
+                    }
+                    scaled[4] = carry as u64;
+                    let actual = two::Fp128::<P>::reduce_product(accum);
+                    assert_eq!(actual.to_u128_checked(), Some(oracle_mod(&scaled, P)));
+                }
+            }
+        }
+    }
+    check::<{ u128::MAX - 274 }>();
+    check::<{ u128::MAX - 0x6A23_801E }>();
+}
 
 /// The `i32`-lane headroom boundary: 32768 all-max-lane accumulations are
 /// exact (32768 · 0xFFFF = 2147450880 ≤ i32::MAX).
