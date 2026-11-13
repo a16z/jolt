@@ -144,6 +144,10 @@ impl ProofScratch {
         if let Some(state) = session.state::<Self>() {
             return Ok(state.0.clone());
         }
+        if device.has_arena() {
+            session.park(Self(None));
+            return Ok(None);
+        }
         let bytes = if log_t >= 27 {
             8usize << 30
         } else {

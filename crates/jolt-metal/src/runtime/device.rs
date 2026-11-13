@@ -58,6 +58,13 @@ impl Device {
         self.limits
     }
 
+    /// True when `JOLT_METAL_ARENA_GIB` placed this device's shared buffers in
+    /// the primed process arena. A consumer that would otherwise create its
+    /// own heap should allocate directly instead: a new heap is unprepared.
+    pub fn has_arena(&self) -> bool {
+        self.sys.has_arena()
+    }
+
     /// Refuses an allocation of `bytes` that exceeds a device limit.
     pub(crate) fn admit_allocation(&self, bytes: usize) -> Result<(), MetalError> {
         let exceeded = |limit, requested: usize, available| MetalError::CapacityExceeded {

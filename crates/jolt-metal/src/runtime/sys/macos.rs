@@ -127,6 +127,11 @@ impl RawDevice {
         })?
     }
 
+    /// Whether shared allocations on this device are served by the process arena.
+    pub(crate) fn has_arena(&self) -> bool {
+        Arena::for_device(&self.raw, &self.queue).is_some()
+    }
+
     pub(crate) fn allocated_bytes(&self) -> Result<usize, MetalError> {
         objc("currentAllocatedSize", || self.raw.currentAllocatedSize())
     }

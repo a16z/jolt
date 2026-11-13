@@ -34,6 +34,10 @@ impl RawDevice {
         match *self {}
     }
 
+    pub(crate) fn has_arena(&self) -> bool {
+        match *self {}
+    }
+
     pub(crate) fn new_zeroed_buffer(&self, _bytes: usize) -> Result<RawBuffer, MetalError> {
         match *self {}
     }
