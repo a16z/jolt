@@ -3,13 +3,16 @@ use akita_error::AkitaError;
 use akita_pcs::custom_source::CommitInnerPlan;
 use akita_types::{AkitaExpandedSetup, RingVec};
 use jolt_akita::{AkitaField, DenseCommitKernel};
-use std::{fmt, sync::Arc};
+use std::{
+    fmt::{Debug, Formatter, Result as FmtResult},
+    sync::Arc,
+};
 
 pub(super) struct DenseCompute {
     pub(super) shared: Arc<MetalTraceSetup>,
 }
-impl fmt::Debug for DenseCompute {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for DenseCompute {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         f.debug_struct("MetalDenseCompute").finish_non_exhaustive()
     }
 }
