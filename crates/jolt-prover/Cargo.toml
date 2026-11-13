@@ -129,6 +129,7 @@ jolt-transcript = { workspace = true, features = [
   "bn254",
   "prover-grinding",
   "prover-entropy",
+  "prover-coins",
   "transcript-keccak",
 ] }
 jolt-verifier.workspace = true
