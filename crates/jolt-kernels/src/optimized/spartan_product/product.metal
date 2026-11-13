@@ -2,9 +2,10 @@
 // reproducer; a loop with #pragma unroll still faults.
 template <uint Sample, typename F>
 void product_finish_sample(thread jolt::Accumulator<F>* sums, threadgroup jolt::Accumulator<F>* scratch,
-    F outer, device F* partials, uint group, ushort lane, ushort sg) {
+    device const F* e_out, device F* partials, uint group, ushort lane, ushort sg) {
     auto sum = jolt::threadgroup_merge(sums[Sample], scratch, lane, sg, 8, 32);
-    if (sg == 0 && lane == 0) partials[ulong(group) * 3 + Sample] = outer * sum.reduce();
+    // Only the output lane consumes the outer weight, after the reduction.
+    if (sg == 0 && lane == 0) partials[ulong(group) * 3 + Sample] = e_out[group] * sum.reduce();
 }
 
 template <typename F>
@@ -112,9 +113,9 @@ kernel void spartan_product_round(
         sums[1].fmadd(e * (a1 - a0), b1 - b0);
         if (p.need_one) sums[2].fmadd(e * a1, b1);
     }
-    product_finish_sample<0>(sums, scratch[0], e_out[group], partials, group, lane, sg);
-    product_finish_sample<1>(sums, scratch[1], e_out[group], partials, group, lane, sg);
-    product_finish_sample<2>(sums, scratch[2], e_out[group], partials, group, lane, sg);
+    product_finish_sample<0>(sums, scratch[0], e_out, partials, group, lane, sg);
+    product_finish_sample<1>(sums, scratch[1], e_out, partials, group, lane, sg);
+    product_finish_sample<2>(sums, scratch[2], e_out, partials, group, lane, sg);
 }
 
 template <typename F>
@@ -192,7 +193,7 @@ kernel void spartan_operand_combined(
         sums[1].fmadd(e_in[inner], values[1]);
         sums[2].fmadd(e_in[inner], values[1] + values[1] - values[0]);
     }
-    product_finish_sample<0>(sums, scratch[0], e_out[group], partials, group, lane, sg);
-    product_finish_sample<1>(sums, scratch[1], e_out[group], partials, group, lane, sg);
-    product_finish_sample<2>(sums, scratch[2], e_out[group], partials, group, lane, sg);
+    product_finish_sample<0>(sums, scratch[0], e_out, partials, group, lane, sg);
+    product_finish_sample<1>(sums, scratch[1], e_out, partials, group, lane, sg);
+    product_finish_sample<2>(sums, scratch[2], e_out, partials, group, lane, sg);
 }
