@@ -75,20 +75,29 @@ inline void cached_booleanity_reduce(
     static_assert(TermAcc::CAPACITY >= 0xFFFFFFFFul, "block terms fit the accumulator");
     constant BooleanityParams& p = params.base;
     Acc sums[3] = {Acc::zero(), Acc::zero(), Acc::zero()};
-    for (uint block = simdgroup * BlockPairs; block < p.in_len; block += simdgroups * BlockPairs) {
+    constexpr ushort column_width = 8;
+    ushort column_lane = lane % column_width;
+    ushort subgroups = simdwidth / column_width;
+    // Assign one pair block to each eight-lane group, reducing the unused
+    // lanes when the column count is not a multiple of the SIMD width.
+    // Every physical lane reaches each shuffle. Invalid blocks contribute
+    // zero, and XOR masks stay inside their contiguous eight-lane group.
+    for (uint first_block = simdgroup * subgroups * BlockPairs; first_block < p.in_len;
+         first_block += simdgroups * subgroups * BlockPairs) {
+        uint block = first_block + (lane / column_width) * BlockPairs;
         ulong first_pair = ulong(group) * p.in_len + block;
-        if (first_pair >= p.pairs) break;
         TermAcc terms[3] = {TermAcc::zero(), TermAcc::zero(), TermAcc::zero()};
         for (uint phase = 0; phase < BlockPairs; phase++) {
             ulong pair = first_pair + phase;
-            if (pair >= p.pairs) break;
+            if (pair >= p.pairs || block + phase >= p.in_len) continue;
             cached_booleanity_pair<F, (BlockPairs != 1), CanonicalTerms>(rows, rho, selectors, params,
-                tail, values, squares, weighted, pair, phase, lane, simdwidth, terms);
+                tail, values, squares, weighted, pair, phase, column_lane, column_width, terms);
         }
         for (uint k = 0; k < 3; k++) {
             if (k == 2 && !p.need_one) continue;
-            TermAcc value = jolt::simd_merge(terms[k], simdwidth);
-            if (lane == 0) sums[k].fmadd(e_in[block / BlockPairs], value.reduce());
+            TermAcc value = jolt::simd_merge(terms[k], column_width);
+            if (column_lane == 0 && block < p.in_len && first_pair < p.pairs)
+                sums[k].fmadd(e_in[block / BlockPairs], value.reduce());
         }
     }
     for (uint k = 0; k < 3; k++) {

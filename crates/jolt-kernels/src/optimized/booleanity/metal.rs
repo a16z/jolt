@@ -548,7 +548,9 @@ fn admitted_group(pipeline: &Pipeline, device: &Device) -> Option<usize> {
         .min(128)
         .checked_div(width)?
         * width;
-    (group != 0
+    // Cached reductions partition each SIMD group into eight-lane groups.
+    (width.is_multiple_of(8)
+        && group != 0
         && group / width <= 32
         && group / width <= width
         && pipeline.static_threadgroup_memory_length()
