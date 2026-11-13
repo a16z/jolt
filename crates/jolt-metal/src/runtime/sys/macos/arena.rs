@@ -12,6 +12,11 @@
 //! `MIN_ARENA_BYTES` are then placed in the arena when space is available and
 //! fall back to standalone buffers otherwise. Unset, nothing changes.
 //!
+//! The driver forgets that preparation for any resource the GPU has not used
+//! for about a second, and a heap is one resource. A background thread
+//! therefore fills a few bytes of a permanent anchor buffer in every heap
+//! several times a second, which keeps the whole arena prepared.
+//!
 //! Arena storage is reused, so an uninitialized buffer holds stale bytes
 //! rather than zeros. `JOLT_METAL_ARENA_POISON=1` overwrites every arena
 //! allocation with a non-zero pattern to expose a consumer that depends on
@@ -26,9 +31,9 @@ use std::slice;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use objc2::rc::Retained;
+use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSRange;
 use objc2_metal::{
@@ -48,12 +53,57 @@ const FILL_THREADS: usize = 8;
 /// Below this size one thread fills faster than a scoped pool starts.
 const PARALLEL_FILL_BYTES: usize = 32 << 20;
 const POISON: u8 = 0xA5;
+/// Measured on an M5 Max: preparation survives 0.5 s without GPU use and is
+/// lost after 1 to 2 s.
+const KEEPALIVE_PERIOD: Duration = Duration::from_millis(200);
+const ANCHOR_BYTES: usize = 16;
 
 struct Heap(Retained<ProtocolObject<dyn MTLHeap>>);
 
 // SAFETY: a retained Metal heap has no thread affinity, and the arena
 // serializes every use of it through a Mutex.
 unsafe impl Send for Heap {}
+
+/// Keeps every heap prepared by using one small buffer in each.
+struct Keepalive {
+    queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    anchors: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
+}
+
+// SAFETY: retained Metal queues and buffers have no thread affinity, and the
+// anchors are reachable only from the keep-alive thread after it starts.
+unsafe impl Send for Keepalive {}
+
+impl Keepalive {
+    fn touch(&self) {
+        autoreleasepool(|_| {
+            let Some(commands) = self.queue.commandBuffer() else {
+                return;
+            };
+            let Some(encoder) = commands.blitCommandEncoder() else {
+                return;
+            };
+            for anchor in &self.anchors {
+                encoder.fillBuffer_range_value(anchor, NSRange::new(0, ANCHOR_BYTES), 0);
+            }
+            encoder.endEncoding();
+            commands.commit();
+            commands.waitUntilCompleted();
+        });
+    }
+
+    fn start(self) {
+        let spawned = thread::Builder::new()
+            .name("jolt-metal-arena".into())
+            .spawn(move || loop {
+                thread::sleep(KEEPALIVE_PERIOD);
+                self.touch();
+            });
+        // Without the thread the arena still works; it only re-pays the
+        // driver's preparation after an idle second.
+        drop(spawned);
+    }
+}
 
 pub(super) struct Arena {
     heaps: Mutex<Vec<Heap>>,
@@ -161,8 +211,8 @@ pub(super) unsafe fn copy(source: &[u8], destination: NonNull<u8>) {
                 unsafe {
                     to.as_mut_ptr()
                         .cast::<u8>()
-                        .copy_from_nonoverlapping(from.as_ptr(), from.len())
-                };
+                        .copy_from_nonoverlapping(from.as_ptr(), from.len());
+                }
             });
         }
     });
@@ -190,6 +240,7 @@ impl Arena {
             .min(total);
         let started = Instant::now();
         let mut heaps = Vec::new();
+        let mut anchors = Vec::new();
         let mut reserved = 0usize;
         while reserved < total {
             let gib = per_heap.min(total.saturating_sub(reserved));
@@ -201,6 +252,7 @@ impl Arena {
                 break;
             };
             Self::prime(&heap, queue);
+            anchors.extend(heap.newBufferWithLength_options(PAGE, buffer_options()));
             heaps.push(Heap(heap));
             reserved = reserved.saturating_add(gib);
         }
@@ -219,6 +271,9 @@ impl Arena {
             // life of the process and only reads atomics.
             let _registered = unsafe { atexit(report) };
         }
+        if let Some(queue) = device.newCommandQueue() {
+            Keepalive { queue, anchors }.start();
+        }
         Some(Self {
             heaps: Mutex::new(heaps),
             registry_id: device.registryID(),
@@ -226,8 +281,9 @@ impl Arena {
         })
     }
 
-    /// Touches every page from the host and then from the GPU, so later
-    /// allocations in this heap find resident, device-prepared storage.
+    /// Fills every page from the GPU and then touches it from the host, so
+    /// later allocations in this heap find resident, device-prepared storage
+    /// that is already mapped for host writes.
     fn prime(heap: &ProtocolObject<dyn MTLHeap>, queue: &ProtocolObject<dyn MTLCommandQueue>) {
         let mut held = Vec::new();
         loop {
@@ -239,9 +295,6 @@ impl Arena {
             let Some(buffer) = heap.newBufferWithLength_options(length, buffer_options()) else {
                 break;
             };
-            // SAFETY: the buffer was just created with shared storage, spans
-            // `length` bytes, and no command buffer references it yet.
-            unsafe { fill(buffer.contents().cast(), length, 0) };
             held.push((buffer, length));
         }
         let Some(commands) = queue.commandBuffer() else {
@@ -256,6 +309,11 @@ impl Arena {
         encoder.endEncoding();
         commands.commit();
         commands.waitUntilCompleted();
+        for (buffer, length) in &held {
+            // SAFETY: the shared buffer spans `length` bytes and the only
+            // command buffer that referenced it has completed.
+            unsafe { fill(buffer.contents().cast(), *length, 0) };
+        }
     }
 
     /// A buffer of `length` bytes from the arena, or `None` when the request
