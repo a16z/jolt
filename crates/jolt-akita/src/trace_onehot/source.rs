@@ -18,7 +18,7 @@ use super::decomposition::TraceOneHotFoldPlan;
 use super::kernels::{trace_commitment_capability, TraceOneHotColumnCommitOperation};
 use super::packing::TraceOneHotPackingPlan;
 use super::NO_SELECTED_ROW;
-use crate::AkitaField;
+use crate::{AkitaField, DenseCommitKernel};
 
 /// Optional prepared Jolt trace projection. Words are lookup low/high limbs,
 /// a low-56-bit PC with claim flags above it, and RAM-address-plus-one (zero
@@ -90,6 +90,11 @@ pub trait TraceOneHotRows: Send + Sync + 'static {
 /// A kernel returns `None` only when it declines the setup or geometry before
 /// execution. Once selected, validation and device errors must propagate.
 pub trait TraceOneHotComputeKernel: Debug + Send + Sync {
+    /// Supplies optional dense arithmetic for the same setup owner.
+    fn dense_commit_kernel(self: Arc<Self>) -> Option<Arc<dyn DenseCommitKernel>> {
+        None
+    }
+
     /// Binds arithmetic to one exact source owner. The returned kernel is shared
     /// by that source's columns and opening hint, not retained by the setup.
     /// Setup-only device state may remain shared across these source kernels.

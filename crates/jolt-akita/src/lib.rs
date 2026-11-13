@@ -37,6 +37,8 @@
 mod adapters;
 pub mod configs;
 pub mod deferred;
+mod dense_compute;
+pub use dense_compute::DenseCommitKernel;
 pub mod family_contract;
 mod native_batching;
 mod one_hot_family;

@@ -14,14 +14,16 @@ use akita_metal::{AkitaMetal, AkitaMetalError};
 use akita_pcs::custom_source::CommitInnerPlan;
 use akita_types::{AkitaExpandedSetup, RingVec};
 use jolt_akita::{
-    AkitaField, AkitaOneHotFamily, TraceOneHotComputeKernel, TraceOneHotFoldPlan,
-    TraceOneHotPackingPlan, TraceOneHotRows,
+    AkitaField, AkitaOneHotFamily, DenseCommitKernel, TraceOneHotComputeKernel,
+    TraceOneHotFoldPlan, TraceOneHotPackingPlan, TraceOneHotRows,
 };
 use jolt_field::Zero;
 use jolt_metal::runtime::DeviceBuffer;
 
+mod dense;
 mod timestamps;
 mod windows;
+use dense::DenseCompute;
 use timestamps::CommitSampling;
 use windows::WindowStream;
 
@@ -273,6 +275,12 @@ impl MetalTraceCompute {
 }
 
 impl TraceOneHotComputeKernel for MetalTraceCompute {
+    fn dense_commit_kernel(self: Arc<Self>) -> Option<Arc<dyn DenseCommitKernel>> {
+        Some(Arc::new(DenseCompute {
+            shared: Arc::clone(&self.shared),
+        }))
+    }
+
     fn bind_source(
         self: Arc<Self>,
         rows: Arc<dyn TraceOneHotRows>,

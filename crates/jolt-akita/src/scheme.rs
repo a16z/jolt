@@ -1,6 +1,7 @@
+use crate::dense_compute::DenseComputeSource;
 #[cfg(test)]
 use crate::AkitaOneHotFamily;
-use crate::{AkitaScheduleArtifacts, AkitaVerificationContext};
+use crate::{AkitaScheduleArtifacts, AkitaVerificationContext, DenseCommitKernel};
 use akita_config::{CommitmentConfig, TrustedScheduleCatalog};
 use akita_params::PrecommittedGroupProfiles;
 use akita_pcs::custom_source::RootPolyMeta;
@@ -135,6 +136,7 @@ impl AkitaScheme {
             layout_digest,
             num_vars,
             dense,
+            None,
         )
     }
 
@@ -397,13 +399,26 @@ impl AkitaScheme {
         layout_digest: AkitaLayoutDigest,
         num_vars: usize,
         dense: Vec<AkitaBackendDensePoly>,
+        kernel: Option<Arc<dyn DenseCommitKernel>>,
     ) -> Result<(AkitaCommitment, AkitaProverHint), OpeningsError>
     where
         Cfg: CommitmentConfig<Field = AkitaField, ExtField = AkitaBackendExtField>,
     {
         let poly_count = dense.len();
         let (backend_commitment, backend_hint) = with_backend_pool(|| {
-            let source = backend.import_source(dense)?;
+            let source = if let Some(kernel) = kernel {
+                backend.import_source(
+                    dense
+                        .into_iter()
+                        .map(|poly| DenseComputeSource {
+                            poly,
+                            kernel: Arc::clone(&kernel),
+                        })
+                        .collect(),
+                )?
+            } else {
+                backend.import_source(dense)?
+            };
             backend.commit(
                 schedules,
                 &source,
@@ -619,6 +634,7 @@ impl CommitmentScheme for AkitaScheme {
             setup.default_layout_digest(),
             num_vars,
             dense,
+            None,
         )
     }
 
@@ -814,7 +830,17 @@ impl TransparentObjectSetup for AkitaScheme {
             .map_err(invalid_setup)?;
         let dense =
             vec![AkitaBackendDensePoly::from_field_prefix(num_vars, values).map_err(akita_error)?];
-        Self::commit_dense_backend(backend, scheme.schedules(), layout_digest, num_vars, dense)
+        Self::commit_dense_backend(
+            backend,
+            scheme.schedules(),
+            layout_digest,
+            num_vars,
+            dense,
+            setup
+                .trace_compute_kernel
+                .as_ref()
+                .and_then(|kernel| Arc::clone(kernel).dense_commit_kernel()),
+        )
     }
 
     fn commit_full_width_object<P: MultilinearPoly<Self::Field> + ?Sized>(
@@ -839,6 +865,7 @@ impl TransparentObjectSetup for AkitaScheme {
             layout_digest,
             num_vars,
             dense,
+            None,
         )
     }
 
@@ -877,9 +904,31 @@ mod tests {
     use crate::AkitaOneHotScheduleArtifact;
     use akita_config::CommitmentConfig;
     use akita_params::PolynomialGroupLayout;
+    use akita_pcs::custom_source::CommitInnerPlan;
     use akita_schedules::ValidatedScheduleCatalog;
+    use akita_types::{AkitaExpandedSetup, RingVec};
     use jolt_field::{Ring, Zero};
     use jolt_transcript::{prover_transcript, Blake2b512};
+
+    #[derive(Debug)]
+    struct DeclinedDenseArithmetic;
+
+    impl DenseCommitKernel for DeclinedDenseArithmetic {
+        fn supports(&self, _plan: &CommitInnerPlan) -> bool {
+            false
+        }
+
+        fn commit(
+            &self,
+            _expanded: &AkitaExpandedSetup<AkitaField>,
+            _coefficients: &[AkitaField],
+            _plan: &CommitInnerPlan,
+        ) -> Result<RingVec<AkitaField>, AkitaError> {
+            Err(AkitaError::InvalidInput(
+                "declined dense arithmetic must not execute".into(),
+            ))
+        }
+    }
 
     #[test]
     fn full_width_objects_do_not_widen_bounded_dense_commitments() {
@@ -912,6 +961,17 @@ mod tests {
             let prefix = vec![AkitaField::from_u64(3); live];
             let (compact, _) =
                 AkitaScheme::commit_bounded_object(&bounded, 14, prefix.clone(), [7; 32]).unwrap();
+            let scheme = bounded.schedule_artifacts.bounded_dense_scheme().unwrap();
+            let (fallback, _) = AkitaScheme::commit_dense_backend(
+                bounded.cpu_backend.as_deref().unwrap(),
+                scheme.schedules(),
+                [7; 32],
+                14,
+                vec![AkitaBackendDensePoly::from_field_prefix(14, prefix.clone()).unwrap()],
+                Some(Arc::new(DeclinedDenseArithmetic)),
+            )
+            .unwrap();
+            assert_eq!(fallback, compact);
             let mut full = prefix;
             full.resize(1 << 14, AkitaField::zero());
             let (expected, _) = AkitaScheme::commit(&Polynomial::new(full), &bounded).unwrap();
