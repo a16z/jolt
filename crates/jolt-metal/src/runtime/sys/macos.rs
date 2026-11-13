@@ -33,7 +33,9 @@ use crate::runtime::device::{DeviceInfo, DeviceLimits};
 use crate::runtime::library::{ArgumentSlot, PipelineInfo};
 use crate::runtime::sys::{RawBatchOutcome, RawBatchTimings};
 
+mod arena;
 mod timestamps;
+use arena::Arena;
 use timestamps::TimestampSamples;
 
 // `MTLCreateSystemDefaultDevice` returns nil unless CoreGraphics is linked
@@ -105,6 +107,9 @@ impl RawDevice {
                     max_threadgroup_memory_length: raw.maxThreadgroupMemoryLength(),
                 },
             };
+            // Reserving and priming the opt-in arena here keeps that one-time
+            // cost with device creation instead of the first proof.
+            let _arena = Arena::for_device(&raw, &queue);
             Ok((Self { raw, queue }, info))
         })?
     }
@@ -129,8 +134,12 @@ impl RawDevice {
     pub(crate) fn new_uninit_buffer(&self, bytes: usize) -> Result<RawBuffer, MetalError> {
         let length = bytes.max(MIN_ALLOCATION);
         let raw = objc("newBufferWithLength", || {
-            self.raw
-                .newBufferWithLength_options(length, buffer_options())
+            Arena::for_device(&self.raw, &self.queue)
+                .and_then(|arena| arena.allocate(&self.raw, length))
+                .or_else(|| {
+                    self.raw
+                        .newBufferWithLength_options(length, buffer_options())
+                })
         })?
         .ok_or(MetalError::AllocationFailed { bytes })?;
         RawBuffer::new(raw)
@@ -161,13 +170,27 @@ impl RawDevice {
         })?;
         // SAFETY: `contents` points to `allocated` writable bytes of a
         // shared-storage buffer that no command buffer references yet.
-        unsafe { contents.write_bytes(0, buffer.allocated) };
+        unsafe { arena::fill(contents, buffer.allocated, 0) };
         Ok(buffer)
     }
 
     pub(crate) fn new_buffer_with_bytes(&self, data: &[u8]) -> Result<RawBuffer, MetalError> {
         if data.is_empty() {
             return self.new_zeroed_buffer(0);
+        }
+        let placed = objc("arena buffer", || {
+            Arena::for_device(&self.raw, &self.queue)
+                .and_then(|arena| arena.allocate(&self.raw, data.len()))
+        })?;
+        if let Some(raw) = placed {
+            let buffer = RawBuffer::new(raw)?;
+            let contents = buffer.contents.ok_or(MetalError::InvalidReadback {
+                reason: "arena buffer has no host storage".into(),
+            })?;
+            // SAFETY: the arena buffer spans at least `data.len()` writable
+            // bytes, is disjoint from `data`, and is not yet shared.
+            unsafe { arena::copy(data, contents) };
+            return Ok(buffer);
         }
         let raw = objc("newBufferWithBytes", || {
             // SAFETY: `data` is a live, non-empty slice of `data.len()`
