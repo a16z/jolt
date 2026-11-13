@@ -86,14 +86,17 @@ inline void cached_booleanity_reduce(
                 tail, values, squares, weighted, pair, phase, lane, simdwidth, terms);
         }
         for (uint k = 0; k < 3; k++) {
+            if (k == 2 && !p.need_one) continue;
             TermAcc value = jolt::simd_merge(terms[k], simdwidth);
             if (lane == 0) sums[k].fmadd(e_in[block / BlockPairs], value.reduce());
         }
     }
     for (uint k = 0; k < 3; k++) {
+        if (k == 2 && !p.need_one) continue;
         Acc sum = jolt::threadgroup_merge(sums[k], scratch[k], lane, simdgroup, simdgroups, simdwidth);
         if (simdgroup == 0 && lane == 0) partials[3 * group + k] = e_out[group] * sum.reduce();
     }
+    if (!p.need_one && simdgroup == 0 && lane == 0) partials[3 * group + 2] = F::zero();
 }
 template <typename F>
 kernel void lazy_booleanity_cached(
