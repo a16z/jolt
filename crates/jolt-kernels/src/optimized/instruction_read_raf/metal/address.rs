@@ -12,10 +12,12 @@ pub(super) const KERNELS: [&str; 4] = [
     "address_combine",
     "address_cache_finish",
 ];
-const SPLIT_KERNELS: [&str; 3] = [
+const SPLIT_KERNELS: [&str; 5] = [
     "address_histogram_classify",
     "address_histogram_full",
     "address_histogram_radix16",
+    "address_histogram_radix16_one",
+    "address_histogram_radix16_two",
 ];
 const THREADS: usize = 256;
 const JOB_ROWS: usize = 1 << 16;
@@ -535,10 +537,19 @@ impl DeviceAddressScan {
                 )?;
                 let mut bindings = histogram_bindings.to_vec();
                 bindings.push(Binding::buffer(choices));
-                for (name, groups) in [
-                    ("address_histogram_full", 1),
-                    ("address_histogram_radix16", 2),
+                for (name, groups, suffix_lanes) in [
+                    ("address_histogram_full", 1, None),
+                    ("address_histogram_radix16", 2, None),
+                    ("address_histogram_radix16_one", 1, Some(1)),
+                    ("address_histogram_radix16_two", 1, Some(2)),
                 ] {
+                    if suffix_lanes.is_some_and(|lanes| {
+                        !job_slices[index]
+                            .iter()
+                            .any(|job| job[3] == 0 && job[4] == lanes)
+                    }) {
+                        continue;
+                    }
                     dispatch(
                         &self.gpu,
                         &mut batch,

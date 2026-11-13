@@ -88,13 +88,15 @@ impl MetalInstructionReadRaf {
         }
         if histogram_mode == HistogramMode::Split {
             spec = spec.instantiate::<AkitaField>("address_histogram_classify");
-            for (name, radix) in [
-                ("address_histogram_full", false),
-                ("address_histogram_radix16", true),
+            for (name, radix, lanes) in [
+                ("address_histogram_full", false, address::JOB_LANES),
+                ("address_histogram_radix16", true, address::JOB_LANES),
+                ("address_histogram_radix16_one", true, 1),
+                ("address_histogram_radix16_two", true, 2),
             ] {
                 let host = host_name::<AkitaField>(name);
                 spec = spec.source(name, &format!(
-                    "template [[host_name(\"{host}\")]] [[kernel]] decltype(address_histogram_selected<{field}, {radix}>) address_histogram_selected<{field}, {radix}>;"
+                    "template [[host_name(\"{host}\")]] [[kernel]] decltype(address_histogram_selected<{field}, {radix}, {lanes}>) address_histogram_selected<{field}, {radix}, {lanes}>;"
                 )).kernel(&host);
             }
         }
