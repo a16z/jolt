@@ -1,6 +1,6 @@
 use super::{compute_error, MetalTraceSetup};
 use akita_error::AkitaError;
-use akita_pcs::custom_source::CommitInnerPlan;
+use akita_pcs::custom_source::{CommitInnerPlan, DecomposeFoldPlan};
 use akita_types::{AkitaExpandedSetup, RingVec};
 use jolt_akita::{AkitaField, DenseCommitKernel};
 use std::{
@@ -17,6 +17,33 @@ impl Debug for DenseCompute {
     }
 }
 impl DenseCommitKernel for DenseCompute {
+    fn decompose_fold(
+        &self,
+        coefficients: &[AkitaField],
+        plan: DecomposeFoldPlan<'_>,
+    ) -> Result<Option<Vec<i32>>, AkitaError> {
+        if plan.num_positions_per_block != 512 || plan.num_digits != 5 || plan.log_basis != 14 {
+            return Ok(None);
+        }
+        for challenge in plan.challenges {
+            challenge.validate::<512>()?;
+        }
+        let challenges: Vec<_> = plan
+            .challenges
+            .iter()
+            .map(|c| akita_metal::onehot_fold::OneHotFoldChallenge {
+                positions: &c.positions,
+                coefficients: &c.coeffs,
+            })
+            .collect();
+        if !akita_metal::dense_fold::supports_bound(&challenges) {
+            return Ok(None);
+        }
+        akita_metal::dense_fold::fold(&self.shared.metal, coefficients, 512, &challenges)
+            .map(Some)
+            .map_err(compute_error)
+    }
+
     fn supports(&self, plan: &CommitInnerPlan) -> bool {
         plan.ring_dimension == 512
             && plan.n_a == 2

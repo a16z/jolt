@@ -327,7 +327,7 @@ akita-params = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "119
 akita-transcript = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "1196c340b96317219061ad8d2c06d340cb3252d0", default-features = false }
 akita-prover = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "1196c340b96317219061ad8d2c06d340cb3252d0", default-features = false }
 akita-verifier = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "1196c340b96317219061ad8d2c06d340cb3252d0", default-features = false }
-akita-metal = { path = "../akita-metal-key-prefetch-20261113.noindex/crates/akita-metal", default-features = false }
+akita-metal = { path = "../akita-metal-opening-fold-20261113.noindex/crates/akita-metal", default-features = false }
 
 # Core Utilities
 clap = { version = "4.6.1", features = ["derive"] }

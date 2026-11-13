@@ -5,12 +5,12 @@ use akita_pcs::custom_source::{
     cpu_external_inner_commitment_capability, cpu_external_inner_prepared_setup,
     AvailablePolynomialTypes, BackendKindId, CommitInnerPlan, CommitSourceDescriptor,
     CommitmentSource, CpuFoldResponses, CpuPreparedSetup, DecomposeFoldBatchPlan,
-    ExternalInnerCommitmentCapability, ExternalInnerCommitmentInput,
-    ExternalInnerCommitmentOperation, ExternalOperationIdentity, OpeningBatchKernel,
-    OpeningFoldOutput, OpeningFoldPlan, PolynomialRepresentation, PolynomialTypeSelection,
-    PreparedExternalInnerCommitment, RootOpeningSource, RootPolyMeta, RootPolyShape,
-    SourceCoefficients, SubringCoefficientPackingBatchKernel, SubringCoefficientPackingPartials,
-    SubringCoefficientPackingPlan,
+    DecomposeFoldPlan, DecomposeFoldWitness, ExternalInnerCommitmentCapability,
+    ExternalInnerCommitmentInput, ExternalInnerCommitmentOperation, ExternalOperationIdentity,
+    OpeningBatchKernel, OpeningFoldOutput, OpeningFoldPlan, PolynomialRepresentation,
+    PolynomialTypeSelection, PreparedExternalInnerCommitment, RootOpeningSource, RootPolyMeta,
+    RootPolyShape, SourceCoefficients, SubringCoefficientPackingBatchKernel,
+    SubringCoefficientPackingPartials, SubringCoefficientPackingPlan,
 };
 use akita_pcs::{CpuBackend, DensePoly};
 use akita_types::{AkitaExpandedSetup, RingVec};
@@ -19,6 +19,15 @@ use std::{any::Any, borrow::Cow, fmt::Debug, sync::Arc};
 /// Arithmetic for a dense source whose storage and opening remain CPU-owned.
 /// Admission is side-effect-free; errors after admission must propagate.
 pub trait DenseCommitKernel: Debug + Send + Sync {
+    /// Optional exact integer opening arithmetic. None declines before execution;
+    /// admitted failures propagate. Returned coefficients are position/digit/ring.
+    fn decompose_fold(
+        &self,
+        _coefficients: &[AkitaField],
+        _plan: DecomposeFoldPlan<'_>,
+    ) -> Result<Option<Vec<i32>>, AkitaError> {
+        Ok(None)
+    }
     fn supports(&self, plan: &CommitInnerPlan) -> bool;
     fn commit(
         &self,
@@ -163,6 +172,58 @@ impl<const D: usize> OpeningBatchKernel<DenseComputeBatch<'_, D>, AkitaField, D>
         source: DenseComputeBatch<'_, D>,
         plan: DecomposeFoldBatchPlan<'_>,
     ) -> Result<CpuFoldResponses, AkitaError> {
+        if let (512, [poly]) = (D, source.0) {
+            let (positions, digits, basis) = plan.scalar_params();
+            if positions != 0 {
+                let blocks = plan.validate_uniform_batch(std::iter::once(
+                    RootPolyShape::<AkitaField, D>::num_live_ring_elems(&poly.poly)
+                        .div_ceil(positions),
+                ))?;
+                let selected = match plan {
+                    DecomposeFoldBatchPlan::Sparse { challenges, .. } => Some((challenges, false)),
+                    DecomposeFoldBatchPlan::SparseChunked {
+                        challenges,
+                        chunk_ranges,
+                        ..
+                    } if chunk_ranges.len() == 1
+                        && chunk_ranges
+                            .first()
+                            .is_some_and(|range| range.start == 0 && range.end == blocks) =>
+                    {
+                        Some((challenges.as_slice(), true))
+                    }
+                    DecomposeFoldBatchPlan::SparseChunked { .. } => None,
+                };
+                if let Some((challenges, chunked)) = selected {
+                    if let Some(flat) = poly.kernel.decompose_fold(
+                        poly.poly.field_coeffs(),
+                        DecomposeFoldPlan {
+                            challenges,
+                            num_positions_per_block: positions,
+                            num_digits: digits,
+                            log_basis: basis,
+                        },
+                    )? {
+                        let expected = akita_error::checked::product([positions, digits, D])
+                            .ok_or_else(|| {
+                                AkitaError::InvalidInput("dense fold output extent overflow".into())
+                            })?;
+                        if flat.len() != expected {
+                            return Err(AkitaError::InvalidSize {
+                                expected,
+                                actual: flat.len(),
+                            });
+                        }
+                        let witness = DecomposeFoldWitness::from_centered_flat::<D>(flat)?;
+                        return if chunked {
+                            CpuFoldResponses::chunked::<D>(vec![witness])
+                        } else {
+                            Ok(CpuFoldResponses::sparse(witness))
+                        };
+                    }
+                }
+            }
+        }
         let polys = source.0.iter().map(|p| &p.poly).collect::<Vec<_>>();
         let view =
             <DensePoly<AkitaField> as RootOpeningSource<AkitaField, D>>::opening_batch(&polys)?;
