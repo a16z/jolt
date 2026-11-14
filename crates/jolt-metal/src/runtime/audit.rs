@@ -1,4 +1,5 @@
 //! Opt-in completed-command diagnostics. No new dispatch, encoder or wait.
+use std::io::Write;
 use std::sync::{Arc, OnceLock};
 
 #[repr(C)]
@@ -48,27 +49,27 @@ impl HostTimes {
         })
     }
 }
-#[expect(
-    clippy::print_stderr,
-    reason = "opt-in raw timing artifact, emitted after completion"
-)]
+/// Writes one diagnostic line with a single system call. Standard error is
+/// unbuffered, so formatting straight into it issues one write per fragment:
+/// a batch of a few hundred dispatches then spends milliseconds in the
+/// kernel between two GPU submissions.
+fn write_line(line: String) {
+    // A failed diagnostic write has no one to report to.
+    let _ = std::io::stderr().lock().write_all(line.as_bytes());
+}
 pub(crate) fn emit(t: &HostTimes, pipelines: &[Arc<str>]) {
     let observed = ticks();
     let (status, base) = timebase();
     // Pipeline names are validated ASCII identifiers by LibrarySpec. Their
     // Debug representation is consequently a valid JSON string array.
-    eprintln!("JOLT_BATCH_AUDIT {{\"pipelines\":{:?},\"status\":{},\"numer\":{},\"denom\":{},\"created\":{},\"commit_start\":{},\"commit_end\":{},\"wait_start\":{},\"wait_end\":{},\"observed\":{},\"kernel_start_s\":{:?},\"kernel_end_s\":{:?},\"gpu_start_s\":{:?},\"gpu_end_s\":{:?}}}",
-        pipelines,status,base.numer,base.denom,t.created,t.commit_start,t.commit_end,t.wait_start,t.wait_end,observed,t.kernel_start_s,t.kernel_end_s,t.gpu_start_s,t.gpu_end_s);
+    write_line(format!("JOLT_BATCH_AUDIT {{\"pipelines\":{:?},\"status\":{},\"numer\":{},\"denom\":{},\"created\":{},\"commit_start\":{},\"commit_end\":{},\"wait_start\":{},\"wait_end\":{},\"observed\":{},\"kernel_start_s\":{:?},\"kernel_end_s\":{:?},\"gpu_start_s\":{:?},\"gpu_end_s\":{:?}}}\n",
+        pipelines,status,base.numer,base.denom,t.created,t.commit_start,t.commit_end,t.wait_start,t.wait_end,observed,t.kernel_start_s,t.kernel_end_s,t.gpu_start_s,t.gpu_end_s));
 }
-#[expect(
-    clippy::print_stderr,
-    reason = "opt-in stage boundaries in the same Mach clock as batches"
-)]
 pub fn marker(label: &str) {
     if enabled() {
         let observed = ticks();
         let (status, base) = timebase();
         // Labels supplied by the profile harness are fixed identifiers.
-        eprintln!("JOLT_BATCH_MARKER {{\"label\":{:?},\"ticks\":{},\"status\":{},\"numer\":{},\"denom\":{}}}", label,observed,status,base.numer,base.denom);
+        write_line(format!("JOLT_BATCH_MARKER {{\"label\":{:?},\"ticks\":{},\"status\":{},\"numer\":{},\"denom\":{}}}\n", label,observed,status,base.numer,base.denom));
     }
 }
