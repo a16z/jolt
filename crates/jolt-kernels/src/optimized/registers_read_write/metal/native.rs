@@ -117,15 +117,30 @@ impl IncrementWriter {
 /// The CPU index columns and write increments of the register rows. They
 /// depend on the trace alone, so they can be built before stage 4.
 pub(super) struct RegisterColumns {
-    rs1: Vec<Option<u8>>,
-    rs2: Vec<Option<u8>>,
+    operands: DeviceBuffer<u16>,
     rd: Vec<Option<u8>>,
     rd_inc: NativeIncrements,
 }
 
+/// The two read-operand registers of a cycle as the operand-claim kernel
+/// reads them: `rs1` in the low byte, `rs2` in the high byte, `0xff` absent.
+fn pack_operands(row: &RegisterCycleRow) -> u16 {
+    u16::from_le_bytes([
+        row.rs1.map_or(u8::MAX, |(index, _)| index),
+        row.rs2.map_or(u8::MAX, |(index, _)| index),
+    ])
+}
+
+/// The register entries with the device column of their read operands, which
+/// replaces the host index columns on this path.
+pub(super) struct NativeCollection {
+    pub(super) entries: CollectRegisterEntries<NativeRows, NativeIncrements>,
+    pub(super) operands: DeviceBuffer<u16>,
+}
+
 impl RegisterColumns {
     pub(super) fn len(&self) -> usize {
-        self.rs1.len()
+        self.rd.len()
     }
 
     /// The columns of the native core rows `source`.
@@ -145,8 +160,9 @@ impl RegisterColumns {
         prefix: usize,
         row_at: impl Fn(usize) -> Result<RegisterCycleRow, E> + Sync,
     ) -> Result<Self, KernelError<F>> {
-        let mut rs1 = Vec::with_capacity(prefix);
-        let mut rs2 = Vec::with_capacity(prefix);
+        let mut operands =
+            DeviceBuffer::<MaybeUninit<u16>>::uninit(device, prefix).map_err(compute_error)?;
+        let packed = operands.write_uninit().map_err(compute_error)?;
         let mut rd = Vec::with_capacity(prefix);
         let mut increments = IncrementWriter::new(device, prefix)?;
         let inc = increments.slots(prefix)?;
@@ -154,20 +170,18 @@ impl RegisterColumns {
         {
             let error = FirstErrorLatch::new();
             (
-                rs1.spare_capacity_mut()[..prefix].par_chunks_mut(1 << 14),
-                rs2.spare_capacity_mut()[..prefix].par_chunks_mut(1 << 14),
+                packed.par_chunks_mut(1 << 14),
                 rd.spare_capacity_mut()[..prefix].par_chunks_mut(1 << 14),
                 inc.par_chunks_mut(1 << 14),
             )
                 .into_par_iter()
                 .enumerate()
-                .for_each(|(chunk, (rs1, rs2, rd, inc))| {
+                .for_each(|(chunk, (packed, rd, inc))| {
                     for offset in 0..inc.len() {
                         let index = (chunk << 14) + offset;
                         match row_at(index) {
                             Ok(row) => {
-                                let _ = rs1[offset].write(row.rs1.map(|(index, _)| index));
-                                let _ = rs2[offset].write(row.rs2.map(|(index, _)| index));
+                                let _ = packed[offset].write(pack_operands(&row));
                                 let _ = rd[offset].write(row.rd.map(|(index, ..)| index));
                                 let _ = inc[offset].write(row.write_increment());
                             }
@@ -181,25 +195,23 @@ impl RegisterColumns {
             if let Some(failure) = error.take() {
                 return Err(failure.into());
             }
-            // SAFETY: the joined disjoint writers initialized every slot of all
-            // three index columns; a failed row returned before this point.
+            // SAFETY: the joined disjoint writers initialized every slot of
+            // the index column; a failed row returned before this point.
             unsafe {
-                rs1.set_len(prefix);
-                rs2.set_len(prefix);
                 rd.set_len(prefix);
             }
         }
         #[cfg(not(feature = "parallel"))]
-        for (index, inc) in inc.iter_mut().enumerate() {
+        for (index, (inc, packed)) in inc.iter_mut().zip(packed).enumerate() {
             let row = row_at(index).map_err(Into::into)?;
-            rs1.push(row.rs1.map(|(index, _)| index));
-            rs2.push(row.rs2.map(|(index, _)| index));
+            let _ = packed.write(pack_operands(&row));
             rd.push(row.rd.map(|(index, ..)| index));
             let _ = inc.write(row.write_increment());
         }
         Ok(Self {
-            rs1,
-            rs2,
+            // SAFETY: every operand slot of the prefix was written above; a
+            // failed row returned before this point.
+            operands: unsafe { operands.assume_init() }.map_err(compute_error)?,
             rd,
             // SAFETY: a failed row returned above; every increment slot of
             // the prefix was otherwise written.
@@ -363,7 +375,7 @@ impl NativeRows {
         mut self,
         device: &Device,
         early: Option<RegisterColumns>,
-    ) -> Result<CollectRegisterEntries<Self, NativeIncrements>, KernelError<F>> {
+    ) -> Result<NativeCollection, KernelError<F>> {
         let Self::Shared { values, rows, .. } = &mut self else {
             return Err(KernelError::InvariantViolation {
                 reason: "shared claims require native core rows",
@@ -375,12 +387,15 @@ impl NativeRows {
                 RegisterColumns::from_core(device, &values.read().map_err(compute_error)?[..*rows])?
             }
         };
-        Ok(CollectRegisterEntries {
-            entries: self,
-            rs1_indices: columns.rs1,
-            rs2_indices: columns.rs2,
-            rd_indices: columns.rd,
-            rd_inc: columns.rd_inc,
+        Ok(NativeCollection {
+            entries: CollectRegisterEntries {
+                entries: self,
+                rs1_indices: Vec::new(),
+                rs2_indices: Vec::new(),
+                rd_indices: columns.rd,
+                rd_inc: columns.rd_inc,
+            },
+            operands: columns.operands,
         })
     }
 
@@ -388,7 +403,7 @@ impl NativeRows {
         gpu: &RegisterGpu,
         access: &RandomAccessRows,
         prefix: usize,
-    ) -> Result<CollectRegisterEntries<Self, NativeIncrements>, KernelError<F>> {
+    ) -> Result<NativeCollection, KernelError<F>> {
         let span = tracing::info_span!(
             "metal_registers_native_capture",
             prefix,
@@ -398,8 +413,9 @@ impl NativeRows {
         let mut values = DeviceBuffer::<MaybeUninit<NativeRow>>::uninit(&gpu.device, prefix)
             .map_err(compute_error)?;
         let slots = values.write_uninit().map_err(compute_error)?;
-        let mut rs1 = Vec::with_capacity(prefix);
-        let mut rs2 = Vec::with_capacity(prefix);
+        let mut operands =
+            DeviceBuffer::<MaybeUninit<u16>>::uninit(&gpu.device, prefix).map_err(compute_error)?;
+        let packed = operands.write_uninit().map_err(compute_error)?;
         let mut rd = Vec::with_capacity(prefix);
         let mut increments = IncrementWriter::new(&gpu.device, prefix)?;
         let inc = increments.slots(prefix)?;
@@ -408,21 +424,19 @@ impl NativeRows {
             let error = FirstErrorLatch::new();
             (
                 slots.par_chunks_mut(1 << 14),
-                rs1.spare_capacity_mut()[..prefix].par_chunks_mut(1 << 14),
-                rs2.spare_capacity_mut()[..prefix].par_chunks_mut(1 << 14),
+                packed.par_chunks_mut(1 << 14),
                 rd.spare_capacity_mut()[..prefix].par_chunks_mut(1 << 14),
                 inc.par_chunks_mut(1 << 14),
             )
                 .into_par_iter()
                 .enumerate()
-                .for_each(|(chunk, (slots, rs1, rs2, rd, inc))| {
+                .for_each(|(chunk, (slots, packed, rd, inc))| {
                     for offset in 0..slots.len() {
                         let index = (chunk << 14) + offset;
                         match access.window::<RegisterCycleRow>(index) {
                             Ok(row) => {
                                 let _ = slots[offset].write(NativeRow::from_row(row));
-                                let _ = rs1[offset].write(row.rs1.map(|(index, _)| index));
-                                let _ = rs2[offset].write(row.rs2.map(|(index, _)| index));
+                                let _ = packed[offset].write(pack_operands(&row));
                                 let _ = rd[offset].write(row.rd.map(|(index, ..)| index));
                                 let _ = inc[offset].write(row.write_increment());
                             }
@@ -436,38 +450,40 @@ impl NativeRows {
             if let Some(failure) = error.take() {
                 return Err(failure.into());
             }
-            // SAFETY: the joined disjoint writers initialized every slot of all
-            // three CPU index columns; extraction failure returned before this point.
+            // SAFETY: the joined disjoint writers initialized every slot of the
+            // CPU index column; extraction failure returned before this point.
             unsafe {
-                rs1.set_len(prefix);
-                rs2.set_len(prefix);
                 rd.set_len(prefix);
             }
         }
         #[cfg(not(feature = "parallel"))]
-        for (index, slot) in slots.iter_mut().enumerate() {
+        for (index, (slot, packed)) in slots.iter_mut().zip(packed).enumerate() {
             let row = access.window::<RegisterCycleRow>(index)?;
             let _ = slot.write(NativeRow::from_row(row));
-            rs1.push(row.rs1.map(|(index, _)| index));
-            rs2.push(row.rs2.map(|(index, _)| index));
+            let _ = packed.write(pack_operands(&row));
             rd.push(row.rd.map(|(index, ..)| index));
             let _ = inc[index].write(row.write_increment());
         }
         // SAFETY: every complete 40B row, including reserved bytes, was written
         // through the exclusive host slice before publication or any GPU access.
         let values = unsafe { values.assume_init() }.map_err(compute_error)?;
+        // SAFETY: the same pass wrote every operand slot of the prefix.
+        let operands = unsafe { operands.assume_init() }.map_err(compute_error)?;
         drop(span);
-        Ok(CollectRegisterEntries {
-            entries: Self::Captured {
-                values,
-                unused_core: DeviceBuffer::zeroed(&gpu.device, 1).map_err(compute_error)?,
+        Ok(NativeCollection {
+            entries: CollectRegisterEntries {
+                entries: Self::Captured {
+                    values,
+                    unused_core: DeviceBuffer::zeroed(&gpu.device, 1).map_err(compute_error)?,
+                },
+                rs1_indices: Vec::new(),
+                rs2_indices: Vec::new(),
+                rd_indices: rd,
+                // SAFETY: extraction failures return before publication; all
+                // joined writers otherwise initialized the entire increment prefix.
+                rd_inc: unsafe { increments.finish(prefix)? },
             },
-            rs1_indices: rs1,
-            rs2_indices: rs2,
-            rd_indices: rd,
-            // SAFETY: extraction failures return before publication; all joined
-            // writers otherwise initialized the entire increment prefix.
-            rd_inc: unsafe { increments.finish(prefix)? },
+            operands,
         })
     }
 }

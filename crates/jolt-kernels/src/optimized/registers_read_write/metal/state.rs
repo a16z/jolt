@@ -811,7 +811,7 @@ impl RegisterGpu {
         Ok(())
     }
 
-    fn dispatch(
+    pub(super) fn dispatch(
         &self,
         name: &str,
         bindings: &[Binding<'_>],

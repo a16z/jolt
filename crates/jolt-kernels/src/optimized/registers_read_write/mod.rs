@@ -304,6 +304,31 @@ impl<F: JoltField> ReadWriteKernel<F> {
     }
 }
 
+impl<F: JoltField> ReadWriteKernel<F> {
+    /// The output claims, taking the two read-operand claims at the opening
+    /// point's address and cycle halves from `operands`.
+    fn output_claims_with(
+        &self,
+        operands: impl FnOnce(&Self, &[F], &[F]) -> Result<(F, F), SumcheckKernelError<F>>,
+    ) -> Result<RegistersReadWriteOutputClaims<F>, SumcheckKernelError<F>> {
+        self.challenges.require_complete()?;
+        let point = self
+            .dimensions
+            .read_write_opening_point(self.challenges.as_slice())
+            .map_err(|_| SumcheckKernelError::InvariantViolation {
+                reason: "invalid register read/write opening point",
+            })?;
+        let (rs1_ra, rs2_ra) = operands(self, &point.r_address, &point.r_cycle)?;
+        Ok(RegistersReadWriteOutputClaims {
+            registers_val: self.address.val[0],
+            rs1_ra,
+            rs2_ra,
+            rd_wa: self.address.wa[0],
+            rd_inc: self.address.inc_scalar,
+        })
+    }
+}
+
 impl<F: JoltField> ProveRounds<F> for ReadWriteKernel<F> {
     fn num_rounds(&self) -> usize {
         self.dimensions.read_write_rounds()
@@ -337,20 +362,8 @@ impl<F: JoltField> SumcheckKernel<F> for ReadWriteKernel<F> {
         &mut self,
         _inputs: &SumcheckInputClaims<F, Self::Relation>,
     ) -> Result<RegistersReadWriteOutputClaims<F>, SumcheckKernelError<F>> {
-        self.challenges.require_complete()?;
-        let point = self
-            .dimensions
-            .read_write_opening_point(self.challenges.as_slice())
-            .map_err(|_| SumcheckKernelError::InvariantViolation {
-                reason: "invalid register read/write opening point",
-            })?;
-        let (rs1_ra, rs2_ra) = self.one_hot_operand_claims(&point.r_address, &point.r_cycle);
-        Ok(RegistersReadWriteOutputClaims {
-            registers_val: self.address.val[0],
-            rs1_ra,
-            rs2_ra,
-            rd_wa: self.address.wa[0],
-            rd_inc: self.address.inc_scalar,
+        self.output_claims_with(|kernel, r_address, r_cycle| {
+            Ok(kernel.one_hot_operand_claims(r_address, r_cycle))
         })
     }
 

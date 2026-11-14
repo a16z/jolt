@@ -5,6 +5,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use bytemuck_derive::{Pod, Zeroable};
+
 use crate::metal::ProofScratch;
 use crate::optimized::native_operands::{ForRegisters, SharedCore, SOURCE_HEADER};
 use jolt_akita::AkitaField as F;
@@ -61,6 +63,7 @@ impl MetalRegistersReadWrite {
             "rw_sparse_message",
             "rw_sparse_bind",
             "rw_sparse_bind_message_cooperative",
+            "rw_operand_claims",
         ] {
             spec = spec.instantiate::<F>(name);
         }
@@ -245,19 +248,26 @@ impl PrepareKernel<F, RegistersReadWriteChecking<F>> for MetalRegistersReadWrite
             return OptimizedRegistersReadWrite.prepare(session, witness, inputs);
         }
         let access = access.ok_or_else(|| compute_error(invalid("native source disappeared")))?;
+        let mut operands = None;
         let prepared = OptimizedRegistersReadWrite::prepare_with_collector(
             session,
             witness,
             inputs,
-            |_, _| match shared {
-                Some(rows) => rows.collect_shared(&self.gpu.device, early),
-                None => NativeRows::capture(&self.gpu, &access, prefix),
+            |_, _| {
+                let collected = match shared {
+                    Some(rows) => rows.collect_shared(&self.gpu.device, early),
+                    None => NativeRows::capture(&self.gpu, &access, prefix),
+                }?;
+                operands = Some(collected.operands);
+                Ok(collected.entries)
             },
         )?;
         let (cpu, seed) = match prepared {
             PreparedReadWrite::Cycle { kernel, seed } => (kernel, seed),
             PreparedReadWrite::Address(cpu) => return Ok(Box::new(cpu)),
         };
+        let operands =
+            operands.ok_or_else(|| compute_error(invalid("register operand column missing")))?;
         let memory =
             plan.ok_or_else(|| compute_error(invalid("admitted memory plan disappeared")))?;
         let state::PreparedDeviceCycle {
@@ -291,6 +301,7 @@ impl PrepareKernel<F, RegistersReadWriteChecking<F>> for MetalRegistersReadWrite
             device: Some(device),
             gpu: Arc::clone(&self.gpu),
             tail_entries: self.tail_entries,
+            operands,
         }))
     }
 }
@@ -303,6 +314,64 @@ struct MetalRegisterKernel {
     #[cfg_attr(feature = "allocative", allocative(skip))]
     gpu: Arc<RegisterGpu>,
     tail_entries: usize,
+    /// Each cycle's two read-operand registers, for the output claims.
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    operands: DeviceBuffer<u16>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct OperandParams {
+    cycles: u32,
+    cycle_bits: u32,
+    address_bits: u32,
+}
+
+impl RegisterGpu {
+    /// `Σ_j [index_j hot] · eq(r_address, index_j) · eq(r_cycle, j)` for the
+    /// two read operands: [`OperandEq`]'s split, one device thread per block
+    /// of low cycle bits.
+    #[tracing::instrument(skip_all, name = "metal_registers_operand_claims")]
+    fn operand_claims(
+        &self,
+        operands: &DeviceBuffer<u16>,
+        r_address: &[F],
+        r_cycle: &[F],
+    ) -> Result<(F, F), MetalError> {
+        let eq = OperandEq::new(r_address, r_cycle);
+        let cycles = operands.len();
+        let blocks = cycles.div_ceil(1 << eq.cycle_bits_in_lo);
+        if blocks > eq.hi.len() || eq.lo.len() != 1 << (eq.cycle_bits_in_lo + eq.addr_bits) {
+            return Err(invalid("register operand columns exceed the opening point"));
+        }
+        let params = OperandParams {
+            cycles: u32_shape(cycles)?,
+            cycle_bits: u32_shape(eq.cycle_bits_in_lo)?,
+            address_bits: u32_shape(eq.addr_bits)?,
+        };
+        let lo = DeviceBuffer::from_slice(&self.device, &eq.lo)?;
+        let hi = DeviceBuffer::from_slice(&self.device, &eq.hi)?;
+        let partials = DeviceBuffer::<MaybeUninit<F>>::uninit(&self.device, 2 * blocks)?;
+        self.dispatch(
+            "rw_operand_claims",
+            &[
+                Binding::buffer(operands),
+                Binding::buffer(&lo),
+                Binding::buffer(&hi),
+                Binding::buffer(&partials),
+                Binding::value(&params),
+            ],
+            blocks.next_multiple_of(THREADS),
+        )?;
+        // SAFETY: the completed dispatch wrote both partials of every block.
+        let mut partials = unsafe { partials.assume_init() }?;
+        let mut claims = (F::zero(), F::zero());
+        for [rs1, rs2] in partials.read()?.as_chunks::<2>().0 {
+            claims.0 += *rs1;
+            claims.1 += *rs2;
+        }
+        Ok(claims)
+    }
 }
 
 impl ProveRounds<F> for MetalRegisterKernel {
@@ -374,9 +443,15 @@ impl SumcheckKernel<F> for MetalRegisterKernel {
     type Relation = RegistersReadWriteChecking<F>;
     fn output_claims(
         &mut self,
-        inputs: &SumcheckInputClaims<F, Self::Relation>,
+        _inputs: &SumcheckInputClaims<F, Self::Relation>,
     ) -> Result<RegistersReadWriteOutputClaims<F>, SumcheckKernelError<F>> {
-        self.cpu.output_claims(inputs)
+        self.cpu.output_claims_with(|_, r_address, r_cycle| {
+            self.gpu
+                .operand_claims(&self.operands, r_address, r_cycle)
+                .map_err(|_| SumcheckKernelError::InvariantViolation {
+                    reason: "Metal register operand claims failed",
+                })
+        })
     }
     fn validate_derived_tables(
         &self,

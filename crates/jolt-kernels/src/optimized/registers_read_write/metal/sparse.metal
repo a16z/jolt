@@ -512,3 +512,27 @@ kernel void rw_sparse_bind_message_cooperative(
         if (simdgroup == 0 && lane == 0) partials[3*group+k] = sum.reduce();
     }
 }
+
+struct RegisterOperandParams { uint cycles, cycle_bits, address_bits; };
+// One thread per block of 2^cycle_bits cycles: e_hi[block] times the sum of
+// e_lo[(cycle in block, register)] over the block's cycles, for each read
+// operand. A cycle holds rs1 in its low byte and rs2 in its high byte; 0xff
+// marks an absent operand.
+template <typename F>
+kernel void rw_operand_claims(
+    device const ushort* operands [[buffer(0)]], device const F* e_lo [[buffer(1)]],
+    device const F* e_hi [[buffer(2)]], device F* partials [[buffer(3)]],
+    constant RegisterOperandParams& p [[buffer(4)]], uint block [[thread_position_in_grid]]) {
+    ulong first = ulong(block) << p.cycle_bits;
+    if (first >= p.cycles) return;
+    uint count = uint(metal::min(ulong(1) << p.cycle_bits, ulong(p.cycles) - first));
+    F sums[2] = {F::zero(), F::zero()};
+    for (uint j = 0; j < count; j++) {
+        uint packed = operands[first + j];
+        uint rs1 = packed & 0xffu, rs2 = packed >> 8;
+        if (rs1 != 0xffu) sums[0] = sums[0] + e_lo[(j << p.address_bits) | rs1];
+        if (rs2 != 0xffu) sums[1] = sums[1] + e_lo[(j << p.address_bits) | rs2];
+    }
+    partials[2 * block] = e_hi[block] * sums[0];
+    partials[2 * block + 1] = e_hi[block] * sums[1];
+}
