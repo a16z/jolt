@@ -1,6 +1,7 @@
 use std::{
     fmt,
     sync::{Arc, Mutex, Weak},
+    thread::Builder,
 };
 
 use akita_error::{checked, AkitaError};
@@ -638,10 +639,10 @@ impl TraceOneHotComputeKernel for MetalTraceCompute {
         if one_hot_k == 256 && !onehot_panel::supports_shape(plan.ring_dimension, shape) {
             return Ok(None);
         }
-        if cached
+        let stale = cached
             .as_ref()
-            .is_none_or(|cached| cached.len != key_len || cached.degree != plan.ring_dimension)
-        {
+            .is_none_or(|cached| cached.len != key_len || cached.degree != plan.ring_dimension);
+        let prepare_key = || {
             let _prepare = tracing::info_span!("metal_trace_commit_prepare_key").entered();
             let key = if one_hot_k == 16 {
                 PreparedKey::Ntt(
@@ -654,16 +655,12 @@ impl TraceOneHotComputeKernel for MetalTraceCompute {
                         .map_err(compute_error)?,
                 )
             };
-            *cached = Some(PreparedTraceKey {
+            Ok::<_, AkitaError>(PreparedTraceKey {
                 len: key_len,
                 degree: plan.ring_dimension,
                 key,
-            });
-        }
-        let key = &cached
-            .as_ref()
-            .ok_or_else(|| compute_error("missing prepared key"))?
-            .key;
+            })
+        };
         let mut workspace = OneHotNttWorkspace::new(&self.shared.metal);
         let mut shared_workspace = SharedKeyNttWorkspace::new(&self.shared.metal);
         let mut panel_workspace = OneHotPanelWorkspace::new(&self.shared.metal);
@@ -679,8 +676,32 @@ impl TraceOneHotComputeKernel for MetalTraceCompute {
             });
         let pipelined = std::env::var("JOLT_METAL_COMMIT_PIPELINE").as_deref() != Ok("0")
             && active_blocks > blocks_per_window;
-        let completed =
+        let parent = tracing::Span::current();
+        let completed = std::thread::scope(|scope| {
+            // The key uploads on a thread of its own while the first window is
+            // packed; the first dispatch collects it.
+            let mut preparing = stale
+                .then(|| {
+                    Builder::new()
+                        .name("jolt-commit-key".into())
+                        .spawn_scoped(scope, move || parent.in_scope(prepare_key))
+                        .map_err(|error| {
+                            compute_error(format!("key preparation could not start: {error}"))
+                        })
+                })
+                .transpose()?;
             WindowStream::new(windows).visit(pipelined, |(first_block, blocks, sources)| {
+                if let Some(preparing) = preparing.take() {
+                    *cached = Some(
+                        preparing
+                            .join()
+                            .map_err(|_| compute_error("key preparation panicked"))??,
+                    );
+                }
+                let key = &cached
+                    .as_ref()
+                    .ok_or_else(|| compute_error("missing prepared key"))?
+                    .key;
                 let dispatch = tracing::info_span!(
                     "metal_trace_commit_dispatch",
                     first_block,
@@ -763,7 +784,8 @@ impl TraceOneHotComputeKernel for MetalTraceCompute {
                     retained.windows.push((first_block, sources));
                 }
                 Ok(true)
-            })?;
+            })
+        })?;
         if !completed {
             return Ok(None);
         }
