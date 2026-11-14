@@ -120,23 +120,32 @@ impl<F: JoltField> PrepareKernel<F, RamRaClaimReduction<F>> for OptimizedBackend
 }
 
 fn build_q_tables<F: JoltField>(
-    addresses: &[u32],
+    addresses: &RamAddresses,
     eq_address: &[F],
     eq_hi: &[Vec<F>; TERMS],
     prefix_bits: usize,
 ) -> [Vec<F>; TERMS] {
     let prefix_size = 1usize << prefix_bits;
+    let add = |q: &mut [Vec<F>; TERMS], c: usize, address: u32| {
+        let c_lo = c & (prefix_size - 1);
+        let c_hi = c >> prefix_bits;
+        let h_c = eq_address[address as usize];
+        for x in 0..TERMS {
+            q[x][c_lo] += h_c * eq_hi[x][c_hi];
+        }
+    };
+    if let Some(accessed) = addresses.accessed() {
+        let mut q = core::array::from_fn(|_| vec![F::zero(); prefix_size]);
+        for &cycle in accessed {
+            add(&mut q, cycle as usize, addresses[cycle as usize]);
+        }
+        return q;
+    }
+    let addresses = addresses.prefix();
     let fill = |q: &mut [Vec<F>; TERMS], base: usize, chunk: &[u32]| {
         for (i, &address) in chunk.iter().enumerate() {
-            if address == NO_ACCESS {
-                continue;
-            }
-            let c = base + i;
-            let c_lo = c & (prefix_size - 1);
-            let c_hi = c >> prefix_bits;
-            let h_c = eq_address[address as usize];
-            for x in 0..TERMS {
-                q[x][c_lo] += h_c * eq_hi[x][c_hi];
+            if address != NO_ACCESS {
+                add(q, base + i, address);
             }
         }
     };
@@ -175,7 +184,7 @@ fn build_q_tables<F: JoltField>(
 }
 
 fn gather_h_prime<F: JoltField>(
-    addresses: &[u32],
+    addresses: &RamAddresses,
     eq_address: &[F],
     eq_prefix: &[F],
     prefix_bits: usize,
@@ -183,13 +192,22 @@ fn gather_h_prime<F: JoltField>(
 ) -> Vec<F> {
     let prefix_size = 1usize << prefix_bits;
     let suffix_size = 1usize << suffix_bits;
+    let add = |h: &mut Vec<F>, c: usize, address: u32| {
+        h[c >> prefix_bits] += eq_address[address as usize] * eq_prefix[c & (prefix_size - 1)];
+    };
+    if let Some(accessed) = addresses.accessed() {
+        let mut h = vec![F::zero(); suffix_size];
+        for &cycle in accessed {
+            add(&mut h, cycle as usize, addresses[cycle as usize]);
+        }
+        return h;
+    }
+    let addresses = addresses.prefix();
     let fill = |h: &mut Vec<F>, base: usize, chunk: &[u32]| {
         for (i, &address) in chunk.iter().enumerate() {
-            if address == NO_ACCESS {
-                continue;
+            if address != NO_ACCESS {
+                add(h, base + i, address);
             }
-            let c = base + i;
-            h[c >> prefix_bits] += eq_address[address as usize] * eq_prefix[c & (prefix_size - 1)];
         }
     };
 
@@ -271,7 +289,7 @@ impl<F: JoltField> RaReductionKernel<F> {
         } = &mut self.phase
         {
             if q[0].is_empty() {
-                *q = build_q_tables(addresses.prefix(), eq_address, eq_hi, prefix_bits);
+                *q = build_q_tables(addresses, eq_address, eq_hi, prefix_bits);
             }
         }
     }
@@ -321,7 +339,7 @@ impl<F: JoltField> RaReductionKernel<F> {
         let r_prefix: Vec<F> = challenges.iter().rev().copied().collect();
         let eq_prefix = eq_table(&r_prefix);
         let h = gather_h_prime(
-            addresses.prefix(),
+            &addresses,
             &eq_address,
             &eq_prefix,
             self.prefix_bits,
@@ -567,6 +585,24 @@ mod tests {
             RamOp::Read { word: 3 },
         ]);
         run_parity(FixtureShape { log_t: 5, ram_k: 8 }, ops, 59);
+    }
+
+    #[test]
+    fn matches_reference_on_listed_accesses() {
+        // Few enough accesses that the address column lists them and both
+        // table builds walk the list.
+        let mut ops = vec![RamOp::None; 5000];
+        for (cycle, word) in [(0, 2), (1, 5), (63, 2), (64, 7), (2047, 5), (4999, 0)] {
+            ops[cycle] = RamOp::Read { word };
+        }
+        run_parity(
+            FixtureShape {
+                log_t: 13,
+                ram_k: 8,
+            },
+            ops,
+            67,
+        );
     }
 
     #[test]
