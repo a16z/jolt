@@ -9,6 +9,9 @@ use jolt_metal::MetalError;
 use std::sync::Mutex;
 use std::thread::{Builder, JoinHandle};
 
+#[cfg(feature = "parallel")]
+use rayon::ThreadPoolBuilder;
+
 use super::super::metal_rows::{ResidentInstructionRows, UploadedRows};
 use super::*;
 
@@ -131,11 +134,26 @@ impl EarlyShared {
         let worker = Builder::new()
             .name("jolt-read-raf-early".into())
             .spawn(move || {
-                parent.in_scope(|| {
+                let build = || {
                     ScanPrelude::build(&point, rows, |input| {
                         prepare_address_scan(&gpu, &scan_owner, input, MIN_GPU_PREFIX)
                     })
-                })
+                };
+                // The build shares the host with the stage it runs beside. A
+                // pool of its own, `JOLT_METAL_EARLY_READ_RAF_THREADS` wide,
+                // bounds the cores it takes from that stage; unset, it uses
+                // the caller's pool.
+                #[cfg(feature = "parallel")]
+                let pool = std::env::var("JOLT_METAL_EARLY_READ_RAF_THREADS")
+                    .ok()
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .filter(|&threads| threads > 0)
+                    .and_then(|threads| ThreadPoolBuilder::new().num_threads(threads).build().ok());
+                #[cfg(feature = "parallel")]
+                if let Some(pool) = pool {
+                    return parent.in_scope(|| pool.install(build));
+                }
+                parent.in_scope(build)
             });
         if let Ok(worker) = worker {
             state.job = Some(EarlyJob {
