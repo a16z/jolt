@@ -10,69 +10,124 @@ void outer_finish_sample(thread jolt::Accumulator<F>* sums, threadgroup jolt::Ac
 struct OuterExtra { ulong pc, ram_address, ram_read, ram_write, product_lo, product_hi; };
 struct OuterParams { uint first_block, blocks, count, in_len, prefix, cycles, columns, need_one; };
 
+// A column is a flag bit (slot 32 + bit), one unsigned word, or a wide value
+// (the slots outer_is_wide names; native::ColumnWidth is the host's copy).
+inline bool outer_is_wide(uint slot) { return slot <= 2 || slot == 5 || slot == 13; }
+
+inline ulong outer_word(device const NativeCore* core, device const NativeLookup* lookup,
+                        device const OuterExtra* extra, uint row, uint slot,
+                        constant OuterParams& p) {
+    switch (slot) {
+        case 3: return extra[row].pc;
+        case 4: return core[row].pc;
+        case 6: return extra[row].ram_address;
+        case 7: return core[row].rs1;
+        case 8: return core[row].rs2;
+        case 9: return core[row].rd;
+        case 10: return extra[row].ram_read;
+        case 11: return extra[row].ram_write;
+        case 12: return lookup[row].left;
+        case 14: case 15: {
+            if (row + 1 >= p.cycles) return 0;
+            uint next = metal::min(row + 1, p.prefix);
+            return slot == 14 ? core[next].pc : extra[next].pc;
+        }
+        default: return core[row].lookup;
+    }
+}
+
 template <typename F>
-F outer_column(device const NativeCore* core, device const NativeLookup* lookup,
-               device const OuterExtra* extra, uint row, uint slot,
-               constant OuterParams& p, constant InputTerms& terms) {
-    NativeCore native = core[row];
-    if (slot >= 32) return F::from_u64((native.flags >> (slot - 32)) & 1u);
+F outer_wide(device const NativeCore* core, device const NativeLookup* lookup,
+             device const OuterExtra* extra, uint row, uint slot, constant InputTerms& terms) {
     switch (slot) {
         case 0: case 1: {
-            F left, right; native_inputs(native, terms, left, right);
+            F left, right; native_inputs(core[row], terms, left, right);
             return slot == 0 ? left : right;
         }
         case 2: {
             F value = F::from_u128(ulong2(extra[row].product_lo, extra[row].product_hi));
-            return (native.flags & (1u << 25)) ? F::zero() - value : value;
+            return (core[row].flags & (1u << 25)) ? F::zero() - value : value;
         }
-        case 3: return F::from_u64(extra[row].pc);
-        case 4: return F::from_u64(native.pc);
-        case 5: return native_operand<F>(native, 3);
-        case 6: return F::from_u64(extra[row].ram_address);
-        case 7: return F::from_u64(native.rs1);
-        case 8: return F::from_u64(native.rs2);
-        case 9: return F::from_u64(native.rd);
-        case 10: return F::from_u64(extra[row].ram_read);
-        case 11: return F::from_u64(extra[row].ram_write);
-        case 12: return F::from_u64(lookup[row].left);
-        case 13: return native_lookup_right<F>(lookup[row]);
-        case 14: case 15: {
-            if (row + 1 >= p.cycles) return F::zero();
-            uint next = metal::min(row + 1, p.prefix);
-            if (slot == 14) return F::from_u64(core[next].pc);
-            return F::from_u64(extra[next].pc);
-        }
-        default: return F::from_u64(native.lookup);
+        case 5: return native_operand<F>(core[row], 3);
+        default: return native_lookup_right<F>(lookup[row]);
     }
 }
 
-// One equality block/column per group keeps the private accumulator bounded.
-// Columns come from the canonical opening descriptor, not hard-coded order.
 template <typename F>
-kernel void spartan_outer_openings(
-    device const NativeCore* core [[buffer(0)]],
-    device const NativeLookup* lookup [[buffer(1)]],
-    device const OuterExtra* extra [[buffer(2)]],
-    device const uint* columns [[buffer(3)]],
-    device const F* e_in [[buffer(4)]], device const F* e_out [[buffer(5)]],
-    device F* partials [[buffer(6)]], constant OuterParams& p [[buffer(7)]],
-    constant InputTerms& terms [[buffer(8)]],
-    uint group [[threadgroup_position_in_grid]], uint local [[thread_index_in_threadgroup]],
-    ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
-    using Acc = jolt::Accumulator<F>;
+F outer_column(device const NativeCore* core, device const NativeLookup* lookup,
+               device const OuterExtra* extra, uint row, uint slot,
+               constant OuterParams& p, constant InputTerms& terms) {
+    if (slot >= 32) return F::from_u64((core[row].flags >> (slot - 32)) & 1u);
+    if (outer_is_wide(slot)) return outer_wide<F>(core, lookup, extra, row, slot, terms);
+    return F::from_u64(outer_word(core, lookup, extra, row, slot, p));
+}
+
+// A group owns one equality block and `width` columns of one kind (at most
+// OUTER_OPENING_COLUMNS: with twenty flag sums or twelve word sums a thread
+// was measured slower), so a block's rows are read once per column chunk and
+// every row takes the same
+// arithmetic: Kind 0 adds the weight where a flag is set, Kind 1 multiplies
+// it by a word (half the word products of a field product), Kind 2 by a wide
+// value. Columns come from the canonical opening descriptor.
+template <typename F, typename Acc, uint Kind>
+void outer_openings(
+    device const NativeCore* core, device const NativeLookup* lookup,
+    device const OuterExtra* extra, device const uint* columns,
+    device const F* e_in, device const F* e_out, device F* partials,
+    constant OuterParams& p, constant InputTerms& terms, uint width,
+    uint group, uint local, ushort lane, ushort sg,
+    threadgroup Acc (*scratch)[8]) {
     static_assert(Acc::CAPACITY >= 0xfffffffful, "one bounded equality block fits");
-    threadgroup Acc scratch[8];
-    uint column = group % p.columns;
-    uint block = p.first_block + group / p.columns;
-    Acc sum = Acc::zero();
+    uint chunks = (p.columns + width - 1) / width;
+    uint first = (group % chunks) * width;
+    uint count = metal::min(width, p.columns - first);
+    uint block = p.first_block + group / chunks;
+    Acc sums[OUTER_OPENING_COLUMNS];
+    for (uint i = 0; i < OUTER_OPENING_COLUMNS; i++) sums[i] = Acc::zero();
     for (uint inner = local; inner < p.in_len; inner += 256) {
         uint row = block * p.in_len + inner;
         if (row >= p.count) break;
-        sum.fmadd(e_in[inner], outer_column<F>(core, lookup, extra, row, columns[column], p, terms));
+        F e = e_in[inner];
+        if constexpr (Kind == 0) {
+            uint flags = core[row].flags;
+            for (uint i = 0; i < count; i++) {
+                uint bit = (flags >> (columns[first + i] - 32)) & 1u;
+                sums[i].add(F{e.limb & uint4(0u - bit)});
+            }
+        } else if constexpr (Kind == 1) {
+            for (uint i = 0; i < count; i++)
+                sums[i].fmadd_u64(e, outer_word(core, lookup, extra, row, columns[first + i], p));
+        } else {
+            for (uint i = 0; i < count; i++)
+                sums[i].fmadd(e, outer_wide<F>(core, lookup, extra, row, columns[first + i], terms));
+        }
     }
-    Acc merged = jolt::threadgroup_merge(sum, scratch, lane, sg, 8, 32);
-    if (sg == 0 && lane == 0) partials[group] = e_out[block] * merged.reduce();
+    for (uint i = 0; i < OUTER_OPENING_COLUMNS; i++) {
+        Acc merged = jolt::threadgroup_merge(sums[i], scratch[i], lane, sg, 8, 32);
+        if (sg == 0 && lane == 0 && i < count)
+            partials[ulong(group / chunks) * p.columns + first + i] = e_out[block] * merged.reduce();
+    }
 }
+
+#define OUTER_OPENINGS_KERNEL(NAME, ACC, KIND) \
+template <typename F> kernel void NAME( \
+    device const NativeCore* core [[buffer(0)]], \
+    device const NativeLookup* lookup [[buffer(1)]], \
+    device const OuterExtra* extra [[buffer(2)]], \
+    device const uint* columns [[buffer(3)]], \
+    device const F* e_in [[buffer(4)]], device const F* e_out [[buffer(5)]], \
+    device F* partials [[buffer(6)]], constant OuterParams& p [[buffer(7)]], \
+    constant InputTerms& terms [[buffer(8)]], constant uint& width [[buffer(9)]], \
+    uint group [[threadgroup_position_in_grid]], uint local [[thread_index_in_threadgroup]], \
+    ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) { \
+    threadgroup jolt::ACC<F> scratch[OUTER_OPENING_COLUMNS][8]; \
+    outer_openings<F, jolt::ACC<F>, KIND>(core, lookup, extra, columns, e_in, e_out, partials, \
+        p, terms, width, group, local, lane, sg, scratch); \
+}
+OUTER_OPENINGS_KERNEL(spartan_outer_openings_flags, SumAccumulator, 0)
+OUTER_OPENINGS_KERNEL(spartan_outer_openings_words, Accumulator, 1)
+OUTER_OPENINGS_KERNEL(spartan_outer_openings_wide, Accumulator, 2)
+#undef OUTER_OPENINGS_KERNEL
 
 struct OuterFoldParams { OuterParams rows; uint first_terms, second_terms, d_bit, c_bit; };
 template <typename F>

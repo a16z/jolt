@@ -48,11 +48,30 @@ struct StreamWeights {
 }
 const _: () = assert!(size_of::<UniskipParams>() == 64 && size_of::<StreamWeights>() == 32);
 
-struct Grouping {
+/// Source rows ordered by guard category in groups of at most
+/// [`GROUP_ROWS`]. It depends on the trace alone.
+pub(super) struct Grouping {
     indices: DeviceBuffer<u32>,
     groups: DeviceBuffer<Group>,
 }
 impl Grouping {
+    pub(super) fn of_source(device: &Device, source: &OuterSource) -> Result<Self, MetalError> {
+        let prefix = source
+            .shared
+            .core
+            .lock()
+            .map_err(|_| invalid("Outer core poisoned"))?
+            .prefix;
+        let mut categories = source
+            .categories
+            .lock()
+            .map_err(|_| invalid("Outer categories poisoned"))?;
+        let categories = categories
+            .as_mut()
+            .ok_or_else(|| invalid("Outer categories absent before grouping"))?;
+        Self::new(device, categories, prefix)
+    }
+
     #[tracing::instrument(name="metal_outer_group_rows", skip_all, fields(prefix, groups=tracing::field::Empty))]
     fn new(
         device: &Device,
@@ -250,7 +269,15 @@ impl ResidentOuter {
         let categories = category_owner
             .as_mut()
             .ok_or_else(|| invalid("Outer categories absent during uniskip"))?;
-        let grouping = Grouping::new(&self.gpu.device, categories, self.prefix)?;
+        let early = self
+            .grouping
+            .lock()
+            .map_err(|_| invalid("Outer grouping poisoned"))?
+            .take();
+        let grouping = match early {
+            Some(grouping) => grouping,
+            None => Grouping::new(&self.gpu.device, categories, self.prefix)?,
+        };
         let reduce_rows = self.gpu.reduce_rows;
         if !(2..=REDUCE_ROWS).contains(&reduce_rows) {
             return Err(invalid(

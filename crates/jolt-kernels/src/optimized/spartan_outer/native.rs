@@ -59,6 +59,26 @@ pub(super) fn column(variable: JoltVirtualPolynomial) -> Option<u32> {
     };
     Some(scalar)
 }
+/// How wide a column location's values are: `outer.metal` multiplies an
+/// opening weight only as wide as the column (its `outer_is_wide` names the
+/// same wide locations).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ColumnWidth {
+    Flag,
+    Word,
+    Wide,
+}
+impl ColumnWidth {
+    pub(super) const ALL: [Self; 3] = [Self::Flag, Self::Word, Self::Wide];
+
+    pub(super) fn of(location: u32) -> Self {
+        match location {
+            32.. => Self::Flag,
+            0..=2 | 5 | 13 => Self::Wide,
+            _ => Self::Word,
+        }
+    }
+}
 fn flag_bit(variable: JoltVirtualPolynomial) -> Option<u32> {
     use JoltVirtualPolynomial as V;
     Some(match variable {

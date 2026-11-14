@@ -5,7 +5,7 @@ use super::super::native_operands::{
 use super::super::spartan_product::metal::ProductGpu;
 #[cfg(not(feature = "field-inline"))]
 use super::super::spartan_product::metal::ResidentPair;
-use super::native::{self, OuterSource, SCRATCH_BYTES};
+use super::native::{self, ColumnWidth, OuterSource, SCRATCH_BYTES};
 use super::*;
 use crate::metal::ProofScratch;
 use bytemuck_derive::{Pod, Zeroable};
@@ -16,7 +16,7 @@ use jolt_metal::runtime::{
     host_name, Batch, Binding, Device, DeviceBuffer, Grid, LibrarySpec, ShaderLibrary,
 };
 use jolt_metal::shaders::FIELD_HEADERS;
-use jolt_metal::MetalError;
+use jolt_metal::{ErrorClass, MetalError};
 use jolt_witness::RandomAccessRows;
 use std::mem::MaybeUninit;
 use std::sync::{Mutex, Weak};
@@ -32,7 +32,14 @@ const REDUCE: &str = "spartan_outer_reduce";
 const REDUCE_ROWS: usize = 1024;
 const PREPARE: &str = "spartan_outer_prepare";
 const COLLAPSE: &str = "spartan_outer_collapse";
-const OPENINGS: &str = "spartan_outer_openings";
+/// The opening kernel of each [`ColumnWidth`], in `ColumnWidth::ALL` order.
+const OPENINGS: [&str; 3] = [
+    "spartan_outer_openings_flags",
+    "spartan_outer_openings_words",
+    "spartan_outer_openings_wide",
+];
+/// The most columns one opening group accumulates beside each other.
+const OPENING_COLUMNS: usize = 10;
 const THREADS: usize = 256;
 const MIN_PREFIX: usize = 1 << 16;
 
@@ -74,6 +81,10 @@ pub(crate) struct PreparedOuterSource {
     gpu: Weak<OuterGpu>,
     #[cfg_attr(feature = "allocative", allocative(skip))]
     source: Arc<OuterSource>,
+    /// Built beside the commitment so stage 1 starts on the device.
+    #[cfg(not(feature = "field-inline"))]
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    grouping: Option<uniskip::Grouping>,
 }
 impl EarlyOuterCapture {
     pub(crate) fn prepare(
@@ -99,9 +110,22 @@ impl OuterCaptureJob {
             self.cycles,
             self.gpu.min_prefix,
         )?;
-        Ok(source.map(|source| PreparedOuterSource {
+        let Some(source) = source else {
+            return Ok(None);
+        };
+        // A device short of room for the groups builds them in stage 1, after
+        // the commitment's buffers are gone.
+        #[cfg(not(feature = "field-inline"))]
+        let grouping = match uniskip::Grouping::of_source(&self.gpu.device, &source) {
+            Ok(grouping) => Some(grouping),
+            Err(error) if error.class() == ErrorClass::Capacity => None,
+            Err(error) => return Err(compute_error(error).into()),
+        };
+        Ok(Some(PreparedOuterSource {
             gpu: Arc::downgrade(&self.gpu),
             source,
+            #[cfg(not(feature = "field-inline"))]
+            grouping,
         }))
     }
 }
@@ -173,16 +197,23 @@ impl MetalOuterUniskip {
             .source("native_operands.metal", SOURCE_HEADER)
             .source(
                 "outer_reduce_geometry",
-                &format!("#define OUTER_REDUCE_ROWS {REDUCE_ROWS}"),
+                &format!(
+                    "#define OUTER_REDUCE_ROWS {REDUCE_ROWS}\n#define OUTER_OPENING_COLUMNS {OPENING_COLUMNS}"
+                ),
             )
             .source("spartan_outer.metal", include_str!("outer.metal"))
-            .instantiate::<F>(OPENINGS)
+            .instantiate::<F>(OPENINGS[0])
+            .instantiate::<F>(OPENINGS[1])
+            .instantiate::<F>(OPENINGS[2])
             .instantiate::<F>(UNISKIP)
             .instantiate::<F>(REDUCE)
             .instantiate::<F>(PREPARE)
             .instantiate::<F>(COLLAPSE);
         let library = ShaderLibrary::compile(&device, &spec)?;
-        for name in [OPENINGS, UNISKIP, REDUCE, PREPARE, COLLAPSE] {
+        for name in OPENINGS
+            .into_iter()
+            .chain([UNISKIP, REDUCE, PREPARE, COLLAPSE])
+        {
             let pipeline = library.pipeline(&host_name::<F>(name))?;
             if pipeline.thread_execution_width() != 32
                 || pipeline.max_total_threads_per_threadgroup() < THREADS
@@ -227,6 +258,8 @@ impl UniskipKernel<F, OuterRemainder<F>> for MetalOuterUniskip {
             }
             return OptimizedOuterUniskip.prepare(session, log_t, tau, witness);
         };
+        #[cfg(not(feature = "field-inline"))]
+        let mut grouping = None;
         let source = if let Some(prepared) = prepared {
             prepared.validate(&self.0, &identity, 1 << log_t)?;
             if !prepared
@@ -238,6 +271,10 @@ impl UniskipKernel<F, OuterRemainder<F>> for MetalOuterUniskip {
                 return OptimizedOuterUniskip.prepare(session, log_t, tau, witness);
             }
             let _ = tracing::Span::current().record("early_capture", true);
+            #[cfg(not(feature = "field-inline"))]
+            {
+                grouping = prepared.grouping;
+            }
             prepared.source
         } else {
             // Early capacity or thread-creation decline is retried here after
@@ -262,6 +299,8 @@ impl UniskipKernel<F, OuterRemainder<F>> for MetalOuterUniskip {
             source: Arc::clone(&source),
             prefix,
             claims: Mutex::new(None),
+            #[cfg(not(feature = "field-inline"))]
+            grouping: Mutex::new(grouping),
         });
         OptimizedOuterUniskip::prepare_from_store(
             session,
@@ -301,6 +340,9 @@ struct ResidentOuter {
     source: Arc<OuterSource>,
     prefix: usize,
     claims: Mutex<Option<OuterClaims>>,
+    /// Category groups built with the source, until the uniskip takes them.
+    #[cfg(not(feature = "field-inline"))]
+    grouping: Mutex<Option<uniskip::Grouping>>,
 }
 impl OuterCompute<F> for ResidentOuter {
     fn prefix_cycles(&self) -> usize {
@@ -368,7 +410,26 @@ impl ResidentOuter {
         let (inner, outer) = weights.split_evals();
         let inner_buffer = DeviceBuffer::from_slice(&self.gpu.device, inner)?;
         let outer_buffer = DeviceBuffer::from_slice(&self.gpu.device, outer)?;
-        let columns_buffer = DeviceBuffer::from_slice(&self.gpu.device, columns)?;
+        // Each width's columns, with their places in the canonical order, in
+        // chunks of equal length up to OPENING_COLUMNS.
+        let mut kinds = Vec::with_capacity(ColumnWidth::ALL.len());
+        for (width, name) in ColumnWidth::ALL.into_iter().zip(OPENINGS) {
+            let places: Vec<_> = (0..columns.len())
+                .filter(|&place| ColumnWidth::of(columns[place]) == width)
+                .collect();
+            if places.is_empty() {
+                continue;
+            }
+            let locations: Vec<_> = places.iter().map(|&place| columns[place]).collect();
+            let chunks = places.len().div_ceil(OPENING_COLUMNS);
+            kinds.push((
+                name,
+                DeviceBuffer::from_slice(&self.gpu.device, &locations)?,
+                word(places.len().div_ceil(chunks))?,
+                chunks,
+                places,
+            ));
+        }
         let lookup = self
             .source
             .shared
@@ -389,44 +450,62 @@ impl ResidentOuter {
         let mut gpu_s = 0.0;
         for first in (0..blocks).step_by(window) {
             let count = window.min(blocks - first);
-            let partials =
-                DeviceBuffer::<MaybeUninit<F>>::uninit(&self.gpu.device, count * columns.len())?;
-            let params = OuterParams {
-                first_block: word(first)?,
-                blocks: word(count)?,
-                count: word(tail.start)?,
-                in_len: word(inner.len())?,
-                prefix: word(core.prefix)?,
-                cycles: word(core.cycles)?,
-                columns: word(columns.len())?,
-                need_one: 0,
-            };
+            let partials = kinds
+                .iter()
+                .map(|(.., places)| {
+                    DeviceBuffer::<MaybeUninit<F>>::uninit(&self.gpu.device, count * places.len())
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let params = kinds
+                .iter()
+                .map(|(.., places)| {
+                    Ok(OuterParams {
+                        first_block: word(first)?,
+                        blocks: word(count)?,
+                        count: word(tail.start)?,
+                        in_len: word(inner.len())?,
+                        prefix: word(core.prefix)?,
+                        cycles: word(core.cycles)?,
+                        columns: word(places.len())?,
+                        need_one: 0,
+                    })
+                })
+                .collect::<Result<Vec<_>, MetalError>>()?;
             let mut batch = Batch::new(&self.gpu.device)?;
-            // SAFETY: each canonical column/block group writes one partial;
-            // source includes its tail representative and guards logical-end successors.
-            unsafe {
-                batch.dispatch_unchecked(
-                    self.gpu.library.pipeline(&host_name::<F>(OPENINGS))?,
-                    &[
-                        Binding::buffer(&core.buffer),
-                        Binding::buffer(&*lookup),
-                        Binding::buffer(extra_buffer),
-                        Binding::buffer(&columns_buffer),
-                        Binding::buffer(&inner_buffer),
-                        Binding::buffer(&outer_buffer),
-                        Binding::buffer(&partials),
-                        Binding::value(&params),
-                        Binding::value(&self.gpu.terms),
-                    ],
-                    Grid::linear(count * columns.len() * THREADS, THREADS),
-                )?;
+            for (((name, locations, width, chunks, _), partials), params) in
+                kinds.iter().zip(&partials).zip(&params)
+            {
+                // SAFETY: each block/column-chunk group writes one partial for
+                // each of its columns; the chunks cover every column of the
+                // width once. The source includes its tail representative and
+                // guards logical-end successors.
+                unsafe {
+                    batch.dispatch_unchecked(
+                        self.gpu.library.pipeline(&host_name::<F>(name))?,
+                        &[
+                            Binding::buffer(&core.buffer),
+                            Binding::buffer(&*lookup),
+                            Binding::buffer(extra_buffer),
+                            Binding::buffer(locations),
+                            Binding::buffer(&inner_buffer),
+                            Binding::buffer(&outer_buffer),
+                            Binding::buffer(partials),
+                            Binding::value(params),
+                            Binding::value(&self.gpu.terms),
+                            Binding::value(width),
+                        ],
+                        Grid::linear(count * chunks * THREADS, THREADS),
+                    )?;
+                }
             }
             gpu_s += batch.commit_and_wait()?.as_secs_f64();
-            // SAFETY: completed groups wrote every scalar partial.
-            let mut partials = unsafe { partials.assume_init() }?;
-            for row in partials.read()?.chunks_exact(columns.len()) {
-                for (sum, &value) in values.iter_mut().zip(row) {
-                    *sum += value;
+            for (partials, (.., places)) in partials.into_iter().zip(&kinds) {
+                // SAFETY: completed groups wrote every scalar partial.
+                let mut partials = unsafe { partials.assume_init() }?;
+                for row in partials.read()?.chunks_exact(places.len()) {
+                    for (&place, &value) in places.iter().zip(row) {
+                        values[place] += value;
+                    }
                 }
             }
         }
