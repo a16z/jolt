@@ -488,12 +488,17 @@ impl OptimizedBytecodeReadRafAddress {
         let rows = InstructionCycleRow::shared_for_next_consumer(session, witness, cycles)?;
         let push_pc = InstructionCycleRow::bytecode_pc;
         let entry_bytecode_index = relation.entry_bytecode_index();
-        if entry_bytecode_index >= addresses
-            || rows
-                .representatives()
-                .iter()
-                .any(|row| push_pc(row) >= addresses)
-        {
+        #[cfg(feature = "parallel")]
+        let rows_out_of_domain = rows
+            .representatives()
+            .par_iter()
+            .any(|row| push_pc(row) >= addresses);
+        #[cfg(not(feature = "parallel"))]
+        let rows_out_of_domain = rows
+            .representatives()
+            .iter()
+            .any(|row| push_pc(row) >= addresses);
+        if entry_bytecode_index >= addresses || rows_out_of_domain {
             return Err(KernelError::InvariantViolation {
                 reason: "bytecode index outside the padded bytecode domain",
             });

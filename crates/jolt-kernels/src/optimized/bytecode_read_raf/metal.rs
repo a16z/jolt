@@ -6,6 +6,7 @@ use jolt_metal::runtime::{
     host_name, Batch, Binding, Device, DeviceBuffer, Grid, LibrarySpec, ShaderLibrary,
 };
 use jolt_metal::{shaders::FIELD_HEADERS, MetalError};
+use std::mem::MaybeUninit;
 
 use super::super::metal_rows::ResidentInstructionRows;
 use super::super::support::map_indices;
@@ -97,7 +98,25 @@ impl BytecodeSources {
         let selectors = ResidentInstructionRows::shared(session, rows)?;
         let _span = tracing::info_span!("metal_bytecode_increment_upload").entered();
         let n = rows.prefix_len();
-        let magnitude = map_indices(n, |i| rows[i].fused_inc_parts().0);
+        let prefix = rows.representatives().get(..n).ok_or_else(|| {
+            compute_error(invalid("instruction rows are shorter than their prefix"))
+        })?;
+        let mut magnitude =
+            DeviceBuffer::<MaybeUninit<u64>>::uninit(device, n).map_err(compute_error)?;
+        let slots = magnitude.write_uninit().map_err(compute_error)?;
+        #[cfg(feature = "parallel")]
+        slots
+            .par_iter_mut()
+            .zip(prefix.par_iter())
+            .for_each(|(slot, row)| {
+                let _ = slot.write(row.fused_inc_parts().0);
+            });
+        #[cfg(not(feature = "parallel"))]
+        for (slot, row) in slots.iter_mut().zip(prefix) {
+            let _ = slot.write(row.fused_inc_parts().0);
+        }
+        // SAFETY: `prefix` holds exactly `n` rows, so the zip wrote every slot.
+        let magnitude = unsafe { magnitude.assume_init() }.map_err(compute_error)?;
         let signs = map_indices(n.div_ceil(64), |word| {
             let mut bits = 0u64;
             for offset in 0..64 {
@@ -111,7 +130,7 @@ impl BytecodeSources {
         Ok(Self {
             rows: Arc::clone(rows),
             selectors,
-            magnitude: DeviceBuffer::from_slice(device, &magnitude).map_err(compute_error)?,
+            magnitude,
             signs: DeviceBuffer::from_slice(device, &signs).map_err(compute_error)?,
         })
     }
