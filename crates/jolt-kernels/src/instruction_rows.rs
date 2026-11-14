@@ -198,7 +198,6 @@ impl StreamConsumer for PackRows {
 }
 
 impl InstructionCycleRow {
-    #[tracing::instrument(skip_all, name = "collect_instruction_cycle_rows", fields(cycles))]
     fn from_wide(row: WideInstructionRow) -> Self {
         Self::new(
             row.lookup_index.0,
@@ -220,6 +219,7 @@ impl InstructionCycleRow {
         access.window(index).map(Self::from_wide)
     }
 
+    #[tracing::instrument(skip_all, name = "collect_instruction_cycle_rows", fields(cycles))]
     pub(crate) fn collect<F: JoltField>(
         witness: &dyn JoltWitnessPlane<F>,
         cycles: usize,
