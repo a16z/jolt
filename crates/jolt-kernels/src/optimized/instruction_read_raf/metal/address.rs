@@ -176,14 +176,35 @@ impl DeviceAddressScan {
         if host.weights.len() < minimum || CHUNK_SIZE != 256 || RISCV_XLEN != 64 {
             return Ok(None);
         }
-        let mut present = [false; LookupTableKind::<RISCV_XLEN>::COUNT];
-        for block in &host.blocks.layout {
+        // A trace selects few of the scan classes. Find them in one pass over
+        // the blocks so the layout below visits each block once per class in use.
+        let mark = |mut classes: [bool; SCAN_CLASSES], block: &ScanBlock| {
             for (class, endpoints) in block.starts.windows(2).enumerate() {
-                if endpoints[0] != endpoints[1] {
-                    if let Some(table) = (class / 2).checked_sub(1) {
-                        present[table] = true;
+                classes[class] |= endpoints[0] != endpoints[1];
+            }
+            classes
+        };
+        #[cfg(feature = "parallel")]
+        let class_present = host
+            .blocks
+            .layout
+            .par_iter()
+            .fold(|| [false; SCAN_CLASSES], mark)
+            .reduce(
+                || [false; SCAN_CLASSES],
+                |mut a, b| {
+                    for (a, b) in a.iter_mut().zip(b) {
+                        *a |= b;
                     }
-                }
+                    a
+                },
+            );
+        #[cfg(not(feature = "parallel"))]
+        let class_present = host.blocks.layout.iter().fold([false; SCAN_CLASSES], mark);
+        let mut present = [false; LookupTableKind::<RISCV_XLEN>::COUNT];
+        for class in (0..SCAN_CLASSES).filter(|&class| class_present[class]) {
+            if let Some(table) = (class / 2).checked_sub(1) {
+                present[table] = true;
             }
         }
         let tables: Vec<_> = LookupTableKind::<RISCV_XLEN>::iter().collect();
@@ -227,7 +248,7 @@ impl DeviceAddressScan {
             .iter()
             .all(|s| matches!(s, Suffixes::One | Suffixes::LowerWord));
         let layout_span = tracing::info_span!("metal_read_raf_address_layout").entered();
-        for class in 0..SCAN_CLASSES {
+        for class in (0..SCAN_CLASSES).filter(|&class| class_present[class]) {
             let class_start = representatives;
             for (block_index, block) in host.blocks.layout.iter().enumerate() {
                 let start = usize::from(block.starts[class]);
