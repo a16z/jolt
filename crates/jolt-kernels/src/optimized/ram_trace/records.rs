@@ -3,10 +3,12 @@ use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use jolt_witness::witnesses::RamHammingWeight;
 use jolt_witness::{RandomAccessRows, WitnessBundle};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
+use super::super::ram_hamming_booleanity::HammingBlocks;
 use super::*;
 
 const CHUNK: usize = 1 << 14;
@@ -16,6 +18,13 @@ struct RecordBundle {
     address: RemappedRamAddress,
     pre: RamReadValue,
     post: RamWriteValue,
+    weight: RamHammingWeight,
+}
+/// What the pass still reads once the records no longer fit their cap.
+#[derive(Clone, Copy, PartialEq, Eq, WitnessBundle)]
+struct AccessBundle {
+    address: RemappedRamAddress,
+    weight: RamHammingWeight,
 }
 #[derive(Clone, Copy)]
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
@@ -38,14 +47,19 @@ pub(crate) struct RamCycleRecords {
     pub chunks: Vec<RecordChunk>,
     pub value_prefix: usize,
 }
-/// One trace's address column and, when they fit [`CAP`], its raw records,
-/// collected but not yet parked in a session.
-pub(crate) struct CollectedRam(Arc<RamAddresses>, Option<RamCycleRecords>);
+/// One trace's address column, its Hamming-weight blocks and, when they fit
+/// [`CAP`], its raw records, collected but not yet parked in a session.
+pub(crate) struct CollectedRam {
+    pub(super) addresses: Arc<RamAddresses>,
+    pub(super) records: Option<RamCycleRecords>,
+    hamming: HammingBlocks,
+}
 
 impl CollectedRam {
     pub fn park(self, session: &mut ProofSession) {
-        session.park(SharedRamAddresses(self.0));
-        if let Some(records) = self.1 {
+        session.park(SharedRamAddresses(self.addresses));
+        session.park(self.hamming);
+        if let Some(records) = self.records {
             session.park(Arc::new(records));
         }
     }
@@ -88,8 +102,7 @@ impl RamCycleRecords {
         else {
             return Ok(None);
         };
-        let (addresses, records) = collect::<F>(source, cycles, CAP)?;
-        Ok(Some(CollectedRam(addresses, records)))
+        Ok(Some(collect::<F>(source, cycles, CAP)?))
     }
     /// The record owner is needed only through both stage-2 preparations.
     pub fn consumed(session: &mut ProofSession, read_write: bool) {
@@ -146,7 +159,7 @@ pub(super) fn collect<F: JoltField>(
     source: RandomAccessRows,
     cycles: usize,
     cap: usize,
-) -> Result<(Arc<RamAddresses>, Option<RamCycleRecords>), KernelError<F>> {
+) -> Result<CollectedRam, KernelError<F>> {
     let prefix = source.constant_suffix_start::<RecordBundle>(cycles)?;
     let retained = if prefix < cycles {
         let tail = source.window::<RecordBundle>(prefix)?;
@@ -166,8 +179,14 @@ pub(super) fn collect<F: JoltField>(
     let value_prefix = AtomicUsize::new(0);
     let mut addresses = Vec::<u32>::with_capacity(retained);
     let slots = &mut addresses.spare_capacity_mut()[..retained];
+    const BLOCK: usize = HammingBlocks::CYCLES;
+    const { assert!(CHUNK.is_multiple_of(BLOCK)) };
+    let blocks = retained.div_ceil(BLOCK);
+    let mut patterns = Vec::<u16>::with_capacity(blocks);
+    let pattern_slots = &mut patterns.spare_capacity_mut()[..blocks];
+    type Outputs<'a> = (&'a mut [MaybeUninit<u32>], &'a mut [MaybeUninit<u16>]);
     let fill =
-        |(chunk, output): (usize, &mut [MaybeUninit<u32>])| -> Result<RecordChunk, KernelError<F>> {
+        |(chunk, (output, patterns)): (usize, Outputs<'_>)| -> Result<RecordChunk, KernelError<F>> {
             let mut records = RecordChunk {
                 accesses: Vec::new(),
                 increments: Vec::new(),
@@ -175,16 +194,25 @@ pub(super) fn collect<F: JoltField>(
             let first = chunk * CHUNK;
             let length = output.len();
             let mut local_prefix = 0;
+            let mut pattern = 0u16;
             for (offset, out) in output.iter_mut().enumerate() {
                 let cycle = first + offset;
+                let mut pack = |weight: RamHammingWeight| {
+                    pattern |= u16::from(weight.0) << (offset % BLOCK);
+                    if offset % BLOCK == BLOCK - 1 || offset + 1 == length {
+                        let _ = patterns[offset / BLOCK].write(std::mem::take(&mut pattern));
+                    }
+                };
                 if declined.load(Ordering::Relaxed) {
-                    let row = source.window::<RamAddressBundle>(cycle)?;
+                    let row = source.window::<AccessBundle>(cycle)?;
                     let _ = out.write(encode_address::<F>(row.address.0)?);
+                    pack(row.weight);
                     continue;
                 }
                 let row = source.window::<RecordBundle>(cycle)?;
                 let address = encode_address::<F>(row.address.0)?;
                 let _ = out.write(address);
+                pack(row.weight);
                 if row.pre.0 != 0 || row.post.0 != 0 {
                     local_prefix = cycle + 1;
                 }
@@ -225,19 +253,25 @@ pub(super) fn collect<F: JoltField>(
     #[cfg(feature = "parallel")]
     let chunks = slots
         .par_chunks_mut(CHUNK)
+        .zip(pattern_slots.par_chunks_mut(CHUNK / BLOCK))
         .enumerate()
         .map(fill)
         .collect::<Result<Vec<_>, _>>()?;
     #[cfg(not(feature = "parallel"))]
     let chunks = slots
         .chunks_mut(CHUNK)
+        .zip(pattern_slots.chunks_mut(CHUNK / BLOCK))
         .enumerate()
         .map(fill)
         .collect::<Result<Vec<_>, _>>()?;
-    // SAFETY: every disjoint destination slot was written before successful collection.
+    // SAFETY: every disjoint destination slot was written before successful
+    // collection: each address by its cycle, each pattern word by the last
+    // cycle of its block within the chunk.
     unsafe {
         addresses.set_len(retained);
+        patterns.set_len(blocks);
     }
+    let hamming = HammingBlocks::new(patterns, retained, source.clone());
     let addresses = Arc::new(RamAddresses::new(addresses, cycles));
     let records = (!declined.load(Ordering::Relaxed)).then(|| RamCycleRecords {
         source,
@@ -252,5 +286,9 @@ pub(super) fn collect<F: JoltField>(
         let _ = span.record("increments", records.increments().count());
         let _ = span.record("bytes", records.heap_bytes());
     }
-    Ok((addresses, records))
+    Ok(CollectedRam {
+        addresses,
+        records,
+        hamming,
+    })
 }

@@ -44,7 +44,7 @@ use jolt_verifier::stages::stage6b::ram_hamming_booleanity::{
     RamHammingBooleanity, RamHammingBooleanityOutputClaims,
 };
 use jolt_witness::witnesses::RamHammingWeight;
-use jolt_witness::{JoltWitnessPlane, WitnessBundle, WitnessError};
+use jolt_witness::{JoltWitnessPlane, RandomAccessRows, WitnessBundle, WitnessError};
 
 use super::prefix_product::PrefixColumn;
 
@@ -67,7 +67,7 @@ pub struct OptimizedRamHammingBooleanity;
 impl<F: JoltField> PrepareKernel<F, RamHammingBooleanity<F>> for OptimizedRamHammingBooleanity {
     fn prepare(
         &self,
-        _session: &mut ProofSession,
+        session: &mut ProofSession,
         witness: &dyn JoltWitnessPlane<F>,
         inputs: ProverInputs<'_, F, RamHammingBooleanity<F>>,
     ) -> Result<Box<dyn SumcheckKernel<F, Relation = RamHammingBooleanity<F>>>, KernelError<F>>
@@ -100,8 +100,13 @@ impl<F: JoltField> PrepareKernel<F, RamHammingBooleanity<F>> for OptimizedRamHam
                 tail: [F::from_bool(tail); 2],
             })
         } else {
+            let packed = session
+                .take::<HammingBlocks>()
+                .filter(|_| depth == STARTUP_ROUNDS)
+                .and_then(|blocks| blocks.into_patterns(witness, prefix_cycles));
             HammingState::Startup(HammingStartup::new(
                 &access,
+                packed,
                 prefix_cycles,
                 tail,
                 depth,
@@ -120,6 +125,47 @@ impl<F: JoltField> PrepareKernel<F, RamHammingBooleanity<F>> for OptimizedRamHam
 #[derive(Clone, Copy, Debug, PartialEq, WitnessBundle)]
 struct HammingRow {
     weight: RamHammingWeight,
+}
+
+/// `H` packed by a pass that already walks the trace: bit `u` of word `z`
+/// is `H` at cycle `CYCLES·z + u`, the startup rounds' block patterns.
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+pub(crate) struct HammingBlocks {
+    patterns: Vec<u16>,
+    /// The cycles the words cover.
+    covered: usize,
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    source: RandomAccessRows,
+}
+
+impl HammingBlocks {
+    pub(crate) const CYCLES: usize = 1 << STARTUP_ROUNDS;
+
+    pub(crate) fn new(patterns: Vec<u16>, covered: usize, source: RandomAccessRows) -> Self {
+        debug_assert_eq!(patterns.len(), covered.div_ceil(Self::CYCLES));
+        Self {
+            patterns,
+            covered,
+            source,
+        }
+    }
+
+    /// The words of the blocks that hold `witness`'s first `prefix_cycles`
+    /// cycles. `None` when they were packed from another trace or cover
+    /// fewer cycles.
+    fn into_patterns<F: JoltField>(
+        mut self,
+        witness: &dyn JoltWitnessPlane<F>,
+        prefix_cycles: usize,
+    ) -> Option<Vec<u16>> {
+        let same = witness
+            .random_access()
+            .is_some_and(|rows| rows.same_source(&self.source));
+        (same && self.covered >= prefix_cycles).then(|| {
+            self.patterns.truncate(prefix_cycles.div_ceil(Self::CYCLES));
+            self.patterns
+        })
+    }
 }
 
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
@@ -174,8 +220,11 @@ struct HammingStartup<F: JoltField> {
 }
 
 impl<F: JoltField> HammingStartup<F> {
+    /// `packed` holds the block patterns of the `prefix_cycles` cycles when
+    /// an earlier pass packed them; otherwise they are read from `rows`.
     fn new(
         rows: &BundleAccess<'_, HammingRow>,
+        packed: Option<Vec<u16>>,
         prefix_cycles: usize,
         tail: bool,
         depth: usize,
@@ -190,21 +239,26 @@ impl<F: JoltField> HammingStartup<F> {
             for offset in 0..live {
                 pattern |= u16::from(rows.row(start + offset)?.weight.0) << offset;
             }
-            if tail && live < width {
-                pattern |= (((1u32 << width) - 1) ^ ((1u32 << live) - 1)) as u16;
-            }
             Ok(pattern)
         };
-        #[cfg(feature = "parallel")]
-        let mut patterns = par_collect_windows(count, pack)?;
-        #[cfg(not(feature = "parallel"))]
-        let mut patterns = (0..count).map(pack).collect::<Result<Vec<_>, _>>()?;
-
+        let mut patterns = match packed {
+            Some(patterns) => patterns,
+            #[cfg(feature = "parallel")]
+            None => par_collect_windows(count, pack)?,
+            #[cfg(not(feature = "parallel"))]
+            None => (0..count).map(pack).collect::<Result<Vec<_>, _>>()?,
+        };
         let tail_pattern = if tail {
             ((1u32 << width) - 1) as u16
         } else {
             0
         };
+        // The cycles of the last block past the prefix take the tail's value.
+        if let Some(last) = patterns.last_mut() {
+            let live = prefix_cycles - (count - 1) * width;
+            let prefix_bits = ((1u32 << live) - 1) as u16;
+            *last = (*last & prefix_bits) | (tail_pattern & !prefix_bits);
+        }
         let prefix = patterns
             .iter()
             .rposition(|&pattern| pattern != tail_pattern)
@@ -551,6 +605,7 @@ mod tests {
     use crate::optimized::booleanity::testing::{
         load_row, no_op_row, store_row, test_challenge, with_trace_backend,
     };
+    use crate::optimized::ram_trace::RamCycleRecords;
     use crate::ReferenceBackend;
     use jolt_verifier::stages::stage6b::ram_hamming_booleanity::RamHammingBooleanityInputClaims;
 
@@ -571,42 +626,52 @@ mod tests {
             points: &points,
             challenges: &challenges,
         };
-        let mut reference = ReferenceBackend
-            .prepare(&mut ProofSession::default(), backend, inputs())
-            .unwrap();
-        let mut optimized = OptimizedRamHammingBooleanity
-            .prepare(&mut ProofSession::default(), backend, inputs())
-            .unwrap();
+        // Once reading `H` from the trace, once from the blocks the RAM
+        // records pass packs.
+        for packed in [false, true] {
+            let mut session = ProofSession::default();
+            if packed {
+                RamCycleRecords::prepare::<Fr>(&mut session, backend, 1 << log_t).unwrap();
+                assert!(session.state::<HammingBlocks>().is_some());
+            }
+            let mut reference = ReferenceBackend
+                .prepare(&mut ProofSession::default(), backend, inputs())
+                .unwrap();
+            let mut optimized = OptimizedRamHammingBooleanity
+                .prepare(&mut session, backend, inputs())
+                .unwrap();
+            assert!(session.state::<HammingBlocks>().is_none());
 
-        // The Hamming indicator is boolean, so the input claim is zero.
-        let mut claim = Fr::from_u64(0);
-        let mut bind = None;
-        let mut drawn = Vec::new();
-        for round in 0..reference.num_rounds() {
-            let expected = reference.prove_round(bind, round, claim).unwrap();
-            let actual = optimized.prove_round(bind, round, claim).unwrap();
-            assert_eq!(expected, actual, "round {round} polynomial mismatch");
-            let challenge = test_challenge(round);
-            claim = expected.evaluate(challenge);
-            drawn.push(challenge);
-            bind = Some(challenge);
-        }
-        if let Some(last) = drawn.last() {
-            reference.finish_rounds(*last).unwrap();
-            optimized.finish_rounds(*last).unwrap();
-        }
+            // The Hamming indicator is boolean, so the input claim is zero.
+            let mut claim = Fr::from_u64(0);
+            let mut bind = None;
+            let mut drawn = Vec::new();
+            for round in 0..reference.num_rounds() {
+                let expected = reference.prove_round(bind, round, claim).unwrap();
+                let actual = optimized.prove_round(bind, round, claim).unwrap();
+                assert_eq!(expected, actual, "round {round} polynomial mismatch");
+                let challenge = test_challenge(round);
+                claim = expected.evaluate(challenge);
+                drawn.push(challenge);
+                bind = Some(challenge);
+            }
+            if let Some(last) = drawn.last() {
+                reference.finish_rounds(*last).unwrap();
+                optimized.finish_rounds(*last).unwrap();
+            }
 
-        assert_eq!(
-            reference.output_claims(&claims).unwrap(),
-            optimized.output_claims(&claims).unwrap()
-        );
-        let output_points = relation.derive_opening_points(&drawn, &points).unwrap();
-        reference
-            .validate_derived_tables(&relation, &points, &output_points, &challenges)
-            .unwrap();
-        optimized
-            .validate_derived_tables(&relation, &points, &output_points, &challenges)
-            .unwrap();
+            assert_eq!(
+                reference.output_claims(&claims).unwrap(),
+                optimized.output_claims(&claims).unwrap()
+            );
+            let output_points = relation.derive_opening_points(&drawn, &points).unwrap();
+            reference
+                .validate_derived_tables(&relation, &points, &output_points, &challenges)
+                .unwrap();
+            optimized
+                .validate_derived_tables(&relation, &points, &output_points, &challenges)
+                .unwrap();
+        }
     }
 
     /// Rows whose Hamming indicator is `bits`, alternating the RAM shapes

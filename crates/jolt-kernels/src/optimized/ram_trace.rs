@@ -703,11 +703,11 @@ mod tests {
                 fold_record_cycles(records, &point, shape.ram_k),
                 fold_cycles(&addresses, &point, shape.ram_k)
             );
-            let (declined_addresses, declined) =
+            let declined =
                 records::collect::<Fr>(witness.random_access().unwrap(), 1 << shape.log_t, 0)
                     .unwrap();
-            assert!(declined.is_none());
-            assert_eq!(declined_addresses.prefix(), addresses.prefix());
+            assert!(declined.records.is_none());
+            assert_eq!(declined.addresses.prefix(), addresses.prefix());
 
             assert_eq!(
                 requested_bytes(&addresses.values) + values(&stage2),
