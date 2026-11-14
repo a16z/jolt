@@ -150,6 +150,12 @@ impl HammingBlocks {
         }
     }
 
+    /// The trace the words were packed from.
+    #[cfg(all(feature = "metal", feature = "parallel"))]
+    pub(crate) fn source(&self) -> RandomAccessRows {
+        self.source.clone()
+    }
+
     /// The words of the blocks that hold `witness`'s first `prefix_cycles`
     /// cycles. `None` when they were packed from another trace or cover
     /// fewer cycles.

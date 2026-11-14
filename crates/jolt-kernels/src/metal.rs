@@ -15,6 +15,8 @@ use crate::optimized::instruction_read_raf::metal::{launch_early_scan, MetalInst
 use crate::optimized::metal_histograms::MetalHistogramAddress;
 use crate::optimized::ram_ra_virtualization::metal::MetalRamRa;
 use crate::optimized::ram_read_write::metal::MetalRamReadWrite;
+#[cfg(feature = "parallel")]
+use crate::optimized::ram_trace::EarlyRamValues;
 use crate::optimized::ram_trace::RamCycleRecords;
 use crate::optimized::ram_val_check::metal::MetalRamVal;
 use crate::optimized::registers_claim_reduction::metal::MetalRegistersClaimReduction;
@@ -35,6 +37,12 @@ pub use trace_compute::MetalTraceCompute;
 /// Tells the Metal kernels that the prover finished `stage` (its boundary
 /// label), so setup a later stage needs can start beside the next one.
 pub fn stage_finished(stage: &str, session: &ProofSession) {
+    // Stage 1 is device-bound; a RAM-heavy trace's stage 2 opens with its
+    // value columns.
+    #[cfg(feature = "parallel")]
+    if stage == "stage0" {
+        EarlyRamValues::<AkitaField>::launch(session);
+    }
     // Stage 4 keeps the device busy and leaves the host mostly idle. Stage 3's
     // host rounds would compete with the build, so it starts after them.
     if stage == "stage3" {
@@ -250,6 +258,10 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> CommitWitness<AkitaField, PCS>
             }
             // A collection that failed reports its error when stage 2 repeats it.
             if let Some(Ok(Ok(Some(collected)))) = ram.map(|worker| worker.join()) {
+                #[cfg(feature = "parallel")]
+                if let Some(early) = collected.early_values::<AkitaField>() {
+                    session.park(early);
+                }
                 collected.park(session);
             }
             Ok(committed)

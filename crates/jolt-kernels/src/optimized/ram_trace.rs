@@ -9,6 +9,10 @@ pub(crate) use records::CAP as RAM_RECORD_CAP;
 use core::marker::PhantomData;
 use std::ops::{Index, Range};
 use std::sync::Arc;
+#[cfg(all(feature = "metal", feature = "parallel"))]
+use std::sync::Mutex;
+#[cfg(all(feature = "metal", feature = "parallel"))]
+use std::thread::{Builder, JoinHandle};
 
 use jolt_field::JoltField;
 use jolt_poly::{EqPolynomial, GruenSplitEqPolynomial};
@@ -458,6 +462,133 @@ pub(crate) struct RamAccessColumns {
     pub pre_values: Vec<u64>,
     /// Post-access word value per cycle (equals the pre-value for reads).
     pub post_values: Vec<u64>,
+    /// Built with the columns when a job collected them ahead of their stage.
+    pub first_accesses: Option<FirstAccesses>,
+}
+
+/// Each accessed address's value before its first access.
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+pub(crate) struct FirstAccesses {
+    seen: Vec<bool>,
+    pre: Vec<u64>,
+}
+
+impl FirstAccesses {
+    fn new(addresses: &RamAddresses, pre_values: &[u64]) -> Self {
+        let len = addresses
+            .max_address
+            .map_or(0, |address| address as usize + 1);
+        let mut first = Self {
+            seen: vec![false; len],
+            pre: vec![0; len],
+        };
+        for (cycle, &address) in addresses.prefix().iter().enumerate() {
+            if address == NO_ACCESS {
+                continue;
+            }
+            let address = address as usize;
+            if !first.seen[address] {
+                first.seen[address] = true;
+                first.pre[address] = pre_values.get(cycle).copied().unwrap_or(0);
+            }
+        }
+        first
+    }
+}
+
+/// The value columns of a trace whose raw records did not fit their cap,
+/// collected on a thread of its own once stage 0 finishes: stage 2 then
+/// opens without walking the trace while the device waits.
+#[cfg(all(feature = "metal", feature = "parallel"))]
+pub(crate) struct EarlyRamValues<F: JoltField> {
+    addresses: Arc<RamAddresses>,
+    source: RandomAccessRows,
+    job: Mutex<Option<ValuesJob<F>>>,
+}
+
+#[cfg(all(feature = "metal", feature = "parallel"))]
+type ValuesJob<F> = JoinHandle<Result<RamAccessColumns, KernelError<F>>>;
+
+#[cfg(all(feature = "metal", feature = "parallel"))]
+impl<F: JoltField> EarlyRamValues<F> {
+    pub(crate) fn idle(addresses: Arc<RamAddresses>, source: RandomAccessRows) -> Self {
+        Self {
+            addresses,
+            source,
+            job: Mutex::new(None),
+        }
+    }
+
+    /// Starts the session's collection. A second call or a failed spawn does
+    /// nothing: stage 2 then walks the trace itself.
+    pub(crate) fn launch(session: &ProofSession) {
+        let Some(early) = session.state::<Self>() else {
+            return;
+        };
+        let Ok(mut job) = early.job.lock() else {
+            return;
+        };
+        if job.is_some() {
+            return;
+        }
+        let (addresses, source) = (Arc::clone(&early.addresses), early.source.clone());
+        let parent = tracing::Span::current();
+        *job = Builder::new()
+            .name("jolt-ram-values".into())
+            .spawn(move || {
+                parent.in_scope(|| {
+                    let _span = tracing::info_span!("ram_early_values").entered();
+                    let cycles = addresses.len();
+                    let mut columns =
+                        RamAccessColumns::from_values(addresses, collect_values(&source, cycles)?);
+                    columns.first_accesses =
+                        Some(FirstAccesses::new(&columns.addresses, &columns.pre_values));
+                    Ok(columns)
+                })
+            })
+            .ok();
+    }
+
+    /// The columns the session's job collected over `addresses`' trace.
+    /// `None` when there is no job or it belongs to another trace.
+    fn take(
+        session: &mut ProofSession,
+        witness: &dyn JoltWitnessPlane<F>,
+        addresses: &Arc<RamAddresses>,
+    ) -> Result<Option<RamAccessColumns>, KernelError<F>> {
+        let Some(early) = session.take::<Self>() else {
+            return Ok(None);
+        };
+        let same = Arc::ptr_eq(&early.addresses, addresses)
+            && witness
+                .random_access()
+                .is_some_and(|rows| rows.same_source(&early.source));
+        let job = early.job.into_inner().ok().flatten().filter(|_| same);
+        job.map(|job| {
+            job.join().map_err(|_| KernelError::InvariantViolation {
+                reason: "early RAM value collection panicked",
+            })?
+        })
+        .transpose()
+    }
+}
+
+/// The pre- and post-access values of the first `cycles` cycles, without the
+/// constant padding suffix.
+#[cfg(all(feature = "metal", feature = "parallel"))]
+fn collect_values<F: JoltField>(
+    access: &RandomAccessRows,
+    cycles: usize,
+) -> Result<[Vec<u64>; 2], KernelError<F>> {
+    let split = |bundle: &RamValueBundle| Ok([bundle.pre_value.0, bundle.post_value.0]);
+    let prefix = BundleAccess::<RamValueBundle>::View(access).constant_suffix_start(cycles)?;
+    let retained = if prefix < cycles && split(&access.window::<RamValueBundle>(prefix)?)? == [0, 0]
+    {
+        prefix + 1
+    } else {
+        cycles
+    };
+    collect_split_columns_par(access, retained, &split)
 }
 
 impl RamAccessColumns {
@@ -475,12 +606,25 @@ impl RamAccessColumns {
     ) -> Result<Self, KernelError<F>> {
         let cycles = 1usize << log_t;
         let addresses = SharedRamAddresses::shared(session, witness, log_t)?;
-        let [mut pre_values, mut post_values] = collect_split_columns::<F, RamValueBundle, u64, 2>(
+        #[cfg(all(feature = "metal", feature = "parallel"))]
+        if let Some(columns) = EarlyRamValues::take(session, witness, &addresses)? {
+            return Ok(columns);
+        }
+        let values = collect_split_columns::<F, RamValueBundle, u64, 2>(
             witness,
             cycles,
             [0, 0],
             |bundle| Ok([bundle.pre_value.0, bundle.post_value.0]),
         )?;
+        Ok(Self::from_values(addresses, values))
+    }
+
+    /// The columns over `addresses`' trace, kept up to their last nonzero
+    /// value.
+    fn from_values(
+        addresses: Arc<RamAddresses>,
+        [mut pre_values, mut post_values]: [Vec<u64>; 2],
+    ) -> Self {
         let prefix = pre_values
             .iter()
             .zip(&post_values)
@@ -490,11 +634,12 @@ impl RamAccessColumns {
         post_values.truncate(prefix);
         pre_values.shrink_to_fit();
         post_values.shrink_to_fit();
-        Ok(Self {
+        Self {
             addresses,
             pre_values,
             post_values,
-        })
+            first_accesses: None,
+        }
     }
 
     #[inline]
@@ -522,15 +667,16 @@ impl RamAccessColumns {
     /// WARNING: RAM sumchecks enforce the assumed trace/final-image agreement.
     pub fn reconstruct_val_init<F: JoltField>(&self, val_final: Vec<F>) -> Vec<F> {
         let mut val_init = val_final;
-        let mut seen = vec![false; val_init.len()];
-        for (cycle, &address) in self.addresses.prefix().iter().enumerate() {
-            if address == NO_ACCESS {
-                continue;
-            }
-            let address = address as usize;
-            if !seen[address] {
-                seen[address] = true;
-                val_init[address] = F::from_u64(self.pre_value(cycle));
+        let collected;
+        let first = if let Some(first) = &self.first_accesses {
+            first
+        } else {
+            collected = FirstAccesses::new(&self.addresses, &self.pre_values);
+            &collected
+        };
+        for ((value, &seen), &pre) in val_init.iter_mut().zip(&first.seen).zip(&first.pre) {
+            if seen {
+                *value = F::from_u64(pre);
             }
         }
         val_init

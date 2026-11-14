@@ -488,7 +488,7 @@ pub(super) struct RamReadWriteSeed<F: JoltField> {
 }
 pub(super) enum RamReadWritePreparation<F: JoltField> {
     Ready(Box<dyn SumcheckKernel<F, Relation = RamReadWriteChecking<F>>>),
-    Native(RamReadWriteSeed<F>),
+    Native(Box<RamReadWriteSeed<F>>),
 }
 impl<F: JoltField> RamReadWriteSeed<F> {
     pub(super) fn into_cpu(self, increments: Vec<F>) -> RamReadWriteKernel<F> {
@@ -681,16 +681,18 @@ impl OptimizedBackend {
 
         let gruen = GruenSplitEqPolynomial::new(tau_low, BindingOrder::LowToHigh);
         RamCycleRecords::consumed(session, true);
-        Ok(RamReadWritePreparation::Native(RamReadWriteSeed {
-            columns,
-            val_init,
-            gruen,
-            point: tau_low.to_vec(),
-            gamma: inputs.challenges.gamma,
-            log_t,
-            log_k,
-            order,
-        }))
+        Ok(RamReadWritePreparation::Native(Box::new(
+            RamReadWriteSeed {
+                columns,
+                val_init,
+                gruen,
+                point: tau_low.to_vec(),
+                gamma: inputs.challenges.gamma,
+                log_t,
+                log_k,
+                order,
+            },
+        )))
     }
 }
 

@@ -56,6 +56,15 @@ pub(crate) struct CollectedRam {
 }
 
 impl CollectedRam {
+    /// The idle job that collects the value columns stage 2 opens with, for
+    /// a trace whose records did not fit their cap.
+    #[cfg(all(feature = "metal", feature = "parallel"))]
+    pub fn early_values<F: JoltField>(&self) -> Option<EarlyRamValues<F>> {
+        self.records
+            .is_none()
+            .then(|| EarlyRamValues::idle(Arc::clone(&self.addresses), self.hamming.source()))
+    }
+
     pub fn park(self, session: &mut ProofSession) {
         session.park(SharedRamAddresses(self.addresses));
         session.park(self.hamming);

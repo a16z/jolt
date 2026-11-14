@@ -309,6 +309,7 @@ impl<F: JoltField> RamValCheckKernel<F> {
                 addresses: Arc::new(Vec::new().into()),
                 pre_values: Vec::new(),
                 post_values: Vec::new(),
+                first_accesses: None,
             });
             self.inc = match std::mem::replace(&mut self.inc, placeholder) {
                 IncColumn::Raw(columns) => IncColumn::RawBound {
