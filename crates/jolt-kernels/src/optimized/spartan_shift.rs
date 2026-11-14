@@ -71,15 +71,12 @@ struct SpartanShiftRow {
 
 pub struct OptimizedSpartanShift;
 
-/// Prefix entries per Q-build block.
-const BLOCK: usize = 32;
-
 impl OptimizedSpartanShift {
     /// Peak bytes of the kernel over `2^log_t` cycles, or `None` past
     /// `usize::MAX`, with `P` prefix and `S` suffix entries
     /// ([`EqPlusOnePrefixSuffix::suffix_vars`]). Preparation holds both `eq+1`
     /// decompositions (`2P + 2S` each), the `4S` suffix rows and the `4P` Q
-    /// rows while the pool's Q blocks fold, then adds the four Q tables
+    /// rows while the pool's workers fold, then adds the four Q tables
     /// (`4P`). The dense transition holds the eight prefix–suffix tables at
     /// their `8P` capacity, the `2P` prefix eq tables and the `5S` folds beside
     /// one recombined decomposition and the tables recombined so far, then the
@@ -89,9 +86,13 @@ impl OptimizedSpartanShift {
     pub fn peak_bytes<F: JoltField>(log_t: usize) -> Option<usize> {
         let suffix_vars = EqPlusOnePrefixSuffix::<F>::suffix_vars(log_t);
         let (p, s) = (1usize << (log_t - suffix_vars), 1usize << suffix_vars);
-        let blocks = pool_workers().min(p.div_ceil(BLOCK));
-        let block_bytes = 2 * size_of::<F::Accumulator>() + 2 * size_of::<F>();
-        let scratch = blocks.checked_mul(BLOCK.min(p))?.checked_mul(block_bytes)?;
+        // Each worker folds into `P` rows of two accumulators and two sums,
+        // then returns `P` rows of four sums.
+        let row_bytes = 2 * size_of::<F::Accumulator>() + 6 * size_of::<F>();
+        let scratch = pool_workers()
+            .min(s)
+            .checked_mul(p)?
+            .checked_mul(row_bytes)?;
         let bytes = |p_tables: usize, s_tables: usize| {
             p.checked_mul(p_tables)?
                 .checked_add(s.checked_mul(s_tables)?)?
@@ -232,81 +233,99 @@ impl<F: JoltField> ShiftKernel<F> {
             .get(prefix_cycles / width)
             .copied()
             .unwrap_or([F::zero(); 4]);
-        let build_q_block =
-            |(block_index, q_block): (usize, &mut [[F; 4]])| -> Result<(), WitnessError> {
-                let mut outer_folds = vec![[F::Accumulator::default(); 2]; q_block.len()];
-                let mut product_folds = vec![[F::zero(); 2]; q_block.len()];
-                for (x_hi, suffix) in suffix_rows.iter().take(live_high).enumerate() {
-                    let base = x_hi << prefix_vars;
-                    let live = prefix_cycles.saturating_sub(base + block_index * BLOCK);
-                    for (i, (outer_fold, product_fold)) in outer_folds
-                        .iter_mut()
-                        .zip(product_folds.iter_mut())
-                        .take(live)
-                        .enumerate()
-                    {
-                        let x_lo = block_index * BLOCK + i;
-                        let row = access.row(base + x_lo)?;
-                        let mut v = F::from_u64(row.unexpanded_pc.0)
-                            + gamma_powers[1] * F::from_u64(row.pc.0);
-                        if row.is_virtual.0 {
-                            v += gamma_powers[2];
-                        }
-                        if row.is_first_in_sequence.0 {
-                            v += gamma_powers[3];
-                        }
-                        outer_fold[0].fmadd(v, suffix[0]);
-                        outer_fold[1].fmadd(v, suffix[1]);
-                        if !row.is_noop.0 {
-                            product_fold[0] += suffix[2];
-                            product_fold[1] += suffix[3];
-                        }
-                    }
-                }
-                for (i, (q, (outer_fold, product_fold))) in q_block
+        // One pass in cycle order: each worker owns a contiguous run of suffix
+        // stripes and a full set of prefix accumulators, so the trace and the
+        // accumulators are both walked sequentially.
+        let workers = pool_workers().min(live_high).max(1);
+        let stripes = live_high.div_ceil(workers);
+        let fold_stripes = |worker: usize| -> Result<Vec<[F; 4]>, WitnessError> {
+            let mut outer_folds = vec![[F::Accumulator::default(); 2]; width];
+            let mut product_folds = vec![[F::zero(); 2]; width];
+            let first = worker * stripes;
+            for (x_hi, suffix) in suffix_rows
+                .iter()
+                .enumerate()
+                .take(live_high.min(first + stripes))
+                .skip(first)
+            {
+                let base = x_hi << prefix_vars;
+                let live = prefix_cycles.saturating_sub(base);
+                for (x_lo, (outer_fold, product_fold)) in outer_folds
                     .iter_mut()
-                    .zip(outer_folds.into_iter().zip(product_folds))
+                    .zip(product_folds.iter_mut())
+                    .take(live)
                     .enumerate()
                 {
-                    let x_lo = block_index * BLOCK + i;
-                    let weights: [F; 4] = core::array::from_fn(|i| {
-                        tail_weights[i]
-                            + if partial != 0 && x_lo >= partial {
-                                partial_weights[i]
-                            } else {
-                                F::zero()
-                            }
-                    });
-                    q[0] = outer_fold[0].reduce() + weights[0] * tail_outer;
-                    q[1] = outer_fold[1].reduce() + weights[1] * tail_outer;
-                    q[2] = gamma_powers[4]
-                        * (product_fold[0]
-                            + if tail.is_noop.0 {
-                                F::zero()
-                            } else {
-                                weights[2]
-                            });
-                    q[3] = gamma_powers[4]
-                        * (product_fold[1]
-                            + if tail.is_noop.0 {
-                                F::zero()
-                            } else {
-                                weights[3]
-                            });
+                    let row = access.row(base + x_lo)?;
+                    let mut v =
+                        F::from_u64(row.unexpanded_pc.0) + gamma_powers[1] * F::from_u64(row.pc.0);
+                    if row.is_virtual.0 {
+                        v += gamma_powers[2];
+                    }
+                    if row.is_first_in_sequence.0 {
+                        v += gamma_powers[3];
+                    }
+                    outer_fold[0].fmadd(v, suffix[0]);
+                    outer_fold[1].fmadd(v, suffix[1]);
+                    if !row.is_noop.0 {
+                        product_fold[0] += suffix[2];
+                        product_fold[1] += suffix[3];
+                    }
                 }
-                Ok(())
-            };
-        let mut q_rows = vec![[F::zero(); 4]; 1 << prefix_vars];
+            }
+            Ok(outer_folds
+                .into_iter()
+                .zip(product_folds)
+                .map(|(outer_fold, product_fold)| {
+                    [
+                        outer_fold[0].reduce(),
+                        outer_fold[1].reduce(),
+                        product_fold[0],
+                        product_fold[1],
+                    ]
+                })
+                .collect())
+        };
         #[cfg(feature = "parallel")]
-        q_rows
-            .par_chunks_mut(BLOCK)
-            .enumerate()
-            .try_for_each(build_q_block)?;
+        let partials = (0..workers)
+            .into_par_iter()
+            .map(fold_stripes)
+            .collect::<Result<Vec<_>, _>>()?;
         #[cfg(not(feature = "parallel"))]
-        q_rows
-            .chunks_mut(BLOCK)
-            .enumerate()
-            .try_for_each(build_q_block)?;
+        let partials = (0..workers)
+            .map(fold_stripes)
+            .collect::<Result<Vec<_>, _>>()?;
+        let q_rows: Vec<[F; 4]> = (0..width)
+            .map(|x_lo| {
+                let mut sum = [F::zero(); 4];
+                for partial_sums in &partials {
+                    for (total, value) in sum.iter_mut().zip(partial_sums[x_lo]) {
+                        *total += value;
+                    }
+                }
+                let weights: [F; 4] = core::array::from_fn(|i| {
+                    tail_weights[i]
+                        + if partial != 0 && x_lo >= partial {
+                            partial_weights[i]
+                        } else {
+                            F::zero()
+                        }
+                });
+                let product_tail = |i: usize| {
+                    if tail.is_noop.0 {
+                        F::zero()
+                    } else {
+                        weights[i]
+                    }
+                };
+                [
+                    sum[0] + weights[0] * tail_outer,
+                    sum[1] + weights[1] * tail_outer,
+                    gamma_powers[4] * (sum[2] + product_tail(2)),
+                    gamma_powers[4] * (sum[3] + product_tail(3)),
+                ]
+            })
+            .collect();
 
         let [q_0, q_1, q_2, q_3]: [Vec<F>; 4] =
             core::array::from_fn(|pair| q_rows.iter().map(|q| q[pair]).collect());
