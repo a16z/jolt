@@ -71,6 +71,38 @@ struct SpartanShiftRow {
 
 pub struct OptimizedSpartanShift;
 
+/// The prefix–suffix build's trace sums, computed away from the host scan.
+/// With `v = upc + γ·pc + γ²·is_virtual + γ³·is_first`, `sums[x_lo]` holds
+/// `Σ S_0·v`, `Σ S_1·v`, and `Σ S_2`, `Σ S_3` over the rows that are not
+/// no-ops, each over the suffix stripes `x_hi` whose row `x_hi ‖ x_lo` lies
+/// below `prefix_cycles`. Every row from `prefix_cycles` on is constant.
+pub(crate) struct ShiftPrefixSums<F> {
+    pub(crate) sums: Vec<[F; 4]>,
+    pub(crate) prefix_cycles: usize,
+}
+
+/// What a [`ShiftSumSource`] is asked to sum.
+pub(crate) struct ShiftSumRequest<'a, F> {
+    /// Per suffix stripe: outer `S_0`, `S_1`, then product `S_0`, `S_1`.
+    pub(crate) suffix_rows: &'a [[F; 4]],
+    pub(crate) gamma_powers: &'a [F; 5],
+    pub(crate) prefix_vars: usize,
+    pub(crate) cycles: usize,
+    /// The kernel's own constant-suffix start. A source whose rows stop
+    /// earlier cannot stand in for the scan and must decline.
+    pub(crate) constant_from: usize,
+    pub(crate) first_is_noop: bool,
+}
+
+/// A source that can replace the host trace scan of the prefix–suffix build.
+/// `None` declines, and the kernel scans the trace itself.
+pub(crate) trait ShiftSumSource<F: JoltField>: Send {
+    fn prefix_sums(
+        self: Box<Self>,
+        request: &ShiftSumRequest<'_, F>,
+    ) -> Result<Option<ShiftPrefixSums<F>>, SumcheckError<F>>;
+}
+
 impl OptimizedSpartanShift {
     /// Peak bytes of the kernel over `2^log_t` cycles, or `None` past
     /// `usize::MAX`, with `P` prefix and `S` suffix entries
@@ -113,6 +145,17 @@ impl<F: JoltField> PrepareKernel<F, SpartanShift<F>> for OptimizedSpartanShift {
         witness: &dyn JoltWitnessPlane<F>,
         inputs: ProverInputs<'_, F, SpartanShift<F>>,
     ) -> Result<Box<dyn SumcheckKernel<F, Relation = SpartanShift<F>>>, KernelError<F>> {
+        Self::prepare_with_source(witness, inputs, None)
+    }
+}
+
+impl OptimizedSpartanShift {
+    /// The kernel, with an optional source for the prefix–suffix sums.
+    pub(crate) fn prepare_with_source<F: JoltField>(
+        witness: &dyn JoltWitnessPlane<F>,
+        inputs: ProverInputs<'_, F, SpartanShift<F>>,
+        source: Option<Box<dyn ShiftSumSource<F>>>,
+    ) -> Result<Box<dyn SumcheckKernel<F, Relation = SpartanShift<F>>>, KernelError<F>> {
         let relation = inputs.relation;
         let log_t = relation.rounds();
         if log_t == 0 {
@@ -148,6 +191,7 @@ impl<F: JoltField> PrepareKernel<F, SpartanShift<F>> for OptimizedSpartanShift {
                 pairs: core::array::from_fn(|_| (Vec::new(), Vec::new())),
             },
             unbuilt: Some(Box::new((outer, product))),
+            source,
             challenges: RoundChallenges::new(log_t),
         }))
     }
@@ -185,22 +229,63 @@ struct ShiftKernel<F: JoltField> {
     /// scheduler run it while other members of the batch wait on a device.
     #[cfg_attr(feature = "allocative", allocative(skip))]
     unbuilt: Option<Box<(EqPlusOnePrefixSuffix<F>, EqPlusOnePrefixSuffix<F>)>>,
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    source: Option<Box<dyn ShiftSumSource<F>>>,
     challenges: RoundChallenges<F>,
 }
 
 impl<F: JoltField> ShiftKernel<F> {
-    fn build_prefix_suffix(&mut self) -> Result<(), WitnessError> {
+    fn build_prefix_suffix(&mut self) -> Result<(), SumcheckError<F>> {
         let Some(decompositions) = self.unbuilt.take() else {
             return Ok(());
+        };
+        let missing = |_: WitnessError| SumcheckError::MissingEvaluationSource {
+            kind: "spartan shift row",
         };
         let (outer, product) = *decompositions;
         let cycles = 1usize << self.log_t;
         let access = self.rows.access();
-        let prefix_cycles = self.prefix_cycles;
         let gamma_powers = self.gamma_powers;
-        let tail = access.row(prefix_cycles.min(cycles - 1))?;
         let prefix_vars = outer.prefix_0.len().trailing_zeros() as usize;
         let width = 1usize << prefix_vars;
+        let suffix_rows: Vec<[F; 4]> = (0..outer.suffix_0.len())
+            .map(|x_hi| {
+                [
+                    outer.suffix_0[x_hi],
+                    outer.suffix_1[x_hi],
+                    product.suffix_0[x_hi],
+                    product.suffix_1[x_hi],
+                ]
+            })
+            .collect();
+        // A source's sums cover the rows below its own constant-suffix start,
+        // never earlier than this kernel's; the tail terms follow it.
+        let supplied = match self.source.take() {
+            Some(source) => source.prefix_sums(&ShiftSumRequest {
+                suffix_rows: &suffix_rows,
+                gamma_powers: &gamma_powers,
+                prefix_vars,
+                cycles,
+                constant_from: self.prefix_cycles,
+                first_is_noop: access.row(0).map_err(missing)?.is_noop.0,
+            })?,
+            None => None,
+        };
+        let prefix_cycles = match &supplied {
+            Some(supplied)
+                if supplied.sums.len() != width
+                    || supplied.prefix_cycles < self.prefix_cycles
+                    || supplied.prefix_cycles > cycles =>
+            {
+                return Err(SumcheckError::Compute {
+                    backend: "spartan shift",
+                    reason: "supplied prefix sums have the wrong shape".to_owned(),
+                });
+            }
+            Some(supplied) => supplied.prefix_cycles,
+            None => self.prefix_cycles,
+        };
+        let tail = access.row(prefix_cycles.min(cycles - 1)).map_err(missing)?;
         let live_high = prefix_cycles.div_ceil(width);
         let partial = prefix_cycles % width;
         let tail_outer = F::from_u64(tail.unexpanded_pc.0)
@@ -216,16 +301,6 @@ impl<F: JoltField> ShiftKernel<F> {
                 F::zero()
             };
 
-        let suffix_rows: Vec<[F; 4]> = (0..outer.suffix_0.len())
-            .map(|x_hi| {
-                [
-                    outer.suffix_0[x_hi],
-                    outer.suffix_1[x_hi],
-                    product.suffix_0[x_hi],
-                    product.suffix_1[x_hi],
-                ]
-            })
-            .collect();
         // A live prefix cuts each strided Q column at one of two high indices.
         let tail_weights: [F; 4] =
             core::array::from_fn(|i| suffix_rows[live_high..].iter().map(|row| row[i]).sum());
@@ -286,15 +361,20 @@ impl<F: JoltField> ShiftKernel<F> {
                 })
                 .collect())
         };
-        #[cfg(feature = "parallel")]
-        let partials = (0..workers)
-            .into_par_iter()
-            .map(fold_stripes)
-            .collect::<Result<Vec<_>, _>>()?;
-        #[cfg(not(feature = "parallel"))]
-        let partials = (0..workers)
-            .map(fold_stripes)
-            .collect::<Result<Vec<_>, _>>()?;
+        let partials = if let Some(supplied) = supplied {
+            vec![supplied.sums]
+        } else {
+            #[cfg(feature = "parallel")]
+            let partials = (0..workers)
+                .into_par_iter()
+                .map(fold_stripes)
+                .collect::<Result<Vec<_>, _>>();
+            #[cfg(not(feature = "parallel"))]
+            let partials = (0..workers)
+                .map(fold_stripes)
+                .collect::<Result<Vec<_>, _>>();
+            partials.map_err(missing)?
+        };
         let q_rows: Vec<[F; 4]> = (0..width)
             .map(|x_lo| {
                 let mut sum = [F::zero(); 4];
@@ -484,10 +564,7 @@ impl<F: JoltField> ProveRounds<F> for ShiftKernel<F> {
         _round: usize,
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
-        self.build_prefix_suffix()
-            .map_err(|_| SumcheckError::MissingEvaluationSource {
-                kind: "spartan shift row",
-            })?;
+        self.build_prefix_suffix()?;
         if let Some(challenge) = bind {
             self.bind(challenge)?;
         }

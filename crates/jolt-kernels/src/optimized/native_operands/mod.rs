@@ -23,6 +23,9 @@ use tracing::Span;
 
 pub(crate) const SOURCE_HEADER: &str = include_str!("native.metal");
 const IMM_NEGATIVE: u32 = 31;
+/// Bit of [`NativeCore::flags`] holding `NextIsNoop`: product flag 3, after
+/// the five instruction-input flags.
+pub(crate) const NEXT_IS_NOOP_FLAG: u32 = 8;
 const SOURCE_CAP: usize = 12 << 30;
 const SCRATCH_CAP: usize = 64 << 20;
 const _: () = assert!(size_of::<NativeCore>() == 64 && size_of::<NativeLookup>() == 24);

@@ -143,3 +143,87 @@ fn shared_outer_source_matches_reference_and_hands_off() {
         assert!(capability.prepare(witness, log_t).is_none());
     });
 }
+
+#[test]
+fn shift_prefix_sums_from_outer_rows_match_reference() {
+    use crate::optimized::registers_read_write::test_support::assert_kernel_parity_with_session;
+    use jolt_claims::protocols::jolt::geometry::dimensions::TraceDimensions;
+    use jolt_claims::protocols::jolt::{JoltPolynomialId, JoltVirtualPolynomial};
+    use jolt_poly::EqPlusOnePolynomial;
+    use jolt_riscv::InstructionFlags;
+    use jolt_verifier::stages::stage3::spartan_shift::{
+        SpartanShift, SpartanShiftChallenges, SpartanShiftInputClaims,
+    };
+    use jolt_witness::JoltWitnessOracle;
+
+    let product = MetalProductUniskip::new().unwrap();
+    let mut slot = product.outer().unwrap();
+    Arc::get_mut(&mut slot.0).unwrap().min_prefix = 1;
+    let shift_slot = slot.shift().unwrap();
+    let log_t = 10;
+    let mut tau: Vec<_> = (0..log_t + 2)
+        .map(|i| F::from_u64(29 + 13 * i as u64))
+        .collect();
+    tau[log_t] = F::one();
+    tau[log_t - 1] = F::zero();
+    let point = |seed: u64| -> Vec<F> {
+        (0..log_t)
+            .map(|i| F::from_u64(seed + 1009 * (i as u64 + 1) * (i as u64 + 3)))
+            .collect()
+    };
+    structured_fixture(771).with_plane(log_t, |witness| {
+        let mut session = ProofSession::default();
+        slot.prepare(&mut session, log_t, &tau, witness).unwrap();
+        assert!(session.state::<shift::ForShift>().is_some());
+
+        let (r_outer, r_product) = (point(0x07E5), point(0xFACE));
+        let gamma = F::from_u64(0x5EED_0F0F_1234_5678);
+        let relation = SpartanShift::<F>::new(
+            TraceDimensions::new(log_t),
+            r_outer.clone(),
+            r_product.clone(),
+        );
+        let table = |polynomial: JoltVirtualPolynomial| -> Vec<F> {
+            JoltWitnessOracle::<F>::oracle_table(witness, JoltPolynomialId::Virtual(polynomial))
+                .unwrap()
+        };
+        let unexpanded_pc = table(JoltVirtualPolynomial::UnexpandedPC);
+        let pc = table(JoltVirtualPolynomial::PC);
+        let is_virtual = table(JoltVirtualPolynomial::OpFlags(
+            CircuitFlags::VirtualInstruction,
+        ));
+        let is_first = table(JoltVirtualPolynomial::OpFlags(
+            CircuitFlags::IsFirstInSequence,
+        ));
+        let is_noop = table(JoltVirtualPolynomial::InstructionFlags(
+            InstructionFlags::IsNoop,
+        ));
+        let eq1_outer = EqPlusOnePolynomial::evals(&r_outer, None).1;
+        let eq1_product = EqPlusOnePolynomial::evals(&r_product, None).1;
+        let (gamma_2, gamma_3) = (gamma * gamma, gamma * gamma * gamma);
+        let gamma_4 = gamma_3 * gamma;
+        let input_claim: F = (0..1usize << log_t)
+            .map(|j| {
+                eq1_outer[j]
+                    * (unexpanded_pc[j]
+                        + gamma * pc[j]
+                        + gamma_2 * is_virtual[j]
+                        + gamma_3 * is_first[j])
+                    + gamma_4 * eq1_product[j] * (F::one() - is_noop[j])
+            })
+            .sum();
+        assert_kernel_parity_with_session(
+            &mut session,
+            &shift_slot,
+            witness,
+            &relation,
+            &SpartanShiftInputClaims::default(),
+            &SpartanShiftInputClaims::<Vec<F>>::default(),
+            &SpartanShiftChallenges { gamma },
+            input_claim,
+            &point(0xC0DE),
+        );
+        assert_eq!(shift_slot.dispatches(), 1);
+        assert!(session.state::<shift::ForShift>().is_none());
+    });
+}

@@ -49,6 +49,7 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> JoltBackend<AkitaField, PCS> {
             byte_limit: 6 << 30,
             outer: outer.early_capture(),
         });
+        self.spartan_shift = Box::new(outer.shift()?);
         self.spartan_outer_uniskip = Box::new(outer);
         self.instruction_claim_reduction = Box::new(operands.claim_reduction());
         self.instruction_input = Box::new(operands.input()?);

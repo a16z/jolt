@@ -23,6 +23,8 @@ use std::sync::{Mutex, Weak};
 
 #[cfg(not(feature = "field-inline"))]
 mod remainder;
+mod shift;
+pub(crate) use shift::MetalSpartanShift;
 #[cfg(not(feature = "field-inline"))]
 mod uniskip;
 const UNISKIP: &str = "spartan_outer_uniskip";
@@ -144,6 +146,10 @@ impl OuterGpu {
     }
 }
 impl MetalOuterUniskip {
+    /// The stage-3 shift slot, which reads this slot's native rows.
+    pub(crate) fn shift(&self) -> Result<MetalSpartanShift, MetalError> {
+        MetalSpartanShift::new(Arc::clone(&self.0.device), self.0.min_prefix)
+    }
     pub(crate) fn early_capture(&self) -> EarlyOuterCapture {
         EarlyOuterCapture(Arc::downgrade(&self.0))
     }
@@ -265,6 +271,7 @@ impl UniskipKernel<F, OuterRemainder<F>> for MetalOuterUniskip {
         // ordering keeps Product after Outer; any later compute error aborts
         // the proof/session, rather than falling back after transcript progress.
         session.park(ForProduct(Arc::clone(&source.shared)));
+        session.park(shift::ForShift::new(Arc::clone(&source)));
         if std::env::var("JOLT_METAL_REGISTERS_SHARED_CORE").as_deref() != Ok("0") {
             session.park(ForRegisters(Arc::clone(&source.shared.core)));
         }

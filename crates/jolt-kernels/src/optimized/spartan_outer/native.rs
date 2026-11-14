@@ -13,6 +13,7 @@ use jolt_metal::{ErrorClass, MetalError};
 use jolt_witness::witnesses::{Extract, NextIsNoop};
 use jolt_witness::RandomAccessRows;
 use std::mem::MaybeUninit;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tracing::Span;
 
@@ -164,6 +165,8 @@ pub(super) struct OuterSource {
     pub(super) extra: Mutex<Option<DeviceBuffer<OuterExtra>>>,
     pub(super) categories: Mutex<Option<DeviceBuffer<u16>>>,
     pub(super) tail: SpartanOuterRow,
+    /// Set while a stage-3 shift consumer still needs `extra`.
+    retain_extra: AtomicBool,
 }
 struct CaptureSizing {
     stored: usize,
@@ -307,6 +310,7 @@ impl OuterSource {
             extra: Mutex::new(Some(extra)),
             categories: Mutex::new(Some(categories)),
             tail,
+            retain_extra: AtomicBool::new(false),
         })))
     }
     pub(super) fn admit_continuation(&self, device: &Device) -> Result<bool, MetalError> {
@@ -328,12 +332,25 @@ impl OuterSource {
             Err(error) => Err(error),
         }
     }
+    /// Keeps the extra rows past [`Self::release_outer`] until
+    /// [`Self::release_extra`].
+    pub(super) fn retain_extra(&self) {
+        self.retain_extra.store(true, Ordering::Release);
+    }
+    pub(super) fn release_extra(&self) {
+        self.retain_extra.store(false, Ordering::Release);
+        if let Ok(mut extra) = self.extra.lock() {
+            let _ = extra.take();
+        }
+    }
     pub(super) fn release_outer(&self) -> Result<(), MetalError> {
-        let _ = self
-            .extra
-            .lock()
-            .map_err(|_| invalid("Outer extra lock poisoned"))?
-            .take();
+        if !self.retain_extra.load(Ordering::Acquire) {
+            let _ = self
+                .extra
+                .lock()
+                .map_err(|_| invalid("Outer extra lock poisoned"))?
+                .take();
+        }
         let _ = self
             .categories
             .lock()
