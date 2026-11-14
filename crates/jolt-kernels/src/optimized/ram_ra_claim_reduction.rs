@@ -100,7 +100,8 @@ impl<F: JoltField> PrepareKernel<F, RamRaClaimReduction<F>> for OptimizedBackend
         } else {
             Phase::Prefix {
                 p: cycle_points.map(|r| eq_table(&r[suffix_bits..])),
-                q: build_q_tables(addresses.prefix(), &eq_address, &eq_hi, prefix_bits),
+                // Built by the first round; see `build_q`.
+                q: core::array::from_fn(|_| Vec::new()),
                 eq_hi,
                 addresses,
                 eq_address,
@@ -256,6 +257,25 @@ struct RaReductionKernel<F: JoltField> {
 }
 
 impl<F: JoltField> RaReductionKernel<F> {
+    /// Builds the prefix-phase `Q` tables on first use. Deferring the address
+    /// scan out of `prepare` lets a round scheduler run it while other members
+    /// of the batch wait on a device. Bound tables never become empty.
+    fn build_q(&mut self) {
+        let prefix_bits = self.prefix_bits;
+        if let Phase::Prefix {
+            q,
+            eq_hi,
+            addresses,
+            eq_address,
+            ..
+        } = &mut self.phase
+        {
+            if q[0].is_empty() {
+                *q = build_q_tables(addresses.prefix(), eq_address, eq_hi, prefix_bits);
+            }
+        }
+    }
+
     fn bind(&mut self, r: F) {
         self.progress.advance();
         match &mut self.phase {
@@ -363,6 +383,7 @@ impl<F: JoltField> ProveRounds<F> for RaReductionKernel<F> {
         _round: usize,
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+        self.build_q();
         if let Some(challenge) = bind {
             self.bind(challenge);
         }
