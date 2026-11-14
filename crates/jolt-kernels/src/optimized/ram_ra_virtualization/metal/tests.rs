@@ -69,16 +69,15 @@ fn lazy_ram_rounds_match_dense_multilinears_through_cpu_handoff() {
         let mut equality = Polynomial::new(eq_table(&cycle_point));
         let cpu = RamRaVirtualizationKernel {
             progress: RoundProgress::new(log_t),
-            folded_ra: LazyFoldedRa::new(
+            folded_ra: Selectors::Lazy(LazyFoldedRa::new(
                 tables,
                 RamAddressChunks {
                     addresses: Arc::new(addresses.into()),
                     num_committed: columns,
                     committed_chunk_bits: 4,
                 },
-            ),
+            )),
             gruen: GruenSplitEqPolynomial::new(&cycle_point, BindingOrder::LowToHigh),
-            accessed: None,
         };
         let mut kernel = MetalRamRaKernel {
             cpu,

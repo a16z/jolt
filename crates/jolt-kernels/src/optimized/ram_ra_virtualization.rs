@@ -110,18 +110,151 @@ impl ChunkIndexSource for RamAddressChunks {
     }
 }
 
+/// The address-folded selectors of a trace whose accesses are listed: one
+/// entry per folded cycle that covers an access, 0 everywhere else.
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+struct ListedSelectors<F: JoltField> {
+    /// The folded cycles that cover an access, in increasing order.
+    cycles: Vec<u32>,
+    /// `columns` selector values per entry of `cycles`.
+    values: Vec<F>,
+    columns: usize,
+    /// The rows pairing `cycles`; round messages sum over these alone.
+    rows: AccessedRows,
+}
+
+impl<F: JoltField> ListedSelectors<F> {
+    fn new(accessed: &[u32], tables: &[Vec<F>], source: &RamAddressChunks) -> Self {
+        let mut values = Vec::with_capacity(accessed.len() * tables.len());
+        for &cycle in accessed {
+            for (column, table) in tables.iter().enumerate() {
+                let index = source.index(column, cycle as usize);
+                values.push(index.map_or(F::zero(), |index| table[index]));
+            }
+        }
+        Self {
+            cycles: accessed.to_vec(),
+            values,
+            columns: tables.len(),
+            rows: AccessedRows::new(accessed),
+        }
+    }
+
+    fn at(&self, cycle: usize) -> Option<&[F]> {
+        let cycle = u32::try_from(cycle).ok()?;
+        let entry = self.cycles.binary_search(&cycle).ok()?;
+        Some(&self.values[entry * self.columns..][..self.columns])
+    }
+
+    fn lo_hi_all(&self, row: usize, out: &mut [(F, F)]) {
+        let (lo, hi) = (self.at(2 * row), self.at(2 * row + 1));
+        let side = |side: Option<&[F]>, column| side.map_or(F::zero(), |values| values[column]);
+        for (column, out) in out.iter_mut().enumerate() {
+            *out = (side(lo, column), side(hi, column));
+        }
+    }
+
+    fn bind(&mut self, challenge: F) {
+        let columns = self.columns;
+        let (mut entry, mut bound) = (0, 0);
+        while entry < self.cycles.len() {
+            let cycle = self.cycles[entry];
+            let odd = cycle & 1 == 1;
+            let paired = !odd && self.cycles.get(entry + 1) == Some(&(cycle | 1));
+            for column in 0..columns {
+                let first = self.values[entry * columns + column];
+                let (lo, hi) = if paired {
+                    (first, self.values[(entry + 1) * columns + column])
+                } else if odd {
+                    (F::zero(), first)
+                } else {
+                    (first, F::zero())
+                };
+                self.values[bound * columns + column] = lo + challenge * (hi - lo);
+            }
+            self.cycles[bound] = cycle >> 1;
+            bound += 1;
+            entry += 1 + usize::from(paired);
+        }
+        self.cycles.truncate(bound);
+        self.values.truncate(bound * columns);
+        self.rows.bind();
+    }
+}
+
+/// Address-folded committed RA selectors, one per committed chunk:
+/// `folded[i][j] = eq(r_chunk_i, chunk_i(address_j))`, 0 on no-access cycles.
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+enum Selectors<F: JoltField> {
+    /// Served lazily off the shared columns for the first four binds instead
+    /// of `N × T` dense.
+    Lazy(LazyFoldedRa<F, RamAddressChunks>),
+    Listed(ListedSelectors<F>),
+}
+
+impl<F: JoltField> Selectors<F> {
+    fn num_polys(&self) -> usize {
+        match self {
+            Self::Lazy(lazy) => lazy.num_polys(),
+            Self::Listed(listed) => listed.columns,
+        }
+    }
+
+    /// The folded cycles past this length hold only zero selectors.
+    fn prefix_len(&self) -> usize {
+        match self {
+            Self::Lazy(lazy) => lazy.prefix_len(),
+            Self::Listed(listed) => listed.cycles.last().map_or(0, |&last| last as usize + 1),
+        }
+    }
+
+    /// The rows on which the selectors are not all zero, when they are listed.
+    fn rows(&self) -> Option<&AccessedRows> {
+        match self {
+            Self::Lazy(_) => None,
+            Self::Listed(listed) => Some(&listed.rows),
+        }
+    }
+
+    fn lo_hi(&self, column: usize, row: usize) -> (F, F) {
+        match self {
+            Self::Lazy(lazy) => lazy.lo_hi(column, row),
+            Self::Listed(listed) => {
+                let side = |cycle| listed.at(cycle).map_or(F::zero(), |values| values[column]);
+                (side(2 * row), side(2 * row + 1))
+            }
+        }
+    }
+
+    fn lo_hi_all(&self, row: usize, out: &mut [(F, F)]) {
+        match self {
+            Self::Lazy(lazy) => lazy.lo_hi_all(row, out),
+            Self::Listed(listed) => listed.lo_hi_all(row, out),
+        }
+    }
+
+    fn bind(&mut self, challenge: F) {
+        match self {
+            Self::Lazy(lazy) => lazy.bind(challenge),
+            Self::Listed(listed) => listed.bind(challenge),
+        }
+    }
+
+    fn final_values(&self) -> Vec<F> {
+        match self {
+            Self::Lazy(lazy) => lazy.final_values(),
+            Self::Listed(listed) => listed
+                .at(0)
+                .map_or_else(|| vec![F::zero(); listed.columns], <[F]>::to_vec),
+        }
+    }
+}
+
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 struct RamRaVirtualizationKernel<F: JoltField> {
     progress: RoundProgress,
-    /// Address-folded committed RA selectors, one per committed chunk:
-    /// `folded[i][j] = eq(r_chunk_i, chunk_i(address_j))`, 0 on no-access
-    /// cycles, served lazily off the shared columns for the first four
-    /// binds instead of `N × T` dense.
-    folded_ra: LazyFoldedRa<F, RamAddressChunks>,
+    folded_ra: Selectors<F>,
     gruen: GruenSplitEqPolynomial<F>,
-    /// The only rows on which the selectors are nonzero, for a trace whose
-    /// accesses are listed; round messages then sum over these rows alone.
-    accessed: Option<AccessedRows>,
 }
 
 impl<F: JoltField> RamRaVirtualizationKernel<F> {
@@ -165,26 +298,27 @@ impl<F: JoltField> RamRaVirtualizationKernel<F> {
         // Last RAM consumer: release the session's address handle.
         let _ = session.take::<SharedRamAddresses>();
         super::ram_trace::validate_addresses(&addresses, 1usize << ram_reduced_address.len())?;
-        let accessed = addresses.accessed().map(AccessedRows::new);
 
         // One eq table per committed chunk point (each `2^w` entries); the
         // point-mass fold stays lazy — one table lookup per accessed cycle —
         // instead of materializing `N × T` dense selectors up front.
         let chunk_tables: Vec<Vec<F>> = chunks.iter().map(|chunk| eq_table(chunk)).collect();
-        let folded_ra = LazyFoldedRa::new(
-            chunk_tables,
-            RamAddressChunks {
-                addresses,
-                num_committed,
-                committed_chunk_bits,
-            },
-        );
+        let source = RamAddressChunks {
+            addresses,
+            num_committed,
+            committed_chunk_bits,
+        };
+        let folded_ra = match source.addresses.accessed() {
+            Some(accessed) => {
+                Selectors::Listed(ListedSelectors::new(accessed, &chunk_tables, &source))
+            }
+            None => Selectors::Lazy(LazyFoldedRa::new(chunk_tables, source)),
+        };
 
         Ok(Self {
             progress: RoundProgress::new(log_t),
             folded_ra,
             gruen: GruenSplitEqPolynomial::new(ram_reduced_cycle, BindingOrder::LowToHigh),
-            accessed,
         })
     }
 
@@ -303,7 +437,7 @@ impl<F: JoltField> RamRaVirtualizationKernel<F> {
             }
             a
         };
-        let block_lanes = match &self.accessed {
+        let block_lanes = match folded_ra.rows() {
             Some(rows) => rows.fold(
                 &self.gruen,
                 make_scratch,
@@ -344,7 +478,7 @@ impl<F: JoltField> RamRaVirtualizationKernel<F> {
                 let close_block = |_: usize, weight: F, (_, sum): (Vec<(F, F)>, F::Accumulator)| {
                     weight * sum.reduce()
                 };
-                match &self.accessed {
+                match folded_ra.rows() {
                     Some(rows) => {
                         rows.fold(&self.gruen, make_sum, add_row, close_block, |a, b| a + b)
                     }
@@ -419,9 +553,6 @@ impl<F: JoltField> RamRaVirtualizationKernel<F> {
             .ok_or_else(|| eq_round_error(round))?
             .bind(challenge);
         self.folded_ra.bind(challenge);
-        if let Some(rows) = &mut self.accessed {
-            rows.bind();
-        }
         self.progress.advance();
         Ok(())
     }
