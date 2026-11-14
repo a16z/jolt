@@ -26,10 +26,14 @@ where
         witness: &dyn JoltWitnessPlane<F>,
         request: WitnessCommitRequest<'_, PCS>,
     ) -> Result<WitnessCommitment<PCS>, KernelError<F>> {
-        let prepared = InstructionCycleRow::prepared(session, witness, 1 << request.shape().log_t)?;
+        let cycles = 1usize << request.shape().log_t;
+        let prepared = InstructionCycleRow::commit_rows(session, witness, cycles)?;
+        // A second view of the same rows for the increment commitment, which
+        // runs on a thread of its own and waits for a pending collection.
+        let increment_rows = InstructionCycleRow::commit_rows(session, witness, cycles)?;
         let assembled = assemble_one_hot_trace_rows(
             witness,
-            prepared.as_ref().map(Arc::downgrade),
+            prepared,
             request.plan(),
             request.shape().ra_layout,
             request.shape().log_k_chunk,
@@ -53,6 +57,7 @@ where
         let fused_num_vars = FusedIncLayout::new(log_t).num_vars();
         let setup = request.setup();
         let commit_fused = || {
+            let prepared = increment_rows.wait();
             super::increments::commit_fused_inc::<F, PCS>(
                 setup,
                 log_t,

@@ -5,7 +5,7 @@ mod compact;
 use crate::constant_suffix::ConstantSuffix;
 #[cfg(feature = "field-inline")]
 use crate::field_inline::FieldIncrementColumn;
-use crate::instruction_rows::InstructionCycleRow;
+use crate::instruction_rows::{CommitRows, InstructionCycleRow};
 use crate::KernelError;
 use jolt_akita::{no_selected_row, TraceOneHotRows};
 use jolt_claims::protocols::jolt::geometry::ra::JoltRaPolynomialLayout;
@@ -19,7 +19,7 @@ use jolt_witness::{
 use rayon::prelude::*;
 #[cfg(not(feature = "field-inline"))]
 use std::marker::PhantomData;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, WitnessBundle)]
 struct OneHotTraceSourceRow {
@@ -131,7 +131,7 @@ impl OneHotTraceColumns {
 struct ExtractedRows {
     access: RandomAccessRows,
     // The proof carry owns the allocation. Opening hints must not prolong it.
-    prepared: Weak<ConstantSuffix<InstructionCycleRow>>,
+    prepared: CommitRows,
     extraction_error: OnceLock<WitnessError>,
 }
 
@@ -230,11 +230,25 @@ impl TraceOneHotRows for OneHotTraceRows {
         let SelectedRows::Extracted(source) = &self.selected_rows else {
             return None;
         };
-        Some(Box::new(compact::PreparedCompactRows {
-            rows: source.prepared.upgrade()?,
-            prefix: source.access.physical_cycles(),
-            groups,
-        }))
+        let prefix = source.access.physical_cycles();
+        if let Some(rows) = source.prepared.get() {
+            return Some(Box::new(compact::PreparedCompactRows {
+                rows,
+                prefix,
+                groups,
+            }));
+        }
+        // Rows still being collected: the same compact rows straight from the
+        // witness, so a commitment that started early packs one source kind.
+        #[cfg(feature = "metal")]
+        if source.prepared.is_pending() {
+            return Some(Box::new(compact::WitnessCompactRows {
+                access: source.access.clone(),
+                prefix,
+                groups,
+            }));
+        }
+        None
     }
 
     fn nonzero_prefix_len(&self) -> usize {
@@ -261,7 +275,7 @@ impl TraceOneHotRows for OneHotTraceRows {
         debug_assert_eq!(selected_rows.len() % num_columns, 0);
         match &self.selected_rows {
             SelectedRows::Extracted(rows) => {
-                let prepared = rows.prepared.upgrade();
+                let prepared = rows.prepared.get();
                 for (row_offset, selected_rows) in
                     selected_rows.chunks_exact_mut(num_columns).enumerate()
                 {
@@ -286,7 +300,7 @@ impl TraceOneHotRows for OneHotTraceRows {
     fn fill_rows_with_masks(&self, row_start: usize, selected_rows: &mut [u8], masks: &mut [u64]) {
         match &self.selected_rows {
             SelectedRows::Extracted(rows) => {
-                let prepared = rows.prepared.upgrade();
+                let prepared = rows.prepared.get();
                 for (offset, (selected, mask)) in selected_rows
                     .chunks_exact_mut(self.columns.len())
                     .zip(masks)
@@ -316,7 +330,7 @@ impl TraceOneHotRows for OneHotTraceRows {
 
     fn committed_digit_zero_mask(&self, row: usize) -> u64 {
         let ram_active = match &self.selected_rows {
-            SelectedRows::Extracted(rows) => match rows.prepared.upgrade() {
+            SelectedRows::Extracted(rows) => match rows.prepared.get() {
                 Some(prepared) => prepared[row].remapped_ram_address().is_some(),
                 None => rows
                     .window::<RamAccessRow>(row)
@@ -343,7 +357,7 @@ impl TraceOneHotRows for OneHotTraceRows {
 #[tracing::instrument(skip_all, name = "assemble_one_hot_trace")]
 pub(super) fn assemble_one_hot_trace_rows<F: JoltField>(
     witness: &dyn JoltWitnessPlane<F>,
-    prepared: Option<Weak<ConstantSuffix<InstructionCycleRow>>>,
+    prepared: CommitRows,
     plan: &OneHotTraceLayoutPlan,
     ra_layout: JoltRaPolynomialLayout,
     log_k_chunk: usize,
@@ -393,7 +407,7 @@ pub(super) fn assemble_one_hot_trace_rows<F: JoltField>(
         // their shared column; the one-hot rows stay lazy.
         SelectedRows::Extracted(ExtractedRows {
             access,
-            prepared: prepared.unwrap_or_default(),
+            prepared,
             extraction_error: OnceLock::new(),
         })
     } else {
@@ -435,6 +449,7 @@ mod tests {
     use jolt_field::Fr;
     use jolt_witness::{testing::with_sample_backend, RowSource};
     use std::error::Error;
+    use std::sync::Weak;
 
     #[test]
     fn chunk_order_and_ram_presence_match_frozen_encodings() -> Result<(), Box<dyn Error>> {
@@ -499,7 +514,7 @@ mod tests {
                 ram_digit_zero_mask: 15 << 35,
                 selected_rows: SelectedRows::Extracted(ExtractedRows {
                     access,
-                    prepared: Weak::new(),
+                    prepared: CommitRows::Ready(Weak::new()),
                     extraction_error: OnceLock::new(),
                 }),
             };
@@ -507,7 +522,7 @@ mod tests {
             let mut expected_masks = vec![0; cycles];
             provider.fill_rows_with_masks(0, &mut expected, &mut expected_masks);
             if let SelectedRows::Extracted(rows) = &mut provider.selected_rows {
-                rows.prepared = Arc::downgrade(&cached);
+                rows.prepared = CommitRows::Ready(Arc::downgrade(&cached));
             }
             let weak = Arc::downgrade(&cached);
             {

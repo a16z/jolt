@@ -1,4 +1,6 @@
 //! Canonical compact instruction facts and their proof-owned shared carry.
+#[cfg(feature = "metal")]
+use std::sync::OnceLock;
 use std::sync::{Arc, Weak};
 
 use jolt_field::JoltField;
@@ -197,6 +199,27 @@ impl StreamConsumer for PackRows {
 
 impl InstructionCycleRow {
     #[tracing::instrument(skip_all, name = "collect_instruction_cycle_rows", fields(cycles))]
+    fn from_wide(row: WideInstructionRow) -> Self {
+        Self::new(
+            row.lookup_index.0,
+            row.table_index.0,
+            row.raf_flag.0,
+            row.bytecode_pc.0,
+            row.remapped_ram_address.0,
+            #[cfg(feature = "akita")]
+            row.fused_inc,
+        )
+    }
+
+    /// Row `index` of a random-access witness, as [`Self::collect`] packs it.
+    #[cfg(feature = "metal")]
+    pub(crate) fn from_window(
+        access: &RandomAccessRows,
+        index: usize,
+    ) -> Result<Self, WitnessError> {
+        access.window(index).map(Self::from_wide)
+    }
+
     pub(crate) fn collect<F: JoltField>(
         witness: &dyn JoltWitnessPlane<F>,
         cycles: usize,
@@ -207,17 +230,7 @@ impl InstructionCycleRow {
                     .constant_suffix_start::<WideInstructionRow>(cycles)?
                     .saturating_add(1)
                     .min(cycles);
-                let rows = collect_par_map(&access, retained, |row: WideInstructionRow| {
-                    Self::new(
-                        row.lookup_index.0,
-                        row.table_index.0,
-                        row.raf_flag.0,
-                        row.bytecode_pc.0,
-                        row.remapped_ram_address.0,
-                        #[cfg(feature = "akita")]
-                        row.fused_inc,
-                    )
-                })?;
+                let rows = collect_par_map(&access, retained, Self::from_wide)?;
                 return Ok(ConstantSuffix::new(rows, cycles));
             }
         }
@@ -296,8 +309,37 @@ impl InstructionCycleRow {
             })
     }
 
-    /// Opt-in early collection, charged inside the commitment operation. The
-    /// byte limit bounds the actual typed collection, not the padded domain.
+    /// The source an early collection for the commitment reads and the bytes
+    /// it would retain: `None` when rows are already prepared, the witness has
+    /// no random access over `cycles`, or the rows exceed `byte_limit`. The
+    /// limit bounds the actual typed collection, not the padded domain.
+    #[cfg(feature = "metal")]
+    pub(crate) fn commit_source<F: JoltField>(
+        session: &ProofSession,
+        witness: &dyn JoltWitnessPlane<F>,
+        cycles: usize,
+        byte_limit: u64,
+    ) -> Result<Option<(RandomAccessRows, usize)>, KernelError<F>> {
+        if Self::prepared(session, witness, cycles)?.is_some() {
+            return Ok(None);
+        }
+        let Some(source) = witness
+            .random_access()
+            .filter(|source| cycles <= source.cycles())
+        else {
+            return Ok(None);
+        };
+        let retained = source
+            .constant_suffix_start::<WideInstructionRow>(cycles)?
+            .saturating_add(1)
+            .min(cycles);
+        Ok(retained
+            .checked_mul(size_of::<Self>())
+            .filter(|&bytes| bytes as u128 <= u128::from(byte_limit))
+            .map(|bytes| (source, bytes)))
+    }
+
+    /// Opt-in early collection, charged inside the commitment operation.
     #[cfg(feature = "metal")]
     pub(crate) fn prepare_for_commit<F: JoltField>(
         session: &mut ProofSession,
@@ -305,31 +347,117 @@ impl InstructionCycleRow {
         cycles: usize,
         byte_limit: u64,
     ) -> Result<(), KernelError<F>> {
-        if Self::prepared(session, witness, cycles)?.is_some() {
-            return Ok(());
-        }
-        let Some(source) = witness
-            .random_access()
-            .filter(|source| cycles <= source.cycles())
+        let Some((source, bytes)) = Self::commit_source(session, witness, cycles, byte_limit)?
         else {
             return Ok(());
         };
-        let retained = source
-            .constant_suffix_start::<WideInstructionRow>(cycles)?
-            .saturating_add(1)
-            .min(cycles);
-        let Some(bytes) = retained.checked_mul(size_of::<Self>()) else {
-            return Ok(());
-        };
-        if bytes as u128 > u128::from(byte_limit) {
-            return Ok(());
-        }
-        let _span = tracing::info_span!("prepare_shared_instruction_rows", bytes, cycles).entered();
-        let rows = Arc::new(Self::collect(witness, cycles)?);
-        session.park(PreparedInstructionRows { rows, source });
+        let rows = Self::collect_for_commit(witness, cycles, bytes)?;
+        Self::park_prepared(session, rows, source);
         Ok(())
     }
+
+    /// The collection [`Self::commit_source`] admitted.
+    #[cfg(feature = "metal")]
+    pub(crate) fn collect_for_commit<F: JoltField>(
+        witness: &dyn JoltWitnessPlane<F>,
+        cycles: usize,
+        bytes: usize,
+    ) -> Result<Arc<ConstantSuffix<Self>>, KernelError<F>> {
+        let _span = tracing::info_span!("prepare_shared_instruction_rows", bytes, cycles).entered();
+        Ok(Arc::new(Self::collect(witness, cycles)?))
+    }
+
+    /// Parks rows collected from `source` as the commitment's prepared rows.
+    #[cfg(feature = "metal")]
+    pub(crate) fn park_prepared(
+        session: &mut ProofSession,
+        rows: Arc<ConstantSuffix<Self>>,
+        source: RandomAccessRows,
+    ) {
+        session.park(PreparedInstructionRows { rows, source });
+    }
+
+    /// The prepared rows a trace commitment reads: those the session holds,
+    /// those another thread is still collecting for it, or none.
+    pub(crate) fn commit_rows<F: JoltField>(
+        session: &ProofSession,
+        witness: &dyn JoltWitnessPlane<F>,
+        cycles: usize,
+    ) -> Result<CommitRows, KernelError<F>> {
+        if let Some(rows) = Self::prepared(session, witness, cycles)? {
+            return Ok(CommitRows::Ready(Arc::downgrade(&rows)));
+        }
+        #[cfg(feature = "metal")]
+        if let Some(pending) = session.state::<PendingInstructionRows>() {
+            return Ok(CommitRows::Pending(pending.0.clone()));
+        }
+        Ok(CommitRows::Ready(Weak::new()))
+    }
 }
+
+/// Prepared instruction rows as a trace commitment sees them. Weak either
+/// way: the proof carry owns the rows, and a commitment hint must not prolong
+/// them.
+#[cfg(feature = "akita")]
+pub(crate) enum CommitRows {
+    /// Collected before the commitment started, or absent (a dangling weak).
+    Ready(Weak<ConstantSuffix<InstructionCycleRow>>),
+    /// Still being collected beside the commitment.
+    #[cfg(feature = "metal")]
+    Pending(PendingRows),
+}
+
+#[cfg(feature = "akita")]
+impl CommitRows {
+    /// The rows, if they exist by now.
+    pub(crate) fn get(&self) -> Option<Arc<ConstantSuffix<InstructionCycleRow>>> {
+        match self {
+            Self::Ready(rows) => rows.upgrade(),
+            #[cfg(feature = "metal")]
+            Self::Pending(pending) => pending.0.get().and_then(Weak::upgrade),
+        }
+    }
+
+    /// The rows, after a pending collection has finished or failed.
+    pub(crate) fn wait(&self) -> Option<Arc<ConstantSuffix<InstructionCycleRow>>> {
+        match self {
+            Self::Ready(rows) => rows.upgrade(),
+            #[cfg(feature = "metal")]
+            Self::Pending(pending) => pending.0.wait().upgrade(),
+        }
+    }
+
+    /// Whether rows that are not there yet are on their way.
+    #[cfg(feature = "metal")]
+    pub(crate) fn is_pending(&self) -> bool {
+        match self {
+            Self::Ready(_) => false,
+            Self::Pending(pending) => pending.0.get().is_none(),
+        }
+    }
+}
+
+/// The slot a collection running beside the commitment publishes its rows to.
+/// A failed collection publishes a dangling weak, so a waiter never blocks on
+/// rows that will not come.
+#[cfg(feature = "metal")]
+#[derive(Clone, Default)]
+pub(crate) struct PendingRows(Arc<OnceLock<Weak<ConstantSuffix<InstructionCycleRow>>>>);
+
+#[cfg(feature = "metal")]
+impl PendingRows {
+    /// The first call decides; later ones are ignored.
+    pub(crate) fn publish(&self, rows: Option<&Arc<ConstantSuffix<InstructionCycleRow>>>) {
+        let _ = self.0.set(rows.map_or_else(Weak::new, Arc::downgrade));
+    }
+}
+
+/// The session's view of rows being collected beside the commitment.
+#[cfg(feature = "metal")]
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+pub(crate) struct PendingInstructionRows(
+    #[cfg_attr(feature = "allocative", allocative(skip))] pub(crate) PendingRows,
+);
 
 impl InstructionCycleRow {
     /// Reuse a length-matched carry; weak rows are valid only for random-access

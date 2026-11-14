@@ -5,7 +5,7 @@ use jolt_openings::CommitmentScheme;
 use std::sync::Arc;
 use std::thread::Builder;
 
-use crate::instruction_rows::InstructionCycleRow;
+use crate::instruction_rows::{InstructionCycleRow, PendingInstructionRows, PendingRows};
 use crate::optimized::booleanity::metal::MetalBooleanity;
 use crate::optimized::bytecode_read_raf::metal::{
     launch_early_increments, EarlyBytecodeIncrements, MetalBytecodeReadRafAddress,
@@ -97,6 +97,16 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> JoltBackend<AkitaField, PCS> {
     }
 }
 
+/// Publishes "no rows" when a collection ends without having published its
+/// rows, a panic included, so nothing waits for rows that will not come.
+struct PublishOnExit(PendingRows);
+
+impl Drop for PublishOnExit {
+    fn drop(&mut self) {
+        self.0.publish(None);
+    }
+}
+
 /// Keep the early CPU projection bounded independently of the GPU selector
 /// cache. Six GiB admits the five-GiB T27 rows and declines larger projections.
 struct SharedInstructionCommit<PCS: CommitmentScheme<Field = AkitaField>> {
@@ -116,21 +126,47 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> CommitWitness<AkitaField, PCS>
         witness: &dyn JoltWitnessPlane<AkitaField>,
         request: WitnessCommitRequest<'_, PCS>,
     ) -> Result<WitnessCommitment<PCS>, KernelError<AkitaField>> {
-        InstructionCycleRow::prepare_for_commit(
-            session,
-            witness,
-            1 << request.shape().log_t,
-            self.byte_limit,
-        )?;
+        let cycles = 1usize << request.shape().log_t;
         if let Some(carry) = self.bytecode_increments.carry() {
             session.park(carry);
         }
         let Some(capture) = self.outer.prepare(witness, request.shape().log_t) else {
+            InstructionCycleRow::prepare_for_commit(session, witness, cycles, self.byte_limit)?;
             return self.inner.commit_witness(session, witness, request);
         };
+        // The rows later stages share are collected beside the trace
+        // commitment, not in front of it: until they are published the
+        // commitment packs its windows straight from the witness.
+        // `JOLT_METAL_LATE_ROWS=0` collects them first, as before.
+        let collection = if std::env::var("JOLT_METAL_LATE_ROWS").as_deref() == Ok("0") {
+            InstructionCycleRow::prepare_for_commit(session, witness, cycles, self.byte_limit)?;
+            None
+        } else {
+            InstructionCycleRow::commit_source(session, witness, cycles, self.byte_limit)?
+        };
+        let pending = collection.as_ref().map(|_| PendingRows::default());
+        if let Some(pending) = &pending {
+            session.park(PendingInstructionRows(pending.clone()));
+        }
         let parent = tracing::Span::current();
-        let cycles = 1usize << request.shape().log_t;
         std::thread::scope(|scope| {
+            let rows_worker = collection.zip(pending).map(|((source, bytes), pending)| {
+                let rows_parent = parent.clone();
+                let published = PublishOnExit(pending.clone());
+                let worker = Builder::new()
+                    .name("jolt-instruction-rows".into())
+                    .spawn_scoped(scope, move || {
+                        let rows = rows_parent.in_scope(|| {
+                            InstructionCycleRow::collect_for_commit(witness, cycles, bytes)
+                        })?;
+                        published.0.publish(Some(&rows));
+                        Ok::<_, KernelError<AkitaField>>((rows, source))
+                    });
+                if worker.is_err() {
+                    pending.publish(None);
+                }
+                worker
+            });
             let mut capture = Some(capture);
             let mut worker = None;
             let mut ram = None;
@@ -175,6 +211,19 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> CommitWitness<AkitaField, PCS>
             // non-Sync implementation and mutable session here; join on errors too.
             let request = request.with_trace_commit_start(&mut start)?;
             let committed = self.inner.commit_witness(session, witness, request);
+            drop(session.take::<PendingInstructionRows>());
+            let rows = match rows_worker {
+                Some(Ok(worker)) => Some(
+                    worker
+                        .join()
+                        .map_err(|_| KernelError::InvariantViolation {
+                            reason: "instruction row worker panicked",
+                        })
+                        .and_then(|result| result),
+                ),
+                // A failed spawn published no rows; later stages collect them.
+                Some(Err(_)) | None => None,
+            };
             let captured = {
                 let _span = tracing::info_span!("metal_outer_capture_join").entered();
                 match worker {
@@ -188,6 +237,10 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> CommitWitness<AkitaField, PCS>
                 }
             };
             let committed = committed?;
+            if let Some(rows) = rows {
+                let (rows, source) = rows?;
+                InstructionCycleRow::park_prepared(session, rows, source);
+            }
             let (source, columns) = captured?;
             if let Some(source) = source {
                 session.park(source);
