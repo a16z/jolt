@@ -14,7 +14,9 @@ use jolt_metal::MetalError;
 use rayon::prelude::*;
 
 use super::*;
+mod listed;
 pub(crate) mod source;
+use listed::ListedValueKernel;
 use source::{branch_weights, SparseSource};
 
 const KERNEL: &str = "ram_val_sparse_round";
@@ -78,6 +80,9 @@ impl PrepareKernel<F, RamValCheck<F>> for MetalRamVal {
             return Err(KernelError::InvariantViolation {
                 reason: "RAM increment carry belongs to a different source/domain",
             });
+        }
+        if let Some(kernel) = ListedValueKernel::new(&inputs, &source)? {
+            return Ok(Box::new(kernel));
         }
         let max = self.gpu.device.limits().max_buffer_length;
         if source.prefix < self.min_prefix

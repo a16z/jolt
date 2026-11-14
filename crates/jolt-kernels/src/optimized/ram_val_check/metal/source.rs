@@ -183,6 +183,17 @@ impl SparseSource {
         )
     }
 
+    /// The nonzero increments as `(cycle, value)`, in increasing cycle order.
+    pub(super) fn increments(&self) -> impl Iterator<Item = (u32, F)> + '_ {
+        self.chunks.iter().flat_map(|chunk| {
+            chunk
+                .cycles
+                .iter()
+                .copied()
+                .zip(chunk.values.iter().copied())
+        })
+    }
+
     pub(super) fn upload(&self, device: &Device) -> Result<UploadedIncrements, SumcheckError<F>> {
         let mut cycles = DeviceBuffer::<MaybeUninit<u32>>::uninit(device, self.records)
             .map_err(compute_error)?;

@@ -19,6 +19,8 @@ use std::sync::Arc;
 
 use super::lazy_ra::{ChunkIndexSource, LazyBind, LazyFoldedRa, DEFAULT_MAX_WIDTH};
 use super::ram_trace::{ram_access_columns_bytes, RamAccessColumns, RamAddresses, NO_ACCESS};
+#[cfg(feature = "metal")]
+use super::support::accumulate_triple_product;
 use super::support::{
     bound_pair, map_indices, pin_derived_term, triple_product_round_evals, RoundProgress, SplitLt,
 };
@@ -210,6 +212,58 @@ pub fn scalar_window_bytes<F: JoltField>(
     peak.checked_add(SplitLt::<F>::peak_bytes(log_t)?)
 }
 
+/// The address and cycle halves of the checked input point, for a trace whose
+/// `addresses` fit the relation's address domain.
+fn checked_point<'a, F: JoltField>(
+    inputs: &ProverInputs<'a, F, RamValCheck<F>>,
+    addresses: &RamAddresses,
+) -> Result<(&'a [F], &'a [F]), KernelError<F>> {
+    let log_t = inputs.relation.trace_dimensions().log_t();
+    let ram_log_k = inputs.relation.ram_log_k();
+    if inputs.points.ram_val.len() != ram_log_k + log_t {
+        return Err(KernelError::InvariantViolation {
+            reason: "RAM value-check input point has the wrong variable count",
+        });
+    }
+    super::ram_trace::validate_addresses(addresses, 1usize << ram_log_k)?;
+    Ok(inputs.points.ram_val.split_at(ram_log_k))
+}
+
+/// The output claims for the bound `ram_ra` and `ram_inc`. Advice outputs
+/// echo their input claims; they are not bound here.
+fn output_claims<F: JoltField>(
+    inputs: &SumcheckInputClaims<F, RamValCheck<F>>,
+    ram_ra: F,
+    ram_inc: F,
+) -> RamValCheckOutputClaims<F> {
+    RamValCheckOutputClaims {
+        untrusted_advice: inputs.untrusted_advice,
+        trusted_advice: inputs.trusted_advice,
+        program_image: inputs.program_image,
+        ram_ra,
+        ram_inc,
+    }
+}
+
+/// Check the bound split-LT value against the verifier's scalar path.
+fn pin_bound_lt<F: JoltField>(
+    lt: &SplitLt<F>,
+    relation: &RamValCheck<F>,
+    input_points: &SumcheckInputPoints<F, RamValCheck<F>>,
+    output_points: &SumcheckOutputPoints<F, RamValCheck<F>>,
+    challenges: &ConcreteSumcheckChallenges<F, RamValCheck<F>>,
+) -> Result<(), SumcheckKernelError<F>> {
+    let id = JoltDerivedId::from(RamValCheckPublic::LtCyclePlusGamma);
+    pin_derived_term(
+        relation,
+        id,
+        input_points,
+        output_points,
+        challenges,
+        lt.final_value(),
+    )
+}
+
 /// Raw trace values for two rounds; an explicit prefix with a zero suffix afterward.
 /// Reads have `post == pre`, and no-ops are zero, matching `RamInc`.
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
@@ -237,17 +291,9 @@ impl<F: JoltField> RamValCheckKernel<F> {
         addresses: Arc<RamAddresses>,
         inc: IncColumn<F>,
     ) -> Result<Self, KernelError<F>> {
-        let log_t = inputs.relation.trace_dimensions().log_t();
-        let ram_log_k = inputs.relation.ram_log_k();
-        if inputs.points.ram_val.len() != ram_log_k + log_t {
-            return Err(KernelError::InvariantViolation {
-                reason: "RAM value-check input point has the wrong variable count",
-            });
-        }
-        super::ram_trace::validate_addresses(&addresses, 1usize << ram_log_k)?;
-        let (r_address, r_cycle) = inputs.points.ram_val.split_at(ram_log_k);
+        let (r_address, r_cycle) = checked_point(&inputs, &addresses)?;
         Ok(Self {
-            progress: RoundProgress::new(log_t),
+            progress: RoundProgress::new(r_cycle.len()),
             inc,
             ra: LazyFoldedRa::new(vec![eq_table(r_address)], RamAddressIndices { addresses }),
             lt: SplitLt::new_plus_constant(r_cycle, inputs.challenges.gamma),
@@ -348,21 +394,14 @@ impl<F: JoltField> SumcheckKernel<F> for RamValCheckKernel<F> {
         inputs: &SumcheckInputClaims<F, Self::Relation>,
     ) -> Result<RamValCheckOutputClaims<F>, SumcheckKernelError<F>> {
         self.progress.require_complete()?;
-        // Advice outputs echo their input claims; they are not bound here.
-        Ok(RamValCheckOutputClaims {
-            untrusted_advice: inputs.untrusted_advice,
-            trusted_advice: inputs.trusted_advice,
-            program_image: inputs.program_image,
-            ram_ra: self.ra.final_values()[0],
-            ram_inc: match &self.inc {
-                IncColumn::Raw(columns) => columns.increment(0),
-                IncColumn::RawBound { columns, r1 } => bound_pair(|j| columns.increment(j), *r1, 0),
-                IncColumn::Bound(inc) => inc.first().copied().unwrap_or(F::zero()),
-            },
-        })
+        let ram_inc = match &self.inc {
+            IncColumn::Raw(columns) => columns.increment(0),
+            IncColumn::RawBound { columns, r1 } => bound_pair(|j| columns.increment(j), *r1, 0),
+            IncColumn::Bound(inc) => inc.first().copied().unwrap_or(F::zero()),
+        };
+        Ok(output_claims(inputs, self.ra.final_values()[0], ram_inc))
     }
 
-    /// Check the bound split-LT value against the verifier's scalar path.
     fn validate_derived_tables(
         &self,
         relation: &Self::Relation,
@@ -371,15 +410,7 @@ impl<F: JoltField> SumcheckKernel<F> for RamValCheckKernel<F> {
         challenges: &ConcreteSumcheckChallenges<F, Self::Relation>,
     ) -> Result<(), SumcheckKernelError<F>> {
         self.progress.require_complete()?;
-        let id = JoltDerivedId::from(RamValCheckPublic::LtCyclePlusGamma);
-        pin_derived_term(
-            relation,
-            id,
-            input_points,
-            output_points,
-            challenges,
-            self.lt.final_value(),
-        )
+        pin_bound_lt(&self.lt, relation, input_points, output_points, challenges)
     }
 }
 
