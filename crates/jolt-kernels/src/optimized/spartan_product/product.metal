@@ -137,10 +137,10 @@ kernel void spartan_operands_openings(
         F left, right; native_inputs(row, terms, left, right);
         F e = e_in[inner];
         sums[0].fmadd(e, left); sums[1].fmadd(e, right);
-        sums[4].fmadd(e, F::from_u64(row.lookup));
+        sums[4].fmadd_u64(e, row.lookup);
         constexpr uint slots[5] = {2, 3, 5, 6, 7};
         for (uint i = 0; i < 5; i++) if (row.flags & (1u << (i + 5))) sums[slots[i]].add(e);
-        sums[8].fmadd(e, F::from_u64(lookup[index].left));
+        sums[8].fmadd_u64(e, lookup[index].left);
         sums[9].fmadd(e, native_lookup_right<F>(lookup[index]));
     }
     for (uint i = 0; i < 10; i++) {
@@ -152,8 +152,14 @@ kernel void spartan_operands_openings(
 template <typename F>
 F operand_combined(NativeCore row, NativeLookup lookup, device const F* weights, constant InputTerms& terms) {
     F left, right; native_inputs(row, terms, left, right);
-    return weights[0] * F::from_u64(row.lookup) + weights[1] * F::from_u64(lookup.left)
-        + weights[2] * native_lookup_right<F>(lookup) + weights[3] * left + weights[4] * right;
+    // One reduction for the five terms; the two word columns take half products.
+    jolt::Accumulator<F> sum = jolt::Accumulator<F>::zero();
+    sum.fmadd_u64(weights[0], row.lookup);
+    sum.fmadd_u64(weights[1], lookup.left);
+    sum.fmadd(weights[2], native_lookup_right<F>(lookup));
+    sum.fmadd(weights[3], left);
+    sum.fmadd(weights[4], right);
+    return sum.reduce();
 }
 template <typename F>
 kernel void spartan_operand_combined(
