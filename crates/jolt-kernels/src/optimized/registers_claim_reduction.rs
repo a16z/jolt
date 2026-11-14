@@ -78,23 +78,31 @@ pub struct OptimizedRegistersClaimReduction;
 #[cfg(feature = "metal")]
 pub(crate) mod metal;
 
-/// The prefix–suffix build's trace sums, computed away from the host scan:
-/// `sums[x_lo]` is `Σ_{x_hi} eq_suffix[x_hi] · column(x_hi ‖ x_lo)` for the
-/// rd-write, rs1 and rs2 columns over the rows below `prefix_cycles`. Every
-/// row from `prefix_cycles` on equals `tail`.
+/// Weighted sums of the rd-write, rs1 and rs2 columns over the rows below
+/// `prefix_cycles`, computed away from the host scan. Every row from
+/// `prefix_cycles` on equals `tail`.
 pub(crate) struct PrefixColumnSums<F> {
     pub(crate) sums: Vec<[F; 3]>,
     pub(crate) prefix_cycles: usize,
     pub(crate) tail: [u64; 3],
 }
 
-/// A source that can replace the host trace scan of the prefix–suffix build.
-/// `None` declines, and the kernel scans the trace itself.
+/// A source that can replace the host trace scans of the prefix–suffix build
+/// and of the dense transition. `None` declines, and the kernel scans the
+/// trace itself.
 pub(crate) trait PrefixSumSource<F: JoltField>: Send {
+    /// `sums[x_lo]` is `Σ_{x_hi} eq_suffix[x_hi] · column(x_hi ‖ x_lo)`.
     fn column_sums(
-        self: Box<Self>,
+        &mut self,
         eq_suffix: &[F],
         prefix_vars: usize,
+        cycles: usize,
+    ) -> Result<Option<PrefixColumnSums<F>>, SumcheckError<F>>;
+
+    /// `sums[x_hi]` is `Σ_{x_lo} eq_prefix[x_lo] · column(x_hi ‖ x_lo)`.
+    fn chunk_folds(
+        self: Box<Self>,
+        eq_prefix: &[F],
         cycles: usize,
     ) -> Result<Option<PrefixColumnSums<F>>, SumcheckError<F>>;
 }
@@ -254,10 +262,14 @@ impl<F: JoltField> ClaimReductionKernel<F> {
             .0;
         // A source's sums cover the rows below its own constant-suffix start,
         // which may differ from this kernel's; the tail terms follow it.
-        let supplied = match self.source.take() {
+        let supplied = match self.source.as_mut() {
             Some(source) => source.column_sums(&eq_suffix, prefix_vars, cycles)?,
             None => None,
         };
+        // A source that declined these sums is not asked for the folds either.
+        if supplied.is_none() {
+            self.source = None;
+        }
         if let Some(supplied) = &supplied {
             if supplied.sums.len() != width || supplied.prefix_cycles > cycles {
                 return Err(SumcheckError::Compute {
@@ -335,25 +347,65 @@ impl<F: JoltField> ClaimReductionKernel<F> {
         Ok(())
     }
 
-    fn transition_to_dense(&mut self) -> Result<(), WitnessError> {
+    fn transition_to_dense(&mut self) -> Result<(), SumcheckError<F>> {
+        let missing = |_: WitnessError| SumcheckError::MissingEvaluationSource {
+            kind: "register values row",
+        };
         let bound = self.challenges.bound();
         let r_prefix: Vec<F> = self.challenges.as_slice().iter().rev().copied().collect();
         let eq_prefix = EqPolynomial::<F>::evals(&r_prefix, None);
-        let eq_prefix_shifted: Vec<F> = eq_prefix.iter().map(|eq| eq.mul_pow_2(32)).collect();
         let chunk = eq_prefix.len();
+        let cycles = 1usize << self.log_t;
         let remaining = 1usize << (self.log_t - bound);
         let access = self.values.access();
-        let tail = access
-            .row(self.prefix_cycles.min((1usize << self.log_t) - 1))?
-            .0
-            .map(F::from_u64);
-        let boundary_mass = EqPolynomial::<F>::suffix_sum(&r_prefix, self.prefix_cycles % chunk);
+        // A source's folds cover the rows below its own constant-suffix start,
+        // which may differ from this kernel's; the tail terms follow it.
+        let supplied = match self.source.take() {
+            Some(source) => source.chunk_folds(&eq_prefix, cycles)?,
+            None => None,
+        };
+        let (prefix_cycles, tail) = match &supplied {
+            Some(supplied)
+                if supplied.sums.len() != remaining || supplied.prefix_cycles > cycles =>
+            {
+                return Err(SumcheckError::Compute {
+                    backend: "registers claim reduction",
+                    reason: "supplied chunk folds have the wrong shape".to_owned(),
+                });
+            }
+            Some(supplied) => (supplied.prefix_cycles, supplied.tail),
+            None => (
+                self.prefix_cycles,
+                access
+                    .row(self.prefix_cycles.min(cycles - 1))
+                    .map_err(missing)?
+                    .0,
+            ),
+        };
+        let tail = tail.map(F::from_u64);
+        let eq_prefix_shifted: Vec<F> = if supplied.is_some() {
+            Vec::new()
+        } else {
+            eq_prefix.iter().map(|eq| eq.mul_pow_2(32)).collect()
+        };
+        let boundary_mass = EqPolynomial::<F>::suffix_sum(&r_prefix, prefix_cycles % chunk);
+        let finish_chunk = |mut values: [F; 3], live: usize| {
+            if live < chunk {
+                for (value, tail) in values.iter_mut().zip(tail) {
+                    *value += boundary_mass * tail;
+                }
+            }
+            values
+        };
 
         let fold_chunk = |chunk_index: usize| -> Result<[F; 3], WitnessError> {
             let base = chunk_index * chunk;
-            let live = self.prefix_cycles.saturating_sub(base).min(chunk);
+            let live = prefix_cycles.saturating_sub(base).min(chunk);
             if live == 0 {
                 return Ok(tail);
+            }
+            if let Some(supplied) = &supplied {
+                return Ok(finish_chunk(supplied.sums[chunk_index], live));
             }
             let mut fold = [F::SmallScalarAccumulator::default(); 3];
             for (offset, (&eq, &eq_shifted)) in eq_prefix[..live]
@@ -366,21 +418,22 @@ impl<F: JoltField> ClaimReductionKernel<F> {
                 fmadd_u64_split(&mut fold[1], eq, eq_shifted, row.0[1]);
                 fmadd_u64_split(&mut fold[2], eq, eq_shifted, row.0[2]);
             }
-            let mut values = fold.map(F::SmallScalarAccumulator::reduce);
-            if live < chunk {
-                for (value, tail) in values.iter_mut().zip(tail) {
-                    *value += boundary_mass * tail;
-                }
-            }
-            Ok(values)
+            Ok(finish_chunk(
+                fold.map(F::SmallScalarAccumulator::reduce),
+                live,
+            ))
         };
         #[cfg(feature = "parallel")]
         let folds: Vec<[F; 3]> = (0..remaining)
             .into_par_iter()
             .map(fold_chunk)
-            .collect::<Result<_, _>>()?;
+            .collect::<Result<_, _>>()
+            .map_err(missing)?;
         #[cfg(not(feature = "parallel"))]
-        let folds: Vec<[F; 3]> = (0..remaining).map(fold_chunk).collect::<Result<_, _>>()?;
+        let folds: Vec<[F; 3]> = (0..remaining)
+            .map(fold_chunk)
+            .collect::<Result<_, _>>()
+            .map_err(missing)?;
 
         self.values = BundleStore::Retained(Vec::new());
 
@@ -398,11 +451,7 @@ impl<F: JoltField> ClaimReductionKernel<F> {
     fn bind(&mut self, r: F) -> Result<(), SumcheckError<F>> {
         self.challenges.push(r);
         if matches!(&self.phase, Phase::PrefixSuffix { p, .. } if p.len() == 2) {
-            return self.transition_to_dense().map_err(|_| {
-                SumcheckError::MissingEvaluationSource {
-                    kind: "register values row",
-                }
-            });
+            return self.transition_to_dense();
         }
         match &mut self.phase {
             Phase::PrefixSuffix { p, q } => {

@@ -16,12 +16,14 @@ use jolt_verifier::stages::stage3::spartan_shift::SpartanShift;
 
 use super::super::super::native_operands::{NEXT_IS_NOOP_FLAG, SOURCE_HEADER};
 use super::super::super::spartan_shift::{
-    OptimizedSpartanShift, ShiftPrefixSums, ShiftSumRequest, ShiftSumSource,
+    OptimizedSpartanShift, ShiftFoldRequest, ShiftFolds, ShiftPrefixSums, ShiftSumRequest,
+    ShiftSumSource,
 };
 use super::super::native::{column, OuterExtra, OuterSource};
 use super::*;
 
 const KERNEL: &str = "spartan_shift_q";
+const FOLD_KERNEL: &str = "spartan_shift_fold";
 const BACKEND: &str = "Metal Spartan shift";
 const THREADS: usize = 32;
 const _: () = assert!(size_of::<OuterExtra>() == 48);
@@ -70,14 +72,17 @@ impl MetalSpartanShift {
         spec = spec
             .source("native_operands.metal", SOURCE_HEADER)
             .source("spartan_shift_q.metal", include_str!("../shift_q.metal"))
-            .instantiate::<F>(KERNEL);
+            .instantiate::<F>(KERNEL)
+            .instantiate::<F>(FOLD_KERNEL);
         let library = ShaderLibrary::compile(&device, &spec)?;
-        if library
-            .pipeline(&host_name::<F>(KERNEL))?
-            .thread_execution_width()
-            != THREADS
-        {
-            return Err(invalid("shift sums assume a 32-lane execution width"));
+        for kernel in [KERNEL, FOLD_KERNEL] {
+            if library
+                .pipeline(&host_name::<F>(kernel))?
+                .thread_execution_width()
+                != THREADS
+            {
+                return Err(invalid("shift sums assume a 32-lane execution width"));
+            }
         }
         Ok(Self(Arc::new(ShiftGpu {
             virtual_bit: flag(JoltVirtualPolynomial::OpFlags(
@@ -144,6 +149,17 @@ struct Params {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct FoldParams {
+    prefix: u32,
+    prefix_vars: u32,
+    first_is_noop: u32,
+    virtual_bit: u32,
+    first_bit: u32,
+    next_noop_bit: u32,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, NoUninit)]
 struct Gammas {
     pc: F,
@@ -167,7 +183,7 @@ fn poisoned() -> SumcheckError<F> {
 
 impl ShiftSumSource<F> for DeviceShiftSums {
     fn prefix_sums(
-        self: Box<Self>,
+        &mut self,
         request: &ShiftSumRequest<'_, F>,
     ) -> Result<Option<ShiftPrefixSums<F>>, SumcheckError<F>> {
         let source = &self.carry.0;
@@ -260,11 +276,103 @@ impl ShiftSumSource<F> for DeviceShiftSums {
             .as_chunks::<4>()
             .0
             .to_vec();
+        Ok(Some(ShiftPrefixSums {
+            sums,
+            prefix_cycles: core.prefix,
+        }))
+    }
+
+    fn dense_folds(
+        self: Box<Self>,
+        request: &ShiftFoldRequest<'_, F>,
+    ) -> Result<Option<ShiftFolds<F>>, SumcheckError<F>> {
+        let source = &self.carry.0;
+        let core = source.shared.core.lock().map_err(|_| poisoned())?;
+        let extra = source.extra.lock().map_err(|_| poisoned())?;
+        let Some(extra_rows) = extra.as_ref() else {
+            return Ok(None);
+        };
+        let width = request.eq_prefix.len();
+        if core.cycles != request.cycles
+            || core.prefix < request.constant_from
+            || core.prefix < self.gpu.min_prefix
+            || !width.is_power_of_two()
+            || !width.is_multiple_of(THREADS)
+            || !request.cycles.is_multiple_of(width)
+        {
+            return Ok(None);
+        }
+        let chunks = request.cycles / width;
+        let (Ok(prefix), Some(Ok(_threads))) = (
+            u32::try_from(core.prefix),
+            chunks.checked_mul(THREADS).map(u32::try_from),
+        ) else {
+            return Ok(None);
+        };
+        let span = tracing::info_span!(
+            "metal_spartan_shift_folds",
+            prefix = core.prefix,
+            gpu_s = tracing::field::Empty
+        );
+        let _entered = span.enter();
+        let device = &self.gpu.device;
+        let eq = DeviceBuffer::from_slice(device, request.eq_prefix).map_err(|e| failed(&e))?;
+        let folds =
+            DeviceBuffer::<MaybeUninit<F>>::uninit(device, 5 * chunks).map_err(|e| failed(&e))?;
+        let params = FoldParams {
+            prefix,
+            prefix_vars: width.trailing_zeros(),
+            first_is_noop: u32::from(request.first_is_noop),
+            virtual_bit: self.gpu.virtual_bit,
+            first_bit: self.gpu.first_bit,
+            next_noop_bit: NEXT_IS_NOOP_FLAG,
+        };
+        let pipeline = self
+            .gpu
+            .library
+            .pipeline(&host_name::<F>(FOLD_KERNEL))
+            .map_err(|e| failed(&e))?;
+        let mut batch = Batch::new(device).map_err(|e| failed(&e))?;
+        // SAFETY: the SIMD group of chunk `x_hi` reads core and extra rows
+        // `(x_hi << prefix_vars) + x_lo` and the row before each only while
+        // they lie below `prefix`, which both stored `prefix + 1`-row buffers
+        // cover; reads `eq[x_lo]` for `x_lo < width`; and its lane 0 writes
+        // exactly the chunk's five folds. The grid is 32 threads per chunk.
+        unsafe {
+            batch
+                .dispatch_unchecked(
+                    pipeline,
+                    &[
+                        Binding::buffer(&core.buffer),
+                        Binding::buffer(extra_rows),
+                        Binding::buffer(&eq),
+                        Binding::buffer(&folds),
+                        Binding::value(&params),
+                    ],
+                    Grid::linear(chunks * THREADS, THREADS),
+                )
+                .map_err(|e| failed(&e))?;
+        }
+        let elapsed = batch.commit_and_wait().map_err(|e| failed(&e))?;
+        let _ = span.record("gpu_s", elapsed.as_secs_f64());
+        #[cfg(test)]
+        let _ = self
+            .gpu
+            .dispatches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: lane 0 of every chunk's SIMD group wrote its five folds.
+        let mut folds = unsafe { folds.assume_init() }.map_err(|e| failed(&e))?;
+        let sums = folds
+            .read()
+            .map_err(|e| failed(&e))?
+            .as_chunks::<5>()
+            .0
+            .to_vec();
         let prefix_cycles = core.prefix;
         // Release both guards before `self.carry` drops and takes the extra lock.
         drop(extra);
         drop(core);
-        Ok(Some(ShiftPrefixSums {
+        Ok(Some(ShiftFolds {
             sums,
             prefix_cycles,
         }))

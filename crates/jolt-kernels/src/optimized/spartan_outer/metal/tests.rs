@@ -223,7 +223,8 @@ fn shift_prefix_sums_from_outer_rows_match_reference() {
             input_claim,
             &point(0xC0DE),
         );
-        assert_eq!(shift_slot.dispatches(), 1);
+        // One dispatch for the prefix–suffix sums and one for the dense folds.
+        assert_eq!(shift_slot.dispatches(), 2);
         assert!(session.state::<shift::ForShift>().is_none());
     });
 }

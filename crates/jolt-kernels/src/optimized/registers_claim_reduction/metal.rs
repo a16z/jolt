@@ -15,6 +15,7 @@ use super::super::native_operands::{ForRegistersClaim, SharedCore, SOURCE_HEADER
 use super::*;
 
 const KERNEL: &str = "registers_claim_q";
+const FOLD_KERNEL: &str = "registers_claim_fold";
 const BACKEND: &str = "Metal registers claim reduction";
 const THREADS: usize = 32;
 /// Below this many live rows the host scan is already cheap.
@@ -39,14 +40,20 @@ impl MetalRegistersClaimReduction {
         spec = spec
             .source("native_operands.metal", SOURCE_HEADER)
             .source("registers_claim_q.metal", include_str!("q.metal"))
-            .instantiate::<F>(KERNEL);
+            .instantiate::<F>(KERNEL)
+            .instantiate::<F>(FOLD_KERNEL);
         let library = ShaderLibrary::compile(&device, &spec)?;
-        let pipeline = library.pipeline(&host_name::<F>(KERNEL))?;
-        if pipeline.thread_execution_width() != THREADS {
-            return Err(MetalError::InvalidDispatch {
-                pipeline: KERNEL.to_owned(),
-                reason: "claim reduction sums assume a 32-lane execution width".to_owned(),
-            });
+        for kernel in [KERNEL, FOLD_KERNEL] {
+            if library
+                .pipeline(&host_name::<F>(kernel))?
+                .thread_execution_width()
+                != THREADS
+            {
+                return Err(MetalError::InvalidDispatch {
+                    pipeline: kernel.to_owned(),
+                    reason: "claim reduction sums assume a 32-lane execution width".to_owned(),
+                });
+            }
         }
         Ok(Self(Arc::new(Gpu {
             device,
@@ -105,7 +112,7 @@ fn failed(error: &MetalError) -> SumcheckError<F> {
 
 impl PrefixSumSource<F> for DeviceSums {
     fn column_sums(
-        self: Box<Self>,
+        &mut self,
         eq_suffix: &[F],
         prefix_vars: usize,
         cycles: usize,
@@ -179,6 +186,94 @@ impl PrefixSumSource<F> for DeviceSums {
         // SAFETY: every thread of the grid wrote its three sums.
         let mut sums = unsafe { sums.assume_init() }.map_err(|e| failed(&e))?;
         let sums = sums
+            .read()
+            .map_err(|e| failed(&e))?
+            .as_chunks::<3>()
+            .0
+            .to_vec();
+        Ok(Some(PrefixColumnSums {
+            sums,
+            prefix_cycles: core.prefix,
+            tail: [core.tail.rd, core.tail.rs1, core.tail.rs2],
+        }))
+    }
+
+    fn chunk_folds(
+        self: Box<Self>,
+        eq_prefix: &[F],
+        cycles: usize,
+    ) -> Result<Option<PrefixColumnSums<F>>, SumcheckError<F>> {
+        let core = self.core.lock().map_err(|_| SumcheckError::Compute {
+            backend: BACKEND,
+            reason: "native source lock poisoned".to_owned(),
+        })?;
+        let width = eq_prefix.len();
+        if core.cycles != cycles
+            || core.prefix < MIN_PREFIX
+            || !width.is_power_of_two()
+            || !width.is_multiple_of(THREADS)
+            || !cycles.is_multiple_of(width)
+        {
+            return Ok(None);
+        }
+        let chunks = cycles / width;
+        let (Ok(prefix), Some(Ok(_threads))) = (
+            u32::try_from(core.prefix),
+            chunks.checked_mul(THREADS).map(u32::try_from),
+        ) else {
+            return Ok(None);
+        };
+        let span = tracing::info_span!(
+            "metal_registers_claim_folds",
+            prefix = core.prefix,
+            gpu_s = tracing::field::Empty
+        );
+        let _entered = span.enter();
+        let device = &self.gpu.device;
+        let eq = DeviceBuffer::from_slice(device, eq_prefix).map_err(|e| failed(&e))?;
+        let folds =
+            DeviceBuffer::<MaybeUninit<F>>::uninit(device, 3 * chunks).map_err(|e| failed(&e))?;
+        let params = Params {
+            prefix,
+            prefix_vars: width.trailing_zeros(),
+            live_high: 0,
+            reserved: 0,
+        };
+        let pipeline = self
+            .gpu
+            .library
+            .pipeline(&host_name::<F>(FOLD_KERNEL))
+            .map_err(|e| failed(&e))?;
+        let mut batch = Batch::new(device).map_err(|e| failed(&e))?;
+        // SAFETY: the SIMD group of chunk `x_hi` reads rows
+        // `(x_hi << prefix_vars) + x_lo` only while they lie below `prefix`,
+        // which the stored `prefix + 1` rows cover, reads `eq_lo[x_lo]` for
+        // `x_lo < width`, and its lane 0 writes exactly the chunk's three
+        // folds. The grid is 32 threads per chunk.
+        unsafe {
+            batch
+                .dispatch_unchecked(
+                    pipeline,
+                    &[
+                        Binding::buffer(&core.buffer),
+                        Binding::buffer(&eq),
+                        Binding::buffer(&folds),
+                        Binding::value(&params),
+                    ],
+                    Grid::linear(chunks * THREADS, THREADS),
+                )
+                .map_err(|e| failed(&e))?;
+        }
+        let elapsed = batch.commit_and_wait().map_err(|e| failed(&e))?;
+        let _ = span.record("gpu_s", elapsed.as_secs_f64());
+        #[cfg(test)]
+        let _ = self
+            .gpu
+            .dispatches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: lane 0 of every chunk's SIMD group wrote its three folds.
+        let mut folds = unsafe { folds.assume_init() }.map_err(|e| failed(&e))?;
+        let sums = folds
             .read()
             .map_err(|e| failed(&e))?
             .as_chunks::<3>()

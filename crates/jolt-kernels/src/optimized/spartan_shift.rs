@@ -98,13 +98,41 @@ pub(crate) struct ShiftSumRequest<'a, F> {
     pub(crate) first_is_noop: bool,
 }
 
-/// A source that can replace the host trace scan of the prefix–suffix build.
-/// `None` declines, and the kernel scans the trace itself.
+/// What a [`ShiftSumSource`] is asked to fold for the dense transition.
+#[cfg_attr(
+    not(feature = "metal"),
+    expect(dead_code, reason = "read by the Metal source")
+)]
+pub(crate) struct ShiftFoldRequest<'a, F> {
+    /// `eq` of the bound prefix point over one chunk's rows.
+    pub(crate) eq_prefix: &'a [F],
+    pub(crate) cycles: usize,
+    /// As in [`ShiftSumRequest::constant_from`].
+    pub(crate) constant_from: usize,
+    pub(crate) first_is_noop: bool,
+}
+
+/// Per suffix chunk, the `eq_prefix`-weighted sums of the unexpanded PC, the
+/// PC, and the virtual, first-in-sequence and no-op flags over the chunk's rows
+/// below `prefix_cycles`. Every row from `prefix_cycles` on is constant.
+pub(crate) struct ShiftFolds<F> {
+    pub(crate) sums: Vec<[F; 5]>,
+    pub(crate) prefix_cycles: usize,
+}
+
+/// A source that can replace the host trace scans of the prefix–suffix build
+/// and of the dense transition. `None` declines, and the kernel scans the
+/// trace itself.
 pub(crate) trait ShiftSumSource<F: JoltField>: Send {
     fn prefix_sums(
-        self: Box<Self>,
+        &mut self,
         request: &ShiftSumRequest<'_, F>,
     ) -> Result<Option<ShiftPrefixSums<F>>, SumcheckError<F>>;
+
+    fn dense_folds(
+        self: Box<Self>,
+        request: &ShiftFoldRequest<'_, F>,
+    ) -> Result<Option<ShiftFolds<F>>, SumcheckError<F>>;
 }
 
 impl OptimizedSpartanShift {
@@ -264,7 +292,7 @@ impl<F: JoltField> ShiftKernel<F> {
             .collect();
         // A source's sums cover the rows below its own constant-suffix start,
         // never earlier than this kernel's; the tail terms follow it.
-        let supplied = match self.source.take() {
+        let supplied = match self.source.as_mut() {
             Some(source) => source.prefix_sums(&ShiftSumRequest {
                 suffix_rows: &suffix_rows,
                 gamma_powers: &gamma_powers,
@@ -275,6 +303,10 @@ impl<F: JoltField> ShiftKernel<F> {
             })?,
             None => None,
         };
+        // A source that declined these sums is not asked for the folds either.
+        if supplied.is_none() {
+            self.source = None;
+        }
         let prefix_cycles = match &supplied {
             Some(supplied)
                 if supplied.sums.len() != width
@@ -423,15 +455,48 @@ impl<F: JoltField> ShiftKernel<F> {
         Ok(())
     }
 
-    fn transition_to_dense(&mut self) -> Result<(), WitnessError> {
+    fn transition_to_dense(&mut self) -> Result<(), SumcheckError<F>> {
+        let missing = |_: WitnessError| SumcheckError::MissingEvaluationSource {
+            kind: "spartan shift row",
+        };
         let bound = self.challenges.bound();
         let r_prefix: Vec<F> = self.challenges.as_slice().iter().rev().copied().collect();
         let eq_prefix = EqPolynomial::<F>::evals(&r_prefix, None);
-        let eq_prefix_shifted: Vec<F> = eq_prefix.iter().map(|eq| eq.mul_pow_2(32)).collect();
         let chunk = eq_prefix.len();
+        let cycles = 1usize << self.log_t;
         let remaining = 1usize << (self.log_t - bound);
         let access = self.rows.access();
-        let tail_row = access.row(self.prefix_cycles.min((1usize << self.log_t) - 1))?;
+        // A source's folds cover the rows below its own constant-suffix start,
+        // never earlier than this kernel's; the tail terms follow it.
+        let supplied = match self.source.take() {
+            Some(source) => source.dense_folds(&ShiftFoldRequest {
+                eq_prefix: &eq_prefix,
+                cycles,
+                constant_from: self.prefix_cycles,
+                first_is_noop: access.row(0).map_err(missing)?.is_noop.0,
+            })?,
+            None => None,
+        };
+        let prefix_cycles = match &supplied {
+            Some(supplied)
+                if supplied.sums.len() != remaining
+                    || supplied.prefix_cycles < self.prefix_cycles
+                    || supplied.prefix_cycles > cycles =>
+            {
+                return Err(SumcheckError::Compute {
+                    backend: "spartan shift",
+                    reason: "supplied dense folds have the wrong shape".to_owned(),
+                });
+            }
+            Some(supplied) => supplied.prefix_cycles,
+            None => self.prefix_cycles,
+        };
+        let eq_prefix_shifted: Vec<F> = if supplied.is_some() {
+            Vec::new()
+        } else {
+            eq_prefix.iter().map(|eq| eq.mul_pow_2(32)).collect()
+        };
+        let tail_row = access.row(prefix_cycles.min(cycles - 1)).map_err(missing)?;
         let tail = [
             F::from_u64(tail_row.unexpanded_pc.0),
             F::from_u64(tail_row.pc.0),
@@ -439,13 +504,24 @@ impl<F: JoltField> ShiftKernel<F> {
             F::from_u64(u64::from(tail_row.is_first_in_sequence.0)),
             F::from_u64(u64::from(tail_row.is_noop.0)),
         ];
-        let boundary_mass = EqPolynomial::<F>::suffix_sum(&r_prefix, self.prefix_cycles % chunk);
+        let boundary_mass = EqPolynomial::<F>::suffix_sum(&r_prefix, prefix_cycles % chunk);
+        let finish_chunk = |mut values: [F; 5], live: usize| {
+            if live < chunk {
+                for (value, tail) in values.iter_mut().zip(tail) {
+                    *value += boundary_mass * tail;
+                }
+            }
+            values
+        };
 
         let fold_chunk = |chunk_index: usize| -> Result<[F; 5], WitnessError> {
             let base = chunk_index * chunk;
-            let live = self.prefix_cycles.saturating_sub(base).min(chunk);
+            let live = prefix_cycles.saturating_sub(base).min(chunk);
             if live == 0 {
                 return Ok(tail);
+            }
+            if let Some(supplied) = &supplied {
+                return Ok(finish_chunk(supplied.sums[chunk_index], live));
             }
             let mut pc_folds = [F::SmallScalarAccumulator::default(); 2];
             let mut flag_folds = [F::zero(); 3];
@@ -467,27 +543,28 @@ impl<F: JoltField> ShiftKernel<F> {
                     flag_folds[2] += eq;
                 }
             }
-            let mut values = [
-                pc_folds[0].reduce(),
-                pc_folds[1].reduce(),
-                flag_folds[0],
-                flag_folds[1],
-                flag_folds[2],
-            ];
-            if live < chunk {
-                for (value, tail) in values.iter_mut().zip(tail) {
-                    *value += boundary_mass * tail;
-                }
-            }
-            Ok(values)
+            Ok(finish_chunk(
+                [
+                    pc_folds[0].reduce(),
+                    pc_folds[1].reduce(),
+                    flag_folds[0],
+                    flag_folds[1],
+                    flag_folds[2],
+                ],
+                live,
+            ))
         };
         #[cfg(feature = "parallel")]
         let folds: Vec<[F; 5]> = (0..remaining)
             .into_par_iter()
             .map(fold_chunk)
-            .collect::<Result<_, _>>()?;
+            .collect::<Result<_, _>>()
+            .map_err(missing)?;
         #[cfg(not(feature = "parallel"))]
-        let folds: Vec<[F; 5]> = (0..remaining).map(fold_chunk).collect::<Result<_, _>>()?;
+        let folds: Vec<[F; 5]> = (0..remaining)
+            .map(fold_chunk)
+            .collect::<Result<_, _>>()
+            .map_err(missing)?;
 
         self.rows = BundleStore::Retained(Vec::new());
 
@@ -518,11 +595,7 @@ impl<F: JoltField> ShiftKernel<F> {
     fn bind(&mut self, r: F) -> Result<(), SumcheckError<F>> {
         self.challenges.push(r);
         if matches!(&self.phase, Phase::PrefixSuffix { pairs } if pairs[0].0.len() == 2) {
-            return self.transition_to_dense().map_err(|_| {
-                SumcheckError::MissingEvaluationSource {
-                    kind: "spartan shift row",
-                }
-            });
+            return self.transition_to_dense();
         }
         match &mut self.phase {
             Phase::PrefixSuffix { pairs } => {

@@ -225,7 +225,8 @@ fn resident_operands_share_reference_claims_and_input_handoff() {
             input_claim,
             &challenges,
         );
-        assert_eq!(registers_slot.dispatches(), 1);
+        // One dispatch for the prefix–suffix sums and one for the dense folds.
+        assert_eq!(registers_slot.dispatches(), 2);
         assert!(session.state::<ForRegistersClaim>().is_none());
         assert!(weak_core.upgrade().is_none());
     });
