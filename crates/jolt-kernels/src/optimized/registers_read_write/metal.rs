@@ -6,7 +6,7 @@ use std::{
 };
 
 use crate::metal::ProofScratch;
-use crate::optimized::native_operands::{ForRegisters, SOURCE_HEADER};
+use crate::optimized::native_operands::{ForRegisters, SharedCore, SOURCE_HEADER};
 use jolt_akita::AkitaField as F;
 use jolt_field::Zero;
 use jolt_metal::runtime::BufferHeap;
@@ -75,8 +75,8 @@ impl MetalRegistersReadWrite {
 }
 
 /// Builds the register columns of a trace before stage 4 asks for them: they
-/// depend on the trace alone, and the host is mostly idle while the device
-/// commits the trace.
+/// depend on the trace alone, the native core rows Outer captures beside the
+/// trace commitment already hold them, and the host is mostly idle then.
 #[derive(Clone)]
 pub(crate) struct EarlyRegisterColumns {
     gpu: Arc<RegisterGpu>,
@@ -95,24 +95,28 @@ pub(crate) struct ParkedRegisterColumns {
 }
 
 impl EarlyRegisterColumns {
-    /// `None` when stage 4 would not take the native path for this trace, or
-    /// `JOLT_METAL_EARLY_REGISTERS=0` turns the early build off.
+    /// The columns of `core`'s rows. `None` when stage 4 would not take the
+    /// native path over these rows, or `JOLT_METAL_EARLY_REGISTERS=0` turns
+    /// the early build off.
     pub(crate) fn collect(
         &self,
         witness: &dyn JoltWitnessPlane<F>,
         cycles: usize,
+        core: &SharedCore,
     ) -> Result<Option<ParkedRegisterColumns>, KernelError<F>> {
         if std::env::var("JOLT_METAL_EARLY_REGISTERS").as_deref() == Ok("0") {
             return Ok(None);
         }
-        let Some(source) = witness.random_access() else {
-            return Ok(None);
-        };
         let prefix = CollectRegisterEntries::retained_cycles(witness, cycles)?;
-        if prefix == 0 || prefix < self.min_rows || source.cycles() < cycles {
+        let mut core = core
+            .lock()
+            .map_err(|_| compute_error(invalid("shared register source lock poisoned")))?;
+        if prefix == 0 || prefix < self.min_rows || core.cycles != cycles || core.prefix < prefix {
             return Ok(None);
         }
-        let columns = RegisterColumns::from_trace(&self.gpu.device, &source, prefix)?;
+        let source = core.identity.clone();
+        let rows = core.buffer.read().map_err(compute_error)?;
+        let columns = RegisterColumns::from_core(&self.gpu.device, &rows[..prefix])?;
         Ok(Some(ParkedRegisterColumns {
             columns,
             source,

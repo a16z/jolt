@@ -123,7 +123,6 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> CommitWitness<AkitaField, PCS>
             let mut capture = Some(capture);
             let mut worker = None;
             let mut ram = None;
-            let mut registers = None;
             let register_columns = &self.register_columns;
             let mut start = || {
                 if let Some(capture) = capture.take() {
@@ -132,7 +131,19 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> CommitWitness<AkitaField, PCS>
                         Builder::new()
                             .name("jolt-outer-capture".into())
                             .spawn_scoped(scope, move || {
-                                outer_parent.in_scope(|| capture.capture())
+                                outer_parent.in_scope(|| {
+                                    let captured = capture.capture()?;
+                                    // The register columns stage 4 opens with
+                                    // are a pass over the rows just captured.
+                                    // If it fails, stage 4 repeats and reports it.
+                                    let columns = captured.as_ref().and_then(|source| {
+                                        register_columns
+                                            .collect(witness, cycles, source.core())
+                                            .ok()
+                                            .flatten()
+                                    });
+                                    Ok::<_, KernelError<AkitaField>>((captured, columns))
+                                })
                             }),
                     );
                     // The host is mostly idle while the device commits the
@@ -145,14 +156,6 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> CommitWitness<AkitaField, PCS>
                             ram_parent.in_scope(|| {
                                 RamCycleRecords::collect_from::<AkitaField>(witness, cycles)
                             })
-                        })
-                        .ok();
-                    // Likewise the register columns stage 4 opens with.
-                    let registers_parent = parent.clone();
-                    registers = Builder::new()
-                        .name("jolt-register-columns".into())
-                        .spawn_scoped(scope, move || {
-                            registers_parent.in_scope(|| register_columns.collect(witness, cycles))
                         })
                         .ok();
                 }
@@ -170,20 +173,20 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> CommitWitness<AkitaField, PCS>
                             reason: "Outer capture worker panicked",
                         })
                         .and_then(|result| result),
-                    Some(Err(_)) | None => Ok(None),
+                    Some(Err(_)) | None => Ok((None, None)),
                 }
             };
             let committed = committed?;
-            if let Some(source) = captured? {
+            let (source, columns) = captured?;
+            if let Some(source) = source {
                 session.park(source);
+            }
+            if let Some(columns) = columns {
+                session.park(columns);
             }
             // A collection that failed reports its error when stage 2 repeats it.
             if let Some(Ok(Ok(Some(collected)))) = ram.map(|worker| worker.join()) {
                 collected.park(session);
-            }
-            // Columns that failed to build are rebuilt, and reported, by stage 4.
-            if let Some(Ok(Ok(Some(columns)))) = registers.map(|worker| worker.join()) {
-                session.park(columns);
             }
             Ok(committed)
         })

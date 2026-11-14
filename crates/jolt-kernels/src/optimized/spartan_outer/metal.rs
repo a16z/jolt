@@ -1,6 +1,6 @@
 //! Proof-local native source and the complete Outer opening consumer.
 use super::super::native_operands::{
-    compute_error, invalid, ForProduct, ForRegisters, InputTerms, SOURCE_HEADER,
+    compute_error, invalid, ForProduct, ForRegisters, InputTerms, SharedCore, SOURCE_HEADER,
 };
 use super::super::spartan_product::metal::ProductGpu;
 #[cfg(not(feature = "field-inline"))]
@@ -106,6 +106,11 @@ impl OuterCaptureJob {
     }
 }
 impl PreparedOuterSource {
+    /// The captured native core rows.
+    pub(crate) fn core(&self) -> &SharedCore {
+        &self.source.shared.core
+    }
+
     fn validate(
         &self,
         gpu: &Arc<OuterGpu>,

@@ -128,15 +128,14 @@ impl RegisterColumns {
         self.rs1.len()
     }
 
-    /// The columns of the trace's first `prefix` cycles.
-    #[tracing::instrument(skip_all, name = "metal_registers_columns", fields(prefix))]
-    pub(super) fn from_trace(
+    /// The columns of the native core rows `source`.
+    #[tracing::instrument(skip_all, name = "metal_registers_columns", fields(prefix = source.len()))]
+    pub(super) fn from_core(
         device: &Device,
-        access: &RandomAccessRows,
-        prefix: usize,
+        source: &[NativeCore],
     ) -> Result<Self, KernelError<F>> {
-        Self::fill(device, prefix, |index| {
-            access.window::<RegisterCycleRow>(index)
+        Self::fill(device, source.len(), |index| {
+            Ok::<_, KernelError<F>>(source[index].register_row())
         })
     }
 
@@ -373,10 +372,7 @@ impl NativeRows {
         let columns = match early {
             Some(columns) if columns.len() == *rows => columns,
             _ => {
-                let source = &values.read().map_err(compute_error)?[..*rows];
-                RegisterColumns::fill(device, source.len(), |index| {
-                    Ok::<_, KernelError<F>>(source[index].register_row())
-                })?
+                RegisterColumns::from_core(device, &values.read().map_err(compute_error)?[..*rows])?
             }
         };
         Ok(CollectRegisterEntries {
