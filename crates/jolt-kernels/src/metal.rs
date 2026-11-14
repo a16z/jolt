@@ -7,7 +7,9 @@ use std::thread::Builder;
 
 use crate::instruction_rows::InstructionCycleRow;
 use crate::optimized::booleanity::metal::MetalBooleanity;
-use crate::optimized::bytecode_read_raf::metal::MetalBytecodeReadRafAddress;
+use crate::optimized::bytecode_read_raf::metal::{
+    launch_early_increments, EarlyBytecodeIncrements, MetalBytecodeReadRafAddress,
+};
 use crate::optimized::instruction_ra_virtualization::metal::MetalInstructionRa;
 use crate::optimized::instruction_read_raf::metal::{launch_early_scan, MetalInstructionReadRaf};
 use crate::optimized::metal_histograms::MetalHistogramAddress;
@@ -38,6 +40,10 @@ pub fn stage_finished(stage: &str, session: &ProofSession) {
     if stage == "stage3" {
         launch_early_scan(session);
     }
+    // Stage 5 is device-bound as well; stage 6a opens with these increments.
+    if stage == "stage4" {
+        launch_early_increments(session);
+    }
 }
 
 impl<PCS: CommitmentScheme<Field = AkitaField>> JoltBackend<AkitaField, PCS> {
@@ -58,11 +64,13 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> JoltBackend<AkitaField, PCS> {
         self.ram_val_check = Box::new(ram);
         let operands = MetalProductUniskip::new()?;
         let outer = operands.outer()?;
+        let bytecode = MetalBytecodeReadRafAddress::new()?;
         self.commit = Box::new(SharedInstructionCommit {
             inner: self.commit,
             byte_limit: 6 << 30,
             outer: outer.early_capture(),
             register_columns,
+            bytecode_increments: bytecode.early_increments(),
         });
         self.spartan_shift = Box::new(outer.shift()?);
         self.spartan_outer_uniskip = Box::new(outer);
@@ -80,7 +88,6 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> JoltBackend<AkitaField, PCS> {
         let histograms = MetalHistogramAddress::new()?;
         self.hamming_weight_claim_reduction = Box::new(histograms.hamming());
         self.booleanity_address = Box::new(histograms);
-        let bytecode = MetalBytecodeReadRafAddress::new()?;
         self.bytecode_read_raf_cycle = Box::new(bytecode.cycle());
         self.bytecode_read_raf_address = Box::new(bytecode);
         if std::env::var("JOLT_METAL_HOST_OVERLAP").as_deref() == Ok("1") {
@@ -97,6 +104,7 @@ struct SharedInstructionCommit<PCS: CommitmentScheme<Field = AkitaField>> {
     byte_limit: u64,
     outer: EarlyOuterCapture,
     register_columns: EarlyRegisterColumns,
+    bytecode_increments: EarlyBytecodeIncrements,
 }
 
 impl<PCS: CommitmentScheme<Field = AkitaField>> CommitWitness<AkitaField, PCS>
@@ -114,6 +122,9 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> CommitWitness<AkitaField, PCS>
             1 << request.shape().log_t,
             self.byte_limit,
         )?;
+        if let Some(carry) = self.bytecode_increments.carry() {
+            session.park(carry);
+        }
         let Some(capture) = self.outer.prepare(witness, request.shape().log_t) else {
             return self.inner.commit_witness(session, witness, request);
         };

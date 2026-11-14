@@ -283,6 +283,19 @@ impl InstructionCycleRow {
         Ok(Some(Arc::clone(&prepared.rows)))
     }
 
+    /// The rows this session holds strongly, whichever carry holds them.
+    #[cfg(feature = "metal")]
+    pub(crate) fn held(session: &ProofSession) -> Option<Arc<ConstantSuffix<Self>>> {
+        session
+            .state::<PreparedInstructionRows>()
+            .map(|prepared| Arc::clone(&prepared.rows))
+            .or_else(|| {
+                session
+                    .state::<SharedInstructionRows>()
+                    .map(|shared| Arc::clone(&shared.0))
+            })
+    }
+
     /// Opt-in early collection, charged inside the commitment operation. The
     /// byte limit bounds the actual typed collection, not the padded domain.
     #[cfg(feature = "metal")]

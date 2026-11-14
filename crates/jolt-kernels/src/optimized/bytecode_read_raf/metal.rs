@@ -7,9 +7,10 @@ use jolt_metal::runtime::{
 };
 use jolt_metal::{shaders::FIELD_HEADERS, MetalError};
 use std::mem::MaybeUninit;
+use std::sync::Mutex;
+use std::thread::{Builder, JoinHandle};
 
 use super::super::metal_rows::ResidentInstructionRows;
-use super::super::support::map_indices;
 use super::*;
 
 mod cycle;
@@ -96,43 +97,152 @@ impl BytecodeSources {
         rows: &Arc<ConstantSuffix<InstructionCycleRow>>,
     ) -> Result<Self, KernelError<AkitaField>> {
         let selectors = ResidentInstructionRows::shared(session, rows)?;
-        let _span = tracing::info_span!("metal_bytecode_increment_upload").entered();
+        let early = session
+            .take::<EarlyBytecodeCarry>()
+            .and_then(|carry| carry.take(rows));
+        let BytecodeIncrements { magnitude, signs } = match early {
+            Some(increments) => increments,
+            None => BytecodeIncrements::build(device, rows)?,
+        };
+        Ok(Self {
+            rows: Arc::clone(rows),
+            selectors,
+            magnitude,
+            signs,
+        })
+    }
+}
+
+/// The signed increment column as the device reads it: magnitudes and a sign
+/// bitmap, 64 rows to a word.
+struct BytecodeIncrements {
+    magnitude: DeviceBuffer<u64>,
+    signs: DeviceBuffer<u64>,
+}
+
+impl BytecodeIncrements {
+    #[tracing::instrument(skip_all, name = "metal_bytecode_increment_upload")]
+    fn build(
+        device: &Device,
+        rows: &ConstantSuffix<InstructionCycleRow>,
+    ) -> Result<Self, KernelError<AkitaField>> {
         let n = rows.prefix_len();
         let prefix = rows.representatives().get(..n).ok_or_else(|| {
             compute_error(invalid("instruction rows are shorter than their prefix"))
         })?;
         let mut magnitude =
             DeviceBuffer::<MaybeUninit<u64>>::uninit(device, n).map_err(compute_error)?;
+        let mut signs = DeviceBuffer::<MaybeUninit<u64>>::uninit(device, n.div_ceil(64))
+            .map_err(compute_error)?;
         let slots = magnitude.write_uninit().map_err(compute_error)?;
+        let words = signs.write_uninit().map_err(compute_error)?;
+        // One pass over the rows fills 64 magnitudes and their sign word.
+        fn fill(
+            slots: &mut [MaybeUninit<u64>],
+            word: &mut MaybeUninit<u64>,
+            rows: &[InstructionCycleRow],
+        ) {
+            let mut bits = 0u64;
+            for (offset, (slot, row)) in slots.iter_mut().zip(rows).enumerate() {
+                let (value, negative) = row.fused_inc_parts();
+                let _ = slot.write(value);
+                bits |= u64::from(negative) << offset;
+            }
+            let _ = word.write(bits);
+        }
         #[cfg(feature = "parallel")]
         slots
-            .par_iter_mut()
-            .zip(prefix.par_iter())
-            .for_each(|(slot, row)| {
-                let _ = slot.write(row.fused_inc_parts().0);
-            });
+            .par_chunks_mut(64)
+            .zip(words.par_iter_mut())
+            .zip(prefix.par_chunks(64))
+            .with_min_len(1 << 8)
+            .for_each(|((slots, word), rows)| fill(slots, word, rows));
         #[cfg(not(feature = "parallel"))]
-        for (slot, row) in slots.iter_mut().zip(prefix) {
-            let _ = slot.write(row.fused_inc_parts().0);
-        }
-        // SAFETY: `prefix` holds exactly `n` rows, so the zip wrote every slot.
-        let magnitude = unsafe { magnitude.assume_init() }.map_err(compute_error)?;
-        let signs = map_indices(n.div_ceil(64), |word| {
-            let mut bits = 0u64;
-            for offset in 0..64 {
-                let i = word * 64 + offset;
-                if i < n && rows[i].fused_inc_parts().1 {
-                    bits |= 1 << offset;
-                }
-            }
-            bits
-        });
+        slots
+            .chunks_mut(64)
+            .zip(words.iter_mut())
+            .zip(prefix.chunks(64))
+            .for_each(|((slots, word), rows)| fill(slots, word, rows));
+        // SAFETY: `prefix` holds exactly `n` rows, so the three zipped
+        // sequences have `n.div_ceil(64)` chunks each and every magnitude
+        // slot and sign word was written.
+        let (magnitude, signs) = unsafe { (magnitude.assume_init(), signs.assume_init()) };
         Ok(Self {
-            rows: Arc::clone(rows),
-            selectors,
-            magnitude,
-            signs: DeviceBuffer::from_slice(device, &signs).map_err(compute_error)?,
+            magnitude: magnitude.map_err(compute_error)?,
+            signs: signs.map_err(compute_error)?,
         })
+    }
+}
+
+/// Starts [`BytecodeIncrements`] before stage 6a asks for them: they depend on
+/// the instruction rows alone, and stage 5 leaves most of the host idle.
+#[derive(Clone)]
+pub(crate) struct EarlyBytecodeIncrements(Arc<BytecodeGpu>);
+
+/// The session's end of an early increment build.
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+pub(crate) struct EarlyBytecodeCarry {
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    gpu: Arc<BytecodeGpu>,
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    job: Mutex<Option<EarlyIncrementsJob>>,
+}
+
+struct EarlyIncrementsJob {
+    rows: Arc<ConstantSuffix<InstructionCycleRow>>,
+    worker: JoinHandle<Result<BytecodeIncrements, KernelError<AkitaField>>>,
+}
+
+impl EarlyBytecodeIncrements {
+    /// `None` when the device cannot run the address phase, or
+    /// `JOLT_METAL_EARLY_BYTECODE=0` turns the early build off.
+    pub(crate) fn carry(&self) -> Option<EarlyBytecodeCarry> {
+        (self.0.address_supported
+            && std::env::var("JOLT_METAL_EARLY_BYTECODE").as_deref() != Ok("0"))
+        .then(|| EarlyBytecodeCarry {
+            gpu: Arc::clone(&self.0),
+            job: Mutex::default(),
+        })
+    }
+}
+
+impl EarlyBytecodeCarry {
+    /// The increments of exactly `rows`, if the early build ran and succeeded.
+    fn take(self, rows: &Arc<ConstantSuffix<InstructionCycleRow>>) -> Option<BytecodeIncrements> {
+        let job = self.job.into_inner().ok()??;
+        let built = job.worker.join().ok()?.ok()?;
+        Arc::ptr_eq(&job.rows, rows).then_some(built)
+    }
+}
+
+/// Starts the session's early increment build over the rows it holds. A
+/// second call or a failed spawn does nothing: stage 6a then builds them.
+pub(crate) fn launch_early_increments(session: &ProofSession) {
+    let Some(carry) = session.state::<EarlyBytecodeCarry>() else {
+        return;
+    };
+    let Some(rows) = InstructionCycleRow::held(session) else {
+        return;
+    };
+    let Ok(mut job) = carry.job.lock() else {
+        return;
+    };
+    if job.is_some() || rows.prefix_len() < MIN_GPU_PREFIX {
+        return;
+    }
+    let (gpu, worker_rows) = (Arc::clone(&carry.gpu), Arc::clone(&rows));
+    let parent = tracing::Span::current();
+    let worker = Builder::new()
+        .name("jolt-bytecode-early".into())
+        .spawn(move || parent.in_scope(|| BytecodeIncrements::build(&gpu.device, &worker_rows)));
+    if let Ok(worker) = worker {
+        *job = Some(EarlyIncrementsJob { rows, worker });
+    }
+}
+
+impl MetalBytecodeReadRafAddress {
+    pub(crate) fn early_increments(&self) -> EarlyBytecodeIncrements {
+        EarlyBytecodeIncrements(Arc::clone(&self.0))
     }
 }
 
