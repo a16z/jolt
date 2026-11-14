@@ -82,6 +82,10 @@ pub(crate) struct ShiftPrefixSums<F> {
 }
 
 /// What a [`ShiftSumSource`] is asked to sum.
+#[cfg_attr(
+    not(feature = "metal"),
+    expect(dead_code, reason = "read by the Metal source")
+)]
 pub(crate) struct ShiftSumRequest<'a, F> {
     /// Per suffix stripe: outer `S_0`, `S_1`, then product `S_0`, `S_1`.
     pub(crate) suffix_rows: &'a [[F; 4]],
