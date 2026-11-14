@@ -23,7 +23,9 @@ use shared::SharedInput;
 use state::ResidentInput;
 use std::sync::Mutex;
 
-const RESIDENT: &str = "instruction_input_resident";
+/// The resident source's first message and its bind message.
+const RESIDENT_FIRST: &str = "instruction_input_resident_first";
+const RESIDENT_BIND: &str = "instruction_input_resident_bind";
 const NATIVE: &str = "instruction_input_native";
 const BIND_ROUND: &str = "instruction_input_bind_round";
 const THREADS: usize = 256;
@@ -110,11 +112,11 @@ impl MetalInstructionInput {
         spec = spec
             .source("native_operands.metal", SOURCE_HEADER)
             .source("instruction_input.metal", include_str!("input.metal"));
-        for name in [NATIVE, BIND_ROUND, RESIDENT] {
+        for name in [NATIVE, BIND_ROUND, RESIDENT_FIRST, RESIDENT_BIND] {
             spec = spec.instantiate::<F>(name);
         }
         let library = ShaderLibrary::compile(&device, &spec)?;
-        for name in [NATIVE, BIND_ROUND, RESIDENT] {
+        for name in [NATIVE, BIND_ROUND, RESIDENT_FIRST, RESIDENT_BIND] {
             let pipeline = library.pipeline(&host_name::<F>(name))?;
             if pipeline.thread_execution_width() != 32
                 || pipeline.max_total_threads_per_threadgroup() < THREADS

@@ -29,22 +29,40 @@ template <typename F> F input_operand(InputNative row, uint column) {
         default: return F::from_u64(row.rd);
     }
 }
+// Columns 0 and 1 are the left operand's terms, the rest the right's.
+template <typename F>
+void input_add_products(thread jolt::Accumulator<F>* sums, thread F (&products)[3][5], F equality) {
+    for (uint term = 0; term < 3; term++) {
+        sums[term].fmadd(equality, products[term][0] + products[term][1]);
+        sums[term + 3].fmadd(equality, products[term][2] + products[term][3] + products[term][4]);
+    }
+}
 template <typename F>
 void input_accumulate(thread jolt::Accumulator<F>* sums, thread F (&flags)[2][5],
     thread F (&values)[2][5], F equality, bool need_one) {
-    F left[3] = {F::zero(), F::zero(), F::zero()};
-    F right[3] = {F::zero(), F::zero(), F::zero()};
+    F products[3][5];
     for (uint c = 0; c < 5; c++) {
-        F q0 = flags[0][c] * values[0][c];
-        F q2 = (flags[1][c] - flags[0][c]) * (values[1][c] - values[0][c]);
-        F q1 = need_one ? flags[1][c] * values[1][c] : F::zero();
-        if (c < 2) { left[0] = left[0] + q0; left[1] = left[1] + q2; left[2] = left[2] + q1; }
-        else { right[0] = right[0] + q0; right[1] = right[1] + q2; right[2] = right[2] + q1; }
+        products[0][c] = flags[0][c] * values[0][c];
+        products[1][c] = (flags[1][c] - flags[0][c]) * (values[1][c] - values[0][c]);
+        products[2][c] = need_one ? flags[1][c] * values[1][c] : F::zero();
     }
-    for (uint term = 0; term < 3; term++) {
-        sums[term].fmadd(equality, left[term]);
-        sums[term + 3].fmadd(equality, right[term]);
+    input_add_products(sums, products, equality);
+}
+// The same products for unbound rows, whose flags are bits: bit `c` of
+// `low` and `high` is column c's flag in the pair's two rows. A flag selects
+// its value, and a flag difference is a sign, so no product is taken.
+template <typename F>
+void input_accumulate_bits(thread jolt::Accumulator<F>* sums, uint low, uint high,
+    thread F (&values)[2][5], F equality, bool need_one) {
+    F products[3][5];
+    for (uint c = 0; c < 5; c++) {
+        bool f0 = ((low >> c) & 1u) != 0, f1 = ((high >> c) & 1u) != 0;
+        F delta = values[1][c] - values[0][c];
+        products[0][c] = f0 ? values[0][c] : F::zero();
+        products[1][c] = f0 == f1 ? F::zero() : (f1 ? delta : F::zero() - delta);
+        products[2][c] = need_one && f1 ? values[1][c] : F::zero();
     }
+    input_add_products(sums, products, equality);
 }
 template <typename F>
 void input_reduce(thread jolt::Accumulator<F>* sums, threadgroup jolt::Accumulator<F> (&scratch)[6][8],
@@ -160,37 +178,29 @@ kernel void instruction_input_bind_round(
     input_reduce(sums, scratch, partials, e_out[group], c.gamma, group, lane, sg);
 }
 
-// Resident native source: old_bits=0 is the first message; old_bits=1 binds
-// the first cycle bit and writes the ordinary packed Input state.
-template <typename F>
-kernel void instruction_input_resident(
-    device const NativeCore* source [[buffer(0)]], device const F* lut [[buffer(1)]],
-    device const F* e_in [[buffer(2)]], device const F* e_out [[buffer(3)]],
-    device F* output [[buffer(4)]], device uint4* words [[buffer(5)]], device F* partials [[buffer(6)]],
-    constant InputConstants<F>& c [[buffer(7)]], constant InputParams& p [[buffer(8)]],
-    uint group [[threadgroup_position_in_grid]], uint local [[thread_index_in_threadgroup]],
-    ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
-    using Acc = jolt::Accumulator<F>;
-    static_assert(Acc::CAPACITY >= 0xfffffffful, "one equality inner block fits");
-    threadgroup Acc scratch[6][8];
-    Acc sums[6]; for (uint i = 0; i < 6; i++) sums[i] = Acc::zero();
+// Resident native source. The first message reads unbound rows, whose flags
+// are bits (the tail's too: the host builds its flag table from them). The
+// bind message binds the first cycle bit and writes the ordinary packed Input
+// state. Each is its own kernel so neither carries the other's products.
+template <typename F, bool Bind>
+void instruction_input_resident_pairs(
+    device const NativeCore* source, device const F* lut, device const F* e_in,
+    device F* output, device uint4* words, constant InputConstants<F>& c,
+    constant InputParams& p, uint group, uint local, thread jolt::Accumulator<F>* sums) {
     for (uint inner = local; inner < p.in_len; inner += 256) {
         ulong pair = ulong(group) * p.in_len + inner;
         if (pair >= p.pairs) break;
         F flags[2][5], values[2][5];
+        uint bits[2] = {0u, 0u};
         for (uint side = 0; side < 2; side++) {
             ulong row = 2 * pair + side;
             uint4 word = c.tail_word;
             for (uint column = 0; column < 5; column++) {
                 F flag = c.tails[2 * column], value = c.tails[2 * column + 1];
+                uint bit = uint(metal::any(flag.limb != uint4(0u)));
                 if (row < p.output_len) {
-                    ulong index = p.old_bits == 0 ? row : 2 * row;
-                    NativeCore low = source[index];
-                    if (p.old_bits == 0) {
-                        flag = F::from_u64((low.flags >> column) & 1u);
-                        value = native_operand<F>(low, column);
-                    } else {
-                        NativeCore high = source[index + 1];
+                    if constexpr (Bind) {
+                        NativeCore low = source[2 * row], high = source[2 * row + 1];
                         uint pattern = ((low.flags >> column) & 1u) | (((high.flags >> column) & 1u) << 1);
                         flag = lut[pattern];
                         uint shift = 2 * column;
@@ -198,13 +208,36 @@ kernel void instruction_input_resident(
                         F lo = native_operand<F>(low, column), hi = native_operand<F>(high, column);
                         value = lo + c.challenge * (hi - lo);
                         output[ulong(column) * p.output_len + row] = value;
+                    } else {
+                        NativeCore low = source[row];
+                        bit = (low.flags >> column) & 1u;
+                        value = native_operand<F>(low, column);
                     }
                 }
+                bits[side] |= bit << column;
                 flags[side][column] = flag; values[side][column] = value;
             }
-            if (p.old_bits != 0 && row < p.output_len) words[row] = word;
+            if constexpr (Bind) { if (row < p.output_len) words[row] = word; }
         }
-        input_accumulate(sums, flags, values, e_in[inner], p.need_one != 0);
+        if constexpr (Bind) input_accumulate(sums, flags, values, e_in[inner], p.need_one != 0);
+        else input_accumulate_bits(sums, bits[0], bits[1], values, e_in[inner], p.need_one != 0);
     }
-    input_reduce(sums, scratch, partials, e_out[group], c.gamma, group, lane, sg);
 }
+#define INPUT_RESIDENT_KERNEL(NAME, BIND) \
+template <typename F> kernel void NAME( \
+    device const NativeCore* source [[buffer(0)]], device const F* lut [[buffer(1)]], \
+    device const F* e_in [[buffer(2)]], device const F* e_out [[buffer(3)]], \
+    device F* output [[buffer(4)]], device uint4* words [[buffer(5)]], device F* partials [[buffer(6)]], \
+    constant InputConstants<F>& c [[buffer(7)]], constant InputParams& p [[buffer(8)]], \
+    uint group [[threadgroup_position_in_grid]], uint local [[thread_index_in_threadgroup]], \
+    ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) { \
+    using Acc = jolt::Accumulator<F>; \
+    static_assert(Acc::CAPACITY >= 0xfffffffful, "one equality inner block fits"); \
+    threadgroup Acc scratch[6][8]; \
+    Acc sums[6]; for (uint i = 0; i < 6; i++) sums[i] = Acc::zero(); \
+    instruction_input_resident_pairs<F, BIND>(source, lut, e_in, output, words, c, p, group, local, sums); \
+    input_reduce(sums, scratch, partials, e_out[group], c.gamma, group, lane, sg); \
+}
+INPUT_RESIDENT_KERNEL(instruction_input_resident_first, false)
+INPUT_RESIDENT_KERNEL(instruction_input_resident_bind, true)
+#undef INPUT_RESIDENT_KERNEL

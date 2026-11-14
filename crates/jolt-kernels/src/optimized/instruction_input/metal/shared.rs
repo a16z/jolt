@@ -80,7 +80,11 @@ impl SharedInput {
                 .dispatch_unchecked(
                     self.gpu
                         .library
-                        .pipeline(&host_name::<F>(RESIDENT))
+                        .pipeline(&host_name::<F>(if challenge.is_some() {
+                            RESIDENT_BIND
+                        } else {
+                            RESIDENT_FIRST
+                        }))
                         .map_err(compute_error)?,
                     &[
                         Binding::buffer(&core.buffer),
