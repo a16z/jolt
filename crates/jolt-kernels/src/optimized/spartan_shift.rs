@@ -130,12 +130,74 @@ impl<F: JoltField> PrepareKernel<F, SpartanShift<F>> for OptimizedSpartanShift {
         let rows = BundleStore::<SpartanShiftRow>::resolve(witness, cycles)?;
         let access = rows.access();
         let prefix_cycles = access.constant_suffix_start(cycles)?;
-        let tail = access.row(prefix_cycles.min(cycles - 1))?;
 
         let gamma_powers: [F; 5] = gamma_powers_array(inputs.challenges.gamma);
 
         let outer = EqPlusOnePrefixSuffix::new(r_outer);
         let product = EqPlusOnePrefixSuffix::new(r_product);
+
+        Ok(Box::new(ShiftKernel {
+            log_t,
+            prefix_cycles,
+            gamma_powers,
+            r_outer: r_outer.to_vec(),
+            r_product: r_product.to_vec(),
+            rows,
+            phase: Phase::PrefixSuffix {
+                pairs: core::array::from_fn(|_| (Vec::new(), Vec::new())),
+            },
+            unbuilt: Some(Box::new((outer, product))),
+            challenges: RoundChallenges::new(log_t),
+        }))
+    }
+}
+
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+enum Phase<F> {
+    /// First half of the rounds: the four `(P, Q)` pairs over the prefix
+    /// variables (outer 0/1, product 0/1 — product Qs carry the γ⁴ scale).
+    PrefixSuffix { pairs: [(Vec<F>, Vec<F>); 4] },
+    /// Remaining rounds: the two `eq+1` tables and the five columns, dense.
+    Dense {
+        eq_plus_one_outer: Vec<F>,
+        eq_plus_one_product: Vec<F>,
+        unexpanded_pc: Vec<F>,
+        pc: Vec<F>,
+        is_virtual: Vec<F>,
+        is_first_in_sequence: Vec<F>,
+        is_noop: Vec<F>,
+    },
+}
+
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+struct ShiftKernel<F: JoltField> {
+    log_t: usize,
+    prefix_cycles: usize,
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    gamma_powers: [F; 5],
+    r_outer: Vec<F>,
+    r_product: Vec<F>,
+    rows: BundleStore<SpartanShiftRow>,
+    phase: Phase<F>,
+    /// The two `eq+1` decompositions until the first round builds the `Q`
+    /// tables from them. Deferring that scan out of `prepare` lets a round
+    /// scheduler run it while other members of the batch wait on a device.
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    unbuilt: Option<Box<(EqPlusOnePrefixSuffix<F>, EqPlusOnePrefixSuffix<F>)>>,
+    challenges: RoundChallenges<F>,
+}
+
+impl<F: JoltField> ShiftKernel<F> {
+    fn build_prefix_suffix(&mut self) -> Result<(), WitnessError> {
+        let Some(decompositions) = self.unbuilt.take() else {
+            return Ok(());
+        };
+        let (outer, product) = *decompositions;
+        let cycles = 1usize << self.log_t;
+        let access = self.rows.access();
+        let prefix_cycles = self.prefix_cycles;
+        let gamma_powers = self.gamma_powers;
+        let tail = access.row(prefix_cycles.min(cycles - 1))?;
         let prefix_vars = outer.prefix_0.len().trailing_zeros() as usize;
         let width = 1usize << prefix_vars;
         let live_high = prefix_cycles.div_ceil(width);
@@ -254,51 +316,10 @@ impl<F: JoltField> PrepareKernel<F, SpartanShift<F>> for OptimizedSpartanShift {
             (product.prefix_0, q_2),
             (product.prefix_1, q_3),
         ];
-
-        Ok(Box::new(ShiftKernel {
-            log_t,
-            prefix_cycles,
-            gamma_powers,
-            r_outer: r_outer.to_vec(),
-            r_product: r_product.to_vec(),
-            rows,
-            phase: Phase::PrefixSuffix { pairs },
-            challenges: RoundChallenges::new(log_t),
-        }))
+        self.phase = Phase::PrefixSuffix { pairs };
+        Ok(())
     }
-}
 
-#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-enum Phase<F> {
-    /// First half of the rounds: the four `(P, Q)` pairs over the prefix
-    /// variables (outer 0/1, product 0/1 — product Qs carry the γ⁴ scale).
-    PrefixSuffix { pairs: [(Vec<F>, Vec<F>); 4] },
-    /// Remaining rounds: the two `eq+1` tables and the five columns, dense.
-    Dense {
-        eq_plus_one_outer: Vec<F>,
-        eq_plus_one_product: Vec<F>,
-        unexpanded_pc: Vec<F>,
-        pc: Vec<F>,
-        is_virtual: Vec<F>,
-        is_first_in_sequence: Vec<F>,
-        is_noop: Vec<F>,
-    },
-}
-
-#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-struct ShiftKernel<F: JoltField> {
-    log_t: usize,
-    prefix_cycles: usize,
-    #[cfg_attr(feature = "allocative", allocative(skip))]
-    gamma_powers: [F; 5],
-    r_outer: Vec<F>,
-    r_product: Vec<F>,
-    rows: BundleStore<SpartanShiftRow>,
-    phase: Phase<F>,
-    challenges: RoundChallenges<F>,
-}
-
-impl<F: JoltField> ShiftKernel<F> {
     fn transition_to_dense(&mut self) -> Result<(), WitnessError> {
         let bound = self.challenges.bound();
         let r_prefix: Vec<F> = self.challenges.as_slice().iter().rev().copied().collect();
@@ -444,6 +465,10 @@ impl<F: JoltField> ProveRounds<F> for ShiftKernel<F> {
         _round: usize,
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+        self.build_prefix_suffix()
+            .map_err(|_| SumcheckError::MissingEvaluationSource {
+                kind: "spartan shift row",
+            })?;
         if let Some(challenge) = bind {
             self.bind(challenge)?;
         }
