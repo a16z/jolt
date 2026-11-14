@@ -78,6 +78,7 @@ fn lazy_ram_rounds_match_dense_multilinears_through_cpu_handoff() {
                 },
             ),
             gruen: GruenSplitEqPolynomial::new(&cycle_point, BindingOrder::LowToHigh),
+            accessed: None,
         };
         let mut kernel = MetalRamRaKernel {
             cpu,

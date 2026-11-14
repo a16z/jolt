@@ -88,7 +88,8 @@ impl MetalRamRaKernel {
             return Ok(None);
         };
         let columns = tables.len();
-        if *prefix_len < minimum
+        if self.cpu.accessed.is_some()
+            || *prefix_len < minimum
             || *prefix_len == 0
             || source.committed_chunk_bits != 4
             || !matches!(*width, 1 | 2 | 4 | 8)

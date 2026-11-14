@@ -11,7 +11,7 @@ use std::ops::{Index, Range};
 use std::sync::Arc;
 
 use jolt_field::JoltField;
-use jolt_poly::EqPolynomial;
+use jolt_poly::{EqPolynomial, GruenSplitEqPolynomial};
 #[cfg(feature = "parallel")]
 use jolt_utils::FirstErrorLatch;
 use jolt_witness::witnesses::{RamReadValue, RamWriteValue, RemappedRamAddress};
@@ -31,6 +31,11 @@ const PAR_CHUNK: usize = 1 << 14;
 
 /// `addresses` sentinel for cycles with no (remappable) RAM access.
 pub(crate) const NO_ACCESS: u32 = u32::MAX;
+
+/// Accessed cycles are also listed when at most one cycle in `2^10` is one.
+/// A kernel that walks the list serially then does less work per round than a
+/// dense pass over the trace does in parallel.
+const LISTED_ACCESS_SHIFT: u32 = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, WitnessBundle)]
 struct RamValueBundle {
@@ -87,6 +92,11 @@ pub fn ram_value_collection_bytes(prefix_cycles: usize) -> Option<usize> {
 pub(crate) struct RamAddresses {
     values: Vec<u32>,
     cycles: usize,
+    /// The accessed cycles in increasing order, kept only for a trace with at
+    /// most `cycles >> LISTED_ACCESS_SHIFT` of them.
+    accessed: Option<Vec<u32>>,
+    /// The largest accessed address, if any cycle has an access.
+    max_address: Option<u32>,
 }
 
 impl RamAddresses {
@@ -103,7 +113,67 @@ impl RamAddresses {
             .map_or(0, |i| i + 1);
         values.truncate(prefix);
         values.shrink_to_fit();
-        Self { values, cycles }
+        // `NO_ACCESS + 1` wraps to zero, so the largest successor is zero
+        // exactly when no cycle has an access.
+        let summarize = |chunk: &[u32]| {
+            let count = chunk
+                .iter()
+                .filter(|&&address| address != NO_ACCESS)
+                .count();
+            let successor = chunk.iter().map(|address| address.wrapping_add(1)).max();
+            (count, successor.unwrap_or(0))
+        };
+        let merge = |a: (usize, u32), b: (usize, u32)| (a.0 + b.0, a.1.max(b.1));
+        #[cfg(feature = "parallel")]
+        let (count, successor) = values
+            .par_chunks(SPLIT_CHUNK)
+            .map(summarize)
+            .reduce(|| (0, 0), merge);
+        #[cfg(not(feature = "parallel"))]
+        let (count, successor) = values
+            .chunks(SPLIT_CHUNK)
+            .map(summarize)
+            .fold((0, 0), merge);
+        let listed = count <= cycles >> LISTED_ACCESS_SHIFT && u32::try_from(values.len()).is_ok();
+        Self {
+            accessed: listed.then(|| Self::list_accessed(&values)),
+            max_address: successor.checked_sub(1),
+            values,
+            cycles,
+        }
+    }
+
+    fn list_accessed(values: &[u32]) -> Vec<u32> {
+        fn list((index, chunk): (usize, &[u32])) -> impl Iterator<Item = u32> + '_ {
+            let first = index * SPLIT_CHUNK;
+            chunk
+                .iter()
+                .enumerate()
+                .filter(|&(_, &address)| address != NO_ACCESS)
+                .map(move |(offset, _)| (first + offset) as u32)
+        }
+        #[cfg(feature = "parallel")]
+        {
+            values
+                .par_chunks(SPLIT_CHUNK)
+                .enumerate()
+                .flat_map_iter(list)
+                .collect()
+        }
+        #[cfg(not(feature = "parallel"))]
+        {
+            values
+                .chunks(SPLIT_CHUNK)
+                .enumerate()
+                .flat_map(list)
+                .collect()
+        }
+    }
+
+    /// The accessed cycles in increasing order, when the trace has few enough
+    /// for a kernel to walk them instead of every cycle.
+    pub(crate) fn accessed(&self) -> Option<&[u32]> {
+        self.accessed.as_deref()
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -147,6 +217,58 @@ impl Index<usize> for RamAddresses {
         }
         assert!(index < self.cycles);
         &NO_ACCESS
+    }
+}
+
+/// The rows of a low-to-high sumcheck over cycles that hold an accessed cycle.
+/// Row `r` pairs the folded cycles `2r` and `2r + 1`, so after `k` binds it
+/// covers the original cycles `r << (k + 1)` up to the next row's first.
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+pub(crate) struct AccessedRows(Vec<u32>);
+
+impl AccessedRows {
+    pub(crate) fn new(accessed: &[u32]) -> Self {
+        let mut rows = Self(accessed.to_vec());
+        rows.bind();
+        rows
+    }
+
+    /// Advances to the rows of the next round.
+    pub(crate) fn bind(&mut self) {
+        for row in &mut self.0 {
+            *row >>= 1;
+        }
+        self.0.dedup();
+    }
+
+    /// [`GruenSplitEqPolynomial::par_fold_out_in_prefix`] restricted to these
+    /// rows, for a summand that vanishes on every other row.
+    pub(crate) fn fold<F: JoltField, OuterAcc, InnerAcc>(
+        &self,
+        eq: &GruenSplitEqPolynomial<F>,
+        make_inner: impl Fn() -> InnerAcc,
+        inner_step: impl Fn(&mut InnerAcc, usize, usize, F),
+        outer_step: impl Fn(usize, F, InnerAcc) -> OuterAcc,
+        merge: impl Fn(OuterAcc, OuterAcc) -> OuterAcc,
+    ) -> OuterAcc {
+        let e_out = eq.e_out_current();
+        let e_in = eq.e_in_current();
+        let in_bits = e_in.len().trailing_zeros();
+        let mut total = None;
+        for group in self.0.chunk_by(|a, b| a >> in_bits == b >> in_bits) {
+            let x_out = (group[0] >> in_bits) as usize;
+            let mut inner = make_inner();
+            for &row in group {
+                let x_in = row as usize & (e_in.len() - 1);
+                inner_step(&mut inner, row as usize, x_in, e_in[x_in]);
+            }
+            let value = outer_step(x_out, e_out[x_out], inner);
+            total = Some(match total {
+                Some(total) => merge(total, value),
+                None => value,
+            });
+        }
+        total.unwrap_or_else(|| outer_step(0, F::zero(), make_inner()))
     }
 }
 
@@ -420,9 +542,8 @@ pub(crate) fn validate_addresses<F: JoltField>(
     ram_k: usize,
 ) -> Result<(), KernelError<F>> {
     if addresses
-        .prefix()
-        .iter()
-        .any(|&address| address != NO_ACCESS && address as usize >= ram_k)
+        .max_address
+        .is_some_and(|address| address as usize >= ram_k)
     {
         return Err(KernelError::InvariantViolation {
             reason: "RAM access address remapped beyond ram_K",
