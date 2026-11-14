@@ -1300,6 +1300,7 @@ fn prove_workload(
     let mut all_durations = Vec::with_capacity(proofs);
     let mut last = None;
     for _ in 0..proofs {
+        let faults_before = jolt_kernels::mem::minor_page_faults();
         drop(last.take());
         #[cfg(feature = "metal")]
         jolt_kernels::metal_batch_audit_marker("proof_begin");
@@ -1313,6 +1314,16 @@ fn prove_workload(
         )
         .expect("modular Akita prove");
         all_durations.push(now.elapsed());
+        if let (Some(before), Some(after)) = (faults_before, jolt_kernels::mem::minor_page_faults())
+        {
+            tracing::info!(
+                minor_page_faults = after - before,
+                "page faults during prove"
+            );
+            if std::env::var_os("JOLT_PROFILE_FAULTS").is_some() {
+                println!("prove minor page faults: {}", after - before);
+            }
+        }
         #[cfg(feature = "metal")]
         jolt_kernels::metal_batch_audit_marker("proof_end");
         last = Some(proof);

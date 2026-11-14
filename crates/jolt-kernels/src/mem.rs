@@ -35,6 +35,23 @@ fn pump_large_cache() {
     }
 }
 
+/// Page faults this process has taken that needed no I/O: first touches of
+/// fresh pages. `None` where the platform does not report them.
+pub fn minor_page_faults() -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let mut usage = core::mem::MaybeUninit::<libc::rusage>::zeroed();
+        // SAFETY: `usage` is a writable `rusage` for the call to fill.
+        let status = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
+        // SAFETY: a zero status means `getrusage` initialized the struct.
+        (status == 0).then(|| unsafe { usage.assume_init() }.ru_minflt.unsigned_abs())
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 const PURGE_MIN_LOG_T: usize = 22;
 
 /// Purge after a large allocation generation dies.
