@@ -152,6 +152,20 @@ impl RawDevice {
 
     pub(crate) fn new_private_buffer(&self, bytes: usize) -> Result<RawBuffer, MetalError> {
         let length = bytes.max(MIN_ALLOCATION);
+        // Arena storage is shared, but a wrapper without a host pointer keeps
+        // the GPU-only contract and skips a fresh allocation's preparation.
+        let placed = objc("arena buffer", || {
+            Arena::for_device(&self.raw, &self.queue)
+                .and_then(|arena| arena.allocate(&self.raw, length))
+        })?;
+        if let Some(raw) = placed {
+            let allocated = objc("private buffer length", || raw.length())?;
+            return Ok(RawBuffer {
+                raw,
+                contents: None,
+                allocated,
+            });
+        }
         let raw = objc("new private buffer", || {
             self.raw.newBufferWithLength_options(
                 length,
