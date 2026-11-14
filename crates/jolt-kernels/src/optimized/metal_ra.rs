@@ -8,7 +8,7 @@ use jolt_metal::runtime::{
 use jolt_metal::shaders::FIELD_HEADERS;
 use jolt_metal::MetalError;
 
-use super::lazy_ra::{ChunkIndexSource, LazyFoldedRa};
+use super::lazy_ra::{ChunkIndexSource, LazyFoldedRa, PairedBranchTables};
 use super::metal_rows::UploadedRows;
 
 pub(super) const CPU_TAIL_ROWS: usize = 1 << 12;
@@ -44,7 +44,8 @@ impl MetalRaFold {
         }
         let spec = spec
             .source("ra_fold.metal", include_str!("ra_fold.metal"))
-            .instantiate::<F>("ra_materialize")
+            .instantiate_with_bool::<F>("ra_materialize", "ra_materialize", false)
+            .instantiate_with_bool::<F>("ra_materialize", "ra_materialize_paired", true)
             .instantiate::<F>("ra_fold");
         let library = ShaderLibrary::compile(&device, &spec)?;
         Ok(Self { device, library })
@@ -85,12 +86,25 @@ impl MetalRaFold {
             .checked_mul(columns)
             .ok_or_else(|| Self::invalid("prefix size overflows"))?;
         let output = DeviceBuffer::<MaybeUninit<F>>::uninit(&self.device, len)?;
-        let flat: Vec<_> = tables.iter().flatten().copied().collect();
+        let paired = PairedBranchTables::fits_device_budget(tables, width, rows.prefix.len());
+        let flat: Vec<_> = if paired {
+            PairedBranchTables::new(tables)
+                .column_tables()
+                .flatten()
+                .copied()
+                .collect()
+        } else {
+            tables.iter().flatten().copied().collect()
+        };
         let tables = DeviceBuffer::from_slice(&self.device, &flat)?;
         let selectors = DeviceBuffer::from_slice(&self.device, selectors)?;
         let params = Self::params([rows.prefix.len(), prefix, width, columns, radix])?;
         self.dispatch(
-            "ra_materialize",
+            if paired {
+                "ra_materialize_paired"
+            } else {
+                "ra_materialize"
+            },
             &[
                 Binding::buffer(&rows.prefix),
                 Binding::buffer(&tables),

@@ -10,15 +10,16 @@ use super::*;
 #[test]
 fn compact_ra_rounds_match_dense_multilinears_through_handoff() {
     let gpu = MetalInstructionRa::new().unwrap();
-    let log_t = 12;
-    let cycles = 1usize << log_t;
-    for (bits, prefix, gamma, exceptional) in [
-        (4, 33, 0, false),
-        (4, 4093, 13, true),
-        (4, 4093, 13, false),
-        (4, 0, 13, false),
-        (8, 253, 13, true),
+    // The last case is long enough for paired branch tables at every lazy width.
+    for (log_t, bits, prefix, gamma, exceptional) in [
+        (12, 4, 33, 0, false),
+        (12, 4, 4093, 13, true),
+        (12, 4, 4093, 13, false),
+        (12, 4, 0, 13, false),
+        (12, 8, 253, 13, true),
+        (15, 4, 32765, 13, false),
     ] {
+        let cycles = 1usize << log_t;
         let columns = 128 / bits;
         let virtuals = columns / 4;
         let gamma = AkitaField::from_u64(gamma);
@@ -78,6 +79,7 @@ fn compact_ra_rounds_match_dense_multilinears_through_handoff() {
             device: None,
             tail_rows: 32,
             gpu: Arc::clone(&gpu.0),
+            paired_rounds: 0,
         };
         // Dense point-mass address folds, independent of lazy branch tables.
         let chunks = committed_address_chunks(&address, bits);
@@ -155,6 +157,7 @@ fn compact_ra_rounds_match_dense_multilinears_through_handoff() {
         if prefix > 4000 {
             assert!(saw_dense_bind);
         }
+        assert_eq!(kernel.paired_rounds, if log_t == 15 { 3 } else { 0 });
         assert!(
             kernel.indices.is_none(),
             "materialization releases the device source"

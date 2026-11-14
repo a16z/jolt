@@ -19,7 +19,10 @@ uint ra_fold_index(ulong4 row, uint2 selector, uint radix) {
     }
     return uint(value >> selector.y) & (radix - 1);
 }
-template <typename F>
+// With `Paired`, `tables` holds the host's PairedBranchTables: pair q of a
+// column has 17 * 17 sums at first * 17 + second, digit 16 being a cold row,
+// so one lookup covers two adjacent branches.
+template <typename F, bool Paired>
 kernel void ra_materialize(
     device const ulong4* rows [[buffer(0)]], device const F* tables [[buffer(1)]],
     device const uint2* selectors [[buffer(2)]], device F* output [[buffer(3)]],
@@ -29,13 +32,26 @@ kernel void ra_materialize(
     if (index >= count) return;
     uint row = index / p.columns, column = index % p.columns;
     F low = F::zero(), high = F::zero();
-    for (uint branch = 0; branch < p.width; branch++) {
-        ulong lo = 2ul * row * p.width + branch, hi = lo + p.width;
-        uint l = ra_fold_index(lo < p.source_rows ? rows[lo] : tail, selectors[column], p.radix);
-        uint h = ra_fold_index(hi < p.source_rows ? rows[hi] : tail, selectors[column], p.radix);
-        uint base = (column * p.width + branch) * p.radix;
-        if (l < p.radix) low = low + tables[base + l];
-        if (h < p.radix) high = high + tables[base + h];
+    if constexpr (Paired) {
+        for (uint branch = 0; branch < p.width; branch += 2) {
+            ulong lo = 2ul * row * p.width + branch, hi = lo + p.width;
+            uint l0 = ra_fold_index(lo < p.source_rows ? rows[lo] : tail, selectors[column], p.radix);
+            uint l1 = ra_fold_index(lo + 1 < p.source_rows ? rows[lo + 1] : tail, selectors[column], p.radix);
+            uint h0 = ra_fold_index(hi < p.source_rows ? rows[hi] : tail, selectors[column], p.radix);
+            uint h1 = ra_fold_index(hi + 1 < p.source_rows ? rows[hi + 1] : tail, selectors[column], p.radix);
+            uint base = (column * (p.width / 2) + branch / 2) * 289;
+            low = low + tables[base + l0 * 17 + l1];
+            high = high + tables[base + h0 * 17 + h1];
+        }
+    } else {
+        for (uint branch = 0; branch < p.width; branch++) {
+            ulong lo = 2ul * row * p.width + branch, hi = lo + p.width;
+            uint l = ra_fold_index(lo < p.source_rows ? rows[lo] : tail, selectors[column], p.radix);
+            uint h = ra_fold_index(hi < p.source_rows ? rows[hi] : tail, selectors[column], p.radix);
+            uint base = (column * p.width + branch) * p.radix;
+            if (l < p.radix) low = low + tables[base + l];
+            if (h < p.radix) high = high + tables[base + h];
+        }
     }
     output[index] = low + challenge * (high - low);
 }

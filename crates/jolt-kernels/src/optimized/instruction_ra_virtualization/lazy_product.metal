@@ -9,7 +9,9 @@ uint ra_chunk(ulong2 index, uint column, constant LazyRaParams& p) {
 }
 
 // A group owns one E_out block, so its weight is applied after reduction.
-template <typename F>
+// With `Paired`, `tables` holds the host's PairedBranchTables: one lookup
+// covers two adjacent branches of a column.
+template <typename F, bool Paired>
 kernel void lazy_ra_product(
     device const ulong4* indices [[buffer(0)]],
     device const F* tables [[buffer(1)]],
@@ -45,6 +47,19 @@ kernel void lazy_ra_product(
                 if (p.dense) {
                     low = 2 * pair < p.prefix ? dense[2 * pair * p.columns + column] : tails[column];
                     high = 2 * pair + 1 < p.prefix ? dense[(2 * pair + 1) * p.columns + column] : tails[column];
+                } else if constexpr (Paired) {
+                    for (uint branch = 0; branch < p.width; branch += 2) {
+                        ulong lo_row = 2 * pair * p.width + branch;
+                        ulong hi_row = lo_row + p.width;
+                        ulong2 lo0 = lo_row < p.prefix ? indices[lo_row].xy : tail.xy;
+                        ulong2 lo1 = lo_row + 1 < p.prefix ? indices[lo_row + 1].xy : tail.xy;
+                        ulong2 hi0 = hi_row < p.prefix ? indices[hi_row].xy : tail.xy;
+                        ulong2 hi1 = hi_row + 1 < p.prefix ? indices[hi_row + 1].xy : tail.xy;
+                        // Pair q of a column: 17 * 17 sums at first * 17 + second.
+                        uint base = (column * (p.width / 2) + branch / 2) * 289;
+                        low = low + tables[base + ra_chunk(lo0, column, p) * 17 + ra_chunk(lo1, column, p)];
+                        high = high + tables[base + ra_chunk(hi0, column, p) * 17 + ra_chunk(hi1, column, p)];
+                    }
                 } else {
                     for (uint branch = 0; branch < p.width; branch++) {
                         ulong lo_row = 2 * pair * p.width + branch;

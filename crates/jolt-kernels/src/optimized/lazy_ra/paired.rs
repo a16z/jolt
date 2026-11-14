@@ -35,10 +35,20 @@ impl<F: JoltField> PairedBranchTables<F> {
 
     /// The canonical paired-gather policy, shared with the device consumer.
     pub(crate) fn fits_budget(tables: &[Vec<F>], width: usize, prefix: usize) -> bool {
-        matches!(width, 4 | 8)
-            && tables
-                .iter()
-                .all(|table| table.len() == width * PAIR_ADDRESSES)
+        matches!(width, 4 | 8) && Self::pays_for_itself(tables, width, prefix)
+    }
+
+    /// [`Self::fits_budget`] for a device gather, which pays one table read
+    /// per branch and so also gains from pairing a two-branch set.
+    #[cfg(feature = "metal")]
+    pub(crate) fn fits_device_budget(tables: &[Vec<F>], width: usize, prefix: usize) -> bool {
+        matches!(width, 2 | 4 | 8) && Self::pays_for_itself(tables, width, prefix)
+    }
+
+    fn pays_for_itself(tables: &[Vec<F>], width: usize, prefix: usize) -> bool {
+        tables
+            .iter()
+            .all(|table| table.len() == width * PAIR_ADDRESSES)
             && Self::entries(width) <= prefix / MIN_ROWS_PER_CACHED_VALUE
     }
 

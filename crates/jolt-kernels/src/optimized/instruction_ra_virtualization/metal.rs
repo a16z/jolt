@@ -8,7 +8,7 @@ use jolt_metal::runtime::{
 use jolt_metal::shaders::FIELD_HEADERS;
 use jolt_metal::MetalError;
 
-use super::super::lazy_ra::ChunkIndexSource;
+use super::super::lazy_ra::{ChunkIndexSource, PairedBranchTables};
 use super::super::metal_ra::{DeviceRa, MetalRaFold, CPU_TAIL_ROWS};
 use super::super::metal_rows::ResidentInstructionRows;
 use super::categorical::pair_products;
@@ -27,7 +27,8 @@ impl MetalInstructionRa {
         }
         let spec = spec
             .source("lazy_product.metal", include_str!("lazy_product.metal"))
-            .instantiate::<AkitaField>("lazy_ra_product")
+            .instantiate_with_bool::<AkitaField>("lazy_ra_product", "lazy_ra_product", false)
+            .instantiate_with_bool::<AkitaField>("lazy_ra_product", "lazy_ra_paired_product", true)
             .instantiate::<AkitaField>("lazy_ra_categorical");
         let library = ShaderLibrary::compile(&device, &spec)?;
         Ok(Self(Arc::new(RaGpu {
@@ -61,6 +62,8 @@ impl PrepareKernel<AkitaField, InstructionRaVirtualization<AkitaField>> for Meta
             device: None,
             tail_rows: CPU_TAIL_ROWS,
             gpu: Arc::clone(&self.0),
+            #[cfg(test)]
+            paired_rounds: 0,
         }))
     }
 }
@@ -80,6 +83,9 @@ struct MetalInstructionRaKernel {
     tail_rows: usize,
     #[cfg_attr(feature = "allocative", allocative(skip))]
     gpu: Arc<RaGpu>,
+    /// Rounds that read paired branch tables.
+    #[cfg(test)]
+    paired_rounds: usize,
 }
 
 impl MetalInstructionRaKernel {
@@ -92,53 +98,60 @@ impl MetalInstructionRaKernel {
             pipeline: "lazy_ra_product".into(),
             reason: reason.into(),
         };
-        let (tables, width, bits, prefix, tails, columns) = if let Some(device) = &self.device {
-            (
-                &[][..],
-                0,
-                0,
-                device.prefix,
-                device.tails.as_slice(),
-                device.tails.len(),
-            )
-        } else {
-            let Some(LazyFoldedRa::Lazy {
-                tables,
-                width,
-                factors: 1,
-                prefix_len,
-                source,
-                tail,
-                ..
-            }) = self.cpu.folded_ra.as_ref()
-            else {
-                self.indices = None;
-                return Ok(None);
+        let (tables, width, bits, prefix, tails, columns, paired) =
+            if let Some(device) = &self.device {
+                (
+                    &[][..],
+                    0,
+                    0,
+                    device.prefix,
+                    device.tails.as_slice(),
+                    device.tails.len(),
+                    false,
+                )
+            } else {
+                let Some(LazyFoldedRa::Lazy {
+                    tables,
+                    width,
+                    factors: 1,
+                    prefix_len,
+                    source,
+                    tail,
+                    ..
+                }) = self.cpu.folded_ra.as_ref()
+                else {
+                    self.indices = None;
+                    return Ok(None);
+                };
+                let radix = tables.first().map_or(0, |table| table.len() / width);
+                if self.cpu.num_committed_per_virtual != 4
+                    || !matches!(*width, 1 | 2 | 4 | 8)
+                    || !matches!(radix, 16 | 256)
+                    || tables.len() * radix.ilog2() as usize > 128
+                {
+                    return Ok(None);
+                }
+                if tables.len() != source.num_columns()
+                    || tables.iter().any(|table| table.len() != width * radix)
+                {
+                    return Err(compute_error(invalid(
+                        "branch tables disagree with source geometry",
+                    )));
+                }
+                (
+                    tables.as_slice(),
+                    *width,
+                    radix.ilog2() as usize,
+                    prefix_len.div_ceil(*width),
+                    tail.as_slice(),
+                    tables.len(),
+                    PairedBranchTables::fits_device_budget(
+                        tables,
+                        *width,
+                        source.constant_suffix_start(),
+                    ),
+                )
             };
-            let radix = tables.first().map_or(0, |table| table.len() / width);
-            if self.cpu.num_committed_per_virtual != 4
-                || !matches!(*width, 1 | 2 | 4 | 8)
-                || !matches!(radix, 16 | 256)
-                || tables.len() * radix.ilog2() as usize > 128
-            {
-                return Ok(None);
-            }
-            if tables.len() != source.num_columns()
-                || tables.iter().any(|table| table.len() != width * radix)
-            {
-                return Err(compute_error(invalid(
-                    "branch tables disagree with source geometry",
-                )));
-            }
-            (
-                tables.as_slice(),
-                *width,
-                radix.ilog2() as usize,
-                prefix_len.div_ceil(*width),
-                tail.as_slice(),
-                tables.len(),
-            )
-        };
         let resident = if self.device.is_none() {
             Some(
                 self.indices
@@ -200,9 +213,19 @@ impl MetalInstructionRaKernel {
                     .iter()
                     .flat_map(|pair| pair_products(&pair[0], &pair[1]))
                     .collect()
+            } else if paired {
+                PairedBranchTables::new(tables)
+                    .column_tables()
+                    .flatten()
+                    .copied()
+                    .collect()
             } else {
                 tables.iter().flatten().copied().collect()
             };
+            #[cfg(test)]
+            {
+                self.paired_rounds += usize::from(paired);
+            }
             let placeholder = [AkitaField::zero()];
             let tables = DeviceBuffer::from_slice(
                 &self.gpu.device,
@@ -232,6 +255,8 @@ impl MetalInstructionRaKernel {
                 .library
                 .pipeline(&host_name::<AkitaField>(if categorical {
                     "lazy_ra_categorical"
+                } else if paired {
+                    "lazy_ra_paired_product"
                 } else {
                     "lazy_ra_product"
                 }))
