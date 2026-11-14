@@ -147,16 +147,16 @@ fn prepare_address_scan(
         return Ok(Box::new(input.build()));
     }
     let (host, owner) = build_projected_scan(&gpu, session, input)?;
-    if let Some(device) =
-        address::DeviceAddressScan::try_new(gpu, session, &host, minimum).map_err(compute_error)?
-    {
-        Ok(Box::new(device))
-    } else {
-        // The cycle consumer can still reuse the completed projection
-        // when address-specific admission declines.
-        owner.carry_to_next_stage(session);
-        Ok(Box::new(host))
-    }
+    let device =
+        address::DeviceAddressScan::try_new(gpu, session, &host, minimum).map_err(compute_error)?;
+    // The address scan does not hold the projection (the device scan reads its
+    // own keys), so carry it to the cycle consumer whichever scanner runs.
+    // Dropping it here would make that consumer project every row again.
+    owner.carry_to_next_stage(session);
+    Ok(match device {
+        Some(device) => Box::new(device),
+        None => Box::new(host),
+    })
 }
 
 fn build_projected_scan(
