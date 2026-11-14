@@ -209,16 +209,15 @@ fn upload<'a>(
     columns: impl Iterator<Item = &'a [AkitaField]>,
 ) -> Result<DeviceBuffer<AkitaField>, MetalError> {
     let mut buffer = DeviceBuffer::<MaybeUninit<AkitaField>>::uninit(device, len)?;
-    let mut output = buffer.write_uninit()?.iter_mut();
+    let mut output = buffer.write_uninit()?;
     for column in columns {
-        for value in column {
-            let slot = output
-                .next()
-                .ok_or_else(|| cache_error("canonical table exceeds extent"))?;
-            let _ = slot.write(*value);
-        }
+        let (slots, rest) = output
+            .split_at_mut_checked(column.len())
+            .ok_or_else(|| cache_error("canonical table exceeds extent"))?;
+        let _ = slots.write_copy_of_slice(column);
+        output = rest;
     }
-    if output.next().is_some() {
+    if !output.is_empty() {
         return Err(cache_error("canonical table does not fill extent"));
     }
     // SAFETY: every logical slot was written above, with exact length checked.
