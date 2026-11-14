@@ -21,8 +21,8 @@ inline void cached_booleanity_pair(
             uint lo = 0, hi = 0, power = 1;
             for (uint branch = 0; branch < p.width; branch++) {
                 ulong lrow = 2 * pair * p.width + branch, hrow = lrow + p.width;
-                lo += power * booleanity_index(lrow < p.prefix ? rows[lrow] : tail, selectors[column], p.radix);
-                hi += power * booleanity_index(hrow < p.prefix ? rows[hrow] : tail, selectors[column], p.radix);
+                lo += power * booleanity_index(rows, tail, lrow, p.prefix, selectors[column], p.radix);
+                hi += power * booleanity_index(rows, tail, hrow, p.prefix, selectors[column], p.radix);
                 power *= radix;
             }
             // CategoricalProducts uses first + radix * second.
@@ -38,10 +38,10 @@ inline void cached_booleanity_pair(
             F weighted_lo = F::zero(), weighted_hi = F::zero();
             for (uint branch = 0; branch < p.width; branch += 2) {
                 ulong lrow = 2 * pair * p.width + branch, hrow = lrow + p.width;
-                uint l0 = booleanity_index(lrow < p.prefix ? rows[lrow] : tail, selectors[column], p.radix);
-                uint l1 = booleanity_index(lrow + 1 < p.prefix ? rows[lrow + 1] : tail, selectors[column], p.radix);
-                uint h0 = booleanity_index(hrow < p.prefix ? rows[hrow] : tail, selectors[column], p.radix);
-                uint h1 = booleanity_index(hrow + 1 < p.prefix ? rows[hrow + 1] : tail, selectors[column], p.radix);
+                uint l0 = booleanity_index(rows, tail, lrow, p.prefix, selectors[column], p.radix);
+                uint l1 = booleanity_index(rows, tail, lrow + 1, p.prefix, selectors[column], p.radix);
+                uint h0 = booleanity_index(rows, tail, hrow, p.prefix, selectors[column], p.radix);
+                uint h1 = booleanity_index(rows, tail, hrow + 1, p.prefix, selectors[column], p.radix);
                 // PairedBranchTables uses first * radix + second.
                 uint base = column * params.states + (branch / 2) * radix * radix;
                 lo = lo + values[base + l0 * radix + l1];

@@ -39,38 +39,58 @@ kernel void lazy_ra_product(
         if (pair >= p.pairs) break;
         F row0 = F::zero(), row1 = F::zero(), row2 = F::zero(), row3 = F::zero(), row4 = F::zero();
         for (uint batch = 0; batch < p.active_virtuals; batch++) {
+            // A virtual's four columns share each row's index words, so the
+            // rows are loaded once per branch, not once per column.
+            F lows[4] = {F::zero(), F::zero(), F::zero(), F::zero()};
+            F highs[4] = {F::zero(), F::zero(), F::zero(), F::zero()};
+            if (p.dense) {
+                #pragma unroll
+                for (uint f = 0; f < 4; f++) {
+                    uint column = 4 * batch + f;
+                    lows[f] = 2 * pair < p.prefix ? dense[2 * pair * p.columns + column] : tails[column];
+                    highs[f] = 2 * pair + 1 < p.prefix ? dense[(2 * pair + 1) * p.columns + column] : tails[column];
+                }
+            } else if constexpr (Paired) {
+                // Paired tables exist for four-bit chunks only, so a virtual's
+                // four columns are sixteen adjacent bits of one index word.
+                uint shift = (p.columns - 4 - 4 * batch) * 4;
+                uint word = shift >> 6;
+                shift &= 63;
+                for (uint branch = 0; branch < p.width; branch += 2) {
+                    ulong lo_row = 2 * pair * p.width + branch;
+                    ulong hi_row = lo_row + p.width;
+                    ulong lo0 = lo_row < p.prefix ? indices[lo_row][word] : tail[word];
+                    ulong lo1 = lo_row + 1 < p.prefix ? indices[lo_row + 1][word] : tail[word];
+                    ulong hi0 = hi_row < p.prefix ? indices[hi_row][word] : tail[word];
+                    ulong hi1 = hi_row + 1 < p.prefix ? indices[hi_row + 1][word] : tail[word];
+                    #pragma unroll
+                    for (uint f = 0; f < 4; f++) {
+                        uint column = 4 * batch + f, bit = shift + (3 - f) * 4;
+                        // Pair q of a column: 17 * 17 sums at first * 17 + second.
+                        uint base = (column * (p.width / 2) + branch / 2) * 289;
+                        lows[f] = lows[f] + tables[base + (uint(lo0 >> bit) & 15u) * 17 + (uint(lo1 >> bit) & 15u)];
+                        highs[f] = highs[f] + tables[base + (uint(hi0 >> bit) & 15u) * 17 + (uint(hi1 >> bit) & 15u)];
+                    }
+                }
+            } else {
+                for (uint branch = 0; branch < p.width; branch++) {
+                    ulong lo_row = 2 * pair * p.width + branch;
+                    ulong hi_row = lo_row + p.width;
+                    ulong2 lo = lo_row < p.prefix ? indices[lo_row].xy : tail.xy;
+                    ulong2 hi = hi_row < p.prefix ? indices[hi_row].xy : tail.xy;
+                    #pragma unroll
+                    for (uint f = 0; f < 4; f++) {
+                        uint column = 4 * batch + f;
+                        uint base = (column * p.width + branch) * radix;
+                        lows[f] = lows[f] + tables[base + ra_chunk(lo, column, p)];
+                        highs[f] = highs[f] + tables[base + ra_chunk(hi, column, p)];
+                    }
+                }
+            }
             F prod0 = F::one(), prod1 = F::one(), prod2 = F::one(), prod3 = F::one(), prod4 = F::one();
             #pragma unroll
             for (uint f = 0; f < 4; f++) {
-                uint column = 4 * batch + f;
-                F low = F::zero(), high = F::zero();
-                if (p.dense) {
-                    low = 2 * pair < p.prefix ? dense[2 * pair * p.columns + column] : tails[column];
-                    high = 2 * pair + 1 < p.prefix ? dense[(2 * pair + 1) * p.columns + column] : tails[column];
-                } else if constexpr (Paired) {
-                    for (uint branch = 0; branch < p.width; branch += 2) {
-                        ulong lo_row = 2 * pair * p.width + branch;
-                        ulong hi_row = lo_row + p.width;
-                        ulong2 lo0 = lo_row < p.prefix ? indices[lo_row].xy : tail.xy;
-                        ulong2 lo1 = lo_row + 1 < p.prefix ? indices[lo_row + 1].xy : tail.xy;
-                        ulong2 hi0 = hi_row < p.prefix ? indices[hi_row].xy : tail.xy;
-                        ulong2 hi1 = hi_row + 1 < p.prefix ? indices[hi_row + 1].xy : tail.xy;
-                        // Pair q of a column: 17 * 17 sums at first * 17 + second.
-                        uint base = (column * (p.width / 2) + branch / 2) * 289;
-                        low = low + tables[base + ra_chunk(lo0, column, p) * 17 + ra_chunk(lo1, column, p)];
-                        high = high + tables[base + ra_chunk(hi0, column, p) * 17 + ra_chunk(hi1, column, p)];
-                    }
-                } else {
-                    for (uint branch = 0; branch < p.width; branch++) {
-                        ulong lo_row = 2 * pair * p.width + branch;
-                        ulong hi_row = lo_row + p.width;
-                        ulong2 lo = lo_row < p.prefix ? indices[lo_row].xy : tail.xy;
-                        ulong2 hi = hi_row < p.prefix ? indices[hi_row].xy : tail.xy;
-                        uint base = (column * p.width + branch) * radix;
-                        low = low + tables[base + ra_chunk(lo, column, p)];
-                        high = high + tables[base + ra_chunk(hi, column, p)];
-                    }
-                }
+                F low = lows[f], high = highs[f];
                 F delta = high - low;
                 F at2 = high + delta, at3 = at2 + delta;
                 if (f == 0) {
@@ -141,9 +161,9 @@ kernel void lazy_ra_categorical(
         ulong pair = ulong(group) * p.in_len + inner;
         if (pair >= p.pairs) break;
         F row0 = F::zero(), row1 = F::zero(), row2 = F::zero(), row3 = F::zero(), row4 = F::zero();
+        ulong2 lo = 2 * pair < p.prefix ? indices[2 * pair].xy : tail.xy;
+        ulong2 hi = 2 * pair + 1 < p.prefix ? indices[2 * pair + 1].xy : tail.xy;
         for (uint batch = 0; batch < p.active_virtuals; batch++) {
-            ulong2 lo = 2 * pair < p.prefix ? indices[2 * pair].xy : tail.xy;
-            ulong2 hi = 2 * pair + 1 < p.prefix ? indices[2 * pair + 1].xy : tail.xy;
             uint column = 4 * batch;
             uint llo = ra_chunk(lo, column, p) * radix + ra_chunk(lo, column + 1, p);
             uint lhi = ra_chunk(hi, column, p) * radix + ra_chunk(hi, column + 1, p);

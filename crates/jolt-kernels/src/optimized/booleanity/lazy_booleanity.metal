@@ -42,8 +42,8 @@ kernel void lazy_booleanity(
             } else {
             for (uint branch = 0; branch < p.width; branch++) {
                 ulong lo_row = 2 * pair * p.width + branch, hi_row = lo_row + p.width;
-                l = booleanity_index(lo_row < p.prefix ? rows[lo_row] : tail, selectors[column], p.radix);
-                h = booleanity_index(hi_row < p.prefix ? rows[hi_row] : tail, selectors[column], p.radix);
+                l = booleanity_index(rows, tail, lo_row, p.prefix, selectors[column], p.radix);
+                h = booleanity_index(rows, tail, hi_row, p.prefix, selectors[column], p.radix);
                 uint base = (column * p.width + branch) * p.radix;
                 if (l < p.radix) lo = lo + tables[base + l];
                 if (h < p.radix) hi = hi + tables[base + h];
