@@ -485,6 +485,10 @@ impl CycleState {
 }
 
 impl ProveRounds<AkitaField> for MetalCycle {
+    fn concurrent(&mut self) -> Option<&mut (dyn ProveRounds<AkitaField> + Send)> {
+        Some(self)
+    }
+
     fn num_rounds(&self) -> usize {
         self.cpu.as_ref().map_or_else(
             || self.state.as_ref().map_or(0, |s| s.progress.total()),

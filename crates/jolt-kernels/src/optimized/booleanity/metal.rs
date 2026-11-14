@@ -667,6 +667,10 @@ impl MetalBooleanityKernel {
     }
 }
 impl ProveRounds<AkitaField> for MetalBooleanityKernel {
+    fn concurrent(&mut self) -> Option<&mut (dyn ProveRounds<AkitaField> + Send)> {
+        Some(self)
+    }
+
     fn num_rounds(&self) -> usize {
         self.cpu.num_rounds()
     }
