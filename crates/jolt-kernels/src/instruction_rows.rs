@@ -16,6 +16,8 @@ use jolt_witness::{
     stream_witnesses, JoltWitnessPlane, RandomAccessRows, StreamConsumer, WitnessBundle,
     WitnessError,
 };
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 
 use crate::constant_suffix::ConstantSuffix;
 use crate::{KernelError, ProofSession};
@@ -123,6 +125,15 @@ impl InstructionCycleRow {
     }
 
     #[inline]
+    /// The largest [`Self::bytecode_pc`] among `rows`; zero for none.
+    pub(crate) fn max_bytecode_pc(rows: &[Self]) -> usize {
+        #[cfg(feature = "parallel")]
+        let max = rows.par_iter().map(Self::bytecode_pc).max();
+        #[cfg(not(feature = "parallel"))]
+        let max = rows.iter().map(Self::bytecode_pc).max();
+        max.unwrap_or(0)
+    }
+
     pub(crate) fn bytecode_pc(&self) -> usize {
         (self.packed_pc_and_flags & PACKED_PC_MASK) as usize
     }
@@ -449,6 +460,32 @@ impl PendingRows {
     /// The first call decides; later ones are ignored.
     pub(crate) fn publish(&self, rows: Option<&Arc<ConstantSuffix<InstructionCycleRow>>>) {
         let _ = self.0.set(rows.map_or_else(Weak::new, Arc::downgrade));
+    }
+}
+
+/// The largest bytecode index among the rows collected beside the commitment.
+/// The bytecode read-RAF preparation checks its address domain against it
+/// instead of walking the rows again in front of its first device pass.
+#[cfg(feature = "metal")]
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+pub(crate) struct BytecodePcBound {
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    rows: Weak<ConstantSuffix<InstructionCycleRow>>,
+    max: usize,
+}
+
+#[cfg(feature = "metal")]
+impl BytecodePcBound {
+    pub(crate) fn of(rows: &Arc<ConstantSuffix<InstructionCycleRow>>) -> Self {
+        Self {
+            rows: Arc::downgrade(rows),
+            max: InstructionCycleRow::max_bytecode_pc(rows.representatives()),
+        }
+    }
+
+    /// The bound, when it was taken over exactly `rows`.
+    pub(crate) fn over(&self, rows: &Arc<ConstantSuffix<InstructionCycleRow>>) -> Option<usize> {
+        std::ptr::eq(self.rows.as_ptr(), Arc::as_ptr(rows)).then_some(self.max)
     }
 }
 

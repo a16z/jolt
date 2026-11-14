@@ -5,7 +5,9 @@ use jolt_openings::CommitmentScheme;
 use std::sync::Arc;
 use std::thread::Builder;
 
-use crate::instruction_rows::{InstructionCycleRow, PendingInstructionRows, PendingRows};
+use crate::instruction_rows::{
+    BytecodePcBound, InstructionCycleRow, PendingInstructionRows, PendingRows,
+};
 use crate::optimized::booleanity::metal::MetalBooleanity;
 use crate::optimized::bytecode_read_raf::metal::{
     launch_early_increments, EarlyBytecodeIncrements, MetalBytecodeReadRafAddress,
@@ -168,7 +170,9 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> CommitWitness<AkitaField, PCS>
                             InstructionCycleRow::collect_for_commit(witness, cycles, bytes)
                         })?;
                         published.0.publish(Some(&rows));
-                        Ok::<_, KernelError<AkitaField>>((rows, source))
+                        // Off the commitment's path: the rows are published.
+                        let pc_bound = BytecodePcBound::of(&rows);
+                        Ok::<_, KernelError<AkitaField>>((rows, source, pc_bound))
                     });
                 if worker.is_err() {
                     pending.publish(None);
@@ -246,8 +250,9 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> CommitWitness<AkitaField, PCS>
             };
             let committed = committed?;
             if let Some(rows) = rows {
-                let (rows, source) = rows?;
+                let (rows, source, pc_bound) = rows?;
                 InstructionCycleRow::park_prepared(session, rows, source);
+                session.park(pc_bound);
             }
             let (source, columns) = captured?;
             if let Some(source) = source {
