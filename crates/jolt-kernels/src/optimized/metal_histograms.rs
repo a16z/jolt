@@ -26,9 +26,12 @@ use crate::{KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKern
 type F = AkitaField;
 const THREADS: usize = 256;
 const RADIX: usize = 256;
-const TILE: usize = 3;
+/// Byte columns one pass over the rows accumulates: 6 * 256 bins of five
+/// words are 30,720 bytes of threadgroup memory.
+const TILE: usize = 6;
 const MAX_BLOCKS: usize = 4096;
-const BUDGET: usize = 64 << 20;
+/// Covers the partials of a full tile over `MAX_BLOCKS` blocks (96 MiB).
+const BUDGET: usize = 112 << 20;
 const MIN_PREFIX: usize = 1 << 16;
 const KERNELS: [&str; 2] = ["onehot_histogram_tile", "onehot_histogram_finalize"];
 
@@ -129,6 +132,7 @@ impl MetalHistogramAddress {
                 "one_hot_selectors.metal",
                 include_str!("one_hot_selectors.metal"),
             )
+            .source("histogram_tile", &format!("#define HISTOGRAM_TILE {TILE}"))
             .source(
                 "metal_histograms.metal",
                 include_str!("metal_histograms.metal"),
