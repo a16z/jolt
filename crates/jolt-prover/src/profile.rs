@@ -1299,6 +1299,9 @@ fn prove_workload(
         .unwrap_or(1);
     let mut all_durations = Vec::with_capacity(proofs);
     let mut last = None;
+    // Only the proof's own tables go to a reserved host region, not the trace.
+    #[cfg(unix)]
+    jolt_kernels::mem::retained::RetainedLarge::set_active(true);
     for _ in 0..proofs {
         let faults_before = jolt_kernels::mem::minor_page_faults();
         drop(last.take());
@@ -1328,6 +1331,8 @@ fn prove_workload(
         jolt_kernels::metal_batch_audit_marker("proof_end");
         last = Some(proof);
     }
+    #[cfg(unix)]
+    jolt_kernels::mem::retained::RetainedLarge::set_active(false);
     let proof = last.expect("at least one proof");
     let duration = all_durations[0];
 

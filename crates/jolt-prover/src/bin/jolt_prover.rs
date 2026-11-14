@@ -11,6 +11,13 @@
 use clap::{Parser, Subcommand};
 use jolt_prover::profile::{BenchmarkArgs, PrepareArgs, ProfileArgs};
 
+/// Places the largest host allocations in a region reserved by
+/// `JOLT_HOST_ARENA_GIB`; without that variable it is the system allocator.
+#[cfg(unix)]
+#[global_allocator]
+static ALLOCATOR: jolt_kernels::mem::retained::RetainedLarge =
+    jolt_kernels::mem::retained::RetainedLarge;
+
 #[derive(Parser)]
 #[command(name = "jolt-prover", about = "Modular Jolt prover telemetry harness")]
 struct Cli {
@@ -34,6 +41,13 @@ enum Command {
     reason = "the CLI reports a rejected run on stderr"
 )]
 fn main() {
+    #[cfg(unix)]
+    if let Some(gib) = std::env::var("JOLT_HOST_ARENA_GIB")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+    {
+        let _reserved = jolt_kernels::mem::retained::RetainedLarge::reserve(gib << 30);
+    }
     let cli = Cli::parse();
     match cli.command {
         Command::Prepare(args) => jolt_prover::profile::prepare(&args),

@@ -2,6 +2,9 @@
 
 use std::sync::OnceLock;
 
+#[cfg(unix)]
+pub mod retained;
+
 /// Queue destruction on Rayon; without parallel execution, drop on the caller.
 pub fn drop_in_background_thread<T: Send + 'static>(data: T) {
     #[cfg(feature = "parallel")]
