@@ -6,7 +6,8 @@ use super::*;
 
 mod aliases;
 
-pub(super) const KERNELS: [&str; 4] = [
+pub(super) const KERNELS: [&str; 5] = [
+    "address_keys",
     "address_cache",
     "address_histogram",
     "address_combine",
@@ -99,9 +100,11 @@ fn suffix_opcode(suffix: Suffixes) -> u32 {
 pub(super) struct DeviceAddressScan {
     #[cfg_attr(feature = "allocative", allocative(skip))]
     gpu: Arc<ReadRafGpu>,
-    rows: Arc<ResidentInstructionRows>,
     #[cfg_attr(feature = "allocative", allocative(skip))]
     records: DeviceBuffer<[u32; 2]>,
+    /// Each record's 128-bit address key, in record order.
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    keys: DeviceBuffer<[u64; 2]>,
     #[cfg_attr(feature = "allocative", allocative(skip))]
     weights: DeviceBuffer<AkitaField>,
     #[cfg_attr(feature = "allocative", allocative(skip))]
@@ -321,9 +324,6 @@ impl DeviceAddressScan {
         }
         let rows = ResidentInstructionRows::shared(session, &host.rows)
             .map_err(|error| invalid(&error.to_string()))?;
-        // Upload the shared prefix once. Its explicit tail represents the final
-        // aggregate, including the last physical row in a full-prefix domain.
-        drop(rows.resident(&gpu.device)?);
         let device = &gpu.device;
         // The layout contains only existing coalesced offsets. Allocate exactly
         // their live extent, then initialize disjoint destinations directly;
@@ -363,6 +363,36 @@ impl DeviceAddressScan {
         // these types have no padding. No GPU use occurred during host writes.
         let (records, weights) = unsafe { (records.assume_init()?, weights.assume_init()?) };
         drop(fill_span);
+        // Upload the shared prefix once. Its explicit tail represents the final
+        // aggregate, including the last physical row in a full-prefix domain.
+        let keys = {
+            let _span = tracing::info_span!("metal_read_raf_address_keys").entered();
+            let owner = rows.resident(device)?;
+            let resident = owner
+                .as_ref()
+                .ok_or_else(|| invalid("missing address row owner"))?;
+            let mut params = [0u32; 9];
+            params[0] = u32_len(representatives)?;
+            params[1] = u32_len(resident.prefix.len())?;
+            let keys = DeviceBuffer::<MaybeUninit<[u64; 2]>>::uninit(device, representatives)?;
+            let mut batch = Batch::new(device)?;
+            dispatch(
+                &gpu,
+                &mut batch,
+                "address_keys",
+                &[
+                    Binding::buffer(&records),
+                    Binding::buffer(&resident.prefix),
+                    Binding::value(&resident.tail),
+                    Binding::value(&params),
+                    Binding::buffer(&keys),
+                ],
+                representatives,
+            )?;
+            let _ = batch.commit_and_wait()?;
+            // SAFETY: the completed dispatch wrote one key for every record.
+            unsafe { keys.assume_init()? }
+        };
         let cache_meta = DeviceBuffer::from_slice(
             device,
             if cache_meta.is_empty() {
@@ -390,8 +420,8 @@ impl DeviceAddressScan {
             .transpose()?;
         Ok(Some(Self {
             gpu,
-            rows,
             records,
+            keys,
             weights,
             cache_meta,
             cache_values,
@@ -453,13 +483,10 @@ impl DeviceAddressScan {
                 previous
             },
         )?;
-        let owner = self.rows.resident(&self.gpu.device)?;
-        let rows = owner
-            .as_ref()
-            .ok_or_else(|| invalid("missing address row owner"))?;
         let params = [
             u32_len(self.records.len())?,
-            u32_len(rows.prefix.len())?,
+            // Only the key build reads the row prefix length.
+            0,
             u32_len(request.suffix_len)?,
             u32_len(request.upper_suffix_bits)?,
             u32::from(request.condense.is_some()),
@@ -470,10 +497,8 @@ impl DeviceAddressScan {
         ];
         let mut batch = Batch::new(&self.gpu.device)?;
         let cache_bindings = [
-            Binding::buffer(&self.records),
+            Binding::buffer(&self.keys),
             Binding::buffer(&self.weights),
-            Binding::buffer(&rows.prefix),
-            Binding::value(&rows.tail),
             Binding::buffer(&previous),
             Binding::value(&params),
             Binding::buffer(&self.cache_meta),
@@ -510,8 +535,7 @@ impl DeviceAddressScan {
             let histogram_bindings = [
                 Binding::buffer(&self.records),
                 Binding::buffer(&self.weights),
-                Binding::buffer(&rows.prefix),
-                Binding::value(&rows.tail),
+                Binding::buffer(&self.keys),
                 Binding::buffer(&self.cache_meta),
                 Binding::buffer(jobs),
                 Binding::buffer(&self.partials),
@@ -526,9 +550,7 @@ impl DeviceAddressScan {
                     &mut batch,
                     "address_histogram_classify",
                     &[
-                        Binding::buffer(&self.records),
-                        Binding::buffer(&rows.prefix),
-                        Binding::value(&rows.tail),
+                        Binding::buffer(&self.keys),
                         Binding::buffer(jobs),
                         Binding::value(&params),
                         Binding::buffer(choices),
@@ -609,7 +631,6 @@ impl DeviceAddressScan {
         )?;
         let gpu_time = batch.commit_and_wait()?;
         let _ = span.record("gpu_s", gpu_time.as_secs_f64());
-        drop(owner);
         let fields = self.output.read()?;
         let get = |lane| fields[lane * CHUNK_SIZE..(lane + 1) * CHUNK_SIZE].to_vec();
         let raf = RafSums {
