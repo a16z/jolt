@@ -138,14 +138,72 @@ impl<F: JoltField> PrepareKernel<F, RegistersClaimReduction<F>>
         let values = BundleStore::<RegisterValuesRow>::resolve(witness, cycles)?;
         let access = values.access();
         let prefix_cycles = access.constant_suffix_start(cycles)?;
+        let gamma = inputs.challenges.gamma;
+        let gamma_sq = gamma * gamma;
+
+        Ok(Box::new(ClaimReductionKernel {
+            log_t,
+            prefix_cycles,
+            gamma,
+            gamma_sq,
+            tau: tau.to_vec(),
+            values,
+            phase: Phase::PrefixSuffix {
+                p: Vec::new(),
+                q: Vec::new(),
+            },
+            built: false,
+            challenges: RoundChallenges::new(log_t),
+        }))
+    }
+}
+
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+enum Phase<F> {
+    /// First half of the rounds: the P·Q buffers over the prefix variables.
+    PrefixSuffix { p: Vec<F>, q: Vec<F> },
+    /// Remaining rounds: the eq table and the three value columns, dense.
+    Dense {
+        eq: Vec<F>,
+        rd_write_value: Vec<F>,
+        rs1_value: Vec<F>,
+        rs2_value: Vec<F>,
+    },
+}
+
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+struct ClaimReductionKernel<F: JoltField> {
+    log_t: usize,
+    prefix_cycles: usize,
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    gamma: F,
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    gamma_sq: F,
+    tau: Vec<F>,
+    values: BundleStore<RegisterValuesRow>,
+    phase: Phase<F>,
+    /// False until the first round builds the `P`·`Q` buffers. Deferring that
+    /// scan out of `prepare` lets a round scheduler run it while other members
+    /// of the batch wait on a device.
+    built: bool,
+    challenges: RoundChallenges<F>,
+}
+
+impl<F: JoltField> ClaimReductionKernel<F> {
+    fn build_prefix_suffix(&mut self) -> Result<(), WitnessError> {
+        if self.built {
+            return Ok(());
+        }
+        self.built = true;
+        let (log_t, prefix_cycles) = (self.log_t, self.prefix_cycles);
+        let (gamma, gamma_sq) = (self.gamma, self.gamma_sq);
+        let tau = self.tau.as_slice();
+        let cycles = 1usize << log_t;
+        let access = self.values.access();
         let tail = access
             .row(prefix_cycles.min(cycles - 1))?
             .0
             .map(F::from_u64);
-
-        let gamma = inputs.challenges.gamma;
-        let gamma_sq = gamma * gamma;
-
         let (tau_hi, tau_lo) = tau.split_at(suffix_vars(log_t));
         let prefix_vars = tau_lo.len();
         let p = EqPolynomial::<F>::evals(tau_lo, None);
@@ -199,48 +257,10 @@ impl<F: JoltField> PrepareKernel<F, RegistersClaimReduction<F>>
         q.chunks_mut(BLOCK)
             .enumerate()
             .try_for_each(build_q_block)?;
-
-        Ok(Box::new(ClaimReductionKernel {
-            log_t,
-            prefix_cycles,
-            gamma,
-            gamma_sq,
-            tau: tau.to_vec(),
-            values,
-            phase: Phase::PrefixSuffix { p, q },
-            challenges: RoundChallenges::new(log_t),
-        }))
+        self.phase = Phase::PrefixSuffix { p, q };
+        Ok(())
     }
-}
 
-#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-enum Phase<F> {
-    /// First half of the rounds: the P·Q buffers over the prefix variables.
-    PrefixSuffix { p: Vec<F>, q: Vec<F> },
-    /// Remaining rounds: the eq table and the three value columns, dense.
-    Dense {
-        eq: Vec<F>,
-        rd_write_value: Vec<F>,
-        rs1_value: Vec<F>,
-        rs2_value: Vec<F>,
-    },
-}
-
-#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-struct ClaimReductionKernel<F: JoltField> {
-    log_t: usize,
-    prefix_cycles: usize,
-    #[cfg_attr(feature = "allocative", allocative(skip))]
-    gamma: F,
-    #[cfg_attr(feature = "allocative", allocative(skip))]
-    gamma_sq: F,
-    tau: Vec<F>,
-    values: BundleStore<RegisterValuesRow>,
-    phase: Phase<F>,
-    challenges: RoundChallenges<F>,
-}
-
-impl<F: JoltField> ClaimReductionKernel<F> {
     fn transition_to_dense(&mut self) -> Result<(), WitnessError> {
         let bound = self.challenges.bound();
         let r_prefix: Vec<F> = self.challenges.as_slice().iter().rev().copied().collect();
@@ -342,6 +362,10 @@ impl<F: JoltField> ProveRounds<F> for ClaimReductionKernel<F> {
         _round: usize,
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+        self.build_prefix_suffix()
+            .map_err(|_| SumcheckError::MissingEvaluationSource {
+                kind: "register values row",
+            })?;
         if let Some(challenge) = bind {
             self.bind(challenge)?;
         }
