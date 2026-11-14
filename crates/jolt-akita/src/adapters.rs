@@ -404,9 +404,15 @@ impl AkitaProverSetup {
             AkitaOneHotFamily,
         ) -> Result<Arc<dyn TraceOneHotComputeKernel>, AkitaError>,
     ) -> Result<Self, OpeningsError> {
-        let expanded = Arc::clone(&self.one_hot_backend()?.0.expanded);
-        self.trace_compute_kernel =
-            Some(create(expanded, self.verifier.one_hot_family()).map_err(akita_error)?);
+        let (prover, backend) = self.one_hot_backend()?;
+        let kernel = create(Arc::clone(&prover.expanded), self.verifier.one_hot_family())
+            .map_err(akita_error)?;
+        if let Some(packed) = Arc::clone(&kernel).packed_digit_commit_kernel() {
+            // Clones of this setup share the backend, which keeps the first
+            // kernel prepared for its matrix.
+            let _ = backend.install_packed_digit_commit(packed);
+        }
+        self.trace_compute_kernel = Some(kernel);
         Ok(self)
     }
 

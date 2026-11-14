@@ -12,7 +12,7 @@ use akita_metal::onehot_ntt::{DeviceOneHotNttKey, OneHotNttWorkspace, SharedKeyN
 use akita_metal::onehot_packing::{OneHotPackingShape, OneHotPackingWorkspace};
 use akita_metal::onehot_panel::{self, OneHotPanelWorkspace, RawDeviceOneHotPanelKey};
 use akita_metal::{AkitaMetal, AkitaMetalError};
-use akita_pcs::custom_source::CommitInnerPlan;
+use akita_pcs::custom_source::{CommitInnerPlan, PackedDigitCommitKernel};
 use akita_types::{AkitaExpandedSetup, RingVec};
 use jolt_akita::{
     AkitaField, AkitaOneHotFamily, DenseCommitKernel, TraceOneHotComputeKernel,
@@ -24,7 +24,7 @@ use jolt_metal::runtime::DeviceBuffer;
 mod dense;
 mod timestamps;
 mod windows;
-use dense::DenseCompute;
+use dense::{DenseCompute, PackedCompute};
 use timestamps::CommitSampling;
 use windows::WindowStream;
 
@@ -278,6 +278,14 @@ impl MetalTraceCompute {
 impl TraceOneHotComputeKernel for MetalTraceCompute {
     fn dense_commit_kernel(self: Arc<Self>) -> Option<Arc<dyn DenseCommitKernel>> {
         Some(Arc::new(DenseCompute {
+            shared: Arc::clone(&self.shared),
+        }))
+    }
+
+    fn packed_digit_commit_kernel(
+        self: Arc<Self>,
+    ) -> Option<Arc<dyn PackedDigitCommitKernel<AkitaField>>> {
+        Some(Arc::new(PackedCompute {
             shared: Arc::clone(&self.shared),
         }))
     }

@@ -1,6 +1,9 @@
 use super::{compute_error, MetalTraceSetup};
 use akita_error::AkitaError;
-use akita_pcs::custom_source::{CommitInnerPlan, DecomposeFoldPlan};
+use akita_metal::dense::packed::{self, PackedDigits};
+use akita_pcs::custom_source::{
+    CommitInnerPlan, DecomposeFoldPlan, PackedDigitCommitKernel, PackedDigitSlice,
+};
 use akita_types::{AkitaExpandedSetup, RingVec};
 use jolt_akita::{AkitaField, DenseCommitKernel};
 use std::{
@@ -75,5 +78,60 @@ impl DenseCommitKernel for DenseCompute {
         )
         .map_err(compute_error)?;
         RingVec::from_coeffs_with_ring_dim(output, 512)
+    }
+}
+
+/// Below this many rings the host commits a recursive witness faster than
+/// the device prepares its key.
+const MIN_PACKED_RINGS: usize = 1 << 14;
+
+pub(super) struct PackedCompute {
+    pub(super) shared: Arc<MetalTraceSetup>,
+}
+impl Debug for PackedCompute {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        f.debug_struct("MetalPackedCompute").finish_non_exhaustive()
+    }
+}
+impl PackedDigitCommitKernel<AkitaField> for PackedCompute {
+    fn commit(
+        &self,
+        expanded: &AkitaExpandedSetup<AkitaField>,
+        digits: PackedDigitSlice<'_>,
+        plan: &CommitInnerPlan,
+    ) -> Result<Option<Vec<AkitaField>>, AkitaError> {
+        let (rows, width) = (plan.n_a, plan.num_positions_per_block);
+        if plan.ring_dimension != 512
+            || plan.num_digits_inner != 1
+            || digits.len / 512 < MIN_PACKED_RINGS
+            || !std::ptr::eq(expanded, self.shared.expanded.as_ref())
+            || !packed::supports(rows, width, digits.abs_bound)
+        {
+            return Ok(None);
+        }
+        let Some(matrix) = rows
+            .checked_mul(width)
+            .and_then(|rings| rings.checked_mul(512))
+            .and_then(|fields| expanded.shared_matrix().as_field_slice().get(..fields))
+        else {
+            return Ok(None);
+        };
+        packed::commit(
+            &self.shared.metal,
+            matrix,
+            rows,
+            width,
+            plan.num_live_blocks,
+            PackedDigits {
+                storage: digits.storage,
+                bit_width: digits.bit_width,
+                first: digits.first,
+                stored: digits.stored,
+                len: digits.len,
+                abs_bound: digits.abs_bound,
+            },
+        )
+        .map(Some)
+        .map_err(compute_error)
     }
 }

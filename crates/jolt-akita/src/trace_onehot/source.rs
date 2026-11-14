@@ -8,8 +8,9 @@ use akita_error::AkitaError;
 use akita_pcs::custom_source::{
     AvailablePolynomialTypes, BackendKindId, CommitInnerPlan, CommitSourceClass,
     CommitSourceDescriptor, CommitmentSource, ExternalInnerCommitmentCapability,
-    PolynomialRepresentation, PolynomialTypeSelection, PreparedExternalInnerCommitment,
-    RootOpeningSource, RootPolyMeta, RootPolyShape, SourceCoefficients,
+    PackedDigitCommitKernel, PolynomialRepresentation, PolynomialTypeSelection,
+    PreparedExternalInnerCommitment, RootOpeningSource, RootPolyMeta, RootPolyShape,
+    SourceCoefficients,
 };
 use akita_types::{AkitaExpandedSetup, RingVec};
 use jolt_claims::protocols::jolt::lattice::strategy::MAX_ONE_HOT_TRACE_COLUMNS;
@@ -92,6 +93,14 @@ pub trait TraceOneHotRows: Send + Sync + 'static {
 pub trait TraceOneHotComputeKernel: Debug + Send + Sync {
     /// Supplies optional dense arithmetic for the same setup owner.
     fn dense_commit_kernel(self: Arc<Self>) -> Option<Arc<dyn DenseCommitKernel>> {
+        None
+    }
+
+    /// Supplies optional arithmetic for the inner commitments of the same
+    /// setup owner's recursive witnesses.
+    fn packed_digit_commit_kernel(
+        self: Arc<Self>,
+    ) -> Option<Arc<dyn PackedDigitCommitKernel<AkitaField>>> {
         None
     }
 
