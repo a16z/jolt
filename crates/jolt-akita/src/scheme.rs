@@ -3,7 +3,7 @@ use crate::dense_compute::DenseComputeSource;
 use crate::AkitaOneHotFamily;
 use crate::{AkitaScheduleArtifacts, AkitaVerificationContext, DenseCommitKernel};
 use akita_config::{CommitmentConfig, TrustedScheduleCatalog};
-use akita_params::PrecommittedGroupProfiles;
+use akita_params::{GroupCommitPhaseParams, PolynomialGroupLayout, PrecommittedGroupProfiles};
 use akita_pcs::custom_source::RootPolyMeta;
 use akita_pcs::{AkitaError, CommitOutput, CpuBackend, GroupContext, SourceHandle};
 use akita_transcript::TranscriptSponge;
@@ -35,6 +35,7 @@ use crate::configs::AkitaChunkProfile;
 use crate::deferred::SetupMode;
 use crate::native_batching::{AkitaNativeBatchPolynomials, AkitaNativeBatching};
 use crate::one_hot_family::with_one_hot_family;
+use crate::schedule_registry::dense_group_profile;
 use crate::trace_onehot::{TraceOneHotColumn, TraceOneHotRows};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +83,28 @@ pub trait TraceOneHotCommitment: CommitmentScheme {
         rows: Arc<dyn TraceOneHotRows>,
         group_hints: &[&Self::OpeningHint],
     ) -> Result<(Self::Output, Self::OpeningHint), OpeningsError>;
+
+    /// [`Self::commit_trace_one_hot`] for a trace whose last auxiliary group is
+    /// a bounded dense object of `bounded_num_vars` variables that need not be
+    /// committed yet. The trace commitment depends on an auxiliary group only
+    /// through its commit profile, which the setup fixes from the object's
+    /// size, so a caller may commit the two concurrently. The caller must pass
+    /// the object's hint to [`Self::check_bounded_group`] once it exists.
+    fn commit_trace_one_hot_before_bounded(
+        setup: &Self::ProverSetup,
+        layout_digest: [u8; 32],
+        rows: Arc<dyn TraceOneHotRows>,
+        group_hints: &[&Self::OpeningHint],
+        bounded_num_vars: usize,
+    ) -> Result<(Self::Output, Self::OpeningHint), OpeningsError>;
+
+    /// Rejects a bounded dense object whose commitment does not have the
+    /// profile [`Self::commit_trace_one_hot_before_bounded`] assumed for it.
+    fn check_bounded_group(
+        setup: &Self::ProverSetup,
+        bounded_num_vars: usize,
+        hint: &Self::OpeningHint,
+    ) -> Result<(), OpeningsError>;
 
     /// Releases backend state that can be rebuilt before the opening proof.
     fn release_post_commit_residency(setup: &Self::ProverSetup) -> Result<(), OpeningsError>;
@@ -237,8 +260,33 @@ impl AkitaScheme {
         let profiles = if group_hints.is_empty() {
             None
         } else {
-            Some(Self::group_profiles(setup, group_hints)?)
+            Some(Self::group_profiles(setup, group_hints, None)?)
         };
+        Self::commit_trace_one_hot_against(setup, layout_digest, rows, profiles)
+    }
+
+    /// The commit profile of a bounded dense object of `num_vars` variables.
+    fn bounded_object_profile(
+        setup: &AkitaProverSetup,
+        num_vars: usize,
+    ) -> Result<GroupCommitPhaseParams, OpeningsError> {
+        let scheme = setup
+            .schedule_artifacts
+            .bounded_dense_scheme()
+            .map_err(invalid_setup)?;
+        dense_group_profile(
+            scheme.schedules().catalog(),
+            PolynomialGroupLayout::new(num_vars, 1),
+        )
+        .map_err(akita_error)
+    }
+
+    fn commit_trace_one_hot_against(
+        setup: &AkitaProverSetup,
+        layout_digest: [u8; 32],
+        rows: Arc<dyn TraceOneHotRows>,
+        profiles: Option<PrecommittedGroupProfiles>,
+    ) -> Result<(AkitaCommitment, AkitaProverHint), OpeningsError> {
         let mut source = TraceOneHotColumn::new(
             setup.one_hot_k(),
             AKITA_SOURCE_RING_DIMENSION,
@@ -303,19 +351,21 @@ impl AkitaScheme {
 
     /// Freezes the ordered group profiles the final trace group commits
     /// against. Order is the caller's canonical role order; the backend keys the
-    /// grouped row on this exact sequence.
+    /// grouped row on this exact sequence. `trailing` is the profile of one
+    /// further group, after those of `group_hints`, that has no hint yet.
     fn group_profiles(
         setup: &AkitaProverSetup,
         group_hints: &[&AkitaProverHint],
+        trailing: Option<&GroupCommitPhaseParams>,
     ) -> Result<PrecommittedGroupProfiles, OpeningsError> {
-        if group_hints.is_empty() {
+        if group_hints.is_empty() && trailing.is_none() {
             return Err(invalid_batch(
                 "Akita grouped trace opening requires at least one auxiliary group",
             ));
         }
         let required = group_hints
             .len()
-            .checked_add(1)
+            .checked_add(1 + usize::from(trailing.is_some()))
             .ok_or_else(|| invalid_batch("Akita auxiliary group count overflows"))?;
         if setup.max_total_batch_polys() < required {
             return Err(invalid_batch(format!(
@@ -338,6 +388,7 @@ impl AkitaScheme {
             })?;
             profiles.push(*auxiliary_group.profile());
         }
+        profiles.extend(trailing.copied());
         PrecommittedGroupProfiles::from_profiles(profiles).map_err(akita_error)
     }
 
@@ -449,6 +500,37 @@ impl TraceOneHotCommitment for AkitaScheme {
         group_hints: &[&Self::OpeningHint],
     ) -> Result<(Self::Output, Self::OpeningHint), OpeningsError> {
         Self::commit_trace_one_hot(setup, layout_digest, rows, group_hints)
+    }
+
+    fn commit_trace_one_hot_before_bounded(
+        setup: &Self::ProverSetup,
+        layout_digest: [u8; 32],
+        rows: Arc<dyn TraceOneHotRows>,
+        group_hints: &[&Self::OpeningHint],
+        bounded_num_vars: usize,
+    ) -> Result<(Self::Output, Self::OpeningHint), OpeningsError> {
+        let bounded = Self::bounded_object_profile(setup, bounded_num_vars)?;
+        let profiles = Self::group_profiles(setup, group_hints, Some(&bounded))?;
+        Self::commit_trace_one_hot_against(setup, layout_digest, rows, Some(profiles))
+    }
+
+    fn check_bounded_group(
+        setup: &Self::ProverSetup,
+        bounded_num_vars: usize,
+        hint: &Self::OpeningHint,
+    ) -> Result<(), OpeningsError> {
+        let assumed = Self::bounded_object_profile(setup, bounded_num_vars)?;
+        if hint
+            .backend
+            .as_ref()
+            .is_some_and(|(group, _)| *group.profile() == assumed)
+        {
+            Ok(())
+        } else {
+            Err(invalid_batch(
+                "bounded object was not committed under the profile its trace commitment assumed",
+            ))
+        }
     }
 
     fn release_post_commit_residency(setup: &Self::ProverSetup) -> Result<(), OpeningsError> {

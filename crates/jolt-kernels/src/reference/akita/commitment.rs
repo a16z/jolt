@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use jolt_akita::{TraceOneHotCommitment, TraceOneHotRows};
+use jolt_claims::protocols::jolt::lattice::increments::FusedIncLayout;
 use jolt_field::JoltField;
 use jolt_openings::{CommitmentScheme, GroupSetupMetadata, TransparentObjectSetup};
 use jolt_witness::JoltWitnessPlane;
@@ -40,29 +41,51 @@ where
             request.shape().log_t,
             assembled.increments.clone(),
         )?;
-        let fused_inc = super::increments::commit_fused_inc::<F, PCS>(
-            request.setup(),
-            request.shape().log_t,
-            witness,
-            prepared.as_deref(),
-        )?;
+        #[cfg_attr(not(feature = "field-inline"), expect(unused_mut))]
         let mut group_hints = request.precommitted_hints().to_vec();
         #[cfg(feature = "field-inline")]
         group_hints.push(&field_inc.hint);
-        group_hints.push(&fused_inc.hint);
-        let precommitted_hints = group_hints.as_slice();
         #[cfg(feature = "metal")]
         let mut request = request;
         #[cfg(feature = "metal")]
         request.start_trace_commit();
-        let committed = PCS::commit_trace_one_hot(
-            request.setup(),
-            request.plan().layout_digest(),
-            Arc::clone(&assembled.rows) as Arc<dyn TraceOneHotRows>,
-            precommitted_hints,
-        );
+        let log_t = request.shape().log_t;
+        let fused_num_vars = FusedIncLayout::new(log_t).num_vars();
+        let setup = request.setup();
+        let commit_fused = || {
+            super::increments::commit_fused_inc::<F, PCS>(
+                setup,
+                log_t,
+                witness,
+                prepared.as_deref(),
+            )
+        };
+        let commit_trace = || {
+            PCS::commit_trace_one_hot_before_bounded(
+                request.setup(),
+                request.plan().layout_digest(),
+                Arc::clone(&assembled.rows) as Arc<dyn TraceOneHotRows>,
+                &group_hints,
+                fused_num_vars,
+            )
+        };
+        // The trace commitment needs only the increment object's profile, so
+        // the two commitments run side by side.
+        #[cfg(feature = "parallel")]
+        let (fused_inc, committed) = std::thread::scope(|scope| {
+            let fused = scope.spawn(commit_fused);
+            let committed = commit_trace();
+            let fused = fused
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            (fused, committed)
+        });
+        #[cfg(not(feature = "parallel"))]
+        let (fused_inc, committed) = (commit_fused(), commit_trace());
+        let fused_inc = fused_inc?;
         assembled.rows.check_extraction()?;
         let (commitment, hint) = committed?;
+        PCS::check_bounded_group(request.setup(), fused_num_vars, &fused_inc.hint)?;
         // With the opening's setup transforms prewarmed during the commitment
         // (`AKITA_PREWARM_OPENING_NTT=1`), releasing them here would undo it.
         if std::env::var_os("AKITA_PREWARM_OPENING_NTT").is_none_or(|value| value != "1") {
