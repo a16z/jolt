@@ -1,5 +1,7 @@
 //! Return allocator-retained pages to the OS at memory lifetime boundaries.
 
+use std::sync::OnceLock;
+
 /// Queue destruction on Rayon; without parallel execution, drop on the caller.
 pub fn drop_in_background_thread<T: Send + 'static>(data: T) {
     #[cfg(feature = "parallel")]
@@ -36,8 +38,16 @@ fn pump_large_cache() {
 const PURGE_MIN_LOG_T: usize = 22;
 
 /// Purge after a large allocation generation dies.
+///
+/// `JOLT_KEEP_RETAINED_MEMORY=1` skips the purge. The allocator then keeps
+/// freed regions resident and hands them to later stages, which trades a
+/// higher peak footprint for fewer page faults on trace-sized allocations.
 pub fn purge_retained_memory(log_t: usize) {
-    if log_t >= PURGE_MIN_LOG_T {
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    let keep = *KEEP.get_or_init(|| {
+        std::env::var_os("JOLT_KEEP_RETAINED_MEMORY").is_some_and(|value| value == "1")
+    });
+    if log_t >= PURGE_MIN_LOG_T && !keep {
         let _ = release_retained_memory();
     }
 }
