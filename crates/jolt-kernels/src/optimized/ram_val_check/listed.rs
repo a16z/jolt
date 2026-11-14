@@ -2,22 +2,77 @@
 //! at every other cycle and `inc` at all but the captured records, so each
 //! round walks the two lists and never the cycles.
 
-use jolt_field::{Accumulator, WithAccumulator};
+use jolt_field::Accumulator;
+use jolt_witness::RandomAccessRows;
 
+use super::super::ram_trace::RamCycleRecords;
 use super::*;
 
 /// The listed path is taken while the increment records are this fraction of
-/// the cycles; past it the device rounds are faster than a serial walk.
+/// the cycles; past it the dense rounds are faster than a serial walk.
 const RECORD_SHIFT: u32 = 10;
+
+/// The nonzero increments of a trace with few of them, kept from the stage-2
+/// records for the value check.
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+pub(crate) struct ListedIncrements<F: JoltField> {
+    cycles: Vec<u32>,
+    values: Vec<F>,
+    addresses: Arc<RamAddresses>,
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    source: RandomAccessRows,
+}
+
+impl<F: JoltField> ListedIncrements<F> {
+    /// `None` when the records hold too many increments or their trace does
+    /// not list its accessed cycles.
+    pub(crate) fn from_records(records: &RamCycleRecords) -> Option<Self> {
+        let count = records.increments().count();
+        (records.addresses.accessed().is_some() && count <= records.addresses.len() >> RECORD_SHIFT)
+            .then(|| {
+                let (cycles, values) = records
+                    .increments()
+                    .map(|&(cycle, value)| (cycle, F::from_i128(value)))
+                    .unzip();
+                Self {
+                    cycles,
+                    values,
+                    addresses: Arc::clone(&records.addresses),
+                    source: records.source.clone(),
+                }
+            })
+    }
+
+    /// The kernel over these increments, if they belong to `witness`'s trace.
+    pub(super) fn into_kernel(
+        self,
+        witness: &dyn JoltWitnessPlane<F>,
+        inputs: &ProverInputs<'_, F, RamValCheck<F>>,
+    ) -> Result<Option<ListedValueKernel<F>>, KernelError<F>> {
+        if !witness
+            .random_access()
+            .is_some_and(|rows| rows.same_source(&self.source))
+        {
+            return Ok(None);
+        }
+        let records = self.cycles.len();
+        ListedValueKernel::new(
+            inputs,
+            &self.addresses,
+            self.cycles.into_iter().zip(self.values),
+            records,
+        )
+    }
+}
 
 /// A column that is zero outside its listed rows, in increasing row order.
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-struct ListedColumn {
+struct ListedColumn<F: JoltField> {
     rows: Vec<u32>,
     values: Vec<F>,
 }
 
-impl ListedColumn {
+impl<F: JoltField> ListedColumn<F> {
     /// `(y, column[2y], column[2y + 1])` for every `y` with a listed row, in
     /// increasing order.
     fn pairs(&self) -> impl Iterator<Item = (u32, (F, F))> + '_ {
@@ -55,30 +110,32 @@ impl ListedColumn {
 }
 
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-pub(super) struct ListedValueKernel {
+pub(super) struct ListedValueKernel<F: JoltField> {
     progress: RoundProgress,
-    inc: ListedColumn,
-    ra: ListedColumn,
+    inc: ListedColumn<F>,
+    ra: ListedColumn<F>,
     lt: SplitLt<F>,
 }
 
-impl ListedValueKernel {
-    /// `None` when `source` does not list its accessed cycles or holds too
-    /// many increment records for a serial walk.
+impl<F: JoltField> ListedValueKernel<F> {
+    /// The kernel over `records` nonzero `increments` in increasing cycle
+    /// order. `None` when `addresses` does not list its accessed cycles or
+    /// the records are too many for a serial walk.
     pub(super) fn new(
         inputs: &ProverInputs<'_, F, RamValCheck<F>>,
-        source: &SparseSource,
+        addresses: &RamAddresses,
+        increments: impl Iterator<Item = (u32, F)>,
+        records: usize,
     ) -> Result<Option<Self>, KernelError<F>> {
-        let Some(accessed) = source
-            .addresses
+        let Some(accessed) = addresses
             .accessed()
-            .filter(|_| source.records <= source.cycles >> RECORD_SHIFT)
+            .filter(|_| records <= addresses.len() >> RECORD_SHIFT)
         else {
             return Ok(None);
         };
-        let (r_address, r_cycle) = checked_point(inputs, &source.addresses)?;
+        let (r_address, r_cycle) = checked_point(inputs, addresses)?;
         let eq = eq_table(r_address);
-        let (rows, values) = source.increments().unzip();
+        let (rows, values) = increments.unzip();
         Ok(Some(Self {
             progress: RoundProgress::new(r_cycle.len()),
             inc: ListedColumn { rows, values },
@@ -86,7 +143,7 @@ impl ListedValueKernel {
                 rows: accessed.to_vec(),
                 values: accessed
                     .iter()
-                    .map(|&cycle| eq[source.addresses[cycle as usize] as usize])
+                    .map(|&cycle| eq[addresses[cycle as usize] as usize])
                     .collect(),
             },
             lt: SplitLt::new_plus_constant(r_cycle, inputs.challenges.gamma),
@@ -101,7 +158,7 @@ impl ListedValueKernel {
     }
 }
 
-impl ProveRounds<F> for ListedValueKernel {
+impl<F: JoltField> ProveRounds<F> for ListedValueKernel<F> {
     fn num_rounds(&self) -> usize {
         self.progress.total()
     }
@@ -115,7 +172,7 @@ impl ProveRounds<F> for ListedValueKernel {
         if let Some(challenge) = bind {
             self.bind(challenge);
         }
-        let mut acc = [<F as WithAccumulator>::Accumulator::default(); 3];
+        let mut acc = [F::Accumulator::default(); 3];
         let mut ra = self.ra.pairs().peekable();
         for (row, inc) in self.inc.pairs() {
             while ra.next_if(|&(accessed, _)| accessed < row).is_some() {}
@@ -136,7 +193,7 @@ impl ProveRounds<F> for ListedValueKernel {
     }
 }
 
-impl SumcheckKernel<F> for ListedValueKernel {
+impl<F: JoltField> SumcheckKernel<F> for ListedValueKernel<F> {
     type Relation = RamValCheck<F>;
 
     fn output_claims(

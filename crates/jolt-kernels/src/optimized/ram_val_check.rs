@@ -19,10 +19,9 @@ use std::sync::Arc;
 
 use super::lazy_ra::{ChunkIndexSource, LazyBind, LazyFoldedRa, DEFAULT_MAX_WIDTH};
 use super::ram_trace::{ram_access_columns_bytes, RamAccessColumns, RamAddresses, NO_ACCESS};
-#[cfg(feature = "metal")]
-use super::support::accumulate_triple_product;
 use super::support::{
-    bound_pair, map_indices, pin_derived_term, triple_product_round_evals, RoundProgress, SplitLt,
+    accumulate_triple_product, bound_pair, map_indices, pin_derived_term,
+    triple_product_round_evals, RoundProgress, SplitLt,
 };
 use super::OptimizedBackend;
 use crate::reference::views::eq_table;
@@ -62,6 +61,11 @@ impl<F: JoltField> PrepareKernel<F, RamValCheck<F>> for OptimizedBackend {
         witness: &dyn JoltWitnessPlane<F>,
         inputs: ProverInputs<'_, F, RamValCheck<F>>,
     ) -> Result<Box<dyn SumcheckKernel<F, Relation = RamValCheck<F>>>, KernelError<F>> {
+        if let Some(listed) = session.take::<ListedIncrements<F>>() {
+            if let Some(kernel) = listed.into_kernel(witness, &inputs)? {
+                return Ok(Box::new(kernel));
+            }
+        }
         let log_t = inputs.relation.trace_dimensions().log_t();
         let columns = RamAccessColumns::collect_full(session, witness, log_t)?;
         let addresses = Arc::clone(&columns.addresses);
@@ -428,6 +432,7 @@ mod tests {
     use jolt_field::{Fr, Ring};
     use jolt_poly::LtPolynomial;
 
+    use super::super::ram_trace::RamCycleRecords;
     use super::super::testing::{
         assert_parity, random_scalars, with_ram_fixture, FixtureShape, RamOp,
     };
@@ -436,6 +441,12 @@ mod tests {
     use crate::ReferenceBackend;
 
     fn run_parity(shape: FixtureShape, ops: Vec<RamOp>, seed: u64) {
+        run_parity_from(shape, ops, seed, false);
+    }
+
+    /// `listed` parks the stage-2 records' increments first, as the CPU
+    /// read-write preparation does for a trace with few of them.
+    fn run_parity_from(shape: FixtureShape, ops: Vec<RamOp>, seed: u64, listed: bool) {
         with_ram_fixture(shape, ops, |witness| {
             let r_address = random_scalars(shape.log_k(), seed);
             let r_cycle = random_scalars(shape.log_t, seed ^ 0x11);
@@ -475,6 +486,12 @@ mod tests {
             )
             .unwrap();
             let mut session = ProofSession::default();
+            if listed {
+                RamCycleRecords::prepare::<Fr>(&mut session, witness, 1 << shape.log_t).unwrap();
+                let records = session.state::<Arc<RamCycleRecords>>().unwrap();
+                let increments = ListedIncrements::<Fr>::from_records(records).unwrap();
+                session.park(increments);
+            }
             let optimized = PrepareKernel::<Fr, _>::prepare(
                 &OptimizedBackend,
                 &mut session,
@@ -523,6 +540,24 @@ mod tests {
             RamOp::Write { word: 3, post: 8 },
             RamOp::Read { word: 15 },
         ]
+    }
+
+    #[test]
+    fn listed_increments_match_reference() {
+        let mut ops = vec![RamOp::None; 3001];
+        ops[0] = RamOp::Write { word: 3, post: 5 };
+        ops[1] = RamOp::Read { word: 3 };
+        ops[2050] = RamOp::Read { word: 9 };
+        ops[3000] = RamOp::Write { word: 3, post: 8 };
+        run_parity_from(
+            FixtureShape {
+                log_t: 14,
+                ram_k: 16,
+            },
+            ops,
+            0x51,
+            true,
+        );
     }
 
     #[test]
@@ -614,5 +649,9 @@ mod tests {
     }
 }
 
+mod listed;
+pub(crate) use listed::ListedIncrements;
+#[cfg(feature = "metal")]
+use listed::ListedValueKernel;
 #[cfg(feature = "metal")]
 pub(crate) mod metal;

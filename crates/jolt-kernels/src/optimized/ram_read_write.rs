@@ -56,6 +56,7 @@ use super::prefix_product::PrefixColumn;
 use super::ram_trace::{
     ram_access_columns_bytes, RamAccessColumns, RamCycleRecords, SharedRamAddresses,
 };
+use super::ram_val_check::ListedIncrements;
 use super::read_write::ReadWriteOrder;
 use super::rw_matrix::{
     round0_bind, round0_bind_bytes, round0_q_at_one, round0_quadratic_coefficients, val_slope_term,
@@ -470,7 +471,12 @@ impl<F: JoltField> PrepareKernel<F, RamReadWriteChecking<F>> for OptimizedBacken
             witness,
             inputs,
             |_, columns| map_indices(columns.value_prefix_len(), |cycle| columns.increment(cycle)),
-            |_, _| {},
+            // Stage 4's value check walks these instead of the trace.
+            |session, records| {
+                if let Some(listed) = ListedIncrements::<F>::from_records(records) {
+                    session.park(listed);
+                }
+            },
         )
     }
 }
