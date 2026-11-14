@@ -13,6 +13,7 @@ use crate::optimized::instruction_read_raf::metal::MetalInstructionReadRaf;
 use crate::optimized::metal_histograms::MetalHistogramAddress;
 use crate::optimized::ram_ra_virtualization::metal::MetalRamRa;
 use crate::optimized::ram_read_write::metal::MetalRamReadWrite;
+use crate::optimized::ram_trace::RamCycleRecords;
 use crate::optimized::ram_val_check::metal::MetalRamVal;
 use crate::optimized::registers_claim_reduction::metal::MetalRegistersClaimReduction;
 use crate::optimized::registers_read_write::metal::MetalRegistersReadWrite;
@@ -99,20 +100,36 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> CommitWitness<AkitaField, PCS>
             return self.inner.commit_witness(session, witness, request);
         };
         let parent = tracing::Span::current();
+        let cycles = 1usize << request.shape().log_t;
         std::thread::scope(|scope| {
             let mut capture = Some(capture);
             let mut worker = None;
+            let mut ram = None;
             let mut start = || {
                 if let Some(capture) = capture.take() {
-                    let parent = parent.clone();
+                    let outer_parent = parent.clone();
                     worker = Some(
                         Builder::new()
                             .name("jolt-outer-capture".into())
-                            .spawn_scoped(scope, move || parent.in_scope(|| capture.capture())),
+                            .spawn_scoped(scope, move || {
+                                outer_parent.in_scope(|| capture.capture())
+                            }),
                     );
+                    // The host is mostly idle while the device commits the
+                    // trace, so the RAM columns stage 2 opens with are
+                    // collected now. A failed spawn leaves that to stage 2.
+                    let ram_parent = parent.clone();
+                    ram = Builder::new()
+                        .name("jolt-ram-records".into())
+                        .spawn_scoped(scope, move || {
+                            ram_parent.in_scope(|| {
+                                RamCycleRecords::collect_from::<AkitaField>(witness, cycles)
+                            })
+                        })
+                        .ok();
                 }
             };
-            // The backend notifies only after FusedInc has finished. Keep its
+            // The backend notifies when the trace commitment starts. Keep its
             // non-Sync implementation and mutable session here; join on errors too.
             let request = request.with_trace_commit_start(&mut start)?;
             let committed = self.inner.commit_witness(session, witness, request);
@@ -131,6 +148,10 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> CommitWitness<AkitaField, PCS>
             let committed = committed?;
             if let Some(source) = captured? {
                 session.park(source);
+            }
+            // A collection that failed reports its error when stage 2 repeats it.
+            if let Some(Ok(Ok(Some(collected)))) = ram.map(|worker| worker.join()) {
+                collected.park(session);
             }
             Ok(committed)
         })

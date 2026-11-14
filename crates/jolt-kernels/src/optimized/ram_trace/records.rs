@@ -38,6 +38,19 @@ pub(crate) struct RamCycleRecords {
     pub chunks: Vec<RecordChunk>,
     pub value_prefix: usize,
 }
+/// One trace's address column and, when they fit [`CAP`], its raw records,
+/// collected but not yet parked in a session.
+pub(crate) struct CollectedRam(Arc<RamAddresses>, Option<RamCycleRecords>);
+
+impl CollectedRam {
+    pub fn park(self, session: &mut ProofSession) {
+        session.park(SharedRamAddresses(self.0));
+        if let Some(records) = self.1 {
+            session.park(Arc::new(records));
+        }
+    }
+}
+
 #[derive(Default)]
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 struct RecordUsage {
@@ -56,18 +69,27 @@ impl RamCycleRecords {
         if session.state::<SharedRamAddresses>().is_some() {
             return Ok(());
         }
+        if let Some(collected) = Self::collect_from(witness, cycles)? {
+            collected.park(session);
+        }
+        Ok(())
+    }
+
+    /// Collects without a session, so a caller can run it beside other work
+    /// and park the result afterwards. `None` when the witness has no
+    /// random-access source over `cycles`.
+    pub fn collect_from<F: JoltField>(
+        witness: &dyn JoltWitnessPlane<F>,
+        cycles: usize,
+    ) -> Result<Option<CollectedRam>, KernelError<F>> {
         let Some(source) = witness
             .random_access()
             .filter(|source| source.cycles() == cycles && cycles <= u32::MAX as usize)
         else {
-            return Ok(());
+            return Ok(None);
         };
         let (addresses, records) = collect::<F>(source, cycles, CAP)?;
-        session.park(SharedRamAddresses(addresses));
-        if let Some(records) = records {
-            session.park(Arc::new(records));
-        }
-        Ok(())
+        Ok(Some(CollectedRam(addresses, records)))
     }
     /// The record owner is needed only through both stage-2 preparations.
     pub fn consumed(session: &mut ProofSession, read_write: bool) {
