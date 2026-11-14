@@ -663,6 +663,10 @@ struct ScanPrelude<F: JoltField> {
     /// `ALL_PREFIXES` indices referenced by tables some cycle selects.
     prefix_indices: Vec<usize>,
     address_scan: Box<dyn AddressPhaseScanner<F>>,
+    /// The packed output-claim facts of every row: past the address phase
+    /// the cycle rounds and the final flag walk read one byte per cycle, not
+    /// the 40 B row.
+    claim_columns: Arc<ConstantSuffix<u8>>,
 }
 
 impl<F: JoltField> ScanPrelude<F> {
@@ -716,11 +720,23 @@ impl<F: JoltField> ScanPrelude<F> {
                 rows: Arc::clone(&rows),
                 weights: u_evals,
             })?;
+            const {
+                assert!(
+                    LookupTableKind::<RISCV_XLEN>::COUNT < 0x7f,
+                    "table indices must fit the packed claim byte"
+                );
+            }
+            let representatives = rows.representatives();
+            let claim_columns = Arc::new(ConstantSuffix::new(
+                map_indices(representatives.len(), |j| representatives[j].claim_byte()),
+                rows.len(),
+            ));
             Ok(Self {
                 r_reduction: r_reduction.to_vec(),
                 rows,
                 prefix_indices,
                 address_scan,
+                claim_columns,
             })
         } else {
             Err(KernelError::TableSizeMismatch {
@@ -1372,6 +1388,7 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
             r_reduction,
             prefix_indices,
             address_scan,
+            claim_columns,
             ..
         } = prelude;
         let mut kernel = Self {
@@ -1395,7 +1412,7 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
             phase_challenges: Vec::new(),
             cycle_challenges: Vec::new(),
             cycle: None,
-            claim_columns: Arc::new(Vec::new().into()),
+            claim_columns,
             progress: RoundProgress::new(dimensions.sumcheck_rounds()),
         };
         kernel.init_phase(0)?;

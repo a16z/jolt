@@ -24,20 +24,7 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
             raf_identity += gamma_sqr * self.gamma * self.raf_upper_all_ones.checkpoint;
         }
 
-        // Snap the packed output-claim facts first: past this handoff the
-        // final flag walk reads one byte per cycle, not the 40 B row.
-        let rows = self.rows.representatives();
-        const {
-            assert!(
-                LookupTableKind::<RISCV_XLEN>::COUNT < 0x7f,
-                "table indices must fit the packed claim byte"
-            );
-        }
-        let claim_columns = Arc::new(ConstantSuffix::new(
-            map_indices(rows.len(), |j| rows[j].claim_byte()),
-            self.rows.len(),
-        ));
-        self.claim_columns = Arc::clone(&claim_columns);
+        let claim_columns = Arc::clone(&self.claim_columns);
         let combined_table: Vec<F> = (0..=u8::MAX)
             .map(|packed| {
                 let table_value = usize::from(packed & 0x7f)
