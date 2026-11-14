@@ -139,14 +139,18 @@ impl EarlyShared {
                         prepare_address_scan(&gpu, &scan_owner, input, MIN_GPU_PREFIX)
                     })
                 };
-                // The build shares the host with the stage it runs beside. A
-                // pool of its own, `JOLT_METAL_EARLY_READ_RAF_THREADS` wide,
-                // bounds the cores it takes from that stage; unset, it uses
-                // the caller's pool.
+                // The build shares the host with the stage it runs beside,
+                // so it gets a pool of its own: on the caller's pool its long
+                // tasks hold every worker, and each short parallel step of
+                // that stage's rounds waits behind them with the device
+                // idle. Two thirds of the cores finish before the stage
+                // does; `JOLT_METAL_EARLY_READ_RAF_THREADS` overrides the
+                // width.
                 #[cfg(feature = "parallel")]
                 let pool = std::env::var("JOLT_METAL_EARLY_READ_RAF_THREADS")
                     .ok()
                     .and_then(|value| value.parse::<usize>().ok())
+                    .or_else(|| Some((rayon::current_num_threads() * 2).div_ceil(3)))
                     .filter(|&threads| threads > 0)
                     .and_then(|threads| ThreadPoolBuilder::new().num_threads(threads).build().ok());
                 #[cfg(feature = "parallel")]
