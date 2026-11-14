@@ -84,6 +84,13 @@ struct Fp128Accumulator {
 
     void fmadd(F a, F b) { add_words(fp128_detail::mul_wide(a.limb, b.limb)); }
 
+    // The term a * s is below p 2^64 < (p - 1)^2, so it counts as one term
+    // of CAPACITY. Half the word products of fmadd.
+    void fmadd_u64(F a, ulong s) {
+        fp128_detail::Words<6> p = fp128_detail::mul_wide_u64(a.limb, s);
+        add_words(fp128_detail::Words<8>{p[0], p[1], p[2], p[3], p[4], p[5], 0u, 0u});
+    }
+
     void merge(Fp128Accumulator other) {
         ulong t = 0;
         for (int k = 0; k < 9; k++) {

@@ -6,7 +6,8 @@
 // are whole threadgroups (reduce.h); threads past the inputs contribute the
 // empty sum.
 
-// Term t is a[t] * b[t], or a[t] alone when t = 3 (mod 4).
+// Term t is a[t] * b[t]; a[t] times the low 64 bits of b[t] when t = 1
+// (mod 4); a[t] alone when t = 3 (mod 4).
 template <typename F>
 kernel void jolt_test_accum_fmadd(device const F* a [[buffer(0)]],
                                   device const F* b [[buffer(1)]],
@@ -26,6 +27,8 @@ kernel void jolt_test_accum_fmadd(device const F* a [[buffer(0)]],
         if (t < n) {
             if (t % 4 == 3) {
                 acc.add(a[t]);
+            } else if (t % 4 == 1) {
+                acc.fmadd_u64(a[t], ulong(b[t].limb.x) | (ulong(b[t].limb.y) << 32));
             } else {
                 acc.fmadd(a[t], b[t]);
             }

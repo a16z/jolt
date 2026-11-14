@@ -160,13 +160,17 @@ mod gpu {
         a.extend(random_elements::<F>(&mut words, RANDOM));
         b.extend(random_elements::<F>(&mut words, RANDOM));
         let a: Vec<F> = a.into_iter().map(element).collect();
-        let b: Vec<F> = b.into_iter().map(element).collect();
         let cpu_terms: Vec<F> = a
             .iter()
             .zip(&b)
             .enumerate()
-            .map(|(t, (x, y))| if t % 4 == 3 { *x } else { *x * *y })
+            .map(|(t, (x, y))| match t % 4 {
+                3 => *x,
+                1 => *x * F::from_u64(*y as u64),
+                _ => *x * element::<F>(*y),
+            })
             .collect();
+        let b: Vec<F> = b.into_iter().map(element).collect();
         let (a_dev, b_dev) = (
             DeviceBuffer::from_slice(device, &a).unwrap(),
             DeviceBuffer::from_slice(device, &b).unwrap(),

@@ -2,8 +2,9 @@
 // mirroring jolt_field::WithAccumulator.
 //
 // Each field header specializes WithAccumulator with these member types:
-// - Accumulator: sums of field elements and of products of two field
-//   elements (add, fmadd);
+// - Accumulator: sums of field elements, of products of two field elements
+//   and of field elements times unsigned 64-bit scalars (add, fmadd,
+//   fmadd_u64);
 // - SumAccumulator: sums of canonical field elements only (add), with no
 //   product operation; merge counts the original terms, not just partials.
 // - SmallScalarAccumulator: sums of field elements times signed or unsigned
