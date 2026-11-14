@@ -52,7 +52,7 @@ pub mod mem;
 #[cfg(feature = "metal")]
 mod metal;
 #[cfg(feature = "metal")]
-pub use metal::MetalTraceCompute;
+pub use metal::{stage_finished as metal_stage_finished, MetalTraceCompute};
 pub mod opening;
 pub mod optimized;
 pub mod precommitted_reduction;

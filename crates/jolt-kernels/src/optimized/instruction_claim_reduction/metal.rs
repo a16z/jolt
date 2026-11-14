@@ -1,3 +1,4 @@
+use super::super::instruction_read_raf::metal::{EarlyReadRaf, EarlyScan};
 use super::super::native_operands::{compute_error, invalid, ForClaimReduction};
 use super::super::spartan_product::metal::{ProductGpu, ProductParams, ResidentProduct};
 use super::*;
@@ -11,7 +12,12 @@ use std::sync::Arc;
 const KERNEL: &str = "spartan_operand_combined";
 const THREADS: usize = 256;
 const CPU_TAIL: usize = 1 << 12;
-pub(crate) struct MetalInstructionClaimReduction(pub(crate) Arc<ProductGpu>);
+/// The second field, when set, lets this stage-2 kernel start instruction
+/// Read-RAF's scan prelude once its own output point is fixed.
+pub(crate) struct MetalInstructionClaimReduction(
+    pub(crate) Arc<ProductGpu>,
+    pub(crate) Option<EarlyReadRaf>,
+);
 impl PrepareKernel<F, InstructionClaimReduction<F>> for MetalInstructionClaimReduction {
     fn prepare(
         &self,
@@ -72,7 +78,11 @@ impl PrepareKernel<F, InstructionClaimReduction<F>> for MetalInstructionClaimRed
         let device = prepared.ok_or(KernelError::InvariantViolation {
             reason: "native instruction claim preparation did not run",
         })?;
-        Ok(Box::new(MetalClaimKernel { cpu, device }))
+        let early = self
+            .1
+            .as_ref()
+            .and_then(|early| early.arm(session, witness, 1 << tau.len()));
+        Ok(Box::new(MetalClaimKernel { cpu, device, early }))
     }
 }
 struct Combined {
@@ -199,6 +209,8 @@ struct MetalClaimKernel {
     cpu: OptimizedInstructionClaimReductionKernel<F>,
     #[cfg_attr(feature = "allocative", allocative(skip))]
     device: Combined,
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    early: Option<EarlyScan>,
 }
 impl ProveRounds<F> for MetalClaimKernel {
     fn concurrent(&mut self) -> Option<&mut (dyn ProveRounds<F> + Send)> {
@@ -285,6 +297,12 @@ impl SumcheckKernel<F> for MetalClaimKernel {
         challenges: &ConcreteSumcheckChallenges<F, Self::Relation>,
     ) -> Result<(), SumcheckKernelError<F>> {
         self.cpu
-            .validate_derived_tables(relation, inputs, outputs, challenges)
+            .validate_derived_tables(relation, inputs, outputs, challenges)?;
+        // The lookup-output point is all instruction Read-RAF's scan setup
+        // waits for; with it recorded, the session can start that setup early.
+        if let Some(early) = &self.early {
+            early.set_point(&outputs.lookup_output);
+        }
+        Ok(())
     }
 }

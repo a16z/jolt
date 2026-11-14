@@ -9,7 +9,7 @@ use crate::instruction_rows::InstructionCycleRow;
 use crate::optimized::booleanity::metal::MetalBooleanity;
 use crate::optimized::bytecode_read_raf::metal::MetalBytecodeReadRafAddress;
 use crate::optimized::instruction_ra_virtualization::metal::MetalInstructionRa;
-use crate::optimized::instruction_read_raf::metal::MetalInstructionReadRaf;
+use crate::optimized::instruction_read_raf::metal::{launch_early_scan, MetalInstructionReadRaf};
 use crate::optimized::metal_histograms::MetalHistogramAddress;
 use crate::optimized::ram_ra_virtualization::metal::MetalRamRa;
 use crate::optimized::ram_read_write::metal::MetalRamReadWrite;
@@ -27,6 +27,16 @@ use jolt_witness::JoltWitnessPlane;
 mod host_overlap;
 mod trace_compute;
 pub use trace_compute::MetalTraceCompute;
+
+/// Tells the Metal kernels that the prover finished `stage` (its boundary
+/// label), so setup a later stage needs can start beside the next one.
+pub fn stage_finished(stage: &str, session: &ProofSession) {
+    // Stage 4 keeps the device busy and leaves the host mostly idle. Stage 3's
+    // host rounds would compete with the build, so it starts after them.
+    if stage == "stage3" {
+        launch_early_scan(session);
+    }
+}
 
 impl<PCS: CommitmentScheme<Field = AkitaField>> JoltBackend<AkitaField, PCS> {
     /// Use Metal for admitted Jolt kernels, including lazy RAM RA messages.
@@ -52,11 +62,14 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> JoltBackend<AkitaField, PCS> {
         });
         self.spartan_shift = Box::new(outer.shift()?);
         self.spartan_outer_uniskip = Box::new(outer);
-        self.instruction_claim_reduction = Box::new(operands.claim_reduction());
+        let read_raf = MetalInstructionReadRaf::new()?;
+        let mut claim_reduction = operands.claim_reduction();
+        claim_reduction.1 = Some(read_raf.early());
+        self.instruction_claim_reduction = Box::new(claim_reduction);
         self.instruction_input = Box::new(operands.input()?);
         self.registers_claim_reduction = Box::new(MetalRegistersClaimReduction::new()?);
         self.spartan_product_uniskip = Box::new(operands);
-        self.instruction_read_raf = Box::new(MetalInstructionReadRaf::new()?);
+        self.instruction_read_raf = Box::new(read_raf);
         self.instruction_ra_virtualization = Box::new(MetalInstructionRa::new()?);
         self.ram_ra_virtualization = Box::new(MetalRamRa::new()?);
         self.booleanity_cycle = Box::new(MetalBooleanity::new()?);

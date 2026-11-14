@@ -169,7 +169,7 @@ impl AddressTransfer<'_> {
 impl DeviceAddressScan {
     pub(super) fn try_new(
         gpu: Arc<ReadRafGpu>,
-        session: &mut ProofSession,
+        rows: &ResidentInstructionRows,
         host: &HostAddressScan<AkitaField>,
         minimum: usize,
     ) -> Result<Option<Self>, MetalError> {
@@ -343,8 +343,6 @@ impl DeviceAddressScan {
         if transfer_bytes as u128 > gpu.device.limits().recommended_max_working_set_size as u128 {
             return Ok(None);
         }
-        let rows = ResidentInstructionRows::shared(session, &host.rows)
-            .map_err(|error| invalid(&error.to_string()))?;
         let device = &gpu.device;
         // The layout contains only existing coalesced offsets. Allocate exactly
         // their live extent, then initialize disjoint destinations directly;

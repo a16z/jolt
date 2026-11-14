@@ -654,6 +654,89 @@ trait AddressPhaseScanner<F: JoltField>: crate::MaybeAllocative + Send {
     fn scan(&mut self, request: &PhaseScan<'_, F>) -> Result<PhaseSums<F>, SumcheckError<F>>;
 }
 
+/// What the kernel derives from the rows and the claim-reduction point alone.
+/// Neither the batching challenge nor anything else of its own stage enters,
+/// so a backend may build it as soon as that point is fixed.
+struct ScanPrelude<F: JoltField> {
+    r_reduction: Vec<F>,
+    rows: Arc<ConstantSuffix<InstructionCycleRow>>,
+    /// `ALL_PREFIXES` indices referenced by tables some cycle selects.
+    prefix_indices: Vec<usize>,
+    address_scan: Box<dyn AddressPhaseScanner<F>>,
+}
+
+impl<F: JoltField> ScanPrelude<F> {
+    fn build(
+        r_reduction: &[F],
+        rows: Arc<ConstantSuffix<InstructionCycleRow>>,
+        scanner: impl FnOnce(
+            AddressScanInput<F>,
+        ) -> Result<Box<dyn AddressPhaseScanner<F>>, KernelError<F>>,
+    ) -> Result<Self, KernelError<F>> {
+        if u32::try_from(r_reduction.len())
+            .is_ok_and(|bits| 1usize.checked_shl(bits) == Some(rows.len()))
+        {
+            let u_evals = PrefixCycleWeights::new(r_reduction, rows.prefix_len()).to_dense();
+            let scan_rows = &rows.representatives()[..u_evals.len()];
+            let num_tables = LookupTableKind::<RISCV_XLEN>::COUNT;
+            let present_tables = map_reduce_chunks(
+                scan_rows.len(),
+                scan_chunk_size(scan_rows.len()),
+                |range| {
+                    let mut present = 0u64;
+                    for row in &scan_rows[range] {
+                        if let Some(table) = row.table_index() {
+                            if table >= num_tables {
+                                return Err(KernelError::InvariantViolation {
+                                    reason: "stage-5 row selects an unknown lookup table",
+                                });
+                            }
+                            present |= 1 << table;
+                        }
+                    }
+                    Ok(present)
+                },
+                |a, b| Ok(a? | b?),
+                || Ok(0),
+            )?;
+            let mut present_prefixes = vec![false; ALL_PREFIXES.len()];
+            for table in LookupTableKind::<RISCV_XLEN>::iter()
+                .filter(|table| present_tables & (1 << table.index()) != 0)
+            {
+                for prefix in table.prefixes() {
+                    present_prefixes[*prefix as usize] = true;
+                }
+            }
+            let prefix_indices = present_prefixes
+                .into_iter()
+                .enumerate()
+                .filter_map(|(index, present)| present.then_some(index))
+                .collect();
+            let address_scan = scanner(AddressScanInput {
+                rows: Arc::clone(&rows),
+                weights: u_evals,
+            })?;
+            Ok(Self {
+                r_reduction: r_reduction.to_vec(),
+                rows,
+                prefix_indices,
+                address_scan,
+            })
+        } else {
+            Err(KernelError::TableSizeMismatch {
+                table: "instruction claim-reduction point".to_owned(),
+                expected: rows.len().trailing_zeros() as usize,
+                got: r_reduction.len(),
+            })
+        }
+    }
+
+    /// Whether this prelude was built for exactly this point and these rows.
+    fn is_for(&self, r_reduction: &[F], rows: &Arc<ConstantSuffix<InstructionCycleRow>>) -> bool {
+        self.r_reduction == r_reduction && Arc::ptr_eq(&self.rows, rows)
+    }
+}
+
 /// Validated rows and initial weights before canonical class coalescing.
 /// A backend may initialize a typed row sidecar during that same pass.
 struct AddressScanInput<F: JoltField> {
@@ -1194,15 +1277,19 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
         witness: &dyn JoltWitnessPlane<F>,
         inputs: ProverInputs<'_, F, InstructionReadRaf<F>>,
     ) -> Result<Self, KernelError<F>> {
-        Self::prepare_with_scanner(session, witness, inputs, |_, input| {
+        Self::prepare_with_scanner(session, witness, inputs, None, |_, input| {
             Ok(Box::new(input.build()))
         })
     }
 
+    /// `early` is a prelude built ahead of this call; it is used only when it
+    /// was built for this relation's point and this session's rows, and
+    /// `scanner` builds one otherwise.
     fn prepare_with_scanner(
         session: &mut ProofSession,
         witness: &dyn JoltWitnessPlane<F>,
         inputs: ProverInputs<'_, F, InstructionReadRaf<F>>,
+        early: Option<ScanPrelude<F>>,
         scanner: impl FnOnce(
             &mut ProofSession,
             AddressScanInput<F>,
@@ -1214,11 +1301,12 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
             witness,
             1 << dimensions.log_t(),
         )?;
-        Self::new_with_scanner(
+        Self::new_with_prelude(
             dimensions,
             &inputs.points.lookup_output,
             rows,
             inputs.challenges.gamma,
+            early,
             |host| scanner(session, host),
         )
     }
@@ -1230,16 +1318,17 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
         rows: Arc<ConstantSuffix<InstructionCycleRow>>,
         gamma: F,
     ) -> Result<Self, KernelError<F>> {
-        Self::new_with_scanner(dimensions, r_reduction, rows, gamma, |input| {
+        Self::new_with_prelude(dimensions, r_reduction, rows, gamma, None, |input| {
             Ok(Box::new(input.build()))
         })
     }
 
-    fn new_with_scanner(
+    fn new_with_prelude(
         dimensions: InstructionReadRafDimensions,
         r_reduction: &[F],
         rows: Arc<ConstantSuffix<InstructionCycleRow>>,
         gamma: F,
+        early: Option<ScanPrelude<F>>,
         scanner: impl FnOnce(
             AddressScanInput<F>,
         ) -> Result<Box<dyn AddressPhaseScanner<F>>, KernelError<F>>,
@@ -1275,51 +1364,20 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
             });
         }
 
-        let u_evals = PrefixCycleWeights::new(r_reduction, rows.prefix_len()).to_dense();
-        let scan_rows = &rows.representatives()[..u_evals.len()];
-        let num_tables = LookupTableKind::<RISCV_XLEN>::COUNT;
-        let present_tables = map_reduce_chunks(
-            scan_rows.len(),
-            scan_chunk_size(scan_rows.len()),
-            |range| {
-                let mut present = 0u64;
-                for row in &scan_rows[range] {
-                    if let Some(table) = row.table_index() {
-                        if table >= num_tables {
-                            return Err(KernelError::InvariantViolation {
-                                reason: "stage-5 row selects an unknown lookup table",
-                            });
-                        }
-                        present |= 1 << table;
-                    }
-                }
-                Ok(present)
-            },
-            |a, b| Ok(a? | b?),
-            || Ok(0),
-        )?;
-        let mut present_prefixes = vec![false; ALL_PREFIXES.len()];
-        for table in LookupTableKind::<RISCV_XLEN>::iter()
-            .filter(|table| present_tables & (1 << table.index()) != 0)
-        {
-            for prefix in table.prefixes() {
-                present_prefixes[*prefix as usize] = true;
-            }
-        }
-        let prefix_indices = present_prefixes
-            .into_iter()
-            .enumerate()
-            .filter_map(|(index, present)| present.then_some(index))
-            .collect();
-
-        let address_scan = scanner(AddressScanInput {
-            rows: Arc::clone(&rows),
-            weights: u_evals,
-        })?;
+        let prelude = match early {
+            Some(prelude) if prelude.is_for(r_reduction, &rows) => prelude,
+            _ => ScanPrelude::build(r_reduction, Arc::clone(&rows), scanner)?,
+        };
+        let ScanPrelude {
+            r_reduction,
+            prefix_indices,
+            address_scan,
+            ..
+        } = prelude;
         let mut kernel = Self {
             dimensions,
             gamma,
-            r_reduction: r_reduction.to_vec(),
+            r_reduction,
             rows,
             address_scan: Some(address_scan),
             prefix_checkpoints: ALL_PREFIXES

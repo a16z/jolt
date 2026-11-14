@@ -160,19 +160,26 @@ fn compact_read_raf_matches_reference_through_device_handoff() {
         let mut session = ProofSession::default();
         let owner = ResidentInstructionRows::shared(&mut session, &source).unwrap();
         let weak = Arc::downgrade(&owner);
-        let cpu = OptimizedInstructionReadRafKernel::new_with_scanner(
+        // Build the prelude ahead of the kernel, as an earlier stage would,
+        // and require the kernel to adopt it rather than build its own.
+        let prelude = ScanPrelude::build(&point, Arc::clone(&source), |input| {
+            let host = build_projected_scan(&gpu.0, &owner, input)?;
+            let device = address::DeviceAddressScan::try_new(Arc::clone(&gpu.0), &owner, &host, 0)
+                .map_err(compute_error)?
+                .unwrap();
+            Ok(Box::new(CheckedAddressScan { host, device }))
+        })
+        .unwrap();
+        let cpu = OptimizedInstructionReadRafKernel::new_with_prelude(
             dimensions,
             &point,
             Arc::clone(&source),
             gamma,
-            |input| {
-                let (host, projected_owner) = build_projected_scan(&gpu.0, &mut session, input)?;
-                assert!(Arc::ptr_eq(&owner, &projected_owner));
-                let device =
-                    address::DeviceAddressScan::try_new(Arc::clone(&gpu.0), &mut session, &host, 0)
-                        .map_err(compute_error)?
-                        .unwrap();
-                Ok(Box::new(CheckedAddressScan { host, device }))
+            Some(prelude),
+            |_| {
+                Err(KernelError::InvariantViolation {
+                    reason: "the kernel must adopt a prelude built for its point and rows",
+                })
             },
         )
         .unwrap();

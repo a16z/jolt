@@ -6,6 +6,9 @@ use jolt_metal::runtime::{
 use jolt_metal::shaders::FIELD_HEADERS;
 use jolt_metal::MetalError;
 
+use std::sync::Mutex;
+use std::thread::{Builder, JoinHandle};
+
 use super::super::metal_rows::{ResidentInstructionRows, UploadedRows};
 use super::*;
 
@@ -31,6 +34,130 @@ impl HistogramMode {
 }
 
 pub(crate) struct MetalInstructionReadRaf(Arc<ReadRafGpu>);
+
+/// Lets an earlier stage start this kernel's scan prelude. The prelude needs
+/// only the instruction rows and the claim-reduction point, both fixed by the
+/// end of stage 2, so it can be built while later stages keep the device busy.
+#[derive(Clone)]
+pub(crate) struct EarlyReadRaf(Arc<ReadRafGpu>);
+
+/// One proof's early prelude, as the stage-2 kernel that learns the point
+/// holds it. The session holds the other end and decides when to build.
+pub(crate) struct EarlyScan(Arc<EarlyShared>);
+
+/// The session's end of an [`EarlyScan`].
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+struct EarlyScanCarry(#[cfg_attr(feature = "allocative", allocative(skip))] Arc<EarlyShared>);
+
+struct EarlyShared {
+    gpu: Arc<ReadRafGpu>,
+    rows: Arc<ConstantSuffix<InstructionCycleRow>>,
+    state: Mutex<EarlyState>,
+}
+
+#[derive(Default)]
+struct EarlyState {
+    point: Option<Vec<AkitaField>>,
+    job: Option<EarlyJob>,
+}
+
+struct EarlyJob {
+    owner: Arc<ResidentInstructionRows>,
+    worker: Option<JoinHandle<Result<ScanPrelude<AkitaField>, KernelError<AkitaField>>>>,
+}
+
+impl Drop for EarlyJob {
+    /// A job nobody collected still finishes before its buffers go away.
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            drop(worker.join());
+        }
+    }
+}
+
+impl EarlyReadRaf {
+    /// `None` when the session holds no prepared instruction rows for this
+    /// witness, or `JOLT_METAL_EARLY_READ_RAF=0` turns the early build off.
+    pub(crate) fn arm(
+        &self,
+        session: &mut ProofSession,
+        witness: &dyn JoltWitnessPlane<AkitaField>,
+        cycles: usize,
+    ) -> Option<EarlyScan> {
+        if std::env::var("JOLT_METAL_EARLY_READ_RAF").as_deref() == Ok("0") {
+            return None;
+        }
+        let rows = InstructionCycleRow::prepared(session, witness, cycles)
+            .ok()
+            .flatten()?;
+        let shared = Arc::new(EarlyShared {
+            gpu: Arc::clone(&self.0),
+            rows,
+            state: Mutex::default(),
+        });
+        session.park(EarlyScanCarry(Arc::clone(&shared)));
+        Some(EarlyScan(shared))
+    }
+}
+
+impl EarlyScan {
+    /// Records the claim-reduction point the prelude will be built for.
+    pub(crate) fn set_point(&self, r_reduction: &[AkitaField]) {
+        if let Ok(mut state) = self.0.state.lock() {
+            if state.point.is_none() {
+                state.point = Some(r_reduction.to_vec());
+            }
+        }
+    }
+}
+
+impl EarlyShared {
+    /// Starts the build on its own thread once the point is known. A second
+    /// call or a failed spawn does nothing: stage 5 then builds the prelude.
+    fn launch(&self) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if state.job.is_some() {
+            return;
+        }
+        let Some(point) = state.point.clone() else {
+            return;
+        };
+        let owner = ResidentInstructionRows::detached(&self.rows);
+        let (gpu, rows) = (Arc::clone(&self.gpu), Arc::clone(&self.rows));
+        let scan_owner = Arc::clone(&owner);
+        let parent = tracing::Span::current();
+        let worker = Builder::new()
+            .name("jolt-read-raf-early".into())
+            .spawn(move || {
+                parent.in_scope(|| {
+                    ScanPrelude::build(&point, rows, |input| {
+                        prepare_address_scan(&gpu, &scan_owner, input, MIN_GPU_PREFIX)
+                    })
+                })
+            });
+        if let Ok(worker) = worker {
+            state.job = Some(EarlyJob {
+                owner,
+                worker: Some(worker),
+            });
+        }
+    }
+}
+
+/// Starts the session's armed early prelude, if its point has been recorded.
+pub(crate) fn launch_early_scan(session: &ProofSession) {
+    if let Some(carry) = session.state::<EarlyScanCarry>() {
+        carry.0.launch();
+    }
+}
+
+impl MetalInstructionReadRaf {
+    pub(crate) fn early(&self) -> EarlyReadRaf {
+        EarlyReadRaf(Arc::clone(&self.0))
+    }
+}
 
 impl MetalInstructionReadRaf {
     pub(crate) fn new() -> Result<Self, MetalError> {
@@ -119,14 +246,42 @@ impl PrepareKernel<AkitaField, InstructionReadRaf<AkitaField>> for MetalInstruct
         Box<dyn SumcheckKernel<AkitaField, Relation = InstructionReadRaf<AkitaField>>>,
         KernelError<AkitaField>,
     > {
+        // A finished early prelude and the projection owner it filled. A
+        // build that failed is dropped and repeated below, where its error
+        // is reported.
+        let early = session
+            .take::<EarlyScanCarry>()
+            .and_then(|carry| carry.0.state.lock().ok()?.job.take())
+            .and_then(|mut job| {
+                let prelude = job.worker.take()?.join().ok()?.ok()?;
+                Some((Arc::clone(&job.owner), prelude))
+            });
+        let (early_owner, early): (Option<_>, Option<ScanPrelude<AkitaField>>) = early.unzip();
+        let early_key = early
+            .as_ref()
+            .map(|prelude| (prelude.r_reduction.clone(), Arc::clone(&prelude.rows)));
         let cpu = OptimizedInstructionReadRafKernel::prepare_with_scanner(
             session,
             witness,
             inputs,
+            early,
             |session, input| {
-                prepare_address_scan(Arc::clone(&self.0), session, input, MIN_GPU_PREFIX)
+                let owner = ResidentInstructionRows::shared(session, &input.rows)?;
+                let scan = prepare_address_scan(&self.0, &owner, input, MIN_GPU_PREFIX)?;
+                // The address scan does not hold the projection (the device
+                // scan reads its own keys), so carry it to the cycle consumer.
+                // Dropping it here would make that consumer project every row again.
+                owner.carry_to_next_stage(session);
+                Ok(scan)
             },
         )?;
+        // The scanner above did not run exactly when the kernel adopted the
+        // early prelude; its projection then reaches the cycle consumer the same way.
+        if let (Some(owner), Some((point, rows))) = (early_owner, early_key) {
+            if point == cpu.r_reduction && Arc::ptr_eq(&rows, &cpu.rows) {
+                owner.carry_to_next_stage(session);
+            }
+        }
         let resident = ResidentInstructionRows::shared(session, &cpu.rows)?;
         Ok(Box::new(MetalReadRafKernel {
             cpu,
@@ -137,22 +292,20 @@ impl PrepareKernel<AkitaField, InstructionReadRaf<AkitaField>> for MetalInstruct
     }
 }
 
+/// Builds the address scanner and, for a device scan, fills `owner`'s
+/// projection. Needs no session, so it can run on another thread.
 fn prepare_address_scan(
-    gpu: Arc<ReadRafGpu>,
-    session: &mut ProofSession,
+    gpu: &Arc<ReadRafGpu>,
+    owner: &ResidentInstructionRows,
     input: AddressScanInput<AkitaField>,
     minimum: usize,
 ) -> Result<Box<dyn AddressPhaseScanner<AkitaField>>, KernelError<AkitaField>> {
     if input.weights.len() < minimum {
         return Ok(Box::new(input.build()));
     }
-    let (host, owner) = build_projected_scan(&gpu, session, input)?;
-    let device =
-        address::DeviceAddressScan::try_new(gpu, session, &host, minimum).map_err(compute_error)?;
-    // The address scan does not hold the projection (the device scan reads its
-    // own keys), so carry it to the cycle consumer whichever scanner runs.
-    // Dropping it here would make that consumer project every row again.
-    owner.carry_to_next_stage(session);
+    let host = build_projected_scan(gpu, owner, input)?;
+    let device = address::DeviceAddressScan::try_new(Arc::clone(gpu), owner, &host, minimum)
+        .map_err(compute_error)?;
     Ok(match device {
         Some(device) => Box::new(device),
         None => Box::new(host),
@@ -161,12 +314,11 @@ fn prepare_address_scan(
 
 fn build_projected_scan(
     gpu: &ReadRafGpu,
-    session: &mut ProofSession,
+    owner: &ResidentInstructionRows,
     input: AddressScanInput<AkitaField>,
-) -> Result<(HostAddressScan<AkitaField>, Arc<ResidentInstructionRows>), KernelError<AkitaField>> {
+) -> Result<HostAddressScan<AkitaField>, KernelError<AkitaField>> {
     let _ = u32::try_from(input.weights.len())
         .map_err(|_| compute_error(invalid("address scan exceeds 32-bit indexing")))?;
-    let owner = ResidentInstructionRows::shared(session, &input.rows)?;
     let allocation = tracing::info_span!("metal_ra_rows_allocate").entered();
     // Runtime admission checks the exact byte length and current device
     // working set. No staging Vec or zero fill precedes the complete writes.
@@ -193,7 +345,7 @@ fn build_projected_scan(
             tail: InstructionCycleRow::compact_selectors(tail),
         })
         .map_err(compute_error)?;
-    Ok((host, owner))
+    Ok(host)
 }
 
 struct ReadRafGpu {

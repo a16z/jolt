@@ -70,7 +70,7 @@ impl MetalProductUniskip {
         MetalOuterUniskip::with_product(Arc::clone(&self.0))
     }
     pub(crate) fn claim_reduction(&self) -> MetalInstructionClaimReduction {
-        MetalInstructionClaimReduction(Arc::clone(&self.0))
+        MetalInstructionClaimReduction(Arc::clone(&self.0), None)
     }
     pub(crate) fn input(&self) -> Result<MetalInstructionInput, MetalError> {
         MetalInstructionInput::with_device(Arc::clone(&self.0.device))

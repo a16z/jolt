@@ -57,12 +57,18 @@ impl ResidentInstructionRows {
             }
             return Ok(owner);
         }
-        let owner = Arc::new(Self {
-            source,
-            uploaded: Mutex::new(None),
-        });
+        let owner = Self::detached(rows);
         session.park(SharedMetalRows(Arc::downgrade(&owner)));
         Ok(owner)
+    }
+
+    /// An owner no session knows of. A producer that builds its projection
+    /// away from the session publishes it with [`Self::carry_to_next_stage`].
+    pub(crate) fn detached(rows: &Arc<ConstantSuffix<InstructionCycleRow>>) -> Arc<Self> {
+        Arc::new(Self {
+            source: Arc::downgrade(rows),
+            uploaded: Mutex::new(None),
+        })
     }
 
     /// Publish a completed projection of this exact source owner. The CPU
