@@ -1,6 +1,7 @@
 #![expect(clippy::unwrap_used, reason = "independent reference oracle")]
 use super::super::tests::uniskip_input_claims;
 use super::*;
+use crate::optimized::registers_claim_reduction::metal::MetalRegistersClaimReduction;
 use crate::optimized::registers_read_write::test_support::{
     assert_kernel_parity_with_session, structured_fixture,
 };
@@ -18,6 +19,9 @@ use jolt_poly::Polynomial;
 use jolt_verifier::stages::relations::ConcreteSumcheck;
 use jolt_verifier::stages::stage2::product_remainder::product_remainder_input_values_from_uniskip_output;
 use jolt_verifier::stages::stage3::outputs::InstructionInput;
+use jolt_verifier::stages::stage3::registers_claim_reduction::{
+    RegistersClaimReduction, RegistersClaimReductionChallenges, RegistersClaimReductionInputClaims,
+};
 use jolt_witness::{collect_bundles, JoltWitnessOracle};
 
 #[test]
@@ -189,6 +193,40 @@ fn resident_operands_share_reference_claims_and_input_handoff() {
             &challenges,
         );
         assert!(session.state::<ForInput>().is_none());
+        assert!(weak_core.upgrade().is_some());
+
+        // The registers claim reduction builds its prefix sums from the same rows.
+        let relation = RegistersClaimReduction::new(TraceDimensions::new(log_t), tau.clone());
+        let evaluate = |polynomial: JoltVirtualPolynomial| {
+            let table = JoltWitnessOracle::<AkitaField>::oracle_table(
+                witness,
+                JoltPolynomialId::Virtual(polynomial),
+            )
+            .unwrap();
+            Polynomial::new(table).evaluate(&tau)
+        };
+        let claims = RegistersClaimReductionInputClaims {
+            rd_write_value: evaluate(JoltVirtualPolynomial::RdWriteValue),
+            rs1_value: evaluate(JoltVirtualPolynomial::Rs1Value),
+            rs2_value: evaluate(JoltVirtualPolynomial::Rs2Value),
+        };
+        let gamma = AkitaField::from_u64(251);
+        let input_claim =
+            claims.rd_write_value + gamma * claims.rs1_value + gamma * gamma * claims.rs2_value;
+        let registers_slot = MetalRegistersClaimReduction::new().unwrap();
+        assert_kernel_parity_with_session(
+            &mut session,
+            &registers_slot,
+            witness,
+            &relation,
+            &claims,
+            &RegistersClaimReductionInputClaims::default(),
+            &RegistersClaimReductionChallenges { gamma },
+            input_claim,
+            &challenges,
+        );
+        assert_eq!(registers_slot.dispatches(), 1);
+        assert!(session.state::<ForRegistersClaim>().is_none());
         assert!(weak_core.upgrade().is_none());
     });
 }

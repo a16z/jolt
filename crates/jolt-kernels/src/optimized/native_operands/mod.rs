@@ -170,6 +170,11 @@ pub(crate) type SharedCore = Arc<Mutex<CoreSource>>;
 pub(crate) struct ForRegisters(
     #[cfg_attr(feature = "allocative", allocative(skip))] pub(crate) SharedCore,
 );
+/// The stage-3 registers claim reduction's view of the core rows.
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+pub(crate) struct ForRegistersClaim(
+    #[cfg_attr(feature = "allocative", allocative(skip))] pub(crate) SharedCore,
+);
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 pub(crate) struct ForInput(
     #[cfg_attr(feature = "allocative", allocative(skip))] pub(crate) SharedCore,

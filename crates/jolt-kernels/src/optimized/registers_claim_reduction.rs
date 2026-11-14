@@ -75,6 +75,30 @@ impl WitnessBundle for RegisterValuesRow {
 
 pub struct OptimizedRegistersClaimReduction;
 
+#[cfg(feature = "metal")]
+pub(crate) mod metal;
+
+/// The prefix–suffix build's trace sums, computed away from the host scan:
+/// `sums[x_lo]` is `Σ_{x_hi} eq_suffix[x_hi] · column(x_hi ‖ x_lo)` for the
+/// rd-write, rs1 and rs2 columns over the rows below `prefix_cycles`. Every
+/// row from `prefix_cycles` on equals `tail`.
+pub(crate) struct PrefixColumnSums<F> {
+    pub(crate) sums: Vec<[F; 3]>,
+    pub(crate) prefix_cycles: usize,
+    pub(crate) tail: [u64; 3],
+}
+
+/// A source that can replace the host trace scan of the prefix–suffix build.
+/// `None` declines, and the kernel scans the trace itself.
+pub(crate) trait PrefixSumSource<F: JoltField>: Send {
+    fn column_sums(
+        self: Box<Self>,
+        eq_suffix: &[F],
+        prefix_vars: usize,
+        cycles: usize,
+    ) -> Result<Option<PrefixColumnSums<F>>, SumcheckError<F>>;
+}
+
 /// Prefix entries per Q-build block.
 const BLOCK: usize = 32;
 
@@ -121,6 +145,18 @@ impl<F: JoltField> PrepareKernel<F, RegistersClaimReduction<F>>
         inputs: ProverInputs<'_, F, RegistersClaimReduction<F>>,
     ) -> Result<Box<dyn SumcheckKernel<F, Relation = RegistersClaimReduction<F>>>, KernelError<F>>
     {
+        Self::prepare_with_source(witness, inputs, None)
+    }
+}
+
+impl OptimizedRegistersClaimReduction {
+    /// The kernel, with an optional source for the prefix–suffix sums.
+    pub(crate) fn prepare_with_source<F: JoltField>(
+        witness: &dyn JoltWitnessPlane<F>,
+        inputs: ProverInputs<'_, F, RegistersClaimReduction<F>>,
+        source: Option<Box<dyn PrefixSumSource<F>>>,
+    ) -> Result<Box<dyn SumcheckKernel<F, Relation = RegistersClaimReduction<F>>>, KernelError<F>>
+    {
         let relation = inputs.relation;
         let log_t = relation.rounds();
         if log_t == 0 {
@@ -153,6 +189,7 @@ impl<F: JoltField> PrepareKernel<F, RegistersClaimReduction<F>>
                 q: Vec::new(),
             },
             built: false,
+            source,
             challenges: RoundChallenges::new(log_t),
         }))
     }
@@ -186,29 +223,52 @@ struct ClaimReductionKernel<F: JoltField> {
     /// scan out of `prepare` lets a round scheduler run it while other members
     /// of the batch wait on a device.
     built: bool,
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    source: Option<Box<dyn PrefixSumSource<F>>>,
     challenges: RoundChallenges<F>,
 }
 
 impl<F: JoltField> ClaimReductionKernel<F> {
-    fn build_prefix_suffix(&mut self) -> Result<(), WitnessError> {
+    fn build_prefix_suffix(&mut self) -> Result<(), SumcheckError<F>> {
         if self.built {
             return Ok(());
         }
         self.built = true;
-        let (log_t, prefix_cycles) = (self.log_t, self.prefix_cycles);
+        let missing = |_: WitnessError| SumcheckError::MissingEvaluationSource {
+            kind: "register values row",
+        };
+        let log_t = self.log_t;
         let (gamma, gamma_sq) = (self.gamma, self.gamma_sq);
         let tau = self.tau.as_slice();
         let cycles = 1usize << log_t;
-        let access = self.values.access();
-        let tail = access
-            .row(prefix_cycles.min(cycles - 1))?
-            .0
-            .map(F::from_u64);
         let (tau_hi, tau_lo) = tau.split_at(suffix_vars(log_t));
         let prefix_vars = tau_lo.len();
         let p = EqPolynomial::<F>::evals(tau_lo, None);
         let eq_suffix = EqPolynomial::<F>::evals(tau_hi, None);
         let width = 1usize << prefix_vars;
+        let access = self.values.access();
+        let mut prefix_cycles = self.prefix_cycles;
+        let mut tail = access
+            .row(prefix_cycles.min(cycles - 1))
+            .map_err(missing)?
+            .0;
+        // A source's sums cover the rows below its own constant-suffix start,
+        // which may differ from this kernel's; the tail terms follow it.
+        let supplied = match self.source.take() {
+            Some(source) => source.column_sums(&eq_suffix, prefix_vars, cycles)?,
+            None => None,
+        };
+        if let Some(supplied) = &supplied {
+            if supplied.sums.len() != width || supplied.prefix_cycles > cycles {
+                return Err(SumcheckError::Compute {
+                    backend: "registers claim reduction",
+                    reason: "supplied prefix sums have the wrong shape".to_owned(),
+                });
+            }
+            prefix_cycles = supplied.prefix_cycles;
+            tail = supplied.tail;
+        }
+        let tail = tail.map(F::from_u64);
         let live_high = prefix_cycles.div_ceil(width);
         let partial = prefix_cycles % width;
         let tail_weight: F = eq_suffix[live_high..].iter().copied().sum();
@@ -217,6 +277,25 @@ impl<F: JoltField> ClaimReductionKernel<F> {
             .copied()
             .unwrap_or(F::zero());
         let tail_value = tail[0] + gamma * tail[1] + gamma_sq * tail[2];
+        let tail_term = |x_lo: usize| {
+            let weight = tail_weight
+                + if partial != 0 && x_lo >= partial {
+                    partial_weight
+                } else {
+                    F::zero()
+                };
+            weight * tail_value
+        };
+        if let Some(supplied) = supplied {
+            let q = supplied
+                .sums
+                .iter()
+                .enumerate()
+                .map(|(x_lo, sum)| sum[0] + gamma * sum[1] + gamma_sq * sum[2] + tail_term(x_lo))
+                .collect();
+            self.phase = Phase::PrefixSuffix { p, q };
+            return Ok(());
+        }
 
         let build_q_block =
             |(block_index, q_block): (usize, &mut [F])| -> Result<(), WitnessError> {
@@ -234,17 +313,10 @@ impl<F: JoltField> ClaimReductionKernel<F> {
                     }
                 }
                 for (i, (q, fold)) in q_block.iter_mut().zip(folds).enumerate() {
-                    let x_lo = block_index * BLOCK + i;
-                    let weight = tail_weight
-                        + if partial != 0 && x_lo >= partial {
-                            partial_weight
-                        } else {
-                            F::zero()
-                        };
                     *q = fold[0].reduce()
                         + gamma * fold[1].reduce()
                         + gamma_sq * fold[2].reduce()
-                        + weight * tail_value;
+                        + tail_term(block_index * BLOCK + i);
                 }
                 Ok(())
             };
@@ -252,11 +324,13 @@ impl<F: JoltField> ClaimReductionKernel<F> {
         #[cfg(feature = "parallel")]
         q.par_chunks_mut(BLOCK)
             .enumerate()
-            .try_for_each(build_q_block)?;
+            .try_for_each(build_q_block)
+            .map_err(missing)?;
         #[cfg(not(feature = "parallel"))]
         q.chunks_mut(BLOCK)
             .enumerate()
-            .try_for_each(build_q_block)?;
+            .try_for_each(build_q_block)
+            .map_err(missing)?;
         self.phase = Phase::PrefixSuffix { p, q };
         Ok(())
     }
@@ -362,10 +436,7 @@ impl<F: JoltField> ProveRounds<F> for ClaimReductionKernel<F> {
         _round: usize,
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
-        self.build_prefix_suffix()
-            .map_err(|_| SumcheckError::MissingEvaluationSource {
-                kind: "register values row",
-            })?;
+        self.build_prefix_suffix()?;
         if let Some(challenge) = bind {
             self.bind(challenge)?;
         }

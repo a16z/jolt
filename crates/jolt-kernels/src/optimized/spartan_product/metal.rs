@@ -2,7 +2,8 @@
 use super::super::instruction_claim_reduction::metal::MetalInstructionClaimReduction;
 use super::super::instruction_input::metal::MetalInstructionInput;
 use super::super::native_operands::{
-    ForClaimReduction, ForInput, ForProduct, InputTerms, OpeningClaims, Stage2Source, SOURCE_HEADER,
+    ForClaimReduction, ForInput, ForProduct, ForRegistersClaim, InputTerms, OpeningClaims,
+    Stage2Source, SOURCE_HEADER,
 };
 use std::mem::MaybeUninit;
 
@@ -186,6 +187,7 @@ impl
             Some(compute),
         )?;
         session.park(ForInput(Arc::clone(&source.core)));
+        session.park(ForRegistersClaim(Arc::clone(&source.core)));
         session.park(ForClaimReduction(source));
         Ok(())
     }
