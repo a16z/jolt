@@ -63,7 +63,11 @@ where
         );
         assembled.rows.check_extraction()?;
         let (commitment, hint) = committed?;
-        PCS::release_post_commit_residency(request.setup())?;
+        // With the opening's setup transforms prewarmed during the commitment
+        // (`AKITA_PREWARM_OPENING_NTT=1`), releasing them here would undo it.
+        if std::env::var_os("AKITA_PREWARM_OPENING_NTT").is_none_or(|value| value != "1") {
+            PCS::release_post_commit_residency(request.setup())?;
+        }
         #[cfg(feature = "field-inline")]
         session.park(assembled.increments);
         Ok(WitnessCommitment {
