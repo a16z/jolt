@@ -767,7 +767,10 @@ pub fn run_sweep(args: &BenchmarkArgs) -> bool {
 }
 
 struct ProvenRun {
+    /// The first proof in the process.
     duration: Duration,
+    /// Every proof in order; more than one only under `JOLT_PROFILE_PROOFS`.
+    all_durations: Vec<Duration>,
     e2e_duration: Duration,
     setup_duration: Duration,
     verifier_parallel: VerificationRun,
@@ -951,6 +954,7 @@ fn run_workload(args: &ProfileArgs, scale: u32, run_dir: &Path) -> ProfileResult
             "scale_log2": scale,
             "e2e_s": run.e2e_duration.as_secs_f64(),
             "prove_s": duration.as_secs_f64(),
+            "prove_all_s": run.all_durations.iter().map(Duration::as_secs_f64).collect::<Vec<_>>(),
             "setup_s": run.setup_duration.as_secs_f64(),
             "verify_s": run.verifier_parallel.seconds(),
             "verify_single_s": run.verifier_single_threaded.seconds(),
@@ -1116,6 +1120,7 @@ fn prove_workload(
     )
     .expect("modular prove");
     let duration = now.elapsed();
+    let all_durations = vec![duration];
 
     let proof_size = bincode::serde::encode_to_vec(&proof, bincode::config::standard())
         .expect("serialize proof")
@@ -1149,6 +1154,7 @@ fn prove_workload(
 
     Ok(ProvenRun {
         duration,
+        all_durations,
         e2e_duration,
         setup_duration,
         verifier_parallel,
@@ -1281,20 +1287,38 @@ fn prove_workload(
     // and native commit, all sumcheck stages, and the native grouped opening).
     // The `jolt_prover::prove` root span covers exactly
     // this interval; the Instant is the `--format none` baseline.
-    #[cfg(feature = "metal")]
-    jolt_kernels::metal_batch_audit_marker("proof_begin");
-    let now = Instant::now();
-    let proof = crate::akita::prove::<AkitaField, AkitaScheme, AkitaVc, ProverState<Keccak>>(
-        backend.with_witness(&witness),
-        &prover_preprocessing,
-        &config,
-        None,
-        &public_io,
-    )
-    .expect("modular Akita prove");
-    let duration = now.elapsed();
-    #[cfg(feature = "metal")]
-    jolt_kernels::metal_batch_audit_marker("proof_end");
+    //
+    // `JOLT_PROFILE_PROOFS=n` proves the same witness `n` times in this
+    // process, each with a fresh session. The first proof is the reported
+    // cold measurement; later ones show the steady state of a prover that
+    // keeps its backend and allocator between proofs. The last is verified.
+    let proofs = std::env::var("JOLT_PROFILE_PROOFS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|count| *count > 0)
+        .unwrap_or(1);
+    let mut all_durations = Vec::with_capacity(proofs);
+    let mut last = None;
+    for _ in 0..proofs {
+        drop(last.take());
+        #[cfg(feature = "metal")]
+        jolt_kernels::metal_batch_audit_marker("proof_begin");
+        let now = Instant::now();
+        let proof = crate::akita::prove::<AkitaField, AkitaScheme, AkitaVc, ProverState<Keccak>>(
+            backend.with_witness(&witness),
+            &prover_preprocessing,
+            &config,
+            None,
+            &public_io,
+        )
+        .expect("modular Akita prove");
+        all_durations.push(now.elapsed());
+        #[cfg(feature = "metal")]
+        jolt_kernels::metal_batch_audit_marker("proof_end");
+        last = Some(proof);
+    }
+    let proof = last.expect("at least one proof");
+    let duration = all_durations[0];
 
     // Akita's opening is the argument string's suffix, after the stage 1-7
     // prover messages.
@@ -1328,6 +1352,7 @@ fn prove_workload(
 
     Ok(ProvenRun {
         duration,
+        all_durations,
         e2e_duration,
         setup_duration,
         verifier_parallel,
