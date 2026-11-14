@@ -16,7 +16,9 @@ use crate::optimized::ram_read_write::metal::MetalRamReadWrite;
 use crate::optimized::ram_trace::RamCycleRecords;
 use crate::optimized::ram_val_check::metal::MetalRamVal;
 use crate::optimized::registers_claim_reduction::metal::MetalRegistersClaimReduction;
-use crate::optimized::registers_read_write::metal::MetalRegistersReadWrite;
+use crate::optimized::registers_read_write::metal::{
+    EarlyRegisterColumns, MetalRegistersReadWrite,
+};
 use crate::optimized::spartan_outer::metal::EarlyOuterCapture;
 use crate::optimized::spartan_product::metal::MetalProductUniskip;
 use crate::{
@@ -47,6 +49,7 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> JoltBackend<AkitaField, PCS> {
     pub fn with_metal_compute(mut self) -> Result<Self, MetalError> {
         let mut registers = MetalRegistersReadWrite::new()?;
         self.registers_val_evaluation = Box::new(registers.value_evaluation()?);
+        let register_columns = registers.early_columns();
         self.registers_read_write = Box::new(registers);
         let ram = MetalRamVal::new()?;
         let ram_rw = MetalRamReadWrite::new()?;
@@ -59,6 +62,7 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> JoltBackend<AkitaField, PCS> {
             inner: self.commit,
             byte_limit: 6 << 30,
             outer: outer.early_capture(),
+            register_columns,
         });
         self.spartan_shift = Box::new(outer.shift()?);
         self.spartan_outer_uniskip = Box::new(outer);
@@ -92,6 +96,7 @@ struct SharedInstructionCommit<PCS: CommitmentScheme<Field = AkitaField>> {
     inner: Box<dyn CommitWitness<AkitaField, PCS>>,
     byte_limit: u64,
     outer: EarlyOuterCapture,
+    register_columns: EarlyRegisterColumns,
 }
 
 impl<PCS: CommitmentScheme<Field = AkitaField>> CommitWitness<AkitaField, PCS>
@@ -118,6 +123,8 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> CommitWitness<AkitaField, PCS>
             let mut capture = Some(capture);
             let mut worker = None;
             let mut ram = None;
+            let mut registers = None;
+            let register_columns = &self.register_columns;
             let mut start = || {
                 if let Some(capture) = capture.take() {
                     let outer_parent = parent.clone();
@@ -138,6 +145,14 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> CommitWitness<AkitaField, PCS>
                             ram_parent.in_scope(|| {
                                 RamCycleRecords::collect_from::<AkitaField>(witness, cycles)
                             })
+                        })
+                        .ok();
+                    // Likewise the register columns stage 4 opens with.
+                    let registers_parent = parent.clone();
+                    registers = Builder::new()
+                        .name("jolt-register-columns".into())
+                        .spawn_scoped(scope, move || {
+                            registers_parent.in_scope(|| register_columns.collect(witness, cycles))
                         })
                         .ok();
                 }
@@ -165,6 +180,10 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> CommitWitness<AkitaField, PCS>
             // A collection that failed reports its error when stage 2 repeats it.
             if let Some(Ok(Ok(Some(collected)))) = ram.map(|worker| worker.join()) {
                 collected.park(session);
+            }
+            // Columns that failed to build are rebuilt, and reported, by stage 4.
+            if let Some(Ok(Ok(Some(columns)))) = registers.map(|worker| worker.join()) {
+                session.park(columns);
             }
             Ok(committed)
         })

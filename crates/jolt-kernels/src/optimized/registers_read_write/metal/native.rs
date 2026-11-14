@@ -114,6 +114,101 @@ impl IncrementWriter {
     }
 }
 
+/// The CPU index columns and write increments of the register rows. They
+/// depend on the trace alone, so they can be built before stage 4.
+pub(super) struct RegisterColumns {
+    rs1: Vec<Option<u8>>,
+    rs2: Vec<Option<u8>>,
+    rd: Vec<Option<u8>>,
+    rd_inc: NativeIncrements,
+}
+
+impl RegisterColumns {
+    pub(super) fn len(&self) -> usize {
+        self.rs1.len()
+    }
+
+    /// The columns of the trace's first `prefix` cycles.
+    #[tracing::instrument(skip_all, name = "metal_registers_columns", fields(prefix))]
+    pub(super) fn from_trace(
+        device: &Device,
+        access: &RandomAccessRows,
+        prefix: usize,
+    ) -> Result<Self, KernelError<F>> {
+        Self::fill(device, prefix, |index| {
+            access.window::<RegisterCycleRow>(index)
+        })
+    }
+
+    /// One pass over the `prefix` rows `row_at` yields.
+    fn fill<E: Into<KernelError<F>> + Send>(
+        device: &Device,
+        prefix: usize,
+        row_at: impl Fn(usize) -> Result<RegisterCycleRow, E> + Sync,
+    ) -> Result<Self, KernelError<F>> {
+        let mut rs1 = Vec::with_capacity(prefix);
+        let mut rs2 = Vec::with_capacity(prefix);
+        let mut rd = Vec::with_capacity(prefix);
+        let mut increments = IncrementWriter::new(device, prefix)?;
+        let inc = increments.slots(prefix)?;
+        #[cfg(feature = "parallel")]
+        {
+            let error = FirstErrorLatch::new();
+            (
+                rs1.spare_capacity_mut()[..prefix].par_chunks_mut(1 << 14),
+                rs2.spare_capacity_mut()[..prefix].par_chunks_mut(1 << 14),
+                rd.spare_capacity_mut()[..prefix].par_chunks_mut(1 << 14),
+                inc.par_chunks_mut(1 << 14),
+            )
+                .into_par_iter()
+                .enumerate()
+                .for_each(|(chunk, (rs1, rs2, rd, inc))| {
+                    for offset in 0..inc.len() {
+                        let index = (chunk << 14) + offset;
+                        match row_at(index) {
+                            Ok(row) => {
+                                let _ = rs1[offset].write(row.rs1.map(|(index, _)| index));
+                                let _ = rs2[offset].write(row.rs2.map(|(index, _)| index));
+                                let _ = rd[offset].write(row.rd.map(|(index, ..)| index));
+                                let _ = inc[offset].write(row.write_increment());
+                            }
+                            Err(failure) => {
+                                error.record(index, failure);
+                                return;
+                            }
+                        }
+                    }
+                });
+            if let Some(failure) = error.take() {
+                return Err(failure.into());
+            }
+            // SAFETY: the joined disjoint writers initialized every slot of all
+            // three index columns; a failed row returned before this point.
+            unsafe {
+                rs1.set_len(prefix);
+                rs2.set_len(prefix);
+                rd.set_len(prefix);
+            }
+        }
+        #[cfg(not(feature = "parallel"))]
+        for (index, inc) in inc.iter_mut().enumerate() {
+            let row = row_at(index).map_err(Into::into)?;
+            rs1.push(row.rs1.map(|(index, _)| index));
+            rs2.push(row.rs2.map(|(index, _)| index));
+            rd.push(row.rd.map(|(index, ..)| index));
+            let _ = inc.write(row.write_increment());
+        }
+        Ok(Self {
+            rs1,
+            rs2,
+            rd,
+            // SAFETY: a failed row returned above; every increment slot of
+            // the prefix was otherwise written.
+            rd_inc: unsafe { increments.finish(prefix)? },
+        })
+    }
+}
+
 pub(super) enum NativeRows {
     Captured {
         values: DeviceBuffer<NativeRow>,
@@ -262,65 +357,34 @@ impl NativeRows {
         u32::from(matches!(self, Self::Shared { .. }))
     }
 
+    /// `early` holds columns already built from the same trace; they are
+    /// used when they cover exactly this prefix and rebuilt otherwise.
     #[tracing::instrument(skip_all, name = "metal_registers_shared_claims")]
     pub(super) fn collect_shared(
         mut self,
         device: &Device,
+        early: Option<RegisterColumns>,
     ) -> Result<CollectRegisterEntries<Self, NativeIncrements>, KernelError<F>> {
         let Self::Shared { values, rows, .. } = &mut self else {
             return Err(KernelError::InvariantViolation {
                 reason: "shared claims require native core rows",
             });
         };
-        let source = &values.read().map_err(compute_error)?[..*rows];
-        let prefix = source.len();
-        let mut rs1_indices = Vec::with_capacity(prefix);
-        let mut rs2_indices = Vec::with_capacity(prefix);
-        let mut rd_indices = Vec::with_capacity(prefix);
-        let mut increments = IncrementWriter::new(device, prefix)?;
-        let rd_inc = increments.slots(prefix)?;
-        #[cfg(feature = "parallel")]
-        {
-            (
-                source.par_chunks(1 << 14),
-                rs1_indices.spare_capacity_mut()[..prefix].par_chunks_mut(1 << 14),
-                rs2_indices.spare_capacity_mut()[..prefix].par_chunks_mut(1 << 14),
-                rd_indices.spare_capacity_mut()[..prefix].par_chunks_mut(1 << 14),
-                rd_inc.par_chunks_mut(1 << 14),
-            )
-                .into_par_iter()
-                .for_each(|(source, rs1, rs2, rd, inc)| {
-                    for (offset, core) in source.iter().enumerate() {
-                        let row = core.register_row();
-                        let _ = rs1[offset].write(row.rs1.map(|(index, _)| index));
-                        let _ = rs2[offset].write(row.rs2.map(|(index, _)| index));
-                        let _ = rd[offset].write(row.rd.map(|(index, ..)| index));
-                        let _ = inc[offset].write(row.write_increment());
-                    }
-                });
-            // SAFETY: all disjoint slices have the source's exact length, and
-            // the joined, infallible writers initialized every claimed element.
-            unsafe {
-                rs1_indices.set_len(prefix);
-                rs2_indices.set_len(prefix);
-                rd_indices.set_len(prefix);
+        let columns = match early {
+            Some(columns) if columns.len() == *rows => columns,
+            _ => {
+                let source = &values.read().map_err(compute_error)?[..*rows];
+                RegisterColumns::fill(device, source.len(), |index| {
+                    Ok::<_, KernelError<F>>(source[index].register_row())
+                })?
             }
-        }
-        #[cfg(not(feature = "parallel"))]
-        for (core, inc) in source.iter().zip(rd_inc) {
-            let row = core.register_row();
-            rs1_indices.push(row.rs1.map(|(index, _)| index));
-            rs2_indices.push(row.rs2.map(|(index, _)| index));
-            rd_indices.push(row.rd.map(|(index, ..)| index));
-            let _ = inc.write(row.write_increment());
-        }
+        };
         Ok(CollectRegisterEntries {
             entries: self,
-            rs1_indices,
-            rs2_indices,
-            rd_indices,
-            // SAFETY: all source slots were initialized by the joined collector.
-            rd_inc: unsafe { increments.finish(prefix)? },
+            rs1_indices: columns.rs1,
+            rs2_indices: columns.rs2,
+            rd_indices: columns.rd,
+            rd_inc: columns.rd_inc,
         })
     }
 

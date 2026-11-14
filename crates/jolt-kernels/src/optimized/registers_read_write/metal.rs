@@ -23,7 +23,7 @@ use super::*;
 mod message;
 mod native;
 mod topology;
-use native::NativeRows;
+use native::{NativeRows, RegisterColumns};
 mod state;
 use message::RoundWeights;
 use state::DeviceCycle;
@@ -74,6 +74,74 @@ impl MetalRegistersReadWrite {
     }
 }
 
+/// Builds the register columns of a trace before stage 4 asks for them: they
+/// depend on the trace alone, and the host is mostly idle while the device
+/// commits the trace.
+#[derive(Clone)]
+pub(crate) struct EarlyRegisterColumns {
+    gpu: Arc<RegisterGpu>,
+    min_rows: usize,
+}
+
+/// Columns built by [`EarlyRegisterColumns`], with the trace and domain they
+/// were built from.
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+pub(crate) struct ParkedRegisterColumns {
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    columns: RegisterColumns,
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    source: jolt_witness::RandomAccessRows,
+    cycles: usize,
+}
+
+impl EarlyRegisterColumns {
+    /// `None` when stage 4 would not take the native path for this trace, or
+    /// `JOLT_METAL_EARLY_REGISTERS=0` turns the early build off.
+    pub(crate) fn collect(
+        &self,
+        witness: &dyn JoltWitnessPlane<F>,
+        cycles: usize,
+    ) -> Result<Option<ParkedRegisterColumns>, KernelError<F>> {
+        if std::env::var("JOLT_METAL_EARLY_REGISTERS").as_deref() == Ok("0") {
+            return Ok(None);
+        }
+        let Some(source) = witness.random_access() else {
+            return Ok(None);
+        };
+        let prefix = CollectRegisterEntries::retained_cycles(witness, cycles)?;
+        if prefix == 0 || prefix < self.min_rows || source.cycles() < cycles {
+            return Ok(None);
+        }
+        let columns = RegisterColumns::from_trace(&self.gpu.device, &source, prefix)?;
+        Ok(Some(ParkedRegisterColumns {
+            columns,
+            source,
+            cycles,
+        }))
+    }
+}
+
+impl ParkedRegisterColumns {
+    /// The columns, if they were built from `access` over `cycles` cycles.
+    fn matching(
+        self,
+        access: Option<&jolt_witness::RandomAccessRows>,
+        cycles: usize,
+    ) -> Option<RegisterColumns> {
+        (self.cycles == cycles && access.is_some_and(|access| self.source.same_source(access)))
+            .then_some(self.columns)
+    }
+}
+
+impl MetalRegistersReadWrite {
+    pub(crate) fn early_columns(&self) -> EarlyRegisterColumns {
+        EarlyRegisterColumns {
+            gpu: Arc::clone(&self.gpu),
+            min_rows: self.min_rows,
+        }
+    }
+}
+
 /// The immutable seed allocation already used in stage4; stage5 consumes it once.
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 pub(crate) struct SharedRdIncrements {
@@ -115,6 +183,9 @@ impl PrepareKernel<F, RegistersReadWriteChecking<F>> for MetalRegistersReadWrite
         let cycles = 1usize << dimensions.log_t();
         let access = witness.random_access();
         let prefix = CollectRegisterEntries::retained_cycles(witness, cycles)?;
+        let early = session
+            .take::<ParkedRegisterColumns>()
+            .and_then(|parked| parked.matching(access.as_ref(), cycles));
         let shared = match (session.take::<ForRegisters>(), access.as_ref()) {
             (Some(source), Some(access)) => {
                 NativeRows::take_shared(source, &self.gpu.device, access, cycles, prefix)?
@@ -175,7 +246,7 @@ impl PrepareKernel<F, RegistersReadWriteChecking<F>> for MetalRegistersReadWrite
             witness,
             inputs,
             |_, _| match shared {
-                Some(rows) => rows.collect_shared(&self.gpu.device),
+                Some(rows) => rows.collect_shared(&self.gpu.device, early),
                 None => NativeRows::capture(&self.gpu, &access, prefix),
             },
         )?;
