@@ -75,6 +75,9 @@ impl WitnessBundle for RegisterValuesRow {
 
 pub struct OptimizedRegistersClaimReduction;
 
+/// Prefix entries per Q-build block.
+const BLOCK: usize = 32;
+
 /// Variables of `tau_hi`, the suffix half of the `log_t`-variable point;
 /// `tau_lo`, the prefix half, takes the rest.
 const fn suffix_vars(log_t: usize) -> usize {
@@ -85,7 +88,7 @@ impl OptimizedRegistersClaimReduction {
     /// Peak bytes of the kernel over `2^log_t` cycles, or `None` past
     /// `usize::MAX`, with `P` prefix and `S` suffix entries ([`suffix_vars`]).
     /// Preparation holds the `P`-entry prefix eq table, the `S`-entry suffix
-    /// eq table and the `P`-entry Q table while the pool's workers fold. The
+    /// eq table and the `P`-entry Q table while the pool's Q blocks fold. The
     /// dense transition holds the prefix and Q tables at their `2P` capacity,
     /// the `2P` prefix eq tables and the `3S` folds beside the four `S`-entry
     /// dense tables. Not counted: transients inside `jolt-poly` evaluations
@@ -95,11 +98,10 @@ impl OptimizedRegistersClaimReduction {
             1usize << (log_t - suffix_vars(log_t)),
             1usize << suffix_vars(log_t),
         );
-        // Each worker folds into `3P` accumulators and returns `3P` sums.
-        let scratch = pool_workers()
-            .min(s)
-            .checked_mul(p)?
-            .checked_mul(3 * (size_of::<F::SmallScalarAccumulator>() + size_of::<F>()))?;
+        let blocks = pool_workers().min(p.div_ceil(BLOCK));
+        let scratch = blocks
+            .checked_mul(BLOCK.min(p))?
+            .checked_mul(3 * size_of::<F::SmallScalarAccumulator>())?;
         let bytes = |p_tables: usize, s_tables: usize| {
             p.checked_mul(p_tables)?
                 .checked_add(s.checked_mul(s_tables)?)?
@@ -216,61 +218,45 @@ impl<F: JoltField> ClaimReductionKernel<F> {
             .unwrap_or(F::zero());
         let tail_value = tail[0] + gamma * tail[1] + gamma_sq * tail[2];
 
-        // One pass in cycle order: each worker owns a contiguous run of suffix
-        // stripes and a full set of prefix accumulators, so the trace and the
-        // accumulators are both walked sequentially.
-        let workers = pool_workers().min(live_high).max(1);
-        let stripes = live_high.div_ceil(workers);
-        let fold_stripes = |worker: usize| -> Result<Vec<[F; 3]>, WitnessError> {
-            let mut folds = vec![[F::SmallScalarAccumulator::default(); 3]; width];
-            let first = worker * stripes;
-            for (x_hi, &eq_hi) in eq_suffix
-                .iter()
-                .enumerate()
-                .take(live_high.min(first + stripes))
-                .skip(first)
-            {
-                let eq_hi_shifted = eq_hi.mul_pow_2(32);
-                let base = x_hi << prefix_vars;
-                let live = prefix_cycles.saturating_sub(base);
-                for (x_lo, fold) in folds.iter_mut().take(live).enumerate() {
-                    let row = access.row(base + x_lo)?.0;
-                    fmadd_u64_split(&mut fold[0], eq_hi, eq_hi_shifted, row[0]);
-                    fmadd_u64_split(&mut fold[1], eq_hi, eq_hi_shifted, row[1]);
-                    fmadd_u64_split(&mut fold[2], eq_hi, eq_hi_shifted, row[2]);
-                }
-            }
-            Ok(folds
-                .into_iter()
-                .map(|fold| fold.map(|column| column.reduce()))
-                .collect())
-        };
-        #[cfg(feature = "parallel")]
-        let partials = (0..workers)
-            .into_par_iter()
-            .map(fold_stripes)
-            .collect::<Result<Vec<_>, _>>()?;
-        #[cfg(not(feature = "parallel"))]
-        let partials = (0..workers)
-            .map(fold_stripes)
-            .collect::<Result<Vec<_>, _>>()?;
-        let q: Vec<F> = (0..width)
-            .map(|x_lo| {
-                let mut sum = [F::zero(); 3];
-                for partial_sums in &partials {
-                    for (total, value) in sum.iter_mut().zip(partial_sums[x_lo]) {
-                        *total += value;
+        let build_q_block =
+            |(block_index, q_block): (usize, &mut [F])| -> Result<(), WitnessError> {
+                let mut folds = vec![[F::SmallScalarAccumulator::default(); 3]; q_block.len()];
+                for (x_hi, &eq_hi) in eq_suffix.iter().take(live_high).enumerate() {
+                    let eq_hi_shifted = eq_hi.mul_pow_2(32);
+                    let base = x_hi << prefix_vars;
+                    let live = prefix_cycles.saturating_sub(base + block_index * BLOCK);
+                    for (i, fold) in folds.iter_mut().take(live).enumerate() {
+                        let x_lo = block_index * BLOCK + i;
+                        let row = access.row(base + x_lo)?.0;
+                        fmadd_u64_split(&mut fold[0], eq_hi, eq_hi_shifted, row[0]);
+                        fmadd_u64_split(&mut fold[1], eq_hi, eq_hi_shifted, row[1]);
+                        fmadd_u64_split(&mut fold[2], eq_hi, eq_hi_shifted, row[2]);
                     }
                 }
-                let weight = tail_weight
-                    + if partial != 0 && x_lo >= partial {
-                        partial_weight
-                    } else {
-                        F::zero()
-                    };
-                sum[0] + gamma * sum[1] + gamma_sq * sum[2] + weight * tail_value
-            })
-            .collect();
+                for (i, (q, fold)) in q_block.iter_mut().zip(folds).enumerate() {
+                    let x_lo = block_index * BLOCK + i;
+                    let weight = tail_weight
+                        + if partial != 0 && x_lo >= partial {
+                            partial_weight
+                        } else {
+                            F::zero()
+                        };
+                    *q = fold[0].reduce()
+                        + gamma * fold[1].reduce()
+                        + gamma_sq * fold[2].reduce()
+                        + weight * tail_value;
+                }
+                Ok(())
+            };
+        let mut q = vec![F::zero(); 1 << prefix_vars];
+        #[cfg(feature = "parallel")]
+        q.par_chunks_mut(BLOCK)
+            .enumerate()
+            .try_for_each(build_q_block)?;
+        #[cfg(not(feature = "parallel"))]
+        q.chunks_mut(BLOCK)
+            .enumerate()
+            .try_for_each(build_q_block)?;
         self.phase = Phase::PrefixSuffix { p, q };
         Ok(())
     }
