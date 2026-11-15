@@ -4,7 +4,11 @@ use super::*;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
-const COUNT_BYTES: usize = 64 << 20;
+/// Host bytes the count workers' per-address cursors may take together. The
+/// fill scatters on the same workers, so this caps both passes' threads.
+const COUNT_BYTES: usize = 144 << 20;
+/// Addresses per task when the workers' counts are merged.
+const MERGE: usize = 1 << 12;
 struct Worker {
     start: usize,
     end: usize,
@@ -103,22 +107,32 @@ impl Layout {
         let mut workers: Vec<_> = (0..count_workers).into_par_iter().map(count).collect();
         #[cfg(not(feature = "parallel"))]
         let mut workers: Vec<_> = (0..count_workers).map(count).collect();
+        // Three passes merge the workers' counts: per-address totals, the
+        // running offsets with their descriptors, then every worker's first
+        // slot at each address. Only the middle one is inherently serial.
+        let total = |address: usize| -> u32 {
+            workers.iter().map(|worker| worker.addresses[address]).sum()
+        };
+        #[cfg(feature = "parallel")]
+        let totals: Vec<u32> = (0..k)
+            .into_par_iter()
+            .with_min_len(MERGE)
+            .map(total)
+            .collect();
+        #[cfg(not(feature = "parallel"))]
+        let totals: Vec<u32> = (0..k).map(total).collect();
         let mut segments = Vec::with_capacity(k);
         let mut bounded = Vec::new();
         let mut hot = Vec::new();
         let mut chunks = Vec::new();
         let mut accesses = 0usize;
         let mut hot_rows = 0usize;
-        for address in 0..k {
+        for (address, &count) in totals.iter().enumerate() {
+            let count = count as usize;
             let first = accesses;
-            for worker in &mut workers {
-                let count = worker.addresses[address];
-                worker.addresses[address] = u32_len(accesses)?;
-                accesses = accesses
-                    .checked_add(count as usize)
-                    .ok_or_else(|| invalid("RAM access count overflow"))?;
-            }
-            let count = accesses - first;
+            accesses = accesses
+                .checked_add(count)
+                .ok_or_else(|| invalid("RAM access count overflow"))?;
             let aux = hot_rows;
             if count > TILE {
                 let index = hot.len();
@@ -145,6 +159,36 @@ impl Layout {
                 aux_offset: u32_len(aux)?,
             });
         }
+        drop(totals);
+        // Offsets end at `accesses`, which fits `u32` with the prefix.
+        let _ = u32_len(accesses)?;
+        let mut parts: Vec<_> = workers
+            .iter_mut()
+            .map(|worker| worker.addresses.chunks_mut(MERGE))
+            .collect();
+        let cursors: Vec<Vec<&mut [u32]>> = (0..k.div_ceil(MERGE))
+            .map(|_| parts.iter_mut().filter_map(Iterator::next).collect())
+            .collect();
+        let place = |(mut cursors, segments): (Vec<&mut [u32]>, &[Segment])| {
+            for (index, segment) in segments.iter().enumerate() {
+                let mut next = segment.offset;
+                for worker in &mut cursors {
+                    let count = worker[index];
+                    worker[index] = next;
+                    next += count;
+                }
+            }
+        };
+        #[cfg(feature = "parallel")]
+        cursors
+            .into_par_iter()
+            .zip(segments.par_chunks(MERGE))
+            .for_each(place);
+        #[cfg(not(feature = "parallel"))]
+        cursors
+            .into_iter()
+            .zip(segments.chunks(MERGE))
+            .for_each(place);
         let mut tiles = Vec::with_capacity(prefix.div_ceil(TILE));
         let mut union_rows = 0usize;
         for worker in &workers {
@@ -350,7 +394,14 @@ impl Layout {
         let ap = Writer(primary.previous.write_uninit()?.as_mut_ptr());
         let an = Writer(primary.next.write_uninit()?.as_mut_ptr());
         let av = Writer(primary.values.write_uninit()?.as_mut_ptr());
-        let ar = Writer(primary.ra.write_uninit()?.as_mut_ptr());
+        // Every access starts with `ra = 1`, so that plane is filled in
+        // order instead of scattered with the others.
+        let ones = primary.ra.write_uninit()?;
+        #[cfg(feature = "parallel")]
+        ones.par_chunks_mut(1 << 16)
+            .for_each(|ones| ones.fill(MaybeUninit::new(F::one())));
+        #[cfg(not(feature = "parallel"))]
+        ones.fill(MaybeUninit::new(F::one()));
         let cb = Writer(blocks.write_uninit()?.as_mut_ptr());
         let ch = Writer(h.write_uninit()?.as_mut_ptr());
         let ci = Writer(inc.write_uninit()?.as_mut_ptr());
@@ -383,7 +434,6 @@ impl Layout {
                         ap.put(index, pre);
                         an.put(index, post);
                         av.put(index, F::from_u64(pre));
-                        ar.put(index, F::one());
                     }
                     if address != NO_ACCESS || pre != post {
                         cb.put(cycle_cursor, row as u32);
