@@ -5,6 +5,9 @@ use jolt_openings::CommitmentScheme;
 use std::sync::Arc;
 use std::thread::Builder;
 
+#[cfg(feature = "parallel")]
+use rayon::{ThreadPool, ThreadPoolBuilder};
+
 use crate::instruction_rows::{
     BytecodePcBound, InstructionCycleRow, PendingInstructionRows, PendingRows,
 };
@@ -159,6 +162,8 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> CommitWitness<AkitaField, PCS>
             session.park(PendingInstructionRows(pending.clone()));
         }
         let parent = tracing::Span::current();
+        let walks = CommitWalks::new();
+        let walks = &walks;
         std::thread::scope(|scope| {
             let rows_worker = collection.zip(pending).map(|((source, bytes), pending)| {
                 let rows_parent = parent.clone();
@@ -166,13 +171,15 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> CommitWitness<AkitaField, PCS>
                 let worker = Builder::new()
                     .name("jolt-instruction-rows".into())
                     .spawn_scoped(scope, move || {
-                        let rows = rows_parent.in_scope(|| {
-                            InstructionCycleRow::collect_for_commit(witness, cycles, bytes)
-                        })?;
-                        published.0.publish(Some(&rows));
-                        // Off the commitment's path: the rows are published.
-                        let pc_bound = BytecodePcBound::of(&rows);
-                        Ok::<_, KernelError<AkitaField>>((rows, source, pc_bound))
+                        walks.rows(|| {
+                            let rows = rows_parent.in_scope(|| {
+                                InstructionCycleRow::collect_for_commit(witness, cycles, bytes)
+                            })?;
+                            published.0.publish(Some(&rows));
+                            // Off the commitment's path: the rows are published.
+                            let pc_bound = BytecodePcBound::of(&rows);
+                            Ok::<_, KernelError<AkitaField>>((rows, source, pc_bound))
+                        })
                     });
                 if worker.is_err() {
                     pending.publish(None);
@@ -190,18 +197,20 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> CommitWitness<AkitaField, PCS>
                         Builder::new()
                             .name("jolt-outer-capture".into())
                             .spawn_scoped(scope, move || {
-                                outer_parent.in_scope(|| {
-                                    let captured = capture.capture()?;
-                                    // The register columns stage 4 opens with
-                                    // are a pass over the rows just captured.
-                                    // If it fails, stage 4 repeats and reports it.
-                                    let columns = captured.as_ref().and_then(|source| {
-                                        register_columns
-                                            .collect(witness, cycles, source.core())
-                                            .ok()
-                                            .flatten()
-                                    });
-                                    Ok::<_, KernelError<AkitaField>>((captured, columns))
+                                walks.others(|| {
+                                    outer_parent.in_scope(|| {
+                                        let captured = capture.capture()?;
+                                        // The register columns stage 4 opens with
+                                        // are a pass over the rows just captured.
+                                        // If it fails, stage 4 repeats and reports it.
+                                        let columns = captured.as_ref().and_then(|source| {
+                                            register_columns
+                                                .collect(witness, cycles, source.core())
+                                                .ok()
+                                                .flatten()
+                                        });
+                                        Ok::<_, KernelError<AkitaField>>((captured, columns))
+                                    })
                                 })
                             }),
                     );
@@ -212,8 +221,10 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> CommitWitness<AkitaField, PCS>
                     ram = Builder::new()
                         .name("jolt-ram-records".into())
                         .spawn_scoped(scope, move || {
-                            ram_parent.in_scope(|| {
-                                RamCycleRecords::collect_from::<AkitaField>(witness, cycles)
+                            walks.others(|| {
+                                ram_parent.in_scope(|| {
+                                    RamCycleRecords::collect_from::<AkitaField>(witness, cycles)
+                                })
                             })
                         })
                         .ok();
@@ -271,6 +282,76 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> CommitWitness<AkitaField, PCS>
             }
             Ok(committed)
         })
+    }
+}
+
+/// Where the passes over the trace that run beside the trace commitment do
+/// their parallel work.
+///
+/// The commitment's own host work is small, but the device waits on all of
+/// it: window packing, the key upload, and Metal's submission thread, which
+/// runs below default priority. With every core taken by these passes each
+/// of those waits for one, and the device idles a few milliseconds per
+/// window. The passes therefore run on pools that together take half of the
+/// cores. The instruction rows gate the increment commitment, which has to
+/// end with the trace commitment, so they get a pool to themselves; the
+/// other passes are due when the stage ends and share the second.
+/// `JOLT_METAL_COMMIT_WALK_THREADS=rows,others` overrides the widths, and a
+/// zero keeps those passes on the caller's pool.
+struct CommitWalks {
+    rows: Option<WalkPool>,
+    others: Option<WalkPool>,
+}
+
+#[cfg(feature = "parallel")]
+type WalkPool = ThreadPool;
+/// Without threads there is no pool, and every pass runs on the caller.
+#[cfg(not(feature = "parallel"))]
+type WalkPool = std::convert::Infallible;
+
+impl CommitWalks {
+    fn new() -> Self {
+        #[cfg(feature = "parallel")]
+        {
+            let requested = std::env::var("JOLT_METAL_COMMIT_WALK_THREADS").ok();
+            let cores = rayon::current_num_threads();
+            let pool = |index: usize, default: usize| {
+                let threads = requested
+                    .as_deref()
+                    .and_then(|widths| widths.split(',').nth(index)?.trim().parse().ok())
+                    .unwrap_or(default);
+                (threads > 0)
+                    .then(|| ThreadPoolBuilder::new().num_threads(threads).build().ok())
+                    .flatten()
+            };
+            Self {
+                rows: pool(0, cores.div_ceil(6)),
+                others: pool(1, cores.div_ceil(3)),
+            }
+        }
+        #[cfg(not(feature = "parallel"))]
+        Self {
+            rows: None,
+            others: None,
+        }
+    }
+
+    fn rows<R: Send>(&self, walk: impl FnOnce() -> R + Send) -> R {
+        Self::run(self.rows.as_ref(), walk)
+    }
+
+    fn others<R: Send>(&self, walk: impl FnOnce() -> R + Send) -> R {
+        Self::run(self.others.as_ref(), walk)
+    }
+
+    fn run<R: Send>(pool: Option<&WalkPool>, walk: impl FnOnce() -> R + Send) -> R {
+        match pool {
+            #[cfg(feature = "parallel")]
+            Some(pool) => pool.install(walk),
+            #[cfg(not(feature = "parallel"))]
+            Some(never) => match *never {},
+            None => walk(),
+        }
     }
 }
 
