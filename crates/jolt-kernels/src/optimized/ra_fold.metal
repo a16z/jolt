@@ -10,8 +10,11 @@ struct RaFoldParams {
     uint output_rows;
     uint columns;
 };
-uint ra_fold_index(ulong4 row, uint2 selector, uint radix) {
-    ulong value = row[selector.x];
+// Column `selector`'s digit of source row `row` (the tail's past the source).
+// A thread handles one column, so it reads only the row word holding the digit.
+uint ra_fold_index(device const ulong4* rows, constant ulong4& tail, ulong row, uint source_rows,
+                   uint2 selector, uint radix) {
+    ulong value = row < source_rows ? rows[row][selector.x] : tail[selector.x];
     if (selector.x == 2) value &= 0x00FFFFFFFFFFFFFFul;
     if (selector.x == 3) {
         if (value == 0) return radix;
@@ -35,10 +38,10 @@ kernel void ra_materialize(
     if constexpr (Paired) {
         for (uint branch = 0; branch < p.width; branch += 2) {
             ulong lo = 2ul * row * p.width + branch, hi = lo + p.width;
-            uint l0 = ra_fold_index(lo < p.source_rows ? rows[lo] : tail, selectors[column], p.radix);
-            uint l1 = ra_fold_index(lo + 1 < p.source_rows ? rows[lo + 1] : tail, selectors[column], p.radix);
-            uint h0 = ra_fold_index(hi < p.source_rows ? rows[hi] : tail, selectors[column], p.radix);
-            uint h1 = ra_fold_index(hi + 1 < p.source_rows ? rows[hi + 1] : tail, selectors[column], p.radix);
+            uint l0 = ra_fold_index(rows, tail, lo, p.source_rows, selectors[column], p.radix);
+            uint l1 = ra_fold_index(rows, tail, lo + 1, p.source_rows, selectors[column], p.radix);
+            uint h0 = ra_fold_index(rows, tail, hi, p.source_rows, selectors[column], p.radix);
+            uint h1 = ra_fold_index(rows, tail, hi + 1, p.source_rows, selectors[column], p.radix);
             uint base = (column * (p.width / 2) + branch / 2) * 289;
             low = low + tables[base + l0 * 17 + l1];
             high = high + tables[base + h0 * 17 + h1];
@@ -46,8 +49,8 @@ kernel void ra_materialize(
     } else {
         for (uint branch = 0; branch < p.width; branch++) {
             ulong lo = 2ul * row * p.width + branch, hi = lo + p.width;
-            uint l = ra_fold_index(lo < p.source_rows ? rows[lo] : tail, selectors[column], p.radix);
-            uint h = ra_fold_index(hi < p.source_rows ? rows[hi] : tail, selectors[column], p.radix);
+            uint l = ra_fold_index(rows, tail, lo, p.source_rows, selectors[column], p.radix);
+            uint h = ra_fold_index(rows, tail, hi, p.source_rows, selectors[column], p.radix);
             uint base = (column * p.width + branch) * p.radix;
             if (l < p.radix) low = low + tables[base + l];
             if (h < p.radix) high = high + tables[base + h];
