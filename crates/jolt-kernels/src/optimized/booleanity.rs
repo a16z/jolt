@@ -80,6 +80,8 @@ use jolt_verifier::stages::stage6a::booleanity::{
 use jolt_verifier::stages::stage6b::booleanity::{Booleanity, BooleanityCyclePhaseChallenges};
 use jolt_witness::witnesses::RaChunkSelector;
 use jolt_witness::JoltWitnessPlane;
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 
 use super::lazy_ra::{ChunkIndexSource, LazyFoldedRa};
 #[cfg(test)]
@@ -590,33 +592,47 @@ impl<'a, F: JoltField, S: ChunkIndexSource, const TRIANGULAR: bool>
         let addresses = tables[0].len() / width;
         let radix = addresses + 1;
         let states = radix.pow(width as u32);
-        let products = tables
+        // The leading columns with a nonzero coefficient; each column's
+        // tables are independent of the others'.
+        let active = tables
             .iter()
             .zip(rho)
             .take_while(|(_, rho)| !rho.is_zero())
-            .map(|(table, rho)| {
-                let values: Vec<F> = (0..states)
-                    .map(|mut state| {
-                        let mut value = F::zero();
-                        for branch in 0..width {
-                            let address = state % radix;
-                            state /= radix;
-                            if address < addresses {
-                                value += table[branch * addresses + address];
-                            }
+            .count();
+        let column = |(table, rho): (&Vec<F>, &F)| {
+            let values: Vec<F> = (0..states)
+                .map(|mut state| {
+                    let mut value = F::zero();
+                    for branch in 0..width {
+                        let address = state % radix;
+                        state /= radix;
+                        if address < addresses {
+                            value += table[branch * addresses + address];
                         }
-                        value
-                    })
-                    .collect();
-                let constants = categorical_constants(values.iter().copied(), *rho).collect();
-                let mut squares = Vec::with_capacity(Self::square_entries(states));
-                for (row, lo) in values.iter().enumerate() {
-                    // (hi - lo)^2 = (lo - hi)^2, including cold RAM categories.
-                    let columns = if TRIANGULAR { row + 1 } else { states };
-                    squares.extend(values[..columns].iter().map(|hi| (*hi - *lo).square()));
-                }
-                (constants, squares)
-            })
+                    }
+                    value
+                })
+                .collect();
+            let constants = categorical_constants(values.iter().copied(), *rho).collect();
+            let mut squares = Vec::with_capacity(Self::square_entries(states));
+            for (row, lo) in values.iter().enumerate() {
+                // (hi - lo)^2 = (lo - hi)^2, including cold RAM categories.
+                let columns = if TRIANGULAR { row + 1 } else { states };
+                squares.extend(values[..columns].iter().map(|hi| (*hi - *lo).square()));
+            }
+            (constants, squares)
+        };
+        #[cfg(feature = "parallel")]
+        let products = tables[..active]
+            .par_iter()
+            .zip(&rho[..active])
+            .map(column)
+            .collect();
+        #[cfg(not(feature = "parallel"))]
+        let products = tables[..active]
+            .iter()
+            .zip(&rho[..active])
+            .map(column)
             .collect();
         Self {
             source,
