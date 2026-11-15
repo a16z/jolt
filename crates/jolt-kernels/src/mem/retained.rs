@@ -10,6 +10,13 @@
 //! requests of at least [`MIN_BYTES`] are carved from it and returned to it.
 //! Zeroed requests and everything smaller stay with the system allocator, as
 //! does every request once the region is full.
+//!
+//! Keeping every freed block resident would add the freed blocks to the
+//! process's peak. The region therefore keeps freed pages only while its
+//! blocks in use plus its resident free pages stay within the most it has had
+//! in use at once; a request that would cross that mark first returns
+//! resident free pages to the system. Retention fills the valleys below the
+//! region's own peak and never raises it.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::UnsafeCell;
@@ -22,11 +29,68 @@ const PAGE: usize = 16 << 10;
 const SLOTS: usize = 1024;
 const TOUCH_THREADS: usize = 8;
 
-struct FreeList {
-    /// Disjoint, non-adjacent `(start address, bytes)` ranges.
-    blocks: [(usize, usize); SLOTS],
-    count: usize,
+/// A free range and how many of its bytes may still be resident. Which
+/// bytes is not tracked: a range is returned to the system whole.
+#[derive(Clone, Copy)]
+struct FreeBlock {
+    start: usize,
+    bytes: usize,
+    resident: usize,
 }
+
+const NO_BLOCK: FreeBlock = FreeBlock {
+    start: 0,
+    bytes: 0,
+    resident: 0,
+};
+
+struct FreeList {
+    /// Disjoint, non-adjacent ranges.
+    blocks: [FreeBlock; SLOTS],
+    count: usize,
+    /// Bytes handed out and not yet returned.
+    in_use: usize,
+    /// The most `in_use` has been.
+    peak_in_use: usize,
+    /// Sum of the free ranges' `resident`.
+    resident_free: usize,
+}
+
+impl FreeList {
+    fn remove(&mut self, index: usize) -> FreeBlock {
+        let block = self.blocks[index];
+        self.count -= 1;
+        self.blocks[index] = self.blocks[self.count];
+        block
+    }
+
+    /// Adds a free range, merged with the ranges it touches. A full table
+    /// drops the range: the region shrinks, nothing breaks.
+    fn insert(&mut self, mut block: FreeBlock) {
+        let mut index = 0;
+        while index < self.count {
+            let other = self.blocks[index];
+            if other.start + other.bytes == block.start || block.start + block.bytes == other.start
+            {
+                block.start = block.start.min(other.start);
+                block.bytes += other.bytes;
+                block.resident += other.resident;
+                let _ = self.remove(index);
+            } else {
+                index += 1;
+            }
+        }
+        if self.count < SLOTS {
+            self.blocks[self.count] = block;
+            self.count += 1;
+        } else {
+            self.resident_free -= block.resident;
+        }
+    }
+}
+
+/// Ranges one request returns to the system at most; more wait for the next.
+const RELEASES: usize = 8;
 
 struct Arena {
     lock: AtomicBool,
@@ -45,8 +109,11 @@ static ARENA: Arena = Arena {
     len: AtomicUsize::new(0),
     active: AtomicBool::new(false),
     free: UnsafeCell::new(FreeList {
-        blocks: [(0, 0); SLOTS],
+        blocks: [NO_BLOCK; SLOTS],
         count: 0,
+        in_use: 0,
+        peak_in_use: 0,
+        resident_free: 0,
     }),
 };
 
@@ -70,46 +137,102 @@ impl Arena {
         base != 0 && address >= base && address - base < self.len.load(Ordering::Relaxed)
     }
 
-    /// Best fit, so the largest ranges stay whole for the largest requests.
+    /// Best fit among the ranges with resident pages, then among the rest,
+    /// so the largest ranges stay whole for the largest requests and pages
+    /// already resident are used first.
     fn take(&self, bytes: usize) -> Option<usize> {
-        self.with_free(|free| {
+        let mut released = [NO_BLOCK; RELEASES];
+        let taken = self.with_free(|free| {
             let (index, _) = free.blocks[..free.count]
                 .iter()
                 .enumerate()
-                .filter(|(_, block)| block.1 >= bytes)
-                .min_by_key(|(_, block)| block.1)?;
-            let (start, len) = free.blocks[index];
-            if len == bytes {
-                free.count -= 1;
-                free.blocks[index] = free.blocks[free.count];
-            } else {
-                free.blocks[index] = (start + bytes, len - bytes);
-            }
-            Some(start)
-        })
-    }
-
-    fn give(&self, mut start: usize, mut bytes: usize) {
-        self.with_free(|free| {
-            let mut index = 0;
-            while index < free.count {
-                let (other, len) = free.blocks[index];
-                if other + len == start || start + bytes == other {
-                    start = start.min(other);
-                    bytes += len;
-                    free.count -= 1;
-                    free.blocks[index] = free.blocks[free.count];
-                } else {
-                    index += 1;
-                }
-            }
-            // A full table drops the range: the region shrinks, nothing breaks.
-            if free.count < SLOTS {
-                free.blocks[free.count] = (start, bytes);
+                .filter(|(_, block)| block.bytes >= bytes)
+                .min_by_key(|(_, block)| (block.resident == 0, block.bytes))?;
+            let block = free.remove(index);
+            // The request is assumed to take the range's cold bytes first:
+            // the count of resident free bytes may then run high, never low.
+            let rest = FreeBlock {
+                start: block.start + bytes,
+                bytes: block.bytes - bytes,
+                resident: block.resident.min(block.bytes - bytes),
+            };
+            free.resident_free -= block.resident - rest.resident;
+            if rest.bytes != 0 {
+                free.blocks[free.count] = rest;
                 free.count += 1;
             }
+            free.in_use += bytes;
+            free.peak_in_use = free.peak_in_use.max(free.in_use);
+            // Resident free pages beyond the region's own peak go back.
+            for slot in &mut released {
+                if free.in_use + free.resident_free <= free.peak_in_use {
+                    break;
+                }
+                let Some(index) = free.blocks[..free.count]
+                    .iter()
+                    .position(|block| block.resident != 0)
+                else {
+                    break;
+                };
+                *slot = free.remove(index);
+                free.resident_free -= slot.resident;
+            }
+            Some((block.start, block.resident < bytes))
+        });
+        // Outside the lock: the ranges are in no list while the system
+        // takes their pages back.
+        for block in released.iter().filter(|block| block.bytes != 0) {
+            release_pages(block.start, block.bytes);
+            self.with_free(|free| {
+                free.insert(FreeBlock {
+                    resident: 0,
+                    ..*block
+                });
+            });
+        }
+        let (start, reused) = taken?;
+        if reused {
+            reuse_pages(start, bytes);
+        }
+        Some(start)
+    }
+
+    /// Returns a used range: all of it counts as resident.
+    fn give(&self, start: usize, bytes: usize) {
+        self.with_free(|free| {
+            free.in_use = free.in_use.saturating_sub(bytes);
+            free.resident_free += bytes;
+            free.insert(FreeBlock {
+                start,
+                bytes,
+                resident: bytes,
+            });
         });
     }
+}
+
+/// Tells the system the range's pages hold nothing: they leave the process's
+/// footprint, and the range reads as unspecified until written again.
+fn release_pages(start: usize, bytes: usize) {
+    #[cfg(target_os = "macos")]
+    let advice = libc::MADV_FREE_REUSABLE;
+    #[cfg(not(target_os = "macos"))]
+    let advice = libc::MADV_DONTNEED;
+    // SAFETY: the range is a free, page-aligned part of the region's
+    // mapping that no list or caller holds; a failure leaves it resident.
+    let _ = unsafe { libc::madvise(start as *mut libc::c_void, bytes, advice) };
+}
+
+/// Marks a range whose pages may have been released as in use again, so the
+/// system counts the pages its next writes bring back.
+fn reuse_pages(start: usize, bytes: usize) {
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: the range was just taken from the region for one caller.
+        let _ = unsafe { libc::madvise(start as *mut libc::c_void, bytes, libc::MADV_FREE_REUSE) };
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (start, bytes);
 }
 
 fn pages(bytes: usize) -> usize {
@@ -159,8 +282,16 @@ impl RetainedLarge {
             }
         });
         ARENA.with_free(|free| {
-            free.blocks[0] = (base, bytes);
+            free.blocks[0] = FreeBlock {
+                start: base,
+                bytes,
+                resident: if touch { bytes } else { 0 },
+            };
             free.count = 1;
+            // A touched reservation is the caller's own choice of footprint:
+            // its pages all stay.
+            free.resident_free = if touch { bytes } else { 0 };
+            free.peak_in_use = free.resident_free;
         });
         ARENA.len.store(bytes, Ordering::Relaxed);
         ARENA.base.store(base, Ordering::Release);
