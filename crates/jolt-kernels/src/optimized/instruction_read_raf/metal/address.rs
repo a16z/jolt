@@ -4,7 +4,9 @@ use std::mem::MaybeUninit;
 
 use super::*;
 
-mod aliases;
+mod jobs;
+
+use jobs::{PhaseJobs, ScanClass};
 
 pub(super) const KERNELS: [&str; 5] = [
     "address_keys",
@@ -13,17 +15,24 @@ pub(super) const KERNELS: [&str; 5] = [
     "address_combine",
     "address_cache_finish",
 ];
-const SPLIT_KERNELS: [&str; 5] = [
+const SPLIT_KERNELS: [&str; 6] = [
     "address_histogram_classify",
     "address_histogram_full",
     "address_histogram_radix16",
     "address_histogram_radix16_one",
     "address_histogram_radix16_two",
+    "address_histogram_radix16_three",
 ];
 const THREADS: usize = 256;
 const JOB_ROWS: usize = 1 << 16;
 const JOB_BATCH: usize = 256;
-pub(super) const JOB_LANES: usize = 3;
+/// Histogram lanes of one job: 256 bins of five words each fill 30,720 B of
+/// threadgroup memory.
+pub(super) const JOB_LANES: usize = 6;
+/// The RAF histograms of a class, which lead a RAF job's lanes.
+pub(super) const RAF_LANES: usize = 3;
+/// Radix-16 lanes whose bins all fit one threadgroup, at 8 KiB per lane.
+pub(super) const NARROW_LANES: usize = 3;
 const NONE: u32 = u32::MAX;
 
 /// Explicit adapter; never interpret a protocol enum discriminant in Metal.
@@ -119,8 +128,10 @@ pub(super) struct DeviceAddressScan {
     output: DeviceBuffer<AkitaField>,
     #[cfg_attr(feature = "allocative", allocative(skip))]
     histogram_choices: Option<DeviceBuffer<u32>>,
-    jobs: Vec<[u32; 5 + 2 * JOB_LANES]>,
-    raf_job_count: usize,
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    classes: Vec<ScanClass>,
+    /// Jobs of a phase that shares no histogram.
+    job_bound: usize,
     table_lanes: Vec<Option<(usize, usize)>>,
     caches: usize,
     cache_outputs: [u32; 5],
@@ -218,15 +229,11 @@ impl DeviceAddressScan {
             table_lanes[index] = Some((lanes, opcodes[index].len()));
             lanes += opcodes[index].len();
         }
-        for name in KERNELS
-            .into_iter()
-            .chain(["address_combine_aliased"])
-            .chain(
-                SPLIT_KERNELS
-                    .into_iter()
-                    .filter(|_| gpu.histogram_mode == HistogramMode::Split),
-            )
-        {
+        for name in KERNELS.into_iter().chain(
+            SPLIT_KERNELS
+                .into_iter()
+                .filter(|_| gpu.histogram_mode == HistogramMode::Split),
+        ) {
             let pipeline = gpu.library.pipeline(&host_name::<AkitaField>(name))?;
             if pipeline.thread_execution_width() != 32
                 || pipeline.max_total_threads_per_threadgroup() < THREADS
@@ -241,7 +248,7 @@ impl DeviceAddressScan {
         let mut representatives = 0usize;
         let mut transfers = Vec::new();
         let mut cache_meta = Vec::new();
-        let mut jobs = Vec::new();
+        let mut classes = Vec::new();
         let range_table = RangePrefixSums::<AkitaField>::table();
         let range_cacheable = range_table
             .suffixes()
@@ -277,54 +284,23 @@ impl DeviceAddressScan {
                     ]);
                 }
             }
-            let suffixes = (class / 2)
-                .checked_sub(1)
-                .map(|table| (table, &opcodes[table]));
-            let suffix_count = suffixes.map_or(0, |(_, codes)| codes.len());
-            for part in 0..=suffix_count.div_ceil(JOB_LANES) {
-                let emit_raf = part == 0;
-                let suffix_batch = part.saturating_sub(1) * JOB_LANES;
-                for start in (class_start..representatives).step_by(JOB_ROWS) {
-                    // start/end/flag/RAF-present/suffix-count, three opcodes,
-                    // then three logical output lanes. RAF and suffix jobs share scratch.
-                    let mut job = [NONE; 5 + 2 * JOB_LANES];
-                    job[..5].copy_from_slice(&[
-                        u32_len(start)?,
-                        u32_len((start + JOB_ROWS).min(representatives))?,
-                        (class % 2) as u32,
-                        u32::from(emit_raf),
-                        if emit_raf {
-                            0
-                        } else {
-                            u32_len(suffix_count.saturating_sub(suffix_batch).min(JOB_LANES))?
-                        },
-                    ]);
-                    if emit_raf {
-                        let raf = if class.is_multiple_of(2) {
-                            [0, 1, 2]
-                        } else {
-                            [3, 4, 5]
-                        };
-                        job[8..11].copy_from_slice(&raf);
-                    } else if let Some((table, codes)) = suffixes {
-                        let first_lane = table_lanes[table]
-                            .ok_or_else(|| invalid("missing suffix output layout"))?
-                            .0;
-                        for (local, &opcode) in
-                            codes.iter().skip(suffix_batch).take(JOB_LANES).enumerate()
-                        {
-                            job[5 + local] = opcode;
-                            job[8 + local] = u32_len(first_lane + suffix_batch + local)?;
-                        }
-                    }
-                    jobs.push(job);
+            let mut suffixes = Vec::new();
+            if let Some(table) = (class / 2).checked_sub(1) {
+                let first_lane = table_lanes[table]
+                    .ok_or_else(|| invalid("missing suffix output layout"))?
+                    .0;
+                for (slot, &opcode) in opcodes[table].iter().enumerate() {
+                    suffixes.push([opcode, u32_len(first_lane + slot)?]);
                 }
             }
+            classes.push(ScanClass {
+                rows: u32_len(class_start)?..u32_len(representatives)?,
+                direct: class % 2 != 0,
+                cached: range_cacheable && class == ScanBlock::range_class(),
+                suffixes,
+            });
         }
-        // RAF intervals partition all representatives. Keep them before suffix
-        // readers so each weight is condensed once before cache construction.
-        jobs.sort_by_key(|job| job[3] == 0);
-        let raf_job_count = jobs.partition_point(|job| job[3] != 0);
+        let job_bound = PhaseJobs::new(&classes, 0, false).jobs.len();
         drop(layout_span);
         let caches = cache_meta.len();
         let mut cache_outputs = [3, 4, 5, NONE, NONE];
@@ -424,13 +400,13 @@ impl DeviceAddressScan {
         let cache_valid = DeviceBuffer::zeroed(device, caches.max(1))?;
         let partials = DeviceBuffer::zeroed(
             device,
-            jobs.len().clamp(1, JOB_BATCH) * JOB_LANES * CHUNK_SIZE,
+            job_bound.clamp(1, JOB_BATCH) * JOB_LANES * CHUNK_SIZE,
         )?;
         let output = DeviceBuffer::zeroed(device, lanes * CHUNK_SIZE)?;
         tracing::info!(
             representatives = weights.len(),
             caches,
-            jobs = jobs.len(),
+            jobs = job_bound,
             lanes,
             "prepared resident ReadRAF address scan"
         );
@@ -447,8 +423,8 @@ impl DeviceAddressScan {
             cache_valid,
             partials,
             output,
-            jobs,
-            raf_job_count,
+            classes,
+            job_bound,
             histogram_choices,
             table_lanes,
             caches,
@@ -462,12 +438,7 @@ impl DeviceAddressScan {
         request: &PhaseScan<'_, AkitaField>,
     ) -> Result<PhaseSums<AkitaField>, MetalError> {
         let shared_histograms = std::env::var("JOLT_METAL_READRAF_ALIAS").as_deref() != Ok("0");
-        let phase_jobs = aliases::phase_jobs(
-            &self.jobs,
-            self.raf_job_count,
-            request.suffix_len,
-            shared_histograms,
-        );
+        let phase = PhaseJobs::new(&self.classes, request.suffix_len, shared_histograms);
         let span = tracing::info_span!(
             "metal_read_raf_address_phase",
             suffix_len = request.suffix_len,
@@ -476,13 +447,9 @@ impl DeviceAddressScan {
             } else {
                 "fused_condense"
             },
-            jobs = phase_jobs.len(),
-            removed_jobs = self.jobs.len() - phase_jobs.len(),
-            aliases = phase_jobs
-                .iter()
-                .flat_map(|job| &job[11..])
-                .filter(|&&lane| lane != NONE)
-                .count(),
+            jobs = phase.jobs.len(),
+            removed_jobs = self.job_bound - phase.jobs.len(),
+            aliases = phase.shared_lanes(),
             gpu_s = tracing::field::Empty,
         );
         let _span = span.enter();
@@ -526,22 +493,30 @@ impl DeviceAddressScan {
         ];
         // Job descriptors and their output-lane lists remain alive until the
         // single ordered command buffer completes. Partial storage is reused.
-        let (raf_jobs, suffix_jobs) = phase_jobs.split_at(self.raf_job_count);
-        let job_slices: Vec<_> = raf_jobs
-            .chunks(JOB_BATCH)
-            .chain(suffix_jobs.chunks(JOB_BATCH))
+        let windows = phase.windows(JOB_BATCH);
+        let job_slices: Vec<_> = windows
+            .iter()
+            .map(|window| &phase.jobs[window.clone()])
             .collect();
-        let raf_windows = raf_jobs.len().div_ceil(JOB_BATCH);
+        let raf_windows = phase.raf_jobs.div_ceil(JOB_BATCH);
+        let device = &self.gpu.device;
         let device_jobs: Vec<_> = job_slices
             .iter()
-            .map(|jobs| DeviceBuffer::from_slice(&self.gpu.device, jobs))
+            .map(|jobs| DeviceBuffer::from_slice(device, jobs))
             .collect::<Result<_, _>>()?;
-        let windows: Vec<_> = job_slices
+        let lanes = self.output.len() / CHUNK_SIZE;
+        let sources: Vec<_> = windows
             .iter()
-            .enumerate()
-            .map(|(index, jobs)| [jobs.len() as u32, u32::from(index == 0)])
-            .collect();
-        for (index, (jobs, window)) in device_jobs.iter().zip(&windows).enumerate() {
+            .map(|window| {
+                let (starts, sources) = phase.sources(window.clone(), lanes);
+                Ok((
+                    DeviceBuffer::from_slice(device, &starts)?,
+                    DeviceBuffer::from_slice(device, &sources)?,
+                ))
+            })
+            .collect::<Result<_, MetalError>>()?;
+        let first_window = [1u32, 0];
+        for (index, (jobs, (starts, sources))) in device_jobs.iter().zip(&sources).enumerate() {
             if index == raf_windows {
                 dispatch(
                     &self.gpu,
@@ -578,16 +553,19 @@ impl DeviceAddressScan {
                 )?;
                 let mut bindings = histogram_bindings.to_vec();
                 bindings.push(Binding::buffer(choices));
-                for (name, groups, suffix_lanes) in [
+                for (name, groups, lanes) in [
                     ("address_histogram_full", 1, None),
                     ("address_histogram_radix16", 2, None),
                     ("address_histogram_radix16_one", 1, Some(1)),
                     ("address_histogram_radix16_two", 1, Some(2)),
+                    ("address_histogram_radix16_three", 1, Some(3)),
                 ] {
-                    if suffix_lanes.is_some_and(|lanes| {
+                    // The shader gives each radix job to the one kernel
+                    // with its lane count, or to the halved one when wider.
+                    if lanes.is_some_and(|lanes| {
                         !job_slices[index]
                             .iter()
-                            .any(|job| job[3] == 0 && job[4] == lanes)
+                            .any(|job| jobs::lanes(job) == lanes)
                     }) {
                         continue;
                     }
@@ -611,16 +589,13 @@ impl DeviceAddressScan {
             dispatch(
                 &self.gpu,
                 &mut batch,
-                if shared_histograms {
-                    "address_combine_aliased"
-                } else {
-                    "address_combine"
-                },
+                "address_combine",
                 &[
-                    Binding::buffer(jobs),
+                    Binding::buffer(starts),
+                    Binding::buffer(sources),
                     Binding::buffer(&self.partials),
                     Binding::buffer(&self.output),
-                    Binding::value(window),
+                    Binding::value(&first_window[usize::from(index != 0)]),
                     Binding::value(&params),
                 ],
                 self.output.len(),

@@ -205,8 +205,10 @@ impl MetalInstructionReadRaf {
         spec = spec.source(
             "address_geometry",
             &format!(
-                "#define ADDRESS_BINS {CHUNK_SIZE}u\n#define ADDRESS_JOB_LANES {}u\n#define ADDRESS_UNIFORM_SIMD {}\n#define ADDRESS_SELECTED {}",
+                "#define ADDRESS_BINS {CHUNK_SIZE}u\n#define ADDRESS_JOB_LANES {}u\n#define ADDRESS_RAF_LANES {}u\n#define ADDRESS_NARROW_LANES {}u\n#define ADDRESS_UNIFORM_SIMD {}\n#define ADDRESS_SELECTED {}",
                 address::JOB_LANES,
+                address::RAF_LANES,
+                address::NARROW_LANES,
                 u8::from(std::env::var("JOLT_METAL_READRAF_UNIFORM_SIMD").as_deref() != Ok("0")),
                 histogram_mode.shader_mode(),
             ),
@@ -219,17 +221,7 @@ impl MetalInstructionReadRaf {
         for name in address::KERNELS {
             spec = spec.instantiate::<AkitaField>(name);
         }
-        let alias_name = host_name::<AkitaField>("address_combine_aliased");
         let field = <AkitaField as jolt_metal::runtime::MslType>::MSL_NAME;
-        spec = spec
-            .source(
-                "address_combine_alias.metal",
-                &format!(
-                    "template [[host_name(\"{alias_name}\")]] [[kernel]] \
-                 decltype(address_combine<{field}, true>) address_combine<{field}, true>;"
-                ),
-            )
-            .kernel(&alias_name);
         #[cfg(test)]
         {
             spec = spec.instantiate::<AkitaField>("address_suffix_oracle");
@@ -237,15 +229,16 @@ impl MetalInstructionReadRaf {
         }
         if histogram_mode == HistogramMode::Split {
             spec = spec.instantiate::<AkitaField>("address_histogram_classify");
-            for (name, radix, lanes) in [
-                ("address_histogram_full", false, address::JOB_LANES),
-                ("address_histogram_radix16", true, address::JOB_LANES),
-                ("address_histogram_radix16_one", true, 1),
-                ("address_histogram_radix16_two", true, 2),
+            for (name, radix, lanes, half) in [
+                ("address_histogram_full", false, address::JOB_LANES, false),
+                ("address_histogram_radix16", true, address::JOB_LANES, true),
+                ("address_histogram_radix16_one", true, 1, false),
+                ("address_histogram_radix16_two", true, 2, false),
+                ("address_histogram_radix16_three", true, 3, false),
             ] {
                 let host = host_name::<AkitaField>(name);
                 spec = spec.source(name, &format!(
-                    "template [[host_name(\"{host}\")]] [[kernel]] decltype(address_histogram_selected<{field}, {radix}, {lanes}>) address_histogram_selected<{field}, {radix}, {lanes}>;"
+                    "template [[host_name(\"{host}\")]] [[kernel]] decltype(address_histogram_selected<{field}, {radix}, {lanes}, {half}>) address_histogram_selected<{field}, {radix}, {lanes}, {half}>;"
                 )).kernel(&host);
             }
         }

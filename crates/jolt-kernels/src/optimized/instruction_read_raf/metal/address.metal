@@ -5,12 +5,10 @@ struct AddressParams {
     uint caches, output_lanes, canonical;
 };
 struct AddressJob {
-    uint start, end, raf_flag, emit_raf, suffix_count;
+    uint start, end, raf_flag, emit_raf, suffix_count, cached;
     uint opcodes[ADDRESS_JOB_LANES];
     uint outputs[ADDRESS_JOB_LANES];
-    uint aliases[ADDRESS_JOB_LANES];
 };
-struct AddressWindow { uint jobs, first; };
 struct AddressCacheOutputs { uint lanes[5]; };
 
 inline ulong address_mask(uint bits) { return bits >= 64 ? ~0ul : (bits == 0 ? 0ul : (1ul << bits) - 1); }
@@ -311,7 +309,10 @@ inline bool address_histogram_choice(device const ulong2* keys,
     return !uniform;
 }
 
-template <typename F, bool Radix16, uint Lanes = ADDRESS_JOB_LANES>
+// A RAF job fills lanes 0..2 and its suffix outputs follow them, all from
+// one visit of each row. `Half` keeps half of the bins per threadgroup: two
+// groups then visit the job, and each takes the rows whose bin it owns.
+template <typename F, bool Radix16, uint Lanes = ADDRESS_JOB_LANES, bool Half = false>
 inline void address_histogram_impl(
     device const uint2* records, device F* weights, device const ulong2* keys,
     device const uint4* metadata, device const AddressJob* jobs,
@@ -320,9 +321,9 @@ inline void address_histogram_impl(
     threadgroup metal::atomic_uint* bins) {
     constexpr bool use_radix = Radix16;
     AddressJob job = jobs[job_index];
-    constexpr uint local_bins = use_radix && Lanes == ADDRESS_JOB_LANES ? ADDRESS_BINS / 2 : ADDRESS_BINS;
+    constexpr uint local_bins = Half ? ADDRESS_BINS / 2 : ADDRESS_BINS;
     uint words = use_radix ? 8 : 5;
-    uint first_bin = use_radix && Lanes == ADDRESS_JOB_LANES ? (group % 2) * local_bins : 0;
+    uint first_bin = Half ? (group % 2) * local_bins : 0;
     for (uint i = tid; i < Lanes * local_bins * words; i += 256)
         metal::atomic_store_explicit(&bins[i], 0, metal::memory_order_relaxed);
     metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
@@ -333,13 +334,17 @@ inline void address_histogram_impl(
         F weight = F::zero();
         if (live) {
             uint i = job.start + offset + tid;
-            uint2 record = records[i];
-            bool cached = record.y != 0xffffffffu && address_cached(metadata[record.y].z, p);
+            // Only a job of the cached class reads its rows' cache records.
+            bool cached = false;
+            if (job.cached) {
+                uint cache = records[i].y;
+                cached = cache != 0xffffffffu && address_cached(metadata[cache].z, p);
+            }
             active = !cached;
             if (active || (job.emit_raf && p.condense)) {
                 key = keys[i];
 #if ADDRESS_SELECTED
-                bool owns_bin = !use_radix || Lanes < ADDRESS_JOB_LANES || address_chunk(key, p.suffix_bits) / local_bins == group % 2;
+                bool owns_bin = !Half || address_chunk(key, p.suffix_bits) / local_bins == group % 2;
                 active = active && owns_bin;
                 if (owns_bin) {
 #endif
@@ -365,7 +370,7 @@ inline void address_histogram_impl(
 #endif
         ulong2 suffix = address_suffix(key, p.suffix_bits);
         ulong2 operands = address_operands(suffix);
-        if (Lanes == ADDRESS_JOB_LANES && job.emit_raf) {
+        if (Lanes >= ADDRESS_RAF_LANES && job.emit_raf) {
             address_emit<F, local_bins>(bins, chunk, weight, active, uniform_bin, lane, use_radix);
             if (!job.raf_flag) {
                 bool present = active && operands.x != 0;
@@ -382,7 +387,8 @@ inline void address_histogram_impl(
                 address_emit<F, local_bins>(bins, 2 * ADDRESS_BINS + chunk, weight, present, uniform_bin, lane, use_radix);
             }
         }
-        for (uint k = 0; k < job.suffix_count; k++) {
+        uint first_suffix = job.emit_raf ? ADDRESS_RAF_LANES : 0;
+        for (uint k = first_suffix; k < metal::min(first_suffix + job.suffix_count, Lanes); k++) {
             ulong scalar = active ? address_scalar(job.opcodes[k], suffix, operands, p.suffix_bits) : 0;
             bool present = active && scalar != 0;
             F value = present ? (scalar == 1 ? weight : mul_u64(weight, scalar)) : F::zero();
@@ -428,7 +434,7 @@ kernel void address_histogram_classify(device const ulong2* keys [[buffer(0)]],
     if (tid == 0) choices[group] = uint(radix);
 }
 
-template <typename F, bool Radix16, uint Lanes = ADDRESS_JOB_LANES>
+template <typename F, bool Radix16, uint Lanes = ADDRESS_JOB_LANES, bool Half = false>
 kernel void address_histogram_selected(
     device const uint2* records [[buffer(0)]], device F* weights [[buffer(1)]],
     device const ulong2* keys [[buffer(2)]],
@@ -437,33 +443,36 @@ kernel void address_histogram_selected(
     device const F* previous [[buffer(7)]], device const uint* choices [[buffer(8)]],
     uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]) {
-    uint job_index = Radix16 && Lanes == ADDRESS_JOB_LANES ? group / 2 : group;
+    uint job_index = Half ? group / 2 : group;
     if ((choices[job_index] != 0) != Radix16) return;
     if (Radix16) {
         AddressJob job = jobs[job_index];
-        bool narrow = !job.emit_raf && job.suffix_count > 0 && job.suffix_count < ADDRESS_JOB_LANES;
-        if (Lanes == ADDRESS_JOB_LANES ? narrow : !narrow || job.suffix_count != Lanes) return;
+        uint lanes = (job.emit_raf ? ADDRESS_RAF_LANES : 0) + job.suffix_count;
+        if (Half ? lanes <= ADDRESS_NARROW_LANES : lanes != Lanes) return;
     }
-    // One or two suffix outputs fit all bins in 8/16 KiB. The partial buffer
-    // still has three logical output slots, with unused slots explicitly zeroed.
-    constexpr uint local_bins = Radix16 && Lanes == ADDRESS_JOB_LANES ? ADDRESS_BINS / 2 : ADDRESS_BINS;
+    // Up to ADDRESS_NARROW_LANES radix lanes keep all bins in one group's
+    // 8 KiB per lane; wider jobs halve the bins. The partial buffer has every
+    // logical output slot, with unused slots explicitly zeroed.
+    constexpr uint local_bins = Half ? ADDRESS_BINS / 2 : ADDRESS_BINS;
     threadgroup metal::atomic_uint bins[Lanes * local_bins * (Radix16 ? 8 : 5)];
-    address_histogram_impl<F, Radix16, Lanes>(records, weights, keys, metadata, jobs,
+    address_histogram_impl<F, Radix16, Lanes, Half>(records, weights, keys, metadata, jobs,
         partials, p, previous, group, job_index, tid, lane, bins);
 }
 #endif
 
-template <typename F, bool ALIASES = false>
+// `sources[starts[lane]..starts[lane + 1]]` are the partial histograms of
+// this window that the output lane sums, listed by the host.
+template <typename F>
 kernel void address_combine(
-    device const AddressJob* jobs [[buffer(0)]], device const F* partials [[buffer(1)]],
-    device F* output [[buffer(2)]], constant AddressWindow& window [[buffer(3)]],
-    constant AddressParams& p [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+    device const uint* starts [[buffer(0)]], device const uint* sources [[buffer(1)]],
+    device const F* partials [[buffer(2)]], device F* output [[buffer(3)]],
+    constant uint& first [[buffer(4)]], constant AddressParams& p [[buffer(5)]],
+    uint i [[thread_position_in_grid]]) {
     if (i >= p.output_lanes * ADDRESS_BINS) return;
     uint lane = i / ADDRESS_BINS, bin = i % ADDRESS_BINS;
-    F sum = window.first ? F::zero() : output[i];
-    for (uint job = 0; job < window.jobs; job++)
-        for (uint k = 0; k < ADDRESS_JOB_LANES; k++)
-            if (jobs[job].outputs[k] == lane || (ALIASES && jobs[job].aliases[k] == lane)) sum = sum + partials[(job * ADDRESS_JOB_LANES + k) * ADDRESS_BINS + bin];
+    F sum = first ? F::zero() : output[i];
+    for (uint source = starts[lane]; source < starts[lane + 1]; source++)
+        sum = sum + partials[sources[source] * ADDRESS_BINS + bin];
     output[i] = sum;
 }
 
