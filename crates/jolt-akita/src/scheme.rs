@@ -270,15 +270,24 @@ impl AkitaScheme {
         setup: &AkitaProverSetup,
         num_vars: usize,
     ) -> Result<GroupCommitPhaseParams, OpeningsError> {
+        let mut profiles = setup
+            .bounded_profiles
+            .lock()
+            .map_err(|_| invalid_setup("bounded profile cache lock poisoned"))?;
+        if let Some(profile) = profiles.get(&num_vars) {
+            return Ok(*profile);
+        }
         let scheme = setup
             .schedule_artifacts
             .bounded_dense_scheme()
             .map_err(invalid_setup)?;
-        dense_group_profile(
+        let profile = dense_group_profile(
             scheme.schedules().catalog(),
             PolynomialGroupLayout::new(num_vars, 1),
         )
-        .map_err(akita_error)
+        .map_err(akita_error)?;
+        let _ = profiles.insert(num_vars, profile);
+        Ok(profile)
     }
 
     fn commit_trace_one_hot_against(
@@ -654,6 +663,7 @@ impl AkitaScheme {
             one_hot_backend_prover_setup,
             one_hot_cpu_backend,
             schedule_artifacts: params.schedule_artifacts,
+            bounded_profiles: Arc::default(),
             verifier: verifier.clone(),
         };
         Ok((prover, verifier))

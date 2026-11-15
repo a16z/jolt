@@ -1,5 +1,10 @@
 use crate::AkitaOneHotFamily;
-use std::{collections::BTreeMap, fmt, io::Cursor, sync::Arc, sync::OnceLock};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    io::Cursor,
+    sync::{Arc, Mutex, OnceLock},
+};
 
 #[cfg(feature = "parallel")]
 use std::{
@@ -11,7 +16,7 @@ use std::{
 use std::{cell::Cell, num::NonZeroUsize};
 
 use akita_config::{CommitmentConfig, TrustedScheduleCatalog};
-use akita_params::{OpeningScheduleSelection, ScheduleRowDigest};
+use akita_params::{GroupCommitPhaseParams, OpeningScheduleSelection, ScheduleRowDigest};
 use akita_pcs::{
     new_prover_setup, AkitaCommitmentScheme, AkitaDeserialize, AkitaError,
     AkitaProverSetup as BackendProverSetup, AkitaSerialize, AkitaVerifier, CommitmentHandle,
@@ -390,6 +395,9 @@ pub struct AkitaProverSetup {
     pub(crate) one_hot_backend_prover_setup: Option<Arc<AkitaBackendProverSetup>>,
     pub(crate) one_hot_cpu_backend: Option<Arc<AkitaBackend>>,
     pub(crate) schedule_artifacts: Arc<AkitaScheduleArtifacts>,
+    /// Commit profiles of bounded dense objects by variable count. Deriving
+    /// one audits the whole bounded catalog, and a proof asks twice.
+    pub(crate) bounded_profiles: Arc<Mutex<BTreeMap<usize, GroupCommitPhaseParams>>>,
     pub(crate) verifier: AkitaVerifierSetup,
 }
 
