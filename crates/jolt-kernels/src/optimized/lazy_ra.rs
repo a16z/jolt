@@ -459,6 +459,57 @@ impl<F: JoltField, S: ChunkIndexSource> LazyFoldedRa<F, S> {
         .materialized_rows(*prefix_len, *width)
     }
 
+    /// Leaves unbound lazy storage for values a device bound: each
+    /// polynomial's leading values after the device's binds, every later
+    /// row being zero. Gives the values back, leaving the state as it was,
+    /// unless it is unbound and lazy and they can stand for its rows: a
+    /// constant suffix must be zero, and without one the values must cover
+    /// the bound domain.
+    #[cfg(feature = "metal")]
+    pub(super) fn leave_lazy(&mut self, values: Vec<Vec<F>>) -> Result<(), Vec<Vec<F>>> {
+        let admitted = match self {
+            Self::Lazy {
+                width: 1,
+                prefix_len,
+                tail,
+                source,
+                ..
+            } if values.len() == tail.len() => {
+                if *prefix_len < source.cycles() {
+                    tail.iter().all(F::is_zero)
+                } else {
+                    values.iter().all(|values| {
+                        values.len().is_power_of_two() && values.len() <= source.cycles()
+                    })
+                }
+            }
+            _ => false,
+        };
+        if !admitted {
+            return Err(values);
+        }
+        let Self::Lazy {
+            tables,
+            prefix_len,
+            tail,
+            source,
+            ..
+        } = std::mem::replace(self, Self::Dense(Vec::new()))
+        else {
+            return Ok(());
+        };
+        let log_t = source.cycles().ilog2() as usize;
+        *self = if prefix_len < source.cycles() {
+            Self::Prefix { values, tail }
+        } else {
+            Self::Dense(values.into_iter().map(Polynomial::new).collect())
+        };
+        crate::mem::drop_in_background_thread(tables);
+        crate::mem::drop_in_background_thread(source);
+        crate::mem::purge_retained_memory(log_t);
+        Ok(())
+    }
+
     /// Bind the next cycle variable `LowToHigh`: re-scale the branch tables
     /// until the bind past `max_width` materializes dense, then use plain
     /// multilinear binds.

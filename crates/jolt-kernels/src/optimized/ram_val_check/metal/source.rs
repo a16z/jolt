@@ -2,6 +2,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use jolt_field::Ring;
 use jolt_poly::EqPolynomial;
+#[cfg(test)]
 use jolt_utils::unsafe_allocate_zero_vec;
 use jolt_witness::RandomAccessRows;
 
@@ -226,8 +227,10 @@ impl SparseSource {
         }
     }
 
-    /// Materialize only at the canonical RA switch. Fixed source chunks align
-    /// with every admitted binding width, so parallel writers remain disjoint.
+    /// The increments bound at `weights`' width, on the host. Fixed source
+    /// chunks align with every admitted binding width, so parallel writers
+    /// remain disjoint.
+    #[cfg(test)]
     pub(super) fn materialize(&self, weights: &[F]) -> Vec<F> {
         let width = weights.len();
         assert!(width.is_power_of_two() && width <= 16);
