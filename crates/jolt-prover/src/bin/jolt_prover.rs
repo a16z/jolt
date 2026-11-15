@@ -27,6 +27,10 @@ struct Cli {
     command: Command,
 }
 
+/// Default size of the retained host region.
+#[cfg(unix)]
+const HOST_REGION_GIB: usize = 12;
+
 #[derive(Subcommand)]
 enum Command {
     /// Build a guest and serialize fixed inputs without executing a proof.
@@ -43,12 +47,18 @@ enum Command {
     reason = "the CLI reports a rejected run on stderr"
 )]
 fn main() {
+    // The retained region for the prover's largest host tables. Its pages
+    // are untouched until a proof uses them and it keeps freed pages only
+    // below its own peak, so it costs address space, not memory.
+    // `JOLT_HOST_ARENA_GIB` sets its size (0 for none);
+    // `JOLT_HOST_ARENA_TOUCH=1` faults every page in at startup.
     #[cfg(unix)]
-    if let Some(gib) = std::env::var("JOLT_HOST_ARENA_GIB")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
     {
-        let touch = std::env::var("JOLT_HOST_ARENA_TOUCH").as_deref() != Ok("0");
+        let gib = std::env::var("JOLT_HOST_ARENA_GIB")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(HOST_REGION_GIB);
+        let touch = std::env::var("JOLT_HOST_ARENA_TOUCH").as_deref() == Ok("1");
         let _reserved = jolt_kernels::mem::retained::RetainedLarge::reserve(gib << 30, touch);
     }
     let cli = Cli::parse();
