@@ -39,7 +39,7 @@ pub use source::{
 };
 
 #[cfg(test)]
-use decomposition::{decompose_fold_columns_with_mode, DecomposeRotationMode};
+use decomposition::{decompose_fold_columns_with_mode, fold_blocks, DecomposeRotationMode};
 #[cfg(test)]
 use traversal::{
     coefficient_packing_partials_columns, visit_segment_ring_range, AkitaWideRing,

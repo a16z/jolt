@@ -16,6 +16,9 @@ use super::{
     DECOMPOSE_POSITION_WORKING_SET_TARGET, ROTATED_CHALLENGE_TABLE_BUDGET, TASKS_PER_RAYON_WORKER,
 };
 
+/// Coefficients one worker adds when a host partial fold joins a device's.
+const HOST_FOLD_SUM_TILE: usize = 1 << 16;
+
 /// Geometry and challenges already validated by the native trace fold owner.
 /// Chunk ranges partition the blocks of each column, independently of the
 /// claim-major challenge layout.
@@ -25,6 +28,7 @@ pub struct TraceOneHotFoldPlan<'a> {
     num_positions: usize,
     segment_rings: usize,
     blocks_per_column: usize,
+    device_blocks: usize,
     challenges: &'a [SparseChallenge],
     chunk_ranges: &'a [Range<usize>],
 }
@@ -44,6 +48,13 @@ impl<'a> TraceOneHotFoldPlan<'a> {
 
     pub fn blocks_per_column(self) -> usize {
         self.blocks_per_column
+    }
+
+    /// The blocks of every column, from the first, that this fold covers.
+    /// The caller folds the blocks the kernel named through
+    /// [`TraceOneHotComputeKernel::host_fold_blocks`] itself.
+    pub fn device_blocks(self) -> usize {
+        self.device_blocks
     }
 
     pub fn challenges(self) -> &'a [SparseChallenge] {
@@ -636,248 +647,113 @@ pub(super) fn decompose_fold_columns_with_mode<const D: usize>(
             "noncanonical fold chunk ranges".into(),
         ));
     }
-    if let Some(kernel) = &source.compute_kernel {
-        let plan = TraceOneHotFoldPlan {
-            ring_dimension: D,
-            num_positions,
-            segment_rings,
-            blocks_per_column: blocks_per_poly,
-            challenges,
-            chunk_ranges,
-        };
-        if let Some(compressed) =
-            kernel.decompose_fold(source.rows.as_ref(), source.one_hot_k, plan)?
-        {
-            return finish_decompose_fold::<D>(compressed, num_positions, num_chunks, num_digits);
-        }
-    }
     let mut block_chunks = vec![0usize; blocks_per_poly];
     for (chunk, range) in chunk_ranges.iter().enumerate() {
         for block_chunk in &mut block_chunks[range.clone()] {
             *block_chunk = chunk;
         }
     }
-    let blocks_per_column = (segment_rings >= num_positions).then(|| segment_rings / num_positions);
-    let rotation_blocks = blocks_per_column.map_or(challenges.len(), |blocks_per_column| {
-        blocks_per_column * source.rows.num_columns()
-    });
-    let rotation_table_bytes = rotation_blocks
-        .saturating_mul(D)
-        .saturating_mul(std::mem::size_of::<[i16; D]>());
-    let rotation_span = tracing::info_span!(
-        "trace_onehot_decompose_prepare_rotations",
-        challenge_blocks = challenges.len(),
-        rotation_table_bytes,
-        table_budget_bytes = ROTATED_CHALLENGE_TABLE_BUDGET,
-        requested_mode = ?rotation_mode,
-        dense = Empty,
-    );
-    let rotation_guard = rotation_span.enter();
-    let rotations = prepare_rotations::<D>(
-        challenges,
-        blocks_per_column,
-        source.rows.num_columns(),
-        rotation_mode,
-    );
-    let rotations = rotations?;
-    let _ = rotation_span.record("dense", rotations.is_dense());
-    drop(rotation_guard);
-    let compressed = if segment_rings >= num_positions {
-        let blocks_per_column = segment_rings / num_positions;
-        debug_assert_eq!(blocks_per_column * num_positions, segment_rings);
-        let row_alignment = (source.one_hot_k / D).max(1);
-        let target_tasks = rayon::current_num_threads()
-            .saturating_mul(TASKS_PER_RAYON_WORKER)
-            .min(num_positions)
-            .max(1);
-        let thread_balanced_chunk = num_positions
-            .div_ceil(target_tasks)
-            .next_multiple_of(row_alignment);
-        let bytes_per_position = std::mem::size_of::<[i32; D]>().saturating_mul(num_chunks);
-        let cache_sized_chunk = (DECOMPOSE_POSITION_WORKING_SET_TARGET / bytes_per_position)
-            .max(row_alignment)
-            .next_multiple_of(row_alignment);
-        let position_chunk = thread_balanced_chunk
-            .min(cache_sized_chunk)
-            .min(num_positions);
-        let position_tasks = num_positions.div_ceil(position_chunk);
-        let use_local_dense_rotations = D == 128
-            && source.one_hot_k == 256
-            && matches!(&rotations, PreparedRotations::Compact(_));
-        let local_rotation_rows = if use_local_dense_rotations {
-            source.rows.num_columns().checked_mul(D).ok_or_else(|| {
-                AkitaError::InvalidInput("local decompose rotation table size overflow".to_string())
-            })?
-        } else {
-            0
+    if let Some(kernel) = &source.compute_kernel {
+        let plan = TraceOneHotFoldPlan {
+            ring_dimension: D,
+            num_positions,
+            segment_rings,
+            blocks_per_column: blocks_per_poly,
+            device_blocks: blocks_per_poly,
+            challenges,
+            chunk_ranges,
         };
-        let local_rotation_bytes = local_rotation_rows * std::mem::size_of::<[i16; D]>();
-        let _compress_span = tracing::info_span!(
-            "trace_onehot_decompose_accumulate",
-            mode = "position_parallel",
-            num_blocks,
-            blocks_per_column,
-            position_tasks,
-            position_chunk,
-            position_working_set_bytes = position_chunk * bytes_per_position,
-            dense_rotations = rotations.is_dense(),
-            local_dense_rotations = use_local_dense_rotations,
-            local_rotation_bytes,
-        )
-        .entered();
-        let compressed_len = num_positions.checked_mul(num_chunks).ok_or_else(|| {
-            AkitaError::InvalidInput("chunked decompose fold size overflow".to_string())
-        })?;
-        let mut compressed = vec![[0i32; D]; compressed_len];
-        compressed
-            .par_chunks_mut(position_chunk * num_chunks)
-            .enumerate()
-            .try_for_each(|(position_task, compressed)| {
-                let position_start = position_task * position_chunk;
-                let positions = compressed.len() / num_chunks;
-                let position_end = position_start + positions;
-                let mut local_rotations =
-                    use_local_dense_rotations.then(|| vec![[0i16; D]; local_rotation_rows]);
-                for (trace_block, &chunk) in block_chunks.iter().enumerate() {
-                    if let Some(local_rotations) = local_rotations.as_mut() {
-                        let PreparedRotations::Compact(challenges) = &rotations else {
-                            unreachable!("local dense rotations require compact challenges");
-                        };
-                        for column in 0..source.rows.num_columns() {
-                            let prepared_block = trace_block * source.rows.num_columns() + column;
-                            fill_compact_rotation_table(
-                                &mut local_rotations[column * D..][..D],
-                                &challenges[prepared_block],
-                            );
-                        }
-                    }
-                    let ring_start = trace_block * num_positions + position_start;
-                    let ring_end = trace_block * num_positions + position_end;
-                    if source.one_hot_k < D {
-                        let num_columns = source.rows.num_columns();
-                        let rows_per_ring = D / source.one_hot_k;
-                        let mut coefficients = vec![0usize; rows_per_ring];
-                        visit_segment_ring_row_range::<D>(
+        // The host is idle while a device folds, so the kernel may leave it
+        // some blocks of every column; the two partial folds are added.
+        let host_blocks =
+            Some(kernel.host_fold_blocks(source.rows.as_ref(), source.one_hot_k, plan)).filter(
+                |blocks| {
+                    segment_rings >= num_positions
+                        && blocks.start < blocks.end
+                        && blocks.end <= blocks_per_poly
+                },
+            );
+        let device_blocks = host_blocks
+            .as_ref()
+            .map_or(blocks_per_poly, |blocks| blocks.start);
+        let (device, host) = rayon::join(
+            || {
+                kernel.decompose_fold(
+                    source.rows.as_ref(),
+                    source.one_hot_k,
+                    TraceOneHotFoldPlan {
+                        device_blocks,
+                        ..plan
+                    },
+                )
+            },
+            || {
+                host_blocks
+                    .map(|blocks| {
+                        fold_blocks::<D>(
                             source,
-                            ring_start,
-                            ring_end,
-                            |ring, selected_rows, committed_zero_masks| {
-                                let position = ring - trace_block * num_positions;
-                                if rows_per_ring <= 4 {
-                                    for column in 0..num_columns {
-                                        let dst = &mut compressed
-                                            [(position - position_start) * num_chunks + chunk];
-                                        let mut fixed_coefficients = [0usize; 4];
-                                        let mut count = 0;
-                                        for (row_offset, (row_indices, &committed_zero_mask)) in
-                                            selected_rows
-                                                .chunks_exact(num_columns)
-                                                .zip(committed_zero_masks)
-                                                .enumerate()
-                                        {
-                                            let hot = row_indices[column];
-                                            if row_is_committed(hot, committed_zero_mask, column) {
-                                                fixed_coefficients[count] = row_offset
-                                                    * source.one_hot_k
-                                                    + usize::from(hot);
-                                                count += 1;
-                                            }
-                                        }
-                                        let prepared_block = trace_block * num_columns + column;
-                                        add_rotated_rows(
-                                            dst,
-                                            &rotations,
-                                            prepared_block,
-                                            &fixed_coefficients[..count],
-                                        );
-                                    }
-                                } else {
-                                    for column in 0..num_columns {
-                                        let dst = &mut compressed
-                                            [(position - position_start) * num_chunks + chunk];
-                                        let mut count = 0;
-                                        for (row_offset, (row_indices, &committed_zero_mask)) in
-                                            selected_rows
-                                                .chunks_exact(num_columns)
-                                                .zip(committed_zero_masks)
-                                                .enumerate()
-                                        {
-                                            let hot = row_indices[column];
-                                            // At most row_offset entries precede this row,
-                                            // so the speculative store stays inside the buffer.
-                                            coefficients[count] =
-                                                row_offset * source.one_hot_k + usize::from(hot);
-                                            count += usize::from(row_is_committed(
-                                                hot,
-                                                committed_zero_mask,
-                                                column,
-                                            ));
-                                        }
-                                        let prepared_block = trace_block * num_columns + column;
-                                        add_rotated_rows(
-                                            dst,
-                                            &rotations,
-                                            prepared_block,
-                                            &coefficients[..count],
-                                        );
-                                    }
-                                }
-                            },
-                        )?;
-                    } else if let Some(local_rotations) = local_rotations.as_ref() {
-                        visit_segment_ring_range::<D>(
-                            source,
-                            ring_start,
-                            ring_end,
-                            |ring, contributions| {
-                                let position = ring - trace_block * num_positions;
-                                let dst_start = (position - position_start) * num_chunks;
-                                add_rotated_dense_chunked_contributions(
-                                    &mut compressed[dst_start..][..num_chunks],
-                                    local_rotations,
-                                    contributions,
-                                    chunk,
-                                    |column, coefficient| column * D + coefficient,
-                                );
-                            },
-                        )?;
-                    } else {
-                        visit_segment_ring_range::<D>(
-                            source,
-                            ring_start,
-                            ring_end,
-                            |ring, contributions| {
-                                let position = ring - trace_block * num_positions;
-                                let dst_start = (position - position_start) * num_chunks;
-                                if let PreparedRotations::Dense(rotated) = &rotations {
-                                    add_rotated_dense_chunked_contributions(
-                                        &mut compressed[dst_start..][..num_chunks],
-                                        rotated,
-                                        contributions,
-                                        chunk,
-                                        |column, coefficient| {
-                                            ((trace_block * source.rows.num_columns() + column) * D)
-                                                + coefficient
-                                        },
-                                    );
-                                } else {
-                                    for &(column, coefficient) in contributions {
-                                        add_rotated(
-                                            &mut compressed[dst_start + chunk],
-                                            &rotations,
-                                            trace_block * source.rows.num_columns() + column,
-                                            coefficient,
-                                        );
-                                    }
-                                }
-                            },
-                        )?;
-                    }
+                            challenges,
+                            &block_chunks,
+                            blocks,
+                            num_positions,
+                            num_chunks,
+                            rotation_mode,
+                        )
+                    })
+                    .transpose()
+            },
+        );
+        // A kernel that declines leaves every block to the fold below.
+        if let Some(mut compressed) = device? {
+            if let Some(host) = host? {
+                let host = host.as_flattened();
+                if host.len() != compressed.len() {
+                    return Err(AkitaError::InvalidSize {
+                        expected: host.len(),
+                        actual: compressed.len(),
+                    });
                 }
-                Ok::<_, AkitaError>(())
-            })?;
-        compressed
+                compressed
+                    .par_chunks_mut(HOST_FOLD_SUM_TILE)
+                    .zip(host.par_chunks(HOST_FOLD_SUM_TILE))
+                    .for_each(|(total, part)| {
+                        for (total, part) in total.iter_mut().zip(part) {
+                            *total += *part;
+                        }
+                    });
+            }
+            return finish_decompose_fold::<D>(compressed, num_positions, num_chunks, num_digits);
+        }
+    }
+    let compressed = if segment_rings >= num_positions {
+        fold_blocks::<D>(
+            source,
+            challenges,
+            &block_chunks,
+            0..blocks_per_poly,
+            num_positions,
+            num_chunks,
+            rotation_mode,
+        )?
     } else {
+        let rotation_blocks = challenges.len();
+        let rotation_table_bytes = rotation_blocks
+            .saturating_mul(D)
+            .saturating_mul(std::mem::size_of::<[i16; D]>());
+        let rotation_span = tracing::info_span!(
+            "trace_onehot_decompose_prepare_rotations",
+            challenge_blocks = challenges.len(),
+            rotation_table_bytes,
+            table_budget_bytes = ROTATED_CHALLENGE_TABLE_BUDGET,
+            requested_mode = ?rotation_mode,
+            dense = Empty,
+        );
+        let rotation_guard = rotation_span.enter();
+        let rotations =
+            prepare_rotations::<D>(challenges, None, source.rows.num_columns(), rotation_mode);
+        let rotations = rotations?;
+        let _ = rotation_span.record("dense", rotations.is_dense());
+        drop(rotation_guard);
         let _compress_span = tracing::info_span!(
             "trace_onehot_decompose_accumulate",
             mode = "flat",
@@ -910,6 +786,233 @@ pub(super) fn decompose_fold_columns_with_mode<const D: usize>(
         num_chunks,
         num_digits,
     )
+}
+
+/// Folds blocks `blocks` of every column into position/chunk rows; the
+/// other blocks contribute nothing. The trace segment holds whole blocks.
+pub(super) fn fold_blocks<const D: usize>(
+    source: &TraceOneHotColumn,
+    challenges: &[SparseChallenge],
+    block_chunks: &[usize],
+    blocks: Range<usize>,
+    num_positions: usize,
+    num_chunks: usize,
+    rotation_mode: DecomposeRotationMode,
+) -> Result<Vec<[i32; D]>, AkitaError> {
+    let blocks_per_column = block_chunks.len();
+    let rotation_blocks = blocks_per_column * source.rows.num_columns();
+    let rotation_table_bytes = rotation_blocks
+        .saturating_mul(D)
+        .saturating_mul(std::mem::size_of::<[i16; D]>());
+    let rotation_span = tracing::info_span!(
+        "trace_onehot_decompose_prepare_rotations",
+        challenge_blocks = challenges.len(),
+        rotation_table_bytes,
+        table_budget_bytes = ROTATED_CHALLENGE_TABLE_BUDGET,
+        requested_mode = ?rotation_mode,
+        dense = Empty,
+    );
+    let rotation_guard = rotation_span.enter();
+    let rotations = prepare_rotations::<D>(
+        challenges,
+        Some(blocks_per_column),
+        source.rows.num_columns(),
+        rotation_mode,
+    );
+    let rotations = rotations?;
+    let _ = rotation_span.record("dense", rotations.is_dense());
+    drop(rotation_guard);
+    let row_alignment = (source.one_hot_k / D).max(1);
+    let target_tasks = rayon::current_num_threads()
+        .saturating_mul(TASKS_PER_RAYON_WORKER)
+        .min(num_positions)
+        .max(1);
+    let thread_balanced_chunk = num_positions
+        .div_ceil(target_tasks)
+        .next_multiple_of(row_alignment);
+    let bytes_per_position = std::mem::size_of::<[i32; D]>().saturating_mul(num_chunks);
+    let cache_sized_chunk = (DECOMPOSE_POSITION_WORKING_SET_TARGET / bytes_per_position)
+        .max(row_alignment)
+        .next_multiple_of(row_alignment);
+    let position_chunk = thread_balanced_chunk
+        .min(cache_sized_chunk)
+        .min(num_positions);
+    let position_tasks = num_positions.div_ceil(position_chunk);
+    let use_local_dense_rotations =
+        D == 128 && source.one_hot_k == 256 && matches!(&rotations, PreparedRotations::Compact(_));
+    let local_rotation_rows = if use_local_dense_rotations {
+        source.rows.num_columns().checked_mul(D).ok_or_else(|| {
+            AkitaError::InvalidInput("local decompose rotation table size overflow".to_string())
+        })?
+    } else {
+        0
+    };
+    let local_rotation_bytes = local_rotation_rows * std::mem::size_of::<[i16; D]>();
+    let _compress_span = tracing::info_span!(
+        "trace_onehot_decompose_accumulate",
+        mode = "position_parallel",
+        blocks = ?blocks,
+        blocks_per_column,
+        position_tasks,
+        position_chunk,
+        position_working_set_bytes = position_chunk * bytes_per_position,
+        dense_rotations = rotations.is_dense(),
+        local_dense_rotations = use_local_dense_rotations,
+        local_rotation_bytes,
+    )
+    .entered();
+    let compressed_len = num_positions.checked_mul(num_chunks).ok_or_else(|| {
+        AkitaError::InvalidInput("chunked decompose fold size overflow".to_string())
+    })?;
+    let mut compressed = vec![[0i32; D]; compressed_len];
+    compressed
+        .par_chunks_mut(position_chunk * num_chunks)
+        .enumerate()
+        .try_for_each(|(position_task, compressed)| {
+            let position_start = position_task * position_chunk;
+            let positions = compressed.len() / num_chunks;
+            let position_end = position_start + positions;
+            let mut local_rotations =
+                use_local_dense_rotations.then(|| vec![[0i16; D]; local_rotation_rows]);
+            for trace_block in blocks.clone() {
+                let chunk = block_chunks[trace_block];
+                if let Some(local_rotations) = local_rotations.as_mut() {
+                    let PreparedRotations::Compact(challenges) = &rotations else {
+                        unreachable!("local dense rotations require compact challenges");
+                    };
+                    for column in 0..source.rows.num_columns() {
+                        let prepared_block = trace_block * source.rows.num_columns() + column;
+                        fill_compact_rotation_table(
+                            &mut local_rotations[column * D..][..D],
+                            &challenges[prepared_block],
+                        );
+                    }
+                }
+                let ring_start = trace_block * num_positions + position_start;
+                let ring_end = trace_block * num_positions + position_end;
+                if source.one_hot_k < D {
+                    let num_columns = source.rows.num_columns();
+                    let rows_per_ring = D / source.one_hot_k;
+                    let mut coefficients = vec![0usize; rows_per_ring];
+                    visit_segment_ring_row_range::<D>(
+                        source,
+                        ring_start,
+                        ring_end,
+                        |ring, selected_rows, committed_zero_masks| {
+                            let position = ring - trace_block * num_positions;
+                            if rows_per_ring <= 4 {
+                                for column in 0..num_columns {
+                                    let dst = &mut compressed
+                                        [(position - position_start) * num_chunks + chunk];
+                                    let mut fixed_coefficients = [0usize; 4];
+                                    let mut count = 0;
+                                    for (row_offset, (row_indices, &committed_zero_mask)) in
+                                        selected_rows
+                                            .chunks_exact(num_columns)
+                                            .zip(committed_zero_masks)
+                                            .enumerate()
+                                    {
+                                        let hot = row_indices[column];
+                                        if row_is_committed(hot, committed_zero_mask, column) {
+                                            fixed_coefficients[count] =
+                                                row_offset * source.one_hot_k + usize::from(hot);
+                                            count += 1;
+                                        }
+                                    }
+                                    let prepared_block = trace_block * num_columns + column;
+                                    add_rotated_rows(
+                                        dst,
+                                        &rotations,
+                                        prepared_block,
+                                        &fixed_coefficients[..count],
+                                    );
+                                }
+                            } else {
+                                for column in 0..num_columns {
+                                    let dst = &mut compressed
+                                        [(position - position_start) * num_chunks + chunk];
+                                    let mut count = 0;
+                                    for (row_offset, (row_indices, &committed_zero_mask)) in
+                                        selected_rows
+                                            .chunks_exact(num_columns)
+                                            .zip(committed_zero_masks)
+                                            .enumerate()
+                                    {
+                                        let hot = row_indices[column];
+                                        // At most row_offset entries precede this row,
+                                        // so the speculative store stays inside the buffer.
+                                        coefficients[count] =
+                                            row_offset * source.one_hot_k + usize::from(hot);
+                                        count += usize::from(row_is_committed(
+                                            hot,
+                                            committed_zero_mask,
+                                            column,
+                                        ));
+                                    }
+                                    let prepared_block = trace_block * num_columns + column;
+                                    add_rotated_rows(
+                                        dst,
+                                        &rotations,
+                                        prepared_block,
+                                        &coefficients[..count],
+                                    );
+                                }
+                            }
+                        },
+                    )?;
+                } else if let Some(local_rotations) = local_rotations.as_ref() {
+                    visit_segment_ring_range::<D>(
+                        source,
+                        ring_start,
+                        ring_end,
+                        |ring, contributions| {
+                            let position = ring - trace_block * num_positions;
+                            let dst_start = (position - position_start) * num_chunks;
+                            add_rotated_dense_chunked_contributions(
+                                &mut compressed[dst_start..][..num_chunks],
+                                local_rotations,
+                                contributions,
+                                chunk,
+                                |column, coefficient| column * D + coefficient,
+                            );
+                        },
+                    )?;
+                } else {
+                    visit_segment_ring_range::<D>(
+                        source,
+                        ring_start,
+                        ring_end,
+                        |ring, contributions| {
+                            let position = ring - trace_block * num_positions;
+                            let dst_start = (position - position_start) * num_chunks;
+                            if let PreparedRotations::Dense(rotated) = &rotations {
+                                add_rotated_dense_chunked_contributions(
+                                    &mut compressed[dst_start..][..num_chunks],
+                                    rotated,
+                                    contributions,
+                                    chunk,
+                                    |column, coefficient| {
+                                        ((trace_block * source.rows.num_columns() + column) * D)
+                                            + coefficient
+                                    },
+                                );
+                            } else {
+                                for &(column, coefficient) in contributions {
+                                    add_rotated(
+                                        &mut compressed[dst_start + chunk],
+                                        &rotations,
+                                        trace_block * source.rows.num_columns() + column,
+                                        coefficient,
+                                    );
+                                }
+                            }
+                        },
+                    )?;
+                }
+            }
+            Ok::<_, AkitaError>(())
+        })?;
+    Ok(compressed)
 }
 
 fn finish_decompose_fold<const D: usize>(

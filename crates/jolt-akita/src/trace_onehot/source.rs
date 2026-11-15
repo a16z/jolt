@@ -1,6 +1,7 @@
 use std::{
     borrow::Cow,
     fmt::{Debug, Formatter, Result as FmtResult},
+    ops::Range,
     sync::Arc,
 };
 
@@ -131,8 +132,23 @@ pub trait TraceOneHotComputeKernel: Debug + Send + Sync {
         Ok(None)
     }
 
+    /// The blocks of every column the caller should fold on the host while
+    /// [`Self::decompose_fold`] folds the blocks before them: a device fold
+    /// leaves the host's cores idle. The caller passes the range's start as
+    /// the plan's `device_blocks` and adds the two partial folds. The kernel
+    /// vouches that the blocks past the range hold no committed row.
+    fn host_fold_blocks(
+        &self,
+        _rows: &dyn TraceOneHotRows,
+        _one_hot_k: usize,
+        _plan: TraceOneHotFoldPlan<'_>,
+    ) -> Range<usize> {
+        0..0
+    }
+
     /// Returns compressed centered coefficients in position/chunk/coefficient
-    /// order. The caller owns digit expansion and fold-witness construction.
+    /// order, summed over the plan's `device_blocks` alone. The caller owns
+    /// digit expansion and fold-witness construction.
     fn decompose_fold(
         &self,
         _rows: &dyn TraceOneHotRows,

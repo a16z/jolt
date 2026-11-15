@@ -1,5 +1,6 @@
 use std::{
     fmt,
+    ops::Range,
     sync::{Arc, Mutex, Weak},
     thread::Builder,
 };
@@ -391,6 +392,44 @@ impl TraceOneHotComputeKernel for MetalTraceCompute {
         ))
     }
 
+    fn host_fold_blocks(
+        &self,
+        rows: &dyn TraceOneHotRows,
+        one_hot_k: usize,
+        plan: TraceOneHotFoldPlan<'_>,
+    ) -> Range<usize> {
+        let none = 0..0;
+        if !self.supports(one_hot_k, plan.ring_dimension())
+            || plan.segment_rings() < plan.num_positions()
+            || !plan.segment_rings().is_multiple_of(plan.num_positions())
+        {
+            return none;
+        }
+        let geometry = SourceGeometry {
+            k: one_hot_k,
+            degree: plan.ring_dimension(),
+            positions: plan.num_positions(),
+            blocks: plan.blocks_per_column(),
+        };
+        let Ok(rows_per_block) = geometry.rows_per_block() else {
+            return none;
+        };
+        let Ok(blocks_per_window) = staging_blocks(
+            rows_per_block,
+            rows.num_columns(),
+            self.shared.family.k() == 16 && rows.compact_k16_source().is_some(),
+        ) else {
+            return none;
+        };
+        let active_blocks = rows.nonzero_prefix_len().div_ceil(rows_per_block);
+        let windows = active_blocks.div_ceil(blocks_per_window);
+        let host_windows = host_fold_windows(windows);
+        if host_windows == 0 || host_windows >= windows {
+            return none;
+        }
+        (windows - host_windows) * blocks_per_window..active_blocks
+    }
+
     fn decompose_fold(
         &self,
         rows: &dyn TraceOneHotRows,
@@ -477,6 +516,20 @@ impl TraceOneHotComputeKernel for MetalTraceCompute {
             .transpose()?
             .flatten()
             .filter(|cache| cache.geometry == geometry);
+        let blocks_per_window = staging_blocks(
+            rows_per_block,
+            columns,
+            self.shared.family.k() == 16 && rows.compact_k16_source().is_some(),
+        )?;
+        // The caller folds the blocks from `device_blocks` on; a window holds
+        // blocks of one side only.
+        let device_blocks = plan.device_blocks();
+        let active_blocks = prefix.div_ceil(rows_per_block).min(device_blocks);
+        if device_blocks < plan.blocks_per_column()
+            && !device_blocks.is_multiple_of(blocks_per_window)
+        {
+            return Err(compute_error("fold split is inside a source window"));
+        }
         let mut workspace =
             OneHotFoldWorkspace::new(&self.shared.metal, shape, &challenges, plan.chunk_ranges())
                 .map_err(compute_error)?;
@@ -498,15 +551,11 @@ impl TraceOneHotComputeKernel for MetalTraceCompute {
             // Each window drops after its completed dispatch. The setup never
             // owns these buffers; an unopened source also releases them on drop.
             for (first_block, sources) in retained.windows {
-                accumulate(&sources, first_block)?;
+                if first_block < device_blocks {
+                    accumulate(&sources, first_block)?;
+                }
             }
         } else {
-            let blocks_per_window = staging_blocks(
-                rows_per_block,
-                columns,
-                self.shared.family.k() == 16 && rows.compact_k16_source().is_some(),
-            )?;
-            let active_blocks = prefix.div_ceil(rows_per_block);
             for first_block in (0..active_blocks).step_by(blocks_per_window) {
                 let blocks = blocks_per_window.min(active_blocks - first_block);
                 let first_row = first_block * rows_per_block;
@@ -808,6 +857,24 @@ impl TraceOneHotComputeKernel for MetalTraceCompute {
         }
         Ok(Some(output))
     }
+}
+
+/// Trailing source windows of a fold left to the host, which is otherwise
+/// idle while the device folds. On an M5 Max the device folds a window of a
+/// 2^27-cycle trace in 10 ms and eighteen host cores in 66 ms, so the two
+/// shares end together when the host takes two windows in fifteen.
+/// `JOLT_METAL_FOLD_HOST_WINDOWS` overrides the count; zero keeps the whole
+/// fold on the device.
+fn host_fold_windows(windows: usize) -> usize {
+    const MIN_WINDOWS: usize = 8;
+    std::env::var("JOLT_METAL_FOLD_HOST_WINDOWS")
+        .ok()
+        .and_then(|count| count.trim().parse().ok())
+        .unwrap_or(if windows < MIN_WINDOWS {
+            0
+        } else {
+            (2 * windows + 7) / 15
+        })
 }
 
 fn staging_blocks(

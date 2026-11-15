@@ -18,7 +18,10 @@ use akita_pcs::custom_source::{
 };
 use akita_pcs::AkitaError;
 use akita_pcs::{AkitaProverSetup, CpuBackend, OneHotPoly};
-use akita_types::{PreparedSubringCoefficientPackingPoint, SubringCoefficientPackingTables};
+use akita_types::{
+    AkitaExpandedSetup, PreparedSubringCoefficientPackingPoint, RingVec,
+    SubringCoefficientPackingTables,
+};
 use jolt_field::{Fp128x8i32, One, Ring};
 use rayon::ThreadPoolBuilder;
 
@@ -571,6 +574,174 @@ fn assert_prefix_kernels_match_materialized<const D: usize>(
     )
     .unwrap();
     assert_eq!(streamed, materialized);
+}
+
+/// A kernel that folds its own share with the host fold and names the rest
+/// for its caller, as a device kernel with idle host cores does.
+#[derive(Debug)]
+struct HostShareKernel<const D: usize> {
+    /// The rows it is bound to, without a kernel.
+    plain: Vec<TraceOneHotColumn>,
+    host_blocks: Range<usize>,
+}
+
+impl<const D: usize> TraceOneHotComputeKernel for HostShareKernel<D> {
+    fn bind_source(
+        self: Arc<Self>,
+        _rows: Arc<dyn TraceOneHotRows>,
+    ) -> Result<Arc<dyn TraceOneHotComputeKernel>, AkitaError> {
+        Ok(self)
+    }
+
+    fn commit(
+        &self,
+        _expanded: &AkitaExpandedSetup<AkitaField>,
+        _rows: &dyn TraceOneHotRows,
+        _one_hot_k: usize,
+        _plan: CommitInnerPlan,
+    ) -> Result<Option<Vec<RingVec<AkitaField>>>, AkitaError> {
+        Ok(None)
+    }
+
+    fn host_fold_blocks(
+        &self,
+        _rows: &dyn TraceOneHotRows,
+        _one_hot_k: usize,
+        _plan: TraceOneHotFoldPlan<'_>,
+    ) -> Range<usize> {
+        self.host_blocks.clone()
+    }
+
+    fn decompose_fold(
+        &self,
+        _rows: &dyn TraceOneHotRows,
+        _one_hot_k: usize,
+        plan: TraceOneHotFoldPlan<'_>,
+    ) -> Result<Option<Vec<i32>>, AkitaError> {
+        let mut block_chunks = vec![0; plan.blocks_per_column()];
+        for (chunk, range) in plan.chunk_ranges().iter().enumerate() {
+            block_chunks[range.clone()].fill(chunk);
+        }
+        fold_blocks::<D>(
+            &self.plain[0],
+            plan.challenges(),
+            &block_chunks,
+            0..plan.device_blocks(),
+            plan.num_positions(),
+            plan.chunk_ranges().len(),
+            DecomposeRotationMode::Auto,
+        )
+        .map(|rows| Some(rows.into_flattened()))
+    }
+}
+
+#[test]
+fn kernel_fold_with_a_host_share_matches_materialized_onehot() {
+    const D: usize = 64;
+    const COLUMNS: usize = 3;
+    let (k, rows, num_positions, num_digits) = (16, 128, 4, 2);
+    for prefix in [rows, 100] {
+        let trace_rows = || {
+            Arc::new(PrefixTestRows {
+                inner: TestRows {
+                    rows,
+                    columns: COLUMNS,
+                    k,
+                    committed_zero_column: Some(1),
+                },
+                prefix,
+            })
+        };
+        let plain = TraceOneHotColumn::new(k, 64, trace_rows()).unwrap();
+        let materialized_columns = (0..COLUMNS)
+            .map(|column| {
+                let indices = (0..rows)
+                    .map(|row| {
+                        let hot = ((row * (2 * column + 1) + column) % k) as u8;
+                        (row < prefix && (hot != 0 || column == 1)).then_some(hot)
+                    })
+                    .collect();
+                OneHotPoly::<AkitaField, u8>::new(k, indices).unwrap()
+            })
+            .collect::<Vec<_>>();
+        let materialized_sources = materialized_columns.iter().collect::<Vec<_>>();
+        let num_blocks =
+            RootPolyShape::<AkitaField, D>::num_ring_elems(&plain[0]).div_ceil(num_positions);
+        assert_eq!(num_blocks, 8);
+        let challenges = (0..num_blocks * COLUMNS)
+            .map(|block| SparseChallenge {
+                positions: vec![0, (block % (D - 1) + 1) as u32].into(),
+                coeffs: vec![1, -1].into(),
+            })
+            .collect::<Vec<_>>();
+        let backend = test_backend();
+        for num_chunks in [1, 2, 4] {
+            let challenge_set =
+                Challenges::from_sparse(challenges.clone(), num_blocks, COLUMNS).unwrap();
+            let ranges = akita_params::dyadic_block_ranges(num_blocks, num_chunks).unwrap();
+            let plan = if num_chunks == 1 {
+                DecomposeFoldBatchPlan::Sparse {
+                    challenges: &challenges,
+                    num_positions_per_block: num_positions,
+                    num_digits,
+                    log_basis: 3,
+                }
+            } else {
+                DecomposeFoldBatchPlan::SparseChunked {
+                    challenges: &challenge_set,
+                    chunk_ranges: &ranges,
+                    num_positions_per_block: num_positions,
+                    num_digits,
+                    log_basis: 3,
+                }
+            };
+            let materialized = <TestBackend as OpeningBatchKernel<
+                OneHotBatchView<'_, AkitaField, D, u8>,
+                AkitaField,
+                D,
+            >>::decompose_fold_batch(
+                &backend,
+                None,
+                <OneHotPoly<AkitaField, u8> as RootOpeningSource<AkitaField, D>>::opening_batch(
+                    &materialized_sources,
+                )
+                .unwrap(),
+                plan,
+            )
+            .unwrap();
+            // The host's share may start anywhere and stop short of the
+            // column's end when the blocks past it hold nothing.
+            let live_blocks = (prefix * k).div_ceil(D * num_positions);
+            for host_blocks in [1..num_blocks, 3..num_blocks, 5..live_blocks, 7..num_blocks] {
+                let kernel: Arc<dyn TraceOneHotComputeKernel> = Arc::new(HostShareKernel::<D> {
+                    plain: TraceOneHotColumn::new(k, 64, trace_rows()).unwrap(),
+                    host_blocks: host_blocks.clone(),
+                });
+                let mut columns = TraceOneHotColumn::new(k, 64, trace_rows()).unwrap();
+                for column in &mut columns {
+                    column.compute_kernel = Some(Arc::clone(&kernel));
+                }
+                let chunks = decompose_fold_columns_with_mode::<D>(
+                    &columns[0],
+                    &challenges,
+                    &ranges,
+                    num_positions,
+                    num_digits,
+                    DecomposeRotationMode::Auto,
+                )
+                .unwrap();
+                let response = if num_chunks == 1 {
+                    CpuFoldResponses::sparse(chunks.into_iter().next().unwrap())
+                } else {
+                    CpuFoldResponses::chunked::<D>(chunks).unwrap()
+                };
+                assert_eq!(
+                    response, materialized,
+                    "prefix={prefix}, chunks={num_chunks}, host blocks={host_blocks:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
