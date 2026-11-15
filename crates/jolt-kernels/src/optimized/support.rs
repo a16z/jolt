@@ -901,6 +901,11 @@ pub(crate) fn map_reduce_chunks<R: Send>(
     if len == 0 {
         return identity();
     }
+    // A single chunk gains nothing from the pool, and entering it from
+    // outside costs a worker wake-up.
+    if len <= chunk_size {
+        return map(0..len);
+    }
     #[cfg(feature = "parallel")]
     {
         let chunks = len.div_ceil(chunk_size);

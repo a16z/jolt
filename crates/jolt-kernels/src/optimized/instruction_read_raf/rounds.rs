@@ -1,5 +1,9 @@
 use super::*;
 
+/// Address tables this short are bound on the calling thread.
+#[cfg(feature = "parallel")]
+const SERIAL_BIND_LEN: usize = 32;
+
 impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
     fn init_cycle_rounds(&mut self) {
         let gamma_sqr = self.gamma * self.gamma;
@@ -89,17 +93,23 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
             let bind_dense = |table: &mut Polynomial<F>| {
                 table.bind_with_order(challenge, BindingOrder::HighToLow);
             };
+            // Late in a phase the tables hold a few entries each, and waking
+            // the pool costs more than binding them all.
             #[cfg(feature = "parallel")]
-            let ((), ()) = rayon::join(
-                || self.prefix_tables.par_iter_mut().for_each(bind_dense),
-                || {
-                    self.suffix_tables.par_iter_mut().for_each(|(_, suffixes)| {
-                        suffixes.iter_mut().for_each(bind_dense);
-                    });
-                },
-            );
+            let parallel = self.raf_left.prefix.evals().len() > SERIAL_BIND_LEN;
             #[cfg(not(feature = "parallel"))]
-            {
+            let parallel = false;
+            if parallel {
+                #[cfg(feature = "parallel")]
+                let ((), ()) = rayon::join(
+                    || self.prefix_tables.par_iter_mut().for_each(bind_dense),
+                    || {
+                        self.suffix_tables.par_iter_mut().for_each(|(_, suffixes)| {
+                            suffixes.iter_mut().for_each(bind_dense);
+                        });
+                    },
+                );
+            } else {
                 self.prefix_tables.iter_mut().for_each(bind_dense);
                 self.suffix_tables
                     .iter_mut()
