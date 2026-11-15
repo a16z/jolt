@@ -104,7 +104,7 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> JoltBackend<AkitaField, PCS> {
         self.bytecode_read_raf_cycle = Box::new(bytecode.cycle());
         self.bytecode_read_raf_address = Box::new(bytecode);
         if std::env::var("JOLT_METAL_HOST_OVERLAP").as_deref() == Ok("1") {
-            self.round_scheduler = Box::new(host_overlap::HostOverlap);
+            self.round_scheduler = Box::new(host_overlap::HostOverlap::default());
         }
         Ok(self)
     }

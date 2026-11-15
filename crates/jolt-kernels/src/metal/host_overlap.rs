@@ -2,6 +2,15 @@
 //! RAM members remain on the caller in declaration order. In particular, their
 //! address-table copies cannot overlap each other. All messages are joined
 //! before the sumcheck engine touches its transcript.
+//!
+//! The worker's members do their host work on a pool of their own. From a
+//! thread outside the caller's pool, each of their parallel steps, however
+//! short, is queued behind that pool's running tasks: while a caller member
+//! keeps every worker busy for a whole round, the step waits for the round
+//! to end and the device waits with it. A third of the cores is enough for
+//! what these members do between dispatches;
+//! `JOLT_METAL_OVERLAP_THREADS` overrides the width, and zero keeps their
+//! host work on the caller's pool.
 //! This preserves RAM's single-copy scheduling assumption, but does not extend
 //! the optimized backend's partial memory reservation to Metal allocations.
 use std::thread::Builder;
@@ -11,10 +20,41 @@ use jolt_poly::UnivariatePoly;
 use jolt_sumcheck::{
     MemberFinish, MemberRound, ProveRounds, RoundScheduler, SequentialRounds, SumcheckError,
 };
+#[cfg(feature = "parallel")]
+use rayon::{ThreadPool, ThreadPoolBuilder};
 
 use crate::{BuildRoundScheduler, ProofSession};
 
-pub(super) struct HostOverlap;
+#[derive(Default)]
+pub(super) struct HostOverlap {
+    #[cfg(feature = "parallel")]
+    pool: Option<ThreadPool>,
+}
+
+impl HostOverlap {
+    /// A scheduler whose worker has its host pool.
+    fn with_pool() -> Self {
+        #[cfg(feature = "parallel")]
+        {
+            let threads = std::env::var("JOLT_METAL_OVERLAP_THREADS")
+                .ok()
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or_else(|| rayon::current_num_threads().div_ceil(3));
+            let pool = (threads > 0)
+                .then(|| {
+                    ThreadPoolBuilder::new()
+                        .num_threads(threads)
+                        .thread_name(|index| format!("jolt-metal-overlap-{index}"))
+                        .build()
+                        .ok()
+                })
+                .flatten();
+            Self { pool }
+        }
+        #[cfg(not(feature = "parallel"))]
+        Self::default()
+    }
+}
 
 struct WorkerRound<'a> {
     member: &'a mut (dyn ProveRounds<AkitaField> + Send),
@@ -26,7 +66,7 @@ struct WorkerRound<'a> {
 
 impl BuildRoundScheduler<AkitaField> for HostOverlap {
     fn build(&self, _session: &mut ProofSession) -> Box<dyn RoundScheduler<AkitaField>> {
-        Box::new(Self)
+        Box::new(Self::with_pool())
     }
 }
 
@@ -76,16 +116,25 @@ impl RoundScheduler<AkitaField> for HostOverlap {
                     claim: item.claim,
                 });
             }
+            let rounds = move || {
+                parent.in_scope(|| {
+                    for item in worker_work {
+                        *item.message =
+                            Some(item.member.prove_round(item.bind, item.round, item.claim)?);
+                    }
+                    Ok(())
+                })
+            };
+            #[cfg(feature = "parallel")]
+            let pool = self.pool.as_ref();
             let worker = Builder::new()
                 .name("jolt-metal-overlap".into())
                 .spawn_scoped(scope, move || {
-                    parent.in_scope(|| {
-                        for item in worker_work {
-                            *item.message =
-                                Some(item.member.prove_round(item.bind, item.round, item.claim)?);
-                        }
-                        Ok(())
-                    })
+                    #[cfg(feature = "parallel")]
+                    if let Some(pool) = pool {
+                        return pool.install(rounds);
+                    }
+                    rounds()
                 })
                 .map_err(|error| failure(error.to_string()))?;
             let caller_result = caller_work.into_iter().try_for_each(MemberRound::run);
@@ -184,7 +233,7 @@ mod tests {
                     message: None,
                 })
                 .collect();
-            let result = HostOverlap.batch_prove_round(&mut work);
+            let result = HostOverlap::default().batch_prove_round(&mut work);
             assert_eq!(result.is_err(), failure != 0);
             let log = log.lock().unwrap();
             let caller: Vec<_> = log
@@ -242,7 +291,7 @@ mod tests {
             })
             .collect();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            HostOverlap.batch_prove_round(&mut work)
+            HostOverlap::default().batch_prove_round(&mut work)
         }));
         if caller_panic {
             assert!(result.is_err());
