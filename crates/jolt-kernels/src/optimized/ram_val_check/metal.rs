@@ -2,6 +2,7 @@
 use std::mem::MaybeUninit;
 use std::sync::Arc;
 
+use bytemuck::NoUninit;
 use bytemuck_derive::{Pod, Zeroable};
 use jolt_akita::AkitaField as F;
 use jolt_field::Zero;
@@ -128,8 +129,7 @@ impl PrepareKernel<F, RamValCheck<F>> for MetalRamVal {
         );
         let _entered = span.enter();
         let uploaded = source.upload(&self.gpu.device)?;
-        let addresses = DeviceBuffer::from_slice(&self.gpu.device, source.addresses.prefix())
-            .map_err(compute_error)?;
+        let addresses = upload(&self.gpu.device, source.addresses.prefix())?;
         let LazyFoldedRa::Lazy {
             tables,
             width: 1,
@@ -146,7 +146,7 @@ impl PrepareKernel<F, RamValCheck<F>> for MetalRamVal {
                 reason: "RAM value check has one selector",
             });
         };
-        let table = DeviceBuffer::from_slice(&self.gpu.device, table).map_err(compute_error)?;
+        let table = upload(&self.gpu.device, table)?;
         let prefix = source.prefix.max(addresses.len());
         let records = source.records;
         // The device holds the records now; unmapping the host's copy takes
@@ -486,6 +486,30 @@ impl MetalValueKernel {
         }
         Ok(totals)
     }
+}
+/// A device copy of `values`, written on the pool: the address column and
+/// the selector table are hundreds of megabytes on a RAM-heavy trace.
+fn upload<T: Copy + Send + Sync + NoUninit>(
+    device: &Device,
+    values: &[T],
+) -> Result<DeviceBuffer<T>, SumcheckError<F>> {
+    let mut buffer =
+        DeviceBuffer::<MaybeUninit<T>>::uninit(device, values.len()).map_err(compute_error)?;
+    let copy = |(target, source): (&mut [MaybeUninit<T>], &[T])| {
+        for (target, source) in target.iter_mut().zip(source) {
+            let _ = target.write(*source);
+        }
+    };
+    let output = buffer.write_uninit().map_err(compute_error)?;
+    #[cfg(feature = "parallel")]
+    output
+        .par_chunks_mut(1 << 18)
+        .zip(values.par_chunks(1 << 18))
+        .for_each(copy);
+    #[cfg(not(feature = "parallel"))]
+    copy((output, values));
+    // SAFETY: the copy wrote every element.
+    unsafe { buffer.assume_init() }.map_err(compute_error)
 }
 fn sum_partials(partials: DeviceBuffer<MaybeUninit<F>>) -> Result<[F; 3], SumcheckError<F>> {
     // SAFETY: successful completion wrote every group's three partials.

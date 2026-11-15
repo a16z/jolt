@@ -200,24 +200,32 @@ impl SparseSource {
             .map_err(compute_error)?;
         let mut values =
             DeviceBuffer::<MaybeUninit<F>>::uninit(device, self.records).map_err(compute_error)?;
-        let cycle_output = cycles.write_uninit().map_err(compute_error)?;
-        let value_output = values.write_uninit().map_err(compute_error)?;
-        let mut offset = 0;
+        let mut cycle_output = cycles.write_uninit().map_err(compute_error)?;
+        let mut value_output = values.write_uninit().map_err(compute_error)?;
+        // One destination per chunk, so the chunks copy side by side.
+        let mut parts = Vec::with_capacity(self.chunks.len());
         for chunk in &self.chunks {
-            for (dst, src) in cycle_output[offset..offset + chunk.cycles.len()]
-                .iter_mut()
-                .zip(&chunk.cycles)
-            {
-                let _ = dst.write(*src);
-            }
-            for (dst, src) in value_output[offset..offset + chunk.values.len()]
-                .iter_mut()
-                .zip(&chunk.values)
-            {
-                let _ = dst.write(*src);
-            }
-            offset += chunk.values.len();
+            let (cycle_part, cycle_rest) = cycle_output.split_at_mut(chunk.cycles.len());
+            let (value_part, value_rest) = value_output.split_at_mut(chunk.values.len());
+            (cycle_output, value_output) = (cycle_rest, value_rest);
+            parts.push((chunk, cycle_part, value_part));
         }
+        let copy = |(chunk, cycle_part, value_part): (
+            &Chunk,
+            &mut [MaybeUninit<u32>],
+            &mut [MaybeUninit<F>],
+        )| {
+            for (target, source) in cycle_part.iter_mut().zip(&chunk.cycles) {
+                let _ = target.write(*source);
+            }
+            for (target, source) in value_part.iter_mut().zip(&chunk.values) {
+                let _ = target.write(*source);
+            }
+        };
+        #[cfg(feature = "parallel")]
+        parts.into_par_iter().for_each(copy);
+        #[cfg(not(feature = "parallel"))]
+        parts.into_iter().for_each(copy);
         // SAFETY: ordered chunks partition both destinations and initialize all elements.
         unsafe {
             Ok(UploadedIncrements {
