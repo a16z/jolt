@@ -596,17 +596,17 @@ impl<F: JoltField, S: ChunkIndexSource> LazyFoldedRa<F, S> {
                 Self::Dense(polys)
             }
             Self::Prefix { mut values, tail } => {
-                #[cfg(feature = "parallel")]
-                values
-                    .par_iter_mut()
-                    .zip(&tail)
-                    .for_each(|(values, &tail)| {
-                        let _ = bind_prefix_in_place(values, challenge, tail);
-                    });
-                #[cfg(not(feature = "parallel"))]
-                for (values, &tail) in values.iter_mut().zip(&tail) {
+                let bind = |(values, &tail): (&mut Vec<F>, &F)| {
                     let _ = bind_prefix_in_place(values, challenge, tail);
+                };
+                #[cfg(feature = "parallel")]
+                if values.first().is_some_and(|values| values.len() >= 1 << 10) {
+                    values.par_iter_mut().zip(&tail).for_each(bind);
+                } else {
+                    values.iter_mut().zip(&tail).for_each(bind);
                 }
+                #[cfg(not(feature = "parallel"))]
+                values.iter_mut().zip(&tail).for_each(bind);
                 Self::Prefix { values, tail }
             }
             Self::Rows { mut values, tail } => {

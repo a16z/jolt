@@ -809,6 +809,17 @@ pub(crate) fn accumulate_triple_product<F: JoltField>(
     acc[2].fmadd((a_2 + a_m) * (b_2 + b_m), c_2 + c_m);
 }
 
+/// Round sums this short stay on the calling thread. A sumcheck's last
+/// rounds walk a few hundred entries or fewer, microseconds of work, and a
+/// parallel region on a pool that has gone to sleep costs a few tenths of a
+/// millisecond per round and member.
+#[cfg(feature = "parallel")]
+const SERIAL_TRIPLE_PRODUCTS: usize = 256;
+/// As [`SERIAL_TRIPLE_PRODUCTS`], for pair groups, whose walks do more per
+/// group.
+#[cfg(feature = "parallel")]
+const SERIAL_PAIR_GROUPS: usize = 64;
+
 pub(crate) fn triple_product_round_evals<F: JoltField>(
     half: usize,
     a: impl Fn(usize) -> (F, F) + Send + Sync,
@@ -820,8 +831,8 @@ pub(crate) fn triple_product_round_evals<F: JoltField>(
     };
 
     #[cfg(feature = "parallel")]
-    {
-        (0..half)
+    if half >= SERIAL_TRIPLE_PRODUCTS {
+        return (0..half)
             .into_par_iter()
             .fold(
                 || [F::Accumulator::default(); 3],
@@ -834,16 +845,13 @@ pub(crate) fn triple_product_round_evals<F: JoltField>(
             .reduce(
                 || [F::zero(); 3],
                 |a, b| [a[0] + b[0], a[1] + b[1], a[2] + b[2]],
-            )
+            );
     }
-    #[cfg(not(feature = "parallel"))]
-    {
-        let mut acc = [F::Accumulator::default(); 3];
-        for y in 0..half {
-            accumulate(y, &mut acc);
-        }
-        acc.map(F::Accumulator::reduce)
+    let mut acc = [F::Accumulator::default(); 3];
+    for y in 0..half {
+        accumulate(y, &mut acc);
     }
+    acc.map(F::Accumulator::reduce)
 }
 
 /// Sum per-pair-group evaluation contributions over `y = 0..groups` into a
@@ -867,8 +875,8 @@ pub(crate) fn par_sum_pair_groups_reusing<F: JoltField, S: Send>(
     accumulate: impl Fn(&mut [F], &mut S, usize) + Send + Sync,
 ) -> Vec<F> {
     #[cfg(feature = "parallel")]
-    {
-        (0..groups)
+    if groups >= SERIAL_PAIR_GROUPS {
+        return (0..groups)
             .into_par_iter()
             .fold(
                 || (vec![F::zero(); slots], scratch()),
@@ -878,17 +886,14 @@ pub(crate) fn par_sum_pair_groups_reusing<F: JoltField, S: Send>(
                 },
             )
             .map(|(acc, _)| acc)
-            .reduce(|| vec![F::zero(); slots], merge_evals)
+            .reduce(|| vec![F::zero(); slots], merge_evals);
     }
-    #[cfg(not(feature = "parallel"))]
-    {
-        let mut acc = vec![F::zero(); slots];
-        let mut scratch = scratch();
-        for y in 0..groups {
-            accumulate(&mut acc, &mut scratch, y);
-        }
-        acc
+    let mut acc = vec![F::zero(); slots];
+    let mut scratch = scratch();
+    for y in 0..groups {
+        accumulate(&mut acc, &mut scratch, y);
     }
+    acc
 }
 
 pub(crate) fn map_reduce_chunks<R: Send>(
