@@ -1569,7 +1569,7 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
         let raf_upper_all_ones = &self.raf_upper_all_ones;
         let sums = map_reduce_chunks(
             half,
-            (half / 8).max(8),
+            (half / 8).max(32),
             |range| {
                 let mut sums = [F::zero(); 10];
                 // Per-thread scratch: full prefix eval rows (indexed by the
@@ -1819,44 +1819,71 @@ impl<F: JoltField> SumcheckKernel<F> for OptimizedInstructionReadRafKernel<F> {
         // once per block (exact by distributivity).
         let r_cycle: Vec<F> = self.cycle_challenges.iter().rev().copied().collect();
         let eq_cycle = TensorEqTable::<F>::new(&r_cycle);
-        let num_tables = LookupTableKind::<RISCV_XLEN>::COUNT;
+        // One bucket per lookup table, then the RAF flag.
+        const BUCKETS: usize = LookupTableKind::<RISCV_XLEN>::COUNT + 1;
+        let num_tables = BUCKETS - 1;
         let claim_columns = &self.claim_columns;
-        let (mut lookup_table_flags, mut instruction_raf_flag) = eq_cycle.par_fold_out_in_prefix(
-            claim_columns.prefix_len(),
-            || vec![F::Accumulator::default(); num_tables + 1],
-            |accumulators, row_index, _x_in, e_in| {
-                let packed = claim_columns[row_index];
+        let stored = claim_columns
+            .representatives()
+            .get(..claim_columns.prefix_len())
+            .ok_or(SumcheckKernelError::InvariantViolation {
+                reason: "claim columns shorter than their prefix",
+            })?;
+        // A block's rows share the inner table, and the pass is 2^log_T
+        // additions: masses accumulate per packed byte, with no branch on
+        // the row, in two lanes so that equal neighbours do not chain
+        // through memory. Only the bytes a block saw are reduced and scaled.
+        let (e_in, e_out) = (eq_cycle.e_in(), eq_cycle.e_out());
+        let block_sums = |(block, &e_out): (&[u8], &F)| {
+            let mut lanes = [[F::Accumulator::default(); 256]; 2];
+            let mut seen = [false; 256];
+            for (row, (&packed, &e_in)) in block.iter().zip(e_in).enumerate() {
+                lanes[row % 2][usize::from(packed)].add(e_in);
+                seen[usize::from(packed)] = true;
+            }
+            let mut sums = [F::zero(); BUCKETS];
+            for (packed, _) in seen.iter().enumerate().filter(|(_, seen)| **seen) {
+                let mut mass = lanes[0][packed];
+                mass.merge(lanes[1][packed]);
+                let mass = e_out * mass.reduce();
                 if packed & 0x7f != 0 {
-                    accumulators[usize::from(packed & 0x7f) - 1].add(e_in);
+                    sums[(packed & 0x7f) - 1] += mass;
                 }
                 if packed & 0x80 != 0 {
-                    accumulators[num_tables].add(e_in);
+                    sums[num_tables] += mass;
                 }
-            },
-            |_x_out, e_out, accumulators| {
-                let mut values: Vec<F> = accumulators
-                    .into_iter()
-                    .map(|accumulator| e_out * accumulator.reduce())
-                    .collect();
-                let raf = values.pop().unwrap_or_else(F::zero);
-                (values, raf)
-            },
-            |(mut flags, raf_a), (other, raf_b)| {
-                for (a, b) in flags.iter_mut().zip(&other) {
-                    *a += *b;
-                }
-                (flags, raf_a + raf_b)
-            },
-        );
+            }
+            sums
+        };
+        let merge = |mut sums: [F; BUCKETS], other: [F; BUCKETS]| {
+            for (a, b) in sums.iter_mut().zip(&other) {
+                *a += *b;
+            }
+            sums
+        };
+        #[cfg(feature = "parallel")]
+        let mut sums = stored
+            .par_chunks(e_in.len())
+            .zip(e_out.par_iter())
+            .map(block_sums)
+            .reduce(|| [F::zero(); BUCKETS], merge);
+        #[cfg(not(feature = "parallel"))]
+        let mut sums = stored
+            .chunks(e_in.len())
+            .zip(e_out)
+            .map(block_sums)
+            .fold([F::zero(); BUCKETS], merge);
 
         let tail = claim_columns[claim_columns.prefix_len()];
         let tail_mass = EqPolynomial::suffix_sum(&r_cycle, claim_columns.prefix_len());
         if tail & 0x7f != 0 {
-            lookup_table_flags[usize::from(tail & 0x7f) - 1] += tail_mass;
+            sums[usize::from(tail & 0x7f) - 1] += tail_mass;
         }
         if tail & 0x80 != 0 {
-            instruction_raf_flag += tail_mass;
+            sums[num_tables] += tail_mass;
         }
+        let instruction_raf_flag = sums[num_tables];
+        let lookup_table_flags = sums[..num_tables].to_vec();
 
         Ok(InstructionReadRafOutputClaims {
             lookup_table_flags,
