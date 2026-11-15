@@ -490,14 +490,17 @@ impl OptimizedBytecodeReadRafAddress {
         let rows = InstructionCycleRow::shared_for_next_consumer(session, witness, cycles)?;
         let push_pc = InstructionCycleRow::bytecode_pc;
         let entry_bytecode_index = relation.entry_bytecode_index();
+        // Rows collected beside the commitment carry their bound; other rows
+        // are walked here.
         #[cfg(feature = "metal")]
         let known_max_pc = session
             .state::<BytecodePcBound>()
             .and_then(|bound| bound.over(&rows));
-        #[cfg(not(feature = "metal"))]
-        let known_max_pc = None;
+        #[cfg(feature = "metal")]
         let max_pc = known_max_pc
             .unwrap_or_else(|| InstructionCycleRow::max_bytecode_pc(rows.representatives()));
+        #[cfg(not(feature = "metal"))]
+        let max_pc = InstructionCycleRow::max_bytecode_pc(rows.representatives());
         if entry_bytecode_index >= addresses || max_pc >= addresses {
             return Err(KernelError::InvariantViolation {
                 reason: "bytecode index outside the padded bytecode domain",
