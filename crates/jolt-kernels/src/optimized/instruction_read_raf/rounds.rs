@@ -1,8 +1,10 @@
 use super::*;
 
-/// Address tables this short are bound on the calling thread.
+/// Address tables this short are bound on the calling thread. A phase's
+/// tables start at 256 entries: binding all of them takes about a tenth of
+/// a millisecond, less than a parallel region costs on a sleeping pool.
 #[cfg(feature = "parallel")]
-const SERIAL_BIND_LEN: usize = 32;
+const SERIAL_BIND_LEN: usize = 256;
 
 impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
     fn init_cycle_rounds(&mut self) {
