@@ -512,21 +512,37 @@ impl ReadRafGpu {
             let unused_rows =
                 DeviceBuffer::<[u64; 4]>::zeroed(&self.device, 1).map_err(compute_error)?;
             let placeholder = [AkitaField::zero()];
-            let (flat_ra, claim_table) = match &source {
-                RoundSource::Lazy { ra, claims, .. } => {
-                    (ra.iter().flatten().copied().collect::<Vec<_>>(), *claims)
-                }
-                RoundSource::Dense { .. } => (Vec::new(), placeholder.as_slice()),
+            let (tables, claim_table): (&[Vec<AkitaField>], _) = match &source {
+                RoundSource::Lazy { ra, claims, .. } => (ra, *claims),
+                RoundSource::Dense { .. } => (&[], placeholder.as_slice()),
             };
-            let ra = DeviceBuffer::from_slice(
-                &self.device,
-                if flat_ra.is_empty() {
-                    &placeholder
-                } else {
-                    &flat_ra
-                },
-            )
-            .map_err(compute_error)?;
+            // The lazy tables double with every bound variable and reach
+            // tens of megabytes: they go to the device end to end in one
+            // copy, a table to a task.
+            let ra_len: usize = tables.iter().map(Vec::len).sum();
+            let ra = if ra_len == 0 {
+                DeviceBuffer::from_slice(&self.device, &placeholder).map_err(compute_error)?
+            } else {
+                let mut ra = DeviceBuffer::<MaybeUninit<AkitaField>>::uninit(&self.device, ra_len)
+                    .map_err(compute_error)?;
+                let mut slots = ra.write_uninit().map_err(compute_error)?;
+                let mut parts = Vec::with_capacity(tables.len());
+                for table in tables {
+                    let (part, rest) = slots.split_at_mut(table.len());
+                    parts.push((part, table));
+                    slots = rest;
+                }
+                let copy = |(part, table): (&mut [MaybeUninit<AkitaField>], &Vec<AkitaField>)| {
+                    let _ = part.write_copy_of_slice(table);
+                };
+                #[cfg(feature = "parallel")]
+                parts.into_par_iter().for_each(copy);
+                #[cfg(not(feature = "parallel"))]
+                parts.into_iter().for_each(copy);
+                // SAFETY: the parts are the tables' lengths end to end, which
+                // sum to the buffer's length, and each was copied whole.
+                unsafe { ra.assume_init() }.map_err(compute_error)?
+            };
             let claims =
                 DeviceBuffer::from_slice(&self.device, claim_table).map_err(compute_error)?;
             let device_tails =
