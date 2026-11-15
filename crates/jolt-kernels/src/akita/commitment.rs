@@ -6,6 +6,8 @@ use jolt_claims::protocols::jolt::lattice::{
 use jolt_field::JoltField;
 use jolt_openings::{CommitmentScheme, GroupSetupMetadata, OpeningsError};
 use jolt_witness::JoltWitnessPlane;
+#[cfg(all(feature = "metal", feature = "parallel"))]
+use rayon::ThreadPool;
 
 use crate::{KernelError, ProofSession};
 
@@ -30,6 +32,8 @@ pub struct WitnessCommitRequest<'a, PCS: CommitmentScheme> {
     precommitted_hints: &'a [&'a PCS::OpeningHint],
     #[cfg(feature = "metal")]
     trace_commit_start: Option<&'a mut dyn FnMut()>,
+    #[cfg(all(feature = "metal", feature = "parallel"))]
+    increment_pool: Option<&'a ThreadPool>,
 }
 
 impl<'a, PCS: CommitmentScheme> WitnessCommitRequest<'a, PCS> {
@@ -70,6 +74,8 @@ impl<'a, PCS: CommitmentScheme> WitnessCommitRequest<'a, PCS> {
             precommitted_hints,
             #[cfg(feature = "metal")]
             trace_commit_start: None,
+            #[cfg(all(feature = "metal", feature = "parallel"))]
+            increment_pool: None,
         })
     }
 
@@ -94,7 +100,23 @@ impl<'a, PCS: CommitmentScheme> WitnessCommitRequest<'a, PCS> {
             plan: self.plan,
             precommitted_hints: self.precommitted_hints,
             trace_commit_start: Some(start),
+            #[cfg(feature = "parallel")]
+            increment_pool: self.increment_pool,
         })
+    }
+
+    /// Runs the increment commitment's host passes on `pool`. A device that
+    /// commits the trace waits on a few host threads; those passes on every
+    /// core would hold them up.
+    #[cfg(all(feature = "metal", feature = "parallel"))]
+    pub(crate) fn with_increment_pool(mut self, pool: Option<&'a ThreadPool>) -> Self {
+        self.increment_pool = pool;
+        self
+    }
+
+    #[cfg(all(feature = "metal", feature = "parallel"))]
+    pub(crate) fn increment_pool(&self) -> Option<&'a ThreadPool> {
+        self.increment_pool
     }
 
     #[cfg(feature = "metal")]

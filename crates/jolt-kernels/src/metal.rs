@@ -233,6 +233,8 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> CommitWitness<AkitaField, PCS>
             // The backend notifies when the trace commitment starts. Keep its
             // non-Sync implementation and mutable session here; join on errors too.
             let request = request.with_trace_commit_start(&mut start)?;
+            #[cfg(feature = "parallel")]
+            let request = request.with_increment_pool(walks.increments.as_ref());
             let committed = self.inner.commit_witness(session, witness, request);
             drop(session.take::<PendingInstructionRows>());
             let rows = match rows_worker {
@@ -293,14 +295,19 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> CommitWitness<AkitaField, PCS>
 /// runs below default priority. With every core taken by these passes each
 /// of those waits for one, and the device idles a few milliseconds per
 /// window. The passes therefore run on pools that together take half of the
-/// cores. The instruction rows gate the increment commitment, which has to
-/// end with the trace commitment, so they get a pool to themselves; the
-/// other passes are due when the stage ends and share the second.
-/// `JOLT_METAL_COMMIT_WALK_THREADS=rows,others` overrides the widths, and a
-/// zero keeps those passes on the caller's pool.
+/// cores. The instruction rows gate the increment commitment, which should
+/// not outlast the trace commitment, so they get a pool to themselves; the
+/// other passes are due when the stage ends and share the second. The
+/// increment commitment's own host passes start when the rows are done; on
+/// a narrow third pool they neither hold the other passes back nor take
+/// every core, and that commitment still ends before the trace's.
+/// `JOLT_METAL_COMMIT_WALK_THREADS=rows,others,increments` overrides the
+/// widths, and a zero keeps those passes on the caller's pool.
 struct CommitWalks {
     rows: Option<WalkPool>,
     others: Option<WalkPool>,
+    #[cfg(feature = "parallel")]
+    increments: Option<WalkPool>,
 }
 
 #[cfg(feature = "parallel")]
@@ -327,6 +334,7 @@ impl CommitWalks {
             Self {
                 rows: pool(0, cores.div_ceil(6)),
                 others: pool(1, cores.div_ceil(3)),
+                increments: pool(2, cores.div_ceil(9)),
             }
         }
         #[cfg(not(feature = "parallel"))]

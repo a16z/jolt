@@ -56,14 +56,23 @@ where
         let log_t = request.shape().log_t;
         let fused_num_vars = FusedIncLayout::new(log_t).num_vars();
         let setup = request.setup();
+        #[cfg(all(feature = "metal", feature = "parallel"))]
+        let increment_pool = request.increment_pool();
         let commit_fused = || {
             let prepared = increment_rows.wait();
-            super::increments::commit_fused_inc::<F, PCS>(
-                setup,
-                log_t,
-                witness,
-                prepared.as_deref(),
-            )
+            let commit = || {
+                super::increments::commit_fused_inc::<F, PCS>(
+                    setup,
+                    log_t,
+                    witness,
+                    prepared.as_deref(),
+                )
+            };
+            #[cfg(all(feature = "metal", feature = "parallel"))]
+            if let Some(pool) = increment_pool {
+                return pool.install(commit);
+            }
+            commit()
         };
         let commit_trace = || {
             PCS::commit_trace_one_hot_before_bounded(
