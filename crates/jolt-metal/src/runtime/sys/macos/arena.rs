@@ -12,6 +12,13 @@
 //! `MIN_ARENA_BYTES` are then placed in the arena when space is available and
 //! fall back to standalone buffers otherwise. Unset, nothing changes.
 //!
+//! `JOLT_METAL_ARENA_PRIME=0` reserves the heaps without priming them. A
+//! page then pays both costs the first time a proof uses it and is reused
+//! after that, so nothing is touched before the proof and only the pages the
+//! proof uses become resident. At 2^27 cycles a proof allocates about 130 GB
+//! of device buffers and never holds more than 36 GB at once, so reuse alone
+//! recovers nearly all of the primed arena's time.
+//!
 //! The driver forgets that preparation for any resource the GPU has not used
 //! for about a second, and a heap is one resource. A background thread
 //! therefore fills a few bytes of a permanent anchor buffer in every heap
@@ -251,7 +258,9 @@ impl Arena {
             let Some(heap) = device.newHeapWithDescriptor(&descriptor) else {
                 break;
             };
-            Self::prime(&heap, queue);
+            if env_usize("JOLT_METAL_ARENA_PRIME") != Some(0) {
+                Self::prime(&heap, queue);
+            }
             anchors.extend(heap.newBufferWithLength_options(PAGE, buffer_options()));
             heaps.push(Heap(heap));
             reserved = reserved.saturating_add(gib);
