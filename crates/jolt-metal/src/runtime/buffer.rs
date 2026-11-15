@@ -168,6 +168,37 @@ impl<T: NoUninit> DeviceBuffer<T> {
         Ok(Self::from_sys(device, sys, data.len(), byte_len))
     }
 
+    /// Runs `consume` with a read-only device view of `data`, which lasts
+    /// for that call alone. Page-aligned whole pages are wrapped where they
+    /// lie; any other slice is copied as [`Self::from_slice`] copies it.
+    ///
+    /// # Safety
+    /// No dispatch may write through the view: a wrapped view is the
+    /// caller's own memory behind a shared reference. If a batch that binds
+    /// the view ends without confirmed completion, `data` must stay
+    /// allocated for as long as the device may still run that batch.
+    pub unsafe fn with_view<R>(
+        device: &Device,
+        data: &[T],
+        consume: impl FnOnce(&Self) -> R,
+    ) -> Result<R, MetalError> {
+        let bytes: &[u8] = bytemuck::cast_slice(data);
+        if bytes.len() > device.limits().max_buffer_length {
+            return Err(MetalError::CapacityExceeded {
+                limit: CapacityLimit::MaxBufferLength,
+                requested: bytes.len() as u128,
+                available: device.limits().max_buffer_length as u128,
+            });
+        }
+        // SAFETY: `data` is borrowed for this whole call and the wrapper is
+        // dropped before it returns; the caller rules out device writes.
+        let view = match unsafe { device.sys.new_buffer_aliasing(bytes)? } {
+            Some(sys) => Self::from_sys(device, sys, data.len(), bytes.len()),
+            None => Self::from_slice(device, data)?,
+        };
+        Ok(consume(&view))
+    }
+
     /// A new device buffer of `len` all-zero values.
     pub fn zeroed(device: &Device, len: usize) -> Result<Self, MetalError>
     where

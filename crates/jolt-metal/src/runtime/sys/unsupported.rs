@@ -46,6 +46,13 @@ impl RawDevice {
         match *self {}
     }
 
+    pub(crate) unsafe fn new_buffer_aliasing(
+        &self,
+        _data: &[u8],
+    ) -> Result<Option<RawBuffer>, MetalError> {
+        match *self {}
+    }
+
     pub(crate) fn compile(&self, _source: &str) -> Result<RawLibrary, MetalError> {
         match *self {}
     }

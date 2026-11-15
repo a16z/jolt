@@ -51,6 +51,8 @@ objc2-foundation = { workspace = true, features = [
 ] }
 objc2-metal = { workspace = true, features = [
   "std",
+  # `newBufferWithBytesNoCopy` takes an optional deallocator block.
+  "block2",
   "MTLAllocation",
   "MTLArgument",
   "MTLBuffer",

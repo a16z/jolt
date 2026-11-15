@@ -54,7 +54,7 @@ use super::buffer_options;
 /// they would fragment the heaps.
 const MIN_ARENA_BYTES: usize = 256 << 10;
 const GIB: usize = 1 << 30;
-const PAGE: usize = 16 << 10;
+pub(super) const PAGE: usize = 16 << 10;
 const PAGE_MASK: usize = !(PAGE - 1);
 const FILL_THREADS: usize = 8;
 /// Below this size one thread fills faster than a scoped pool starts.

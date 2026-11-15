@@ -226,6 +226,45 @@ impl RawDevice {
         RawBuffer::new(raw)
     }
 
+    /// Wraps whole pages of host memory as a device buffer without a copy.
+    /// `None` when `data` is not page-aligned whole pages or Metal declines
+    /// the region. The wrapper has no host view.
+    ///
+    /// # Safety
+    /// `data` must stay allocated while the buffer exists, and no dispatch
+    /// may write through the buffer.
+    pub(crate) unsafe fn new_buffer_aliasing(
+        &self,
+        data: &[u8],
+    ) -> Result<Option<RawBuffer>, MetalError> {
+        if data.is_empty()
+            || !(data.as_ptr() as usize).is_multiple_of(arena::PAGE)
+            || !data.len().is_multiple_of(arena::PAGE)
+        {
+            return Ok(None);
+        }
+        objc("newBufferWithBytesNoCopy", || {
+            // SAFETY: `data` is a live region of whole pages that the caller
+            // keeps allocated for the buffer's lifetime; with no deallocator
+            // Metal never frees it.
+            let raw = unsafe {
+                self.raw
+                    .newBufferWithBytesNoCopy_length_options_deallocator(
+                        NonNull::from(data).cast(),
+                        data.len(),
+                        buffer_options(),
+                        None,
+                    )
+            }?;
+            let allocated = raw.length();
+            Some(RawBuffer {
+                raw,
+                contents: None,
+                allocated,
+            })
+        })
+    }
+
     pub(crate) fn compile(&self, source: &str) -> Result<RawLibrary, MetalError> {
         objc("newLibraryWithSource", || {
             let options = MTLCompileOptions::new();

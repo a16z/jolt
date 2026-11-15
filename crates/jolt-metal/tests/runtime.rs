@@ -258,6 +258,46 @@ mod gpu {
     }
 
     #[test]
+    fn a_view_adds_like_a_copy_whether_or_not_it_is_whole_pages() {
+        let (_gpu, device) = gpu("a_view_adds_like_a_copy_whether_or_not_it_is_whole_pages");
+        let library = runtime_library(&device);
+        let pipeline = library.pipeline(&host_name::<u64>(VEC_ADD)).unwrap();
+        const PAGE_WORDS: usize = (16 << 10) / 8;
+        let words: Vec<u64> = SplitMix64(0x7669_6577).take(4 * PAGE_WORDS).collect();
+        let to_page = (words.as_ptr() as usize).wrapping_neg() % (16 << 10) / 8;
+        // Two whole pages, then the same length starting one word later.
+        for first in [to_page, to_page + 1] {
+            let a = &words[first..first + 2 * PAGE_WORDS];
+            let b = DeviceBuffer::from_slice(&device, a).unwrap();
+            let out = DeviceBuffer::<MaybeUninit<u64>>::uninit(&device, a.len()).unwrap();
+            let add = |view: &DeviceBuffer<u64>| {
+                let mut batch = Batch::new(&device).unwrap();
+                let bindings = [
+                    Binding::buffer(view),
+                    Binding::buffer(&b),
+                    Binding::buffer(&out),
+                ];
+                // SAFETY: every lane accesses its own in-bounds index.
+                unsafe {
+                    batch.dispatch_unchecked(
+                        pipeline,
+                        &bindings,
+                        Grid::linear(a.len(), group(pipeline)),
+                    )
+                }
+                .unwrap();
+                let _ = batch.commit_and_wait().unwrap();
+            };
+            // SAFETY: vec_add reads its first two arguments and writes the third.
+            unsafe { DeviceBuffer::with_view(&device, a, add) }.unwrap();
+            // SAFETY: vec_add completed and wrote every output once.
+            let mut out = unsafe { out.assume_init() }.unwrap();
+            let expected: Vec<u64> = a.iter().map(|x| x.wrapping_add(*x)).collect();
+            assert_eq!(out.read().unwrap(), expected, "first word {first}");
+        }
+    }
+
+    #[test]
     fn heap_preserves_live_buffers_and_reclaims_different_sizes() {
         let (_gpu, device) = gpu("heap_preserves_live_buffers_and_reclaims_different_sizes");
         let library = runtime_library(&device);
