@@ -15,6 +15,8 @@ use jolt_poly::EqPolynomial;
 use jolt_verifier::stages::stage2::ram_raf_evaluation::RamRafEvaluation;
 use jolt_witness::RandomAccessRows;
 
+#[cfg(feature = "parallel")]
+use super::super::ram_trace::{EarlyRamResident, ResidentBuild};
 use super::super::ram_trace::{RamAddresses, NO_ACCESS};
 use super::super::ram_val_check::metal::source::{SparseSource, CAPTURE_BYTES};
 use super::super::rw_matrix::AddressMajorEntry;
@@ -173,6 +175,64 @@ impl MetalRamReadWrite {
             gpu: Arc::clone(&self.gpu),
         }
     }
+    #[cfg(feature = "parallel")]
+    pub(crate) fn early_sequence(&self) -> EarlyRamSequence {
+        EarlyRamSequence {
+            gpu: Arc::clone(&self.gpu),
+            min_prefix: self.min_prefix,
+        }
+    }
+}
+
+/// Builds a trace's device sequence beside stage 1, on the thread that
+/// collects its value columns: the layout and its fill read only the trace,
+/// and stage 2 otherwise opens with them while the device waits.
+#[cfg(feature = "parallel")]
+pub(crate) struct EarlyRamSequence {
+    gpu: Arc<Gpu>,
+    min_prefix: usize,
+}
+
+/// A sequence built before stage 2 drew its batching challenge, with the
+/// columns and geometry it was built for.
+#[cfg(feature = "parallel")]
+struct EarlySequence {
+    sequence: Sequence,
+    carry: Option<SparseSource>,
+    addresses: Arc<RamAddresses>,
+    k: usize,
+    log_t: usize,
+}
+
+#[cfg(feature = "parallel")]
+impl EarlyRamSequence {
+    /// The build for a trace over `k` addresses. It declines, leaving stage 2
+    /// to prepare as it would have, wherever stage 2's own path would not
+    /// build this sequence; an error there is stage 2's to report.
+    pub(crate) fn build(&self, k: usize) -> ResidentBuild {
+        let (gpu, min_prefix) = (Arc::clone(&self.gpu), self.min_prefix);
+        Box::new(move |columns, rows| {
+            let log_t = columns.addresses.len().checked_ilog2()? as usize;
+            let prefix = columns
+                .addresses
+                .prefix_len()
+                .max(columns.value_prefix_len());
+            if !(6..=31).contains(&log_t) || prefix < min_prefix {
+                return None;
+            }
+            let layout = Layout::new(&gpu.device, columns, k).ok().flatten()?;
+            let _span = tracing::info_span!("metal_ram_rw_upload", early = true).entered();
+            let (sequence, carry) =
+                Sequence::new(gpu, layout, columns, rows.clone(), log_t, F::zero()).ok()?;
+            Some(Box::new(EarlySequence {
+                sequence,
+                carry,
+                addresses: Arc::clone(&columns.addresses),
+                k,
+                log_t,
+            }))
+        })
+    }
 }
 
 impl PrepareKernel<F, RamReadWriteChecking<F>> for MetalRamReadWrite {
@@ -205,16 +265,62 @@ impl PrepareKernel<F, RamReadWriteChecking<F>> for MetalRamReadWrite {
             .addresses
             .prefix_len()
             .max(seed.columns.value_prefix_len());
-        let layout = if matches!(seed.order, ReadWriteOrder::CycleFirst)
+        let native = matches!(seed.order, ReadWriteOrder::CycleFirst)
             && (6..=31).contains(&seed.log_t)
-            && prefix >= self.min_prefix
-        {
+            && prefix >= self.min_prefix;
+        #[cfg(feature = "parallel")]
+        let early = session
+            .take::<EarlyRamResident>()
+            .and_then(|resident| resident.0.downcast::<EarlySequence>().ok())
+            .filter(|early| {
+                native
+                    && early.k == 1usize << seed.log_k
+                    && early.log_t == seed.log_t
+                    && Arc::ptr_eq(&early.addresses, &seed.columns.addresses)
+            })
+            .map(|early| {
+                let EarlySequence {
+                    mut sequence,
+                    carry,
+                    ..
+                } = *early;
+                sequence.set_gamma(seed.gamma);
+                (sequence, carry)
+            });
+        #[cfg(not(feature = "parallel"))]
+        let early = None;
+        let layout = if native && early.is_none() {
             Layout::new(&self.gpu.device, &seed.columns, 1usize << seed.log_k)
                 .map_err(compute_error)?
         } else {
             None
         };
-        let Some(layout) = layout else {
+        let resident = match (early, layout) {
+            (Some(early), _) => Some(early),
+            (None, Some(layout)) => {
+                let span = tracing::info_span!(
+                    "metal_ram_rw_upload",
+                    accesses = layout.accesses,
+                    union_rows = layout.union_rows,
+                    hot_rows = layout.hot_rows,
+                    peak_bytes = layout.peak_bytes
+                );
+                let _entered = span.enter();
+                Some(
+                    Sequence::new(
+                        Arc::clone(&self.gpu),
+                        layout,
+                        &seed.columns,
+                        rows.clone(),
+                        seed.log_t,
+                        seed.gamma,
+                    )
+                    .map_err(compute_error)?,
+                )
+            }
+            (None, None) => None,
+        };
+        let Some((sequence, carry)) = resident else {
             if seed.columns.value_prefix_len() < self.min_prefix {
                 let values = map_indices(seed.columns.value_prefix_len(), |cycle| {
                     seed.columns.increment(cycle)
@@ -228,23 +334,6 @@ impl PrepareKernel<F, RamReadWriteChecking<F>> for MetalRamReadWrite {
             }
             return Ok(Box::new(seed.into_cpu(increments)));
         };
-        let span = tracing::info_span!(
-            "metal_ram_rw_upload",
-            accesses = layout.accesses,
-            union_rows = layout.union_rows,
-            hot_rows = layout.hot_rows,
-            peak_bytes = layout.peak_bytes
-        );
-        let _entered = span.enter();
-        let (sequence, carry) = Sequence::new(
-            Arc::clone(&self.gpu),
-            layout,
-            &seed.columns,
-            rows.clone(),
-            seed.log_t,
-            seed.gamma,
-        )
-        .map_err(compute_error)?;
         if let Some(carry) = carry {
             session.park(carry);
         }

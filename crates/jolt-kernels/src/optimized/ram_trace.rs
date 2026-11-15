@@ -6,6 +6,8 @@ mod records;
 pub(crate) use records::RamCycleRecords;
 pub(crate) use records::CAP as RAM_RECORD_CAP;
 
+#[cfg(all(feature = "metal", feature = "parallel"))]
+use core::any::Any;
 use core::marker::PhantomData;
 use std::ops::{Index, Range};
 use std::sync::Arc;
@@ -503,11 +505,27 @@ impl FirstAccesses {
 pub(crate) struct EarlyRamValues<F: JoltField> {
     addresses: Arc<RamAddresses>,
     source: RandomAccessRows,
+    resident: Mutex<Option<ResidentBuild>>,
     job: Mutex<Option<ValuesJob<F>>>,
 }
 
+/// What a backend builds from the collected columns before stage 2 needs it,
+/// on the collecting thread. It sees only the trace: nothing stage 2 draws.
 #[cfg(all(feature = "metal", feature = "parallel"))]
-type ValuesJob<F> = JoinHandle<Result<RamAccessColumns, KernelError<F>>>;
+pub(crate) type ResidentBuild =
+    Box<dyn FnOnce(&RamAccessColumns, &RandomAccessRows) -> Option<Box<dyn Any + Send>> + Send>;
+
+/// A [`ResidentBuild`]'s result, parked when stage 2 takes the columns it was
+/// built from.
+#[cfg(all(feature = "metal", feature = "parallel"))]
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+pub(crate) struct EarlyRamResident(
+    #[cfg_attr(feature = "allocative", allocative(skip))] pub(crate) Box<dyn Any + Send>,
+);
+
+#[cfg(all(feature = "metal", feature = "parallel"))]
+type ValuesJob<F> =
+    JoinHandle<Result<(RamAccessColumns, Option<Box<dyn Any + Send>>), KernelError<F>>>;
 
 #[cfg(all(feature = "metal", feature = "parallel"))]
 impl<F: JoltField> EarlyRamValues<F> {
@@ -515,8 +533,15 @@ impl<F: JoltField> EarlyRamValues<F> {
         Self {
             addresses,
             source,
+            resident: Mutex::new(None),
             job: Mutex::new(None),
         }
+    }
+
+    /// Also runs `build` on the collected columns.
+    pub(crate) fn with_resident(mut self, build: ResidentBuild) -> Self {
+        self.resident = Mutex::new(Some(build));
+        self
     }
 
     /// Starts the session's collection. A second call or a failed spawn does
@@ -532,6 +557,11 @@ impl<F: JoltField> EarlyRamValues<F> {
             return;
         }
         let (addresses, source) = (Arc::clone(&early.addresses), early.source.clone());
+        let resident = early
+            .resident
+            .lock()
+            .ok()
+            .and_then(|mut build| build.take());
         let parent = tracing::Span::current();
         *job = Builder::new()
             .name("jolt-ram-values".into())
@@ -543,7 +573,8 @@ impl<F: JoltField> EarlyRamValues<F> {
                         RamAccessColumns::from_values(addresses, collect_values(&source, cycles)?);
                     columns.first_accesses =
                         Some(FirstAccesses::new(&columns.addresses, &columns.pre_values));
-                    Ok(columns)
+                    let resident = resident.and_then(|build| build(&columns, &source));
+                    Ok((columns, resident))
                 })
             })
             .ok();
@@ -564,12 +595,16 @@ impl<F: JoltField> EarlyRamValues<F> {
                 .random_access()
                 .is_some_and(|rows| rows.same_source(&early.source));
         let job = early.job.into_inner().ok().flatten().filter(|_| same);
-        job.map(|job| {
-            job.join().map_err(|_| KernelError::InvariantViolation {
-                reason: "early RAM value collection panicked",
-            })?
-        })
-        .transpose()
+        let Some(job) = job else {
+            return Ok(None);
+        };
+        let (columns, resident) = job.join().map_err(|_| KernelError::InvariantViolation {
+            reason: "early RAM value collection panicked",
+        })??;
+        if let Some(resident) = resident {
+            session.park(EarlyRamResident(resident));
+        }
+        Ok(Some(columns))
     }
 }
 

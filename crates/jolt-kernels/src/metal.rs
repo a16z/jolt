@@ -19,6 +19,8 @@ use crate::optimized::instruction_ra_virtualization::metal::MetalInstructionRa;
 use crate::optimized::instruction_read_raf::metal::{launch_early_scan, MetalInstructionReadRaf};
 use crate::optimized::metal_histograms::MetalHistogramAddress;
 use crate::optimized::ram_ra_virtualization::metal::MetalRamRa;
+#[cfg(feature = "parallel")]
+use crate::optimized::ram_read_write::metal::EarlyRamSequence;
 use crate::optimized::ram_read_write::metal::MetalRamReadWrite;
 #[cfg(feature = "parallel")]
 use crate::optimized::ram_trace::EarlyRamValues;
@@ -33,6 +35,8 @@ use crate::optimized::spartan_product::metal::MetalProductUniskip;
 use crate::{
     CommitWitness, JoltBackend, KernelError, ProofSession, WitnessCommitRequest, WitnessCommitment,
 };
+#[cfg(feature = "parallel")]
+use jolt_claims::protocols::jolt::{JoltPolynomialId, JoltVirtualPolynomial};
 use jolt_witness::JoltWitnessPlane;
 
 mod host_overlap;
@@ -73,6 +77,8 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> JoltBackend<AkitaField, PCS> {
         let ram = MetalRamVal::new()?;
         let ram_rw = MetalRamReadWrite::new()?;
         self.ram_raf_evaluation = Box::new(ram_rw.raf());
+        #[cfg(feature = "parallel")]
+        let ram_sequence = ram_rw.early_sequence();
         self.ram_read_write = Box::new(ram_rw);
         self.ram_val_check = Box::new(ram);
         let operands = MetalProductUniskip::new()?;
@@ -84,6 +90,8 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> JoltBackend<AkitaField, PCS> {
             outer: outer.early_capture(),
             register_columns,
             bytecode_increments: bytecode.early_increments(),
+            #[cfg(feature = "parallel")]
+            ram_sequence,
         });
         self.spartan_shift = Box::new(outer.shift()?);
         self.spartan_outer_uniskip = Box::new(outer);
@@ -128,6 +136,8 @@ struct SharedInstructionCommit<PCS: CommitmentScheme<Field = AkitaField>> {
     outer: EarlyOuterCapture,
     register_columns: EarlyRegisterColumns,
     bytecode_increments: EarlyBytecodeIncrements,
+    #[cfg(feature = "parallel")]
+    ram_sequence: EarlyRamSequence,
 }
 
 impl<PCS: CommitmentScheme<Field = AkitaField>> CommitWitness<AkitaField, PCS>
@@ -278,7 +288,15 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> CommitWitness<AkitaField, PCS>
             if let Some(Ok(Ok(Some(collected)))) = ram.map(|worker| worker.join()) {
                 #[cfg(feature = "parallel")]
                 if let Some(early) = collected.early_values::<AkitaField>() {
-                    session.park(early);
+                    // The device sequence stage 2 opens with is a pass over
+                    // the columns this job collects.
+                    let addresses = witness.shape(JoltPolynomialId::Virtual(
+                        JoltVirtualPolynomial::RamValFinal,
+                    ));
+                    session.park(match addresses {
+                        Ok(shape) => early.with_resident(self.ram_sequence.build(shape.rows())),
+                        Err(_) => early,
+                    });
                 }
                 collected.park(session);
             }

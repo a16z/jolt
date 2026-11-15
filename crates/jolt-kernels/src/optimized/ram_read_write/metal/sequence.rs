@@ -141,6 +141,12 @@ impl Sequence {
         ))
     }
 
+    /// The batching challenge, for a sequence built before it was drawn.
+    #[cfg(feature = "parallel")]
+    pub(super) fn set_gamma(&mut self, gamma: F) {
+        self.gamma = gamma;
+    }
+
     #[tracing::instrument(name="metal_ram_rw_round",skip_all,fields(bound=self.bound,bind=self.pending.is_some(),cycle_gpu=matches!(self.cycle,CycleState::Device(_)),gpu_s=tracing::field::Empty))]
     fn execute(&mut self, eq: Option<&GruenSplitEqPolynomial<F>>) -> Result<[F; 3], MetalError> {
         let bind = self.pending.take();
