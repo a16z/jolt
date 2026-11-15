@@ -10,6 +10,9 @@ use std::mem::MaybeUninit;
 use std::sync::Mutex;
 use std::thread::{Builder, JoinHandle};
 
+#[cfg(feature = "parallel")]
+use rayon::ThreadPoolBuilder;
+
 use super::super::metal_rows::ResidentInstructionRows;
 use super::*;
 
@@ -234,7 +237,20 @@ pub(crate) fn launch_early_increments(session: &ProofSession) {
     let parent = tracing::Span::current();
     let worker = Builder::new()
         .name("jolt-bytecode-early".into())
-        .spawn(move || parent.in_scope(|| BytecodeIncrements::build(&gpu.device, &worker_rows)));
+        .spawn(move || {
+            let build = || BytecodeIncrements::build(&gpu.device, &worker_rows);
+            // Stage 5 prepares its first messages on the shared pool while
+            // this runs. A third of the cores, in a pool of their own, still
+            // finish most of a second before stage 6a asks.
+            #[cfg(feature = "parallel")]
+            if let Ok(pool) = ThreadPoolBuilder::new()
+                .num_threads(rayon::current_num_threads().div_ceil(3))
+                .build()
+            {
+                return parent.in_scope(|| pool.install(build));
+            }
+            parent.in_scope(build)
+        });
     if let Ok(worker) = worker {
         *job = Some(EarlyIncrementsJob { rows, worker });
     }
