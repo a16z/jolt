@@ -13,6 +13,8 @@ use jolt_prover::profile::{BenchmarkArgs, PrepareArgs, ProfileArgs};
 
 /// Places the largest host allocations in a region reserved by
 /// `JOLT_HOST_ARENA_GIB`; without that variable it is the system allocator.
+/// `JOLT_HOST_ARENA_TOUCH=0` reserves the region without faulting it in, so
+/// its pages are paid for by their first use inside a proof.
 #[cfg(unix)]
 #[global_allocator]
 static ALLOCATOR: jolt_kernels::mem::retained::RetainedLarge =
@@ -46,7 +48,8 @@ fn main() {
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
     {
-        let _reserved = jolt_kernels::mem::retained::RetainedLarge::reserve(gib << 30);
+        let touch = std::env::var("JOLT_HOST_ARENA_TOUCH").as_deref() != Ok("0");
+        let _reserved = jolt_kernels::mem::retained::RetainedLarge::reserve(gib << 30, touch);
     }
     let cli = Cli::parse();
     match cli.command {

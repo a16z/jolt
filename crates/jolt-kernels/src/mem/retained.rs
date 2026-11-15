@@ -3,8 +3,10 @@
 //! The system allocator maps every multi-megabyte block fresh and unmaps it on
 //! free, so each trace-sized table pays a page fault per 16 KiB on first
 //! write. A binary that installs [`RetainedLarge`] as its global allocator and
-//! calls [`RetainedLarge::reserve`] at startup gets one region whose pages are
-//! already resident; while [`RetainedLarge::set_active`] is on, uninitialized
+//! calls [`RetainedLarge::reserve`] at startup gets one region that keeps its
+//! pages: already resident when the reservation touched them, otherwise
+//! faulted in by their first use and reused after it. While
+//! [`RetainedLarge::set_active`] is on, uninitialized
 //! requests of at least [`MIN_BYTES`] are carved from it and returned to it.
 //! Zeroed requests and everything smaller stay with the system allocator, as
 //! does every request once the region is full.
@@ -118,9 +120,10 @@ fn pages(bytes: usize) -> usize {
 pub struct RetainedLarge;
 
 impl RetainedLarge {
-    /// Maps `bytes` and faults every page in. Returns whether the region is
-    /// ready; a second call, or a failed mapping, changes nothing.
-    pub fn reserve(bytes: usize) -> bool {
+    /// Maps `bytes`, and with `touch` faults every page in. Returns whether
+    /// the region is ready; a second call, or a failed mapping, changes
+    /// nothing.
+    pub fn reserve(bytes: usize, touch: bool) -> bool {
         let bytes = pages(bytes);
         if bytes == 0 || ARENA.base.load(Ordering::Relaxed) != 0 {
             return false;
@@ -142,6 +145,9 @@ impl RetainedLarge {
         let base = mapped as usize;
         let chunk = pages(bytes.div_ceil(TOUCH_THREADS));
         thread::scope(|scope| {
+            if !touch {
+                return;
+            }
             for offset in (0..bytes).step_by(chunk) {
                 let _worker = scope.spawn(move || {
                     for page in (offset..bytes.min(offset + chunk)).step_by(PAGE) {
