@@ -2,6 +2,7 @@ use jolt_akita::AkitaField;
 use jolt_metal::runtime::{BufferHeap, Device};
 use jolt_metal::MetalError;
 use jolt_openings::CommitmentScheme;
+use jolt_sumcheck::SequentialRounds;
 use std::sync::Arc;
 use std::thread::Builder;
 
@@ -111,9 +112,17 @@ impl<PCS: CommitmentScheme<Field = AkitaField>> JoltBackend<AkitaField, PCS> {
         self.booleanity_address = Box::new(histograms);
         self.bytecode_read_raf_cycle = Box::new(bytecode.cycle());
         self.bytecode_read_raf_address = Box::new(bytecode);
-        if std::env::var("JOLT_METAL_HOST_OVERLAP").as_deref() == Ok("1") {
-            self.round_scheduler = Box::new(host_overlap::HostOverlap::default());
-        }
+        // Metal members share device rows and buffers under locks they hold
+        // across their host work, so the host backend's scheduler, which runs
+        // a round's members on the pool at once, deadlocks them: a member
+        // waiting on the pool inside such a lock steals the member that wants
+        // it. Only `HostOverlap` runs members side by side, and only those
+        // that admit it.
+        self.round_scheduler = if std::env::var("JOLT_METAL_HOST_OVERLAP").as_deref() == Ok("1") {
+            Box::new(host_overlap::HostOverlap::default())
+        } else {
+            Box::new(SequentialRounds)
+        };
         Ok(self)
     }
 }

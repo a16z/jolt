@@ -71,7 +71,7 @@ use jolt_verifier::stages::stage7::committed_reduction_address_phase::{
 use jolt_verifier::stages::stage7::hamming_weight_claim_reduction::HammingWeightClaimReduction;
 use jolt_witness::{JoltWitnessPlane, WitnessError};
 
-use jolt_sumcheck::RoundScheduler;
+use jolt_sumcheck::{RoundScheduler, SequentialRounds};
 
 #[cfg(feature = "akita")]
 use crate::akita::commitment::WitnessCommitRequest;
@@ -92,6 +92,12 @@ use crate::{CommitWitness, KernelError, WitnessCommitment};
 /// per-proof state cannot leak onto the long-lived backend.
 pub trait BuildRoundScheduler<F: JoltField> {
     fn build(&self, session: &mut ProofSession) -> Box<dyn RoundScheduler<F>>;
+}
+
+impl<F: JoltField> BuildRoundScheduler<F> for SequentialRounds {
+    fn build(&self, _session: &mut ProofSession) -> Box<dyn RoundScheduler<F>> {
+        Box::new(Self)
+    }
 }
 
 /// The universal backend trait behind [`JoltBackend`]'s naive-served slots:
