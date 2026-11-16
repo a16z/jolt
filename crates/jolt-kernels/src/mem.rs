@@ -57,17 +57,35 @@ pub fn minor_page_faults() -> Option<u64> {
 
 const PURGE_MIN_LOG_T: usize = 22;
 
-/// Purge after a large allocation generation dies.
-///
-/// `JOLT_KEEP_RETAINED_MEMORY=1` skips the purge. The allocator then keeps
-/// freed regions resident and hands them to later stages, which trades a
-/// higher peak footprint for fewer page faults on trace-sized allocations.
-pub fn purge_retained_memory(log_t: usize) {
+/// Whether `JOLT_KEEP_RETAINED_MEMORY=1` turned the purges off. The
+/// allocator then keeps freed regions resident and hands them to later
+/// stages, which trades a higher peak footprint for fewer page faults on
+/// trace-sized allocations.
+fn keeps_retained_memory() -> bool {
     static KEEP: OnceLock<bool> = OnceLock::new();
-    let keep = *KEEP.get_or_init(|| {
+    *KEEP.get_or_init(|| {
         std::env::var_os("JOLT_KEEP_RETAINED_MEMORY").is_some_and(|value| value == "1")
-    });
-    if log_t >= PURGE_MIN_LOG_T && !keep {
+    })
+}
+
+/// Purge after a large allocation generation dies.
+pub fn purge_retained_memory(log_t: usize) {
+    if log_t >= PURGE_MIN_LOG_T && !keeps_retained_memory() {
+        let _ = release_retained_memory();
+    }
+}
+
+/// The one purge of a trace too small for [`purge_retained_memory`], for the
+/// boundary after stage 5.
+///
+/// Without any purge the allocator returns the tables freed by stages 0 to 5
+/// (about 650 MiB at `2^21` cycles) whenever it gets to it: sometimes before
+/// stage 6b allocates, sometimes not until the opening, and the peak
+/// footprint of one trace varied by up to 20% between runs. One purge there
+/// pins it at the low value for about 1% of the proof; purging at every
+/// boundary would lower it further and cost about 5%.
+pub fn purge_small_trace_memory(log_t: usize) {
+    if log_t < PURGE_MIN_LOG_T && !keeps_retained_memory() {
         let _ = release_retained_memory();
     }
 }
