@@ -36,11 +36,15 @@ use jolt_openings::CommitmentScheme;
 #[cfg(feature = "akita")]
 use jolt_openings::{GroupSetupMetadata, TransparentObjectSetup};
 
-use jolt_sumcheck::{RoundScheduler, SequentialRounds};
+use jolt_sumcheck::RoundScheduler;
+#[cfg(not(feature = "parallel"))]
+use jolt_sumcheck::SequentialRounds;
 
 use crate::backend::{BuildRoundScheduler, ProofSession};
 #[cfg(not(feature = "akita"))]
 use crate::commitment::ModeStreamingCommitment;
+#[cfg(feature = "parallel")]
+use crate::parallel_rounds::ParallelRounds;
 use crate::{CommitWitness, JoltBackend};
 
 use self::precommitted_reduction::ReferencePrecommittedAddress;
@@ -107,6 +111,9 @@ pub(crate) fn lattice_shape() -> bool {
 
 impl<F: JoltField> BuildRoundScheduler<F> for ReferenceBackend {
     fn build(&self, _session: &mut ProofSession) -> Box<dyn RoundScheduler<F>> {
+        #[cfg(feature = "parallel")]
+        return Box::new(ParallelRounds);
+        #[cfg(not(feature = "parallel"))]
         Box::new(SequentialRounds)
     }
 }

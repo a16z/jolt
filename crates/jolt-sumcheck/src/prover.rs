@@ -68,6 +68,12 @@ pub trait ProveRounds<F: Field, Err = SumcheckError<F>> {
         None
     }
 
+    /// The member as a value another thread may drive, for a scheduler that
+    /// runs a round's members in parallel. `None` keeps it on the caller.
+    fn sendable(&mut self) -> Option<&mut (dyn ProveRounds<F, Err> + Send)> {
+        None
+    }
+
     fn num_rounds(&self) -> usize;
 
     /// Bind `bind` — the member's previous active round's challenge (`None`

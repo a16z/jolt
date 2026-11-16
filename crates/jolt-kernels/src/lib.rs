@@ -55,6 +55,8 @@ mod metal;
 pub use metal::{stage_finished as metal_stage_finished, MetalTraceCompute};
 pub mod opening;
 pub mod optimized;
+#[cfg(feature = "parallel")]
+mod parallel_rounds;
 pub mod precommitted_reduction;
 pub mod reference;
 #[cfg(any(not(feature = "akita"), feature = "field-inline"))]

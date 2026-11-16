@@ -149,6 +149,10 @@ where
         self.inner.concurrent().is_some().then_some(self)
     }
 
+    fn sendable(&mut self) -> Option<&mut (dyn ProveRounds<F> + Send)> {
+        Some(self)
+    }
+
     fn num_rounds(&self) -> usize {
         self.inner.num_rounds()
     }
