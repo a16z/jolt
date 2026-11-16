@@ -960,6 +960,74 @@ mod tests {
         });
     }
 
+    /// Many more cycles than addresses, so the fold splits into one part per
+    /// pool thread; the sum is checked against the unsplit eq table.
+    #[test]
+    fn cycle_fold_matches_the_eq_table_across_parts() {
+        let (log_t, ram_k) = (12, 4);
+        let cycles = 1usize << log_t;
+        let values: Vec<u32> = (0..cycles)
+            .map(|j| {
+                if j % 3 == 0 {
+                    NO_ACCESS
+                } else {
+                    (j % 5 % ram_k) as u32
+                }
+            })
+            .collect();
+        let r_cycle: Vec<Fr> = (0..log_t).map(|i| Fr::from_u64(7 + 3 * i as u64)).collect();
+        let eq = EqPolynomial::<Fr>::evals(&r_cycle, None);
+        let mut expected = vec![Fr::zero(); ram_k];
+        for (&address, &weight) in values.iter().zip(&eq) {
+            if address != NO_ACCESS {
+                expected[address as usize] += weight;
+            }
+        }
+        let addresses = RamAddresses::new(values, cycles);
+        assert_eq!(fold_cycles(&addresses, &r_cycle, ram_k), expected);
+    }
+
+    /// Enough cycles for several search tasks. Address `a` is first accessed
+    /// at cycle `5000 a + 3` and again in every later task; the last
+    /// addresses are never accessed and keep their final value.
+    #[test]
+    fn val_init_takes_each_address_from_its_first_access_across_tasks() {
+        let (cycles, ram_k, accessed) = (1usize << 18, 64usize, 48usize);
+        let first = |address: usize| 5000 * address + 3;
+        let mut values = vec![NO_ACCESS; cycles];
+        for address in 0..accessed {
+            for cycle in (first(address)..cycles).step_by(4099 + address) {
+                values[cycle] = address as u32;
+            }
+        }
+        // A later address's repeat may have landed on an earlier one's first
+        // cycle; the first cycles are written last.
+        for address in 0..accessed {
+            values[first(address)] = address as u32;
+        }
+        let first_cycle = |address: u32| values.iter().position(|&value| value == address).unwrap();
+        let pre_values: Vec<u64> = (0..cycles as u64).map(|cycle| cycle + 1).collect();
+        let val_final: Vec<Fr> = (0..ram_k as u64)
+            .map(|address| Fr::from_u64(1_000_000 + address))
+            .collect();
+        let expected: Vec<Fr> = (0..ram_k)
+            .map(|address| {
+                if address < accessed {
+                    Fr::from_u64(first_cycle(address as u32) as u64 + 1)
+                } else {
+                    val_final[address]
+                }
+            })
+            .collect();
+        let columns = RamAccessColumns {
+            addresses: Arc::new(RamAddresses::new(values.clone(), cycles)),
+            post_values: pre_values.clone(),
+            pre_values,
+            first_accesses: None,
+        };
+        assert_eq!(columns.reconstruct_val_init(val_final), expected);
+    }
+
     #[test]
     fn rejects_session_carry_from_another_cycle_domain() {
         with_sample_backend(|witness| {
