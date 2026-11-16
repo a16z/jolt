@@ -890,7 +890,16 @@ fn staging_blocks(
     let budget = if native { 128 << 20 } else { STAGING_BYTES };
     let bytes_per_block = checked::product([rows_per_block, row_bytes])
         .ok_or_else(|| compute_error("trace staging size overflows"))?;
-    Ok((budget / bytes_per_block).max(1))
+    let staged = budget / bytes_per_block;
+    // Native sources commit on the shared-key path alone, and it declines a
+    // window of more output rings (blocks times columns) than its workspace
+    // holds: the whole commitment would then run on the host.
+    let admitted = if native {
+        SharedKeyNttWorkspace::max_rings(columns) / columns
+    } else {
+        staged
+    };
+    Ok(staged.min(admitted).max(1))
 }
 
 fn compute_error(error: impl fmt::Display) -> AkitaError {
