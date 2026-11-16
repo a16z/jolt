@@ -117,6 +117,48 @@ fn backend_pool() -> Option<&'static ThreadPool> {
         .as_ref()
 }
 
+/// Workers of the pool for a commitment that runs beside another one.
+#[cfg(feature = "parallel")]
+const SIDE_POOL_THREADS: usize = 2;
+
+#[cfg(feature = "parallel")]
+fn side_backend_pool() -> Option<&'static ThreadPool> {
+    static POOL: OnceLock<Option<ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| build_backend_pool("jolt-akita-side", Some(SIDE_POOL_THREADS)))
+        .as_ref()
+}
+
+#[cfg(feature = "parallel")]
+thread_local! {
+    static ON_SIDE_POOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs the backend calls `f` makes on this thread on a small pool of their
+/// own instead of the shared backend pool.
+///
+/// For a commitment that runs while another thread's commitment occupies the
+/// shared pool. There each of its entries is one injected job: it starts when
+/// a worker runs out of the other commitment's work, and a worker that takes
+/// it while waiting inside one of that commitment's parallel passes holds the
+/// pass open until the job returns, serial stretches included. The side pool
+/// has few workers, so use it only for work that is small beside what runs
+/// on the shared pool.
+pub fn beside_backend_pool<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(feature = "parallel")]
+    {
+        struct Reset(bool);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                ON_SIDE_POOL.with(|side| side.set(self.0));
+            }
+        }
+        let _reset = Reset(ON_SIDE_POOL.with(|side| side.replace(true)));
+        f()
+    }
+    #[cfg(not(feature = "parallel"))]
+    f()
+}
+
 #[cfg(feature = "profiling")]
 #[expect(
     clippy::expect_used,
@@ -223,9 +265,12 @@ pub(crate) fn with_backend_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
         ProfileBackendPool::Default => {}
     }
     #[cfg(feature = "parallel")]
-    match backend_pool() {
-        Some(pool) => pool.install(f),
-        None => f(),
+    {
+        let side = ON_SIDE_POOL.with(std::cell::Cell::get);
+        match side.then(side_backend_pool).flatten().or_else(backend_pool) {
+            Some(pool) => pool.install(f),
+            None => f(),
+        }
     }
 }
 

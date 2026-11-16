@@ -14,6 +14,11 @@ use crate::{KernelError, ProofSession, ReferenceBackend};
 
 use super::witness::assemble_one_hot_trace_rows;
 
+/// Longest trace whose increment commitment runs on the backend's side pool:
+/// stage 0 of a 2^22-cycle proof is 4% shorter there, and a 2^27-cycle proof
+/// 0.7% longer.
+const SIDE_POOL_MAX_LOG_T: usize = 22;
+
 impl<F, PCS> CommitWitness<F, PCS> for ReferenceBackend
 where
     F: JoltField,
@@ -72,7 +77,15 @@ where
             if let Some(pool) = increment_pool {
                 return pool.install(commit);
             }
-            commit()
+            // A small trace's increment commitment is mostly serial: queued
+            // on the shared backend pool behind the trace commitment, it ran
+            // last and held that commitment's final pass open. A long trace's
+            // has parallel passes that two workers only slow down.
+            if log_t <= SIDE_POOL_MAX_LOG_T {
+                jolt_akita::beside_backend_pool(commit)
+            } else {
+                commit()
+            }
         };
         let commit_trace = || {
             PCS::commit_trace_one_hot_before_bounded(

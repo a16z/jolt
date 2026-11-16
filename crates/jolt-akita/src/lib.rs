@@ -83,6 +83,7 @@ pub use trace_onehot::{
 /// Jolt↔Akita basis-order bridging, exposed so benchmarks measuring the raw
 /// backend use the exact transform the adapter uses.
 #[doc(hidden)]
+pub use adapters::beside_backend_pool;
 pub use adapters::{jolt_to_akita_evals, reverse_point};
 
 pub use verifier_resources::AkitaVerifierResources;
