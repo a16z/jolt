@@ -132,6 +132,7 @@ fn chunk_profiles_have_distinct_artifact_and_csv_names() {
             format: OutputFormat::None,
             backend: BackendKind::Optimized,
             guest_elf: None,
+            advice_file: None,
             input_file: None,
             result_json: None,
             akita_chunk_profile: profile,

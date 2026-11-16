@@ -55,8 +55,10 @@ use jolt_field::Fr;
 use jolt_field::JoltField;
 use jolt_host::{GuestElf, JoltProgramSource, Program};
 // Keep the inline libraries linked so their host-side registrations reach the tracer.
+use jolt_inlines_bigint as _;
 use jolt_inlines_blake2 as _;
 use jolt_inlines_keccak256 as _;
+use jolt_inlines_p256 as _;
 use jolt_inlines_secp256k1 as _;
 use jolt_inlines_sha2 as _;
 use jolt_profiling::summary::{finalize_trace, ProfileSummary, SummaryContext};
@@ -134,6 +136,10 @@ pub enum Workload {
     BTreeMap,
     Secp256k1Batch,
     Blake2bChain,
+    /// mDOC credential verification (the Longfellow fixture): fixed input and
+    /// untrusted advice, given by `--guest-elf`, `--input-file` and
+    /// `--advice-file`.
+    Mdoc,
     /// The eq-MLE field-inline guest (`examples/field-ops`): the workload
     /// that exercises the field-inline columns and kernels. Fixed-size (its input does
     /// not scale), so it is not in the default sweep list.
@@ -152,6 +158,7 @@ impl Workload {
             Self::BTreeMap => "btreemap",
             Self::Secp256k1Batch => "secp256k1-batch",
             Self::Blake2bChain => "blake2b-chain",
+            Self::Mdoc => "mdoc",
             #[cfg(feature = "field-inline")]
             Self::FieldOps => "field-ops",
         }
@@ -159,6 +166,15 @@ impl Workload {
 
     fn program(self) -> Program {
         match self {
+            Self::Mdoc => {
+                let mut program = Program::new("longfellow-guest");
+                program.set_func("verify_mdoc");
+                program.set_std(true);
+                program.set_stack_size(4 << 20);
+                program.set_heap_size(32 << 20);
+                program.set_max_input_size(64 << 10);
+                program
+            }
             Self::Blake2bChain => {
                 let mut program = Program::new("hashbench-guest");
                 program.set_func("blake2b_chain");
@@ -190,6 +206,7 @@ impl Workload {
             Self::BTreeMap => 20,
             Self::Secp256k1Batch => 20,
             Self::Blake2bChain => 22,
+            Self::Mdoc => 20,
             #[cfg(feature = "field-inline")]
             Self::FieldOps => 16,
         }
@@ -202,7 +219,7 @@ impl Workload {
             Self::Sha3Chain => CYCLES_PER_SHA3,
             Self::BTreeMap => CYCLES_PER_BTREEMAP_OP,
             Self::Blake2bChain => CYCLES_PER_BLAKE2B,
-            Self::Secp256k1Batch => return self.input_for_operations(1),
+            Self::Secp256k1Batch | Self::Mdoc => return self.input_for_operations(1),
             #[cfg(feature = "field-inline")]
             Self::FieldOps => return eqpoly_inputs(),
         };
@@ -220,6 +237,7 @@ impl Workload {
             ]
             .concat(),
             Self::Secp256k1Batch => prepare::secp256k1_inputs(operations),
+            Self::Mdoc => panic!("the mdoc workload takes its input from --input-file"),
             Self::Blake2bChain => postcard::to_stdvec(&(([5u8; 32], [5u8; 32]), operations))
                 .expect("serialize BLAKE2b chain input"),
             #[cfg(feature = "field-inline")]
@@ -359,6 +377,10 @@ pub struct ProfileArgs {
     /// Exact postcard input bytes, prepared separately from measurement.
     #[clap(long)]
     pub input_file: Option<PathBuf>,
+
+    /// Exact postcard untrusted-advice bytes for a guest that reads advice.
+    #[clap(long)]
+    pub advice_file: Option<PathBuf>,
 
     /// Full-resolution metrics, written only after both verifications pass.
     #[clap(long, requires_all = ["guest_elf", "input_file"])]
@@ -897,8 +919,11 @@ fn run_workload(args: &ProfileArgs, scale: u32, run_dir: &Path) -> ProfileResult
     // Reuse the execution trace for sizing, memory layout, and proving. A
     // preliminary legacy trace duplicates execution and can leave large
     // allocator-retained buffers in the measured process.
+    let untrusted_advice = args.advice_file.as_ref().map_or_else(Vec::new, |path| {
+        fs::read(path).expect("read fixed untrusted advice")
+    });
     let trace_output = program
-        .trace_with_backend(&mut TracerBackend::new(), &input, &[], &[])
+        .trace_with_backend(&mut TracerBackend::new(), &input, &untrusted_advice, &[])
         .expect("modular trace");
     let trace_length = trace_output.trace.proof_len();
     assert!(
@@ -934,6 +959,11 @@ fn run_workload(args: &ProfileArgs, scale: u32, run_dir: &Path) -> ProfileResult
     )?;
     let (duration, proof_size) = (run.duration, run.proof_size);
 
+    if matches!(workload, Workload::Mdoc) {
+        let accepted: u32 =
+            postcard::from_bytes(&run.public_output).expect("decode mDOC verification result");
+        assert_eq!(accepted, 1, "the guest rejected the credential");
+    }
     if matches!(workload, Workload::Blake2bChain) {
         let ((first, second), iterations): (([u8; 32], [u8; 32]), u32) =
             postcard::from_bytes(&input).expect("decode BLAKE2b chain input");
@@ -1221,11 +1251,13 @@ fn prove_workload(
         .transpose()?;
     let schedule_artifacts =
         AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::new(8, 2));
+    // A guest that read untrusted advice has it committed beside the trace.
+    let untrusted_advice = !trace_output.device.untrusted_advice.is_empty();
     let params = crate::akita::preprocessing::grouped_setup_params(
         &schedule_artifacts,
         &program_preprocessing,
         &config,
-        false,
+        untrusted_advice,
         false,
         &[],
     )
@@ -1280,7 +1312,8 @@ fn prove_workload(
             config.trace_length.ilog2() as usize,
             config.ram_K,
             config.one_hot_config,
-        ),
+        )
+        .include_untrusted_advice(untrusted_advice),
         JoltVmWitnessInputs::new(jolt_program, &program_preprocessing, trace_output),
     );
     // --- The measured window: the full Akita prove (OneHotTrace assembly
@@ -1349,6 +1382,9 @@ fn prove_workload(
         "Akita proof sizes"
     );
 
+    // The verifier never sees the advice itself.
+    let mut public_io = public_io;
+    public_io.untrusted_advice.clear();
     let verify = || {
         jolt_verifier::verify::<AkitaField, AkitaScheme, AkitaVc, VerifierState<'_, Keccak>>(
             &prover_preprocessing.verifier,

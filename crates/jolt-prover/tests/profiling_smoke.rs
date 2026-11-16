@@ -37,6 +37,7 @@ fn profile_run_emits_conformant_artifacts() {
         format: OutputFormat::Chrome,
         backend: BackendKind::Reference,
         guest_elf: None,
+        advice_file: None,
         input_file: None,
         result_json: None,
         #[cfg(feature = "akita")]
