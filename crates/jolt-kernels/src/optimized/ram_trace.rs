@@ -10,6 +10,8 @@ pub(crate) use records::CAP as RAM_RECORD_CAP;
 use core::any::Any;
 use core::marker::PhantomData;
 use std::ops::{Index, Range};
+#[cfg(feature = "parallel")]
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 #[cfg(all(feature = "metal", feature = "parallel"))]
 use std::sync::Mutex;
@@ -468,6 +470,10 @@ pub(crate) struct RamAccessColumns {
     pub first_accesses: Option<FirstAccesses>,
 }
 
+/// Fewest cycles per task of the first-access search.
+#[cfg(feature = "parallel")]
+const FIRST_ACCESS_CYCLES: usize = 1 << 16;
+
 /// Each accessed address's value before its first access.
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 pub(crate) struct FirstAccesses {
@@ -480,6 +486,39 @@ impl FirstAccesses {
         let len = addresses
             .max_address
             .map_or(0, |address| address as usize + 1);
+        // An address's first access is its least cycle, which tasks over
+        // ranges of cycles settle in any order. Cycle `u32::MAX` would read
+        // as "no access", so a trace that long takes the walk below.
+        #[cfg(feature = "parallel")]
+        if addresses.prefix().len() < u32::MAX as usize {
+            let first_cycle: Vec<AtomicU32> = (0..len)
+                .into_par_iter()
+                .map(|_| AtomicU32::new(u32::MAX))
+                .collect();
+            addresses
+                .prefix()
+                .par_iter()
+                .enumerate()
+                .with_min_len(FIRST_ACCESS_CYCLES)
+                .for_each(|(cycle, &address)| {
+                    if address != NO_ACCESS {
+                        let first = &first_cycle[address as usize];
+                        // Most accesses are not their address's first, and a
+                        // load leaves the slot shared between cores.
+                        if (cycle as u32) < first.load(Ordering::Relaxed) {
+                            let _ = first.fetch_min(cycle as u32, Ordering::Relaxed);
+                        }
+                    }
+                });
+            let (seen, pre) = first_cycle
+                .into_par_iter()
+                .map(|cycle| match cycle.into_inner() {
+                    u32::MAX => (false, 0),
+                    cycle => (true, pre_values.get(cycle as usize).copied().unwrap_or(0)),
+                })
+                .unzip();
+            return Self { seen, pre };
+        }
         let mut first = Self {
             seen: vec![false; len],
             pre: vec![0; len],
