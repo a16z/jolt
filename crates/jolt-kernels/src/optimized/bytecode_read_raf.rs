@@ -1046,6 +1046,7 @@ impl OptimizedBytecodeReadRafCycle {
             BytecodePcChunks {
                 rows,
                 prefix_len,
+                bytecode_bits: dimensions.log_k(),
                 selectors,
             },
         );
@@ -1175,6 +1176,8 @@ impl OptimizedBytecodeReadRafCycle {
 struct BytecodePcChunks {
     rows: Arc<ConstantSuffix<InstructionCycleRow>>,
     prefix_len: usize,
+    /// `log2` of the bytecode table: every PC is below `1 << bytecode_bits`.
+    bytecode_bits: usize,
     #[cfg_attr(feature = "allocative", allocative(visit = crate::backend::visit_heap_free_elements))]
     selectors: Vec<RaChunkSelector>,
 }
@@ -1185,34 +1188,76 @@ const CYCLE_CHUNK: usize = 4096;
 /// A window in which repeated PC groups are detected and merged.
 #[derive(Clone, Copy)]
 struct CycleGrouping {
-    /// Distinct groups the merge cache holds, and the sampled block length.
-    entries: usize,
+    /// Slots of the merge cache, a power of two.
+    slots: usize,
+    /// Groups in each sampled block.
+    sample: usize,
     /// Groups per map-reduce task; repeated groups merge only within one task.
     #[cfg(feature = "parallel")]
     batch: usize,
     /// Fewest groups for which this window is sampled at all.
     min_groups: usize,
+    /// The cache slot of a group is its first PC instead of a hash of all of
+    /// them.
+    by_first_pc: bool,
 }
 
 impl CycleGrouping {
-    const LONG_ENTRIES: usize = 2048;
+    const LONG_SAMPLE: usize = 2048;
     const LONG_BATCH: usize = 16384;
+    /// Slots of the first-PC window; a larger bytecode shares them.
+    const PC_SLOTS: usize = 1 << 15;
+    const PC_SAMPLE: usize = 4096;
+    /// Tasks of the first-PC window per pool thread.
+    #[cfg(feature = "parallel")]
+    const PC_TASKS_PER_THREAD: usize = 4;
 
     const SHORT: Self = Self {
-        entries: 64,
+        slots: 256,
+        sample: 64,
         #[cfg(feature = "parallel")]
         batch: CYCLE_CHUNK,
         min_groups: 0,
+        by_first_pc: false,
     };
     /// Sampled only when a round fills at least one task. A higher gate keeps
     /// rounds with few tasks off this window, but on SHA-2 those rounds still
     /// win more from merging than they lose to parallelism.
     const LONG: Self = Self {
-        entries: Self::LONG_ENTRIES,
+        slots: 4 * Self::LONG_SAMPLE,
+        sample: Self::LONG_SAMPLE,
         #[cfg(feature = "parallel")]
         batch: Self::LONG_BATCH,
         min_groups: Self::LONG_BATCH,
+        by_first_pc: false,
     };
+
+    /// One slot per PC and a few long tasks: groups that start at the same PC
+    /// and run through the same code merge however far apart they are, where
+    /// the hashed windows lose a loop body longer than they hold. A group
+    /// that starts like another and then branches away replaces it in the
+    /// slot, so only code that alternates at one PC misses.
+    ///
+    /// A task's cache is drained once, so tasks are long: draining walks
+    /// every slot, and a round below `min_groups` would spend its time there
+    /// and in the sample.
+    fn by_first_pc(bytecode_bits: usize, groups: usize) -> Self {
+        let slots = 1usize
+            .checked_shl(bytecode_bits as u32)
+            .map_or(Self::PC_SLOTS, |slots| slots.min(Self::PC_SLOTS));
+        #[cfg(not(feature = "parallel"))]
+        let _ = groups;
+        Self {
+            slots,
+            sample: Self::PC_SAMPLE,
+            #[cfg(feature = "parallel")]
+            batch: groups
+                .div_ceil(rayon::current_num_threads() * Self::PC_TASKS_PER_THREAD)
+                .max(Self::LONG_BATCH),
+            min_groups: 1 << 22,
+            by_first_pc: true,
+        }
+    }
 }
 
 impl BytecodePcChunks {
@@ -1228,6 +1273,16 @@ impl BytecodePcChunks {
         repeat_hash((2 * width * y..2 * width * (y + 1)).map(|j| self.pc(j) as u64))
     }
 
+    /// The cache slot key of group `y` under `plan`.
+    #[inline]
+    fn group_key(&self, plan: CycleGrouping, y: usize, width: usize) -> u64 {
+        if plan.by_first_pc {
+            self.pc(2 * width * y) as u64
+        } else {
+            self.group_hash(y, width)
+        }
+    }
+
     #[inline]
     fn same_group(&self, left: usize, right: usize, width: usize) -> bool {
         (0..2 * width)
@@ -1237,17 +1292,21 @@ impl BytecodePcChunks {
     /// The first window whose sample repeats often. A long loop can appear
     /// nonrepeating inside the short window.
     fn grouping_plan(&self, groups: usize, width: usize) -> Option<CycleGrouping> {
-        [CycleGrouping::SHORT, CycleGrouping::LONG]
-            .into_iter()
-            .find(|plan| {
-                groups >= plan.min_groups
-                    && repeats_often(
-                        groups,
-                        plan.entries,
-                        |y| self.group_hash(y, width),
-                        |a, b| self.same_group(a, b, width),
-                    )
-            })
+        [
+            CycleGrouping::by_first_pc(self.bytecode_bits, groups),
+            CycleGrouping::SHORT,
+            CycleGrouping::LONG,
+        ]
+        .into_iter()
+        .find(|&plan| {
+            groups >= plan.min_groups
+                && repeats_often(
+                    groups,
+                    plan.sample,
+                    |y| self.group_key(plan, y, width),
+                    |a, b| self.same_group(a, b, width),
+                )
+        })
     }
 }
 
@@ -1375,8 +1434,19 @@ impl<F: JoltField> CycleKernel<F> {
         let LazyFoldedRa::Lazy { source, width, .. } = &self.ra else {
             return None;
         };
-        let width = *width;
-        let plan = source.grouping_plan(half, width)?;
+        let plan = source.grouping_plan(half, *width)?;
+        Some(self.merged_evals(source, *width, half, plan))
+    }
+
+    /// The round's evaluations with the groups `plan` finds equal merged;
+    /// `source` and `width` are the lazy RA factors' rows and fold width.
+    fn merged_evals(
+        &self,
+        source: &BytecodePcChunks,
+        width: usize,
+        half: usize,
+        plan: CycleGrouping,
+    ) -> Vec<F> {
         // Equal ordered PC tuples have identical RA factors at this round. Only
         // their coefficient polynomials are added; fused increments may differ.
         // Every collision and batch end flushes the old contribution, and the
@@ -1387,7 +1457,7 @@ impl<F: JoltField> CycleKernel<F> {
             let mut acc = vec![F::zero(); self.degree];
             let mut pairs = vec![(F::zero(), F::zero()); self.ra.num_polys()];
             for y in range {
-                let entry = cache.entry(source.group_hash(y, width));
+                let entry = cache.entry(source.group_key(plan, y, width));
                 let coefficients = self.coefficient(y);
                 if let Some((old, sum)) = entry {
                     if source.same_group(*old, y, width) {
@@ -1413,13 +1483,13 @@ impl<F: JoltField> CycleKernel<F> {
         let evals = (0..half.div_ceil(plan.batch))
             .into_par_iter()
             .map_init(
-                || RepeatCache::new(plan.entries),
+                || RepeatCache::with_slots(plan.slots),
                 |cache, c| batch(cache, c * plan.batch..((c + 1) * plan.batch).min(half)),
             )
             .reduce(|| vec![F::zero(); self.degree], merge_evals);
         #[cfg(not(feature = "parallel"))]
-        let evals = batch(&mut RepeatCache::new(plan.entries), 0..half);
-        Some(evals)
+        let evals = batch(&mut RepeatCache::with_slots(plan.slots), 0..half);
+        evals
     }
 }
 
@@ -2496,12 +2566,13 @@ mod grouped_cycle_tests {
         let source = BytecodePcChunks {
             prefix_len: rows.prefix_len().max(1),
             rows,
+            bytecode_bits: 4 * num_ra,
             selectors: (0..num_ra)
                 .map(|i| RaChunkSelector::new(i, num_ra, 4).unwrap())
                 .collect(),
         };
         let plan = source.grouping_plan(n / 2, 1).unwrap();
-        let mut cache = RepeatCache::new(plan.entries);
+        let mut cache = RepeatCache::with_slots(plan.slots);
         let mut collision = false;
         for y in 0..period {
             let entry = cache.entry(source.group_hash(y, 1));
@@ -2538,6 +2609,21 @@ mod grouped_cycle_tests {
             assert_eq!(grouped.is_some(), round < if long_period { 3 } else { 4 });
             let product = kernel.four_ra_evals(groups);
             assert_eq!(product.is_some(), num_ra == 4);
+            // Fewer slots than PCs and a period that shifts against the
+            // groups: PCs share slots, and groups that start alike differ.
+            let by_first_pc = match &kernel.ra {
+                LazyFoldedRa::Lazy { source, width, .. } => Some(kernel.merged_evals(
+                    source,
+                    *width,
+                    groups,
+                    CycleGrouping {
+                        slots: 64,
+                        ..CycleGrouping::by_first_pc(source.bytecode_bits, groups)
+                    },
+                )),
+                _ => None,
+            };
+            assert_eq!(by_first_pc.is_some(), round < 4);
             let at = |poly: &Polynomial<F>, y: usize, t: F| {
                 let (lo, hi) = pair(poly, y);
                 lo + t * (hi - lo)
@@ -2560,6 +2646,12 @@ mod grouped_cycle_tests {
                 }
                 if let Some(actual) = &product {
                     assert_eq!(actual[slot], expected, "product round {round}, slot {slot}");
+                }
+                if let Some(actual) = &by_first_pc {
+                    assert_eq!(
+                        actual[slot], expected,
+                        "first PC round {round}, slot {slot}"
+                    );
                 }
             }
             let challenge = match round {

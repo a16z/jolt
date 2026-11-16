@@ -36,6 +36,14 @@ impl<V> RepeatCache<V> {
         }
     }
 
+    /// A cache of exactly `slots` slots, a power of two.
+    pub(crate) fn with_slots(slots: usize) -> Self {
+        assert!(slots.is_power_of_two());
+        Self {
+            slots: (0..slots).map(|_| None).collect(),
+        }
+    }
+
     #[inline]
     pub(crate) fn entry(&mut self, hash: u64) -> &mut Option<V> {
         let mask = self.slots.len() - 1;
