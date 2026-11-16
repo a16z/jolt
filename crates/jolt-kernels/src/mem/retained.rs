@@ -9,7 +9,11 @@
 //! [`RetainedLarge::set_active`] is on, uninitialized
 //! requests of at least [`MIN_BYTES`] are carved from it and returned to it.
 //! Zeroed requests and everything smaller stay with the system allocator, as
-//! does every request once the region is full.
+//! does every request once the region is full. A request no free range fits
+//! first makes the region return as many resident free bytes as the request
+//! will fault in elsewhere, so the two do not add up in the footprint. A
+//! block shrunk to a size the region still takes keeps its address and gives
+//! its tail back, without a copy.
 //!
 //! Keeping every freed block resident would add the freed blocks to the
 //! process's peak. The region therefore keeps freed pages only while its
@@ -90,7 +94,7 @@ impl FreeList {
 }
 
 /// Ranges one request returns to the system at most; more wait for the next.
-const RELEASES: usize = 8;
+const RELEASES: usize = 64;
 
 struct Arena {
     lock: AtomicBool,
@@ -143,11 +147,33 @@ impl Arena {
     fn take(&self, bytes: usize) -> Option<usize> {
         let mut released = [NO_BLOCK; RELEASES];
         let taken = self.with_free(|free| {
-            let (index, _) = free.blocks[..free.count]
+            let Some((index, _)) = free.blocks[..free.count]
                 .iter()
                 .enumerate()
                 .filter(|(_, block)| block.bytes >= bytes)
-                .min_by_key(|(_, block)| (block.resident == 0, block.bytes))?;
+                .min_by_key(|(_, block)| (block.resident == 0, block.bytes))
+            else {
+                // No range fits, so the request goes to the system allocator
+                // and adds `bytes` of fresh pages to the footprint. Resident
+                // free pages here would sit beside them unused: give back as
+                // many as the request brings in.
+                let mut returned = 0;
+                for slot in &mut released {
+                    if returned >= bytes {
+                        break;
+                    }
+                    let Some(index) = free.blocks[..free.count]
+                        .iter()
+                        .position(|block| block.resident != 0)
+                    else {
+                        break;
+                    };
+                    *slot = free.remove(index);
+                    free.resident_free -= slot.resident;
+                    returned += slot.resident;
+                }
+                return None;
+            };
             let block = free.remove(index);
             // The request is assumed to take the range's cold bytes first:
             // the count of resident free bytes may then run high, never low.
@@ -337,11 +363,27 @@ unsafe impl GlobalAlloc for RetainedLarge {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if !ARENA.contains(ptr as usize)
-            && (new_size < MIN_BYTES || !ARENA.active.load(Ordering::Relaxed))
+        let in_region = ARENA.contains(ptr as usize);
+        // A system block moves to the region only when it grows to a size the
+        // region takes. One that shrinks stays where the system allocator
+        // can shrink it in place.
+        if !in_region
+            && (new_size < MIN_BYTES
+                || new_size <= layout.size()
+                || !ARENA.active.load(Ordering::Relaxed))
         {
             // SAFETY: the block came from `System`, and stays there.
             return unsafe { System.realloc(ptr, layout, new_size) };
+        }
+        if in_region && (MIN_BYTES..=layout.size()).contains(&new_size) {
+            // A region block that stays a region-sized block shrinks where it
+            // is: its tail pages return to the region and nothing is copied.
+            // `dealloc` later returns the head by the new size.
+            let (old, new) = (pages(layout.size()), pages(new_size));
+            if new < old {
+                ARENA.give(ptr as usize + new, old - new);
+            }
+            return ptr;
         }
         // SAFETY: `new_size` is a valid size for `layout.align()` by the
         // caller's contract; the old block holds `layout.size()` bytes, the new
@@ -354,5 +396,39 @@ unsafe impl GlobalAlloc for RetainedLarge {
             }
             new
         }
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "test layouts are valid")]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn region_block_shrinks_in_place_and_returns_its_tail() {
+        assert!(RetainedLarge::reserve(4 * MIN_BYTES, false));
+        RetainedLarge::set_active(true);
+        let whole = Layout::from_size_align(3 * MIN_BYTES, PAGE).unwrap();
+        let head = Layout::from_size_align(MIN_BYTES, PAGE).unwrap();
+        // SAFETY: each block is used within its layout and freed once, by
+        // the layout it then has.
+        unsafe {
+            let block = RetainedLarge.alloc(whole);
+            assert!(ARENA.contains(block as usize));
+            block.write(7);
+            let shrunk = RetainedLarge.realloc(block, whole, head.size());
+            assert_eq!(shrunk, block);
+            assert_eq!(shrunk.read(), 7);
+            // The two units given back join the unit never used.
+            let tail = RetainedLarge.alloc(whole);
+            assert_eq!(tail as usize, block as usize + head.size());
+            // No range is left for this one: it comes from the system.
+            let outside = RetainedLarge.alloc(head);
+            assert!(!ARENA.contains(outside as usize));
+            RetainedLarge.dealloc(outside, head);
+            RetainedLarge.dealloc(tail, whole);
+            RetainedLarge.dealloc(shrunk, head);
+        }
+        RetainedLarge::set_active(false);
     }
 }
