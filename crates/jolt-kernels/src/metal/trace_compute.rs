@@ -77,12 +77,6 @@ enum PreparedKey {
     Raw(DeviceBuffer<AkitaField>),
 }
 
-/// Ring degree of the K16 family's trace commitment.
-const K16_DEGREE: usize = 512;
-/// Coefficients of the key prepared with the setup: the 2^16 positions of
-/// the largest K16 trace commitment, a gigabyte once transformed.
-const SETUP_KEY_COEFFICIENTS: usize = K16_DEGREE << 16;
-
 struct PreparedTraceKey {
     len: usize,
     degree: usize,
@@ -170,45 +164,15 @@ impl MetalTraceCompute {
         expanded: Arc<AkitaExpandedSetup<AkitaField>>,
         family: AkitaOneHotFamily,
     ) -> Result<Self, AkitaError> {
-        let metal = AkitaMetal::new().map_err(compute_error)?;
-        let key = Self::setup_key(&metal, &expanded, family)?;
         Ok(Self {
             shared: Arc::new(MetalTraceSetup {
                 expanded,
                 family,
-                metal,
-                key: Mutex::new(key),
+                metal: AkitaMetal::new().map_err(compute_error)?,
+                key: Mutex::new(None),
             }),
             source: None,
         })
-    }
-
-    /// The K16 family's device key over the setup's leading rings. It
-    /// depends on the setup alone and a commitment views any prefix of it,
-    /// so it is transformed here and not in front of a proof's first
-    /// commitment window. A commitment that needs more rings prepares its
-    /// own.
-    fn setup_key(
-        metal: &AkitaMetal,
-        expanded: &AkitaExpandedSetup<AkitaField>,
-        family: AkitaOneHotFamily,
-    ) -> Result<Option<PreparedTraceKey>, AkitaError> {
-        if !matches!(family, AkitaOneHotFamily::K16) {
-            return Ok(None);
-        }
-        let matrix = expanded.shared_matrix().as_field_slice();
-        let len = (matrix.len() / K16_DEGREE * K16_DEGREE).min(SETUP_KEY_COEFFICIENTS);
-        let Some(coefficients) = matrix.get(..len).filter(|key| !key.is_empty()) else {
-            return Ok(None);
-        };
-        let _span = tracing::info_span!("metal_trace_setup_key", coefficients = len).entered();
-        Ok(Some(PreparedTraceKey {
-            len,
-            degree: K16_DEGREE,
-            key: PreparedKey::Ntt(
-                DeviceOneHotNttKey::new(metal, coefficients).map_err(compute_error)?,
-            ),
-        }))
     }
 
     fn supports(&self, k: usize, degree: usize) -> bool {
@@ -732,14 +696,9 @@ impl TraceOneHotComputeKernel for MetalTraceCompute {
         if one_hot_k == 256 && !onehot_panel::supports_shape(plan.ring_dimension, shape) {
             return Ok(None);
         }
-        // A transformed key serves every prefix of itself.
-        let stale = cached.as_ref().is_none_or(|cached| {
-            cached.degree != plan.ring_dimension
-                || match cached.key {
-                    PreparedKey::Ntt(_) => cached.len < key_len,
-                    PreparedKey::Raw(_) => cached.len != key_len,
-                }
-        });
+        let stale = cached
+            .as_ref()
+            .is_none_or(|cached| cached.len != key_len || cached.degree != plan.ring_dimension);
         let prepare_key = || {
             let _prepare = tracing::info_span!("metal_trace_commit_prepare_key").entered();
             let key = if one_hot_k == 16 {
