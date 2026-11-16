@@ -9,7 +9,7 @@
 //! profiling smoke test can drive the same entry point in-process.
 
 use clap::{Parser, Subcommand};
-use jolt_prover::profile::{BenchmarkArgs, PrepareArgs, ProfileArgs};
+use jolt_prover::profile::{BackendKind, BenchmarkArgs, PrepareArgs, ProfileArgs};
 
 /// Places the largest host allocations in a region reserved by
 /// `JOLT_HOST_ARENA_GIB`; without that variable it is the system allocator.
@@ -62,6 +62,9 @@ fn main() {
         let _reserved = jolt_kernels::mem::retained::RetainedLarge::reserve(gib << 30, touch);
     }
     let cli = Cli::parse();
+    if matches!(&cli.command, Command::Profile(args) if args.backend == BackendKind::Optimized) {
+        join_global_pool();
+    }
     match cli.command {
         Command::Prepare(args) => jolt_prover::profile::prepare(&args),
         Command::Profile(args) => {
@@ -75,5 +78,28 @@ fn main() {
                 std::process::exit(1);
             }
         }
+    }
+}
+
+/// Makes the main thread a worker of the global pool, which it would
+/// otherwise enter from outside: every short parallel pass of a stage would
+/// be handed to a sleeping worker and waited for, where a worker starts on
+/// it at once and shares out the rest.
+///
+/// A pool of one thread is left alone. Its only worker would be the main
+/// thread, which runs pool jobs only while it waits inside the pool, and a
+/// helper thread the proof joins could then never get its own passes run.
+fn join_global_pool() {
+    let threads = std::env::var("RAYON_NUM_THREADS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|&threads| threads != 0)
+        .or_else(|| std::thread::available_parallelism().ok().map(usize::from));
+    if threads.is_some_and(|threads| threads > 1) {
+        // Fails only if the pool already exists: the proof then enters it
+        // from outside as before.
+        let _built = rayon::ThreadPoolBuilder::new()
+            .use_current_thread()
+            .build_global();
     }
 }
