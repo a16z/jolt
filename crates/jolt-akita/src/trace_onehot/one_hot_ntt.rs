@@ -125,21 +125,30 @@ impl OneHotNtt {
     }
 
     /// Transform the binary ring with ones at `shifts`, each `WINDOW * row +
-    /// value` with at most one shift per row, into `out` in lane order.
-    pub(super) fn transform<const D: usize>(
-        &self,
-        shifts: &[usize],
-        out: &mut [MontCoeff<i32>; D],
-    ) {
+    /// value` with at most one shift per row, into the `WINDOW * ROWS` words
+    /// of `out` in lane order.
+    pub(super) fn transform(&self, shifts: &[usize], out: &mut [i32]) {
+        debug_assert_eq!(out.len(), WINDOW * ROWS);
         // Every lane stays in [0, 2p): additions reach at most 4p < 2^32,
         // Shoup products accept any u32 and return [0, 2p).
         let mut lanes = [[0u32; ROWS]; WINDOW];
+        // A value's first row is copied rather than added to zeros; values
+        // no row holds are cleared afterwards.
+        let mut written = 0u32;
         for &shift in shifts {
             let value = shift % WINDOW;
-            self.add_terms(
-                &mut lanes[value],
-                &self.row_terms[value * ROWS + shift / WINDOW],
-            );
+            let terms = &self.row_terms[value * ROWS + shift / WINDOW];
+            if written & (1 << value) == 0 {
+                written |= 1 << value;
+                lanes[value] = *terms;
+            } else {
+                self.add_terms(&mut lanes[value], terms);
+            }
+        }
+        for (value, lanes) in lanes.iter_mut().enumerate() {
+            if written & (1 << value) == 0 {
+                *lanes = [0; ROWS];
+            }
         }
         for half in [8, 4, 2] {
             let stride = WINDOW / (2 * half);
@@ -198,13 +207,13 @@ impl OneHotNtt {
 
     /// The last DIF stage, whose twiddles are all one, written canonically.
     #[inline(never)]
-    fn final_butterfly(&self, a: &[u32; ROWS], b: &[u32; ROWS], out: &mut [MontCoeff<i32>]) {
+    fn final_butterfly(&self, a: &[u32; ROWS], b: &[u32; ROWS], out: &mut [i32; 2 * ROWS]) {
         let (p, p2) = (self.p, 2 * self.p);
         let (out_a, out_b) = out.split_at_mut(ROWS);
         for lane in 0..ROWS {
             let (x, y) = (a[lane], b[lane]);
-            out_a[lane] = MontCoeff::from_raw(reduce(reduce(x + y, p2), p) as i32);
-            out_b[lane] = MontCoeff::from_raw(reduce(reduce(x + p2 - y, p2), p) as i32);
+            out_a[lane] = reduce(reduce(x + y, p2), p) as i32;
+            out_b[lane] = reduce(reduce(x + p2 - y, p2), p) as i32;
         }
     }
 
@@ -311,14 +320,12 @@ mod tests {
         }
         for shifts in cases {
             let expected = library(&shifts, &params, &lut);
-            let mut actual = [MontCoeff::from_raw(0); D];
-            ntt.transform(&shifts, &mut actual);
-            for (lane, &value) in actual.iter().enumerate() {
-                assert!(
-                    (0..p).contains(&value.raw()),
-                    "lane {lane} is not canonical"
-                );
+            let mut lanes = [-1i32; D];
+            ntt.transform(&shifts, &mut lanes);
+            for (lane, value) in lanes.iter().enumerate() {
+                assert!((0..p).contains(value), "lane {lane} is not canonical");
             }
+            let mut actual = lanes.map(MontCoeff::from_raw);
             ntt.to_library_order(&mut actual);
             for (slot, (&expected, actual)) in expected.iter().zip(actual).enumerate() {
                 let actual = actual.raw();
