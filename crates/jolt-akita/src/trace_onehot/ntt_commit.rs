@@ -44,13 +44,24 @@ const _: () = assert!(MAX_NTT_POSITIONS.is_multiple_of(DOT_BATCH));
 const _: () = assert!(MAX_ACCUMULATED_POSITIONS >= MAX_NTT_POSITIONS);
 type NttRing<const D: usize> = CyclotomicCrtNtt<i32, 1, D>;
 
+/// The limbs of `DOT_BATCH` consecutive key positions in [`tile_dot`]'s key
+/// layout.
+type KeyBatch = [i32; tile_dot::key_len(DIGIT_LIMBS, COMMIT_RING_DIMENSION)];
+/// Allocations the prepared key is split across, each filled by its own pass.
+/// The host's retained region places later tables by the sizes and order of
+/// these blocks: one block for the whole key, or eight allocated at once,
+/// raised a 2^27-cycle proof's peak footprint by several GiB.
+const KEY_CHUNKS: usize = DIGIT_LIMBS;
+
 pub(super) struct PreparedNttCommit<'a, const D: usize> {
     params: CrtNttParamSet<i32, 1, D>,
     lut: DigitMontLut<i32, 1>,
     one_hot: Option<OneHotNtt>,
-    /// The limbs of positions `DOT_BATCH * b ..` in [`tile_dot`]'s key layout
-    /// at batch `b`, zero past the last position.
-    matrix: Vec<i32>,
+    /// Batch `b`, the limbs of positions `DOT_BATCH * b ..` (zero past the
+    /// last one), is entry `b % batches_per_chunk` of chunk
+    /// `b / batches_per_chunk`.
+    matrix: [Vec<KeyBatch>; KEY_CHUNKS],
+    batches_per_chunk: usize,
     coefficients: &'a [CyclotomicRing<AkitaField, D>],
 }
 
@@ -96,39 +107,51 @@ impl<'a, const D: usize> PreparedNttCommit<'a, D> {
         let one_hot = OneHotNtt::new(&params, &lut);
         // One pass over the positions: a coefficient leaves Montgomery form
         // once for its eight digits.
-        let batch_len = tile_dot::key_len(DIGIT_LIMBS, D);
-        let mut matrix = vec![0; active_positions.div_ceil(DOT_BATCH) * batch_len];
-        matrix
-            .par_chunks_mut(batch_len)
-            .zip(matrix_row[..active_positions].par_chunks(DOT_BATCH))
-            .for_each(|(batch, rings)| {
-                for (slot, ring) in rings.iter().enumerate() {
-                    let canonical: [u128; D] =
-                        std::array::from_fn(|j| ring.coeffs[j].to_canonical_u128());
-                    for limb in 0..DIGIT_LIMBS {
-                        let digits = std::array::from_fn(|j| {
-                            ((canonical[j] >> (limb * DIGIT_BITS)) & 65535) as i128
-                        });
-                        let mut limb_ring = NttRing::from_centered_coefficients(&digits, &params);
-                        if let Some(one_hot) = &one_hot {
-                            one_hot.to_lane_order(&mut limb_ring.limbs[0]);
-                        }
-                        tile_dot::write_key(
-                            batch,
-                            DIGIT_LIMBS,
-                            limb,
-                            slot,
-                            &limb_ring.limbs[0],
-                            prime,
-                        );
+        let key_batch = |rings: &[CyclotomicRing<AkitaField, D>]| {
+            #[expect(
+                clippy::large_stack_arrays,
+                reason = "192 KiB, moved straight into its slot of the collected vector"
+            )]
+            let mut batch: KeyBatch = [0; tile_dot::key_len(DIGIT_LIMBS, COMMIT_RING_DIMENSION)];
+            for (slot, ring) in rings.iter().enumerate() {
+                let canonical: [u128; D] =
+                    std::array::from_fn(|j| ring.coeffs[j].to_canonical_u128());
+                for limb in 0..DIGIT_LIMBS {
+                    let digits = std::array::from_fn(|j| {
+                        ((canonical[j] >> (limb * DIGIT_BITS)) & 65535) as i128
+                    });
+                    let mut limb_ring = NttRing::from_centered_coefficients(&digits, &params);
+                    if let Some(one_hot) = &one_hot {
+                        one_hot.to_lane_order(&mut limb_ring.limbs[0]);
                     }
+                    tile_dot::write_key(
+                        &mut batch,
+                        DIGIT_LIMBS,
+                        limb,
+                        slot,
+                        &limb_ring.limbs[0],
+                        prime,
+                    );
                 }
-            });
+            }
+            batch
+        };
+        let batches_per_chunk = active_positions
+            .div_ceil(DOT_BATCH)
+            .div_ceil(KEY_CHUNKS)
+            .max(1);
+        let mut chunks = matrix_row[..active_positions].chunks(batches_per_chunk * DOT_BATCH);
+        let matrix = std::array::from_fn(|_| {
+            chunks.next().map_or_else(Vec::new, |positions| {
+                positions.par_chunks(DOT_BATCH).map(key_batch).collect()
+            })
+        });
         Some(Self {
             params,
             lut,
             one_hot,
             matrix,
+            batches_per_chunk,
             coefficients: matrix_row,
         })
     }
@@ -363,7 +386,7 @@ impl<const D: usize> NttCommitScratch<D> {
             return;
         }
         let per_column = tile_dot::sums_len(DIGIT_LIMBS, D);
-        let batch_len = tile_dot::key_len(DIGIT_LIMBS, D);
+        let batch = self.batch_start / DOT_BATCH;
         let mut tile: [&mut [i64]; COLUMN_TILE] = Default::default();
         let mut rest = self.sums.as_mut_slice();
         let mut next_column = 0;
@@ -378,7 +401,8 @@ impl<const D: usize> NttCommitScratch<D> {
         }
         tile_dot::accumulate(
             &mut tile[..columns.len()],
-            &prepared.matrix[self.batch_start / DOT_BATCH * batch_len..][..batch_len],
+            &prepared.matrix[batch / prepared.batches_per_chunk]
+                [batch % prepared.batches_per_chunk],
             &self.transformed[..columns.len() * tile_dot::input_len(D)],
             DIGIT_LIMBS,
             D,
