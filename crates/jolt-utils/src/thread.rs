@@ -1,5 +1,6 @@
 //! Rayon-backed deterministic-error index-parallel collection.
 
+use std::mem::MaybeUninit;
 use std::sync::Mutex;
 
 use rayon::prelude::*;
@@ -124,6 +125,57 @@ pub fn par_concat<V: Copy + Send + Sync>(parts: &[Vec<V>]) -> Vec<V> {
     out
 }
 
+/// One run's slot of [`par_collect_runs`]'s vector.
+pub struct RunWriter<'a, V> {
+    slot: &'a mut [MaybeUninit<V>],
+    written: usize,
+}
+
+impl<V> RunWriter<'_, V> {
+    /// Appends `value` to the run.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the run already holds its declared number of values.
+    #[inline]
+    pub fn push(&mut self, value: V) {
+        let _ = self.slot[self.written].write(value);
+        self.written += 1;
+    }
+}
+
+/// The values of `lens.len()` runs in run order, each run written in place
+/// by its own pool task: `fill(i, writer)` pushes exactly `lens[i]` values.
+/// Unlike a `fold` into per-task vectors followed by [`par_concat`], nothing
+/// grows and nothing is copied a second time.
+///
+/// # Panics
+///
+/// Panics if a run pushes a number of values other than its length.
+pub fn par_collect_runs<V: Send>(
+    lens: &[usize],
+    fill: impl Fn(usize, &mut RunWriter<'_, V>) + Sync,
+) -> Vec<V> {
+    let total = lens.iter().sum();
+    let mut out: Vec<V> = Vec::with_capacity(total);
+    let mut spare = &mut out.spare_capacity_mut()[..total];
+    let mut slots = Vec::with_capacity(lens.len());
+    for &len in lens {
+        let (slot, rest) = spare.split_at_mut(len);
+        slots.push(slot);
+        spare = rest;
+    }
+    slots.into_par_iter().enumerate().for_each(|(index, slot)| {
+        let mut writer = RunWriter { slot, written: 0 };
+        fill(index, &mut writer);
+        assert_eq!(writer.written, writer.slot.len(), "run {index} length");
+    });
+    // SAFETY: the slots partition the first `total` spare elements and every
+    // run wrote all of its slot, or the assertion above unwound first.
+    unsafe { out.set_len(total) };
+    out
+}
+
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "test module")]
 mod tests {
@@ -134,6 +186,28 @@ mod tests {
         let parts = vec![vec![1, 2, 3], vec![], vec![4], vec![5, 6]];
         assert_eq!(par_concat(&parts), parts.concat());
         assert_eq!(par_concat::<u8>(&[]), [] as [u8; 0]);
+    }
+
+    #[test]
+    fn par_collect_runs_places_every_run_in_order() {
+        let lens = [3, 0, 1, 2000, 2];
+        let collected = par_collect_runs(&lens, |run, writer| {
+            for value in 0..lens[run] {
+                writer.push((run, value));
+            }
+        });
+        let expected: Vec<_> = lens
+            .iter()
+            .enumerate()
+            .flat_map(|(run, &len)| (0..len).map(move |value| (run, value)))
+            .collect();
+        assert_eq!(collected, expected);
+    }
+
+    #[test]
+    #[should_panic(expected = "length")]
+    fn par_collect_runs_rejects_a_short_run() {
+        let _ = par_collect_runs(&[2], |_, writer: &mut RunWriter<'_, u8>| writer.push(1));
     }
 
     #[test]

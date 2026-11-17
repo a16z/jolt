@@ -19,7 +19,7 @@
 use jolt_field::JoltField;
 use jolt_poly::{BindingOrder, Polynomial};
 #[cfg(feature = "parallel")]
-use jolt_utils::par_concat;
+use jolt_utils::par_collect_runs;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
@@ -160,33 +160,53 @@ fn merge_bind_rows<F: JoltField>(
     even: &[CycleMajorEntry<F>],
     odd: &[CycleMajorEntry<F>],
     r: F,
-    out: &mut Vec<CycleMajorEntry<F>>,
+    mut out: impl FnMut(CycleMajorEntry<F>),
 ) {
     let mut i = 0;
     let mut j = 0;
     while i < even.len() && j < odd.len() {
         match even[i].col.cmp(&odd[j].col) {
             core::cmp::Ordering::Equal => {
-                out.push(CycleMajorEntry::bind(Some(&even[i]), Some(&odd[j]), r));
+                out(CycleMajorEntry::bind(Some(&even[i]), Some(&odd[j]), r));
                 i += 1;
                 j += 1;
             }
             core::cmp::Ordering::Less => {
-                out.push(CycleMajorEntry::bind(Some(&even[i]), None, r));
+                out(CycleMajorEntry::bind(Some(&even[i]), None, r));
                 i += 1;
             }
             core::cmp::Ordering::Greater => {
-                out.push(CycleMajorEntry::bind(None, Some(&odd[j]), r));
+                out(CycleMajorEntry::bind(None, Some(&odd[j]), r));
                 j += 1;
             }
         }
     }
     for entry in &even[i..] {
-        out.push(CycleMajorEntry::bind(Some(entry), None, r));
+        out(CycleMajorEntry::bind(Some(entry), None, r));
     }
     for entry in &odd[j..] {
-        out.push(CycleMajorEntry::bind(None, Some(entry), r));
+        out(CycleMajorEntry::bind(None, Some(entry), r));
     }
+}
+
+/// Entries [`merge_bind_rows`] emits for a row pair: one per column either
+/// row holds.
+fn merged_len<F>(even: &[CycleMajorEntry<F>], odd: &[CycleMajorEntry<F>]) -> usize {
+    let mut shared = 0;
+    let mut i = 0;
+    let mut j = 0;
+    while i < even.len() && j < odd.len() {
+        match even[i].col.cmp(&odd[j].col) {
+            core::cmp::Ordering::Equal => {
+                shared += 1;
+                i += 1;
+                j += 1;
+            }
+            core::cmp::Ordering::Less => i += 1,
+            core::cmp::Ordering::Greater => j += 1,
+        }
+    }
+    even.len() + odd.len() - shared
 }
 
 fn merge_quadratic_evals<F: JoltField>(
@@ -267,8 +287,12 @@ pub(crate) struct CycleMajorMatrix<F> {
 }
 
 impl<F: JoltField> CycleMajorMatrix<F> {
-    /// Peak entry storage for a bind starting from an exact-capacity matrix.
-    /// Includes the old matrix, worker-vector growth, and concatenated output.
+    /// An upper bound on the entry storage a bind requests at once, starting
+    /// from an exact-capacity matrix: the old matrix beside the new one,
+    /// priced as a fold into per-task vectors and their concatenation
+    /// ([`fold_concat_bytes`]). The bind counts its runs and writes them in
+    /// place, which requests the old matrix, one exact destination and two
+    /// words per run.
     pub fn bind_bytes(entries: usize) -> Option<usize> {
         entries
             .checked_mul(size_of::<CycleMajorEntry<F>>())?
@@ -280,28 +304,60 @@ impl<F: JoltField> CycleMajorMatrix<F> {
 
     /// Bind one cycle variable low-to-high: merge every adjacent row pair.
     pub fn bind(&mut self, r: F) {
+        // The runs' merged lengths are counted first, so every run binds
+        // straight into its place in one vector of the exact size: vectors
+        // grown per pool task and then concatenated were written, copied as
+        // they doubled, and copied once more.
         #[cfg(feature = "parallel")]
-        let bound: Vec<CycleMajorEntry<F>> = par_concat(
-            &self
-                .entries
-                .par_chunk_by(|a, b| a.row / 2 == b.row / 2)
-                .fold(Vec::new, |mut out, group| {
-                    let (even, odd) = split_row_pair(group);
-                    merge_bind_rows(even, odd, r, &mut out);
-                    out
+        let bound: Vec<CycleMajorEntry<F>> = {
+            let runs = self.row_pair_runs(4 * rayon::current_num_threads());
+            let lens: Vec<usize> = runs
+                .par_iter()
+                .map(|run| {
+                    run.chunk_by(|a, b| a.row / 2 == b.row / 2)
+                        .map(|group| {
+                            let (even, odd) = split_row_pair(group);
+                            merged_len(even, odd)
+                        })
+                        .sum()
                 })
-                .collect::<Vec<_>>(),
-        );
+                .collect();
+            par_collect_runs(&lens, |run, out| {
+                for group in runs[run].chunk_by(|a, b| a.row / 2 == b.row / 2) {
+                    let (even, odd) = split_row_pair(group);
+                    merge_bind_rows(even, odd, r, |entry| out.push(entry));
+                }
+            })
+        };
         #[cfg(not(feature = "parallel"))]
         let bound: Vec<CycleMajorEntry<F>> = {
             let mut out = Vec::with_capacity(self.entries.len());
             for group in self.entries.chunk_by(|a, b| a.row / 2 == b.row / 2) {
                 let (even, odd) = split_row_pair(group);
-                merge_bind_rows(even, odd, r, &mut out);
+                merge_bind_rows(even, odd, r, |entry| out.push(entry));
             }
             out
         };
         self.entries = bound;
+    }
+
+    /// The entries as at most about `count` consecutive runs, none of
+    /// which ends between the two rows of a pair.
+    #[cfg(feature = "parallel")]
+    fn row_pair_runs(&self, count: usize) -> Vec<&[CycleMajorEntry<F>]> {
+        let target = self.entries.len().div_ceil(count.max(1)).max(1);
+        let mut runs = Vec::with_capacity(count);
+        let mut rest = self.entries.as_slice();
+        while !rest.is_empty() {
+            let mut end = target.min(rest.len());
+            while end < rest.len() && rest[end].row / 2 == rest[end - 1].row / 2 {
+                end += 1;
+            }
+            let (run, tail) = rest.split_at(end);
+            runs.push(run);
+            rest = tail;
+        }
+        runs
     }
 
     /// The quadratic factor `[q(0), q_∞]` of the phase-1 round message:
@@ -491,16 +547,33 @@ pub(crate) fn round0_bind<F: JoltField>(columns: &RamAccessColumns, r: F) -> Cyc
         }
     };
 
+    // As in `CycleMajorMatrix::bind`: the runs' entries are counted from the
+    // addresses alone, then written in place.
     #[cfg(feature = "parallel")]
-    let entries: Vec<CycleMajorEntry<F>> = par_concat(
-        &(0..pairs)
+    let entries: Vec<CycleMajorEntry<F>> = {
+        let run_pairs = pairs.div_ceil(4 * rayon::current_num_threads()).max(1);
+        let run = |index: usize| index * run_pairs..((index + 1) * run_pairs).min(pairs);
+        let lens: Vec<usize> = (0..pairs.div_ceil(run_pairs))
             .into_par_iter()
-            .fold(Vec::new, |mut out, pair| {
-                out.extend(per_pair(pair).into_iter().flatten());
-                out
+            .map(|index| {
+                run(index)
+                    .map(|pair| {
+                        let even = columns.addresses[2 * pair];
+                        let odd = columns.addresses[2 * pair + 1];
+                        usize::from(even != NO_ACCESS)
+                            + usize::from(odd != NO_ACCESS && odd != even)
+                    })
+                    .sum()
             })
-            .collect::<Vec<_>>(),
-    );
+            .collect();
+        par_collect_runs(&lens, |index, out| {
+            for pair in run(index) {
+                for entry in per_pair(pair).into_iter().flatten() {
+                    out.push(entry);
+                }
+            }
+        })
+    };
     #[cfg(not(feature = "parallel"))]
     let entries: Vec<CycleMajorEntry<F>> = (0..pairs)
         .flat_map(|pair| per_pair(pair).into_iter().flatten())
@@ -532,7 +605,9 @@ pub(crate) fn round0_bind_bytes<F: JoltField>(prefix_cycles: usize, log_k: usize
 /// `par_concat` slot reference. The serial builds stay within the same
 /// bytes. These are Rust 1.95 `Vec` growth and Rayon 1.12 unindexed
 /// `collect` facts, which the `tests` module measures with a counting
-/// allocator.
+/// allocator. The binds here no longer build that way: they count every
+/// run's output and write it in place (`par_collect_runs`), one exact
+/// destination and two words per run, which stays within these bytes.
 fn fold_concat_bytes<E>(entries: usize, splits: usize) -> Option<usize> {
     let header = size_of::<Vec<E>>();
     let per_split = 6 * header + 4 * size_of::<usize>();
@@ -634,14 +709,14 @@ fn merge_bind_cols<F: JoltField>(
     mut even_checkpoint: F,
     mut odd_checkpoint: F,
     r: F,
-    out: &mut Vec<AddressMajorEntry<F>>,
+    mut out: impl FnMut(AddressMajorEntry<F>),
 ) {
     let mut i = 0;
     let mut j = 0;
     while i < even.len() && j < odd.len() {
         match even[i].row.cmp(&odd[j].row) {
             core::cmp::Ordering::Equal => {
-                out.push(AddressMajorEntry::bind(
+                out(AddressMajorEntry::bind(
                     Some(&even[i]),
                     Some(&odd[j]),
                     even_checkpoint,
@@ -654,7 +729,7 @@ fn merge_bind_cols<F: JoltField>(
                 j += 1;
             }
             core::cmp::Ordering::Less => {
-                out.push(AddressMajorEntry::bind(
+                out(AddressMajorEntry::bind(
                     Some(&even[i]),
                     None,
                     even_checkpoint,
@@ -665,7 +740,7 @@ fn merge_bind_cols<F: JoltField>(
                 i += 1;
             }
             core::cmp::Ordering::Greater => {
-                out.push(AddressMajorEntry::bind(
+                out(AddressMajorEntry::bind(
                     None,
                     Some(&odd[j]),
                     even_checkpoint,
@@ -678,7 +753,7 @@ fn merge_bind_cols<F: JoltField>(
         }
     }
     for entry in &even[i..] {
-        out.push(AddressMajorEntry::bind(
+        out(AddressMajorEntry::bind(
             Some(entry),
             None,
             even_checkpoint,
@@ -688,7 +763,7 @@ fn merge_bind_cols<F: JoltField>(
         even_checkpoint = entry.next_val;
     }
     for entry in &odd[j..] {
-        out.push(AddressMajorEntry::bind(
+        out(AddressMajorEntry::bind(
             None,
             Some(entry),
             even_checkpoint,
@@ -697,6 +772,26 @@ fn merge_bind_cols<F: JoltField>(
         ));
         odd_checkpoint = entry.next_val;
     }
+}
+
+/// Entries [`merge_bind_cols`] emits for a column pair: one per row either
+/// column holds.
+fn merged_cols_len<F>(even: &[AddressMajorEntry<F>], odd: &[AddressMajorEntry<F>]) -> usize {
+    let mut shared = 0;
+    let mut i = 0;
+    let mut j = 0;
+    while i < even.len() && j < odd.len() {
+        match even[i].row.cmp(&odd[j].row) {
+            core::cmp::Ordering::Equal => {
+                shared += 1;
+                i += 1;
+                j += 1;
+            }
+            core::cmp::Ordering::Less => i += 1,
+            core::cmp::Ordering::Greater => j += 1,
+        }
+    }
+    even.len() + odd.len() - shared
 }
 
 fn merge_address_round_evals<F: JoltField>(
@@ -871,8 +966,7 @@ impl<F: JoltField> AddressMajorMatrix<F> {
     /// Bind one address variable low-to-high: merge every adjacent column
     /// pair against the `val_init` checkpoints, then bind `val_init` itself.
     pub fn bind(&mut self, r: F, val_init: &mut Polynomial<F>) {
-        let bind_run = |run: &[AddressMajorEntry<F>]| {
-            let mut out = Vec::with_capacity(run.len());
+        let bind_run = |run: &[AddressMajorEntry<F>], out: &mut dyn FnMut(AddressMajorEntry<F>)| {
             for group in run.chunk_by(|a, b| a.col / 2 == b.col / 2) {
                 let (even, odd) = split_col_pair(group);
                 let even_col = 2 * (group[0].col / 2) as usize;
@@ -882,24 +976,39 @@ impl<F: JoltField> AddressMajorMatrix<F> {
                     val_init.evals()[even_col],
                     val_init.evals()[even_col + 1],
                     r,
-                    &mut out,
+                    &mut *out,
                 );
             }
-            out
         };
         // The runs are cut here, at column pairs, and not by
         // `par_chunk_by`: on the one-entry-per-column matrix a device
         // handoff produces, its splitter left the whole bind on two cores.
+        // Their merged lengths are counted first and each run binds in
+        // place, as in `CycleMajorMatrix::bind`.
         #[cfg(feature = "parallel")]
-        let bound: Vec<AddressMajorEntry<F>> = par_concat(
-            &self
-                .col_pair_runs(4 * rayon::current_num_threads())
-                .into_par_iter()
-                .map(bind_run)
-                .collect::<Vec<_>>(),
-        );
+        let bound: Vec<AddressMajorEntry<F>> = {
+            let runs = self.col_pair_runs(4 * rayon::current_num_threads());
+            let lens: Vec<usize> = runs
+                .par_iter()
+                .map(|run| {
+                    run.chunk_by(|a, b| a.col / 2 == b.col / 2)
+                        .map(|group| {
+                            let (even, odd) = split_col_pair(group);
+                            merged_cols_len(even, odd)
+                        })
+                        .sum()
+                })
+                .collect();
+            par_collect_runs(&lens, |run, out| {
+                bind_run(runs[run], &mut |entry| out.push(entry));
+            })
+        };
         #[cfg(not(feature = "parallel"))]
-        let bound = bind_run(&self.entries);
+        let bound = {
+            let mut out = Vec::with_capacity(self.entries.len());
+            bind_run(&self.entries, &mut |entry| out.push(entry));
+            out
+        };
         self.entries = bound;
         val_init.bind_with_order(r, BindingOrder::LowToHigh);
     }
