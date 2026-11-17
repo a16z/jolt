@@ -1834,7 +1834,17 @@ impl<F: JoltField> SumcheckKernel<F> for OptimizedInstructionReadRafKernel<F> {
         // the row, in two lanes so that equal neighbours do not chain
         // through memory. Only the bytes a block saw are reduced and scaled.
         let (e_in, e_out) = (eq_cycle.e_in(), eq_cycle.e_out());
-        let block_sums = |(block, &e_out): (&[u8], &F)| {
+        // Out of line: inlined into the parallel splitter, the lanes (32 KiB
+        // for a 128-bit field) sit in every level of its recursion, and a
+        // worker that takes another block's job while it waits stacks whole
+        // recursions. Two of those have overflowed a worker's 2 MiB stack.
+        #[inline(never)]
+        fn block_sums<F: JoltField, const BUCKETS: usize>(
+            block: &[u8],
+            e_in: &[F],
+            e_out: F,
+        ) -> [F; BUCKETS] {
+            let num_tables = BUCKETS - 1;
             let mut lanes = [[F::Accumulator::default(); 256]; 2];
             let mut seen = [false; 256];
             for (row, (&packed, &e_in)) in block.iter().zip(e_in).enumerate() {
@@ -1854,7 +1864,9 @@ impl<F: JoltField> SumcheckKernel<F> for OptimizedInstructionReadRafKernel<F> {
                 }
             }
             sums
-        };
+        }
+        let block_sums =
+            |(block, &e_out): (&[u8], &F)| block_sums::<F, BUCKETS>(block, e_in, e_out);
         let merge = |mut sums: [F; BUCKETS], other: [F; BUCKETS]| {
             for (a, b) in sums.iter_mut().zip(&other) {
                 *a += *b;
