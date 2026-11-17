@@ -55,6 +55,8 @@ mod paired;
 pub(crate) use paired::PairedBranchTables;
 use paired::{PairedLoHi, PAIR_ADDRESSES};
 
+use super::support::map_indices;
+
 /// The default widest lazy branch set: the fourth bind materializes `T/16`.
 pub(super) const DEFAULT_MAX_WIDTH: usize = 8;
 
@@ -700,6 +702,10 @@ fn gather_product<F: JoltField, S: ChunkIndexSource>(
     sum.reduce()
 }
 
+/// A table at least this long is doubled by the pool: a relation with one
+/// large address table (RAM) has no second column to share it with.
+const PARALLEL_DOUBLE_LEN: usize = 1 << 14;
+
 /// Doubles every polynomial's branch set for the next bound bit: the first
 /// half keeps the existing branches scaled by `1 − challenge` (bit 0), the
 /// second half by `challenge` (bit 1) — offset layout
@@ -711,10 +717,19 @@ fn double_branches<F: JoltField>(tables: Vec<Vec<F>>, factors: usize, challenge:
         if !column.is_multiple_of(factors) {
             return table;
         }
-        let mut next = Vec::with_capacity(table.len() * 2);
-        next.extend(table.iter().map(|value| one_minus * *value));
-        next.extend(table.iter().map(|value| challenge * *value));
-        next
+        let len = table.len();
+        let scaled = |index: usize| {
+            if index < len {
+                one_minus * table[index]
+            } else {
+                challenge * table[index - len]
+            }
+        };
+        if len >= PARALLEL_DOUBLE_LEN {
+            map_indices(2 * len, scaled)
+        } else {
+            (0..2 * len).map(scaled).collect()
+        }
     };
     #[cfg(feature = "parallel")]
     {
@@ -829,14 +844,10 @@ fn materialize_values<F: JoltField, S: ChunkIndexSource>(
             })
             .collect();
     }
-    // `vec![column; n]` would clone one column n times on this thread.
-    #[cfg(feature = "parallel")]
-    let mut values: Vec<Vec<F>> = (0..tables.len() / factors)
-        .into_par_iter()
-        .map(|_| vec![F::zero(); len])
-        .collect();
-    #[cfg(not(feature = "parallel"))]
-    let mut values = vec![vec![F::zero(); len]; tables.len() / factors];
+    // `vec![column; n]` would clone one column n times on this thread, and
+    // `vec![F::zero(); len]` fills a column on one.
+    let mut values: Vec<Vec<F>> =
+        map_indices(tables.len() / factors, |_| map_indices(len, |_| F::zero()));
     let columns = values.iter_mut().map(Vec::as_mut_slice).collect();
     fill(columns, 0, tables, factors, source, branches);
     values
@@ -869,13 +880,7 @@ fn materialize_paired_values<F: JoltField, S: ChunkIndexSource>(
     len: usize,
 ) -> Vec<Vec<F>> {
     let paired = PairedBranchTables::new(tables);
-    #[cfg(feature = "parallel")]
-    let mut values: Vec<Vec<F>> = (0..tables.len())
-        .into_par_iter()
-        .map(|_| vec![F::zero(); len])
-        .collect();
-    #[cfg(not(feature = "parallel"))]
-    let mut values: Vec<Vec<F>> = (0..tables.len()).map(|_| vec![F::zero(); len]).collect();
+    let mut values: Vec<Vec<F>> = map_indices(tables.len(), |_| map_indices(len, |_| F::zero()));
     #[expect(
         clippy::needless_range_loop,
         reason = "`row` indexes each column slice inside `out`, not `out` itself"
@@ -922,13 +927,7 @@ fn materialize_paired_rows<F: JoltField, S: ChunkIndexSource>(
 ) -> Vec<F> {
     let paired = PairedBranchTables::new(tables);
     let columns = tables.len();
-    #[cfg(feature = "parallel")]
-    let mut values: Vec<F> = (0..len * columns)
-        .into_par_iter()
-        .map(|_| F::zero())
-        .collect();
-    #[cfg(not(feature = "parallel"))]
-    let mut values = vec![F::zero(); len * columns];
+    let mut values: Vec<F> = map_indices(len * columns, |_| F::zero());
     let fill = |(row, out): (usize, &mut [F])| {
         source.visit_paired_branches::<F, PAIRED_MATERIALIZE_BRANCHES>(
             &paired,
@@ -1063,7 +1062,7 @@ mod tests {
     use jolt_field::{Fr, Ring};
     use jolt_poly::EqPolynomial;
 
-    use super::{ChunkIndexSource, LazyFoldedRa};
+    use super::{double_branches, ChunkIndexSource, LazyFoldedRa, PARALLEL_DOUBLE_LEN};
 
     struct SelectorRows {
         columns: usize,
@@ -1133,6 +1132,27 @@ mod tests {
                         "factors={factors}, domain={domain}, poly={poly}"
                     );
                 }
+            }
+        }
+    }
+
+    /// `(1 − r)·v` and `r·v` sum to `v`, on the serial and the pooled path.
+    #[test]
+    fn doubled_branches_split_each_entry_by_the_challenge() {
+        let challenge = Fr::from_u64(7);
+        let table = |len: usize, seed: u64| -> Vec<Fr> {
+            (0..len as u64)
+                .map(|index| Fr::from_u64(seed + index * index))
+                .collect()
+        };
+        for len in [3, PARALLEL_DOUBLE_LEN] {
+            let tables = vec![table(len, 5), table(4, 9)];
+            let doubled = double_branches(tables.clone(), 2, challenge);
+            assert_eq!(doubled[1], tables[1], "a trailing column passes through");
+            assert_eq!(doubled[0].len(), 2 * len);
+            for (index, &value) in tables[0].iter().enumerate() {
+                assert_eq!(doubled[0][index + len], challenge * value, "len={len}");
+                assert_eq!(doubled[0][index] + doubled[0][index + len], value);
             }
         }
     }
