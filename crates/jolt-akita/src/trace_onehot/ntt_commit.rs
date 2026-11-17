@@ -28,17 +28,52 @@ const COMMIT_ONE_HOT_K: usize = 16;
 const MAX_ACCUMULATED_POSITIONS: usize =
     (MAX_WIDE_ACCUMULATIONS / (COMMIT_RING_DIMENSION / COMMIT_ONE_HOT_K) / MAX_NTT_POSITIONS)
         * MAX_NTT_POSITIONS;
-const NTT_MIN_SHIFTS_PER_RING: usize = 7;
 /// Positions whose digit windows a sparse pass keeps loaded. Half a dot
 /// batch: the windows of twelve positions overflow the first-level cache.
 const SPARSE_SLOTS: usize = DOT_BATCH / 2;
 
-/// A column whose batch goes through the digit windows: its shifts are
-/// `lens[slot]` entries per slot, in slot order, from `start` on.
-struct SparseColumn {
+/// What a batch's work costs, in cycles measured on an M5 Max Super core. A
+/// column's batch goes one of two ways: the transform of every position that
+/// has rows and one dot pass over the whole batch, or one digit-window
+/// addition per committed row. The windows are loaded only when some column
+/// uses them, so the choice is made per batch: the columns the windows would
+/// serve cheaper take them only if together they save more than loading the
+/// windows costs.
+mod cost {
+    /// One position of one column in a dot pass (all limbs).
+    pub(super) const DOT: usize = 830;
+    /// One transform, before its rows.
+    pub(super) const TRANSFORM: usize = 540;
+    /// One committed row of a transform.
+    pub(super) const TRANSFORM_ROW: usize = 8;
+    /// One committed row through the digit windows.
+    pub(super) const WINDOW_ROW: usize = 262;
+    /// Loading one position's digit windows.
+    pub(super) const WINDOW_LOAD: usize = 4450;
+}
+
+/// A column with committed rows in the batch: its shifts are `lens[slot]`
+/// entries per slot, in slot order, from `start` on.
+struct BatchColumn {
     column: usize,
     start: usize,
     lens: [usize; DOT_BATCH],
+}
+
+impl BatchColumn {
+    fn selected(&self) -> usize {
+        self.lens.iter().sum()
+    }
+
+    /// Cycles the transform and dot take beyond what the digit windows
+    /// would, if positive.
+    fn window_saving(&self) -> Option<usize> {
+        let selected = self.selected();
+        let transforms = self.lens.iter().filter(|&&len| len != 0).count();
+        let dense =
+            DOT_BATCH * cost::DOT + transforms * cost::TRANSFORM + selected * cost::TRANSFORM_ROW;
+        dense.checked_sub(selected * cost::WINDOW_ROW)
+    }
 }
 const _: () = assert!(MAX_NTT_POSITIONS.is_multiple_of(DOT_BATCH));
 const _: () = assert!(MAX_ACCUMULATED_POSITIONS >= MAX_NTT_POSITIONS);
@@ -237,10 +272,11 @@ struct NttCommitScratch<const D: usize> {
     ntt_used: Vec<bool>,
     digit_accumulators: Vec<DigitAccumulator<D>>,
     windows: Vec<DigitWindows<D>>,
+    /// The batch's columns with committed rows and their shifts, back to back.
+    columns: Vec<BatchColumn>,
     shifts: Vec<usize>,
-    /// The batch's sparse columns and their shifts, back to back.
-    sparse: Vec<SparseColumn>,
-    sparse_shifts: Vec<usize>,
+    /// Indices into `columns` of the batch's digit-window columns.
+    sparse: Vec<usize>,
 }
 
 impl<const D: usize> NttCommitScratch<D> {
@@ -262,9 +298,11 @@ impl<const D: usize> NttCommitScratch<D> {
             ntt_used: vec![false; num_columns],
             digit_accumulators: vec![[Fp128x8i32([0; 8]); D]; num_columns],
             windows: (0..SPARSE_SLOTS).map(|_| DigitWindows::new()).collect(),
-            shifts: vec![0; DOT_BATCH * rows_per_ring],
+            columns: Vec::with_capacity(num_columns),
+            // One slot more than every row of every column: a row's shift is
+            // written before it is known to be committed.
+            shifts: vec![0; num_columns * DOT_BATCH * rows_per_ring + 1],
             sparse: Vec::with_capacity(num_columns),
-            sparse_shifts: Vec::with_capacity(num_columns * DOT_BATCH * NTT_MIN_SHIFTS_PER_RING),
         }
     }
 
@@ -298,65 +336,36 @@ impl<const D: usize> NttCommitScratch<D> {
         if self.buffered == 0 {
             return;
         }
+        self.collect_shifts();
+        self.choose_sparse();
         let mut tile_columns = [0usize; COLUMN_TILE];
         let mut tile_len = 0;
-        let num_columns = self.num_columns;
-        let rows_per_ring = self.rows_per_ring;
-        let one_hot_k = self.one_hot_k;
-        for column in 0..num_columns {
-            let rows = &self.rows;
-            let masks = &self.masks;
-            let mut selected = 0;
-            let mut shifts = [&[][..]; DOT_BATCH];
-            for (slot, buffer) in self
-                .shifts
-                .chunks_exact_mut(rows_per_ring)
-                .take(self.buffered)
-                .enumerate()
-            {
-                let row_start = slot * rows_per_ring;
-                let mut len = 0;
-                for row in 0..self.populated_rows[slot] {
-                    let hot = rows[(row_start + row) * num_columns + column];
-                    buffer[len] = row * one_hot_k + usize::from(hot);
-                    len += usize::from(row_is_committed(hot, masks[row_start + row], column));
-                }
-                shifts[slot] = &buffer[..len];
-                selected += len;
-            }
-            if selected == 0 {
+        // `sparse` is increasing.
+        let mut next_sparse = 0;
+        for index in 0..self.columns.len() {
+            if self.sparse.get(next_sparse) == Some(&index) {
+                next_sparse += 1;
                 continue;
             }
-            if selected < self.buffered * NTT_MIN_SHIFTS_PER_RING {
-                let start = self.sparse_shifts.len();
-                for slot_shifts in shifts {
-                    self.sparse_shifts.extend_from_slice(slot_shifts);
-                }
-                self.sparse.push(SparseColumn {
-                    column,
-                    start,
-                    lens: shifts.map(<[usize]>::len),
-                });
-                continue;
-            }
+            let batch = &self.columns[index];
             let input_len = tile_dot::input_len(D);
             let input = &mut self.transformed[tile_len * input_len..][..input_len];
-            for (slot, slot_shifts) in shifts.iter().enumerate() {
+            let mut offset = batch.start;
+            let mut previous: &[usize] = &[];
+            for (slot, &len) in batch.lens.iter().enumerate() {
+                let slot_shifts = &self.shifts[offset..offset + len];
+                offset += len;
                 if slot_shifts.is_empty() {
                     tile_dot::clear_input(input, slot, D);
-                    continue;
-                }
-                if slot > 0 && *slot_shifts == shifts[slot - 1] {
+                } else if slot > 0 && slot_shifts == previous {
                     // Equal coefficient positions have the same transform, even
                     // though the dot product uses a different key for each slot.
                     tile_dot::copy_input(input, slot - 1, slot, D);
-                    continue;
-                }
-                if let Some(one_hot) = &prepared.one_hot {
+                } else if let Some(one_hot) = &prepared.one_hot {
                     one_hot.transform(slot_shifts, tile_dot::input_slot_mut(input, slot, D));
                 } else {
                     let mut coefficients = [0i8; D];
-                    for &shift in *slot_shifts {
+                    for &shift in slot_shifts {
                         coefficients[shift] = 1;
                     }
                     self.ring
@@ -364,9 +373,10 @@ impl<const D: usize> NttCommitScratch<D> {
                     prepared.params.primes[0].reduce_range_in_place(&mut self.ring.limbs[0]);
                     tile_dot::write_input(input, slot, &self.ring.limbs[0]);
                 }
+                previous = slot_shifts;
             }
-            self.ntt_used[column] = true;
-            tile_columns[tile_len] = column;
+            self.ntt_used[batch.column] = true;
+            tile_columns[tile_len] = batch.column;
             tile_len += 1;
             if tile_len == COLUMN_TILE {
                 self.accumulate_tile(prepared, &tile_columns);
@@ -378,38 +388,93 @@ impl<const D: usize> NttCommitScratch<D> {
         self.buffered = 0;
     }
 
+    /// Lists the batch's columns that have committed rows, with their shifts.
+    fn collect_shifts(&mut self) {
+        let num_columns = self.num_columns;
+        let rows_per_ring = self.rows_per_ring;
+        let one_hot_k = self.one_hot_k;
+        // Slices, not the vectors: through `&Vec` every row would reload the
+        // pointer and length past the store into `shifts`.
+        let rows = self.rows.as_slice();
+        let masks = self.masks.as_slice();
+        let shifts = self.shifts.as_mut_slice();
+        self.columns.clear();
+        let mut fill = 0;
+        for column in 0..num_columns {
+            let start = fill;
+            let mut lens = [0; DOT_BATCH];
+            for (slot, len) in lens.iter_mut().enumerate().take(self.buffered) {
+                let row_start = slot * rows_per_ring;
+                let slot_start = fill;
+                for row in 0..self.populated_rows[slot] {
+                    let hot = rows[(row_start + row) * num_columns + column];
+                    shifts[fill] = row * one_hot_k + usize::from(hot);
+                    fill += usize::from(row_is_committed(hot, masks[row_start + row], column));
+                }
+                *len = fill - slot_start;
+            }
+            if fill != start {
+                self.columns.push(BatchColumn {
+                    column,
+                    start,
+                    lens,
+                });
+            }
+        }
+    }
+
+    /// Fills `sparse` with the columns the digit windows serve in this batch.
+    fn choose_sparse(&mut self) {
+        self.sparse.clear();
+        let mut saving = 0;
+        let mut loaded = [false; DOT_BATCH.div_ceil(SPARSE_SLOTS)];
+        for (index, batch) in self.columns.iter().enumerate() {
+            let Some(column_saving) = batch.window_saving() else {
+                continue;
+            };
+            saving += column_saving;
+            self.sparse.push(index);
+            for (group, lens) in loaded.iter_mut().zip(batch.lens.chunks(SPARSE_SLOTS)) {
+                *group |= lens.iter().any(|&len| len != 0);
+            }
+        }
+        let loads = loaded.iter().filter(|&&group| group).count() * SPARSE_SLOTS;
+        if saving <= loads * cost::WINDOW_LOAD {
+            self.sparse.clear();
+        }
+    }
+
     /// Adds the batch's sparse columns through the digit windows, a few
     /// positions at a time so that their windows stay cache-resident across
     /// the columns.
     fn accumulate_sparse(&mut self, prepared: &PreparedNttCommit<'_, D>) {
         for first in (0..self.buffered).step_by(SPARSE_SLOTS) {
             let slots = first..(first + SPARSE_SLOTS).min(self.buffered);
-            if self
-                .sparse
-                .iter()
-                .all(|sparse| sparse.lens[slots.clone()].iter().all(|&len| len == 0))
-            {
+            if self.sparse.iter().all(|&index| {
+                self.columns[index].lens[slots.clone()]
+                    .iter()
+                    .all(|&len| len == 0)
+            }) {
                 continue;
             }
             for (window, slot) in self.windows.iter_mut().zip(slots.clone()) {
                 window.load(&prepared.coefficients[self.batch_start + slot]);
             }
-            for sparse in &self.sparse {
-                let mut offset = sparse.start + sparse.lens[..first].iter().sum::<usize>();
+            for &index in &self.sparse {
+                let batch = &self.columns[index];
+                let mut offset = batch.start + batch.lens[..first].iter().sum::<usize>();
                 let mut slot_shifts = [&[][..]; SPARSE_SLOTS];
-                for (slot_shifts, &len) in slot_shifts.iter_mut().zip(&sparse.lens[slots.clone()]) {
-                    *slot_shifts = &self.sparse_shifts[offset..offset + len];
+                for (slot_shifts, &len) in slot_shifts.iter_mut().zip(&batch.lens[slots.clone()]) {
+                    *slot_shifts = &self.shifts[offset..offset + len];
                     offset += len;
                 }
                 DigitWindows::accumulate_slots(
                     &self.windows[..slots.len()],
-                    &mut self.digit_accumulators[sparse.column],
+                    &mut self.digit_accumulators[batch.column],
                     &slot_shifts[..slots.len()],
                 );
             }
         }
-        self.sparse.clear();
-        self.sparse_shifts.clear();
     }
 
     /// One pass over the batch's key entry serves every limb of every column
