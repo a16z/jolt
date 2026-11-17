@@ -650,9 +650,13 @@ fn gather<F: JoltField, S: ChunkIndexSource>(
         return source.index(i, j).map_or_else(F::zero, |k| table[k]);
     }
     let stride = table.len() / width;
-    let mut sum = F::zero();
-    let mut base = 0;
-    for offset in 0..width {
+    // The first branch is read, not added to zero: that addition would still
+    // run a full reduction.
+    let mut sum = source
+        .index(i, j * width)
+        .map_or_else(F::zero, |k| table[k]);
+    let mut base = stride;
+    for offset in 1..width {
         if let Some(k) = source.index(i, j * width + offset) {
             sum += table[base + k];
         }
