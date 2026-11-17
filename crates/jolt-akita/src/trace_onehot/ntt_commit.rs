@@ -28,7 +28,7 @@ const COMMIT_ONE_HOT_K: usize = 16;
 const MAX_ACCUMULATED_POSITIONS: usize =
     (MAX_WIDE_ACCUMULATIONS / (COMMIT_RING_DIMENSION / COMMIT_ONE_HOT_K) / MAX_NTT_POSITIONS)
         * MAX_NTT_POSITIONS;
-const NTT_MIN_SHIFTS_PER_RING: usize = 10;
+const NTT_MIN_SHIFTS_PER_RING: usize = 7;
 /// Positions whose digit windows a sparse pass keeps loaded. Half a dot
 /// batch: the windows of twelve positions overflow the first-level cache.
 const SPARSE_SLOTS: usize = DOT_BATCH / 2;
