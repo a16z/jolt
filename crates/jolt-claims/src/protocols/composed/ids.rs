@@ -4,23 +4,27 @@ use crate::protocols::jolt::JoltOpeningId;
 /// An id in a protocol family defined outside Jolt.
 ///
 /// The family and the verifier composing it must uphold these soundness
-/// requirements. The composite variants do not validate them at runtime.
+/// requirements.
 ///
-/// - Use one constant `family` string, distinct from every other external family
-///   in the same verifier.
-/// - Make the `From` conversion into each composite enum injective within its id kind.
+/// - Declare one constant `family` string in `ConcreteSumcheck::EXTERNAL_ID_FAMILY`.
+///   Each external family in the same verifier must have a distinct string.
+/// - The `From` conversions into `ComposedOpeningId`, `VerifierDerivedId`, and
+///   `VerifierChallengeId` must each produce `External` with the declared family.
+///   Each conversion must be injective within its id kind.
 /// - Make `TryFrom<ComposedOpeningId>` the exact inverse of the opening id
 ///   conversion. Return the original composite in `Err` for any other variant,
 ///   other family, or index outside the conversion's image.
+///   The verifier calls the external opening decoder only for `External` ids
+///   with the member's declared family.
 /// - Follow the alias contract of `ConcreteSumcheck::aliased_output_openings`
 ///   in `jolt-verifier`. The declaring relation must own each alias and reference
-///   it in its output expression. Another batch member must absorb its canonical
-///   source, and both openings must bind the same point slice.
+///   it in its output expression. Exactly one batch member may resolve the
+///   canonical source id. That member must be distinct from the declaring
+///   relation and must absorb the source. Both openings must bind the same
+///   point slice. The composing verifier establishes these invariants when it
+///   assembles the batch. First-match lookup does not check source uniqueness.
 ///
-/// The verifier's member resolvers trust these conversions and use the first
-/// member that resolves an id. Violating the requirements can make alias
-/// validation compare the wrong claims without an error. Jolt neither
-/// serializes composite ids nor absorbs them into the transcript.
+/// Jolt neither serializes composite ids nor absorbs them into the transcript.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ExternalId {
     /// The constant namespace of the external protocol family.

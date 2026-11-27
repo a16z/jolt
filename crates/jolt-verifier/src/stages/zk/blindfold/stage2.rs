@@ -421,7 +421,11 @@ fn bake_product_weights<F: JoltField>(
 }
 
 #[cfg(test)]
-#[expect(clippy::unwrap_used, reason = "test fixtures fail loudly")]
+#[expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "test fixtures fail loudly"
+)]
 #[cfg_attr(
     not(feature = "field-inline"),
     expect(
@@ -586,13 +590,18 @@ mod tests {
                     .unwrap()
                     .evaluate(
                         |id| {
-                            #[cfg(feature = "field-inline")]
-                            let value = inputs.resolve_input(id);
-                            #[cfg(not(feature = "field-inline"))]
                             let value = match id {
+                                #[cfg(feature = "field-inline")]
+                                ComposedOpeningId::Jolt(_) | ComposedOpeningId::FieldInline(_) => {
+                                    inputs.resolve_input(id)
+                                }
+                                #[cfg(not(feature = "field-inline"))]
                                 ComposedOpeningId::Jolt(id) => inputs.resolve_input(id),
-                                ComposedOpeningId::FieldInline(_)
-                                | ComposedOpeningId::External(_) => None,
+                                #[cfg(not(feature = "field-inline"))]
+                                ComposedOpeningId::FieldInline(_) => None,
+                                ComposedOpeningId::External(_) => {
+                                    panic!("unexpected external opening")
+                                }
                             };
                             value.unwrap_or_else(|| fr(0))
                         },
@@ -681,7 +690,7 @@ mod tests {
                 ComposedOpeningId::FieldInline(id) => {
                     appendage.resolve_output(id).unwrap_or_else(|| fr(0))
                 }
-                ComposedOpeningId::External(_) => fr(0),
+                ComposedOpeningId::External(_) => panic!("unexpected external opening"),
             },
             |_| fr(0),
             |_| fr(0),

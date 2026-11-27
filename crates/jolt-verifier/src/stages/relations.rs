@@ -20,9 +20,14 @@ pub use jolt_claims::{InputClaims, OutputClaims, SumcheckChallenges};
 /// per-relation claim plumbing it composes. See `specs/sumcheck-batch-derive.md`.
 pub use jolt_verifier_derive::SumcheckBatch;
 
+use core::any::TypeId;
 use core::fmt::Debug;
 use std::collections::BTreeSet;
 
+use jolt_claims::protocols::field_inline::{
+    FieldInlineChallengeId, FieldInlineDerivedId, FieldInlineOpeningId,
+};
+use jolt_claims::protocols::jolt::{JoltChallengeId, JoltDerivedId, JoltOpeningId};
 use jolt_claims::SymbolicSumcheck;
 use jolt_field::JoltField;
 use jolt_transcript::{FieldTranscript, PrivateChannel};
@@ -34,6 +39,23 @@ use crate::VerifierError;
 /// resolver, whose closure is typed at the composite id so members from any
 /// protocol family can chain into it.
 pub use jolt_claims::protocols::composed::ComposedOpeningId;
+
+mod native_id {
+    use core::any::TypeId;
+
+    // Only the verifier can classify a native type as a built-in id.
+    pub trait NativeId {
+        fn native_type_id() -> TypeId;
+    }
+
+    impl<T: 'static> NativeId for T {
+        fn native_type_id() -> TypeId {
+            TypeId::of::<T>()
+        }
+    }
+}
+
+use native_id::NativeId;
 
 /// Transcript-side companion to [`OutputClaims`]: append a relation's produced
 /// openings to the Fiat-Shamir transcript in canonical order.
@@ -105,9 +127,9 @@ where
     SumcheckOutputClaims<F, Self>: OutputClaims<F, OpeningIdOf<F, Self>>,
     ConcreteSumcheckChallenges<F, Self>: SumcheckChallenges<F, ChallengeIdOf<F, Self>>,
     RelationIdOf<F, Self>: Debug + Copy,
-    OpeningIdOf<F, Self>: Copy + Ord + Debug + Into<ComposedOpeningId>,
-    DerivedIdOf<F, Self>: Copy + Debug + Into<VerifierDerivedId>,
-    ChallengeIdOf<F, Self>: Copy + Debug + Into<VerifierChallengeId>,
+    OpeningIdOf<F, Self>: Copy + Ord + Debug + Into<ComposedOpeningId> + NativeId,
+    DerivedIdOf<F, Self>: Copy + Debug + Into<VerifierDerivedId> + NativeId,
+    ChallengeIdOf<F, Self>: Copy + Debug + Into<VerifierChallengeId> + NativeId,
 {
     /// The relation's pure symbolic algebra: id types, sumcheck spec, and the
     /// input/output `Expr`s. The concrete instance holds its `Self::Symbolic` and
@@ -116,6 +138,11 @@ where
     /// it, so relations from any protocol family (jolt, field-inline) implement
     /// one trait.
     type Symbolic: SymbolicSumcheck;
+
+    /// The family for this member's external opening, derived, and challenge ids.
+    /// External members must declare their family. The verifier uses `None` for
+    /// members whose native id types belong to the built-in protocols.
+    const EXTERNAL_ID_FAMILY: Option<&'static str> = None;
 
     fn symbolic(&self) -> &Self::Symbolic;
 
@@ -277,7 +304,9 @@ where
         id: &DerivedIdOf<F, Self>,
         _challenges: &ConcreteSumcheckChallenges<F, Self>,
     ) -> Result<F, VerifierError> {
-        Err(VerifierError::MissingStageClaimDerived { id: (*id).into() })
+        Err(VerifierError::MissingStageClaimDerived {
+            id: checked_derived_id::<F, Self>(*id)?,
+        })
     }
 
     /// Resolve a `Derived` in this relation's **output** expression: from the input
@@ -293,7 +322,9 @@ where
         _output_points: &SumcheckOutputPoints<F, Self>,
         _challenges: &ConcreteSumcheckChallenges<F, Self>,
     ) -> Result<F, VerifierError> {
-        Err(VerifierError::MissingStageClaimDerived { id: (*id).into() })
+        Err(VerifierError::MissingStageClaimDerived {
+            id: checked_derived_id::<F, Self>(*id)?,
+        })
     }
 
     /// The input claim (claimed sum), evaluated from the input `Expr` against the
@@ -309,16 +340,21 @@ where
     ) -> Result<F, VerifierError> {
         self.symbolic().input_expression::<F>().try_evaluate(
             |id| {
+                let composite = checked_opening_id::<F, Self>(*id)?;
                 input_values
                     .resolve_input(id)
-                    .ok_or(VerifierError::MissingOpeningClaim { id: (*id).into() })
+                    .ok_or(VerifierError::MissingOpeningClaim { id: composite })
             },
             |id| {
+                let composite = checked_challenge_id::<F, Self>(*id)?;
                 challenges
                     .resolve_challenge(id)
-                    .ok_or(VerifierError::MissingStageClaimChallenge { id: (*id).into() })
+                    .ok_or(VerifierError::MissingStageClaimChallenge { id: composite })
             },
-            |id| self.derive_input_term(id, challenges),
+            |id| {
+                let _ = checked_derived_id::<F, Self>(*id)?;
+                self.derive_input_term(id, challenges)
+            },
         )
     }
 
@@ -339,6 +375,77 @@ where
     }
 }
 
+fn accepts_opening_id<F: JoltField, I: ConcreteSumcheck<F>>(id: ComposedOpeningId) -> bool {
+    let native = OpeningIdOf::<F, I>::native_type_id();
+    match id {
+        ComposedOpeningId::Jolt(_) => {
+            I::EXTERNAL_ID_FAMILY.is_none()
+                && (native == TypeId::of::<JoltOpeningId>()
+                    || native == TypeId::of::<ComposedOpeningId>())
+        }
+        ComposedOpeningId::FieldInline(_) => {
+            I::EXTERNAL_ID_FAMILY.is_none()
+                && (native == TypeId::of::<FieldInlineOpeningId>()
+                    || native == TypeId::of::<ComposedOpeningId>())
+        }
+        ComposedOpeningId::External(id) => I::EXTERNAL_ID_FAMILY == Some(id.family),
+    }
+}
+
+fn checked_opening_id<F: JoltField, I: ConcreteSumcheck<F>>(
+    native: OpeningIdOf<F, I>,
+) -> Result<ComposedOpeningId, VerifierError> {
+    let id = native.into();
+    checked_member_id::<F, I, _>(id, accepts_opening_id::<F, I>(id))
+}
+
+fn checked_derived_id<F: JoltField, I: ConcreteSumcheck<F>>(
+    native: DerivedIdOf<F, I>,
+) -> Result<VerifierDerivedId, VerifierError> {
+    let id = native.into();
+    let native_type = DerivedIdOf::<F, I>::native_type_id();
+    let accepted = match id {
+        VerifierDerivedId::Jolt(_) => {
+            I::EXTERNAL_ID_FAMILY.is_none() && native_type == TypeId::of::<JoltDerivedId>()
+        }
+        VerifierDerivedId::FieldInline(_) => {
+            I::EXTERNAL_ID_FAMILY.is_none() && native_type == TypeId::of::<FieldInlineDerivedId>()
+        }
+        VerifierDerivedId::External(id) => I::EXTERNAL_ID_FAMILY == Some(id.family),
+    };
+    checked_member_id::<F, I, _>(id, accepted)
+}
+
+fn checked_challenge_id<F: JoltField, I: ConcreteSumcheck<F>>(
+    native: ChallengeIdOf<F, I>,
+) -> Result<VerifierChallengeId, VerifierError> {
+    let id = native.into();
+    let native_type = ChallengeIdOf::<F, I>::native_type_id();
+    let accepted = match id {
+        VerifierChallengeId::Jolt(_) => {
+            I::EXTERNAL_ID_FAMILY.is_none() && native_type == TypeId::of::<JoltChallengeId>()
+        }
+        VerifierChallengeId::FieldInline(_) => {
+            I::EXTERNAL_ID_FAMILY.is_none() && native_type == TypeId::of::<FieldInlineChallengeId>()
+        }
+        VerifierChallengeId::External(id) => I::EXTERNAL_ID_FAMILY == Some(id.family),
+    };
+    checked_member_id::<F, I, _>(id, accepted)
+}
+
+fn checked_member_id<F: JoltField, I: ConcreteSumcheck<F>, C: Debug>(
+    id: C,
+    accepted: bool,
+) -> Result<C, VerifierError> {
+    if !accepted {
+        return Err(stage_claim_failed(
+            I::Symbolic::id(),
+            format!("claim id conversion produced {id:?} outside the member's namespace"),
+        ));
+    }
+    Ok(id)
+}
+
 /// Evaluate the canonical output expression with a per-call derived-value
 /// resolver. Relations can share public computations across terms without
 /// restating the expression or changing opening and challenge resolution.
@@ -347,7 +454,7 @@ pub(crate) fn evaluate_output_expression<F, S>(
     relation: &S,
     output_values: &SumcheckOutputClaims<F, S>,
     challenges: &ConcreteSumcheckChallenges<F, S>,
-    derived: impl FnMut(&DerivedIdOf<F, S>) -> Result<F, VerifierError>,
+    mut derived: impl FnMut(&DerivedIdOf<F, S>) -> Result<F, VerifierError>,
 ) -> Result<F, VerifierError>
 where
     F: JoltField,
@@ -355,16 +462,21 @@ where
 {
     relation.symbolic().output_expression::<F>().try_evaluate(
         |id| {
+            let composite = checked_opening_id::<F, S>(*id)?;
             output_values
                 .resolve_output(id)
-                .ok_or(VerifierError::MissingOpeningClaim { id: (*id).into() })
+                .ok_or(VerifierError::MissingOpeningClaim { id: composite })
         },
         |id| {
+            let composite = checked_challenge_id::<F, S>(*id)?;
             challenges
                 .resolve_challenge(id)
-                .ok_or(VerifierError::MissingStageClaimChallenge { id: (*id).into() })
+                .ok_or(VerifierError::MissingStageClaimChallenge { id: composite })
         },
-        derived,
+        |id| {
+            let _ = checked_derived_id::<F, S>(*id)?;
+            derived(id)
+        },
     )
 }
 
@@ -418,7 +530,9 @@ where
             reason: "present instance is missing its output claims".to_string(),
         }),
         (None, Some(claims)) => Err(match claims.canonical_order().into_iter().next() {
-            Some(opening) => VerifierError::UnexpectedOpeningClaim { id: opening.into() },
+            Some(opening) => VerifierError::UnexpectedOpeningClaim {
+                id: checked_opening_id::<F, I>(opening)?,
+            },
             None => VerifierError::StageClaimSumcheckFailed {
                 stage: format!("{:?}", <I::Symbolic as SymbolicSumcheck>::id()),
                 reason: "output claims supplied for an absent instance".to_string(),
@@ -427,11 +541,10 @@ where
     }
 }
 
-/// Resolve one batch member's produced opening by composite id: downcast the
-/// composite to the member's own opening-id family, then resolve within the
-/// member's claims. A foreign-family or unknown id is a miss (`None`), so the
-/// generated batch-wide alias resolver can chain members across protocol
-/// families. Called by the generated `validate_aliases` per member.
+/// Resolve one batch member's produced opening by composite id. The verifier
+/// checks the variant and family before calling the member's decoder. An id
+/// outside the member's namespace or absent from its claims is a miss (`None`).
+/// Called by the generated `validate_aliases` per member.
 pub fn resolve_member_opening<F, I>(
     claims: &SumcheckOutputClaims<F, I>,
     id: &ComposedOpeningId,
@@ -442,6 +555,9 @@ where
     SumcheckOutputClaims<F, I>: OutputClaims<F, OpeningIdOf<F, I>>,
     OpeningIdOf<F, I>: TryFrom<ComposedOpeningId>,
 {
+    if !accepts_opening_id::<F, I>(*id) {
+        return None;
+    }
     let native = OpeningIdOf::<F, I>::try_from(*id).ok()?;
     claims.resolve_output(&native)
 }
@@ -471,16 +587,18 @@ where
     RelationIdOf<F, I>: Debug,
 {
     for (aliased, source) in I::aliased_output_openings() {
+        let aliased_id = checked_opening_id::<F, I>(aliased)?;
+        let source_id = checked_opening_id::<F, I>(source)?;
         let target = claims
             .resolve_output(&aliased)
-            .ok_or(VerifierError::MissingOpeningClaim { id: aliased.into() })?;
-        let source_value = resolve_source(&source.into())
-            .ok_or(VerifierError::MissingOpeningClaim { id: source.into() })?;
+            .ok_or(VerifierError::MissingOpeningClaim { id: aliased_id })?;
+        let source_value = resolve_source(&source_id)
+            .ok_or(VerifierError::MissingOpeningClaim { id: source_id })?;
         if target != source_value {
             return Err(VerifierError::StageClaimOpeningMismatch {
                 stage: format!("{:?}", member.id()),
-                left: aliased.into(),
-                right: source.into(),
+                left: aliased_id,
+                right: source_id,
             });
         }
     }
@@ -511,6 +629,9 @@ where
         .map(|(id, _)| id)
         .collect();
     let mut provided = claims.canonical_order();
+    for &id in &provided {
+        let _ = checked_opening_id::<F, I>(id)?;
+    }
     if !aliased.is_empty() {
         provided.retain(|id| !aliased.contains(id));
     }
@@ -538,12 +659,14 @@ where
 /// id family's generated `TryFrom` inverses of its `From` embeddings. A foreign
 /// relation's id is the same `MissingStageClaimDerived` miss the hand-written
 /// destructures returned. Family-generic: no protocol ids appear here.
-pub fn project_public<D, P>(id: &D) -> Result<P, VerifierError>
+pub fn project_public<F, I, P>(id: &DerivedIdOf<F, I>) -> Result<P, VerifierError>
 where
-    D: Copy + Into<VerifierDerivedId>,
-    P: TryFrom<D>,
+    F: JoltField,
+    I: ConcreteSumcheck<F>,
+    P: TryFrom<DerivedIdOf<F, I>>,
 {
-    P::try_from(*id).map_err(|_| VerifierError::MissingStageClaimDerived { id: (*id).into() })
+    let composite = checked_derived_id::<F, I>(*id)?;
+    P::try_from(*id).map_err(|_| VerifierError::MissingStageClaimDerived { id: composite })
 }
 
 /// Wrap a point-geometry failure in the uniform stage error, keyed by the

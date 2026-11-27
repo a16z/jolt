@@ -113,7 +113,7 @@ impl<F: JoltField> ConcreteSumcheck<F> for FieldRegistersClaimReduction<F> {
         output_points: &FieldRegistersClaimReductionOutputClaims<Vec<F>>,
         _challenges: &FieldRegistersClaimReductionChallenges<F>,
     ) -> Result<F, VerifierError> {
-        match project_public(id)? {
+        match project_public::<F, Self, _>(id)? {
             // The reduced openings share one opening point; bind it against the
             // low product remainder challenges (`tau_low`) — literally the
             // instruction claim reduction's `EqSpartan` derivation.

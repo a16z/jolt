@@ -1,4 +1,7 @@
 //! Shared claim and expression types for Jolt protocols.
+//!
+//! Exhaustive matches on [`ComposedOpeningId`](protocols::composed::ComposedOpeningId)
+//! need an `External` arm. Proof encoding and the transcript are unchanged.
 
 // In the jolt-verifier runtime closure: stricter panic and unsafe discipline
 // than the workspace lints (specs/verifier-closure-lints.md).

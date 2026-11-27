@@ -126,8 +126,11 @@ fn custom_output_ids_order_resolve_and_construct() {
         virtual_opening(producer, VirtualPolynomial::Tagged(true)),
         committed_opening(producer, CommittedPolynomial::Indexed(0)),
     ];
-    let values = [11, 13, 17, 19, 23, 29].map(Fr::from_u64);
-    let fixture = expected.iter().zip(values);
+    let [value, first, second, optional, tagged, committed] =
+        [11, 13, 17, 19, 23, 29].map(Fr::from_u64);
+    let fixture = expected
+        .iter()
+        .zip([value, first, second, optional, tagged, committed]);
     let claims = Produced::<Fr>::from_opening_values(|id| {
         fixture
             .clone()
@@ -135,6 +138,16 @@ fn custom_output_ids_order_resolve_and_construct() {
     })
     .expect("fixture supplies every required opening");
 
+    assert_eq!(
+        claims,
+        Produced {
+            value,
+            indexed: vec![first, second],
+            optional: Some(optional),
+            tagged,
+            committed: vec![committed],
+        }
+    );
     assert_eq!(claims.canonical_order(), expected);
     for (id, value) in fixture {
         assert_eq!(claims.resolve_output(id), Some(value));
@@ -143,6 +156,27 @@ fn custom_output_ids_order_resolve_and_construct() {
         claims.resolve_output(&virtual_opening(producer, VirtualPolynomial::Indexed(2))),
         None
     );
+
+    let [value_id, indexed_id, _, optional_id, tagged_id, committed_id] = &expected;
+    let absent = Produced::<Fr>::from_opening_values(|id| {
+        [(value_id, value), (tagged_id, tagged)]
+            .into_iter()
+            .find_map(|(key, value)| (key == id).then_some(value))
+    })
+    .expect("fixture supplies both required openings");
+    assert_eq!(
+        absent,
+        Produced {
+            value,
+            indexed: Vec::new(),
+            optional: None,
+            tagged,
+            committed: Vec::new(),
+        }
+    );
+    for id in [indexed_id, optional_id, committed_id] {
+        assert_eq!(absent.resolve_output(id), None);
+    }
     assert_eq!(
         Produced::<Fr>::from_opening_values(|_| None),
         Err(MissingOpeningValue {

@@ -144,7 +144,7 @@ where
 }
 
 #[cfg(all(test, feature = "field-inline"))]
-#[expect(clippy::unwrap_used)]
+#[expect(clippy::unwrap_used, clippy::panic)]
 #[expect(
     clippy::as_conversions,
     reason = "tests use plain arithmetic on fixture data"
@@ -255,7 +255,7 @@ mod field_inline_tests {
                     inputs.resolve_input(&(*id).into()).unwrap_or_else(|| fr(0))
                 }
                 ComposedOpeningId::FieldInline(id) => resolve_field_inline(id),
-                ComposedOpeningId::External(_) => fr(0),
+                ComposedOpeningId::External(_) => panic!("unexpected external opening"),
             },
             |_| fr(0),
             |id| match id {

@@ -89,12 +89,15 @@
 //! - `OpeningId: PartialEq + Debug` is a struct with accessible fields
 //!   `polynomial: PolynomialId` and `relation: RelationId`. The derives build it
 //!   with a struct literal and match it to get the index of a `Vec` leaf.
+//!   Distinct opening cells within one resolver must have distinct `OpeningId`s.
 //! - `RelationId` has a variant for each `#[relation(Rel)]` and `from = Rel`.
 //! - `PolynomialId::Virtual` wraps a `VirtualPolynomial` variant, and
 //!   `PolynomialId::Committed` wraps a `CommittedPolynomial` variant. Use the
 //!   variant arity from the field grammar above.
 //! - `ChallengeId: PartialEq` implements `From<S>` for the type `S` of each
-//!   path named by a field's `#[challenge(..)]`.
+//!   path named by a field's `#[challenge(..)]`. Distinct challenge fields within
+//!   one resolver must convert to distinct `ChallengeId`s, including when their
+//!   source types `S` differ.
 //!
 //! Using these structs as a relation's claims additionally requires the id
 //! bounds and composite conversions of

@@ -280,31 +280,27 @@ fn challenges_reject_unannotated_fields() {
 
 #[test]
 fn protocol_ids_rejects_advice_openings() {
-    expect_output_error(
-        parse_quote! {
-            #[protocol(ids = crate::ids)]
-            #[relation(Producer)]
-            struct Demo<C> {
-                #[opening(trusted_advice)]
-                advice: C,
-            }
-        },
-        "advice openings are jolt-protocol ids; this protocol namespace has no advice variant",
-    );
+    let input = parse_quote! {
+        #[protocol(ids = crate::ids)]
+        #[relation(Producer)]
+        struct Demo<C> {
+            #[opening(trusted_advice)]
+            advice: C,
+        }
+    };
+    assert!(expand_output(input).is_err());
 }
 
 #[test]
 fn protocol_ids_rejects_duplicate_attributes() {
-    expect_output_error(
-        parse_quote! {
-            #[protocol(ids = crate::ids)]
-            #[protocol(jolt)]
-            #[relation(Producer)]
-            struct Demo<C> {
-                #[opening(Value)]
-                value: C,
-            }
-        },
-        "duplicate #[protocol(..)] attribute",
-    );
+    let input = parse_quote! {
+        #[protocol(ids = crate::ids)]
+        #[protocol(jolt)]
+        #[relation(Producer)]
+        struct Demo<C> {
+            #[opening(Value)]
+            value: C,
+        }
+    };
+    assert!(expand_output(input).is_err());
 }

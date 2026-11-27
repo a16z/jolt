@@ -105,7 +105,7 @@ impl<F: JoltField> ConcreteSumcheck<F> for FieldRegistersValEvaluation<F> {
         output_points: &FieldRegistersValEvaluationOutputClaims<Vec<F>>,
         _challenges: &NoChallenges<F>,
     ) -> Result<F, VerifierError> {
-        match project_public(id)? {
+        match project_public::<F, Self, _>(id)? {
             // Own cycle sub-point first, upstream field-register read/write cycle second —
             // literally the ordinary `RegistersValEvaluation` `LtCycle` derivation at the
             // field-inline geometry (the spec's `Lt(r_field_val.cycle, r_field_rw.cycle)`).
