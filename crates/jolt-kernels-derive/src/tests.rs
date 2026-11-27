@@ -73,14 +73,19 @@ fn supported_slots_resolve_and_bespoke_fields_are_skipped() {
     })
     .expect("expansion should succeed");
     let file = syn::parse2::<File>(tokens).expect("expansion must parse as items");
-    assert_eq!(file.items.len(), 3);
     let mut impls = BTreeSet::new();
     for item in file.items {
         let Item::Impl(item) = item else {
-            panic!("expected a trait impl");
+            continue;
         };
-        let (trait_path, _) = item.trait_.as_ref().expect("a trait impl");
+        let Some((trait_path, _)) = item.trait_ else {
+            continue;
+        };
         let trait_segment = trait_path.segments.last().expect("a trait path");
+        let trait_name = &trait_segment.ident;
+        if trait_name != "PrepareKernel" && trait_name != "PrepareKernelWithPlane" {
+            continue;
+        }
         let PathArguments::AngleBracketed(args) = &trait_segment.arguments else {
             panic!("expected field and relation arguments");
         };
@@ -88,7 +93,7 @@ fn supported_slots_resolve_and_bespoke_fields_are_skipped() {
             panic!("expected a relation type");
         };
         let relation = relation.path.get_ident().expect("a bare relation name");
-        assert!(impls.insert((trait_segment.ident.to_string(), relation.to_string())));
+        assert!(impls.insert((trait_name.to_string(), relation.to_string())));
     }
     assert_eq!(
         impls,

@@ -26,6 +26,18 @@ use jolt_transcript::{protocol_tag, prover_transcript, Keccak};
 use jolt_verifier::stages::relations::{ConcreteSumcheck, SumcheckBatch};
 use jolt_verifier::VerifierError;
 
+#[cfg(feature = "allocative")]
+#[test]
+fn heap_snapshot_accepts_a_borrowed_session_guard() {
+    use std::sync::Mutex;
+
+    use jolt_prover::{driver::mid_stage_flamegraph, ProofSession};
+
+    let session = Mutex::new(ProofSession::default());
+    let guard = session.lock().unwrap();
+    mid_stage_flamegraph("prepared", &guard, |_| {});
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, InputClaims)]
 struct Inputs<C> {
     #[opening(RamAddress, from = SpartanOuter)]

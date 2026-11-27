@@ -25,6 +25,8 @@
 use allocative::{Allocative, FlameGraphBuilder};
 use jolt_claims::SymbolicSumcheck;
 use jolt_field::JoltField;
+#[cfg(feature = "allocative")]
+use jolt_kernels::ProofSession;
 use jolt_kernels::{
     KernelContext, PrepareKernel, PrepareKernelWithPlane, ProverInputs, SumcheckKernel,
     SumcheckKernelError, WitnessPlane,
@@ -285,7 +287,18 @@ where
 #[cfg(feature = "allocative")]
 pub fn mid_stage_flamegraph(
     label: &str,
-    session: &impl DriverState,
+    session: &ProofSession,
+    visit_members: impl FnOnce(&mut FlameGraphBuilder),
+) {
+    __mid_stage_flamegraph_state(label, session, visit_members);
+}
+
+/// Capture the state, member kernels, and group owners of a generated driver.
+#[cfg(feature = "allocative")]
+#[doc(hidden)]
+pub fn __mid_stage_flamegraph_state<S: DriverState>(
+    label: &str,
+    session: &S,
     visit_members: impl FnOnce(&mut FlameGraphBuilder),
 ) {
     jolt_profiling::capture_heap_snapshot(label, |snapshot| {
@@ -587,7 +600,7 @@ macro_rules! __stage_member {
 #[macro_export]
 macro_rules! __stage_flame {
     ($label:expr, $session:expr, $groups:expr, [$($presence:ident $member:ident),+]) => {
-        $crate::driver::mid_stage_flamegraph($label, $session, |__fg| {
+        $crate::driver::__mid_stage_flamegraph_state($label, $session, |__fg| {
             $($crate::__stage_flame!(visit $presence $member, __fg);)+
             for __group in $groups {
                 __fg.visit_root(&**__group);
@@ -641,7 +654,15 @@ macro_rules! __stage_shape_check {
 ///
 /// A batch with custom opening order can pass
 /// `curate = |batch, claims, points| { /* return the scalar list */ },`
-/// after the callback name.
+/// after the callback name. The returned scalars must match the values and
+/// order that the stage verifier absorbs. The driver passes the scalars to
+/// `recorder.finish` as returned. The shape and final-claim checks can both
+/// pass with an incorrect scalar order.
+///
+/// Use one shared helper on both sides. For example, the stage 6b driver in
+/// `crates/jolt-prover/src/stages/drivers.rs` and `append_opening_claims` in
+/// `crates/jolt-verifier/src/stages/stage6b/verify.rs` both call
+/// [`stage6b_opening_values`](jolt_verifier::stages::stage6b::stage6b_opening_values).
 ///
 /// ```no_run
 /// use jolt_field::JoltField;

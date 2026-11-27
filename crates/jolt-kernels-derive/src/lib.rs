@@ -5,9 +5,12 @@
 //! `Box<dyn PrepareKernelWithPlane<F, R, P, S>>` for a custom witness plane
 //! or state. The proof state `S` defaults to `ProofSession`.
 //!
-//! The derive skips fields whose type names neither trait, including slots
-//! spelled with a type alias or a renamed import. A wrapper or an extra
-//! object bound on a named slot produces an error at the field.
+//! The derive skips field types whose tokens contain neither `PrepareKernel`
+//! nor `PrepareKernelWithPlane`. Any field type whose tokens contain the
+//! identifier `PrepareKernelWithPlane` is treated as a plane slot, regardless
+//! of what the identifier resolves to. Import an unrelated type with that name
+//! under a different name and use that name in the field. A wrapper or an extra
+//! object bound on a slot produces an error at the field.
 //!
 //! The impls reuse the struct's generics and where clause. They refer to the
 //! kernel crate as `::jolt_kernels` unless the struct specifies another path
