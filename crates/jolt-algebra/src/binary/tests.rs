@@ -213,14 +213,24 @@ fn concrete_accumulator_types() {
 
 #[test]
 fn f128_word_products_match_full_polynomial_products() {
-    let one = F128::from_raw(1);
-    for bit in 0..64 {
-        let word = 1u64 << bit;
-        let expected = u128::from(word);
-        assert_eq!(one.mul_word(word).to_raw(), expected);
-        let mut single = F128Accumulator::default();
-        single.fmadd_word(one, word);
-        assert_eq!(single.reduce().to_raw(), expected);
+    let top = F128::from_raw(1 << 127);
+    let top_square = 0xc000_0000_0000_0000_0000_0000_0000_1067;
+    for shift in [0, 64] {
+        let field = F128::from_raw(1u128 << shift);
+        for bit in 0..64 {
+            let word = 1u64 << bit;
+            let expected = u128::from(word) << shift;
+            assert_eq!(field.mul_word(word).to_raw(), expected);
+
+            let mut single = F128Accumulator::default();
+            single.fmadd_word(field, word);
+            assert_eq!(single.reduce().to_raw(), expected);
+
+            let mut mixed = F128Accumulator::default();
+            mixed.fmadd(top, top);
+            mixed.fmadd_word(field, word);
+            assert_eq!(mixed.reduce().to_raw(), top_square ^ expected);
+        }
     }
 
     let mut rng = ChaCha20Rng::seed_from_u64(0x776f_7264_0012);
@@ -241,7 +251,6 @@ fn f128_word_products_match_full_polynomial_products() {
             expected_sum ^= expected;
         }
     }
-    let top = F128::from_raw(1 << 127);
     let mut other = F128Accumulator::default();
     other.fmadd(top, F128::from_raw(2));
     other.add(F128::from_raw(1));

@@ -8,7 +8,7 @@ thread_local! {
 // SAFETY: This module supplies the sole definition of the ABI symbol in each test binary.
 #[unsafe(no_mangle)]
 extern "Rust" fn __jolt_f128_mul(a: u128, mut b: u128) -> u128 {
-    CALLS.set(CALLS.get() + 1);
+    CALLS.set(CALLS.get().wrapping_add(1));
     let mut a = F128::from_raw(a);
     let mut product = 0;
     while b != 0 {

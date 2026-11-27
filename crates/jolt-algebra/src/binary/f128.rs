@@ -128,7 +128,7 @@ impl F128 {
                             && external_multiply(a, b) == expected
                     })
                 }),
-                "f128-external-mul provider failed its known-answer self-test"
+                "F128 multiplication self-test failed for f128-external-mul"
             );
             Self(external_multiply(self.0, other.0))
         }

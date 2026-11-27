@@ -10,7 +10,7 @@ extern "Rust" fn __jolt_f128_mul(a: u128, b: u128) -> u128 {
 }
 
 #[test]
-#[should_panic(expected = "f128-external-mul provider failed its known-answer self-test")]
+#[should_panic(expected = "f128-external-mul")]
 fn f128_rejects_wrapping_integer_multiplication() {
     let _ = F128::from_raw(1 << 127) * F128::from_raw(2);
 }

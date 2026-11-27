@@ -68,4 +68,22 @@ mod tests {
         F128::fold_adjacent_assign(&mut data, F128::from_raw(2));
         assert_eq!(data.map(F128::to_raw), [5, 14, 2, 4, 7]);
     }
+
+    #[test]
+    fn butterflies_and_fold_use_full_width_scalars() {
+        let [zero, x, scalar] = [0, 2, 1u128 << 127].map(F128::from_raw);
+        assert_eq!((scalar * x).to_raw(), 0x87);
+
+        let (mut top, mut bot) = ([zero], [x]);
+        F128::butterfly_assign(&mut top, &mut bot, scalar);
+        assert_eq!((top[0].to_raw(), bot[0].to_raw()), (0x87, 0x85));
+
+        let (mut top, mut bot) = ([zero], [x]);
+        F128::transpose_butterfly_assign(&mut top, &mut bot, scalar);
+        assert_eq!((top[0].to_raw(), bot[0].to_raw()), (2, 0x85));
+
+        let mut data = [zero, x];
+        F128::fold_adjacent_assign(&mut data, scalar);
+        assert_eq!(data[0].to_raw(), 0x87);
+    }
 }
