@@ -4,16 +4,21 @@ use jolt_field::Field;
 
 use crate::error::SumcheckError;
 
-/// The degree bound of every round of a sumcheck, in round order. Round `j`'s
-/// polynomial has degree at most `degrees()[j]`: the verifier rejects a
-/// longer one, and the round's proof of work is priced at that degree.
+/// The degree bounds of a sumcheck in round order. The verifier checks each
+/// round polynomial against its bound and prices proof of work at that bound.
 ///
 /// A batch's schedule is derived from public data only:
 /// [`batched`](Self::batched) takes each member's activation offset and its
 /// declared per-round degrees. The prover and verifier use the same schedule.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DegreeSchedule {
-    degrees: Vec<usize>,
+    bounds: DegreeBounds,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DegreeBounds {
+    Uniform { num_rounds: usize, degree: usize },
+    PerRound(Vec<usize>),
 }
 
 /// One batch member's contribution to a [`DegreeSchedule`]: its activation
@@ -30,10 +35,10 @@ pub struct MemberDegrees {
 }
 
 impl DegreeSchedule {
-    /// `num_rounds` rounds at the same degree bound.
+    /// `num_rounds` rounds at the same degree bound, without allocating.
     pub fn uniform(num_rounds: usize, degree: usize) -> Self {
         Self {
-            degrees: vec![degree; num_rounds],
+            bounds: DegreeBounds::Uniform { num_rounds, degree },
         }
     }
 
@@ -50,11 +55,17 @@ impl DegreeSchedule {
     /// leave the batch, and [`SumcheckError::MemberRoundDegreeAboveBound`] if a
     /// member declares a round above its own degree bound.
     /// [`SumcheckError::DegreeOverflow`] if the coefficient count overflows.
+    /// [`SumcheckError::ScheduleAllocationFailed`] if the round bounds cannot
+    /// be allocated.
     pub fn batched<F: Field>(
         num_rounds: usize,
         members: impl IntoIterator<Item = MemberDegrees>,
     ) -> Result<Self, SumcheckError<F>> {
-        let mut degrees = vec![1; num_rounds];
+        let mut degrees = Vec::new();
+        degrees
+            .try_reserve_exact(num_rounds)
+            .map_err(|_| SumcheckError::ScheduleAllocationFailed { rounds: num_rounds })?;
+        degrees.resize(num_rounds, 1);
         for (member, described) in members.into_iter().enumerate() {
             let offset = described.offset;
             let rounds = described.round_degrees.len();
@@ -87,30 +98,48 @@ impl DegreeSchedule {
                 *slot = (*slot).max(degree);
             }
         }
-        let schedule = Self { degrees };
+        let first = degrees.first().copied().unwrap_or(0);
+        let schedule = if degrees.iter().all(|&degree| degree == first) {
+            Self::uniform(num_rounds, first)
+        } else {
+            Self {
+                bounds: DegreeBounds::PerRound(degrees),
+            }
+        };
         schedule.validate()?;
         Ok(schedule)
     }
 
     /// The number of rounds.
     pub fn num_rounds(&self) -> usize {
-        self.degrees.len()
+        match &self.bounds {
+            DegreeBounds::Uniform { num_rounds, .. } => *num_rounds,
+            DegreeBounds::PerRound(degrees) => degrees.len(),
+        }
     }
 
     /// The degree bounds in round order.
-    pub fn degrees(&self) -> &[usize] {
-        &self.degrees
+    pub fn degrees(&self) -> impl Iterator<Item = usize> + '_ {
+        let (uniform, per_round) = match &self.bounds {
+            DegreeBounds::Uniform { num_rounds, degree } => {
+                (std::iter::repeat_n(*degree, *num_rounds), &[][..])
+            }
+            DegreeBounds::PerRound(degrees) => (std::iter::repeat_n(0, 0), degrees.as_slice()),
+        };
+        uniform.chain(per_round.iter().copied())
     }
 
-    /// The largest round degree bound, or 0 for a schedule with no rounds.
+    /// The largest round degree bound. An empty uniform schedule retains its
+    /// declared bound for proof-of-work pricing.
     pub fn max_degree(&self) -> usize {
-        self.degrees.iter().copied().max().unwrap_or(0)
+        match &self.bounds {
+            DegreeBounds::Uniform { degree, .. } => *degree,
+            DegreeBounds::PerRound(degrees) => degrees.iter().copied().max().unwrap_or(0),
+        }
     }
 
     pub(crate) fn is_uniform(&self) -> bool {
-        self.degrees
-            .first()
-            .is_none_or(|first| self.degrees.iter().all(|degree| degree == first))
+        matches!(self.bounds, DegreeBounds::Uniform { .. })
     }
 
     /// Checks every round is provable: degree at least 1 and a representable
@@ -121,7 +150,12 @@ impl DegreeSchedule {
     /// [`SumcheckError::ZeroBatchDegree`] or [`SumcheckError::DegreeOverflow`]
     /// if any round has an invalid degree.
     pub(crate) fn validate<F: Field>(&self) -> Result<(), SumcheckError<F>> {
-        for &degree in &self.degrees {
+        let count = if self.is_uniform() {
+            1
+        } else {
+            self.num_rounds()
+        };
+        for degree in self.degrees().take(count) {
             if degree == 0 {
                 return Err(SumcheckError::ZeroBatchDegree {
                     max_num_vars: self.num_rounds(),

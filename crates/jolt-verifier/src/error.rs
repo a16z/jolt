@@ -100,6 +100,14 @@ pub enum VerifierError {
     #[error("stage {stage} sumcheck verification failed: {reason}")]
     StageClaimSumcheckFailed { stage: String, reason: String },
 
+    #[error("stage {stage} sumcheck member {member} declares {expected} rounds but provides {got} degree bounds")]
+    BatchMemberRoundDegreeCountMismatch {
+        stage: String,
+        member: &'static str,
+        expected: usize,
+        got: usize,
+    },
+
     #[error("stage {stage:?} public claim construction failed: {reason}")]
     StageClaimPublicInputFailed {
         stage: JoltRelationId,

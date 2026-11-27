@@ -89,6 +89,10 @@ pub enum SumcheckError<F: Field> {
     #[error("sumcheck degree {degree} cannot be represented with its coefficient count")]
     DegreeOverflow { degree: usize },
 
+    /// The verifier or prover could not allocate per-round schedule data.
+    #[error("could not allocate a sumcheck schedule for {rounds} rounds")]
+    ScheduleAllocationFailed { rounds: usize },
+
     /// A round polynomial encoded in compressed form had fewer than two
     /// coefficients, so there is no linear term to omit. Any valid
     /// compressed sumcheck round polynomial has degree ≥ 1.
@@ -292,8 +296,8 @@ pub enum SumcheckError<F: Field> {
     #[error("equality-factored sumcheck needs at least one round")]
     EqFactoredZeroRounds,
 
-    /// A single-instance round carries the wrong number of wire coefficients:
-    /// every round sends exactly the instance's degree bound of them.
+    /// A round encoded with an exact width carries the wrong number of wire
+    /// coefficients. This applies to single instances and non-uniform batches.
     #[error("round {round}: expected {expected} wire coefficients, got {got}")]
     WrongRoundWidth {
         round: usize,

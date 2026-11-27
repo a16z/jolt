@@ -166,6 +166,10 @@ impl<F: Field, C> SumcheckProof<F, C> {
 
     /// Verifies a compressed Boolean-hypercube proof using the public
     /// per-round degree bounds for the batch and its combined claim.
+    ///
+    /// The caller must check the returned [`EvaluationClaim`] against the
+    /// polynomial oracle, even for an empty batch. See
+    /// [`crate::BatchPrelude::member_output_scale`] for the batched oracle.
     pub fn verify_compressed_scheduled<T>(
         &self,
         degrees: &DegreeSchedule,
@@ -227,6 +231,9 @@ impl<F: Field, C> SumcheckProof<F, C> {
 
     /// Checks public consistency for a committed proof using the batch's
     /// per-round degree bounds, then absorbs the committed output claims.
+    ///
+    /// The caller must verify the hidden-scalar relations afterward. See
+    /// [`Self::verify_committed_consistency`].
     pub fn verify_committed_consistency_scheduled<T>(
         &self,
         degrees: &DegreeSchedule,

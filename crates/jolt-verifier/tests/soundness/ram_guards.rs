@@ -132,7 +132,7 @@ fn verify_address_witness(
     let (batch, coefficients) =
         sumchecks.begin_batch(&input, &challenges, &mut recorder, &mut probe)?;
     let mut bindings = Vec::new();
-    for (round, &degree) in batch.degree_schedule().degrees().iter().enumerate() {
+    for (round, degree) in batch.degree_schedule().degrees().enumerate() {
         let samples: Vec<_> =
             (0..=degree as u64)
                 .map(|sample| {

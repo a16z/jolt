@@ -21,7 +21,7 @@ use jolt_field::Field;
 use jolt_transcript::ProverTranscript;
 use jolt_transcript::{grind_bits_for_loss, FieldTranscript, SECURITY_BITS};
 
-use crate::error::SumcheckError;
+use crate::{DegreeSchedule, SumcheckError};
 
 /// Proof-of-work difficulty for a round whose polynomial has degree at most
 /// `degree`, with challenges drawn by [`FieldTranscript::challenge`].
@@ -63,19 +63,20 @@ impl<'a> RoundNonces<'a> {
 
     /// Accepts one nonce for each scheduled round with positive difficulty.
     pub(crate) fn scheduled<F: Field, T: FieldTranscript<F>>(
-        degrees: &[usize],
+        degrees: &DegreeSchedule,
         nonces: &'a [u64],
     ) -> Result<Self, SumcheckError<F>> {
+        let rounds = degrees.num_rounds();
+        let mut pricing = Vec::new();
+        pricing
+            .try_reserve_exact(rounds)
+            .map_err(|_| SumcheckError::ScheduleAllocationFailed { rounds })?;
         let mut expected = 0;
-        let pricing = degrees
-            .iter()
-            .map(|&degree| {
-                let bits = round_pow_bits::<F, T>(degree)?;
-                let index = expected;
-                expected += usize::from(bits > 0);
-                Ok((bits, index))
-            })
-            .collect::<Result<_, SumcheckError<F>>>()?;
+        for degree in degrees.degrees() {
+            let bits = round_pow_bits::<F, T>(degree)?;
+            pricing.push((bits, expected));
+            expected += usize::from(bits > 0);
+        }
         Self::with_pricing(NoncePricing::Scheduled(pricing), expected, nonces)
     }
 

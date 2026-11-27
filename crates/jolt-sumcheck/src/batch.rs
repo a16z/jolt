@@ -35,6 +35,13 @@ pub struct BatchMember<F> {
 /// The computed head of a batched sumcheck: the present members (declaration
 /// order), the combined claim, and the batch dimensions.
 ///
+/// # Construction
+///
+/// The private degree schedule prevents struct literals and struct updates.
+/// Use [`Self::try_new`] for uniform bounds and [`Self::try_new_scheduled`]
+/// for per-round bounds. Changing the public scalar dimensions after
+/// construction can cause [`SumcheckError::BatchScheduleMismatch`].
+///
 /// # Padding rules
 ///
 /// Write `n = max_num_vars` and `W = [offset, offset + rounds)` for a member's
@@ -88,12 +95,17 @@ impl<F: Field> BatchPrelude<F> {
     /// typed error.
     #[expect(
         clippy::expect_used,
-        reason = "legacy constructor retained for generated in-repo callers; external callers use try_new"
+        reason = "the compatibility constructor panics on invalid dimensions as documented"
     )]
     pub fn new(members: Vec<BatchMember<F>>, max_num_vars: usize, max_degree: usize) -> Self {
         Self::try_new(members, max_num_vars, max_degree).expect("invalid sumcheck batch prelude")
     }
 
+    /// Combine the members' claims using one public degree bound for all rounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error for invalid batch dimensions or member windows.
     pub fn try_new(
         members: Vec<BatchMember<F>>,
         max_num_vars: usize,
@@ -203,9 +215,7 @@ impl<F: Field> BatchPrelude<F> {
         validate_batch_dimensions(&self.members, self.max_num_vars, self.max_degree)?;
         let scheduled_rounds = self.degrees.num_rounds();
         let scheduled_degree = self.degrees.max_degree();
-        if self.max_num_vars != scheduled_rounds
-            || (scheduled_rounds != 0 && self.max_degree != scheduled_degree)
-        {
+        if self.max_num_vars != scheduled_rounds || self.max_degree != scheduled_degree {
             return Err(SumcheckError::BatchScheduleMismatch {
                 rounds: self.max_num_vars,
                 degree: self.max_degree,
@@ -302,6 +312,18 @@ mod tests {
             rounds,
             offset,
         }
+    }
+
+    #[test]
+    fn checked_uniform_constructor_accepts_a_large_batch_without_members() {
+        let result = BatchPrelude::<F>::try_new(Vec::new(), usize::MAX, 1);
+        assert!(matches!(
+            result,
+            Ok(prelude)
+                if prelude.members.is_empty()
+                    && prelude.degree_schedule().num_rounds() == usize::MAX
+                    && prelude.degree_schedule().max_degree() == 1
+        ));
     }
 
     #[test]

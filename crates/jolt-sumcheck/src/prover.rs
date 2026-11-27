@@ -229,8 +229,7 @@ where
     let max_num_vars = prelude.max_num_vars;
 
     let degrees = prelude.degree_schedule();
-    let uniform = degrees.is_uniform();
-    let pad_rounds = R::PAD_SCHEDULED_ROUNDS && !uniform;
+    let pad_rounds = R::PAD_SCHEDULED_ROUNDS && !degrees.is_uniform();
     let mut running_claim = prelude.claimed_sum;
     let mut challenges = Vec::with_capacity(max_num_vars);
     // Each active member's not-yet-delivered previous-round challenge: filled
@@ -254,7 +253,7 @@ where
         })
         .collect();
 
-    for (round, &degree) in degrees.degrees().iter().enumerate() {
+    for (round, degree) in degrees.degrees().enumerate() {
         let _round_span = tracing::info_span!("sumcheck_round", round).entered();
 
         let mut batched_coefficients = vec![F::zero(); degree + 1];
@@ -301,19 +300,15 @@ where
                 .message
                 .as_ref()
                 .ok_or(SumcheckError::MissingRoundMessage { member: item.index })?;
-            let poly_degree = UnivariatePolynomial::degree(poly);
-            if poly_degree > degree
-                && (uniform
-                    || poly
-                        .coefficients()
-                        .iter()
-                        .skip(degree + 1)
-                        .any(|coefficient| !coefficient.is_zero()))
+            if let Some(got) = poly
+                .coefficients()
+                .iter()
+                .enumerate()
+                .skip(degree + 1)
+                .rfind(|(_, coefficient)| !coefficient.is_zero())
+                .map(|(index, _)| index)
             {
-                return Err(SumcheckError::DegreeBoundExceeded {
-                    got: poly_degree,
-                    max: degree,
-                });
+                return Err(SumcheckError::DegreeBoundExceeded { got, max: degree });
             }
             let out_of_range = || SumcheckError::RoundMemberIndexOutOfRange {
                 member: item.index,

@@ -116,6 +116,10 @@ impl SumcheckVerifier {
     /// schedule for the width checks and proof-of-work pricing. For a uniform
     /// schedule, the prover can choose each round's width up to the bound.
     /// Non-uniform schedules require exactly the scheduled widths.
+    ///
+    /// The caller must check the returned [`EvaluationClaim`] against the
+    /// polynomial oracle, even for an empty batch. See
+    /// [`crate::BatchPrelude::member_output_scale`] for the batched oracle.
     pub fn verify_compressed_scheduled<F, T>(
         claimed_sum: F,
         degrees: &DegreeSchedule,
@@ -138,7 +142,7 @@ impl SumcheckVerifier {
         }
         let BooleanHypercube = domain;
         Self::check_round_count(degrees.num_rounds(), proof.round_polynomials.len())?;
-        for (round, (poly, &degree)) in proof
+        for (round, (poly, degree)) in proof
             .round_polynomials
             .iter()
             .zip(degrees.degrees())
@@ -153,14 +157,8 @@ impl SumcheckVerifier {
                 });
             }
         }
-        let pow = RoundNonces::scheduled::<F, T>(degrees.degrees(), &proof.pow_nonces)?;
-        Self::reduce_compressed(
-            claimed_sum,
-            degrees.degrees().iter().copied(),
-            proof,
-            pow,
-            transcript,
-        )
+        let pow = RoundNonces::scheduled::<F, T>(degrees, &proof.pow_nonces)?;
+        Self::reduce_compressed(claimed_sum, degrees.degrees(), proof, pow, transcript)
     }
 
     fn check_round_count<F: Field>(expected: usize, got: usize) -> Result<(), SumcheckError<F>> {
@@ -238,6 +236,9 @@ impl SumcheckVerifier {
     /// Checks committed rounds against their public per-round degree bounds
     /// and derives their challenges. The transcript must support committed
     /// proofs without proof-of-work nonces.
+    ///
+    /// The caller must verify the hidden-scalar relations after checking public
+    /// consistency. See [`crate::SumcheckProof::verify_committed_consistency`].
     pub fn verify_committed_round_consistency_scheduled<F, T, C>(
         degrees: &DegreeSchedule,
         round_proofs: &[CommittedRound<C>],
@@ -250,7 +251,7 @@ impl SumcheckVerifier {
     {
         degrees.validate()?;
         Self::check_round_count(degrees.num_rounds(), round_proofs.len())?;
-        Self::verify_committed_rounds(degrees.degrees().iter().copied(), round_proofs, transcript)
+        Self::verify_committed_rounds(degrees.degrees(), round_proofs, transcript)
     }
 
     fn verify_committed_rounds<F, T, C>(

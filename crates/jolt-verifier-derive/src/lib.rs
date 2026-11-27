@@ -458,10 +458,22 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                 plan.is_option,
                 &[(&member_ident, quote!(self.#id))],
                 quote! {
+                    let __rounds = __member.rounds();
+                    let __round_degrees = __member.round_degrees();
+                    if __round_degrees.len() != __rounds {
+                        return ::core::result::Result::Err(
+                            #krate::VerifierError::BatchMemberRoundDegreeCountMismatch {
+                                stage: #base_lit.to_string(),
+                                member: ::core::stringify!(#id),
+                                expected: __rounds,
+                                got: __round_degrees.len(),
+                            },
+                        );
+                    }
                     __members.push(::jolt_sumcheck::MemberDegrees {
                         offset: __member.instance_point_offset(__max_num_vars)?,
                         degree: __member.degree(),
-                        round_degrees: __member.round_degrees(),
+                        round_degrees: __round_degrees,
                     });
                 },
             )
@@ -728,12 +740,6 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
         }
     };
 
-    // Soundness ordering: because the batching coefficients are squeezed here
-    // (before the consistency rounds) and no claim scalars are absorbed, the
-    // caller MUST have already absorbed commitments to those claim scalars into
-    // the transcript before invoking this driver. Without that prior binding a
-    // malicious prover could choose its claim openings adaptively after seeing
-    // the batching challenge.
     let verify_zk_method = {
         // Draw one batching coefficient per present member (ZK path): no claimed sums
         // are absorbed, so only the coefficients are recorded, in declaration order.
@@ -752,6 +758,13 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
 
         quote! {
             /// Verify committed sumcheck consistency for a constant-extension batch.
+            ///
+            /// Before calling this method, absorb the commitments to the input
+            /// claims into the transcript. The driver draws batching coefficients
+            /// without absorbing the claims, which must already be bound so the
+            /// prover cannot choose them after seeing the coefficients.
+            /// The caller must then verify the hidden-scalar relations. See
+            /// [`jolt_sumcheck::SumcheckProof::verify_committed_consistency_scheduled`].
             ///
             /// For a field that requires zero extension, return
             /// `ProtocolAxisUnimplemented` before accessing the transcript.

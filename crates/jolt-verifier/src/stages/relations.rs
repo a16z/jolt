@@ -131,7 +131,11 @@ where
         self.symbolic().degree()
     }
 
-    /// The declared degree bounds in the instance's round order.
+    /// The declared degree bounds in the instance's round order, with exactly
+    /// [`Self::rounds`] entries. Derive each bound from verifier-approved
+    /// statement data. Each bound must be at most [`Self::degree`] and cover
+    /// the honest round polynomial for every assignment of the earlier
+    /// challenges. See [`SymbolicSumcheck::round_degree`].
     fn round_degrees(&self) -> Vec<usize> {
         let symbolic = self.symbolic();
         (0..self.rounds())
@@ -1261,8 +1265,9 @@ mod sumcheck_batch_derive_tests {
 #[expect(clippy::unwrap_used)]
 mod begin_batch_tests {
     use super::draw_recording::{record, TranscriptEvent};
-    use super::ConcreteSumcheck as _;
+    use super::{ConcreteSumcheck, SumcheckInputPoints, SumcheckOutputPoints};
     use crate::stages::stage5::{InstructionReadRaf, RegistersValEvaluation};
+    use crate::VerifierError;
     use jolt_claims::protocols::jolt::geometry::dimensions::TraceDimensions;
     use jolt_claims::protocols::jolt::geometry::instruction::InstructionReadRafDimensions;
     use jolt_claims::protocols::jolt::relations::instruction::InstructionReadRafInputClaims;
@@ -1307,7 +1312,52 @@ mod begin_batch_tests {
         };
 
         let schedule = sumchecks.degree_schedule().unwrap();
-        assert_eq!(schedule.degrees(), &[3, 5, 5, 5, 5, 5]);
+        assert!(schedule.degrees().eq([3, 5, 5, 5, 5, 5]));
+    }
+
+    #[derive(Clone)]
+    struct ShortScheduleMember<F: JoltField>(RegistersValEvaluation<F>);
+
+    impl<F: JoltField> ConcreteSumcheck<F> for ShortScheduleMember<F> {
+        type Symbolic = <RegistersValEvaluation<F> as ConcreteSumcheck<F>>::Symbolic;
+
+        fn symbolic(&self) -> &Self::Symbolic {
+            self.0.symbolic()
+        }
+
+        fn round_degrees(&self) -> Vec<usize> {
+            vec![3]
+        }
+
+        fn derive_opening_points(
+            &self,
+            sumcheck_point: &[F],
+            input_points: &SumcheckInputPoints<F, Self>,
+        ) -> Result<SumcheckOutputPoints<F, Self>, VerifierError> {
+            self.0.derive_opening_points(sumcheck_point, input_points)
+        }
+    }
+
+    #[derive(super::SumcheckBatch)]
+    #[sumcheck_batch(crate = "crate")]
+    struct ShortScheduleSumchecks<F: JoltField> {
+        registers: ShortScheduleMember<F>,
+    }
+
+    #[test]
+    fn degree_schedule_rejects_an_override_shorter_than_the_member_window() {
+        let sumchecks = ShortScheduleSumchecks::<Fr> {
+            registers: ShortScheduleMember(RegistersValEvaluation::new(TraceDimensions::new(2))),
+        };
+        assert!(matches!(
+            sumchecks.degree_schedule(),
+            Err(VerifierError::BatchMemberRoundDegreeCountMismatch {
+                member: "registers",
+                expected: 2,
+                got: 1,
+                ..
+            })
+        ));
     }
 
     /// `begin_batch` with a clear recorder must reproduce the exact head

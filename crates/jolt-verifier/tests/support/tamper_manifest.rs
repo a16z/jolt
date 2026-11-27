@@ -1411,6 +1411,7 @@ pub fn observed_rejection_phase(error: &VerifierError) -> Option<VerifierPhase> 
             _ => None,
         },
         VerifierError::StageClaimSumcheckFailed { stage, .. }
+        | VerifierError::BatchMemberRoundDegreeCountMismatch { stage, .. }
         | VerifierError::StageClaimOpeningMismatch { stage, .. } => {
             let phase = match stage.as_str() {
                 "Stage1Batch" => Some(VerifierPhase::Stage1),

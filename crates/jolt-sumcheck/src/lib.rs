@@ -26,6 +26,14 @@
 //! prover entry points remain integer-only.
 //! The committed recorder and R1CS lowering are not supported over binary fields.
 //!
+//! # Proof compatibility
+//!
+//! Uniform degree schedules preserve existing clear proof bytes at the same
+//! bound. A non-uniform schedule can change clear proof bytes and later
+//! transcript challenges through per-round padding or proof-of-work pricing.
+//! Committed proofs keep their encoding, with tighter per-round bounds in
+//! the verifier.
+//!
 //! # Crate structure
 //!
 //! | Module | Purpose |
