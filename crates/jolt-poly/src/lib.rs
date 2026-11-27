@@ -80,7 +80,7 @@ mod univariate;
 
 pub use binding::BindingOrder;
 pub use compressed_univariate::{eval_round_wire, CompressedPoly, WireFormat};
-pub use dense::{bind_prefix_in_place, bind_prefix_rows_in_place, Polynomial};
+pub use dense::{bind_prefix_in_place, bind_prefix_rows_in_place, DenseBatchBindError, Polynomial};
 pub use eq::{
     boolean_bits_msb, boolean_index_msb, boolean_point_msb, eq_index, eq_index_msb, try_eq_mle,
     EqPolynomial,
@@ -107,6 +107,12 @@ pub use univariate::{UnivariatePoly, UnivariatePolynomial};
 pub use eq::alloc::{AllocationCause, Budget, EqAlloc, EqTableError, Global};
 
 /// Scalar field with accumulator support and heap visitation when enabled.
+///
+/// For fields with a runtime modulus, all operands, identities, and arithmetic
+/// in an operation must use the same field instance for the entire operation,
+/// on every participating thread. If the modulus is thread-local, run the
+/// operation in a Rayon pool whose workers are initialized with that modulus,
+/// or build without the `parallel` feature and set the modulus on the calling thread.
 pub trait PolyField: Field + WithAccumulator + MaybeAllocative {}
 
 impl<T: Field + WithAccumulator + MaybeAllocative> PolyField for T {}

@@ -79,8 +79,9 @@ impl<'state, F: Field> GruenRound<'state, F> {
     ///
     /// # Panics
     ///
-    /// If Toom interpolation is reached without these conditions,
-    /// [`UnivariatePoly::from_evals`] panics when a required factorial has no inverse.
+    /// Panics if `q_evals` is empty and the current scalar is nonzero.
+    /// [`UnivariatePoly::from_evals_toom`] panics if interpolation requires a
+    /// factorial with no inverse.
     pub fn gruen_poly_from_evals(
         &self,
         q_evals: &[F],

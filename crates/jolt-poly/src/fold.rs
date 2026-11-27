@@ -90,7 +90,7 @@ impl DenseFoldPlan {
     }
 
     /// Bind one active prefix. Each write precedes the next unread row pair.
-    /// `values` must contain the plan's complete active prefix.
+    /// `values` must contain exactly the plan's active prefix.
     pub fn bind_chunk<F: Copy>(
         self,
         values: &mut [F],
@@ -160,7 +160,13 @@ impl DenseFoldPlan {
 }
 
 /// Fold one low-first variable without allocating another field buffer.
+///
+/// `values` must contain a positive even number of elements.
 /// The caller supplies the arithmetic, which can use a borrowed runtime modulus.
+/// The callback may run concurrently when the `parallel` feature is enabled.
+///
+/// # Errors
+/// Returns [`DenseFoldError::Geometry`] if `values` is empty or has an odd length.
 pub fn fold_adjacent<F: Copy + Send + Sync>(
     values: &mut Vec<F>,
     bind: impl Fn(F, F) -> F + Sync,

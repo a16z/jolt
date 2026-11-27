@@ -6,6 +6,7 @@ use std::ops::{Add, AddAssign, Mul, Neg, Sub, SubAssign};
 
 use rand_core::RngCore;
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 use crate::{BindingOrder, EqPolynomial, MultilinearBinding, MultilinearEvaluation, PolyField};
 
@@ -15,6 +16,35 @@ const PAR_THRESHOLD: usize = 1024;
 /// [`bind_prefix_in_place`] releases the backing allocation
 /// once its capacity reaches this multiple of the live length.
 const IN_PLACE_SHRINK_FACTOR: usize = 8;
+
+/// Invalid column or scratch geometry for a dense batch bind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+pub enum DenseBatchBindError {
+    /// The batch requires one scratch buffer per column.
+    #[error("batch bind has {actual} scratch buffers, expected {expected}")]
+    ScratchCount { expected: usize, actual: usize },
+    /// A bind requires a positive dimension whose evaluation count fits in `usize`.
+    #[error("cannot bind a column with {num_vars} variables")]
+    InvalidDimension { num_vars: usize },
+    /// Every column must have the same dimension as the first column.
+    #[error("column {column} has {actual} variables, expected {expected}")]
+    ColumnDimension {
+        column: usize,
+        expected: usize,
+        actual: usize,
+    },
+    /// A column's storage must match its reported dimension.
+    #[error("column {column} has {actual} evaluations, expected {expected}")]
+    ColumnLength {
+        column: usize,
+        expected: usize,
+        actual: usize,
+    },
+}
+
+fn evaluation_count(num_vars: usize) -> Option<usize> {
+    1usize.checked_shl(u32::try_from(num_vars).ok()?)
+}
 
 /// Multilinear polynomial stored as evaluations over the Boolean hypercube $\{0,1\}^n$.
 ///
@@ -255,9 +285,16 @@ impl<T: Copy> Polynomial<T> {
 
 impl<F: PolyField> Polynomial<F> {
     /// Creates a polynomial with random evaluations.
+    ///
+    /// # Panics
+    /// Panics if the evaluation count or allocation size exceeds `Vec`'s limits.
+    #[expect(
+        clippy::expect_used,
+        reason = "the constructor panics on invalid dimensions"
+    )]
     pub fn random(num_vars: usize, rng: &mut impl RngCore) -> Self {
-        let evals = (0..(1 << num_vars)).map(|_| F::random(rng)).collect();
-        Self { evals, num_vars }
+        let len = evaluation_count(num_vars).expect("polynomial evaluation count overflows usize");
+        Self::new((0..len).map(|_| F::random(rng)).collect())
     }
 
     /// Fixes the first (MSB) variable to `scalar` in place, halving the evaluations.
@@ -399,13 +436,21 @@ impl<F: PolyField> Polynomial<F> {
     ///
     /// This has the same semantics as `bind_with_order(scalar, BindingOrder::LowToHigh)`,
     /// but avoids allocating a fresh output vector on every large parallel bind.
+    ///
+    /// # Panics
+    /// Panics if the polynomial has no variables left to bind.
+    #[expect(
+        clippy::expect_used,
+        reason = "preserves the single-column panic contract"
+    )]
     #[inline]
     pub fn bind_low_to_high_reusing_scratch(&mut self, scalar: F, scratch: &mut Vec<F>) {
         Self::bind_low_to_high_batch_reusing_scratch(
             std::slice::from_mut(self),
             scalar,
             std::slice::from_mut(scratch),
-        );
+        )
+        .expect("cannot bind a zero-variable polynomial or an invalid evaluation table");
     }
 
     /// Binds equally sized columns least significant bit first with one parallel join.
@@ -413,29 +458,46 @@ impl<F: PolyField> Polynomial<F> {
     /// Each scratch buffer belongs to the column at the same index and receives
     /// that column's previous allocation after the bind.
     ///
-    /// # Panics
-    /// Panics before changing any column if the scratch count or column dimensions
-    /// differ, or a column has no variables left to bind.
+    /// # Errors
+    /// Returns [`DenseBatchBindError`] before changing any column or scratch buffer
+    /// if the scratch count differs from the column count, the columns lack a
+    /// common positive dimension with a representable evaluation count, or a
+    /// column stores a number of evaluations other than `2^num_vars`.
     pub fn bind_low_to_high_batch_reusing_scratch(
         polys: &mut [Self],
         scalar: F,
         scratch: &mut [Vec<F>],
-    ) {
-        assert_eq!(
-            polys.len(),
-            scratch.len(),
-            "scratch count must match columns"
-        );
+    ) -> Result<(), DenseBatchBindError> {
+        if polys.len() != scratch.len() {
+            return Err(DenseBatchBindError::ScratchCount {
+                expected: polys.len(),
+                actual: scratch.len(),
+            });
+        }
         let Some(first) = polys.first() else {
-            return;
+            return Ok(());
         };
         let num_vars = first.num_vars;
-        assert!(num_vars > 0, "cannot bind a zero-variable polynomial");
-        assert!(
-            polys.iter().all(|poly| poly.num_vars == num_vars),
-            "column dimensions must match"
-        );
-        let half = first.evals.len() / 2;
+        let Some(len) = evaluation_count(num_vars).filter(|&len| len > 1) else {
+            return Err(DenseBatchBindError::InvalidDimension { num_vars });
+        };
+        for (column, poly) in polys.iter().enumerate() {
+            if poly.num_vars != num_vars {
+                return Err(DenseBatchBindError::ColumnDimension {
+                    column,
+                    expected: num_vars,
+                    actual: poly.num_vars,
+                });
+            }
+            if poly.evals.len() != len {
+                return Err(DenseBatchBindError::ColumnLength {
+                    column,
+                    expected: len,
+                    actual: poly.evals.len(),
+                });
+            }
+        }
+        let half = len / 2;
         for buffer in scratch.iter_mut() {
             buffer.clear();
             // reserve is relative to the cleared length, not the current capacity.
@@ -474,8 +536,8 @@ impl<F: PolyField> Polynomial<F> {
                 jobs.into_par_iter().for_each(write_chunk);
             }
             for buffer in scratch.iter_mut() {
-                // SAFETY: equal column dimensions give every spare slot in 0..half
-                // one input pair, and the completed join initialized each such slot.
+                // SAFETY: validation gives each column exactly 2 * half inputs.
+                // The completed join wrote one output per input pair into 0..half.
                 unsafe { buffer.set_len(half) };
             }
         } else {
@@ -487,6 +549,7 @@ impl<F: PolyField> Polynomial<F> {
             std::mem::swap(&mut poly.evals, buffer);
             poly.num_vars -= 1;
         }
+        Ok(())
     }
 
     /// Returns the `(lo, hi)` pair for the given index and binding order.
@@ -965,24 +1028,54 @@ mod tests {
 
     #[test]
     fn batch_bind_rejects_invalid_geometry_before_mutation() {
-        use std::panic::{catch_unwind, AssertUnwindSafe};
-
-        for (lengths, scratch_count) in [(vec![4, 4], 1), (vec![4, 8], 2), (vec![1, 1], 2)] {
-            let mut polys: Vec<_> = lengths
-                .into_iter()
-                .map(|len| Polynomial::new(vec![Fr::from_u64(1); len]))
-                .collect();
+        for (columns, scratch_count, error) in [
+            (
+                [(2, 4), (2, 4)],
+                1,
+                DenseBatchBindError::ScratchCount {
+                    expected: 2,
+                    actual: 1,
+                },
+            ),
+            (
+                [(2, 4), (3, 8)],
+                2,
+                DenseBatchBindError::ColumnDimension {
+                    column: 1,
+                    expected: 2,
+                    actual: 3,
+                },
+            ),
+            (
+                [(0, 1), (0, 1)],
+                2,
+                DenseBatchBindError::InvalidDimension { num_vars: 0 },
+            ),
+            (
+                [(10, 1024), (10, 2048)],
+                2,
+                DenseBatchBindError::ColumnLength {
+                    column: 1,
+                    expected: 1024,
+                    actual: 2048,
+                },
+            ),
+        ] {
+            let mut polys = columns.map(|(num_vars, len)| Polynomial {
+                evals: vec![Fr::from_u64(1); len],
+                num_vars,
+            });
             let mut scratch = vec![vec![Fr::from_u64(7)]; scratch_count];
             let original = polys.clone();
             let original_scratch = scratch.clone();
-            assert!(catch_unwind(AssertUnwindSafe(|| {
+            assert_eq!(
                 Polynomial::bind_low_to_high_batch_reusing_scratch(
                     &mut polys,
                     Fr::from_u64(11),
                     &mut scratch,
-                );
-            }))
-            .is_err());
+                ),
+                Err(error)
+            );
             assert_eq!(polys, original);
             assert_eq!(scratch, original_scratch);
         }
@@ -1000,7 +1093,8 @@ mod tests {
                 &mut polys,
                 Fr::from_u64(challenge),
                 &mut scratch,
-            );
+            )
+            .unwrap();
             let stride = 1 << round;
             let bound = if round == 1 { 3 } else { 13 };
             for (poly, offset) in polys.iter().zip(columns) {
