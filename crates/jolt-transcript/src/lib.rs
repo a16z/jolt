@@ -78,7 +78,9 @@ pub use private::PrivateChannel;
 pub use prover::{OwnedCoins, ProverCoins};
 pub use prover::{ProverInit, ProverTranscript};
 #[cfg(feature = "test-utils")]
-pub use scripted::{Script, ScriptedTranscript, TranscriptEvent};
+pub use scripted::{
+    KeepChallenges, RecordedDraw, RecordedGrind, Script, ScriptedTranscript, TranscriptEvent,
+};
 #[cfg(feature = "prover-entropy")]
 pub use setup::prover_transcript;
 pub use setup::{session_id, verifier_transcript, PROTOCOL_ID};

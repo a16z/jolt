@@ -65,7 +65,11 @@ pub(crate) mod sealed {
     }
 
     /// Restricts field draws to supported transcript and field pairs.
-    pub trait SealedField<F> {}
+    pub trait SealedField<F> {
+        /// Tape length for an admitted draw, including when decoding fails.
+        #[cfg(feature = "test-utils")]
+        fn draw_bytes(len: usize) -> Result<usize, VerificationError>;
+    }
 }
 
 /// A Fiat-Shamir transcript: spongefish's prover or verifier state.
@@ -248,12 +252,14 @@ pub trait FieldTranscript<F>: Transcript + SealedField<F> {
     /// fail on rejection-pool exhaustion (probability at most 2^-161) or if
     /// the runtime-prime codec cannot reserve the output vector. On error the
     /// verifier's state is poisoned and `check_eof` fails too.
+    #[cfg_attr(feature = "test-utils", track_caller)]
     fn challenge_vector(&mut self, len: usize) -> Result<Vec<F>, VerificationError>;
 
     /// Draws one challenge, as a message of length one.
     ///
     /// # Errors
     /// As [`challenge_vector`](Self::challenge_vector).
+    #[cfg_attr(feature = "test-utils", track_caller)]
     fn challenge(&mut self) -> Result<F, VerificationError> {
         self.challenge_vector(1)?.pop().ok_or(VerificationError)
     }
@@ -265,6 +271,7 @@ pub trait FieldTranscript<F>: Transcript + SealedField<F> {
     /// Returns `VerificationError` if the powers cannot be reserved before the
     /// draw, or if [`challenge`](Self::challenge) fails. On error the verifier's
     /// state is poisoned and `check_eof` fails too.
+    #[cfg_attr(feature = "test-utils", track_caller)]
     fn challenge_powers(&mut self, len: usize) -> Result<Vec<F>, VerificationError>
     where
         F: Ring,
@@ -362,6 +369,10 @@ where
     R: DuplexSpongeInit<U = u8>,
     F: ChallengeCodec,
 {
+    #[cfg(feature = "test-utils")]
+    fn draw_bytes(len: usize) -> Result<usize, VerificationError> {
+        message_bytes::<F>(len)
+    }
 }
 
 impl<H, R, F> FieldTranscript<F> for ProverState<H, R>
@@ -383,7 +394,12 @@ where
     }
 }
 
-impl<H: UniformBytes, F: ChallengeCodec> SealedField<F> for VerifierState<'_, H> {}
+impl<H: UniformBytes, F: ChallengeCodec> SealedField<F> for VerifierState<'_, H> {
+    #[cfg(feature = "test-utils")]
+    fn draw_bytes(len: usize) -> Result<usize, VerificationError> {
+        message_bytes::<F>(len)
+    }
+}
 
 impl<H, F> FieldTranscript<F> for VerifierState<'_, H>
 where

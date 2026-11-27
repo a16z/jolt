@@ -1,16 +1,24 @@
-//! A transcript wrapper for tests: scripted challenges, an event log, and no
-//! proof of work.
+//! Scripted challenges, transcript event recording, and native replay for tests.
 
 use std::borrow::{Borrow, BorrowMut};
 use std::collections::VecDeque;
+use std::panic::Location;
 
+#[cfg(feature = "prover-grinding")]
+use crate::pow::SpongePow;
+use crate::pow::{nonce_word, CHECK_BYTES};
 use crate::transcript::sealed::{Sealed, SealedField};
+use crate::verifier::check_grind_with;
 #[cfg(feature = "prover-coins")]
 use crate::ProverCoins;
+#[cfg(feature = "prover-entropy")]
+use crate::{ChallengeCodec, ProverState, UniformBytes};
 use crate::{
     ChallengeSetSize, FieldTranscript, NargMessage, ProverInit, ProverTranscript, VerifierInit,
     VerifierTranscript, TAG_BYTES,
 };
+#[cfg(feature = "prover-entropy")]
+use spongefish::SessionId;
 use spongefish::{
     DuplexSpongeInit, DuplexSpongeInterface, Encoding, FromNarg, VerificationError, VerifierState,
 };
@@ -20,11 +28,35 @@ use spongefish::{
 pub enum TranscriptEvent<F> {
     /// A public or prover message, as its encoded bytes.
     Absorb(Vec<u8>),
-    /// A squeeze of this many bytes outside a challenge draw, such as a
-    /// proof-of-work check.
+    /// A squeeze of this many bytes, such as a proof-of-work check or a tape
+    /// from which the codec could not decode challenges.
     Squeeze(usize),
     /// One challenge draw and the values it returned.
     Challenges(Vec<F>),
+}
+
+/// A field draw attempted through a [`ScriptedTranscript`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordedDraw {
+    /// Position in [`ScriptedTranscript::events`] immediately before the draw.
+    pub event: usize,
+    /// Number of field elements the caller requested from the sponge.
+    pub fields: usize,
+    /// Call site of the field-transcript operation.
+    pub caller: &'static Location<'static>,
+}
+
+/// A proof-of-work step attempted through the NARG string.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordedGrind {
+    /// Position in [`ScriptedTranscript::events`] immediately before the grind.
+    pub event: usize,
+    /// Requested difficulty in bits.
+    pub bits: u32,
+    /// The nonce if the step absorbed one.
+    pub nonce: Option<u64>,
+    /// Call site of the proof-of-work operation.
+    pub caller: &'static Location<'static>,
 }
 
 /// What a [`ScriptedTranscript`] does with the challenges of each draw.
@@ -43,10 +75,9 @@ pub trait Script<F> {
     /// proof-of-work check, and may replace them. By default it keeps them.
     fn check_bytes(&mut self, _bytes: &mut [u8]) {}
 
-    /// Sees the encoding of a message about to be absorbed, the statement at
-    /// initialization, a public message or a prover message the verifier
-    /// reads, and may replace the bytes the sponge absorbs. A prover's own messages are not offered. By default it
-    /// keeps them.
+    /// May replace the bytes of a public message or a prover message the
+    /// verifier reads. Also sees the statement when initialized through
+    /// [`ProverInit`] or [`VerifierInit`]. By default it keeps the bytes.
     fn absorb_bytes(&mut self, _bytes: &mut Vec<u8>) {}
 }
 
@@ -74,19 +105,29 @@ impl<F> Script<F> for VecDeque<F> {
     }
 }
 
+/// A script that preserves the native challenges and challenge set size.
+#[derive(Clone, Default)]
+pub struct KeepChallenges;
+
+impl<F> Script<F> for KeepChallenges {
+    const UNPRICED: bool = false;
+
+    fn draw(&mut self, _challenges: &mut [F]) {}
+}
+
 /// `T` whose challenges pass through a [`Script`]: by default a queue of
 /// replacement values, with the challenge set declared as `2^256`.
 ///
-/// Every operation runs on `T` and is logged. A draw of `len` challenges draws
-/// them from `T`, keeping its sponge in step, then hands them to the script,
-/// which may replace them. With the default script the declared challenge set
-/// makes every difficulty from
+/// The wrapper logs field draws, absorbs, squeezes, and NARG grinds. For a
+/// field draw it takes the values from `T` and hands them to the script, which
+/// may replace them. With the default script the declared challenge set makes
+/// every difficulty from
 /// [`grind_bits_for_loss`](crate::grind_bits_for_loss) 0, so proofs carry no
 /// nonces.
 ///
-/// The script also sees the bytes of every other squeeze, such as a
-/// proof-of-work check, and the bytes of every absorbed message except the
-/// prover's own, and may replace them.
+/// The script can replace other bytes passed through the wrapper's absorb
+/// and squeeze operations. NARG grinds run on `T` directly and record the
+/// nonce absorb and check squeeze.
 ///
 /// Tests use it to choose challenges, to compare absorb orders, to record and
 /// replay challenge tapes, and to reach checks that a hand-built proof would
@@ -98,6 +139,17 @@ pub struct ScriptedTranscript<T, F, S = VecDeque<F>> {
     inner: T,
     script: S,
     events: Vec<TranscriptEvent<F>>,
+    draws: Vec<RecordedDraw>,
+    grinds: Vec<RecordedGrind>,
+    #[cfg(feature = "prover-entropy")]
+    origin: Option<ReplayOrigin>,
+}
+
+#[cfg(feature = "prover-entropy")]
+#[derive(Clone)]
+struct ReplayOrigin {
+    session: SessionId,
+    instance: Vec<u8>,
 }
 
 impl<T, F> ScriptedTranscript<T, F> {
@@ -119,12 +171,41 @@ impl<T, F, S> ScriptedTranscript<T, F, S> {
             inner,
             script,
             events: Vec::new(),
+            draws: Vec::new(),
+            grinds: Vec::new(),
+            #[cfg(feature = "prover-entropy")]
+            origin: None,
         }
     }
 
     /// The operations so far, in order.
     pub fn events(&self) -> &[TranscriptEvent<F>] {
         &self.events
+    }
+
+    /// Combined byte length of the session ID and encoded instance, when
+    /// initialized with `from_native_session`.
+    pub fn initialization_bytes(&self) -> Option<usize> {
+        #[cfg(feature = "prover-entropy")]
+        {
+            self.origin
+                .as_ref()
+                .map(|origin| origin.session.as_bytes().len() + origin.instance.len())
+        }
+        #[cfg(not(feature = "prover-entropy"))]
+        {
+            None
+        }
+    }
+
+    /// Field draw attempts, including zero-length draws.
+    pub fn draws(&self) -> &[RecordedDraw] {
+        &self.draws
+    }
+
+    /// NARG proof-of-work attempts, including zero-difficulty calls.
+    pub fn grinds(&self) -> &[RecordedGrind] {
+        &self.grinds
     }
 
     /// The bytes of each absorbed message so far, in order.
@@ -138,9 +219,108 @@ impl<T, F, S> ScriptedTranscript<T, F, S> {
             .collect()
     }
 
+    /// Borrows the script at its current position.
+    pub fn script(&self) -> &S {
+        &self.script
+    }
+
+    /// Borrows the current wrapped transcript.
+    pub fn inner(&self) -> &T {
+        &self.inner
+    }
+
     /// The wrapped transcript.
     pub fn into_inner(self) -> T {
         self.inner
+    }
+
+    fn record_grind(&mut self, bits: u32, nonce: Option<u64>, caller: &'static Location<'static>) {
+        self.grinds.push(RecordedGrind {
+            event: self.events.len(),
+            bits,
+            nonce,
+            caller,
+        });
+        if let Some(nonce) = nonce {
+            self.events
+                .push(TranscriptEvent::Absorb(nonce_word(nonce).to_vec()));
+            self.events.push(TranscriptEvent::Squeeze(CHECK_BYTES));
+        }
+    }
+}
+
+#[cfg(feature = "prover-entropy")]
+impl<H, F, S> ScriptedTranscript<ProverState<H>, F, S>
+where
+    H: DuplexSpongeInit<U = u8> + UniformBytes,
+    F: ChallengeCodec,
+{
+    /// Starts from a native spongefish session and retains its initialization inputs for replay.
+    ///
+    /// # Panics
+    /// If the encoded instance is empty or the OS entropy source fails.
+    pub fn from_native_session(
+        session: &SessionId,
+        instance: &(impl Encoding + ?Sized),
+        script: S,
+    ) -> Self {
+        let instance = instance.encode().as_ref().to_vec();
+        let mut transcript =
+            Self::scripted_by(ProverState::new(session, &Absorbed(&instance)), script);
+        transcript.origin = Some(ReplayOrigin {
+            session: *session,
+            instance,
+        });
+        transcript
+    }
+
+    /// Replays `events()[..end]` on a fresh prover. The replay reconstructs the
+    /// recorded public sponge effects, with fresh private coins and an empty
+    /// NARG string. Operations that bypass the log are absent from the replay.
+    ///
+    /// # Panics
+    /// If the transcript lacks a native session, `end` exceeds the log length,
+    /// a recorded draw cannot be replayed, or the OS entropy source fails.
+    #[expect(clippy::expect_used, reason = "invalid replay prefixes fail the test")]
+    pub fn inner_at(&self, end: usize) -> ProverState<H> {
+        let origin = self.origin.as_ref().expect("replay needs a native session");
+        let mut inner = ProverState::new(&origin.session, &Absorbed(&origin.instance));
+        for event in self
+            .events
+            .get(..end)
+            .expect("replay index lies inside log")
+        {
+            match event {
+                TranscriptEvent::Absorb(bytes) => inner.public_message(&Absorbed(bytes)),
+                TranscriptEvent::Squeeze(len) => inner.verifier_message_as(*len, |_| ()),
+                TranscriptEvent::Challenges(values) => {
+                    drop(
+                        FieldTranscript::<F>::challenge_vector(&mut inner, values.len())
+                            .expect("recorded draw can be replayed"),
+                    );
+                }
+            }
+        }
+        inner
+    }
+
+    /// Replays all recorded public sponge effects and clones the current script and logs.
+    ///
+    /// # Panics
+    /// As [`inner_at`](Self::inner_at).
+    pub fn fork(&self) -> Self
+    where
+        F: Clone,
+        S: Clone,
+    {
+        Self {
+            inner: self.inner_at(self.events.len()),
+            script: self.script.clone(),
+            events: self.events.clone(),
+            draws: self.draws.clone(),
+            grinds: self.grinds.clone(),
+            origin: self.origin.clone(),
+        }
     }
 }
 
@@ -195,6 +375,9 @@ where
     F: Clone,
     S: Script<F>,
 {
+    fn draw_bytes(len: usize) -> Result<usize, VerificationError> {
+        T::draw_bytes(len)
+    }
 }
 
 impl<T, F, S> FieldTranscript<F> for ScriptedTranscript<T, F, S>
@@ -212,7 +395,19 @@ where
     }
 
     fn challenge_vector(&mut self, len: usize) -> Result<Vec<F>, VerificationError> {
-        let mut challenges = self.inner.challenge_vector(len)?;
+        self.draws.push(RecordedDraw {
+            event: self.events.len(),
+            fields: len,
+            caller: Location::caller(),
+        });
+        // A poisoned verifier rejects an otherwise admitted draw before squeezing.
+        let can_draw = self.inner.require(true).is_ok();
+        let Ok(mut challenges) = self.inner.challenge_vector(len) else {
+            if let (true, Ok(bytes @ 1..)) = (can_draw, T::draw_bytes(len)) {
+                self.events.push(TranscriptEvent::Squeeze(bytes));
+            }
+            return Err(VerificationError);
+        };
         self.script.draw(&mut challenges);
         self.events
             .push(TranscriptEvent::Challenges(challenges.clone()));
@@ -247,7 +442,16 @@ impl<T: ProverTranscript, F, S: Script<F>> ProverTranscript for ScriptedTranscri
 
     #[cfg(feature = "prover-grinding")]
     fn grind(&mut self, bits: u32) -> Result<(), VerificationError> {
-        self.inner.grind(bits)
+        let start = self.inner.narg_string().len();
+        let result = self.inner.grind(bits);
+        let mut bytes = self.inner.narg_string().iter().skip(start).copied();
+        let nonce = SpongePow::new(bits).and_then(|pow| {
+            pow.read_nonce(|| bytes.next().ok_or(VerificationError))
+                .ok()
+                .flatten()
+        });
+        self.record_grind(bits, nonce, Location::caller());
+        result
     }
 
     #[cfg(feature = "prover-grinding")]
@@ -274,7 +478,10 @@ where
     }
 
     fn check_grind(&mut self, bits: u32) -> Result<(), VerificationError> {
-        self.inner.check_grind(bits)
+        let mut nonce = None;
+        let result = check_grind_with(&mut self.inner, bits, |value| nonce = Some(value));
+        self.record_grind(bits, nonce, Location::caller());
+        result
     }
 
     fn check_eof(self) -> Result<(), VerificationError> {
@@ -329,4 +536,276 @@ fn scripted_statement<F>(
     let mut bytes = statement.encode().as_ref().to_vec();
     script.absorb_bytes(&mut bytes);
     bytes
+}
+
+#[cfg(all(test, feature = "transcript-keccak"))]
+#[expect(clippy::unwrap_used, reason = "fixture operations must succeed")]
+mod tests {
+    use super::*;
+    use crate::{session_id, Keccak, RuntimePrimeChallenge, Transcript, RUNTIME_PRIME_WIDE_BYTES};
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Parity(u8);
+
+    impl RuntimePrimeChallenge for Parity {
+        fn modulus() -> u128 {
+            2
+        }
+
+        fn from_le_bytes_wide(&[low, ..]: &[u8; RUNTIME_PRIME_WIDE_BYTES]) -> Self {
+            Self(low & 1)
+        }
+    }
+
+    #[test]
+    fn records_draws_at_protocol_call_sites() {
+        let verifier = VerifierState::<Keccak>::new(&session_id(), &17u64, &[]);
+        let mut transcript =
+            ScriptedTranscript::<_, Parity, _>::scripted_by(verifier, KeepChallenges);
+        assert_eq!(transcript.initialization_bytes(), None);
+        transcript.append(&23u64);
+        let vector_line = line!() + 1;
+        let vector = transcript.challenge_vector(3).unwrap();
+        let empty_line = line!() + 1;
+        let empty = transcript.challenge_vector(0).unwrap();
+        let scalar_line = line!() + 1;
+        let scalar = transcript.challenge().unwrap();
+        assert_eq!(
+            transcript.events(),
+            [
+                TranscriptEvent::Absorb(23u64.to_le_bytes().to_vec()),
+                TranscriptEvent::Challenges(vector),
+                TranscriptEvent::Challenges(empty),
+                TranscriptEvent::Challenges(vec![scalar]),
+            ]
+        );
+        assert_eq!(transcript.draws().len(), 3);
+        for (draw, (event, fields, line)) in transcript.draws().iter().zip([
+            (1, 3, vector_line),
+            (2, 0, empty_line),
+            (3, 1, scalar_line),
+        ]) {
+            assert_eq!(
+                (
+                    draw.event,
+                    draw.fields,
+                    draw.caller.file(),
+                    draw.caller.line()
+                ),
+                (event, fields, file!(), line)
+            );
+        }
+    }
+
+    #[cfg(feature = "solinas")]
+    #[test]
+    fn records_one_field_for_challenge_powers() {
+        use jolt_field::Prime64Offset59;
+
+        let verifier = VerifierState::<Keccak>::new(&session_id(), &17u64, &[]);
+        let mut transcript = ScriptedTranscript::<_, Prime64Offset59>::new(verifier);
+        let powers_line = line!() + 1;
+        assert_eq!(transcript.challenge_powers(0).unwrap(), []);
+        assert_eq!(transcript.draws().len(), 1);
+        let draw = transcript.draws().first().unwrap();
+        assert_eq!(
+            (draw.event, draw.fields, draw.caller.line()),
+            (0, 1, powers_line)
+        );
+    }
+
+    #[test]
+    fn records_narg_checks_and_the_absorbed_nonce() {
+        let session = session_id();
+        let narg = [0x80, 0x01];
+        let verifier = VerifierState::<Keccak>::new(&session, &17u64, &narg);
+        let mut transcript = ScriptedTranscript::<_, Parity>::new(verifier);
+        transcript.append(&23u64);
+        let zero_line = line!() + 1;
+        transcript.check_grind(0).unwrap();
+        let check_line = line!() + 1;
+        let result = transcript.check_grind(3);
+
+        let mut native = VerifierState::<Keccak>::new(&session, &17u64, &narg);
+        native.append(&23u64);
+        assert_eq!(result.is_ok(), native.check_grind(3).is_ok());
+        assert_eq!(
+            transcript.events(),
+            [
+                TranscriptEvent::Absorb(23u64.to_le_bytes().to_vec()),
+                TranscriptEvent::Absorb(128u64.to_le_bytes().to_vec()),
+                TranscriptEvent::Squeeze(8),
+            ]
+        );
+        assert_eq!(transcript.grinds().len(), 2);
+        for (grind, (bits, nonce, line)) in transcript
+            .grinds()
+            .iter()
+            .zip([(0, None, zero_line), (3, Some(128), check_line)])
+        {
+            assert_eq!(
+                (
+                    grind.event,
+                    grind.bits,
+                    grind.nonce,
+                    grind.caller.file(),
+                    grind.caller.line()
+                ),
+                (1, bits, nonce, file!(), line)
+            );
+        }
+        assert_eq!(transcript.check_eof().is_ok(), result.is_ok());
+    }
+
+    #[cfg(feature = "prover-entropy")]
+    #[derive(Clone, Default)]
+    struct ReplaceMessage(usize);
+
+    #[cfg(feature = "prover-entropy")]
+    impl Script<Parity> for ReplaceMessage {
+        const UNPRICED: bool = false;
+
+        fn draw(&mut self, challenges: &mut [Parity]) {
+            self.0 += 1;
+            challenges.fill(Parity(0));
+        }
+
+        fn absorb_bytes(&mut self, bytes: &mut Vec<u8>) {
+            bytes.copy_from_slice(&19u64.to_le_bytes());
+        }
+    }
+
+    #[cfg(feature = "prover-entropy")]
+    #[test]
+    fn native_replay_preserves_the_public_sponge_successor() {
+        use crate::BytesMsg;
+
+        let session = session_id();
+        let instance = 17u64;
+        let message = BytesMsg(b"test".to_vec());
+        let mut transcript =
+            ScriptedTranscript::<ProverState<Keccak>, Parity, _>::from_native_session(
+                &session,
+                &instance,
+                ReplaceMessage::default(),
+            );
+        assert_eq!(transcript.initialization_bytes(), Some(40));
+        assert_eq!(transcript.events(), []);
+
+        transcript.append(&11u64);
+        transcript.send(&message);
+        let prefix = transcript.events().len();
+        let mut at_prefix = transcript.inner_at(prefix);
+        let mut native = ProverState::<Keccak>::new(&session, &instance);
+        native.append(&19u64);
+        native.send(&message);
+        assert_eq!(transcript.inner().narg_string(), native.narg_string());
+        assert_eq!(at_prefix.narg_string(), b"");
+        assert_eq!(
+            transcript.absorbed().first().copied(),
+            Some(19u64.to_le_bytes().as_slice())
+        );
+
+        assert_eq!(
+            transcript.challenge_vector(3).unwrap(),
+            [Parity(0), Parity(0), Parity(0)]
+        );
+        drop(FieldTranscript::<Parity>::challenge_vector(&mut at_prefix, 3).unwrap());
+        drop(FieldTranscript::<Parity>::challenge_vector(&mut native, 3).unwrap());
+        let fork = transcript.fork();
+        assert_eq!(fork.events(), transcript.events());
+        assert_eq!(fork.draws(), transcript.draws());
+        assert_eq!(fork.initialization_bytes(), Some(40));
+        assert_eq!(fork.script().0, 1);
+        let expected = native.verifier_message::<[u8; 32]>();
+        assert_eq!(at_prefix.verifier_message::<[u8; 32]>(), expected);
+        assert_eq!(fork.into_inner().verifier_message::<[u8; 32]>(), expected);
+        assert_eq!(
+            transcript.into_inner().verifier_message::<[u8; 32]>(),
+            expected
+        );
+    }
+
+    #[cfg(all(feature = "prover-entropy", feature = "solinas"))]
+    #[test]
+    fn native_replay_keeps_the_tape_consumed_by_a_failed_draw() {
+        use crate::challenge::test_codec::ExhaustedPrime64;
+
+        let session = session_id();
+        let mut transcript =
+            ScriptedTranscript::<ProverState<Keccak>, ExhaustedPrime64, _>::from_native_session(
+                &session,
+                &17u64,
+                KeepChallenges,
+            );
+        assert!(transcript.challenge_vector(1).is_err());
+        assert!(transcript.challenge_vector(usize::MAX).is_err());
+        assert_eq!(transcript.events().len(), 1);
+        assert_eq!(transcript.draws().len(), 2);
+        let mut replay = transcript.inner_at(1);
+        let expected = transcript.into_inner().verifier_message::<[u8; 32]>();
+        assert_eq!(replay.verifier_message::<[u8; 32]>(), expected);
+
+        let native = VerifierState::<Keccak>::new(&session, &17u64, &[]);
+        let mut verifier =
+            ScriptedTranscript::<_, ExhaustedPrime64, _>::scripted_by(native, KeepChallenges);
+        assert!(verifier.challenge_vector(1).is_err());
+        assert!(verifier.challenge_vector(1).is_err());
+        assert_eq!(verifier.events().len(), 1);
+        assert_eq!(verifier.draws().len(), 2);
+        assert!(verifier.check_eof().is_err());
+    }
+
+    #[cfg(all(feature = "prover-entropy", feature = "prover-grinding"))]
+    #[test]
+    fn prover_grind_records_match_the_narg_verifier_and_replay() {
+        let session = session_id();
+        let mut prover = ScriptedTranscript::<ProverState<Keccak>, Parity, _>::from_native_session(
+            &session,
+            &17u64,
+            KeepChallenges,
+        );
+        let mut native = ProverState::<Keccak>::new(&session, &17u64);
+        assert_eq!(
+            <ScriptedTranscript<ProverState<Keccak>, Parity, KeepChallenges> as FieldTranscript<
+                Parity,
+            >>::challenge_set(),
+            <ProverState<Keccak> as FieldTranscript<Parity>>::challenge_set()
+        );
+        prover.send(&23u64);
+        native.send(&23u64);
+        let grind_line = line!() + 1;
+        prover.grind(3).unwrap();
+        native.grind(3).unwrap();
+        assert_eq!(prover.narg_string(), native.narg_string());
+
+        let verifier = VerifierState::<Keccak>::new(&session, &17u64, prover.narg_string());
+        let mut verifier =
+            ScriptedTranscript::<_, Parity, _>::scripted_by(verifier, KeepChallenges);
+        assert_eq!(verifier.prover_message::<u64>().unwrap(), 23);
+        verifier.check_grind(3).unwrap();
+        assert_eq!(prover.events(), verifier.events());
+        assert_eq!(prover.grinds().len(), 1);
+        assert_eq!(verifier.grinds().len(), 1);
+        let grind = prover.grinds().first().unwrap();
+        let check = verifier.grinds().first().unwrap();
+        assert_eq!(
+            (
+                grind.event,
+                grind.bits,
+                grind.caller.file(),
+                grind.caller.line()
+            ),
+            (1, 3, file!(), grind_line)
+        );
+        assert!(grind.nonce.is_some());
+        assert_eq!(grind.nonce, check.nonce);
+        let fork = prover.fork();
+        assert_eq!(fork.grinds(), prover.grinds());
+        let expected = native.verifier_message::<[u8; 32]>();
+        assert_eq!(fork.into_inner().verifier_message::<[u8; 32]>(), expected);
+        let mut verifier = verifier.into_inner();
+        assert_eq!(verifier.verifier_message::<[u8; 32]>(), expected);
+        verifier.check_eof().unwrap();
+    }
 }

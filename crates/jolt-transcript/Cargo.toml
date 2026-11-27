@@ -45,7 +45,7 @@ transcript-poseidon = ["bn254", "dep:light-poseidon"]
 # Keccak-256 (`0x01` pad) instead of SHA3-256 for every digest a statement or
 # key binds (`DigestHasher`). Names itself in `PROTOCOL_ID`.
 keccak256-digests = []
-# `ScriptedTranscript`: scripted challenges, an event log, no proof of work. Tests only.
+# `ScriptedTranscript`: scripted challenges, operation records, and native replay. Tests only.
 test-utils = []
 
 [dependencies]

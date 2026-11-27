@@ -507,6 +507,7 @@ pub(crate) fn message_bytes<F: ChallengeCodec>(len: usize) -> Result<usize, Veri
 pub(crate) mod test_codec {
     use super::{ChallengeCodec, ChallengeSetSize, Prime64Offset59, Sealed};
 
+    #[derive(Clone)]
     pub(crate) struct ExhaustedPrime64 {
         _value: Prime64Offset59,
     }
