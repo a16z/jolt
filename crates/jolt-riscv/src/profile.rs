@@ -53,6 +53,19 @@ pub struct JoltInstructionProfile {
     pub inline_extensions: &'static [InlineExtension],
 }
 
+/// RV64I base instructions, with no compressed, custom, or inline extensions.
+pub const RV64I: JoltInstructionProfile = JoltInstructionProfile {
+    source_extensions: &[SourceExtension::Rv64I],
+    inline_extensions: &[],
+};
+
+/// RV64I base and RV64M instructions, with no compressed, custom, or inline
+/// extensions.
+pub const RV64IM: JoltInstructionProfile = JoltInstructionProfile {
+    source_extensions: &[SourceExtension::Rv64I, SourceExtension::Rv64M],
+    inline_extensions: &[],
+};
+
 pub const RV64IM_JOLT: JoltInstructionProfile = JoltInstructionProfile {
     source_extensions: &[
         SourceExtension::Rv64I,
@@ -300,13 +313,8 @@ mod tests {
     #[cfg(feature = "field-inline")]
     use crate::NormalizedOperands;
 
-    const RV64I: JoltInstructionProfile = JoltInstructionProfile {
-        source_extensions: &[SourceExtension::Rv64I],
-        inline_extensions: &[],
-    };
-
     #[test]
-    fn rv64i_source_legality_matches_base_isa() {
+    fn rv64i_and_rv64im_source_legality_match_their_isas() {
         let base = [
             SourceInstructionKind::LUI,
             SourceInstructionKind::AUIPC,
@@ -369,6 +377,46 @@ mod tests {
                 "{kind:?}"
             );
         }
+        let m = [
+            SourceInstructionKind::MUL,
+            SourceInstructionKind::MULH,
+            SourceInstructionKind::MULHSU,
+            SourceInstructionKind::MULHU,
+            SourceInstructionKind::DIV,
+            SourceInstructionKind::DIVU,
+            SourceInstructionKind::REM,
+            SourceInstructionKind::REMU,
+            SourceInstructionKind::MULW,
+            SourceInstructionKind::DIVW,
+            SourceInstructionKind::DIVUW,
+            SourceInstructionKind::REMW,
+            SourceInstructionKind::REMUW,
+        ];
+        for kind in SourceInstructionKind::ALL {
+            assert_eq!(
+                RV64IM.supports_source(*kind),
+                RV64I.supports_source(*kind) || m.contains(kind),
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rv64i_fingerprint_is_distinct_from_other_exported_profiles() {
+        for profile in [
+            RV64IM,
+            RV64IM_JOLT,
+            RV64IMAC_JOLT,
+            RV64IMAC_JOLT_ALL_INLINES,
+        ] {
+            assert_ne!(RV64I.fingerprint(), profile.fingerprint());
+        }
+        assert_ne!(RV64IM.fingerprint(), RV64IM_JOLT.fingerprint());
+        #[cfg(feature = "field-inline")]
+        assert_ne!(
+            RV64I.fingerprint(),
+            RV64IMAC_JOLT_FIELD_INLINE.fingerprint()
+        );
     }
 
     #[test]
