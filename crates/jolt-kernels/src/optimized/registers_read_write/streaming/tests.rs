@@ -173,11 +173,7 @@ fn assert_rows_parity<F: JoltField>(
             challenges: inputs.challenges,
         };
         let mut reference = ReferenceBackend
-            .prepare(
-                &mut ProofSession::default(),
-                resident as &dyn JoltWitnessPlane<_>,
-                reference_inputs,
-            )
+            .prepare(&mut ProofSession::default(), resident, reference_inputs)
             .unwrap();
         let mut streaming =
             ReadWriteKernel::streamed(trace_rows::<F>(resident, log_t), &inputs, cap).unwrap();

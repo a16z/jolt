@@ -8,6 +8,7 @@
 
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
+use std::marker::PhantomData;
 #[cfg(all(feature = "allocative", feature = "field-inline"))]
 use std::sync::Arc;
 
@@ -92,7 +93,8 @@ pub trait BuildRoundScheduler<F: JoltField> {
     fn build(&self, session: &mut ProofSession) -> Box<dyn RoundScheduler<F>>;
 }
 
-/// Selects the witness view passed to a protocol's kernel preparers.
+/// Selects the witness view passed to kernel preparers. This customizes
+/// witness access independently of the relation's existing ID namespace.
 /// Prepared kernels have a `'static` object bound and must own or share any
 /// data they retain from the view.
 pub trait WitnessPlane<F: JoltField> {
@@ -123,8 +125,8 @@ impl<F: JoltField> WitnessPlane<F> for JoltPlane {
 }
 
 /// The universal backend trait behind [`JoltBackend`]'s naive-served slots:
-/// mint the [`SumcheckKernel`] that proves `R`, from the proof state `S`, the
-/// witness plane `P`, and the member's protocol inputs. The relation instance
+/// mint the [`SumcheckKernel`] that proves `R`, from the proof session, the
+/// witness plane, and the member's protocol inputs. The relation instance
 /// inside [`ProverInputs`] IS the typed request — kernels read
 /// dimensions/points off its accessors instead of receiving them as restated
 /// constructor arguments, so batch/kernel geometry divergence is
@@ -139,7 +141,7 @@ impl<F: JoltField> WitnessPlane<F> for JoltPlane {
 /// The internal registry seam: the coordinator uses [`KernelContext`],
 /// and [`KernelContext`] supplies its bound witness to these slots. Never implemented by
 /// hand for [`JoltBackend`]: `#[derive(KernelSlots)]` emits one impl per
-/// `Box<dyn PrepareKernel<F, R, ..>>` field, delegating to that field, so the
+/// `Box<dyn PrepareKernel<F, R>>` field, delegating to that field, so the
 /// field's own type is the relation→slot mapping and registry and resolution
 /// cannot diverge. A field that names `PrepareKernel` in any other shape
 /// (an extra bound such as `+ Send`, a wrapper, a wrong argument count) is a
@@ -149,19 +151,57 @@ impl<F: JoltField> WitnessPlane<F> for JoltPlane {
 // No claim-trait where-clauses: `R: ConcreteSumcheck<F>` already implies them
 // (the ConcreteSumcheck where-clauses are elaborated at every use site), and
 // the relation-family-generic spellings would restate them for nothing.
-pub trait PrepareKernel<F, R, P = JoltPlane, S = ProofSession>
+pub trait PrepareKernel<F, R>
+where
+    F: JoltField,
+    R: ConcreteSumcheck<F>,
+{
+    /// Prepare a kernel using Jolt's witness and proof session.
+    fn prepare(
+        &self,
+        session: &mut ProofSession,
+        witness: &dyn JoltWitnessPlane<F>,
+        inputs: ProverInputs<'_, F, R>,
+    ) -> Result<Box<dyn SumcheckKernel<F, Relation = R>>, KernelError<F>>;
+}
+
+/// Prepares a kernel with a custom witness view or proof state, using the
+/// relation's existing ID namespace. [`PrepareKernel`] implementations supply
+/// the default Jolt plane and session.
+pub trait PrepareKernelWithPlane<F, R, P, S = ProofSession>
 where
     F: JoltField,
     R: ConcreteSumcheck<F>,
     P: WitnessPlane<F>,
 {
-    fn prepare(
+    /// Prepare a kernel from the plane's view of the bound witness.
+    fn prepare_with_plane(
         &self,
         state: &mut S,
         witness: P::Ref<'_>,
         inputs: ProverInputs<'_, F, R>,
     ) -> Result<Box<dyn SumcheckKernel<F, S, Relation = R>>, KernelError<F>>;
 }
+
+impl<F, R, B> PrepareKernelWithPlane<F, R, JoltPlane> for B
+where
+    F: JoltField,
+    R: ConcreteSumcheck<F>,
+    B: PrepareKernel<F, R> + ?Sized,
+{
+    fn prepare_with_plane(
+        &self,
+        session: &mut ProofSession,
+        witness: &dyn JoltWitnessPlane<F>,
+        inputs: ProverInputs<'_, F, R>,
+    ) -> Result<Box<dyn SumcheckKernel<F, Relation = R>>, KernelError<F>> {
+        self.prepare(session, witness, inputs)
+    }
+}
+
+/// Opts a proof state into external requests through `apply_state` on [`KernelContext`].
+/// Implementing this trait trusts every request handler with `&mut Self`.
+pub trait ExternalState {}
 
 /// Handles a request on the proof state between batches. Backend-specific
 /// requests use a registry slot.
@@ -250,16 +290,17 @@ where
 /// A reusable kernel registry bound to the witness and state for one proof.
 /// Only kernel implementations receive the witness view. The coordinator
 /// borrows this context mutably and consumes it when proving finishes.
-pub struct KernelContext<
-    'a,
-    F: JoltField,
-    B: ?Sized,
-    P: WitnessPlane<F> = JoltPlane,
-    S = ProofSession,
-> {
+pub type KernelContext<'a, F, B, P = JoltPlane, S = ProofSession> =
+    KernelContextStorage<'a, F, B, P, S, <P as WitnessPlane<F>>::Witness<'a>>;
+
+// Pass the resolved witness type into storage so the default trait object
+// retains its lifetime covariance.
+#[doc(hidden)]
+pub struct KernelContextStorage<'a, F: JoltField, B: ?Sized, P: WitnessPlane<F>, S, W: ?Sized> {
     registry: &'a B,
-    witness: Box<P::Witness<'a>>,
+    witness: Box<W>,
     session: S,
+    plane: PhantomData<fn() -> (F, P)>,
 }
 
 impl<'a, F: JoltField, B: ?Sized> KernelContext<'a, F, B> {
@@ -286,11 +327,13 @@ impl<'a, F: JoltField, B: ?Sized> KernelContext<'a, F, B> {
 
 impl<'a, F: JoltField, B: ?Sized, P: WitnessPlane<F>, S> KernelContext<'a, F, B, P, S> {
     /// Bind a protocol's execution data and its initial proof state.
+    /// The caller must supply state belonging to this witness.
     pub fn with_plane(registry: &'a B, witness: Box<P::Witness<'a>>, session: S) -> Self {
         Self {
             registry,
             witness,
             session,
+            plane: PhantomData,
         }
     }
 
@@ -302,7 +345,7 @@ impl<'a, F: JoltField, B: ?Sized, P: WitnessPlane<F>, S> KernelContext<'a, F, B,
     /// Apply a request to the bound proof state.
     pub fn apply_state<Request>(&mut self, request: Request) -> <S as ApplyState<Request>>::Output
     where
-        S: ApplyState<Request>,
+        S: ExternalState + ApplyState<Request>,
     {
         self.session.apply_state(request)
     }
@@ -344,10 +387,10 @@ impl<'a, F: JoltField, B: ?Sized, P: WitnessPlane<F>, S> KernelContext<'a, F, B,
     ) -> Result<Box<dyn SumcheckKernel<F, S, Relation = R>>, KernelError<F>>
     where
         R: ConcreteSumcheck<F>,
-        B: PrepareKernel<F, R, P, S>,
+        B: PrepareKernelWithPlane<F, R, P, S>,
     {
         self.registry
-            .prepare(&mut self.session, P::view(self.witness.as_ref()), inputs)
+            .prepare_with_plane(&mut self.session, P::view(self.witness.as_ref()), inputs)
     }
 }
 
@@ -726,5 +769,43 @@ mod kernel_slots_derive_tests {
         };
         assert_eq!(registry.label, "toy");
         assert_eq!(registry.slot_count, 1);
+    }
+
+    #[test]
+    fn derived_custom_plane_slot_defaults_to_proof_session() {
+        struct SlicePlane;
+
+        impl WitnessPlane<Fr> for SlicePlane {
+            type Witness<'w> = &'w [Fr];
+            type Ref<'w> = &'w [Fr];
+
+            fn view<'w, 'a: 'w>(witness: &'w Self::Witness<'a>) -> Self::Ref<'w> {
+                witness
+            }
+        }
+
+        #[derive(KernelSlots)]
+        #[kernel_slots(crate = "crate")]
+        struct Registry {
+            shift: Box<dyn PrepareKernelWithPlane<Fr, SpartanShift<Fr>, SlicePlane>>,
+        }
+
+        fn accepts_default_session<
+            T: PrepareKernelWithPlane<Fr, SpartanShift<Fr>, SlicePlane, ProofSession>,
+        >() {
+        }
+
+        accepts_default_session::<Registry>();
+    }
+
+    #[test]
+    fn default_kernel_context_can_shorten_its_lifetime() {
+        fn shorten<'long: 'short, 'short, B: ?Sized + 'long>(
+            context: KernelContext<'long, Fr, B>,
+        ) -> KernelContext<'short, Fr, B> {
+            context
+        }
+
+        let _ = shorten::<()>;
     }
 }

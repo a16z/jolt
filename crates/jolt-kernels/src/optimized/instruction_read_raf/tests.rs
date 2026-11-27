@@ -20,7 +20,7 @@ use jolt_witness::witnesses::FusedInc;
 use jolt_witness::witnesses::{InstructionRafFlag, LookupIndex, TableIndex};
 #[cfg(not(feature = "akita"))]
 use jolt_witness::{JoltVmWitnessInputs, WitnessError};
-use jolt_witness::{JoltWitnessPlane, RowSource, TraceBackend};
+use jolt_witness::{RowSource, TraceBackend};
 #[cfg(feature = "parallel")]
 use rayon::ThreadPoolBuilder;
 
@@ -877,11 +877,7 @@ fn streaming_slot_matches_reference_over_a_trace_witness() {
     fn check<F: JoltField>(backend: &TraceBackend, log_t: usize) {
         let case = TraceCase::<F>::new(log_t);
         let mut reference = ReferenceBackend
-            .prepare(
-                &mut ProofSession::default(),
-                backend as &dyn JoltWitnessPlane<_>,
-                case.inputs(),
-            )
+            .prepare(&mut ProofSession::default(), backend, case.inputs())
             .unwrap();
         let mut session = ProofSession::default();
         let mut streaming = StreamingInstructionReadRaf

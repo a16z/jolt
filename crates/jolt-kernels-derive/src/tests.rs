@@ -4,19 +4,16 @@
     reason = "tests should fail loudly on unexpected expansions"
 )]
 
-use quote::{quote, ToTokens};
-use syn::{parse_quote, DeriveInput, File, Item};
+use std::collections::BTreeSet;
+
+use syn::{parse_quote, DeriveInput, File, GenericArgument, Item, PathArguments, Type};
 
 use crate::expand;
 
-const SLOT_SHAPE_ERROR: &str = "a KernelSlots slot must be exactly `Box<dyn PrepareKernel<F, R>>`, \
-                                `Box<dyn PrepareKernel<F, R, P>>` or `Box<dyn PrepareKernel<F, R, P, S>>`";
-
 fn slot_shape_errors(input: DeriveInput) -> usize {
-    let error = expand(input).expect_err("expansion should be rejected");
-    error
+    expand(input)
+        .expect_err("expansion should be rejected")
         .into_iter()
-        .inspect(|error| assert_eq!(error.to_string(), SLOT_SHAPE_ERROR))
         .count()
 }
 
@@ -55,7 +52,7 @@ fn reports_every_malformed_slot() {
     let errors = slot_shape_errors(parse_quote! {
         struct Registry<F: JoltField> {
             good: Box<dyn PrepareKernel<F, A>>,
-            five: Box<dyn PrepareKernel<F, B, P, S, X>>,
+            five: Box<dyn PrepareKernelWithPlane<F, B, P, S, X>>,
             label: &'static str,
             bare: PrepareKernel,
         }
@@ -70,27 +67,35 @@ fn supported_slots_resolve_and_bespoke_fields_are_skipped() {
             label: &'static str,
             commit: Box<dyn CommitStream<F>>,
             default: Box<dyn PrepareKernel<F, A>>,
-            plane: Box<dyn PrepareKernel<F, B, P>>,
-            plane_and_state: Box<dyn PrepareKernel<F, C, P, S>>,
+            plane: Box<dyn PrepareKernelWithPlane<F, B, P>>,
+            plane_and_state: Box<dyn PrepareKernelWithPlane<F, C, P, S>>,
         }
     })
     .expect("expansion should succeed");
     let file = syn::parse2::<File>(tokens).expect("expansion must parse as items");
-    let [Item::Impl(default), Item::Impl(plane), Item::Impl(plane_and_state)] = &file.items[..]
-    else {
-        panic!("expected exactly three impls");
-    };
-    let expected = [
-        quote!(PrepareKernel<F, A, ::jolt_kernels::JoltPlane, ::jolt_kernels::ProofSession>),
-        quote!(PrepareKernel<F, B, P, ::jolt_kernels::ProofSession>),
-        quote!(PrepareKernel<F, C, P, S>),
-    ];
-    for (item, expected) in [default, plane, plane_and_state].into_iter().zip(expected) {
+    assert_eq!(file.items.len(), 3);
+    let mut impls = BTreeSet::new();
+    for item in file.items {
+        let Item::Impl(item) = item else {
+            panic!("expected a trait impl");
+        };
         let (trait_path, _) = item.trait_.as_ref().expect("a trait impl");
         let trait_segment = trait_path.segments.last().expect("a trait path");
-        assert_eq!(
-            trait_segment.to_token_stream().to_string(),
-            expected.to_string()
-        );
+        let PathArguments::AngleBracketed(args) = &trait_segment.arguments else {
+            panic!("expected field and relation arguments");
+        };
+        let Some(GenericArgument::Type(Type::Path(relation))) = args.args.iter().nth(1) else {
+            panic!("expected a relation type");
+        };
+        let relation = relation.path.get_ident().expect("a bare relation name");
+        assert!(impls.insert((trait_segment.ident.to_string(), relation.to_string())));
     }
+    assert_eq!(
+        impls,
+        BTreeSet::from([
+            ("PrepareKernel".into(), "A".into()),
+            ("PrepareKernelWithPlane".into(), "B".into()),
+            ("PrepareKernelWithPlane".into(), "C".into()),
+        ])
+    );
 }

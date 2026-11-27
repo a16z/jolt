@@ -66,3 +66,19 @@ pub use preprocessing::{
     CommittedProgramProverData, JoltProverPreprocessing, JoltSharedPreprocessing,
 };
 pub use recorder::{ModeRecorder, ProofMode, ProvedUniskipMode};
+
+#[doc(hidden)]
+pub mod __private {
+    pub use jolt_field::JoltField;
+    pub use jolt_kernels::{
+        BoxedSumcheckGroup, JoltPlane, KernelContext, PrepareKernelWithPlane, ProofSession,
+        SumcheckKernel, WitnessPlane,
+    };
+    pub use jolt_sumcheck::{
+        prove_batch_with_groups, ProveRounds, RoundGroup, RoundLabels, RoundMember, RoundScheduler,
+        SumcheckRecorder,
+    };
+    pub use jolt_transcript::{FieldTranscript, ProverTranscript};
+    pub use jolt_verifier::VerifierError;
+    pub use tracing;
+}

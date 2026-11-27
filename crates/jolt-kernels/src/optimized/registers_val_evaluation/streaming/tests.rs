@@ -378,11 +378,7 @@ fn trace_rows_match_reference_at_every_crossover() {
         let instance =
             Instance::<F>::new(log_t, challenge_sequence(REGISTER_ADDRESS_BITS + log_t, 97));
         let mut reference = ReferenceBackend
-            .prepare(
-                &mut ProofSession::default(),
-                backend as &dyn JoltWitnessPlane<_>,
-                instance.inputs(),
-            )
+            .prepare(&mut ProofSession::default(), backend, instance.inputs())
             .unwrap();
         let _ = assert_capped_parity(
             reference.as_mut(),

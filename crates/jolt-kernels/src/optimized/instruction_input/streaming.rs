@@ -794,11 +794,7 @@ mod tests {
             challenges: &challenges,
         };
         let mut reference = ReferenceBackend
-            .prepare(
-                &mut ProofSession::default(),
-                backend as &dyn JoltWitnessPlane<_>,
-                inputs(),
-            )
+            .prepare(&mut ProofSession::default(), backend, inputs())
             .unwrap();
         let mut streaming: Box<dyn SumcheckKernel<F, Relation = InstructionInput<F>>> = match depth
         {

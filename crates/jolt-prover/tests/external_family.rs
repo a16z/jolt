@@ -1,3 +1,6 @@
+//! A downstream stage supplies its own witness and proof state while using
+//! Jolt's existing relation, opening, derived, and challenge IDs.
+
 #![expect(
     clippy::unwrap_used,
     reason = "fixture construction and proof verification must succeed"
@@ -11,8 +14,8 @@ use jolt_claims::protocols::jolt::{
 use jolt_claims::{constant, opening, InputClaims, NoChallenges, OutputClaims, SymbolicSumcheck};
 use jolt_field::{Fr, JoltField, Ring};
 use jolt_kernels::{
-    ApplyState, KernelContext, KernelError, KernelSlots, PrepareKernel, ProverInputs,
-    SumcheckKernel, SumcheckKernelError, WitnessPlane,
+    ApplyState, ExternalState, KernelContext, KernelError, KernelSlots, PrepareKernelWithPlane,
+    ProverInputs, SumcheckKernel, SumcheckKernelError, WitnessPlane,
 };
 use jolt_poly::UnivariatePoly;
 use jolt_prover::{impl_stage_prover, StageProver as _};
@@ -79,9 +82,9 @@ impl SymbolicSumcheck for Affine {
 }
 
 #[derive(Clone)]
-struct Relation<F>(Affine, PhantomData<F>);
+struct S<F>(Affine, PhantomData<F>);
 
-impl<F: JoltField> ConcreteSumcheck<F> for Relation<F> {
+impl<F: JoltField> ConcreteSumcheck<F> for S<F> {
     type Symbolic = Affine;
 
     fn symbolic(&self) -> &Affine {
@@ -101,7 +104,7 @@ impl<F: JoltField> ConcreteSumcheck<F> for Relation<F> {
 
 #[derive(SumcheckBatch)]
 struct AffineSumchecks<F: JoltField> {
-    affine: Relation<F>,
+    affine: S<F>,
 }
 
 affine_sumchecks_members!(impl_stage_prover);
@@ -125,6 +128,8 @@ struct State {
     opening: Option<Fr>,
 }
 
+impl ExternalState for State {}
+
 struct SetOffset(Fr);
 
 impl ApplyState<SetOffset> for State {
@@ -139,17 +144,19 @@ impl ApplyState<SetOffset> for State {
 
 struct PrepareAffine;
 
-impl PrepareKernel<Fr, Relation<Fr>, AffinePlane, State> for PrepareAffine {
-    fn prepare(
+impl PrepareKernelWithPlane<Fr, S<Fr>, AffinePlane, State> for PrepareAffine {
+    fn prepare_with_plane(
         &self,
         state: &mut State,
         witness: &[Fr; 2],
-        _inputs: ProverInputs<'_, Fr, Relation<Fr>>,
-    ) -> Result<Box<dyn SumcheckKernel<Fr, State, Relation = Relation<Fr>>>, KernelError<Fr>> {
+        _inputs: ProverInputs<'_, Fr, S<Fr>>,
+    ) -> Result<Box<dyn SumcheckKernel<Fr, State, Relation = S<Fr>>>, KernelError<Fr>> {
         state.prepared = true;
         let [low, high] = *witness;
+        let low = low + state.offset;
+        let high = high - state.offset;
         Ok(Box::new(AffineKernel {
-            low: low + state.offset,
+            low,
             slope: high - low,
             value: None,
         }))
@@ -158,7 +165,7 @@ impl PrepareKernel<Fr, Relation<Fr>, AffinePlane, State> for PrepareAffine {
 
 #[derive(KernelSlots)]
 struct Registry {
-    affine: Box<dyn PrepareKernel<Fr, Relation<Fr>, AffinePlane, State>>,
+    affine: Box<dyn PrepareKernelWithPlane<Fr, S<Fr>, AffinePlane, State>>,
 }
 
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
@@ -189,7 +196,7 @@ impl ProveRounds<Fr> for AffineKernel {
 }
 
 impl SumcheckKernel<Fr, State> for AffineKernel {
-    type Relation = Relation<Fr>;
+    type Relation = S<Fr>;
 
     fn output_claims(
         &mut self,
@@ -208,8 +215,8 @@ impl SumcheckKernel<Fr, State> for AffineKernel {
 }
 
 #[test]
-fn external_stage_uses_a_custom_plane_and_state() {
-    let witness = [Fr::from_u64(2), Fr::from_u64(6)];
+fn stage_uses_custom_witness_and_state_with_jolt_ids() {
+    let witness = [Fr::from_u64(3), Fr::from_u64(7)];
     let registry = Registry {
         affine: Box::new(PrepareAffine),
     };
@@ -218,12 +225,8 @@ fn external_stage_uses_a_custom_plane_and_state() {
         Box::new(&witness),
         State::default(),
     );
-    assert_eq!(
-        context.apply_state(SetOffset(Fr::from_u64(1))),
-        Fr::from_u64(0)
-    );
     let batch = AffineSumchecks {
-        affine: Relation(Affine, PhantomData),
+        affine: S(Affine, PhantomData),
     };
     let inputs = AffineInputClaims {
         affine: Inputs { unused: None },
@@ -231,40 +234,50 @@ fn external_stage_uses_a_custom_plane_and_state() {
     let input_points = batch.empty_input_points();
     let label = protocol_tag(b"external affine stage");
     let mut transcript = prover_transcript::<Keccak>(&label, b"");
-    let challenges = batch.draw_challenges(&mut transcript).unwrap();
-    let proved = batch
-        .prove_with_context(
-            &mut context,
-            &mut SequentialRounds,
-            &inputs,
-            &input_points,
-            &challenges,
-            ClearSumcheckRecorder::<Fr>::new(),
-            &mut transcript,
-        )
-        .unwrap();
-
     let mut verifier = prover_transcript::<Keccak>(&label, b"");
-    let verifier_challenges = batch.draw_challenges(&mut verifier).unwrap();
-    let points = batch
-        .verify_clear(
-            &inputs,
-            &input_points,
-            &verifier_challenges,
-            &proved.output_claims,
-            &SumcheckProof::<Fr, Fr>::from(proved.recorded.proof),
-            &mut verifier,
-            0,
-        )
-        .unwrap();
-    batch.append_output_claims(&mut verifier, &proved.output_claims);
+    let mut prove_and_verify =
+        |context: &mut KernelContext<'_, Fr, Registry, AffinePlane, State>, low, slope| {
+            let challenges = batch.draw_challenges(&mut transcript).unwrap();
+            let proved = batch
+                .prove_with_context(
+                    context,
+                    &mut SequentialRounds,
+                    &inputs,
+                    &input_points,
+                    &challenges,
+                    ClearSumcheckRecorder::<Fr>::new(),
+                    &mut transcript,
+                )
+                .unwrap();
+
+            let verifier_challenges = batch.draw_challenges(&mut verifier).unwrap();
+            let points = batch
+                .verify_clear(
+                    &inputs,
+                    &input_points,
+                    &verifier_challenges,
+                    &proved.output_claims,
+                    &SumcheckProof::<Fr, Fr>::from(proved.recorded.proof),
+                    &mut verifier,
+                    0,
+                )
+                .unwrap();
+            batch.append_output_claims(&mut verifier, &proved.output_claims);
+            assert_eq!(
+                transcript.verifier_message::<[u8; 32]>(),
+                verifier.verifier_message::<[u8; 32]>()
+            );
+            assert_eq!(proved.output_points, points);
+            let expected = Fr::from_u64(low) + points.affine.value[0] * Fr::from_u64(slope);
+            assert_eq!(proved.output_claims.affine.value, expected);
+            assert!(context.session().prepared);
+            assert_eq!(context.session().opening, Some(expected));
+        };
+
+    prove_and_verify(&mut context, 3, 4);
     assert_eq!(
-        transcript.verifier_message::<[u8; 32]>(),
-        verifier.verifier_message::<[u8; 32]>()
+        context.apply_state(SetOffset(Fr::from_u64(1))),
+        Fr::from_u64(0)
     );
-    assert_eq!(proved.output_points, points);
-    let expected = Fr::from_u64(3) + points.affine.value[0] * Fr::from_u64(4);
-    assert_eq!(proved.output_claims.affine.value, expected);
-    assert!(context.session().prepared);
-    assert_eq!(context.session().opening, Some(expected));
+    prove_and_verify(&mut context, 4, 2);
 }
