@@ -52,9 +52,9 @@ pub trait SumcheckRecorder<F: Field> {
     /// The proof encoding produced by this recorder.
     type Proof;
 
-    /// Whether non-uniform rounds use the public degree as their encoded
-    /// width. Clear proofs use that width. Committed proofs carry the degree
-    /// of the polynomial actually committed.
+    /// Whether rounds use compressed clear widths, including the minimum
+    /// width of one and exact widths for non-uniform schedules. Committed
+    /// proofs carry the degree of the polynomial actually committed.
     const PAD_SCHEDULED_ROUNDS: bool = true;
 
     /// Absorb the batch's per-member input claims (present members, in

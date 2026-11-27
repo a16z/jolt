@@ -112,11 +112,13 @@ impl<F: Field> BatchPrelude<F> {
         max_degree: usize,
     ) -> Result<Self, SumcheckError<F>> {
         validate_batch_dimensions(&members, max_num_vars, max_degree)?;
+        let degrees = DegreeSchedule::uniform(max_num_vars, max_degree);
+        degrees.validate_compressed_widths()?;
         Ok(Self::with_degrees(
             members,
             max_num_vars,
             max_degree,
-            DegreeSchedule::uniform(max_num_vars, max_degree),
+            degrees,
         ))
     }
 
@@ -216,6 +218,8 @@ impl<F: Field> BatchPrelude<F> {
         let scheduled_rounds = self.degrees.num_rounds();
         let scheduled_degree = self.degrees.max_degree();
         if self.max_num_vars != scheduled_rounds || self.max_degree != scheduled_degree {
+            DegreeSchedule::uniform(self.max_num_vars, self.max_degree)
+                .validate_compressed_widths()?;
             return Err(SumcheckError::BatchScheduleMismatch {
                 rounds: self.max_num_vars,
                 degree: self.max_degree,
@@ -289,9 +293,6 @@ fn validate_batch_dimensions<F: Field>(
                 max_num_vars,
             });
         }
-    }
-    if max_num_vars > 0 && max_degree == 0 {
-        return Err(SumcheckError::ZeroBatchDegree { max_num_vars });
     }
     Ok(())
 }

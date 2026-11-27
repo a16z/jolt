@@ -63,6 +63,7 @@ thiserror.workspace = true
 jolt-transcript = { workspace = true, features = [
   "prover-entropy",
   "bn254",
+  "binary",
   "test-utils",
   "transcript-keccak",
 ] }

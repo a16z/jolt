@@ -132,6 +132,7 @@ impl SumcheckVerifier {
         T: FieldTranscript<F>,
     {
         degrees.validate()?;
+        degrees.validate_compressed_widths()?;
         if degrees.is_uniform() {
             let claim = SumcheckClaim {
                 num_vars: degrees.num_rounds(),

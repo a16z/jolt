@@ -2,6 +2,7 @@
 
 use jolt_field::Field;
 
+use crate::batch::PaddingRule;
 use crate::error::SumcheckError;
 
 /// The degree bounds of a sumcheck in round order. The verifier checks each
@@ -43,10 +44,10 @@ impl DegreeSchedule {
     }
 
     /// The schedule of a `num_rounds`-round batch: each round's degree is the
-    /// largest degree any member active in that round declares for it, and at
-    /// least 1. Inactive members contribute at most degree 1 under either
-    /// padding rule of [`BatchPrelude`](crate::BatchPrelude): a constant under
-    /// constant extension, `p · m · (1 − X)` under zero extension.
+    /// maximum of the active members' declared bounds and the degree of the
+    /// inactive members' padding. The padding of [`BatchPrelude`](crate::BatchPrelude)
+    /// is constant under constant extension and linear under zero extension.
+    /// Use the field `F` of the batch to select its padding rule.
     /// A zero-round batch retains the largest declared member degree, or zero
     /// if no members are present.
     ///
@@ -67,7 +68,10 @@ impl DegreeSchedule {
         degrees
             .try_reserve_exact(num_rounds)
             .map_err(|_| SumcheckError::ScheduleAllocationFailed { rounds: num_rounds })?;
-        degrees.resize(num_rounds, 1);
+        degrees.resize(num_rounds, 0);
+        let zero_extension = matches!(PaddingRule::<F>::for_field(), PaddingRule::ZeroExtension);
+        let mut active_start = 0;
+        let mut active_end = num_rounds;
         let mut declared_max = 0;
         for (member, described) in members.into_iter().enumerate() {
             declared_max = declared_max.max(described.degree);
@@ -89,6 +93,8 @@ impl DegreeSchedule {
                     max_num_vars: num_rounds,
                 },
             )?;
+            active_start = active_start.max(offset);
+            active_end = active_end.min(window);
             for (round, (slot, degree)) in slots.iter_mut().zip(described.round_degrees).enumerate()
             {
                 if degree > described.degree {
@@ -102,16 +108,44 @@ impl DegreeSchedule {
                 *slot = (*slot).max(degree);
             }
         }
-        let first = degrees.first().copied().unwrap_or(declared_max);
-        let schedule = if degrees.iter().all(|&degree| degree == first) {
-            Self::uniform(num_rounds, first)
+        if zero_extension {
+            for (round, degree) in degrees.iter_mut().enumerate() {
+                if round < active_start || round >= active_end {
+                    *degree = (*degree).max(1);
+                }
+            }
+        }
+        let schedule = Self::from_rounds(degrees, declared_max);
+        schedule.validate()?;
+        Ok(schedule)
+    }
+
+    fn from_rounds(degrees: Vec<usize>, empty_degree: usize) -> Self {
+        let first = degrees.first().copied().unwrap_or(empty_degree);
+        if degrees.iter().all(|&degree| degree == first) {
+            Self::uniform(degrees.len(), first)
         } else {
             Self {
                 bounds: DegreeBounds::PerRound(degrees),
             }
-        };
-        schedule.validate()?;
-        Ok(schedule)
+        }
+    }
+
+    /// Use the minimum width of one coefficient for compressed clear rounds.
+    /// The omitted linear coefficient is recovered from the running claim.
+    pub fn into_compressed_widths(self) -> Self {
+        match self.bounds {
+            DegreeBounds::Uniform { num_rounds: 0, .. } => self,
+            DegreeBounds::Uniform { num_rounds, degree } => {
+                Self::uniform(num_rounds, degree.max(1))
+            }
+            DegreeBounds::PerRound(mut degrees) => {
+                for degree in &mut degrees {
+                    *degree = (*degree).max(1);
+                }
+                Self::from_rounds(degrees, 0)
+            }
+        }
     }
 
     /// The number of rounds.
@@ -146,13 +180,6 @@ impl DegreeSchedule {
         matches!(self.bounds, DegreeBounds::Uniform { .. })
     }
 
-    /// Checks every round is provable: degree at least 1 and a representable
-    /// coefficient count.
-    ///
-    /// # Errors
-    ///
-    /// [`SumcheckError::ZeroBatchDegree`] or [`SumcheckError::DegreeOverflow`]
-    /// if any round has an invalid degree.
     pub(crate) fn validate<F: Field>(&self) -> Result<(), SumcheckError<F>> {
         let count = if self.is_uniform() {
             1
@@ -160,14 +187,22 @@ impl DegreeSchedule {
             self.num_rounds()
         };
         for degree in self.degrees().take(count) {
-            if degree == 0 {
-                return Err(SumcheckError::ZeroBatchDegree {
-                    max_num_vars: self.num_rounds(),
-                });
-            }
             if degree.checked_add(1).is_none() {
                 return Err(SumcheckError::DegreeOverflow { degree });
             }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_compressed_widths<F: Field>(&self) -> Result<(), SumcheckError<F>> {
+        let has_zero = match &self.bounds {
+            DegreeBounds::Uniform { num_rounds, degree } => *num_rounds > 0 && *degree == 0,
+            DegreeBounds::PerRound(degrees) => degrees.contains(&0),
+        };
+        if has_zero {
+            return Err(SumcheckError::ZeroBatchDegree {
+                max_num_vars: self.num_rounds(),
+            });
         }
         Ok(())
     }

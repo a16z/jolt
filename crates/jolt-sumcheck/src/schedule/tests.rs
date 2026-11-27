@@ -1,6 +1,6 @@
 #![expect(clippy::unwrap_used, reason = "schedule tests require valid fixtures")]
 
-use jolt_field::{Prime64Offset59, Ring};
+use jolt_field::{Prime64Offset59, Ring, F128};
 use jolt_poly::CompressedPoly;
 use jolt_transcript::{protocol_tag, prover_transcript, Blake2b512};
 
@@ -34,9 +34,16 @@ fn each_round_takes_the_largest_active_member_degree() {
 }
 
 #[test]
-fn rounds_without_an_active_member_have_degree_one() {
-    let schedule = DegreeSchedule::batched::<F>(4, [member(0, &[3]), member(3, &[2])]).unwrap();
-    assert!(schedule.degrees().eq([3, 1, 1, 2]));
+fn inactive_member_bounds_follow_the_padding_rule() {
+    let members = [member(0, &[3]), member(3, &[2])];
+    let constant_extension = DegreeSchedule::batched::<F>(4, members.clone()).unwrap();
+    assert!(constant_extension.degrees().eq([3, 0, 0, 2]));
+    assert!(constant_extension
+        .into_compressed_widths()
+        .degrees()
+        .eq([3, 1, 1, 2]));
+    let zero_extension = DegreeSchedule::batched::<F128>(4, members).unwrap();
+    assert!(zero_extension.degrees().eq([3, 1, 1, 2]));
 }
 
 #[test]

@@ -98,6 +98,28 @@ impl<F: Field, C> SumcheckProof<F, C> {
         }
     }
 
+    /// Returns the number of rounds in a committed proof.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SumcheckError::WrongProofEncoding`] for a clear proof.
+    pub fn committed_round_count(&self) -> Result<usize, SumcheckError<F>> {
+        Ok(self.require_committed()?.rounds.len())
+    }
+
+    fn require_committed(&self) -> Result<&CommittedSumcheckProof<C>, SumcheckError<F>> {
+        match self {
+            Self::Committed(proof) => Ok(proof),
+            Self::Clear(clear) => Err(SumcheckError::WrongProofEncoding {
+                expected: "committed",
+                got: match clear {
+                    ClearProof::Full(_) => "full clear",
+                    ClearProof::Compressed(_) => "compressed clear",
+                },
+            }),
+        }
+    }
+
     /// Verifies a full-round clear sumcheck proof over `domain`.
     pub fn verify<T, D>(
         &self,
@@ -216,17 +238,8 @@ impl<F: Field, C> SumcheckProof<F, C> {
         T: FieldTranscript<F>,
         C: Clone + Encoding,
     {
-        match self {
-            Self::Committed(proof) => proof.verify_committed_consistency(statement, transcript),
-            Self::Clear(ClearProof::Full(_)) => Err(SumcheckError::WrongProofEncoding {
-                expected: "committed",
-                got: "full clear",
-            }),
-            Self::Clear(ClearProof::Compressed(_)) => Err(SumcheckError::WrongProofEncoding {
-                expected: "committed",
-                got: "compressed clear",
-            }),
-        }
+        self.require_committed()?
+            .verify_committed_consistency(statement, transcript)
     }
 
     /// Checks public consistency for a committed proof using the batch's
@@ -243,19 +256,8 @@ impl<F: Field, C> SumcheckProof<F, C> {
         T: FieldTranscript<F>,
         C: Clone + Encoding,
     {
-        match self {
-            Self::Committed(proof) => {
-                proof.verify_committed_consistency_scheduled(degrees, transcript)
-            }
-            Self::Clear(ClearProof::Full(_)) => Err(SumcheckError::WrongProofEncoding {
-                expected: "committed",
-                got: "full clear",
-            }),
-            Self::Clear(ClearProof::Compressed(_)) => Err(SumcheckError::WrongProofEncoding {
-                expected: "committed",
-                got: "compressed clear",
-            }),
-        }
+        self.require_committed()?
+            .verify_committed_consistency_scheduled(degrees, transcript)
     }
 
     /// [`verify_committed_consistency`](Self::verify_committed_consistency) taking the

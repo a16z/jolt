@@ -491,15 +491,28 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
             )
         });
         quote! {
+            fn __sumcheck_max_num_vars(&self) -> usize {
+                use #relations::ConcreteSumcheck as _;
+
+                let mut __max_num_vars = 0usize;
+                #(#rounds_fold)*
+                __max_num_vars
+            }
+
             /// Compute the public degree bounds in batch round order from
             /// the present members' activation offsets and round degrees.
             pub fn degree_schedule(
                 &self,
             ) -> ::core::result::Result<::jolt_sumcheck::DegreeSchedule, #krate::VerifierError> {
+                self.__sumcheck_degree_schedule(self.__sumcheck_max_num_vars())
+            }
+
+            fn __sumcheck_degree_schedule(
+                &self,
+                __max_num_vars: usize,
+            ) -> ::core::result::Result<::jolt_sumcheck::DegreeSchedule, #krate::VerifierError> {
                 use #relations::ConcreteSumcheck as _;
 
-                let mut __max_num_vars = 0usize;
-                #(#rounds_fold)*
                 let mut __members = ::std::vec::Vec::new();
                 #(#member_degrees)*
                 ::jolt_sumcheck::DegreeSchedule::batched(__max_num_vars, __members)
@@ -664,7 +677,10 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
 
                 #(#sum_bindings)*
 
-                let __degrees = self.degree_schedule()?;
+                let mut __degrees = self.degree_schedule()?;
+                if __R::PAD_SCHEDULED_ROUNDS {
+                    __degrees = __degrees.into_compressed_widths();
+                }
                 let __max_num_vars = __degrees.num_rounds();
 
                 let mut __input_claims = ::std::vec::Vec::new();
@@ -801,7 +817,17 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                     );
                 }
 
-                let __degrees = self.degree_schedule()?;
+                let __num_proof_rounds = proof.committed_round_count().map_err(#sumcheck_error)?;
+                let __max_num_vars = self.__sumcheck_max_num_vars();
+                if __num_proof_rounds != __max_num_vars {
+                    return ::core::result::Result::Err((#sumcheck_error)(
+                        ::jolt_sumcheck::SumcheckError::WrongNumberOfRounds {
+                            expected: __max_num_vars,
+                            got: __num_proof_rounds,
+                        },
+                    ));
+                }
+                let __degrees = self.__sumcheck_degree_schedule(__max_num_vars)?;
 
                 let mut __batching_coefficients = ::std::vec::Vec::new();
                 #(#coeff_draws_zk)*
@@ -813,7 +839,7 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                 ::core::result::Result::Ok(::jolt_sumcheck::BatchedCommittedSumcheckConsistency {
                     consistency: __consistency,
                     batching_coefficients: __batching_coefficients,
-                    max_num_vars: __degrees.num_rounds(),
+                    max_num_vars: __max_num_vars,
                     max_degree: __degrees.max_degree(),
                 })
             }

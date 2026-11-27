@@ -128,15 +128,20 @@ where
         self.symbolic().rounds()
     }
 
+    /// The maximum degree bound. By default the batch uses this bound in
+    /// every member round. An override of [`Self::round_degrees`] can tighten
+    /// individual rounds subject to this maximum.
     fn degree(&self) -> usize {
         self.symbolic().degree()
     }
 
     /// The declared degree bounds in the instance's round order, with exactly
-    /// [`Self::rounds`] entries. Derive each bound from verifier-approved
+    /// [`Self::rounds`] entries. The default repeats [`Self::degree`]. A
+    /// member can override this method to use [`SymbolicSumcheck::round_degree`]
+    /// or another tighter bound. Derive each bound from verifier-approved
     /// statement data. Each bound must be at most [`Self::degree`] and cover
     /// the honest round polynomial for every assignment of the earlier
-    /// challenges. See [`SymbolicSumcheck::round_degree`].
+    /// challenges.
     ///
     /// # Errors
     ///
@@ -148,8 +153,7 @@ where
         degrees
             .try_reserve_exact(rounds)
             .map_err(|_| SumcheckError::ScheduleAllocationFailed { rounds })?;
-        let symbolic = self.symbolic();
-        degrees.extend((0..rounds).map(|round| symbolic.round_degree(round)));
+        degrees.resize(rounds, self.degree());
         Ok(degrees)
     }
 
@@ -1278,13 +1282,26 @@ mod begin_batch_tests {
     use super::{ConcreteSumcheck, SumcheckInputPoints, SumcheckOutputPoints};
     use crate::stages::stage5::{InstructionReadRaf, RegistersValEvaluation};
     use crate::VerifierError;
-    use jolt_claims::protocols::jolt::geometry::dimensions::TraceDimensions;
+    use jolt_claims::protocols::jolt::geometry::dimensions::{
+        TraceDimensions, REGISTER_ADDRESS_BITS,
+    };
     use jolt_claims::protocols::jolt::geometry::instruction::InstructionReadRafDimensions;
     use jolt_claims::protocols::jolt::relations::instruction::InstructionReadRafInputClaims;
-    use jolt_claims::protocols::jolt::relations::registers::RegistersValEvaluationInputClaims;
-    use jolt_field::{Fr, JoltField, Ring};
-    use jolt_sumcheck::{BatchMember, ClearSumcheckRecorder, SumcheckError};
-    use jolt_transcript::{FieldTranscript, Transcript};
+    use jolt_claims::protocols::jolt::relations::registers::{
+        RegistersValEvaluationInputClaims, RegistersValEvaluationOutputClaims,
+    };
+    use jolt_claims::protocols::jolt::JoltDerivedId;
+    use jolt_claims::NoChallenges;
+    use jolt_field::{Fr, JoltField, Ring, F128};
+    use jolt_poly::CompressedPoly;
+    use jolt_sumcheck::{
+        BatchMember, ClearSumcheckRecorder, CommittedOutputClaims, CommittedRound,
+        CommittedSumcheckProof, CompressedSumcheckProof, SumcheckError, SumcheckProof,
+    };
+    use jolt_transcript::{
+        protocol_tag, prover_transcript, FieldTranscript, Keccak, Script, ScriptedTranscript,
+        Transcript,
+    };
 
     #[derive(super::SumcheckBatch)]
     #[sumcheck_batch(crate = "crate")]
@@ -1321,8 +1338,14 @@ mod begin_batch_tests {
             registers_val_evaluation: Some(RegistersValEvaluation::new(TraceDimensions::new(6))),
         };
 
+        let registers = sumchecks.registers_val_evaluation.as_ref().unwrap();
+        let prefix = registers.degree();
+        let suffix = sumchecks.instruction_read_raf.degree().max(prefix);
+        assert!(suffix > prefix);
         let schedule = sumchecks.degree_schedule().unwrap();
-        assert!(schedule.degrees().eq([3, 5, 5, 5, 5, 5]));
+        assert!(schedule
+            .degrees()
+            .eq([prefix, suffix, suffix, suffix, suffix, suffix]));
     }
 
     #[derive(Clone)]
@@ -1363,6 +1386,155 @@ mod begin_batch_tests {
         registers: ScheduleFixtureMember<F>,
     }
 
+    fn committed_round(degree: usize) -> SumcheckProof<Fr, Fr> {
+        SumcheckProof::Committed(CommittedSumcheckProof {
+            rounds: vec![CommittedRound {
+                commitment: Fr::from_u64(7),
+                degree,
+            }],
+            output_claims: CommittedOutputClaims::default(),
+        })
+    }
+
+    #[test]
+    fn verify_zk_checks_a_zero_degree_bound() {
+        let sumchecks = ScheduleFixtureSumchecks {
+            registers: ScheduleFixtureMember {
+                registers: RegistersValEvaluation::new(TraceDimensions::new(1)),
+                degree: 0,
+                round_degrees: vec![0],
+            },
+        };
+        let (_, accepted) =
+            record(|transcript| sumchecks.verify_zk(&committed_round(0), transcript));
+        assert_eq!(accepted.unwrap().max_degree, 0);
+
+        let (_, rejected) =
+            record(|transcript| sumchecks.verify_zk(&committed_round(1), transcript));
+        let expected = SumcheckError::<Fr>::DegreeBoundExceeded { got: 1, max: 0 }.to_string();
+        assert!(matches!(
+            rejected,
+            Err(VerifierError::StageClaimSumcheckFailed { reason, .. }) if reason == expected
+        ));
+    }
+
+    #[derive(Clone)]
+    struct ConcreteDegreeMember<F: JoltField> {
+        registers: RegistersValEvaluation<F>,
+        degree: usize,
+    }
+
+    impl<F: JoltField> ConcreteSumcheck<F> for ConcreteDegreeMember<F> {
+        type Symbolic = <RegistersValEvaluation<F> as ConcreteSumcheck<F>>::Symbolic;
+
+        fn symbolic(&self) -> &Self::Symbolic {
+            self.registers.symbolic()
+        }
+
+        fn degree(&self) -> usize {
+            self.degree
+        }
+
+        fn derive_opening_points(
+            &self,
+            sumcheck_point: &[F],
+            input_points: &SumcheckInputPoints<F, Self>,
+        ) -> Result<SumcheckOutputPoints<F, Self>, VerifierError> {
+            self.registers
+                .derive_opening_points(sumcheck_point, input_points)
+        }
+
+        fn derive_output_term(
+            &self,
+            id: &JoltDerivedId,
+            input_points: &SumcheckInputPoints<F, Self>,
+            output_points: &SumcheckOutputPoints<F, Self>,
+            challenges: &NoChallenges<F>,
+        ) -> Result<F, VerifierError> {
+            self.registers
+                .derive_output_term(id, input_points, output_points, challenges)
+        }
+    }
+
+    #[derive(super::SumcheckBatch)]
+    #[sumcheck_batch(crate = "crate")]
+    struct ConcreteDegreeSumchecks<F: JoltField> {
+        registers: ConcreteDegreeMember<F>,
+    }
+
+    #[test]
+    fn verify_zk_uses_a_linear_concrete_degree_override() {
+        let sumchecks = ConcreteDegreeSumchecks {
+            registers: ConcreteDegreeMember {
+                registers: RegistersValEvaluation::new(TraceDimensions::new(1)),
+                degree: 1,
+            },
+        };
+        let (_, result) = record(|transcript| sumchecks.verify_zk(&committed_round(1), transcript));
+        assert_eq!(result.unwrap().max_degree, 1);
+    }
+
+    #[test]
+    fn verify_clear_prices_a_conservative_concrete_degree_override() {
+        struct PowCheck(u64);
+
+        impl Script<F128> for PowCheck {
+            const UNPRICED: bool = false;
+
+            fn draw(&mut self, _challenges: &mut [F128]) {}
+
+            fn check_bytes(&mut self, bytes: &mut [u8]) {
+                bytes.copy_from_slice(&self.0.to_le_bytes());
+            }
+        }
+
+        let sumchecks = ConcreteDegreeSumchecks::<F128> {
+            registers: ConcreteDegreeMember {
+                registers: RegistersValEvaluation::new(TraceDimensions::new(1)),
+                degree: 8,
+            },
+        };
+        let zero = F128::from_u64(0);
+        let proof = SumcheckProof::<F128, F128>::from(CompressedSumcheckProof {
+            round_polynomials: vec![CompressedPoly::new(vec![zero])],
+            pow_nonces: vec![0],
+        });
+        let verify = |word| {
+            let inner = prover_transcript::<Keccak>(&protocol_tag(b"concrete-degree-pow"), b"");
+            let mut transcript = ScriptedTranscript::scripted_by(inner, PowCheck(word));
+            let challenges = sumchecks.draw_challenges(&mut transcript).unwrap();
+            sumchecks.verify_clear(
+                &ConcreteDegreeInputClaims {
+                    registers: RegistersValEvaluationInputClaims {
+                        registers_val: zero,
+                    },
+                },
+                &ConcreteDegreeInputPoints {
+                    registers: RegistersValEvaluationInputClaims {
+                        registers_val: vec![zero; REGISTER_ADDRESS_BITS + 1],
+                    },
+                },
+                &challenges,
+                &ConcreteDegreeOutputClaims {
+                    registers: RegistersValEvaluationOutputClaims {
+                        rd_inc: zero,
+                        rd_wa: zero,
+                    },
+                },
+                &proof,
+                &mut transcript,
+                5,
+            )
+        };
+        assert!(verify(8).is_ok());
+        // Degree three requires two zero low bits on F128. Degree eight requires three.
+        let expected = SumcheckError::<F128>::ProofOfWorkRejected { round: 0 }.to_string();
+        assert!(matches!(
+            verify(4),
+            Err(VerifierError::StageClaimSumcheckFailed { reason, .. }) if reason == expected
+        ));
+    }
+
     #[test]
     fn degree_schedule_rejects_an_override_shorter_than_the_member_window() {
         let sumchecks = ScheduleFixtureSumchecks::<Fr> {
@@ -1386,11 +1558,6 @@ mod begin_batch_tests {
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn verify_clear_checks_declared_pow_difficulty_for_zero_rounds() {
-        use jolt_claims::protocols::jolt::relations::registers::RegistersValEvaluationOutputClaims;
-        use jolt_field::F128;
-        use jolt_sumcheck::{CompressedSumcheckProof, SumcheckProof};
-        use jolt_transcript::{protocol_tag, prover_transcript, Keccak};
-
         let degree = 1usize << 58;
         let sumchecks = ScheduleFixtureSumchecks::<F128> {
             registers: ScheduleFixtureMember {

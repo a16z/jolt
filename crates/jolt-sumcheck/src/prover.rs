@@ -189,10 +189,8 @@ fn trim_round_polynomial<F: Field>(mut coefficients: Vec<F>) -> UnivariatePoly<F
 /// stage-side, so the stage computes its canonical opening values and calls
 /// `recorder.finish` itself.
 ///
-/// Returns [`SumcheckError::ZeroBatchDegree`] if `prelude.max_degree == 0` and
-/// the batch has rounds to prove — a sumcheck round polynomial must have
-/// degree at least 1 (the same invariant `SumcheckClaim::new` enforces on the
-/// verify side).
+/// Returns [`SumcheckError::ZeroBatchDegree`] if compressed clear recording
+/// receives a schedule with a round width of zero.
 #[tracing::instrument(
     skip_all,
     name = "prove_batch",
@@ -229,6 +227,9 @@ where
     let max_num_vars = prelude.max_num_vars;
 
     let degrees = prelude.degree_schedule();
+    if R::PAD_SCHEDULED_ROUNDS {
+        degrees.validate_compressed_widths()?;
+    }
     let pad_rounds = R::PAD_SCHEDULED_ROUNDS && !degrees.is_uniform();
     let mut running_claim = prelude.claimed_sum;
     let mut challenges = Vec::with_capacity(max_num_vars);

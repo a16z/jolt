@@ -313,7 +313,10 @@ where
     add_stage(
         builder,
         name,
-        SumcheckStatement::new(consistency.max_num_vars, consistency.max_degree.max(1)),
+        SumcheckStatement {
+            num_vars: consistency.max_num_vars,
+            degree: consistency.max_degree,
+        },
         domain_spec(batch_domain),
         consistency.consistency.clone(),
         output_claims,

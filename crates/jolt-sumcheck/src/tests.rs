@@ -1314,9 +1314,7 @@ fn pedersen_setup(capacity: u64) -> PedersenSetup<Bn254G1> {
     PedersenSetup::new(generators, generator.scalar_mul(&F::from_u64(99)))
 }
 
-/// A batch that declares `max_degree == 0` while having rounds to prove must
-/// be rejected with `ZeroBatchDegree`, not proved (a degree-0 round polynomial
-/// cannot carry a sumcheck round) and not panic.
+/// A clear batch with a zero-width round must return `ZeroBatchDegree`.
 #[test]
 fn prove_batch_rejects_zero_max_degree() {
     use crate::batch::{BatchMember, BatchPrelude};

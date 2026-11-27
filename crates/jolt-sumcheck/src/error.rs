@@ -24,10 +24,8 @@ pub enum SumcheckError<F: Field> {
         max: usize,
     },
 
-    /// A batch with rounds to prove declared a maximum degree of zero. A
-    /// sumcheck round polynomial must have degree at least 1 — the same
-    /// invariant `SumcheckClaim::new` enforces on the verify side.
-    #[error("batch declares max degree 0 with {max_num_vars} rounds to prove")]
+    /// A compressed clear round width or a mismatched batch maximum was zero.
+    #[error("batch declares a zero round width with {max_num_vars} rounds")]
     ZeroBatchDegree {
         /// Number of rounds that would need round polynomials.
         max_num_vars: usize,

@@ -59,7 +59,8 @@ pub trait SymbolicSumcheck {
     /// The degree bound for this relation's own round `round` in `0..rounds()`.
     /// Derive the bound from verifier-approved statement data. It must be at
     /// most [`degree`](Self::degree) and cover the honest round polynomial
-    /// for every assignment of the earlier challenges.
+    /// for every assignment of the earlier challenges. A concrete batch
+    /// member must opt in to these bounds through its `round_degrees` method.
     fn round_degree(&self, _round: usize) -> usize {
         self.degree()
     }
