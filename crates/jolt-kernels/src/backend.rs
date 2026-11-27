@@ -92,9 +92,39 @@ pub trait BuildRoundScheduler<F: JoltField> {
     fn build(&self, session: &mut ProofSession) -> Box<dyn RoundScheduler<F>>;
 }
 
+/// Selects the witness view passed to a protocol's kernel preparers.
+/// Prepared kernels have a `'static` object bound and must own or share any
+/// data they retain from the view.
+pub trait WitnessPlane<F: JoltField> {
+    /// The execution data stored by [`KernelContext`].
+    type Witness<'w>: ?Sized + 'w
+    where
+        F: 'w;
+
+    /// The view a preparer receives for the duration of a borrow.
+    type Ref<'w>: Copy
+    where
+        F: 'w;
+
+    /// Borrow a view of the bound execution data.
+    fn view<'w, 'a: 'w>(witness: &'w Self::Witness<'a>) -> Self::Ref<'w>;
+}
+
+/// The default witness plane, which passes a borrowed [`JoltWitnessPlane`].
+pub struct JoltPlane;
+
+impl<F: JoltField> WitnessPlane<F> for JoltPlane {
+    type Witness<'w> = dyn JoltWitnessPlane<F> + 'w;
+    type Ref<'w> = &'w (dyn JoltWitnessPlane<F> + 'w);
+
+    fn view<'w, 'a: 'w>(witness: &'w Self::Witness<'a>) -> Self::Ref<'w> {
+        witness
+    }
+}
+
 /// The universal backend trait behind [`JoltBackend`]'s naive-served slots:
-/// mint the [`SumcheckKernel`] that proves `R`, from the proof session, the
-/// witness plane, and the member's protocol inputs. The relation instance
+/// mint the [`SumcheckKernel`] that proves `R`, from the proof state `S`, the
+/// witness plane `P`, and the member's protocol inputs. The relation instance
 /// inside [`ProverInputs`] IS the typed request — kernels read
 /// dimensions/points off its accessors instead of receiving them as restated
 /// constructor arguments, so batch/kernel geometry divergence is
@@ -109,7 +139,7 @@ pub trait BuildRoundScheduler<F: JoltField> {
 /// The internal registry seam: the coordinator uses [`KernelContext`],
 /// and [`KernelContext`] supplies its bound witness to these slots. Never implemented by
 /// hand for [`JoltBackend`]: `#[derive(KernelSlots)]` emits one impl per
-/// `Box<dyn PrepareKernel<F, R>>` field, delegating to that field, so the
+/// `Box<dyn PrepareKernel<F, R, ..>>` field, delegating to that field, so the
 /// field's own type is the relation→slot mapping and registry and resolution
 /// cannot diverge. A field that names `PrepareKernel` in any other shape
 /// (an extra bound such as `+ Send`, a wrapper, a wrong argument count) is a
@@ -119,17 +149,28 @@ pub trait BuildRoundScheduler<F: JoltField> {
 // No claim-trait where-clauses: `R: ConcreteSumcheck<F>` already implies them
 // (the ConcreteSumcheck where-clauses are elaborated at every use site), and
 // the relation-family-generic spellings would restate them for nothing.
-pub trait PrepareKernel<F, R>
+pub trait PrepareKernel<F, R, P = JoltPlane, S = ProofSession>
 where
     F: JoltField,
     R: ConcreteSumcheck<F>,
+    P: WitnessPlane<F>,
 {
     fn prepare(
         &self,
-        session: &mut ProofSession,
-        witness: &dyn JoltWitnessPlane<F>,
+        state: &mut S,
+        witness: P::Ref<'_>,
         inputs: ProverInputs<'_, F, R>,
-    ) -> Result<Box<dyn SumcheckKernel<F, Relation = R>>, KernelError<F>>;
+    ) -> Result<Box<dyn SumcheckKernel<F, S, Relation = R>>, KernelError<F>>;
+}
+
+/// Handles a request on the proof state between batches. Backend-specific
+/// requests use a registry slot.
+pub trait ApplyState<Request> {
+    /// The result of applying the request.
+    type Output;
+
+    /// Apply the request to this proof's state.
+    fn apply_state(&mut self, request: Request) -> Self::Output;
 }
 
 /// The kernel registry: one independently swappable slot per kernel entry.
@@ -206,15 +247,19 @@ where
     pub joint_opening: Box<dyn JointOpeningPolynomials<F>>,
 }
 
-/// A reusable kernel registry bound to one execution. The coordinator borrows
-/// this context mutably; its working session stays bound to the witness.
-/// The witness is mandatory and private; only kernel implementations receive it.
-/// Full proving consumes this binding and its session; the registry remains
-/// reusable across independent executions.
-pub struct KernelContext<'a, F: JoltField, B: ?Sized> {
+/// A reusable kernel registry bound to the witness and state for one proof.
+/// Only kernel implementations receive the witness view. The coordinator
+/// borrows this context mutably and consumes it when proving finishes.
+pub struct KernelContext<
+    'a,
+    F: JoltField,
+    B: ?Sized,
+    P: WitnessPlane<F> = JoltPlane,
+    S = ProofSession,
+> {
     registry: &'a B,
-    witness: Box<dyn JoltWitnessPlane<F> + 'a>,
-    session: ProofSession,
+    witness: Box<P::Witness<'a>>,
+    session: S,
 }
 
 impl<'a, F: JoltField, B: ?Sized> KernelContext<'a, F, B> {
@@ -226,41 +271,7 @@ impl<'a, F: JoltField, B: ?Sized> KernelContext<'a, F, B> {
         witness: impl JoltWitnessPlane<F> + 'a,
         session: ProofSession,
     ) -> Self {
-        Self {
-            registry,
-            witness: Box::new(witness),
-            session,
-        }
-    }
-
-    /// Inspect proof-local state without detaching it from this execution.
-    pub fn session(&self) -> &ProofSession {
-        &self.session
-    }
-
-    /// Release the completed execution, dropping retained kernel state in the background.
-    pub fn finish(self) {
-        crate::mem::drop_in_background_thread(self.session);
-    }
-
-    pub fn park_residue<R: ConcreteSumcheck<F> + 'static>(
-        &mut self,
-        kernel: Box<dyn SumcheckKernel<F, Relation = R>>,
-    ) {
-        kernel.park_residue(&mut self.session);
-    }
-
-    /// Transfer the round-group owner this kernel prepared, if any.
-    pub fn take_round_group<R: ConcreteSumcheck<F>>(
-        &mut self,
-        kernel: &mut dyn SumcheckKernel<F, Relation = R>,
-    ) -> Result<Option<BoxedSumcheckGroup<F>>, KernelError<F>> {
-        kernel.take_round_group(&mut self.session)
-    }
-
-    /// Move the group's cross-batch state into this proof's session.
-    pub fn park_round_group(&mut self, group: BoxedSumcheckGroup<F>) {
-        group.park_residue(&mut self.session);
+        Self::with_plane(registry, Box::new(witness), session)
     }
 
     /// Check the bound witness's declared polynomial support before dispatch.
@@ -271,18 +282,72 @@ impl<'a, F: JoltField, B: ?Sized> KernelContext<'a, F, B> {
     ) -> Result<(), WitnessError> {
         jolt_witness::validate_servable(self.witness.as_ref(), ids)
     }
+}
+
+impl<'a, F: JoltField, B: ?Sized, P: WitnessPlane<F>, S> KernelContext<'a, F, B, P, S> {
+    /// Bind a protocol's execution data and its initial proof state.
+    pub fn with_plane(registry: &'a B, witness: Box<P::Witness<'a>>, session: S) -> Self {
+        Self {
+            registry,
+            witness,
+            session,
+        }
+    }
+
+    /// Inspect proof-local state without detaching it from this execution.
+    pub fn session(&self) -> &S {
+        &self.session
+    }
+
+    /// Apply a request to the bound proof state.
+    pub fn apply_state<Request>(&mut self, request: Request) -> <S as ApplyState<Request>>::Output
+    where
+        S: ApplyState<Request>,
+    {
+        self.session.apply_state(request)
+    }
+
+    /// Release the completed execution, dropping retained kernel state in the background.
+    pub fn finish(self)
+    where
+        S: Send + 'static,
+    {
+        crate::mem::drop_in_background_thread(self.session);
+    }
+
+    pub fn park_residue<R: ConcreteSumcheck<F> + 'static>(
+        &mut self,
+        kernel: Box<dyn SumcheckKernel<F, S, Relation = R>>,
+    ) where
+        S: 'static,
+    {
+        kernel.park_residue(&mut self.session);
+    }
+
+    /// Transfer the round-group owner this kernel prepared, if any.
+    pub fn take_round_group<R: ConcreteSumcheck<F>>(
+        &mut self,
+        kernel: &mut dyn SumcheckKernel<F, S, Relation = R>,
+    ) -> Result<Option<BoxedSumcheckGroup<F, S>>, KernelError<F>> {
+        kernel.take_round_group(&mut self.session)
+    }
+
+    /// Move the group's cross-batch residue into this proof's state.
+    pub fn park_round_group(&mut self, group: BoxedSumcheckGroup<F, S>) {
+        group.park_residue(&mut self.session);
+    }
 
     /// Prepare a kernel using this proof's execution data.
     pub fn prepare<R>(
         &mut self,
         inputs: ProverInputs<'_, F, R>,
-    ) -> Result<Box<dyn SumcheckKernel<F, Relation = R>>, KernelError<F>>
+    ) -> Result<Box<dyn SumcheckKernel<F, S, Relation = R>>, KernelError<F>>
     where
         R: ConcreteSumcheck<F>,
-        B: PrepareKernel<F, R>,
+        B: PrepareKernel<F, R, P, S>,
     {
         self.registry
-            .prepare(&mut self.session, self.witness.as_ref(), inputs)
+            .prepare(&mut self.session, P::view(self.witness.as_ref()), inputs)
     }
 }
 

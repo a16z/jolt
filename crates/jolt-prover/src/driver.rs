@@ -22,13 +22,11 @@
 //! See `specs/prover-stage-drivers.md`.
 
 #[cfg(feature = "allocative")]
-use allocative::FlameGraphBuilder;
+use allocative::{Allocative, FlameGraphBuilder};
 use jolt_claims::SymbolicSumcheck;
 use jolt_field::JoltField;
-#[cfg(feature = "allocative")]
-use jolt_kernels::ProofSession;
 use jolt_kernels::{
-    KernelContext, PrepareKernel, ProverInputs, SumcheckKernel, SumcheckKernelError,
+    KernelContext, PrepareKernel, ProverInputs, SumcheckKernel, SumcheckKernelError, WitnessPlane,
 };
 use jolt_poly::UnivariatePoly;
 use jolt_sumcheck::{
@@ -82,6 +80,39 @@ pub trait StageProver<F: JoltField>: Sized {
         Rec: SumcheckRecorder<F>,
         T: FieldTranscript<F> + ProverTranscript;
 
+    /// Prove with a custom witness plane and proof state.
+    #[expect(clippy::too_many_arguments, reason = "same stage inputs as prove")]
+    fn prove_with_context<B, Rec, T, P, S>(
+        &self,
+        kernels: &mut KernelContext<'_, F, B, P, S>,
+        scheduler: &mut dyn RoundScheduler<F>,
+        inputs: &Self::InputClaims,
+        input_points: &Self::InputPoints,
+        challenges: &Self::Challenges,
+        recorder: Rec,
+        transcript: &mut T,
+    ) -> Result<Proved<F, Self, Rec::Proof>, ProverError<F>>
+    where
+        B: ?Sized,
+        P: WitnessPlane<F>,
+        Self: StageDriver<F, P, S>,
+        for<'a> KernelContext<'a, F, B, P, S>:
+            KernelSource<F, Self, <Self as StageDriver<F, P, S>>::Prepared>,
+        Rec: SumcheckRecorder<F>,
+        T: FieldTranscript<F> + ProverTranscript,
+    {
+        StageDriver::prove_batch(
+            self,
+            kernels,
+            scheduler,
+            inputs,
+            input_points,
+            challenges,
+            recorder,
+            transcript,
+        )
+    }
+
     /// The stage's absorbed opening scalars, in the stage's curated order
     /// (stage 6b's runtime point dedup reorders the returned values). The
     /// default emitted by `impl_stage_prover!` returns the derive-generated
@@ -94,21 +125,84 @@ pub trait StageProver<F: JoltField>: Sized {
     ) -> Result<Vec<F>, ProverError<F>>;
 }
 
-/// The per-stage kernel-source bound collector: `impl_stage_prover!` emits
-/// one blanket impl per stage — over any `B` carrying `PrepareKernel<F, R>`
-/// for exactly that stage's member relations — so [`StageProver::prove`]'s `B`
-/// bound stays uniform while each stage demands exactly its members' slots.
-/// `prepare_members` mints the typed kernel bundle in declaration order
-/// (`Option` members gated on presence, mismatched presence attributed to the
-/// member's relation id).
-pub trait KernelSource<F: JoltField, S: StageProver<F>> {
+/// Collects the preparation slots for a stage. Each generated driver requires
+/// its members' slots and prepares them in declaration order. A conditional
+/// member is prepared only when its relation and all of its inputs are present.
+pub trait KernelSource<F: JoltField, S: StageProver<F>, K = <S as StageProver<F>>::Kernels> {
     fn prepare_members(
         &mut self,
         batch: &S,
         inputs: &S::InputClaims,
         input_points: &S::InputPoints,
         challenges: &S::Challenges,
-    ) -> Result<S::Kernels, ProverError<F>>;
+    ) -> Result<K, ProverError<F>>;
+}
+
+/// The state bound for retiring boxed kernels and, when enabled, heap snapshots.
+#[doc(hidden)]
+#[cfg(feature = "allocative")]
+pub trait DriverState: Allocative + 'static {}
+#[cfg(feature = "allocative")]
+impl<T: Allocative + 'static> DriverState for T {}
+#[doc(hidden)]
+#[cfg(not(feature = "allocative"))]
+pub trait DriverState: 'static {}
+#[cfg(not(feature = "allocative"))]
+impl<T: 'static> DriverState for T {}
+
+/// The plane- and state-generic implementation of a generated stage.
+#[doc(hidden)]
+pub trait StageDriver<F: JoltField, P: WitnessPlane<F>, S>: StageProver<F> {
+    type Prepared;
+
+    #[expect(clippy::too_many_arguments, reason = "same stage inputs as prove")]
+    fn prove_batch<B, Rec, T>(
+        &self,
+        kernels: &mut KernelContext<'_, F, B, P, S>,
+        scheduler: &mut dyn RoundScheduler<F>,
+        inputs: &Self::InputClaims,
+        input_points: &Self::InputPoints,
+        challenges: &Self::Challenges,
+        recorder: Rec,
+        transcript: &mut T,
+    ) -> Result<Proved<F, Self, Rec::Proof>, ProverError<F>>
+    where
+        B: ?Sized,
+        for<'a> KernelContext<'a, F, B, P, S>: KernelSource<F, Self, Self::Prepared>,
+        Rec: SumcheckRecorder<F>,
+        T: FieldTranscript<F> + ProverTranscript;
+}
+
+/// The kernel slots required by a generated stage.
+#[doc(hidden)]
+pub trait PrepareStage<F: JoltField, B: ?Sized, P: WitnessPlane<F>, S>:
+    StageDriver<F, P, S>
+{
+    fn prepare_stage(
+        &self,
+        kernels: &mut KernelContext<'_, F, B, P, S>,
+        inputs: &Self::InputClaims,
+        input_points: &Self::InputPoints,
+        challenges: &Self::Challenges,
+    ) -> Result<Self::Prepared, ProverError<F>>;
+}
+
+impl<F, B, P, S, Batch> KernelSource<F, Batch, Batch::Prepared> for KernelContext<'_, F, B, P, S>
+where
+    F: JoltField,
+    B: ?Sized,
+    P: WitnessPlane<F>,
+    Batch: PrepareStage<F, B, P, S>,
+{
+    fn prepare_members(
+        &mut self,
+        batch: &Batch,
+        inputs: &Batch::InputClaims,
+        input_points: &Batch::InputPoints,
+        challenges: &Batch::Challenges,
+    ) -> Result<Batch::Prepared, ProverError<F>> {
+        batch.prepare_stage(self, inputs, input_points, challenges)
+    }
 }
 
 /// A proved stage batch, as assembled by the generated
@@ -186,7 +280,7 @@ where
 #[cfg(feature = "allocative")]
 pub fn mid_stage_flamegraph(
     label: &str,
-    session: &ProofSession,
+    session: &impl DriverState,
     visit_members: impl FnOnce(&mut FlameGraphBuilder),
 ) {
     jolt_profiling::capture_heap_snapshot(label, |snapshot| {
@@ -208,6 +302,23 @@ where
     F: JoltField,
     R: ConcreteSumcheck<F>,
     B: PrepareKernel<F, R> + ?Sized,
+{
+    prepare_required_with_context(kernels, relation, claims, points, challenges)
+}
+
+#[doc(hidden)]
+pub fn prepare_required_with_context<F, R, B, P, S>(
+    kernels: &mut KernelContext<'_, F, B, P, S>,
+    relation: &R,
+    claims: &SumcheckInputClaims<F, R>,
+    points: &SumcheckInputPoints<F, R>,
+    challenges: &ConcreteSumcheckChallenges<F, R>,
+) -> Result<Box<dyn SumcheckKernel<F, S, Relation = R>>, ProverError<F>>
+where
+    F: JoltField,
+    R: ConcreteSumcheck<F>,
+    P: WitnessPlane<F>,
+    B: PrepareKernel<F, R, P, S> + ?Sized,
 {
     Ok(kernels.prepare(ProverInputs {
         relation,
@@ -238,9 +349,30 @@ where
     R: ConcreteSumcheck<F>,
     B: PrepareKernel<F, R> + ?Sized,
 {
+    prepare_optional_with_context(kernels, relation, claims, points, challenges)
+}
+
+#[doc(hidden)]
+#[expect(
+    clippy::type_complexity,
+    reason = "the optional boxed member is typed by relation and state"
+)]
+pub fn prepare_optional_with_context<F, R, B, P, S>(
+    kernels: &mut KernelContext<'_, F, B, P, S>,
+    relation: Option<&R>,
+    claims: Option<&SumcheckInputClaims<F, R>>,
+    points: Option<&SumcheckInputPoints<F, R>>,
+    challenges: Option<&ConcreteSumcheckChallenges<F, R>>,
+) -> Result<Option<Box<dyn SumcheckKernel<F, S, Relation = R>>>, ProverError<F>>
+where
+    F: JoltField,
+    R: ConcreteSumcheck<F>,
+    P: WitnessPlane<F>,
+    B: PrepareKernel<F, R, P, S> + ?Sized,
+{
     match (relation, claims, points, challenges) {
         (Some(relation), Some(claims), Some(points), Some(challenges)) => Ok(Some(
-            prepare_required(kernels, relation, claims, points, challenges)?,
+            prepare_required_with_context(kernels, relation, claims, points, challenges)?,
         )),
         (None, None, None, None) => Ok(None),
         (Some(relation), _, _, _) => Err(VerifierError::StageClaimSumcheckFailed {
@@ -262,6 +394,21 @@ where
 /// every cell is present (the presence invariants were enforced at prepare).
 pub fn validate_optional_tables<F, R>(
     kernel: Option<&dyn SumcheckKernel<F, Relation = R>>,
+    relation: Option<&R>,
+    input_points: Option<&SumcheckInputPoints<F, R>>,
+    output_points: Option<&SumcheckOutputPoints<F, R>>,
+    challenges: Option<&ConcreteSumcheckChallenges<F, R>>,
+) -> Result<(), SumcheckKernelError<F>>
+where
+    F: JoltField,
+    R: ConcreteSumcheck<F>,
+{
+    validate_optional_tables_with_state(kernel, relation, input_points, output_points, challenges)
+}
+
+#[doc(hidden)]
+pub fn validate_optional_tables_with_state<F, R, S>(
+    kernel: Option<&dyn SumcheckKernel<F, S, Relation = R>>,
     relation: Option<&R>,
     input_points: Option<&SumcheckInputPoints<F, R>>,
     output_points: Option<&SumcheckOutputPoints<F, R>>,
@@ -296,6 +443,18 @@ where
     F: JoltField,
     R: ConcreteSumcheck<F>,
 {
+    extract_optional_with_state(kernel, inputs)
+}
+
+#[doc(hidden)]
+pub fn extract_optional_with_state<F, R, S>(
+    kernel: Option<&mut (dyn SumcheckKernel<F, S, Relation = R> + '_)>,
+    inputs: Option<&SumcheckInputClaims<F, R>>,
+) -> Result<Option<SumcheckOutputClaims<F, R>>, SumcheckKernelError<F>>
+where
+    F: JoltField,
+    R: ConcreteSumcheck<F>,
+{
     match (kernel, inputs) {
         (Some(kernel), Some(inputs)) => kernel.output_claims(inputs).map(Some),
         (None, _) => Ok(None),
@@ -309,18 +468,20 @@ where
 /// presence: the kernel-bundle tuple element type, the prepare expression,
 /// the group transfer, the labeled round entry, the derived-table cross-check,
 /// and the typed extraction.
+#[doc(hidden)]
+#[macro_export]
 macro_rules! __stage_member {
-    (kernel_ty required $relation:ident) => {
-        ::std::boxed::Box<dyn ::jolt_kernels::SumcheckKernel<F, Relation = $relation<F>>>
+    (kernel_ty required $relation:ident, $state:ty) => {
+        ::std::boxed::Box<dyn ::jolt_kernels::SumcheckKernel<F, $state, Relation = $relation<F>>>
     };
-    (kernel_ty optional $relation:ident) => {
+    (kernel_ty optional $relation:ident, $state:ty) => {
         ::core::option::Option<
-            ::std::boxed::Box<dyn ::jolt_kernels::SumcheckKernel<F, Relation = $relation<F>>>,
+            ::std::boxed::Box<dyn ::jolt_kernels::SumcheckKernel<F, $state, Relation = $relation<F>>>,
         >
     };
     (prepare required $member:ident, $relation:ident, $source:expr, $batch:expr, $inputs:expr, $points:expr, $challenges:expr) => {
         ::tracing::info_span!(concat!(stringify!($relation), "::prepare")).in_scope(|| {
-            $crate::driver::prepare_required::<F, $relation<F>, _>(
+            $crate::driver::prepare_required_with_context::<F, $relation<F>, _, _, _>(
                 $source,
                 &$batch.$member,
                 &$inputs.$member,
@@ -331,7 +492,7 @@ macro_rules! __stage_member {
     };
     (prepare optional $member:ident, $relation:ident, $source:expr, $batch:expr, $inputs:expr, $points:expr, $challenges:expr) => {
         ::tracing::info_span!(concat!(stringify!($relation), "::prepare")).in_scope(|| {
-            $crate::driver::prepare_optional::<F, $relation<F>, _>(
+            $crate::driver::prepare_optional_with_context::<F, $relation<F>, _, _, _>(
                 $source,
                 $batch.$member.as_ref(),
                 $inputs.$member.as_ref(),
@@ -357,13 +518,13 @@ macro_rules! __stage_member {
     (round_slot required $member:ident, $relation:ident) => {
         ::core::option::Option::Some(::jolt_sumcheck::RoundMember {
             rounds: &mut *$member as &mut dyn ::jolt_sumcheck::ProveRounds<F>,
-            labels: $crate::driver::__stage_member!(labels $relation),
+            labels: $crate::__stage_member!(labels $relation),
         })
     };
     (round_slot optional $member:ident, $relation:ident) => {
         $member.as_mut().map(|__kernel| ::jolt_sumcheck::RoundMember {
             rounds: &mut **__kernel as &mut dyn ::jolt_sumcheck::ProveRounds<F>,
-            labels: $crate::driver::__stage_member!(labels $relation),
+            labels: $crate::__stage_member!(labels $relation),
         })
     };
     (labels $relation:ident) => {
@@ -386,7 +547,7 @@ macro_rules! __stage_member {
     (validate optional $member:ident, $relation:ident, $self:expr, $input_points:expr, $output_points:expr, $challenges:expr) => {
         ::tracing::info_span!(concat!(stringify!($relation), "::validate_derived_tables"))
             .in_scope(|| {
-                $crate::driver::validate_optional_tables(
+                $crate::driver::validate_optional_tables_with_state(
                     $member.as_deref(),
                     $self.$member.as_ref(),
                     $input_points.$member.as_ref(),
@@ -402,7 +563,7 @@ macro_rules! __stage_member {
     (extract optional $member:ident, $relation:ident, $inputs:expr) => {{
         let __span = ::tracing::info_span!(concat!(stringify!($relation), "::output_claims"));
         __span.in_scope(|| {
-            $crate::driver::extract_optional($member.as_deref_mut(), $inputs.$member.as_ref())
+            $crate::driver::extract_optional_with_state($member.as_deref_mut(), $inputs.$member.as_ref())
         })?
     }};
     (park required $member:ident, $context:expr) => {
@@ -417,10 +578,12 @@ macro_rules! __stage_member {
 
 /// Apply the prover crate's heap instrumentation in generated drivers.
 #[cfg(feature = "allocative")]
+#[doc(hidden)]
+#[macro_export]
 macro_rules! __stage_flame {
     ($label:expr, $session:expr, $groups:expr, [$($presence:ident $member:ident),+]) => {
         $crate::driver::mid_stage_flamegraph($label, $session, |__fg| {
-            $($crate::driver::__stage_flame!(visit $presence $member, __fg);)+
+            $($crate::__stage_flame!(visit $presence $member, __fg);)+
             for __group in $groups {
                 __fg.visit_root(&**__group);
             }
@@ -437,6 +600,8 @@ macro_rules! __stage_flame {
 }
 
 #[cfg(not(feature = "allocative"))]
+#[doc(hidden)]
+#[macro_export]
 macro_rules! __stage_flame {
     ($($tokens:tt)*) => {};
 }
@@ -445,6 +610,8 @@ macro_rules! __stage_flame {
 /// flag: `checked` runs the generated `validate_output_claims`; `unchecked`
 /// (a `no_output_shape` stage, whose wire shape is runtime-curated) has no
 /// validator to run.
+#[doc(hidden)]
+#[macro_export]
 macro_rules! __stage_shape_check {
     (checked, $self:expr, $claims:expr) => {
         $self.validate_output_claims(&$claims)?;
@@ -452,10 +619,9 @@ macro_rules! __stage_shape_check {
     (unchecked, $self:expr, $claims:expr) => {};
 }
 
-/// Expand one stage's [`StageProver`] and [`KernelSource`] impls from its
-/// derive-emitted member-list macro. Invoke as the member-list macro's
-/// callback, at a site where the batch's relation and aggregate names
-/// resolve:
+/// Generate a stage's [`StageProver`] implementation and kernel preparation
+/// from its derive-generated member list. Invoke as the member-list macro's
+/// callback where the batch's relation and aggregate names resolve.
 ///
 /// ```ignore
 /// jolt_verifier::stage3_sumchecks_members!(impl_stage_prover);
@@ -463,13 +629,14 @@ macro_rules! __stage_shape_check {
 /// // (the first closure parameter binds the batch, i.e. `&self`):
 /// jolt_verifier::stage6b_sumchecks_members!(impl_stage_prover curate = |batch, claims, points| { .. },);
 /// ```
+#[macro_export]
 macro_rules! impl_stage_prover {
     // Uncurated stage: default to the derive-generated canonical absorb order.
     // The batch receiver is an explicit closure parameter (not `self`) because
     // macro hygiene separates a `self` written in this arm from the `&self`
     // the main arm's method signature introduces.
     (batch = $($rest:tt)*) => {
-        $crate::driver::impl_stage_prover! {
+        $crate::impl_stage_prover! {
             curate = |__batch, __claims, __points| {
                 ::core::result::Result::Ok(__batch.opening_values(__claims))
             },
@@ -498,11 +665,56 @@ macro_rules! impl_stage_prover {
             type Challenges = $challenges_ty<F>;
             type OutputClaims = $output_claims<F>;
             type OutputPoints = $output_points<F>;
-            type Kernels = ( $($crate::driver::__stage_member!(kernel_ty $presence $relation),)+ );
+            type Kernels = ( $($crate::__stage_member!(kernel_ty $presence $relation, ::jolt_kernels::ProofSession),)+ );
 
             fn prove<B, Rec, T>(
                 &self,
                 kernels: &mut ::jolt_kernels::KernelContext<'_, F, B>,
+                scheduler: &mut dyn ::jolt_sumcheck::RoundScheduler<F>,
+                inputs: &Self::InputClaims,
+                input_points: &Self::InputPoints,
+                challenges: &Self::Challenges,
+                recorder: Rec,
+                transcript: &mut T,
+            ) -> ::core::result::Result<
+                $crate::driver::Proved<F, Self, Rec::Proof>,
+                $crate::ProverError<F>,
+            >
+            where
+                B: ?Sized,
+                for<'a> ::jolt_kernels::KernelContext<'a, F, B>: $crate::driver::KernelSource<F, Self>,
+                Rec: ::jolt_sumcheck::SumcheckRecorder<F>,
+                T: ::jolt_transcript::FieldTranscript<F> + ::jolt_transcript::ProverTranscript,
+            {
+                $crate::driver::StageProver::prove_with_context(
+                    self, kernels, scheduler, inputs, input_points, challenges, recorder, transcript,
+                )
+            }
+
+            fn curate_opening_values(
+                &self,
+                $curate_claims: &Self::OutputClaims,
+                $curate_points: &Self::OutputPoints,
+            ) -> ::core::result::Result<::std::vec::Vec<F>, $crate::ProverError<F>> {
+                let $curate_batch = self;
+                let _ = ($curate_batch, $curate_points);
+                $curate_body
+            }
+
+
+        }
+
+        impl<F, P, S> $crate::driver::StageDriver<F, P, S> for $batch<F>
+        where
+            F: ::jolt_field::JoltField,
+            P: ::jolt_kernels::WitnessPlane<F>,
+            S: $crate::driver::DriverState,
+        {
+            type Prepared = ( $($crate::__stage_member!(kernel_ty $presence $relation, S),)+ );
+
+            fn prove_batch<B, Rec, T>(
+                &self,
+                kernels: &mut ::jolt_kernels::KernelContext<'_, F, B, P, S>,
                 scheduler: &mut dyn ::jolt_sumcheck::RoundScheduler<F>,
                 inputs: &Self::InputClaims,
                 input_points: &Self::InputPoints,
@@ -515,7 +727,7 @@ macro_rules! impl_stage_prover {
             >
             where
                 B: ?Sized,
-                for<'a> ::jolt_kernels::KernelContext<'a, F, B>: $crate::driver::KernelSource<F, Self>,
+                for<'a> ::jolt_kernels::KernelContext<'a, F, B, P, S>: $crate::driver::KernelSource<F, Self, Self::Prepared>,
                 Rec: ::jolt_sumcheck::SumcheckRecorder<F>,
                 T: ::jolt_transcript::FieldTranscript<F> + ::jolt_transcript::ProverTranscript,
             {
@@ -531,11 +743,11 @@ macro_rules! impl_stage_prover {
                     input_points,
                     challenges,
                 )?;
-                let mut __groups: ::std::vec::Vec<::jolt_kernels::BoxedSumcheckGroup<F>> =
+                let mut __groups: ::std::vec::Vec<::jolt_kernels::BoxedSumcheckGroup<F, S>> =
                     ::std::vec::Vec::new();
-                $($crate::driver::__stage_member!(take $presence $member, kernels, __groups);)+
+                $($crate::__stage_member!(take $presence $member, kernels, __groups);)+
 
-                $crate::driver::__stage_flame!(
+                $crate::__stage_flame!(
                     concat!($label, "_prepared"),
                     kernels.session(),
                     &__groups,
@@ -544,7 +756,7 @@ macro_rules! impl_stage_prover {
 
                 let __proved = {
                     let mut __members: ::std::vec::Vec<::jolt_sumcheck::RoundMember<'_, F>> =
-                        [$($crate::driver::__stage_member!(round_slot $presence $member, $relation),)+]
+                        [$($crate::__stage_member!(round_slot $presence $member, $relation),)+]
                             .into_iter()
                             .flatten()
                             .collect();
@@ -573,21 +785,23 @@ macro_rules! impl_stage_prover {
 
                 let __output_points =
                     self.derive_opening_points(&__proved.challenges, input_points)?;
-                $($crate::driver::__stage_member!(
+                $($crate::__stage_member!(
                     validate $presence $member, $relation, self, input_points, __output_points, challenges
                 );)+
 
                 let __output_claims = $output_claims {
-                    $($member: $crate::driver::__stage_member!(extract $presence $member, $relation, inputs),)+
+                    $($member: $crate::__stage_member!(extract $presence $member, $relation, inputs),)+
                 };
                 for __group in __groups {
                     kernels.park_round_group(__group);
                 }
-                $($crate::driver::__stage_member!(park $presence $member, kernels);)+
+                $($crate::__stage_member!(park $presence $member, kernels);)+
 
                 let __opening_values =
-                    self.curate_opening_values(&__output_claims, &__output_points)?;
-                $crate::driver::__stage_shape_check!($shape, self, __output_claims);
+                    $crate::driver::StageProver::curate_opening_values(
+                        self, &__output_claims, &__output_points,
+                    )?;
+                $crate::__stage_shape_check!($shape, self, __output_claims);
 
                 let __expected = self.expected_final_claim(
                     &__coefficients,
@@ -619,36 +833,28 @@ macro_rules! impl_stage_prover {
                 })
             }
 
-            fn curate_opening_values(
-                &self,
-                $curate_claims: &Self::OutputClaims,
-                $curate_points: &Self::OutputPoints,
-            ) -> ::core::result::Result<::std::vec::Vec<F>, $crate::ProverError<F>> {
-                let $curate_batch = self;
-                let _ = ($curate_batch, $curate_points);
-                $curate_body
-            }
-
-
         }
 
-        impl<F: ::jolt_field::JoltField, B> $crate::driver::KernelSource<F, $batch<F>> for ::jolt_kernels::KernelContext<'_, F, B>
+        impl<F, B, P, S> $crate::driver::PrepareStage<F, B, P, S> for $batch<F>
         where
-            B: ?Sized $(+ ::jolt_kernels::PrepareKernel<F, $relation<F>>)+,
+            F: ::jolt_field::JoltField,
+            P: ::jolt_kernels::WitnessPlane<F>,
+            S: $crate::driver::DriverState,
+            B: ?Sized $(+ ::jolt_kernels::PrepareKernel<F, $relation<F>, P, S>)+,
         {
-            fn prepare_members(
-                &mut self,
-                batch: &$batch<F>,
+            fn prepare_stage(
+                &self,
+                kernels: &mut ::jolt_kernels::KernelContext<'_, F, B, P, S>,
                 inputs: &$input_claims<F>,
                 input_points: &$input_points<F>,
                 challenges: &$challenges_ty<F>,
             ) -> ::core::result::Result<
-                <$batch<F> as $crate::driver::StageProver<F>>::Kernels,
+                <$batch<F> as $crate::driver::StageDriver<F, P, S>>::Prepared,
                 $crate::ProverError<F>,
             > {
                 ::core::result::Result::Ok(($(
-                    $crate::driver::__stage_member!(
-                        prepare $presence $member, $relation, self, batch,
+                    $crate::__stage_member!(
+                        prepare $presence $member, $relation, kernels, self,
                         inputs, input_points, challenges
                     ),
                 )+))
@@ -657,7 +863,7 @@ macro_rules! impl_stage_prover {
     };
 }
 
-pub(crate) use {__stage_flame, __stage_member, __stage_shape_check, impl_stage_prover};
+pub(crate) use crate::impl_stage_prover;
 
 #[cfg(test)]
 mod external_family;

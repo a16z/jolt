@@ -91,7 +91,7 @@ fn address_parity_on(
     let mut reference = ReferenceBackend
         .prepare(
             &mut session,
-            backend,
+            backend as &dyn JoltWitnessPlane<_>,
             ProverInputs {
                 relation: &relation,
                 claims: &claims,
@@ -258,7 +258,11 @@ fn cycle_parity_on(
     let case = CycleCase::new(backend, base_dimensions);
     let mut session = ProofSession::default();
     let mut reference = ReferenceBackend
-        .prepare(&mut session, backend, case.inputs())
+        .prepare(
+            &mut session,
+            backend as &dyn JoltWitnessPlane<_>,
+            case.inputs(),
+        )
         .unwrap();
     let mut optimized = kernel
         .prepare(&mut session, backend, case.inputs())

@@ -177,7 +177,7 @@ fn address_parity(log_t: usize, log_k_chunk: u8) {
         let reference = ReferenceBackend
             .prepare(
                 &mut ProofSession::default(),
-                backend,
+                backend as &dyn JoltWitnessPlane<_>,
                 ProverInputs {
                     relation: &relation,
                     claims: &claims,
@@ -274,7 +274,7 @@ fn cycle_parity_case(
         let reference = ReferenceBackend
             .prepare(
                 &mut ProofSession::default(),
-                backend,
+                backend as &dyn JoltWitnessPlane<_>,
                 ProverInputs {
                     relation: &relation,
                     claims: &claims,
@@ -424,7 +424,7 @@ fn two_phase_flow_matches_reference_end_to_end() {
         let reference = ReferenceBackend
             .prepare(
                 &mut ProofSession::default(),
-                backend,
+                backend as &dyn JoltWitnessPlane<_>,
                 ProverInputs {
                     relation: &address_relation,
                     claims: &address_claims,
@@ -480,7 +480,7 @@ fn two_phase_flow_matches_reference_end_to_end() {
         let reference = ReferenceBackend
             .prepare(
                 &mut ProofSession::default(),
-                backend,
+                backend as &dyn JoltWitnessPlane<_>,
                 ProverInputs {
                     relation: &cycle_relation,
                     claims: &cycle_claims,
@@ -630,7 +630,11 @@ impl<F: JoltField> CycleCase<F> {
 fn streaming_address_case<F: JoltField>(backend: &TraceBackend, dimensions: BooleanityDimensions) {
     let case = AddressCase::<F>::new(dimensions);
     let mut reference = ReferenceBackend
-        .prepare(&mut ProofSession::default(), backend, case.inputs())
+        .prepare(
+            &mut ProofSession::default(),
+            backend as &dyn JoltWitnessPlane<_>,
+            case.inputs(),
+        )
         .unwrap();
     let mut streaming = StreamingBooleanityAddress
         .prepare(&mut ProofSession::default(), backend, case.inputs())
@@ -695,7 +699,11 @@ fn streaming_cycle_case<F: JoltField>(
 ) {
     let case = CycleCase::new(dimensions, gamma, reference_cycle);
     let mut reference = ReferenceBackend
-        .prepare(&mut ProofSession::default(), backend, case.inputs())
+        .prepare(
+            &mut ProofSession::default(),
+            backend as &dyn JoltWitnessPlane<_>,
+            case.inputs(),
+        )
         .unwrap();
     let mut streaming: Box<dyn SumcheckKernel<F, Relation = Booleanity<F>>> = match depth {
         Some(depth) => Box::new(
@@ -856,7 +864,11 @@ fn streaming_cycle_kernel_opens_a_zero_round_domain_like_the_reference() {
     with_trace_backend(0, 4, mixed_rows(1), |backend, dimensions| {
         let case = CycleCase::new(dimensions, Fr::from_u64(31), Vec::new());
         let mut reference = ReferenceBackend
-            .prepare(&mut ProofSession::default(), backend, case.inputs())
+            .prepare(
+                &mut ProofSession::default(),
+                backend as &dyn JoltWitnessPlane<_>,
+                case.inputs(),
+            )
             .unwrap();
         let mut streaming = StreamingBooleanityCycle
             .prepare(&mut ProofSession::default(), backend, case.inputs())

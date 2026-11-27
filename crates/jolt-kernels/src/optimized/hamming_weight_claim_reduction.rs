@@ -424,7 +424,7 @@ mod akita_tests {
             let mut reference = ReferenceBackend
                 .prepare(
                     &mut session,
-                    backend,
+                    backend as &dyn JoltWitnessPlane<_>,
                     ProverInputs {
                         relation: &relation,
                         claims: &claims,

@@ -22,7 +22,7 @@ use jolt_verifier::stages::stage6b::instruction_ra_virtualization::InstructionRa
 #[cfg(feature = "akita")]
 use jolt_witness::witnesses::FusedInc;
 use jolt_witness::witnesses::{InstructionRafFlag, LookupIndex, TableIndex};
-use jolt_witness::{FixedBackend, PolynomialEncoding, Shape, TraceBackend};
+use jolt_witness::{FixedBackend, JoltWitnessPlane, PolynomialEncoding, Shape, TraceBackend};
 #[cfg(not(feature = "akita"))]
 use jolt_witness::{JoltVmWitnessInputs, WitnessError};
 
@@ -675,7 +675,11 @@ fn trace_case<F: JoltField>(backend: &TraceBackend, log_t: usize, depth: Option<
     let dimensions = case.relation.dimensions();
     let polys = dimensions.num_virtual_ra_polys() * dimensions.num_committed_per_virtual();
     let mut reference = ReferenceBackend
-        .prepare(&mut ProofSession::default(), backend, case.inputs())
+        .prepare(
+            &mut ProofSession::default(),
+            backend as &dyn JoltWitnessPlane<_>,
+            case.inputs(),
+        )
         .unwrap();
     let mut streaming: Box<dyn SumcheckKernel<F, Relation = InstructionRaVirtualization<F>>> =
         match depth {
@@ -751,7 +755,11 @@ fn streaming_zero_round_domain_opens_like_the_reference() {
     let case = TraceCase::<Fr>::new(0);
     structured_fixture(1).with_plane(0, |backend| {
         let mut reference = ReferenceBackend
-            .prepare(&mut ProofSession::default(), backend, case.inputs())
+            .prepare(
+                &mut ProofSession::default(),
+                backend as &dyn JoltWitnessPlane<_>,
+                case.inputs(),
+            )
             .unwrap();
         let mut streaming = StreamingInstructionRaVirtualization
             .prepare(&mut ProofSession::default(), backend, case.inputs())
