@@ -215,6 +215,10 @@ fn concrete_accumulator_types() {
 fn f128_word_products_match_full_polynomial_products() {
     let top = F128::from_raw(1 << 127);
     let top_square = 0xc000_0000_0000_0000_0000_0000_0000_1067;
+    let mut single = F128Accumulator::default();
+    single.fmadd_word(top, 1 << 63);
+    assert_eq!(single.reduce().to_raw(), 0x87 << 62);
+
     for shift in [0, 64] {
         let field = F128::from_raw(1u128 << shift);
         for bit in 0..64 {
@@ -249,6 +253,7 @@ fn f128_word_products_match_full_polynomial_products() {
             assert_eq!(portable::multiply128_word(a, word), expected);
             accumulator.fmadd_word(field, word);
             expected_sum ^= expected;
+            assert_eq!(accumulator.reduce().to_raw(), expected_sum);
         }
     }
     let mut other = F128Accumulator::default();

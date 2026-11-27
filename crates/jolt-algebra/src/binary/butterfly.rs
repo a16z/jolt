@@ -74,9 +74,12 @@ mod tests {
         let [zero, x, scalar] = [0, 2, 1u128 << 127].map(F128::from_raw);
         assert_eq!((scalar * x).to_raw(), 0x87);
 
-        let (mut top, mut bot) = ([zero], [x]);
+        let (mut top, mut bot) = ([zero], [x, F128::from_raw(7)]);
         F128::butterfly_assign(&mut top, &mut bot, scalar);
-        assert_eq!((top[0].to_raw(), bot[0].to_raw()), (0x87, 0x85));
+        assert_eq!(
+            (top.map(F128::to_raw), bot.map(F128::to_raw)),
+            ([0x87], [0x85, 7])
+        );
 
         let (mut top, mut bot) = ([zero], [x]);
         F128::transpose_butterfly_assign(&mut top, &mut bot, scalar);
@@ -85,5 +88,13 @@ mod tests {
         let mut data = [zero, x];
         F128::fold_adjacent_assign(&mut data, scalar);
         assert_eq!(data[0].to_raw(), 0x87);
+
+        let (mut top, mut bot) = ([scalar], [zero]);
+        F128::transpose_butterfly_assign(&mut top, &mut bot, x);
+        assert_eq!((top[0].to_raw(), bot[0].to_raw()), (1u128 << 127, 0x87));
+
+        let mut data = [scalar, zero];
+        F128::fold_adjacent_assign(&mut data, x);
+        assert_eq!(data[0].to_raw(), (1u128 << 127) | 0x87);
     }
 }
