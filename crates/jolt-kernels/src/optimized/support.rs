@@ -1047,9 +1047,12 @@ impl<F: JoltField> SplitLt<F> {
     /// Construct `t[j] = Σ_{k > j} eq(k, r_cycle) + constant`.
     ///
     /// Coordinates are high variable first and an empty point gives `[constant]`.
-    /// Requires `r_cycle.len() < usize::BITS`. For at least two coordinates
-    /// the underlying table constructors check the high and low halves separately.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `r_cycle.len()` is at least `usize::BITS`.
     pub fn new_plus_constant(r_cycle: &[F], constant: F) -> Self {
+        jolt_utils::math::assert_shiftable_dim(r_cycle.len());
         let mid = Self::lo_vars(r_cycle.len());
         let (r_hi, r_lo) = r_cycle.split_at(r_cycle.len() - mid);
         if r_lo.is_empty() {

@@ -23,9 +23,32 @@ const STATES: usize = RADIX * RADIX;
 /// Building the tables must cost at most one entry per this many live rows.
 const MIN_ROWS_PER_CACHED_VALUE: usize = 16;
 
-/// Precomputed sums of adjacent branch pairs for
-/// [`ChunkIndexSource::visit_paired_branches`].
-pub struct PairedBranchTables<F> {
+/// Private gather strategy for paired branch tables.
+pub(crate) trait PairedGather<S: ChunkIndexSource> {
+    fn visit<F: JoltField, const BRANCHES: usize>(
+        source: &S,
+        tables: &PairedBranchTables<F>,
+        start: usize,
+        visit: impl FnMut(usize, F),
+    );
+}
+
+pub(crate) struct IndexedPairedGather;
+
+impl<S: ChunkIndexSource> PairedGather<S> for IndexedPairedGather {
+    #[inline]
+    fn visit<F: JoltField, const BRANCHES: usize>(
+        source: &S,
+        tables: &PairedBranchTables<F>,
+        start: usize,
+        visit: impl FnMut(usize, F),
+    ) {
+        tables.visit_indexed(source, 0..tables.columns(), start, BRANCHES / 2, visit);
+    }
+}
+
+/// Precomputed sums of adjacent branch pairs.
+pub(crate) struct PairedBranchTables<F> {
     tables: Vec<Vec<F>>,
 }
 
@@ -143,7 +166,7 @@ enum PairWidth {
     Eight,
 }
 
-impl<'a, F: JoltField, S: ChunkIndexSource> PairedLoHi<'a, F, S> {
+impl<'a, F: JoltField, S: ChunkIndexSource + PairedGather<S>> PairedLoHi<'a, F, S> {
     /// `tables` are leading columns of a single-factor lazy set at `width`
     /// branches over `source`.
     pub(super) fn new(tables: &[Vec<F>], width: usize, source: &'a S) -> Option<Self> {
@@ -178,7 +201,8 @@ impl<'a, F: JoltField, S: ChunkIndexSource> PairedLoHi<'a, F, S> {
     #[inline(always)]
     fn gather_width<const WIDTH: usize>(&self, row: usize, out: &mut [(F, F)]) {
         for side in 0..2 {
-            self.source.visit_paired_branches::<F, WIDTH>(
+            S::visit::<F, WIDTH>(
+                self.source,
                 &self.tables,
                 (2 * row + side) * WIDTH,
                 |column, value| {

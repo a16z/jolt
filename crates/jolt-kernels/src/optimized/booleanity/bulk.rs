@@ -4,7 +4,7 @@
 use super::{BooleanityChunks, ChunkIndexSource};
 use jolt_field::JoltField;
 
-use crate::optimized::lazy_ra::PairedBranchTables;
+use crate::optimized::lazy_ra::{PairedBranchTables, PairedGather};
 
 impl BooleanityChunks {
     #[inline(always)]
@@ -47,15 +47,13 @@ impl BooleanityChunks {
         }
         for column in instruction..columns {
             let mut states = [0; 2];
-            let mut weight = 1;
-            for branch in 0..width {
+            for (branch, weight) in [1, radix].into_iter().take(width).enumerate() {
                 for (side, state) in states.iter_mut().enumerate() {
                     *state += weight
                         * self
                             .index(column, (2 * row + side) * width + branch)
                             .unwrap_or(radix - 1);
                 }
-                weight *= radix;
             }
             visit(column, states[0], states[1]);
         }
@@ -92,34 +90,6 @@ impl ChunkIndexSource for BooleanityChunks {
             (4, 2) => self.visit_category_pairs::<2, 4>(width, row, radix, columns, visit),
             _ => self.visit_category_pairs::<0, 0>(width, row, radix, columns, visit),
         }
-    }
-
-    #[inline(always)]
-    fn visit_paired_branches<F: JoltField, const BRANCHES: usize>(
-        &self,
-        tables: &PairedBranchTables<F>,
-        start: usize,
-        mut visit: impl FnMut(usize, F),
-    ) {
-        const FOUR_BIT: usize = 4;
-        let columns = tables.columns();
-        // Four-bit instruction digits take the packed walk; instruction
-        // column `instruction - 1` lands in the lowest digit after `skip`.
-        let (instruction, skip) = if self.chunk_bits == FOUR_BIT {
-            let instruction = columns.min(self.instruction_chunks);
-            (
-                instruction,
-                (self.instruction_chunks - instruction) * FOUR_BIT,
-            )
-        } else {
-            (0, 0)
-        };
-        tables.visit_four_bit::<BRANCHES>(
-            instruction,
-            |branch| self.rows[start + branch].lookup_index() >> skip,
-            &mut visit,
-        );
-        tables.visit_indexed(self, instruction..columns, start, BRANCHES / 2, visit);
     }
 
     #[inline]
@@ -178,6 +148,36 @@ impl ChunkIndexSource for BooleanityChunks {
                 }
             }
         }
+    }
+}
+
+impl PairedGather<Self> for BooleanityChunks {
+    #[inline(always)]
+    fn visit<F: JoltField, const BRANCHES: usize>(
+        source: &Self,
+        tables: &PairedBranchTables<F>,
+        start: usize,
+        mut visit: impl FnMut(usize, F),
+    ) {
+        const FOUR_BIT: usize = 4;
+        let columns = tables.columns();
+        // Four-bit instruction digits take the packed walk. Instruction
+        // column `instruction - 1` lands in the lowest digit after `skip`.
+        let (instruction, skip) = if source.chunk_bits == FOUR_BIT {
+            let instruction = columns.min(source.instruction_chunks);
+            (
+                instruction,
+                (source.instruction_chunks - instruction) * FOUR_BIT,
+            )
+        } else {
+            (0, 0)
+        };
+        tables.visit_four_bit::<BRANCHES>(
+            instruction,
+            |branch| source.rows[start + branch].lookup_index() >> skip,
+            &mut visit,
+        );
+        tables.visit_indexed(source, instruction..columns, start, BRANCHES / 2, visit);
     }
 }
 
@@ -398,7 +398,7 @@ mod tests {
                 .collect();
             let mut lazy = LazyFoldedRa::new(tables, source);
             for challenge in challenges {
-                lazy.bind(challenge);
+                lazy.bind_with_paired_gather(challenge);
             }
             for (&row, expected) in samples.iter().zip(expected) {
                 for (column, value) in expected.into_iter().enumerate() {

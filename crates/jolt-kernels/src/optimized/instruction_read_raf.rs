@@ -73,7 +73,9 @@ pub use streaming::StreamingInstructionReadRaf;
 pub(crate) use streaming::{LookupIndexDigits, LookupIndexRow};
 
 use super::constant_suffix::ConstantSuffix;
-use super::lazy_ra::{ChunkIndexSource, LazyFoldedRa, LazyRaBranches, PairedBranchTables};
+use super::lazy_ra::{
+    ChunkIndexSource, LazyFoldedRa, LazyRaBranches, PairedBranchTables, PairedGather,
+};
 use super::streaming::StreamedFoldedRa;
 use super::support::{
     accumulate_product_grid, collect_par_map, map_indices, map_reduce_chunks,
@@ -467,24 +469,6 @@ impl ChunkIndexSource for LookupIndexChunks {
         }
     }
 
-    #[inline(always)]
-    fn visit_paired_branches<F: JoltField, const BRANCHES: usize>(
-        &self,
-        tables: &PairedBranchTables<F>,
-        start: usize,
-        visit: impl FnMut(usize, F),
-    ) {
-        if self.chunk_bits == 4 {
-            tables.visit_four_bit::<BRANCHES>(
-                tables.columns(),
-                |branch| self.packed_index(start + branch),
-                visit,
-            );
-        } else {
-            tables.visit_indexed(self, 0..tables.columns(), start, BRANCHES / 2, visit);
-        }
-    }
-
     #[inline]
     fn gather_pairs<F: JoltField>(
         &self,
@@ -497,6 +481,26 @@ impl ChunkIndexSource for LookupIndexChunks {
             4 => self.gather_chunk_pairs(4, tables, width, row, out),
             16 => self.gather_chunk_pairs(16, tables, width, row, out),
             bits => self.gather_chunk_pairs(bits, tables, width, row, out),
+        }
+    }
+}
+
+impl PairedGather<Self> for LookupIndexChunks {
+    #[inline(always)]
+    fn visit<F: JoltField, const BRANCHES: usize>(
+        source: &Self,
+        tables: &PairedBranchTables<F>,
+        start: usize,
+        visit: impl FnMut(usize, F),
+    ) {
+        if source.chunk_bits == 4 {
+            tables.visit_four_bit::<BRANCHES>(
+                tables.columns(),
+                |branch| source.packed_index(start + branch),
+                visit,
+            );
+        } else {
+            tables.visit_indexed(source, 0..tables.columns(), start, BRANCHES / 2, visit);
         }
     }
 }

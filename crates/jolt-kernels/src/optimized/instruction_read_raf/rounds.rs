@@ -177,7 +177,7 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
                 .bind(challenge);
             cycle.combined_val.bind(challenge);
             match &mut cycle.ra {
-                CycleRa::Lazy(ra) => ra.bind(challenge),
+                CycleRa::Lazy(ra) => ra.bind_with_paired_gather(challenge),
                 CycleRa::Streamed(ra) => {
                     if let Some(dense) = ra.bind(challenge).map_err(rows_unavailable)? {
                         cycle.ra = CycleRa::Lazy(dense);

@@ -451,7 +451,7 @@ impl<F: JoltField> OptimizedInstructionRaVirtualizationKernel<F> {
             .ok_or_else(|| eq_round_error(round))?
             .bind(challenge);
         match &mut self.folded_ra {
-            Selectors::Lazy(folded_ra) => folded_ra.bind(challenge),
+            Selectors::Lazy(folded_ra) => folded_ra.bind_with_paired_gather(challenge),
             Selectors::Streamed(selectors) => {
                 if let Some(dense) = selectors.bind(challenge).map_err(rows_unavailable)? {
                     self.folded_ra = Selectors::Lazy(dense);
