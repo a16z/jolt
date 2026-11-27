@@ -1,5 +1,15 @@
 use jolt_field::Field;
 use jolt_transcript::VerificationError;
+use std::error::Error as StdError;
+
+/// Identifies a member or group in a scheduler error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoundTarget {
+    /// Member position in declaration order.
+    Member(usize),
+    /// A configured group, named by its first member's position.
+    Group(usize),
+}
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -190,24 +200,51 @@ pub enum SumcheckError<F: Field> {
         max_num_vars: usize,
     },
 
-    /// The batch's round scheduler returned no round message for an active
-    /// member. Reported rather than folded as that member's `claim / 2`
-    /// padding (which would surface only as a round-sum mismatch).
-    #[error("batch member {member}: round scheduler produced no round message")]
-    MissingRoundMessage {
-        /// Zero-indexed member position (declaration order).
-        member: usize,
+    /// The scheduler returned before completing an active target's round.
+    #[error("{target:?}: round scheduler produced no round message")]
+    MissingRoundMessage { target: RoundTarget },
+
+    /// A round work item was completed twice.
+    #[error("{target:?}: round work completed twice")]
+    DuplicateRoundCompletion { target: RoundTarget },
+
+    /// The batch's round scheduler left an ever-active target unfinished.
+    #[error("{target:?}: round scheduler did not finish the target")]
+    MissingFinishCompletion { target: RoundTarget },
+
+    /// A finish work item was completed twice.
+    #[error("{target:?}: finish work completed twice")]
+    DuplicateFinishCompletion { target: RoundTarget },
+
+    /// Two members of one round group advertise the same slot.
+    #[error("round group led by batch member {group}: slot {slot} advertised twice")]
+    DuplicateRoundGroupSlot {
+        /// Zero-indexed position of the group's first member.
+        group: usize,
+        slot: usize,
     },
 
-    /// A round handle came back carrying a member index the batch does not
-    /// have. The engine assigns those indices, so this means the scheduler
-    /// rewrote one; attributing the message by it would misfold the round.
-    #[error("round scheduler returned member index {member}, but the batch has {members} members")]
+    /// A member advertises a round group but does not accept its group's
+    /// round or final acknowledgement.
+    #[error("member advertises a round group but does not accept group acknowledgements")]
+    UnsupportedGroupAcknowledgement,
+
+    /// A member index is outside the batch.
+    #[error("member index {member} is outside a batch of {members} members")]
     RoundMemberIndexOutOfRange {
-        /// The out-of-range index carried by the returned handle.
+        /// The out-of-range member index.
         member: usize,
         /// Number of members in the batch.
         members: usize,
+    },
+
+    /// A grouped member's configured round group is outside the batch's groups.
+    #[error("round group {group} is outside a batch of {groups} configured groups")]
+    RoundGroupIndexOutOfRange {
+        /// The out-of-range registration index.
+        group: usize,
+        /// Number of configured groups in the batch.
+        groups: usize,
     },
 
     /// The caller selected a verifier path that is incompatible with the proof
@@ -308,10 +345,69 @@ pub enum SumcheckError<F: Field> {
     #[error("transcript rejected a challenge draw")]
     TranscriptRejected,
 
+    /// A prover backend failed during setup, round computation, or completion.
+    /// Callers can downcast `source()` to the original error type.
+    #[error("backend failure: {source}")]
+    Backend {
+        #[source]
+        source: Box<dyn StdError + Send + Sync + 'static>,
+    },
+
+    /// A member advertises a round group that no registered owner carries.
+    #[error("batch member {member} advertises a round group with no registered owner")]
+    MissingRoundGroupOwner {
+        /// Declaration position of the advertising member.
+        member: usize,
+    },
+
+    /// Two registered owners carry the same round-group key.
+    #[error("round-group owners {first} and {duplicate} carry the same key")]
+    DuplicateRoundGroupOwner {
+        /// Registration position of the first owner carrying the key.
+        first: usize,
+        /// Registration position of the repeated owner.
+        duplicate: usize,
+    },
+
+    /// A registered round-group owner is advertised by no member.
+    #[error("round-group owner {group} is advertised by no batch member")]
+    UnusedRoundGroupOwner {
+        /// Registration position of the owner.
+        group: usize,
+    },
+
+    /// A member advertising a round group has no active rounds.
+    #[error("batch member {member} advertises a round group but has no rounds")]
+    RoundGroupZeroRounds {
+        /// Declaration position of the advertising member.
+        member: usize,
+    },
+
+    /// A member's active window differs from its group's first member's.
+    #[error("batch member {member}'s window differs from its round group's first member {first}")]
+    RoundGroupWindowMismatch {
+        /// Declaration position of the group's first member.
+        first: usize,
+        /// Declaration position of the mismatched member.
+        member: usize,
+    },
+
     /// A kernel asked its split-eq state for a round handle at `round`, and the
     /// state returned `None` because every one of its rounds is already bound.
     #[error("round {round}: the equality state has no unbound round")]
     InvalidEqRoundState { round: usize },
+}
+
+impl<F: Field> SumcheckError<F> {
+    /// Wraps a backend failure, keeping it as this error's source.
+    pub fn backend<E>(source: E) -> Self
+    where
+        E: StdError + Send + Sync + 'static,
+    {
+        Self::Backend {
+            source: Box::new(source),
+        }
+    }
 }
 
 impl<F: Field> From<VerificationError> for SumcheckError<F> {

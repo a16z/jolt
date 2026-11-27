@@ -1,21 +1,13 @@
 //! The prove-side sumcheck engine: the batched round loop and the uni-skip
 //! first-round prover.
 //!
-//! [`prove_batch`] is the single batched-sumcheck prover, the mirror of the
-//! generated per-stage `verify_clear`/`verify_zk` tails in `jolt-verifier`: it
-//! consumes the [`BatchPrelude`] the generated `begin_batch` produced (so the
-//! head's Fiat-Shamir sequence is shared code, not convention), delegates each
-//! round's member calls to a [`RoundScheduler`] (stock: [`SequentialRounds`]),
-//! and records rounds through a [`SumcheckRecorder`] — the clear/ZK seam. Only
-//! this engine and the recorder touch the transcript; batch members compute
-//! pure field data. Padding and member-claim scales follow [`BatchPrelude`].
+//! The generated stage driver supplies the [`BatchPrelude`]. The batch prover
+//! applies its padding rule, schedules round work for active members and groups,
+//! and records the combined polynomial through the [`SumcheckRecorder`].
+//! [`prove_batch`] uses the same engine as [`prove_batch_with_groups`].
 //!
-//! [`prove_uniskip_clear`] and the `committed` feature's uni-skip prover mirror
-//! `jolt-verifier/src/stages/uniskip.rs`'s two verify arms: a univariate-skip
-//! round is a genuinely different round type (separate wire proof, single
-//! degree-bounded round over a centered integer domain, full — not compressed
-//! — coefficients in the clear), so it is not a batch member and does not go
-//! through the recorder.
+//! The uni-skip provers record a single round over a centered integer domain,
+//! with a separate wire proof.
 
 #[cfg(feature = "committed")]
 use jolt_crypto::VectorCommitment;
@@ -26,21 +18,119 @@ use jolt_poly::{UnivariatePoly, UnivariatePolynomial};
 use jolt_transcript::{Encoding, FieldTranscript, PrivateChannel, ProverTranscript};
 #[cfg(feature = "committed")]
 use rand_core::RngCore;
+use tracing::Span;
 
-use crate::batch::{BatchPrelude, PaddingRule};
+use std::sync::Arc;
+
+use crate::batch::{BatchMember, BatchPrelude, PaddingRule};
 #[cfg(feature = "committed")]
 use crate::committed::CommittedSumcheckBuilder;
 use crate::committed::CommittedSumcheckWitness;
 use crate::domain::{CenteredIntegerDomain, SumcheckDomain};
+pub use crate::error::RoundTarget;
 use crate::error::SumcheckError;
 use crate::pow::grind_round;
 use crate::proof::{ClearSumcheckProof, SumcheckProof};
 use crate::recorder::SumcheckRecorder;
 use crate::round_proof::RoundMessage;
 
+mod rounds;
+use rounds::trim_round_polynomial;
+pub use rounds::GroupedRoundsRegistration as RoundGroup;
+
+/// Identifies one round-group owner by address. Call `default()` for each new
+/// owner. The owner returns its key from [`GroupedRounds::key`] and its members
+/// advertise clones of the same key through [`ProveRounds::round_group`].
+#[derive(Clone, Default)]
+pub struct RoundGroupKey(Arc<()>);
+
+impl PartialEq for RoundGroupKey {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for RoundGroupKey {}
+
+/// Associates a member with a slot in its round group.
+pub struct RoundGroupMember {
+    /// The owner that computes this member's rounds.
+    pub key: RoundGroupKey,
+    /// This member's slot within the owner.
+    pub slot: usize,
+}
+
+/// Configuration of one member participating in a weighted round group.
+pub struct GroupMemberInput<F: Field> {
+    /// The member's slot within the group.
+    pub slot: usize,
+    /// The batching coefficient assigned to the member.
+    pub coefficient: F,
+    /// The member's claimed sum before batch padding.
+    pub input_claim: F,
+}
+
+/// Tracing labels entered around one target's work: `prove` around its round
+/// computation (or, for a grouped member, its round acknowledgement) and
+/// `finish` around its terminal bind (or final acknowledgement).
+#[derive(Clone, Copy)]
+pub struct RoundLabels {
+    /// Label for the round computation or acknowledgement.
+    pub prove: fn() -> Span,
+    /// Label for the terminal bind or acknowledgement.
+    pub finish: fn() -> Span,
+}
+
+impl RoundLabels {
+    /// Enters no span.
+    pub const NONE: Self = Self {
+        prove: Span::none,
+        finish: Span::none,
+    };
+}
+
+/// One batch member paired with its labels.
+pub struct RoundMember<'a, F: Field> {
+    /// The member's round or acknowledgement implementation.
+    pub rounds: &'a mut dyn ProveRounds<F>,
+    /// Labels for this member's round and finish work.
+    pub labels: RoundLabels,
+}
+
+/// Computes the weighted polynomial of the members that advertise the same
+/// key and share a nonempty active window. The owner returns native weighted
+/// polynomials and unweighted terminal claims. The engine applies padding
+/// and records the transcript.
+pub trait GroupedRounds<F: Field>: Send {
+    /// Identifies the owner to members that advertise this group.
+    fn key(&self) -> &RoundGroupKey;
+
+    /// Configures the advertised members in declaration order. The engine
+    /// calls this once after validating every registration. An error fails
+    /// the batch.
+    fn configure(&mut self, members: &[GroupMemberInput<F>]) -> Result<(), SumcheckError<F>>;
+
+    /// Compute the weighted native polynomial with the fused bind contract of
+    /// [`ProveRounds::prove_round`]. The engine applies batch padding to the
+    /// polynomial and supplies the native claim as `previous_claim`.
+    fn prove_round(
+        &mut self,
+        bind: Option<F>,
+        round: usize,
+        previous_claim: F,
+    ) -> Result<UnivariatePoly<F>, SumcheckError<F>>;
+
+    /// Bind the final active challenge once for all configured members.
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>>;
+
+    /// Returns the member's unweighted terminal claim before output padding,
+    /// including for members with zero batching coefficients.
+    fn final_native_claim(&self, slot: usize) -> Result<F, SumcheckError<F>>;
+}
+
 /// One batch member's prove-side round interface, consumed by
-/// [`prove_batch`]'s round loop. Object-safe on purpose: a stage's members are
-/// heterogeneous, and the engine takes them as `&mut [&mut dyn ProveRounds<F>]`.
+/// [`prove_batch_with_groups`]'s round loop. Object-safe on purpose: a stage's
+/// members are heterogeneous.
 ///
 /// `round` indices are member-local (`0..num_rounds()`): a member is
 /// consulted only during its active window `[offset, offset + rounds)`, and
@@ -79,64 +169,227 @@ pub trait ProveRounds<F: Field, Err = SumcheckError<F>> {
     /// engine after the batch's round loop, for every member that was ever
     /// active; the member is fully bound afterwards.
     fn finish_rounds(&mut self, bind: F) -> Result<(), Err>;
+
+    /// The member's round group, requested once per batch. An advertised
+    /// group is mandatory: the batch fails unless exactly one registered
+    /// owner carries the key.
+    fn round_group(&self) -> Option<RoundGroupMember> {
+        None
+    }
+
+    /// Advance member-local bookkeeping after its group computed a round.
+    /// No polynomial is requested or returned through this acknowledgement.
+    fn accept_group_round(
+        &mut self,
+        _bind: Option<F>,
+        _round: usize,
+    ) -> Result<(), SumcheckError<F>> {
+        Err(SumcheckError::UnsupportedGroupAcknowledgement)
+    }
+
+    /// Advance member-local bookkeeping after the group binds its final challenge.
+    fn accept_group_finish(&mut self, _bind: F) -> Result<(), SumcheckError<F>> {
+        Err(SumcheckError::UnsupportedGroupAcknowledgement)
+    }
 }
 
-pub struct MemberRound<'a, F: Field> {
-    pub index: usize,
-    pub local_round: usize,
-    pub bind: Option<F>,
-    pub claim: F,
-    pub member: &'a mut dyn ProveRounds<F>,
-    pub message: Option<UnivariatePoly<F>>,
+/// What a scheduled work item computes: an individual member or a configured group.
+pub enum WorkTarget<'a, F: Field> {
+    Member {
+        index: usize,
+        rounds: &'a mut dyn ProveRounds<F>,
+    },
+    Group {
+        /// Declaration position of the group's first member.
+        first_member: usize,
+        rounds: &'a mut dyn GroupedRounds<F>,
+    },
 }
 
-impl<F: Field> MemberRound<'_, F> {
+impl<F: Field> WorkTarget<'_, F> {
+    /// Identifies the target by its declaration position.
+    pub fn id(&self) -> RoundTarget {
+        match self {
+            Self::Member { index, .. } => RoundTarget::Member(*index),
+            Self::Group { first_member, .. } => RoundTarget::Group(*first_member),
+        }
+    }
+}
+
+/// One active target's round request. Each item holds its target and claim
+/// together when a scheduler reorders the work.
+/// [`Self::complete`] supplies a polynomial from an external backend. The
+/// prover checks its degree and the applicable round sums.
+///
+/// ```compile_fail
+/// use jolt_field::Field;
+/// use jolt_sumcheck::RoundWork;
+///
+/// fn rewrite_target<F: Field>(work: &mut [RoundWork<'_, F>]) {
+///     let [first, second] = work else { return };
+///     std::mem::swap(&mut first.target, &mut second.target);
+/// }
+/// ```
+pub struct RoundWork<'a, F: Field> {
+    target: WorkTarget<'a, F>,
+    labels: RoundLabels,
+    state: &'a mut ClaimState<F>,
+    local_round: usize,
+    bind: Option<F>,
+    message: Option<UnivariatePoly<F>>,
+}
+
+impl<'a, F: Field> RoundWork<'a, F> {
+    fn new(
+        target: WorkTarget<'a, F>,
+        labels: RoundLabels,
+        state: &'a mut ClaimState<F>,
+        local_round: usize,
+    ) -> Self {
+        let bind = state.pending_bind.take();
+        Self {
+            target,
+            labels,
+            state,
+            local_round,
+            bind,
+            message: None,
+        }
+    }
+
+    /// Returns the target assigned by the batch prover.
+    pub fn target(&self) -> &WorkTarget<'a, F> {
+        &self.target
+    }
+
+    /// Returns the round index within this target's active window.
+    pub fn local_round(&self) -> usize {
+        self.local_round
+    }
+
+    /// Returns the preceding challenge, if there is one.
+    pub fn bind(&self) -> Option<F> {
+        self.bind
+    }
+
+    /// The running claim the target's polynomial must sum to, at the scale
+    /// [`ProveRounds::prove_round`] or [`GroupedRounds::prove_round`] specifies.
+    pub fn claim(&self) -> F {
+        self.state.value
+    }
+
+    /// Returns the completed round polynomial, if available.
+    pub fn message(&self) -> Option<&UnivariatePoly<F>> {
+        self.message.as_ref()
+    }
+
+    /// Compute the target's round polynomial on this thread, inside its
+    /// `prove` label, and complete the item.
     pub fn run(&mut self) -> Result<(), SumcheckError<F>> {
-        self.message = Some(
-            self.member
-                .prove_round(self.bind, self.local_round, self.claim)?,
-        );
+        if self.message.is_some() {
+            return Err(SumcheckError::DuplicateRoundCompletion {
+                target: self.target.id(),
+            });
+        }
+        let span = (self.labels.prove)().entered();
+        let message = match &mut self.target {
+            WorkTarget::Member { rounds, .. } => {
+                rounds.prove_round(self.bind, self.local_round, self.state.value)?
+            }
+            WorkTarget::Group { rounds, .. } => {
+                rounds.prove_round(self.bind, self.local_round, self.state.value)?
+            }
+        };
+        drop(span);
+        self.complete(message)
+    }
+
+    /// Deliver a polynomial computed elsewhere. A second completion is
+    /// [`SumcheckError::DuplicateRoundCompletion`].
+    pub fn complete(&mut self, message: UnivariatePoly<F>) -> Result<(), SumcheckError<F>> {
+        if self.message.is_some() {
+            return Err(SumcheckError::DuplicateRoundCompletion {
+                target: self.target.id(),
+            });
+        }
+        self.message = Some(message);
         Ok(())
     }
 }
 
-/// One ever-active member and its final bind, for after the round loop.
-pub struct MemberFinish<'a, F: Field> {
-    pub bind: F,
-    pub member: &'a mut dyn ProveRounds<F>,
+/// One ever-active target and its final bind, for after the round loop.
+pub struct FinishWork<'a, F: Field> {
+    target: WorkTarget<'a, F>,
+    labels: RoundLabels,
+    bind: F,
+    completed: bool,
 }
 
-impl<F: Field> MemberFinish<'_, F> {
+impl<'a, F: Field> FinishWork<'a, F> {
+    pub fn target(&self) -> &WorkTarget<'a, F> {
+        &self.target
+    }
+
+    /// Returns the final active challenge.
+    pub fn bind(&self) -> F {
+        self.bind
+    }
+
+    /// Finish the target on this thread, inside its `finish` label, and
+    /// complete the item.
     pub fn run(&mut self) -> Result<(), SumcheckError<F>> {
-        self.member.finish_rounds(self.bind)
+        if self.completed {
+            return Err(SumcheckError::DuplicateFinishCompletion {
+                target: self.target.id(),
+            });
+        }
+        let span = (self.labels.finish)().entered();
+        match &mut self.target {
+            WorkTarget::Member { rounds, .. } => rounds.finish_rounds(self.bind)?,
+            WorkTarget::Group { rounds, .. } => rounds.finish_rounds(self.bind)?,
+        }
+        drop(span);
+        self.complete()
+    }
+
+    /// Reports a finish performed by an external backend. Call this after
+    /// the backend binds the final challenge. A second completion returns
+    /// [`SumcheckError::DuplicateFinishCompletion`].
+    pub fn complete(&mut self) -> Result<(), SumcheckError<F>> {
+        if self.completed {
+            return Err(SumcheckError::DuplicateFinishCompletion {
+                target: self.target.id(),
+            });
+        }
+        self.completed = true;
+        Ok(())
     }
 }
 
-/// How a batch's rounds visit its members. Order and transport are free;
-/// activity, padding, fold, round-sum checks, and transcript stay in
-/// [`prove_batch`]. Leaving a handle's message unset is
-/// [`SumcheckError::MissingRoundMessage`].
+/// Chooses the order and transport for member and group work.
+/// [`prove_batch_with_groups`] determines activity, applies padding, folds
+/// and checks the round polynomials, and records the transcript. The scheduler
+/// must complete every item exactly once. The prover returns
+/// [`SumcheckError::MissingRoundMessage`] or
+/// [`SumcheckError::MissingFinishCompletion`] before using any incomplete results.
 pub trait RoundScheduler<F: Field> {
-    fn batch_prove_round(
-        &mut self,
-        work: &mut [MemberRound<'_, F>],
-    ) -> Result<(), SumcheckError<F>>;
+    /// Completes every active round request before returning.
+    fn batch_prove_round(&mut self, work: &mut [RoundWork<'_, F>]) -> Result<(), SumcheckError<F>>;
 
+    /// Completes every terminal bind before returning.
     fn batch_finish_rounds(
         &mut self,
-        finishes: &mut [MemberFinish<'_, F>],
+        work: &mut [FinishWork<'_, F>],
     ) -> Result<(), SumcheckError<F>>;
 }
 
-/// Declaration-order traversal. Stateless.
+/// Visits groups in registration order and individual members in declaration
+/// order. In round work, groups go first. In finish work, members go first.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SequentialRounds;
 
 impl<F: Field> RoundScheduler<F> for SequentialRounds {
-    fn batch_prove_round(
-        &mut self,
-        work: &mut [MemberRound<'_, F>],
-    ) -> Result<(), SumcheckError<F>> {
+    fn batch_prove_round(&mut self, work: &mut [RoundWork<'_, F>]) -> Result<(), SumcheckError<F>> {
         for item in work.iter_mut() {
             item.run()?;
         }
@@ -145,9 +398,9 @@ impl<F: Field> RoundScheduler<F> for SequentialRounds {
 
     fn batch_finish_rounds(
         &mut self,
-        finishes: &mut [MemberFinish<'_, F>],
+        work: &mut [FinishWork<'_, F>],
     ) -> Result<(), SumcheckError<F>> {
-        for item in finishes.iter_mut() {
+        for item in work.iter_mut() {
             item.run()?;
         }
         Ok(())
@@ -167,38 +420,182 @@ pub struct ProvedBatch<F> {
     pub member_claims: Vec<F>,
 }
 
-/// Drop trailing zero coefficients down to the minimum two (degree 1) the
-/// compressed wire form requires.
-fn trim_round_polynomial<F: Field>(mut coefficients: Vec<F>) -> UnivariatePoly<F> {
-    while coefficients.len() > 2 && coefficients.last().is_some_and(|value| *value == F::zero()) {
-        let _ = coefficients.pop();
-    }
-    UnivariatePoly::new(coefficients)
+/// Individual members receive claims with constant-extension padding
+/// applied. Groups receive native claims and the engine tracks padding
+/// separately.
+#[derive(Clone, Copy)]
+enum ClaimScale<F> {
+    InValue { coefficient: F },
+    OutsideValue,
 }
 
-/// Prove one batched sumcheck, mirroring the generated verify drivers'
-/// structure: per round, combine the active members' round polynomials with
-/// their batching coefficients and the padding rule of [`BatchPrelude`], self-check
-/// `s(0) + s(1)` against the running claim, record the round through the
-/// recorder (clear: compressed append; committed: Pedersen), and stash the
-/// squeezed challenge as each active member's pending bind — delivered with
-/// its next `prove_round` (the fused contract) or, after the loop, through
-/// the terminal `finish_rounds`.
+/// One target's running claim under [`BatchPrelude`]'s padding rule. Neither
+/// `value` nor `padding` is ever recovered by division: both may be zero.
+struct ClaimState<F> {
+    value: F,
+    padding: F,
+    pending_bind: Option<F>,
+    scale: ClaimScale<F>,
+}
+
+impl<F: Field> ClaimState<F> {
+    fn individual(member: &BatchMember<F>, rule: &PaddingRule<F>, max_num_vars: usize) -> Self {
+        Self {
+            value: rule.pad_input_claim(member.input_claim, max_num_vars - member.rounds),
+            padding: F::one(),
+            pending_bind: None,
+            scale: ClaimScale::InValue {
+                coefficient: member.coefficient,
+            },
+        }
+    }
+
+    fn group(native: F, rounds: usize, rule: &PaddingRule<F>, max_num_vars: usize) -> Self {
+        Self {
+            value: native,
+            padding: rule.pad_input_claim(F::one(), max_num_vars - rounds),
+            pending_bind: None,
+            scale: ClaimScale::OutsideValue,
+        }
+    }
+
+    /// The multiplier folding this target's polynomial into the batch.
+    fn active_scale(&self) -> F {
+        match self.scale {
+            ClaimScale::InValue { coefficient } => coefficient * self.padding,
+            ClaimScale::OutsideValue => self.padding,
+        }
+    }
+
+    fn contribute_inactive(&mut self, rule: &PaddingRule<F>, coefficients: &mut [F]) {
+        match rule {
+            PaddingRule::ConstantExtension { two_inv } => {
+                match self.scale {
+                    ClaimScale::InValue { .. } => self.value *= *two_inv,
+                    ClaimScale::OutsideValue => self.padding *= *two_inv,
+                }
+                if let Some(constant) = coefficients.first_mut() {
+                    *constant += self.active_scale() * self.value;
+                }
+            }
+            PaddingRule::ZeroExtension => {
+                let contribution = self.active_scale() * self.value;
+                if let Some(constant) = coefficients.first_mut() {
+                    *constant += contribution;
+                }
+                if let Some(linear) = coefficients.get_mut(1) {
+                    *linear -= contribution;
+                }
+            }
+        }
+    }
+
+    fn bind_inactive(&mut self, rule: &PaddingRule<F>, challenge: F) {
+        if matches!(rule, PaddingRule::ZeroExtension) {
+            self.padding *= F::one() - challenge;
+        }
+    }
+
+    fn output(&self, native: F) -> F {
+        self.padding * native
+    }
+}
+
+enum MemberRole<F> {
+    Individual(ClaimState<F>),
+    /// Index into the registered groups and the member's slot there.
+    Grouped {
+        run: usize,
+        slot: usize,
+    },
+}
+
+/// One registered owner's advertising members, in declaration order:
+/// `(member index, slot, descriptor)`.
+type Membership<'p, F> = Vec<(usize, usize, &'p BatchMember<F>)>;
+
+/// A configured group, borrowed from the registration slice for the batch.
+struct GroupRun<'g, 'p, F: Field> {
+    owner: &'g mut dyn GroupedRounds<F>,
+    labels: RoundLabels,
+    first_member: usize,
+    window: &'p BatchMember<F>,
+    /// Member indices in declaration order.
+    members: Vec<usize>,
+    claim: ClaimState<F>,
+    delivered: Option<F>,
+}
+
+/// Prove one batched sumcheck with no registered round groups: every member
+/// is scheduled individually and enters no span. A member advertising a
+/// round group fails with [`SumcheckError::MissingRoundGroupOwner`].
+pub fn prove_batch<F, R, T>(
+    prelude: &BatchPrelude<F>,
+    members: &mut [&mut dyn ProveRounds<F>],
+    scheduler: &mut dyn RoundScheduler<F>,
+    recorder: &mut R,
+    transcript: &mut T,
+) -> Result<ProvedBatch<F>, SumcheckError<F>>
+where
+    F: Field,
+    R: SumcheckRecorder<F>,
+    T: FieldTranscript<F> + ProverTranscript,
+{
+    let mut labeled: Vec<RoundMember<'_, F>> = members
+        .iter_mut()
+        .map(|rounds| RoundMember {
+            rounds: &mut **rounds,
+            labels: RoundLabels::NONE,
+        })
+        .collect();
+    prove_batch_with_groups(
+        prelude,
+        &mut labeled,
+        &mut [],
+        scheduler,
+        recorder,
+        transcript,
+    )
+}
+
+/// Proves one batched sumcheck. In each round the engine combines the active
+/// members' and groups' polynomials using [`BatchPrelude`]'s batching coefficients
+/// and padding rule. It checks `s(0) + s(1)` against the running claim and
+/// records the round in compressed clear or committed form. The engine
+/// passes the challenge to each active target on its next `prove_round` call
+/// or during the terminal `finish_rounds` call.
 ///
-/// The caller finishes the proof afterwards — typed output-claim extraction is
-/// stage-side, so the stage computes its canonical opening values and calls
-/// `recorder.finish` itself.
+/// Every member advertising a [`RoundGroupKey`] is computed by the one
+/// registered owner carrying that key. Before any owner is configured the
+/// engine rejects a duplicate key
+/// ([`SumcheckError::DuplicateRoundGroupOwner`]), an advertised key with no
+/// owner ([`SumcheckError::MissingRoundGroupOwner`]), an advertising member
+/// with no rounds ([`SumcheckError::RoundGroupZeroRounds`]) or a window
+/// differing from its group's first member
+/// ([`SumcheckError::RoundGroupWindowMismatch`]), a repeated slot
+/// ([`SumcheckError::DuplicateRoundGroupSlot`]), and an owner no member
+/// advertises ([`SumcheckError::UnusedRoundGroupOwner`]). Owners are then
+/// configured in registration order. The engine schedules each group as one
+/// work item, acknowledges its members after each round and terminal bind,
+/// and reads the terminal claims. The caller retains the owners.
 ///
-/// Returns [`SumcheckError::ZeroBatchDegree`] if compressed clear recording
-/// receives a schedule with a round width of zero.
+/// Work items enter their target's [`RoundLabels`] when they run. Member
+/// acknowledgements enter the member's labels.
+///
+/// The caller extracts the opening values and calls `recorder.finish` after the batch.
+///
+/// A compressed clear recorder requires a schedule with the minimum wire
+/// width applied via [`DegreeSchedule::into_compressed_widths`](crate::DegreeSchedule::into_compressed_widths).
+/// Committed recording accepts degree-zero rounds.
 #[tracing::instrument(
     skip_all,
     name = "prove_batch",
     fields(num_rounds = prelude.max_num_vars, members = members.len())
 )]
-pub fn prove_batch<F, R, T>(
+pub fn prove_batch_with_groups<F, R, T>(
     prelude: &BatchPrelude<F>,
-    members: &mut [&mut dyn ProveRounds<F>],
+    members: &mut [RoundMember<'_, F>],
+    groups: &mut [RoundGroup<'_, F>],
     scheduler: &mut dyn RoundScheduler<F>,
     recorder: &mut R,
     transcript: &mut T,
@@ -215,92 +612,173 @@ where
         });
     }
     for (index, (member, described)) in members.iter().zip(&prelude.members).enumerate() {
-        if member.num_rounds() != described.rounds {
+        if member.rounds.num_rounds() != described.rounds {
             return Err(SumcheckError::BatchMemberRoundsMismatch {
                 member: index,
                 expected: described.rounds,
-                got: member.num_rounds(),
+                got: member.rounds.num_rounds(),
             });
         }
     }
     prelude.validate()?;
     let max_num_vars = prelude.max_num_vars;
-
     let degrees = prelude.degree_schedule();
     if R::PAD_SCHEDULED_ROUNDS {
         degrees.validate_compressed_widths()?;
     }
     let pad_rounds = R::PAD_SCHEDULED_ROUNDS && !degrees.is_uniform();
+    let padding_rule = PaddingRule::for_field();
+
+    for (duplicate, group) in groups.iter().enumerate() {
+        if let Some(first) = groups
+            .iter()
+            .take(duplicate)
+            .position(|earlier| earlier.rounds.key() == group.rounds.key())
+        {
+            return Err(SumcheckError::DuplicateRoundGroupOwner { first, duplicate });
+        }
+    }
+    let mut memberships: Vec<Membership<'_, F>> = groups.iter().map(|_| Vec::new()).collect();
+    let mut roles: Vec<MemberRole<F>> = Vec::with_capacity(members.len());
+    for (index, (member, described)) in members.iter().zip(&prelude.members).enumerate() {
+        let Some(advertised) = member.rounds.round_group() else {
+            roles.push(MemberRole::Individual(ClaimState::individual(
+                described,
+                &padding_rule,
+                max_num_vars,
+            )));
+            continue;
+        };
+        let Some((run, membership)) = groups
+            .iter()
+            .zip(memberships.iter_mut())
+            .enumerate()
+            .find_map(|(run, (group, membership))| {
+                (*group.rounds.key() == advertised.key).then_some((run, membership))
+            })
+        else {
+            return Err(SumcheckError::MissingRoundGroupOwner { member: index });
+        };
+        if described.rounds == 0 {
+            return Err(SumcheckError::RoundGroupZeroRounds { member: index });
+        }
+        if let Some(&(first, _, window)) = membership.first() {
+            if window.offset != described.offset || window.rounds != described.rounds {
+                return Err(SumcheckError::RoundGroupWindowMismatch {
+                    first,
+                    member: index,
+                });
+            }
+            if membership
+                .iter()
+                .any(|&(_, slot, _)| slot == advertised.slot)
+            {
+                return Err(SumcheckError::DuplicateRoundGroupSlot {
+                    group: first,
+                    slot: advertised.slot,
+                });
+            }
+        }
+        membership.push((index, advertised.slot, described));
+        roles.push(MemberRole::Grouped {
+            run,
+            slot: advertised.slot,
+        });
+    }
+    let memberships = memberships
+        .into_iter()
+        .enumerate()
+        .map(|(group, membership)| {
+            let &(first_member, _, window) = membership
+                .first()
+                .ok_or(SumcheckError::UnusedRoundGroupOwner { group })?;
+            Ok((first_member, window, membership))
+        })
+        .collect::<Result<Vec<_>, SumcheckError<F>>>()?;
+
+    let mut runs: Vec<GroupRun<'_, '_, F>> = Vec::with_capacity(groups.len());
+    for (group, (first_member, window, membership)) in groups.iter_mut().zip(memberships) {
+        let inputs: Vec<GroupMemberInput<F>> = membership
+            .iter()
+            .map(|&(_, slot, described)| GroupMemberInput {
+                slot,
+                coefficient: described.coefficient,
+                input_claim: described.input_claim,
+            })
+            .collect();
+        group.rounds.configure(&inputs)?;
+        let native = inputs.iter().fold(F::zero(), |native, input| {
+            native + input.coefficient * input.input_claim
+        });
+        runs.push(GroupRun {
+            owner: &mut *group.rounds,
+            labels: group.labels,
+            first_member,
+            window,
+            members: membership.iter().map(|&(index, _, _)| index).collect(),
+            claim: ClaimState::group(native, window.rounds, &padding_rule, max_num_vars),
+            delivered: None,
+        });
+    }
+
     let mut running_claim = prelude.claimed_sum;
     let mut challenges = Vec::with_capacity(max_num_vars);
-    // Each active member's not-yet-delivered previous-round challenge: filled
-    // when the round challenge is squeezed, consumed by the member's next
-    // `prove_round` (or, after the loop, by `finish_rounds`).
-    let mut pending_binds: Vec<Option<F>> = vec![None; members.len()];
-
-    let padding_rule = PaddingRule::for_field();
-    // `padding` stays one under constant extension, where `native` carries the
-    // member's running claim at the padded scale.
-    struct MemberClaim<F> {
-        native: F,
-        padding: F,
-    }
-    let mut claims: Vec<MemberClaim<F>> = prelude
-        .members
-        .iter()
-        .map(|member| MemberClaim {
-            native: padding_rule.pad_input_claim(member.input_claim, max_num_vars - member.rounds),
-            padding: F::one(),
-        })
-        .collect();
-
     for (round, degree) in degrees.degrees().enumerate() {
         let _round_span = tracing::info_span!("sumcheck_round", round).entered();
 
         let mut batched_coefficients = vec![F::zero(); degree + 1];
-        let mut work: Vec<MemberRound<'_, F>> = Vec::with_capacity(members.len());
-        for (index, ((member, described), (claim, pending_bind))) in members
-            .iter_mut()
-            .zip(&prelude.members)
-            .zip(claims.iter_mut().zip(pending_binds.iter_mut()))
-            .enumerate()
-        {
-            if !described.is_active(round) {
-                match &padding_rule {
-                    PaddingRule::ConstantExtension { two_inv } => {
-                        claim.native *= *two_inv;
-                        if let Some(constant) = batched_coefficients.first_mut() {
-                            *constant += described.coefficient * claim.native;
-                        }
-                    }
-                    PaddingRule::ZeroExtension => {
-                        let contribution = described.coefficient * claim.padding * claim.native;
-                        if let Some(constant) = batched_coefficients.first_mut() {
-                            *constant += contribution;
-                        }
-                        if let Some(linear) = batched_coefficients.get_mut(1) {
-                            *linear -= contribution;
-                        }
-                    }
-                }
+        let mut work: Vec<RoundWork<'_, F>> = Vec::with_capacity(runs.len() + members.len());
+        for run in &mut runs {
+            if !run.window.is_active(round) {
+                run.claim
+                    .contribute_inactive(&padding_rule, &mut batched_coefficients);
                 continue;
             }
-            work.push(MemberRound {
-                index,
-                local_round: round - described.offset,
-                bind: pending_bind.take(),
-                claim: claim.native,
-                member: &mut **member,
-                message: None,
-            });
+            run.delivered = run.claim.pending_bind;
+            work.push(RoundWork::new(
+                WorkTarget::Group {
+                    first_member: run.first_member,
+                    rounds: &mut *run.owner,
+                },
+                run.labels,
+                &mut run.claim,
+                round - run.window.offset,
+            ));
+        }
+        for (index, ((member, role), described)) in members
+            .iter_mut()
+            .zip(roles.iter_mut())
+            .zip(&prelude.members)
+            .enumerate()
+        {
+            let MemberRole::Individual(claim) = role else {
+                continue;
+            };
+            if !described.is_active(round) {
+                claim.contribute_inactive(&padding_rule, &mut batched_coefficients);
+                continue;
+            }
+            work.push(RoundWork::new(
+                WorkTarget::Member {
+                    index,
+                    rounds: &mut *member.rounds,
+                },
+                member.labels,
+                claim,
+                round - described.offset,
+            ));
         }
         scheduler.batch_prove_round(&mut work)?;
 
-        for item in &work {
-            let poly = item
-                .message
-                .as_ref()
-                .ok_or(SumcheckError::MissingRoundMessage { member: item.index })?;
+        if let Some(item) = work.iter().find(|item| item.message.is_none()) {
+            return Err(SumcheckError::MissingRoundMessage {
+                target: item.target.id(),
+            });
+        }
+        for (item, poly) in work
+            .iter()
+            .filter_map(|item| item.message.as_ref().map(|poly| (item, poly)))
+        {
             if let Some(got) = poly
                 .coefficients()
                 .iter()
@@ -311,13 +789,17 @@ where
             {
                 return Err(SumcheckError::DegreeBoundExceeded { got, max: degree });
             }
-            let out_of_range = || SumcheckError::RoundMemberIndexOutOfRange {
-                member: item.index,
-                members: prelude.members.len(),
-            };
-            let described = prelude.members.get(item.index).ok_or_else(out_of_range)?;
-            let claim = claims.get(item.index).ok_or_else(out_of_range)?;
-            let scale = described.coefficient * claim.padding;
+            if let WorkTarget::Group { .. } = item.target {
+                let sum = poly.evaluate(F::zero()) + poly.evaluate(F::one());
+                if sum != item.state.value {
+                    return Err(SumcheckError::RoundCheckFailed {
+                        round,
+                        expected: item.state.value,
+                        actual: sum,
+                    });
+                }
+            }
+            let scale = item.state.active_scale();
             for (slot, coefficient) in batched_coefficients.iter_mut().zip(poly.coefficients()) {
                 *slot += scale * *coefficient;
             }
@@ -341,48 +823,120 @@ where
         running_claim = batched_poly.evaluate(challenge);
         challenges.push(challenge);
 
-        if matches!(padding_rule, PaddingRule::ZeroExtension) {
-            for (claim, described) in claims.iter_mut().zip(&prelude.members) {
+        for item in work {
+            if let Some(poly) = &item.message {
+                item.state.value = poly.evaluate(challenge);
+                item.state.pending_bind = Some(challenge);
+            }
+        }
+        for (role, described) in roles.iter_mut().zip(&prelude.members) {
+            if let MemberRole::Individual(claim) = role {
                 if !described.is_active(round) {
-                    claim.padding *= F::one() - challenge;
+                    claim.bind_inactive(&padding_rule, challenge);
                 }
             }
         }
-        // Attribution is by member index, not position: a reordering traversal
-        // makes declaration-order zip impossible here.
-        for item in &work {
-            if let Some(poly) = &item.message {
-                let out_of_range = || SumcheckError::RoundMemberIndexOutOfRange {
-                    member: item.index,
-                    members: prelude.members.len(),
-                };
-                claims.get_mut(item.index).ok_or_else(out_of_range)?.native =
-                    poly.evaluate(challenge);
-                *pending_binds.get_mut(item.index).ok_or_else(out_of_range)? = Some(challenge);
+        for run in &mut runs {
+            if !run.window.is_active(round) {
+                run.claim.bind_inactive(&padding_rule, challenge);
+            }
+        }
+        for run in &runs {
+            if run.window.is_active(round) {
+                for &index in &run.members {
+                    let member = member_at(members, index)?;
+                    let _span = (member.labels.prove)().entered();
+                    member
+                        .rounds
+                        .accept_group_round(run.delivered, round - run.window.offset)?;
+                }
             }
         }
     }
-    let member_claims: Vec<F> = claims
-        .into_iter()
-        .map(|claim| claim.padding * claim.native)
-        .collect();
 
-    let mut finishes: Vec<MemberFinish<'_, F>> = Vec::with_capacity(members.len());
-    for (member, bind) in members.iter_mut().zip(pending_binds.iter()) {
-        if let Some(bind) = *bind {
-            finishes.push(MemberFinish {
+    let mut finishes: Vec<FinishWork<'_, F>> = Vec::with_capacity(members.len() + runs.len());
+    for (index, (member, role)) in members.iter_mut().zip(&roles).enumerate() {
+        if let MemberRole::Individual(ClaimState {
+            pending_bind: Some(bind),
+            ..
+        }) = role
+        {
+            finishes.push(FinishWork {
+                target: WorkTarget::Member {
+                    index,
+                    rounds: &mut *member.rounds,
+                },
+                labels: member.labels,
+                bind: *bind,
+                completed: false,
+            });
+        }
+    }
+    for run in &mut runs {
+        if let Some(bind) = run.claim.pending_bind {
+            finishes.push(FinishWork {
+                target: WorkTarget::Group {
+                    first_member: run.first_member,
+                    rounds: &mut *run.owner,
+                },
+                labels: run.labels,
                 bind,
-                member: &mut **member,
+                completed: false,
             });
         }
     }
     scheduler.batch_finish_rounds(&mut finishes)?;
+    if let Some(item) = finishes.iter().find(|item| !item.completed) {
+        return Err(SumcheckError::MissingFinishCompletion {
+            target: item.target.id(),
+        });
+    }
+    drop(finishes);
+    for run in &runs {
+        if let Some(bind) = run.claim.pending_bind {
+            for &index in &run.members {
+                let member = member_at(members, index)?;
+                let _span = (member.labels.finish)().entered();
+                member.rounds.accept_group_finish(bind)?;
+            }
+        }
+    }
+
+    let member_claims = roles
+        .iter()
+        .map(|role| match role {
+            MemberRole::Individual(claim) => Ok(claim.output(claim.value)),
+            MemberRole::Grouped { run, slot } => {
+                let groups = runs.len();
+                let run = runs
+                    .get(*run)
+                    .ok_or(SumcheckError::RoundGroupIndexOutOfRange {
+                        group: *run,
+                        groups,
+                    })?;
+                Ok(run.claim.output(run.owner.final_native_claim(*slot)?))
+            }
+        })
+        .collect::<Result<Vec<F>, SumcheckError<F>>>()?;
 
     Ok(ProvedBatch {
         challenges,
         final_claim: running_claim,
         member_claims,
     })
+}
+
+fn member_at<'m, 'a, F: Field>(
+    members: &'m mut [RoundMember<'a, F>],
+    index: usize,
+) -> Result<&'m mut RoundMember<'a, F>, SumcheckError<F>> {
+    let count = members.len();
+    members
+        .get_mut(index)
+        .ok_or(SumcheckError::RoundMemberIndexOutOfRange {
+            member: index,
+            members: count,
+        })
 }
 
 /// A proved clear uni-skip round: the one-round full-coefficient wire proof,
@@ -499,3 +1053,12 @@ where
         output_claim,
     })
 }
+
+#[cfg(test)]
+#[expect(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::panic_in_result_fn,
+    reason = "fixtures use fixed slot geometry and assert fallible engine results"
+)]
+mod grouped_tests;

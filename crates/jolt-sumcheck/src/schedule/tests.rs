@@ -299,6 +299,29 @@ mod proving {
     }
 
     #[test]
+    fn default_scheduler_preserves_batch_proof_bytes() {
+        let nonuniform = DegreeSchedule::batched::<F>(3, [member(0, &[1, 3, 1])]).unwrap();
+        // Serialized by the batch prover before grouped scheduling.
+        let uniform_bytes = [
+            2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 2, 2, 0,
+        ];
+        let nonuniform_bytes = [
+            3, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 5,
+        ];
+        for (degrees, expected) in [
+            (DegreeSchedule::uniform(2, 3), uniform_bytes.as_slice()),
+            (nonuniform, nonuniform_bytes.as_slice()),
+        ] {
+            let (_, proof) = prove(degrees);
+            let bytes = bincode::serde::encode_to_vec(&proof, bincode::config::standard()).unwrap();
+            assert_eq!(bytes, expected);
+        }
+    }
+
+    #[test]
     fn uniform_schedule_preserves_legacy_proof_bytes_and_grinding() {
         let (rounds, bound) = (2, 3);
         let (scheduled, proof) = prove(DegreeSchedule::uniform(rounds, bound));

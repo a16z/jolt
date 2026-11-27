@@ -48,8 +48,8 @@
 //! | [`batch`] | [`BatchPrelude`] — the batched head shared by verify and prove drivers |
 //! | [`proof`] | [`ClearProof`], [`ClearSumcheckProof`], [`CompressedSumcheckProof`], and [`SumcheckProof`] — serializable proofs |
 //! | [`verifier`] | [`SumcheckVerifier`] engine |
-//! | [`prover`] | [`ProveRounds`], [`prove_batch`], and the uni-skip provers — the prove-side engine |
-//! | [`prover`] | [`RoundScheduler`] / [`SequentialRounds`] — the per-round member-traversal seam |
+//! | [`prover`] | Prove-side engine for [`ProveRounds`], [`prove_batch_with_groups`], [`prove_batch`], and the uni-skip provers |
+//! | [`prover`] | Per-round scheduling of members and [`GroupedRounds`] through [`RoundScheduler`] and [`SequentialRounds`] |
 //! | [`recorder`] | [`SumcheckRecorder`] — the clear/ZK proof-recording seam |
 //! | [`domain`] | [`SumcheckDomain`] implementations for round-sum checks |
 //! | `r1cs` | R1CS lowering for sumcheck verifier equations (`r1cs` feature) |
@@ -138,6 +138,8 @@ pub mod verifier;
 
 #[cfg(all(test, feature = "committed", feature = "prover"))]
 mod round_scheduler_tests;
+#[cfg(all(test, feature = "prover"))]
+mod test_schedulers;
 #[cfg(all(test, feature = "committed", feature = "prover"))]
 mod tests;
 
@@ -155,7 +157,7 @@ pub use domain::F8Domain;
 pub use domain::{
     BooleanHypercube, CenteredIntegerDomain, EqFactoredRound, SumcheckDomain, SumcheckDomainSpec,
 };
-pub use error::SumcheckError;
+pub use error::{RoundTarget, SumcheckError};
 #[cfg(feature = "prover")]
 pub use pow::grind_round;
 pub use pow::round_pow_bits;
@@ -164,8 +166,10 @@ pub use proof::{ClearProof, ClearSumcheckProof, CompressedSumcheckProof, Sumchec
 pub use prover::prove_uniskip_committed;
 #[cfg(feature = "prover")]
 pub use prover::{
-    prove_batch, prove_uniskip_clear, MemberFinish, MemberRound, ProveRounds, ProvedBatch,
-    ProvedUniskip, ProvedUniskipCommitted, RoundScheduler, SequentialRounds,
+    prove_batch, prove_batch_with_groups, prove_uniskip_clear, FinishWork, GroupMemberInput,
+    GroupedRounds, ProveRounds, ProvedBatch, ProvedUniskip, ProvedUniskipCommitted, RoundGroup,
+    RoundGroupKey, RoundGroupMember, RoundLabels, RoundMember, RoundScheduler, RoundWork,
+    SequentialRounds, WorkTarget,
 };
 #[cfg(feature = "r1cs")]
 pub use r1cs::{

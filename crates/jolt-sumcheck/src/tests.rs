@@ -14,6 +14,7 @@ use jolt_transcript::{
     prover_transcript, Blake2b512, Encoding, FieldTranscript, ProverState, ProverTranscript,
     Transcript,
 };
+use rand_core::OsRng;
 
 use crate::claim::{EvaluationClaim, SumcheckClaim, SumcheckStatement};
 use crate::committed::{
@@ -1554,8 +1555,7 @@ fn prove_batch_committed_twin_matches_committed_consistency() {
         &jolt_transcript::protocol_tag(b"prove-batch-zk-twin"),
         b"",
     );
-    let mut recorder =
-        CommittedSumcheckRecorder::<F, VC, _>::new(&setup, rand_core::OsRng).unwrap();
+    let mut recorder = CommittedSumcheckRecorder::<F, VC, _>::new(&setup, OsRng).unwrap();
     recorder.absorb_input_claims(&[sum_long, sum_short], &mut prover_state);
     let coeff_long: F = prover_state.challenge().unwrap();
     let coeff_short: F = prover_state.challenge().unwrap();
@@ -1635,6 +1635,60 @@ fn prove_batch_committed_twin_matches_committed_consistency() {
         assert!(VC::verify(&setup, commitment, row, blinding));
     }
     assert_eq!(witness.output_claim_rows.concat(), proved.member_claims,);
+}
+
+#[test]
+fn batch_prover_records_a_degree_zero_committed_round() {
+    use crate::{
+        prove_batch, BatchMember, BatchPrelude, CommittedSumcheckRecorder, SequentialRounds,
+        SumcheckRecorder,
+    };
+
+    let degrees = DegreeSchedule::uniform(1, 0);
+    let constant = F::from_u64(7);
+    let prelude = BatchPrelude::try_new_scheduled(
+        vec![BatchMember {
+            input_claim: constant + constant,
+            coefficient: F::from_u64(1),
+            rounds: 1,
+            offset: 0,
+        }],
+        degrees.clone(),
+    )
+    .unwrap();
+    let mut member = DenseMember {
+        evals: vec![constant; 2],
+        num_rounds: 1,
+    };
+    let transcript = || {
+        prover_transcript::<Blake2b512>(
+            &jolt_transcript::protocol_tag(b"constant-committed-round"),
+            b"",
+        )
+    };
+    let mut prover = transcript();
+    let setup = pedersen_setup(1);
+    let mut recorder =
+        CommittedSumcheckRecorder::<F, Pedersen<Bn254G1>, _>::new(&setup, OsRng).unwrap();
+    let proved = prove_batch(
+        &prelude,
+        &mut [&mut member],
+        &mut SequentialRounds,
+        &mut recorder,
+        &mut prover,
+    )
+    .unwrap();
+    let recorded = recorder.finish(&[], &mut prover).unwrap();
+    assert_eq!(
+        recorded.committed_witness.unwrap().round_coefficients,
+        [vec![constant]]
+    );
+    let verified = recorded
+        .proof
+        .verify_committed_consistency_scheduled(&degrees, &mut transcript())
+        .unwrap();
+    assert_eq!(verified.challenges(), proved.challenges);
+    assert_eq!(proved.final_claim, constant);
 }
 
 /// Twin-transcript lock for the clear uni-skip prover against the verify
@@ -1717,7 +1771,7 @@ fn prove_uniskip_committed_twin_matches_committed_consistency() {
         degree,
         domain_size,
         &setup,
-        rand_core::OsRng,
+        OsRng,
         &mut prover_state,
     )
     .unwrap();

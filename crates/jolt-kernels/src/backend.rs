@@ -73,7 +73,7 @@ use jolt_sumcheck::RoundScheduler;
 
 #[cfg(feature = "akita")]
 use crate::akita::commitment::WitnessCommitRequest;
-use crate::kernel::{ProverInputs, SumcheckKernel};
+use crate::kernel::{BoxedSumcheckGroup, ProverInputs, SumcheckKernel};
 #[cfg(not(feature = "akita"))]
 use crate::opening::JointOpeningPolynomials;
 use crate::opening::{RamInitialOpening, RamInitialOpeningEvaluation};
@@ -248,6 +248,19 @@ impl<'a, F: JoltField, B: ?Sized> KernelContext<'a, F, B> {
         kernel: Box<dyn SumcheckKernel<F, Relation = R>>,
     ) {
         kernel.park_residue(&mut self.session);
+    }
+
+    /// Transfer the round-group owner this kernel prepared, if any.
+    pub fn take_round_group<R: ConcreteSumcheck<F>>(
+        &mut self,
+        kernel: &mut dyn SumcheckKernel<F, Relation = R>,
+    ) -> Result<Option<BoxedSumcheckGroup<F>>, KernelError<F>> {
+        kernel.take_round_group(&mut self.session)
+    }
+
+    /// Move the group's cross-batch state into this proof's session.
+    pub fn park_round_group(&mut self, group: BoxedSumcheckGroup<F>) {
+        group.park_residue(&mut self.session);
     }
 
     /// Check the bound witness's declared polynomial support before dispatch.

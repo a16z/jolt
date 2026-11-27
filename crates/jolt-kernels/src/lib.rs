@@ -69,7 +69,9 @@ pub use commitment::FieldInlineWitnessCommitment;
 pub use commitment::{CommitWitness, ModeStreamingCommitment, WitnessCommitment};
 pub use error::KernelError;
 pub use jolt_kernels_derive::KernelSlots;
-pub use kernel::{ProverInputs, SumcheckKernel, SumcheckKernelError};
+pub use kernel::{
+    BoxedSumcheckGroup, ProverInputs, SumcheckGroup, SumcheckKernel, SumcheckKernelError,
+};
 pub use optimized::OptimizedBackend;
 pub use reference::naive::NaiveSumcheckProver;
 pub use reference::ReferenceBackend;

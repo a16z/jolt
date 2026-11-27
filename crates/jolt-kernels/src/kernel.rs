@@ -10,7 +10,7 @@ use std::fmt::Debug;
 use jolt_claims::protocols::composed::ComposedOpeningId;
 use jolt_claims::MissingOpeningValue;
 use jolt_field::{Field, JoltField};
-use jolt_sumcheck::ProveRounds;
+use jolt_sumcheck::{GroupedRounds, ProveRounds};
 use jolt_verifier::stages::ids::VerifierDerivedId;
 use jolt_verifier::stages::relations::{
     ConcreteSumcheck, ConcreteSumcheckChallenges, SumcheckInputClaims, SumcheckInputPoints,
@@ -18,7 +18,7 @@ use jolt_verifier::stages::relations::{
 };
 use jolt_verifier::VerifierError;
 
-use crate::{MaybeAllocative, ProofSession};
+use crate::{KernelError, MaybeAllocative, ProofSession};
 
 /// Extraction/self-check failures a [`SumcheckKernel`] can surface: the
 /// kernel-side error vocabulary the generated prove drivers name. Deliberately
@@ -133,6 +133,27 @@ pub trait SumcheckKernel<F: JoltField>: ProveRounds<F> + MaybeAllocative + Send 
     {
         crate::mem::drop_in_background_thread(self);
     }
+
+    /// Transfer the round-group owner, if this member prepared one. The stage
+    /// driver calls this once per member, in declaration order, after preparing
+    /// all members. One member per group returns the owner.
+    fn take_round_group(
+        &mut self,
+        _session: &mut ProofSession,
+    ) -> Result<Option<BoxedSumcheckGroup<F>>, KernelError<F>> {
+        Ok(None)
+    }
+}
+
+/// A round-group owner transferred from a prepared kernel to a stage driver.
+pub type BoxedSumcheckGroup<F> = Box<dyn SumcheckGroup<F>>;
+
+/// A round-group owner whose state can carry over to another batch. The
+/// stage driver parks the group after extracting claims and before parking
+/// the member kernels. If the stage fails earlier, it drops the group.
+pub trait SumcheckGroup<F: JoltField>: GroupedRounds<F> + MaybeAllocative {
+    /// Move the group's cross-batch state into the proof session.
+    fn park_residue(self: Box<Self>, session: &mut ProofSession);
 }
 
 /// One batch member's prepare-time protocol inputs, bundled: the stage's
