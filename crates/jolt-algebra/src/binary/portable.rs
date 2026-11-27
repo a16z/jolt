@@ -1,5 +1,12 @@
+pub(super) use super::reduction::reduce128;
 pub(super) use super::scalar::reduce64;
 pub(super) use reduce64 as reduce_accumulator64;
+
+#[cfg(not(binary_clmul))]
+#[inline]
+pub(super) const fn add128(a: u128, b: u128) -> u128 {
+    a ^ b
+}
 
 pub(super) type Unreduced64 = u128;
 pub(super) type Unreduced128 = [u128; 2];
@@ -13,6 +20,7 @@ pub(super) fn square64(a: u64) -> u64 {
     reduce64(square_word64(a))
 }
 
+#[cfg(any(test, not(feature = "f128-external-mul")))]
 pub(super) fn multiply128(a: u128, b: u128) -> u128 {
     reduce128(product128(a, b))
 }
@@ -117,14 +125,6 @@ pub(super) fn product192([a0, a1, a2]: [u64; 3], [b0, b1, b2]: [u64; 3]) -> Unre
 }
 
 #[inline]
-pub(super) fn reduce128([low, high]: Unreduced128) -> u128 {
-    let first = high ^ (high << 1) ^ (high << 2) ^ (high << 7);
-    let overflow = (high >> 127) ^ (high >> 126) ^ (high >> 121);
-    let second = overflow ^ (overflow << 1) ^ (overflow << 2) ^ (overflow << 7);
-    low ^ first ^ second
-}
-
-#[inline]
 pub(super) fn reduce192(product: Unreduced192) -> [u64; 3] {
     product.map(reduce64)
 }
@@ -148,4 +148,28 @@ pub(super) fn embed192(value: [u64; 3]) -> Unreduced192 {
 pub(super) fn accumulate128(acc: Unreduced128, a: u128, b: u128) -> Unreduced128 {
     let product = product128(a, b);
     std::array::from_fn(|i| acc[i] ^ product[i])
+}
+
+#[inline]
+pub(super) fn multiply128_word(a: u128, word: u64) -> u128 {
+    reduce128(accumulate128_word([0; 2], a, word))
+}
+
+#[inline]
+pub(super) fn accumulate128_word(
+    mut acc: Unreduced128,
+    mut a: u128,
+    mut word: u64,
+) -> Unreduced128 {
+    let mut high = 0;
+    for _ in 0..64 {
+        if word & 1 != 0 {
+            acc[0] ^= a;
+            acc[1] ^= high;
+        }
+        high = (high << 1) | (a >> 127);
+        a <<= 1;
+        word >>= 1;
+    }
+    acc
 }

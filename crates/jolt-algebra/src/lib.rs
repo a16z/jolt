@@ -53,6 +53,9 @@
 //!   packed, and the conditional-parallelism helpers in
 //!   `solinas::parallel`).
 //! - `binary` — the binary-field backend, off by default.
+//! - `f128-external-mul` — calls a guest-supplied symbol for `F128`'s `Mul`
+//!   and `MulAssign` operations. See the contract on `F128`.
+//! - `binary-mul-count` — enables process-wide `F128` operation counters.
 //! - `asm` — opts into architecture-specific Fp128 assembly kernels on
 //!   AArch64 and x86-64. Without it, Fp128 uses portable Rust.
 //! - `parallel` — activates rayon behind the `cfg_*!` helper macros.
@@ -173,7 +176,10 @@ compile_error!(
      field-inline-guest-fp128, not both"
 );
 #[cfg(feature = "binary")]
-pub use binary::{F128, F192, F64, F8};
+pub use binary::{F128Accumulator, F128, F192, F64, F8};
+#[cfg(all(test, feature = "f128-external-mul"))]
+#[path = "../tests/support/f128_external_mul.rs"]
+mod f128_external_mul;
 #[cfg(feature = "bn254")]
 pub use bn254::{Fq, Fr, FrSignedProductAccumulator, FrSmallScalarAccumulator, WideAccumulator};
 pub use extension::{Ext2Config, Ext2NonResidueKind, ExtField, MulBaseUnreduced, NegOneNr, TwoNr};

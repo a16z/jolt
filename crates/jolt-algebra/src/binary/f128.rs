@@ -1,4 +1,5 @@
 use super::accumulator::F128Accumulator;
+use super::reduction::MODULUS128;
 use super::{arithmetic, inverse};
 use crate::{CanonicalBytes, CanonicalEncoding, Field, Ring, WithAccumulator};
 #[cfg(feature = "allocative")]
@@ -6,13 +7,97 @@ use allocative::Allocative;
 use jolt_utils::alloc::ZeroBytesValid;
 use rand_core::RngCore;
 use std::fmt::{Display, Formatter, Result as FmtResult};
+#[cfg(feature = "binary-mul-count")]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// `F_2[x]/(x^128 + x^7 + x^2 + x + 1)`, with bit i the coefficient of x^i.
+///
+/// With `f128-external-mul`, `Mul` and `MulAssign` call a symbol supplied by
+/// the guest. Define `#[unsafe(no_mangle)] pub extern "Rust" fn
+/// __jolt_f128_mul(a: u128, b: u128) -> u128` exactly once in the linked
+/// program. The function takes and returns raw coefficients in the layout
+/// of [`F128::from_raw`] and must compute the reduced product. It can use
+/// hardware or inline instructions. The specialized square, word and
+/// accumulator operations still use the built-in kernels.
+#[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "allocative", derive(Allocative))]
 pub struct F128(u128);
 
+#[cfg(feature = "f128-external-mul")]
+unsafe extern "Rust" {
+    fn __jolt_f128_mul(a: u128, b: u128) -> u128;
+}
+
+#[cfg(feature = "binary-mul-count")]
+static PRODUCTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+#[cfg(feature = "binary-mul-count")]
+static ADDITIONS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 impl F128 {
+    /// Borrows the polynomial coefficients of each element as one native word.
+    pub fn as_raw_slice(elements: &[Self]) -> &[u128] {
+        // SAFETY: F128 is transparent over u128, with the same layout and lifetime.
+        unsafe { std::slice::from_raw_parts(elements.as_ptr().cast(), elements.len()) }
+    }
+
+    /// Process-wide product totals without resetting active measurement spans.
+    #[cfg(feature = "binary-mul-count")]
+    pub fn multiplication_counts() -> [u64; 4] {
+        PRODUCTS
+            .each_ref()
+            .map(|count| count.load(Ordering::Relaxed))
+    }
+
+    /// Drains process-wide counts of field products, accumulator products,
+    /// word products and accumulator word products, in that order.
+    /// Measurements must exclude concurrent proofs.
+    #[cfg(feature = "binary-mul-count")]
+    pub fn take_multiplication_counts() -> [u64; 4] {
+        PRODUCTS
+            .each_ref()
+            .map(|count| count.swap(0, Ordering::Relaxed))
+    }
+
+    #[cfg(feature = "binary-mul-count")]
+    #[inline]
+    pub(crate) fn count_product(kind: usize) {
+        let _ = PRODUCTS[kind].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Drains process-wide counts of reduced additions (`+`, `-`, `Sum`)
+    /// and accumulator merges (`Accumulator::add`, `merge`).
+    /// The addition inside `fmadd` and `fmadd_word` is not counted here; the
+    /// accumulator product counts already count those calls one for one.
+    /// Measurements must exclude concurrent proofs.
+    #[cfg(feature = "binary-mul-count")]
+    pub fn take_addition_counts() -> [u64; 2] {
+        ADDITIONS
+            .each_ref()
+            .map(|count| count.swap(0, Ordering::Relaxed))
+    }
+
+    #[cfg(feature = "binary-mul-count")]
+    #[inline]
+    pub(crate) fn count_addition(kind: usize) {
+        let _ = ADDITIONS[kind].fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn multiply_coefficients(self, other: Self) -> Self {
+        #[cfg(feature = "binary-mul-count")]
+        Self::count_product(0);
+        #[cfg(feature = "f128-external-mul")]
+        {
+            // SAFETY: the guest supplies the documented Rust ABI symbol. Every
+            // u128 is a valid coefficient vector for both arguments and result.
+            Self(unsafe { __jolt_f128_mul(self.0, other.0) })
+        }
+        #[cfg(not(feature = "f128-external-mul"))]
+        Self(arithmetic::multiply128(self.0, other.0))
+    }
+
     /// Embeds polynomial coefficients, distinct from the integer ring map.
     pub const fn from_raw(value: u128) -> Self {
         Self(value)
@@ -23,8 +108,28 @@ impl F128 {
         self.0
     }
 
+    /// Multiplies by the polynomial `x`, represented by `from_raw(2)`.
+    /// This is distinct from the integer ring map, which retains only parity.
+    #[inline]
+    pub const fn mul_x(self) -> Self {
+        Self((self.0 << 1) ^ if self.0 >> 127 != 0 { MODULUS128 } else { 0 })
+    }
+
+    /// Multiplies by the degree-below-64 polynomial whose coefficients are
+    /// the bits of `word`, rather than the parity scalar of `Ring::mul_u64`.
+    /// The carry-less backends compute the two limb products together where
+    /// vector width permits, then fold the degree-below-64 overflow once.
+    #[inline]
+    pub fn mul_word(self, word: u64) -> Self {
+        #[cfg(feature = "binary-mul-count")]
+        Self::count_product(2);
+        Self(arithmetic::multiply128_word(self.0, word))
+    }
+
     fn add_coefficients(self, rhs: Self) -> Self {
-        Self(self.0 ^ rhs.0)
+        #[cfg(feature = "binary-mul-count")]
+        Self::count_addition(0);
+        Self(arithmetic::add128(self.0, rhs.0))
     }
 }
 
@@ -37,7 +142,7 @@ impl Display for F128 {
 crate::impl_ring_ops!(impl[] F128 {
     add(a, b): a.add_coefficients(b),
     sub(a, b): a.add_coefficients(b),
-    mul(a, b): F128(arithmetic::multiply128(a.0, b.0)),
+    mul(a, b): a.multiply_coefficients(b),
     neg(a): a,
     zero: F128(0),
     one: F128(1),

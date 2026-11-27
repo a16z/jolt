@@ -1,10 +1,17 @@
-pub(super) use super::arch::Unreduced64;
-use super::arch::{Word, KARATSUBA128, SCALAR_ACCUMULATOR64, SHIFT_SQUARE128};
-use std::ops::{BitXor, BitXorAssign};
+use super::arch::NativeWord;
+use super::reduction::TAPS128;
+use super::word::Word;
+
+pub(super) type Unreduced64 = <NativeWord as Word>::Unreduced64;
+
+#[inline]
+pub(super) fn add128(a: u128, b: u128) -> u128 {
+    NativeWord::add128(a, b)
+}
 
 // Represents t0 + t1*x^64 + t2*x^128 without extracting product lanes.
-pub(super) type Unreduced128 = [Word; 3];
-pub(super) type Unreduced192 = [Word; 3];
+pub(super) type Unreduced128 = [NativeWord; 3];
+pub(super) type Unreduced192 = [NativeWord; 3];
 
 #[inline]
 pub(super) fn multiply64(a: u64, b: u64) -> u64 {
@@ -17,29 +24,27 @@ pub(super) fn product64(a: u64, b: u64) -> Unreduced64 {
 }
 
 #[inline]
-fn product_word64(a: u64, b: u64) -> Word {
-    Word::from_u64(a).mul_ll(Word::from_u64(b))
+fn product_word64(a: u64, b: u64) -> NativeWord {
+    NativeWord::from_u64(a).mul_ll(NativeWord::from_u64(b))
 }
 
 #[inline]
 pub(super) fn reduce64(product: Unreduced64) -> u64 {
-    reduce_word64(Word::from_unreduced64(product))
+    reduce_word64(NativeWord::from_unreduced64(product))
 }
 
 #[inline]
 pub(super) fn reduce_accumulator64(product: Unreduced64) -> u64 {
-    if SCALAR_ACCUMULATOR64 {
-        super::scalar::reduce64(Word::from_unreduced64(product).to_u128())
+    if NativeWord::SCALAR_ACCUMULATOR64 {
+        super::scalar::reduce64(NativeWord::from_unreduced64(product).to_u128())
     } else {
         reduce64(product)
     }
 }
 
 #[inline]
-fn reduce_word64(product: Word) -> u64 {
-    let k = Word::from_u64(0x1b);
-    let first = product.mul_hl(k);
-    (product ^ first ^ first.mul_hl(k)).low()
+fn reduce_word64(product: NativeWord) -> u64 {
+    product.reduce64()
 }
 
 #[inline]
@@ -48,36 +53,56 @@ pub(super) fn square64(a: u64) -> u64 {
 }
 
 #[inline]
+#[cfg(any(test, not(feature = "f128-external-mul")))]
 pub(super) fn multiply128(a: u128, b: u128) -> u128 {
     reduce128(product128(a, b))
 }
 
 #[inline]
+pub(super) fn multiply128_word(a: u128, word: u64) -> u128 {
+    let a = NativeWord::from_u128(a);
+    let b = NativeWord::from_u64(word);
+    let [low, middle] = a.word_products128(b);
+    (low ^ middle.low_to_high() ^ middle.tail128()).to_u128()
+}
+
+#[inline]
+pub(super) fn accumulate128_word(acc: Unreduced128, a: u128, word: u64) -> Unreduced128 {
+    let a = NativeWord::from_accumulator_u128(a);
+    let b = NativeWord::from_accumulator_u128(u128::from(word));
+    let [low, middle] = a.word_products128(b);
+    [acc[0] ^ low, acc[1] ^ middle, acc[2]]
+}
+
+#[inline]
+#[cfg(any(test, not(feature = "f128-external-mul")))]
 pub(super) fn product128(a: u128, b: u128) -> Unreduced128 {
-    product128_with::<KARATSUBA128>(a, b)
+    product128_with::<{ NativeWord::KARATSUBA128 }>(a, b)
 }
 
 #[inline]
+#[cfg(any(test, not(feature = "f128-external-mul")))]
 fn product128_with<const KARATSUBA: bool>(a: u128, b: u128) -> Unreduced128 {
-    product128_words_with::<KARATSUBA>(Word::from_u128(a), Word::from_u128(b))
+    product128_words_with::<KARATSUBA>(NativeWord::from_u128(a), NativeWord::from_u128(b))
 }
 
 #[inline]
-fn product128_words_with<const KARATSUBA: bool>(a: Word, b: Word) -> Unreduced128 {
+fn product128_words_with<const KARATSUBA: bool>(a: NativeWord, b: NativeWord) -> Unreduced128 {
     if KARATSUBA {
         let t0 = a.mul_ll(b);
         let t2 = a.mul_hh(b);
         [t0, (a ^ a.swap64()).mul_ll(b ^ b.swap64()) ^ t0 ^ t2, t2]
     } else {
-        [a.mul_ll(b), a.mul_lh(b) ^ a.mul_hl(b), a.mul_hh(b)]
+        let [low, cross0, cross1, high] = a.schoolbook128(b);
+        [low, cross0 ^ cross1, high]
     }
 }
 
 #[inline]
 pub(super) fn accumulate128(acc: Unreduced128, a: u128, b: u128) -> Unreduced128 {
-    let product = product128_words_with::<KARATSUBA128>(
-        Word::from_accumulator_u128(a),
-        Word::from_accumulator_u128(b),
+    let product = product128_words_with::<{ NativeWord::KARATSUBA_ACCUMULATOR128 }>(
+        NativeWord::from_accumulator_u128(a),
+        NativeWord::from_accumulator_u128(b),
     );
     std::array::from_fn(|i| acc[i] ^ product[i])
 }
@@ -90,24 +115,36 @@ pub(super) fn reduce128(product: Unreduced128) -> u128 {
 #[inline]
 fn reduce128_with<const SHIFT: bool>([t0, t1, t2]: Unreduced128) -> u128 {
     if SHIFT {
+        const A: i32 = TAPS128[0];
+        const B: i32 = TAPS128[1];
+        const C: i32 = TAPS128[2];
         let low = t0 ^ t1.low_to_high();
         let high = t2 ^ t1.high_to_low();
-        let carry = high.shr::<63>() ^ high.shr::<62>() ^ high.shr::<57>();
+        let carry = high.shr::<{ 64 - A }>() ^ high.shr::<{ 64 - B }>() ^ high.shr::<{ 64 - C }>();
         let first =
-            high ^ high.shl::<1>() ^ high.shl::<2>() ^ high.shl::<7>() ^ carry.low_to_high();
+            high ^ high.shl::<A>() ^ high.shl::<B>() ^ high.shl::<C>() ^ carry.low_to_high();
         let overflow = carry.high_to_low();
-        let second = overflow ^ overflow.shl::<1>() ^ overflow.shl::<2>() ^ overflow.shl::<7>();
+        let second = overflow ^ overflow.shl::<A>() ^ overflow.shl::<B>() ^ overflow.shl::<C>();
         return (low ^ first ^ second).to_u128();
     }
-    let k = Word::from_u64(0x87);
-    let t1 = t1 ^ t2.low_to_high() ^ t2.mul_hl(k);
-    (t0 ^ t1.low_to_high() ^ t1.mul_hl(k)).to_u128()
+    NativeWord::reduce128([t0, t1, t2])
+}
+
+#[cfg(not(binary_x86_gfni))]
+#[inline]
+pub(super) fn reduce128_products([t0, t1, t2]: Unreduced128) -> u128 {
+    let t1 = t1 ^ t2.low_to_high() ^ t2.tail128();
+    (t0 ^ t1.low_to_high() ^ t1.tail128()).to_u128()
 }
 
 #[inline]
 pub(super) fn square128(a: u128) -> u128 {
-    let a = Word::from_u128(a);
-    reduce128_with::<SHIFT_SQUARE128>([a.mul_ll(a), Word::from_u64(0), a.mul_hh(a)])
+    let a = NativeWord::from_u128(a);
+    reduce128_with::<{ NativeWord::SHIFT_SQUARE128 }>([
+        a.mul_ll(a),
+        NativeWord::from_u64(0),
+        a.mul_hh(a),
+    ])
 }
 
 #[inline]
@@ -117,8 +154,8 @@ pub(super) fn multiply192(a: [u64; 3], b: [u64; 3]) -> [u64; 3] {
 
 #[inline]
 pub(super) fn product192(a: [u64; 3], b: [u64; 3]) -> Unreduced192 {
-    let [a0, a1, a2] = a.map(Word::from_u64);
-    let [b0, b1, b2] = b.map(Word::from_u64);
+    let [a0, a1, a2] = a.map(NativeWord::from_u64);
+    let [b0, b1, b2] = b.map(NativeWord::from_u64);
     let d0 = a0.mul_ll(b0);
     let d1 = a1.mul_ll(b1);
     let d2 = a2.mul_ll(b2);
@@ -144,56 +181,37 @@ pub(super) fn square192([a0, a1, a2]: [u64; 3]) -> [u64; 3] {
 
 #[inline]
 pub(super) fn embed64(value: u64) -> Unreduced64 {
-    Word::from_u64(value).into_unreduced64()
+    NativeWord::from_u64(value).into_unreduced64()
 }
 
 #[inline]
 pub(super) fn embed128(value: u128) -> Unreduced128 {
-    [Word::from_u128(value), Word::from_u64(0), Word::from_u64(0)]
+    [
+        NativeWord::from_u128(value),
+        NativeWord::from_u64(0),
+        NativeWord::from_u64(0),
+    ]
 }
 
 #[inline]
 pub(super) fn embed192(value: [u64; 3]) -> Unreduced192 {
-    value.map(Word::from_u64)
-}
-
-impl Default for Word {
-    #[inline]
-    fn default() -> Self {
-        Self::from_u64(0)
-    }
-}
-
-impl BitXor for Word {
-    type Output = Self;
-
-    #[inline]
-    fn bitxor(self, rhs: Self) -> Self {
-        self.xor(rhs)
-    }
-}
-
-impl BitXorAssign for Word {
-    #[inline]
-    fn bitxor_assign(&mut self, rhs: Self) {
-        *self = self.xor(rhs);
-    }
+    value.map(NativeWord::from_u64)
 }
 
 #[cfg(test)]
 pub(super) fn canonical64(product: Unreduced64) -> u128 {
-    Word::from_unreduced64(product).to_u128()
+    NativeWord::from_unreduced64(product).to_u128()
 }
 
 #[cfg(test)]
 pub(super) fn canonical128(product: Unreduced128) -> [u128; 2] {
-    let [t0, t1, t2] = product.map(Word::to_u128);
+    let [t0, t1, t2] = product.map(NativeWord::to_u128);
     [t0 ^ (t1 << 64), t2 ^ (t1 >> 64)]
 }
 
 #[cfg(test)]
 pub(super) fn canonical192(product: Unreduced192) -> [u128; 3] {
-    product.map(Word::to_u128)
+    product.map(NativeWord::to_u128)
 }
 
 #[cfg(test)]

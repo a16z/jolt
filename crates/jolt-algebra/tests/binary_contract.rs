@@ -466,3 +466,21 @@ fn relative_frobenius_contract() {
         assert_eq!(element.frobenius_pow(1), exponentiated);
     }
 }
+
+#[cfg(feature = "f128-external-mul")]
+#[path = "support/f128_external_mul.rs"]
+mod f128_external_mul;
+
+#[cfg(feature = "f128-external-mul")]
+#[test]
+fn f128_multiplication_calls_guest_symbol() {
+    use f128_external_mul::CALLS;
+
+    let mut a = F128::from_raw(1 << 127);
+    let x = F128::from_raw(2);
+    CALLS.set(0);
+    assert_eq!((a * x).to_raw(), 0x87);
+    a *= x;
+    assert_eq!(a.to_raw(), 0x87);
+    assert_eq!(CALLS.get(), 2);
+}

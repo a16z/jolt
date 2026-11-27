@@ -80,6 +80,21 @@ impl Accumulator for F64Accumulator {
     scalar_methods!();
 }
 
+impl F128Accumulator {
+    /// Adds the product with the degree-below-64 polynomial whose
+    /// coefficients are the bits of `word`. Unlike `Accumulator::fmadd_u64`,
+    /// this uses every bit, rather than the integer scalar's parity.
+    /// Subsequent operations and reduction agree with `fmadd(a, F128::from_raw(word as u128))`.
+    /// The carry-less backends compute two limb products, batching them into
+    /// one vector instruction where the target permits.
+    #[inline]
+    pub fn fmadd_word(&mut self, a: F128, word: u64) {
+        #[cfg(feature = "binary-mul-count")]
+        F128::count_product(3);
+        self.0 = arithmetic::accumulate128_word(self.0, a.to_raw(), word);
+    }
+}
+
 impl Accumulator for F128Accumulator {
     type Element = F128;
 
@@ -90,6 +105,8 @@ impl Accumulator for F128Accumulator {
 
     #[inline]
     fn merge(&mut self, other: Self) {
+        #[cfg(feature = "binary-mul-count")]
+        F128::count_addition(1);
         for (word, other) in self.0.iter_mut().zip(other.0) {
             *word ^= other;
         }
@@ -102,6 +119,8 @@ impl Accumulator for F128Accumulator {
 
     #[inline]
     fn fmadd(&mut self, a: F128, b: F128) {
+        #[cfg(feature = "binary-mul-count")]
+        F128::count_product(1);
         self.0 = arithmetic::accumulate128(self.0, a.to_raw(), b.to_raw());
     }
 

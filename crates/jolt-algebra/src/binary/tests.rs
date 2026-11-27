@@ -2,11 +2,8 @@ use super::{
     accumulator::{F128Accumulator, F192Accumulator, F64Accumulator},
     portable, F128, F192, F64,
 };
-#[cfg(any(
-    all(target_arch = "aarch64", target_feature = "aes"),
-    all(target_arch = "x86_64", target_feature = "pclmulqdq")
-))]
-use super::{arch::Word, kernels};
+#[cfg(binary_clmul)]
+use super::{arch::NativeWord, kernels, word::Word};
 use crate::{Accumulator, ExtField, WithAccumulator};
 use rand::SeedableRng;
 use rand_chacha::ChaCha20Rng;
@@ -43,15 +40,9 @@ fn kernel_matches_portable() {
             expected64 ^= portable::multiply64(a, b);
         }
         assert_eq!(portable::reduce64(portable::embed64(a)), a);
-        #[cfg(any(
-            all(target_arch = "aarch64", target_feature = "aes"),
-            all(target_arch = "x86_64", target_feature = "pclmulqdq")
-        ))]
+        #[cfg(binary_clmul)]
         let product = portable::product64(a, b);
-        #[cfg(any(
-            all(target_arch = "aarch64", target_feature = "aes"),
-            all(target_arch = "x86_64", target_feature = "pclmulqdq")
-        ))]
+        #[cfg(binary_clmul)]
         {
             assert_eq!(
                 kernels::canonical64(kernels::embed64(a)),
@@ -95,10 +86,7 @@ fn kernel_matches_portable() {
         assert_eq!(portable::reduce128(portable::embed128(a)), a);
         let product = portable::product128(a, b);
         assert_eq!(portable::accumulate128([0; 2], a, b), product);
-        #[cfg(any(
-            all(target_arch = "aarch64", target_feature = "aes"),
-            all(target_arch = "x86_64", target_feature = "pclmulqdq")
-        ))]
+        #[cfg(binary_clmul)]
         {
             assert_eq!(
                 kernels::canonical128(kernels::embed128(a)),
@@ -150,15 +138,9 @@ fn kernel_matches_portable() {
             }
         }
         assert_eq!(portable::reduce192(portable::embed192(a)), a);
-        #[cfg(any(
-            all(target_arch = "aarch64", target_feature = "aes"),
-            all(target_arch = "x86_64", target_feature = "pclmulqdq")
-        ))]
+        #[cfg(binary_clmul)]
         let product = portable::product192(a, b);
-        #[cfg(any(
-            all(target_arch = "aarch64", target_feature = "aes"),
-            all(target_arch = "x86_64", target_feature = "pclmulqdq")
-        ))]
+        #[cfg(binary_clmul)]
         {
             assert_eq!(
                 kernels::canonical192(kernels::embed192(a)),
@@ -186,18 +168,15 @@ fn kernel_matches_portable() {
     assert_eq!(portable::reduce_accumulator64(u128::MAX), all64);
     assert_eq!(portable::reduce128([u128::MAX; 2]), all128);
     assert_eq!(portable::reduce192([u128::MAX; 3]), [all64; 3]);
-    #[cfg(any(
-        all(target_arch = "aarch64", target_feature = "aes"),
-        all(target_arch = "x86_64", target_feature = "pclmulqdq")
-    ))]
+    #[cfg(binary_clmul)]
     {
-        let ones = Word::from_u128(u128::MAX);
+        let ones = NativeWord::from_u128(u128::MAX);
         assert_eq!(kernels::reduce64(ones.into_unreduced64()), all64);
         assert_eq!(
             kernels::reduce_accumulator64(ones.into_unreduced64()),
             all64
         );
-        for value in kernels::reductions128([ones, Word::from_u64(0), ones]) {
+        for value in kernels::reductions128([ones, NativeWord::from_u64(0), ones]) {
             assert_eq!(value, all128);
         }
         assert_eq!(kernels::reduce192([ones; 3]), [all64; 3]);
@@ -230,4 +209,40 @@ fn concrete_accumulator_types() {
     assert_types::<F64, F64Accumulator>();
     assert_types::<F128, F128Accumulator>();
     assert_types::<F192, F192Accumulator>();
+}
+
+#[test]
+fn f128_word_products_match_full_polynomial_products() {
+    let mut rng = ChaCha20Rng::seed_from_u64(0x776f_7264_0012);
+    let values = [0, u128::MAX]
+        .into_iter()
+        .chain((0..128).map(|bit| 1u128 << bit))
+        .chain((0..256).map(|_| u128::from(rng.next_u64()) | (u128::from(rng.next_u64()) << 64)));
+    let mut accumulator = F128Accumulator::default();
+    let mut expected_sum = 0;
+    for a in values {
+        let field = F128::from_raw(a);
+        assert_eq!(field.mul_x().to_raw(), portable::multiply128(a, 2));
+        for word in [0, 1, 2, 1 << 63, u64::MAX] {
+            let expected = portable::multiply128(a, u128::from(word));
+            assert_eq!(field.mul_word(word).to_raw(), expected);
+            assert_eq!(portable::multiply128_word(a, word), expected);
+            accumulator.fmadd_word(field, word);
+            expected_sum ^= expected;
+        }
+    }
+    let top = F128::from_raw(1 << 127);
+    let mut other = F128Accumulator::default();
+    other.fmadd(top, F128::from_raw(2));
+    other.add(F128::from_raw(1));
+    accumulator.merge(other);
+    assert_eq!(accumulator.reduce().to_raw(), expected_sum ^ 0x86);
+}
+
+#[test]
+fn f128_raw_slice_preserves_coefficient_order() {
+    let raw = [0, 1, 1 << 127, u128::MAX];
+    let fields = raw.map(F128::from_raw);
+    assert_eq!(F128::as_raw_slice(&fields[1..]), &raw[1..]);
+    assert_eq!(F128::as_raw_slice(&[]), [0u128; 0]);
 }

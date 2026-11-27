@@ -1,3 +1,7 @@
+#[cfg(feature = "f128-external-mul")]
+#[path = "../tests/support/f128_external_mul.rs"]
+mod f128_external_mul;
+
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 use jolt_algebra::{
     Accumulator, ExtField, Field, NaiveAccumulator, WithAccumulator, F128, F192, F64,
