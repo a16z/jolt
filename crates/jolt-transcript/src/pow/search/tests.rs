@@ -1,0 +1,65 @@
+#![expect(clippy::unwrap_used, reason = "tests")]
+
+use super::{search_suffix, SpongePow, CHECK_BYTES};
+use crate::MAX_POW_BITS;
+#[cfg(feature = "parallel")]
+use rayon::ThreadPoolBuilder;
+use std::ops::RangeInclusive;
+
+fn check_target(
+    range: RangeInclusive<u64>,
+    target: u64,
+) -> impl Fn(u64) -> [u8; CHECK_BYTES] + Sync {
+    move |nonce| {
+        assert!(range.contains(&nonce), "out-of-range candidate {nonce}");
+        if nonce == target {
+            [0; CHECK_BYTES]
+        } else {
+            [1; CHECK_BYTES]
+        }
+    }
+}
+
+fn assert_canonical_bounds() {
+    let pow = SpongePow::new(10).unwrap();
+    let last = pow.last_nonce();
+    let first = last - 40;
+    let search = |first, target| search_suffix(pow, &check_target(first..=last, target), first);
+    assert_eq!(search(first, last + 1), None);
+    assert_eq!(search(first, last), Some(last));
+    assert_eq!(search(last + 1, last + 1), None);
+
+    let pow = SpongePow::new(MAX_POW_BITS).unwrap();
+    let first = u64::MAX - 512;
+    let range = first..=u64::MAX;
+    assert_eq!(
+        search_suffix(pow, &check_target(range.clone(), first - 1), first),
+        None
+    );
+    assert_eq!(
+        search_suffix(pow, &check_target(range, u64::MAX), first),
+        Some(u64::MAX)
+    );
+}
+
+#[test]
+fn sequential_suffix_respects_canonical_bounds() {
+    #[cfg(feature = "parallel")]
+    ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap()
+        .install(assert_canonical_bounds);
+    #[cfg(not(feature = "parallel"))]
+    assert_canonical_bounds();
+}
+
+#[cfg(feature = "parallel")]
+#[test]
+fn parallel_suffix_respects_canonical_bounds() {
+    ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap()
+        .install(assert_canonical_bounds);
+}

@@ -128,3 +128,38 @@ fn verifier_prices_work_from_each_proofs_modulus() {
         VerifierTranscript::check_eof(verifier).unwrap();
     }
 }
+
+#[cfg(all(feature = "prover-grinding", feature = "parallel"))]
+#[test]
+fn external_sponge_parallel_grind_matches_sequential() {
+    use jolt_transcript::Transcript;
+    use rayon::ThreadPoolBuilder;
+
+    let sequential = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+    let parallel = ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+    let session = protocol_tag(b"jolt/external-sponge-pow-test");
+    let statement = [0x42u8; 32];
+
+    for prefix in [&[][..], &[0x57; 8], &[0x81; 136]] {
+        for bits in [4, 10, 13] {
+            let grind = || {
+                let mut prover = prover_transcript::<ExternalSponge>(&session, &statement);
+                let _: [u8; 8] = prover.verifier_message();
+                prover.append_bytes(prefix);
+                prover.grind(bits).unwrap();
+                let narg = prover.narg_string().to_vec();
+                let next: [u8; 16] = prover.verifier_message();
+                (narg, next)
+            };
+            let (narg, next) = parallel.install(grind);
+            assert_eq!(sequential.install(grind), (narg.clone(), next));
+
+            let mut verifier = verifier_transcript::<ExternalSponge>(&session, &statement, &narg);
+            let _: [u8; 8] = verifier.verifier_message();
+            verifier.append_bytes(prefix);
+            VerifierTranscript::check_grind(&mut verifier, bits).unwrap();
+            assert_eq!(verifier.verifier_message::<[u8; 16]>(), next);
+            VerifierTranscript::check_eof(verifier).unwrap();
+        }
+    }
+}

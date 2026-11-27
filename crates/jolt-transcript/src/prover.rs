@@ -3,8 +3,9 @@
 use crate::codec::NargMessage;
 #[cfg(feature = "prover-coins")]
 pub use crate::coins::{OwnedCoins, ProverCoins};
+use crate::pow::PowSponge;
 #[cfg(feature = "prover-grinding")]
-use crate::pow::{nonce_word, Leb128, SpongePow, CHECK_BYTES};
+use crate::pow::{nonce_word, prepared_oracle, Leb128, SpongePow, CHECK_BYTES};
 #[cfg(feature = "prover-grinding")]
 use crate::transcript::sealed::Sealed;
 #[cfg(feature = "prover-entropy")]
@@ -12,10 +13,13 @@ use crate::{prover_transcript, ProverState as JoltProverState};
 use crate::{Transcript, TAG_BYTES};
 #[cfg(feature = "prover-grinding")]
 use spongefish::VerificationError;
-use spongefish::{DuplexSpongeInit, DuplexSpongeInterface, Encoding, ProverState};
+use spongefish::{DuplexSpongeInit, Encoding, ProverState};
 
 /// The prover's side of a [`Transcript`]: messages written to the NARG string
 /// and the proof-of-work nonce searches.
+///
+/// With both `prover-grinding` and `parallel` enabled, the public sponge must
+/// implement `Sync` so the search can share its snapshot across workers.
 pub trait ProverTranscript: Transcript {
     /// Absorbs `msg`'s [`Encoding`] and appends its NARG form
     /// ([`NargMessage::write_narg`]) for verifier replay.
@@ -77,7 +81,9 @@ pub trait ProverTranscript: Transcript {
     ///
     /// With an ideal sponge, each attempt passes the check with probability
     /// `2^-bits`, and the protected challenges come from the bytes after the
-    /// check. For the Keccak duplex sponge, the reduction of Chiesa and Orrù
+    /// check. Each attempt must replay independently from a cloned public
+    /// sponge and produce the same bytes on any worker. For the Keccak
+    /// duplex sponge, the reduction of Chiesa and Orrù
     /// prices this per permutation call; the Blake2b hash bridge and Poseidon
     /// need their own argument. The difficulty, the position of this step and the
     /// challenges it protects must be fixed by the protocol and bound in its
@@ -134,7 +140,7 @@ pub trait ProverInit: ProverTranscript + Sized {
 #[cfg(feature = "prover-entropy")]
 impl<H> ProverInit for JoltProverState<H>
 where
-    H: DuplexSpongeInit<U = u8>,
+    H: DuplexSpongeInit<U = u8> + PowSponge,
 {
     fn init(session: &[u8; TAG_BYTES], statement: &(impl Encoding + ?Sized)) -> Self {
         prover_transcript::<H>(session, statement)
@@ -155,7 +161,7 @@ where
 
 impl<H, R> ProverTranscript for ProverState<H, R>
 where
-    H: DuplexSpongeInterface<U = u8>,
+    H: PowSponge,
     R: DuplexSpongeInit<U = u8> + Send,
 {
     fn send<M: NargMessage + ?Sized>(&mut self, msg: &M) {
@@ -184,12 +190,7 @@ where
 
     #[cfg(feature = "prover-grinding")]
     fn verifier_message_oracle(&self) -> impl Fn(&[u8], &mut [u8]) + Clone + use<H, R> {
-        let snapshot = self.duplex_sponge_state.clone();
-        move |candidate, output| {
-            let mut sponge = snapshot.clone();
-            let _ = sponge.absorb(candidate);
-            let _ = sponge.squeeze(output);
-        }
+        prepared_oracle(self.duplex_sponge_state.clone())
     }
 
     #[cfg(feature = "prover-grinding")]
@@ -198,8 +199,9 @@ where
             return Ok(());
         }
         let pow = SpongePow::new(bits).ok_or(VerificationError)?;
-        let nonce = pow
-            .search(self.verifier_message_oracle())
+        let nonce = self
+            .duplex_sponge_state
+            .search_pow(pow)
             .ok_or(VerificationError)?;
         ProverState::prover_message_with(
             self,
@@ -220,8 +222,9 @@ where
             return Ok(None);
         }
         let pow = SpongePow::new(bits).ok_or(VerificationError)?;
-        let nonce = pow
-            .search(self.verifier_message_oracle())
+        let nonce = self
+            .duplex_sponge_state
+            .search_pow(pow)
             .ok_or(VerificationError)?;
         self.check_public_grind(bits, Some(nonce))?;
         Ok(Some(nonce))

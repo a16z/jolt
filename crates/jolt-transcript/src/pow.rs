@@ -8,8 +8,8 @@
 //! word, so the step keeps the transcript word aligned. The step protects the
 //! verifier messages that follow it, up to the next prover message.
 //!
-//! The prover scans candidate nonces in increasing order, on the calling
-//! thread, against an owned copy of the sponge state: the oracle of
+//! The prover finds the least valid nonce against an owned copy of the
+//! public sponge state: the oracle of
 //! [`ProverTranscript::verifier_message_oracle`], shaped like spongefish's
 //! (arkworks-rs/spongefish#306). Spongefish 0.8.0 exposes that state only
 //! under its `yolocrypto` feature, so the search is behind this crate's
@@ -28,6 +28,46 @@
 //! [`ProverTranscript::verifier_message_oracle`]: crate::ProverTranscript::verifier_message_oracle
 
 use crate::MAX_POW_BITS;
+use spongefish::DuplexSpongeInterface;
+
+#[cfg(feature = "prover-grinding")]
+mod search;
+
+// Sharing the public snapshot with workers requires Sync only in builds
+// that can run the parallel search.
+#[cfg(all(feature = "prover-grinding", feature = "parallel"))]
+pub(crate) trait MaybeSync: Sync {}
+#[cfg(all(feature = "prover-grinding", feature = "parallel"))]
+impl<T: Sync> MaybeSync for T {}
+#[cfg(not(all(feature = "prover-grinding", feature = "parallel")))]
+pub(crate) trait MaybeSync {}
+#[cfg(not(all(feature = "prover-grinding", feature = "parallel")))]
+impl<T> MaybeSync for T {}
+
+pub(crate) trait PowSponge: DuplexSpongeInterface<U = u8> + MaybeSync {
+    #[cfg(feature = "prover-grinding")]
+    fn prepare_pow(&self) -> Self {
+        self.clone()
+    }
+
+    #[cfg(feature = "prover-grinding")]
+    fn search_pow(&self, pow: SpongePow) -> Option<u64> {
+        pow.search(prepared_oracle(self.prepare_pow()))
+    }
+}
+
+impl<H: DuplexSpongeInterface<U = u8> + MaybeSync> PowSponge for H {}
+
+#[cfg(feature = "prover-grinding")]
+pub(crate) fn prepared_oracle<H: PowSponge>(
+    prepared: H,
+) -> impl Fn(&[u8], &mut [u8]) + Clone + MaybeSync + use<H> {
+    move |candidate, output| {
+        let mut sponge = prepared.clone();
+        let _ = sponge.absorb(candidate);
+        let _ = sponge.squeeze(output);
+    }
+}
 
 /// Bytes squeezed for a proof-of-work check: one word.
 pub(crate) const CHECK_BYTES: usize = 8;
@@ -98,14 +138,14 @@ impl SpongePow {
     }
 
     /// The least nonce whose absorbed word makes `oracle`'s next
-    /// [`CHECK_BYTES`] bytes pass the check, scanning in increasing order on
-    /// the calling thread. `None` if no nonce up to `last_nonce` passes.
+    /// [`CHECK_BYTES`] bytes pass the check. `None` if no nonce up to
+    /// `last_nonce` passes.
     #[cfg(feature = "prover-grinding")]
-    pub(crate) fn search(self, oracle: impl Fn(&[u8], &mut [u8])) -> Option<u64> {
-        let mut check = [0u8; CHECK_BYTES];
-        (0..=self.last_nonce()).find(|&nonce| {
+    pub(crate) fn search(self, oracle: impl Fn(&[u8], &mut [u8]) + MaybeSync) -> Option<u64> {
+        search::search(self, &|nonce| {
+            let mut check = [0; CHECK_BYTES];
             oracle(&nonce_word(nonce), &mut check);
-            self.accepts(&check)
+            check
         })
     }
 }
@@ -240,7 +280,7 @@ mod tests {
 
     #[cfg(feature = "prover-grinding")]
     mod search {
-        use super::super::{nonce_word, Leb128, SpongePow, MAX_POW_BITS};
+        use super::super::{nonce_word, Leb128, MaybeSync, SpongePow, MAX_POW_BITS};
 
         #[test]
         fn leb128_is_canonical() {
@@ -268,7 +308,7 @@ mod tests {
         }
 
         /// An oracle that accepts exactly the nonces in `targets`.
-        fn accept(targets: Vec<u64>) -> impl Fn(&[u8], &mut [u8]) {
+        fn accept(targets: Vec<u64>) -> impl Fn(&[u8], &mut [u8]) + MaybeSync {
             move |candidate, out| {
                 let hit = targets
                     .iter()
