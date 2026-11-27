@@ -1,13 +1,13 @@
 //! Polynomial stored as evaluations over the Boolean hypercube.
 
+#[cfg(feature = "parallel")]
+use std::mem::MaybeUninit;
 use std::ops::{Add, AddAssign, Mul, Neg, Sub, SubAssign};
 
-use jolt_field::JoltField;
 use rand_core::RngCore;
 use serde::{Deserialize, Serialize};
 
-use crate::eq::EqPolynomial;
-use crate::BindingOrder;
+use crate::{BindingOrder, EqPolynomial, MultilinearBinding, MultilinearEvaluation, PolyField};
 
 #[cfg(feature = "parallel")]
 const PAR_THRESHOLD: usize = 1024;
@@ -19,7 +19,7 @@ const IN_PLACE_SHRINK_FACTOR: usize = 8;
 /// Multilinear polynomial stored as evaluations over the Boolean hypercube $\{0,1\}^n$.
 ///
 /// Generic over the scalar type `T`:
-/// - When `T` is a [`JoltField`] type: full polynomial with in-place [`bind`](Polynomial::bind),
+/// - When `T` is a [`PolyField`] type: full polynomial with in-place [`bind`](Polynomial::bind),
 ///   [`evaluate`](Polynomial::evaluate), and arithmetic operators.
 /// - When `T` is a small type (`u8`, `bool`, `i64`, etc.): compact storage with
 ///   [`bind_to_field`](Polynomial::bind_to_field) for on-demand field promotion.
@@ -44,7 +44,7 @@ pub struct Polynomial<T> {
 /// Binds adjacent evaluation pairs in place, with `boundary` supplying the
 /// missing high entry of an odd-length prefix. The implicit suffix itself
 /// is the caller's responsibility. Returns whether backing storage shrank.
-pub fn bind_prefix_in_place<F: JoltField>(values: &mut Vec<F>, scalar: F, boundary: F) -> bool {
+pub fn bind_prefix_in_place<F: PolyField>(values: &mut Vec<F>, scalar: F, boundary: F) -> bool {
     bind_prefix_waves(values, scalar, &[boundary], |dst, src| {
         let write = |(k, out): (usize, &mut F)| {
             let lo = src[2 * k];
@@ -66,7 +66,7 @@ pub fn bind_prefix_in_place<F: JoltField>(values: &mut Vec<F>, scalar: F, bounda
 /// Row-major [`bind_prefix_in_place`]: `values` holds whole rows of
 /// `boundary.len()` columns, adjacent rows bind column-wise, and `boundary`
 /// supplies the missing high row of an odd-length prefix.
-pub fn bind_prefix_rows_in_place<F: JoltField>(
+pub fn bind_prefix_rows_in_place<F: PolyField>(
     values: &mut Vec<F>,
     scalar: F,
     boundary: &[F],
@@ -93,8 +93,8 @@ pub fn bind_prefix_rows_in_place<F: JoltField>(
 }
 
 #[cfg(feature = "parallel")]
-fn min_parallel_binds<F: JoltField>() -> usize {
-    if F::NUM_BYTES <= 16 {
+fn min_parallel_binds<F: PolyField>() -> usize {
+    if std::mem::size_of::<F>() <= 16 {
         1 << 14
     } else {
         1 << 10
@@ -102,7 +102,7 @@ fn min_parallel_binds<F: JoltField>() -> usize {
 }
 
 #[inline]
-fn bind_row<F: JoltField>(scalar: F, out: &mut [F], lo: &[F], hi: &[F]) {
+fn bind_row<F: PolyField>(scalar: F, out: &mut [F], lo: &[F], hi: &[F]) {
     for ((out, &lo), &hi) in out.iter_mut().zip(lo).zip(hi) {
         *out = scalar.mul_add(hi - lo, lo);
     }
@@ -113,7 +113,7 @@ fn bind_row<F: JoltField>(scalar: F, out: &mut [F], lo: &[F], hi: &[F]) {
 ///
 /// Each wave writes below its source window, so parallel writes never
 /// overwrite an unread entry. No second field buffer is allocated.
-fn bind_prefix_waves<F: JoltField>(
+fn bind_prefix_waves<F: PolyField>(
     values: &mut Vec<F>,
     scalar: F,
     boundary: &[F],
@@ -237,7 +237,7 @@ impl<T: Copy> Polynomial<T> {
     ///
     /// When `T = F`, the `From` conversion is the identity and the compiler
     /// eliminates it, making this equivalent to an allocating bind.
-    pub fn bind_to_field<F: JoltField + From<T>>(&self, scalar: F) -> Polynomial<F> {
+    pub fn bind_to_field<F: PolyField + From<T>>(&self, scalar: F) -> Polynomial<F> {
         assert!(self.num_vars > 0, "cannot bind a zero-variable polynomial");
         let half = self.evals.len() / 2;
         let mut result = Vec::with_capacity(half);
@@ -253,7 +253,7 @@ impl<T: Copy> Polynomial<T> {
     }
 }
 
-impl<F: JoltField> Polynomial<F> {
+impl<F: PolyField> Polynomial<F> {
     /// Creates a polynomial with random evaluations.
     pub fn random(num_vars: usize, rng: &mut impl RngCore) -> Self {
         let evals = (0..(1 << num_vars)).map(|_| F::random(rng)).collect();
@@ -401,40 +401,92 @@ impl<F: JoltField> Polynomial<F> {
     /// but avoids allocating a fresh output vector on every large parallel bind.
     #[inline]
     pub fn bind_low_to_high_reusing_scratch(&mut self, scalar: F, scratch: &mut Vec<F>) {
-        assert!(self.num_vars > 0, "cannot bind a zero-variable polynomial");
-        let half = self.evals.len() / 2;
-        scratch.clear();
-        // `reserve` is relative to `len` (0 after `clear`), so this guarantees
-        // `capacity >= half`. Reserving only `half - capacity` would no-op
-        // whenever the shortfall fits in the existing capacity, leaving the
-        // spare-capacity slice below `half` and panicking in the parallel path.
-        scratch.reserve(half);
+        Self::bind_low_to_high_batch_reusing_scratch(
+            std::slice::from_mut(self),
+            scalar,
+            std::slice::from_mut(scratch),
+        );
+    }
+
+    /// Binds equally sized columns least significant bit first with one parallel join.
+    ///
+    /// Each scratch buffer belongs to the column at the same index and receives
+    /// that column's previous allocation after the bind.
+    ///
+    /// # Panics
+    /// Panics before changing any column if the scratch count or column dimensions
+    /// differ, or a column has no variables left to bind.
+    pub fn bind_low_to_high_batch_reusing_scratch(
+        polys: &mut [Self],
+        scalar: F,
+        scratch: &mut [Vec<F>],
+    ) {
+        assert_eq!(
+            polys.len(),
+            scratch.len(),
+            "scratch count must match columns"
+        );
+        let Some(first) = polys.first() else {
+            return;
+        };
+        let num_vars = first.num_vars;
+        assert!(num_vars > 0, "cannot bind a zero-variable polynomial");
+        assert!(
+            polys.iter().all(|poly| poly.num_vars == num_vars),
+            "column dimensions must match"
+        );
+        let half = first.evals.len() / 2;
+        for buffer in scratch.iter_mut() {
+            buffer.clear();
+            // reserve is relative to the cleared length, not the current capacity.
+            buffer.reserve(half);
+        }
+        let interpolate = |pair: &[F; 2]| scalar.mul_add(pair[1] - pair[0], pair[0]);
+        let bind_serial = |polys: &[Self], scratch: &mut [Vec<F>]| {
+            for (poly, buffer) in polys.iter().zip(scratch) {
+                buffer.extend(poly.evals.as_chunks::<2>().0.iter().map(interpolate));
+            }
+        };
 
         #[cfg(feature = "parallel")]
-        {
-            if half >= PAR_THRESHOLD {
-                use rayon::prelude::*;
-                let coeffs = &self.evals;
-                let spare = &mut scratch.spare_capacity_mut()[..half];
-                (spare, coeffs.par_chunks_exact(2))
-                    .into_par_iter()
-                    .with_min_len(PAR_THRESHOLD)
-                    .for_each(|(dest, pair)| {
-                        let _ = dest.write(scalar.mul_add(pair[1] - pair[0], pair[0]));
-                    });
-                // SAFETY: every spare slot in `0..half` is written exactly once above.
-                unsafe { scratch.set_len(half) };
-                std::mem::swap(&mut self.evals, scratch);
-                self.num_vars -= 1;
-                return;
+        if half.saturating_mul(polys.len()) >= PAR_THRESHOLD {
+            use rayon::prelude::*;
+            let write_chunk = |(dest, input): (&mut [MaybeUninit<F>], &[F])| {
+                for (dest, pair) in dest.iter_mut().zip(input.as_chunks::<2>().0) {
+                    let _ = dest.write(interpolate(pair));
+                }
+            };
+            if let ([poly], [buffer]) = (&*polys, &mut *scratch) {
+                buffer.spare_capacity_mut()[..half]
+                    .par_chunks_mut(PAR_THRESHOLD)
+                    .zip(poly.evals.par_chunks(PAR_THRESHOLD * 2))
+                    .for_each(write_chunk);
+            } else {
+                let jobs: Vec<_> = polys
+                    .iter()
+                    .zip(scratch.iter_mut())
+                    .flat_map(|(poly, buffer)| {
+                        buffer.spare_capacity_mut()[..half]
+                            .chunks_mut(PAR_THRESHOLD)
+                            .zip(poly.evals.chunks(PAR_THRESHOLD * 2))
+                    })
+                    .collect();
+                jobs.into_par_iter().for_each(write_chunk);
             }
+            for buffer in scratch.iter_mut() {
+                // SAFETY: equal column dimensions give every spare slot in 0..half
+                // one input pair, and the completed join initialized each such slot.
+                unsafe { buffer.set_len(half) };
+            }
+        } else {
+            bind_serial(polys, scratch);
         }
-
-        for pair in self.evals.as_chunks::<2>().0 {
-            scratch.push(scalar.mul_add(pair[1] - pair[0], pair[0]));
+        #[cfg(not(feature = "parallel"))]
+        bind_serial(polys, scratch);
+        for (poly, buffer) in polys.iter_mut().zip(scratch) {
+            std::mem::swap(&mut poly.evals, buffer);
+            poly.num_vars -= 1;
         }
-        std::mem::swap(&mut self.evals, scratch);
-        self.num_vars -= 1;
     }
 
     /// Returns the `(lo, hi)` pair for the given index and binding order.
@@ -523,13 +575,13 @@ impl<F: JoltField> Polynomial<F> {
     }
 }
 
-impl<F: JoltField> From<Vec<F>> for Polynomial<F> {
+impl<F: PolyField> From<Vec<F>> for Polynomial<F> {
     fn from(evaluations: Vec<F>) -> Self {
         Self::new(evaluations)
     }
 }
 
-impl<F: JoltField> crate::MultilinearEvaluation<F> for Polynomial<F> {
+impl<F: PolyField> MultilinearEvaluation<F> for Polynomial<F> {
     #[inline]
     fn num_vars(&self) -> usize {
         self.num_vars
@@ -545,14 +597,14 @@ impl<F: JoltField> crate::MultilinearEvaluation<F> for Polynomial<F> {
     }
 }
 
-impl<F: JoltField> crate::MultilinearBinding<F> for Polynomial<F> {
+impl<F: PolyField> MultilinearBinding<F> for Polynomial<F> {
     fn bind(&mut self, scalar: F) {
         Polynomial::bind(self, scalar);
     }
 }
 
 #[inline]
-fn assert_matching_dims<F: JoltField>(a: &Polynomial<F>, b: &Polynomial<F>) -> (usize, usize) {
+fn assert_matching_dims<F: PolyField>(a: &Polynomial<F>, b: &Polynomial<F>) -> (usize, usize) {
     assert_eq!(
         a.num_vars, b.num_vars,
         "num_vars mismatch: {} vs {}",
@@ -561,7 +613,7 @@ fn assert_matching_dims<F: JoltField>(a: &Polynomial<F>, b: &Polynomial<F>) -> (
     (a.num_vars, a.evals.len())
 }
 
-impl<F: JoltField> Add for Polynomial<F> {
+impl<F: PolyField> Add for Polynomial<F> {
     type Output = Self;
 
     fn add(mut self, rhs: Self) -> Self {
@@ -570,7 +622,7 @@ impl<F: JoltField> Add for Polynomial<F> {
     }
 }
 
-impl<F: JoltField> Add<&Self> for Polynomial<F> {
+impl<F: PolyField> Add<&Self> for Polynomial<F> {
     type Output = Self;
 
     fn add(mut self, rhs: &Self) -> Self {
@@ -579,13 +631,13 @@ impl<F: JoltField> Add<&Self> for Polynomial<F> {
     }
 }
 
-impl<F: JoltField> AddAssign for Polynomial<F> {
+impl<F: PolyField> AddAssign for Polynomial<F> {
     fn add_assign(&mut self, rhs: Self) {
         *self += &rhs;
     }
 }
 
-impl<F: JoltField> AddAssign<&Self> for Polynomial<F> {
+impl<F: PolyField> AddAssign<&Self> for Polynomial<F> {
     fn add_assign(&mut self, rhs: &Self) {
         let (_nv, len) = assert_matching_dims(self, rhs);
 
@@ -607,7 +659,7 @@ impl<F: JoltField> AddAssign<&Self> for Polynomial<F> {
     }
 }
 
-impl<F: JoltField> Sub for Polynomial<F> {
+impl<F: PolyField> Sub for Polynomial<F> {
     type Output = Self;
 
     fn sub(mut self, rhs: Self) -> Self {
@@ -616,7 +668,7 @@ impl<F: JoltField> Sub for Polynomial<F> {
     }
 }
 
-impl<F: JoltField> Sub<&Self> for Polynomial<F> {
+impl<F: PolyField> Sub<&Self> for Polynomial<F> {
     type Output = Self;
 
     fn sub(mut self, rhs: &Self) -> Self {
@@ -625,13 +677,13 @@ impl<F: JoltField> Sub<&Self> for Polynomial<F> {
     }
 }
 
-impl<F: JoltField> SubAssign for Polynomial<F> {
+impl<F: PolyField> SubAssign for Polynomial<F> {
     fn sub_assign(&mut self, rhs: Self) {
         *self -= &rhs;
     }
 }
 
-impl<F: JoltField> SubAssign<&Self> for Polynomial<F> {
+impl<F: PolyField> SubAssign<&Self> for Polynomial<F> {
     fn sub_assign(&mut self, rhs: &Self) {
         let (_nv, len) = assert_matching_dims(self, rhs);
 
@@ -653,7 +705,7 @@ impl<F: JoltField> SubAssign<&Self> for Polynomial<F> {
     }
 }
 
-impl<F: JoltField> Mul<F> for Polynomial<F> {
+impl<F: PolyField> Mul<F> for Polynomial<F> {
     type Output = Self;
 
     fn mul(mut self, rhs: F) -> Self {
@@ -675,7 +727,7 @@ impl<F: JoltField> Mul<F> for Polynomial<F> {
     }
 }
 
-impl<F: JoltField> Mul<F> for &Polynomial<F> {
+impl<F: PolyField> Mul<F> for &Polynomial<F> {
     type Output = Polynomial<F>;
 
     fn mul(self, rhs: F) -> Polynomial<F> {
@@ -683,7 +735,7 @@ impl<F: JoltField> Mul<F> for &Polynomial<F> {
     }
 }
 
-impl<F: JoltField> Neg for Polynomial<F> {
+impl<F: PolyField> Neg for Polynomial<F> {
     type Output = Self;
 
     fn neg(mut self) -> Self {
@@ -909,6 +961,56 @@ mod tests {
         let mut full_point = vec![r1, r2];
         full_point.extend_from_slice(&remaining);
         assert_eq!(result, dense.evaluate(&full_point));
+    }
+
+    #[test]
+    fn batch_bind_rejects_invalid_geometry_before_mutation() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        for (lengths, scratch_count) in [(vec![4, 4], 1), (vec![4, 8], 2), (vec![1, 1], 2)] {
+            let mut polys: Vec<_> = lengths
+                .into_iter()
+                .map(|len| Polynomial::new(vec![Fr::from_u64(1); len]))
+                .collect();
+            let mut scratch = vec![vec![Fr::from_u64(7)]; scratch_count];
+            let original = polys.clone();
+            let original_scratch = scratch.clone();
+            assert!(catch_unwind(AssertUnwindSafe(|| {
+                Polynomial::bind_low_to_high_batch_reusing_scratch(
+                    &mut polys,
+                    Fr::from_u64(11),
+                    &mut scratch,
+                );
+            }))
+            .is_err());
+            assert_eq!(polys, original);
+            assert_eq!(scratch, original_scratch);
+        }
+    }
+
+    #[test]
+    fn batch_bind_preserves_column_order_across_rounds() {
+        let columns = [0, 10_000];
+        let mut polys = columns
+            .map(|offset| Polynomial::new((0..1024).map(|i| Fr::from_u64(offset + i)).collect()));
+        let mut scratch = [Vec::new(), Vec::new()];
+
+        for (round, challenge) in [(1, 3), (2, 5)] {
+            Polynomial::bind_low_to_high_batch_reusing_scratch(
+                &mut polys,
+                Fr::from_u64(challenge),
+                &mut scratch,
+            );
+            let stride = 1 << round;
+            let bound = if round == 1 { 3 } else { 13 };
+            for (poly, offset) in polys.iter().zip(columns) {
+                assert_eq!(poly.num_vars(), 10 - round);
+                assert_eq!(poly.len(), 1024 / stride);
+                for (i, &eval) in poly.evals().iter().enumerate() {
+                    assert_eq!(eval, Fr::from_u64(offset + (i * stride) as u64 + bound));
+                }
+            }
+        }
     }
 
     #[test]
