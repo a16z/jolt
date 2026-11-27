@@ -107,7 +107,7 @@ impl<F: JoltField> ConcreteSumcheck<F> for FieldRegistersIncClaimReduction<F> {
         output_points: &FieldRegistersIncClaimReductionOutputClaims<Vec<F>>,
         _challenges: &FieldRegistersIncClaimReductionChallenges<F>,
     ) -> Result<F, VerifierError> {
-        let cycle = match project_public::<F, Self, _>(id)? {
+        let cycle = match project_public(id)? {
             FieldRegistersIncClaimReductionPublic::EqReadWrite => &self.read_write_cycle,
             FieldRegistersIncClaimReductionPublic::EqValEvaluation => &self.val_evaluation_cycle,
         };

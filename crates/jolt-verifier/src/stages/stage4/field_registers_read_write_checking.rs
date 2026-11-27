@@ -109,7 +109,7 @@ impl<F: JoltField> ConcreteSumcheck<F> for FieldRegistersReadWriteChecking<F> {
         output_points: &FieldRegistersReadWriteOutputClaims<Vec<F>>,
         _challenges: &FieldRegistersReadWriteChallenges<F>,
     ) -> Result<F, VerifierError> {
-        match project_public::<F, Self, _>(id)? {
+        match project_public(id)? {
             // The upstream reduced point (`r_prod`) is the fixed cycle; this instance's cycle
             // sub-point is the opening point past the field-inline address prefix — literally
             // the ordinary `RegistersReadWriteChecking` derivation at the field-inline

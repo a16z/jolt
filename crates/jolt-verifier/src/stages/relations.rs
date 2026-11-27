@@ -121,6 +121,11 @@ pub type ChallengeIdOf<F, S> = <SymbolicOf<F, S> as SymbolicSumcheck>::Challenge
 /// in both modes; methods that read values ([`input_claim`](Self::input_claim),
 /// [`expected_output`](Self::expected_output)) take the Values forms. This makes
 /// "a ZK opening carries no value" a compile-time fact.
+///
+/// The symbolic relation's opening, derived, and challenge ID types must be
+/// `'static`. If you use custom ID wrappers, set
+/// [`EXTERNAL_ID_FAMILY`](Self::EXTERNAL_ID_FAMILY) and convert each ID into
+/// the `External` variant of its composite enum with that family.
 pub trait ConcreteSumcheck<F: JoltField>: Clone + Send + Sync
 where
     SumcheckInputClaims<F, Self>: InputClaims<F, OpeningIdOf<F, Self>>,
@@ -406,10 +411,14 @@ fn checked_derived_id<F: JoltField, I: ConcreteSumcheck<F>>(
     let native_type = DerivedIdOf::<F, I>::native_type_id();
     let accepted = match id {
         VerifierDerivedId::Jolt(_) => {
-            I::EXTERNAL_ID_FAMILY.is_none() && native_type == TypeId::of::<JoltDerivedId>()
+            I::EXTERNAL_ID_FAMILY.is_none()
+                && (native_type == TypeId::of::<JoltDerivedId>()
+                    || native_type == TypeId::of::<VerifierDerivedId>())
         }
         VerifierDerivedId::FieldInline(_) => {
-            I::EXTERNAL_ID_FAMILY.is_none() && native_type == TypeId::of::<FieldInlineDerivedId>()
+            I::EXTERNAL_ID_FAMILY.is_none()
+                && (native_type == TypeId::of::<FieldInlineDerivedId>()
+                    || native_type == TypeId::of::<VerifierDerivedId>())
         }
         VerifierDerivedId::External(id) => I::EXTERNAL_ID_FAMILY == Some(id.family),
     };
@@ -423,10 +432,14 @@ fn checked_challenge_id<F: JoltField, I: ConcreteSumcheck<F>>(
     let native_type = ChallengeIdOf::<F, I>::native_type_id();
     let accepted = match id {
         VerifierChallengeId::Jolt(_) => {
-            I::EXTERNAL_ID_FAMILY.is_none() && native_type == TypeId::of::<JoltChallengeId>()
+            I::EXTERNAL_ID_FAMILY.is_none()
+                && (native_type == TypeId::of::<JoltChallengeId>()
+                    || native_type == TypeId::of::<VerifierChallengeId>())
         }
         VerifierChallengeId::FieldInline(_) => {
-            I::EXTERNAL_ID_FAMILY.is_none() && native_type == TypeId::of::<FieldInlineChallengeId>()
+            I::EXTERNAL_ID_FAMILY.is_none()
+                && (native_type == TypeId::of::<FieldInlineChallengeId>()
+                    || native_type == TypeId::of::<VerifierChallengeId>())
         }
         VerifierChallengeId::External(id) => I::EXTERNAL_ID_FAMILY == Some(id.family),
     };
@@ -659,14 +672,12 @@ where
 /// id family's generated `TryFrom` inverses of its `From` embeddings. A foreign
 /// relation's id is the same `MissingStageClaimDerived` miss the hand-written
 /// destructures returned. Family-generic: no protocol ids appear here.
-pub fn project_public<F, I, P>(id: &DerivedIdOf<F, I>) -> Result<P, VerifierError>
+pub fn project_public<D, P>(id: &D) -> Result<P, VerifierError>
 where
-    F: JoltField,
-    I: ConcreteSumcheck<F>,
-    P: TryFrom<DerivedIdOf<F, I>>,
+    D: Copy + Into<VerifierDerivedId>,
+    P: TryFrom<D>,
 {
-    let composite = checked_derived_id::<F, I>(*id)?;
-    P::try_from(*id).map_err(|_| VerifierError::MissingStageClaimDerived { id: composite })
+    P::try_from(*id).map_err(|_| VerifierError::MissingStageClaimDerived { id: (*id).into() })
 }
 
 /// Wrap a point-geometry failure in the uniform stage error, keyed by the

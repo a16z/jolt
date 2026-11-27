@@ -1,13 +1,22 @@
 use core::marker::PhantomData;
 use jolt_claims::protocols::composed::{ComposedOpeningId, ExternalId};
+use jolt_claims::protocols::field_inline::{
+    FieldInlineChallengeId, FieldInlineDerivedId, FieldRegistersClaimReductionChallenge,
+    FieldRegistersClaimReductionPublic,
+};
 use jolt_claims::protocols::jolt::geometry::spartan::{
     lookup_output_product, SpartanProductDimensions,
 };
-use jolt_claims::protocols::jolt::{JoltChallengeId, JoltDerivedId, TraceDimensions};
+use jolt_claims::protocols::jolt::{
+    JoltChallengeId, JoltDerivedId, JoltOpeningId, JoltRelationId, RamValCheckChallenge,
+    RamValCheckPublic, TraceDimensions,
+};
 use jolt_claims::{
-    constant, opening, Expr, InputClaims, NoChallenges, OutputClaims, SymbolicSumcheck,
+    challenge, constant, derived, opening, Expr, InputClaims, MissingOpeningValue, NoChallenges,
+    OutputClaims, SumcheckChallenges, SymbolicSumcheck,
 };
 use jolt_field::{Fr, JoltField, Ring};
+use jolt_verifier::stages::ids::{VerifierChallengeId, VerifierDerivedId};
 use jolt_verifier::stages::relations::{resolve_member_opening, ConcreteSumcheck, SumcheckBatch};
 use jolt_verifier::stages::stage2::outputs::{
     InstructionClaimReduction, InstructionClaimReductionOutputClaims, ProductRemainder,
@@ -219,6 +228,138 @@ fn external_member_cannot_shadow_a_builtin_opening() {
     );
     assert!(matches!(
         batch.validate_output_claims(&claims),
-        Err(VerifierError::StageClaimSumcheckFailed { stage, .. }) if stage == "External"
+        Err(VerifierError::StageClaimSumcheckFailed { stage, .. })
+            if stage == format!("{:?}", batch.external.id())
+    ));
+}
+
+const JOLT_DERIVED: VerifierDerivedId =
+    VerifierDerivedId::Jolt(JoltDerivedId::RamValCheck(RamValCheckPublic::InitEval));
+const JOLT_CHALLENGE: VerifierChallengeId =
+    VerifierChallengeId::Jolt(JoltChallengeId::RamValCheck(RamValCheckChallenge::Gamma));
+const FIELD_INLINE_DERIVED: VerifierDerivedId =
+    VerifierDerivedId::FieldInline(FieldInlineDerivedId::FieldRegistersClaimReduction(
+        FieldRegistersClaimReductionPublic::EqSpartan,
+    ));
+const FIELD_INLINE_CHALLENGE: VerifierChallengeId =
+    VerifierChallengeId::FieldInline(FieldInlineChallengeId::FieldRegistersClaimReduction(
+        FieldRegistersClaimReductionChallenge::Gamma,
+    ));
+
+struct NoOpenings;
+
+impl InputClaims<Fr> for NoOpenings {
+    fn canonical_order(&self) -> Vec<JoltOpeningId> {
+        Vec::new()
+    }
+
+    fn resolve_input(&self, _: &JoltOpeningId) -> Option<Fr> {
+        None
+    }
+}
+
+impl OutputClaims<Fr> for NoOpenings {
+    fn canonical_order(&self) -> Vec<JoltOpeningId> {
+        Vec::new()
+    }
+
+    fn resolve_output(&self, _: &JoltOpeningId) -> Option<Fr> {
+        None
+    }
+
+    fn from_opening_values(
+        _: impl FnMut(&JoltOpeningId) -> Option<Fr>,
+    ) -> Result<Self, MissingOpeningValue<JoltOpeningId>> {
+        Ok(Self)
+    }
+}
+
+type ChallengeId = VerifierChallengeId;
+
+#[derive(SumcheckChallenges)]
+#[protocol(ids = self)]
+struct CompositeChallenges<F> {
+    #[challenge(JOLT_CHALLENGE)]
+    jolt: F,
+    #[challenge(FIELD_INLINE_CHALLENGE)]
+    field_inline: F,
+}
+
+#[derive(Clone)]
+struct CompositeRelation;
+
+impl SymbolicSumcheck for CompositeRelation {
+    type RelationId = JoltRelationId;
+    type OpeningId = JoltOpeningId;
+    type DerivedId = VerifierDerivedId;
+    type ChallengeId = VerifierChallengeId;
+    type Shape = ();
+    type Challenges<F> = CompositeChallenges<F>;
+    type Inputs<C> = NoOpenings;
+    type Outputs<C> = NoOpenings;
+
+    fn new((): ()) -> Self {
+        Self
+    }
+
+    fn id() -> JoltRelationId {
+        JoltRelationId::RamValCheck
+    }
+
+    fn rounds(&self) -> usize {
+        1
+    }
+
+    fn degree(&self) -> usize {
+        1
+    }
+
+    fn input_expression<F: Ring>(
+        &self,
+    ) -> Expr<F, JoltOpeningId, VerifierDerivedId, VerifierChallengeId> {
+        derived(JOLT_DERIVED) * challenge(JOLT_CHALLENGE)
+            + derived(FIELD_INLINE_DERIVED) * challenge(FIELD_INLINE_CHALLENGE)
+    }
+
+    fn output_expression<F: Ring>(
+        &self,
+    ) -> Expr<F, JoltOpeningId, VerifierDerivedId, VerifierChallengeId> {
+        constant(F::from_u64(0))
+    }
+}
+
+impl ConcreteSumcheck<Fr> for CompositeRelation {
+    type Symbolic = Self;
+
+    fn symbolic(&self) -> &Self::Symbolic {
+        self
+    }
+
+    fn derive_opening_points(&self, _: &[Fr], _: &NoOpenings) -> Result<NoOpenings, VerifierError> {
+        Ok(NoOpenings)
+    }
+
+    fn derive_input_term(
+        &self,
+        id: &VerifierDerivedId,
+        _: &CompositeChallenges<Fr>,
+    ) -> Result<Fr, VerifierError> {
+        match *id {
+            JOLT_DERIVED => Ok(Fr::from_u64(2)),
+            FIELD_INLINE_DERIVED => Ok(Fr::from_u64(5)),
+            _ => Err(VerifierError::MissingStageClaimDerived { id: *id }),
+        }
+    }
+}
+
+#[test]
+fn composite_ids_resolve_builtin_terms_in_input_expression() {
+    let challenges = CompositeChallenges {
+        jolt: Fr::from_u64(3),
+        field_inline: Fr::from_u64(7),
+    };
+    assert!(matches!(
+        CompositeRelation.input_claim(&NoOpenings, &challenges),
+        Ok(value) if value == Fr::from_u64(41)
     ));
 }
