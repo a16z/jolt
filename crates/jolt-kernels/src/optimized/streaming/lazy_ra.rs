@@ -35,7 +35,9 @@ use jolt_witness::{WitnessBundle, WitnessError};
 use rayon::prelude::*;
 
 use super::{split_at_tasks, task_ranges, DenseCap, VISIT_ROWS};
-use crate::optimized::lazy_ra::{double_branches, LazyBind, LazyFoldedRa, DEFAULT_MAX_WIDTH};
+use crate::optimized::lazy_ra::{
+    double_branches, LazyBind, LazyFoldedRa, LazyRaRows, DEFAULT_MAX_WIDTH,
+};
 use crate::optimized::support::BundleStore;
 
 /// The default family's materializing bind, its fourth.
@@ -528,10 +530,11 @@ impl<F: JoltField, S: RowIndexSource> StreamedFoldedRa<F, S> {
             .zip(column_slices)
             .try_for_each(fill)?;
         Ok((
-            LazyFoldedRa::Rows {
+            LazyFoldedRa::Rows(LazyRaRows::new(
                 values,
-                tail: self.tail.clone(),
-            },
+                self.tail.clone(),
+                (1usize << self.rounds) / unit,
+            )),
             gathered,
         ))
     }
@@ -893,7 +896,7 @@ mod tests {
             let target = (1..=rounds)
                 .find(|bind| {
                     default.bind(F::from_u64(*bind as u64));
-                    !matches!(default, LazyFoldedRa::Lazy { .. })
+                    !matches!(default, LazyFoldedRa::Lazy(_))
                 })
                 .unwrap();
             let doubled = prefixes(rounds).into_iter().map(|prefix| {

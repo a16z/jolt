@@ -84,7 +84,7 @@ use jolt_witness::JoltWitnessPlane;
 
 use super::constant_suffix::ConstantSuffix;
 use super::instruction_read_raf::InstructionCycleRow;
-use super::lazy_ra::{ChunkIndexSource, LazyFoldedRa};
+use super::lazy_ra::{ChunkIndexSource, LazyFoldedRa, LazyRaBranches};
 use super::one_hot_histograms::{pushforwards, FamilySelectors};
 use super::streaming::StreamedFoldedRa;
 use super::support::{gamma_powers, pin_derived_term_if_derived, GruenRoundMessage, RoundProgress};
@@ -767,13 +767,13 @@ impl<F: JoltField> ProveRounds<F> for OptimizedBooleanityCycleKernel<F> {
             .map(|(value, rho)| *value * (*value - *rho))
             .sum::<F>();
         let tail_mass = self.eq.suffix_weight(prefix_pairs) * tail;
-        if let LazyFoldedRa::Lazy {
+        if let LazyFoldedRa::Lazy(LazyRaBranches {
             tables,
             width,
             factors: 1,
             source,
             ..
-        } = lazy
+        }) = lazy
         {
             if !tables.is_empty() {
                 let addresses = tables[0].len() / width;

@@ -5,6 +5,9 @@ pub(crate) use repeat_cache::{repeat_hash, repeats_often, repeats_often_in_windo
 
 use std::ops::Range;
 
+#[cfg(feature = "allocative")]
+use allocative::Allocative;
+
 use jolt_field::{Accumulator, JoltField};
 use jolt_poly::{
     BindingOrder, EqPolynomial, GruenRound, LtPolynomial, Polynomial, TensorEqTable, UnivariatePoly,
@@ -987,15 +990,34 @@ pub(crate) fn pool_workers() -> usize {
 /// — binding acts linearly on the `j_lo` tensor factor. (jolt-poly's
 /// `LtPolynomial` binds high-to-low only, so the low-to-high variant lives
 /// here.)
-#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-pub(crate) enum SplitLt<F> {
-    Split {
-        lt_lo: Vec<F>,
-        lt_hi: Vec<F>,
-        eq_hi: Vec<F>,
-    },
-    Dense(Vec<F>),
+///
+/// For a high-variable-first point `r` of `n` coordinates, entry `j` is
+/// `Σ_{k > j} eq(k, r) + constant`. Constructors require `n < usize::BITS`.
+/// For `n >= 2`, split storage holds
+/// `2·2^ceil(n/2) + 2^floor(n/2)` field elements; allocation limits still apply.
+#[cfg_attr(feature = "allocative", derive(Allocative))]
+pub enum SplitLt<F> {
+    /// Split high and low tables while low variables remain unbound.
+    Split(SplitLtTables<F>),
+    /// Dense remaining entries once the low variables are exhausted.
+    Dense(SplitLtDense<F>),
 }
+
+/// Opaque high and low less-than tables of a split state.
+///
+/// Constructors and low-to-high binds of [`SplitLt`] maintain these tables.
+#[cfg_attr(feature = "allocative", derive(Allocative))]
+pub struct SplitLtTables<F> {
+    lt_lo: Vec<F>,
+    lt_hi: Vec<F>,
+    eq_hi: Vec<F>,
+}
+
+/// Opaque entries of a dense less-than table after its low variables are bound.
+///
+/// Binding a one-entry dense table produces an empty table.
+#[cfg_attr(feature = "allocative", derive(Allocative))]
+pub struct SplitLtDense<F>(Vec<F>);
 
 impl<F: JoltField> SplitLt<F> {
     /// Variables of `lt_lo` over a `vars`-variable point; `lt_hi` and
@@ -1014,41 +1036,51 @@ impl<F: JoltField> SplitLt<F> {
             .checked_mul(size_of::<F>())
     }
 
-    pub(crate) fn new(r_cycle: &[F]) -> Self {
+    /// Construct `t[j] = Σ_{k > j} eq(k, r_cycle)` on the Boolean cube.
+    ///
+    /// Coordinates are high variable first and an empty point gives `[0]`.
+    /// The dimension requirements of [`Self::new_plus_constant`] apply.
+    pub fn new(r_cycle: &[F]) -> Self {
         Self::new_plus_constant(r_cycle, F::zero())
     }
 
-    /// `LT(·, r_cycle) + constant` — the constant rides in the hi table.
-    pub(crate) fn new_plus_constant(r_cycle: &[F], constant: F) -> Self {
+    /// Construct `t[j] = Σ_{k > j} eq(k, r_cycle) + constant`.
+    ///
+    /// Coordinates are high variable first and an empty point gives `[constant]`.
+    /// Requires `r_cycle.len() < usize::BITS`. For at least two coordinates
+    /// the underlying table constructors check the high and low halves separately.
+    pub fn new_plus_constant(r_cycle: &[F], constant: F) -> Self {
         let mid = Self::lo_vars(r_cycle.len());
         let (r_hi, r_lo) = r_cycle.split_at(r_cycle.len() - mid);
         if r_lo.is_empty() {
-            return Self::Dense(
+            return Self::Dense(SplitLtDense(
                 LtPolynomial::evaluations(r_hi)
                     .into_iter()
                     .map(|lt| lt + constant)
                     .collect(),
-            );
+            ));
         }
-        Self::Split {
+        Self::Split(SplitLtTables {
             lt_lo: LtPolynomial::evaluations(r_lo),
             lt_hi: LtPolynomial::evaluations(r_hi)
                 .into_iter()
                 .map(|lt| lt + constant)
                 .collect(),
             eq_hi: EqPolynomial::<F>::evals(r_hi, None),
-        }
+        })
     }
 
-    /// `(LT[2y], LT[2y + 1])` under low-to-high pairing.
+    /// Adjacent entries `(t[2y], t[2y + 1])` of the current table.
+    ///
+    /// Requires `y` below half the current length. An out-of-range read may panic.
     #[inline]
-    pub(crate) fn pair(&self, y: usize) -> (F, F) {
+    pub fn pair(&self, y: usize) -> (F, F) {
         match self {
-            Self::Split {
+            Self::Split(SplitLtTables {
                 lt_lo,
                 lt_hi,
                 eq_hi,
-            } => {
+            }) => {
                 let lo_len = lt_lo.len();
                 let j = 2 * y;
                 let hi = j / lo_len;
@@ -1060,17 +1092,21 @@ impl<F: JoltField> SplitLt<F> {
                     base + scale * lt_lo[(j + 1) % lo_len],
                 )
             }
-            Self::Dense(table) => (table[2 * y], table[2 * y + 1]),
+            Self::Dense(SplitLtDense(table)) => (table[2 * y], table[2 * y + 1]),
         }
     }
 
-    pub(crate) fn bind(&mut self, r: F) {
+    /// Bind the next least significant variable by `t[y] = lo + r·(hi − lo)`.
+    ///
+    /// A one-entry table becomes empty; every pair read then panics and
+    /// [`Self::bound_value`] returns `None`.
+    pub fn bind(&mut self, r: F) {
         match self {
-            Self::Split {
+            Self::Split(SplitLtTables {
                 lt_lo,
                 lt_hi,
                 eq_hi,
-            } => {
+            }) => {
                 bind_pairs(lt_lo, r);
                 if lt_lo.len() == 1 {
                     let lo_scalar = lt_lo[0];
@@ -1079,20 +1115,32 @@ impl<F: JoltField> SplitLt<F> {
                         .zip(eq_hi.iter())
                         .map(|(&lt, &eq)| lt + eq * lo_scalar)
                         .collect();
-                    *self = Self::Dense(dense);
+                    *self = Self::Dense(SplitLtDense(dense));
                 }
             }
-            Self::Dense(table) => bind_pairs(table, r),
+            Self::Dense(SplitLtDense(table)) => bind_pairs(table, r),
+        }
+    }
+
+    /// Return the remaining value when exactly one entry remains. This occurs
+    /// after one bind per coordinate. An empty point starts with one entry.
+    pub fn bound_value(&self) -> Option<F> {
+        match self {
+            Self::Dense(SplitLtDense(table)) => match table.as_slice() {
+                [value] => Some(*value),
+                _ => None,
+            },
+            Self::Split(_) => None,
         }
     }
 
     pub(crate) fn final_value(&self) -> F {
         match self {
-            Self::Dense(table) => {
+            Self::Dense(SplitLtDense(table)) => {
                 debug_assert_eq!(table.len(), 1);
                 table[0]
             }
-            Self::Split { .. } => unreachable!("split state always has lo variables to bind"),
+            Self::Split(_) => unreachable!("split state always has lo variables to bind"),
         }
     }
 }

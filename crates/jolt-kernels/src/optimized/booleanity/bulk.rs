@@ -186,7 +186,7 @@ impl ChunkIndexSource for BooleanityChunks {
 mod tests {
     use super::super::{ColumnSelector, ConstantSuffix, InstructionCycleRow};
     use super::*;
-    use crate::optimized::lazy_ra::LazyFoldedRa;
+    use crate::optimized::lazy_ra::{LazyFoldedRa, LazyRaBranches};
     use jolt_field::Fr;
     #[cfg(feature = "akita")]
     use jolt_field::Prime128Offset6A23801F;
@@ -475,7 +475,7 @@ mod tests {
                 for round in 0..width.ilog2() {
                     lazy.bind(F::from_u128(u128::MAX - u128::from(round)));
                 }
-                let LazyFoldedRa::Lazy { tables, source, .. } = &lazy else {
+                let LazyFoldedRa::Lazy(LazyRaBranches { tables, source, .. }) = &lazy else {
                     unreachable!()
                 };
                 for columns in [1, 31, 32, 33, 39] {

@@ -73,7 +73,7 @@ pub use streaming::StreamingInstructionReadRaf;
 pub(crate) use streaming::{LookupIndexDigits, LookupIndexRow};
 
 use super::constant_suffix::ConstantSuffix;
-use super::lazy_ra::{ChunkIndexSource, LazyFoldedRa, PairedBranchTables};
+use super::lazy_ra::{ChunkIndexSource, LazyFoldedRa, LazyRaBranches, PairedBranchTables};
 use super::streaming::StreamedFoldedRa;
 use super::support::{
     accumulate_product_grid, collect_par_map, map_indices, map_reduce_chunks,
@@ -1835,14 +1835,14 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
             * ra_tables.tail_values().iter().copied().product::<F>();
         let groups = match (ra_tables, &cycle.combined_val) {
             (
-                LazyFoldedRa::Lazy {
+                LazyFoldedRa::Lazy(LazyRaBranches {
                     source, width: 1, ..
-                },
-                LazyFoldedRa::Lazy {
+                }),
+                LazyFoldedRa::Lazy(LazyRaBranches {
                     source: claims,
                     width: 1,
                     ..
-                },
+                }),
             ) => CyclePairGroups::new(source, claims, prefix_pairs, cycle.gruen.e_in_current_len()),
             _ => None,
         };

@@ -4,7 +4,7 @@ use jolt_field::Prime128Offset6A23801F;
 use jolt_field::{Fr, JoltField, Ring, Zero};
 use jolt_poly::{BindingOrder, GruenSplitEqPolynomial};
 
-use super::{CategoricalProducts, ChunkIndexSource, LazyFoldedRa};
+use super::{CategoricalProducts, ChunkIndexSource, LazyFoldedRa, LazyRaBranches};
 use crate::reference::views::eq_table;
 
 struct Source(Vec<Vec<Option<usize>>>, usize);
@@ -124,13 +124,13 @@ fn check_categorical_case<F: JoltField>(
                         prefix * (bit * x + (F::one() - bit) * (F::one() - x)) * sum
                     })
                     .collect();
-                let LazyFoldedRa::Lazy {
+                let LazyFoldedRa::Lazy(LazyRaBranches {
                     tables,
                     width,
                     factors: 1,
                     source,
                     ..
-                } = &lazy
+                }) = &lazy
                 else {
                     unreachable!()
                 };

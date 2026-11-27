@@ -23,7 +23,9 @@ const STATES: usize = RADIX * RADIX;
 /// Building the tables must cost at most one entry per this many live rows.
 const MIN_ROWS_PER_CACHED_VALUE: usize = 16;
 
-pub(crate) struct PairedBranchTables<F> {
+/// Precomputed sums of adjacent branch pairs for
+/// [`ChunkIndexSource::visit_paired_branches`].
+pub struct PairedBranchTables<F> {
     tables: Vec<Vec<F>>,
 }
 

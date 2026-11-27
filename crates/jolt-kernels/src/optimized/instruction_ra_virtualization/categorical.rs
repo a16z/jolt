@@ -4,7 +4,7 @@
 //! Four table reads recover its quadratic at 1, 2 and infinity, replacing
 //! three field multiplications without expanding any cycle-indexed table.
 
-use super::super::lazy_ra::ChunkIndexSource;
+use super::super::lazy_ra::{ChunkIndexSource, LazyRaBranches};
 use super::{LazyFoldedRa, OptimizedInstructionRaVirtualizationKernel, Selectors};
 use jolt_field::{Accumulator, JoltField};
 
@@ -38,13 +38,13 @@ impl<F: JoltField> OptimizedInstructionRaVirtualizationKernel<F> {
             return None;
         }
         let Selectors::Lazy(
-            folded_ra @ LazyFoldedRa::Lazy {
+            folded_ra @ LazyFoldedRa::Lazy(LazyRaBranches {
                 tables,
                 width: 1,
                 factors: 1,
                 source,
                 ..
-            },
+            }),
         ) = &self.folded_ra
         else {
             return None;

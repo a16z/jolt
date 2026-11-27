@@ -79,7 +79,9 @@ use rayon::prelude::*;
 use super::constant_suffix::ConstantSuffix;
 use super::eq_prefix::EqPrefix;
 use super::instruction_read_raf::InstructionCycleRow;
-use super::lazy_ra::{ChunkIndexSource, LazyFoldedRa};
+#[cfg(test)]
+use super::lazy_ra::LazyRaDense;
+use super::lazy_ra::{ChunkIndexSource, LazyFoldedRa, LazyRaBranches};
 use super::support::{
     bind_all, eq_table, gamma_powers, map_reduce_chunks, merge_evals, pair, par_sum_pair_groups,
     par_sum_pair_groups_reusing, repeat_hash, repeats_often_in_window,
@@ -1433,7 +1435,7 @@ impl<F: JoltField> CycleKernel<F> {
 impl<F: JoltField> CycleKernel<F> {
     fn grouped_evals(&self, rows: &LazyRows<F>, half: usize) -> Option<Vec<F>> {
         let ra = &rows.ra;
-        let LazyFoldedRa::Lazy { source, width, .. } = ra else {
+        let LazyFoldedRa::Lazy(LazyRaBranches { source, width, .. }) = ra else {
             return None;
         };
         let width = *width;

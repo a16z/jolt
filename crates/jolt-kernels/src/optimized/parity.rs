@@ -134,3 +134,140 @@ pub(crate) fn run_lockstep<F: JoltField, R>(
     reference.finish_rounds(last).expect("reference finish");
     optimized.finish_rounds(last).expect("optimized finish");
 }
+
+mod lazy_ra {
+    use jolt_field::{Fr, Ring};
+    use jolt_poly::{BindingOrder, LtPolynomial, Polynomial};
+
+    use crate::optimized::lazy_ra::{ChunkIndexSource, LazyFoldedRa, RetainedMemoryPolicy};
+    use crate::optimized::SplitLt;
+
+    struct Indices {
+        columns: Vec<Vec<Option<usize>>>,
+        prefix: usize,
+    }
+
+    impl ChunkIndexSource for Indices {
+        fn num_columns(&self) -> usize {
+            self.columns.len()
+        }
+
+        fn cycles(&self) -> usize {
+            self.columns[0].len()
+        }
+
+        fn constant_suffix_start(&self) -> usize {
+            self.prefix
+        }
+
+        fn index(&self, column: usize, cycle: usize) -> Option<usize> {
+            self.columns[column][cycle]
+        }
+    }
+
+    #[test]
+    fn public_lazy_ra_matches_dense_bindings() {
+        const CYCLES: usize = 256;
+        for prefix in [0, 53, CYCLES] {
+            let source = Indices {
+                columns: (0..3)
+                    .map(|column| {
+                        (0..CYCLES)
+                            .map(|cycle| {
+                                let row = cycle.min(prefix);
+                                (!(row + column).is_multiple_of(5))
+                                    .then_some((row ^ (row >> 3) ^ column) & 3)
+                            })
+                            .collect()
+                    })
+                    .collect(),
+                prefix,
+            };
+            let tables: Vec<Vec<Fr>> = (1..=3)
+                .map(|column| (1..=4).map(|i| Fr::from_u64(7 * column + i)).collect())
+                .collect();
+            let scale = Fr::from_u64(11);
+            let mut dense: Vec<_> = source
+                .columns
+                .iter()
+                .zip(&tables)
+                .enumerate()
+                .map(|(column, (indices, table))| {
+                    let evals = indices
+                        .iter()
+                        .map(|index| {
+                            let value = index.map_or(Fr::from_u64(0), |index| table[index]);
+                            if column == 1 {
+                                scale * value
+                            } else {
+                                value
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    Polynomial::new(evals)
+                })
+                .collect();
+            let mut lazy = LazyFoldedRa::try_new(tables, source).expect("valid indices");
+            assert_eq!(lazy.source().map(ChunkIndexSource::cycles), Some(CYCLES));
+            assert_eq!(lazy.num_polys(), dense.len());
+            assert!(!lazy.try_scale_initial_polynomials(&[(1, scale), (1, scale)]));
+            assert!(lazy.try_scale_initial_polynomials(&[(1, scale)]));
+            let mut pairs = vec![(Fr::from_u64(0), Fr::from_u64(0)); dense.len()];
+            for round in 0..CYCLES.ilog2() {
+                for row in 0..dense[0].len() / 2 {
+                    lazy.lo_hi_all(row, &mut pairs);
+                    for (column, (actual, poly)) in pairs.iter().zip(&dense).enumerate() {
+                        let expected = (poly.evals()[2 * row], poly.evals()[2 * row + 1]);
+                        assert_eq!(
+                            *actual, expected,
+                            "prefix {prefix}, round {round}, row {row}"
+                        );
+                        assert_eq!(lazy.lo_hi(column, row), expected);
+                    }
+                }
+                let challenge = Fr::from_u64(13 + u64::from(round));
+                if prefix == CYCLES {
+                    lazy.bind(challenge);
+                } else {
+                    lazy.bind_with_memory_policy(challenge, RetainedMemoryPolicy::Retain);
+                }
+                for poly in &mut dense {
+                    poly.bind_with_order(challenge, BindingOrder::LowToHigh);
+                }
+            }
+            assert!(lazy.source().is_none());
+            assert!(!lazy.try_scale_initial_polynomials(&[(1, scale)]));
+            assert_eq!(
+                lazy.final_values(),
+                dense.iter().map(|poly| poly.evals()[0]).collect::<Vec<_>>(),
+            );
+        }
+    }
+
+    #[test]
+    fn public_split_lt_matches_dense_bindings() {
+        let point = [2, 3, 5, 7, 11].map(Fr::from_u64);
+        let constant = Fr::from_u64(19);
+        let mut split = SplitLt::new_plus_constant(&point, constant);
+        let mut dense = Polynomial::new(
+            LtPolynomial::evaluations(&point)
+                .into_iter()
+                .map(|entry| entry + constant)
+                .collect::<Vec<_>>(),
+        );
+        for challenge in [13, 17, 23, 29, 31].map(Fr::from_u64) {
+            assert_eq!(split.bound_value(), None);
+            for row in 0..dense.len() / 2 {
+                assert_eq!(
+                    split.pair(row),
+                    (dense.evals()[2 * row], dense.evals()[2 * row + 1])
+                );
+            }
+            split.bind(challenge);
+            dense.bind_with_order(challenge, BindingOrder::LowToHigh);
+        }
+        assert_eq!(split.bound_value(), Some(dense.evals()[0]));
+        split.bind(Fr::from_u64(1));
+        assert_eq!(split.bound_value(), None);
+    }
+}
