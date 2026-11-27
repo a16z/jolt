@@ -17,6 +17,19 @@ use num_traits::Zero;
 /// the type. No reference or nonzero niche may require another representation.
 pub unsafe trait ZeroBytesValid: Zero {}
 
+// SAFETY: All-zero bytes represent 0u8.
+unsafe impl ZeroBytesValid for u8 {}
+// SAFETY: All-zero bytes represent 0u16.
+unsafe impl ZeroBytesValid for u16 {}
+// SAFETY: All-zero bytes represent 0u32.
+unsafe impl ZeroBytesValid for u32 {}
+// SAFETY: All-zero bytes represent 0u64.
+unsafe impl ZeroBytesValid for u64 {}
+// SAFETY: All-zero bytes represent 0u128.
+unsafe impl ZeroBytesValid for u128 {}
+// SAFETY: All-zero bytes represent 0usize.
+unsafe impl ZeroBytesValid for usize {}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ZeroAllocError {
     CapacityOverflow,
@@ -64,16 +77,6 @@ pub fn unsafe_allocate_zero_vec<T: Sized + Zero>(size: usize) -> Vec<T> {
     infallible_zeroed(unsafe { raw_zeroed(size) })
 }
 
-/// Allocates a zeroed vector, returning `None` on capacity overflow or allocation failure.
-///
-/// # Safety
-/// All-zero bytes must be a valid `T` equal to `T::zero()`.
-#[inline]
-pub unsafe fn try_allocate_zero_vec<T: Sized + Zero>(size: usize) -> Option<Vec<T>> {
-    // SAFETY: the caller guarantees that zero bytes initialize T.
-    unsafe { raw_zeroed(size) }.ok()
-}
-
 #[inline]
 fn infallible_zeroed<T>(result: Result<Vec<T>, ZeroAllocError>) -> Vec<T> {
     match result {
@@ -118,18 +121,16 @@ mod tests {
     }
 
     #[test]
-    fn fallible_zero_vec_rejects_size_overflow() {
-        // SAFETY: all-zero bytes represent 0u64.
-        let (overflow, empty, values) = unsafe {
-            (
-                try_allocate_zero_vec::<u64>(usize::MAX),
-                try_allocate_zero_vec::<u64>(0),
-                try_allocate_zero_vec::<u64>(17),
-            )
-        };
-        assert!(overflow.is_none());
-        assert_eq!(empty, Some(Vec::new()));
-        assert_eq!(values, Some(vec![0; 17]));
+    fn try_zeroed_vec_rejects_capacity_overflow() {
+        assert_eq!(
+            try_zeroed_vec::<u64>(usize::MAX),
+            Err(ZeroAllocError::CapacityOverflow)
+        );
+    }
+
+    #[test]
+    fn try_zeroed_vec_initializes_unsigned_elements() {
+        assert_eq!(try_zeroed_vec::<u32>(17), Ok(vec![0; 17]));
     }
 
     #[test]
