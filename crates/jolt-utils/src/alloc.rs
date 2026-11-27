@@ -64,6 +64,16 @@ pub fn unsafe_allocate_zero_vec<T: Sized + Zero>(size: usize) -> Vec<T> {
     infallible_zeroed(unsafe { raw_zeroed(size) })
 }
 
+/// Allocates a zeroed vector, returning `None` on capacity overflow or allocation failure.
+///
+/// # Safety
+/// All-zero bytes must be a valid `T` equal to `T::zero()`.
+#[inline]
+pub unsafe fn try_allocate_zero_vec<T: Sized + Zero>(size: usize) -> Option<Vec<T>> {
+    // SAFETY: the caller guarantees that zero bytes initialize T.
+    unsafe { raw_zeroed(size) }.ok()
+}
+
 #[inline]
 fn infallible_zeroed<T>(result: Result<Vec<T>, ZeroAllocError>) -> Vec<T> {
     match result {
@@ -105,6 +115,21 @@ mod tests {
         let table: Vec<Fr> = unsafe_allocate_zero_vec(1 << 10);
         assert_eq!(table, vec![Fr::from_u64(0); 1 << 10]);
         assert_eq!(unsafe_allocate_zero_vec::<Fr>(0), [] as [Fr; 0]);
+    }
+
+    #[test]
+    fn fallible_zero_vec_rejects_size_overflow() {
+        // SAFETY: all-zero bytes represent 0u64.
+        let (overflow, empty, values) = unsafe {
+            (
+                try_allocate_zero_vec::<u64>(usize::MAX),
+                try_allocate_zero_vec::<u64>(0),
+                try_allocate_zero_vec::<u64>(17),
+            )
+        };
+        assert!(overflow.is_none());
+        assert_eq!(empty, Some(Vec::new()));
+        assert_eq!(values, Some(vec![0; 17]));
     }
 
     #[test]

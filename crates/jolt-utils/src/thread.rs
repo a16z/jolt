@@ -1,6 +1,6 @@
 //! Rayon-backed deterministic-error index-parallel collection.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use rayon::prelude::*;
 
@@ -100,6 +100,33 @@ pub fn par_collect_windows_with_room<V: Copy + Send, E: Send>(
     Ok(out)
 }
 
+/// Collects `value(index)` for `0..count` into an `Arc<[V]>` in index order.
+/// Workers write directly into the shared allocation without an intermediate vector.
+/// On success, `value` runs once per index, including for zero-sized elements.
+#[expect(
+    clippy::unwrap_used,
+    reason = "the fresh allocation has no other strong or weak references"
+)]
+pub fn par_collect_arc<V: Copy + Send>(
+    count: usize,
+    value: impl Fn(usize) -> V + Send + Sync,
+) -> Arc<[V]> {
+    let mut out = Arc::<[V]>::new_uninit_slice(count);
+    Arc::get_mut(&mut out)
+        .unwrap()
+        .par_chunks_mut(COLLECT_PAR_CHUNK)
+        .enumerate()
+        .for_each(|(chunk_index, destination)| {
+            let base = chunk_index * COLLECT_PAR_CHUNK;
+            for (offset, slot) in destination.iter_mut().enumerate() {
+                let _ = slot.write(value(base + offset));
+            }
+        });
+    // SAFETY: the parallel traversal writes every slot before returning. If
+    // it panics, we drop the uninitialized slice, and Copy values need no drops.
+    unsafe { out.assume_init() }
+}
+
 /// Concatenate `parts` in order with one parallel copy per part. Rayon's
 /// unindexed `collect` (e.g. after `flat_map_iter` or `fold`) instead appends
 /// every staged segment on the calling thread.
@@ -127,7 +154,23 @@ pub fn par_concat<V: Copy + Send + Sync>(parts: &[Vec<V>]) -> Vec<V> {
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "test module")]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
+
+    #[test]
+    fn par_collect_arc_preserves_index_order() {
+        let count = COLLECT_PAR_CHUNK * 2 + 17;
+        let sequence = par_collect_arc(count, |index| index);
+        assert_eq!(sequence.as_ref(), (0..count).collect::<Vec<_>>());
+
+        let calls = AtomicUsize::new(0);
+        let zst = par_collect_arc(count, |_| {
+            let _ = calls.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(zst.len(), count);
+        assert_eq!(calls.load(Ordering::Relaxed), count);
+    }
 
     #[test]
     fn par_concat_preserves_order() {
