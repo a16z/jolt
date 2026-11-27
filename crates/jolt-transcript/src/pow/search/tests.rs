@@ -2,6 +2,8 @@
 
 #[cfg(feature = "parallel")]
 use super::search_parallel_suffix as search_suffix;
+#[cfg(feature = "parallel")]
+use super::search_parallel_with_pool;
 #[cfg(not(feature = "parallel"))]
 use super::{sequential, Candidates};
 use super::{SpongePow, CHECK_BYTES};
@@ -9,6 +11,8 @@ use crate::MAX_POW_BITS;
 #[cfg(feature = "parallel")]
 use rayon::ThreadPoolBuilder;
 use std::ops::RangeInclusive;
+#[cfg(feature = "parallel")]
+use std::{cell::Cell, io, sync::OnceLock};
 
 #[cfg(not(feature = "parallel"))]
 fn search_suffix(pow: SpongePow, candidates: &impl Candidates, first: u64) -> Option<u64> {
@@ -71,4 +75,37 @@ fn parallel_suffix_respects_canonical_bounds() {
         .build()
         .unwrap()
         .install(assert_canonical_bounds);
+}
+
+#[cfg(feature = "parallel")]
+#[test]
+fn failed_pool_startup_is_cached_and_searches_serially() {
+    let pow = SpongePow::new(10).unwrap();
+    let pool = OnceLock::new();
+    let startups = Cell::new(0);
+    let build_pool = || {
+        startups.set(startups.get() + 1);
+        ThreadPoolBuilder::new()
+            .num_threads(4)
+            .spawn_handler(|_| Err(io::Error::other("worker startup failed")))
+            .build()
+    };
+    let candidates = |nonce| {
+        assert_eq!(rayon::current_thread_index(), None);
+        if [17, 35].contains(&nonce) {
+            [0; CHECK_BYTES]
+        } else {
+            [1; CHECK_BYTES]
+        }
+    };
+
+    assert_eq!(
+        search_parallel_with_pool(pow, &candidates, 0, &pool, build_pool),
+        Some(17)
+    );
+    assert_eq!(
+        search_parallel_with_pool(pow, &candidates, 18, &pool, build_pool),
+        Some(35)
+    );
+    assert_eq!(startups.get(), 1);
 }

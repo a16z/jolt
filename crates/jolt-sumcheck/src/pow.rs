@@ -90,7 +90,7 @@ pub fn grind_round<F: Field, T: FieldTranscript<F> + ProverTranscript>(
 ) -> Result<(), SumcheckError<F>> {
     let bits = round_pow_bits::<F, T>(degree)?;
     let nonce = transcript
-        .public_grind(bits)
+        .grind_public_nonce(bits)
         .map_err(|_| SumcheckError::ProofOfWorkRejected { round })?;
     nonces.extend(nonce);
     Ok(())

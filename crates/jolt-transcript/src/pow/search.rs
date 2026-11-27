@@ -4,7 +4,7 @@ use super::{SpongePow, CHECK_BYTES};
 #[cfg(feature = "parallel")]
 use rayon::prelude::{IntoParallelIterator, ParallelIterator};
 #[cfg(feature = "parallel")]
-use rayon::{ThreadPool, ThreadPoolBuilder};
+use rayon::{ThreadPool, ThreadPoolBuildError, ThreadPoolBuilder};
 #[cfg(feature = "parallel")]
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(feature = "parallel")]
@@ -38,6 +38,22 @@ fn search_parallel_suffix(
     candidates: &(impl Candidates + Sync),
     first: u64,
 ) -> Option<u64> {
+    // Looking up the global pool can panic if Rayon cannot start workers.
+    // Cache a fallible local pool, including failure, for callers outside Rayon.
+    static POOL: OnceLock<Option<ThreadPool>> = OnceLock::new();
+    search_parallel_with_pool(pow, candidates, first, &POOL, || {
+        ThreadPoolBuilder::new().build()
+    })
+}
+
+#[cfg(feature = "parallel")]
+fn search_parallel_with_pool(
+    pow: SpongePow,
+    candidates: &(impl Candidates + Sync),
+    first: u64,
+    pool: &OnceLock<Option<ThreadPool>>,
+    build_pool: impl FnOnce() -> Result<ThreadPool, ThreadPoolBuildError>,
+) -> Option<u64> {
     let last = pow.last_nonce();
     if first > last {
         return None;
@@ -57,10 +73,7 @@ fn search_parallel_suffix(
         return search(rayon::current_num_threads());
     }
 
-    // Looking up the global pool can panic if Rayon cannot start workers.
-    // Cache a fallible local pool, including failure, for callers outside Rayon.
-    static POOL: OnceLock<Option<ThreadPool>> = OnceLock::new();
-    match POOL.get_or_init(|| ThreadPoolBuilder::new().build().ok()) {
+    match pool.get_or_init(|| build_pool().ok()) {
         Some(pool) => pool.install(|| search(pool.current_num_threads())),
         None => sequential(pow, candidates, first, last),
     }

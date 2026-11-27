@@ -28,22 +28,9 @@
 //! [`ProverTranscript::verifier_message_oracle`]: crate::ProverTranscript::verifier_message_oracle
 
 use crate::MAX_POW_BITS;
-#[cfg(feature = "prover-grinding")]
-use spongefish::DuplexSpongeInterface;
 
 #[cfg(feature = "prover-grinding")]
 mod search;
-
-#[cfg(feature = "prover-grinding")]
-pub(crate) fn prepared_oracle<H: DuplexSpongeInterface<U = u8>>(
-    prepared: H,
-) -> impl Fn(&[u8], &mut [u8]) + Clone + use<H> {
-    move |candidate, output| {
-        let mut sponge = prepared.clone();
-        let _ = sponge.absorb(candidate);
-        let _ = sponge.squeeze(output);
-    }
-}
 
 /// Bytes squeezed for a proof-of-work check: one word.
 pub(crate) const CHECK_BYTES: usize = 8;

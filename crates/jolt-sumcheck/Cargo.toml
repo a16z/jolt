@@ -12,6 +12,7 @@ parallel = [
   "jolt-field/parallel",
   "jolt-poly/parallel",
   "jolt-crypto?/parallel",
+  "jolt-transcript/parallel",
 ]
 transcript-blake2b = ["jolt-transcript/transcript-blake2b"]
 transcript-keccak = ["jolt-transcript/transcript-keccak"]

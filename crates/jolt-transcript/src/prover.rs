@@ -4,7 +4,7 @@ use crate::codec::NargMessage;
 #[cfg(feature = "prover-coins")]
 pub use crate::coins::{OwnedCoins, ProverCoins};
 #[cfg(feature = "prover-grinding")]
-use crate::pow::{nonce_word, prepared_oracle, Leb128, SpongePow, CHECK_BYTES};
+use crate::pow::{nonce_word, Leb128, SpongePow, CHECK_BYTES};
 #[cfg(feature = "prover-grinding")]
 use crate::transcript::sealed::Sealed;
 #[cfg(feature = "prover-entropy")]
@@ -110,7 +110,9 @@ pub trait ProverTranscript: Transcript {
 ///
 /// The parallel methods select the same least nonce as the serial methods.
 /// They use a sequential search for small difficulties or when worker
-/// threads are unavailable.
+/// threads are unavailable. Outside a Rayon pool, they use a separate cached
+/// pool. If its first startup fails, later calls outside Rayon use serial
+/// search as well.
 ///
 /// Each trial must replay independently from a cloned public sponge and
 /// produce the same bytes on any worker.
@@ -238,9 +240,32 @@ where
     }
 
     fn public_grind_parallel(&mut self, bits: u32) -> Result<Option<u64>, VerificationError> {
-        public_grind_with(self, bits, |pow, sponge| {
-            pow.search_parallel(prepared_oracle(sponge))
-        })
+        public_grind_parallel(self, bits)
+    }
+}
+
+#[cfg(all(feature = "prover-grinding", feature = "parallel"))]
+pub(crate) fn public_grind_parallel<H, R>(
+    prover: &mut ProverState<H, R>,
+    bits: u32,
+) -> Result<Option<u64>, VerificationError>
+where
+    H: DuplexSpongeInterface<U = u8> + Sync,
+    R: DuplexSpongeInit<U = u8>,
+{
+    public_grind_with(prover, bits, |pow, sponge| {
+        pow.search_parallel(prepared_oracle(sponge))
+    })
+}
+
+#[cfg(feature = "prover-grinding")]
+fn prepared_oracle<H: DuplexSpongeInterface<U = u8>>(
+    prepared: H,
+) -> impl Fn(&[u8], &mut [u8]) + Clone + use<H> {
+    move |candidate, output| {
+        let mut sponge = prepared.clone();
+        let _ = sponge.absorb(candidate);
+        let _ = sponge.squeeze(output);
     }
 }
 
@@ -280,7 +305,7 @@ fn public_grind_with<H, R>(
 ) -> Result<Option<u64>, VerificationError>
 where
     H: DuplexSpongeInterface<U = u8>,
-    R: DuplexSpongeInit<U = u8> + Send,
+    R: DuplexSpongeInit<U = u8>,
 {
     if bits == 0 {
         return Ok(None);

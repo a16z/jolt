@@ -43,7 +43,7 @@ where
     T: FieldTranscript<F> + ProverTranscript,
 {
     transcript
-        .public_grind(site_pow_bits::<F, T>()?)
+        .grind_public_nonce(site_pow_bits::<F, T>()?)
         .map_err(|_| VerifierError::ProofOfWorkRejected { site })
 }
 

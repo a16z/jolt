@@ -195,6 +195,13 @@ where
     F: Clone,
     S: Script<F>,
 {
+    #[cfg(all(feature = "prover-grinding", feature = "parallel"))]
+    fn grind_public_nonce_with_workers(
+        &mut self,
+        bits: u32,
+    ) -> Option<Result<Option<u64>, VerificationError>> {
+        self.inner.grind_public_nonce_with_workers(bits)
+    }
 }
 
 impl<T, F, S> FieldTranscript<F> for ScriptedTranscript<T, F, S>

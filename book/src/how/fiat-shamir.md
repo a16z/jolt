@@ -205,8 +205,10 @@ The layout of one proof-of-work step:
 The prover returns the least passing nonce. Each trial uses a copy of the
 public sponge state and leaves the transcript unchanged. The search runs
 only under the `prover-grinding` feature, which `jolt-prover` enables and
-verifier-only builds leave off. With the optional `parallel` feature, callers
-can use `ParallelProverTranscript` to search in parallel with a `Sync` sponge.
+verifier-only builds leave off. With the optional `parallel` feature, Jolt's
+stage and sumcheck provers use Rayon for sufficiently large searches.
+Callers with a `Sync` sponge can also use `ParallelProverTranscript` to
+search in parallel.
 
 Protocols that carry no nonces check their challenge set when they start:
 they refuse a field whose challenges would need proof of work at any loss up
