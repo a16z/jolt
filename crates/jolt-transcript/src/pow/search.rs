@@ -1,35 +1,69 @@
 //! Bounded least-nonce search over a prepared public sponge.
 
-use super::{MaybeSync, SpongePow, CHECK_BYTES};
+use super::{SpongePow, CHECK_BYTES};
 #[cfg(feature = "parallel")]
 use rayon::prelude::{IntoParallelIterator, ParallelIterator};
 #[cfg(feature = "parallel")]
+use rayon::{ThreadPool, ThreadPoolBuilder};
+#[cfg(feature = "parallel")]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "parallel")]
+use std::sync::OnceLock;
 
-pub(super) trait Candidates: MaybeSync {
+pub(super) trait Candidates {
     fn check(&self, nonce: u64) -> [u8; CHECK_BYTES];
 }
 
-impl<F: Fn(u64) -> [u8; CHECK_BYTES] + MaybeSync> Candidates for F {
+impl<F: Fn(u64) -> [u8; CHECK_BYTES]> Candidates for F {
     fn check(&self, nonce: u64) -> [u8; CHECK_BYTES] {
         self(nonce)
     }
 }
 
 pub(super) fn search(pow: SpongePow, candidates: &impl Candidates) -> Option<u64> {
-    search_suffix(pow, candidates, 0)
+    sequential(pow, candidates, 0, pow.last_nonce())
 }
 
-fn search_suffix(pow: SpongePow, candidates: &impl Candidates, first: u64) -> Option<u64> {
+#[cfg(feature = "parallel")]
+pub(super) fn search_parallel(
+    pow: SpongePow,
+    candidates: &(impl Candidates + Sync),
+) -> Option<u64> {
+    search_parallel_suffix(pow, candidates, 0)
+}
+
+#[cfg(feature = "parallel")]
+fn search_parallel_suffix(
+    pow: SpongePow,
+    candidates: &(impl Candidates + Sync),
+    first: u64,
+) -> Option<u64> {
     let last = pow.last_nonce();
     if first > last {
         return None;
     }
-    #[cfg(feature = "parallel")]
-    if pow.bits >= 10 && rayon::current_num_threads() > 1 {
-        return pooled(pow, candidates, first, last);
+    if pow.bits < 10 {
+        return sequential(pow, candidates, first, last);
     }
-    sequential(pow, candidates, first, last)
+
+    let search = |threads| {
+        if threads > 1 {
+            pooled(pow, candidates, first, last, threads)
+        } else {
+            sequential(pow, candidates, first, last)
+        }
+    };
+    if rayon::current_thread_index().is_some() {
+        return search(rayon::current_num_threads());
+    }
+
+    // Looking up the global pool can panic if Rayon cannot start workers.
+    // Cache a fallible local pool, including failure, for callers outside Rayon.
+    static POOL: OnceLock<Option<ThreadPool>> = OnceLock::new();
+    match POOL.get_or_init(|| ThreadPoolBuilder::new().build().ok()) {
+        Some(pool) => pool.install(|| search(pool.current_num_threads())),
+        None => sequential(pow, candidates, first, last),
+    }
 }
 
 fn sequential(pow: SpongePow, candidates: &impl Candidates, first: u64, last: u64) -> Option<u64> {
@@ -42,7 +76,13 @@ fn sequential(pow: SpongePow, candidates: &impl Candidates, first: u64, last: u6
 struct Counter(AtomicU64);
 
 #[cfg(feature = "parallel")]
-fn pooled(pow: SpongePow, candidates: &impl Candidates, first: u64, last: u64) -> Option<u64> {
+fn pooled(
+    pow: SpongePow,
+    candidates: &(impl Candidates + Sync),
+    first: u64,
+    last: u64,
+    threads: usize,
+) -> Option<u64> {
     let claim_size = if pow.bits <= 12 { 16 } else { 256 };
     // The inclusive nonce range can span all of u64. Claim indices fit
     // because each full claim contains at least 16 nonces.
@@ -50,7 +90,7 @@ fn pooled(pow: SpongePow, candidates: &impl Candidates, first: u64, last: u64) -
     let next = Counter(AtomicU64::new(0));
     let minimum = Counter(AtomicU64::new(last));
 
-    (0..rayon::current_num_threads())
+    (0..threads)
         .into_par_iter()
         .filter_map(|_| loop {
             let claim = next.0.fetch_add(1, Ordering::Relaxed);

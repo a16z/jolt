@@ -72,7 +72,7 @@ sha3.workspace = true
 getrandom_v04 = { workspace = true, features = ["wasm_js"], optional = true }
 
 [dev-dependencies]
-jolt-transcript = { path = ".", features = ["prover-coins"] }
+jolt-transcript = { path = ".", features = ["prover-coins", "prover-grinding"] }
 # A production field for the unit tests (`claim_domain`), without turning on
 # this crate's own `solinas` feature.
 jolt-field = { path = "../jolt-field", default-features = false, features = [
@@ -93,7 +93,7 @@ required-features = [
 [[bench]]
 name = "pow_search"
 harness = false
-required-features = ["prover-grinding", "transcript-keccak", "parallel"]
+required-features = ["transcript-keccak"]
 
 [[test]]
 name = "blake2b_tests"

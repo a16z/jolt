@@ -28,40 +28,16 @@
 //! [`ProverTranscript::verifier_message_oracle`]: crate::ProverTranscript::verifier_message_oracle
 
 use crate::MAX_POW_BITS;
+#[cfg(feature = "prover-grinding")]
 use spongefish::DuplexSpongeInterface;
 
 #[cfg(feature = "prover-grinding")]
 mod search;
 
-// Sharing the public snapshot with workers requires Sync only in builds
-// that can run the parallel search.
-#[cfg(all(feature = "prover-grinding", feature = "parallel"))]
-pub(crate) trait MaybeSync: Sync {}
-#[cfg(all(feature = "prover-grinding", feature = "parallel"))]
-impl<T: Sync> MaybeSync for T {}
-#[cfg(not(all(feature = "prover-grinding", feature = "parallel")))]
-pub(crate) trait MaybeSync {}
-#[cfg(not(all(feature = "prover-grinding", feature = "parallel")))]
-impl<T> MaybeSync for T {}
-
-pub(crate) trait PowSponge: DuplexSpongeInterface<U = u8> + MaybeSync {
-    #[cfg(feature = "prover-grinding")]
-    fn prepare_pow(&self) -> Self {
-        self.clone()
-    }
-
-    #[cfg(feature = "prover-grinding")]
-    fn search_pow(&self, pow: SpongePow) -> Option<u64> {
-        pow.search(prepared_oracle(self.prepare_pow()))
-    }
-}
-
-impl<H: DuplexSpongeInterface<U = u8> + MaybeSync> PowSponge for H {}
-
 #[cfg(feature = "prover-grinding")]
-pub(crate) fn prepared_oracle<H: PowSponge>(
+pub(crate) fn prepared_oracle<H: DuplexSpongeInterface<U = u8>>(
     prepared: H,
-) -> impl Fn(&[u8], &mut [u8]) + Clone + MaybeSync + use<H> {
+) -> impl Fn(&[u8], &mut [u8]) + Clone + use<H> {
     move |candidate, output| {
         let mut sponge = prepared.clone();
         let _ = sponge.absorb(candidate);
@@ -141,13 +117,21 @@ impl SpongePow {
     /// [`CHECK_BYTES`] bytes pass the check. `None` if no nonce up to
     /// `last_nonce` passes.
     #[cfg(feature = "prover-grinding")]
-    pub(crate) fn search(self, oracle: impl Fn(&[u8], &mut [u8]) + MaybeSync) -> Option<u64> {
-        search::search(self, &|nonce| {
-            let mut check = [0; CHECK_BYTES];
-            oracle(&nonce_word(nonce), &mut check);
-            check
-        })
+    pub(crate) fn search(self, oracle: impl Fn(&[u8], &mut [u8])) -> Option<u64> {
+        search::search(self, &|nonce| check_candidate(&oracle, nonce))
     }
+
+    #[cfg(all(feature = "prover-grinding", feature = "parallel"))]
+    pub(crate) fn search_parallel(self, oracle: impl Fn(&[u8], &mut [u8]) + Sync) -> Option<u64> {
+        search::search_parallel(self, &|nonce| check_candidate(&oracle, nonce))
+    }
+}
+
+#[cfg(feature = "prover-grinding")]
+fn check_candidate(oracle: &impl Fn(&[u8], &mut [u8]), nonce: u64) -> [u8; CHECK_BYTES] {
+    let mut check = [0; CHECK_BYTES];
+    oracle(&nonce_word(nonce), &mut check);
+    check
 }
 
 /// The canonical LEB128 encoding of a `u64`: seven bits per byte, least
@@ -280,7 +264,7 @@ mod tests {
 
     #[cfg(feature = "prover-grinding")]
     mod search {
-        use super::super::{nonce_word, Leb128, MaybeSync, SpongePow, MAX_POW_BITS};
+        use super::super::{nonce_word, Leb128, SpongePow, MAX_POW_BITS};
 
         #[test]
         fn leb128_is_canonical() {
@@ -308,7 +292,7 @@ mod tests {
         }
 
         /// An oracle that accepts exactly the nonces in `targets`.
-        fn accept(targets: Vec<u64>) -> impl Fn(&[u8], &mut [u8]) + MaybeSync {
+        fn accept(targets: Vec<u64>) -> impl Fn(&[u8], &mut [u8]) {
             move |candidate, out| {
                 let hit = targets
                     .iter()

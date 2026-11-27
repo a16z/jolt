@@ -202,10 +202,11 @@ The layout of one proof-of-work step:
 - The nonce protects the challenges drawn right after it, up to the next
   absorbed message.
 
-The prover tries nonces in increasing order. It tests each one against a copy
-of the public sponge state, so a failed attempt leaves the transcript
-unchanged. The search runs only under the `prover-grinding` feature, which
-`jolt-prover` enables and verifier-only builds leave off.
+The prover returns the least passing nonce. Each trial uses a copy of the
+public sponge state and leaves the transcript unchanged. The search runs
+only under the `prover-grinding` feature, which `jolt-prover` enables and
+verifier-only builds leave off. With the optional `parallel` feature, callers
+can use `ParallelProverTranscript` to search in parallel with a `Sync` sponge.
 
 Protocols that carry no nonces check their challenge set when they start:
 they refuse a field whose challenges would need proof of work at any loss up

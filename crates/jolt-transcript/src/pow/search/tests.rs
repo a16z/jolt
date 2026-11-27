@@ -1,10 +1,19 @@
 #![expect(clippy::unwrap_used, reason = "tests")]
 
-use super::{search_suffix, SpongePow, CHECK_BYTES};
+#[cfg(feature = "parallel")]
+use super::search_parallel_suffix as search_suffix;
+#[cfg(not(feature = "parallel"))]
+use super::{sequential, Candidates};
+use super::{SpongePow, CHECK_BYTES};
 use crate::MAX_POW_BITS;
 #[cfg(feature = "parallel")]
 use rayon::ThreadPoolBuilder;
 use std::ops::RangeInclusive;
+
+#[cfg(not(feature = "parallel"))]
+fn search_suffix(pow: SpongePow, candidates: &impl Candidates, first: u64) -> Option<u64> {
+    sequential(pow, candidates, first, pow.last_nonce())
+}
 
 fn check_target(
     range: RangeInclusive<u64>,

@@ -3,7 +3,6 @@
 use crate::codec::NargMessage;
 #[cfg(feature = "prover-coins")]
 pub use crate::coins::{OwnedCoins, ProverCoins};
-use crate::pow::PowSponge;
 #[cfg(feature = "prover-grinding")]
 use crate::pow::{nonce_word, prepared_oracle, Leb128, SpongePow, CHECK_BYTES};
 #[cfg(feature = "prover-grinding")]
@@ -13,13 +12,10 @@ use crate::{prover_transcript, ProverState as JoltProverState};
 use crate::{Transcript, TAG_BYTES};
 #[cfg(feature = "prover-grinding")]
 use spongefish::VerificationError;
-use spongefish::{DuplexSpongeInit, Encoding, ProverState};
+use spongefish::{DuplexSpongeInit, DuplexSpongeInterface, Encoding, ProverState};
 
 /// The prover's side of a [`Transcript`]: messages written to the NARG string
 /// and the proof-of-work nonce searches.
-///
-/// With both `prover-grinding` and `parallel` enabled, the public sponge must
-/// implement `Sync` so the search can share its snapshot across workers.
 pub trait ProverTranscript: Transcript {
     /// Absorbs `msg`'s [`Encoding`] and appends its NARG form
     /// ([`NargMessage::write_narg`]) for verifier replay.
@@ -81,9 +77,7 @@ pub trait ProverTranscript: Transcript {
     ///
     /// With an ideal sponge, each attempt passes the check with probability
     /// `2^-bits`, and the protected challenges come from the bytes after the
-    /// check. Each attempt must replay independently from a cloned public
-    /// sponge and produce the same bytes on any worker. For the Keccak
-    /// duplex sponge, the reduction of Chiesa and Orrù
+    /// check. For the Keccak duplex sponge, the reduction of Chiesa and Orrù
     /// prices this per permutation call; the Blake2b hash bridge and Poseidon
     /// need their own argument. The difficulty, the position of this step and the
     /// challenges it protects must be fixed by the protocol and bound in its
@@ -110,6 +104,29 @@ pub trait ProverTranscript: Transcript {
     /// As [`grind`](Self::grind).
     #[cfg(feature = "prover-grinding")]
     fn public_grind(&mut self, bits: u32) -> Result<Option<u64>, VerificationError>;
+}
+
+/// Parallel proof-of-work search for transcripts with a `Sync` public sponge.
+///
+/// The parallel methods select the same least nonce as the serial methods.
+/// They use a sequential search for small difficulties or when worker
+/// threads are unavailable.
+///
+/// Each trial must replay independently from a cloned public sponge and
+/// produce the same bytes on any worker.
+#[cfg(all(feature = "prover-grinding", feature = "parallel"))]
+pub trait ParallelProverTranscript: ProverTranscript {
+    /// Run [`ProverTranscript::grind`] with a parallel nonce search when possible.
+    ///
+    /// # Errors
+    /// As [`ProverTranscript::grind`].
+    fn grind_parallel(&mut self, bits: u32) -> Result<(), VerificationError>;
+
+    /// Run [`ProverTranscript::public_grind`] with a parallel nonce search when possible.
+    ///
+    /// # Errors
+    /// As [`ProverTranscript::public_grind`].
+    fn public_grind_parallel(&mut self, bits: u32) -> Result<Option<u64>, VerificationError>;
 }
 
 /// A prover transcript that a prover builds itself, bound to the same
@@ -140,7 +157,7 @@ pub trait ProverInit: ProverTranscript + Sized {
 #[cfg(feature = "prover-entropy")]
 impl<H> ProverInit for JoltProverState<H>
 where
-    H: DuplexSpongeInit<U = u8> + PowSponge,
+    H: DuplexSpongeInit<U = u8>,
 {
     fn init(session: &[u8; TAG_BYTES], statement: &(impl Encoding + ?Sized)) -> Self {
         prover_transcript::<H>(session, statement)
@@ -161,7 +178,7 @@ where
 
 impl<H, R> ProverTranscript for ProverState<H, R>
 where
-    H: PowSponge,
+    H: DuplexSpongeInterface<U = u8>,
     R: DuplexSpongeInit<U = u8> + Send,
 {
     fn send<M: NargMessage + ?Sized>(&mut self, msg: &M) {
@@ -195,38 +212,81 @@ where
 
     #[cfg(feature = "prover-grinding")]
     fn grind(&mut self, bits: u32) -> Result<(), VerificationError> {
-        if bits == 0 {
-            return Ok(());
-        }
-        let pow = SpongePow::new(bits).ok_or(VerificationError)?;
-        let nonce = self
-            .duplex_sponge_state
-            .search_pow(pow)
-            .ok_or(VerificationError)?;
-        ProverState::prover_message_with(
-            self,
-            &nonce,
-            |&nonce| nonce_word(nonce),
-            |&nonce, narg| narg.extend_from_slice(Leb128::new(nonce).as_bytes()),
-        );
-        if pow.accepts(&self.squeeze_array::<CHECK_BYTES>()) {
-            Ok(())
-        } else {
-            Err(VerificationError)
-        }
+        grind_with(self, bits, |pow, sponge| {
+            pow.search(prepared_oracle(sponge))
+        })
     }
 
     #[cfg(feature = "prover-grinding")]
     fn public_grind(&mut self, bits: u32) -> Result<Option<u64>, VerificationError> {
-        if bits == 0 {
-            return Ok(None);
-        }
-        let pow = SpongePow::new(bits).ok_or(VerificationError)?;
-        let nonce = self
-            .duplex_sponge_state
-            .search_pow(pow)
-            .ok_or(VerificationError)?;
-        self.check_public_grind(bits, Some(nonce))?;
-        Ok(Some(nonce))
+        public_grind_with(self, bits, |pow, sponge| {
+            pow.search(prepared_oracle(sponge))
+        })
     }
+}
+
+#[cfg(all(feature = "prover-grinding", feature = "parallel"))]
+impl<H, R> ParallelProverTranscript for ProverState<H, R>
+where
+    H: DuplexSpongeInterface<U = u8> + Sync,
+    R: DuplexSpongeInit<U = u8> + Send,
+{
+    fn grind_parallel(&mut self, bits: u32) -> Result<(), VerificationError> {
+        grind_with(self, bits, |pow, sponge| {
+            pow.search_parallel(prepared_oracle(sponge))
+        })
+    }
+
+    fn public_grind_parallel(&mut self, bits: u32) -> Result<Option<u64>, VerificationError> {
+        public_grind_with(self, bits, |pow, sponge| {
+            pow.search_parallel(prepared_oracle(sponge))
+        })
+    }
+}
+
+#[cfg(feature = "prover-grinding")]
+fn grind_with<H, R>(
+    prover: &mut ProverState<H, R>,
+    bits: u32,
+    search: impl FnOnce(SpongePow, H) -> Option<u64>,
+) -> Result<(), VerificationError>
+where
+    H: DuplexSpongeInterface<U = u8>,
+    R: DuplexSpongeInit<U = u8> + Send,
+{
+    if bits == 0 {
+        return Ok(());
+    }
+    let pow = SpongePow::new(bits).ok_or(VerificationError)?;
+    let nonce = search(pow, prover.duplex_sponge_state.clone()).ok_or(VerificationError)?;
+    ProverState::prover_message_with(
+        prover,
+        &nonce,
+        |&nonce| nonce_word(nonce),
+        |&nonce, narg| narg.extend_from_slice(Leb128::new(nonce).as_bytes()),
+    );
+    if pow.accepts(&prover.squeeze_array::<CHECK_BYTES>()) {
+        Ok(())
+    } else {
+        Err(VerificationError)
+    }
+}
+
+#[cfg(feature = "prover-grinding")]
+fn public_grind_with<H, R>(
+    prover: &mut ProverState<H, R>,
+    bits: u32,
+    search: impl FnOnce(SpongePow, H) -> Option<u64>,
+) -> Result<Option<u64>, VerificationError>
+where
+    H: DuplexSpongeInterface<U = u8>,
+    R: DuplexSpongeInit<U = u8> + Send,
+{
+    if bits == 0 {
+        return Ok(None);
+    }
+    let pow = SpongePow::new(bits).ok_or(VerificationError)?;
+    let nonce = search(pow, prover.duplex_sponge_state.clone()).ok_or(VerificationError)?;
+    prover.check_public_grind(bits, Some(nonce))?;
+    Ok(Some(nonce))
 }

@@ -68,7 +68,7 @@ fn passes(bits: u32, check: &[u8]) -> bool {
 
 /// Sends `value` as the step does: one prover message, canonical LEB128 in
 /// the NARG string and one `u64` word in the sponge.
-fn send_nonce<H: DuplexSpongeInterface<U = u8> + Sync>(prover: &mut ProverState<H>, value: u64) {
+fn send_nonce<H: DuplexSpongeInterface<U = u8>>(prover: &mut ProverState<H>, value: u64) {
     prover.prover_message_with(
         &value,
         |&value| word(value),
@@ -134,7 +134,7 @@ fn layout_matches_the_manual_transcript() {
     }
 }
 
-fn sponge_prover<H: DuplexSpongeInit<U = u8> + Sync>() -> ProverState<H> {
+fn sponge_prover<H: DuplexSpongeInit<U = u8>>() -> ProverState<H> {
     let mut prover = prover_transcript::<H>(&SESSION, &INSTANCE);
     prover.send(&BytesMsg(b"before".to_vec()));
     prover
@@ -148,7 +148,7 @@ fn sponge_verifier<H: DuplexSpongeInit<U = u8>>(narg: &[u8]) -> VerifierState<'_
 
 /// Runs `check_grind` on `before ‖ nonce ‖ after` and returns the verifier's
 /// result, the bytes it squeezes next and whether the rest still verifies.
-fn verify_nonce<H: DuplexSpongeInit<U = u8> + Sync>(
+fn verify_nonce<H: DuplexSpongeInit<U = u8>>(
     prefix: &[u8],
     nonce: &[u8],
     bits: u32,
@@ -172,7 +172,7 @@ fn verify_nonce<H: DuplexSpongeInit<U = u8> + Sync>(
 /// the honest nonce round-trips and is the least one, a larger passing nonce
 /// in range is accepted (proof bytes are not unique), and a passing nonce out
 /// of range is rejected and poisons.
-fn sponge_checks<H: DuplexSpongeInit<U = u8> + Sync>() {
+fn sponge_checks<H: DuplexSpongeInit<U = u8>>() {
     for bits in [1, 2, 9] {
         let base = sponge_prover::<H>();
         let prefix = base.narg_string().to_vec();
@@ -347,7 +347,7 @@ fn unhex(hex: &str) -> Vec<u8> {
 /// Grinds at `bits` after a fixed prefix and checks the nonce's NARG bytes,
 /// the public nonce and the 32 bytes squeezed next against pinned values,
 /// for both the NARG and the public form of the step.
-fn golden<H: DuplexSpongeInit<U = u8> + Sync>(bits: u32, narg_nonce: &str, next: &str) {
+fn golden<H: DuplexSpongeInit<U = u8>>(bits: u32, narg_nonce: &str, next: &str) {
     use jolt_transcript::Transcript;
 
     let session = protocol_tag(b"jolt/pow/vectors/v1");

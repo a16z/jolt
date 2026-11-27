@@ -132,7 +132,7 @@ fn verifier_prices_work_from_each_proofs_modulus() {
 #[cfg(all(feature = "prover-grinding", feature = "parallel"))]
 #[test]
 fn external_sponge_parallel_grind_matches_sequential() {
-    use jolt_transcript::Transcript;
+    use jolt_transcript::{ParallelProverTranscript, Transcript};
     use rayon::ThreadPoolBuilder;
 
     let sequential = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
@@ -142,17 +142,21 @@ fn external_sponge_parallel_grind_matches_sequential() {
 
     for prefix in [&[][..], &[0x57; 8], &[0x81; 136]] {
         for bits in [4, 10, 13] {
-            let grind = || {
+            let grind = |parallel| {
                 let mut prover = prover_transcript::<ExternalSponge>(&session, &statement);
                 let _: [u8; 8] = prover.verifier_message();
                 prover.append_bytes(prefix);
-                prover.grind(bits).unwrap();
+                if parallel {
+                    prover.grind_parallel(bits).unwrap();
+                } else {
+                    prover.grind(bits).unwrap();
+                }
                 let narg = prover.narg_string().to_vec();
                 let next: [u8; 16] = prover.verifier_message();
                 (narg, next)
             };
-            let (narg, next) = parallel.install(grind);
-            assert_eq!(sequential.install(grind), (narg.clone(), next));
+            let (narg, next) = parallel.install(|| grind(true));
+            assert_eq!(sequential.install(|| grind(false)), (narg.clone(), next));
 
             let mut verifier = verifier_transcript::<ExternalSponge>(&session, &statement, &narg);
             let _: [u8; 8] = verifier.verifier_message();
@@ -162,4 +166,51 @@ fn external_sponge_parallel_grind_matches_sequential() {
             VerifierTranscript::check_eof(verifier).unwrap();
         }
     }
+}
+
+#[cfg(all(feature = "prover-grinding", feature = "parallel"))]
+#[test]
+fn non_sync_sponge_can_send_and_grind() {
+    use jolt_transcript::{ProverInit, ProverState};
+    use std::cell::RefCell;
+
+    #[derive(Clone)]
+    struct LocalSponge(RefCell<ExternalSponge>);
+
+    impl DuplexSpongeInterface for LocalSponge {
+        type U = u8;
+
+        fn absorb(&mut self, input: &[u8]) -> &mut Self {
+            let _ = self.0.get_mut().absorb(input);
+            self
+        }
+
+        fn squeeze(&mut self, output: &mut [u8]) -> &mut Self {
+            let _ = self.0.get_mut().squeeze(output);
+            self
+        }
+    }
+
+    impl DuplexSpongeInit for LocalSponge {
+        fn init(session_id: &[u8; 32]) -> Self {
+            Self(RefCell::new(ExternalSponge::init(session_id)))
+        }
+    }
+
+    let session = protocol_tag(b"jolt/local-sponge-pow-test");
+    let statement = [0x42u8; 32];
+    let message = BytesMsg(b"commitment");
+    let bits = 10;
+    let mut prover = ProverState::<LocalSponge>::init(&session, &statement);
+    prover.send(&message);
+    prover.grind(bits).unwrap();
+
+    let mut verifier =
+        verifier_transcript::<LocalSponge>(&session, &statement, prover.narg_string());
+    assert_eq!(
+        verifier.prover_message::<BytesMsg>().unwrap().as_slice(),
+        message.as_slice()
+    );
+    verifier.check_grind(bits).unwrap();
+    verifier.check_eof().unwrap();
 }
