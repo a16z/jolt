@@ -107,6 +107,29 @@ impl<F: Field, C> SumcheckProof<F, C> {
         Ok(self.require_committed()?.rounds.len())
     }
 
+    /// Returns the number of rounds in a compressed clear proof.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SumcheckError::WrongProofEncoding`] for a full clear or committed proof.
+    pub fn compressed_round_count(&self) -> Result<usize, SumcheckError<F>> {
+        Ok(self.require_compressed()?.round_polynomials.len())
+    }
+
+    fn require_compressed(&self) -> Result<&CompressedSumcheckProof<F>, SumcheckError<F>> {
+        match self {
+            Self::Clear(ClearProof::Compressed(proof)) => Ok(proof),
+            Self::Clear(ClearProof::Full(_)) => Err(SumcheckError::WrongProofEncoding {
+                expected: "compressed clear",
+                got: "full clear",
+            }),
+            Self::Committed(_) => Err(SumcheckError::WrongProofEncoding {
+                expected: "compressed clear",
+                got: "committed",
+            }),
+        }
+    }
+
     fn require_committed(&self) -> Result<&CommittedSumcheckProof<C>, SumcheckError<F>> {
         match self {
             Self::Committed(proof) => Ok(proof),
@@ -168,26 +191,22 @@ impl<F: Field, C> SumcheckProof<F, C> {
         F: Encoding,
         T: FieldTranscript<F>,
     {
-        match self {
-            Self::Clear(ClearProof::Compressed(proof)) => SumcheckVerifier::verify_compressed(
-                &SumcheckClaim::new(num_vars, degree, claimed_sum),
-                proof,
-                BooleanHypercube,
-                transcript,
-            ),
-            Self::Clear(ClearProof::Full(_)) => Err(SumcheckError::WrongProofEncoding {
-                expected: "compressed clear",
-                got: "full clear",
-            }),
-            Self::Committed(_) => Err(SumcheckError::WrongProofEncoding {
-                expected: "compressed clear",
-                got: "committed",
-            }),
-        }
+        let proof = self.require_compressed()?;
+        SumcheckVerifier::verify_compressed(
+            &SumcheckClaim::new(num_vars, degree, claimed_sum),
+            proof,
+            BooleanHypercube,
+            transcript,
+        )
     }
 
     /// Verifies a compressed Boolean-hypercube proof using the public
     /// per-round degree bounds for the batch and its combined claim.
+    ///
+    /// Convert raw bounds with [`DegreeSchedule::into_compressed_widths`]
+    /// before calling this method. A zero bound in a nonempty schedule returns
+    /// [`SumcheckError::ZeroBatchDegree`]. A one-coefficient clear round still
+    /// reconstructs the omitted linear term from the running sum.
     ///
     /// The caller must check the returned [`EvaluationClaim`] against the
     /// polynomial oracle, even for an empty batch. See
@@ -202,25 +221,13 @@ impl<F: Field, C> SumcheckProof<F, C> {
         F: Encoding,
         T: FieldTranscript<F>,
     {
-        match self {
-            Self::Clear(ClearProof::Compressed(proof)) => {
-                SumcheckVerifier::verify_compressed_scheduled(
-                    claimed_sum,
-                    degrees,
-                    proof,
-                    BooleanHypercube,
-                    transcript,
-                )
-            }
-            Self::Clear(ClearProof::Full(_)) => Err(SumcheckError::WrongProofEncoding {
-                expected: "compressed clear",
-                got: "full clear",
-            }),
-            Self::Committed(_) => Err(SumcheckError::WrongProofEncoding {
-                expected: "compressed clear",
-                got: "committed",
-            }),
-        }
+        SumcheckVerifier::verify_compressed_scheduled(
+            claimed_sum,
+            degrees,
+            self.require_compressed()?,
+            BooleanHypercube,
+            transcript,
+        )
     }
 
     /// Checks public consistency for a committed sumcheck proof.

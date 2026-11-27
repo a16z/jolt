@@ -31,6 +31,12 @@
 //! Uniform degree schedules preserve existing clear proof bytes at the same
 //! bound. A non-uniform schedule can change clear proof bytes and later
 //! transcript challenges through per-round padding or proof-of-work pricing.
+//! A derived uniform schedule can also change bytes if the active-member
+//! rule reduces the batch degree bound. For example, over
+//! `F128`, a one-round linear member batched with a present zero-round member
+//! declaring degree eight now requires no nonce. The former degree-eight
+//! bound required one three-bit nonce, and the verifier rejects that proof
+//! on nonce count.
 //! Committed proofs keep their encoding, with tighter per-round bounds in
 //! the verifier.
 //!

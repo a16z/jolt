@@ -1278,6 +1278,8 @@ mod sumcheck_batch_derive_tests {
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
 mod begin_batch_tests {
+    use core::marker::PhantomData;
+
     use super::draw_recording::{record, TranscriptEvent};
     use super::{ConcreteSumcheck, SumcheckInputPoints, SumcheckOutputPoints};
     use crate::stages::stage5::{InstructionReadRaf, RegistersValEvaluation};
@@ -1290,8 +1292,12 @@ mod begin_batch_tests {
     use jolt_claims::protocols::jolt::relations::registers::{
         RegistersValEvaluationInputClaims, RegistersValEvaluationOutputClaims,
     };
-    use jolt_claims::protocols::jolt::JoltDerivedId;
-    use jolt_claims::NoChallenges;
+    use jolt_claims::protocols::jolt::{
+        JoltChallengeId, JoltDerivedId, JoltExpr, JoltOpeningId, JoltRelationId,
+    };
+    use jolt_claims::{
+        InputClaims, MissingOpeningValue, NoChallenges, OutputClaims, SymbolicSumcheck,
+    };
     use jolt_field::{Fr, JoltField, Ring, F128};
     use jolt_poly::CompressedPoly;
     use jolt_sumcheck::{
@@ -1302,6 +1308,7 @@ mod begin_batch_tests {
         protocol_tag, prover_transcript, FieldTranscript, Keccak, Script, ScriptedTranscript,
         Transcript,
     };
+    use serde::{Deserialize, Serialize};
 
     #[derive(super::SumcheckBatch)]
     #[sumcheck_batch(crate = "crate")]
@@ -1416,6 +1423,156 @@ mod begin_batch_tests {
             rejected,
             Err(VerifierError::StageClaimSumcheckFailed { reason, .. }) if reason == expected
         ));
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+    struct EmptyClaims;
+
+    impl<F: JoltField> InputClaims<F> for EmptyClaims {
+        fn canonical_order(&self) -> Vec<JoltOpeningId> {
+            Vec::new()
+        }
+
+        fn resolve_input(&self, _: &JoltOpeningId) -> Option<F> {
+            None
+        }
+    }
+
+    impl<F: JoltField> OutputClaims<F> for EmptyClaims {
+        fn canonical_order(&self) -> Vec<JoltOpeningId> {
+            Vec::new()
+        }
+
+        fn resolve_output(&self, _: &JoltOpeningId) -> Option<F> {
+            None
+        }
+
+        fn from_opening_values(
+            _: impl FnMut(&JoltOpeningId) -> Option<F>,
+        ) -> Result<Self, MissingOpeningValue<JoltOpeningId>> {
+            Ok(Self)
+        }
+    }
+
+    #[derive(Clone)]
+    struct ZeroRelation(usize);
+
+    impl SymbolicSumcheck for ZeroRelation {
+        type RelationId = JoltRelationId;
+        type OpeningId = JoltOpeningId;
+        type DerivedId = JoltDerivedId;
+        type ChallengeId = JoltChallengeId;
+        type Shape = usize;
+        type Inputs<C> = EmptyClaims;
+        type Outputs<C> = EmptyClaims;
+        type Challenges<C> = NoChallenges<C>;
+
+        fn new(rounds: usize) -> Self {
+            Self(rounds)
+        }
+
+        fn id() -> Self::RelationId {
+            JoltRelationId::RegistersValEvaluation
+        }
+
+        fn rounds(&self) -> usize {
+            self.0
+        }
+
+        fn degree(&self) -> usize {
+            0
+        }
+
+        fn input_expression<F: Ring>(&self) -> JoltExpr<F> {
+            JoltExpr::zero()
+        }
+
+        fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
+            JoltExpr::zero()
+        }
+    }
+
+    #[derive(Clone)]
+    struct ZeroRelationMember<F>(ZeroRelation, PhantomData<F>);
+
+    impl<F: JoltField> ConcreteSumcheck<F> for ZeroRelationMember<F> {
+        type Symbolic = ZeroRelation;
+
+        fn symbolic(&self) -> &Self::Symbolic {
+            &self.0
+        }
+
+        fn derive_opening_points(
+            &self,
+            _sumcheck_point: &[F],
+            _input_points: &EmptyClaims,
+        ) -> Result<EmptyClaims, VerifierError> {
+            Ok(EmptyClaims)
+        }
+    }
+
+    #[derive(super::SumcheckBatch)]
+    #[sumcheck_batch(crate = "crate")]
+    struct ZeroRelationSumchecks<F: JoltField> {
+        zero: ZeroRelationMember<F>,
+    }
+
+    #[test]
+    fn verify_clear_accepts_a_zero_degree_batch_over_f128() {
+        let sumchecks = ZeroRelationSumchecks::<F128> {
+            zero: ZeroRelationMember(ZeroRelation::new(1), PhantomData),
+        };
+        let proof = SumcheckProof::<F128, F128>::from(CompressedSumcheckProof {
+            round_polynomials: vec![CompressedPoly::new(vec![F128::from_u64(0)])],
+            pow_nonces: vec![],
+        });
+        let mut transcript = prover_transcript::<Keccak>(&protocol_tag(b"zero-degree"), b"");
+        let output_points = sumchecks
+            .verify_clear(
+                &ZeroRelationInputClaims { zero: EmptyClaims },
+                &ZeroRelationInputPoints { zero: EmptyClaims },
+                &ZeroRelationChallenges {
+                    zero: NoChallenges::default(),
+                },
+                &ZeroRelationOutputClaims { zero: EmptyClaims },
+                &proof,
+                &mut transcript,
+                5,
+            )
+            .unwrap();
+        assert_eq!(output_points.padding_scales().unwrap(), [F128::from_u64(1)]);
+    }
+
+    #[test]
+    fn verify_clear_rejects_round_count_before_allocating_the_schedule() {
+        let sumchecks = ZeroRelationSumchecks::<Fr> {
+            zero: ZeroRelationMember(ZeroRelation::new(usize::MAX), PhantomData),
+        };
+        let proof = SumcheckProof::<Fr, Fr>::from(CompressedSumcheckProof::default());
+        let (events, result) = record(|transcript| {
+            sumchecks.verify_clear(
+                &ZeroRelationInputClaims { zero: EmptyClaims },
+                &ZeroRelationInputPoints { zero: EmptyClaims },
+                &ZeroRelationChallenges {
+                    zero: NoChallenges::default(),
+                },
+                &ZeroRelationOutputClaims { zero: EmptyClaims },
+                &proof,
+                transcript,
+                5,
+            )
+        });
+        let expected = SumcheckError::<Fr>::WrongNumberOfRounds {
+            expected: usize::MAX,
+            got: 0,
+        }
+        .to_string();
+        assert!(matches!(
+            result,
+            Err(VerifierError::StageClaimSumcheckFailed { reason, .. }) if reason == expected
+        ));
+        assert_eq!(events, []);
     }
 
     #[derive(Clone)]

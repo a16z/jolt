@@ -117,6 +117,11 @@ impl SumcheckVerifier {
     /// schedule, the prover can choose each round's width up to the bound.
     /// Non-uniform schedules require exactly the scheduled widths.
     ///
+    /// Convert raw bounds with [`DegreeSchedule::into_compressed_widths`]
+    /// before calling this method. A zero bound in a nonempty schedule returns
+    /// [`SumcheckError::ZeroBatchDegree`]. A one-coefficient clear round still
+    /// reconstructs the omitted linear term from the running sum.
+    ///
     /// The caller must check the returned [`EvaluationClaim`] against the
     /// polynomial oracle, even for an empty batch. See
     /// [`crate::BatchPrelude::member_output_scale`] for the batched oracle.

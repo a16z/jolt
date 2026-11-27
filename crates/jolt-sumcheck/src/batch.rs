@@ -85,6 +85,36 @@ impl<F> BatchMember<F> {
     }
 }
 
+impl<F: Field> BatchMember<F> {
+    /// Returns the output scales in member order for the batch challenges.
+    /// This calculation uses the field, activation windows, and batch point.
+    /// See the [padding rules](BatchPrelude) for the formula and challenge order.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid member windows and padding exponents.
+    pub fn output_scales(members: &[Self], challenges: &[F]) -> Result<Vec<F>, SumcheckError<F>> {
+        validate_member_windows(members, challenges.len())?;
+        let padding = PaddingRule::for_field();
+        Ok(members
+            .iter()
+            .map(|member| member.output_scale(challenges, &padding))
+            .collect())
+    }
+
+    fn output_scale(&self, challenges: &[F], padding: &PaddingRule<F>) -> F {
+        match padding {
+            PaddingRule::ConstantExtension { .. } => F::one(),
+            PaddingRule::ZeroExtension => challenges
+                .iter()
+                .enumerate()
+                .filter(|(round, _)| !self.is_active(*round))
+                .map(|(_, challenge)| F::one() - challenge)
+                .product(),
+        }
+    }
+}
+
 impl<F: Field> BatchPrelude<F> {
     /// Combine `members` into the initial claim using the [padding rule](Self).
     ///
@@ -202,15 +232,7 @@ impl<F: Field> BatchPrelude<F> {
                 got: challenges.len(),
             });
         }
-        Ok(match PaddingRule::<F>::for_field() {
-            PaddingRule::ConstantExtension { .. } => F::one(),
-            PaddingRule::ZeroExtension => challenges
-                .iter()
-                .enumerate()
-                .filter(|(round, _)| !described.is_active(*round))
-                .map(|(_, challenge)| F::one() - challenge)
-                .product(),
-        })
+        Ok(described.output_scale(challenges, &PaddingRule::for_field()))
     }
 
     pub(crate) fn validate(&self) -> Result<(), SumcheckError<F>> {
@@ -266,6 +288,13 @@ fn validate_batch_dimensions<F: Field>(
     if max_degree.checked_add(1).is_none() {
         return Err(SumcheckError::DegreeOverflow { degree: max_degree });
     }
+    validate_member_windows(members, max_num_vars)
+}
+
+fn validate_member_windows<F: Field>(
+    members: &[BatchMember<F>],
+    max_num_vars: usize,
+) -> Result<(), SumcheckError<F>> {
     for (member, described) in members.iter().enumerate() {
         let exponent = max_num_vars.checked_sub(described.rounds).ok_or(
             SumcheckError::BatchMemberRoundsOutOfRange {

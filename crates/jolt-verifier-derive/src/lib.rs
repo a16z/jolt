@@ -501,6 +501,13 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
 
             /// Compute the public degree bounds in batch round order from
             /// the present members' activation offsets and round degrees.
+            ///
+            /// Raw bounds can include zero. Before calling either
+            /// `verify_compressed_scheduled` method directly, convert the
+            /// schedule with `DegreeSchedule::into_compressed_widths`, as
+            /// `verify_clear` does. The methods return `ZeroBatchDegree` for
+            /// a zero round bound. A one-coefficient clear round still
+            /// reconstructs the omitted linear term from the running sum.
             pub fn degree_schedule(
                 &self,
             ) -> ::core::result::Result<::jolt_sumcheck::DegreeSchedule, #krate::VerifierError> {
@@ -704,6 +711,18 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
         }
     };
 
+    let check_round_count = quote! {
+        let __max_num_vars = self.__sumcheck_max_num_vars();
+        if __num_proof_rounds != __max_num_vars {
+            return ::core::result::Result::Err((#sumcheck_error)(
+                ::jolt_sumcheck::SumcheckError::WrongNumberOfRounds {
+                    expected: __max_num_vars,
+                    got: __num_proof_rounds,
+                },
+            ));
+        }
+    };
+
     // The composed clear-path driver: begin the batch (clear recorder, so the
     // claim absorbs are appended), verify the single-instance compressed-boolean
     // sumcheck, derive the produced opening points at the reduced point, and check
@@ -737,6 +756,9 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
             __T: ::jolt_transcript::FieldTranscript<#f>,
         {
             use #relations::ConcreteSumcheck as _;
+
+            let __num_proof_rounds = proof.compressed_round_count().map_err(#sumcheck_error)?;
+            #check_round_count
 
             let mut __recorder = ::jolt_sumcheck::ClearSumcheckRecorder::<#f>::new();
             let (__batch, __coefficients) =
@@ -818,15 +840,7 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                 }
 
                 let __num_proof_rounds = proof.committed_round_count().map_err(#sumcheck_error)?;
-                let __max_num_vars = self.__sumcheck_max_num_vars();
-                if __num_proof_rounds != __max_num_vars {
-                    return ::core::result::Result::Err((#sumcheck_error)(
-                        ::jolt_sumcheck::SumcheckError::WrongNumberOfRounds {
-                            expected: __max_num_vars,
-                            got: __num_proof_rounds,
-                        },
-                    ));
-                }
+                #check_round_count
                 let __degrees = self.__sumcheck_degree_schedule(__max_num_vars)?;
 
                 let mut __batching_coefficients = ::std::vec::Vec::new();
@@ -899,7 +913,6 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                 plan.is_option,
                 &[(&member_ident, quote!(self.#id))],
                 quote! {
-                    __max_degree = ::core::cmp::max(__max_degree, __member.degree());
                     __members.push(::jolt_sumcheck::BatchMember {
                         input_claim: #f::zero(),
                         coefficient: #f::zero(),
@@ -922,22 +935,10 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                 #(#point_bindings)*
                 let __scales = if #uses_zero_extension {
                     let mut __members = ::std::vec::Vec::new();
-                    let mut __max_degree = 0usize;
                     #(#scale_members)*
-                    let __scale_error = |error: ::jolt_sumcheck::SumcheckError<#f>| {
-                        #krate::VerifierError::StageClaimSumcheckFailed {
-                            stage: #base_lit.to_string(),
-                            reason: error.to_string(),
-                        }
-                    };
-                    // Output scales depend only on the member windows and batch point.
-                    let __batch = ::jolt_sumcheck::BatchPrelude::try_new(
-                        __members, batch_point.len(), __max_degree,
-                    ).map_err(__scale_error)?;
-                    let __scales = (0..__batch.members.len())
-                        .map(|__index| __batch.member_output_scale(__index, batch_point))
-                        .collect::<::core::result::Result<::std::vec::Vec<_>, _>>()
-                        .map_err(__scale_error)?;
+                    let __scales = ::jolt_sumcheck::BatchMember::output_scales(
+                        &__members, batch_point,
+                    ).map_err(#sumcheck_error)?;
                     ::core::option::Option::Some(__scales)
                 } else {
                     ::core::option::Option::None
