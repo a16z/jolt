@@ -243,28 +243,19 @@ impl<F: Field, C> SumcheckProof<F, C> {
         T: FieldTranscript<F>,
         C: Clone + Encoding,
     {
-        let proof = match self {
-            Self::Committed(proof) => proof,
-            Self::Clear(ClearProof::Full(_)) => {
-                return Err(SumcheckError::WrongProofEncoding {
-                    expected: "committed",
-                    got: "full clear",
-                })
+        match self {
+            Self::Committed(proof) => {
+                proof.verify_committed_consistency_scheduled(degrees, transcript)
             }
-            Self::Clear(ClearProof::Compressed(_)) => {
-                return Err(SumcheckError::WrongProofEncoding {
-                    expected: "committed",
-                    got: "compressed clear",
-                })
-            }
-        };
-        let consistency = SumcheckVerifier::verify_committed_round_consistency_scheduled(
-            degrees,
-            &proof.rounds,
-            transcript,
-        )?;
-        transcript.append(&proof.output_claims);
-        Ok(consistency)
+            Self::Clear(ClearProof::Full(_)) => Err(SumcheckError::WrongProofEncoding {
+                expected: "committed",
+                got: "full clear",
+            }),
+            Self::Clear(ClearProof::Compressed(_)) => Err(SumcheckError::WrongProofEncoding {
+                expected: "committed",
+                got: "compressed clear",
+            }),
+        }
     }
 
     /// [`verify_committed_consistency`](Self::verify_committed_consistency) taking the

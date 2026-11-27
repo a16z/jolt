@@ -167,6 +167,7 @@ impl<F: JoltField, C> Stage5Output<F, C> {
 mod tests {
     use super::*;
     use crate::stages::relations::draw_recording::{record, squeeze};
+    use crate::VerifierError;
     #[cfg(feature = "field-inline")]
     use jolt_claims::protocols::field_inline::FieldRegistersTraceDimensions;
     use jolt_claims::protocols::jolt::geometry::dimensions::TraceDimensions;
@@ -194,6 +195,21 @@ mod tests {
                 FieldRegistersTraceDimensions::new(4),
             ),
         }
+    }
+
+    #[test]
+    fn degree_schedule_rejects_unrepresentable_member_round_storage() {
+        let mut sumchecks = sumchecks();
+        sumchecks.registers_val_evaluation =
+            RegistersValEvaluation::new(TraceDimensions::new(usize::MAX));
+
+        assert!(matches!(
+            sumchecks.degree_schedule(),
+            Err(VerifierError::BatchDegreeScheduleAllocationFailed {
+                rounds: usize::MAX,
+                ..
+            })
+        ));
     }
 
     fn claims() -> Stage5OutputClaims<Fr> {

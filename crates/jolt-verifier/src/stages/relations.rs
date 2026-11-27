@@ -25,6 +25,7 @@ use std::collections::BTreeSet;
 
 use jolt_claims::SymbolicSumcheck;
 use jolt_field::JoltField;
+use jolt_sumcheck::SumcheckError;
 use jolt_transcript::{FieldTranscript, PrivateChannel};
 
 use crate::stages::ids::{VerifierChallengeId, VerifierDerivedId};
@@ -136,11 +137,20 @@ where
     /// statement data. Each bound must be at most [`Self::degree`] and cover
     /// the honest round polynomial for every assignment of the earlier
     /// challenges. See [`SymbolicSumcheck::round_degree`].
-    fn round_degrees(&self) -> Vec<usize> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SumcheckError::ScheduleAllocationFailed`] if storage for the
+    /// bounds cannot be allocated.
+    fn round_degrees(&self) -> Result<Vec<usize>, SumcheckError<F>> {
+        let rounds = self.rounds();
+        let mut degrees = Vec::new();
+        degrees
+            .try_reserve_exact(rounds)
+            .map_err(|_| SumcheckError::ScheduleAllocationFailed { rounds })?;
         let symbolic = self.symbolic();
-        (0..self.rounds())
-            .map(|round| symbolic.round_degree(round))
-            .collect()
+        degrees.extend((0..rounds).map(|round| symbolic.round_degree(round)));
+        Ok(degrees)
     }
 
     /// Draw this instance's own (instance-private) Fiat-Shamir challenges from the
@@ -1273,7 +1283,7 @@ mod begin_batch_tests {
     use jolt_claims::protocols::jolt::relations::instruction::InstructionReadRafInputClaims;
     use jolt_claims::protocols::jolt::relations::registers::RegistersValEvaluationInputClaims;
     use jolt_field::{Fr, JoltField, Ring};
-    use jolt_sumcheck::{BatchMember, ClearSumcheckRecorder};
+    use jolt_sumcheck::{BatchMember, ClearSumcheckRecorder, SumcheckError};
     use jolt_transcript::{FieldTranscript, Transcript};
 
     #[derive(super::SumcheckBatch)]
@@ -1316,17 +1326,25 @@ mod begin_batch_tests {
     }
 
     #[derive(Clone)]
-    struct ShortScheduleMember<F: JoltField>(RegistersValEvaluation<F>);
+    struct ScheduleFixtureMember<F: JoltField> {
+        registers: RegistersValEvaluation<F>,
+        degree: usize,
+        round_degrees: Vec<usize>,
+    }
 
-    impl<F: JoltField> ConcreteSumcheck<F> for ShortScheduleMember<F> {
+    impl<F: JoltField> ConcreteSumcheck<F> for ScheduleFixtureMember<F> {
         type Symbolic = <RegistersValEvaluation<F> as ConcreteSumcheck<F>>::Symbolic;
 
         fn symbolic(&self) -> &Self::Symbolic {
-            self.0.symbolic()
+            self.registers.symbolic()
         }
 
-        fn round_degrees(&self) -> Vec<usize> {
-            vec![3]
+        fn degree(&self) -> usize {
+            self.degree
+        }
+
+        fn round_degrees(&self) -> Result<Vec<usize>, SumcheckError<F>> {
+            Ok(self.round_degrees.clone())
         }
 
         fn derive_opening_points(
@@ -1334,20 +1352,25 @@ mod begin_batch_tests {
             sumcheck_point: &[F],
             input_points: &SumcheckInputPoints<F, Self>,
         ) -> Result<SumcheckOutputPoints<F, Self>, VerifierError> {
-            self.0.derive_opening_points(sumcheck_point, input_points)
+            self.registers
+                .derive_opening_points(sumcheck_point, input_points)
         }
     }
 
     #[derive(super::SumcheckBatch)]
     #[sumcheck_batch(crate = "crate")]
-    struct ShortScheduleSumchecks<F: JoltField> {
-        registers: ShortScheduleMember<F>,
+    struct ScheduleFixtureSumchecks<F: JoltField> {
+        registers: ScheduleFixtureMember<F>,
     }
 
     #[test]
     fn degree_schedule_rejects_an_override_shorter_than_the_member_window() {
-        let sumchecks = ShortScheduleSumchecks::<Fr> {
-            registers: ShortScheduleMember(RegistersValEvaluation::new(TraceDimensions::new(2))),
+        let sumchecks = ScheduleFixtureSumchecks::<Fr> {
+            registers: ScheduleFixtureMember {
+                registers: RegistersValEvaluation::new(TraceDimensions::new(2)),
+                degree: 3,
+                round_degrees: vec![3],
+            },
         };
         assert!(matches!(
             sumchecks.degree_schedule(),
@@ -1357,6 +1380,54 @@ mod begin_batch_tests {
                 got: 1,
                 ..
             })
+        ));
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn verify_clear_checks_declared_pow_difficulty_for_zero_rounds() {
+        use jolt_claims::protocols::jolt::relations::registers::RegistersValEvaluationOutputClaims;
+        use jolt_field::F128;
+        use jolt_sumcheck::{CompressedSumcheckProof, SumcheckProof};
+        use jolt_transcript::{protocol_tag, prover_transcript, Keccak};
+
+        let degree = 1usize << 58;
+        let sumchecks = ScheduleFixtureSumchecks::<F128> {
+            registers: ScheduleFixtureMember {
+                registers: RegistersValEvaluation::new(TraceDimensions::new(0)),
+                degree,
+                round_degrees: Vec::new(),
+            },
+        };
+        let mut transcript = prover_transcript::<Keccak>(&protocol_tag(b"batch-pow"), b"");
+        let challenges = sumchecks.draw_challenges(&mut transcript).unwrap();
+        let result = sumchecks.verify_clear(
+            &ScheduleFixtureInputClaims {
+                registers: RegistersValEvaluationInputClaims {
+                    registers_val: F128::from_u64(1),
+                },
+            },
+            &ScheduleFixtureInputPoints {
+                registers: RegistersValEvaluationInputClaims {
+                    registers_val: Vec::new(),
+                },
+            },
+            &challenges,
+            &ScheduleFixtureOutputClaims {
+                registers: RegistersValEvaluationOutputClaims {
+                    rd_inc: F128::from_u64(0),
+                    rd_wa: F128::from_u64(0),
+                },
+            },
+            &SumcheckProof::<F128, F128>::from(CompressedSumcheckProof::default()),
+            &mut transcript,
+            5,
+        );
+
+        let expected = SumcheckError::<F128>::PowDifficulty { degree }.to_string();
+        assert!(matches!(
+            result,
+            Err(VerifierError::StageClaimSumcheckFailed { reason, .. }) if reason == expected
         ));
     }
 

@@ -7,6 +7,13 @@ use crate::stages::ids::{VerifierChallengeId, VerifierDerivedId};
 use crate::stages::pow::PowSite;
 use jolt_claims::protocols::composed::ComposedOpeningId;
 
+/// Errors reported when constructing or verifying a Jolt proof.
+///
+/// # Migration
+///
+/// Callers that match every variant must add arms for
+/// [`Self::BatchMemberRoundDegreeCountMismatch`] and
+/// [`Self::BatchDegreeScheduleAllocationFailed`].
 #[derive(Debug, thiserror::Error)]
 pub enum VerifierError {
     #[error("proof protocol config {got:?} does not match verifier config {expected:?}")]
@@ -100,6 +107,7 @@ pub enum VerifierError {
     #[error("stage {stage} sumcheck verification failed: {reason}")]
     StageClaimSumcheckFailed { stage: String, reason: String },
 
+    /// A batch member supplied a different number of degree bounds than rounds.
     #[error("stage {stage} sumcheck member {member} declares {expected} rounds but provides {got} degree bounds")]
     BatchMemberRoundDegreeCountMismatch {
         stage: String,
@@ -107,6 +115,10 @@ pub enum VerifierError {
         expected: usize,
         got: usize,
     },
+
+    /// A member's or batch's degree schedule could not allocate its round bounds.
+    #[error("stage {stage} could not allocate a sumcheck schedule for {rounds} rounds")]
+    BatchDegreeScheduleAllocationFailed { stage: String, rounds: usize },
 
     #[error("stage {stage:?} public claim construction failed: {reason}")]
     StageClaimPublicInputFailed {

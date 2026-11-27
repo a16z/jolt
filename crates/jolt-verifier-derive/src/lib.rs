@@ -444,6 +444,18 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
     };
 
     let degree_schedule_method = {
+        let schedule_error = quote! {
+            |error: ::jolt_sumcheck::SumcheckError<#f>| {
+                if let ::jolt_sumcheck::SumcheckError::ScheduleAllocationFailed { rounds } = error {
+                    #krate::VerifierError::BatchDegreeScheduleAllocationFailed {
+                        stage: #base_lit.to_string(),
+                        rounds,
+                    }
+                } else {
+                    (#sumcheck_error)(error)
+                }
+            }
+        };
         let rounds_fold = plans.iter().map(|plan| {
             let id = &plan.ident;
             per_member(
@@ -459,7 +471,7 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                 &[(&member_ident, quote!(self.#id))],
                 quote! {
                     let __rounds = __member.rounds();
-                    let __round_degrees = __member.round_degrees();
+                    let __round_degrees = __member.round_degrees().map_err(#schedule_error)?;
                     if __round_degrees.len() != __rounds {
                         return ::core::result::Result::Err(
                             #krate::VerifierError::BatchMemberRoundDegreeCountMismatch {
@@ -491,7 +503,7 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                 let mut __members = ::std::vec::Vec::new();
                 #(#member_degrees)*
                 ::jolt_sumcheck::DegreeSchedule::batched(__max_num_vars, __members)
-                    .map_err(#sumcheck_error)
+                    .map_err(#schedule_error)
             }
         }
     };

@@ -7,9 +7,9 @@ use crate::error::SumcheckError;
 /// The degree bounds of a sumcheck in round order. The verifier checks each
 /// round polynomial against its bound and prices proof of work at that bound.
 ///
-/// A batch's schedule is derived from public data only:
-/// [`batched`](Self::batched) takes each member's activation offset and its
-/// declared per-round degrees. The prover and verifier use the same schedule.
+/// The verifier must derive or validate each bound against the statement,
+/// independently of any widths supplied by the proof. Each bound must cover
+/// the honest round polynomial for every assignment of the preceding challenges.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DegreeSchedule {
     bounds: DegreeBounds,
@@ -47,6 +47,8 @@ impl DegreeSchedule {
     /// least 1. Inactive members contribute at most degree 1 under either
     /// padding rule of [`BatchPrelude`](crate::BatchPrelude): a constant under
     /// constant extension, `p · m · (1 − X)` under zero extension.
+    /// A zero-round batch retains the largest declared member degree, or zero
+    /// if no members are present.
     ///
     /// # Errors
     ///
@@ -66,7 +68,9 @@ impl DegreeSchedule {
             .try_reserve_exact(num_rounds)
             .map_err(|_| SumcheckError::ScheduleAllocationFailed { rounds: num_rounds })?;
         degrees.resize(num_rounds, 1);
+        let mut declared_max = 0;
         for (member, described) in members.into_iter().enumerate() {
+            declared_max = declared_max.max(described.degree);
             let offset = described.offset;
             let rounds = described.round_degrees.len();
             let window =
@@ -98,7 +102,7 @@ impl DegreeSchedule {
                 *slot = (*slot).max(degree);
             }
         }
-        let first = degrees.first().copied().unwrap_or(0);
+        let first = degrees.first().copied().unwrap_or(declared_max);
         let schedule = if degrees.iter().all(|&degree| degree == first) {
             Self::uniform(num_rounds, first)
         } else {

@@ -321,11 +321,43 @@ impl<C> CommittedSumcheckProof<C> {
         T: FieldTranscript<F>,
         C: Clone + Encoding,
     {
-        let consistency = SumcheckVerifier::verify_committed_round_consistency(
-            statement,
-            &self.rounds,
-            transcript,
-        )?;
+        self.verify_consistency(transcript, |rounds, transcript| {
+            SumcheckVerifier::verify_committed_round_consistency(statement, rounds, transcript)
+        })
+    }
+
+    pub(crate) fn verify_committed_consistency_scheduled<F, T>(
+        &self,
+        degrees: &DegreeSchedule,
+        transcript: &mut T,
+    ) -> Result<CommittedSumcheckConsistency<F, C>, SumcheckError<F>>
+    where
+        F: Field,
+        T: FieldTranscript<F>,
+        C: Clone + Encoding,
+    {
+        self.verify_consistency(transcript, |rounds, transcript| {
+            SumcheckVerifier::verify_committed_round_consistency_scheduled(
+                degrees, rounds, transcript,
+            )
+        })
+    }
+
+    fn verify_consistency<F, T>(
+        &self,
+        transcript: &mut T,
+        verify_rounds: impl FnOnce(
+            &[CommittedRound<C>],
+            &mut T,
+        )
+            -> Result<CommittedSumcheckConsistency<F, C>, SumcheckError<F>>,
+    ) -> Result<CommittedSumcheckConsistency<F, C>, SumcheckError<F>>
+    where
+        F: Field,
+        T: FieldTranscript<F>,
+        C: Encoding,
+    {
+        let consistency = verify_rounds(&self.rounds, transcript)?;
         transcript.append(&self.output_claims);
         Ok(consistency)
     }
