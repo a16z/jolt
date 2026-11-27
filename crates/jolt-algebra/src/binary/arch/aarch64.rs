@@ -13,7 +13,6 @@ impl Word for NativeWord {
     // Scalar XOR has lower recurrence latency than NEON XOR on M4.
     type Unreduced64 = u128;
     const SCALAR_ACCUMULATOR64: bool = true;
-    #[cfg(any(test, not(feature = "f128-external-mul")))]
     const KARATSUBA128: bool = false;
     const KARATSUBA_ACCUMULATOR128: bool = false;
     const SHIFT_SQUARE128: bool = false;

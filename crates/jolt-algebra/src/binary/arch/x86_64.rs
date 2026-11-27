@@ -26,7 +26,6 @@ pub(super) struct NativeWord(__m128i);
 impl Word for NativeWord {
     type Unreduced64 = Self;
     const SCALAR_ACCUMULATOR64: bool = false;
-    #[cfg(any(test, not(feature = "f128-external-mul")))]
     const KARATSUBA128: bool = true;
     const KARATSUBA_ACCUMULATOR128: bool = !cfg!(binary_x86_vpclmul);
     const SHIFT_SQUARE128: bool = !cfg!(binary_x86_gfni);

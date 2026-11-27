@@ -5,11 +5,13 @@
 // Modified from leanVM crates/pcs/src/ntt/additive_ntt_f64.rs,
 // crates/pcs/src/whir_ntt_ext.rs and crates/pcs/src/whir_induce.rs at
 // revision 48a904208d682848dac0e18ef8b01ebfc40df9ad.
+// See THIRD_PARTY_NOTICES.md in the crate root for the leanVM license notice.
 
 use super::F128;
 
 impl F128 {
-    /// Applies a forward butterfly to the common prefix of both slices.
+    /// Applies `(a, b) -> (a + t*b, a + (1+t)*b)` to the common prefix of both
+    /// slices, where `t` is `twiddle`.
     #[inline]
     pub fn butterfly_assign(top: &mut [Self], bot: &mut [Self], twiddle: Self) {
         for (a, b) in top.iter_mut().zip(bot) {
@@ -19,7 +21,8 @@ impl F128 {
         }
     }
 
-    /// Applies the transpose of the forward butterfly to the common prefix.
+    /// Applies the transpose of [`Self::butterfly_assign`] to the common prefix
+    /// of both slices.
     #[inline]
     pub fn transpose_butterfly_assign(top: &mut [Self], bot: &mut [Self], twiddle: Self) {
         for (a, b) in top.iter_mut().zip(bot) {

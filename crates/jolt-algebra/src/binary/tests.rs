@@ -213,6 +213,16 @@ fn concrete_accumulator_types() {
 
 #[test]
 fn f128_word_products_match_full_polynomial_products() {
+    let one = F128::from_raw(1);
+    for bit in 0..64 {
+        let word = 1u64 << bit;
+        let expected = u128::from(word);
+        assert_eq!(one.mul_word(word).to_raw(), expected);
+        let mut single = F128Accumulator::default();
+        single.fmadd_word(one, word);
+        assert_eq!(single.reduce().to_raw(), expected);
+    }
+
     let mut rng = ChaCha20Rng::seed_from_u64(0x776f_7264_0012);
     let values = [0, u128::MAX]
         .into_iter()

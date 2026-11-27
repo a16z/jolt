@@ -9,16 +9,16 @@ use rand_core::RngCore;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 #[cfg(feature = "binary-mul-count")]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "f128-external-mul")]
+use std::sync::OnceLock;
 
 /// `F_2[x]/(x^128 + x^7 + x^2 + x + 1)`, with bit i the coefficient of x^i.
 ///
-/// With `f128-external-mul`, `Mul` and `MulAssign` call a symbol supplied by
-/// the guest. Define `#[unsafe(no_mangle)] pub extern "Rust" fn
-/// __jolt_f128_mul(a: u128, b: u128) -> u128` exactly once in the linked
-/// program. The function takes and returns raw coefficients in the layout
-/// of [`F128::from_raw`] and must compute the reduced product. It can use
-/// hardware or inline instructions. The specialized square, word and
-/// accumulator operations still use the built-in kernels.
+/// With `f128-external-mul`, `Mul` and `MulAssign` call a linked provider
+/// that must satisfy the [crate's feature contract](crate#feature-flags).
+/// The first multiplication checks known answers against the built-in
+/// implementation and panics on a mismatch. Specialized square, word, and
+/// accumulator operations use the built-in kernels.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "allocative", derive(Allocative))]
@@ -26,7 +26,22 @@ pub struct F128(u128);
 
 #[cfg(feature = "f128-external-mul")]
 unsafe extern "Rust" {
-    fn __jolt_f128_mul(a: u128, b: u128) -> u128;
+    /// # Safety
+    ///
+    /// The linked program must supply exactly one definition with the Rust ABI
+    /// and signature `extern "Rust" fn(u128, u128) -> u128`. Each input and the
+    /// output have the coefficient of `x^i` in bit `i`. The provider must return
+    /// the carry-less product reduced modulo `x^128 + x^7 + x^2 + x + 1`.
+    /// It must be safe for all inputs and concurrent calls, including any CPU
+    /// instructions it uses. It must never unwind or reenter the hook.
+    unsafe fn __jolt_f128_mul(a: u128, b: u128) -> u128;
+}
+
+#[cfg(feature = "f128-external-mul")]
+#[inline]
+fn external_multiply(a: u128, b: u128) -> u128 {
+    // SAFETY: the linked provider must satisfy the declaration's contract.
+    unsafe { __jolt_f128_mul(a, b) }
 }
 
 #[cfg(feature = "binary-mul-count")]
@@ -42,7 +57,8 @@ impl F128 {
         unsafe { std::slice::from_raw_parts(elements.as_ptr().cast(), elements.len()) }
     }
 
-    /// Process-wide product totals without resetting active measurement spans.
+    /// Reads process-wide product totals without resetting active measurements.
+    /// See [`Self::take_multiplication_counts`] for the order of the counters.
     #[cfg(feature = "binary-mul-count")]
     pub fn multiplication_counts() -> [u64; 4] {
         PRODUCTS
@@ -90,9 +106,31 @@ impl F128 {
         Self::count_product(0);
         #[cfg(feature = "f128-external-mul")]
         {
-            // SAFETY: the guest supplies the documented Rust ABI symbol. Every
-            // u128 is a valid coefficient vector for both arguments and result.
-            Self(unsafe { __jolt_f128_mul(self.0, other.0) })
+            static VALID: OnceLock<bool> = OnceLock::new();
+            assert!(
+                *VALID.get_or_init(|| {
+                    [
+                        (1 << 127, 2, 0x87),
+                        (
+                            1 << 127,
+                            1 << 127,
+                            0xc000_0000_0000_0000_0000_0000_0000_1067,
+                        ),
+                        (
+                            0x8123_4567_89ab_cdef_fedc_ba98_7654_3210,
+                            0xf0e1_d2c3_b4a5_9687_89ab_cdef_0123_4567,
+                            0xec09_5cb0_8120_31be_2d0c_7144_c9e8_8bca,
+                        ),
+                    ]
+                    .into_iter()
+                    .all(|(a, b, expected)| {
+                        arithmetic::multiply128(a, b) == expected
+                            && external_multiply(a, b) == expected
+                    })
+                }),
+                "f128-external-mul provider failed its known-answer self-test"
+            );
+            Self(external_multiply(self.0, other.0))
         }
         #[cfg(not(feature = "f128-external-mul"))]
         Self(arithmetic::multiply128(self.0, other.0))

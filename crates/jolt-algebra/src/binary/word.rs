@@ -11,7 +11,6 @@ pub(super) trait Word: Copy + Default + BitXor<Output = Self> + BitXorAssign {
     /// Reduces `F64` accumulators with the scalar shift reducer.
     const SCALAR_ACCUMULATOR64: bool;
     /// Multiplies `F128` elements with three Karatsuba products, not four.
-    #[cfg(any(test, not(feature = "f128-external-mul")))]
     const KARATSUBA128: bool;
     /// As `KARATSUBA128`, for products folded into accumulators.
     const KARATSUBA_ACCUMULATOR128: bool;
@@ -44,6 +43,8 @@ pub(super) trait Word: Copy + Default + BitXor<Output = Self> + BitXorAssign {
     /// The high limb times `x^128 mod` the `F128` modulus.
     fn tail128(self) -> Self;
     fn reduce64(self) -> u64;
+    /// Reduces the overlapping words `[t0, t1, t2]` representing
+    /// `t0 + t1*x^64 + t2*x^128`.
     fn reduce128(product: [Self; 3]) -> u128;
 }
 

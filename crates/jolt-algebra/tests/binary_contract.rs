@@ -473,14 +473,16 @@ mod f128_external_mul;
 
 #[cfg(feature = "f128-external-mul")]
 #[test]
-fn f128_multiplication_calls_guest_symbol() {
+fn f128_operators_call_external_provider() {
     use f128_external_mul::CALLS;
 
     let mut a = F128::from_raw(1 << 127);
     let x = F128::from_raw(2);
+    assert_eq!((F128::one() * x).to_raw(), 2);
     CALLS.set(0);
     assert_eq!((a * x).to_raw(), 0x87);
+    assert_eq!(CALLS.replace(0), 1);
     a *= x;
     assert_eq!(a.to_raw(), 0x87);
-    assert_eq!(CALLS.get(), 2);
+    assert_eq!(CALLS.get(), 1);
 }

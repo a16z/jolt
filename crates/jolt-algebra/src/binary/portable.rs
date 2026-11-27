@@ -20,7 +20,6 @@ pub(super) fn square64(a: u64) -> u64 {
     reduce64(square_word64(a))
 }
 
-#[cfg(any(test, not(feature = "f128-external-mul")))]
 pub(super) fn multiply128(a: u128, b: u128) -> u128 {
     reduce128(product128(a, b))
 }

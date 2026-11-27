@@ -53,7 +53,6 @@ pub(super) fn square64(a: u64) -> u64 {
 }
 
 #[inline]
-#[cfg(any(test, not(feature = "f128-external-mul")))]
 pub(super) fn multiply128(a: u128, b: u128) -> u128 {
     reduce128(product128(a, b))
 }
@@ -75,13 +74,11 @@ pub(super) fn accumulate128_word(acc: Unreduced128, a: u128, word: u64) -> Unred
 }
 
 #[inline]
-#[cfg(any(test, not(feature = "f128-external-mul")))]
 pub(super) fn product128(a: u128, b: u128) -> Unreduced128 {
     product128_with::<{ NativeWord::KARATSUBA128 }>(a, b)
 }
 
 #[inline]
-#[cfg(any(test, not(feature = "f128-external-mul")))]
 fn product128_with<const KARATSUBA: bool>(a: u128, b: u128) -> Unreduced128 {
     product128_words_with::<KARATSUBA>(NativeWord::from_u128(a), NativeWord::from_u128(b))
 }
