@@ -60,15 +60,17 @@
 //!   `jolt-prover`'s `impl_stage_prover` expands the prove-side stage-driver
 //!   impls (`StageProver`/`KernelSource`), so no stage's member list, order,
 //!   or presence is ever restated. See `specs/prover-stage-drivers.md`.
+//! - `degree_schedule` — compute the public bound for each round from the
+//!   present members' activation offsets and declared round degrees.
 //! - `verify_clear` — the composed clear-path driver: `begin_batch` with a clear
 //!   recorder, reduce the combined claim through the single-instance
-//!   `SumcheckProof::verify_compressed_boolean`, `derive_opening_points` at the
+//!   `SumcheckProof::verify_compressed_scheduled`, `derive_opening_points` at the
 //!   reduced point, then the `expected_final_claim` equality check. The batching
 //!   lives in the generated head; `jolt-sumcheck` provides only the single-instance
 //!   verifier. Returns the stage's produced `OutputPoints`.
-//! - `verify_zk` — the ZK-path driver: fold the members' dimensions, draw the
+//! - `verify_zk` — the ZK-path driver: compute the degree schedule, draw the
 //!   batching coefficients, and check committed consistency through
-//!   `SumcheckProof::verify_committed_consistency_dims`. This path requires
+//!   `SumcheckProof::verify_committed_consistency_scheduled`. This path requires
 //!   constant-extension padding. Committed proofs reveal no
 //!   claim scalars, so the caller must have absorbed claim COMMITMENTS beforehand
 //!   (the coefficients are squeezed before the consistency rounds).
@@ -434,22 +436,52 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
             quote!(#id: self.#id.draw_challenges(transcript)?)
         }
     });
-    // Fold each member's `(rounds, degree)` into the batch's `(max_num_vars,
-    // max_degree)` — the front-loaded batching layout's combined dimensions. Reused
-    // by both the clear and ZK drivers, so it is a closure re-invoked per block (a
-    // `quote!` interpolation consumes its iterator).
-    let max_fold = || {
-        plans.iter().map(|plan| {
+    let sumcheck_error = quote! {
+        |error: ::jolt_sumcheck::SumcheckError<#f>| #krate::VerifierError::StageClaimSumcheckFailed {
+            stage: #base_lit.to_string(),
+            reason: error.to_string(),
+        }
+    };
+
+    let degree_schedule_method = {
+        let rounds_fold = plans.iter().map(|plan| {
+            let id = &plan.ident;
+            per_member(
+                plan.is_option,
+                &[(&member_ident, quote!(self.#id))],
+                quote!(__max_num_vars = ::core::cmp::max(__max_num_vars, __member.rounds());),
+            )
+        });
+        let member_degrees = plans.iter().map(|plan| {
             let id = &plan.ident;
             per_member(
                 plan.is_option,
                 &[(&member_ident, quote!(self.#id))],
                 quote! {
-                    __max_num_vars = ::core::cmp::max(__max_num_vars, __member.rounds());
-                    __max_degree = ::core::cmp::max(__max_degree, __member.degree());
+                    __members.push(::jolt_sumcheck::MemberDegrees {
+                        offset: __member.instance_point_offset(__max_num_vars)?,
+                        degree: __member.degree(),
+                        round_degrees: __member.round_degrees(),
+                    });
                 },
             )
-        })
+        });
+        quote! {
+            /// Compute the public degree bounds in batch round order from
+            /// the present members' activation offsets and round degrees.
+            pub fn degree_schedule(
+                &self,
+            ) -> ::core::result::Result<::jolt_sumcheck::DegreeSchedule, #krate::VerifierError> {
+                use #relations::ConcreteSumcheck as _;
+
+                let mut __max_num_vars = 0usize;
+                #(#rounds_fold)*
+                let mut __members = ::std::vec::Vec::new();
+                #(#member_degrees)*
+                ::jolt_sumcheck::DegreeSchedule::batched(__max_num_vars, __members)
+                    .map_err(#sumcheck_error)
+            }
+        }
     };
 
     // The batched-sumcheck head, shared by the clear verify driver and the
@@ -459,7 +491,6 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
     // random-linear-combine the padded sums. Every Fiat-Shamir-ordered step of
     // the head lives here, so the two sides cannot drift on it.
     let begin_batch_method = {
-        let max_fold = max_fold();
         let sum_idents = plans
             .iter()
             .map(|plan| format_ident!("__sum_{}", plan.ident))
@@ -546,9 +577,7 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
             quote!(#id: #coeff)
         });
 
-        // Each present member's engine-form entry `{ input_claim, coefficient,
-        // rounds }`, in declaration order. `BatchPrelude::new` folds these into
-        // the combined claim using the field's padding rule.
+        // Declaration order matches the sums and coefficients used to build the prelude.
         let member_pushes =
             plans
                 .iter()
@@ -611,9 +640,8 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
 
                 #(#sum_bindings)*
 
-                let mut __max_num_vars = 0usize;
-                let mut __max_degree = 0usize;
-                #(#max_fold)*
+                let __degrees = self.degree_schedule()?;
+                let __max_num_vars = __degrees.num_rounds();
 
                 let mut __input_claims = ::std::vec::Vec::new();
                 #(#sum_collects)*
@@ -628,7 +656,8 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                 #(#member_pushes)*
 
                 ::core::result::Result::Ok((
-                    ::jolt_sumcheck::BatchPrelude::new(__members, __max_num_vars, __max_degree),
+                    ::jolt_sumcheck::BatchPrelude::try_new_scheduled(__members, __degrees)
+                        .map_err(#sumcheck_error)?,
                     __coefficients,
                 ))
             }
@@ -645,7 +674,7 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
     let verify_clear_method = quote! {
         /// Run the clear-path batched verification in one call: `begin_batch`
         /// (with a clear recorder, so the claim absorbs are appended), the
-        /// single-instance `SumcheckProof::verify_compressed_boolean`,
+        /// single-instance `SumcheckProof::verify_compressed_scheduled`,
         /// [`Self::derive_opening_points`] at the reduced point, then the
         /// [`Self::expected_final_claim`] equality check (attributed to `stage`
         /// on mismatch). Returns the produced opening points.
@@ -674,16 +703,12 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                 self.begin_batch(inputs, challenges, &mut __recorder, transcript)?;
 
             let __reduction = proof
-                .verify_compressed_boolean(
-                    __batch.max_num_vars,
-                    __batch.max_degree,
+                .verify_compressed_scheduled(
+                    __batch.degree_schedule(),
                     __batch.claimed_sum,
                     transcript,
                 )
-                .map_err(|error| #krate::VerifierError::StageClaimSumcheckFailed {
-                    stage: #base_lit.to_string(),
-                    reason: error.to_string(),
-                })?;
+                .map_err(#sumcheck_error)?;
 
             let __output_points =
                 self.derive_opening_points(__reduction.point.as_slice(), input_points)?;
@@ -703,11 +728,6 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
         }
     };
 
-    // The ZK-path batched-verify driver: compute the combined `(max_num_vars,
-    // max_degree)`, draw the batching coefficients, then check committed consistency
-    // through `SumcheckProof::verify_committed_consistency_dims`. Committed proofs
-    // never reveal claim scalars, so no claimed sums are absorbed.
-    //
     // Soundness ordering: because the batching coefficients are squeezed here
     // (before the consistency rounds) and no claim scalars are absorbed, the
     // caller MUST have already absorbed commitments to those claim scalars into
@@ -715,8 +735,6 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
     // malicious prover could choose its claim openings adaptively after seeing
     // the batching challenge.
     let verify_zk_method = {
-        let max_fold = max_fold();
-
         // Draw one batching coefficient per present member (ZK path): no claimed sums
         // are absorbed, so only the coefficients are recorded, in declaration order.
         let coeff_draws_zk = plans.iter().map(|plan| {
@@ -749,8 +767,6 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                 __C: ::core::clone::Clone + ::jolt_transcript::Encoding,
                 __T: ::jolt_transcript::FieldTranscript<#f>,
             {
-                use #relations::ConcreteSumcheck as _;
-
                 if #uses_zero_extension {
                     return ::core::result::Result::Err(
                         #krate::VerifierError::ProtocolAxisUnimplemented {
@@ -760,25 +776,20 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                     );
                 }
 
-                let mut __max_num_vars = 0usize;
-                let mut __max_degree = 0usize;
-                #(#max_fold)*
+                let __degrees = self.degree_schedule()?;
 
                 let mut __batching_coefficients = ::std::vec::Vec::new();
                 #(#coeff_draws_zk)*
 
                 let __consistency = proof
-                    .verify_committed_consistency_dims(__max_num_vars, __max_degree, transcript)
-                    .map_err(|error| #krate::VerifierError::StageClaimSumcheckFailed {
-                        stage: #base_lit.to_string(),
-                        reason: error.to_string(),
-                    })?;
+                    .verify_committed_consistency_scheduled(&__degrees, transcript)
+                    .map_err(#sumcheck_error)?;
 
                 ::core::result::Result::Ok(::jolt_sumcheck::BatchedCommittedSumcheckConsistency {
                     consistency: __consistency,
                     batching_coefficients: __batching_coefficients,
-                    max_num_vars: __max_num_vars,
-                    max_degree: __max_degree,
+                    max_num_vars: __degrees.num_rounds(),
+                    max_degree: __degrees.max_degree(),
                 })
             }
         }
@@ -1284,6 +1295,7 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
         impl<#f: ::jolt_field::JoltField> #name<#f> {
             #draw_challenges_method
 
+            #degree_schedule_method
             #begin_batch_method
             #verify_clear_method
             #verify_zk_method

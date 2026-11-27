@@ -53,8 +53,14 @@ pub trait SymbolicSumcheck {
     /// The sumcheck round count, derived from [`Shape`](Self::Shape).
     fn rounds(&self) -> usize;
 
-    /// The per-round degree bound, derived from [`Shape`](Self::Shape).
+    /// The largest round degree bound, derived from [`Shape`](Self::Shape).
     fn degree(&self) -> usize;
+
+    /// The degree bound for this relation's own round `round` in `0..rounds()`.
+    /// This bound must be at most [`degree`](Self::degree).
+    fn round_degree(&self, _round: usize) -> usize {
+        self.degree()
+    }
 
     fn input_expression<F: Ring>(
         &self,

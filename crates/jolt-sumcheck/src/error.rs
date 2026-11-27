@@ -67,6 +67,24 @@ pub enum SumcheckError<F: Field> {
         rounds: usize,
     },
 
+    /// A member declared a local round above its own degree bound.
+    #[error("batch member {member}, round {round}: degree {got} exceeds member bound {max}")]
+    MemberRoundDegreeAboveBound {
+        member: usize,
+        round: usize,
+        got: usize,
+        max: usize,
+    },
+
+    /// The public batch dimensions disagree with its degree schedule.
+    #[error("batch declares {rounds} rounds at degree {degree}, but the schedule has {scheduled_rounds} rounds at maximum degree {scheduled_degree}")]
+    BatchScheduleMismatch {
+        rounds: usize,
+        degree: usize,
+        scheduled_rounds: usize,
+        scheduled_degree: usize,
+    },
+
     /// Adding one to the declared degree overflowed `usize`.
     #[error("sumcheck degree {degree} cannot be represented with its coefficient count")]
     DegreeOverflow { degree: usize },

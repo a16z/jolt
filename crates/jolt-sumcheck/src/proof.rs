@@ -3,6 +3,7 @@ use crate::{
     committed::{CommittedSumcheckConsistency, CommittedSumcheckProof},
     domain::{BooleanHypercube, SumcheckDomain},
     error::SumcheckError,
+    schedule::DegreeSchedule,
     verifier::SumcheckVerifier,
 };
 use jolt_field::Field;
@@ -35,7 +36,7 @@ pub struct ClearSumcheckProof<F: Field> {
 pub struct CompressedSumcheckProof<F: Field> {
     /// Boolean-hypercube round polynomials with the linear coefficient omitted.
     pub round_polynomials: Vec<CompressedPoly<F>>,
-    /// One proof-of-work nonce per round, as in [`ClearSumcheckProof`].
+    /// One proof-of-work nonce per round with positive difficulty, in round order.
     pub pow_nonces: Vec<u64>,
 }
 
@@ -163,6 +164,39 @@ impl<F: Field, C> SumcheckProof<F, C> {
         }
     }
 
+    /// Verifies a compressed Boolean-hypercube proof using the public
+    /// per-round degree bounds for the batch and its combined claim.
+    pub fn verify_compressed_scheduled<T>(
+        &self,
+        degrees: &DegreeSchedule,
+        claimed_sum: F,
+        transcript: &mut T,
+    ) -> Result<EvaluationClaim<F>, SumcheckError<F>>
+    where
+        F: Encoding,
+        T: FieldTranscript<F>,
+    {
+        match self {
+            Self::Clear(ClearProof::Compressed(proof)) => {
+                SumcheckVerifier::verify_compressed_scheduled(
+                    claimed_sum,
+                    degrees,
+                    proof,
+                    BooleanHypercube,
+                    transcript,
+                )
+            }
+            Self::Clear(ClearProof::Full(_)) => Err(SumcheckError::WrongProofEncoding {
+                expected: "compressed clear",
+                got: "full clear",
+            }),
+            Self::Committed(_) => Err(SumcheckError::WrongProofEncoding {
+                expected: "compressed clear",
+                got: "committed",
+            }),
+        }
+    }
+
     /// Checks public consistency for a committed sumcheck proof.
     ///
     /// This path intentionally takes only a [`SumcheckStatement`]. Committed
@@ -189,6 +223,41 @@ impl<F: Field, C> SumcheckProof<F, C> {
                 got: "compressed clear",
             }),
         }
+    }
+
+    /// Checks public consistency for a committed proof using the batch's
+    /// per-round degree bounds, then absorbs the committed output claims.
+    pub fn verify_committed_consistency_scheduled<T>(
+        &self,
+        degrees: &DegreeSchedule,
+        transcript: &mut T,
+    ) -> Result<CommittedSumcheckConsistency<F, C>, SumcheckError<F>>
+    where
+        T: FieldTranscript<F>,
+        C: Clone + Encoding,
+    {
+        let proof = match self {
+            Self::Committed(proof) => proof,
+            Self::Clear(ClearProof::Full(_)) => {
+                return Err(SumcheckError::WrongProofEncoding {
+                    expected: "committed",
+                    got: "full clear",
+                })
+            }
+            Self::Clear(ClearProof::Compressed(_)) => {
+                return Err(SumcheckError::WrongProofEncoding {
+                    expected: "committed",
+                    got: "compressed clear",
+                })
+            }
+        };
+        let consistency = SumcheckVerifier::verify_committed_round_consistency_scheduled(
+            degrees,
+            &proof.rounds,
+            transcript,
+        )?;
+        transcript.append(&proof.output_claims);
+        Ok(consistency)
     }
 
     /// [`verify_committed_consistency`](Self::verify_committed_consistency) taking the

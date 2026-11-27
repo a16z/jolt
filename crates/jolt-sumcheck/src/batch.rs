@@ -11,7 +11,7 @@
 
 use jolt_field::Field;
 
-use crate::SumcheckError;
+use crate::{DegreeSchedule, SumcheckError};
 
 /// One present batch member: its input claim (the member's initial running
 /// claim), its batching coefficient, its round count, and its activation
@@ -69,6 +69,7 @@ pub struct BatchPrelude<F> {
     pub claimed_sum: F,
     pub max_num_vars: usize,
     pub max_degree: usize,
+    pub(crate) degrees: DegreeSchedule,
 }
 
 impl<F> BatchMember<F> {
@@ -99,6 +100,41 @@ impl<F: Field> BatchPrelude<F> {
         max_degree: usize,
     ) -> Result<Self, SumcheckError<F>> {
         validate_batch_dimensions(&members, max_num_vars, max_degree)?;
+        Ok(Self::with_degrees(
+            members,
+            max_num_vars,
+            max_degree,
+            DegreeSchedule::uniform(max_num_vars, max_degree),
+        ))
+    }
+
+    /// Combine the members' claims using the batch's public per-round degree bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error for invalid member windows or degree bounds.
+    pub fn try_new_scheduled(
+        members: Vec<BatchMember<F>>,
+        degrees: DegreeSchedule,
+    ) -> Result<Self, SumcheckError<F>> {
+        let max_num_vars = degrees.num_rounds();
+        let max_degree = degrees.max_degree();
+        validate_batch_dimensions(&members, max_num_vars, max_degree)?;
+        degrees.validate()?;
+        Ok(Self::with_degrees(
+            members,
+            max_num_vars,
+            max_degree,
+            degrees,
+        ))
+    }
+
+    fn with_degrees(
+        members: Vec<BatchMember<F>>,
+        max_num_vars: usize,
+        max_degree: usize,
+        degrees: DegreeSchedule,
+    ) -> Self {
         let padding = PaddingRule::for_field();
         let claimed_sum = members
             .iter()
@@ -107,12 +143,18 @@ impl<F: Field> BatchPrelude<F> {
                     * padding.pad_input_claim(member.input_claim, max_num_vars - member.rounds)
             })
             .sum();
-        Ok(Self {
+        Self {
             members,
             claimed_sum,
             max_num_vars,
             max_degree,
-        })
+            degrees,
+        }
+    }
+
+    /// The public degree bound of each round, in batch round order.
+    pub fn degree_schedule(&self) -> &DegreeSchedule {
+        &self.degrees
     }
 
     /// Returns `λ` such that an honest member's final claim is `λ * g(r_W)`.
@@ -158,7 +200,20 @@ impl<F: Field> BatchPrelude<F> {
     }
 
     pub(crate) fn validate(&self) -> Result<(), SumcheckError<F>> {
-        validate_batch_dimensions(&self.members, self.max_num_vars, self.max_degree)
+        validate_batch_dimensions(&self.members, self.max_num_vars, self.max_degree)?;
+        let scheduled_rounds = self.degrees.num_rounds();
+        let scheduled_degree = self.degrees.max_degree();
+        if self.max_num_vars != scheduled_rounds
+            || (scheduled_rounds != 0 && self.max_degree != scheduled_degree)
+        {
+            return Err(SumcheckError::BatchScheduleMismatch {
+                rounds: self.max_num_vars,
+                degree: self.max_degree,
+                scheduled_rounds,
+                scheduled_degree,
+            });
+        }
+        self.degrees.validate()
     }
 }
 

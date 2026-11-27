@@ -132,9 +132,9 @@ fn verify_address_witness(
     let (batch, coefficients) =
         sumchecks.begin_batch(&input, &challenges, &mut recorder, &mut probe)?;
     let mut bindings = Vec::new();
-    for round in 0..batch.max_num_vars {
+    for (round, &degree) in batch.degree_schedule().degrees().iter().enumerate() {
         let samples: Vec<_> =
-            (0..4)
+            (0..=degree as u64)
                 .map(|sample| {
                     (0..1usize << (batch.max_num_vars - round - 1))
                         .map(|vertex| {
@@ -162,11 +162,7 @@ fn verify_address_witness(
                 })
                 .collect();
         let poly = UnivariatePoly::from_evals(&samples);
-        bindings.push(
-            recorder
-                .absorb_round(&poly, batch.max_degree, &mut probe)
-                .unwrap(),
-        );
+        bindings.push(recorder.absorb_round(&poly, degree, &mut probe).unwrap());
     }
     let proof = SumcheckProof::<Fr, Bn254G1>::from(recorder.finish(&[], &mut probe).unwrap().proof);
     let output_points = sumchecks

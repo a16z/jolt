@@ -4,8 +4,8 @@ use jolt_field::{Ext2, Field, FpExt4, Prime32Offset99, Prime64Offset59, Ring};
 use jolt_poly::UnivariatePoly;
 use jolt_sumcheck::{
     prove_batch, prove_uniskip_clear, BatchMember, BatchPrelude, BooleanHypercube,
-    CenteredIntegerDomain, ClearSumcheckRecorder, CompressedSumcheckProof, ProveRounds,
-    SequentialRounds, SumcheckClaim, SumcheckError, SumcheckProof, SumcheckRecorder,
+    CenteredIntegerDomain, ClearSumcheckRecorder, CompressedSumcheckProof, DegreeSchedule,
+    ProveRounds, SequentialRounds, SumcheckClaim, SumcheckError, SumcheckProof, SumcheckRecorder,
     SumcheckVerifier,
 };
 use jolt_transcript::{
@@ -123,15 +123,14 @@ where
     let mut recorder = ClearSumcheckRecorder::<F>::new();
     recorder.absorb_input_claims(&[input_claim], &mut prover_state);
     let coefficient = prover_state.challenge().unwrap();
-    let prelude = BatchPrelude::try_new(
+    let prelude = BatchPrelude::try_new_scheduled(
         vec![BatchMember {
             input_claim,
             coefficient,
             rounds: 2,
             offset: 0,
         }],
-        2,
-        2,
+        DegreeSchedule::uniform(2, 2),
     )
     .unwrap();
     let mut product = ProductOfAffines::new(left, right);
@@ -162,8 +161,9 @@ where
     verifier_transcript.append(&input_claim);
     let verifier_coefficient: F = verifier_transcript.challenge().unwrap();
     assert_eq!(verifier_coefficient, coefficient);
-    let reduced = SumcheckVerifier::verify_compressed(
-        &SumcheckClaim::new(2, 2, coefficient * input_claim),
+    let reduced = SumcheckVerifier::verify_compressed_scheduled(
+        coefficient * input_claim,
+        prelude.degree_schedule(),
         &proof,
         BooleanHypercube,
         &mut verifier_transcript,

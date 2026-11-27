@@ -11,6 +11,7 @@ use crate::error::SumcheckError;
 use crate::pow::RoundNonces;
 use crate::proof::CompressedSumcheckProof;
 use crate::round_proof::{append_compressed_round, ClearRound, RoundMessage};
+use crate::schedule::DegreeSchedule;
 
 pub struct SumcheckVerifier;
 
@@ -99,31 +100,108 @@ impl SumcheckVerifier {
         F: Field + Encoding,
         T: FieldTranscript<F>,
     {
-        if proof.round_polynomials.len() != claim.num_vars {
-            return Err(SumcheckError::WrongNumberOfRounds {
-                expected: claim.num_vars,
-                got: proof.round_polynomials.len(),
-            });
-        }
-        let pow = RoundNonces::new::<F, T>(claim.degree, claim.num_vars, &proof.pow_nonces)?;
         let BooleanHypercube = domain;
+        Self::check_round_count(claim.num_vars, proof.round_polynomials.len())?;
+        let pow = RoundNonces::new::<F, T>(claim.degree, claim.num_vars, &proof.pow_nonces)?;
+        Self::reduce_compressed(
+            claim.claimed_sum,
+            std::iter::repeat_n(claim.degree, claim.num_vars),
+            proof,
+            pow,
+            transcript,
+        )
+    }
 
-        let mut running_sum = claim.claimed_sum;
-        let mut challenges = Vec::with_capacity(claim.num_vars);
-
-        for (round, round_proof) in proof.round_polynomials.iter().enumerate() {
-            if round_proof.degree() > claim.degree {
-                return Err(SumcheckError::DegreeBoundExceeded {
-                    got: round_proof.degree(),
-                    max: claim.degree,
+    /// Verifies compressed Boolean-hypercube rounds using the public degree
+    /// schedule for the width checks and proof-of-work pricing. For a uniform
+    /// schedule, the prover can choose each round's width up to the bound.
+    /// Non-uniform schedules require exactly the scheduled widths.
+    pub fn verify_compressed_scheduled<F, T>(
+        claimed_sum: F,
+        degrees: &DegreeSchedule,
+        proof: &CompressedSumcheckProof<F>,
+        domain: BooleanHypercube,
+        transcript: &mut T,
+    ) -> Result<EvaluationClaim<F>, SumcheckError<F>>
+    where
+        F: Field + Encoding,
+        T: FieldTranscript<F>,
+    {
+        degrees.validate()?;
+        if degrees.is_uniform() {
+            let claim = SumcheckClaim {
+                num_vars: degrees.num_rounds(),
+                degree: degrees.max_degree(),
+                claimed_sum,
+            };
+            return Self::verify_compressed(&claim, proof, domain, transcript);
+        }
+        let BooleanHypercube = domain;
+        Self::check_round_count(degrees.num_rounds(), proof.round_polynomials.len())?;
+        for (round, (poly, &degree)) in proof
+            .round_polynomials
+            .iter()
+            .zip(degrees.degrees())
+            .enumerate()
+        {
+            Self::check_compressed_width(round, poly.degree(), degree)?;
+            if poly.degree() != degree {
+                return Err(SumcheckError::WrongRoundWidth {
+                    round,
+                    expected: degree,
+                    got: poly.degree(),
                 });
             }
-            let coeffs = round_proof.coeffs_except_linear_term();
-            if coeffs.is_empty() {
-                return Err(SumcheckError::CompressedPolynomialTooShort { round, got: 0 });
-            }
+        }
+        let pow = RoundNonces::scheduled::<F, T>(degrees.degrees(), &proof.pow_nonces)?;
+        Self::reduce_compressed(
+            claimed_sum,
+            degrees.degrees().iter().copied(),
+            proof,
+            pow,
+            transcript,
+        )
+    }
 
-            // The count word: the prover chooses the degree up to the bound.
+    fn check_round_count<F: Field>(expected: usize, got: usize) -> Result<(), SumcheckError<F>> {
+        if expected != got {
+            return Err(SumcheckError::WrongNumberOfRounds { expected, got });
+        }
+        Ok(())
+    }
+
+    fn check_compressed_width<F: Field>(
+        round: usize,
+        got: usize,
+        max: usize,
+    ) -> Result<(), SumcheckError<F>> {
+        if got > max {
+            return Err(SumcheckError::DegreeBoundExceeded { got, max });
+        }
+        if got == 0 {
+            return Err(SumcheckError::CompressedPolynomialTooShort { round, got });
+        }
+        Ok(())
+    }
+
+    fn reduce_compressed<F, T>(
+        mut running_sum: F,
+        degrees: impl Iterator<Item = usize>,
+        proof: &CompressedSumcheckProof<F>,
+        pow: RoundNonces<'_>,
+        transcript: &mut T,
+    ) -> Result<EvaluationClaim<F>, SumcheckError<F>>
+    where
+        F: Field + Encoding,
+        T: FieldTranscript<F>,
+    {
+        let mut challenges = Vec::with_capacity(proof.round_polynomials.len());
+        for (round, (round_proof, degree)) in
+            proof.round_polynomials.iter().zip(degrees).enumerate()
+        {
+            let coeffs = round_proof.coeffs_except_linear_term();
+            Self::check_compressed_width(round, coeffs.len(), degree)?;
+
             append_compressed_round(transcript, coeffs);
             pow.check(round, transcript)?;
             let r: F = transcript.challenge()?;
@@ -149,21 +227,51 @@ impl SumcheckVerifier {
         T: FieldTranscript<F>,
         C: Clone + Encoding,
     {
-        if round_proofs.len() != statement.num_vars {
-            return Err(SumcheckError::WrongNumberOfRounds {
-                expected: statement.num_vars,
-                got: round_proofs.len(),
-            });
-        }
+        Self::check_round_count(statement.num_vars, round_proofs.len())?;
+        Self::verify_committed_rounds(
+            std::iter::repeat_n(statement.degree, statement.num_vars),
+            round_proofs,
+            transcript,
+        )
+    }
+
+    /// Checks committed rounds against their public per-round degree bounds
+    /// and derives their challenges. The transcript must support committed
+    /// proofs without proof-of-work nonces.
+    pub fn verify_committed_round_consistency_scheduled<F, T, C>(
+        degrees: &DegreeSchedule,
+        round_proofs: &[CommittedRound<C>],
+        transcript: &mut T,
+    ) -> Result<CommittedSumcheckConsistency<F, C>, SumcheckError<F>>
+    where
+        F: Field,
+        T: FieldTranscript<F>,
+        C: Clone + Encoding,
+    {
+        degrees.validate()?;
+        Self::check_round_count(degrees.num_rounds(), round_proofs.len())?;
+        Self::verify_committed_rounds(degrees.degrees().iter().copied(), round_proofs, transcript)
+    }
+
+    fn verify_committed_rounds<F, T, C>(
+        degrees: impl Iterator<Item = usize>,
+        round_proofs: &[CommittedRound<C>],
+        transcript: &mut T,
+    ) -> Result<CommittedSumcheckConsistency<F, C>, SumcheckError<F>>
+    where
+        F: Field,
+        T: FieldTranscript<F>,
+        C: Clone + Encoding,
+    {
         // Committed proofs carry no proof-of-work nonces.
         require_no_pow(T::challenge_set()).map_err(|_| SumcheckError::NeedsProofOfWork)?;
 
-        let mut rounds = Vec::with_capacity(statement.num_vars);
-        for round_proof in round_proofs {
-            if round_proof.degree() > statement.degree {
+        let mut rounds = Vec::with_capacity(round_proofs.len());
+        for (round_proof, degree) in round_proofs.iter().zip(degrees) {
+            if round_proof.degree() > degree {
                 return Err(SumcheckError::DegreeBoundExceeded {
                     got: round_proof.degree(),
-                    max: statement.degree,
+                    max: degree,
                 });
             }
 

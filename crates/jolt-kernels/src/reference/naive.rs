@@ -451,7 +451,7 @@ mod tests {
     use jolt_field::{Fr, JoltField, Ring};
     use jolt_poly::{BindingOrder, EqPolynomial, Polynomial};
     use jolt_sumcheck::{
-        prove_batch, BatchMember, BatchPrelude, ClearSumcheckRecorder, ProveRounds,
+        prove_batch, BatchMember, BatchPrelude, ClearSumcheckRecorder, DegreeSchedule, ProveRounds,
         SequentialRounds, SumcheckProof, SumcheckRecorder,
     };
     use jolt_transcript::{prover_transcript, Blake2b512, FieldTranscript, Transcript};
@@ -666,16 +666,16 @@ mod tests {
         let mut recorder = ClearSumcheckRecorder::<Fr>::new();
         recorder.absorb_input_claims(&[input_claim], &mut prover_state);
         let coefficient: Fr = prover_state.challenge().unwrap();
-        let prelude = BatchPrelude::new(
+        let prelude = BatchPrelude::try_new_scheduled(
             vec![BatchMember {
                 input_claim,
                 coefficient,
                 rounds: ROUNDS,
                 offset: 0,
             }],
-            ROUNDS,
-            relation.degree(),
-        );
+            DegreeSchedule::uniform(ROUNDS, relation.degree()),
+        )
+        .unwrap();
 
         let mut naive = NaiveSumcheckProver::new(
             &ProverInputs {
@@ -744,9 +744,8 @@ mod tests {
         verifier_transcript.append(&verifier_input_claim);
         let verifier_coefficient: Fr = verifier_transcript.challenge().unwrap();
         let reduction = SumcheckProof::<Fr, Fr>::from(recorded.proof)
-            .verify_compressed_boolean(
-                ROUNDS,
-                verifier_relation.degree(),
+            .verify_compressed_scheduled(
+                &DegreeSchedule::uniform(ROUNDS, verifier_relation.degree()),
                 verifier_coefficient * verifier_input_claim,
                 &mut verifier_transcript,
             )
@@ -784,16 +783,16 @@ mod tests {
         let claimed_sum = brute_force_sum(&opening_tables, &derived_tables, gamma);
 
         let coefficient: Fr = transcript.challenge().unwrap();
-        let prelude = BatchPrelude::new(
+        let prelude = BatchPrelude::try_new_scheduled(
             vec![BatchMember {
                 input_claim: claimed_sum,
                 coefficient,
                 rounds: ROUNDS,
                 offset: 0,
             }],
-            ROUNDS,
-            relation.degree(),
-        );
+            DegreeSchedule::uniform(ROUNDS, relation.degree()),
+        )
+        .unwrap();
         let mut recorder = ClearSumcheckRecorder::<Fr>::new();
         let inputs = ToyInputs {
             total: claimed_sum,

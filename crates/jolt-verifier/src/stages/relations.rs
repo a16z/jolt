@@ -131,6 +131,14 @@ where
         self.symbolic().degree()
     }
 
+    /// The declared degree bounds in the instance's round order.
+    fn round_degrees(&self) -> Vec<usize> {
+        let symbolic = self.symbolic();
+        (0..self.rounds())
+            .map(|round| symbolic.round_degree(round))
+            .collect()
+    }
+
     /// Draw this instance's own (instance-private) Fiat-Shamir challenges from the
     /// transcript, in the exact order the stage's inline draw uses. Batch-level
     /// coefficients and the shared binding vector are NOT drawn here.
@@ -1287,6 +1295,19 @@ mod begin_batch_tests {
             left_lookup_operand: fr(3),
             right_lookup_operand: fr(5),
         }
+    }
+
+    #[test]
+    fn degree_schedule_uses_member_activation_offsets() {
+        let sumchecks = HeadFixtureSumchecks::<Fr> {
+            instruction_read_raf: InstructionReadRaf::new(
+                InstructionReadRafDimensions::try_from((2, 3, 3)).unwrap(),
+            ),
+            registers_val_evaluation: Some(RegistersValEvaluation::new(TraceDimensions::new(6))),
+        };
+
+        let schedule = sumchecks.degree_schedule().unwrap();
+        assert_eq!(schedule.degrees(), &[3, 5, 5, 5, 5, 5]);
     }
 
     /// `begin_batch` with a clear recorder must reproduce the exact head

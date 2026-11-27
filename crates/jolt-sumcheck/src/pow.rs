@@ -8,11 +8,8 @@
 //! `grind_bits_for_loss(d, T::challenge_set(), SECURITY_BITS)`, where
 //! `T::challenge_set()` is the [`FieldTranscript`] challenge set for `F`.
 //!
-//! `d` is always the verifier's degree bound for the claim or statement, never
-//! a degree the prover declares, so the difficulty is fixed by the protocol
-//! parameters and the proof cannot lower it. The nonces sit in the proof as a
-//! plain list next to the round messages: one per round when the difficulty
-//! is positive, none when it is zero.
+//! The public degree bound for each round determines its difficulty. The proof
+//! lists one nonce for each round with positive difficulty, in round order.
 //!
 //! Only clear proofs grind. Committed (zero-knowledge) proofs run over BN254,
 //! whose challenges need no proof of work, and check that with
@@ -42,8 +39,13 @@ pub fn round_pow_bits<F: Field, T: FieldTranscript<F>>(
 
 /// The verifier's view of a proof's round nonces, checked for count up front.
 pub(crate) struct RoundNonces<'a> {
-    bits: u32,
+    pricing: NoncePricing,
     nonces: &'a [u64],
+}
+
+enum NoncePricing {
+    Uniform(u32),
+    Scheduled(Vec<(u32, usize)>),
 }
 
 impl<'a> RoundNonces<'a> {
@@ -56,13 +58,39 @@ impl<'a> RoundNonces<'a> {
     ) -> Result<Self, SumcheckError<F>> {
         let bits = round_pow_bits::<F, T>(degree)?;
         let expected = if bits == 0 { 0 } else { rounds };
+        Self::with_pricing(NoncePricing::Uniform(bits), expected, nonces)
+    }
+
+    /// Accepts one nonce for each scheduled round with positive difficulty.
+    pub(crate) fn scheduled<F: Field, T: FieldTranscript<F>>(
+        degrees: &[usize],
+        nonces: &'a [u64],
+    ) -> Result<Self, SumcheckError<F>> {
+        let mut expected = 0;
+        let pricing = degrees
+            .iter()
+            .map(|&degree| {
+                let bits = round_pow_bits::<F, T>(degree)?;
+                let index = expected;
+                expected += usize::from(bits > 0);
+                Ok((bits, index))
+            })
+            .collect::<Result<_, SumcheckError<F>>>()?;
+        Self::with_pricing(NoncePricing::Scheduled(pricing), expected, nonces)
+    }
+
+    fn with_pricing<F: Field>(
+        pricing: NoncePricing,
+        expected: usize,
+        nonces: &'a [u64],
+    ) -> Result<Self, SumcheckError<F>> {
         if nonces.len() != expected {
             return Err(SumcheckError::WrongNumberOfPowNonces {
                 expected,
                 got: nonces.len(),
             });
         }
-        Ok(Self { bits, nonces })
+        Ok(Self { pricing, nonces })
     }
 
     /// Checks round `round`'s nonce against the transcript, after the round
@@ -72,8 +100,19 @@ impl<'a> RoundNonces<'a> {
         round: usize,
         transcript: &mut T,
     ) -> Result<(), SumcheckError<F>> {
+        let (bits, index) = match &self.pricing {
+            NoncePricing::Uniform(bits) => (*bits, round),
+            NoncePricing::Scheduled(rounds) => *rounds
+                .get(round)
+                .ok_or(SumcheckError::ProofOfWorkRejected { round })?,
+        };
+        let nonce = if bits > 0 {
+            self.nonces.get(index).copied()
+        } else {
+            None
+        };
         transcript
-            .check_public_grind(self.bits, self.nonces.get(round).copied())
+            .check_public_grind(bits, nonce)
             .map_err(|_| SumcheckError::ProofOfWorkRejected { round })
     }
 }

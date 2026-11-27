@@ -1266,6 +1266,7 @@ fn prove_batch_rejects_zero_max_degree() {
     use crate::batch::{BatchMember, BatchPrelude};
     use crate::prover::{prove_batch, ProveRounds, SequentialRounds};
     use crate::recorder::ClearSumcheckRecorder;
+    use crate::DegreeSchedule;
 
     let sum = F::from_u64(42);
     let mut member = DenseMember::with_sum(2, sum, 7);
@@ -1279,6 +1280,7 @@ fn prove_batch_rejects_zero_max_degree() {
         claimed_sum: sum,
         max_num_vars: 2,
         max_degree: 0,
+        degrees: DegreeSchedule::uniform(2, 0),
     };
     let mut members: Vec<&mut dyn ProveRounds<F>> = vec![&mut member];
     let mut transcript =
