@@ -1,20 +1,20 @@
 #![expect(clippy::unwrap_used, reason = "tests")]
 
-#[cfg(feature = "parallel")]
+#[cfg(all(feature = "parallel", target_has_atomic = "64"))]
 use super::search_parallel_suffix as search_suffix;
-#[cfg(feature = "parallel")]
+#[cfg(all(feature = "parallel", target_has_atomic = "64"))]
 use super::search_parallel_with_pool;
-#[cfg(not(feature = "parallel"))]
+#[cfg(not(all(feature = "parallel", target_has_atomic = "64")))]
 use super::{sequential, Candidates};
 use super::{SpongePow, CHECK_BYTES};
 use crate::MAX_POW_BITS;
-#[cfg(feature = "parallel")]
+#[cfg(all(feature = "parallel", target_has_atomic = "64"))]
 use rayon::ThreadPoolBuilder;
 use std::ops::RangeInclusive;
-#[cfg(feature = "parallel")]
+#[cfg(all(feature = "parallel", target_has_atomic = "64"))]
 use std::{cell::Cell, io, sync::OnceLock};
 
-#[cfg(not(feature = "parallel"))]
+#[cfg(not(all(feature = "parallel", target_has_atomic = "64")))]
 fn search_suffix(pow: SpongePow, candidates: &impl Candidates, first: u64) -> Option<u64> {
     sequential(pow, candidates, first, pow.last_nonce())
 }
@@ -57,17 +57,17 @@ fn assert_canonical_bounds() {
 
 #[test]
 fn sequential_suffix_respects_canonical_bounds() {
-    #[cfg(feature = "parallel")]
+    #[cfg(all(feature = "parallel", target_has_atomic = "64"))]
     ThreadPoolBuilder::new()
         .num_threads(1)
         .build()
         .unwrap()
         .install(assert_canonical_bounds);
-    #[cfg(not(feature = "parallel"))]
+    #[cfg(not(all(feature = "parallel", target_has_atomic = "64")))]
     assert_canonical_bounds();
 }
 
-#[cfg(feature = "parallel")]
+#[cfg(all(feature = "parallel", target_has_atomic = "64"))]
 #[test]
 fn parallel_suffix_respects_canonical_bounds() {
     ThreadPoolBuilder::new()
@@ -77,7 +77,7 @@ fn parallel_suffix_respects_canonical_bounds() {
         .install(assert_canonical_bounds);
 }
 
-#[cfg(feature = "parallel")]
+#[cfg(all(feature = "parallel", target_has_atomic = "64"))]
 #[test]
 fn failed_pool_startup_is_cached_and_searches_serially() {
     let pow = SpongePow::new(10).unwrap();

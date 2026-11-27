@@ -109,10 +109,10 @@ pub trait ProverTranscript: Transcript {
 /// Parallel proof-of-work search for transcripts with a `Sync` public sponge.
 ///
 /// The parallel methods select the same least nonce as the serial methods.
-/// They use a sequential search for small difficulties or when worker
-/// threads are unavailable. Outside a Rayon pool, they use a separate cached
-/// pool. If its first startup fails, later calls outside Rayon use serial
-/// search as well.
+/// They use a sequential search for small difficulties, when worker threads
+/// are unavailable, or on targets without native 64-bit atomics. Outside a
+/// Rayon pool, they use a separate cached pool. If its first startup fails,
+/// later calls outside Rayon use serial search as well.
 ///
 /// Each trial must replay independently from a cloned public sponge and
 /// produce the same bytes on any worker.

@@ -24,7 +24,11 @@ impl DuplexSpongeInterface for ExternalSponge {
     }
 
     fn squeeze(&mut self, output: &mut [u8]) -> &mut Self {
-        #[cfg(all(feature = "prover-grinding", feature = "parallel"))]
+        #[cfg(all(
+            feature = "prover-grinding",
+            feature = "parallel",
+            target_has_atomic = "64"
+        ))]
         workers::record_squeeze();
         let _ = self.0.squeeze(output);
         self
@@ -204,7 +208,11 @@ fn external_sponge_parallel_grind_matches_sequential() {
     }
 }
 
-#[cfg(all(feature = "prover-grinding", feature = "parallel"))]
+#[cfg(all(
+    feature = "prover-grinding",
+    feature = "parallel",
+    target_has_atomic = "64"
+))]
 mod workers {
     use super::{protocol_tag, prover_transcript, Challenge, ExternalSponge, FieldTranscript};
     use rayon::ThreadPoolBuilder;
@@ -231,12 +239,18 @@ mod workers {
             let first = *seen == 0;
             *seen |= 1 << rayon::current_thread_index().unwrap();
             if first {
-                // Give another worker a chance to claim trials even when the
-                // first candidate passes. A serial regression can still finish.
-                let _wait = workers
+                // Require a second worker before the first trial can finish
+                // and the caller can replay the winning nonce.
+                let (seen, _) = workers
                     .changed
                     .wait_timeout_while(seen, Duration::from_secs(5), |seen| seen.count_ones() < 2)
                     .unwrap();
+                let multiple_workers = seen.count_ones() > 1;
+                drop(seen);
+                assert!(
+                    multiple_workers,
+                    "no second worker entered the nonce search"
+                );
             } else {
                 workers.changed.notify_one();
             }
@@ -261,7 +275,7 @@ mod workers {
         let nonce = pool
             .install(|| FieldTranscript::<Challenge>::grind_public_nonce(&mut prover, 13).unwrap());
         assert!(nonce.is_some());
-        assert!(workers.seen.lock().unwrap().count_ones() > 1);
+        assert_ne!(*workers.seen.lock().unwrap(), 0, "no nonce trial observed");
     }
 }
 

@@ -1,13 +1,13 @@
 //! Bounded least-nonce search over a prepared public sponge.
 
 use super::{SpongePow, CHECK_BYTES};
-#[cfg(feature = "parallel")]
+#[cfg(all(feature = "parallel", target_has_atomic = "64"))]
 use rayon::prelude::{IntoParallelIterator, ParallelIterator};
-#[cfg(feature = "parallel")]
+#[cfg(all(feature = "parallel", target_has_atomic = "64"))]
 use rayon::{ThreadPool, ThreadPoolBuildError, ThreadPoolBuilder};
-#[cfg(feature = "parallel")]
+#[cfg(all(feature = "parallel", target_has_atomic = "64"))]
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(feature = "parallel")]
+#[cfg(all(feature = "parallel", target_has_atomic = "64"))]
 use std::sync::OnceLock;
 
 pub(super) trait Candidates {
@@ -29,10 +29,17 @@ pub(super) fn search_parallel(
     pow: SpongePow,
     candidates: &(impl Candidates + Sync),
 ) -> Option<u64> {
-    search_parallel_suffix(pow, candidates, 0)
+    #[cfg(target_has_atomic = "64")]
+    {
+        search_parallel_suffix(pow, candidates, 0)
+    }
+    #[cfg(not(target_has_atomic = "64"))]
+    {
+        search(pow, candidates)
+    }
 }
 
-#[cfg(feature = "parallel")]
+#[cfg(all(feature = "parallel", target_has_atomic = "64"))]
 fn search_parallel_suffix(
     pow: SpongePow,
     candidates: &(impl Candidates + Sync),
@@ -46,7 +53,7 @@ fn search_parallel_suffix(
     })
 }
 
-#[cfg(feature = "parallel")]
+#[cfg(all(feature = "parallel", target_has_atomic = "64"))]
 fn search_parallel_with_pool(
     pow: SpongePow,
     candidates: &(impl Candidates + Sync),
@@ -84,11 +91,11 @@ fn sequential(pow: SpongePow, candidates: &impl Candidates, first: u64, last: u6
 }
 
 // Keep writes to the claim counter off the cache line used to prune claims.
-#[cfg(feature = "parallel")]
+#[cfg(all(feature = "parallel", target_has_atomic = "64"))]
 #[repr(align(128))]
 struct Counter(AtomicU64);
 
-#[cfg(feature = "parallel")]
+#[cfg(all(feature = "parallel", target_has_atomic = "64"))]
 fn pooled(
     pow: SpongePow,
     candidates: &(impl Candidates + Sync),
