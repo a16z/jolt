@@ -3,8 +3,9 @@
 //! The verifier composes the ordinary Jolt protocol with optional protocol
 //! extensions (today: field-inline). Diagnostics and reporting surfaces that
 //! outlive a single relation carry these composites so they can name ids from
-//! either family without collapsing the namespaces in jolt-claims.
+//! multiple families while preserving each family's namespace.
 
+use jolt_claims::protocols::composed::ExternalId;
 use jolt_claims::protocols::field_inline::{
     FieldInlineChallengeId, FieldInlineDerivedId, FieldInlineRelationId,
 };
@@ -32,6 +33,8 @@ impl From<FieldInlineRelationId> for VerifierRelationId {
 pub enum VerifierDerivedId {
     Jolt(JoltDerivedId),
     FieldInline(FieldInlineDerivedId),
+    /// A derived value from a family that follows the [`ExternalId`] contract.
+    External(ExternalId),
 }
 
 impl From<JoltDerivedId> for VerifierDerivedId {
@@ -50,6 +53,8 @@ impl From<FieldInlineDerivedId> for VerifierDerivedId {
 pub enum VerifierChallengeId {
     Jolt(JoltChallengeId),
     FieldInline(FieldInlineChallengeId),
+    /// A challenge from a family that follows the [`ExternalId`] contract.
+    External(ExternalId),
 }
 
 impl From<JoltChallengeId> for VerifierChallengeId {
