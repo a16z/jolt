@@ -123,19 +123,16 @@ pub struct Proved<F: JoltField, S: StageProver<F>, P> {
     pub final_claim: F,
 }
 
-/// Instrumentation-only [`ProveRounds`] shim: the generated driver wraps
-/// each member's kernel so every `prove_round` call runs inside a fresh
-/// tracing span named `<Relation>::prove_round` and the terminal
-/// `finish_rounds` call inside `<Relation>::finish_rounds`, attributing the
-/// engine's batched round-loop time per member in a Perfetto timeline
-/// (`finish_rounds` nests directly under `prove_batch` rather than a
-/// `sumcheck_round`, so the distinct label keeps the per-label buckets
-/// self-describing). The delegation is transparent — zero behavior change;
-/// the driver reaches the kernel itself through [`inner`](Self::inner) for
-/// extraction and parking.
+/// Delegates [`ProveRounds`] to a boxed kernel with caller-supplied tracing
+/// spans. Each round computation or acknowledgement enters a span from
+/// [`Self::round_span`]. Each terminal bind or acknowledgement enters a span
+/// from [`Self::finish_span`].
 pub struct SpannedRounds<K, SR, SF> {
+    /// The wrapped kernel, available for operations such as claim extraction.
     pub inner: K,
+    /// Creates the span for a round callback.
     pub round_span: SR,
+    /// Creates the span for a terminal callback.
     pub finish_span: SF,
 }
 

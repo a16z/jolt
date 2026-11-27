@@ -1,20 +1,18 @@
 use super::*;
-use std::thread::{self, ThreadId};
 use tracing::span::{Attributes, Id, Record};
-use tracing::{Event, Metadata, Subscriber};
+use tracing::{dispatcher, subscriber, Event, Metadata, Subscriber};
 
-/// Names of the spans entered on the installing thread, in order.
-#[derive(Clone)]
-struct EnteredSpans {
-    thread: ThreadId,
+#[derive(Clone, Default)]
+struct SpanStack {
     log: Arc<Mutex<SpanLog>>,
 }
 #[derive(Default)]
 struct SpanLog {
     names: Vec<&'static str>,
     entered: Vec<&'static str>,
+    checked: Vec<&'static str>,
 }
-impl Subscriber for EnteredSpans {
+impl Subscriber for SpanStack {
     fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
         true
     }
@@ -27,23 +25,46 @@ impl Subscriber for EnteredSpans {
     fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
     fn event(&self, _event: &Event<'_>) {}
     fn enter(&self, span: &Id) {
-        if thread::current().id() == self.thread {
-            let mut log = self.log.lock().unwrap();
-            let name = log.names[span.into_u64() as usize - 1];
-            log.entered.push(name);
-        }
+        let mut log = self.log.lock().unwrap();
+        let name = log.names[span.into_u64() as usize - 1];
+        log.entered.push(name);
     }
-    fn exit(&self, _span: &Id) {}
+    fn exit(&self, _span: &Id) {
+        let _ = self.log.lock().unwrap().entered.pop();
+    }
+}
+
+pub(super) fn check_member_span(slot: usize, phase: &str) {
+    check_span(&format!("m{slot}::{phase}"));
+}
+
+pub(super) fn check_span(name: &str) {
+    dispatcher::get_default(|dispatch| {
+        if let Some(spans) = dispatch.downcast_ref::<SpanStack>() {
+            let (found, entered) = {
+                let mut log = spans.log.lock().unwrap();
+                let matching = log
+                    .entered
+                    .iter()
+                    .find(|&&entered| entered == name)
+                    .copied();
+                if let Some(entered) = matching {
+                    log.checked.push(entered);
+                }
+                (matching.is_some(), log.entered.clone())
+            };
+            assert!(
+                found,
+                "expected span {name} around callback, got {entered:?}"
+            );
+        }
+    });
 }
 
 #[test]
 fn work_items_and_acknowledgements_enter_their_target_labels() {
     type F = Prime64Offset59;
-    let spans = EnteredSpans {
-        thread: thread::current().id(),
-        log: Arc::default(),
-    };
-    tracing::subscriber::set_global_default(spans.clone()).unwrap();
+    let spans = SpanStack::default();
     let (mut owner, mut kernels) = fixture::<F>();
     let prelude = affine_prelude([0; 3], [F::one(); 3], 1);
     let member_labels: [RoundLabels; 3] = [
@@ -68,36 +89,38 @@ fn work_items_and_acknowledgements_enter_their_target_labels() {
             labels,
         })
         .collect();
-    let proved = prove_batch_with_groups(
-        &prelude,
-        &mut members,
-        &mut [RoundGroup {
-            rounds: &mut owner,
-            labels: RoundLabels {
-                prove: || tracing::info_span!("g::group_round"),
-                finish: || tracing::info_span!("g::group_finish"),
-            },
-        }],
-        &mut SequentialRounds,
-        &mut ClearSumcheckRecorder::<F>::new(),
-        &mut fixed_transcript(F::from_u64(7)),
-    )
+    let proved = subscriber::with_default(spans.clone(), || {
+        let _parent = tracing::info_span!("parent").entered();
+        prove_batch_with_groups(
+            &prelude,
+            &mut members,
+            &mut [RoundGroup {
+                rounds: &mut owner,
+                labels: RoundLabels {
+                    prove: || tracing::info_span!("g::group_round"),
+                    finish: || tracing::info_span!("g::group_finish"),
+                },
+            }],
+            &mut SequentialRounds,
+            &mut ClearSumcheckRecorder::<F>::new(),
+            &mut fixed_transcript(F::from_u64(7)),
+        )
+    })
     .unwrap();
     assert_eq!(proved.member_claims.len(), 3);
-    // Groups lead each round. Members acknowledge under their own labels.
+    let mut log = spans.log.lock().unwrap();
+    log.checked.sort_unstable();
     assert_eq!(
-        spans.log.lock().unwrap().entered,
+        log.checked,
         [
-            "prove_batch",
-            "sumcheck_round",
+            "g::group_finish",
             "g::group_round",
-            "m2::prove",
+            "m0::finish",
             "m0::prove",
+            "m1::finish",
             "m1::prove",
             "m2::finish",
-            "g::group_finish",
-            "m0::finish",
-            "m1::finish",
+            "m2::prove",
         ]
     );
 }

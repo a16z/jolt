@@ -36,7 +36,7 @@ use crate::round_proof::RoundMessage;
 
 mod rounds;
 use rounds::trim_round_polynomial;
-pub use rounds::GroupedRoundsRegistration as RoundGroup;
+pub use rounds::RoundGroup;
 
 /// Identifies one round-group owner by address. Call `default()` for each new
 /// owner. The owner returns its key from [`GroupedRounds::key`] and its members
@@ -142,9 +142,11 @@ pub trait GroupedRounds<F: Field>: Send {
 /// previous active round's challenge together with the current round's message
 /// request, so a backend can bind and evaluate in a single pass over its
 /// tables instead of a bind-write pass followed by an eval-read pass. The
-/// engine threads the challenge bookkeeping: `bind` is `None` exactly on the
-/// member's first active round, and the final active round's challenge arrives
-/// through the terminal [`finish_rounds`](Self::finish_rounds).
+/// engine supplies `None` as the first active round's `bind`. With local
+/// dispatch, an individual member receives the final challenge through
+/// [`Self::finish_rounds`]. A group handles its members' binds. The members
+/// receive [`Self::accept_group_round`] and [`Self::accept_group_finish`] for
+/// their local bookkeeping.
 ///
 /// `Err` is the kernel's error. The batched engine uses the default
 /// [`SumcheckError`]; [`prove_single`](crate::prove_single) takes any error
@@ -165,9 +167,10 @@ pub trait ProveRounds<F: Field, Err = SumcheckError<F>> {
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, Err>;
 
-    /// Bind the member's final active round's challenge. Called once by the
-    /// engine after the batch's round loop, for every member that was ever
-    /// active; the member is fully bound afterwards.
+    /// Bind the member's final active round's challenge. After the batch's
+    /// round loop, local dispatch calls this once for each individual member
+    /// that was active. Grouped members receive [`Self::accept_group_finish`]
+    /// after the group binds their final challenge.
     fn finish_rounds(&mut self, bind: F) -> Result<(), Err>;
 
     /// The member's round group, requested once per batch. An advertised
@@ -193,22 +196,19 @@ pub trait ProveRounds<F: Field, Err = SumcheckError<F>> {
     }
 }
 
-/// What a scheduled work item computes: an individual member or a configured group.
-pub enum WorkTarget<'a, F: Field> {
+enum WorkTarget<'a, F: Field> {
     Member {
         index: usize,
         rounds: &'a mut dyn ProveRounds<F>,
     },
     Group {
-        /// Declaration position of the group's first member.
         first_member: usize,
         rounds: &'a mut dyn GroupedRounds<F>,
     },
 }
 
 impl<F: Field> WorkTarget<'_, F> {
-    /// Identifies the target by its declaration position.
-    pub fn id(&self) -> RoundTarget {
+    fn id(&self) -> RoundTarget {
         match self {
             Self::Member { index, .. } => RoundTarget::Member(*index),
             Self::Group { first_member, .. } => RoundTarget::Group(*first_member),
@@ -217,9 +217,9 @@ impl<F: Field> WorkTarget<'_, F> {
 }
 
 /// One active target's round request. Each item holds its target and claim
-/// together when a scheduler reorders the work.
-/// [`Self::complete`] supplies a polynomial from an external backend. The
-/// prover checks its degree and the applicable round sums.
+/// together when a scheduler reorders the work. Use [`Self::run`] to execute
+/// the assigned callback or [`Self::complete`] to submit its actual round
+/// polynomial from an external backend.
 ///
 /// ```compile_fail
 /// use jolt_field::Field;
@@ -258,8 +258,8 @@ impl<'a, F: Field> RoundWork<'a, F> {
     }
 
     /// Returns the target assigned by the batch prover.
-    pub fn target(&self) -> &WorkTarget<'a, F> {
-        &self.target
+    pub fn target(&self) -> RoundTarget {
+        self.target.id()
     }
 
     /// Returns the round index within this target's active window.
@@ -285,6 +285,9 @@ impl<'a, F: Field> RoundWork<'a, F> {
 
     /// Compute the target's round polynomial on this thread, inside its
     /// `prove` label, and complete the item.
+    ///
+    /// Propagate any callback error immediately. The callback may have mutated
+    /// the target before returning the error, so never retry this work item.
     pub fn run(&mut self) -> Result<(), SumcheckError<F>> {
         if self.message.is_some() {
             return Err(SumcheckError::DuplicateRoundCompletion {
@@ -304,8 +307,13 @@ impl<'a, F: Field> RoundWork<'a, F> {
         self.complete(message)
     }
 
-    /// Deliver a polynomial computed elsewhere. A second completion is
-    /// [`SumcheckError::DuplicateRoundCompletion`].
+    /// Submit the assigned target's actual round polynomial after the external
+    /// backend applies [`Self::bind`], if present, exactly once to the state used
+    /// for subsequent rounds and claim extraction. The prover checks degree
+    /// and the applicable Boolean sums. Distinct polynomials can pass those
+    /// checks and produce different proof bytes.
+    ///
+    /// A second completion returns [`SumcheckError::DuplicateRoundCompletion`].
     pub fn complete(&mut self, message: UnivariatePoly<F>) -> Result<(), SumcheckError<F>> {
         if self.message.is_some() {
             return Err(SumcheckError::DuplicateRoundCompletion {
@@ -325,9 +333,10 @@ pub struct FinishWork<'a, F: Field> {
     completed: bool,
 }
 
-impl<'a, F: Field> FinishWork<'a, F> {
-    pub fn target(&self) -> &WorkTarget<'a, F> {
-        &self.target
+impl<F: Field> FinishWork<'_, F> {
+    /// Returns the target assigned the final active challenge.
+    pub fn target(&self) -> RoundTarget {
+        self.target.id()
     }
 
     /// Returns the final active challenge.
@@ -337,6 +346,9 @@ impl<'a, F: Field> FinishWork<'a, F> {
 
     /// Finish the target on this thread, inside its `finish` label, and
     /// complete the item.
+    ///
+    /// Propagate any callback error immediately. The callback may have mutated
+    /// the target before returning the error, so never retry this work item.
     pub fn run(&mut self) -> Result<(), SumcheckError<F>> {
         if self.completed {
             return Err(SumcheckError::DuplicateFinishCompletion {
@@ -353,7 +365,8 @@ impl<'a, F: Field> FinishWork<'a, F> {
     }
 
     /// Reports a finish performed by an external backend. Call this after
-    /// the backend binds the final challenge. A second completion returns
+    /// the backend applies [`Self::bind`] exactly once to the state used for
+    /// claim extraction. A second completion returns
     /// [`SumcheckError::DuplicateFinishCompletion`].
     pub fn complete(&mut self) -> Result<(), SumcheckError<F>> {
         if self.completed {
@@ -371,12 +384,18 @@ impl<'a, F: Field> FinishWork<'a, F> {
 /// and checks the round polynomials, and records the transcript. The scheduler
 /// must complete every item exactly once. The prover returns
 /// [`SumcheckError::MissingRoundMessage`] or
-/// [`SumcheckError::MissingFinishCompletion`] before using any incomplete results.
+/// [`SumcheckError::MissingFinishCompletion`] if any item lacks a completion.
+///
+/// The prover backend must compute each assigned target's actual polynomial
+/// and apply each supplied bind exactly once to the state used for subsequent
+/// rounds and claim extraction. Propagate callback errors and abandon the
+/// batch, since a failed callback may have partially mutated that state.
+/// The verifier checks the proof independently.
 pub trait RoundScheduler<F: Field> {
-    /// Completes every active round request before returning.
+    /// Completes every active round request before returning success.
     fn batch_prove_round(&mut self, work: &mut [RoundWork<'_, F>]) -> Result<(), SumcheckError<F>>;
 
-    /// Completes every terminal bind before returning.
+    /// Completes every terminal bind before returning success.
     fn batch_finish_rounds(
         &mut self,
         work: &mut [FinishWork<'_, F>],

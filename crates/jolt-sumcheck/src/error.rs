@@ -2,7 +2,7 @@ use jolt_field::Field;
 use jolt_transcript::VerificationError;
 use std::error::Error as StdError;
 
-/// Identifies a member or group in a scheduler error.
+/// Identifies a member or group in scheduled work and scheduler errors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RoundTarget {
     /// Member position in declaration order.

@@ -8,6 +8,10 @@ use std::marker::PhantomData;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
+use thiserror::Error;
+use tracing::span::{Attributes, Id, Record};
+use tracing::{Event as TraceEvent, Metadata, Subscriber};
+
 use super::StageProver;
 use crate::ProverError;
 use jolt_claims::protocols::jolt::{
@@ -120,14 +124,16 @@ macro_rules! relation {
         impl PrepareKernel<Fr, $name<Fr>> for Registry {
             fn prepare(
                 &self,
-                session: &mut ProofSession,
+                _session: &mut ProofSession,
                 _witness: &dyn JoltWitnessPlane<Fr>,
                 _inputs: ProverInputs<'_, Fr, $name<Fr>>,
             ) -> Result<Box<dyn SumcheckKernel<Fr, Relation = $name<Fr>>>, KernelError<Fr>> {
-                self.events.record(Event::Prepare($slot));
-                let owner = session.state_or_insert_with(|| Group::new(self.events.clone()));
+                self.events
+                    .step(Event::Prepare($slot))
+                    .map_err(SumcheckError::backend)?;
                 Ok(Box::new(Member::<$name<Fr>> {
-                    key: owner.key.clone(),
+                    key: self.key.clone(),
+                    group: ($slot == 0).then(|| Group::new(self.key.clone(), self.events.clone())),
                     slot: $slot,
                     value: None,
                     events: self.events.clone(),
@@ -143,7 +149,11 @@ macro_rules! relation {
                 &mut self,
                 _inputs: &Empty<Fr>,
             ) -> Result<$outputs<Fr>, SumcheckKernelError<Fr>> {
-                self.events.record(Event::Extract($slot));
+                self.events.step(Event::Extract($slot)).map_err(|_| {
+                    SumcheckKernelError::InvariantViolation {
+                        reason: EXTRACT_FAILURE,
+                    }
+                })?;
                 Ok($outputs {
                     value: self
                         .value
@@ -153,12 +163,18 @@ macro_rules! relation {
 
             fn take_round_group(
                 &mut self,
-                session: &mut ProofSession,
+                _session: &mut ProofSession,
             ) -> Result<Option<BoxedSumcheckGroup<Fr>>, KernelError<Fr>> {
-                self.events.record(Event::Take($slot));
-                Ok(session
-                    .take::<Group>()
-                    .map(|group| Box::new(group) as BoxedSumcheckGroup<Fr>))
+                self.events
+                    .step(Event::Take($slot))
+                    .map_err(SumcheckError::backend)?;
+                let group = self.group.take();
+                if group.is_some() {
+                    self.events
+                        .step(Event::Transfer)
+                        .map_err(SumcheckError::backend)?;
+                }
+                Ok(group.map(|group| Box::new(group) as BoxedSumcheckGroup<Fr>))
             }
 
             fn park_residue(self: Box<Self>, _session: &mut ProofSession) {
@@ -197,6 +213,7 @@ fn affine_value(slot: usize, point: Fr) -> Fr {
 enum Event {
     Prepare(usize),
     Take(usize),
+    Transfer,
     Configure,
     GroupRound,
     Acknowledge(usize),
@@ -206,18 +223,105 @@ enum Event {
     ParkGroup,
     ParkMember(usize),
     DropGroup,
+    DropMember(usize),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+#[error("injected failure at {0:?}")]
+struct Injected(Event);
+
+const EXTRACT_FAILURE: &str = "injected claim extraction failure";
+
 #[derive(Clone, Default)]
-struct Events(Arc<Mutex<Vec<Event>>>);
+struct Events {
+    log: Arc<Mutex<EventLog>>,
+    fault: Option<Event>,
+}
+
+#[derive(Default)]
+struct EventLog {
+    recorded: Vec<(Event, Vec<&'static str>)>,
+    span_names: Vec<&'static str>,
+    active_spans: Vec<&'static str>,
+}
 
 impl Events {
     fn record(&self, event: Event) {
-        self.0.lock().unwrap().push(event);
+        let mut log = self.log.lock().unwrap();
+        let spans = log.active_spans.clone();
+        log.recorded.push((event, spans));
+    }
+
+    fn step(&self, event: Event) -> Result<(), Injected> {
+        self.record(event);
+        if self.fault == Some(event) {
+            return Err(Injected(event));
+        }
+        Ok(())
     }
 }
 
+impl EventLog {
+    fn position(&self, event: Event) -> usize {
+        self.recorded.iter().position(|(e, _)| *e == event).unwrap()
+    }
+
+    fn count(&self, event: Event) -> usize {
+        self.recorded.iter().filter(|(e, _)| *e == event).count()
+    }
+
+    fn assert_dropped(&self, prepared_members: usize) {
+        assert_eq!(self.count(Event::DropGroup), 1);
+        for slot in 0..TABLES.len() {
+            assert_eq!(
+                self.count(Event::DropMember(slot)),
+                usize::from(slot < prepared_members),
+            );
+        }
+    }
+
+    fn assert_span(&self, label: &str, event: Event) {
+        let enclosed: Vec<_> = self
+            .recorded
+            .iter()
+            .filter(|(_, spans)| spans.contains(&label))
+            .map(|(event, _)| *event)
+            .collect();
+        assert_eq!(enclosed, [event], "{label}");
+    }
+}
+
+impl Subscriber for Events {
+    fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, attrs: &Attributes<'_>) -> Id {
+        let mut log = self.log.lock().unwrap();
+        log.span_names.push(attrs.metadata().name());
+        Id::from_u64(log.span_names.len() as u64)
+    }
+
+    fn record(&self, _span: &Id, _values: &Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+    fn event(&self, _event: &TraceEvent<'_>) {}
+
+    fn enter(&self, span: &Id) {
+        let mut log = self.log.lock().unwrap();
+        let name = log.span_names[span.into_u64() as usize - 1];
+        log.active_spans.push(name);
+    }
+
+    fn exit(&self, _span: &Id) {
+        let _ = self.log.lock().unwrap().active_spans.pop();
+    }
+}
+
+#[derive(Default)]
 struct Registry {
+    key: RoundGroupKey,
     events: Events,
 }
 
@@ -232,9 +336,9 @@ struct Group {
 }
 
 impl Group {
-    fn new(events: Events) -> Self {
+    fn new(key: RoundGroupKey, events: Events) -> Self {
         Self {
-            key: RoundGroupKey::default(),
+            key,
             weights: Vec::new(),
             final_point: None,
             events,
@@ -254,7 +358,9 @@ impl GroupedRounds<Fr> for Group {
     }
 
     fn configure(&mut self, members: &[GroupMemberInput<Fr>]) -> Result<(), SumcheckError<Fr>> {
-        self.events.record(Event::Configure);
+        self.events
+            .step(Event::Configure)
+            .map_err(SumcheckError::backend)?;
         self.weights.extend(
             members
                 .iter()
@@ -270,7 +376,9 @@ impl GroupedRounds<Fr> for Group {
         _previous_claim: Fr,
     ) -> Result<UnivariatePoly<Fr>, SumcheckError<Fr>> {
         assert_eq!((bind, round), (None, 0));
-        self.events.record(Event::GroupRound);
+        self.events
+            .step(Event::GroupRound)
+            .map_err(SumcheckError::backend)?;
         let [at_zero, at_one] = [0, 1].map(|point| {
             self.weights
                 .iter()
@@ -281,7 +389,9 @@ impl GroupedRounds<Fr> for Group {
     }
 
     fn finish_rounds(&mut self, bind: Fr) -> Result<(), SumcheckError<Fr>> {
-        self.events.record(Event::GroupFinish);
+        self.events
+            .step(Event::GroupFinish)
+            .map_err(SumcheckError::backend)?;
         self.final_point = Some(bind);
         Ok(())
     }
@@ -315,11 +425,18 @@ impl SumcheckGroup<Fr> for Group {
 struct Member<R> {
     #[cfg_attr(feature = "allocative", allocative(skip))]
     key: RoundGroupKey,
+    group: Option<Group>,
     slot: usize,
     value: Option<Fr>,
     #[cfg_attr(feature = "allocative", allocative(skip))]
     events: Events,
     relation: PhantomData<fn() -> R>,
+}
+
+impl<R> Drop for Member<R> {
+    fn drop(&mut self) {
+        self.events.record(Event::DropMember(self.slot));
+    }
 }
 
 impl<R> ProveRounds<Fr> for Member<R> {
@@ -422,12 +539,10 @@ fn grouped_stage_verifies_and_parks_the_owner_before_members() {
     };
     let points = stage.empty_input_points();
     let challenges = stage.draw_challenges(&mut prover).unwrap();
-    let registry = Registry {
-        events: Events::default(),
-    };
+    let registry = Registry::default();
     let mut context = KernelContext::new(&registry, NoWitness, ProofSession::default());
-    let proved = stage
-        .prove(
+    let proved = tracing::subscriber::with_default(registry.events.clone(), || {
+        stage.prove(
             &mut context,
             &mut SequentialRounds,
             &inputs,
@@ -436,7 +551,8 @@ fn grouped_stage_verifies_and_parks_the_owner_before_members() {
             ClearSumcheckRecorder::new(),
             &mut prover,
         )
-        .unwrap();
+    })
+    .unwrap();
 
     let mut verifier = transcript();
     let challenges = stage.draw_challenges(&mut verifier).unwrap();
@@ -476,28 +592,117 @@ fn grouped_stage_verifies_and_parks_the_owner_before_members() {
         verifier.verifier_message::<[u8; 32]>()
     );
 
-    assert_eq!(
-        *registry.events.0.lock().unwrap(),
-        [
-            Event::Prepare(0),
-            Event::Prepare(1),
-            Event::Take(0),
-            Event::Take(1),
-            Event::Configure,
-            Event::GroupRound,
-            Event::Acknowledge(0),
-            Event::Acknowledge(1),
-            Event::GroupFinish,
-            Event::Finish(0),
-            Event::Finish(1),
-            Event::Extract(0),
-            Event::Extract(1),
-            Event::ParkGroup,
-            Event::DropGroup,
-            Event::ParkMember(0),
-            Event::ParkMember(1),
-        ]
-    );
+    let events = registry.events.log.lock().unwrap();
+    let boundaries: &[&[Event]] = &[
+        &[Event::Prepare(0), Event::Prepare(1)],
+        &[Event::Take(0), Event::Transfer, Event::Take(1)],
+        &[Event::Configure],
+        &[Event::GroupRound],
+        &[Event::Acknowledge(0), Event::Acknowledge(1)],
+        &[Event::GroupFinish],
+        &[Event::Finish(0), Event::Finish(1)],
+        &[Event::Extract(0), Event::Extract(1)],
+        &[Event::ParkGroup],
+        &[Event::ParkMember(0), Event::ParkMember(1)],
+    ];
+    for pair in boundaries.windows(2) {
+        for &before in pair[0] {
+            for &after in pair[1] {
+                assert!(
+                    events.position(before) < events.position(after),
+                    "{before:?} before {after:?}"
+                );
+            }
+        }
+    }
+    events.assert_dropped(2);
+    for (label, event) in [
+        ("Affine::group_round", Event::GroupRound),
+        ("Left::prove_round", Event::Acknowledge(0)),
+        ("Right::prove_round", Event::Acknowledge(1)),
+        ("Affine::group_finish", Event::GroupFinish),
+        ("Left::finish_rounds", Event::Finish(0)),
+        ("Right::finish_rounds", Event::Finish(1)),
+    ] {
+        events.assert_span(label, event);
+    }
+}
+
+#[test]
+fn grouped_stage_failures_drop_owned_groups_and_members_without_parking() {
+    let stage = stage();
+    let points = stage.empty_input_points();
+    let inputs = AffineInputClaims {
+        left: Empty::default(),
+        right: Some(Empty::default()),
+    };
+    for (fault, preceding, prepared_members) in [
+        (Event::Prepare(1), Event::Prepare(0), 1),
+        (Event::Take(0), Event::Prepare(1), 2),
+        (Event::Transfer, Event::Take(0), 2),
+        (Event::Take(1), Event::Transfer, 2),
+        (Event::Configure, Event::Take(1), 2),
+        (Event::GroupRound, Event::Configure, 2),
+        (Event::GroupFinish, Event::GroupRound, 2),
+        (Event::Extract(1), Event::Extract(0), 2),
+    ] {
+        let mut prover = transcript();
+        let challenges = stage.draw_challenges(&mut prover).unwrap();
+        let registry = Registry {
+            events: Events {
+                fault: Some(fault),
+                ..Events::default()
+            },
+            ..Registry::default()
+        };
+        let mut context = KernelContext::new(&registry, NoWitness, ProofSession::default());
+        let result = stage.prove(
+            &mut context,
+            &mut SequentialRounds,
+            &inputs,
+            &points,
+            &challenges,
+            ClearSumcheckRecorder::new(),
+            &mut prover,
+        );
+
+        match (fault, result.err().unwrap()) {
+            (
+                Event::Prepare(_) | Event::Take(_) | Event::Transfer,
+                ProverError::Kernel(KernelError::Sumcheck(SumcheckError::Backend { source })),
+            )
+            | (
+                Event::Configure | Event::GroupRound | Event::GroupFinish,
+                ProverError::Sumcheck(SumcheckError::Backend { source }),
+            ) => assert_eq!(source.downcast_ref::<Injected>(), Some(&Injected(fault))),
+            (
+                Event::Extract(1),
+                ProverError::Kernel(KernelError::SumcheckKernel(
+                    SumcheckKernelError::InvariantViolation { reason },
+                )),
+            ) => assert_eq!(reason, EXTRACT_FAILURE),
+            (_, error) => panic!("{fault:?} returned {error:?}"),
+        }
+        assert!(context.session().state::<Group>().is_none(), "{fault:?}");
+        assert!(
+            context.session().state::<GroupResidue>().is_none(),
+            "{fault:?}"
+        );
+        let events = registry.events.log.lock().unwrap();
+        let failed = events.position(fault);
+        assert!(events.position(preceding) < failed, "{fault:?}");
+        assert_eq!(events.count(Event::ParkGroup), 0, "{fault:?}");
+        assert!(
+            events.recorded[failed + 1..]
+                .iter()
+                .all(|(event, _)| { matches!(event, Event::DropGroup | Event::DropMember(_)) }),
+            "{fault:?}"
+        );
+        for slot in 0..TABLES.len() {
+            assert_eq!(events.count(Event::ParkMember(slot)), 0, "{fault:?}");
+        }
+        events.assert_dropped(prepared_members);
+    }
 }
 
 struct OmitFinish;
@@ -527,9 +732,7 @@ fn grouped_stage_drops_an_unfinished_owner_before_extraction() {
         right: Some(Empty::default()),
     };
     let challenges = stage.draw_challenges(&mut prover).unwrap();
-    let registry = Registry {
-        events: Events::default(),
-    };
+    let registry = Registry::default();
     let mut context = KernelContext::new(&registry, NoWitness, ProofSession::default());
     let result = stage.prove(
         &mut context,
@@ -550,18 +753,14 @@ fn grouped_stage_drops_an_unfinished_owner_before_extraction() {
     ));
     assert!(context.session().state::<Group>().is_none());
     assert!(context.session().state::<GroupResidue>().is_none());
-    assert_eq!(
-        *registry.events.0.lock().unwrap(),
-        [
-            Event::Prepare(0),
-            Event::Prepare(1),
-            Event::Take(0),
-            Event::Take(1),
-            Event::Configure,
-            Event::GroupRound,
-            Event::Acknowledge(0),
-            Event::Acknowledge(1),
-            Event::DropGroup,
-        ]
-    );
+    let events = registry.events.log.lock().unwrap();
+    assert!(events.position(Event::Transfer) < events.position(Event::GroupRound));
+    assert_eq!(events.count(Event::GroupFinish), 0);
+    assert_eq!(events.count(Event::ParkGroup), 0);
+    for slot in 0..TABLES.len() {
+        assert_eq!(events.count(Event::Finish(slot)), 0);
+        assert_eq!(events.count(Event::Extract(slot)), 0);
+        assert_eq!(events.count(Event::ParkMember(slot)), 0);
+    }
+    events.assert_dropped(2);
 }

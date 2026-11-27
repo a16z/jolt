@@ -169,7 +169,7 @@ pub use prover::{
     prove_batch, prove_batch_with_groups, prove_uniskip_clear, FinishWork, GroupMemberInput,
     GroupedRounds, ProveRounds, ProvedBatch, ProvedUniskip, ProvedUniskipCommitted, RoundGroup,
     RoundGroupKey, RoundGroupMember, RoundLabels, RoundMember, RoundScheduler, RoundWork,
-    SequentialRounds, WorkTarget,
+    SequentialRounds,
 };
 #[cfg(feature = "r1cs")]
 pub use r1cs::{

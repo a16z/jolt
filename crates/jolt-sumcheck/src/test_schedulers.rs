@@ -14,7 +14,7 @@ pub(crate) struct Completions {
 impl<F: Field> RoundScheduler<F> for Completions {
     fn batch_prove_round(&mut self, work: &mut [RoundWork<'_, F>]) -> Result<(), SumcheckError<F>> {
         for item in work.iter_mut() {
-            for _ in 0..(self.round)(item.target().id()) {
+            for _ in 0..(self.round)(item.target()) {
                 item.run()?;
             }
         }
@@ -26,7 +26,7 @@ impl<F: Field> RoundScheduler<F> for Completions {
         finishes: &mut [FinishWork<'_, F>],
     ) -> Result<(), SumcheckError<F>> {
         for item in finishes.iter_mut() {
-            for _ in 0..(self.finish)(item.target().id()) {
+            for _ in 0..(self.finish)(item.target()) {
                 item.run()?;
             }
         }

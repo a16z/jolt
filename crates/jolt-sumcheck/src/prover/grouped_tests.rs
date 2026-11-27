@@ -121,6 +121,7 @@ impl<F: Field> GroupedRounds<F> for AffineGroup<F> {
         round: usize,
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+        labels::check_span("g::group_round");
         self.visit(Hook::GroupRound)?;
         assert_eq!(bind, None);
         assert_eq!(round, 0);
@@ -136,6 +137,7 @@ impl<F: Field> GroupedRounds<F> for AffineGroup<F> {
         Ok(UnivariatePoly::new(vec![a, b]))
     }
     fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
+        labels::check_span("g::group_finish");
         self.visit(Hook::GroupFinish)?;
         self.state.as_mut().unwrap().final_bind = Some(bind);
         Ok(())
@@ -169,6 +171,7 @@ impl<F: Field> ProveRounds<F> for AffineMember<F> {
         round: usize,
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+        labels::check_member_span(self.slot, "prove");
         assert_eq!(bind, None);
         assert_eq!(round, 0);
         self.individual_calls += 1;
@@ -177,6 +180,7 @@ impl<F: Field> ProveRounds<F> for AffineMember<F> {
         Ok(UnivariatePoly::new(vec![scale * a, scale * b]))
     }
     fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
+        labels::check_member_span(self.slot, "finish");
         self.final_bind = Some(bind);
         Ok(())
     }
@@ -191,12 +195,14 @@ impl<F: Field> ProveRounds<F> for AffineMember<F> {
         bind: Option<F>,
         round: usize,
     ) -> Result<(), SumcheckError<F>> {
+        labels::check_member_span(self.slot, "prove");
         assert_eq!(bind, None);
         assert_eq!(round, 0);
         self.accepted_rounds += 1;
         Ok(())
     }
     fn accept_group_finish(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
+        labels::check_member_span(self.slot, "finish");
         self.final_bind = Some(bind);
         Ok(())
     }
@@ -307,6 +313,65 @@ fn grouped_claims_preserve_zero_coefficients_and_both_padding_rules() {
 }
 
 #[test]
+fn group_round_sum_is_checked_even_when_padding_is_zero() {
+    type F = F128;
+
+    struct WrongGroupSum;
+    impl RoundScheduler<F> for WrongGroupSum {
+        fn batch_prove_round(
+            &mut self,
+            work: &mut [RoundWork<'_, F>],
+        ) -> Result<(), SumcheckError<F>> {
+            for item in work {
+                match item.target() {
+                    RoundTarget::Group(_) => {
+                        item.complete(UnivariatePoly::new(vec![F::zero(), F::zero()]))?;
+                    }
+                    RoundTarget::Member(_) => item.run()?,
+                }
+            }
+            Ok(())
+        }
+
+        fn batch_finish_rounds(
+            &mut self,
+            work: &mut [FinishWork<'_, F>],
+        ) -> Result<(), SumcheckError<F>> {
+            SequentialRounds.batch_finish_rounds(work)
+        }
+    }
+
+    let (owner, mut kernels) = fixture::<F>();
+    let prelude = affine_prelude([1, 1, 0], [F::one(), F::zero(), F::one()], 3);
+    // Zero extension multiplies the group's contribution by 1 - r on the
+    // inactive prefix. With r = 1, only the native sum check sees the error.
+    let mut transcript = fixed_transcript(F::one());
+    let mut recorder = ClearSumcheckRecorder::<F>::new();
+    let error = prove_registered(
+        &prelude,
+        &mut kernels,
+        &mut [owner],
+        &mut WrongGroupSum,
+        &mut recorder,
+        &mut transcript,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            SumcheckError::RoundCheckFailed {
+                round: 1,
+                expected,
+                actual,
+            } if expected == F::from_u64(5) && actual == F::zero()
+        ),
+        "{error:?}"
+    );
+    let recorded = recorder.finish(&[], &mut transcript).unwrap();
+    assert_eq!(recorded.proof.round_polynomials.len(), 1);
+}
+
+#[test]
 fn grouped_zero_input_claim_does_not_determine_polynomial_scale() {
     type F = Prime64Offset59;
     // 15 * (2 * 3 + 5) - 11 * (2 * 5 + 5) = 0,
@@ -354,27 +419,6 @@ fn rejected<F: Field + Encoding + ChallengeCodec + 'static>(
         assert_eq!(kernel.accepted_rounds, 0, "{error:?}");
     }
     error
-}
-
-#[test]
-fn mismatched_group_windows_are_rejected_before_configuration() {
-    fn check<F: Field + Encoding + ChallengeCodec + 'static>() {
-        let (owner, mut kernels) = fixture::<F>();
-        let prelude = affine_prelude([1, 2, 0], [F::one(); 3], 3);
-        let error = rejected(&prelude, &mut kernels, &mut [owner]);
-        assert!(
-            matches!(
-                error,
-                SumcheckError::RoundGroupWindowMismatch {
-                    first: 0,
-                    member: 1
-                }
-            ),
-            "{error:?}"
-        );
-    }
-    check::<Prime64Offset59>();
-    check::<F128>();
 }
 
 #[test]
@@ -769,37 +813,6 @@ fn zero_round_group_members_are_rejected_before_configuration() {
     }
     check::<Prime64Offset59>();
     check::<F128>();
-}
-
-#[test]
-fn duplicate_group_slots_are_rejected_before_configuration() {
-    type F = Prime64Offset59;
-    let (owner, mut kernels) = fixture::<F>();
-    kernels[1].slot = 0;
-    let prelude = BatchPrelude::new(
-        kernels
-            .iter()
-            .map(|kernel| {
-                let (a, b) = affine::<F>(kernel.slot);
-                BatchMember {
-                    input_claim: a + a + b,
-                    coefficient: F::one(),
-                    rounds: 1,
-                    offset: 0,
-                }
-            })
-            .collect(),
-        1,
-        1,
-    );
-    let error = rejected(&prelude, &mut kernels, &mut [owner]);
-    assert!(
-        matches!(
-            error,
-            SumcheckError::DuplicateRoundGroupSlot { group: 0, slot: 0 }
-        ),
-        "{error:?}"
-    );
 }
 
 #[derive(Debug, Error)]

@@ -3,7 +3,7 @@ use jolt_field::Field;
 use jolt_poly::UnivariatePoly;
 
 /// One registered round-group owner paired with its labels.
-pub struct GroupedRoundsRegistration<'a, F: Field> {
+pub struct RoundGroup<'a, F: Field> {
     /// Computes the rounds for members that advertise this owner's key.
     pub rounds: &'a mut dyn GroupedRounds<F>,
     /// Labels for the group computation and terminal bind.
