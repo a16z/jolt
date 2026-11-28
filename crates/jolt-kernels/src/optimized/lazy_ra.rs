@@ -21,18 +21,17 @@
 //! Pre-scaling keeps the round-loop gathers multiplication-free — one table
 //! lookup and one addition per branch — because the eq weights are folded
 //! into the `N × 2^b × 2^w` tables at bind time (a few thousand entries)
-//! instead of multiplied per cycle. By default the fourth bind, when the
-//! domain has at least four variables, materializes the explicit prefix and
-//! drops the index source. If the source establishes a constant suffix
-//! starting at `P`, each polynomial holds `ceil(P/16)`
-//! elements and one implicit tail value; otherwise it holds `T/16`. Families
-//! of at least `ROW_ORDER_MIN_POLYS` paired-eligible polynomials store those
-//! elements row-major in one vector instead of one vector each. Low-bit binding
-//! preserves a constant suffix and rounds its boundary upward. A consumer
-//! whose base tables are too large to stay cache-resident materializes a bind
-//! earlier, at branch width eight (`max_width`). Large address domains switch
-//! sooner when expanding the branch tables would cost at least as many field
-//! elements as the bound dense tables or would exceed a vector's size limit.
+//! instead of multiplied per cycle. Materialization drops the index source
+//! and stores `ceil(P / width)` rows at the resulting branch width, where `P`
+//! is the source's constant suffix start or the cycle count `T` for a full
+//! domain. Each remaining row uses one constant suffix value per polynomial.
+//! Families of at least `ROW_ORDER_MIN_POLYS` paired-eligible polynomials can
+//! store the explicit values row-major in one vector. With the default maximum
+//! lazy width of eight, a family with at least four cycle variables materializes
+//! by the fourth bind, at resulting width 16 if it reaches that bind while lazy.
+//! Materialization can happen earlier when expanding the branch tables would
+//! cost at least as many field elements as the bound dense tables or would
+//! exceed a vector's size limit.
 //! The default bind requests retained-memory purging; an explicit
 //! [`RetainedMemoryPolicy`] can skip that request.
 //!
@@ -301,7 +300,9 @@ pub enum LazyRaError {
         len: usize,
     },
     /// The least failing cycle of a scanned column names an invalid table index.
-    #[error("column {column}, cycle {cycle}: index {index} exceeds table length {len}")]
+    #[error(
+        "column {column}, cycle {cycle}: index {index} is out of range for table length {len}"
+    )]
     IndexOutOfRange {
         /// Column with the invalid index.
         column: usize,
@@ -320,8 +321,11 @@ pub enum LazyRaError {
         /// Entries per row in that vector.
         columns: usize,
     },
-    /// The constant tail or full-domain polynomial descriptors exceed a vector's size limit.
-    #[error("cannot store the tail or polynomial descriptors for {columns} columns")]
+    /// Final values, the constant tail, or full-domain polynomial descriptors
+    /// exceed a vector's size limit.
+    #[error(
+        "cannot store final values, the tail, or polynomial descriptors for {columns} columns"
+    )]
     ColumnStorageTooLarge {
         /// Number of polynomials in the family.
         columns: usize,
@@ -361,9 +365,9 @@ pub enum LazyFoldedRa<F: JoltField, S> {
     Lazy(LazyRaBranches<F, S>),
     /// Polynomials materialized over the full bound domain.
     Dense(LazyRaDense<F>),
-    /// Explicit nonconstant evaluations followed by a constant suffix.
+    /// Per-polynomial prefix values followed by an implicit constant suffix.
     Prefix(LazyRaPrefix<F>),
-    /// `Prefix` stored row-major, for wide families.
+    /// Row-major values for a prefix or the full bound domain.
     Rows(LazyRaRows<F>),
 }
 
@@ -405,7 +409,8 @@ pub struct LazyRaDense<F: JoltField> {
     polys: Vec<Polynomial<F>>,
 }
 
-/// Opaque prefix columns reached after the configured switching bind.
+/// Opaque storage for an explicit prefix and one suffix value per polynomial.
+/// Stored prefix entries may equal the suffix value.
 #[cfg_attr(
     feature = "allocative",
     derive(Allocative),
@@ -417,9 +422,9 @@ pub struct LazyRaPrefix<F: JoltField> {
     len: usize,
 }
 
-/// Opaque row-major prefix columns reached after the configured switching bind:
-/// `values[row * tail.len() + poly]`. Without a constant suffix the rows cover
-/// the domain and `tail` is never read.
+/// Opaque storage for explicit rows, with one entry per polynomial in each row.
+/// The stored rows cover a prefix or the full bound domain. Each remaining row
+/// uses the same vector of suffix values, one per polynomial.
 #[cfg_attr(
     feature = "allocative",
     derive(Allocative),
@@ -493,7 +498,8 @@ impl<F: JoltField, S: ChunkIndexSource> LazyFoldedRa<F, S> {
     /// Validate tables and their stable index source before constructing columns.
     ///
     /// Checks the table count, a nonzero column count, a power-of-two cycle
-    /// count, the suffix boundary, and the layouts needed by subsequent binds.
+    /// count, the suffix boundary, and the layouts needed by subsequent binds
+    /// and [`Self::final_values`].
     /// Then checks each column's indices in order.
     /// A supplied [`ChunkIndexSource::index_bound`] is trusted
     /// and avoids a scan; otherwise the least out-of-range cycle is reported.
@@ -559,7 +565,7 @@ impl<F: JoltField, S: ChunkIndexSource> LazyFoldedRa<F, S> {
         prefix_len: usize,
     ) -> Result<(), LazyRaError> {
         let num_polys = table_lens.len();
-        if cycles > 1 && Layout::array::<F>(num_polys).is_err() {
+        if Layout::array::<F>(num_polys).is_err() {
             return Err(LazyRaError::ColumnStorageTooLarge { columns: num_polys });
         }
         let mut width = 1;
@@ -1435,12 +1441,14 @@ mod boundary_tests {
     #[test]
     fn checked_layout_rejects_oversized_column_storage() {
         let columns = isize::MAX as usize / size_of::<Fr>() + 1;
-        let tail = LazyFoldedRa::<Fr, BoundedIndices>::validate_materialization(
-            std::iter::repeat_n(0, columns),
-            2,
-            0,
-        );
-        assert_eq!(tail, Err(LazyRaError::ColumnStorageTooLarge { columns }));
+        for cycles in [1, 2] {
+            let result = LazyFoldedRa::<Fr, BoundedIndices>::validate_materialization(
+                std::iter::repeat_n(0, columns),
+                cycles,
+                0,
+            );
+            assert_eq!(result, Err(LazyRaError::ColumnStorageTooLarge { columns }));
+        }
 
         let columns = isize::MAX as usize / size_of::<Polynomial<F8>>() + 1;
         let lengths = (0..columns).map(|i| if i == 0 { columns } else { 0 });
