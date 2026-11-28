@@ -236,7 +236,7 @@ pub fn scalar_window_bytes<F: JoltField>(
             Ra::Lazy { width, table } => {
                 let doubled = table.checked_mul(2)?;
                 let values = prefix_cycles.div_ceil(2 * width);
-                match LazyBind::new(width, DEFAULT_MAX_WIDTH, 1, cycles, [table].into_iter()) {
+                match LazyBind::new::<F>(width, DEFAULT_MAX_WIDTH, 1, cycles, [table].into_iter()) {
                     LazyBind::Double => {
                         window(
                             generations,

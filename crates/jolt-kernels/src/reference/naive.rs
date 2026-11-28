@@ -477,9 +477,10 @@ mod tests {
     };
     use jolt_field::{Fr, JoltField, One, Ring, Zero, F8};
     use jolt_poly::{BindingOrder, EqPolynomial, Polynomial};
+    use jolt_sumcheck::SumcheckError;
     use jolt_sumcheck::{
         prove_batch, BatchMember, BatchPrelude, ClearSumcheckRecorder, DegreeSchedule, ProveRounds,
-        SequentialRounds, SumcheckError, SumcheckProof, SumcheckRecorder,
+        SequentialRounds, SumcheckProof, SumcheckRecorder,
     };
     use jolt_transcript::{prover_transcript, Blake2b512, FieldTranscript, Transcript};
     use jolt_verifier::stages::relations::ConcreteSumcheck;

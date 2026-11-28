@@ -416,7 +416,7 @@ impl<F: JoltField, S: RowIndexSource> StreamedFoldedRa<F, S> {
         let step = match self.schedule {
             Schedule::Depth(depth) if self.depth + 1 < depth => LazyBind::Double,
             Schedule::Depth(_) => LazyBind::DoubleThenMaterialize,
-            Schedule::Default { max_width } => LazyBind::new(
+            Schedule::Default { max_width } => LazyBind::new::<F>(
                 1 << self.depth,
                 max_width,
                 self.factors,
@@ -953,7 +953,7 @@ mod tests {
     /// doubling instead of wrapping into the switch.
     #[test]
     fn fused_switch_is_exact_at_the_crossover_and_past_usize_elements() {
-        let step = |cycles, len| LazyBind::new(2, 8, 1, cycles, [len; 16].into_iter());
+        let step = |cycles, len| LazyBind::new::<Fr>(2, 8, 1, cycles, [len; 16].into_iter());
         assert_eq!(step(1 << 10, 128), LazyBind::FusedMaterialize);
         assert_eq!(step(1 << 10, 127), LazyBind::Double);
         assert_eq!(step(1 << (usize::BITS - 1), 128), LazyBind::Double);
