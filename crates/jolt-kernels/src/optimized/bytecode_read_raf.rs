@@ -994,7 +994,7 @@ struct LazyRows<F: JoltField> {
 
 impl<F: JoltField> LazyRows<F> {
     fn bind(&mut self, challenge: F) {
-        self.ra.bind(challenge);
+        self.ra.bind_unchecked(challenge);
         #[cfg(feature = "akita")]
         self.fused_inc.bind(challenge);
     }
@@ -1382,7 +1382,9 @@ impl<F: JoltField> CycleKernel<F> {
         acc: &mut [F],
         ra_pairs: &mut [(F, F)],
     ) {
-        Self::accumulate_samples(coefficient, acc, ra_pairs, |pairs| ra.lo_hi_all(y, pairs));
+        Self::accumulate_samples(coefficient, acc, ra_pairs, |pairs| {
+            ra.lo_hi_all_unchecked(y, pairs);
+        });
     }
 
     /// Adds the samples of `coefficient`'s polynomial times the RA factors,
@@ -1511,7 +1513,7 @@ impl<F: JoltField> CycleKernel<F> {
                 let mut pairs = [(F::zero(), F::zero()); 4];
                 for y in range {
                     let [at_zero, mut delta, second] = self.coefficient(rows, y);
-                    ra.lo_hi_all(y, &mut pairs);
+                    ra.lo_hi_all_unchecked(y, &mut pairs);
                     let mut coefficient = at_zero + delta + delta + second;
                     delta += second + second;
                     let mut left = quadratic(pairs[0], pairs[1]);
@@ -1620,7 +1622,7 @@ impl<F: JoltField> SumcheckKernel<F> for CycleKernel<F> {
             output_openings
                 .iter()
                 .position(|opening| opening == id)
-                .map(|index| rows.ra.value(index, 0))
+                .map(|index| rows.ra.value_unchecked(index, 0))
         })
         .map_err(SumcheckKernelError::from)
     }

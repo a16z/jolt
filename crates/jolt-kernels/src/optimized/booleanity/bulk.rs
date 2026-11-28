@@ -402,7 +402,7 @@ mod tests {
             }
             for (&row, expected) in samples.iter().zip(expected) {
                 for (column, value) in expected.into_iter().enumerate() {
-                    assert_eq!(lazy.value(column, row), value);
+                    assert_eq!(lazy.value_unchecked(column, row), value);
                 }
             }
         }
@@ -473,7 +473,7 @@ mod tests {
                     .collect();
                 let mut lazy = LazyFoldedRa::new(tables, source);
                 for round in 0..width.ilog2() {
-                    lazy.bind(F::from_u128(u128::MAX - u128::from(round)));
+                    lazy.bind_unchecked(F::from_u128(u128::MAX - u128::from(round)));
                 }
                 let LazyFoldedRa::Lazy(LazyRaBranches { tables, source, .. }) = &lazy else {
                     unreachable!()

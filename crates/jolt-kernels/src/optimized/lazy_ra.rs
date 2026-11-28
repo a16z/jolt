@@ -105,8 +105,8 @@ pub trait ChunkIndexSource: Send + Sync + 'static {
     /// order. The two sides use bound rows `2 * row` and `2 * row + 1`, with
     /// branch `b` of each bound row at cycle `bound_row * width + b`.
     /// For width one or two, encode each side's branch indices in radix
-    /// `radix`, least significant branch first. Use digit `radix - 1`
-    /// for cold rows and reserve smaller digits for hot indices.
+    /// `radix`, least significant branch first. Each hot index must be
+    /// below `radix - 1`, the digit reserved for `None`.
     /// The source rows and columns must be in range, the radix must be
     /// positive, and each side's encoding must fit in `usize`.
     fn for_each_category_pair(
@@ -174,7 +174,8 @@ pub trait ChunkIndexSource: Send + Sync + 'static {
     /// the scalar gathers from [`Self::gather_values`] at bound rows `2 * row`
     /// and `2 * row + 1`, respectively.
     ///
-    /// The kernel passes one table and one output pair per source column.
+    /// `tables` and `out` must have the same length and correspond to the
+    /// first `tables.len()` source columns.
     /// The same positive width, branch strides, and source cycle and index
     /// bounds apply to both gathers.
     fn gather_pairs<F: JoltField>(
@@ -261,7 +262,7 @@ impl LazyBind {
     }
 }
 
-/// Construction failure for lazily bound one-hot columns.
+/// Failure to construct, read, or bind lazily bound one-hot columns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum LazyRaError {
     /// The table count differs from the source's column count.
@@ -330,6 +331,33 @@ pub enum LazyRaError {
         /// Number of polynomials in the family.
         columns: usize,
     },
+    /// A read requested a polynomial outside the family.
+    #[error("polynomial {polynomial} is out of range for {polynomials} polynomials")]
+    PolynomialOutOfRange {
+        /// Requested polynomial index.
+        polynomial: usize,
+        /// Number of polynomials in the family.
+        polynomials: usize,
+    },
+    /// A read requested a row outside its scalar or pair domain.
+    #[error("row {row} is out of range for {rows} rows")]
+    RowOutOfRange {
+        /// Requested scalar or pair row.
+        row: usize,
+        /// Number of scalar or pair rows in the current domain.
+        rows: usize,
+    },
+    /// A pair gather requires exactly one output slot per polynomial.
+    #[error("expected {expected} output pairs, got {actual}")]
+    OutputLengthMismatch {
+        /// Number of polynomials in the family.
+        expected: usize,
+        /// Number of supplied output slots.
+        actual: usize,
+    },
+    /// Every cycle variable has already been bound.
+    #[error("no cycle variables left to bind")]
+    NoVariablesLeft,
 }
 
 /// Allocator policy when a lazy family releases its tables and index source.
@@ -624,6 +652,33 @@ impl<F: JoltField, S: ChunkIndexSource> LazyFoldedRa<F, S> {
         }
     }
 
+    fn domain_len(&self) -> usize {
+        match self {
+            Self::Lazy(branches) => branches.source.cycles() / branches.width,
+            Self::Dense(dense) => dense.polys.first().map_or(0, Polynomial::len),
+            Self::Prefix(prefix) => prefix.len,
+            Self::Rows(rows) => rows.len,
+        }
+    }
+
+    fn check_polynomial(&self, polynomial: usize) -> Result<(), LazyRaError> {
+        let polynomials = self.num_polys();
+        if polynomial >= polynomials {
+            return Err(LazyRaError::PolynomialOutOfRange {
+                polynomial,
+                polynomials,
+            });
+        }
+        Ok(())
+    }
+
+    fn check_row(row: usize, rows: usize) -> Result<(), LazyRaError> {
+        if row >= rows {
+            return Err(LazyRaError::RowOutOfRange { row, rows });
+        }
+        Ok(())
+    }
+
     /// First constant row in the current, partially bound domain.
     pub(crate) fn prefix_len(&self) -> usize {
         match self {
@@ -646,14 +701,20 @@ impl<F: JoltField, S: ChunkIndexSource> LazyFoldedRa<F, S> {
         }
     }
 
-    /// The current (bound) evaluation of polynomial `i` at index `j` —
-    /// exactly the value a dense representation would hold after the same
-    /// binds.
+    /// Read polynomial `i` at row `j` of the current bound domain.
     ///
-    /// Requires `i < num_polys()` and `j` below the current length. These
-    /// conditions are not explicitly checked; invalid indices may panic.
+    /// # Errors
+    ///
+    /// Returns [`LazyRaError::PolynomialOutOfRange`] if `i >= num_polys()`,
+    /// or [`LazyRaError::RowOutOfRange`] if `j` is outside the current domain.
+    pub fn value(&self, i: usize, j: usize) -> Result<F, LazyRaError> {
+        self.check_polynomial(i)?;
+        Self::check_row(j, self.domain_len())?;
+        Ok(self.value_unchecked(i, j))
+    }
+
     #[inline]
-    pub fn value(&self, i: usize, j: usize) -> F {
+    pub(crate) fn value_unchecked(&self, i: usize, j: usize) -> F {
         match self {
             Self::Lazy(LazyRaBranches {
                 tables,
@@ -673,14 +734,24 @@ impl<F: JoltField, S: ChunkIndexSource> LazyFoldedRa<F, S> {
         }
     }
 
-    /// The `(lo, hi) = (value(i, 2·row), value(i, 2·row + 1))` pair the
-    /// round messages consume.
+    /// Read polynomial `i` at the two adjacent rows `2 * row` and `2 * row + 1`.
     ///
-    /// Requires `i < num_polys()` and `row` below half the current length,
-    /// without an explicit precondition check.
+    /// # Errors
+    ///
+    /// Returns [`LazyRaError::PolynomialOutOfRange`] if `i >= num_polys()`,
+    /// or [`LazyRaError::RowOutOfRange`] if `row` is at least half the current length.
+    pub fn lo_hi(&self, i: usize, row: usize) -> Result<(F, F), LazyRaError> {
+        self.check_polynomial(i)?;
+        Self::check_row(row, self.domain_len() / 2)?;
+        Ok(self.lo_hi_unchecked(i, row))
+    }
+
     #[inline]
-    pub fn lo_hi(&self, i: usize, row: usize) -> (F, F) {
-        (self.value(i, 2 * row), self.value(i, 2 * row + 1))
+    pub(crate) fn lo_hi_unchecked(&self, i: usize, row: usize) -> (F, F) {
+        (
+            self.value_unchecked(i, 2 * row),
+            self.value_unchecked(i, 2 * row + 1),
+        )
     }
 
     /// The leading `columns` polynomials' `(lo, hi)` pairs through paired
@@ -703,9 +774,27 @@ impl<F: JoltField, S: ChunkIndexSource> LazyFoldedRa<F, S> {
     }
 
     /// Write every polynomial's pair at `row` in polynomial order.
-    /// Requires `out.len() == num_polys()` and `row` below half the current length.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LazyRaError::RowOutOfRange`] if `row` is at least half the current
+    /// length, or [`LazyRaError::OutputLengthMismatch`] if the slice does not have
+    /// exactly one slot per polynomial. On error, `out` is unchanged.
+    pub fn lo_hi_all(&self, row: usize, out: &mut [(F, F)]) -> Result<(), LazyRaError> {
+        Self::check_row(row, self.domain_len() / 2)?;
+        let expected = self.num_polys();
+        if out.len() != expected {
+            return Err(LazyRaError::OutputLengthMismatch {
+                expected,
+                actual: out.len(),
+            });
+        }
+        self.lo_hi_all_unchecked(row, out);
+        Ok(())
+    }
+
     #[inline]
-    pub fn lo_hi_all(&self, row: usize, out: &mut [(F, F)]) {
+    pub(crate) fn lo_hi_all_unchecked(&self, row: usize, out: &mut [(F, F)]) {
         match self {
             Self::Lazy(LazyRaBranches {
                 tables,
@@ -745,7 +834,7 @@ impl<F: JoltField, S: ChunkIndexSource> LazyFoldedRa<F, S> {
                     }
                 } else {
                     for (i, out) in out.iter_mut().enumerate() {
-                        *out = (self.value(i, 2 * row), self.value(i, 2 * row + 1));
+                        *out = self.lo_hi_unchecked(i, row);
                     }
                 }
             }
@@ -796,29 +885,43 @@ impl<F: JoltField, S: ChunkIndexSource> LazyFoldedRa<F, S> {
     /// Return the remaining value of each fully bound polynomial in order.
     /// Before the last bind, returns entry zero of each current polynomial.
     pub fn final_values(&self) -> Vec<F> {
-        (0..self.num_polys()).map(|i| self.value(i, 0)).collect()
+        (0..self.num_polys())
+            .map(|i| self.value_unchecked(i, 0))
+            .collect()
     }
 
     /// Bind the next cycle variable in low-to-high order. After the prefix
     /// materializes, each bind folds the stored values directly.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics in release builds if all `log2(cycles())` variables are bound.
-    pub fn bind(&mut self, challenge: F) {
-        self.bind_with_memory_policy(challenge, RetainedMemoryPolicy::Purge);
+    /// Returns [`LazyRaError::NoVariablesLeft`] if all cycle variables are bound.
+    pub fn bind(&mut self, challenge: F) -> Result<(), LazyRaError> {
+        self.bind_with_memory_policy(challenge, RetainedMemoryPolicy::Purge)
     }
 
-    /// Bind with an explicit allocator policy at the lazy-to-dense transition.
+    /// Bind with an explicit allocator policy for materialization.
     ///
     /// The policy controls whether materialization requests allocator pressure
     /// relief. [`RetainedMemoryPolicy`] describes when destruction is queued.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if every cycle variable has already been bound.
-    pub fn bind_with_memory_policy(&mut self, challenge: F, policy: RetainedMemoryPolicy) {
+    /// Returns [`LazyRaError::NoVariablesLeft`] if all cycle variables are bound.
+    pub fn bind_with_memory_policy(
+        &mut self,
+        challenge: F,
+        policy: RetainedMemoryPolicy,
+    ) -> Result<(), LazyRaError> {
+        if self.domain_len() <= 1 {
+            return Err(LazyRaError::NoVariablesLeft);
+        }
         self.bind_with_gather::<IndexedPairedGather>(challenge, policy);
+        Ok(())
+    }
+
+    pub(crate) fn bind_unchecked(&mut self, challenge: F) {
+        self.bind_with_gather::<IndexedPairedGather>(challenge, RetainedMemoryPolicy::Purge);
     }
 
     pub(crate) fn bind_with_paired_gather(&mut self, challenge: F)
@@ -829,14 +932,6 @@ impl<F: JoltField, S: ChunkIndexSource> LazyFoldedRa<F, S> {
     }
 
     fn bind_with_gather<G: PairedGather<S>>(&mut self, challenge: F, policy: RetainedMemoryPolicy) {
-        let has_round = match self {
-            Self::Lazy(branches) => branches.width < branches.source.cycles(),
-            Self::Dense(dense) => dense.polys.first().is_none_or(|poly| poly.len() > 1),
-            Self::Prefix(prefix) => prefix.len > 1,
-            Self::Rows(rows) => rows.len > 1,
-        };
-        assert!(has_round, "no variables left to bind");
-
         *self = match std::mem::replace(self, Self::Dense(LazyRaDense::new(Vec::new()))) {
             Self::Lazy(LazyRaBranches {
                 tables,
@@ -1343,7 +1438,7 @@ fn materialize_paired_rows<F: JoltField, S: ChunkIndexSource, G: PairedGather<S>
 mod boundary_tests {
     use super::{ChunkIndexSource, LazyBind, LazyFoldedRa, LazyRaError, RetainedMemoryPolicy};
     use jolt_field::{Fr, One, F8};
-    use jolt_poly::Polynomial;
+    use jolt_poly::{BindingOrder, Polynomial};
 
     struct BoundedIndices {
         cycles: usize,
@@ -1431,11 +1526,13 @@ mod boundary_tests {
         )
         .expect("the stored prefix fits in memory");
         for _ in 0..4 {
-            family.bind_with_memory_policy(F8::from_raw(0), RetainedMemoryPolicy::Retain);
+            family
+                .bind_with_memory_policy(F8::from_raw(0), RetainedMemoryPolicy::Retain)
+                .expect("unbound variable");
         }
-        assert_eq!(family.value(columns - 1, 1), prefix_value);
-        assert_eq!(family.value(columns - 1, 2), tail_value);
-        assert_eq!(family.value(columns - 1, cycles / 16 - 1), tail_value);
+        assert_eq!(family.value(columns - 1, 1), Ok(prefix_value));
+        assert_eq!(family.value(columns - 1, 2), Ok(tail_value));
+        assert_eq!(family.value(columns - 1, cycles / 16 - 1), Ok(tail_value));
     }
 
     #[test]
@@ -1460,18 +1557,114 @@ mod boundary_tests {
     fn storage_crossover_fuses_when_doubled_table_exceeds_layout_limit() {
         let cycles = 1usize << (usize::BITS - 1);
         let first_oversized = cycles / 2;
-        for (width, fitting_step) in [(1, LazyBind::Double), (8, LazyBind::DoubleThenMaterialize)] {
+        for width in [1, 8] {
             let mut lengths = [0; 17];
-            lengths[0] = first_oversized - 1;
+            lengths[0] = (first_oversized - 1) / width;
             assert_eq!(
-                LazyBind::new::<F8>(width, 8, 1, cycles, lengths.into_iter()),
-                fitting_step
+                LazyFoldedRa::<F8, BoundedIndices>::validate_materialization(
+                    lengths.into_iter(),
+                    cycles,
+                    0,
+                ),
+                Ok(())
             );
             lengths[0] = first_oversized;
             assert_eq!(
                 LazyBind::new::<F8>(width, 8, 1, cycles, lengths.into_iter()),
                 LazyBind::FusedMaterialize
             );
+        }
+
+        let cycles = 1024;
+        for (binds, table_len) in [(1, 255), (4, 3)] {
+            let source = BoundedIndices {
+                cycles,
+                columns: 1,
+                prefix: cycles,
+                exceptional_cycle: Some(17),
+            };
+            let mut table = vec![F8::one(); table_len];
+            table[1] = F8::from_raw(0x42);
+            let mut dense = Polynomial::new(
+                (0..cycles)
+                    .map(|row| table[usize::from(row == 17)])
+                    .collect::<Vec<_>>(),
+            );
+            let mut family = LazyFoldedRa::try_new(vec![table], source).expect("valid indices");
+            for _ in 0..binds {
+                let challenge = F8::from_raw(0x53);
+                family.bind(challenge).expect("unbound variable");
+                dense.bind_with_order(challenge, BindingOrder::LowToHigh);
+            }
+            for (row, &value) in dense.evals().iter().enumerate() {
+                assert_eq!(family.value(0, row), Ok(value));
+            }
+        }
+    }
+
+    #[test]
+    fn public_lazy_ra_rejects_invalid_reads_and_binds() {
+        let entry = F8::one();
+        let sentinel = F8::from_raw(0x42);
+        let overflowing_pair_row = 1usize << (usize::BITS - 1);
+        for (cycles, columns, prefix) in [
+            (1usize, 2, 0),
+            (128, 2, 128),
+            (128, 2, 17),
+            (1 << 17, 16, (1 << 17) - 16),
+        ] {
+            let source = BoundedIndices {
+                cycles,
+                columns,
+                prefix,
+                exceptional_cycle: None,
+            };
+            let mut family = LazyFoldedRa::try_new(vec![vec![entry; 16]; columns], source)
+                .expect("valid indices");
+            let mut pairs = vec![(sentinel, sentinel); columns];
+            let bad_polynomial = LazyRaError::PolynomialOutOfRange {
+                polynomial: columns,
+                polynomials: columns,
+            };
+            for round in 0..cycles.ilog2() {
+                let rows = cycles >> round;
+                let bad_pair_row = LazyRaError::RowOutOfRange {
+                    row: overflowing_pair_row,
+                    rows: rows / 2,
+                };
+                assert_eq!(family.value(columns, 0), Err(bad_polynomial));
+                assert_eq!(family.lo_hi(columns, 0), Err(bad_polynomial));
+                assert_eq!(
+                    family.value(0, rows),
+                    Err(LazyRaError::RowOutOfRange { row: rows, rows })
+                );
+                assert_eq!(family.lo_hi(0, overflowing_pair_row), Err(bad_pair_row));
+                assert_eq!(
+                    family.lo_hi_all(overflowing_pair_row, &mut pairs),
+                    Err(bad_pair_row)
+                );
+                assert_eq!(
+                    family.lo_hi_all(0, &mut pairs[..columns - 1]),
+                    Err(LazyRaError::OutputLengthMismatch {
+                        expected: columns,
+                        actual: columns - 1,
+                    })
+                );
+                assert!(pairs.iter().all(|&pair| pair == (sentinel, sentinel)));
+                assert_eq!(family.value(columns - 1, rows - 1), Ok(entry));
+                family.bind(sentinel).expect("unbound variable");
+            }
+            assert_eq!(family.source().is_some(), cycles == 1);
+            assert_eq!(family.bind(sentinel), Err(LazyRaError::NoVariablesLeft));
+            assert_eq!(
+                family.bind_with_memory_policy(sentinel, RetainedMemoryPolicy::Retain),
+                Err(LazyRaError::NoVariablesLeft)
+            );
+            assert_eq!(
+                family.lo_hi(0, 0),
+                Err(LazyRaError::RowOutOfRange { row: 0, rows: 0 })
+            );
+            assert_eq!(family.final_values(), vec![entry; columns]);
         }
     }
 
@@ -1590,12 +1783,12 @@ mod prefix_tests {
                 assert_eq!(lazy.prefix_len(), prefix.div_ceil(1 << round));
                 for (i, values) in dense.iter().enumerate() {
                     for (j, value) in values.iter().enumerate() {
-                        assert_eq!(lazy.value(i, j), *value);
+                        assert_eq!(lazy.value_unchecked(i, j), *value);
                     }
                 }
                 let mut pairs = vec![(F::zero(), F::zero()); columns];
                 for row in 0..dense[0].len() / 2 {
-                    lazy.lo_hi_all(row, &mut pairs);
+                    lazy.lo_hi_all_unchecked(row, &mut pairs);
                     for (pair, values) in pairs.iter().zip(&dense) {
                         assert_eq!(*pair, (values[2 * row], values[2 * row + 1]));
                     }
@@ -1612,7 +1805,7 @@ mod prefix_tests {
                         .map(|p| p[0] + challenge * (p[1] - p[0]))
                         .collect();
                 }
-                lazy.bind(challenge);
+                lazy.bind_unchecked(challenge);
             }
         }
     }
@@ -1669,7 +1862,7 @@ mod tests {
                 let mut ra = LazyFoldedRa::factored(tables.clone(), factors, 8, source);
                 let challenges: Vec<Fr> = (0..12).map(|i| Fr::from_u64(i + 2)).collect();
                 for (round, &challenge) in challenges.iter().enumerate() {
-                    ra.bind(challenge);
+                    ra.bind_unchecked(challenge);
                     assert_eq!(
                         matches!(ra, LazyFoldedRa::Dense(_)),
                         round + 1 >= switching_bind,

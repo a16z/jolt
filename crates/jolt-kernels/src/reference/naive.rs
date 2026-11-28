@@ -35,7 +35,7 @@ use std::collections::BTreeMap;
 
 use jolt_claims::{InputClaims, OutputClaims, Source, SumcheckChallenges, SymbolicSumcheck};
 use jolt_field::JoltField;
-use jolt_poly::lagrange::{interpolate_nodes_to_coeffs, LagrangeNodesError};
+use jolt_poly::lagrange::{interpolate_nodes_to_coeffs, validate_nodes};
 use jolt_poly::{BindingOrder, Polynomial, UnivariatePoly};
 use jolt_sumcheck::{ProveRounds, SumcheckError};
 use jolt_verifier::stages::relations::{
@@ -74,13 +74,7 @@ pub(crate) fn sample_dense_round<F: JoltField>(
         };
         nodes.push(point);
     }
-    // Interpolation calls validate_nodes before checking the number of values.
-    if !matches!(
-        interpolate_nodes_to_coeffs(&nodes, &[]),
-        Err(LagrangeNodesError::LengthMismatch { .. })
-    ) {
-        return Err(SumcheckError::IntegerDomainNotDistinct { domain_size });
-    }
+    validate_nodes(&nodes).map_err(|_| SumcheckError::IntegerDomainNotDistinct { domain_size })?;
     let mut evals = Vec::with_capacity(domain_size);
     for &point in &nodes {
         #[cfg(feature = "parallel")]

@@ -95,7 +95,6 @@ pub use inc_claim_reduction::OptimizedIncClaimReduction;
 pub use precommitted_reduction::{OptimizedPrecommittedAddress, OptimizedPrecommittedCycle};
 pub use ram_trace::{ram_access_columns_bytes, ram_value_collection_bytes};
 pub use streaming::StreamingFamilies;
-pub use support::{SplitLt, SplitLtDense, SplitLtTables};
 
 /// The optimized implementations' marker type: implements the RAM-family
 /// [`PrepareKernel`](crate::PrepareKernel) slots (each module here hosts its

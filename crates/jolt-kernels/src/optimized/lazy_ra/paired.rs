@@ -273,7 +273,7 @@ mod tests {
                     LookupIndexChunks::new(Arc::clone(&rows), 32, 4),
                 );
                 for (round, &challenge) in challenges.iter().enumerate() {
-                    lazy.bind(challenge);
+                    lazy.bind_unchecked(challenge);
                     let width = 1 << (round + 1);
                     if width == 2 {
                         assert!(lazy.paired_lo_hi(32).is_none());

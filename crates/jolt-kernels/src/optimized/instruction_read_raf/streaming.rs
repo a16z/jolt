@@ -303,7 +303,9 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
                     grid: vec![F::zero(); product_grid_scratch_len(factors)],
                 },
                 |scratch, row, lo, hi, terms| {
-                    cycle.combined_val.lo_hi_all(row, &mut scratch.val);
+                    cycle
+                        .combined_val
+                        .lo_hi_all_unchecked(row, &mut scratch.val);
                     let (val_lo, val_hi) = scratch.val[0];
                     scratch.evals[0] = val_hi;
                     scratch.steps[0] = val_hi - val_lo;
@@ -340,7 +342,7 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
                     1,
                     || [(F::zero(), F::zero())],
                     |val, row, lo, _, terms| {
-                        cycle.combined_val.lo_hi_all(row, val);
+                        cycle.combined_val.lo_hi_all_unchecked(row, val);
                         terms[0] = lo.iter().fold(val[0].0, |product, value| product * *value);
                     },
                 )

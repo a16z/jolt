@@ -336,7 +336,7 @@ impl<F: JoltField> RamValCheckKernel<F> {
                 IncColumn::Bound(_) => unreachable!("bound inc binds in place above"),
             };
         }
-        self.ra.bind(challenge);
+        self.ra.bind_unchecked(challenge);
         self.lt.bind(challenge);
         self.progress.advance();
         // Return freed `T`-sized columns before the stage boundary.
@@ -362,7 +362,7 @@ impl<F: JoltField> ProveRounds<F> for RamValCheckKernel<F> {
         }
 
         // Each arm keeps representation branches outside the inner loop.
-        let ra = |y: usize| self.ra.lo_hi(0, y);
+        let ra = |y: usize| self.ra.lo_hi_unchecked(0, y);
         let lt = |y: usize| self.lt.pair(y);
         let evals = match &self.inc {
             IncColumn::Raw(columns) => triple_product_round_evals(
@@ -547,8 +547,8 @@ impl<F: JoltField> SumcheckKernel<F> for SparseValCheckKernel<F> {
         self.progress.require_complete()?;
         Ok(output_claims_at(
             inputs,
-            self.ra.bound_value(),
-            self.inc.bound_value(),
+            self.ra.final_value(),
+            self.inc.final_value(),
         ))
     }
 

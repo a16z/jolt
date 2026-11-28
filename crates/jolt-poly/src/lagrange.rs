@@ -24,7 +24,14 @@ pub enum LagrangeNodesError {
     LengthMismatch { nodes: usize, values: usize },
 }
 
-fn validate_nodes<F: Field>(nodes: &[F]) -> Result<(), LagrangeNodesError> {
+/// Check that the node list is nonempty and that its nodes are pairwise distinct.
+///
+/// # Errors
+///
+/// Returns [`LagrangeNodesError::EmptyNodes`] for an empty list or
+/// [`LagrangeNodesError::RepeatedNode`] for the lexicographically first
+/// pair of equal nodes, ordered by their positions in the list.
+pub fn validate_nodes<F: Field>(nodes: &[F]) -> Result<(), LagrangeNodesError> {
     if nodes.is_empty() {
         return Err(LagrangeNodesError::EmptyNodes);
     }

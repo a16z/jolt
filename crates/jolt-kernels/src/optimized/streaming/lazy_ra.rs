@@ -803,7 +803,11 @@ mod tests {
             for (poly, dense) in dense.iter().enumerate() {
                 assert_eq!(dense.len(), (1 << rounds) >> target, "{case}");
                 for (j, value) in dense.evals().iter().enumerate() {
-                    assert_eq!(materialized.value(poly, j), *value, "{case}, {poly}, {j}");
+                    assert_eq!(
+                        materialized.value_unchecked(poly, j),
+                        *value,
+                        "{case}, {poly}, {j}"
+                    );
                 }
             }
         }
@@ -895,7 +899,7 @@ mod tests {
             );
             let target = (1..=rounds)
                 .find(|bind| {
-                    default.bind(F::from_u64(*bind as u64));
+                    default.bind_unchecked(F::from_u64(*bind as u64));
                     !matches!(default, LazyFoldedRa::Lazy(_))
                 })
                 .unwrap();

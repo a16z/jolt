@@ -193,7 +193,7 @@ fn packed_lookup_binding_matches_multilinear_weights() {
         let challenges = [3, 5, 13, 29].map(F::from_u64);
         let mut bound = LazyFoldedRa::new(tables.clone(), source);
         for challenge in challenges {
-            bound.bind(challenge);
+            bound.bind_unchecked(challenge);
         }
         let weights: Vec<F> = (0..16)
             .map(|branch| {
@@ -222,7 +222,7 @@ fn packed_lookup_binding_matches_multilinear_weights() {
                         *weight * table[digit]
                     })
                     .sum();
-                assert_eq!(bound.value(column, row), expected);
+                assert_eq!(bound.value_unchecked(column, row), expected);
             }
         }
     }

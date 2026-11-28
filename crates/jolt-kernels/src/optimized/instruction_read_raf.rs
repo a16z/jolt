@@ -1860,8 +1860,8 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
         };
         let eval_row = |scratch: &mut Scratch<F>, row: usize, e_in: F| {
             let (val, ra) = scratch.pairs.split_at_mut(1);
-            cycle.combined_val.lo_hi_all(row, val);
-            ra_tables.lo_hi_all(row, ra);
+            cycle.combined_val.lo_hi_all_unchecked(row, val);
+            ra_tables.lo_hi_all_unchecked(row, ra);
             let (lo, hi) = val[0];
             val[0] = (e_in * lo, e_in * hi);
             for ((&(lo, hi), eval), step) in scratch
@@ -1940,8 +1940,8 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
                         },
                         |(pairs, sum), row, _, weight| {
                             let (val, ra) = pairs.split_at_mut(1);
-                            cycle.combined_val.lo_hi_all(row, val);
-                            ra_tables.lo_hi_all(row, ra);
+                            cycle.combined_val.lo_hi_all_unchecked(row, val);
+                            ra_tables.lo_hi_all_unchecked(row, ra);
                             let value = pairs
                                 .iter()
                                 .fold(F::one(), |product, pair| product * pair.0);

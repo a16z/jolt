@@ -843,7 +843,7 @@ impl<F: JoltField> ProveRounds<F> for OptimizedBooleanityCycleKernel<F> {
                 if let Some(paired) = &paired {
                     paired.gather(row, &mut scratch.pairs);
                 } else {
-                    tables.lo_hi_all(row, &mut scratch.pairs);
+                    tables.lo_hi_all_unchecked(row, &mut scratch.pairs);
                 }
                 let mut constant = F::Accumulator::default();
                 let mut leading = F::Accumulator::default();
@@ -889,7 +889,7 @@ impl<F: JoltField> ProveRounds<F> for OptimizedBooleanityCycleKernel<F> {
                                 if let Some(paired) = &paired {
                                     paired.gather(row, pairs);
                                 } else {
-                                    tables.lo_hi_all(row, pairs);
+                                    tables.lo_hi_all_unchecked(row, pairs);
                                 }
                                 let mut value = F::Accumulator::default();
                                 for ((_, hi), rho) in
@@ -931,7 +931,7 @@ impl<F: JoltField> SumcheckKernel<F> for OptimizedBooleanityCycleKernel<F> {
             .iter()
             .copied()
             .enumerate()
-            .map(|(i, id)| (id, tables.value(i, 0) * self.opening_unscale[i]))
+            .map(|(i, id)| (id, tables.value_unchecked(i, 0) * self.opening_unscale[i]))
             .collect();
         SumcheckOutputClaims::<F, Self::Relation>::from_opening_values(|id| values.get(id).copied())
             .map_err(SumcheckKernelError::from)

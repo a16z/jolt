@@ -175,7 +175,7 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
                 .round_mut()
                 .ok_or_else(|| eq_round_error(round))?
                 .bind(challenge);
-            cycle.combined_val.bind(challenge);
+            cycle.combined_val.bind_unchecked(challenge);
             match &mut cycle.ra {
                 CycleRa::Lazy(ra) => ra.bind_with_paired_gather(challenge),
                 CycleRa::Streamed(ra) => {
