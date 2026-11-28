@@ -1377,7 +1377,7 @@ impl<F: JoltField> SparseCycleColumn<F> {
 
     /// The column's value once every cycle variable is bound; zero without
     /// an entry.
-    pub fn final_value(&self) -> F {
+    pub fn bound_value(&self) -> F {
         debug_assert!(self.entries.iter().all(|entry| entry.row == 0));
         self.entries.first().map_or(F::zero(), |entry| entry.value)
     }

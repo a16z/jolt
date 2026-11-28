@@ -74,7 +74,8 @@ pub(crate) use streaming::{LookupIndexDigits, LookupIndexRow};
 
 use super::constant_suffix::ConstantSuffix;
 use super::lazy_ra::{
-    ChunkIndexSource, LazyFoldedRa, LazyRaBranches, PairedBranchTables, PairedGather,
+    can_gather_packed, gather_pairs_by_index, gather_values_by_index, ChunkIndexSource,
+    LazyFoldedRa, LazyRaBranches, PairedBranchTables, PairedGather,
 };
 use super::streaming::StreamedFoldedRa;
 use super::support::{
@@ -383,6 +384,10 @@ impl LookupIndexChunks {
         }
     }
 
+    fn can_gather_all_chunks<F>(&self, tables: &[Vec<F>], width: usize) -> bool {
+        tables.len() == self.chunks && can_gather_packed(tables, width, 1usize << self.chunk_bits)
+    }
+
     /// `gather_pairs` at `bits`-wide chunks. Always inlined, so a caller
     /// passing a literal `bits` gets immediate shifts instead of the generic
     /// u128 shift by a runtime amount.
@@ -446,6 +451,10 @@ impl ChunkIndexSource for LookupIndexChunks {
         out: &mut [&mut [F]],
         output_row: usize,
     ) {
+        if !self.can_gather_all_chunks(tables, width) {
+            gather_values_by_index(self, tables, width, row, out, output_row);
+            return;
+        }
         let mut local = [0u128; 16];
         let mut heap;
         let indices = if width <= local.len() {
@@ -477,6 +486,10 @@ impl ChunkIndexSource for LookupIndexChunks {
         row: usize,
         out: &mut [(F, F)],
     ) {
+        if !self.can_gather_all_chunks(tables, width) {
+            gather_pairs_by_index(self, tables, width, row, out);
+            return;
+        }
         match self.chunk_bits {
             4 => self.gather_chunk_pairs(4, tables, width, row, out),
             16 => self.gather_chunk_pairs(16, tables, width, row, out),
@@ -493,7 +506,7 @@ impl PairedGather<Self> for LookupIndexChunks {
         start: usize,
         visit: impl FnMut(usize, F),
     ) {
-        if source.chunk_bits == 4 {
+        if source.chunk_bits == 4 && tables.columns() == source.chunks {
             tables.visit_four_bit::<BRANCHES>(
                 tables.columns(),
                 |branch| source.packed_index(start + branch),

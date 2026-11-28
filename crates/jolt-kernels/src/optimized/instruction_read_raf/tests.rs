@@ -24,6 +24,8 @@ use jolt_witness::{RowSource, TraceBackend};
 #[cfg(feature = "parallel")]
 use rayon::ThreadPoolBuilder;
 
+use crate::optimized::constant_suffix::ConstantSuffix;
+use crate::optimized::lazy_ra::ChunkIndexSource;
 use crate::optimized::registers_read_write::test_support::structured_fixture;
 use crate::optimized::streaming::VISIT_ROWS;
 use crate::optimized::support::BundleStore;
@@ -57,6 +59,60 @@ fn pack(rows: &[InstructionReadRafWitness]) -> Vec<InstructionCycleRow> {
 
 fn fr(value: u64) -> Fr {
     Fr::from_u64(value)
+}
+
+fn assert_lookup_chunk_gathers(
+    keys: [u128; 4],
+    tables: &[Vec<Fr>],
+    width: usize,
+    expected: &[(Fr, Fr)],
+) {
+    let cycles = keys.len();
+    let rows = keys
+        .into_iter()
+        .map(|key| {
+            InstructionCycleRow::new(
+                key,
+                None,
+                false,
+                0,
+                None,
+                #[cfg(feature = "akita")]
+                FusedInc::default(),
+            )
+        })
+        .collect();
+    let source = LookupIndexChunks::new(Arc::new(ConstantSuffix::new(rows, cycles)), 2, 4);
+    let mut pairs = vec![(fr(0), fr(0)); tables.len()];
+    source.gather_pairs(tables, width, 0, &mut pairs);
+    assert_eq!(pairs, expected);
+
+    let mut values = vec![[fr(0); 2]; tables.len()];
+    let mut columns: Vec<&mut [Fr]> = values.iter_mut().map(|column| &mut column[..]).collect();
+    source.gather_values(tables, width, 0, &mut columns, 1);
+    source.gather_values(tables, width, 1, &mut columns, 0);
+    for (column, &(lo, hi)) in values.iter().zip(expected) {
+        assert_eq!(*column, [hi, lo]);
+    }
+}
+
+#[test]
+fn lookup_chunk_gathers_use_the_leading_columns() {
+    let tables = [(0..16).map(fr).collect()];
+    assert_lookup_chunk_gathers([0x12, 0x34, 0x56, 0x78], &tables, 1, &[(fr(1), fr(3))]);
+}
+
+#[test]
+fn lookup_chunk_gathers_use_each_tables_branch_stride() {
+    let tables = [
+        (0..34).map(fr).collect::<Vec<_>>(),
+        (100..136).map(fr).collect(),
+    ];
+    let expected = [
+        (tables[0][0] + tables[0][17], tables[0][0] + tables[0][17]),
+        (tables[1][1] + tables[1][20], tables[1][3] + tables[1][22]),
+    ];
+    assert_lookup_chunk_gathers([0x01, 0x02, 0x03, 0x04], &tables, 2, &expected);
 }
 
 fn challenge<F: JoltField>(round: usize) -> F {
@@ -155,7 +211,7 @@ fn packed_instruction_row_roundtrips() {
 #[test]
 fn packed_lookup_binding_matches_multilinear_weights() {
     fn check<F: JoltField>(columns: usize, bits: usize) {
-        use super::super::{constant_suffix::ConstantSuffix, lazy_ra::LazyFoldedRa};
+        use super::super::lazy_ra::LazyFoldedRa;
         use rand_chacha::ChaCha20Rng;
         use rand_core::{RngCore, SeedableRng};
 

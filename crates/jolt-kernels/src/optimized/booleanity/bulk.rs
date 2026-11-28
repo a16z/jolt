@@ -4,7 +4,9 @@
 use super::{BooleanityChunks, ChunkIndexSource};
 use jolt_field::JoltField;
 
-use crate::optimized::lazy_ra::{PairedBranchTables, PairedGather};
+use crate::optimized::lazy_ra::{
+    can_gather_packed, gather_pairs_by_index, PairedBranchTables, PairedGather,
+};
 
 impl BooleanityChunks {
     #[inline(always)]
@@ -102,6 +104,10 @@ impl ChunkIndexSource for BooleanityChunks {
     ) {
         let instruction = out.len().min(self.instruction_chunks);
         let stride = 1usize << self.chunk_bits;
+        if !can_gather_packed(tables, width, stride) {
+            gather_pairs_by_index(self, tables, width, row, out);
+            return;
+        }
         let mask = (stride - 1) as u128;
         if instruction != 0 {
             let skip = (self.instruction_chunks - instruction) * self.chunk_bits;
@@ -244,10 +250,11 @@ mod tests {
                     instruction_chunks: instruction,
                     chunk_bits: bits,
                 };
-                for width in [1, 2, 4, 8] {
+                for (width, padding) in [(1, 0), (2, 0), (2, 1), (4, 0), (8, 0)] {
                     let tables: Vec<Vec<F>> = (0..source.num_columns())
                         .map(|column| {
-                            (0..width * addresses)
+                            let stride = addresses + padding * (column + 1);
+                            (0..width * stride)
                                 .map(|i| {
                                     let value = F::from_u64((column * 101 + i * 37 + 13) as u64);
                                     if (column + i) % 2 == 0 {
@@ -270,18 +277,19 @@ mod tests {
                             let mut pairs = vec![(F::zero(), F::zero()); columns];
                             source.gather_pairs(&tables[..columns], width, row, &mut pairs);
                             for column in 0..columns {
+                                let stride = tables[column].len() / width;
                                 let expected: [F; 2] = std::array::from_fn(|side| {
                                     (0..width)
                                         .filter_map(|branch| {
                                             source
                                                 .index(column, (2 * row + side) * width + branch)
-                                                .map(|i| tables[column][branch * addresses + i])
+                                                .map(|i| tables[column][branch * stride + i])
                                         })
                                         .sum()
                                 });
                                 assert_eq!(pairs[column], (expected[0], expected[1]));
                             }
-                            if width <= 2 {
+                            if width <= 2 && padding == 0 {
                                 let radix = addresses + 1;
                                 let mut seen = vec![false; columns];
                                 source.for_each_category_pair(

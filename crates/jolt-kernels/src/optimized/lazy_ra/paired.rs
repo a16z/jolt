@@ -279,31 +279,33 @@ mod tests {
                         assert!(lazy.paired_lo_hi(32).is_none());
                         continue;
                     }
-                    let paired = lazy.paired_lo_hi(32).unwrap();
-                    for row in [0, 17, (prefix - 1) / (2 * width), cycles / (2 * width) - 1] {
-                        let mut actual = vec![(F::zero(), F::zero()); 32];
-                        paired.gather(row, &mut actual);
-                        for (column, pair) in actual.iter().enumerate() {
-                            for (side, got) in [pair.0, pair.1].into_iter().enumerate() {
-                                let mut expected = F::zero();
-                                for branch in 0..width {
-                                    let cycle = (2 * row + side) * width + branch;
-                                    let key = indices[cycle.min(prefix)];
-                                    let digit = ((key >> (4 * (31 - column))) & 15) as usize;
-                                    let weight = challenges[..=round].iter().enumerate().fold(
-                                        F::one(),
-                                        |weight, (bit, &r)| {
-                                            weight
-                                                * if branch & (1 << bit) == 0 {
-                                                    F::one() - r
-                                                } else {
-                                                    r
-                                                }
-                                        },
-                                    );
-                                    expected += weight * tables[column][digit];
+                    for columns in [1, 32] {
+                        let paired = lazy.paired_lo_hi(columns).unwrap();
+                        for row in [0, 17, (prefix - 1) / (2 * width), cycles / (2 * width) - 1] {
+                            let mut actual = vec![(F::zero(), F::zero()); columns];
+                            paired.gather(row, &mut actual);
+                            for (column, pair) in actual.iter().enumerate() {
+                                for (side, got) in [pair.0, pair.1].into_iter().enumerate() {
+                                    let mut expected = F::zero();
+                                    for branch in 0..width {
+                                        let cycle = (2 * row + side) * width + branch;
+                                        let key = indices[cycle.min(prefix)];
+                                        let digit = ((key >> (4 * (31 - column))) & 15) as usize;
+                                        let weight = challenges[..=round].iter().enumerate().fold(
+                                            F::one(),
+                                            |weight, (bit, &r)| {
+                                                weight
+                                                    * if branch & (1 << bit) == 0 {
+                                                        F::one() - r
+                                                    } else {
+                                                        r
+                                                    }
+                                            },
+                                        );
+                                        expected += weight * tables[column][digit];
+                                    }
+                                    assert_eq!(got, expected, "prefix {prefix}, width {width}, row {row}, column {column}, side {side}");
                                 }
-                                assert_eq!(got, expected, "prefix {prefix}, width {width}, row {row}, column {column}, side {side}");
                             }
                         }
                     }

@@ -139,7 +139,9 @@ mod lazy_ra {
     use jolt_field::{Fr, Ring};
     use jolt_poly::{BindingOrder, Polynomial};
 
-    use crate::optimized::lazy_ra::{ChunkIndexSource, LazyFoldedRa, RetainedMemoryPolicy};
+    use crate::optimized::lazy_ra::{
+        ChunkIndexSource, LazyFoldedRa, LazyRaError, RetainedMemoryPolicy,
+    };
 
     struct Indices {
         columns: Vec<Vec<Option<usize>>>,
@@ -209,8 +211,20 @@ mod lazy_ra {
             let mut lazy = LazyFoldedRa::try_new(tables, source).expect("valid indices");
             assert_eq!(lazy.source().map(ChunkIndexSource::cycles), Some(CYCLES));
             assert_eq!(lazy.num_polys(), dense.len());
-            assert!(!lazy.try_scale_initial_polynomials(&[(1, scale), (1, scale)]));
-            assert!(lazy.try_scale_initial_polynomials(&[(1, scale)]));
+            let invalid = dense.len();
+            let out_of_range = LazyRaError::PolynomialOutOfRange {
+                polynomial: invalid,
+                polynomials: dense.len(),
+            };
+            assert_eq!(
+                lazy.try_scale_initial_polynomials(&[(1, scale), (1, scale)]),
+                Err(LazyRaError::RepeatedPolynomial { polynomial: 1 })
+            );
+            assert_eq!(
+                lazy.try_scale_initial_polynomials(&[(1, scale), (invalid, scale)]),
+                Err(out_of_range)
+            );
+            assert_eq!(lazy.try_scale_initial_polynomials(&[(1, scale)]), Ok(true));
             let mut pairs = vec![(Fr::from_u64(0), Fr::from_u64(0)); dense.len()];
             for round in 0..CYCLES.ilog2() {
                 for row in 0..dense[0].len() / 2 {
@@ -234,9 +248,16 @@ mod lazy_ra {
                 for poly in &mut dense {
                     poly.bind_with_order(challenge, BindingOrder::LowToHigh);
                 }
+                if round == 0 {
+                    assert_eq!(lazy.try_scale_initial_polynomials(&[(1, scale)]), Ok(false));
+                }
             }
             assert!(lazy.source().is_none());
-            assert!(!lazy.try_scale_initial_polynomials(&[(1, scale)]));
+            assert_eq!(lazy.try_scale_initial_polynomials(&[(1, scale)]), Ok(false));
+            assert_eq!(
+                lazy.try_scale_initial_polynomials(&[(invalid, scale)]),
+                Err(out_of_range)
+            );
             assert_eq!(
                 lazy.final_values(),
                 dense.iter().map(|poly| poly.evals()[0]).collect::<Vec<_>>(),

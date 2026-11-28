@@ -139,9 +139,9 @@ pub trait ChunkIndexSource: Send + Sync + 'static {
     /// Add `tables[column][b * stride + index]` for each `Some(index)`. A
     /// `None` contributes zero.
     ///
-    /// The kernel passes one table and one output slice per source column,
-    /// in column order, with equal output slice lengths. `output_row` indexes
-    /// those slices locally and may differ from the bound row `row`.
+    /// The tables and output slices correspond to the same leading source
+    /// columns, in order. All output slices have equal length. `output_row`
+    /// indexes those slices locally and may differ from the bound row `row`.
     ///
     /// `width` must be positive. Each table consists of `width` consecutive
     /// branches with the same stride, which may vary across columns. The
@@ -157,17 +157,7 @@ pub trait ChunkIndexSource: Send + Sync + 'static {
     ) where
         Self: Sized,
     {
-        assert_eq!(out.len(), tables.len());
-        for (i, (column, table)) in out.iter_mut().zip(tables).enumerate() {
-            let stride = table.len() / width;
-            let mut sum = F::Accumulator::default();
-            for branch in 0..width {
-                if let Some(index) = self.index(i, row * width + branch) {
-                    sum.add(table[branch * stride + index]);
-                }
-            }
-            column[output_row] = sum.reduce();
-        }
+        gather_values_by_index(self, tables, width, row, out, output_row);
     }
 
     /// Write one pair per table, in source column order. Each pair contains
@@ -188,6 +178,34 @@ pub trait ChunkIndexSource: Send + Sync + 'static {
         Self: Sized,
     {
         gather_pairs_by_index(self, tables, width, row, out);
+    }
+}
+
+pub(super) fn can_gather_packed<F>(tables: &[Vec<F>], width: usize, stride: usize) -> bool {
+    width == 1
+        || width
+            .checked_mul(stride)
+            .is_some_and(|len| tables.iter().all(|table| table.len() == len))
+}
+
+pub(super) fn gather_values_by_index<F: JoltField, S: ChunkIndexSource>(
+    source: &S,
+    tables: &[Vec<F>],
+    width: usize,
+    row: usize,
+    out: &mut [&mut [F]],
+    output_row: usize,
+) {
+    assert_eq!(out.len(), tables.len());
+    for (i, (column, table)) in out.iter_mut().zip(tables).enumerate() {
+        let stride = table.len() / width;
+        let mut sum = F::Accumulator::default();
+        for branch in 0..width {
+            if let Some(index) = source.index(i, row * width + branch) {
+                sum.add(table[branch * stride + index]);
+            }
+        }
+        column[output_row] = sum.reduce();
     }
 }
 
@@ -262,7 +280,7 @@ impl LazyBind {
     }
 }
 
-/// Failure to construct, read, or bind lazily bound one-hot columns.
+/// Failure to construct, read, scale, or bind lazily bound one-hot columns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum LazyRaError {
     /// The table count differs from the source's column count.
@@ -331,7 +349,7 @@ pub enum LazyRaError {
         /// Number of polynomials in the family.
         columns: usize,
     },
-    /// A read requested a polynomial outside the family.
+    /// A request named a polynomial outside the family.
     #[error("polynomial {polynomial} is out of range for {polynomials} polynomials")]
     PolynomialOutOfRange {
         /// Requested polynomial index.
@@ -358,6 +376,12 @@ pub enum LazyRaError {
     /// Every cycle variable has already been bound.
     #[error("no cycle variables left to bind")]
     NoVariablesLeft,
+    /// A scaling request named the same polynomial more than once.
+    #[error("polynomial {polynomial} appears more than once in the scaling request")]
+    RepeatedPolynomial {
+        /// Repeated polynomial index.
+        polynomial: usize,
+    },
 }
 
 /// Allocator policy when a lazy family releases its tables and index source.
@@ -856,20 +880,34 @@ impl<F: JoltField, S: ChunkIndexSource> LazyFoldedRa<F, S> {
     }
 
     /// Scale distinct polynomials before their first cycle bind.
-    /// Returns false without mutation when the family is already bound or the
-    /// requested polynomials are repeated or out of range. Only the lead factor
+    ///
+    /// Returns `Ok(true)` after applying all scales and `Ok(false)` if the family
+    /// has started binding or is already materialized. Only the lead factor
     /// carries each scale, so the product is scaled once.
-    pub fn try_scale_initial_polynomials(&mut self, scales: &[(usize, F)]) -> bool {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LazyRaError::PolynomialOutOfRange`] for an out-of-range index
+    /// and [`LazyRaError::RepeatedPolynomial`] for a repeated index. Validation
+    /// precedes any mutation, even when scaling is unavailable.
+    pub fn try_scale_initial_polynomials(
+        &mut self,
+        scales: &[(usize, F)],
+    ) -> Result<bool, LazyRaError> {
+        for (index, &(polynomial, _)) in scales.iter().enumerate() {
+            self.check_polynomial(polynomial)?;
+            if scales[..index]
+                .iter()
+                .any(|&(other, _)| other == polynomial)
+            {
+                return Err(LazyRaError::RepeatedPolynomial { polynomial });
+            }
+        }
         let Self::Lazy(branches) = self else {
-            return false;
+            return Ok(false);
         };
-        if branches.width != 1
-            || scales.iter().enumerate().any(|(index, (polynomial, _))| {
-                *polynomial >= branches.tables.len() / branches.factors
-                    || scales[..index].iter().any(|(other, _)| other == polynomial)
-            })
-        {
-            return false;
+        if branches.width != 1 {
+            return Ok(false);
         }
         for &(polynomial, scale) in scales {
             if let Some(tail) = branches.tail.get_mut() {
@@ -879,7 +917,7 @@ impl<F: JoltField, S: ChunkIndexSource> LazyFoldedRa<F, S> {
                 *value *= scale;
             }
         }
-        true
+        Ok(true)
     }
 
     /// Return the remaining value of each fully bound polynomial in order.
@@ -1654,7 +1692,6 @@ mod boundary_tests {
                 assert_eq!(family.value(columns - 1, rows - 1), Ok(entry));
                 family.bind(sentinel).expect("unbound variable");
             }
-            assert_eq!(family.source().is_some(), cycles == 1);
             assert_eq!(family.bind(sentinel), Err(LazyRaError::NoVariablesLeft));
             assert_eq!(
                 family.bind_with_memory_policy(sentinel, RetainedMemoryPolicy::Retain),

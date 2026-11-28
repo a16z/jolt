@@ -547,8 +547,8 @@ impl<F: JoltField> SumcheckKernel<F> for SparseValCheckKernel<F> {
         self.progress.require_complete()?;
         Ok(output_claims_at(
             inputs,
-            self.ra.final_value(),
-            self.inc.final_value(),
+            self.ra.bound_value(),
+            self.inc.bound_value(),
         ))
     }
 

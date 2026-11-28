@@ -299,7 +299,7 @@ impl<F: JoltField> RamReadWriteKernel<F> {
             .bind(r);
         let phase = if round + 1 == self.log_t {
             let inc = PrefixColumn {
-                values: vec![inc.final_value()],
+                values: vec![inc.bound_value()],
                 tail: [F::zero(); 2],
             };
             self.finish_cycle_rounds(matrix, gruen, inc)
