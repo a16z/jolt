@@ -75,7 +75,7 @@ pub(crate) use streaming::{LookupIndexDigits, LookupIndexRow};
 use super::constant_suffix::ConstantSuffix;
 use super::lazy_ra::{
     can_gather_packed, gather_pairs_by_index, gather_values_by_index, ChunkIndexSource,
-    LazyFoldedRa, LazyRaBranches, PairedBranchTables, PairedGather,
+    LazyFoldedRa, PairedBranchTables, PairedGather,
 };
 use super::streaming::StreamedFoldedRa;
 use super::support::{
@@ -1850,17 +1850,10 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
                 .copied()
                 .unwrap_or(F::zero())
             * ra_tables.tail_values().iter().copied().product::<F>();
-        let groups = match (ra_tables, &cycle.combined_val) {
-            (
-                LazyFoldedRa::Lazy(LazyRaBranches {
-                    source, width: 1, ..
-                }),
-                LazyFoldedRa::Lazy(LazyRaBranches {
-                    source: claims,
-                    width: 1,
-                    ..
-                }),
-            ) => CyclePairGroups::new(source, claims, prefix_pairs, cycle.gruen.e_in_current_len()),
+        let groups = match (ra_tables.lazy_branches(), cycle.combined_val.lazy_branches()) {
+            (Some((_, 1, _, source)), Some((_, 1, _, claims))) => {
+                CyclePairGroups::new(source, claims, prefix_pairs, cycle.gruen.e_in_current_len())
+            }
             _ => None,
         };
         let make_scratch = || Scratch {

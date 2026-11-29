@@ -1,48 +1,10 @@
-//! Lazily bound address-folded one-hot selectors for the stage-6b RA
-//! virtualization kernels — the legacy `SharedRaPolynomials` /
-//! `RaPolynomial` round state machine, generalized over the hot-index
-//! source.
+//! Lazily bound one-hot selectors over a per-cycle index source.
 //!
-//! The direct shape materializes every committed selector dense over the
-//! cycle domain at prepare: `N × T` field elements, the stage-6b memory wall
-//! at scale (the committed instruction RA family alone is `8 × T`). But an
-//! unbound selector column is a point mass — `ra_i(·, j)` is
-//! `eq(r_chunk_i, chunk_i(j))`, one scale-table lookup per cycle — and the
-//! first cycle binds preserve that structure: after `b < 4` binds the bound
-//! value at index `j` is the gather
-//!
-//! ```text
-//! value(i, j) = Σ_{offset < 2^b} branch_tables[i][offset][index(i, j·2^b + offset)]
-//! ```
-//!
-//! where branch table `offset` is the base scale table pre-scaled by that
-//! offset's bound-bit eq weight (legacy `SharedRaRound1→2→3` pre-scaling).
-//! Pre-scaling keeps the round-loop gathers multiplication-free — one table
-//! lookup and one addition per branch — because the eq weights are folded
-//! into the `N × 2^b × 2^w` tables at bind time (a few thousand entries)
-//! instead of multiplied per cycle. By default the fourth bind materializes
-//! the explicit prefix and drops the index source. If the source establishes
-//! a constant suffix starting at `P`, each polynomial holds `ceil(P/16)`
-//! elements and one implicit tail value; otherwise it holds `T/16`. Families
-//! of at least `ROW_ORDER_MIN_POLYS` paired-eligible polynomials store those
-//! elements row-major in one vector instead of one vector each. Low-bit binding
-//! preserves a constant suffix and rounds its boundary upward. When the base
-//! tables are too large to stay cache-resident, materialization happens one
-//! bind earlier, at branch width eight (`max_width`). Large address domains switch
-//! sooner when expanding the branch tables would cost at least as many field
-//! elements as the bound dense tables.
-//!
-//! A polynomial whose base table is too large to tensor out (a virtual RA
-//! over a wide lookup-index chunk) is served as the product of `factors`
-//! point-mass columns: only its lead column's table carries the branch
-//! weights, and every branch multiplies in the trailing columns' unscaled
-//! entries — `factors − 1` multiplications per branch.
-//!
-//! Byte parity: every gathered value is the same polynomial of the same
-//! table entries and challenges as the iterated `lo + r·(hi − lo)` dense
-//! bind — identical monomials, exact field algebra (pre-scaling only
-//! reassociates the weight product) — so round messages and output claims
-//! are bit-identical. Kernel parity tests check this against the naive dense path.
+//! Each selector value starts as one scale-table lookup per cycle. Binding
+//! pre-scales one table block per branch, keeping single-factor gathers to
+//! one lookup and addition per branch. When the next doubling would cost
+//! more than storing the bound evaluations, the bind materializes them.
+//! A constant suffix needs one tail value per selector regardless of length.
 
 #[cfg(feature = "allocative")]
 use allocative::Allocative;
@@ -435,16 +397,16 @@ pub struct LazyRaBranches<F: JoltField, S> {
     /// `tables[c][offset · stride_c + k]`, with
     /// `stride_c = tables[c].len() / width`. Trailing columns keep their
     /// unscaled base tables.
-    pub tables: Vec<Vec<F>>,
+    tables: Vec<Vec<F>>,
     /// Bound-bit branch count (`2^binds`: 1, 2, …, `max_width`).
-    pub width: usize,
+    width: usize,
     /// The widest lazy branch set; the next bind materializes dense.
-    pub max_width: usize,
+    max_width: usize,
     /// Point-mass columns per polynomial.
-    pub factors: usize,
-    pub prefix_len: usize,
+    factors: usize,
+    prefix_len: usize,
     tail: OnceLock<Vec<F>>,
-    pub source: S,
+    source: S,
 }
 
 /// Opaque storage for polynomials materialized over the full bound domain.
@@ -487,13 +449,13 @@ pub struct LazyRaRows<F: JoltField> {
 impl<F: JoltField> LazyRaRows<F> {
     /// Row-major `values` over the first `values.len() / tail.len()` rows of a
     /// `len`-row domain whose remaining rows equal `tail`.
-    pub fn new(values: Vec<F>, tail: Vec<F>, len: usize) -> Self {
+    fn new(values: Vec<F>, tail: Vec<F>, len: usize) -> Self {
         Self { values, tail, len }
     }
 }
 
 impl<F: JoltField> LazyRaDense<F> {
-    pub fn new(polys: Vec<Polynomial<F>>) -> Self {
+    fn new(polys: Vec<Polynomial<F>>) -> Self {
         Self { polys }
     }
 
@@ -509,6 +471,26 @@ impl<F: JoltField> LazyRaDense<F> {
         }
         #[cfg(not(feature = "parallel"))]
         self.polys.iter_mut().for_each(bind);
+    }
+}
+
+impl<F: JoltField, S> LazyFoldedRa<F, S> {
+    /// Construct from explicit prefix rows and one suffix value per polynomial.
+    pub fn from_rows(values: Vec<F>, tail: Vec<F>, cycles: usize) -> Self {
+        assert!(cycles.is_power_of_two());
+        assert!(!tail.is_empty() && values.len().is_multiple_of(tail.len()));
+        assert!(values.len() / tail.len() <= cycles);
+        Self::Rows(LazyRaRows::new(values, tail, cycles))
+    }
+
+    /// Borrow the per-column branch tables, width, factor count, and index source.
+    /// The lead factor stores consecutive branch blocks. Trailing factors store
+    /// one unscaled block each.
+    pub fn lazy_branches(&self) -> Option<(&[Vec<F>], usize, usize, &S)> {
+        let Self::Lazy(branches) = self else {
+            return None;
+        };
+        Some((&branches.tables, branches.width, branches.factors, &branches.source))
     }
 }
 
