@@ -58,6 +58,7 @@ use jolt_claims::protocols::jolt::geometry::dimensions::{
 use jolt_claims::protocols::jolt::JoltOpeningId;
 use jolt_claims::OutputClaims;
 use jolt_field::{Accumulator, JoltField};
+use jolt_kernel_algorithms::TableError;
 #[cfg(feature = "akita")]
 use jolt_poly::bind_prefix_in_place;
 use jolt_poly::{
@@ -1303,6 +1304,14 @@ struct CycleKernel<F: JoltField> {
 }
 impl<F: JoltField> CycleKernel<F> {
     fn bind(&mut self, challenge: F) -> Result<(), WitnessError> {
+        if self.progress.bound() == self.progress.total() {
+            return Err(table_geometry(TableError::NoVariablesLeft));
+        }
+        // Shrink the coefficient tables before the rows can materialize, so
+        // the old coefficient capacity is freed before the dense RA rows exist.
+        self.combined.bind(challenge);
+        #[cfg(feature = "akita")]
+        self.fused_combined.bind(challenge);
         let materialized = match &mut self.rows {
             CycleRows::Lazy(rows) => {
                 rows.bind(challenge)?;
@@ -1310,9 +1319,6 @@ impl<F: JoltField> CycleKernel<F> {
             }
             CycleRows::Streamed(rows) => rows.bind(challenge)?,
         };
-        self.combined.bind(challenge);
-        #[cfg(feature = "akita")]
-        self.fused_combined.bind(challenge);
         if let Some(dense) = materialized {
             let explicit = dense.ra.prefix_len();
             self.combined.extend(explicit);

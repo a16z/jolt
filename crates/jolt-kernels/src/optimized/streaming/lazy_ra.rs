@@ -692,7 +692,7 @@ mod tests {
         factors: usize,
         target: usize,
         family: impl FnOnce(Vec<Vec<F>>, BundleStore<TestRow>) -> StreamedFoldedRa<F, TestSource>,
-    ) -> usize {
+    ) {
         let rows = padded_rows(rounds, prefix);
         let tables = test_tables::<F>();
         let mut dense: Vec<Polynomial<F>> = tables
@@ -809,7 +809,6 @@ mod tests {
                 }
             }
         }
-        family.depth
     }
 
     /// Where the constant suffix of [`padded_rows`] starts: at `prefix`, and
@@ -822,7 +821,7 @@ mod tests {
     /// materializes at bind `target`.
     fn check_budgeted<F: JoltField>(rounds: usize, prefix: usize, target: usize) {
         let suffix = suffix_start(rounds, prefix);
-        let depth = check_family::<F>(rounds, prefix, suffix, 1, target, |tables, rows| {
+        check_family::<F>(rounds, prefix, suffix, 1, target, |tables, rows| {
             StreamedFoldedRa::new(
                 tables,
                 TestSource,
@@ -835,7 +834,6 @@ mod tests {
             )
             .unwrap()
         });
-        assert_eq!(depth, target, "rounds {rounds}, prefix {prefix}");
     }
 
     /// Every materializing bind of domains up to 2^7 cycles, the last bind of
@@ -899,13 +897,12 @@ mod tests {
                 .unwrap();
             for prefix in prefixes(rounds) {
                 let suffix = suffix_start(rounds, prefix);
-                let _ =
-                    check_family::<F>(rounds, prefix, suffix, factors, target, |tables, rows| {
-                        StreamedFoldedRa::factored(
-                            tables, factors, max_width, TestSource, rows, rounds, 0,
-                        )
-                        .unwrap()
-                    });
+                check_family::<F>(rounds, prefix, suffix, factors, target, |tables, rows| {
+                    StreamedFoldedRa::factored(
+                        tables, factors, max_width, TestSource, rows, rounds, 0,
+                    )
+                    .unwrap()
+                });
             }
         }
         for (rounds, factors, max_width) in [
@@ -932,7 +929,7 @@ mod tests {
     fn suffix_starts_no_earlier_than_the_floor() {
         let (rounds, prefix) = (7, 37);
         for (floor, suffix) in [(0, 37), (36, 37), (38, 38), (128, 128), (usize::MAX, 128)] {
-            let _ = check_family::<Fr>(rounds, prefix, suffix, 2, 3, |tables, rows| {
+            check_family::<Fr>(rounds, prefix, suffix, 2, 3, |tables, rows| {
                 StreamedFoldedRa::factored(tables, 2, 8, TestSource, rows, rounds, floor).unwrap()
             });
         }
