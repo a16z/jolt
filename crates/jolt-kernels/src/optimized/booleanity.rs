@@ -548,7 +548,7 @@ impl<F: JoltField> OptimizedBooleanityCycleKernel<F> {
             .ok_or_else(|| eq_round_error(round))?
             .bind(challenge);
         match &mut self.tables {
-            CycleTables::Lazy(tables) => tables.bind_with_paired_gather(challenge),
+            CycleTables::Lazy(tables) => tables.bind_with_paired_gather(challenge).map_err(|_| eq_round_error(round))?,
             CycleTables::Streamed(selectors) => {
                 if let Some(dense) = selectors.bind(challenge).map_err(rows_unavailable)? {
                     self.tables = CycleTables::Lazy(dense);

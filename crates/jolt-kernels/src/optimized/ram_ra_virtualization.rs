@@ -410,7 +410,7 @@ impl<F: JoltField> RamRaVirtualizationKernel<F> {
             .round_mut()
             .ok_or_else(|| eq_round_error(round))?
             .bind(challenge);
-        self.folded_ra.bind_unchecked(challenge);
+        self.folded_ra.bind(challenge).unwrap();
         self.progress.advance();
         Ok(())
     }

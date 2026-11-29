@@ -164,7 +164,7 @@ fn check_categorical_case<F: JoltField>(
                     }
                     column.truncate(column.len() / 2);
                 }
-                lazy.bind_unchecked(bind);
+                lazy.bind(bind).unwrap();
                 eq.round_mut().unwrap().bind(bind);
                 prefix *= bit * bind + (F::one() - bit) * (F::one() - bind);
             }

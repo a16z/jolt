@@ -994,7 +994,7 @@ struct LazyRows<F: JoltField> {
 
 impl<F: JoltField> LazyRows<F> {
     fn bind(&mut self, challenge: F) {
-        self.ra.bind_unchecked(challenge);
+        self.ra.bind(challenge).unwrap();
         #[cfg(feature = "akita")]
         self.fused_inc.bind(challenge);
     }

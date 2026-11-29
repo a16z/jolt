@@ -336,7 +336,7 @@ impl<F: JoltField> RamValCheckKernel<F> {
                 IncColumn::Bound(_) => unreachable!("bound inc binds in place above"),
             };
         }
-        self.ra.bind_unchecked(challenge);
+        self.ra.bind(challenge).unwrap();
         self.lt.bind(challenge);
         self.progress.advance();
         // Return freed `T`-sized columns before the stage boundary.

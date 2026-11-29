@@ -249,7 +249,7 @@ fn packed_lookup_binding_matches_multilinear_weights() {
         let challenges = [3, 5, 13, 29].map(F::from_u64);
         let mut bound = LazyFoldedRa::new(tables.clone(), source);
         for challenge in challenges {
-            bound.bind_with_paired_gather(challenge);
+            bound.bind_with_paired_gather(challenge).unwrap();
         }
         let weights: Vec<F> = (0..16)
             .map(|branch| {

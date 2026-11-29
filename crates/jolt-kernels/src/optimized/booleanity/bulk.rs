@@ -406,7 +406,7 @@ mod tests {
                 .collect();
             let mut lazy = LazyFoldedRa::new(tables, source);
             for challenge in challenges {
-                lazy.bind_with_paired_gather(challenge);
+                lazy.bind_with_paired_gather(challenge).unwrap();
             }
             for (&row, expected) in samples.iter().zip(expected) {
                 for (column, value) in expected.into_iter().enumerate() {
@@ -481,7 +481,7 @@ mod tests {
                     .collect();
                 let mut lazy = LazyFoldedRa::new(tables, source);
                 for round in 0..width.ilog2() {
-                    lazy.bind_unchecked(F::from_u128(u128::MAX - u128::from(round)));
+                    lazy.bind(F::from_u128(u128::MAX - u128::from(round))).unwrap();
                 }
                 let LazyFoldedRa::Lazy(LazyRaBranches { tables, source, .. }) = &lazy else {
                     unreachable!()

@@ -899,7 +899,7 @@ mod tests {
             );
             let target = (1..=rounds)
                 .find(|bind| {
-                    default.bind_unchecked(F::from_u64(*bind as u64));
+                    default.bind(F::from_u64(*bind as u64)).unwrap();
                     !matches!(default, LazyFoldedRa::Lazy(_))
                 })
                 .unwrap();
