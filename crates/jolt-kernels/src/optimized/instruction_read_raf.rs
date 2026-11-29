@@ -425,6 +425,10 @@ impl LookupIndexChunks {
 }
 
 impl ChunkIndexSource for LookupIndexChunks {
+    fn minimum_table_len(&self) -> Option<usize> {
+        1usize.checked_shl(self.chunk_bits.try_into().ok()?)
+    }
+
     fn constant_suffix_start(&self) -> usize {
         self.prefix_len
     }

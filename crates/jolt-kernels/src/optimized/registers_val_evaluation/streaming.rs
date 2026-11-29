@@ -42,8 +42,8 @@ use crate::optimized::streaming::{
     prefix_end, split_at_tasks, task_ranges, DenseCap, PairHalves, DENSE_CAP, VISIT_ROWS,
 };
 use crate::optimized::support::{
-    accumulate_triple_product, pin_derived_term, triple_product_round_evals, BundleStore,
-    RoundChallenges, SplitLt,
+    accumulate_triple_product, pin_derived_term, table_geometry, triple_product_round_evals,
+    BundleStore, RoundChallenges, SplitLt,
 };
 use crate::{
     KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
@@ -181,7 +181,7 @@ impl<F: JoltField> StreamingValEvaluationKernel<F> {
             challenges: RoundChallenges::new(log_t),
             rows,
             eq_address: EqPolynomial::<F>::evals(r_address, None),
-            lt: SplitLt::new(r_cycle),
+            lt: SplitLt::new(r_cycle).map_err(table_geometry)?,
         })
     }
 
@@ -306,7 +306,7 @@ impl<F: JoltField> StreamingValEvaluationKernel<F> {
             let _ = inc.bind(challenge);
             let _ = wa.bind(challenge);
         }
-        self.lt.bind(challenge);
+        self.lt.bind_unchecked(challenge);
         self.challenges.push(challenge);
     }
 }
@@ -385,7 +385,7 @@ impl<F: JoltField> SumcheckKernel<F> for StreamingValEvaluationKernel<F> {
             input_points,
             output_points,
             challenges,
-            self.lt.final_value(),
+            self.lt.final_value_unchecked(),
         )
     }
 }

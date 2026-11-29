@@ -1,7 +1,11 @@
 //! Less-than tables bound low-to-high from split high and low halves.
 
+use std::alloc::Layout;
+
 use jolt_field::JoltField;
 use jolt_poly::{EqPolynomial, LtPolynomial};
+
+use crate::TableError;
 
 /// `LT(·, r) + constant` stored in split tables and bound low-to-high.
 ///
@@ -14,8 +18,7 @@ use jolt_poly::{EqPolynomial, LtPolynomial};
 ///
 /// With `n` variables left, `pair(y)` requires `2y + 1` to fit in `usize`
 /// and be below `2^n`.
-/// Bind once per variable, then extract the single value. Binding or
-/// extracting at the wrong stage panics.
+/// Bind once per variable, then extract the single value.
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 pub struct SplitLt<F> {
     tables: Tables<F>,
@@ -38,24 +41,37 @@ impl<F: JoltField> SplitLt<F> {
         vars / 2
     }
 
+    fn half_lengths(vars: usize) -> Option<(usize, usize)> {
+        let lo_vars = Self::lo_vars(vars);
+        let lo = 1usize.checked_shl(u32::try_from(lo_vars).ok()?)?;
+        let hi = 1usize.checked_shl(u32::try_from(vars - lo_vars).ok()?)?;
+        Some((lo, hi))
+    }
+
     /// Bytes the tables hold at their largest over `vars >= 2` variables, or
     /// `None` past `usize::MAX`: the three split tables, then the dense table
     /// the last `lt_lo` bind builds beside them, `lt_lo` keeping its capacity.
     pub fn peak_bytes(vars: usize) -> Option<usize> {
-        let lo_vars = Self::lo_vars(vars);
-        let lo = 1usize.checked_shl(u32::try_from(lo_vars).ok()?)?;
-        let hi = 1usize.checked_shl(u32::try_from(vars - lo_vars).ok()?)?;
+        let (lo, hi) = Self::half_lengths(vars)?;
         lo.checked_add(hi.checked_mul(3)?)?
             .checked_mul(size_of::<F>())
     }
 
-    pub fn new(r_cycle: &[F]) -> Self {
+    /// Build `LT(·, r_cycle)` from a point in most-significant-first order.
+    /// The empty point gives the constant zero. Each half's evaluation table
+    /// must fit a vector layout and the allocations must fit available memory.
+    pub fn new(r_cycle: &[F]) -> Result<Self, TableError> {
         Self::new_plus_constant(r_cycle, F::zero())
     }
 
-    pub fn new_plus_constant(r_cycle: &[F], constant: F) -> Self {
+    /// Build `LT(·, r_cycle) + constant` from a most-significant-first point.
+    /// The empty point gives `constant`. The allocation requirements are the
+    /// same as for [`Self::new`].
+    pub fn new_plus_constant(r_cycle: &[F], constant: F) -> Result<Self, TableError> {
         let mid = Self::lo_vars(r_cycle.len());
         let (r_hi, r_lo) = r_cycle.split_at(r_cycle.len() - mid);
+        let (_, hi_len) = Self::half_lengths(r_cycle.len()).ok_or(TableError::Capacity)?;
+        let _ = Layout::array::<F>(hi_len).map_err(|_| TableError::Capacity)?;
         let tables = if r_lo.is_empty() {
             Tables::Dense(
                 LtPolynomial::evaluations(r_hi)
@@ -73,7 +89,7 @@ impl<F: JoltField> SplitLt<F> {
                 eq_hi: EqPolynomial::<F>::evals(r_hi, None),
             }
         };
-        Self { tables }
+        Ok(Self { tables })
     }
 
     /// `(LT[2y], LT[2y + 1])` under low-to-high pairing.
@@ -100,7 +116,17 @@ impl<F: JoltField> SplitLt<F> {
         }
     }
 
-    pub fn bind(&mut self, r: F) {
+    /// Bind the next variable, or return an error when the table is scalar.
+    pub fn bind(&mut self, r: F) -> Result<(), TableError> {
+        self.bind_inner::<true>(r)
+    }
+
+    /// Bind the next variable when the round driver guarantees one remains.
+    pub fn bind_unchecked(&mut self, r: F) {
+        let _ = self.bind_inner::<false>(r);
+    }
+
+    fn bind_inner<const CHECK: bool>(&mut self, r: F) -> Result<(), TableError> {
         match &mut self.tables {
             Tables::Split {
                 lt_lo,
@@ -119,16 +145,28 @@ impl<F: JoltField> SplitLt<F> {
                 }
             }
             Tables::Dense(table) => {
-                assert!(table.len() > 1, "no variables left to bind");
+                if CHECK && table.len() == 1 {
+                    return Err(TableError::NoVariablesLeft);
+                }
                 bind_pairs(table, r);
             }
         }
+        Ok(())
     }
 
-    pub fn final_value(&self) -> F {
+    /// Extract the scalar after every variable is bound.
+    pub fn final_value(&self) -> Result<F, TableError> {
+        match &self.tables {
+            Tables::Dense(table) if table.len() == 1 => Ok(table[0]),
+            _ => Err(TableError::VariablesRemain),
+        }
+    }
+
+    /// Extract the scalar after a round driver has bound every variable.
+    pub fn final_value_unchecked(&self) -> F {
         match &self.tables {
             Tables::Dense(table) => {
-                assert_eq!(table.len(), 1, "variables remain to be bound");
+                debug_assert_eq!(table.len(), 1);
                 table[0]
             }
             Tables::Split { .. } => unreachable!("variables remain to be bound"),
@@ -150,12 +188,22 @@ pub fn bind_pairs<F: JoltField>(table: &mut Vec<F>, r: F) {
 
 #[cfg(test)]
 mod tests {
-    use jolt_field::Fr;
+    use jolt_field::{Fr, One, Zero};
 
-    use super::SplitLt;
+    use super::{SplitLt, TableError};
 
     #[test]
     fn peak_bytes_rejects_oversized_dimension() {
         assert_eq!(SplitLt::<Fr>::peak_bytes(2 * usize::BITS as usize), None);
+    }
+
+    #[test]
+    fn rejects_split_lt_lifecycle_misuse() -> Result<(), TableError> {
+        let mut lt = SplitLt::new(&[Fr::one()])?;
+        assert_eq!(lt.final_value(), Err(TableError::VariablesRemain));
+        lt.bind(Fr::one())?;
+        assert_eq!(lt.bind(Fr::zero()), Err(TableError::NoVariablesLeft));
+        assert_eq!(lt.final_value(), Ok(Fr::zero()));
+        Ok(())
     }
 }

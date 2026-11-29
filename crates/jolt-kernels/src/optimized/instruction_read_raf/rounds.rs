@@ -1,4 +1,5 @@
 use super::*;
+use crate::optimized::support::table_geometry;
 
 impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
     fn init_cycle_rounds(&mut self) -> Result<(), WitnessError> {
@@ -81,7 +82,7 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
                     factors,
                     LAZY_MAX_WIDTH,
                     LookupIndexChunks::new(rows, columns, chunk_bits),
-                ))
+                ).map_err(table_geometry)?)
             }
             ScanRows::Resident { lookup_indices, .. } => {
                 // The streamed rounds read the combined value by pair row, so
@@ -111,7 +112,7 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
                 1,
                 LAZY_MAX_WIDTH,
                 ClaimBytes(Arc::clone(&self.claim_columns)),
-            ),
+            ).map_err(table_geometry)?,
             ra,
         });
 
@@ -175,7 +176,7 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
                 .round_mut()
                 .ok_or_else(|| eq_round_error(round))?
                 .bind(challenge);
-            cycle.combined_val.bind_unchecked(challenge);
+            cycle.combined_val.bind(challenge).map_err(|_| eq_round_error(round))?;
             match &mut cycle.ra {
                 CycleRa::Lazy(ra) => ra.bind_with_paired_gather(challenge).map_err(|_| eq_round_error(round))?,
                 CycleRa::Streamed(ra) => {

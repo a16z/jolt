@@ -37,7 +37,7 @@ use jolt_witness::JoltWitnessPlane;
 use super::lazy_ra::{ChunkIndexSource, LazyFoldedRa};
 use super::ram_trace::{RamAddresses, SharedRamAddresses, NO_ACCESS};
 use super::support::{
-    accumulate_product_grid, pin_derived_term, product_grid_scratch_len, GruenRoundMessage,
+    accumulate_product_grid, pin_derived_term, product_grid_scratch_len, table_geometry, GruenRoundMessage,
     RoundProgress, MAX_GRID_FACTORS,
 };
 use super::OptimizedBackend;
@@ -135,7 +135,7 @@ impl<F: JoltField> RamRaVirtualizationKernel<F> {
                 num_committed,
                 committed_chunk_bits,
             },
-        );
+        ).map_err(table_geometry)?;
 
         Ok(Box::new(RamRaVirtualizationKernel {
             progress: RoundProgress::new(log_t),

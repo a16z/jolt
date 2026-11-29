@@ -90,7 +90,7 @@ fn check_categorical_case<F: JoltField>(
                         .collect()
                 })
                 .collect();
-            let mut lazy = LazyFoldedRa::new(tables, source);
+            let mut lazy = LazyFoldedRa::new(tables, source).unwrap();
             let reference: Vec<F> = exceptional.map_or_else(
                 || {
                     (0..log_t)

@@ -49,7 +49,7 @@ use super::lazy_ra::LazyFoldedRa;
 use super::streaming::StreamedFoldedRa;
 use super::support::{
     accumulate_product_grid, map_indices, pin_derived_term, product_grid_scratch_len,
-    GruenRoundMessage, RoundProgress, MAX_GRID_FACTORS,
+    table_geometry, GruenRoundMessage, RoundProgress, MAX_GRID_FACTORS,
 };
 use crate::reference::views::eq_table;
 use crate::{
@@ -134,7 +134,7 @@ impl<F: JoltField> OptimizedInstructionRaVirtualizationKernel<F> {
         Self::with_selectors(relation, gamma, |tables| {
             let source =
                 LookupIndexChunks::new(rows, tables.len(), relation.committed_chunk_bits());
-            Ok(Selectors::Lazy(LazyFoldedRa::new(tables, source)))
+            Ok(Selectors::Lazy(LazyFoldedRa::new(tables, source).map_err(table_geometry)?))
         })
     }
 

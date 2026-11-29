@@ -63,6 +63,10 @@ impl BooleanityChunks {
 }
 
 impl ChunkIndexSource for BooleanityChunks {
+    fn minimum_table_len(&self) -> Option<usize> {
+        1usize.checked_shl(self.chunk_bits.try_into().ok()?)
+    }
+
     fn constant_suffix_start(&self) -> usize {
         self.prefix_len
     }
@@ -404,7 +408,7 @@ mod tests {
                         .collect()
                 })
                 .collect();
-            let mut lazy = LazyFoldedRa::new(tables, source);
+            let mut lazy = LazyFoldedRa::new(tables, source).unwrap();
             for challenge in challenges {
                 lazy.bind_with_paired_gather(challenge).unwrap();
             }
@@ -479,7 +483,7 @@ mod tests {
                             .collect()
                     })
                     .collect();
-                let mut lazy = LazyFoldedRa::new(tables, source);
+                let mut lazy = LazyFoldedRa::new(tables, source).unwrap();
                 for round in 0..width.ilog2() {
                     lazy.bind(F::from_u128(u128::MAX - u128::from(round))).unwrap();
                 }

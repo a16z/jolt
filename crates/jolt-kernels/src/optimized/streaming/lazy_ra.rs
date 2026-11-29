@@ -38,7 +38,8 @@ use super::{split_at_tasks, task_ranges, DenseCap, VISIT_ROWS};
 use crate::optimized::lazy_ra::{
     double_branches, LazyBind, LazyFoldedRa, DEFAULT_MAX_WIDTH,
 };
-use crate::optimized::support::BundleStore;
+use crate::optimized::support::{table_geometry, BundleStore};
+use jolt_kernel_algorithms::TableError;
 
 /// The default family's materializing bind, its fourth.
 const DEFAULT_MATERIALIZE_DEPTH: usize = (2 * DEFAULT_MAX_WIDTH).ilog2() as usize;
@@ -71,17 +72,6 @@ pub(crate) trait RowIndexSource: Send + Sync {
     fn for_each_hot(&self, row: &Self::Row, visit: impl FnMut(usize, usize));
 }
 
-/// The bind at which a family materializes.
-#[derive(Clone, Copy)]
-#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-enum Schedule {
-    /// The bind that reaches this depth, after doubling the branch tables.
-    Depth(usize),
-    /// The bind at which the default family of this widest branch set
-    /// materializes, fused where that family fuses ([`LazyBind`]).
-    Default { max_width: usize },
-}
-
 /// A family's dense state and, as dense, the `M` columns its caller gathers
 /// beside it ([`StreamedFoldedRa::bind_with_columns`]).
 type Materialized<F, I, const M: usize> = (LazyFoldedRa<F, I>, [Vec<F>; M]);
@@ -109,7 +99,8 @@ pub(crate) struct StreamedFoldedRa<F: JoltField, S: RowIndexSource> {
     weights: Vec<F>,
     /// Binds so far: every polynomial has `2^depth` branches.
     depth: usize,
-    schedule: Schedule,
+    materialize_depth: usize,
+    materialize_step: LazyBind,
     /// log2 of the cycle domain `rows` span.
     rounds: usize,
     /// The first cycle of the constant suffix, at most the domain's
@@ -152,7 +143,7 @@ impl<F: JoltField, S: RowIndexSource> StreamedFoldedRa<F, S> {
         min_prefix: usize,
     ) -> Result<Self, WitnessError> {
         let elements = tables.len().saturating_add(columns);
-        let schedule = Schedule::Depth(materialize_depth::<F>(elements, rounds, cap));
+        let schedule = (materialize_depth::<F>(elements, rounds, cap), LazyBind::DoubleThenMaterialize);
         Self::over(tables, 1, schedule, source, rows, rounds, min_prefix)
     }
 
@@ -173,8 +164,14 @@ impl<F: JoltField, S: RowIndexSource> StreamedFoldedRa<F, S> {
         rounds: usize,
         min_prefix: usize,
     ) -> Result<Self, WitnessError> {
-        debug_assert!(factors > 0 && tables.len().is_multiple_of(factors));
-        let schedule = Schedule::Default { max_width };
+        let cycles = u32::try_from(rounds).ok()
+            .and_then(|rounds| 1usize.checked_shl(rounds))
+            .ok_or_else(|| table_geometry(TableError::CycleDomain))?;
+        let schedule = LazyBind::materialization::<F>(max_width, factors, cycles, tables.iter().map(Vec::len))
+            .map_err(table_geometry)?
+            .map_or((rounds + 1, LazyBind::DoubleThenMaterialize), |(width, step)| {
+                (width.ilog2() as usize + 1, step)
+            });
         Self::over(tables, factors, schedule, source, rows, rounds, min_prefix)
     }
 
@@ -186,7 +183,7 @@ impl<F: JoltField, S: RowIndexSource> StreamedFoldedRa<F, S> {
     fn over(
         tables: Vec<Vec<F>>,
         factors: usize,
-        schedule: Schedule,
+        (materialize_depth, materialize_step): (usize, LazyBind),
         source: S,
         rows: BundleStore<S::Row>,
         rounds: usize,
@@ -200,7 +197,8 @@ impl<F: JoltField, S: RowIndexSource> StreamedFoldedRa<F, S> {
             factors,
             weights: vec![F::one()],
             depth: 0,
-            schedule,
+            materialize_depth,
+            materialize_step,
             rounds,
             prefix: cycles,
             tail: Vec::new(),
@@ -413,16 +411,10 @@ impl<F: JoltField, S: RowIndexSource> StreamedFoldedRa<F, S> {
         challenge: F,
         columns: impl Fn(&[F], &[S::Row]) -> [F; M] + Sync,
     ) -> Result<Option<Materialized<F, I, M>>, WitnessError> {
-        let step = match self.schedule {
-            Schedule::Depth(depth) if self.depth + 1 < depth => LazyBind::Double,
-            Schedule::Depth(_) => LazyBind::DoubleThenMaterialize,
-            Schedule::Default { max_width } => LazyBind::new::<F>(
-                1 << self.depth,
-                max_width,
-                self.factors,
-                1 << self.rounds,
-                self.tables.iter().map(Vec::len),
-            ),
+        let step = if self.depth + 1 < self.materialize_depth {
+            LazyBind::Double
+        } else {
+            self.materialize_step
         };
         if step == LazyBind::FusedMaterialize {
             return self.materialize(Some(challenge), columns).map(Some);
@@ -534,7 +526,7 @@ impl<F: JoltField, S: RowIndexSource> StreamedFoldedRa<F, S> {
                 values,
                 self.tail.clone(),
                 (1usize << self.rounds) / unit,
-            ),
+            ).map_err(table_geometry)?,
             gathered,
         ))
     }
@@ -896,7 +888,7 @@ mod tests {
                 factors,
                 max_width,
                 IndexedRows(test_rows(rounds)),
-            );
+            ).unwrap();
             let target = (1..=rounds)
                 .find(|bind| {
                     default.bind(F::from_u64(*bind as u64)).unwrap();
@@ -957,7 +949,7 @@ mod tests {
     /// doubling instead of wrapping into the switch.
     #[test]
     fn fused_switch_is_exact_at_the_crossover_and_past_usize_elements() {
-        let step = |cycles, len| LazyBind::new::<Fr>(2, 8, 1, cycles, [len; 16].into_iter());
+        let step = |cycles, len| LazyBind::new::<Fr>(2, 8, 1, cycles, [len; 16].into_iter()).unwrap();
         assert_eq!(step(1 << 10, 128), LazyBind::FusedMaterialize);
         assert_eq!(step(1 << 10, 127), LazyBind::Double);
         assert_eq!(step(1 << (usize::BITS - 1), 128), LazyBind::Double);

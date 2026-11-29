@@ -87,7 +87,7 @@ use super::instruction_read_raf::InstructionCycleRow;
 use super::lazy_ra::{ChunkIndexSource, LazyFoldedRa};
 use super::one_hot_histograms::{pushforwards, FamilySelectors};
 use super::streaming::StreamedFoldedRa;
-use super::support::{gamma_powers, pin_derived_term_if_derived, GruenRoundMessage, RoundProgress};
+use super::support::{gamma_powers, pin_derived_term_if_derived, table_geometry, GruenRoundMessage, RoundProgress};
 use crate::reference::views::eq_table;
 use crate::{
     KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
@@ -435,7 +435,7 @@ impl<F: JoltField> PrepareKernel<F, Booleanity<F>> for OptimizedBooleanityCycle 
                         instruction_chunks: dimensions.layout.instruction(),
                         chunk_bits: dimensions.log_k_chunk,
                     },
-                )))
+                ).map_err(table_geometry)?))
             },
         )?))
     }

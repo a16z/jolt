@@ -247,7 +247,7 @@ fn packed_lookup_binding_matches_multilinear_weights() {
             .map(|_| (0..16).map(|_| F::random(&mut rng)).collect())
             .collect();
         let challenges = [3, 5, 13, 29].map(F::from_u64);
-        let mut bound = LazyFoldedRa::new(tables.clone(), source);
+        let mut bound = LazyFoldedRa::new(tables.clone(), source).unwrap();
         for challenge in challenges {
             bound.bind_with_paired_gather(challenge).unwrap();
         }

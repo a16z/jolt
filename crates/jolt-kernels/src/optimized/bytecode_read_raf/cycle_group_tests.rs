@@ -34,7 +34,7 @@ fn check_group_samples<F: JoltField>() {
             progress: RoundProgress::new(GROUPS.ilog2() as usize + 1),
             degree,
             rows: CycleRows::Lazy(LazyRows {
-                ra: LazyFoldedRa::from_rows(values, vec![F::zero(); num_ra], 2 * GROUPS),
+                ra: LazyFoldedRa::from_rows(values, vec![F::zero(); num_ra], 2 * GROUPS).unwrap(),
                 #[cfg(feature = "akita")]
                 fused_inc: LazyFusedInc::Prefix {
                     values: fused_inc.evals().to_vec(),
