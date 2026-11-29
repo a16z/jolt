@@ -45,8 +45,9 @@ use rayon::prelude::*;
 use super::prefix_product::PrefixColumn;
 use super::registers_read_write::{RegisterCycleRow, SharedRdIndices};
 use super::support::{
-    collect_rows, fallible_collect_bytes, pin_derived_term, table_geometry,
-    triple_product_round_evals, BundleStore, RoundProgress, SplitLt,
+    collect_rows, fallible_collect_bytes, pin_derived_term, table_bind_error,
+    table_extraction_error, table_geometry, triple_product_round_evals, BundleStore, RoundProgress,
+    SplitLt,
 };
 use crate::{
     KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
@@ -264,6 +265,7 @@ impl<F: JoltField> ValEvaluationKernel<F> {
     fn bind(&mut self, challenge: F) -> Result<(), SumcheckError<F>> {
         match &mut self.inc {
             IncState::Dense(inc) => {
+                self.lt.bind(challenge).map_err(table_bind_error)?;
                 let _ = inc.bind(challenge);
             }
             IncState::Rows {
@@ -284,6 +286,7 @@ impl<F: JoltField> ValEvaluationKernel<F> {
                 let table = par_collect_windows(half, bound)?;
                 #[cfg(not(feature = "parallel"))]
                 let table = (0..half).map(bound).collect::<Result<Vec<F>, _>>()?;
+                self.lt.bind(challenge).map_err(table_bind_error)?;
                 self.inc = IncState::Dense(PrefixColumn {
                     values: table,
                     tail: [*tail; 2],
@@ -291,7 +294,6 @@ impl<F: JoltField> ValEvaluationKernel<F> {
             }
         }
         self.wa.bind(challenge);
-        self.lt.bind_unchecked(challenge);
         self.progress.advance();
         Ok(())
     }
@@ -411,7 +413,7 @@ impl<F: JoltField> SumcheckKernel<F> for ValEvaluationKernel<F> {
             input_points,
             output_points,
             challenges,
-            self.lt.final_value_unchecked(),
+            self.lt.final_value().map_err(table_extraction_error)?,
         )
     }
 }

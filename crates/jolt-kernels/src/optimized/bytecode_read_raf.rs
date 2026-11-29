@@ -83,7 +83,7 @@ use super::lazy_ra::{ChunkIndexSource, LazyFoldedRa};
 use super::support::{
     bind_all, eq_table, gamma_powers, map_reduce_chunks, merge_evals, pair, par_sum_pair_groups,
     par_sum_pair_groups_reusing, repeat_hash, repeats_often_in_window,
-    round_poly_from_skipped_evals, table_geometry, RepeatCache, RoundProgress,
+    round_poly_from_skipped_evals, table_extraction_error, table_geometry, RepeatCache, RoundProgress,
 };
 use crate::{
     KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
@@ -991,10 +991,14 @@ struct LazyRows<F: JoltField> {
 }
 
 impl<F: JoltField> LazyRows<F> {
-    fn bind(&mut self, challenge: F) {
-        self.ra.bind(challenge).unwrap();
+    fn bind(&mut self, challenge: F) -> Result<(), WitnessError> {
+        self.ra.bind(challenge).map_err(|error| WitnessError::InvalidDimensions {
+            label: "kernel table",
+            reason: error.to_string(),
+        })?;
         #[cfg(feature = "akita")]
         self.fused_inc.bind(challenge);
+        Ok(())
     }
 }
 
@@ -1304,7 +1308,7 @@ impl<F: JoltField> CycleKernel<F> {
         #[cfg(feature = "akita")]
         self.fused_combined.bind(challenge);
         match &mut self.rows {
-            CycleRows::Lazy(rows) => rows.bind(challenge),
+            CycleRows::Lazy(rows) => rows.bind(challenge)?,
             CycleRows::Streamed(rows) => {
                 if let Some(dense) = rows.bind(challenge)? {
                     // The default family's rounds read the coefficient
@@ -1608,6 +1612,7 @@ impl<F: JoltField> SumcheckKernel<F> for CycleKernel<F> {
                 reason: "bytecode cycle rows streamed after full binding",
             });
         };
+        let ra_values = rows.ra.final_values().map_err(table_extraction_error)?;
         let output_openings = &self.output_openings;
         SumcheckOutputClaims::<F, Self::Relation>::from_opening_values(|id: &JoltOpeningId| {
             #[cfg(feature = "akita")]
@@ -1617,7 +1622,7 @@ impl<F: JoltField> SumcheckKernel<F> for CycleKernel<F> {
             output_openings
                 .iter()
                 .position(|opening| opening == id)
-                .map(|index| rows.ra.value_unchecked(index, 0))
+                .and_then(|index| ra_values.get(index).copied())
         })
         .map_err(SumcheckKernelError::from)
     }

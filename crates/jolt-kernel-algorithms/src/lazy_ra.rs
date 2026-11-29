@@ -405,9 +405,6 @@ pub enum LazyRaError {
         /// Number of supplied output slots.
         actual: usize,
     },
-    /// Every cycle variable has already been bound.
-    #[error("no cycle variables left to bind")]
-    NoVariablesLeft,
     /// A scaling request named the same polynomial more than once.
     #[error("polynomial {polynomial} appears more than once in the scaling request")]
     RepeatedPolynomial {
@@ -1009,12 +1006,12 @@ impl<F: JoltField, S: ChunkIndexSource> LazyFoldedRa<F, S> {
         Ok(true)
     }
 
-    /// Return the remaining value of each fully bound polynomial in order.
-    /// Before the last bind, returns entry zero of each current polynomial.
-    pub fn final_values(&self) -> Vec<F> {
-        (0..self.num_polys())
-            .map(|i| self.value_unchecked(i, 0))
-            .collect()
+    /// Extract one value per polynomial after all cycle variables are bound.
+    pub fn final_values(&self) -> Result<Vec<F>, TableError> {
+        if self.domain_len() != 1 {
+            return Err(TableError::VariablesRemain);
+        }
+        Ok((0..self.num_polys()).map(|i| self.value_unchecked(i, 0)).collect())
     }
 
     /// Bind the next cycle variable in low-to-high order. After the prefix
@@ -1022,7 +1019,7 @@ impl<F: JoltField, S: ChunkIndexSource> LazyFoldedRa<F, S> {
     ///
     /// # Errors
     ///
-    /// Returns [`LazyRaError::NoVariablesLeft`] if all cycle variables are bound.
+    /// Returns [`LazyRaError::Table(TableError::NoVariablesLeft)`] if all cycle variables are bound.
     pub fn bind(&mut self, challenge: F) -> Result<(), LazyRaError> {
         self.bind_with_memory_policy(challenge, RetainedMemoryPolicy::Purge)
     }
@@ -1034,22 +1031,17 @@ impl<F: JoltField, S: ChunkIndexSource> LazyFoldedRa<F, S> {
     ///
     /// # Errors
     ///
-    /// Returns [`LazyRaError::NoVariablesLeft`] if all cycle variables are bound.
+    /// Returns [`LazyRaError::Table(TableError::NoVariablesLeft)`] if all cycle variables are bound.
     pub fn bind_with_memory_policy(
         &mut self,
         challenge: F,
         policy: RetainedMemoryPolicy,
     ) -> Result<(), LazyRaError> {
         if self.domain_len() <= 1 {
-            return Err(LazyRaError::NoVariablesLeft);
+            return Err(LazyRaError::Table(TableError::NoVariablesLeft));
         }
         self.bind_with_gather::<IndexedPairedGather>(challenge, policy);
         Ok(())
-    }
-
-    #[cfg(test)]
-    fn bind_unchecked(&mut self, challenge: F) {
-        self.bind_with_gather::<IndexedPairedGather>(challenge, RetainedMemoryPolicy::Purge);
     }
 
     /// Bind one cycle variable using the source’s specialized paired gather.
@@ -1058,7 +1050,7 @@ impl<F: JoltField, S: ChunkIndexSource> LazyFoldedRa<F, S> {
         S: PairedGather<S>,
     {
         if self.domain_len() <= 1 {
-            return Err(LazyRaError::NoVariablesLeft);
+            return Err(LazyRaError::Table(TableError::NoVariablesLeft));
         }
         self.bind_with_gather::<S>(challenge, RetainedMemoryPolicy::Purge);
         Ok(())
@@ -1555,7 +1547,7 @@ fn materialize_paired_rows<F: JoltField, S: ChunkIndexSource, G: PairedGather<S>
 #[cfg(test)]
 #[expect(clippy::expect_used, reason = "checked constructor fixtures")]
 mod boundary_tests {
-    use super::{ChunkIndexSource, LazyBind, LazyFoldedRa, LazyRaError, RetainedMemoryPolicy};
+    use super::{ChunkIndexSource, LazyBind, LazyFoldedRa, LazyRaError, RetainedMemoryPolicy, TableError};
     use jolt_field::{Fr, One, F8};
     use jolt_poly::{BindingOrder, Polynomial};
 
@@ -1774,16 +1766,16 @@ mod boundary_tests {
                 assert_eq!(family.value(columns - 1, rows - 1), Ok(entry));
                 family.bind(sentinel).expect("unbound variable");
             }
-            assert_eq!(family.bind(sentinel), Err(LazyRaError::NoVariablesLeft));
+            assert_eq!(family.bind(sentinel), Err(LazyRaError::Table(TableError::NoVariablesLeft)));
             assert_eq!(
                 family.bind_with_memory_policy(sentinel, RetainedMemoryPolicy::Retain),
-                Err(LazyRaError::NoVariablesLeft)
+                Err(LazyRaError::Table(TableError::NoVariablesLeft))
             );
             assert_eq!(
                 family.lo_hi(0, 0),
                 Err(LazyRaError::RowOutOfRange { row: 0, rows: 0 })
             );
-            assert_eq!(family.final_values(), vec![entry; columns]);
+            assert_eq!(family.final_values(), Ok(vec![entry; columns]));
         }
     }
 
@@ -1831,7 +1823,7 @@ mod boundary_tests {
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "valid selector fixtures")]
 mod prefix_tests {
-    use super::{ChunkIndexSource, LazyFoldedRa};
+    use super::{ChunkIndexSource, LazyBind, LazyFoldedRa, LazyRaError, TableError};
     #[cfg(feature = "akita")]
     use jolt_field::Prime128Offset6A23801F;
     use jolt_field::{Fr, JoltField};
@@ -1925,13 +1917,81 @@ mod prefix_tests {
                         .map(|p| p[0] + challenge * (p[1] - p[0]))
                         .collect();
                 }
-                lazy.bind_unchecked(challenge);
+                lazy.bind(challenge).unwrap();
             }
         }
     }
     #[test]
     fn constant_tail_binds_match_dense_multilinears() {
         check::<Fr>();
+    }
+    #[test]
+    fn one_cycle_constant_tail_rejects_over_binding() {
+        let a = Fr::from_u64(2);
+        let b = Fr::from_u64(3);
+        let mut ra = LazyFoldedRa::<_, Source>::from_rows(vec![a], vec![b], 1).unwrap();
+        assert_eq!(ra.bind(Fr::from_u64(1)), Err(LazyRaError::Table(TableError::NoVariablesLeft)));
+        assert_eq!(ra.bind(Fr::from_u64(1)), Err(LazyRaError::Table(TableError::NoVariablesLeft)));
+        assert_eq!(ra.final_values(), Ok(vec![a]));
+    }
+
+    #[test]
+    fn rejects_unrepresentable_materialized_column() {
+        struct AlwaysHot;
+
+        impl ChunkIndexSource for AlwaysHot {
+            fn num_columns(&self) -> usize {
+                1
+            }
+
+            fn cycles(&self) -> usize {
+                1 << (usize::BITS - 1)
+            }
+
+            fn index(&self, _: usize, _: usize) -> Option<usize> {
+                Some(0)
+            }
+        }
+
+        assert_eq!(
+            LazyFoldedRa::new(vec![vec![Fr::from_u64(1)]], AlwaysHot).err(),
+            Some(TableError::Capacity)
+        );
+    }
+
+    #[test]
+    fn two_cycle_constant_tail_rejects_early_extraction() {
+        let tail = Fr::from_u64(3);
+        let mut ra = LazyFoldedRa::<_, Source>::from_rows(vec![], vec![tail], 2).unwrap();
+        assert_eq!(ra.final_values(), Err(TableError::VariablesRemain));
+        ra.bind(Fr::from_u64(1)).unwrap();
+        assert_eq!(ra.final_values(), Ok(vec![tail]));
+    }
+
+    #[test]
+    fn invalid_geometry_returns_typed_errors() {
+        let source = || Source {
+            cycles: 8,
+            prefix: 8,
+            columns: 1,
+        };
+        let value = Fr::from_u64(1);
+        assert_eq!(
+            LazyFoldedRa::<_, Source>::from_rows(vec![], vec![value], 3).err(),
+            Some(TableError::CycleDomain)
+        );
+        assert_eq!(
+            LazyFoldedRa::<Fr, _>::new(vec![], source()).err(),
+            Some(TableError::ColumnCount)
+        );
+        assert_eq!(
+            LazyFoldedRa::factored(vec![vec![value]], 2, 8, source()).err(),
+            Some(TableError::FactorCount)
+        );
+        assert_eq!(
+            LazyBind::new::<Fr>(1, 8, 0, 8, [1].into_iter()),
+            Err(TableError::FactorCount)
+        );
     }
     #[cfg(feature = "akita")]
     #[test]
@@ -1983,7 +2043,7 @@ mod tests {
                 let mut ra = LazyFoldedRa::factored(tables.clone(), factors, 8, source).unwrap();
                 let challenges: Vec<Fr> = (0..12).map(|i| Fr::from_u64(i + 2)).collect();
                 for (round, &challenge) in challenges.iter().enumerate() {
-                    ra.bind_unchecked(challenge);
+                    ra.bind(challenge).unwrap();
                     assert_eq!(
                         matches!(ra, LazyFoldedRa::Dense(_)),
                         round + 1 >= switching_bind,
@@ -1995,7 +2055,7 @@ mod tests {
                 let source = SelectorRows {
                     columns: 2 * factors,
                 };
-                for (poly, actual) in ra.final_values().into_iter().enumerate() {
+                for (poly, actual) in ra.final_values().unwrap().into_iter().enumerate() {
                     let expected: Fr = weights
                         .iter()
                         .enumerate()

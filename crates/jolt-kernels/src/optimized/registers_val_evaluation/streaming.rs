@@ -42,8 +42,8 @@ use crate::optimized::streaming::{
     prefix_end, split_at_tasks, task_ranges, DenseCap, PairHalves, DENSE_CAP, VISIT_ROWS,
 };
 use crate::optimized::support::{
-    accumulate_triple_product, pin_derived_term, table_geometry, triple_product_round_evals,
-    BundleStore, RoundChallenges, SplitLt,
+    accumulate_triple_product, pin_derived_term, table_bind_error, table_extraction_error,
+    table_geometry, triple_product_round_evals, BundleStore, RoundChallenges, SplitLt,
 };
 use crate::{
     KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
@@ -301,13 +301,14 @@ impl<F: JoltField> StreamingValEvaluationKernel<F> {
         Ok(evals.map(F::Accumulator::reduce))
     }
 
-    fn bind(&mut self, challenge: F) {
+    fn bind(&mut self, challenge: F) -> Result<(), SumcheckError<F>> {
+        self.lt.bind(challenge).map_err(table_bind_error)?;
         if let ValueTables::Dense { inc, wa } = &mut self.tables {
             let _ = inc.bind(challenge);
             let _ = wa.bind(challenge);
         }
-        self.lt.bind_unchecked(challenge);
         self.challenges.push(challenge);
+        Ok(())
     }
 }
 
@@ -323,7 +324,7 @@ impl<F: JoltField> ProveRounds<F> for StreamingValEvaluationKernel<F> {
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
         if let Some(challenge) = bind {
-            self.bind(challenge);
+            self.bind(challenge)?;
         }
         let evals = match self.tables {
             ValueTables::Dense { ref inc, ref wa } => triple_product_round_evals(
@@ -345,8 +346,7 @@ impl<F: JoltField> ProveRounds<F> for StreamingValEvaluationKernel<F> {
     }
 
     fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
-        self.bind(bind);
-        Ok(())
+        self.bind(bind)
     }
 }
 
@@ -385,7 +385,7 @@ impl<F: JoltField> SumcheckKernel<F> for StreamingValEvaluationKernel<F> {
             input_points,
             output_points,
             challenges,
-            self.lt.final_value_unchecked(),
+            self.lt.final_value().map_err(table_extraction_error)?,
         )
     }
 }

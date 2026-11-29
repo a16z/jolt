@@ -87,7 +87,7 @@ use super::instruction_read_raf::InstructionCycleRow;
 use super::lazy_ra::{ChunkIndexSource, LazyFoldedRa};
 use super::one_hot_histograms::{pushforwards, FamilySelectors};
 use super::streaming::StreamedFoldedRa;
-use super::support::{gamma_powers, pin_derived_term_if_derived, table_geometry, GruenRoundMessage, RoundProgress};
+use super::support::{gamma_powers, pin_derived_term_if_derived, table_bind_error, table_extraction_error, table_geometry, GruenRoundMessage, RoundProgress};
 use crate::reference::views::eq_table;
 use crate::{
     KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
@@ -548,7 +548,7 @@ impl<F: JoltField> OptimizedBooleanityCycleKernel<F> {
             .ok_or_else(|| eq_round_error(round))?
             .bind(challenge);
         match &mut self.tables {
-            CycleTables::Lazy(tables) => tables.bind_with_paired_gather(challenge).map_err(|_| eq_round_error(round))?,
+            CycleTables::Lazy(tables) => tables.bind_with_paired_gather(challenge).map_err(table_bind_error)?,
             CycleTables::Streamed(selectors) => {
                 if let Some(dense) = selectors.bind(challenge).map_err(rows_unavailable)? {
                     self.tables = CycleTables::Lazy(dense);
@@ -919,12 +919,13 @@ impl<F: JoltField> SumcheckKernel<F> for OptimizedBooleanityCycleKernel<F> {
         };
         // Disabled columns were retained unscaled; the unit factor preserves
         // their opening values when gamma is zero.
+        let final_values = tables.final_values().map_err(table_extraction_error)?;
         let values: BTreeMap<JoltOpeningId, F> = self
             .openings
             .iter()
             .copied()
             .enumerate()
-            .map(|(i, id)| (id, tables.value_unchecked(i, 0) * self.opening_unscale[i]))
+            .map(|(i, id)| (id, final_values[i] * self.opening_unscale[i]))
             .collect();
         SumcheckOutputClaims::<F, Self::Relation>::from_opening_values(|id| values.get(id).copied())
             .map_err(SumcheckKernelError::from)

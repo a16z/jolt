@@ -80,7 +80,7 @@ use super::lazy_ra::{
 use super::streaming::StreamedFoldedRa;
 use super::support::{
     accumulate_product_grid, collect_par_map, map_indices, map_reduce_chunks,
-    product_grid_scratch_len, repeat_hash, repeats_often, scan_chunk_size, BundleAccess,
+    product_grid_scratch_len, repeat_hash, repeats_often, scan_chunk_size, table_extraction_error, BundleAccess,
     BundleStore, GruenRoundMessage, LowDegreeProductSum, PrefixCycleWeights, RepeatCache,
     RoundProgress, TailFactorProducts,
 };
@@ -2033,7 +2033,7 @@ impl<F: JoltField> SumcheckKernel<F> for OptimizedInstructionReadRafKernel<F> {
         };
         Ok(InstructionReadRafOutputClaims {
             lookup_table_flags,
-            instruction_ra: ra.final_values(),
+            instruction_ra: ra.final_values().map_err(table_extraction_error)?,
             instruction_raf_flag,
         })
     }

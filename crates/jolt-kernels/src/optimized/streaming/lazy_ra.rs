@@ -29,7 +29,7 @@ use std::ops::Range;
 
 use jolt_field::{Accumulator, JoltField};
 use jolt_poly::GruenSplitEqPolynomial;
-use jolt_utils::unsafe_allocate_zero_vec;
+use std::alloc::Layout;
 use jolt_witness::{WitnessBundle, WitnessError};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
@@ -99,7 +99,7 @@ pub(crate) struct StreamedFoldedRa<F: JoltField, S: RowIndexSource> {
     weights: Vec<F>,
     /// Binds so far: every polynomial has `2^depth` branches.
     depth: usize,
-    materialize_depth: usize,
+    materialize_depth: Option<usize>,
     materialize_step: LazyBind,
     /// log2 of the cycle domain `rows` span.
     rounds: usize,
@@ -197,7 +197,7 @@ impl<F: JoltField, S: RowIndexSource> StreamedFoldedRa<F, S> {
             factors,
             weights: vec![F::one()],
             depth: 0,
-            materialize_depth,
+            materialize_depth: Some(materialize_depth),
             materialize_step,
             rounds,
             prefix: cycles,
@@ -411,13 +411,18 @@ impl<F: JoltField, S: RowIndexSource> StreamedFoldedRa<F, S> {
         challenge: F,
         columns: impl Fn(&[F], &[S::Row]) -> [F; M] + Sync,
     ) -> Result<Option<Materialized<F, I, M>>, WitnessError> {
-        let step = if self.depth + 1 < self.materialize_depth {
+        let materialize_depth = self.materialize_depth
+            .filter(|_| self.depth < self.rounds)
+            .ok_or_else(|| table_geometry(TableError::NoVariablesLeft))?;
+        let step = if self.depth + 1 < materialize_depth {
             LazyBind::Double
         } else {
             self.materialize_step
         };
         if step == LazyBind::FusedMaterialize {
-            return self.materialize(Some(challenge), columns).map(Some);
+            let dense = self.materialize(Some(challenge), columns)?;
+            self.materialize_depth = None;
+            return Ok(Some(dense));
         }
         self.tables = double_branches(std::mem::take(&mut self.tables), self.factors, challenge);
         self.weights =
@@ -425,7 +430,10 @@ impl<F: JoltField, S: RowIndexSource> StreamedFoldedRa<F, S> {
         self.depth += 1;
         match step {
             LazyBind::Double => Ok(None),
-            _ => self.materialize(None, columns).map(Some),
+            _ => {
+                self.materialize_depth = None;
+                self.materialize(None, columns).map(Some)
+            }
         }
     }
 
@@ -463,10 +471,11 @@ impl<F: JoltField, S: RowIndexSource> StreamedFoldedRa<F, S> {
         // `prefix` is at most the domain's cycles ([`Self::over`]), so these
         // are at most its `2^rounds / unit` rows.
         let len = self.prefix.div_ceil(unit);
-        // A product past `usize` overflows the allocation's capacity check
-        // instead of wrapping to a shorter vector.
-        let mut values: Vec<F> = unsafe_allocate_zero_vec(polys.saturating_mul(len));
-        let mut gathered: [Vec<F>; M] = std::array::from_fn(|_| unsafe_allocate_zero_vec(len));
+        let entries = polys.checked_mul(len)
+            .filter(|&entries| Layout::array::<F>(entries).is_ok())
+            .ok_or_else(|| table_geometry(TableError::Capacity))?;
+        let mut values = F::zeroed_vec(entries);
+        let mut gathered: [Vec<F>; M] = std::array::from_fn(|_| F::zeroed_vec(len));
         let ranges = task_ranges(len * unit, unit);
         let mut rest = values.as_mut_slice();
         let slices: Vec<&mut [F]> = ranges
@@ -1038,7 +1047,7 @@ mod tests {
                     .product()
             })
             .collect();
-        assert_eq!(dense.final_values(), expected);
+        assert_eq!(dense.final_values().unwrap(), expected);
     }
 
     /// A row store that ends inside the domain is refused typed at
