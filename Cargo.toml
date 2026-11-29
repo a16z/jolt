@@ -53,6 +53,7 @@ members = [
   "crates/jolt-algebra",
   "crates/jolt-field",
   "crates/jolt-host",
+  "crates/jolt-kernel-algorithms",
   "crates/jolt-kernels",
   "crates/jolt-kernels-derive",
   "crates/jolt-metal",
@@ -468,6 +469,7 @@ jolt-host = { path = "./crates/jolt-host" }
 jolt-openings = { path = "./crates/jolt-openings", default-features = false }
 jolt-verifier = { path = "./crates/jolt-verifier" }
 jolt-verifier-derive = { path = "./crates/jolt-verifier-derive" }
+jolt-kernel-algorithms = { path = "./crates/jolt-kernel-algorithms", default-features = false }
 jolt-kernels = { path = "./crates/jolt-kernels" }
 jolt-kernels-derive = { path = "./crates/jolt-kernels-derive" }
 jolt-profiling = { path = "./crates/jolt-profiling" }
