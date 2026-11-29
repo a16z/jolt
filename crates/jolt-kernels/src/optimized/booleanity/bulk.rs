@@ -475,9 +475,7 @@ mod tests {
                 for round in 0..width.ilog2() {
                     lazy.bind(F::from_u128(u128::MAX - u128::from(round)));
                 }
-                let LazyFoldedRa::Lazy { tables, source, .. } = &lazy else {
-                    unreachable!()
-                };
+                let (tables, _, _, source) = lazy.lazy_branches().unwrap();
                 for columns in [1, 31, 32, 33, 39] {
                     let paired = lazy.paired_lo_hi(columns).unwrap();
                     for row in [

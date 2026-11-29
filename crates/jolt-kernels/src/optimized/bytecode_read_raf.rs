@@ -1433,10 +1433,7 @@ impl<F: JoltField> CycleKernel<F> {
 impl<F: JoltField> CycleKernel<F> {
     fn grouped_evals(&self, rows: &LazyRows<F>, half: usize) -> Option<Vec<F>> {
         let ra = &rows.ra;
-        let LazyFoldedRa::Lazy { source, width, .. } = ra else {
-            return None;
-        };
-        let width = *width;
+        let (_, width, _, source) = ra.lazy_branches()?;
         let plan = source.grouping_plan(half, width)?;
         // Equal ordered PC tuples have identical RA factors at this round. Only
         // their coefficient polynomials are added; fused increments may differ.

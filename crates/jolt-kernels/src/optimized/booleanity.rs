@@ -767,23 +767,16 @@ impl<F: JoltField> ProveRounds<F> for OptimizedBooleanityCycleKernel<F> {
             .map(|(value, rho)| *value * (*value - *rho))
             .sum::<F>();
         let tail_mass = self.eq.suffix_weight(prefix_pairs) * tail;
-        if let LazyFoldedRa::Lazy {
-            tables,
-            width,
-            factors: 1,
-            source,
-            ..
-        } = lazy
-        {
+        if let Some((tables, width, 1, source)) = lazy.lazy_branches() {
             if !tables.is_empty() {
                 let addresses = tables[0].len() / width;
                 let cycles = source.cycles();
                 if CategoricalProducts::<F, BooleanityChunks, false>::fits_budget(
-                    *width, addresses, cycles,
+                    width, addresses, cycles,
                 ) {
                     return CategoricalProducts::<F, _, false>::new(
                         tables,
-                        *width,
+                        width,
                         source,
                         &self.gamma_powers,
                     )
@@ -798,11 +791,11 @@ impl<F: JoltField> ProveRounds<F> for OptimizedBooleanityCycleKernel<F> {
                 // Retain direct indexing whenever the full table fits. The
                 // compact table enables caching without increasing its budget.
                 if CategoricalProducts::<F, BooleanityChunks, true>::fits_budget(
-                    *width, addresses, cycles,
+                    width, addresses, cycles,
                 ) {
                     return CategoricalProducts::<F, _, true>::new(
                         tables,
-                        *width,
+                        width,
                         source,
                         &self.gamma_powers,
                     )

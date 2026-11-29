@@ -23,18 +23,25 @@ const STATES: usize = RADIX * RADIX;
 /// Building the tables must cost at most one entry per this many live rows.
 const MIN_ROWS_PER_CACHED_VALUE: usize = 16;
 
+/// Sums for pairs of 16-address branch blocks, with a separate cold digit.
+///
+/// # Visits
+///
+/// The requested columns and branch pairs must fit the cached tables.
+/// Indexed visits require `start..start + 2 * pairs` to fit the source's
+/// cycle domain and every hot index to be below 16.
 pub struct PairedBranchTables<F> {
     tables: Vec<Vec<F>>,
 }
 
 impl<F: JoltField> PairedBranchTables<F> {
     /// Entries per column for a set of `branches` lazy branches.
-    pub(crate) const fn entries(branches: usize) -> usize {
+    pub(super) const fn entries(branches: usize) -> usize {
         branches / 2 * STATES
     }
 
     /// `tables[c]` holds an even number of 16-address branch blocks.
-    pub(crate) fn new(tables: &[Vec<F>]) -> Self {
+    pub(super) fn new(tables: &[Vec<F>]) -> Self {
         let tables = tables
             .iter()
             .map(|table| {
@@ -87,8 +94,8 @@ impl<F: JoltField> PairedBranchTables<F> {
 
     /// Columns `0..columns` read consecutive 4-bit digits of each branch
     /// row's packed index, column `columns - 1` in the lowest digit.
-    /// `packed(branch)` is that row's index with any lower digits shifted out;
-    /// `columns` is at most 32, so every digit lies inside the `u128`.
+    /// `packed(branch)` is that row's index with any lower digits shifted out.
+    /// The column count is at most 32 and `BRANCHES` is even.
     #[inline]
     pub fn visit_four_bit<const BRANCHES: usize>(
         &self,
@@ -129,6 +136,12 @@ impl<F: JoltField> PairedBranchTables<F> {
 
 /// `(lo, hi)` row pairs of a single-factor lazy set at branch width four or
 /// eight, read through adjacent-branch sum tables.
+///
+/// # Gathering
+///
+/// Both rows of the pair must lie in the current bound cycle domain. The
+/// output must have room for the selected columns. A longer output retains
+/// its entries after the last selected column.
 pub struct PairedLoHi<'a, F: JoltField, S> {
     source: &'a S,
     width: PairWidth,

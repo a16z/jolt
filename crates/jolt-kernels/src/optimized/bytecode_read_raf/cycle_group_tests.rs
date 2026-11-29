@@ -27,11 +27,14 @@ fn check_group_samples<F: JoltField>() {
         // One sample per degree: the RA product times the coefficient,
         // which is quadratic once the fused term is present.
         let degree = num_ra + if cfg!(feature = "akita") { 2 } else { 1 };
+        let values = (0..2 * GROUPS)
+            .flat_map(|row| ra.iter().map(move |poly| poly.evals()[row]))
+            .collect();
         let kernel = CycleKernel {
             progress: RoundProgress::new(GROUPS.ilog2() as usize + 1),
             degree,
             rows: CycleRows::Lazy(LazyRows {
-                ra: LazyFoldedRa::Dense(ra.clone()),
+                ra: LazyFoldedRa::from_rows(values, vec![F::zero(); num_ra], 2 * GROUPS),
                 #[cfg(feature = "akita")]
                 fused_inc: LazyFusedInc::Prefix {
                     values: fused_inc.evals().to_vec(),

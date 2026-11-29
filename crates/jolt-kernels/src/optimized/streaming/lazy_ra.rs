@@ -528,10 +528,7 @@ impl<F: JoltField, S: RowIndexSource> StreamedFoldedRa<F, S> {
             .zip(column_slices)
             .try_for_each(fill)?;
         Ok((
-            LazyFoldedRa::Rows {
-                values,
-                tail: self.tail.clone(),
-            },
+            LazyFoldedRa::from_rows(values, self.tail.clone(), (1 << self.rounds) / unit),
             gathered,
         ))
     }
@@ -893,7 +890,7 @@ mod tests {
             let target = (1..=rounds)
                 .find(|bind| {
                     default.bind(F::from_u64(*bind as u64));
-                    !matches!(default, LazyFoldedRa::Lazy { .. })
+                    default.lazy_branches().is_none()
                 })
                 .unwrap();
             let doubled = prefixes(rounds).into_iter().map(|prefix| {

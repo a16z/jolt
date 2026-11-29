@@ -474,14 +474,15 @@ impl ChunkIndexSource for LookupIndexChunks {
         start: usize,
         visit: impl FnMut(usize, F),
     ) {
-        if self.chunk_bits == 4 {
+        let columns = tables.columns();
+        if self.chunk_bits == 4 && columns == self.chunks {
             tables.visit_four_bit::<BRANCHES>(
-                tables.columns(),
+                columns,
                 |branch| self.packed_index(start + branch),
                 visit,
             );
         } else {
-            tables.visit_indexed(self, 0..tables.columns(), start, BRANCHES / 2, visit);
+            tables.visit_indexed(self, 0..columns, start, BRANCHES / 2, visit);
         }
     }
 
@@ -1833,17 +1834,13 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
                 .copied()
                 .unwrap_or(F::zero())
             * ra_tables.tail_values().iter().copied().product::<F>();
-        let groups = match (ra_tables, &cycle.combined_val) {
-            (
-                LazyFoldedRa::Lazy {
-                    source, width: 1, ..
-                },
-                LazyFoldedRa::Lazy {
-                    source: claims,
-                    width: 1,
-                    ..
-                },
-            ) => CyclePairGroups::new(source, claims, prefix_pairs, cycle.gruen.e_in_current_len()),
+        let groups = match (
+            ra_tables.lazy_branches(),
+            cycle.combined_val.lazy_branches(),
+        ) {
+            (Some((_, 1, _, source)), Some((_, 1, _, claims))) => {
+                CyclePairGroups::new(source, claims, prefix_pairs, cycle.gruen.e_in_current_len())
+            }
             _ => None,
         };
         let make_scratch = || Scratch {

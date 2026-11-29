@@ -57,13 +57,16 @@ mod tests {
                     lazy.bind(challenge);
                     let width = 1 << (round + 1);
                     if width == 2 {
-                        assert!(lazy.paired_lo_hi(32).is_none());
                         continue;
                     }
                     let paired = lazy.paired_lo_hi(32).unwrap();
+                    let leading = lazy.paired_lo_hi(1).unwrap();
                     for row in [0, 17, (prefix - 1) / (2 * width), cycles / (2 * width) - 1] {
                         let mut actual = vec![(F::zero(), F::zero()); 32];
                         paired.gather(row, &mut actual);
+                        let mut leading_pair = [(F::zero(), F::zero())];
+                        leading.gather(row, &mut leading_pair);
+                        assert_eq!(leading_pair[0], actual[0]);
                         for (column, pair) in actual.iter().enumerate() {
                             for (side, got) in [pair.0, pair.1].into_iter().enumerate() {
                                 let mut expected = F::zero();

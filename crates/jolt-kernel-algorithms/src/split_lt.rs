@@ -3,20 +3,26 @@
 use jolt_field::JoltField;
 use jolt_poly::{EqPolynomial, LtPolynomial};
 
-/// `LT(·, r) + constant` served from split tables and bound low-to-high
-/// (legacy `LtPolynomial` port).
+/// `LT(·, r) + constant` stored in split tables and bound low-to-high.
 ///
 /// Big-endian index `j = j_hi ‖ j_lo` with `r = r_hi ‖ r_lo`:
-/// `LT(j, r) = LT(j_hi, r_hi) + eq(j_hi, r_hi) · LT(j_lo, r_lo)`, so an
-/// additive constant folds into the `~√T` hi table and low-to-high binding
-/// touches only `lt_lo`; once the lo variables are exhausted the lo scalar
-/// folds into `lt_hi` and binding continues densely. Values equal the dense
-/// `LtPolynomial::evaluations(r)` table (plus the constant) bound identically
-/// — binding acts linearly on the `j_lo` tensor factor. (jolt-poly's
-/// `LtPolynomial` binds high-to-low only, so the low-to-high variant lives
-/// here.)
+/// `LT(j, r) = LT(j_hi, r_hi) + eq(j_hi, r_hi) · LT(j_lo, r_lo)`.
+/// Low-to-high binding acts on `lt_lo` until one entry remains, then folds
+/// that entry into `lt_hi` and continues on the resulting dense table.
+///
+/// # Binding
+///
+/// With `n` variables left, `pair(y)` requires `2y + 1` to fit in `usize`
+/// and be below `2^n`.
+/// Bind once per variable, then extract the single value. Binding or
+/// extracting at the wrong stage panics.
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-pub enum SplitLt<F> {
+pub struct SplitLt<F> {
+    tables: Tables<F>,
+}
+
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+enum Tables<F> {
     Split {
         lt_lo: Vec<F>,
         lt_hi: Vec<F>,
@@ -36,9 +42,10 @@ impl<F: JoltField> SplitLt<F> {
     /// `None` past `usize::MAX`: the three split tables, then the dense table
     /// the last `lt_lo` bind builds beside them, `lt_lo` keeping its capacity.
     pub fn peak_bytes(vars: usize) -> Option<usize> {
-        let hi = 1usize << (vars - Self::lo_vars(vars));
-        (1usize << Self::lo_vars(vars))
-            .checked_add(hi.checked_mul(3)?)?
+        let lo_vars = Self::lo_vars(vars);
+        let lo = 1usize.checked_shl(u32::try_from(lo_vars).ok()?)?;
+        let hi = 1usize.checked_shl(u32::try_from(vars - lo_vars).ok()?)?;
+        lo.checked_add(hi.checked_mul(3)?)?
             .checked_mul(size_of::<F>())
     }
 
@@ -46,33 +53,34 @@ impl<F: JoltField> SplitLt<F> {
         Self::new_plus_constant(r_cycle, F::zero())
     }
 
-    /// `LT(·, r_cycle) + constant` — the constant rides in the hi table.
     pub fn new_plus_constant(r_cycle: &[F], constant: F) -> Self {
         let mid = Self::lo_vars(r_cycle.len());
         let (r_hi, r_lo) = r_cycle.split_at(r_cycle.len() - mid);
-        if r_lo.is_empty() {
-            return Self::Dense(
+        let tables = if r_lo.is_empty() {
+            Tables::Dense(
                 LtPolynomial::evaluations(r_hi)
                     .into_iter()
                     .map(|lt| lt + constant)
                     .collect(),
-            );
-        }
-        Self::Split {
-            lt_lo: LtPolynomial::evaluations(r_lo),
-            lt_hi: LtPolynomial::evaluations(r_hi)
-                .into_iter()
-                .map(|lt| lt + constant)
-                .collect(),
-            eq_hi: EqPolynomial::<F>::evals(r_hi, None),
-        }
+            )
+        } else {
+            Tables::Split {
+                lt_lo: LtPolynomial::evaluations(r_lo),
+                lt_hi: LtPolynomial::evaluations(r_hi)
+                    .into_iter()
+                    .map(|lt| lt + constant)
+                    .collect(),
+                eq_hi: EqPolynomial::<F>::evals(r_hi, None),
+            }
+        };
+        Self { tables }
     }
 
     /// `(LT[2y], LT[2y + 1])` under low-to-high pairing.
     #[inline]
     pub fn pair(&self, y: usize) -> (F, F) {
-        match self {
-            Self::Split {
+        match &self.tables {
+            Tables::Split {
                 lt_lo,
                 lt_hi,
                 eq_hi,
@@ -88,13 +96,13 @@ impl<F: JoltField> SplitLt<F> {
                     base + scale * lt_lo[(j + 1) % lo_len],
                 )
             }
-            Self::Dense(table) => (table[2 * y], table[2 * y + 1]),
+            Tables::Dense(table) => (table[2 * y], table[2 * y + 1]),
         }
     }
 
     pub fn bind(&mut self, r: F) {
-        match self {
-            Self::Split {
+        match &mut self.tables {
+            Tables::Split {
                 lt_lo,
                 lt_hi,
                 eq_hi,
@@ -107,26 +115,30 @@ impl<F: JoltField> SplitLt<F> {
                         .zip(eq_hi.iter())
                         .map(|(&lt, &eq)| lt + eq * lo_scalar)
                         .collect();
-                    *self = Self::Dense(dense);
+                    self.tables = Tables::Dense(dense);
                 }
             }
-            Self::Dense(table) => bind_pairs(table, r),
+            Tables::Dense(table) => {
+                assert!(table.len() > 1, "no variables left to bind");
+                bind_pairs(table, r);
+            }
         }
     }
 
     pub fn final_value(&self) -> F {
-        match self {
-            Self::Dense(table) => {
-                debug_assert_eq!(table.len(), 1);
+        match &self.tables {
+            Tables::Dense(table) => {
+                assert_eq!(table.len(), 1, "variables remain to be bound");
                 table[0]
             }
-            Self::Split { .. } => unreachable!("split state always has lo variables to bind"),
+            Tables::Split { .. } => unreachable!("variables remain to be bound"),
         }
     }
 }
 
 /// In-place low-to-high bind of a raw table:
 /// `t[y] ← t[2y] + r·(t[2y+1] − t[2y])`.
+/// The input must have an even length of at least two entries.
 pub fn bind_pairs<F: JoltField>(table: &mut Vec<F>, r: F) {
     let half = table.len() / 2;
     for y in 0..half {
@@ -134,4 +146,16 @@ pub fn bind_pairs<F: JoltField>(table: &mut Vec<F>, r: F) {
         table[y] = r.mul_add(table[2 * y + 1] - even, even);
     }
     table.truncate(half);
+}
+
+#[cfg(test)]
+mod tests {
+    use jolt_field::Fr;
+
+    use super::SplitLt;
+
+    #[test]
+    fn peak_bytes_rejects_oversized_dimension() {
+        assert_eq!(SplitLt::<Fr>::peak_bytes(2 * usize::BITS as usize), None);
+    }
 }

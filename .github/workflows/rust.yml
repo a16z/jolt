@@ -667,8 +667,8 @@ jobs:
       # The combined-feature kernels unit suite: the composed Akita field-inline
       # kernels (akita parity tests with the field-inline geometry attached) run only
       # under this pair.
-      - name: Run jolt-kernels with field-inline,akita
-        run: cargo nextest run --cargo-profile ci -p jolt-kernels --features field-inline,akita
+      - name: Run Akita kernel suites
+        run: cargo nextest run --cargo-profile ci -p jolt-kernels -p jolt-kernel-algorithms --features jolt-kernels/field-inline,akita
 
   test-feature-unit-suites:
     runs-on: ubuntu-latest
