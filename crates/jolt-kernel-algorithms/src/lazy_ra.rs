@@ -919,6 +919,12 @@ fn gather_product<F: JoltField, S: ChunkIndexSource>(
 /// second half by `challenge` (bit 1) — offset layout
 /// `b0 + 2·b1 + 4·b2`, matching the low bits of the original cycle index.
 /// Only lead columns carry branches; trailing columns pass through.
+///
+/// # Panics
+///
+/// Panics if `factors` is zero, or if twice the length of a lead table
+/// overflows or exceeds the `Vec<F>` allocation limit. `factors` must divide
+/// `tables.len()`.
 pub fn double_branches<F: JoltField>(
     tables: Vec<Vec<F>>,
     factors: usize,
