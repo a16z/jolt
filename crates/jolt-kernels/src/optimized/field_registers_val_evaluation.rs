@@ -37,7 +37,8 @@ use super::field_registers_read_write::{
 };
 use super::registers_val_evaluation::WaState;
 use super::support::{
-    pin_derived_term, table_geometry, triple_product_round_evals, RoundProgress, SplitLt,
+    pin_derived_term, table_bind_error, table_extraction_error, table_geometry,
+    triple_product_round_evals, RoundProgress, SplitLt,
 };
 use crate::{
     KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
@@ -146,11 +147,12 @@ struct FieldValEvaluationKernel<F: JoltField> {
 }
 
 impl<F: JoltField> FieldValEvaluationKernel<F> {
-    fn bind(&mut self, challenge: F) {
+    fn bind(&mut self, challenge: F) -> Result<(), SumcheckError<F>> {
+        self.lt.bind(challenge).map_err(table_bind_error)?;
         self.inc.bind(challenge);
         self.wa.bind(challenge);
-        self.lt.bind_unchecked(challenge);
         self.progress.advance();
+        Ok(())
     }
 }
 
@@ -166,7 +168,7 @@ impl<F: JoltField> ProveRounds<F> for FieldValEvaluationKernel<F> {
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
         if let Some(challenge) = bind {
-            self.bind(challenge);
+            self.bind(challenge)?;
         }
         let half = self
             .inc
@@ -183,8 +185,7 @@ impl<F: JoltField> ProveRounds<F> for FieldValEvaluationKernel<F> {
     }
 
     fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
-        self.bind(bind);
-        Ok(())
+        self.bind(bind)
     }
 }
 
@@ -221,7 +222,7 @@ impl<F: JoltField> SumcheckKernel<F> for FieldValEvaluationKernel<F> {
             input_points,
             output_points,
             challenges,
-            self.lt.final_value_unchecked(),
+            self.lt.final_value().map_err(table_extraction_error)?,
         )
     }
 }

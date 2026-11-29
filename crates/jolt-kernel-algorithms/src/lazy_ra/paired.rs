@@ -42,7 +42,15 @@ impl<F: JoltField> PairedBranchTables<F> {
 
     /// `tables[c]` holds an even number of 16-address branch blocks.
     pub(super) fn new(tables: &[Vec<F>], source: &impl ChunkIndexSource) -> Self {
-        let packed_layout = source.paired_packed_layout(tables.len());
+        let (count, shift) = source.paired_packed_layout(tables.len());
+        let packed_layout = if count != 0
+            && count <= tables.len()
+            && count <= (u128::BITS as usize).saturating_sub(shift) / 4
+        {
+            (count, shift)
+        } else {
+            (0, 0)
+        };
         let tables = tables
             .iter()
             .map(|table| {
@@ -64,6 +72,7 @@ impl<F: JoltField> PairedBranchTables<F> {
         }
     }
 
+    /// Number of cached columns, one per selected single-factor selector.
     pub fn columns(&self) -> usize {
         self.tables.len()
     }
@@ -74,8 +83,14 @@ impl<F: JoltField> PairedBranchTables<F> {
     }
 
     /// Each column in `columns`, summed over the `2 * pairs` branch rows from
-    /// `start` with indices read through `source`. These rows must fit the
-    /// source's cycle domain, and every hot index must be below 16.
+    /// `start` with indices read through `source`.
+    ///
+    /// # Panics
+    ///
+    /// Use the source for which the tables were prepared. Require
+    /// `columns.start <= columns.end <= self.columns()`, `pairs` at most
+    /// half the prepared branch count, and `start + 2 * pairs <= source.cycles()`.
+    /// Every hot index must be below 16.
     #[inline]
     pub fn visit_indexed<S: ChunkIndexSource>(
         &self,
@@ -105,7 +120,12 @@ impl<F: JoltField> PairedBranchTables<F> {
     /// Columns `0..columns` read consecutive 4-bit digits of each branch
     /// row's packed index, column `columns - 1` in the lowest digit.
     /// `packed(branch)` is that row's index with any lower digits shifted out.
-    /// The column count is at most 32 and `BRANCHES` is positive and even.
+    ///
+    /// # Panics
+    ///
+    /// Require `columns <= min(32, self.columns())` and `BRANCHES` positive,
+    /// even, and at most the prepared branch count. The callback must
+    /// supply a packed index for every branch in `0..BRANCHES`.
     #[inline]
     pub fn visit_four_bit<const BRANCHES: usize>(
         &self,
@@ -188,6 +208,12 @@ impl<'a, F: JoltField, S: ChunkIndexSource> PairedLoHi<'a, F, S> {
         })
     }
 
+    /// Gather both rows into the leading entries of `out`.
+    ///
+    /// # Panics
+    ///
+    /// Require `row` below half the bound cycle count and `out.len()` at
+    /// least the number of columns selected when preparing this gather.
     #[inline]
     pub fn gather(&self, row: usize, out: &mut [(F, F)]) {
         match self.width {

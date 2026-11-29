@@ -10,19 +10,31 @@ pub mod split_lt;
 /// Invalid geometry or binding state for a kernel table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TableError {
+    /// The cycle count is zero or is not a power of two, or the requested
+    /// planner step has fewer than two remaining cycles.
     CycleDomain,
+    /// A branch width is outside the supported powers of two, or the
+    /// current width exceeds the retained maximum.
     BranchWidth,
+    /// The factor count is zero or does not divide the number of base tables.
     FactorCount,
+    /// The number of base tables differs from the number of source columns.
     ColumnCount,
+    /// A base table has a different length from the source's prepared stride.
     BaseTableLength {
         column: usize,
         expected: usize,
         got: usize,
     },
+    /// The explicit prefix extends past the cycle domain.
     PrefixLength,
+    /// Row-major input has no polynomials or contains an incomplete row.
     RowShape,
+    /// A planned allocation, dimension, or flattened index is unrepresentable.
     Capacity,
+    /// A bind was requested after every variable was bound.
     NoVariablesLeft,
+    /// A final value was requested before every variable was bound.
     VariablesRemain,
 }
 

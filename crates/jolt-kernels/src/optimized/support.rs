@@ -35,6 +35,18 @@ pub(crate) fn table_geometry(error: TableError) -> WitnessError {
     }
 }
 
+pub(crate) fn table_bind_error<F: JoltField>(_: TableError) -> SumcheckError<F> {
+    SumcheckError::MissingEvaluationSource {
+        kind: "unbound kernel table",
+    }
+}
+
+pub(crate) fn table_extraction_error<F: JoltField>(_: TableError) -> SumcheckKernelError<F> {
+    SumcheckKernelError::InvariantViolation {
+        reason: "kernel table still has unbound variables after the final round",
+    }
+}
+
 /// A kernel's bound-round count against its total — the one home of the
 /// "claims only after every round is bound" invariant.
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]

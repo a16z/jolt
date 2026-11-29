@@ -24,8 +24,8 @@ use super::ram_events::RamEventLog;
 use super::ram_trace::{ram_access_columns_bytes, RamAccessColumns, RamAddresses, NO_ACCESS};
 use super::rw_matrix::{ColumnEntry, SparseCycleColumn};
 use super::support::{
-    accumulate_triple_product, bound_pair, map_indices, pin_derived_term, table_geometry,
-    triple_product_round_evals, RoundProgress, SplitLt,
+    accumulate_triple_product, bound_pair, map_indices, pin_derived_term, table_bind_error,
+    table_extraction_error, table_geometry, triple_product_round_evals, RoundProgress, SplitLt,
 };
 use super::OptimizedBackend;
 use crate::reference::views::eq_table;
@@ -148,7 +148,7 @@ fn pin_lt<F: JoltField>(
         input_points,
         output_points,
         challenges,
-        lt.final_value_unchecked(),
+        lt.final_value().map_err(table_extraction_error)?,
     )
 }
 
@@ -315,7 +315,8 @@ struct RamValCheckKernel<F: JoltField> {
 }
 
 impl<F: JoltField> RamValCheckKernel<F> {
-    fn bind(&mut self, challenge: F) {
+    fn bind(&mut self, challenge: F) -> Result<(), SumcheckError<F>> {
+        self.lt.bind(challenge).map_err(table_bind_error)?;
         let mut freed_columns = false;
         if let IncColumn::Bound(inc) = &mut self.inc {
             let _ = bind_prefix_in_place(inc, challenge, F::zero());
@@ -340,13 +341,13 @@ impl<F: JoltField> RamValCheckKernel<F> {
                 IncColumn::Bound(_) => unreachable!("bound inc binds in place above"),
             };
         }
-        self.ra.bind_unchecked(challenge);
-        self.lt.bind_unchecked(challenge);
+        self.ra.bind(challenge).map_err(table_bind_error)?;
         self.progress.advance();
         // Return freed `T`-sized columns before the stage boundary.
         if freed_columns {
             crate::mem::purge_retained_memory(self.progress.total());
         }
+        Ok(())
     }
 }
 
@@ -362,7 +363,7 @@ impl<F: JoltField> ProveRounds<F> for RamValCheckKernel<F> {
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
         if let Some(challenge) = bind {
-            self.bind(challenge);
+            self.bind(challenge)?;
         }
 
         // Each arm keeps representation branches outside the inner loop.
@@ -396,8 +397,7 @@ impl<F: JoltField> ProveRounds<F> for RamValCheckKernel<F> {
     }
 
     fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
-        self.bind(bind);
-        Ok(())
+        self.bind(bind)
     }
 }
 
@@ -416,7 +416,7 @@ impl<F: JoltField> SumcheckKernel<F> for RamValCheckKernel<F> {
         };
         Ok(output_claims_at(
             inputs,
-            self.ra.final_values_unchecked()[0],
+            self.ra.final_values().map_err(table_extraction_error)?[0],
             ram_inc,
         ))
     }
@@ -483,12 +483,12 @@ struct SparseValCheckKernel<F: JoltField> {
 
 impl<F: JoltField> SparseValCheckKernel<F> {
     fn bind(&mut self, challenge: F) -> Result<(), SumcheckError<F>> {
+        self.lt.bind(challenge).map_err(table_bind_error)?;
         let sparse_bind = |_| SumcheckError::MissingEvaluationSource {
             kind: "RAM value-check sparse bind (count and fill disagree)",
         };
         self.inc.bind(challenge).map_err(sparse_bind)?;
         self.ra.bind(challenge).map_err(sparse_bind)?;
-        self.lt.bind_unchecked(challenge);
         self.progress.advance();
         Ok(())
     }

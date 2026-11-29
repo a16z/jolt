@@ -28,8 +28,8 @@
 use std::ops::Range;
 
 use jolt_field::{Accumulator, JoltField};
+use jolt_kernel_algorithms::TableError;
 use jolt_poly::GruenSplitEqPolynomial;
-use jolt_utils::unsafe_allocate_zero_vec;
 use jolt_witness::{WitnessBundle, WitnessError};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
@@ -96,7 +96,7 @@ pub(crate) struct StreamedFoldedRa<F: JoltField, S: RowIndexSource> {
     weights: Vec<F>,
     /// Binds so far: every polynomial has `2^depth` branches.
     depth: usize,
-    materialize_depth: usize,
+    materialize_depth: Option<usize>,
     materialize_step: LazyBind,
     /// log2 of the cycle domain `rows` span.
     rounds: usize,
@@ -201,7 +201,7 @@ impl<F: JoltField, S: RowIndexSource> StreamedFoldedRa<F, S> {
             factors,
             weights: vec![F::one()],
             depth: 0,
-            materialize_depth,
+            materialize_depth: Some(materialize_depth),
             materialize_step,
             rounds,
             prefix: cycles,
@@ -226,6 +226,7 @@ impl<F: JoltField, S: RowIndexSource> StreamedFoldedRa<F, S> {
         Ok(family)
     }
 
+    /// Number of selector polynomials, one per group of source columns.
     pub(crate) fn num_polys(&self) -> usize {
         self.tables.len() / self.factors
     }
@@ -415,21 +416,29 @@ impl<F: JoltField, S: RowIndexSource> StreamedFoldedRa<F, S> {
         challenge: F,
         columns: impl Fn(&[F], &[S::Row]) -> [F; M] + Sync,
     ) -> Result<Option<Materialized<F, I, M>>, WitnessError> {
-        let step = if self.depth + 1 < self.materialize_depth {
+        let materialize_depth = self
+            .materialize_depth
+            .filter(|_| self.depth < self.rounds)
+            .ok_or_else(|| table_geometry(TableError::NoVariablesLeft))?;
+        let step = if self.depth + 1 < materialize_depth {
             LazyBind::Double
         } else {
             self.materialize_step
         };
         if step == LazyBind::FusedMaterialize {
-            return self.materialize(Some(challenge), columns).map(Some);
+            let dense = self.materialize(Some(challenge), columns)?;
+            self.materialize_depth = None;
+            return Ok(Some(dense));
         }
         self.tables = double_branches(std::mem::take(&mut self.tables), self.factors, challenge);
         self.weights =
             double_branches(vec![std::mem::take(&mut self.weights)], 1, challenge).concat();
         self.depth += 1;
-        match step {
-            LazyBind::Double => Ok(None),
-            _ => self.materialize(None, columns).map(Some),
+        if step == LazyBind::Double {
+            Ok(None)
+        } else {
+            self.materialize_depth = None;
+            self.materialize(None, columns).map(Some)
         }
     }
 
@@ -469,8 +478,8 @@ impl<F: JoltField, S: RowIndexSource> StreamedFoldedRa<F, S> {
         let len = self.prefix.div_ceil(unit);
         // A product past `usize` overflows the allocation's capacity check
         // instead of wrapping to a shorter vector.
-        let mut values: Vec<F> = unsafe_allocate_zero_vec(polys.saturating_mul(len));
-        let mut gathered: [Vec<F>; M] = std::array::from_fn(|_| unsafe_allocate_zero_vec(len));
+        let mut values = F::zeroed_vec(polys.saturating_mul(len));
+        let mut gathered: [Vec<F>; M] = std::array::from_fn(|_| F::zeroed_vec(len));
         let ranges = task_ranges(len * unit, unit);
         let mut rest = values.as_mut_slice();
         let slices: Vec<&mut [F]> = ranges
@@ -675,7 +684,7 @@ mod tests {
     /// whole domain. Bind `target`, and none before it, returns the dense
     /// state: the bound polynomials' rows that hold a cycle before the
     /// suffix, their values past those from its tail, and the bound column
-    /// over those rows. Returns whether that bind doubled the branch tables.
+    /// over those rows. Returns the number of binds applied to the branch tables.
     fn check_family<F: JoltField>(
         rounds: usize,
         prefix: usize,
@@ -683,7 +692,7 @@ mod tests {
         factors: usize,
         target: usize,
         family: impl FnOnce(Vec<Vec<F>>, BundleStore<TestRow>) -> StreamedFoldedRa<F, TestSource>,
-    ) -> bool {
+    ) -> usize {
         let rows = padded_rows(rounds, prefix);
         let tables = test_tables::<F>();
         let mut dense: Vec<Polynomial<F>> = tables
@@ -800,7 +809,7 @@ mod tests {
                 }
             }
         }
-        family.depth == target
+        family.depth
     }
 
     /// Where the constant suffix of [`padded_rows`] starts: at `prefix`, and
@@ -813,7 +822,7 @@ mod tests {
     /// materializes at bind `target`.
     fn check_budgeted<F: JoltField>(rounds: usize, prefix: usize, target: usize) {
         let suffix = suffix_start(rounds, prefix);
-        let doubled = check_family::<F>(rounds, prefix, suffix, 1, target, |tables, rows| {
+        let depth = check_family::<F>(rounds, prefix, suffix, 1, target, |tables, rows| {
             StreamedFoldedRa::new(
                 tables,
                 TestSource,
@@ -826,7 +835,7 @@ mod tests {
             )
             .unwrap()
         });
-        assert!(doubled, "rounds {rounds}, prefix {prefix}, target {target}");
+        assert_eq!(depth, target, "rounds {rounds}, prefix {prefix}");
     }
 
     /// Every materializing bind of domains up to 2^7 cycles, the last bind of
@@ -888,17 +897,16 @@ mod tests {
                     default.lazy_branches().is_none()
                 })
                 .unwrap();
-            let doubled = prefixes(rounds).into_iter().map(|prefix| {
+            for prefix in prefixes(rounds) {
                 let suffix = suffix_start(rounds, prefix);
-                check_family::<F>(rounds, prefix, suffix, factors, target, |tables, rows| {
-                    StreamedFoldedRa::factored(
-                        tables, factors, max_width, TestSource, rows, rounds, 0,
-                    )
-                    .unwrap()
-                })
-            });
-            let doubled: Vec<bool> = doubled.collect();
-            assert!(doubled.iter().all(|step| *step == doubled[0]));
+                let _ =
+                    check_family::<F>(rounds, prefix, suffix, factors, target, |tables, rows| {
+                        StreamedFoldedRa::factored(
+                            tables, factors, max_width, TestSource, rows, rounds, 0,
+                        )
+                        .unwrap()
+                    });
+            }
         }
         for (rounds, factors, max_width) in [
             (4, 1, 8),

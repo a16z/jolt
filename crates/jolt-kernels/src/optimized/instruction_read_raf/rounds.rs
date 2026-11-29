@@ -1,5 +1,5 @@
 use super::*;
-use crate::optimized::support::table_geometry;
+use crate::optimized::support::{table_bind_error, table_geometry};
 
 impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
     fn init_cycle_rounds(&mut self) -> Result<(), WitnessError> {
@@ -180,9 +180,12 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
                 .round_mut()
                 .ok_or_else(|| eq_round_error(round))?
                 .bind(challenge);
-            cycle.combined_val.bind_unchecked(challenge);
+            cycle
+                .combined_val
+                .bind(challenge)
+                .map_err(table_bind_error)?;
             match &mut cycle.ra {
-                CycleRa::Lazy(ra) => ra.bind_unchecked(challenge),
+                CycleRa::Lazy(ra) => ra.bind(challenge).map_err(table_bind_error)?,
                 CycleRa::Streamed(ra) => {
                     if let Some(dense) = ra.bind(challenge).map_err(rows_unavailable)? {
                         cycle.ra = CycleRa::Lazy(dense);

@@ -16,8 +16,6 @@ use crate::TableError;
 ///
 /// # Binding
 ///
-/// With `n` variables left, `pair(y)` requires `2y + 1` to fit in `usize`
-/// and be below `2^n`.
 /// Bind once per variable, then extract the single value.
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 pub struct SplitLt<F> {
@@ -93,6 +91,11 @@ impl<F: JoltField> SplitLt<F> {
     }
 
     /// `(LT[2y], LT[2y + 1])` under low-to-high pairing.
+    ///
+    /// # Panics
+    ///
+    /// At least one variable must remain. With `n` variables left, require
+    /// `y < 2^(n - 1)` and `2 * y + 1` representable in `usize`.
     #[inline]
     pub fn pair(&self, y: usize) -> (F, F) {
         match &self.tables {
@@ -118,15 +121,6 @@ impl<F: JoltField> SplitLt<F> {
 
     /// Bind the next variable, or return an error when the table is scalar.
     pub fn bind(&mut self, r: F) -> Result<(), TableError> {
-        self.bind_inner::<true>(r)
-    }
-
-    /// Bind the next variable when the round driver guarantees one remains.
-    pub fn bind_unchecked(&mut self, r: F) {
-        let _ = self.bind_inner::<false>(r);
-    }
-
-    fn bind_inner<const CHECK: bool>(&mut self, r: F) -> Result<(), TableError> {
         match &mut self.tables {
             Tables::Split {
                 lt_lo,
@@ -145,7 +139,7 @@ impl<F: JoltField> SplitLt<F> {
                 }
             }
             Tables::Dense(table) => {
-                if CHECK && table.len() == 1 {
+                if table.len() == 1 {
                     return Err(TableError::NoVariablesLeft);
                 }
                 bind_pairs(table, r);
@@ -159,17 +153,6 @@ impl<F: JoltField> SplitLt<F> {
         match &self.tables {
             Tables::Dense(table) if table.len() == 1 => Ok(table[0]),
             _ => Err(TableError::VariablesRemain),
-        }
-    }
-
-    /// Extract the scalar after a round driver has bound every variable.
-    pub fn final_value_unchecked(&self) -> F {
-        match &self.tables {
-            Tables::Dense(table) => {
-                debug_assert_eq!(table.len(), 1);
-                table[0]
-            }
-            Tables::Split { .. } => unreachable!("variables remain to be bound"),
         }
     }
 }
@@ -199,11 +182,16 @@ mod tests {
 
     #[test]
     fn rejects_split_lt_lifecycle_misuse() -> Result<(), TableError> {
-        let mut lt = SplitLt::new(&[Fr::one()])?;
-        assert_eq!(lt.final_value(), Err(TableError::VariablesRemain));
-        lt.bind(Fr::one())?;
-        assert_eq!(lt.bind(Fr::zero()), Err(TableError::NoVariablesLeft));
-        assert_eq!(lt.final_value(), Ok(Fr::zero()));
+        let mut scalar = SplitLt::new_plus_constant(&[], Fr::one())?;
+        assert_eq!(scalar.bind(Fr::zero()), Err(TableError::NoVariablesLeft));
+        assert_eq!(scalar.final_value(), Ok(Fr::one()));
+
+        let mut split = SplitLt::new(&[Fr::one(), Fr::one()])?;
+        assert_eq!(split.final_value(), Err(TableError::VariablesRemain));
+        split.bind(Fr::one())?;
+        assert_eq!(split.final_value(), Err(TableError::VariablesRemain));
+        split.bind(Fr::one())?;
+        assert_eq!(split.final_value(), Ok(Fr::zero()));
         Ok(())
     }
 }

@@ -63,6 +63,7 @@ pub const DEFAULT_MAX_WIDTH: usize = 8;
 /// its column's base table. Gather and visitor overrides must produce
 /// the same values as the defaults, visiting each requested column once.
 pub trait ChunkIndexSource: Send + Sync + 'static {
+    /// Number of source columns. A factored selector uses one column per factor.
     fn num_columns(&self) -> usize;
 
     /// The unbound cycle-domain length, a nonzero power of two.
@@ -86,20 +87,25 @@ pub trait ChunkIndexSource: Send + Sync + 'static {
         None
     }
 
-    /// The number of leading four-bit columns to visit through packed digits
-    /// and the bit shift that aligns the last of those digits with bit zero.
-    /// Called once when preparing paired tables for `columns` leading columns.
-    /// The packed column count must fit both `columns` and a 128-bit index.
+    /// Select `(count, shift)` for the leading packed columns among the
+    /// `columns` selected for paired tables. A count of zero disables packed
+    /// visits. Otherwise `count <= columns` and `shift + 4 * count <= 128`.
+    /// After shifting each row's packed index right by `shift`, its lowest
+    /// `count` digits must be the hot indices of columns `0..count` in
+    /// most-significant-first order. Preparation disables packed visits
+    /// when the count or shift is out of bounds.
     fn paired_packed_layout(&self, _columns: usize) -> (usize, usize) {
         (0, 0)
     }
 
     /// Visit paired categorical states for the first one or two cycle binds.
     /// Cold rows occupy the final radix digit, distinct from hot address zero.
-    /// The first `columns` columns must fit the source. Both rows must fit
-    /// the cycle domain at `width`, which is either one or two. The radix
-    /// must fit the hot indices plus the cold digit, and `radix.pow(width)`
-    /// must fit in `usize`.
+    ///
+    /// # Panics
+    ///
+    /// Require `columns <= num_columns()`, `width` equal to one or two,
+    /// and `row < cycles() / (2 * width)`. Require `radix > 0`, each hot
+    /// index below `radix - 1`, and `radix.pow(width)` to fit in `usize`.
     fn for_each_category_pair(
         &self,
         width: usize,
@@ -127,8 +133,12 @@ pub trait ChunkIndexSource: Send + Sync + 'static {
         }
     }
 
-    /// Gather the leading columns at bound `row < cycles() / width`.
-    /// The positive `width` divides the cycle count. Each column table holds
+    /// Gather the leading columns at a bound row.
+    ///
+    /// # Panics
+    ///
+    /// Require `width > 0`, `width` dividing `cycles()`, and
+    /// `row < cycles() / width`. Each column table holds
     /// `width` consecutive blocks of its base table length, including any
     /// length selected by [`Self::prepare_base_table_len`]. The table count fits
     /// the source. Pass one output slice per table, each containing `output_row`.
@@ -155,10 +165,13 @@ pub trait ChunkIndexSource: Send + Sync + 'static {
         }
     }
 
-    /// Visit each prepared table column's sum over the `BRANCHES` consecutive
-    /// cycles from `start`. The branch count is positive and even, fits the
-    /// prepared tables, and the cycles fit the source. The tables were prepared
-    /// for this source from branch blocks of 16 entries.
+    /// Visit each prepared table column's sum over `BRANCHES` cycles.
+    ///
+    /// # Panics
+    ///
+    /// Require `BRANCHES` positive and even, at most the branch count of
+    /// the prepared tables, and `start + BRANCHES <= cycles()`. Use the
+    /// source for which the tables were prepared, with every hot index below 16.
     fn visit_paired_branches<F: JoltField, const BRANCHES: usize>(
         &self,
         tables: &PairedBranchTables<F>,
@@ -170,10 +183,13 @@ pub trait ChunkIndexSource: Send + Sync + 'static {
         tables.visit_indexed(self, 0..tables.columns(), start, BRANCHES / 2, visit);
     }
 
-    /// Gather bound rows `2 * row` and `2 * row + 1`, both below
-    /// `cycles() / width`. Use the table layout of [`Self::gather_values`]
-    /// and pass one output pair per table. Packed overrides can require
-    /// the complete source column set.
+    /// Gather bound rows `2 * row` and `2 * row + 1`.
+    ///
+    /// # Panics
+    ///
+    /// Require `row < cycles() / width / 2` and the width and table layout
+    /// of [`Self::gather_values`]. Pass one output pair per table.
+    /// Packed overrides can require the complete source column set.
     fn gather_pairs<F: JoltField>(
         &self,
         tables: &[Vec<F>],
@@ -187,10 +203,15 @@ pub trait ChunkIndexSource: Send + Sync + 'static {
     }
 }
 
-/// Gather two rows by index under the [`ChunkIndexSource::gather_pairs`]
-/// contract. The positive `width` must divide the source's cycle count and
-/// both bound rows must fit. Use `width` base-length blocks per table in
-/// leading column order and pass one output pair per table.
+/// Gather two rows by index.
+///
+/// # Panics
+///
+/// Require `width > 0`, `width` dividing `source.cycles()`, and
+/// `row < source.cycles() / width / 2`. Pass at most `source.num_columns()`
+/// tables in leading column order and one output pair per table. Each table
+/// must contain `width` blocks of its base table length, with each hot
+/// index below that length.
 pub fn gather_pairs_by_index<F: JoltField, S: ChunkIndexSource>(
     source: &S,
     tables: &[Vec<F>],
@@ -463,13 +484,51 @@ impl<F: JoltField, S: ChunkIndexSource> LazyFoldedRa<F, S> {
                 }
             }
         }
-        let (materialize_width, materialize_step) =
-            LazyBind::materialization(max_width, factors, cycles, tables.iter().map(Vec::len))?
-                .unwrap_or((max_width, LazyBind::DoubleThenMaterialize));
+        let materialization =
+            LazyBind::materialization(max_width, factors, cycles, tables.iter().map(Vec::len))?;
         let prefix_len = source.constant_suffix_start();
         if prefix_len > cycles {
             return Err(TableError::PrefixLength);
         }
+        let polys = columns / factors;
+        if let Some((width, step)) = materialization {
+            let next_width = 2 * width;
+            let branches = if step == LazyBind::FusedMaterialize {
+                width
+            } else {
+                next_width
+            };
+            let mut branch_elements = 0usize;
+            for (column, table) in tables.iter().enumerate() {
+                let copies = if column.is_multiple_of(factors) {
+                    branches
+                } else {
+                    1
+                };
+                let len = table
+                    .len()
+                    .checked_mul(copies)
+                    .ok_or(TableError::Capacity)?;
+                let _ = Layout::array::<F>(len).map_err(|_| TableError::Capacity)?;
+                branch_elements = branch_elements
+                    .checked_add(len)
+                    .ok_or(TableError::Capacity)?;
+            }
+            // The column-wise materializer uses the total byte count to select its fill order.
+            let _ = branch_elements
+                .checked_mul(size_of::<F>())
+                .ok_or(TableError::Capacity)?;
+            if polys != 0 {
+                let _ = Layout::array::<F>(prefix_len.div_ceil(next_width))
+                    .map_err(|_| TableError::Capacity)?;
+                if prefix_len == cycles {
+                    let _ =
+                        Layout::array::<Polynomial<F>>(polys).map_err(|_| TableError::Capacity)?;
+                }
+            }
+        }
+        let (materialize_width, materialize_step) =
+            materialization.unwrap_or((max_width, LazyBind::DoubleThenMaterialize));
         let row_major = columns >= ROW_ORDER_MIN_POLYS
             && cycles >= PAIRED_MATERIALIZE_BRANCHES
             && row_offsets_fit(cycles / PAIRED_MATERIALIZE_BRANCHES, columns)
@@ -477,7 +536,7 @@ impl<F: JoltField, S: ChunkIndexSource> LazyFoldedRa<F, S> {
                 .div_ceil(PAIRED_MATERIALIZE_BRANCHES)
                 .checked_mul(columns)
                 .is_some_and(|len| Layout::array::<F>(len).is_ok());
-        let tail = (0..columns / factors)
+        let tail = (0..polys)
             .map(|i| gather_poly(&tables, factors, 1, &source, i, cycles - 1))
             .collect();
         Ok(Self {
@@ -496,6 +555,7 @@ impl<F: JoltField, S: ChunkIndexSource> LazyFoldedRa<F, S> {
         })
     }
 
+    /// Number of selector polynomials, one per group of source columns.
     pub fn num_polys(&self) -> usize {
         match &self.storage {
             Storage::Lazy {
@@ -531,9 +591,11 @@ impl<F: JoltField, S: ChunkIndexSource> LazyFoldedRa<F, S> {
         }
     }
 
-    /// The current (bound) evaluation of polynomial `i` at index `j` —
-    /// exactly the value a dense representation would hold after the same
-    /// binds.
+    /// The current evaluation of polynomial `i` at index `j`.
+    ///
+    /// # Panics
+    ///
+    /// Require `i < num_polys()` and `j` below the remaining cycle count.
     #[inline]
     pub fn value(&self, i: usize, j: usize) -> F {
         match &self.storage {
@@ -552,8 +614,11 @@ impl<F: JoltField, S: ChunkIndexSource> LazyFoldedRa<F, S> {
         }
     }
 
-    /// The `(lo, hi) = (value(i, 2·row), value(i, 2·row + 1))` pair the
-    /// round messages consume.
+    /// The pair of evaluations of polynomial `i` at `2 * row` and `2 * row + 1`.
+    ///
+    /// # Panics
+    ///
+    /// Require `i < num_polys()` and `row` below half the remaining cycle count.
     #[inline]
     pub fn lo_hi(&self, i: usize, row: usize) -> (F, F) {
         (self.value(i, 2 * row), self.value(i, 2 * row + 1))
@@ -575,8 +640,12 @@ impl<F: JoltField, S: ChunkIndexSource> LazyFoldedRa<F, S> {
         PairedLoHi::new(tables.get(..columns)?, *width, source)
     }
 
-    /// Write the pair at `row` for each polynomial into `out`. Both rows
-    /// must fit the bound domain. Pass one output pair per polynomial.
+    /// Write the pair at `row` for each polynomial into `out`.
+    ///
+    /// # Panics
+    ///
+    /// Require `row` below half the remaining cycle count and
+    /// `out.len() == num_polys()`.
     #[inline]
     pub fn lo_hi_all(&self, row: usize, out: &mut [(F, F)]) {
         match &self.storage {
@@ -644,12 +713,7 @@ impl<F: JoltField, S: ChunkIndexSource> LazyFoldedRa<F, S> {
         if self.remaining_cycles != 1 {
             return Err(TableError::VariablesRemain);
         }
-        Ok(self.final_values_unchecked())
-    }
-
-    /// The fully bound claims after a round driver has bound every variable.
-    pub fn final_values_unchecked(&self) -> Vec<F> {
-        (0..self.num_polys()).map(|i| self.value(i, 0)).collect()
+        Ok((0..self.num_polys()).map(|i| self.value(i, 0)).collect())
     }
 
     /// Bind the next cycle variable low-to-high. Materialize when the
@@ -659,12 +723,6 @@ impl<F: JoltField, S: ChunkIndexSource> LazyFoldedRa<F, S> {
         if self.remaining_cycles == 1 {
             return Err(TableError::NoVariablesLeft);
         }
-        self.bind_unchecked(challenge);
-        Ok(())
-    }
-
-    /// Bind a cycle variable when the round driver guarantees one remains.
-    pub fn bind_unchecked(&mut self, challenge: F) {
         self.remaining_cycles /= 2;
         self.storage = match std::mem::replace(&mut self.storage, Storage::Dense(Vec::new())) {
             Storage::Lazy {
@@ -773,6 +831,7 @@ impl<F: JoltField, S: ChunkIndexSource> LazyFoldedRa<F, S> {
                 Storage::Rows { values, tail }
             }
         };
+        Ok(())
     }
 }
 
@@ -1224,7 +1283,32 @@ mod prefix_tests {
         let b = Fr::from_u64(3);
         let mut ra = LazyFoldedRa::<_, Source>::from_rows(vec![a], vec![b], 1).unwrap();
         assert_eq!(ra.bind(Fr::from_u64(1)), Err(TableError::NoVariablesLeft));
+        assert_eq!(ra.bind(Fr::from_u64(1)), Err(TableError::NoVariablesLeft));
         assert_eq!(ra.final_values(), Ok(vec![a]));
+    }
+
+    #[test]
+    fn rejects_unrepresentable_materialized_column() {
+        struct AlwaysHot;
+
+        impl ChunkIndexSource for AlwaysHot {
+            fn num_columns(&self) -> usize {
+                1
+            }
+
+            fn cycles(&self) -> usize {
+                1 << (usize::BITS - 1)
+            }
+
+            fn index(&self, _: usize, _: usize) -> Option<usize> {
+                Some(0)
+            }
+        }
+
+        assert_eq!(
+            LazyFoldedRa::new(vec![vec![Fr::from_u64(1)]], AlwaysHot).err(),
+            Some(TableError::Capacity)
+        );
     }
 
     #[test]

@@ -83,7 +83,8 @@ use super::lazy_ra::{ChunkIndexSource, LazyFoldedRa};
 use super::support::{
     bind_all, eq_table, gamma_powers, map_reduce_chunks, merge_evals, pair, par_sum_pair_groups,
     par_sum_pair_groups_reusing, repeat_hash, repeats_often_in_window,
-    round_poly_from_skipped_evals, table_geometry, RepeatCache, RoundProgress,
+    round_poly_from_skipped_evals, table_extraction_error, table_geometry, RepeatCache,
+    RoundProgress,
 };
 use crate::{
     KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
@@ -992,10 +993,11 @@ struct LazyRows<F: JoltField> {
 }
 
 impl<F: JoltField> LazyRows<F> {
-    fn bind(&mut self, challenge: F) {
-        self.ra.bind_unchecked(challenge);
+    fn bind(&mut self, challenge: F) -> Result<(), WitnessError> {
+        self.ra.bind(challenge).map_err(table_geometry)?;
         #[cfg(feature = "akita")]
         self.fused_inc.bind(challenge);
+        Ok(())
     }
 }
 
@@ -1301,22 +1303,22 @@ struct CycleKernel<F: JoltField> {
 }
 impl<F: JoltField> CycleKernel<F> {
     fn bind(&mut self, challenge: F) -> Result<(), WitnessError> {
+        let materialized = match &mut self.rows {
+            CycleRows::Lazy(rows) => {
+                rows.bind(challenge)?;
+                None
+            }
+            CycleRows::Streamed(rows) => rows.bind(challenge)?,
+        };
         self.combined.bind(challenge);
         #[cfg(feature = "akita")]
         self.fused_combined.bind(challenge);
-        match &mut self.rows {
-            CycleRows::Lazy(rows) => rows.bind(challenge),
-            CycleRows::Streamed(rows) => {
-                if let Some(dense) = rows.bind(challenge)? {
-                    // The default family's rounds read the coefficient
-                    // tables by pair row, up to its dense rows.
-                    let explicit = dense.ra.prefix_len();
-                    self.combined.extend(explicit);
-                    #[cfg(feature = "akita")]
-                    self.fused_combined.extend(explicit);
-                    self.rows = CycleRows::Lazy(dense);
-                }
-            }
+        if let Some(dense) = materialized {
+            let explicit = dense.ra.prefix_len();
+            self.combined.extend(explicit);
+            #[cfg(feature = "akita")]
+            self.fused_combined.extend(explicit);
+            self.rows = CycleRows::Lazy(dense);
         }
         self.progress.advance();
         Ok(())
@@ -1608,6 +1610,7 @@ impl<F: JoltField> SumcheckKernel<F> for CycleKernel<F> {
             });
         };
         let output_openings = &self.output_openings;
+        let ra_values = rows.ra.final_values().map_err(table_extraction_error)?;
         SumcheckOutputClaims::<F, Self::Relation>::from_opening_values(|id: &JoltOpeningId| {
             #[cfg(feature = "akita")]
             if *id == bytecode::fused_inc_read_raf_opening() {
@@ -1616,7 +1619,7 @@ impl<F: JoltField> SumcheckKernel<F> for CycleKernel<F> {
             output_openings
                 .iter()
                 .position(|opening| opening == id)
-                .map(|index| rows.ra.value(index, 0))
+                .and_then(|index| ra_values.get(index).copied())
         })
         .map_err(SumcheckKernelError::from)
     }

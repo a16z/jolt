@@ -143,7 +143,7 @@ impl<F: JoltField> LtPolynomial<F> {
 fn lt_evals<F: JoltField>(r: &[F]) -> Vec<F> {
     let n = r.len();
     jolt_utils::math::assert_shiftable_dim(n);
-    let mut evals = jolt_utils::unsafe_allocate_zero_vec(1usize << n);
+    let mut evals = F::zeroed_vec(1usize << n);
     for (i, &ri) in r.iter().rev().enumerate() {
         let (left, right) = evals.split_at_mut(1 << i);
         left.iter_mut().zip(right.iter_mut()).for_each(|(x, y)| {
