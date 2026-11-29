@@ -37,8 +37,8 @@ use jolt_witness::JoltWitnessPlane;
 use super::lazy_ra::{ChunkIndexSource, LazyFoldedRa};
 use super::ram_trace::{RamAddresses, SharedRamAddresses, NO_ACCESS};
 use super::support::{
-    accumulate_product_grid, pin_derived_term, product_grid_scratch_len, GruenRoundMessage,
-    RoundProgress, MAX_GRID_FACTORS,
+    accumulate_product_grid, pin_derived_term, product_grid_scratch_len, table_geometry,
+    GruenRoundMessage, RoundProgress, MAX_GRID_FACTORS,
 };
 use super::OptimizedBackend;
 use crate::reference::views::eq_table;
@@ -135,7 +135,8 @@ impl<F: JoltField> RamRaVirtualizationKernel<F> {
                 num_committed,
                 committed_chunk_bits,
             },
-        );
+        )
+        .map_err(table_geometry)?;
 
         Ok(Box::new(RamRaVirtualizationKernel {
             progress: RoundProgress::new(log_t),
@@ -410,7 +411,7 @@ impl<F: JoltField> RamRaVirtualizationKernel<F> {
             .round_mut()
             .ok_or_else(|| eq_round_error(round))?
             .bind(challenge);
-        self.folded_ra.bind(challenge);
+        self.folded_ra.bind_unchecked(challenge);
         self.progress.advance();
         Ok(())
     }
@@ -447,7 +448,7 @@ impl<F: JoltField> SumcheckKernel<F> for RamRaVirtualizationKernel<F> {
     ) -> Result<RamRaVirtualizationOutputClaims<F>, SumcheckKernelError<F>> {
         self.progress.require_complete()?;
         Ok(RamRaVirtualizationOutputClaims {
-            ram_ra: self.folded_ra.final_values(),
+            ram_ra: self.folded_ra.final_values_unchecked(),
         })
     }
 

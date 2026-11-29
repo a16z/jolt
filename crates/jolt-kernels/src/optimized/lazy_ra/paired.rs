@@ -7,9 +7,32 @@ mod tests {
     #[cfg(feature = "akita")]
     use jolt_field::Prime128Offset6A23801F;
     use jolt_field::{Fr, JoltField};
+    use jolt_kernel_algorithms::TableError;
     #[cfg(feature = "akita")]
     use jolt_witness::witnesses::FusedInc;
     use std::sync::Arc;
+
+    #[test]
+    fn four_bit_source_rejects_a_short_base_table() {
+        let row = InstructionCycleRow::new(
+            0,
+            None,
+            false,
+            0,
+            None,
+            #[cfg(feature = "akita")]
+            FusedInc::default(),
+        );
+        let source = LookupIndexChunks::new(Arc::new(ConstantSuffix::new(vec![row], 32)), 1, 4);
+        assert!(matches!(
+            LazyFoldedRa::new(vec![vec![Fr::default()]], source),
+            Err(TableError::BaseTableLength {
+                column: 0,
+                expected: 16,
+                got: 1
+            })
+        ));
+    }
 
     fn check<F: JoltField>() {
         let cycles = 1 << 15;
@@ -52,9 +75,10 @@ mod tests {
                 let mut lazy = LazyFoldedRa::new(
                     tables.clone(),
                     LookupIndexChunks::new(Arc::clone(&rows), 32, 4),
-                );
+                )
+                .unwrap();
                 for (round, &challenge) in challenges.iter().enumerate() {
-                    lazy.bind(challenge);
+                    lazy.bind(challenge).unwrap();
                     let width = 1 << (round + 1);
                     if width == 2 {
                         continue;

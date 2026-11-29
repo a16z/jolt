@@ -7,6 +7,7 @@ pub(crate) use repeat_cache::{repeat_hash, repeats_often, repeats_often_in_windo
 use std::ops::Range;
 
 use jolt_field::{Accumulator, JoltField};
+use jolt_kernel_algorithms::TableError;
 use jolt_poly::{
     BindingOrder, EqPolynomial, GruenRound, Polynomial, TensorEqTable, UnivariatePoly,
 };
@@ -26,6 +27,13 @@ use jolt_witness::{
 use rayon::prelude::*;
 
 use crate::SumcheckKernelError;
+
+pub(crate) fn table_geometry(error: TableError) -> WitnessError {
+    WitnessError::InvalidDimensions {
+        label: "kernel table",
+        reason: error.to_string(),
+    }
+}
 
 /// A kernel's bound-round count against its total — the one home of the
 /// "claims only after every round is bound" invariant.

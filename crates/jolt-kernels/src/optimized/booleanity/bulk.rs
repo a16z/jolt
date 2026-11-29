@@ -73,6 +73,19 @@ impl ChunkIndexSource for BooleanityChunks {
         self.rows.len()
     }
 
+    fn prepare_base_table_len(&mut self, _first_len: usize) -> Option<usize> {
+        Some(1 << self.chunk_bits)
+    }
+
+    fn paired_packed_layout(&self, columns: usize) -> (usize, usize) {
+        if self.chunk_bits == 4 {
+            let instruction = columns.min(self.instruction_chunks);
+            (instruction, (self.instruction_chunks - instruction) * 4)
+        } else {
+            (0, 0)
+        }
+    }
+
     #[inline]
     fn index(&self, i: usize, j: usize) -> Option<usize> {
         self.selectors[i].index(&self.rows[j])
@@ -101,25 +114,19 @@ impl ChunkIndexSource for BooleanityChunks {
         start: usize,
         mut visit: impl FnMut(usize, F),
     ) {
-        const FOUR_BIT: usize = 4;
-        let columns = tables.columns();
-        // Four-bit instruction digits take the packed walk; instruction
-        // column `instruction - 1` lands in the lowest digit after `skip`.
-        let (instruction, skip) = if self.chunk_bits == FOUR_BIT {
-            let instruction = columns.min(self.instruction_chunks);
-            (
-                instruction,
-                (self.instruction_chunks - instruction) * FOUR_BIT,
-            )
-        } else {
-            (0, 0)
-        };
+        let (instruction, skip) = tables.packed_layout();
         tables.visit_four_bit::<BRANCHES>(
             instruction,
             |branch| self.rows[start + branch].lookup_index() >> skip,
             &mut visit,
         );
-        tables.visit_indexed(self, instruction..columns, start, BRANCHES / 2, visit);
+        tables.visit_indexed(
+            self,
+            instruction..tables.columns(),
+            start,
+            BRANCHES / 2,
+            visit,
+        );
     }
 
     #[inline]
@@ -396,9 +403,9 @@ mod tests {
                         .collect()
                 })
                 .collect();
-            let mut lazy = LazyFoldedRa::new(tables, source);
+            let mut lazy = LazyFoldedRa::new(tables, source).unwrap();
             for challenge in challenges {
-                lazy.bind(challenge);
+                lazy.bind(challenge).unwrap();
             }
             for (&row, expected) in samples.iter().zip(expected) {
                 for (column, value) in expected.into_iter().enumerate() {
@@ -471,9 +478,10 @@ mod tests {
                             .collect()
                     })
                     .collect();
-                let mut lazy = LazyFoldedRa::new(tables, source);
+                let mut lazy = LazyFoldedRa::new(tables, source).unwrap();
                 for round in 0..width.ilog2() {
-                    lazy.bind(F::from_u128(u128::MAX - u128::from(round)));
+                    lazy.bind(F::from_u128(u128::MAX - u128::from(round)))
+                        .unwrap();
                 }
                 let (tables, _, _, source) = lazy.lazy_branches().unwrap();
                 for columns in [1, 31, 32, 33, 39] {

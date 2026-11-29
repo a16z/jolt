@@ -45,8 +45,8 @@ use rayon::prelude::*;
 use super::prefix_product::PrefixColumn;
 use super::registers_read_write::{RegisterCycleRow, SharedRdIndices};
 use super::support::{
-    collect_rows, fallible_collect_bytes, pin_derived_term, triple_product_round_evals,
-    BundleStore, RoundProgress, SplitLt,
+    collect_rows, fallible_collect_bytes, pin_derived_term, table_geometry,
+    triple_product_round_evals, BundleStore, RoundProgress, SplitLt,
 };
 use crate::{
     KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
@@ -226,7 +226,7 @@ impl<F: JoltField> PrepareKernel<F, RegistersValEvaluation<F>> for OptimizedRegi
             progress: RoundProgress::new(log_t),
             inc,
             wa: WaState::new(rd, EqPolynomial::<F>::evals(r_address, None)),
-            lt: SplitLt::new(r_cycle),
+            lt: SplitLt::new(r_cycle).map_err(table_geometry)?,
         }))
     }
 }
@@ -291,7 +291,7 @@ impl<F: JoltField> ValEvaluationKernel<F> {
             }
         }
         self.wa.bind(challenge);
-        self.lt.bind(challenge);
+        self.lt.bind_unchecked(challenge);
         self.progress.advance();
         Ok(())
     }
@@ -411,7 +411,7 @@ impl<F: JoltField> SumcheckKernel<F> for ValEvaluationKernel<F> {
             input_points,
             output_points,
             challenges,
-            self.lt.final_value(),
+            self.lt.final_value_unchecked(),
         )
     }
 }

@@ -27,11 +27,11 @@ const MIN_ROWS_PER_CACHED_VALUE: usize = 16;
 ///
 /// # Visits
 ///
-/// The requested columns and branch pairs must fit the cached tables.
-/// Indexed visits require `start..start + 2 * pairs` to fit the source's
-/// cycle domain and every hot index to be below 16.
+/// The requested columns and branch pairs must fit the cached tables. Use the
+/// source for which the tables were prepared.
 pub struct PairedBranchTables<F> {
     tables: Vec<Vec<F>>,
+    packed_layout: (usize, usize),
 }
 
 impl<F: JoltField> PairedBranchTables<F> {
@@ -41,7 +41,8 @@ impl<F: JoltField> PairedBranchTables<F> {
     }
 
     /// `tables[c]` holds an even number of 16-address branch blocks.
-    pub(super) fn new(tables: &[Vec<F>]) -> Self {
+    pub(super) fn new(tables: &[Vec<F>], source: &impl ChunkIndexSource) -> Self {
+        let packed_layout = source.paired_packed_layout(tables.len());
         let tables = tables
             .iter()
             .map(|table| {
@@ -57,15 +58,24 @@ impl<F: JoltField> PairedBranchTables<F> {
                 paired
             })
             .collect();
-        Self { tables }
+        Self {
+            tables,
+            packed_layout,
+        }
     }
 
     pub fn columns(&self) -> usize {
         self.tables.len()
     }
 
+    /// Leading packed column count and shift, selected during preparation.
+    pub fn packed_layout(&self) -> (usize, usize) {
+        self.packed_layout
+    }
+
     /// Each column in `columns`, summed over the `2 * pairs` branch rows from
-    /// `start` with indices read through `source`.
+    /// `start` with indices read through `source`. These rows must fit the
+    /// source's cycle domain, and every hot index must be below 16.
     #[inline]
     pub fn visit_indexed<S: ChunkIndexSource>(
         &self,
@@ -95,7 +105,7 @@ impl<F: JoltField> PairedBranchTables<F> {
     /// Columns `0..columns` read consecutive 4-bit digits of each branch
     /// row's packed index, column `columns - 1` in the lowest digit.
     /// `packed(branch)` is that row's index with any lower digits shifted out.
-    /// The column count is at most 32 and `BRANCHES` is even.
+    /// The column count is at most 32 and `BRANCHES` is positive and even.
     #[inline]
     pub fn visit_four_bit<const BRANCHES: usize>(
         &self,
@@ -174,7 +184,7 @@ impl<'a, F: JoltField, S: ChunkIndexSource> PairedLoHi<'a, F, S> {
         Some(Self {
             source,
             width: pair_width,
-            tables: PairedBranchTables::new(tables),
+            tables: PairedBranchTables::new(tables, source),
         })
     }
 

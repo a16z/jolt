@@ -90,7 +90,7 @@ fn check_categorical_case<F: JoltField>(
                         .collect()
                 })
                 .collect();
-            let mut lazy = LazyFoldedRa::new(tables, source);
+            let mut lazy = LazyFoldedRa::new(tables, source).unwrap();
             let reference: Vec<F> = exceptional.map_or_else(
                 || {
                     (0..log_t)
@@ -157,7 +157,7 @@ fn check_categorical_case<F: JoltField>(
                     }
                     column.truncate(column.len() / 2);
                 }
-                lazy.bind(bind);
+                lazy.bind(bind).unwrap();
                 eq.round_mut().unwrap().bind(bind);
                 prefix *= bit * bind + (F::one() - bit) * (F::one() - bind);
             }

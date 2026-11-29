@@ -36,7 +36,9 @@ use super::field_registers_read_write::{
     field_register_rows, SharedFieldRdWrites, SharedFieldRegisterRows,
 };
 use super::registers_val_evaluation::WaState;
-use super::support::{pin_derived_term, triple_product_round_evals, RoundProgress, SplitLt};
+use super::support::{
+    pin_derived_term, table_geometry, triple_product_round_evals, RoundProgress, SplitLt,
+};
 use crate::{
     KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
 };
@@ -126,7 +128,7 @@ impl<F: JoltField> PrepareKernel<F, FieldRegistersValEvaluation<F>>
             progress: RoundProgress::new(log_t),
             inc: IncrementRounds::new(inc_column),
             wa: WaState::new(rd, EqPolynomial::<F>::evals(r_address, None)),
-            lt: SplitLt::new(r_cycle),
+            lt: SplitLt::new(r_cycle).map_err(table_geometry)?,
         }))
     }
 }
@@ -147,7 +149,7 @@ impl<F: JoltField> FieldValEvaluationKernel<F> {
     fn bind(&mut self, challenge: F) {
         self.inc.bind(challenge);
         self.wa.bind(challenge);
-        self.lt.bind(challenge);
+        self.lt.bind_unchecked(challenge);
         self.progress.advance();
     }
 }
@@ -219,7 +221,7 @@ impl<F: JoltField> SumcheckKernel<F> for FieldValEvaluationKernel<F> {
             input_points,
             output_points,
             challenges,
-            self.lt.final_value(),
+            self.lt.final_value_unchecked(),
         )
     }
 }

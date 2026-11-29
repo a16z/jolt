@@ -358,6 +358,15 @@ pub(crate) struct LookupIndexChunks {
     prefix_len: usize,
     chunks: usize,
     chunk_bits: usize,
+    stride: usize,
+    pair_gather: LookupPairGather,
+}
+
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+enum LookupPairGather {
+    FourBit,
+    SixteenBit,
+    Generic,
 }
 
 impl LookupIndexChunks {
@@ -378,23 +387,24 @@ impl LookupIndexChunks {
             prefix_len,
             chunks,
             chunk_bits,
+            stride: 1 << chunk_bits,
+            pair_gather: LookupPairGather::Generic,
         }
     }
 
-    /// `gather_pairs` at `bits`-wide chunks. Always inlined, so a caller
-    /// passing a literal `bits` gets immediate shifts instead of the generic
-    /// u128 shift by a runtime amount.
+    /// Inlining keeps the shifts and stride constant for full four-bit and
+    /// sixteen-bit tables.
     #[inline(always)]
     fn gather_chunk_pairs<F: JoltField>(
         &self,
         bits: usize,
+        stride: usize,
         tables: &[Vec<F>],
         width: usize,
         row: usize,
         out: &mut [(F, F)],
     ) {
         let mask = (1u128 << bits) - 1;
-        let stride = 1usize << bits;
         for branch in 0..width {
             let mut lo = self.rows[2 * row * width + branch].lookup_index();
             let mut hi = self.rows[(2 * row + 1) * width + branch].lookup_index();
@@ -429,6 +439,25 @@ impl ChunkIndexSource for LookupIndexChunks {
         self.rows.len()
     }
 
+    fn prepare_base_table_len(&mut self, first_len: usize) -> Option<usize> {
+        let digit_count = 1 << self.chunk_bits;
+        self.stride = first_len.max(digit_count);
+        self.pair_gather = match (self.chunk_bits, self.stride == digit_count) {
+            (4, true) => LookupPairGather::FourBit,
+            (16, true) => LookupPairGather::SixteenBit,
+            _ => LookupPairGather::Generic,
+        };
+        Some(self.stride)
+    }
+
+    fn paired_packed_layout(&self, columns: usize) -> (usize, usize) {
+        if self.chunk_bits == 4 && columns == self.chunks {
+            (columns, 0)
+        } else {
+            (0, 0)
+        }
+    }
+
     #[inline]
     fn index(&self, i: usize, j: usize) -> Option<usize> {
         let shift = (self.chunks - 1 - i) * self.chunk_bits;
@@ -436,6 +465,9 @@ impl ChunkIndexSource for LookupIndexChunks {
         Some(((self.packed_index(j) >> shift) & mask) as usize)
     }
 
+    /// Requires the full source column set with blocks of the prepared
+    /// stride, at least `1 << chunk_bits` entries. The packed walk starts
+    /// at the lowest digit.
     fn gather_values<F: JoltField>(
         &self,
         tables: &[Vec<F>],
@@ -456,7 +488,7 @@ impl ChunkIndexSource for LookupIndexChunks {
             *index = self.rows[row * width + branch].lookup_index();
         }
         let mask = (1u128 << self.chunk_bits) - 1;
-        let stride = 1usize << self.chunk_bits;
+        let stride = self.stride;
         for (column, table) in out.iter_mut().zip(tables).rev() {
             let mut sum = F::Accumulator::default();
             for (branch, index) in indices.iter_mut().enumerate() {
@@ -474,18 +506,19 @@ impl ChunkIndexSource for LookupIndexChunks {
         start: usize,
         visit: impl FnMut(usize, F),
     ) {
-        let columns = tables.columns();
-        if self.chunk_bits == 4 && columns == self.chunks {
+        if tables.packed_layout().0 != 0 {
             tables.visit_four_bit::<BRANCHES>(
-                columns,
+                tables.columns(),
                 |branch| self.packed_index(start + branch),
                 visit,
             );
         } else {
-            tables.visit_indexed(self, 0..columns, start, BRANCHES / 2, visit);
+            tables.visit_indexed(self, 0..tables.columns(), start, BRANCHES / 2, visit);
         }
     }
 
+    /// Requires the same full column set and branch block size as
+    /// [`Self::gather_values`].
     #[inline]
     fn gather_pairs<F: JoltField>(
         &self,
@@ -494,10 +527,16 @@ impl ChunkIndexSource for LookupIndexChunks {
         row: usize,
         out: &mut [(F, F)],
     ) {
-        match self.chunk_bits {
-            4 => self.gather_chunk_pairs(4, tables, width, row, out),
-            16 => self.gather_chunk_pairs(16, tables, width, row, out),
-            bits => self.gather_chunk_pairs(bits, tables, width, row, out),
+        match self.pair_gather {
+            LookupPairGather::FourBit => {
+                self.gather_chunk_pairs(4, 1 << 4, tables, width, row, out);
+            }
+            LookupPairGather::SixteenBit => {
+                self.gather_chunk_pairs(16, 1 << 16, tables, width, row, out);
+            }
+            LookupPairGather::Generic => {
+                self.gather_chunk_pairs(self.chunk_bits, self.stride, tables, width, row, out);
+            }
         }
     }
 }
@@ -2016,7 +2055,7 @@ impl<F: JoltField> SumcheckKernel<F> for OptimizedInstructionReadRafKernel<F> {
         };
         Ok(InstructionReadRafOutputClaims {
             lookup_table_flags,
-            instruction_ra: ra.final_values(),
+            instruction_ra: ra.final_values_unchecked(),
             instruction_raf_flag,
         })
     }

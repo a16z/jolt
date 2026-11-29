@@ -87,7 +87,9 @@ use super::instruction_read_raf::InstructionCycleRow;
 use super::lazy_ra::{ChunkIndexSource, LazyFoldedRa};
 use super::one_hot_histograms::{pushforwards, FamilySelectors};
 use super::streaming::StreamedFoldedRa;
-use super::support::{gamma_powers, pin_derived_term_if_derived, GruenRoundMessage, RoundProgress};
+use super::support::{
+    gamma_powers, pin_derived_term_if_derived, table_geometry, GruenRoundMessage, RoundProgress,
+};
 use crate::reference::views::eq_table;
 use crate::{
     KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
@@ -426,16 +428,19 @@ impl<F: JoltField> PrepareKernel<F, Booleanity<F>> for OptimizedBooleanityCycle 
             |selectors, tables| {
                 let rows =
                     InstructionCycleRow::shared(session, witness, 1usize << dimensions.log_t)?;
-                Ok(CycleTables::Lazy(LazyFoldedRa::new(
-                    tables,
-                    BooleanityChunks {
-                        prefix_len: rows.prefix_len(),
-                        rows,
-                        selectors,
-                        instruction_chunks: dimensions.layout.instruction(),
-                        chunk_bits: dimensions.log_k_chunk,
-                    },
-                )))
+                Ok(CycleTables::Lazy(
+                    LazyFoldedRa::new(
+                        tables,
+                        BooleanityChunks {
+                            prefix_len: rows.prefix_len(),
+                            rows,
+                            selectors,
+                            instruction_chunks: dimensions.layout.instruction(),
+                            chunk_bits: dimensions.log_k_chunk,
+                        },
+                    )
+                    .map_err(table_geometry)?,
+                ))
             },
         )?))
     }
@@ -548,7 +553,7 @@ impl<F: JoltField> OptimizedBooleanityCycleKernel<F> {
             .ok_or_else(|| eq_round_error(round))?
             .bind(challenge);
         match &mut self.tables {
-            CycleTables::Lazy(tables) => tables.bind(challenge),
+            CycleTables::Lazy(tables) => tables.bind_unchecked(challenge),
             CycleTables::Streamed(selectors) => {
                 if let Some(dense) = selectors.bind(challenge).map_err(rows_unavailable)? {
                     self.tables = CycleTables::Lazy(dense);

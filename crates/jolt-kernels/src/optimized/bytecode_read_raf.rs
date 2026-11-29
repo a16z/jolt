@@ -83,7 +83,7 @@ use super::lazy_ra::{ChunkIndexSource, LazyFoldedRa};
 use super::support::{
     bind_all, eq_table, gamma_powers, map_reduce_chunks, merge_evals, pair, par_sum_pair_groups,
     par_sum_pair_groups_reusing, repeat_hash, repeats_often_in_window,
-    round_poly_from_skipped_evals, RepeatCache, RoundProgress,
+    round_poly_from_skipped_evals, table_geometry, RepeatCache, RoundProgress,
 };
 use crate::{
     KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
@@ -973,7 +973,8 @@ impl<F: JoltField> PrepareKernel<F, BytecodeReadRafCycle<F>> for OptimizedByteco
                             prefix_len,
                             selectors,
                         },
-                    ),
+                    )
+                    .map_err(table_geometry)?,
                 }))
             },
         )?))
@@ -992,7 +993,7 @@ struct LazyRows<F: JoltField> {
 
 impl<F: JoltField> LazyRows<F> {
     fn bind(&mut self, challenge: F) {
-        self.ra.bind(challenge);
+        self.ra.bind_unchecked(challenge);
         #[cfg(feature = "akita")]
         self.fused_inc.bind(challenge);
     }

@@ -86,7 +86,7 @@ fn check<F: JoltField>(num_ra: usize, log_n: usize, period: usize, grouped_round
         progress: RoundProgress::new(log_n),
         degree,
         rows: CycleRows::Lazy(LazyRows {
-            ra: LazyFoldedRa::new(tables, source),
+            ra: LazyFoldedRa::new(tables, source).unwrap(),
             #[cfg(feature = "akita")]
             fused_inc: LazyFusedInc::Prefix {
                 values: fused_inc.evals().to_vec(),

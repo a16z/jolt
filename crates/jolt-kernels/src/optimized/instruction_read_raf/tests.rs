@@ -190,10 +190,23 @@ fn packed_lookup_binding_matches_multilinear_weights() {
         let tables: Vec<Vec<F>> = (0..columns)
             .map(|_| (0..16).map(|_| F::random(&mut rng)).collect())
             .collect();
+        let digit = |index: u128, column| {
+            ((index >> (bits * (columns - 1 - column))) & ((1u128 << bits) - 1)) as usize
+        };
         let challenges = [3, 5, 13, 29].map(F::from_u64);
-        let mut bound = LazyFoldedRa::new(tables.clone(), source);
-        for challenge in challenges {
-            bound.bind(challenge);
+        let mut bound = LazyFoldedRa::new(tables.clone(), source).unwrap();
+        bound.bind(challenges[0]).unwrap();
+        let mut pairs = vec![(F::zero(), F::zero()); columns];
+        bound.lo_hi_all(0, &mut pairs);
+        for (column, (pair, table)) in pairs.into_iter().zip(&tables).enumerate() {
+            let [a, b, c, d] = std::array::from_fn(|cycle| table[digit(indices[cycle], column)]);
+            assert_eq!(
+                pair,
+                (a + challenges[0] * (b - a), c + challenges[0] * (d - c))
+            );
+        }
+        for challenge in &challenges[1..] {
+            bound.bind(*challenge).unwrap();
         }
         let weights: Vec<F> = (0..16)
             .map(|branch| {
@@ -216,10 +229,7 @@ fn packed_lookup_binding_matches_multilinear_weights() {
                     .iter()
                     .enumerate()
                     .map(|(branch, weight)| {
-                        let digit = ((indices[row * 16 + branch]
-                            >> (bits * (columns - 1 - column)))
-                            & ((1u128 << bits) - 1)) as usize;
-                        *weight * table[digit]
+                        *weight * table[digit(indices[row * 16 + branch], column)]
                     })
                     .sum();
                 assert_eq!(bound.value(column, row), expected);
