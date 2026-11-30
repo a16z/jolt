@@ -677,7 +677,8 @@ impl MemoryLayout {
     /// configured size: the two advice segments, each of zero or power-of-two
     /// size and starting at a multiple of its size from the lowest address,
     /// then inputs, then outputs, ending at `io_end = output_end <=
-    /// RAM_START_ADDRESS`. The public I/O packing and the RAM output check
+    /// RAM_START_ADDRESS`, with no I/O word at the zero no-access sentinel.
+    /// The public I/O packing and the RAM output check
     /// address these segments in whole words, the RAM value sumchecks open
     /// each advice segment as one block of its size, and the verifier bounds
     /// each segment's contents by its configured size. Admission repeats this
@@ -715,10 +716,13 @@ impl MemoryLayout {
                 self.max_output_size,
             ),
         ]) {
+            // Zero is the no-access sentinel of `remap_word_address`, so no
+            // I/O word may sit at address zero, as `try_new` guarantees.
             if start != previous_end
                 || !start.is_multiple_of(8)
                 || !size.is_multiple_of(8)
                 || end.checked_sub(start) != Some(size)
+                || (start == 0 && size != 0)
             {
                 return Err(MemoryLayoutError::IoSegmentMisplaced { region, start, end });
             }
@@ -1200,6 +1204,51 @@ mod tests {
             decoded.max_ram_k(),
             misplaced("Trusted advice", lowest + 8, lowest + 24)
         );
+    }
+
+    /// `try_new` keeps the I/O region above the zero no-access sentinel.
+    /// Admission must not accept a decoded layout whose first I/O word is at
+    /// address zero: `remap_word_address(0)` reports that word as no access.
+    #[test]
+    fn admission_rejects_io_segments_starting_at_zero() {
+        let layout = MemoryLayout::new(&MemoryConfig {
+            program_size: Some(1024),
+            max_trusted_advice_size: 16,
+            max_untrusted_advice_size: 8,
+            ..Default::default()
+        });
+        let lowest = layout.get_lowest_address();
+
+        let mut decoded = layout.clone();
+        for bound in [
+            &mut decoded.trusted_advice_start,
+            &mut decoded.trusted_advice_end,
+            &mut decoded.untrusted_advice_start,
+            &mut decoded.untrusted_advice_end,
+            &mut decoded.input_start,
+            &mut decoded.input_end,
+            &mut decoded.output_start,
+            &mut decoded.output_end,
+            &mut decoded.io_end,
+        ] {
+            *bound -= lowest;
+        }
+        assert_eq!(decoded.get_lowest_address(), 0);
+        assert_eq!(
+            decoded.remap_word_address(decoded.trusted_advice_start),
+            Ok(None)
+        );
+        assert_eq!(
+            decoded.max_ram_k(),
+            Err(MemoryLayoutError::IoSegmentMisplaced {
+                region: "Trusted advice",
+                start: 0,
+                end: 16,
+            })
+        );
+
+        // A layout without I/O words places nothing at address zero.
+        assert_eq!(MemoryLayout::default().max_ram_k(), Ok(1));
     }
 
     #[test]
