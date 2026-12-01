@@ -10,7 +10,7 @@ use std::fmt::Debug;
 use jolt_claims::protocols::composed::ComposedOpeningId;
 use jolt_claims::MissingOpeningValue;
 use jolt_field::{Field, JoltField};
-use jolt_sumcheck::ProveRounds;
+use jolt_sumcheck::{GroupedRounds, ProveRounds};
 use jolt_verifier::stages::ids::VerifierDerivedId;
 use jolt_verifier::stages::relations::{
     ConcreteSumcheck, ConcreteSumcheckChallenges, SumcheckInputClaims, SumcheckInputPoints,
@@ -18,7 +18,7 @@ use jolt_verifier::stages::relations::{
 };
 use jolt_verifier::VerifierError;
 
-use crate::{MaybeAllocative, ProofSession};
+use crate::{KernelError, MaybeAllocative, ProofSession};
 
 /// Extraction/self-check failures a [`SumcheckKernel`] can surface: the
 /// kernel-side error vocabulary the generated prove drivers name. Deliberately
@@ -72,12 +72,17 @@ pub enum SumcheckKernelError<F: Field> {
 /// retained-memory peak. Implement it with size arithmetic
 /// (`Vec` capacity × element size; see the reference kernels) so `F` stays
 /// unbounded.
+///
+/// `S` is the proof state passed to [`park_residue`](Self::park_residue) and
+/// [`take_round_group`](Self::take_round_group).
 // No claim-trait where-clauses: `Relation: ConcreteSumcheck<F>` already
 // implies them (the ConcreteSumcheck where-clauses are elaborated at every use
 // site), and spelling them with the relation's own id families — required for
 // non-jolt protocol families — would name `Self` in a bound's type arguments,
 // which breaks dyn compatibility.
-pub trait SumcheckKernel<F: JoltField>: ProveRounds<F> + MaybeAllocative + Send {
+pub trait SumcheckKernel<F: JoltField, S = ProofSession>:
+    ProveRounds<F> + MaybeAllocative + Send
+{
     type Relation: ConcreteSumcheck<F>;
 
     /// Extract the member's typed produced-opening values from its fully
@@ -118,7 +123,7 @@ pub trait SumcheckKernel<F: JoltField>: ProveRounds<F> + MaybeAllocative + Send 
         Ok(())
     }
 
-    /// Move any cross-batch residue this kernel carries into the session. The
+    /// Move any cross-batch residue this kernel carries into the proof state. The
     /// generated stage drivers call it uniformly on every member, after typed
     /// extraction and derived-table validation (both borrow the kernel; this
     /// call consumes it, so it is necessarily last). The default parks
@@ -127,12 +132,35 @@ pub trait SumcheckKernel<F: JoltField>: ProveRounds<F> + MaybeAllocative + Send 
     /// the stage-6b precommitted cycle kernels override it to park their
     /// post-cycle bound state as plain owned data for stage 7's address-phase
     /// `prepare` to reclaim.
-    fn park_residue(self: Box<Self>, _session: &mut ProofSession)
+    fn park_residue(self: Box<Self>, _state: &mut S)
     where
         Self: 'static,
     {
         crate::mem::drop_in_background_thread(self);
     }
+
+    /// Transfer the round-group owner, if this member prepared one. The stage
+    /// driver calls this once per member, in declaration order, after preparing
+    /// all members. One member per group returns the owner.
+    fn take_round_group(
+        &mut self,
+        _state: &mut S,
+    ) -> Result<Option<BoxedSumcheckGroup<F, S>>, KernelError<F>> {
+        Ok(None)
+    }
+}
+
+/// A round-group owner transferred from a prepared kernel to a stage driver.
+pub type BoxedSumcheckGroup<F, S = ProofSession> = Box<dyn SumcheckGroup<F, S>>;
+
+/// A round-group owner whose state can carry over to another batch. The
+/// stage driver parks the group after extracting claims and before parking
+/// the member kernels. If the stage fails earlier, it drops the group.
+pub trait SumcheckGroup<F: JoltField, S = ProofSession>:
+    GroupedRounds<F> + MaybeAllocative
+{
+    /// Move the group's cross-batch residue into the proof state.
+    fn park_residue(self: Box<Self>, state: &mut S);
 }
 
 /// One batch member's prepare-time protocol inputs, bundled: the stage's

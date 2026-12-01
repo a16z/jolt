@@ -173,11 +173,15 @@ fn bind_prefix_waves<F: PolyField>(
         start *= 2;
     }
     values.truncate(rows.div_ceil(2) * columns);
-    let shrink = values.capacity() >= IN_PLACE_SHRINK_FACTOR * values.len().max(1);
+    let shrink = should_shrink_prefix(values.capacity(), values.len());
     if shrink {
         values.shrink_to_fit();
     }
     shrink
+}
+
+fn should_shrink_prefix(capacity: usize, len: usize) -> bool {
+    capacity / IN_PLACE_SHRINK_FACTOR >= len.max(1)
 }
 
 #[derive(Deserialize)]
@@ -828,6 +832,17 @@ mod tests {
     use jolt_field::{Field, Ring};
     use rand_chacha::ChaCha20Rng;
     use rand_core::SeedableRng;
+
+    #[test]
+    fn prefix_shrink_threshold_at_capacity_limit() {
+        let len = usize::MAX / IN_PLACE_SHRINK_FACTOR;
+        let threshold = len * IN_PLACE_SHRINK_FACTOR;
+        assert!(!should_shrink_prefix(threshold - 1, len));
+        assert!(should_shrink_prefix(threshold, len));
+        assert!(!should_shrink_prefix(usize::MAX, len + 1));
+        assert!(!should_shrink_prefix(IN_PLACE_SHRINK_FACTOR - 1, 0));
+        assert!(should_shrink_prefix(IN_PLACE_SHRINK_FACTOR, 0));
+    }
 
     #[test]
     fn bind_to_field_then_evaluate_equals_direct_evaluate() {

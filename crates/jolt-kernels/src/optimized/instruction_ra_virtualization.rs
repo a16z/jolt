@@ -251,7 +251,7 @@ impl<F: JoltField> OptimizedInstructionRaVirtualizationKernel<F> {
             if let Some(paired) = &paired {
                 paired.gather(row, pairs);
             } else {
-                folded_ra.lo_hi_all(row, pairs);
+                folded_ra.lo_hi_all_unchecked(row, pairs);
             }
         };
         let prefix_pairs = folded_ra.prefix_len().div_ceil(2);
@@ -408,7 +408,7 @@ impl<F: JoltField> OptimizedInstructionRaVirtualizationKernel<F> {
             prefix_pairs,
             || ([F::zero(); 3], vec![(F::zero(), F::zero()); num_committed]),
             |(acc, pairs), row, _x_in, e_in| {
-                folded_ra.lo_hi_all(row, pairs);
+                folded_ra.lo_hi_all_unchecked(row, pairs);
                 let mut at_0 = F::zero();
                 let mut at_1 = F::zero();
                 let mut at_2 = F::zero();
@@ -451,7 +451,7 @@ impl<F: JoltField> OptimizedInstructionRaVirtualizationKernel<F> {
             .ok_or_else(|| eq_round_error(round))?
             .bind(challenge);
         match &mut self.folded_ra {
-            Selectors::Lazy(folded_ra) => folded_ra.bind(challenge),
+            Selectors::Lazy(folded_ra) => folded_ra.bind_with_paired_gather(challenge),
             Selectors::Streamed(selectors) => {
                 if let Some(dense) = selectors.bind(challenge).map_err(rows_unavailable)? {
                     self.folded_ra = Selectors::Lazy(dense);

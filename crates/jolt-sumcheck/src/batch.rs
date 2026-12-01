@@ -11,7 +11,7 @@
 
 use jolt_field::Field;
 
-use crate::SumcheckError;
+use crate::{DegreeSchedule, SumcheckError};
 
 /// One present batch member: its input claim (the member's initial running
 /// claim), its batching coefficient, its round count, and its activation
@@ -34,6 +34,13 @@ pub struct BatchMember<F> {
 
 /// The computed head of a batched sumcheck: the present members (declaration
 /// order), the combined claim, and the batch dimensions.
+///
+/// # Construction
+///
+/// The private degree schedule prevents struct literals and struct updates.
+/// Use [`Self::try_new`] for uniform bounds and [`Self::try_new_scheduled`]
+/// for per-round bounds. Changing the public scalar dimensions after
+/// construction can cause [`SumcheckError::BatchScheduleMismatch`].
 ///
 /// # Padding rules
 ///
@@ -69,11 +76,42 @@ pub struct BatchPrelude<F> {
     pub claimed_sum: F,
     pub max_num_vars: usize,
     pub max_degree: usize,
+    pub(crate) degrees: DegreeSchedule,
 }
 
 impl<F> BatchMember<F> {
     pub(crate) fn is_active(&self, round: usize) -> bool {
         round >= self.offset && round < self.offset + self.rounds
+    }
+}
+
+impl<F: Field> BatchMember<F> {
+    /// Returns the output scales in member order for the batch challenges.
+    /// This calculation uses the field, activation windows, and batch point.
+    /// See the [padding rules](BatchPrelude) for the formula and challenge order.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid member windows and padding exponents.
+    pub fn output_scales(members: &[Self], challenges: &[F]) -> Result<Vec<F>, SumcheckError<F>> {
+        validate_member_windows(members, challenges.len())?;
+        let padding = PaddingRule::for_field();
+        Ok(members
+            .iter()
+            .map(|member| member.output_scale(challenges, &padding))
+            .collect())
+    }
+
+    fn output_scale(&self, challenges: &[F], padding: &PaddingRule<F>) -> F {
+        match padding {
+            PaddingRule::ConstantExtension { .. } => F::one(),
+            PaddingRule::ZeroExtension => challenges
+                .iter()
+                .enumerate()
+                .filter(|(round, _)| !self.is_active(*round))
+                .map(|(_, challenge)| F::one() - challenge)
+                .product(),
+        }
     }
 }
 
@@ -87,18 +125,60 @@ impl<F: Field> BatchPrelude<F> {
     /// typed error.
     #[expect(
         clippy::expect_used,
-        reason = "legacy constructor retained for generated in-repo callers; external callers use try_new"
+        reason = "the compatibility constructor panics on invalid dimensions as documented"
     )]
     pub fn new(members: Vec<BatchMember<F>>, max_num_vars: usize, max_degree: usize) -> Self {
         Self::try_new(members, max_num_vars, max_degree).expect("invalid sumcheck batch prelude")
     }
 
+    /// Combine the members' claims using one public degree bound for all rounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error for invalid batch dimensions or member windows.
     pub fn try_new(
         members: Vec<BatchMember<F>>,
         max_num_vars: usize,
         max_degree: usize,
     ) -> Result<Self, SumcheckError<F>> {
         validate_batch_dimensions(&members, max_num_vars, max_degree)?;
+        let degrees = DegreeSchedule::uniform(max_num_vars, max_degree);
+        degrees.validate_compressed_widths()?;
+        Ok(Self::with_degrees(
+            members,
+            max_num_vars,
+            max_degree,
+            degrees,
+        ))
+    }
+
+    /// Combine the members' claims using the batch's public per-round degree bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error for invalid member windows or degree bounds.
+    pub fn try_new_scheduled(
+        members: Vec<BatchMember<F>>,
+        degrees: DegreeSchedule,
+    ) -> Result<Self, SumcheckError<F>> {
+        let max_num_vars = degrees.num_rounds();
+        let max_degree = degrees.max_degree();
+        validate_batch_dimensions(&members, max_num_vars, max_degree)?;
+        degrees.validate()?;
+        Ok(Self::with_degrees(
+            members,
+            max_num_vars,
+            max_degree,
+            degrees,
+        ))
+    }
+
+    fn with_degrees(
+        members: Vec<BatchMember<F>>,
+        max_num_vars: usize,
+        max_degree: usize,
+        degrees: DegreeSchedule,
+    ) -> Self {
         let padding = PaddingRule::for_field();
         let claimed_sum = members
             .iter()
@@ -107,12 +187,18 @@ impl<F: Field> BatchPrelude<F> {
                     * padding.pad_input_claim(member.input_claim, max_num_vars - member.rounds)
             })
             .sum();
-        Ok(Self {
+        Self {
             members,
             claimed_sum,
             max_num_vars,
             max_degree,
-        })
+            degrees,
+        }
+    }
+
+    /// The public degree bound of each round, in batch round order.
+    pub fn degree_schedule(&self) -> &DegreeSchedule {
+        &self.degrees
     }
 
     /// Returns `λ` such that an honest member's final claim is `λ * g(r_W)`.
@@ -146,19 +232,24 @@ impl<F: Field> BatchPrelude<F> {
                 got: challenges.len(),
             });
         }
-        Ok(match PaddingRule::<F>::for_field() {
-            PaddingRule::ConstantExtension { .. } => F::one(),
-            PaddingRule::ZeroExtension => challenges
-                .iter()
-                .enumerate()
-                .filter(|(round, _)| !described.is_active(*round))
-                .map(|(_, challenge)| F::one() - challenge)
-                .product(),
-        })
+        Ok(described.output_scale(challenges, &PaddingRule::for_field()))
     }
 
     pub(crate) fn validate(&self) -> Result<(), SumcheckError<F>> {
-        validate_batch_dimensions(&self.members, self.max_num_vars, self.max_degree)
+        validate_batch_dimensions(&self.members, self.max_num_vars, self.max_degree)?;
+        let scheduled_rounds = self.degrees.num_rounds();
+        let scheduled_degree = self.degrees.max_degree();
+        if self.max_num_vars != scheduled_rounds || self.max_degree != scheduled_degree {
+            DegreeSchedule::uniform(self.max_num_vars, self.max_degree)
+                .validate_compressed_widths()?;
+            return Err(SumcheckError::BatchScheduleMismatch {
+                rounds: self.max_num_vars,
+                degree: self.max_degree,
+                scheduled_rounds,
+                scheduled_degree,
+            });
+        }
+        self.degrees.validate()
     }
 }
 
@@ -197,6 +288,13 @@ fn validate_batch_dimensions<F: Field>(
     if max_degree.checked_add(1).is_none() {
         return Err(SumcheckError::DegreeOverflow { degree: max_degree });
     }
+    validate_member_windows(members, max_num_vars)
+}
+
+fn validate_member_windows<F: Field>(
+    members: &[BatchMember<F>],
+    max_num_vars: usize,
+) -> Result<(), SumcheckError<F>> {
     for (member, described) in members.iter().enumerate() {
         let exponent = max_num_vars.checked_sub(described.rounds).ok_or(
             SumcheckError::BatchMemberRoundsOutOfRange {
@@ -225,9 +323,6 @@ fn validate_batch_dimensions<F: Field>(
             });
         }
     }
-    if max_num_vars > 0 && max_degree == 0 {
-        return Err(SumcheckError::ZeroBatchDegree { max_num_vars });
-    }
     Ok(())
 }
 
@@ -247,6 +342,18 @@ mod tests {
             rounds,
             offset,
         }
+    }
+
+    #[test]
+    fn checked_uniform_constructor_accepts_a_large_batch_without_members() {
+        let result = BatchPrelude::<F>::try_new(Vec::new(), usize::MAX, 1);
+        assert!(matches!(
+            result,
+            Ok(prelude)
+                if prelude.members.is_empty()
+                    && prelude.degree_schedule().num_rounds() == usize::MAX
+                    && prelude.degree_schedule().max_degree() == 1
+        ));
     }
 
     #[test]

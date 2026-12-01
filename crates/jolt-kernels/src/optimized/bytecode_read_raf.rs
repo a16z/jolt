@@ -79,7 +79,9 @@ use rayon::prelude::*;
 use super::constant_suffix::ConstantSuffix;
 use super::eq_prefix::EqPrefix;
 use super::instruction_read_raf::InstructionCycleRow;
-use super::lazy_ra::{ChunkIndexSource, LazyFoldedRa};
+#[cfg(test)]
+use super::lazy_ra::LazyRaDense;
+use super::lazy_ra::{ChunkIndexSource, LazyFoldedRa, LazyRaBranches};
 use super::support::{
     bind_all, eq_table, gamma_powers, map_reduce_chunks, merge_evals, pair, par_sum_pair_groups,
     par_sum_pair_groups_reusing, repeat_hash, repeats_often_in_window,
@@ -992,7 +994,7 @@ struct LazyRows<F: JoltField> {
 
 impl<F: JoltField> LazyRows<F> {
     fn bind(&mut self, challenge: F) {
-        self.ra.bind(challenge);
+        self.ra.bind_unchecked(challenge);
         #[cfg(feature = "akita")]
         self.fused_inc.bind(challenge);
     }
@@ -1380,7 +1382,9 @@ impl<F: JoltField> CycleKernel<F> {
         acc: &mut [F],
         ra_pairs: &mut [(F, F)],
     ) {
-        Self::accumulate_samples(coefficient, acc, ra_pairs, |pairs| ra.lo_hi_all(y, pairs));
+        Self::accumulate_samples(coefficient, acc, ra_pairs, |pairs| {
+            ra.lo_hi_all_unchecked(y, pairs);
+        });
     }
 
     /// Adds the samples of `coefficient`'s polynomial times the RA factors,
@@ -1433,7 +1437,7 @@ impl<F: JoltField> CycleKernel<F> {
 impl<F: JoltField> CycleKernel<F> {
     fn grouped_evals(&self, rows: &LazyRows<F>, half: usize) -> Option<Vec<F>> {
         let ra = &rows.ra;
-        let LazyFoldedRa::Lazy { source, width, .. } = ra else {
+        let LazyFoldedRa::Lazy(LazyRaBranches { source, width, .. }) = ra else {
             return None;
         };
         let width = *width;
@@ -1509,7 +1513,7 @@ impl<F: JoltField> CycleKernel<F> {
                 let mut pairs = [(F::zero(), F::zero()); 4];
                 for y in range {
                     let [at_zero, mut delta, second] = self.coefficient(rows, y);
-                    ra.lo_hi_all(y, &mut pairs);
+                    ra.lo_hi_all_unchecked(y, &mut pairs);
                     let mut coefficient = at_zero + delta + delta + second;
                     delta += second + second;
                     let mut left = quadratic(pairs[0], pairs[1]);
@@ -1618,7 +1622,7 @@ impl<F: JoltField> SumcheckKernel<F> for CycleKernel<F> {
             output_openings
                 .iter()
                 .position(|opening| opening == id)
-                .map(|index| rows.ra.value(index, 0))
+                .map(|index| rows.ra.value_unchecked(index, 0))
         })
         .map_err(SumcheckKernelError::from)
     }

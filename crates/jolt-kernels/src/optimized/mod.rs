@@ -63,7 +63,8 @@ pub mod instruction_claim_reduction;
 pub mod instruction_input;
 pub mod instruction_ra_virtualization;
 pub mod instruction_read_raf;
-mod lazy_ra;
+/// Lazily bound one-hot columns and their index sources.
+pub mod lazy_ra;
 mod one_hot_histograms;
 #[cfg(not(feature = "akita"))]
 pub mod opening;

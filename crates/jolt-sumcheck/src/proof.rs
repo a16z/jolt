@@ -3,6 +3,7 @@ use crate::{
     committed::{CommittedSumcheckConsistency, CommittedSumcheckProof},
     domain::{BooleanHypercube, SumcheckDomain},
     error::SumcheckError,
+    schedule::DegreeSchedule,
     verifier::SumcheckVerifier,
 };
 use jolt_field::Field;
@@ -35,7 +36,7 @@ pub struct ClearSumcheckProof<F: Field> {
 pub struct CompressedSumcheckProof<F: Field> {
     /// Boolean-hypercube round polynomials with the linear coefficient omitted.
     pub round_polynomials: Vec<CompressedPoly<F>>,
-    /// One proof-of-work nonce per round, as in [`ClearSumcheckProof`].
+    /// One proof-of-work nonce per round with positive difficulty, in round order.
     pub pow_nonces: Vec<u64>,
 }
 
@@ -97,6 +98,51 @@ impl<F: Field, C> SumcheckProof<F, C> {
         }
     }
 
+    /// Returns the number of rounds in a committed proof.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SumcheckError::WrongProofEncoding`] for a clear proof.
+    pub fn committed_round_count(&self) -> Result<usize, SumcheckError<F>> {
+        Ok(self.require_committed()?.rounds.len())
+    }
+
+    /// Returns the number of rounds in a compressed clear proof.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SumcheckError::WrongProofEncoding`] for a full clear or committed proof.
+    pub fn compressed_round_count(&self) -> Result<usize, SumcheckError<F>> {
+        Ok(self.require_compressed()?.round_polynomials.len())
+    }
+
+    fn require_compressed(&self) -> Result<&CompressedSumcheckProof<F>, SumcheckError<F>> {
+        match self {
+            Self::Clear(ClearProof::Compressed(proof)) => Ok(proof),
+            Self::Clear(ClearProof::Full(_)) => Err(SumcheckError::WrongProofEncoding {
+                expected: "compressed clear",
+                got: "full clear",
+            }),
+            Self::Committed(_) => Err(SumcheckError::WrongProofEncoding {
+                expected: "compressed clear",
+                got: "committed",
+            }),
+        }
+    }
+
+    fn require_committed(&self) -> Result<&CommittedSumcheckProof<C>, SumcheckError<F>> {
+        match self {
+            Self::Committed(proof) => Ok(proof),
+            Self::Clear(clear) => Err(SumcheckError::WrongProofEncoding {
+                expected: "committed",
+                got: match clear {
+                    ClearProof::Full(_) => "full clear",
+                    ClearProof::Compressed(_) => "compressed clear",
+                },
+            }),
+        }
+    }
+
     /// Verifies a full-round clear sumcheck proof over `domain`.
     pub fn verify<T, D>(
         &self,
@@ -145,22 +191,43 @@ impl<F: Field, C> SumcheckProof<F, C> {
         F: Encoding,
         T: FieldTranscript<F>,
     {
-        match self {
-            Self::Clear(ClearProof::Compressed(proof)) => SumcheckVerifier::verify_compressed(
-                &SumcheckClaim::new(num_vars, degree, claimed_sum),
-                proof,
-                BooleanHypercube,
-                transcript,
-            ),
-            Self::Clear(ClearProof::Full(_)) => Err(SumcheckError::WrongProofEncoding {
-                expected: "compressed clear",
-                got: "full clear",
-            }),
-            Self::Committed(_) => Err(SumcheckError::WrongProofEncoding {
-                expected: "compressed clear",
-                got: "committed",
-            }),
-        }
+        let proof = self.require_compressed()?;
+        SumcheckVerifier::verify_compressed(
+            &SumcheckClaim::new(num_vars, degree, claimed_sum),
+            proof,
+            BooleanHypercube,
+            transcript,
+        )
+    }
+
+    /// Verifies a compressed Boolean-hypercube proof using the public
+    /// per-round degree bounds for the batch and its combined claim.
+    ///
+    /// Convert raw bounds with [`DegreeSchedule::into_compressed_widths`]
+    /// before calling this method. A zero bound in a nonempty schedule returns
+    /// [`SumcheckError::ZeroBatchDegree`]. A one-coefficient clear round still
+    /// reconstructs the omitted linear term from the running sum.
+    ///
+    /// The caller must check the returned [`EvaluationClaim`] against the
+    /// polynomial oracle, even for an empty batch. See
+    /// [`crate::BatchPrelude::member_output_scale`] for the batched oracle.
+    pub fn verify_compressed_scheduled<T>(
+        &self,
+        degrees: &DegreeSchedule,
+        claimed_sum: F,
+        transcript: &mut T,
+    ) -> Result<EvaluationClaim<F>, SumcheckError<F>>
+    where
+        F: Encoding,
+        T: FieldTranscript<F>,
+    {
+        SumcheckVerifier::verify_compressed_scheduled(
+            claimed_sum,
+            degrees,
+            self.require_compressed()?,
+            BooleanHypercube,
+            transcript,
+        )
     }
 
     /// Checks public consistency for a committed sumcheck proof.
@@ -178,17 +245,26 @@ impl<F: Field, C> SumcheckProof<F, C> {
         T: FieldTranscript<F>,
         C: Clone + Encoding,
     {
-        match self {
-            Self::Committed(proof) => proof.verify_committed_consistency(statement, transcript),
-            Self::Clear(ClearProof::Full(_)) => Err(SumcheckError::WrongProofEncoding {
-                expected: "committed",
-                got: "full clear",
-            }),
-            Self::Clear(ClearProof::Compressed(_)) => Err(SumcheckError::WrongProofEncoding {
-                expected: "committed",
-                got: "compressed clear",
-            }),
-        }
+        self.require_committed()?
+            .verify_committed_consistency(statement, transcript)
+    }
+
+    /// Checks public consistency for a committed proof using the batch's
+    /// per-round degree bounds, then absorbs the committed output claims.
+    ///
+    /// The caller must verify the hidden-scalar relations afterward. See
+    /// [`Self::verify_committed_consistency`].
+    pub fn verify_committed_consistency_scheduled<T>(
+        &self,
+        degrees: &DegreeSchedule,
+        transcript: &mut T,
+    ) -> Result<CommittedSumcheckConsistency<F, C>, SumcheckError<F>>
+    where
+        T: FieldTranscript<F>,
+        C: Clone + Encoding,
+    {
+        self.require_committed()?
+            .verify_committed_consistency_scheduled(degrees, transcript)
     }
 
     /// [`verify_committed_consistency`](Self::verify_committed_consistency) taking the

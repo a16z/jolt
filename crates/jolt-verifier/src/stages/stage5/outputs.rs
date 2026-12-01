@@ -167,6 +167,7 @@ impl<F: JoltField, C> Stage5Output<F, C> {
 mod tests {
     use super::*;
     use crate::stages::relations::draw_recording::{record, squeeze};
+    use crate::VerifierError;
     #[cfg(feature = "field-inline")]
     use jolt_claims::protocols::field_inline::FieldRegistersTraceDimensions;
     use jolt_claims::protocols::jolt::geometry::dimensions::TraceDimensions;
@@ -175,6 +176,7 @@ mod tests {
     use jolt_claims::protocols::jolt::relations::ram::RamRaClaimReductionOutputClaims;
     use jolt_claims::protocols::jolt::relations::registers::RegistersValEvaluationOutputClaims;
     use jolt_field::{Fr, Ring};
+    use jolt_sumcheck::{CommittedSumcheckProof, SumcheckError, SumcheckProof};
     use jolt_transcript::FieldTranscript;
 
     fn fr(value: u64) -> Fr {
@@ -194,6 +196,40 @@ mod tests {
                 FieldRegistersTraceDimensions::new(4),
             ),
         }
+    }
+
+    #[test]
+    fn degree_schedule_rejects_unrepresentable_member_round_storage() {
+        let mut sumchecks = sumchecks();
+        sumchecks.registers_val_evaluation =
+            RegistersValEvaluation::new(TraceDimensions::new(usize::MAX));
+
+        assert!(matches!(
+            sumchecks.degree_schedule(),
+            Err(VerifierError::BatchDegreeScheduleAllocationFailed {
+                rounds: usize::MAX,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn verify_zk_rejects_round_count_before_allocating_the_schedule() {
+        let mut sumchecks = sumchecks();
+        sumchecks.registers_val_evaluation =
+            RegistersValEvaluation::new(TraceDimensions::new(usize::MAX));
+        let proof = SumcheckProof::<Fr, Fr>::Committed(CommittedSumcheckProof::default());
+        let (events, result) = record(|transcript| sumchecks.verify_zk(&proof, transcript));
+        let expected = SumcheckError::<Fr>::WrongNumberOfRounds {
+            expected: usize::MAX,
+            got: 0,
+        }
+        .to_string();
+        assert!(matches!(
+            result,
+            Err(VerifierError::StageClaimSumcheckFailed { reason, .. }) if reason == expected
+        ));
+        assert_eq!(events, []);
     }
 
     fn claims() -> Stage5OutputClaims<Fr> {

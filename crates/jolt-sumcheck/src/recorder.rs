@@ -52,6 +52,11 @@ pub trait SumcheckRecorder<F: Field> {
     /// The proof encoding produced by this recorder.
     type Proof;
 
+    /// Whether rounds use compressed clear widths, including the minimum
+    /// width of one and exact widths for non-uniform schedules. Committed
+    /// proofs carry the degree of the polynomial actually committed.
+    const PAD_SCHEDULED_ROUNDS: bool = true;
+
     /// Absorb the batch's per-member input claims (present members, in
     /// declaration order). Clear: each absorbed as its own private message
     /// ([`PrivateChannel::append_private`]) in that order. An input claim is
@@ -64,8 +69,8 @@ pub trait SumcheckRecorder<F: Field> {
 
     /// Record one round polynomial and squeeze the round challenge. Clear:
     /// appended compressed, after its count word, then the round's proof of
-    /// work is ground at the difficulty for `degree_bound` (the batch's degree
-    /// bound, which the verifier prices the round at). Committed: Pedersen
+    /// work is ground at the difficulty for the round's `degree_bound`.
+    /// Committed: Pedersen
     /// commitment appended, with no proof of work (the challenge set must be
     /// wide enough to need none).
     #[cfg(feature = "prover")]
@@ -220,6 +225,7 @@ where
     R: RngCore,
 {
     type Proof = SumcheckProof<F, VC::Output>;
+    const PAD_SCHEDULED_ROUNDS: bool = false;
 
     fn absorb_input_claims<T: Transcript>(&mut self, _input_claims: &[F], _transcript: &mut T) {}
 

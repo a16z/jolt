@@ -4,7 +4,9 @@
 use super::{BooleanityChunks, ChunkIndexSource};
 use jolt_field::JoltField;
 
-use crate::optimized::lazy_ra::PairedBranchTables;
+use crate::optimized::lazy_ra::{
+    can_gather_packed, gather_pairs_by_index, PairedBranchTables, PairedGather,
+};
 
 impl BooleanityChunks {
     #[inline(always)]
@@ -47,15 +49,13 @@ impl BooleanityChunks {
         }
         for column in instruction..columns {
             let mut states = [0; 2];
-            let mut weight = 1;
-            for branch in 0..width {
+            for (branch, weight) in [1, radix].into_iter().take(width).enumerate() {
                 for (side, state) in states.iter_mut().enumerate() {
                     *state += weight
                         * self
                             .index(column, (2 * row + side) * width + branch)
                             .unwrap_or(radix - 1);
                 }
-                weight *= radix;
             }
             visit(column, states[0], states[1]);
         }
@@ -94,34 +94,6 @@ impl ChunkIndexSource for BooleanityChunks {
         }
     }
 
-    #[inline(always)]
-    fn visit_paired_branches<F: JoltField, const BRANCHES: usize>(
-        &self,
-        tables: &PairedBranchTables<F>,
-        start: usize,
-        mut visit: impl FnMut(usize, F),
-    ) {
-        const FOUR_BIT: usize = 4;
-        let columns = tables.columns();
-        // Four-bit instruction digits take the packed walk; instruction
-        // column `instruction - 1` lands in the lowest digit after `skip`.
-        let (instruction, skip) = if self.chunk_bits == FOUR_BIT {
-            let instruction = columns.min(self.instruction_chunks);
-            (
-                instruction,
-                (self.instruction_chunks - instruction) * FOUR_BIT,
-            )
-        } else {
-            (0, 0)
-        };
-        tables.visit_four_bit::<BRANCHES>(
-            instruction,
-            |branch| self.rows[start + branch].lookup_index() >> skip,
-            &mut visit,
-        );
-        tables.visit_indexed(self, instruction..columns, start, BRANCHES / 2, visit);
-    }
-
     #[inline]
     fn gather_pairs<F: JoltField>(
         &self,
@@ -132,6 +104,10 @@ impl ChunkIndexSource for BooleanityChunks {
     ) {
         let instruction = out.len().min(self.instruction_chunks);
         let stride = 1usize << self.chunk_bits;
+        if !can_gather_packed(tables, width, stride) {
+            gather_pairs_by_index(self, tables, width, row, out);
+            return;
+        }
         let mask = (stride - 1) as u128;
         if instruction != 0 {
             let skip = (self.instruction_chunks - instruction) * self.chunk_bits;
@@ -181,12 +157,42 @@ impl ChunkIndexSource for BooleanityChunks {
     }
 }
 
+impl PairedGather<Self> for BooleanityChunks {
+    #[inline(always)]
+    fn visit<F: JoltField, const BRANCHES: usize>(
+        source: &Self,
+        tables: &PairedBranchTables<F>,
+        start: usize,
+        mut visit: impl FnMut(usize, F),
+    ) {
+        const FOUR_BIT: usize = 4;
+        let columns = tables.columns();
+        // Four-bit instruction digits take the packed walk. Instruction
+        // column `instruction - 1` lands in the lowest digit after `skip`.
+        let (instruction, skip) = if source.chunk_bits == FOUR_BIT {
+            let instruction = columns.min(source.instruction_chunks);
+            (
+                instruction,
+                (source.instruction_chunks - instruction) * FOUR_BIT,
+            )
+        } else {
+            (0, 0)
+        };
+        tables.visit_four_bit::<BRANCHES>(
+            instruction,
+            |branch| source.rows[start + branch].lookup_index() >> skip,
+            &mut visit,
+        );
+        tables.visit_indexed(source, instruction..columns, start, BRANCHES / 2, visit);
+    }
+}
+
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "checked selector fixtures")]
 mod tests {
     use super::super::{ColumnSelector, ConstantSuffix, InstructionCycleRow};
     use super::*;
-    use crate::optimized::lazy_ra::LazyFoldedRa;
+    use crate::optimized::lazy_ra::{LazyFoldedRa, LazyRaBranches};
     use jolt_field::Fr;
     #[cfg(feature = "akita")]
     use jolt_field::Prime128Offset6A23801F;
@@ -244,10 +250,11 @@ mod tests {
                     instruction_chunks: instruction,
                     chunk_bits: bits,
                 };
-                for width in [1, 2, 4, 8] {
+                for (width, padding) in [(1, 0), (2, 0), (2, 1), (4, 0), (8, 0)] {
                     let tables: Vec<Vec<F>> = (0..source.num_columns())
                         .map(|column| {
-                            (0..width * addresses)
+                            let stride = addresses + padding * (column + 1);
+                            (0..width * stride)
                                 .map(|i| {
                                     let value = F::from_u64((column * 101 + i * 37 + 13) as u64);
                                     if (column + i) % 2 == 0 {
@@ -270,18 +277,19 @@ mod tests {
                             let mut pairs = vec![(F::zero(), F::zero()); columns];
                             source.gather_pairs(&tables[..columns], width, row, &mut pairs);
                             for column in 0..columns {
+                                let stride = tables[column].len() / width;
                                 let expected: [F; 2] = std::array::from_fn(|side| {
                                     (0..width)
                                         .filter_map(|branch| {
                                             source
                                                 .index(column, (2 * row + side) * width + branch)
-                                                .map(|i| tables[column][branch * addresses + i])
+                                                .map(|i| tables[column][branch * stride + i])
                                         })
                                         .sum()
                                 });
                                 assert_eq!(pairs[column], (expected[0], expected[1]));
                             }
-                            if width <= 2 {
+                            if width <= 2 && padding == 0 {
                                 let radix = addresses + 1;
                                 let mut seen = vec![false; columns];
                                 source.for_each_category_pair(
@@ -398,11 +406,11 @@ mod tests {
                 .collect();
             let mut lazy = LazyFoldedRa::new(tables, source);
             for challenge in challenges {
-                lazy.bind(challenge);
+                lazy.bind_with_paired_gather(challenge);
             }
             for (&row, expected) in samples.iter().zip(expected) {
                 for (column, value) in expected.into_iter().enumerate() {
-                    assert_eq!(lazy.value(column, row), value);
+                    assert_eq!(lazy.value_unchecked(column, row), value);
                 }
             }
         }
@@ -473,9 +481,9 @@ mod tests {
                     .collect();
                 let mut lazy = LazyFoldedRa::new(tables, source);
                 for round in 0..width.ilog2() {
-                    lazy.bind(F::from_u128(u128::MAX - u128::from(round)));
+                    lazy.bind_unchecked(F::from_u128(u128::MAX - u128::from(round)));
                 }
-                let LazyFoldedRa::Lazy { tables, source, .. } = &lazy else {
+                let LazyFoldedRa::Lazy(LazyRaBranches { tables, source, .. }) = &lazy else {
                     unreachable!()
                 };
                 for columns in [1, 31, 32, 33, 39] {

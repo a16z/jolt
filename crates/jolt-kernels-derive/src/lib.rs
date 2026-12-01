@@ -1,22 +1,20 @@
 //! Derive macros for `jolt-kernels` backend registries.
 //!
-//! [`macro@KernelSlots`] turns a plainly declared kernel registry — a struct
-//! whose sumcheck slots are `Box<dyn PrepareKernel<F, R>>` fields — into its
-//! type-indexed resolution: one `jolt_kernels::PrepareKernel<F, R>` impl per
-//! slot, delegating `prepare` to `self.<field>`. The field's own type IS the
-//! relation→slot mapping — declared once, restated nowhere. Fields whose type
-//! never names `PrepareKernel` (bespoke slots such as commitment streaming or
-//! the joint opening) are skipped. The test is syntactic: a field whose type
-//! names `PrepareKernel` in any other shape (an extra object bound, a wrapper,
-//! a wrong argument count) is a derive error at that field, while a slot
-//! spelled through a type alias or a renamed import never names it, is
-//! skipped, and surfaces as a missing `PrepareKernel` bound at the consumer
-//! that needs it. The emitted impls reference `PrepareKernel` and its
-//! signature types through the crate path from the serde-style
-//! `#[kernel_slots(crate = "...")]` override — absolute `::jolt_kernels` by
-//! default (external registries need nothing); `jolt-kernels` itself passes
-//! `crate = "crate"` — and reuse the struct's own generics and where-clause
-//! verbatim.
+//! [`macro@KernelSlots`] delegates each slot to its field. A slot using
+//! Jolt's witness and state has type `Box<dyn PrepareKernel<F, R>>`. Use
+//! `Box<dyn PrepareKernelWithPlane<F, R, P, S>>` for a custom witness plane
+//! or state. The proof state `S` defaults to `ProofSession`.
+//!
+//! The derive skips field types whose tokens contain neither `PrepareKernel`
+//! nor `PrepareKernelWithPlane`. Any field type whose tokens contain the
+//! identifier `PrepareKernelWithPlane` is treated as a plane slot, regardless
+//! of what the identifier resolves to. Import an unrelated type with that name
+//! under a different name and use that name in the field. A wrapper or an extra
+//! object bound on a slot produces an error at the field.
+//!
+//! The impls reuse the struct's generics and where clause. They refer to the
+//! kernel crate as `::jolt_kernels` unless the struct specifies another path
+//! with `#[kernel_slots(crate = "...")]`.
 //!
 //! See `specs/prover-stage-drivers.md`.
 
@@ -31,13 +29,9 @@ use syn::{
     Type, TypeParamBound,
 };
 
-/// Emit one `jolt_kernels::PrepareKernel<F, R>` impl per `Box<dyn
-/// PrepareKernel<F, R>>` field of the registry struct, delegating `prepare`
-/// to that field. Fields whose type does not name `PrepareKernel` are
-/// skipped; any other field naming it is rejected.
-/// `#[kernel_slots(crate = "...")]` overrides the `::jolt_kernels` path the
-/// impls name the trait crate by (the defining crate passes `"crate"`). See
-/// the crate-level docs.
+/// Implement the preparation trait for each matching registry field.
+///
+/// See the crate-level docs for the supported field shapes and crate path override.
 #[proc_macro_derive(KernelSlots, attributes(kernel_slots))]
 pub fn derive_kernel_slots(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -73,13 +67,15 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
     let mut errors: Option<Error> = None;
     for field in fields {
         let ident = &field.ident;
-        if !names_prepare_kernel(field.ty.to_token_stream()) {
+        if !names_slot_trait(field.ty.to_token_stream()) {
             continue;
         }
-        let Some((f, r)) = prepare_kernel_args(&field.ty) else {
+        let Some(SlotArgs { f, r, plane, state }) = prepare_kernel_args(&field.ty) else {
             let error = Error::new_spanned(
                 &field.ty,
-                "a KernelSlots slot must be exactly `Box<dyn PrepareKernel<F, R>>`",
+                "a KernelSlots slot must be `Box<dyn PrepareKernel<F, R>>`, \
+                 `Box<dyn PrepareKernelWithPlane<F, R, P>>` or \
+                 `Box<dyn PrepareKernelWithPlane<F, R, P, S>>`",
             );
             match &mut errors {
                 Some(errors) => errors.combine(error),
@@ -87,20 +83,33 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
             }
             continue;
         };
+        let state = state.map_or_else(|| quote!(#krate::ProofSession), |state| quote!(#state));
+        let (prepare_trait, method, witness) = match plane {
+            Some(plane) => (
+                quote!(#krate::PrepareKernelWithPlane<#f, #r, #plane, #state>),
+                quote!(prepare_with_plane),
+                quote!(<#plane as #krate::WitnessPlane<#f>>::Ref<'_>),
+            ),
+            None => (
+                quote!(#krate::PrepareKernel<#f, #r>),
+                quote!(prepare),
+                quote!(<#krate::JoltPlane as #krate::WitnessPlane<#f>>::Ref<'_>),
+            ),
+        };
         impls.push(quote! {
-            impl #impl_generics #krate::PrepareKernel<#f, #r> for #name #ty_generics
+            impl #impl_generics #prepare_trait for #name #ty_generics
             #where_clause
             {
-                fn prepare(
+                fn #method(
                     &self,
-                    session: &mut #krate::ProofSession,
-                    witness: &dyn ::jolt_witness::JoltWitnessPlane<#f>,
+                    session: &mut #state,
+                    witness: #witness,
                     inputs: #krate::ProverInputs<'_, #f, #r>,
                 ) -> ::core::result::Result<
-                    ::std::boxed::Box<dyn #krate::SumcheckKernel<#f, Relation = #r>>,
+                    ::std::boxed::Box<dyn #krate::SumcheckKernel<#f, #state, Relation = #r>>,
                     #krate::KernelError<#f>,
                 > {
-                    self.#ident.prepare(session, witness, inputs)
+                    self.#ident.#method(session, witness, inputs)
                 }
             }
         });
@@ -112,10 +121,10 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
     }
 }
 
-fn names_prepare_kernel(tokens: TokenStream2) -> bool {
+fn names_slot_trait(tokens: TokenStream2) -> bool {
     tokens.into_iter().any(|tree| match tree {
-        TokenTree::Ident(ident) => ident == "PrepareKernel",
-        TokenTree::Group(group) => names_prepare_kernel(group.stream()),
+        TokenTree::Ident(ident) => ident == "PrepareKernel" || ident == "PrepareKernelWithPlane",
+        TokenTree::Group(group) => names_slot_trait(group.stream()),
         TokenTree::Punct(_) | TokenTree::Literal(_) => false,
     })
 }
@@ -158,7 +167,14 @@ fn crate_path(attrs: &[syn::Attribute]) -> syn::Result<Option<syn::Path>> {
     Ok(krate)
 }
 
-fn prepare_kernel_args(ty: &Type) -> Option<(&Type, &Type)> {
+struct SlotArgs<'a> {
+    f: &'a Type,
+    r: &'a Type,
+    plane: Option<&'a Type>,
+    state: Option<&'a Type>,
+}
+
+fn prepare_kernel_args(ty: &Type) -> Option<SlotArgs<'_>> {
     let Type::Path(path) = ty else {
         return None;
     };
@@ -178,14 +194,24 @@ fn prepare_kernel_args(ty: &Type) -> Option<(&Type, &Type)> {
         return None;
     };
     let segment = bound.path.segments.last()?;
-    if segment.ident != "PrepareKernel" {
-        return None;
-    }
     let PathArguments::AngleBracketed(args) = &segment.arguments else {
         return None;
     };
-    match args.args.iter().collect::<Vec<_>>()[..] {
-        [GenericArgument::Type(f), GenericArgument::Type(r)] => Some((f, r)),
-        _ => None,
-    }
+    let args = args.args.iter().collect::<Vec<_>>();
+    let [GenericArgument::Type(f), GenericArgument::Type(r), rest @ ..] = args.as_slice() else {
+        return None;
+    };
+    let (plane, state) = match rest {
+        [] if segment.ident == "PrepareKernel" => (None, None),
+        [GenericArgument::Type(plane)] if segment.ident == "PrepareKernelWithPlane" => {
+            (Some(plane), None)
+        }
+        [GenericArgument::Type(plane), GenericArgument::Type(state)]
+            if segment.ident == "PrepareKernelWithPlane" =>
+        {
+            (Some(plane), Some(state))
+        }
+        _ => return None,
+    };
+    Some(SlotArgs { f, r, plane, state })
 }

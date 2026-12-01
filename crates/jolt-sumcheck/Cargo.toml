@@ -53,6 +53,7 @@ jolt-transcript = { workspace = true, features = [
   "test-utils",
 ] }
 rand_core = { workspace = true, features = ["getrandom"] }
+tracing = { workspace = true, features = ["std"] }
 
 [[test]]
 name = "committed"

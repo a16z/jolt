@@ -84,7 +84,7 @@ use jolt_witness::JoltWitnessPlane;
 
 use super::constant_suffix::ConstantSuffix;
 use super::instruction_read_raf::InstructionCycleRow;
-use super::lazy_ra::{ChunkIndexSource, LazyFoldedRa};
+use super::lazy_ra::{ChunkIndexSource, LazyFoldedRa, LazyRaBranches};
 use super::one_hot_histograms::{pushforwards, FamilySelectors};
 use super::streaming::StreamedFoldedRa;
 use super::support::{gamma_powers, pin_derived_term_if_derived, GruenRoundMessage, RoundProgress};
@@ -548,7 +548,7 @@ impl<F: JoltField> OptimizedBooleanityCycleKernel<F> {
             .ok_or_else(|| eq_round_error(round))?
             .bind(challenge);
         match &mut self.tables {
-            CycleTables::Lazy(tables) => tables.bind(challenge),
+            CycleTables::Lazy(tables) => tables.bind_with_paired_gather(challenge),
             CycleTables::Streamed(selectors) => {
                 if let Some(dense) = selectors.bind(challenge).map_err(rows_unavailable)? {
                     self.tables = CycleTables::Lazy(dense);
@@ -767,13 +767,13 @@ impl<F: JoltField> ProveRounds<F> for OptimizedBooleanityCycleKernel<F> {
             .map(|(value, rho)| *value * (*value - *rho))
             .sum::<F>();
         let tail_mass = self.eq.suffix_weight(prefix_pairs) * tail;
-        if let LazyFoldedRa::Lazy {
+        if let LazyFoldedRa::Lazy(LazyRaBranches {
             tables,
             width,
             factors: 1,
             source,
             ..
-        } = lazy
+        }) = lazy
         {
             if !tables.is_empty() {
                 let addresses = tables[0].len() / width;
@@ -843,7 +843,7 @@ impl<F: JoltField> ProveRounds<F> for OptimizedBooleanityCycleKernel<F> {
                 if let Some(paired) = &paired {
                     paired.gather(row, &mut scratch.pairs);
                 } else {
-                    tables.lo_hi_all(row, &mut scratch.pairs);
+                    tables.lo_hi_all_unchecked(row, &mut scratch.pairs);
                 }
                 let mut constant = F::Accumulator::default();
                 let mut leading = F::Accumulator::default();
@@ -889,7 +889,7 @@ impl<F: JoltField> ProveRounds<F> for OptimizedBooleanityCycleKernel<F> {
                                 if let Some(paired) = &paired {
                                     paired.gather(row, pairs);
                                 } else {
-                                    tables.lo_hi_all(row, pairs);
+                                    tables.lo_hi_all_unchecked(row, pairs);
                                 }
                                 let mut value = F::Accumulator::default();
                                 for ((_, hi), rho) in
@@ -931,7 +931,7 @@ impl<F: JoltField> SumcheckKernel<F> for OptimizedBooleanityCycleKernel<F> {
             .iter()
             .copied()
             .enumerate()
-            .map(|(i, id)| (id, tables.value(i, 0) * self.opening_unscale[i]))
+            .map(|(i, id)| (id, tables.value_unchecked(i, 0) * self.opening_unscale[i]))
             .collect();
         SumcheckOutputClaims::<F, Self::Relation>::from_opening_values(|id| values.get(id).copied())
             .map_err(SumcheckKernelError::from)

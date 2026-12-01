@@ -35,7 +35,9 @@ use jolt_witness::{WitnessBundle, WitnessError};
 use rayon::prelude::*;
 
 use super::{split_at_tasks, task_ranges, DenseCap, VISIT_ROWS};
-use crate::optimized::lazy_ra::{double_branches, LazyBind, LazyFoldedRa, DEFAULT_MAX_WIDTH};
+use crate::optimized::lazy_ra::{
+    double_branches, LazyBind, LazyFoldedRa, LazyRaRows, DEFAULT_MAX_WIDTH,
+};
 use crate::optimized::support::BundleStore;
 
 /// The default family's materializing bind, its fourth.
@@ -414,7 +416,7 @@ impl<F: JoltField, S: RowIndexSource> StreamedFoldedRa<F, S> {
         let step = match self.schedule {
             Schedule::Depth(depth) if self.depth + 1 < depth => LazyBind::Double,
             Schedule::Depth(_) => LazyBind::DoubleThenMaterialize,
-            Schedule::Default { max_width } => LazyBind::new(
+            Schedule::Default { max_width } => LazyBind::new::<F>(
                 1 << self.depth,
                 max_width,
                 self.factors,
@@ -528,10 +530,11 @@ impl<F: JoltField, S: RowIndexSource> StreamedFoldedRa<F, S> {
             .zip(column_slices)
             .try_for_each(fill)?;
         Ok((
-            LazyFoldedRa::Rows {
+            LazyFoldedRa::Rows(LazyRaRows::new(
                 values,
-                tail: self.tail.clone(),
-            },
+                self.tail.clone(),
+                (1usize << self.rounds) / unit,
+            )),
             gathered,
         ))
     }
@@ -800,7 +803,11 @@ mod tests {
             for (poly, dense) in dense.iter().enumerate() {
                 assert_eq!(dense.len(), (1 << rounds) >> target, "{case}");
                 for (j, value) in dense.evals().iter().enumerate() {
-                    assert_eq!(materialized.value(poly, j), *value, "{case}, {poly}, {j}");
+                    assert_eq!(
+                        materialized.value_unchecked(poly, j),
+                        *value,
+                        "{case}, {poly}, {j}"
+                    );
                 }
             }
         }
@@ -892,8 +899,8 @@ mod tests {
             );
             let target = (1..=rounds)
                 .find(|bind| {
-                    default.bind(F::from_u64(*bind as u64));
-                    !matches!(default, LazyFoldedRa::Lazy { .. })
+                    default.bind_unchecked(F::from_u64(*bind as u64));
+                    !matches!(default, LazyFoldedRa::Lazy(_))
                 })
                 .unwrap();
             let doubled = prefixes(rounds).into_iter().map(|prefix| {
@@ -950,7 +957,7 @@ mod tests {
     /// doubling instead of wrapping into the switch.
     #[test]
     fn fused_switch_is_exact_at_the_crossover_and_past_usize_elements() {
-        let step = |cycles, len| LazyBind::new(2, 8, 1, cycles, [len; 16].into_iter());
+        let step = |cycles, len| LazyBind::new::<Fr>(2, 8, 1, cycles, [len; 16].into_iter());
         assert_eq!(step(1 << 10, 128), LazyBind::FusedMaterialize);
         assert_eq!(step(1 << 10, 127), LazyBind::Double);
         assert_eq!(step(1 << (usize::BITS - 1), 128), LazyBind::Double);

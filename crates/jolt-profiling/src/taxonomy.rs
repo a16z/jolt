@@ -18,11 +18,16 @@
 //!   (`EqPolynomial::evals`, `SpartanOuterUniskip::prepare`),
 //! - `prove_stage{N}` for the stage recipes,
 //! - `<StageLabel>::prove` / `<Relation>::prepare` / `<Relation>::prove_round`
-//!   / `<Relation>::finish_rounds` for the generated stage drivers, where
+//!   / `<Relation>::finish_rounds` / `<Relation>::validate_derived_tables` /
+//!   `<Relation>::output_claims` for the generated stage drivers, where
 //!   `<StageLabel>` is the batch struct's name minus the `Sumchecks` suffix
-//!   and `<Relation>` is the member's relation type name (`finish_rounds` is
-//!   the terminal bind delivery, a direct child of `prove_batch` rather than
-//!   of a `sumcheck_round`),
+//!   and `<Relation>` is the member's relation type name. The terminal bind
+//!   span `finish_rounds` is a direct child of `prove_batch`. The member's post-batch checks and
+//!   extraction are direct children of `<StageLabel>::prove`. For a grouped
+//!   member, `prove_round` and `finish_rounds` span its acknowledgements,
+//! - `<StageLabel>::group_round` / `<StageLabel>::group_finish` around a
+//!   round group's round computation and terminal bind, one span per group,
+//!   placed like the member spans,
 //! - bare snake-case names (`prove_batch`, `stream_witnesses`) for
 //!   free-function seams whose crate context is unambiguous.
 //!
@@ -218,8 +223,9 @@ pub enum ProverMode {
 ///
 /// Deliberately excludes the per-member driver spans (`<Relation>::prepare`,
 /// `<Relation>::prove_round`, `<Relation>::finish_rounds`) whose names vary
-/// with the batch composition, plus the advice- and committed-program-only
-/// seams.
+/// with the batch composition, the group spans (`<StageLabel>::group_round`,
+/// `<StageLabel>::group_finish`), which fire only when a backend groups
+/// members, plus the advice- and committed-program-only seams.
 pub fn always_present_spans(mode: ProverMode) -> Vec<&'static str> {
     let mut labels = vec![ROOT_SPAN];
     labels.extend(STAGE_SPANS);

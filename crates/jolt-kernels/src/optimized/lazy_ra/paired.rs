@@ -23,6 +23,31 @@ const STATES: usize = RADIX * RADIX;
 /// Building the tables must cost at most one entry per this many live rows.
 const MIN_ROWS_PER_CACHED_VALUE: usize = 16;
 
+/// Private gather strategy for paired branch tables.
+pub(crate) trait PairedGather<S: ChunkIndexSource> {
+    fn visit<F: JoltField, const BRANCHES: usize>(
+        source: &S,
+        tables: &PairedBranchTables<F>,
+        start: usize,
+        visit: impl FnMut(usize, F),
+    );
+}
+
+pub(crate) struct IndexedPairedGather;
+
+impl<S: ChunkIndexSource> PairedGather<S> for IndexedPairedGather {
+    #[inline]
+    fn visit<F: JoltField, const BRANCHES: usize>(
+        source: &S,
+        tables: &PairedBranchTables<F>,
+        start: usize,
+        visit: impl FnMut(usize, F),
+    ) {
+        tables.visit_indexed(source, 0..tables.columns(), start, BRANCHES / 2, visit);
+    }
+}
+
+/// Precomputed sums of adjacent branch pairs.
 pub(crate) struct PairedBranchTables<F> {
     tables: Vec<Vec<F>>,
 }
@@ -141,7 +166,7 @@ enum PairWidth {
     Eight,
 }
 
-impl<'a, F: JoltField, S: ChunkIndexSource> PairedLoHi<'a, F, S> {
+impl<'a, F: JoltField, S: ChunkIndexSource + PairedGather<S>> PairedLoHi<'a, F, S> {
     /// `tables` are leading columns of a single-factor lazy set at `width`
     /// branches over `source`.
     pub(super) fn new(tables: &[Vec<F>], width: usize, source: &'a S) -> Option<Self> {
@@ -176,7 +201,8 @@ impl<'a, F: JoltField, S: ChunkIndexSource> PairedLoHi<'a, F, S> {
     #[inline(always)]
     fn gather_width<const WIDTH: usize>(&self, row: usize, out: &mut [(F, F)]) {
         for side in 0..2 {
-            self.source.visit_paired_branches::<F, WIDTH>(
+            S::visit::<F, WIDTH>(
+                self.source,
                 &self.tables,
                 (2 * row + side) * WIDTH,
                 |column, value| {
@@ -247,37 +273,39 @@ mod tests {
                     LookupIndexChunks::new(Arc::clone(&rows), 32, 4),
                 );
                 for (round, &challenge) in challenges.iter().enumerate() {
-                    lazy.bind(challenge);
+                    lazy.bind_unchecked(challenge);
                     let width = 1 << (round + 1);
                     if width == 2 {
                         assert!(lazy.paired_lo_hi(32).is_none());
                         continue;
                     }
-                    let paired = lazy.paired_lo_hi(32).unwrap();
-                    for row in [0, 17, (prefix - 1) / (2 * width), cycles / (2 * width) - 1] {
-                        let mut actual = vec![(F::zero(), F::zero()); 32];
-                        paired.gather(row, &mut actual);
-                        for (column, pair) in actual.iter().enumerate() {
-                            for (side, got) in [pair.0, pair.1].into_iter().enumerate() {
-                                let mut expected = F::zero();
-                                for branch in 0..width {
-                                    let cycle = (2 * row + side) * width + branch;
-                                    let key = indices[cycle.min(prefix)];
-                                    let digit = ((key >> (4 * (31 - column))) & 15) as usize;
-                                    let weight = challenges[..=round].iter().enumerate().fold(
-                                        F::one(),
-                                        |weight, (bit, &r)| {
-                                            weight
-                                                * if branch & (1 << bit) == 0 {
-                                                    F::one() - r
-                                                } else {
-                                                    r
-                                                }
-                                        },
-                                    );
-                                    expected += weight * tables[column][digit];
+                    for columns in [1, 32] {
+                        let paired = lazy.paired_lo_hi(columns).unwrap();
+                        for row in [0, 17, (prefix - 1) / (2 * width), cycles / (2 * width) - 1] {
+                            let mut actual = vec![(F::zero(), F::zero()); columns];
+                            paired.gather(row, &mut actual);
+                            for (column, pair) in actual.iter().enumerate() {
+                                for (side, got) in [pair.0, pair.1].into_iter().enumerate() {
+                                    let mut expected = F::zero();
+                                    for branch in 0..width {
+                                        let cycle = (2 * row + side) * width + branch;
+                                        let key = indices[cycle.min(prefix)];
+                                        let digit = ((key >> (4 * (31 - column))) & 15) as usize;
+                                        let weight = challenges[..=round].iter().enumerate().fold(
+                                            F::one(),
+                                            |weight, (bit, &r)| {
+                                                weight
+                                                    * if branch & (1 << bit) == 0 {
+                                                        F::one() - r
+                                                    } else {
+                                                        r
+                                                    }
+                                            },
+                                        );
+                                        expected += weight * tables[column][digit];
+                                    }
+                                    assert_eq!(got, expected, "prefix {prefix}, width {width}, row {row}, column {column}, side {side}");
                                 }
-                                assert_eq!(got, expected, "prefix {prefix}, width {width}, row {row}, column {column}, side {side}");
                             }
                         }
                     }

@@ -262,7 +262,7 @@ impl<F: JoltField> RamRaVirtualizationKernel<F> {
                 grid: vec![F::zero(); product_grid_scratch_len(num_committed)],
             },
             |scratch, row, _x_in, e_in| {
-                folded_ra.lo_hi_all(row, &mut scratch.pairs);
+                folded_ra.lo_hi_all_unchecked(row, &mut scratch.pairs);
                 let (lo, hi) = scratch.pairs[0];
                 // A zero linear factor annihilates every product-grid evaluation.
                 if lo.is_zero() && hi.is_zero() {
@@ -339,7 +339,7 @@ impl<F: JoltField> RamRaVirtualizationKernel<F> {
                         )
                     },
                     |(pairs, sum), row, _, weight| {
-                        folded_ra.lo_hi_all(row, pairs);
+                        folded_ra.lo_hi_all_unchecked(row, pairs);
                         let value = pairs
                             .iter()
                             .fold(F::one(), |product, pair| product * pair.0);
@@ -376,7 +376,7 @@ impl<F: JoltField> RamRaVirtualizationKernel<F> {
                     }
                     return;
                 }
-                let (lo, hi) = self.folded_ra.lo_hi(0, row);
+                let (lo, hi) = self.folded_ra.lo_hi_unchecked(0, row);
                 let step = hi - lo;
                 let mut eval = lo;
                 for value in acc.iter_mut() {
@@ -410,7 +410,7 @@ impl<F: JoltField> RamRaVirtualizationKernel<F> {
             .round_mut()
             .ok_or_else(|| eq_round_error(round))?
             .bind(challenge);
-        self.folded_ra.bind(challenge);
+        self.folded_ra.bind_unchecked(challenge);
         self.progress.advance();
         Ok(())
     }

@@ -1,7 +1,8 @@
-//! Lazily bound address-folded one-hot selectors for the stage-6b RA
-//! virtualization kernels — the legacy `SharedRaPolynomials` /
-//! `RaPolynomial` round state machine, generalized over the hot-index
-//! source.
+//! Lazily bound one-hot columns for sumcheck kernels over fields implementing
+//! [`JoltField`].
+//!
+//! [`ChunkIndexSource`] supplies stable table indices. External callers use
+//! [`LazyFoldedRa::try_new`] to validate construction.
 //!
 //! The direct shape materializes every committed selector dense over the
 //! cycle domain at prepare: `N × T` field elements, the stage-6b memory wall
@@ -16,21 +17,23 @@
 //! ```
 //!
 //! where branch table `offset` is the base scale table pre-scaled by that
-//! offset's bound-bit eq weight (legacy `SharedRaRound1→2→3` pre-scaling).
+//! offset's bound-bit eq weight.
 //! Pre-scaling keeps the round-loop gathers multiplication-free — one table
 //! lookup and one addition per branch — because the eq weights are folded
 //! into the `N × 2^b × 2^w` tables at bind time (a few thousand entries)
-//! instead of multiplied per cycle. By default the fourth bind materializes
-//! the explicit prefix and drops the index source. If the source establishes
-//! a constant suffix starting at `P`, each polynomial holds `ceil(P/16)`
-//! elements and one implicit tail value; otherwise it holds `T/16`. Families
-//! of at least `ROW_ORDER_MIN_POLYS` paired-eligible polynomials store those
-//! elements row-major in one vector instead of one vector each. Low-bit binding
-//! preserves a constant suffix and rounds its boundary upward. A consumer
-//! whose base tables are too large to stay cache-resident materializes a bind
-//! earlier, at branch width eight (`max_width`). Large address domains switch
-//! sooner when expanding the branch tables would cost at least as many field
-//! elements as the bound dense tables.
+//! instead of multiplied per cycle. Materialization drops the index source
+//! and stores `ceil(P / width)` rows at the resulting branch width, where `P`
+//! is the source's constant suffix start or the cycle count `T` for a full
+//! domain. Each remaining row uses one constant suffix value per polynomial.
+//! Families of at least `ROW_ORDER_MIN_POLYS` paired-eligible polynomials can
+//! store the explicit values row-major in one vector. With the default maximum
+//! lazy width of eight, a family with at least four cycle variables materializes
+//! by the fourth bind, at resulting width 16 if it reaches that bind while lazy.
+//! Materialization can happen earlier when expanding the branch tables would
+//! cost at least as many field elements as the bound dense tables or would
+//! exceed a vector's size limit.
+//! The default bind requests retained-memory purging; an explicit
+//! [`RetainedMemoryPolicy`] can skip that request.
 //!
 //! A polynomial whose base table is too large to tensor out (a virtual RA
 //! over a wide lookup-index chunk) is served as the product of `factors`
@@ -45,40 +48,67 @@
 //! are bit-identical. The consumers' in-module parity tests pin this
 //! against the naive dense path.
 
+#[cfg(feature = "allocative")]
+use allocative::Allocative;
 use jolt_field::{Accumulator, JoltField};
 use jolt_poly::{bind_prefix_in_place, bind_prefix_rows_in_place, BindingOrder, Polynomial};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
+use std::alloc::Layout;
+use std::sync::OnceLock;
+use thiserror::Error;
 
 mod paired;
 
-pub(crate) use paired::PairedBranchTables;
-use paired::{PairedLoHi, PAIR_ADDRESSES};
+use paired::{IndexedPairedGather, PairedLoHi, PAIR_ADDRESSES};
+pub(crate) use paired::{PairedBranchTables, PairedGather};
 
-/// The default widest lazy branch set: the fourth bind materializes `T/16`.
+/// The default widest lazy branch set. A fourth bind stores up to `T/16` rows.
 pub(super) const DEFAULT_MAX_WIDTH: usize = 8;
 
-/// Per-cycle hot indices of `N` point-mass columns (one per committed
-/// one-hot selector, or `factors` per factored polynomial) over a shared
-/// compact backing store (typed witness rows, packed columns).
-pub(crate) trait ChunkIndexSource: Send + Sync + 'static {
+/// Stable table indices for one-hot columns.
+///
+/// The column count, cycle count, suffix boundary, and indices must stay
+/// stable while [`LazyFoldedRa`] holds the source. Construction checks
+/// dimensions and index ranges but trusts the source's stability.
+pub trait ChunkIndexSource: Send + Sync + 'static {
+    /// Number of columns, unchanged throughout the source's lifetime.
     fn num_columns(&self) -> usize;
 
-    /// The unbound cycle-domain length.
+    /// Unbound cycle count, unchanged throughout the source's lifetime.
     fn cycles(&self) -> usize;
 
-    /// All columns have a constant index on this suffix. The default retains
-    /// the full table for sources that cannot establish such a suffix.
+    /// All columns promise a constant index on this suffix, within `0..=cycles()`.
+    /// The default retains the full table for sources without this guarantee.
+    /// Construction checks the boundary but trusts the constant-index promise.
     fn constant_suffix_start(&self) -> usize {
         self.cycles()
     }
 
-    /// The scale-table index of column `i`'s hot address at unbound cycle
-    /// `j`; `None` when the cycle is cold for that column.
+    /// Table index for column `i` at unbound cycle `j`, or `None` for zero.
+    ///
+    /// Calls made by a valid bound-column sequence have `i < num_columns()` and
+    /// `j < cycles()`. The returned index must remain unchanged on repeated calls.
     fn index(&self, i: usize, j: usize) -> Option<usize>;
 
-    /// Visit paired categorical states for the first one or two cycle binds.
-    /// Cold rows occupy the final radix digit, distinct from hot address zero.
+    /// Optional exclusive bound on every index of column `i`.
+    ///
+    /// `Some(bound)` promises every returned `Some(index)` has `index < bound`.
+    /// Construction trusts this promise without scanning; a false promise can
+    /// cause reads to panic or access an entry of another branch table.
+    fn index_bound(&self, _i: usize) -> Option<usize> {
+        None
+    }
+
+    /// Visit `(column, lo, hi)` once for each of the first `columns` columns,
+    /// in unspecified order. The default implementation visits in ascending
+    /// order. The two sides use bound rows `2 * row` and `2 * row + 1`, with
+    /// branch `b` of each bound row at cycle `bound_row * width + b`.
+    /// For width one or two, encode each side's branch indices in radix
+    /// `radix`, least significant branch first. Each hot index must be
+    /// below `radix - 1`, the digit reserved for `None`.
+    /// The source rows and columns must be in range, the radix must be
+    /// positive, and each side's encoding must fit in `usize`.
     fn for_each_category_pair(
         &self,
         width: usize,
@@ -92,20 +122,31 @@ pub(crate) trait ChunkIndexSource: Send + Sync + 'static {
         debug_assert!(width == 1 || width == 2);
         for column in 0..columns {
             let mut states = [0; 2];
-            let mut weight = 1;
-            for branch in 0..width {
+            for (branch, weight) in [1, radix].into_iter().take(width).enumerate() {
                 for (side, state) in states.iter_mut().enumerate() {
                     *state += weight
                         * self
                             .index(column, (2 * row + side) * width + branch)
                             .unwrap_or(radix - 1);
                 }
-                weight *= radix;
             }
             visit(column, states[0], states[1]);
         }
     }
 
+    /// Write the scalar gather for bound row `row` into `out[column][output_row]`.
+    /// For each branch `b` in `0..width`, read `index(column, row * width + b)`.
+    /// Add `tables[column][b * stride + index]` for each `Some(index)`. A
+    /// `None` contributes zero.
+    ///
+    /// The tables and output slices correspond to the same leading source
+    /// columns, in order. All output slices have equal length. `output_row`
+    /// indexes those slices locally and may differ from the bound row `row`.
+    ///
+    /// `width` must be positive. Each table consists of `width` consecutive
+    /// branches with the same stride, which may vary across columns. The
+    /// selected source cycles and `output_row` must be in range, and every
+    /// selected index must be below its column's stride.
     fn gather_values<F: JoltField>(
         &self,
         tables: &[Vec<F>],
@@ -116,31 +157,17 @@ pub(crate) trait ChunkIndexSource: Send + Sync + 'static {
     ) where
         Self: Sized,
     {
-        for (i, (column, table)) in out.iter_mut().zip(tables).enumerate() {
-            let stride = table.len() / width;
-            let mut sum = F::Accumulator::default();
-            for branch in 0..width {
-                if let Some(index) = self.index(i, row * width + branch) {
-                    sum.add(table[branch * stride + index]);
-                }
-            }
-            column[output_row] = sum.reduce();
-        }
+        gather_values_by_index(self, tables, width, row, out, output_row);
     }
 
-    /// Every column's value summed over the `BRANCHES` branch rows from
-    /// `start`.
-    fn visit_paired_branches<F: JoltField, const BRANCHES: usize>(
-        &self,
-        tables: &PairedBranchTables<F>,
-        start: usize,
-        visit: impl FnMut(usize, F),
-    ) where
-        Self: Sized,
-    {
-        tables.visit_indexed(self, 0..tables.columns(), start, BRANCHES / 2, visit);
-    }
-
+    /// Write one pair per table, in source column order. Each pair contains
+    /// the scalar gathers from [`Self::gather_values`] at bound rows `2 * row`
+    /// and `2 * row + 1`, respectively.
+    ///
+    /// `tables` and `out` must have the same length and correspond to the
+    /// first `tables.len()` source columns.
+    /// The same positive width, branch strides, and source cycle and index
+    /// bounds apply to both gathers.
     fn gather_pairs<F: JoltField>(
         &self,
         tables: &[Vec<F>],
@@ -154,6 +181,34 @@ pub(crate) trait ChunkIndexSource: Send + Sync + 'static {
     }
 }
 
+pub(super) fn can_gather_packed<F>(tables: &[Vec<F>], width: usize, stride: usize) -> bool {
+    width == 1
+        || width
+            .checked_mul(stride)
+            .is_some_and(|len| tables.iter().all(|table| table.len() == len))
+}
+
+pub(super) fn gather_values_by_index<F: JoltField, S: ChunkIndexSource>(
+    source: &S,
+    tables: &[Vec<F>],
+    width: usize,
+    row: usize,
+    out: &mut [&mut [F]],
+    output_row: usize,
+) {
+    assert_eq!(out.len(), tables.len());
+    for (i, (column, table)) in out.iter_mut().zip(tables).enumerate() {
+        let stride = table.len() / width;
+        let mut sum = F::Accumulator::default();
+        for branch in 0..width {
+            if let Some(index) = source.index(i, row * width + branch) {
+                sum.add(table[branch * stride + index]);
+            }
+        }
+        column[output_row] = sum.reduce();
+    }
+}
+
 pub(super) fn gather_pairs_by_index<F: JoltField, S: ChunkIndexSource>(
     source: &S,
     tables: &[Vec<F>],
@@ -161,6 +216,7 @@ pub(super) fn gather_pairs_by_index<F: JoltField, S: ChunkIndexSource>(
     row: usize,
     out: &mut [(F, F)],
 ) {
+    assert_eq!(out.len(), tables.len());
     for (i, (out, table)) in out.iter_mut().zip(tables).enumerate() {
         *out = (
             gather(table, width, source, i, 2 * row),
@@ -176,9 +232,8 @@ pub(super) enum LazyBind {
     Double,
     /// Double the branch tables, then materialize at twice the width.
     DoubleThenMaterialize,
-    /// Materialize at the current width, binding each gathered pair, because
-    /// the doubled branch tables would hold at least as many field elements as
-    /// the dense tables.
+    /// Materialize at the current width, binding each gathered pair. Doubling
+    /// would match or exceed the dense element count or exceed a vector's size limit.
     FusedMaterialize,
 }
 
@@ -186,9 +241,9 @@ impl LazyBind {
     /// The step for branch tables of `table_lens` entries, in polynomial
     /// order with `factors` tables per polynomial (only each polynomial's
     /// first table doubles), over `cycles` cycles at `width` of at most
-    /// `max_width` branches. A dense element count past `usize` saturates:
-    /// it exceeds every branch table that fits in memory.
-    pub(super) fn new(
+    /// `max_width` branches. Both projected element counts saturate at
+    /// `usize::MAX`.
+    pub(super) fn new<F: JoltField>(
         width: usize,
         max_width: usize,
         factors: usize,
@@ -196,13 +251,28 @@ impl LazyBind {
         table_lens: impl ExactSizeIterator<Item = usize>,
     ) -> Self {
         let dense_elements = (cycles / (2 * width)).saturating_mul(table_lens.len() / factors);
-        let branch_elements = table_lens
-            .enumerate()
-            .map(|(column, len)| len * if column.is_multiple_of(factors) { 2 } else { 1 })
-            .sum::<usize>();
-        if branch_elements >= dense_elements {
-            Self::FusedMaterialize
-        } else if width < max_width {
+        if dense_elements == 0 {
+            return Self::FusedMaterialize;
+        }
+        let mut branch_elements = 0usize;
+        for (column, len) in table_lens.enumerate() {
+            let entries = if column.is_multiple_of(factors) {
+                let Some(doubled) = len.checked_mul(2) else {
+                    return Self::FusedMaterialize;
+                };
+                if Layout::array::<F>(doubled).is_err() {
+                    return Self::FusedMaterialize;
+                }
+                doubled
+            } else {
+                len
+            };
+            branch_elements = branch_elements.saturating_add(entries);
+            if branch_elements >= dense_elements {
+                return Self::FusedMaterialize;
+            }
+        }
+        if width < max_width {
             Self::Double
         } else {
             Self::DoubleThenMaterialize
@@ -210,48 +280,244 @@ impl LazyBind {
     }
 }
 
-/// `N` address-folded selector polynomials bound `LowToHigh`, lazily until
-/// the bind past `max_width` branches (by default the fourth) materializes
-/// the explicit prefix, or earlier once doubling the branch tables would cost
-/// at least as many field elements as the dense tables.
+/// Failure to construct, read, scale, or bind lazily bound one-hot columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum LazyRaError {
+    /// The table count differs from the source's column count.
+    #[error("{tables} tables supplied for {columns} columns")]
+    TableCount {
+        /// Number of supplied tables.
+        tables: usize,
+        /// Number of columns reported by the source.
+        columns: usize,
+    },
+    /// The source reports zero columns.
+    #[error("at least one column is required")]
+    NoColumns,
+    /// The unbound cycle count is zero or is not a power of two.
+    #[error("cycle count {cycles} is not a power of two")]
+    CyclesNotPowerOfTwo {
+        /// Number of cycles reported by the source.
+        cycles: usize,
+    },
+    /// The promised constant suffix starts beyond the cycle domain.
+    #[error("constant suffix starts at {start} beyond cycle count {cycles}")]
+    SuffixStartOutOfRange {
+        /// First row of the promised constant suffix.
+        start: usize,
+        /// Length of the unbound cycle domain.
+        cycles: usize,
+    },
+    /// A promised exclusive index bound exceeds its table's length.
+    #[error("column {column} index bound {bound} exceeds table length {len}")]
+    IndexBoundExceedsTable {
+        /// Column with the invalid bound.
+        column: usize,
+        /// Promised exclusive upper bound.
+        bound: usize,
+        /// Length of the column's table.
+        len: usize,
+    },
+    /// The least failing cycle of a scanned column names an invalid table index.
+    #[error(
+        "column {column}, cycle {cycle}: index {index} is out of range for table length {len}"
+    )]
+    IndexOutOfRange {
+        /// Column with the invalid index.
+        column: usize,
+        /// First cycle in that column with an invalid index.
+        cycle: usize,
+        /// Index reported for that cycle.
+        index: usize,
+        /// Length of the column's table.
+        len: usize,
+    },
+    /// The materialized prefix needs a vector whose layout cannot be represented.
+    #[error("cannot store {rows} rows with {columns} entries per row in one vector")]
+    MaterializationTooLarge {
+        /// Stored rows after the materializing bind.
+        rows: usize,
+        /// Entries per row in that vector.
+        columns: usize,
+    },
+    /// Final values, the constant tail, or full-domain polynomial descriptors
+    /// exceed a vector's size limit.
+    #[error(
+        "cannot store final values, the tail, or polynomial descriptors for {columns} columns"
+    )]
+    ColumnStorageTooLarge {
+        /// Number of polynomials in the family.
+        columns: usize,
+    },
+    /// A request named a polynomial outside the family.
+    #[error("polynomial {polynomial} is out of range for {polynomials} polynomials")]
+    PolynomialOutOfRange {
+        /// Requested polynomial index.
+        polynomial: usize,
+        /// Number of polynomials in the family.
+        polynomials: usize,
+    },
+    /// A read requested a row outside its scalar or pair domain.
+    #[error("row {row} is out of range for {rows} rows")]
+    RowOutOfRange {
+        /// Requested scalar or pair row.
+        row: usize,
+        /// Number of scalar or pair rows in the current domain.
+        rows: usize,
+    },
+    /// A pair gather requires exactly one output slot per polynomial.
+    #[error("expected {expected} output pairs, got {actual}")]
+    OutputLengthMismatch {
+        /// Number of polynomials in the family.
+        expected: usize,
+        /// Number of supplied output slots.
+        actual: usize,
+    },
+    /// Every cycle variable has already been bound.
+    #[error("no cycle variables left to bind")]
+    NoVariablesLeft,
+    /// A scaling request named the same polynomial more than once.
+    #[error("polynomial {polynomial} appears more than once in the scaling request")]
+    RepeatedPolynomial {
+        /// Repeated polynomial index.
+        polynomial: usize,
+    },
+}
+
+/// Allocator policy when a lazy family releases its tables and index source.
+/// The `parallel` feature queues destruction. Other builds drop on the caller.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RetainedMemoryPolicy {
+    /// Request allocator pressure relief for large domains.
+    #[default]
+    Purge,
+    /// Leave released allocations available for reuse.
+    Retain,
+}
+
+/// Address-folded selector polynomials bound in low-to-high order.
+/// [`Self::try_new`] creates one polynomial per table with a maximum lazy
+/// width of eight branches. When the domain has at least four variables, the
+/// explicit prefix materializes by the fourth bind. A bind materializes earlier
+/// if doubling matches or exceeds the dense element count or exceeds a vector's
+/// size limit. A shorter domain can finish binding without materializing.
+///
+/// At construction, polynomial `i` at cycle `j` has value
+/// `tables[i][index]` for `source.index(i, j) == Some(index)`, or zero for `None`.
+/// Reads require a valid polynomial index and an index below the current length;
+/// at most `log2(source.cycles())` binds are permitted. Source stability and
+/// promised index bounds are the caller's responsibility.
 #[cfg_attr(
     feature = "allocative",
-    derive(allocative::Allocative),
-    allocative(bound = "F: JoltField, S: allocative::Allocative")
+    derive(Allocative),
+    allocative(bound = "F: JoltField, S: Allocative")
 )]
-pub(crate) enum LazyFoldedRa<F: JoltField, S> {
-    /// Up to `log2(max_width)` binds: per-column scale tables plus the compact
-    /// index source. Polynomial `i` is the product of columns
-    /// `i·factors … (i+1)·factors − 1`; its lead column's table holds the
-    /// branch tables (the base table pre-scaled by each bound-bit pattern's
-    /// eq weight), flattened offset-major — `tables[c][offset · stride_c + k]`
-    /// with `stride_c = tables[c].len() / width` — and trailing columns keep
-    /// their unscaled base tables.
-    Lazy {
-        tables: Vec<Vec<F>>,
-        /// Bound-bit branch count (`2^binds`: 1, 2, …, `max_width`).
-        width: usize,
-        /// The widest lazy branch set; the next bind materializes dense.
-        max_width: usize,
-        /// Point-mass columns per polynomial.
-        factors: usize,
-        prefix_len: usize,
-        tail: Vec<F>,
-        source: S,
-    },
-    /// Narrow families without a constant-suffix guarantee retain the dense path.
-    Dense(Vec<Polynomial<F>>),
-    /// Explicit nonconstant evaluations followed by one constant per column.
-    Prefix { values: Vec<Vec<F>>, tail: Vec<F> },
-    /// `Prefix` stored row-major: `values[row * tail.len() + poly]`. Without a
-    /// constant suffix the rows cover the domain and `tail` is never read.
-    Rows { values: Vec<F>, tail: Vec<F> },
+pub enum LazyFoldedRa<F: JoltField, S> {
+    /// Per-column branch tables and their stable index source.
+    Lazy(LazyRaBranches<F, S>),
+    /// Polynomials materialized over the full bound domain.
+    Dense(LazyRaDense<F>),
+    /// Per-polynomial prefix values followed by an implicit constant suffix.
+    Prefix(LazyRaPrefix<F>),
+    /// Row-major values for a prefix or the full bound domain.
+    Rows(LazyRaRows<F>),
+}
+
+/// Opaque branch tables and stable source of a lazy one-hot column family.
+///
+/// Instances are produced by [`LazyFoldedRa::try_new`] and its binds.
+#[cfg_attr(
+    feature = "allocative",
+    derive(Allocative),
+    allocative(bound = "F: JoltField, S: Allocative")
+)]
+pub struct LazyRaBranches<F: JoltField, S> {
+    /// Up to `log2(max_width)` binds: per-column scale tables. Polynomial `i`
+    /// is the product of columns `i·factors … (i+1)·factors − 1`; its lead
+    /// column's table holds the branch tables (the base table pre-scaled by
+    /// each bound-bit pattern's eq weight), flattened offset-major as
+    /// `tables[c][offset · stride_c + k]`, with
+    /// `stride_c = tables[c].len() / width`. Trailing columns keep their
+    /// unscaled base tables.
+    pub(crate) tables: Vec<Vec<F>>,
+    /// Bound-bit branch count (`2^binds`: 1, 2, …, `max_width`).
+    pub(crate) width: usize,
+    /// The widest lazy branch set; the next bind materializes dense.
+    pub(crate) max_width: usize,
+    /// Point-mass columns per polynomial.
+    pub(crate) factors: usize,
+    pub(crate) prefix_len: usize,
+    tail: OnceLock<Vec<F>>,
+    pub(crate) source: S,
+}
+
+/// Opaque storage for polynomials materialized over the full bound domain.
+#[cfg_attr(
+    feature = "allocative",
+    derive(Allocative),
+    allocative(bound = "F: JoltField")
+)]
+pub struct LazyRaDense<F: JoltField> {
+    polys: Vec<Polynomial<F>>,
+}
+
+/// Opaque storage for an explicit prefix and one suffix value per polynomial.
+/// Stored prefix entries may equal the suffix value.
+#[cfg_attr(
+    feature = "allocative",
+    derive(Allocative),
+    allocative(bound = "F: JoltField")
+)]
+pub struct LazyRaPrefix<F: JoltField> {
+    values: Vec<Vec<F>>,
+    tail: Vec<F>,
+    len: usize,
+}
+
+/// Opaque storage for explicit rows, with one entry per polynomial in each row.
+/// The stored rows cover a prefix or the full bound domain. Each remaining row
+/// uses the same vector of suffix values, one per polynomial.
+#[cfg_attr(
+    feature = "allocative",
+    derive(Allocative),
+    allocative(bound = "F: JoltField")
+)]
+pub struct LazyRaRows<F: JoltField> {
+    values: Vec<F>,
+    tail: Vec<F>,
+    len: usize,
+}
+
+impl<F: JoltField> LazyRaRows<F> {
+    /// Row-major `values` over the first `values.len() / tail.len()` rows of a
+    /// `len`-row domain whose remaining rows equal `tail`.
+    pub(crate) fn new(values: Vec<F>, tail: Vec<F>, len: usize) -> Self {
+        Self { values, tail, len }
+    }
+}
+
+impl<F: JoltField> LazyRaDense<F> {
+    pub(crate) fn new(polys: Vec<Polynomial<F>>) -> Self {
+        Self { polys }
+    }
+
+    fn bind(&mut self, challenge: F) {
+        let bind = |poly: &mut Polynomial<F>| {
+            poly.bind_with_order(challenge, BindingOrder::LowToHigh);
+        };
+        #[cfg(feature = "parallel")]
+        if self.polys.first().is_some_and(|poly| poly.len() >= 1 << 10) {
+            self.polys.par_iter_mut().for_each(bind);
+        } else {
+            self.polys.iter_mut().for_each(bind);
+        }
+        #[cfg(not(feature = "parallel"))]
+        self.polys.iter_mut().for_each(bind);
+    }
 }
 
 impl<F: JoltField, S: ChunkIndexSource> LazyFoldedRa<F, S> {
-    /// One scale table per selector polynomial, in polynomial order; the
-    /// fourth bind materializes dense unless expanding the branch tables
-    /// would cost as much as the dense tables (see [`Self::bind`]).
+    /// One scale table per selector polynomial, in polynomial order.
     pub(crate) fn new(tables: Vec<Vec<F>>, source: S) -> Self {
         Self::factored(tables, 1, DEFAULT_MAX_WIDTH, source)
     }
@@ -270,108 +536,298 @@ impl<F: JoltField, S: ChunkIndexSource> LazyFoldedRa<F, S> {
         debug_assert!(max_width.is_power_of_two());
         let prefix_len = source.constant_suffix_start();
         assert!(prefix_len <= source.cycles());
-        let tail = (0..tables.len() / factors)
-            .map(|i| gather_poly(&tables, factors, 1, &source, i, source.cycles() - 1))
-            .collect();
-        Self::Lazy {
+        Self::Lazy(LazyRaBranches {
             tables,
             width: 1,
             max_width,
             factors,
             prefix_len,
-            tail,
+            tail: OnceLock::new(),
             source,
+        })
+    }
+
+    /// Validate tables and their stable index source before constructing columns.
+    ///
+    /// Checks the table count, a nonzero column count, a power-of-two cycle
+    /// count, the suffix boundary, and the layouts needed by subsequent binds
+    /// and [`Self::final_values`].
+    /// Then checks each column's indices in order.
+    /// A supplied [`ChunkIndexSource::index_bound`] is trusted
+    /// and avoids a scan; otherwise the least out-of-range cycle is reported.
+    /// Tables need no particular length. An empty table requires a supplied
+    /// bound of zero or, if the source supplies no bound, a scan that finds no
+    /// index in that column. Stability of the source and the truth of its
+    /// index-bound promises cannot be checked here.
+    pub fn try_new(tables: Vec<Vec<F>>, source: S) -> Result<Self, LazyRaError> {
+        let columns = source.num_columns();
+        if tables.len() != columns {
+            return Err(LazyRaError::TableCount {
+                tables: tables.len(),
+                columns,
+            });
+        }
+        if columns == 0 {
+            return Err(LazyRaError::NoColumns);
+        }
+        let cycles = source.cycles();
+        if !cycles.is_power_of_two() {
+            return Err(LazyRaError::CyclesNotPowerOfTwo { cycles });
+        }
+        let start = source.constant_suffix_start();
+        if start > cycles {
+            return Err(LazyRaError::SuffixStartOutOfRange { start, cycles });
+        }
+        Self::validate_materialization(tables.iter().map(Vec::len), cycles, start)?;
+        for (column, table) in tables.iter().enumerate() {
+            let len = table.len();
+            if let Some(bound) = source.index_bound(column) {
+                if bound > len {
+                    return Err(LazyRaError::IndexBoundExceedsTable { column, bound, len });
+                }
+            } else {
+                let invalid = |cycle| {
+                    source
+                        .index(column, cycle)
+                        .filter(|&index| index >= len)
+                        .map(|index| (cycle, index))
+                };
+                #[cfg(feature = "parallel")]
+                let first = (0..cycles)
+                    .into_par_iter()
+                    .filter_map(invalid)
+                    .find_first(|_| true);
+                #[cfg(not(feature = "parallel"))]
+                let first = (0..cycles).find_map(invalid);
+                if let Some((cycle, index)) = first {
+                    return Err(LazyRaError::IndexOutOfRange {
+                        column,
+                        cycle,
+                        index,
+                        len,
+                    });
+                }
+            }
+        }
+        Ok(Self::new(tables, source))
+    }
+
+    fn validate_materialization(
+        table_lens: impl ExactSizeIterator<Item = usize> + Clone,
+        cycles: usize,
+        prefix_len: usize,
+    ) -> Result<(), LazyRaError> {
+        let num_polys = table_lens.len();
+        if Layout::array::<F>(num_polys).is_err() {
+            return Err(LazyRaError::ColumnStorageTooLarge { columns: num_polys });
+        }
+        let mut width = 1;
+        while width < cycles {
+            // Each earlier doubling was approved before advancing the width.
+            let step = LazyBind::new::<F>(
+                width,
+                DEFAULT_MAX_WIDTH,
+                1,
+                cycles,
+                table_lens.clone().map(|len| len * width),
+            );
+            width *= 2;
+            if step == LazyBind::Double {
+                continue;
+            }
+            let rows = prefix_len.div_ceil(width);
+            let columns = if step == LazyBind::DoubleThenMaterialize
+                && num_polys >= ROW_ORDER_MIN_POLYS
+                && can_pair_materialize::<F>(table_lens.map(|len| len * width), 1, width, rows)
+            {
+                num_polys
+            } else {
+                if prefix_len == cycles && Layout::array::<Polynomial<F>>(num_polys).is_err() {
+                    return Err(LazyRaError::ColumnStorageTooLarge { columns: num_polys });
+                }
+                1
+            };
+            return rows
+                .checked_mul(columns)
+                .and_then(|entries| Layout::array::<F>(entries).ok())
+                .map(|_| ())
+                .ok_or(LazyRaError::MaterializationTooLarge { rows, columns });
+        }
+        Ok(())
+    }
+
+    /// Borrow the original index source while values still use branch gathers.
+    /// Returns `None` after materialization.
+    pub fn source(&self) -> Option<&S> {
+        match self {
+            Self::Lazy(branches) => Some(&branches.source),
+            Self::Dense(_) | Self::Prefix(_) | Self::Rows(_) => None,
         }
     }
 
-    pub(crate) fn num_polys(&self) -> usize {
+    /// Number of polynomials in this family.
+    pub fn num_polys(&self) -> usize {
         match self {
-            Self::Lazy {
+            Self::Lazy(LazyRaBranches {
                 tables, factors, ..
-            } => tables.len() / factors,
-            Self::Dense(polys) => polys.len(),
-            Self::Prefix { values, .. } => values.len(),
-            Self::Rows { tail, .. } => tail.len(),
+            }) => tables.len() / factors,
+            Self::Dense(LazyRaDense { polys, .. }) => polys.len(),
+            Self::Prefix(LazyRaPrefix { values, .. }) => values.len(),
+            Self::Rows(LazyRaRows { tail, .. }) => tail.len(),
         }
+    }
+
+    fn domain_len(&self) -> usize {
+        match self {
+            Self::Lazy(branches) => branches.source.cycles() / branches.width,
+            Self::Dense(dense) => dense.polys.first().map_or(0, Polynomial::len),
+            Self::Prefix(prefix) => prefix.len,
+            Self::Rows(rows) => rows.len,
+        }
+    }
+
+    fn check_polynomial(&self, polynomial: usize) -> Result<(), LazyRaError> {
+        let polynomials = self.num_polys();
+        if polynomial >= polynomials {
+            return Err(LazyRaError::PolynomialOutOfRange {
+                polynomial,
+                polynomials,
+            });
+        }
+        Ok(())
+    }
+
+    fn check_row(row: usize, rows: usize) -> Result<(), LazyRaError> {
+        if row >= rows {
+            return Err(LazyRaError::RowOutOfRange { row, rows });
+        }
+        Ok(())
     }
 
     /// First constant row in the current, partially bound domain.
     pub(crate) fn prefix_len(&self) -> usize {
         match self {
-            Self::Lazy {
+            Self::Lazy(LazyRaBranches {
                 prefix_len, width, ..
-            } => prefix_len.div_ceil(*width),
-            Self::Dense(polys) => polys.first().map_or(0, Polynomial::len),
-            Self::Prefix { values, .. } => values.first().map_or(0, Vec::len),
-            Self::Rows { values, tail } => values.len() / tail.len(),
+            }) => prefix_len.div_ceil(*width),
+            Self::Dense(LazyRaDense { polys, .. }) => polys.first().map_or(0, Polynomial::len),
+            Self::Prefix(LazyRaPrefix { values, .. }) => values.first().map_or(0, Vec::len),
+            Self::Rows(LazyRaRows { values, tail, .. }) => values.len() / tail.len(),
         }
     }
 
     pub(crate) fn tail_values(&self) -> &[F] {
         match self {
-            Self::Lazy { tail, .. } | Self::Prefix { tail, .. } | Self::Rows { tail, .. } => tail,
+            Self::Lazy(branches) => branches
+                .tail
+                .get_or_init(|| gather_tails(&branches.tables, branches.factors, &branches.source)),
+            Self::Prefix(LazyRaPrefix { tail, .. }) | Self::Rows(LazyRaRows { tail, .. }) => tail,
             Self::Dense(_) => &[],
         }
     }
 
-    /// The current (bound) evaluation of polynomial `i` at index `j` —
-    /// exactly the value a dense representation would hold after the same
-    /// binds.
+    /// Read polynomial `i` at row `j` of the current bound domain.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LazyRaError::PolynomialOutOfRange`] if `i >= num_polys()`,
+    /// or [`LazyRaError::RowOutOfRange`] if `j` is outside the current domain.
+    pub fn value(&self, i: usize, j: usize) -> Result<F, LazyRaError> {
+        self.check_polynomial(i)?;
+        Self::check_row(j, self.domain_len())?;
+        Ok(self.value_unchecked(i, j))
+    }
+
     #[inline]
-    pub(crate) fn value(&self, i: usize, j: usize) -> F {
+    pub(crate) fn value_unchecked(&self, i: usize, j: usize) -> F {
         match self {
-            Self::Lazy {
+            Self::Lazy(LazyRaBranches {
                 tables,
                 width,
                 factors,
                 source,
                 ..
-            } => gather_poly(tables, *factors, *width, source, i, j),
-            Self::Dense(polys) => polys[i].evals()[j],
-            Self::Prefix { values, tail, .. } => values[i].get(j).copied().unwrap_or(tail[i]),
-            Self::Rows { values, tail } => {
-                values.get(j * tail.len() + i).copied().unwrap_or(tail[i])
+            }) => gather_poly(tables, *factors, *width, source, i, j),
+            Self::Dense(LazyRaDense { polys, .. }) => polys[i].evals()[j],
+            Self::Prefix(LazyRaPrefix { values, tail, .. }) => {
+                values[i].get(j).copied().unwrap_or(tail[i])
+            }
+            Self::Rows(LazyRaRows { values, tail, .. }) => {
+                let offset = j.saturating_mul(tail.len()).saturating_add(i);
+                values.get(offset).copied().unwrap_or(tail[i])
             }
         }
     }
 
-    /// The `(lo, hi) = (value(i, 2·row), value(i, 2·row + 1))` pair the
-    /// round messages consume.
+    /// Read polynomial `i` at the two adjacent rows `2 * row` and `2 * row + 1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LazyRaError::PolynomialOutOfRange`] if `i >= num_polys()`,
+    /// or [`LazyRaError::RowOutOfRange`] if `row` is at least half the current length.
+    pub fn lo_hi(&self, i: usize, row: usize) -> Result<(F, F), LazyRaError> {
+        self.check_polynomial(i)?;
+        Self::check_row(row, self.domain_len() / 2)?;
+        Ok(self.lo_hi_unchecked(i, row))
+    }
+
     #[inline]
-    pub(crate) fn lo_hi(&self, i: usize, row: usize) -> (F, F) {
-        (self.value(i, 2 * row), self.value(i, 2 * row + 1))
+    pub(crate) fn lo_hi_unchecked(&self, i: usize, row: usize) -> (F, F) {
+        (
+            self.value_unchecked(i, 2 * row),
+            self.value_unchecked(i, 2 * row + 1),
+        )
     }
 
     /// The leading `columns` polynomials' `(lo, hi)` pairs through paired
     /// branch tables, when [`PairedLoHi`] admits this single-factor lazy set.
-    pub(crate) fn paired_lo_hi(&self, columns: usize) -> Option<PairedLoHi<'_, F, S>> {
-        let Self::Lazy {
+    pub(crate) fn paired_lo_hi(&self, columns: usize) -> Option<PairedLoHi<'_, F, S>>
+    where
+        S: PairedGather<S>,
+    {
+        let Self::Lazy(LazyRaBranches {
             tables,
             width,
             factors: 1,
             source,
             ..
-        } = self
+        }) = self
         else {
             return None;
         };
         PairedLoHi::new(&tables[..columns], *width, source)
     }
 
-    /// All polynomials' `(lo, hi)` pairs at `row`, into `out` (length
-    /// `num_polys`). One state dispatch per row instead of `2N`, with
-    /// per-polynomial table slices hoisted out of the gather loop — the
-    /// round-message hot path.
+    /// Write every polynomial's pair at `row` in polynomial order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LazyRaError::RowOutOfRange`] if `row` is at least half the current
+    /// length, or [`LazyRaError::OutputLengthMismatch`] if the slice does not have
+    /// exactly one slot per polynomial. On error, `out` is unchanged.
+    pub fn lo_hi_all(&self, row: usize, out: &mut [(F, F)]) -> Result<(), LazyRaError> {
+        Self::check_row(row, self.domain_len() / 2)?;
+        let expected = self.num_polys();
+        if out.len() != expected {
+            return Err(LazyRaError::OutputLengthMismatch {
+                expected,
+                actual: out.len(),
+            });
+        }
+        self.lo_hi_all_unchecked(row, out);
+        Ok(())
+    }
+
     #[inline]
-    pub(crate) fn lo_hi_all(&self, row: usize, out: &mut [(F, F)]) {
+    pub(crate) fn lo_hi_all_unchecked(&self, row: usize, out: &mut [(F, F)]) {
         match self {
-            Self::Lazy {
+            Self::Lazy(LazyRaBranches {
                 tables,
                 width,
                 factors,
                 source,
                 ..
-            } => {
+            }) => {
                 let (width, factors) = (*width, *factors);
                 if factors == 1 {
                     source.gather_pairs(tables, width, row, out);
@@ -387,13 +843,13 @@ impl<F: JoltField, S: ChunkIndexSource> LazyFoldedRa<F, S> {
                     }
                 }
             }
-            Self::Dense(polys) => {
+            Self::Dense(LazyRaDense { polys, .. }) => {
                 for (out, poly) in out.iter_mut().zip(polys) {
                     let evals = poly.evals();
                     *out = (evals[2 * row], evals[2 * row + 1]);
                 }
             }
-            Self::Rows { values, tail } => {
+            Self::Rows(LazyRaRows { values, tail, .. }) => {
                 let columns = tail.len();
                 if 2 * row + 1 < values.len() / columns {
                     let lo = &values[2 * row * columns..(2 * row + 1) * columns];
@@ -403,11 +859,11 @@ impl<F: JoltField, S: ChunkIndexSource> LazyFoldedRa<F, S> {
                     }
                 } else {
                     for (i, out) in out.iter_mut().enumerate() {
-                        *out = (self.value(i, 2 * row), self.value(i, 2 * row + 1));
+                        *out = self.lo_hi_unchecked(i, row);
                     }
                 }
             }
-            Self::Prefix { values, tail, .. } => {
+            Self::Prefix(LazyRaPrefix { values, tail, .. }) => {
                 if values.first().is_some_and(|v| 2 * row + 1 < v.len()) {
                     for (out, values) in out.iter_mut().zip(values) {
                         *out = (values[2 * row], values[2 * row + 1]);
@@ -424,18 +880,99 @@ impl<F: JoltField, S: ChunkIndexSource> LazyFoldedRa<F, S> {
         }
     }
 
-    /// The fully bound claims, in polynomial order (any state, so short
-    /// cycle geometries extract correctly).
-    pub(crate) fn final_values(&self) -> Vec<F> {
-        (0..self.num_polys()).map(|i| self.value(i, 0)).collect()
+    /// Scale distinct polynomials before their first cycle bind.
+    ///
+    /// Returns `Ok(true)` after applying all scales and `Ok(false)` if the family
+    /// has started binding or is already materialized. Only the lead factor
+    /// carries each scale, so the product is scaled once.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LazyRaError::PolynomialOutOfRange`] for an out-of-range index
+    /// and [`LazyRaError::RepeatedPolynomial`] for a repeated index. Validation
+    /// precedes any mutation, even when scaling is unavailable.
+    pub fn try_scale_initial_polynomials(
+        &mut self,
+        scales: &[(usize, F)],
+    ) -> Result<bool, LazyRaError> {
+        for (index, &(polynomial, _)) in scales.iter().enumerate() {
+            self.check_polynomial(polynomial)?;
+            if scales[..index]
+                .iter()
+                .any(|&(other, _)| other == polynomial)
+            {
+                return Err(LazyRaError::RepeatedPolynomial { polynomial });
+            }
+        }
+        let Self::Lazy(branches) = self else {
+            return Ok(false);
+        };
+        if branches.width != 1 {
+            return Ok(false);
+        }
+        for &(polynomial, scale) in scales {
+            if let Some(tail) = branches.tail.get_mut() {
+                tail[polynomial] *= scale;
+            }
+            for value in &mut branches.tables[polynomial * branches.factors] {
+                *value *= scale;
+            }
+        }
+        Ok(true)
     }
 
-    /// Bind the next cycle variable `LowToHigh`: re-scale the branch tables
-    /// until the bind past `max_width` materializes dense, then use plain
-    /// multilinear binds.
-    pub(crate) fn bind(&mut self, challenge: F) {
-        *self = match std::mem::replace(self, Self::Dense(Vec::new())) {
-            Self::Lazy {
+    /// Return the remaining value of each fully bound polynomial in order.
+    /// Before the last bind, returns entry zero of each current polynomial.
+    pub fn final_values(&self) -> Vec<F> {
+        (0..self.num_polys())
+            .map(|i| self.value_unchecked(i, 0))
+            .collect()
+    }
+
+    /// Bind the next cycle variable in low-to-high order. After the prefix
+    /// materializes, each bind folds the stored values directly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LazyRaError::NoVariablesLeft`] if all cycle variables are bound.
+    pub fn bind(&mut self, challenge: F) -> Result<(), LazyRaError> {
+        self.bind_with_memory_policy(challenge, RetainedMemoryPolicy::Purge)
+    }
+
+    /// Bind with an explicit allocator policy for materialization.
+    ///
+    /// The policy controls whether materialization requests allocator pressure
+    /// relief. [`RetainedMemoryPolicy`] describes when destruction is queued.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LazyRaError::NoVariablesLeft`] if all cycle variables are bound.
+    pub fn bind_with_memory_policy(
+        &mut self,
+        challenge: F,
+        policy: RetainedMemoryPolicy,
+    ) -> Result<(), LazyRaError> {
+        if self.domain_len() <= 1 {
+            return Err(LazyRaError::NoVariablesLeft);
+        }
+        self.bind_with_gather::<IndexedPairedGather>(challenge, policy);
+        Ok(())
+    }
+
+    pub(crate) fn bind_unchecked(&mut self, challenge: F) {
+        self.bind_with_gather::<IndexedPairedGather>(challenge, RetainedMemoryPolicy::Purge);
+    }
+
+    pub(crate) fn bind_with_paired_gather(&mut self, challenge: F)
+    where
+        S: PairedGather<S>,
+    {
+        self.bind_with_gather::<S>(challenge, RetainedMemoryPolicy::Purge);
+    }
+
+    fn bind_with_gather<G: PairedGather<S>>(&mut self, challenge: F, policy: RetainedMemoryPolicy) {
+        *self = match std::mem::replace(self, Self::Dense(LazyRaDense::new(Vec::new()))) {
+            Self::Lazy(LazyRaBranches {
                 tables,
                 width,
                 max_width,
@@ -443,9 +980,13 @@ impl<F: JoltField, S: ChunkIndexSource> LazyFoldedRa<F, S> {
                 prefix_len,
                 tail,
                 source,
-            } => {
+            }) => {
+                // Initialize before expanding branch tables; binds preserve constant tails.
+                let tail = tail
+                    .into_inner()
+                    .unwrap_or_else(|| gather_tails(&tables, factors, &source));
                 let next_width = width * 2;
-                let step = LazyBind::new(
+                let step = LazyBind::new::<F>(
                     width,
                     max_width,
                     factors,
@@ -453,15 +994,15 @@ impl<F: JoltField, S: ChunkIndexSource> LazyFoldedRa<F, S> {
                     tables.iter().map(Vec::len),
                 );
                 if step == LazyBind::Double {
-                    Self::Lazy {
+                    Self::Lazy(LazyRaBranches {
                         tables: double_branches(tables, factors, challenge),
                         width: next_width,
                         max_width,
                         factors,
                         prefix_len,
-                        tail,
+                        tail: OnceLock::from(tail),
                         source,
-                    }
+                    })
                 } else {
                     let log_t = source.cycles().ilog2() as usize;
                     // Gather and bind directly before a wide address table would expand.
@@ -476,48 +1017,57 @@ impl<F: JoltField, S: ChunkIndexSource> LazyFoldedRa<F, S> {
                     };
                     let materialized_rows = prefix_len.div_ceil(next_width);
                     let dense = if tables.len() >= ROW_ORDER_MIN_POLYS
-                        && can_pair_materialize(&tables, factors, branches, materialized_rows, bind)
-                    {
-                        Self::Rows {
-                            values: materialize_paired_rows(&tables, &source, materialized_rows),
+                        && bind.is_none()
+                        && can_pair_materialize::<F>(
+                            tables.iter().map(Vec::len),
+                            factors,
+                            branches,
+                            materialized_rows,
+                        ) {
+                        Self::Rows(LazyRaRows {
+                            values: materialize_paired_rows::<F, S, G>(
+                                &tables,
+                                &source,
+                                materialized_rows,
+                            ),
                             tail,
-                        }
+                            len: source.cycles() / next_width,
+                        })
                     } else if prefix_len < source.cycles() {
-                        Self::Prefix {
-                            values: materialize_values(
+                        Self::Prefix(LazyRaPrefix {
+                            values: materialize_values::<F, S, G>(
                                 &tables,
                                 factors,
                                 &source,
                                 branches,
-                                prefix_len.div_ceil(next_width),
+                                materialized_rows,
                                 bind,
                             ),
                             tail,
-                        }
+                            len: source.cycles() / next_width,
+                        })
                     } else {
-                        Self::Dense(materialize(&tables, factors, &source, branches, bind))
+                        Self::Dense(LazyRaDense::new(materialize::<F, S, G>(
+                            &tables, factors, &source, branches, bind,
+                        )))
                     };
                     crate::mem::drop_in_background_thread(tables);
                     crate::mem::drop_in_background_thread(source);
-                    crate::mem::purge_retained_memory(log_t);
+                    if policy == RetainedMemoryPolicy::Purge {
+                        crate::mem::purge_retained_memory(log_t);
+                    }
                     dense
                 }
             }
-            Self::Dense(mut polys) => {
-                let bind = |poly: &mut Polynomial<F>| {
-                    poly.bind_with_order(challenge, BindingOrder::LowToHigh);
-                };
-                #[cfg(feature = "parallel")]
-                if polys.first().is_some_and(|poly| poly.len() >= 1 << 10) {
-                    polys.par_iter_mut().for_each(bind);
-                } else {
-                    polys.iter_mut().for_each(bind);
-                }
-                #[cfg(not(feature = "parallel"))]
-                polys.iter_mut().for_each(bind);
-                Self::Dense(polys)
+            Self::Dense(mut dense) => {
+                dense.bind(challenge);
+                Self::Dense(dense)
             }
-            Self::Prefix { mut values, tail } => {
+            Self::Prefix(LazyRaPrefix {
+                mut values,
+                tail,
+                len,
+            }) => {
                 #[cfg(feature = "parallel")]
                 values
                     .par_iter_mut()
@@ -529,14 +1079,36 @@ impl<F: JoltField, S: ChunkIndexSource> LazyFoldedRa<F, S> {
                 for (values, &tail) in values.iter_mut().zip(&tail) {
                     let _ = bind_prefix_in_place(values, challenge, tail);
                 }
-                Self::Prefix { values, tail }
+                Self::Prefix(LazyRaPrefix {
+                    values,
+                    tail,
+                    len: len / 2,
+                })
             }
-            Self::Rows { mut values, tail } => {
+            Self::Rows(LazyRaRows {
+                mut values,
+                tail,
+                len,
+            }) => {
                 let _ = bind_prefix_rows_in_place(&mut values, challenge, &tail);
-                Self::Rows { values, tail }
+                Self::Rows(LazyRaRows {
+                    values,
+                    tail,
+                    len: len / 2,
+                })
             }
         };
     }
+}
+
+fn gather_tails<F: JoltField, S: ChunkIndexSource>(
+    tables: &[Vec<F>],
+    factors: usize,
+    source: &S,
+) -> Vec<F> {
+    (0..tables.len() / factors)
+        .map(|i| gather_poly(tables, factors, 1, source, i, source.cycles() - 1))
+        .collect()
 }
 
 /// Polynomial `i`'s gather at unbound width `width`.
@@ -650,7 +1222,7 @@ pub(super) fn double_branches<F: JoltField>(
 
 /// Materializes branch gathers, optionally fusing the next low-to-high bind
 /// to avoid expanding the address tables at the storage crossover.
-fn materialize<F: JoltField, S: ChunkIndexSource>(
+fn materialize<F: JoltField, S: ChunkIndexSource, G: PairedGather<S>>(
     tables: &[Vec<F>],
     factors: usize,
     source: &S,
@@ -659,7 +1231,7 @@ fn materialize<F: JoltField, S: ChunkIndexSource>(
 ) -> Vec<Polynomial<F>> {
     debug_assert!(source.cycles() >= branches);
     let len = source.cycles() / branches / if bind.is_some() { 2 } else { 1 };
-    materialize_values(tables, factors, source, branches, len, bind)
+    materialize_values::<F, S, G>(tables, factors, source, branches, len, bind)
         .into_iter()
         .map(Polynomial::new)
         .collect()
@@ -684,7 +1256,7 @@ const ROW_MAJOR_FILL_SPLIT_ROWS: usize = 1024;
 /// The first `len` bound values of every polynomial at width `branches`.
 /// With `bind`, the tables are still at the pre-switch width: each output
 /// gathers the pair `(2j, 2j + 1)` and applies `lo + r·(hi − lo)` once.
-fn materialize_values<F: JoltField, S: ChunkIndexSource>(
+fn materialize_values<F: JoltField, S: ChunkIndexSource, G: PairedGather<S>>(
     tables: &[Vec<F>],
     factors: usize,
     source: &S,
@@ -699,21 +1271,32 @@ fn materialize_values<F: JoltField, S: ChunkIndexSource>(
         factors: usize,
         source: &S,
         branches: usize,
+        #[cfg(feature = "parallel")] workers: usize,
     ) {
         let Some(first) = columns.first() else {
             return;
         };
         let len = first.len();
         #[cfg(feature = "parallel")]
-        if len > ROW_MAJOR_FILL_SPLIT_ROWS {
+        if len > ROW_MAJOR_FILL_SPLIT_ROWS && workers > 1 {
             let mid = len / 2;
             let (left, right): (Vec<_>, Vec<_>) = columns
                 .into_iter()
                 .map(|column| column.split_at_mut(mid))
                 .unzip();
             let _ = rayon::join(
-                || fill(left, start, tables, factors, source, branches),
-                || fill(right, start + mid, tables, factors, source, branches),
+                || fill(left, start, tables, factors, source, branches, workers / 2),
+                || {
+                    fill(
+                        right,
+                        start + mid,
+                        tables,
+                        factors,
+                        source,
+                        branches,
+                        workers - workers / 2,
+                    );
+                },
             );
             return;
         }
@@ -728,11 +1311,19 @@ fn materialize_values<F: JoltField, S: ChunkIndexSource>(
         }
     }
 
-    if can_pair_materialize(tables, factors, branches, len, bind) {
-        return materialize_paired_values(tables, source, len);
+    if bind.is_none()
+        && can_pair_materialize::<F>(tables.iter().map(Vec::len), factors, branches, len)
+    {
+        return materialize_paired_values::<F, S, G>(tables, source, len);
     }
-    let table_bytes = tables.iter().map(Vec::len).sum::<usize>() * std::mem::size_of::<F>();
-    if bind.is_some() || table_bytes > ROW_MAJOR_FILL_MAX_TABLE_BYTES {
+    if bind.is_some()
+        || tables
+            .iter()
+            .map(Vec::len)
+            .fold(0, usize::saturating_add)
+            .saturating_mul(size_of::<F>())
+            > ROW_MAJOR_FILL_MAX_TABLE_BYTES
+    {
         return (0..tables.len() / factors)
             .map(|i| {
                 let eval = |j: usize| match bind {
@@ -760,32 +1351,39 @@ fn materialize_values<F: JoltField, S: ChunkIndexSource>(
     #[cfg(not(feature = "parallel"))]
     let mut values = vec![vec![F::zero(); len]; tables.len() / factors];
     let columns = values.iter_mut().map(Vec::as_mut_slice).collect();
-    fill(columns, 0, tables, factors, source, branches);
+    // Bound temporary column descriptors by available workers, not trace length.
+    fill(
+        columns,
+        0,
+        tables,
+        factors,
+        source,
+        branches,
+        #[cfg(feature = "parallel")]
+        rayon::current_num_threads(),
+    );
     values
 }
 
 fn can_pair_materialize<F: JoltField>(
-    tables: &[Vec<F>],
+    mut table_lens: impl ExactSizeIterator<Item = usize>,
     factors: usize,
     branches: usize,
     len: usize,
-    bind: Option<F>,
 ) -> bool {
-    let paired_bytes = tables.len().saturating_mul(
-        PairedBranchTables::<F>::entries(PAIRED_MATERIALIZE_BRANCHES) * std::mem::size_of::<F>(),
+    let paired_bytes = table_lens.len().saturating_mul(
+        PairedBranchTables::<F>::entries(PAIRED_MATERIALIZE_BRANCHES)
+            .saturating_mul(size_of::<F>()),
     );
-    bind.is_none()
-        && !tables.is_empty()
+    table_lens.len() != 0
         && factors == 1
         && branches == PAIRED_MATERIALIZE_BRANCHES
         && len >= PAIRED_MATERIALIZE_MIN_ROWS
         && paired_bytes <= PAIRED_MATERIALIZE_MAX_BYTES
-        && tables
-            .iter()
-            .all(|table| table.len() == PAIRED_MATERIALIZE_BRANCHES * PAIR_ADDRESSES)
+        && table_lens.all(|len| len == PAIRED_MATERIALIZE_BRANCHES * PAIR_ADDRESSES)
 }
 
-fn materialize_paired_values<F: JoltField, S: ChunkIndexSource>(
+fn materialize_paired_values<F: JoltField, S: ChunkIndexSource, G: PairedGather<S>>(
     tables: &[Vec<F>],
     source: &S,
     len: usize,
@@ -802,57 +1400,62 @@ fn materialize_paired_values<F: JoltField, S: ChunkIndexSource>(
         clippy::needless_range_loop,
         reason = "`row` indexes each column slice inside `out`, not `out` itself"
     )]
-    fn fill<F: JoltField, S: ChunkIndexSource>(
+    fn fill<F: JoltField, S: ChunkIndexSource, G: PairedGather<S>>(
         mut out: Vec<&mut [F]>,
         start: usize,
         paired: &PairedBranchTables<F>,
         source: &S,
+        #[cfg(feature = "parallel")] workers: usize,
     ) {
         let len = out[0].len();
         #[cfg(feature = "parallel")]
-        if len > ROW_MAJOR_FILL_SPLIT_ROWS {
+        if len > ROW_MAJOR_FILL_SPLIT_ROWS && workers > 1 {
             let mid = len / 2;
             let (left, right): (Vec<_>, Vec<_>) =
                 out.into_iter().map(|c| c.split_at_mut(mid)).unzip();
             let _ = rayon::join(
-                || fill(left, start, paired, source),
-                || fill(right, start + mid, paired, source),
+                || fill::<F, S, G>(left, start, paired, source, workers / 2),
+                || fill::<F, S, G>(right, start + mid, paired, source, workers - workers / 2),
             );
             return;
         }
         for row in 0..len {
-            source.visit_paired_branches::<F, PAIRED_MATERIALIZE_BRANCHES>(
+            G::visit::<F, PAIRED_MATERIALIZE_BRANCHES>(
+                source,
                 paired,
                 (start + row) * PAIRED_MATERIALIZE_BRANCHES,
                 |column, value| out[column][row] = value,
             );
         }
     }
-    fill(
+    // Bound temporary column descriptors by available workers, not trace length.
+    fill::<F, S, G>(
         values.iter_mut().map(Vec::as_mut_slice).collect(),
         0,
         &paired,
         source,
+        #[cfg(feature = "parallel")]
+        rayon::current_num_threads(),
     );
     values
 }
 
-fn materialize_paired_rows<F: JoltField, S: ChunkIndexSource>(
+fn materialize_paired_rows<F: JoltField, S: ChunkIndexSource, G: PairedGather<S>>(
     tables: &[Vec<F>],
     source: &S,
     len: usize,
 ) -> Vec<F> {
-    let paired = PairedBranchTables::new(tables);
     let columns = tables.len();
+    assert!(len <= usize::MAX / columns, "row-major table size overflow");
+    let entries = len * columns;
+    let paired = PairedBranchTables::new(tables);
     #[cfg(feature = "parallel")]
-    let mut values: Vec<F> = (0..len * columns)
-        .into_par_iter()
-        .map(|_| F::zero())
-        .collect();
+    let mut values: Vec<F> = (0..entries).into_par_iter().map(|_| F::zero()).collect();
     #[cfg(not(feature = "parallel"))]
-    let mut values = vec![F::zero(); len * columns];
+    let mut values = vec![F::zero(); entries];
     let fill = |(row, out): (usize, &mut [F])| {
-        source.visit_paired_branches::<F, PAIRED_MATERIALIZE_BRANCHES>(
+        G::visit::<F, PAIRED_MATERIALIZE_BRANCHES>(
+            source,
             &paired,
             row * PAIRED_MATERIALIZE_BRANCHES,
             |column, value| out[column] = value,
@@ -867,6 +1470,278 @@ fn materialize_paired_rows<F: JoltField, S: ChunkIndexSource>(
     #[cfg(not(feature = "parallel"))]
     values.chunks_mut(columns).enumerate().for_each(fill);
     values
+}
+
+#[cfg(test)]
+#[expect(clippy::expect_used, reason = "checked constructor fixtures")]
+mod boundary_tests {
+    use super::{ChunkIndexSource, LazyBind, LazyFoldedRa, LazyRaError, RetainedMemoryPolicy};
+    use jolt_field::{Fr, One, F8};
+    use jolt_poly::{BindingOrder, Polynomial};
+
+    struct BoundedIndices {
+        cycles: usize,
+        columns: usize,
+        prefix: usize,
+        exceptional_cycle: Option<usize>,
+    }
+
+    impl ChunkIndexSource for BoundedIndices {
+        fn num_columns(&self) -> usize {
+            self.columns
+        }
+
+        fn cycles(&self) -> usize {
+            self.cycles
+        }
+
+        fn constant_suffix_start(&self) -> usize {
+            self.prefix
+        }
+
+        fn index(&self, _: usize, cycle: usize) -> Option<usize> {
+            Some(usize::from(self.exceptional_cycle == Some(cycle)))
+        }
+
+        fn index_bound(&self, _: usize) -> Option<usize> {
+            Some(1 + usize::from(self.exceptional_cycle.is_some()))
+        }
+    }
+
+    #[test]
+    fn category_pair_accepts_full_width_radix() {
+        let source = BoundedIndices {
+            cycles: 4,
+            columns: 1,
+            prefix: 4,
+            exceptional_cycle: None,
+        };
+        let radix = 1usize << (usize::BITS / 2);
+        let mut pairs = Vec::new();
+        source.for_each_category_pair(2, 0, radix, 1, |column, lo, hi| {
+            pairs.push((column, lo, hi));
+        });
+        assert_eq!(pairs, [(0, 0, 0)]);
+    }
+
+    #[test]
+    fn checked_construction_rejects_unrepresentable_materialization() {
+        let cycles = 1usize << (usize::BITS - 1);
+        let columns = 32;
+        let result = LazyFoldedRa::try_new(
+            vec![vec![F8::one(); 16]; columns],
+            BoundedIndices {
+                cycles,
+                columns,
+                prefix: cycles,
+                exceptional_cycle: None,
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(LazyRaError::MaterializationTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn checked_construction_accepts_a_short_prefix_in_a_large_domain() {
+        let cycles = 1usize << (usize::BITS - 1);
+        let columns = 32;
+        let prefix_value = F8::from_raw(0x42);
+        let tail_value = F8::one();
+        let mut table = vec![tail_value; 16];
+        table[1] = prefix_value;
+        let mut family = LazyFoldedRa::try_new(
+            vec![table; columns],
+            BoundedIndices {
+                cycles,
+                columns,
+                prefix: 17,
+                exceptional_cycle: Some(16),
+            },
+        )
+        .expect("the stored prefix fits in memory");
+        for _ in 0..4 {
+            family
+                .bind_with_memory_policy(F8::from_raw(0), RetainedMemoryPolicy::Retain)
+                .expect("unbound variable");
+        }
+        assert_eq!(family.value(columns - 1, 1), Ok(prefix_value));
+        assert_eq!(family.value(columns - 1, 2), Ok(tail_value));
+        assert_eq!(family.value(columns - 1, cycles / 16 - 1), Ok(tail_value));
+    }
+
+    #[test]
+    fn checked_layout_rejects_oversized_column_storage() {
+        let columns = isize::MAX as usize / size_of::<Fr>() + 1;
+        for cycles in [1, 2] {
+            let result = LazyFoldedRa::<Fr, BoundedIndices>::validate_materialization(
+                std::iter::repeat_n(0, columns),
+                cycles,
+                0,
+            );
+            assert_eq!(result, Err(LazyRaError::ColumnStorageTooLarge { columns }));
+        }
+
+        let columns = isize::MAX as usize / size_of::<Polynomial<F8>>() + 1;
+        let lengths = (0..columns).map(|i| if i == 0 { columns } else { 0 });
+        let dense = LazyFoldedRa::<F8, BoundedIndices>::validate_materialization(lengths, 2, 2);
+        assert_eq!(dense, Err(LazyRaError::ColumnStorageTooLarge { columns }));
+    }
+
+    #[test]
+    fn storage_crossover_fuses_when_doubled_table_exceeds_layout_limit() {
+        let cycles = 1usize << (usize::BITS - 1);
+        let first_oversized = cycles / 2;
+        for width in [1, 8] {
+            let mut lengths = [0; 17];
+            lengths[0] = (first_oversized - 1) / width;
+            assert_eq!(
+                LazyFoldedRa::<F8, BoundedIndices>::validate_materialization(
+                    lengths.into_iter(),
+                    cycles,
+                    0,
+                ),
+                Ok(())
+            );
+            lengths[0] = first_oversized;
+            assert_eq!(
+                LazyBind::new::<F8>(width, 8, 1, cycles, lengths.into_iter()),
+                LazyBind::FusedMaterialize
+            );
+        }
+
+        let cycles = 1024;
+        for (binds, table_len) in [(1, 255), (4, 3)] {
+            let source = BoundedIndices {
+                cycles,
+                columns: 1,
+                prefix: cycles,
+                exceptional_cycle: Some(17),
+            };
+            let mut table = vec![F8::one(); table_len];
+            table[1] = F8::from_raw(0x42);
+            let mut dense = Polynomial::new(
+                (0..cycles)
+                    .map(|row| table[usize::from(row == 17)])
+                    .collect::<Vec<_>>(),
+            );
+            let mut family = LazyFoldedRa::try_new(vec![table], source).expect("valid indices");
+            for _ in 0..binds {
+                let challenge = F8::from_raw(0x53);
+                family.bind(challenge).expect("unbound variable");
+                dense.bind_with_order(challenge, BindingOrder::LowToHigh);
+            }
+            for (row, &value) in dense.evals().iter().enumerate() {
+                assert_eq!(family.value(0, row), Ok(value));
+            }
+        }
+    }
+
+    #[test]
+    fn public_lazy_ra_rejects_invalid_reads_and_binds() {
+        let entry = F8::one();
+        let sentinel = F8::from_raw(0x42);
+        let overflowing_pair_row = 1usize << (usize::BITS - 1);
+        for (cycles, columns, prefix) in [
+            (1usize, 2, 0),
+            (128, 2, 128),
+            (128, 2, 17),
+            (1 << 17, 16, (1 << 17) - 16),
+        ] {
+            let source = BoundedIndices {
+                cycles,
+                columns,
+                prefix,
+                exceptional_cycle: None,
+            };
+            let mut family = LazyFoldedRa::try_new(vec![vec![entry; 16]; columns], source)
+                .expect("valid indices");
+            let mut pairs = vec![(sentinel, sentinel); columns];
+            let bad_polynomial = LazyRaError::PolynomialOutOfRange {
+                polynomial: columns,
+                polynomials: columns,
+            };
+            for round in 0..cycles.ilog2() {
+                let rows = cycles >> round;
+                let bad_pair_row = LazyRaError::RowOutOfRange {
+                    row: overflowing_pair_row,
+                    rows: rows / 2,
+                };
+                assert_eq!(family.value(columns, 0), Err(bad_polynomial));
+                assert_eq!(family.lo_hi(columns, 0), Err(bad_polynomial));
+                assert_eq!(
+                    family.value(0, rows),
+                    Err(LazyRaError::RowOutOfRange { row: rows, rows })
+                );
+                assert_eq!(family.lo_hi(0, overflowing_pair_row), Err(bad_pair_row));
+                assert_eq!(
+                    family.lo_hi_all(overflowing_pair_row, &mut pairs),
+                    Err(bad_pair_row)
+                );
+                assert_eq!(
+                    family.lo_hi_all(0, &mut pairs[..columns - 1]),
+                    Err(LazyRaError::OutputLengthMismatch {
+                        expected: columns,
+                        actual: columns - 1,
+                    })
+                );
+                assert!(pairs.iter().all(|&pair| pair == (sentinel, sentinel)));
+                assert_eq!(family.value(columns - 1, rows - 1), Ok(entry));
+                family.bind(sentinel).expect("unbound variable");
+            }
+            assert_eq!(family.bind(sentinel), Err(LazyRaError::NoVariablesLeft));
+            assert_eq!(
+                family.bind_with_memory_policy(sentinel, RetainedMemoryPolicy::Retain),
+                Err(LazyRaError::NoVariablesLeft)
+            );
+            assert_eq!(
+                family.lo_hi(0, 0),
+                Err(LazyRaError::RowOutOfRange { row: 0, rows: 0 })
+            );
+            assert_eq!(family.final_values(), vec![entry; columns]);
+        }
+    }
+
+    #[test]
+    fn storage_crossover_saturates_projected_branch_count() {
+        let cycles = 1usize << (usize::BITS - 1);
+        let len = cycles / 4;
+        let step =
+            |table_lens: [usize; 4]| LazyBind::new::<F8>(1, 8, 1, cycles, table_lens.into_iter());
+        assert_eq!(step([len; 4]), LazyBind::FusedMaterialize);
+        assert_eq!(step([cycles, 0, 0, 0]), LazyBind::FusedMaterialize);
+    }
+
+    #[test]
+    fn checked_construction_reports_the_first_invalid_cycle() {
+        struct UnboundedIndices([usize; 4]);
+
+        impl ChunkIndexSource for UnboundedIndices {
+            fn num_columns(&self) -> usize {
+                1
+            }
+
+            fn cycles(&self) -> usize {
+                self.0.len()
+            }
+
+            fn index(&self, _: usize, cycle: usize) -> Option<usize> {
+                Some(self.0[cycle])
+            }
+        }
+
+        let result = LazyFoldedRa::try_new(vec![vec![F8::one()]], UnboundedIndices([0, 3, 0, 2]));
+        assert_eq!(
+            result.err(),
+            Some(LazyRaError::IndexOutOfRange {
+                column: 0,
+                cycle: 1,
+                index: 3,
+                len: 1,
+            })
+        );
+    }
 }
 
 #[cfg(test)]
@@ -943,12 +1818,12 @@ mod prefix_tests {
                 assert_eq!(lazy.prefix_len(), prefix.div_ceil(1 << round));
                 for (i, values) in dense.iter().enumerate() {
                     for (j, value) in values.iter().enumerate() {
-                        assert_eq!(lazy.value(i, j), *value);
+                        assert_eq!(lazy.value_unchecked(i, j), *value);
                     }
                 }
                 let mut pairs = vec![(F::zero(), F::zero()); columns];
                 for row in 0..dense[0].len() / 2 {
-                    lazy.lo_hi_all(row, &mut pairs);
+                    lazy.lo_hi_all_unchecked(row, &mut pairs);
                     for (pair, values) in pairs.iter().zip(&dense) {
                         assert_eq!(*pair, (values[2 * row], values[2 * row + 1]));
                     }
@@ -965,7 +1840,7 @@ mod prefix_tests {
                         .map(|p| p[0] + challenge * (p[1] - p[0]))
                         .collect();
                 }
-                lazy.bind(challenge);
+                lazy.bind_unchecked(challenge);
             }
         }
     }
@@ -1022,7 +1897,7 @@ mod tests {
                 let mut ra = LazyFoldedRa::factored(tables.clone(), factors, 8, source);
                 let challenges: Vec<Fr> = (0..12).map(|i| Fr::from_u64(i + 2)).collect();
                 for (round, &challenge) in challenges.iter().enumerate() {
-                    ra.bind(challenge);
+                    ra.bind_unchecked(challenge);
                     assert_eq!(
                         matches!(ra, LazyFoldedRa::Dense(_)),
                         round + 1 >= switching_bind,

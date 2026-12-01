@@ -8,9 +8,9 @@ use jolt_field::{Field, Fr, JoltField, One, Ring, F128, F64};
 use jolt_poly::{CompressedPoly, Polynomial, UnivariatePoly};
 use jolt_sumcheck::{
     prove_batch, prove_uniskip_clear, round_pow_bits, BatchMember, BatchPrelude, BooleanHypercube,
-    CenteredIntegerDomain, ClearProof, ClearSumcheckRecorder, EvaluationClaim, ProveRounds,
-    ProvedBatch, RoundMessage, SequentialRounds, SumcheckClaim, SumcheckDomain, SumcheckDomainSpec,
-    SumcheckError, SumcheckProof, SumcheckRecorder, SumcheckVerifier,
+    CenteredIntegerDomain, ClearProof, ClearSumcheckRecorder, DegreeSchedule, EvaluationClaim,
+    ProveRounds, ProvedBatch, RoundMessage, SequentialRounds, SumcheckClaim, SumcheckDomain,
+    SumcheckDomainSpec, SumcheckError, SumcheckProof, SumcheckRecorder, SumcheckVerifier,
 };
 use jolt_transcript::{
     prover_transcript, Blake2b512, ChallengeCodec, Encoding, FieldTranscript, ProverState,
@@ -198,7 +198,11 @@ impl<F: JoltField + Encoding> BatchFixture<F> {
                 offset,
             })
             .collect();
-        let prelude = BatchPrelude::try_new(members, max_num_vars, max_degree).unwrap();
+        let prelude = BatchPrelude::try_new_scheduled(
+            members,
+            DegreeSchedule::uniform(max_num_vars, max_degree),
+        )
+        .unwrap();
         let expected_sum: F = prelude
             .members
             .iter()
@@ -242,9 +246,8 @@ impl<F: JoltField + Encoding> BatchFixture<F> {
         self.replay_head(&mut transcript);
         let reduced = self
             .proof
-            .verify_compressed_boolean(
-                self.prelude.max_num_vars,
-                self.prelude.max_degree,
+            .verify_compressed_scheduled(
+                self.prelude.degree_schedule(),
                 self.prelude.claimed_sum,
                 &mut transcript,
             )

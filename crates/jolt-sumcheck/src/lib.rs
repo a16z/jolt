@@ -26,6 +26,20 @@
 //! prover entry points remain integer-only.
 //! The committed recorder and R1CS lowering are not supported over binary fields.
 //!
+//! # Proof compatibility
+//!
+//! Uniform degree schedules preserve existing clear proof bytes at the same
+//! bound. A non-uniform schedule can change clear proof bytes and later
+//! transcript challenges through per-round padding or proof-of-work pricing.
+//! A derived uniform schedule can also change bytes if the active-member
+//! rule reduces the batch degree bound. For example, over
+//! `F128`, a one-round linear member batched with a present zero-round member
+//! declaring degree eight now requires no nonce. The former degree-eight
+//! bound required one three-bit nonce, and the verifier rejects that proof
+//! on nonce count.
+//! Committed proofs keep their encoding, with tighter per-round bounds in
+//! the verifier.
+//!
 //! # Crate structure
 //!
 //! | Module | Purpose |
@@ -34,11 +48,12 @@
 //! | [`batch`] | [`BatchPrelude`] — the batched head shared by verify and prove drivers |
 //! | [`proof`] | [`ClearProof`], [`ClearSumcheckProof`], [`CompressedSumcheckProof`], and [`SumcheckProof`] — serializable proofs |
 //! | [`verifier`] | [`SumcheckVerifier`] engine |
-//! | [`prover`] | [`ProveRounds`], [`prove_batch`], and the uni-skip provers — the prove-side engine |
-//! | [`prover`] | [`RoundScheduler`] / [`SequentialRounds`] — the per-round member-traversal seam |
+//! | [`prover`] | Prove-side engine for [`ProveRounds`], [`prove_batch_with_groups`], [`prove_batch`], and the uni-skip provers |
+//! | [`prover`] | Per-round scheduling of members and [`GroupedRounds`] through [`RoundScheduler`] and [`SequentialRounds`] |
 //! | [`recorder`] | [`SumcheckRecorder`] — the clear/ZK proof-recording seam |
 //! | [`domain`] | [`SumcheckDomain`] implementations for round-sum checks |
 //! | `r1cs` | R1CS lowering for sumcheck verifier equations (`r1cs` feature) |
+//! | [`schedule`] | [`DegreeSchedule`] defines the public degree bound of each round |
 //! | [`round_proof`] | [`RoundMessage`] and [`ClearRound`] traits |
 //! | [`single`] | `prove_single` and [`verify_single`] — one unbatched instance, compressed or eq-factored |
 //! | [`committed`] | Commitment-backed round messages |
@@ -117,11 +132,14 @@ pub mod prover;
 pub mod r1cs;
 pub mod recorder;
 pub mod round_proof;
+pub mod schedule;
 pub mod single;
 pub mod verifier;
 
 #[cfg(all(test, feature = "committed", feature = "prover"))]
 mod round_scheduler_tests;
+#[cfg(all(test, feature = "prover"))]
+mod test_schedulers;
 #[cfg(all(test, feature = "committed", feature = "prover"))]
 mod tests;
 
@@ -139,7 +157,7 @@ pub use domain::F8Domain;
 pub use domain::{
     BooleanHypercube, CenteredIntegerDomain, EqFactoredRound, SumcheckDomain, SumcheckDomainSpec,
 };
-pub use error::SumcheckError;
+pub use error::{RoundTarget, SumcheckError};
 #[cfg(feature = "prover")]
 pub use pow::grind_round;
 pub use pow::round_pow_bits;
@@ -148,8 +166,10 @@ pub use proof::{ClearProof, ClearSumcheckProof, CompressedSumcheckProof, Sumchec
 pub use prover::prove_uniskip_committed;
 #[cfg(feature = "prover")]
 pub use prover::{
-    prove_batch, prove_uniskip_clear, MemberFinish, MemberRound, ProveRounds, ProvedBatch,
-    ProvedUniskip, ProvedUniskipCommitted, RoundScheduler, SequentialRounds,
+    prove_batch, prove_batch_with_groups, prove_uniskip_clear, FinishWork, GroupMemberInput,
+    GroupedRounds, ProveRounds, ProvedBatch, ProvedUniskip, ProvedUniskipCommitted, RoundGroup,
+    RoundGroupKey, RoundGroupMember, RoundLabels, RoundMember, RoundScheduler, RoundWork,
+    SequentialRounds,
 };
 #[cfg(feature = "r1cs")]
 pub use r1cs::{
@@ -161,6 +181,7 @@ pub use r1cs::{
 pub use recorder::CommittedSumcheckRecorder;
 pub use recorder::{ClearSumcheckRecorder, RecordedSumcheck, SumcheckRecorder};
 pub use round_proof::{append_compressed_round, ClearRound, RoundMessage};
+pub use schedule::{DegreeSchedule, MemberDegrees};
 #[cfg(feature = "prover")]
 pub use single::{prove_single, prove_single_with, ClearProverRounds, ProverRoundChannel};
 pub use single::{

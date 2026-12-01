@@ -10,8 +10,9 @@
 //! Kernel APIs consume witness oracles, field elements, and PCS setups —
 //! never a transcript, never Fiat-Shamir — and return canonical values.
 //! Sumcheck kernels implement the fused `jolt_sumcheck::ProveRounds` round
-//! contract and are minted per relation through ONE universal trait,
-//! [`PrepareKernel`]: its typed request is the relation instance itself
+//! contract. [`PrepareKernel`] prepares each relation's kernel for Jolt.
+//! [`PrepareKernelWithPlane`] supports a custom witness view or proof state.
+//! In both cases the typed request is the relation instance itself
 //! (inside a `ProverInputs` bundle), so kernels read geometry off relation
 //! accessors instead of restated constructor arguments. Non-oracle data
 //! reaches a kernel through the two other channels `prepare` receives:
@@ -58,7 +59,8 @@ pub mod uniskip;
 #[cfg(feature = "akita")]
 pub use akita::commitment::{CommitWitness, WitnessCommitRequest, WitnessCommitment};
 pub use backend::{
-    BuildRoundScheduler, JoltBackend, KernelContext, MaybeAllocative, PrepareKernel, ProofSession,
+    ApplyState, BuildRoundScheduler, ExternalState, JoltBackend, JoltPlane, KernelContext,
+    MaybeAllocative, PrepareKernel, PrepareKernelWithPlane, ProofSession, WitnessPlane,
 };
 #[cfg(not(feature = "akita"))]
 pub use commitment::finish_streamed;
@@ -69,7 +71,9 @@ pub use commitment::FieldInlineWitnessCommitment;
 pub use commitment::{CommitWitness, ModeStreamingCommitment, WitnessCommitment};
 pub use error::KernelError;
 pub use jolt_kernels_derive::KernelSlots;
-pub use kernel::{ProverInputs, SumcheckKernel, SumcheckKernelError};
+pub use kernel::{
+    BoxedSumcheckGroup, ProverInputs, SumcheckGroup, SumcheckKernel, SumcheckKernelError,
+};
 pub use optimized::OptimizedBackend;
 pub use reference::naive::NaiveSumcheckProver;
 pub use reference::ReferenceBackend;
