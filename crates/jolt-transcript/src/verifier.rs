@@ -49,6 +49,7 @@ pub trait VerifierTranscript: Transcript {
     /// `bits > MAX_POW_BITS`. Otherwise on a truncated, non-canonical or
     /// out-of-range nonce, or one whose check bytes are not zero. Every
     /// failure poisons the state, so later reads and `check_eof` fail.
+    #[cfg_attr(feature = "test-utils", track_caller)]
     fn check_grind(&mut self, bits: u32) -> Result<(), VerificationError>;
 
     /// Asserts the NARG was fully consumed.
@@ -99,28 +100,37 @@ where
     }
 
     fn check_grind(&mut self, bits: u32) -> Result<(), VerificationError> {
-        if bits == 0 {
-            return Ok(());
-        }
-        let Some(pow) = SpongePow::new(bits) else {
-            return self.check(|| false);
-        };
-        // A truncated, non-canonical or out-of-range nonce fails the read,
-        // which poisons the state and absorbs nothing; a failed check poisons
-        // it through `check`. Either way `check_eof` fails afterwards too.
-        let _nonce: u64 = VerifierState::prover_message_with(
-            self,
-            |reader| {
-                pow.read_nonce(|| reader.read::<u8>())?
-                    .ok_or(VerificationError)
-            },
-            |&nonce| nonce_word(nonce),
-        )?;
-        let passes = pow.accepts(&self.squeeze_array::<CHECK_BYTES>());
-        self.check(|| passes)
+        check_grind_with(self, bits, |_| {})
     }
 
     fn check_eof(self) -> Result<(), VerificationError> {
         VerifierState::check_eof(self)
     }
+}
+
+/// Checks a NARG grind, passing the absorbed nonce to `on_nonce` even if the check fails.
+pub(crate) fn check_grind_with<H: DuplexSpongeInterface<U = u8>>(
+    verifier: &mut VerifierState<'_, H>,
+    bits: u32,
+    on_nonce: impl FnOnce(u64),
+) -> Result<(), VerificationError> {
+    if bits == 0 {
+        return Ok(());
+    }
+    let Some(pow) = SpongePow::new(bits) else {
+        return verifier.check(|| false);
+    };
+    // A truncated, non-canonical or out-of-range nonce fails the read,
+    // which poisons the state and absorbs nothing; a failed check poisons
+    // it through `check`. Either way `check_eof` fails afterwards too.
+    let nonce = verifier.prover_message_with(
+        |reader| {
+            pow.read_nonce(|| reader.read::<u8>())?
+                .ok_or(VerificationError)
+        },
+        |&nonce| nonce_word(nonce),
+    )?;
+    on_nonce(nonce);
+    let passes = pow.accepts(&verifier.squeeze_array::<CHECK_BYTES>());
+    verifier.check(|| passes)
 }

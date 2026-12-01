@@ -90,6 +90,7 @@ pub trait ProverTranscript: Transcript {
     /// after the nonce is sent, if the real check disagrees with the search;
     /// that means the sponge's absorb is not what the oracle replays, a bug.
     #[cfg(feature = "prover-grinding")]
+    #[cfg_attr(feature = "test-utils", track_caller)]
     fn grind(&mut self, bits: u32) -> Result<(), VerificationError>;
 
     /// A proof of work of `bits` bits whose nonce the proof carries outside the

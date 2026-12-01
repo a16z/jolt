@@ -33,7 +33,7 @@ prover-coins = ["prover-entropy", "dep:rand_core", "dep:zeroize"]
 solinas = ["jolt-field/solinas"]
 binary = ["jolt-field/binary"]
 bn254 = ["dep:ark-bn254", "dep:ark-ff", "jolt-field/bn254"]
-transcript-blake2b = ["dep:blake2"]
+transcript-blake2b = ["dep:blake2", "dep:zeroize"]
 # Identical BLAKE2b-512 bytes through the existing RISC-V inline.
 blake2-inline = [
   "transcript-blake2b",
@@ -45,7 +45,7 @@ transcript-poseidon = ["bn254", "dep:light-poseidon"]
 # Keccak-256 (`0x01` pad) instead of SHA3-256 for every digest a statement or
 # key binds (`DigestHasher`). Names itself in `PROTOCOL_ID`.
 keccak256-digests = []
-# `ScriptedTranscript`: scripted challenges, an event log, no proof of work. Tests only.
+# `ScriptedTranscript`: scripted challenges, operation records, and native replay. Tests only.
 test-utils = []
 
 [dependencies]
