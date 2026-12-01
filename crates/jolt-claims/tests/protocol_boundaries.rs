@@ -96,6 +96,51 @@ fn code_text(path: &Path) -> String {
     out
 }
 
+/// `code` with every inline `#[cfg(test)] mod name { ... }` removed. Expects
+/// `code_text` output, so braces inside comments and strings are already gone.
+fn without_test_modules(code: &str) -> String {
+    const MARKER: &str = "#[cfg(test)]";
+    let mut out = String::with_capacity(code.len());
+    let mut rest = code;
+    while let Some(at) = rest.find(MARKER) {
+        out.push_str(&rest[..at]);
+        let mut tail = rest[at + MARKER.len()..].trim_start();
+        // Skip any further attributes on the same item.
+        while tail.starts_with("#[") {
+            let Some(close) = tail.find(']') else { break };
+            tail = tail[close + 1..].trim_start();
+        }
+        let item = tail.strip_prefix("pub ").unwrap_or(tail);
+        let module = item.strip_prefix("mod ").and_then(|module| {
+            let open = module.find(['{', ';'])?;
+            (module.as_bytes()[open] == b'{').then(|| &module[open..])
+        });
+        let Some(body) = module else {
+            out.push_str(MARKER);
+            rest = &rest[at + MARKER.len()..];
+            continue;
+        };
+        let mut depth = 0_usize;
+        let mut end = body.len();
+        for (index, c) in body.char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = index + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        rest = &body[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn src_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
 }
@@ -169,7 +214,8 @@ fn symbolic_relations_stay_in_claims() {
 
     let mut violations = Vec::new();
     for file in rust_sources(&manifest_dir.join("../jolt-verifier/src")) {
-        let code = code_text(&file);
+        // Test fixtures may implement the trait; the boundary covers production code.
+        let code = without_test_modules(&code_text(&file));
         let mut tokens = code.split_whitespace().peekable();
         while let Some(token) = tokens.next() {
             if token.ends_with("SymbolicSumcheck") && tokens.peek() == Some(&"for") {
