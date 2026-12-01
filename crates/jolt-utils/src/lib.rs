@@ -5,10 +5,10 @@
 //! included — can use it without cycles. Anything that needs a `Field` bound
 //! belongs elsewhere.
 //!
-//! - [`alloc`]: `unsafe_allocate_zero_vec` — zero-init allocation via `alloc_zeroed`
+//! - [`alloc`]: zeroed allocation ([`alloc::try_zeroed_vec`], [`unsafe_allocate_zero_vec`])
 //! - [`math`]: the `Math` trait (`pow2`, `log_2`) and power-of-two log helpers
-//! - [`thread`] (feature `parallel`): deterministic-error index-parallel
-//!   collection primitives ([`FirstErrorLatch`], [`par_collect_windows`])
+//! - `thread` (feature `parallel`): index-parallel collection primitives,
+//!   including `par_collect_windows` and `par_collect_arc`
 
 pub mod alloc;
 pub mod math;
@@ -18,4 +18,7 @@ pub mod thread;
 pub use alloc::unsafe_allocate_zero_vec;
 pub use math::{checked_log2_power_of_two, log2_power_of_two, Math};
 #[cfg(feature = "parallel")]
-pub use thread::{par_collect_windows, par_collect_windows_with_room, par_concat, FirstErrorLatch};
+pub use thread::{
+    par_collect_arc, par_collect_windows, par_collect_windows_with_room, par_concat,
+    FirstErrorLatch,
+};
