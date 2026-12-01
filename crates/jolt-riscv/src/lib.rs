@@ -39,6 +39,9 @@ mod uncompress;
 /// every other one, keeping those fields reserved.
 pub const JOLT_SUCCESS_WORD: u32 = 0x0000_305b;
 
+/// The 32-bit encoding of the RISC-V `ebreak` instruction.
+pub const EBREAK_WORD: u32 = 0x0010_0073;
+
 /// Calls `$callback! { instructions: [..] }` with every source instruction
 /// kind, as `KIND => Marker => "canonical.name"` entries.
 ///
@@ -433,7 +436,7 @@ pub use kind::{
 pub use profile::RV64IMAC_JOLT_FIELD_INLINE;
 pub use profile::{
     jolt_target_extension, source_extension, InlineExtension, JoltInstructionProfile,
-    JoltTargetExtension, ProfileInstructionIndex, SourceExtension, RV64IMAC_JOLT,
+    JoltTargetExtension, ProfileInstructionIndex, SourceExtension, RV64I, RV64IM, RV64IMAC_JOLT,
     RV64IMAC_JOLT_ALL_INLINES, RV64IM_JOLT,
 };
 pub use row::{JoltInstructionRow, NormalizedOperands, SourceInlineKey, SourceInstructionRow};
