@@ -1,10 +1,44 @@
 use crate::protocols::field_inline::FieldInlineOpeningId;
 use crate::protocols::jolt::JoltOpeningId;
 
+/// An id in a protocol family defined outside Jolt.
+///
+/// The family and the verifier composing it must uphold these soundness
+/// requirements.
+///
+/// - Declare one constant `family` string in `ConcreteSumcheck::EXTERNAL_ID_FAMILY`.
+///   Each external family in the same verifier must have a distinct string.
+/// - The `From` conversions into `ComposedOpeningId`, `VerifierDerivedId`, and
+///   `VerifierChallengeId` must each produce `External` with the declared family.
+///   Each conversion must be injective within its id kind.
+/// - Make `TryFrom<ComposedOpeningId>` the exact inverse of the opening id
+///   conversion. Return the original composite in `Err` for any other variant,
+///   other family, or index outside the conversion's image.
+///   The verifier calls the external opening decoder only for `External` ids
+///   with the member's declared family.
+/// - Follow the alias contract of `ConcreteSumcheck::aliased_output_openings`
+///   in `jolt-verifier`. The declaring relation must own each alias and reference
+///   it in its output expression. Exactly one batch member may resolve the
+///   canonical source id. That member must be distinct from the declaring
+///   relation and must absorb the source. Both openings must bind the same
+///   point slice. The composing verifier establishes these invariants when it
+///   assembles the batch. First-match lookup does not check source uniqueness.
+///
+/// Jolt neither serializes composite ids nor absorbs them into the transcript.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ExternalId {
+    /// The constant namespace of the external protocol family.
+    pub family: &'static str,
+    /// The identifier within the family and id kind.
+    pub index: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ComposedOpeningId {
     Jolt(JoltOpeningId),
     FieldInline(FieldInlineOpeningId),
+    /// An opening from a family that follows the [`ExternalId`] contract.
+    External(ExternalId),
 }
 
 impl From<JoltOpeningId> for ComposedOpeningId {
@@ -30,7 +64,7 @@ impl TryFrom<ComposedOpeningId> for JoltOpeningId {
     fn try_from(id: ComposedOpeningId) -> Result<Self, Self::Error> {
         match id {
             ComposedOpeningId::Jolt(id) => Ok(id),
-            ComposedOpeningId::FieldInline(_) => Err(id),
+            ComposedOpeningId::FieldInline(_) | ComposedOpeningId::External(_) => Err(id),
         }
     }
 }
@@ -41,7 +75,22 @@ impl TryFrom<ComposedOpeningId> for FieldInlineOpeningId {
     fn try_from(id: ComposedOpeningId) -> Result<Self, Self::Error> {
         match id {
             ComposedOpeningId::FieldInline(id) => Ok(id),
-            ComposedOpeningId::Jolt(_) => Err(id),
+            ComposedOpeningId::Jolt(_) | ComposedOpeningId::External(_) => Err(id),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn built_in_opening_ids_reject_external_ids() {
+        let external = ComposedOpeningId::External(ExternalId {
+            family: "example",
+            index: 0,
+        });
+        assert_eq!(JoltOpeningId::try_from(external), Err(external));
+        assert_eq!(FieldInlineOpeningId::try_from(external), Err(external));
     }
 }

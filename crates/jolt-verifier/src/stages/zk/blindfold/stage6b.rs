@@ -366,6 +366,7 @@ mod tests {
                     .resolve_output(id),
                 #[cfg(not(feature = "field-inline"))]
                 ComposedOpeningId::FieldInline(_) => None,
+                ComposedOpeningId::External(_) => None,
             };
             assert_eq!(
                 resolved,
@@ -377,7 +378,7 @@ mod tests {
 }
 
 #[cfg(all(test, feature = "field-inline"))]
-#[expect(clippy::unwrap_used, clippy::get_unwrap)]
+#[expect(clippy::unwrap_used, clippy::get_unwrap, clippy::panic)]
 #[expect(
     clippy::as_conversions,
     clippy::arithmetic_side_effects,
@@ -541,6 +542,7 @@ mod field_inline_tests {
                     .find(|(opening_id, _)| *opening_id == id)
                     .map_or_else(|| fr(0), |(_, value)| *value),
                 ComposedOpeningId::FieldInline(_) => fr(0),
+                ComposedOpeningId::External(_) => panic!("unexpected external opening"),
             },
             |_| fr(0),
             |id| match id {

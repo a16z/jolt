@@ -277,3 +277,30 @@ fn challenges_reject_unannotated_fields() {
         "every field needs a #[challenge(SubEnum::Variant)] annotation",
     );
 }
+
+#[test]
+fn protocol_ids_rejects_advice_openings() {
+    let input = parse_quote! {
+        #[protocol(ids = crate::ids)]
+        #[relation(Producer)]
+        struct Demo<C> {
+            #[opening(trusted_advice)]
+            advice: C,
+        }
+    };
+    assert!(expand_output(input).is_err());
+}
+
+#[test]
+fn protocol_ids_rejects_duplicate_attributes() {
+    let input = parse_quote! {
+        #[protocol(ids = crate::ids)]
+        #[protocol(jolt)]
+        #[relation(Producer)]
+        struct Demo<C> {
+            #[opening(Value)]
+            value: C,
+        }
+    };
+    assert!(expand_output(input).is_err());
+}

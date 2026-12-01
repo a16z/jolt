@@ -19,7 +19,7 @@
 //! ## `#[derive(OutputClaims)]`
 //!
 //! For a relation's *produced*-claim struct. Requires a struct-level
-//! `#[relation(RelationVariant)]` (the owning `JoltRelationId`) when the struct
+//! `#[relation(RelationVariant)]` naming the producing relation when the struct
 //! has leaf opening fields. Each field is either a leaf opening (annotated with
 //! `#[opening(..)]`) or a nested aggregate (no annotation; its type must also
 //! implement `OutputClaims`). An `Option<C>` leaf is a *conditional* opening: it
@@ -65,8 +65,8 @@
 //! field `F` directly (challenges carry no opening point, so there is no opening
 //! *cell* / `GetValue` indirection — field values are read directly). Each field
 //! carries `#[challenge(SubEnum::Variant)]` naming a challenge sub-enum *unit*
-//! variant; the resolved id is `JoltChallengeId::from(SubEnum::Variant)` (relying
-//! on the `From<SubEnum> for JoltChallengeId` impls). Every field is a scalar `F`
+//! variant; the selected namespace supplies `ChallengeId::from(SubEnum::Variant)`
+//! through its `From<SubEnum>` impls. Every field is a scalar `F`
 //! (one drawn Fiat-Shamir scalar). A `Vec<F>` field is rejected (challenge sub-enum
 //! variants are unit, so there is no indexed id), and an `Option<F>` field is
 //! rejected (no relation draws a conditional challenge, and the `draw_challenges`
@@ -79,13 +79,29 @@
 //! ## `#[protocol(..)]` (all three derives)
 //!
 //! Selects the protocol id namespace the emitted impls resolve against. The
-//! claim traits are generic over their id type (`OutputClaims<F, O>`,
-//! `InputClaims<F, O>`, `SumcheckChallenges<F, C>`, defaulting to the jolt ids),
-//! so each namespace is one more instantiation, not a new trait. Absent, the
-//! namespace is `jolt` (`JoltOpeningId` / `JoltChallengeId` / ..); with
-//! `#[protocol(field_inline)]` the impls target the field-inline id family
-//! (`FieldInlineOpeningId` / `FieldInlineChallengeId` / ..). Advice openings are
-//! a jolt-protocol concept and are rejected under any other namespace.
+//! claim traits are generic over their id type. The derives use the Jolt ids by
+//! default or with `#[protocol(jolt)]`. Use `#[protocol(field_inline)]` for the
+//! field-inline ids. Use `#[protocol(ids = some::path)]` to name a module that
+//! resolves at the derive site. Only the Jolt namespace supports advice openings.
+//!
+//! For a custom module, define the items that the deriving struct uses.
+//!
+//! - `OpeningId: PartialEq + Debug` is a struct with accessible fields
+//!   `polynomial: PolynomialId` and `relation: RelationId`. The derives build it
+//!   with a struct literal and match it to get the index of a `Vec` leaf.
+//!   Distinct opening cells within one resolver must have distinct `OpeningId`s.
+//! - `RelationId` has a variant for each `#[relation(Rel)]` and `from = Rel`.
+//! - `PolynomialId::Virtual` wraps a `VirtualPolynomial` variant, and
+//!   `PolynomialId::Committed` wraps a `CommittedPolynomial` variant. Use the
+//!   variant arity from the field grammar above.
+//! - `ChallengeId: PartialEq` implements `From<S>` for the type `S` of each
+//!   path named by a field's `#[challenge(..)]`. Distinct challenge fields within
+//!   one resolver must convert to distinct `ChallengeId`s, including when their
+//!   source types `S` differ.
+//!
+//! Using these structs as a relation's claims additionally requires the id
+//! bounds and composite conversions of
+//! `jolt_verifier::stages::relations::ConcreteSumcheck`.
 
 // In the jolt-verifier runtime closure: stricter panic and unsafe discipline
 // than the workspace lints (specs/verifier-closure-lints.md).
@@ -111,8 +127,8 @@ use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::quote;
 use syn::{
-    parse_macro_input, Attribute, Data, DeriveInput, Error, Field, Fields, GenericParam, Generics,
-    Ident, Path, Result, Type,
+    parse::ParseStream, parse_macro_input, Attribute, Data, DeriveInput, Error, Field, Fields,
+    GenericParam, Generics, Ident, Path, Result, Token, Type,
 };
 
 /// Owning relation comes from the struct-level `#[relation(..)]`.
@@ -144,10 +160,13 @@ pub fn derive_sumcheck_challenges(input: TokenStream) -> TokenStream {
 }
 
 /// The protocol id namespace the emitted impls resolve against. Each namespace
-/// names the id-family types of one `jolt_claims::protocols::*` module; the
-/// derives stay a single implementation instantiated per namespace.
+/// names the id-family types of one module; the derives stay a single
+/// implementation instantiated per namespace.
 struct Namespace {
     opening_id: TokenStream2,
+    /// The struct or struct-variant path of a polynomial opening, with fields
+    /// `polynomial` and `relation`.
+    polynomial_opening: TokenStream2,
     polynomial_id: TokenStream2,
     relation_id: TokenStream2,
     virtual_polynomial: TokenStream2,
@@ -161,6 +180,7 @@ impl Namespace {
         let module = quote!(::jolt_claims::protocols::jolt);
         Self {
             opening_id: quote!(#module::JoltOpeningId),
+            polynomial_opening: quote!(#module::JoltOpeningId::Polynomial),
             polynomial_id: quote!(#module::JoltPolynomialId),
             relation_id: quote!(#module::JoltRelationId),
             virtual_polynomial: quote!(#module::JoltVirtualPolynomial),
@@ -174,6 +194,7 @@ impl Namespace {
         let module = quote!(::jolt_claims::protocols::field_inline);
         Self {
             opening_id: quote!(#module::FieldInlineOpeningId),
+            polynomial_opening: quote!(#module::FieldInlineOpeningId::Polynomial),
             polynomial_id: quote!(#module::FieldInlinePolynomialId),
             relation_id: quote!(#module::FieldInlineRelationId),
             virtual_polynomial: quote!(#module::FieldInlineVirtualPolynomial),
@@ -182,33 +203,55 @@ impl Namespace {
             allows_advice: false,
         }
     }
+
+    fn custom(path: &Path) -> Self {
+        Self {
+            opening_id: quote!(#path::OpeningId),
+            polynomial_opening: quote!(#path::OpeningId),
+            polynomial_id: quote!(#path::PolynomialId),
+            relation_id: quote!(#path::RelationId),
+            virtual_polynomial: quote!(#path::VirtualPolynomial),
+            committed_polynomial: quote!(#path::CommittedPolynomial),
+            challenge_id: quote!(#path::ChallengeId),
+            allows_advice: false,
+        }
+    }
 }
 
 fn parse_namespace(attrs: &[Attribute]) -> Result<Namespace> {
-    let mut selected: Option<(Ident, Namespace)> = None;
-    for attr in attrs {
-        if attr.path().is_ident("protocol") {
-            if selected.is_some() {
-                return Err(Error::new_spanned(
-                    attr,
-                    "duplicate #[protocol(..)] attribute",
-                ));
-            }
-            let ident = attr.parse_args::<Ident>()?;
-            let namespace = match ident.to_string().as_str() {
-                "jolt" => Namespace::jolt(),
-                "field_inline" => Namespace::field_inline(),
-                other => {
-                    return Err(Error::new_spanned(
-                        &ident,
-                        format!("unknown protocol namespace `{other}` (expected `jolt` or `field_inline`)"),
-                    ));
-                }
-            };
-            selected = Some((ident, namespace));
+    let mut selected = None;
+    for attr in attrs.iter().filter(|attr| attr.path().is_ident("protocol")) {
+        if selected.is_some() {
+            return Err(Error::new_spanned(
+                attr,
+                "duplicate #[protocol(..)] attribute",
+            ));
         }
+        selected = Some(attr.parse_args_with(|input: ParseStream<'_>| {
+            let ident = input.parse::<Ident>()?;
+            match ident.to_string().as_str() {
+                "jolt" => Ok(Namespace::jolt()),
+                "field_inline" => Ok(Namespace::field_inline()),
+                "ids" => {
+                    let _: Token![=] = input.parse().map_err(|_| {
+                        Error::new(ident.span(), "expected `ids = <path>` in #[protocol(..)]")
+                    })?;
+                    let path = Path::parse_mod_style(input)
+                        .map_err(|error| Error::new(error.span(), "expected a module path after `ids =`"))?;
+                    Ok(Namespace::custom(&path))
+                }
+                other if input.peek(Token![=]) => Err(Error::new(
+                    ident.span(),
+                    format!("unknown protocol key `{other}` (expected `ids`)"),
+                )),
+                other => Err(Error::new(
+                    ident.span(),
+                    format!("unknown protocol namespace `{other}` (expected `jolt`, `field_inline`, or `ids = <path>`)"),
+                )),
+            }
+        })?);
     }
-    Ok(selected.map_or_else(Namespace::jolt, |(_, namespace)| namespace))
+    Ok(selected.unwrap_or_else(Namespace::jolt))
 }
 
 enum LeafKind {
@@ -454,6 +497,7 @@ fn id_expr(
     index: Option<TokenStream2>,
 ) -> TokenStream2 {
     let opening_id = &ns.opening_id;
+    let polynomial_opening = &ns.polynomial_opening;
     let polynomial_id = &ns.polynomial_id;
     let relation_id = &ns.relation_id;
     let virtual_polynomial = &ns.virtual_polynomial;
@@ -471,7 +515,7 @@ fn id_expr(
                 (None, Some(payload)) => quote!(#virtual_polynomial::#variant(#payload)),
                 (None, None) => quote!(#virtual_polynomial::#variant),
             };
-            quote!(#opening_id::Polynomial { polynomial: #polynomial_id::Virtual(#polynomial), relation: #rel })
+            quote!(#polynomial_opening { polynomial: #polynomial_id::Virtual(#polynomial), relation: #rel })
         }
         LeafKind::Committed(variant) => {
             let polynomial = if let Some(index) = index {
@@ -479,7 +523,7 @@ fn id_expr(
             } else {
                 quote!(#committed_polynomial::#variant)
             };
-            quote!(#opening_id::Polynomial { polynomial: #polynomial_id::Committed(#polynomial), relation: #rel })
+            quote!(#polynomial_opening { polynomial: #polynomial_id::Committed(#polynomial), relation: #rel })
         }
         LeafKind::TrustedAdvice => quote!(#opening_id::TrustedAdvice { relation: #rel }),
         LeafKind::UntrustedAdvice => quote!(#opening_id::UntrustedAdvice { relation: #rel }),
