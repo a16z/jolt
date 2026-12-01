@@ -8,8 +8,8 @@
 //! word, so the step keeps the transcript word aligned. The step protects the
 //! verifier messages that follow it, up to the next prover message.
 //!
-//! The prover scans candidate nonces in increasing order, on the calling
-//! thread, against an owned copy of the sponge state: the oracle of
+//! The prover finds the least valid nonce against an owned copy of the
+//! public sponge state: the oracle of
 //! [`ProverTranscript::verifier_message_oracle`], shaped like spongefish's
 //! (arkworks-rs/spongefish#306). Spongefish 0.8.0 exposes that state only
 //! under its `yolocrypto` feature, so the search is behind this crate's
@@ -28,6 +28,9 @@
 //! [`ProverTranscript::verifier_message_oracle`]: crate::ProverTranscript::verifier_message_oracle
 
 use crate::MAX_POW_BITS;
+
+#[cfg(feature = "prover-grinding")]
+mod search;
 
 /// Bytes squeezed for a proof-of-work check: one word.
 pub(crate) const CHECK_BYTES: usize = 8;
@@ -98,16 +101,24 @@ impl SpongePow {
     }
 
     /// The least nonce whose absorbed word makes `oracle`'s next
-    /// [`CHECK_BYTES`] bytes pass the check, scanning in increasing order on
-    /// the calling thread. `None` if no nonce up to `last_nonce` passes.
+    /// [`CHECK_BYTES`] bytes pass the check. `None` if no nonce up to
+    /// `last_nonce` passes.
     #[cfg(feature = "prover-grinding")]
     pub(crate) fn search(self, oracle: impl Fn(&[u8], &mut [u8])) -> Option<u64> {
-        let mut check = [0u8; CHECK_BYTES];
-        (0..=self.last_nonce()).find(|&nonce| {
-            oracle(&nonce_word(nonce), &mut check);
-            self.accepts(&check)
-        })
+        search::search(self, &|nonce| check_candidate(&oracle, nonce))
     }
+
+    #[cfg(all(feature = "prover-grinding", feature = "parallel"))]
+    pub(crate) fn search_parallel(self, oracle: impl Fn(&[u8], &mut [u8]) + Sync) -> Option<u64> {
+        search::search_parallel(self, &|nonce| check_candidate(&oracle, nonce))
+    }
+}
+
+#[cfg(feature = "prover-grinding")]
+fn check_candidate(oracle: &impl Fn(&[u8], &mut [u8]), nonce: u64) -> [u8; CHECK_BYTES] {
+    let mut check = [0; CHECK_BYTES];
+    oracle(&nonce_word(nonce), &mut check);
+    check
 }
 
 /// The canonical LEB128 encoding of a `u64`: seven bits per byte, least

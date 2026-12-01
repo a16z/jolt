@@ -202,10 +202,16 @@ The layout of one proof-of-work step:
 - The nonce protects the challenges drawn right after it, up to the next
   absorbed message.
 
-The prover tries nonces in increasing order. It tests each one against a copy
-of the public sponge state, so a failed attempt leaves the transcript
-unchanged. The search runs only under the `prover-grinding` feature, which
-`jolt-prover` enables and verifier-only builds leave off.
+The prover returns the least passing nonce. Each trial uses a copy of the
+public sponge state and leaves the transcript unchanged. The search requires
+the `prover-grinding` feature. A verifier-only Dory build can omit this
+feature. Akita builds enable it through their dependency on the Akita
+prover. In either case, verification checks the supplied nonce.
+
+With the optional `parallel` feature, Jolt's stage and sumcheck provers can
+use Rayon for sufficiently large searches on targets with native 64-bit
+atomics. Callers with a `Sync` sponge can also use
+`ParallelProverTranscript` to search in parallel.
 
 Protocols that carry no nonces check their challenge set when they start:
 they refuse a field whose challenges would need proof of work at any loss up

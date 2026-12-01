@@ -24,6 +24,12 @@ impl DuplexSpongeInterface for ExternalSponge {
     }
 
     fn squeeze(&mut self, output: &mut [u8]) -> &mut Self {
+        #[cfg(all(
+            feature = "prover-grinding",
+            feature = "parallel",
+            target_has_atomic = "64"
+        ))]
+        workers::record_squeeze();
         let _ = self.0.squeeze(output);
         self
     }
@@ -127,4 +133,197 @@ fn verifier_prices_work_from_each_proofs_modulus() {
         assert!(challenge.0 < prime);
         VerifierTranscript::check_eof(verifier).unwrap();
     }
+}
+
+#[cfg(all(feature = "prover-grinding", feature = "parallel"))]
+#[test]
+fn external_sponge_parallel_grind_matches_sequential() {
+    use jolt_transcript::{ParallelProverTranscript, Transcript};
+    use rayon::ThreadPoolBuilder;
+
+    let sequential = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+    let parallel = ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+    let session = protocol_tag(b"jolt/external-sponge-pow-test");
+    let statement = [0x42u8; 32];
+
+    for prefix in [&[][..], &[0x57; 8], &[0x81; 136]] {
+        for bits in [4, 10, 13] {
+            let grind = |parallel| {
+                let mut prover = prover_transcript::<ExternalSponge>(&session, &statement);
+                let _: [u8; 8] = prover.verifier_message();
+                prover.append_bytes(prefix);
+                if parallel {
+                    prover.grind_parallel(bits).unwrap();
+                } else {
+                    prover.grind(bits).unwrap();
+                }
+                let narg = prover.narg_string().to_vec();
+                let next: [u8; 16] = prover.verifier_message();
+                (narg, next)
+            };
+            let (narg, next) = parallel.install(|| grind(true));
+            assert_eq!(sequential.install(|| grind(false)), (narg.clone(), next));
+
+            let mut verifier = verifier_transcript::<ExternalSponge>(&session, &statement, &narg);
+            let _: [u8; 8] = verifier.verifier_message();
+            verifier.append_bytes(prefix);
+            VerifierTranscript::check_grind(&mut verifier, bits).unwrap();
+            assert_eq!(verifier.verifier_message::<[u8; 16]>(), next);
+            VerifierTranscript::check_eof(verifier).unwrap();
+
+            let commitment = BytesMsg(b"commitment");
+            let grind_public = |parallel| {
+                let mut prover = prover_transcript::<ExternalSponge>(&session, &statement);
+                let _: [u8; 8] = prover.verifier_message();
+                prover.append_bytes(prefix);
+                prover.send(&commitment);
+                let narg_len = prover.narg_string().len();
+                let nonce = if parallel {
+                    FieldTranscript::<Challenge>::grind_public_nonce(&mut prover, bits).unwrap()
+                } else {
+                    prover.public_grind(bits).unwrap()
+                };
+                assert!(nonce.is_some());
+                assert_eq!(prover.narg_string().len(), narg_len);
+                let next: [u8; 16] = prover.verifier_message();
+                (nonce, prover.narg_string().to_vec(), next)
+            };
+            let (nonce, narg, next) = parallel.install(|| grind_public(true));
+            assert_eq!(
+                sequential.install(|| grind_public(false)),
+                (nonce, narg.clone(), next)
+            );
+
+            let mut verifier = verifier_transcript::<ExternalSponge>(&session, &statement, &narg);
+            let _: [u8; 8] = verifier.verifier_message();
+            verifier.append_bytes(prefix);
+            assert_eq!(
+                verifier.prover_message::<BytesMsg>().unwrap().as_slice(),
+                commitment.as_slice()
+            );
+            verifier.check_public_grind(bits, nonce).unwrap();
+            assert_eq!(verifier.verifier_message::<[u8; 16]>(), next);
+            VerifierTranscript::check_eof(verifier).unwrap();
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "prover-grinding",
+    feature = "parallel",
+    target_has_atomic = "64"
+))]
+mod workers {
+    use super::{protocol_tag, prover_transcript, Challenge, ExternalSponge, FieldTranscript};
+    use rayon::ThreadPoolBuilder;
+    use std::cell::OnceCell;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
+
+    #[derive(Default)]
+    struct SqueezeWorkers {
+        seen: Mutex<u8>,
+        changed: Condvar,
+    }
+
+    thread_local! {
+        static WORKERS: OnceCell<Arc<SqueezeWorkers>> = const { OnceCell::new() };
+    }
+
+    pub(super) fn record_squeeze() {
+        WORKERS.with(|workers| {
+            let Some(workers) = workers.get() else {
+                return;
+            };
+            let mut seen = workers.seen.lock().unwrap();
+            let first = *seen == 0;
+            *seen |= 1 << rayon::current_thread_index().unwrap();
+            if first {
+                // Require a second worker before the first trial can finish
+                // and the caller can replay the winning nonce.
+                let (seen, _) = workers
+                    .changed
+                    .wait_timeout_while(seen, Duration::from_secs(5), |seen| seen.count_ones() < 2)
+                    .unwrap();
+                let multiple_workers = seen.count_ones() > 1;
+                drop(seen);
+                assert!(
+                    multiple_workers,
+                    "no second worker entered the nonce search"
+                );
+            } else {
+                workers.changed.notify_one();
+            }
+        });
+    }
+
+    #[test]
+    fn field_grind_squeezes_on_multiple_workers() {
+        let workers = Arc::new(SqueezeWorkers::default());
+        let pool_workers = Arc::clone(&workers);
+        let pool = ThreadPoolBuilder::new()
+            .num_threads(4)
+            .start_handler(move |_| {
+                WORKERS.with(|workers| {
+                    assert!(workers.set(Arc::clone(&pool_workers)).is_ok());
+                });
+            })
+            .build()
+            .unwrap();
+        let session = protocol_tag(b"jolt/field-pow-workers");
+        let mut prover = prover_transcript::<ExternalSponge>(&session, &[0x42u8; 32]);
+        let nonce = pool
+            .install(|| FieldTranscript::<Challenge>::grind_public_nonce(&mut prover, 13).unwrap());
+        assert!(nonce.is_some());
+        assert_ne!(*workers.seen.lock().unwrap(), 0, "no nonce trial observed");
+    }
+}
+
+#[cfg(all(feature = "prover-grinding", feature = "parallel"))]
+#[test]
+fn non_sync_sponge_can_send_and_grind() {
+    use jolt_transcript::{ProverInit, ProverState, Transcript};
+    use std::cell::RefCell;
+
+    #[derive(Clone)]
+    struct LocalSponge(RefCell<ExternalSponge>);
+
+    impl DuplexSpongeInterface for LocalSponge {
+        type U = u8;
+
+        fn absorb(&mut self, input: &[u8]) -> &mut Self {
+            let _ = self.0.get_mut().absorb(input);
+            self
+        }
+
+        fn squeeze(&mut self, output: &mut [u8]) -> &mut Self {
+            let _ = self.0.get_mut().squeeze(output);
+            self
+        }
+    }
+
+    impl DuplexSpongeInit for LocalSponge {
+        fn init(session_id: &[u8; 32]) -> Self {
+            Self(RefCell::new(ExternalSponge::init(session_id)))
+        }
+    }
+
+    let session = protocol_tag(b"jolt/local-sponge-pow-test");
+    let statement = [0x42u8; 32];
+    let message = BytesMsg(b"commitment");
+    let bits = 10;
+    let mut prover = ProverState::<LocalSponge>::init(&session, &statement);
+    prover.send(&message);
+    prover.grind(bits).unwrap();
+    let nonce = prover.public_grind(bits).unwrap();
+
+    let mut verifier =
+        verifier_transcript::<LocalSponge>(&session, &statement, prover.narg_string());
+    assert_eq!(
+        verifier.prover_message::<BytesMsg>().unwrap().as_slice(),
+        message.as_slice()
+    );
+    verifier.check_grind(bits).unwrap();
+    verifier.check_public_grind(bits, nonce).unwrap();
+    verifier.check_eof().unwrap();
 }

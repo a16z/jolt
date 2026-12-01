@@ -107,6 +107,31 @@ pub trait ProverTranscript: Transcript {
     fn public_grind(&mut self, bits: u32) -> Result<Option<u64>, VerificationError>;
 }
 
+/// Parallel proof-of-work search for transcripts with a `Sync` public sponge.
+///
+/// The parallel methods select the same least nonce as the serial methods.
+/// They use a sequential search for small difficulties, when worker threads
+/// are unavailable, or on targets without native 64-bit atomics. Outside a
+/// Rayon pool, they use a separate cached pool. If its first startup fails,
+/// later calls outside Rayon use serial search as well.
+///
+/// Each trial must replay independently from a cloned public sponge and
+/// produce the same bytes on any worker.
+#[cfg(all(feature = "prover-grinding", feature = "parallel"))]
+pub trait ParallelProverTranscript: ProverTranscript {
+    /// Run [`ProverTranscript::grind`] with a parallel nonce search when possible.
+    ///
+    /// # Errors
+    /// As [`ProverTranscript::grind`].
+    fn grind_parallel(&mut self, bits: u32) -> Result<(), VerificationError>;
+
+    /// Run [`ProverTranscript::public_grind`] with a parallel nonce search when possible.
+    ///
+    /// # Errors
+    /// As [`ProverTranscript::public_grind`].
+    fn public_grind_parallel(&mut self, bits: u32) -> Result<Option<u64>, VerificationError>;
+}
+
 /// A prover transcript that a prover builds itself, bound to the same
 /// instance its verifier binds: from the session and the public statement, as
 /// `prover_transcript` does under the `prover-entropy` feature.
@@ -185,46 +210,109 @@ where
 
     #[cfg(feature = "prover-grinding")]
     fn verifier_message_oracle(&self) -> impl Fn(&[u8], &mut [u8]) + Clone + use<H, R> {
-        let snapshot = self.duplex_sponge_state.clone();
-        move |candidate, output| {
-            let mut sponge = snapshot.clone();
-            let _ = sponge.absorb(candidate);
-            let _ = sponge.squeeze(output);
-        }
+        prepared_oracle(self.duplex_sponge_state.clone())
     }
 
     #[cfg(feature = "prover-grinding")]
     fn grind(&mut self, bits: u32) -> Result<(), VerificationError> {
-        if bits == 0 {
-            return Ok(());
-        }
-        let pow = SpongePow::new(bits).ok_or(VerificationError)?;
-        let nonce = pow
-            .search(self.verifier_message_oracle())
-            .ok_or(VerificationError)?;
-        ProverState::prover_message_with(
-            self,
-            &nonce,
-            |&nonce| nonce_word(nonce),
-            |&nonce, narg| narg.extend_from_slice(Leb128::new(nonce).as_bytes()),
-        );
-        if pow.accepts(&self.squeeze_array::<CHECK_BYTES>()) {
-            Ok(())
-        } else {
-            Err(VerificationError)
-        }
+        grind_with(self, bits, |pow, sponge| {
+            pow.search(prepared_oracle(sponge))
+        })
     }
 
     #[cfg(feature = "prover-grinding")]
     fn public_grind(&mut self, bits: u32) -> Result<Option<u64>, VerificationError> {
-        if bits == 0 {
-            return Ok(None);
-        }
-        let pow = SpongePow::new(bits).ok_or(VerificationError)?;
-        let nonce = pow
-            .search(self.verifier_message_oracle())
-            .ok_or(VerificationError)?;
-        self.check_public_grind(bits, Some(nonce))?;
-        Ok(Some(nonce))
+        public_grind_with(self, bits, |pow, sponge| {
+            pow.search(prepared_oracle(sponge))
+        })
     }
+}
+
+#[cfg(all(feature = "prover-grinding", feature = "parallel"))]
+impl<H, R> ParallelProverTranscript for ProverState<H, R>
+where
+    H: DuplexSpongeInterface<U = u8> + Sync,
+    R: DuplexSpongeInit<U = u8> + Send,
+{
+    fn grind_parallel(&mut self, bits: u32) -> Result<(), VerificationError> {
+        grind_with(self, bits, |pow, sponge| {
+            pow.search_parallel(prepared_oracle(sponge))
+        })
+    }
+
+    fn public_grind_parallel(&mut self, bits: u32) -> Result<Option<u64>, VerificationError> {
+        public_grind_parallel(self, bits)
+    }
+}
+
+#[cfg(all(feature = "prover-grinding", feature = "parallel"))]
+pub(crate) fn public_grind_parallel<H, R>(
+    prover: &mut ProverState<H, R>,
+    bits: u32,
+) -> Result<Option<u64>, VerificationError>
+where
+    H: DuplexSpongeInterface<U = u8> + Sync,
+    R: DuplexSpongeInit<U = u8>,
+{
+    public_grind_with(prover, bits, |pow, sponge| {
+        pow.search_parallel(prepared_oracle(sponge))
+    })
+}
+
+#[cfg(feature = "prover-grinding")]
+fn prepared_oracle<H: DuplexSpongeInterface<U = u8>>(
+    prepared: H,
+) -> impl Fn(&[u8], &mut [u8]) + Clone + use<H> {
+    move |candidate, output| {
+        let mut sponge = prepared.clone();
+        let _ = sponge.absorb(candidate);
+        let _ = sponge.squeeze(output);
+    }
+}
+
+#[cfg(feature = "prover-grinding")]
+fn grind_with<H, R>(
+    prover: &mut ProverState<H, R>,
+    bits: u32,
+    search: impl FnOnce(SpongePow, H) -> Option<u64>,
+) -> Result<(), VerificationError>
+where
+    H: DuplexSpongeInterface<U = u8>,
+    R: DuplexSpongeInit<U = u8> + Send,
+{
+    if bits == 0 {
+        return Ok(());
+    }
+    let pow = SpongePow::new(bits).ok_or(VerificationError)?;
+    let nonce = search(pow, prover.duplex_sponge_state.clone()).ok_or(VerificationError)?;
+    ProverState::prover_message_with(
+        prover,
+        &nonce,
+        |&nonce| nonce_word(nonce),
+        |&nonce, narg| narg.extend_from_slice(Leb128::new(nonce).as_bytes()),
+    );
+    if pow.accepts(&prover.squeeze_array::<CHECK_BYTES>()) {
+        Ok(())
+    } else {
+        Err(VerificationError)
+    }
+}
+
+#[cfg(feature = "prover-grinding")]
+fn public_grind_with<H, R>(
+    prover: &mut ProverState<H, R>,
+    bits: u32,
+    search: impl FnOnce(SpongePow, H) -> Option<u64>,
+) -> Result<Option<u64>, VerificationError>
+where
+    H: DuplexSpongeInterface<U = u8>,
+    R: DuplexSpongeInit<U = u8>,
+{
+    if bits == 0 {
+        return Ok(None);
+    }
+    let pow = SpongePow::new(bits).ok_or(VerificationError)?;
+    let nonce = search(pow, prover.duplex_sponge_state.clone()).ok_or(VerificationError)?;
+    prover.check_public_grind(bits, Some(nonce))?;
+    Ok(Some(nonce))
 }

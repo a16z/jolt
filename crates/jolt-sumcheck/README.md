@@ -6,7 +6,8 @@ pool. Its default feature set is empty.
 
 ## Features
 
-- `parallel`: parallel polynomial operations.
+- `parallel` enables parallel polynomial operations. With `prover` also
+  enabled, each round can use worker threads for its nonce search.
 - `prover`: the prove side — the batched round loop, the recorders' rounds
   and the per-round proof-of-work search. The search copies the sponge state,
   which needs spongefish's `yolocrypto` feature, so verifier builds leave

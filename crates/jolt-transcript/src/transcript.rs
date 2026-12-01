@@ -36,6 +36,10 @@ use spongefish::{
 use crate::challenge::message_bytes;
 use crate::codec::{word_padding, AlignedBytes, BytesMsg, INLINE_BYTES, WORD_BYTES};
 use crate::pow::{nonce_word, SpongePow, CHECK_BYTES};
+#[cfg(all(feature = "prover-grinding", feature = "parallel"))]
+use crate::prover::public_grind_parallel;
+#[cfg(feature = "prover-grinding")]
+use crate::ProverTranscript;
 use crate::{ChallengeCodec, ChallengeSetSize, UniformBytes};
 use sealed::{Sealed, SealedField};
 
@@ -69,6 +73,15 @@ pub(crate) mod sealed {
         /// Tape length for an admitted draw, including when decoding fails.
         #[cfg(feature = "test-utils")]
         fn draw_bytes(len: usize) -> Result<usize, VerificationError>;
+
+        /// Runs the prover's worker-enabled search if this is a prover.
+        #[cfg(all(feature = "prover-grinding", feature = "parallel"))]
+        fn grind_public_nonce_with_workers(
+            &mut self,
+            _bits: u32,
+        ) -> Option<Result<Option<u64>, VerificationError>> {
+            None
+        }
     }
 }
 
@@ -231,6 +244,28 @@ impl Encoding for WordAligned<'_> {
 /// }
 /// ```
 pub trait FieldTranscript<F>: Transcript + SealedField<F> {
+    /// Grinds a public nonce before drawing a field challenge. Selects the
+    /// same least nonce and replays it as in [`ProverTranscript::public_grind`].
+    ///
+    /// With the `parallel` feature, sufficiently large searches use the
+    /// current Rayon pool or a separate cached pool for callers outside Rayon.
+    /// If startup of the cached pool fails, subsequent calls outside Rayon
+    /// also search serially.
+    ///
+    /// # Errors
+    /// As [`ProverTranscript::public_grind`].
+    #[cfg(feature = "prover-grinding")]
+    fn grind_public_nonce(&mut self, bits: u32) -> Result<Option<u64>, VerificationError>
+    where
+        Self: ProverTranscript,
+    {
+        #[cfg(feature = "parallel")]
+        if let Some(result) = self.grind_public_nonce_with_workers(bits) {
+            return result;
+        }
+        self.public_grind(bits)
+    }
+
     /// Size of the set every challenge is drawn from: the codec's
     /// [`challenge_set_size`](ChallengeCodec::challenge_set_size). Prices the
     /// proof of work before a challenge ([`grind_bits_for_loss`]).
@@ -372,6 +407,14 @@ where
     #[cfg(feature = "test-utils")]
     fn draw_bytes(len: usize) -> Result<usize, VerificationError> {
         message_bytes::<F>(len)
+    }
+
+    #[cfg(all(feature = "prover-grinding", feature = "parallel"))]
+    fn grind_public_nonce_with_workers(
+        &mut self,
+        bits: u32,
+    ) -> Option<Result<Option<u64>, VerificationError>> {
+        Some(public_grind_parallel(self, bits))
     }
 }
 

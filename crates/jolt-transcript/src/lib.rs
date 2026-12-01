@@ -74,6 +74,8 @@ pub use grind_bits::{
 #[cfg(feature = "transcript-poseidon")]
 pub use poseidon::PoseidonSponge;
 pub use private::PrivateChannel;
+#[cfg(all(feature = "prover-grinding", feature = "parallel"))]
+pub use prover::ParallelProverTranscript;
 #[cfg(feature = "prover-coins")]
 pub use prover::{OwnedCoins, ProverCoins};
 pub use prover::{ProverInit, ProverTranscript};
