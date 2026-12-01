@@ -14,7 +14,7 @@
 //!
 //! # Polynomial Types
 //!
-//! - [`Polynomial<F: Field>`]: Full evaluation table as `Vec<F>`, with in-place binding and arithmetic
+//! - [`Polynomial`] over a [`PolyField`]: Full evaluation table with in-place binding and arithmetic
 //! - [`Polynomial<T>`] (compact): When `T` is a small primitive (`bool`, `u8`, etc.), stores
 //!   evaluations natively and promotes to field on demand (up to 32x memory reduction)
 //! - [`EqPolynomial`]: Equality polynomial `eq(x, r)`, materialized via bottom-up doubling
@@ -58,12 +58,15 @@
     clippy::wildcard_enum_match_arm
 )]
 
+use jolt_field::{Field, MaybeAllocative, WithAccumulator};
+
 mod binding;
 mod compressed_univariate;
 mod dense;
 mod eq;
 mod eq_plus_one;
 mod evaluation_claim;
+mod fold;
 mod identity;
 pub mod lagrange;
 mod lt;
@@ -77,13 +80,14 @@ mod univariate;
 
 pub use binding::BindingOrder;
 pub use compressed_univariate::{eval_round_wire, CompressedPoly, WireFormat};
-pub use dense::{bind_prefix_in_place, bind_prefix_rows_in_place, Polynomial};
+pub use dense::{bind_prefix_in_place, bind_prefix_rows_in_place, DenseBatchBindError, Polynomial};
 pub use eq::{
     boolean_bits_msb, boolean_index_msb, boolean_point_msb, eq_index, eq_index_msb, try_eq_mle,
     EqPolynomial,
 };
 pub use eq_plus_one::{EqPlusOnePolynomial, EqPlusOnePrefixSuffix};
 pub use evaluation_claim::EvaluationClaim;
+pub use fold::{fold_adjacent, DenseFoldError, DenseFoldPlan};
 pub use identity::{IdentityPolynomial, OperandPolynomial, OperandSide};
 pub use lt::LtPolynomial;
 pub use mle::{
@@ -95,8 +99,20 @@ pub use omitted_constant::OmittedConstantPoly;
 pub use one_hot::{OneHotIndexOrder, OneHotPolynomial};
 pub use point::{Endianness, Point, PointLike, PointRef, HIGH_TO_LOW, LOW_TO_HIGH};
 pub use split_eq::{
-    GruenRound, GruenRoundMut, GruenSplitEqPolynomial, PreparedLinearRecovery, TensorEqTable,
+    gruen_mul_linear, gruen_recover_endpoint, GruenRound, GruenRoundMut, GruenSplitEqPolynomial,
+    PreparedLinearRecovery, TensorEqTable,
 };
 pub use univariate::{UnivariatePoly, UnivariatePolynomial};
 
 pub use eq::alloc::{AllocationCause, Budget, EqAlloc, EqTableError, Global};
+
+/// Scalar field with accumulator support and heap visitation when enabled.
+///
+/// For fields with a runtime modulus, all operands, identities, and arithmetic
+/// in an operation must use the same field instance for the entire operation,
+/// on every participating thread. If the modulus is thread-local, run the
+/// operation in a Rayon pool whose workers are initialized with that modulus,
+/// or build without the `parallel` feature and set the modulus on the calling thread.
+pub trait PolyField: Field + WithAccumulator + MaybeAllocative {}
+
+impl<T: Field + WithAccumulator + MaybeAllocative> PolyField for T {}
