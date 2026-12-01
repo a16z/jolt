@@ -14,45 +14,55 @@
 //! its three base-field coefficients only when the accumulator is finalized.
 
 mod accumulator;
+mod butterfly;
 mod embed;
 mod f128;
 mod f192;
 mod f64;
 mod f8;
+mod reduction;
 mod scalar;
 
-#[cfg(any(
-    all(target_arch = "aarch64", target_feature = "aes"),
-    all(target_arch = "x86_64", target_feature = "pclmulqdq")
-))]
+#[cfg(binary_clmul)]
 mod kernels;
-#[cfg(any(
-    test,
-    not(any(
-        all(target_arch = "aarch64", target_feature = "aes"),
-        all(target_arch = "x86_64", target_feature = "pclmulqdq")
-    ))
-))]
+#[cfg(any(test, not(binary_clmul)))]
 mod portable;
+#[cfg(binary_clmul)]
+mod word;
 
-#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+// build.rs derives the `binary_*` cfgs from Cargo's view of the target
+// features, which omits flags passed to rustc other than through RUSTFLAGS.
+// The `arch` SAFETY comments cite those cfgs for the instructions they
+// enable; this guard is what makes each cfg imply its rustc features.
+// rustdoc reads RUSTDOCFLAGS instead and is exempt: it emits no code for this
+// crate, and doctests link the rustc-built library, which this guard checks.
+#[cfg(all(
+    not(any(doc, doctest)),
+    any(
+        all(binary_arm_pmull, not(target_feature = "aes")),
+        all(binary_x86_clmul, not(target_feature = "pclmulqdq")),
+        all(binary_x86_gfni, not(target_feature = "gfni")),
+        all(
+            binary_x86_vpclmul,
+            not(all(target_feature = "avx2", target_feature = "vpclmulqdq"))
+        ),
+    )
+))]
+compile_error!("binary_* cfgs disagree with rustc target features; set them through RUSTFLAGS");
+
+#[cfg(binary_arm_pmull)]
 #[path = "arch/aarch64.rs"]
 mod arch;
-#[cfg(all(target_arch = "x86_64", target_feature = "pclmulqdq"))]
+#[cfg(binary_x86_clmul)]
 #[path = "arch/x86_64.rs"]
 mod arch;
 
-#[cfg(any(
-    all(target_arch = "aarch64", target_feature = "aes"),
-    all(target_arch = "x86_64", target_feature = "pclmulqdq")
-))]
+#[cfg(binary_clmul)]
 use kernels as arithmetic;
-#[cfg(not(any(
-    all(target_arch = "aarch64", target_feature = "aes"),
-    all(target_arch = "x86_64", target_feature = "pclmulqdq")
-)))]
+#[cfg(not(binary_clmul))]
 use portable as arithmetic;
 
+pub use accumulator::F128Accumulator;
 pub use f128::F128;
 pub use f192::F192;
 pub use f64::F64;
