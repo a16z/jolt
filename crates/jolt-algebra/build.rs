@@ -65,6 +65,31 @@ fn require_fp64_registered_target() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Names the binary-field carry-less backends once, from the target (not host) cfg.
+fn emit_binary_backend_cfgs() -> Result<(), Box<dyn Error>> {
+    let arch = env::var("CARGO_CFG_TARGET_ARCH")?;
+    let features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
+    let has = |feature: &str| features.split(',').any(|enabled| enabled == feature);
+    let arm_pmull = arch == "aarch64" && has("aes");
+    let x86_clmul = arch == "x86_64" && has("pclmulqdq");
+    for (name, enabled) in [
+        ("binary_arm_pmull", arm_pmull),
+        ("binary_x86_clmul", x86_clmul),
+        ("binary_clmul", arm_pmull || x86_clmul),
+        ("binary_x86_gfni", x86_clmul && has("gfni")),
+        (
+            "binary_x86_vpclmul",
+            x86_clmul && has("avx2") && has("vpclmulqdq"),
+        ),
+    ] {
+        println!("cargo::rustc-check-cfg=cfg({name})");
+        if enabled {
+            println!("cargo::rustc-cfg={name}");
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=../../proofs/hol-light/fp64-certified-builds.json");
     println!("cargo:rerun-if-changed=../../scripts/fp64_certified_matrix.py");
@@ -103,6 +128,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     ] {
         println!("cargo:rerun-if-env-changed={variable}");
     }
+    emit_binary_backend_cfgs()?;
     for architecture in ["aarch64", "x86_64"] {
         let asm_dir = Path::new("asm").join(architecture);
         let mut files = vec![

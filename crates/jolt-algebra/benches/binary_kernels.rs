@@ -1,3 +1,7 @@
+#[cfg(feature = "f128-external-mul")]
+#[path = "../tests/support/f128_external_mul.rs"]
+mod f128_external_mul;
+
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 use jolt_algebra::{
     Accumulator, ExtField, Field, NaiveAccumulator, WithAccumulator, F128, F192, F64,
@@ -60,6 +64,11 @@ fn bench_accumulators<F: Field + WithAccumulator>(c: &mut Criterion, name: &str)
 }
 
 fn binary_kernels(c: &mut Criterion) {
+    let f128_group = if cfg!(feature = "f128-external-mul") {
+        "F128 (external test provider)"
+    } else {
+        "F128"
+    };
     let a64 = F64::from_raw(0xfedc_ba98_7654_3210);
     let b64 = F64::from_raw(0x89ab_cdef_0123_4567);
     let a128 = F128::from_raw(0x8123_4567_89ab_cdef_fedc_ba98_7654_3210);
@@ -76,10 +85,10 @@ fn binary_kernels(c: &mut Criterion) {
     ];
 
     bench_accumulators::<F64>(c, "F64");
-    bench_accumulators::<F128>(c, "F128");
+    bench_accumulators::<F128>(c, f128_group);
     bench_accumulators::<F192>(c, "F192");
     bench_field(c, "F64", a64, b64);
-    bench_field(c, "F128", a128, b128);
+    bench_field(c, f128_group, a128, b128);
     bench_field(
         c,
         "F192",
