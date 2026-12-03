@@ -1,6 +1,9 @@
 use super::EqPolynomial;
-use crate::{eq_index, Budget, PointRef, TensorEqTable};
-use jolt_field::{impl_ring_ops, Field, Fr, Ring};
+use crate::{
+    eq_index, Budget, EqPlusOnePolynomial, LtPolynomial, MultilinearPoly, OneHotPolynomial,
+    PointRef, Polynomial, TensorEqTable,
+};
+use jolt_field::{impl_ring_ops, Field, Fr, NaiveAccumulator, Ring, WithAccumulator};
 use jolt_utils::alloc::{try_zeroed_vec, zeroed_vec, ZeroAllocError};
 use num_traits::Zero;
 use rand_core::RngCore;
@@ -8,8 +11,10 @@ use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::num::NonZeroU8;
 
 /// This field's representation deliberately forbids all-zero bytes.
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct NonZeroRepr {
+    #[cfg_attr(feature = "allocative", allocative(skip))]
     tag: NonZeroU8,
     value: Fr,
 }
@@ -68,6 +73,13 @@ impl Field for NonZeroRepr {
     }
 }
 
+impl WithAccumulator for NonZeroRepr {
+    type SumAccumulator = NaiveAccumulator<Self>;
+    type Accumulator = NaiveAccumulator<Self>;
+    type SmallScalarAccumulator = NaiveAccumulator<Self>;
+    type SignedProductAccumulator = NaiveAccumulator<Self>;
+}
+
 fn generic_callers<F: Field>(r: &[F]) {
     let point = PointRef::low_to_high(r);
     let table = EqPolynomial::<F>::evals_parallel(&point, None);
@@ -99,6 +111,31 @@ fn non_marker_fields_initialize_values_safely() {
     assert!(NonZeroRepr::try_zeroed_vec(usize::MAX).is_err());
     generic_callers(&[NonZeroRepr::from_u64(2), NonZeroRepr::from_u64(3)]);
     generic_callers::<NonZeroRepr>(&[]);
+}
+
+#[test]
+fn polynomial_tables_use_the_fields_zero_representation() {
+    let zero = NonZeroRepr::zero();
+    let one = NonZeroRepr::from_u64(1);
+    let two = NonZeroRepr::from_u64(2);
+    let three = NonZeroRepr::from_u64(3);
+
+    let (eq, successor) = EqPlusOnePolynomial::evals(&[one, zero], None);
+    assert_eq!(eq, [zero, zero, one, zero]);
+    assert_eq!(successor, [zero, zero, zero, one]);
+    assert_eq!(
+        LtPolynomial::evaluations(&[one, zero]),
+        [one, one, zero, zero]
+    );
+
+    let one_hot = OneHotPolynomial::new(2, vec![Some(1), None]);
+    assert_eq!(
+        MultilinearPoly::<NonZeroRepr>::to_dense(&one_hot).as_ref(),
+        [zero, one, zero, zero]
+    );
+    assert_eq!(one_hot.fold_rows(&[two, three], 1), [zero, two]);
+    let dense = Polynomial::new(vec![one, two, zero, three]);
+    assert_eq!(dense.fold_rows(&[two, one], 1), [two, two + two + three]);
 }
 
 #[test]
