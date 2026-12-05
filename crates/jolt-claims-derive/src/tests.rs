@@ -304,3 +304,32 @@ fn protocol_ids_rejects_duplicate_attributes() {
     };
     assert!(expand_output(input).is_err());
 }
+
+#[test]
+fn claims_runtime_rejects_duplicate_paths() {
+    expect_output_error(
+        parse_quote! {
+            #[claims(crate = "crate::runtime")]
+            #[claims(crate = "::jolt_protocol_traits::claims")]
+            #[relation(Producer)]
+            struct Demo<C> {
+                #[opening(Value)]
+                value: C,
+            }
+        },
+        "duplicate #[claims(..)] attribute",
+    );
+}
+
+#[test]
+fn claims_runtime_requires_a_module_path_string() {
+    for override_attr in [
+        parse_quote!(#[claims(module = "crate::runtime")]),
+        parse_quote!(#[claims(crate = crate::runtime)]),
+        parse_quote!(#[claims(crate = "crate::runtime<u64>")]),
+    ] {
+        let mut input = representative_output_struct();
+        input.attrs.push(override_attr);
+        assert!(expand_output(input).is_err());
+    }
+}

@@ -55,6 +55,18 @@ impl<F, O, P, C> Expr<F, O, P, C> {
     pub fn is_zero(&self) -> bool {
         self.terms.is_empty()
     }
+
+    /// Visit referenced opening ids in term and factor order, including repeats.
+    /// This lets callers inspect the openings without rebuilding the expression.
+    pub fn openings(&self) -> impl Iterator<Item = &O> {
+        self.terms
+            .iter()
+            .flat_map(|term| &term.factors)
+            .filter_map(|factor| match factor {
+                Source::Opening(id) => Some(id),
+                Source::Challenge(_) | Source::Derived(_) => None,
+            })
+    }
 }
 
 impl<F: Ring, O, P, C> Expr<F, O, P, C> {
@@ -166,18 +178,21 @@ impl<F: Ring, O: Copy, P: Copy, C: Copy> Expr<F, O, P, C> {
     }
 }
 
+/// Refer to a polynomial opening by id when building a claim expression.
 pub fn opening<F: Ring, O, P, C>(id: impl Into<O>) -> Expr<F, O, P, C> {
     Expr {
         terms: vec![Term::source(Source::Opening(id.into()))],
     }
 }
 
+/// Refer to a transcript challenge by id when building a claim expression.
 pub fn challenge<F: Ring, O, P, C>(id: impl Into<C>) -> Expr<F, O, P, C> {
     Expr {
         terms: vec![Term::source(Source::Challenge(id.into()))],
     }
 }
 
+/// Refer to a deterministic scalar by id when building a claim expression.
 pub fn derived<F: Ring, O, P, C>(id: impl Into<P>) -> Expr<F, O, P, C> {
     Expr {
         terms: vec![Term::source(Source::Derived(id.into()))],
@@ -290,6 +305,18 @@ mod tests {
                 term(2, vec![a, a]),
             ]
         );
+    }
+
+    #[test]
+    fn openings_preserve_order_and_repeats() {
+        let expr: Expr<Fr, Opening, Derived, Challenge> =
+            opening(Opening::B) * challenge(Challenge::Alpha) * opening(Opening::A)
+                + derived(Derived::Offset) * opening(Opening::B);
+
+        assert!(expr
+            .openings()
+            .copied()
+            .eq([Opening::B, Opening::A, Opening::B]));
     }
 
     #[test]

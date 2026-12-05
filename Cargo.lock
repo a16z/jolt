@@ -3445,13 +3445,12 @@ version = "0.1.0"
 dependencies = [
  "allocative",
  "bincode 2.0.1",
- "derive_more",
  "jolt-claim-expr",
- "jolt-claims-derive",
  "jolt-field",
  "jolt-lookup-tables",
  "jolt-openings",
  "jolt-poly",
+ "jolt-protocol-traits",
  "jolt-r1cs",
  "jolt-riscv",
  "jolt-transcript",
@@ -3949,6 +3948,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "jolt-protocol-traits"
+version = "0.1.0"
+dependencies = [
+ "allocative",
+ "bincode 2.0.1",
+ "derive_more",
+ "jolt-claim-expr",
+ "jolt-claims-derive",
+ "jolt-field",
+ "jolt-openings",
+ "jolt-riscv",
+ "jolt-verifier-derive",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "jolt-prover"
 version = "0.1.0"
 dependencies = [
@@ -4167,6 +4183,7 @@ dependencies = [
  "jolt-openings",
  "jolt-poly",
  "jolt-program",
+ "jolt-protocol-traits",
  "jolt-prover",
  "jolt-riscv",
  "jolt-sumcheck",

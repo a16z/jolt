@@ -13,8 +13,6 @@ pub mod lattice;
 pub mod relations;
 mod unbatched;
 
-mod ids;
-
 pub use geometry::{
     claim_reductions::advice::AdviceClaimReductionLayout,
     claim_reductions::bytecode::BytecodeClaimReductionLayout,
@@ -29,7 +27,7 @@ pub use geometry::{
     },
     error::{JoltFormulaDimensionsError, PointGeometryError},
 };
-pub use ids::{
+pub use jolt_protocol_traits::ids::jolt::{
     AdviceClaimReductionPublic, BooleanityChallenge, BooleanityPublic,
     BytecodeClaimReductionChallenge, BytecodeClaimReductionPublic, BytecodeReadRafChallenge,
     BytecodeReadRafPublic, HammingWeightClaimReductionChallenge, HammingWeightClaimReductionPublic,

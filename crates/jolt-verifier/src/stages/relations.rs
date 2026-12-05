@@ -1,24 +1,15 @@
 //! Shared per-relation opening-claim plumbing.
 //!
-//! The claim data model (the `OutputClaims`/`InputClaims` resolvers) lives in
-//! `jolt-claims` and is re-exported here so existing
-//! `crate::stages::relations::{..}` paths keep resolving. Those traits are
-//! implemented by `#[derive(OutputClaims)]` / `#[derive(InputClaims)]` (crate
-//! `jolt-claims-derive`) on each relation's cell-generic claim struct: the value
-//! resolver on the `F` cell and the opening-point accessors on the `Vec<F>` cell.
-//! This makes the canonical opening **order** and **count** a single-sourced
-//! consequence of a struct's field declaration order.
-//!
-//! Transcript I/O stays here: [`OutputAppend::append_openings`] is a thin
-//! verifier-side consumer of [`OutputClaims::opening_values`], so `jolt-claims`
-//! stays transcript-free while the Fiat-Shamir order remains single-sourced.
+//! The claim contracts in `jolt-protocol-traits` define canonical opening order
+//! from the field declarations of each relation's claim struct.
+//! [`OutputAppend::append_openings`] uses that order for transcript absorption.
 
-pub use jolt_claims::{InputClaims, OutputClaims, SumcheckChallenges};
+pub use jolt_protocol_traits::claims::{InputClaims, OutputClaims, SumcheckChallenges};
 
 /// `#[derive(SumcheckBatch)]` generates a stage's aggregate claim types from a
 /// struct of [`ConcreteSumcheck`] instances; re-exported here alongside the
 /// per-relation claim plumbing it composes. See `specs/sumcheck-batch-derive.md`.
-pub use jolt_verifier_derive::SumcheckBatch;
+pub use jolt_protocol_traits::relations::SumcheckBatch;
 
 use core::any::TypeId;
 use core::fmt::Debug;
@@ -28,8 +19,8 @@ use jolt_claims::protocols::field_inline::{
     FieldInlineChallengeId, FieldInlineDerivedId, FieldInlineOpeningId,
 };
 use jolt_claims::protocols::jolt::{JoltChallengeId, JoltDerivedId, JoltOpeningId};
-use jolt_claims::SymbolicSumcheck;
 use jolt_field::JoltField;
+use jolt_protocol_traits::expr::{Expr, SymbolicSumcheck};
 use jolt_sumcheck::SumcheckError;
 use jolt_transcript::{FieldTranscript, PrivateChannel};
 
@@ -39,7 +30,7 @@ use crate::VerifierError;
 /// Re-exported for the `#[derive(SumcheckBatch)]`-generated batch-wide alias
 /// resolver, whose closure is typed at the composite id so members from any
 /// protocol family can chain into it.
-pub use jolt_claims::protocols::composed::ComposedOpeningId;
+pub use jolt_protocol_traits::ids::composed::ComposedOpeningId;
 
 mod native_id {
     use core::any::TypeId;
@@ -61,10 +52,8 @@ use native_id::NativeId;
 /// Transcript-side companion to [`OutputClaims`]: append a relation's produced
 /// openings to the Fiat-Shamir transcript in canonical order.
 ///
-/// This lives in `jolt-verifier` (not `jolt-claims`) because it needs a
-/// `Transcript`; `jolt-claims` stays transcript-free. It is a blanket extension
-/// over every `OutputClaims` implementor, so the Fiat-Shamir order is
-/// single-sourced by [`OutputClaims::opening_values`] and cannot disagree with it.
+/// The blanket implementation uses [`OutputClaims::opening_values`] to keep
+/// transcript absorption in the claim struct's canonical order.
 pub trait OutputAppend<F: JoltField>: OutputClaims<F> {
     /// Append every produced opening to the transcript in canonical
     /// ([`OutputClaims::opening_values`]) order. This is the Fiat-Shamir order
@@ -109,6 +98,9 @@ pub type OpeningIdOf<F, S> = <SymbolicOf<F, S> as SymbolicSumcheck>::OpeningId;
 pub type DerivedIdOf<F, S> = <SymbolicOf<F, S> as SymbolicSumcheck>::DerivedId;
 /// A [`ConcreteSumcheck`]'s challenge-id type, projected through its symbolic relation.
 pub type ChallengeIdOf<F, S> = <SymbolicOf<F, S> as SymbolicSumcheck>::ChallengeId;
+/// The expression type a concrete relation can store and reuse to list output openings.
+pub type ConcreteOutputExpr<F, S> =
+    Expr<F, OpeningIdOf<F, S>, DerivedIdOf<F, S>, ChallengeIdOf<F, S>>;
 
 /// A single sumcheck instance, driven identically by the prover (while producing
 /// its proof) and the verifier (after checking it).
@@ -257,6 +249,14 @@ where
         Vec::new()
     }
 
+    /// Returns a stored output expression to reuse when listing wire openings.
+    /// Build it from the instance's [`Self::symbolic`] relation at construction.
+    /// The verifier trusts it to list the same ids as
+    /// [`SymbolicSumcheck::expected_output_openings`].
+    fn cached_output_expression(&self) -> Option<&ConcreteOutputExpr<F, Self>> {
+        None
+    }
+
     /// The opening ids this instance absorbs into the transcript (and commits in
     /// ZK): the output-`Expr`-referenced set minus the aliased openings (absorbed
     /// once via their canonical source). The generated `output_claim_count` sums
@@ -268,7 +268,10 @@ where
     where
         Self: Sized,
     {
-        let mut openings = self.symbolic().expected_output_openings::<F>();
+        let mut openings = match self.cached_output_expression() {
+            Some(output) => output.openings().copied().collect(),
+            None => self.symbolic().expected_output_openings::<F>(),
+        };
         for (aliased, _) in Self::aliased_output_openings() {
             let _ = openings.remove(&aliased);
         }
@@ -1413,9 +1416,10 @@ mod sumcheck_batch_derive_tests {
 #[expect(clippy::unwrap_used)]
 mod begin_batch_tests {
     use core::marker::PhantomData;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::draw_recording::{record, TranscriptEvent};
-    use super::{ConcreteSumcheck, SumcheckInputPoints, SumcheckOutputPoints};
+    use super::{ConcreteOutputExpr, ConcreteSumcheck, SumcheckInputPoints, SumcheckOutputPoints};
     use crate::stages::stage5::{InstructionReadRaf, RegistersValEvaluation};
     use crate::VerifierError;
     use jolt_claims::protocols::jolt::geometry::dimensions::{
@@ -1468,6 +1472,55 @@ mod begin_batch_tests {
             left_lookup_operand: fr(3),
             right_lookup_operand: fr(5),
         }
+    }
+
+    #[derive(Clone)]
+    struct CachedReadRaf<'a> {
+        relation: &'a InstructionReadRaf<Fr>,
+        output: JoltExpr<Fr>,
+        visited_symbolic: &'a AtomicBool,
+    }
+
+    impl ConcreteSumcheck<Fr> for CachedReadRaf<'_> {
+        type Symbolic = <InstructionReadRaf<Fr> as ConcreteSumcheck<Fr>>::Symbolic;
+
+        fn symbolic(&self) -> &Self::Symbolic {
+            self.visited_symbolic.store(true, Ordering::Relaxed);
+            self.relation.symbolic()
+        }
+
+        fn cached_output_expression(&self) -> Option<&ConcreteOutputExpr<Fr, Self>> {
+            Some(&self.output)
+        }
+
+        fn derive_opening_points(
+            &self,
+            sumcheck_point: &[Fr],
+            input_points: &SumcheckInputPoints<Fr, Self>,
+        ) -> Result<SumcheckOutputPoints<Fr, Self>, VerifierError> {
+            self.relation
+                .derive_opening_points(sumcheck_point, input_points)
+        }
+    }
+
+    #[test]
+    fn cached_and_uncached_wire_output_openings_have_the_same_order() {
+        let fixtures = fixture(false);
+        let relation = &fixtures.instruction_read_raf;
+        let visited_symbolic = AtomicBool::new(false);
+        let cached = CachedReadRaf {
+            relation,
+            output: relation.symbolic().output_expression(),
+            visited_symbolic: &visited_symbolic,
+        };
+
+        let uncached_openings = relation.wire_output_openings();
+        assert!(uncached_openings.len() > 1);
+        assert!(cached
+            .wire_output_openings()
+            .into_iter()
+            .eq(uncached_openings));
+        assert!(!visited_symbolic.load(Ordering::Relaxed));
     }
 
     #[test]

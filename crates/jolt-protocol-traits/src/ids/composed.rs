@@ -1,5 +1,7 @@
-use crate::protocols::field_inline::FieldInlineOpeningId;
-use crate::protocols::jolt::JoltOpeningId;
+//! Identifiers for resolving openings and reporting diagnostics across relation families.
+
+use super::field_inline::{FieldInlineChallengeId, FieldInlineDerivedId, FieldInlineOpeningId};
+use super::jolt::{JoltChallengeId, JoltDerivedId, JoltOpeningId};
 
 /// An id in a protocol family defined outside Jolt.
 ///
@@ -33,6 +35,7 @@ pub struct ExternalId {
     pub index: u64,
 }
 
+/// Identifies an opening in a batch that combines relations from multiple families.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ComposedOpeningId {
     Jolt(JoltOpeningId),
@@ -77,6 +80,48 @@ impl TryFrom<ComposedOpeningId> for FieldInlineOpeningId {
             ComposedOpeningId::FieldInline(id) => Ok(id),
             ComposedOpeningId::Jolt(_) | ComposedOpeningId::External(_) => Err(id),
         }
+    }
+}
+
+/// Identifies a derived value in verifier diagnostics across relation families.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum VerifierDerivedId {
+    Jolt(JoltDerivedId),
+    FieldInline(FieldInlineDerivedId),
+    /// A derived value from a family that follows the [`ExternalId`] contract.
+    External(ExternalId),
+}
+
+impl From<JoltDerivedId> for VerifierDerivedId {
+    fn from(id: JoltDerivedId) -> Self {
+        Self::Jolt(id)
+    }
+}
+
+impl From<FieldInlineDerivedId> for VerifierDerivedId {
+    fn from(id: FieldInlineDerivedId) -> Self {
+        Self::FieldInline(id)
+    }
+}
+
+/// Identifies a transcript challenge in verifier diagnostics across relation families.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum VerifierChallengeId {
+    Jolt(JoltChallengeId),
+    FieldInline(FieldInlineChallengeId),
+    /// A challenge from a family that follows the [`ExternalId`] contract.
+    External(ExternalId),
+}
+
+impl From<JoltChallengeId> for VerifierChallengeId {
+    fn from(id: JoltChallengeId) -> Self {
+        Self::Jolt(id)
+    }
+}
+
+impl From<FieldInlineChallengeId> for VerifierChallengeId {
+    fn from(id: FieldInlineChallengeId) -> Self {
+        Self::FieldInline(id)
     }
 }
 

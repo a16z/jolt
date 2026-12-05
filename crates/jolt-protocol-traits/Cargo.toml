@@ -1,0 +1,31 @@
+[package]
+name = "jolt-protocol-traits"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Shared claim and identifier contracts for sumcheck relations"
+
+[lints]
+workspace = true
+
+[features]
+# Heap profiling for claim types and advice identifiers.
+allocative = ["dep:allocative"]
+# Opt-in identifiers for relation tests.
+test-utils = []
+
+[dependencies]
+allocative = { workspace = true, optional = true }
+derive_more.workspace = true
+jolt-claim-expr.workspace = true
+jolt-claims-derive.workspace = true
+jolt-field.workspace = true
+jolt-openings.workspace = true
+jolt-riscv = { workspace = true, features = ["serialization"] }
+jolt-verifier-derive.workspace = true
+serde = { workspace = true, features = ["derive"] }
+thiserror.workspace = true
+
+[dev-dependencies]
+bincode.workspace = true
+jolt-field = { workspace = true, features = ["bn254"] }
