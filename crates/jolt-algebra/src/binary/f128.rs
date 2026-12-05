@@ -1,6 +1,6 @@
 use super::accumulator::F128Accumulator;
 use super::reduction::MODULUS128;
-use super::{arithmetic, inverse};
+use super::{arithmetic, f128_backend, inverse};
 use crate::{CanonicalBytes, CanonicalEncoding, Field, Ring, WithAccumulator};
 #[cfg(feature = "allocative")]
 use allocative::Allocative;
@@ -124,7 +124,7 @@ impl F128 {
                     ]
                     .into_iter()
                     .all(|(a, b, expected)| {
-                        arithmetic::multiply128(a, b) == expected
+                        f128_backend::multiply128(a, b) == expected
                             && external_multiply(a, b) == expected
                     })
                 }),
@@ -133,7 +133,7 @@ impl F128 {
             Self(external_multiply(self.0, other.0))
         }
         #[cfg(not(feature = "f128-external-mul"))]
-        Self(arithmetic::multiply128(self.0, other.0))
+        Self(f128_backend::multiply128(self.0, other.0))
     }
 
     /// Embeds polynomial coefficients, distinct from the integer ring map.
@@ -161,7 +161,7 @@ impl F128 {
     pub fn mul_word(self, word: u64) -> Self {
         #[cfg(feature = "binary-mul-count")]
         Self::count_product(2);
-        Self(arithmetic::multiply128_word(self.0, word))
+        Self(f128_backend::multiply128_word(self.0, word))
     }
 
     fn add_coefficients(self, rhs: Self) -> Self {
@@ -189,7 +189,7 @@ crate::impl_ring_ops!(impl[] F128 {
 impl Ring for F128 {
     #[inline]
     fn square(&self) -> Self {
-        Self(arithmetic::square128(self.0))
+        Self(f128_backend::square128(self.0))
     }
 
     fn from_u64(v: u64) -> Self {

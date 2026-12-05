@@ -8,15 +8,16 @@
 //! embeds into `F64` and `F128` by sending x to the smallest raw root of
 //! x^8 + x^4 + x^3 + x + 1; the `F192` embedding lifts through `F64`.
 //!
-//! `F64`, `F128`, and `F192` defer reduction through `WithAccumulator`:
-//! products accumulate by XOR in fixed-width polynomial state with no term
-//! limit. `F192` folds the extension modulus before accumulating and reduces
-//! its three base-field coefficients only when the accumulator is finalized.
+//! `F64` and `F128` use `WithAccumulator` to XOR wide products and defer
+//! reduction. `F192` folds the extension modulus before accumulating and
+//! reduces its three base-field coefficients when the accumulator is finalized.
+//! With `xgf128` on RV64, `F128` accumulates reduced products with `FMACC128`.
 
 mod accumulator;
 mod butterfly;
 mod embed;
 mod f128;
+mod f128_backend;
 mod f192;
 mod f64;
 mod f8;

@@ -1,5 +1,6 @@
 use super::arch::NativeWord;
 use super::reduction::TAPS128;
+pub(super) use super::scalar::merge128;
 use super::word::Word;
 
 pub(super) type Unreduced64 = <NativeWord as Word>::Unreduced64;

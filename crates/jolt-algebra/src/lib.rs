@@ -53,6 +53,9 @@
 //!   packed, and the conditional-parallelism helpers in
 //!   `solinas::parallel`).
 //! - `binary` — the binary-field backend, off by default.
+//! - `xgf128` uses RV64 guest instructions for `F128` multiplication,
+//!   squaring, and product accumulation. Enable it on guests that implement
+//!   `FMUL128` and `FMACC128`. On RV64 it is incompatible with `f128-external-mul`.
 //! - `f128-external-mul` enables a linked provider for `F128`'s `Mul` and
 //!   `MulAssign`. Define `#[unsafe(no_mangle)] pub extern "Rust" fn
 //!   __jolt_f128_mul(a: u128, b: u128) -> u128` exactly once in each executable

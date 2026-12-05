@@ -16,7 +16,14 @@ pub(super) const MODULUS8: u8 = 0x1b;
 
 /// Reduces a 256-bit carry-less product `low + high * x^128` modulo the
 /// `F128` polynomial by shifts and XORs.
-#[cfg(any(test, not(binary_clmul), binary_x86_gfni))]
+#[cfg(any(
+    test,
+    binary_x86_gfni,
+    all(
+        not(binary_clmul),
+        not(all(target_arch = "riscv64", feature = "xgf128"))
+    )
+))]
 #[inline]
 pub(super) const fn reduce128([low, high]: [u128; 2]) -> u128 {
     const fn times_taps(high: u128) -> u128 {

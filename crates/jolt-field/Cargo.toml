@@ -19,6 +19,7 @@ default = ["bn254"]
 bn254 = ["jolt-algebra/bn254"]
 solinas = ["jolt-algebra/solinas"]
 binary = ["jolt-algebra/binary"]
+xgf128 = ["jolt-algebra/xgf128"]
 # Host executables linking this feature-enabled library also need the provider
 # if they use F128 multiplication. See jolt-algebra's feature contract.
 f128-external-mul = ["binary", "jolt-algebra/f128-external-mul"]

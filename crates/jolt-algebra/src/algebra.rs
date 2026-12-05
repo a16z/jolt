@@ -491,7 +491,7 @@ pub trait Accumulator: Default + Copy + Send + Sync {
     /// Finalizes: reduces the accumulated value to an element.
     fn reduce(self) -> Self::Element;
 
-    /// Fused multiply-add: `self += a * b` without intermediate reduction.
+    /// Adds the product `a * b` to the accumulator.
     fn fmadd(&mut self, a: Self::Element, b: Self::Element);
 
     /// Fused multiply-add with a `u8` scalar: `self += a * F::from(b)`.
