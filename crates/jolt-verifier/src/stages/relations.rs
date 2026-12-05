@@ -1416,7 +1416,6 @@ mod sumcheck_batch_derive_tests {
 #[expect(clippy::unwrap_used)]
 mod begin_batch_tests {
     use core::marker::PhantomData;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::draw_recording::{record, TranscriptEvent};
     use super::{ConcreteOutputExpr, ConcreteSumcheck, SumcheckInputPoints, SumcheckOutputPoints};
@@ -1478,15 +1477,14 @@ mod begin_batch_tests {
     struct CachedReadRaf<'a> {
         relation: &'a InstructionReadRaf<Fr>,
         output: JoltExpr<Fr>,
-        visited_symbolic: &'a AtomicBool,
     }
 
     impl ConcreteSumcheck<Fr> for CachedReadRaf<'_> {
         type Symbolic = <InstructionReadRaf<Fr> as ConcreteSumcheck<Fr>>::Symbolic;
 
+        #[expect(clippy::panic, reason = "the test requires cached opening discovery")]
         fn symbolic(&self) -> &Self::Symbolic {
-            self.visited_symbolic.store(true, Ordering::Relaxed);
-            self.relation.symbolic()
+            panic!("cached opening discovery called symbolic()")
         }
 
         fn cached_output_expression(&self) -> Option<&ConcreteOutputExpr<Fr, Self>> {
@@ -1507,11 +1505,9 @@ mod begin_batch_tests {
     fn cached_and_uncached_wire_output_openings_have_the_same_order() {
         let fixtures = fixture(false);
         let relation = &fixtures.instruction_read_raf;
-        let visited_symbolic = AtomicBool::new(false);
         let cached = CachedReadRaf {
             relation,
             output: relation.symbolic().output_expression(),
-            visited_symbolic: &visited_symbolic,
         };
 
         let uncached_openings = relation.wire_output_openings();
@@ -1520,7 +1516,6 @@ mod begin_batch_tests {
             .wire_output_openings()
             .into_iter()
             .eq(uncached_openings));
-        assert!(!visited_symbolic.load(Ordering::Relaxed));
     }
 
     #[test]

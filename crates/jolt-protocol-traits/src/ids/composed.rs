@@ -35,7 +35,6 @@ pub struct ExternalId {
     pub index: u64,
 }
 
-/// Identifies an opening in a batch that combines relations from multiple families.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ComposedOpeningId {
     Jolt(JoltOpeningId),

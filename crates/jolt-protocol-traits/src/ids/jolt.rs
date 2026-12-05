@@ -10,7 +10,6 @@ use crate::expr::Expr;
 /// An expression that uses Jolt identifiers for openings and scalar values.
 pub type JoltExpr<F> = Expr<F, JoltOpeningId, JoltDerivedId, JoltChallengeId>;
 
-/// Identifies the Jolt relation that produces an opening.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum JoltRelationId {
     SpartanOuter,
@@ -43,13 +42,11 @@ pub enum JoltRelationId {
     HammingWeightClaimReduction,
 }
 
-/// Names challenges that batch RAM read and write claims.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum RamReadWriteChallenge {
     Gamma,
 }
 
-/// Names derived scalars used to evaluate RAM read and write claims.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum RamReadWritePublic {
     EqCycle,
@@ -59,13 +56,11 @@ pub enum RamReadWritePublic {
     Reserved2(RetiredIdentifier),
 }
 
-/// Names challenges used to fold RAM value checks.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum RamValCheckChallenge {
     Gamma,
 }
 
-/// Names public values used to evaluate the RAM value check.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum RamValCheckPublic {
     LtCyclePlusGamma,
@@ -80,25 +75,21 @@ pub enum RamValCheckPublic {
     InitSelectorProgramImage,
 }
 
-/// Names challenges that batch RAM read-address claims for reduction.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum RamRaClaimReductionChallenge {
     Gamma,
 }
 
-/// Names derived scalars that bind RAM read-address virtualization to its cycle point.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum RamRaVirtualizationPublic {
     EqCycle,
 }
 
-/// Names derived scalars used to evaluate RAM address flags.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum RamRafEvaluationPublic {
     UnmapAddress,
 }
 
-/// Names derived scalars used to compare final RAM with public output.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum RamOutputCheckPublic {
     EqAddress,
@@ -106,7 +97,6 @@ pub enum RamOutputCheckPublic {
     ValIo,
 }
 
-/// Names cycle weights for reducing RAM read-address claims.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum RamRaClaimReductionPublic {
     EqCycleRaf,
@@ -114,13 +104,11 @@ pub enum RamRaClaimReductionPublic {
     EqCycleValCheck,
 }
 
-/// Names challenges used to batch Booleanity claims.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum BooleanityChallenge {
     Gamma,
 }
 
-/// Names derived weights used in the Booleanity expression.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum BooleanityPublic {
     EqAddressCycle,
@@ -130,13 +118,11 @@ pub enum BooleanityPublic {
     },
 }
 
-/// Names challenges used to batch increment claims for reduction.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum IncClaimReductionChallenge {
     Gamma,
 }
 
-/// Names equality weights used to reduce RAM and register increment claims.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum IncClaimReductionPublic {
     EqRamReadWrite,
@@ -145,13 +131,11 @@ pub enum IncClaimReductionPublic {
     EqRegistersValEvaluation,
 }
 
-/// Names challenges used to batch Hamming weight claims for reduction.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum HammingWeightClaimReductionChallenge {
     Gamma,
 }
 
-/// Names derived weights that combine the Hamming weight claims.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum HammingWeightClaimReductionPublic {
     EqBooleanity,
@@ -169,7 +153,6 @@ pub enum HammingWeightClaimReductionPublic {
     GammaPow(usize),
 }
 
-/// Names challenges that fold bytecode lookup claims across stages.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum BytecodeReadRafChallenge {
     Gamma,
@@ -180,7 +163,6 @@ pub enum BytecodeReadRafChallenge {
     Stage5Gamma,
 }
 
-/// Names derived values and weights for the bytecode lookup expression.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum BytecodeReadRafPublic {
     StageValue(usize),
@@ -199,7 +181,6 @@ pub enum BytecodeReadRafPublic {
     },
 }
 
-/// Distinguishes trusted and untrusted advice in opening claims.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 #[cfg_attr(feature = "allocative", derive(::allocative::Allocative))]
 pub enum JoltAdviceKind {
@@ -217,13 +198,11 @@ impl JoltAdviceKind {
     }
 }
 
-/// Names the final scale of each advice claim reduction.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum AdviceClaimReductionPublic {
     FinalScale(JoltAdviceKind),
 }
 
-/// Names the challenge used to fold bytecode claims for reduction.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum BytecodeClaimReductionChallenge {
     Eta,
@@ -233,7 +212,6 @@ pub enum BytecodeClaimReductionChallenge {
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum RetiredIdentifier {}
 
-/// Names derived weights for the reduced bytecode output claim.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum BytecodeClaimReductionPublic {
     // Reserved codec slot; uninhabited and rejected during deserialization.
@@ -241,26 +219,22 @@ pub enum BytecodeClaimReductionPublic {
     OutputWeight,
 }
 
-/// Names the final scale of the program-image claim reduction.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ProgramImageClaimReductionPublic {
     FinalScale,
 }
 
-/// Names challenges that batch Spartan claims at shifted cycle points.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SpartanShiftChallenge {
     Gamma,
 }
 
-/// Names the shifted equality weights in the Spartan shift expression.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SpartanShiftPublic {
     EqPlusOneOuter,
     EqPlusOneProduct,
 }
 
-/// Names derived values used to virtualize the Spartan product claims.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SpartanProductVirtualizationPublic {
     UniskipLagrangeWeight(usize),
@@ -270,7 +244,6 @@ pub enum SpartanProductVirtualizationPublic {
     ClaimedPanic,
 }
 
-/// Names derived values used by the Spartan outer sumcheck.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SpartanOuterPublic {
     /// `LK(τ_high, r₀) · eq(τ_low, ·)` — the uni-skip kernel times the cycle eq.
@@ -286,67 +259,56 @@ pub enum SpartanOuterPublic {
     BzConstant,
 }
 
-/// Names challenges that batch register read and write claims.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum RegistersReadWriteChallenge {
     Gamma,
 }
 
-/// Names derived weights for the register read and write expression.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum RegistersReadWritePublic {
     EqCycle,
 }
 
-/// Names derived values for evaluating register values at the requested cycle.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum RegistersValEvaluationPublic {
     LtCycle,
 }
 
-/// Names challenges used to fold register claims for reduction.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum RegistersClaimReductionChallenge {
     Gamma,
 }
 
-/// Names the weights on the register claims being reduced.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum RegistersClaimReductionPublic {
     EqSpartan,
 }
 
-/// Names challenges used to fold instruction claims for reduction.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum InstructionClaimReductionChallenge {
     Gamma,
 }
 
-/// Names derived values used to reduce instruction claims.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum InstructionClaimReductionPublic {
     EqSpartan,
 }
 
-/// Names challenges used to batch instruction input claims.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum InstructionInputChallenge {
     Gamma,
 }
 
-/// Names derived values used to virtualize instruction input claims.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum InstructionInputPublic {
     EqProduct,
 }
 
-/// Names challenges used to fold instruction lookup claims.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum InstructionReadRafChallenge {
     Gamma,
 }
 
-/// Names derived lookup weights and address-flag values for instruction reads.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum InstructionReadRafPublic {
     EqTableValue(usize),
@@ -354,19 +316,16 @@ pub enum InstructionReadRafPublic {
     EqRafFlag,
 }
 
-/// Names challenges that batch instruction read-address claims for virtualization.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum InstructionRaVirtualizationChallenge {
     Gamma,
 }
 
-/// Names derived weights used to virtualize instruction read-address claims.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum InstructionRaVirtualizationPublic {
     EqCycle,
 }
 
-/// Identifies transcript challenges in Jolt symbolic expressions.
 #[derive(
     Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize, From,
 )]
@@ -390,7 +349,6 @@ pub enum JoltChallengeId {
 
 /// Lattice layouts supply an explicit canonical identifier order; `Ord` is
 /// used only for keyed lookup and does not assign physical slots.
-/// Identifies a Jolt polynomial whose claim is checked against a commitment.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum JoltCommittedPolynomial {
     RdInc,
@@ -409,7 +367,6 @@ pub enum JoltCommittedPolynomial {
     ProgramBytecode,
 }
 
-/// Identifies a Jolt polynomial whose claim is checked by a relation.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum JoltVirtualPolynomial {
     PC,
@@ -465,7 +422,6 @@ pub enum JoltVirtualPolynomial {
     FusedInc,
 }
 
-/// Distinguishes committed and virtual polynomials when naming a Jolt opening.
 #[derive(
     Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize, From,
 )]
@@ -477,7 +433,6 @@ pub enum JoltPolynomialId {
 // Word-aligned so that the verifier's many id moves and comparisons are word
 // operations rather than byte-granular ones, which a zkVM guest pays several
 // trace rows per byte for.
-/// Identifies a Jolt polynomial opening at a relation, including advice openings.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 #[repr(align(8))]
 pub enum JoltOpeningId {
@@ -537,7 +492,6 @@ impl JoltOpeningId {
     }
 }
 
-/// Identifies deterministic scalar inputs to Jolt symbolic expressions.
 #[derive(
     Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize, From,
 )]
