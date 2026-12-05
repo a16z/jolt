@@ -4,6 +4,7 @@ use jolt_field::Field;
 
 use crate::batch::PaddingRule;
 use crate::error::SumcheckError;
+use crate::round_proof::RoundEncoding;
 
 /// The degree bounds of a sumcheck in round order. The verifier checks each
 /// round polynomial against its bound and prices proof of work at that bound.
@@ -14,6 +15,7 @@ use crate::error::SumcheckError;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DegreeSchedule {
     bounds: DegreeBounds,
+    round_encoding: RoundEncoding,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,6 +42,7 @@ impl DegreeSchedule {
     pub fn uniform(num_rounds: usize, degree: usize) -> Self {
         Self {
             bounds: DegreeBounds::Uniform { num_rounds, degree },
+            round_encoding: RoundEncoding::CountPrefixed,
         }
     }
 
@@ -127,6 +130,7 @@ impl DegreeSchedule {
         } else {
             Self {
                 bounds: DegreeBounds::PerRound(degrees),
+                round_encoding: RoundEncoding::CountPrefixed,
             }
         }
     }
@@ -134,8 +138,9 @@ impl DegreeSchedule {
     /// Use the minimum width of one coefficient for compressed clear rounds.
     /// The omitted linear coefficient is recovered from the running claim.
     pub fn into_compressed_widths(self) -> Self {
-        match self.bounds {
-            DegreeBounds::Uniform { num_rounds: 0, .. } => self,
+        let encoding = self.round_encoding;
+        let schedule = match self.bounds {
+            DegreeBounds::Uniform { num_rounds: 0, .. } => return self,
             DegreeBounds::Uniform { num_rounds, degree } => {
                 Self::uniform(num_rounds, degree.max(1))
             }
@@ -145,7 +150,21 @@ impl DegreeSchedule {
                 }
                 Self::from_rounds(degrees, 0)
             }
-        }
+        };
+        schedule.with_round_encoding(encoding)
+    }
+
+    /// Selects the compressed clear round encoding for both proving and
+    /// verification. The verifier must derive the choice from the protocol.
+    pub fn with_round_encoding(mut self, encoding: RoundEncoding) -> Self {
+        self.round_encoding = encoding;
+        self
+    }
+
+    /// Returns the encoding a recorder or verifier uses for compressed clear
+    /// rounds under this schedule.
+    pub fn round_encoding(&self) -> RoundEncoding {
+        self.round_encoding
     }
 
     /// The number of rounds.

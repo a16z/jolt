@@ -9,6 +9,7 @@ description = "Sumcheck protocol types and verification for the Jolt zkVM"
 default = []
 binary = ["jolt-poly/binary", "jolt-field/binary"]
 parallel = [
+  "dep:rayon",
   "jolt-field/parallel",
   "jolt-poly/parallel",
   "jolt-crypto?/parallel",
@@ -34,6 +35,7 @@ jolt-poly = { path = "../jolt-poly", default-features = false }
 jolt-r1cs = { path = "../jolt-r1cs", default-features = false, optional = true }
 jolt-transcript = { path = "../jolt-transcript", default-features = false }
 rand_core = { workspace = true, optional = true }
+rayon = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"] }
 tracing.workspace = true
 thiserror.workspace = true

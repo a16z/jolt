@@ -64,8 +64,55 @@ pub(super) fn check_span(name: &str) {
 #[test]
 fn work_items_and_acknowledgements_enter_their_target_labels() {
     type F = Prime64Offset59;
+    struct InspectLabels(RoundGroupKey);
+    impl RoundScheduler<F> for InspectLabels {
+        fn batch_prove_round(
+            &mut self,
+            work: &mut [RoundWork<'_, F>],
+        ) -> Result<(), SumcheckError<F>> {
+            for item in &*work {
+                assert_eq!(item.degree_bound(), 1);
+                let span = (item.labels().prove)();
+                let name = span.metadata().unwrap().name();
+                match item.target() {
+                    RoundTarget::Group(_) => {
+                        assert!(item.group_key().is_some_and(|key| key == &self.0));
+                        assert_eq!(name, "g::group_round");
+                    }
+                    RoundTarget::Member(_) => {
+                        assert!(item.group_key().is_none());
+                        assert_eq!(name, "m2::prove");
+                    }
+                }
+            }
+            SequentialRounds.batch_prove_round(work)
+        }
+
+        fn batch_finish_rounds(
+            &mut self,
+            work: &mut [FinishWork<'_, F>],
+        ) -> Result<(), SumcheckError<F>> {
+            for item in &*work {
+                let span = (item.labels().finish)();
+                let name = span.metadata().unwrap().name();
+                match item.target() {
+                    RoundTarget::Group(_) => {
+                        assert!(item.group_key().is_some_and(|key| key == &self.0));
+                        assert_eq!(name, "g::group_finish");
+                    }
+                    RoundTarget::Member(_) => {
+                        assert!(item.group_key().is_none());
+                        assert_eq!(name, "m2::finish");
+                    }
+                }
+            }
+            SequentialRounds.batch_finish_rounds(work)
+        }
+    }
+
     let spans = SpanStack::default();
     let (mut owner, mut kernels) = fixture::<F>();
+    let mut scheduler = InspectLabels(owner.key().clone());
     let prelude = affine_prelude([0; 3], [F::one(); 3], 1);
     let member_labels: [RoundLabels; 3] = [
         RoundLabels {
@@ -101,7 +148,7 @@ fn work_items_and_acknowledgements_enter_their_target_labels() {
                     finish: || tracing::info_span!("g::group_finish"),
                 },
             }],
-            &mut SequentialRounds,
+            &mut scheduler,
             &mut ClearSumcheckRecorder::<F>::new(),
             &mut fixed_transcript(F::from_u64(7)),
         )

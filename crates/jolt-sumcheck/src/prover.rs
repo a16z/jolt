@@ -32,7 +32,7 @@ use crate::error::SumcheckError;
 use crate::pow::grind_round;
 use crate::proof::{ClearSumcheckProof, SumcheckProof};
 use crate::recorder::SumcheckRecorder;
-use crate::round_proof::RoundMessage;
+use crate::round_proof::{RoundEncoding, RoundMessage};
 
 mod rounds;
 use rounds::trim_round_polynomial;
@@ -214,6 +214,13 @@ impl<F: Field> WorkTarget<'_, F> {
             Self::Group { first_member, .. } => RoundTarget::Group(*first_member),
         }
     }
+
+    fn group_key(&self) -> Option<&RoundGroupKey> {
+        match self {
+            Self::Member { .. } => None,
+            Self::Group { rounds, .. } => Some(rounds.key()),
+        }
+    }
 }
 
 /// One active target's round request. Each item holds its target and claim
@@ -234,6 +241,7 @@ pub struct RoundWork<'a, F: Field> {
     target: WorkTarget<'a, F>,
     labels: RoundLabels,
     state: &'a mut ClaimState<F>,
+    degree_bound: usize,
     local_round: usize,
     bind: Option<F>,
     message: Option<UnivariatePoly<F>>,
@@ -244,6 +252,7 @@ impl<'a, F: Field> RoundWork<'a, F> {
         target: WorkTarget<'a, F>,
         labels: RoundLabels,
         state: &'a mut ClaimState<F>,
+        degree_bound: usize,
         local_round: usize,
     ) -> Self {
         let bind = state.pending_bind.take();
@@ -251,6 +260,7 @@ impl<'a, F: Field> RoundWork<'a, F> {
             target,
             labels,
             state,
+            degree_bound,
             local_round,
             bind,
             message: None,
@@ -260,6 +270,24 @@ impl<'a, F: Field> RoundWork<'a, F> {
     /// Returns the target assigned by the batch prover.
     pub fn target(&self) -> RoundTarget {
         self.target.id()
+    }
+
+    /// Returns the group key a scheduler can use to look up the assigned
+    /// group's backend state. Individual work has no group key.
+    pub fn group_key(&self) -> Option<&RoundGroupKey> {
+        self.target.group_key()
+    }
+
+    /// Returns the public degree bound the batch enforces for this round,
+    /// which a scheduler can use to size a coefficient buffer.
+    pub fn degree_bound(&self) -> usize {
+        self.degree_bound
+    }
+
+    /// Returns the tracing labels a scheduler can use to instrument work it
+    /// performs outside [`Self::run`].
+    pub fn labels(&self) -> RoundLabels {
+        self.labels
     }
 
     /// Returns the round index within this target's active window.
@@ -337,6 +365,18 @@ impl<F: Field> FinishWork<'_, F> {
     /// Returns the target assigned the final active challenge.
     pub fn target(&self) -> RoundTarget {
         self.target.id()
+    }
+
+    /// Returns the group key a scheduler can use to locate the state for the
+    /// terminal bind. Individual work has no group key.
+    pub fn group_key(&self) -> Option<&RoundGroupKey> {
+        self.target.group_key()
+    }
+
+    /// Returns the tracing labels a scheduler can use to instrument a bind it
+    /// performs outside [`Self::run`].
+    pub fn labels(&self) -> RoundLabels {
+        self.labels
     }
 
     /// Returns the final active challenge.
@@ -645,7 +685,10 @@ where
     if R::PAD_SCHEDULED_ROUNDS {
         degrees.validate_compressed_widths()?;
     }
-    let pad_rounds = R::PAD_SCHEDULED_ROUNDS && !degrees.is_uniform();
+    let encoding = degrees.round_encoding();
+    let pad_rounds = R::PAD_SCHEDULED_ROUNDS
+        && encoding == RoundEncoding::CountPrefixed
+        && !degrees.is_uniform();
     let padding_rule = PaddingRule::for_field();
 
     for (duplicate, group) in groups.iter().enumerate() {
@@ -745,7 +788,12 @@ where
     for (round, degree) in degrees.degrees().enumerate() {
         let _round_span = tracing::info_span!("sumcheck_round", round).entered();
 
-        let mut batched_coefficients = vec![F::zero(); degree + 1];
+        let width = degree + 1;
+        let mut batched_coefficients = Vec::new();
+        batched_coefficients
+            .try_reserve_exact(width)
+            .map_err(|_| SumcheckError::RoundWidthAllocationFailed { width })?;
+        batched_coefficients.resize(width, F::zero());
         let mut work: Vec<RoundWork<'_, F>> = Vec::with_capacity(runs.len() + members.len());
         for run in &mut runs {
             if !run.window.is_active(round) {
@@ -761,6 +809,7 @@ where
                 },
                 run.labels,
                 &mut run.claim,
+                degree,
                 round - run.window.offset,
             ));
         }
@@ -784,6 +833,7 @@ where
                 },
                 member.labels,
                 claim,
+                degree,
                 round - described.offset,
             ));
         }
@@ -802,7 +852,7 @@ where
                 .coefficients()
                 .iter()
                 .enumerate()
-                .skip(degree + 1)
+                .skip(width)
                 .rfind(|(_, coefficient)| !coefficient.is_zero())
                 .map(|(index, _)| index)
             {
@@ -838,7 +888,8 @@ where
             });
         }
 
-        let challenge = recorder.absorb_round(&batched_poly, degree, transcript)?;
+        let challenge =
+            recorder.absorb_round_with_encoding(&batched_poly, degree, encoding, transcript)?;
         running_claim = batched_poly.evaluate(challenge);
         challenges.push(challenge);
 
