@@ -4,7 +4,7 @@ use crate::codec::NargMessage;
 #[cfg(feature = "prover-coins")]
 pub use crate::coins::{OwnedCoins, ProverCoins};
 #[cfg(feature = "prover-grinding")]
-use crate::pow::{nonce_word, Leb128, SpongePow, CHECK_BYTES};
+use crate::pow::{evaluate_on_clone, nonce_word, Leb128, SpongePow, CHECK_BYTES};
 #[cfg(feature = "prover-grinding")]
 use crate::transcript::sealed::Sealed;
 #[cfg(feature = "prover-entropy")]
@@ -263,11 +263,7 @@ where
 fn prepared_oracle<H: DuplexSpongeInterface<U = u8>>(
     prepared: H,
 ) -> impl Fn(&[u8], &mut [u8]) + Clone + use<H> {
-    move |candidate, output| {
-        let mut sponge = prepared.clone();
-        let _ = sponge.absorb(candidate);
-        let _ = sponge.squeeze(output);
-    }
+    move |candidate, output| evaluate_on_clone(&prepared, candidate, output)
 }
 
 #[cfg(feature = "prover-grinding")]

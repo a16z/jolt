@@ -12,6 +12,13 @@
 use sha3::Keccak256;
 #[cfg(not(feature = "keccak256-digests"))]
 use sha3::Sha3_256;
+#[cfg(feature = "test-utils")]
+use std::sync::Arc;
+
+#[cfg(feature = "test-utils")]
+use sha3::digest::{
+    FixedOutput, FixedOutputReset, HashMarker, Output, OutputSizeUser, Reset, Update,
+};
 
 /// The hashes a build can select for its digests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,6 +42,71 @@ pub type DigestHasher = Sha3_256;
 /// The hasher for [`DIGEST_HASH`].
 #[cfg(feature = "keccak256-digests")]
 pub type DigestHasher = Keccak256;
+
+/// The selected digest instrumented so tests can bound hash work with
+/// [`record_digest_work`](crate::record_digest_work).
+#[cfg(feature = "test-utils")]
+#[derive(Default)]
+pub struct CountingDigestHasher {
+    inner: DigestHasher,
+    bytes: u64,
+    scope: Option<Arc<()>>,
+}
+
+#[cfg(feature = "test-utils")]
+impl Clone for CountingDigestHasher {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            bytes: self.bytes,
+            scope: None,
+        }
+    }
+}
+
+#[cfg(feature = "test-utils")]
+impl OutputSizeUser for CountingDigestHasher {
+    type OutputSize = <DigestHasher as OutputSizeUser>::OutputSize;
+}
+
+#[cfg(feature = "test-utils")]
+impl HashMarker for CountingDigestHasher {}
+
+#[cfg(feature = "test-utils")]
+impl Update for CountingDigestHasher {
+    fn update(&mut self, data: &[u8]) {
+        Update::update(&mut self.inner, data);
+        crate::work::record_digest_update(&mut self.scope, self.bytes, data.len() as u64);
+        self.bytes += data.len() as u64;
+    }
+}
+
+#[cfg(feature = "test-utils")]
+impl FixedOutput for CountingDigestHasher {
+    fn finalize_into(mut self, output: &mut Output<Self>) {
+        crate::work::record_finalized_digest(&mut self.scope, self.bytes);
+        FixedOutput::finalize_into(self.inner, output);
+    }
+}
+
+#[cfg(feature = "test-utils")]
+impl Reset for CountingDigestHasher {
+    fn reset(&mut self) {
+        self.inner = DigestHasher::default();
+        self.bytes = 0;
+        self.scope = None;
+    }
+}
+
+#[cfg(feature = "test-utils")]
+impl FixedOutputReset for CountingDigestHasher {
+    fn finalize_into_reset(&mut self, output: &mut Output<Self>) {
+        crate::work::record_finalized_digest(&mut self.scope, self.bytes);
+        FixedOutput::finalize_into(std::mem::take(&mut self.inner), output);
+        self.bytes = 0;
+        self.scope = None;
+    }
+}
 
 #[cfg(test)]
 mod tests {

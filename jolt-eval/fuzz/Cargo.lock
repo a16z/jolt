@@ -1570,6 +1570,7 @@ dependencies = [
  "jolt-field",
  "light-poseidon",
  "rand_core",
+ "serde",
  "sha3",
  "shake",
  "spongefish",

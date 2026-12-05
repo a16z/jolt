@@ -643,6 +643,7 @@ dependencies = [
  "blake2 0.11.0-rc.6",
  "getrandom 0.4.3",
  "jolt-field",
+ "serde",
  "sha3",
  "shake",
  "spongefish",

@@ -6,24 +6,14 @@ use jolt_field::{CanonicalBytes, F8};
 use jolt_transcript::FieldTranscript;
 use jolt_transcript::{
     protocol_tag, prover_transcript, verifier_transcript, Blake2b512, BytesMsg, PoseidonSponge,
-    ProverState, ProverTranscript, VerifierTranscript, MAX_POW_BITS,
+    ProverTranscript, VerifierTranscript, MAX_POW_BITS,
 };
-use spongefish::{instantiations::Keccak, DuplexSpongeInit, DuplexSpongeInterface, VerifierState};
+use spongefish::{instantiations::Keccak, DuplexSpongeInit, DuplexSpongeInterface};
 
-const SESSION: [u8; 32] = protocol_tag(b"jolt/pow/v1");
-const INSTANCE: [u8; 32] = [0x24; 32];
+#[path = "support/pow.rs"]
+mod support;
 
-fn prover() -> ProverState<Keccak> {
-    let mut prover = prover_transcript::<Keccak>(&SESSION, &INSTANCE);
-    prover.send(&BytesMsg(b"before".to_vec()));
-    prover
-}
-
-fn verifier(narg: &[u8]) -> VerifierState<'_, Keccak> {
-    let mut verifier = verifier_transcript::<Keccak>(&SESSION, &INSTANCE, narg);
-    assert_eq!(verifier.prover_message::<BytesMsg>().unwrap().0, b"before");
-    verifier
-}
+use support::{decode, leb128, passes, prover, send_nonce, sponge_checks, verifier, word};
 
 fn bytes(values: &[F8]) -> Vec<u8> {
     let mut out = vec![0u8; values.len()];
@@ -31,49 +21,6 @@ fn bytes(values: &[F8]) -> Vec<u8> {
         value.to_bytes_le(byte);
     }
     out
-}
-
-/// The canonical LEB128 encoding of `value`.
-fn leb128(mut value: u64) -> Vec<u8> {
-    let mut out = Vec::new();
-    loop {
-        let low = (value & 0x7f) as u8;
-        value >>= 7;
-        if value == 0 {
-            out.push(low);
-            return out;
-        }
-        out.push(low | 0x80);
-    }
-}
-
-/// Decodes a LEB128 encoding, without canonicality checks.
-fn decode(encoding: &[u8]) -> u64 {
-    encoding
-        .iter()
-        .rev()
-        .fold(0, |value, byte| (value << 7) | u64::from(byte & 0x7f))
-}
-
-/// The absorbed form of a nonce: one `u64` little-endian word.
-fn word(value: u64) -> [u8; 8] {
-    value.to_le_bytes()
-}
-
-/// The low `bits` bits of the eight little-endian `check` bytes are zero.
-fn passes(bits: u32, check: &[u8]) -> bool {
-    let word: [u8; 8] = check.try_into().unwrap();
-    u64::from_le_bytes(word) & ((1u64 << bits) - 1) == 0
-}
-
-/// Sends `value` as the step does: one prover message, canonical LEB128 in
-/// the NARG string and one `u64` word in the sponge.
-fn send_nonce<H: DuplexSpongeInterface<U = u8>>(prover: &mut ProverState<H>, value: u64) {
-    prover.prover_message_with(
-        &value,
-        |&value| word(value),
-        |&value, narg| narg.extend_from_slice(&leb128(value)),
-    );
 }
 
 /// Rebuilds the step by hand from the layout: the nonce as one prover
@@ -131,100 +78,6 @@ fn layout_matches_the_manual_transcript() {
         for n in [0, 1, 5, 32, 200] {
             manual_check(bits, n);
         }
-    }
-}
-
-fn sponge_prover<H: DuplexSpongeInit<U = u8>>() -> ProverState<H> {
-    let mut prover = prover_transcript::<H>(&SESSION, &INSTANCE);
-    prover.send(&BytesMsg(b"before".to_vec()));
-    prover
-}
-
-fn sponge_verifier<H: DuplexSpongeInit<U = u8>>(narg: &[u8]) -> VerifierState<'_, H> {
-    let mut verifier = verifier_transcript::<H>(&SESSION, &INSTANCE, narg);
-    assert_eq!(verifier.prover_message::<BytesMsg>().unwrap().0, b"before");
-    verifier
-}
-
-/// Runs `check_grind` on `before ‖ nonce ‖ after` and returns the verifier's
-/// result, the bytes it squeezes next and whether the rest still verifies.
-fn verify_nonce<H: DuplexSpongeInit<U = u8>>(
-    prefix: &[u8],
-    nonce: &[u8],
-    bits: u32,
-) -> (bool, [u8; 16], bool) {
-    let mut after = sponge_prover::<H>();
-    after.send(&BytesMsg(b"after".to_vec()));
-    let suffix = &after.narg_string()[prefix.len()..];
-    let narg = [prefix, nonce, suffix].concat();
-    let mut verifier = sponge_verifier::<H>(&narg);
-    let passed = VerifierTranscript::check_grind(&mut verifier, bits).is_ok();
-    let next = verifier.verifier_message::<[u8; 16]>();
-    let rest = verifier
-        .prover_message::<BytesMsg>()
-        .is_ok_and(|message| message.0 == b"after")
-        && verifier.check_eof().is_ok();
-    (passed, next, rest)
-}
-
-/// For each sponge, including Poseidon, which absorbs a length with every
-/// call: the search replays the real send (one absorb of the nonce's word),
-/// the honest nonce round-trips and is the least one, a larger passing nonce
-/// in range is accepted (proof bytes are not unique), and a passing nonce out
-/// of range is rejected and poisons.
-fn sponge_checks<H: DuplexSpongeInit<U = u8>>() {
-    for bits in [1, 2, 9] {
-        let base = sponge_prover::<H>();
-        let prefix = base.narg_string().to_vec();
-        let search = ProverTranscript::verifier_message_oracle(&base);
-        let probe_passes = |value: u64| {
-            let mut check = [0u8; 8];
-            search(&word(value), &mut check);
-            passes(bits, &check)
-        };
-
-        let mut prover = sponge_prover::<H>();
-        ProverTranscript::grind(&mut prover, bits).unwrap();
-        let nonce = prover.narg_string()[prefix.len()..].to_vec();
-        let value = decode(&nonce);
-        assert_eq!(nonce, leb128(value));
-        let challenge = prover.verifier_message::<[u8; 16]>();
-
-        let mut sent = sponge_prover::<H>();
-        send_nonce(&mut sent, value);
-        assert_eq!(sent.narg_string(), prover.narg_string());
-        let mut probed = [0u8; 40];
-        search(&word(value), &mut probed);
-        assert_eq!(sent.verifier_message::<[u8; 40]>(), probed);
-
-        assert_eq!(
-            verify_nonce::<H>(&prefix, &nonce, bits),
-            (true, challenge, true)
-        );
-        for smaller in 0..value {
-            assert!(
-                !probe_passes(smaller),
-                "nonce {smaller} passes at bits {bits}"
-            );
-        }
-        for smaller in [0, value / 2, value.saturating_sub(1)] {
-            if smaller < value {
-                assert!(!verify_nonce::<H>(&prefix, &leb128(smaller), bits).0);
-            }
-        }
-
-        let range = 1u64 << (bits + 7);
-        let larger = (value + 1..range)
-            .find(|&value| probe_passes(value))
-            .unwrap();
-        let (passed, _, rest) = verify_nonce::<H>(&prefix, &leb128(larger), bits);
-        assert!(passed && rest, "bits {bits}");
-
-        let beyond = (range..range * 4)
-            .find(|&value| probe_passes(value))
-            .unwrap();
-        let (passed, _, rest) = verify_nonce::<H>(&prefix, &leb128(beyond), bits);
-        assert!(!passed && !rest, "bits {bits}");
     }
 }
 
@@ -475,4 +328,182 @@ fn public_nonces_past_u32_are_absorbed_as_full_words() {
     assert!(verifier.check_public_grind(25, Some(1 << 32)).is_err());
     let mut verifier = prover();
     assert!(verifier.check_public_grind(26, Some(1 << 33)).is_err());
+}
+
+#[test]
+fn custom_search_checks_the_native_sponge_and_resumes_after_a_match() {
+    use jolt_transcript::{evaluate_candidate, search, search_suffix, PowSponge, SpongePow};
+
+    let base = prover();
+    let prepared = base.duplex_sponge_state.prepare_pow();
+    let mut native = prover();
+    let pow = SpongePow::new(5).unwrap();
+    let candidates = |nonce| {
+        let mut check = [0; 8];
+        evaluate_candidate(&prepared, &word(nonce), &mut check);
+        u64::from_le_bytes(check)
+    };
+
+    let least = native.public_grind(5).unwrap().unwrap();
+    assert_eq!(search(pow, &candidates), Some(least));
+    assert_eq!(pow.search_prepared(&prepared), Some(least));
+    assert_eq!(prepared.search_pow(5), Some(least));
+    let (second, count) = search_suffix(pow, &candidates, least + 1);
+    let second = second.unwrap();
+    assert!(second > least);
+    assert_eq!(count, second - least);
+    for nonce in least + 1..second {
+        assert!(!passes(5, &candidates(nonce).to_le_bytes()));
+    }
+    assert!(passes(5, &candidates(second).to_le_bytes()));
+    assert_eq!(
+        search_suffix(pow, &candidates, pow.last_nonce() + 1),
+        (None, 0)
+    );
+}
+
+#[test]
+fn custom_search_returns_the_least_match_from_batched_evaluation() {
+    use jolt_transcript::{search, search_suffix, Candidates, SpongePow};
+
+    struct Batch;
+
+    impl Candidates for Batch {
+        fn batch<const N: usize>(&self, start: u64, last: u64, bits: u32) -> (Option<u64>, u64) {
+            assert!(N > 1);
+            assert_eq!(bits, 10);
+            let candidates: Vec<_> = (start..=last).take(N).collect();
+            let passing = candidates
+                .iter()
+                .rev()
+                .copied()
+                .filter(|value| [9, 23, 57].contains(value))
+                .min();
+            (passing, N as u64)
+        }
+    }
+
+    let pow = SpongePow::new(10).unwrap();
+    assert_eq!(search(pow, &Batch), Some(9));
+    let (nonce, count) = search_suffix(pow, &Batch, 10);
+    assert_eq!(nonce, Some(23));
+    assert!(count >= 14);
+}
+
+#[test]
+fn public_submitted_check_accepts_a_later_nonce_and_rejects_invalid_submissions() {
+    use jolt_transcript::Transcript;
+
+    const BITS: u32 = 5;
+    let base = prover();
+    let mut grinder = prover();
+    let least = grinder.public_grind(BITS).unwrap().unwrap();
+    let oracle = base.verifier_message_oracle();
+    let matches = |nonce| {
+        let mut check = [0; 8];
+        oracle(&word(nonce), &mut check);
+        passes(BITS, &check)
+    };
+    let end = 1 << (BITS + 7);
+    let later = (least + 1..end).find(|&nonce| matches(nonce)).unwrap();
+    let bad = (0..end).find(|&nonce| !matches(nonce)).unwrap();
+    let beyond = (end..2 * end).find(|&nonce| matches(nonce)).unwrap();
+    let narg = base.narg_string();
+    let mut accepted = verifier(narg);
+    accepted
+        .check_submitted_public_grind(BITS, Some(later))
+        .unwrap();
+    let mut expected = [0; 24];
+    oracle(&word(later), &mut expected);
+    assert_eq!(
+        accepted.verifier_message::<[u8; 16]>(),
+        *expected.last_chunk::<16>().unwrap()
+    );
+    accepted.check_eof().unwrap();
+
+    for (bits, nonce) in [
+        (BITS, None),
+        (BITS, Some(bad)),
+        (BITS, Some(beyond)),
+        (0, Some(0)),
+        (MAX_POW_BITS + 1, Some(0)),
+        (u32::MAX, None),
+    ] {
+        let mut rejected = verifier(narg);
+        assert!(rejected.check_submitted_public_grind(bits, nonce).is_err());
+        assert!(rejected.check_eof().is_err());
+    }
+
+    let mut unchanged = verifier(narg);
+    unchanged.check_submitted_public_grind(0, None).unwrap();
+    assert_eq!(
+        unchanged.verifier_message::<[u8; 16]>(),
+        verifier(narg).verifier_message::<[u8; 16]>()
+    );
+    unchanged.check_eof().unwrap();
+}
+
+#[cfg(feature = "test-utils")]
+#[test]
+fn regrinding_can_replay_but_submitted_check_uses_the_proofs_nonce() {
+    use jolt_transcript::{RegrindingTranscript, Transcript};
+
+    let bits = 5;
+    let mut native = prover();
+    let oracle = native.verifier_message_oracle();
+    let bad = (0u64..128)
+        .find(|&nonce| {
+            let mut check = [0; 8];
+            oracle(&word(nonce), &mut check);
+            !passes(bits, &check)
+        })
+        .unwrap();
+
+    let mut regrinding = RegrindingTranscript::new(prover());
+    assert!(regrinding
+        .check_submitted_public_grind(bits, Some(bad))
+        .is_err());
+
+    let mut regrinding = RegrindingTranscript::new(prover());
+    regrinding.check_public_grind(bits, Some(bad)).unwrap();
+    let _ = native.public_grind(bits).unwrap();
+    assert_eq!(
+        regrinding.sponge().clone().squeeze_array::<16>(),
+        native.verifier_message::<[u8; 16]>()
+    );
+}
+
+#[test]
+fn submitted_check_handles_arbitrary_difficulties_and_nonce_words() {
+    use jolt_transcript::{SpongePow, Transcript};
+
+    let base = prover();
+    let oracle = base.verifier_message_oracle();
+    let mut state = 0xc858_6d1c_c94d_3251u64;
+    for _ in 0..256 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        for bits in [(state >> 32) as u32, state as u32 % 64] {
+            let in_range = (1..=MAX_POW_BITS).contains(&bits);
+            assert_eq!(SpongePow::new(bits).is_some(), in_range);
+            for nonce in [None, Some(state), Some(state % 256)] {
+                let expected = if in_range {
+                    nonce.is_some_and(|nonce| {
+                        let mut check = [0; 8];
+                        oracle(&nonce.to_le_bytes(), &mut check);
+                        u128::from(nonce) < (1u128 << (bits + 7)) && passes(bits, &check)
+                    })
+                } else {
+                    bits == 0 && nonce.is_none()
+                };
+                let mut proof = verifier(base.narg_string());
+                assert_eq!(
+                    proof.check_submitted_public_grind(bits, nonce).is_ok(),
+                    expected
+                );
+                assert_eq!(proof.check_eof().is_ok(), expected);
+            }
+        }
+    }
 }

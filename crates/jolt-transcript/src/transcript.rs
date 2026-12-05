@@ -66,6 +66,11 @@ pub(crate) mod sealed {
         /// `Ok` when `ok` holds. On failure the verifier also poisons its
         /// state, so later reads and `check_eof` fail.
         fn require(&mut self, ok: bool) -> Result<(), VerificationError>;
+
+        #[cfg(all(feature = "test-utils", feature = "prover-grinding"))]
+        fn regrind_public(&mut self, _bits: u32) -> Option<Result<(), VerificationError>> {
+            None
+        }
     }
 
     /// Restricts field draws to supported transcript and field pairs.
@@ -175,11 +180,35 @@ pub trait Transcript: Sealed {
     /// absorbed message. The difficulty and the position of the step must be
     /// fixed by the protocol.
     ///
+    /// The test-only `RegrindingTranscript` recomputes the nonce at this
+    /// difficulty. Use [`Self::check_submitted_public_grind`] to check its input.
+    ///
     /// # Errors
     /// `VerificationError` if `bits > MAX_POW_BITS`, if a nonce is missing,
     /// present at `bits == 0` or out of range, or if it fails the check. The
     /// verifier's state is poisoned then, so `check_eof` fails too.
     fn check_public_grind(
+        &mut self,
+        bits: u32,
+        nonce: Option<u64>,
+    ) -> Result<(), VerificationError> {
+        #[cfg(all(feature = "test-utils", feature = "prover-grinding"))]
+        if let Some(result) = self.regrind_public(bits) {
+            return result;
+        }
+        self.check_submitted_public_grind(bits, nonce)
+    }
+
+    /// Checks the public nonce carried by the proof, even on a test transcript
+    /// that can search for a replacement. This lets a protocol validate a nonce
+    /// chosen after evaluating later public challenges.
+    ///
+    /// Uses the layout of [`Self::check_public_grind`].
+    ///
+    /// # Errors
+    /// Rejects the same invalid difficulties and nonces as the native public
+    /// grind check. Failure poisons a verifier transcript.
+    fn check_submitted_public_grind(
         &mut self,
         bits: u32,
         nonce: Option<u64>,
