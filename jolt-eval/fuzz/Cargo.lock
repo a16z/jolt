@@ -1583,6 +1583,7 @@ dependencies = [
  "light-poseidon",
  "rand_core",
  "rayon",
+ "serde",
  "sha3",
  "shake",
  "spongefish",

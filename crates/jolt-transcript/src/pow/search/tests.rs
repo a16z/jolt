@@ -1,12 +1,8 @@
 #![expect(clippy::unwrap_used, reason = "tests")]
 
 #[cfg(all(feature = "parallel", target_has_atomic = "64"))]
-use super::search_parallel_suffix as search_suffix;
-#[cfg(all(feature = "parallel", target_has_atomic = "64"))]
 use super::search_parallel_with_pool;
-#[cfg(not(all(feature = "parallel", target_has_atomic = "64")))]
-use super::{sequential, Candidates};
-use super::{SpongePow, CHECK_BYTES};
+use super::{search_suffix, SpongePow};
 use crate::MAX_POW_BITS;
 #[cfg(all(feature = "parallel", target_has_atomic = "64"))]
 use rayon::ThreadPoolBuilder;
@@ -14,22 +10,10 @@ use std::ops::RangeInclusive;
 #[cfg(all(feature = "parallel", target_has_atomic = "64"))]
 use std::{cell::Cell, io, sync::OnceLock};
 
-#[cfg(not(all(feature = "parallel", target_has_atomic = "64")))]
-fn search_suffix(pow: SpongePow, candidates: &impl Candidates, first: u64) -> Option<u64> {
-    sequential(pow, candidates, first, pow.last_nonce())
-}
-
-fn check_target(
-    range: RangeInclusive<u64>,
-    target: u64,
-) -> impl Fn(u64) -> [u8; CHECK_BYTES] + Sync {
+fn check_target(range: RangeInclusive<u64>, target: u64) -> impl Fn(u64) -> u64 + Sync {
     move |nonce| {
         assert!(range.contains(&nonce), "out-of-range candidate {nonce}");
-        if nonce == target {
-            [0; CHECK_BYTES]
-        } else {
-            [1; CHECK_BYTES]
-        }
+        u64::from(nonce != target)
     }
 }
 
@@ -37,7 +21,7 @@ fn assert_canonical_bounds() {
     let pow = SpongePow::new(10).unwrap();
     let last = pow.last_nonce();
     let first = last - 40;
-    let search = |first, target| search_suffix(pow, &check_target(first..=last, target), first);
+    let search = |first, target| search_suffix(pow, &check_target(first..=last, target), first).0;
     assert_eq!(search(first, last + 1), None);
     assert_eq!(search(first, last), Some(last));
     assert_eq!(search(last + 1, last + 1), None);
@@ -46,11 +30,11 @@ fn assert_canonical_bounds() {
     let first = u64::MAX - 512;
     let range = first..=u64::MAX;
     assert_eq!(
-        search_suffix(pow, &check_target(range.clone(), first - 1), first),
+        search_suffix(pow, &check_target(range.clone(), first - 1), first).0,
         None
     );
     assert_eq!(
-        search_suffix(pow, &check_target(range, u64::MAX), first),
+        search_suffix(pow, &check_target(range, u64::MAX), first).0,
         Some(u64::MAX)
     );
 }
@@ -92,20 +76,42 @@ fn failed_pool_startup_is_cached_and_searches_serially() {
     };
     let candidates = |nonce| {
         assert_eq!(rayon::current_thread_index(), None);
-        if [17, 35].contains(&nonce) {
-            [0; CHECK_BYTES]
-        } else {
-            [1; CHECK_BYTES]
-        }
+        u64::from(![17, 35].contains(&nonce))
     };
 
     assert_eq!(
-        search_parallel_with_pool(pow, &candidates, 0, &pool, build_pool),
-        Some(17)
+        search_parallel_with_pool::<true>(pow, &candidates, 0, &pool, build_pool),
+        (Some(17), 18)
     );
     assert_eq!(
-        search_parallel_with_pool(pow, &candidates, 18, &pool, build_pool),
-        Some(35)
+        search_parallel_with_pool::<true>(pow, &candidates, 18, &pool, build_pool),
+        (Some(35), 18)
     );
     assert_eq!(startups.get(), 1);
+}
+
+#[test]
+fn scalar_batch_bounds_hold_for_arbitrary_starts_ends_and_difficulties() {
+    use super::Candidates;
+
+    let all_zero = |_: u64| 0;
+    let mut state = 0x94d0_49bb_1331_11ebu64;
+    for _ in 0..512 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let bits = (state >> 32) as u32 % 72;
+        for (start, end) in [
+            (state, state.rotate_left(19)),
+            (u64::MAX - (state % 8), u64::MAX),
+        ] {
+            assert_eq!(all_zero.batch::<0>(start, end, bits), (None, 0));
+            let expected = match (start <= end, bits <= u64::BITS) {
+                (false, _) => (None, 0),
+                (true, true) => (Some(start), 1),
+                (true, false) => (None, (end - start).min(3) + 1),
+            };
+            assert_eq!(all_zero.batch::<4>(start, end, bits), expected);
+        }
+    }
 }

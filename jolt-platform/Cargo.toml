@@ -39,3 +39,7 @@ getrandom_v02 = { workspace = true, default-features = false, features = [
 getrandom_v03 = { workspace = true, default-features = false, features = [
   "wasm_js",
 ], optional = true }
+
+[dev-dependencies]
+keccak = "0.2.0"
+sha3 = { workspace = true }

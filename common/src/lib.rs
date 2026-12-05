@@ -23,3 +23,4 @@ pub mod advice;
 pub mod attributes;
 pub mod constants;
 pub mod jolt_device;
+pub mod protected_words;

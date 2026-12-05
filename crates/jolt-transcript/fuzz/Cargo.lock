@@ -444,6 +444,7 @@ dependencies = [
  "getrandom",
  "jolt-field",
  "light-poseidon",
+ "serde",
  "sha3",
  "shake",
  "spongefish",

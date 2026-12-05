@@ -1,6 +1,6 @@
 //! Bounded least-nonce search over a prepared public sponge.
 
-use super::{SpongePow, CHECK_BYTES};
+use super::{accepts_word, SpongePow};
 #[cfg(all(feature = "parallel", target_has_atomic = "64"))]
 use rayon::prelude::{IntoParallelIterator, ParallelIterator};
 #[cfg(all(feature = "parallel", target_has_atomic = "64"))]
@@ -10,70 +10,104 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(all(feature = "parallel", target_has_atomic = "64"))]
 use std::sync::OnceLock;
 
-pub(super) trait Candidates {
-    fn check(&self, nonce: u64) -> [u8; CHECK_BYTES];
+/// Evaluates nonce checks for a prover's search without access to its live transcript.
+pub trait Candidates {
+    /// Finds the least passing nonce among up to `N` consecutive nonces from
+    /// `start` through `last`, inclusive. This lets a backend evaluate several
+    /// checks at once. A nonce passes when its check word has at least `bits`
+    /// trailing zeros. The count includes any evaluations used to pad the batch.
+    /// An empty batch returns `(None, 0)`.
+    fn batch<const N: usize>(&self, start: u64, last: u64, bits: u32) -> (Option<u64>, u64);
 }
 
-impl<F: Fn(u64) -> [u8; CHECK_BYTES]> Candidates for F {
-    fn check(&self, nonce: u64) -> [u8; CHECK_BYTES] {
-        self(nonce)
+impl<F: Fn(u64) -> u64> Candidates for F {
+    fn batch<const N: usize>(&self, start: u64, last: u64, bits: u32) -> (Option<u64>, u64) {
+        let Some(offset) = (N as u64).checked_sub(1) else {
+            return (None, 0);
+        };
+        let mut attempts = 0;
+        for nonce in start..=start.saturating_add(offset).min(last) {
+            attempts += 1;
+            if accepts_word(self(nonce), bits) {
+                return (Some(nonce), attempts);
+            }
+        }
+        (None, attempts)
     }
 }
 
-pub(super) fn search(pow: SpongePow, candidates: &impl Candidates) -> Option<u64> {
-    sequential(pow, candidates, 0, pow.last_nonce())
+/// Searches the canonical range for the least passing nonce using a custom
+/// evaluator. Uses workers when enabled and available.
+pub fn search(pow: SpongePow, candidates: &(impl Candidates + Sync)) -> Option<u64> {
+    run::<false>(pow, candidates, 0).0
 }
 
-#[cfg(feature = "parallel")]
-pub(super) fn search_parallel(
+/// Searches from `first` through the last canonical nonce for the least
+/// passing candidate. A prover can use this to resume after a previous match.
+/// The returned count includes speculative worker evaluations and batch padding,
+/// saturating at `u64::MAX`.
+pub fn search_suffix(
     pow: SpongePow,
     candidates: &(impl Candidates + Sync),
-) -> Option<u64> {
-    #[cfg(target_has_atomic = "64")]
+    first: u64,
+) -> (Option<u64>, u64) {
+    run::<true>(pow, candidates, first)
+}
+
+pub(super) fn search_sequential(pow: SpongePow, candidates: &impl Candidates) -> Option<u64> {
+    sequential::<false>(pow, candidates, 0, pow.last_nonce()).0
+}
+
+fn run<const COUNT: bool>(
+    pow: SpongePow,
+    candidates: &(impl Candidates + Sync),
+    first: u64,
+) -> (Option<u64>, u64) {
+    #[cfg(all(feature = "parallel", target_has_atomic = "64"))]
     {
-        search_parallel_suffix(pow, candidates, 0)
+        search_parallel_suffix::<COUNT>(pow, candidates, first)
     }
-    #[cfg(not(target_has_atomic = "64"))]
+    #[cfg(not(all(feature = "parallel", target_has_atomic = "64")))]
     {
-        search(pow, candidates)
+        sequential::<COUNT>(pow, candidates, first, pow.last_nonce())
     }
 }
 
 #[cfg(all(feature = "parallel", target_has_atomic = "64"))]
-fn search_parallel_suffix(
+fn search_parallel_suffix<const COUNT: bool>(
     pow: SpongePow,
     candidates: &(impl Candidates + Sync),
     first: u64,
-) -> Option<u64> {
+) -> (Option<u64>, u64) {
     // Looking up the global pool can panic if Rayon cannot start workers.
     // Cache a fallible local pool, including failure, for callers outside Rayon.
     static POOL: OnceLock<Option<ThreadPool>> = OnceLock::new();
-    search_parallel_with_pool(pow, candidates, first, &POOL, || {
+    search_parallel_with_pool::<COUNT>(pow, candidates, first, &POOL, || {
         ThreadPoolBuilder::new().build()
     })
 }
 
 #[cfg(all(feature = "parallel", target_has_atomic = "64"))]
-fn search_parallel_with_pool(
+fn search_parallel_with_pool<const COUNT: bool>(
     pow: SpongePow,
     candidates: &(impl Candidates + Sync),
     first: u64,
     pool: &OnceLock<Option<ThreadPool>>,
     build_pool: impl FnOnce() -> Result<ThreadPool, ThreadPoolBuildError>,
-) -> Option<u64> {
+) -> (Option<u64>, u64) {
     let last = pow.last_nonce();
     if first > last {
-        return None;
+        return (None, 0);
     }
     if pow.bits < 10 {
-        return sequential(pow, candidates, first, last);
+        return sequential::<COUNT>(pow, candidates, first, last);
     }
 
     let search = |threads| {
         if threads > 1 {
-            pooled(pow, candidates, first, last, threads)
+            pooled::<COUNT>(pow, candidates, first, last, threads)
         } else {
-            sequential(pow, candidates, first, last)
+            sequential::<COUNT>(pow, candidates, first, last)
         }
     };
     if rayon::current_thread_index().is_some() {
@@ -82,12 +116,33 @@ fn search_parallel_with_pool(
 
     match pool.get_or_init(|| build_pool().ok()) {
         Some(pool) => pool.install(|| search(pool.current_num_threads())),
-        None => sequential(pow, candidates, first, last),
+        None => sequential::<COUNT>(pow, candidates, first, last),
     }
 }
 
-fn sequential(pow: SpongePow, candidates: &impl Candidates, first: u64, last: u64) -> Option<u64> {
-    (first..=last).find(|&nonce| pow.accepts(&candidates.check(nonce)))
+fn sequential<const COUNT: bool>(
+    pow: SpongePow,
+    candidates: &impl Candidates,
+    first: u64,
+    last: u64,
+) -> (Option<u64>, u64) {
+    const BATCH: usize = 16;
+    let mut attempts = 0u64;
+    let mut start = first;
+    while start <= last {
+        let (nonce, count) = candidates.batch::<BATCH>(start, last, pow.bits);
+        if COUNT {
+            attempts = attempts.saturating_add(count);
+        }
+        if nonce.is_some() {
+            return (nonce, attempts);
+        }
+        let Some(next) = start.checked_add(BATCH as u64) else {
+            break;
+        };
+        start = next;
+    }
+    (None, attempts)
 }
 
 // Keep writes to the claim counter off the cache line used to prune claims.
@@ -96,13 +151,13 @@ fn sequential(pow: SpongePow, candidates: &impl Candidates, first: u64, last: u6
 struct Counter(AtomicU64);
 
 #[cfg(all(feature = "parallel", target_has_atomic = "64"))]
-fn pooled(
+fn pooled<const COUNT: bool>(
     pow: SpongePow,
     candidates: &(impl Candidates + Sync),
     first: u64,
     last: u64,
     threads: usize,
-) -> Option<u64> {
+) -> (Option<u64>, u64) {
     let claim_size = if pow.bits <= 12 { 16 } else { 256 };
     // The inclusive nonce range can span all of u64. Claim indices fit
     // because each full claim contains at least 16 nonces.
@@ -112,25 +167,37 @@ fn pooled(
 
     (0..threads)
         .into_par_iter()
-        .filter_map(|_| loop {
-            let claim = next.0.fetch_add(1, Ordering::Relaxed);
-            if claim >= claim_count {
-                break None;
-            }
-            let start = first + claim * claim_size;
-            let best = minimum.0.load(Ordering::Relaxed);
-            if start > best {
-                break None;
-            }
-            let end = start.saturating_add(claim_size - 1).min(best);
-            if let Some(nonce) = sequential(pow, candidates, start, end) {
-                let _previous = minimum.0.fetch_min(nonce, Ordering::Relaxed);
-                break Some(nonce);
+        .map(|_| {
+            let mut attempts = 0u64;
+            loop {
+                let claim = next.0.fetch_add(1, Ordering::Relaxed);
+                if claim >= claim_count {
+                    break (None, attempts);
+                }
+                let start = first + claim * claim_size;
+                let best = minimum.0.load(Ordering::Relaxed);
+                if start > best {
+                    break (None, attempts);
+                }
+                let end = start.saturating_add(claim_size - 1).min(best);
+                let (nonce, count) = sequential::<COUNT>(pow, candidates, start, end);
+                if COUNT {
+                    attempts = attempts.saturating_add(count);
+                }
+                if let Some(nonce) = nonce {
+                    let _previous = minimum.0.fetch_min(nonce, Ordering::Relaxed);
+                    break (Some(nonce), attempts);
+                }
             }
         })
         // Lower claims finish even when a worker finds a higher match first.
         // Stale reads can only add work because the shared bound decreases.
-        .min()
+        .reduce(
+            || (None, 0),
+            |(a, a_count), (b, b_count)| {
+                (a.into_iter().chain(b).min(), a_count.saturating_add(b_count))
+            },
+        )
 }
 
 #[cfg(test)]
