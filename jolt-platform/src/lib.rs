@@ -21,6 +21,9 @@ pub use advice::*;
 mod field_inline;
 pub use field_inline::{FieldInlineModulus, FIELD_INLINE_MODULUS_ENV};
 
+pub mod gf128;
+pub mod keccak;
+
 mod spoil;
 pub use spoil::{spoil_proof, UnwrapOrSpoilProof};
 
