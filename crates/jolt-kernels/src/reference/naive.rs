@@ -32,7 +32,10 @@
 //! loop.
 
 use std::collections::BTreeMap;
+use std::marker::PhantomData;
 
+#[cfg(feature = "allocative")]
+use allocative::Allocative;
 use jolt_claims::{InputClaims, OutputClaims, Source, SumcheckChallenges, SymbolicSumcheck};
 use jolt_field::JoltField;
 use jolt_poly::lagrange::{interpolate_nodes_to_coeffs, validate_nodes};
@@ -46,7 +49,7 @@ use jolt_verifier::VerifierError;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
-use crate::{KernelError, ProverInputs, SumcheckKernel, SumcheckKernelError};
+use crate::{KernelError, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError};
 
 /// Shared dense reference round driver: evaluate the summand at `degree + 1`
 /// checked nodes (`0`, `1`, then the canonical images of `2, 3, ...`) over the
@@ -101,9 +104,11 @@ pub(crate) fn sample_dense_round<F: JoltField>(
 }
 
 /// See the module docs. Construct with every leaf table the relation's output
-/// expression references; [`new`](Self::new) validates coverage and sizes so
+/// expression references. [`NaiveSumcheckProver::new`] validates coverage and sizes so
 /// the round loop cannot miss a leaf.
-pub struct NaiveSumcheckProver<F, R>
+/// Use [`with_proof_state`](Self::with_proof_state) to dispatch the prover in a
+/// context with a different proof-state type.
+pub struct NaiveSumcheckProver<F, R, S = ProofSession>
 where
     F: JoltField,
     R: ConcreteSumcheck<F>,
@@ -127,6 +132,7 @@ where
     /// any inactive variables in the relation's full round schedule.
     table_rounds: usize,
     rounds_bound: usize,
+    proof_state: PhantomData<fn() -> S>,
 }
 
 /// Hand-written because the id-keyed table maps cannot go through the derive:
@@ -136,7 +142,7 @@ where
 /// the mid-stage snapshot (see
 /// [`visit_heap_free_elements`](crate::backend::visit_heap_free_elements)).
 #[cfg(feature = "allocative")]
-impl<F, R> allocative::Allocative for NaiveSumcheckProver<F, R>
+impl<F, R, S> Allocative for NaiveSumcheckProver<F, R, S>
 where
     F: JoltField,
     R: ConcreteSumcheck<F>,
@@ -304,7 +310,35 @@ where
             binding_order,
             table_rounds,
             rounds_bound: 0,
+            proof_state: PhantomData,
         })
+    }
+}
+
+impl<F, R, S> NaiveSumcheckProver<F, R, S>
+where
+    F: JoltField,
+    R: ConcreteSumcheck<F>,
+    SumcheckInputClaims<F, R>: InputClaims<F, OpeningIdOf<F, R>>,
+    SumcheckOutputClaims<F, R>: OutputClaims<F, OpeningIdOf<F, R>>,
+    ConcreteSumcheckChallenges<F, R>: SumcheckChallenges<F, ChallengeIdOf<F, R>>,
+    OpeningIdOf<F, R>: Sync,
+    DerivedIdOf<F, R>: Ord + Sync,
+    ChallengeIdOf<F, R>: Ord + Sync,
+{
+    /// Use the prover in a context with proof state `T`, preserving its tables
+    /// and round progress. The prover has no residues to store in that state.
+    pub fn with_proof_state<T>(self) -> NaiveSumcheckProver<F, R, T> {
+        NaiveSumcheckProver {
+            relation: self.relation,
+            challenge_values: self.challenge_values,
+            opening_tables: self.opening_tables,
+            derived_tables: self.derived_tables,
+            binding_order: self.binding_order,
+            table_rounds: self.table_rounds,
+            rounds_bound: self.rounds_bound,
+            proof_state: PhantomData,
+        }
     }
 
     fn remaining_rounds(&self) -> usize {
@@ -329,7 +363,7 @@ where
     }
 }
 
-impl<F, R> ProveRounds<F> for NaiveSumcheckProver<F, R>
+impl<F, R, S> ProveRounds<F> for NaiveSumcheckProver<F, R, S>
 where
     F: JoltField,
     R: ConcreteSumcheck<F>,
@@ -391,7 +425,7 @@ where
     }
 }
 
-impl<F, R> SumcheckKernel<F> for NaiveSumcheckProver<F, R>
+impl<F, R, S> SumcheckKernel<F, S> for NaiveSumcheckProver<F, R, S>
 where
     F: JoltField,
     R: ConcreteSumcheck<F>,
@@ -704,6 +738,78 @@ mod tests {
                 )
             })
             .sum()
+    }
+
+    #[test]
+    fn custom_proof_state_preserves_naive_rounds_and_claims() {
+        struct CustomState;
+
+        let relation = ToyRelation {
+            symbolic: ToySymbolic::new(ROUNDS),
+            reference_point: reference_point(),
+        };
+        let challenges = ToyChallenges {
+            gamma: Fr::from_u64(5),
+        };
+        let opening_tables = opening_tables();
+        let derived_tables = derived_tables(&relation.reference_point);
+        let inputs = ToyInputs {
+            total: brute_force_sum(&opening_tables, &derived_tables, challenges.gamma),
+            untrusted: Some(Fr::from_u64(7)),
+        };
+        let points = ToyInputs {
+            total: vec![Fr::zero(); ROUNDS],
+            untrusted: None,
+        };
+        let prepare = ProverInputs {
+            relation: &relation,
+            claims: &inputs,
+            points: &points,
+            challenges: &challenges,
+        };
+        let mut default = NaiveSumcheckProver::new(
+            &prepare,
+            opening_tables.clone(),
+            derived_tables.clone(),
+            BindingOrder::HighToLow,
+        )
+        .unwrap();
+        let mut custom = NaiveSumcheckProver::new(
+            &prepare,
+            opening_tables,
+            derived_tables,
+            BindingOrder::HighToLow,
+        )
+        .unwrap()
+        .with_proof_state::<CustomState>();
+        let custom: &mut dyn SumcheckKernel<Fr, CustomState, Relation = ToyRelation<Fr>> =
+            &mut custom;
+
+        let challenges_point = reference_point();
+        let mut claim = inputs.total;
+        let mut bind = None;
+        for (round, &point) in challenges_point.iter().enumerate() {
+            let expected = default.prove_round(bind, round, claim).unwrap();
+            let actual = custom.prove_round(bind, round, claim).unwrap();
+            assert_eq!(actual.coefficients(), expected.coefficients());
+            claim = actual.evaluate(point);
+            bind = Some(point);
+        }
+        let last = bind.unwrap();
+        default.finish_rounds(last).unwrap();
+        custom.finish_rounds(last).unwrap();
+        let output_points = relation
+            .derive_opening_points(&challenges_point, &points)
+            .unwrap();
+        custom
+            .validate_derived_tables(&relation, &points, &output_points, &challenges)
+            .unwrap();
+        let expected = default.output_claims(&inputs).unwrap();
+        let actual = custom.output_claims(&inputs).unwrap();
+        assert_eq!(actual.canonical_order(), expected.canonical_order());
+        for id in actual.canonical_order() {
+            assert_eq!(actual.resolve_output(&id), expected.resolve_output(&id));
+        }
     }
 
     #[test]

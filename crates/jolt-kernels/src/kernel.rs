@@ -5,7 +5,7 @@
 //! `jolt-verifier` needs to name them, and the verifier crate stays
 //! prover-free.
 
-use std::fmt::Debug;
+use std::{error::Error as StdError, fmt::Debug};
 
 use jolt_claims::protocols::composed::ComposedOpeningId;
 use jolt_claims::MissingOpeningValue;
@@ -53,6 +53,23 @@ pub enum SumcheckKernelError<F: Field> {
     /// violated — a bug, never a capability gap.
     #[error("kernel invariant violated: {reason}")]
     InvariantViolation { reason: &'static str },
+
+    /// A backend operation failed during claim extraction or validation.
+    #[error("backend failure: {source}")]
+    Backend {
+        /// The original error, which callers can downcast through `Error::source`.
+        #[source]
+        source: Box<dyn StdError + Send + Sync>,
+    },
+}
+
+impl<F: Field> SumcheckKernelError<F> {
+    /// Preserves a backend failure during extraction as the immediate error source.
+    pub fn backend<E: StdError + Send + Sync + 'static>(source: E) -> Self {
+        Self::Backend {
+            source: Box::new(source),
+        }
+    }
 }
 
 /// The typed prove-side counterpart of a batch member: pairs the object-safe

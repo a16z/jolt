@@ -5,12 +5,10 @@
 //! `Box<dyn PrepareKernelWithPlane<F, R, P, S>>` for a custom witness plane
 //! or state. The proof state `S` defaults to `ProofSession`.
 //!
-//! The derive skips field types whose tokens contain neither `PrepareKernel`
-//! nor `PrepareKernelWithPlane`. Any field type whose tokens contain the
-//! identifier `PrepareKernelWithPlane` is treated as a plane slot, regardless
-//! of what the identifier resolves to. Import an unrelated type with that name
-//! under a different name and use that name in the field. A wrapper or an extra
-//! object bound on a slot produces an error at the field.
+//! The derive recognizes slots by the last segment of the trait path and the
+//! number of type arguments. A qualified path can name the trait directly or
+//! through a re-export with the same name. A wrapper or an extra object bound
+//! on a slot produces an error at the field.
 //!
 //! The impls reuse the struct's generics and where clause. They refer to the
 //! kernel crate as `::jolt_kernels` unless the struct specifies another path
@@ -22,11 +20,12 @@
 mod tests;
 
 use proc_macro::TokenStream;
-use proc_macro2::{TokenStream as TokenStream2, TokenTree};
-use quote::{quote, ToTokens};
+use proc_macro2::TokenStream as TokenStream2;
+use quote::quote;
+use syn::visit::{self, Visit};
 use syn::{
-    parse_macro_input, Data, DeriveInput, Error, Fields, GenericArgument, Meta, PathArguments,
-    Type, TypeParamBound,
+    parse_macro_input, Data, DeriveInput, Error, Fields, GenericArgument, Meta, Path,
+    PathArguments, Type, TypeParamBound,
 };
 
 /// Implement the preparation trait for each matching registry field.
@@ -67,10 +66,10 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
     let mut errors: Option<Error> = None;
     for field in fields {
         let ident = &field.ident;
-        if !names_slot_trait(field.ty.to_token_stream()) {
-            continue;
-        }
         let Some(SlotArgs { f, r, plane, state }) = prepare_kernel_args(&field.ty) else {
+            if !names_slot_trait(&field.ty) {
+                continue;
+            }
             let error = Error::new_spanned(
                 &field.ty,
                 "a KernelSlots slot must be `Box<dyn PrepareKernel<F, R>>`, \
@@ -121,12 +120,24 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
     }
 }
 
-fn names_slot_trait(tokens: TokenStream2) -> bool {
-    tokens.into_iter().any(|tree| match tree {
-        TokenTree::Ident(ident) => ident == "PrepareKernel" || ident == "PrepareKernelWithPlane",
-        TokenTree::Group(group) => names_slot_trait(group.stream()),
-        TokenTree::Punct(_) | TokenTree::Literal(_) => false,
-    })
+fn names_slot_trait(ty: &Type) -> bool {
+    struct SlotNameVisitor(bool);
+
+    impl<'ast> Visit<'ast> for SlotNameVisitor {
+        fn visit_path(&mut self, path: &'ast Path) {
+            if path.segments.last().is_some_and(|segment| {
+                segment.ident == "PrepareKernel" || segment.ident == "PrepareKernelWithPlane"
+            }) {
+                self.0 = true;
+            } else if !self.0 {
+                visit::visit_path(self, path);
+            }
+        }
+    }
+
+    let mut visitor = SlotNameVisitor(false);
+    visitor.visit_type(ty);
+    visitor.0
 }
 
 fn crate_path(attrs: &[syn::Attribute]) -> syn::Result<Option<syn::Path>> {
@@ -185,31 +196,33 @@ fn prepare_kernel_args(ty: &Type) -> Option<SlotArgs<'_>> {
     let PathArguments::AngleBracketed(args) = &segment.arguments else {
         return None;
     };
-    let [GenericArgument::Type(Type::TraitObject(object))] =
-        args.args.iter().collect::<Vec<_>>()[..]
+    let mut box_args = args.args.iter();
+    let (Some(GenericArgument::Type(Type::TraitObject(object))), None) =
+        (box_args.next(), box_args.next())
     else {
         return None;
     };
-    let [TypeParamBound::Trait(bound)] = object.bounds.iter().collect::<Vec<_>>()[..] else {
+    let mut bounds = object.bounds.iter();
+    let (Some(TypeParamBound::Trait(bound)), None) = (bounds.next(), bounds.next()) else {
         return None;
     };
     let segment = bound.path.segments.last()?;
     let PathArguments::AngleBracketed(args) = &segment.arguments else {
         return None;
     };
-    let args = args.args.iter().collect::<Vec<_>>();
-    let [GenericArgument::Type(f), GenericArgument::Type(r), rest @ ..] = args.as_slice() else {
-        return None;
-    };
-    let (plane, state) = match rest {
-        [] if segment.ident == "PrepareKernel" => (None, None),
-        [GenericArgument::Type(plane)] if segment.ident == "PrepareKernelWithPlane" => {
-            (Some(plane), None)
-        }
-        [GenericArgument::Type(plane), GenericArgument::Type(state)]
-            if segment.ident == "PrepareKernelWithPlane" =>
-        {
-            (Some(plane), Some(state))
+    let args = args
+        .args
+        .iter()
+        .map(|arg| match arg {
+            GenericArgument::Type(ty) => Some(ty),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let (f, r, plane, state) = match args.as_slice() {
+        [f, r] if segment.ident == "PrepareKernel" => (*f, *r, None, None),
+        [f, r, plane] if segment.ident == "PrepareKernelWithPlane" => (*f, *r, Some(*plane), None),
+        [f, r, plane, state] if segment.ident == "PrepareKernelWithPlane" => {
+            (*f, *r, Some(*plane), Some(*state))
         }
         _ => return None,
     };

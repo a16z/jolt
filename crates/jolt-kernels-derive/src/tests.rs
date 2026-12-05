@@ -6,6 +6,7 @@
 
 use std::collections::BTreeSet;
 
+use quote::quote;
 use syn::{parse_quote, DeriveInput, File, GenericArgument, Item, PathArguments, Type};
 
 use crate::expand;
@@ -58,6 +59,89 @@ fn reports_every_malformed_slot() {
         }
     });
     assert_eq!(errors, 2);
+}
+
+#[test]
+fn slot_name_is_matched_at_the_end_of_the_path() {
+    let qualified = syn::parse_str(
+        r"
+        struct Registry {
+            labels: metadata::PrepareKernel::Labels,
+            default: Box<dyn services::PrepareKernel<F, A>>,
+            custom: Box<dyn services::PrepareKernelWithPlane<F, B, P>>,
+        }
+        ",
+    )
+    .expect("qualified registry parses");
+    let actual = expand(qualified).expect("only the boxed traits are slots");
+    let expected = expand(parse_quote! {
+        struct Registry {
+            default: Box<dyn PrepareKernel<F, A>>,
+            custom: Box<dyn PrepareKernelWithPlane<F, B, P>>,
+        }
+    })
+    .expect("unqualified slots are valid");
+    assert_eq!(actual.to_string(), expected.to_string());
+}
+
+#[test]
+fn existing_slot_forms_keep_their_expansion() {
+    let actual = expand(parse_quote! {
+        struct Registry<F: JoltField> where P: WitnessPlane<F> {
+            default: Box<dyn PrepareKernel<F, A>>,
+            plane: Box<dyn PrepareKernelWithPlane<F, B, P>>,
+            plane_and_state: Box<dyn PrepareKernelWithPlane<F, C, P, S>>,
+        }
+    })
+    .expect("expansion should succeed");
+    let expected = quote! {
+        impl<F: JoltField> ::jolt_kernels::PrepareKernel<F, A> for Registry<F>
+        where P: WitnessPlane<F>
+        {
+            fn prepare(
+                &self,
+                session: &mut ::jolt_kernels::ProofSession,
+                witness: <::jolt_kernels::JoltPlane as ::jolt_kernels::WitnessPlane<F>>::Ref<'_>,
+                inputs: ::jolt_kernels::ProverInputs<'_, F, A>,
+            ) -> ::core::result::Result<
+                ::std::boxed::Box<dyn ::jolt_kernels::SumcheckKernel<F, ::jolt_kernels::ProofSession, Relation = A>>,
+                ::jolt_kernels::KernelError<F>,
+            > {
+                self.default.prepare(session, witness, inputs)
+            }
+        }
+        impl<F: JoltField> ::jolt_kernels::PrepareKernelWithPlane<F, B, P, ::jolt_kernels::ProofSession> for Registry<F>
+        where P: WitnessPlane<F>
+        {
+            fn prepare_with_plane(
+                &self,
+                session: &mut ::jolt_kernels::ProofSession,
+                witness: <P as ::jolt_kernels::WitnessPlane<F>>::Ref<'_>,
+                inputs: ::jolt_kernels::ProverInputs<'_, F, B>,
+            ) -> ::core::result::Result<
+                ::std::boxed::Box<dyn ::jolt_kernels::SumcheckKernel<F, ::jolt_kernels::ProofSession, Relation = B>>,
+                ::jolt_kernels::KernelError<F>,
+            > {
+                self.plane.prepare_with_plane(session, witness, inputs)
+            }
+        }
+        impl<F: JoltField> ::jolt_kernels::PrepareKernelWithPlane<F, C, P, S> for Registry<F>
+        where P: WitnessPlane<F>
+        {
+            fn prepare_with_plane(
+                &self,
+                session: &mut S,
+                witness: <P as ::jolt_kernels::WitnessPlane<F>>::Ref<'_>,
+                inputs: ::jolt_kernels::ProverInputs<'_, F, C>,
+            ) -> ::core::result::Result<
+                ::std::boxed::Box<dyn ::jolt_kernels::SumcheckKernel<F, S, Relation = C>>,
+                ::jolt_kernels::KernelError<F>,
+            > {
+                self.plane_and_state.prepare_with_plane(session, witness, inputs)
+            }
+        }
+    };
+    assert_eq!(actual.to_string(), expected.to_string());
 }
 
 #[test]
