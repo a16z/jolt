@@ -1066,7 +1066,7 @@ jobs:
       # skips the known answers pinned for the default SHA3-256 digests.
       - name: Test jolt-transcript with every sponge and SHA3-256 digests
         if: matrix.shard == 0
-        run: cargo nextest run -p jolt-transcript --features bn254,solinas,binary,transcript-blake2b,transcript-poseidon,test-utils --cargo-quiet
+        run: cargo nextest run -p jolt-transcript --features bn254,solinas,binary,transcript-blake2b,transcript-poseidon,prover-grinding,test-utils --cargo-quiet
       - name: Test jolt-transcript with sequential grinding
         if: matrix.shard == 0
         run: cargo nextest run -p jolt-transcript --features bn254,solinas,binary,prover-grinding --cargo-quiet
