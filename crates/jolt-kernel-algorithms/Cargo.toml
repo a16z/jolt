@@ -10,6 +10,7 @@ repository = "https://github.com/a16z/jolt"
 workspace = true
 
 [features]
+default = ["parallel"]
 akita = ["solinas"]
 solinas = ["jolt-field/solinas"]
 kernel-allocative = ["allocative"]
