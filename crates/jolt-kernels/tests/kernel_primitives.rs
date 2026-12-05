@@ -7,6 +7,7 @@ use std::thread::{self, ThreadId};
 use std::time::Duration;
 
 use jolt_field::{Fr, JoltField, Ring, F128};
+use jolt_kernel_algorithms::TableError;
 use jolt_kernels::optimized::lazy_ra::{
     ChunkIndexSource, LazyFoldedRa, LazyRaError, RetainedMemoryPolicy,
 };
@@ -198,15 +199,20 @@ fn check_lazy_columns<F: JoltField>() {
                 );
                 assert_eq!(pairs, [sentinel; 5]);
             }
-            assert_eq!(
-                family.final_values(),
-                expected.iter().map(|column| column[0]).collect::<Vec<_>>()
-            );
             if let Some(&challenge) = point.get(bound) {
+                assert_eq!(family.final_values(), Err(TableError::VariablesRemain));
                 family.bind(challenge).unwrap();
+            } else {
+                assert_eq!(
+                    family.final_values(),
+                    Ok(expected.iter().map(|column| column[0]).collect::<Vec<_>>())
+                );
             }
         }
-        assert_eq!(family.bind(F::one()), Err(LazyRaError::NoVariablesLeft));
+        assert_eq!(
+            family.bind(F::one()),
+            Err(LazyRaError::Table(TableError::NoVariablesLeft))
+        );
     }
 }
 
@@ -381,12 +387,12 @@ fn eight_dense_columns_match_multilinear_evaluation_across_threads() {
             }
             assert_eq!(
                 family.final_values(),
-                expected
+                Ok(expected
                     .last()
                     .unwrap()
                     .iter()
                     .map(|column| column[0])
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<_>>())
             );
         });
     }
