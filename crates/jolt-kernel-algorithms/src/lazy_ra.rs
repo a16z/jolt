@@ -597,17 +597,13 @@ pub struct RoundReader<'a, F: JoltField, S> {
     columns: usize,
 }
 
-// Compressed rows have no backing slice for their constant suffix. Zero-sized
-// elements let slice indexing enforce the logical bounds without allocating it.
-const ROUND_INDICES: &[()] = &[(); usize::MAX];
-
 impl<F: JoltField, S: ChunkIndexSource> RoundReader<'_, F, S> {
     #[inline]
     fn check_read(row: usize, rows: usize, valid_width: bool) {
-        // An invalid polynomial or buffer width admits no rows, so one slice
-        // index enforces both bounds before reading or writing anything.
-        let rows = rows * usize::from(valid_width);
-        let () = ROUND_INDICES[..rows][row];
+        assert!(
+            valid_width && row < rows,
+            "round reader: row {row} outside {rows} rows or width mismatch"
+        );
     }
 
     /// Reads a polynomial at a row of the validated domain.
