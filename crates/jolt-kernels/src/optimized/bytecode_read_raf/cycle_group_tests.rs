@@ -47,6 +47,7 @@ fn check_group_samples<F: JoltField>() {
             output_openings: Vec::new(),
         };
         let rows = kernel.rows.lazy().unwrap();
+        let reader = rows.ra.round_reader(2 * GROUPS, num_ra).unwrap();
         if num_ra == 4 {
             let expected: Vec<F> = (0..degree)
                 .map(|slot| {
@@ -62,13 +63,13 @@ fn check_group_samples<F: JoltField>() {
                         .sum()
                 })
                 .collect();
-            assert_eq!(kernel.four_ra_evals(rows, GROUPS), Some(expected));
+            assert_eq!(kernel.four_ra_evals(rows, &reader, GROUPS), Some(expected));
         }
         let mut pairs = vec![(F::zero(), F::zero()); num_ra];
         for y in 0..GROUPS {
             let start: Vec<F> = (0..degree).map(|_| F::random(&mut rng)).collect();
             let mut acc = start.clone();
-            kernel.accumulate_group(rows, y, &mut acc, &mut pairs);
+            kernel.accumulate_group(rows, &reader, y, &mut acc, &mut pairs);
             for (slot, (acc, start)) in acc.iter().zip(&start).enumerate() {
                 let t = F::from_u64(if slot == 0 { 0 } else { slot as u64 + 1 });
                 let coefficient = at(&combined, y, t);

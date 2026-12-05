@@ -79,9 +79,9 @@ use super::lazy_ra::{
 use super::streaming::StreamedFoldedRa;
 use super::support::{
     accumulate_product_grid, collect_par_map, map_indices, map_reduce_chunks,
-    product_grid_scratch_len, repeat_hash, repeats_often, scan_chunk_size, table_extraction_error,
-    BundleAccess, BundleStore, GruenRoundMessage, LowDegreeProductSum, PrefixCycleWeights,
-    RepeatCache, RoundProgress, TailFactorProducts,
+    product_grid_scratch_len, repeat_hash, repeats_often, scan_chunk_size, table_bind_error,
+    table_extraction_error, BundleAccess, BundleStore, GruenRoundMessage, LowDegreeProductSum,
+    PrefixCycleWeights, RepeatCache, RoundProgress, TailFactorProducts,
 };
 use crate::reference::instruction_read_raf::InstructionReadRafWitness;
 use crate::reference::views::eq_table;
@@ -1824,6 +1824,14 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
             }
         };
         let factors = 1 + self.dimensions.num_virtual_ra_polys();
+        let domain_len = 1 << cycle.gruen.remaining_rounds();
+        let val_reader = cycle
+            .combined_val
+            .round_reader(domain_len, 1)
+            .map_err(table_bind_error)?;
+        let ra_reader = ra_tables
+            .round_reader(domain_len, factors - 1)
+            .map_err(table_bind_error)?;
         let tail_products = TailFactorProducts::new(ra_tables.tail_values());
 
         struct Scratch<F: JoltField> {
@@ -1872,8 +1880,8 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
         };
         let eval_row = |scratch: &mut Scratch<F>, row: usize, e_in: F| {
             let (val, ra) = scratch.pairs.split_at_mut(1);
-            cycle.combined_val.lo_hi_all_unchecked(row, val);
-            ra_tables.lo_hi_all_unchecked(row, ra);
+            val_reader.lo_hi_all(row, val);
+            ra_reader.lo_hi_all(row, ra);
             let (lo, hi) = val[0];
             val[0] = (e_in * lo, e_in * hi);
             for ((&(lo, hi), eval), step) in scratch
@@ -1952,8 +1960,8 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
                         },
                         |(pairs, sum), row, _, weight| {
                             let (val, ra) = pairs.split_at_mut(1);
-                            cycle.combined_val.lo_hi_all_unchecked(row, val);
-                            ra_tables.lo_hi_all_unchecked(row, ra);
+                            val_reader.lo_hi_all(row, val);
+                            ra_reader.lo_hi_all(row, ra);
                             let value = pairs
                                 .iter()
                                 .fold(F::one(), |product, pair| product * pair.0);

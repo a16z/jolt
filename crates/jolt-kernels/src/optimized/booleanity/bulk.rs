@@ -408,13 +408,15 @@ mod tests {
                         .collect()
                 })
                 .collect();
+            let columns = tables.len();
             let mut lazy = LazyFoldedRa::new(tables, source).unwrap();
             for challenge in challenges {
                 lazy.bind_with_paired_gather(challenge).unwrap();
             }
+            let reader = lazy.round_reader(cycles / 16, columns).unwrap();
             for (&row, expected) in samples.iter().zip(expected) {
                 for (column, value) in expected.into_iter().enumerate() {
-                    assert_eq!(lazy.value_unchecked(column, row), value);
+                    assert_eq!(reader.value(column, row), value);
                 }
             }
         }

@@ -368,7 +368,12 @@ impl<F: JoltField> ProveRounds<F> for RamValCheckKernel<F> {
         }
 
         // Each arm keeps representation branches outside the inner loop.
-        let ra = |y: usize| self.ra.lo_hi_unchecked(0, y);
+        let domain_len = 1 << (self.progress.total() - self.progress.bound());
+        let reader = self
+            .ra
+            .round_reader(domain_len, 1)
+            .map_err(table_bind_error)?;
+        let ra = |y: usize| reader.lo_hi(0, y);
         let lt = |y: usize| split_lt_pair(&self.lt, y);
         let evals = match &self.inc {
             IncColumn::Raw(columns) => triple_product_round_evals(

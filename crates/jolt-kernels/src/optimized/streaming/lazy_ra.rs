@@ -809,14 +809,13 @@ mod tests {
                 column.evals()[..materialized.prefix_len()],
                 "{case}"
             );
+            let reader = materialized
+                .round_reader((1 << rounds) >> target, dense.len())
+                .unwrap();
             for (poly, dense) in dense.iter().enumerate() {
                 assert_eq!(dense.len(), (1 << rounds) >> target, "{case}");
                 for (j, value) in dense.evals().iter().enumerate() {
-                    assert_eq!(
-                        materialized.value_unchecked(poly, j),
-                        *value,
-                        "{case}, {poly}, {j}"
-                    );
+                    assert_eq!(reader.value(poly, j), *value, "{case}, {poly}, {j}");
                 }
             }
         }

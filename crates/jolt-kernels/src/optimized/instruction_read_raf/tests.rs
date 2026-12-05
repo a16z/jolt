@@ -270,6 +270,7 @@ fn packed_lookup_binding_matches_multilinear_weights() {
                     })
             })
             .collect();
+        let reader = bound.round_reader(cycles / 16, columns).unwrap();
         for (column, table) in tables.iter().enumerate() {
             for row in 0..cycles / 16 {
                 let expected: F = weights
@@ -282,7 +283,7 @@ fn packed_lookup_binding_matches_multilinear_weights() {
                         *weight * table[digit]
                     })
                     .sum();
-                assert_eq!(bound.value_unchecked(column, row), expected);
+                assert_eq!(reader.value(column, row), expected);
             }
         }
     }

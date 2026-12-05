@@ -218,6 +218,9 @@ impl<F: JoltField> RamRaVirtualizationKernel<F> {
             return self.message_few_factors(round, previous_claim);
         };
         let num_committed = folded_ra.num_polys();
+        let reader = folded_ra
+            .round_reader(1 << self.gruen.remaining_rounds(), num_committed)
+            .map_err(table_bind_error)?;
         let prefix_pairs = folded_ra.prefix_len().div_ceil(2);
         // A common zero endpoint makes the product a scalar times t^N or
         // (1-t)^N. Accumulate the scalar before expanding this fixed grid.
@@ -258,7 +261,7 @@ impl<F: JoltField> RamRaVirtualizationKernel<F> {
                 grid: vec![F::zero(); product_grid_scratch_len(num_committed)],
             },
             |scratch, row, _x_in, e_in| {
-                folded_ra.lo_hi_all_unchecked(row, &mut scratch.pairs);
+                reader.lo_hi_all(row, &mut scratch.pairs);
                 let (lo, hi) = scratch.pairs[0];
                 // A zero linear factor annihilates every product-grid evaluation.
                 if lo.is_zero() && hi.is_zero() {
@@ -335,7 +338,7 @@ impl<F: JoltField> RamRaVirtualizationKernel<F> {
                         )
                     },
                     |(pairs, sum), row, _, weight| {
-                        folded_ra.lo_hi_all_unchecked(row, pairs);
+                        reader.lo_hi_all(row, pairs);
                         let value = pairs
                             .iter()
                             .fold(F::one(), |product, pair| product * pair.0);
@@ -354,9 +357,17 @@ impl<F: JoltField> RamRaVirtualizationKernel<F> {
         round: usize,
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
-        let (points, prefix_pairs) = match &self.folded_ra {
-            Some(ra) => (3, ra.prefix_len().div_ceil(2)),
+        let (reader, points, prefix_pairs) = match &self.folded_ra {
+            Some(ra) => (
+                Some(
+                    ra.round_reader(1 << self.gruen.remaining_rounds(), 1)
+                        .map_err(table_bind_error)?,
+                ),
+                3,
+                ra.prefix_len().div_ceil(2),
+            ),
             None => (
+                None,
                 2,
                 self.gruen.e_out_current_len() * self.gruen.e_in_current_len(),
             ),
@@ -366,13 +377,13 @@ impl<F: JoltField> RamRaVirtualizationKernel<F> {
             prefix_pairs,
             || vec![F::zero(); points],
             |acc, row, _x_in, e_in| {
-                let Some(ra) = &self.folded_ra else {
+                let Some(reader) = &reader else {
                     for value in acc.iter_mut() {
                         *value += e_in;
                     }
                     return;
                 };
-                let (lo, hi) = ra.lo_hi_unchecked(0, row);
+                let (lo, hi) = reader.lo_hi(0, row);
                 let step = hi - lo;
                 let mut eval = lo;
                 for value in acc.iter_mut() {

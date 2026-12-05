@@ -821,6 +821,9 @@ impl<F: JoltField> ProveRounds<F> for OptimizedBooleanityCycleKernel<F> {
         let tables = lazy;
         let gamma_powers = &self.gamma_powers;
         let num_polys = gamma_powers.len();
+        let reader = tables
+            .round_reader(1 << self.eq.remaining_rounds(), num_polys)
+            .map_err(table_bind_error)?;
         let active_polys = gamma_powers.iter().take_while(|rho| !rho.is_zero()).count();
         let paired = tables.paired_lo_hi(active_polys);
 
@@ -845,7 +848,7 @@ impl<F: JoltField> ProveRounds<F> for OptimizedBooleanityCycleKernel<F> {
                 if let Some(paired) = &paired {
                     paired_gather(paired, row, &mut scratch.pairs);
                 } else {
-                    tables.lo_hi_all_unchecked(row, &mut scratch.pairs);
+                    reader.lo_hi_all(row, &mut scratch.pairs);
                 }
                 let mut constant = F::Accumulator::default();
                 let mut leading = F::Accumulator::default();
@@ -891,7 +894,7 @@ impl<F: JoltField> ProveRounds<F> for OptimizedBooleanityCycleKernel<F> {
                                 if let Some(paired) = &paired {
                                     paired_gather(paired, row, pairs);
                                 } else {
-                                    tables.lo_hi_all_unchecked(row, pairs);
+                                    reader.lo_hi_all(row, pairs);
                                 }
                                 let mut value = F::Accumulator::default();
                                 for ((_, hi), rho) in

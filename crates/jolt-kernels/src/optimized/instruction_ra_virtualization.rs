@@ -249,12 +249,15 @@ impl<F: JoltField> OptimizedInstructionRaVirtualizationKernel<F> {
             return self.message_single_factor(folded_ra, round, previous_claim);
         }
         let num_committed = folded_ra.num_polys();
+        let reader = folded_ra
+            .round_reader(1 << self.gruen.remaining_rounds(), num_committed)
+            .map_err(table_bind_error)?;
         let paired = folded_ra.paired_lo_hi(num_committed);
         let gather = |row, pairs: &mut [(F, F)]| {
             if let Some(paired) = &paired {
                 paired_gather(paired, row, pairs);
             } else {
-                folded_ra.lo_hi_all_unchecked(row, pairs);
+                reader.lo_hi_all(row, pairs);
             }
         };
         let prefix_pairs = folded_ra.prefix_len().div_ceil(2);
@@ -399,6 +402,9 @@ impl<F: JoltField> OptimizedInstructionRaVirtualizationKernel<F> {
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
         let num_committed = folded_ra.num_polys();
+        let reader = folded_ra
+            .round_reader(1 << self.gruen.remaining_rounds(), num_committed)
+            .map_err(table_bind_error)?;
         let prefix_pairs = folded_ra.prefix_len().div_ceil(2);
         let tail = folded_ra
             .tail_values()
@@ -411,7 +417,7 @@ impl<F: JoltField> OptimizedInstructionRaVirtualizationKernel<F> {
             prefix_pairs,
             || ([F::zero(); 3], vec![(F::zero(), F::zero()); num_committed]),
             |(acc, pairs), row, _x_in, e_in| {
-                folded_ra.lo_hi_all_unchecked(row, pairs);
+                reader.lo_hi_all(row, pairs);
                 let mut at_0 = F::zero();
                 let mut at_1 = F::zero();
                 let mut at_2 = F::zero();

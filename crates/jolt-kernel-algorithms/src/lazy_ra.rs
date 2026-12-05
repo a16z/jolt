@@ -525,6 +525,14 @@ pub enum LazyRaError {
         /// Number of scalar or pair rows in the current domain.
         rows: usize,
     },
+    /// The table and round driver disagree on the bound domain length.
+    #[error("expected {expected} rows in the bound domain, got {actual}")]
+    DomainLengthMismatch {
+        /// Number of rows required by the round driver.
+        expected: usize,
+        /// Number of rows in the bound table.
+        actual: usize,
+    },
     /// A pair gather requires exactly one output slot per polynomial.
     #[error("expected {expected} output pairs, got {actual}")]
     OutputLengthMismatch {
@@ -578,6 +586,63 @@ pub enum LazyFoldedRa<F: JoltField, S> {
     Prefix(LazyRaPrefix<F>),
     /// Row-major values for a prefix or the full bound domain.
     Rows(LazyRaRows<F>),
+}
+
+/// Borrows a selector table for repeated reads during a sumcheck round.
+/// Obtain it with [`LazyFoldedRa::round_reader`] to validate the table dimensions
+/// before entering the row loop.
+pub struct RoundReader<'a, F: JoltField, S> {
+    table: &'a LazyFoldedRa<F, S>,
+    rows: usize,
+    columns: usize,
+}
+
+// Compressed rows have no backing slice for their constant suffix. Zero-sized
+// elements let slice indexing enforce the logical bounds without allocating it.
+const ROUND_INDICES: &[()] = &[(); usize::MAX];
+
+impl<F: JoltField, S: ChunkIndexSource> RoundReader<'_, F, S> {
+    #[inline]
+    fn check_read(row: usize, rows: usize, valid_width: bool) {
+        // An invalid polynomial or buffer width admits no rows, so one slice
+        // index enforces both bounds before reading or writing anything.
+        let rows = rows * usize::from(valid_width);
+        let () = ROUND_INDICES[..rows][row];
+    }
+
+    /// Reads a polynomial at a row of the validated domain.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `polynomial` or `row` is outside the validated domain.
+    #[inline]
+    pub fn value(&self, polynomial: usize, row: usize) -> F {
+        Self::check_read(row, self.rows, polynomial < self.columns);
+        self.table.value_unchecked(polynomial, row)
+    }
+
+    /// Reads one polynomial at the adjacent rows `2 * row` and `2 * row + 1`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `polynomial` or the pair row is out of range.
+    #[inline]
+    pub fn lo_hi(&self, polynomial: usize, row: usize) -> (F, F) {
+        Self::check_read(row, self.rows / 2, polynomial < self.columns);
+        self.table.lo_hi_unchecked(polynomial, row)
+    }
+
+    /// Writes one pair per polynomial into `out` in polynomial order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the pair row is out of range or `out` has a different width
+    /// from the one validated for this round.
+    #[inline]
+    pub fn lo_hi_all(&self, row: usize, out: &mut [(F, F)]) {
+        Self::check_read(row, self.rows / 2, out.len() == self.columns);
+        self.table.lo_hi_all_unchecked(row, out);
+    }
 }
 
 /// Opaque branch tables and stable source of a lazy one-hot column family.
@@ -1002,6 +1067,40 @@ impl<F: JoltField, S: ChunkIndexSource> LazyFoldedRa<F, S> {
         Ok(())
     }
 
+    /// Checks the round driver's bound domain length and pair output width once
+    /// so row reads can reuse those dimensions for the duration of the round.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LazyRaError::DomainLengthMismatch`] if `expected_len` differs
+    /// from the bound domain length, or [`LazyRaError::OutputLengthMismatch`]
+    /// if `out_len` differs from the number of polynomials.
+    pub fn round_reader(
+        &self,
+        expected_len: usize,
+        out_len: usize,
+    ) -> Result<RoundReader<'_, F, S>, LazyRaError> {
+        let actual = self.domain_len();
+        if expected_len != actual {
+            return Err(LazyRaError::DomainLengthMismatch {
+                expected: expected_len,
+                actual,
+            });
+        }
+        let expected = self.num_polys();
+        if out_len != expected {
+            return Err(LazyRaError::OutputLengthMismatch {
+                expected,
+                actual: out_len,
+            });
+        }
+        Ok(RoundReader {
+            table: self,
+            rows: expected_len,
+            columns: out_len,
+        })
+    }
+
     /// First constant row in the current, partially bound domain.
     pub fn prefix_len(&self) -> usize {
         match self {
@@ -1037,9 +1136,8 @@ impl<F: JoltField, S: ChunkIndexSource> LazyFoldedRa<F, S> {
         Ok(self.value_unchecked(i, j))
     }
 
-    /// Read an evaluation when the round driver has validated the polynomial and row.
     #[inline]
-    pub fn value_unchecked(&self, i: usize, j: usize) -> F {
+    fn value_unchecked(&self, i: usize, j: usize) -> F {
         match self {
             Self::Lazy(LazyRaBranches {
                 tables,
@@ -1071,9 +1169,8 @@ impl<F: JoltField, S: ChunkIndexSource> LazyFoldedRa<F, S> {
         Ok(self.lo_hi_unchecked(i, row))
     }
 
-    /// Read a pair when the round driver has validated the polynomial and pair row.
     #[inline]
-    pub fn lo_hi_unchecked(&self, i: usize, row: usize) -> (F, F) {
+    fn lo_hi_unchecked(&self, i: usize, row: usize) -> (F, F) {
         (
             self.value_unchecked(i, 2 * row),
             self.value_unchecked(i, 2 * row + 1),
@@ -1119,9 +1216,8 @@ impl<F: JoltField, S: ChunkIndexSource> LazyFoldedRa<F, S> {
         Ok(())
     }
 
-    /// Gather a validated pair row into a buffer with one slot per polynomial.
     #[inline]
-    pub fn lo_hi_all_unchecked(&self, row: usize, out: &mut [(F, F)]) {
+    fn lo_hi_all_unchecked(&self, row: usize, out: &mut [(F, F)]) {
         match self {
             Self::Lazy(LazyRaBranches {
                 tables,
@@ -1776,6 +1872,7 @@ mod boundary_tests {
     };
     use jolt_field::{Fr, One, F8};
     use jolt_poly::{BindingOrder, Polynomial};
+    use std::panic::{catch_unwind, AssertUnwindSafe};
 
     struct BoundedIndices {
         cycles: usize,
@@ -2008,6 +2105,60 @@ mod boundary_tests {
             );
             assert_eq!(family.final_values(), Ok(vec![entry; columns]));
         }
+    }
+
+    #[test]
+    fn round_reader_checks_bound_length_and_output_width() {
+        let mut family =
+            LazyFoldedRa::<_, BoundedIndices>::from_rows(Vec::new(), vec![F8::one(); 2], 8)
+                .expect("valid constant rows");
+        family.bind(F8::one()).expect("unbound variable");
+
+        for expected_len in [0, 2, 8, usize::MAX] {
+            assert_eq!(
+                family.round_reader(expected_len, 2).err(),
+                Some(LazyRaError::DomainLengthMismatch {
+                    expected: expected_len,
+                    actual: 4,
+                })
+            );
+        }
+        for out_len in [0, 1, 3, usize::MAX] {
+            assert_eq!(
+                family.round_reader(4, out_len).err(),
+                Some(LazyRaError::OutputLengthMismatch {
+                    expected: 2,
+                    actual: out_len,
+                })
+            );
+        }
+        assert!(family.round_reader(4, 2).is_ok());
+    }
+
+    #[test]
+    fn round_reader_checks_indices_and_buffers_for_compressed_rows() {
+        let tail = [F8::one(), F8::from_raw(0x42)];
+        let family = LazyFoldedRa::<_, BoundedIndices>::from_rows(Vec::new(), tail.to_vec(), 4)
+            .expect("valid constant rows");
+        let reader = family
+            .round_reader(4, 2)
+            .expect("matching round dimensions");
+        let sentinel = (tail[1], tail[0]);
+        let mut pairs = [sentinel; 2];
+        assert_eq!(reader.value(1, 3), tail[1]);
+        assert_eq!(reader.lo_hi(1, 1), (tail[1], tail[1]));
+        reader.lo_hi_all(1, &mut pairs);
+        assert_eq!(pairs, tail.map(|v| (v, v)));
+
+        let mut pairs = [sentinel; 3];
+        assert!(catch_unwind(|| reader.value(0, 4)).is_err());
+        assert!(catch_unwind(|| reader.value(2, 0)).is_err());
+        assert!(catch_unwind(|| reader.lo_hi(0, 2)).is_err());
+        assert!(catch_unwind(|| reader.lo_hi(2, 0)).is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| reader.lo_hi_all(2, &mut pairs[..2]))).is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| reader.lo_hi_all(0, &mut pairs[..1]))).is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| reader.lo_hi_all(0, &mut pairs))).is_err());
+        assert_eq!(pairs, [sentinel; 3]);
     }
 
     #[test]

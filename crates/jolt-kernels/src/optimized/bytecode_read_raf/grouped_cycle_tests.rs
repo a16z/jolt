@@ -101,9 +101,10 @@ fn check<F: JoltField>(num_ra: usize, log_n: usize, period: usize, grouped_round
     for round in 0..=4 {
         let groups = combined.len() / 2;
         let rows = kernel.rows.lazy().unwrap();
-        let grouped = kernel.grouped_evals(rows, groups);
+        let reader = rows.ra.round_reader(combined.len(), num_ra).unwrap();
+        let grouped = kernel.grouped_evals(rows, &reader, groups);
         assert_eq!(grouped.is_some(), round < grouped_rounds);
-        let product = kernel.four_ra_evals(rows, groups);
+        let product = kernel.four_ra_evals(rows, &reader, groups);
         assert_eq!(product.is_some(), num_ra == 4);
         let at = |poly: &Polynomial<F>, y: usize, t: F| {
             let (lo, hi) = pair(poly, y);

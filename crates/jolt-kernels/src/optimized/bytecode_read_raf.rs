@@ -58,6 +58,7 @@ use jolt_claims::protocols::jolt::geometry::dimensions::{
 use jolt_claims::protocols::jolt::JoltOpeningId;
 use jolt_claims::OutputClaims;
 use jolt_field::{Accumulator, JoltField};
+use jolt_kernel_algorithms::lazy_ra::RoundReader;
 use jolt_kernel_algorithms::TableError;
 #[cfg(feature = "akita")]
 use jolt_poly::bind_prefix_in_place;
@@ -84,8 +85,8 @@ use super::lazy_ra::{ChunkIndexSource, LazyFoldedRa};
 use super::support::{
     bind_all, eq_table, gamma_powers, map_reduce_chunks, merge_evals, pair, par_sum_pair_groups,
     par_sum_pair_groups_reusing, repeat_hash, repeats_often_in_window,
-    round_poly_from_skipped_evals, table_extraction_error, table_geometry, RepeatCache,
-    RoundProgress,
+    round_poly_from_skipped_evals, table_bind_error, table_extraction_error, table_geometry,
+    RepeatCache, RoundProgress,
 };
 use crate::{
     KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
@@ -1340,11 +1341,12 @@ impl<F: JoltField> CycleKernel<F> {
     fn accumulate_group(
         &self,
         rows: &LazyRows<F>,
+        reader: &RoundReader<'_, F, BytecodePcChunks>,
         y: usize,
         acc: &mut [F],
         ra_pairs: &mut [(F, F)],
     ) {
-        Self::accumulate_coefficient(&rows.ra, y, self.coefficient(rows, y), acc, ra_pairs);
+        Self::accumulate_coefficient(reader, y, self.coefficient(rows, y), acc, ra_pairs);
     }
 
     /// `[C(0), C(1) - C(0), 2 * quadratic_coefficient(C)]`; each coordinate
@@ -1383,14 +1385,14 @@ impl<F: JoltField> CycleKernel<F> {
     /// [`Self::accumulate_samples`] on group `y`'s factors of `ra`.
     #[inline]
     fn accumulate_coefficient(
-        ra: &LazyFoldedRa<F, BytecodePcChunks>,
+        reader: &RoundReader<'_, F, BytecodePcChunks>,
         y: usize,
         coefficient: [F; 3],
         acc: &mut [F],
         ra_pairs: &mut [(F, F)],
     ) {
         Self::accumulate_samples(coefficient, acc, ra_pairs, |pairs| {
-            ra.lo_hi_all_unchecked(y, pairs);
+            reader.lo_hi_all(y, pairs);
         });
     }
 
@@ -1442,7 +1444,12 @@ impl<F: JoltField> CycleKernel<F> {
 }
 
 impl<F: JoltField> CycleKernel<F> {
-    fn grouped_evals(&self, rows: &LazyRows<F>, half: usize) -> Option<Vec<F>> {
+    fn grouped_evals(
+        &self,
+        rows: &LazyRows<F>,
+        reader: &RoundReader<'_, F, BytecodePcChunks>,
+        half: usize,
+    ) -> Option<Vec<F>> {
         let ra = &rows.ra;
         let branches = ra.lazy_branches().ok()?;
         let (width, source) = (branches.width(), branches.source());
@@ -1470,12 +1477,12 @@ impl<F: JoltField> CycleKernel<F> {
                         }
                         continue;
                     }
-                    Self::accumulate_coefficient(ra, *old, *sum, &mut acc, &mut pairs);
+                    Self::accumulate_coefficient(reader, *old, *sum, &mut acc, &mut pairs);
                 }
                 *entry = Some((y, coefficients));
             }
             for (y, coefficients) in cache.drain() {
-                Self::accumulate_coefficient(ra, y, coefficients, &mut acc, &mut pairs);
+                Self::accumulate_coefficient(reader, y, coefficients, &mut acc, &mut pairs);
             }
             acc
         };
@@ -1497,7 +1504,12 @@ impl<F: JoltField> CycleKernel<F> {
     // Pair the four linear RA factors into two quadratics. Their samples at
     // 0, 2, ..., degree need only additions after the initial products; the
     // final coefficient multiplication is accumulated before reduction.
-    fn four_ra_evals(&self, rows: &LazyRows<F>, half: usize) -> Option<Vec<F>> {
+    fn four_ra_evals(
+        &self,
+        rows: &LazyRows<F>,
+        reader: &RoundReader<'_, F, BytecodePcChunks>,
+        half: usize,
+    ) -> Option<Vec<F>> {
         fn quadratic<F: JoltField>(a: (F, F), b: (F, F)) -> [F; 4] {
             let zero = a.0 * b.0;
             let one = a.1 * b.1;
@@ -1518,7 +1530,7 @@ impl<F: JoltField> CycleKernel<F> {
                 let mut pairs = [(F::zero(), F::zero()); 4];
                 for y in range {
                     let [at_zero, mut delta, second] = self.coefficient(rows, y);
-                    ra.lo_hi_all_unchecked(y, &mut pairs);
+                    reader.lo_hi_all(y, &mut pairs);
                     let mut coefficient = at_zero + delta + delta + second;
                     delta += second + second;
                     let mut left = quadratic(pairs[0], pairs[1]);
@@ -1563,15 +1575,22 @@ impl<F: JoltField> ProveRounds<F> for CycleKernel<F> {
             CycleRows::Lazy(rows) => {
                 let half = self.combined.prefix_len().div_ceil(2);
                 let num_ra = rows.ra.num_polys();
+                let domain_len = 1 << (self.progress.total() - self.progress.bound());
+                let reader = rows
+                    .ra
+                    .round_reader(domain_len, num_ra)
+                    .map_err(table_bind_error)?;
                 let evals = self
-                    .grouped_evals(rows, half)
-                    .or_else(|| self.four_ra_evals(rows, half))
+                    .grouped_evals(rows, &reader, half)
+                    .or_else(|| self.four_ra_evals(rows, &reader, half))
                     .unwrap_or_else(|| {
                         par_sum_pair_groups_reusing(
                             half,
                             slots,
                             || vec![(F::zero(), F::zero()); num_ra],
-                            |acc, ra_pairs, y| self.accumulate_group(rows, y, acc, ra_pairs),
+                            |acc, ra_pairs, y| {
+                                self.accumulate_group(rows, &reader, y, acc, ra_pairs);
+                            },
                         )
                     });
                 (evals, half, rows.ra.tail_values())
