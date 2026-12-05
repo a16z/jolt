@@ -47,11 +47,14 @@ transcript-poseidon = ["bn254", "dep:light-poseidon"]
 # Keccak-256 (`0x01` pad) instead of SHA3-256 for every digest a statement or
 # key binds (`DigestHasher`). Names itself in `PROTOCOL_ID`.
 keccak256-digests = []
+# Use the RV64 Keccak instructions for statement and key digests.
+keccak-precompile = ["dep:jolt-platform"]
 # Scripted challenges, native replay, and work counters for tests.
 test-utils = []
 
 [dependencies]
 jolt-inlines-blake2 = { workspace = true, optional = true }
+jolt-platform = { workspace = true, optional = true }
 ark-bn254 = { workspace = true, optional = true }
 ark-ff = { workspace = true, optional = true }
 light-poseidon = { workspace = true, optional = true }
@@ -66,6 +69,9 @@ jolt-field = { path = "../jolt-field", default-features = false, features = [
 ] }
 serde.workspace = true
 sha3.workspace = true
+
+[target.'cfg(not(target_arch = "riscv64"))'.dependencies]
+keccak = "0.2.0"
 
 # spongefish seeds the prover's private RNG from getrandom 0.4, which needs
 # an explicit backend on wasm32-unknown-unknown.
@@ -99,6 +105,10 @@ required-features = ["transcript-keccak"]
 [[test]]
 name = "blake2b_tests"
 required-features = ["bn254", "transcript-blake2b"]
+
+[[test]]
+name = "keccak_precompile"
+required-features = ["keccak-precompile"]
 
 [[test]]
 name = "keccak_tests"

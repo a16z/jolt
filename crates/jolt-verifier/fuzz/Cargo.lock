@@ -744,6 +744,7 @@ dependencies = [
  "ark-bn254",
  "ark-ff",
  "jolt-field",
+ "keccak",
  "serde",
  "sha3",
  "shake",

@@ -48,6 +48,8 @@ mod digest_hash;
 mod grind_bits;
 #[cfg(feature = "transcript-blake2b")]
 mod hash_bridge;
+#[cfg(feature = "keccak-precompile")]
+mod keccak_precompile;
 mod no_commitment;
 #[cfg(feature = "transcript-poseidon")]
 mod poseidon;

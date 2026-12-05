@@ -474,6 +474,7 @@ dependencies = [
  "blake2",
  "getrandom",
  "jolt-field",
+ "keccak",
  "serde",
  "sha3",
  "shake",

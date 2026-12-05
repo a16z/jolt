@@ -8,9 +8,9 @@
 //! exactly one. [`PROTOCOL_ID`](crate::PROTOCOL_ID) names the selection, so a
 //! proof made under one never verifies under the other.
 
-#[cfg(feature = "keccak256-digests")]
+#[cfg(all(feature = "keccak256-digests", not(feature = "keccak-precompile")))]
 use sha3::Keccak256;
-#[cfg(not(feature = "keccak256-digests"))]
+#[cfg(not(any(feature = "keccak256-digests", feature = "keccak-precompile")))]
 use sha3::Sha3_256;
 #[cfg(feature = "test-utils")]
 use std::sync::Arc;
@@ -37,11 +37,13 @@ pub const DIGEST_HASH: DigestHash = DigestHash::Sha3_256;
 pub const DIGEST_HASH: DigestHash = DigestHash::Keccak256;
 
 /// The hasher for [`DIGEST_HASH`].
-#[cfg(not(feature = "keccak256-digests"))]
+#[cfg(not(any(feature = "keccak256-digests", feature = "keccak-precompile")))]
 pub type DigestHasher = Sha3_256;
 /// The hasher for [`DIGEST_HASH`].
-#[cfg(feature = "keccak256-digests")]
+#[cfg(all(feature = "keccak256-digests", not(feature = "keccak-precompile")))]
 pub type DigestHasher = Keccak256;
+#[cfg(feature = "keccak-precompile")]
+pub use crate::keccak_precompile::DigestHasher;
 
 /// The selected digest instrumented so tests can bound hash work with
 /// [`record_digest_work`](crate::record_digest_work).
