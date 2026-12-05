@@ -1,5 +1,3 @@
-use std::slice::Iter;
-
 use jolt_field::Field;
 use jolt_poly::{eval_round_wire, CompressedPoly, WireFormat};
 use jolt_transcript::{require_no_pow, Encoding, FieldTranscript};
@@ -16,25 +14,6 @@ use crate::round_proof::{ClearRound, RoundEncoding, RoundMessage};
 use crate::schedule::DegreeSchedule;
 
 pub struct SumcheckVerifier;
-
-/// Lends compressed coefficients already stored in a proof or a borrowed view
-/// of it, so verification can check their widths without copying field values.
-pub trait CompressedRoundSource<F: Field> {
-    /// Yields the actual coefficient slices in round order for shape
-    /// validation and transcript replay.
-    fn rounds<'a>(&'a self) -> impl ExactSizeIterator<Item = &'a [F]>
-    where
-        F: 'a;
-}
-
-impl<F: Field> CompressedRoundSource<F> for Iter<'_, CompressedPoly<F>> {
-    fn rounds<'a>(&'a self) -> impl ExactSizeIterator<Item = &'a [F]>
-    where
-        F: 'a,
-    {
-        self.clone().map(CompressedPoly::coeffs_except_linear_term)
-    }
-}
 
 impl SumcheckVerifier {
     /// Verifies a sumcheck proof.
@@ -110,7 +89,6 @@ impl SumcheckVerifier {
         Ok(EvaluationClaim::new(challenges, running_sum))
     }
 
-    #[tracing::instrument(skip_all, name = "SumcheckVerifier::verify_compressed")]
     pub fn verify_compressed<F, T>(
         claim: &SumcheckClaim<F>,
         proof: &CompressedSumcheckProof<F>,
@@ -188,7 +166,10 @@ impl SumcheckVerifier {
     {
         Self::compressed_nonces::<F, T>(
             degrees,
-            proof.round_polynomials.iter().rounds(),
+            proof
+                .round_polynomials
+                .iter()
+                .map(CompressedPoly::coeffs_except_linear_term),
             &proof.pow_nonces,
             true,
         )
@@ -202,7 +183,7 @@ impl SumcheckVerifier {
     pub fn verify_compressed_scheduled_borrowed<F, T>(
         claimed_sum: F,
         degrees: &DegreeSchedule,
-        source: impl CompressedRoundSource<F>,
+        rounds: &[&[F]],
         pow_nonces: &[u64],
         transcript: &mut T,
     ) -> Result<EvaluationClaim<F>, SumcheckError<F>>
@@ -210,24 +191,10 @@ impl SumcheckVerifier {
         F: Field + Encoding,
         T: FieldTranscript<F>,
     {
-        let mut rounds = source.rounds();
-        let expected = degrees.num_rounds();
-        Self::check_round_count(expected, rounds.len())?;
-        let mut coefficients = Vec::new();
-        coefficients
-            .try_reserve_exact(expected)
-            .map_err(|_| SumcheckError::ScheduleAllocationFailed { rounds: expected })?;
-        coefficients.extend(rounds.by_ref().take(expected));
-        if rounds.next().is_some() {
-            return Err(SumcheckError::WrongNumberOfRounds {
-                expected,
-                got: expected.saturating_add(1),
-            });
-        }
         Self::verify_compressed_schedule(
             claimed_sum,
             degrees,
-            coefficients.iter().copied(),
+            rounds.iter().copied(),
             pow_nonces,
             transcript,
         )
@@ -283,11 +250,7 @@ impl SumcheckVerifier {
                 }
             }
         }
-        if degrees.is_uniform() {
-            RoundNonces::new::<F, T>(degrees.max_degree(), degrees.num_rounds(), nonces)
-        } else {
-            RoundNonces::scheduled::<F, T>(degrees, nonces)
-        }
+        RoundNonces::scheduled::<F, T>(degrees, nonces)
     }
 
     fn check_round_count<F: Field>(expected: usize, got: usize) -> Result<(), SumcheckError<F>> {
@@ -311,6 +274,7 @@ impl SumcheckVerifier {
         Ok(())
     }
 
+    #[tracing::instrument(skip_all, name = "SumcheckVerifier::verify_compressed")]
     fn reduce_compressed<'a, F, T>(
         mut running_sum: F,
         degrees: impl Iterator<Item = usize>,

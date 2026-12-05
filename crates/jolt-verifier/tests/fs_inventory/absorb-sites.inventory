@@ -52,6 +52,7 @@ jolt-sumcheck::recorder.rs::ClearSumcheckRecorder<F>::absorb_input_claims::appen
 jolt-sumcheck::recorder.rs::ClearSumcheckRecorder<F>::absorb_round::absorb_round_with_encoding#0::self.absorb_round_with_encoding(round_poly,degree_bound,RoundEncoding::CountPrefixed,transcript,)
 jolt-sumcheck::recorder.rs::ClearSumcheckRecorder<F>::absorb_round_with_encoding::absorb_compressed_round#0::encoding.absorb_compressed_round(transcript,compressed.coeffs_except_linear_term())
 jolt-sumcheck::recorder.rs::ClearSumcheckRecorder<F>::finish::append_private#0::transcript.append_private(output_claim_values)
+jolt-sumcheck::recorder.rs::CommittedSumcheckRecorder<'_,F,VC,R>::absorb_round_with_encoding::absorb_round#0::self.absorb_round(round_poly,degree_bound,transcript)
 jolt-sumcheck::recorder.rs::SumcheckRecorder::absorb_round_with_encoding::absorb_round#0::self.absorb_round(round_poly,degree_bound,transcript)
 jolt-sumcheck::round_proof.rs::RoundEncoding::absorb_compressed_round::append_compressed_round#0::append_compressed_round(transcript,sent)
 jolt-sumcheck::round_proof.rs::RoundEncoding::absorb_compressed_round::append_private#1::transcript.append_private(sent)

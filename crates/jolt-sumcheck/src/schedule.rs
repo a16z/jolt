@@ -187,7 +187,7 @@ impl DegreeSchedule {
     }
 
     /// The largest round degree bound. An empty uniform schedule retains its
-    /// declared bound for proof-of-work pricing.
+    /// declared bound.
     pub fn max_degree(&self) -> usize {
         match &self.bounds {
             DegreeBounds::Uniform { degree, .. } => *degree,

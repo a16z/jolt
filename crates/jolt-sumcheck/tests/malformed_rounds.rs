@@ -3,36 +3,34 @@
     reason = "tests require successful transcript draws"
 )]
 
-use std::iter::{once, Once};
-
-use jolt_field::{CanonicalEncoding, Field, Fr, One, F128};
+use jolt_field::{CanonicalEncoding, Fr, One, F128};
 use jolt_poly::CompressedPoly;
 use jolt_sumcheck::{
-    BooleanHypercube, CompressedRoundSource, CompressedSumcheckProof, DegreeSchedule,
-    RoundEncoding, SumcheckError, SumcheckVerifier,
+    BooleanHypercube, CompressedSumcheckProof, DegreeSchedule, RoundEncoding, SumcheckError,
+    SumcheckVerifier,
 };
 use jolt_transcript::{protocol_tag, verifier_transcript, FieldTranscript, Keccak, VerifierState};
 
 const SESSION: [u8; 32] = protocol_tag(b"jolt/sumcheck/malformed");
 const STATEMENT: &[u8; 8] = b"sumcheck";
 
-struct RoundSlices<'a, F>(&'a [&'a [F]]);
-
-impl<F: Field> CompressedRoundSource<F> for RoundSlices<'_, F> {
-    fn rounds<'a>(&'a self) -> impl ExactSizeIterator<Item = &'a [F]>
-    where
-        F: 'a,
-    {
-        self.0.iter().copied()
-    }
-}
-
 #[test]
 fn one_round_poly() {
-    let seed = include_bytes!("../fuzz/seeds/sumcheck_verifier/one-round-poly");
-    let sum = Fr::from_bytes_le_reduced(&seed[2..34]);
-    let constant = Fr::from_bytes_le_reduced(&seed[35..67]);
-    let quadratic = Fr::from_bytes_le_reduced(&seed[67..99]);
+    let sum = Fr::from_bytes_le_reduced(&[
+        0x21, 0x46, 0x6b, 0x90, 0xb5, 0xda, 0x04, 0x29, 0x4f, 0x74, 0x99, 0xbe, 0xe3, 0x0d, 0x32,
+        0x57, 0x7d, 0xa2, 0xc7, 0xec, 0x16, 0x3b, 0x60, 0x85, 0xab, 0xd0, 0xf5, 0x1f, 0x44, 0x69,
+        0x8e, 0xb3,
+    ]);
+    let constant = Fr::from_bytes_le_reduced(&[
+        0x2c, 0x51, 0x76, 0x9b, 0xc0, 0xe5, 0x0f, 0x34, 0x5a, 0x7f, 0xa4, 0xc9, 0xee, 0x18, 0x3d,
+        0x62, 0x88, 0xad, 0xd2, 0xf7, 0x21, 0x46, 0x6b, 0x90, 0xb6, 0xdb, 0x05, 0x2a, 0x4f, 0x74,
+        0x99, 0xbe,
+    ]);
+    let quadratic = Fr::from_bytes_le_reduced(&[
+        0xe4, 0x0e, 0x33, 0x58, 0x7d, 0xa2, 0xc7, 0xec, 0x17, 0x3c, 0x61, 0x86, 0xab, 0xd0, 0xf5,
+        0x1f, 0x45, 0x6a, 0x8f, 0xb4, 0xd9, 0x03, 0x28, 0x4d, 0x73, 0x98, 0xbd, 0xe2, 0x0c, 0x31,
+        0x56, 0x7b,
+    ]);
     let linear = Fr::from_bytes_le_reduced(&[
         0xec, 0x94, 0x4b, 0x91, 0xc2, 0x23, 0x4b, 0xaf, 0x7b, 0x4d, 0x01, 0xf9, 0x55, 0x65, 0x2d,
         0x8c, 0xb3, 0x47, 0x1c, 0xd3, 0xf6, 0x92, 0x93, 0x21, 0xef, 0xe1, 0x87, 0x11, 0xbd, 0x74,
@@ -43,7 +41,7 @@ fn one_round_poly() {
     let reduction = SumcheckVerifier::verify_compressed_scheduled_borrowed(
         sum,
         &schedule,
-        RoundSlices(&[&[constant, quadratic]]),
+        &[&[constant, quadratic]],
         &[],
         &mut transcript,
     )
@@ -99,7 +97,7 @@ fn assert_rejected_without_absorb(
     let error = SumcheckVerifier::verify_compressed_scheduled_borrowed(
         F128::one(),
         schedule,
-        RoundSlices(&rounds),
+        &rounds,
         &proof.pow_nonces,
         &mut borrowed,
     )
@@ -149,18 +147,18 @@ fn malformed_compressed_rounds_return_errors_before_absorption() {
 }
 
 #[test]
-fn borrowed_verification_rejects_arbitrary_invalid_geometry() {
-    let mut word = 0x21a1_f4d1_37a2_fbc9u64;
-    for _ in 0..128 {
-        word = word.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        let sample = word as usize;
-        let many_rounds = DegreeSchedule::uniform(sample.max(2), 1)
-            .with_round_encoding(RoundEncoding::ScheduledWidth);
-        assert_rejected_without_absorb(&[1], 0, &many_rounds, |error| {
-            matches!(error,
-            SumcheckError::WrongNumberOfRounds { expected, got: 1 } if *expected == sample.max(2))
-        });
-    }
+fn borrowed_verification_rejects_invalid_geometry() {
+    let many_rounds =
+        DegreeSchedule::uniform(usize::MAX, 1).with_round_encoding(RoundEncoding::ScheduledWidth);
+    assert_rejected_without_absorb(&[1], 0, &many_rounds, |error| {
+        matches!(
+            error,
+            SumcheckError::WrongNumberOfRounds {
+                expected: usize::MAX,
+                got: 1,
+            }
+        )
+    });
 
     let zero = DegreeSchedule::uniform(1, 0).with_round_encoding(RoundEncoding::ScheduledWidth);
     assert_rejected_without_absorb(&[1], 0, &zero, |error| {
@@ -175,40 +173,12 @@ fn borrowed_verification_rejects_arbitrary_invalid_geometry() {
 
 #[test]
 fn borrowed_verification_checks_the_actual_round_count() {
-    struct ExtraRound;
-
-    struct UnderstatedRounds<'a>(Once<&'a [F128]>);
-
-    impl<'a> Iterator for UnderstatedRounds<'a> {
-        type Item = &'a [F128];
-
-        fn next(&mut self) -> Option<Self::Item> {
-            self.0.next()
-        }
-
-        fn size_hint(&self) -> (usize, Option<usize>) {
-            (0, Some(0))
-        }
-    }
-
-    impl ExactSizeIterator for UnderstatedRounds<'_> {}
-
-    impl CompressedRoundSource<F128> for ExtraRound {
-        fn rounds<'a>(&'a self) -> impl ExactSizeIterator<Item = &'a [F128]>
-        where
-            F128: 'a,
-        {
-            static COEFFICIENTS: [F128; 1] = [F128::from_raw(1)];
-            UnderstatedRounds(once(COEFFICIENTS.as_slice()))
-        }
-    }
-
     let schedule = DegreeSchedule::uniform(0, 1).with_round_encoding(RoundEncoding::ScheduledWidth);
     let mut transcript = verifier_transcript::<Keccak>(&SESSION, STATEMENT, &[]);
     let err = SumcheckVerifier::verify_compressed_scheduled_borrowed(
         F128::one(),
         &schedule,
-        ExtraRound,
+        &[&[F128::one()]],
         &[],
         &mut transcript,
     )

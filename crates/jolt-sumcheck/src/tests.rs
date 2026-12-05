@@ -1640,55 +1640,57 @@ fn prove_batch_committed_twin_matches_committed_consistency() {
 #[test]
 fn batch_prover_records_a_degree_zero_committed_round() {
     use crate::{
-        prove_batch, BatchMember, BatchPrelude, CommittedSumcheckRecorder, SequentialRounds,
-        SumcheckRecorder,
+        prove_batch, BatchMember, BatchPrelude, CommittedSumcheckRecorder, RoundEncoding,
+        SequentialRounds, SumcheckRecorder,
     };
 
-    let degrees = DegreeSchedule::uniform(1, 0);
     let constant = F::from_u64(7);
-    let prelude = BatchPrelude::try_new_scheduled(
-        vec![BatchMember {
-            input_claim: constant + constant,
-            coefficient: F::from_u64(1),
-            rounds: 1,
-            offset: 0,
-        }],
-        degrees.clone(),
-    )
-    .unwrap();
-    let mut member = DenseMember {
-        evals: vec![constant; 2],
-        num_rounds: 1,
-    };
     let transcript = || {
         prover_transcript::<Blake2b512>(
             &jolt_transcript::protocol_tag(b"constant-committed-round"),
             b"",
         )
     };
-    let mut prover = transcript();
     let setup = pedersen_setup(1);
-    let mut recorder =
-        CommittedSumcheckRecorder::<F, Pedersen<Bn254G1>, _>::new(&setup, OsRng).unwrap();
-    let proved = prove_batch(
-        &prelude,
-        &mut [&mut member],
-        &mut SequentialRounds,
-        &mut recorder,
-        &mut prover,
-    )
-    .unwrap();
-    let recorded = recorder.finish(&[], &mut prover).unwrap();
-    assert_eq!(
-        recorded.committed_witness.unwrap().round_coefficients,
-        [vec![constant]]
-    );
-    let verified = recorded
-        .proof
-        .verify_committed_consistency_scheduled(&degrees, &mut transcript())
+    for encoding in [RoundEncoding::CountPrefixed, RoundEncoding::ScheduledWidth] {
+        let degrees = DegreeSchedule::uniform(1, 0).with_round_encoding(encoding);
+        let prelude = BatchPrelude::try_new_scheduled(
+            vec![BatchMember {
+                input_claim: constant + constant,
+                coefficient: F::from_u64(1),
+                rounds: 1,
+                offset: 0,
+            }],
+            degrees.clone(),
+        )
         .unwrap();
-    assert_eq!(verified.challenges(), proved.challenges);
-    assert_eq!(proved.final_claim, constant);
+        let mut member = DenseMember {
+            evals: vec![constant; 2],
+            num_rounds: 1,
+        };
+        let mut prover = transcript();
+        let mut recorder =
+            CommittedSumcheckRecorder::<F, Pedersen<Bn254G1>, _>::new(&setup, OsRng).unwrap();
+        let proved = prove_batch(
+            &prelude,
+            &mut [&mut member],
+            &mut SequentialRounds,
+            &mut recorder,
+            &mut prover,
+        )
+        .unwrap();
+        let recorded = recorder.finish(&[], &mut prover).unwrap();
+        assert_eq!(
+            recorded.committed_witness.unwrap().round_coefficients,
+            [vec![constant]]
+        );
+        let verified = recorded
+            .proof
+            .verify_committed_consistency_scheduled(&degrees, &mut transcript())
+            .unwrap();
+        assert_eq!(verified.challenges(), proved.challenges);
+        assert_eq!(proved.final_claim, constant);
+    }
 }
 
 /// Twin-transcript lock for the clear uni-skip prover against the verify

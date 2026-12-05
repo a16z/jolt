@@ -193,4 +193,4 @@ pub use single::{
     SingleFormat, SingleInstance, SingleReduction, SingleSumcheckProof, SumcheckShape,
     VerifierRoundChannel,
 };
-pub use verifier::{CompressedRoundSource, SumcheckVerifier};
+pub use verifier::SumcheckVerifier;

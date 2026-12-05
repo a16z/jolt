@@ -10,10 +10,11 @@
 //!
 //! The generated `begin_batch` drivers (`#[derive(SumcheckBatch)]` in
 //! `jolt-verifier`) call [`absorb_input_claims`](SumcheckRecorder::absorb_input_claims);
-//! the prove-side round loop calls `absorb_round` per round and `finish` once.
+//! the prove-side round loop calls `absorb_round_with_encoding` per round and
+//! `finish` once.
 //! The clear verifier also runs `begin_batch` (with [`ClearSumcheckRecorder`])
 //! so the two sides share the head's Fiat-Shamir sequence structurally.
-//! Without the `prover` feature only that head remains: `absorb_round`,
+//! Without the `prover` feature only that head remains: `absorb_round_with_encoding`,
 //! `finish` and the committed recorder belong to the prover.
 
 #[cfg(all(feature = "committed", feature = "prover"))]
@@ -45,7 +46,7 @@ use crate::round_proof::RoundEncoding;
 
 /// Records one sumcheck's proof material, abstracting over clear vs. committed
 /// (ZK) recording: `absorb_input_claims` once (from `begin_batch`),
-/// `absorb_round` per round (grinding a clear round's proof of work and
+/// `absorb_round_with_encoding` per round (grinding a clear round's proof of work and
 /// returning the Fiat-Shamir challenge), then
 /// `finish` with the flattened output-claim values.
 pub trait SumcheckRecorder<F: Field> {
@@ -83,10 +84,11 @@ pub trait SumcheckRecorder<F: Field> {
     where
         T: FieldTranscript<F> + ProverTranscript;
 
-    /// Records a round with the protocol's transcript encoding. A recorder
-    /// that supports scheduled widths must pad to `degree_bound` before it
-    /// absorbs the round. Recorders that use their own round representation
-    /// can keep using [`Self::absorb_round`] for count-prefixed schedules.
+    /// Records a round with the protocol's transcript encoding. A scheduled-width
+    /// recorder absorbs exactly `degree_bound` coefficients, including the
+    /// constant and any trailing zero padding and omitting the linear term,
+    /// then grinds at the difficulty for that bound before drawing the challenge.
+    /// Recorders with their own framing may delegate to [`Self::absorb_round`].
     ///
     /// # Errors
     ///
@@ -316,6 +318,19 @@ where
         T: FieldTranscript<F> + ProverTranscript,
     {
         self.builder.commit_round(round_poly, transcript)
+    }
+
+    fn absorb_round_with_encoding<T>(
+        &mut self,
+        round_poly: &UnivariatePoly<F>,
+        degree_bound: usize,
+        _encoding: RoundEncoding,
+        transcript: &mut T,
+    ) -> Result<F, SumcheckError<F>>
+    where
+        T: FieldTranscript<F> + ProverTranscript,
+    {
+        self.absorb_round(round_poly, degree_bound, transcript)
     }
 
     fn finish<T>(
