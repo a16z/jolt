@@ -124,19 +124,19 @@ impl<F: JoltField> RamRaVirtualizationKernel<F> {
 
         let addresses = addresses(log_t, ram_reduced_address.len())?;
 
-        // One eq table per committed chunk point (each `2^w` entries); the
-        // point-mass fold stays lazy — one table lookup per accessed cycle —
-        // instead of materializing `N × T` dense selectors up front.
-        let chunk_tables: Vec<Vec<F>> = chunks.iter().map(|chunk| eq_table(chunk)).collect();
-        let folded_ra = LazyFoldedRa::new(
-            chunk_tables,
-            RamAddressChunks {
+        // With zero committed chunks the summand is just the cycle equality.
+        // Otherwise each chunk supplies a small eq table for lazy point-mass folding.
+        let folded_ra = if num_committed == 0 {
+            None
+        } else {
+            let chunk_tables = chunks.iter().map(|chunk| eq_table(chunk)).collect();
+            let source = RamAddressChunks {
                 addresses,
                 num_committed,
                 committed_chunk_bits,
-            },
-        )
-        .map_err(table_geometry)?;
+            };
+            Some(LazyFoldedRa::new(chunk_tables, source).map_err(table_geometry)?)
+        };
 
         Ok(Box::new(RamRaVirtualizationKernel {
             progress: RoundProgress::new(log_t),
@@ -196,8 +196,8 @@ struct RamRaVirtualizationKernel<F: JoltField> {
     /// Address-folded committed RA selectors, one per committed chunk:
     /// `folded[i][j] = eq(r_chunk_i, chunk_i(address_j))`, 0 on no-access
     /// cycles, served lazily off the shared columns for the first four
-    /// binds instead of `N × T` dense.
-    folded_ra: LazyFoldedRa<F, RamAddressChunks>,
+    /// binds instead of `N × T` dense. Absent for the empty product.
+    folded_ra: Option<LazyFoldedRa<F, RamAddressChunks>>,
     gruen: GruenSplitEqPolynomial<F>,
 }
 
@@ -214,11 +214,10 @@ impl<F: JoltField> RamRaVirtualizationKernel<F> {
         round: usize,
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
-        let num_committed = self.folded_ra.num_polys();
-        if num_committed < 2 {
+        let Some(folded_ra) = self.folded_ra.as_ref().filter(|ra| ra.num_polys() >= 2) else {
             return self.message_few_factors(round, previous_claim);
-        }
-        let folded_ra = &self.folded_ra;
+        };
+        let num_committed = folded_ra.num_polys();
         let prefix_pairs = folded_ra.prefix_len().div_ceil(2);
         // A common zero endpoint makes the product a scalar times t^N or
         // (1-t)^N. Accumulate the scalar before expanding this fixed grid.
@@ -355,25 +354,25 @@ impl<F: JoltField> RamRaVirtualizationKernel<F> {
         round: usize,
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
-        let num_committed = self.folded_ra.num_polys();
-        let points = num_committed + 2;
-        let prefix_pairs = if num_committed == 0 {
-            self.gruen.e_out_current_len() * self.gruen.e_in_current_len()
-        } else {
-            self.folded_ra.prefix_len().div_ceil(2)
+        let (points, prefix_pairs) = match &self.folded_ra {
+            Some(ra) => (3, ra.prefix_len().div_ceil(2)),
+            None => (
+                2,
+                self.gruen.e_out_current_len() * self.gruen.e_in_current_len(),
+            ),
         };
 
         let mut q_evals = self.gruen.par_fold_out_in_prefix(
             prefix_pairs,
             || vec![F::zero(); points],
             |acc, row, _x_in, e_in| {
-                if num_committed == 0 {
+                let Some(ra) = &self.folded_ra else {
                     for value in acc.iter_mut() {
                         *value += e_in;
                     }
                     return;
-                }
-                let (lo, hi) = self.folded_ra.lo_hi_unchecked(0, row);
+                };
+                let (lo, hi) = ra.lo_hi_unchecked(0, row);
                 let step = hi - lo;
                 let mut eval = lo;
                 for value in acc.iter_mut() {
@@ -407,7 +406,9 @@ impl<F: JoltField> RamRaVirtualizationKernel<F> {
             .round_mut()
             .ok_or_else(|| eq_round_error(round))?
             .bind(challenge);
-        self.folded_ra.bind(challenge).map_err(table_bind_error)?;
+        if let Some(ra) = &mut self.folded_ra {
+            ra.bind(challenge).map_err(table_bind_error)?;
+        }
         self.progress.advance();
         Ok(())
     }
@@ -443,12 +444,11 @@ impl<F: JoltField> SumcheckKernel<F> for RamRaVirtualizationKernel<F> {
         _inputs: &SumcheckInputClaims<F, Self::Relation>,
     ) -> Result<RamRaVirtualizationOutputClaims<F>, SumcheckKernelError<F>> {
         self.progress.require_complete()?;
-        Ok(RamRaVirtualizationOutputClaims {
-            ram_ra: self
-                .folded_ra
-                .final_values()
-                .map_err(table_extraction_error)?,
-        })
+        let ram_ra = match &self.folded_ra {
+            Some(ra) => ra.final_values().map_err(table_extraction_error)?,
+            None => Vec::new(),
+        };
+        Ok(RamRaVirtualizationOutputClaims { ram_ra })
     }
 
     /// The Gruen scalar after full binding is the bound `EqCycle` value; pin
