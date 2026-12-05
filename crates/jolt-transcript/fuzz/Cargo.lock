@@ -443,6 +443,7 @@ dependencies = [
  "blake2",
  "getrandom",
  "jolt-field",
+ "keccak",
  "light-poseidon",
  "serde",
  "sha3",
