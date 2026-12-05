@@ -69,7 +69,7 @@ pub use commitment::CommitmentGrid;
 pub use commitment::FieldInlineWitnessCommitment;
 #[cfg(not(feature = "akita"))]
 pub use commitment::{CommitWitness, ModeStreamingCommitment, WitnessCommitment};
-pub use error::KernelError;
+pub use error::{KernelError, LifecycleViolation};
 pub use jolt_kernels_derive::KernelSlots;
 pub use kernel::{
     BoxedSumcheckGroup, ProverInputs, SumcheckGroup, SumcheckKernel, SumcheckKernelError,
