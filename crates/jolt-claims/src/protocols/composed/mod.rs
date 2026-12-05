@@ -6,8 +6,7 @@
 pub mod geometry;
 pub mod r1cs;
 
-mod ids;
-pub use ids::{ComposedOpeningId, ExternalId};
+pub use jolt_protocol_traits::ids::composed::{ComposedOpeningId, ExternalId};
 
 #[cfg(feature = "field-inline")]
 mod claims;

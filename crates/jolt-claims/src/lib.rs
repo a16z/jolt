@@ -26,7 +26,6 @@
 // this crate those paths only resolve via this self-alias.
 extern crate self as jolt_claims;
 
-mod claim_data;
 pub mod lattice;
 pub mod protocols;
 pub mod r1cs;
@@ -34,13 +33,12 @@ pub mod r1cs;
 mod symbolic_tests;
 pub mod twist;
 
-pub use claim_data::{
-    ChallengeDrawError, InputClaims, MissingOpeningValue, NoChallenges, NoInputs, NoOutputs,
-    OutputClaims, SumcheckChallenges,
-};
 use jolt_claim_expr::formula_error;
 pub use jolt_claim_expr::{
     challenge, constant, derived, opening, referenced_openings, Expr, Source, SumcheckDomain,
     SymbolicSumcheck, Term,
 };
-pub use jolt_claims_derive::{InputClaims, OutputClaims, SumcheckChallenges};
+pub use jolt_protocol_traits::claims::{
+    ChallengeDrawError, InputClaims, MissingOpeningValue, NoChallenges, NoInputs, NoOutputs,
+    OutputClaims, SumcheckChallenges,
+};

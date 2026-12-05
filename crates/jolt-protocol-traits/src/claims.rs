@@ -1,37 +1,30 @@
-//! Transcript-free claim data model: the `*Claims` resolvers.
+//! Opening and challenge contracts for defining relations with their own identifiers.
 //!
-//! This is the *order + id-resolution* half of the per-relation opening-claim
-//! plumbing. It is implemented by `#[derive(OutputClaims)]` /
-//! `#[derive(InputClaims)]` on each relation's claim struct and makes the
-//! canonical opening **order** and **count** a single-sourced consequence of a
-//! struct's field declaration order, instead of the hand-written copies that
-//! historically drift apart. Each relation's claim struct is generic over an
-//! opening *cell* instantiated at `F` (the serialized wire value) or `Vec<F>`
-//! (the verifier-derived opening point); the derives emit the value resolver on
-//! the `F` form and the point accessors on the `Vec<F>` form.
+//! The claim derives use field declaration order for both id resolution and
+//! canonical encoding. A relation's claim struct uses `F` for scalar values
+//! and `Vec<F>` for the opening points derived by the verifier.
 //!
-//! Transcript I/O (`append_openings`, `draw_challenges`) deliberately lives in
-//! `jolt-verifier`: `jolt-claims` stays free of any `Transcript` dependency. The
-//! verifier-side `append_openings` is a thin consumer of [`OutputClaims::opening_values`],
-//! so it cannot disagree with the canonical order defined here.
+//! For a relation with its own identifiers, set
+//! `#[claims(crate = "::jolt_protocol_traits::claims")]` to use these contracts
+//! and use `#[protocol(ids = path)]` to select its identifier module.
 
-use jolt_field::JoltField;
+use core::{fmt::Debug, marker::PhantomData};
+
+pub use jolt_claims_derive::{InputClaims, OutputClaims, SumcheckChallenges};
+/// Field bound used by the claim traits and their derives.
+pub use jolt_field::JoltField;
 use thiserror::Error;
 
-use crate::protocols::jolt::{JoltChallengeId, JoltOpeningId};
+use crate::ids::jolt::{JoltChallengeId, JoltOpeningId};
 
-/// A `Challenges` struct could not be built from a drawn-value stream. Surfaced
-/// by [`SumcheckChallenges::from_transcript_values`]; a relation that draws
-/// challenges but does not override `ConcreteSumcheck::draw_challenges` (so the
-/// draw-nothing default feeds it an empty stream) is the typical cause.
+/// Explains why a relation could not build its challenge struct from a scalar stream.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Error)]
 pub enum ChallengeDrawError {
     /// The stream ran dry before every required (scalar) field was populated.
     #[error("challenge value stream exhausted: only {populated} of {required} required challenge field(s) populated")]
     StreamExhausted { required: usize, populated: usize },
 
-    /// The struct holds vector challenges, so no per-field scalar stream can
-    /// populate it; the relation must override `draw_challenges`.
+    /// The relation must supply vector challenges through its own draw method.
     #[error(
         "challenge struct holds vector challenges that no per-field scalar stream can populate"
     )]
@@ -44,21 +37,16 @@ pub enum ChallengeDrawError {
 /// declared id the source cannot answer.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Error)]
 #[error("no value for produced opening {id:?}")]
-pub struct MissingOpeningValue<O: core::fmt::Debug> {
+pub struct MissingOpeningValue<O: Debug> {
+    /// Opening id the source could not resolve.
     pub id: O,
 }
 
-/// Canonical encoders and the output-formula resolver for a relation's
-/// *produced* opening-claim struct.
+/// Resolves a relation's produced claims by opening id and defines their
+/// canonical order for transcript absorption.
 ///
-/// The implementor's field declaration order is the single definition of
-/// canonical opening order: [`opening_values`](Self::opening_values) and
-/// [`canonical_order`](Self::canonical_order) derive from it, so the Fiat-Shamir
-/// `append_openings` (in `jolt-verifier`) that iterates `opening_values()` cannot
-/// disagree.
-///
-/// Generic over the opening-id type `O` (defaulting to [`JoltOpeningId`]) so the
-/// trait can live in the framework half and be reused by other protocol families.
+/// The derive orders ids and values by field declaration. Use a custom
+/// opening-id type `O` to share this contract across relation families.
 pub trait OutputClaims<F: JoltField, O = JoltOpeningId> {
     /// Produced opening scalars in canonical (field-declaration) order:
     /// `opening_values()[k]` is exactly `resolve_output(canonical_order()[k])`.
@@ -92,20 +80,16 @@ pub trait OutputClaims<F: JoltField, O = JoltOpeningId> {
     /// turn that into a `MissingOpeningClaim` error).
     fn resolve_output(&self, id: &O) -> Option<F>;
 
-    /// Assemble this claims struct from an id-keyed value source — the inverse
-    /// of [`resolve_output`](Self::resolve_output). Each field's declared
-    /// opening id is resolved through `resolve` in field declaration order: a
-    /// `Vec` family consumes indices `0, 1, ...` for as long as `resolve`
-    /// answers, an `Option` field is present iff its id resolves, and a plain
-    /// field whose id does not resolve is an error. This is how generic code
-    /// (the naive reference prover foremost) builds typed claim structs
-    /// without naming fields.
+    /// Assemble the claim struct by resolving ids in field declaration order.
+    /// A `Vec` family consumes consecutive indices starting at zero until one
+    /// is absent. An absent `Option` stays `None`. An absent required field
+    /// returns [`MissingOpeningValue`].
     fn from_opening_values(
         resolve: impl FnMut(&O) -> Option<F>,
     ) -> Result<Self, MissingOpeningValue<O>>
     where
         Self: Sized,
-        O: core::fmt::Debug;
+        O: Debug;
 }
 
 /// The input-formula resolver for a relation's *consumed* opening-claim struct
@@ -131,21 +115,10 @@ pub trait InputClaims<F: JoltField, O = JoltOpeningId> {
 ///
 /// Generic over the challenge-id type `C` (defaulting to [`JoltChallengeId`]).
 pub trait SumcheckChallenges<F: JoltField, C = JoltChallengeId>: Sized {
-    /// Build this `Challenges` struct from already-drawn Fiat-Shamir scalars,
-    /// consuming one value per field in canonical (field-declaration) order.
-    ///
-    /// This lets a transcript-side caller draw challenges and populate the struct
-    /// without restating the field order. The verifier's
-    /// `ConcreteSumcheck::draw_challenges` uses it for its draw-nothing default
-    /// (passing an empty iterator), so the bound that enables the default is
-    /// `SumcheckChallenges` — which every `Challenges` already implements — rather
-    /// than `Default`.
-    ///
-    /// Each scalar field consumes one value; a scalar field with no value left
-    /// returns [`ChallengeDrawError`] (a relation that draws challenges must
-    /// override the draw, not rely on the empty-stream default). An `Option` field
-    /// is conditional: it takes the next value if present and stays `None`
-    /// otherwise.
+    /// Build the challenge struct from drawn scalars in field declaration order.
+    /// Each required scalar consumes one value and returns [`ChallengeDrawError`]
+    /// if the stream is exhausted. An optional field stays `None` when the stream
+    /// has no value left.
     fn from_transcript_values<I: Iterator<Item = F>>(values: I)
         -> Result<Self, ChallengeDrawError>;
 
@@ -158,13 +131,13 @@ pub trait SumcheckChallenges<F: JoltField, C = JoltChallengeId>: Sized {
 /// every id to `None`. Generic over the field so it fits `type Challenges<F>`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "allocative", derive(::allocative::Allocative))]
-pub struct NoChallenges<F>(::core::marker::PhantomData<F>);
+pub struct NoChallenges<F>(PhantomData<F>);
 
 impl<F: JoltField, C> SumcheckChallenges<F, C> for NoChallenges<F> {
     fn from_transcript_values<I: Iterator<Item = F>>(
         _values: I,
     ) -> Result<Self, ChallengeDrawError> {
-        Ok(Self(::core::marker::PhantomData))
+        Ok(Self(PhantomData))
     }
 
     fn resolve_challenge(&self, _id: &C) -> Option<F> {
@@ -172,17 +145,16 @@ impl<F: JoltField, C> SumcheckChallenges<F, C> for NoChallenges<F> {
     }
 }
 
-/// Placeholder `Inputs`/`Outputs` for a symbolic-only relation (no concrete
-/// resolution): it declares the GATs `SymbolicSumcheck` requires without owning
-/// real claim structs. Never resolved (no `ConcreteSumcheck` impl references it).
-pub struct NoInputs<C>(::core::marker::PhantomData<C>);
-pub struct NoOutputs<C>(::core::marker::PhantomData<C>);
+/// Declares the input type of a symbolic relation that needs no input claim struct.
+pub struct NoInputs<C>(PhantomData<C>);
+/// Declares the output type of a symbolic relation that needs no output claim struct.
+pub struct NoOutputs<C>(PhantomData<C>);
 
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
 mod sumcheck_challenges_tests {
-    use crate::protocols::jolt::{BooleanityChallenge, JoltChallengeId, RamReadWriteChallenge};
-    use crate::{ChallengeDrawError, SumcheckChallenges};
+    use super::{ChallengeDrawError, SumcheckChallenges};
+    use crate::ids::jolt::{BooleanityChallenge, JoltChallengeId, RamReadWriteChallenge};
     use jolt_field::{Fr, Ring};
 
     fn fr(value: u64) -> Fr {
@@ -190,6 +162,7 @@ mod sumcheck_challenges_tests {
     }
 
     #[derive(SumcheckChallenges)]
+    #[claims(crate = "crate::claims")]
     struct ScalarChallenge<F> {
         #[challenge(RamReadWriteChallenge::Gamma)]
         gamma: F,
@@ -210,6 +183,7 @@ mod sumcheck_challenges_tests {
     }
 
     #[derive(SumcheckChallenges)]
+    #[claims(crate = "crate::claims")]
     struct MultiChallenge<F> {
         #[challenge(RamReadWriteChallenge::Gamma)]
         ram: F,
@@ -263,13 +237,14 @@ mod sumcheck_challenges_tests {
 
 #[cfg(test)]
 mod opening_family_tests {
-    use crate::protocols::jolt::{
+    use super::{InputClaims, OutputClaims};
+    use crate::ids::jolt::{
         JoltCommittedPolynomial, JoltOpeningId, JoltRelationId, JoltVirtualPolynomial,
     };
-    use crate::{InputClaims, OutputClaims};
     use jolt_field::{Fr, Ring};
 
     #[derive(OutputClaims)]
+    #[claims(crate = "crate::claims")]
     #[relation(Booleanity)]
     struct Produced<C> {
         #[opening(committed = InstructionRa)]
@@ -277,6 +252,7 @@ mod opening_family_tests {
     }
 
     #[derive(InputClaims)]
+    #[claims(crate = "crate::claims")]
     struct Consumed<C> {
         #[opening(LookupTableFlag, from = SpartanOuter)]
         values: Vec<C>,

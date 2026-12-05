@@ -4,10 +4,8 @@
 //! per-struct encode/resolve impls so that the canonical opening **order** is
 //! single-sourced from the struct's field declaration order (rather than
 //! hand-written, where copies drift). They generate impls
-//! of the `OutputClaims` / `InputClaims` traits defined in `jolt_claims`; the
-//! generated code references those traits through `::jolt_claims::*` (absolute
-//! paths), so the derives can be applied to structs in any crate that depends on
-//! `jolt-claims`.
+//! of the claim traits. By default, the generated code refers to those traits
+//! through `::jolt_claims` and the field trait through `::jolt_field::JoltField`.
 //!
 //! The claim struct is generic over an opening *cell*, instantiated at `F` (the
 //! serialized wire value) or `Vec<F>` (the verifier-derived opening point). Each
@@ -102,6 +100,13 @@
 //! Using these structs as a relation's claims additionally requires the id
 //! bounds and composite conversions of
 //! `jolt_verifier::stages::relations::ConcreteSumcheck`.
+//!
+//! ## `#[claims(crate = "path")]` (all three derives)
+//!
+//! Selects the module that supplies the claim contracts for a crate defining its
+//! own relations. The generated code uses that module for the claim traits,
+//! their errors, and `JoltField`. The `#[protocol(..)]` attribute selects the
+//! identifier namespace independently.
 
 // In the jolt-verifier runtime closure: stricter panic and unsafe discipline
 // than the workspace lints (specs/verifier-closure-lints.md).
@@ -128,11 +133,11 @@ use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::quote;
 use syn::{
     parse::ParseStream, parse_macro_input, Attribute, Data, DeriveInput, Error, Field, Fields,
-    GenericParam, Generics, Ident, Path, Result, Token, Type,
+    GenericParam, Generics, Ident, LitStr, Path, Result, Token, Type,
 };
 
 /// Owning relation comes from the struct-level `#[relation(..)]`.
-#[proc_macro_derive(OutputClaims, attributes(relation, opening, protocol))]
+#[proc_macro_derive(OutputClaims, attributes(relation, opening, protocol, claims))]
 pub fn derive_output_claims(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     expand_output(input)
@@ -141,7 +146,7 @@ pub fn derive_output_claims(input: TokenStream) -> TokenStream {
 }
 
 /// Owning relation comes from each leaf field's `from = ..`.
-#[proc_macro_derive(InputClaims, attributes(opening, protocol))]
+#[proc_macro_derive(InputClaims, attributes(opening, protocol, claims))]
 pub fn derive_input_claims(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     expand_input(input)
@@ -151,7 +156,7 @@ pub fn derive_input_claims(input: TokenStream) -> TokenStream {
 
 /// Each field names its challenge via `#[challenge(SubEnum::Variant)]`; the id is
 /// `ChallengeId::from(SubEnum::Variant)` in the selected protocol namespace.
-#[proc_macro_derive(SumcheckChallenges, attributes(challenge, protocol))]
+#[proc_macro_derive(SumcheckChallenges, attributes(challenge, protocol, claims))]
 pub fn derive_sumcheck_challenges(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     expand_challenges(input)
@@ -252,6 +257,36 @@ fn parse_namespace(attrs: &[Attribute]) -> Result<Namespace> {
         })?);
     }
     Ok(selected.unwrap_or_else(Namespace::jolt))
+}
+
+struct Runtime {
+    claims: TokenStream2,
+    field_trait: TokenStream2,
+}
+
+fn parse_runtime(attrs: &[Attribute]) -> Result<Runtime> {
+    let mut overrides = attrs.iter().filter(|attr| attr.path().is_ident("claims"));
+    let Some(attr) = overrides.next() else {
+        return Ok(Runtime {
+            claims: quote!(::jolt_claims),
+            field_trait: quote!(::jolt_field::JoltField),
+        });
+    };
+    if let Some(duplicate) = overrides.next() {
+        return Err(Error::new_spanned(
+            duplicate,
+            "duplicate #[claims(..)] attribute",
+        ));
+    }
+    let path = attr.parse_args_with(|input: ParseStream<'_>| {
+        let _: Token![crate] = input.parse()?;
+        let _: Token![=] = input.parse()?;
+        input.parse::<LitStr>()?.parse_with(Path::parse_mod_style)
+    })?;
+    Ok(Runtime {
+        claims: quote!(#path),
+        field_trait: quote!(#path::JoltField),
+    })
 }
 
 enum LeafKind {
@@ -534,6 +569,10 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
     let name = &input.ident;
     ensure_single_cell_generic(&input.generics)?;
     let namespace = parse_namespace(&input.attrs)?;
+    let Runtime {
+        claims,
+        field_trait,
+    } = parse_runtime(&input.attrs)?;
     let struct_relation = parse_struct_relation(&input.attrs)?;
     let fields = named_fields(&input.data, name.span())?;
     let plans = fields
@@ -609,7 +648,7 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
                         ::core::option::Option::Some(__value) => __value,
                         ::core::option::Option::None => {
                             return ::core::result::Result::Err(
-                                ::jolt_claims::MissingOpeningValue { id: __id },
+                                #claims::MissingOpeningValue { id: __id },
                             );
                         }
                     }
@@ -645,7 +684,7 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
     });
 
     Ok(quote! {
-        impl<F: ::jolt_field::JoltField> ::jolt_claims::OutputClaims<F, #id_ty> for #name<F> {
+        impl<F: #field_trait> #claims::OutputClaims<F, #id_ty> for #name<F> {
             fn canonical_order(&self) -> ::std::vec::Vec<#id_ty> {
                 ::core::iter::empty::<#id_ty>()
                     #(#order_chains)*
@@ -672,14 +711,14 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
 
             fn from_opening_values(
                 mut resolve: impl ::core::ops::FnMut(&#id_ty) -> ::core::option::Option<F>,
-            ) -> ::core::result::Result<Self, ::jolt_claims::MissingOpeningValue<#id_ty>> {
+            ) -> ::core::result::Result<Self, #claims::MissingOpeningValue<#id_ty>> {
                 ::core::result::Result::Ok(Self {
                     #(#construct_fields)*
                 })
             }
         }
 
-        impl<F: ::jolt_field::JoltField> #name<::std::vec::Vec<F>> {
+        impl<F: #field_trait> #name<::std::vec::Vec<F>> {
             #from_shared_point
             #(#point_accessors)*
         }
@@ -713,6 +752,10 @@ fn expand_input(input: DeriveInput) -> Result<TokenStream2> {
     let name = &input.ident;
     ensure_single_cell_generic(&input.generics)?;
     let namespace = parse_namespace(&input.attrs)?;
+    let Runtime {
+        claims,
+        field_trait,
+    } = parse_runtime(&input.attrs)?;
     let fields = named_fields(&input.data, name.span())?;
     let plans = fields
         .iter()
@@ -766,7 +809,7 @@ fn expand_input(input: DeriveInput) -> Result<TokenStream2> {
     let point_accessors = plans.iter().map(point_accessor);
 
     Ok(quote! {
-        impl<F: ::jolt_field::JoltField> ::jolt_claims::InputClaims<F, #id_ty> for #name<F> {
+        impl<F: #field_trait> #claims::InputClaims<F, #id_ty> for #name<F> {
             fn canonical_order(&self) -> ::std::vec::Vec<#id_ty> {
                 ::core::iter::empty::<#id_ty>()
                     #(#order_chains)*
@@ -782,7 +825,7 @@ fn expand_input(input: DeriveInput) -> Result<TokenStream2> {
             }
         }
 
-        impl<F: ::jolt_field::JoltField> #name<::std::vec::Vec<F>> {
+        impl<F: #field_trait> #name<::std::vec::Vec<F>> {
             #(#point_accessors)*
         }
     })
@@ -853,6 +896,10 @@ fn field_type_param(generics: &Generics) -> Result<Ident> {
 fn expand_challenges(input: DeriveInput) -> Result<TokenStream2> {
     let name = &input.ident;
     let namespace = parse_namespace(&input.attrs)?;
+    let Runtime {
+        claims,
+        field_trait,
+    } = parse_runtime(&input.attrs)?;
     let challenge_id_ty = namespace.challenge_id.clone();
     let field = field_type_param(&input.generics)?;
     let fields = named_fields(&input.data, name.span())?;
@@ -876,7 +923,7 @@ fn expand_challenges(input: DeriveInput) -> Result<TokenStream2> {
         });
         build_stmts.push(quote! {
             let #ident = __values.next().ok_or(
-                ::jolt_claims::ChallengeDrawError::StreamExhausted {
+                #claims::ChallengeDrawError::StreamExhausted {
                     required: #required,
                     populated: #index,
                 },
@@ -885,10 +932,10 @@ fn expand_challenges(input: DeriveInput) -> Result<TokenStream2> {
     }
 
     Ok(quote! {
-        impl<#field: ::jolt_field::JoltField> ::jolt_claims::SumcheckChallenges<#field, #challenge_id_ty> for #name<#field> {
+        impl<#field: #field_trait> #claims::SumcheckChallenges<#field, #challenge_id_ty> for #name<#field> {
             fn from_transcript_values<__I: ::core::iter::Iterator<Item = #field>>(
                 values: __I,
-            ) -> ::core::result::Result<Self, ::jolt_claims::ChallengeDrawError> {
+            ) -> ::core::result::Result<Self, #claims::ChallengeDrawError> {
                 let mut __values = values;
                 #(#build_stmts)*
                 ::core::result::Result::Ok(Self {

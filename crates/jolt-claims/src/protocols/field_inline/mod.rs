@@ -13,14 +13,13 @@ pub mod lattice;
 pub mod relations;
 
 mod config;
-mod ids;
 
 pub use config::{FieldInlineConfig, FieldInlineRepresentation, FIELD_REGISTERS_LOG_K};
 pub use geometry::dimensions::{
     FieldRegistersReadWriteDimensions, FieldRegistersReadWriteOpeningPoint,
     FieldRegistersTraceDimensions,
 };
-pub use ids::{
+pub use jolt_protocol_traits::ids::field_inline::{
     FieldInlineChallengeId, FieldInlineCommittedPolynomial, FieldInlineDerivedId, FieldInlineExpr,
     FieldInlineOpeningId, FieldInlinePolynomialId, FieldInlineRelationId,
     FieldInlineVirtualPolynomial, FieldRegistersClaimReductionChallenge,

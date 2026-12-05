@@ -1,8 +1,11 @@
+//! Identifiers for defining expressions and openings in the field-inline relation family.
+
 use derive_more::{From, TryInto};
 use serde::{Deserialize, Serialize};
 
-use crate::Expr;
+use crate::expr::Expr;
 
+/// An expression that uses field-inline identifiers for openings and scalar values.
 pub type FieldInlineExpr<F> =
     Expr<F, FieldInlineOpeningId, FieldInlineDerivedId, FieldInlineChallengeId>;
 
@@ -95,6 +98,7 @@ pub enum FieldInlineOpeningId {
 }
 
 impl FieldInlineOpeningId {
+    /// Names a polynomial opening produced by the given relation.
     pub fn polynomial(
         polynomial: impl Into<FieldInlinePolynomialId>,
         relation: FieldInlineRelationId,
@@ -105,6 +109,7 @@ impl FieldInlineOpeningId {
         }
     }
 
+    /// Names a relation opening whose value is checked against a commitment.
     pub fn committed(
         polynomial: FieldInlineCommittedPolynomial,
         relation: FieldInlineRelationId,
@@ -112,6 +117,7 @@ impl FieldInlineOpeningId {
         Self::polynomial(polynomial, relation)
     }
 
+    /// Names a relation opening whose value is checked by the protocol.
     pub fn virtual_polynomial(
         polynomial: FieldInlineVirtualPolynomial,
         relation: FieldInlineRelationId,

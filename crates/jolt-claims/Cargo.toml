@@ -16,18 +16,17 @@ akita = []
 # Guest transcript acceleration; layout digests use the protocol DigestHasher.
 blake2-inline = ["jolt-transcript/blake2-inline"]
 # Heap flamegraph visitation of the relation claim structs (profile harness).
-allocative = ["dep:allocative"]
+allocative = ["dep:allocative", "jolt-protocol-traits/allocative"]
 field-inline = ["jolt-lookup-tables/field-inline"]
-test-utils = []
+test-utils = ["jolt-protocol-traits/test-utils"]
 
 [dependencies]
 allocative = { workspace = true, optional = true }
-derive_more.workspace = true
 jolt-claim-expr.workspace = true
-jolt-claims-derive.workspace = true
 jolt-field.workspace = true
 jolt-lookup-tables.workspace = true
 jolt-poly.workspace = true
+jolt-protocol-traits.workspace = true
 jolt-r1cs.workspace = true
 jolt-openings.workspace = true
 jolt-riscv = { workspace = true, features = ["serialization"] }

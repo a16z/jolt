@@ -1,10 +1,13 @@
+//! Identifiers for defining expressions and openings in the Jolt relation family.
+
 use derive_more::From;
 use jolt_openings::CommitmentGroupRole;
 use jolt_riscv::{CircuitFlags, InstructionFlags};
 use serde::{Deserialize, Serialize};
 
-use crate::Expr;
+use crate::expr::Expr;
 
+/// An expression that uses Jolt identifiers for openings and scalar values.
 pub type JoltExpr<F> = Expr<F, JoltOpeningId, JoltDerivedId, JoltChallengeId>;
 
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
@@ -186,7 +189,7 @@ pub enum JoltAdviceKind {
 }
 
 impl JoltAdviceKind {
-    /// Role descriptor for the final heterogeneous Akita opening.
+    /// Sets the canonical group order and transcript label for this advice kind.
     pub const fn group_role(self) -> CommitmentGroupRole {
         match self {
             Self::Untrusted => CommitmentGroupRole::new(0, b"untrusted_advice", "untrusted-advice"),
@@ -460,6 +463,7 @@ impl JoltOpeningId {
         }
     }
 
+    /// Names a polynomial opening produced by the given relation.
     pub fn polynomial(polynomial: impl Into<JoltPolynomialId>, relation: JoltRelationId) -> Self {
         Self::Polynomial {
             polynomial: polynomial.into(),
@@ -467,18 +471,22 @@ impl JoltOpeningId {
         }
     }
 
+    /// Names a relation opening whose value is checked against a commitment.
     pub fn committed(polynomial: JoltCommittedPolynomial, relation: JoltRelationId) -> Self {
         Self::polynomial(polynomial, relation)
     }
 
+    /// Names a relation opening whose value is checked by the protocol.
     pub fn virtual_polynomial(polynomial: JoltVirtualPolynomial, relation: JoltRelationId) -> Self {
         Self::polynomial(polynomial, relation)
     }
 
+    /// Names the untrusted advice opening produced by the given relation.
     pub fn untrusted_advice(relation: JoltRelationId) -> Self {
         Self::UntrustedAdvice { relation }
     }
 
+    /// Names the trusted advice opening produced by the given relation.
     pub fn trusted_advice(relation: JoltRelationId) -> Self {
         Self::TrustedAdvice { relation }
     }
@@ -514,13 +522,7 @@ pub enum JoltDerivedId {
     InstructionInput(InstructionInputPublic),
     InstructionReadRaf(InstructionReadRafPublic),
     InstructionRaVirtualization(InstructionRaVirtualizationPublic),
-    /// Test-only derived id for toy relations that define their own
-    /// `derive_output_term`. Gated on `any(test, feature = "test-utils")`
-    /// rather than `test` alone because `cfg(test)` is per-crate: a downstream
-    /// crate's tests (the naive prover's toy relation foremost) see this crate
-    /// compiled without `cfg(test)` and reach the variant via the feature.
-    /// Kept LAST so toggling the feature cannot shift the discriminants of
-    /// real variants across feature-unified builds.
+    /// Derived id for relation tests. This variant stays last to preserve wire tags.
     #[cfg(any(test, feature = "test-utils"))]
     Test,
 }
