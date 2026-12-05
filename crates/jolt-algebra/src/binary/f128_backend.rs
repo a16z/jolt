@@ -9,14 +9,23 @@ compile_error!("xgf128 and f128-external-mul cannot be enabled together on riscv
 
 #[cfg(not(all(target_arch = "riscv64", feature = "xgf128")))]
 pub(super) use super::arithmetic::{
-    accumulate128, accumulate128_word, embed128, merge128, multiply128, multiply128_word,
-    reduce128, square128, Unreduced128 as ProductSum,
+    accumulate128, accumulate128_word, embed128, multiply128, multiply128_word, reduce128,
+    square128, Unreduced128 as ProductSum,
 };
 #[cfg(all(target_arch = "riscv64", feature = "xgf128"))]
 pub(super) use reduced::{
     accumulate128, accumulate128_word, embed128, merge128, multiply128, multiply128_word,
     reduce128, square128, ProductSum,
 };
+
+#[cfg(not(all(target_arch = "riscv64", feature = "xgf128")))]
+#[inline]
+pub(super) fn merge128(mut sum: ProductSum, other: ProductSum) -> ProductSum {
+    for (word, other) in sum.iter_mut().zip(other) {
+        *word ^= other;
+    }
+    sum
+}
 
 #[cfg(any(
     all(test, not(target_arch = "riscv64")),

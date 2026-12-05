@@ -1,10 +1,5 @@
 #[cfg(any(test, not(all(target_arch = "riscv64", feature = "xgf128"))))]
 pub(super) use super::reduction::reduce128;
-#[cfg(all(
-    not(binary_clmul),
-    not(all(target_arch = "riscv64", feature = "xgf128"))
-))]
-pub(super) use super::scalar::merge128;
 pub(super) use super::scalar::reduce64;
 pub(super) use reduce64 as reduce_accumulator64;
 
