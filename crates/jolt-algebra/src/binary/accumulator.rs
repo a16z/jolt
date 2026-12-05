@@ -1,14 +1,16 @@
-use super::arithmetic::{Unreduced128, Unreduced192, Unreduced64};
-use super::{arithmetic, F128, F192, F64};
+use super::arithmetic::{Unreduced192, Unreduced64};
+use super::f128_backend::ProductSum;
+use super::{arithmetic, f128_backend, F128, F192, F64};
 use crate::{signed::S256, Accumulator, ExtField};
 
 /// XOR of unreduced degree-at-most-126 product polynomials.
 #[derive(Default, Clone, Copy)]
 pub struct F64Accumulator(Unreduced64);
 
-/// XOR of unreduced degree-at-most-254 product polynomials.
+/// Sum of `F128` products. On RV64 with `xgf128`, each multiply-add
+/// keeps the sum reduced. Other configurations defer reduction.
 #[derive(Default, Clone, Copy)]
-pub struct F128Accumulator(Unreduced128);
+pub struct F128Accumulator(ProductSum);
 
 /// Unreduced base-field coefficients after folding by `y^3 + y + 1`.
 #[derive(Default, Clone, Copy)]
@@ -91,7 +93,7 @@ impl F128Accumulator {
     pub fn fmadd_word(&mut self, a: F128, word: u64) {
         #[cfg(feature = "binary-mul-count")]
         F128::count_product(3);
-        self.0 = arithmetic::accumulate128_word(self.0, a.to_raw(), word);
+        self.0 = f128_backend::accumulate128_word(self.0, a.to_raw(), word);
     }
 }
 
@@ -100,28 +102,26 @@ impl Accumulator for F128Accumulator {
 
     #[inline]
     fn add(&mut self, value: F128) {
-        self.merge(Self(arithmetic::embed128(value.to_raw())));
+        self.merge(Self(f128_backend::embed128(value.to_raw())));
     }
 
     #[inline]
     fn merge(&mut self, other: Self) {
         #[cfg(feature = "binary-mul-count")]
         F128::count_addition(1);
-        for (word, other) in self.0.iter_mut().zip(other.0) {
-            *word ^= other;
-        }
+        self.0 = f128_backend::merge128(self.0, other.0);
     }
 
     #[inline]
     fn reduce(self) -> F128 {
-        F128::from_raw(arithmetic::reduce128(self.0))
+        F128::from_raw(f128_backend::reduce128(self.0))
     }
 
     #[inline]
     fn fmadd(&mut self, a: F128, b: F128) {
         #[cfg(feature = "binary-mul-count")]
         F128::count_product(1);
-        self.0 = arithmetic::accumulate128(self.0, a.to_raw(), b.to_raw());
+        self.0 = f128_backend::accumulate128(self.0, a.to_raw(), b.to_raw());
     }
 
     scalar_methods!();

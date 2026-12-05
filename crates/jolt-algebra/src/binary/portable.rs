@@ -1,3 +1,4 @@
+#[cfg(any(test, not(all(target_arch = "riscv64", feature = "xgf128"))))]
 pub(super) use super::reduction::reduce128;
 pub(super) use super::scalar::reduce64;
 pub(super) use reduce64 as reduce_accumulator64;
@@ -9,6 +10,7 @@ pub(super) const fn add128(a: u128, b: u128) -> u128 {
 }
 
 pub(super) type Unreduced64 = u128;
+#[cfg(any(test, not(all(target_arch = "riscv64", feature = "xgf128"))))]
 pub(super) type Unreduced128 = [u128; 2];
 pub(super) type Unreduced192 = [u128; 3];
 
@@ -20,10 +22,12 @@ pub(super) fn square64(a: u64) -> u64 {
     reduce64(square_word64(a))
 }
 
+#[cfg(any(test, not(all(target_arch = "riscv64", feature = "xgf128"))))]
 pub(super) fn multiply128(a: u128, b: u128) -> u128 {
     reduce128(product128(a, b))
 }
 
+#[cfg(any(test, not(all(target_arch = "riscv64", feature = "xgf128"))))]
 pub(super) fn square128(a: u128) -> u128 {
     reduce128([square_word64(a as u64), square_word64((a >> 64) as u64)])
 }
@@ -104,6 +108,7 @@ pub(super) fn shift_product64(a: u64, mut b: u64) -> Unreduced64 {
     product
 }
 
+#[cfg(any(test, not(all(target_arch = "riscv64", feature = "xgf128"))))]
 pub(super) fn product128(a: u128, b: u128) -> Unreduced128 {
     let (a0, a1) = (a as u64, (a >> 64) as u64);
     let (b0, b1) = (b as u64, (b >> 64) as u64);
@@ -134,6 +139,7 @@ pub(super) fn embed64(value: u64) -> Unreduced64 {
 }
 
 #[inline]
+#[cfg(any(test, not(all(target_arch = "riscv64", feature = "xgf128"))))]
 pub(super) fn embed128(value: u128) -> Unreduced128 {
     [value, 0]
 }
@@ -144,17 +150,20 @@ pub(super) fn embed192(value: [u64; 3]) -> Unreduced192 {
 }
 
 #[inline]
+#[cfg(any(test, not(all(target_arch = "riscv64", feature = "xgf128"))))]
 pub(super) fn accumulate128(acc: Unreduced128, a: u128, b: u128) -> Unreduced128 {
     let product = product128(a, b);
     std::array::from_fn(|i| acc[i] ^ product[i])
 }
 
 #[inline]
+#[cfg(any(test, not(all(target_arch = "riscv64", feature = "xgf128"))))]
 pub(super) fn multiply128_word(a: u128, word: u64) -> u128 {
     reduce128(accumulate128_word([0; 2], a, word))
 }
 
 #[inline]
+#[cfg(any(test, not(all(target_arch = "riscv64", feature = "xgf128"))))]
 pub(super) fn accumulate128_word(
     mut acc: Unreduced128,
     mut a: u128,
