@@ -940,6 +940,35 @@ mod tests {
         assert_eq!(device.output_words_le(), vec![0xbbaa]);
     }
 
+    #[test]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "each tested range ends within the buffer"
+    )]
+    fn byte_packing_matches_scalar_definition_at_every_alignment() {
+        let bytes: [u8; 79] = core::array::from_fn(|i| (3 * i + 1) as u8);
+        for offset in 0..8 {
+            for len in 0..=72 {
+                let input = &bytes[offset..offset + len];
+                let expected: Vec<_> = input
+                    .chunks(8)
+                    .map(|chunk| {
+                        let mut value = 0u64;
+                        for (index, byte) in chunk.iter().enumerate() {
+                            value |= u64::from(*byte) << (8 * index);
+                        }
+                        value
+                    })
+                    .collect();
+                assert_eq!(
+                    bytes_to_words_le(input),
+                    expected,
+                    "offset {offset}, len {len}"
+                );
+            }
+        }
+    }
+
     fn device_with_advice() -> JoltDevice {
         let mut device = JoltDevice::new(&MemoryConfig {
             program_size: Some(1024),
