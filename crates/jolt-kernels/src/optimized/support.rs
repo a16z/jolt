@@ -1,13 +1,16 @@
 mod product_sum;
 mod repeat_cache;
+pub(crate) use jolt_kernel_algorithms::split_lt::{bind_pairs, SplitLt};
 pub(crate) use product_sum::{LowDegreeProductSum, TailFactorProducts};
 pub(crate) use repeat_cache::{repeat_hash, repeats_often, repeats_often_in_window, RepeatCache};
 
 use std::ops::Range;
 
 use jolt_field::{Accumulator, JoltField};
+use jolt_kernel_algorithms::lazy_ra::{ChunkIndexSource, PairedGather, PairedLoHi};
+use jolt_kernel_algorithms::TableError;
 use jolt_poly::{
-    BindingOrder, EqPolynomial, GruenRound, LtPolynomial, Polynomial, TensorEqTable, UnivariatePoly,
+    BindingOrder, EqPolynomial, GruenRound, Polynomial, TensorEqTable, UnivariatePoly,
 };
 use jolt_sumcheck::SumcheckError;
 #[cfg(feature = "parallel")]
@@ -25,6 +28,50 @@ use jolt_witness::{
 use rayon::prelude::*;
 
 use crate::SumcheckKernelError;
+
+#[inline]
+#[expect(
+    clippy::expect_used,
+    reason = "round rows come from a prefix of the split-LT pair domain"
+)]
+pub(crate) fn split_lt_pair<F: JoltField>(lt: &SplitLt<F>, row: usize) -> (F, F) {
+    lt.pair(row)
+        .expect("round row is in the split-LT pair domain")
+}
+
+#[inline]
+#[expect(
+    clippy::expect_used,
+    reason = "the round supplies a row and scratch buffer within the paired gather domain"
+)]
+pub(crate) fn paired_gather<F: JoltField, S: ChunkIndexSource + PairedGather<S>>(
+    paired: &PairedLoHi<'_, F, S>,
+    row: usize,
+    out: &mut [(F, F)],
+) {
+    paired
+        .gather(row, out)
+        .expect("validated pair row and output");
+}
+
+pub(crate) fn table_geometry(error: impl std::error::Error) -> WitnessError {
+    WitnessError::InvalidDimensions {
+        label: "kernel table",
+        reason: error.to_string(),
+    }
+}
+
+pub(crate) fn table_bind_error<F: JoltField>(_: impl std::error::Error) -> SumcheckError<F> {
+    SumcheckError::MissingEvaluationSource {
+        kind: "unbound kernel table",
+    }
+}
+
+pub(crate) fn table_extraction_error<F: JoltField>(_: TableError) -> SumcheckKernelError<F> {
+    SumcheckKernelError::InvariantViolation {
+        reason: "kernel table still has unbound variables after the final round",
+    }
+}
 
 /// A kernel's bound-round count against its total — the one home of the
 /// "claims only after every round is bound" invariant.
@@ -509,17 +556,6 @@ pub(crate) fn bind_all<'a, F: JoltField>(
     }
 }
 
-/// In-place low-to-high bind of a raw table:
-/// `t[y] ← t[2y] + r·(t[2y+1] − t[2y])`.
-pub(crate) fn bind_pairs<F: JoltField>(table: &mut Vec<F>, r: F) {
-    let half = table.len() / 2;
-    for y in 0..half {
-        let even = table[2 * y];
-        table[y] = r.mul_add(table[2 * y + 1] - even, even);
-    }
-    table.truncate(half);
-}
-
 /// Bytes a Rayon fallible `collect::<Result<Vec<T>, _>>()` of `len` entries
 /// may hold at once, or `None` past `usize::MAX`. The collect is unindexed:
 /// it folds each split into its own vector on a linked list, then appends
@@ -972,128 +1008,6 @@ pub(crate) fn pool_workers() -> usize {
     #[cfg(not(feature = "parallel"))]
     {
         1
-    }
-}
-
-/// `LT(·, r) + constant` served from split tables and bound low-to-high
-/// (legacy `LtPolynomial` port).
-///
-/// Big-endian index `j = j_hi ‖ j_lo` with `r = r_hi ‖ r_lo`:
-/// `LT(j, r) = LT(j_hi, r_hi) + eq(j_hi, r_hi) · LT(j_lo, r_lo)`, so an
-/// additive constant folds into the `~√T` hi table and low-to-high binding
-/// touches only `lt_lo`; once the lo variables are exhausted the lo scalar
-/// folds into `lt_hi` and binding continues densely. Values equal the dense
-/// `LtPolynomial::evaluations(r)` table (plus the constant) bound identically
-/// — binding acts linearly on the `j_lo` tensor factor. (jolt-poly's
-/// `LtPolynomial` binds high-to-low only, so the low-to-high variant lives
-/// here.)
-#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-pub(crate) enum SplitLt<F> {
-    Split {
-        lt_lo: Vec<F>,
-        lt_hi: Vec<F>,
-        eq_hi: Vec<F>,
-    },
-    Dense(Vec<F>),
-}
-
-impl<F: JoltField> SplitLt<F> {
-    /// Variables of `lt_lo` over a `vars`-variable point; `lt_hi` and
-    /// `eq_hi` take the rest.
-    const fn lo_vars(vars: usize) -> usize {
-        vars / 2
-    }
-
-    /// Bytes the tables hold at their largest over `vars >= 2` variables, or
-    /// `None` past `usize::MAX`: the three split tables, then the dense table
-    /// the last `lt_lo` bind builds beside them, `lt_lo` keeping its capacity.
-    pub(crate) fn peak_bytes(vars: usize) -> Option<usize> {
-        let hi = 1usize << (vars - Self::lo_vars(vars));
-        (1usize << Self::lo_vars(vars))
-            .checked_add(hi.checked_mul(3)?)?
-            .checked_mul(size_of::<F>())
-    }
-
-    pub(crate) fn new(r_cycle: &[F]) -> Self {
-        Self::new_plus_constant(r_cycle, F::zero())
-    }
-
-    /// `LT(·, r_cycle) + constant` — the constant rides in the hi table.
-    pub(crate) fn new_plus_constant(r_cycle: &[F], constant: F) -> Self {
-        let mid = Self::lo_vars(r_cycle.len());
-        let (r_hi, r_lo) = r_cycle.split_at(r_cycle.len() - mid);
-        if r_lo.is_empty() {
-            return Self::Dense(
-                LtPolynomial::evaluations(r_hi)
-                    .into_iter()
-                    .map(|lt| lt + constant)
-                    .collect(),
-            );
-        }
-        Self::Split {
-            lt_lo: LtPolynomial::evaluations(r_lo),
-            lt_hi: LtPolynomial::evaluations(r_hi)
-                .into_iter()
-                .map(|lt| lt + constant)
-                .collect(),
-            eq_hi: EqPolynomial::<F>::evals(r_hi, None),
-        }
-    }
-
-    /// `(LT[2y], LT[2y + 1])` under low-to-high pairing.
-    #[inline]
-    pub(crate) fn pair(&self, y: usize) -> (F, F) {
-        match self {
-            Self::Split {
-                lt_lo,
-                lt_hi,
-                eq_hi,
-            } => {
-                let lo_len = lt_lo.len();
-                let j = 2 * y;
-                let hi = j / lo_len;
-                let base = lt_hi[hi];
-                let scale = eq_hi[hi];
-                debug_assert!(lo_len >= 2, "adjacent lo indices share the hi part");
-                (
-                    base + scale * lt_lo[j % lo_len],
-                    base + scale * lt_lo[(j + 1) % lo_len],
-                )
-            }
-            Self::Dense(table) => (table[2 * y], table[2 * y + 1]),
-        }
-    }
-
-    pub(crate) fn bind(&mut self, r: F) {
-        match self {
-            Self::Split {
-                lt_lo,
-                lt_hi,
-                eq_hi,
-            } => {
-                bind_pairs(lt_lo, r);
-                if lt_lo.len() == 1 {
-                    let lo_scalar = lt_lo[0];
-                    let dense: Vec<F> = lt_hi
-                        .iter()
-                        .zip(eq_hi.iter())
-                        .map(|(&lt, &eq)| lt + eq * lo_scalar)
-                        .collect();
-                    *self = Self::Dense(dense);
-                }
-            }
-            Self::Dense(table) => bind_pairs(table, r),
-        }
-    }
-
-    pub(crate) fn final_value(&self) -> F {
-        match self {
-            Self::Dense(table) => {
-                debug_assert_eq!(table.len(), 1);
-                table[0]
-            }
-            Self::Split { .. } => unreachable!("split state always has lo variables to bind"),
-        }
     }
 }
 

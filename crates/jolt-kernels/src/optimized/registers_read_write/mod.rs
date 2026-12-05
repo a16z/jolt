@@ -270,7 +270,7 @@ impl<F: JoltField> ReadWriteKernel<F> {
                 CycleSource::Streamed { state, .. } => state.bind(r),
             };
         } else {
-            self.address.bind(r);
+            self.address.bind(r)?;
         }
         self.challenges.push(r);
 

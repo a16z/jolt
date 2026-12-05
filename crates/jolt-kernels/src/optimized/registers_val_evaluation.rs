@@ -45,8 +45,9 @@ use rayon::prelude::*;
 use super::prefix_product::PrefixColumn;
 use super::registers_read_write::{RegisterCycleRow, SharedRdIndices};
 use super::support::{
-    collect_rows, fallible_collect_bytes, pin_derived_term, triple_product_round_evals,
-    BundleStore, RoundProgress, SplitLt,
+    collect_rows, fallible_collect_bytes, pin_derived_term, split_lt_pair, table_bind_error,
+    table_extraction_error, table_geometry, triple_product_round_evals, BundleStore, RoundProgress,
+    SplitLt,
 };
 use crate::{
     KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
@@ -226,7 +227,7 @@ impl<F: JoltField> PrepareKernel<F, RegistersValEvaluation<F>> for OptimizedRegi
             progress: RoundProgress::new(log_t),
             inc,
             wa: WaState::new(rd, EqPolynomial::<F>::evals(r_address, None)),
-            lt: SplitLt::new(r_cycle),
+            lt: SplitLt::new(r_cycle).map_err(table_geometry)?,
         }))
     }
 }
@@ -264,6 +265,7 @@ impl<F: JoltField> ValEvaluationKernel<F> {
     fn bind(&mut self, challenge: F) -> Result<(), SumcheckError<F>> {
         match &mut self.inc {
             IncState::Dense(inc) => {
+                self.lt.bind(challenge).map_err(table_bind_error)?;
                 let _ = inc.bind(challenge);
             }
             IncState::Rows {
@@ -284,6 +286,7 @@ impl<F: JoltField> ValEvaluationKernel<F> {
                 let table = par_collect_windows(half, bound)?;
                 #[cfg(not(feature = "parallel"))]
                 let table = (0..half).map(bound).collect::<Result<Vec<F>, _>>()?;
+                self.lt.bind(challenge).map_err(table_bind_error)?;
                 self.inc = IncState::Dense(PrefixColumn {
                     values: table,
                     tail: [*tail; 2],
@@ -291,7 +294,6 @@ impl<F: JoltField> ValEvaluationKernel<F> {
             }
         }
         self.wa.bind(challenge);
-        self.lt.bind(challenge);
         self.progress.advance();
         Ok(())
     }
@@ -326,7 +328,7 @@ impl<F: JoltField> ProveRounds<F> for ValEvaluationKernel<F> {
                     let odd: RdIncRow = access.row(2 * y + 1).map_err(|_| row_unavailable())?;
                     let (inc_0, inc_1) = (even.rd_inc.to_field::<F>(), odd.rd_inc.to_field::<F>());
                     let (wa_0, wa_1) = self.wa.pair(y);
-                    let (lt_0, lt_1) = self.lt.pair(y);
+                    let (lt_0, lt_1) = split_lt_pair(&self.lt, y);
                     let (inc_m, wa_m, lt_m) = (inc_1 - inc_0, wa_1 - wa_0, lt_1 - lt_0);
                     let (inc_2, wa_2, lt_2) = (inc_1 + inc_m, wa_1 + wa_m, lt_1 + lt_m);
                     acc[0].fmadd(inc_0 * wa_0, lt_0);
@@ -363,7 +365,7 @@ impl<F: JoltField> ProveRounds<F> for ValEvaluationKernel<F> {
                 self.wa.prefix_len().div_ceil(2),
                 |y| inc.pair(y),
                 |y| self.wa.pair(y),
-                |y| self.lt.pair(y),
+                |y| split_lt_pair(&self.lt, y),
             ),
         };
 
@@ -411,7 +413,7 @@ impl<F: JoltField> SumcheckKernel<F> for ValEvaluationKernel<F> {
             input_points,
             output_points,
             challenges,
-            self.lt.final_value(),
+            self.lt.final_value().map_err(table_extraction_error)?,
         )
     }
 }

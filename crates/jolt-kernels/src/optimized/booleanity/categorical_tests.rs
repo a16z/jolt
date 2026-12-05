@@ -4,7 +4,7 @@ use jolt_field::Prime128Offset6A23801F;
 use jolt_field::{Fr, JoltField, Ring, Zero};
 use jolt_poly::{BindingOrder, GruenSplitEqPolynomial};
 
-use super::{CategoricalProducts, ChunkIndexSource, LazyFoldedRa, LazyRaBranches};
+use super::{CategoricalProducts, ChunkIndexSource, LazyFoldedRa};
 use crate::reference::views::eq_table;
 
 struct Source(Vec<Vec<Option<usize>>>, usize);
@@ -90,7 +90,7 @@ fn check_categorical_case<F: JoltField>(
                         .collect()
                 })
                 .collect();
-            let mut lazy = LazyFoldedRa::new(tables, source);
+            let mut lazy = LazyFoldedRa::new(tables, source).unwrap();
             let reference: Vec<F> = exceptional.map_or_else(
                 || {
                     (0..log_t)
@@ -124,16 +124,10 @@ fn check_categorical_case<F: JoltField>(
                         prefix * (bit * x + (F::one() - bit) * (F::one() - x)) * sum
                     })
                     .collect();
-                let LazyFoldedRa::Lazy(LazyRaBranches {
-                    tables,
-                    width,
-                    factors: 1,
-                    source,
-                    ..
-                }) = &lazy
-                else {
-                    unreachable!()
-                };
+                let branches = lazy.lazy_branches().unwrap();
+                assert_eq!(branches.factors(), 1);
+                let (tables, width, source) =
+                    (branches.tables(), branches.width(), branches.source());
                 let prefix_pairs = prefix_len.div_ceil(1 << (round + 1));
                 let tail_value: F = dense
                     .iter()
@@ -145,10 +139,10 @@ fn check_categorical_case<F: JoltField>(
                     .sum();
                 let tail_mass = suffix[prefix_pairs..].iter().copied().sum::<F>() * tail_value;
                 let polynomials = [
-                    CategoricalProducts::<F, _, false>::new(tables, *width, source, &rho)
+                    CategoricalProducts::<F, _, false>::new(tables, width, source, &rho)
                         .lookup(&eq, round, direct[0] + direct[1], prefix_pairs, tail_mass)
                         .unwrap(),
-                    CategoricalProducts::<F, _, true>::new(tables, *width, source, &rho)
+                    CategoricalProducts::<F, _, true>::new(tables, width, source, &rho)
                         .lookup(&eq, round, direct[0] + direct[1], prefix_pairs, tail_mass)
                         .unwrap(),
                 ];
@@ -164,7 +158,7 @@ fn check_categorical_case<F: JoltField>(
                     }
                     column.truncate(column.len() / 2);
                 }
-                lazy.bind_unchecked(bind);
+                lazy.bind(bind).unwrap();
                 eq.round_mut().unwrap().bind(bind);
                 prefix *= bit * bind + (F::one() - bit) * (F::one() - bind);
             }

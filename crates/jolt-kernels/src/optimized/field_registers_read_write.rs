@@ -690,7 +690,7 @@ impl<F: JoltField> FieldReadWriteKernel<F> {
             self.inc.bind(r);
             self.entries.bind(r);
         } else {
-            self.address.bind(r);
+            self.address.bind(r)?;
         }
         self.challenges.push(r);
 

@@ -4,8 +4,8 @@
 //! Four table reads recover its quadratic at 1, 2 and infinity, replacing
 //! three field multiplications without expanding any cycle-indexed table.
 
-use super::super::lazy_ra::{ChunkIndexSource, LazyRaBranches};
-use super::{LazyFoldedRa, OptimizedInstructionRaVirtualizationKernel, Selectors};
+use super::super::lazy_ra::ChunkIndexSource;
+use super::{OptimizedInstructionRaVirtualizationKernel, Selectors};
 use jolt_field::{Accumulator, JoltField};
 
 struct Quartet<F> {
@@ -37,18 +37,14 @@ impl<F: JoltField> OptimizedInstructionRaVirtualizationKernel<F> {
         if self.num_committed_per_virtual != 4 {
             return None;
         }
-        let Selectors::Lazy(
-            folded_ra @ LazyFoldedRa::Lazy(LazyRaBranches {
-                tables,
-                width: 1,
-                factors: 1,
-                source,
-                ..
-            }),
-        ) = &self.folded_ra
-        else {
+        let Selectors::Lazy(folded_ra) = &self.folded_ra else {
             return None;
         };
+        let branches = folded_ra.lazy_branches().ok()?;
+        if branches.width() != 1 || branches.factors() != 1 {
+            return None;
+        }
+        let (tables, source) = (branches.tables(), branches.source());
         let radix = tables.first()?.len();
         if radix > 16 || prefix_pairs < radix * radix {
             return None;

@@ -58,6 +58,8 @@ use jolt_claims::protocols::jolt::geometry::dimensions::{
 use jolt_claims::protocols::jolt::JoltOpeningId;
 use jolt_claims::OutputClaims;
 use jolt_field::{Accumulator, JoltField};
+use jolt_kernel_algorithms::lazy_ra::RoundReader;
+use jolt_kernel_algorithms::TableError;
 #[cfg(feature = "akita")]
 use jolt_poly::bind_prefix_in_place;
 use jolt_poly::{
@@ -79,13 +81,12 @@ use rayon::prelude::*;
 use super::constant_suffix::ConstantSuffix;
 use super::eq_prefix::EqPrefix;
 use super::instruction_read_raf::InstructionCycleRow;
-#[cfg(test)]
-use super::lazy_ra::LazyRaDense;
-use super::lazy_ra::{ChunkIndexSource, LazyFoldedRa, LazyRaBranches};
+use super::lazy_ra::{ChunkIndexSource, LazyFoldedRa};
 use super::support::{
     bind_all, eq_table, gamma_powers, map_reduce_chunks, merge_evals, pair, par_sum_pair_groups,
     par_sum_pair_groups_reusing, repeat_hash, repeats_often_in_window,
-    round_poly_from_skipped_evals, RepeatCache, RoundProgress,
+    round_poly_from_skipped_evals, table_bind_error, table_extraction_error, table_geometry,
+    RepeatCache, RoundProgress,
 };
 use crate::{
     KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
@@ -975,7 +976,8 @@ impl<F: JoltField> PrepareKernel<F, BytecodeReadRafCycle<F>> for OptimizedByteco
                             prefix_len,
                             selectors,
                         },
-                    ),
+                    )
+                    .map_err(table_geometry)?,
                 }))
             },
         )?))
@@ -993,10 +995,11 @@ struct LazyRows<F: JoltField> {
 }
 
 impl<F: JoltField> LazyRows<F> {
-    fn bind(&mut self, challenge: F) {
-        self.ra.bind_unchecked(challenge);
+    fn bind(&mut self, challenge: F) -> Result<(), WitnessError> {
+        self.ra.bind(challenge).map_err(table_geometry)?;
         #[cfg(feature = "akita")]
         self.fused_inc.bind(challenge);
+        Ok(())
     }
 }
 
@@ -1302,22 +1305,27 @@ struct CycleKernel<F: JoltField> {
 }
 impl<F: JoltField> CycleKernel<F> {
     fn bind(&mut self, challenge: F) -> Result<(), WitnessError> {
+        if self.progress.bound() == self.progress.total() {
+            return Err(table_geometry(TableError::NoVariablesLeft));
+        }
+        // Binding the coefficients first frees their old capacity before
+        // the dense RA allocation raises peak memory.
         self.combined.bind(challenge);
         #[cfg(feature = "akita")]
         self.fused_combined.bind(challenge);
-        match &mut self.rows {
-            CycleRows::Lazy(rows) => rows.bind(challenge),
-            CycleRows::Streamed(rows) => {
-                if let Some(dense) = rows.bind(challenge)? {
-                    // The default family's rounds read the coefficient
-                    // tables by pair row, up to its dense rows.
-                    let explicit = dense.ra.prefix_len();
-                    self.combined.extend(explicit);
-                    #[cfg(feature = "akita")]
-                    self.fused_combined.extend(explicit);
-                    self.rows = CycleRows::Lazy(dense);
-                }
+        let materialized = match &mut self.rows {
+            CycleRows::Lazy(rows) => {
+                rows.bind(challenge)?;
+                None
             }
+            CycleRows::Streamed(rows) => rows.bind(challenge)?,
+        };
+        if let Some(dense) = materialized {
+            let explicit = dense.ra.prefix_len();
+            self.combined.extend(explicit);
+            #[cfg(feature = "akita")]
+            self.fused_combined.extend(explicit);
+            self.rows = CycleRows::Lazy(dense);
         }
         self.progress.advance();
         Ok(())
@@ -1333,11 +1341,12 @@ impl<F: JoltField> CycleKernel<F> {
     fn accumulate_group(
         &self,
         rows: &LazyRows<F>,
+        reader: &RoundReader<'_, F, BytecodePcChunks>,
         y: usize,
         acc: &mut [F],
         ra_pairs: &mut [(F, F)],
     ) {
-        Self::accumulate_coefficient(&rows.ra, y, self.coefficient(rows, y), acc, ra_pairs);
+        Self::accumulate_coefficient(reader, y, self.coefficient(rows, y), acc, ra_pairs);
     }
 
     /// `[C(0), C(1) - C(0), 2 * quadratic_coefficient(C)]`; each coordinate
@@ -1376,14 +1385,14 @@ impl<F: JoltField> CycleKernel<F> {
     /// [`Self::accumulate_samples`] on group `y`'s factors of `ra`.
     #[inline]
     fn accumulate_coefficient(
-        ra: &LazyFoldedRa<F, BytecodePcChunks>,
+        reader: &RoundReader<'_, F, BytecodePcChunks>,
         y: usize,
         coefficient: [F; 3],
         acc: &mut [F],
         ra_pairs: &mut [(F, F)],
     ) {
         Self::accumulate_samples(coefficient, acc, ra_pairs, |pairs| {
-            ra.lo_hi_all_unchecked(y, pairs);
+            reader.lo_hi_all(y, pairs);
         });
     }
 
@@ -1435,12 +1444,15 @@ impl<F: JoltField> CycleKernel<F> {
 }
 
 impl<F: JoltField> CycleKernel<F> {
-    fn grouped_evals(&self, rows: &LazyRows<F>, half: usize) -> Option<Vec<F>> {
+    fn grouped_evals(
+        &self,
+        rows: &LazyRows<F>,
+        reader: &RoundReader<'_, F, BytecodePcChunks>,
+        half: usize,
+    ) -> Option<Vec<F>> {
         let ra = &rows.ra;
-        let LazyFoldedRa::Lazy(LazyRaBranches { source, width, .. }) = ra else {
-            return None;
-        };
-        let width = *width;
+        let branches = ra.lazy_branches().ok()?;
+        let (width, source) = (branches.width(), branches.source());
         let plan = source.grouping_plan(half, width)?;
         // Equal ordered PC tuples have identical RA factors at this round. Only
         // their coefficient polynomials are added; fused increments may differ.
@@ -1465,12 +1477,12 @@ impl<F: JoltField> CycleKernel<F> {
                         }
                         continue;
                     }
-                    Self::accumulate_coefficient(ra, *old, *sum, &mut acc, &mut pairs);
+                    Self::accumulate_coefficient(reader, *old, *sum, &mut acc, &mut pairs);
                 }
                 *entry = Some((y, coefficients));
             }
             for (y, coefficients) in cache.drain() {
-                Self::accumulate_coefficient(ra, y, coefficients, &mut acc, &mut pairs);
+                Self::accumulate_coefficient(reader, y, coefficients, &mut acc, &mut pairs);
             }
             acc
         };
@@ -1492,7 +1504,12 @@ impl<F: JoltField> CycleKernel<F> {
     // Pair the four linear RA factors into two quadratics. Their samples at
     // 0, 2, ..., degree need only additions after the initial products; the
     // final coefficient multiplication is accumulated before reduction.
-    fn four_ra_evals(&self, rows: &LazyRows<F>, half: usize) -> Option<Vec<F>> {
+    fn four_ra_evals(
+        &self,
+        rows: &LazyRows<F>,
+        reader: &RoundReader<'_, F, BytecodePcChunks>,
+        half: usize,
+    ) -> Option<Vec<F>> {
         fn quadratic<F: JoltField>(a: (F, F), b: (F, F)) -> [F; 4] {
             let zero = a.0 * b.0;
             let one = a.1 * b.1;
@@ -1513,7 +1530,7 @@ impl<F: JoltField> CycleKernel<F> {
                 let mut pairs = [(F::zero(), F::zero()); 4];
                 for y in range {
                     let [at_zero, mut delta, second] = self.coefficient(rows, y);
-                    ra.lo_hi_all_unchecked(y, &mut pairs);
+                    reader.lo_hi_all(y, &mut pairs);
                     let mut coefficient = at_zero + delta + delta + second;
                     delta += second + second;
                     let mut left = quadratic(pairs[0], pairs[1]);
@@ -1558,15 +1575,22 @@ impl<F: JoltField> ProveRounds<F> for CycleKernel<F> {
             CycleRows::Lazy(rows) => {
                 let half = self.combined.prefix_len().div_ceil(2);
                 let num_ra = rows.ra.num_polys();
+                let domain_len = 1 << (self.progress.total() - self.progress.bound());
+                let reader = rows
+                    .ra
+                    .round_reader(domain_len, num_ra)
+                    .map_err(table_bind_error)?;
                 let evals = self
-                    .grouped_evals(rows, half)
-                    .or_else(|| self.four_ra_evals(rows, half))
+                    .grouped_evals(rows, &reader, half)
+                    .or_else(|| self.four_ra_evals(rows, &reader, half))
                     .unwrap_or_else(|| {
                         par_sum_pair_groups_reusing(
                             half,
                             slots,
                             || vec![(F::zero(), F::zero()); num_ra],
-                            |acc, ra_pairs, y| self.accumulate_group(rows, y, acc, ra_pairs),
+                            |acc, ra_pairs, y| {
+                                self.accumulate_group(rows, &reader, y, acc, ra_pairs);
+                            },
                         )
                     });
                 (evals, half, rows.ra.tail_values())
@@ -1613,6 +1637,7 @@ impl<F: JoltField> SumcheckKernel<F> for CycleKernel<F> {
                 reason: "bytecode cycle rows streamed after full binding",
             });
         };
+        let ra_values = rows.ra.final_values().map_err(table_extraction_error)?;
         let output_openings = &self.output_openings;
         SumcheckOutputClaims::<F, Self::Relation>::from_opening_values(|id: &JoltOpeningId| {
             #[cfg(feature = "akita")]
@@ -1622,7 +1647,7 @@ impl<F: JoltField> SumcheckKernel<F> for CycleKernel<F> {
             output_openings
                 .iter()
                 .position(|opening| opening == id)
-                .map(|index| rows.ra.value_unchecked(index, 0))
+                .and_then(|index| ra_values.get(index).copied())
         })
         .map_err(SumcheckKernelError::from)
     }

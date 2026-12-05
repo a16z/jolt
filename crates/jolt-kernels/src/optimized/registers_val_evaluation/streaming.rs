@@ -42,7 +42,8 @@ use crate::optimized::streaming::{
     prefix_end, split_at_tasks, task_ranges, DenseCap, PairHalves, DENSE_CAP, VISIT_ROWS,
 };
 use crate::optimized::support::{
-    accumulate_triple_product, pin_derived_term, triple_product_round_evals, BundleStore,
+    accumulate_triple_product, pin_derived_term, split_lt_pair, table_bind_error,
+    table_extraction_error, table_geometry, triple_product_round_evals, BundleStore,
     RoundChallenges, SplitLt,
 };
 use crate::{
@@ -181,7 +182,7 @@ impl<F: JoltField> StreamingValEvaluationKernel<F> {
             challenges: RoundChallenges::new(log_t),
             rows,
             eq_address: EqPolynomial::<F>::evals(r_address, None),
-            lt: SplitLt::new(r_cycle),
+            lt: SplitLt::new(r_cycle).map_err(table_geometry)?,
         })
     }
 
@@ -293,7 +294,7 @@ impl<F: JoltField> StreamingValEvaluationKernel<F> {
                     &mut evals,
                     (inc[0], inc[1]),
                     (wa[0], wa[1]),
-                    self.lt.pair(pair),
+                    split_lt_pair(&self.lt, pair),
                 );
             }
             Ok(())
@@ -301,13 +302,14 @@ impl<F: JoltField> StreamingValEvaluationKernel<F> {
         Ok(evals.map(F::Accumulator::reduce))
     }
 
-    fn bind(&mut self, challenge: F) {
+    fn bind(&mut self, challenge: F) -> Result<(), SumcheckError<F>> {
+        self.lt.bind(challenge).map_err(table_bind_error)?;
         if let ValueTables::Dense { inc, wa } = &mut self.tables {
             let _ = inc.bind(challenge);
             let _ = wa.bind(challenge);
         }
-        self.lt.bind(challenge);
         self.challenges.push(challenge);
+        Ok(())
     }
 }
 
@@ -323,14 +325,14 @@ impl<F: JoltField> ProveRounds<F> for StreamingValEvaluationKernel<F> {
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
         if let Some(challenge) = bind {
-            self.bind(challenge);
+            self.bind(challenge)?;
         }
         let evals = match self.tables {
             ValueTables::Dense { ref inc, ref wa } => triple_product_round_evals(
                 wa.values.len().div_ceil(2),
                 |y| inc.pair(y),
                 |y| wa.pair(y),
-                |y| self.lt.pair(y),
+                |y| split_lt_pair(&self.lt, y),
             ),
             ValueTables::Streamed { prefix_len, tail } => {
                 if self.challenges.bound() == self.dense_round {
@@ -345,8 +347,7 @@ impl<F: JoltField> ProveRounds<F> for StreamingValEvaluationKernel<F> {
     }
 
     fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
-        self.bind(bind);
-        Ok(())
+        self.bind(bind)
     }
 }
 
@@ -385,7 +386,7 @@ impl<F: JoltField> SumcheckKernel<F> for StreamingValEvaluationKernel<F> {
             input_points,
             output_points,
             challenges,
-            self.lt.final_value(),
+            self.lt.final_value().map_err(table_extraction_error)?,
         )
     }
 }

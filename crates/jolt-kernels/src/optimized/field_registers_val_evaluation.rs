@@ -36,7 +36,10 @@ use super::field_registers_read_write::{
     field_register_rows, SharedFieldRdWrites, SharedFieldRegisterRows,
 };
 use super::registers_val_evaluation::WaState;
-use super::support::{pin_derived_term, triple_product_round_evals, RoundProgress, SplitLt};
+use super::support::{
+    pin_derived_term, split_lt_pair, table_bind_error, table_extraction_error, table_geometry,
+    triple_product_round_evals, RoundProgress, SplitLt,
+};
 use crate::{
     KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
 };
@@ -126,7 +129,7 @@ impl<F: JoltField> PrepareKernel<F, FieldRegistersValEvaluation<F>>
             progress: RoundProgress::new(log_t),
             inc: IncrementRounds::new(inc_column),
             wa: WaState::new(rd, EqPolynomial::<F>::evals(r_address, None)),
-            lt: SplitLt::new(r_cycle),
+            lt: SplitLt::new(r_cycle).map_err(table_geometry)?,
         }))
     }
 }
@@ -144,11 +147,12 @@ struct FieldValEvaluationKernel<F: JoltField> {
 }
 
 impl<F: JoltField> FieldValEvaluationKernel<F> {
-    fn bind(&mut self, challenge: F) {
+    fn bind(&mut self, challenge: F) -> Result<(), SumcheckError<F>> {
+        self.lt.bind(challenge).map_err(table_bind_error)?;
         self.inc.bind(challenge);
         self.wa.bind(challenge);
-        self.lt.bind(challenge);
         self.progress.advance();
+        Ok(())
     }
 }
 
@@ -164,7 +168,7 @@ impl<F: JoltField> ProveRounds<F> for FieldValEvaluationKernel<F> {
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
         if let Some(challenge) = bind {
-            self.bind(challenge);
+            self.bind(challenge)?;
         }
         let half = self
             .inc
@@ -175,14 +179,13 @@ impl<F: JoltField> ProveRounds<F> for FieldValEvaluationKernel<F> {
             half,
             |y| self.inc.pair(y),
             |y| self.wa.pair(y),
-            |y| self.lt.pair(y),
+            |y| split_lt_pair(&self.lt, y),
         );
         Ok(UnivariatePoly::from_evals_and_hint(previous_claim, &evals))
     }
 
     fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
-        self.bind(bind);
-        Ok(())
+        self.bind(bind)
     }
 }
 
@@ -219,7 +222,7 @@ impl<F: JoltField> SumcheckKernel<F> for FieldValEvaluationKernel<F> {
             input_points,
             output_points,
             challenges,
-            self.lt.final_value(),
+            self.lt.final_value().map_err(table_extraction_error)?,
         )
     }
 }

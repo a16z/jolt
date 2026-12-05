@@ -1,4 +1,5 @@
 use super::*;
+use crate::optimized::support::{table_bind_error, table_geometry};
 
 impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
     fn init_cycle_rounds(&mut self) -> Result<(), WitnessError> {
@@ -76,12 +77,15 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
                     }),
                     rows.len(),
                 ));
-                CycleRa::Lazy(LazyFoldedRa::factored(
-                    column_tables,
-                    factors,
-                    LAZY_MAX_WIDTH,
-                    LookupIndexChunks::new(rows, columns, chunk_bits),
-                ))
+                CycleRa::Lazy(
+                    LazyFoldedRa::factored(
+                        column_tables,
+                        factors,
+                        LAZY_MAX_WIDTH,
+                        LookupIndexChunks::new(rows, columns, chunk_bits),
+                    )
+                    .map_err(table_geometry)?,
+                )
             }
             ScanRows::Resident { lookup_indices, .. } => {
                 // The streamed rounds read the combined value by pair row, so
@@ -111,7 +115,8 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
                 1,
                 LAZY_MAX_WIDTH,
                 ClaimBytes(Arc::clone(&self.claim_columns)),
-            ),
+            )
+            .map_err(table_geometry)?,
             ra,
         });
 
@@ -175,9 +180,14 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
                 .round_mut()
                 .ok_or_else(|| eq_round_error(round))?
                 .bind(challenge);
-            cycle.combined_val.bind_unchecked(challenge);
+            cycle
+                .combined_val
+                .bind(challenge)
+                .map_err(table_bind_error)?;
             match &mut cycle.ra {
-                CycleRa::Lazy(ra) => ra.bind_with_paired_gather(challenge),
+                CycleRa::Lazy(ra) => ra
+                    .bind_with_paired_gather(challenge)
+                    .map_err(table_bind_error)?,
                 CycleRa::Streamed(ra) => {
                     if let Some(dense) = ra.bind(challenge).map_err(rows_unavailable)? {
                         cycle.ra = CycleRa::Lazy(dense);

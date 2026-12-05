@@ -27,11 +27,14 @@ fn check_group_samples<F: JoltField>() {
         // One sample per degree: the RA product times the coefficient,
         // which is quadratic once the fused term is present.
         let degree = num_ra + if cfg!(feature = "akita") { 2 } else { 1 };
-        let kernel = CycleKernel {
+        let values = (0..2 * GROUPS)
+            .flat_map(|row| ra.iter().map(move |poly| poly.evals()[row]))
+            .collect();
+        let mut kernel = CycleKernel {
             progress: RoundProgress::new(GROUPS.ilog2() as usize + 1),
             degree,
             rows: CycleRows::Lazy(LazyRows {
-                ra: LazyFoldedRa::Dense(LazyRaDense::new(ra.clone())),
+                ra: LazyFoldedRa::from_rows(values, vec![F::zero(); num_ra], 2 * GROUPS).unwrap(),
                 #[cfg(feature = "akita")]
                 fused_inc: LazyFusedInc::Prefix {
                     values: fused_inc.evals().to_vec(),
@@ -44,6 +47,7 @@ fn check_group_samples<F: JoltField>() {
             output_openings: Vec::new(),
         };
         let rows = kernel.rows.lazy().unwrap();
+        let reader = rows.ra.round_reader(2 * GROUPS, num_ra).unwrap();
         if num_ra == 4 {
             let expected: Vec<F> = (0..degree)
                 .map(|slot| {
@@ -59,13 +63,13 @@ fn check_group_samples<F: JoltField>() {
                         .sum()
                 })
                 .collect();
-            assert_eq!(kernel.four_ra_evals(rows, GROUPS), Some(expected));
+            assert_eq!(kernel.four_ra_evals(rows, &reader, GROUPS), Some(expected));
         }
         let mut pairs = vec![(F::zero(), F::zero()); num_ra];
         for y in 0..GROUPS {
             let start: Vec<F> = (0..degree).map(|_| F::random(&mut rng)).collect();
             let mut acc = start.clone();
-            kernel.accumulate_group(rows, y, &mut acc, &mut pairs);
+            kernel.accumulate_group(rows, &reader, y, &mut acc, &mut pairs);
             for (slot, (acc, start)) in acc.iter().zip(&start).enumerate() {
                 let t = F::from_u64(if slot == 0 { 0 } else { slot as u64 + 1 });
                 let coefficient = at(&combined, y, t);
@@ -77,6 +81,13 @@ fn check_group_samples<F: JoltField>() {
                 assert_eq!(*acc - *start, expected, "{num_ra} factors, slot {slot}");
             }
         }
+        for _ in 0..kernel.progress.total() {
+            kernel.bind(F::one()).unwrap();
+        }
+        assert_eq!(
+            kernel.bind(F::one()),
+            Err(table_geometry(TableError::NoVariablesLeft))
+        );
     }
 }
 #[test]

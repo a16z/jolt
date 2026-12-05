@@ -260,7 +260,7 @@ mod lazy_ra {
             );
             assert_eq!(
                 lazy.final_values(),
-                dense.iter().map(|poly| poly.evals()[0]).collect::<Vec<_>>(),
+                Ok(dense.iter().map(|poly| poly.evals()[0]).collect::<Vec<_>>()),
             );
         }
     }

@@ -24,8 +24,9 @@ use super::ram_events::RamEventLog;
 use super::ram_trace::{ram_access_columns_bytes, RamAccessColumns, RamAddresses, NO_ACCESS};
 use super::rw_matrix::{ColumnEntry, SparseCycleColumn};
 use super::support::{
-    accumulate_triple_product, bound_pair, map_indices, pin_derived_term,
-    triple_product_round_evals, RoundProgress, SplitLt,
+    accumulate_triple_product, bound_pair, map_indices, pin_derived_term, split_lt_pair,
+    table_bind_error, table_extraction_error, table_geometry, triple_product_round_evals,
+    RoundProgress, SplitLt,
 };
 use super::OptimizedBackend;
 use crate::reference::views::eq_table;
@@ -80,8 +81,10 @@ impl<F: JoltField> PrepareKernel<F, RamValCheck<F>> for OptimizedBackend {
         Ok(Box::new(RamValCheckKernel {
             progress: RoundProgress::new(log_t),
             inc: IncColumn::Raw(columns),
-            ra: LazyFoldedRa::new(vec![eq_table(r_address)], RamAddressIndices { addresses }),
-            lt: SplitLt::new_plus_constant(r_cycle, inputs.challenges.gamma),
+            ra: LazyFoldedRa::new(vec![eq_table(r_address)], RamAddressIndices { addresses })
+                .map_err(table_geometry)?,
+            lt: SplitLt::new_plus_constant(r_cycle, inputs.challenges.gamma)
+                .map_err(table_geometry)?,
         }))
     }
 }
@@ -146,7 +149,7 @@ fn pin_lt<F: JoltField>(
         input_points,
         output_points,
         challenges,
-        lt.final_value(),
+        lt.final_value().map_err(table_extraction_error)?,
     )
 }
 
@@ -236,7 +239,9 @@ pub fn scalar_window_bytes<F: JoltField>(
             Ra::Lazy { width, table } => {
                 let doubled = table.checked_mul(2)?;
                 let values = prefix_cycles.div_ceil(2 * width);
-                match LazyBind::new::<F>(width, DEFAULT_MAX_WIDTH, 1, cycles, [table].into_iter()) {
+                match LazyBind::new::<F>(width, DEFAULT_MAX_WIDTH, 1, cycles, [table].into_iter())
+                    .ok()?
+                {
                     LazyBind::Double => {
                         window(
                             generations,
@@ -311,7 +316,8 @@ struct RamValCheckKernel<F: JoltField> {
 }
 
 impl<F: JoltField> RamValCheckKernel<F> {
-    fn bind(&mut self, challenge: F) {
+    fn bind(&mut self, challenge: F) -> Result<(), SumcheckError<F>> {
+        self.lt.bind(challenge).map_err(table_bind_error)?;
         let mut freed_columns = false;
         if let IncColumn::Bound(inc) = &mut self.inc {
             let _ = bind_prefix_in_place(inc, challenge, F::zero());
@@ -336,13 +342,13 @@ impl<F: JoltField> RamValCheckKernel<F> {
                 IncColumn::Bound(_) => unreachable!("bound inc binds in place above"),
             };
         }
-        self.ra.bind_unchecked(challenge);
-        self.lt.bind(challenge);
+        self.ra.bind(challenge).map_err(table_bind_error)?;
         self.progress.advance();
         // Return freed `T`-sized columns before the stage boundary.
         if freed_columns {
             crate::mem::purge_retained_memory(self.progress.total());
         }
+        Ok(())
     }
 }
 
@@ -358,12 +364,17 @@ impl<F: JoltField> ProveRounds<F> for RamValCheckKernel<F> {
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
         if let Some(challenge) = bind {
-            self.bind(challenge);
+            self.bind(challenge)?;
         }
 
         // Each arm keeps representation branches outside the inner loop.
-        let ra = |y: usize| self.ra.lo_hi_unchecked(0, y);
-        let lt = |y: usize| self.lt.pair(y);
+        let domain_len = 1 << (self.progress.total() - self.progress.bound());
+        let reader = self
+            .ra
+            .round_reader(domain_len, 1)
+            .map_err(table_bind_error)?;
+        let ra = |y: usize| reader.lo_hi(0, y);
+        let lt = |y: usize| split_lt_pair(&self.lt, y);
         let evals = match &self.inc {
             IncColumn::Raw(columns) => triple_product_round_evals(
                 columns.value_prefix_len().div_ceil(2),
@@ -392,8 +403,7 @@ impl<F: JoltField> ProveRounds<F> for RamValCheckKernel<F> {
     }
 
     fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
-        self.bind(bind);
-        Ok(())
+        self.bind(bind)
     }
 }
 
@@ -410,7 +420,11 @@ impl<F: JoltField> SumcheckKernel<F> for RamValCheckKernel<F> {
             IncColumn::RawBound { columns, r1 } => bound_pair(|j| columns.increment(j), *r1, 0),
             IncColumn::Bound(inc) => inc.first().copied().unwrap_or(F::zero()),
         };
-        Ok(output_claims_at(inputs, self.ra.final_values()[0], ram_inc))
+        Ok(output_claims_at(
+            inputs,
+            self.ra.final_values().map_err(table_extraction_error)?[0],
+            ram_inc,
+        ))
     }
 
     fn validate_derived_tables(
@@ -459,7 +473,8 @@ impl<F: JoltField> PrepareKernel<F, RamValCheck<F>> for StreamingRamValCheck {
             progress: RoundProgress::new(log_t),
             inc: SparseCycleColumn::increments(&log).map_err(fill_mismatch)?,
             ra: SparseCycleColumn::folded_ra(&log, &eq_address).map_err(fill_mismatch)?,
-            lt: SplitLt::new_plus_constant(r_cycle, inputs.challenges.gamma),
+            lt: SplitLt::new_plus_constant(r_cycle, inputs.challenges.gamma)
+                .map_err(table_geometry)?,
         }))
     }
 }
@@ -479,7 +494,7 @@ impl<F: JoltField> SparseValCheckKernel<F> {
         };
         self.inc.bind(challenge).map_err(sparse_bind)?;
         self.ra.bind(challenge).map_err(sparse_bind)?;
-        self.lt.bind(challenge);
+        self.lt.bind(challenge).map_err(table_bind_error)?;
         self.progress.advance();
         Ok(())
     }
@@ -498,7 +513,7 @@ impl<F: JoltField> SparseValCheckKernel<F> {
                     &mut acc,
                     (inc_0, inc_1),
                     (ra_0, ra_1),
-                    self.lt.pair(pair),
+                    split_lt_pair(&self.lt, pair),
                 );
             }
             acc.map(F::Accumulator::reduce)

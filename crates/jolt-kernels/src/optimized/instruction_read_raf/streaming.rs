@@ -30,7 +30,7 @@ use crate::optimized::constant_suffix::ConstantSuffix;
 use crate::optimized::streaming::{RowIndexSource, StreamedFoldedRa, VISIT_ROWS};
 use crate::optimized::support::{
     accumulate_product_grid, eq_round_error, product_grid_scratch_len, scan_chunk_size,
-    BundleStore, GruenRoundMessage, PrefixCycleWeights,
+    table_bind_error, BundleStore, GruenRoundMessage, PrefixCycleWeights,
 };
 use crate::reference::instruction_read_raf::InstructionReadRafWitness;
 use crate::{KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel};
@@ -282,6 +282,10 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
         let factors = 1 + self.dimensions.num_virtual_ra_polys();
+        let val_reader = cycle
+            .combined_val
+            .round_reader(1 << cycle.gruen.remaining_rounds(), 1)
+            .map_err(table_bind_error)?;
 
         struct Scratch<F: JoltField> {
             val: [(F, F); 1],
@@ -303,9 +307,7 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
                     grid: vec![F::zero(); product_grid_scratch_len(factors)],
                 },
                 |scratch, row, lo, hi, terms| {
-                    cycle
-                        .combined_val
-                        .lo_hi_all_unchecked(row, &mut scratch.val);
+                    val_reader.lo_hi_all(row, &mut scratch.val);
                     let (val_lo, val_hi) = scratch.val[0];
                     scratch.evals[0] = val_hi;
                     scratch.steps[0] = val_hi - val_lo;
@@ -342,7 +344,7 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
                     1,
                     || [(F::zero(), F::zero())],
                     |val, row, lo, _, terms| {
-                        cycle.combined_val.lo_hi_all_unchecked(row, val);
+                        val_reader.lo_hi_all(row, val);
                         terms[0] = lo.iter().fold(val[0].0, |product, value| product * *value);
                     },
                 )

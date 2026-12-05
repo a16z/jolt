@@ -1338,11 +1338,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "jolt-kernel-algorithms"
+version = "0.1.0"
+dependencies = [
+ "jolt-field",
+ "jolt-poly",
+ "libc",
+ "rayon",
+ "thiserror 2.0.18",
+ "tracing",
+]
+
+[[package]]
 name = "jolt-kernels"
 version = "0.1.0"
 dependencies = [
  "jolt-claims",
  "jolt-field",
+ "jolt-kernel-algorithms",
  "jolt-kernels-derive",
  "jolt-lookup-tables",
  "jolt-openings",
@@ -1354,7 +1367,6 @@ dependencies = [
  "jolt-utils",
  "jolt-verifier",
  "jolt-witness",
- "libc",
  "rayon",
  "thiserror 2.0.18",
  "tracing",
@@ -1570,6 +1582,7 @@ dependencies = [
  "jolt-field",
  "light-poseidon",
  "rand_core",
+ "rayon",
  "serde",
  "sha3",
  "shake",
