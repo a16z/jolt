@@ -34,11 +34,11 @@ use jolt_verifier::stages::relations::{
 use jolt_verifier::stages::stage6b::ram_ra_virtualization::RamRaVirtualization;
 use jolt_witness::JoltWitnessPlane;
 
-use super::lazy_ra::{ChunkIndexSource, LazyFoldedRa};
+use super::lazy_ra::{ChunkIndexSource, GatherRow, LazyFoldedRa};
 use super::ram_trace::{RamAddresses, SharedRamAddresses, NO_ACCESS};
 use super::support::{
-    accumulate_product_grid, pin_derived_term, product_grid_scratch_len, table_bind_error, table_extraction_error, table_geometry, GruenRoundMessage,
-    RoundProgress, MAX_GRID_FACTORS,
+    accumulate_product_grid, pin_derived_term, product_grid_scratch_len, table_bind_error,
+    table_extraction_error, table_geometry, GruenRoundMessage, RoundProgress, MAX_GRID_FACTORS,
 };
 use super::OptimizedBackend;
 use crate::reference::views::eq_table;
@@ -135,7 +135,8 @@ impl<F: JoltField> RamRaVirtualizationKernel<F> {
                 num_committed,
                 committed_chunk_bits,
             },
-        ).map_err(table_geometry)?;
+        )
+        .map_err(table_geometry)?;
 
         Ok(Box::new(RamRaVirtualizationKernel {
             progress: RoundProgress::new(log_t),
@@ -153,19 +154,15 @@ struct RamAddressChunks {
 }
 
 impl ChunkIndexSource for RamAddressChunks {
-    fn gather_pairs<F: JoltField>(
-        &self,
-        tables: &[Vec<F>],
-        width: usize,
-        row: usize,
-        out: &mut [(F, F)],
-    ) {
+    fn gather_packed_pairs<F: JoltField>(&self, request: GatherRow<'_, F, &mut [(F, F)]>) -> bool {
+        let (_, width, row, out) = request.into_parts();
         let start = 2 * row * width;
         // Every committed selector vanishes on a no-access cycle.
         if self.addresses.no_access_in(start..start + 2 * width) {
             out.fill((F::zero(), F::zero()));
+            true
         } else {
-            super::lazy_ra::gather_pairs_by_index(self, tables, width, row, out);
+            false
         }
     }
 
@@ -447,7 +444,10 @@ impl<F: JoltField> SumcheckKernel<F> for RamRaVirtualizationKernel<F> {
     ) -> Result<RamRaVirtualizationOutputClaims<F>, SumcheckKernelError<F>> {
         self.progress.require_complete()?;
         Ok(RamRaVirtualizationOutputClaims {
-            ram_ra: self.folded_ra.final_values().map_err(table_extraction_error)?,
+            ram_ra: self
+                .folded_ra
+                .final_values()
+                .map_err(table_extraction_error)?,
         })
     }
 

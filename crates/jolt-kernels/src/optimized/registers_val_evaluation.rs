@@ -45,7 +45,7 @@ use rayon::prelude::*;
 use super::prefix_product::PrefixColumn;
 use super::registers_read_write::{RegisterCycleRow, SharedRdIndices};
 use super::support::{
-    collect_rows, fallible_collect_bytes, pin_derived_term, table_bind_error,
+    collect_rows, fallible_collect_bytes, pin_derived_term, split_lt_pair, table_bind_error,
     table_extraction_error, table_geometry, triple_product_round_evals, BundleStore, RoundProgress,
     SplitLt,
 };
@@ -328,7 +328,7 @@ impl<F: JoltField> ProveRounds<F> for ValEvaluationKernel<F> {
                     let odd: RdIncRow = access.row(2 * y + 1).map_err(|_| row_unavailable())?;
                     let (inc_0, inc_1) = (even.rd_inc.to_field::<F>(), odd.rd_inc.to_field::<F>());
                     let (wa_0, wa_1) = self.wa.pair(y);
-                    let (lt_0, lt_1) = self.lt.pair(y);
+                    let (lt_0, lt_1) = split_lt_pair(&self.lt, y);
                     let (inc_m, wa_m, lt_m) = (inc_1 - inc_0, wa_1 - wa_0, lt_1 - lt_0);
                     let (inc_2, wa_2, lt_2) = (inc_1 + inc_m, wa_1 + wa_m, lt_1 + lt_m);
                     acc[0].fmadd(inc_0 * wa_0, lt_0);
@@ -365,7 +365,7 @@ impl<F: JoltField> ProveRounds<F> for ValEvaluationKernel<F> {
                 self.wa.prefix_len().div_ceil(2),
                 |y| inc.pair(y),
                 |y| self.wa.pair(y),
-                |y| self.lt.pair(y),
+                |y| split_lt_pair(&self.lt, y),
             ),
         };
 

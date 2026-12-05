@@ -3,8 +3,11 @@
 use std::error::Error;
 use std::fmt::{Display, Formatter, Result};
 
+/// Selector tables shared by eager and streamed sumcheck kernels.
 pub mod lazy_ra;
+/// Release large prover buffers at the end of their useful lifetime.
 pub mod mem;
+/// Evaluate and bind less-than polynomials using two small tables.
 pub mod split_lt;
 
 /// Invalid geometry or binding state for a kernel table.
@@ -22,14 +25,24 @@ pub enum TableError {
     ColumnCount,
     /// A base table has a different length from the source's prepared stride.
     BaseTableLength {
+        /// Source column with the length mismatch.
         column: usize,
+        /// Required number of entries in the base table or branch.
         expected: usize,
+        /// Actual number of entries.
         got: usize,
     },
     /// The explicit prefix extends past the cycle domain.
     PrefixLength,
-    /// Row-major input has no polynomials or contains an incomplete row.
+    /// A table or output buffer cannot hold complete rows of the requested width.
     RowShape,
+    /// A requested pair index exceeds the current pair domain.
+    PairOutOfRange {
+        /// Requested pair coordinate.
+        row: usize,
+        /// Number of pairs in this binding round.
+        pairs: usize,
+    },
     /// A planned allocation, dimension, or flattened index is unrepresentable.
     Capacity,
     /// A bind was requested after every variable was bound.
@@ -56,7 +69,10 @@ impl Display for TableError {
                 );
             }
             Self::PrefixLength => "prefix exceeds the cycle domain",
-            Self::RowShape => "values must contain complete rows for a nonempty family",
+            Self::RowShape => "invalid table or output row shape",
+            Self::PairOutOfRange { row, pairs } => {
+                return write!(f, "pair {row} is out of range for {pairs} pairs");
+            }
             Self::Capacity => "table dimensions exceed capacity",
             Self::NoVariablesLeft => "no variables left to bind",
             Self::VariablesRemain => "variables remain to be bound",

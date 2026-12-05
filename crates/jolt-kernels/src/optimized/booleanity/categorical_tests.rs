@@ -124,9 +124,10 @@ fn check_categorical_case<F: JoltField>(
                         prefix * (bit * x + (F::one() - bit) * (F::one() - x)) * sum
                     })
                     .collect();
-                let Some((tables, width, 1, source)) = lazy.lazy_branches() else {
-                    unreachable!()
-                };
+                let branches = lazy.lazy_branches().unwrap();
+                assert_eq!(branches.factors(), 1);
+                let (tables, width, source) =
+                    (branches.tables(), branches.width(), branches.source());
                 let prefix_pairs = prefix_len.div_ceil(1 << (round + 1));
                 let tail_value: F = dense
                     .iter()

@@ -43,7 +43,8 @@ use jolt_witness::{JoltWitnessPlane, WitnessBundle, WitnessError};
 use rayon::prelude::*;
 
 use super::support::{
-    bind_pairs, fmadd_u64_split, pin_derived_term, pool_workers, BundleStore, RoundChallenges,
+    bind_pairs, fmadd_u64_split, pin_derived_term, pool_workers, table_bind_error, BundleStore,
+    RoundChallenges,
 };
 use crate::{
     KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
@@ -313,7 +314,7 @@ impl<F: JoltField> ClaimReductionKernel<F> {
         match &mut self.phase {
             Phase::PrefixSuffix { p, q } => {
                 for table in [p, q] {
-                    bind_pairs(table, r);
+                    bind_pairs(table, r).map_err(table_bind_error)?;
                 }
             }
             Phase::Dense {
@@ -323,7 +324,7 @@ impl<F: JoltField> ClaimReductionKernel<F> {
                 rs2_value,
             } => {
                 for table in [eq, rd_write_value, rs1_value, rs2_value] {
-                    bind_pairs(table, r);
+                    bind_pairs(table, r).map_err(table_bind_error)?;
                 }
             }
         }

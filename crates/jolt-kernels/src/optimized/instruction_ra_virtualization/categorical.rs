@@ -5,7 +5,7 @@
 //! three field multiplications without expanding any cycle-indexed table.
 
 use super::super::lazy_ra::ChunkIndexSource;
-use super::{ OptimizedInstructionRaVirtualizationKernel, Selectors};
+use super::{OptimizedInstructionRaVirtualizationKernel, Selectors};
 use jolt_field::{Accumulator, JoltField};
 
 struct Quartet<F> {
@@ -40,9 +40,11 @@ impl<F: JoltField> OptimizedInstructionRaVirtualizationKernel<F> {
         let Selectors::Lazy(folded_ra) = &self.folded_ra else {
             return None;
         };
-        let (tables, 1, 1, source) = folded_ra.lazy_branches()? else {
+        let branches = folded_ra.lazy_branches().ok()?;
+        if branches.width() != 1 || branches.factors() != 1 {
             return None;
-        };
+        }
+        let (tables, source) = (branches.tables(), branches.source());
         let radix = tables.first()?.len();
         if radix > 16 || prefix_pairs < radix * radix {
             return None;

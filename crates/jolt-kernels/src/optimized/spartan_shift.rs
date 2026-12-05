@@ -45,8 +45,8 @@ use jolt_witness::{JoltWitnessPlane, WitnessBundle, WitnessError};
 use rayon::prelude::*;
 
 use super::support::{
-    bind_pairs, fmadd_u64_split, gamma_powers_array, pin_derived_term, pool_workers, BundleStore,
-    RoundChallenges,
+    bind_pairs, fmadd_u64_split, gamma_powers_array, pin_derived_term, pool_workers,
+    table_bind_error, BundleStore, RoundChallenges,
 };
 use crate::{
     KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
@@ -403,8 +403,8 @@ impl<F: JoltField> ShiftKernel<F> {
         match &mut self.phase {
             Phase::PrefixSuffix { pairs } => {
                 for (p, q) in pairs {
-                    bind_pairs(p, r);
-                    bind_pairs(q, r);
+                    bind_pairs(p, r).map_err(table_bind_error)?;
+                    bind_pairs(q, r).map_err(table_bind_error)?;
                 }
             }
             Phase::Dense {
@@ -425,7 +425,7 @@ impl<F: JoltField> ShiftKernel<F> {
                     is_first_in_sequence,
                     is_noop,
                 ] {
-                    bind_pairs(table, r);
+                    bind_pairs(table, r).map_err(table_bind_error)?;
                 }
             }
         }

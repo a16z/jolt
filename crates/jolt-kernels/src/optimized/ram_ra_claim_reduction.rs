@@ -39,7 +39,7 @@ use rayon::prelude::*;
 
 use super::ram_events::{RamEvent, RamEventLog};
 use super::ram_trace::{RamAddresses, SharedRamAddresses, NO_ACCESS};
-use super::support::{bind_pairs, pin_derived_term, RoundProgress};
+use super::support::{bind_pairs, pin_derived_term, table_bind_error, RoundProgress};
 use super::OptimizedBackend;
 use crate::reference::views::eq_table;
 use crate::{
@@ -338,14 +338,13 @@ struct RaReductionKernel<F: JoltField> {
 }
 
 impl<F: JoltField> RaReductionKernel<F> {
-    fn bind(&mut self, r: F) {
-        self.progress.advance();
+    fn bind(&mut self, r: F) -> Result<(), SumcheckError<F>> {
         match &mut self.phase {
             Phase::Prefix {
                 p, q, challenges, ..
             } => {
                 for table in p.iter_mut().chain(q.iter_mut()) {
-                    bind_pairs(table, r);
+                    bind_pairs(table, r).map_err(table_bind_error)?;
                 }
                 challenges.push(r);
                 if p[0].len() == 1 {
@@ -353,12 +352,14 @@ impl<F: JoltField> RaReductionKernel<F> {
                 }
             }
             Phase::Suffix { h, eq_hi, .. } => {
-                bind_pairs(h, r);
+                bind_pairs(h, r).map_err(table_bind_error)?;
                 for table in eq_hi.iter_mut() {
-                    bind_pairs(table, r);
+                    bind_pairs(table, r).map_err(table_bind_error)?;
                 }
             }
         }
+        self.progress.advance();
+        Ok(())
     }
 
     fn transition_to_suffix(&mut self) {
@@ -446,7 +447,7 @@ impl<F: JoltField> ProveRounds<F> for RaReductionKernel<F> {
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
         if let Some(challenge) = bind {
-            self.bind(challenge);
+            self.bind(challenge)?;
         }
         Ok(UnivariatePoly::from_evals_and_hint(
             previous_claim,
@@ -455,8 +456,7 @@ impl<F: JoltField> ProveRounds<F> for RaReductionKernel<F> {
     }
 
     fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
-        self.bind(bind);
-        Ok(())
+        self.bind(bind)
     }
 }
 

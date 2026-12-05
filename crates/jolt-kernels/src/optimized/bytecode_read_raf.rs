@@ -84,7 +84,8 @@ use super::lazy_ra::{ChunkIndexSource, LazyFoldedRa};
 use super::support::{
     bind_all, eq_table, gamma_powers, map_reduce_chunks, merge_evals, pair, par_sum_pair_groups,
     par_sum_pair_groups_reusing, repeat_hash, repeats_often_in_window,
-    round_poly_from_skipped_evals, table_extraction_error, table_geometry, RepeatCache, RoundProgress,
+    round_poly_from_skipped_evals, table_extraction_error, table_geometry, RepeatCache,
+    RoundProgress,
 };
 use crate::{
     KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
@@ -974,7 +975,8 @@ impl<F: JoltField> PrepareKernel<F, BytecodeReadRafCycle<F>> for OptimizedByteco
                             prefix_len,
                             selectors,
                         },
-                    ).map_err(table_geometry)?,
+                    )
+                    .map_err(table_geometry)?,
                 }))
             },
         )?))
@@ -993,10 +995,7 @@ struct LazyRows<F: JoltField> {
 
 impl<F: JoltField> LazyRows<F> {
     fn bind(&mut self, challenge: F) -> Result<(), WitnessError> {
-        self.ra.bind(challenge).map_err(|error| WitnessError::InvalidDimensions {
-            label: "kernel table",
-            reason: error.to_string(),
-        })?;
+        self.ra.bind(challenge).map_err(table_geometry)?;
         #[cfg(feature = "akita")]
         self.fused_inc.bind(challenge);
         Ok(())
@@ -1445,7 +1444,8 @@ impl<F: JoltField> CycleKernel<F> {
 impl<F: JoltField> CycleKernel<F> {
     fn grouped_evals(&self, rows: &LazyRows<F>, half: usize) -> Option<Vec<F>> {
         let ra = &rows.ra;
-        let (_, width, _, source) = ra.lazy_branches()?;
+        let branches = ra.lazy_branches().ok()?;
+        let (width, source) = (branches.width(), branches.source());
         let plan = source.grouping_plan(half, width)?;
         // Equal ordered PC tuples have identical RA factors at this round. Only
         // their coefficient polynomials are added; fused increments may differ.

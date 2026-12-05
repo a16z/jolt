@@ -10,8 +10,9 @@ repository = "https://github.com/a16z/jolt"
 workspace = true
 
 [features]
-default = ["parallel"]
-akita = ["jolt-field/solinas"]
+akita = ["solinas"]
+solinas = ["jolt-field/solinas"]
+kernel-allocative = ["allocative"]
 allocative = ["dep:allocative", "jolt-field/allocative", "jolt-poly/allocative"]
 parallel = ["dep:rayon", "jolt-poly/parallel"]
 
@@ -27,4 +28,5 @@ tracing.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
-jolt-field = { workspace = true, features = ["bn254"] }
+jolt-field = { workspace = true, features = ["bn254", "binary"] }
+tracing-subscriber.workspace = true

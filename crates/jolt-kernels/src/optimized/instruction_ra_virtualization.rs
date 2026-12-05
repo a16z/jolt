@@ -48,8 +48,9 @@ use super::instruction_read_raf::{InstructionCycleRow, LookupIndexChunks, Lookup
 use super::lazy_ra::LazyFoldedRa;
 use super::streaming::StreamedFoldedRa;
 use super::support::{
-    accumulate_product_grid, map_indices, pin_derived_term, product_grid_scratch_len,
-    table_bind_error, table_extraction_error, table_geometry, GruenRoundMessage, RoundProgress, MAX_GRID_FACTORS,
+    accumulate_product_grid, map_indices, paired_gather, pin_derived_term,
+    product_grid_scratch_len, table_bind_error, table_extraction_error, table_geometry,
+    GruenRoundMessage, RoundProgress, MAX_GRID_FACTORS,
 };
 use crate::reference::views::eq_table;
 use crate::{
@@ -134,7 +135,9 @@ impl<F: JoltField> OptimizedInstructionRaVirtualizationKernel<F> {
         Self::with_selectors(relation, gamma, |tables| {
             let source =
                 LookupIndexChunks::new(rows, tables.len(), relation.committed_chunk_bits());
-            Ok(Selectors::Lazy(LazyFoldedRa::new(tables, source).map_err(table_geometry)?))
+            Ok(Selectors::Lazy(
+                LazyFoldedRa::new(tables, source).map_err(table_geometry)?,
+            ))
         })
     }
 
@@ -249,7 +252,7 @@ impl<F: JoltField> OptimizedInstructionRaVirtualizationKernel<F> {
         let paired = folded_ra.paired_lo_hi(num_committed);
         let gather = |row, pairs: &mut [(F, F)]| {
             if let Some(paired) = &paired {
-                paired.gather(row, pairs);
+                paired_gather(paired, row, pairs);
             } else {
                 folded_ra.lo_hi_all_unchecked(row, pairs);
             }
@@ -451,7 +454,9 @@ impl<F: JoltField> OptimizedInstructionRaVirtualizationKernel<F> {
             .ok_or_else(|| eq_round_error(round))?
             .bind(challenge);
         match &mut self.folded_ra {
-            Selectors::Lazy(folded_ra) => folded_ra.bind_with_paired_gather(challenge).map_err(table_bind_error)?,
+            Selectors::Lazy(folded_ra) => folded_ra
+                .bind_with_paired_gather(challenge)
+                .map_err(table_bind_error)?,
             Selectors::Streamed(selectors) => {
                 if let Some(dense) = selectors.bind(challenge).map_err(rows_unavailable)? {
                     self.folded_ra = Selectors::Lazy(dense);
@@ -500,7 +505,8 @@ impl<F: JoltField> SumcheckKernel<F> for OptimizedInstructionRaVirtualizationKer
         };
         // Unscale the batch-first tables' γ^v pre-scaling back to the
         // committed polynomials' claims.
-        let mut committed_instruction_ra = folded_ra.final_values().map_err(table_extraction_error)?;
+        let mut committed_instruction_ra =
+            folded_ra.final_values().map_err(table_extraction_error)?;
         for (index, value) in committed_instruction_ra.iter_mut().enumerate() {
             if index % self.num_committed_per_virtual == 0 {
                 *value *= self.opening_unscale[index / self.num_committed_per_virtual];

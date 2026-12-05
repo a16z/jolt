@@ -42,8 +42,9 @@ use crate::optimized::streaming::{
     prefix_end, split_at_tasks, task_ranges, DenseCap, PairHalves, DENSE_CAP, VISIT_ROWS,
 };
 use crate::optimized::support::{
-    accumulate_triple_product, pin_derived_term, table_bind_error, table_extraction_error,
-    table_geometry, triple_product_round_evals, BundleStore, RoundChallenges, SplitLt,
+    accumulate_triple_product, pin_derived_term, split_lt_pair, table_bind_error,
+    table_extraction_error, table_geometry, triple_product_round_evals, BundleStore,
+    RoundChallenges, SplitLt,
 };
 use crate::{
     KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
@@ -293,7 +294,7 @@ impl<F: JoltField> StreamingValEvaluationKernel<F> {
                     &mut evals,
                     (inc[0], inc[1]),
                     (wa[0], wa[1]),
-                    self.lt.pair(pair),
+                    split_lt_pair(&self.lt, pair),
                 );
             }
             Ok(())
@@ -331,7 +332,7 @@ impl<F: JoltField> ProveRounds<F> for StreamingValEvaluationKernel<F> {
                 wa.values.len().div_ceil(2),
                 |y| inc.pair(y),
                 |y| wa.pair(y),
-                |y| self.lt.pair(y),
+                |y| split_lt_pair(&self.lt, y),
             ),
             ValueTables::Streamed { prefix_len, tail } => {
                 if self.challenges.bound() == self.dense_round {

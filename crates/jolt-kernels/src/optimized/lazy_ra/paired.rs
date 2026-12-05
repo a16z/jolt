@@ -84,11 +84,21 @@ mod tests {
                         assert!(lazy.paired_lo_hi(32).is_none());
                         continue;
                     }
+                    assert!(lazy.paired_lo_hi(usize::MAX).is_none());
                     for columns in [1, 32] {
                         let paired = lazy.paired_lo_hi(columns).unwrap();
+                        let pairs = cycles / (2 * width);
+                        for row in [pairs, usize::MAX / 2, usize::MAX] {
+                            let mut out = vec![(F::zero(), F::zero()); columns];
+                            assert_eq!(
+                                paired.gather(row, &mut out),
+                                Err(TableError::PairOutOfRange { row, pairs })
+                            );
+                        }
+                        assert_eq!(paired.gather(0, &mut []), Err(TableError::RowShape));
                         for row in [0, 17, (prefix - 1) / (2 * width), cycles / (2 * width) - 1] {
                             let mut actual = vec![(F::zero(), F::zero()); columns];
-                            paired.gather(row, &mut actual);
+                            paired.gather(row, &mut actual).unwrap();
                             for (column, pair) in actual.iter().enumerate() {
                                 for (side, got) in [pair.0, pair.1].into_iter().enumerate() {
                                     let mut expected = F::zero();

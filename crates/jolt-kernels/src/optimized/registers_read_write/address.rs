@@ -1,4 +1,4 @@
-use crate::optimized::support::bind_pairs;
+use crate::optimized::support::{bind_pairs, table_bind_error};
 use jolt_field::JoltField;
 use jolt_poly::{EqPolynomial, UnivariatePoly};
 use jolt_sumcheck::SumcheckError;
@@ -56,10 +56,11 @@ impl<F: JoltField> RegisterAddressState<F> {
         Ok(UnivariatePoly::from_evals(&evals))
     }
 
-    pub(crate) fn bind(&mut self, challenge: F) {
+    pub(crate) fn bind(&mut self, challenge: F) -> Result<(), SumcheckError<F>> {
         for table in [&mut self.ra, &mut self.wa, &mut self.val] {
-            bind_pairs(table, challenge);
+            bind_pairs(table, challenge).map_err(table_bind_error)?;
         }
+        Ok(())
     }
 }
 

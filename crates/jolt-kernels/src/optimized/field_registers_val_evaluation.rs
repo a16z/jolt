@@ -37,7 +37,7 @@ use super::field_registers_read_write::{
 };
 use super::registers_val_evaluation::WaState;
 use super::support::{
-    pin_derived_term, table_bind_error, table_extraction_error, table_geometry,
+    pin_derived_term, split_lt_pair, table_bind_error, table_extraction_error, table_geometry,
     triple_product_round_evals, RoundProgress, SplitLt,
 };
 use crate::{
@@ -179,7 +179,7 @@ impl<F: JoltField> ProveRounds<F> for FieldValEvaluationKernel<F> {
             half,
             |y| self.inc.pair(y),
             |y| self.wa.pair(y),
-            |y| self.lt.pair(y),
+            |y| split_lt_pair(&self.lt, y),
         );
         Ok(UnivariatePoly::from_evals_and_hint(previous_claim, &evals))
     }

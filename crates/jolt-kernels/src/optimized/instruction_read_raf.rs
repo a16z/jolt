@@ -74,15 +74,14 @@ pub(crate) use streaming::{LookupIndexDigits, LookupIndexRow};
 
 use super::constant_suffix::ConstantSuffix;
 use super::lazy_ra::{
-    can_gather_packed, gather_pairs_by_index, gather_values_by_index, ChunkIndexSource,
-    LazyFoldedRa, PairedBranchTables, PairedGather,
+    can_gather_packed, ChunkIndexSource, GatherRow, LazyFoldedRa, PairedGather, PairedRow,
 };
 use super::streaming::StreamedFoldedRa;
 use super::support::{
     accumulate_product_grid, collect_par_map, map_indices, map_reduce_chunks,
-    product_grid_scratch_len, repeat_hash, repeats_often, scan_chunk_size, table_extraction_error, BundleAccess,
-    BundleStore, GruenRoundMessage, LowDegreeProductSum, PrefixCycleWeights, RepeatCache,
-    RoundProgress, TailFactorProducts,
+    product_grid_scratch_len, repeat_hash, repeats_often, scan_chunk_size, table_extraction_error,
+    BundleAccess, BundleStore, GruenRoundMessage, LowDegreeProductSum, PrefixCycleWeights,
+    RepeatCache, RoundProgress, TailFactorProducts,
 };
 use crate::reference::instruction_read_raf::InstructionReadRafWitness;
 use crate::reference::views::eq_table;
@@ -447,17 +446,13 @@ impl ChunkIndexSource for LookupIndexChunks {
         Some(((self.packed_index(j) >> shift) & mask) as usize)
     }
 
-    fn gather_values<F: JoltField>(
+    fn gather_packed_values<F: JoltField>(
         &self,
-        tables: &[Vec<F>],
-        width: usize,
-        row: usize,
-        out: &mut [&mut [F]],
-        output_row: usize,
-    ) {
+        request: GatherRow<'_, F, (&mut [&mut [F]], usize)>,
+    ) -> bool {
+        let (tables, width, row, (out, output_row)) = request.into_parts();
         if !self.can_gather_all_chunks(tables, width) {
-            gather_values_by_index(self, tables, width, row, out, output_row);
-            return;
+            return false;
         }
         let mut local = [0u128; 16];
         let mut heap;
@@ -480,44 +475,45 @@ impl ChunkIndexSource for LookupIndexChunks {
             }
             column[output_row] = sum.reduce();
         }
+        true
     }
 
     #[inline]
-    fn gather_pairs<F: JoltField>(
-        &self,
-        tables: &[Vec<F>],
-        width: usize,
-        row: usize,
-        out: &mut [(F, F)],
-    ) {
+    fn gather_packed_pairs<F: JoltField>(&self, request: GatherRow<'_, F, &mut [(F, F)]>) -> bool {
+        let (tables, width, row, out) = request.into_parts();
         if !self.can_gather_all_chunks(tables, width) {
-            gather_pairs_by_index(self, tables, width, row, out);
-            return;
+            return false;
         }
         match self.chunk_bits {
             4 => self.gather_chunk_pairs(4, tables, width, row, out),
             16 => self.gather_chunk_pairs(16, tables, width, row, out),
             bits => self.gather_chunk_pairs(bits, tables, width, row, out),
         }
+        true
     }
 }
 
 impl PairedGather<Self> for LookupIndexChunks {
     #[inline(always)]
+    #[expect(
+        clippy::expect_used,
+        reason = "the caller admits the cached rows and columns"
+    )]
     fn visit<F: JoltField, const BRANCHES: usize>(
-        source: &Self,
-        tables: &PairedBranchTables<F>,
-        start: usize,
+        row: PairedRow<'_, F, Self, BRANCHES>,
         visit: impl FnMut(usize, F),
     ) {
-        if source.chunk_bits == 4 && tables.columns() == source.chunks {
-            tables.visit_four_bit::<BRANCHES>(
-                tables.columns(),
+        let (source, start) = row.source_and_start();
+        if source.chunk_bits == 4 && row.columns() == source.chunks {
+            row.visit_four_bit(
+                row.columns(),
                 |branch| source.packed_index(start + branch),
                 visit,
-            );
+            )
+            .expect("admitted packed instruction gather");
         } else {
-            tables.visit_indexed(source, 0..tables.columns(), start, BRANCHES / 2, visit);
+            row.visit_indexed(0..row.columns(), visit)
+                .expect("admitted indexed instruction gather");
         }
     }
 }
@@ -1854,10 +1850,16 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
                 .copied()
                 .unwrap_or(F::zero())
             * ra_tables.tail_values().iter().copied().product::<F>();
-        let groups = match (ra_tables.lazy_branches(), cycle.combined_val.lazy_branches()) {
-            (Some((_, 1, _, source)), Some((_, 1, _, claims))) => {
-                CyclePairGroups::new(source, claims, prefix_pairs, cycle.gruen.e_in_current_len())
-            }
+        let groups = match (
+            ra_tables.lazy_branches(),
+            cycle.combined_val.lazy_branches(),
+        ) {
+            (Ok(ra), Ok(claims)) if ra.width() == 1 && claims.width() == 1 => CyclePairGroups::new(
+                ra.source(),
+                claims.source(),
+                prefix_pairs,
+                cycle.gruen.e_in_current_len(),
+            ),
             _ => None,
         };
         let make_scratch = || Scratch {

@@ -40,6 +40,7 @@ impl<F: JoltField> SplitLt<F> {
     }
 
     fn half_lengths(vars: usize) -> Option<(usize, usize)> {
+        let _ = 1usize.checked_shl(u32::try_from(vars).ok()?)?;
         let lo_vars = Self::lo_vars(vars);
         let lo = 1usize.checked_shl(u32::try_from(lo_vars).ok()?)?;
         let hi = 1usize.checked_shl(u32::try_from(vars - lo_vars).ok()?)?;
@@ -90,32 +91,33 @@ impl<F: JoltField> SplitLt<F> {
         Ok(Self { tables })
     }
 
-    /// `(LT[2y], LT[2y + 1])` under low-to-high pairing.
-    ///
-    /// # Panics
-    ///
-    /// At least one variable must remain. With `n` variables left, require
-    /// `y < 2^(n - 1)` and `2 * y + 1` representable in `usize`.
+    /// Read the two adjacent evaluations in pair `y` for a low-to-high round.
     #[inline]
-    pub fn pair(&self, y: usize) -> (F, F) {
+    pub fn pair(&self, y: usize) -> Result<(F, F), TableError> {
         match &self.tables {
             Tables::Split {
                 lt_lo,
                 lt_hi,
                 eq_hi,
             } => {
-                let lo_len = lt_lo.len();
-                let j = 2 * y;
-                let hi = j / lo_len;
-                let base = lt_hi[hi];
+                let lo_pairs = lt_lo.len() / 2;
+                let hi = y / lo_pairs;
+                let base = *lt_hi.get(hi).ok_or_else(|| TableError::PairOutOfRange {
+                    row: y,
+                    pairs: lt_hi.len() * lo_pairs,
+                })?;
                 let scale = eq_hi[hi];
-                debug_assert!(lo_len >= 2, "adjacent lo indices share the hi part");
-                (
-                    base + scale * lt_lo[j % lo_len],
-                    base + scale * lt_lo[(j + 1) % lo_len],
-                )
+                let lo = 2 * (y % lo_pairs);
+                Ok((base + scale * lt_lo[lo], base + scale * lt_lo[lo + 1]))
             }
-            Tables::Dense(table) => (table[2 * y], table[2 * y + 1]),
+            Tables::Dense(table) => {
+                let pairs = table.as_chunks::<2>().0;
+                let &[lo, hi] = pairs.get(y).ok_or(TableError::PairOutOfRange {
+                    row: y,
+                    pairs: pairs.len(),
+                })?;
+                Ok((lo, hi))
+            }
         }
     }
 
@@ -127,7 +129,7 @@ impl<F: JoltField> SplitLt<F> {
                 lt_hi,
                 eq_hi,
             } => {
-                bind_pairs(lt_lo, r);
+                bind_pairs(lt_lo, r)?;
                 if lt_lo.len() == 1 {
                     let lo_scalar = lt_lo[0];
                     let dense: Vec<F> = lt_hi
@@ -139,10 +141,7 @@ impl<F: JoltField> SplitLt<F> {
                 }
             }
             Tables::Dense(table) => {
-                if table.len() == 1 {
-                    return Err(TableError::NoVariablesLeft);
-                }
-                bind_pairs(table, r);
+                bind_pairs(table, r)?;
             }
         }
         Ok(())
@@ -160,20 +159,27 @@ impl<F: JoltField> SplitLt<F> {
 /// In-place low-to-high bind of a raw table:
 /// `t[y] ← t[2y] + r·(t[2y+1] − t[2y])`.
 /// The input must have an even length of at least two entries.
-pub fn bind_pairs<F: JoltField>(table: &mut Vec<F>, r: F) {
+pub fn bind_pairs<F: JoltField>(table: &mut Vec<F>, r: F) -> Result<(), TableError> {
+    if table.len() < 2 {
+        return Err(TableError::NoVariablesLeft);
+    }
+    if !table.len().is_multiple_of(2) {
+        return Err(TableError::RowShape);
+    }
     let half = table.len() / 2;
     for y in 0..half {
         let even = table[2 * y];
         table[y] = r.mul_add(table[2 * y + 1] - even, even);
     }
     table.truncate(half);
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use jolt_field::{Fr, One, Zero};
+    use jolt_field::{Fr, One, Ring, Zero};
 
-    use super::{SplitLt, TableError};
+    use super::{bind_pairs, SplitLt, TableError};
 
     #[test]
     fn peak_bytes_rejects_oversized_dimension() {
@@ -193,5 +199,46 @@ mod tests {
         split.bind(Fr::one())?;
         assert_eq!(split.final_value(), Ok(Fr::zero()));
         Ok(())
+    }
+
+    #[test]
+    fn split_lt_pair_checks_both_storage_layouts() -> Result<(), TableError> {
+        let mut table = SplitLt::new(&[Fr::one(), Fr::one()])?;
+        for pairs in [2, 1, 0] {
+            for row in [0, 1, 2, usize::MAX / 2, usize::MAX] {
+                let actual = table.pair(row);
+                if row < pairs {
+                    assert!(actual.is_ok());
+                } else {
+                    assert_eq!(actual, Err(TableError::PairOutOfRange { row, pairs }));
+                }
+            }
+            if pairs != 0 {
+                table.bind(Fr::one())?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn split_lt_pair_binding_checks_complete_rows() {
+        for len in 0..16 {
+            let original: Vec<_> = (0..len).map(Fr::from_u64).collect();
+            let mut table = original.clone();
+            let result = bind_pairs(&mut table, Fr::one());
+            if len < 2 {
+                assert_eq!(result, Err(TableError::NoVariablesLeft));
+            } else if len % 2 == 1 {
+                assert_eq!(result, Err(TableError::RowShape));
+            } else {
+                assert_eq!(result, Ok(()));
+                assert!(table
+                    .iter()
+                    .copied()
+                    .eq(original.iter().copied().skip(1).step_by(2)));
+                continue;
+            }
+            assert_eq!(table, original);
+        }
     }
 }

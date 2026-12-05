@@ -7,6 +7,7 @@ pub(crate) use repeat_cache::{repeat_hash, repeats_often, repeats_often_in_windo
 use std::ops::Range;
 
 use jolt_field::{Accumulator, JoltField};
+use jolt_kernel_algorithms::lazy_ra::{ChunkIndexSource, PairedGather, PairedLoHi};
 use jolt_kernel_algorithms::TableError;
 use jolt_poly::{
     BindingOrder, EqPolynomial, GruenRound, Polynomial, TensorEqTable, UnivariatePoly,
@@ -28,7 +29,32 @@ use rayon::prelude::*;
 
 use crate::SumcheckKernelError;
 
-pub(crate) fn table_geometry(error: TableError) -> WitnessError {
+#[inline]
+#[expect(
+    clippy::expect_used,
+    reason = "round rows come from a prefix of the split-LT pair domain"
+)]
+pub(crate) fn split_lt_pair<F: JoltField>(lt: &SplitLt<F>, row: usize) -> (F, F) {
+    lt.pair(row)
+        .expect("round row is in the split-LT pair domain")
+}
+
+#[inline]
+#[expect(
+    clippy::expect_used,
+    reason = "the round supplies a row and scratch buffer within the paired gather domain"
+)]
+pub(crate) fn paired_gather<F: JoltField, S: ChunkIndexSource + PairedGather<S>>(
+    paired: &PairedLoHi<'_, F, S>,
+    row: usize,
+    out: &mut [(F, F)],
+) {
+    paired
+        .gather(row, out)
+        .expect("validated pair row and output");
+}
+
+pub(crate) fn table_geometry(error: impl std::error::Error) -> WitnessError {
     WitnessError::InvalidDimensions {
         label: "kernel table",
         reason: error.to_string(),

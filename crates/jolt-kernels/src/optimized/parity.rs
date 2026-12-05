@@ -259,8 +259,8 @@ mod lazy_ra {
                 Err(out_of_range)
             );
             assert_eq!(
-                lazy.final_values().unwrap(),
-                dense.iter().map(|poly| poly.evals()[0]).collect::<Vec<_>>(),
+                lazy.final_values(),
+                Ok(dense.iter().map(|poly| poly.evals()[0]).collect::<Vec<_>>()),
             );
         }
     }

@@ -84,13 +84,17 @@ fn assert_lookup_chunk_gathers(
         .collect();
     let source = LookupIndexChunks::new(Arc::new(ConstantSuffix::new(rows, cycles)), 2, 4);
     let mut pairs = vec![(fr(0), fr(0)); tables.len()];
-    source.gather_pairs(tables, width, 0, &mut pairs);
+    source.gather_pairs(tables, width, 0, &mut pairs).unwrap();
     assert_eq!(pairs, expected);
 
     let mut values = vec![[fr(0); 2]; tables.len()];
     let mut columns: Vec<&mut [Fr]> = values.iter_mut().map(|column| &mut column[..]).collect();
-    source.gather_values(tables, width, 0, &mut columns, 1);
-    source.gather_values(tables, width, 1, &mut columns, 0);
+    source
+        .gather_values(tables, width, 0, &mut columns, 1)
+        .unwrap();
+    source
+        .gather_values(tables, width, 1, &mut columns, 0)
+        .unwrap();
     for (column, &(lo, hi)) in values.iter().zip(expected) {
         assert_eq!(*column, [hi, lo]);
     }

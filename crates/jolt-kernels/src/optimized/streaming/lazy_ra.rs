@@ -29,15 +29,13 @@ use std::ops::Range;
 
 use jolt_field::{Accumulator, JoltField};
 use jolt_poly::GruenSplitEqPolynomial;
-use std::alloc::Layout;
 use jolt_witness::{WitnessBundle, WitnessError};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
+use std::alloc::Layout;
 
 use super::{split_at_tasks, task_ranges, DenseCap, VISIT_ROWS};
-use crate::optimized::lazy_ra::{
-    double_branches, LazyBind, LazyFoldedRa, DEFAULT_MAX_WIDTH,
-};
+use crate::optimized::lazy_ra::{double_branches, LazyBind, LazyFoldedRa, DEFAULT_MAX_WIDTH};
 use crate::optimized::support::{table_geometry, BundleStore};
 use jolt_kernel_algorithms::TableError;
 
@@ -143,7 +141,10 @@ impl<F: JoltField, S: RowIndexSource> StreamedFoldedRa<F, S> {
         min_prefix: usize,
     ) -> Result<Self, WitnessError> {
         let elements = tables.len().saturating_add(columns);
-        let schedule = (materialize_depth::<F>(elements, rounds, cap), LazyBind::DoubleThenMaterialize);
+        let schedule = (
+            materialize_depth::<F>(elements, rounds, cap),
+            LazyBind::DoubleThenMaterialize,
+        );
         Self::over(tables, 1, schedule, source, rows, rounds, min_prefix)
     }
 
@@ -164,14 +165,17 @@ impl<F: JoltField, S: RowIndexSource> StreamedFoldedRa<F, S> {
         rounds: usize,
         min_prefix: usize,
     ) -> Result<Self, WitnessError> {
-        let cycles = u32::try_from(rounds).ok()
+        let cycles = u32::try_from(rounds)
+            .ok()
             .and_then(|rounds| 1usize.checked_shl(rounds))
             .ok_or_else(|| table_geometry(TableError::CycleDomain))?;
-        let schedule = LazyBind::materialization::<F>(max_width, factors, cycles, tables.iter().map(Vec::len))
-            .map_err(table_geometry)?
-            .map_or((rounds + 1, LazyBind::DoubleThenMaterialize), |(width, step)| {
-                (width.ilog2() as usize + 1, step)
-            });
+        let schedule =
+            LazyBind::materialization::<F>(max_width, factors, cycles, tables.iter().map(Vec::len))
+                .map_err(table_geometry)?
+                .map_or(
+                    (rounds + 1, LazyBind::DoubleThenMaterialize),
+                    |(width, step)| (width.ilog2() as usize + 1, step),
+                );
         Self::over(tables, factors, schedule, source, rows, rounds, min_prefix)
     }
 
@@ -411,7 +415,8 @@ impl<F: JoltField, S: RowIndexSource> StreamedFoldedRa<F, S> {
         challenge: F,
         columns: impl Fn(&[F], &[S::Row]) -> [F; M] + Sync,
     ) -> Result<Option<Materialized<F, I, M>>, WitnessError> {
-        let materialize_depth = self.materialize_depth
+        let materialize_depth = self
+            .materialize_depth
             .filter(|_| self.depth < self.rounds)
             .ok_or_else(|| table_geometry(TableError::NoVariablesLeft))?;
         let step = if self.depth + 1 < materialize_depth {
@@ -424,16 +429,15 @@ impl<F: JoltField, S: RowIndexSource> StreamedFoldedRa<F, S> {
             self.materialize_depth = None;
             return Ok(Some(dense));
         }
-        self.tables = double_branches(std::mem::take(&mut self.tables), self.factors, challenge);
-        self.weights =
-            double_branches(vec![std::mem::take(&mut self.weights)], 1, challenge).concat();
+        double_branches(&mut self.tables, self.factors, challenge).map_err(table_geometry)?;
+        double_branches(std::slice::from_mut(&mut self.weights), 1, challenge)
+            .map_err(table_geometry)?;
         self.depth += 1;
-        match step {
-            LazyBind::Double => Ok(None),
-            _ => {
-                self.materialize_depth = None;
-                self.materialize(None, columns).map(Some)
-            }
+        if step == LazyBind::Double {
+            Ok(None)
+        } else {
+            self.materialize_depth = None;
+            self.materialize(None, columns).map(Some)
         }
     }
 
@@ -466,12 +470,19 @@ impl<F: JoltField, S: RowIndexSource> StreamedFoldedRa<F, S> {
         let width = 1usize << self.depth;
         let unit = if bind.is_some() { 2 * width } else { width };
         let doubled = bind
-            .map(|challenge| double_branches(vec![self.weights.clone()], 1, challenge).concat());
+            .map(|challenge| -> Result<_, TableError> {
+                let mut weights = self.weights.clone();
+                double_branches(std::slice::from_mut(&mut weights), 1, challenge)?;
+                Ok(weights)
+            })
+            .transpose()
+            .map_err(table_geometry)?;
         let weights = doubled.as_deref().unwrap_or(&self.weights);
         // `prefix` is at most the domain's cycles ([`Self::over`]), so these
         // are at most its `2^rounds / unit` rows.
         let len = self.prefix.div_ceil(unit);
-        let entries = polys.checked_mul(len)
+        let entries = polys
+            .checked_mul(len)
             .filter(|&entries| Layout::array::<F>(entries).is_ok())
             .ok_or_else(|| table_geometry(TableError::Capacity))?;
         let mut values = F::zeroed_vec(entries);
@@ -531,11 +542,8 @@ impl<F: JoltField, S: RowIndexSource> StreamedFoldedRa<F, S> {
             .zip(column_slices)
             .try_for_each(fill)?;
         Ok((
-            LazyFoldedRa::from_rows(
-                values,
-                self.tail.clone(),
-                (1usize << self.rounds) / unit,
-            ).map_err(table_geometry)?,
+            LazyFoldedRa::from_rows(values, self.tail.clone(), (1usize << self.rounds) / unit)
+                .map_err(table_geometry)?,
             gathered,
         ))
     }
@@ -812,6 +820,11 @@ mod tests {
                 }
             }
         }
+        assert_eq!(
+            family.bind::<LookupIndexChunks>(F::one()).err(),
+            Some(table_geometry(TableError::NoVariablesLeft)),
+            "{case}"
+        );
         family.depth == target
     }
 
@@ -897,11 +910,12 @@ mod tests {
                 factors,
                 max_width,
                 IndexedRows(test_rows(rounds)),
-            ).unwrap();
+            )
+            .unwrap();
             let target = (1..=rounds)
                 .find(|bind| {
                     default.bind(F::from_u64(*bind as u64)).unwrap();
-                    default.lazy_branches().is_none()
+                    default.lazy_branches().is_err()
                 })
                 .unwrap();
             let doubled = prefixes(rounds).into_iter().map(|prefix| {
@@ -958,7 +972,8 @@ mod tests {
     /// doubling instead of wrapping into the switch.
     #[test]
     fn fused_switch_is_exact_at_the_crossover_and_past_usize_elements() {
-        let step = |cycles, len| LazyBind::new::<Fr>(2, 8, 1, cycles, [len; 16].into_iter()).unwrap();
+        let step =
+            |cycles, len| LazyBind::new::<Fr>(2, 8, 1, cycles, [len; 16].into_iter()).unwrap();
         assert_eq!(step(1 << 10, 128), LazyBind::FusedMaterialize);
         assert_eq!(step(1 << 10, 127), LazyBind::Double);
         assert_eq!(step(1 << (usize::BITS - 1), 128), LazyBind::Double);

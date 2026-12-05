@@ -30,7 +30,7 @@ fn check_group_samples<F: JoltField>() {
         let values = (0..2 * GROUPS)
             .flat_map(|row| ra.iter().map(move |poly| poly.evals()[row]))
             .collect();
-        let kernel = CycleKernel {
+        let mut kernel = CycleKernel {
             progress: RoundProgress::new(GROUPS.ilog2() as usize + 1),
             degree,
             rows: CycleRows::Lazy(LazyRows {
@@ -80,6 +80,13 @@ fn check_group_samples<F: JoltField>() {
                 assert_eq!(*acc - *start, expected, "{num_ra} factors, slot {slot}");
             }
         }
+        for _ in 0..kernel.progress.total() {
+            kernel.bind(F::one()).unwrap();
+        }
+        assert_eq!(
+            kernel.bind(F::one()),
+            Err(table_geometry(TableError::NoVariablesLeft))
+        );
     }
 }
 #[test]

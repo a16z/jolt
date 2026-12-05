@@ -87,7 +87,10 @@ use super::instruction_read_raf::InstructionCycleRow;
 use super::lazy_ra::{ChunkIndexSource, LazyFoldedRa};
 use super::one_hot_histograms::{pushforwards, FamilySelectors};
 use super::streaming::StreamedFoldedRa;
-use super::support::{gamma_powers, pin_derived_term_if_derived, table_bind_error, table_extraction_error, table_geometry, GruenRoundMessage, RoundProgress};
+use super::support::{
+    gamma_powers, paired_gather, pin_derived_term_if_derived, table_bind_error,
+    table_extraction_error, table_geometry, GruenRoundMessage, RoundProgress,
+};
 use crate::reference::views::eq_table;
 use crate::{
     KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
@@ -426,16 +429,19 @@ impl<F: JoltField> PrepareKernel<F, Booleanity<F>> for OptimizedBooleanityCycle 
             |selectors, tables| {
                 let rows =
                     InstructionCycleRow::shared(session, witness, 1usize << dimensions.log_t)?;
-                Ok(CycleTables::Lazy(LazyFoldedRa::new(
-                    tables,
-                    BooleanityChunks {
-                        prefix_len: rows.prefix_len(),
-                        rows,
-                        selectors,
-                        instruction_chunks: dimensions.layout.instruction(),
-                        chunk_bits: dimensions.log_k_chunk,
-                    },
-                ).map_err(table_geometry)?))
+                Ok(CycleTables::Lazy(
+                    LazyFoldedRa::new(
+                        tables,
+                        BooleanityChunks {
+                            prefix_len: rows.prefix_len(),
+                            rows,
+                            selectors,
+                            instruction_chunks: dimensions.layout.instruction(),
+                            chunk_bits: dimensions.log_k_chunk,
+                        },
+                    )
+                    .map_err(table_geometry)?,
+                ))
             },
         )?))
     }
@@ -548,7 +554,9 @@ impl<F: JoltField> OptimizedBooleanityCycleKernel<F> {
             .ok_or_else(|| eq_round_error(round))?
             .bind(challenge);
         match &mut self.tables {
-            CycleTables::Lazy(tables) => tables.bind_with_paired_gather(challenge).map_err(table_bind_error)?,
+            CycleTables::Lazy(tables) => tables
+                .bind_with_paired_gather(challenge)
+                .map_err(table_bind_error)?,
             CycleTables::Streamed(selectors) => {
                 if let Some(dense) = selectors.bind(challenge).map_err(rows_unavailable)? {
                     self.tables = CycleTables::Lazy(dense);
@@ -767,8 +775,9 @@ impl<F: JoltField> ProveRounds<F> for OptimizedBooleanityCycleKernel<F> {
             .map(|(value, rho)| *value * (*value - *rho))
             .sum::<F>();
         let tail_mass = self.eq.suffix_weight(prefix_pairs) * tail;
-        if let Some((tables, width, 1, source)) = lazy.lazy_branches() {
-            if !tables.is_empty() {
+        if let Ok(branches) = lazy.lazy_branches() {
+            let (tables, width, source) = (branches.tables(), branches.width(), branches.source());
+            if branches.factors() == 1 && !tables.is_empty() {
                 let addresses = tables[0].len() / width;
                 let cycles = source.cycles();
                 if CategoricalProducts::<F, BooleanityChunks, false>::fits_budget(
@@ -834,7 +843,7 @@ impl<F: JoltField> ProveRounds<F> for OptimizedBooleanityCycleKernel<F> {
             },
             |scratch, row, _x_in, e_in| {
                 if let Some(paired) = &paired {
-                    paired.gather(row, &mut scratch.pairs);
+                    paired_gather(paired, row, &mut scratch.pairs);
                 } else {
                     tables.lo_hi_all_unchecked(row, &mut scratch.pairs);
                 }
@@ -880,7 +889,7 @@ impl<F: JoltField> ProveRounds<F> for OptimizedBooleanityCycleKernel<F> {
                             },
                             |(pairs, sum), row, _, weight| {
                                 if let Some(paired) = &paired {
-                                    paired.gather(row, pairs);
+                                    paired_gather(paired, row, pairs);
                                 } else {
                                     tables.lo_hi_all_unchecked(row, pairs);
                                 }
