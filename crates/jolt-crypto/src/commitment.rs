@@ -4,9 +4,10 @@ use std::{
     marker::PhantomData,
 };
 
-use jolt_field::{Accumulator, CanonicalBytes, JoltField, WithAccumulator};
+use jolt_field::{Accumulator, JoltField, WithAccumulator};
 use jolt_poly::EqPolynomial;
 use jolt_transcript::Encoding;
+pub use jolt_transcript::NoCommitment;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 #[cfg(feature = "parallel")]
@@ -45,22 +46,6 @@ impl<F> PartialEq for NoVectorCommitment<F> {
 }
 
 impl<F> Eq for NoVectorCommitment<F> {}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NoCommitment;
-
-impl CanonicalBytes for NoCommitment {
-    const NUM_BYTES: usize = 0;
-
-    fn to_bytes_le(&self, _out: &mut [u8]) {}
-}
-
-/// Absorbs nothing: a transparent protocol never sends one.
-impl Encoding for NoCommitment {
-    fn encode(&self) -> impl AsRef<[u8]> {
-        []
-    }
-}
 
 impl<F: JoltField> HomomorphicCommitment<F> for NoCommitment {
     fn add(_c1: &Self, _c2: &Self) -> Self {

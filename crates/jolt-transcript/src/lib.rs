@@ -48,17 +48,22 @@ mod digest_hash;
 mod grind_bits;
 #[cfg(feature = "transcript-blake2b")]
 mod hash_bridge;
+mod no_commitment;
 #[cfg(feature = "transcript-poseidon")]
 mod poseidon;
 mod pow;
 mod private;
 mod prover;
+#[cfg(feature = "prover-grinding")]
+mod public_trial;
 #[cfg(feature = "test-utils")]
 mod scripted;
 mod setup;
 mod shake128;
 mod transcript;
 mod verifier;
+#[cfg(feature = "test-utils")]
+mod work;
 
 pub use challenge::{
     ChallengeCodec, RuntimePrimeChallenge, UniformBytes, MAX_CHALLENGE_BYTES,
@@ -66,19 +71,28 @@ pub use challenge::{
 };
 pub use claim_domain::{ClaimDomain, ClaimMismatch, ClearDomain};
 pub use codec::{protocol_tag, word_padding, BytesMsg, NargMessage, TAG_BYTES, WORD_BYTES};
+#[cfg(feature = "test-utils")]
+pub use digest_hash::CountingDigestHasher;
 pub use digest_hash::{DigestHash, DigestHasher, DIGEST_HASH};
 pub use grind_bits::{
     grind_bits_for_loss, require_no_pow, ChallengeSetSize, GrindBitsError, MAX_POW_BITS,
     SECURITY_BITS,
 };
+pub use no_commitment::NoCommitment;
 #[cfg(feature = "transcript-poseidon")]
 pub use poseidon::PoseidonSponge;
+#[cfg(feature = "prover-grinding")]
+pub use pow::{evaluate_candidate, search, search_suffix, Candidates, PowSponge, SpongePow};
 pub use private::PrivateChannel;
 #[cfg(all(feature = "prover-grinding", feature = "parallel"))]
 pub use prover::ParallelProverTranscript;
 #[cfg(feature = "prover-coins")]
 pub use prover::{OwnedCoins, ProverCoins};
 pub use prover::{ProverInit, ProverTranscript};
+#[cfg(feature = "prover-grinding")]
+pub use public_trial::{PublicTrial, PublicTrialTranscript};
+#[cfg(all(feature = "test-utils", feature = "prover-grinding"))]
+pub use scripted::RegrindingTranscript;
 #[cfg(feature = "test-utils")]
 pub use scripted::{
     KeepChallenges, RecordedDraw, RecordedGrind, Script, ScriptedTranscript, TranscriptEvent,
@@ -90,6 +104,13 @@ pub use shake128::{ProverState, Shake128, Shake128Hasher};
 pub use spongefish::{Encoding, VerificationError, VerifierState};
 pub use transcript::{FieldTranscript, Transcript};
 pub use verifier::{VerifierInit, VerifierTranscript};
+#[cfg(all(feature = "test-utils", feature = "transcript-keccak"))]
+pub use work::CountingKeccak;
+#[cfg(feature = "test-utils")]
+pub use work::{
+    record_digest_work, record_static_transcript, DigestRecordingActive, DigestWork,
+    IdentityHasher, IdentityReader, LaneWork,
+};
 
 #[cfg(all(
     feature = "transcript-blake2b",

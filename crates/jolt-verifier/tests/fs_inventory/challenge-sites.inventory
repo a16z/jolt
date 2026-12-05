@@ -23,6 +23,10 @@ jolt-sumcheck::single/channels.rs::ClearVerifierRounds<'_,E,T>::verify_round::ch
 jolt-sumcheck::verifier.rs::SumcheckVerifier::reduce_compressed::challenge#1
 jolt-sumcheck::verifier.rs::SumcheckVerifier::verify::challenge#1
 jolt-sumcheck::verifier.rs::SumcheckVerifier::verify_committed_rounds::challenge#1
+jolt-transcript::public_trial.rs::PublicTrial<'_,T>::challenge::challenge#0
+jolt-transcript::public_trial.rs::PublicTrial<'_,T>::challenge_vector::challenge_vector#0
+jolt-transcript::scripted.rs::RegrindingTranscript<H>::challenge::challenge#0
+jolt-transcript::scripted.rs::RegrindingTranscript<H>::challenge_vector::challenge_vector#0
 jolt-transcript::scripted.rs::ScriptedTranscript<T,F,S>::challenge_vector::challenge_vector#0
 jolt-transcript::transcript.rs::FieldTranscript::challenge::challenge_vector#0
 jolt-transcript::transcript.rs::FieldTranscript::challenge_powers::challenge#0

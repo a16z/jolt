@@ -2,16 +2,22 @@
 
 use std::borrow::{Borrow, BorrowMut};
 use std::collections::VecDeque;
+#[cfg(feature = "prover-grinding")]
+use std::mem;
 use std::panic::Location;
 
 #[cfg(feature = "prover-grinding")]
 use crate::pow::SpongePow;
 use crate::pow::{nonce_word, CHECK_BYTES};
+#[cfg(feature = "prover-grinding")]
+use crate::public_trial::sealed::TrialState;
 use crate::transcript::sealed::{Sealed, SealedField};
 use crate::verifier::check_grind_with;
+#[cfg(feature = "prover-grinding")]
+use crate::PowSponge;
 #[cfg(feature = "prover-coins")]
 use crate::ProverCoins;
-#[cfg(feature = "prover-entropy")]
+#[cfg(any(feature = "prover-entropy", feature = "prover-grinding"))]
 use crate::{ChallengeCodec, ProverState, UniformBytes};
 use crate::{
     ChallengeSetSize, FieldTranscript, NargMessage, ProverInit, ProverTranscript, VerifierInit,
@@ -60,6 +66,8 @@ pub struct RecordedGrind {
 }
 
 /// What a [`ScriptedTranscript`] does with the challenges of each draw.
+/// To use a script in a public trial, its clone must copy mutable script
+/// state independently so rollback also restores the script's position.
 pub trait Script<F> {
     /// Whether the transcript declares its challenge set as `2^256`, which
     /// makes every difficulty from
@@ -369,6 +377,30 @@ impl<T: Sealed, F, S: Script<F>> Sealed for ScriptedTranscript<T, F, S> {
     }
 }
 
+#[cfg(feature = "prover-grinding")]
+impl<T: TrialState, F, S: Clone> TrialState for ScriptedTranscript<T, F, S> {
+    type Checkpoint = (T::Checkpoint, S, usize, usize, usize);
+
+    fn start_trial(&mut self) -> Self::Checkpoint {
+        let script = self.script.clone();
+        (
+            self.inner.start_trial(),
+            mem::replace(&mut self.script, script),
+            self.events.len(),
+            self.draws.len(),
+            self.grinds.len(),
+        )
+    }
+
+    fn restore(&mut self, (inner, script, events, draws, grinds): Self::Checkpoint) {
+        self.inner.restore(inner);
+        self.script = script;
+        self.events.truncate(events);
+        self.draws.truncate(draws);
+        self.grinds.truncate(grinds);
+    }
+}
+
 impl<T, F, S> SealedField<F> for ScriptedTranscript<T, F, S>
 where
     T: FieldTranscript<F>,
@@ -465,6 +497,113 @@ impl<T: ProverTranscript, F, S: Script<F>> ProverTranscript for ScriptedTranscri
     #[cfg(feature = "prover-grinding")]
     fn public_grind(&mut self, bits: u32) -> Result<Option<u64>, VerificationError> {
         self.inner.public_grind(bits)
+    }
+}
+
+/// A test transcript that recomputes public work so replay can reach checks
+/// after a change to an earlier public message. Use
+/// [`Transcript::check_submitted_public_grind`](crate::Transcript::check_submitted_public_grind)
+/// to test the submitted nonce itself.
+#[cfg(feature = "prover-grinding")]
+pub struct RegrindingTranscript<H: PowSponge>(ProverState<H>);
+
+#[cfg(feature = "prover-grinding")]
+impl<H: PowSponge> RegrindingTranscript<H> {
+    /// Wraps an initialized prover to replay with the same session and statement.
+    pub fn new(inner: ProverState<H>) -> Self {
+        Self(inner)
+    }
+
+    /// Borrows the public sponge so a test can inspect its state or work counters.
+    pub fn sponge(&self) -> &H {
+        &self.0.duplex_sponge_state
+    }
+}
+
+#[cfg(feature = "prover-grinding")]
+impl<H: PowSponge> Sealed for RegrindingTranscript<H> {
+    fn absorb<M: Encoding + ?Sized>(&mut self, message: &M) {
+        self.0.absorb(message);
+    }
+
+    fn squeeze<U>(&mut self, len: usize, decode: impl FnOnce(&[u8]) -> U) -> U {
+        self.0.squeeze(len, decode)
+    }
+
+    fn squeeze_array<const N: usize>(&mut self) -> [u8; N] {
+        self.0.squeeze_array()
+    }
+
+    fn require(&mut self, ok: bool) -> Result<(), VerificationError> {
+        self.0.require(ok)
+    }
+
+    fn regrind_public(&mut self, bits: u32) -> Option<Result<(), VerificationError>> {
+        Some(self.0.public_grind(bits).map(|_| ()))
+    }
+}
+
+#[cfg(feature = "prover-grinding")]
+impl<H: PowSponge + UniformBytes, F: ChallengeCodec> SealedField<F> for RegrindingTranscript<H> {
+    fn draw_bytes(len: usize) -> Result<usize, VerificationError> {
+        <ProverState<H> as SealedField<F>>::draw_bytes(len)
+    }
+
+    #[cfg(feature = "parallel")]
+    fn grind_public_nonce_with_workers(
+        &mut self,
+        bits: u32,
+    ) -> Option<Result<Option<u64>, VerificationError>> {
+        <ProverState<H> as SealedField<F>>::grind_public_nonce_with_workers(&mut self.0, bits)
+    }
+}
+
+#[cfg(feature = "prover-grinding")]
+impl<H: PowSponge + UniformBytes, F: ChallengeCodec> FieldTranscript<F>
+    for RegrindingTranscript<H>
+{
+    fn challenge_set() -> ChallengeSetSize {
+        F::challenge_set_size()
+    }
+
+    fn challenge_vector(&mut self, len: usize) -> Result<Vec<F>, VerificationError> {
+        self.0.challenge_vector(len)
+    }
+
+    fn challenge(&mut self) -> Result<F, VerificationError> {
+        self.0.challenge()
+    }
+}
+
+#[cfg(feature = "prover-grinding")]
+impl<H: PowSponge> ProverTranscript for RegrindingTranscript<H> {
+    fn send<M: NargMessage + ?Sized>(&mut self, message: &M) {
+        self.0.send(message);
+    }
+
+    fn narg_string(&self) -> &[u8] {
+        self.0.narg_string()
+    }
+
+    #[cfg(feature = "prover-coins")]
+    fn coins(&mut self) -> ProverCoins<'_> {
+        self.0.coins()
+    }
+
+    fn mix_entropy(&mut self, data: &[u8; 32]) {
+        self.0.mix_entropy(data);
+    }
+
+    fn verifier_message_oracle(&self) -> impl Fn(&[u8], &mut [u8]) + Clone + use<H> {
+        self.0.verifier_message_oracle()
+    }
+
+    fn grind(&mut self, bits: u32) -> Result<(), VerificationError> {
+        self.0.grind(bits)
+    }
+
+    fn public_grind(&mut self, bits: u32) -> Result<Option<u64>, VerificationError> {
+        self.0.public_grind(bits)
     }
 }
 

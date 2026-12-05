@@ -327,3 +327,25 @@ fn non_sync_sponge_can_send_and_grind() {
     verifier.check_public_grind(bits, nonce).unwrap();
     verifier.check_eof().unwrap();
 }
+
+#[test]
+fn stock_keccak_draws_for_a_modulus_read_from_the_statement() {
+    use num_bigint::BigUint;
+
+    let session = protocol_tag(b"jolt/runtime-prime-draw");
+    for statement in [257u32.to_le_bytes(), 263u32.to_le_bytes()] {
+        let prime = u32::from_le_bytes(statement);
+        MODULUS.set(prime);
+        let mut raw = verifier_transcript::<Keccak>(&session, &statement, &[]);
+        let tape: [u8; RUNTIME_PRIME_WIDE_BYTES] = raw.verifier_message();
+        let expected = BigUint::from_bytes_le(&tape) % prime;
+
+        let mut prover = prover_transcript::<Keccak>(&session, &statement);
+        let mut verifier = verifier_transcript::<Keccak>(&session, &statement, &[]);
+        let from_prover: Challenge = prover.challenge().unwrap();
+        let from_verifier: Challenge = verifier.challenge().unwrap();
+        assert_eq!(BigUint::from(from_prover.0), expected);
+        assert_eq!(from_verifier, from_prover);
+        verifier.check_eof().unwrap();
+    }
+}
