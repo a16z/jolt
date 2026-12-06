@@ -19,15 +19,26 @@ const PSI_Y: Fq2 = Fq2::new(
 const PSI_SQUARED_X: Fq = MontFp!("4002409555221667392624310435006688643935503118305586438271171395842971157480381377015405980053539358417135540939436");
 
 pub(super) fn psi(point: &G2Projective) -> G2Projective {
+    let (y, z) = odd_frobenius_yz(point);
+    G2Projective::new_unchecked(psi_x(point.x), y, z)
+}
+
+fn psi_x(x: Fq2) -> Fq2 {
+    Fq2::new(x.c1 * PSI_X_IMAG, x.c0 * PSI_X_IMAG)
+}
+
+fn odd_frobenius_yz(point: &G2Projective) -> (Fq2, Fq2) {
     let mut y = point.y;
     let mut z = point.z;
     y.frobenius_map_in_place(1);
     z.frobenius_map_in_place(1);
-    G2Projective::new_unchecked(
-        Fq2::new(point.x.c1 * PSI_X_IMAG, point.x.c0 * PSI_X_IMAG),
-        y * PSI_Y,
-        z,
-    )
+    (y * PSI_Y, z)
+}
+
+fn neg_psi_cubed(x: Fq2, psi_y: Fq2, psi_z: Fq2) -> G2Projective {
+    // The composed X multiplier is -u. Negating psi³ cancels the Y
+    // negation from psi², so -psi³ has the same Y and Z as psi.
+    G2Projective::new_unchecked(Fq2::new(-x.c1, -x.c0), psi_y, psi_z)
 }
 
 fn psi_squared(point: &G2Projective) -> G2Projective {
@@ -37,27 +48,23 @@ fn psi_squared(point: &G2Projective) -> G2Projective {
 
 #[derive(Clone, Copy)]
 enum Basis {
-    Point,
-    NegPsi,
-    PsiSquared,
-    NegPsiCubed,
+    Point = 1,
+    NegPsi = 2,
+    PsiSquared = 4,
+    NegPsiCubed = 8,
 }
 
 impl Basis {
-    const ALL: [Self; 4] = [
-        Self::Point,
-        Self::NegPsi,
-        Self::PsiSquared,
-        Self::NegPsiCubed,
-    ];
-
     fn apply(self, point: &G2Projective) -> G2Projective {
         // psi acts by -RADIX. Negating the odd powers lets us use unsigned digits.
         match self {
             Self::Point => *point,
             Self::NegPsi => -psi(point),
             Self::PsiSquared => psi_squared(point),
-            Self::NegPsiCubed => -psi_squared(&psi(point)),
+            Self::NegPsiCubed => {
+                let (y, z) = odd_frobenius_yz(point);
+                neg_psi_cubed(point.x, y, z)
+            }
         }
     }
 }
@@ -166,10 +173,21 @@ impl JointSchedule {
     )]
     fn mul(&self, point: &G2Projective) -> G2Projective {
         let mut table = [G2Projective::ZERO; 16];
-        for (bit, basis) in Basis::ALL.into_iter().enumerate() {
-            let mask = 1 << bit;
-            if self.active & mask != 0 {
-                table[usize::from(mask)] = basis.apply(point);
+        if self.active & Basis::Point as u8 != 0 {
+            table[Basis::Point as usize] = *point;
+        }
+        if self.active & Basis::PsiSquared as u8 != 0 {
+            table[Basis::PsiSquared as usize] = psi_squared(point);
+        }
+        let neg_psi = self.active & Basis::NegPsi as u8 != 0;
+        let neg_psi_cubed_active = self.active & Basis::NegPsiCubed as u8 != 0;
+        if neg_psi || neg_psi_cubed_active {
+            let (y, z) = odd_frobenius_yz(point);
+            if neg_psi {
+                table[Basis::NegPsi as usize] = G2Projective::new_unchecked(psi_x(point.x), -y, z);
+            }
+            if neg_psi_cubed_active {
+                table[Basis::NegPsiCubed as usize] = neg_psi_cubed(point.x, y, z);
             }
         }
         for combination in &self.combinations {

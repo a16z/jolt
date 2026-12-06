@@ -33,11 +33,15 @@ fn g1_routines_match_arkworks() {
         G1Projective::rand(&mut rng),
         G1Projective::generator().double(),
         G1Projective::ZERO,
+        G1Projective::generator().double(),
+        G1Projective::generator().double(),
     ];
     let gamma = [
         G1Projective::ZERO,
         G1Projective::rand(&mut rng),
         G1Projective::rand(&mut rng),
+        G1Projective::generator().double().into_affine().into(),
+        -G1Projective::generator().double(),
     ];
 
     let affines = bases.map(CurveGroup::into_affine);
@@ -50,6 +54,12 @@ fn g1_routines_match_arkworks() {
         assert_eq!(
             fixed_base_vector_msm_g1(&base, &scalars[..5]),
             products[..5]
+        );
+        let repeated = Fr::from(17_u64);
+        let product = affine.mul_bigint(repeated.into_bigint());
+        assert_eq!(
+            fixed_base_vector_msm_g1(&base, &[repeated; 64]),
+            [product; 64]
         );
         for len in [63, 64, 65] {
             let scalars = &scalars[scalars.len() - len..];
@@ -92,13 +102,15 @@ fn g2_routines_match_arkworks() {
     ];
 
     let radix = Fr::from(0xd201_0000_0001_0000_u64);
+    let cubed = radix.square() * radix;
     let radix_cases = [
         radix,
         radix.square(),
-        radix.square() * radix,
+        cubed,
         radix * Fr::from(17_u64),
         radix + Fr::ONE,
         radix.double() + Fr::ONE,
+        radix + cubed,
     ];
     for scalar in scalars.into_iter().chain(radix_cases) {
         let products = bases.map(|base| base * scalar);
@@ -126,6 +138,7 @@ fn affine_reductions_match_sequential_sums() {
         vec![0],
         vec![0, 0],
         vec![0, 1],
+        [0, 2, 3].into_iter().cycle().take(2051).collect(),
         vec![2, 3],
         vec![3, 2],
         vec![0, 1, 2, 3, 4],
@@ -134,7 +147,7 @@ fn affine_reductions_match_sequential_sums() {
         [0, 1, 0, 0, 2, 3, 4, 3, 5]
             .into_iter()
             .cycle()
-            .take(8193)
+            .take(8195)
             .collect(),
     ];
 

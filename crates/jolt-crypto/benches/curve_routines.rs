@@ -27,6 +27,16 @@ fn measure<A, R>(setup: impl Fn() -> A, run: impl Fn(A) -> R) -> impl FnMut() ->
     }
 }
 
+fn measure_repeated<R>(repeats: usize, run: impl Fn() -> R) -> impl FnMut() -> Duration {
+    move || {
+        let start = Instant::now();
+        for _ in 0..repeats {
+            drop(black_box(run()));
+        }
+        start.elapsed()
+    }
+}
+
 // Rotate the order to distribute the effects of scheduling and thermal drift.
 #[expect(
     clippy::print_stdout,
@@ -105,13 +115,8 @@ macro_rules! update {
 }
 
 fn scalar_routines(size: usize, rng: &mut ChaCha20Rng) {
-    use bls12_381::glv as candidate;
-    use bn254::glv as vendored;
-
     let bn_scalars: Vec<_> = (0..size).map(|_| bn::Fr::rand(rng)).collect();
     let bls_scalars: Vec<_> = (0..size).map(|_| bls::Fr::rand(rng)).collect();
-    let bn_scalar = bn_scalars[0];
-    let bls_scalar = bls_scalars[0];
     let bn_g1: Vec<_> = (0..size)
         .map(|_| bn::G1Projective::rand(rng).double())
         .collect();
@@ -125,14 +130,47 @@ fn scalar_routines(size: usize, rng: &mut ChaCha20Rng) {
         .map(|_| bls::G2Projective::rand(rng).double())
         .collect();
 
+    g1_routines(&bn_g1, &bls_g1, &bn_scalars, &bls_scalars, "");
+    g2_routines(&bn_g2, &bls_g2, bn_scalars[0], bls_scalars[0], "");
+    if size == 1 << 12 {
+        for scalar in [1u64, 17] {
+            let bn_scalar = bn::Fr::from(scalar);
+            let bls_scalar = bls::Fr::from(scalar);
+            let suffix = format!(" [{scalar}]");
+            let bn_scalars = vec![bn_scalar; size];
+            let bls_scalars = vec![bls_scalar; size];
+            g1_routines(&bn_g1, &bls_g1, &bn_scalars, &bls_scalars, &suffix);
+            g2_routines(&bn_g2, &bls_g2, bn_scalar, bls_scalar, &suffix);
+        }
+    }
+}
+
+fn g1_routines(
+    bn_g1: &[bn::G1Projective],
+    bls_g1: &[bls::G1Projective],
+    bn_scalars: &[bn::Fr],
+    bls_scalars: &[bls::Fr],
+    suffix: &str,
+) {
+    use bls12_381::glv as candidate;
+    use bn254::glv as vendored;
+
+    let size = bn_g1.len();
+    let samples = if suffix.is_empty() {
+        SAMPLES
+    } else {
+        FOCUSED_SAMPLES
+    };
+    let bn_scalar = bn_scalars[0];
+    let bls_scalar = bls_scalars[0];
     compare(
-        "fixed_base_vector_msm_g1",
+        &format!("fixed_base_vector_msm_g1{suffix}"),
         size,
-        SAMPLES,
+        samples,
         [
             &mut measure(
                 || (),
-                |()| production::fixed_base_vector_msm_g1(&bn_g1[0], &bn_scalars),
+                |()| production::fixed_base_vector_msm_g1(&bn_g1[0], bn_scalars),
             ),
             &mut measure(
                 || (),
@@ -145,7 +183,7 @@ fn scalar_routines(size: usize, rng: &mut ChaCha20Rng) {
             ),
             &mut measure(
                 || (),
-                |()| candidate::fixed_base_vector_msm_g1(&bls_g1[0], &bls_scalars),
+                |()| candidate::fixed_base_vector_msm_g1(&bls_g1[0], bls_scalars),
             ),
             &mut measure(
                 || (),
@@ -158,17 +196,17 @@ fn scalar_routines(size: usize, rng: &mut ChaCha20Rng) {
             ),
             &mut measure(
                 || (),
-                |()| vendored::glv_two::fixed_base_vector_msm_g1(&bn_g1[0], &bn_scalars),
+                |()| vendored::glv_two::fixed_base_vector_msm_g1(&bn_g1[0], bn_scalars),
             ),
         ],
     );
 
     update!(
-        "vector_add_scalar_mul_g1",
+        &format!("vector_add_scalar_mul_g1{suffix}"),
         size,
-        SAMPLES,
-        &bn_g1,
-        &bls_g1,
+        samples,
+        bn_g1,
+        bls_g1,
         bn_scalar,
         bls_scalar,
         production::vector_add_scalar_mul_g1_online,
@@ -177,11 +215,11 @@ fn scalar_routines(size: usize, rng: &mut ChaCha20Rng) {
         |v, a, s| v + a * s
     );
     update!(
-        "vector_scalar_mul_add_g1",
+        &format!("vector_scalar_mul_add_g1{suffix}"),
         size,
-        SAMPLES,
-        &bn_g1,
-        &bls_g1,
+        samples,
+        bn_g1,
+        bls_g1,
         bn_scalar,
         bls_scalar,
         bn_gamma_g1,
@@ -189,18 +227,6 @@ fn scalar_routines(size: usize, rng: &mut ChaCha20Rng) {
         vendored_gamma_g1,
         |v, a, s| v * s + a
     );
-    g2_routines(&bn_g2, &bls_g2, bn_scalar, bls_scalar, "");
-    if size == 1 << 12 {
-        for scalar in [1u64, 17] {
-            g2_routines(
-                &bn_g2,
-                &bls_g2,
-                bn::Fr::from(scalar),
-                bls::Fr::from(scalar),
-                &format!(" [{scalar}]"),
-            );
-        }
-    }
 }
 
 fn g2_routines(
@@ -322,6 +348,35 @@ fn batch_routines(size: usize, rng: &mut ChaCha20Rng) {
     }
     fn sum_projective<G: CurveGroup>(points: &[G], indices: &[usize]) -> G {
         indices.iter().map(|&i| points[i]).sum()
+    }
+
+    if size == 1 << 12 {
+        const REPEATS: usize = 65_536;
+        let name = format!("batch_g1_additions [{REPEATS}x]");
+        for size in [0, 1] {
+            let indices = &indices[..size];
+            compare(
+                &name,
+                size,
+                FOCUSED_SAMPLES,
+                [
+                    &mut measure_repeated(REPEATS, || {
+                        production::batch_g1_additions(black_box(&bn_affine), black_box(indices))
+                    }),
+                    &mut measure_repeated(REPEATS, || {
+                        sum_affine::<bn::G1Projective>(black_box(&bn_affine), black_box(indices))
+                            .into_affine()
+                    }),
+                    &mut measure_repeated(REPEATS, || {
+                        candidate::batch_g1_additions(black_box(&bls_affine), black_box(indices))
+                    }),
+                    &mut measure_repeated(REPEATS, || {
+                        sum_affine::<bls::G1Projective>(black_box(&bls_affine), black_box(indices))
+                            .into_affine()
+                    }),
+                ],
+            );
+        }
     }
 
     compare(

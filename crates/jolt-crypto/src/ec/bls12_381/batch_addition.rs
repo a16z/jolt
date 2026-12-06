@@ -10,10 +10,15 @@ use rayon::prelude::*;
 
 /// Sums the affine points selected by `indices`. Each index must be in bounds.
 /// Repeated indices and identity points are supported.
+#[expect(clippy::indexing_slicing, reason = "base indices must be in bounds")]
 pub fn batch_g1_additions(bases: &[G1Affine], indices: &[usize]) -> G1Affine {
-    reduce(bases, &[indices])
-        .pop()
-        .unwrap_or_else(G1Affine::identity)
+    match indices {
+        [] => G1Affine::identity(),
+        &[index] => bases[index],
+        _ => reduce(bases, &[indices])
+            .pop()
+            .unwrap_or_else(G1Affine::identity),
+    }
 }
 
 /// Sums the selected projective points once per index set, in input order.
@@ -43,19 +48,36 @@ pub fn batch_g1_additions_multi_affine(
 
 #[expect(
     clippy::indexing_slicing,
-    reason = "indices into bases are a caller precondition; reduction reads and writes stay within each original segment"
+    reason = "reduction reads and writes stay within each original segment"
 )]
-fn reduce(bases: &[G1Affine], indices_sets: &[impl AsRef<[usize]>]) -> Vec<G1Affine> {
-    let total: usize = indices_sets.iter().map(|set| set.as_ref().len()).sum();
-    let mut points = Vec::with_capacity(total);
+fn reduce(bases: &[G1Affine], indices_sets: &[impl AsRef<[usize]> + Sync]) -> Vec<G1Affine> {
+    let mut total = 0;
     let mut sets: Vec<_> = indices_sets
         .iter()
         .map(|indices| {
-            let start = points.len();
-            points.extend(indices.as_ref().iter().map(|&index| bases[index]));
-            start..points.len()
+            let start = total;
+            total += indices.as_ref().len();
+            start..total
         })
         .collect();
+    let indices = indices_sets.iter().flat_map(|set| set.as_ref()).copied();
+    let mut points = Vec::with_capacity(total);
+    #[cfg(feature = "parallel")]
+    if total >= 2048 && sets.len() > 1 {
+        // Indexed collection writes directly into disjoint ranges of the flat point buffer.
+        let mut flat_indices = Vec::with_capacity(total);
+        flat_indices.extend(indices);
+        flat_indices
+            .into_par_iter()
+            .with_min_len(512)
+            .map(|index| bases[index])
+            .collect_into_vec(&mut points);
+    } else {
+        points.extend(indices.map(|index| bases[index]));
+    }
+    #[cfg(not(feature = "parallel"))]
+    points.extend(indices.map(|index| bases[index]));
+
     #[cfg(feature = "parallel")]
     if let [set] = sets.as_mut_slice() {
         reduce_wide_levels(&mut points);
