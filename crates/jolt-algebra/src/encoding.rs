@@ -7,6 +7,8 @@
 use spongefish::Encoding;
 
 use crate::CanonicalBytes;
+#[cfg(feature = "bls12-381")]
+use crate::{Bls12381Fq, Bls12381Fr};
 #[cfg(feature = "solinas")]
 use crate::{Ext2Config, Field, Fp128, Fp32, Fp64, FpExt2, FpExt4, PseudoMersenne};
 #[cfg(feature = "bn254")]
@@ -33,6 +35,9 @@ macro_rules! fixed_width {
 
 #[cfg(feature = "bn254")]
 fixed_width!([] Fr => 32, [] Fq => 32);
+
+#[cfg(feature = "bls12-381")]
+fixed_width!([] Bls12381Fr => 32, [] Bls12381Fq => 48);
 
 #[cfg(feature = "solinas")]
 fixed_width!(

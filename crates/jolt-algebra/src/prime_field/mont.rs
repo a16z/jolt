@@ -1,0 +1,851 @@
+use core::{cmp::Ordering, marker::PhantomData};
+
+use ark_ff::{BigInt, Fp, MontBackend, MontConfig, PRECOMP_TABLE_SIZE};
+use num_traits::Zero;
+
+use crate::{signed::S256, Accumulator, Limbs, Ring};
+
+const N: usize = 4;
+type InnerFr<C> = Fp<MontBackend<C, N>, N>;
+
+pub trait Scalar: Ring + From<InnerFr<Self::Config>> + Into<InnerFr<Self::Config>> {
+    type Config: MontConfig<N>;
+
+    #[inline(always)]
+    fn montgomery(self) -> InnerFr<Self::Config> {
+        self.into()
+    }
+
+    #[inline(always)]
+    fn limbs(self) -> [u64; N] {
+        self.montgomery().0 .0
+    }
+}
+
+#[inline(always)]
+fn mac_with_carry(a: u64, b: u64, c: u64, carry: &mut u64) -> u64 {
+    let tmp = (a as u128) + (b as u128) * (c as u128) + (*carry as u128);
+    *carry = (tmp >> 64) as u64;
+    tmp as u64
+}
+
+#[inline(always)]
+fn adc(a: &mut u64, b: u64, carry: u64) -> u64 {
+    let tmp = (*a as u128) + (b as u128) + (carry as u128);
+    *a = tmp as u64;
+    (tmp >> 64) as u64
+}
+
+#[inline(always)]
+fn sbb(a: &mut u64, b: u64, borrow: u64) -> u64 {
+    let tmp = (1u128 << 64) + (*a as u128) - (b as u128) - (borrow as u128);
+    *a = tmp as u64;
+    u64::from(tmp >> 64 == 0)
+}
+
+pub trait Precomputed: MontConfig<N> {
+    const SMALL: &'static [InnerFr<Self>; PRECOMP_TABLE_SIZE];
+}
+
+#[inline(always)]
+fn compare_4(a: [u64; N], b: [u64; N]) -> Ordering {
+    let mut i = N;
+    while i > 0 {
+        i -= 1;
+        if a[i] != b[i] {
+            return if a[i] > b[i] {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            };
+        }
+    }
+    Ordering::Equal
+}
+
+/// The low four limbs of a subtraction, with the borrow discarded.
+#[inline(always)]
+fn sub_4(a: [u64; N], b: [u64; N]) -> [u64; N] {
+    let mut result = a;
+    let mut borrow = 0u64;
+    borrow = sbb(&mut result[0], b[0], borrow);
+    borrow = sbb(&mut result[1], b[1], borrow);
+    borrow = sbb(&mut result[2], b[2], borrow);
+    let _ = sbb(&mut result[3], b[3], borrow);
+    result
+}
+
+/// Reduces a Barrett intermediate below 4p. With two spare bits the
+/// whole intermediate fits in four limbs. With one spare bit only 2p
+/// fits, and the intermediate can carry past it into the fifth limb.
+#[inline(always)]
+fn barrett_cond_subtract<C: MontConfig<N>>(r_tmp: BigInt<5>) -> BigInt<N> {
+    let [r0, r1, r2, r3, hi] = r_tmp.0;
+    let lo = [r0, r1, r2, r3];
+    let (p2, hi2) = C::MODULUS_TIMES_2_NPLUS1;
+    let (p3, hi3) = C::MODULUS_TIMES_3_NPLUS1;
+    let at_least_2p = if C::MODULUS_NUM_SPARE_BITS >= 2 {
+        compare_4(lo, p2) != Ordering::Less
+    } else {
+        compare_5((lo, hi), (p2, hi2)) != Ordering::Less
+    };
+    // The selected difference lies in [0, p), so its high limb is zero.
+    if at_least_2p {
+        let at_least_3p = if C::MODULUS_NUM_SPARE_BITS >= 2 {
+            compare_4(lo, p3) != Ordering::Less
+        } else {
+            compare_5((lo, hi), (p3, hi3)) != Ordering::Less
+        };
+        if at_least_3p {
+            BigInt(sub_4(lo, p3))
+        } else {
+            BigInt(sub_4(lo, p2))
+        }
+    } else if (C::MODULUS_NUM_SPARE_BITS == 0 && hi != 0)
+        || compare_4(lo, C::MODULUS.0) != Ordering::Less
+    {
+        BigInt(sub_4(lo, C::MODULUS.0))
+    } else {
+        BigInt(lo)
+    }
+}
+
+#[inline(always)]
+fn compare_5(a: ([u64; N], u64), b: ([u64; N], u64)) -> Ordering {
+    a.1.cmp(&b.1).then_with(|| compare_4(a.0, b.0))
+}
+
+/// One Barrett step on c < p * 2^64 using the arkworks reciprocal for 2p.
+/// For k = bit_length(p) and mu = floor(2^(k+63) / p), the error before
+/// rounding the estimated quotient down is bounded by
+/// 2^k / (2p) + (2^(k+63) - mu*p) / 2^k. The bound is below one for the
+/// scalar moduli used here, leaving a remainder below 4p after rounding.
+#[inline(always)]
+fn barrett_reduce_5_to_4<C: MontConfig<N>>(c: BigInt<5>) -> BigInt<N> {
+    let tilde_c: u64 = if C::MODULUS_HAS_SPARE_BIT {
+        (c.0[N] << C::MODULUS_NUM_SPARE_BITS) + (c.0[N - 1] >> (64 - C::MODULUS_NUM_SPARE_BITS))
+    } else {
+        c.0[N]
+    };
+    let m: u64 = ((tilde_c as u128 * C::BARRETT_MU as u128) >> 64) as u64;
+
+    let (m2p_lo, m2p_hi) = C::MODULUS_TIMES_2_NPLUS1;
+    let mut m2p = BigInt([m2p_lo[0], m2p_lo[1], m2p_lo[2], m2p_lo[3], m2p_hi]);
+    let mut carry = 0u64;
+    for limb in &mut m2p.0 {
+        let prod = (*limb as u128) * (m as u128) + (carry as u128);
+        *limb = prod as u64;
+        carry = (prod >> 64) as u64;
+    }
+    let mut r_tmp = c.0;
+    let mut borrow = 0u64;
+    for (r, &sub) in r_tmp.iter_mut().zip(m2p.0.iter()) {
+        borrow = sbb(r, sub, borrow);
+    }
+    debug_assert!(borrow == 0, "borrow in Barrett c - m*2p");
+
+    barrett_cond_subtract::<C>(BigInt(r_tmp))
+}
+
+/// N Montgomery reduction steps on a buffer of L >= 2N limbs; returns the
+/// final carry.
+#[inline(always)]
+fn montgomery_reduce_in_place<C: MontConfig<N>, const L: usize>(limbs: &mut [u64; L]) -> u64 {
+    let mut carry2 = 0u64;
+    for i in 0..N {
+        let tmp = limbs[i].wrapping_mul(C::INV);
+        let mut carry = 0u64;
+        let _ = mac_with_carry(limbs[i], tmp, C::MODULUS.0[0], &mut carry);
+        for j in 1..N {
+            limbs[i + j] = mac_with_carry(limbs[i + j], tmp, C::MODULUS.0[j], &mut carry);
+        }
+        carry2 = adc(&mut limbs[i + N], carry, carry2);
+    }
+    carry2
+}
+
+/// Montgomery reduce an L-limb integer (L >= 2N) to a field element.
+///
+/// For L > 2N the tail is first folded down via Barrett, then the standard
+/// N-step Montgomery REDC runs.
+#[inline(always)]
+fn from_montgomery_reduce<C: MontConfig<N>, const L: usize>(unreduced: BigInt<L>) -> InnerFr<C> {
+    debug_assert!(L >= 2 * N, "montgomery_reduce requires L >= 2N");
+    let mut buf = unreduced.0;
+
+    if L > 2 * N {
+        let mut acc = [0u64; N];
+        let mut i = L;
+        while i > N {
+            i -= 1;
+            let c5 = BigInt([buf[i], acc[0], acc[1], acc[2], acc[3]]);
+            acc = barrett_reduce_5_to_4::<C>(c5).0;
+        }
+        buf[N..2 * N].copy_from_slice(&acc);
+        for slot in &mut buf[2 * N..L] {
+            *slot = 0;
+        }
+    }
+
+    let carry = montgomery_reduce_in_place::<C, L>(&mut buf);
+
+    let mut result_limbs = [0u64; N];
+    result_limbs.copy_from_slice(&buf[N..2 * N]);
+    let mut result = Fp::new_unchecked(BigInt::<N>(result_limbs));
+
+    let needs_sub = if C::MODULUS_HAS_SPARE_BIT {
+        compare_4(result.0 .0, C::MODULUS.0) != Ordering::Less
+    } else {
+        carry != 0 || compare_4(result.0 .0, C::MODULUS.0) != Ordering::Less
+    };
+    if needs_sub {
+        result.0 = BigInt(sub_4(result.0 .0, C::MODULUS.0));
+    }
+    result
+}
+
+#[inline(always)]
+fn bigint4_mul_u64(a: &BigInt<N>, b: u64) -> BigInt<5> {
+    let mut res = BigInt::<5>([0u64; 5]);
+    let mut carry = 0u64;
+    for i in 0..N {
+        res.0[i] = mac_with_carry(0, a.0[i], b, &mut carry);
+    }
+    res.0[N] = carry;
+    res
+}
+
+#[inline(always)]
+fn bigint4_mul_u128(a: &BigInt<N>, b: u128) -> BigInt<6> {
+    let (b_lo, b_hi) = (b as u64, (b >> 64) as u64);
+    let mut res = BigInt::<6>([0u64; 6]);
+    let mut carry = 0u64;
+    for i in 0..N {
+        res.0[i] = mac_with_carry(res.0[i], a.0[i], b_lo, &mut carry);
+    }
+    res.0[N] = carry;
+    let mut carry2 = 0u64;
+    for i in 0..N {
+        res.0[i + 1] = mac_with_carry(res.0[i + 1], a.0[i], b_hi, &mut carry2);
+    }
+    res.0[N + 1] = carry2;
+    res
+}
+
+#[inline(always)]
+fn from_unchecked_nplus2<C: MontConfig<N>>(element: BigInt<6>) -> InnerFr<C> {
+    let c1 = BigInt::<5>([
+        element.0[1],
+        element.0[2],
+        element.0[3],
+        element.0[4],
+        element.0[5],
+    ]);
+    let r1 = barrett_reduce_5_to_4::<C>(c1);
+    let c2 = BigInt([element.0[0], r1.0[0], r1.0[1], r1.0[2], r1.0[3]]);
+    Fp::new_unchecked(barrett_reduce_5_to_4::<C>(c2))
+}
+
+#[inline(always)]
+pub(crate) fn mul_u64<C: MontConfig<N>>(a: InnerFr<C>, b: u64) -> InnerFr<C> {
+    if b == 0 || Zero::is_zero(&a) {
+        return InnerFr::<C>::zero();
+    }
+    if b == 1 {
+        return a;
+    }
+    Fp::new_unchecked(barrett_reduce_5_to_4::<C>(bigint4_mul_u64(&a.0, b)))
+}
+
+#[inline(always)]
+pub(crate) fn mul_u128<C: MontConfig<N>>(a: InnerFr<C>, b: u128) -> InnerFr<C> {
+    if b >> 64 == 0 {
+        mul_u64(a, b as u64)
+    } else {
+        from_unchecked_nplus2(bigint4_mul_u128(&a.0, b))
+    }
+}
+
+#[inline(always)]
+pub(crate) fn from_u64<C: Precomputed>(n: u64) -> InnerFr<C> {
+    if n < PRECOMP_TABLE_SIZE as u64 {
+        C::SMALL[n as usize]
+    } else {
+        mul_u64(Fp::new_unchecked(C::R), n)
+    }
+}
+
+#[inline(always)]
+pub(crate) fn from_u128<C: Precomputed>(n: u128) -> InnerFr<C> {
+    if n < PRECOMP_TABLE_SIZE as u128 {
+        C::SMALL[n as usize]
+    } else {
+        mul_u128(Fp::new_unchecked(C::R), n)
+    }
+}
+
+/// Deferred sum of 4×4 Montgomery products.
+///
+/// For a 255-bit modulus, each product is below p² < 2^510, and an
+/// aligned add is below p * 2^256 < 2^511. Each u128 slot receives at most
+/// seven u64 contributions per operation, giving at least 2^61 operations
+/// of headroom across merges. Their sum is below 2^572 and fits in nine limbs.
+#[derive(Clone, Copy)]
+pub struct WideAccumulator<F> {
+    slots: [u128; 8],
+    field: PhantomData<fn() -> F>,
+}
+
+/// Deferred sum of signed small-scalar products.
+///
+/// For a 255-bit modulus, each unreduced product is below 2^319 for a
+/// u64 scalar and below 2^318 for an i64 magnitude. Each sign has five
+/// limbs. Adding a term or merging two buckets produces at most one
+/// carry past 2^320, in which case the full sum is folded modulo p.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrSmallScalarAccumulator<F> {
+    pos: Limbs<5>,
+    neg: Limbs<5>,
+    field: PhantomData<fn() -> F>,
+}
+
+impl<F> Default for FrSmallScalarAccumulator<F> {
+    #[inline(always)]
+    fn default() -> Self {
+        Self {
+            pos: Limbs::zero(),
+            neg: Limbs::zero(),
+            field: PhantomData,
+        }
+    }
+}
+
+impl<F: Scalar> FrSmallScalarAccumulator<F> {
+    #[inline(always)]
+    fn add_to(slots: &mut Limbs<5>, value: F) {
+        let [a, b, c, d] = value.limbs();
+        Self::add_to_bucket(slots, &Limbs([a, b, c, d, 0]));
+    }
+
+    #[inline(always)]
+    fn fmadd_magnitude(slots: &mut Limbs<5>, value: F, scalar: u64) {
+        if scalar > 1 {
+            Self::add_to_bucket(
+                slots,
+                &Limbs(bigint4_mul_u64(&value.montgomery().0, scalar).0),
+            );
+        } else if scalar == 1 {
+            Self::add_to(slots, value);
+        }
+    }
+
+    #[inline(always)]
+    fn add_to_bucket(slots: &mut Limbs<5>, other: &Limbs<5>) {
+        if slots.add_with_carry(other) {
+            *slots = Self::fold_bucket(*slots);
+        }
+    }
+
+    #[cold]
+    fn fold_bucket(slots: Limbs<5>) -> Limbs<5> {
+        let [a, b, c, d, e] = slots.0;
+        let reduced = from_unchecked_nplus2::<F::Config>(BigInt([a, b, c, d, e, 1]));
+        let [r0, r1, r2, r3] = reduced.0 .0;
+        Limbs([r0, r1, r2, r3, 0])
+    }
+
+    #[inline]
+    fn reduce_magnitude(magnitude: Limbs<5>) -> F {
+        let [a, b, c, d, e] = magnitude.0;
+        let reduced = if compare_4([b, c, d, e], F::Config::MODULUS.0) == Ordering::Less {
+            Fp::new_unchecked(barrett_reduce_5_to_4::<F::Config>(BigInt(magnitude.0)))
+        } else {
+            from_unchecked_nplus2::<F::Config>(BigInt([a, b, c, d, e, 0]))
+        };
+        F::from(reduced)
+    }
+}
+
+impl<F: Scalar> Accumulator for FrSmallScalarAccumulator<F> {
+    type Element = F;
+
+    #[inline(always)]
+    fn add(&mut self, value: F) {
+        Self::add_to(&mut self.pos, value);
+    }
+
+    #[inline(always)]
+    fn merge(&mut self, other: Self) {
+        Self::add_to_bucket(&mut self.pos, &other.pos);
+        Self::add_to_bucket(&mut self.neg, &other.neg);
+    }
+
+    #[inline(always)]
+    fn reduce(self) -> F {
+        if self.pos >= self.neg {
+            Self::reduce_magnitude(self.pos.sub_trunc::<5, 5>(&self.neg))
+        } else {
+            -Self::reduce_magnitude(self.neg.sub_trunc::<5, 5>(&self.pos))
+        }
+    }
+
+    #[inline(always)]
+    fn fmadd(&mut self, a: F, b: F) {
+        self.add(a * b);
+    }
+
+    #[inline(always)]
+    fn fmadd_u64(&mut self, value: F, scalar: u64) {
+        Self::fmadd_magnitude(&mut self.pos, value, scalar);
+    }
+
+    #[inline(always)]
+    fn fmadd_i64(&mut self, value: F, scalar: i64) {
+        let magnitude = scalar.unsigned_abs();
+        if scalar >= 0 {
+            Self::fmadd_magnitude(&mut self.pos, value, magnitude);
+        } else {
+            Self::fmadd_magnitude(&mut self.neg, value, magnitude);
+        }
+    }
+}
+
+/// Deferred sum of field elements times signed 256-bit integers.
+///
+/// An S256 magnitude can use all 256 bits, giving products below 2^511
+/// for a 255-bit modulus. Each u128 slot receives at most seven u64
+/// contributions per term. At least 2^61 terms per sign fit across merges,
+/// with each sign normalizing to a sum below 2^572 in nine limbs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrSignedProductAccumulator<F> {
+    pos: [u128; 8],
+    neg: [u128; 8],
+    field: PhantomData<fn() -> F>,
+}
+
+impl<F> Default for FrSignedProductAccumulator<F> {
+    #[inline(always)]
+    fn default() -> Self {
+        Self {
+            pos: [0; 8],
+            neg: [0; 8],
+            field: PhantomData,
+        }
+    }
+}
+
+impl<F: Scalar> FrSignedProductAccumulator<F> {
+    #[inline(always)]
+    fn fmadd_magnitude<const M: usize>(slots: &mut [u128; 8], value: F, magnitude: Limbs<M>) {
+        const { assert!(M <= 4, "magnitudes wider than 256 bits overflow the slots") }
+        for (i, value_limb) in value.limbs().into_iter().enumerate() {
+            for (j, magnitude_limb) in magnitude.0.into_iter().enumerate() {
+                let product = (value_limb as u128) * (magnitude_limb as u128);
+                slots[i + j] += (product as u64) as u128;
+                slots[i + j + 1] += ((product >> 64) as u64) as u128;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn fmadd_unsigned(&mut self, value: F, scalar: u64) {
+        Self::fmadd_magnitude(&mut self.pos, value, Limbs::<1>::from_u64(scalar));
+    }
+}
+
+impl<F: Scalar> Accumulator for FrSignedProductAccumulator<F> {
+    type Element = F;
+
+    #[inline(always)]
+    fn add(&mut self, value: F) {
+        self.fmadd_unsigned(value, 1);
+    }
+
+    #[inline(always)]
+    fn merge(&mut self, other: Self) {
+        for (lhs, rhs) in self.pos.iter_mut().zip(other.pos) {
+            *lhs += rhs;
+        }
+        for (lhs, rhs) in self.neg.iter_mut().zip(other.neg) {
+            *lhs += rhs;
+        }
+    }
+
+    #[inline]
+    fn reduce(self) -> F {
+        let pos = normalize(self.pos);
+        let neg = normalize(self.neg);
+        let correction = F::from(Fp::new_unchecked(F::Config::R2));
+        let reduced = if pos >= neg {
+            F::from(from_montgomery_reduce::<F::Config, _>(BigInt(
+                Limbs(pos.0).sub_trunc::<9, 9>(&Limbs(neg.0)).0,
+            )))
+        } else {
+            -F::from(from_montgomery_reduce::<F::Config, _>(BigInt(
+                Limbs(neg.0).sub_trunc::<9, 9>(&Limbs(pos.0)).0,
+            )))
+        };
+        reduced * correction
+    }
+
+    #[inline(always)]
+    fn fmadd(&mut self, a: F, b: F) {
+        self.add(a * b);
+    }
+
+    #[inline(always)]
+    fn fmadd_u64(&mut self, value: F, scalar: u64) {
+        self.fmadd_unsigned(value, scalar);
+    }
+
+    #[inline(always)]
+    fn fmadd_i64(&mut self, value: F, scalar: i64) {
+        let magnitude = Limbs::<1>::from_u64(scalar.unsigned_abs());
+        if scalar >= 0 {
+            Self::fmadd_magnitude(&mut self.pos, value, magnitude);
+        } else {
+            Self::fmadd_magnitude(&mut self.neg, value, magnitude);
+        }
+    }
+
+    #[inline(always)]
+    fn fmadd_i128(&mut self, value: F, scalar: i128) {
+        let value = if scalar < 0 { -value } else { value };
+        let magnitude = scalar.unsigned_abs();
+        Self::fmadd_magnitude(
+            &mut self.pos,
+            value,
+            Limbs([magnitude as u64, (magnitude >> 64) as u64]),
+        );
+    }
+
+    #[inline(always)]
+    fn fmadd_signed_u64(&mut self, value: F, magnitude: u64, is_positive: bool) {
+        let magnitude = Limbs::<1>::from_u64(magnitude);
+        if is_positive {
+            Self::fmadd_magnitude(&mut self.pos, value, magnitude);
+        } else {
+            Self::fmadd_magnitude(&mut self.neg, value, magnitude);
+        }
+    }
+
+    #[inline(always)]
+    fn fmadd_s256(&mut self, value: F, scalar: &S256) {
+        if scalar.magnitude.is_zero() {
+            return;
+        }
+        if scalar.is_positive {
+            Self::fmadd_magnitude(&mut self.pos, value, scalar.magnitude);
+        } else {
+            Self::fmadd_magnitude(&mut self.neg, value, scalar.magnitude);
+        }
+    }
+}
+
+impl<F> Default for WideAccumulator<F> {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            slots: [0; 8],
+            field: PhantomData,
+        }
+    }
+}
+
+#[inline]
+fn normalize(slots: [u128; 8]) -> BigInt<9> {
+    let mut out = [0u64; 9];
+    let mut carry = 0u128;
+    for (index, slot) in slots.into_iter().enumerate() {
+        let (sum, overflow) = slot.overflowing_add(carry);
+        out[index] = sum as u64;
+        carry = (sum >> 64) + ((overflow as u128) << 64);
+    }
+    out[8] = carry as u64;
+    BigInt(out)
+}
+
+impl<F: Scalar> Accumulator for WideAccumulator<F> {
+    type Element = F;
+
+    /// Adds `value` in four limb additions instead of a full 4×4 `fmadd` by
+    /// `one()`. The slots hold products of Montgomery forms, so a plain
+    /// element must enter as `value * R`. Since `2^256 = R (mod p)`, placing
+    /// the element limbs at positions 4 through 7 contributes exactly that
+    /// value, and [`Accumulator::reduce`] folds the high limbs modulo `p`.
+    #[inline(always)]
+    fn add(&mut self, value: F) {
+        for (slot, limb) in self.slots[4..].iter_mut().zip(value.limbs()) {
+            *slot += limb as u128;
+        }
+    }
+
+    #[inline(always)]
+    fn merge(&mut self, other: Self) {
+        for (lhs, rhs) in self.slots.iter_mut().zip(other.slots) {
+            *lhs += rhs;
+        }
+    }
+
+    fn reduce(self) -> F {
+        F::from(from_montgomery_reduce::<F::Config, _>(normalize(
+            self.slots,
+        )))
+    }
+
+    #[inline(always)]
+    fn fmadd(&mut self, a: F, b: F) {
+        let (a, b) = (a.limbs(), b.limbs());
+        for (i, &ai) in a.iter().enumerate() {
+            for (j, &bj) in b.iter().enumerate() {
+                let product = (ai as u128) * (bj as u128);
+                self.slots[i + j] += (product as u64) as u128;
+                self.slots[i + j + 1] += ((product >> 64) as u64) as u128;
+            }
+        }
+    }
+
+    /// One Barrett round beats the default's `from_u64` conversion plus a
+    /// full 4×4 limb product.
+    #[inline(always)]
+    fn fmadd_u64(&mut self, value: F, scalar: u64) {
+        self.add(F::from(mul_u64(value.montgomery(), scalar)));
+    }
+
+    #[inline(always)]
+    fn fmadd_u128(&mut self, value: F, scalar: u128) {
+        self.add(F::from(mul_u128(value.montgomery(), scalar)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ark_ff::{BigInteger, UniformRand};
+    use num_bigint::BigUint;
+    use num_traits::One;
+    use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha20Rng;
+
+    fn spread<F: Scalar>(seed: u64) -> F {
+        let a = F::from_u64(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let b = F::from_u64(seed.wrapping_mul(0xBF58_476D_1CE4_E5B9) | 1);
+        a * b * b + a
+    }
+
+    fn s256_to_fr<F: Scalar>(value: &S256) -> F {
+        let mut magnitude = F::zero();
+        for limb in value.magnitude_limbs().into_iter().rev() {
+            magnitude = magnitude.mul_pow_2(64) + F::from_u64(limb);
+        }
+        if value.is_positive {
+            magnitude
+        } else {
+            -magnitude
+        }
+    }
+
+    fn accumulator_add_matches_fmadd_by_one<F: Scalar>() {
+        for seed in 0..100u64 {
+            let value = spread::<F>(seed);
+            let a = spread::<F>(seed + 1000);
+            let b = spread::<F>(seed + 2000);
+
+            let mut via_add = WideAccumulator::default();
+            via_add.fmadd(a, b);
+            via_add.add(value);
+
+            let mut via_fmadd = WideAccumulator::default();
+            via_fmadd.fmadd(a, b);
+            via_fmadd.fmadd(value, <F as One>::one());
+
+            assert_eq!(via_add.reduce(), via_fmadd.reduce());
+            assert_eq!(via_add.reduce(), a * b + value);
+        }
+    }
+
+    fn accumulator_repeated_add_reduces_exactly<F: Scalar>() {
+        let mut acc = WideAccumulator::default();
+        let mut expected = F::from_u64(0);
+        for seed in 0..1000u64 {
+            let value = spread::<F>(seed);
+            acc.add(value);
+            expected += value;
+        }
+        assert_eq!(acc.reduce(), expected);
+    }
+
+    fn small_scalar_accumulator_reduces_signed_terms<F: Scalar>() {
+        let mut left = FrSmallScalarAccumulator::default();
+        left.fmadd_u64(F::from_u64(3), 16);
+        left.fmadd_i64(F::from_u64(5), -7);
+
+        let mut right = FrSmallScalarAccumulator::default();
+        right.add(F::from_u64(11));
+        right.fmadd_i64(F::from_u64(9), -13);
+        right.fmadd_u64(F::from_u64(2), 7);
+
+        left.merge(right);
+        assert_eq!(left.reduce(), -F::from_u64(79));
+    }
+
+    fn signed_product_accumulator_reduces_and_merges<F: Scalar>() {
+        let terms = [
+            (F::from_u64(3), S256::from_i128(17)),
+            (F::from_u64(11), S256::from_i128(-9)),
+            (F::from_u64(42), S256::new([7, 5, 3, 1], true)),
+            (F::from_u64(6), S256::new([u64::MAX, 19, 0, 0], false)),
+        ];
+
+        let mut left = FrSignedProductAccumulator::default();
+        let mut right = FrSignedProductAccumulator::default();
+        let mut expected = F::zero();
+        for (index, (field, scalar)) in terms.into_iter().enumerate() {
+            if index % 2 == 0 {
+                left.fmadd_s256(field, &scalar);
+            } else {
+                right.fmadd_s256(field, &scalar);
+            }
+            expected += field * s256_to_fr::<F>(&scalar);
+        }
+
+        left.merge(right);
+        assert_eq!(left.reduce(), expected);
+    }
+
+    fn signed_product_accumulator_i128_matches_field<F: Scalar>() {
+        let mut rng = ChaCha20Rng::seed_from_u64(9);
+        let mut accumulator = FrSignedProductAccumulator::default();
+        let mut expected = F::zero();
+        let scalars = (0..256)
+            .map(|_| rng.gen::<i128>())
+            .chain([i128::MIN, i128::MAX, -1, 0]);
+        for (seed, scalar) in scalars.enumerate() {
+            let value = spread::<F>(seed as u64);
+            accumulator.fmadd_i128(value, scalar);
+            expected += value * F::from_i128(scalar);
+        }
+        assert_eq!(accumulator.reduce(), expected);
+    }
+
+    fn kernel_matches_arkworks<C: Precomputed>() {
+        let mut rng = ChaCha20Rng::seed_from_u64(7);
+        for _ in 0..500 {
+            let a = InnerFr::<C>::rand(&mut rng);
+            let b: u64 = rng.gen();
+            let c: u128 = rng.gen();
+            assert_eq!(mul_u64(a, b), a * InnerFr::<C>::from(b));
+            assert_eq!(mul_u128(a, c), a * InnerFr::<C>::from(c));
+            assert_eq!(from_u64::<C>(b), InnerFr::<C>::from(b));
+            assert_eq!(from_u128::<C>(c), InnerFr::<C>::from(c));
+        }
+        let boundary = PRECOMP_TABLE_SIZE as u64;
+        assert_eq!(
+            from_u64::<C>(boundary - 1),
+            InnerFr::<C>::from(boundary - 1)
+        );
+        assert_eq!(from_u64::<C>(boundary), InnerFr::<C>::from(boundary));
+    }
+
+    fn montgomery_reduce_roundtrip<C: MontConfig<N>>() {
+        let mut rng = ChaCha20Rng::seed_from_u64(8);
+        for _ in 0..200 {
+            let a = InnerFr::<C>::rand(&mut rng);
+            let b = InnerFr::<C>::rand(&mut rng);
+            let mut prod = BigInt::<8>([0u64; 8]);
+            for (i, &ai) in a.0 .0.iter().enumerate() {
+                let mut carry = 0u64;
+                for (j, &bj) in b.0 .0.iter().enumerate() {
+                    prod.0[i + j] = mac_with_carry(prod.0[i + j], ai, bj, &mut carry);
+                }
+                prod.0[i + 4] = carry;
+            }
+            assert_eq!(from_montgomery_reduce::<C, 8>(prod), a * b);
+        }
+    }
+    #[expect(clippy::unwrap_used, reason = "fixture limbs fit the selected width")]
+    fn fixed_limbs<const L: usize>(value: &BigUint) -> BigInt<L> {
+        let mut limbs = value.to_u64_digits();
+        assert!(limbs.len() <= L);
+        limbs.resize(L, 0);
+        BigInt(limbs.try_into().unwrap())
+    }
+
+    fn barrett_boundaries<C: MontConfig<N>>() {
+        let p = BigUint::from_bytes_le(&C::MODULUS.to_bytes_le());
+        let normalized = BigUint::from(1u8) << p.bits();
+        let reciprocal_remainder = (&normalized << 63usize) - &p * C::BARRETT_MU;
+        let twice_p = &p * 2u8;
+        assert!(
+            &normalized * &normalized + reciprocal_remainder * &twice_p < &normalized * &twice_p
+        );
+
+        let radix = BigUint::from(1u8) << 256usize;
+        let upper = &p << 64usize;
+        for boundary in [&p * 2u8, &p * 3u8, &p * 4u8, radix] {
+            for value in [&boundary - 1u8, boundary.clone(), &boundary + 1u8] {
+                let expected = fixed_limbs(&(&value % &p));
+                let wide = fixed_limbs(&value);
+                assert_eq!(barrett_reduce_5_to_4::<C>(wide), expected);
+                if value < &p * 4u8 {
+                    assert_eq!(barrett_cond_subtract::<C>(wide), expected);
+                }
+            }
+        }
+        let value = upper - 1u8;
+        assert_eq!(
+            barrett_reduce_5_to_4::<C>(fixed_limbs(&value)),
+            fixed_limbs(&(&value % &p)),
+        );
+    }
+
+    #[derive(MontConfig)]
+    #[modulus = "115792089237316195423570985008687907853269984665640564039457584007908834671663"]
+    #[generator = "3"]
+    struct Secp256k1FqConfig;
+
+    #[test]
+    fn barrett_without_spare_bits() {
+        barrett_boundaries::<Secp256k1FqConfig>();
+        montgomery_reduce_roundtrip::<Secp256k1FqConfig>();
+    }
+
+    macro_rules! cases {
+        ($ty:ty; $($case:ident),+ $(,)?) => {$(
+            #[test]
+            fn $case() {
+                super::$case::<$ty>();
+            }
+        )+};
+    }
+
+    macro_rules! scalar_tests {
+        ($module:ident, $field:ty, $config:ty) => {
+            mod $module {
+                use super::*;
+                cases!($field;
+                    accumulator_add_matches_fmadd_by_one,
+                    accumulator_repeated_add_reduces_exactly,
+                    small_scalar_accumulator_reduces_signed_terms,
+                    signed_product_accumulator_reduces_and_merges,
+                    signed_product_accumulator_i128_matches_field,
+                );
+                cases!($config;
+                    kernel_matches_arkworks,
+                    montgomery_reduce_roundtrip,
+                    barrett_boundaries,
+                );
+            }
+        };
+    }
+
+    #[cfg(feature = "bls12-381")]
+    use {crate::Bls12381Fr, ark_bls12_381::FrConfig as Bls12381Config};
+    #[cfg(feature = "bn254")]
+    use {crate::Fr, ark_bn254::FrConfig as Bn254Config};
+
+    #[cfg(feature = "bn254")]
+    scalar_tests!(bn254, Fr, Bn254Config);
+    #[cfg(feature = "bls12-381")]
+    scalar_tests!(bls12_381, Bls12381Fr, Bls12381Config);
+}

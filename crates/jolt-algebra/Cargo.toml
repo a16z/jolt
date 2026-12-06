@@ -3,7 +3,7 @@ name = "jolt-algebra"
 version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-description = "Shared field abstractions with BN254 and Solinas backends"
+description = "Shared field abstractions with BN254, BLS12-381, and Solinas backends"
 repository = "https://github.com/a16z/jolt"
 keywords = ["SNARK", "cryptography", "finite-fields", "BN254", "Solinas"]
 categories = ["cryptography"]
@@ -21,6 +21,7 @@ jolt-platform = { workspace = true, optional = true }
 ark-ff = { workspace = true, optional = true }
 ark-serialize = { workspace = true, optional = true }
 ark-bn254 = { workspace = true, features = ["curve"], optional = true }
+ark-bls12-381 = { workspace = true, features = ["curve"], optional = true }
 num-traits = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 allocative = { workspace = true, optional = true }
@@ -33,6 +34,7 @@ thiserror = { workspace = true }
 [features]
 default = ["bn254"]
 bn254 = ["dep:ark-ff", "dep:ark-serialize", "dep:ark-bn254"]
+bls12-381 = ["dep:ark-ff", "dep:ark-serialize", "dep:ark-bls12-381"]
 solinas = []
 binary = []
 asm = []
@@ -97,3 +99,8 @@ required-features = ["solinas", "fp128-proof-linkage"]
 [[example]]
 name = "fp64_production_witness"
 required-features = ["solinas", "fp64-proof-linkage"]
+
+[[bench]]
+name = "prime_field_kernels"
+harness = false
+required-features = ["bn254"]

@@ -509,6 +509,29 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "bls12-381")]
+    #[test]
+    fn bls12_381_codecs_count_their_fields() {
+        use crate::ChallengeCodec;
+        use jolt_field::{Bls12381Fq, Bls12381Fr};
+
+        let r = BigUint::parse_bytes(
+            b"73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001",
+            16,
+        )
+        .unwrap();
+        assert_eq!(big(Bls12381Fr::CHALLENGE_SET_SIZE), r);
+        assert_eq!(Bls12381Fq::CHALLENGE_SET_SIZE, ChallengeSetSize::SATURATED);
+        assert_eq!(
+            grind_bits_for_loss(u64::MAX, Bls12381Fr::CHALLENGE_SET_SIZE, 192),
+            Ok(2)
+        );
+        assert_eq!(
+            grind_bits_for_loss(u64::MAX, Bls12381Fq::CHALLENGE_SET_SIZE, 192),
+            Ok(0)
+        );
+    }
+
     /// fp128 challenges are priced at the full order `p = 2^128 − 275`: a
     /// loss factor that is not a power of two needs `⌈log₂ L⌉` bits.
     #[cfg(feature = "solinas")]
