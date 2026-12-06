@@ -751,6 +751,8 @@ fn expand(input: DeriveInput) -> SynResult<TokenStream2> {
         /// [`Self::derive_opening_points`] at the reduced point, then the
         /// [`Self::expected_final_claim`] equality check (attributed to `stage`
         /// on mismatch). Returns the produced opening points.
+        /// An empty batch still requires a declared degree that the transcript
+        /// can support at the sumcheck security target.
         #[expect(
             clippy::too_many_arguments,
             reason = "the composed tail threads every per-stage aggregate once"
@@ -778,6 +780,9 @@ fn expand(input: DeriveInput) -> SynResult<TokenStream2> {
                 challenges,
                 claims,
                 |degrees, claimed_sum, transcript| {
+                    if degrees.num_rounds() == 0 {
+                        ::jolt_sumcheck::round_pow_bits::<#f, __T>(degrees.max_degree())?;
+                    }
                     proof.verify_compressed_scheduled(degrees, claimed_sum, transcript)
                 },
                 transcript,
