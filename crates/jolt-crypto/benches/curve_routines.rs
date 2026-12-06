@@ -1,0 +1,374 @@
+//! Run with `RAYON_NUM_THREADS=4 cargo bench -p jolt-crypto --features bls12-381 --bench curve_routines`.
+use std::hint::black_box;
+use std::time::{Duration, Instant};
+
+use ark_bls12_381 as bls;
+use ark_bn254 as bn;
+use ark_ec::{AdditiveGroup, CurveGroup};
+use ark_std::UniformRand;
+use jolt_crypto::ec::{bls12_381, bn254};
+use jolt_crypto::Bn254G1;
+use jolt_optimizations as production;
+use rand_chacha::ChaCha20Rng;
+use rand_core::SeedableRng;
+use rayon::prelude::*;
+
+const SAMPLES: usize = 7;
+
+fn measure<A, R>(setup: impl Fn() -> A, run: impl Fn(A) -> R) -> impl FnMut() -> Duration {
+    move || {
+        let input = black_box(setup());
+        let start = Instant::now();
+        let result = black_box(run(input));
+        let elapsed = start.elapsed();
+        drop(result);
+        elapsed
+    }
+}
+
+// Interleave the implementations so each sees the same process and thermal state.
+#[expect(
+    clippy::print_stdout,
+    reason = "the benchmark reports each timed comparison"
+)]
+fn compare<const N: usize>(name: &str, size: usize, mut runs: [&mut dyn FnMut() -> Duration; N]) {
+    let mut samples = [[Duration::ZERO; SAMPLES]; N];
+    for run in &mut runs {
+        let _ = run();
+    }
+    for round in 0..SAMPLES {
+        for (run, times) in runs.iter_mut().zip(&mut samples) {
+            times[round] = run();
+        }
+    }
+    let ms = samples.map(|mut times| {
+        times.sort_unstable();
+        times[SAMPLES / 2].as_secs_f64() * 1e3
+    });
+    let [bn, bn_plain, bls, bls_plain, ..] = ms.as_slice() else {
+        unreachable!("each comparison includes both curves and baselines");
+    };
+    let bn_speedup = bn_plain / bn;
+    let bls_speedup = bls_plain / bls;
+    let ratio = bls_speedup / bn_speedup;
+    let vendored = ms.get(4).map_or(String::new(), |ms| format!("{ms:.3}"));
+    println!(
+        "{name:27} {size:5} {bn:10.3} {bn_plain:10.3} {bls:10.3} {bls_plain:10.3}          {bn_speedup:6.2} {bls_speedup:6.2} {ratio:6.2} {vendored:>10}"
+    );
+}
+
+fn scalar_routines(size: usize, rng: &mut ChaCha20Rng) {
+    use bls12_381::glv as candidate;
+    use bn254::glv as vendored;
+
+    let bn_scalars: Vec<_> = (0..size).map(|_| bn::Fr::rand(rng)).collect();
+    let bls_scalars: Vec<_> = (0..size).map(|_| bls::Fr::rand(rng)).collect();
+    let bn_scalar = bn_scalars[0];
+    let bls_scalar = bls_scalars[0];
+    let bn_g1: Vec<_> = (0..size)
+        .map(|_| bn::G1Projective::rand(rng).double())
+        .collect();
+    let bls_g1: Vec<_> = (0..size)
+        .map(|_| bls::G1Projective::rand(rng).double())
+        .collect();
+    let bn_g2: Vec<_> = (0..size)
+        .map(|_| bn::G2Projective::rand(rng).double())
+        .collect();
+    let bls_g2: Vec<_> = (0..size)
+        .map(|_| bls::G2Projective::rand(rng).double())
+        .collect();
+
+    compare(
+        "fixed_base_vector_msm_g1",
+        size,
+        [
+            &mut measure(
+                || (),
+                |()| production::fixed_base_vector_msm_g1(&bn_g1[0], &bn_scalars),
+            ),
+            &mut measure(
+                || (),
+                |()| {
+                    bn_scalars
+                        .par_iter()
+                        .map(|&s| bn_g1[0] * s)
+                        .collect::<Vec<_>>()
+                },
+            ),
+            &mut measure(
+                || (),
+                |()| candidate::fixed_base_vector_msm_g1(&bls_g1[0], &bls_scalars),
+            ),
+            &mut measure(
+                || (),
+                |()| {
+                    bls_scalars
+                        .par_iter()
+                        .map(|&s| bls_g1[0] * s)
+                        .collect::<Vec<_>>()
+                },
+            ),
+            &mut measure(
+                || (),
+                |()| vendored::glv_two::fixed_base_vector_msm_g1(&bn_g1[0], &bn_scalars),
+            ),
+        ],
+    );
+
+    macro_rules! update {
+        ($name:literal, $bn:expr, $bls:expr, $production:path, $candidate:path, $vendored:path, $plain:expr) => {{
+            let bn_addends = &$bn[..];
+            let bls_addends = &$bls[..];
+            let bn_inputs = || $bn.iter().rev().copied().collect::<Vec<_>>();
+            let bls_inputs = || $bls.iter().rev().copied().collect::<Vec<_>>();
+            compare(
+                $name,
+                size,
+                [
+                    &mut measure(bn_inputs, |mut v| {
+                        $production(&mut v, bn_addends, bn_scalar);
+                        v
+                    }),
+                    &mut measure(bn_inputs, |mut v| {
+                        v.par_iter_mut()
+                            .zip(bn_addends)
+                            .for_each(|(v, &a)| *v = $plain(*v, a, bn_scalar));
+                        v
+                    }),
+                    &mut measure(bls_inputs, |mut v| {
+                        $candidate(&mut v, bls_addends, bls_scalar);
+                        v
+                    }),
+                    &mut measure(bls_inputs, |mut v| {
+                        v.par_iter_mut()
+                            .zip(bls_addends)
+                            .for_each(|(v, &a)| *v = $plain(*v, a, bls_scalar));
+                        v
+                    }),
+                    &mut measure(bn_inputs, |mut v| {
+                        $vendored(&mut v, bn_addends, bn_scalar);
+                        v
+                    }),
+                ],
+            );
+        }};
+    }
+    update!(
+        "vector_add_scalar_mul_g1",
+        bn_g1,
+        bls_g1,
+        production::vector_add_scalar_mul_g1_online,
+        candidate::vector_add_scalar_mul_g1_online,
+        vendored::dory_g1::vector_add_scalar_mul_g1_online,
+        |v, a, s| v + a * s
+    );
+    update!(
+        "vector_scalar_mul_add_g1",
+        bn_g1,
+        bls_g1,
+        bn_gamma_g1,
+        bls_gamma_g1,
+        vendored_gamma_g1,
+        |v, a, s| v * s + a
+    );
+    update!(
+        "vector_add_scalar_mul_g2",
+        bn_g2,
+        bls_g2,
+        production::vector_add_scalar_mul_g2_online,
+        candidate::vector_add_scalar_mul_g2_online,
+        vendored::dory_g2::vector_add_scalar_mul_g2_online,
+        |v, a, s| v + a * s
+    );
+    update!(
+        "vector_scalar_mul_add_g2",
+        bn_g2,
+        bls_g2,
+        bn_gamma_g2,
+        bls_gamma_g2,
+        vendored_gamma_g2,
+        |v, a, s| v * s + a
+    );
+
+    compare(
+        "glv_four_scalar_mul",
+        size,
+        [
+            &mut measure(
+                || (),
+                |()| production::glv_four_scalar_mul_online(bn_scalar, &bn_g2),
+            ),
+            &mut measure(
+                || (),
+                |()| bn_g2.par_iter().map(|&p| p * bn_scalar).collect::<Vec<_>>(),
+            ),
+            &mut measure(
+                || (),
+                |()| candidate::glv_four_scalar_mul_online(bls_scalar, &bls_g2),
+            ),
+            &mut measure(
+                || (),
+                |()| {
+                    bls_g2
+                        .par_iter()
+                        .map(|&p| p * bls_scalar)
+                        .collect::<Vec<_>>()
+                },
+            ),
+            &mut measure(
+                || (),
+                |()| vendored::glv_four::glv_four_scalar_mul_online(bn_scalar, &bn_g2),
+            ),
+        ],
+    );
+}
+
+macro_rules! gamma_adapters {
+    ($point:ident; $(($name:ident, $curve:ident, $routine:path)),+ $(,)?) => {
+        $(fn $name(v: &mut [$curve::$point], addends: &[$curve::$point], scalar: $curve::Fr) {
+            $routine(v, scalar, addends);
+        })+
+    };
+}
+gamma_adapters!(G1Projective;
+    (bn_gamma_g1, bn, production::vector_scalar_mul_add_gamma_g1_online),
+    (bls_gamma_g1, bls, bls12_381::glv::vector_scalar_mul_add_gamma_g1_online),
+    (vendored_gamma_g1, bn, bn254::glv::dory_g1::vector_scalar_mul_add_gamma_g1_online),
+);
+gamma_adapters!(G2Projective;
+    (bn_gamma_g2, bn, production::vector_scalar_mul_add_gamma_g2_online),
+    (bls_gamma_g2, bls, bls12_381::glv::vector_scalar_mul_add_gamma_g2_online),
+    (vendored_gamma_g2, bn, bn254::glv::dory_g2::vector_scalar_mul_add_gamma_g2_online),
+);
+
+fn batch_routines(size: usize, rng: &mut ChaCha20Rng) {
+    use bls12_381::batch_addition as candidate;
+    use bn254::batch_addition as bn_prod;
+
+    let bn: Vec<_> = (0..size)
+        .map(|_| bn::G1Projective::rand(rng).double())
+        .collect();
+    let bls: Vec<_> = (0..size)
+        .map(|_| bls::G1Projective::rand(rng).double())
+        .collect();
+    let wrapped: Vec<_> = bn.iter().copied().map(Bn254G1::from).collect();
+    let bn_affine = bn::G1Projective::normalize_batch(&bn);
+    let bls_affine = bls::G1Projective::normalize_batch(&bls);
+    let indices: Vec<_> = (0..size).collect();
+    let sets: Vec<_> = indices.chunks(16).map(<[_]>::to_vec).collect();
+
+    fn sum_affine<G: CurveGroup>(points: &[G::Affine], indices: &[usize]) -> G {
+        indices.iter().fold(G::ZERO, |mut sum, &i| {
+            sum += points[i];
+            sum
+        })
+    }
+    fn sum_projective<G: CurveGroup>(points: &[G], indices: &[usize]) -> G {
+        indices.iter().map(|&i| points[i]).sum()
+    }
+
+    compare(
+        "batch_g1_additions",
+        size,
+        [
+            &mut measure(
+                || (),
+                |()| production::batch_g1_additions(&bn_affine, &indices),
+            ),
+            &mut measure(
+                || (),
+                |()| sum_affine::<bn::G1Projective>(&bn_affine, &indices).into_affine(),
+            ),
+            &mut measure(
+                || (),
+                |()| candidate::batch_g1_additions(&bls_affine, &indices),
+            ),
+            &mut measure(
+                || (),
+                |()| sum_affine::<bls::G1Projective>(&bls_affine, &indices).into_affine(),
+            ),
+        ],
+    );
+    compare(
+        "batch_g1_additions_multi",
+        size,
+        [
+            &mut measure(
+                || (),
+                |()| bn_prod::batch_g1_additions_multi(&wrapped, &sets),
+            ),
+            &mut measure(
+                || (),
+                |()| {
+                    sets.iter()
+                        .map(|set| sum_projective(&bn, set))
+                        .collect::<Vec<_>>()
+                },
+            ),
+            &mut measure(|| (), |()| candidate::batch_g1_additions_multi(&bls, &sets)),
+            &mut measure(
+                || (),
+                |()| {
+                    sets.iter()
+                        .map(|set| sum_projective(&bls, set))
+                        .collect::<Vec<_>>()
+                },
+            ),
+        ],
+    );
+    compare(
+        "batch_g1_add_multi_affine",
+        size,
+        [
+            &mut measure(
+                || (),
+                |()| bn_prod::batch_g1_additions_multi_affine(&bn_affine, &sets),
+            ),
+            &mut measure(
+                || (),
+                |()| {
+                    let sums: Vec<_> = sets
+                        .iter()
+                        .map(|set| sum_affine::<bn::G1Projective>(&bn_affine, set))
+                        .collect();
+                    bn::G1Projective::normalize_batch(&sums)
+                },
+            ),
+            &mut measure(
+                || (),
+                |()| candidate::batch_g1_additions_multi_affine(&bls_affine, &sets),
+            ),
+            &mut measure(
+                || (),
+                |()| {
+                    let sums: Vec<_> = sets
+                        .iter()
+                        .map(|set| sum_affine::<bls::G1Projective>(&bls_affine, set))
+                        .collect();
+                    bls::G1Projective::normalize_batch(&sums)
+                },
+            ),
+            &mut measure(
+                || (),
+                |()| production::batch_g1_additions_multi(&bn_affine, &sets),
+            ),
+        ],
+    );
+}
+
+#[expect(
+    clippy::print_stdout,
+    reason = "the benchmark reports its configuration and column labels"
+)]
+fn main() {
+    println!(
+        "Rayon threads: {}. Median of {SAMPLES} samples in milliseconds.",
+        rayon::current_num_threads()
+    );
+    println!("Routine                      Size      BN opt   BN plain    BLS opt  BLS plain   BN x  BLS x  Ratio  BN other");
+    let mut rng = ChaCha20Rng::seed_from_u64(381);
+    for log_size in [10, 12, 14] {
+        scalar_routines(1 << log_size, &mut rng);
+        batch_routines(1 << log_size, &mut rng);
+    }
+}

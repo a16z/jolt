@@ -1,0 +1,133 @@
+use ark_bls12_381::{Fr, G1Affine, G1Projective, G2Projective};
+use ark_ec::{AdditiveGroup, CurveGroup, PrimeGroup};
+use ark_ff::{Field, UniformRand};
+use jolt_crypto::ec::bls12_381::{batch_addition::*, glv::*};
+use rand_chacha::ChaCha20Rng;
+use rand_core::SeedableRng;
+
+fn scalars(rng: &mut ChaCha20Rng) -> Vec<Fr> {
+    let mut power = Fr::ONE;
+    let powers = (0..255).map(|_| {
+        let scalar = power;
+        let _ = power.double_in_place();
+        scalar
+    });
+    [
+        Fr::ZERO,
+        Fr::ONE,
+        -Fr::ONE,
+        Fr::from(2_u64),
+        Fr::from(17_u64),
+    ]
+    .into_iter()
+    .chain(powers)
+    .chain((0..32).map(|_| Fr::rand(rng)))
+    .collect()
+}
+
+#[test]
+fn g1_routines_match_arkworks() {
+    let mut rng = ChaCha20Rng::seed_from_u64(381);
+    let scalars = scalars(&mut rng);
+    let bases = [
+        G1Projective::rand(&mut rng),
+        G1Projective::generator().double(),
+        G1Projective::ZERO,
+    ];
+    let gamma = [
+        G1Projective::ZERO,
+        G1Projective::rand(&mut rng),
+        G1Projective::rand(&mut rng),
+    ];
+
+    for base in bases {
+        let products: Vec<_> = scalars.iter().map(|&scalar| base * scalar).collect();
+        assert_eq!(fixed_base_vector_msm_g1(&base, &scalars), products);
+        assert_eq!(
+            fixed_base_vector_msm_g1(&base, &scalars[..5]),
+            products[..5]
+        );
+    }
+    assert_eq!(
+        fixed_base_vector_msm_g1(&bases[0], &[]),
+        [] as [G1Projective; 0]
+    );
+
+    for scalar in scalars {
+        let expected = std::array::from_fn(|i| bases[i] * scalar + gamma[i]);
+        let mut result = gamma;
+        vector_add_scalar_mul_g1_online(&mut result, &bases, scalar);
+        assert_eq!(result, expected);
+        let mut result = bases;
+        vector_scalar_mul_add_gamma_g1_online(&mut result, scalar, &gamma);
+        assert_eq!(result, expected);
+    }
+}
+
+#[test]
+fn g2_routines_match_arkworks() {
+    let mut rng = ChaCha20Rng::seed_from_u64(382);
+    let scalars = scalars(&mut rng);
+    let bases = [
+        G2Projective::rand(&mut rng),
+        G2Projective::generator().double(),
+        G2Projective::ZERO,
+    ];
+    let gamma = [
+        G2Projective::ZERO,
+        G2Projective::rand(&mut rng),
+        G2Projective::rand(&mut rng),
+    ];
+
+    for scalar in scalars {
+        let products = bases.map(|base| base * scalar);
+        assert_eq!(glv_four_scalar_mul_online(scalar, &bases), products);
+        let expected = std::array::from_fn(|i| products[i] + gamma[i]);
+        let mut result = gamma;
+        vector_add_scalar_mul_g2_online(&mut result, &bases, scalar);
+        assert_eq!(result, expected);
+        let mut result = bases;
+        vector_scalar_mul_add_gamma_g2_online(&mut result, scalar, &gamma);
+        assert_eq!(result, expected);
+    }
+}
+
+#[test]
+fn affine_reductions_match_sequential_sums() {
+    let mut rng = ChaCha20Rng::seed_from_u64(383);
+    let p = G1Projective::rand(&mut rng);
+    let q = G1Projective::rand(&mut rng);
+    let mut bases = vec![p, -p, G1Projective::ZERO, q, -q];
+    bases.extend((0..29).map(|_| G1Projective::rand(&mut rng)));
+    let affines = G1Projective::normalize_batch(&bases);
+    let sets = vec![
+        vec![],
+        vec![0],
+        vec![0, 0],
+        vec![0, 1],
+        vec![2, 3],
+        vec![3, 2],
+        vec![0, 1, 2, 3, 4],
+        vec![0, 3, 0, 3],
+        (5..34).collect(),
+    ];
+
+    let expected: Vec<G1Projective> = sets
+        .iter()
+        .map(|set| set.iter().map(|&i| bases[i]).sum())
+        .collect();
+    assert_eq!(batch_g1_additions_multi(&bases, &sets), expected);
+    let expected: Vec<G1Affine> = G1Projective::normalize_batch(&expected);
+    assert_eq!(batch_g1_additions_multi_affine(&affines, &sets), expected);
+    for (set, expected) in sets.iter().zip(expected) {
+        assert_eq!(batch_g1_additions(&affines, set), expected);
+    }
+    assert_eq!(
+        batch_g1_additions_multi_affine(&affines, &[]),
+        [] as [G1Affine; 0]
+    );
+    assert_eq!(
+        batch_g1_additions_multi(&bases, &[]),
+        [] as [G1Projective; 0]
+    );
+}
