@@ -44,7 +44,7 @@
 //! | [`single`] | `prove_single` and [`verify_single`] — one unbatched instance, compressed or eq-factored |
 //! | [`committed`] | Commitment-backed round messages |
 //! | [`error`] | [`SumcheckError`] variants |
-//! | [`masked`] | [`receive_masked_rounds`] — fixed-width masked rounds a masked verifier records instead of checking |
+//! | [`masked`] | [`receive_masked_rounds`] — fixed-width masked rounds validated for schedule and wire width and recorded for residual lowering |
 //!
 //! # Public API
 //!

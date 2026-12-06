@@ -45,13 +45,16 @@ impl RoundWire {
     ///
     /// # Errors
     ///
+    /// [`SumcheckError::ZeroDegreeBound`] for compressed degree zero, or
     /// [`SumcheckError::DegreeOverflow`] if `degree + 1` overflows.
     pub fn width<F: Field>(self, degree: usize) -> Result<usize, SumcheckError<F>> {
+        let full_width = degree
+            .checked_add(1)
+            .ok_or(SumcheckError::DegreeOverflow { degree })?;
         match self {
-            Self::Compressed => Ok(degree.max(1)),
-            Self::Full => degree
-                .checked_add(1)
-                .ok_or(SumcheckError::DegreeOverflow { degree }),
+            Self::Compressed if degree == 0 => Err(SumcheckError::ZeroDegreeBound),
+            Self::Compressed => Ok(degree),
+            Self::Full => Ok(full_width),
         }
     }
 }
@@ -76,15 +79,16 @@ impl<F: Field> BatchedMaskedRounds<F> {
     ///
     /// # Errors
     ///
-    /// [`SumcheckError::WrongNumberOfRounds`] on a round-count mismatch,
-    /// [`SumcheckError::WrongRoundWidth`] on a wire-width mismatch,
-    /// and [`SumcheckError::DegreeOverflow`] if a width overflows.
+    /// [`SumcheckError::ZeroBatchDegree`] or [`SumcheckError::DegreeOverflow`]
+    /// for an invalid schedule. [`SumcheckError::WrongNumberOfRounds`] and
+    /// [`SumcheckError::WrongRoundWidth`] report mismatches with the schedule.
     pub fn try_new(
         rounds: Vec<MaskedRound<F>>,
         batching_coefficients: Vec<F>,
         degrees: DegreeSchedule,
         wire: RoundWire,
     ) -> Result<Self, SumcheckError<F>> {
+        degrees.validate()?;
         if rounds.len() != degrees.num_rounds() {
             return Err(SumcheckError::WrongNumberOfRounds {
                 expected: degrees.num_rounds(),
@@ -166,15 +170,19 @@ impl<F: Field> BatchedMaskedRounds<F> {
     }
 }
 
-/// Reads one masked round per entry of `degrees` through a masked verifier
-/// round channel: `wire`'s width at that degree, the round's proof of work
-/// priced at the degree, then its challenge. Masked proofs reveal no claim
-/// scalar, so nothing is checked here: the round checks become residual rows.
+/// Validates `degrees` before reading one masked round per entry. The channel
+/// checks proof of work at the scheduled degree before drawing the challenge,
+/// and this function checks the returned wire width. Compressed rounds omit
+/// the linear coefficient so the residual reconstruction satisfies the scalar
+/// sumcheck identity by construction; full rounds defer that identity to a
+/// residual check.
 ///
 /// # Errors
 ///
-/// The channel's error on a truncated proof, an exhausted pad schedule, a
-/// rejected proof of work, or a wire of the wrong width.
+/// Returns [`SumcheckError::ZeroBatchDegree`], [`SumcheckError::DegreeOverflow`],
+/// or [`SumcheckError::WrongRoundWidth`] converted to the channel's error type.
+/// Propagates channel errors such as a truncated proof, an exhausted pad
+/// schedule, or a rejected proof of work.
 pub fn receive_masked_rounds<F, C>(
     degrees: &DegreeSchedule,
     wire: RoundWire,
@@ -184,6 +192,7 @@ where
     F: Field,
     C: VerifierRoundChannel<F, Slots = PadSlots>,
 {
+    degrees.validate::<F>()?;
     let mut rounds = Vec::with_capacity(degrees.num_rounds());
     for (round, &degree) in degrees.degrees().iter().enumerate() {
         let width = wire.width::<F>(degree)?;
@@ -212,7 +221,7 @@ where
 }
 
 #[cfg(test)]
-#[expect(clippy::unwrap_used, clippy::indexing_slicing)]
+#[expect(clippy::unwrap_used)]
 mod tests {
     use std::borrow::Cow;
 
@@ -220,15 +229,12 @@ mod tests {
     use jolt_poly::UnivariatePoly;
 
     use super::{receive_masked_rounds, BatchedMaskedRounds, MaskedRound, PadSlots, RoundWire};
-    use crate::round_proof::padded_coefficients;
+    use crate::round_proof::{compressed_wire, padded_coefficients};
     use crate::single::{RoundSpec, VerifierRoundChannel};
     use crate::{DegreeSchedule, MemberDegrees, SumcheckError};
 
     type F = Prime64Offset59;
 
-    /// Lends each round a wire of the width it is asked for (or `short`
-    /// values fewer), places it at the next pad slots, and records the
-    /// specs it was asked to read.
     struct Tape {
         next_slot: usize,
         specs: Vec<RoundSpec>,
@@ -288,12 +294,61 @@ mod tests {
             assert_eq!(tape.specs, expected);
             let starts: Vec<usize> = rounds.iter().map(|round| round.slots.start).collect();
             assert_eq!(starts, [0, widths[0], widths[0] + widths[1]]);
-            assert_eq!(rounds[2].challenge, F::from_u64(102));
             let batch =
                 BatchedMaskedRounds::try_new(rounds, vec![F::from_u64(1)], schedule(), wire)
                     .unwrap();
-            assert_eq!(batch.max_num_vars(), 3);
+            assert_eq!(
+                batch.try_instance_point(2).unwrap(),
+                [101, 102].map(F::from_u64)
+            );
+            assert_eq!(
+                batch.try_instance_point_at(1, 1).unwrap(),
+                [F::from_u64(101)]
+            );
         }
+    }
+
+    #[test]
+    fn masked_rounds_validate_the_schedule_before_reading() {
+        let wire = RoundWire::Compressed;
+        let mut tape = Tape {
+            next_slot: 0,
+            specs: Vec::new(),
+            short: 0,
+        };
+        for degree in [0, usize::MAX] {
+            let schedule = DegreeSchedule::uniform(1, degree);
+            let error = receive_masked_rounds(&schedule, wire, &mut tape).unwrap_err();
+            assert_eq!(tape.specs, []);
+            let round = MaskedRound {
+                wire: vec![F::from_u64(0)],
+                slots: PadSlots { start: 0, len: 1 },
+                challenge: F::from_u64(0),
+            };
+            let batch_error =
+                BatchedMaskedRounds::try_new(vec![round], Vec::new(), schedule, wire).unwrap_err();
+            for error in [error, batch_error] {
+                assert!(matches!(
+                    (degree, error),
+                    (
+                        0,
+                        SumcheckError::ZeroBatchDegree {
+                            max_num_vars: 1,
+                            round: 0
+                        }
+                    ) | (
+                        usize::MAX,
+                        SumcheckError::DegreeOverflow { degree: usize::MAX }
+                    )
+                ));
+            }
+        }
+
+        let schedule = DegreeSchedule::uniform(0, 0);
+        let rounds = receive_masked_rounds(&schedule, wire, &mut tape).unwrap();
+        assert_eq!(tape.specs, []);
+        let batch = BatchedMaskedRounds::try_new(rounds, Vec::new(), schedule, wire).unwrap();
+        assert_eq!(batch.rounds(), []);
     }
 
     #[test]
@@ -349,17 +404,30 @@ mod tests {
     }
 
     #[test]
-    fn padding_ignores_zero_leading_coefficients_like_the_prover() {
+    fn masked_round_encoders_enforce_the_bound_and_fixed_width() {
         let [one, two] = [1, 2].map(F::from_u64);
         let trailing_zero = UnivariatePoly::new(vec![one, two, F::from_u64(0), F::from_u64(0)]);
         assert_eq!(
             padded_coefficients(&trailing_zero, 1).unwrap(),
             vec![one, two]
         );
+        assert!(matches!(
+            compressed_wire(&trailing_zero, 0),
+            Err(SumcheckError::ZeroDegreeBound)
+        ));
         let cubic = UnivariatePoly::new(vec![one, two, F::from_u64(0), two]);
         assert!(matches!(
             padded_coefficients(&cubic, 2),
             Err(SumcheckError::DegreeBoundExceeded { got: 3, max: 2 })
         ));
+        let quadratic = UnivariatePoly::new([2, 5, 7].map(F::from_u64).to_vec());
+        assert_eq!(
+            padded_coefficients(&quadratic, 4).unwrap(),
+            [2, 5, 7, 0, 0].map(F::from_u64)
+        );
+        assert_eq!(
+            compressed_wire(&quadratic, 4).unwrap(),
+            [2, 7, 0, 0].map(F::from_u64)
+        );
     }
 }
