@@ -933,6 +933,8 @@ mod tests {
     #[cfg(all(feature = "prover-entropy", feature = "prover-grinding"))]
     #[test]
     fn public_grinds_record_and_replay_the_same_successor() {
+        use crate::PublicTrialTranscript;
+
         let mut prover = ScriptedTranscript::<ProverState<Keccak>, Parity, _>::from_native_session(
             &session_id(),
             &17u64,
@@ -940,7 +942,11 @@ mod tests {
         );
         let nonce = prover.public_grind(3).unwrap();
         let field_nonce = prover.grind_public_nonce(3).unwrap();
-        assert!(nonce.is_some() && field_nonce.is_some());
+        let trial_nonce = prover.fork().public_grind(3).unwrap();
+        prover
+            .public_trial(|trial| trial.check_submitted_public_grind(3, trial_nonce))
+            .unwrap();
+        assert!(nonce.is_some() && field_nonce.is_some() && trial_nonce.is_some());
         assert!(prover.narg_string().is_empty());
         assert_eq!(
             prover
@@ -948,7 +954,7 @@ mod tests {
                 .iter()
                 .map(|grind| grind.nonce)
                 .collect::<Vec<_>>(),
-            [nonce, field_nonce]
+            [nonce, field_nonce, trial_nonce]
         );
 
         let native = VerifierState::<Keccak>::new(&session_id(), &17u64, prover.narg_string());
@@ -957,6 +963,7 @@ mod tests {
         verifier
             .check_submitted_public_grind(3, field_nonce)
             .unwrap();
+        verifier.check_public_grind(3, trial_nonce).unwrap();
         assert_eq!(verifier.events(), prover.events());
         assert_eq!(
             verifier
@@ -964,7 +971,7 @@ mod tests {
                 .iter()
                 .map(|grind| (grind.event, grind.bits, grind.nonce))
                 .collect::<Vec<_>>(),
-            [(0, 3, nonce), (2, 3, field_nonce)]
+            [(0, 3, nonce), (2, 3, field_nonce), (4, 3, trial_nonce)]
         );
         verifier.check_eof().unwrap();
 

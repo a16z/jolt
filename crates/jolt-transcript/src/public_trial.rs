@@ -1,4 +1,6 @@
 use std::mem;
+#[cfg(feature = "test-utils")]
+use std::panic::Location;
 
 use spongefish::{DuplexSpongeInit, Encoding, ProverState, VerificationError};
 
@@ -90,6 +92,16 @@ where
 }
 
 impl<T: Sealed> Sealed for PublicTrial<'_, T> {
+    #[cfg(feature = "test-utils")]
+    fn record_public_grind(
+        &mut self,
+        bits: u32,
+        nonce: Option<u64>,
+        caller: &'static Location<'static>,
+    ) {
+        self.0.record_public_grind(bits, nonce, caller);
+    }
+
     fn absorb<M: Encoding + ?Sized>(&mut self, message: &M) {
         self.0.absorb(message);
     }
