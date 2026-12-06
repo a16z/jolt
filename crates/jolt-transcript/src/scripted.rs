@@ -52,7 +52,7 @@ pub struct RecordedDraw {
     pub caller: &'static Location<'static>,
 }
 
-/// A proof-of-work step attempted through the NARG string.
+/// A proof-of-work step observed by the transcript.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordedGrind {
     /// Position in [`ScriptedTranscript::events`] immediately before the grind.
@@ -412,11 +412,16 @@ where
     }
 
     #[cfg(all(feature = "prover-grinding", feature = "parallel"))]
+    #[track_caller]
     fn grind_public_nonce_with_workers(
         &mut self,
         bits: u32,
     ) -> Option<Result<Option<u64>, VerificationError>> {
-        self.inner.grind_public_nonce_with_workers(bits)
+        let result = self.inner.grind_public_nonce_with_workers(bits)?;
+        if let Ok(nonce) = result {
+            self.record_grind(bits, nonce, Location::caller());
+        }
+        Some(result)
     }
 }
 
@@ -495,8 +500,11 @@ impl<T: ProverTranscript, F, S: Script<F>> ProverTranscript for ScriptedTranscri
     }
 
     #[cfg(feature = "prover-grinding")]
+    #[track_caller]
     fn public_grind(&mut self, bits: u32) -> Result<Option<u64>, VerificationError> {
-        self.inner.public_grind(bits)
+        let nonce = self.inner.public_grind(bits)?;
+        self.record_grind(bits, nonce, Location::caller());
+        Ok(nonce)
     }
 }
 
@@ -901,6 +909,29 @@ mod tests {
         assert_eq!(verifier.events().len(), 1);
         assert_eq!(verifier.draws().len(), 2);
         assert!(verifier.check_eof().is_err());
+    }
+
+    // keep: (d) native replay preserves public proof-of-work effects.
+    #[cfg(all(feature = "prover-entropy", feature = "prover-grinding"))]
+    #[test]
+    fn public_grinds_record_and_replay_the_same_successor() {
+        let mut prover = ScriptedTranscript::<ProverState<Keccak>, Parity, _>::from_native_session(
+            &session_id(),
+            &17u64,
+            KeepChallenges,
+        );
+        let nonce = prover.public_grind(3).unwrap();
+        let field_nonce = prover.grind_public_nonce(3).unwrap();
+        assert!(nonce.is_some() && field_nonce.is_some());
+        assert!(prover.narg_string().is_empty());
+        assert_eq!(
+            prover.grinds().iter().map(|grind| grind.nonce).collect::<Vec<_>>(),
+            [nonce, field_nonce]
+        );
+
+        let fork = prover.fork();
+        let expected = prover.into_inner().verifier_message::<[u8; 32]>();
+        assert_eq!(fork.into_inner().verifier_message::<[u8; 32]>(), expected);
     }
 
     #[cfg(all(feature = "prover-entropy", feature = "prover-grinding"))]
