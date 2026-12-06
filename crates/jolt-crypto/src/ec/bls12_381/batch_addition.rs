@@ -1,8 +1,12 @@
-//! Affine tree reductions sharing a Montgomery batch inversion per level.
+//! Affine tree reductions using Montgomery batch inversion at each level.
 
 use ark_bls12_381::{Fq, G1Affine, G1Projective};
 use ark_ec::CurveGroup;
+#[cfg(feature = "parallel")]
+use ark_ff::fields::serial_batch_inversion_and_mul;
 use ark_ff::{batch_inversion, AdditiveGroup, Field, Zero};
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 
 /// Sums the affine points selected by `indices`. Each index must be in bounds.
 /// Repeated indices and identity points are supported.
@@ -52,17 +56,18 @@ fn reduce(bases: &[G1Affine], indices_sets: &[impl AsRef<[usize]>]) -> Vec<G1Aff
             start..points.len()
         })
         .collect();
-    let mut denominators = Vec::with_capacity(total / 2);
+    #[cfg(feature = "parallel")]
+    if let [set] = sets.as_mut_slice() {
+        reduce_wide_levels(&mut points);
+        set.end = points.len();
+    }
+    let mut denominators = Vec::with_capacity(points.len() / 2);
 
     loop {
         denominators.clear();
         for set in &sets {
             for &[a, b] in points[set.clone()].as_chunks::<2>().0 {
-                denominators.push(if a.x == b.x && a.y == b.y {
-                    a.y.double()
-                } else {
-                    b.x - a.x
-                });
+                denominators.push(denominator(a, b));
             }
         }
         if denominators.is_empty() {
@@ -98,6 +103,52 @@ fn reduce(bases: &[G1Affine], indices_sets: &[impl AsRef<[usize]>]) -> Vec<G1Aff
             }
         })
         .collect()
+}
+
+#[cfg(feature = "parallel")]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "both scratch buffers start large enough for the first level and each next level has fewer pairs"
+)]
+fn reduce_wide_levels(points: &mut Vec<G1Affine>) {
+    const PAIRS_PER_CHUNK: usize = 512;
+    const MIN_PARALLEL_PAIRS: usize = 2 * PAIRS_PER_CHUNK;
+
+    if points.len() / 2 < MIN_PARALLEL_PAIRS {
+        return;
+    }
+    let mut next = vec![G1Affine::identity(); points.len().div_ceil(2)];
+    let mut denominators = vec![Fq::ZERO; points.len() / 2];
+    while points.len() / 2 >= MIN_PARALLEL_PAIRS {
+        let (pairs, tail) = points.as_chunks::<2>();
+        let pair_count = pairs.len();
+        // Each worker can invert its own block and write disjoint outputs.
+        // The second point buffer keeps these writes clear of unread pairs.
+        pairs
+            .par_chunks(PAIRS_PER_CHUNK)
+            .zip(denominators[..pair_count].par_chunks_mut(PAIRS_PER_CHUNK))
+            .zip(next[..pair_count].par_chunks_mut(PAIRS_PER_CHUNK))
+            .for_each(|((pairs, inverses), sums)| {
+                for (&[a, b], inverse) in pairs.iter().zip(&mut *inverses) {
+                    *inverse = denominator(a, b);
+                }
+                serial_batch_inversion_and_mul(inverses, &Fq::ONE);
+                for ((&[a, b], &inverse), sum) in pairs.iter().zip(&*inverses).zip(sums) {
+                    *sum = add_affine(a, b, inverse);
+                }
+            });
+        next.truncate(pair_count);
+        next.extend_from_slice(tail);
+        std::mem::swap(points, &mut next);
+    }
+}
+
+fn denominator(a: G1Affine, b: G1Affine) -> Fq {
+    if a.x == b.x && a.y == b.y {
+        a.y.double()
+    } else {
+        b.x - a.x
+    }
 }
 
 fn add_affine(a: G1Affine, b: G1Affine, inverse: Fq) -> G1Affine {

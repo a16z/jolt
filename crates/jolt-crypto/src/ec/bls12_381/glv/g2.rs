@@ -1,7 +1,7 @@
 use ark_bls12_381::{Fq, Fq2, Fr, G2Projective};
-use ark_ec::AdditiveGroup;
+use ark_ec::{AdditiveGroup, PrimeGroup};
 use ark_ff::{Field, MontFp};
-use ark_std::{cfg_iter, cfg_iter_mut, Zero};
+use ark_std::{cfg_iter, cfg_iter_mut};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
@@ -35,52 +35,157 @@ fn psi_squared(point: &G2Projective) -> G2Projective {
     G2Projective::new_unchecked(x, -point.y, point.z)
 }
 
-struct JointScalar(Vec<u8>);
+#[derive(Clone, Copy)]
+enum Basis {
+    Point,
+    NegPsi,
+    PsiSquared,
+    NegPsiCubed,
+}
+
+impl Basis {
+    const ALL: [Self; 4] = [
+        Self::Point,
+        Self::NegPsi,
+        Self::PsiSquared,
+        Self::NegPsiCubed,
+    ];
+
+    fn apply(self, point: &G2Projective) -> G2Projective {
+        // psi acts by -RADIX. Negating the odd powers lets us use unsigned digits.
+        match self {
+            Self::Point => *point,
+            Self::NegPsi => -psi(point),
+            Self::PsiSquared => psi_squared(point),
+            Self::NegPsiCubed => -psi_squared(&psi(point)),
+        }
+    }
+}
+
+enum JointScalar {
+    Zero,
+    Single(Basis, u64),
+    Joint(JointSchedule),
+}
 
 impl JointScalar {
     fn new(scalar: Fr) -> Self {
-        let [a, b, c, d] = radix_digits(scalar);
-        let bits = (a | b | c | d).bit_width();
-        let masks = (0..bits).rev().map(|bit| {
-            let mask = ((a >> bit) & 1)
-                | (((b >> bit) & 1) << 1)
-                | (((c >> bit) & 1) << 2)
-                | (((d >> bit) & 1) << 3);
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "mask contains only four bits"
-            )]
-            let mask = mask as u8;
-            mask
-        });
-        Self(masks.collect())
+        match radix_digits(scalar) {
+            [0, 0, 0, 0] => Self::Zero,
+            [a, 0, 0, 0] => Self::Single(Basis::Point, a),
+            [0, b, 0, 0] => Self::Single(Basis::NegPsi, b),
+            [0, 0, c, 0] => Self::Single(Basis::PsiSquared, c),
+            [0, 0, 0, d] => Self::Single(Basis::NegPsiCubed, d),
+            digits => Self::Joint(JointSchedule::new(digits)),
+        }
     }
 
     fn mul(&self, point: &G2Projective) -> G2Projective {
-        if self.0.is_empty() {
-            return G2Projective::zero();
+        match self {
+            Self::Zero => G2Projective::ZERO,
+            Self::Single(basis, 1) => basis.apply(point),
+            Self::Single(basis, digit) => basis.apply(point).mul_bigint([*digit]),
+            Self::Joint(schedule) => schedule.mul(point),
         }
-        // psi acts by -RADIX. Negating the odd powers lets the table use
-        // unsigned radix digits.
-        let odd = -psi(point);
-        let bases = [*point, odd, psi_squared(point), psi_squared(&odd)];
-        let mut table = [G2Projective::zero(); 16];
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "each iteration writes the second half of a prefix of length 2 * span"
-        )]
-        for (bit, base) in bases.into_iter().enumerate() {
-            let span = 1 << bit;
-            table[span] = base;
-            for index in 1..span {
-                table[span + index] = table[index] + base;
+    }
+}
+
+struct Combination {
+    mask: u8,
+    prefix: u8,
+    remaining: u8,
+}
+
+struct JointSchedule {
+    active: u8,
+    masks: Vec<u8>,
+    combinations: Vec<Combination>,
+}
+
+impl JointSchedule {
+    fn new(digits: [u64; 4]) -> Self {
+        let [a, b, c, d] = digits;
+        let bits = (a | b | c | d).bit_width();
+        let mut needed = 0u16;
+        let masks = (0..bits)
+            .rev()
+            .map(|bit| {
+                let mask = ((a >> bit) & 1)
+                    | (((b >> bit) & 1) << 1)
+                    | (((c >> bit) & 1) << 2)
+                    | (((d >> bit) & 1) << 3);
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "mask contains only four bits"
+                )]
+                let mask = mask as u8;
+                needed |= 1 << mask;
+                mask
+            })
+            .collect();
+
+        let mut active = 0u8;
+        let mut available = 0u16;
+        for (bit, digit) in digits.into_iter().enumerate() {
+            if digit != 0 {
+                let mask = 1 << bit;
+                active |= mask;
+                available |= 1 << mask;
             }
         }
 
-        let mut sum = G2Projective::zero();
-        for &mask in &self.0 {
+        // Reuse a previously built proper subset when possible. Only masks read by
+        // the multiplication are materialized, plus their individual bases.
+        let mut combinations = Vec::new();
+        for mask in 1u8..16 {
+            let entry = 1 << mask;
+            if needed & entry == 0 || available & entry != 0 {
+                continue;
+            }
+            let mut prefix = (mask - 1) & mask;
+            while available & (1 << prefix) == 0 {
+                prefix = (prefix - 1) & mask;
+            }
+            combinations.push(Combination {
+                mask,
+                prefix,
+                remaining: mask ^ prefix,
+            });
+            available |= entry;
+        }
+        Self {
+            active,
+            masks,
+            combinations,
+        }
+    }
+
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "every table index is a four-bit mask"
+    )]
+    fn mul(&self, point: &G2Projective) -> G2Projective {
+        let mut table = [G2Projective::ZERO; 16];
+        for (bit, basis) in Basis::ALL.into_iter().enumerate() {
+            let mask = 1 << bit;
+            if self.active & mask != 0 {
+                table[usize::from(mask)] = basis.apply(point);
+            }
+        }
+        for combination in &self.combinations {
+            let mut sum = table[usize::from(combination.prefix)];
+            let mut remaining = combination.remaining;
+            while remaining != 0 {
+                let mask = remaining.isolate_lowest_one();
+                sum += table[usize::from(mask)];
+                remaining ^= mask;
+            }
+            table[usize::from(combination.mask)] = sum;
+        }
+
+        let mut sum = G2Projective::ZERO;
+        for &mask in &self.masks {
             let _ = sum.double_in_place();
-            #[expect(clippy::indexing_slicing, reason = "each mask contains four bits")]
             if mask != 0 {
                 sum += table[usize::from(mask)];
             }

@@ -14,6 +14,7 @@ use rand_core::SeedableRng;
 use rayon::prelude::*;
 
 const SAMPLES: usize = 7;
+const FOCUSED_SAMPLES: usize = 21;
 
 fn measure<A, R>(setup: impl Fn() -> A, run: impl Fn(A) -> R) -> impl FnMut() -> Duration {
     move || {
@@ -26,24 +27,30 @@ fn measure<A, R>(setup: impl Fn() -> A, run: impl Fn(A) -> R) -> impl FnMut() ->
     }
 }
 
-// Interleave the implementations so each sees the same process and thermal state.
+// Rotate the order to distribute the effects of scheduling and thermal drift.
 #[expect(
     clippy::print_stdout,
     reason = "the benchmark reports each timed comparison"
 )]
-fn compare<const N: usize>(name: &str, size: usize, mut runs: [&mut dyn FnMut() -> Duration; N]) {
-    let mut samples = [[Duration::ZERO; SAMPLES]; N];
+fn compare<const N: usize>(
+    name: &str,
+    size: usize,
+    sample_count: usize,
+    mut runs: [&mut dyn FnMut() -> Duration; N],
+) {
+    let mut samples: [Vec<Duration>; N] = std::array::from_fn(|_| Vec::with_capacity(sample_count));
     for run in &mut runs {
         let _ = run();
     }
-    for round in 0..SAMPLES {
-        for (run, times) in runs.iter_mut().zip(&mut samples) {
-            times[round] = run();
+    for round in 0..sample_count {
+        for offset in 0..N {
+            let index = (round + offset) % N;
+            samples[index].push(runs[index]());
         }
     }
     let ms = samples.map(|mut times| {
         times.sort_unstable();
-        times[SAMPLES / 2].as_secs_f64() * 1e3
+        times[sample_count / 2].as_secs_f64() * 1e3
     });
     let [bn, bn_plain, bls, bls_plain, ..] = ms.as_slice() else {
         unreachable!("each comparison includes both curves and baselines");
@@ -53,8 +60,48 @@ fn compare<const N: usize>(name: &str, size: usize, mut runs: [&mut dyn FnMut() 
     let ratio = bls_speedup / bn_speedup;
     let vendored = ms.get(4).map_or(String::new(), |ms| format!("{ms:.3}"));
     println!(
-        "{name:27} {size:5} {bn:10.3} {bn_plain:10.3} {bls:10.3} {bls_plain:10.3}          {bn_speedup:6.2} {bls_speedup:6.2} {ratio:6.2} {vendored:>10}"
+        "{name:32} {size:5} {bn:10.3} {bn_plain:10.3} {bls:10.3} {bls_plain:10.3}          {bn_speedup:6.2} {bls_speedup:6.2} {ratio:6.2} {vendored:>10}"
     );
+}
+
+macro_rules! update {
+    ($name:expr, $size:expr, $samples:expr, $bn:expr, $bls:expr, $bn_scalar:expr, $bls_scalar:expr, $production:path, $candidate:path, $vendored:path, $plain:expr) => {{
+        let bn_addends = $bn;
+        let bls_addends = $bls;
+        let bn_inputs = || $bn.iter().rev().copied().collect::<Vec<_>>();
+        let bls_inputs = || $bls.iter().rev().copied().collect::<Vec<_>>();
+        compare(
+            $name,
+            $size,
+            $samples,
+            [
+                &mut measure(bn_inputs, |mut v| {
+                    $production(&mut v, bn_addends, $bn_scalar);
+                    v
+                }),
+                &mut measure(bn_inputs, |mut v| {
+                    v.par_iter_mut()
+                        .zip(bn_addends)
+                        .for_each(|(v, &a)| *v = $plain(*v, a, $bn_scalar));
+                    v
+                }),
+                &mut measure(bls_inputs, |mut v| {
+                    $candidate(&mut v, bls_addends, $bls_scalar);
+                    v
+                }),
+                &mut measure(bls_inputs, |mut v| {
+                    v.par_iter_mut()
+                        .zip(bls_addends)
+                        .for_each(|(v, &a)| *v = $plain(*v, a, $bls_scalar));
+                    v
+                }),
+                &mut measure(bn_inputs, |mut v| {
+                    $vendored(&mut v, bn_addends, $bn_scalar);
+                    v
+                }),
+            ],
+        );
+    }};
 }
 
 fn scalar_routines(size: usize, rng: &mut ChaCha20Rng) {
@@ -81,6 +128,7 @@ fn scalar_routines(size: usize, rng: &mut ChaCha20Rng) {
     compare(
         "fixed_base_vector_msm_g1",
         size,
+        SAMPLES,
         [
             &mut measure(
                 || (),
@@ -115,48 +163,14 @@ fn scalar_routines(size: usize, rng: &mut ChaCha20Rng) {
         ],
     );
 
-    macro_rules! update {
-        ($name:literal, $bn:expr, $bls:expr, $production:path, $candidate:path, $vendored:path, $plain:expr) => {{
-            let bn_addends = &$bn[..];
-            let bls_addends = &$bls[..];
-            let bn_inputs = || $bn.iter().rev().copied().collect::<Vec<_>>();
-            let bls_inputs = || $bls.iter().rev().copied().collect::<Vec<_>>();
-            compare(
-                $name,
-                size,
-                [
-                    &mut measure(bn_inputs, |mut v| {
-                        $production(&mut v, bn_addends, bn_scalar);
-                        v
-                    }),
-                    &mut measure(bn_inputs, |mut v| {
-                        v.par_iter_mut()
-                            .zip(bn_addends)
-                            .for_each(|(v, &a)| *v = $plain(*v, a, bn_scalar));
-                        v
-                    }),
-                    &mut measure(bls_inputs, |mut v| {
-                        $candidate(&mut v, bls_addends, bls_scalar);
-                        v
-                    }),
-                    &mut measure(bls_inputs, |mut v| {
-                        v.par_iter_mut()
-                            .zip(bls_addends)
-                            .for_each(|(v, &a)| *v = $plain(*v, a, bls_scalar));
-                        v
-                    }),
-                    &mut measure(bn_inputs, |mut v| {
-                        $vendored(&mut v, bn_addends, bn_scalar);
-                        v
-                    }),
-                ],
-            );
-        }};
-    }
     update!(
         "vector_add_scalar_mul_g1",
-        bn_g1,
-        bls_g1,
+        size,
+        SAMPLES,
+        &bn_g1,
+        &bls_g1,
+        bn_scalar,
+        bls_scalar,
         production::vector_add_scalar_mul_g1_online,
         candidate::vector_add_scalar_mul_g1_online,
         vendored::dory_g1::vector_add_scalar_mul_g1_online,
@@ -164,26 +178,68 @@ fn scalar_routines(size: usize, rng: &mut ChaCha20Rng) {
     );
     update!(
         "vector_scalar_mul_add_g1",
-        bn_g1,
-        bls_g1,
+        size,
+        SAMPLES,
+        &bn_g1,
+        &bls_g1,
+        bn_scalar,
+        bls_scalar,
         bn_gamma_g1,
         bls_gamma_g1,
         vendored_gamma_g1,
         |v, a, s| v * s + a
     );
+    g2_routines(&bn_g2, &bls_g2, bn_scalar, bls_scalar, "");
+    if size == 1 << 12 {
+        for scalar in [1u64, 17] {
+            g2_routines(
+                &bn_g2,
+                &bls_g2,
+                bn::Fr::from(scalar),
+                bls::Fr::from(scalar),
+                &format!(" [{scalar}]"),
+            );
+        }
+    }
+}
+
+fn g2_routines(
+    bn_g2: &[bn::G2Projective],
+    bls_g2: &[bls::G2Projective],
+    bn_scalar: bn::Fr,
+    bls_scalar: bls::Fr,
+    suffix: &str,
+) {
+    use bls12_381::glv as candidate;
+    use bn254::glv as vendored;
+
+    let size = bn_g2.len();
+    let samples = if suffix.is_empty() {
+        SAMPLES
+    } else {
+        FOCUSED_SAMPLES
+    };
     update!(
-        "vector_add_scalar_mul_g2",
+        &format!("vector_add_scalar_mul_g2{suffix}"),
+        size,
+        samples,
         bn_g2,
         bls_g2,
+        bn_scalar,
+        bls_scalar,
         production::vector_add_scalar_mul_g2_online,
         candidate::vector_add_scalar_mul_g2_online,
         vendored::dory_g2::vector_add_scalar_mul_g2_online,
         |v, a, s| v + a * s
     );
     update!(
-        "vector_scalar_mul_add_g2",
+        &format!("vector_scalar_mul_add_g2{suffix}"),
+        size,
+        samples,
         bn_g2,
         bls_g2,
+        bn_scalar,
+        bls_scalar,
         bn_gamma_g2,
         bls_gamma_g2,
         vendored_gamma_g2,
@@ -191,12 +247,13 @@ fn scalar_routines(size: usize, rng: &mut ChaCha20Rng) {
     );
 
     compare(
-        "glv_four_scalar_mul",
+        &format!("glv_four_scalar_mul{suffix}"),
         size,
+        samples,
         [
             &mut measure(
                 || (),
-                |()| production::glv_four_scalar_mul_online(bn_scalar, &bn_g2),
+                |()| production::glv_four_scalar_mul_online(bn_scalar, bn_g2),
             ),
             &mut measure(
                 || (),
@@ -204,7 +261,7 @@ fn scalar_routines(size: usize, rng: &mut ChaCha20Rng) {
             ),
             &mut measure(
                 || (),
-                |()| candidate::glv_four_scalar_mul_online(bls_scalar, &bls_g2),
+                |()| candidate::glv_four_scalar_mul_online(bls_scalar, bls_g2),
             ),
             &mut measure(
                 || (),
@@ -217,7 +274,7 @@ fn scalar_routines(size: usize, rng: &mut ChaCha20Rng) {
             ),
             &mut measure(
                 || (),
-                |()| vendored::glv_four::glv_four_scalar_mul_online(bn_scalar, &bn_g2),
+                |()| vendored::glv_four::glv_four_scalar_mul_online(bn_scalar, bn_g2),
             ),
         ],
     );
@@ -270,6 +327,11 @@ fn batch_routines(size: usize, rng: &mut ChaCha20Rng) {
     compare(
         "batch_g1_additions",
         size,
+        if size == 1 << 14 {
+            FOCUSED_SAMPLES
+        } else {
+            SAMPLES
+        },
         [
             &mut measure(
                 || (),
@@ -292,6 +354,7 @@ fn batch_routines(size: usize, rng: &mut ChaCha20Rng) {
     compare(
         "batch_g1_additions_multi",
         size,
+        SAMPLES,
         [
             &mut measure(
                 || (),
@@ -319,6 +382,7 @@ fn batch_routines(size: usize, rng: &mut ChaCha20Rng) {
     compare(
         "batch_g1_add_multi_affine",
         size,
+        SAMPLES,
         [
             &mut measure(
                 || (),
@@ -362,10 +426,10 @@ fn batch_routines(size: usize, rng: &mut ChaCha20Rng) {
 )]
 fn main() {
     println!(
-        "Rayon threads: {}. Median of {SAMPLES} samples in milliseconds.",
+        "Rayon threads: {}. Median of {SAMPLES} samples in milliseconds ({FOCUSED_SAMPLES} for sparse scalars and the largest single-set sum).",
         rayon::current_num_threads()
     );
-    println!("Routine                      Size      BN opt   BN plain    BLS opt  BLS plain   BN x  BLS x  Ratio  BN other");
+    println!("Routine                           Size      BN opt   BN plain    BLS opt  BLS plain   BN x  BLS x  Ratio  BN other");
     let mut rng = ChaCha20Rng::seed_from_u64(381);
     for log_size in [10, 12, 14] {
         scalar_routines(1 << log_size, &mut rng);

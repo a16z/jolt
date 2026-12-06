@@ -3,7 +3,7 @@
 use std::sync::OnceLock;
 
 use ark_bls12_381::{Fr, G1Projective, G2Projective};
-use ark_ec::AdditiveGroup;
+use ark_ec::{AdditiveGroup, AffineRepr, CurveGroup};
 use ark_ff::{PrimeField, UniformRand};
 use jolt_crypto::ec::bls12_381::glv::{fixed_base_vector_msm_g1, glv_four_scalar_mul_online};
 use libfuzzer_sys::fuzz_target;
@@ -28,7 +28,7 @@ fn bases() -> &'static (G1Projective, [G2Projective; 4]) {
 
 fuzz_target!(|data: &[u8]| {
     const SCALAR_BYTES: usize = 32;
-    const MAX_SCALARS: usize = 64;
+    const MAX_SCALARS: usize = 65;
 
     let scalars: Vec<_> = data
         .chunks_exact(SCALAR_BYTES)
@@ -39,7 +39,11 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let (base, points) = bases();
-    let expected: Vec<_> = scalars.iter().map(|&scalar| *base * scalar).collect();
+    let affine = base.into_affine();
+    let expected: Vec<_> = scalars
+        .iter()
+        .map(|scalar| affine.mul_bigint(scalar.into_bigint()))
+        .collect();
     assert_eq!(fixed_base_vector_msm_g1(base, &scalars), expected);
     assert_eq!(
         glv_four_scalar_mul_online(first, points),

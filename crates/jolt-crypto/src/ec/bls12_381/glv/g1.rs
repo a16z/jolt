@@ -10,6 +10,25 @@ use super::scalar::g1_digits;
 const NAF_WIDTH: u32 = 4;
 const NAF_ODD_MULTIPLES: usize = 1 << (NAF_WIDTH - 2);
 
+struct NafTable {
+    odd: [G1Projective; NAF_ODD_MULTIPLES],
+    endo: [G1Projective; NAF_ODD_MULTIPLES],
+}
+
+impl NafTable {
+    fn new(point: G1Projective) -> Self {
+        let twice = point.double();
+        let mut odd = [point; NAF_ODD_MULTIPLES];
+        let mut multiple = point;
+        for entry in odd.iter_mut().skip(1) {
+            multiple += twice;
+            *entry = multiple;
+        }
+        let endo = odd.map(|p| G1Config::endomorphism(&p));
+        Self { odd, endo }
+    }
+}
+
 // Share the joint width-4 NAF schedule across all bases in a Dory round.
 struct JointScalar(Vec<(u32, i8, i8)>);
 
@@ -44,27 +63,25 @@ impl JointScalar {
         digit
     }
 
-    fn mul(&self, point: G1Projective) -> G1Projective {
+    fn mul_point(&self, point: G1Projective) -> G1Projective {
+        if self.0.is_empty() {
+            return G1Projective::zero();
+        }
+        self.mul(&NafTable::new(point))
+    }
+
+    fn mul(&self, table: &NafTable) -> G1Projective {
         let Some(&(highest, ..)) = self.0.last() else {
             return G1Projective::zero();
         };
-        let twice = point.double();
-        let mut odd = point;
-        let table: [G1Projective; NAF_ODD_MULTIPLES] = core::array::from_fn(|_| {
-            let next = odd;
-            odd += twice;
-            next
-        });
-        let endo = table.map(|p| G1Config::endomorphism(&p));
-
         let mut sum = G1Projective::zero();
         let mut previous = highest;
         for &(bit, a, b) in self.0.iter().rev() {
             for _ in bit..previous {
                 let _ = sum.double_in_place();
             }
-            Self::add_digit(&mut sum, &table, a);
-            Self::add_digit(&mut sum, &endo, b);
+            Self::add_digit(&mut sum, &table.odd, a);
+            Self::add_digit(&mut sum, &table.endo, b);
             previous = bit;
         }
         for _ in 0..previous {
@@ -96,7 +113,7 @@ pub fn vector_add_scalar_mul_g1_online(
     cfg_iter_mut!(v)
         .zip(cfg_iter!(generators))
         .for_each(|(v, &base)| {
-            *v += scalar.mul(base);
+            *v += scalar.mul_point(base);
         });
 }
 
@@ -111,7 +128,7 @@ pub fn vector_scalar_mul_add_gamma_g1_online(
     cfg_iter_mut!(v)
         .zip(cfg_iter!(gamma))
         .for_each(|(v, &gamma)| {
-            *v = scalar.mul(*v) + gamma;
+            *v = scalar.mul_point(*v) + gamma;
         });
 }
 
@@ -188,9 +205,13 @@ impl FixedBase {
 
 /// Returns `base * scalars[i]` in input order, sharing the fixed-base table.
 pub fn fixed_base_vector_msm_g1(base: &G1Projective, scalars: &[Fr]) -> Vec<G1Projective> {
+    if scalars.is_empty() {
+        return Vec::new();
+    }
     if scalars.len() < FIXED_MAGNITUDES {
+        let table = NafTable::new(*base);
         return cfg_iter!(scalars)
-            .map(|&scalar| JointScalar::new(scalar).mul(*base))
+            .map(|&scalar| JointScalar::new(scalar).mul(&table))
             .collect();
     }
     let fixed = FixedBase::new(*base);

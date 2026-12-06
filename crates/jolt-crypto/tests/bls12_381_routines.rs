@@ -1,6 +1,6 @@
 use ark_bls12_381::{Fr, G1Affine, G1Projective, G2Projective};
-use ark_ec::{AdditiveGroup, CurveGroup, PrimeGroup};
-use ark_ff::{Field, UniformRand};
+use ark_ec::{AdditiveGroup, AffineRepr, CurveGroup, PrimeGroup};
+use ark_ff::{Field, PrimeField, UniformRand};
 use jolt_crypto::ec::bls12_381::{batch_addition::*, glv::*};
 use rand_chacha::ChaCha20Rng;
 use rand_core::SeedableRng;
@@ -40,13 +40,24 @@ fn g1_routines_match_arkworks() {
         G1Projective::rand(&mut rng),
     ];
 
-    for base in bases {
-        let products: Vec<_> = scalars.iter().map(|&scalar| base * scalar).collect();
+    let affines = bases.map(CurveGroup::into_affine);
+    for (base, affine) in bases.into_iter().zip(affines) {
+        let products: Vec<_> = scalars
+            .iter()
+            .map(|scalar| affine.mul_bigint(scalar.into_bigint()))
+            .collect();
         assert_eq!(fixed_base_vector_msm_g1(&base, &scalars), products);
         assert_eq!(
             fixed_base_vector_msm_g1(&base, &scalars[..5]),
             products[..5]
         );
+        for len in [63, 64, 65] {
+            let scalars = &scalars[scalars.len() - len..];
+            assert_eq!(
+                fixed_base_vector_msm_g1(&base, scalars),
+                products[products.len() - len..]
+            );
+        }
     }
     assert_eq!(
         fixed_base_vector_msm_g1(&bases[0], &[]),
@@ -54,7 +65,8 @@ fn g1_routines_match_arkworks() {
     );
 
     for scalar in scalars {
-        let expected = std::array::from_fn(|i| bases[i] * scalar + gamma[i]);
+        let expected =
+            std::array::from_fn(|i| affines[i].mul_bigint(scalar.into_bigint()) + gamma[i]);
         let mut result = gamma;
         vector_add_scalar_mul_g1_online(&mut result, &bases, scalar);
         assert_eq!(result, expected);
@@ -79,7 +91,16 @@ fn g2_routines_match_arkworks() {
         G2Projective::rand(&mut rng),
     ];
 
-    for scalar in scalars {
+    let radix = Fr::from(0xd201_0000_0001_0000_u64);
+    let radix_cases = [
+        radix,
+        radix.square(),
+        radix.square() * radix,
+        radix * Fr::from(17_u64),
+        radix + Fr::ONE,
+        radix.double() + Fr::ONE,
+    ];
+    for scalar in scalars.into_iter().chain(radix_cases) {
         let products = bases.map(|base| base * scalar);
         assert_eq!(glv_four_scalar_mul_online(scalar, &bases), products);
         let expected = std::array::from_fn(|i| products[i] + gamma[i]);
@@ -110,6 +131,11 @@ fn affine_reductions_match_sequential_sums() {
         vec![0, 1, 2, 3, 4],
         vec![0, 3, 0, 3],
         (5..34).collect(),
+        [0, 1, 0, 0, 2, 3, 4, 3, 5]
+            .into_iter()
+            .cycle()
+            .take(8193)
+            .collect(),
     ];
 
     let expected: Vec<G1Projective> = sets
