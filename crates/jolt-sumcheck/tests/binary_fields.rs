@@ -14,7 +14,7 @@ use jolt_sumcheck::{
 };
 use jolt_transcript::{
     prover_transcript, Blake2b512, ChallengeCodec, Encoding, FieldTranscript, PrivateChannel,
-    ProverState, ProverTranscript, ScriptedTranscript, Transcript,
+    ProverState, ProverTranscript, ScriptedTranscript,
 };
 
 const LABEL: &[u8] = b"binary-sumcheck";
