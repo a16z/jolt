@@ -52,7 +52,7 @@ pub struct RecordedDraw {
     pub caller: &'static Location<'static>,
 }
 
-/// A proof-of-work step attempted through the NARG string.
+/// A proof-of-work step observed by the transcript.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordedGrind {
     /// Position in [`ScriptedTranscript::events`] immediately before the grind.
@@ -211,7 +211,7 @@ impl<T, F, S> ScriptedTranscript<T, F, S> {
         &self.draws
     }
 
-    /// NARG proof-of-work attempts, including zero-difficulty calls.
+    /// Proof-of-work attempts, including public and zero-difficulty calls.
     pub fn grinds(&self) -> &[RecordedGrind] {
         &self.grinds
     }
@@ -242,13 +242,22 @@ impl<T, F, S> ScriptedTranscript<T, F, S> {
         self.inner
     }
 
-    fn record_grind(&mut self, bits: u32, nonce: Option<u64>, caller: &'static Location<'static>) {
+    fn record_grind_site(
+        &mut self,
+        bits: u32,
+        nonce: Option<u64>,
+        caller: &'static Location<'static>,
+    ) {
         self.grinds.push(RecordedGrind {
             event: self.events.len(),
             bits,
             nonce,
             caller,
         });
+    }
+
+    fn record_grind(&mut self, bits: u32, nonce: Option<u64>, caller: &'static Location<'static>) {
+        self.record_grind_site(bits, nonce, caller);
         if let Some(nonce) = nonce {
             self.events
                 .push(TranscriptEvent::Absorb(nonce_word(nonce).to_vec()));
@@ -355,6 +364,15 @@ impl<'a, H: DuplexSpongeInterface, F, S> From<ScriptedTranscript<VerifierState<'
 }
 
 impl<T: Sealed, F, S: Script<F>> Sealed for ScriptedTranscript<T, F, S> {
+    fn record_public_grind(
+        &mut self,
+        bits: u32,
+        nonce: Option<u64>,
+        caller: &'static Location<'static>,
+    ) {
+        self.record_grind_site(bits, nonce, caller);
+    }
+
     fn absorb<M: Encoding + ?Sized>(&mut self, message: &M) {
         let mut bytes = message.encode().as_ref().to_vec();
         self.script.absorb_bytes(&mut bytes);
@@ -412,11 +430,16 @@ where
     }
 
     #[cfg(all(feature = "prover-grinding", feature = "parallel"))]
+    #[track_caller]
     fn grind_public_nonce_with_workers(
         &mut self,
         bits: u32,
     ) -> Option<Result<Option<u64>, VerificationError>> {
-        self.inner.grind_public_nonce_with_workers(bits)
+        let result = self.inner.grind_public_nonce_with_workers(bits)?;
+        if let Ok(nonce) = result {
+            self.record_grind(bits, nonce, Location::caller());
+        }
+        Some(result)
     }
 }
 
@@ -495,8 +518,11 @@ impl<T: ProverTranscript, F, S: Script<F>> ProverTranscript for ScriptedTranscri
     }
 
     #[cfg(feature = "prover-grinding")]
+    #[track_caller]
     fn public_grind(&mut self, bits: u32) -> Result<Option<u64>, VerificationError> {
-        self.inner.public_grind(bits)
+        let nonce = self.inner.public_grind(bits)?;
+        self.record_grind(bits, nonce, Location::caller());
+        Ok(nonce)
     }
 }
 
@@ -901,6 +927,57 @@ mod tests {
         assert_eq!(verifier.events().len(), 1);
         assert_eq!(verifier.draws().len(), 2);
         assert!(verifier.check_eof().is_err());
+    }
+
+    // keep: (d) native replay preserves public proof-of-work effects.
+    #[cfg(all(feature = "prover-entropy", feature = "prover-grinding"))]
+    #[test]
+    fn public_grinds_record_and_replay_the_same_successor() {
+        use crate::PublicTrialTranscript;
+
+        let mut prover = ScriptedTranscript::<ProverState<Keccak>, Parity, _>::from_native_session(
+            &session_id(),
+            &17u64,
+            KeepChallenges,
+        );
+        let nonce = prover.public_grind(3).unwrap();
+        let field_nonce = prover.grind_public_nonce(3).unwrap();
+        let trial_nonce = prover.fork().public_grind(3).unwrap();
+        prover
+            .public_trial(|trial| trial.check_submitted_public_grind(3, trial_nonce))
+            .unwrap();
+        assert!(nonce.is_some() && field_nonce.is_some() && trial_nonce.is_some());
+        assert!(prover.narg_string().is_empty());
+        assert_eq!(
+            prover
+                .grinds()
+                .iter()
+                .map(|grind| grind.nonce)
+                .collect::<Vec<_>>(),
+            [nonce, field_nonce, trial_nonce]
+        );
+
+        let native = VerifierState::<Keccak>::new(&session_id(), &17u64, prover.narg_string());
+        let mut verifier = ScriptedTranscript::<_, Parity, _>::scripted_by(native, KeepChallenges);
+        verifier.check_public_grind(3, nonce).unwrap();
+        verifier
+            .check_submitted_public_grind(3, field_nonce)
+            .unwrap();
+        verifier.check_public_grind(3, trial_nonce).unwrap();
+        assert_eq!(verifier.events(), prover.events());
+        assert_eq!(
+            verifier
+                .grinds()
+                .iter()
+                .map(|grind| (grind.event, grind.bits, grind.nonce))
+                .collect::<Vec<_>>(),
+            [(0, 3, nonce), (2, 3, field_nonce), (4, 3, trial_nonce)]
+        );
+        verifier.check_eof().unwrap();
+
+        let fork = prover.fork();
+        let expected = prover.into_inner().verifier_message::<[u8; 32]>();
+        assert_eq!(fork.into_inner().verifier_message::<[u8; 32]>(), expected);
     }
 
     #[cfg(all(feature = "prover-entropy", feature = "prover-grinding"))]

@@ -27,6 +27,9 @@
 //! shorter than a word are zero-padded to one; the padding is injective
 //! because its length follows from the message's own length.
 
+#[cfg(feature = "test-utils")]
+use core::panic::Location;
+
 use jolt_field::Ring;
 use spongefish::{
     DuplexSpongeInit, DuplexSpongeInterface, Encoding, ProverState, Transcript as _,
@@ -44,6 +47,9 @@ use crate::{ChallengeCodec, ChallengeSetSize, UniformBytes};
 use sealed::{Sealed, SealedField};
 
 pub(crate) mod sealed {
+    #[cfg(feature = "test-utils")]
+    use core::panic::Location;
+
     use spongefish::{Encoding, VerificationError};
 
     /// The sponge operations every transcript method is built from.
@@ -66,6 +72,15 @@ pub(crate) mod sealed {
         /// `Ok` when `ok` holds. On failure the verifier also poisons its
         /// state, so later reads and `check_eof` fail.
         fn require(&mut self, ok: bool) -> Result<(), VerificationError>;
+
+        #[cfg(feature = "test-utils")]
+        fn record_public_grind(
+            &mut self,
+            _bits: u32,
+            _nonce: Option<u64>,
+            _caller: &'static Location<'static>,
+        ) {
+        }
 
         #[cfg(all(feature = "test-utils", feature = "prover-grinding"))]
         fn regrind_public(&mut self, _bits: u32) -> Option<Result<(), VerificationError>> {
@@ -187,6 +202,7 @@ pub trait Transcript: Sealed {
     /// `VerificationError` if `bits > MAX_POW_BITS`, if a nonce is missing,
     /// present at `bits == 0` or out of range, or if it fails the check. The
     /// verifier's state is poisoned then, so `check_eof` fails too.
+    #[cfg_attr(feature = "test-utils", track_caller)]
     fn check_public_grind(
         &mut self,
         bits: u32,
@@ -208,11 +224,14 @@ pub trait Transcript: Sealed {
     /// # Errors
     /// Rejects the same invalid difficulties and nonces as the native public
     /// grind check. Failure poisons a verifier transcript.
+    #[cfg_attr(feature = "test-utils", track_caller)]
     fn check_submitted_public_grind(
         &mut self,
         bits: u32,
         nonce: Option<u64>,
     ) -> Result<(), VerificationError> {
+        #[cfg(feature = "test-utils")]
+        self.record_public_grind(bits, nonce, Location::caller());
         let Some(pow) = SpongePow::new(bits) else {
             return self.require(bits == 0 && nonce.is_none());
         };
