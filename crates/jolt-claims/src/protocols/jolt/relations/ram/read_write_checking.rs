@@ -172,26 +172,21 @@ mod tests {
                     fr(2)
                 } else if *id == ram_val() {
                     fr(3)
-                } else if *id == ram_inc() {
-                    fr(5)
                 } else {
-                    panic!("unexpected opening id: {id:?}");
+                    assert_eq!(*id, ram_inc());
+                    fr(5)
                 }
             },
             |id| {
-                if *id == RamReadWriteChallenge::Gamma.into() {
-                    fr(7)
-                } else {
-                    panic!("unexpected challenge id: {id:?}");
-                }
+                assert_eq!(*id, RamReadWriteChallenge::Gamma.into());
+                fr(7)
             },
             |id| {
                 if *id == RamReadWritePublic::WriteProtectedEqCycle.into() {
                     fr(13)
-                } else if *id == RamReadWritePublic::EqCycle.into() {
-                    fr(11)
                 } else {
-                    panic!("unexpected derived id: {id:?}");
+                    assert_eq!(*id, RamReadWritePublic::EqCycle.into());
+                    fr(11)
                 }
             },
         );

@@ -100,21 +100,29 @@ mod tests {
                 challenge: BytecodeReadRafChallenge::Gamma,
                 exponent,
             }) => (0..exponent).fold(Fr::from_u64(1), |power, _| power * gamma),
-            other => panic!("unexpected derived id: {other:?}"),
+            other => {
+                assert_eq!(
+                    other,
+                    JoltDerivedId::BytecodeReadRaf(BytecodeReadRafPublic::Entry),
+                    "unexpected derived id"
+                );
+                Fr::from_u64(0)
+            }
         };
         let output = relation.output_expression::<Fr>().evaluate(
             |id| {
-                (0..3)
-                    .find(|&i| *id == bytecode_ra(i))
-                    .map(|i| ra[i])
-                    .unwrap_or_else(|| panic!("unexpected opening id: {id:?}"))
+                if *id == bytecode_ra(0) {
+                    ra[0]
+                } else if *id == bytecode_ra(1) {
+                    ra[1]
+                } else {
+                    assert_eq!(*id, bytecode_ra(2));
+                    ra[2]
+                }
             },
             |id| {
-                if *id == BytecodeReadRafChallenge::Gamma.into() {
-                    gamma
-                } else {
-                    panic!("unexpected challenge id: {id:?}");
-                }
+                assert_eq!(*id, BytecodeReadRafChallenge::Gamma.into());
+                gamma
             },
             public,
         );
