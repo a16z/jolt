@@ -211,7 +211,7 @@ impl<T, F, S> ScriptedTranscript<T, F, S> {
         &self.draws
     }
 
-    /// NARG proof-of-work attempts, including zero-difficulty calls.
+    /// Proof-of-work attempts, including public and zero-difficulty calls.
     pub fn grinds(&self) -> &[RecordedGrind] {
         &self.grinds
     }
@@ -242,13 +242,22 @@ impl<T, F, S> ScriptedTranscript<T, F, S> {
         self.inner
     }
 
-    fn record_grind(&mut self, bits: u32, nonce: Option<u64>, caller: &'static Location<'static>) {
+    fn record_grind_site(
+        &mut self,
+        bits: u32,
+        nonce: Option<u64>,
+        caller: &'static Location<'static>,
+    ) {
         self.grinds.push(RecordedGrind {
             event: self.events.len(),
             bits,
             nonce,
             caller,
         });
+    }
+
+    fn record_grind(&mut self, bits: u32, nonce: Option<u64>, caller: &'static Location<'static>) {
+        self.record_grind_site(bits, nonce, caller);
         if let Some(nonce) = nonce {
             self.events
                 .push(TranscriptEvent::Absorb(nonce_word(nonce).to_vec()));
@@ -355,6 +364,15 @@ impl<'a, H: DuplexSpongeInterface, F, S> From<ScriptedTranscript<VerifierState<'
 }
 
 impl<T: Sealed, F, S: Script<F>> Sealed for ScriptedTranscript<T, F, S> {
+    fn record_public_grind(
+        &mut self,
+        bits: u32,
+        nonce: Option<u64>,
+        caller: &'static Location<'static>,
+    ) {
+        self.record_grind_site(bits, nonce, caller);
+    }
+
     fn absorb<M: Encoding + ?Sized>(&mut self, message: &M) {
         let mut bytes = message.encode().as_ref().to_vec();
         self.script.absorb_bytes(&mut bytes);
@@ -925,9 +943,30 @@ mod tests {
         assert!(nonce.is_some() && field_nonce.is_some());
         assert!(prover.narg_string().is_empty());
         assert_eq!(
-            prover.grinds().iter().map(|grind| grind.nonce).collect::<Vec<_>>(),
+            prover
+                .grinds()
+                .iter()
+                .map(|grind| grind.nonce)
+                .collect::<Vec<_>>(),
             [nonce, field_nonce]
         );
+
+        let native = VerifierState::<Keccak>::new(&session_id(), &17u64, prover.narg_string());
+        let mut verifier = ScriptedTranscript::<_, Parity, _>::scripted_by(native, KeepChallenges);
+        verifier.check_public_grind(3, nonce).unwrap();
+        verifier
+            .check_submitted_public_grind(3, field_nonce)
+            .unwrap();
+        assert_eq!(verifier.events(), prover.events());
+        assert_eq!(
+            verifier
+                .grinds()
+                .iter()
+                .map(|grind| (grind.event, grind.bits, grind.nonce))
+                .collect::<Vec<_>>(),
+            [(0, 3, nonce), (2, 3, field_nonce)]
+        );
+        verifier.check_eof().unwrap();
 
         let fork = prover.fork();
         let expected = prover.into_inner().verifier_message::<[u8; 32]>();
