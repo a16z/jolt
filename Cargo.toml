@@ -210,12 +210,14 @@ ark-ff = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist
 ark-ec = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
 ark-serialize = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
 
-# Akita consumes jolt-field, jolt-poly, jolt-transcript and, under
-# `ntt-inline`, jolt-inlines-ntt from this Git source. Redirect them to the workspace members so Cargo resolves one shared
-# identity for each: Akita then runs on Jolt's own transcript states.
+# Akita consumes jolt-algebra (starting with Akita #375), jolt-field, jolt-poly,
+# jolt-transcript and, under `ntt-inline`, jolt-inlines-ntt from this Git source.
+# Redirect them to the workspace members so Cargo resolves one shared identity for
+# each: Akita then runs on Jolt's own algebra types and transcript states.
 # jeth's inline crates consume jolt-inlines-sdk from it, and must register
 # with the workspace's tracer.
 [patch."https://github.com/a16z/jolt"]
+jolt-algebra = { path = "crates/jolt-algebra" }
 jolt-field = { path = "crates/jolt-field" }
 jolt-poly = { path = "crates/jolt-poly" }
 jolt-transcript = { path = "crates/jolt-transcript" }
@@ -410,7 +412,7 @@ prettyplease = "0.3"
 
 # Platform-specific
 fnv = { version = "1.0.7", default-features = false }
-object = { version = "0.40.0", features = [
+object = { version = "0.41.0", features = [
   "build_core",
   "elf",
 ], default-features = false }

@@ -49,8 +49,8 @@ pub enum RamReadWritePublic {
     EqCycle,
     /// Cycle equality times the write-protected-word mask C.
     WriteProtectedEqCycle,
-    /// Cycle equality times the unmapped-word mask N.
-    UnmappedEqCycle,
+    // Reserved codec slot; uninhabited and rejected during deserialization.
+    Reserved2(RetiredIdentifier),
 }
 
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
@@ -237,6 +237,8 @@ pub enum SpartanProductVirtualizationPublic {
     UniskipLagrangeWeight(usize),
     LagrangeWeight(usize),
     TauKernel,
+    /// The statement's panic bit, read by product lane 3's input claim.
+    ClaimedPanic,
 }
 
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, PartialOrd, Ord, Serialize, Deserialize)]
@@ -376,7 +378,8 @@ pub enum JoltVirtualPolynomial {
     LeftInstructionInput,
     RightInstructionInput,
     Product,
-    ShouldJump,
+    // Reserved codec slot; uninhabited and rejected during deserialization.
+    Reserved12(RetiredIdentifier),
     ShouldBranch,
     Rd,
     Imm,
@@ -566,6 +569,23 @@ mod tests {
                 .is_err()
         );
         for (id, tag) in [
+            (RamReadWritePublic::EqCycle, vec![0]),
+            (RamReadWritePublic::WriteProtectedEqCycle, vec![1]),
+        ] {
+            assert_eq!(bincode::serde::encode_to_vec(id, config).unwrap(), tag);
+        }
+        assert_eq!(
+            bincode::serde::encode_to_vec(
+                JoltDerivedId::RamReadWrite(RamReadWritePublic::WriteProtectedEqCycle),
+                config
+            )
+            .unwrap(),
+            vec![0, 1]
+        );
+        assert!(
+            bincode::serde::decode_from_slice::<RamReadWritePublic, _>(&[2, 0], config).is_err()
+        );
+        for (id, tag) in [
             (JoltRelationId::RamRaVirtualization, vec![13]),
             (JoltRelationId::HammingWeightClaimReduction, vec![26]),
         ] {
@@ -584,6 +604,22 @@ mod tests {
             bincode::serde::decode_from_slice::<JoltVirtualPolynomial, _>(&[34, 0], config)
                 .is_err()
         );
+        for (id, tag) in [
+            (JoltVirtualPolynomial::ShouldBranch, vec![13]),
+            (JoltVirtualPolynomial::Rd, vec![14]),
+        ] {
+            assert_eq!(bincode::serde::encode_to_vec(id, config).unwrap(), tag);
+        }
+        assert!(
+            bincode::serde::decode_from_slice::<JoltVirtualPolynomial, _>(&[12, 0], config)
+                .is_err()
+        );
+        for (id, tag) in [
+            (SpartanProductVirtualizationPublic::TauKernel, vec![2]),
+            (SpartanProductVirtualizationPublic::ClaimedPanic, vec![3]),
+        ] {
+            assert_eq!(bincode::serde::encode_to_vec(id, config).unwrap(), tag);
+        }
         assert_eq!(
             bincode::serde::encode_to_vec(
                 JoltDerivedId::Booleanity(BooleanityPublic::EqAddressCycle),

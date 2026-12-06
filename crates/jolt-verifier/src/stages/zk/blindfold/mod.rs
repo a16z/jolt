@@ -32,7 +32,11 @@
 //! sumcheck. Their output expression is the batching-coefficient-weighted sum
 //! of component output expressions. This keeps the hidden claim relation in one
 //! place: the same formula metadata used by clear verification is what
-//! BlindFold lowers into R1CS.
+//! BlindFold lowers into R1CS. The power-of-two input scaling with an unscaled
+//! output is constant-extension padding, which requires 2 to be invertible in
+//! the field. Every stage's ZK path takes its batch consistency from the
+//! generated `verify_zk` (`jolt-verifier-derive`), which rejects a field of
+//! characteristic 2.
 //!
 //! Stage 8 contributes the final opening binding. The verifier has already
 //! formed the linear PCS batch, so the BlindFold statement adds one final
@@ -822,7 +826,7 @@ where
             return Err(crate::stages::stage6b::field_inline::committed_program_rejection());
             #[cfg(not(feature = "field-inline"))]
             {
-                let v = bytecode::read_raf_committed_public_values::<PCS::Field>(
+                let v = bytecode::read_raf_committed_public_values(
                     BytecodeReadRafCommittedEvaluationInputs {
                         r_address: &bytecode_r_address,
                         r_cycle: &bytecode_r_cycle,
@@ -833,9 +837,14 @@ where
                             stage4_cycle,
                             stage5_cycle,
                         ],
+                        extra_cycle_points: [],
                         entry_bytecode_index,
                     },
-                );
+                )
+                .map_err(|e| VerifierError::StageClaimPublicInputFailed {
+                    stage: JoltRelationId::BytecodeReadRaf,
+                    reason: e.to_string(),
+                })?;
                 for (index, stage_cycle_eq) in v.stage_cycle_eqs.iter().enumerate() {
                     values.public(
                         JoltDerivedId::from(BytecodeReadRafPublic::StageCycleEq(index)),

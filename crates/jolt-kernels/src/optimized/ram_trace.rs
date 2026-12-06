@@ -25,7 +25,11 @@ const SPLIT_CHUNK: usize = 1 << 16;
 #[cfg(feature = "parallel")]
 const PAR_CHUNK: usize = 1 << 14;
 
-/// `addresses` sentinel for cycles with no (remappable) RAM access.
+/// `addresses` sentinel for cycles with no (remappable) RAM access. The RAM
+/// geometry admits `log_K = 32`, but `encode_address` refuses a remapped
+/// address equal to the sentinel, so the optimized kernels cannot prove an
+/// access to the last word of a `2^32`-word domain; they fail instead of
+/// treating it as no access.
 pub(crate) const NO_ACCESS: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, WitnessBundle)]
@@ -522,10 +526,10 @@ mod tests {
 
     /// Collected RAM access columns request exactly the bytes
     /// `ram_access_columns_bytes` reserves over the fixture's proof rows, whose
-    /// last row (the termination write) accesses RAM: stage 2's generation
-    /// alone and with stage 4's beside it, as while stage 2's awaits its
-    /// background drop. Every collection shares the parked address backing,
-    /// counted once, and brings two value columns of its own.
+    /// last row accesses RAM: stage 2's generation alone and with stage 4's
+    /// beside it, as while stage 2's awaits its background drop. Every
+    /// collection shares the parked address backing, counted once, and brings
+    /// two value columns of its own.
     #[test]
     fn access_column_generations_request_the_reserved_bytes() {
         let shape = FixtureShape {
