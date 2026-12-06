@@ -1,8 +1,7 @@
 use super::{SingleSumcheckProof, SumcheckError};
-use crate::pow::grind_round;
+use crate::pow::{grind_round, round_pow_bits};
 use jolt_field::Field;
 use jolt_transcript::{Encoding, FieldTranscript, PrivateChannel, ProverTranscript};
-use std::marker::PhantomData;
 
 /// Transport for clear or masked prover messages.
 pub trait ProverRoundChannel<E: Field> {
@@ -18,10 +17,12 @@ pub trait ProverRoundChannel<E: Field> {
     }
 }
 
+type SearchNonce<'a, T, Err> = &'a mut (dyn FnMut(&T, u32) -> Result<Option<u64>, Err> + 'a);
+
 pub struct ClearProverRounds<'a, E: Field, T, Err = SumcheckError<E>> {
     transcript: &'a mut T,
     proof: SingleSumcheckProof<E>,
-    error: PhantomData<Err>,
+    search_nonce: Option<SearchNonce<'a, T, Err>>,
 }
 
 impl<'a, E: Field, T, Err> ClearProverRounds<'a, E, T, Err> {
@@ -32,9 +33,17 @@ impl<'a, E: Field, T, Err> ClearProverRounds<'a, E, T, Err> {
                 rounds: Vec::new(),
                 pow_nonces: Vec::new(),
             },
-            error: PhantomData,
+            search_nonce: None,
         }
     }
+    /// Uses the caller's search for the least passing public nonce.
+    /// The channel validates the submitted nonce against the live transcript
+    /// before drawing the challenge. Return `None` for a zero-bit round.
+    pub fn with_nonce_search(mut self, search: SearchNonce<'a, T, Err>) -> Self {
+        self.search_nonce = Some(search);
+        self
+    }
+
     pub fn into_proof(self) -> SingleSumcheckProof<E> {
         self.proof
     }
@@ -59,7 +68,16 @@ impl<
         self.proof.rounds.push(wire);
     }
     fn round_challenge(&mut self, round: usize, degree: usize) -> Result<E, Err> {
-        grind_round(degree, round, &mut self.proof.pow_nonces, self.transcript)?;
+        if let Some(search) = &mut self.search_nonce {
+            let bits = round_pow_bits::<E, T>(degree)?;
+            let nonce = search(self.transcript, bits)?;
+            self.transcript
+                .check_submitted_public_grind(bits, nonce)
+                .map_err(|_| SumcheckError::ProofOfWorkRejected { round })?;
+            self.proof.pow_nonces.extend(nonce);
+        } else {
+            grind_round(degree, round, &mut self.proof.pow_nonces, self.transcript)?;
+        }
         self.transcript
             .challenge()
             .map_err(|e| SumcheckError::from(e).into())

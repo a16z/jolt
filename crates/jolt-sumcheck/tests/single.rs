@@ -9,8 +9,9 @@ use jolt_field::{
 };
 use jolt_poly::{eval_round_wire, Point, UnivariatePoly, WireFormat};
 use jolt_sumcheck::{
-    prove_single, verify_single, EqFactoredRound, ProveRounds, ProverRoundChannel, SingleFormat,
-    SingleInstance, SingleReduction, SingleSumcheckProof, SumcheckDomain, SumcheckError,
+    prove_single, prove_single_with, verify_single, ClearProverRounds, EqFactoredRound,
+    ProveRounds, ProverRoundChannel, SingleFormat, SingleInstance, SingleReduction,
+    SingleSumcheckProof, SumcheckDomain, SumcheckError,
 };
 use jolt_transcript::{
     prover_transcript, verifier_transcript, Blake2b512, ChallengeCodec, Encoding, ProverState,
@@ -172,6 +173,36 @@ fn replay<E: ChallengeField>(
     let mut transcript = verifier_transcript::<Blake2b512>(&session(), b"", &[]);
     let reduction = verify_single(instance, proof, &mut transcript)?;
     Ok((reduction, transcript.verifier_message::<[u8; 32]>()))
+}
+
+// keep: (a) a supplied nonce search runs and its proof replays in the verifier.
+#[test]
+fn single_round_uses_and_checks_a_submitted_public_nonce() {
+    let kernel = || ProductKernel::<P>::sampled(1, 17, false, sample::<P, P>);
+    let instance = instance(&kernel());
+    let (standard, _, _) = prove(&mut kernel(), &instance);
+    let [nonce] = standard.pow_nonces.as_slice() else {
+        unreachable!("the degree-two prime-field round has a positive grind");
+    };
+
+    let mut transcript = prover_transcript::<Blake2b512>(&session(), b"");
+    let mut search = |_: &ProverState<Blake2b512>, bits| {
+        assert!(bits > 0);
+        Ok(Some(*nonce))
+    };
+    let mut channel = ClearProverRounds::new(&mut transcript).with_nonce_search(&mut search);
+    let proved = prove_single_with(&mut kernel(), &instance, &mut channel).unwrap();
+    let proof = channel.into_proof();
+    assert_eq!(proof.pow_nonces, [*nonce]);
+    assert_eq!(replay(&instance, &proof).unwrap().0, proved);
+
+    let mut transcript = prover_transcript::<Blake2b512>(&session(), b"");
+    let mut search = |_: &ProverState<Blake2b512>, _| Ok(None);
+    let mut channel = ClearProverRounds::new(&mut transcript).with_nonce_search(&mut search);
+    assert!(matches!(
+        prove_single_with(&mut kernel(), &instance, &mut channel),
+        Err(SumcheckError::ProofOfWorkRejected { round: 0 })
+    ));
 }
 
 /// The terminal oracle check of the product relation: the normalized claim
