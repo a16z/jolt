@@ -21,7 +21,7 @@ use jolt_field::Field;
 use jolt_transcript::ProverTranscript;
 use jolt_transcript::{grind_bits_for_loss, FieldTranscript, SECURITY_BITS};
 
-use crate::{DegreeSchedule, SumcheckError};
+use crate::{DegreeSchedule, RoundEncoding, SumcheckError};
 
 /// Proof-of-work difficulty for a round whose polynomial has degree at most
 /// `degree`, with challenges drawn by [`FieldTranscript::challenge`].
@@ -51,26 +51,27 @@ enum NoncePricing {
 impl<'a> RoundNonces<'a> {
     /// Accepts `nonces` for `rounds` rounds of degree at most `degree`: one
     /// nonce per round when the difficulty is positive, none otherwise.
+    /// Count-prefixed proofs require a supported difficulty even at zero rounds.
     pub(crate) fn new<F: Field, T: FieldTranscript<F>>(
         degree: usize,
         rounds: usize,
         nonces: &'a [u64],
     ) -> Result<Self, SumcheckError<F>> {
-        let bits = if rounds == 0 {
-            0
-        } else {
-            round_pow_bits::<F, T>(degree)?
-        };
+        let bits = round_pow_bits::<F, T>(degree)?;
         let expected = if bits == 0 { 0 } else { rounds };
         Self::with_pricing(NoncePricing::Uniform(bits), expected, nonces)
     }
 
     /// Accepts one nonce for each scheduled round with positive difficulty.
+    /// An empty scheduled-width proof has no round challenges to price.
     pub(crate) fn scheduled<F: Field, T: FieldTranscript<F>>(
         degrees: &DegreeSchedule,
         nonces: &'a [u64],
     ) -> Result<Self, SumcheckError<F>> {
         let rounds = degrees.num_rounds();
+        if rounds == 0 && degrees.round_encoding() == RoundEncoding::ScheduledWidth {
+            return Self::with_pricing(NoncePricing::Uniform(0), 0, nonces);
+        }
         if degrees.is_uniform() {
             return Self::new::<F, T>(degrees.max_degree(), rounds, nonces);
         }

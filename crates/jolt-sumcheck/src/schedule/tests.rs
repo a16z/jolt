@@ -135,33 +135,30 @@ fn empty_compressed_proof_accepts_only_without_nonces() {
     };
     let tag = protocol_tag(b"empty-schedule-pow");
     let transcript = || prover_transcript::<Blake2b512>(&tag, b"");
+    assert!(matches!(
+        SumcheckVerifier::verify_compressed(&claim, &proof, BooleanHypercube, &mut transcript()),
+        Err(SumcheckError::PowDifficulty { degree: 1 })
+    ));
     let verify = |proof: &CompressedSumcheckProof<F64>| {
-        [
-            SumcheckVerifier::verify_compressed(&claim, proof, BooleanHypercube, &mut transcript()),
-            SumcheckVerifier::verify_compressed_scheduled(
-                claimed_sum,
-                &schedule,
-                proof,
-                BooleanHypercube,
-                &mut transcript(),
-            ),
-        ]
+        SumcheckVerifier::verify_compressed_scheduled(
+            claimed_sum,
+            &schedule,
+            proof,
+            BooleanHypercube,
+            &mut transcript(),
+        )
     };
-    for reduction in verify(&proof) {
-        let reduction = reduction.unwrap();
-        assert!(reduction.point.is_empty());
-        assert_eq!(reduction.value, claimed_sum);
-    }
+    let reduction = verify(&proof).unwrap();
+    assert!(reduction.point.is_empty());
+    assert_eq!(reduction.value, claimed_sum);
     proof.pow_nonces.push(0);
-    for reduction in verify(&proof) {
-        assert!(matches!(
-            reduction,
-            Err(SumcheckError::WrongNumberOfPowNonces {
-                expected: 0,
-                got: 1,
-            })
-        ));
-    }
+    assert!(matches!(
+        verify(&proof),
+        Err(SumcheckError::WrongNumberOfPowNonces {
+            expected: 0,
+            got: 1,
+        })
+    ));
 }
 
 #[test]

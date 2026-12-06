@@ -73,6 +73,9 @@ pub trait SumcheckRecorder<F: Field> {
 
     /// Draw one coefficient for a present batch member after absorbing all input claims.
     /// A recorder can retain the draw alongside its round data.
+    /// An override must call [`FieldTranscript::challenge`] exactly once on the
+    /// supplied transcript and return its result. This is the only transcript
+    /// operation the override may perform.
     #[track_caller]
     fn draw_batching_coefficient<T: FieldTranscript<F>>(
         &mut self,
@@ -188,8 +191,9 @@ impl<F: Field + Encoding> ClearSumcheckRecorder<F> {
     ///
     /// Pass the encoding and degree bound from the public schedule and supply
     /// a nonce exactly when the round requires proof of work. For count-prefixed
-    /// rounds, the polynomial must already include any padding the schedule
-    /// requires. The recorder verifies the nonce before drawing the challenge.
+    /// rounds, the polynomial must reproduce the exact submitted coefficient
+    /// width, including any trailing zeros. The recorder verifies the nonce
+    /// before drawing the challenge.
     ///
     /// # Errors
     ///

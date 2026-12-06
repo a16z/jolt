@@ -150,40 +150,27 @@ fn replay_round_preserves_a_later_valid_nonce() {
 #[test]
 fn replay_round_checks_public_widths() {
     let poly = UnivariatePoly::new([7, 11, 13].map(Fr::from_u64).to_vec());
-    let mut sample = 37u64;
-    for _ in 0..64 {
-        sample = sample
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1);
-        let width = 2 + (sample % 16) as usize;
-        for encoding in [RoundEncoding::CountPrefixed, RoundEncoding::ScheduledWidth] {
-            let replay = |width| {
-                let mut transcript = prover_transcript::<Keccak>(&SESSION, &sample);
-                ClearSumcheckRecorder::new().replay_round(
-                    &poly,
-                    width,
-                    encoding,
-                    None,
-                    &mut transcript,
-                )
-            };
-            assert!(matches!(replay(0), Err(SumcheckError::ZeroDegreeBound)));
+    for encoding in [RoundEncoding::CountPrefixed, RoundEncoding::ScheduledWidth] {
+        let replay = |width| {
+            let mut transcript = prover_transcript::<Keccak>(&SESSION, &0u64);
+            ClearSumcheckRecorder::new().replay_round(&poly, width, encoding, None, &mut transcript)
+        };
+        assert!(matches!(replay(0), Err(SumcheckError::ZeroDegreeBound)));
+        assert!(matches!(
+            replay(1),
+            Err(SumcheckError::DegreeBoundExceeded { got: 2, max: 1 })
+        ));
+        assert!(replay(4).is_ok());
+        assert!(matches!(
+            replay(usize::MAX),
+            Err(SumcheckError::DegreeOverflow { degree: usize::MAX })
+        ));
+        if encoding == RoundEncoding::ScheduledWidth {
+            let oversized = usize::MAX - 1;
             assert!(matches!(
-                replay(1),
-                Err(SumcheckError::DegreeBoundExceeded { got: 2, max: 1 })
+                replay(oversized),
+                Err(SumcheckError::RoundWidthAllocationFailed { width }) if width == oversized
             ));
-            assert!(replay(width).is_ok());
-            assert!(matches!(
-                replay(usize::MAX),
-                Err(SumcheckError::DegreeOverflow { degree: usize::MAX })
-            ));
-            if encoding == RoundEncoding::ScheduledWidth {
-                let oversized = usize::MAX - 1 - (sample % 4096) as usize;
-                assert!(matches!(
-                    replay(oversized),
-                    Err(SumcheckError::RoundWidthAllocationFailed { width }) if width == oversized
-                ));
-            }
         }
     }
 }

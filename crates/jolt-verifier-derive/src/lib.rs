@@ -68,6 +68,8 @@
 //!   reduced point, then the `expected_final_claim` equality check. The batching
 //!   lives in the generated head; `jolt-sumcheck` provides only the single-instance
 //!   verifier. Returns the stage's produced `OutputPoints`.
+//! - `verify_clear_with` uses the same batch prelude and final claim check
+//!   with a caller-supplied round verifier.
 //! - `verify_zk` — the ZK-path driver: compute the degree schedule, draw the
 //!   batching coefficients, and check committed consistency through
 //!   `SumcheckProof::verify_committed_consistency_scheduled`. This path requires
@@ -94,21 +96,23 @@
 //!   (`opening_values` / `append_output_claims`, via
 //!   `relations::absorbed_opening_values`).
 //!
-//! Every `#[sumcheck_batch(...)]` flag is an opt-OUT (`StageOptions` below is
-//! the canonical reference): `no_opening_values`, `no_output_shape`, and
+//! The `#[sumcheck_batch(...)]` flags `no_opening_values`, `no_output_shape`, and
 //! `no_draw_challenges` each suppress generated methods that would be WRONG to
 //! call on their stage (a member-interleaved or runtime-deduped absorb order; a
 //! runtime-deduped wire shape; stage-level challenge provenance) — suppressed
 //! rather than overridden so they cannot be miscalled. A flagless stage gets
 //! the full method suite.
 //!
-//! The one non-flag entry is the serde-style crate-path override
-//! `#[sumcheck_batch(crate = "...")]`: the path the generated code names
-//! `jolt-verifier` by. Defaults to the absolute `::jolt_verifier`, so external
-//! users need nothing; `jolt-verifier` itself passes `crate = "crate"`. The
+//! The serde-style override `#[sumcheck_batch(crate = "...")]` sets the path
+//! the generated code uses for `jolt-verifier`. It defaults to `::jolt_verifier`.
+//! `jolt-verifier` itself passes `crate = "crate"`. The
 //! emitted member-list callback macro is NOT affected — its tokens resolve at
 //! the consumer's invocation site (cross-crate, in `jolt-prover`), never
 //! against this override.
+//!
+//! `#[sumcheck_batch(round_encoding = "scheduled_width")]` uses the public
+//! schedule to determine clear round widths without absorbing coefficient counts.
+//! `round_encoding = "count_prefixed"` is the default.
 //!
 //! The `verify_*` drivers never name `SumcheckClaim` / `SumcheckStatement`; those
 //! stay internal to `jolt-sumcheck`.
@@ -450,7 +454,7 @@ fn expand(input: DeriveInput) -> SynResult<TokenStream2> {
     };
 
     let degree_schedule_method = {
-        let encoding = options.scheduled_width.then(|| {
+        let encoding = options.scheduled_width.unwrap_or_default().then(|| {
             quote! {
                 .map(|schedule| schedule.with_round_encoding(
                     ::jolt_sumcheck::RoundEncoding::ScheduledWidth,
@@ -751,8 +755,6 @@ fn expand(input: DeriveInput) -> SynResult<TokenStream2> {
         /// [`Self::derive_opening_points`] at the reduced point, then the
         /// [`Self::expected_final_claim`] equality check (attributed to `stage`
         /// on mismatch). Returns the produced opening points.
-        /// An empty batch still requires a declared degree that the transcript
-        /// can support at the sumcheck security target.
         #[expect(
             clippy::too_many_arguments,
             reason = "the composed tail threads every per-stage aggregate once"
@@ -780,9 +782,6 @@ fn expand(input: DeriveInput) -> SynResult<TokenStream2> {
                 challenges,
                 claims,
                 |degrees, claimed_sum, transcript| {
-                    if degrees.num_rounds() == 0 {
-                        ::jolt_sumcheck::round_pow_bits::<#f, __T>(degrees.max_degree())?;
-                    }
                     proof.verify_compressed_scheduled(degrees, claimed_sum, transcript)
                 },
                 transcript,
@@ -792,10 +791,15 @@ fn expand(input: DeriveInput) -> SynResult<TokenStream2> {
 
         /// Verify a clear batch with a caller-supplied round verifier.
         ///
-        /// The callback must verify the rounds against the supplied public
-        /// schedule, combined claim, and transcript. This lets protocols choose
-        /// how they read round messages while sharing the batch prelude,
-        /// opening-point derivation, and final claim check.
+        /// This lets protocols choose how they read round messages while sharing
+        /// the batch prelude, opening-point derivation, and final claim check.
+        /// The callback validates the round encoding, bounds, and proof of work
+        /// using the supplied schedule, combined claim, and transcript. It
+        /// returns the challenges in round order as the evaluation point and the
+        /// final running claim as the evaluation value.
+        ///
+        /// The caller validates the output claim shape, absorbs the outputs as
+        /// required by the protocol, and verifies the openings.
         #[expect(
             clippy::too_many_arguments,
             reason = "the composed tail threads every per-stage aggregate once"
@@ -1564,7 +1568,7 @@ struct StageOptions {
     /// per-member draw there would squeeze at the wrong transcript position, so
     /// the method must not exist to be miscalled.
     no_draw_challenges: bool,
-    scheduled_width: bool,
+    scheduled_width: Option<bool>,
     /// `#[sumcheck_batch(crate = "...")]`: the path the generated code names
     /// `jolt-verifier` by (serde's `crate` attribute shape). `None` means the
     /// absolute `::jolt_verifier` default; the defining crate passes
@@ -1590,7 +1594,13 @@ impl StageOptions {
                         continue;
                     }
                     if name_value.path.is_ident("round_encoding") {
-                        options.scheduled_width = parse_round_encoding(name_value)?;
+                        if options.scheduled_width.is_some() {
+                            return Err(Error::new_spanned(
+                                &name_value.path,
+                                "duplicate `round_encoding` setting",
+                            ));
+                        }
+                        options.scheduled_width = Some(parse_round_encoding(name_value)?);
                         continue;
                     }
                 }
@@ -1754,4 +1764,28 @@ fn option_inner(ty: &Type) -> Option<&Type> {
         GenericArgument::Type(ty) => Some(ty),
         _ => None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use syn::parse_quote;
+
+    use super::expand;
+
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "the derive must reject the duplicate setting"
+    )]
+    fn derive_rejects_duplicate_round_encoding() {
+        let input = parse_quote! {
+            #[sumcheck_batch(round_encoding = "count_prefixed")]
+            #[sumcheck_batch(round_encoding = "scheduled_width")]
+            struct ExampleSumchecks<F> {
+                member: ExampleMember<F>,
+            }
+        };
+        let error = expand(input).expect_err("duplicate round encoding");
+        assert_eq!(error.to_string(), "duplicate `round_encoding` setting");
+    }
 }
