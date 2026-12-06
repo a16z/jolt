@@ -18,14 +18,17 @@ quote = { workspace = true }
 proc-macro2 = { workspace = true }
 
 [dev-dependencies]
+bincode.workspace = true
 jolt-claims.workspace = true
 jolt-field = { workspace = true, features = ["binary"] }
 jolt-poly.workspace = true
-jolt-sumcheck.workspace = true
+jolt-sumcheck = { workspace = true, features = ["prover"] }
 jolt-transcript = { workspace = true, features = [
   "binary",
+  "prover-entropy",
   "test-utils",
   "transcript-blake2b",
+  "transcript-keccak",
 ] }
 jolt-verifier.workspace = true
 serde = { workspace = true, features = ["derive"] }

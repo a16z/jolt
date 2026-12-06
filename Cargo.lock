@@ -4210,6 +4210,7 @@ dependencies = [
 name = "jolt-verifier-derive"
 version = "0.1.0"
 dependencies = [
+ "bincode 2.0.1",
  "jolt-claims",
  "jolt-field",
  "jolt-poly",
