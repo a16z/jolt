@@ -167,10 +167,8 @@ pub struct ProvedBatch<F> {
     pub member_claims: Vec<F>,
 }
 
-/// Drop trailing zero coefficients down to the minimum two (degree 1) the
-/// compressed wire form requires. The batched polynomial is assembled over
-/// the round's scheduled `degree + 1` slots, so rounds where every active
-/// member's degree is lower carry trailing zeros that must not reach the wire.
+/// Trim rounds whose encoding carries the polynomial's degree, keeping at
+/// least degree one for the compressed form.
 fn trim_round_polynomial<F: Field>(mut coefficients: Vec<F>) -> UnivariatePoly<F> {
     while coefficients.len() > 2 && coefficients.last().is_some_and(|value| *value == F::zero()) {
         let _ = coefficients.pop();
@@ -232,6 +230,7 @@ where
     }
     prelude.validate()?;
     let max_num_vars = prelude.max_num_vars();
+    let retains_scheduled_width = recorder.retains_scheduled_width();
 
     let mut running_claim = prelude.claimed_sum;
     let mut challenges = Vec::with_capacity(max_num_vars);
@@ -323,7 +322,11 @@ where
             }
         }
 
-        let batched_poly = trim_round_polynomial(batched_coefficients);
+        let batched_poly = if retains_scheduled_width {
+            UnivariatePoly::new(batched_coefficients)
+        } else {
+            trim_round_polynomial(batched_coefficients)
+        };
         let round_sum = batched_poly.evaluate(F::zero()) + batched_poly.evaluate(F::one());
         if round_sum != running_claim {
             return Err(SumcheckError::RoundCheckFailed {

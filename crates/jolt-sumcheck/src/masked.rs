@@ -186,29 +186,26 @@ where
 {
     let mut rounds = Vec::with_capacity(degrees.num_rounds());
     for (round, &degree) in degrees.degrees().iter().enumerate() {
-        let width = wire
-            .width::<F>(degree)
-            .map_err(|error| channel.map_sumcheck_error(error))?;
-        let received = channel
-            .verify_round(
-                round,
-                RoundSpec { width, degree },
-                |wire, slots, challenge| {
-                    if wire.len() != width {
-                        return Ok(Err(SumcheckError::WrongRoundWidth {
-                            round,
-                            expected: width,
-                            got: wire.len(),
-                        }));
+        let width = wire.width::<F>(degree)?;
+        let received = channel.verify_round(
+            round,
+            RoundSpec { width, degree },
+            |wire, slots, challenge| {
+                if wire.len() != width {
+                    return Err(SumcheckError::WrongRoundWidth {
+                        round,
+                        expected: width,
+                        got: wire.len(),
                     }
-                    Ok(Ok(MaskedRound {
-                        wire: wire.into_owned(),
-                        slots,
-                        challenge,
-                    }))
-                },
-            )?
-            .map_err(|error| channel.map_sumcheck_error(error))?;
+                    .into());
+                }
+                Ok(MaskedRound {
+                    wire: wire.into_owned(),
+                    slots,
+                    challenge,
+                })
+            },
+        )?;
         rounds.push(received);
     }
     Ok(rounds)
@@ -224,7 +221,7 @@ mod tests {
 
     use super::{receive_masked_rounds, BatchedMaskedRounds, MaskedRound, PadSlots, RoundWire};
     use crate::round_proof::padded_coefficients;
-    use crate::single::{RoundSpec, SumcheckShape, VerifierRoundChannel};
+    use crate::single::{RoundSpec, VerifierRoundChannel};
     use crate::{DegreeSchedule, MemberDegrees, SumcheckError};
 
     type F = Prime64Offset59;
@@ -241,12 +238,6 @@ mod tests {
     impl VerifierRoundChannel<F> for Tape {
         type Error = SumcheckError<F>;
         type Slots = PadSlots;
-        fn validate_shape(&self, _shape: SumcheckShape) -> Result<(), Self::Error> {
-            Ok(())
-        }
-        fn map_sumcheck_error(&self, error: SumcheckError<F>) -> Self::Error {
-            error
-        }
         fn verify_round<R>(
             &mut self,
             round: usize,

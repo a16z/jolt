@@ -77,13 +77,9 @@ fn main() -> Result<(), SumcheckError<F>> {
     );
     verifier_transcript.append(&claim.claimed_sum);
     let verifier_coefficient: F = verifier_transcript.challenge()?;
-    let combined_claim = SumcheckClaim::new(
-        claim.num_vars,
-        claim.degree,
+    let reduced = SumcheckVerifier::verify_compressed_scheduled(
         verifier_coefficient * claim.claimed_sum,
-    );
-    let reduced = SumcheckVerifier::verify_compressed(
-        &combined_claim,
+        &prelude.degrees,
         &proof,
         BooleanHypercube,
         &mut verifier_transcript,

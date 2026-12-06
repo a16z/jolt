@@ -1,6 +1,5 @@
 use std::error::Error;
 
-use crate::single::SumcheckShape;
 use jolt_field::Field;
 use jolt_transcript::VerificationError;
 
@@ -305,8 +304,8 @@ pub enum SumcheckError<F: Field> {
     #[error("equality-factored sumcheck needs at least one round")]
     EqFactoredZeroRounds,
 
-    /// A single-instance round carries the wrong number of wire coefficients:
-    /// every round sends exactly the instance's degree bound of them.
+    /// A fixed-width round carries a different number of wire coefficients
+    /// than its public degree bound.
     #[error("round {round}: expected {expected} wire coefficients, got {got}")]
     WrongRoundWidth {
         round: usize,
@@ -323,27 +322,6 @@ pub enum SumcheckError<F: Field> {
     /// state returned `None` because every one of its rounds is already bound.
     #[error("round {round}: the equality state has no unbound round")]
     InvalidEqRoundState { round: usize },
-
-    #[error("sumcheck round count {rounds} exceeds u32::MAX")]
-    RoundCountOutOfRange { rounds: usize },
-
-    #[error("invalid sumcheck input: {reason}")]
-    InvalidInput { reason: &'static str },
-
-    #[error("sumcheck channel shape {got:?} does not match instance shape {expected:?}")]
-    ChannelShapeMismatch {
-        expected: SumcheckShape,
-        got: SumcheckShape,
-    },
-
-    /// A round asked a channel to price its proof of work at a degree other
-    /// than the one the channel's nonces were checked for.
-    #[error("round {round} priced at degree {got}, but the channel prices degree {expected}")]
-    RoundDegreeMismatch {
-        round: usize,
-        expected: usize,
-        got: usize,
-    },
 }
 
 impl<F: Field> From<VerificationError> for SumcheckError<F> {

@@ -5,8 +5,9 @@ use jolt_field::Field;
 use crate::error::SumcheckError;
 
 /// The degree bound of every round of a sumcheck, in round order. Round `j`'s
-/// polynomial has degree at most `degrees()[j]`: the verifier rejects a
-/// longer one, and the round's proof of work is priced at that degree.
+/// polynomial has degree at most `degrees()[j]`. Its scheduled clear
+/// encoding carries exactly that many compressed coefficients and uses that
+/// degree to price its proof of work.
 ///
 /// A batch's schedule is derived from public data only:
 /// [`batched`](Self::batched) takes each member's activation offset and its
@@ -84,7 +85,9 @@ impl DegreeSchedule {
                 *slot = (*slot).max(degree);
             }
         }
-        Ok(Self { degrees })
+        let schedule = Self { degrees };
+        schedule.validate()?;
+        Ok(schedule)
     }
 
     pub fn num_rounds(&self) -> usize {
