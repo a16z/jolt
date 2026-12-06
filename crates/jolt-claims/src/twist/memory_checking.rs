@@ -2,7 +2,7 @@
 
 use jolt_field::Ring;
 
-use crate::{challenge, derived, opening, Expr};
+use crate::{challenge, derived, opening, Expr, FactoredExpr};
 
 /// Id supplier for the register read/write-checking shape: three consumed
 /// value openings folded by `gamma`, five produced openings at the shared
@@ -45,12 +45,23 @@ pub fn read_write_checking_input<F: Ring, S: ReadWriteCheckingIds>(
 /// `EqCycle · (RdWa·Inc + RdWa·Val + γ·Rs1Ra·Val + γ²·Rs2Ra·Val)`, expanded.
 pub fn read_write_checking_output<F: Ring, S: ReadWriteCheckingIds>(
 ) -> Expr<F, S::OpeningId, S::DerivedId, S::ChallengeId> {
+    read_write_checking_output_factored::<F, S>().expand()
+}
+
+pub(crate) fn read_write_checking_output_factored<F: Ring, S: ReadWriteCheckingIds>(
+) -> FactoredExpr<F, S::OpeningId, S::DerivedId, S::ChallengeId> {
     let gamma = challenge(S::gamma());
     let eq_cycle = derived(S::eq_cycle());
-    eq_cycle.clone() * opening(S::rd_wa()) * opening(S::rd_inc())
-        + eq_cycle.clone() * opening(S::rd_wa()) * opening(S::registers_val())
-        + eq_cycle.clone() * gamma.clone() * opening(S::rs1_ra()) * opening(S::registers_val())
-        + eq_cycle * gamma.pow(2) * opening(S::rs2_ra()) * opening(S::registers_val())
+    let val = opening(S::registers_val());
+    FactoredExpr::product(vec![
+        eq_cycle.clone(),
+        opening(S::rd_wa()),
+        opening(S::rd_inc()) + val.clone(),
+    ]) + FactoredExpr::product(vec![
+        eq_cycle.clone() * gamma.clone(),
+        opening(S::rs1_ra()),
+        val.clone(),
+    ]) + FactoredExpr::product(vec![eq_cycle * gamma.pow(2), opening(S::rs2_ra()), val])
 }
 
 /// Id supplier for the register val-evaluation shape: one consumed `Val`
@@ -181,6 +192,12 @@ macro_rules! instantiate_read_write_checking {
                 &self,
             ) -> $crate::Expr<F, $opening_id, $derived_id, $challenge_id> {
                 $crate::twist::memory_checking::read_write_checking_output::<F, Self>()
+            }
+
+            fn output_factored<F: ::jolt_field::Ring>(
+                &self,
+            ) -> $crate::FactoredExpr<F, $opening_id, $derived_id, $challenge_id> {
+                $crate::twist::memory_checking::read_write_checking_output_factored::<F, Self>()
             }
         }
     };

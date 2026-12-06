@@ -9,9 +9,11 @@ use crate::protocols::jolt::geometry::claim_reductions::instruction::{
 };
 use crate::protocols::jolt::{
     InstructionClaimReductionChallenge, InstructionClaimReductionPublic, JoltChallengeId,
-    JoltDerivedId, JoltExpr, JoltOpeningId, JoltRelationId, TraceDimensions,
+    JoltDerivedId, JoltExpr, JoltFactoredExpr, JoltOpeningId, JoltRelationId, TraceDimensions,
 };
-use crate::{derived, InputClaims, OutputClaims, SumcheckChallenges, SymbolicSumcheck};
+use crate::{
+    derived, FactoredExpr, InputClaims, OutputClaims, SumcheckChallenges, SymbolicSumcheck,
+};
 
 /// Produced reduced instruction-lookup openings, all sharing the single reduced
 /// opening point. Generic over the cell. Field declaration order is the canonical
@@ -106,13 +108,19 @@ impl SymbolicSumcheck for ClaimReduction {
     }
 
     fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
-        derived(InstructionClaimReductionPublic::EqSpartan)
-            * weighted_claims(
+        self.output_factored().expand()
+    }
+
+    fn output_factored<F: Ring>(&self) -> JoltFactoredExpr<F> {
+        FactoredExpr::product(vec![
+            derived(InstructionClaimReductionPublic::EqSpartan),
+            weighted_claims(
                 lookup_output_reduced(),
                 left_lookup_operand_reduced(),
                 right_lookup_operand_reduced(),
                 left_instruction_input_reduced(),
                 right_instruction_input_reduced(),
-            )
+            ),
+        ])
     }
 }

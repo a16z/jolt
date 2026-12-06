@@ -32,7 +32,11 @@
 //! sumcheck. Their output expression is the batching-coefficient-weighted sum
 //! of component output expressions. This keeps the hidden claim relation in one
 //! place: the same formula metadata used by clear verification is what
-//! BlindFold lowers into R1CS.
+//! BlindFold lowers into R1CS. The power-of-two input scaling with an unscaled
+//! output is constant-extension padding, which requires 2 to be invertible in
+//! the field. Every stage's ZK path takes its batch consistency from the
+//! generated `verify_zk` (`jolt-verifier-derive`), which rejects a field of
+//! characteristic 2.
 //!
 //! Stage 8 contributes the final opening binding. The verifier has already
 //! formed the linear PCS batch, so the BlindFold statement adds one final
@@ -98,10 +102,10 @@ use jolt_claims::{
         InstructionReadRafChallenge, InstructionReadRafPublic, JoltAdviceKind, JoltChallengeId,
         JoltCommittedPolynomial, JoltDerivedId, JoltOpeningId, JoltPolynomialId, JoltRelationId,
         PrecommittedReductionLayout, ProgramImageClaimReductionLayout,
-        ProgramImageClaimReductionPublic, RamHammingBooleanityPublic, RamOutputCheckPublic,
-        RamRaClaimReductionChallenge, RamRaClaimReductionPublic, RamRaVirtualizationPublic,
-        RamRafEvaluationPublic, RamReadWriteChallenge, RamReadWritePublic, RamValCheckChallenge,
-        RamValCheckPublic, RegistersClaimReductionChallenge, RegistersClaimReductionPublic,
+        ProgramImageClaimReductionPublic, RamOutputCheckPublic, RamRaClaimReductionChallenge,
+        RamRaClaimReductionPublic, RamRaVirtualizationPublic, RamRafEvaluationPublic,
+        RamReadWriteChallenge, RamReadWritePublic, RamValCheckChallenge, RamValCheckPublic,
+        RegistersClaimReductionChallenge, RegistersClaimReductionPublic,
         RegistersReadWriteChallenge, RegistersReadWritePublic, RegistersValEvaluationPublic,
         SpartanOuterPublic, SpartanShiftChallenge, SpartanShiftPublic,
     },
@@ -704,7 +708,6 @@ fn add_stage6_publics_and_challenges<PCS, VC, ZkProof>(
     bytecode_rounds: usize,
     booleanity_address_rounds: usize,
     booleanity_rounds: usize,
-    ram_hamming_rounds: usize,
     ram_ra_rounds: usize,
     instruction_ra_rounds: usize,
     inc_rounds: usize,
@@ -776,7 +779,6 @@ where
         .try_instance_point(bytecode_rounds)
         .map_err(|error| stage_sumcheck_error(JoltRelationId::BytecodeReadRaf, error))?;
     let bytecode_r_cycle = bytecode_point.iter().rev().copied().collect::<Vec<_>>();
-    let stage1_remainder_challenges = input.stage1.remainder_consistency.challenges();
     let stage1_cycle = input.stage2.product_tau_low.clone();
     let stage2_product_point = input
         .stage2
@@ -824,7 +826,7 @@ where
             return Err(crate::stages::stage6b::field_inline::committed_program_rejection());
             #[cfg(not(feature = "field-inline"))]
             {
-                let v = bytecode::read_raf_committed_public_values::<PCS::Field>(
+                let v = bytecode::read_raf_committed_public_values(
                     BytecodeReadRafCommittedEvaluationInputs {
                         r_address: &bytecode_r_address,
                         r_cycle: &bytecode_r_cycle,
@@ -835,9 +837,14 @@ where
                             stage4_cycle,
                             stage5_cycle,
                         ],
+                        extra_cycle_points: [],
                         entry_bytecode_index,
                     },
-                );
+                )
+                .map_err(|e| VerifierError::StageClaimPublicInputFailed {
+                    stage: JoltRelationId::BytecodeReadRaf,
+                    reason: e.to_string(),
+                })?;
                 for (index, stage_cycle_eq) in v.stage_cycle_eqs.iter().enumerate() {
                     values.public(
                         JoltDerivedId::from(BytecodeReadRafPublic::StageCycleEq(index)),
@@ -976,22 +983,6 @@ where
         JoltDerivedId::from(BooleanityPublic::EqAddressCycle),
         try_eq_mle(&booleanity_full_point, &reference_eq_point)
             .map_err(|error| public_error(JoltRelationId::Booleanity, error))?,
-    )?;
-
-    let ram_hamming_point = input
-        .stage6b
-        .batch_consistency
-        .try_instance_point(ram_hamming_rounds)
-        .map_err(|error| stage_sumcheck_error(JoltRelationId::RamHammingBooleanity, error))?;
-    let stage1_cycle_binding = point_suffix(
-        &stage1_remainder_challenges,
-        1,
-        JoltRelationId::RamHammingBooleanity,
-    )?;
-    values.public(
-        JoltDerivedId::from(RamHammingBooleanityPublic::EqCycle),
-        try_eq_mle(&ram_hamming_point, stage1_cycle_binding)
-            .map_err(|error| public_error(JoltRelationId::RamHammingBooleanity, error))?,
     )?;
 
     let ram_ra_point = input

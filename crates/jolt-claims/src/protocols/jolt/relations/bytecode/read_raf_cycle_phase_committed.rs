@@ -5,8 +5,8 @@ use crate::protocols::jolt::geometry::bytecode::{
     bytecode_read_raf_address_phase_opening, read_raf_cycle_output_committed,
 };
 use crate::protocols::jolt::{
-    BytecodeReadRafChallenge, JoltChallengeId, JoltDerivedId, JoltExpr, JoltOpeningId,
-    JoltRelationId,
+    BytecodeReadRafChallenge, JoltChallengeId, JoltDerivedId, JoltExpr, JoltFactoredExpr,
+    JoltOpeningId, JoltRelationId,
 };
 use crate::{opening, SumcheckChallenges, SymbolicSumcheck};
 
@@ -56,6 +56,10 @@ impl SymbolicSumcheck for ReadRafCyclePhaseCommitted {
     }
 
     fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
+        self.output_factored().expand()
+    }
+
+    fn output_factored<F: Ring>(&self) -> JoltFactoredExpr<F> {
         read_raf_cycle_output_committed(self.shape.0, self.shape.1)
     }
 }

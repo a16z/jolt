@@ -39,11 +39,11 @@ pub use ids::{
     InstructionReadRafChallenge, InstructionReadRafPublic, JoltAdviceKind, JoltChallengeId,
     JoltCommittedPolynomial, JoltDerivedId, JoltExpr, JoltFactoredExpr, JoltOpeningId,
     JoltPolynomialId, JoltRelationId, JoltVirtualPolynomial, ProgramImageClaimReductionPublic,
-    RamHammingBooleanityPublic, RamOutputCheckPublic, RamRaClaimReductionChallenge,
-    RamRaClaimReductionPublic, RamRaVirtualizationPublic, RamRafEvaluationPublic,
-    RamReadWriteChallenge, RamReadWritePublic, RamValCheckChallenge, RamValCheckPublic,
-    RegistersClaimReductionChallenge, RegistersClaimReductionPublic, RegistersReadWriteChallenge,
-    RegistersReadWritePublic, RegistersValEvaluationPublic, SpartanOuterPublic,
-    SpartanProductVirtualizationPublic, SpartanShiftChallenge, SpartanShiftPublic,
+    RamOutputCheckPublic, RamRaClaimReductionChallenge, RamRaClaimReductionPublic,
+    RamRaVirtualizationPublic, RamRafEvaluationPublic, RamReadWriteChallenge, RamReadWritePublic,
+    RamValCheckChallenge, RamValCheckPublic, RegistersClaimReductionChallenge,
+    RegistersClaimReductionPublic, RegistersReadWriteChallenge, RegistersReadWritePublic,
+    RegistersValEvaluationPublic, SpartanOuterPublic, SpartanProductVirtualizationPublic,
+    SpartanShiftChallenge, SpartanShiftPublic,
 };
 pub use unbatched::{UnbatchedClaim, UnbatchedClaimExpr, UnbatchedRelation};

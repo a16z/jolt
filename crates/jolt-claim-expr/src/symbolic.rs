@@ -53,7 +53,7 @@ pub trait SymbolicSumcheck {
     /// The sumcheck round count, derived from [`Shape`](Self::Shape).
     fn rounds(&self) -> usize;
 
-    /// The largest round degree bound, derived from [`Shape`](Self::Shape).
+    /// The declared degree upper bound for every round, derived from [`Shape`](Self::Shape).
     fn degree(&self) -> usize;
 
     /// The degree bound of the relation's own round `round` (`0..rounds()`),
@@ -73,10 +73,9 @@ pub trait SymbolicSumcheck {
     ) -> Expr<F, Self::OpeningId, Self::DerivedId, Self::ChallengeId>;
 
     /// The output formula in factored form. A relation whose output is a
-    /// product of sums states it here and defines
-    /// [`output_expression`](Self::output_expression) as its
-    /// [`expand`](FactoredExpr::expand)ion; the default is one term per
-    /// monomial.
+    /// product of sums states it here and calls [`FactoredExpr::expand`] in
+    /// [`output_expression`](Self::output_expression). The default is one
+    /// term per monomial.
     fn output_factored<F: Ring>(
         &self,
     ) -> FactoredExpr<F, Self::OpeningId, Self::DerivedId, Self::ChallengeId> {

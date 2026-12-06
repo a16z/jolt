@@ -1,6 +1,6 @@
 use jolt_field::Field;
 use jolt_poly::UnivariatePolynomial;
-use jolt_transcript::{require_no_pow, Encoding, FieldTranscript};
+use jolt_transcript::{require_no_pow, Encoding, FieldTranscript, PrivateChannel};
 
 use crate::claim::{EvaluationClaim, SumcheckClaim, SumcheckStatement};
 use crate::committed::{
@@ -100,20 +100,45 @@ impl SumcheckVerifier {
         F: Field + Encoding,
         T: FieldTranscript<F>,
     {
-        Self::verify_compressed_scheduled(
-            claim.claimed_sum,
-            &DegreeSchedule::uniform(claim.num_vars, claim.degree),
-            proof,
-            domain,
-            transcript,
-        )
+        if proof.round_polynomials.len() != claim.num_vars {
+            return Err(SumcheckError::WrongNumberOfRounds {
+                expected: claim.num_vars,
+                got: proof.round_polynomials.len(),
+            });
+        }
+        let pow = RoundNonces::new::<F, T>(claim.degree, claim.num_vars, &proof.pow_nonces)?;
+        let BooleanHypercube = domain;
+
+        let mut running_sum = claim.claimed_sum;
+        let mut challenges = Vec::with_capacity(claim.num_vars);
+
+        for (round, round_proof) in proof.round_polynomials.iter().enumerate() {
+            if round_proof.degree() > claim.degree {
+                return Err(SumcheckError::DegreeBoundExceeded {
+                    got: round_proof.degree(),
+                    max: claim.degree,
+                });
+            }
+            let coeffs = round_proof.coeffs_except_linear_term();
+            if coeffs.is_empty() {
+                return Err(SumcheckError::CompressedPolynomialTooShort { round, got: 0 });
+            }
+
+            // The count word: the prover chooses the degree up to the bound.
+            append_compressed_round(transcript, coeffs);
+            pow.check(round, transcript)?;
+            let r: F = transcript.challenge()?;
+            running_sum = round_proof.evaluate_with_hint(running_sum, r);
+            challenges.push(r);
+        }
+
+        Ok(EvaluationClaim::new(challenges, running_sum))
     }
 
-    /// [`verify_compressed`](Self::verify_compressed) with each round bounded
-    /// by its own degree in `degrees`: round `j`'s polynomial must have degree
-    /// at most `degrees.degrees()[j]`, and its proof of work is priced at that
-    /// degree. A schedule with a zero-degree round, or a degree whose
-    /// coefficient count overflows, is rejected before any round.
+    /// Verifies a clear batch using its public degree schedule. Each round
+    /// carries exactly its scheduled degree in compressed coefficients, which
+    /// are absorbed as one private message. Its proof of work is priced at
+    /// that same degree. All round widths are checked before any absorption.
     #[tracing::instrument(skip_all, name = "SumcheckVerifier::verify_compressed_scheduled")]
     pub fn verify_compressed_scheduled<F, T>(
         claimed_sum: F,
@@ -133,31 +158,28 @@ impl SumcheckVerifier {
                 got: proof.round_polynomials.len(),
             });
         }
-        let pow = RoundNonces::scheduled::<F, T>(degrees.degrees(), &proof.pow_nonces)?;
-        let BooleanHypercube = domain;
-
-        let mut running_sum = claimed_sum;
-        let mut challenges = Vec::with_capacity(degrees.num_rounds());
-
-        for (round, (round_proof, &degree)) in proof
+        for (round, (polynomial, &expected)) in proof
             .round_polynomials
             .iter()
             .zip(degrees.degrees())
             .enumerate()
         {
-            if round_proof.degree() > degree {
-                return Err(SumcheckError::DegreeBoundExceeded {
-                    got: round_proof.degree(),
-                    max: degree,
+            let got = polynomial.coeffs_except_linear_term().len();
+            if got != expected {
+                return Err(SumcheckError::WrongRoundWidth {
+                    round,
+                    expected,
+                    got,
                 });
             }
-            let coeffs = round_proof.coeffs_except_linear_term();
-            if coeffs.is_empty() {
-                return Err(SumcheckError::CompressedPolynomialTooShort { round, got: 0 });
-            }
+        }
+        let pow = RoundNonces::scheduled::<F, T>(degrees.degrees(), &proof.pow_nonces)?;
+        let BooleanHypercube = domain;
 
-            // The count word: the prover chooses the degree up to the bound.
-            append_compressed_round(transcript, coeffs);
+        let mut running_sum = claimed_sum;
+        let mut challenges = Vec::with_capacity(degrees.num_rounds());
+        for (round, round_proof) in proof.round_polynomials.iter().enumerate() {
+            transcript.append_private(round_proof.coeffs_except_linear_term());
             pow.check(round, transcript)?;
             let r: F = transcript.challenge()?;
             running_sum = round_proof.evaluate_with_hint(running_sum, r);
