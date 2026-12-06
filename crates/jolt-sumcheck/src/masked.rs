@@ -172,8 +172,10 @@ impl<F: Field> BatchedMaskedRounds<F> {
 
 /// Validates `degrees` before reading one masked round per entry. The channel
 /// checks proof of work at the scheduled degree before drawing the challenge,
-/// and this function checks the returned wire width. The residual relation
-/// checks the scalar sumcheck identity.
+/// and this function checks the returned wire width. Compressed rounds omit
+/// the linear coefficient so the residual reconstruction satisfies the scalar
+/// sumcheck identity by construction; full rounds defer that identity to a
+/// residual check.
 ///
 /// # Errors
 ///
