@@ -1881,7 +1881,7 @@ fn scheduled_rounds_grind_at_their_own_degree() {
     use crate::prover::{prove_batch, ProveRounds, SequentialRounds};
     use crate::recorder::{ClearSumcheckRecorder, SumcheckRecorder};
 
-    /// A multilinear table over Akita's field, bound low to high: a batch member
+    /// A multilinear table over Akita's field, bound high to low: a batch member
     /// whose rounds are linear, whatever degree the batch schedules them at.
     struct LinearMember(Vec<P>);
 
@@ -2060,8 +2060,6 @@ fn scheduled_verify_rejects_wrong_width_before_absorbing_any_round() {
     }
 }
 
-/// A schedule with a zero-degree round is rejected up front, naming the
-/// round, before any round reaches the transcript.
 #[test]
 fn scheduled_verify_rejects_a_zero_degree_schedule() {
     let proof = CompressedSumcheckProof {
@@ -2091,8 +2089,6 @@ fn scheduled_verify_rejects_a_zero_degree_schedule() {
     );
 }
 
-/// A member whose round polynomial exceeds its round's scheduled degree is
-/// rejected before the round reaches the transcript.
 #[test]
 fn prove_batch_rejects_a_member_above_its_round_degree() {
     use crate::batch::{BatchMember, BatchPrelude};

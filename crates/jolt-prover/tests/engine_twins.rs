@@ -288,7 +288,13 @@ fn committed_engine_twin_matches_generated_verify_zk() {
         ],
     );
     assert_eq!(consistency.max_num_vars, batch.max_num_vars());
-    assert_eq!(consistency.max_degree, batch.degrees.max_degree());
+    assert_eq!(
+        consistency.max_degree,
+        sumchecks
+            .instruction_read_raf
+            .degree()
+            .max(sumchecks.registers_val_evaluation.degree())
+    );
     assert_eq!(
         prover_state.verifier_message::<[u8; 32]>(),
         verifier_transcript.verifier_message::<[u8; 32]>()
