@@ -14,6 +14,14 @@ pub enum RoundTarget {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum SumcheckError<F: Field> {
+    /// The selected recorder cannot write scheduled-width compressed rounds.
+    #[error("the recorder does not support scheduled-width compressed rounds")]
+    UnsupportedRoundEncoding,
+
+    /// The prover could not allocate the coefficients for a scheduled round.
+    #[error("could not allocate a sumcheck round with {width} coefficients")]
+    RoundWidthAllocationFailed { width: usize },
+
     /// Round check failed: the domain sum did not match the expected value
     /// carried forward from the previous round.
     #[error("round {round}: expected sum {expected}, got {actual}")]
@@ -101,10 +109,8 @@ pub enum SumcheckError<F: Field> {
     #[error("could not allocate a sumcheck schedule for {rounds} rounds")]
     ScheduleAllocationFailed { rounds: usize },
 
-    /// A round polynomial encoded in compressed form had fewer than two
-    /// coefficients, so there is no linear term to omit. Any valid
-    /// compressed sumcheck round polynomial has degree ≥ 1.
-    #[error("round {round}: compressed round polynomial requires >= 2 coefficients, got {got}")]
+    /// A compressed round omitted the constant coefficient.
+    #[error("round {round}: compressed round polynomial requires a constant coefficient, got {got} coefficients")]
     CompressedPolynomialTooShort {
         /// Zero-indexed round number where the malformed polynomial appeared.
         round: usize,
@@ -311,7 +317,7 @@ pub enum SumcheckError<F: Field> {
     #[error("integer sumcheck domain of size {domain_size} is not distinct in the field")]
     IntegerDomainNotDistinct { domain_size: usize },
 
-    /// A single-instance sumcheck declared degree bound zero.
+    /// A sumcheck with compressed rounds declared degree bound zero.
     #[error("sumcheck degree bound must be at least 1")]
     ZeroDegreeBound,
 
@@ -332,7 +338,8 @@ pub enum SumcheckError<F: Field> {
     EqFactoredZeroRounds,
 
     /// A round encoded with an exact width carries the wrong number of wire
-    /// coefficients. This applies to single instances and non-uniform batches.
+    /// coefficients. This applies to single instances, non-uniform batches,
+    /// and batches that select scheduled-width encoding.
     #[error("round {round}: expected {expected} wire coefficients, got {got}")]
     WrongRoundWidth {
         round: usize,

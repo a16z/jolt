@@ -10,6 +10,29 @@ pub trait RoundMessage {
     fn append_to_transcript<T: Transcript>(&self, transcript: &mut T);
 }
 
+/// Selects the transcript encoding for a protocol's compressed clear rounds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RoundEncoding {
+    /// Includes the coefficient count so a protocol can use variable widths.
+    #[default]
+    CountPrefixed,
+    /// Omits the count when the public degree schedule fixes every width.
+    ScheduledWidth,
+}
+
+impl RoundEncoding {
+    pub(crate) fn absorb_compressed_round<F: Field + Encoding, T: Transcript>(
+        self,
+        transcript: &mut T,
+        sent: &[F],
+    ) {
+        match self {
+            Self::CountPrefixed => append_compressed_round(transcript, sent),
+            Self::ScheduledWidth => transcript.append_private(sent),
+        }
+    }
+}
+
 /// A round message whose polynomial is available to the verifier.
 pub trait ClearRound<F: Field>: RoundMessage {
     fn evaluate(&self, challenge: F) -> F;
@@ -54,8 +77,7 @@ impl<F: Field + Encoding> ClearRound<F> for UnivariatePoly<F> {
 
 /// Absorbs a compressed round's sent coefficients `[c0, c2, ..., cd]`: one
 /// public `u64` count word, then the coefficients as one private message.
-/// The prover's recorder, the verifier's compressed-proof loop and the
-/// BlindFold prover all call this, so the encoding has one owner.
+/// Use this encoding when the protocol allows the prover to choose the width.
 pub fn append_compressed_round<F: Field + Encoding, T: Transcript>(transcript: &mut T, sent: &[F]) {
     transcript.append(&(sent.len() as u64));
     transcript.append_private(sent);

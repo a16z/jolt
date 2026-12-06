@@ -1,0 +1,79 @@
+#![cfg(feature = "prover")]
+#![expect(
+    clippy::unwrap_used,
+    reason = "tests require successful rounds and transcript draws"
+)]
+
+use jolt_field::{Fr, Ring, Zero};
+use jolt_poly::UnivariatePoly;
+use jolt_sumcheck::{ClearSumcheckRecorder, RoundEncoding, SumcheckError, SumcheckRecorder};
+use jolt_transcript::{protocol_tag, prover_transcript, FieldTranscript, Keccak};
+
+const SESSION: [u8; 32] = protocol_tag(b"jolt/sumcheck/recorder");
+
+#[test]
+fn scheduled_recorder_pads_the_stored_coefficients() {
+    let poly = UnivariatePoly::new([7, 11, 13].map(Fr::from_u64).to_vec());
+    let mut transcript = prover_transcript::<Keccak>(&SESSION, &0u64);
+    let mut recorder = ClearSumcheckRecorder::new();
+    let _challenge = recorder
+        .absorb_round_with_encoding(&poly, 4, RoundEncoding::ScheduledWidth, &mut transcript)
+        .unwrap();
+    let proof = recorder.finish(&[], &mut transcript).unwrap().proof;
+    assert_eq!(
+        proof.round_polynomials[0].coeffs_except_linear_term(),
+        &[7, 13, 0, 0].map(Fr::from_u64),
+    );
+}
+
+#[test]
+fn scheduled_recorder_checks_arbitrary_widths_before_absorption() {
+    let mut sample = 37u64;
+    for _ in 0..64 {
+        sample = sample
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        let degree = 2 + (sample % 16) as usize;
+        let mut padded = vec![Fr::zero(); degree + 2];
+        padded[degree] = Fr::from_u64(sample);
+        let poly = UnivariatePoly::new(padded);
+        let mut transcript = prover_transcript::<Keccak>(&SESSION, &sample);
+        let mut recorder = ClearSumcheckRecorder::new();
+
+        let mut try_round = |width| {
+            recorder.absorb_round_with_encoding(
+                &poly,
+                width,
+                RoundEncoding::ScheduledWidth,
+                &mut transcript,
+            )
+        };
+        assert!(matches!(try_round(0), Err(SumcheckError::ZeroDegreeBound)));
+        assert!(
+            matches!(try_round(degree - 1), Err(SumcheckError::DegreeBoundExceeded { got, max })
+            if got == degree && max == degree - 1)
+        );
+        assert!(matches!(
+            try_round(usize::MAX),
+            Err(SumcheckError::DegreeOverflow { degree: usize::MAX })
+        ));
+        let too_large = usize::MAX - 1 - (sample % 4096) as usize;
+        assert!(
+            matches!(try_round(too_large), Err(SumcheckError::RoundWidthAllocationFailed { width })
+            if width == too_large)
+        );
+
+        let mut untouched = prover_transcript::<Keccak>(&SESSION, &sample);
+        let expected: Fr = untouched.challenge().unwrap();
+        let following: Fr = transcript.challenge().unwrap();
+        assert_eq!(following, expected);
+        let _challenge = recorder
+            .absorb_round_with_encoding(
+                &poly,
+                degree,
+                RoundEncoding::ScheduledWidth,
+                &mut transcript,
+            )
+            .unwrap();
+    }
+}

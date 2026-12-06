@@ -56,7 +56,11 @@ impl<'a> RoundNonces<'a> {
         rounds: usize,
         nonces: &'a [u64],
     ) -> Result<Self, SumcheckError<F>> {
-        let bits = round_pow_bits::<F, T>(degree)?;
+        let bits = if rounds == 0 {
+            0
+        } else {
+            round_pow_bits::<F, T>(degree)?
+        };
         let expected = if bits == 0 { 0 } else { rounds };
         Self::with_pricing(NoncePricing::Uniform(bits), expected, nonces)
     }
@@ -67,6 +71,9 @@ impl<'a> RoundNonces<'a> {
         nonces: &'a [u64],
     ) -> Result<Self, SumcheckError<F>> {
         let rounds = degrees.num_rounds();
+        if degrees.is_uniform() {
+            return Self::new::<F, T>(degrees.max_degree(), rounds, nonces);
+        }
         let mut pricing = Vec::new();
         pricing
             .try_reserve_exact(rounds)

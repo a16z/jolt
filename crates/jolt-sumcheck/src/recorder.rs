@@ -10,10 +10,11 @@
 //!
 //! The generated `begin_batch` drivers (`#[derive(SumcheckBatch)]` in
 //! `jolt-verifier`) call [`absorb_input_claims`](SumcheckRecorder::absorb_input_claims);
-//! the prove-side round loop calls `absorb_round` per round and `finish` once.
+//! the prove-side round loop calls `absorb_round_with_encoding` per round and
+//! `finish` once.
 //! The clear verifier also runs `begin_batch` (with [`ClearSumcheckRecorder`])
 //! so the two sides share the head's Fiat-Shamir sequence structurally.
-//! Without the `prover` feature only that head remains: `absorb_round`,
+//! Without the `prover` feature only that head remains: `absorb_round_with_encoding`,
 //! `finish` and the committed recorder belong to the prover.
 
 #[cfg(all(feature = "committed", feature = "prover"))]
@@ -41,11 +42,11 @@ use crate::proof::CompressedSumcheckProof;
 #[cfg(all(feature = "committed", feature = "prover"))]
 use crate::proof::SumcheckProof;
 #[cfg(feature = "prover")]
-use crate::round_proof::append_compressed_round;
+use crate::round_proof::RoundEncoding;
 
 /// Records one sumcheck's proof material, abstracting over clear vs. committed
 /// (ZK) recording: `absorb_input_claims` once (from `begin_batch`),
-/// `absorb_round` per round (grinding a clear round's proof of work and
+/// `absorb_round_with_encoding` per round (grinding a clear round's proof of work and
 /// returning the Fiat-Shamir challenge), then
 /// `finish` with the flattened output-claim values.
 pub trait SumcheckRecorder<F: Field> {
@@ -82,6 +83,33 @@ pub trait SumcheckRecorder<F: Field> {
     ) -> Result<F, SumcheckError<F>>
     where
         T: FieldTranscript<F> + ProverTranscript;
+
+    /// Records a round with the protocol's transcript encoding. A scheduled-width
+    /// recorder absorbs exactly `degree_bound` coefficients, including the
+    /// constant and any trailing zero padding and omitting the linear term,
+    /// then grinds at the difficulty for that bound before drawing the challenge.
+    /// Recorders with their own framing may delegate to [`Self::absorb_round`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SumcheckError::UnsupportedRoundEncoding`] if the recorder
+    /// does not implement scheduled-width encoding.
+    #[cfg(feature = "prover")]
+    fn absorb_round_with_encoding<T>(
+        &mut self,
+        round_poly: &UnivariatePoly<F>,
+        degree_bound: usize,
+        encoding: RoundEncoding,
+        transcript: &mut T,
+    ) -> Result<F, SumcheckError<F>>
+    where
+        T: FieldTranscript<F> + ProverTranscript,
+    {
+        match encoding {
+            RoundEncoding::CountPrefixed => self.absorb_round(round_poly, degree_bound, transcript),
+            RoundEncoding::ScheduledWidth => Err(SumcheckError::UnsupportedRoundEncoding),
+        }
+    }
 
     /// Record the flattened output-claim values (canonical absorb order) and
     /// assemble the proof. Clear: the values as one private message
@@ -154,8 +182,30 @@ impl<F: Field + Encoding> SumcheckRecorder<F> for ClearSumcheckRecorder<F> {
     where
         T: FieldTranscript<F> + ProverTranscript,
     {
-        let compressed = round_poly.compress();
-        append_compressed_round(transcript, compressed.coeffs_except_linear_term());
+        self.absorb_round_with_encoding(
+            round_poly,
+            degree_bound,
+            RoundEncoding::CountPrefixed,
+            transcript,
+        )
+    }
+
+    #[cfg(feature = "prover")]
+    fn absorb_round_with_encoding<T>(
+        &mut self,
+        round_poly: &UnivariatePoly<F>,
+        degree_bound: usize,
+        encoding: RoundEncoding,
+        transcript: &mut T,
+    ) -> Result<F, SumcheckError<F>>
+    where
+        T: FieldTranscript<F> + ProverTranscript,
+    {
+        let compressed = match encoding {
+            RoundEncoding::CountPrefixed => round_poly.compress(),
+            RoundEncoding::ScheduledWidth => compress_at_width(round_poly, degree_bound)?,
+        };
+        encoding.absorb_compressed_round(transcript, compressed.coeffs_except_linear_term());
         grind_round(
             degree_bound,
             self.round_polynomials.len(),
@@ -185,6 +235,35 @@ impl<F: Field + Encoding> SumcheckRecorder<F> for ClearSumcheckRecorder<F> {
             committed_witness: None,
         })
     }
+}
+
+#[cfg(feature = "prover")]
+fn compress_at_width<F: Field>(
+    round_poly: &UnivariatePoly<F>,
+    degree: usize,
+) -> Result<CompressedPoly<F>, SumcheckError<F>> {
+    if degree == 0 {
+        return Err(SumcheckError::ZeroDegreeBound);
+    }
+    let full_width = degree
+        .checked_add(1)
+        .ok_or(SumcheckError::DegreeOverflow { degree })?;
+    let coefficients = round_poly.coefficients();
+    if let Some((got, _)) = coefficients
+        .iter()
+        .enumerate()
+        .skip(full_width)
+        .rfind(|(_, coefficient)| !coefficient.is_zero())
+    {
+        return Err(SumcheckError::DegreeBoundExceeded { got, max: degree });
+    }
+    let mut sent = Vec::new();
+    sent.try_reserve_exact(degree)
+        .map_err(|_| SumcheckError::RoundWidthAllocationFailed { width: degree })?;
+    sent.push(coefficients.first().copied().unwrap_or_else(F::zero));
+    sent.extend(coefficients.iter().take(full_width).skip(2).copied());
+    sent.resize(degree, F::zero());
+    Ok(CompressedPoly::new(sent))
 }
 
 /// The committed (ZK) recorder: Pedersen-commits each round polynomial and the
@@ -239,6 +318,19 @@ where
         T: FieldTranscript<F> + ProverTranscript,
     {
         self.builder.commit_round(round_poly, transcript)
+    }
+
+    fn absorb_round_with_encoding<T>(
+        &mut self,
+        round_poly: &UnivariatePoly<F>,
+        degree_bound: usize,
+        _encoding: RoundEncoding,
+        transcript: &mut T,
+    ) -> Result<F, SumcheckError<F>>
+    where
+        T: FieldTranscript<F> + ProverTranscript,
+    {
+        self.absorb_round(round_poly, degree_bound, transcript)
     }
 
     fn finish<T>(

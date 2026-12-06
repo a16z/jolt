@@ -28,9 +28,11 @@
 //!
 //! # Proof compatibility
 //!
-//! Uniform degree schedules preserve existing clear proof bytes at the same
-//! bound. A non-uniform schedule can change clear proof bytes and later
-//! transcript challenges through per-round padding or proof-of-work pricing.
+//! With the default count-prefixed encoding, uniform degree schedules preserve
+//! existing clear proof bytes at the same bound. A protocol can select
+//! [`RoundEncoding::ScheduledWidth`] to omit the count when the public schedule
+//! fixes every round's width. A non-uniform schedule can change clear proof
+//! bytes and later challenges through per-round padding or proof-of-work pricing.
 //! A derived uniform schedule can also change bytes if the active-member
 //! rule reduces the batch degree bound. For example, over
 //! `F128`, a one-round linear member batched with a present zero-round member
@@ -124,6 +126,7 @@ pub mod claim;
 pub mod committed;
 pub mod domain;
 pub mod error;
+pub mod padding;
 mod pow;
 pub mod proof;
 #[cfg(feature = "prover")]
@@ -158,6 +161,7 @@ pub use domain::{
     BooleanHypercube, CenteredIntegerDomain, EqFactoredRound, SumcheckDomain, SumcheckDomainSpec,
 };
 pub use error::{RoundTarget, SumcheckError};
+pub use padding::{ConstantTail, PaddingError};
 #[cfg(feature = "prover")]
 pub use pow::grind_round;
 pub use pow::round_pow_bits;
@@ -180,7 +184,7 @@ pub use r1cs::{
 #[cfg(all(feature = "committed", feature = "prover"))]
 pub use recorder::CommittedSumcheckRecorder;
 pub use recorder::{ClearSumcheckRecorder, RecordedSumcheck, SumcheckRecorder};
-pub use round_proof::{append_compressed_round, ClearRound, RoundMessage};
+pub use round_proof::{append_compressed_round, ClearRound, RoundEncoding, RoundMessage};
 pub use schedule::{DegreeSchedule, MemberDegrees};
 #[cfg(feature = "prover")]
 pub use single::{prove_single, prove_single_with, ClearProverRounds, ProverRoundChannel};

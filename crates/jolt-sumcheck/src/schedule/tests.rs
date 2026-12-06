@@ -120,40 +120,48 @@ fn validation_rejects_unrepresentable_degrees() {
     assert!(DegreeSchedule::uniform(0, 0).validate::<F>().is_ok());
 }
 
-#[cfg(target_pointer_width = "64")]
 #[test]
-fn empty_uniform_schedule_checks_the_declared_pow_difficulty() {
-    use jolt_field::F128;
+fn empty_compressed_proof_accepts_only_without_nonces() {
+    use jolt_field::F64;
 
-    use crate::SumcheckClaim;
+    use crate::{RoundEncoding, SumcheckClaim};
 
-    let degree = 1usize << 58;
-    let claimed_sum = F128::from_u64(1);
-    let proof = CompressedSumcheckProof {
+    let claimed_sum = F64::from_u64(1);
+    let claim = SumcheckClaim::new(0, 1, claimed_sum);
+    let schedule = DegreeSchedule::uniform(0, 1).with_round_encoding(RoundEncoding::ScheduledWidth);
+    let mut proof = CompressedSumcheckProof {
         round_polynomials: Vec::new(),
         pow_nonces: Vec::new(),
     };
     let tag = protocol_tag(b"empty-schedule-pow");
     let transcript = || prover_transcript::<Blake2b512>(&tag, b"");
-    assert!(matches!(
-        SumcheckVerifier::verify_compressed(
-            &SumcheckClaim::new(0, degree, claimed_sum),
-            &proof,
-            BooleanHypercube,
-            &mut transcript(),
-        ),
-        Err(SumcheckError::PowDifficulty { degree: got }) if got == degree
-    ));
-    assert!(matches!(
-        SumcheckVerifier::verify_compressed_scheduled(
-            claimed_sum,
-            &DegreeSchedule::uniform(0, degree),
-            &proof,
-            BooleanHypercube,
-            &mut transcript(),
-        ),
-        Err(SumcheckError::PowDifficulty { degree: got }) if got == degree
-    ));
+    let verify = |proof: &CompressedSumcheckProof<F64>| {
+        [
+            SumcheckVerifier::verify_compressed(&claim, proof, BooleanHypercube, &mut transcript()),
+            SumcheckVerifier::verify_compressed_scheduled(
+                claimed_sum,
+                &schedule,
+                proof,
+                BooleanHypercube,
+                &mut transcript(),
+            ),
+        ]
+    };
+    for reduction in verify(&proof) {
+        let reduction = reduction.unwrap();
+        assert!(reduction.point.is_empty());
+        assert_eq!(reduction.value, claimed_sum);
+    }
+    proof.pow_nonces.push(0);
+    for reduction in verify(&proof) {
+        assert!(matches!(
+            reduction,
+            Err(SumcheckError::WrongNumberOfPowNonces {
+                expected: 0,
+                got: 1,
+            })
+        ));
+    }
 }
 
 #[test]

@@ -1,5 +1,5 @@
 use jolt_field::Field;
-use jolt_poly::UnivariatePolynomial;
+use jolt_poly::{eval_round_wire, CompressedPoly, WireFormat};
 use jolt_transcript::{require_no_pow, Encoding, FieldTranscript};
 
 use crate::claim::{EvaluationClaim, SumcheckClaim, SumcheckStatement};
@@ -10,7 +10,7 @@ use crate::domain::{BooleanHypercube, SumcheckDomain};
 use crate::error::SumcheckError;
 use crate::pow::RoundNonces;
 use crate::proof::CompressedSumcheckProof;
-use crate::round_proof::{append_compressed_round, ClearRound, RoundMessage};
+use crate::round_proof::{ClearRound, RoundEncoding, RoundMessage};
 use crate::schedule::DegreeSchedule;
 
 pub struct SumcheckVerifier;
@@ -89,7 +89,6 @@ impl SumcheckVerifier {
         Ok(EvaluationClaim::new(challenges, running_sum))
     }
 
-    #[tracing::instrument(skip_all, name = "SumcheckVerifier::verify_compressed")]
     pub fn verify_compressed<F, T>(
         claim: &SumcheckClaim<F>,
         proof: &CompressedSumcheckProof<F>,
@@ -106,16 +105,22 @@ impl SumcheckVerifier {
         Self::reduce_compressed(
             claim.claimed_sum,
             std::iter::repeat_n(claim.degree, claim.num_vars),
-            proof,
+            proof
+                .round_polynomials
+                .iter()
+                .map(CompressedPoly::coeffs_except_linear_term),
             pow,
+            RoundEncoding::CountPrefixed,
             transcript,
         )
     }
 
     /// Verifies compressed Boolean-hypercube rounds using the public degree
     /// schedule for the width checks and proof-of-work pricing. For a uniform
-    /// schedule, the prover can choose each round's width up to the bound.
-    /// Non-uniform schedules require exactly the scheduled widths.
+    /// count-prefixed schedule, the prover can choose each width up to the bound.
+    /// Non-uniform schedules and the scheduled-width encoding require exactly
+    /// the scheduled widths. The latter omits the coefficient count from each
+    /// transcript absorb.
     ///
     /// Convert raw bounds with [`DegreeSchedule::into_compressed_widths`]
     /// before calling this method. A zero bound in a nonempty schedule returns
@@ -136,35 +141,116 @@ impl SumcheckVerifier {
         F: Field + Encoding,
         T: FieldTranscript<F>,
     {
+        let BooleanHypercube = domain;
+        Self::verify_compressed_schedule(
+            claimed_sum,
+            degrees,
+            proof
+                .round_polynomials
+                .iter()
+                .map(CompressedPoly::coeffs_except_linear_term),
+            &proof.pow_nonces,
+            transcript,
+        )
+    }
+
+    /// Checks the round count, coefficient widths and nonce count of a
+    /// compressed proof before the caller starts transcript replay.
+    pub fn validate_compressed_scheduled<F, T>(
+        degrees: &DegreeSchedule,
+        proof: &CompressedSumcheckProof<F>,
+    ) -> Result<(), SumcheckError<F>>
+    where
+        F: Field,
+        T: FieldTranscript<F>,
+    {
+        Self::compressed_nonces::<F, T>(
+            degrees,
+            proof
+                .round_polynomials
+                .iter()
+                .map(CompressedPoly::coeffs_except_linear_term),
+            &proof.pow_nonces,
+            true,
+        )
+        .map(|_| ())
+    }
+
+    /// Verifies compressed rounds over the Boolean hypercube directly from
+    /// borrowed coefficient slices. With scheduled widths, every coefficient
+    /// width and the nonce count must match before the first transcript write.
+    /// The caller must discharge the returned evaluation against its oracle.
+    pub fn verify_compressed_scheduled_borrowed<F, T>(
+        claimed_sum: F,
+        degrees: &DegreeSchedule,
+        rounds: &[&[F]],
+        pow_nonces: &[u64],
+        transcript: &mut T,
+    ) -> Result<EvaluationClaim<F>, SumcheckError<F>>
+    where
+        F: Field + Encoding,
+        T: FieldTranscript<F>,
+    {
+        Self::verify_compressed_schedule(
+            claimed_sum,
+            degrees,
+            rounds.iter().copied(),
+            pow_nonces,
+            transcript,
+        )
+    }
+
+    fn verify_compressed_schedule<'a, F, T>(
+        claimed_sum: F,
+        degrees: &DegreeSchedule,
+        rounds: impl ExactSizeIterator<Item = &'a [F]> + Clone,
+        pow_nonces: &[u64],
+        transcript: &mut T,
+    ) -> Result<EvaluationClaim<F>, SumcheckError<F>>
+    where
+        F: Field + Encoding + 'a,
+        T: FieldTranscript<F>,
+    {
+        let pow = Self::compressed_nonces::<F, T>(degrees, rounds.clone(), pow_nonces, false)?;
+        Self::reduce_compressed(
+            claimed_sum,
+            degrees.degrees(),
+            rounds,
+            pow,
+            degrees.round_encoding(),
+            transcript,
+        )
+    }
+
+    fn compressed_nonces<'a, 'n, F, T>(
+        degrees: &DegreeSchedule,
+        rounds: impl ExactSizeIterator<Item = &'a [F]>,
+        nonces: &'n [u64],
+        preflight_variable_widths: bool,
+    ) -> Result<RoundNonces<'n>, SumcheckError<F>>
+    where
+        F: Field + 'a,
+        T: FieldTranscript<F>,
+    {
         degrees.validate()?;
         degrees.validate_compressed_widths()?;
-        if degrees.is_uniform() {
-            let claim = SumcheckClaim {
-                num_vars: degrees.num_rounds(),
-                degree: degrees.max_degree(),
-                claimed_sum,
-            };
-            return Self::verify_compressed(&claim, proof, domain, transcript);
-        }
-        let BooleanHypercube = domain;
-        Self::check_round_count(degrees.num_rounds(), proof.round_polynomials.len())?;
-        for (round, (poly, degree)) in proof
-            .round_polynomials
-            .iter()
-            .zip(degrees.degrees())
-            .enumerate()
-        {
-            Self::check_compressed_width(round, poly.degree(), degree)?;
-            if poly.degree() != degree {
-                return Err(SumcheckError::WrongRoundWidth {
-                    round,
-                    expected: degree,
-                    got: poly.degree(),
-                });
+        Self::check_round_count(degrees.num_rounds(), rounds.len())?;
+        let exact =
+            !degrees.is_uniform() || degrees.round_encoding() == RoundEncoding::ScheduledWidth;
+        if preflight_variable_widths || exact {
+            for (round, (coefficients, degree)) in rounds.zip(degrees.degrees()).enumerate() {
+                let got = coefficients.len();
+                Self::check_compressed_width(round, got, degree)?;
+                if exact && got != degree {
+                    return Err(SumcheckError::WrongRoundWidth {
+                        round,
+                        expected: degree,
+                        got,
+                    });
+                }
             }
         }
-        let pow = RoundNonces::scheduled::<F, T>(degrees, &proof.pow_nonces)?;
-        Self::reduce_compressed(claimed_sum, degrees.degrees(), proof, pow, transcript)
+        RoundNonces::scheduled::<F, T>(degrees, nonces)
     }
 
     fn check_round_count<F: Field>(expected: usize, got: usize) -> Result<(), SumcheckError<F>> {
@@ -188,28 +274,32 @@ impl SumcheckVerifier {
         Ok(())
     }
 
-    fn reduce_compressed<F, T>(
+    #[tracing::instrument(skip_all, name = "SumcheckVerifier::verify_compressed")]
+    fn reduce_compressed<'a, F, T>(
         mut running_sum: F,
         degrees: impl Iterator<Item = usize>,
-        proof: &CompressedSumcheckProof<F>,
+        rounds: impl ExactSizeIterator<Item = &'a [F]>,
         pow: RoundNonces<'_>,
+        encoding: RoundEncoding,
         transcript: &mut T,
     ) -> Result<EvaluationClaim<F>, SumcheckError<F>>
     where
-        F: Field + Encoding,
+        F: Field + Encoding + 'a,
         T: FieldTranscript<F>,
     {
-        let mut challenges = Vec::with_capacity(proof.round_polynomials.len());
-        for (round, (round_proof, degree)) in
-            proof.round_polynomials.iter().zip(degrees).enumerate()
-        {
-            let coeffs = round_proof.coeffs_except_linear_term();
+        let mut challenges = Vec::new();
+        challenges.try_reserve_exact(rounds.len()).map_err(|_| {
+            SumcheckError::ScheduleAllocationFailed {
+                rounds: rounds.len(),
+            }
+        })?;
+        for (round, (coeffs, degree)) in rounds.zip(degrees).enumerate() {
             Self::check_compressed_width(round, coeffs.len(), degree)?;
 
-            append_compressed_round(transcript, coeffs);
+            encoding.absorb_compressed_round(transcript, coeffs);
             pow.check(round, transcript)?;
             let r: F = transcript.challenge()?;
-            running_sum = round_proof.evaluate_with_hint(running_sum, r);
+            running_sum = eval_round_wire(WireFormat::Compressed, coeffs, running_sum, r);
             challenges.push(r);
         }
 
