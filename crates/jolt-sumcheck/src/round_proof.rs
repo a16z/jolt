@@ -63,11 +63,11 @@ pub fn append_compressed_round<F: Field + Encoding, T: Transcript>(transcript: &
 
 /// The actual degree of `coefficients` if any coefficient above `degree` is
 /// nonzero, else `None`. Kernels may sample a polynomial at more points than
-/// its degree needs, leaving zero leading coefficients, so every degree-bound
-/// check ignores them through this one helper. The scan visits every
-/// coefficient above the bound, zeros included, so its length depends only
-/// on public sizes; only invalid output takes the slower path that finds the
-/// degree.
+/// its degree needs, leaving zero leading coefficients. The batch prover's
+/// member check, the single-instance wire encoder, and `padded_coefficients`
+/// ignore those zeros. The scan visits every coefficient above the bound, so
+/// its length depends only on public sizes. Only invalid output takes the
+/// slower path that finds the degree.
 pub(crate) fn excess_degree<F: Field>(coefficients: &[F], degree: usize) -> Option<usize> {
     let excess = coefficients
         .iter()
@@ -112,12 +112,16 @@ pub fn padded_coefficients<F: Field>(
 ///
 /// # Errors
 ///
-/// As [`padded_coefficients`].
+/// [`SumcheckError::ZeroDegreeBound`] for degree zero. Otherwise, the errors
+/// are those of [`padded_coefficients`].
 pub fn compressed_wire<F: Field>(
     poly: &UnivariatePoly<F>,
     degree: usize,
 ) -> Result<Vec<F>, SumcheckError<F>> {
-    let padded = padded_coefficients(poly, degree.max(1))?;
+    if degree == 0 {
+        return Err(SumcheckError::ZeroDegreeBound);
+    }
+    let padded = padded_coefficients(poly, degree)?;
     Ok(UnivariatePoly::new(padded)
         .compress()
         .coeffs_except_linear_term()
