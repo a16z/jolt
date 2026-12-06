@@ -247,10 +247,8 @@ where
     // discards the error and continues to check_eof.
     let bytes = message_bytes::<F>(len);
     transcript.require(bytes.is_ok())?;
-    // An empty message squeezes nothing. Single-challenge tapes: 56 bytes for
-    // BN254, 32 for Akita's Prime128Offset6A23801F, and 8, 16 and 24 for the
-    // binary fields and Prime64Offset59. Other lengths take spongefish's
-    // boxed squeeze.
+    // These small fixed widths use stack buffers. Other nonempty lengths
+    // take spongefish's boxed squeeze.
     let challenges = match bytes? {
         0 => decode(&[]),
         8 => decode(&transcript.squeeze_array::<8>()),
@@ -258,6 +256,7 @@ where
         24 => decode(&transcript.squeeze_array::<24>()),
         32 => decode(&transcript.squeeze_array::<32>()),
         56 => decode(&transcript.squeeze_array::<56>()),
+        72 => decode(&transcript.squeeze_array::<72>()),
         bytes => transcript.squeeze(bytes, decode),
     };
     transcript.require(challenges.is_some())?;

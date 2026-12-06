@@ -23,7 +23,7 @@ pub trait Scalar: Ring + From<InnerFr<Self::Config>> + Into<InnerFr<Self::Config
 }
 
 #[inline(always)]
-fn mac_with_carry(a: u64, b: u64, c: u64, carry: &mut u64) -> u64 {
+const fn mac_with_carry(a: u64, b: u64, c: u64, carry: &mut u64) -> u64 {
     let tmp = (a as u128) + (b as u128) * (c as u128) + (*carry as u128);
     *carry = (tmp >> 64) as u64;
     tmp as u64
@@ -115,13 +115,45 @@ fn compare_5(a: ([u64; N], u64), b: ([u64; N], u64)) -> Ordering {
     a.1.cmp(&b.1).then_with(|| compare_4(a.0, b.0))
 }
 
+const fn barrett_reciprocal_is_bounded(modulus: BigInt<N>, mu: u64) -> bool {
+    let [p0, p1, p2, p3] = modulus.0;
+    let mut carry = 0;
+    let mut product = BigInt([
+        mac_with_carry(0, p0, mu, &mut carry),
+        mac_with_carry(0, p1, mu, &mut carry),
+        mac_with_carry(0, p2, mu, &mut carry),
+        mac_with_carry(0, p3, mu, &mut carry),
+        carry,
+    ]);
+    let mut shift = modulus.const_num_bits() - 64;
+    while shift != 0 {
+        product = product.const_shr();
+        shift -= 1;
+    }
+    let [lo, hi, ..] = product.0;
+    let scaled_product = (hi as u128) << 64 | lo as u128;
+
+    // For n = 2^k and B = 2^64, this difference is ceil((n*B/2 - mu*p)/(n/B)).
+    // Bounding it by B-1-mu gives a total error below one since n/(2p) < (mu+1)/B.
+    match (1u128 << 127).checked_sub(scaled_product) {
+        Some(error) => error != 0 && error <= (!mu) as u128,
+        None => false,
+    }
+}
+
 /// One Barrett step on c < p * 2^64 using the arkworks reciprocal for 2p.
 /// For k = bit_length(p) and mu = floor(2^(k+63) / p), the error before
 /// rounding the estimated quotient down is bounded by
-/// 2^k / (2p) + (2^(k+63) - mu*p) / 2^k. The bound is below one for the
-/// scalar moduli used here, leaving a remainder below 4p after rounding.
+/// 2^k / (2p) + (2^(k+63) - mu*p) / 2^k. The compile-time check keeps
+/// this below one, leaving a remainder below 4p after rounding.
 #[inline(always)]
 fn barrett_reduce_5_to_4<C: MontConfig<N>>(c: BigInt<5>) -> BigInt<N> {
+    const {
+        assert!(
+            barrett_reciprocal_is_bounded(C::MODULUS, C::BARRETT_MU),
+            "Barrett reciprocal can leave a remainder at or above 4p"
+        );
+    }
     let tilde_c: u64 = if C::MODULUS_HAS_SPARE_BIT {
         (c.0[N] << C::MODULUS_NUM_SPARE_BITS) + (c.0[N - 1] >> (64 - C::MODULUS_NUM_SPARE_BITS))
     } else {
@@ -130,6 +162,19 @@ fn barrett_reduce_5_to_4<C: MontConfig<N>>(c: BigInt<5>) -> BigInt<N> {
     let m: u64 = ((tilde_c as u128 * C::BARRETT_MU as u128) >> 64) as u64;
 
     let (m2p_lo, m2p_hi) = C::MODULUS_TIMES_2_NPLUS1;
+    if C::MODULUS_NUM_SPARE_BITS == 1 {
+        // 2p fits in four limbs and its low limb is nonzero because p is odd.
+        // Add m*(-2p) modulo 2^320 to fuse the product and subtraction.
+        let [p0, p1, p2, p3] = m2p_lo;
+        let [c0, c1, c2, c3, c4] = c.0;
+        let mut carry = 0;
+        let r0 = mac_with_carry(c0, p0.wrapping_neg(), m, &mut carry);
+        let r1 = mac_with_carry(c1, !p1, m, &mut carry);
+        let r2 = mac_with_carry(c2, !p2, m, &mut carry);
+        let r3 = mac_with_carry(c3, !p3, m, &mut carry);
+        let r4 = c4.wrapping_add(carry).wrapping_sub(m);
+        return barrett_cond_subtract::<C>(BigInt([r0, r1, r2, r3, r4]));
+    }
     let mut m2p = BigInt([m2p_lo[0], m2p_lo[1], m2p_lo[2], m2p_lo[3], m2p_hi]);
     let mut carry = 0u64;
     for limb in &mut m2p.0 {
@@ -689,6 +734,39 @@ mod tests {
         assert_eq!(left.reduce(), -F::from_u64(79));
     }
 
+    fn small_scalar_accumulator_reduces_full_width_sums_and_merges<F: Scalar>() {
+        let mut limbs = F::Config::MODULUS;
+        assert!(!limbs.sub_with_borrow(&BigInt::from(1u64)));
+        let value = InnerFr::<F::Config>::new_unchecked(limbs);
+        let x = F::from(value);
+        let positive_term = value * InnerFr::<F::Config>::from(u64::MAX);
+        let negative_term = value * InnerFr::<F::Config>::from(i64::MIN);
+        let mut positive = FrSmallScalarAccumulator::default();
+        let mut negative = FrSmallScalarAccumulator::default();
+        let mut mixed = FrSmallScalarAccumulator::default();
+
+        // BN254 needs six positive terms or eleven negative terms to carry.
+        for steps in 1..=12 {
+            positive.fmadd_u64(x, u64::MAX);
+            negative.fmadd_i64(x, i64::MIN);
+            mixed.fmadd_u64(x, u64::MAX);
+            mixed.fmadd_i64(x, i64::MIN);
+            let count = InnerFr::<F::Config>::from(steps);
+            for (acc, term) in [
+                (positive, positive_term),
+                (negative, negative_term),
+                (mixed, positive_term + negative_term),
+            ] {
+                let expected = count * term;
+                assert_eq!(acc.reduce().montgomery(), expected);
+
+                let mut merged = acc;
+                merged.merge(acc);
+                assert_eq!(merged.reduce().montgomery(), expected + expected);
+            }
+        }
+    }
+
     fn signed_product_accumulator_reduces_and_merges<F: Scalar>() {
         let terms = [
             (F::from_u64(3), S256::from_i128(17)),
@@ -799,6 +877,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn barrett_reciprocal_rejects_modulus_with_remainder_above_4p() {
+        let modulus = BigInt([
+            0x1c28_0bce_f853_8dc7,
+            0xb9b3_c8ea_28eb_119b,
+            0x0610_8d51_7dc5_4582,
+            0x7e60_097c_e28d_48bb,
+        ]);
+        assert!(!barrett_reciprocal_is_bounded(
+            modulus,
+            0x81a5_4fa6_c0bc_8738
+        ));
+    }
+
     #[derive(MontConfig)]
     #[modulus = "115792089237316195423570985008687907853269984665640564039457584007908834671663"]
     #[generator = "3"]
@@ -827,6 +919,7 @@ mod tests {
                     accumulator_add_matches_fmadd_by_one,
                     accumulator_repeated_add_reduces_exactly,
                     small_scalar_accumulator_reduces_signed_terms,
+                    small_scalar_accumulator_reduces_full_width_sums_and_merges,
                     signed_product_accumulator_reduces_and_merges,
                     signed_product_accumulator_i128_matches_field,
                 );

@@ -85,6 +85,12 @@ mod tests {
             matches_canonical_bytes(&Fr::from_u64(0x0102_0304));
             matches_canonical_bytes(&Fq::from_u64(7));
         }
+        #[cfg(feature = "bls12-381")]
+        {
+            use crate::{Bls12381Fq, Bls12381Fr, Ring};
+            matches_canonical_bytes(&-Bls12381Fr::from_u64(1));
+            matches_canonical_bytes(&-Bls12381Fq::from_u64(1));
+        }
         #[cfg(feature = "solinas")]
         {
             use crate::{Prime128Offset6A23801F, Prime31Offset19, Prime64Offset59, Ring};

@@ -4,9 +4,7 @@
 use ark_bls12_381::{Fq as ArkFq, Fr as ArkFr};
 use ark_ff::{AdditiveGroup, BigInt, BigInteger, Field as ArkField, PrimeField, UniformRand};
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
-use jolt_algebra::bls12_381::{
-    Fq, Fr, FrSignedProductAccumulator, FrSmallScalarAccumulator, WideAccumulator,
-};
+use jolt_algebra::bls12_381::{Fq, Fr, FrSignedProductAccumulator, WideAccumulator};
 use jolt_algebra::signed::S256;
 use jolt_algebra::{Accumulator, CanonicalEncoding, Field, JoltField, Ring, WithAccumulator, Zero};
 use rand::{Rng, SeedableRng};
@@ -75,7 +73,8 @@ fn scalar_arithmetic_and_integer_conversions_match_arkworks() {
 fn scalar_products_at_maximal_montgomery_representatives() {
     let a = maximal_montgomery_representative();
     let x = Fr::from(a);
-    for scalar in [0, 1, 2, 1 << 63, u64::MAX - 1, u64::MAX] {
+    // Eleven produces a Barrett intermediate above 2^256 with a nonzero quotient.
+    for scalar in [0, 1, 2, 11, 1 << 63, u64::MAX - 1, u64::MAX] {
         assert_eq!(ArkFr::from(x.mul_u64(scalar)), a * ArkFr::from(scalar));
         assert_eq!(
             ArkFr::from(x.mul_u128(u128::from(scalar))),
@@ -178,23 +177,6 @@ fn wide_accumulator_matches_naive_arkworks_sum() {
     expected += a + a * ArkFr::from(u64::MAX) + a * ArkFr::from(u128::MAX);
     lhs.merge(rhs);
     assert_eq!(ArkFr::from(lhs.reduce()), expected);
-}
-
-#[test]
-fn small_scalar_accumulator_reduces_full_width_sums_and_merges() {
-    let a = maximal_montgomery_representative();
-    let x = Fr::from(a);
-    let mut acc = FrSmallScalarAccumulator::default();
-    for steps in 1..=12 {
-        acc.fmadd_u64(x, u64::MAX);
-        acc.fmadd_i64(x, i64::MIN);
-        let expected = a * (ArkFr::from(u64::MAX) + ArkFr::from(i64::MIN)) * ArkFr::from(steps);
-        assert_eq!(ArkFr::from(acc.reduce()), expected);
-
-        let mut merged = acc;
-        merged.merge(acc);
-        assert_eq!(ArkFr::from(merged.reduce()), expected.double());
-    }
 }
 
 #[test]
