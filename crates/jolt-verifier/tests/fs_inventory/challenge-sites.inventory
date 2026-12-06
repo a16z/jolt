@@ -18,7 +18,8 @@ jolt-spartan-verifier::key.rs::SpartanKey<F>::begin_inner::challenge#1
 jolt-spartan-verifier::key.rs::SpartanKey<F>::begin_inner::challenge#2
 jolt-spartan-verifier::key.rs::SpartanKey<F>::begin_inner::challenge#3
 jolt-sumcheck::r1cs.rs::append_sumcheck_r1cs_constraints_for_domain::challenge#0
-jolt-sumcheck::recorder.rs::ClearSumcheckRecorder<F>::absorb_round_with_encoding::challenge#1
+jolt-sumcheck::recorder.rs::ClearSumcheckRecorder<F>::record_round::challenge#1
+jolt-sumcheck::recorder.rs::SumcheckRecorder::draw_batching_coefficient::challenge#0
 jolt-sumcheck::single/channels.rs::ClearVerifierRounds<'_,E,T>::verify_round::challenge#1
 jolt-sumcheck::verifier.rs::SumcheckVerifier::reduce_compressed::challenge#1
 jolt-sumcheck::verifier.rs::SumcheckVerifier::verify::challenge#1

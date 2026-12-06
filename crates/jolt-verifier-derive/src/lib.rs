@@ -162,11 +162,13 @@
 // where wildcard fallbacks to Err/None are the correct, version-stable idiom.
 
 use proc_macro::TokenStream;
-use proc_macro2::TokenStream as TokenStream2;
+use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
+use syn::Result as SynResult;
 use syn::{
-    parse_macro_input, parse_quote, Attribute, Data, DeriveInput, Fields, GenericArgument,
-    GenericParam, Ident, ItemFn, Meta, PathArguments, Token, Type,
+    parse_macro_input, parse_quote, Attribute, Data, DeriveInput, Error, Expr, ExprLit, Field,
+    Fields, GenericArgument, GenericParam, Generics, Ident, ItemFn, Lit, Meta, MetaNameValue, Path,
+    PathArguments, Token, Type,
 };
 
 /// Assign a verifier function's transcript operations to a Fiat-Shamir audit scope.
@@ -209,7 +211,7 @@ pub fn fs_scope_guard(input: TokenStream) -> TokenStream {
     fs_scope_guard_statement(&scope).into()
 }
 
-fn validate_fs_scope(scope: &Ident) -> syn::Result<()> {
+fn validate_fs_scope(scope: &Ident) -> SynResult<()> {
     let valid = matches!(
         scope.to_string().as_str(),
         "Preamble"
@@ -226,7 +228,7 @@ fn validate_fs_scope(scope: &Ident) -> syn::Result<()> {
             | "BlindFold"
     );
     if !valid {
-        return Err(syn::Error::new_spanned(
+        return Err(Error::new_spanned(
             scope,
             "unknown Fiat-Shamir verifier scope",
         ));
@@ -253,11 +255,15 @@ fn fs_scope_guard_statement(scope: &Ident) -> TokenStream2 {
 /// `#[sumcheck_batch(crate = "...")]` overrides the `::jolt_verifier` path
 /// the generated code names this crate by (the defining crate passes
 /// `"crate"`).
+///
+/// Use `#[sumcheck_batch(round_encoding = "scheduled_width")]` to omit the
+/// coefficient count from each clear round's transcript message when the
+/// batch's public schedule fixes the widths. The default is `"count_prefixed"`.
 #[proc_macro_derive(SumcheckBatch, attributes(sumcheck_batch))]
 pub fn derive_sumcheck_batch(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     expand(input)
-        .unwrap_or_else(syn::Error::into_compile_error)
+        .unwrap_or_else(Error::into_compile_error)
         .into()
 }
 
@@ -298,7 +304,7 @@ fn per_member(
     }
 }
 
-fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
+fn expand(input: DeriveInput) -> SynResult<TokenStream2> {
     let name = &input.ident;
     let vis = &input.vis;
 
@@ -308,7 +314,7 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
         .map(str::to_string)
         .filter(|base| !base.is_empty())
         .ok_or_else(|| {
-            syn::Error::new_spanned(
+            Error::new_spanned(
                 name,
                 "a #[derive(SumcheckBatch)] struct must be named `<Stage>Sumchecks`",
             )
@@ -337,9 +343,9 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
     let plans = fields
         .iter()
         .map(plan_field)
-        .collect::<syn::Result<Vec<_>>>()?;
+        .collect::<SynResult<Vec<_>>>()?;
     if plans.is_empty() {
-        return Err(syn::Error::new(
+        return Err(Error::new(
             name.span(),
             "SumcheckBatch requires at least one instance field",
         ));
@@ -444,6 +450,13 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
     };
 
     let degree_schedule_method = {
+        let encoding = options.scheduled_width.then(|| {
+            quote! {
+                .map(|schedule| schedule.with_round_encoding(
+                    ::jolt_sumcheck::RoundEncoding::ScheduledWidth,
+                ))
+            }
+        });
         let schedule_error = quote! {
             |error: ::jolt_sumcheck::SumcheckError<#f>| {
                 if let ::jolt_sumcheck::SumcheckError::ScheduleAllocationFailed { rounds } = error {
@@ -524,6 +537,7 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                 #(#member_degrees)*
                 ::jolt_sumcheck::DegreeSchedule::batched(__max_num_vars, __members)
                     .map_err(#schedule_error)
+                    #encoding
             }
         }
     };
@@ -608,11 +622,11 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                         quote! {
                             let #coeff = #sum
                                 .as_ref()
-                                .map(|_| transcript.challenge())
+                                .map(|_| recorder.draw_batching_coefficient(transcript))
                                 .transpose()?;
                         }
                     } else {
-                        quote!(let #coeff = transcript.challenge()?;)
+                        quote!(let #coeff = recorder.draw_batching_coefficient(transcript)?;)
                     }
                 });
 
@@ -755,25 +769,71 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
             __C: ::core::clone::Clone + ::jolt_transcript::Encoding,
             __T: ::jolt_transcript::FieldTranscript<#f>,
         {
-            use #relations::ConcreteSumcheck as _;
-
             let __num_proof_rounds = proof.compressed_round_count().map_err(#sumcheck_error)?;
             #check_round_count
 
+            self.verify_clear_with(
+                inputs,
+                input_points,
+                challenges,
+                claims,
+                |degrees, claimed_sum, transcript| {
+                    proof.verify_compressed_scheduled(degrees, claimed_sum, transcript)
+                },
+                transcript,
+                stage,
+            )
+        }
+
+        /// Verify a clear batch with a caller-supplied round verifier.
+        ///
+        /// The callback must verify the rounds against the supplied public
+        /// schedule, combined claim, and transcript. This lets protocols choose
+        /// how they read round messages while sharing the batch prelude,
+        /// opening-point derivation, and final claim check.
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "the composed tail threads every per-stage aggregate once"
+        )]
+        pub fn verify_clear_with<__T>(
+            &self,
+            inputs: &#input_claims_name<#f>,
+            input_points: &#input_points_name<#f>,
+            challenges: &#challenges_name<#f>,
+            claims: &#output_claims_name<#f>,
+            reduce: impl ::core::ops::FnOnce(
+                &::jolt_sumcheck::DegreeSchedule,
+                #f,
+                &mut __T,
+            ) -> ::core::result::Result<
+                ::jolt_sumcheck::EvaluationClaim<#f>,
+                ::jolt_sumcheck::SumcheckError<#f>,
+            >,
+            transcript: &mut __T,
+            stage: usize,
+        )
+            -> ::core::result::Result<#output_points_name<#f>, #krate::VerifierError>
+        where
+            __T: ::jolt_transcript::FieldTranscript<#f>,
+        {
             let mut __recorder = ::jolt_sumcheck::ClearSumcheckRecorder::<#f>::new();
             let (__batch, __coefficients) =
                 self.begin_batch(inputs, challenges, &mut __recorder, transcript)?;
 
-            let __reduction = proof
-                .verify_compressed_scheduled(
-                    __batch.degree_schedule(),
-                    __batch.claimed_sum,
-                    transcript,
-                )
+            let __degrees = __batch.degree_schedule();
+            let __reduction = reduce(__degrees, __batch.claimed_sum, transcript)
                 .map_err(#sumcheck_error)?;
+            let __point = __reduction.point.as_slice();
+            if __point.len() != __degrees.num_rounds() {
+                return ::core::result::Result::Err((#sumcheck_error)(
+                    ::jolt_sumcheck::SumcheckError::WrongNumberOfRounds {
+                        expected: __degrees.num_rounds(),
+                        got: __point.len(),
+                    },
+                ));
+            }
 
-            let __output_points =
-                self.derive_opening_points(__reduction.point.as_slice(), input_points)?;
+            let __output_points = self.derive_opening_points(__point, input_points)?;
             let __expected_final_claim = self.expected_final_claim(
                 &__coefficients,
                 input_points,
@@ -871,16 +931,31 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
         let field_bindings = plans.iter().map(|plan| {
             let id = &plan.ident;
             let field = format_ident!("__points_{}", id);
+            let member_points = quote! {
+                let __point = __member.instance_point(batch_point)?;
+                let __rounds = __member.rounds();
+                if __point.len() != __rounds {
+                    return ::core::result::Result::Err(
+                        #krate::VerifierError::StageClaimSumcheckFailed {
+                            stage: #base_lit.to_string(),
+                            reason: ::std::format!(
+                                "member {} returned a point of length {}, expected {}",
+                                ::core::stringify!(#id),
+                                __point.len(),
+                                __rounds,
+                            ),
+                        },
+                    );
+                }
+                __member.derive_opening_points(__point, __input_points)?
+            };
             let binding = if plan.is_option {
                 quote! {
                     let #field = match (self.#id.as_ref(), input_points.#id.as_ref()) {
                         (
                             ::core::option::Option::Some(__member),
                             ::core::option::Option::Some(__input_points),
-                        ) => ::core::option::Option::Some(__member.derive_opening_points(
-                            __member.instance_point(batch_point)?,
-                            __input_points,
-                        )?),
+                        ) => ::core::option::Option::Some({ #member_points }),
                         (::core::option::Option::None, _) => ::core::option::Option::None,
                         (::core::option::Option::Some(__member), ::core::option::Option::None) => {
                             return ::core::result::Result::Err(
@@ -895,10 +970,11 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                 }
             } else {
                 quote! {
-                    let #field = self.#id.derive_opening_points(
-                        self.#id.instance_point(batch_point)?,
-                        &input_points.#id,
-                    )?;
+                    let #field = {
+                        let __member = &self.#id;
+                        let __input_points = &input_points.#id;
+                        #member_points
+                    };
                 }
             };
             (binding, id, field)
@@ -1316,7 +1392,7 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                     { name: #id, relation: #relation, presence: #presence },
                 })
             })
-            .collect::<syn::Result<Vec<_>>>()?;
+            .collect::<SynResult<Vec<_>>>()?;
         quote! {
             #[doc = #macro_doc]
             #[macro_export]
@@ -1483,16 +1559,17 @@ struct StageOptions {
     /// per-member draw there would squeeze at the wrong transcript position, so
     /// the method must not exist to be miscalled.
     no_draw_challenges: bool,
+    scheduled_width: bool,
     /// `#[sumcheck_batch(crate = "...")]`: the path the generated code names
     /// `jolt-verifier` by (serde's `crate` attribute shape). `None` means the
     /// absolute `::jolt_verifier` default; the defining crate passes
     /// `"crate"`. Never applied to the emitted member-list callback macro,
     /// whose tokens resolve at the (cross-crate) invocation site.
-    krate: Option<syn::Path>,
+    krate: Option<Path>,
 }
 
 impl StageOptions {
-    fn parse(attrs: &[Attribute]) -> syn::Result<Self> {
+    fn parse(attrs: &[Attribute]) -> SynResult<Self> {
         let mut options = StageOptions::default();
         for attr in attrs {
             if !attr.path().is_ident("sumcheck_batch") {
@@ -1507,12 +1584,16 @@ impl StageOptions {
                         options.krate = Some(parse_crate_path(name_value)?);
                         continue;
                     }
+                    if name_value.path.is_ident("round_encoding") {
+                        options.scheduled_width = parse_round_encoding(name_value)?;
+                        continue;
+                    }
                 }
                 let Meta::Path(path) = &flag else {
-                    return Err(syn::Error::new_spanned(
+                    return Err(Error::new_spanned(
                         &flag,
                         "expected a bare `sumcheck_batch` flag (e.g. `no_opening_values`) or \
-                         `crate = \"...\"`",
+                         a `crate` or `round_encoding` setting",
                     ));
                 };
                 if path.is_ident("no_opening_values") {
@@ -1522,10 +1603,10 @@ impl StageOptions {
                 } else if path.is_ident("no_draw_challenges") {
                     options.no_draw_challenges = true;
                 } else {
-                    return Err(syn::Error::new_spanned(
+                    return Err(Error::new_spanned(
                         path,
                         "unknown `sumcheck_batch` flag (supported: `no_opening_values`, \
-                         `no_output_shape`, `no_draw_challenges`, `crate = \"...\"`)",
+                         `no_output_shape`, `no_draw_challenges`, `crate`, `round_encoding`)",
                     ));
                 }
             }
@@ -1534,16 +1615,32 @@ impl StageOptions {
     }
 }
 
+fn parse_round_encoding(name_value: &MetaNameValue) -> SynResult<bool> {
+    if let Expr::Lit(ExprLit {
+        lit: Lit::Str(lit), ..
+    }) = &name_value.value
+    {
+        match lit.value().as_str() {
+            "scheduled_width" => return Ok(true),
+            "count_prefixed" => return Ok(false),
+            _ => {}
+        }
+    }
+    Err(Error::new_spanned(
+        &name_value.value,
+        "expected round_encoding = \"count_prefixed\" or \"scheduled_width\"",
+    ))
+}
+
 /// Parse the serde-style `crate = "..."` value: a string literal holding the
 /// path the generated code names the defining crate by (`"crate"` in
 /// `jolt-verifier` itself, a re-export path in a wrapping crate).
-fn parse_crate_path(name_value: &syn::MetaNameValue) -> syn::Result<syn::Path> {
-    let syn::Expr::Lit(syn::ExprLit {
-        lit: syn::Lit::Str(lit),
-        ..
+fn parse_crate_path(name_value: &MetaNameValue) -> SynResult<Path> {
+    let Expr::Lit(ExprLit {
+        lit: Lit::Str(lit), ..
     }) = &name_value.value
     else {
-        return Err(syn::Error::new_spanned(
+        return Err(Error::new_spanned(
             &name_value.value,
             "expected a string literal path, e.g. `crate = \"crate\"`",
         ));
@@ -1556,43 +1653,43 @@ fn parse_crate_path(name_value: &syn::MetaNameValue) -> syn::Result<syn::Path> {
 /// of which the generated aggregates would silently drop). Reject anything else
 /// with a clear error rather than binding the wrong `F` or emitting wrong
 /// projections.
-fn validated_field_param(generics: &syn::Generics) -> syn::Result<Ident> {
+fn validated_field_param(generics: &Generics) -> SynResult<Ident> {
     if let Some(where_clause) = &generics.where_clause {
-        return Err(syn::Error::new_spanned(
+        return Err(Error::new_spanned(
             where_clause,
             "SumcheckBatch does not support a where-clause on the source struct",
         ));
     }
     match generics.params.iter().collect::<Vec<_>>().as_slice() {
         [GenericParam::Type(param)] => Ok(param.ident.clone()),
-        _ => Err(syn::Error::new_spanned(
+        _ => Err(Error::new_spanned(
             generics,
             "SumcheckBatch requires exactly one generic type parameter (the field `F`)",
         )),
     }
 }
 
-fn named_fields(data: &Data, span: proc_macro2::Span) -> syn::Result<Vec<syn::Field>> {
+fn named_fields(data: &Data, span: Span) -> SynResult<Vec<Field>> {
     match data {
         Data::Struct(data) => match &data.fields {
             Fields::Named(fields) => Ok(fields.named.iter().cloned().collect()),
-            _ => Err(syn::Error::new(
+            _ => Err(Error::new(
                 span,
                 "SumcheckBatch requires a struct with named fields",
             )),
         },
-        _ => Err(syn::Error::new(
+        _ => Err(Error::new(
             span,
             "SumcheckBatch can only be derived for structs",
         )),
     }
 }
 
-fn plan_field(field: &syn::Field) -> syn::Result<InstanceField> {
+fn plan_field(field: &Field) -> SynResult<InstanceField> {
     let ident = field
         .ident
         .clone()
-        .ok_or_else(|| syn::Error::new_spanned(field, "fields must be named"))?;
+        .ok_or_else(|| Error::new_spanned(field, "fields must be named"))?;
     let (is_option, instance) = match option_inner(&field.ty) {
         Some(inner) => (true, inner.clone()),
         None => (false, field.ty.clone()),
@@ -1623,9 +1720,9 @@ fn snake_case(name: &str) -> String {
 /// (`SpartanShift<F>` → `SpartanShift`): the consumer macro re-applies its own
 /// field-type parameter, so the emitted token needs no hygiene agreement on
 /// the parameter name.
-fn relation_path(instance: &Type) -> syn::Result<syn::Path> {
+fn relation_path(instance: &Type) -> SynResult<Path> {
     let Type::Path(path) = instance else {
-        return Err(syn::Error::new_spanned(
+        return Err(Error::new_spanned(
             instance,
             "SumcheckBatch member types must be paths",
         ));

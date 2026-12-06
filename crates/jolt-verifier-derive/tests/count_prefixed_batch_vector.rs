@@ -193,7 +193,7 @@ fn batch_derive_count_prefixed_matches_base_vector() {
             "00000000000000000000000104",
         )
     );
-    assert!(prover.narg_string().is_empty());
+    assert_eq!(prover.narg_string(), []);
     assert_eq!(
         draws,
         [
