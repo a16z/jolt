@@ -175,15 +175,23 @@ mod tests {
                 } else if *id == ram_inc() {
                     fr(5)
                 } else {
-                    fr(0)
+                    panic!("unexpected opening id: {id:?}");
                 }
             },
-            |_| fr(7),
+            |id| {
+                if *id == RamReadWriteChallenge::Gamma.into() {
+                    fr(7)
+                } else {
+                    panic!("unexpected challenge id: {id:?}");
+                }
+            },
             |id| {
                 if *id == RamReadWritePublic::WriteProtectedEqCycle.into() {
                     fr(13)
-                } else {
+                } else if *id == RamReadWritePublic::EqCycle.into() {
                     fr(11)
+                } else {
+                    panic!("unexpected derived id: {id:?}");
                 }
             },
         );

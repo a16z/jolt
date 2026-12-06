@@ -109,7 +109,8 @@ impl SymbolicSumcheck for ReadRaf {
         self.output_factored().expand()
     }
 
-    /// `∏_i ra_i · (Σ_t eq_t · flag_t + eq_raf_constant + eq_raf_flag · raf_flag)`.
+    /// `∏_i ra_i · (Σ_t eq_t · flag_t + eq_raf_constant + eq_raf_flag · raf_flag)`
+    /// over a commutative scalar ring.
     fn output_factored<F: Ring>(&self) -> JoltFactoredExpr<F> {
         let mut table_sum = JoltExpr::zero();
         for table in LookupTableKind::<XLEN>::iter() {

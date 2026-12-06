@@ -288,10 +288,13 @@ where
         * derived(BytecodeReadRafPublic::StageCycleEq(base_stages + 2))
         + gamma_power_expr(base_stages + 3)
             * derived(BytecodeReadRafPublic::StageCycleEq(base_stages + 3));
-    output = output
-        + bytecode_ra_term(dimensions, store_pair, [fused.clone(), store.clone()])
-        + bytecode_ra_term(dimensions, notstore_pair.clone(), [fused.clone()])
-        + bytecode_ra_term(dimensions, notstore_pair, [fused, store]).scale(-F::one());
+    let fused_weight = store_pair * store.clone() + notstore_pair.clone() - notstore_pair * store;
+    let mut fused_factors: Vec<_> = (0..dimensions.num_committed_ra_polys())
+        .map(|i| opening(bytecode_ra(i)))
+        .collect();
+    fused_factors.push(fused);
+    fused_factors.push(fused_weight);
+    output = output + FactoredExpr::product(fused_factors);
 
     for (index, &stage) in CommittedBytecodeProfile::ACTIVE
         .extra_cycle_stages

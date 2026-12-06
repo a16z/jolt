@@ -2,10 +2,10 @@
 //!
 //! [`Expr`] is a flat sum of monomials, so a product of sums such as
 //! `τ · Az · Bz` expands into one monomial per pair of summands. Masked
-//! verification (`jolt-zk::masking`) proves each product of hidden factors
-//! with one product row per factor, so it consumes this form instead: a
-//! relation whose formula is a product of sums states it once here, and its
-//! [`Expr`] is the [`expand`](FactoredExpr::expand)ed form.
+//! verification (`jolt-zk::masking`) consumes this representation to lower
+//! affine factors directly without expanding products of sums: a relation
+//! whose formula is a product of sums states it once here, and its [`Expr`]
+//! is the [`expand`](FactoredExpr::expand)ed form.
 
 use std::ops::Add;
 
