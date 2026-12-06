@@ -1709,21 +1709,38 @@ mod begin_batch_tests {
             round_polynomials: vec![CompressedPoly::new(vec![F128::from_u64(0)])],
             pow_nonces: vec![],
         });
-        let mut transcript = prover_transcript::<Keccak>(&protocol_tag(b"zero-degree"), b"");
+        let session = protocol_tag(b"zero-degree");
+        let inputs = ZeroRelationInputClaims { zero: EmptyClaims };
+        let challenges = ZeroRelationChallenges {
+            zero: NoChallenges::default(),
+        };
+        let mut transcript = prover_transcript::<Keccak>(&session, b"");
         let output_points = sumchecks
             .verify_clear(
-                &ZeroRelationInputClaims { zero: EmptyClaims },
+                &inputs,
                 &ZeroRelationInputPoints { zero: EmptyClaims },
-                &ZeroRelationChallenges {
-                    zero: NoChallenges::default(),
-                },
+                &challenges,
                 &ZeroRelationOutputClaims { zero: EmptyClaims },
                 &proof,
                 &mut transcript,
                 5,
             )
             .unwrap();
-        assert_eq!(output_points.padding_scales().unwrap(), [F128::from_u64(1)]);
+        assert_eq!(
+            output_points,
+            ZeroRelationOutputPoints { zero: EmptyClaims }
+        );
+
+        let (batch, _) = sumchecks
+            .begin_batch(
+                &inputs,
+                &challenges,
+                &mut ClearSumcheckRecorder::new(),
+                &mut prover_transcript::<Keccak>(&session, b""),
+            )
+            .unwrap();
+        let one = F128::from_u64(1);
+        assert_eq!(batch.member_output_scale(0, &[one]).unwrap(), one);
     }
 
     #[test]

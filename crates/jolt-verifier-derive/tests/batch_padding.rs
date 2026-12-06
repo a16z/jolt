@@ -12,13 +12,13 @@ use jolt_sumcheck::{
     CommittedRound, CommittedSumcheckProof, CompressedSumcheckProof, SumcheckProof,
 };
 use jolt_transcript::{protocol_tag, verifier_transcript, Blake2b512, ScriptedTranscript};
-use jolt_verifier as Storage;
+use jolt_verifier as verifier_alias;
 use jolt_verifier::stages::stage5::{RegistersValEvaluation, RegistersValEvaluationOutputClaims};
 use jolt_verifier::VerifierError;
 use jolt_verifier_derive::SumcheckBatch;
 
 #[derive(SumcheckBatch)]
-#[sumcheck_batch(crate = "Storage")]
+#[sumcheck_batch(crate = "verifier_alias")]
 struct MixedLengthSumchecks<F: JoltField> {
     long: RegistersValEvaluation<F>,
     absent: Option<RegistersValEvaluation<F>>,

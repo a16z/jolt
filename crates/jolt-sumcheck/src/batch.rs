@@ -86,22 +86,6 @@ impl<F> BatchMember<F> {
 }
 
 impl<F: Field> BatchMember<F> {
-    /// Returns the output scales in member order for the batch challenges.
-    /// This calculation uses the field, activation windows, and batch point.
-    /// See the [padding rules](BatchPrelude) for the formula and challenge order.
-    ///
-    /// # Errors
-    ///
-    /// Rejects invalid member windows and padding exponents.
-    pub fn output_scales(members: &[Self], challenges: &[F]) -> Result<Vec<F>, SumcheckError<F>> {
-        validate_member_windows(members, challenges.len())?;
-        let padding = PaddingRule::for_field();
-        Ok(members
-            .iter()
-            .map(|member| member.output_scale(challenges, &padding))
-            .collect())
-    }
-
     fn output_scale(&self, challenges: &[F], padding: &PaddingRule<F>) -> F {
         match padding {
             PaddingRule::ConstantExtension { .. } => F::one(),
