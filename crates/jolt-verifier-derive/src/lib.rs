@@ -69,7 +69,7 @@
 //!   reduction point, then check `expected_final_claim`. Returns the stage's
 //!   produced `OutputPoints`.
 //! - `verify_zk` — the ZK-path driver: take the degree schedule's round count
-//!   and largest degree, draw the
+//!   and the largest declared degree of the present members, draw the
 //!   batching coefficients, and check committed consistency through
 //!   `SumcheckProof::verify_committed_consistency_dims`. Committed proofs reveal no
 //!   claim scalars, so the caller must have absorbed claim COMMITMENTS beforehand
@@ -410,10 +410,6 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
             quote!(#id: self.#id.draw_challenges(transcript)?)
         }
     });
-    // The batch's public degree schedule: the round count is the members' largest,
-    // and each round's degree comes from `jolt_sumcheck::DegreeSchedule::batched`
-    // over the present members' offsets and declared round degrees. The clear
-    // head, the prover and the ZK driver all read it from this one method.
     let degree_schedule_method = {
         let rounds_fold = plans.iter().map(|plan| {
             let id = &plan.ident;
@@ -709,11 +705,6 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
         }
     };
 
-    // The ZK-path batched-verify driver: take the combined `(max_num_vars,
-    // max_degree)` from the degree schedule, draw the batching coefficients, then check committed consistency
-    // through `SumcheckProof::verify_committed_consistency_dims`. Committed proofs
-    // never reveal claim scalars, so no claimed sums are absorbed.
-    //
     // Soundness ordering: because the batching coefficients are squeezed here
     // (before the consistency rounds) and no claim scalars are absorbed, the
     // caller MUST have already absorbed commitments to those claim scalars into
@@ -721,6 +712,15 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
     // malicious prover could choose its claim openings adaptively after seeing
     // the batching challenge.
     let verify_zk_method = {
+        let degree_fold = plans.iter().map(|plan| {
+            let id = &plan.ident;
+            per_member(
+                plan.is_option,
+                &[(&member_ident, quote!(self.#id))],
+                quote!(__max_degree = ::core::cmp::max(__max_degree, __member.degree());),
+            )
+        });
+
         // Draw one batching coefficient per present member (ZK path): no claimed sums
         // are absorbed, so only the coefficients are recorded, in declaration order.
         let coeff_draws_zk = plans.iter().map(|plan| {
@@ -774,7 +774,8 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
 
                 let __degrees = self.degree_schedule()?;
                 let __max_num_vars = __degrees.num_rounds();
-                let __max_degree = __degrees.max_degree();
+                let mut __max_degree = 0usize;
+                #(#degree_fold)*
 
                 let mut __batching_coefficients = ::std::vec::Vec::new();
                 #(#coeff_draws_zk)*

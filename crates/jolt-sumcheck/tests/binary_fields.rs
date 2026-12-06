@@ -8,9 +8,10 @@ use jolt_field::{Field, Fr, JoltField, One, Ring, F128, F64};
 use jolt_poly::{CompressedPoly, Polynomial, UnivariatePoly};
 use jolt_sumcheck::{
     prove_batch, prove_uniskip_clear, round_pow_bits, BatchMember, BatchPrelude, BooleanHypercube,
-    CenteredIntegerDomain, ClearProof, ClearSumcheckRecorder, DegreeSchedule, EvaluationClaim,
-    ProveRounds, ProvedBatch, RoundMessage, SequentialRounds, SumcheckClaim, SumcheckDomain,
-    SumcheckDomainSpec, SumcheckError, SumcheckProof, SumcheckRecorder, SumcheckVerifier,
+    CenteredIntegerDomain, ClearProof, ClearSumcheckRecorder, CompressedSumcheckProof,
+    DegreeSchedule, EvaluationClaim, MemberDegrees, ProveRounds, ProvedBatch, RoundMessage,
+    SequentialRounds, SumcheckClaim, SumcheckDomain, SumcheckDomainSpec, SumcheckError,
+    SumcheckProof, SumcheckRecorder, SumcheckVerifier,
 };
 use jolt_transcript::{
     prover_transcript, Blake2b512, ChallengeCodec, Encoding, FieldTranscript, PrivateChannel,
@@ -699,6 +700,68 @@ macro_rules! binary_tests {
 
 binary_tests!(f128, F128);
 binary_tests!(f64, F64);
+
+#[test]
+fn scheduled_pow_skips_zero_difficulty_round() {
+    let schedule = DegreeSchedule::batched::<F128>(
+        3,
+        [MemberDegrees {
+            offset: 0,
+            degree: 4,
+            round_degrees: vec![2, 1, 4],
+        }],
+    )
+    .unwrap();
+    let mut proof = CompressedSumcheckProof {
+        round_polynomials: [2, 1, 4]
+            .into_iter()
+            .map(|width| CompressedPoly::new((1..=width).map(F128::sample).collect()))
+            .collect(),
+        pow_nonces: Vec::new(),
+    };
+    let mut prover = F128::hash_transcript();
+    let mut challenges: Vec<F128> = Vec::new();
+    for (round, bits) in proof.round_polynomials.iter().zip([1, 0, 2]) {
+        prover.append_private(round.coeffs_except_linear_term());
+        proof.pow_nonces.extend(prover.public_grind(bits).unwrap());
+        challenges.push(prover.challenge().unwrap());
+    }
+    assert_eq!(proof.pow_nonces.len(), 2);
+
+    let verify = |proof: &CompressedSumcheckProof<F128>, transcript: &mut _| {
+        SumcheckVerifier::verify_compressed_scheduled(
+            F128::one(),
+            &schedule,
+            proof,
+            BooleanHypercube,
+            transcript,
+        )
+    };
+    let reduced = verify(&proof, &mut F128::hash_transcript()).unwrap();
+    assert_eq!(reduced.point.as_slice(), challenges);
+
+    let mut wrong_second = proof.clone();
+    wrong_second.pow_nonces[1] = u64::MAX;
+    assert!(matches!(
+        verify(&wrong_second, &mut F128::hash_transcript()),
+        Err(SumcheckError::ProofOfWorkRejected { round: 2 })
+    ));
+
+    let untouched: F128 = F128::hash_transcript().challenge().unwrap();
+    let missing = proof.pow_nonces[..1].to_vec();
+    let extra = [proof.pow_nonces.as_slice(), &[0]].concat();
+    for nonces in [missing, extra] {
+        let len = nonces.len();
+        proof.pow_nonces = nonces;
+        let mut transcript = F128::hash_transcript();
+        assert!(matches!(
+            verify(&proof, &mut transcript),
+            Err(SumcheckError::WrongNumberOfPowNonces { expected: 2, got }) if got == len
+        ));
+        let challenge: F128 = transcript.challenge().unwrap();
+        assert_eq!(challenge, untouched);
+    }
+}
 
 #[test]
 fn odd_characteristic_output_scales_are_one() {
