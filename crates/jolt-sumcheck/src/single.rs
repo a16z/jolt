@@ -27,6 +27,10 @@ use std::borrow::Cow;
 use crate::error::SumcheckError;
 #[cfg(feature = "prover")]
 use crate::prover::ProveRounds;
+#[cfg(feature = "prover")]
+use crate::{BooleanHypercube, EqFactoredRound, SumcheckDomain};
+#[cfg(feature = "prover")]
+use jolt_poly::UnivariatePoly;
 
 /// How each round of a single instance is factored and sent.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,15 +78,12 @@ pub struct SingleReduction<E> {
 mod channels;
 #[cfg(feature = "prover")]
 mod prover;
-#[cfg(feature = "prover")]
-mod rounds;
 mod shape;
-pub use channels::{BindScalarClaim, ClearVerifierRounds, RoundSpec, VerifierRoundChannel};
+use channels::ClearVerifierRounds;
+pub use channels::{BindScalarClaim, RoundSpec, VerifierRoundChannel};
 #[cfg(feature = "prover")]
 pub use prover::{ClearProverRounds, ProverRoundChannel};
-#[cfg(feature = "prover")]
-pub use rounds::{FullRounds, ProveSingleRounds, ProverRound};
-pub use shape::{SumcheckShape, SumcheckShapeError};
+pub use shape::SumcheckShape;
 
 impl<E: Field> SingleInstance<E> {
     pub fn shape(&self) -> Result<SumcheckShape, SumcheckError<E>> {
@@ -101,15 +102,15 @@ impl<E: Field> SingleInstance<E> {
         Ok(shape)
     }
 
-    #[cfg(feature = "prover")]
-    fn tau(&self, round: usize) -> Result<Option<E>, SumcheckError<E>> {
+    /// Round `round`'s wire format; [`shape`](Self::shape) gives eq-factored
+    /// instances one equality coordinate per round.
+    fn wire_format(&self, round: usize) -> Result<WireFormat<E>, SumcheckError<E>> {
         match &self.format {
-            SingleFormat::Compressed => Ok(None),
+            SingleFormat::Compressed => Ok(WireFormat::Compressed),
             SingleFormat::EqFactored { equality_point } => equality_point
                 .as_slice()
                 .get(round)
-                .copied()
-                .map(Some)
+                .map(|&tau| WireFormat::EqFactored { tau })
                 .ok_or(SumcheckError::EqualityPointLengthMismatch {
                     expected: self.rounds,
                     got: equality_point.len(),
@@ -117,24 +118,68 @@ impl<E: Field> SingleInstance<E> {
         }
     }
 
-    // Both drivers validate shape before entering their bounded round loops.
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "shape validates the equality-point length and drivers bound round by that shape"
-    )]
-    fn next_claim(&self, round: usize, claim: E, wire: &[E], challenge: E) -> E {
-        let format = match &self.format {
-            SingleFormat::Compressed => WireFormat::Compressed,
-            SingleFormat::EqFactored { equality_point } => WireFormat::EqFactored {
-                tau: equality_point.as_slice()[round],
-            },
+    /// Self-checks the kernel's round polynomial against `claim` and returns
+    /// its `degree` wire coefficients, reusing the kernel's buffer.
+    #[cfg(feature = "prover")]
+    fn wire_coefficients(
+        &self,
+        round: usize,
+        claim: E,
+        poly: UnivariatePoly<E>,
+    ) -> Result<Vec<E>, SumcheckError<E>>
+    where
+        E: Encoding,
+    {
+        // Kernels may sample a polynomial at more points than its degree
+        // needs, leaving zero leading coefficients. Visit every excess
+        // coefficient: length is public, only invalid kernel output errs.
+        let coefficients = poly.coefficients();
+        let excess = coefficients
+            .iter()
+            .skip(self.degree + 1)
+            .fold(false, |acc, c| acc | !c.is_zero());
+        if excess {
+            return Err(SumcheckError::DegreeBoundExceeded {
+                got: coefficients.iter().rposition(|c| !c.is_zero()).unwrap_or(0),
+                max: self.degree,
+            });
+        }
+        let omitted = match self.wire_format(round)? {
+            WireFormat::Compressed => {
+                BooleanHypercube.check_round_sum(round, claim, &poly)?;
+                1
+            }
+            WireFormat::EqFactored { tau } => {
+                EqFactoredRound { tau }.check_round_sum(round, claim, &poly)?;
+                0
+            }
         };
-        eval_round_wire(format, wire, claim, challenge)
+        let mut wire = poly.into_coefficients();
+        if omitted < wire.len() {
+            let _ = wire.remove(omitted);
+        }
+        wire.resize(self.degree, E::zero());
+        Ok(wire)
+    }
+
+    fn next_claim(
+        &self,
+        round: usize,
+        claim: E,
+        wire: &[E],
+        challenge: E,
+    ) -> Result<E, SumcheckError<E>> {
+        Ok(eval_round_wire(
+            self.wire_format(round)?,
+            wire,
+            claim,
+            challenge,
+        ))
     }
 }
 
-/// Drives a kernel through a privacy-aware transport. Channel errors and kernel
-/// errors pass through unchanged; the channel classifies driver errors.
+/// Drives a kernel through a privacy-aware transport. Channel and kernel
+/// errors pass through unchanged; driver errors convert into the channel's.
 #[cfg(feature = "prover")]
 pub fn prove_single_with<E, C, K>(
     kernel: &mut K,
@@ -142,32 +187,27 @@ pub fn prove_single_with<E, C, K>(
     channel: &mut C,
 ) -> Result<SingleReduction<E>, C::Error>
 where
-    E: Field,
+    E: Field + Encoding,
     C: ProverRoundChannel<E>,
-    K: ProveSingleRounds<E, C::Error> + ?Sized,
+    K: ProveRounds<E, C::Error> + ?Sized,
 {
-    let shape = instance
-        .shape()
-        .map_err(|e| channel.map_sumcheck_error(e))?;
+    let shape = instance.shape()?;
     if kernel.num_rounds() != shape.num_rounds() {
-        return Err(
-            channel.map_sumcheck_error(SumcheckError::RoundCountMismatch {
-                expected: shape.num_rounds(),
-                got: kernel.num_rounds(),
-            }),
-        );
+        return Err(SumcheckError::RoundCountMismatch {
+            expected: shape.num_rounds(),
+            got: kernel.num_rounds(),
+        }
+        .into());
     }
     channel.bind_input_claim(&instance.input_claim)?;
     let mut claim = instance.input_claim;
     let mut challenges = Vec::with_capacity(shape.num_rounds());
     for round in 0..shape.num_rounds() {
-        let output = kernel.prove_round(challenges.last().copied(), round, claim)?;
-        let mut wire = instance
-            .wire_coefficients(round, claim, output)
-            .map_err(|e| channel.map_sumcheck_error(e))?;
-        channel.send_round(round, &mut wire)?;
+        let poly = kernel.prove_round(challenges.last().copied(), round, claim)?;
+        let wire = instance.wire_coefficients(round, claim, poly)?;
+        channel.send_round(round, &wire)?;
         let challenge = channel.round_challenge(round, shape.degree_bound())?;
-        claim = instance.next_claim(round, claim, &wire, challenge);
+        claim = instance.next_claim(round, claim, &wire, challenge)?;
         channel.finish_round(wire);
         challenges.push(challenge);
     }
@@ -182,6 +222,10 @@ where
 
 /// Streams each wire directly to the visitor. The channel may lend a reused
 /// buffer or transfer ownership; the driver never collects round messages.
+///
+/// Reads rounds `0..shape.num_rounds()` in order, once each. The caller binds
+/// the input claim beforehand, and the channel must reject a proof that holds
+/// more rounds than `shape`.
 pub fn visit_single_rounds<E, C>(
     shape: SumcheckShape,
     channel: &mut C,
@@ -191,24 +235,22 @@ where
     E: Field,
     C: VerifierRoundChannel<E>,
 {
-    channel.validate_shape(shape)?;
     let spec = RoundSpec {
         width: shape.degree_bound(),
         degree: shape.degree_bound(),
     };
     for round in 0..shape.num_rounds() {
-        channel
-            .verify_round(round, spec, |wire, slots, challenge| {
-                if wire.len() != shape.degree_bound() {
-                    return Ok(Err(SumcheckError::WrongRoundWidth {
-                        round,
-                        expected: shape.degree_bound(),
-                        got: wire.len(),
-                    }));
+        channel.verify_round(round, spec, |wire, slots, challenge| {
+            if wire.len() != shape.degree_bound() {
+                return Err(SumcheckError::WrongRoundWidth {
+                    round,
+                    expected: shape.degree_bound(),
+                    got: wire.len(),
                 }
-                visit(round, wire, slots, challenge).map(Ok)
-            })?
-            .map_err(|error| channel.map_sumcheck_error(error))?;
+                .into());
+            }
+            visit(round, wire, slots, challenge)
+        })?;
     }
     Ok(())
 }
@@ -222,15 +264,12 @@ where
     E: Field,
     C: BindScalarClaim<E>,
 {
-    let shape = instance
-        .shape()
-        .map_err(|e| channel.map_sumcheck_error(e))?;
-    channel.validate_shape(shape)?;
+    let shape = instance.shape()?;
     channel.bind_input_claim(&instance.input_claim)?;
     let mut claim = instance.input_claim;
     let mut challenges = Vec::with_capacity(shape.num_rounds());
     visit_single_rounds(shape, channel, |round, wire, (), challenge| {
-        claim = instance.next_claim(round, claim, &wire, challenge);
+        claim = instance.next_claim(round, claim, &wire, challenge)?;
         challenges.push(challenge);
         Ok(())
     })?;
@@ -265,8 +304,8 @@ where
     T: FieldTranscript<E> + ProverTranscript,
     Err: From<SumcheckError<E>>,
 {
-    let mut channel = ClearProverRounds::new(instance.shape()?, transcript);
-    let reduction = prove_single_with(&mut FullRounds::new(member), instance, &mut channel)?;
+    let mut channel = ClearProverRounds::new(transcript);
+    let reduction = prove_single_with(member, instance, &mut channel)?;
     Ok((channel.into_proof(), reduction))
 }
 

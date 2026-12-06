@@ -111,7 +111,7 @@ fn prove_rounds<F: JoltField + Encoding>(
         }],
         DegreeSchedule::uniform(member.num_rounds(), degree),
     )?;
-    let mut recorder = ClearSumcheckRecorder::<F>::new();
+    let mut recorder = ClearSumcheckRecorder::<F>::length_prefixed();
     let result = prove_batch(
         &prelude,
         &mut [member],

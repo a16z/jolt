@@ -13,8 +13,8 @@ use jolt_sumcheck::{
     SumcheckDomainSpec, SumcheckError, SumcheckProof, SumcheckRecorder, SumcheckVerifier,
 };
 use jolt_transcript::{
-    prover_transcript, Blake2b512, ChallengeCodec, Encoding, FieldTranscript, ProverState,
-    ProverTranscript, ScriptedTranscript, Transcript,
+    prover_transcript, Blake2b512, ChallengeCodec, Encoding, FieldTranscript, PrivateChannel,
+    ProverState, ProverTranscript, ScriptedTranscript, Transcript,
 };
 
 const LABEL: &[u8] = b"binary-sumcheck";
@@ -450,11 +450,7 @@ fn rejection<F: BinaryField>() {
         .round_polynomials
         .iter()
         .filter_map(|round| {
-            let coefficients = round.coeffs_except_linear_term();
-            transcript.append(&(coefficients.len() as u64));
-            for coefficient in coefficients {
-                transcript.append(coefficient);
-            }
+            transcript.append_private(round.coeffs_except_linear_term());
             let bits = round_pow_bits::<F, F::HashTranscript>(2).unwrap();
             let nonce = transcript.public_grind(bits).unwrap();
             let _ = transcript.challenge().unwrap();

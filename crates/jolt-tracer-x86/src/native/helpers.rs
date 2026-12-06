@@ -12,11 +12,17 @@ use common::constants::{RAM_START_ADDRESS, STACK_CANARY_SIZE};
 
 use super::state::{AdviceCompute, ExitReason, GuestState, HostContext};
 
-// jolt-platform host-IO ABI (mirrors tracer/src/emulator/cpu.rs handlers).
+use common::jolt_device::JoltDevice;
 use jolt_platform::{
     JOLT_ADVICE_WRITE_CALL_ID, JOLT_CYCLE_MARKER_END, JOLT_CYCLE_MARKER_START,
-    JOLT_CYCLE_TRACK_CALL_ID, JOLT_PRINT_CALL_ID, JOLT_PRINT_LINE, JOLT_PRINT_STRING,
+    JOLT_CYCLE_TRACK_CALL_ID, JOLT_PRINT_CALL_ID,
 };
+use tracer::emulator::host_io::{
+    print_terminator, read_host_bytes, write_guest_print, HostMemory, HOST_STRING_ADDRESS_LIMIT,
+};
+use tracer::emulator::io_gap::IoGapMemory;
+use tracer::emulator::mmu::identity_loads_succeed;
+use tracing::warn;
 
 fn host_context<'a>(state: *mut GuestState) -> (&'a mut GuestState, &'a mut HostContext) {
     // SAFETY: generated code passes the GuestState it was launched with; its
@@ -30,69 +36,173 @@ fn fail(state: &mut GuestState, host: &mut HostContext, message: String) -> u64 
     0
 }
 
-/// Read one guest byte, routing RAM to the plane and lower addresses to the
-/// device (mirrors `Mmu::load`).
-fn read_guest_byte(state: &GuestState, host: &HostContext, address: u64) -> u8 {
-    if address >= RAM_START_ADDRESS {
-        let offset = address - RAM_START_ADDRESS;
-        if offset < state.mem_size {
-            // SAFETY: offset bounds-checked against the plane size.
-            return unsafe { (state.mem_base as *const u8).add(offset as usize).read() };
+impl GuestState {
+    /// The doubleword at plane `offset`, or `None` if it is unaligned or past
+    /// the plane.
+    fn ram_doubleword(&self, offset: u64) -> Option<u64> {
+        if !offset.is_multiple_of(8) || offset >= self.mem_size {
+            return None;
         }
-        return 0;
+        let mut bytes = [0u8; 8];
+        // SAFETY: MemoryPlane::new enforces an 8-aligned mem_size, so an
+        // aligned start below it leaves a whole doubleword mapped.
+        unsafe {
+            (self.mem_base as *const u8)
+                .add(offset as usize)
+                .copy_to(bytes.as_mut_ptr(), 8);
+        }
+        Some(u64::from_le_bytes(bytes))
     }
-    host.device.load(address)
+
+    /// Stores `value` at plane `offset`, returning the doubleword it
+    /// replaces, or `None` if the offset is unaligned or past the plane.
+    fn replace_ram_doubleword(&mut self, offset: u64, value: u64) -> Option<u64> {
+        let old = self.ram_doubleword(offset)?;
+        // SAFETY: `ram_doubleword` found the whole doubleword mapped.
+        unsafe {
+            (self.mem_base as *mut u8)
+                .add(offset as usize)
+                .copy_from(value.to_le_bytes().as_ptr(), 8);
+        }
+        Some(old)
+    }
 }
 
-/// `VirtualHostIO`: call id in a0 (x10), args in a1–a3 (x11–x13).
-/// No rd write, no RAM-access row (matches the interpreter).
-// Guest prints go to stdout by definition (mirrors the interpreter's
-// handle_jolt_print).
-#[expect(clippy::print_stdout)]
+/// The doubleword at an aligned `address` in the device's I/O segments.
+fn segment_doubleword(device: &JoltDevice, address: u64) -> u64 {
+    (0..8).fold(0, |value, i| {
+        value | (u64::from(device.load(address + i)) << (i * 8))
+    })
+}
+
+impl HostContext {
+    /// The doubleword at an aligned `address` below RAM, under the
+    /// interpreter's guest-load bounds (`Mmu::load`): from the I/O gap, or
+    /// from the device at or above `lowest_address`.
+    fn load_below_ram(&self, address: u64) -> Result<u64, String> {
+        if self.device.is_io_gap(address) {
+            return Ok(self.io_gap.load_doubleword(address));
+        }
+        if address < self.device.memory_layout.get_lowest_address() {
+            return Err(format!(
+                "I/O underflow: Attempted to read from {address:#X}"
+            ));
+        }
+        Ok(segment_doubleword(&self.device, address))
+    }
+}
+
+/// Guest memory as `host_io` reads it. Readability follows the tracer's
+/// [`identity_loads_succeed`], so this backend rejects exactly the host calls
+/// the interpreter rejects.
+struct HostIoMemory<'a> {
+    state: &'a GuestState,
+    device: &'a JoltDevice,
+    io_gap: &'a IoGapMemory,
+}
+
+impl HostMemory for HostIoMemory<'_> {
+    fn is_host_readable(&self, start: u64, end: u64) -> bool {
+        identity_loads_succeed(Some(self.device), start, end, |ea| {
+            ea - RAM_START_ADDRESS < self.state.mem_size
+        })
+    }
+
+    fn load_host_byte(&mut self, address: u64) -> Option<u8> {
+        if address >= RAM_START_ADDRESS {
+            let offset = address - RAM_START_ADDRESS;
+            // SAFETY: `read_host_bytes` loads only addresses `is_host_readable`
+            // accepted, which bounds `offset` by the plane size.
+            return Some(unsafe {
+                (self.state.mem_base as *const u8)
+                    .add(offset as usize)
+                    .read()
+            });
+        }
+        if self.device.is_io_gap(address) {
+            return Some(self.io_gap.load_byte(address));
+        }
+        Some(self.device.load(address))
+    }
+}
+
+/// Appends guest bytes for a host call to `out` under the tracer's shared
+/// rules, logging a rejected range.
+fn read_host_call_bytes(
+    memory: &mut HostIoMemory<'_>,
+    ptr: u64,
+    len: u64,
+    address_limit: u64,
+    out: &mut Vec<u8>,
+) -> bool {
+    read_host_bytes(memory, ptr, len, address_limit, out)
+        .inspect_err(|error| warn!("Ignoring host call: {error}"))
+        .is_ok()
+}
+
+/// `VirtualHostIO`: call id in a0 (x10), args in a1–a3 (x11–x13). No rd
+/// write, no RAM-access row (matches the interpreter). Like the interpreter's
+/// handlers, it never fails: it logs and ignores an unknown event or an
+/// unreadable range. Both passes run it, so a print or warning appears once
+/// per pass.
 pub extern "sysv64" fn host_io(state: *mut GuestState) -> u64 {
     let (state, host) = host_context(state);
+    let mut memory = HostIoMemory {
+        state,
+        device: &host.device,
+        io_gap: &host.io_gap,
+    };
     let call_id = state.x[10] as u32;
     if call_id == JOLT_ADVICE_WRITE_CALL_ID {
-        let ptr = state.x[11];
-        let len = state.x[12];
-        for i in 0..len {
-            let byte = read_guest_byte(state, host, ptr.wrapping_add(i));
-            host.advice_tape.push(byte);
-        }
+        // Loads straight onto the tape: an advice buffer can be large.
+        let (ptr, len) = (state.x[11], state.x[12]);
+        let _appended =
+            read_host_call_bytes(&mut memory, ptr, len, u64::MAX, &mut host.advice_tape);
         return 0;
     }
-    let ptr = state.x[11] as u32 as u64;
-    let len = state.x[12] as u32 as usize;
+    let ptr = u64::from(state.x[11] as u32);
+    let len = u64::from(state.x[12] as u32);
     let event = state.x[13] as u32;
     match call_id {
         JOLT_CYCLE_TRACK_CALL_ID => {
-            // Diagnostics only in the interpreter (logged cycle counts);
-            // reproduce the validation, skip the logging.
-            if event != JOLT_CYCLE_MARKER_START && event != JOLT_CYCLE_MARKER_END {
-                return fail(state, host, format!("unknown cycle marker event {event}"));
+            // The interpreter logs cycle counts; this backend only reads the
+            // label, so it rejects and logs the same calls.
+            if event == JOLT_CYCLE_MARKER_START || event == JOLT_CYCLE_MARKER_END {
+                let mut label = Vec::new();
+                let _read = read_host_call_bytes(
+                    &mut memory,
+                    ptr,
+                    len,
+                    HOST_STRING_ADDRESS_LIMIT,
+                    &mut label,
+                );
+            } else {
+                warn!("Ignoring cycle-marker host call with unknown event {event}");
             }
-            0
         }
         JOLT_PRINT_CALL_ID => {
-            let mut bytes = Vec::with_capacity(len);
-            for i in 0..len as u64 {
-                bytes.push(read_guest_byte(state, host, ptr.wrapping_add(i)));
+            let Some(terminator) = print_terminator(event) else {
+                warn!("Ignoring print host call with unknown event type {event}");
+                return 0;
+            };
+            let mut bytes = Vec::new();
+            if !read_host_call_bytes(&mut memory, ptr, len, HOST_STRING_ADDRESS_LIMIT, &mut bytes) {
+                return 0;
             }
-            let text = String::from_utf8_lossy(&bytes);
-            match event {
-                JOLT_PRINT_STRING => print!("{text}"),
-                JOLT_PRINT_LINE => println!("{text}"),
-                other => return fail(state, host, format!("unknown print event {other}")),
+            if let Err(error) = write_guest_print(&mut std::io::stdout().lock(), &bytes, terminator)
+            {
+                warn!("Guest print to stdout failed: {error}");
             }
-            0
         }
-        // Unknown call ids are silently ignored by the interpreter.
-        _ => 0,
+        // The interpreter ignores unknown call ids too.
+        _ => {}
     }
+    0
 }
 
-/// `Ld`/`VirtualLoad*` slow path: device-region, unaligned, or out-of-bounds
-/// addresses. Returns the loaded doubleword in rax on success.
+/// `Ld`/`VirtualLoad*` slow path: device-region, I/O-gap and unaligned
+/// addresses, and RAM at or past the high-water mark, which it raises.
+/// Returns the loaded doubleword in rax on success.
 pub extern "sysv64" fn slow_load_doubleword(state: *mut GuestState, address: u64) -> u64 {
     let (state, host) = host_context(state);
     if !address.is_multiple_of(8) {
@@ -105,37 +215,77 @@ pub extern "sysv64" fn slow_load_doubleword(state: *mut GuestState, address: u64
         );
     }
     if address >= RAM_START_ADDRESS {
-        // In range would have taken the fast path; this is out of bounds.
-        state.fault_addr = address;
-        state.exit = ExitReason::FaultOutOfBounds as u64;
-        return 0;
+        let offset = address - RAM_START_ADDRESS;
+        let Some(value) = state.ram_doubleword(offset) else {
+            state.fault_addr = address;
+            state.exit = ExitReason::FaultOutOfBounds as u64;
+            return 0;
+        };
+        state.raise_high_water(offset + 8);
+        return value;
     }
-    let mut value = 0u64;
-    for i in 0..8 {
-        value |= (host.device.load(address + i) as u64) << (i * 8);
+    match host.load_below_ram(address) {
+        Ok(value) => value,
+        Err(message) => fail(state, host, message),
     }
-    value
 }
 
-/// Record the pre-value of a device-region store into the current row's
-/// observation slot. The fast RAM path captures this inline; the device path
-/// cannot (the bytes live in `JoltDevice`), so the helper does it.
-fn record_device_store_pre(state: &mut GuestState, host: &HostContext, address: u64) {
+/// A generated interval guard sends only aligned, in-bounds protected words here.
+/// Same-value stores leave the plane unchanged and still record the RAM access.
+pub extern "sysv64" fn protected_store_doubleword(
+    state: *mut GuestState,
+    address: u64,
+    value: u64,
+) -> u64 {
+    let (state, host) = host_context(state);
+    let offset = address - RAM_START_ADDRESS;
+    let mut bytes = [0u8; 8];
+    // SAFETY: the generated store admission checked an aligned start below
+    // the high-water mark, which is doubleword aligned and at most mem_size,
+    // so the whole doubleword is mapped.
+    unsafe {
+        (state.mem_base as *const u8)
+            .add(offset as usize)
+            .copy_to(bytes.as_mut_ptr(), 8);
+    };
+    let old = u64::from_le_bytes(bytes);
+    if old != value {
+        let message =
+            if offset.wrapping_add(7).wrapping_sub(state.canary_offset) < STACK_CANARY_SIZE + 7 {
+                let stack_size = host.device.memory_layout.stack_size;
+                format!(
+                    "Stack overflow: store changes protected doubleword at {address:#X} in stack \
+                     canary region; increase stack_size in MemoryConfig (currently \
+                     {stack_size} bytes)"
+                )
+            } else {
+                format!("Store changes protected doubleword at {address:#x}")
+            };
+        return fail(state, host, message);
+    }
+    if !state.obs_cursor.is_null() && state.obs_cursor < state.obs_end {
+        // SAFETY: the observation cursor points at this row and is in bounds.
+        unsafe { (*state.obs_cursor).ram_pre = old };
+    }
+    0
+}
+
+/// Record the pre-value of a slow-path store into the current row's
+/// observation slot. The fast RAM path captures this inline; the slow path's
+/// bytes live in `JoltDevice`, the I/O gap, or RAM past the high-water mark,
+/// so the helper does it.
+fn record_store_pre(state: &mut GuestState, pre: u64) {
     if state.obs_cursor.is_null() || state.obs_cursor >= state.obs_end {
         return;
-    }
-    let mut pre = 0u64;
-    for i in 0..8 {
-        pre |= (host.device.load(address + i) as u64) << (i * 8);
     }
     // SAFETY: the cursor is in bounds (checked above) and points at the slot
     // generated code is currently filling for this row.
     unsafe { (*state.obs_cursor).ram_pre = pre };
 }
 
-/// `Sd`/`VirtualStore*` slow path: device-region, unaligned, stack-canary, or
-/// out-of-bounds addresses. `JoltDevice::store` also handles the
-/// panic/termination bits.
+/// `Sd`/`VirtualStore*` slow path: device-region, I/O-gap and unaligned
+/// addresses, and RAM at or past the high-water mark, which it raises.
+/// `JoltDevice::store` writes only outputs.
 pub extern "sysv64" fn slow_store_doubleword(
     state: *mut GuestState,
     address: u64,
@@ -150,28 +300,54 @@ pub extern "sysv64" fn slow_store_doubleword(
         );
     }
     if address >= RAM_START_ADDRESS {
-        state.fault_addr = address;
+        // Every word generated stores guard lies below the high-water mark
+        // (`GuestState::initial_high_water`), so this store changes none.
         let offset = address - RAM_START_ADDRESS;
-        if offset.wrapping_sub(state.canary_offset) < STACK_CANARY_SIZE {
-            // Same condition and wording as `Mmu::assert_effective_address`,
-            // which panics here (spec invariant 7 asymmetry).
-            let stack_size = host.device.memory_layout.stack_size;
+        let Some(pre) = state.replace_ram_doubleword(offset, value) else {
+            state.fault_addr = address;
+            state.exit = ExitReason::FaultOutOfBounds as u64;
+            return 0;
+        };
+        state.raise_high_water(offset + 8);
+        record_store_pre(state, pre);
+        return 0;
+    }
+    if host.device.is_io_gap(address) {
+        record_store_pre(state, host.io_gap.load_doubleword(address));
+        host.io_gap.store_doubleword(address, value);
+        return 0;
+    }
+    if address < host.device.memory_layout.get_lowest_address() {
+        return fail(
+            state,
+            host,
+            format!("Illegal device store: Unknown memory mapping: {address:#X}"),
+        );
+    }
+    record_store_pre(state, segment_doubleword(&host.device, address));
+    for i in 0..8 {
+        let byte_address = address + i;
+        let byte = (value >> (i * 8)) as u8;
+        if host.device.is_input(byte_address)
+            || host.device.is_trusted_advice(byte_address)
+            || host.device.is_untrusted_advice(byte_address)
+        {
+            if host.device.load(byte_address) != byte {
+                return fail(
+                    state,
+                    host,
+                    format!("Store changes protected doubleword at {address:#x}"),
+                );
+            }
+        } else if host.device.is_output(byte_address) {
+            host.device.store(byte_address, byte);
+        } else {
             return fail(
                 state,
                 host,
-                format!(
-                    "Stack overflow: attempted to store {address:#X}, which is in the stack \
-                     canary region. Increase stack_size in MemoryConfig (currently \
-                     {stack_size} bytes)."
-                ),
+                format!("Illegal device store: Unknown memory mapping: {byte_address:#X}"),
             );
         }
-        state.exit = ExitReason::FaultOutOfBounds as u64;
-        return 0;
-    }
-    record_device_store_pre(state, host, address);
-    for i in 0..8 {
-        host.device.store(address + i, (value >> (i * 8)) as u8);
     }
     0
 }
@@ -201,7 +377,7 @@ pub extern "sysv64" fn assert_failed(state: *mut GuestState, code: u64, value: u
 /// plane instead of the interpreter's `Cpu`.
 struct GuestAdviceContext<'a> {
     state: &'a mut GuestState,
-    host: &'a HostContext,
+    host: &'a mut HostContext,
 }
 
 impl tracer::InlineAdviceContext for GuestAdviceContext<'_> {
@@ -214,26 +390,15 @@ impl tracer::InlineAdviceContext for GuestAdviceContext<'_> {
             return None;
         }
         if address >= RAM_START_ADDRESS {
-            let offset = address - RAM_START_ADDRESS;
-            if offset + 8 > self.state.mem_size {
-                return None;
-            }
-            // SAFETY: offset + 8 is within the mapped plane.
-            let mut bytes = [0u8; 8];
-            // SAFETY: offset + 8 <= mem_size, so the read stays inside the
-            // mapped guest-memory plane.
-            unsafe {
-                (self.state.mem_base as *const u8)
-                    .add(offset as usize)
-                    .copy_to(bytes.as_mut_ptr(), 8);
-            }
-            return Some(u64::from_le_bytes(bytes));
+            return self.state.ram_doubleword(address - RAM_START_ADDRESS);
         }
-        let mut value = 0u64;
-        for i in 0..8 {
-            value |= (self.host.device.load(address + i) as u64) << (i * 8);
+        match self.host.load_below_ram(address) {
+            Ok(value) => Some(value),
+            Err(message) => {
+                let _ = fail(self.state, self.host, message);
+                None
+            }
         }
-        Some(value)
     }
 }
 
@@ -319,6 +484,9 @@ pub extern "sysv64" fn advice_compute(state: *mut GuestState, job_index: u64) ->
                 let mut context = GuestAdviceContext { state, host };
                 build(operands, &mut context)
             };
+            if state.exit != ExitReason::Running as u64 {
+                return 0;
+            }
             // Advice faults (invalid guest pointer in an operand register) are
             // surfaced as helper errors here — this backend has an error
             // channel, unlike the reference tracer, which panics.

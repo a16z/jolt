@@ -1,9 +1,11 @@
 #[cfg(feature = "serialization")]
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
-use common::constants::{BYTES_PER_INSTRUCTION, RAM_START_ADDRESS};
+use common::constants::{BYTES_PER_INSTRUCTION, RAM_START_ADDRESS, STACK_CANARY_SIZE};
 use common::jolt_device::{JoltDevice, MemoryLayout, MemoryLayoutError};
+use jolt_riscv::JoltInstructionRow;
+use std::ops::Range;
 
-use super::public_io::PublicMemorySegment;
+use super::{public_io::PublicMemorySegment, PreprocessingError};
 
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
@@ -28,6 +30,13 @@ pub enum RamDomainError {
     HeapBelowLowest { heap_end: u64, lowest_address: u64 },
     #[error("RAM domain size exceeds this platform's addressable usize range")]
     DomainTooLarge,
+    #[error(
+        "maximum padded RAM domain of {max_ram_k} words from {lowest_address} exceeds the 64-bit address space"
+    )]
+    AddressSpaceOverflow {
+        lowest_address: u64,
+        max_ram_k: usize,
+    },
 }
 
 impl From<MemoryLayoutError> for RamDomainError {
@@ -93,6 +102,195 @@ impl RAMPreprocessing {
     }
 }
 
+/// RAM word indices, from `lowest_address`, of the code region: the doubleword
+/// holding the first source instruction through the one holding the last.
+/// Padding and read-only data between instructions are protected with the
+/// code, so `decode_elf` rejects a writable section inside the region.
+/// Expansion rows must be reduced to their source anchors before calling;
+/// address-zero padding is not source code. Without source instructions the
+/// region is empty.
+pub fn code_region(
+    source_extents: impl IntoIterator<Item = (u64, bool)>,
+    lowest_address: u64,
+) -> Result<Range<usize>, PreprocessingError> {
+    let mut words: Option<Range<usize>> = None;
+    for extent in source_word_intervals(source_extents, lowest_address)? {
+        let (start, end) = extent?;
+        words = Some(match words {
+            Some(words) => words.start.min(start)..words.end.max(end),
+            None => start..end,
+        });
+    }
+    Ok(words.unwrap_or_default())
+}
+
+/// Mask C: the code, canary, input and advice words, whose value every access
+/// must preserve. Restricted to the proof's address domain, it is the code
+/// region (see [`code_region`]) and the input, advice and canary regions
+/// rounded outward to doublewords, sorted, disjoint and merged, including
+/// intervals starting at index zero.
+pub fn write_protected_word_intervals(
+    code_region: Range<usize>,
+    memory_layout: &MemoryLayout,
+    ram_k: usize,
+) -> Result<Vec<(usize, usize)>, PreprocessingError> {
+    validate_code_region(&code_region, memory_layout)?;
+    let lowest = memory_layout.get_lowest_address();
+    if !lowest.is_multiple_of(8) {
+        return Err(PreprocessingError::InvalidWriteProtectedIntervals(
+            "lowest RAM address is not doubleword aligned",
+        ));
+    }
+    let canary_end = memory_layout
+        .stack_end
+        .checked_add(STACK_CANARY_SIZE)
+        .ok_or(PreprocessingError::InvalidWriteProtectedIntervals(
+            "canary extent overflows",
+        ))?;
+    let mut intervals = Vec::with_capacity(5);
+    if !code_region.is_empty() {
+        intervals.push((code_region.start, code_region.end));
+    }
+    for (start, end) in [
+        (memory_layout.input_start, memory_layout.input_end),
+        (
+            memory_layout.trusted_advice_start,
+            memory_layout.trusted_advice_end,
+        ),
+        (
+            memory_layout.untrusted_advice_start,
+            memory_layout.untrusted_advice_end,
+        ),
+        (memory_layout.stack_end, canary_end),
+    ] {
+        if start > end {
+            return Err(PreprocessingError::InvalidWriteProtectedIntervals(
+                "region is reversed",
+            ));
+        }
+        if start == end {
+            continue;
+        }
+        let start =
+            start
+                .checked_sub(lowest)
+                .ok_or(PreprocessingError::InvalidWriteProtectedIntervals(
+                    "region is below lowest RAM address",
+                ))?;
+        let end =
+            end.checked_sub(lowest)
+                .ok_or(PreprocessingError::InvalidWriteProtectedIntervals(
+                    "region is below lowest RAM address",
+                ))?;
+        let start = usize::try_from(start / 8).map_err(|_| {
+            PreprocessingError::InvalidWriteProtectedIntervals("region exceeds usize range")
+        })?;
+        let end = usize::try_from(end.div_ceil(8)).map_err(|_| {
+            PreprocessingError::InvalidWriteProtectedIntervals("region exceeds usize range")
+        })?;
+        intervals.push((start, end));
+    }
+    let mut intervals = merge_word_intervals(intervals);
+    intervals.retain_mut(|(start, end)| {
+        *end = (*end).min(ram_k);
+        *start < *end
+    });
+    Ok(intervals)
+}
+
+fn source_word_intervals(
+    source_extents: impl IntoIterator<Item = (u64, bool)>,
+    lowest_address: u64,
+) -> Result<impl Iterator<Item = Result<(usize, usize), PreprocessingError>>, PreprocessingError> {
+    if !lowest_address.is_multiple_of(8) {
+        return Err(PreprocessingError::InvalidCodeRegion(
+            "lowest RAM address is not doubleword aligned",
+        ));
+    }
+    Ok(source_extents
+        .into_iter()
+        .filter(|&(address, _)| address != 0)
+        .map(move |(address, is_compressed)| {
+            let end = address
+                .checked_add(if is_compressed { 2 } else { 4 })
+                .ok_or(PreprocessingError::InvalidCodeRegion(
+                    "source instruction extent overflows",
+                ))?;
+            let offset = address.checked_sub(lowest_address).ok_or(
+                PreprocessingError::InvalidCodeRegion("source instruction is below RAM"),
+            )?;
+            if !address.is_multiple_of(2) {
+                return Err(PreprocessingError::InvalidCodeRegion(
+                    "source instruction address is not halfword aligned",
+                ));
+            }
+            let start = usize::try_from(offset / 8).map_err(|_| {
+                PreprocessingError::InvalidCodeRegion("source word exceeds usize range")
+            })?;
+            let end = usize::try_from((end - lowest_address).div_ceil(8)).map_err(|_| {
+                PreprocessingError::InvalidCodeRegion("source word exceeds usize range")
+            })?;
+            Ok((start, end))
+        }))
+}
+
+/// Expansion metadata retains the source length on the final row only.
+/// Taking each anchor avoids treating a compressed expansion as four bytes.
+pub fn bytecode_code_region(
+    bytecode: &[JoltInstructionRow],
+    lowest_address: u64,
+) -> Result<Range<usize>, PreprocessingError> {
+    code_region(bytecode_source_extents(bytecode), lowest_address)
+}
+
+fn bytecode_source_extents(
+    bytecode: &[JoltInstructionRow],
+) -> impl Iterator<Item = (u64, bool)> + '_ {
+    bytecode
+        .iter()
+        .filter(|row| row.virtual_sequence_remaining.unwrap_or(0) == 0)
+        .map(|row| (row.address as u64, row.is_compressed))
+}
+
+/// Checks a code region the verifier takes on trust: a committed program's
+/// metadata carries it in place of the bytecode. The region must lie in the
+/// RAM domain, and an empty region must be `0..0`, so that each program has
+/// one encoding.
+pub fn validate_code_region(
+    code_region: &Range<usize>,
+    memory_layout: &MemoryLayout,
+) -> Result<(), PreprocessingError> {
+    let max_ram_k = compute_max_ram_k(memory_layout)
+        .map_err(|_| PreprocessingError::InvalidCodeRegion("RAM domain is invalid"))?;
+    if code_region.start > code_region.end || code_region.end > max_ram_k {
+        return Err(PreprocessingError::InvalidCodeRegion(
+            "code region is reversed or outside RAM",
+        ));
+    }
+    if code_region.is_empty() && code_region.start != 0 {
+        return Err(PreprocessingError::InvalidCodeRegion(
+            "empty code region is not 0..0",
+        ));
+    }
+    Ok(())
+}
+
+fn merge_word_intervals(mut intervals: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    intervals.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in intervals {
+        if let Some((_, previous_end)) = merged.last_mut() {
+            if start <= *previous_end {
+                *previous_end = (*previous_end).max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged.shrink_to_fit();
+    merged
+}
+
 pub fn compute_min_ram_k(
     min_bytecode_address: u64,
     program_image_len_words: usize,
@@ -106,31 +304,44 @@ pub fn compute_min_ram_k(
         .checked_add(program_image_len_words)
         .ok_or(RamDomainError::DomainTooLarge)?;
 
-    let io_end = usize::try_from(memory_layout.remapped_word_address(RAM_START_ADDRESS)?)
+    let ram_start = usize::try_from(memory_layout.remapped_word_address(RAM_START_ADDRESS)?)
         .map_err(|_| RamDomainError::DomainTooLarge)?;
 
     bytecode_end
-        .max(io_end)
+        .max(ram_start)
         .checked_next_power_of_two()
         .ok_or(RamDomainError::DomainTooLarge)
 }
 
 pub fn compute_max_ram_k(memory_layout: &MemoryLayout) -> Result<usize, RamDomainError> {
-    let lowest_address = memory_layout.get_lowest_address();
-    let total_bytes = memory_layout.heap_end.checked_sub(lowest_address).ok_or(
-        RamDomainError::HeapBelowLowest {
-            heap_end: memory_layout.heap_end,
+    memory_layout.max_ram_k().map_err(|error| match error {
+        MemoryLayoutError::HeapBelowLowest {
+            heap_end,
+            lowest_address,
+        } => RamDomainError::HeapBelowLowest {
+            heap_end,
             lowest_address,
         },
-    )?;
-    // Count every word that starts below `heap_end`, including a partial last
-    // word: the tracer admits an access whose start lies below `heap_end`, so
-    // the highest touched word index is at most `total_bytes.div_ceil(8) - 1`.
-    let total_words =
-        usize::try_from(total_bytes.div_ceil(8)).map_err(|_| RamDomainError::DomainTooLarge)?;
-    total_words
-        .checked_next_power_of_two()
-        .ok_or(RamDomainError::DomainTooLarge)
+        MemoryLayoutError::RamDomainTooLarge => RamDomainError::DomainTooLarge,
+        MemoryLayoutError::RamAddressSpaceOverflow {
+            lowest_address,
+            max_ram_k,
+        } => RamDomainError::AddressSpaceOverflow {
+            lowest_address,
+            max_ram_k,
+        },
+        error @ (MemoryLayoutError::ZeroAddress
+        | MemoryLayoutError::AddressBelowLowest { .. }
+        | MemoryLayoutError::MissingProgramSize
+        | MemoryLayoutError::SizeOverflow { .. }
+        | MemoryLayoutError::InvalidTrustedAdviceSize { .. }
+        | MemoryLayoutError::InvalidUntrustedAdviceSize { .. }
+        | MemoryLayoutError::IoRegionTooLarge { .. }
+        | MemoryLayoutError::HeapEndTooHigh { .. }
+        | MemoryLayoutError::HeapEndUnaligned { .. }
+        | MemoryLayoutError::IoTooLong { .. }
+        | MemoryLayoutError::IoSegmentMisplaced { .. }) => RamDomainError::MemoryLayout(error),
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -173,12 +384,16 @@ impl PublicInitialRam {
 }
 
 #[cfg(test)]
-#[expect(clippy::indexing_slicing, reason = "tests index fixture data")]
+#[expect(
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    reason = "tests index fixture data and fail on construction errors"
+)]
 mod tests {
     use super::{
         compute_max_ram_k, compute_min_ram_k, PublicInitialRam, RAMPreprocessing, RamDomainError,
     };
-    use common::jolt_device::{JoltDevice, MemoryConfig, MemoryLayoutError};
+    use common::jolt_device::{JoltDevice, MemoryConfig, MemoryLayout, MemoryLayoutError};
 
     fn bounded_device() -> JoltDevice {
         JoltDevice::new(&MemoryConfig {
@@ -190,6 +405,66 @@ mod tests {
             stack_size: 8,
             heap_size: 8,
         })
+    }
+
+    #[test]
+    fn code_region_rounds_outward_and_spans_gaps_between_instructions() {
+        let lowest = 0x8000_0000;
+        assert_eq!(
+            super::code_region(
+                [
+                    (lowest + 38, false),
+                    (lowest + 6, true),
+                    (lowest + 8, false),
+                    (lowest, false),
+                    (0, false),
+                ],
+                lowest
+            ),
+            Ok(0..6)
+        );
+        assert_eq!(super::code_region([(0, true)], lowest), Ok(0..0));
+    }
+
+    #[test]
+    fn protected_regions_merge_at_zero_and_clip_to_the_proof_domain() {
+        // Trusted advice, untrusted advice and inputs hold words 0-1, 2 and 3-4.
+        let mut layout = MemoryLayout::new(&MemoryConfig {
+            program_size: Some(1024),
+            max_trusted_advice_size: 16,
+            max_untrusted_advice_size: 8,
+            max_input_size: 16,
+            max_output_size: 16,
+            stack_size: 8,
+            heap_size: 8,
+        });
+        let lowest = layout.get_lowest_address();
+        assert_eq!(layout.input_end, lowest + 40);
+        layout.stack_end = lowest + 62;
+        let code = 4..8;
+        let intervals = super::write_protected_word_intervals(code.clone(), &layout, 16).unwrap();
+        assert_eq!(intervals, vec![(0, 16)]);
+        assert_eq!(
+            super::write_protected_word_intervals(code.clone(), &layout, 32).unwrap(),
+            vec![(0, 24)]
+        );
+        assert_eq!(
+            super::write_protected_word_intervals(code.clone(), &layout, 4).unwrap(),
+            vec![(0, 4)]
+        );
+        layout.stack_end = lowest + 8 * 32;
+        assert_eq!(
+            super::write_protected_word_intervals(code.clone(), &layout, 16).unwrap(),
+            vec![(0, 8)]
+        );
+    }
+
+    #[test]
+    fn source_code_extents_reject_overflow_low_and_unaligned_addresses() {
+        assert!(super::code_region([(u64::MAX - 1, true)], 0).is_err());
+        assert!(super::code_region([(8, false)], 16).is_err());
+        assert!(super::code_region([(17, true)], 16).is_err());
+        assert!(super::code_region([(16, false)], 1).is_err());
     }
 
     #[test]
@@ -253,6 +528,36 @@ mod tests {
     }
 
     #[test]
+    fn compute_max_ram_k_checks_the_padded_address_extent() {
+        let mut layout = bounded_device().memory_layout;
+        let lowest_address = layout.get_lowest_address();
+        layout.heap_end = lowest_address + (1u64 << 63);
+        assert_eq!(compute_max_ram_k(&layout), Ok(1usize << 60));
+        layout.heap_end += 8;
+        assert_eq!(
+            compute_max_ram_k(&layout),
+            Err(RamDomainError::AddressSpaceOverflow {
+                lowest_address,
+                max_ram_k: 1usize << 61
+            })
+        );
+    }
+
+    #[test]
+    fn compute_max_ram_k_rechecks_deserialized_heap_headroom() {
+        let mut layout = bounded_device().memory_layout;
+        layout.heap_end = u64::MAX - 6;
+        assert_eq!(
+            compute_max_ram_k(&layout),
+            Err(RamDomainError::MemoryLayout(
+                MemoryLayoutError::HeapEndTooHigh {
+                    heap_end: u64::MAX - 6
+                }
+            ))
+        );
+    }
+
+    #[test]
     fn compute_max_ram_k_rejects_heap_end_below_lowest_address() {
         let mut layout = bounded_device().memory_layout;
         let lowest_address = layout.get_lowest_address();
@@ -267,14 +572,20 @@ mod tests {
     }
 
     #[test]
-    fn compute_max_ram_k_counts_a_partial_last_word() {
+    fn compute_max_ram_k_rejects_an_unaligned_heap_end() {
         let mut layout = bounded_device().memory_layout;
         let lowest_address = layout.get_lowest_address();
         layout.heap_end = lowest_address + 8 * 1024;
         assert_eq!(compute_max_ram_k(&layout), Ok(1024));
-        // Word 1024 starts below `heap_end`, so a run may touch it.
         layout.heap_end = lowest_address + 8 * 1024 + 4;
-        assert_eq!(compute_max_ram_k(&layout), Ok(2048));
+        assert_eq!(
+            compute_max_ram_k(&layout),
+            Err(RamDomainError::MemoryLayout(
+                MemoryLayoutError::HeapEndUnaligned {
+                    heap_end: lowest_address + 8 * 1024 + 4
+                }
+            ))
+        );
     }
 
     #[test]

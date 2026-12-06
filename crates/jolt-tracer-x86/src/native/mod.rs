@@ -17,10 +17,11 @@ use jolt_riscv::{
     CircuitFlags, JoltInstructionKind, JoltInstructionRow, JoltTraceRow, RamAccess, RamRead,
     RamWrite, RegisterRead, RegisterState, RegisterWrite,
 };
+use tracer::emulator::io_gap::{final_memory_image, IoGapMemory};
 
 use compile::CompiledProgram;
 use memory::MemoryPlane;
-use state::{ExitReason, GuestState, HostContext, Observation};
+use state::{ExitReason, GuestState, HostContext, MachineExit, Observation};
 
 /// AOT x86-64 transpiling execution backend.
 ///
@@ -30,7 +31,7 @@ use state::{ExitReason, GuestState, HostContext, Observation};
 pub struct X86TracerBackend {
     cache: Option<CachedProgram>,
     /// Minimum row distance between checkpoint snapshots in [`Self::execute`]
-    /// (each carries a full memory image; `skip_rows` covers the gap to the
+    /// (each carries a memory image; `skip_rows` covers the gap to the
     /// chunk mark). Production default is [`MIN_SPACING_ROWS`]; tests lower it
     /// to force the pause/resume machinery on small guests.
     min_checkpoint_spacing_rows: usize,
@@ -88,11 +89,23 @@ impl CachedProgram {
     }
 }
 
-pub struct FastRunOutput {
+/// Final state after a halt or PC stall. Jolt callers must validate it with
+/// [`Self::require_halt`]; ACT4 determines the result through `tohost`.
+pub struct RunOutput {
     pub trace_len: usize,
     pub device: JoltDevice,
     pub final_memory: MemoryImage,
     pub advice_tape: Vec<u8>,
+    exit: MachineExit,
+}
+
+impl RunOutput {
+    /// Accepts success and panic halts, rejecting a PC stall with
+    /// [`TraceError::EndedWithoutHalt`].
+    pub fn require_halt(self) -> Result<Self, TraceError> {
+        self.exit.require_halt()?;
+        Ok(self)
+    }
 }
 
 impl X86TracerBackend {
@@ -135,17 +148,19 @@ impl X86TracerBackend {
     ) -> Result<RecordRunOutput, TraceError> {
         let compiled = self.compiled(program)?;
 
-        let mut device = JoltDevice::new(&inputs.memory_config);
-        device.inputs.clone_from(&inputs.inputs);
-        device.trusted_advice.clone_from(&inputs.trusted_advice);
-        device.untrusted_advice.clone_from(&inputs.untrusted_advice);
+        let device = JoltDevice::try_with_io(
+            &inputs.memory_config,
+            &inputs.inputs,
+            &inputs.trusted_advice,
+            &inputs.untrusted_advice,
+        )?;
 
-        let plane_size = device.memory_layout.get_total_memory_size();
-        let mut plane = MemoryPlane::new(plane_size as usize)?;
+        let mut plane = MemoryPlane::for_layout(&device.memory_layout)?;
         plane.init_from_image(&program.memory_init)?;
 
         let mut host = HostContext {
             device,
+            io_gap: IoGapMemory::default(),
             advice_tape: inputs.advice_tape.clone().unwrap_or_default(),
             advice_cursor: 0,
             helper_error: None,
@@ -165,6 +180,11 @@ impl X86TracerBackend {
             fault_addr: 0,
             mem_base: plane.base() as u64,
             mem_size: plane.size() as u64,
+            high_water: GuestState::initial_high_water(
+                &host.device.memory_layout,
+                compiled.code_end(),
+                &plane,
+            ),
             host: &raw mut host,
             advice_slots: [0; crate::native::state::ADVICE_SLOTS],
             advice_jobs: compiled.advice_jobs_ptr(),
@@ -175,7 +195,7 @@ impl X86TracerBackend {
         });
 
         compiled.run_record(&mut guest)?;
-        guest.check_exit(&mut host)?;
+        guest.check_exit(&mut host, &plane)?.require_halt()?;
 
         let recorded =
             (guest.obs_cursor as usize - obs_start as usize) / core::mem::size_of::<Observation>();
@@ -185,36 +205,41 @@ impl X86TracerBackend {
             observations,
             compiled,
             device: host.device,
-            final_memory: MemoryImage {
-                bytes: plane.materialized_nonzero_bytes(),
-            },
+            final_memory: final_memory_image(
+                &host.io_gap,
+                plane.materialized_nonzero_bytes(guest.high_water),
+            ),
             advice_tape: host.advice_tape,
         })
     }
 
-    /// Fast pass: run the program to completion without materializing trace
-    /// rows. (Checkpoint logging joins in the chunked-execution slice.)
-    pub fn fast_run(
+    /// Runs without materializing trace rows until a halt or PC stall.
+    /// Requires ELF bytes to identify the program in the compile cache.
+    /// Jolt callers must use [`RunOutput::require_halt`]; the ACT4 runner
+    /// (`jolt-emu-x86`) reports through `tohost`.
+    pub fn run_machine(
         &mut self,
         program: &JoltProgram,
         inputs: TraceInputs,
-    ) -> Result<FastRunOutput, TraceError> {
+    ) -> Result<RunOutput, TraceError> {
         if program.elf_bytes().is_empty() {
             return Err(TraceError::MissingElfBytes);
         }
         let compiled = self.compiled(program)?;
 
-        let mut device = JoltDevice::new(&inputs.memory_config);
-        device.inputs.clone_from(&inputs.inputs);
-        device.trusted_advice.clone_from(&inputs.trusted_advice);
-        device.untrusted_advice.clone_from(&inputs.untrusted_advice);
+        let device = JoltDevice::try_with_io(
+            &inputs.memory_config,
+            &inputs.inputs,
+            &inputs.trusted_advice,
+            &inputs.untrusted_advice,
+        )?;
 
-        let plane_size = device.memory_layout.get_total_memory_size();
-        let mut plane = MemoryPlane::new(plane_size as usize)?;
+        let mut plane = MemoryPlane::for_layout(&device.memory_layout)?;
         plane.init_from_image(&program.memory_init)?;
 
         let mut host = HostContext {
             device,
+            io_gap: IoGapMemory::default(),
             advice_tape: inputs.advice_tape.clone().unwrap_or_default(),
             advice_cursor: 0,
             helper_error: None,
@@ -228,6 +253,11 @@ impl X86TracerBackend {
             fault_addr: 0,
             mem_base: plane.base() as u64,
             mem_size: plane.size() as u64,
+            high_water: GuestState::initial_high_water(
+                &host.device.memory_layout,
+                compiled.code_end(),
+                &plane,
+            ),
             host: &raw mut host,
             advice_slots: [0; crate::native::state::ADVICE_SLOTS],
             advice_jobs: compiled.advice_jobs_ptr(),
@@ -238,15 +268,17 @@ impl X86TracerBackend {
         });
 
         compiled.run(&mut guest)?;
-        guest.check_exit(&mut host)?;
+        let exit = guest.check_exit(&mut host, &plane)?;
 
-        Ok(FastRunOutput {
+        Ok(RunOutput {
             trace_len: guest.trace_len as usize,
             device: host.device,
-            final_memory: MemoryImage {
-                bytes: plane.materialized_nonzero_bytes(),
-            },
+            final_memory: final_memory_image(
+                &host.io_gap,
+                plane.materialized_nonzero_bytes(guest.high_water),
+            ),
             advice_tape: host.advice_tape,
+            exit,
         })
     }
 }
@@ -267,7 +299,7 @@ impl ExecutionBackend for X86TracerBackend {
         program: &JoltProgram,
         inputs: TraceInputs,
     ) -> Result<TraceOutput, TraceError> {
-        let expected = self.fast_run(program, inputs.clone())?;
+        let expected = self.run_machine(program, inputs.clone())?.require_halt()?;
         let record = self.record_run(program, inputs, expected.trace_len)?;
 
         if record.observations.len() != expected.trace_len {
@@ -284,10 +316,10 @@ impl ExecutionBackend for X86TracerBackend {
         let data = TraceData::new(rows);
         let dimensions = ExecutionDimensions {
             trace_length: data.proof_len(),
-            ends_in_jump: data
+            ends_in_halt: data
                 .proof_rows()
                 .last()
-                .is_some_and(|row| row.circuit_flags().get(CircuitFlags::Jump)),
+                .is_some_and(|row| row.circuit_flags().get(CircuitFlags::Halt)),
             ram_bounds,
         };
         Ok(TraceOutput::with_dimensions(
@@ -411,10 +443,10 @@ pub struct X86Checkpoint {
     /// The program's expanded bytecode, shared with every checkpoint: row
     /// reassembly needs the static half of each row.
     bytecode: Arc<Vec<JoltInstructionRow>>,
-    /// The resume state, shared by every chunk that resumes from it. Boundary
-    /// images are plane-sized (tens of MB), so sharing is not an optimization
-    /// but a requirement: one image per chunk would exhaust memory at small
-    /// chunk sizes.
+    /// The resume state, shared by every chunk that resumes from it. A
+    /// boundary image spans the RAM the guest has reached (tens of MB for a
+    /// large heap), so sharing is not an optimization but a requirement: one
+    /// image per chunk would exhaust memory at small chunk sizes.
     boundary: Arc<Boundary>,
     /// Rows to discard after resuming (the boundary may precede the mark).
     skip_rows: usize,
@@ -453,13 +485,14 @@ impl X86Checkpoint {
 struct Boundary {
     registers: [u64; common::constants::REGISTER_COUNT as usize],
     pc: u64,
+    /// The plane below the guest's high-water mark; the rest is zero.
     memory: Vec<u8>,
     memory_config: common::jolt_device::MemoryConfig,
     device_inputs: Vec<u8>,
     device_trusted_advice: Vec<u8>,
     device_untrusted_advice: Vec<u8>,
     device_outputs: Vec<u8>,
-    device_panic: bool,
+    io_gap: IoGapMemory,
     advice_tape: Vec<u8>,
     advice_cursor: usize,
 }
@@ -474,13 +507,13 @@ impl Boundary {
         Arc::new(Self {
             registers: guest.x,
             pc: guest.pc,
-            memory: plane.to_vec(),
+            memory: plane.snapshot(guest.high_water),
             memory_config,
             device_inputs: host.device.inputs.clone(),
             device_trusted_advice: host.device.trusted_advice.clone(),
             device_untrusted_advice: host.device.untrusted_advice.clone(),
             device_outputs: host.device.outputs.clone(),
-            device_panic: host.device.panic,
+            io_gap: host.io_gap.clone(),
             advice_tape: host.advice_tape.clone(),
             advice_cursor: host.advice_cursor,
         })
@@ -496,7 +529,6 @@ impl Boundary {
             .untrusted_advice
             .clone_from(&self.device_untrusted_advice);
         device.outputs.clone_from(&self.device_outputs);
-        device.panic = self.device_panic;
         device
     }
 }
@@ -531,17 +563,19 @@ impl ChunkedExecutionBackend for X86TracerBackend {
         }
         let compiled = self.compiled(program)?;
 
-        let mut device = JoltDevice::new(&inputs.memory_config);
-        device.inputs.clone_from(&inputs.inputs);
-        device.trusted_advice.clone_from(&inputs.trusted_advice);
-        device.untrusted_advice.clone_from(&inputs.untrusted_advice);
+        let device = JoltDevice::try_with_io(
+            &inputs.memory_config,
+            &inputs.inputs,
+            &inputs.trusted_advice,
+            &inputs.untrusted_advice,
+        )?;
 
-        let plane_size = device.memory_layout.get_total_memory_size();
-        let mut plane = MemoryPlane::new(plane_size as usize)?;
+        let mut plane = MemoryPlane::for_layout(&device.memory_layout)?;
         plane.init_from_image(&program.memory_init)?;
 
         let mut host = HostContext {
             device,
+            io_gap: IoGapMemory::default(),
             advice_tape: inputs.advice_tape.clone().unwrap_or_default(),
             advice_cursor: 0,
             helper_error: None,
@@ -554,6 +588,11 @@ impl ChunkedExecutionBackend for X86TracerBackend {
             fault_addr: 0,
             mem_base: plane.base() as u64,
             mem_size: plane.size() as u64,
+            high_water: GuestState::initial_high_water(
+                &host.device.memory_layout,
+                compiled.code_end(),
+                &plane,
+            ),
             host: &raw mut host,
             advice_slots: [0; crate::native::state::ADVICE_SLOTS],
             advice_jobs: compiled.advice_jobs_ptr(),
@@ -572,7 +611,7 @@ impl ChunkedExecutionBackend for X86TracerBackend {
         ));
 
         // Run in increments, capturing a boundary at each pause. Checkpoints
-        // carry a full image, so they are spaced at least this far apart
+        // carry a memory image, so they are spaced at least this far apart
         // regardless of how small chunk_size is; `skip_rows` covers the gap.
         let spacing = chunk_size.max(self.min_checkpoint_spacing_rows);
         loop {
@@ -586,7 +625,7 @@ impl ChunkedExecutionBackend for X86TracerBackend {
                 ));
                 continue;
             }
-            guest.check_exit(&mut host)?;
+            guest.check_exit(&mut host, &plane)?.require_halt()?;
             break;
         }
         let trace_len = guest.trace_len as usize;
@@ -613,9 +652,10 @@ impl ChunkedExecutionBackend for X86TracerBackend {
             checkpoints,
             trace_len,
             device: host.device,
-            final_memory: Some(MemoryImage {
-                bytes: plane.materialized_nonzero_bytes(),
-            }),
+            final_memory: Some(final_memory_image(
+                &host.io_gap,
+                plane.materialized_nonzero_bytes(guest.high_water),
+            )),
             advice_tape: Some(host.advice_tape),
         })
     }
@@ -626,11 +666,12 @@ impl ChunkedExecutionBackend for X86TracerBackend {
         let boundary = &checkpoint.boundary;
         let device = boundary.restore_device();
 
-        let mut plane = MemoryPlane::new(boundary.memory.len())?;
-        plane.restore(&boundary.memory);
+        let mut plane = MemoryPlane::for_layout(&device.memory_layout)?;
+        let high_water = plane.restore(&boundary.memory);
 
         let mut host = HostContext {
             device,
+            io_gap: boundary.io_gap.clone(),
             advice_tape: boundary.advice_tape.clone(),
             advice_cursor: boundary.advice_cursor,
             helper_error: None,
@@ -652,6 +693,7 @@ impl ChunkedExecutionBackend for X86TracerBackend {
             fault_addr: 0,
             mem_base: plane.base() as u64,
             mem_size: plane.size() as u64,
+            high_water,
             host: &raw mut host,
             advice_slots: [0; crate::native::state::ADVICE_SLOTS],
             advice_jobs: checkpoint.compiled.advice_jobs_ptr(),
@@ -663,7 +705,7 @@ impl ChunkedExecutionBackend for X86TracerBackend {
 
         checkpoint.compiled.run_record_pausable(&mut guest)?;
         if guest.exit != ExitReason::Paused as u64 {
-            guest.check_exit(&mut host)?;
+            guest.check_exit(&mut host, &plane)?.require_halt()?;
         }
 
         let recorded =

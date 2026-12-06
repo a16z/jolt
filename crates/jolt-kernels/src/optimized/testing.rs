@@ -2,10 +2,9 @@
 //! harness shared by the optimized RAM kernel tests.
 //!
 //! The fixture replays a small RAM op script into a real [`TraceBackend`]
-//! (state-consistent pre/post values, a tiny synthetic memory layout, and
-//! the guest-style trailing termination write that keeps `RamValFinal`
-//! consistent with the initial state on untouched words — the invariant the
-//! optimized kernels' `val_init` reconstruction relies on).
+//! (state-consistent pre/post values and a tiny synthetic memory layout).
+//! `RamValFinal` agrees with the initial state on untouched words, the
+//! invariant the optimized kernels' `val_init` reconstruction relies on.
 
 #![expect(
     clippy::unwrap_used,
@@ -16,7 +15,7 @@
 use common::jolt_device::{JoltDevice, MemoryLayout};
 use jolt_claims::protocols::jolt::{JoltChallengeId, JoltOneHotConfig};
 use jolt_claims::{InputClaims, OutputClaims, SumcheckChallenges};
-use jolt_field::{Field, Fr, Ring};
+use jolt_field::{Field, Fr};
 use jolt_poly::UnivariatePoly;
 use jolt_program::execution::{JoltProgram, TraceData, TraceOutput};
 use jolt_program::preprocess::{BytecodePreprocessing, JoltProgramPreprocessing, RAMPreprocessing};
@@ -32,10 +31,6 @@ use jolt_witness::{JoltVmWitnessConfig, JoltVmWitnessInputs, JoltWitnessPlane, T
 use rand_core::SeedableRng;
 
 use crate::{ProverInputs, SumcheckKernel};
-
-/// Word addresses below this index are reserved for the layout's panic (0)
-/// and termination (1) words; scripts should use words `>= 2`.
-pub(crate) const TERMINATION_WORD: u64 = 1;
 
 const BASE_ADDRESS: u64 = 0x1000;
 
@@ -62,13 +57,24 @@ impl FixtureShape {
 /// so scripts stay trace-consistent by construction.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum RamOp {
-    Read { word: u64 },
-    Write { word: u64, post: u64 },
+    Read {
+        word: u64,
+    },
+    Write {
+        word: u64,
+        post: u64,
+    },
+    /// A store to raw address 0, which remaps to no RAM word: `RamInc`
+    /// changes by `post − pre` without a RAM access.
+    UnmappedWrite {
+        pre: u64,
+        post: u64,
+    },
     None,
 }
 
-/// Run `f` against a trace backend replaying `ops` (plus the trailing
-/// termination write), padded to `2^log_t` cycles.
+/// Run `f` against a trace backend replaying `ops`, padded to `2^log_t`
+/// cycles.
 pub(crate) fn with_ram_fixture<R>(
     shape: FixtureShape,
     ops: Vec<RamOp>,
@@ -78,22 +84,31 @@ pub(crate) fn with_ram_fixture<R>(
 }
 
 /// [`with_ram_fixture`] with nonzero initial RAM values: `init_words[i]`
-/// seeds word `2 + i` (the reserved panic/termination words stay zero). The
-/// values ride in as trusted-advice bytes, which the witness backend
-/// populates into BOTH the initial and the final RAM state — so untouched
-/// nonzero words keep `RamValFinal` consistent with `val_init` without a
-/// final-memory image. WARNING: the final-state advice populate also masks
-/// script WRITES to seeded words in `RamValFinal`; only the never-accessed
-/// fallback of the optimized `val_init` reconstruction reads those slots, so
-/// read-write parity is unaffected, but scripts feeding a val-final-anchored
-/// kernel must not write seeded words.
+/// seeds word `2 + i` (words 0 and 1 start at zero). The values ride in as
+/// trusted-advice bytes, which the witness backend populates into BOTH the
+/// initial and the final RAM state — so untouched nonzero words keep
+/// `RamValFinal` consistent with `val_init` without a final-memory image.
+/// WARNING: the final-state advice populate also masks script WRITES to
+/// seeded words in `RamValFinal`; only the never-accessed fallback of the
+/// optimized `val_init` reconstruction reads those slots, so read-write parity
+/// is unaffected, but scripts feeding a val-final-anchored kernel must not
+/// write seeded words.
 pub(crate) fn with_ram_fixture_init<R>(
     shape: FixtureShape,
     init_words: Vec<u64>,
     ops: Vec<RamOp>,
     f: impl FnOnce(&dyn JoltWitnessPlane<Fr>) -> R,
 ) -> R {
-    assert!(ops.len() < 1usize << shape.log_t, "script too long");
+    f(&ram_fixture(shape, init_words, ops))
+}
+
+/// The [`with_ram_fixture_init`] trace backend.
+pub(crate) fn ram_fixture(
+    shape: FixtureShape,
+    init_words: Vec<u64>,
+    ops: Vec<RamOp>,
+) -> TraceBackend {
+    assert!(ops.len() <= 1usize << shape.log_t, "script too long");
     assert!(
         init_words.is_empty() || 2 + init_words.len() <= shape.ram_k,
         "init words exceed the RAM domain"
@@ -102,8 +117,6 @@ pub(crate) fn with_ram_fixture_init<R>(
     let memory_layout = MemoryLayout {
         trusted_advice_start: BASE_ADDRESS,
         untrusted_advice_start: BASE_ADDRESS,
-        panic: BASE_ADDRESS,
-        termination: BASE_ADDRESS + 8 * TERMINATION_WORD,
         ..Default::default()
     };
 
@@ -149,8 +162,7 @@ pub(crate) fn with_ram_fixture_init<R>(
     let trusted_advice: Vec<u8> = if init_words.is_empty() {
         Vec::new()
     } else {
-        // Two zero words keep the reserved panic/termination words zero in
-        // the advice populate.
+        // Two zero words place `init_words[0]` at word 2.
         let mut bytes = vec![0u8; 16];
         for (i, &value) in init_words.iter().enumerate() {
             state[2 + i] = value;
@@ -158,15 +170,8 @@ pub(crate) fn with_ram_fixture_init<R>(
         }
         bytes
     };
-    let mut script = ops;
-    if shape.ram_k > TERMINATION_WORD as usize {
-        script.push(RamOp::Write {
-            word: TERMINATION_WORD,
-            post: 1,
-        });
-    }
     let mut rd_value = 0;
-    let rows: Vec<TraceRow> = script
+    let rows: Vec<TraceRow> = ops
         .into_iter()
         .map(|op| {
             let (instruction, registers, ram_access) = match op {
@@ -212,6 +217,25 @@ pub(crate) fn with_ram_fixture_init<R>(
                         }),
                     )
                 }
+                RamOp::UnmappedWrite { pre, post } => (
+                    store,
+                    RegisterState {
+                        rs1: Some(RegisterRead {
+                            register: 2,
+                            value: 0,
+                        }),
+                        rs2: Some(RegisterRead {
+                            register: 3,
+                            value: post,
+                        }),
+                        ..Default::default()
+                    },
+                    RamAccess::Write(RamWrite {
+                        address: 0,
+                        pre_value: pre,
+                        post_value: post,
+                    }),
+                ),
                 RamOp::None => (
                     JoltInstructionRow::default(),
                     RegisterState::default(),
@@ -251,8 +275,7 @@ pub(crate) fn with_ram_fixture_init<R>(
         &preprocessing,
         TraceOutput::new(TraceData::new(rows), device, None, None),
     );
-    let backend = TraceBackend::new(config, inputs);
-    f(&backend)
+    TraceBackend::new(config, inputs)
 }
 
 /// Restricts sparse field-inline rows to an integer-constant `prefix`. With
@@ -285,9 +308,9 @@ pub(crate) fn random_scalars(count: usize, seed: u64) -> Vec<Fr> {
 /// Trailing-zero-insensitive round-polynomial coefficients: the engine sums
 /// members into `max_degree + 1` slots and trims the batched polynomial, so
 /// a member's trailing zeros never reach the wire.
-pub(crate) fn trimmed(poly: &UnivariatePoly<Fr>) -> Vec<Fr> {
+pub(crate) fn trimmed<F: Field>(poly: &UnivariatePoly<F>) -> Vec<F> {
     let mut coefficients = poly.coefficients().to_vec();
-    while coefficients.last() == Some(&Fr::from_u64(0)) {
+    while coefficients.last() == Some(&F::zero()) {
         let _ = coefficients.pop();
     }
     coefficients

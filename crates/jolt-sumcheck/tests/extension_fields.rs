@@ -161,8 +161,9 @@ where
     verifier_transcript.append(&input_claim);
     let verifier_coefficient: F = verifier_transcript.challenge().unwrap();
     assert_eq!(verifier_coefficient, coefficient);
-    let reduced = SumcheckVerifier::verify_compressed(
-        &SumcheckClaim::new(2, 2, coefficient * input_claim),
+    let reduced = SumcheckVerifier::verify_compressed_scheduled(
+        coefficient * input_claim,
+        &prelude.degrees,
         &proof,
         BooleanHypercube,
         &mut verifier_transcript,

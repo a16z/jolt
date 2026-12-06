@@ -196,6 +196,13 @@ mod tests {
         }
     }
 
+    #[test]
+    fn degree_schedule_includes_all_stage_members() {
+        let schedule = sumchecks().degree_schedule().unwrap();
+        let expected = [vec![2; 128], vec![5; 5]].concat();
+        assert_eq!(schedule.degrees(), expected);
+    }
+
     fn claims() -> Stage5OutputClaims<Fr> {
         Stage5OutputClaims::<Fr> {
             instruction_read_raf: InstructionReadRafOutputClaims {

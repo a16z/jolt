@@ -8,11 +8,11 @@
 )]
 
 use jolt_crypto::{Bn254, Bn254G1, JoltGroup, Pedersen, PedersenSetup, VectorCommitment};
-use jolt_field::{Field, Fr, Prime128Offset6A23801F, Prime32Offset99, Ring};
+use jolt_field::{Field, Fr, Prime128Offset6A23801F, Prime32Offset99, Ring, Zero};
 use jolt_poly::{CompressedPoly, UnivariatePoly};
 use jolt_transcript::{
-    prover_transcript, Blake2b512, Encoding, FieldTranscript, ProverState, ProverTranscript,
-    Transcript,
+    prover_transcript, Blake2b512, Encoding, FieldTranscript, PrivateChannel, ProverState,
+    ProverTranscript, Transcript,
 };
 
 use crate::claim::{EvaluationClaim, SumcheckClaim, SumcheckStatement};
@@ -1872,8 +1872,9 @@ fn committed_rounds_reject_a_challenge_set_that_needs_pow() {
 /// `prove_batch` proves a batch whose last round is scheduled at a lower
 /// degree than the first two; that round's nonce is then replaced by one
 /// built to pass its own difficulty and fail the batch maximum's. The
-/// scheduled verifier accepts it, and the uniform bound at the maximum
-/// rejects exactly that round.
+/// scheduled verifier accepts it. The independent replay absorbs only the
+/// fixed-width coefficients and checks that the nonce fails at the higher
+/// difficulty.
 #[test]
 fn scheduled_rounds_grind_at_their_own_degree() {
     use crate::batch::{BatchMember, BatchPrelude};
@@ -1960,22 +1961,31 @@ fn scheduled_rounds_grind_at_their_own_degree() {
         .proof;
     assert_eq!(proof.pow_nonces.len(), 3);
 
-    // The transcript just before the last round's proof of work.
+    for (poly, width) in proof.round_polynomials.iter().zip([8, 8, 2]) {
+        let sent = poly.coeffs_except_linear_term();
+        assert_eq!(sent.len(), width);
+        assert!(sent[1..].iter().all(|c| c.is_zero()));
+    }
+
     let before_last = || {
         let mut transcript = prover_transcript::<Blake2b512>(&session, b"");
         for (round, poly) in proof.round_polynomials.iter().enumerate() {
-            append_compressed_round(&mut transcript, poly.coeffs_except_linear_term());
+            transcript.append_private(poly.coeffs_except_linear_term());
             if round == 2 {
                 return transcript;
             }
             transcript
                 .check_public_grind(high_bits, Some(proof.pow_nonces[round]))
                 .unwrap();
-            let _challenge: P = transcript.challenge().unwrap();
+            let challenge: P = transcript.challenge().unwrap();
+            assert_eq!(challenge, proved.challenges[round]);
         }
         unreachable!("the proof has three rounds")
     };
-    proof.pow_nonces[2] = (0..u64::MAX)
+    before_last()
+        .check_public_grind(low_bits, Some(proof.pow_nonces[2]))
+        .unwrap();
+    let nonce = (0..u64::MAX)
         .find(|&nonce| {
             before_last()
                 .check_public_grind(low_bits, Some(nonce))
@@ -1986,6 +1996,11 @@ fn scheduled_rounds_grind_at_their_own_degree() {
         })
         .unwrap();
 
+    let mut replay = before_last();
+    replay.check_public_grind(low_bits, Some(nonce)).unwrap();
+    let final_challenge: P = replay.challenge().unwrap();
+    proof.pow_nonces[2] = nonce;
+
     let reduction = SumcheckVerifier::verify_compressed_scheduled(
         claimed_sum,
         &degrees,
@@ -1994,48 +2009,55 @@ fn scheduled_rounds_grind_at_their_own_degree() {
         &mut prover_transcript::<Blake2b512>(&session, b""),
     )
     .unwrap();
-    assert_eq!(reduction.point.as_slice()[..2], proved.challenges[..2]);
-    assert!(matches!(
-        SumcheckVerifier::verify_compressed(
-            &SumcheckClaim::new(3, high, claimed_sum),
-            &proof,
-            BooleanHypercube,
-            &mut prover_transcript::<Blake2b512>(&session, b""),
-        ),
-        Err(SumcheckError::ProofOfWorkRejected { round: 2 })
-    ));
+    assert_eq!(
+        reduction.point.as_slice(),
+        &[proved.challenges[0], proved.challenges[1], final_challenge],
+    );
 }
 
-/// A round longer than its scheduled degree is rejected before it is
-/// absorbed, even when a longer round elsewhere in the batch is allowed.
 #[test]
-fn scheduled_verify_rejects_a_round_above_its_degree() {
-    let quadratic = || CompressedPoly::new(vec![F::from_u64(1), F::from_u64(2)]);
-    let proof = CompressedSumcheckProof {
-        round_polynomials: vec![quadratic(), quadratic()],
-        pow_nonces: Vec::new(),
-    };
+fn scheduled_verify_rejects_wrong_width_before_absorbing_any_round() {
+    let constant = F::from_u64(1);
     let degrees = DegreeSchedule::batched::<F>(
-        2,
+        3,
         [MemberDegrees {
             offset: 0,
-            degree: 2,
-            round_degrees: vec![2, 1],
+            degree: 3,
+            round_degrees: vec![3, 2, 1],
         }],
     )
     .unwrap();
-    let mut transcript =
-        prover_transcript::<Blake2b512>(&jolt_transcript::protocol_tag(b"scheduled-degree"), b"");
-    assert!(matches!(
-        SumcheckVerifier::verify_compressed_scheduled(
-            F::from_u64(0),
-            &degrees,
-            &proof,
-            BooleanHypercube,
-            &mut transcript,
-        ),
-        Err(SumcheckError::DegreeBoundExceeded { got: 2, max: 1 })
-    ));
+    let session = jolt_transcript::protocol_tag(b"scheduled-width");
+    for got in [0, 1, 3] {
+        let proof = CompressedSumcheckProof {
+            round_polynomials: vec![
+                CompressedPoly::new(vec![constant; 3]),
+                CompressedPoly::new(vec![F::zero(); got]),
+                CompressedPoly::new(vec![constant]),
+            ],
+            pow_nonces: Vec::new(),
+        };
+        let mut transcript = prover_transcript::<Blake2b512>(&session, b"");
+        let mut untouched = prover_transcript::<Blake2b512>(&session, b"");
+        assert!(matches!(
+            SumcheckVerifier::verify_compressed_scheduled(
+                F::zero(),
+                &degrees,
+                &proof,
+                BooleanHypercube,
+                &mut transcript,
+            ),
+            Err(SumcheckError::WrongRoundWidth {
+                round: 1,
+                expected: 2,
+                got: actual,
+            }) if actual == got
+        ));
+        assert_eq!(
+            transcript.verifier_message::<[u8; 32]>(),
+            untouched.verifier_message::<[u8; 32]>()
+        );
+    }
 }
 
 /// A schedule with a zero-degree round is rejected up front, naming the
