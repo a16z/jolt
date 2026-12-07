@@ -119,11 +119,11 @@ mod tests;
 use std::collections::BTreeSet;
 
 use proc_macro::TokenStream;
-use proc_macro2::{Span, TokenStream as TokenStream2, TokenTree};
+use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::quote;
 use syn::{
-    parse_macro_input, Attribute, Data, DeriveInput, Error, Field, Fields, GenericParam, Generics,
-    Ident, Path, Result, Type,
+    ext::IdentExt, parse_macro_input, Attribute, Data, DeriveInput, Error, Field, Fields,
+    GenericParam, Generics, Ident, Path, Result, Type,
 };
 
 /// Owning relation comes from the struct-level `#[relation(..)]`.
@@ -505,39 +505,6 @@ fn id_expr(
     }
 }
 
-fn normalize_ident(ident: &Ident) -> String {
-    let raw = ident.to_string();
-    raw.strip_prefix("r#").unwrap_or(&raw).to_owned()
-}
-
-fn collect_stream_idents(stream: &TokenStream2, out: &mut BTreeSet<String>) {
-    for tree in stream.clone() {
-        match tree {
-            TokenTree::Ident(ident) => {
-                let _ = out.insert(normalize_ident(&ident));
-            }
-            TokenTree::Group(group) => collect_stream_idents(&group.stream(), out),
-            TokenTree::Punct(_) | TokenTree::Literal(_) => {}
-        }
-    }
-}
-
-fn collect_map_avoid_idents(name: &Ident, plans: &[FieldPlan]) -> BTreeSet<String> {
-    let mut avoid = BTreeSet::new();
-    let _ = avoid.insert(normalize_ident(name));
-    for plan in plans {
-        let _ = avoid.insert(normalize_ident(&plan.ident));
-        if let LeafKind::Virtual {
-            payload: Some(payload),
-            ..
-        } = &plan.kind
-        {
-            collect_stream_idents(payload, &mut avoid);
-        }
-    }
-    avoid
-}
-
 fn non_colliding_ident(base: &str, avoid: &mut BTreeSet<String>) -> Ident {
     let mut name = base.to_owned();
     while avoid.contains(&name) {
@@ -574,7 +541,7 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
     // for `#name<()>` emitted directly at item scope (zero local trait, type
     // parameter, or value names in payload scope, with `Self = #name<()>`).
     let mut map_id_impls = Vec::new();
-    let mut avoid = collect_map_avoid_idents(name, &plans);
+    let mut avoid = BTreeSet::from([name.unraw().to_string()]);
     let map_a = non_colliding_ident("__A", &mut avoid);
     let map_b = non_colliding_ident("__B", &mut avoid);
     let map_e = non_colliding_ident("__E", &mut avoid);
@@ -755,7 +722,7 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
             // and shadow ambient value-namespace imports (unit variants or
             // constants) so the parameter/closure bindings below cannot
             // trigger E0308/E0530. Fixed opening payloads already resolved
-            // in the zero-generic `::__MapCellId` impls above.
+            // in the zero-generic `::jolt_claims::__MapCellId` impls above.
             fn #map_f() {}
             fn #map_cell() {}
             fn #map_index() {}

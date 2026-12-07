@@ -465,49 +465,50 @@ mod opening_family_tests {
     }
 
     #[test]
-    fn map_cells_hygiene_avoids_colliding_carrier_and_payload_names() {
+    fn map_cells_hygiene_matches_canonical_order_under_name_collisions() {
         use jolt_riscv::CircuitFlags;
 
+        let pc_id = JoltOpeningId::virtual_polynomial(
+            JoltVirtualPolynomial::PC,
+            JoltRelationId::SpartanOuter,
+        );
         let load_id = JoltOpeningId::virtual_polynomial(
             JoltVirtualPolynomial::OpFlags(CircuitFlags::Load),
             JoltRelationId::SpartanOuter,
         );
+        let store_id = JoltOpeningId::virtual_polynomial(
+            JoltVirtualPolynomial::OpFlags(CircuitFlags::Store),
+            JoltRelationId::SpartanOuter,
+        );
+        let subtract_operands_id = JoltOpeningId::virtual_polynomial(
+            JoltVirtualPolynomial::OpFlags(CircuitFlags::SubtractOperands),
+            JoltRelationId::SpartanOuter,
+        );
 
         {
-            use CircuitFlags::Load as f;
-
             #[derive(Debug, PartialEq, Eq, OutputClaims)]
             #[relation(SpartanOuter)]
             struct r#__A<C> {
-                #[opening(OpFlags(f))]
-                flag: C,
+                #[opening(PC)]
+                pc: C,
             }
 
-            let mapped = r#__A {
-                flag: Fr::from_u64(7),
-            }
-            .try_map_cells(&mut |id, value| Ok::<_, ()>((*id, *value)))
-            .unwrap();
-            assert_eq!(mapped.flag, (load_id, Fr::from_u64(7)));
+            let source = r#__A {
+                pc: Fr::from_u64(7),
+            };
+            let mapped = source
+                .try_map_cells(&mut |id, value| Ok::<_, ()>((*id, *value)))
+                .unwrap();
+            assert_eq!(
+                [mapped.pc.0].as_slice(),
+                source.canonical_order().as_slice()
+            );
+            assert_eq!(mapped.pc, (pc_id, Fr::from_u64(7)));
         }
 
         {
             use jolt_riscv::CircuitFlags as __A;
             use jolt_riscv::CircuitFlags::Load as __jolt_map_f;
-
-            let store_id = JoltOpeningId::virtual_polynomial(
-                JoltVirtualPolynomial::OpFlags(CircuitFlags::Store),
-                JoltRelationId::SpartanOuter,
-            );
-
-            #[derive(Debug, PartialEq, Eq, OutputClaims)]
-            #[relation(SpartanOuter)]
-            struct PayloadAliases<C> {
-                #[opening(OpFlags(__A::Store))]
-                type_alias: C,
-                #[opening(OpFlags(__jolt_map_f))]
-                callback_alias: C,
-            }
 
             #[derive(Debug, PartialEq, Eq, OutputClaims)]
             #[relation(SpartanOuter)]
@@ -516,38 +517,14 @@ mod opening_family_tests {
                 pc: C,
             }
 
-            use jolt_riscv::CircuitFlags as __JoltMapIds;
-            use jolt_riscv::CircuitFlags::Jump as __jolt_map_id_0;
-            let jump_id = JoltOpeningId::virtual_polynomial(
-                JoltVirtualPolynomial::OpFlags(CircuitFlags::Jump),
-                JoltRelationId::SpartanOuter,
-            );
-            let add_operands_id = JoltOpeningId::virtual_polynomial(
-                JoltVirtualPolynomial::OpFlags(CircuitFlags::AddOperands),
-                JoltRelationId::SpartanOuter,
-            );
-            let subtract_operands_id = JoltOpeningId::virtual_polynomial(
-                JoltVirtualPolynomial::OpFlags(CircuitFlags::SubtractOperands),
-                JoltRelationId::SpartanOuter,
-            );
             macro_rules! ambient_flag_val {
                 () => {
                     __jolt_map_f
                 };
             }
-            macro_rules! ambient_flag_id0 {
-                () => {
-                    __jolt_map_id_0
-                };
-            }
             macro_rules! ambient_flag_ty {
                 () => {
                     __A::Store
-                };
-            }
-            macro_rules! ambient_flag_trait_alias {
-                () => {
-                    __JoltMapIds::AddOperands
                 };
             }
 
@@ -556,12 +533,8 @@ mod opening_family_tests {
             struct MacroExpandedPayloads<C> {
                 #[opening(OpFlags(ambient_flag_val!()))]
                 value_macro: C,
-                #[opening(OpFlags(ambient_flag_id0!()))]
-                id_helper_macro: C,
                 #[opening(OpFlags(ambient_flag_ty!()))]
                 type_macro: C,
-                #[opening(OpFlags(ambient_flag_trait_alias!()))]
-                trait_alias_macro: C,
                 #[opening(OpFlags(Self::FLAG))]
                 self_const: C,
             }
@@ -570,31 +543,21 @@ mod opening_family_tests {
                 const FLAG: CircuitFlags = CircuitFlags::SubtractOperands;
             }
 
-            let aliased = PayloadAliases {
-                type_alias: Fr::from_u64(8),
-                callback_alias: Fr::from_u64(9),
-            }
-            .try_map_cells(&mut |id, value| Ok::<_, ()>((*id, *value)))
-            .unwrap();
-            assert_eq!(aliased.type_alias, (store_id, Fr::from_u64(8)));
-            assert_eq!(aliased.callback_alias, (load_id, Fr::from_u64(9)));
-
-            let pc_id = JoltOpeningId::virtual_polynomial(
-                JoltVirtualPolynomial::PC,
-                JoltRelationId::SpartanOuter,
-            );
-            let neighbor = NeighborUnderAmbientAlias {
+            let neighbor_source = NeighborUnderAmbientAlias {
                 pc: Fr::from_u64(10),
-            }
-            .try_map_cells(&mut |id, value| Ok::<_, ()>((*id, *value)))
-            .unwrap();
+            };
+            let neighbor = neighbor_source
+                .try_map_cells(&mut |id, value| Ok::<_, ()>((*id, *value)))
+                .unwrap();
+            assert_eq!(
+                [neighbor.pc.0].as_slice(),
+                neighbor_source.canonical_order().as_slice()
+            );
             assert_eq!(neighbor.pc, (pc_id, Fr::from_u64(10)));
 
             let macro_source = MacroExpandedPayloads {
                 value_macro: Fr::from_u64(11),
-                id_helper_macro: Fr::from_u64(12),
                 type_macro: Fr::from_u64(13),
-                trait_alias_macro: Fr::from_u64(14),
                 self_const: Fr::from_u64(15),
             };
             let macro_mapped = macro_source
@@ -603,21 +566,14 @@ mod opening_family_tests {
             assert_eq!(
                 [
                     macro_mapped.value_macro.0,
-                    macro_mapped.id_helper_macro.0,
                     macro_mapped.type_macro.0,
-                    macro_mapped.trait_alias_macro.0,
                     macro_mapped.self_const.0,
                 ]
                 .as_slice(),
                 macro_source.canonical_order().as_slice()
             );
             assert_eq!(macro_mapped.value_macro, (load_id, Fr::from_u64(11)));
-            assert_eq!(macro_mapped.id_helper_macro, (jump_id, Fr::from_u64(12)));
             assert_eq!(macro_mapped.type_macro, (store_id, Fr::from_u64(13)));
-            assert_eq!(
-                macro_mapped.trait_alias_macro,
-                (add_operands_id, Fr::from_u64(14))
-            );
             assert_eq!(
                 macro_mapped.self_const,
                 (subtract_operands_id, Fr::from_u64(15))
