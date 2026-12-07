@@ -88,7 +88,7 @@ pub trait OutputClaims<F: JoltField, O = JoltOpeningId> {
     fn canonical_order(&self) -> Vec<O>;
 
     /// Resolve a produced opening's value by id, for evaluating the relation's
-    /// output `Expr`. Returns `None` for ids this struct does not carry (callers
+    /// output `FactoredExpr`. Returns `None` for ids this struct does not carry (callers
     /// turn that into a `MissingOpeningClaim` error).
     fn resolve_output(&self, id: &O) -> Option<F>;
 

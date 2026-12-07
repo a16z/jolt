@@ -1,5 +1,5 @@
 //! The bytecode read+RAF checking (stage 6a) address-phase kernel — a hand
-//! kernel: the relation's output `Expr` is the bare staged
+//! kernel: the relation's output `FactoredExpr` is the bare staged
 //! `BytecodeReadRafAddrClaim` intermediate, hiding the true summand
 //!
 //! `Σ_k Σ_s γ^s · F_s(k) · Val'_s(k) + γ^{S+2} · E_trace(k) · E_expected(k)`

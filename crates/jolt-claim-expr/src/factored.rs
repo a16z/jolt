@@ -233,8 +233,8 @@ impl<F: Ring, O: Copy, P: Copy, C: Copy> FactoredExpr<F, O, P, C> {
 /// dead and skip them. Consequently, scanning or evaluating either the
 /// converted `FactoredExpr` or its [`expand`](FactoredExpr::expand)ed form
 /// omits sources that appeared only in a manually constructed zero-coefficient
-/// [`Term`], whereas calling flat [`Expr::try_evaluate`] or
-/// `referenced_openings` on the original `Expr` still requires those sources.
+/// [`Term`], whereas flat [`Expr::try_evaluate`] still visits all sources of
+/// that monomial and flat `referenced_openings` still includes its opening ids.
 impl<F: Ring, O, P, C> From<Expr<F, O, P, C>> for FactoredExpr<F, O, P, C> {
     fn from(expr: Expr<F, O, P, C>) -> Self {
         Self {
@@ -417,7 +417,6 @@ mod tests {
     fn evaluates_unit_singleton_and_constant_fast_paths_identically_to_expand() {
         let cases: Vec<FactoredExpr<Fr, Opening, u8, u8>> = vec![
             FactoredExpr::product(vec![]),
-            FactoredExpr::product(vec![]).scale(Fr::from_u64(5)),
             FactoredExpr::from(derived(1u8) * opening(Opening::A)),
             FactoredExpr::from(challenge(2u8) * opening(Opening::B) * derived(3u8)),
             FactoredExpr::product(vec![

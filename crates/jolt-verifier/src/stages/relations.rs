@@ -110,7 +110,7 @@ where
     ChallengeIdOf<F, Self>: Copy + Debug + Into<VerifierChallengeId>,
 {
     /// The relation's pure symbolic algebra: id types, sumcheck spec, and the
-    /// input/output `Expr`s. The concrete instance holds its `Self::Symbolic` and
+    /// input `Expr` / output `FactoredExpr`. The concrete instance holds its `Self::Symbolic` and
     /// sources its claim expressions and spec from it. The id family is the
     /// symbolic relation's own — every id this trait exposes is a projection of
     /// it, so relations from any protocol family (jolt, field-inline) implement

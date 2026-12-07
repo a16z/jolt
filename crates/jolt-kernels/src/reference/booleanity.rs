@@ -1,5 +1,5 @@
 //! The booleanity (stage 6a) address-phase kernel — a hand kernel: the
-//! relation's output `Expr` is the bare staged `BooleanityAddrClaim`
+//! relation's output `FactoredExpr` is the bare staged `BooleanityAddrClaim`
 //! intermediate, hiding the true summand
 //!
 //! `0 = Σ_{k,j} eq(r_ref_addr, k) · eq(r_ref_cycle, j) · Σ_i γ^{2i} · (ra_i(k,j)² − ra_i(k,j))`

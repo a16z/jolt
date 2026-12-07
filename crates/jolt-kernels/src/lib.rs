@@ -24,15 +24,15 @@
 //! crate root: the uni-skip fronts ([`uniskip`]), commitment streaming, and
 //! the joint opening. Reference implementations live under [`mod@reference`].
 //! The [`NaiveSumcheckProver`] is the reference tier: it
-//! interprets a relation's output `Expr` with polynomial-valued leaves,
-//! making any relation whose leaves are multilinear provable at harness
-//! scale with zero relation-specific code; optimized kernels are
-//! equivalence-tested against it. Derived ids correspond one-to-one with
-//! multilinears by design, so every batch member is naive-provable; the only
-//! hand-written reference compute is the uni-skip first-round polynomials
-//! (single univariate rounds over a centered integer domain — outside the
-//! sumcheck round model entirely). See `specs/clean-slate-prover.md`,
-//! "The backend seam".
+//! interprets a relation's output `FactoredExpr` with polynomial-valued leaves,
+//! making any relation whose summand matches that formula over multilinear
+//! leaves provable at harness scale with zero relation-specific code; optimized
+//! kernels are equivalence-tested against it. Relations whose output
+//! `FactoredExpr` is only a bare staged claim (the booleanity and bytecode
+//! read-RAF address phases) and the uni-skip first-round polynomials (single
+//! univariate rounds over a centered integer domain, outside the sumcheck
+//! round model entirely) use hand-written reference kernels instead. See
+//! `specs/clean-slate-prover.md`, "The backend seam".
 //!
 //! The commitment slot follows the compiled protocol: streamed per-polynomial
 //! commitments for Dory, or one packed witness commitment for Akita.

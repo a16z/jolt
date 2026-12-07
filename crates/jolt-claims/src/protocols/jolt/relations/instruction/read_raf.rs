@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use jolt_field::Ring;
 use jolt_lookup_tables::{LookupTableKind, XLEN};
 use serde::{Deserialize, Serialize};
@@ -6,12 +8,13 @@ use crate::protocols::jolt::geometry::claim_reductions::instruction::{
     left_lookup_operand_reduced, lookup_output_reduced, right_lookup_operand_reduced,
 };
 use crate::protocols::jolt::geometry::instruction::{
-    eq_table_value, instruction_ra_factors, instruction_raf_flag, lookup_table_flag,
-    InstructionReadRafDimensions, READ_RAF_ADDRESS_ROUND_DEGREE, READ_RAF_BASE_DEGREE,
+    eq_table_value, instruction_ra, instruction_ra_factors, instruction_raf_flag,
+    lookup_table_flag, InstructionReadRafDimensions, READ_RAF_ADDRESS_ROUND_DEGREE,
+    READ_RAF_BASE_DEGREE,
 };
 use crate::protocols::jolt::{
     InstructionReadRafChallenge, InstructionReadRafPublic, JoltExpr, JoltFactoredExpr,
-    JoltRelationId,
+    JoltOpeningId, JoltRelationId,
 };
 use crate::{challenge, derived, opening, InputClaims, OutputClaims, SumcheckChallenges};
 use crate::{FactoredExpr, SymbolicSumcheck};
@@ -118,6 +121,18 @@ impl SymbolicSumcheck for ReadRaf {
         factors.push(table_sum);
         FactoredExpr::product(factors)
     }
+
+    /// Every output term multiplies the full RA product by a distinct flag
+    /// (or by no flag), so no term cancels: the openings are the RA factors
+    /// and the flags, listed directly without constructing the symbolic
+    /// expression.
+    fn expected_output_openings<F: Ring>(&self) -> BTreeSet<JoltOpeningId> {
+        (0..self.shape.num_virtual_ra_polys())
+            .map(instruction_ra)
+            .chain(LookupTableKind::<XLEN>::iter().map(lookup_table_flag))
+            .chain([instruction_raf_flag()])
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -125,11 +140,27 @@ mod tests {
     use std::num::NonZeroUsize;
 
     use super::*;
-    use crate::protocols::jolt::geometry::instruction::instruction_ra;
     use crate::protocols::jolt::{
         JoltChallengeId, JoltDerivedId, JoltOpeningId, JoltPolynomialId, JoltVirtualPolynomial,
     };
+    use crate::Source;
     use jolt_field::{Fr, Ring};
+
+    #[test]
+    fn expected_output_openings_match_output_expression_sources() {
+        let dimensions =
+            InstructionReadRafDimensions::new(5, 128, NonZeroUsize::MIN.saturating_add(2));
+        let relation = ReadRaf::new(dimensions);
+        let from_expr: BTreeSet<_> = relation
+            .output_expression::<Fr>()
+            .sources()
+            .filter_map(|source| match source {
+                Source::Opening(id) => Some(*id),
+                Source::Challenge(_) | Source::Derived(_) => None,
+            })
+            .collect();
+        assert_eq!(relation.expected_output_openings::<Fr>(), from_expr);
+    }
 
     #[test]
     fn read_raf_evaluates_like_core_formula() {
