@@ -89,7 +89,7 @@ pub trait MaskedGroupOpening<F: Field> {
     fn shape(setup: &Self::Setup, groups: &MaskedOpeningShape) -> Result<Self::Shape, ZkError>;
 
     /// Reads the pad commitment of `layout`, at its transcript position
-    /// before the first challenge, typically through
+    /// before the first challenge, through
     /// [`CommittedPadsView::receive_payload`].
     ///
     /// # Errors

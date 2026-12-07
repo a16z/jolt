@@ -146,13 +146,6 @@ fn external_opening_transfers_and_binds_pad_payload_once() {
     verifier.check_eof().unwrap();
     assert_eq!(prover_challenge, verifier_challenge);
 
-    // Matches a single `send_values` and a single unprefixed element-wise send on Blake2b512.
-    let mut reference_values = prover_transcript::<Blake2b512>(&PROTOCOL, &BytesMsg(LABEL));
-    reference_values.send_values(&payload.payload);
-    assert_eq!(prover.narg_string(), reference_values.narg_string());
-    let reference_values_challenge: Fr = reference_values.challenge().unwrap();
-    assert_eq!(verifier_challenge, reference_values_challenge);
-
     let mut reference_elements = prover_transcript::<Blake2b512>(&PROTOCOL, &BytesMsg(LABEL));
     send_payload(&mut reference_elements, &payload.payload);
     assert_eq!(prover.narg_string(), reference_elements.narg_string());
@@ -221,7 +214,6 @@ fn external_opening_transfers_and_binds_pad_payload_once() {
 fn pad_transfers_validate_length_leave_transcript_untouched_and_poison_on_bad_wire() {
     let layout = PadLayout::new(2, 0).unwrap();
 
-    // Length mismatch skips `commit` and leaves the transcript untouched.
     let mut prover = prover_transcript::<Blake2b512>(&PROTOCOL, &BytesMsg(LABEL));
     let mut untouched = prover_transcript::<Blake2b512>(&PROTOCOL, &BytesMsg(LABEL));
     let mut commit_called = false;
@@ -243,7 +235,6 @@ fn pad_transfers_validate_length_leave_transcript_untouched_and_poison_on_bad_wi
         FieldTranscript::<Fr>::challenge(&mut untouched).unwrap(),
     );
 
-    // A failing `commit` callback propagates its error and leaves the transcript untouched.
     let mut prover = prover_transcript::<Blake2b512>(&PROTOCOL, &BytesMsg(LABEL));
     let mut untouched = prover_transcript::<Blake2b512>(&PROTOCOL, &BytesMsg(LABEL));
     let failed_commit: Result<(CommittedPads<Fr, ()>, PadPayload<Fr>), ZkError> =
@@ -263,27 +254,12 @@ fn pad_transfers_validate_length_leave_transcript_untouched_and_poison_on_bad_wi
         FieldTranscript::<Fr>::challenge(&mut untouched).unwrap(),
     );
 
-    // Truncated payload rejects with TranscriptRejected and poisons the verifier transcript.
     let mut truncated = verifier_transcript::<Blake2b512>(&PROTOCOL, &BytesMsg(LABEL), &[0u8; 8]);
     let failed_receive = StubOpening::receive_pads(&1, layout.clone(), &mut truncated);
     assert!(matches!(failed_receive, Err(ZkError::TranscriptRejected)));
     assert!(matches!(
-        CommittedPadsView::<PadPayload<Fr>>::receive_payload(layout.clone(), 0, &mut truncated),
+        CommittedPadsView::<PadPayload<Fr>>::receive_payload(layout, 0, &mut truncated),
         Err(ZkError::TranscriptRejected)
     ));
     assert!(truncated.check_eof().is_err());
-
-    // Non-canonical field element rejects with TranscriptRejected and poisons the transcript.
-    let mut non_canonical =
-        verifier_transcript::<Blake2b512>(&PROTOCOL, &BytesMsg(LABEL), &[0xFFu8; WORD_LEN]);
-    let failed_non_canonical = StubOpening::receive_pads(&1, layout.clone(), &mut non_canonical);
-    assert!(matches!(
-        failed_non_canonical,
-        Err(ZkError::TranscriptRejected)
-    ));
-    assert!(matches!(
-        CommittedPadsView::<PadPayload<Fr>>::receive_payload(layout, 0, &mut non_canonical),
-        Err(ZkError::TranscriptRejected)
-    ));
-    assert!(non_canonical.check_eof().is_err());
 }

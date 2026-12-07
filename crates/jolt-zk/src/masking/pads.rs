@@ -476,12 +476,7 @@ impl<F: Field, O> CommittedPads<F, O> {
     /// `pads` under `layout`, with nothing absorbed. The pads are wiped on
     /// every path, the length mismatch included.
     pub(crate) fn new(layout: PadLayout, pads: Vec<F>, opening: O) -> Result<Self, ZkError> {
-        let pads = SecretVec::from(pads);
-        if pads.len() != layout.num_pads {
-            return Err(ZkError::InvalidLayout {
-                reason: "pad vector length differs from the layout",
-            });
-        }
+        let pads = checked_pads(&layout, pads)?;
         Ok(Self::from_secret(layout, pads, opening))
     }
 
@@ -596,16 +591,21 @@ impl<F: Field + CanonicalEncoding, O> CommittedPads<F, O> {
         transcript: &mut T,
         commit: impl FnOnce(&[F]) -> Result<(PadPayload<F>, O), ZkError>,
     ) -> Result<(Self, PadPayload<F>), ZkError> {
-        let pads = SecretVec::from(pads);
-        if pads.len() != layout.num_pads {
-            return Err(ZkError::InvalidLayout {
-                reason: "pad vector length differs from the layout",
-            });
-        }
+        let pads = checked_pads(&layout, pads)?;
         let (payload, opening) = commit(&pads)?;
         transcript.send_values(&payload.payload);
         Ok((Self::from_secret(layout, pads, opening), payload))
     }
+}
+
+fn checked_pads<F: Field>(layout: &PadLayout, pads: Vec<F>) -> Result<SecretVec<F>, ZkError> {
+    let pads = SecretVec::from(pads);
+    if pads.len() != layout.num_pads {
+        return Err(ZkError::InvalidLayout {
+            reason: "pad vector length differs from the layout",
+        });
+    }
+    Ok(pads)
 }
 
 impl<F: Field> CommittedPads<F, ()> {
@@ -717,7 +717,8 @@ impl<F: Field + CanonicalEncoding> CommittedPadsView<PadPayload<F>> {
     /// # Errors
     ///
     /// [`ZkError::TranscriptRejected`] on a truncated or non-canonical
-    /// payload, or a poisoned transcript; the transcript is poisoned then.
+    /// payload, a `len * F::NUM_BYTES` overflow, or a poisoned transcript;
+    /// the transcript is poisoned then.
     pub fn receive_payload<T: VerifierTranscript>(
         layout: PadLayout,
         len: usize,

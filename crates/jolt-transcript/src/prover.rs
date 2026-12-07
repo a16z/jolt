@@ -192,7 +192,7 @@ where
                 debug_assert_eq!(
                     encoded.as_ref().len() % WORD_BYTES,
                     0,
-                    "ProverTranscript::send needs a whole number of words; pad with send_values"
+                    "ProverTranscript::send needs a whole number of words; pad to a multiple of WORD_BYTES"
                 );
                 encoded
             },

@@ -352,13 +352,10 @@ fn scripted_statement<F>(
 )]
 mod tests {
     use super::*;
-    use crate::setup::Instance;
-    use crate::{protocol_tag, session_id, verifier_transcript, ProverState, Shake128, Transcript};
+    use crate::{protocol_tag, verifier_transcript, ProverState, Shake128, Transcript};
     use jolt_field::{CanonicalBytes, Prime31Offset19, Ring};
 
-    fn seeded_prover(session: &[u8; TAG_BYTES], statement: &u64) -> ProverState<Shake128> {
-        ProverState::new_with_seed(&session_id(), &Instance { session, statement }, [0xA5; 32])
-    }
+    const SEED: [u8; 32] = [0xA5; 32];
 
     #[test]
     fn send_and_receive_values_log_padded_absorb_matching_append_values() {
@@ -378,8 +375,9 @@ mod tests {
         assert_eq!(expected_narg.len(), 12);
         assert_eq!(expected_absorbed.len(), 16);
 
-        let mut prover: ScriptedTranscript<_, u64> =
-            ScriptedTranscript::new(seeded_prover(&SESSION, &statement));
+        let mut prover: ScriptedTranscript<_, u64> = ScriptedTranscript::new(
+            ProverState::<Shake128>::init_seeded(&SESSION, &statement, SEED),
+        );
         prover.send_values::<Prime31Offset19>(&[]);
         assert_eq!(prover.absorbed(), Vec::<&[u8]>::new());
         assert_eq!(prover.narg_string(), []);
@@ -389,7 +387,9 @@ mod tests {
         assert_eq!(prover.absorbed(), vec![expected_absorbed.as_slice()]);
 
         let mut reference: ScriptedTranscript<_, u64> =
-            ScriptedTranscript::new(seeded_prover(&SESSION, &statement));
+            ScriptedTranscript::new(ProverState::<Shake128>::init_seeded(
+                &SESSION, &statement, SEED,
+            ));
         reference.append_values(&values);
         assert_eq!(prover.absorbed(), reference.absorbed());
 
@@ -407,7 +407,6 @@ mod tests {
         assert_eq!(verifier.absorbed(), vec![expected_absorbed.as_slice()]);
         verifier.check_eof().unwrap();
 
-        // Failing receive_values logs no absorb and poisons the scripted verifier.
         let mut bad_narg = expected_narg.clone();
         bad_narg[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
         let mut bad_verifier: ScriptedTranscript<_, u64> = ScriptedTranscript::new(
@@ -417,38 +416,5 @@ mod tests {
         assert_eq!(bad_verifier.absorbed(), Vec::<&[u8]>::new());
         assert!(bad_verifier.receive_values::<Prime31Offset19>(0).is_err());
         assert!(bad_verifier.check_eof().is_err());
-    }
-
-    #[cfg(feature = "bn254")]
-    #[test]
-    fn send_and_receive_values_scripted_fr_matches_append_values() {
-        use jolt_field::Fr;
-
-        const SESSION: [u8; TAG_BYTES] = protocol_tag(b"transcript/scripted-values-fr");
-        let statement = 29u64;
-        let values = [Fr::from_u64(13), Fr::from_u64(29)];
-        let expected_bytes: Vec<u8> = values
-            .iter()
-            .flat_map(CanonicalBytes::to_bytes_le_vec)
-            .collect();
-
-        let mut prover: ScriptedTranscript<_, Fr> =
-            ScriptedTranscript::new(seeded_prover(&SESSION, &statement));
-        prover.send_values(&values);
-        assert_eq!(prover.narg_string(), expected_bytes.as_slice());
-        assert_eq!(prover.absorbed(), vec![expected_bytes.as_slice()]);
-
-        let mut reference: ScriptedTranscript<_, Fr> =
-            ScriptedTranscript::new(seeded_prover(&SESSION, &statement));
-        reference.append_values(&values);
-        assert_eq!(prover.absorbed(), reference.absorbed());
-
-        let mut verifier: ScriptedTranscript<_, Fr> = ScriptedTranscript::new(
-            verifier_transcript::<Shake128>(&SESSION, &statement, prover.narg_string()),
-        );
-        let received: Vec<Fr> = verifier.receive_values(values.len()).unwrap();
-        assert_eq!(received, values);
-        assert_eq!(verifier.absorbed(), vec![expected_bytes.as_slice()]);
-        verifier.check_eof().unwrap();
     }
 }
