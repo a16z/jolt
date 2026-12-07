@@ -462,7 +462,7 @@ mod tests {
     }
 
     /// Pins the reduction's alias declarations: each aliased id is distinct and
-    /// referenced by the reduction's own output `Expr` (so the batch fold
+    /// referenced by the reduction's own output expression (so the batch fold
     /// constrains the wire cell), and each canonical source is absorbed by the
     /// product remainder (so the value the copy is checked against is
     /// Fiat-Shamir-bound). The point-slice identity the value-only check relies

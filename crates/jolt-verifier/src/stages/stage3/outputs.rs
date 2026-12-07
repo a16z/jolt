@@ -183,7 +183,7 @@ mod tests {
     }
 
     /// Pins the stage's alias declarations: each aliased id is distinct and
-    /// referenced by its declaring member's own output `Expr` (so the batch fold
+    /// referenced by its declaring member's own output expression (so the batch fold
     /// constrains the wire cell), and each canonical source is absorbed by its
     /// source member (so the value the copy is checked against is
     /// Fiat-Shamir-bound). The point-slice identity the value-only check relies

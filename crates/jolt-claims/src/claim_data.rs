@@ -150,7 +150,7 @@ pub trait SumcheckChallenges<F: JoltField, C = JoltChallengeId>: Sized {
         -> Result<Self, ChallengeDrawError>;
 
     /// Resolve a drawn Fiat-Shamir challenge by id, for evaluating a relation's
-    /// input/output `Expr`. Returns `None` for ids this struct does not carry.
+    /// input `Expr` or output `FactoredExpr`. Returns `None` for ids this struct does not carry.
     fn resolve_challenge(&self, id: &C) -> Option<F>;
 }
 

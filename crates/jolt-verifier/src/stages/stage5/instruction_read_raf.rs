@@ -1,6 +1,6 @@
 //! The stage 5 `InstructionReadRaf` sumcheck instance.
 //!
-//! The most intricate stage 5 relation: its output `Expr` references indexed
+//! The most intricate stage 5 relation: its output expression references indexed
 //! opening families (lookup-table flags, virtual RA chunks) and point-derived
 //! *publics* (`EqTableValue`, `EqRafConstant`, `EqRafFlag`) computed from the
 //! instruction address/cycle points and the upstream claim-reduction point. The
@@ -272,10 +272,10 @@ mod tests {
     use jolt_field::{Fr, Ring as _};
 
     /// Locks the `expected_output_openings` invariant for the one stage-5 relation
-    /// with a size-parameter-dependent shape: the openings the read-RAF output `Expr`
+    /// with a size-parameter-dependent shape: the openings the read-RAF output expression
     /// references (looping over every lookup table and RA chunk) must be exactly the
     /// geometry's `read_raf_output_openings` set. If they drift, the ZK
-    /// commitment-count and clear shape-check derived from the `Expr` would be wrong.
+    /// commitment-count and clear shape-check derived from the expression would be wrong.
     #[test]
     fn expected_output_openings_matches_geometry_shape() {
         let dimensions = InstructionReadRafDimensions::try_from((5, 128, 3)).unwrap();

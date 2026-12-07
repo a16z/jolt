@@ -176,7 +176,7 @@ where
 
     /// This relation's cross-relation opening aliases, as `(aliased, canonical
     /// source)` id pairs: each aliased opening is produced by this relation's
-    /// output `Expr` but is the same polynomial, at the same (structurally
+    /// output expression (`FactoredExpr`) but is the same polynomial, at the same (structurally
     /// identical) point, as the `source` opening produced by another member of the
     /// same stage batch. Aliased openings appear on the wire claims struct as
     /// plain (present) cells but are absorbed/committed once via their source, so
@@ -195,8 +195,8 @@ where
     /// Point equality is NOT checked at runtime: opening points are derived (not
     /// wire data), and an alias is only declarable when both relations bind the
     /// same batch-point slice and derive it identically — a structural invariant.
-    /// The declaration invariants (each aliased id owned + `Expr`-referenced by
-    /// the declaring relation, each source absorbed by another member binding an
+    /// The declaration invariants (each aliased id owned and referenced by
+    /// the declaring relation's output expression, each source absorbed by another member binding an
     /// identical point slice) are pinned by hand-written tests in each declaring
     /// stage (`alias_declarations_are_valid`).
     fn aliased_output_openings() -> Vec<(OpeningIdOf<F, Self>, OpeningIdOf<F, Self>)>
@@ -207,10 +207,10 @@ where
     }
 
     /// The opening ids this instance absorbs into the transcript (and commits in
-    /// ZK): the output-`Expr`-referenced set minus the aliased openings (absorbed
+    /// ZK): the output-expression-referenced set minus the aliased openings (absorbed
     /// once via their canonical source). The generated `output_claim_count` sums
     /// these; the generated `validate_output_claims` compares the wire claims
-    /// against them. A relation that absorbs openings its own output `Expr` does
+    /// against them. A relation that absorbs openings its own output expression does
     /// not reference (values whose constraining fold happens downstream, e.g. the
     /// product remainder's stage-6a-consumed flags) overrides this to add them.
     fn wire_output_openings(&self) -> BTreeSet<OpeningIdOf<F, Self>>
