@@ -542,4 +542,44 @@ mod opening_family_tests {
             }
         );
     }
+
+    trait Project {
+        type Part;
+    }
+
+    impl<T> Project for T {
+        type Part = ();
+    }
+
+    trait Accepts<T> {}
+
+    impl<T> Accepts<()> for T {}
+
+    #[derive(Debug, PartialEq, Eq, OutputClaims)]
+    #[relation(RamValCheck)]
+    struct Projected<C: Project + Accepts<C::Part>> {
+        #[opening(RamRa)]
+        ram_ra: C,
+    }
+
+    #[test]
+    fn map_cells_substitutes_shorthand_associated_type_paths() {
+        let source = Projected { ram_ra: 11u32 };
+        let expected_id = JoltOpeningId::virtual_polynomial(
+            JoltVirtualPolynomial::RamRa,
+            JoltRelationId::RamValCheck,
+        );
+        let mapped = source
+            .try_map_cells(&mut |id, value| {
+                assert_eq!(*id, expected_id);
+                Ok::<String, ()>(format!("proj:{value}"))
+            })
+            .unwrap();
+        assert_eq!(
+            mapped,
+            Projected {
+                ram_ra: "proj:11".to_owned(),
+            }
+        );
+    }
 }

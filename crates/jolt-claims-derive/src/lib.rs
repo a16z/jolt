@@ -338,13 +338,14 @@ fn substitute_path_arguments(args: &mut PathArguments, target: &Ident, replaceme
 fn substitute_type(ty: &mut Type, target: &Ident, replacement: &Ident) {
     match ty {
         Type::Path(type_path) => {
-            if type_path.qself.is_none() && type_path.path.is_ident(target) {
-                let mut replaced = replacement.clone();
-                if let Some(segment) = type_path.path.segments.first() {
-                    replaced.set_span(segment.ident.span());
+            if type_path.qself.is_none() && type_path.path.leading_colon.is_none() {
+                if let Some(first) = type_path.path.segments.first_mut() {
+                    if first.ident == *target && matches!(first.arguments, PathArguments::None) {
+                        let mut replaced = replacement.clone();
+                        replaced.set_span(first.ident.span());
+                        first.ident = replaced;
+                    }
                 }
-                type_path.path = Path::from(replaced);
-                return;
             }
             if let Some(qself) = &mut type_path.qself {
                 substitute_type(&mut qself.ty, target, replacement);
