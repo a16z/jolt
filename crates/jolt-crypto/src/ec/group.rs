@@ -5,6 +5,8 @@ use jolt_field::JoltField;
 use jolt_transcript::Encoding;
 use serde::{Deserialize, Serialize};
 
+use self::sealed::Sealed;
+
 /// Cryptographic group suitable for commitments.
 ///
 /// Not necessarily an elliptic curve — the trait is intentionally general
@@ -64,4 +66,16 @@ pub trait JoltGroup:
     /// backend MSMs silently truncate to the shorter slice otherwise).
     #[must_use]
     fn msm<F: JoltField>(bases: &[Self], scalars: &[F]) -> Self;
+}
+
+pub(crate) mod sealed {
+    pub trait Sealed {}
+}
+
+/// A [`JoltGroup`] of prime order whose scalar field this crate fixes.
+///
+/// Sealed: only this crate's curve wrappers implement it, so `ScalarField`
+/// is always the field of integers modulo the group order.
+pub trait GroupScalarField: JoltGroup + Sealed {
+    type ScalarField: JoltField;
 }

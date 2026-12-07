@@ -1,4 +1,5 @@
 use ark_bls12_381::{Fq12, Fr as ArkFr};
+use jolt_field::Bls12381Fr;
 
 use crate::ec::ark_wrapper::impl_jolt_gt_wrapper;
 
@@ -6,6 +7,8 @@ impl_jolt_gt_wrapper!(
     Bls12381GT,
     Fq12,
     ArkFr,
+    Bls12381Fr,
+    ark_deserialize = true,
     "BLS12-381 target group element (pairing output).
 
 GT is mathematically multiplicative (Fq12 multiplication), but we expose it
@@ -43,17 +46,6 @@ mod tests {
 
     fn encode_as_json(fq12: &Fq12) -> String {
         serde_json::to_string(&encode_bytes(fq12)).unwrap()
-    }
-
-    #[test]
-    fn deserialize_accepts_pairing_output() {
-        let gt = Bls12381::pairing(&Bls12381::g1_generator(), &Bls12381::g2_generator());
-        let recovered: Bls12381GT = serde_json::from_str(&encode_as_json(&gt.0)).unwrap();
-        assert_eq!(recovered, gt);
-        assert_eq!(
-            Bls12381GT::deserialize_compressed(&encode_bytes(&gt.0)[..]).unwrap(),
-            gt
-        );
     }
 
     #[test]

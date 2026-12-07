@@ -1,4 +1,5 @@
 use ark_bls12_381::{Fr as ArkFr, G2Affine, G2Projective};
+use jolt_field::Bls12381Fr;
 
 use crate::ec::ark_wrapper::impl_jolt_group_wrapper;
 use crate::ec::bls12_381::glv::g2::scalar_mul_g2;
@@ -8,7 +9,9 @@ impl_jolt_group_wrapper!(
     G2Projective,
     G2Affine,
     ArkFr,
+    Bls12381Fr,
     check_on_curve = true,
+    ark_serialize = true,
     scalar_mul = scalar_mul_g2,
     "BLS12-381 G2 group element (projective coordinates)."
 );

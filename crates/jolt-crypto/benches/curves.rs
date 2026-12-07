@@ -5,7 +5,7 @@ mod suite {
     use std::time::Duration;
 
     use ark_ec::pairing::{Pairing, PairingOutput};
-    use ark_ec::{CurveGroup, VariableBaseMSM};
+    use ark_ec::{AffineRepr, CurveGroup, VariableBaseMSM};
     use ark_ff::{CyclotomicMultSubgroup, PrimeField};
     use criterion::{BenchmarkId, Criterion};
     use jolt_crypto::{JoltGroup, PairingGroup, PedersenSetup, TypedPedersen, VectorCommitment};
@@ -221,6 +221,47 @@ mod suite {
                     );
                     ark_group.finish();
                 }
+
+                // All-one scalars over affine bases (Z == 1), alone and with
+                // one identity (Z == 0) among them.
+                let n = 1usize << 10;
+                let ones = vec![<$jolt_fr>::from_u64(1); n];
+                let g1_affine: Vec<$g1> = g1_bases[..n]
+                    .iter()
+                    .map(|p| <$g1>::from(p.into_inner().into_affine().into_group()))
+                    .collect();
+                let g2_affine: Vec<$g2> = g2_bases[..n]
+                    .iter()
+                    .map(|p| <$g2>::from(p.into_inner().into_affine().into_group()))
+                    .collect();
+                let mut g1_with_identity = g1_affine.clone();
+                g1_with_identity[n / 2] = <$g1>::identity();
+                let mut g2_with_identity = g2_affine.clone();
+                g2_with_identity[n / 2] = <$g2>::identity();
+
+                let mut group = c.benchmark_group(concat!("curves/", $label));
+                group.sample_size(20);
+                group.warm_up_time(Duration::from_millis(500));
+                group.measurement_time(Duration::from_secs(2));
+                group.bench_function("unit_msm_g1_1", |b| {
+                    b.iter(|| <$g1>::msm(black_box(&g1_affine[..1]), black_box(&ones[..1])));
+                });
+                group.bench_function("unit_msm_g2_1", |b| {
+                    b.iter(|| <$g2>::msm(black_box(&g2_affine[..1]), black_box(&ones[..1])));
+                });
+                group.bench_function("unit_msm_g1_1024", |b| {
+                    b.iter(|| <$g1>::msm(black_box(&g1_affine), black_box(&ones)));
+                });
+                group.bench_function("unit_msm_g1_1024_id", |b| {
+                    b.iter(|| <$g1>::msm(black_box(&g1_with_identity), black_box(&ones)));
+                });
+                group.bench_function("unit_msm_g2_1024", |b| {
+                    b.iter(|| <$g2>::msm(black_box(&g2_affine), black_box(&ones)));
+                });
+                group.bench_function("unit_msm_g2_1024_id", |b| {
+                    b.iter(|| <$g2>::msm(black_box(&g2_with_identity), black_box(&ones)));
+                });
+                group.finish();
             }
         };
     }

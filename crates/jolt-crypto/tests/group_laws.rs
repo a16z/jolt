@@ -3,20 +3,199 @@ macro_rules! curve_group_law_tests {
     ($mod_name:ident, $curve:ty, $g1:ty, $g2:ty, $fr:ty) => {
         mod $mod_name {
             use super::*;
+            use ark_ec::{AffineRepr, CurveGroup};
+            use ark_ff::{One, Zero};
             use jolt_crypto::JoltGroup;
             use jolt_field::{Field, Ring};
             use rand_chacha::ChaCha20Rng;
             use rand_core::{RngCore, SeedableRng};
+
+            fn g1_affine_form(p: $g1) -> $g1 {
+                <$g1>::from(p.into_inner().into_affine().into_group())
+            }
+
+            fn g2_affine_form(p: $g2) -> $g2 {
+                <$g2>::from(p.into_inner().into_affine().into_group())
+            }
+
+            fn g2_bases(rng: &mut ChaCha20Rng, len: usize) -> Vec<$g2> {
+                let g = <$curve>::g2_generator();
+                let mut acc = g.scalar_mul(&<$fr>::random(rng));
+                (0..len)
+                    .map(|_| {
+                        acc += g;
+                        acc
+                    })
+                    .collect()
+            }
+
+            fn unit_signs(rng: &mut ChaCha20Rng, len: usize) -> Vec<i8> {
+                (0..len).map(|_| (rng.next_u32() % 3) as i8 - 1).collect()
+            }
+
+            fn sign_scalars(signs: &[i8]) -> Vec<$fr> {
+                let one = <$fr>::from_u64(1);
+                signs
+                    .iter()
+                    .map(|&s| match s {
+                        1 => one,
+                        -1 => -one,
+                        _ => <$fr>::from_u64(0),
+                    })
+                    .collect()
+            }
+
+            fn signed_sum<G: JoltGroup>(bases: &[G], signs: &[i8]) -> G {
+                bases
+                    .iter()
+                    .zip(signs)
+                    .fold(G::identity(), |acc, (&b, &s)| match s {
+                        1 => acc + b,
+                        -1 => acc - b,
+                        _ => acc,
+                    })
+            }
+
+            fn naive_msm<G: JoltGroup>(bases: &[G], scalars: &[$fr]) -> G {
+                bases
+                    .iter()
+                    .zip(scalars)
+                    .fold(G::identity(), |acc, (b, s)| acc + b.scalar_mul(s))
+            }
+
+            // Checks general and {-1, 0, 1} scalars over one base vector in
+            // four forms: projective (Z ∉ {0, 1}), projective with identities
+            // (Z == 0), affine (Z == 1), and affine with identities.
+            fn assert_msm_over_base_forms<G: JoltGroup>(
+                label: &str,
+                projective: Vec<G>,
+                affine_form: impl Fn(G) -> G,
+                rng: &mut ChaCha20Rng,
+            ) {
+                let len = projective.len();
+                let affine: Vec<G> = projective.iter().copied().map(&affine_form).collect();
+                let with_identities = |bases: &[G]| -> Vec<G> {
+                    let mut bases = bases.to_vec();
+                    for i in [0, len / 2, len - 1] {
+                        bases[i] = G::identity();
+                    }
+                    bases
+                };
+                let forms = [
+                    ("projective", projective.clone()),
+                    ("projective+identity", with_identities(&projective)),
+                    ("affine", affine.clone()),
+                    ("affine+identity", with_identities(&affine)),
+                ];
+                let general = mixed_width_scalars(rng, len);
+                let signs = unit_signs(rng, len);
+                let units = sign_scalars(&signs);
+                for (form, bases) in &forms {
+                    assert_eq!(
+                        G::msm(bases, &general),
+                        naive_msm(bases, &general),
+                        "{label} {form}: general-scalar MSM mismatch"
+                    );
+                    assert_eq!(
+                        G::msm(bases, &units),
+                        signed_sum(bases, &signs),
+                        "{label} {form}: unit-scalar MSM mismatch"
+                    );
+                }
+            }
+
+            #[test]
+            fn msm_singleton_edge_and_generic_scalars() {
+                let mut rng = ChaCha20Rng::seed_from_u64(72);
+                let g1 = random_g1(&mut rng);
+                let g2 = g2_bases(&mut rng, 1)[0];
+                let one = <$fr>::from_u64(1);
+                let five = <$fr>::from_u64(5);
+                let r = <$fr>::random(&mut rng);
+
+                assert!(<$g1>::msm(&[g1], &[<$fr>::from_u64(0)]).is_identity());
+                assert!(<$g2>::msm(&[g2], &[<$fr>::from_u64(0)]).is_identity());
+                assert_eq!(<$g1>::msm(&[g1], &[one]), g1);
+                assert_eq!(<$g2>::msm(&[g2], &[one]), g2);
+                assert_eq!(<$g1>::msm(&[g1], &[-one]), -g1);
+                assert_eq!(<$g2>::msm(&[g2], &[-one]), -g2);
+                assert!(<$g1>::msm(&[<$g1>::identity()], &[r]).is_identity());
+                assert!(<$g2>::msm(&[<$g2>::identity()], &[r]).is_identity());
+                assert_eq!(<$g1>::msm(&[g1], &[five]), g1 + g1 + g1 + g1 + g1);
+                assert_eq!(<$g2>::msm(&[g2], &[five]), g2 + g2 + g2 + g2 + g2);
+                // The two-term batch runs arkworks' bucket MSM, independent of
+                // the singleton path.
+                let zero = <$fr>::from_u64(0);
+                assert_eq!(
+                    <$g1>::msm(&[g1], &[r]),
+                    <$g1>::msm(&[g1, <$g1>::identity()], &[r, zero])
+                );
+                assert_eq!(
+                    <$g2>::msm(&[g2], &[r]),
+                    <$g2>::msm(&[g2, <$g2>::identity()], &[r, zero])
+                );
+            }
+
+            #[test]
+            fn msm_matches_naive_over_base_forms() {
+                let mut rng = ChaCha20Rng::seed_from_u64(73);
+                // Below and above the small-batch (Straus) cutoffs: 32 terms for G1, 16 for G2.
+                for len in [7usize, 37] {
+                    let g1s: Vec<$g1> = (0..len)
+                        .map(|_| random_g1(&mut rng) + random_g1(&mut rng))
+                        .collect();
+                    let g2s = g2_bases(&mut rng, len);
+                    assert!(g1s
+                        .iter()
+                        .all(|p| !p.into_inner().z.is_one() && !p.into_inner().z.is_zero()));
+                    assert!(g2s
+                        .iter()
+                        .all(|p| !p.into_inner().z.is_one() && !p.into_inner().z.is_zero()));
+                    assert_msm_over_base_forms("G1", g1s, g1_affine_form, &mut rng);
+                    assert_msm_over_base_forms("G2", g2s, g2_affine_form, &mut rng);
+                }
+            }
+
+            #[test]
+            fn unit_scalar_msm_matches_signed_sum_across_sizes() {
+                let mut rng = ChaCha20Rng::seed_from_u64(74);
+                // Small, medium, and above the parallel split threshold.
+                let max_len = 2049;
+                let g1s: Vec<$g1> = (0..max_len).map(|_| random_g1(&mut rng)).collect();
+                let g1_affine: Vec<$g1> = g1s.iter().copied().map(g1_affine_form).collect();
+                let g2s = g2_bases(&mut rng, max_len);
+                let g2_affine: Vec<$g2> = g2s.iter().copied().map(g2_affine_form).collect();
+                let signs = unit_signs(&mut rng, max_len);
+                let scalars = sign_scalars(&signs);
+                for len in [16usize, 1024, max_len] {
+                    let (signs, scalars) = (&signs[..len], &scalars[..len]);
+                    for (form, bases) in [("projective", &g1s), ("affine", &g1_affine)] {
+                        assert_eq!(
+                            <$g1>::msm(&bases[..len], scalars),
+                            signed_sum(&bases[..len], signs),
+                            "G1 {form} unit MSM mismatch at len {len}"
+                        );
+                    }
+                    for (form, bases) in [("projective", &g2s), ("affine", &g2_affine)] {
+                        assert_eq!(
+                            <$g2>::msm(&bases[..len], scalars),
+                            signed_sum(&bases[..len], signs),
+                            "G2 {form} unit MSM mismatch at len {len}"
+                        );
+                    }
+                }
+            }
 
             fn random_g1(rng: &mut ChaCha20Rng) -> $g1 {
                 <$curve>::random_g1(rng)
             }
 
             // Cycles through every width class the backend MSM buckets scalars
-            // by (0, 1, u8, u16, u32, u64, negated small, full width).
+            // by (full width, 0, 1, u8, u16, u32, u64, negated small, negated
+            // u64), starting at full width so a singleton gets a generic scalar.
             fn mixed_width_scalars(rng: &mut ChaCha20Rng, len: usize) -> Vec<$fr> {
                 (0..len)
-                    .map(|i| match i % 9 {
+                    .map(|i| match (i + 8) % 9 {
                         0 => <$fr>::from_u64(0),
                         1 => <$fr>::from_u64(1),
                         2 => <$fr>::from_u64(rng.next_u64() & 0xff),

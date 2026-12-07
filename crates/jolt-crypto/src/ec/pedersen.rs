@@ -5,7 +5,7 @@ use jolt_field::Fr;
 use jolt_field::JoltField;
 use serde::{Deserialize, Serialize};
 
-use super::group::JoltGroup;
+use super::group::{GroupScalarField, JoltGroup};
 use crate::commitment::{Commitment, VectorCommitment};
 
 const EMPTY_GENERATORS_MSG: &str = "Pedersen setup requires at least one message generator";
@@ -24,13 +24,30 @@ pub struct Pedersen<G: JoltGroup> {
     _marker: PhantomData<G>,
 }
 
-/// Pedersen vector commitment scheme over `G` with scalars in `F`, the same
-/// commitment as [`Pedersen`] for an explicit scalar field (e.g.
-/// `TypedPedersen<Bls12381G1, Bls12381Fr>`). `F`'s modulus must not exceed
-/// `G`'s scalar-field modulus.
+/// Pedersen vector commitment scheme over `G` with scalars in `G`'s own
+/// scalar field `F`, the same commitment as [`Pedersen`] for any curve (e.g.
+/// `TypedPedersen<Bls12381G1, Bls12381Fr>`).
+///
+/// The bound `G: GroupScalarField<ScalarField = F>` rejects a mismatched pair
+/// at compile time: scalars from a smaller field would wrap at the wrong
+/// modulus and break the commitment's linearity.
+#[cfg_attr(
+    all(feature = "bn254", feature = "bls12-381"),
+    doc = r"
+```
+use jolt_crypto::{Bls12381G1, TypedPedersen};
+let _ = core::marker::PhantomData::<TypedPedersen<Bls12381G1, jolt_field::Bls12381Fr>>;
+```
+
+```compile_fail,E0271
+use jolt_crypto::{Bls12381G1, TypedPedersen};
+let _ = core::marker::PhantomData::<TypedPedersen<Bls12381G1, jolt_field::Fr>>;
+```
+"
+)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(bound = "")]
-pub struct TypedPedersen<G: JoltGroup, F: JoltField> {
+pub struct TypedPedersen<G: GroupScalarField<ScalarField = F>, F: JoltField> {
     _marker: PhantomData<(G, F)>,
 }
 
@@ -75,17 +92,47 @@ impl<'de, G: JoltGroup> Deserialize<'de> for PedersenSetup<G> {
     }
 }
 
-impl<G: JoltGroup, F: JoltField> Commitment for TypedPedersen<G, F> {
+fn pedersen_capacity<G: JoltGroup>(setup: &PedersenSetup<G>) -> usize {
+    setup.message_generators.len()
+}
+
+fn pedersen_commit<G: JoltGroup, F: JoltField>(
+    setup: &PedersenSetup<G>,
+    values: &[F],
+    blinding: &F,
+) -> G {
+    assert!(
+        values.len() <= setup.message_generators.len(),
+        "values length ({}) exceeds generator count ({})",
+        values.len(),
+        setup.message_generators.len(),
+    );
+    let (generators, _) = setup.message_generators.split_at(values.len());
+    let msg = G::msm(generators, values);
+    let blind = setup.blinding_generator.scalar_mul(blinding);
+    msg + blind
+}
+
+fn pedersen_verify<G: JoltGroup, F: JoltField>(
+    setup: &PedersenSetup<G>,
+    commitment: &G,
+    values: &[F],
+    blinding: &F,
+) -> bool {
+    *commitment == pedersen_commit(setup, values, blinding)
+}
+
+impl<G: GroupScalarField<ScalarField = F>, F: JoltField> Commitment for TypedPedersen<G, F> {
     type Output = G;
 }
 
-impl<G: JoltGroup, F: JoltField> VectorCommitment for TypedPedersen<G, F> {
+impl<G: GroupScalarField<ScalarField = F>, F: JoltField> VectorCommitment for TypedPedersen<G, F> {
     type Field = F;
     type Setup = PedersenSetup<G>;
 
     #[inline]
     fn capacity(setup: &Self::Setup) -> usize {
-        setup.message_generators.len()
+        pedersen_capacity(setup)
     }
 
     /// Computes `C = Σᵢ values[i] · message_generators[i] + blinding · blinding_generator`.
@@ -100,21 +147,13 @@ impl<G: JoltGroup, F: JoltField> VectorCommitment for TypedPedersen<G, F> {
     /// # Panics
     ///
     /// Panics if `values.len() > Self::capacity(setup)`.
+    #[inline]
     fn commit(setup: &Self::Setup, values: &[F], blinding: &F) -> G {
-        assert!(
-            values.len() <= setup.message_generators.len(),
-            "values length ({}) exceeds generator count ({})",
-            values.len(),
-            setup.message_generators.len(),
-        );
-        let (generators, _) = setup.message_generators.split_at(values.len());
-        let msg = G::msm(generators, values);
-        let blind = setup.blinding_generator.scalar_mul(blinding);
-        msg + blind
+        pedersen_commit(setup, values, blinding)
     }
 
     fn verify(setup: &Self::Setup, commitment: &G, values: &[F], blinding: &F) -> bool {
-        *commitment == Self::commit(setup, values, blinding)
+        pedersen_verify(setup, commitment, values, blinding)
     }
 }
 
@@ -129,7 +168,7 @@ impl<G: JoltGroup> VectorCommitment for Pedersen<G> {
 
     #[inline]
     fn capacity(setup: &Self::Setup) -> usize {
-        TypedPedersen::<G, Fr>::capacity(setup)
+        pedersen_capacity(setup)
     }
 
     /// Same as [`TypedPedersen::commit`] with `F = Fr`.
@@ -139,10 +178,10 @@ impl<G: JoltGroup> VectorCommitment for Pedersen<G> {
     /// Panics if `values.len() > Self::capacity(setup)`.
     #[inline]
     fn commit(setup: &Self::Setup, values: &[Fr], blinding: &Fr) -> G {
-        TypedPedersen::<G, Fr>::commit(setup, values, blinding)
+        pedersen_commit(setup, values, blinding)
     }
 
     fn verify(setup: &Self::Setup, commitment: &G, values: &[Fr], blinding: &Fr) -> bool {
-        TypedPedersen::<G, Fr>::verify(setup, commitment, values, blinding)
+        pedersen_verify(setup, commitment, values, blinding)
     }
 }

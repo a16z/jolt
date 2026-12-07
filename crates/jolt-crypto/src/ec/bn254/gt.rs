@@ -1,4 +1,5 @@
 use ark_bn254::{Fq12, Fr as ArkFr};
+use jolt_field::Fr;
 
 use crate::ec::ark_wrapper::impl_jolt_gt_wrapper;
 
@@ -6,6 +7,8 @@ impl_jolt_gt_wrapper!(
     Bn254GT,
     Fq12,
     ArkFr,
+    Fr,
+    ark_deserialize = false,
     "BN254 target group element (pairing output).
 
 GT is mathematically multiplicative (Fq12 multiplication), but we expose it
@@ -30,7 +33,7 @@ mod tests {
     use super::*;
     use crate::{Bn254, PairingGroup};
     use ark_ff::{AdditiveGroup, Field, PrimeField};
-    use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
+    use ark_serialize::CanonicalSerialize;
     use ark_std::UniformRand;
     use rand_chacha::ChaCha20Rng;
     use rand_core::SeedableRng;
@@ -56,7 +59,6 @@ mod tests {
     fn deserialize_rejects_zero() {
         let err = serde_json::from_str::<Bn254GT>(&encode_as_json(&Fq12::ZERO)).unwrap_err();
         assert!(err.to_string().contains("zero"), "{err}");
-        assert!(Bn254GT::deserialize_compressed_unchecked(&encode_bytes(&Fq12::ZERO)[..]).is_err());
     }
 
     #[test]
@@ -85,7 +87,6 @@ mod tests {
         );
         let err = serde_json::from_str::<Bn254GT>(&encode_as_json(&u)).unwrap_err();
         assert!(err.to_string().contains("r-torsion"), "{err}");
-        assert!(Bn254GT::deserialize_compressed_unchecked(&encode_bytes(&u)[..]).is_err());
     }
 
     #[test]

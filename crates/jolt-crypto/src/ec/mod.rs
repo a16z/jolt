@@ -2,7 +2,7 @@
 pub(crate) mod ark_wrapper;
 
 mod group;
-pub use group::JoltGroup;
+pub use group::{GroupScalarField, JoltGroup};
 
 mod pairing;
 pub use pairing::PairingGroup;
