@@ -9,26 +9,29 @@
 //! [`JoltToDoryTranscript::finish`], which every caller checks once Dory
 //! returns.
 
-use dory::backends::arkworks::BN254;
+use std::marker::PhantomData;
+
 use dory::primitives::arithmetic::Group as DoryGroup;
 use dory::primitives::transcript::Transcript as DoryTranscript;
 use dory::primitives::DorySerialize;
-use jolt_field::{Fr, Ring};
+use jolt_field::Ring;
 use jolt_openings::OpeningsError;
 use jolt_transcript::FieldTranscript;
 
-use crate::scheme::{ark_to_jolt_fr, jolt_fr_to_ark, ArkFr};
+use crate::curve::DoryCurve;
 
-pub struct JoltToDoryTranscript<'a, T: FieldTranscript<Fr>> {
+pub struct JoltToDoryTranscript<'a, C: DoryCurve, T: FieldTranscript<C::ScalarField>> {
     transcript: &'a mut T,
     rejected: bool,
+    curve: PhantomData<fn() -> C>,
 }
 
-impl<'a, T: FieldTranscript<Fr>> JoltToDoryTranscript<'a, T> {
+impl<'a, C: DoryCurve, T: FieldTranscript<C::ScalarField>> JoltToDoryTranscript<'a, C, T> {
     pub fn new(transcript: &'a mut T) -> Self {
         Self {
             transcript,
             rejected: false,
+            curve: PhantomData,
         }
     }
 
@@ -46,15 +49,17 @@ impl<'a, T: FieldTranscript<Fr>> JoltToDoryTranscript<'a, T> {
     }
 }
 
-impl<T: FieldTranscript<Fr>> DoryTranscript for JoltToDoryTranscript<'_, T> {
-    type Curve = BN254;
+impl<C: DoryCurve, T: FieldTranscript<C::ScalarField>> DoryTranscript
+    for JoltToDoryTranscript<'_, C, T>
+{
+    type Curve = C::Engine;
 
     fn append_bytes(&mut self, _label: &[u8], bytes: &[u8]) {
         self.transcript.append_bytes(bytes);
     }
 
-    fn append_field(&mut self, _label: &[u8], x: &ArkFr) {
-        let jolt_scalar = ark_to_jolt_fr(x);
+    fn append_field(&mut self, _label: &[u8], x: &C::ArkFr) {
+        let jolt_scalar = C::ark_to_fr(x);
         self.transcript.append(&jolt_scalar);
     }
 
@@ -82,14 +87,14 @@ impl<T: FieldTranscript<Fr>> DoryTranscript for JoltToDoryTranscript<'_, T> {
         self.transcript.append_values(&buffer);
     }
 
-    fn challenge_scalar(&mut self, _label: &[u8]) -> ArkFr {
+    fn challenge_scalar(&mut self, _label: &[u8]) -> C::ArkFr {
         // Dory cannot take an error here: a refused draw yields zero and
         // fails `finish`.
-        let challenge: Fr = self.transcript.challenge().unwrap_or_else(|_| {
+        let challenge = self.transcript.challenge().unwrap_or_else(|_| {
             self.rejected = true;
-            Fr::from_u64(0)
+            C::ScalarField::from_u64(0)
         });
-        jolt_fr_to_ark(&challenge)
+        C::fr_to_ark(&challenge)
     }
 
     fn reset(&mut self, _domain_label: &[u8]) {
@@ -103,27 +108,22 @@ mod tests {
         clippy::expect_used,
         reason = "tests unwrap infallible serialization of well-formed group elements"
     )]
+    #![expect(clippy::indexing_slicing, reason = "tests index fixture data")]
 
     use super::*;
-    use crate::scheme::jolt_fr_to_ark;
-    use ark_bn254::{Fr as ArkBn254Fr, G1Projective};
     use ark_ec::PrimeGroup;
     use ark_serialize::CanonicalSerialize;
-    use dory::backends::arkworks::{ArkFr as DoryArkFr, ArkG1};
-    use jolt_transcript::{prover_transcript, Blake2b512, ProverState, Transcript};
+    use jolt_transcript::{protocol_tag, prover_transcript, Blake2b512, ProverState, Transcript};
 
     // The expected bytes below are rebuilt from the documented layout, not
     // through the adapter: a byte string is a `u64` little-endian length, the
-    // bytes and zero padding to a word; a scalar is its 32-byte little-endian
-    // form; a group element or serde value is its compressed bytes, bare.
-    // `bare` absorbs a byte string with no framing, so a match shows the
-    // adapter absorbs exactly those bytes and nothing else.
+    // bytes and zero padding to a word; a scalar is its little-endian form; a
+    // group element or serde value is its compressed bytes, bare. `bare`
+    // absorbs a byte string with no framing, so a match shows the adapter
+    // absorbs exactly those bytes and nothing else.
 
     fn transcript() -> ProverState<Blake2b512> {
-        prover_transcript::<Blake2b512>(
-            &jolt_transcript::protocol_tag(b"dory-adapter-framing"),
-            b"",
-        )
+        prover_transcript::<Blake2b512>(&protocol_tag(b"dory-adapter-framing"), b"")
     }
 
     fn bare(bytes: &[u8]) -> [u8; 32] {
@@ -134,18 +134,28 @@ mod tests {
         expected.verifier_message::<[u8; 32]>()
     }
 
-    /// `ArkFr` in scope is a type alias, which cannot be used in constructor
-    /// position; this builds the dory wrapper explicitly.
-    fn dory_ark_fr(inner: ArkBn254Fr) -> ArkFr {
-        DoryArkFr(inner)
+    fn adapter<C: DoryCurve>(
+        transcript: &mut ProverState<Blake2b512>,
+    ) -> JoltToDoryTranscript<'_, C, ProverState<Blake2b512>> {
+        JoltToDoryTranscript::new(transcript)
     }
 
-    #[test]
-    fn append_bytes_absorbs_length_word_payload_and_padding() {
+    fn ark_fr<C: DoryCurve>(value: u64) -> C::ArkFr {
+        C::fr_to_ark(&C::ScalarField::from_u64(value))
+    }
+
+    /// `value` as a little-endian scalar of `C::FR_BYTES` bytes.
+    fn scalar_le<C: DoryCurve>(value: u64) -> Vec<u8> {
+        let mut bytes = vec![0u8; C::FR_BYTES];
+        bytes[..8].copy_from_slice(&value.to_le_bytes());
+        bytes
+    }
+
+    fn append_bytes_absorbs_length_word_payload_and_padding<C: DoryCurve>() {
         let payload = [0xaa, 0xbb, 0xcc, 0xdd, 0xee];
 
         let mut actual = transcript();
-        JoltToDoryTranscript::new(&mut actual).append_bytes(b"caller-label", &payload);
+        adapter::<C>(&mut actual).append_bytes(b"caller-label", &payload);
         let actual = actual.verifier_message::<[u8; 32]>();
 
         let framed = |length: u64, padding: usize| {
@@ -163,43 +173,33 @@ mod tests {
         assert_ne!(actual, bare(&framed(5, 0)));
     }
 
-    #[test]
-    fn append_field_absorbs_the_little_endian_scalar() {
+    fn append_field_absorbs_the_little_endian_scalar<C: DoryCurve>() {
         let mut actual = transcript();
-        JoltToDoryTranscript::new(&mut actual).append_field(
-            b"caller-label",
-            &dory_ark_fr(ArkBn254Fr::from(0xdead_beefu64)),
-        );
+        adapter::<C>(&mut actual).append_field(b"caller-label", &ark_fr::<C>(0xdead_beef));
         let actual = actual.verifier_message::<[u8; 32]>();
 
-        // Fr absorbs as its 32-byte little-endian canonical form: the value
-        // then 24 zero bytes, reconstructed here without CanonicalBytes.
-        let mut scalar_le = [0u8; 32];
-        scalar_le[..8].copy_from_slice(&0xdead_beefu64.to_le_bytes());
-        assert_eq!(actual, bare(&scalar_le));
+        assert_eq!(actual, bare(&scalar_le::<C>(0xdead_beef)));
 
         // Big-endian absorption would be an invisible-to-roundtrip bug.
-        let mut scalar_be = [0u8; 32];
-        scalar_be[24..].copy_from_slice(&0xdead_beefu64.to_be_bytes());
+        let mut scalar_be = vec![0u8; C::FR_BYTES];
+        scalar_be[C::FR_BYTES - 8..].copy_from_slice(&0xdead_beefu64.to_be_bytes());
         assert_ne!(actual, bare(&scalar_be));
     }
 
-    #[test]
-    fn append_group_absorbs_the_bare_compressed_point() {
-        let generator = ArkG1(G1Projective::generator());
+    fn append_group_absorbs_the_bare_compressed_point<C: DoryCurve>() {
+        let generator = C::ark_g1_from_projective(C::G1Projective::generator());
 
         let mut actual = transcript();
-        JoltToDoryTranscript::new(&mut actual).append_group(b"caller-label", &generator);
+        adapter::<C>(&mut actual).append_group(b"caller-label", &generator);
         let actual = actual.verifier_message::<[u8; 32]>();
 
         // Payload reconstructed via arkworks compressed serialization of the
         // inner point. Its size is fixed by the type, so no length word.
         let mut payload = Vec::new();
-        generator
-            .0
+        C::ark_g1_to_projective(&generator)
             .serialize_compressed(&mut payload)
             .expect("compressed G1 serialization should not fail");
-        assert_eq!(payload.len(), 32);
+        assert_eq!(payload.len(), C::G1_BYTES);
         assert_eq!(actual, bare(&payload));
 
         let mut framed = transcript();
@@ -207,20 +207,12 @@ mod tests {
         assert_ne!(actual, framed.verifier_message::<[u8; 32]>());
     }
 
-    #[test]
-    fn append_serde_absorbs_the_bare_compressed_value() {
-        let value = dory_ark_fr(ArkBn254Fr::from(42u64));
-
+    fn append_serde_absorbs_the_bare_compressed_value<C: DoryCurve>() {
         let mut actual = transcript();
-        JoltToDoryTranscript::new(&mut actual).append_serde(b"caller-label", &value);
+        adapter::<C>(&mut actual).append_serde(b"caller-label", &ark_fr::<C>(42));
         let actual = actual.verifier_message::<[u8; 32]>();
 
-        let mut payload = Vec::new();
-        value
-            .0
-            .serialize_compressed(&mut payload)
-            .expect("compressed Fr serialization should not fail");
-        assert_eq!(payload.len(), 32);
+        let payload = scalar_le::<C>(42);
         assert_eq!(actual, bare(&payload));
 
         let mut framed = transcript();
@@ -229,15 +221,14 @@ mod tests {
     }
 
     /// The caller's dory-side label is never absorbed.
-    #[test]
-    fn caller_labels_do_not_reach_the_transcript() {
+    fn caller_labels_do_not_reach_the_transcript<C: DoryCurve>() {
         let payload = [1u8, 2, 3];
 
         let mut first = transcript();
-        JoltToDoryTranscript::new(&mut first).append_bytes(b"label-one", &payload);
+        adapter::<C>(&mut first).append_bytes(b"label-one", &payload);
 
         let mut second = transcript();
-        JoltToDoryTranscript::new(&mut second).append_bytes(b"label-two", &payload);
+        adapter::<C>(&mut second).append_bytes(b"label-two", &payload);
 
         let first = first.verifier_message::<[u8; 32]>();
         assert_eq!(first, second.verifier_message::<[u8; 32]>());
@@ -248,32 +239,33 @@ mod tests {
     /// converted — so after identical absorptions both sides must squeeze the
     /// same scalar, and the adapter's state advances exactly like the direct
     /// transcript's.
-    #[test]
-    fn challenge_scalar_matches_underlying_jolt_transcript() {
+    fn challenge_scalar_matches_underlying_jolt_transcript<C: DoryCurve>() {
         let mut adapted = transcript();
-        let mut adapter = JoltToDoryTranscript::new(&mut adapted);
-        adapter.append_bytes(b"caller-label", b"shared-absorption");
-        let adapter_challenge = adapter.challenge_scalar(b"caller-label");
-        adapter
-            .finish()
+        let mut dory = adapter::<C>(&mut adapted);
+        dory.append_bytes(b"caller-label", b"shared-absorption");
+        let adapter_challenge = dory.challenge_scalar(b"caller-label");
+        dory.finish()
             .expect("the adapter draws a supported challenge");
 
         let mut direct = transcript();
         direct.append_bytes(b"shared-absorption");
-        let direct_challenge: Fr = direct.challenge().expect("Fr supports one challenge");
+        let direct_challenge: C::ScalarField =
+            direct.challenge().expect("Fr supports one challenge");
 
-        assert_eq!(adapter_challenge, jolt_fr_to_ark(&direct_challenge));
-        assert_ne!(adapter_challenge, dory_ark_fr(ArkBn254Fr::from(0u64)));
+        assert_eq!(adapter_challenge, C::fr_to_ark(&direct_challenge));
+        assert_ne!(adapter_challenge, ark_fr::<C>(0));
         assert_eq!(
             adapted.verifier_message::<[u8; 32]>(),
             direct.verifier_message::<[u8; 32]>()
         );
-
-        // Fr conversion sanity: the transmute-based bridge is the identity on
-        // canonical values.
-        assert_eq!(
-            jolt_fr_to_ark(&Fr::from_u64(7)),
-            dory_ark_fr(ArkBn254Fr::from(7u64)),
-        );
     }
+
+    crate::per_curve_tests!(
+        append_bytes_absorbs_length_word_payload_and_padding,
+        append_field_absorbs_the_little_endian_scalar,
+        append_group_absorbs_the_bare_compressed_point,
+        append_serde_absorbs_the_bare_compressed_value,
+        caller_labels_do_not_reach_the_transcript,
+        challenge_scalar_matches_underlying_jolt_transcript,
+    );
 }
