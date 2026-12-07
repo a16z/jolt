@@ -31,6 +31,8 @@ pub mod r1cs;
 mod symbolic_tests;
 pub mod twist;
 
+#[doc(hidden)]
+pub use claim_data::__MapCellId;
 pub use claim_data::{
     ChallengeDrawError, InputClaims, MapCells, MissingOpeningValue, NoChallenges, NoInputs,
     NoOutputs, OutputClaims, SumcheckChallenges,

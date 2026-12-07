@@ -570,15 +570,11 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
     // Field initializers for `MapCells`, in declaration order (struct literal
     // fields evaluate in written order, so cells are visited canonically).
     let mut map_fields = Vec::new();
-    // Fixed-opening ID methods emitted on a private zero-generic helper trait
-    // implemented for `#name<()>` in the outer `const _: ()` block. Keeping
-    // them on a trait introduces zero value-namespace names and zero generic
-    // parameters into payload scope while keeping `Self` bound to `#name<()>`,
-    // so both macro-expanded aliases and cell-independent `Self::FLAG` work.
-    let mut map_id_sigs = Vec::new();
+    // Fixed-opening ID impls on `::jolt_claims::__MapCellId<INDEX, #id_ty>`
+    // for `#name<()>` emitted directly at item scope (zero local trait, type
+    // parameter, or value names in payload scope, with `Self = #name<()>`).
     let mut map_id_impls = Vec::new();
     let mut avoid = collect_map_avoid_idents(name, &plans);
-    let map_ids_trait = non_colliding_ident("__JoltMapIds", &mut avoid);
     let map_a = non_colliding_ident("__A", &mut avoid);
     let map_b = non_colliding_ident("__B", &mut avoid);
     let map_e = non_colliding_ident("__E", &mut avoid);
@@ -627,15 +623,22 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
             });
         } else if *is_option {
             let id = id_expr(&namespace, kind, relation, None);
-            let map_id_method = Ident::new(&format!("_{field_idx}"), Span::mixed_site());
-            map_id_sigs.push(quote!(fn #map_id_method() -> #id_ty;));
-            map_id_impls.push(quote!(fn #map_id_method() -> #id_ty { #id }));
+            map_id_impls.push(quote! {
+                impl ::jolt_claims::__MapCellId<#field_idx, #id_ty> for #name<()> {
+                    fn id() -> #id_ty { #id }
+                }
+            });
             order_chains.push(quote!(.chain(self.#ident.as_ref().map(|_| #id))));
             map_fields.push(quote! {
                 #ident: self
                     .#ident
                     .as_ref()
-                    .map(|#map_cell| #map_f(&<#name<()> as #map_ids_trait>::#map_id_method(), #map_cell))
+                    .map(|#map_cell| {
+                        #map_f(
+                            &<#name<()> as ::jolt_claims::__MapCellId<#field_idx, #id_ty>>::id(),
+                            #map_cell,
+                        )
+                    })
                     .transpose()?,
             });
             value_chains.push(quote!(.chain(self.#ident.iter().copied())));
@@ -649,12 +652,17 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
             construct_fields.push(quote!(#ident: resolve(&#id),));
         } else {
             let id = id_expr(&namespace, kind, relation, None);
-            let map_id_method = Ident::new(&format!("_{field_idx}"), Span::mixed_site());
-            map_id_sigs.push(quote!(fn #map_id_method() -> #id_ty;));
-            map_id_impls.push(quote!(fn #map_id_method() -> #id_ty { #id }));
+            map_id_impls.push(quote! {
+                impl ::jolt_claims::__MapCellId<#field_idx, #id_ty> for #name<()> {
+                    fn id() -> #id_ty { #id }
+                }
+            });
             order_chains.push(quote!(.chain(::core::iter::once(#id))));
             map_fields.push(quote! {
-                #ident: #map_f(&<#name<()> as #map_ids_trait>::#map_id_method(), &self.#ident)?,
+                #ident: #map_f(
+                    &<#name<()> as ::jolt_claims::__MapCellId<#field_idx, #id_ty>>::id(),
+                    &self.#ident,
+                )?,
             });
             value_chains.push(quote!(.chain(::core::iter::once(self.#ident))));
             resolve_arms.push(quote! {
@@ -739,38 +747,31 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
             }
         }
 
+        #(#map_id_impls)*
+
         const _: () = {
-            trait #map_ids_trait {
-                #(#map_id_sigs)*
-            }
-            impl #map_ids_trait for #name<()> {
-                #(#map_id_impls)*
-            }
+            // Underscore-prefixed `fn` items silence `dead_code` without
+            // emitting lint attributes (safe under `#![forbid(dead_code)]`)
+            // and shadow ambient value-namespace imports (unit variants or
+            // constants) so the parameter/closure bindings below cannot
+            // trigger E0308/E0530. Fixed opening payloads already resolved
+            // in the zero-generic `::__MapCellId` impls above.
+            fn #map_f() {}
+            fn #map_cell() {}
+            fn #map_index() {}
 
-            const _: () = {
-                // Underscore-prefixed `fn` items silence `dead_code` without
-                // emitting lint attributes (safe under `#![forbid(dead_code)]`)
-                // and shadow ambient value-namespace imports (unit variants or
-                // constants) so the parameter/closure bindings below cannot
-                // trigger E0308/E0530. Fixed opening payloads already resolved
-                // in the zero-generic trait impl above.
-                fn #map_f() {}
-                fn #map_cell() {}
-                fn #map_index() {}
+            impl<#map_a, #map_b> ::jolt_claims::MapCells<#map_a, #map_b, #id_ty> for #name<#map_a> {
+                type Mapped = #name<#map_b>;
 
-                impl<#map_a, #map_b> ::jolt_claims::MapCells<#map_a, #map_b, #id_ty> for #name<#map_a> {
-                    type Mapped = #name<#map_b>;
-
-                    fn try_map_cells<#map_e>(
-                        &self,
-                        #map_f: &mut impl ::core::ops::FnMut(&#id_ty, &#map_a) -> ::core::result::Result<#map_b, #map_e>,
-                    ) -> ::core::result::Result<#name<#map_b>, #map_e> {
-                        ::core::result::Result::Ok(#name {
-                            #(#map_fields)*
-                        })
-                    }
+                fn try_map_cells<#map_e>(
+                    &self,
+                    #map_f: &mut impl ::core::ops::FnMut(&#id_ty, &#map_a) -> ::core::result::Result<#map_b, #map_e>,
+                ) -> ::core::result::Result<#name<#map_b>, #map_e> {
+                    ::core::result::Result::Ok(#name {
+                        #(#map_fields)*
+                    })
                 }
-            };
+            }
         };
 
         impl<F: ::jolt_field::JoltField> #name<::std::vec::Vec<F>> {

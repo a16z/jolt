@@ -129,6 +129,15 @@ pub trait MapCells<A, B, O = JoltOpeningId> {
     ) -> Result<Self::Mapped, E>;
 }
 
+/// Support trait used by `#[derive(OutputClaims)]` to evaluate fixed opening
+/// IDs for `MapCells` in an unbounded `impl` for `Carrier<()>` referenced by
+/// absolute path, keeping all generated type and value names out of the
+/// payload's lexical scope while preserving `Self`.
+#[doc(hidden)]
+pub trait __MapCellId<const INDEX: usize, O> {
+    fn id() -> O;
+}
+
 /// The input-formula resolver for a relation's *consumed* opening-claim struct
 /// (populated by explicit cross-stage wiring).
 ///
@@ -507,7 +516,20 @@ mod opening_family_tests {
                 pc: C,
             }
 
-            use jolt_riscv::CircuitFlags::Store as __jolt_map_id_0;
+            use jolt_riscv::CircuitFlags as __JoltMapIds;
+            use jolt_riscv::CircuitFlags::Jump as __jolt_map_id_0;
+            let jump_id = JoltOpeningId::virtual_polynomial(
+                JoltVirtualPolynomial::OpFlags(CircuitFlags::Jump),
+                JoltRelationId::SpartanOuter,
+            );
+            let add_operands_id = JoltOpeningId::virtual_polynomial(
+                JoltVirtualPolynomial::OpFlags(CircuitFlags::AddOperands),
+                JoltRelationId::SpartanOuter,
+            );
+            let subtract_operands_id = JoltOpeningId::virtual_polynomial(
+                JoltVirtualPolynomial::OpFlags(CircuitFlags::SubtractOperands),
+                JoltRelationId::SpartanOuter,
+            );
             macro_rules! ambient_flag_val {
                 () => {
                     __jolt_map_f
@@ -523,6 +545,11 @@ mod opening_family_tests {
                     __A::Store
                 };
             }
+            macro_rules! ambient_flag_trait_alias {
+                () => {
+                    __JoltMapIds::AddOperands
+                };
+            }
 
             #[derive(Debug, PartialEq, Eq, OutputClaims)]
             #[relation(SpartanOuter)]
@@ -533,12 +560,14 @@ mod opening_family_tests {
                 id_helper_macro: C,
                 #[opening(OpFlags(ambient_flag_ty!()))]
                 type_macro: C,
+                #[opening(OpFlags(ambient_flag_trait_alias!()))]
+                trait_alias_macro: C,
                 #[opening(OpFlags(Self::FLAG))]
                 self_const: C,
             }
 
             impl<C> MacroExpandedPayloads<C> {
-                const FLAG: CircuitFlags = CircuitFlags::Load;
+                const FLAG: CircuitFlags = CircuitFlags::SubtractOperands;
             }
 
             let aliased = PayloadAliases {
@@ -565,7 +594,8 @@ mod opening_family_tests {
                 value_macro: Fr::from_u64(11),
                 id_helper_macro: Fr::from_u64(12),
                 type_macro: Fr::from_u64(13),
-                self_const: Fr::from_u64(14),
+                trait_alias_macro: Fr::from_u64(14),
+                self_const: Fr::from_u64(15),
             };
             let macro_mapped = macro_source
                 .try_map_cells(&mut |id, value| Ok::<_, ()>((*id, *value)))
@@ -575,15 +605,23 @@ mod opening_family_tests {
                     macro_mapped.value_macro.0,
                     macro_mapped.id_helper_macro.0,
                     macro_mapped.type_macro.0,
+                    macro_mapped.trait_alias_macro.0,
                     macro_mapped.self_const.0,
                 ]
                 .as_slice(),
                 macro_source.canonical_order().as_slice()
             );
             assert_eq!(macro_mapped.value_macro, (load_id, Fr::from_u64(11)));
-            assert_eq!(macro_mapped.id_helper_macro, (store_id, Fr::from_u64(12)));
+            assert_eq!(macro_mapped.id_helper_macro, (jump_id, Fr::from_u64(12)));
             assert_eq!(macro_mapped.type_macro, (store_id, Fr::from_u64(13)));
-            assert_eq!(macro_mapped.self_const, (load_id, Fr::from_u64(14)));
+            assert_eq!(
+                macro_mapped.trait_alias_macro,
+                (add_operands_id, Fr::from_u64(14))
+            );
+            assert_eq!(
+                macro_mapped.self_const,
+                (subtract_operands_id, Fr::from_u64(15))
+            );
         }
     }
 }
