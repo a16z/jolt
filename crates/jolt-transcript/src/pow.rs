@@ -27,16 +27,14 @@
 //! [`ProverTranscript::public_grind`]: crate::ProverTranscript::public_grind
 //! [`ProverTranscript::verifier_message_oracle`]: crate::ProverTranscript::verifier_message_oracle
 
-#[cfg(all(feature = "prover-grinding", feature = "transcript-blake2b"))]
+#[cfg(feature = "transcript-blake2b")]
 use crate::Blake2b512;
-#[cfg(all(feature = "prover-grinding", feature = "transcript-keccak"))]
+#[cfg(feature = "transcript-keccak")]
 use crate::Keccak;
-#[cfg(all(feature = "prover-grinding", feature = "transcript-poseidon"))]
+#[cfg(feature = "transcript-poseidon")]
 use crate::PoseidonSponge;
-#[cfg(feature = "prover-grinding")]
 use crate::Shake128;
 use crate::MAX_POW_BITS;
-#[cfg(feature = "prover-grinding")]
 use spongefish::DuplexSpongeInterface;
 
 #[cfg(feature = "prover-grinding")]
@@ -51,33 +49,51 @@ pub use search::{search, search_suffix, Candidates};
 ///
 /// A clone must have independent state and emit the same bytes as the original
 /// under the same operations. `prepare_pow` must preserve those properties.
-/// `search_pow` must leave the sponge unchanged and return the least passing
-/// nonce in the canonical range, or `None` for an unsupported or exhausted search.
-#[cfg(feature = "prover-grinding")]
+/// `search_pow_with` must leave the live sponge unchanged.
 #[expect(
     unsafe_code,
     reason = "implementors attest to independent public snapshots"
 )]
-pub unsafe trait PowSponge: DuplexSpongeInterface<U = u8> + Sync {
+pub unsafe trait PowSponge: DuplexSpongeInterface<U = u8> {
     /// Prepares a snapshot for repeated checks, allowing the backend to reuse
     /// work common to every candidate.
     fn prepare_pow(&self) -> Self {
         self.clone()
     }
 
+    /// Searches for the least passing public nonce at an admitted difficulty.
+    /// Return `None` if the search exhausts the canonical range. The
+    /// transcript validates a returned nonce on its live sponge.
+    ///
+    /// Override to use a prepared evaluator. The default prepares a snapshot
+    /// and runs the caller's serial or worker-enabled search.
+    #[cfg(feature = "prover-grinding")]
+    fn search_pow_with(
+        &self,
+        pow: SpongePow,
+        fallback: impl FnOnce(SpongePow, Self) -> Option<u64>,
+    ) -> Option<u64> {
+        fallback(pow, self.prepare_pow())
+    }
+
     /// Runs the backend's search for the least passing nonce at this difficulty.
-    fn search_pow(&self, bits: u32) -> Option<u64> {
-        let pow = SpongePow::new(bits)?;
-        pow.search_prepared(&self.prepare_pow())
+    #[cfg(feature = "prover-grinding")]
+    fn search_pow(&self, bits: u32) -> Option<u64>
+    where
+        Self: Sync,
+    {
+        self.search_pow_with(SpongePow::new(bits)?, |pow, prepared| {
+            pow.search_prepared(&prepared)
+        })
     }
 }
 
-#[cfg(all(feature = "prover-grinding", feature = "transcript-keccak"))]
+#[cfg(feature = "transcript-keccak")]
 #[expect(unsafe_code, reason = "Keccak clones its state and cursors by value")]
 // SAFETY: The permutation is stateless. The duplex clone copies the state and cursors.
 unsafe impl PowSponge for Keccak {}
 
-#[cfg(all(feature = "prover-grinding", feature = "transcript-blake2b"))]
+#[cfg(feature = "transcript-blake2b")]
 #[expect(
     unsafe_code,
     reason = "Blake2b512 clones its state and buffers by value"
@@ -85,7 +101,7 @@ unsafe impl PowSponge for Keccak {}
 // SAFETY: The digest state, buffers and counters are independent in the clone.
 unsafe impl PowSponge for Blake2b512 {}
 
-#[cfg(all(feature = "prover-grinding", feature = "transcript-poseidon"))]
+#[cfg(feature = "transcript-poseidon")]
 #[expect(
     unsafe_code,
     reason = "PoseidonSponge creates independent permutation scratch space"
@@ -93,7 +109,6 @@ unsafe impl PowSponge for Blake2b512 {}
 // SAFETY: The clone copies the state and squeeze cursor and uses fresh scratch space.
 unsafe impl PowSponge for PoseidonSponge {}
 
-#[cfg(feature = "prover-grinding")]
 #[expect(
     unsafe_code,
     reason = "Shake128 clones its hash state and reader by value"
@@ -145,6 +160,12 @@ impl SpongePow {
         }
     }
 
+    /// The validated nonzero difficulty of this search.
+    #[cfg(feature = "prover-grinding")]
+    pub const fn bits(self) -> u32 {
+        self.bits
+    }
+
     /// Bounds a search by the largest valid nonce, `2^(bits + 7) - 1`.
     /// At `MAX_POW_BITS` this is `u64::MAX`.
     pub const fn last_nonce(self) -> u64 {
@@ -191,7 +212,7 @@ impl SpongePow {
     /// Searches a prepared public snapshot with the stock nonce layout.
     /// A prover can prepare once and reuse that state across searches.
     #[cfg(feature = "prover-grinding")]
-    pub fn search_prepared<H: PowSponge>(self, prepared: &H) -> Option<u64> {
+    pub fn search_prepared<H: PowSponge + Sync>(self, prepared: &H) -> Option<u64> {
         search(self, &|nonce| {
             let mut check = [0; CHECK_BYTES];
             evaluate_candidate(prepared, &nonce_word(nonce), &mut check);

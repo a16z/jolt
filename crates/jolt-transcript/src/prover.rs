@@ -7,15 +7,22 @@ pub use crate::coins::{OwnedCoins, ProverCoins};
 use crate::pow::{evaluate_on_clone, nonce_word, Leb128, SpongePow, CHECK_BYTES};
 #[cfg(feature = "prover-grinding")]
 use crate::transcript::sealed::Sealed;
+#[cfg(feature = "prover-grinding")]
+pub(crate) use crate::PowSponge as ProverSponge;
 #[cfg(feature = "prover-entropy")]
 use crate::{prover_transcript, ProverState as JoltProverState};
 use crate::{Transcript, TAG_BYTES};
+#[cfg(not(feature = "prover-grinding"))]
+pub(crate) use spongefish::DuplexSpongeInterface as ProverSponge;
+#[cfg(feature = "prover-grinding")]
+use spongefish::DuplexSpongeInterface;
 #[cfg(feature = "prover-grinding")]
 use spongefish::VerificationError;
-use spongefish::{DuplexSpongeInit, DuplexSpongeInterface, Encoding, ProverState};
+use spongefish::{DuplexSpongeInit, Encoding, ProverState};
 
 /// The prover's side of a [`Transcript`]: messages written to the NARG string
-/// and the proof-of-work nonce searches.
+/// and the proof-of-work nonce searches. With `prover-grinding`, the
+/// public sponge implements `PowSponge`.
 pub trait ProverTranscript: Transcript {
     /// Absorbs `msg`'s [`Encoding`] and appends its NARG form
     /// ([`NargMessage::write_narg`]) for verifier replay.
@@ -160,7 +167,7 @@ pub trait ProverInit: ProverTranscript + Sized {
 #[cfg(feature = "prover-entropy")]
 impl<H> ProverInit for JoltProverState<H>
 where
-    H: DuplexSpongeInit<U = u8>,
+    H: DuplexSpongeInit<U = u8> + ProverSponge,
 {
     fn init(session: &[u8; TAG_BYTES], statement: &(impl Encoding + ?Sized)) -> Self {
         prover_transcript::<H>(session, statement)
@@ -181,7 +188,7 @@ where
 
 impl<H, R> ProverTranscript for ProverState<H, R>
 where
-    H: DuplexSpongeInterface<U = u8>,
+    H: ProverSponge<U = u8>,
     R: DuplexSpongeInit<U = u8> + Send,
 {
     fn send<M: NargMessage + ?Sized>(&mut self, msg: &M) {
@@ -231,7 +238,7 @@ where
 #[cfg(all(feature = "prover-grinding", feature = "parallel"))]
 impl<H, R> ParallelProverTranscript for ProverState<H, R>
 where
-    H: DuplexSpongeInterface<U = u8> + Sync,
+    H: ProverSponge<U = u8> + Sync,
     R: DuplexSpongeInit<U = u8> + Send,
 {
     fn grind_parallel(&mut self, bits: u32) -> Result<(), VerificationError> {
@@ -251,7 +258,7 @@ pub(crate) fn public_grind_parallel<H, R>(
     bits: u32,
 ) -> Result<Option<u64>, VerificationError>
 where
-    H: DuplexSpongeInterface<U = u8> + Sync,
+    H: ProverSponge<U = u8> + Sync,
     R: DuplexSpongeInit<U = u8>,
 {
     public_grind_with(prover, bits, |pow, sponge| {
@@ -301,14 +308,17 @@ fn public_grind_with<H, R>(
     search: impl FnOnce(SpongePow, H) -> Option<u64>,
 ) -> Result<Option<u64>, VerificationError>
 where
-    H: DuplexSpongeInterface<U = u8>,
+    H: ProverSponge<U = u8>,
     R: DuplexSpongeInit<U = u8>,
 {
     if bits == 0 {
         return Ok(None);
     }
     let pow = SpongePow::new(bits).ok_or(VerificationError)?;
-    let nonce = search(pow, prover.duplex_sponge_state.clone()).ok_or(VerificationError)?;
+    let nonce = prover
+        .duplex_sponge_state
+        .search_pow_with(pow, search)
+        .ok_or(VerificationError)?;
     prover.check_public_grind(bits, Some(nonce))?;
     Ok(Some(nonce))
 }

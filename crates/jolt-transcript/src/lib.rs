@@ -83,8 +83,9 @@ pub use grind_bits::{
 pub use no_commitment::NoCommitment;
 #[cfg(feature = "transcript-poseidon")]
 pub use poseidon::PoseidonSponge;
+pub use pow::PowSponge;
 #[cfg(feature = "prover-grinding")]
-pub use pow::{evaluate_candidate, search, search_suffix, Candidates, PowSponge, SpongePow};
+pub use pow::{evaluate_candidate, search, search_suffix, Candidates, SpongePow};
 pub use private::PrivateChannel;
 #[cfg(all(feature = "prover-grinding", feature = "parallel"))]
 pub use prover::ParallelProverTranscript;

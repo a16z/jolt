@@ -6,7 +6,7 @@ use jolt_field::{CanonicalBytes, F8};
 use jolt_transcript::FieldTranscript;
 use jolt_transcript::{
     protocol_tag, prover_transcript, verifier_transcript, Blake2b512, BytesMsg, PoseidonSponge,
-    ProverTranscript, VerifierTranscript, MAX_POW_BITS,
+    PowSponge, ProverTranscript, VerifierTranscript, MAX_POW_BITS,
 };
 use spongefish::{instantiations::Keccak, DuplexSpongeInit, DuplexSpongeInterface};
 
@@ -200,7 +200,7 @@ fn unhex(hex: &str) -> Vec<u8> {
 /// Grinds at `bits` after a fixed prefix and checks the nonce's NARG bytes,
 /// the public nonce and the 32 bytes squeezed next against pinned values,
 /// for both the NARG and the public form of the step.
-fn golden<H: DuplexSpongeInit<U = u8>>(bits: u32, narg_nonce: &str, next: &str) {
+fn golden<H: DuplexSpongeInit<U = u8> + PowSponge>(bits: u32, narg_nonce: &str, next: &str) {
     use jolt_transcript::Transcript;
 
     let session = protocol_tag(b"jolt/pow/vectors/v1");
@@ -332,7 +332,7 @@ fn public_nonces_past_u32_are_absorbed_as_full_words() {
 
 #[test]
 fn custom_search_checks_the_native_sponge_and_resumes_after_a_match() {
-    use jolt_transcript::{evaluate_candidate, search, search_suffix, PowSponge, SpongePow};
+    use jolt_transcript::{evaluate_candidate, search, search_suffix, SpongePow};
 
     let base = prover();
     let prepared = base.duplex_sponge_state.prepare_pow();

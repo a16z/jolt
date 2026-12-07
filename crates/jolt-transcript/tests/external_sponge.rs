@@ -8,18 +8,31 @@ use jolt_transcript::{
     BytesMsg, Encoding, FieldTranscript, Keccak, ProverTranscript, RuntimePrimeChallenge,
     UniformBytes, VerifierState, VerifierTranscript, RUNTIME_PRIME_WIDE_BYTES,
 };
+#[cfg(feature = "prover-grinding")]
+use jolt_transcript::{PowSponge, SpongePow};
 use spongefish::{DuplexSpongeInit, DuplexSpongeInterface};
 
 const PERSONALIZATION: [u8; 32] = protocol_tag(b"jolt/test/personalized-keccak");
 
 #[derive(Clone)]
-struct ExternalSponge(Keccak);
+struct ExternalSponge {
+    duplex: Keccak,
+    #[cfg(feature = "prover-grinding")]
+    search: Search,
+}
+
+#[cfg(feature = "prover-grinding")]
+#[derive(Clone, Copy)]
+enum Search {
+    Default,
+    Return(u64),
+}
 
 impl DuplexSpongeInterface for ExternalSponge {
     type U = u8;
 
     fn absorb(&mut self, input: &[u8]) -> &mut Self {
-        let _ = self.0.absorb(input);
+        let _ = self.duplex.absorb(input);
         self
     }
 
@@ -30,7 +43,7 @@ impl DuplexSpongeInterface for ExternalSponge {
             target_has_atomic = "64"
         ))]
         workers::record_squeeze();
-        let _ = self.0.squeeze(output);
+        let _ = self.duplex.squeeze(output);
         self
     }
 }
@@ -39,13 +52,33 @@ impl DuplexSpongeInit for ExternalSponge {
     fn init(session_id: &[u8; 32]) -> Self {
         let mut sponge = Keccak::init(session_id);
         let _ = sponge.absorb(&PERSONALIZATION);
-        Self(sponge)
+        Self {
+            duplex: sponge,
+            #[cfg(feature = "prover-grinding")]
+            search: Search::Default,
+        }
     }
 }
 
 // SAFETY: The fixed personalization extends Keccak's session prefix. Cloning,
 // absorption, and squeezing preserve the underlying duplex behavior.
 unsafe impl UniformBytes for ExternalSponge {}
+
+// SAFETY: The underlying Keccak state and both cursors are cloned by value.
+#[cfg(feature = "prover-grinding")]
+unsafe impl PowSponge for ExternalSponge {
+    fn search_pow_with(
+        &self,
+        pow: SpongePow,
+        fallback: impl FnOnce(SpongePow, Self) -> Option<u64>,
+    ) -> Option<u64> {
+        match self.search {
+            Search::Default => fallback(pow, self.prepare_pow()),
+            // Deliberately inject a candidate to exercise live validation.
+            Search::Return(nonce) => Some(nonce),
+        }
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 struct Challenge(u32);
@@ -132,6 +165,55 @@ fn verifier_prices_work_from_each_proofs_modulus() {
         let challenge: Challenge = verifier.challenge().unwrap();
         assert!(challenge.0 < prime);
         VerifierTranscript::check_eof(verifier).unwrap();
+    }
+}
+
+// keep: (e) both public grind entry points validate a backend's nonce on the live sponge.
+#[cfg(feature = "prover-grinding")]
+#[test]
+fn public_grind_checks_the_backend_nonce() {
+    use jolt_transcript::Transcript;
+
+    let session = protocol_tag(b"jolt/backend-public-nonce-test");
+    let statement = [0x42u8; 32];
+    let bits = 4;
+    let mut stock = prover_transcript::<ExternalSponge>(&session, &statement);
+    let least = stock.public_grind(bits).unwrap().unwrap();
+    let next = stock.verifier_message::<[u8; 16]>();
+    let last = SpongePow::new(bits).unwrap().last_nonce();
+    let invalid = (0..=last)
+        .find(|&nonce| {
+            verifier_transcript::<ExternalSponge>(&session, &statement, &[])
+                .check_public_grind(bits, Some(nonce))
+                .is_err()
+        })
+        .unwrap();
+    // Find a passing predicate outside the canonical range by evaluating
+    // the same word absorb and squeeze without the range check.
+    let out_of_range = (last + 1..=2 * last)
+        .find(|&nonce| {
+            let mut verifier = verifier_transcript::<ExternalSponge>(&session, &statement, &[]);
+            verifier.append(&nonce);
+            u64::from_le_bytes(verifier.verifier_message::<[u8; 8]>()).trailing_zeros() >= bits
+        })
+        .unwrap();
+
+    for direct in [true, false] {
+        for (candidate, expected) in [(least, Some(least)), (invalid, None), (out_of_range, None)] {
+            let mut prover = prover_transcript::<ExternalSponge>(&session, &statement);
+            prover.duplex_sponge_state.search = Search::Return(candidate);
+            let result = if direct {
+                prover.public_grind(bits)
+            } else {
+                FieldTranscript::<Challenge>::grind_public_nonce(&mut prover, bits)
+            };
+            if let Some(nonce) = expected {
+                assert_eq!(result.unwrap(), Some(nonce));
+                assert_eq!(prover.verifier_message::<[u8; 16]>(), next);
+            } else {
+                assert!(result.is_err());
+            }
+        }
     }
 }
 
@@ -307,6 +389,9 @@ fn non_sync_sponge_can_send_and_grind() {
             Self(RefCell::new(ExternalSponge::init(session_id)))
         }
     }
+
+    // SAFETY: Cloning the RefCell copies its inner Keccak state and cursors.
+    unsafe impl PowSponge for LocalSponge {}
 
     let session = protocol_tag(b"jolt/local-sponge-pow-test");
     let statement = [0x42u8; 32];

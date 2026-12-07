@@ -1,5 +1,5 @@
 use jolt_transcript::{
-    protocol_tag, prover_transcript, verifier_transcript, BytesMsg, Keccak, ProverState,
+    protocol_tag, prover_transcript, verifier_transcript, BytesMsg, Keccak, PowSponge, ProverState,
     ProverTranscript, VerifierTranscript,
 };
 use spongefish::{DuplexSpongeInit, DuplexSpongeInterface, VerifierState};
@@ -65,7 +65,7 @@ pub(super) fn send_nonce<H: DuplexSpongeInterface<U = u8>>(
     );
 }
 
-fn sponge_prover<H: DuplexSpongeInit<U = u8>>() -> ProverState<H> {
+fn sponge_prover<H: DuplexSpongeInit<U = u8> + PowSponge>() -> ProverState<H> {
     let mut prover = prover_transcript::<H>(&SESSION, &INSTANCE);
     prover.send(&BytesMsg(b"before".to_vec()));
     prover
@@ -79,7 +79,7 @@ fn sponge_verifier<H: DuplexSpongeInit<U = u8>>(narg: &[u8]) -> VerifierState<'_
 
 /// Runs `check_grind` on `before ‖ nonce ‖ after` and returns the verifier's
 /// result, the bytes it squeezes next and whether the rest still verifies.
-pub(super) fn verify_nonce<H: DuplexSpongeInit<U = u8>>(
+pub(super) fn verify_nonce<H: DuplexSpongeInit<U = u8> + PowSponge>(
     prefix: &[u8],
     nonce: &[u8],
     bits: u32,
@@ -103,7 +103,7 @@ pub(super) fn verify_nonce<H: DuplexSpongeInit<U = u8>>(
 /// the honest nonce round-trips and is the least one, a larger passing nonce
 /// in range is accepted (proof bytes are not unique), and a passing nonce out
 /// of range is rejected and poisons.
-pub(super) fn sponge_checks<H: DuplexSpongeInit<U = u8>>() {
+pub(super) fn sponge_checks<H: DuplexSpongeInit<U = u8> + PowSponge>() {
     for bits in [1, 2, 9] {
         let base = sponge_prover::<H>();
         let prefix = base.narg_string().to_vec();
