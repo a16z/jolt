@@ -1,3 +1,4 @@
+use crate::FactoredExpr;
 use core::marker::PhantomData;
 
 use jolt_field::{JoltField, Ring};
@@ -8,7 +9,7 @@ use crate::protocols::jolt::geometry::booleanity::{
     booleanity_address_phase_opening, BooleanityDimensions,
 };
 use crate::protocols::jolt::{
-    BooleanityChallenge, JoltChallengeId, JoltExpr, JoltOpeningId, JoltRelationId,
+    BooleanityChallenge, JoltChallengeId, JoltExpr, JoltFactoredExpr, JoltOpeningId, JoltRelationId,
 };
 use crate::{ChallengeDrawError, InputClaims, OutputClaims, SumcheckChallenges, SymbolicSumcheck};
 
@@ -120,7 +121,7 @@ impl SymbolicSumcheck for BooleanityAddressPhase {
         JoltExpr::zero()
     }
 
-    fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
-        opening(booleanity_address_phase_opening())
+    fn output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
+        FactoredExpr::product(vec![opening(booleanity_address_phase_opening())])
     }
 }

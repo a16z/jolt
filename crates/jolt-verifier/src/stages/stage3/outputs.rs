@@ -183,7 +183,7 @@ mod tests {
     }
 
     /// Pins the stage's alias declarations: each aliased id is distinct and
-    /// referenced by its declaring member's own output `Expr` (so the batch fold
+    /// referenced by its declaring member's own output expression (so the batch fold
     /// constrains the wire cell), and each canonical source is absorbed by its
     /// source member (so the value the copy is checked against is
     /// Fiat-Shamir-bound). The point-slice identity the value-only check relies
@@ -206,7 +206,7 @@ mod tests {
         for (aliased, source) in &instruction_pairs {
             assert!(
                 instruction_expression.contains(aliased),
-                "aliased opening {aliased:?} is not referenced by the instruction-input Expr",
+                "aliased opening {aliased:?} is not referenced by the instruction-input output expression",
             );
             assert!(
                 shift_wire.contains(source),
@@ -223,7 +223,7 @@ mod tests {
         for (aliased, source) in &register_pairs {
             assert!(
                 register_expression.contains(aliased),
-                "aliased opening {aliased:?} is not referenced by the register-reduction Expr",
+                "aliased opening {aliased:?} is not referenced by the register-reduction output expression",
             );
             assert!(
                 instruction_wire.contains(source),

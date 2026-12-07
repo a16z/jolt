@@ -56,11 +56,7 @@ impl SymbolicSumcheck for BooleanityCyclePhase {
         opening(booleanity_address_phase_opening())
     }
 
-    fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
-        self.output_factored().expand()
-    }
-
-    fn output_factored<F: Ring>(&self) -> JoltFactoredExpr<F> {
+    fn output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
         booleanity_cycle_output(self.shape)
     }
 }

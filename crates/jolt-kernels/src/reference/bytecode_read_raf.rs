@@ -1,5 +1,5 @@
 //! The bytecode read+RAF checking (stage 6a) address-phase kernel — a hand
-//! kernel: the relation's output `Expr` is the bare staged
+//! kernel: the relation's output `FactoredExpr` is the bare staged
 //! `BytecodeReadRafAddrClaim` intermediate, hiding the true summand
 //!
 //! `Σ_k Σ_s γ^s · F_s(k) · Val'_s(k) + γ^{S+2} · E_trace(k) · E_expected(k)`
@@ -627,19 +627,16 @@ impl<F: JoltField> PrepareKernel<F, BytecodeReadRafCycle<F>> for ReferenceBacken
             // The packed fused stages carry the `FusedInc` opening as their
             // cycle factor: serve its dense trace column when the relation's
             // expression references it (the base expression never does).
-            for term in &relation.symbolic().output_expression::<F>().terms {
-                for factor in &term.factors {
-                    let Source::Opening(id) = factor else {
-                        continue;
-                    };
-                    if matches!(
-                        id.polynomial_id(),
-                        JoltPolynomialId::Virtual(JoltVirtualPolynomial::FusedInc)
-                    ) && !opening_tables.contains_key(id)
-                    {
-                        let _ =
-                            opening_tables.insert(*id, Polynomial::new(dense_view(witness, *id)?));
-                    }
+            for factor in relation.symbolic().output_expression::<F>().sources() {
+                let Source::Opening(id) = factor else {
+                    continue;
+                };
+                if matches!(
+                    id.polynomial_id(),
+                    JoltPolynomialId::Virtual(JoltVirtualPolynomial::FusedInc)
+                ) && !opening_tables.contains_key(id)
+                {
+                    let _ = opening_tables.insert(*id, Polynomial::new(dense_view(witness, *id)?));
                 }
             }
 
@@ -669,28 +666,26 @@ impl<F: JoltField> PrepareKernel<F, BytecodeReadRafCycle<F>> for ReferenceBacken
             );
             // The batching-challenge powers the anchor expression folds
             // under: constant tables.
-            for term in &relation.symbolic().output_expression::<F>().terms {
-                for factor in &term.factors {
-                    let Source::Derived(JoltDerivedId::BytecodeReadRaf(
-                        BytecodeReadRafPublic::ChallengePow {
-                            challenge: BytecodeReadRafChallenge::Gamma,
-                            exponent,
-                        },
-                    )) = factor
-                    else {
-                        continue;
-                    };
-                    let _ = derived_tables.insert(
-                        JoltDerivedId::from(BytecodeReadRafPublic::ChallengePow {
-                            challenge: BytecodeReadRafChallenge::Gamma,
-                            exponent: *exponent,
-                        }),
-                        Polynomial::new(vec![
-                            challenge_pow(inputs.challenges.gamma, *exponent);
-                            cycles
-                        ]),
-                    );
-                }
+            for factor in relation.symbolic().output_expression::<F>().sources() {
+                let Source::Derived(JoltDerivedId::BytecodeReadRaf(
+                    BytecodeReadRafPublic::ChallengePow {
+                        challenge: BytecodeReadRafChallenge::Gamma,
+                        exponent,
+                    },
+                )) = factor
+                else {
+                    continue;
+                };
+                let _ = derived_tables.insert(
+                    JoltDerivedId::from(BytecodeReadRafPublic::ChallengePow {
+                        challenge: BytecodeReadRafChallenge::Gamma,
+                        exponent: *exponent,
+                    }),
+                    Polynomial::new(vec![
+                        challenge_pow(inputs.challenges.gamma, *exponent);
+                        cycles
+                    ]),
+                );
             }
 
             Ok(Box::new(NaiveSumcheckProver::new(
@@ -701,7 +696,7 @@ impl<F: JoltField> PrepareKernel<F, BytecodeReadRafCycle<F>> for ReferenceBacken
             )?))
         }
 
-        // The anchor Expr omits composed publics. Sample the verifier's complete
+        // The anchor output expression omits composed publics. Sample the verifier's complete
         // relation on Boolean cycles instead of reproducing the optimized gamma
         // fold. The result is a multilinear coefficient for the RA product.
         #[cfg(feature = "field-inline")]

@@ -816,14 +816,14 @@ fn lowers_the_committed_lattice_cycle_output() {
     let relation =
         LatticeReadRafCyclePhaseCommitted::new(BytecodeReadRafDimensions::new(10, 12, 3));
     let expr = relation.output_expression::<Fr>();
-    let openings: BTreeMap<_, _> = referenced_openings([expr.clone()])
+    let openings: BTreeMap<_, _> = referenced_openings([expr.clone().expand()])
         .into_iter()
         .zip((2..).map(fr))
         .collect();
     let expected = expr.evaluate(|id| openings[id], |_| fr(3), |_| fr(7));
     let mut values = ValuesDomain::default();
     let lowered = lower_factored(
-        &relation.output_factored(),
+        &expr,
         &mut values,
         &mut ProductMemo::default(),
         &mut |id| Ok(openings[id]),
