@@ -24,7 +24,7 @@ const WIPE_CHUNK: usize = 1 << 16;
 /// time byte by byte. It derefs to a slice only, so it never reallocates and
 /// leaves an unwiped copy behind; the `Vec` it is built from should not have
 /// reallocated either.
-pub(crate) struct SecretVec<T> {
+pub struct SecretVec<T> {
     values: Vec<T>,
     /// [`wipe`] for `T`, taken where `T: Copy + Send` is known, so that
     /// neither this struct nor the generic structs that hold one need those
@@ -74,7 +74,7 @@ impl<T> Drop for SecretVec<T> {
 /// (including any padding bytes in `T`), in parallel over chunks under
 /// `parallel`: the buffers reach tens of megabytes. `T` must own no heap,
 /// which `clear` would free unwiped.
-pub(crate) fn wipe<T: Send>(values: &mut Vec<T>) {
+pub fn wipe<T: Send>(values: &mut Vec<T>) {
     values.clear();
     #[cfg(feature = "parallel")]
     values

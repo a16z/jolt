@@ -34,7 +34,7 @@ mod prove;
 pub mod r1cs;
 #[cfg(feature = "blindfold")]
 mod relaxed;
-mod secret;
+pub mod secret;
 #[cfg(feature = "blindfold")]
 mod statements;
 #[cfg(feature = "blindfold")]

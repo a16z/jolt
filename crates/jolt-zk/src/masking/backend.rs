@@ -29,8 +29,10 @@ pub type CommittedPadsWith<F, B> = (
 /// Callers recover the typed error with `downcast_ref`.
 pub type ErasedSource = Box<dyn Error + Send + Sync + 'static>;
 
-/// Why masking or a back end failed: an invariant violation or a rejected
-/// proof.
+/// Why masking or a back end failed. Every variant is an invariant violation
+/// or a rejected proof, except [`ZkError::FoldOverflow`] and
+/// [`ZkError::AttemptsExhausted`], after which the caller may rerun the whole
+/// proof with fresh randomness.
 #[derive(Debug, ThisError)]
 pub enum ZkError {
     #[error("the ZK transcript rejected a read, a challenge or a proof of work")]
@@ -69,6 +71,44 @@ pub enum ZkError {
     /// A `SumcheckError<F>`.
     #[error("masked sumcheck: {0}")]
     Sumcheck(#[source] ErasedSource),
+    /// An opaque backend error, erased so that [`ZkError`] stays independent
+    /// of external backend crates.
+    #[error("Whiteout: {0}")]
+    Whiteout(#[source] ErasedSource),
+    /// A masked opening's one-shot fold response at masked level `level` fell
+    /// outside its digit range. The proof is aborted; a rerun draws all of
+    /// its randomness fresh.
+    #[error("fold response overflowed its digit range at masked level {level}")]
+    FoldOverflow { level: u32 },
+    /// The Σ-protocol exhausted its retry budget on attempt-dependent
+    /// rejections; a fresh rerun of the whole proof may succeed.
+    #[error("sigma protocol attempts exhausted")]
+    AttemptsExhausted,
+}
+
+impl ZkError {
+    /// Whether a fresh rerun of the whole proof may succeed: a fold overflow
+    /// or exhausted Σ-protocol attempts, both independent of the witness.
+    /// Every other error is final.
+    pub fn is_rerunnable(&self) -> bool {
+        match self {
+            Self::FoldOverflow { .. } | Self::AttemptsExhausted => true,
+            Self::TranscriptRejected
+            | Self::ChallengeRejected
+            | Self::MaskedTapeExhausted
+            | Self::MaskedTapeTrailing
+            | Self::PadsExhausted { .. }
+            | Self::PadCountMismatch { .. }
+            | Self::InvalidLayout { .. }
+            | Self::OperandPadsMismatch
+            | Self::InvalidRelation { .. }
+            | Self::ClaimMismatch(_)
+            | Self::RoundWidthMismatch { .. }
+            | Self::RoundCountMismatch { .. }
+            | Self::Sumcheck(_)
+            | Self::Whiteout(_) => false,
+        }
+    }
 }
 
 impl From<VerificationError> for ZkError {
