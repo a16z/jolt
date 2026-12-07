@@ -994,12 +994,12 @@ impl<F: JoltField> BytecodeReadRafCycle<F> {
 /// INVARIANT: this impl anchors `Symbolic` on the *committed* cycle symbolic for
 /// both variants. That is sound because the two symbolics share `Inputs` /
 /// `Outputs` / `rounds` / `degree` / `input_expression` (they differ only in the
-/// `Challenges` type name and the output `Expr`), and every method that touches
-/// the differing halves — `expected_output` (output `Expr`) and
+/// `Challenges` type name and the output expression), and every method that touches
+/// the differing halves — `expected_output` (output expression) and
 /// `derive_opening_points` — is overridden to dispatch per variant, converting
 /// the anchor's `Challenges` into the full variant's. It stays sound only while
 /// those overrides stand and the batch keeps `no_output_shape` (the
-/// committed output `Expr` references the staged `BytecodeValClaim` openings,
+/// committed output expression references the staged `BytecodeValClaim` openings,
 /// which the full mode never produces).
 impl<F: JoltField> ConcreteSumcheck<F> for BytecodeReadRafCycle<F> {
     type Symbolic = CycleSymbolicCommitted;

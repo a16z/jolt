@@ -110,11 +110,7 @@ impl SymbolicSumcheck for ClaimReduction {
         input
     }
 
-    fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
-        self.output_factored().expand()
-    }
-
-    fn output_factored<F: Ring>(&self) -> JoltFactoredExpr<F> {
+    fn output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
         let mut output = FactoredExpr::zero();
 
         for (i, polynomial) in self.shape.layout.polynomials().enumerate() {
