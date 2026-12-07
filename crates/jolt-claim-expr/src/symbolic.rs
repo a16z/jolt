@@ -72,8 +72,13 @@ pub trait SymbolicSumcheck {
         &self,
     ) -> FactoredExpr<F, Self::OpeningId, Self::DerivedId, Self::ChallengeId>;
 
-    /// The distinct opening ids referenced by the factors of
+    /// The distinct opening ids visited by
+    /// [`FactoredExpr::sources`](FactoredExpr::sources) on
     /// [`output_expression`](Self::output_expression).
+    ///
+    /// Structurally dead products (a zero outer coefficient or an empty factor)
+    /// contribute no ids; live factors that evaluate to zero at runtime still
+    /// retain their ids.
     ///
     /// This is only the expression-referenced opening set, not necessarily the
     /// full wire set absorbed into the transcript. Relations that emit extra

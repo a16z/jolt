@@ -122,22 +122,59 @@ impl<F: Ring, O, P, C> FactoredExpr<F, O, P, C> {
         ChallengeValue: FnMut(&C) -> Result<F, Error>,
         DerivedValue: FnMut(&P) -> Result<F, Error>,
     {
-        let mut result = F::zero();
+        let mut result: Option<F> = None;
+        let eval_factor = |factor: &Expr<F, O, P, C>,
+                           resolve_opening: &mut OpeningValue,
+                           resolve_challenge: &mut ChallengeValue,
+                           resolve_derived: &mut DerivedValue|
+         -> Result<F, Error> {
+            // Fast path unit-coefficient single-source factors (such as
+            // those produced by `From<Expr>`) to avoid multiplying by 1
+            // and adding to 0 in hot prover kernels.
+            if let [inner] = factor.terms.as_slice() {
+                if inner.coefficient.is_one() {
+                    match inner.factors.as_slice() {
+                        [Source::Opening(id)] => return resolve_opening(id),
+                        [Source::Challenge(id)] => return resolve_challenge(id),
+                        [Source::Derived(id)] => return resolve_derived(id),
+                        _ => {}
+                    }
+                }
+            }
+            factor.try_evaluate(resolve_opening, resolve_challenge, resolve_derived)
+        };
         for term in &self.terms {
             if term.is_structurally_zero() {
                 continue;
             }
-            let mut value = term.coefficient;
-            for factor in &term.factors {
-                value *= factor.try_evaluate(
+            let mut factors = term.factors.iter();
+            let mut value = if term.coefficient.is_one() {
+                match factors.next() {
+                    Some(first) => eval_factor(
+                        first,
+                        &mut resolve_opening,
+                        &mut resolve_challenge,
+                        &mut resolve_derived,
+                    )?,
+                    None => term.coefficient,
+                }
+            } else {
+                term.coefficient
+            };
+            for factor in factors {
+                value *= eval_factor(
+                    factor,
                     &mut resolve_opening,
                     &mut resolve_challenge,
                     &mut resolve_derived,
                 )?;
             }
-            result += value;
+            match &mut result {
+                Some(acc) => *acc += value,
+                None => result = Some(value),
+            }
         }
-        Ok(result)
+        Ok(result.unwrap_or_else(F::zero))
     }
 
     /// Rewrites every id, factor by factor.
@@ -374,5 +411,36 @@ mod tests {
             converted.expand().try_evaluate(missing_a, public, public),
             Ok(Fr::zero())
         );
+    }
+
+    #[test]
+    fn evaluates_unit_singleton_and_constant_fast_paths_identically_to_expand() {
+        let cases: Vec<FactoredExpr<Fr, Opening, u8, u8>> = vec![
+            FactoredExpr::product(vec![]),
+            FactoredExpr::product(vec![]).scale(Fr::from_u64(5)),
+            FactoredExpr::from(derived(1u8) * opening(Opening::A)),
+            FactoredExpr::from(challenge(2u8) * opening(Opening::B) * derived(3u8)),
+            FactoredExpr::product(vec![
+                Expr::constant(Fr::from_u64(4)) * opening(Opening::A),
+                opening(Opening::B) * opening(Opening::C),
+            ])
+            .scale(Fr::from_u64(7)),
+            FactoredExpr::from(opening(Opening::A))
+                + FactoredExpr::product(vec![])
+                + FactoredExpr::from(opening(Opening::B) * challenge(2u8)),
+        ];
+        for expr in cases {
+            let direct = expr.evaluate(
+                opening_value,
+                |c| Fr::from_u64(*c as u64 + 11),
+                |d| Fr::from_u64(*d as u64 + 17),
+            );
+            let expanded = expr.expand().evaluate(
+                opening_value,
+                |c| Fr::from_u64(*c as u64 + 11),
+                |d| Fr::from_u64(*d as u64 + 17),
+            );
+            assert_eq!(direct, expanded);
+        }
     }
 }
