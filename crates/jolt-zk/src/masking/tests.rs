@@ -4,16 +4,18 @@
 //! instance changing any one masked value breaks some row.
 #![cfg(feature = "masking-prover")]
 
+use std::cell::Cell;
+
 use jolt_claim_expr::{challenge, constant, opening, Expr, FactoredExpr, Source};
 use jolt_field::{Field, Fr, Ring};
 use jolt_poly::UnivariatePoly;
 use jolt_sumcheck::{
     receive_masked_rounds, BatchedMaskedRounds, DegreeSchedule, MaskedRound, MemberDegrees,
-    PadSlots, RoundWire, SumcheckDomain, SumcheckDomainSpec, SumcheckRecorder,
+    PadSlots, RoundWire, SumcheckDomain, SumcheckDomainSpec, SumcheckError, SumcheckRecorder,
 };
 use jolt_transcript::{
     protocol_tag, prover_transcript, verifier_transcript, Blake2b512, BytesMsg, ClaimDomain,
-    TAG_BYTES,
+    FieldTranscript, Transcript, TAG_BYTES,
 };
 use rand_chacha::ChaCha20Rng;
 use rand_core::{RngCore, SeedableRng};
@@ -84,6 +86,46 @@ fn uniskip_input() -> Fr {
         .zip(&weights)
         .map(|(c, w)| *c * *w)
         .sum()
+}
+
+#[test]
+fn masked_uniskip_requires_a_positive_degree_bound() {
+    let layout = PadLayout::new(3, 0).unwrap();
+    let mut pads = CommittedPads::new(layout, vec![fr(11); 3], ()).unwrap();
+    let mut tape = MaskedMessages::default();
+    let mut transcript = prover_transcript::<Blake2b512>(&PROTOCOL, &BytesMsg(LABEL));
+    let poly = UnivariatePoly::new(vec![fr(7)]);
+    let input_claim = fr(21);
+    assert!(matches!(
+        prove_uniskip_masked(
+            &mut pads,
+            &mut tape,
+            &poly,
+            input_claim,
+            0,
+            UNISKIP_DOMAIN,
+            &mut transcript,
+        ),
+        Err(SumcheckError::ZeroBatchDegree {
+            max_num_vars: 1,
+            round: 0,
+        })
+    ));
+    assert!(tape.values.is_empty());
+    assert!(tape.nonces.is_empty());
+
+    let result = prove_uniskip_masked(
+        &mut pads,
+        &mut tape,
+        &poly,
+        input_claim,
+        1,
+        UNISKIP_DOMAIN,
+        &mut transcript,
+    )
+    .unwrap();
+    assert_eq!(result.output_claim, fr(7));
+    pads.finish().unwrap();
 }
 
 fn layout() -> PadLayout {
@@ -212,7 +254,7 @@ fn replay(tape: &MaskedMessages<Fr>) -> Result<Received, ZkError> {
     let batch = BatchedMaskedRounds::try_new(rounds, vec![fr(1)], degrees, wire)?;
     let (claims, slots) = channel.receive_private(2)?;
     let (auxiliary, auxiliary_slots) = channel.receive_private(auxiliary_len)?;
-    session.finish()?;
+    let _finished = session.finish()?;
     Ok(Received {
         uniskip,
         uniskip_claim: (uniskip_claim[0], uniskip_slot.start),
@@ -239,6 +281,89 @@ fn proof_boundary_rejects_an_inexact_tape() {
     let _ = tape.values.pop();
     tape.nonces.push(0);
     assert!(matches!(replay(&tape), Err(ZkError::MaskedTapeTrailing)));
+}
+
+struct TestBackend;
+
+impl ZkBackend<Fr> for TestBackend {
+    type Setup = Cell<bool>;
+    type PadCommitment = BytesMsg<&'static [u8]>;
+    type ResidualCommitment = ();
+    type Proof = ();
+
+    fn receive_pad_commitment<T: Transcript>(
+        _: &Self::Setup,
+        layout: &PadLayout,
+        commitment: Self::PadCommitment,
+        transcript: &mut T,
+    ) -> Result<CommittedPadsView<Self::PadCommitment>, ZkError> {
+        Ok(CommittedPadsView::receive(
+            layout.clone(),
+            commitment,
+            transcript,
+        ))
+    }
+
+    fn verify_residual<T: FieldTranscript<Fr>>(
+        called: &Self::Setup,
+        _: &ResidualRelation<Fr>,
+        _: &FinishedMaskedSession<Self::PadCommitment>,
+        (): &Self::ResidualCommitment,
+        (): &Self::Proof,
+        _: &mut T,
+    ) -> Result<(), ZkError> {
+        called.set(true);
+        Ok(())
+    }
+}
+
+#[test]
+fn backend_verify_rejects_unused_pads_and_trailing_tape_before_residual_verification() {
+    let layout = PadLayout::new(1, 0).unwrap();
+    let relation = ResidualRelation::new(layout.clone(), 0);
+    let verify = |tape: MaskedMessages<Fr>, read_len| {
+        let called = Cell::new(false);
+        let mut transcript = verifier_transcript::<Blake2b512>(&PROTOCOL, &BytesMsg(LABEL), &[]);
+        let view = TestBackend::receive_pad_commitment(
+            &called,
+            &layout,
+            BytesMsg(b"pads"),
+            &mut transcript,
+        )?;
+        let mut session = MaskedSession::new(view, MaskedReader::new(&tape));
+        let _received = session.channel(&mut transcript).receive_private(read_len)?;
+        let result = TestBackend::verify(&called, &relation, session, &(), &(), &mut transcript);
+        assert!(!called.get());
+        result
+    };
+
+    assert!(matches!(
+        verify(MaskedMessages::default(), 0),
+        Err(ZkError::PadCountMismatch {
+            scheduled: 1,
+            used: 0
+        })
+    ));
+    assert!(matches!(
+        verify(
+            MaskedMessages {
+                values: vec![fr(1), fr(2)],
+                nonces: vec![]
+            },
+            1
+        ),
+        Err(ZkError::MaskedTapeTrailing)
+    ));
+    assert!(matches!(
+        verify(
+            MaskedMessages {
+                values: vec![fr(1)],
+                nonces: vec![0]
+            },
+            1
+        ),
+        Err(ZkError::MaskedTapeTrailing)
+    ));
 }
 
 fn relation(received: &Received, claimed_sum: Fr) -> ResidualRelation<Fr> {
@@ -791,6 +916,55 @@ fn pad_exhaustion_is_an_error() {
     ));
 }
 
+#[test]
+fn scheduled_verifier_read_checks_pad_capacity_before_changing_transcript() {
+    let schedule = DegreeSchedule::uniform(1, DEGREE);
+    let layout = PadLayout::new(DEGREE - 1, 0).unwrap();
+    let tape = MaskedMessages {
+        values: vec![fr(1); DEGREE],
+        nonces: vec![],
+    };
+    let mut session =
+        MaskedSession::new(CommittedPadsView::new(layout, ()), MaskedReader::new(&tape));
+    let mut transcript = verifier_transcript::<Blake2b512>(&PROTOCOL, &BytesMsg(LABEL), &[]);
+    let mut untouched = verifier_transcript::<Blake2b512>(&PROTOCOL, &BytesMsg(LABEL), &[]);
+    assert!(matches!(
+        receive_masked_rounds(
+            &schedule,
+            RoundWire::Compressed,
+            &mut session.channel(&mut transcript)
+        ),
+        Err(ZkError::PadsExhausted {
+            requested: DEGREE,
+            remaining: 1
+        })
+    ));
+    assert_eq!(
+        FieldTranscript::<Fr>::challenge(&mut transcript).unwrap(),
+        FieldTranscript::<Fr>::challenge(&mut untouched).unwrap(),
+    );
+}
+
+#[test]
+fn rejected_product_leaves_the_auxiliary_slot_unused() {
+    let layout = PadLayout::new(1, 1).unwrap();
+    let mut relation = ResidualRelation::new(layout.clone(), 0);
+    let auxiliary = [fr(3)];
+    let mut rows = RowsDomain::new(&mut relation, &auxiliary, auxiliary_slots(&layout)).unwrap();
+    let constant = rows.constant(fr(1));
+    assert!(matches!(
+        rows.product(constant.clone(), constant),
+        Err(ZkError::InvalidRelation { .. })
+    ));
+    assert!(matches!(
+        rows.finish(),
+        Err(ZkError::PadCountMismatch {
+            scheduled: 1,
+            used: 0
+        })
+    ));
+}
+
 mod claim_checks {
     //! `product_into` and `check_zero` in every domain, on Akita's stage-1
     //! leaf check as Akita `specs/whiteout-akita.md` §4.4 lowers it:
@@ -1110,7 +1284,7 @@ mod single_instance {
                 RoundWire::Full,
                 &mut session.channel(&mut transcript),
             )?;
-            session.finish()?;
+            let _finished = session.finish()?;
             Ok::<_, ZkError>(
                 rounds
                     .into_iter()
@@ -1121,6 +1295,16 @@ mod single_instance {
         assert_eq!(replay(&tape).unwrap(), expected);
         let _ = tape.nonces.pop();
         assert!(matches!(replay(&tape), Err(ZkError::MaskedTapeExhausted)));
+
+        tape.nonces.push(u64::MAX);
+        let error = replay(&tape).unwrap_err();
+        assert!(matches!(
+            error,
+            ZkError::Sumcheck(source) if matches!(
+                source.downcast_ref::<SumcheckError<Fp>>(),
+                Some(SumcheckError::ProofOfWorkRejected { round: 1 })
+            )
+        ));
     }
 
     /// An extension element takes one pad per base coordinate, in the order

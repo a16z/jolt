@@ -85,9 +85,10 @@ own receives count the base slots, and the residual lowering in shape mode
 (below) counts the auxiliary slots. No value it reads changes either count, so
 the schedule's only owner is the masked verifier. Both roles call it; the
 prover computes it once, commits the pads on it, and its relation replay
-reuses it (`replay_stages`). The final `cursor == num_pads` check is a
-release check in `BlindFold::verify` (and `CommittedPads::finish` on the
-prover side): a proof that leaves scheduled pads unused is rejected.
+reuses it (`replay_stages`). `ZkBackend::verify` finishes the masked session
+before verifying the residual proof. The session rejects unused pads, unread
+masked values, and unread nonces. On the prover side, `CommittedPads::finish`
+checks that every scheduled pad was used.
 Soundness rests on the lowering emitting a row for every clear check.
 
 Pads are base-field coordinates: an extension element at slot `s` takes
@@ -114,8 +115,9 @@ the same position. A back end calls them from
 `ZkBackendProver::commit_pads` and `ZkBackend::receive_pad_commitment`. The prover's masking
 `SumcheckRecorder` owns `&mut CommittedPads`, and the prover's other private
 sends (uni-skip, stage 4's staged openings, the auxiliary block) go through
-`CommittedPads::send`, which returns the masked values it sent. For
-protocols written once over both roles' channels (the single-instance
+`CommittedPads::send`, which appends the masked values to the tape and
+returns their `PadSlots` span. For protocols written once over both roles'
+channels (the single-instance
 drivers `prove_single_with` and `visit_single_rounds`, Akita's masked
 levels), `CommittedPads::channel` gives the prover's masked channel,
 `MaskedProver`, which implements `ProverRoundChannel`. A pad vector has

@@ -25,7 +25,9 @@ mod tests;
 #[cfg(feature = "masking-prover")]
 pub use backend::{CommittedPadsWith, ZkBackendProver};
 pub use backend::{ErasedSource, ZkBackend, ZkError};
-pub use channels::{MaskedProver, MaskedReader, MaskedSession, MaskedVerifier};
+pub use channels::{
+    FinishedMaskedSession, MaskedProver, MaskedReader, MaskedSession, MaskedVerifier,
+};
 pub use lowering::{
     lower_factored, sumcheck_rows, LoweringDomain, OperandShapeDomain, ProductMemo, ProductSum,
     RoundFormat, RowsDomain, ValuesDomain,

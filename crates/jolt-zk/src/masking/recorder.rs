@@ -3,8 +3,9 @@
 use jolt_field::Field;
 use jolt_poly::UnivariatePoly;
 use jolt_sumcheck::{
-    check_uniskip_round, compressed_wire, padded_coefficients, CompressedSumcheckProof, PadSlots,
-    ProverRoundChannel, RecordedSumcheck, SumcheckError, SumcheckRecorder,
+    check_uniskip_round, compressed_wire, padded_coefficients, CompressedSumcheckProof,
+    DegreeSchedule, PadSlots, ProverRoundChannel, RecordedSumcheck, SumcheckError,
+    SumcheckRecorder,
 };
 use jolt_transcript::{Encoding, FieldTranscript, ProverTranscript, Transcript};
 
@@ -137,8 +138,8 @@ pub struct MaskedUniskip<F> {
 ///
 /// # Errors
 ///
-/// A round that fails its self-check, exhausted pads, or a failed nonce
-/// search.
+/// An invalid degree bound, a round that fails its self-check, exhausted
+/// pads, or a failed nonce search.
 pub fn prove_uniskip_masked<F, O, T>(
     pads: &mut CommittedPads<F, O>,
     tape: &mut MaskedMessages<F>,
@@ -152,6 +153,7 @@ where
     F: Field + Encoding + 'static,
     T: FieldTranscript<F> + ProverTranscript,
 {
+    DegreeSchedule::uniform(1, degree).validate::<F>()?;
     check_uniskip_round(round_poly, input_claim, degree, domain_size)?;
     let coefficients = padded_coefficients(round_poly, degree)?;
     let mut channel = pads.channel(tape, transcript);

@@ -14,7 +14,7 @@ use thiserror::Error as ThisError;
 
 #[cfg(feature = "masking-prover")]
 use super::CommittedPads;
-use super::{CommittedPadsView, PadLayout, ResidualRelation};
+use super::{CommittedPadsView, FinishedMaskedSession, MaskedSession, PadLayout, ResidualRelation};
 
 /// What [`ZkBackendProver::commit_pads`] returns: the prover's pads and the
 /// commitment the proof carries.
@@ -126,43 +126,45 @@ pub trait ZkBackend<F> {
         transcript: &mut T,
     ) -> Result<CommittedPadsView<Self::PadCommitment>, ZkError>;
 
-    /// Verifies `proof` of the residual relation over the pad commitment,
-    /// after [`verify`](Self::verify) checked that `relation` and `pads`
-    /// share one layout. Callers use `verify`.
+    /// Verifies `proof` of the residual relation over the pad commitment.
+    /// Callers use [`verify`](Self::verify) to also check layout equality.
     ///
     /// # Errors
     ///
-    /// Unused pads or a rejected proof.
+    /// A rejected proof.
     fn verify_residual<T: FieldTranscript<F>>(
         setup: &Self::Setup,
         relation: &ResidualRelation<F>,
-        pads: &CommittedPadsView<Self::PadCommitment>,
+        session: &FinishedMaskedSession<Self::PadCommitment>,
         residual: &Self::ResidualCommitment,
         proof: &Self::Proof,
         transcript: &mut T,
     ) -> Result<(), ZkError>;
 
-    /// Verifies `proof` of the residual relation over the pad commitment.
+    /// Checks the layout and finishes `session` before verifying the residual proof.
     ///
     /// # Errors
     ///
-    /// [`ZkError::InvalidLayout`] if the relation's layout differs from the
-    /// committed one, then as [`verify_residual`](Self::verify_residual).
+    /// [`ZkError::InvalidLayout`] if the layouts differ. Propagates errors from
+    /// [`MaskedSession::finish`] and [`verify_residual`](Self::verify_residual).
     fn verify<T: FieldTranscript<F>>(
         setup: &Self::Setup,
         relation: &ResidualRelation<F>,
-        pads: &CommittedPadsView<Self::PadCommitment>,
+        session: MaskedSession<'_, F, Self::PadCommitment>,
         residual: &Self::ResidualCommitment,
         proof: &Self::Proof,
         transcript: &mut T,
-    ) -> Result<(), ZkError> {
-        if relation.layout != *pads.layout() {
+    ) -> Result<(), ZkError>
+    where
+        F: Field,
+    {
+        if relation.layout != *session.pads.layout() {
             return Err(ZkError::InvalidLayout {
                 reason: "the relation's pad layout differs from the committed one",
             });
         }
-        pads.finish()?;
-        Self::verify_residual(setup, relation, pads, residual, proof, transcript)
+        let session = session.finish()?;
+        Self::verify_residual(setup, relation, &session, residual, proof, transcript)
     }
 }
 

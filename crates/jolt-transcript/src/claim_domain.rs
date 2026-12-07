@@ -18,11 +18,10 @@ use jolt_field::Field;
 ///
 /// Implementations must allocate auxiliary slots
 /// ([`define_auxiliary`](Self::define_auxiliary), [`product`](Self::product))
-/// from a formula's structure alone, never from values, so that every domain
-/// running one formula allocates the same slots in the same order, and must
-/// reject an `x` operand that is not a single slot. [`ClearDomain`] does not
-/// enforce either rule: it has no slots and only compares field values, so a
-/// formula that breaks them still passes there.
+/// from a formula's structure alone so that every domain with slots allocates
+/// them in the same order for a given formula. The backend's `MaskedSlot`
+/// rule requires each first product operand to be a single slot. Its `Affine`
+/// rule accepts affine forms. [`ClearDomain`] compares field values directly.
 pub trait ClaimDomain<F> {
     /// One value of the domain.
     type Value: Clone;
@@ -45,12 +44,12 @@ pub trait ClaimDomain<F> {
     /// The domain's error if no slot is left.
     fn define_auxiliary(&mut self, value: Self::Value) -> Result<Self::Value, Self::Error>;
 
-    /// A new auxiliary slot holding `x · y`, where `x` is a single masked or
-    /// auxiliary slot; returns the slot.
+    /// Allocates and returns a new auxiliary slot holding `x · y`. The
+    /// backend's operand rule determines which forms `x` can take.
     ///
     /// # Errors
     ///
-    /// The domain's error if `x` is not a single slot or no slot is left.
+    /// The domain's error if `x` violates the operand rule or no slot is left.
     fn product(&mut self, x: Self::Value, y: Self::Value) -> Result<Self::Value, Self::Error>;
 
     /// The check `x · y = target`, with no new slot: the product lands on an
@@ -78,7 +77,7 @@ pub trait ClaimDomain<F> {
     /// # Errors
     ///
     /// The domain's error if the check fails where it is evaluated or an
-    /// `x_k` is not a single slot.
+    /// `x_k` violates the operand rule.
     fn products_into(
         &mut self,
         first: (Self::Value, Self::Value),

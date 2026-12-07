@@ -309,8 +309,20 @@ impl<'m, F: Field, C> MaskedSession<'m, F, C> {
     /// # Errors
     ///
     /// [`ZkError::PadCountMismatch`] or [`ZkError::MaskedTapeTrailing`].
-    pub fn finish(&self) -> Result<(), ZkError> {
+    pub fn finish(self) -> Result<FinishedMaskedSession<C>, ZkError> {
         self.pads.finish()?;
-        self.tape.finish()
+        self.tape.finish()?;
+        Ok(FinishedMaskedSession { pads: self.pads })
+    }
+}
+
+/// The pad commitment after [`MaskedSession::finish`] checks both cursors.
+pub struct FinishedMaskedSession<C> {
+    pads: CommittedPadsView<C>,
+}
+
+impl<C> FinishedMaskedSession<C> {
+    pub fn pads(&self) -> &CommittedPadsView<C> {
+        &self.pads
     }
 }

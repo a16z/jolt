@@ -376,8 +376,13 @@ impl<F: Field> ClaimDomain<F> for RowsDomain<'_, F> {
     }
 
     fn product(&mut self, x: AffineRow<F>, y: AffineRow<F>) -> Result<AffineRow<F>, ZkError> {
+        let x = self.operand(x)?;
         let z = self.next_slot()?;
-        self.product_into(x, y, z.clone())?;
+        self.relation.products.push(ProductRow {
+            first: ProductPair { x, y },
+            rest: Vec::new(),
+            z: z.clone(),
+        });
         Ok(z)
     }
 
