@@ -5,8 +5,8 @@
 
 use jolt_field::{CanonicalBytes, CanonicalEncoding, Fr, Ring};
 use jolt_transcript::{
-    protocol_tag, prover_transcript, verifier_transcript, Blake2b512, BytesMsg, FieldTranscript,
-    ProverTranscript, VerifierState, TAG_BYTES,
+    protocol_tag, prover_transcript, verifier_transcript, Blake2b512, BytesMsg, ClaimDomain,
+    FieldTranscript, ProverTranscript, VerifierState, TAG_BYTES,
 };
 use jolt_zk::masking::opening::{
     MaskedGroupClaim, MaskedGroupOpening, MaskedOpeningShape, PadPayload,
@@ -22,7 +22,9 @@ const WORD_LEN: usize = 32;
 
 struct StubOpening;
 
-struct VerifiedPrefix;
+struct VerifiedPrefix {
+    expected_auxiliary: usize,
+}
 
 impl MaskedGroupOpening<Fr> for StubOpening {
     type Sponge = Blake2b512;
@@ -52,28 +54,45 @@ impl MaskedGroupOpening<Fr> for StubOpening {
     }
 
     fn verify_masked<P>(
-        _shape: &Self::Shape,
+        shape: &Self::Shape,
         _groups: Vec<MaskedGroupClaim<Fr, Self::GroupCommitment>>,
         _pads: &mut CommittedPadsView<P>,
         _transcript: &mut VerifierState<'_, Self::Sponge>,
     ) -> Result<Self::Prefix, ZkError> {
-        Ok(VerifiedPrefix)
+        Ok(VerifiedPrefix {
+            expected_auxiliary: *shape,
+        })
     }
 
     fn count_masked(
-        _shape: &Self::Shape,
+        shape: &Self::Shape,
         _groups: Vec<MaskedGroupClaim<Fr, Self::GroupCommitment>>,
         view: &mut CommittedPadsView<()>,
         _transcript: &mut VerifierState<'_, Self::Sponge>,
     ) -> Result<OperandShapeDomain, ZkError> {
-        Ok(OperandShapeDomain::new(view.used()))
+        let mut domain = OperandShapeDomain::new(view.used());
+        for _ in 0..*shape {
+            let _ = <OperandShapeDomain as ClaimDomain<Fr>>::define_auxiliary(&mut domain, None)?;
+        }
+        Ok(domain)
     }
 
     fn append_prefix_rows(
-        _prefix: &Self::Prefix,
-        _masked_auxiliary: &[Fr],
-        _relation: &mut ResidualRelation<Fr>,
+        prefix: &Self::Prefix,
+        masked_auxiliary: &[Fr],
+        relation: &mut ResidualRelation<Fr>,
     ) -> Result<(), ZkError> {
+        if masked_auxiliary.len() != prefix.expected_auxiliary {
+            return Err(ZkError::PadCountMismatch {
+                scheduled: prefix.expected_auxiliary,
+                used: masked_auxiliary.len(),
+            });
+        }
+        if masked_auxiliary.len() > relation.layout.auxiliary.len() {
+            return Err(ZkError::InvalidLayout {
+                reason: "masked auxiliary slice extends past layout auxiliary range",
+            });
+        }
         Ok(())
     }
 
@@ -145,30 +164,47 @@ fn external_opening_transfers_pad_payload_without_duplicate_absorb() {
     let reference_challenge: Fr = reference.challenge().unwrap();
     assert_eq!(verifier_challenge, reference_challenge);
 
-    let zero_layout = PadLayout::new(0, 0).unwrap();
-    let empty_messages = MaskedMessages::<Fr>::default();
+    // Exercise a nonempty Akita leading auxiliary block (2 slots) followed by a
+    // nonempty Jolt trailing auxiliary block (1 slot), preserving the split
+    // via `OperandShapeDomain::auxiliary_count()` before extending the domain.
     let mut counting_view = CommittedPadsView::counting();
     let mut counting_transcript =
         verifier_transcript::<Blake2b512>(&PROTOCOL, &BytesMsg(LABEL), &[]);
-    let counted_domain =
+    let mut counted_domain =
         StubOpening::count_masked(&2, Vec::new(), &mut counting_view, &mut counting_transcript)
             .unwrap();
-    assert_eq!(counted_domain.layout().unwrap(), zero_layout);
+    let akita_aux_count = counted_domain.auxiliary_count();
+    assert_eq!(akita_aux_count, 2);
+    let _jolt_aux_slot =
+        <OperandShapeDomain as ClaimDomain<Fr>>::define_auxiliary(&mut counted_domain, None)
+            .unwrap();
+    assert_eq!(counted_domain.auxiliary_count(), 3);
+    let combined_layout = counted_domain.layout().unwrap();
+    assert_eq!(combined_layout, PadLayout::new(0, 3).unwrap());
 
+    let aux_messages = MaskedMessages {
+        values: vec![Fr::from_u64(1), Fr::from_u64(2), Fr::from_u64(3)],
+        nonces: Vec::new(),
+    };
     let mut verifier_tail =
         verifier_transcript::<Blake2b512>(&PROTOCOL, &BytesMsg(LABEL), prover.narg_string());
     let mut tail_view = StubOpening::receive_pads(
         &payload.payload.len(),
-        zero_layout.clone(),
+        combined_layout.clone(),
         &mut verifier_tail,
     )
     .unwrap();
     let prefix =
         StubOpening::verify_masked(&2, Vec::new(), &mut tail_view, &mut verifier_tail).unwrap();
-    let finished = MaskedSession::new(tail_view, MaskedReader::new(&empty_messages))
-        .finish()
+    let mut session = MaskedSession::new(tail_view, MaskedReader::new(&aux_messages));
+    let (all_aux, _aux_slots) = session
+        .channel(&mut verifier_tail)
+        .receive_private(combined_layout.auxiliary.len())
         .unwrap();
-    let matching_relation = ResidualRelation::new(zero_layout, 0);
+    let finished = session.finish().unwrap();
+    let mut matching_relation = ResidualRelation::new(combined_layout, 0);
+    StubOpening::append_prefix_rows(&prefix, &all_aux[..akita_aux_count], &mut matching_relation)
+        .unwrap();
     StubOpening::verify_tail(
         &2,
         &prefix,

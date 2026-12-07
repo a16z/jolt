@@ -125,10 +125,15 @@ pub trait MaskedGroupOpening<F: Field> {
     ///
     /// Unlike [`Self::verify_masked`], this method skips proof-dependent checks
     /// and returns only [`OperandShapeDomain`] rather than [`Self::Prefix`], so
-    /// a counting replay cannot be passed to [`Self::append_prefix_rows`] or
-    /// [`Self::verify_tail`]. It still runs the opening's public structural and
-    /// affine checks, so malformed inputs or mismatched public coefficients are
-    /// rejected rather than ignored.
+    /// generic callers cannot pass a counting replay to
+    /// [`Self::append_prefix_rows`] or [`Self::verify_tail`] (and concrete
+    /// backends must choose a distinct verified-prefix type rather than
+    /// aliasing `Prefix = OperandShapeDomain`). Callers can read
+    /// [`OperandShapeDomain::auxiliary_count`] before extending the domain with
+    /// Jolt's trailing slots to record the split passed to
+    /// [`Self::append_prefix_rows`]. It still runs the opening's public
+    /// structural and affine checks, so malformed inputs or mismatched public
+    /// coefficients are rejected rather than ignored.
     ///
     /// # Errors
     ///
