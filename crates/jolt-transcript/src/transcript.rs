@@ -1,11 +1,18 @@
 //! The operations the prover's and verifier's spongefish states share.
 //!
 //! [`Transcript`] absorbs public messages and checks proof-of-work nonces;
-//! [`FieldTranscript`] draws field challenges. Both are implemented on
-//! spongefish's [`ProverState`] and [`VerifierState`] from sealed
-//! sponge operations, so every method has one implementation that the two
-//! sides run alike. The traits are sealed: a transcript that drew challenges
-//! some other way would void the codecs' bounds.
+//! [`FieldTranscript`] draws field challenges. Both are implemented from sealed
+//! sponge operations on spongefish's [`ProverState`] and [`VerifierState`] (so
+//! every method has one implementation that the two sides run alike), on the
+//! production layout-replay [`ShapeTranscript`](crate::ShapeTranscript) (whose
+//! `require` always succeeds and whose [`FieldTranscript::CHALLENGE_SET`] is
+//! saturated to `2^256`), and on the test-only `ScriptedTranscript`.
+//! [`CheckedTranscript`] is the sealed marker that carries the "checks
+//! enforced" guarantee: `ShapeTranscript` does not implement it, so checked
+//! verifiers require `CheckedTranscript` (directly or through
+//! [`VerifierTranscript`](crate::VerifierTranscript) /
+//! [`VerifierInit`](crate::VerifierInit)). The traits are sealed: a transcript
+//! that drew challenges some other way would void the codecs' bounds.
 //!
 //! A public message is absorbed by both sides and writes no proof bytes. A
 //! protocol whose proof is a serialized structure absorbs each field it reads
@@ -165,9 +172,9 @@ impl<T: Sealed + ?Sized> Transcript for T {}
 /// Sealed. [`ShapeTranscript`](crate::ShapeTranscript) does not implement it
 /// because shape replay bypasses `require` checks. The
 /// [`VerifierInit`](crate::VerifierInit)-bound Jolt verifiers,
-/// `SpartanKey::verify`, and `BlindFoldProtocol::verify` require
-/// `CheckedTranscript` (directly or through
-/// [`VerifierTranscript`](crate::VerifierTranscript) /
+/// `SpartanKey::verify`, `BlindFoldProtocol::verify`, and `ZkBackend::verify` /
+/// `ZkBackend::verify_residual` require `CheckedTranscript` (directly or
+/// through [`VerifierTranscript`](crate::VerifierTranscript) /
 /// [`VerifierInit`](crate::VerifierInit)) and reject `ShapeTranscript` at
 /// compile time.
 pub trait CheckedTranscript: Transcript {}

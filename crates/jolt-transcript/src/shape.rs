@@ -26,8 +26,9 @@ use crate::{
 /// It has no NARG string and does not implement
 /// [`CheckedTranscript`](crate::CheckedTranscript) (or any role trait that
 /// implies it), so the [`VerifierInit`](crate::VerifierInit)-bound Jolt
-/// verifiers, `SpartanKey::verify`, and `BlindFoldProtocol::verify` reject it
-/// at compile time.
+/// verifiers, `SpartanKey::verify`, `BlindFoldProtocol::verify`, and
+/// `ZkBackend::verify` / `ZkBackend::verify_residual` reject it at compile
+/// time.
 ///
 /// `FieldTranscript`-generic verifiers (`jolt-sumcheck` and stage verifiers,
 /// which read [`FieldTranscript::CHALLENGE_SET`] and price away proof of work

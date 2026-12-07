@@ -6,8 +6,9 @@
 //! [`ChallengeCodec`], and proof-of-work steps whose nonce the proof carries.
 //! [`ProverTranscript`] and [`VerifierTranscript`] add the NARG string;
 //! [`CheckedTranscript`] is required by the [`VerifierInit`]-bound Jolt
-//! verifiers, `SpartanKey::verify`, and `BlindFoldProtocol::verify`, and
-//! [`ShapeTranscript`] does not implement it.
+//! verifiers, `SpartanKey::verify`, `BlindFoldProtocol::verify`, and
+//! `ZkBackend::verify` / `ZkBackend::verify_residual`, and [`ShapeTranscript`]
+//! does not implement it.
 //! [`PrivateChannel`] absorbs witness-dependent values, which a masked mode
 //! hides behind pads; on a clear transcript they are public messages.
 //! [`ClaimDomain`] is what a verifier check on witness-dependent values is
