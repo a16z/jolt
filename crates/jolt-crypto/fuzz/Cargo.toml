@@ -53,7 +53,9 @@ daily-seconds = 600
 weekly-seconds = 1500
 
 [dependencies]
-ark-bls12-381 = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout", optional = true, default-features = false, features = ["curve"] }
+ark-bls12-381 = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout", optional = true, default-features = false, features = [
+  "curve",
+] }
 ark-ec = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout", optional = true, default-features = false }
 ark-ff = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout", optional = true, default-features = false }
 libfuzzer-sys = "0.4"
@@ -93,7 +95,12 @@ doc = false
 bench = false
 
 [features]
-bls12-381 = ["jolt-crypto/bls12-381", "dep:ark-bls12-381", "dep:ark-ec", "dep:ark-ff"]
+bls12-381 = [
+  "jolt-crypto/bls12-381",
+  "dep:ark-bls12-381",
+  "dep:ark-ec",
+  "dep:ark-ff",
+]
 
 [[bin]]
 name = "bls12_381_glv_differential"
