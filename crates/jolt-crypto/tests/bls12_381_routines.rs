@@ -4,6 +4,8 @@ use ark_ff::{Field, PrimeField, UniformRand};
 use jolt_crypto::ec::bls12_381::{batch_addition::*, glv::*};
 use rand_chacha::ChaCha20Rng;
 use rand_core::SeedableRng;
+#[cfg(feature = "parallel")]
+use rayon::ThreadPoolBuilder;
 
 fn scalars(rng: &mut ChaCha20Rng) -> Vec<Fr> {
     let mut power = Fr::ONE;
@@ -145,7 +147,7 @@ fn g1_updates_cross_parallel_chunks() {
         }
     };
     #[cfg(feature = "parallel")]
-    rayon::ThreadPoolBuilder::new()
+    ThreadPoolBuilder::new()
         .num_threads(16)
         .build()
         .unwrap()
