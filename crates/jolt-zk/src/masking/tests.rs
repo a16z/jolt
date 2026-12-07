@@ -2109,11 +2109,13 @@ fn zk_error_is_rerunnable_only_for_fold_overflow_and_attempts_exhausted() {
     assert!(ZkError::FoldOverflow { level: 0 }.is_rerunnable());
     assert!(ZkError::AttemptsExhausted.is_rerunnable());
 
-    let whiteout = ZkError::Whiteout(Box::new(ClaimMismatch));
-    assert!(whiteout
-        .source()
-        .and_then(|source| source.downcast_ref::<ClaimMismatch>())
-        .is_some());
+    let whiteout = ZkError::Whiteout(Box::new(ZkError::AttemptsExhausted));
+    assert!(matches!(
+        whiteout
+            .source()
+            .and_then(|source| source.downcast_ref::<ZkError>()),
+        Some(ZkError::AttemptsExhausted)
+    ));
 
     let final_errors = [
         ZkError::TranscriptRejected,

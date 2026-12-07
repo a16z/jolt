@@ -139,9 +139,10 @@ pub trait MaskedGroupOpening<F: Field> {
     ///
     /// # Errors
     ///
-    /// [`ZkError::InvalidRelation`] if a product operand is not a single
-    /// masked slot under [`OperandRule::MaskedSlot`](super::OperandRule::MaskedSlot),
-    /// or [`ZkError::PadsExhausted`] if auxiliary-slot allocation overflows
+    /// [`ZkError::InvalidRelation`] if a product's left factor
+    /// ([`ProductPair::x`](super::ProductPair::x)) is not a single masked slot
+    /// under [`OperandRule::MaskedSlot`](super::OperandRule::MaskedSlot), or
+    /// [`ZkError::PadsExhausted`] if auxiliary-slot allocation overflows
     /// `usize`.
     fn prefix_shape(
         prefix: &Self::Prefix,

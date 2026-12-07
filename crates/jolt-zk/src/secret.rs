@@ -23,7 +23,8 @@ const WIPE_CHUNK: usize = 1 << 16;
 /// types do not provide, and wipes on one thread. This wrapper derefs to a
 /// slice only, so it never reallocates and leaves an unwiped copy behind, and
 /// wipes large buffers in parallel under `parallel` when called from an active
-/// Rayon worker; the `Vec` it is built from should not have reallocated either.
+/// Rayon worker outside unwinding; the `Vec` it is built from should not have
+/// reallocated either.
 pub struct SecretVec<T> {
     values: Vec<T>,
     /// [`wipe`] for `T`, taken where `T: Copy + Send` is known, so that
@@ -72,10 +73,10 @@ impl<T> Drop for SecretVec<T> {
 
 /// Empties `values` and zeroes the full byte length of its spare capacity
 /// (including any padding bytes in `T`), in parallel over chunks under
-/// `parallel` when already executing on a Rayon worker thread (falling back to
-/// a serial wipe otherwise so cleanup never initializes the global thread pool
-/// or panics while unwinding). `T: Copy` excludes custom destructors and owned
-/// heap allocations.
+/// `parallel` when already executing on a Rayon worker thread and not
+/// unwinding (falling back to a serial wipe otherwise so cleanup never
+/// initializes the global thread pool or panics while unwinding). `T: Copy`
+/// excludes custom destructors and owned heap allocations.
 pub fn wipe<T: Copy + Send>(values: &mut Vec<T>) {
     values.clear();
     if std::mem::size_of::<T>() == 0 {
@@ -83,9 +84,10 @@ pub fn wipe<T: Copy + Send>(values: &mut Vec<T>) {
     }
     #[cfg(feature = "parallel")]
     {
-        // Only fan out on an active Rayon pool and outside unwinding; calling
-        // `par_chunks_mut` from an outside thread can attempt to initialize
-        // the global pool and panic under OS thread limits before zeroing.
+        // Only fan out on an active Rayon pool and outside unwinding; driving
+        // `par_chunks_mut` with `for_each` from an outside thread queries the
+        // global pool and can initialize it (panicking under OS thread limits)
+        // before zeroing.
         if !std::thread::panicking() && rayon::current_thread_index().is_some() {
             values
                 .spare_capacity_mut()

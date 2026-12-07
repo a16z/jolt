@@ -166,7 +166,7 @@ fn external_opening_transfers_pad_payload_without_duplicate_absorb() {
 }
 
 #[test]
-fn pad_transfer_errors_abort_before_constructing_pads_or_view() {
+fn pad_transfers_validate_length_and_propagate_errors() {
     let layout = PadLayout::new(2, 0).unwrap();
 
     let mut prover = prover_transcript::<Blake2b512>(&PROTOCOL, &BytesMsg(LABEL));
