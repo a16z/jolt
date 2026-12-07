@@ -75,8 +75,12 @@ impl<T> Drop for SecretVec<T> {
 /// (including any padding bytes in `T`), in parallel over chunks under
 /// `parallel` when already executing on a Rayon worker thread and not
 /// unwinding (falling back to a serial wipe otherwise so cleanup never
-/// initializes the global thread pool or panics while unwinding). `T: Copy`
-/// excludes custom destructors and owned heap allocations.
+/// initializes the global thread pool or panics while unwinding). Because
+/// parallel cleanup joins on the active Rayon pool (which can steal and run
+/// queued tasks while waiting), callers on a Rayon worker must release any
+/// lock needed by other pool tasks before calling `wipe` or dropping a
+/// [`SecretVec`]. `T: Copy` excludes custom destructors and owned heap
+/// allocations.
 pub fn wipe<T: Copy + Send>(values: &mut Vec<T>) {
     values.clear();
     if std::mem::size_of::<T>() == 0 {

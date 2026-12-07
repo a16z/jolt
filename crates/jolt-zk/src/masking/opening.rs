@@ -23,9 +23,10 @@ pub struct PadPayload<F> {
 /// One committed group's claims as a masked opening states them: the
 /// commitment, the opening point (in the caller's order), and one affine form
 /// over the pads per member, in the group's member order. The forms are rows
-/// over pad slots, so a masked opening runs only after the pad commitment has
-/// been bound in the transcript and every slot its claims reference has had
-/// its masked value sent (while the secret pads remain private).
+/// over pad slots, so a masked opening runs only after the pad commitment and
+/// the masked messages underlying every slot its claims reference have been
+/// absorbed into the transcript at their protocol positions (while the secret
+/// pads remain private).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MaskedGroupClaim<F, C> {
     pub commitment: C,
@@ -102,6 +103,10 @@ pub trait MaskedGroupOpening<F: Field> {
     /// Replays the masked levels of the opening of `groups` on `pads`. The
     /// groups are in the shape's order: precommitted, then final.
     ///
+    /// Both the pad commitment and the masked messages underlying the affine
+    /// forms in `groups` must already have been absorbed into `transcript` at
+    /// their protocol positions before calling `verify_masked`.
+    ///
     /// # Errors
     ///
     /// [`ZkError`] if a masked level rejects.
@@ -117,6 +122,11 @@ pub trait MaskedGroupOpening<F: Field> {
     /// zero-filled `transcript` buffer. It still runs the opening's public
     /// structural and affine checks, so malformed inputs or mismatched public
     /// coefficients are rejected rather than ignored.
+    ///
+    /// The returned `Self::Prefix` is for layout derivation
+    /// ([`Self::prefix_shape`]) only and skips proof-dependent checks; never
+    /// pass a counting prefix to [`Self::append_prefix_rows`] or
+    /// [`Self::verify_tail`] when verifying a real proof.
     ///
     /// # Errors
     ///
@@ -151,7 +161,9 @@ pub trait MaskedGroupOpening<F: Field> {
 
     /// Appends the masked levels' rows over `masked_auxiliary`, their leading
     /// subrange of the auxiliary block (in a mixed opening Jolt owns the
-    /// suffix), and the cut row.
+    /// suffix), and the cut row. For real proof verification, `prefix` must
+    /// come from [`Self::verify_masked`] on that proof's transcript (never
+    /// from [`Self::count_masked`]).
     ///
     /// # Errors
     ///
@@ -168,7 +180,8 @@ pub trait MaskedGroupOpening<F: Field> {
 
     /// Verifies the Σ-protocol and the response proof of `relation` over the
     /// finished masked session's committed pads and the prefix's residual
-    /// claim.
+    /// claim. `prefix` must come from [`Self::verify_masked`] on that same
+    /// proof's transcript (never from [`Self::count_masked`]).
     ///
     /// Requiring [`FinishedMaskedSession`] guarantees that
     /// [`MaskedSession::finish`](super::MaskedSession::finish) verified pad

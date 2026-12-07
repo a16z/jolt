@@ -8,10 +8,12 @@ use jolt_transcript::{
     protocol_tag, prover_transcript, verifier_transcript, Blake2b512, BytesMsg, FieldTranscript,
     ProverTranscript, VerifierState, TAG_BYTES,
 };
+use jolt_zk::masking::opening::{
+    MaskedGroupClaim, MaskedGroupOpening, MaskedOpeningShape, PadPayload,
+};
 use jolt_zk::masking::{
-    CommittedPads, CommittedPadsView, FinishedMaskedSession, MaskedGroupClaim, MaskedGroupOpening,
-    MaskedMessages, MaskedOpeningShape, MaskedReader, MaskedSession, OperandShapeDomain, PadLayout,
-    PadPayload, ResidualRelation, ZkError,
+    CommittedPads, CommittedPadsView, FinishedMaskedSession, MaskedMessages, MaskedReader,
+    MaskedSession, OperandShapeDomain, PadLayout, ResidualRelation, ZkError,
 };
 
 const PROTOCOL: [u8; TAG_BYTES] = protocol_tag(b"jolt-zk/opening-seam-tests");
@@ -197,9 +199,22 @@ fn pad_transfers_validate_length_and_propagate_errors() {
         vec![Fr::from_u64(1), Fr::from_u64(2)],
         (),
         &mut prover,
-        |_| Err(ZkError::TranscriptRejected),
+        |_| Err(ZkError::FoldOverflow { level: 7 }),
     );
-    assert!(matches!(failed_send, Err(ZkError::TranscriptRejected)));
+    assert!(matches!(
+        failed_send,
+        Err(ZkError::FoldOverflow { level: 7 })
+    ));
+
+    let mut verifier = verifier_transcript::<Blake2b512>(&PROTOCOL, &BytesMsg(LABEL), &[]);
+    let failed_callback: Result<CommittedPadsView<()>, ZkError> =
+        CommittedPadsView::receive_with(layout.clone(), &mut verifier, |_| {
+            Err(ZkError::FoldOverflow { level: 9 })
+        });
+    assert!(matches!(
+        failed_callback,
+        Err(ZkError::FoldOverflow { level: 9 })
+    ));
 
     let mut truncated = verifier_transcript::<Blake2b512>(&PROTOCOL, &BytesMsg(LABEL), &[0u8; 8]);
     let failed_receive = StubOpening::receive_pads(&1, layout, &mut truncated);
