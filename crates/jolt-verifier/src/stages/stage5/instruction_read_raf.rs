@@ -271,11 +271,13 @@ mod tests {
     use jolt_claims::SymbolicSumcheck;
     use jolt_field::{Fr, Ring as _};
 
-    /// Locks the `expected_output_openings` invariant for the one stage-5 relation
-    /// with a size-parameter-dependent shape: the openings the read-RAF output expression
-    /// references (looping over every lookup table and RA chunk) must be exactly the
-    /// geometry's `read_raf_output_openings` set. If they drift, the ZK
-    /// commitment-count and clear shape-check derived from the expression would be wrong.
+    /// Locks `ReadRaf::expected_output_openings` (which enumerates the stage-5
+    /// openings directly without constructing the symbolic expression) against
+    /// the geometry helper `read_raf_output_openings`. The separate `jolt-claims`
+    /// test `expected_output_openings_match_output_expression_sources` pins that
+    /// direct enumeration to `output_expression().sources()`. If they drift, the
+    /// ZK commitment-count and clear shape-check derived from
+    /// `expected_output_openings` would be wrong.
     #[test]
     fn expected_output_openings_matches_geometry_shape() {
         let dimensions = InstructionReadRafDimensions::try_from((5, 128, 3)).unwrap();

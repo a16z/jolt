@@ -696,7 +696,7 @@ impl<F: JoltField> PrepareKernel<F, BytecodeReadRafCycle<F>> for ReferenceBacken
             )?))
         }
 
-        // The anchor Expr omits composed publics. Sample the verifier's complete
+        // The anchor output expression omits composed publics. Sample the verifier's complete
         // relation on Boolean cycles instead of reproducing the optimized gamma
         // fold. The result is a multilinear coefficient for the RA product.
         #[cfg(feature = "field-inline")]

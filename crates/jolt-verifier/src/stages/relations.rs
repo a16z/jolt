@@ -195,10 +195,11 @@ where
     /// Point equality is NOT checked at runtime: opening points are derived (not
     /// wire data), and an alias is only declarable when both relations bind the
     /// same batch-point slice and derive it identically — a structural invariant.
-    /// The declaration invariants (each aliased id owned and referenced by
-    /// the declaring relation's output expression, each source absorbed by another member binding an
-    /// identical point slice) are pinned by hand-written tests in each declaring
-    /// stage (`alias_declarations_are_valid`).
+    /// The declaration invariants are pinned by hand-written tests in each
+    /// declaring stage: `alias_declarations_are_valid` checks alias ownership,
+    /// output-expression membership, and canonical wire membership, while
+    /// `aliased_members_derive_identical_opening_points` checks matching round
+    /// counts, offsets, and derived opening points.
     fn aliased_output_openings() -> Vec<(OpeningIdOf<F, Self>, OpeningIdOf<F, Self>)>
     where
         Self: Sized,

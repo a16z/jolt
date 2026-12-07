@@ -496,7 +496,7 @@ mod tests {
             );
             assert!(
                 expression_openings.contains(&aliased),
-                "aliased opening {aliased:?} is not referenced by the reduction's output Expr",
+                "aliased opening {aliased:?} is not referenced by the reduction's output expression",
             );
             assert!(
                 source_wire_openings.contains(&source.into()),

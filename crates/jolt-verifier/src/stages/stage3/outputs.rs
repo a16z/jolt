@@ -206,7 +206,7 @@ mod tests {
         for (aliased, source) in &instruction_pairs {
             assert!(
                 instruction_expression.contains(aliased),
-                "aliased opening {aliased:?} is not referenced by the instruction-input Expr",
+                "aliased opening {aliased:?} is not referenced by the instruction-input output expression",
             );
             assert!(
                 shift_wire.contains(source),
@@ -223,7 +223,7 @@ mod tests {
         for (aliased, source) in &register_pairs {
             assert!(
                 register_expression.contains(aliased),
-                "aliased opening {aliased:?} is not referenced by the register-reduction Expr",
+                "aliased opening {aliased:?} is not referenced by the register-reduction output expression",
             );
             assert!(
                 instruction_wire.contains(source),
