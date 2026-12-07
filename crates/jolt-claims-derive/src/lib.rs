@@ -49,10 +49,10 @@
 //! - `#[opening(VirtualVariant(Payload::PATH))]` — a payload-carrying virtual
 //!   variant, e.g. `#[opening(OpFlags(CircuitFlags::VirtualInstruction))]`. The
 //!   payload tokens are emitted verbatim, so they must resolve at the derive
-//!   site. For `#[derive(OutputClaims)]`, payloads are also emitted in the
-//!   unbounded `MapCells<A, B>` impl and must denote a fixed opening
-//!   independent of the cell type `C` (without relying on `JoltField` bounds on
-//!   `Self`).
+//!   site. For `#[derive(OutputClaims)]`, fixed payloads are also evaluated in
+//!   an unbounded `impl ... for Carrier<()>` helper used by `MapCells<A, B>`,
+//!   so they must denote a fixed opening independent of the cell type `C`
+//!   (without relying on `JoltField` bounds on `Self`).
 //! - `#[opening(committed = CommittedVariant)]` — a committed opening.
 //! - `#[opening(trusted_advice)]` / `#[opening(untrusted_advice)]` — an advice
 //!   opening.
@@ -570,12 +570,15 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
     // Field initializers for `MapCells`, in declaration order (struct literal
     // fields evaluate in written order, so cells are visited canonically).
     let mut map_fields = Vec::new();
-    // Fixed-opening ID helpers emitted in the outer `const _: ()` block so
-    // caller payloads (including macro invocations that expand to `__A` or
-    // `__jolt_map_f`) resolve in the caller's exact naming environment before
-    // the inner block introduces generic parameters or value-shield functions.
-    let mut map_id_fns = Vec::new();
+    // Fixed-opening ID methods emitted on a private zero-generic helper trait
+    // implemented for `#name<()>` in the outer `const _: ()` block. Keeping
+    // them on a trait introduces zero value-namespace names and zero generic
+    // parameters into payload scope while keeping `Self` bound to `#name<()>`,
+    // so both macro-expanded aliases and cell-independent `Self::FLAG` work.
+    let mut map_id_sigs = Vec::new();
+    let mut map_id_impls = Vec::new();
     let mut avoid = collect_map_avoid_idents(name, &plans);
+    let map_ids_trait = non_colliding_ident("__JoltMapIds", &mut avoid);
     let map_a = non_colliding_ident("__A", &mut avoid);
     let map_b = non_colliding_ident("__B", &mut avoid);
     let map_e = non_colliding_ident("__E", &mut avoid);
@@ -624,11 +627,16 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
             });
         } else if *is_option {
             let id = id_expr(&namespace, kind, relation, None);
-            let map_id_fn = non_colliding_ident(&format!("__jolt_map_id_{field_idx}"), &mut avoid);
-            map_id_fns.push(quote!(fn #map_id_fn() -> #id_ty { #id }));
+            let map_id_method = Ident::new(&format!("_{field_idx}"), Span::mixed_site());
+            map_id_sigs.push(quote!(fn #map_id_method() -> #id_ty;));
+            map_id_impls.push(quote!(fn #map_id_method() -> #id_ty { #id }));
             order_chains.push(quote!(.chain(self.#ident.as_ref().map(|_| #id))));
             map_fields.push(quote! {
-                #ident: self.#ident.as_ref().map(|#map_cell| #map_f(&#map_id_fn(), #map_cell)).transpose()?,
+                #ident: self
+                    .#ident
+                    .as_ref()
+                    .map(|#map_cell| #map_f(&<#name<()> as #map_ids_trait>::#map_id_method(), #map_cell))
+                    .transpose()?,
             });
             value_chains.push(quote!(.chain(self.#ident.iter().copied())));
             resolve_arms.push(quote! {
@@ -641,11 +649,12 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
             construct_fields.push(quote!(#ident: resolve(&#id),));
         } else {
             let id = id_expr(&namespace, kind, relation, None);
-            let map_id_fn = non_colliding_ident(&format!("__jolt_map_id_{field_idx}"), &mut avoid);
-            map_id_fns.push(quote!(fn #map_id_fn() -> #id_ty { #id }));
+            let map_id_method = Ident::new(&format!("_{field_idx}"), Span::mixed_site());
+            map_id_sigs.push(quote!(fn #map_id_method() -> #id_ty;));
+            map_id_impls.push(quote!(fn #map_id_method() -> #id_ty { #id }));
             order_chains.push(quote!(.chain(::core::iter::once(#id))));
             map_fields.push(quote! {
-                #ident: #map_f(&#map_id_fn(), &self.#ident)?,
+                #ident: #map_f(&<#name<()> as #map_ids_trait>::#map_id_method(), &self.#ident)?,
             });
             value_chains.push(quote!(.chain(::core::iter::once(self.#ident))));
             resolve_arms.push(quote! {
@@ -731,7 +740,12 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
         }
 
         const _: () = {
-            #(#map_id_fns)*
+            trait #map_ids_trait {
+                #(#map_id_sigs)*
+            }
+            impl #map_ids_trait for #name<()> {
+                #(#map_id_impls)*
+            }
 
             const _: () = {
                 // Underscore-prefixed `fn` items silence `dead_code` without
@@ -739,7 +753,7 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
                 // and shadow ambient value-namespace imports (unit variants or
                 // constants) so the parameter/closure bindings below cannot
                 // trigger E0308/E0530. Fixed opening payloads already resolved
-                // in the outer block above.
+                // in the zero-generic trait impl above.
                 fn #map_f() {}
                 fn #map_cell() {}
                 fn #map_index() {}

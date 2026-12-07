@@ -507,9 +507,15 @@ mod opening_family_tests {
                 pc: C,
             }
 
+            use jolt_riscv::CircuitFlags::Store as __jolt_map_id_0;
             macro_rules! ambient_flag_val {
                 () => {
                     __jolt_map_f
+                };
+            }
+            macro_rules! ambient_flag_id0 {
+                () => {
+                    __jolt_map_id_0
                 };
             }
             macro_rules! ambient_flag_ty {
@@ -522,9 +528,17 @@ mod opening_family_tests {
             #[relation(SpartanOuter)]
             struct MacroExpandedPayloads<C> {
                 #[opening(OpFlags(ambient_flag_val!()))]
-                from_value_macro: C,
+                value_macro: C,
+                #[opening(OpFlags(ambient_flag_id0!()))]
+                id_helper_macro: C,
                 #[opening(OpFlags(ambient_flag_ty!()))]
-                from_type_macro: C,
+                type_macro: C,
+                #[opening(OpFlags(Self::FLAG))]
+                self_const: C,
+            }
+
+            impl<C> MacroExpandedPayloads<C> {
+                const FLAG: CircuitFlags = CircuitFlags::Load;
             }
 
             let aliased = PayloadAliases {
@@ -547,14 +561,29 @@ mod opening_family_tests {
             .unwrap();
             assert_eq!(neighbor.pc, (pc_id, Fr::from_u64(10)));
 
-            let macro_mapped = MacroExpandedPayloads {
-                from_value_macro: Fr::from_u64(11),
-                from_type_macro: Fr::from_u64(12),
-            }
-            .try_map_cells(&mut |id, value| Ok::<_, ()>((*id, *value)))
-            .unwrap();
-            assert_eq!(macro_mapped.from_value_macro, (load_id, Fr::from_u64(11)));
-            assert_eq!(macro_mapped.from_type_macro, (store_id, Fr::from_u64(12)));
+            let macro_source = MacroExpandedPayloads {
+                value_macro: Fr::from_u64(11),
+                id_helper_macro: Fr::from_u64(12),
+                type_macro: Fr::from_u64(13),
+                self_const: Fr::from_u64(14),
+            };
+            let macro_mapped = macro_source
+                .try_map_cells(&mut |id, value| Ok::<_, ()>((*id, *value)))
+                .unwrap();
+            assert_eq!(
+                [
+                    macro_mapped.value_macro.0,
+                    macro_mapped.id_helper_macro.0,
+                    macro_mapped.type_macro.0,
+                    macro_mapped.self_const.0,
+                ]
+                .as_slice(),
+                macro_source.canonical_order().as_slice()
+            );
+            assert_eq!(macro_mapped.value_macro, (load_id, Fr::from_u64(11)));
+            assert_eq!(macro_mapped.id_helper_macro, (store_id, Fr::from_u64(12)));
+            assert_eq!(macro_mapped.type_macro, (store_id, Fr::from_u64(13)));
+            assert_eq!(macro_mapped.self_const, (load_id, Fr::from_u64(14)));
         }
     }
 }
