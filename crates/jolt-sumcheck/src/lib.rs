@@ -44,7 +44,7 @@
 //! | [`single`] | `prove_single` and [`verify_single`] — one unbatched instance, compressed or eq-factored |
 //! | [`committed`] | Commitment-backed round messages |
 //! | [`error`] | [`SumcheckError`] variants |
-//! | [`masked`] | [`receive_masked_rounds`] — fixed-width masked rounds a masked verifier records instead of checking |
+//! | [`masked`] | [`receive_masked_rounds`] — fixed-width masked rounds validated for schedule and wire width and recorded for residual lowering |
 //!
 //! # Public API
 //!
@@ -170,13 +170,10 @@ pub use round_proof::{
 };
 pub use schedule::{DegreeSchedule, MemberDegrees};
 #[cfg(feature = "prover")]
+pub use single::{prove_single, prove_single_with, ClearProverRounds, ProverRoundChannel};
 pub use single::{
-    prove_single, prove_single_with, ClearProverRounds, FullRounds, ProveSingleRounds, ProverRound,
-    ProverRoundChannel,
-};
-pub use single::{
-    verify_single, verify_single_with, visit_single_rounds, BindScalarClaim, ClearVerifierRounds,
-    RoundSpec, SingleFormat, SingleInstance, SingleReduction, SingleSumcheckProof, SumcheckShape,
-    SumcheckShapeError, VerifierRoundChannel,
+    verify_single, verify_single_with, visit_single_rounds, BindScalarClaim, RoundSpec,
+    SingleFormat, SingleInstance, SingleReduction, SingleSumcheckProof, SumcheckShape,
+    VerifierRoundChannel,
 };
 pub use verifier::SumcheckVerifier;

@@ -64,6 +64,7 @@ impl SymbolicSumcheck for ReadRafCyclePhase {
 }
 
 #[cfg(test)]
+#[expect(clippy::panic, reason = "unexpected claim sources fail the fixture")]
 mod tests {
     use super::*;
     use crate::protocols::jolt::geometry::bytecode::{bytecode_ra, BytecodeReadRafDimensions};
@@ -100,15 +101,21 @@ mod tests {
                 challenge: BytecodeReadRafChallenge::Gamma,
                 exponent,
             }) => (0..exponent).fold(Fr::from_u64(1), |power, _| power * gamma),
-            _ => Fr::from_u64(0),
+            other => panic!("unexpected derived id: {other:?}"),
         };
         let output = relation.output_expression::<Fr>().evaluate(
             |id| {
                 (0..3)
                     .find(|&i| *id == bytecode_ra(i))
-                    .map_or(Fr::from_u64(0), |i| ra[i])
+                    .map_or_else(|| panic!("unexpected opening id: {id:?}"), |i| ra[i])
             },
-            |_| gamma,
+            |id| {
+                if *id == BytecodeReadRafChallenge::Gamma.into() {
+                    gamma
+                } else {
+                    panic!("unexpected challenge id: {id:?}");
+                }
+            },
             public,
         );
 

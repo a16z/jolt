@@ -79,6 +79,10 @@ impl<F: Field + Encoding + 'static, O> SumcheckRecorder<F> for MaskingRecorder<'
         }
     }
 
+    fn retains_scheduled_width(&self) -> bool {
+        true
+    }
+
     fn absorb_round<T>(
         &mut self,
         round_poly: &UnivariatePoly<F>,
@@ -90,9 +94,9 @@ impl<F: Field + Encoding + 'static, O> SumcheckRecorder<F> for MaskingRecorder<'
     {
         self.check_input_claims()?;
         let round = self.rounds;
-        let mut wire = compressed_wire(round_poly, degree_bound)?;
+        let wire = compressed_wire(round_poly, degree_bound)?;
         let mut channel = self.pads.channel(self.tape, transcript);
-        channel.send_round(round, &mut wire)?;
+        channel.send_round(round, &wire)?;
         let challenge = channel.round_challenge(round, degree_bound)?;
         self.rounds += 1;
         Ok(challenge)
@@ -149,9 +153,9 @@ where
     T: FieldTranscript<F> + ProverTranscript,
 {
     check_uniskip_round(round_poly, input_claim, degree, domain_size)?;
-    let mut coefficients = padded_coefficients(round_poly, degree)?;
+    let coefficients = padded_coefficients(round_poly, degree)?;
     let mut channel = pads.channel(tape, transcript);
-    channel.send_round(0, &mut coefficients)?;
+    channel.send_round(0, &coefficients)?;
     let challenge = channel.round_challenge(0, degree)?;
     let output_claim = round_poly.evaluate(challenge);
     let _: PadSlots = pads

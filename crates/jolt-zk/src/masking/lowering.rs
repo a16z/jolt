@@ -63,15 +63,16 @@ impl AuxiliarySlots {
 
     /// The next slot, below `end` if the range is bounded.
     fn take(&mut self, end: Option<usize>) -> Result<PadIndex, ZkError> {
-        let pad = self
+        let (pad, next) = self
             .start
             .checked_add(self.next)
             .filter(|&pad| end.is_none_or(|end| pad < end))
+            .zip(self.next.checked_add(1))
             .ok_or(ZkError::PadsExhausted {
                 requested: 1,
                 remaining: 0,
             })?;
-        self.next += 1;
+        self.next = next;
         Ok(PadIndex(pad))
     }
 }
@@ -283,6 +284,7 @@ impl<'r, F: Field> RowsDomain<'r, F> {
                 masked_auxiliary.len() == slots.len
                     && slots.start >= auxiliary.start
                     && end <= auxiliary.end
+                    && end <= relation.layout.num_pads
             })
             .ok_or(ZkError::InvalidLayout {
                 reason: "the auxiliary block's slots differ from its values or leave the auxiliary range",
@@ -759,13 +761,14 @@ impl<F> RoundFormat<F> {
 /// equality point differ in count;
 /// [`ZkError::RoundWidthMismatch`] if a round's wire length differs from its
 /// scheduled width; [`ZkError::InvalidRelation`] on another malformed round.
-pub fn sumcheck_rows<F: Field>(
+pub fn sumcheck_rows<F: Field + 'static>(
     relation: &mut ResidualRelation<F>,
     input: AffineRow<F>,
     rounds: &[MaskedRound<F>],
     degrees: &DegreeSchedule,
     format: &RoundFormat<F>,
 ) -> Result<AffineRow<F>, ZkError> {
+    degrees.validate::<F>()?;
     if rounds.len() != degrees.num_rounds() {
         return Err(ZkError::RoundCountMismatch {
             expected: degrees.num_rounds(),
@@ -777,11 +780,6 @@ pub fn sumcheck_rows<F: Field>(
             return Err(ZkError::RoundCountMismatch {
                 expected: rounds.len(),
                 got: equality_point.len(),
-            });
-        }
-        if degrees.degrees().contains(&0) {
-            return Err(ZkError::InvalidRelation {
-                reason: "an eq-factored round has degree 0",
             });
         }
     }
@@ -800,31 +798,26 @@ pub fn sumcheck_rows<F: Field>(
                 got: round.wire.len(),
             });
         }
-        let sent = round
-            .wire
-            .iter()
-            .enumerate()
-            .map(|(offset, &masked)| {
-                let pad =
-                    round
-                        .slots
-                        .start
-                        .checked_add(offset)
-                        .ok_or(ZkError::InvalidRelation {
-                            reason: "a round's pad slot overflows usize",
-                        })?;
-                Ok(AffineRow::masked(masked, PadIndex(pad)))
+        let end = round
+            .slots
+            .start
+            .checked_add(round.slots.len)
+            .filter(|&end| {
+                round.slots.len == width
+                    && end <= relation.layout.num_pads
+                    && end <= relation.layout.auxiliary.start
             })
-            .collect::<Result<Vec<_>, ZkError>>()?;
-        if sent.len() != round.slots.len {
-            return Err(ZkError::InvalidRelation {
-                reason: "round wire length differs from its pad slots",
-            });
-        }
+            .ok_or(ZkError::InvalidRelation {
+                reason: "round pad slots differ from the wire width or leave the base range",
+            })?;
+        let sent: Vec<_> = (round.slots.start..end)
+            .zip(&round.wire)
+            .map(|(pad, &masked)| AffineRow::masked(masked, PadIndex(pad)))
+            .collect();
         let coefficients = match format {
             RoundFormat::Compressed => {
                 let weights = BooleanHypercube
-                    .round_sum_coefficients(degree.max(1))
+                    .round_sum_coefficients(degree)
                     .map_err(|_| ZkError::InvalidRelation {
                         reason: "round degree has no round-sum weights",
                     })?;

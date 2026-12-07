@@ -1,16 +1,14 @@
 use std::error::Error;
 
-use crate::single::SumcheckShape;
 use jolt_field::Field;
 use jolt_transcript::VerificationError;
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum SumcheckError<F: Field> {
-    /// The masked channel failed: a truncated proof or an exhausted pad
-    /// schedule.
-    #[error("masked channel: {0}")]
-    PrivateChannel(#[source] Box<dyn Error + Send + Sync + 'static>),
+    /// A private transport failed inside a sumcheck recorder.
+    #[error("private sumcheck channel: {0}")]
+    PrivateChannel(#[source] Box<dyn Error + Send + Sync>),
 
     /// Round check failed: the domain sum did not match the expected value
     /// carried forward from the previous round.
@@ -285,7 +283,7 @@ pub enum SumcheckError<F: Field> {
     #[error("integer sumcheck domain of size {domain_size} is not distinct in the field")]
     IntegerDomainNotDistinct { domain_size: usize },
 
-    /// A single-instance sumcheck declared degree bound zero.
+    /// A sumcheck round declared degree bound zero where at least one is required.
     #[error("sumcheck degree bound must be at least 1")]
     ZeroDegreeBound,
 
@@ -305,8 +303,8 @@ pub enum SumcheckError<F: Field> {
     #[error("equality-factored sumcheck needs at least one round")]
     EqFactoredZeroRounds,
 
-    /// A single-instance round carries the wrong number of wire coefficients:
-    /// every round sends exactly the instance's degree bound of them.
+    /// A fixed-width round carries a different number of wire coefficients
+    /// than its public degree bound.
     #[error("round {round}: expected {expected} wire coefficients, got {got}")]
     WrongRoundWidth {
         round: usize,
@@ -323,27 +321,6 @@ pub enum SumcheckError<F: Field> {
     /// state returned `None` because every one of its rounds is already bound.
     #[error("round {round}: the equality state has no unbound round")]
     InvalidEqRoundState { round: usize },
-
-    #[error("sumcheck round count {rounds} exceeds u32::MAX")]
-    RoundCountOutOfRange { rounds: usize },
-
-    #[error("invalid sumcheck input: {reason}")]
-    InvalidInput { reason: &'static str },
-
-    #[error("sumcheck channel shape {got:?} does not match instance shape {expected:?}")]
-    ChannelShapeMismatch {
-        expected: SumcheckShape,
-        got: SumcheckShape,
-    },
-
-    /// A round asked a channel to price its proof of work at a degree other
-    /// than the one the channel's nonces were checked for.
-    #[error("round {round} priced at degree {got}, but the channel prices degree {expected}")]
-    RoundDegreeMismatch {
-        round: usize,
-        expected: usize,
-        got: usize,
-    },
 }
 
 impl<F: Field> From<VerificationError> for SumcheckError<F> {

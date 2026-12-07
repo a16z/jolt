@@ -8,10 +8,8 @@ use std::borrow::Cow;
 
 use jolt_field::Field;
 #[cfg(feature = "masking-prover")]
-use jolt_sumcheck::ProverRoundChannel;
-use jolt_sumcheck::{
-    round_pow_bits, PadSlots, RoundSpec, SumcheckError, SumcheckShape, VerifierRoundChannel,
-};
+use jolt_sumcheck::{grind_round, ProverRoundChannel};
+use jolt_sumcheck::{round_pow_bits, PadSlots, RoundSpec, SumcheckError, VerifierRoundChannel};
 #[cfg(feature = "masking-prover")]
 use jolt_transcript::ProverTranscript;
 use jolt_transcript::{Encoding, FieldTranscript, PrivateChannel};
@@ -69,7 +67,16 @@ impl<'m, F: Field> MaskedReader<'m, F> {
                 .get(self.next_value..end)
                 .ok_or(ZkError::MaskedTapeExhausted)?
                 .to_vec(),
-            TapeSource::Zeros => vec![F::zero(); len],
+            TapeSource::Zeros => {
+                let mut values = Vec::new();
+                values
+                    .try_reserve_exact(len)
+                    .map_err(|_| ZkError::InvalidLayout {
+                        reason: "the shape replay cannot allocate a private message",
+                    })?;
+                values.resize(len, F::zero());
+                values
+            }
         };
         self.next_value = end;
         Ok(values)
@@ -81,6 +88,10 @@ impl<'m, F: Field> MaskedReader<'m, F> {
     ///
     /// [`ZkError::MaskedTapeExhausted`] if none remains.
     pub fn nonce(&mut self) -> Result<u64, ZkError> {
+        let end = self
+            .next_nonce
+            .checked_add(1)
+            .ok_or(ZkError::MaskedTapeExhausted)?;
         let nonce = match self.source {
             TapeSource::Proof(messages) => *messages
                 .nonces
@@ -88,7 +99,7 @@ impl<'m, F: Field> MaskedReader<'m, F> {
                 .ok_or(ZkError::MaskedTapeExhausted)?,
             TapeSource::Zeros => 0,
         };
-        self.next_nonce += 1;
+        self.next_nonce = end;
         Ok(nonce)
     }
 
@@ -146,8 +157,8 @@ where
     /// [`ZkError::MaskedTapeExhausted`] or [`ZkError::PadsExhausted`].
     pub fn receive_private(&mut self, len: usize) -> Result<(Vec<F>, PadSlots), ZkError> {
         let values = self.tape.values(len)?;
-        self.transcript.append_private(&values);
         let slots = self.view.take(len)?;
+        self.transcript.append_private(&values);
         Ok((values, slots))
     }
 
@@ -182,16 +193,6 @@ where
 {
     type Error = ZkError;
     type Slots = PadSlots;
-
-    /// The masked tape has no shape of its own: the driver's shape sets the
-    /// width of every read.
-    fn validate_shape(&self, _shape: SumcheckShape) -> Result<(), ZkError> {
-        Ok(())
-    }
-
-    fn map_sumcheck_error(&self, error: SumcheckError<F>) -> ZkError {
-        error.into()
-    }
 
     fn verify_round<R>(
         &mut self,
@@ -263,10 +264,6 @@ where
 {
     type Error = ZkError;
 
-    fn map_sumcheck_error(&self, error: SumcheckError<F>) -> ZkError {
-        error.into()
-    }
-
     /// Binds nothing: a masked input claim must be a function of masked
     /// values already sent, of challenges and of public data, and the
     /// residual relation pins it through them. The masked verifier, which
@@ -277,17 +274,12 @@ where
         Ok(())
     }
 
-    fn send_round(&mut self, _round: usize, wire: &mut [F]) -> Result<(), ZkError> {
+    fn send_round(&mut self, _round: usize, wire: &[F]) -> Result<(), ZkError> {
         self.send_private(wire).map(|_: PadSlots| ())
     }
 
     fn round_challenge(&mut self, round: usize, degree: usize) -> Result<F, ZkError> {
-        let bits = round_pow_bits::<F, T>(degree).map_err(ZkError::from)?;
-        let nonce = self
-            .transcript
-            .public_grind(bits)
-            .map_err(|_| ZkError::from(SumcheckError::<F>::ProofOfWorkRejected { round }))?;
-        self.tape.nonces.extend(nonce);
+        grind_round::<F, T>(degree, round, &mut self.tape.nonces, self.transcript)?;
         self.transcript
             .challenge()
             .map_err(|_| ZkError::ChallengeRejected)

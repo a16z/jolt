@@ -71,9 +71,6 @@ pub enum ZkError {
     Sumcheck(#[source] ErasedSource),
 }
 
-/// A transcript failure surfaces as [`ZkError::TranscriptRejected`], and a
-/// [`ZkError`] that crossed the sumcheck engine as
-/// [`SumcheckError::PrivateChannel`] comes back as itself.
 impl From<VerificationError> for ZkError {
     fn from(_: VerificationError) -> Self {
         Self::TranscriptRejected
@@ -91,6 +88,7 @@ impl<F: Field + 'static> From<SumcheckError<F>> for ZkError {
     }
 }
 
+#[cfg(feature = "masking-prover")]
 impl<F: Field> From<ZkError> for SumcheckError<F> {
     fn from(error: ZkError) -> Self {
         Self::PrivateChannel(Box::new(error))
@@ -163,6 +161,7 @@ pub trait ZkBackend<F> {
                 reason: "the relation's pad layout differs from the committed one",
             });
         }
+        pads.finish()?;
         Self::verify_residual(setup, relation, pads, residual, proof, transcript)
     }
 }

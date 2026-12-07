@@ -43,9 +43,14 @@ pub fn round_pow_bits<F: Field, T: FieldTranscript<F>>(
 
 /// The verifier's view of a proof's round nonces, checked for count up front.
 pub(crate) struct RoundNonces<'a> {
-    /// Each round's difficulty and, when positive, its nonce's index.
-    rounds: Vec<(u32, usize)>,
+    difficulties: RoundDifficulties,
     nonces: &'a [u64],
+}
+
+enum RoundDifficulties {
+    Uniform(u32),
+    /// Each round's difficulty and the number of preceding positive rounds.
+    Scheduled(Vec<(u32, usize)>),
 }
 
 impl<'a> RoundNonces<'a> {
@@ -56,7 +61,9 @@ impl<'a> RoundNonces<'a> {
         rounds: usize,
         nonces: &'a [u64],
     ) -> Result<Self, SumcheckError<F>> {
-        Self::scheduled::<F, T>(&vec![degree; rounds], nonces)
+        let bits = round_pow_bits::<F, T>(degree)?;
+        let expected = if bits == 0 { 0 } else { rounds };
+        Self::checked(RoundDifficulties::Uniform(bits), expected, nonces)
     }
 
     /// Accepts `nonces` for rounds whose degree bounds are `degrees`: one
@@ -65,6 +72,11 @@ impl<'a> RoundNonces<'a> {
         degrees: &[usize],
         nonces: &'a [u64],
     ) -> Result<Self, SumcheckError<F>> {
+        if let Some((&first, rest)) = degrees.split_first() {
+            if rest.iter().all(|&degree| degree == first) {
+                return Self::new::<F, T>(first, degrees.len(), nonces);
+            }
+        }
         let mut expected = 0;
         let rounds = degrees
             .iter()
@@ -77,13 +89,24 @@ impl<'a> RoundNonces<'a> {
                 Ok((bits, index))
             })
             .collect::<Result<Vec<_>, SumcheckError<F>>>()?;
+        Self::checked(RoundDifficulties::Scheduled(rounds), expected, nonces)
+    }
+
+    fn checked<F: Field>(
+        difficulties: RoundDifficulties,
+        expected: usize,
+        nonces: &'a [u64],
+    ) -> Result<Self, SumcheckError<F>> {
         if nonces.len() != expected {
             return Err(SumcheckError::WrongNumberOfPowNonces {
                 expected,
                 got: nonces.len(),
             });
         }
-        Ok(Self { rounds, nonces })
+        Ok(Self {
+            difficulties,
+            nonces,
+        })
     }
 
     /// Checks round `round`'s nonce against the transcript, after the round
@@ -93,13 +116,17 @@ impl<'a> RoundNonces<'a> {
         round: usize,
         transcript: &mut T,
     ) -> Result<(), SumcheckError<F>> {
-        let &(bits, index) = self
-            .rounds
-            .get(round)
-            .ok_or(SumcheckError::ProofOfWorkRejected { round })?;
-        let nonce = (bits > 0)
-            .then(|| self.nonces.get(index).copied())
-            .flatten();
+        let (bits, index) = match &self.difficulties {
+            RoundDifficulties::Uniform(bits) => (*bits, round),
+            RoundDifficulties::Scheduled(rounds) => *rounds
+                .get(round)
+                .ok_or(SumcheckError::ProofOfWorkRejected { round })?,
+        };
+        let nonce = if bits == 0 {
+            None
+        } else {
+            self.nonces.get(index).copied()
+        };
         transcript
             .check_public_grind(bits, nonce)
             .map_err(|_| SumcheckError::ProofOfWorkRejected { round })

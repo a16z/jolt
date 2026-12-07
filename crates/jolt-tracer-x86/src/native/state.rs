@@ -4,18 +4,28 @@
 //! hardcoded field offsets, so the layout is `repr(C)` and offsets are
 //! asserted at compile time.
 
-use common::constants::{RAM_START_ADDRESS, REGISTER_COUNT};
+use common::constants::{RAM_START_ADDRESS, REGISTER_COUNT, STACK_CANARY_SIZE};
 use common::jolt_device::{JoltDevice, MemoryLayout};
 use jolt_program::execution::TraceError;
+use jolt_program::expand::{expand_instruction_with_provider, ExpansionAllocator};
+use jolt_riscv::{JoltInstructionRow, RV64IMAC_JOLT_ALL_INLINES};
+use tracer::emulator::io_gap::IoGapMemory;
+use tracer::instruction::{uncompress_instruction, Instruction};
+use tracer::{HaltKind, TracerInlineExpansionProvider};
+
+use super::memory::MemoryPlane;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u64)]
 pub enum ExitReason {
     /// Still running (initial value; never observed on return).
     Running = 0,
-    /// Guest terminated via the PC-stall convention (`j .`).
-    Terminated = 1,
-    /// Guest RAM access outside the memory plane.
+    /// A PC stall: a jump or taken branch to its own address that a re-run
+    /// repeats (`JoltInstructionRow::self_jump_repeats`). Machine-level runs
+    /// (`run_machine`) accept it; Jolt runs reject it.
+    Stalled = 1,
+    /// Guest RAM access at or past the end of the RAM domain, where the
+    /// memory plane ends.
     FaultOutOfBounds = 2,
     /// Indirect jump to an address that is not a compiled group start.
     FaultBadJumpTarget = 3,
@@ -27,6 +37,29 @@ pub enum ExitReason {
     /// Paused at a group boundary having reached `row_limit`; `pc` holds the
     /// resume point, so calling the body again continues the execution.
     Paused = 6,
+    /// A `Success` row (`jolt.success`) ended the run.
+    HaltedSuccess = 7,
+    /// A `Panic` row (EBREAK's lowering) ended the run.
+    HaltedPanic = 8,
+    /// Sequential execution reached `pc`, an address with no bytecode row.
+    FaultMissingRow = 9,
+}
+
+/// Where a run stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MachineExit {
+    Halted(HaltKind),
+    Stalled { pc: u64 },
+}
+
+impl MachineExit {
+    /// A Jolt run must end at a halt instruction.
+    pub(crate) fn require_halt(self) -> Result<(), TraceError> {
+        match self {
+            Self::Halted(_) => Ok(()),
+            Self::Stalled { pc } => Err(TraceError::EndedWithoutHalt { pc }),
+        }
+    }
 }
 
 /// State shared with generated code. Field offsets are load-bearing.
@@ -48,6 +81,11 @@ pub struct GuestState {
     pub mem_base: u64,
     /// Size in bytes of the RAM plane.
     pub mem_size: u64,
+    /// Plane offset below which generated loads and stores access the plane
+    /// directly; the slow helpers serve and raise it. It is doubleword
+    /// aligned and at most `mem_size`, and every plane byte at or past it is
+    /// zero, so snapshots and the final image read only the prefix below it.
+    pub high_water: u64,
     pub host: *mut HostContext,
     /// Runtime advice values for the group being executed, filled by the
     /// group's advice helper and read by its `VirtualAdvice` rows in order.
@@ -63,43 +101,108 @@ pub struct GuestState {
     pub obs_cursor: *mut Observation,
     /// Record mode: one past the last writable slot.
     pub obs_end: *mut Observation,
-    /// Offset of the stack canary from the start of the RAM plane. Stores to
-    /// `[canary_offset, canary_offset + STACK_CANARY_SIZE)` are stack
-    /// overflows and must fault, as they do in the interpreter.
+    /// Offset of the stack canary from the start of the RAM plane. Generated
+    /// stores preserve every doubleword overlapping the canary byte range.
     pub canary_offset: u64,
 }
+
+/// Granularity of a raise of [`GuestState::high_water`]: a guest reaching
+/// fresh RAM takes one slow-path call per granule.
+const HIGH_WATER_GRANULE: u64 = 1 << 16;
 
 impl GuestState {
     pub fn canary_offset(layout: &MemoryLayout) -> u64 {
         layout.stack_end - RAM_START_ADDRESS
     }
 
+    /// The high-water mark a run starts from: past the canary, the code
+    /// region ending at plane offset `code_end`, and every byte `plane` was
+    /// initialized with. Generated stores guard the canary and the code
+    /// region on the fast path only, so neither may lie at or past the mark.
+    pub fn initial_high_water(layout: &MemoryLayout, code_end: u64, plane: &MemoryPlane) -> u64 {
+        let canary_end = Self::canary_offset(layout) + STACK_CANARY_SIZE;
+        canary_end
+            .max(code_end)
+            .max(plane.image_end())
+            .next_multiple_of(8)
+            .min(plane.size() as u64)
+    }
+
+    /// Raises `high_water` past plane offset `end`, in whole granules, up to
+    /// the end of the plane.
+    pub(crate) fn raise_high_water(&mut self, end: u64) {
+        if end > self.high_water {
+            self.high_water = end.next_multiple_of(HIGH_WATER_GRANULE).min(self.mem_size);
+        }
+    }
+
+    /// Classifies the exit. A halt also sets the device's public panic bit,
+    /// which claims a failure halt (EBREAK); no guest memory backs it.
     #[expect(clippy::print_stderr)]
-    pub fn check_exit(&self, host: &mut HostContext) -> Result<(), TraceError> {
+    pub(crate) fn check_exit(
+        &self,
+        host: &mut HostContext,
+        plane: &MemoryPlane,
+    ) -> Result<MachineExit, TraceError> {
         match self.exit {
-            e if e == ExitReason::Terminated as u64 => {}
+            e if e == ExitReason::HaltedSuccess as u64 => {
+                host.device.panic = false;
+                Ok(MachineExit::Halted(HaltKind::Success))
+            }
+            e if e == ExitReason::HaltedPanic as u64 => {
+                host.device.panic = true;
+                Ok(MachineExit::Halted(HaltKind::Panic))
+            }
+            e if e == ExitReason::Stalled as u64 => Ok(MachineExit::Stalled { pc: self.pc }),
             e if e == ExitReason::FaultOutOfBounds as u64 => {
-                return Err(TraceError::Backend("guest RAM access out of bounds"));
+                Err(TraceError::Backend("guest RAM access out of bounds"))
             }
-            e if e == ExitReason::FaultBadJumpTarget as u64 => {
-                return Err(TraceError::Backend(
-                    "indirect jump to a non-compiled address",
-                ));
-            }
-            e if e == ExitReason::FaultObservationOverflow as u64 => {
-                return Err(TraceError::Backend(
-                    "record pass overflowed the observation buffer (row-count divergence)",
-                ));
-            }
+            e if e == ExitReason::FaultBadJumpTarget as u64 => Err(TraceError::Backend(
+                "indirect jump to a non-compiled address",
+            )),
+            e if e == ExitReason::FaultMissingRow as u64 => Err(TraceError::MissingBytecodePc {
+                address: self.pc,
+                virtual_sequence_remaining: plane
+                    .word_at(self.pc)
+                    .and_then(|word| first_row_sequence_position(word, self.pc)),
+            }),
+            e if e == ExitReason::FaultObservationOverflow as u64 => Err(TraceError::Backend(
+                "record pass overflowed the observation buffer (row-count divergence)",
+            )),
             _ => {
                 if let Some(message) = host.helper_error.take() {
                     eprintln!("jolt-tracer-x86 helper error: {message}");
                 }
-                return Err(TraceError::Backend("host helper reported an error"));
+                Err(TraceError::Backend("host helper reported an error"))
             }
         }
-        Ok(())
     }
+}
+
+/// The sequence position the interpreter reports for a missing row at
+/// `address`: that of the first row it traces for the instruction it decodes
+/// from `word`, the 32 bits it fetches there. `None` is also the answer for a
+/// word the interpreter cannot decode or expand, where it panics.
+fn first_row_sequence_position(word: u32, address: u64) -> Option<u16> {
+    let is_compressed = word & 0x3 != 0x3;
+    let word = if is_compressed {
+        uncompress_instruction(word & 0xffff)
+    } else {
+        word
+    };
+    let source = Instruction::decode(word, address, is_compressed)
+        .ok()?
+        .source_instruction();
+    // Not `Instruction::inline_sequence`: it runs this expansion and panics
+    // where the expansion fails.
+    let rows = expand_instruction_with_provider(
+        &source,
+        &mut ExpansionAllocator::new(),
+        &mut TracerInlineExpansionProvider::new(),
+        RV64IMAC_JOLT_ALL_INLINES,
+    )
+    .ok()?;
+    JoltInstructionRow::from(*rows.first()?).virtual_sequence_remaining
 }
 
 /// One row's dynamic values, written by generated code in record mode.
@@ -175,7 +278,8 @@ pub const OFF_EXIT: i32 = OFF_TRACE_LEN + 8;
 pub const OFF_FAULT_ADDR: i32 = OFF_EXIT + 8;
 pub const OFF_MEM_BASE: i32 = OFF_FAULT_ADDR + 8;
 pub const OFF_MEM_SIZE: i32 = OFF_MEM_BASE + 8;
-pub const OFF_HOST: i32 = OFF_MEM_SIZE + 8;
+pub const OFF_HIGH_WATER: i32 = OFF_MEM_SIZE + 8;
+pub const OFF_HOST: i32 = OFF_HIGH_WATER + 8;
 pub const OFF_ADVICE_SLOTS: i32 = OFF_HOST + 8;
 pub const OFF_ADVICE_JOBS: i32 = OFF_ADVICE_SLOTS + (ADVICE_SLOTS as i32) * 8;
 pub const OFF_ROW_LIMIT: i32 = OFF_ADVICE_JOBS + 8;
@@ -191,6 +295,7 @@ const _: () = {
     assert!(core::mem::offset_of!(GuestState, fault_addr) == OFF_FAULT_ADDR as usize);
     assert!(core::mem::offset_of!(GuestState, mem_base) == OFF_MEM_BASE as usize);
     assert!(core::mem::offset_of!(GuestState, mem_size) == OFF_MEM_SIZE as usize);
+    assert!(core::mem::offset_of!(GuestState, high_water) == OFF_HIGH_WATER as usize);
     assert!(core::mem::offset_of!(GuestState, host) == OFF_HOST as usize);
     assert!(core::mem::offset_of!(GuestState, advice_slots) == OFF_ADVICE_SLOTS as usize);
     assert!(core::mem::offset_of!(GuestState, advice_jobs) == OFF_ADVICE_JOBS as usize);
@@ -214,6 +319,9 @@ pub const fn reg_offset(register: u8) -> i32 {
 /// code directly (only through `extern "C"` helpers), so layout is free.
 pub struct HostContext {
     pub device: JoltDevice,
+    /// The I/O gap `[io_end, RAM_START_ADDRESS)` between the device's I/O
+    /// segments and RAM.
+    pub io_gap: IoGapMemory,
     /// Runtime advice tape bytes (append-only; reads go through the cursor).
     pub advice_tape: Vec<u8>,
     /// Read cursor into `advice_tape` (advice-load kinds).

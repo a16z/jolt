@@ -12,11 +12,13 @@ mod emit;
 pub mod emitter;
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
+use common::constants::RAM_START_ADDRESS;
 use dynasmrt::{x64::Assembler, AssemblyOffset, DynamicLabel, DynasmApi, DynasmLabelApi};
 use jolt_program::{
     execution::{JoltProgram, TraceError},
-    preprocess::BytecodePCMapper,
+    preprocess::{ram::bytecode_code_region, BytecodePCMapper},
 };
 use jolt_riscv::SourceInstructionKind;
 
@@ -48,6 +50,8 @@ pub struct CompiledProgram {
     /// same order), so it is collected once.
     advice_jobs: Vec<AdviceJob>,
     pc_map: BytecodePCMapper,
+    /// Plane offset one past the code region the generated stores guard.
+    code_end: u64,
 }
 
 impl CompiledProgram {
@@ -92,16 +96,19 @@ impl CompiledProgram {
         // kind and inline key, which the per-group advice computations need.
         let sources = Self::source_rows(program)?;
 
+        let code_region = bytecode_code_region(rows, RAM_START_ADDRESS)
+            .map_err(|_| TraceError::Backend("invalid source code region"))?;
+
         // Four bodies: {execute, record} x {eager, pausable}. Compilation is
         // ~10ms per body, so keeping the eager paths free of the chunk-boundary
         // check is worth the duplication.
-        let (fast, advice_jobs) =
-            CompiledBody::compile(rows, &sources, emitters, EmitMode::Fast, false)?;
-        let (record, _) = CompiledBody::compile(rows, &sources, emitters, EmitMode::Record, false)?;
-        let (fast_pausable, _) =
-            CompiledBody::compile(rows, &sources, emitters, EmitMode::Fast, true)?;
-        let (record_pausable, _) =
-            CompiledBody::compile(rows, &sources, emitters, EmitMode::Record, true)?;
+        let compile = |mode, pausable| {
+            CompiledBody::compile(rows, &sources, emitters, &code_region, mode, pausable)
+        };
+        let (fast, advice_jobs) = compile(EmitMode::Fast, false)?;
+        let (record, _) = compile(EmitMode::Record, false)?;
+        let (fast_pausable, _) = compile(EmitMode::Fast, true)?;
+        let (record_pausable, _) = compile(EmitMode::Record, true)?;
 
         Ok(Self {
             fast,
@@ -110,11 +117,16 @@ impl CompiledProgram {
             record_pausable,
             advice_jobs,
             pc_map,
+            code_end: 8 * code_region.end as u64,
         })
     }
 
     pub(super) fn pc_map(&self) -> &BytecodePCMapper {
         &self.pc_map
+    }
+
+    pub(super) fn code_end(&self) -> u64 {
+        self.code_end
     }
 
     pub fn advice_jobs_ptr(&self) -> *const AdviceJob {
@@ -202,6 +214,7 @@ pub struct Emitter {
     group_offsets: Vec<(u64, AssemblyOffset)>,
     pub text_base: u64,
     pub text_span: u64,
+    code_region: Range<usize>,
 }
 
 impl Emitter {
@@ -256,6 +269,7 @@ impl CompiledBody {
         rows: &[JoltInstructionRow],
         sources: &SourceMap,
         emitters: &EmitterSet,
+        code_region: &Range<usize>,
         mode: EmitMode,
         pausable: bool,
     ) -> Result<(Self, Vec<AdviceJob>), TraceError> {
@@ -285,15 +299,19 @@ impl CompiledBody {
             group_offsets: Vec::new(),
             text_base,
             text_span,
+            code_region: code_region.clone(),
         };
 
         let entry = emitter.emit_prologue();
 
-        let mut previous_address = None;
+        let mut previous: Option<&JoltInstructionRow> = None;
         for (row_index, row) in rows.iter().enumerate() {
             emitter.row_index = row_index;
             let address = row.address as u64;
-            if previous_address != Some(address) {
+            if previous.is_none_or(|last| last.address != row.address) {
+                if let Some(last) = previous {
+                    emitter.emit_fallthrough(last, Some(address));
+                }
                 // Group start: define the branch-target label, record the jump
                 // table offset, and emit this group's advice computation (which
                 // must observe the pre-group register state) before its rows.
@@ -304,7 +322,6 @@ impl CompiledBody {
                 if emitter.pausable {
                     emitter.emit_group_pause_check(address);
                 }
-                previous_address = Some(address);
                 emitter.finish_advice_group()?;
                 emitter.advice_slot = 0;
                 emitter.advice_ready = false;
@@ -322,11 +339,13 @@ impl CompiledBody {
                 }
             }
             emitters.emit_row(&mut emitter, row)?;
+            previous = Some(row);
         }
         emitter.finish_advice_group()?;
 
-        // Execution falling off the end of the program is a bad jump.
-        emitter.emit_jump_to_bad_jump();
+        if let Some(last) = previous {
+            emitter.emit_fallthrough(last, None);
+        }
         emitter.emit_unmapped_target_stubs();
         let stubs = emitter.emit_stubs();
 

@@ -8,8 +8,8 @@ use jolt_claim_expr::{challenge, constant, opening, Expr, FactoredExpr, Source};
 use jolt_field::{Field, Fr, Ring};
 use jolt_poly::UnivariatePoly;
 use jolt_sumcheck::{
-    receive_masked_rounds, DegreeSchedule, MaskedRound, MemberDegrees, PadSlots, RoundWire,
-    SumcheckDomain, SumcheckDomainSpec, SumcheckRecorder,
+    receive_masked_rounds, BatchedMaskedRounds, DegreeSchedule, MaskedRound, MemberDegrees,
+    PadSlots, RoundWire, SumcheckDomain, SumcheckDomainSpec, SumcheckRecorder,
 };
 use jolt_transcript::{
     protocol_tag, prover_transcript, verifier_transcript, Blake2b512, BytesMsg, ClaimDomain,
@@ -123,9 +123,16 @@ fn prove() -> Proof {
     let claimed_sum: Fr = a.iter().zip(&b).map(|(a, b)| *a * *b).sum();
     let layout = layout();
     let pads: Vec<Fr> = (0..layout.num_pads).map(|i| fr(1000 + i as u64)).collect();
-    let mut committed = CommittedPads::new(layout, pads.clone(), ()).unwrap();
     let mut tape = MaskedMessages::default();
     let mut transcript = prover_transcript::<Blake2b512>(&PROTOCOL, &BytesMsg(LABEL));
+    let mut committed = CommittedPads::commit(
+        layout,
+        pads.clone(),
+        (),
+        &BytesMsg(b"pads"),
+        &mut transcript,
+    )
+    .unwrap();
 
     let _ = prove_uniskip_masked(
         &mut committed,
@@ -180,44 +187,58 @@ fn prove() -> Proof {
 struct Received {
     uniskip: Vec<MaskedRound<Fr>>,
     uniskip_claim: (Fr, usize),
-    rounds: Vec<MaskedRound<Fr>>,
+    batch: BatchedMaskedRounds<Fr>,
     claims: [(Fr, usize); 2],
     auxiliary: Vec<Fr>,
     auxiliary_slots: PadSlots,
 }
 
-fn receive(tape: &MaskedMessages<Fr>) -> Received {
+fn replay(tape: &MaskedMessages<Fr>) -> Result<Received, ZkError> {
     let mut transcript = verifier_transcript::<Blake2b512>(&PROTOCOL, &BytesMsg(LABEL), &[]);
     let layout = layout();
     let auxiliary_len = layout.auxiliary.len();
-    let mut view = CommittedPadsView::new(layout, ());
-    let mut reader = MaskedReader::new(tape);
-    let mut channel = view.channel(&mut reader, &mut transcript);
+    let view = CommittedPadsView::receive(layout, BytesMsg(b"pads"), &mut transcript);
+    let mut session = MaskedSession::new(view, MaskedReader::new(tape));
+    let mut channel = session.channel(&mut transcript);
     let uniskip = receive_masked_rounds::<Fr, _>(
         &DegreeSchedule::uniform(1, DEGREE),
         RoundWire::Full,
         &mut channel,
-    )
-    .unwrap();
-    let (uniskip_claim, uniskip_slot) = channel.receive_private(1).unwrap();
-    let rounds = receive_masked_rounds::<Fr, _>(
-        &DegreeSchedule::uniform(NUM_VARS, DEGREE),
-        RoundWire::Compressed,
-        &mut channel,
-    )
-    .unwrap();
-    let (claims, slots) = channel.receive_private(2).unwrap();
-    let (auxiliary, auxiliary_slots) = channel.receive_private(auxiliary_len).unwrap();
-    reader.finish().unwrap();
-    view.finish().unwrap();
-    Received {
+    )?;
+    let (uniskip_claim, uniskip_slot) = channel.receive_private(1)?;
+    let degrees = DegreeSchedule::uniform(NUM_VARS, DEGREE);
+    let wire = RoundWire::Compressed;
+    let rounds = receive_masked_rounds::<Fr, _>(&degrees, wire, &mut channel)?;
+    let batch = BatchedMaskedRounds::try_new(rounds, vec![fr(1)], degrees, wire)?;
+    let (claims, slots) = channel.receive_private(2)?;
+    let (auxiliary, auxiliary_slots) = channel.receive_private(auxiliary_len)?;
+    session.finish()?;
+    Ok(Received {
         uniskip,
         uniskip_claim: (uniskip_claim[0], uniskip_slot.start),
-        rounds,
+        batch,
         claims: [(claims[0], slots.start), (claims[1], slots.start + 1)],
         auxiliary,
         auxiliary_slots,
-    }
+    })
+}
+
+fn receive(tape: &MaskedMessages<Fr>) -> Received {
+    replay(tape).unwrap()
+}
+
+#[test]
+fn proof_boundary_rejects_an_inexact_tape() {
+    let mut tape = prove().tape;
+    let value = tape.values.pop().unwrap();
+    assert!(matches!(replay(&tape), Err(ZkError::MaskedTapeExhausted)));
+
+    tape.values.extend([value, fr(0)]);
+    assert!(matches!(replay(&tape), Err(ZkError::MaskedTapeTrailing)));
+
+    let _ = tape.values.pop();
+    tape.nonces.push(0);
+    assert!(matches!(replay(&tape), Err(ZkError::MaskedTapeTrailing)));
 }
 
 fn relation(received: &Received, claimed_sum: Fr) -> ResidualRelation<Fr> {
@@ -240,8 +261,8 @@ fn relation(received: &Received, claimed_sum: Fr) -> ResidualRelation<Fr> {
     let running = sumcheck_rows(
         &mut relation,
         AffineRow::constant(claimed_sum),
-        &received.rounds,
-        &DegreeSchedule::uniform(NUM_VARS, DEGREE),
+        received.batch.rounds(),
+        received.batch.degrees(),
         &RoundFormat::Compressed,
     )
     .unwrap();
@@ -324,7 +345,17 @@ fn changing_any_masked_value_breaks_a_row() {
     let mut perturbations: Vec<Perturbation> = Vec::new();
     for round in 0..NUM_VARS {
         for index in 0..DEGREE {
-            perturbations.push(Box::new(move |r| r.rounds[round].wire[index] += one));
+            perturbations.push(Box::new(move |r| {
+                let mut rounds = r.batch.rounds().to_vec();
+                rounds[round].wire[index] += one;
+                r.batch = BatchedMaskedRounds::try_new(
+                    rounds,
+                    r.batch.batching_coefficients().to_vec(),
+                    r.batch.degrees().clone(),
+                    RoundWire::Compressed,
+                )
+                .unwrap();
+            }));
         }
     }
     for index in 0..=DEGREE {
@@ -369,7 +400,7 @@ fn rounds_off_their_degree_schedule_are_rejected() {
         sumcheck_rows(
             &mut relation,
             input.clone(),
-            &received.rounds,
+            received.batch.rounds(),
             &schedule,
             &RoundFormat::Compressed,
         ),
@@ -383,7 +414,7 @@ fn rounds_off_their_degree_schedule_are_rejected() {
         sumcheck_rows(
             &mut relation,
             input,
-            &received.rounds,
+            received.batch.rounds(),
             &DegreeSchedule::uniform(NUM_VARS - 1, DEGREE),
             &RoundFormat::Compressed,
         ),
@@ -392,6 +423,27 @@ fn rounds_off_their_degree_schedule_are_rejected() {
             got: 3
         })
     ));
+}
+
+#[test]
+fn round_pad_slots_must_stay_in_the_base_range() {
+    let received = receive(&prove().tape);
+    let layout = PadLayout::new(DEGREE, DEGREE).unwrap();
+    let mut relation = ResidualRelation::new(layout, 0);
+    let mut round = received.batch.rounds()[0].clone();
+    for start in [1, usize::MAX] {
+        round.slots.start = start;
+        assert!(matches!(
+            sumcheck_rows(
+                &mut relation,
+                AffineRow::constant(fr(0)),
+                std::slice::from_ref(&round),
+                &DegreeSchedule::uniform(1, DEGREE),
+                &RoundFormat::Compressed,
+            ),
+            Err(ZkError::InvalidRelation { .. })
+        ));
+    }
 }
 
 #[test]
@@ -595,6 +647,39 @@ fn lowering_domains_agree_on_random_formulas() {
     }
 }
 
+#[cfg(feature = "blindfold")]
+#[test]
+fn lowers_the_committed_lattice_cycle_output() {
+    use std::collections::BTreeMap;
+
+    use jolt_claims::protocols::jolt::geometry::bytecode::BytecodeReadRafDimensions;
+    use jolt_claims::protocols::jolt::lattice::relations::read_raf::LatticeReadRafCyclePhaseCommitted;
+    use jolt_claims::{referenced_openings, SymbolicSumcheck};
+
+    let relation =
+        LatticeReadRafCyclePhaseCommitted::new(BytecodeReadRafDimensions::new(10, 12, 3));
+    let expr = relation.output_expression::<Fr>();
+    let openings: BTreeMap<_, _> = referenced_openings([expr.clone()])
+        .into_iter()
+        .zip((2..).map(fr))
+        .collect();
+    let expected = expr.evaluate(|id| openings[id], |_| fr(3), |_| fr(7));
+    let mut values = ValuesDomain::default();
+    let lowered = lower_factored(
+        &relation.output_factored(),
+        &mut values,
+        &mut ProductMemo::default(),
+        &mut |id| Ok(openings[id]),
+        &mut |source| match source {
+            Source::Challenge(_) => Ok(fr(3)),
+            Source::Derived(_) => Ok(fr(7)),
+            Source::Opening(_) => unreachable!(),
+        },
+    )
+    .unwrap();
+    assert_eq!(evaluate(&lowered), expected);
+}
+
 fn no_public(_: &Source<usize, (), usize>) -> Result<Fr, ZkError> {
     unreachable!()
 }
@@ -795,7 +880,7 @@ mod single_instance {
     use jolt_field::{Ext2, ExtField, Prime128Offset275 as Fp};
     use jolt_poly::{Point, UnivariatePoly};
     use jolt_sumcheck::{
-        prove_single_with, visit_single_rounds, FullRounds, ProveRounds, SingleFormat,
+        prove_single_with, visit_single_rounds, ProveRounds, ProverRoundChannel, SingleFormat,
         SingleInstance,
     };
     use jolt_transcript::ClaimDomain;
@@ -918,8 +1003,7 @@ mod single_instance {
         let mut tape = MaskedMessages::default();
         let mut transcript = prover_transcript::<H>(&PROTOCOL, &BytesMsg(LABEL));
         let mut channel = committed.channel(&mut tape, &mut transcript);
-        let reduction =
-            prove_single_with(&mut FullRounds::new(&mut kernel), &instance, &mut channel).unwrap();
+        let reduction = prove_single_with(&mut kernel, &instance, &mut channel).unwrap();
         let _: PadSlots = channel.send_private(&[kernel.a[0], kernel.b[0]]).unwrap();
         committed.finish().unwrap();
 
@@ -992,6 +1076,51 @@ mod single_instance {
             let wrong = relation(eq_factored, claim + fp(1));
             assert!(wrong.first_violation(&pads(), &[]).unwrap().is_some());
         }
+    }
+
+    #[test]
+    fn full_round_nonces_follow_the_scheduled_degree() {
+        let schedule = DegreeSchedule::batched::<Fp>(
+            2,
+            [MemberDegrees {
+                offset: 0,
+                degree: 3,
+                round_degrees: vec![1, 3],
+            }],
+        )
+        .unwrap();
+        let layout = PadLayout::new(6, 0).unwrap();
+        let mut pads = CommittedPads::new(layout.clone(), vec![fp(11); 6], ()).unwrap();
+        let mut tape = MaskedMessages::default();
+        let mut transcript = prover_transcript::<H>(&PROTOCOL, &BytesMsg(LABEL));
+        let mut channel = pads.channel(&mut tape, &mut transcript);
+        let mut expected = Vec::new();
+        for (round, (degree, width)) in [(1, 2), (3, 4)].into_iter().enumerate() {
+            channel.send_round(round, &vec![fp(0); width]).unwrap();
+            expected.push(channel.round_challenge(round, degree).unwrap());
+        }
+        assert_eq!(tape.nonces.len(), 2);
+
+        let replay = |tape: &MaskedMessages<Fp>| {
+            let mut transcript = verifier_transcript::<H>(&PROTOCOL, &BytesMsg(LABEL), &[]);
+            let view = CommittedPadsView::new(layout.clone(), ());
+            let mut session = MaskedSession::new(view, MaskedReader::new(tape));
+            let rounds = receive_masked_rounds(
+                &schedule,
+                RoundWire::Full,
+                &mut session.channel(&mut transcript),
+            )?;
+            session.finish()?;
+            Ok::<_, ZkError>(
+                rounds
+                    .into_iter()
+                    .map(|round| round.challenge)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(replay(&tape).unwrap(), expected);
+        let _ = tape.nonces.pop();
+        assert!(matches!(replay(&tape), Err(ZkError::MaskedTapeExhausted)));
     }
 
     /// An extension element takes one pad per base coordinate, in the order

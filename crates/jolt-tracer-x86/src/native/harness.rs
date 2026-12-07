@@ -3,9 +3,10 @@
 //! differential tests and the iai microbenchmarks.
 
 use common::constants::{RAM_START_ADDRESS, REGISTER_COUNT};
-use common::jolt_device::{JoltDevice, MemoryConfig};
+use common::jolt_device::{JoltDevice, MemoryConfig, MemoryLayout};
 use jolt_program::execution::{JoltProgram, TraceError};
 use jolt_riscv::{JoltInstructionKind, JoltInstructionRow, NormalizedOperands};
+use tracer::emulator::io_gap::IoGapMemory;
 
 /// The row-emission seam, re-exported so emitter A/B experiments (benches,
 /// integration tests, the Alternative 11 stencil spike) can build their own
@@ -13,35 +14,36 @@ use jolt_riscv::{JoltInstructionKind, JoltInstructionRow, NormalizedOperands};
 pub use super::compile::emitter::{EmitOutcome, EmitterSet, RowEmitter};
 pub use super::compile::CompiledProgram;
 use super::memory::MemoryPlane;
-use super::state::{ExitReason, GuestState, HostContext};
+pub use super::state::ExitReason;
+use super::state::{GuestState, HostContext};
 
-/// Source address of the row under test. Terminal rows (always-taken
-/// self-branches with no register effects) catch the fall-through and the
-/// ±8 branch targets.
+/// Source address of the row under test. Terminal rows (`jolt.success`
+/// halts with no register effects) catch the fall-through and the ±8 branch
+/// targets.
 pub const TEST_ADDR: u64 = RAM_START_ADDRESS + 0x1000;
 /// RAM scratch region seeded identically on both sides for memory-op rows.
 pub const SCRATCH_START: u64 = RAM_START_ADDRESS + 0x2000;
 pub const SCRATCH_DWORDS: usize = 512;
-pub const MEM_CAPACITY: u64 = 1 << 20;
+const HEAP_SIZE: u64 = 1 << 20;
 
 pub fn memory_config() -> MemoryConfig {
     MemoryConfig {
-        heap_size: MEM_CAPACITY,
+        heap_size: HEAP_SIZE,
         program_size: Some(1024),
         ..Default::default()
     }
 }
 
-/// An always-taken self-branch: `Beq x0, x0, 0`. Terminates via PC-stall
-/// with no register or memory effects.
+/// A `jolt.success` halt that links into x0, so it has no register or memory
+/// effect: the run ends with `ExitReason::HaltedSuccess` at `address`.
 pub fn terminal_row(address: u64) -> JoltInstructionRow {
     JoltInstructionRow {
-        instruction_kind: JoltInstructionKind::BEQ,
+        instruction_kind: JoltInstructionKind::JoltSuccess,
         address: address as usize,
         operands: NormalizedOperands {
             rs1: Some(0),
-            rs2: Some(0),
-            rd: None,
+            rs2: None,
+            rd: Some(0),
             imm: 0,
         },
         virtual_sequence_remaining: None,
@@ -115,7 +117,7 @@ impl Prepared {
     ) -> Result<Self, TraceError> {
         Ok(Self {
             compiled: CompiledProgram::compile(program)?,
-            plane: MemoryPlane::new(MEM_CAPACITY as usize)?,
+            plane: MemoryPlane::for_layout(&MemoryLayout::new(&memory_config()))?,
             entry: program.entry_address,
             pre_regs,
         })
@@ -125,6 +127,7 @@ impl Prepared {
     pub fn run_once(&mut self) -> Result<u64, TraceError> {
         let mut host = HostContext {
             device: JoltDevice::new(&memory_config()),
+            io_gap: IoGapMemory::default(),
             advice_tape: Vec::new(),
             advice_cursor: 0,
             helper_error: None,
@@ -137,6 +140,8 @@ impl Prepared {
             fault_addr: 0,
             mem_base: self.plane.base() as u64,
             mem_size: self.plane.size() as u64,
+            // Earlier runs may have left values anywhere in the reused plane.
+            high_water: self.plane.size() as u64,
             host: &raw mut host,
             advice_slots: [0; crate::native::state::ADVICE_SLOTS],
             advice_jobs: self.compiled.advice_jobs_ptr(),
@@ -147,8 +152,8 @@ impl Prepared {
         });
         guest.x[0] = 0;
         self.compiled.run(&mut guest)?;
-        if guest.exit != ExitReason::Terminated as u64 {
-            return Err(TraceError::Backend("benchmark program did not terminate"));
+        if guest.exit != ExitReason::HaltedSuccess as u64 {
+            return Err(TraceError::Backend("benchmark program did not halt"));
         }
         Ok(guest.trace_len)
     }
@@ -180,20 +185,19 @@ pub fn run_program(
 ) -> Result<Outcome, TraceError> {
     let compiled = CompiledProgram::compile(program)?;
 
-    let plane = MemoryPlane::new(MEM_CAPACITY as usize)?;
+    // The scratch region lies above `stack_end`, outside the program image
+    // that `for_layout` admits, so the plane takes the full RAM span.
+    let layout = MemoryLayout::new(&memory_config());
+    let mut plane = MemoryPlane::new(layout.ram_size()? as usize)?;
     let base = plane.base();
-    for (i, &dword) in scratch.iter().enumerate() {
-        let offset = (SCRATCH_START - RAM_START_ADDRESS) as usize + i * 8;
-        // SAFETY: scratch region is far inside MEM_CAPACITY.
-        unsafe {
-            base.add(offset)
-                .cast::<u8>()
-                .copy_from(dword.to_le_bytes().as_ptr(), 8);
-        }
-    }
+    let scratch_image: Vec<(u64, u8)> = (SCRATCH_START..)
+        .zip(scratch.iter().flat_map(|dword| dword.to_le_bytes()))
+        .collect();
+    plane.init_from_image(&scratch_image)?;
 
     let mut host = HostContext {
         device: JoltDevice::new(&memory_config()),
+        io_gap: IoGapMemory::default(),
         advice_tape: advice.to_vec(),
         advice_cursor: 0,
         helper_error: None,
@@ -206,6 +210,11 @@ pub fn run_program(
         fault_addr: 0,
         mem_base: plane.base() as u64,
         mem_size: plane.size() as u64,
+        high_water: GuestState::initial_high_water(
+            &host.device.memory_layout,
+            compiled.code_end(),
+            &plane,
+        ),
         host: &raw mut host,
         advice_slots: [0; crate::native::state::ADVICE_SLOTS],
         advice_jobs: compiled.advice_jobs_ptr(),
@@ -222,7 +231,7 @@ pub fn run_program(
     for (i, slot) in scratch_out.iter_mut().enumerate() {
         let offset = (SCRATCH_START - RAM_START_ADDRESS) as usize + i * 8;
         let mut bytes = [0u8; 8];
-        // SAFETY: scratch region is far inside MEM_CAPACITY.
+        // SAFETY: the scratch region lies inside the plane.
         unsafe {
             base.add(offset).cast::<u8>().copy_to(bytes.as_mut_ptr(), 8);
         }

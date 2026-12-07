@@ -62,12 +62,17 @@ pub trait SumcheckRecorder<F: Field> {
     /// stage that produced them, so the transcript never sees the scalars.
     fn absorb_input_claims<T: Transcript>(&mut self, input_claims: &[F], transcript: &mut T);
 
-    /// Record one round polynomial and squeeze the round challenge. Clear:
-    /// appended compressed, after its count word, then the round's proof of
-    /// work is ground at the difficulty for `degree_bound` (the round's degree
-    /// in the batch's schedule, which the verifier prices the round at). Committed: Pedersen
-    /// commitment appended, with no proof of work (the challenge set must be
-    /// wide enough to need none).
+    /// Whether the batch must supply the polynomial at its public scheduled
+    /// width, including zero leading coefficients.
+    #[cfg(feature = "prover")]
+    fn retains_scheduled_width(&self) -> bool {
+        false
+    }
+
+    /// Record one round polynomial and squeeze the round challenge. Scheduled
+    /// clear rounds absorb exactly `degree_bound` compressed coefficients,
+    /// then grind at that degree. Committed rounds absorb a Pedersen
+    /// commitment and carry no proof of work.
     #[cfg(feature = "prover")]
     fn absorb_round<T>(
         &mut self,
@@ -113,6 +118,8 @@ pub struct RecordedSumcheck<F: Field, P> {
 pub struct ClearSumcheckRecorder<F: Field> {
     round_polynomials: Vec<CompressedPoly<F>>,
     pow_nonces: Vec<u64>,
+    #[cfg(feature = "prover")]
+    scheduled: bool,
 }
 
 impl<F: Field> Default for ClearSumcheckRecorder<F> {
@@ -126,6 +133,18 @@ impl<F: Field> ClearSumcheckRecorder<F> {
         Self {
             round_polynomials: Vec::new(),
             pow_nonces: Vec::new(),
+            #[cfg(feature = "prover")]
+            scheduled: true,
+        }
+    }
+
+    /// Retains the length-prefixed compressed round encoding used by standalone
+    /// Spartan proofs and verified by `SumcheckVerifier::verify_compressed`.
+    #[cfg(feature = "prover")]
+    pub fn length_prefixed() -> Self {
+        Self {
+            scheduled: false,
+            ..Self::new()
         }
     }
 }
@@ -140,6 +159,11 @@ impl<F: Field + Encoding> SumcheckRecorder<F> for ClearSumcheckRecorder<F> {
     }
 
     #[cfg(feature = "prover")]
+    fn retains_scheduled_width(&self) -> bool {
+        self.scheduled
+    }
+
+    #[cfg(feature = "prover")]
     fn absorb_round<T>(
         &mut self,
         round_poly: &UnivariatePoly<F>,
@@ -150,13 +174,21 @@ impl<F: Field + Encoding> SumcheckRecorder<F> for ClearSumcheckRecorder<F> {
         T: FieldTranscript<F> + ProverTranscript,
     {
         let compressed = round_poly.compress();
-        append_compressed_round(transcript, compressed.coeffs_except_linear_term());
-        grind_round(
-            degree_bound,
-            self.round_polynomials.len(),
-            &mut self.pow_nonces,
-            transcript,
-        )?;
+        let sent = compressed.coeffs_except_linear_term();
+        let round = self.round_polynomials.len();
+        if self.scheduled {
+            if sent.len() != degree_bound {
+                return Err(SumcheckError::WrongRoundWidth {
+                    round,
+                    expected: degree_bound,
+                    got: sent.len(),
+                });
+            }
+            transcript.append_private(sent);
+        } else {
+            append_compressed_round(transcript, sent);
+        }
+        grind_round(degree_bound, round, &mut self.pow_nonces, transcript)?;
         let challenge = transcript.challenge()?;
         self.round_polynomials.push(compressed);
         Ok(challenge)
