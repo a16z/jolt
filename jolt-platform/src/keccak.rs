@@ -20,6 +20,7 @@ pub mod hash;
 
 /// Permutes a Keccak state in place for callers that manage absorption separately.
 #[cfg(target_arch = "riscv64")]
+#[inline]
 pub fn keccakf(state: &mut [u64; 25]) {
     // SAFETY: a0 points to 25 aligned words with exclusive access. The
     // instruction reads and writes this same array without changing registers.
@@ -30,6 +31,7 @@ pub fn keccakf(state: &mut [u64; 25]) {
 
 /// XORs a 136-byte rate block into the state and permutes the state in one call.
 #[cfg(target_arch = "riscv64")]
+#[inline]
 pub fn keccakf_xor(state: &mut [u64; 25], message: &[u64; 17]) {
     // SAFETY: a0 points to 25 aligned state words and a1 to 17 aligned input
     // words. The mutable state borrow is exclusive and the instruction writes
@@ -46,6 +48,7 @@ pub fn keccakf_xor(state: &mut [u64; 25], message: &[u64; 17]) {
 
 /// Hashes `left || right` in one SHA3-256 instruction for a pair of 32-byte nodes.
 #[cfg(target_arch = "riscv64")]
+#[inline]
 pub fn sha3_256_64(left: &[u64; 4], right: &[u64; 4], output: &mut [u64; 4]) {
     // SAFETY: a0, a1 and a2 each point to four aligned words. The read-only
     // inputs may overlap, and the exclusive output is disjoint from both.
@@ -63,6 +66,7 @@ pub fn sha3_256_64(left: &[u64; 4], right: &[u64; 4], output: &mut [u64; 4]) {
 
 /// Hashes `left || right` in one Keccak-256 instruction for a pair of 32-byte nodes.
 #[cfg(target_arch = "riscv64")]
+#[inline]
 pub fn keccak256_64(left: &[u64; 4], right: &[u64; 4], output: &mut [u64; 4]) {
     // SAFETY: a0, a1 and a2 each point to four aligned words. The read-only
     // inputs may overlap, and the exclusive output is disjoint from both.
