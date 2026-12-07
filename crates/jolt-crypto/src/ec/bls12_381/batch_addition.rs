@@ -1,8 +1,6 @@
 //! Affine tree reductions using Montgomery batch inversion at each level.
 
 use ark_bls12_381::{Fq, G1Affine};
-#[cfg(feature = "parallel")]
-use ark_ff::fields::serial_batch_inversion_and_mul;
 use ark_ff::{batch_inversion, AdditiveGroup, Field, Zero};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
@@ -33,42 +31,6 @@ fn check_indices<'a>(
 }
 
 fn reduce(bases: &[G1Affine], indices_sets: &[Vec<usize>]) -> Vec<G1Affine> {
-    #[cfg(feature = "parallel")]
-    fn reduce_wide_levels(mut points: Vec<G1Affine>) -> Vec<G1Affine> {
-        const PAIRS_PER_CHUNK: usize = 512;
-        const MIN_PARALLEL_PAIRS: usize = 2 * PAIRS_PER_CHUNK;
-
-        if points.len() / 2 < MIN_PARALLEL_PAIRS {
-            return points;
-        }
-        let mut next = vec![G1Affine::identity(); points.len().div_ceil(2)];
-        let mut denominators = vec![Fq::ZERO; points.len() / 2];
-        while points.len() / 2 >= MIN_PARALLEL_PAIRS {
-            let (pairs, tail) = points.as_chunks::<2>();
-            let pair_count = pairs.len();
-            denominators.truncate(pair_count);
-            next.truncate(pair_count);
-            // Each worker can invert its own block and write disjoint outputs.
-            // The second point buffer keeps these writes clear of unread pairs.
-            pairs
-                .par_chunks(PAIRS_PER_CHUNK)
-                .zip(denominators.par_chunks_mut(PAIRS_PER_CHUNK))
-                .zip(next.par_chunks_mut(PAIRS_PER_CHUNK))
-                .for_each(|((pairs, inverses), sums)| {
-                    for (&[a, b], inverse) in pairs.iter().zip(&mut *inverses) {
-                        *inverse = denominator(a, b);
-                    }
-                    serial_batch_inversion_and_mul(inverses, &Fq::ONE);
-                    for ((&[a, b], &inverse), sum) in pairs.iter().zip(&*inverses).zip(sums) {
-                        *sum = add_affine(a, b, inverse);
-                    }
-                });
-            next.extend_from_slice(tail);
-            std::mem::swap(&mut points, &mut next);
-        }
-        points
-    }
-
     let mut total = 0;
     let mut sets: Vec<_> = indices_sets
         .iter()
@@ -86,7 +48,7 @@ fn reduce(bases: &[G1Affine], indices_sets: &[Vec<usize>]) -> Vec<G1Affine> {
     let gather = |index: usize| bases[index];
     let mut points = Vec::with_capacity(total);
     #[cfg(feature = "parallel")]
-    if total >= 2048 && sets.len() > 1 {
+    if total >= 2048 {
         // Indexed collection writes directly into disjoint ranges of the flat point buffer.
         let mut flat_indices = Vec::with_capacity(total);
         flat_indices.extend(indices);
@@ -101,11 +63,6 @@ fn reduce(bases: &[G1Affine], indices_sets: &[Vec<usize>]) -> Vec<G1Affine> {
     #[cfg(not(feature = "parallel"))]
     points.extend(indices.map(gather));
 
-    #[cfg(feature = "parallel")]
-    if let [set] = sets.as_mut_slice() {
-        points = reduce_wide_levels(points);
-        set.end = points.len();
-    }
     let mut denominators = Vec::with_capacity(points.len() / 2);
 
     loop {

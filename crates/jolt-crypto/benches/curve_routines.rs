@@ -59,45 +59,31 @@ fn main() {
         let middle = times.len() / 2;
         times.select_nth_unstable(middle).1.as_secs_f64() * 1e3
     }
-    fn compare<'a>(
+    fn compare(
         name: &str,
         size: usize,
         sample_count: NonZeroUsize,
-        mut required: [&'a mut dyn FnMut() -> Duration; 4],
-        optional: Option<&'a mut dyn FnMut() -> Duration>,
+        mut runs: [&mut dyn FnMut() -> Duration; 5],
     ) {
-        let mut required_times: [Vec<Duration>; 4] =
+        let mut times: [Vec<Duration>; 5] =
             std::array::from_fn(|_| Vec::with_capacity(sample_count.get()));
-        let mut optional_times = optional
-            .as_ref()
-            .map(|_| Vec::with_capacity(sample_count.get()));
-        let mut slots: Vec<_> = required
-            .iter_mut()
-            .zip(&mut required_times)
-            .map(|(run, times)| (&mut **run, times))
-            .chain(optional.zip(optional_times.as_mut()))
-            .collect();
-        for (run, _) in &mut slots {
+        for run in &mut runs {
             let _ = run();
         }
         // Rotate the order to distribute the effects of scheduling and thermal drift.
-        let slot_count = slots.len();
         for round in 0..sample_count.get() {
-            let (before, from) = slots.split_at_mut(round % slot_count);
-            for (run, times) in from.iter_mut().chain(before) {
-                times.push(run());
+            for slot in 0..runs.len() {
+                let slot = (slot + round) % runs.len();
+                times[slot].push(runs[slot]());
             }
         }
-        let [bn, bn_plain, bls, bls_plain] = required_times.map(median_ms);
+        let [bn, bn_plain, bls, bls_plain, bn_other] = times.map(median_ms);
         let bn_speedup = bn_plain / bn;
         let bls_speedup = bls_plain / bls;
         let ratio = bls_speedup / bn_speedup;
         let below_floor = if ratio < RATIO_FLOOR { '<' } else { ' ' };
-        let bn_other = optional_times
-            .map(median_ms)
-            .map_or(String::new(), |ms| format!("{ms:.3}"));
         println!(
-            "{name:32} {size:5} {bn:10.3} {bn_plain:10.3} {bls:10.3} {bls_plain:10.3}          {bn_speedup:6.2} {bls_speedup:6.2} {ratio:6.3}{below_floor} {bn_other:>10}"
+            "{name:32} {size:5} {bn:10.3} {bn_plain:10.3} {bls:10.3} {bls_plain:10.3}          {bn_speedup:6.2} {bls_speedup:6.2} {ratio:6.3}{below_floor} {bn_other:10.3}"
         );
     }
 
@@ -132,11 +118,11 @@ fn main() {
                             .for_each(|(v, &a)| *v = $plain(*v, a, $bls_scalar));
                         v
                     }),
+                    &mut measure(bn_inputs, |mut v| {
+                        $vendored(&mut v, bn_addends, $bn_scalar);
+                        v
+                    }),
                 ],
-                Some(&mut measure(bn_inputs, |mut v| {
-                    $vendored(&mut v, bn_addends, $bn_scalar);
-                    v
-                })),
             );
         }};
     }
@@ -181,11 +167,11 @@ fn main() {
                             .collect::<Vec<_>>()
                     },
                 ),
+                &mut measure(
+                    || (),
+                    |()| vendored::glv_two::fixed_base_vector_msm_g1(&bn_g1[0], bn_scalars),
+                ),
             ],
-            Some(&mut measure(
-                || (),
-                |()| vendored::glv_two::fixed_base_vector_msm_g1(&bn_g1[0], bn_scalars),
-            )),
         );
 
         update!(
@@ -288,11 +274,11 @@ fn main() {
                             .collect::<Vec<_>>()
                     },
                 ),
+                &mut measure(
+                    || (),
+                    |()| vendored::glv_four::glv_four_scalar_mul_online(bn_scalar, bn_g2),
+                ),
             ],
-            Some(&mut measure(
-                || (),
-                |()| vendored::glv_four::glv_four_scalar_mul_online(bn_scalar, bn_g2),
-            )),
         );
     };
 
@@ -388,11 +374,11 @@ fn main() {
                         bls::G1Projective::normalize_batch(&sums)
                     },
                 ),
+                &mut measure(
+                    || (),
+                    |()| production::batch_g1_additions_multi(&bn_affine, &sets),
+                ),
             ],
-            Some(&mut measure(
-                || (),
-                |()| production::batch_g1_additions_multi(&bn_affine, &sets),
-            )),
         );
     }
 }

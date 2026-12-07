@@ -349,8 +349,8 @@ fn update_vectors(
     #[cfg(feature = "parallel")]
     let pairs = {
         // Short chunks keep the last chunk on a slow core short; on an Apple
-        // M4 Max with 16 Rayon threads, 64 per thread measured best for sparse
-        // scalars at 16,384 points.
+        // M4 Max with 16 Rayon threads, 64 chunks per thread measured best for
+        // sparse scalars at 16,384 points.
         let units = 64 * rayon::current_num_threads();
         let chunk = v.len().div_ceil(units).max(8);
         v.par_chunks_mut(chunk).zip(addends.par_chunks(chunk))
