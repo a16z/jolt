@@ -949,7 +949,7 @@ mod tests {
             .public_trial(|trial| trial.check_submitted_public_grind(3, trial_nonce))
             .unwrap();
         assert!(nonce.is_some() && field_nonce.is_some() && trial_nonce.is_some());
-        assert!(prover.narg_string().is_empty());
+        assert_eq!(prover.narg_string(), []);
         assert_eq!(
             prover
                 .grinds()

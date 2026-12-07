@@ -54,6 +54,12 @@ mod no_commitment;
 #[cfg(feature = "transcript-poseidon")]
 mod poseidon;
 mod pow;
+#[cfg(all(
+    feature = "test-utils",
+    feature = "prover-entropy",
+    feature = "prover-grinding"
+))]
+mod pow_test_utils;
 mod private;
 mod prover;
 #[cfg(feature = "prover-grinding")]
@@ -86,6 +92,12 @@ pub use poseidon::PoseidonSponge;
 pub use pow::PowSponge;
 #[cfg(feature = "prover-grinding")]
 pub use pow::{evaluate_candidate, search, search_suffix, Candidates, SpongePow};
+#[cfg(all(
+    feature = "test-utils",
+    feature = "prover-entropy",
+    feature = "prover-grinding"
+))]
+pub use pow_test_utils::sponge_checks;
 pub use private::PrivateChannel;
 #[cfg(all(feature = "prover-grinding", feature = "parallel"))]
 pub use prover::ParallelProverTranscript;

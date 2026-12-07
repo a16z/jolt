@@ -3,17 +3,17 @@
 #![expect(clippy::unwrap_used, reason = "tests")]
 
 use jolt_field::{CanonicalBytes, F8};
-use jolt_transcript::FieldTranscript;
 use jolt_transcript::{
     protocol_tag, prover_transcript, verifier_transcript, Blake2b512, BytesMsg, PoseidonSponge,
     PowSponge, ProverTranscript, VerifierTranscript, MAX_POW_BITS,
 };
+use jolt_transcript::{sponge_checks, FieldTranscript};
 use spongefish::{instantiations::Keccak, DuplexSpongeInit, DuplexSpongeInterface};
 
 #[path = "support/pow.rs"]
 mod support;
 
-use support::{decode, leb128, passes, prover, send_nonce, sponge_checks, verifier, word};
+use support::{decode, leb128, passes, prover, send_nonce, verifier, word};
 
 fn bytes(values: &[F8]) -> Vec<u8> {
     let mut out = vec![0u8; values.len()];

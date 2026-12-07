@@ -49,7 +49,7 @@ transcript-poseidon = ["bn254", "dep:light-poseidon"]
 keccak256-digests = []
 # Use the RV64 Keccak instructions for statement and key digests.
 keccak-precompile = ["dep:jolt-platform"]
-# Scripted challenges, native replay, and work counters for tests.
+# Scripted challenges, native replay, work counters, and nonce conformance tests.
 test-utils = []
 
 [dependencies]
@@ -79,7 +79,11 @@ keccak = "0.2.0"
 getrandom_v04 = { workspace = true, features = ["wasm_js"], optional = true }
 
 [dev-dependencies]
-jolt-transcript = { path = ".", features = ["prover-coins", "prover-grinding"] }
+jolt-transcript = { path = ".", features = [
+  "prover-coins",
+  "prover-grinding",
+  "test-utils",
+] }
 # A production field for the unit tests (`claim_domain`), without turning on
 # this crate's own `solinas` feature.
 jolt-field = { path = "../jolt-field", default-features = false, features = [
