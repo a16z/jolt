@@ -279,7 +279,8 @@ macro_rules! curve_group_law_tests {
             // 0, ±1, ±2, 2^k and 2^k - 1 at the top bits of both scalar
             // fields, then random full-width scalars. -1 is r - 1, the
             // canonical upper edge (its low 28 bits on BN254 and 32 bits on
-            // BLS12-381 are zero); 2^k - 1 carries out of every signed window.
+            // BLS12-381 are zero); the canonical 2^k - 1 cases exercise carry
+            // chains through lower signed windows (top digit holds final carry).
             fn edge_full_width_scalars(rng: &mut ChaCha20Rng, len: usize) -> Vec<$fr> {
                 let one = <$fr>::from_u64(1);
                 let mut power = one;
