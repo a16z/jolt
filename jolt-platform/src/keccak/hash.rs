@@ -7,6 +7,16 @@ const RATE_WORDS: usize = 17;
 const WORD_BYTES: usize = size_of::<u64>();
 const RATE_BYTES: usize = RATE_WORDS * WORD_BYTES;
 
+#[inline(always)]
+fn zeroed_words<const N: usize>() -> [u64; N] {
+    // A register fill avoids the RV64IMAC sysroot memset in an RV64I guest.
+    [if cfg!(target_arch = "riscv64") {
+        core::hint::black_box(0)
+    } else {
+        0
+    }; N]
+}
+
 /// Provides the Keccak backend for streaming digests and Merkle node hashes.
 /// Words represent little-endian lanes. Node calls hash `left || right`.
 pub trait Calls {
@@ -81,8 +91,8 @@ impl<C: Calls> Hasher<C> {
     fn new(calls: C, domain: u64) -> Self {
         Self {
             calls,
-            state: [0; 25],
-            tail: [0; RATE_WORDS],
+            state: zeroed_words(),
+            tail: zeroed_words(),
             used: 0,
             domain,
         }
@@ -93,7 +103,7 @@ impl<C: Calls> Hasher<C> {
         while !bytes.is_empty() {
             if self.used == 0 {
                 if let Some((block, rest)) = bytes.split_first_chunk::<RATE_BYTES>() {
-                    let mut words = [0; RATE_WORDS];
+                    let mut words = zeroed_words();
                     for (lane, word) in words.iter_mut().zip(block.as_chunks::<WORD_BYTES>().0) {
                         *lane = u64::from_le_bytes(*word);
                     }
@@ -105,13 +115,16 @@ impl<C: Calls> Hasher<C> {
             let count = bytes.len().min(RATE_BYTES - self.used);
             let (head, rest) = bytes.split_at(count);
             for (&byte, index) in head.iter().zip(self.used..) {
-                self.tail[index / WORD_BYTES] ^= u64::from(byte) << (8 * (index % WORD_BYTES));
+                // The count bounds this index. Avoid the sysroot bounds-panic path.
+                if let Some(lane) = self.tail.get_mut(index / WORD_BYTES) {
+                    *lane ^= u64::from(byte) << (8 * (index % WORD_BYTES));
+                }
             }
             self.used += count;
             bytes = rest;
             if self.used == RATE_BYTES {
                 self.calls.absorb_rate(&mut self.state, &self.tail);
-                self.tail = [0; RATE_WORDS];
+                self.tail = zeroed_words();
                 self.used = 0;
             }
         }
@@ -130,7 +143,9 @@ impl<C: Calls> Hasher<C> {
     /// Finishes padding and returns the 256-bit digest as four little-endian words.
     #[inline(always)]
     pub fn finalize(mut self) -> [u64; 4] {
-        self.tail[self.used / WORD_BYTES] ^= self.domain << (8 * (self.used % WORD_BYTES));
+        if let Some(lane) = self.tail.get_mut(self.used / WORD_BYTES) {
+            *lane ^= self.domain << (8 * (self.used % WORD_BYTES));
+        }
         self.tail[RATE_WORDS - 1] ^= 1 << 63;
         self.calls.absorb_rate(&mut self.state, &self.tail);
         let [a, b, c, d, ..] = self.state;

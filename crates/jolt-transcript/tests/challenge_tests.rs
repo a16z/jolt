@@ -215,10 +215,10 @@ fn messages_above_the_byte_cap_are_rejected_before_touching_the_sponge() {
 #[test]
 fn empty_messages_leave_the_sponge_untouched() {
     use jolt_transcript::Blake2b512;
-    use jolt_transcript::UniformBytes;
+    use jolt_transcript::{PowSponge, UniformBytes};
     use spongefish::DuplexSpongeInit;
 
-    fn check<H: DuplexSpongeInit<U = u8> + UniformBytes>() {
+    fn check<H: DuplexSpongeInit<U = u8> + UniformBytes + PowSponge>() {
         let mut prover = prover_transcript::<H>(&SESSION, &INSTANCE);
         assert_eq!(
             FieldTranscript::<Fr>::challenge_vector(&mut prover, 0).unwrap(),

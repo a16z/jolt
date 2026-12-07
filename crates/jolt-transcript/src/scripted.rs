@@ -9,6 +9,8 @@ use std::panic::Location;
 #[cfg(feature = "prover-grinding")]
 use crate::pow::SpongePow;
 use crate::pow::{nonce_word, CHECK_BYTES};
+#[cfg(feature = "prover-entropy")]
+use crate::prover::ProverSponge;
 #[cfg(feature = "prover-grinding")]
 use crate::public_trial::sealed::TrialState;
 use crate::transcript::sealed::{Sealed, SealedField};
@@ -269,7 +271,7 @@ impl<T, F, S> ScriptedTranscript<T, F, S> {
 #[cfg(feature = "prover-entropy")]
 impl<H, F, S> ScriptedTranscript<ProverState<H>, F, S>
 where
-    H: DuplexSpongeInit<U = u8> + UniformBytes,
+    H: DuplexSpongeInit<U = u8> + UniformBytes + ProverSponge,
     F: ChallengeCodec,
 {
     /// Starts from a native spongefish session and retains its initialization inputs for replay.
@@ -947,7 +949,7 @@ mod tests {
             .public_trial(|trial| trial.check_submitted_public_grind(3, trial_nonce))
             .unwrap();
         assert!(nonce.is_some() && field_nonce.is_some() && trial_nonce.is_some());
-        assert!(prover.narg_string().is_empty());
+        assert_eq!(prover.narg_string(), []);
         assert_eq!(
             prover
                 .grinds()

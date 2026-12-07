@@ -41,6 +41,7 @@ use crate::codec::{word_padding, AlignedBytes, BytesMsg, INLINE_BYTES, WORD_BYTE
 use crate::pow::{nonce_word, SpongePow, CHECK_BYTES};
 #[cfg(all(feature = "prover-grinding", feature = "parallel"))]
 use crate::prover::public_grind_parallel;
+use crate::prover::ProverSponge;
 #[cfg(feature = "prover-grinding")]
 use crate::ProverTranscript;
 use crate::{ChallengeCodec, ChallengeSetSize, UniformBytes};
@@ -448,7 +449,7 @@ where
 
 impl<H, R, F> SealedField<F> for ProverState<H, R>
 where
-    H: UniformBytes,
+    H: UniformBytes + ProverSponge,
     R: DuplexSpongeInit<U = u8>,
     F: ChallengeCodec,
 {
@@ -468,7 +469,7 @@ where
 
 impl<H, R, F> FieldTranscript<F> for ProverState<H, R>
 where
-    H: UniformBytes,
+    H: UniformBytes + ProverSponge,
     R: DuplexSpongeInit<U = u8>,
     F: ChallengeCodec,
 {

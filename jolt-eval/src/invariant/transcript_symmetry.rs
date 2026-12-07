@@ -10,7 +10,7 @@ use spongefish::{DuplexSpongeInit, VerificationError};
 
 use jolt_transcript::{
     protocol_tag, prover_transcript, verifier_transcript, Blake2b512, BytesMsg, PoseidonSponge,
-    ProverTranscript, TAG_BYTES,
+    ProverState, ProverTranscript, TAG_BYTES,
 };
 
 use crate::invariant::{CheckError, Invariant, InvariantViolation};
@@ -71,6 +71,7 @@ fn arb_scalar(u: &mut Unstructured<'_>) -> ArbitraryResult<JFr> {
 fn run_check<H>(input: &Input) -> Result<(), CheckError>
 where
     H: DuplexSpongeInit<U = u8> + Sync,
+    ProverState<H>: ProverTranscript,
 {
     let mut prover = prover_transcript::<H>(&SESSION, &INSTANCE_DIGEST);
     let mut prover_challenges: Vec<[u8; 32]> = Vec::new();
