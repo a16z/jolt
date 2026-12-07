@@ -2047,4 +2047,55 @@ mod bounded_serde {
         )
         .is_err());
     }
+
+    #[test]
+    fn bounded_deserialize_does_not_invoke_excess_element_decoder() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static DECODED: AtomicUsize = AtomicUsize::new(0);
+
+        #[derive(Debug)]
+        struct CountingElement;
+
+        impl<'de> Deserialize<'de> for CountingElement {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let _ = DECODED.fetch_add(1, Ordering::Relaxed);
+                let _ = u64::deserialize(deserializer)?;
+                Ok(Self)
+            }
+        }
+
+        let two_values = Wire::Seq {
+            items: vec![
+                Wire::Seq {
+                    items: vec![Wire::U64(1), Wire::U64(2)],
+                    size_hint: None,
+                    track: true,
+                },
+                Wire::Seq {
+                    items: vec![],
+                    size_hint: None,
+                    track: false,
+                },
+            ],
+            size_hint: Some(2),
+            track: false,
+        };
+
+        for limit in [0usize, 1] {
+            DECODED.store(0, Ordering::Relaxed);
+            let pulled = Cell::new(0);
+            let err = MaskedMessages::<CountingElement>::deserialize_bounded(
+                WireDeserializer {
+                    wire: two_values.clone(),
+                    pulled: &pulled,
+                },
+                limit,
+                0,
+            )
+            .unwrap_err();
+            assert!(err.0.contains("values length exceeds maximum"));
+            assert_eq!(DECODED.load(Ordering::Relaxed), limit);
+        }
+    }
 }

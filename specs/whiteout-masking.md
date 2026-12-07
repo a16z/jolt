@@ -161,11 +161,12 @@ unsatisfiable), never dropped.
   first operand as a single masked opening (so `a · (b + c)` uses `a` on the
   left and keeps `b + c` affine on the right with zero auxiliary slots);
   BlindFold (`OperandRule::Affine`) takes a non-slot first operand directly as
-  an affine operand with no defining slot. Then come h − 2 `ProductRow`s, each
-  with x the left operand and z a new auxiliary slot, and the last product
-  stays pending as a pair of the stage's check row (below). Slots are
-  allocated per symbolic factor and term, never skipped because a coefficient
-  happens to be zero.
+  an affine operand with no defining slot. Then come h − 2 intermediate
+  products (each emitting a `ProductRow` with x the left operand and a fresh
+  auxiliary slot z on a `ProductMemo` miss, or reusing the memoized slot on a
+  hit), and the last product stays pending as a pair of the stage's check row
+  (below). Slots are allocated per symbolic factor and term, never skipped
+  because a coefficient happens to be zero.
 - **Stage 8** belongs to the back end's PCS integration in `jolt-prover` /
   `jolt-verifier`, not to the stage-agnostic lowering: for Dory,
   y − Σ γ_i scale_i (m̂_i − p_i) = 0 with y = `ResidualVar::Witness(0)`.
@@ -354,8 +355,10 @@ row would lift to its −Z alone, so no back end needs a check.
   `ClearDomain` and `ValuesDomain` compare, `RowsDomain` emits one
   `ProductRow`, and `OperandShapeDomain` records each pair's operand pad.
 - *Lowering.* `lower_factored` returns `ProductSum { pairs, affine }`. A
-  term with h ≥ 2 hidden factors takes h − 2 product slots, plus a defining
-  slot when it has no single-opening factor. Its last product stays pending as
+  term with h ≥ 2 hidden factors has h − 2 intermediate products (allocating a
+  fresh product slot only on a `ProductMemo` miss, reusing any earlier term's
+  matching prefix slot), plus a defining slot under `MaskedSlot` when it has no
+  single-opening factor. Its last product stays pending as
   the pair (x, scale·y). `add` and `scale` act on both parts.
   `ProductSum::into_value` materializes the pending pairs through `product`.
   Input claims use it; on Jolt they are affine, so it takes no slot.

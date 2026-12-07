@@ -293,6 +293,22 @@ impl<'de, T: Deserialize<'de>> DeserializeSeed<'de> for BoundedVecSeed<T> {
             _item: PhantomData<fn() -> T>,
         }
 
+        struct RejectExcess {
+            name: &'static str,
+            max: usize,
+        }
+
+        impl<'de> DeserializeSeed<'de> for RejectExcess {
+            type Value = ();
+
+            fn deserialize<D: Deserializer<'de>>(self, _deserializer: D) -> Result<(), D::Error> {
+                Err(DeError::custom(format_args!(
+                    "{} length exceeds maximum {}",
+                    self.name, self.max
+                )))
+            }
+        }
+
         impl<'de, T: Deserialize<'de>> Visitor<'de> for BoundedVecVisitor<T> {
             type Value = Vec<T>;
 
@@ -318,13 +334,17 @@ impl<'de, T: Deserialize<'de>> DeserializeSeed<'de> for BoundedVecSeed<T> {
                         DeError::custom(format_args!("cannot allocate {}", self.name))
                     })?;
                 }
-                while let Some(value) = seq.next_element::<T>()? {
+                loop {
                     if values.len() == self.max {
-                        return Err(DeError::custom(format_args!(
-                            "{} length exceeds maximum {}",
-                            self.name, self.max
-                        )));
+                        let _: Option<()> = seq.next_element_seed(RejectExcess {
+                            name: self.name,
+                            max: self.max,
+                        })?;
+                        break;
                     }
+                    let Some(value) = seq.next_element::<T>()? else {
+                        break;
+                    };
                     if values.len() == values.capacity() {
                         let remaining = self.max - values.len();
                         let grow = values.capacity().max(1).min(remaining);
