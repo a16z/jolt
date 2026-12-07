@@ -1,11 +1,16 @@
 //! The pad schedule: the public layout, the prover's committed pads and the
 //! verifier's view of their commitment.
 
+use std::fmt::{Error as FmtError, Formatter};
+use std::marker::PhantomData;
 use std::ops::Range;
 
 use jolt_field::Field;
 use jolt_sumcheck::PadSlots;
 use jolt_transcript::{Encoding, PrivateChannel, Transcript};
+use serde::de::{
+    DeserializeSeed, Deserializer, Error as DeError, MapAccess, SeqAccess, Unexpected, Visitor,
+};
 use serde::{Deserialize, Serialize};
 
 use super::{MaskedProver, MaskedReader, MaskedVerifier, ZkError};
@@ -94,18 +99,322 @@ impl Cursor {
     }
 }
 
+/// Ceiling on [`MaskedMessages::values`] when decoded through plain
+/// [`Deserialize`]. Untrusted verifiers with a public schedule should decode
+/// through [`MaskedMessagesBounds`] or [`MaskedMessages::deserialize_bounded`]
+/// instead.
+pub const MAX_MASKED_VALUES: usize = 1 << 24;
+
+/// Ceiling on [`MaskedMessages::nonces`] when decoded through plain
+/// [`Deserialize`]. Untrusted verifiers with a public schedule should decode
+/// through [`MaskedMessagesBounds`] or [`MaskedMessages::deserialize_bounded`]
+/// instead.
+pub const MAX_MASKED_NONCES: usize = 1 << 16;
+
+/// Cap on the initial reservation honored from an untrusted `SeqAccess::size_hint`.
+const INITIAL_RESERVE_CAP: usize = 1024;
+
+const MASKED_MESSAGES_FIELDS: &[&str] = &["values", "nonces"];
+
 /// Every masked message of a proof, in transcript order: the masked values
 /// m̂ = m + p of each private field message, and the proof-of-work nonces of
 /// the masked sumcheck rounds. Both roles absorb each message where the clear
 /// protocol absorbs its value, so a masked proof carries this tape in place of
 /// the clear proof's round polynomials and output claims.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(bound(serialize = "F: Serialize", deserialize = "F: Deserialize<'de>"))]
+///
+/// Plain [`Deserialize`] enforces [`MAX_MASKED_VALUES`] and
+/// [`MAX_MASKED_NONCES`]. Verifiers with a public pad and round schedule
+/// should decode through [`MaskedMessagesBounds`] or
+/// [`deserialize_bounded`](Self::deserialize_bounded) to bound allocation to
+/// that schedule before collecting elements.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(bound(serialize = "F: Serialize"))]
 pub struct MaskedMessages<F> {
     /// The masked values, message after message.
     pub values: Vec<F>,
     /// The nonces of the masked rounds whose challenges need proof of work.
     pub nonces: Vec<u64>,
+}
+
+/// Schedule-derived length limits for bounded deserialization of
+/// [`MaskedMessages`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MaskedMessagesBounds {
+    pub max_values: usize,
+    pub max_nonces: usize,
+}
+
+impl MaskedMessagesBounds {
+    /// A [`DeserializeSeed`] that decodes [`MaskedMessages<F>`] within these
+    /// bounds.
+    pub const fn seed<F>(self) -> MaskedMessagesSeed<F> {
+        MaskedMessagesSeed {
+            bounds: self,
+            _field: PhantomData,
+        }
+    }
+
+    /// Decodes a [`MaskedMessages<F>`] from `deserializer` within these bounds.
+    ///
+    /// # Errors
+    ///
+    /// Propagates deserializer errors, or returns a custom error if either
+    /// sequence exceeds its bound or cannot be allocated.
+    pub fn deserialize<'de, F, D>(self, deserializer: D) -> Result<MaskedMessages<F>, D::Error>
+    where
+        F: Deserialize<'de>,
+        D: Deserializer<'de>,
+    {
+        self.seed().deserialize(deserializer)
+    }
+}
+
+/// [`DeserializeSeed`] adapter for [`MaskedMessages<F>`] carrying
+/// [`MaskedMessagesBounds`].
+pub struct MaskedMessagesSeed<F> {
+    bounds: MaskedMessagesBounds,
+    _field: PhantomData<fn() -> F>,
+}
+
+impl<F> Clone for MaskedMessagesSeed<F> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<F> Copy for MaskedMessagesSeed<F> {}
+
+impl<F> MaskedMessages<F> {
+    /// Decodes a [`MaskedMessages`] enforcing `max_values` and `max_nonces`
+    /// while reading the sequences, before materializing elements past either
+    /// limit.
+    ///
+    /// # Errors
+    ///
+    /// Propagates deserializer errors, or returns a custom error if either
+    /// sequence exceeds its bound or cannot be allocated.
+    pub fn deserialize_bounded<'de, D>(
+        deserializer: D,
+        max_values: usize,
+        max_nonces: usize,
+    ) -> Result<Self, D::Error>
+    where
+        F: Deserialize<'de>,
+        D: Deserializer<'de>,
+    {
+        MaskedMessagesBounds {
+            max_values,
+            max_nonces,
+        }
+        .deserialize(deserializer)
+    }
+}
+
+impl<'de, F: Deserialize<'de>> Deserialize<'de> for MaskedMessages<F> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::deserialize_bounded(deserializer, MAX_MASKED_VALUES, MAX_MASKED_NONCES)
+    }
+}
+
+enum MaskedMessagesField {
+    Values,
+    Nonces,
+}
+
+impl<'de> Deserialize<'de> for MaskedMessagesField {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FieldVisitor;
+
+        impl Visitor<'_> for FieldVisitor {
+            type Value = MaskedMessagesField;
+
+            fn expecting(&self, formatter: &mut Formatter<'_>) -> Result<(), FmtError> {
+                formatter.write_str("`values` or `nonces`")
+            }
+
+            fn visit_u64<E: DeError>(self, value: u64) -> Result<Self::Value, E> {
+                match value {
+                    0 => Ok(MaskedMessagesField::Values),
+                    1 => Ok(MaskedMessagesField::Nonces),
+                    _ => Err(DeError::invalid_value(
+                        Unexpected::Unsigned(value),
+                        &"field index 0 <= i < 2",
+                    )),
+                }
+            }
+
+            fn visit_str<E: DeError>(self, value: &str) -> Result<Self::Value, E> {
+                match value {
+                    "values" => Ok(MaskedMessagesField::Values),
+                    "nonces" => Ok(MaskedMessagesField::Nonces),
+                    _ => Err(DeError::unknown_field(value, MASKED_MESSAGES_FIELDS)),
+                }
+            }
+
+            fn visit_bytes<E: DeError>(self, value: &[u8]) -> Result<Self::Value, E> {
+                match value {
+                    b"values" => Ok(MaskedMessagesField::Values),
+                    b"nonces" => Ok(MaskedMessagesField::Nonces),
+                    _ => {
+                        let value = String::from_utf8_lossy(value);
+                        Err(DeError::unknown_field(&value, MASKED_MESSAGES_FIELDS))
+                    }
+                }
+            }
+        }
+
+        deserializer.deserialize_identifier(FieldVisitor)
+    }
+}
+
+struct BoundedVecSeed<T> {
+    max: usize,
+    name: &'static str,
+    _item: PhantomData<fn() -> T>,
+}
+
+impl<T> BoundedVecSeed<T> {
+    const fn new(max: usize, name: &'static str) -> Self {
+        Self {
+            max,
+            name,
+            _item: PhantomData,
+        }
+    }
+}
+
+impl<'de, T: Deserialize<'de>> DeserializeSeed<'de> for BoundedVecSeed<T> {
+    type Value = Vec<T>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct BoundedVecVisitor<T> {
+            max: usize,
+            name: &'static str,
+            _item: PhantomData<fn() -> T>,
+        }
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for BoundedVecVisitor<T> {
+            type Value = Vec<T>;
+
+            fn expecting(&self, formatter: &mut Formatter<'_>) -> Result<(), FmtError> {
+                write!(
+                    formatter,
+                    "a sequence of at most {} {}",
+                    self.max, self.name
+                )
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut values = Vec::new();
+                if let Some(hint) = seq.size_hint() {
+                    if hint > self.max {
+                        return Err(DeError::custom(format_args!(
+                            "{} length {hint} exceeds maximum {}",
+                            self.name, self.max
+                        )));
+                    }
+                    let initial = hint.min(INITIAL_RESERVE_CAP);
+                    values.try_reserve_exact(initial).map_err(|_| {
+                        DeError::custom(format_args!("cannot allocate {}", self.name))
+                    })?;
+                }
+                while let Some(value) = seq.next_element::<T>()? {
+                    if values.len() == self.max {
+                        return Err(DeError::custom(format_args!(
+                            "{} length exceeds maximum {}",
+                            self.name, self.max
+                        )));
+                    }
+                    if values.len() == values.capacity() {
+                        let remaining = self.max - values.len();
+                        let grow = values.capacity().max(1).min(remaining);
+                        values.try_reserve_exact(grow).map_err(|_| {
+                            DeError::custom(format_args!("cannot allocate {}", self.name))
+                        })?;
+                    }
+                    values.push(value);
+                }
+                Ok(values)
+            }
+        }
+
+        deserializer.deserialize_seq(BoundedVecVisitor {
+            max: self.max,
+            name: self.name,
+            _item: PhantomData,
+        })
+    }
+}
+
+impl<'de, F: Deserialize<'de>> DeserializeSeed<'de> for MaskedMessagesSeed<F> {
+    type Value = MaskedMessages<F>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct MaskedMessagesVisitor<F> {
+            bounds: MaskedMessagesBounds,
+            _field: PhantomData<fn() -> F>,
+        }
+
+        impl<'de, F: Deserialize<'de>> Visitor<'de> for MaskedMessagesVisitor<F> {
+            type Value = MaskedMessages<F>;
+
+            fn expecting(&self, formatter: &mut Formatter<'_>) -> Result<(), FmtError> {
+                formatter.write_str("struct MaskedMessages")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let values = seq
+                    .next_element_seed(BoundedVecSeed::<F>::new(self.bounds.max_values, "values"))?
+                    .ok_or_else(|| DeError::invalid_length(0, &self))?;
+                let nonces = seq
+                    .next_element_seed(BoundedVecSeed::<u64>::new(
+                        self.bounds.max_nonces,
+                        "nonces",
+                    ))?
+                    .ok_or_else(|| DeError::invalid_length(1, &self))?;
+                Ok(MaskedMessages { values, nonces })
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut values = None;
+                let mut nonces = None;
+                while let Some(key) = map.next_key::<MaskedMessagesField>()? {
+                    match key {
+                        MaskedMessagesField::Values => {
+                            if values.is_some() {
+                                return Err(DeError::duplicate_field("values"));
+                            }
+                            values = Some(map.next_value_seed(BoundedVecSeed::<F>::new(
+                                self.bounds.max_values,
+                                "values",
+                            ))?);
+                        }
+                        MaskedMessagesField::Nonces => {
+                            if nonces.is_some() {
+                                return Err(DeError::duplicate_field("nonces"));
+                            }
+                            nonces = Some(map.next_value_seed(BoundedVecSeed::<u64>::new(
+                                self.bounds.max_nonces,
+                                "nonces",
+                            ))?);
+                        }
+                    }
+                }
+                let values = values.ok_or_else(|| DeError::missing_field("values"))?;
+                let nonces = nonces.ok_or_else(|| DeError::missing_field("nonces"))?;
+                Ok(MaskedMessages { values, nonces })
+            }
+        }
+
+        deserializer.deserialize_struct(
+            "MaskedMessages",
+            MASKED_MESSAGES_FIELDS,
+            MaskedMessagesVisitor {
+                bounds: self.bounds,
+                _field: PhantomData,
+            },
+        )
+    }
 }
 
 /// Pads committed before the first challenge, with the back end's opening

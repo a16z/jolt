@@ -154,10 +154,10 @@ where
     T: FieldTranscript<F> + ProverTranscript,
 {
     DegreeSchedule::uniform(1, degree).validate::<F>()?;
-    check_uniskip_round(round_poly, input_claim, degree, domain_size)?;
-    let coefficients = padded_coefficients(round_poly, degree)?;
+    let padded = UnivariatePoly::new(padded_coefficients(round_poly, degree)?);
+    check_uniskip_round(&padded, input_claim, degree, domain_size)?;
     let mut channel = pads.channel(tape, transcript);
-    channel.send_round(0, &coefficients)?;
+    channel.send_round(0, padded.coefficients())?;
     let challenge = channel.round_challenge(0, degree)?;
     let output_claim = round_poly.evaluate(challenge);
     let _: PadSlots = pads

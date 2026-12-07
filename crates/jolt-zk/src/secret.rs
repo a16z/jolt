@@ -70,16 +70,17 @@ impl<T> Drop for SecretVec<T> {
     }
 }
 
-/// Empties `values` and zeroes its whole capacity with one volatile write
-/// per element, in parallel over chunks under `parallel`: the buffers reach
-/// tens of megabytes. `T` must own no heap, which `clear` would free unwiped.
+/// Empties `values` and zeroes the full byte length of its spare capacity
+/// (including any padding bytes in `T`), in parallel over chunks under
+/// `parallel`: the buffers reach tens of megabytes. `T` must own no heap,
+/// which `clear` would free unwiped.
 pub(crate) fn wipe<T: Send>(values: &mut Vec<T>) {
     values.clear();
     #[cfg(feature = "parallel")]
     values
         .spare_capacity_mut()
         .par_chunks_mut(WIPE_CHUNK)
-        .for_each(|chunk| chunk.iter_mut().zeroize());
+        .for_each(|chunk| chunk.zeroize());
     #[cfg(not(feature = "parallel"))]
-    values.spare_capacity_mut().iter_mut().zeroize();
+    values.spare_capacity_mut().zeroize();
 }

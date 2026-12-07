@@ -128,9 +128,9 @@ only; its `MaskedVerifier` implements `VerifierRoundChannel` with
 `Slots = PadSlots`. Neither masked channel can implement `PrivateChannel`,
 which is infallible and returns no pad slots. The recorder type,
 not a flag, decides the routes a proof sends on and which hidden-value checks
-are skipped. Clear `verify` signatures stay concrete; only the masked leaf
-readers are generic over `C: PrivateChannel` with `C::Error:
-From<TranscriptError>`.
+are skipped. Clear `verify` signatures stay concrete; generic round readers
+take `C: VerifierRoundChannel<F>`, and masked leaf readers that consume other
+private messages take `MaskedVerifier` and call `MaskedVerifier::receive_private`.
 
 ## Residual rows for Jolt's stages
 
@@ -155,13 +155,17 @@ unsatisfiable), never dropped.
   factors. `output_expression` is derived from it by expansion, so each
   relation has one formula and clear bytes are unchanged. Spartan outer,
   instruction read-RAF and the Spartan product remainder are ported; monomial
-  relations factor trivially. A term with factors f₁…f_d becomes a chain.
-  Under the `MaskedSlot` operand rule, a factor that is not a single
-  masked slot first gets an auxiliary slot and a defining affine row;
-  BlindFold takes it as an affine operand. Then come d−2 `ProductRow`s, each
-  with x the operand and z a new auxiliary slot, and the last product stays
-  pending as a pair of the stage's check row (below). Slots are allocated per symbolic factor and term, never
-  skipped because a coefficient happens to be zero.
+  relations factor trivially. A term with h ≥ 2 hidden factors f₁…f_h becomes
+  a chain. Under the `MaskedSlot` operand rule, a defining auxiliary slot and
+  affine row are allocated only when none of those hidden factors supplies the
+  first operand as a single masked opening (so `a · (b + c)` uses `a` on the
+  left and keeps `b + c` affine on the right with zero auxiliary slots);
+  BlindFold (`OperandRule::Affine`) takes a non-slot first operand directly as
+  an affine operand with no defining slot. Then come h − 2 `ProductRow`s, each
+  with x the left operand and z a new auxiliary slot, and the last product
+  stays pending as a pair of the stage's check row (below). Slots are
+  allocated per symbolic factor and term, never skipped because a coefficient
+  happens to be zero.
 - **Stage 8** belongs to the back end's PCS integration in `jolt-prover` /
   `jolt-verifier`, not to the stage-agnostic lowering: for Dory,
   y − Σ γ_i scale_i (m̂_i − p_i) = 0 with y = `ResidualVar::Witness(0)`.

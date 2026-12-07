@@ -32,7 +32,10 @@ pub use lowering::{
     lower_factored, sumcheck_rows, LoweringDomain, OperandShapeDomain, ProductMemo, ProductSum,
     RoundFormat, RowsDomain, ValuesDomain,
 };
-pub use pads::{CommittedPads, CommittedPadsView, MaskedMessages, PadIndex, PadLayout};
+pub use pads::{
+    CommittedPads, CommittedPadsView, MaskedMessages, MaskedMessagesBounds, MaskedMessagesSeed,
+    PadIndex, PadLayout, MAX_MASKED_NONCES, MAX_MASKED_VALUES,
+};
 #[cfg(feature = "masking-prover")]
 pub use recorder::{prove_uniskip_masked, InputClaims, MaskedUniskip, MaskingRecorder};
 pub use residual::{

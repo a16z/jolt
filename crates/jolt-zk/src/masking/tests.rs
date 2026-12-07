@@ -127,6 +127,39 @@ fn masked_uniskip_requires_a_positive_degree_bound() {
     pads.finish().unwrap();
 }
 
+#[test]
+fn masked_uniskip_rejects_unlowerable_scheduled_domain_width_upfront() {
+    let degree = 48;
+    let domain_size = 17;
+    let layout = PadLayout::new(degree + 2, 0).unwrap();
+    let mut pads = CommittedPads::new(layout, vec![fr(11); degree + 2], ()).unwrap();
+    let mut tape = MaskedMessages::default();
+    let mut transcript = prover_transcript::<Blake2b512>(&PROTOCOL, &BytesMsg(LABEL));
+    let mut untouched = prover_transcript::<Blake2b512>(&PROTOCOL, &BytesMsg(LABEL));
+    let poly = UnivariatePoly::new(vec![fr(1)]);
+    let input_claim = fr(domain_size as u64);
+
+    assert!(matches!(
+        prove_uniskip_masked(
+            &mut pads,
+            &mut tape,
+            &poly,
+            input_claim,
+            degree,
+            domain_size,
+            &mut transcript,
+        ),
+        Err(SumcheckError::InvalidIntegerDomain { domain_size: 17 })
+    ));
+    assert_eq!(tape, MaskedMessages::default());
+    assert_eq!(
+        FieldTranscript::<Fr>::challenge(&mut transcript).unwrap(),
+        FieldTranscript::<Fr>::challenge(&mut untouched).unwrap(),
+    );
+    let _ = pads.mask(&vec![fr(0); degree + 2]).unwrap();
+    pads.finish().unwrap();
+}
+
 fn layout() -> PadLayout {
     // Uni-skip: DEGREE + 1 coefficients and its output claim; the sumcheck:
     // DEGREE wire values per round and the two output claims.
@@ -1372,5 +1405,646 @@ mod single_instance {
                 got: 2
             })
         ));
+    }
+}
+
+mod bounded_serde {
+    use std::cell::Cell;
+    use std::error::Error as StdError;
+    use std::fmt::{Display, Error as FmtError, Formatter};
+    use std::vec::IntoIter;
+
+    use serde::de::{
+        Deserialize, DeserializeSeed, Deserializer, Error as DeError, MapAccess, SeqAccess, Visitor,
+    };
+    use serde::ser::{
+        Error as SerError, Impossible, Serialize, SerializeSeq, SerializeStruct, SerializeTuple,
+        Serializer,
+    };
+
+    use super::*;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct WireError(String);
+
+    impl Display for WireError {
+        fn fmt(&self, formatter: &mut Formatter<'_>) -> Result<(), FmtError> {
+            formatter.write_str(&self.0)
+        }
+    }
+
+    impl StdError for WireError {}
+
+    impl SerError for WireError {
+        fn custom<T: Display>(msg: T) -> Self {
+            Self(msg.to_string())
+        }
+    }
+
+    impl DeError for WireError {
+        fn custom<T: Display>(msg: T) -> Self {
+            Self(msg.to_string())
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    enum Wire {
+        U8(u8),
+        U64(u64),
+        Str(&'static str),
+        Seq {
+            items: Vec<Wire>,
+            size_hint: Option<usize>,
+            track: bool,
+        },
+        Map(Vec<(&'static str, Wire)>),
+    }
+
+    struct WireSerializer {
+        struct_as_map: bool,
+    }
+
+    struct SeqBuilder {
+        items: Vec<Wire>,
+        size_hint: Option<usize>,
+    }
+
+    struct MapBuilder {
+        entries: Vec<(&'static str, Wire)>,
+    }
+
+    impl SerializeSeq for SeqBuilder {
+        type Ok = Wire;
+        type Error = WireError;
+
+        fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), WireError> {
+            let item = value.serialize(WireSerializer {
+                struct_as_map: false,
+            })?;
+            self.items.push(item);
+            Ok(())
+        }
+
+        fn end(self) -> Result<Wire, WireError> {
+            Ok(Wire::Seq {
+                items: self.items,
+                size_hint: self.size_hint,
+                track: false,
+            })
+        }
+    }
+
+    impl SerializeTuple for SeqBuilder {
+        type Ok = Wire;
+        type Error = WireError;
+
+        fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), WireError> {
+            SerializeSeq::serialize_element(self, value)
+        }
+
+        fn end(self) -> Result<Wire, WireError> {
+            SerializeSeq::end(self)
+        }
+    }
+
+    impl SerializeStruct for SeqBuilder {
+        type Ok = Wire;
+        type Error = WireError;
+
+        fn serialize_field<T: ?Sized + Serialize>(
+            &mut self,
+            _key: &'static str,
+            value: &T,
+        ) -> Result<(), WireError> {
+            SerializeSeq::serialize_element(self, value)
+        }
+
+        fn end(self) -> Result<Wire, WireError> {
+            SerializeSeq::end(self)
+        }
+    }
+
+    impl SerializeStruct for MapBuilder {
+        type Ok = Wire;
+        type Error = WireError;
+
+        fn serialize_field<T: ?Sized + Serialize>(
+            &mut self,
+            key: &'static str,
+            value: &T,
+        ) -> Result<(), WireError> {
+            let item = value.serialize(WireSerializer {
+                struct_as_map: true,
+            })?;
+            self.entries.push((key, item));
+            Ok(())
+        }
+
+        fn end(self) -> Result<Wire, WireError> {
+            Ok(Wire::Map(self.entries))
+        }
+    }
+
+    enum StructSerializer {
+        Seq(SeqBuilder),
+        Map(MapBuilder),
+    }
+
+    impl SerializeStruct for StructSerializer {
+        type Ok = Wire;
+        type Error = WireError;
+
+        fn serialize_field<T: ?Sized + Serialize>(
+            &mut self,
+            key: &'static str,
+            value: &T,
+        ) -> Result<(), WireError> {
+            match self {
+                Self::Seq(builder) => builder.serialize_field(key, value),
+                Self::Map(builder) => builder.serialize_field(key, value),
+            }
+        }
+
+        fn end(self) -> Result<Wire, WireError> {
+            match self {
+                Self::Seq(builder) => SerializeStruct::end(builder),
+                Self::Map(builder) => builder.end(),
+            }
+        }
+    }
+
+    impl Serializer for WireSerializer {
+        type Ok = Wire;
+        type Error = WireError;
+        type SerializeSeq = SeqBuilder;
+        type SerializeTuple = SeqBuilder;
+        type SerializeTupleStruct = Impossible<Wire, WireError>;
+        type SerializeTupleVariant = Impossible<Wire, WireError>;
+        type SerializeMap = Impossible<Wire, WireError>;
+        type SerializeStruct = StructSerializer;
+        type SerializeStructVariant = Impossible<Wire, WireError>;
+
+        fn serialize_bool(self, _: bool) -> Result<Wire, WireError> {
+            Err(WireError("unsupported".to_owned()))
+        }
+        fn serialize_i8(self, _: i8) -> Result<Wire, WireError> {
+            Err(WireError("unsupported".to_owned()))
+        }
+        fn serialize_i16(self, _: i16) -> Result<Wire, WireError> {
+            Err(WireError("unsupported".to_owned()))
+        }
+        fn serialize_i32(self, _: i32) -> Result<Wire, WireError> {
+            Err(WireError("unsupported".to_owned()))
+        }
+        fn serialize_i64(self, _: i64) -> Result<Wire, WireError> {
+            Err(WireError("unsupported".to_owned()))
+        }
+        fn serialize_u8(self, v: u8) -> Result<Wire, WireError> {
+            Ok(Wire::U8(v))
+        }
+        fn serialize_u16(self, _: u16) -> Result<Wire, WireError> {
+            Err(WireError("unsupported".to_owned()))
+        }
+        fn serialize_u32(self, _: u32) -> Result<Wire, WireError> {
+            Err(WireError("unsupported".to_owned()))
+        }
+        fn serialize_u64(self, v: u64) -> Result<Wire, WireError> {
+            Ok(Wire::U64(v))
+        }
+        fn serialize_f32(self, _: f32) -> Result<Wire, WireError> {
+            Err(WireError("unsupported".to_owned()))
+        }
+        fn serialize_f64(self, _: f64) -> Result<Wire, WireError> {
+            Err(WireError("unsupported".to_owned()))
+        }
+        fn serialize_char(self, _: char) -> Result<Wire, WireError> {
+            Err(WireError("unsupported".to_owned()))
+        }
+        fn serialize_str(self, _: &str) -> Result<Wire, WireError> {
+            Err(WireError("unsupported".to_owned()))
+        }
+        fn serialize_bytes(self, _: &[u8]) -> Result<Wire, WireError> {
+            Err(WireError("unsupported".to_owned()))
+        }
+        fn serialize_none(self) -> Result<Wire, WireError> {
+            Err(WireError("unsupported".to_owned()))
+        }
+        fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<Wire, WireError> {
+            Err(WireError("unsupported".to_owned()))
+        }
+        fn serialize_unit(self) -> Result<Wire, WireError> {
+            Err(WireError("unsupported".to_owned()))
+        }
+        fn serialize_unit_struct(self, _: &'static str) -> Result<Wire, WireError> {
+            Err(WireError("unsupported".to_owned()))
+        }
+        fn serialize_unit_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+        ) -> Result<Wire, WireError> {
+            Err(WireError("unsupported".to_owned()))
+        }
+        fn serialize_newtype_struct<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            _: &T,
+        ) -> Result<Wire, WireError> {
+            Err(WireError("unsupported".to_owned()))
+        }
+        fn serialize_newtype_variant<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: &T,
+        ) -> Result<Wire, WireError> {
+            Err(WireError("unsupported".to_owned()))
+        }
+        fn serialize_seq(self, len: Option<usize>) -> Result<SeqBuilder, WireError> {
+            Ok(SeqBuilder {
+                items: Vec::new(),
+                size_hint: len,
+            })
+        }
+        fn serialize_tuple(self, len: usize) -> Result<SeqBuilder, WireError> {
+            Ok(SeqBuilder {
+                items: Vec::new(),
+                size_hint: Some(len),
+            })
+        }
+        fn serialize_tuple_struct(
+            self,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Impossible<Wire, WireError>, WireError> {
+            Err(WireError("unsupported".to_owned()))
+        }
+        fn serialize_tuple_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Impossible<Wire, WireError>, WireError> {
+            Err(WireError("unsupported".to_owned()))
+        }
+        fn serialize_map(self, _: Option<usize>) -> Result<Impossible<Wire, WireError>, WireError> {
+            Err(WireError("unsupported".to_owned()))
+        }
+        fn serialize_struct(
+            self,
+            _: &'static str,
+            len: usize,
+        ) -> Result<StructSerializer, WireError> {
+            if self.struct_as_map {
+                Ok(StructSerializer::Map(MapBuilder {
+                    entries: Vec::with_capacity(len),
+                }))
+            } else {
+                Ok(StructSerializer::Seq(SeqBuilder {
+                    items: Vec::with_capacity(len),
+                    size_hint: Some(len),
+                }))
+            }
+        }
+        fn serialize_struct_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Impossible<Wire, WireError>, WireError> {
+            Err(WireError("unsupported".to_owned()))
+        }
+    }
+
+    struct WireDeserializer<'a> {
+        wire: Wire,
+        pulled: &'a Cell<usize>,
+    }
+
+    struct WireSeqAccess<'a> {
+        iter: IntoIter<Wire>,
+        size_hint: Option<usize>,
+        track: bool,
+        pulled: &'a Cell<usize>,
+    }
+
+    impl<'de> SeqAccess<'de> for WireSeqAccess<'_> {
+        type Error = WireError;
+
+        fn next_element_seed<T: DeserializeSeed<'de>>(
+            &mut self,
+            seed: T,
+        ) -> Result<Option<T::Value>, WireError> {
+            let Some(item) = self.iter.next() else {
+                return Ok(None);
+            };
+            if self.track {
+                self.pulled.set(self.pulled.get() + 1);
+            }
+            seed.deserialize(WireDeserializer {
+                wire: item,
+                pulled: self.pulled,
+            })
+            .map(Some)
+        }
+
+        fn size_hint(&self) -> Option<usize> {
+            self.size_hint
+        }
+    }
+
+    struct WireMapAccess<'a> {
+        iter: IntoIter<(&'static str, Wire)>,
+        pending: Option<Wire>,
+        pulled: &'a Cell<usize>,
+    }
+
+    impl<'de> MapAccess<'de> for WireMapAccess<'_> {
+        type Error = WireError;
+
+        fn next_key_seed<K: DeserializeSeed<'de>>(
+            &mut self,
+            seed: K,
+        ) -> Result<Option<K::Value>, WireError> {
+            let Some((key, value)) = self.iter.next() else {
+                return Ok(None);
+            };
+            self.pending = Some(value);
+            seed.deserialize(WireDeserializer {
+                wire: Wire::Str(key),
+                pulled: self.pulled,
+            })
+            .map(Some)
+        }
+
+        fn next_value_seed<V: DeserializeSeed<'de>>(
+            &mut self,
+            seed: V,
+        ) -> Result<V::Value, WireError> {
+            let value = self
+                .pending
+                .take()
+                .ok_or_else(|| WireError("missing map value".to_owned()))?;
+            seed.deserialize(WireDeserializer {
+                wire: value,
+                pulled: self.pulled,
+            })
+        }
+    }
+
+    impl<'de> Deserializer<'de> for WireDeserializer<'_> {
+        type Error = WireError;
+
+        fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireError> {
+            match self.wire {
+                Wire::U8(v) => visitor.visit_u8(v),
+                Wire::U64(v) => visitor.visit_u64(v),
+                Wire::Str(s) => visitor.visit_str(s),
+                Wire::Seq {
+                    items,
+                    size_hint,
+                    track,
+                } => visitor.visit_seq(WireSeqAccess {
+                    iter: items.into_iter(),
+                    size_hint,
+                    track,
+                    pulled: self.pulled,
+                }),
+                Wire::Map(entries) => visitor.visit_map(WireMapAccess {
+                    iter: entries.into_iter(),
+                    pending: None,
+                    pulled: self.pulled,
+                }),
+            }
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes byte_buf
+            option unit unit_struct newtype_struct seq tuple tuple_struct map struct
+            enum identifier ignored_any
+        }
+    }
+
+    fn encode(messages: &MaskedMessages<Fr>, struct_as_map: bool) -> Wire {
+        messages
+            .serialize(WireSerializer { struct_as_map })
+            .unwrap()
+    }
+
+    fn with_field_seq(
+        wire: Wire,
+        field_index: usize,
+        size_hint: Option<usize>,
+        track: bool,
+    ) -> Wire {
+        match wire {
+            Wire::Seq {
+                mut items,
+                size_hint: outer_hint,
+                track: outer_track,
+            } => {
+                if let Wire::Seq {
+                    size_hint: hint,
+                    track: item_track,
+                    ..
+                } = &mut items[field_index]
+                {
+                    *hint = size_hint;
+                    *item_track = track;
+                }
+                Wire::Seq {
+                    items,
+                    size_hint: outer_hint,
+                    track: outer_track,
+                }
+            }
+            Wire::Map(mut entries) => {
+                if let Wire::Seq {
+                    size_hint: hint,
+                    track: item_track,
+                    ..
+                } = &mut entries[field_index].1
+                {
+                    *hint = size_hint;
+                    *item_track = track;
+                }
+                Wire::Map(entries)
+            }
+            Wire::U8(_) | Wire::U64(_) | Wire::Str(_) => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn masked_messages_round_trip_through_bounded_decoder() {
+        let original = MaskedMessages {
+            values: vec![fr(7), fr(19)],
+            nonces: vec![42, 99],
+        };
+        let bounds = MaskedMessagesBounds {
+            max_values: 2,
+            max_nonces: 2,
+        };
+        for struct_as_map in [false, true] {
+            let wire = encode(&original, struct_as_map);
+            let pulled = Cell::new(0);
+            let decoded: MaskedMessages<Fr> = bounds
+                .deserialize(WireDeserializer {
+                    wire: wire.clone(),
+                    pulled: &pulled,
+                })
+                .unwrap();
+            assert_eq!(decoded, original);
+
+            let via_helper = MaskedMessages::<Fr>::deserialize_bounded(
+                WireDeserializer {
+                    wire: wire.clone(),
+                    pulled: &pulled,
+                },
+                2,
+                2,
+            )
+            .unwrap();
+            assert_eq!(via_helper, original);
+
+            let via_seed = bounds
+                .seed::<Fr>()
+                .deserialize(WireDeserializer {
+                    wire: wire.clone(),
+                    pulled: &pulled,
+                })
+                .unwrap();
+            assert_eq!(via_seed, original);
+
+            let via_plain = MaskedMessages::<Fr>::deserialize(WireDeserializer {
+                wire,
+                pulled: &pulled,
+            })
+            .unwrap();
+            assert_eq!(via_plain, original);
+        }
+    }
+
+    #[test]
+    fn bounded_decoder_rejects_oversized_sequences_before_collecting_past_limit() {
+        let many_values = MaskedMessages {
+            values: (1..=8).map(fr).collect(),
+            nonces: vec![],
+        };
+        for struct_as_map in [false, true] {
+            let wire = with_field_seq(encode(&many_values, struct_as_map), 0, Some(8), true);
+            let pulled = Cell::new(0);
+            assert!(MaskedMessages::<Fr>::deserialize_bounded(
+                WireDeserializer {
+                    wire,
+                    pulled: &pulled,
+                },
+                2,
+                0,
+            )
+            .is_err());
+            assert_eq!(pulled.get(), 0);
+
+            let wire = with_field_seq(encode(&many_values, struct_as_map), 0, None, true);
+            let pulled = Cell::new(0);
+            assert!(MaskedMessages::<Fr>::deserialize_bounded(
+                WireDeserializer {
+                    wire,
+                    pulled: &pulled,
+                },
+                2,
+                0,
+            )
+            .is_err());
+            assert_eq!(pulled.get(), 3);
+        }
+
+        let many_nonces = MaskedMessages {
+            values: vec![fr(1)],
+            nonces: vec![10, 20, 30, 40],
+        };
+        for struct_as_map in [false, true] {
+            let wire = with_field_seq(encode(&many_nonces, struct_as_map), 1, Some(4), true);
+            let pulled = Cell::new(0);
+            assert!(MaskedMessages::<Fr>::deserialize_bounded(
+                WireDeserializer {
+                    wire,
+                    pulled: &pulled,
+                },
+                1,
+                0,
+            )
+            .is_err());
+            assert_eq!(pulled.get(), 0);
+
+            let wire = with_field_seq(encode(&many_nonces, struct_as_map), 1, None, true);
+            let pulled = Cell::new(0);
+            assert!(MaskedMessages::<Fr>::deserialize_bounded(
+                WireDeserializer {
+                    wire,
+                    pulled: &pulled,
+                },
+                1,
+                0,
+            )
+            .is_err());
+            assert_eq!(pulled.get(), 1);
+        }
+    }
+
+    #[test]
+    fn bounded_decoder_caps_large_size_hints_and_rejects_malformed_maps() {
+        let empty = MaskedMessages::<Fr>::default();
+        let pulled = Cell::new(0);
+        let huge_hint = with_field_seq(encode(&empty, false), 0, Some(MAX_MASKED_VALUES), true);
+        let decoded = MaskedMessages::<Fr>::deserialize(WireDeserializer {
+            wire: huge_hint,
+            pulled: &pulled,
+        })
+        .unwrap();
+        assert_eq!(decoded, empty);
+        assert_eq!(pulled.get(), 0);
+
+        let over_ceiling =
+            with_field_seq(encode(&empty, false), 1, Some(MAX_MASKED_NONCES + 1), true);
+        assert!(MaskedMessages::<Fr>::deserialize(WireDeserializer {
+            wire: over_ceiling,
+            pulled: &pulled,
+        })
+        .is_err());
+
+        let empty_seq = Wire::Seq {
+            items: vec![],
+            size_hint: Some(0),
+            track: false,
+        };
+        let duplicate_values = Wire::Map(vec![
+            ("values", empty_seq.clone()),
+            ("values", empty_seq.clone()),
+            ("nonces", empty_seq.clone()),
+        ]);
+        assert!(MaskedMessages::<Fr>::deserialize_bounded(
+            WireDeserializer {
+                wire: duplicate_values,
+                pulled: &pulled,
+            },
+            4,
+            4,
+        )
+        .is_err());
+
+        let missing_nonces = Wire::Map(vec![("values", empty_seq)]);
+        assert!(MaskedMessages::<Fr>::deserialize_bounded(
+            WireDeserializer {
+                wire: missing_nonces,
+                pulled: &pulled,
+            },
+            4,
+            4,
+        )
+        .is_err());
     }
 }
