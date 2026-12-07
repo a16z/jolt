@@ -61,30 +61,6 @@ fn canonical_order_follows_field_declaration_order() {
         id_positions.is_sorted_by(|a, b| a < b),
         "canonical_order ids out of declaration order: positions {id_positions:?}"
     );
-
-    let try_map_cells = expansion
-        .split("fn try_map_cells")
-        .nth(1)
-        .and_then(|rest| rest.split("impl<F:").next())
-        .expect("expansion contains MapCells::try_map_cells");
-    let map_positions: Vec<usize> = [
-        "JoltVirtualPolynomial::PC",
-        "CircuitFlags::VirtualInstruction",
-        "JoltVirtualPolynomial::LookupTableFlag",
-        "JoltCommittedPolynomial::RamInc",
-        "JoltOpeningId::TrustedAdvice",
-    ]
-    .iter()
-    .map(|needle| {
-        try_map_cells
-            .find(needle)
-            .expect("try_map_cells emits an id for every declared field")
-    })
-    .collect();
-    assert!(
-        map_positions.is_sorted_by(|a, b| a < b),
-        "try_map_cells ids out of declaration order: positions {map_positions:?}"
-    );
 }
 
 #[track_caller]

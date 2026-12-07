@@ -358,8 +358,6 @@ mod opening_family_tests {
         instruction_ra: Vec<C>,
     }
 
-    /// `try_map_cells` visits cells in `canonical_order`, keeps every family's
-    /// length and every optional cell's presence, and stops at the first error.
     #[test]
     fn map_cells_follows_canonical_order_and_keeps_shape() {
         let source = Mixed {
@@ -451,5 +449,33 @@ mod opening_family_tests {
         });
         assert_eq!(failed, Err(2));
         assert_eq!(calls, 2);
+    }
+
+    #[derive(Debug, PartialEq, Eq, OutputClaims)]
+    #[relation(RamValCheck)]
+    struct Bounded<C: Clone> {
+        #[opening(RamRa)]
+        ram_ra: C,
+    }
+
+    #[test]
+    fn map_cells_preserves_cell_bounds() {
+        let source = Bounded { ram_ra: 42u32 };
+        let expected_id = JoltOpeningId::virtual_polynomial(
+            JoltVirtualPolynomial::RamRa,
+            JoltRelationId::RamValCheck,
+        );
+        let mapped = source
+            .try_map_cells(&mut |id, value| {
+                assert_eq!(*id, expected_id);
+                Ok::<String, ()>(format!("cell:{value}"))
+            })
+            .unwrap();
+        assert_eq!(
+            mapped,
+            Bounded {
+                ram_ra: "cell:42".to_owned(),
+            }
+        );
     }
 }

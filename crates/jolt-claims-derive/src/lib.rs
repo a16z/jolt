@@ -108,11 +108,11 @@
 mod tests;
 
 use proc_macro::TokenStream;
-use proc_macro2::{Span, TokenStream as TokenStream2};
+use proc_macro2::{Group, Spacing, Span, TokenStream as TokenStream2, TokenTree};
 use quote::quote;
 use syn::{
     parse_macro_input, Attribute, Data, DeriveInput, Error, Field, Fields, GenericParam, Generics,
-    Ident, Path, Result, Type,
+    Ident, Path, Result, Type, TypeParam,
 };
 
 /// Owning relation comes from the struct-level `#[relation(..)]`.
@@ -258,19 +258,74 @@ fn named_fields(data: &Data, span: Span) -> Result<Vec<Field>> {
 /// derive instantiates it at `F` (value form) and `Vec<F>` (point form), so any
 /// other shape would make those instantiations ill-formed. Errors clearly rather
 /// than emitting a wrongly instantiated impl.
-fn ensure_single_cell_generic(generics: &Generics) -> Result<()> {
-    let type_params = generics
-        .params
-        .iter()
-        .filter(|param| matches!(param, GenericParam::Type(_)))
-        .count();
-    if generics.where_clause.is_some() || generics.params.len() != 1 || type_params != 1 {
+fn single_cell_type_param(generics: &Generics) -> Result<&TypeParam> {
+    if generics.where_clause.is_some() || generics.params.len() != 1 {
         return Err(Error::new_spanned(
             generics,
             "OutputClaims/InputClaims require exactly one generic type parameter (the opening cell, e.g. `<C>`)",
         ));
     }
-    Ok(())
+    match generics.params.first() {
+        Some(GenericParam::Type(type_param)) => Ok(type_param),
+        _ => Err(Error::new_spanned(
+            generics,
+            "OutputClaims/InputClaims require exactly one generic type parameter (the opening cell, e.g. `<C>`)",
+        )),
+    }
+}
+
+fn substitute_type_param(
+    tokens: TokenStream2,
+    target: &Ident,
+    replacement: &Ident,
+) -> TokenStream2 {
+    let mut out = Vec::new();
+    let mut iter = tokens.into_iter().peekable();
+    let mut prev_punct: Option<char> = None;
+    let mut prev_two_colons = false;
+    while let Some(tt) = iter.next() {
+        match tt {
+            TokenTree::Group(group) => {
+                let mut inner = Group::new(
+                    group.delimiter(),
+                    substitute_type_param(group.stream(), target, replacement),
+                );
+                inner.set_span(group.span());
+                out.push(TokenTree::Group(inner));
+                prev_punct = None;
+                prev_two_colons = false;
+            }
+            TokenTree::Ident(ident) => {
+                let followed_by_assign = matches!(
+                    iter.peek(),
+                    Some(TokenTree::Punct(p)) if p.as_char() == '=' && p.spacing() == Spacing::Alone
+                );
+                let qualified_or_lifetime =
+                    prev_two_colons || matches!(prev_punct, Some('.' | '\''));
+                if ident == *target && !qualified_or_lifetime && !followed_by_assign {
+                    let mut replaced = replacement.clone();
+                    replaced.set_span(ident.span());
+                    out.push(TokenTree::Ident(replaced));
+                } else {
+                    out.push(TokenTree::Ident(ident));
+                }
+                prev_punct = None;
+                prev_two_colons = false;
+            }
+            TokenTree::Punct(punct) => {
+                let ch = punct.as_char();
+                prev_two_colons = ch == ':' && prev_punct == Some(':');
+                prev_punct = Some(ch);
+                out.push(TokenTree::Punct(punct));
+            }
+            TokenTree::Literal(lit) => {
+                out.push(TokenTree::Literal(lit));
+                prev_punct = None;
+                prev_two_colons = false;
+            }
+        }
+    }
+    out.into_iter().collect()
 }
 
 fn parse_struct_relation(attrs: &[Attribute]) -> Result<Option<Ident>> {
@@ -488,7 +543,7 @@ fn id_expr(
 
 fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
     let name = &input.ident;
-    ensure_single_cell_generic(&input.generics)?;
+    let cell_param = single_cell_type_param(&input.generics)?;
     let namespace = parse_namespace(&input.attrs)?;
     let struct_relation = parse_struct_relation(&input.attrs)?;
     let fields = named_fields(&input.data, name.span())?;
@@ -617,6 +672,18 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
         }
     });
 
+    let (map_a_param, map_b_param) = if cell_param.bounds.is_empty() {
+        (quote!(__A), quote!(__B))
+    } else {
+        let bounds = &cell_param.bounds;
+        let bounds_tokens = quote!(#bounds);
+        let a_ident = Ident::new("__A", Span::call_site());
+        let b_ident = Ident::new("__B", Span::call_site());
+        let a_bounds = substitute_type_param(bounds_tokens.clone(), &cell_param.ident, &a_ident);
+        let b_bounds = substitute_type_param(bounds_tokens, &cell_param.ident, &b_ident);
+        (quote!(__A: #a_bounds), quote!(__B: #b_bounds))
+    };
+
     Ok(quote! {
         impl<F: ::jolt_field::JoltField> ::jolt_claims::OutputClaims<F, #id_ty> for #name<F> {
             fn canonical_order(&self) -> ::std::vec::Vec<#id_ty> {
@@ -652,9 +719,7 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
             }
         }
 
-        // The structural cell map, over any pair of cell types: the struct's
-        // own declaration fixes the visit order and the mapped shape.
-        impl<__A, __B> ::jolt_claims::MapCells<__A, __B, #id_ty> for #name<__A> {
+        impl<#map_a_param, #map_b_param> ::jolt_claims::MapCells<__A, __B, #id_ty> for #name<__A> {
             type Mapped = #name<__B>;
 
             fn try_map_cells<__E>(
@@ -699,7 +764,7 @@ fn point_accessor(plan: &FieldPlan) -> TokenStream2 {
 
 fn expand_input(input: DeriveInput) -> Result<TokenStream2> {
     let name = &input.ident;
-    ensure_single_cell_generic(&input.generics)?;
+    let _ = single_cell_type_param(&input.generics)?;
     let namespace = parse_namespace(&input.attrs)?;
     let fields = named_fields(&input.data, name.span())?;
     let plans = fields
