@@ -9,20 +9,17 @@
 //!
 //! Both `x` and `y` are in **big-endian** bit ordering (`point[0]` = MSB).
 
-use jolt_field::JoltField;
-
-use crate::EqPolynomial;
-use jolt_utils::unsafe_allocate_zero_vec;
+use crate::{EqPolynomial, PolyField};
 
 /// MLE evaluating to 1 iff `y = x + 1` (no wrap at `2^l − 1`).
 ///
 /// Stores a fixed point `x` in big-endian order. Call [`evaluate`](Self::evaluate)
 /// to compute `eq+1(x, y)` at any `y`.
-pub struct EqPlusOnePolynomial<F: JoltField> {
+pub struct EqPlusOnePolynomial<F: PolyField> {
     point: Vec<F>,
 }
 
-impl<F: JoltField> EqPlusOnePolynomial<F> {
+impl<F: PolyField> EqPlusOnePolynomial<F> {
     pub fn new(point: Vec<F>) -> Self {
         Self { point }
     }
@@ -71,9 +68,9 @@ impl<F: JoltField> EqPlusOnePolynomial<F> {
         let ell = r.len();
         jolt_utils::math::assert_shiftable_dim(ell);
         let size = 1usize << ell;
-        let mut eq_evals: Vec<F> = unsafe_allocate_zero_vec(size);
+        let mut eq_evals: Vec<F> = F::zeroed_vec(size);
         eq_evals[0] = scaling_factor.unwrap_or(F::one());
-        let mut eq_plus_one_evals: Vec<F> = unsafe_allocate_zero_vec(size);
+        let mut eq_plus_one_evals: Vec<F> = F::zeroed_vec(size);
 
         // Build tables incrementally. After processing bit i, the eq table
         // encodes a prefix of length i+1, stored at strided positions.
@@ -128,7 +125,7 @@ impl<F: JoltField> EqPlusOnePolynomial<F> {
 /// half of the shift sumcheck to operate on √N-sized buffers rather than N.
 ///
 /// See <https://eprint.iacr.org/2025/611.pdf> (Appendix A).
-pub struct EqPlusOnePrefixSuffix<F: JoltField> {
+pub struct EqPlusOnePrefixSuffix<F: PolyField> {
     /// Evals of `eq+1(r_lo, j)` for `j ∈ {0,1}^{n/2}`.
     pub prefix_0: Vec<F>,
     /// Evals of `eq(r_hi, j)` for `j ∈ {0,1}^{n/2}`.
@@ -139,7 +136,7 @@ pub struct EqPlusOnePrefixSuffix<F: JoltField> {
     pub suffix_1: Vec<F>,
 }
 
-impl<F: JoltField> EqPlusOnePrefixSuffix<F> {
+impl<F: PolyField> EqPlusOnePrefixSuffix<F> {
     /// Variables of `r_hi`, the suffix half of a `num_vars`-variable point;
     /// `r_lo`, the prefix half, takes the rest.
     pub const fn suffix_vars(num_vars: usize) -> usize {
@@ -157,7 +154,7 @@ impl<F: JoltField> EqPlusOnePrefixSuffix<F> {
         let ones: Vec<F> = vec![F::one(); r_lo.len()];
         let is_max_eval = EqPolynomial::<F>::mle(&ones, r_lo);
 
-        let mut prefix_1 = jolt_utils::unsafe_allocate_zero_vec(1 << r_lo.len());
+        let mut prefix_1 = F::zeroed_vec(1 << r_lo.len());
         prefix_1[0] = is_max_eval;
 
         let (suffix_0, suffix_1) = EqPlusOnePolynomial::evals(r_hi, None);

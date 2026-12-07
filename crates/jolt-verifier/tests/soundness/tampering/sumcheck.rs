@@ -792,7 +792,12 @@ fn mutate_compressed_round(
     let Some(round) = proof.round_polynomials.get_mut(round_index) else {
         panic!("converted verifier fixture is missing expected compressed round {round_index}");
     };
-    *round = CompressedPoly::new(vec![Fr::from_u64(round_index as u64 + 1)]);
+    let mut coefficients = round.coeffs_except_linear_term().to_vec();
+    let Some(constant) = coefficients.first_mut() else {
+        panic!("converted verifier fixture must contain a compressed round's constant term");
+    };
+    *constant += Fr::from_u64(round_index as u64 + 1);
+    *round = CompressedPoly::new(coefficients);
 }
 
 #[cfg(all(feature = "prover-fixtures", not(feature = "zk")))]

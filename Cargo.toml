@@ -211,10 +211,12 @@ ark-ff = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist
 ark-ec = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
 ark-serialize = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
 
-# Akita consumes jolt-field, jolt-poly, jolt-transcript and, under
-# `ntt-inline`, jolt-inlines-ntt from this Git source. Redirect them to the workspace members so Cargo resolves one shared
-# identity for each: Akita then runs on Jolt's own transcript states.
+# Akita consumes jolt-algebra (starting with Akita #375), jolt-field, jolt-poly,
+# jolt-transcript and, under `ntt-inline`, jolt-inlines-ntt from this Git source.
+# Redirect them to the workspace members so Cargo resolves one shared identity for
+# each: Akita then runs on Jolt's own algebra types and transcript states.
 [patch."https://github.com/a16z/jolt"]
+jolt-algebra = { path = "crates/jolt-algebra" }
 jolt-field = { path = "crates/jolt-field" }
 jolt-poly = { path = "crates/jolt-poly" }
 jolt-transcript = { path = "crates/jolt-transcript" }
@@ -396,7 +398,7 @@ tracing = { version = "0.1.37", default-features = false, features = [
 ] }
 tracing-chrome = "0.7.1"
 tracing-subscriber = { version = "0.3.23", features = ["fmt", "env-filter"] }
-allocative = { version = "=0.3.6" }
+allocative = { version = "=0.4.0" }
 # No `flamegraph` feature: it pulls in inferno 0.11 (quick-xml 0.26,
 # RUSTSEC-2026-0194/0195) and only the `.pprof()` protobuf output is used.
 pprof = { version = "0.15", features = ["prost-codec", "frame-pointer"] }

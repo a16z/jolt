@@ -223,7 +223,7 @@ impl SymbolicSumcheck for ReadRafAddressPhase {
     }
 
     fn degree(&self) -> usize {
-        self.shape.num_committed_ra_polys() + 1
+        2
     }
 
     fn input_expression<F: Ring>(&self) -> JoltExpr<F> {
