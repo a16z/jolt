@@ -119,14 +119,6 @@ struct PaddedBuffer {
 }
 
 impl PaddedBuffer {
-    fn new() -> Self {
-        Self {
-            inline: AlignedBytes::default(),
-            len: 0,
-            heap: None,
-        }
-    }
-
     fn with_capacity(body_len: usize) -> Self {
         let padded_len = body_len + word_padding(body_len);
         let heap = (padded_len > INLINE_BYTES).then(|| Vec::with_capacity(padded_len));
@@ -138,20 +130,7 @@ impl PaddedBuffer {
     }
 
     fn extend(&mut self, bytes: &[u8]) {
-        if let Some(heap) = &mut self.heap {
-            heap.extend_from_slice(bytes);
-            return;
-        }
-        let end = self.len + bytes.len();
-        if let Some(dst) = self.inline.0.get_mut(self.len..end) {
-            dst.copy_from_slice(bytes);
-            self.len = end;
-        } else {
-            let mut heap = Vec::with_capacity(end + word_padding(end));
-            heap.extend_from_slice(self.inline.0.split_at(self.len).0);
-            heap.extend_from_slice(bytes);
-            self.heap = Some(heap);
-        }
+        self.write_slice(bytes.len(), |dst| dst.copy_from_slice(bytes));
     }
 
     fn write_slice(&mut self, len: usize, write: impl FnOnce(&mut [u8])) {
@@ -189,7 +168,7 @@ impl PaddedBuffer {
 /// Concatenates the [`Encoding`] of each element in `values` and zero-pads once
 /// at the end to [`WORD_BYTES`].
 pub(crate) fn encode_values<M: Encoding>(values: &[M]) -> FramedBytes {
-    let mut buf = PaddedBuffer::new();
+    let mut buf = PaddedBuffer::with_capacity(0);
     for value in values {
         buf.extend(value.encode().as_ref());
     }
@@ -269,18 +248,23 @@ impl<const N: usize> NargMessage for [u8; N] {
 /// written to the NARG string without padding.
 pub(crate) struct FieldValues<'a, F>(pub(crate) &'a [F]);
 
+impl<F: CanonicalBytes> FieldValues<'_, F> {
+    const WIDTH: usize = {
+        assert!(
+            F::NUM_BYTES > 0,
+            "CanonicalBytes::NUM_BYTES must be positive"
+        );
+        F::NUM_BYTES
+    };
+}
+
 impl<F: CanonicalBytes> Encoding for FieldValues<'_, F> {
     fn encode(&self) -> impl AsRef<[u8]> {
-        const {
-            assert!(
-                F::NUM_BYTES > 0,
-                "CanonicalBytes::NUM_BYTES must be positive"
-            );
-        };
-        let body_len = self.0.len() * F::NUM_BYTES;
+        let width = Self::WIDTH;
+        let body_len = self.0.len() * width;
         let mut buf = PaddedBuffer::with_capacity(body_len);
         buf.write_slice(body_len, |out| {
-            for (value, dst) in self.0.iter().zip(out.chunks_exact_mut(F::NUM_BYTES)) {
+            for (value, dst) in self.0.iter().zip(out.chunks_exact_mut(width)) {
                 value.to_bytes_le(dst);
             }
         });
@@ -290,20 +274,15 @@ impl<F: CanonicalBytes> Encoding for FieldValues<'_, F> {
 
 impl<F: CanonicalBytes> NargMessage for FieldValues<'_, F> {
     fn write_narg(&self, narg: &mut Vec<u8>) {
-        const {
-            assert!(
-                F::NUM_BYTES > 0,
-                "CanonicalBytes::NUM_BYTES must be positive"
-            );
-        };
+        let width = Self::WIDTH;
         if self.0.is_empty() {
             return;
         }
         let start = narg.len();
-        let extra = self.0.len() * F::NUM_BYTES;
+        let extra = self.0.len() * width;
         narg.resize(start + extra, 0);
         let (_, dst) = narg.split_at_mut(start);
-        for (value, chunk) in self.0.iter().zip(dst.chunks_exact_mut(F::NUM_BYTES)) {
+        for (value, chunk) in self.0.iter().zip(dst.chunks_exact_mut(width)) {
             value.to_bytes_le(chunk);
         }
     }
@@ -317,15 +296,10 @@ pub(crate) fn read_values<F: CanonicalEncoding>(
     reader: &mut NargReader<'_>,
     len: usize,
 ) -> Result<Vec<F>, VerificationError> {
-    const {
-        assert!(
-            F::NUM_BYTES > 0,
-            "CanonicalEncoding::NUM_BYTES must be positive"
-        );
-    };
-    let bytes = len.checked_mul(F::NUM_BYTES).ok_or(VerificationError)?;
+    let width = FieldValues::<F>::WIDTH;
+    let bytes = len.checked_mul(width).ok_or(VerificationError)?;
     let wire = reader.take(bytes)?;
-    wire.chunks_exact(F::NUM_BYTES)
+    wire.chunks_exact(width)
         .map(|chunk| F::from_bytes_le_checked(chunk).ok_or(VerificationError))
         .collect()
 }
