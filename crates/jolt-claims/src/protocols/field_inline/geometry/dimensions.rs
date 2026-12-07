@@ -1,6 +1,7 @@
 use jolt_field::JoltField;
 
 use crate::formula_error::PointGeometryError;
+use crate::twist::memory_checking::ReadWriteDimensions;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct FieldRegistersTraceDimensions {
@@ -34,12 +35,7 @@ impl FieldRegistersTraceDimensions {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct FieldRegistersReadWriteDimensions {
-    log_t: usize,
-    log_k: usize,
-    phase1_num_rounds: usize,
-    phase2_num_rounds: usize,
-}
+pub struct FieldRegistersReadWriteDimensions(ReadWriteDimensions);
 
 impl FieldRegistersReadWriteDimensions {
     pub const fn new(
@@ -48,82 +44,48 @@ impl FieldRegistersReadWriteDimensions {
         phase1_num_rounds: usize,
         phase2_num_rounds: usize,
     ) -> Self {
-        Self {
+        Self(ReadWriteDimensions::new(
             log_t,
             log_k,
             phase1_num_rounds,
             phase2_num_rounds,
-        }
+        ))
     }
 
     pub const fn log_t(self) -> usize {
-        self.log_t
+        self.0.log_t()
     }
 
     pub const fn log_k(self) -> usize {
-        self.log_k
+        self.0.log_k()
     }
 
     pub const fn phase1_num_rounds(self) -> usize {
-        self.phase1_num_rounds
+        self.0.phase1_num_rounds()
     }
 
     pub const fn phase2_num_rounds(self) -> usize {
-        self.phase2_num_rounds
+        self.0.phase2_num_rounds()
     }
 
     pub const fn read_write_rounds(self) -> usize {
-        self.log_t + self.log_k
+        self.0.read_write_rounds()
+    }
+
+    pub(crate) fn read_write_round_degree(self, round: usize) -> usize {
+        self.0.read_write_round_degree(round)
     }
 
     pub fn read_write_opening_point<F: JoltField>(
         self,
         challenges: &[F],
     ) -> Result<FieldRegistersReadWriteOpeningPoint<F>, PointGeometryError> {
-        self.validate_phase_split()?;
-        let expected = self.log_t + self.log_k;
-        if challenges.len() != expected {
-            return Err(PointGeometryError::ChallengeLengthMismatch {
-                expected,
-                got: challenges.len(),
-            });
-        }
-
-        let (phase1, rest) = challenges.split_at(self.phase1_num_rounds);
-        let (phase2, rest) = rest.split_at(self.phase2_num_rounds);
-        let (phase3_cycle, phase3_address) = rest.split_at(self.log_t - self.phase1_num_rounds);
-
-        let r_cycle = phase3_cycle
-            .iter()
-            .rev()
-            .copied()
-            .chain(phase1.iter().rev().copied())
-            .collect::<Vec<_>>();
-        let r_address = phase3_address
-            .iter()
-            .rev()
-            .copied()
-            .chain(phase2.iter().rev().copied())
-            .collect::<Vec<_>>();
-        let opening_point = [r_address.as_slice(), r_cycle.as_slice()].concat();
-
+        let point = self.0.read_write_opening_point(challenges)?;
         Ok(FieldRegistersReadWriteOpeningPoint {
-            r_address,
-            r_cycle,
-            opening_point,
+            r_address: point.r_address,
+            r_cycle: point.r_cycle,
+            opening_point: point.opening_point,
         })
-    }
-
-    const fn validate_phase_split(self) -> Result<(), PointGeometryError> {
-        if self.phase1_num_rounds > self.log_t || self.phase2_num_rounds > self.log_k {
-            return Err(PointGeometryError::InvalidReadWritePhaseSplit {
-                phase1_num_rounds: self.phase1_num_rounds,
-                log_t: self.log_t,
-                phase2_num_rounds: self.phase2_num_rounds,
-                log_k: self.log_k,
-            });
-        }
-        Ok(())
     }
 }
 
