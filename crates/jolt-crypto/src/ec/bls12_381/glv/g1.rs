@@ -18,6 +18,12 @@ struct NafTable {
 
 impl NafTable {
     fn new(point: G1Projective) -> Self {
+        let odd = Self::odd_multiples(point);
+        let endo = odd.map(|p| G1Config::endomorphism(&p));
+        Self { odd, endo }
+    }
+
+    fn odd_multiples(point: G1Projective) -> [G1Projective; NAF_ODD_MULTIPLES] {
         let twice = point.double();
         let mut odd = [point; NAF_ODD_MULTIPLES];
         let mut multiple = point;
@@ -25,86 +31,55 @@ impl NafTable {
             multiple += twice;
             *entry = multiple;
         }
-        let endo = odd.map(|p| G1Config::endomorphism(&p));
-        Self { odd, endo }
+        odd
     }
 }
 
-enum Precomputation {
-    None,
-    Endomorphism,
-    OddMultiples,
+fn naf_digit(value: &mut u128, width: u32) -> i8 {
+    if *value & 1 == 0 {
+        *value >>= 1;
+        return 0;
+    }
+    let digit = (*value & ((1 << width) - 1)) as i8;
+    let digit = if digit >= 1 << (width - 1) {
+        digit - (1 << width)
+    } else {
+        digit
+    };
+    *value = (*value >> 1).wrapping_add_signed(-i128::from(digit >> 1));
+    digit
 }
 
 // Share the joint width-4 NAF schedule across all bases in a Dory round.
 struct JointScalar {
     steps: Vec<(u32, i8, i8)>,
-    precomputation: Precomputation,
 }
 
 impl JointScalar {
-    fn new(scalar: Fr) -> Self {
-        let [mut low, mut high] = g1_digits(scalar);
+    fn new([mut low, mut high]: [u128; 2]) -> Self {
         let mut bit = 0;
         let mut steps = Vec::new();
         while low != 0 || high != 0 {
-            let a = Self::naf_digit(&mut low);
-            let b = -Self::naf_digit(&mut high);
+            let a = naf_digit(&mut low, NAF_WIDTH);
+            let b = -naf_digit(&mut high, NAF_WIDTH);
             if a != 0 || b != 0 {
                 steps.push((bit, a, b));
             }
             bit += 1;
         }
-        let precomputation = if steps
-            .iter()
-            .any(|&(_, a, b)| a.unsigned_abs() > 1 || b.unsigned_abs() > 1)
-        {
-            Precomputation::OddMultiples
-        } else if steps.iter().any(|&(_, _, b)| b != 0) {
-            Precomputation::Endomorphism
-        } else {
-            Precomputation::None
-        };
-        Self {
-            steps,
-            precomputation,
-        }
+        Self { steps }
     }
 
-    fn naf_digit(value: &mut u128) -> i8 {
-        if *value & 1 == 0 {
-            *value >>= 1;
+    fn cost(&self) -> usize {
+        let Some(&(highest, ..)) = self.steps.last() else {
             return 0;
-        }
-        let digit = (*value & ((1 << NAF_WIDTH) - 1)) as i8;
-        let digit = if digit >= 1 << (NAF_WIDTH - 1) {
-            digit - (1 << NAF_WIDTH)
-        } else {
-            digit
         };
-        *value = (*value >> 1).wrapping_add_signed(-i128::from(digit >> 1));
-        digit
-    }
-
-    fn mul_point(&self, point: G1Projective) -> G1Projective {
-        match self.precomputation {
-            Precomputation::None => self.evaluate_unit_digits(point, G1Projective::zero()),
-            Precomputation::Endomorphism => {
-                self.evaluate_unit_digits(point, G1Config::endomorphism(&point))
-            }
-            Precomputation::OddMultiples => self.mul(&NafTable::new(point)),
-        }
-    }
-
-    fn evaluate_unit_digits(&self, point: G1Projective, endo: G1Projective) -> G1Projective {
-        self.evaluate(|sum, a, b| {
-            if a != 0 {
-                *sum = add_projective(sum, &if a > 0 { point } else { -point });
-            }
-            if b != 0 {
-                *sum = add_projective(sum, &if b > 0 { endo } else { -endo });
-            }
-        })
+        let additions = self
+            .steps
+            .iter()
+            .map(|&(_, a, b)| usize::from(a != 0) + usize::from(b != 0))
+            .sum::<usize>();
+        DOUBLE_COST * highest as usize + ADD_COST * (additions - 1)
     }
 
     fn mul(&self, table: &NafTable) -> G1Projective {
@@ -141,6 +116,187 @@ impl JointScalar {
         if digit != 0 {
             let point = table[usize::from(digit.unsigned_abs()) / 2];
             *sum += if digit > 0 { point } else { -point };
+        }
+    }
+}
+
+// Single-thread costs measured on an Apple M4 Max, in units of about 25 ns:
+// Jacobian doubling, mixed addition, projective addition, and the odd-multiple
+// table. They pick between the table-free chain and the width-4 window.
+const DOUBLE_COST: usize = 8;
+const MIXED_ADD_COST: usize = 12;
+const ADD_COST: usize = 17;
+const ODD_TABLE_COST: usize = 54;
+const ENDO_TABLE_COST: usize = 3;
+
+#[derive(Clone, Copy)]
+enum Basis {
+    Point,
+    NegEndomorphism,
+}
+
+impl Basis {
+    fn apply(self, point: G1Projective) -> G1Projective {
+        match self {
+            Self::Point => point,
+            Self::NegEndomorphism => -G1Config::endomorphism(&point),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Addend {
+    basis: Basis,
+    negative: bool,
+}
+
+// A signed-digit chain over the point and its negated endomorphism image,
+// with every addition mixed and no per-point table.
+struct AdditionChain {
+    first: Addend,
+    steps: Vec<(u32, Addend)>,
+    trailing_doublings: u32,
+    uses_endomorphism: bool,
+}
+
+impl AdditionChain {
+    fn new(digits: [u128; 2], signed: bool) -> Option<(Self, usize)> {
+        let [mut low, mut high] = digits;
+        let mut bit = 0;
+        let mut addends = Vec::new();
+        while low | high != 0 {
+            for (value, basis) in [
+                (&mut low, Basis::Point),
+                (&mut high, Basis::NegEndomorphism),
+            ] {
+                let digit = if signed {
+                    naf_digit(value, 2)
+                } else {
+                    let digit = (*value & 1) as i8;
+                    *value >>= 1;
+                    digit
+                };
+                if digit != 0 {
+                    let negative = digit < 0;
+                    addends.push((bit, Addend { basis, negative }));
+                }
+            }
+            bit += 1;
+        }
+        let uses_endomorphism = addends
+            .iter()
+            .any(|(_, addend)| matches!(addend.basis, Basis::NegEndomorphism));
+        let mut addends = addends.into_iter().rev();
+        let (highest, first) = addends.next()?;
+        let mut previous = highest;
+        let steps: Vec<_> = addends
+            .map(|(bit, addend)| {
+                let doublings = previous - bit;
+                previous = bit;
+                (doublings, addend)
+            })
+            .collect();
+        let cost = DOUBLE_COST * highest as usize + MIXED_ADD_COST * steps.len();
+        let chain = Self {
+            first,
+            steps,
+            trailing_doublings: previous,
+            uses_endomorphism,
+        };
+        Some((chain, cost))
+    }
+
+    fn mul(&self, point: G1Projective) -> G1Projective {
+        if point.is_zero() {
+            return point;
+        }
+        // (X, Y) is an affine point of y^2 = x^3 + b*Z^6, which maps to the
+        // input curve by scaling Z by the input's Z. The a = 0 doubling and
+        // mixed addition never read b, so the chain runs on that curve with
+        // affine addends. The endomorphism (x, y) -> (beta*x, y) acts on it too.
+        let point_affine = G1Affine::new_unchecked(point.x, point.y);
+        let endo_affine = if self.uses_endomorphism {
+            -G1Config::endomorphism_affine(&point_affine)
+        } else {
+            point_affine
+        };
+        let addend = |addend: Addend| {
+            let base = match addend.basis {
+                Basis::Point => point_affine,
+                Basis::NegEndomorphism => endo_affine,
+            };
+            if addend.negative {
+                -base
+            } else {
+                base
+            }
+        };
+        let mut sum = G1Projective::from(addend(self.first));
+        for &(doublings, next) in &self.steps {
+            double_n(&mut sum, doublings);
+            sum += addend(next);
+        }
+        double_n(&mut sum, self.trailing_doublings);
+        sum.z *= point.z;
+        sum
+    }
+}
+
+#[inline]
+fn double_n(point: &mut G1Projective, count: u32) {
+    for _ in 0..count {
+        let _ = point.double_in_place();
+    }
+}
+
+enum OnlineScalar {
+    Zero,
+    Chain(AdditionChain),
+    SingleWindow(Basis, JointScalar),
+    JointWindow(JointScalar),
+}
+
+impl OnlineScalar {
+    fn new(scalar: Fr) -> Self {
+        let digits = g1_digits(scalar);
+        let (Some((binary, binary_cost)), Some((signed, signed_cost))) = (
+            AdditionChain::new(digits, false),
+            AdditionChain::new(digits, true),
+        ) else {
+            return Self::Zero;
+        };
+        let (chain, chain_cost) = if binary_cost <= signed_cost {
+            (binary, binary_cost)
+        } else {
+            (signed, signed_cost)
+        };
+        let (basis, window) = match digits {
+            [low, 0] => (Some(Basis::Point), JointScalar::new([low, 0])),
+            [0, high] => (Some(Basis::NegEndomorphism), JointScalar::new([high, 0])),
+            digits => (None, JointScalar::new(digits)),
+        };
+        let table_cost = match basis {
+            Some(_) => ODD_TABLE_COST,
+            None => ODD_TABLE_COST + ENDO_TABLE_COST,
+        };
+        if chain_cost <= table_cost + window.cost() {
+            return Self::Chain(chain);
+        }
+        match basis {
+            Some(basis) => Self::SingleWindow(basis, window),
+            None => Self::JointWindow(window),
+        }
+    }
+
+    fn mul(&self, point: G1Projective) -> G1Projective {
+        match self {
+            Self::Zero => G1Projective::zero(),
+            Self::Chain(chain) => chain.mul(point),
+            Self::SingleWindow(basis, scalar) => {
+                let odd = NafTable::odd_multiples(basis.apply(point));
+                scalar.evaluate(|sum, digit, _| JointScalar::add_digit(sum, &odd, digit))
+            }
+            Self::JointWindow(scalar) => scalar.mul(&NafTable::new(point)),
         }
     }
 }
@@ -185,7 +341,13 @@ fn update_vectors(
     update: impl Fn(&mut G1Projective, &G1Projective) + Sync,
 ) {
     #[cfg(feature = "parallel")]
-    let pairs = v.par_chunks_mut(256).zip(addends.par_chunks(256));
+    let pairs = {
+        // Short chunks keep the last chunk on a slow core short; on macpro
+        // 64 per thread measured best for sparse scalars at 16,384 points.
+        let units = 64 * rayon::current_num_threads();
+        let chunk = v.len().div_ceil(units).max(8);
+        v.par_chunks_mut(chunk).zip(addends.par_chunks(chunk))
+    };
     #[cfg(not(feature = "parallel"))]
     let pairs = std::iter::once((v, addends));
     pairs.for_each(|(v, addends)| {
@@ -206,9 +368,9 @@ pub fn vector_add_scalar_mul_g1_online(
         update_vectors(v, generators, |v, base| *v = add_projective(v, base));
         return;
     }
-    let scalar = JointScalar::new(scalar);
+    let scalar = OnlineScalar::new(scalar);
     update_vectors(v, generators, |v, &base| {
-        *v = add_projective(v, &scalar.mul_point(base));
+        *v = add_projective(v, &scalar.mul(base));
     });
 }
 
@@ -223,9 +385,9 @@ pub fn vector_scalar_mul_add_gamma_g1_online(
         update_vectors(v, gamma, |v, gamma| *v = add_projective(v, gamma));
         return;
     }
-    let scalar = JointScalar::new(scalar);
+    let scalar = OnlineScalar::new(scalar);
     update_vectors(v, gamma, |v, gamma| {
-        *v = add_projective(&scalar.mul_point(*v), gamma);
+        *v = add_projective(&scalar.mul(*v), gamma);
     });
 }
 
@@ -306,12 +468,12 @@ pub fn fixed_base_vector_msm_g1(base: &G1Projective, scalars: &[Fr]) -> Vec<G1Pr
         return Vec::new();
     };
     if rest.iter().all(|scalar| *scalar == first) {
-        return vec![JointScalar::new(first).mul_point(*base); scalars.len()];
+        return vec![OnlineScalar::new(first).mul(*base); scalars.len()];
     }
     if scalars.len() < FIXED_MAGNITUDES {
         let table = NafTable::new(*base);
         return cfg_iter!(scalars)
-            .map(|&scalar| JointScalar::new(scalar).mul(&table))
+            .map(|&scalar| JointScalar::new(g1_digits(scalar)).mul(&table))
             .collect();
     }
     let fixed = FixedBase::new(*base);

@@ -1,4 +1,4 @@
-//! Run with `RAYON_NUM_THREADS=4 cargo bench -p jolt-crypto --features bls12-381 --bench curve_routines`.
+//! Run with `RAYON_NUM_THREADS=16 cargo bench -p jolt-crypto --features bls12-381 --bench curve_routines`.
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
@@ -132,16 +132,14 @@ fn scalar_routines(size: usize, rng: &mut ChaCha20Rng) {
 
     g1_routines(&bn_g1, &bls_g1, &bn_scalars, &bls_scalars, "");
     g2_routines(&bn_g2, &bls_g2, bn_scalars[0], bls_scalars[0], "");
-    if size == 1 << 12 {
-        for scalar in [1u64, 17] {
-            let bn_scalar = bn::Fr::from(scalar);
-            let bls_scalar = bls::Fr::from(scalar);
-            let suffix = format!(" [{scalar}]");
-            let bn_scalars = vec![bn_scalar; size];
-            let bls_scalars = vec![bls_scalar; size];
-            g1_routines(&bn_g1, &bls_g1, &bn_scalars, &bls_scalars, &suffix);
-            g2_routines(&bn_g2, &bls_g2, bn_scalar, bls_scalar, &suffix);
-        }
+    for scalar in [1u64, 3, 7, 17] {
+        let bn_scalar = bn::Fr::from(scalar);
+        let bls_scalar = bls::Fr::from(scalar);
+        let suffix = format!(" [{scalar}]");
+        let bn_scalars = vec![bn_scalar; size];
+        let bls_scalars = vec![bls_scalar; size];
+        g1_routines(&bn_g1, &bls_g1, &bn_scalars, &bls_scalars, &suffix);
+        g2_routines(&bn_g2, &bls_g2, bn_scalar, bls_scalar, &suffix);
     }
 }
 

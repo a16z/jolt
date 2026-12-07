@@ -17,6 +17,8 @@ fn scalars(rng: &mut ChaCha20Rng) -> Vec<Fr> {
         Fr::ONE,
         -Fr::ONE,
         Fr::from(2_u64),
+        Fr::from(3_u64),
+        Fr::from(7_u64),
         Fr::from(17_u64),
     ]
     .into_iter()
@@ -84,6 +86,72 @@ fn g1_routines_match_arkworks() {
         vector_scalar_mul_add_gamma_g1_online(&mut result, scalar, &gamma);
         assert_eq!(result, expected);
     }
+}
+
+// 1,025 points on 16 threads span full Rayon chunks and a one-point final chunk.
+#[test]
+#[cfg_attr(
+    feature = "parallel",
+    expect(
+        clippy::unwrap_used,
+        reason = "the test builds a fixed-size thread pool"
+    )
+)]
+fn g1_updates_cross_parallel_chunks() {
+    let mut point = G1Projective::generator();
+    let bases: Vec<_> = (0..1025)
+        .map(|i| {
+            point += G1Projective::generator();
+            if i % 17 == 0 {
+                G1Projective::ZERO
+            } else {
+                point
+            }
+        })
+        .collect();
+    let gamma: Vec<_> = bases.iter().rev().copied().collect();
+    let affines = G1Projective::normalize_batch(&bases);
+    let radix = Fr::from(0xd201_0000_0001_0000_u64);
+    let long_chain = Fr::from(0x7777_7777_7777_7777_7777_7777_7777_7777_u128);
+    let dense_single = Fr::from(0x5555_5555_5555_5555_5555_5555_5555_5555_u128);
+    let scalars = [
+        Fr::ONE,
+        Fr::from(3_u64),
+        Fr::from(7_u64),
+        Fr::from(17_u64),
+        long_chain,
+        dense_single,
+        radix.square() * Fr::from(7_u64),
+        radix.square() * Fr::from(17_u64),
+        radix.square() * dense_single,
+        radix.square() + Fr::ONE,
+        (radix.square() + Fr::ONE) * dense_single,
+        radix.square() * Fr::from(3_u64) - Fr::ONE,
+        -Fr::ONE,
+    ];
+    let check_updates = || {
+        for scalar in scalars {
+            let expected: Vec<_> = affines
+                .iter()
+                .zip(&gamma)
+                .map(|(point, addend)| point.mul_bigint(scalar.into_bigint()) + addend)
+                .collect();
+            let mut result = gamma.clone();
+            vector_add_scalar_mul_g1_online(&mut result, &bases, scalar);
+            assert_eq!(result, expected);
+            let mut result = bases.clone();
+            vector_scalar_mul_add_gamma_g1_online(&mut result, scalar, &gamma);
+            assert_eq!(result, expected);
+        }
+    };
+    #[cfg(feature = "parallel")]
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(16)
+        .build()
+        .unwrap()
+        .install(check_updates);
+    #[cfg(not(feature = "parallel"))]
+    check_updates();
 }
 
 #[test]
