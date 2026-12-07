@@ -29,6 +29,7 @@ default = ["bn254", "parallel"]
 bn254 = [
   "jolt-crypto/bn254",
   "jolt-field/bn254",
+  "jolt-transcript/bn254",
   "dory/bn254",
   "dep:ark-bn254",
   "dep:jolt-optimizations",
