@@ -235,7 +235,7 @@ pub trait FieldTranscript<F>: Transcript {
 }
 
 /// Squeezes one codec message of `len` challenges in `F` and decodes it.
-fn draw<F, U>(
+pub(crate) fn draw<F, U>(
     transcript: &mut (impl Sealed + ?Sized),
     len: usize,
     decode: impl FnOnce(&[u8]) -> Option<U>,
