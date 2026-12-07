@@ -216,9 +216,12 @@ ark-serialize = { git = "https://github.com/a16z/arkworks-algebra", branch = "de
 # each: Akita then runs on Jolt's own algebra types and transcript states.
 [patch."https://github.com/a16z/jolt"]
 jolt-algebra = { path = "crates/jolt-algebra" }
+jolt-claim-expr = { path = "crates/jolt-claim-expr" }
 jolt-field = { path = "crates/jolt-field" }
 jolt-poly = { path = "crates/jolt-poly" }
+jolt-sumcheck = { path = "crates/jolt-sumcheck" }
 jolt-transcript = { path = "crates/jolt-transcript" }
+jolt-zk = { path = "crates/jolt-zk" }
 jolt-inlines-ntt = { path = "jolt-inlines/ntt" }
 
 [workspace.metadata.cargo-machete]
