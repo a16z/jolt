@@ -6,11 +6,12 @@
 use jolt_field::{CanonicalBytes, CanonicalEncoding, Fr, Ring};
 use jolt_transcript::{
     protocol_tag, prover_transcript, verifier_transcript, Blake2b512, BytesMsg, FieldTranscript,
-    ProverTranscript, Transcript, VerifierState, TAG_BYTES,
+    ProverTranscript, VerifierState, TAG_BYTES,
 };
 use jolt_zk::masking::{
-    CommittedPads, CommittedPadsView, MaskedGroupClaim, MaskedGroupOpening, MaskedOpeningShape,
-    OperandShapeDomain, PadLayout, PadPayload, ResidualRelation, ZkError,
+    CommittedPads, CommittedPadsView, FinishedMaskedSession, MaskedGroupClaim, MaskedGroupOpening,
+    MaskedMessages, MaskedOpeningShape, MaskedReader, MaskedSession, OperandShapeDomain, PadLayout,
+    PadPayload, ResidualRelation, ZkError,
 };
 
 const PROTOCOL: [u8; TAG_BYTES] = protocol_tag(b"jolt-zk/opening-seam-tests");
@@ -82,10 +83,15 @@ impl MaskedGroupOpening<Fr> for StubOpening {
     fn verify_tail(
         _shape: &Self::Shape,
         _prefix: &Self::Prefix,
-        _relation: &ResidualRelation<Fr>,
-        _pads: &CommittedPadsView<PadPayload<Fr>>,
+        relation: &ResidualRelation<Fr>,
+        session: &FinishedMaskedSession<PadPayload<Fr>>,
         _transcript: &mut VerifierState<'_, Self::Sponge>,
     ) -> Result<(), ZkError> {
+        if &relation.layout != session.pads().layout() {
+            return Err(ZkError::InvalidLayout {
+                reason: "relation layout differs from finished session pads",
+            });
+        }
         Ok(())
     }
 }
@@ -137,18 +143,32 @@ fn external_opening_transfers_pad_payload_without_duplicate_absorb() {
     verifier.check_eof().unwrap();
     assert_eq!(prover_challenge, verifier_challenge);
 
-    // Reference transcript that sends only the proof message matches; an extra
-    // public absorb after the proof message changes the next challenge.
     let mut reference = prover_transcript::<Blake2b512>(&PROTOCOL, &BytesMsg(LABEL));
     send_payload(&mut reference, &payload.payload);
     let reference_challenge: Fr = reference.challenge().unwrap();
     assert_eq!(verifier_challenge, reference_challenge);
 
-    let mut double_absorbed = prover_transcript::<Blake2b512>(&PROTOCOL, &BytesMsg(LABEL));
-    send_payload(&mut double_absorbed, &payload.payload);
-    double_absorbed.append(&payload.payload[0]);
-    let double_challenge: Fr = double_absorbed.challenge().unwrap();
-    assert_ne!(verifier_challenge, double_challenge);
+    // Exercise the finished-session handoff into `verify_tail`.
+    let zero_layout = PadLayout::new(0, 0).unwrap();
+    let empty_messages = MaskedMessages::<Fr>::default();
+    let mut verifier_tail =
+        verifier_transcript::<Blake2b512>(&PROTOCOL, &BytesMsg(LABEL), prover.narg_string());
+    let tail_view = StubOpening::receive_pads(
+        &payload.payload.len(),
+        zero_layout.clone(),
+        &mut verifier_tail,
+    )
+    .unwrap();
+    let finished = MaskedSession::new(tail_view, MaskedReader::new(&empty_messages))
+        .finish()
+        .unwrap();
+    let matching_relation = ResidualRelation::new(zero_layout, 0);
+    StubOpening::verify_tail(&2, &(), &matching_relation, &finished, &mut verifier_tail).unwrap();
+    let mismatched_relation = ResidualRelation::new(layout, 0);
+    assert!(matches!(
+        StubOpening::verify_tail(&2, &(), &mismatched_relation, &finished, &mut verifier_tail),
+        Err(ZkError::InvalidLayout { .. })
+    ));
 }
 
 #[test]

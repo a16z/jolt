@@ -9,7 +9,8 @@ use jolt_transcript::VerifierState;
 use spongefish::DuplexSpongeInit;
 
 use super::{
-    AffineRow, CommittedPadsView, OperandShapeDomain, PadLayout, ResidualRelation, ZkError,
+    AffineRow, CommittedPadsView, FinishedMaskedSession, OperandShapeDomain, PadLayout,
+    ResidualRelation, ZkError,
 };
 
 /// What the verifier holds of the pad commitment: the compressed payload
@@ -119,10 +120,12 @@ pub trait MaskedGroupOpening<F: Field> {
     /// # Errors
     ///
     /// [`ZkError::TranscriptRejected`] when `transcript` runs out of zero
-    /// bytes or when a public structural check rejects; callers retrying with
-    /// a larger zero-filled buffer must cap the growth so deterministic
-    /// rejections terminate. Any other [`ZkError`] if the replay cannot run
-    /// the shape.
+    /// bytes or when a public structural check rejects. A short read can leave
+    /// `transcript` poisoned and `view` partly advanced, so callers retrying
+    /// with a larger zero-filled buffer must construct a fresh transcript,
+    /// restore `view` to the original pad offset, and cap the growth so
+    /// deterministic rejections terminate. Any other [`ZkError`] if the replay
+    /// cannot run the shape.
     fn count_masked(
         shape: &Self::Shape,
         groups: Vec<MaskedGroupClaim<F, Self::GroupCommitment>>,
@@ -144,16 +147,17 @@ pub trait MaskedGroupOpening<F: Field> {
         shape_domain: &mut OperandShapeDomain,
     ) -> Result<(), ZkError>;
 
-    /// Appends the masked levels' rows over `masked_auxiliary`, their part of
-    /// the auxiliary block, whose slots start at the layout's auxiliary
-    /// range, and the cut row.
+    /// Appends the masked levels' rows over `masked_auxiliary`, their leading
+    /// subrange of the auxiliary block (in a mixed opening Jolt owns the
+    /// suffix), and the cut row.
     ///
     /// # Errors
     ///
-    /// [`ZkError::InvalidLayout`] if `masked_auxiliary` does not match the
+    /// [`ZkError::InvalidLayout`] if `masked_auxiliary` extends past the
     /// layout's auxiliary range, [`ZkError::InvalidRelation`] if a row violates
     /// the relation's operand or slot invariants, or [`ZkError::PadsExhausted`]
-    /// / [`ZkError::PadCountMismatch`] on an auxiliary-slot count mismatch.
+    /// / [`ZkError::PadCountMismatch`] if `masked_auxiliary` does not match
+    /// the prefix's exact auxiliary-slot count.
     fn append_prefix_rows(
         prefix: &Self::Prefix,
         masked_auxiliary: &[F],
@@ -161,22 +165,25 @@ pub trait MaskedGroupOpening<F: Field> {
     ) -> Result<(), ZkError>;
 
     /// Verifies the Σ-protocol and the response proof of `relation` over the
-    /// committed pads and the prefix's residual claim.
+    /// finished masked session's committed pads and the prefix's residual
+    /// claim.
     ///
-    /// Because this method takes a raw [`CommittedPadsView`] and a
-    /// caller-built [`ResidualRelation`], the caller must finish the
-    /// [`MaskedSession`](super::MaskedSession) (checking pad and tape
-    /// exhaustion) and assemble all prefix, cut, and Jolt rows in `relation`
-    /// before calling `verify_tail`.
+    /// Requiring [`FinishedMaskedSession`] guarantees that the masked session
+    /// already verified pad and tape exhaustion. The caller still assembles
+    /// all prefix, cut, and Jolt rows in `relation`, and implementations must
+    /// reject a layout mismatch between `relation.layout` and
+    /// `session.pads().layout()` with [`ZkError::InvalidLayout`].
     ///
     /// # Errors
     ///
-    /// [`ZkError`] if either the Σ-protocol or the response proof rejects.
+    /// [`ZkError::InvalidLayout`] if `relation.layout` differs from
+    /// `session.pads().layout()`, or another [`ZkError`] if either the
+    /// Σ-protocol or the response proof rejects.
     fn verify_tail(
         shape: &Self::Shape,
         prefix: &Self::Prefix,
         relation: &ResidualRelation<F>,
-        pads: &CommittedPadsView<PadPayload<F>>,
+        session: &FinishedMaskedSession<PadPayload<F>>,
         transcript: &mut VerifierState<'_, Self::Sponge>,
     ) -> Result<(), ZkError>;
 }

@@ -22,8 +22,8 @@ const WIPE_CHUNK: usize = 1 << 16;
 /// `zeroize::Zeroizing<Vec<T>>` needs `T: Zeroize`, which the generic field
 /// types do not provide, and wipes on one thread. This wrapper derefs to a
 /// slice only, so it never reallocates and leaves an unwiped copy behind, and
-/// wipes large buffers in parallel under `parallel`; the `Vec` it is built
-/// from should not have reallocated either.
+/// wipes large buffers in parallel under `parallel` when called from an active
+/// Rayon worker; the `Vec` it is built from should not have reallocated either.
 pub struct SecretVec<T> {
     values: Vec<T>,
     /// [`wipe`] for `T`, taken where `T: Copy + Send` is known, so that
@@ -72,24 +72,38 @@ impl<T> Drop for SecretVec<T> {
 
 /// Empties `values` and zeroes the full byte length of its spare capacity
 /// (including any padding bytes in `T`), in parallel over chunks under
-/// `parallel`: the buffers reach tens of megabytes. `T: Copy` excludes
-/// custom destructors and owned heap allocations.
+/// `parallel` when already executing on a Rayon worker thread (falling back to
+/// a serial wipe otherwise so cleanup never initializes the global thread pool
+/// or panics while unwinding). `T: Copy` excludes custom destructors and owned
+/// heap allocations.
 pub fn wipe<T: Copy + Send>(values: &mut Vec<T>) {
     values.clear();
     if std::mem::size_of::<T>() == 0 {
         return;
     }
     #[cfg(feature = "parallel")]
-    values
-        .spare_capacity_mut()
-        .par_chunks_mut(WIPE_CHUNK)
-        .for_each(|chunk| chunk.zeroize());
+    {
+        // Only fan out on an active Rayon pool and outside unwinding; calling
+        // `par_chunks_mut` from an outside thread can attempt to initialize
+        // the global pool and panic under OS thread limits before zeroing.
+        if !std::thread::panicking() && rayon::current_thread_index().is_some() {
+            values
+                .spare_capacity_mut()
+                .par_chunks_mut(WIPE_CHUNK)
+                .for_each(|chunk| chunk.zeroize());
+        } else {
+            values.spare_capacity_mut().zeroize();
+        }
+    }
     #[cfg(not(feature = "parallel"))]
     values.spare_capacity_mut().zeroize();
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "parallel")]
+    use rayon::ThreadPoolBuilder;
+
     use super::{wipe, SecretVec};
 
     #[test]
@@ -101,5 +115,21 @@ mod tests {
         let secret = SecretVec::from(vec![(); 4]);
         assert_eq!(secret.len(), 4);
         drop(secret);
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    #[expect(clippy::unwrap_used, reason = "test fails if thread pool cannot start")]
+    fn wipe_runs_safely_inside_rayon_pool() {
+        let pool = ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        pool.install(|| {
+            let mut words = vec![0xA5A5_A5A5u64; (1 << 16) + 7];
+            wipe(&mut words);
+            assert_eq!(words, [] as [u64; 0]);
+
+            let mut units = vec![(); 4];
+            wipe(&mut units);
+            assert_eq!(units, [] as [(); 0]);
+        });
     }
 }

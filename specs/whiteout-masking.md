@@ -465,5 +465,8 @@ term (2).
   remain staged); extension-to-base row expansion (Akita's masked levels;
   `CommittedPadsView::take_ext` computes the per-coordinate pad span while the
   channel reads base-field slices, so callers decompose extension elements into
-  base coordinates); `operand_pads` (`specs/whiteout-sigma.md`, from the same
-  shape routine, with a release check that every `ProductRow.x.pad ∈ operand_pads`).
+  base coordinates); Akita-side consumption and release checking of
+  `PadLayout::product_operand_pads` (already derived in first-use order by
+  `OperandShapeDomain`; remaining work checks every masked `ProductPair`'s
+  operand pad against `product_operand_pads` in the staged Akita backend,
+  tracked in `LayerZero-Labs/akita#120`).
