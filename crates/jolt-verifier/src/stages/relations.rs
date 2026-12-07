@@ -131,6 +131,13 @@ where
         self.symbolic().degree()
     }
 
+    /// The instance's declared degree bound for each of its own rounds.
+    fn round_degrees(&self) -> Vec<usize> {
+        (0..self.rounds())
+            .map(|round| self.symbolic().round_degree(round))
+            .collect()
+    }
+
     /// Draw this instance's own (instance-private) Fiat-Shamir challenges from the
     /// transcript, in the exact order the stage's inline draw uses. Batch-level
     /// coefficients and the shared binding vector are NOT drawn here.
@@ -1252,7 +1259,7 @@ mod sumcheck_batch_derive_tests {
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
 mod begin_batch_tests {
-    use super::draw_recording::{record, TranscriptEvent};
+    use super::draw_recording::{record, squeeze, TranscriptEvent};
     use super::ConcreteSumcheck as _;
     use crate::stages::stage5::{InstructionReadRaf, RegistersValEvaluation};
     use jolt_claims::protocols::jolt::geometry::dimensions::TraceDimensions;
@@ -1260,7 +1267,9 @@ mod begin_batch_tests {
     use jolt_claims::protocols::jolt::relations::instruction::InstructionReadRafInputClaims;
     use jolt_claims::protocols::jolt::relations::registers::RegistersValEvaluationInputClaims;
     use jolt_field::{Fr, JoltField, Ring};
-    use jolt_sumcheck::{BatchMember, ClearSumcheckRecorder};
+    use jolt_sumcheck::{
+        BatchMember, ClearSumcheckRecorder, CommittedSumcheckProof, SumcheckProof,
+    };
     use jolt_transcript::{FieldTranscript, Transcript};
 
     #[derive(super::SumcheckBatch)]
@@ -1273,10 +1282,10 @@ mod begin_batch_tests {
     fn fixture(registers: bool) -> HeadFixtureSumchecks<Fr> {
         HeadFixtureSumchecks {
             instruction_read_raf: InstructionReadRaf::new(
-                InstructionReadRafDimensions::try_from((5, 128, 3)).unwrap(),
+                InstructionReadRafDimensions::try_from((5, 128, 4)).unwrap(),
             ),
             registers_val_evaluation: registers
-                .then(|| RegistersValEvaluation::new(TraceDimensions::new(4))),
+                .then(|| RegistersValEvaluation::new(TraceDimensions::new(7))),
         }
     }
 
@@ -1360,7 +1369,7 @@ mod begin_batch_tests {
                 },
             ],
         );
-        assert_eq!(batch.max_num_vars, max_num_vars);
+        assert_eq!(batch.max_num_vars(), max_num_vars);
         assert_eq!(
             batch.claimed_sum,
             instruction_coeff * instruction_sum.mul_pow_2(max_num_vars - instruction_rounds)
@@ -1394,7 +1403,53 @@ mod begin_batch_tests {
             1,
         );
         assert_eq!(batch.members.len(), 1);
-        assert_eq!(batch.max_num_vars, sumchecks.instruction_read_raf.rounds());
+        assert_eq!(
+            batch.max_num_vars(),
+            sumchecks.instruction_read_raf.rounds()
+        );
         assert_eq!(coefficients.registers_val_evaluation, None);
+    }
+
+    #[test]
+    fn degree_schedule_follows_declared_round_degrees() {
+        let without_registers = fixture(false).degree_schedule().unwrap();
+        assert_eq!(
+            without_registers.degrees(),
+            [vec![2; 128], vec![6; 5]].concat()
+        );
+
+        let with_registers = fixture(true).degree_schedule().unwrap();
+        assert_eq!(
+            with_registers.degrees(),
+            [vec![2; 126], vec![3; 2], vec![6; 5]].concat(),
+        );
+    }
+
+    #[derive(super::SumcheckBatch)]
+    #[sumcheck_batch(crate = "crate")]
+    struct ZeroRoundSumchecks<F: JoltField> {
+        registers_val_evaluation: Option<RegistersValEvaluation<F>>,
+    }
+
+    #[test]
+    fn committed_preserves_zero_round_member_degree() {
+        let batch = ZeroRoundSumchecks::<Fr> {
+            registers_val_evaluation: Some(RegistersValEvaluation::new(TraceDimensions::new(0))),
+        };
+        let proof = SumcheckProof::<Fr, u64>::Committed(CommittedSumcheckProof::default());
+        let (events, verified) = record(|t| batch.verify_zk(&proof, t));
+        let verified = verified.unwrap();
+
+        assert_eq!(verified.max_num_vars, 0);
+        assert_eq!(verified.max_degree, 3);
+        assert_eq!(verified.consistency.rounds, []);
+        assert_eq!(verified.batching_coefficients, [Fr::from_u64(1)]);
+        assert_eq!(
+            events,
+            [
+                squeeze(1),
+                TranscriptEvent::Absorb(0u64.to_le_bytes().to_vec())
+            ],
+        );
     }
 }

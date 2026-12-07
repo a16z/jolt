@@ -210,17 +210,19 @@ ark-ff = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist
 ark-ec = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
 ark-serialize = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
 
-# Akita consumes jolt-algebra (starting with Akita #375), jolt-field, jolt-poly,
-# jolt-transcript and, under `ntt-inline`, jolt-inlines-ntt from this Git source.
-# Redirect them to the workspace members so Cargo resolves one shared identity for
-# each: Akita then runs on Jolt's own algebra types and transcript states.
+# When Akita depends on a Jolt crate from this Git source, redirect it to the
+# workspace copy so both sides resolve a single package identity and share the
+# same Rust types.
 # jeth's inline crates consume jolt-inlines-sdk from it, and must register
 # with the workspace's tracer.
 [patch."https://github.com/a16z/jolt"]
 jolt-algebra = { path = "crates/jolt-algebra" }
+jolt-claim-expr = { path = "crates/jolt-claim-expr" }
 jolt-field = { path = "crates/jolt-field" }
 jolt-poly = { path = "crates/jolt-poly" }
+jolt-sumcheck = { path = "crates/jolt-sumcheck" }
 jolt-transcript = { path = "crates/jolt-transcript" }
+jolt-zk = { path = "crates/jolt-zk" }
 jolt-inlines-ntt = { path = "jolt-inlines/ntt" }
 jolt-inlines-sdk = { path = "jolt-inlines/sdk" }
 
@@ -399,7 +401,7 @@ tracing = { version = "0.1.37", default-features = false, features = [
 ] }
 tracing-chrome = "0.7.1"
 tracing-subscriber = { version = "0.3.23", features = ["fmt", "env-filter"] }
-allocative = { version = "=0.3.6" }
+allocative = { version = "=0.4.0" }
 # No `flamegraph` feature: it pulls in inferno 0.11 (quick-xml 0.26,
 # RUSTSEC-2026-0194/0195) and only the `.pprof()` protobuf output is used.
 pprof = { version = "0.15", features = ["prost-codec", "frame-pointer"] }

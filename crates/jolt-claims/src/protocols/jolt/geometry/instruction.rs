@@ -20,6 +20,10 @@ use super::spartan::{
 
 pub(crate) const INPUT_VIRTUALIZATION_DEGREE: usize = 3;
 pub(crate) const READ_RAF_BASE_DEGREE: usize = 2;
+/// The read-RAF summand's degree in each address variable: the variable lies
+/// in exactly one `ra` chunk, and the table value term (`Val + γ·RafVal`) is
+/// multilinear in it.
+pub(crate) const READ_RAF_ADDRESS_ROUND_DEGREE: usize = 2;
 
 /// Whether instruction read-RAF must pin the lookup address to its canonical
 /// representative in `[0, p)`.
@@ -386,15 +390,16 @@ where
     sum
 }
 
-pub(crate) fn instruction_ra_product<F>(dimensions: InstructionReadRafDimensions) -> JoltExpr<F>
+/// The virtual instruction-RA openings whose product is the read-RAF RA factor.
+pub(crate) fn instruction_ra_factors<F>(
+    dimensions: InstructionReadRafDimensions,
+) -> Vec<JoltExpr<F>>
 where
     F: Ring,
 {
-    let mut product = JoltExpr::one();
-    for i in 0..dimensions.num_virtual_ra_polys() {
-        product = product * opening(instruction_ra(i));
-    }
-    product
+    (0..dimensions.num_virtual_ra_polys())
+        .map(|i| opening(instruction_ra(i)))
+        .collect()
 }
 
 pub(crate) fn committed_instruction_ra_product<F>(
