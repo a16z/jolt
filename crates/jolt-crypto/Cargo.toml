@@ -31,7 +31,13 @@ bn254 = [
   "dep:num-traits",
   "jolt-field/bn254",
 ]
-bls12-381 = ["dep:ark-bls12-381", "dep:ark-ec", "dep:ark-ff", "dep:ark-std"]
+bls12-381 = [
+  "dep:ark-bls12-381",
+  "dep:ark-ec",
+  "dep:ark-ff",
+  "dep:ark-std",
+  "dep:thiserror",
+]
 parallel = ["dep:rayon", "jolt-poly/parallel"]
 
 [dependencies]
@@ -51,6 +57,7 @@ num-bigint = { workspace = true, optional = true }
 num-integer = { workspace = true, optional = true }
 num-traits = { workspace = true, optional = true }
 rayon = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
 
 [dev-dependencies]
 jolt-optimizations = { workspace = true }

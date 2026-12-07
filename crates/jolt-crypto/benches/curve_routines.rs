@@ -1,5 +1,6 @@
 //! Run with `RAYON_NUM_THREADS=16 cargo bench -p jolt-crypto --features bls12-381 --bench curve_routines`.
 use std::hint::black_box;
+use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
 use ark_bls12_381 as bls;
@@ -13,8 +14,8 @@ use rand_chacha::ChaCha20Rng;
 use rand_core::SeedableRng;
 use rayon::prelude::*;
 
-const SAMPLES: usize = 7;
-const FOCUSED_SAMPLES: usize = 21;
+const SAMPLES: NonZeroUsize = NonZeroUsize::MIN.saturating_add(6);
+const FOCUSED_SAMPLES: NonZeroUsize = NonZeroUsize::MIN.saturating_add(20);
 const RATIO_FLOOR: f64 = 0.90;
 
 fn measure<A, R>(setup: impl Fn() -> A, run: impl Fn(A) -> R) -> impl FnMut() -> Duration {
@@ -67,23 +68,24 @@ fn main() {
         rayon::current_num_threads()
     );
     println!("Routine                           Size      BN opt   BN plain    BLS opt  BLS plain   BN x  BLS x  Ratio   BN other");
+    /// `times` holds one sample per round of `compare`, so it is non-empty.
     fn median_ms(mut times: Vec<Duration>) -> f64 {
-        times.sort_unstable();
-        times
-            .get(times.len() / 2)
-            .map_or(f64::NAN, |median| median.as_secs_f64() * 1e3)
+        let middle = times.len() / 2;
+        times.select_nth_unstable(middle).1.as_secs_f64() * 1e3
     }
     /// `required` holds `[bn, bn_plain, bls, bls_plain]`; `optional` is the `BN other` column.
     fn compare<'a>(
         name: &str,
         size: usize,
-        sample_count: usize,
+        sample_count: NonZeroUsize,
         mut required: [&'a mut dyn FnMut() -> Duration; 4],
         optional: Option<&'a mut dyn FnMut() -> Duration>,
     ) {
         let mut required_times: [Vec<Duration>; 4] =
-            std::array::from_fn(|_| Vec::with_capacity(sample_count));
-        let mut optional_times = optional.as_ref().map(|_| Vec::with_capacity(sample_count));
+            std::array::from_fn(|_| Vec::with_capacity(sample_count.get()));
+        let mut optional_times = optional
+            .as_ref()
+            .map(|_| Vec::with_capacity(sample_count.get()));
         let mut slots: Vec<_> = required
             .iter_mut()
             .zip(&mut required_times)
@@ -95,7 +97,7 @@ fn main() {
         }
         // Rotate the order to distribute the effects of scheduling and thermal drift.
         let slot_count = slots.len();
-        for round in 0..sample_count {
+        for round in 0..sample_count.get() {
             let (before, from) = slots.split_at_mut(round % slot_count);
             for (run, times) in from.iter_mut().chain(before) {
                 times.push(run());
@@ -106,11 +108,11 @@ fn main() {
         let bls_speedup = bls_plain / bls;
         let ratio = bls_speedup / bn_speedup;
         let below_floor = if ratio < RATIO_FLOOR { '<' } else { ' ' };
-        let vendored = optional_times
+        let bn_other = optional_times
             .map(median_ms)
             .map_or(String::new(), |ms| format!("{ms:.3}"));
         println!(
-            "{name:32} {size:5} {bn:10.3} {bn_plain:10.3} {bls:10.3} {bls_plain:10.3}          {bn_speedup:6.2} {bls_speedup:6.2} {ratio:6.3}{below_floor} {vendored:>10}"
+            "{name:32} {size:5} {bn:10.3} {bn_plain:10.3} {bls:10.3} {bls_plain:10.3}          {bn_speedup:6.2} {bls_speedup:6.2} {ratio:6.3}{below_floor} {bn_other:>10}"
         );
     }
 
@@ -159,7 +161,7 @@ fn main() {
                        bn_scalars: &[bn::Fr],
                        bls_scalars: &[bls::Fr],
                        suffix: &str,
-                       samples: usize| {
+                       samples: NonZeroUsize| {
         let size = bn_g1.len();
         let bn_scalar = bn_scalars[0];
         let bls_scalar = bls_scalars[0];
@@ -240,7 +242,7 @@ fn main() {
                        bn_scalar: bn::Fr,
                        bls_scalar: bls::Fr,
                        suffix: &str,
-                       samples: usize| {
+                       samples: NonZeroUsize| {
         let size = bn_g2.len();
         update!(
             &format!("vector_add_scalar_mul_g2{suffix}"),

@@ -159,7 +159,12 @@ fn reduce(bases: &[G1Affine], indices_sets: &[impl AsRef<[usize]> + Sync]) -> Ve
 
     loop {
         denominators.clear();
-        for segment in sets.iter().filter_map(|set| points.get(set.clone())) {
+        for set in &sets {
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "every set lies within points: the gather sizes points to cover all sets and each level only lowers set.end"
+            )]
+            let segment = &points[set.clone()];
             for &[a, b] in segment.as_chunks::<2>().0 {
                 denominators.push(denominator(a, b));
             }
@@ -197,10 +202,12 @@ fn reduce(bases: &[G1Affine], indices_sets: &[impl AsRef<[usize]> + Sync]) -> Ve
             if set.is_empty() {
                 G1Affine::identity()
             } else {
-                points
-                    .get(set.start)
-                    .copied()
-                    .unwrap_or_else(G1Affine::identity)
+                #[expect(
+                    clippy::indexing_slicing,
+                    reason = "a non-empty set lies within points, so set.start indexes its reduced sum"
+                )]
+                let sum = points[set.start];
+                sum
             }
         })
         .collect()

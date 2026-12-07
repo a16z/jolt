@@ -168,15 +168,19 @@ impl JointSchedule {
         }
     }
 
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "every table index is a four-bit mask"
-    )]
     fn mul(&self, point: &G2Projective) -> G2Projective {
         let mut table = [G2Projective::ZERO; 16];
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "Basis discriminants are four-bit masks below the table length 16"
+        )]
         if self.active & Basis::Point as u8 != 0 {
             table[Basis::Point as usize] = *point;
         }
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "Basis discriminants are four-bit masks below the table length 16"
+        )]
         if self.active & Basis::PsiSquared as u8 != 0 {
             table[Basis::PsiSquared as usize] = psi_squared(point);
         }
@@ -184,13 +188,25 @@ impl JointSchedule {
         let neg_psi_cubed_active = self.active & Basis::NegPsiCubed as u8 != 0;
         if neg_psi || neg_psi_cubed_active {
             let (y, z) = odd_frobenius_yz(point);
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "Basis discriminants are four-bit masks below the table length 16"
+            )]
             if neg_psi {
                 table[Basis::NegPsi as usize] = G2Projective::new_unchecked(psi_x(point.x), -y, z);
             }
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "Basis discriminants are four-bit masks below the table length 16"
+            )]
             if neg_psi_cubed_active {
                 table[Basis::NegPsiCubed as usize] = neg_psi_cubed(point.x, y, z);
             }
         }
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "combination masks, prefixes and their isolated bits are four-bit masks below the table length 16"
+        )]
         for combination in &self.combinations {
             let mut sum = table[usize::from(combination.prefix)];
             let mut remaining = combination.remaining;
@@ -205,6 +221,10 @@ impl JointSchedule {
         let mut sum = G2Projective::ZERO;
         for &mask in &self.masks {
             let _ = sum.double_in_place();
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "digit-column masks are four-bit masks below the table length 16"
+            )]
             if mask != 0 {
                 sum += table[usize::from(mask)];
             }
