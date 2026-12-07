@@ -164,10 +164,8 @@ fn external_opening_transfers_pad_payload_without_duplicate_absorb() {
     let reference_challenge: Fr = reference.challenge().unwrap();
     assert_eq!(verifier_challenge, reference_challenge);
 
-    // Exercise a nonempty Akita leading auxiliary block (2 slots) followed by a
-    // nonempty Jolt trailing auxiliary block (1 slot), preserving the split
-    // via `OperandShapeDomain::auxiliary_count()` before extending the domain.
     let mut counting_view = CommittedPadsView::counting();
+    let _base_pad = counting_view.take(1).unwrap();
     let mut counting_transcript =
         verifier_transcript::<Blake2b512>(&PROTOCOL, &BytesMsg(LABEL), &[]);
     let mut counted_domain =
@@ -180,10 +178,15 @@ fn external_opening_transfers_pad_payload_without_duplicate_absorb() {
             .unwrap();
     assert_eq!(counted_domain.auxiliary_count(), 3);
     let combined_layout = counted_domain.layout().unwrap();
-    assert_eq!(combined_layout, PadLayout::new(0, 3).unwrap());
+    assert_eq!(combined_layout, PadLayout::new(1, 3).unwrap());
 
     let aux_messages = MaskedMessages {
-        values: vec![Fr::from_u64(1), Fr::from_u64(2), Fr::from_u64(3)],
+        values: vec![
+            Fr::from_u64(9),
+            Fr::from_u64(1),
+            Fr::from_u64(2),
+            Fr::from_u64(3),
+        ],
         nonces: Vec::new(),
     };
     let mut verifier_tail =
@@ -197,6 +200,10 @@ fn external_opening_transfers_pad_payload_without_duplicate_absorb() {
     let prefix =
         StubOpening::verify_masked(&2, Vec::new(), &mut tail_view, &mut verifier_tail).unwrap();
     let mut session = MaskedSession::new(tail_view, MaskedReader::new(&aux_messages));
+    let _base_msg = session
+        .channel(&mut verifier_tail)
+        .receive_private(1)
+        .unwrap();
     let (all_aux, _aux_slots) = session
         .channel(&mut verifier_tail)
         .receive_private(combined_layout.auxiliary.len())
