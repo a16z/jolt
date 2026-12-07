@@ -69,7 +69,7 @@ impl<F: Field> PreparedLinearRecovery<'_, F> {
 /// solves `s_known + l_missing*q = s_0_plus_s_1` without calling `q_missing`.
 /// Otherwise calls `q_missing` once, returning its value if that equation
 /// holds or `Err` containing the actual endpoint sum if it does not.
-/// This holds in every characteristic and checks no other property of `s` or `q`.
+/// This holds in every characteristic.
 pub fn gruen_recover_endpoint<F: Field>(
     s_known: F,
     l_missing: F,
@@ -92,9 +92,8 @@ pub fn gruen_recover_endpoint<F: Field>(
 /// Multiplies `q` by the linear polynomial with endpoint values `linear_evals`.
 ///
 /// Input and output coefficients are in ascending degree order. The output
-/// has `q_coeffs.len() + 1` coefficients, retaining trailing zeros; an empty
-/// slice gives one zero coefficient. This holds in every characteristic and
-/// does not check a degree bound or evaluate `q` at interpolation nodes.
+/// has `q_coeffs.len() + 1` coefficients, retaining trailing zeros. This holds
+/// in every characteristic.
 pub fn gruen_mul_linear<F: Field>(linear_evals: (F, F), q_coeffs: &[F]) -> UnivariatePoly<F> {
     let (at_zero, at_one) = linear_evals;
     mul_linear(q_coeffs, at_zero, at_one - at_zero)

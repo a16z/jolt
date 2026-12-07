@@ -14,7 +14,6 @@ use std::num::NonZeroU8;
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct NonZeroRepr {
-    #[cfg_attr(feature = "allocative", allocative(skip))]
     tag: NonZeroU8,
     value: Fr,
 }

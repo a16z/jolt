@@ -14,10 +14,6 @@ const PAR_THRESHOLD: usize = 1024;
 /// once its capacity reaches this multiple of the live length.
 const IN_PLACE_SHRINK_FACTOR: usize = 8;
 
-fn evaluation_count(num_vars: usize) -> Option<usize> {
-    1usize.checked_shl(u32::try_from(num_vars).ok()?)
-}
-
 /// Multilinear polynomial stored as evaluations over the Boolean hypercube $\{0,1\}^n$.
 ///
 /// Generic over the scalar type `T`:
@@ -260,12 +256,9 @@ impl<F: PolyField> Polynomial<F> {
     ///
     /// # Panics
     /// Panics if the evaluation count or allocation size exceeds `Vec`'s limits.
-    #[expect(
-        clippy::expect_used,
-        reason = "the constructor panics on invalid dimensions"
-    )]
     pub fn random(num_vars: usize, rng: &mut impl RngCore) -> Self {
-        let len = evaluation_count(num_vars).expect("polynomial evaluation count overflows usize");
+        jolt_utils::math::assert_shiftable_dim(num_vars);
+        let len = 1usize << num_vars;
         Self::new((0..len).map(|_| F::random(rng)).collect())
     }
 

@@ -104,13 +104,13 @@ pub use univariate::{UnivariatePoly, UnivariatePolynomial};
 
 pub use eq::alloc::{AllocationCause, Budget, EqAlloc, EqTableError, Global};
 
-/// Scalar field with accumulator support and heap visitation when enabled.
+/// Field bound for `jolt-poly` tables and evaluators, allowing fields without
+/// a compile-time canonical encoding (such as runtime-modulus fields).
 ///
 /// For fields with a runtime modulus, all operands, identities, and arithmetic
 /// in an operation must use the same field instance for the entire operation,
-/// on every participating thread. If the modulus is thread-local, run the
-/// operation in a Rayon pool whose workers are initialized with that modulus,
-/// or build without the `parallel` feature and set the modulus on the calling thread.
+/// on every participating thread (either via a Rayon pool initialized with that
+/// modulus, or without the `parallel` feature on the calling thread).
 pub trait PolyField: Field + WithAccumulator + MaybeAllocative {}
 
 impl<T: Field + WithAccumulator + MaybeAllocative> PolyField for T {}
