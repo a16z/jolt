@@ -48,9 +48,11 @@
 //! - `#[opening(VirtualVariant)]` — a virtual-polynomial opening.
 //! - `#[opening(VirtualVariant(Payload::PATH))]` — a payload-carrying virtual
 //!   variant, e.g. `#[opening(OpFlags(CircuitFlags::VirtualInstruction))]`. The
-//!   payload tokens are emitted verbatim in both `OutputClaims<F>` and
-//!   unbounded `MapCells<A, B>` impls, so they must resolve at the derive site
-//!   without relying on `JoltField` bounds on `Self`.
+//!   payload tokens are emitted verbatim, so they must resolve at the derive
+//!   site. For `#[derive(OutputClaims)]`, payloads are also emitted in the
+//!   unbounded `MapCells<A, B>` impl and must denote a fixed opening
+//!   independent of the cell type `C` (without relying on `JoltField` bounds on
+//!   `Self`).
 //! - `#[opening(committed = CommittedVariant)]` — a committed opening.
 //! - `#[opening(trusted_advice)]` / `#[opening(untrusted_advice)]` — an advice
 //!   opening.
@@ -114,8 +116,10 @@
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeSet;
+
 use proc_macro::TokenStream;
-use proc_macro2::{Span, TokenStream as TokenStream2};
+use proc_macro2::{Span, TokenStream as TokenStream2, TokenTree};
 use quote::quote;
 use syn::{
     parse_macro_input, Attribute, Data, DeriveInput, Error, Field, Fields, GenericParam, Generics,
@@ -494,11 +498,45 @@ fn id_expr(
     }
 }
 
-fn non_colliding_ident(base: &str, avoid: &Ident) -> Ident {
+fn normalize_ident(ident: &Ident) -> String {
+    let raw = ident.to_string();
+    raw.strip_prefix("r#").unwrap_or(&raw).to_owned()
+}
+
+fn collect_stream_idents(stream: &TokenStream2, out: &mut BTreeSet<String>) {
+    for tree in stream.clone() {
+        match tree {
+            TokenTree::Ident(ident) => {
+                let _ = out.insert(normalize_ident(&ident));
+            }
+            TokenTree::Group(group) => collect_stream_idents(&group.stream(), out),
+            TokenTree::Punct(_) | TokenTree::Literal(_) => {}
+        }
+    }
+}
+
+fn collect_map_avoid_idents(name: &Ident, plans: &[FieldPlan]) -> BTreeSet<String> {
+    let mut avoid = BTreeSet::new();
+    let _ = avoid.insert(normalize_ident(name));
+    for plan in plans {
+        let _ = avoid.insert(normalize_ident(&plan.ident));
+        if let LeafKind::Virtual {
+            payload: Some(payload),
+            ..
+        } = &plan.kind
+        {
+            collect_stream_idents(payload, &mut avoid);
+        }
+    }
+    avoid
+}
+
+fn non_colliding_ident(base: &str, avoid: &mut BTreeSet<String>) -> Ident {
     let mut name = base.to_owned();
-    while avoid == name.as_str() {
+    while avoid.contains(&name) {
         name.push('_');
     }
+    let _ = avoid.insert(name.clone());
     Ident::new(&name, Span::mixed_site())
 }
 
@@ -525,12 +563,13 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
     // Field initializers for `MapCells`, in declaration order (struct literal
     // fields evaluate in written order, so cells are visited canonically).
     let mut map_fields = Vec::new();
-    let map_a = non_colliding_ident("__A", name);
-    let map_b = non_colliding_ident("__B", name);
-    let map_e = non_colliding_ident("__E", name);
-    let map_f = Ident::new("__jolt_map_f", Span::mixed_site());
-    let map_cell = Ident::new("__jolt_map_cell", Span::mixed_site());
-    let map_index = Ident::new("__jolt_map_index", Span::mixed_site());
+    let mut avoid = collect_map_avoid_idents(name, &plans);
+    let map_a = non_colliding_ident("__A", &mut avoid);
+    let map_b = non_colliding_ident("__B", &mut avoid);
+    let map_e = non_colliding_ident("__E", &mut avoid);
+    let map_f = non_colliding_ident("__jolt_map_f", &mut avoid);
+    let map_cell = non_colliding_ident("__jolt_map_cell", &mut avoid);
+    let map_index = non_colliding_ident("__jolt_map_index", &mut avoid);
 
     for plan in &plans {
         let FieldPlan {

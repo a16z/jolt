@@ -457,29 +457,52 @@ mod opening_family_tests {
 
     #[test]
     fn map_cells_hygiene_avoids_colliding_carrier_and_payload_names() {
-        use jolt_riscv::CircuitFlags::Load as f;
+        use jolt_riscv::CircuitFlags;
 
-        #[derive(Debug, PartialEq, Eq, OutputClaims)]
-        #[relation(SpartanOuter)]
-        struct __A<C> {
-            #[opening(OpFlags(f))]
-            flag: C,
-        }
-
-        let mapped = __A {
-            flag: Fr::from_u64(7),
-        }
-        .try_map_cells(&mut |id, value| Ok::<_, ()>((*id, *value)))
-        .unwrap();
-        assert_eq!(
-            mapped.flag,
-            (
-                JoltOpeningId::virtual_polynomial(
-                    JoltVirtualPolynomial::OpFlags(f),
-                    JoltRelationId::SpartanOuter,
-                ),
-                Fr::from_u64(7),
-            )
+        let load_id = JoltOpeningId::virtual_polynomial(
+            JoltVirtualPolynomial::OpFlags(CircuitFlags::Load),
+            JoltRelationId::SpartanOuter,
         );
+
+        {
+            use CircuitFlags::Load as f;
+
+            #[derive(Debug, PartialEq, Eq, OutputClaims)]
+            #[relation(SpartanOuter)]
+            struct r#__A<C> {
+                #[opening(OpFlags(f))]
+                flag: C,
+            }
+
+            let mapped = r#__A {
+                flag: Fr::from_u64(7),
+            }
+            .try_map_cells(&mut |id, value| Ok::<_, ()>((*id, *value)))
+            .unwrap();
+            assert_eq!(mapped.flag, (load_id, Fr::from_u64(7)));
+        }
+
+        {
+            use jolt_riscv::CircuitFlags as __A;
+            use jolt_riscv::CircuitFlags::Load as __jolt_map_f;
+
+            #[derive(Debug, PartialEq, Eq, OutputClaims)]
+            #[relation(SpartanOuter)]
+            struct PayloadAliases<C> {
+                #[opening(OpFlags(__A::Load))]
+                type_alias: C,
+                #[opening(OpFlags(__jolt_map_f))]
+                callback_alias: C,
+            }
+
+            let aliased = PayloadAliases {
+                type_alias: Fr::from_u64(8),
+                callback_alias: Fr::from_u64(9),
+            }
+            .try_map_cells(&mut |id, value| Ok::<_, ()>((*id, *value)))
+            .unwrap();
+            assert_eq!(aliased.type_alias, (load_id, Fr::from_u64(8)));
+            assert_eq!(aliased.callback_alias, (load_id, Fr::from_u64(9)));
+        }
     }
 }
