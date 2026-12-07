@@ -73,7 +73,6 @@ fn main() {
         let middle = times.len() / 2;
         times.select_nth_unstable(middle).1.as_secs_f64() * 1e3
     }
-    /// `required` holds `[bn, bn_plain, bls, bls_plain]`; `optional` is the `BN other` column.
     fn compare<'a>(
         name: &str,
         size: usize,
