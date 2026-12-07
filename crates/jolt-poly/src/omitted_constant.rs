@@ -1,3 +1,4 @@
+use crate::compressed_univariate::horner_above_constant;
 use crate::{eval_round_wire, WireFormat};
 use jolt_field::Field;
 use serde::{Deserialize, Serialize};
@@ -64,11 +65,6 @@ impl<F: Field> OmittedConstantPoly<F> {
 
     /// Returns `q(point) - q0` using Horner's method.
     pub fn evaluate_nonconstant_terms(&self, point: F) -> F {
-        self.coefficients
-            .iter()
-            .rev()
-            .copied()
-            .fold(F::zero(), |acc, coefficient| acc * point + coefficient)
-            * point
+        horner_above_constant(self.coefficients.iter().copied(), point)
     }
 }

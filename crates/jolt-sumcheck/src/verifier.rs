@@ -1,6 +1,6 @@
 use jolt_field::Field;
 use jolt_poly::UnivariatePolynomial;
-use jolt_transcript::{require_no_pow, Encoding, FieldTranscript};
+use jolt_transcript::{require_no_pow, Encoding, FieldTranscript, PrivateChannel};
 
 use crate::claim::{EvaluationClaim, SumcheckClaim, SumcheckStatement};
 use crate::committed::{
@@ -11,6 +11,7 @@ use crate::error::SumcheckError;
 use crate::pow::RoundNonces;
 use crate::proof::CompressedSumcheckProof;
 use crate::round_proof::{append_compressed_round, ClearRound, RoundMessage};
+use crate::schedule::DegreeSchedule;
 
 pub struct SumcheckVerifier;
 
@@ -125,6 +126,60 @@ impl SumcheckVerifier {
 
             // The count word: the prover chooses the degree up to the bound.
             append_compressed_round(transcript, coeffs);
+            pow.check(round, transcript)?;
+            let r: F = transcript.challenge()?;
+            running_sum = round_proof.evaluate_with_hint(running_sum, r);
+            challenges.push(r);
+        }
+
+        Ok(EvaluationClaim::new(challenges, running_sum))
+    }
+
+    /// Verifies a clear batch using its public degree schedule. Each round
+    /// carries exactly its scheduled degree in compressed coefficients, which
+    /// are absorbed as one private message. Its proof of work is priced at
+    /// that same degree. All round widths are checked before any absorption.
+    #[tracing::instrument(skip_all, name = "SumcheckVerifier::verify_compressed_scheduled")]
+    pub fn verify_compressed_scheduled<F, T>(
+        claimed_sum: F,
+        degrees: &DegreeSchedule,
+        proof: &CompressedSumcheckProof<F>,
+        domain: BooleanHypercube,
+        transcript: &mut T,
+    ) -> Result<EvaluationClaim<F>, SumcheckError<F>>
+    where
+        F: Field + Encoding,
+        T: FieldTranscript<F>,
+    {
+        degrees.validate()?;
+        if proof.round_polynomials.len() != degrees.num_rounds() {
+            return Err(SumcheckError::WrongNumberOfRounds {
+                expected: degrees.num_rounds(),
+                got: proof.round_polynomials.len(),
+            });
+        }
+        for (round, (polynomial, &expected)) in proof
+            .round_polynomials
+            .iter()
+            .zip(degrees.degrees())
+            .enumerate()
+        {
+            let got = polynomial.coeffs_except_linear_term().len();
+            if got != expected {
+                return Err(SumcheckError::WrongRoundWidth {
+                    round,
+                    expected,
+                    got,
+                });
+            }
+        }
+        let pow = RoundNonces::scheduled::<F, T>(degrees.degrees(), &proof.pow_nonces)?;
+        let BooleanHypercube = domain;
+
+        let mut running_sum = claimed_sum;
+        let mut challenges = Vec::with_capacity(degrees.num_rounds());
+        for (round, round_proof) in proof.round_polynomials.iter().enumerate() {
+            transcript.append_private(round_proof.coeffs_except_linear_term());
             pow.check(round, transcript)?;
             let r: F = transcript.challenge()?;
             running_sum = round_proof.evaluate_with_hint(running_sum, r);

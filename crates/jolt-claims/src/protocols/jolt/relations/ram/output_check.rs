@@ -1,15 +1,18 @@
-use core::marker::PhantomData;
+use core::{marker::PhantomData, ops::Range};
 
 use jolt_field::{JoltField, Ring};
 use serde::{Deserialize, Serialize};
 
 use crate::protocols::jolt::geometry::ram::ram_val_final;
 use crate::protocols::jolt::{
-    JoltChallengeId, JoltExpr, JoltOpeningId, JoltRelationId, RamOutputCheckPublic,
-    ReadWriteDimensions,
+    JoltChallengeId, JoltExpr, JoltFactoredExpr, JoltOpeningId, JoltRelationId,
+    RamOutputCheckPublic, ReadWriteDimensions,
 };
 use crate::SymbolicSumcheck;
-use crate::{derived, opening, ChallengeDrawError, InputClaims, OutputClaims, SumcheckChallenges};
+use crate::{
+    derived, opening, ChallengeDrawError, FactoredExpr, InputClaims, OutputClaims,
+    SumcheckChallenges,
+};
 
 /// The produced RAM `val_final` opening, sharing the single output-check opening
 /// point. Generic over the opening cell (`F` for the serialized wire value,
@@ -84,6 +87,14 @@ impl<F: JoltField> SumcheckChallenges<F> for RamOutputCheckChallenges<F> {
 #[derive(Clone)]
 pub struct OutputCheck {
     shape: ReadWriteDimensions,
+    io_mask: Option<Range<u128>>,
+}
+
+impl OutputCheck {
+    pub fn with_io_mask(mut self, io_mask: Range<u128>) -> Self {
+        self.io_mask = Some(io_mask);
+        self
+    }
 }
 
 impl SymbolicSumcheck for OutputCheck {
@@ -97,7 +108,10 @@ impl SymbolicSumcheck for OutputCheck {
     type Outputs<C> = RamOutputCheckOutputClaims<C>;
 
     fn new(shape: ReadWriteDimensions) -> Self {
-        Self { shape }
+        Self {
+            shape,
+            io_mask: None,
+        }
     }
 
     fn id() -> JoltRelationId {
@@ -112,16 +126,59 @@ impl SymbolicSumcheck for OutputCheck {
         3
     }
 
+    fn round_degree(&self, round: usize) -> usize {
+        let Some(bit) = self.shape.address_round_bit(round) else {
+            return 0;
+        };
+        let Some(mask) = &self.io_mask else {
+            return self.degree();
+        };
+        if mask.start == mask.end {
+            return 0;
+        }
+        // An interval with both endpoints aligned to 2^(bit + 1) is a
+        // union of whole blocks where the mask is independent of this bit.
+        let alignment_bits = (mask.start | mask.end).trailing_zeros() as usize;
+        if bit < alignment_bits {
+            2
+        } else {
+            self.degree()
+        }
+    }
+
     fn input_expression<F: Ring>(&self) -> JoltExpr<F> {
         JoltExpr::zero()
     }
 
     fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
-        derived(RamOutputCheckPublic::EqAddress)
-            * derived(RamOutputCheckPublic::IoMask)
-            * opening(ram_val_final())
-            - derived(RamOutputCheckPublic::EqAddress)
-                * derived(RamOutputCheckPublic::IoMask)
-                * derived(RamOutputCheckPublic::ValIo)
+        self.output_factored().expand()
+    }
+
+    fn output_factored<F: Ring>(&self) -> JoltFactoredExpr<F> {
+        FactoredExpr::product(vec![
+            derived(RamOutputCheckPublic::EqAddress) * derived(RamOutputCheckPublic::IoMask),
+            opening(ram_val_final()) - derived(RamOutputCheckPublic::ValIo),
+        ])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_degree_accounts_for_mask_alignment_and_cycle_gap() {
+        let shape = ReadWriteDimensions::new(3, 4, 1, 1);
+        for (mask, expected) in [
+            (4..12, [2, 0, 0, 2, 3, 3]),
+            (3..12, [3, 0, 0, 3, 3, 3]),
+            (4..4, [0; 6]),
+        ] {
+            let relation = OutputCheck::new(shape).with_io_mask(mask);
+            let degrees = (0..relation.rounds())
+                .map(|round| relation.round_degree(round))
+                .collect::<Vec<_>>();
+            assert_eq!(degrees, expected);
+        }
     }
 }
