@@ -1,7 +1,6 @@
 //! Affine tree reductions using Montgomery batch inversion at each level.
 
-use ark_bls12_381::{Fq, G1Affine, G1Projective};
-use ark_ec::CurveGroup;
+use ark_bls12_381::{Fq, G1Affine};
 #[cfg(feature = "parallel")]
 use ark_ff::fields::serial_batch_inversion_and_mul;
 use ark_ff::{batch_inversion, AdditiveGroup, Field, Zero};
@@ -9,54 +8,6 @@ use ark_ff::{batch_inversion, AdditiveGroup, Field, Zero};
 use rayon::prelude::*;
 
 pub use super::Bls12381RoutineError;
-
-/// Sums the affine points selected by `indices`. Repeated indices and identity
-/// points are supported.
-///
-/// Returns [`Bls12381RoutineError::IndexOutOfBounds`] for the first index past
-/// the end of `bases`.
-pub fn batch_g1_additions(
-    bases: &[G1Affine],
-    indices: &[usize],
-) -> Result<G1Affine, Bls12381RoutineError> {
-    match indices {
-        [] => Ok(G1Affine::identity()),
-        &[index] => bases
-            .get(index)
-            .copied()
-            .ok_or(Bls12381RoutineError::IndexOutOfBounds {
-                index,
-                bases_len: bases.len(),
-            }),
-        _ => {
-            check_indices(bases.len(), indices)?;
-            match reduce(bases, &[indices]).as_slice() {
-                &[sum] => Ok(sum),
-                _ => unreachable!("reduce returns one sum per index set"),
-            }
-        }
-    }
-}
-
-/// Sums the selected projective points once per index set, in input order.
-/// An empty set produces the identity.
-///
-/// Returns [`Bls12381RoutineError::IndexOutOfBounds`] for the first index past
-/// the end of `bases`, before normalizing any base.
-pub fn batch_g1_additions_multi(
-    bases: &[G1Projective],
-    indices_sets: &[Vec<usize>],
-) -> Result<Vec<G1Projective>, Bls12381RoutineError> {
-    check_indices(bases.len(), indices_sets.iter().flatten())?;
-    if indices_sets.is_empty() {
-        return Ok(Vec::new());
-    }
-    let affines = G1Projective::normalize_batch(bases);
-    Ok(reduce(&affines, indices_sets)
-        .into_iter()
-        .map(G1Projective::from)
-        .collect())
-}
 
 /// Sums the selected affine points once per index set, in input order.
 /// An empty set produces the identity.
@@ -81,7 +32,7 @@ fn check_indices<'a>(
     }
 }
 
-fn reduce(bases: &[G1Affine], indices_sets: &[impl AsRef<[usize]> + Sync]) -> Vec<G1Affine> {
+fn reduce(bases: &[G1Affine], indices_sets: &[Vec<usize>]) -> Vec<G1Affine> {
     #[cfg(feature = "parallel")]
     fn reduce_wide_levels(mut points: Vec<G1Affine>) -> Vec<G1Affine> {
         const PAIRS_PER_CHUNK: usize = 512;
@@ -123,11 +74,11 @@ fn reduce(bases: &[G1Affine], indices_sets: &[impl AsRef<[usize]> + Sync]) -> Ve
         .iter()
         .map(|indices| {
             let start = total;
-            total += indices.as_ref().len();
+            total += indices.len();
             start..total
         })
         .collect();
-    let indices = indices_sets.iter().flat_map(|set| set.as_ref()).copied();
+    let indices = indices_sets.iter().flatten().copied();
     #[expect(
         clippy::indexing_slicing,
         reason = "callers pre-validate every index against bases.len()"

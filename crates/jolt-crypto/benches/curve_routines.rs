@@ -8,7 +8,6 @@ use ark_bn254 as bn;
 use ark_ec::{AdditiveGroup, CurveGroup};
 use ark_std::UniformRand;
 use jolt_crypto::ec::{bls12_381, bn254};
-use jolt_crypto::Bn254G1;
 use jolt_optimizations as production;
 use rand_chacha::ChaCha20Rng;
 use rand_core::SeedableRng;
@@ -29,19 +28,9 @@ fn measure<A, R>(setup: impl Fn() -> A, run: impl Fn(A) -> R) -> impl FnMut() ->
     }
 }
 
-fn measure_repeated<R>(repeats: usize, run: impl Fn() -> R) -> impl FnMut() -> Duration {
-    move || {
-        let start = Instant::now();
-        for _ in 0..repeats {
-            drop(black_box(run()));
-        }
-        start.elapsed()
-    }
-}
-
 #[expect(
     clippy::print_stdout,
-    reason = "the benchmark reports its configuration and column labels"
+    reason = "the benchmark prints its configuration, column labels and one row per comparison"
 )]
 fn main() {
     use bls12_381::batch_addition as candidate;
@@ -55,16 +44,13 @@ fn main() {
             sum
         })
     }
-    fn sum_projective<G: CurveGroup>(points: &[G], indices: &[usize]) -> G {
-        indices.iter().map(|&i| points[i]).sum()
-    }
 
     // Custom wall-clock harness, not Criterion: skip when invoked by Criterion CI flags.
     if std::env::args().any(|arg| arg == "--list" || arg == "--save-baseline") {
         return;
     }
     println!(
-        "Rayon threads: {}. Median of {SAMPLES} samples in milliseconds ({FOCUSED_SAMPLES} for sparse scalars, 0/1-point repeated single-set rows, and the largest single-set sum). `<` marks an unrounded ratio below {RATIO_FLOOR:.2}.",
+        "Rayon threads: {}. Median of {SAMPLES} samples in milliseconds ({FOCUSED_SAMPLES} for sparse scalars). `<` marks an unrounded ratio below {RATIO_FLOOR:.2}.",
         rayon::current_num_threads()
     );
     println!("Routine                           Size      BN opt   BN plain    BLS opt  BLS plain   BN x  BLS x  Ratio   BN other");
@@ -360,124 +346,11 @@ fn main() {
         let bls: Vec<_> = (0..size)
             .map(|_| bls::G1Projective::rand(&mut rng).double())
             .collect();
-        let wrapped: Vec<_> = bn.iter().copied().map(Bn254G1::from).collect();
         let bn_affine = bn::G1Projective::normalize_batch(&bn);
         let bls_affine = bls::G1Projective::normalize_batch(&bls);
         let indices: Vec<_> = (0..size).collect();
         let sets: Vec<_> = indices.chunks(16).map(<[_]>::to_vec).collect();
 
-        if size == 1 << 12 {
-            const REPEATS: usize = 65_536;
-            let name = format!("batch_g1_additions [{REPEATS}x]");
-            for size in [0, 1] {
-                let indices = &indices[..size];
-                compare(
-                    &name,
-                    size,
-                    FOCUSED_SAMPLES,
-                    [
-                        &mut measure_repeated(REPEATS, || {
-                            production::batch_g1_additions(
-                                black_box(&bn_affine),
-                                black_box(indices),
-                            )
-                        }),
-                        &mut measure_repeated(REPEATS, || {
-                            sum_affine::<bn::G1Projective>(
-                                black_box(&bn_affine),
-                                black_box(indices),
-                            )
-                            .into_affine()
-                        }),
-                        &mut measure_repeated(REPEATS, || {
-                            let sum = candidate::batch_g1_additions(
-                                black_box(&bls_affine),
-                                black_box(indices),
-                            );
-                            assert!(sum.is_ok());
-                            sum
-                        }),
-                        &mut measure_repeated(REPEATS, || {
-                            sum_affine::<bls::G1Projective>(
-                                black_box(&bls_affine),
-                                black_box(indices),
-                            )
-                            .into_affine()
-                        }),
-                    ],
-                    None,
-                );
-            }
-        }
-
-        compare(
-            "batch_g1_additions",
-            size,
-            if size == 1 << 14 {
-                FOCUSED_SAMPLES
-            } else {
-                SAMPLES
-            },
-            [
-                &mut measure(
-                    || (),
-                    |()| production::batch_g1_additions(&bn_affine, &indices),
-                ),
-                &mut measure(
-                    || (),
-                    |()| sum_affine::<bn::G1Projective>(&bn_affine, &indices).into_affine(),
-                ),
-                &mut measure(
-                    || (),
-                    |()| {
-                        let sum = candidate::batch_g1_additions(&bls_affine, &indices);
-                        assert!(sum.is_ok());
-                        sum
-                    },
-                ),
-                &mut measure(
-                    || (),
-                    |()| sum_affine::<bls::G1Projective>(&bls_affine, &indices).into_affine(),
-                ),
-            ],
-            None,
-        );
-        compare(
-            "batch_g1_additions_multi",
-            size,
-            SAMPLES,
-            [
-                &mut measure(
-                    || (),
-                    |()| bn_prod::batch_g1_additions_multi(&wrapped, &sets),
-                ),
-                &mut measure(
-                    || (),
-                    |()| {
-                        sets.iter()
-                            .map(|set| sum_projective(&bn, set))
-                            .collect::<Vec<_>>()
-                    },
-                ),
-                &mut measure(
-                    || (),
-                    |()| {
-                        let sums = candidate::batch_g1_additions_multi(&bls, &sets);
-                        assert!(sums.is_ok());
-                        sums
-                    },
-                ),
-                &mut measure(
-                    || (),
-                    |()| {
-                        sets.iter()
-                            .map(|set| sum_projective(&bls, set))
-                            .collect::<Vec<_>>()
-                    },
-                ),
-            ],
-            None,
-        );
         compare(
             "batch_g1_add_multi_affine",
             size,

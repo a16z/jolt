@@ -120,9 +120,12 @@ impl JointScalar {
     }
 }
 
-// Single-thread costs measured on an Apple M4 Max, in units of about 25 ns:
-// Jacobian doubling, mixed addition, projective addition, and the odd-multiple
-// table. They pick between the table-free chain and the width-4 window.
+// Single-thread costs in units of about 25 ns. The first four were measured on
+// an Apple M4 Max: Jacobian doubling, mixed addition, projective addition, and
+// the odd-multiple table. ENDO_TABLE_COST, the extra cost of mapping the four
+// odd multiples through the endomorphism for the joint window, is an estimate,
+// not a measurement. The costs pick between the table-free chain and the
+// width-4 window.
 const DOUBLE_COST: usize = 8;
 const MIXED_ADD_COST: usize = 12;
 const ADD_COST: usize = 17;
@@ -345,8 +348,9 @@ fn update_vectors(
 ) {
     #[cfg(feature = "parallel")]
     let pairs = {
-        // Short chunks keep the last chunk on a slow core short; on macpro
-        // 64 per thread measured best for sparse scalars at 16,384 points.
+        // Short chunks keep the last chunk on a slow core short; on an Apple
+        // M4 Max with 16 Rayon threads, 64 per thread measured best for sparse
+        // scalars at 16,384 points.
         let units = 64 * rayon::current_num_threads();
         let chunk = v.len().div_ceil(units).max(8);
         v.par_chunks_mut(chunk).zip(addends.par_chunks(chunk))

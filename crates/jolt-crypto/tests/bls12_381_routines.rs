@@ -243,17 +243,18 @@ fn affine_reductions_match_sequential_sums() {
         .iter()
         .map(|set| set.iter().map(|&i| bases[i]).sum())
         .collect();
-    let expected_affine: Vec<G1Affine> = G1Projective::normalize_batch(&expected);
-    assert_eq!(batch_g1_additions_multi(&bases, &sets), Ok(expected));
+    let expected: Vec<G1Affine> = G1Projective::normalize_batch(&expected);
     assert_eq!(
         batch_g1_additions_multi_affine(&affines, &sets),
-        Ok(expected_affine.clone())
+        Ok(expected.clone())
     );
-    for (set, expected) in sets.iter().zip(expected_affine) {
-        assert_eq!(batch_g1_additions(&affines, set), Ok(expected));
+    for (set, expected) in sets.iter().zip(expected) {
+        assert_eq!(
+            batch_g1_additions_multi_affine(&affines, std::slice::from_ref(set)),
+            Ok(vec![expected])
+        );
     }
     assert_eq!(batch_g1_additions_multi_affine(&affines, &[]), Ok(vec![]));
-    assert_eq!(batch_g1_additions_multi(&bases, &[]), Ok(vec![]));
 }
 
 fn coordinates<P: SWCurveConfig>(points: &[Projective<P>]) -> Vec<[P::BaseField; 3]> {
@@ -312,33 +313,25 @@ fn batch_additions_reject_out_of_bounds_indices() {
     let bases: Vec<_> = (0..3).map(|_| G1Projective::rand(&mut rng)).collect();
     let affines = G1Projective::normalize_batch(&bases);
     for len in [0, 3] {
-        let out_of_bounds = |index| Bls12381RoutineError::IndexOutOfBounds {
-            index,
-            bases_len: len,
-        };
-        let (bases, affines) = (&bases[..len], &affines[..len]);
-        assert_eq!(batch_g1_additions(affines, &[len]), Err(out_of_bounds(len)));
-        assert_eq!(
-            batch_g1_additions(affines, &[len + 1, len]),
-            Err(out_of_bounds(len + 1))
-        );
         let mut cases = vec![
             (vec![vec![len]], len),
+            (vec![vec![len + 1, len]], len + 1),
             (vec![vec![], vec![len]], len),
             (vec![vec![len + 1], vec![len]], len + 1),
         ];
         if len > 0 {
-            assert_eq!(
-                batch_g1_additions(affines, &[0, len]),
-                Err(out_of_bounds(len))
-            );
+            cases.push((vec![vec![0, len]], len));
             cases.push((vec![vec![0], vec![len]], len));
             cases.push((vec![vec![0], vec![len + 1, len]], len + 1));
         }
         for (sets, index) in &cases {
-            let error = out_of_bounds(*index);
-            assert_eq!(batch_g1_additions_multi(bases, sets), Err(error));
-            assert_eq!(batch_g1_additions_multi_affine(affines, sets), Err(error));
+            assert_eq!(
+                batch_g1_additions_multi_affine(&affines[..len], sets),
+                Err(Bls12381RoutineError::IndexOutOfBounds {
+                    index: *index,
+                    bases_len: len,
+                })
+            );
         }
     }
 }
