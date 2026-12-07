@@ -67,42 +67,52 @@ fn main() {
         rayon::current_num_threads()
     );
     println!("Routine                           Size      BN opt   BN plain    BLS opt  BLS plain   BN x  BLS x  Ratio   BN other");
-    // Rotate the order to distribute the effects of scheduling and thermal drift.
-    let compare = |name: &str,
-                   size: usize,
-                   sample_count: usize,
-                   runs: &mut [&mut dyn FnMut() -> Duration]| {
-        let mut samples: Vec<Vec<Duration>> = (0..runs.len())
-            .map(|_| Vec::with_capacity(sample_count))
+    fn median_ms(mut times: Vec<Duration>) -> f64 {
+        times.sort_unstable();
+        times
+            .get(times.len() / 2)
+            .map_or(f64::NAN, |median| median.as_secs_f64() * 1e3)
+    }
+    /// `required` holds `[bn, bn_plain, bls, bls_plain]`; `optional` is the `BN other` column.
+    fn compare<'a>(
+        name: &str,
+        size: usize,
+        sample_count: usize,
+        mut required: [&'a mut dyn FnMut() -> Duration; 4],
+        optional: Option<&'a mut dyn FnMut() -> Duration>,
+    ) {
+        let mut required_times: [Vec<Duration>; 4] =
+            std::array::from_fn(|_| Vec::with_capacity(sample_count));
+        let mut optional_times = optional.as_ref().map(|_| Vec::with_capacity(sample_count));
+        let mut slots: Vec<_> = required
+            .iter_mut()
+            .zip(&mut required_times)
+            .map(|(run, times)| (&mut **run, times))
+            .chain(optional.zip(optional_times.as_mut()))
             .collect();
-        for run in runs.iter_mut() {
+        for (run, _) in &mut slots {
             let _ = run();
         }
+        // Rotate the order to distribute the effects of scheduling and thermal drift.
+        let slot_count = slots.len();
         for round in 0..sample_count {
-            for offset in 0..runs.len() {
-                let index = (round + offset) % runs.len();
-                samples[index].push(runs[index]());
+            let (before, from) = slots.split_at_mut(round % slot_count);
+            for (run, times) in from.iter_mut().chain(before) {
+                times.push(run());
             }
         }
-        let ms: Vec<f64> = samples
-            .into_iter()
-            .map(|mut times| {
-                times.sort_unstable();
-                times[sample_count / 2].as_secs_f64() * 1e3
-            })
-            .collect();
-        let [bn, bn_plain, bls, bls_plain, ..] = ms.as_slice() else {
-            unreachable!("each comparison includes both curves and baselines");
-        };
+        let [bn, bn_plain, bls, bls_plain] = required_times.map(median_ms);
         let bn_speedup = bn_plain / bn;
         let bls_speedup = bls_plain / bls;
         let ratio = bls_speedup / bn_speedup;
         let below_floor = if ratio < RATIO_FLOOR { '<' } else { ' ' };
-        let vendored = ms.get(4).map_or(String::new(), |ms| format!("{ms:.3}"));
+        let vendored = optional_times
+            .map(median_ms)
+            .map_or(String::new(), |ms| format!("{ms:.3}"));
         println!(
             "{name:32} {size:5} {bn:10.3} {bn_plain:10.3} {bls:10.3} {bls_plain:10.3}          {bn_speedup:6.2} {bls_speedup:6.2} {ratio:6.3}{below_floor} {vendored:>10}"
         );
-    };
+    }
 
     macro_rules! update {
         ($name:expr, $size:expr, $samples:expr, $bn:expr, $bls:expr, $bn_scalar:expr, $bls_scalar:expr, $production:expr, $candidate:expr, $vendored:expr, $plain:expr) => {{
@@ -114,7 +124,7 @@ fn main() {
                 $name,
                 $size,
                 $samples,
-                &mut [
+                [
                     &mut measure(bn_inputs, |mut v| {
                         $production(&mut v, bn_addends, $bn_scalar);
                         v
@@ -135,11 +145,11 @@ fn main() {
                             .for_each(|(v, &a)| *v = $plain(*v, a, $bls_scalar));
                         v
                     }),
-                    &mut measure(bn_inputs, |mut v| {
-                        $vendored(&mut v, bn_addends, $bn_scalar);
-                        v
-                    }),
                 ],
+                Some(&mut measure(bn_inputs, |mut v| {
+                    $vendored(&mut v, bn_addends, $bn_scalar);
+                    v
+                })),
             );
         }};
     }
@@ -157,7 +167,7 @@ fn main() {
             &format!("fixed_base_vector_msm_g1{suffix}"),
             size,
             samples,
-            &mut [
+            [
                 &mut measure(
                     || (),
                     |()| production::fixed_base_vector_msm_g1(&bn_g1[0], bn_scalars),
@@ -184,11 +194,11 @@ fn main() {
                             .collect::<Vec<_>>()
                     },
                 ),
-                &mut measure(
-                    || (),
-                    |()| vendored::glv_two::fixed_base_vector_msm_g1(&bn_g1[0], bn_scalars),
-                ),
             ],
+            Some(&mut measure(
+                || (),
+                |()| vendored::glv_two::fixed_base_vector_msm_g1(&bn_g1[0], bn_scalars),
+            )),
         );
 
         update!(
@@ -269,7 +279,7 @@ fn main() {
             &format!("glv_four_scalar_mul{suffix}"),
             size,
             samples,
-            &mut [
+            [
                 &mut measure(
                     || (),
                     |()| production::glv_four_scalar_mul_online(bn_scalar, bn_g2),
@@ -291,11 +301,11 @@ fn main() {
                             .collect::<Vec<_>>()
                     },
                 ),
-                &mut measure(
-                    || (),
-                    |()| vendored::glv_four::glv_four_scalar_mul_online(bn_scalar, bn_g2),
-                ),
             ],
+            Some(&mut measure(
+                || (),
+                |()| vendored::glv_four::glv_four_scalar_mul_online(bn_scalar, bn_g2),
+            )),
         );
     };
 
@@ -364,7 +374,7 @@ fn main() {
                     &name,
                     size,
                     FOCUSED_SAMPLES,
-                    &mut [
+                    [
                         &mut measure_repeated(REPEATS, || {
                             production::batch_g1_additions(
                                 black_box(&bn_affine),
@@ -394,6 +404,7 @@ fn main() {
                             .into_affine()
                         }),
                     ],
+                    None,
                 );
             }
         }
@@ -406,7 +417,7 @@ fn main() {
             } else {
                 SAMPLES
             },
-            &mut [
+            [
                 &mut measure(
                     || (),
                     |()| production::batch_g1_additions(&bn_affine, &indices),
@@ -428,12 +439,13 @@ fn main() {
                     |()| sum_affine::<bls::G1Projective>(&bls_affine, &indices).into_affine(),
                 ),
             ],
+            None,
         );
         compare(
             "batch_g1_additions_multi",
             size,
             SAMPLES,
-            &mut [
+            [
                 &mut measure(
                     || (),
                     |()| bn_prod::batch_g1_additions_multi(&wrapped, &sets),
@@ -463,12 +475,13 @@ fn main() {
                     },
                 ),
             ],
+            None,
         );
         compare(
             "batch_g1_add_multi_affine",
             size,
             SAMPLES,
-            &mut [
+            [
                 &mut measure(
                     || (),
                     |()| bn_prod::batch_g1_additions_multi_affine(&bn_affine, &sets),
@@ -501,11 +514,11 @@ fn main() {
                         bls::G1Projective::normalize_batch(&sums)
                     },
                 ),
-                &mut measure(
-                    || (),
-                    |()| production::batch_g1_additions_multi(&bn_affine, &sets),
-                ),
             ],
+            Some(&mut measure(
+                || (),
+                |()| production::batch_g1_additions_multi(&bn_affine, &sets),
+            )),
         );
     }
 }

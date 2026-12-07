@@ -81,10 +81,6 @@ fn check_indices<'a>(
     }
 }
 
-#[expect(
-    clippy::indexing_slicing,
-    reason = "callers validate every base index, and reduction reads and writes stay within each original segment"
-)]
 fn reduce(bases: &[G1Affine], indices_sets: &[impl AsRef<[usize]> + Sync]) -> Vec<G1Affine> {
     #[cfg(feature = "parallel")]
     fn reduce_wide_levels(mut points: Vec<G1Affine>) -> Vec<G1Affine> {
@@ -132,6 +128,11 @@ fn reduce(bases: &[G1Affine], indices_sets: &[impl AsRef<[usize]> + Sync]) -> Ve
         })
         .collect();
     let indices = indices_sets.iter().flat_map(|set| set.as_ref()).copied();
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "callers pre-validate every index against bases.len()"
+    )]
+    let gather = |index: usize| bases[index];
     let mut points = Vec::with_capacity(total);
     #[cfg(feature = "parallel")]
     if total >= 2048 && sets.len() > 1 {
@@ -141,13 +142,13 @@ fn reduce(bases: &[G1Affine], indices_sets: &[impl AsRef<[usize]> + Sync]) -> Ve
         flat_indices
             .into_par_iter()
             .with_min_len(512)
-            .map(|index| bases[index])
+            .map(gather)
             .collect_into_vec(&mut points);
     } else {
-        points.extend(indices.map(|index| bases[index]));
+        points.extend(indices.map(gather));
     }
     #[cfg(not(feature = "parallel"))]
-    points.extend(indices.map(|index| bases[index]));
+    points.extend(indices.map(gather));
 
     #[cfg(feature = "parallel")]
     if let [set] = sets.as_mut_slice() {
@@ -158,8 +159,8 @@ fn reduce(bases: &[G1Affine], indices_sets: &[impl AsRef<[usize]> + Sync]) -> Ve
 
     loop {
         denominators.clear();
-        for set in &sets {
-            for &[a, b] in points[set.clone()].as_chunks::<2>().0 {
+        for segment in sets.iter().filter_map(|set| points.get(set.clone())) {
+            for &[a, b] in segment.as_chunks::<2>().0 {
                 denominators.push(denominator(a, b));
             }
         }
@@ -169,6 +170,10 @@ fn reduce(bases: &[G1Affine], indices_sets: &[impl AsRef<[usize]> + Sync]) -> Ve
         batch_inversion(&mut denominators);
 
         let mut inverses = denominators.iter().copied();
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "read advances by 2 from set.start while write advances by 1 within set, and odd tails stay inside set"
+        )]
         for set in &mut sets {
             let mut write = set.start;
             for (read, inverse) in set
@@ -192,7 +197,10 @@ fn reduce(bases: &[G1Affine], indices_sets: &[impl AsRef<[usize]> + Sync]) -> Ve
             if set.is_empty() {
                 G1Affine::identity()
             } else {
-                points[set.start]
+                points
+                    .get(set.start)
+                    .copied()
+                    .unwrap_or_else(G1Affine::identity)
             }
         })
         .collect()
