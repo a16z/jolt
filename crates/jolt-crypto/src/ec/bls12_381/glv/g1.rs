@@ -208,10 +208,11 @@ impl AdditionChain {
 
     fn mul(&self, point: G1Projective) -> G1Projective {
         #[inline]
-        fn double_n(point: &mut G1Projective, count: u32) {
+        fn double_n(mut point: G1Projective, count: u32) -> G1Projective {
             for _ in 0..count {
                 let _ = point.double_in_place();
             }
+            point
         }
 
         if point.is_zero() {
@@ -240,10 +241,10 @@ impl AdditionChain {
         };
         let mut sum = G1Projective::from(addend(self.first));
         for &(doublings, next) in &self.steps {
-            double_n(&mut sum, doublings);
+            sum = double_n(sum, doublings);
             sum += addend(next);
         }
-        double_n(&mut sum, self.trailing_doublings);
+        sum = double_n(sum, self.trailing_doublings);
         sum.z *= point.z;
         sum
     }
