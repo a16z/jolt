@@ -1,5 +1,3 @@
-use std::collections::BTreeSet;
-
 use jolt_field::Ring;
 use jolt_lookup_tables::{LookupTableKind, XLEN};
 use serde::{Deserialize, Serialize};
@@ -8,13 +6,12 @@ use crate::protocols::jolt::geometry::claim_reductions::instruction::{
     left_lookup_operand_reduced, lookup_output_reduced, right_lookup_operand_reduced,
 };
 use crate::protocols::jolt::geometry::instruction::{
-    eq_table_value, instruction_ra, instruction_ra_factors, instruction_raf_flag,
-    lookup_table_flag, InstructionReadRafDimensions, READ_RAF_ADDRESS_ROUND_DEGREE,
-    READ_RAF_BASE_DEGREE,
+    eq_table_value, instruction_ra_factors, instruction_raf_flag, lookup_table_flag,
+    InstructionReadRafDimensions, READ_RAF_ADDRESS_ROUND_DEGREE, READ_RAF_BASE_DEGREE,
 };
 use crate::protocols::jolt::{
     InstructionReadRafChallenge, InstructionReadRafPublic, JoltExpr, JoltFactoredExpr,
-    JoltOpeningId, JoltRelationId,
+    JoltRelationId,
 };
 use crate::{challenge, derived, opening, InputClaims, OutputClaims, SumcheckChallenges};
 use crate::{FactoredExpr, SymbolicSumcheck};
@@ -105,13 +102,9 @@ impl SymbolicSumcheck for ReadRaf {
             + gamma.pow(2) * opening(right_lookup_operand_reduced())
     }
 
-    fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
-        self.output_factored().expand()
-    }
-
     /// `∏_i ra_i · (Σ_t eq_t · flag_t + eq_raf_constant + eq_raf_flag · raf_flag)`
     /// over a commutative scalar ring.
-    fn output_factored<F: Ring>(&self) -> JoltFactoredExpr<F> {
+    fn output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
         let mut table_sum = JoltExpr::zero();
         for table in LookupTableKind::<XLEN>::iter() {
             table_sum =
@@ -125,46 +118,35 @@ impl SymbolicSumcheck for ReadRaf {
         factors.push(table_sum);
         FactoredExpr::product(factors)
     }
-
-    /// Every output term multiplies the full RA product by a distinct flag
-    /// (or by no flag), so no term cancels: the openings are the RA factors
-    /// and the flags, listed without expanding the output.
-    fn expected_output_openings<F: Ring>(&self) -> BTreeSet<JoltOpeningId> {
-        (0..self.shape.num_virtual_ra_polys())
-            .map(instruction_ra)
-            .chain(LookupTableKind::<XLEN>::iter().map(lookup_table_flag))
-            .chain([instruction_raf_flag()])
-            .collect()
-    }
 }
 
 #[cfg(test)]
-#[expect(clippy::panic)]
 mod tests {
+    use std::num::NonZeroUsize;
+
     use super::*;
     use crate::protocols::jolt::geometry::instruction::instruction_ra;
     use crate::protocols::jolt::{
         JoltChallengeId, JoltDerivedId, JoltOpeningId, JoltPolynomialId, JoltVirtualPolynomial,
     };
+    use crate::referenced_openings;
     use jolt_field::{Fr, Ring};
-
-    fn read_raf_dimensions(num_virtual_ra_polys: usize) -> InstructionReadRafDimensions {
-        InstructionReadRafDimensions::try_from((5, 128, num_virtual_ra_polys))
-            .unwrap_or_else(|err| panic!("test read-RAF dimensions should be nonzero: {err}"))
-    }
 
     #[test]
     fn expected_output_openings_match_expanded_output() {
-        let relation = ReadRaf::new(read_raf_dimensions(3));
+        let dimensions =
+            InstructionReadRafDimensions::new(5, 128, NonZeroUsize::MIN.saturating_add(2));
+        let relation = ReadRaf::new(dimensions);
         assert_eq!(
             relation.expected_output_openings::<Fr>(),
-            crate::referenced_openings([relation.output_expression::<Fr>()])
+            referenced_openings([relation.output_expression::<Fr>().expand()])
         );
     }
 
     #[test]
     fn read_raf_evaluates_like_core_formula() {
-        let dimensions = read_raf_dimensions(2);
+        let dimensions =
+            InstructionReadRafDimensions::new(5, 128, NonZeroUsize::MIN.saturating_add(1));
         let relation = ReadRaf::new(dimensions);
 
         let lookup_output = Fr::from_u64(3);

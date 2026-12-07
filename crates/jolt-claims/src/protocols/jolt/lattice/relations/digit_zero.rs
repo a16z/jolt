@@ -2,8 +2,6 @@
 //! digit-zero virtualized; RAM commits its digit-zero row and reduces unrecentered
 //! booleanity and virtualization legs.
 
-use std::collections::BTreeSet;
-
 use jolt_field::Ring;
 use serde::{Deserialize, Serialize};
 
@@ -120,11 +118,7 @@ impl SymbolicSumcheck for LatticeDigitZeroClaimReduction {
         input
     }
 
-    fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
-        self.output_factored().expand()
-    }
-
-    fn output_factored<F: Ring>(&self) -> JoltFactoredExpr<F> {
+    fn output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
         let eq_booleanity = derived(HammingWeightClaimReductionPublic::EqBooleanity);
         let eq_booleanity_digit_zero =
             derived(HammingWeightClaimReductionPublic::EqBooleanityAtDigitZero);
@@ -152,13 +146,6 @@ impl SymbolicSumcheck for LatticeDigitZeroClaimReduction {
         }
         output
     }
-
-    /// Every output term is one reduced opening times a coefficient built from
-    /// public values and challenges alone, so the openings are listed
-    /// without expanding the output.
-    fn expected_output_openings<F: Ring>(&self) -> BTreeSet<JoltOpeningId> {
-        self.shape.layout.polynomials().map(reduced_claim).collect()
-    }
 }
 
 #[cfg(test)]
@@ -177,7 +164,7 @@ mod tests {
         );
         assert_eq!(
             relation.expected_output_openings::<Fr>(),
-            referenced_openings([relation.output_expression::<Fr>()])
+            referenced_openings([relation.output_expression::<Fr>().expand()])
         );
     }
 }

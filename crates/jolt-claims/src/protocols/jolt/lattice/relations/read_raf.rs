@@ -23,6 +23,7 @@
 //! disjointness check on the public bytecode re-verifies this per row at
 //! preprocessing.
 
+use crate::FactoredExpr;
 use jolt_field::{JoltField, Ring};
 use serde::{Deserialize, Serialize};
 
@@ -120,8 +121,8 @@ impl SymbolicSumcheck for LatticeReadRafAddressPhase {
         read_raf_address_input_fold(fused_inc_stage_claims())
     }
 
-    fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
-        opening(bytecode_read_raf_address_phase_opening())
+    fn output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
+        FactoredExpr::product(vec![opening(bytecode_read_raf_address_phase_opening())])
     }
 }
 
@@ -178,11 +179,7 @@ impl SymbolicSumcheck for LatticeReadRafCyclePhase {
         opening(bytecode_read_raf_address_phase_opening())
     }
 
-    fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
-        self.output_factored().expand()
-    }
-
-    fn output_factored<F: Ring>(&self) -> JoltFactoredExpr<F> {
+    fn output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
         read_raf_cycle_output_lattice(self.shape)
     }
 }
@@ -224,11 +221,7 @@ impl SymbolicSumcheck for LatticeReadRafCyclePhaseCommitted {
         opening(bytecode_read_raf_address_phase_opening())
     }
 
-    fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
-        self.output_factored().expand()
-    }
-
-    fn output_factored<F: Ring>(&self) -> JoltFactoredExpr<F> {
+    fn output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
         read_raf_cycle_output_committed_lattice(self.shape)
     }
 }

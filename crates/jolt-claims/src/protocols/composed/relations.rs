@@ -8,7 +8,6 @@ use super::geometry::{
     SPARTAN_PRODUCT_BASE_LANES, SPARTAN_PRODUCT_UNISKIP_DOMAIN_SIZE,
     SPARTAN_PRODUCT_UNISKIP_FIRST_ROUND_DEGREE,
 };
-use std::collections::BTreeSet;
 
 use super::ComposedOpeningId;
 use crate::protocols::field_inline::geometry::{
@@ -27,8 +26,8 @@ use crate::protocols::jolt::{
     SpartanOuterPublic, SpartanProductVirtualizationPublic,
 };
 use crate::{
-    derived, opening, referenced_openings, Expr, FactoredExpr, NoChallenges, Source,
-    SumcheckDomain, SymbolicSumcheck, Term,
+    derived, opening, Expr, FactoredExpr, NoChallenges, Source, SumcheckDomain, SymbolicSumcheck,
+    Term,
 };
 use jolt_field::Ring;
 use jolt_lookup_tables::{LookupTableKind, XLEN as RISCV_XLEN};
@@ -40,17 +39,19 @@ fn lift<F>(expr: Expr<F, JoltOpeningId, JoltDerivedId, JoltChallengeId>) -> Comp
             .into_iter()
             .map(|term| Term {
                 coefficient: term.coefficient,
-                factors: term
-                    .factors
-                    .into_iter()
-                    .map(|source| match source {
-                        Source::Opening(id) => Source::Opening(id.into()),
-                        Source::Derived(id) => Source::Derived(id),
-                        Source::Challenge(id) => Source::Challenge(id),
-                    })
-                    .collect(),
+                factors: term.factors.into_iter().map(lift_source).collect(),
             })
             .collect(),
+    }
+}
+
+fn lift_source(
+    source: Source<JoltOpeningId, JoltDerivedId, JoltChallengeId>,
+) -> Source<ComposedOpeningId, JoltDerivedId, JoltChallengeId> {
+    match source {
+        Source::Opening(id) => Source::Opening(id.into()),
+        Source::Derived(id) => Source::Derived(id),
+        Source::Challenge(id) => Source::Challenge(id),
     }
 }
 
@@ -100,24 +101,13 @@ impl SymbolicSumcheck for OuterRemainder {
     fn input_expression<F: Ring>(&self) -> ComposedExpr<F> {
         opening(spartan::outer_uniskip_opening())
     }
-    fn output_expression<F: Ring>(&self) -> ComposedExpr<F> {
-        self.output_factored().expand()
-    }
-    fn output_factored<F: Ring>(&self) -> ComposedFactoredExpr<F> {
+    fn output_expression<F: Ring>(&self) -> ComposedFactoredExpr<F> {
         let (az, bz) = self.output_factor_expressions();
         FactoredExpr::product(vec![
             derived(JoltDerivedId::from(SpartanOuterPublic::TauKernel)),
             az,
             bz,
         ])
-    }
-
-    /// The openings of `az` and `bz`, without expanding their product: each
-    /// expanded term is a distinct weight-indexed monomial with coefficient
-    /// one, so no term cancels and the product references exactly these.
-    fn expected_output_openings<F: Ring>(&self) -> BTreeSet<ComposedOpeningId> {
-        let (az, bz) = self.output_factor_expressions::<F>();
-        referenced_openings([az, bz])
     }
 }
 
@@ -168,8 +158,8 @@ impl SymbolicSumcheck for ProductUniskip {
         }
         expr
     }
-    fn output_expression<F: Ring>(&self) -> ComposedExpr<F> {
-        lift(self.base.output_expression())
+    fn output_expression<F: Ring>(&self) -> ComposedFactoredExpr<F> {
+        self.base.output_expression().map_sources(lift_source)
     }
 }
 
@@ -203,10 +193,7 @@ impl SymbolicSumcheck for ProductRemainder {
     fn input_expression<F: Ring>(&self) -> ComposedExpr<F> {
         lift(self.base.input_expression())
     }
-    fn output_expression<F: Ring>(&self) -> ComposedExpr<F> {
-        self.output_factored().expand()
-    }
-    fn output_factored<F: Ring>(&self) -> ComposedFactoredExpr<F> {
+    fn output_expression<F: Ring>(&self) -> ComposedFactoredExpr<F> {
         let mut left = lift(self.base.left_factor_expression());
         let mut right = lift(self.base.right_factor_expression());
         for (index, lane) in
@@ -268,8 +255,8 @@ where
     fn input_expression<F: Ring>(&self) -> ComposedExpr<F> {
         lift(self.base.input_expression()) + Self::bytecode_input_extension_expr()
     }
-    fn output_expression<F: Ring>(&self) -> ComposedExpr<F> {
-        lift(self.base.output_expression())
+    fn output_expression<F: Ring>(&self) -> ComposedFactoredExpr<F> {
+        self.base.output_expression().map_sources(lift_source)
     }
 }
 
@@ -325,8 +312,9 @@ impl<B> ReadRafAddressPhase<B> {
 mod tests {
     use super::super::claims::FieldProductUniskipInputs;
     use super::*;
-    use crate::{InputClaims, OutputClaims};
+    use crate::{referenced_openings, InputClaims, OutputClaims};
     use jolt_field::Fr;
+    use std::collections::BTreeSet;
 
     #[test]
     fn symbolic_claims_include_every_extension_opening() {
@@ -335,7 +323,7 @@ mod tests {
         assert_eq!(outer_ids.len(), 51);
         assert_eq!(
             outer_ids,
-            referenced_openings([outer.output_expression::<Fr>()])
+            referenced_openings([outer.output_expression::<Fr>().expand()])
         );
         let outputs = OuterOutputs::<Fr>::from_opening_values(|id| {
             outer_ids.contains(id).then_some(Fr::from_u64(1))

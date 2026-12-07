@@ -1,12 +1,9 @@
 //! Claim formulas in factored form: `Σ_t coefficient_t · ∏_j factor_{t,j}`.
 //!
-//! [`Expr`] is a flat sum of monomials, so a product of sums such as
-//! `τ · Az · Bz` expands into one monomial per pair of summands. Masked
-//! verification (`jolt-zk::masking`) consumes this representation to lower
-//! affine factors directly without expanding products of sums: a relation
-//! whose formula is a product of sums states it once here, and its [`Expr`]
-//! is the [`expand`](FactoredExpr::expand)ed form.
+//! A product of sums such as `τ · Az · Bz` can be evaluated or lowered
+//! factor by factor, avoiding one monomial per pair of summands.
 
+use std::convert::Infallible;
 use std::ops::Add;
 
 use jolt_algebra::Ring;
@@ -19,6 +16,12 @@ use crate::{Expr, Source, Term};
 pub struct FactoredTerm<F, O, P = (), C = usize> {
     pub coefficient: F,
     pub factors: Vec<Expr<F, O, P, C>>,
+}
+
+impl<F: Ring, O, P, C> FactoredTerm<F, O, P, C> {
+    fn is_structurally_zero(&self) -> bool {
+        self.coefficient.is_zero() || self.factors.iter().any(Expr::is_zero)
+    }
 }
 
 /// A sum of [`FactoredTerm`]s.
@@ -50,6 +53,78 @@ impl<F: Ring, O, P, C> FactoredExpr<F, O, P, C> {
             term.coefficient *= scale;
         }
         self
+    }
+
+    /// Visits the sources of every product that contributes terms to [`Self::expand`].
+    pub fn sources(&self) -> impl Iterator<Item = &Source<O, P, C>> {
+        self.terms
+            .iter()
+            .filter(|term| !term.is_structurally_zero())
+            .flat_map(|term| &term.factors)
+            .flat_map(|factor| &factor.terms)
+            .flat_map(|term| &term.factors)
+    }
+
+    pub(crate) fn into_factors(self) -> impl Iterator<Item = Expr<F, O, P, C>> {
+        self.terms
+            .into_iter()
+            .filter(|term| !term.is_structurally_zero())
+            .flat_map(|term| term.factors)
+    }
+
+    pub fn evaluate<OpeningValue, ChallengeValue, DerivedValue>(
+        &self,
+        mut resolve_opening: OpeningValue,
+        mut resolve_challenge: ChallengeValue,
+        mut resolve_derived: DerivedValue,
+    ) -> F
+    where
+        OpeningValue: FnMut(&O) -> F,
+        ChallengeValue: FnMut(&C) -> F,
+        DerivedValue: FnMut(&P) -> F,
+    {
+        let result: Result<F, Infallible> = self.try_evaluate(
+            |id| Ok(resolve_opening(id)),
+            |id| Ok(resolve_challenge(id)),
+            |id| Ok(resolve_derived(id)),
+        );
+        match result {
+            Ok(value) => value,
+            Err(never) => match never {},
+        }
+    }
+
+    /// Resolves each factor directly. A zero coefficient or an empty factor
+    /// eliminates the whole product, as in [`Self::expand`].
+    /// Resolvers are called in factor order, without repeating calls for
+    /// each monomial that expansion would produce.
+    pub fn try_evaluate<OpeningValue, ChallengeValue, DerivedValue, Error>(
+        &self,
+        mut resolve_opening: OpeningValue,
+        mut resolve_challenge: ChallengeValue,
+        mut resolve_derived: DerivedValue,
+    ) -> Result<F, Error>
+    where
+        OpeningValue: FnMut(&O) -> Result<F, Error>,
+        ChallengeValue: FnMut(&C) -> Result<F, Error>,
+        DerivedValue: FnMut(&P) -> Result<F, Error>,
+    {
+        let mut result = F::zero();
+        for term in &self.terms {
+            if term.is_structurally_zero() {
+                continue;
+            }
+            let mut value = term.coefficient;
+            for factor in &term.factors {
+                value *= factor.try_evaluate(
+                    &mut resolve_opening,
+                    &mut resolve_challenge,
+                    &mut resolve_derived,
+                )?;
+            }
+            result += value;
+        }
+        Ok(result)
     }
 
     /// Rewrites every id, factor by factor.
@@ -128,11 +203,19 @@ impl<F, O, P, C> Add for FactoredExpr<F, O, P, C> {
     }
 }
 
+impl<F: Ring, O, P, C> Add<Expr<F, O, P, C>> for FactoredExpr<F, O, P, C> {
+    type Output = Self;
+
+    fn add(self, rhs: Expr<F, O, P, C>) -> Self::Output {
+        self + Self::from(rhs)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{challenge, derived, opening};
-    use jolt_algebra::Fr;
+    use jolt_algebra::{Fr, One, Zero};
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Opening {
@@ -143,27 +226,79 @@ mod tests {
 
     type E = Expr<Fr, Opening, u8, u8>;
 
-    fn evaluate(expr: &E) -> Fr {
-        expr.evaluate(
-            |id| match id {
-                Opening::A => Fr::from_u64(3),
-                Opening::B => Fr::from_u64(5),
-                Opening::C => Fr::from_u64(7),
-            },
-            |_| Fr::from_u64(11),
-            |_| Fr::from_u64(13),
-        )
+    fn opening_value(id: &Opening) -> Fr {
+        Fr::from_u64(match id {
+            Opening::A => 3,
+            Opening::B => 5,
+            Opening::C => 7,
+        })
     }
 
     #[test]
-    fn expansion_multiplies_out_products_of_sums() {
+    fn evaluates_multi_term_products_of_sums() {
         let left: E = opening(Opening::A) + challenge(0u8) * opening(Opening::B);
         let right: E = opening(Opening::C) + derived(1u8);
-        let factored = FactoredExpr::product(vec![derived(2u8), left.clone(), right.clone()])
-            .scale(Fr::from_u64(2));
-        let expected =
-            Fr::from_u64(2) * evaluate(&derived(2u8)) * evaluate(&left) * evaluate(&right);
-        assert_eq!(evaluate(&factored.expand()), expected);
+        let factored = FactoredExpr::product(vec![derived(2u8), left, right])
+            .scale(Fr::from_u64(2))
+            + opening(Opening::B) * opening(Opening::C);
+        let opening = |id: &Opening| Ok::<_, Opening>(opening_value(id));
+        let challenge = |_: &u8| Ok(Fr::from_u64(11));
+        let derived = |_: &u8| Ok(Fr::from_u64(13));
+        let expanded = factored.clone().expand();
+        let expected = Fr::from_u64(2 * 13 * (3 + 11 * 5) * (7 + 13) + 5 * 7);
+        assert_eq!(
+            factored.try_evaluate(opening, challenge, derived),
+            Ok(expected)
+        );
+        assert_eq!(
+            expanded.try_evaluate(opening, challenge, derived),
+            Ok(expected)
+        );
+        assert_eq!(
+            factored.evaluate(opening_value, |_| Fr::from_u64(11), |_| Fr::from_u64(13)),
+            expected
+        );
+    }
+
+    #[test]
+    fn evaluates_empty_products_and_structural_zeros() {
+        let constant = Fr::from_u64(2);
+        let zero = FactoredExpr::<Fr, Opening, u8, u8>::zero();
+        let zero_coefficient = FactoredExpr::product(vec![opening(Opening::A)]).scale(Fr::zero());
+        let empty_factor = FactoredExpr::product(vec![opening(Opening::B), Expr::zero()]);
+        let empty_product = FactoredExpr::product(Vec::new()).scale(constant);
+        let factored = zero.clone() + zero_coefficient + empty_factor + empty_product;
+        let opening = |id: &Opening| Err(*id);
+        let public = |_: &u8| Ok(Fr::one());
+        assert_eq!(zero.try_evaluate(opening, public, public), Ok(Fr::zero()));
+        assert_eq!(factored.try_evaluate(opening, public, public), Ok(constant));
+        assert_eq!(factored.sources().count(), 0);
+        assert_eq!(
+            factored.expand().try_evaluate(opening, public, public),
+            Ok(constant)
+        );
+    }
+
+    #[test]
+    fn propagates_missing_openings_even_after_a_factor_evaluates_to_zero() {
+        let factored = FactoredExpr::<Fr, Opening, u8, u8>::product(vec![
+            opening(Opening::A),
+            opening(Opening::B) + opening(Opening::C),
+        ]);
+        let opening = |id: &Opening| match id {
+            Opening::A => Ok(Fr::zero()),
+            Opening::B => Err(Opening::B),
+            Opening::C => Ok(Fr::one()),
+        };
+        let public = |_: &u8| Ok(Fr::one());
+        assert_eq!(
+            factored.try_evaluate(opening, public, public),
+            Err(Opening::B)
+        );
+        assert_eq!(
+            factored.expand().try_evaluate(opening, public, public),
+            Err(Opening::B)
+        );
     }
 
     #[test]
@@ -176,6 +311,6 @@ mod tests {
             .iter()
             .flat_map(|term| &term.factors)
             .all(|factor| factor.terms.len() == 1 && factor.terms[0].factors.len() == 1));
-        assert_eq!(evaluate(&factored.expand()), evaluate(&expr));
+        assert_eq!(factored.expand(), expr);
     }
 }

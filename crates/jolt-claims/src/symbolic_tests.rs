@@ -1,5 +1,7 @@
 use super::*;
-use crate::{challenge, constant, derived, opening, NoChallenges, NoInputs, NoOutputs};
+use crate::{
+    challenge, constant, derived, opening, FactoredExpr, NoChallenges, NoInputs, NoOutputs,
+};
 use jolt_field::{Fr, Ring};
 use std::collections::BTreeSet;
 
@@ -51,15 +53,16 @@ impl SymbolicSumcheck for Mock {
         Expr::zero()
     }
 
-    fn output_expression<F: Ring>(&self) -> Expr<F, Opening, Derived, Challenge> {
-        let two = constant::<F, _, _, _>(F::one() + F::one());
-        (two * opening(Opening::A) + challenge(Challenge::Gamma))
-            * (opening(Opening::B) + Expr::one())
-            - derived(Derived::Offset) * opening(Opening::A)
+    fn output_expression<F: Ring>(&self) -> FactoredExpr<F, Opening, Derived, Challenge> {
+        let two = constant(F::one() + F::one());
+        FactoredExpr::product(vec![
+            two * opening(Opening::A) + challenge(Challenge::Gamma),
+            opening(Opening::B) + Expr::one(),
+        ]) + (-derived(Derived::Offset) * opening(Opening::A))
     }
 }
 
-fn resolve(expr: &Expr<Fr, Opening, Derived, Challenge>) -> Fr {
+fn resolve(expr: &FactoredExpr<Fr, Opening, Derived, Challenge>) -> Fr {
     expr.evaluate(
         |id| match id {
             Opening::A => Fr::from_u64(3),

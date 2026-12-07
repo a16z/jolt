@@ -1,3 +1,4 @@
+use crate::FactoredExpr;
 use jolt_field::Ring;
 use jolt_riscv::CircuitFlags;
 use serde::{Deserialize, Serialize};
@@ -10,7 +11,7 @@ use crate::protocols::jolt::geometry::spartan::{
     product_uniskip_opening, product_uniskip_weight, SpartanProductDimensions,
 };
 use crate::protocols::jolt::{
-    JoltChallengeId, JoltDerivedId, JoltExpr, JoltOpeningId, JoltRelationId,
+    JoltChallengeId, JoltDerivedId, JoltExpr, JoltFactoredExpr, JoltOpeningId, JoltRelationId,
 };
 use crate::{opening, InputClaims, OutputClaims, SumcheckDomain, SymbolicSumcheck};
 
@@ -89,8 +90,8 @@ impl SymbolicSumcheck for ProductUniskip {
             + product_uniskip_weight(2) * product_halt_lane_output()
     }
 
-    fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
-        opening(product_uniskip_opening())
+    fn output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
+        FactoredExpr::product(vec![opening(product_uniskip_opening())])
     }
 }
 

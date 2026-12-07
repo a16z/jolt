@@ -1,11 +1,11 @@
 //! The naive reference prover: a slow but correct prover for any relation,
-//! derived from the observation that a relation's output `Expr` *is* its
+//! derived from the observation that a relation's factored output *is* its
 //! sumcheck summand.
 //! (Derived ids correspond one-to-one with multilinears by design; uni-skip
 //! first rounds — single univariate rounds — are the uni-skip prover's job,
 //! not the naive tier's.)
 //!
-//! Its state is one dense table per `Expr` leaf: `Opening` leaves resolve to
+//! Its state is one dense table per source: `Opening` leaves resolve to
 //! polynomials materialized from the witness, `Challenge` leaves to the drawn
 //! scalars, and `Derived` leaves to the polynomial forms of what the
 //! verifier's `derive_output_term` evaluates at a point (eq/LT/selector
@@ -15,10 +15,10 @@
 //! exactly one claim cell system-wide, so a shared id *is* the same cell and
 //! the wire output value is forced to equal the consumed input claim. Typed
 //! extraction resolves them straight off the `inputs` the driver hands back
-//! (they are never `Expr` leaves, so no table produces them); the kernel
+//! (they are never sources in the output expression, so no table produces them); the kernel
 //! carries no copy. Each round message is
-//! `Expr::try_evaluate` run pointwise over the remaining hypercube — cost
-//! `O((degree+1) · 2^rounds · |Expr|)` per round, a **test oracle at harness
+//! `FactoredExpr::try_evaluate` run pointwise over the remaining hypercube — cost
+//! `O((degree+1) · 2^rounds · expression size)` per round, a **test oracle at harness
 //! scale**. It is the reference implementation optimized kernels are
 //! equivalence-tested against. The optimized RAM RAF-evaluation kernel also
 //! runs it in production proofs.
@@ -237,27 +237,25 @@ where
         };
         let expression = relation.symbolic().output_expression::<F>();
         let mut challenge_values = BTreeMap::new();
-        for term in &expression.terms {
-            for factor in &term.factors {
-                match factor {
-                    Source::Opening(id) => {
-                        let table = opening_tables
-                            .get(id)
-                            .ok_or(KernelError::MissingOpeningTable { id: (*id).into() })?;
-                        check_len(table, id)?;
-                    }
-                    Source::Derived(id) => {
-                        let table = derived_tables
-                            .get(id)
-                            .ok_or(KernelError::MissingDerivedTable { id: (*id).into() })?;
-                        check_len(table, id)?;
-                    }
-                    Source::Challenge(id) => {
-                        let value = challenges
-                            .resolve_challenge(id)
-                            .ok_or(KernelError::MissingChallenge { id: (*id).into() })?;
-                        let _ = challenge_values.insert(*id, value);
-                    }
+        for factor in expression.sources() {
+            match factor {
+                Source::Opening(id) => {
+                    let table = opening_tables
+                        .get(id)
+                        .ok_or(KernelError::MissingOpeningTable { id: (*id).into() })?;
+                    check_len(table, id)?;
+                }
+                Source::Derived(id) => {
+                    let table = derived_tables
+                        .get(id)
+                        .ok_or(KernelError::MissingDerivedTable { id: (*id).into() })?;
+                    check_len(table, id)?;
+                }
+                Source::Challenge(id) => {
+                    let value = challenges
+                        .resolve_challenge(id)
+                        .ok_or(KernelError::MissingChallenge { id: (*id).into() })?;
+                    let _ = challenge_values.insert(*id, value);
                 }
             }
         }
@@ -442,8 +440,8 @@ mod tests {
     use std::collections::BTreeMap;
 
     use jolt_claims::protocols::jolt::{
-        InstructionReadRafChallenge, JoltDerivedId, JoltExpr, JoltOpeningId, JoltRelationId,
-        JoltVirtualPolynomial,
+        InstructionReadRafChallenge, JoltDerivedId, JoltExpr, JoltFactoredExpr, JoltOpeningId,
+        JoltRelationId, JoltVirtualPolynomial,
     };
     use jolt_claims::{
         challenge, derived, opening, OutputClaims, SumcheckChallenges, SymbolicSumcheck,
@@ -533,14 +531,15 @@ mod tests {
             opening(virt(JoltVirtualPolynomial::UnexpandedPC))
         }
 
-        fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
-            opening(virt(JoltVirtualPolynomial::LookupOutput))
+        fn output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
+            (opening(virt(JoltVirtualPolynomial::LookupOutput))
                 * opening(virt(JoltVirtualPolynomial::LeftLookupOperand))
                 * derived(JoltDerivedId::Test)
                 + challenge(InstructionReadRafChallenge::Gamma)
                     * opening(virt(JoltVirtualPolynomial::InstructionRa(0)))
                     * opening(virt(JoltVirtualPolynomial::InstructionRa(1)))
-                + opening(virt(JoltVirtualPolynomial::RightLookupOperand))
+                + opening(virt(JoltVirtualPolynomial::RightLookupOperand)))
+            .into()
         }
     }
 
@@ -996,7 +995,7 @@ mod tests {
             opening(virt(JoltVirtualPolynomial::LookupOutput))
         }
 
-        fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
+        fn output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
             self.0.output_expression::<F>()
         }
     }
