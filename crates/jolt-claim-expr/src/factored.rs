@@ -25,6 +25,10 @@ impl<F: Ring, O, P, C> FactoredTerm<F, O, P, C> {
 }
 
 /// A sum of [`FactoredTerm`]s.
+///
+/// Numerical equivalence between direct evaluation ([`Self::evaluate`] /
+/// [`Self::try_evaluate`]) and [`Self::expand`] assumes a commutative ring
+/// (such as Jolt's scalar fields).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FactoredExpr<F, O, P = (), C = usize> {
     pub terms: Vec<FactoredTerm<F, O, P, C>>,
@@ -72,6 +76,8 @@ impl<F: Ring, O, P, C> FactoredExpr<F, O, P, C> {
             .flat_map(|term| term.factors)
     }
 
+    /// Evaluates each surviving term and factor directly, assuming a
+    /// commutative ring for equivalence with [`Self::expand`].
     pub fn evaluate<OpeningValue, ChallengeValue, DerivedValue>(
         &self,
         mut resolve_opening: OpeningValue,
@@ -94,10 +100,16 @@ impl<F: Ring, O, P, C> FactoredExpr<F, O, P, C> {
         }
     }
 
-    /// Resolves each factor directly. A zero coefficient or an empty factor
-    /// eliminates the whole product, as in [`Self::expand`].
-    /// Resolvers are called in factor order, without repeating calls for
-    /// each monomial that expansion would produce.
+    /// Resolves each factor directly, without repeating calls for each monomial
+    /// that [`Self::expand`] would produce. A zero coefficient or an empty
+    /// factor eliminates the whole product, as in [`Self::expand`].
+    ///
+    /// Terms and their factors are evaluated in declaration order, returning the
+    /// first resolver error encountered in that order. When multiple sources
+    /// fail across different factors, the reported error can differ from
+    /// expanded monomial order, though the required source set and rejection of
+    /// incomplete assignments match. Numerical equivalence with [`Self::expand`]
+    /// assumes a commutative ring (such as Jolt's scalar fields).
     pub fn try_evaluate<OpeningValue, ChallengeValue, DerivedValue, Error>(
         &self,
         mut resolve_opening: OpeningValue,
@@ -160,6 +172,10 @@ impl<F: Ring, O, P, C> FactoredExpr<F, O, P, C> {
 
 impl<F: Ring, O: Copy, P: Copy, C: Copy> FactoredExpr<F, O, P, C> {
     /// The flat monomial form: each term multiplied out.
+    ///
+    /// Numerical equivalence with direct evaluation ([`Self::evaluate`] /
+    /// [`Self::try_evaluate`]) assumes a commutative ring (such as Jolt's
+    /// scalar fields).
     pub fn expand(self) -> Expr<F, O, P, C> {
         self.terms.into_iter().fold(Expr::zero(), |sum, term| {
             sum + term
@@ -173,6 +189,12 @@ impl<F: Ring, O: Copy, P: Copy, C: Copy> FactoredExpr<F, O, P, C> {
 }
 
 /// Every monomial as a term whose factors are its single sources.
+///
+/// Zero-coefficient outer terms are treated as structurally dead by
+/// [`FactoredExpr::sources`], [`FactoredExpr::try_evaluate`], and
+/// [`FactoredExpr::expand`], matching [`FactoredExpr::expand`] and
+/// `referenced_openings` rather than flat [`Expr::try_evaluate`] on manually
+/// constructed zero-coefficient [`Term`]s.
 impl<F: Ring, O, P, C> From<Expr<F, O, P, C>> for FactoredExpr<F, O, P, C> {
     fn from(expr: Expr<F, O, P, C>) -> Self {
         Self {
@@ -298,6 +320,28 @@ mod tests {
         assert_eq!(
             factored.expand().try_evaluate(opening, public, public),
             Err(Opening::B)
+        );
+    }
+
+    #[test]
+    fn reports_first_missing_source_in_factor_order() {
+        let factored = FactoredExpr::<Fr, Opening, u8, u8>::product(vec![
+            opening(Opening::A) + opening(Opening::B),
+            opening(Opening::C),
+        ]);
+        let opening = |id: &Opening| match id {
+            Opening::A => Ok(Fr::one()),
+            Opening::B => Err(Opening::B),
+            Opening::C => Err(Opening::C),
+        };
+        let public = |_: &u8| Ok(Fr::one());
+        assert_eq!(
+            factored.try_evaluate(opening, public, public),
+            Err(Opening::B)
+        );
+        assert_eq!(
+            factored.expand().try_evaluate(opening, public, public),
+            Err(Opening::C)
         );
     }
 
