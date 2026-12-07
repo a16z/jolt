@@ -1,10 +1,21 @@
-use super::{Fr, FrSignedProductAccumulator, FrSmallScalarAccumulator};
+use super::{Fr, FrSignedProductAccumulator, FrSmallScalarAccumulator, BOUND_SMALL_SCALARS};
 use jolt_algebra::signed::S256;
 use jolt_algebra::{Accumulator, CanonicalEncoding, Limbs, NaiveAccumulator};
 use libfuzzer_sys::fuzz_target;
 
 const SCALAR_BYTES: usize = 32;
 const MAX_OPS: usize = 64;
+const SMALL_SCALAR_MASK: u64 = 0xffff_ffff;
+
+fn bounded_i64(raw: u64) -> i64 {
+    let magnitude = (raw & SMALL_SCALAR_MASK) as i64;
+    if raw >> 63 == 0 {
+        magnitude
+    } else {
+        -magnitude
+    }
+}
+
 fuzz_target!(|data: &[u8]| {
     let mut small = FrSmallScalarAccumulator::default();
     let mut small_naive = NaiveAccumulator::<Fr>::default();
@@ -32,8 +43,13 @@ fuzz_target!(|data: &[u8]| {
                 if cursor + 8 > data.len() {
                     break;
                 }
-                let scalar = u64::from_le_bytes(data[cursor..cursor + 8].try_into().unwrap());
+                let raw = u64::from_le_bytes(data[cursor..cursor + 8].try_into().unwrap());
                 cursor += 8;
+                let scalar = if BOUND_SMALL_SCALARS {
+                    raw & SMALL_SCALAR_MASK
+                } else {
+                    raw
+                };
                 small.fmadd_u64(value, scalar);
                 small_naive.fmadd_u64(value, scalar);
             }
@@ -41,8 +57,13 @@ fuzz_target!(|data: &[u8]| {
                 if cursor + 8 > data.len() {
                     break;
                 }
-                let scalar = i64::from_le_bytes(data[cursor..cursor + 8].try_into().unwrap());
+                let raw = u64::from_le_bytes(data[cursor..cursor + 8].try_into().unwrap());
                 cursor += 8;
+                let scalar = if BOUND_SMALL_SCALARS {
+                    bounded_i64(raw)
+                } else {
+                    raw as i64
+                };
                 small.fmadd_i64(value, scalar);
                 small_naive.fmadd_i64(value, scalar);
             }
