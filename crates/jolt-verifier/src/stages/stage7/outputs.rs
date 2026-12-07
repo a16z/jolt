@@ -330,13 +330,13 @@ mod tests {
         let reduction_dimensions = PrecommittedReductionDimensions::new(4, 3, true);
         #[cfg(not(feature = "akita"))]
         {
-            let trusted_advice = TrustedAddressPhase::new(reduction_dimensions);
+            let trusted_advice = TrustedAddressPhase::new(reduction_dimensions.clone());
             assert_eq!(trusted_advice.expected_output_openings::<Fr>().len(), 1);
-            let untrusted_advice = UntrustedAddressPhase::new(reduction_dimensions);
+            let untrusted_advice = UntrustedAddressPhase::new(reduction_dimensions.clone());
             assert_eq!(untrusted_advice.expected_output_openings::<Fr>().len(), 1);
         }
 
-        let bytecode = BytecodeAddressPhase::new(reduction_dimensions);
+        let bytecode = BytecodeAddressPhase::new(reduction_dimensions.clone());
         assert_eq!(bytecode.expected_output_openings::<Fr>().len(), 1);
 
         let program_image = ProgramImageAddressPhase::new(reduction_dimensions);

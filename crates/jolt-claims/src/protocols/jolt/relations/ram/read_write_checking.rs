@@ -136,6 +136,10 @@ impl SymbolicSumcheck for ReadWriteChecking {
         3
     }
 
+    fn round_degree(&self, round: usize) -> usize {
+        self.shape.read_write_round_degree(round)
+    }
+
     fn input_expression<F: Ring>(&self) -> JoltExpr<F> {
         Self::unbatched_relation().folded_input()
     }
