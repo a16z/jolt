@@ -3,10 +3,10 @@
     reason = "integration tests fail on unexpected errors"
 )]
 
-use jolt_field::{CanonicalBytes, CanonicalEncoding, Fr, Ring};
+use jolt_field::{CanonicalBytes, Fr, Ring};
 use jolt_transcript::{
     protocol_tag, prover_transcript, verifier_transcript, Blake2b512, BytesMsg, ClaimDomain,
-    FieldTranscript, ProverTranscript, Transcript, VerifierState, TAG_BYTES,
+    FieldTranscript, ProverTranscript, VerifierState, TAG_BYTES,
 };
 use jolt_zk::masking::opening::{
     MaskedGroupClaim, MaskedGroupOpening, MaskedOpeningShape, PadPayload,
@@ -42,15 +42,7 @@ impl MaskedGroupOpening<Fr> for StubOpening {
         layout: PadLayout,
         transcript: &mut VerifierState<'_, Self::Sponge>,
     ) -> Result<CommittedPadsView<PadPayload<Fr>>, ZkError> {
-        CommittedPadsView::receive_with(layout, transcript, |transcript| {
-            let mut payload = Vec::with_capacity(*shape);
-            for _ in 0..*shape {
-                let bytes: [u8; WORD_LEN] = transcript.prover_message()?;
-                let value = Fr::from_bytes_le_checked(&bytes).ok_or(ZkError::TranscriptRejected)?;
-                payload.push(value);
-            }
-            Ok(PadPayload { payload })
-        })
+        CommittedPadsView::receive_payload(layout, *shape, transcript)
     }
 
     fn verify_masked<P>(
@@ -121,7 +113,7 @@ fn send_payload(transcript: &mut impl ProverTranscript, payload: &[Fr]) {
 }
 
 #[test]
-fn external_opening_transfers_and_binds_pad_payload() {
+fn external_opening_transfers_and_binds_pad_payload_once() {
     let layout = PadLayout::new(3, 1).unwrap();
     let pads = vec![
         Fr::from_u64(11),
@@ -134,17 +126,12 @@ fn external_opening_transfers_and_binds_pad_payload() {
     };
 
     let mut prover = prover_transcript::<Blake2b512>(&PROTOCOL, &BytesMsg(LABEL));
-    let (committed, sent) = CommittedPads::commit_with(
-        layout.clone(),
-        pads.clone(),
-        (),
-        &mut prover,
-        |transcript| {
-            send_payload(transcript, &payload.payload);
-            Ok(payload.clone())
-        },
-    )
-    .unwrap();
+    let (committed, sent) =
+        CommittedPads::commit_payload(layout.clone(), pads.clone(), &mut prover, |secret_pads| {
+            assert_eq!(secret_pads, pads.as_slice());
+            Ok((payload.clone(), ()))
+        })
+        .unwrap();
     assert_eq!(committed.pads(), pads.as_slice());
     assert_eq!(sent, payload);
     let prover_challenge: Fr = prover.challenge().unwrap();
@@ -159,11 +146,18 @@ fn external_opening_transfers_and_binds_pad_payload() {
     verifier.check_eof().unwrap();
     assert_eq!(prover_challenge, verifier_challenge);
 
-    let mut reference = prover_transcript::<Blake2b512>(&PROTOCOL, &BytesMsg(LABEL));
-    send_payload(&mut reference, &payload.payload);
-    reference.append(&payload);
-    let reference_challenge: Fr = reference.challenge().unwrap();
-    assert_eq!(verifier_challenge, reference_challenge);
+    // Matches a single `send_values` and a single unprefixed element-wise send on Blake2b512.
+    let mut reference_values = prover_transcript::<Blake2b512>(&PROTOCOL, &BytesMsg(LABEL));
+    reference_values.send_values(&payload.payload);
+    assert_eq!(prover.narg_string(), reference_values.narg_string());
+    let reference_values_challenge: Fr = reference_values.challenge().unwrap();
+    assert_eq!(verifier_challenge, reference_values_challenge);
+
+    let mut reference_elements = prover_transcript::<Blake2b512>(&PROTOCOL, &BytesMsg(LABEL));
+    send_payload(&mut reference_elements, &payload.payload);
+    assert_eq!(prover.narg_string(), reference_elements.narg_string());
+    let reference_elements_challenge: Fr = reference_elements.challenge().unwrap();
+    assert_eq!(verifier_challenge, reference_elements_challenge);
 
     let mut counting_view = CommittedPadsView::counting();
     let _base_pad = counting_view.take(1).unwrap();
@@ -224,93 +218,72 @@ fn external_opening_transfers_and_binds_pad_payload() {
 }
 
 #[test]
-fn pad_transfers_validate_length_and_propagate_errors() {
+fn pad_transfers_validate_length_leave_transcript_untouched_and_poison_on_bad_wire() {
     let layout = PadLayout::new(2, 0).unwrap();
 
+    // Length mismatch skips `commit` and leaves the transcript untouched.
     let mut prover = prover_transcript::<Blake2b512>(&PROTOCOL, &BytesMsg(LABEL));
     let mut untouched = prover_transcript::<Blake2b512>(&PROTOCOL, &BytesMsg(LABEL));
-    let mut transfer_called = false;
-    let mismatch = CommittedPads::commit_with(
-        layout.clone(),
-        vec![Fr::from_u64(1)],
-        (),
-        &mut prover,
-        |transcript| {
-            transfer_called = true;
-            send_payload(transcript, &[Fr::from_u64(99)]);
-            Ok(PadPayload {
-                payload: vec![Fr::from_u64(99)],
-            })
-        },
-    );
+    let mut commit_called = false;
+    let mismatch: Result<(CommittedPads<Fr, ()>, PadPayload<Fr>), ZkError> =
+        CommittedPads::commit_payload(layout.clone(), vec![Fr::from_u64(1)], &mut prover, |_| {
+            commit_called = true;
+            Ok((
+                PadPayload {
+                    payload: vec![Fr::from_u64(99)],
+                },
+                (),
+            ))
+        });
     assert!(matches!(mismatch, Err(ZkError::InvalidLayout { .. })));
-    assert!(!transfer_called);
+    assert!(!commit_called);
     assert_eq!(prover.narg_string(), &[] as &[u8]);
     assert_eq!(
         FieldTranscript::<Fr>::challenge(&mut prover).unwrap(),
         FieldTranscript::<Fr>::challenge(&mut untouched).unwrap(),
     );
 
+    // A failing `commit` callback propagates its error and leaves the transcript untouched.
     let mut prover = prover_transcript::<Blake2b512>(&PROTOCOL, &BytesMsg(LABEL));
-    let failed_send: Result<(CommittedPads<Fr, ()>, PadPayload<Fr>), ZkError> =
-        CommittedPads::commit_with(
+    let mut untouched = prover_transcript::<Blake2b512>(&PROTOCOL, &BytesMsg(LABEL));
+    let failed_commit: Result<(CommittedPads<Fr, ()>, PadPayload<Fr>), ZkError> =
+        CommittedPads::commit_payload(
             layout.clone(),
             vec![Fr::from_u64(1), Fr::from_u64(2)],
-            (),
             &mut prover,
             |_| Err(ZkError::FoldOverflow { level: 7 }),
         );
     assert!(matches!(
-        failed_send,
+        failed_commit,
         Err(ZkError::FoldOverflow { level: 7 })
     ));
-
-    let mut verifier = verifier_transcript::<Blake2b512>(&PROTOCOL, &BytesMsg(LABEL), &[]);
-    let failed_callback: Result<CommittedPadsView<PadPayload<Fr>>, ZkError> =
-        CommittedPadsView::receive_with(layout.clone(), &mut verifier, |_| {
-            Err(ZkError::FoldOverflow { level: 9 })
-        });
-    assert!(matches!(
-        failed_callback,
-        Err(ZkError::FoldOverflow { level: 9 })
-    ));
-
-    let mut truncated = verifier_transcript::<Blake2b512>(&PROTOCOL, &BytesMsg(LABEL), &[0u8; 8]);
-    let failed_receive = StubOpening::receive_pads(&1, layout, &mut truncated);
-    assert!(matches!(failed_receive, Err(ZkError::TranscriptRejected)));
-}
-
-#[test]
-fn pad_transfers_bind_the_returned_commitment() {
-    let layout = PadLayout::new(1, 0).unwrap();
-    let payload = |value: u64| PadPayload {
-        payload: vec![Fr::from_u64(value)],
-    };
-
-    let prover_challenge = |commitment: PadPayload<Fr>| {
-        let mut prover = prover_transcript::<Blake2b512>(&PROTOCOL, &BytesMsg(LABEL));
-        let _ = CommittedPads::commit_with(
-            layout.clone(),
-            vec![Fr::from_u64(5)],
-            (),
-            &mut prover,
-            |_| Ok(commitment),
-        )
-        .unwrap();
-        assert_eq!(prover.narg_string(), &[] as &[u8]);
-        FieldTranscript::<Fr>::challenge(&mut prover).unwrap()
-    };
-    let verifier_challenge = |commitment: PadPayload<Fr>| {
-        let mut verifier = verifier_transcript::<Blake2b512>(&PROTOCOL, &BytesMsg(LABEL), &[]);
-        let _ = CommittedPadsView::receive_with(layout.clone(), &mut verifier, |_| Ok(commitment))
-            .unwrap();
-        FieldTranscript::<Fr>::challenge(&mut verifier).unwrap()
-    };
-
-    assert_ne!(prover_challenge(payload(7)), prover_challenge(payload(8)));
-    assert_ne!(
-        verifier_challenge(payload(7)),
-        verifier_challenge(payload(8))
+    assert_eq!(prover.narg_string(), &[] as &[u8]);
+    assert_eq!(
+        FieldTranscript::<Fr>::challenge(&mut prover).unwrap(),
+        FieldTranscript::<Fr>::challenge(&mut untouched).unwrap(),
     );
-    assert_eq!(prover_challenge(payload(7)), verifier_challenge(payload(7)));
+
+    // Truncated payload rejects with TranscriptRejected and poisons the verifier transcript.
+    let mut truncated = verifier_transcript::<Blake2b512>(&PROTOCOL, &BytesMsg(LABEL), &[0u8; 8]);
+    let failed_receive = StubOpening::receive_pads(&1, layout.clone(), &mut truncated);
+    assert!(matches!(failed_receive, Err(ZkError::TranscriptRejected)));
+    assert!(matches!(
+        CommittedPadsView::<PadPayload<Fr>>::receive_payload(layout.clone(), 0, &mut truncated),
+        Err(ZkError::TranscriptRejected)
+    ));
+    assert!(truncated.check_eof().is_err());
+
+    // Non-canonical field element rejects with TranscriptRejected and poisons the transcript.
+    let mut non_canonical =
+        verifier_transcript::<Blake2b512>(&PROTOCOL, &BytesMsg(LABEL), &[0xFFu8; WORD_LEN]);
+    let failed_non_canonical = StubOpening::receive_pads(&1, layout.clone(), &mut non_canonical);
+    assert!(matches!(
+        failed_non_canonical,
+        Err(ZkError::TranscriptRejected)
+    ));
+    assert!(matches!(
+        CommittedPadsView::<PadPayload<Fr>>::receive_payload(layout, 0, &mut non_canonical),
+        Err(ZkError::TranscriptRejected)
+    ));
+    assert!(non_canonical.check_eof().is_err());
 }

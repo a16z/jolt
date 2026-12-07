@@ -5,7 +5,7 @@
 //! opening seam without depending on any external PCS or prover crate.
 
 use jolt_field::Field;
-use jolt_transcript::{word_padding, Encoding, VerifierState};
+use jolt_transcript::VerifierState;
 use spongefish::DuplexSpongeInit;
 
 use super::{
@@ -18,20 +18,6 @@ use super::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PadPayload<F> {
     pub payload: Vec<F>,
-}
-
-/// The element count as a `u64` word, then the elements' encodings,
-/// zero-padded to the next word. The count delimits the message, so the
-/// absorb does not rely on a length fixed elsewhere.
-impl<F: Encoding> Encoding for PadPayload<F> {
-    fn encode(&self) -> impl AsRef<[u8]> {
-        let mut bytes = (self.payload.len() as u64).to_le_bytes().to_vec();
-        for value in &self.payload {
-            bytes.extend_from_slice(value.encode().as_ref());
-        }
-        bytes.resize(bytes.len() + word_padding(bytes.len()), 0);
-        bytes
-    }
 }
 
 /// One committed group's claims as a masked opening states them: the
@@ -103,7 +89,8 @@ pub trait MaskedGroupOpening<F: Field> {
     fn shape(setup: &Self::Setup, groups: &MaskedOpeningShape) -> Result<Self::Shape, ZkError>;
 
     /// Reads the pad commitment of `layout`, at its transcript position
-    /// before the first challenge.
+    /// before the first challenge, typically through
+    /// [`CommittedPadsView::receive_payload`].
     ///
     /// # Errors
     ///

@@ -8,6 +8,7 @@
 //! little-endian. [`protocol_tag`] pads a protocol name to the 32-byte tag
 //! that opens a sub-protocol.
 
+use jolt_field::{CanonicalBytes, CanonicalEncoding};
 use spongefish::{Encoding, FromNarg, FromUniform, NargReader, VerificationError};
 
 /// Bytes in one absorbed word.
@@ -179,6 +180,70 @@ impl<const N: usize> NargMessage for [u8; N] {
     }
 }
 
+/// A run of canonical field elements whose count bound data fixes, as one
+/// prover message: absorbed as their canonical little-endian bytes concatenated
+/// and zero-padded once at the end to a word (matching
+/// [`Transcript::append_values`](crate::Transcript::append_values)), and
+/// written to the NARG string without padding.
+pub(crate) struct FieldValues<'a, F>(pub(crate) &'a [F]);
+
+impl<F: CanonicalBytes> Encoding for FieldValues<'_, F> {
+    fn encode(&self) -> impl AsRef<[u8]> {
+        if self.0.is_empty() || F::NUM_BYTES == 0 {
+            return FramedBytes::Inline(AlignedBytes::default(), 0);
+        }
+        let body_len = self.0.len() * F::NUM_BYTES;
+        let padded_len = body_len + word_padding(body_len);
+        let fill = |out: &mut [u8]| {
+            for (value, dst) in self.0.iter().zip(out.chunks_exact_mut(F::NUM_BYTES)) {
+                value.to_bytes_le(dst);
+            }
+        };
+        let mut inline = AlignedBytes::<INLINE_BYTES>::default();
+        if let Some(out) = inline.0.get_mut(..padded_len) {
+            fill(out);
+            FramedBytes::Inline(inline, padded_len)
+        } else {
+            let mut out = vec![0; padded_len];
+            fill(&mut out);
+            FramedBytes::Heap(out)
+        }
+    }
+}
+
+impl<F: CanonicalBytes> NargMessage for FieldValues<'_, F> {
+    fn write_narg(&self, narg: &mut Vec<u8>) {
+        if self.0.is_empty() || F::NUM_BYTES == 0 {
+            return;
+        }
+        let start = narg.len();
+        let extra = self.0.len() * F::NUM_BYTES;
+        narg.resize(start + extra, 0);
+        let (_, dst) = narg.split_at_mut(start);
+        for (value, chunk) in self.0.iter().zip(dst.chunks_exact_mut(F::NUM_BYTES)) {
+            value.to_bytes_le(chunk);
+        }
+    }
+}
+
+/// Parses `len` canonical field elements from `reader`.
+///
+/// Takes all `len * F::NUM_BYTES` bytes before allocating so a malformed `len`
+/// cannot force an unbounded allocation.
+pub(crate) fn read_values<F: CanonicalEncoding>(
+    reader: &mut NargReader<'_>,
+    len: usize,
+) -> Result<Vec<F>, VerificationError> {
+    if F::NUM_BYTES == 0 {
+        return Err(VerificationError);
+    }
+    let bytes = len.checked_mul(F::NUM_BYTES).ok_or(VerificationError)?;
+    let wire = reader.take(bytes)?;
+    wire.chunks_exact(F::NUM_BYTES)
+        .map(|chunk| F::from_bytes_le_checked(chunk).ok_or(VerificationError))
+        .collect()
+}
+
 #[cfg(test)]
 #[expect(
     clippy::indexing_slicing,
@@ -187,6 +252,13 @@ impl<const N: usize> NargMessage for [u8; N] {
 )]
 mod tests {
     use super::*;
+    use crate::setup::Instance;
+    use crate::transcript::sealed::Sealed;
+    use crate::{
+        session_id, verifier_transcript, ProverState, ProverTranscript, Shake128, Transcript,
+        VerifierTranscript,
+    };
+    use jolt_field::{Prime31Offset19, Ring};
 
     #[test]
     fn bytes_msg_is_length_prefixed_and_word_padded() {
@@ -303,5 +375,209 @@ mod tests {
         assert!(BytesMsg::from_narg(&mut reader).is_err());
         assert!(reader.is_poisoned());
         assert!(reader.read::<u8>().is_err());
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    struct ZeroBytes;
+
+    impl CanonicalBytes for ZeroBytes {
+        const NUM_BYTES: usize = 0;
+
+        fn to_bytes_le(&self, _out: &mut [u8]) {}
+    }
+
+    impl CanonicalEncoding for ZeroBytes {
+        const MODULUS_BITS: u32 = 0;
+        const CHALLENGE_SET_LIMBS: [u64; 4] = [0; 4];
+
+        fn from_bytes_le_reduced(_bytes: &[u8]) -> Self {
+            Self
+        }
+
+        fn from_bytes_le_checked(bytes: &[u8]) -> Option<Self> {
+            bytes.is_empty().then_some(Self)
+        }
+
+        fn to_u128_checked(&self) -> Option<u128> {
+            Some(0)
+        }
+
+        fn from_u128_checked(v: u128) -> Option<Self> {
+            (v == 0).then_some(Self)
+        }
+
+        fn from_u128_reduced(_v: u128) -> Self {
+            Self
+        }
+
+        fn num_bits(&self) -> u32 {
+            0
+        }
+    }
+
+    fn seeded_prover(session: &[u8; TAG_BYTES], statement: &u64) -> ProverState<Shake128> {
+        ProverState::new_with_seed(
+            &session_id(),
+            &Instance { session, statement },
+            [0x5Au8; 32],
+        )
+    }
+
+    #[test]
+    fn send_and_receive_values_round_trip_fp32_odd_length_and_heap() {
+        const SESSION: [u8; TAG_BYTES] = protocol_tag(b"transcript/field-values");
+        let statement = 42u64;
+
+        // Exercise both inline (3 * 4 = 12 -> 16 bytes <= 64) and heap (17 * 4 = 68 -> 72 > 64).
+        for count in [3usize, 17] {
+            let values: Vec<Prime31Offset19> = (0..count)
+                .map(|i| Prime31Offset19::from_u64(0x1234_5000 + i as u64 * 17))
+                .collect();
+            let expected_narg: Vec<u8> = values
+                .iter()
+                .flat_map(CanonicalBytes::to_bytes_le_vec)
+                .collect();
+            let mut expected_absorbed = expected_narg.clone();
+            expected_absorbed.resize(
+                expected_absorbed.len() + word_padding(expected_absorbed.len()),
+                0,
+            );
+            assert_eq!(FieldValues(&values).encode().as_ref(), expected_absorbed);
+
+            let mut prover = seeded_prover(&SESSION, &statement);
+            prover.send_values(&values);
+            assert_eq!(prover.narg_string(), expected_narg.as_slice());
+            let prover_out = prover.squeeze_array::<32>();
+
+            let mut reference = seeded_prover(&SESSION, &statement);
+            reference.append_values(&values);
+            assert_eq!(prover_out, reference.squeeze_array::<32>());
+
+            let mut verifier =
+                verifier_transcript::<Shake128>(&SESSION, &statement, prover.narg_string());
+            let received: Vec<Prime31Offset19> = verifier.receive_values(values.len()).unwrap();
+            assert_eq!(received, values);
+            assert_eq!(verifier.squeeze_array::<32>(), prover_out);
+            verifier.check_eof().unwrap();
+        }
+    }
+
+    #[test]
+    fn send_and_receive_values_empty_slice_is_noop_and_checks_poison() {
+        const SESSION: [u8; TAG_BYTES] = protocol_tag(b"transcript/field-values-empty");
+        let statement = 7u64;
+
+        let mut prover = seeded_prover(&SESSION, &statement);
+        let mut untouched = seeded_prover(&SESSION, &statement);
+        prover.send_values::<Prime31Offset19>(&[]);
+        assert_eq!(prover.narg_string(), []);
+        assert_eq!(
+            prover.squeeze_array::<32>(),
+            untouched.squeeze_array::<32>()
+        );
+
+        let mut verifier = verifier_transcript::<Shake128>(&SESSION, &statement, &[]);
+        let mut untouched_v = verifier_transcript::<Shake128>(&SESSION, &statement, &[]);
+        assert_eq!(
+            verifier.receive_values::<Prime31Offset19>(0).unwrap(),
+            Vec::new()
+        );
+        assert_eq!(
+            verifier.squeeze_array::<32>(),
+            untouched_v.squeeze_array::<32>()
+        );
+        verifier.check_eof().unwrap();
+
+        // A poisoned verifier still rejects receive_values(0).
+        let mut poisoned = verifier_transcript::<Shake128>(&SESSION, &statement, &[]);
+        assert!(poisoned.receive_values::<Prime31Offset19>(1).is_err());
+        assert!(poisoned.receive_values::<Prime31Offset19>(0).is_err());
+        assert!(poisoned.check_eof().is_err());
+    }
+
+    #[test]
+    fn receive_values_rejects_and_poisons_on_malformed_inputs() {
+        const SESSION: [u8; TAG_BYTES] = protocol_tag(b"transcript/field-values-err");
+        let statement = 9u64;
+        let values = [
+            Prime31Offset19::from_u64(1),
+            Prime31Offset19::from_u64(2),
+            Prime31Offset19::from_u64(3),
+        ];
+
+        let mut prover = seeded_prover(&SESSION, &statement);
+        prover.send_values(&values);
+        let valid_narg = prover.narg_string().to_vec();
+
+        // Truncated NARG rejects and poisons.
+        let mut truncated = verifier_transcript::<Shake128>(
+            &SESSION,
+            &statement,
+            &valid_narg[..valid_narg.len() - 1],
+        );
+        assert!(truncated.receive_values::<Prime31Offset19>(3).is_err());
+        assert!(truncated.receive_values::<Prime31Offset19>(0).is_err());
+        assert!(truncated.check_eof().is_err());
+
+        // Non-canonical element rejects and poisons.
+        let mut non_canonical_narg = valid_narg.clone();
+        non_canonical_narg[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut non_canonical =
+            verifier_transcript::<Shake128>(&SESSION, &statement, &non_canonical_narg);
+        assert!(non_canonical.receive_values::<Prime31Offset19>(3).is_err());
+        assert!(non_canonical.receive_values::<Prime31Offset19>(0).is_err());
+        assert!(non_canonical.check_eof().is_err());
+
+        // len * NUM_BYTES overflow rejects without allocating and poisons.
+        let mut overflow = verifier_transcript::<Shake128>(&SESSION, &statement, &valid_narg);
+        assert!(overflow
+            .receive_values::<Prime31Offset19>(usize::MAX)
+            .is_err());
+        assert!(overflow.receive_values::<Prime31Offset19>(0).is_err());
+        assert!(overflow.check_eof().is_err());
+
+        // NUM_BYTES == 0 guard rejects cleanly without panicking and poisons.
+        let mut zero_width = verifier_transcript::<Shake128>(&SESSION, &statement, &[]);
+        assert!(zero_width.receive_values::<ZeroBytes>(1).is_err());
+        assert!(zero_width.receive_values::<ZeroBytes>(0).is_err());
+        assert!(zero_width.check_eof().is_err());
+    }
+
+    #[cfg(feature = "bn254")]
+    #[test]
+    fn send_and_receive_values_round_trip_fr() {
+        use jolt_field::Fr;
+
+        const SESSION: [u8; TAG_BYTES] = protocol_tag(b"transcript/field-values-fr");
+        let statement = 123u64;
+        let values = [Fr::from_u64(7), Fr::from_u64(19), Fr::from_u64(42)];
+        let expected_narg: Vec<u8> = values
+            .iter()
+            .flat_map(CanonicalBytes::to_bytes_le_vec)
+            .collect();
+        assert_eq!(expected_narg.len(), 3 * Fr::NUM_BYTES);
+
+        let mut prover = seeded_prover(&SESSION, &statement);
+        prover.send_values(&values);
+        assert_eq!(prover.narg_string(), expected_narg.as_slice());
+        let prover_out = prover.squeeze_array::<32>();
+
+        let mut reference = seeded_prover(&SESSION, &statement);
+        reference.append_values(&values);
+        assert_eq!(prover_out, reference.squeeze_array::<32>());
+
+        let mut verifier =
+            verifier_transcript::<Shake128>(&SESSION, &statement, prover.narg_string());
+        let received: Vec<Fr> = verifier.receive_values(values.len()).unwrap();
+        assert_eq!(received, values);
+        assert_eq!(verifier.squeeze_array::<32>(), prover_out);
+        verifier.check_eof().unwrap();
+
+        // Non-canonical Fr rejects and poisons.
+        let bad = [0xFFu8; 32];
+        let mut non_canonical = verifier_transcript::<Shake128>(&SESSION, &statement, &bad);
+        assert!(non_canonical.receive_values::<Fr>(1).is_err());
+        assert!(non_canonical.receive_values::<Fr>(0).is_err());
+        assert!(non_canonical.check_eof().is_err());
     }
 }
