@@ -119,14 +119,16 @@ pub trait MaskedGroupOpening<F: Field> {
 
     /// The pad-layout replay of [`Self::verify_masked`], over a counting
     /// view: it counts the masked messages' pads while reading from a finite
-    /// zero-filled `transcript` buffer. It still runs the opening's public
-    /// structural and affine checks, so malformed inputs or mismatched public
-    /// coefficients are rejected rather than ignored.
+    /// zero-filled `transcript` buffer, then creates an [`OperandShapeDomain`]
+    /// starting at `view.used()`, allocates the masked levels' auxiliary slots
+    /// and records their product operands, and returns the populated domain.
     ///
-    /// The returned `Self::Prefix` is for layout derivation
-    /// ([`Self::prefix_shape`]) only and skips proof-dependent checks; never
-    /// pass a counting prefix to [`Self::append_prefix_rows`] or
-    /// [`Self::verify_tail`] when verifying a real proof.
+    /// Unlike [`Self::verify_masked`], this method skips proof-dependent checks
+    /// and returns only [`OperandShapeDomain`] rather than [`Self::Prefix`], so
+    /// a counting replay cannot be passed to [`Self::append_prefix_rows`] or
+    /// [`Self::verify_tail`]. It still runs the opening's public structural and
+    /// affine checks, so malformed inputs or mismatched public coefficients are
+    /// rejected rather than ignored.
     ///
     /// # Errors
     ///
@@ -135,35 +137,22 @@ pub trait MaskedGroupOpening<F: Field> {
     /// `transcript` poisoned and `view` partly advanced, so callers retrying
     /// with a larger zero-filled buffer must construct a fresh transcript,
     /// restore `view` to the original pad offset, and cap the growth so
-    /// deterministic rejections terminate. Any other [`ZkError`] if the replay
-    /// cannot run the shape.
+    /// deterministic rejections terminate. [`ZkError::InvalidRelation`] if a
+    /// product's left factor ([`ProductPair::x`](super::ProductPair::x)) is not
+    /// a single masked slot under [`OperandRule::MaskedSlot`](super::OperandRule::MaskedSlot),
+    /// [`ZkError::PadsExhausted`] if auxiliary-slot allocation overflows
+    /// `usize`, or any other [`ZkError`] if the replay cannot run the shape.
     fn count_masked(
         shape: &Self::Shape,
         groups: Vec<MaskedGroupClaim<F, Self::GroupCommitment>>,
         view: &mut CommittedPadsView<()>,
         transcript: &mut VerifierState<'_, Self::Sponge>,
-    ) -> Result<Self::Prefix, ZkError>;
-
-    /// Allocates the masked levels' auxiliary slots and records their
-    /// product operands in `shape_domain`.
-    ///
-    /// # Errors
-    ///
-    /// [`ZkError::InvalidRelation`] if a product's left factor
-    /// ([`ProductPair::x`](super::ProductPair::x)) is not a single masked slot
-    /// under [`OperandRule::MaskedSlot`](super::OperandRule::MaskedSlot), or
-    /// [`ZkError::PadsExhausted`] if auxiliary-slot allocation overflows
-    /// `usize`.
-    fn prefix_shape(
-        prefix: &Self::Prefix,
-        shape_domain: &mut OperandShapeDomain,
-    ) -> Result<(), ZkError>;
+    ) -> Result<OperandShapeDomain, ZkError>;
 
     /// Appends the masked levels' rows over `masked_auxiliary`, their leading
     /// subrange of the auxiliary block (in a mixed opening Jolt owns the
-    /// suffix), and the cut row. For real proof verification, `prefix` must
-    /// come from [`Self::verify_masked`] on that proof's transcript (never
-    /// from [`Self::count_masked`]).
+    /// suffix), and the cut row. `prefix` comes from [`Self::verify_masked`] on
+    /// this proof's transcript.
     ///
     /// # Errors
     ///
@@ -180,8 +169,8 @@ pub trait MaskedGroupOpening<F: Field> {
 
     /// Verifies the Σ-protocol and the response proof of `relation` over the
     /// finished masked session's committed pads and the prefix's residual
-    /// claim. `prefix` must come from [`Self::verify_masked`] on that same
-    /// proof's transcript (never from [`Self::count_masked`]).
+    /// claim. `prefix` comes from [`Self::verify_masked`] on that same proof's
+    /// transcript.
     ///
     /// Requiring [`FinishedMaskedSession`] guarantees that
     /// [`MaskedSession::finish`](super::MaskedSession::finish) verified pad

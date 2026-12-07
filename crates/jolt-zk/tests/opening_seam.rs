@@ -22,12 +22,14 @@ const WORD_LEN: usize = 32;
 
 struct StubOpening;
 
+struct VerifiedPrefix;
+
 impl MaskedGroupOpening<Fr> for StubOpening {
     type Sponge = Blake2b512;
     type Setup = ();
     type GroupCommitment = ();
     type Shape = usize;
-    type Prefix = ();
+    type Prefix = VerifiedPrefix;
 
     fn shape(_setup: &Self::Setup, groups: &MaskedOpeningShape) -> Result<Self::Shape, ZkError> {
         Ok(groups.num_polys)
@@ -55,23 +57,16 @@ impl MaskedGroupOpening<Fr> for StubOpening {
         _pads: &mut CommittedPadsView<P>,
         _transcript: &mut VerifierState<'_, Self::Sponge>,
     ) -> Result<Self::Prefix, ZkError> {
-        Ok(())
+        Ok(VerifiedPrefix)
     }
 
     fn count_masked(
         _shape: &Self::Shape,
         _groups: Vec<MaskedGroupClaim<Fr, Self::GroupCommitment>>,
-        _view: &mut CommittedPadsView<()>,
+        view: &mut CommittedPadsView<()>,
         _transcript: &mut VerifierState<'_, Self::Sponge>,
-    ) -> Result<Self::Prefix, ZkError> {
-        Ok(())
-    }
-
-    fn prefix_shape(
-        _prefix: &Self::Prefix,
-        _shape_domain: &mut OperandShapeDomain,
-    ) -> Result<(), ZkError> {
-        Ok(())
+    ) -> Result<OperandShapeDomain, ZkError> {
+        Ok(OperandShapeDomain::new(view.used()))
     }
 
     fn append_prefix_rows(
@@ -152,19 +147,36 @@ fn external_opening_transfers_pad_payload_without_duplicate_absorb() {
 
     let zero_layout = PadLayout::new(0, 0).unwrap();
     let empty_messages = MaskedMessages::<Fr>::default();
+    let mut counting_view = CommittedPadsView::counting();
+    let mut counting_transcript =
+        verifier_transcript::<Blake2b512>(&PROTOCOL, &BytesMsg(LABEL), &[]);
+    let counted_domain =
+        StubOpening::count_masked(&2, Vec::new(), &mut counting_view, &mut counting_transcript)
+            .unwrap();
+    assert_eq!(counted_domain.layout().unwrap(), zero_layout);
+
     let mut verifier_tail =
         verifier_transcript::<Blake2b512>(&PROTOCOL, &BytesMsg(LABEL), prover.narg_string());
-    let tail_view = StubOpening::receive_pads(
+    let mut tail_view = StubOpening::receive_pads(
         &payload.payload.len(),
         zero_layout.clone(),
         &mut verifier_tail,
     )
     .unwrap();
+    let prefix =
+        StubOpening::verify_masked(&2, Vec::new(), &mut tail_view, &mut verifier_tail).unwrap();
     let finished = MaskedSession::new(tail_view, MaskedReader::new(&empty_messages))
         .finish()
         .unwrap();
     let matching_relation = ResidualRelation::new(zero_layout, 0);
-    StubOpening::verify_tail(&2, &(), &matching_relation, &finished, &mut verifier_tail).unwrap();
+    StubOpening::verify_tail(
+        &2,
+        &prefix,
+        &matching_relation,
+        &finished,
+        &mut verifier_tail,
+    )
+    .unwrap();
 }
 
 #[test]
