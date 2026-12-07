@@ -500,6 +500,13 @@ mod opening_family_tests {
                 callback_alias: C,
             }
 
+            #[derive(Debug, PartialEq, Eq, OutputClaims)]
+            #[relation(SpartanOuter)]
+            struct NeighborUnderAmbientAlias<C> {
+                #[opening(PC)]
+                pc: C,
+            }
+
             let aliased = PayloadAliases {
                 type_alias: Fr::from_u64(8),
                 callback_alias: Fr::from_u64(9),
@@ -508,6 +515,17 @@ mod opening_family_tests {
             .unwrap();
             assert_eq!(aliased.type_alias, (store_id, Fr::from_u64(8)));
             assert_eq!(aliased.callback_alias, (load_id, Fr::from_u64(9)));
+
+            let pc_id = JoltOpeningId::virtual_polynomial(
+                JoltVirtualPolynomial::PC,
+                JoltRelationId::SpartanOuter,
+            );
+            let neighbor = NeighborUnderAmbientAlias {
+                pc: Fr::from_u64(10),
+            }
+            .try_map_cells(&mut |id, value| Ok::<_, ()>((*id, *value)))
+            .unwrap();
+            assert_eq!(neighbor.pc, (pc_id, Fr::from_u64(10)));
         }
     }
 }

@@ -264,23 +264,30 @@ fn named_fields(data: &Data, span: Span) -> Result<Vec<Field>> {
     }
 }
 
-/// A claim struct must have exactly one unbounded generic type parameter (the
-/// opening *cell*, conventionally `C`) and no lifetimes, consts, or
-/// where-clause: `#[derive(OutputClaims)]` instantiates it at `F` (value form),
-/// `Vec<F>` (point form), and unbounded `__A`/`__B` (`MapCells`), and
-/// `#[derive(InputClaims)]` enforces the same rule so both derives accept one
-/// struct shape. Errors clearly rather than emitting a wrongly instantiated
-/// impl.
-fn ensure_single_cell_generic(generics: &Generics) -> Result<()> {
+/// A claim struct must have exactly one generic type parameter (the opening
+/// *cell*, conventionally `C`) and no lifetimes, consts, or where-clause.
+/// `#[derive(OutputClaims)]` additionally requires `C` to be unbounded because
+/// it instantiates the carrier at arbitrary cell types `__A` and `__B` for
+/// `MapCells`; `#[derive(InputClaims)]` only instantiates at `F: JoltField`
+/// and `Vec<F>`, so inline bounds on `C` remain accepted there.
+fn ensure_single_cell_generic(generics: &Generics, require_unbounded: bool) -> Result<()> {
     match (
         generics.where_clause.as_ref(),
         generics.params.len(),
         generics.params.first(),
     ) {
-        (None, 1, Some(GenericParam::Type(type_param))) if type_param.bounds.is_empty() => Ok(()),
+        (None, 1, Some(GenericParam::Type(type_param)))
+            if !require_unbounded || type_param.bounds.is_empty() =>
+        {
+            Ok(())
+        }
+        _ if require_unbounded => Err(Error::new_spanned(
+            generics,
+            "OutputClaims requires exactly one unbounded generic type parameter and no where clause (the opening cell, e.g. `<C>`)",
+        )),
         _ => Err(Error::new_spanned(
             generics,
-            "OutputClaims/InputClaims require exactly one unbounded generic type parameter and no where clause (the opening cell, e.g. `<C>`)",
+            "InputClaims requires exactly one generic type parameter and no where clause (the opening cell, e.g. `<C>`)",
         )),
     }
 }
@@ -542,7 +549,7 @@ fn non_colliding_ident(base: &str, avoid: &mut BTreeSet<String>) -> Ident {
 
 fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
     let name = &input.ident;
-    ensure_single_cell_generic(&input.generics)?;
+    ensure_single_cell_generic(&input.generics, true)?;
     let namespace = parse_namespace(&input.attrs)?;
     let struct_relation = parse_struct_relation(&input.attrs)?;
     let fields = named_fields(&input.data, name.span())?;
@@ -714,18 +721,42 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
             }
         }
 
-        impl<#map_a, #map_b> ::jolt_claims::MapCells<#map_a, #map_b, #id_ty> for #name<#map_a> {
-            type Mapped = #name<#map_b>;
+        const _: () = {
+            // Shield the generated parameter and closure bindings from ambient
+            // unit-variant or constant imports in the caller's scope (e.g.
+            // `use Enum::Var as __jolt_map_f` on a neighboring carrier): a local
+            // `fn` item shadows value-namespace imports, and parameters/closures
+            // are allowed to shadow `fn` items while `#id` payloads stay
+            // resolved at call site (guaranteed disjoint by `avoid`).
+            #[expect(
+                dead_code,
+                reason = "shields generated MapCells parameter/closure bindings from ambient value imports"
+            )]
+            fn #map_f() {}
+            #[expect(
+                dead_code,
+                reason = "shields generated MapCells parameter/closure bindings from ambient value imports"
+            )]
+            fn #map_cell() {}
+            #[expect(
+                dead_code,
+                reason = "shields generated MapCells parameter/closure bindings from ambient value imports"
+            )]
+            fn #map_index() {}
 
-            fn try_map_cells<#map_e>(
-                &self,
-                #map_f: &mut impl ::core::ops::FnMut(&#id_ty, &#map_a) -> ::core::result::Result<#map_b, #map_e>,
-            ) -> ::core::result::Result<#name<#map_b>, #map_e> {
-                ::core::result::Result::Ok(#name {
-                    #(#map_fields)*
-                })
+            impl<#map_a, #map_b> ::jolt_claims::MapCells<#map_a, #map_b, #id_ty> for #name<#map_a> {
+                type Mapped = #name<#map_b>;
+
+                fn try_map_cells<#map_e>(
+                    &self,
+                    #map_f: &mut impl ::core::ops::FnMut(&#id_ty, &#map_a) -> ::core::result::Result<#map_b, #map_e>,
+                ) -> ::core::result::Result<#name<#map_b>, #map_e> {
+                    ::core::result::Result::Ok(#name {
+                        #(#map_fields)*
+                    })
+                }
             }
-        }
+        };
 
         impl<F: ::jolt_field::JoltField> #name<::std::vec::Vec<F>> {
             #from_shared_point
@@ -759,7 +790,7 @@ fn point_accessor(plan: &FieldPlan) -> TokenStream2 {
 
 fn expand_input(input: DeriveInput) -> Result<TokenStream2> {
     let name = &input.ident;
-    ensure_single_cell_generic(&input.generics)?;
+    ensure_single_cell_generic(&input.generics, false)?;
     let namespace = parse_namespace(&input.attrs)?;
     let fields = named_fields(&input.data, name.span())?;
     let plans = fields

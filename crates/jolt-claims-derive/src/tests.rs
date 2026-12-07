@@ -98,7 +98,7 @@ fn output_claims_rejects_extra_generics() {
                 other: D,
             }
         },
-        "OutputClaims/InputClaims require exactly one unbounded generic type parameter and no where clause (the opening cell, e.g. `<C>`)",
+        "OutputClaims requires exactly one unbounded generic type parameter and no where clause (the opening cell, e.g. `<C>`)",
     );
 }
 
@@ -115,7 +115,7 @@ fn output_claims_rejects_where_clauses() {
                 pc: C,
             }
         },
-        "OutputClaims/InputClaims require exactly one unbounded generic type parameter and no where clause (the opening cell, e.g. `<C>`)",
+        "OutputClaims requires exactly one unbounded generic type parameter and no where clause (the opening cell, e.g. `<C>`)",
     );
 }
 
@@ -129,8 +129,20 @@ fn output_claims_rejects_bounded_cell_param() {
                 pc: C,
             }
         },
-        "OutputClaims/InputClaims require exactly one unbounded generic type parameter and no where clause (the opening cell, e.g. `<C>`)",
+        "OutputClaims requires exactly one unbounded generic type parameter and no where clause (the opening cell, e.g. `<C>`)",
     );
+}
+
+#[test]
+fn input_claims_accepts_bounded_cell_param() {
+    let tokens = expand_input(parse_quote! {
+        struct Consumed<C: Clone> {
+            #[opening(PC, from = SpartanOuter)]
+            pc: C,
+        }
+    })
+    .expect("InputClaims should keep accepting inline bounds on its cell parameter");
+    assert!(tokens.to_string().contains("InputClaims"));
 }
 
 #[test]
