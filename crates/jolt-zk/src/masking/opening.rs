@@ -23,8 +23,9 @@ pub struct PadPayload<F> {
 /// One committed group's claims as a masked opening states them: the
 /// commitment, the opening point (in the caller's order), and one affine form
 /// over the pads per member, in the group's member order. The forms are rows
-/// over pad slots, so a masked opening runs only after the pads and every
-/// slot its claims reference are committed and sent.
+/// over pad slots, so a masked opening runs only after the pad commitment has
+/// been bound in the transcript and every slot its claims reference has had
+/// its masked value sent (while the secret pads remain private).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MaskedGroupClaim<F, C> {
     pub commitment: C,
@@ -168,11 +169,15 @@ pub trait MaskedGroupOpening<F: Field> {
     /// finished masked session's committed pads and the prefix's residual
     /// claim.
     ///
-    /// Requiring [`FinishedMaskedSession`] guarantees that the masked session
-    /// already verified pad and tape exhaustion. The caller still assembles
-    /// all prefix, cut, and Jolt rows in `relation`, and implementations must
-    /// reject a layout mismatch between `relation.layout` and
-    /// `session.pads().layout()` with [`ZkError::InvalidLayout`].
+    /// Requiring [`FinishedMaskedSession`] guarantees that
+    /// [`MaskedSession::finish`](super::MaskedSession::finish) verified pad
+    /// and reader exhaustion on the supplied reader; the verifier must build
+    /// and finish that session over **this proof's tape**
+    /// ([`MaskedReader::new`](super::MaskedReader::new), not a counting
+    /// [`MaskedReader::zeros`](super::MaskedReader::zeros) tape). The caller
+    /// still assembles all prefix, cut, and Jolt rows in `relation`, and
+    /// implementations must reject a layout mismatch between `relation.layout`
+    /// and `session.pads().layout()` with [`ZkError::InvalidLayout`].
     ///
     /// # Errors
     ///

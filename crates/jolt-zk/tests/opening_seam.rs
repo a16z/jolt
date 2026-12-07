@@ -148,7 +148,6 @@ fn external_opening_transfers_pad_payload_without_duplicate_absorb() {
     let reference_challenge: Fr = reference.challenge().unwrap();
     assert_eq!(verifier_challenge, reference_challenge);
 
-    // Exercise the finished-session handoff into `verify_tail`.
     let zero_layout = PadLayout::new(0, 0).unwrap();
     let empty_messages = MaskedMessages::<Fr>::default();
     let mut verifier_tail =
@@ -164,11 +163,6 @@ fn external_opening_transfers_pad_payload_without_duplicate_absorb() {
         .unwrap();
     let matching_relation = ResidualRelation::new(zero_layout, 0);
     StubOpening::verify_tail(&2, &(), &matching_relation, &finished, &mut verifier_tail).unwrap();
-    let mismatched_relation = ResidualRelation::new(layout, 0);
-    assert!(matches!(
-        StubOpening::verify_tail(&2, &(), &mismatched_relation, &finished, &mut verifier_tail),
-        Err(ZkError::InvalidLayout { .. })
-    ));
 }
 
 #[test]

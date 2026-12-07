@@ -466,7 +466,7 @@ term (2).
   `CommittedPadsView::take_ext` computes the per-coordinate pad span while the
   channel reads base-field slices, so callers decompose extension elements into
   base coordinates); Akita-side consumption and release checking of
-  `PadLayout::product_operand_pads` (already derived in first-use order by
+  `PadLayout::operand_pads` (already derived in first-use order by
   `OperandShapeDomain`; remaining work checks every masked `ProductPair`'s
-  operand pad against `product_operand_pads` in the staged Akita backend,
+  operand pad against `PadLayout::operand_pads` in the staged Akita backend,
   tracked in `LayerZero-Labs/akita#120`).

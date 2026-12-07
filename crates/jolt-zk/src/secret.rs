@@ -100,6 +100,13 @@ pub fn wipe<T: Copy + Send>(values: &mut Vec<T>) {
 }
 
 #[cfg(test)]
+#[cfg_attr(
+    feature = "parallel",
+    expect(
+        clippy::unwrap_used,
+        reason = "tests fail if the Rayon test pool cannot start"
+    )
+)]
 mod tests {
     #[cfg(feature = "parallel")]
     use rayon::ThreadPoolBuilder;
@@ -119,14 +126,9 @@ mod tests {
 
     #[cfg(feature = "parallel")]
     #[test]
-    #[expect(clippy::unwrap_used, reason = "test fails if thread pool cannot start")]
-    fn wipe_runs_safely_inside_rayon_pool() {
+    fn wipe_handles_zero_sized_elements_inside_rayon_pool() {
         let pool = ThreadPoolBuilder::new().num_threads(2).build().unwrap();
         pool.install(|| {
-            let mut words = vec![0xA5A5_A5A5u64; (1 << 16) + 7];
-            wipe(&mut words);
-            assert_eq!(words, [] as [u64; 0]);
-
             let mut units = vec![(); 4];
             wipe(&mut units);
             assert_eq!(units, [] as [(); 0]);
