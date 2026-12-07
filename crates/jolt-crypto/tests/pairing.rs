@@ -62,12 +62,17 @@ macro_rules! curve_pairing_tests {
 
                 let a = <$fr>::random(&mut rng);
                 let b = <$fr>::random(&mut rng);
+                let c = <$fr>::random(&mut rng);
+                let d = <$fr>::random(&mut rng);
 
                 let g1a = g1.scalar_mul(&a);
                 let g1b = g1.scalar_mul(&b);
+                let g2c = g2.scalar_mul(&c);
+                let g2d = g2.scalar_mul(&d);
+                assert_ne!(g2c, g2d);
 
-                let multi = <$curve>::multi_pairing(&[g1a, g1b], &[g2, g2]);
-                let sum = <$curve>::pairing(&g1a, &g2) + <$curve>::pairing(&g1b, &g2);
+                let multi = <$curve>::multi_pairing(&[g1a, g1b], &[g2c, g2d]);
+                let sum = <$curve>::pairing(&g1a, &g2c) + <$curve>::pairing(&g1b, &g2d);
 
                 assert_eq!(
                     multi, sum,
