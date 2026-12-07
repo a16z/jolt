@@ -156,37 +156,13 @@ pub trait VectorCommitment:
     where
         <Self::Field as WithAccumulator>::Accumulator: Accumulator<Element = Self::Field>,
     {
-        let row_count = point_len_to_basis_len(row_point.len())?;
-        validate_row_len(row_len, entry_point.len())?;
-        let max_len = row_count
-            .checked_mul(row_len)
-            .ok_or(VectorOpeningError::DimensionOverflow)?;
-        if flattened_rows.len() > max_len {
-            return Err(VectorOpeningError::FlattenedRowsTooLong {
-                max: max_len,
-                got: flattened_rows.len(),
-            });
-        }
-        if row_blindings.len() != row_count {
-            return Err(VectorOpeningError::RowBlindingsLengthMismatch {
-                expected: row_count,
-                got: row_blindings.len(),
-            });
-        }
-
-        let row_weights = EqPolynomial::new(row_point.to_vec()).evaluations();
-        let entry_weights = EqPolynomial::new(entry_point.to_vec()).evaluations();
-        let combined_vector = combine_rows(flattened_rows, row_len, &row_weights, max_len);
-        let combined_blinding = inner_product(row_blindings, &row_weights);
-
-        let evaluation = inner_product(&combined_vector, &entry_weights);
-        Ok((
-            VectorCommitmentOpening {
-                combined_vector,
-                combined_blinding,
-            },
-            evaluation,
-        ))
+        open_rows(
+            flattened_rows,
+            row_blindings,
+            row_len,
+            row_point,
+            entry_point,
+        )
     }
 
     /// Verifies a row-combined opening and returns the evaluation at `entry_point`.
@@ -337,6 +313,51 @@ pub trait HomomorphicCommitment<F: JoltField>: Clone + Default {
 /// (matrix columns from lattice SRS), or hash-based (Merkle params) schemes.
 pub trait DeriveSetup<Source> {
     fn derive(source: &Source, capacity: usize) -> Self;
+}
+
+/// Implements [`VectorCommitment::open_committed_rows`] for the default
+/// method and for overrides that check preconditions first.
+pub(crate) fn open_rows<F: JoltField>(
+    flattened_rows: &[F],
+    row_blindings: &[F],
+    row_len: usize,
+    row_point: &[F],
+    entry_point: &[F],
+) -> Result<(VectorCommitmentOpening<F>, F), VectorOpeningError>
+where
+    <F as WithAccumulator>::Accumulator: Accumulator<Element = F>,
+{
+    let row_count = point_len_to_basis_len(row_point.len())?;
+    validate_row_len(row_len, entry_point.len())?;
+    let max_len = row_count
+        .checked_mul(row_len)
+        .ok_or(VectorOpeningError::DimensionOverflow)?;
+    if flattened_rows.len() > max_len {
+        return Err(VectorOpeningError::FlattenedRowsTooLong {
+            max: max_len,
+            got: flattened_rows.len(),
+        });
+    }
+    if row_blindings.len() != row_count {
+        return Err(VectorOpeningError::RowBlindingsLengthMismatch {
+            expected: row_count,
+            got: row_blindings.len(),
+        });
+    }
+
+    let row_weights = EqPolynomial::new(row_point.to_vec()).evaluations();
+    let entry_weights = EqPolynomial::new(entry_point.to_vec()).evaluations();
+    let combined_vector = combine_rows(flattened_rows, row_len, &row_weights, max_len);
+    let combined_blinding = inner_product(row_blindings, &row_weights);
+
+    let evaluation = inner_product(&combined_vector, &entry_weights);
+    Ok((
+        VectorCommitmentOpening {
+            combined_vector,
+            combined_blinding,
+        },
+        evaluation,
+    ))
 }
 
 fn validate_row_len(row_len: usize, entry_point_len: usize) -> Result<(), VectorOpeningError> {

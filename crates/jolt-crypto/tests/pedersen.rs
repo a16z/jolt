@@ -1,11 +1,10 @@
 #[cfg(any(feature = "bn254", feature = "bls12-381"))]
 macro_rules! curve_pedersen_tests {
-    ($mod_name:ident, $curve:ty, $g1:ty, $fr:ty) => {
+    ($mod_name:ident, $curve:ty, $g1:ty, $fr:ty, $vc:ty) => {
         mod $mod_name {
             use super::*;
             use jolt_crypto::{
-                JoltGroup, PedersenSetup, TypedPedersen, VectorCommitment, VectorCommitmentOpening,
-                VectorOpeningError,
+                JoltGroup, PedersenSetup, VectorCommitment, VectorCommitmentOpening, VectorOpeningError,
             };
             use jolt_field::{Field, Ring};
             use jolt_poly::EqPolynomial;
@@ -57,7 +56,7 @@ macro_rules! curve_pedersen_tests {
                                 *row_entry = *value;
                             }
                         }
-                        TypedPedersen::<$g1, $fr>::commit(setup, &row, blinding)
+                        <$vc>::commit(setup, &row, blinding)
                     })
                     .collect()
             }
@@ -70,10 +69,10 @@ macro_rules! curve_pedersen_tests {
                 let values: Vec<$fr> = (0..4).map(|_| <$fr>::random(&mut rng)).collect();
                 let blinding = <$fr>::random(&mut rng);
 
-                let commitment = TypedPedersen::<$g1, $fr>::commit(&setup, &values, &blinding);
+                let commitment = <$vc>::commit(&setup, &values, &blinding);
 
                 let wrong_blinding = blinding + <$fr>::from_u64(1);
-                assert!(!TypedPedersen::<$g1, $fr>::verify(
+                assert!(!<$vc>::verify(
                     &setup,
                     &commitment,
                     &values,
@@ -91,12 +90,12 @@ macro_rules! curve_pedersen_tests {
                 let r1 = <$fr>::random(&mut rng);
                 let r2 = <$fr>::random(&mut rng);
 
-                let c1 = TypedPedersen::<$g1, $fr>::commit(&setup, &v1, &r1);
-                let c2 = TypedPedersen::<$g1, $fr>::commit(&setup, &v2, &r2);
+                let c1 = <$vc>::commit(&setup, &v1, &r1);
+                let c2 = <$vc>::commit(&setup, &v2, &r2);
 
                 let v_sum: Vec<$fr> = v1.iter().zip(v2.iter()).map(|(a, b)| *a + *b).collect();
                 let r_sum = r1 + r2;
-                let c_sum = TypedPedersen::<$g1, $fr>::commit(&setup, &v_sum, &r_sum);
+                let c_sum = <$vc>::commit(&setup, &v_sum, &r_sum);
 
                 assert_eq!(c1 + c2, c_sum, "Pedersen should be additively homomorphic");
             }
@@ -109,7 +108,7 @@ macro_rules! curve_pedersen_tests {
                 let values: Vec<$fr> = (0..2).map(|_| <$fr>::random(&mut rng)).collect();
                 let zero = <$fr>::from_u64(0);
 
-                let commitment = TypedPedersen::<$g1, $fr>::commit(&setup, &values, &zero);
+                let commitment = <$vc>::commit(&setup, &values, &zero);
                 let expected = <$g1>::msm(&setup.message_generators[..2], &values);
                 assert_eq!(commitment, expected);
             }
@@ -123,7 +122,7 @@ macro_rules! curve_pedersen_tests {
                 let values: Vec<$fr> = (0..3).map(|_| <$fr>::random(&mut rng)).collect();
                 let blinding = <$fr>::random(&mut rng);
 
-                let _ = TypedPedersen::<$g1, $fr>::commit(&setup, &values, &blinding);
+                let _ = <$vc>::commit(&setup, &values, &blinding);
             }
 
             #[test]
@@ -140,8 +139,8 @@ macro_rules! curve_pedersen_tests {
                 let values: Vec<$fr> = (0..3).map(|_| <$fr>::random(&mut rng)).collect();
                 let blinding = <$fr>::random(&mut rng);
 
-                let commitment = TypedPedersen::<$g1, $fr>::commit(&setup, &values, &blinding);
-                assert!(TypedPedersen::<$g1, $fr>::verify(
+                let commitment = <$vc>::commit(&setup, &values, &blinding);
+                assert!(<$vc>::verify(
                     &setup,
                     &commitment,
                     &values,
@@ -162,7 +161,7 @@ macro_rules! curve_pedersen_tests {
                 let row_commitments =
                     row_commitments(&setup, &flattened_rows, row_len, &row_blindings);
 
-                let (opening, opened_eval) = TypedPedersen::<$g1, $fr>::open_committed_rows(
+                let (opening, opened_eval) = <$vc>::open_committed_rows(
                     &flattened_rows,
                     &row_blindings,
                     row_len,
@@ -170,7 +169,7 @@ macro_rules! curve_pedersen_tests {
                     &entry_point,
                 )
                 .unwrap();
-                let verified_eval = TypedPedersen::<$g1, $fr>::verify_committed_rows(
+                let verified_eval = <$vc>::verify_committed_rows(
                     &setup,
                     &row_commitments,
                     &row_point,
@@ -191,13 +190,13 @@ macro_rules! curve_pedersen_tests {
                 let blinding = <$fr>::from_u64(17);
                 let flattened_rows = [value];
                 let row_blindings = [blinding];
-                let row_commitments = [TypedPedersen::<$g1, $fr>::commit(
+                let row_commitments = [<$vc>::commit(
                     &setup,
                     &flattened_rows,
                     &blinding,
                 )];
 
-                let (opening, opened_eval) = TypedPedersen::<$g1, $fr>::open_committed_rows(
+                let (opening, opened_eval) = <$vc>::open_committed_rows(
                     &flattened_rows,
                     &row_blindings,
                     1,
@@ -205,7 +204,7 @@ macro_rules! curve_pedersen_tests {
                     &[],
                 )
                 .unwrap();
-                let verified_eval = TypedPedersen::<$g1, $fr>::verify_committed_rows(
+                let verified_eval = <$vc>::verify_committed_rows(
                     &setup,
                     &row_commitments,
                     &[],
@@ -230,7 +229,7 @@ macro_rules! curve_pedersen_tests {
                 let row_blindings: Vec<$fr> = (0..4).map(|_| <$fr>::random(&mut rng)).collect();
                 let row_commitments =
                     row_commitments(&setup, &flattened_rows, row_len, &row_blindings);
-                let (mut opening, _) = TypedPedersen::<$g1, $fr>::open_committed_rows(
+                let (mut opening, _) = <$vc>::open_committed_rows(
                     &flattened_rows,
                     &row_blindings,
                     row_len,
@@ -240,7 +239,7 @@ macro_rules! curve_pedersen_tests {
                 .unwrap();
 
                 opening.combined_vector[0] += <$fr>::from_u64(1);
-                let err = TypedPedersen::<$g1, $fr>::verify_committed_rows(
+                let err = <$vc>::verify_committed_rows(
                     &setup,
                     &row_commitments,
                     &row_point,
@@ -264,7 +263,7 @@ macro_rules! curve_pedersen_tests {
                 let mut row_commitments =
                     row_commitments(&setup, &flattened_rows, row_len, &row_blindings);
                 row_commitments[0] = row_commitments[1];
-                let (opening, _) = TypedPedersen::<$g1, $fr>::open_committed_rows(
+                let (opening, _) = <$vc>::open_committed_rows(
                     &flattened_rows,
                     &row_blindings,
                     row_len,
@@ -273,7 +272,7 @@ macro_rules! curve_pedersen_tests {
                 )
                 .unwrap();
 
-                let err = TypedPedersen::<$g1, $fr>::verify_committed_rows(
+                let err = <$vc>::verify_committed_rows(
                     &setup,
                     &row_commitments,
                     &row_point,
@@ -291,7 +290,7 @@ macro_rules! curve_pedersen_tests {
                 let flattened_rows = vec![<$fr>::from_u64(1); 16];
                 let row_blindings = vec![<$fr>::from_u64(9); 4];
 
-                let err = TypedPedersen::<$g1, $fr>::open_committed_rows(
+                let err = <$vc>::open_committed_rows(
                     &flattened_rows,
                     &row_blindings,
                     0,
@@ -301,7 +300,7 @@ macro_rules! curve_pedersen_tests {
                 .unwrap_err();
                 assert!(matches!(err, VectorOpeningError::RowLenZero));
 
-                let err = TypedPedersen::<$g1, $fr>::open_committed_rows(
+                let err = <$vc>::open_committed_rows(
                     &flattened_rows,
                     &row_blindings,
                     3,
@@ -314,7 +313,7 @@ macro_rules! curve_pedersen_tests {
                     VectorOpeningError::RowLenNotPowerOfTwo { row_len: 3 }
                 ));
 
-                let err = TypedPedersen::<$g1, $fr>::open_committed_rows(
+                let err = <$vc>::open_committed_rows(
                     &flattened_rows,
                     &row_blindings,
                     4,
@@ -330,7 +329,7 @@ macro_rules! curve_pedersen_tests {
                     }
                 ));
 
-                let err = TypedPedersen::<$g1, $fr>::open_committed_rows(
+                let err = <$vc>::open_committed_rows(
                     &flattened_rows,
                     &row_blindings[..3],
                     4,
@@ -346,7 +345,7 @@ macro_rules! curve_pedersen_tests {
                     }
                 ));
 
-                let err = TypedPedersen::<$g1, $fr>::open_committed_rows(
+                let err = <$vc>::open_committed_rows(
                     &[<$fr>::from_u64(1); 17],
                     &row_blindings,
                     4,
@@ -359,7 +358,7 @@ macro_rules! curve_pedersen_tests {
                     VectorOpeningError::FlattenedRowsTooLong { max: 16, got: 17 }
                 ));
 
-                let err = TypedPedersen::<$g1, $fr>::open_committed_rows(
+                let err = <$vc>::open_committed_rows(
                     &flattened_rows,
                     &row_blindings,
                     4,
@@ -384,7 +383,7 @@ macro_rules! curve_pedersen_tests {
                     combined_blinding: <$fr>::from_u64(9),
                 };
 
-                let err = TypedPedersen::<$g1, $fr>::verify_committed_rows(
+                let err = <$vc>::verify_committed_rows(
                     &setup,
                     &row_commitments,
                     &row_point,
@@ -401,7 +400,7 @@ macro_rules! curve_pedersen_tests {
                 ));
 
                 let row_commitments = vec![<$g1>::identity(); 4];
-                let err = TypedPedersen::<$g1, $fr>::verify_committed_rows(
+                let err = <$vc>::verify_committed_rows(
                     &setup,
                     &row_commitments,
                     &row_point,
@@ -421,19 +420,30 @@ macro_rules! curve_pedersen_tests {
     };
 }
 
+#[cfg(any(feature = "bn254", feature = "bls12-381"))]
+use jolt_crypto::TypedPedersen;
+
 #[cfg(feature = "bn254")]
-use jolt_crypto::{Bn254, Bn254G1};
+use jolt_crypto::{Bn254, Bn254G1, Pedersen};
 #[cfg(feature = "bn254")]
 use jolt_field::Fr;
 #[cfg(feature = "bn254")]
-curve_pedersen_tests!(bn254, Bn254, Bn254G1, Fr);
+curve_pedersen_tests!(bn254, Bn254, Bn254G1, Fr, TypedPedersen<Bn254G1, Fr>);
+#[cfg(feature = "bn254")]
+curve_pedersen_tests!(bn254_legacy, Bn254, Bn254G1, Fr, Pedersen<Bn254G1>);
 
 #[cfg(feature = "bls12-381")]
 use jolt_crypto::{Bls12381, Bls12381G1};
 #[cfg(feature = "bls12-381")]
 use jolt_field::Bls12381Fr;
 #[cfg(feature = "bls12-381")]
-curve_pedersen_tests!(bls12_381, Bls12381, Bls12381G1, Bls12381Fr);
+curve_pedersen_tests!(
+    bls12_381,
+    Bls12381,
+    Bls12381G1,
+    Bls12381Fr,
+    TypedPedersen<Bls12381G1, Bls12381Fr>
+);
 
 #[cfg(feature = "bn254")]
 mod legacy_pedersen {
@@ -462,5 +472,71 @@ mod legacy_pedersen {
             .zip(&values)
             .fold(h.scalar_mul(&blinding), |acc, (g, v)| acc + g.scalar_mul(v));
         assert_eq!(legacy_pedersen(&setup, &values, &blinding), expected);
+    }
+}
+
+// `Pedersen<G>` fixes BN254 `Fr` scalars, which wrap at the wrong modulus in
+// a BLS12-381 group, so every entry point must refuse those groups instead of
+// committing or rejecting honest openings with `CommitmentMismatch`.
+#[cfg(all(feature = "bn254", feature = "bls12-381"))]
+mod legacy_pedersen_rejects_bls12_381 {
+    use std::panic::{catch_unwind, UnwindSafe};
+
+    use jolt_crypto::{
+        Bls12381, Bls12381G1, Bls12381G2, Bls12381GT, JoltGroup, PairingGroup, Pedersen,
+        PedersenSetup, VectorCommitment, VectorCommitmentOpening,
+    };
+    use jolt_field::{Fr, Ring};
+
+    fn assert_rejects<R>(entry_point: &str, call: impl FnOnce() -> R + UnwindSafe) {
+        let result = catch_unwind(call).map(drop);
+        assert!(result.is_err(), "{entry_point} accepted a BLS12-381 group");
+        let Err(payload) = result else { return };
+        let message = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or_default();
+        assert!(
+            message.contains("use TypedPedersen"),
+            "{entry_point} panicked with {message:?}"
+        );
+    }
+
+    fn assert_every_entry_point_rejects<G: JoltGroup + std::panic::RefUnwindSafe>(
+        setup: &PedersenSetup<G>,
+    ) {
+        let one = Fr::from_u64(1);
+        let opening = VectorCommitmentOpening {
+            combined_vector: vec![one],
+            combined_blinding: one,
+        };
+        assert_rejects("capacity", || Pedersen::<G>::capacity(setup));
+        assert_rejects("commit", || Pedersen::<G>::commit(setup, &[one], &one));
+        assert_rejects("verify", || {
+            Pedersen::<G>::verify(setup, &setup.blinding_generator, &[one], &one)
+        });
+        assert_rejects("open_committed_rows", || {
+            Pedersen::<G>::open_committed_rows(&[one], &[one], 1, &[], &[])
+        });
+        assert_rejects("verify_committed_rows", || {
+            Pedersen::<G>::verify_committed_rows(
+                setup,
+                &[setup.blinding_generator],
+                &[],
+                &[],
+                &opening,
+            )
+        });
+    }
+
+    #[test]
+    fn every_entry_point_panics_for_bls12_381_groups() {
+        let g1 = Bls12381::g1_generator();
+        let g2 = Bls12381::g2_generator();
+        let gt = Bls12381::pairing(&g1, &g2);
+        assert_every_entry_point_rejects::<Bls12381G1>(&PedersenSetup::new(vec![g1], g1));
+        assert_every_entry_point_rejects::<Bls12381G2>(&PedersenSetup::new(vec![g2], g2));
+        assert_every_entry_point_rejects::<Bls12381GT>(&PedersenSetup::new(vec![gt], gt));
     }
 }

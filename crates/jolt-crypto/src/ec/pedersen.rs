@@ -1,11 +1,13 @@
 use std::marker::PhantomData;
 
-#[cfg(feature = "bn254")]
-use jolt_field::Fr;
 use jolt_field::JoltField;
+#[cfg(feature = "bn254")]
+use jolt_field::{Accumulator, Fr, WithAccumulator};
 use serde::{Deserialize, Serialize};
 
 use super::group::{GroupScalarField, JoltGroup};
+#[cfg(feature = "bn254")]
+use crate::commitment::{open_rows, VectorCommitmentOpening, VectorOpeningError};
 use crate::commitment::{Commitment, VectorCommitment};
 
 const EMPTY_GENERATORS_MSG: &str = "Pedersen setup requires at least one message generator";
@@ -17,7 +19,13 @@ const EMPTY_GENERATORS_MSG: &str = "Pedersen setup requires at least one message
 ///
 /// This provides a blanket `VectorCommitment` implementation for any group
 /// that implements `JoltGroup`, so concrete backends inherit Pedersen
-/// commitments. Use [`TypedPedersen`] to pick another scalar field.
+/// commitments.
+///
+/// Only groups whose order is the BN254 scalar field modulus give a sound
+/// commitment. In a BLS12-381 group, BN254 `Fr` scalars wrap at the wrong
+/// modulus, which breaks linearity, so every `VectorCommitment` entry point
+/// panics for `Bls12381G1`, `Bls12381G2` and `Bls12381GT`. BLS12-381 callers
+/// use [`TypedPedersen`], e.g. `TypedPedersen<Bls12381G1, Bls12381Fr>`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(bound = "")]
 pub struct Pedersen<G: JoltGroup> {
@@ -92,6 +100,27 @@ impl<'de, G: JoltGroup> Deserialize<'de> for PedersenSetup<G> {
     }
 }
 
+/// Rejects the BLS12-381 wrappers, whose order differs from BN254 `Fr`'s
+/// modulus. `TypeId` comparison folds to a constant per monomorphization.
+#[cfg(feature = "bn254")]
+#[inline(always)]
+fn assert_legacy_bn254_group<G: JoltGroup>() {
+    #[cfg(feature = "bls12-381")]
+    {
+        use std::any::TypeId;
+
+        use crate::{Bls12381G1, Bls12381G2, Bls12381GT};
+
+        let group = TypeId::of::<G>();
+        assert!(
+            group != TypeId::of::<Bls12381G1>()
+                && group != TypeId::of::<Bls12381G2>()
+                && group != TypeId::of::<Bls12381GT>(),
+            "Pedersen<G> commits BN254 Fr scalars; use TypedPedersen<G, Bls12381Fr> for BLS12-381 groups",
+        );
+    }
+}
+
 fn pedersen_capacity<G: JoltGroup>(setup: &PedersenSetup<G>) -> usize {
     setup.message_generators.len()
 }
@@ -161,6 +190,12 @@ impl<G: JoltGroup> Commitment for Pedersen<G> {
     type Output = G;
 }
 
+/// BN254 `Fr` scalars over any `JoltGroup`; see [`Pedersen`].
+///
+/// # Panics
+///
+/// Every method panics when `G` is `Bls12381G1`, `Bls12381G2` or
+/// `Bls12381GT`; use `TypedPedersen<G, Bls12381Fr>` for those groups.
 #[cfg(feature = "bn254")]
 impl<G: JoltGroup> VectorCommitment for Pedersen<G> {
     type Field = Fr;
@@ -168,6 +203,7 @@ impl<G: JoltGroup> VectorCommitment for Pedersen<G> {
 
     #[inline]
     fn capacity(setup: &Self::Setup) -> usize {
+        assert_legacy_bn254_group::<G>();
         pedersen_capacity(setup)
     }
 
@@ -175,13 +211,36 @@ impl<G: JoltGroup> VectorCommitment for Pedersen<G> {
     ///
     /// # Panics
     ///
-    /// Panics if `values.len() > Self::capacity(setup)`.
+    /// Panics if `values.len() > Self::capacity(setup)` or `G` is a
+    /// BLS12-381 group.
     #[inline]
     fn commit(setup: &Self::Setup, values: &[Fr], blinding: &Fr) -> G {
+        assert_legacy_bn254_group::<G>();
         pedersen_commit(setup, values, blinding)
     }
 
     fn verify(setup: &Self::Setup, commitment: &G, values: &[Fr], blinding: &Fr) -> bool {
+        assert_legacy_bn254_group::<G>();
         pedersen_verify(setup, commitment, values, blinding)
+    }
+
+    fn open_committed_rows(
+        flattened_rows: &[Fr],
+        row_blindings: &[Fr],
+        row_len: usize,
+        row_point: &[Fr],
+        entry_point: &[Fr],
+    ) -> Result<(VectorCommitmentOpening<Fr>, Fr), VectorOpeningError>
+    where
+        <Fr as WithAccumulator>::Accumulator: Accumulator<Element = Fr>,
+    {
+        assert_legacy_bn254_group::<G>();
+        open_rows(
+            flattened_rows,
+            row_blindings,
+            row_len,
+            row_point,
+            entry_point,
+        )
     }
 }

@@ -52,7 +52,7 @@ mod tests {
     }
 
     #[test]
-    fn deserialize_rejects_on_curve_non_subgroup_point() {
+    fn deserialize_checks_subgroup_only_when_validating() {
         let mut rng = ChaCha20Rng::seed_from_u64(29);
         let point = loop {
             let x = Fq2::rand(&mut rng);
@@ -72,6 +72,15 @@ mod tests {
         let mut uncompressed = Vec::new();
         point.serialize_uncompressed(&mut uncompressed).unwrap();
         assert!(Bls12381G2::deserialize_uncompressed(&uncompressed[..]).is_err());
+
+        // The unchecked decoders check only the curve equation, leaving
+        // subgroup membership to `Valid::check`.
+        let decoded = Bls12381G2::deserialize_compressed_unchecked(&compressed[..]).unwrap();
+        assert_eq!(decoded, Bls12381G2::from(G2Projective::from(point)));
+        assert!(decoded.check().is_err());
+        let decoded = Bls12381G2::deserialize_uncompressed_unchecked(&uncompressed[..]).unwrap();
+        assert_eq!(decoded, Bls12381G2::from(G2Projective::from(point)));
+        assert!(decoded.check().is_err());
     }
 
     #[test]

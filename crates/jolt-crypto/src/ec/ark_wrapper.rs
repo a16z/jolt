@@ -2,7 +2,7 @@
 
 use ark_ec::short_weierstrass::{Affine, Bucket, Projective, SWCurveConfig};
 use ark_ec::{AffineRepr, CurveGroup, VariableBaseMSM};
-use ark_ff::{serial_batch_inversion_and_mul, BigInteger, Field, PrimeField, Zero};
+use ark_ff::{serial_batch_inversion_and_mul, BigInteger, Field, One, PrimeField, Zero};
 use jolt_field::JoltField;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
@@ -87,15 +87,14 @@ pub(crate) fn ark_scalar_mul<P: CurveGroup>(point: &P, scalar: P::ScalarField) -
     *point * scalar
 }
 
-/// Smallest batch that [`unit_scalar_msm`] and [`normalize`] split across
+/// Smallest batch that the small-scalar MSMs and [`normalize`] split across
 /// rayon threads (as `normalize_batch` does with `ark-ec/parallel`); below it
 /// the dispatch overhead exceeds the work it spreads.
-#[cfg_attr(not(feature = "parallel"), expect(dead_code))]
 const PARALLEL_MIN_LEN: usize = 1 << 10;
 
 /// Converts Jacobian points to affine with one batched inversion, serially
 /// below [`PARALLEL_MIN_LEN`] points.
-pub(crate) fn normalize<C: SWCurveConfig>(points: &[Projective<C>]) -> Vec<Affine<C>> {
+fn normalize<C: SWCurveConfig>(points: &[Projective<C>]) -> Vec<Affine<C>> {
     #[cfg(feature = "parallel")]
     if points.len() >= PARALLEL_MIN_LEN {
         return Projective::normalize_batch(points);
@@ -116,48 +115,124 @@ pub(crate) fn normalize<C: SWCurveConfig>(points: &[Projective<C>]) -> Vec<Affin
         .collect()
 }
 
-/// Computes `Σᵢ scalars[i] · to_affine(&bases[i])` when every scalar is the
-/// canonical integer of 0, 1 or -1, with one mixed addition per nonzero term.
+/// Affine form of a point whose `Z` is 0 or 1, without an inversion.
+#[inline(always)]
+fn trivial_z_affine<C: SWCurveConfig>(point: &Projective<C>) -> Affine<C> {
+    if point.z.is_zero() {
+        Affine::identity()
+    } else {
+        Affine::new_unchecked(point.x, point.y)
+    }
+}
+
+/// Affine forms of `points`, skipping the inversion when every `Z` is 0 or 1
+/// (identities and points built from affine ones, e.g. SRS points).
+fn to_affines<C: SWCurveConfig>(points: &[Projective<C>], trivial_z: bool) -> Vec<Affine<C>> {
+    if trivial_z {
+        points.iter().map(trivial_z_affine).collect()
+    } else {
+        normalize(points)
+    }
+}
+
+/// A scalar whose canonical integer `s` has `s < 2^64` or `MODULUS - s < 2^64`,
+/// as a sign and a magnitude.
+#[derive(Clone, Copy)]
+pub(crate) struct SmallScalar {
+    negative: bool,
+    magnitude: u64,
+}
+
+impl SmallScalar {
+    /// Returns `None` when neither `scalar` nor `modulus - scalar` fits in 64 bits.
+    #[inline]
+    fn new<B: BigInteger>(scalar: &B, modulus: &B) -> Option<Self> {
+        let fits = |value: &B| {
+            let (low, high) = value.as_ref().split_first()?;
+            high.iter().all(|&limb| limb == 0).then_some(*low)
+        };
+        if let Some(magnitude) = fits(scalar) {
+            return Some(Self {
+                negative: false,
+                magnitude,
+            });
+        }
+        let mut negated = *modulus;
+        // `scalar` is canonical (below `modulus`), so this cannot borrow.
+        let _ = negated.sub_with_borrow(scalar);
+        fits(&negated).map(|magnitude| Self {
+            negative: true,
+            magnitude,
+        })
+    }
+}
+
+/// Converts every scalar to a [`SmallScalar`], or returns `None` at the first
+/// scalar wider than 64 bits in both signs.
+fn small_scalars<F: JoltField, ArkFr: PrimeField>(scalars: &[F]) -> Option<Vec<SmallScalar>> {
+    scalars
+        .iter()
+        .map(|s| SmallScalar::new(&field_to_ark_bigint::<F, ArkFr>(s), &ArkFr::MODULUS))
+        .collect()
+}
+
+/// Batch MSM `Σᵢ scalars[i] · bases[i]` for two or more terms.
 ///
-/// This replaces arkworks' `msm_bigint` on these inputs, which sorts the
-/// scalars by width class and allocates per-class base and scalar vectors
-/// before reaching the same additions.
+/// Scalars whose signed magnitude fits in 64 bits skip arkworks'
+/// `msm_bigint`, which sorts the scalars by width class with rayon and
+/// allocates per-class base and scalar vectors on every call, and Straus,
+/// whose 4-bit windows scan the full scalar width.
+pub(crate) fn msm<C: SWCurveConfig, F: JoltField>(
+    bases: &[Projective<C>],
+    scalars: &[F],
+) -> Projective<C> {
+    let trivial_z = bases.iter().all(|b| b.z.is_one() || b.z.is_zero());
+    if let Some(small) = small_scalars::<F, C::ScalarField>(scalars) {
+        let width = small.iter().fold(0, |acc, s| acc | s.magnitude);
+        return match width.bit_width() {
+            0 => Projective::zero(),
+            1 if trivial_z => unit_scalar_msm(bases, &small, trivial_z_affine),
+            1 => unit_scalar_msm(&normalize(bases), &small, |a: &Affine<C>| *a),
+            2..=8 => signed_narrow_msm::<C, u8>(bases, &small, trivial_z, width.bit_width()),
+            9..=16 => signed_narrow_msm::<C, u16>(bases, &small, trivial_z, width.bit_width()),
+            17..=32 => signed_narrow_msm::<C, u32>(bases, &small, trivial_z, width.bit_width()),
+            _ => signed_narrow_msm::<C, u64>(bases, &small, trivial_z, width.bit_width()),
+        };
+    }
+    let bigints: Vec<_> = scalars
+        .iter()
+        .map(field_to_ark_bigint::<F, C::ScalarField>)
+        .collect();
+    if prefers_straus(bases) {
+        return straus_msm(bases, &bigints);
+    }
+    Projective::msm_bigint(&to_affines(bases, trivial_z), &bigints)
+}
+
+/// Computes `Σᵢ scalars[i] · to_affine(&bases[i])` when every scalar is 0, 1
+/// or -1, with one mixed addition per nonzero term.
 ///
-/// Callers must check that every scalar is 0, 1 or `MODULUS - 1`: any other
-/// nonzero scalar is treated as -1.
-pub(crate) fn unit_scalar_msm<P, B, A>(
+/// The caller checks that every magnitude is at most 1; a larger one is
+/// treated as 1.
+fn unit_scalar_msm<C: SWCurveConfig, B: Sync>(
     bases: &[B],
-    scalars: &[<P::ScalarField as PrimeField>::BigInt],
-    to_affine: impl Fn(&B) -> A + Sync,
-) -> P
-where
-    P: VariableBaseMSM<MulBase = A>,
-    A: AffineRepr,
-    B: Sync,
-{
-    let one = P::ScalarField::ONE.into_bigint();
-    let sum = |bases: &[B], scalars: &[<P::ScalarField as PrimeField>::BigInt]| {
-        let mut acc = P::ZERO_BUCKET;
+    scalars: &[SmallScalar],
+    to_affine: impl Fn(&B) -> Affine<C> + Sync,
+) -> Projective<C> {
+    let sum = |bases: &[B], scalars: &[SmallScalar]| {
+        let mut acc = Bucket::<C>::ZERO;
         for (base, scalar) in bases.iter().zip(scalars) {
-            if scalar.is_zero() {
+            if scalar.magnitude == 0 {
                 continue;
             }
             let base = to_affine(base);
             if base.is_zero() {
                 continue;
             }
-            if *scalar == one {
-                acc += &base;
-            } else {
-                debug_assert!(
-                    {
-                        let mut minus_one = P::ScalarField::MODULUS;
-                        let _ = minus_one.sub_with_borrow(&one);
-                        *scalar == minus_one
-                    },
-                    "unit_scalar_msm: scalar outside {{-1, 0, 1}}"
-                );
+            if scalar.negative {
                 acc -= &base;
+            } else {
+                acc += &base;
             }
         }
         acc
@@ -173,7 +248,7 @@ where
             .zip(scalars.par_chunks(chunk_len))
             .map(|(bases, scalars)| sum(bases, scalars))
             .reduce(
-                || P::ZERO_BUCKET,
+                || Bucket::<C>::ZERO,
                 |mut lhs, rhs| {
                     lhs += &rhs;
                     lhs
@@ -184,6 +259,131 @@ where
     sum(bases, scalars).into()
 }
 
+/// Unsigned scalar width with an arkworks small-scalar MSM.
+trait NarrowScalar: Copy + Into<u64> {
+    /// `magnitude` as `Self`; callers check it fits.
+    fn truncate(magnitude: u64) -> Self;
+
+    fn msm<C: SWCurveConfig>(bases: &[Affine<C>], scalars: &[Self], serial: bool) -> Projective<C>;
+}
+
+macro_rules! impl_narrow_scalar {
+    ($($ty:ty => $msm:ident),*) => {$(
+        impl NarrowScalar for $ty {
+            #[inline(always)]
+            fn truncate(magnitude: u64) -> Self {
+                magnitude as $ty
+            }
+
+            fn msm<C: SWCurveConfig>(
+                bases: &[Affine<C>],
+                scalars: &[Self],
+                serial: bool,
+            ) -> Projective<C> {
+                Projective::$msm(bases, scalars, serial)
+            }
+        }
+    )*};
+}
+
+impl_narrow_scalar!(u8 => msm_u8, u16 => msm_u16, u32 => msm_u32, u64 => msm_u64);
+
+/// Largest number of nonzero terms that [`signed_narrow_msm`] sums with one
+/// shared doubling chain instead of arkworks' bucket MSM, whose per-window
+/// bucket sums dominate for few terms (measured on BN254 and BLS12-381 G1/G2
+/// with 4- and 16-bit scalars: the shared chain is faster up to 32 terms and
+/// slower from 64, on G1 and G2 alike).
+const SHARED_DOUBLING_MAX_TERMS: usize = 32;
+
+/// Computes `Σᵢ scalars[i] · bases[i]` when every magnitude fits in `S` and
+/// has at most `bits` bits: one shared doubling chain for few terms, else
+/// arkworks' `S`-width MSM over the positive terms minus the one over the
+/// negative terms.
+fn signed_narrow_msm<C: SWCurveConfig, S: NarrowScalar>(
+    bases: &[Projective<C>],
+    scalars: &[SmallScalar],
+    trivial_z: bool,
+    bits: u32,
+) -> Projective<C> {
+    let serial = bases.len() < PARALLEL_MIN_LEN;
+    let sum = |points: &[Affine<C>], magnitudes: &[S], neg_start: usize| {
+        if points.len() <= SHARED_DOUBLING_MAX_TERMS {
+            return shared_doubling_msm(points, magnitudes, neg_start, bits);
+        }
+        let (pos_points, neg_points) = points.split_at(neg_start);
+        let (pos_magnitudes, neg_magnitudes) = magnitudes.split_at(neg_start);
+        let pos = S::msm(pos_points, pos_magnitudes, serial);
+        if neg_points.is_empty() {
+            pos
+        } else {
+            pos - S::msm(neg_points, neg_magnitudes, serial)
+        }
+    };
+    if trivial_z {
+        let (points, magnitudes, neg_start) = split_by_sign(bases, scalars, trivial_z_affine);
+        sum(&points, &magnitudes, neg_start)
+    } else {
+        // One batched inversion covers both signs.
+        let (points, magnitudes, neg_start) = split_by_sign(bases, scalars, |p| *p);
+        sum(&normalize(&points), &magnitudes, neg_start)
+    }
+}
+
+/// MSB-first binary MSM over `bits`-bit magnitudes with one doubling chain:
+/// terms before `neg_start` are added and the rest subtracted.
+fn shared_doubling_msm<C: SWCurveConfig, S: NarrowScalar>(
+    points: &[Affine<C>],
+    magnitudes: &[S],
+    neg_start: usize,
+    bits: u32,
+) -> Projective<C> {
+    let mut acc = Bucket::<C>::ZERO;
+    for bit in (0..bits).rev() {
+        acc.double_in_place();
+        for (i, (point, &magnitude)) in points.iter().zip(magnitudes).enumerate() {
+            if (magnitude.into() >> bit) & 1 == 1 {
+                if i < neg_start {
+                    acc += point;
+                } else {
+                    acc -= point;
+                }
+            }
+        }
+    }
+    acc.into()
+}
+
+/// Collects `point(base)` and the magnitude of every term with a nonzero
+/// scalar and base, positive scalars first, and returns the index of the
+/// first negative one.
+fn split_by_sign<C: SWCurveConfig, T, S: NarrowScalar>(
+    bases: &[Projective<C>],
+    scalars: &[SmallScalar],
+    point: impl Fn(&Projective<C>) -> T,
+) -> (Vec<T>, Vec<S>, usize) {
+    let mut points = Vec::with_capacity(bases.len());
+    let mut magnitudes = Vec::with_capacity(bases.len());
+    let mut neg_points = Vec::with_capacity(bases.len());
+    let mut neg_magnitudes = Vec::with_capacity(bases.len());
+    for (base, scalar) in bases.iter().zip(scalars) {
+        if scalar.magnitude == 0 || base.is_zero() {
+            continue;
+        }
+        let magnitude = S::truncate(scalar.magnitude);
+        if scalar.negative {
+            neg_points.push(point(base));
+            neg_magnitudes.push(magnitude);
+        } else {
+            points.push(point(base));
+            magnitudes.push(magnitude);
+        }
+    }
+    let neg_start = points.len();
+    points.append(&mut neg_points);
+    magnitudes.append(&mut neg_magnitudes);
+    (points, magnitudes, neg_start)
+}
+
 /// Largest batch, times the base field's extension degree, that
 /// [`straus_msm`] handles. Above it arkworks' parallel bucket MSM is faster;
 /// the cutoff shrinks for G2 because costlier additions gain more from
@@ -191,7 +391,7 @@ where
 const STRAUS_MAX_WORK: u64 = 32;
 
 /// Whether [`straus_msm`] is the faster MSM for this many bases.
-pub(crate) fn prefers_straus<C: SWCurveConfig>(bases: &[Projective<C>]) -> bool {
+fn prefers_straus<C: SWCurveConfig>(bases: &[Projective<C>]) -> bool {
     u64::try_from(bases.len())
         .is_ok_and(|len| len.saturating_mul(C::BaseField::extension_degree()) <= STRAUS_MAX_WORK)
 }
@@ -205,7 +405,7 @@ const STRAUS_WINDOW_BITS: usize = 4;
 /// For a few terms this beats arkworks' `msm_bigint`, which sorts, buckets
 /// and (with `ark-ec/parallel`) dispatches rayon jobs per window regardless
 /// of size.
-pub(crate) fn straus_msm<C: SWCurveConfig>(
+fn straus_msm<C: SWCurveConfig>(
     bases: &[Projective<C>],
     scalars: &[<C::ScalarField as PrimeField>::BigInt],
 ) -> Projective<C> {
@@ -283,6 +483,14 @@ macro_rules! impl_jolt_group_wrapper {
             }
         }
 
+        /// `Validate::Yes` checks the curve equation and prime-order subgroup
+        /// membership. `Validate::No` (`deserialize_compressed_unchecked`,
+        /// `deserialize_uncompressed_unchecked`) still checks the curve
+        /// equation but not subgroup membership, so the caller must trust the
+        /// source or call `Valid::check` before any group arithmetic:
+        /// `scalar_mul` (GLV/GLS), `msm` (Straus and bucket MSMs) and every
+        /// other routine assume an order-r point and give inconsistent results
+        /// off the subgroup.
         impl ::ark_serialize::CanonicalDeserialize for $wrapper {
             fn deserialize_with_mode<R: ::ark_serialize::Read>(
                 reader: R,
@@ -389,63 +597,6 @@ macro_rules! impl_jolt_group_wrapper {
                     -*self
                 } else {
                     Self($scalar_mul(&self.0, s))
-                }
-            }
-
-            fn msm_batch<F: ::jolt_field::JoltField>(bases: &[Self], scalars: &[F]) -> Self {
-                use ::ark_ec::VariableBaseMSM;
-                use ::ark_ff::{Field as ArkField, One, PrimeField, Zero};
-                let one = <$ark_fr as ArkField>::ONE.into_bigint();
-                let minus_one = (-<$ark_fr as ArkField>::ONE).into_bigint();
-                let mut all_unit = true;
-                let bigints: Vec<_> = scalars
-                    .iter()
-                    .map(|s| {
-                        let b = $crate::ec::ark_wrapper::field_to_ark_bigint::<F, $ark_fr>(s);
-                        all_unit &= b.is_zero() || b == one || b == minus_one;
-                        b
-                    })
-                    .collect();
-                // Bases with Z == 0 (identity) or Z == 1 (e.g. SRS points) are
-                // already affine, so they skip the inversion in `normalize`.
-                let trivial_z = bases.iter().all(|b| b.0.z.is_one() || b.0.z.is_zero());
-                if all_unit && trivial_z {
-                    return Self($crate::ec::ark_wrapper::unit_scalar_msm(
-                        bases,
-                        &bigints,
-                        Self::trivial_z_affine,
-                    ));
-                }
-                if !all_unit && $crate::ec::ark_wrapper::prefers_straus(Self::as_inner_slice(bases)) {
-                    return Self($crate::ec::ark_wrapper::straus_msm(
-                        Self::as_inner_slice(bases),
-                        &bigints,
-                    ));
-                }
-                let affines: Vec<$affine> = if trivial_z {
-                    bases.iter().map(Self::trivial_z_affine).collect()
-                } else {
-                    $crate::ec::ark_wrapper::normalize(Self::as_inner_slice(bases))
-                };
-                if all_unit {
-                    return Self($crate::ec::ark_wrapper::unit_scalar_msm(
-                        &affines,
-                        &bigints,
-                        |a: &$affine| *a,
-                    ));
-                }
-                Self(<$projective as VariableBaseMSM>::msm_bigint(
-                    &affines, &bigints,
-                ))
-            }
-
-            /// Affine form of a point whose `Z` is 0 or 1, without an inversion.
-            #[inline(always)]
-            fn trivial_z_affine(&self) -> $affine {
-                if ::ark_ff::Zero::is_zero(&self.0.z) {
-                    <$affine as ::ark_ec::AffineRepr>::zero()
-                } else {
-                    <$affine>::new_unchecked(self.0.x, self.0.y)
                 }
             }
         }
@@ -619,7 +770,10 @@ macro_rules! impl_jolt_group_wrapper {
                 match (bases, scalars) {
                     ([], []) => Self::identity(),
                     ([base], [scalar]) => base.msm_single(scalar),
-                    _ => Self::msm_batch(bases, scalars),
+                    _ => Self($crate::ec::ark_wrapper::msm(
+                        Self::as_inner_slice(bases),
+                        scalars,
+                    )),
                 }
             }
         }

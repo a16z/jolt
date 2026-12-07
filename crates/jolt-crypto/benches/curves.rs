@@ -13,6 +13,19 @@ mod suite {
     use rand_chacha::ChaCha20Rng;
     use rand_core::SeedableRng;
 
+    type Terms<A> = (Vec<A>, Vec<u8>);
+
+    /// Splits `(base, value)` terms into positive and negative `u8` magnitudes.
+    fn split_by_sign<A: Copy>(bases: &[A], values: &[i64]) -> (Terms<A>, Terms<A>) {
+        let (mut pos, mut neg): (Terms<A>, Terms<A>) = Default::default();
+        for (&base, &v) in bases.iter().zip(values) {
+            let side = if v < 0 { &mut neg } else { &mut pos };
+            side.0.push(base);
+            side.1.push(v.unsigned_abs() as u8);
+        }
+        (pos, neg)
+    }
+
     macro_rules! bench_curve {
         (
             $fn_name:ident,
@@ -262,6 +275,95 @@ mod suite {
                     b.iter(|| <$g2>::msm(black_box(&g2_with_identity), black_box(&ones)));
                 });
                 group.finish();
+
+                // Small batches with signed narrow scalars (-2 and 0..14) and
+                // with full-width scalars, at and across the Straus cutoffs
+                // (32 terms for G1, 16 for G2), against arkworks' serial MSMs.
+                let narrow: Vec<i64> = (0..128)
+                    .map(|i| if i % 16 >= 14 { -2 } else { i % 16 })
+                    .collect();
+                let narrow_scalars: Vec<$jolt_fr> = narrow
+                    .iter()
+                    .map(|&v| {
+                        let magnitude = <$jolt_fr>::from_u64(v.unsigned_abs());
+                        if v < 0 {
+                            -magnitude
+                        } else {
+                            magnitude
+                        }
+                    })
+                    .collect();
+                let full_bigints: Vec<_> = ark_scalars.iter().map(|s| s.into_bigint()).collect();
+                let sizes = [8usize, 16, 17, 32, 33, 64, 128];
+                let mut group = c.benchmark_group(concat!("curves/", $label));
+                group.sample_size(20);
+                group.warm_up_time(Duration::from_millis(300));
+                group.measurement_time(Duration::from_secs(1));
+                for n in sizes {
+                    group.bench_with_input(BenchmarkId::new("narrow_msm_g1", n), &n, |b, &n| {
+                        b.iter(|| {
+                            <$g1>::msm(black_box(&g1_bases[..n]), black_box(&narrow_scalars[..n]))
+                        });
+                    });
+                    group.bench_with_input(BenchmarkId::new("narrow_msm_g2", n), &n, |b, &n| {
+                        b.iter(|| {
+                            <$g2>::msm(black_box(&g2_bases[..n]), black_box(&narrow_scalars[..n]))
+                        });
+                    });
+                    group.bench_with_input(BenchmarkId::new("full_msm_g1", n), &n, |b, &n| {
+                        b.iter(|| <$g1>::msm(black_box(&g1_bases[..n]), black_box(&scalars[..n])));
+                    });
+                    group.bench_with_input(BenchmarkId::new("full_msm_g2", n), &n, |b, &n| {
+                        b.iter(|| <$g2>::msm(black_box(&g2_bases[..n]), black_box(&scalars[..n])));
+                    });
+                }
+                group.finish();
+
+                let mut ark_group = c.benchmark_group(concat!("curves/", $ark_label));
+                ark_group.sample_size(20);
+                ark_group.warm_up_time(Duration::from_millis(300));
+                ark_group.measurement_time(Duration::from_secs(1));
+                for n in sizes {
+                    let (g1_pos, g1_neg) = split_by_sign(&g1_ark_affs[..n], &narrow[..n]);
+                    let (g2_pos, g2_neg) = split_by_sign(&g2_ark_affs[..n], &narrow[..n]);
+                    ark_group.bench_with_input(BenchmarkId::new("narrow_msm_g1", n), &n, |b, _| {
+                        b.iter(|| {
+                            <$ark_g1>::msm_u8(black_box(&g1_pos.0), black_box(&g1_pos.1), true)
+                                - <$ark_g1>::msm_u8(
+                                    black_box(&g1_neg.0),
+                                    black_box(&g1_neg.1),
+                                    true,
+                                )
+                        });
+                    });
+                    ark_group.bench_with_input(BenchmarkId::new("narrow_msm_g2", n), &n, |b, _| {
+                        b.iter(|| {
+                            <$ark_g2>::msm_u8(black_box(&g2_pos.0), black_box(&g2_pos.1), true)
+                                - <$ark_g2>::msm_u8(
+                                    black_box(&g2_neg.0),
+                                    black_box(&g2_neg.1),
+                                    true,
+                                )
+                        });
+                    });
+                    ark_group.bench_with_input(BenchmarkId::new("full_msm_g1", n), &n, |b, &n| {
+                        b.iter(|| {
+                            <$ark_g1>::msm_bigint_serial(
+                                black_box(&g1_ark_affs[..n]),
+                                black_box(&full_bigints[..n]),
+                            )
+                        });
+                    });
+                    ark_group.bench_with_input(BenchmarkId::new("full_msm_g2", n), &n, |b, &n| {
+                        b.iter(|| {
+                            <$ark_g2>::msm_bigint_serial(
+                                black_box(&g2_ark_affs[..n]),
+                                black_box(&full_bigints[..n]),
+                            )
+                        });
+                    });
+                }
+                ark_group.finish();
             }
         };
     }
