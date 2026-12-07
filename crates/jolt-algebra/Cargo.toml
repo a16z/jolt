@@ -104,3 +104,8 @@ required-features = ["solinas", "fp64-proof-linkage"]
 name = "prime_field_kernels"
 harness = false
 required-features = ["bn254"]
+
+[[bench]]
+name = "small_scalar_kernels"
+harness = false
+required-features = ["bn254"]

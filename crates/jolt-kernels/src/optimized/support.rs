@@ -442,10 +442,7 @@ fn extend_by_differences<F: JoltField>(
     }
 }
 
-/// Accumulate `eq · F(value)` for a full-range `u64` on the small-scalar
-/// accumulator without overflowing it: the accumulator's headroom is one
-/// extra limb, which ~4 full-magnitude `field × u64` products exhaust, so the
-/// value is split into u32 halves (products ≤ 2^286, headroom ≥ 2^34 terms).
+/// Accumulate `eq · F(value)` for a full-range `u64` with two u32 products.
 /// `eq_shifted` must be `eq · 2^32`; the two fused adds sum to exactly
 /// `eq · F(value)`.
 #[inline]

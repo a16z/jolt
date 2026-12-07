@@ -162,7 +162,7 @@ fn barrett_reduce_5_to_4<C: MontConfig<N>>(c: BigInt<5>) -> BigInt<N> {
     let m: u64 = ((tilde_c as u128 * C::BARRETT_MU as u128) >> 64) as u64;
 
     let (m2p_lo, m2p_hi) = C::MODULUS_TIMES_2_NPLUS1;
-    if C::MODULUS_NUM_SPARE_BITS == 1 {
+    if C::MODULUS_HAS_SPARE_BIT {
         // 2p fits in four limbs and its low limb is nonzero because p is odd.
         // Add m*(-2p) modulo 2^320 to fuse the product and subtraction.
         let [p0, p1, p2, p3] = m2p_lo;
@@ -344,13 +344,14 @@ pub struct WideAccumulator<F> {
 /// Deferred sum of signed small-scalar products.
 ///
 /// For a 255-bit modulus, each unreduced product is below 2^319 for a
-/// u64 scalar and below 2^318 for an i64 magnitude. Each sign has five
-/// limbs. Adding a term or merging two buckets produces at most one
-/// carry past 2^320, in which case the full sum is folded modulo p.
+/// u64 scalar and below 2^318 for an i64 magnitude. The sixth limb per
+/// sign absorbs carries past 2^320, giving about 2^65 updates before
+/// a fold. The slow path folds before an update can overflow six limbs,
+/// or folds the full seven-limb sum when a merge carries out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrSmallScalarAccumulator<F> {
-    pos: Limbs<5>,
-    neg: Limbs<5>,
+    pos: Limbs<6>,
+    neg: Limbs<6>,
     field: PhantomData<fn() -> F>,
 }
 
@@ -367,45 +368,62 @@ impl<F> Default for FrSmallScalarAccumulator<F> {
 
 impl<F: Scalar> FrSmallScalarAccumulator<F> {
     #[inline(always)]
-    fn add_to(slots: &mut Limbs<5>, value: F) {
-        let [a, b, c, d] = value.limbs();
-        Self::add_to_bucket(slots, &Limbs([a, b, c, d, 0]));
+    fn add_to(slots: &mut Limbs<6>, value: F) {
+        Self::reserve_update(slots);
+        slots.add_assign_trunc(&Limbs(value.limbs()));
     }
 
     #[inline(always)]
-    fn fmadd_magnitude(slots: &mut Limbs<5>, value: F, scalar: u64) {
+    fn fmadd_magnitude(slots: &mut Limbs<6>, value: F, scalar: u64) {
         if scalar > 1 {
-            Self::add_to_bucket(
-                slots,
-                &Limbs(bigint4_mul_u64(&value.montgomery().0, scalar).0),
-            );
+            Self::reserve_update(slots);
+            let mut carry = 0;
+            for (slot, limb) in slots.0[..N].iter_mut().zip(value.limbs()) {
+                *slot = mac_with_carry(*slot, limb, scalar, &mut carry);
+            }
+            carry = adc(&mut slots.0[N], carry, 0);
+            slots.0[N + 1] = slots.0[N + 1].wrapping_add(carry);
         } else if scalar == 1 {
             Self::add_to(slots, value);
         }
     }
 
     #[inline(always)]
-    fn add_to_bucket(slots: &mut Limbs<5>, other: &Limbs<5>) {
+    fn reserve_update(slots: &mut Limbs<6>) {
+        if slots.0[N + 1] == u64::MAX {
+            Self::fold_bucket(slots, 0);
+        }
+    }
+
+    #[inline(always)]
+    fn merge_bucket(slots: &mut Limbs<6>, other: &Limbs<6>) {
         if slots.add_with_carry(other) {
-            *slots = Self::fold_bucket(*slots);
+            Self::fold_bucket(slots, 1);
         }
     }
 
     #[cold]
-    fn fold_bucket(slots: Limbs<5>) -> Limbs<5> {
-        let [a, b, c, d, e] = slots.0;
-        let reduced = from_unchecked_nplus2::<F::Config>(BigInt([a, b, c, d, e, 1]));
+    fn fold_bucket(slots: &mut Limbs<6>, carry: u64) {
+        let reduced = Self::reduce_wide(*slots, carry);
         let [r0, r1, r2, r3] = reduced.0 .0;
-        Limbs([r0, r1, r2, r3, 0])
+        *slots = Limbs([r0, r1, r2, r3, 0, 0]);
     }
 
     #[inline]
-    fn reduce_magnitude(magnitude: Limbs<5>) -> F {
-        let [a, b, c, d, e] = magnitude.0;
-        let reduced = if compare_4([b, c, d, e], F::Config::MODULUS.0) == Ordering::Less {
-            Fp::new_unchecked(barrett_reduce_5_to_4::<F::Config>(BigInt(magnitude.0)))
+    fn reduce_wide(magnitude: Limbs<6>, carry: u64) -> InnerFr<F::Config> {
+        let [a, b, c, d, e, f] = magnitude.0;
+        let BigInt([r0, r1, r2, r3]) =
+            barrett_reduce_5_to_4::<F::Config>(BigInt([c, d, e, f, carry]));
+        from_unchecked_nplus2::<F::Config>(BigInt([a, b, r0, r1, r2, r3]))
+    }
+
+    #[inline]
+    fn reduce_magnitude(magnitude: Limbs<6>) -> F {
+        let [a, b, c, d, e, f] = magnitude.0;
+        let reduced = if f == 0 && e < F::Config::MODULUS.0[N - 1] {
+            Fp::new_unchecked(barrett_reduce_5_to_4::<F::Config>(BigInt([a, b, c, d, e])))
         } else {
-            from_unchecked_nplus2::<F::Config>(BigInt([a, b, c, d, e, 0]))
+            Self::reduce_wide(magnitude, 0)
         };
         F::from(reduced)
     }
@@ -421,16 +439,16 @@ impl<F: Scalar> Accumulator for FrSmallScalarAccumulator<F> {
 
     #[inline(always)]
     fn merge(&mut self, other: Self) {
-        Self::add_to_bucket(&mut self.pos, &other.pos);
-        Self::add_to_bucket(&mut self.neg, &other.neg);
+        Self::merge_bucket(&mut self.pos, &other.pos);
+        Self::merge_bucket(&mut self.neg, &other.neg);
     }
 
     #[inline(always)]
     fn reduce(self) -> F {
         if self.pos >= self.neg {
-            Self::reduce_magnitude(self.pos.sub_trunc::<5, 5>(&self.neg))
+            Self::reduce_magnitude(self.pos.sub_trunc::<6, 6>(&self.neg))
         } else {
-            -Self::reduce_magnitude(self.neg.sub_trunc::<5, 5>(&self.pos))
+            -Self::reduce_magnitude(self.neg.sub_trunc::<6, 6>(&self.pos))
         }
     }
 
@@ -666,7 +684,7 @@ impl<F: Scalar> Accumulator for WideAccumulator<F> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ark_ff::{BigInteger, UniformRand};
+    use ark_ff::{BigInteger, PrimeField, UniformRand};
     use num_bigint::BigUint;
     use num_traits::One;
     use rand::{Rng, SeedableRng};
@@ -764,6 +782,38 @@ mod tests {
                 merged.merge(acc);
                 assert_eq!(merged.reduce().montgomery(), expected + expected);
             }
+        }
+    }
+
+    fn small_scalar_accumulator_reduces_beyond_six_limbs<F: Scalar>() {
+        let raw = BigInt([u64::MAX; 6]);
+        let radix_inverse = InnerFr::<F::Config>::new_unchecked(BigInt::from(1u64));
+        let expected =
+            InnerFr::<F::Config>::from_le_bytes_mod_order(&raw.to_bytes_le()) * radix_inverse;
+        let full = FrSmallScalarAccumulator::<F> {
+            pos: Limbs(raw.0),
+            ..FrSmallScalarAccumulator::default()
+        };
+        let value = InnerFr::<F::Config>::from(23u64);
+        let x = F::from(value);
+
+        let mut added = full;
+        added.add(x);
+        assert_eq!(added.reduce().montgomery(), expected + value);
+
+        let mut multiplied = full;
+        multiplied.fmadd_u64(x, u64::MAX);
+        assert_eq!(
+            multiplied.reduce().montgomery(),
+            expected + value * InnerFr::<F::Config>::from(u64::MAX)
+        );
+
+        let mut merged = full;
+        let mut doubled = expected;
+        for _ in 0..130 {
+            merged.merge(merged);
+            doubled += doubled;
+            assert_eq!(merged.reduce().montgomery(), doubled);
         }
     }
 
@@ -920,6 +970,7 @@ mod tests {
                     accumulator_repeated_add_reduces_exactly,
                     small_scalar_accumulator_reduces_signed_terms,
                     small_scalar_accumulator_reduces_full_width_sums_and_merges,
+                    small_scalar_accumulator_reduces_beyond_six_limbs,
                     signed_product_accumulator_reduces_and_merges,
                     signed_product_accumulator_i128_matches_field,
                 );
