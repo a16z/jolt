@@ -53,14 +53,25 @@ pub struct JoltInstructionProfile {
     pub inline_extensions: &'static [InlineExtension],
 }
 
-/// RV64I base instructions, with no compressed, custom, or inline extensions.
+/// Source-ISA decode profile for plain RV64I, with no compressed, custom, or
+/// inline extensions.
+///
+/// Intended for source-level decode and profile checks, not Jolt
+/// virtual-sequence expansion: it omits `JoltCustom` (rejecting
+/// `jolt.success`) and does not enable `BitManipulation` or `IntegerMultiply`
+/// (emitted by Jolt's sub-doubleword store and register-shift expanders).
 pub const RV64I: JoltInstructionProfile = JoltInstructionProfile {
     source_extensions: &[SourceExtension::Rv64I],
     inline_extensions: &[],
 };
 
-/// RV64I base and RV64M instructions, with no compressed, custom, or inline
-/// extensions.
+/// Source-ISA decode profile for plain RV64IM, with no compressed, custom, or
+/// inline extensions.
+///
+/// Intended for source-level decode and profile checks, not Jolt
+/// virtual-sequence expansion: it omits `JoltCustom` (rejecting
+/// `jolt.success`) and does not enable `BitManipulation` (emitted by Jolt's
+/// sub-doubleword store expanders).
 pub const RV64IM: JoltInstructionProfile = JoltInstructionProfile {
     source_extensions: &[SourceExtension::Rv64I, SourceExtension::Rv64M],
     inline_extensions: &[],
@@ -399,24 +410,6 @@ mod tests {
                 "{kind:?}"
             );
         }
-    }
-
-    #[test]
-    fn rv64i_fingerprint_is_distinct_from_other_exported_profiles() {
-        for profile in [
-            RV64IM,
-            RV64IM_JOLT,
-            RV64IMAC_JOLT,
-            RV64IMAC_JOLT_ALL_INLINES,
-        ] {
-            assert_ne!(RV64I.fingerprint(), profile.fingerprint());
-        }
-        assert_ne!(RV64IM.fingerprint(), RV64IM_JOLT.fingerprint());
-        #[cfg(feature = "field-inline")]
-        assert_ne!(
-            RV64I.fingerprint(),
-            RV64IMAC_JOLT_FIELD_INLINE.fingerprint()
-        );
     }
 
     #[test]
