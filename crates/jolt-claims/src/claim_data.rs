@@ -507,6 +507,26 @@ mod opening_family_tests {
                 pc: C,
             }
 
+            macro_rules! ambient_flag_val {
+                () => {
+                    __jolt_map_f
+                };
+            }
+            macro_rules! ambient_flag_ty {
+                () => {
+                    __A::Store
+                };
+            }
+
+            #[derive(Debug, PartialEq, Eq, OutputClaims)]
+            #[relation(SpartanOuter)]
+            struct MacroExpandedPayloads<C> {
+                #[opening(OpFlags(ambient_flag_val!()))]
+                from_value_macro: C,
+                #[opening(OpFlags(ambient_flag_ty!()))]
+                from_type_macro: C,
+            }
+
             let aliased = PayloadAliases {
                 type_alias: Fr::from_u64(8),
                 callback_alias: Fr::from_u64(9),
@@ -526,6 +546,15 @@ mod opening_family_tests {
             .try_map_cells(&mut |id, value| Ok::<_, ()>((*id, *value)))
             .unwrap();
             assert_eq!(neighbor.pc, (pc_id, Fr::from_u64(10)));
+
+            let macro_mapped = MacroExpandedPayloads {
+                from_value_macro: Fr::from_u64(11),
+                from_type_macro: Fr::from_u64(12),
+            }
+            .try_map_cells(&mut |id, value| Ok::<_, ()>((*id, *value)))
+            .unwrap();
+            assert_eq!(macro_mapped.from_value_macro, (load_id, Fr::from_u64(11)));
+            assert_eq!(macro_mapped.from_type_macro, (store_id, Fr::from_u64(12)));
         }
     }
 }

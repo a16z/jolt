@@ -570,6 +570,11 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
     // Field initializers for `MapCells`, in declaration order (struct literal
     // fields evaluate in written order, so cells are visited canonically).
     let mut map_fields = Vec::new();
+    // Fixed-opening ID helpers emitted in the outer `const _: ()` block so
+    // caller payloads (including macro invocations that expand to `__A` or
+    // `__jolt_map_f`) resolve in the caller's exact naming environment before
+    // the inner block introduces generic parameters or value-shield functions.
+    let mut map_id_fns = Vec::new();
     let mut avoid = collect_map_avoid_idents(name, &plans);
     let map_a = non_colliding_ident("__A", &mut avoid);
     let map_b = non_colliding_ident("__B", &mut avoid);
@@ -578,7 +583,7 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
     let map_cell = non_colliding_ident("__jolt_map_cell", &mut avoid);
     let map_index = non_colliding_ident("__jolt_map_index", &mut avoid);
 
-    for plan in &plans {
+    for (field_idx, plan) in plans.iter().enumerate() {
         let FieldPlan {
             ident,
             is_option,
@@ -619,9 +624,11 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
             });
         } else if *is_option {
             let id = id_expr(&namespace, kind, relation, None);
+            let map_id_fn = non_colliding_ident(&format!("__jolt_map_id_{field_idx}"), &mut avoid);
+            map_id_fns.push(quote!(fn #map_id_fn() -> #id_ty { #id }));
             order_chains.push(quote!(.chain(self.#ident.as_ref().map(|_| #id))));
             map_fields.push(quote! {
-                #ident: self.#ident.as_ref().map(|#map_cell| #map_f(&#id, #map_cell)).transpose()?,
+                #ident: self.#ident.as_ref().map(|#map_cell| #map_f(&#map_id_fn(), #map_cell)).transpose()?,
             });
             value_chains.push(quote!(.chain(self.#ident.iter().copied())));
             resolve_arms.push(quote! {
@@ -634,9 +641,11 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
             construct_fields.push(quote!(#ident: resolve(&#id),));
         } else {
             let id = id_expr(&namespace, kind, relation, None);
+            let map_id_fn = non_colliding_ident(&format!("__jolt_map_id_{field_idx}"), &mut avoid);
+            map_id_fns.push(quote!(fn #map_id_fn() -> #id_ty { #id }));
             order_chains.push(quote!(.chain(::core::iter::once(#id))));
             map_fields.push(quote! {
-                #ident: #map_f(&#id, &self.#ident)?,
+                #ident: #map_f(&#map_id_fn(), &self.#ident)?,
             });
             value_chains.push(quote!(.chain(::core::iter::once(self.#ident))));
             resolve_arms.push(quote! {
@@ -722,40 +731,32 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
         }
 
         const _: () = {
-            // Shield the generated parameter and closure bindings from ambient
-            // unit-variant or constant imports in the caller's scope (e.g.
-            // `use Enum::Var as __jolt_map_f` on a neighboring carrier): a local
-            // `fn` item shadows value-namespace imports, and parameters/closures
-            // are allowed to shadow `fn` items while `#id` payloads stay
-            // resolved at call site (guaranteed disjoint by `avoid`).
-            #[expect(
-                dead_code,
-                reason = "shields generated MapCells parameter/closure bindings from ambient value imports"
-            )]
-            fn #map_f() {}
-            #[expect(
-                dead_code,
-                reason = "shields generated MapCells parameter/closure bindings from ambient value imports"
-            )]
-            fn #map_cell() {}
-            #[expect(
-                dead_code,
-                reason = "shields generated MapCells parameter/closure bindings from ambient value imports"
-            )]
-            fn #map_index() {}
+            #(#map_id_fns)*
 
-            impl<#map_a, #map_b> ::jolt_claims::MapCells<#map_a, #map_b, #id_ty> for #name<#map_a> {
-                type Mapped = #name<#map_b>;
+            const _: () = {
+                // Underscore-prefixed `fn` items silence `dead_code` without
+                // emitting lint attributes (safe under `#![forbid(dead_code)]`)
+                // and shadow ambient value-namespace imports (unit variants or
+                // constants) so the parameter/closure bindings below cannot
+                // trigger E0308/E0530. Fixed opening payloads already resolved
+                // in the outer block above.
+                fn #map_f() {}
+                fn #map_cell() {}
+                fn #map_index() {}
 
-                fn try_map_cells<#map_e>(
-                    &self,
-                    #map_f: &mut impl ::core::ops::FnMut(&#id_ty, &#map_a) -> ::core::result::Result<#map_b, #map_e>,
-                ) -> ::core::result::Result<#name<#map_b>, #map_e> {
-                    ::core::result::Result::Ok(#name {
-                        #(#map_fields)*
-                    })
+                impl<#map_a, #map_b> ::jolt_claims::MapCells<#map_a, #map_b, #id_ty> for #name<#map_a> {
+                    type Mapped = #name<#map_b>;
+
+                    fn try_map_cells<#map_e>(
+                        &self,
+                        #map_f: &mut impl ::core::ops::FnMut(&#id_ty, &#map_a) -> ::core::result::Result<#map_b, #map_e>,
+                    ) -> ::core::result::Result<#name<#map_b>, #map_e> {
+                        ::core::result::Result::Ok(#name {
+                            #(#map_fields)*
+                        })
+                    }
                 }
-            }
+            };
         };
 
         impl<F: ::jolt_field::JoltField> #name<::std::vec::Vec<F>> {
