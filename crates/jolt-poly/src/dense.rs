@@ -1,12 +1,9 @@
 //! Polynomial stored as evaluations over the Boolean hypercube.
 
-#[cfg(feature = "parallel")]
-use std::mem::MaybeUninit;
 use std::ops::{Add, AddAssign, Mul, Neg, Sub, SubAssign};
 
 use rand_core::RngCore;
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 
 use crate::{BindingOrder, EqPolynomial, MultilinearBinding, MultilinearEvaluation, PolyField};
 
@@ -16,31 +13,6 @@ const PAR_THRESHOLD: usize = 1024;
 /// [`bind_prefix_in_place`] releases the backing allocation
 /// once its capacity reaches this multiple of the live length.
 const IN_PLACE_SHRINK_FACTOR: usize = 8;
-
-/// Invalid column or scratch geometry for a dense batch bind.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
-pub enum DenseBatchBindError {
-    /// The batch requires one scratch buffer per column.
-    #[error("batch bind has {actual} scratch buffers, expected {expected}")]
-    ScratchCount { expected: usize, actual: usize },
-    /// A bind requires a positive dimension whose evaluation count fits in `usize`.
-    #[error("cannot bind a column with {num_vars} variables")]
-    InvalidDimension { num_vars: usize },
-    /// Every column must have the same dimension as the first column.
-    #[error("column {column} has {actual} variables, expected {expected}")]
-    ColumnDimension {
-        column: usize,
-        expected: usize,
-        actual: usize,
-    },
-    /// A column's storage must match its reported dimension.
-    #[error("column {column} has {actual} evaluations, expected {expected}")]
-    ColumnLength {
-        column: usize,
-        expected: usize,
-        actual: usize,
-    },
-}
 
 fn evaluation_count(num_vars: usize) -> Option<usize> {
     1usize.checked_shl(u32::try_from(num_vars).ok()?)
@@ -436,120 +408,42 @@ impl<F: PolyField> Polynomial<F> {
     ///
     /// This has the same semantics as `bind_with_order(scalar, BindingOrder::LowToHigh)`,
     /// but avoids allocating a fresh output vector on every large parallel bind.
-    ///
-    /// # Panics
-    /// Panics if the polynomial has no variables left to bind.
-    #[expect(
-        clippy::expect_used,
-        reason = "preserves the single-column panic contract"
-    )]
     #[inline]
     pub fn bind_low_to_high_reusing_scratch(&mut self, scalar: F, scratch: &mut Vec<F>) {
-        Self::bind_low_to_high_batch_reusing_scratch(
-            std::slice::from_mut(self),
-            scalar,
-            std::slice::from_mut(scratch),
-        )
-        .expect("cannot bind a zero-variable polynomial or an invalid evaluation table");
-    }
-
-    /// Binds equally sized columns least significant bit first with one parallel join.
-    ///
-    /// Each scratch buffer belongs to the column at the same index and receives
-    /// that column's previous allocation after the bind.
-    ///
-    /// # Errors
-    /// Returns [`DenseBatchBindError`] before changing any column or scratch buffer
-    /// if the scratch count differs from the column count, the columns lack a
-    /// common positive dimension with a representable evaluation count, or a
-    /// column stores a number of evaluations other than `2^num_vars`.
-    pub fn bind_low_to_high_batch_reusing_scratch(
-        polys: &mut [Self],
-        scalar: F,
-        scratch: &mut [Vec<F>],
-    ) -> Result<(), DenseBatchBindError> {
-        if polys.len() != scratch.len() {
-            return Err(DenseBatchBindError::ScratchCount {
-                expected: polys.len(),
-                actual: scratch.len(),
-            });
-        }
-        let Some(first) = polys.first() else {
-            return Ok(());
-        };
-        let num_vars = first.num_vars;
-        let Some(len) = evaluation_count(num_vars).filter(|&len| len > 1) else {
-            return Err(DenseBatchBindError::InvalidDimension { num_vars });
-        };
-        for (column, poly) in polys.iter().enumerate() {
-            if poly.num_vars != num_vars {
-                return Err(DenseBatchBindError::ColumnDimension {
-                    column,
-                    expected: num_vars,
-                    actual: poly.num_vars,
-                });
-            }
-            if poly.evals.len() != len {
-                return Err(DenseBatchBindError::ColumnLength {
-                    column,
-                    expected: len,
-                    actual: poly.evals.len(),
-                });
-            }
-        }
-        let half = len / 2;
-        for buffer in scratch.iter_mut() {
-            buffer.clear();
-            // reserve is relative to the cleared length, not the current capacity.
-            buffer.reserve(half);
-        }
-        let interpolate = |pair: &[F; 2]| scalar.mul_add(pair[1] - pair[0], pair[0]);
-        let bind_serial = |polys: &[Self], scratch: &mut [Vec<F>]| {
-            for (poly, buffer) in polys.iter().zip(scratch) {
-                buffer.extend(poly.evals.as_chunks::<2>().0.iter().map(interpolate));
-            }
-        };
+        assert!(self.num_vars > 0, "cannot bind a zero-variable polynomial");
+        let half = self.evals.len() / 2;
+        scratch.clear();
+        // `reserve` is relative to `len` (0 after `clear`), so this guarantees
+        // `capacity >= half`. Reserving only `half - capacity` would no-op
+        // whenever the shortfall fits in the existing capacity, leaving the
+        // spare-capacity slice below `half` and panicking in the parallel path.
+        scratch.reserve(half);
 
         #[cfg(feature = "parallel")]
-        if half.saturating_mul(polys.len()) >= PAR_THRESHOLD {
-            use rayon::prelude::*;
-            let write_chunk = |(dest, input): (&mut [MaybeUninit<F>], &[F])| {
-                for (dest, pair) in dest.iter_mut().zip(input.as_chunks::<2>().0) {
-                    let _ = dest.write(interpolate(pair));
-                }
-            };
-            if let ([poly], [buffer]) = (&*polys, &mut *scratch) {
-                buffer.spare_capacity_mut()[..half]
-                    .par_chunks_mut(PAR_THRESHOLD)
-                    .zip(poly.evals.par_chunks(PAR_THRESHOLD * 2))
-                    .for_each(write_chunk);
-            } else {
-                let jobs: Vec<_> = polys
-                    .iter()
-                    .zip(scratch.iter_mut())
-                    .flat_map(|(poly, buffer)| {
-                        buffer.spare_capacity_mut()[..half]
-                            .chunks_mut(PAR_THRESHOLD)
-                            .zip(poly.evals.chunks(PAR_THRESHOLD * 2))
-                    })
-                    .collect();
-                jobs.into_par_iter().for_each(write_chunk);
+        {
+            if half >= PAR_THRESHOLD {
+                use rayon::prelude::*;
+                let coeffs = &self.evals;
+                let spare = &mut scratch.spare_capacity_mut()[..half];
+                (spare, coeffs.par_chunks_exact(2))
+                    .into_par_iter()
+                    .with_min_len(PAR_THRESHOLD)
+                    .for_each(|(dest, pair)| {
+                        let _ = dest.write(scalar.mul_add(pair[1] - pair[0], pair[0]));
+                    });
+                // SAFETY: every spare slot in `0..half` is written exactly once above.
+                unsafe { scratch.set_len(half) };
+                std::mem::swap(&mut self.evals, scratch);
+                self.num_vars -= 1;
+                return;
             }
-            for buffer in scratch.iter_mut() {
-                // SAFETY: validation gives each column exactly 2 * half inputs.
-                // The completed join wrote one output per input pair into 0..half.
-                unsafe { buffer.set_len(half) };
-            }
-        } else {
-            bind_serial(polys, scratch);
         }
-        #[cfg(not(feature = "parallel"))]
-        bind_serial(polys, scratch);
-        for (poly, buffer) in polys.iter_mut().zip(scratch) {
-            std::mem::swap(&mut poly.evals, buffer);
-            poly.num_vars -= 1;
+
+        for pair in self.evals.as_chunks::<2>().0 {
+            scratch.push(scalar.mul_add(pair[1] - pair[0], pair[0]));
         }
-        Ok(())
+        std::mem::swap(&mut self.evals, scratch);
+        self.num_vars -= 1;
     }
 
     /// Returns the `(lo, hi)` pair for the given index and binding order.
@@ -1024,87 +918,6 @@ mod tests {
         let mut full_point = vec![r1, r2];
         full_point.extend_from_slice(&remaining);
         assert_eq!(result, dense.evaluate(&full_point));
-    }
-
-    #[test]
-    fn batch_bind_rejects_invalid_geometry_before_mutation() {
-        for (columns, scratch_count, error) in [
-            (
-                [(2, 4), (2, 4)],
-                1,
-                DenseBatchBindError::ScratchCount {
-                    expected: 2,
-                    actual: 1,
-                },
-            ),
-            (
-                [(2, 4), (3, 8)],
-                2,
-                DenseBatchBindError::ColumnDimension {
-                    column: 1,
-                    expected: 2,
-                    actual: 3,
-                },
-            ),
-            (
-                [(0, 1), (0, 1)],
-                2,
-                DenseBatchBindError::InvalidDimension { num_vars: 0 },
-            ),
-            (
-                [(10, 1024), (10, 2048)],
-                2,
-                DenseBatchBindError::ColumnLength {
-                    column: 1,
-                    expected: 1024,
-                    actual: 2048,
-                },
-            ),
-        ] {
-            let mut polys = columns.map(|(num_vars, len)| Polynomial {
-                evals: vec![Fr::from_u64(1); len],
-                num_vars,
-            });
-            let mut scratch = vec![vec![Fr::from_u64(7)]; scratch_count];
-            let original = polys.clone();
-            let original_scratch = scratch.clone();
-            assert_eq!(
-                Polynomial::bind_low_to_high_batch_reusing_scratch(
-                    &mut polys,
-                    Fr::from_u64(11),
-                    &mut scratch,
-                ),
-                Err(error)
-            );
-            assert_eq!(polys, original);
-            assert_eq!(scratch, original_scratch);
-        }
-    }
-
-    #[test]
-    fn batch_bind_preserves_column_order_across_rounds() {
-        let columns = [0, 10_000];
-        let mut polys = columns
-            .map(|offset| Polynomial::new((0..1024).map(|i| Fr::from_u64(offset + i)).collect()));
-        let mut scratch = [Vec::new(), Vec::new()];
-
-        for (round, challenge) in [(1, 3), (2, 5)] {
-            Polynomial::bind_low_to_high_batch_reusing_scratch(
-                &mut polys,
-                Fr::from_u64(challenge),
-                &mut scratch,
-            )
-            .unwrap();
-            let stride = 1 << round;
-            let bound = if round == 1 { 3 } else { 13 };
-            for (poly, offset) in polys.iter().zip(columns) {
-                assert_eq!(poly.num_vars(), 10 - round);
-                assert_eq!(poly.len(), 1024 / stride);
-                for (i, &eval) in poly.evals().iter().enumerate() {
-                    assert_eq!(eval, Fr::from_u64(offset + (i * stride) as u64 + bound));
-                }
-            }
-        }
     }
 
     #[test]
