@@ -51,12 +51,9 @@ impl<'m, F: Field> MaskedReader<'m, F> {
         }
     }
 
-    /// The next `len` masked values.
-    ///
-    /// # Errors
-    ///
-    /// [`ZkError::MaskedTapeExhausted`] if fewer remain.
-    pub fn values(&mut self, len: usize) -> Result<Vec<F>, ZkError> {
+    /// Reads the next `len` masked values without advancing the cursor,
+    /// returning the values together with the next cursor position.
+    fn peek_values(&self, len: usize) -> Result<(Vec<F>, usize), ZkError> {
         let end = self
             .next_value
             .checked_add(len)
@@ -78,6 +75,16 @@ impl<'m, F: Field> MaskedReader<'m, F> {
                 values
             }
         };
+        Ok((values, end))
+    }
+
+    /// The next `len` masked values.
+    ///
+    /// # Errors
+    ///
+    /// [`ZkError::MaskedTapeExhausted`] if fewer remain.
+    pub fn values(&mut self, len: usize) -> Result<Vec<F>, ZkError> {
+        let (values, end) = self.peek_values(len)?;
         self.next_value = end;
         Ok(values)
     }
@@ -156,8 +163,9 @@ where
     ///
     /// [`ZkError::MaskedTapeExhausted`] or [`ZkError::PadsExhausted`].
     pub fn receive_private(&mut self, len: usize) -> Result<(Vec<F>, PadSlots), ZkError> {
-        let values = self.tape.values(len)?;
+        let (values, end) = self.tape.peek_values(len)?;
         let slots = self.view.take(len)?;
+        self.tape.next_value = end;
         self.transcript.append_private(&values);
         Ok((values, slots))
     }

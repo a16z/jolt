@@ -942,6 +942,30 @@ fn scheduled_verifier_read_checks_pad_capacity_before_changing_transcript() {
         FieldTranscript::<Fr>::challenge(&mut transcript).unwrap(),
         FieldTranscript::<Fr>::challenge(&mut untouched).unwrap(),
     );
+    // The rejected read must also leave the tape values unread.
+    assert!(matches!(
+        session.finish(),
+        Err(ZkError::UnusedPads { unused: 1 })
+    ));
+    let zero_pad_layout = PadLayout::new(0, 0).unwrap();
+    let mut trailing_session = MaskedSession::new(
+        CommittedPadsView::new(zero_pad_layout, ()),
+        MaskedReader::new(&tape),
+    );
+    assert!(matches!(
+        trailing_session.channel(&mut transcript).receive_private(1),
+        Err(ZkError::PadsExhausted {
+            requested: 1,
+            remaining: 0,
+        })
+    ));
+    assert!(matches!(
+        trailing_session.finish(),
+        Err(ZkError::TrailingMaskedTape {
+            unused_values: DEGREE,
+            unused_nonces: 0,
+        })
+    ));
 }
 
 #[test]
