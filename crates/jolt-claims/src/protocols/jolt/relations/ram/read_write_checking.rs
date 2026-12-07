@@ -3,7 +3,7 @@ use jolt_riscv::CircuitFlags;
 use serde::{Deserialize, Serialize};
 
 use crate::protocols::jolt::{
-    JoltCommittedPolynomial, JoltExpr, JoltRelationId, JoltVirtualPolynomial,
+    JoltCommittedPolynomial, JoltExpr, JoltFactoredExpr, JoltRelationId, JoltVirtualPolynomial,
     RamReadWriteChallenge, RamReadWritePublic, ReadWriteDimensions, UnbatchedClaim,
     UnbatchedClaimExpr, UnbatchedRelation,
 };
@@ -146,5 +146,54 @@ impl SymbolicSumcheck for ReadWriteChecking {
 
     fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
         Self::unbatched_relation().folded_output()
+    }
+
+    fn output_factored<F: Ring>(&self) -> JoltFactoredExpr<F> {
+        Self::unbatched_relation().folded_output_factored()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocols::jolt::geometry::ram::{ram_inc, ram_ra, ram_val};
+    use jolt_field::Fr;
+
+    #[test]
+    fn ram_write_identity_shares_ra_across_val_and_inc() {
+        let relation = ReadWriteChecking::new(ReadWriteDimensions::new(2, 2, 0, 0));
+        let output = relation.output_factored::<Fr>();
+        assert_eq!(output.terms.len(), 4);
+        assert!(output.terms[1]
+            .factors
+            .iter()
+            .any(|factor| factor.terms.len() == 2));
+
+        let fr = Fr::from_u64;
+        let result = output.expand().evaluate(
+            |id| {
+                if *id == ram_ra() {
+                    fr(2)
+                } else if *id == ram_val() {
+                    fr(3)
+                } else {
+                    assert_eq!(*id, ram_inc());
+                    fr(5)
+                }
+            },
+            |id| {
+                assert_eq!(*id, RamReadWriteChallenge::Gamma.into());
+                fr(7)
+            },
+            |id| {
+                if *id == RamReadWritePublic::WriteProtectedEqCycle.into() {
+                    fr(13)
+                } else {
+                    assert_eq!(*id, RamReadWritePublic::EqCycle.into());
+                    fr(11)
+                }
+            },
+        );
+        assert_eq!(result, fr(15214));
     }
 }

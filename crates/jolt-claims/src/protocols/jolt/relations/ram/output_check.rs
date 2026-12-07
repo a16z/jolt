@@ -5,11 +5,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::protocols::jolt::geometry::ram::ram_val_final;
 use crate::protocols::jolt::{
-    JoltChallengeId, JoltExpr, JoltOpeningId, JoltRelationId, RamOutputCheckPublic,
-    ReadWriteDimensions,
+    JoltChallengeId, JoltExpr, JoltFactoredExpr, JoltOpeningId, JoltRelationId,
+    RamOutputCheckPublic, ReadWriteDimensions,
 };
 use crate::SymbolicSumcheck;
-use crate::{derived, opening, ChallengeDrawError, InputClaims, OutputClaims, SumcheckChallenges};
+use crate::{
+    derived, opening, ChallengeDrawError, FactoredExpr, InputClaims, OutputClaims,
+    SumcheckChallenges,
+};
 
 /// The produced RAM `val_final` opening, sharing the single output-check opening
 /// point. Generic over the opening cell (`F` for the serialized wire value,
@@ -148,12 +151,14 @@ impl SymbolicSumcheck for OutputCheck {
     }
 
     fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
-        derived(RamOutputCheckPublic::EqAddress)
-            * derived(RamOutputCheckPublic::IoMask)
-            * opening(ram_val_final())
-            - derived(RamOutputCheckPublic::EqAddress)
-                * derived(RamOutputCheckPublic::IoMask)
-                * derived(RamOutputCheckPublic::ValIo)
+        self.output_factored().expand()
+    }
+
+    fn output_factored<F: Ring>(&self) -> JoltFactoredExpr<F> {
+        FactoredExpr::product(vec![
+            derived(RamOutputCheckPublic::EqAddress) * derived(RamOutputCheckPublic::IoMask),
+            opening(ram_val_final()) - derived(RamOutputCheckPublic::ValIo),
+        ])
     }
 }
 

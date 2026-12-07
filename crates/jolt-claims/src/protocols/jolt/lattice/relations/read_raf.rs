@@ -40,7 +40,7 @@ use crate::protocols::jolt::relations::bytecode::{
 };
 use crate::protocols::jolt::relations::claim_reductions::increments::IncClaimReductionInputClaims;
 use crate::protocols::jolt::{
-    JoltChallengeId, JoltDerivedId, JoltExpr, JoltOpeningId, JoltRelationId,
+    JoltChallengeId, JoltDerivedId, JoltExpr, JoltFactoredExpr, JoltOpeningId, JoltRelationId,
 };
 use crate::{opening, InputClaims, OutputClaims, SymbolicSumcheck};
 
@@ -179,6 +179,10 @@ impl SymbolicSumcheck for LatticeReadRafCyclePhase {
     }
 
     fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
+        self.output_factored().expand()
+    }
+
+    fn output_factored<F: Ring>(&self) -> JoltFactoredExpr<F> {
         read_raf_cycle_output_lattice(self.shape)
     }
 }
@@ -221,6 +225,10 @@ impl SymbolicSumcheck for LatticeReadRafCyclePhaseCommitted {
     }
 
     fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
+        self.output_factored().expand()
+    }
+
+    fn output_factored<F: Ring>(&self) -> JoltFactoredExpr<F> {
         read_raf_cycle_output_committed_lattice(self.shape)
     }
 }

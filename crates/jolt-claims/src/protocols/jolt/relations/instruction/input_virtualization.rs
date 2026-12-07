@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::protocols::jolt::geometry::instruction::INPUT_VIRTUALIZATION_DEGREE;
 use crate::protocols::jolt::{
-    InstructionInputChallenge, InstructionInputPublic, JoltExpr, JoltRelationId,
+    InstructionInputChallenge, InstructionInputPublic, JoltExpr, JoltFactoredExpr, JoltRelationId,
     JoltVirtualPolynomial, TraceDimensions, UnbatchedClaim, UnbatchedClaimExpr, UnbatchedRelation,
 };
 use crate::SymbolicSumcheck;
@@ -140,5 +140,9 @@ impl SymbolicSumcheck for InputVirtualization {
 
     fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
         Self::unbatched_relation().folded_output()
+    }
+
+    fn output_factored<F: Ring>(&self) -> JoltFactoredExpr<F> {
+        Self::unbatched_relation().folded_output_factored()
     }
 }

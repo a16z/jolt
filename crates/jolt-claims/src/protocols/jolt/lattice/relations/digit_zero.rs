@@ -14,9 +14,9 @@ use crate::protocols::jolt::geometry::claim_reductions::hamming_weight::{
 use crate::protocols::jolt::geometry::ra::JoltRaPolynomial;
 use crate::protocols::jolt::relations::claim_reductions::hamming_weight::HammingWeightClaimReductionChallenges;
 use crate::protocols::jolt::{
-    HammingWeightClaimReductionPublic, JoltExpr, JoltOpeningId, JoltRelationId,
+    HammingWeightClaimReductionPublic, JoltExpr, JoltFactoredExpr, JoltOpeningId, JoltRelationId,
 };
-use crate::{derived, opening, InputClaims, OutputClaims, SymbolicSumcheck};
+use crate::{derived, opening, FactoredExpr, InputClaims, OutputClaims, SymbolicSumcheck};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, InputClaims)]
 pub struct LatticeDigitZeroClaimReductionInputClaims<C> {
@@ -121,10 +121,14 @@ impl SymbolicSumcheck for LatticeDigitZeroClaimReduction {
     }
 
     fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
+        self.output_factored().expand()
+    }
+
+    fn output_factored<F: Ring>(&self) -> JoltFactoredExpr<F> {
         let eq_booleanity = derived(HammingWeightClaimReductionPublic::EqBooleanity);
         let eq_booleanity_digit_zero =
             derived(HammingWeightClaimReductionPublic::EqBooleanityAtDigitZero);
-        let mut output = JoltExpr::zero();
+        let mut output = FactoredExpr::zero();
 
         for (i, polynomial) in self.shape.layout.polynomials().enumerate() {
             let eq_virtualization = derived(HammingWeightClaimReductionPublic::EqVirtualization(i));
@@ -143,7 +147,8 @@ impl SymbolicSumcheck for LatticeDigitZeroClaimReduction {
                             * (eq_virtualization - eq_virtualization_digit_zero)
                 }
             };
-            output = output + coefficient * opening(reduced_claim(polynomial));
+            output = output
+                + FactoredExpr::product(vec![coefficient, opening(reduced_claim(polynomial))]);
         }
         output
     }

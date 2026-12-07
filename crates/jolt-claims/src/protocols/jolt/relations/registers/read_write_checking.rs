@@ -2,9 +2,9 @@ use jolt_field::Ring;
 use serde::{Deserialize, Serialize};
 
 use crate::protocols::jolt::{
-    JoltCommittedPolynomial, JoltExpr, JoltRelationId, JoltVirtualPolynomial, ReadWriteDimensions,
-    RegistersReadWriteChallenge, RegistersReadWritePublic, UnbatchedClaim, UnbatchedClaimExpr,
-    UnbatchedRelation,
+    JoltCommittedPolynomial, JoltExpr, JoltFactoredExpr, JoltRelationId, JoltVirtualPolynomial,
+    ReadWriteDimensions, RegistersReadWriteChallenge, RegistersReadWritePublic, UnbatchedClaim,
+    UnbatchedClaimExpr, UnbatchedRelation,
 };
 use crate::SymbolicSumcheck;
 use crate::{InputClaims, OutputClaims, SumcheckChallenges};
@@ -134,5 +134,9 @@ impl SymbolicSumcheck for ReadWriteChecking {
 
     fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
         Self::unbatched_relation().folded_output()
+    }
+
+    fn output_factored<F: Ring>(&self) -> JoltFactoredExpr<F> {
+        Self::unbatched_relation().folded_output_factored()
     }
 }
