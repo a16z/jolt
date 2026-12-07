@@ -1,12 +1,10 @@
 use ark_bn254::{Fq12, Fr as ArkFr};
-use jolt_field::Fr;
 
 use crate::ec::ark_wrapper::impl_jolt_gt_wrapper;
 
 impl_jolt_gt_wrapper!(
     Bn254GT,
     Fq12,
-    Fr,
     ArkFr,
     "BN254 target group element (pairing output).
 
@@ -32,15 +30,19 @@ mod tests {
     use super::*;
     use crate::{Bn254, PairingGroup};
     use ark_ff::{AdditiveGroup, Field, PrimeField};
-    use ark_serialize::CanonicalSerialize;
+    use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
     use ark_std::UniformRand;
     use rand_chacha::ChaCha20Rng;
     use rand_core::SeedableRng;
 
-    fn encode_as_json(fq12: &Fq12) -> String {
+    fn encode_bytes(fq12: &Fq12) -> Vec<u8> {
         let mut buf = Vec::new();
         fq12.serialize_compressed(&mut buf).unwrap();
-        serde_json::to_string(&buf).unwrap()
+        buf
+    }
+
+    fn encode_as_json(fq12: &Fq12) -> String {
+        serde_json::to_string(&encode_bytes(fq12)).unwrap()
     }
 
     #[test]
@@ -54,6 +56,7 @@ mod tests {
     fn deserialize_rejects_zero() {
         let err = serde_json::from_str::<Bn254GT>(&encode_as_json(&Fq12::ZERO)).unwrap_err();
         assert!(err.to_string().contains("zero"), "{err}");
+        assert!(Bn254GT::deserialize_compressed_unchecked(&encode_bytes(&Fq12::ZERO)[..]).is_err());
     }
 
     #[test]
@@ -82,6 +85,7 @@ mod tests {
         );
         let err = serde_json::from_str::<Bn254GT>(&encode_as_json(&u)).unwrap_err();
         assert!(err.to_string().contains("r-torsion"), "{err}");
+        assert!(Bn254GT::deserialize_compressed_unchecked(&encode_bytes(&u)[..]).is_err());
     }
 
     #[test]

@@ -4,11 +4,11 @@ mod suite {
     use std::hint::black_box;
     use std::time::Duration;
 
-    use ark_ec::pairing::Pairing;
+    use ark_ec::pairing::{Pairing, PairingOutput};
     use ark_ec::{CurveGroup, VariableBaseMSM};
     use ark_ff::{CyclotomicMultSubgroup, PrimeField};
     use criterion::{BenchmarkId, Criterion};
-    use jolt_crypto::{JoltGroup, PairingGroup, Pedersen, PedersenSetup, VectorCommitment};
+    use jolt_crypto::{JoltGroup, PairingGroup, PedersenSetup, TypedPedersen, VectorCommitment};
     use jolt_field::{Field, Ring};
     use rand_chacha::ChaCha20Rng;
     use rand_core::SeedableRng;
@@ -21,6 +21,7 @@ mod suite {
             $curve:ty,
             $g1:ty,
             $g2:ty,
+            $gt:ty,
             $jolt_fr:ty,
             $ark_pairing:ty,
             $ark_g1:ty,
@@ -31,7 +32,6 @@ mod suite {
             pub fn $fn_name(c: &mut Criterion) {
                 let mut rng = ChaCha20Rng::seed_from_u64(381);
 
-                // Scalar multiplications
                 let g1 = <$curve>::random_g1(&mut rng);
                 let g2 = <$curve>::g2_generator().scalar_mul(&<$jolt_fr>::random(&mut rng));
                 let gt = <$curve>::pairing(&g1, &g2);
@@ -71,7 +71,6 @@ mod suite {
                     group.finish();
                 }
 
-                // Pairings and multi-pairing of 2^6 pairs
                 {
                     let pairs = 1usize << 6;
                     let g1s: Vec<$g1> = (0..pairs).map(|_| <$curve>::random_g1(&mut rng)).collect();
@@ -112,7 +111,6 @@ mod suite {
                     ark_group.finish();
                 }
 
-                // G1/G2 MSM and Pedersen commit at 2^10 and 2^14
                 let max_size = 1usize << 14;
                 let g1_bases: Vec<$g1> = (0..max_size)
                     .map(|_| <$curve>::random_g1(&mut rng))
@@ -139,6 +137,18 @@ mod suite {
                     &g2_bases.iter().map(|p| p.into_inner()).collect::<Vec<_>>(),
                 );
                 let ark_scalars: Vec<$ark_fr> = scalars.iter().copied().map(Into::into).collect();
+                let mut gt_cur = gt;
+                let gt_bases: Vec<$gt> = (0..max_size)
+                    .map(|_| {
+                        let p = gt_cur;
+                        gt_cur += gt;
+                        p
+                    })
+                    .collect();
+                let gt_ark_bases: Vec<PairingOutput<$ark_pairing>> = gt_bases
+                    .iter()
+                    .map(|p| PairingOutput((*p).into()))
+                    .collect();
                 let blinding_gen_ark: $ark_g1 = blinding_gen.into_inner();
                 let blinding_ark: $ark_fr = blinding.into();
 
@@ -155,9 +165,12 @@ mod suite {
                     group.bench_with_input(BenchmarkId::new("g2_msm", size), &size, |b, &n| {
                         b.iter(|| <$g2>::msm(black_box(&g2_bases[..n]), black_box(&scalars[..n])));
                     });
+                    group.bench_with_input(BenchmarkId::new("gt_msm", size), &size, |b, &n| {
+                        b.iter(|| <$gt>::msm(black_box(&gt_bases[..n]), black_box(&scalars[..n])));
+                    });
                     group.bench_with_input(BenchmarkId::new("pedersen", size), &size, |b, &n| {
                         b.iter(|| {
-                            Pedersen::<$g1>::commit(
+                            TypedPedersen::<$g1, $jolt_fr>::commit(
                                 black_box(&setup),
                                 black_box(&scalars[..n]),
                                 black_box(&blinding),
@@ -186,6 +199,14 @@ mod suite {
                             )
                         });
                     });
+                    ark_group.bench_with_input(BenchmarkId::new("gt_msm", size), &size, |b, &n| {
+                        b.iter(|| {
+                            PairingOutput::<$ark_pairing>::msm_unchecked(
+                                black_box(&gt_ark_bases[..n]),
+                                black_box(&ark_scalars[..n]),
+                            )
+                        });
+                    });
                     ark_group.bench_with_input(
                         BenchmarkId::new("pedersen", size),
                         &size,
@@ -210,7 +231,7 @@ mod suite {
         G2Projective as Bn254ArkG2,
     };
     #[cfg(feature = "bn254")]
-    use jolt_crypto::{Bn254, Bn254G1, Bn254G2};
+    use jolt_crypto::{Bn254, Bn254G1, Bn254G2, Bn254GT};
     #[cfg(feature = "bn254")]
     use jolt_field::Fr;
     #[cfg(feature = "bn254")]
@@ -221,6 +242,7 @@ mod suite {
         Bn254,
         Bn254G1,
         Bn254G2,
+        Bn254GT,
         Fr,
         ArkBn254,
         Bn254ArkG1,
@@ -235,7 +257,7 @@ mod suite {
         G2Projective as BlsArkG2,
     };
     #[cfg(feature = "bls12-381")]
-    use jolt_crypto::{Bls12381, Bls12381G1, Bls12381G2};
+    use jolt_crypto::{Bls12381, Bls12381G1, Bls12381G2, Bls12381GT};
     #[cfg(feature = "bls12-381")]
     use jolt_field::Bls12381Fr;
     #[cfg(feature = "bls12-381")]
@@ -246,6 +268,7 @@ mod suite {
         Bls12381,
         Bls12381G1,
         Bls12381G2,
+        Bls12381GT,
         Bls12381Fr,
         ArkBls12381,
         BlsArkG1,

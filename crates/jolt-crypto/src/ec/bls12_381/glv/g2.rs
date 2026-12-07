@@ -212,6 +212,13 @@ impl JointSchedule {
     }
 }
 
+/// Returns `scalar * point` using the four Frobenius powers. `point` must lie in
+/// the order-r subgroup, where psi acts as multiplication by -RADIX.
+#[inline]
+pub(crate) fn scalar_mul_g2(point: &G2Projective, scalar: Fr) -> G2Projective {
+    JointScalar::new(scalar).mul(point)
+}
+
 /// Returns `scalar * points[i]` in input order using the four Frobenius powers.
 pub fn glv_four_scalar_mul_online(scalar: Fr, points: &[G2Projective]) -> Vec<G2Projective> {
     let scalar = JointScalar::new(scalar);

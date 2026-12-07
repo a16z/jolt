@@ -88,12 +88,12 @@ curve_serialization_tests!(bls12_381, Bls12381, Bls12381G1, Bls12381G2, Bls12381
 #[cfg(feature = "bls12-381")]
 #[expect(clippy::expect_used, reason = "tests should fail loudly")]
 mod bls12_381_golden_and_validation {
-    use ark_bls12_381::{Bls12_381 as ArkBls12381, Fq, Fq12, Fq2, G1Affine, G2Affine};
+    use ark_bls12_381::{Bls12_381 as ArkBls12381, G1Affine, G2Affine};
     use ark_ec::{pairing::Pairing, AffineRepr};
-    use ark_ff::AdditiveGroup;
     use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
     use jolt_crypto::{Bls12381, Bls12381G1, Bls12381G2, Bls12381GT, JoltGroup, PairingGroup};
     use jolt_transcript::Encoding;
+    use sha2::{Digest, Sha256};
 
     // Standard IETF / Zcash BLS12-381 G1 generator (compressed, 48 bytes).
     const G1_GEN_COMPRESSED: [u8; 48] = [
@@ -140,6 +140,14 @@ mod bls12_381_golden_and_validation {
         0x6e, 0x11, 0x8c, 0xc9, 0xcd, 0xc6, 0xda, 0x2e, 0x35, 0x1a, 0xad, 0xfd, 0x9b, 0xaa, 0x8c,
         0xbd, 0xd3, 0xa7, 0x6d, 0x42, 0x9a, 0x69, 0x51, 0x60, 0xd1, 0x2c, 0x92, 0x3a, 0xc9, 0xcc,
         0x3b, 0xac, 0xa2, 0x89, 0xe1, 0x93, 0x54, 0x86, 0x08, 0xb8, 0x28, 0x01,
+    ];
+
+    // SHA-256 of the 576-byte encoding of e(G1, G2). Compressed and
+    // uncompressed Fq12 encodings coincide.
+    const GT_GEN_SHA256: [u8; 32] = [
+        0xff, 0x99, 0x12, 0x60, 0x3b, 0xb0, 0x2b, 0x77, 0xbc, 0x6e, 0xc1, 0xde, 0xae, 0xdd, 0xf9,
+        0xd1, 0xfe, 0xe4, 0x0a, 0xc1, 0x7a, 0x78, 0x1f, 0xb1, 0x3c, 0x9c, 0x6e, 0x7a, 0x9f, 0x74,
+        0xd2, 0x2b,
     ];
 
     #[test]
@@ -208,55 +216,31 @@ mod bls12_381_golden_and_validation {
         gt_gen
             .serialize_uncompressed(&mut gt_uncomp)
             .expect("serialize gt uncompressed");
-        assert_eq!(gt_comp.len(), 576);
-        assert_eq!(gt_uncomp.len(), 576);
-        assert_eq!(gt_gen.encode().as_ref(), gt_uncomp.as_slice());
+        let config = bincode::config::standard();
+        let (gt_bincode, _): (Vec<u8>, _) = bincode::serde::decode_from_slice(
+            &bincode::serde::encode_to_vec(gt_gen, config).expect("bincode encode"),
+            config,
+        )
+        .expect("bincode decode");
+        let encodings = [
+            ("Encoding::encode", gt_gen.encode().as_ref().to_vec()),
+            ("compressed", gt_comp.clone()),
+            ("uncompressed", gt_uncomp),
+            ("bincode", gt_bincode),
+        ];
+        for (mode, bytes) in &encodings {
+            assert_eq!(bytes.len(), 576, "{mode}");
+            assert_eq!(Sha256::digest(bytes).as_slice(), GT_GEN_SHA256, "{mode}");
+        }
         assert_eq!(
             Bls12381GT::deserialize_compressed(&gt_comp[..]).expect("deser gt"),
             gt_gen
         );
-        // Cross-check against arkworks' pairing output and pin the leading bytes
-        // to detect any encoding drift.
         let mut ark_gt_bytes = Vec::new();
         ArkBls12381::pairing(G1Affine::generator(), G2Affine::generator())
             .0
             .serialize_compressed(&mut ark_gt_bytes)
             .expect("serialize ark gt");
         assert_eq!(gt_comp, ark_gt_bytes);
-        assert_eq!(
-            &gt_comp[..8],
-            &[0xb6, 0x89, 0x17, 0xca, 0xaa, 0x05, 0x43, 0xa8],
-            "unexpected e(G1, G2) prefix: {:02x?}",
-            &gt_comp[..8]
-        );
-    }
-
-    #[test]
-    fn off_curve_uncompressed_g1_and_g2_rejected() {
-        let g1 = G1Affine::generator();
-        let off_g1 = G1Affine::new_unchecked(g1.x * Fq::from(4u64), g1.y * Fq::from(8u64));
-        assert!(!off_g1.is_on_curve());
-        let mut g1_bytes = Vec::new();
-        off_g1
-            .serialize_uncompressed(&mut g1_bytes)
-            .expect("serialize off_g1");
-        assert!(Bls12381G1::deserialize_uncompressed(&g1_bytes[..]).is_err());
-
-        let g2 = G2Affine::generator();
-        let c2 = Fq2::new(Fq::from(4u64), Fq::ZERO);
-        let c3 = Fq2::new(Fq::from(8u64), Fq::ZERO);
-        let off_g2 = G2Affine::new_unchecked(g2.x * c2, g2.y * c3);
-        assert!(!off_g2.is_on_curve());
-        let mut g2_bytes = Vec::new();
-        off_g2
-            .serialize_uncompressed(&mut g2_bytes)
-            .expect("serialize off_g2");
-        assert!(Bls12381G2::deserialize_uncompressed(&g2_bytes[..]).is_err());
-
-        let mut zero_gt = Vec::new();
-        Fq12::ZERO
-            .serialize_compressed(&mut zero_gt)
-            .expect("serialize zero gt");
-        assert!(Bls12381GT::deserialize_compressed(&zero_gt[..]).is_err());
     }
 }

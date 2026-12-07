@@ -44,9 +44,6 @@ pub trait JoltGroup:
     + for<'de> Deserialize<'de>
     + Encoding
 {
-    /// Native scalar field for this group (e.g., BN254 `Fr` or BLS12-381 `Fr`).
-    type ScalarField: JoltField;
-
     #[must_use]
     fn identity() -> Self;
 

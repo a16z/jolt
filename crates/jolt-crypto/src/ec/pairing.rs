@@ -15,9 +15,9 @@ use super::group::JoltGroup;
 pub trait PairingGroup: Clone + Debug + Eq + Sync + Send + 'static {
     /// Scalar field for G1 and G2 (e.g., BN254 Fr or BLS12-381 Fr).
     type ScalarField: JoltField;
-    type G1: JoltGroup<ScalarField = Self::ScalarField>;
-    type G2: JoltGroup<ScalarField = Self::ScalarField>;
-    type GT: JoltGroup<ScalarField = Self::ScalarField>;
+    type G1: JoltGroup;
+    type G2: JoltGroup;
+    type GT: JoltGroup;
 
     #[must_use]
     fn pairing(g1: &Self::G1, g2: &Self::G2) -> Self::GT;

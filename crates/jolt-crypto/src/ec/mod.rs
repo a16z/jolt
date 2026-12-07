@@ -8,7 +8,7 @@ mod pairing;
 pub use pairing::PairingGroup;
 
 mod pedersen;
-pub use pedersen::{Pedersen, PedersenSetup};
+pub use pedersen::{Pedersen, PedersenSetup, TypedPedersen};
 
 #[cfg(feature = "bn254")]
 pub mod bn254;

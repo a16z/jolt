@@ -15,7 +15,7 @@
 )]
 
 pub mod ec;
-pub use ec::{JoltGroup, PairingGroup, Pedersen, PedersenSetup};
+pub use ec::{JoltGroup, PairingGroup, Pedersen, PedersenSetup, TypedPedersen};
 
 mod commitment;
 pub use commitment::{

@@ -6,10 +6,28 @@ macro_rules! curve_group_law_tests {
             use jolt_crypto::JoltGroup;
             use jolt_field::{Field, Ring};
             use rand_chacha::ChaCha20Rng;
-            use rand_core::SeedableRng;
+            use rand_core::{RngCore, SeedableRng};
 
             fn random_g1(rng: &mut ChaCha20Rng) -> $g1 {
                 <$curve>::random_g1(rng)
+            }
+
+            // Cycles through every width class the backend MSM buckets scalars
+            // by (0, 1, u8, u16, u32, u64, negated small, full width).
+            fn mixed_width_scalars(rng: &mut ChaCha20Rng, len: usize) -> Vec<$fr> {
+                (0..len)
+                    .map(|i| match i % 9 {
+                        0 => <$fr>::from_u64(0),
+                        1 => <$fr>::from_u64(1),
+                        2 => <$fr>::from_u64(rng.next_u64() & 0xff),
+                        3 => <$fr>::from_u64(rng.next_u64() & 0xffff),
+                        4 => <$fr>::from_u64(rng.next_u64() & 0xffff_ffff),
+                        5 => <$fr>::from_u64(rng.next_u64()),
+                        6 => -<$fr>::from_u64(rng.next_u64() & 0xff),
+                        7 => -<$fr>::from_u64(rng.next_u64()),
+                        _ => <$fr>::random(rng),
+                    })
+                    .collect()
             }
 
             #[test]
@@ -28,25 +46,12 @@ macro_rules! curve_group_law_tests {
             }
 
             #[test]
-            fn g1_msm_matches_naive() {
-                let mut rng = ChaCha20Rng::seed_from_u64(7);
-                let g1 = random_g1(&mut rng);
-                let g2 = random_g1(&mut rng);
-                let s1 = <$fr>::random(&mut rng);
-                let s2 = <$fr>::random(&mut rng);
-
-                let msm_result = <$g1>::msm(&[g1, g2], &[s1, s2]);
-                let naive = g1.scalar_mul(&s1) + g2.scalar_mul(&s2);
-                assert_eq!(msm_result, naive);
-            }
-
-            #[test]
             fn g1_msm_matches_naive_across_sizes() {
                 let mut rng = ChaCha20Rng::seed_from_u64(70);
                 // Covers empty, singleton, small, and above the parallel threshold (1024).
                 for len in [0usize, 1, 2, 7, 32, 1025] {
                     let bases: Vec<$g1> = (0..len).map(|_| random_g1(&mut rng)).collect();
-                    let scalars: Vec<$fr> = (0..len).map(|_| <$fr>::random(&mut rng)).collect();
+                    let scalars = mixed_width_scalars(&mut rng, len);
                     let msm_result = <$g1>::msm(&bases, &scalars);
                     let naive = bases
                         .iter()
@@ -69,7 +74,7 @@ macro_rules! curve_group_law_tests {
                         p
                     })
                     .collect();
-                let all_scalars: Vec<$fr> = (0..max_len).map(|_| <$fr>::random(&mut rng)).collect();
+                let all_scalars = mixed_width_scalars(&mut rng, max_len);
                 for len in [0usize, 1, 2, 7, 32, 1025] {
                     let bases = &all_bases[..len];
                     let scalars = &all_scalars[..len];
@@ -123,12 +128,6 @@ macro_rules! curve_group_law_tests {
                 let b = random_g1(&mut rng);
                 let expected = a - b;
                 assert_eq!(a - &b, expected);
-            }
-
-            #[test]
-            fn g1_msm_empty() {
-                let result = <$g1>::msm(&[], &([] as [$fr; 0]));
-                assert!(result.is_identity());
             }
 
             #[test]

@@ -1,12 +1,10 @@
 use ark_bls12_381::{Fq12, Fr as ArkFr};
-use jolt_field::Bls12381Fr;
 
 use crate::ec::ark_wrapper::impl_jolt_gt_wrapper;
 
 impl_jolt_gt_wrapper!(
     Bls12381GT,
     Fq12,
-    Bls12381Fr,
     ArkFr,
     "BLS12-381 target group element (pairing output).
 
@@ -63,6 +61,9 @@ mod tests {
         let err = serde_json::from_str::<Bls12381GT>(&encode_as_json(&Fq12::ZERO)).unwrap_err();
         assert!(err.to_string().contains("zero"), "{err}");
         assert!(Bls12381GT::deserialize_compressed(&encode_bytes(&Fq12::ZERO)[..]).is_err());
+        assert!(
+            Bls12381GT::deserialize_compressed_unchecked(&encode_bytes(&Fq12::ZERO)[..]).is_err()
+        );
     }
 
     #[test]
@@ -89,6 +90,7 @@ mod tests {
         let err = serde_json::from_str::<Bls12381GT>(&encode_as_json(&u)).unwrap_err();
         assert!(err.to_string().contains("r-torsion"), "{err}");
         assert!(Bls12381GT::deserialize_compressed(&encode_bytes(&u)[..]).is_err());
+        assert!(Bls12381GT::deserialize_compressed_unchecked(&encode_bytes(&u)[..]).is_err());
     }
 
     #[test]

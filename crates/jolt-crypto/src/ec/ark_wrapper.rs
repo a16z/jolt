@@ -1,5 +1,6 @@
 //! Curve-neutral wrappers and scalar conversion shared by arkworks curve backends.
 
+use ark_ec::CurveGroup;
 #[cfg(debug_assertions)]
 use ark_ff::BigInteger;
 use ark_ff::PrimeField;
@@ -55,14 +56,32 @@ pub(crate) fn field_to_ark_fr<F: JoltField, ArkFr: PrimeField>(f: &F) -> ArkFr {
     ArkFr::from_le_bytes_mod_order(bytes)
 }
 
+/// Single-point scalar multiplication through arkworks' `Projective * Fr`.
+#[inline]
+pub(crate) fn ark_scalar_mul<P: CurveGroup>(point: &P, scalar: P::ScalarField) -> P {
+    *point * scalar
+}
+
 /// Generates a `#[repr(transparent)]` wrapper over an arkworks projective curve type,
 /// with all operator impls, `CanonicalSerialize`/`CanonicalDeserialize`/`Valid`, serde,
 /// `Encoding`, `JoltGroup`, compile-time size assertions, and a safe `into_inner` accessor.
 ///
+/// `check_on_curve` adds an explicit `is_on_curve()` check to every decode path
+/// and to `Valid::check`, for curves whose arkworks decoder skips the curve
+/// equation. `scalar_mul` is a `fn(&$projective, $ark_fr) -> $projective`.
+///
 /// Paths are fully qualified so the macro does not inject `use` items into the caller's
 /// module scope.
 macro_rules! impl_jolt_group_wrapper {
-    ($wrapper:ident, $projective:ty, $affine:ty, $jolt_fr:ty, $ark_fr:ty, $doc:literal) => {
+    (
+        $wrapper:ident,
+        $projective:ty,
+        $affine:ty,
+        $ark_fr:ty,
+        check_on_curve = $check_on_curve:literal,
+        scalar_mul = $scalar_mul:path,
+        $doc:literal
+    ) => {
         #[doc = $doc]
         #[derive(Clone, Copy, Default, Eq, PartialEq)]
         #[repr(transparent)]
@@ -74,6 +93,8 @@ macro_rules! impl_jolt_group_wrapper {
             assert!(::std::mem::size_of::<$wrapper>() == ::std::mem::size_of::<$projective>());
 
         impl $wrapper {
+            const CHECK_ON_CURVE: bool = $check_on_curve;
+
             #[inline(always)]
             pub fn into_inner(self) -> $projective {
                 self.0
@@ -198,10 +219,10 @@ macro_rules! impl_jolt_group_wrapper {
         impl ::ark_serialize::Valid for $wrapper {
             fn check(&self) -> Result<(), ::ark_serialize::SerializationError> {
                 let affine = <$projective as ::ark_ec::CurveGroup>::into_affine(self.0);
-                if !affine.is_on_curve() || !affine.is_in_correct_subgroup_assuming_on_curve() {
+                if Self::CHECK_ON_CURVE && !affine.is_on_curve() {
                     return Err(::ark_serialize::SerializationError::InvalidData);
                 }
-                Ok(())
+                <$affine as ::ark_serialize::Valid>::check(&affine)
             }
         }
 
@@ -215,17 +236,16 @@ macro_rules! impl_jolt_group_wrapper {
                     <$affine as ::ark_serialize::CanonicalDeserialize>::deserialize_with_mode(
                         reader, compress, validate,
                     )?;
-                // Explicit `is_on_curve()` check: in the a16z arkworks fork,
-                // `ark-bls12-381`'s uncompressed G1/G2 decoders
-                // (`curves/bls12_381/src/curves/util.rs` `read_g1_uncompressed` /
-                // `read_g2_uncompressed`, called from `g1.rs`/`g2.rs`
-                // `deserialize_with_mode`) build the affine point with
-                // `new_unchecked` and then only run
+                // In the a16z arkworks fork, `ark-bls12-381`'s uncompressed G1/G2
+                // decoders (`curves/bls12_381/src/curves/util.rs`
+                // `read_g1_uncompressed` / `read_g2_uncompressed`, called from
+                // `g1.rs`/`g2.rs` `deserialize_with_mode`) build the affine point
+                // with `new_unchecked` and then only run
                 // `is_in_correct_subgroup_assuming_on_curve`, skipping the curve
-                // equation even under `Validate::Yes`. Checking `is_on_curve()`
-                // here covers both compressed and uncompressed ark-serialize and
-                // serde paths.
-                if validate == ::ark_serialize::Validate::Yes && !affine.is_on_curve() {
+                // equation even under `Validate::Yes`. Curves with
+                // `CHECK_ON_CURVE` therefore check it here under every `Validate`
+                // mode, so no decode path (serde included) yields an off-curve point.
+                if Self::CHECK_ON_CURVE && !affine.is_on_curve() {
                     return Err(::ark_serialize::SerializationError::InvalidData);
                 }
                 Ok(Self(affine.into()))
@@ -278,8 +298,6 @@ macro_rules! impl_jolt_group_wrapper {
         }
 
         impl $crate::JoltGroup for $wrapper {
-            type ScalarField = $jolt_fr;
-
             #[inline(always)]
             fn identity() -> Self {
                 Self(<$projective as ::ark_ff::Zero>::zero())
@@ -297,13 +315,16 @@ macro_rules! impl_jolt_group_wrapper {
 
             #[inline]
             fn scalar_mul<F: ::jolt_field::JoltField>(&self, scalar: &F) -> Self {
-                Self(self.0 * $crate::ec::ark_wrapper::field_to_ark_fr::<F, $ark_fr>(scalar))
+                Self($scalar_mul(
+                    &self.0,
+                    $crate::ec::ark_wrapper::field_to_ark_fr::<F, $ark_fr>(scalar),
+                ))
             }
 
             #[inline]
             fn msm<F: ::jolt_field::JoltField>(bases: &[Self], scalars: &[F]) -> Self {
                 use ::ark_ec::{CurveGroup, VariableBaseMSM};
-                use ::ark_ff::PrimeField;
+                use ::ark_ff::{One, PrimeField};
                 // Arkworks' msm_bigint silently truncates to the shorter slice,
                 // producing a wrong group element instead of failing.
                 assert_eq!(
@@ -314,8 +335,13 @@ macro_rules! impl_jolt_group_wrapper {
                 if bases.is_empty() {
                     return Self::identity();
                 }
-                let affines: Vec<$affine> = if bases.len() == 1 {
-                    bases.iter().map(|b| b.0.into_affine()).collect()
+                // Bases already in affine form (Z == 1, e.g. SRS points) are copied
+                // without the batch inversion `normalize_batch` would run.
+                let affines: Vec<$affine> = if bases.iter().all(|b| b.0.z.is_one()) {
+                    bases
+                        .iter()
+                        .map(|b| <$affine>::new_unchecked(b.0.x, b.0.y))
+                        .collect()
                 } else {
                     <$projective as CurveGroup>::normalize_batch(Self::as_inner_slice(bases))
                 };
@@ -336,7 +362,7 @@ macro_rules! impl_jolt_group_wrapper {
 /// with additive `JoltGroup` notation, multiplicative `Mul`/`MulAssign` aliases,
 /// cyclotomic exponentiation fast paths, and r-torsion subgroup validation on decode.
 macro_rules! impl_jolt_gt_wrapper {
-    ($wrapper:ident, $fq12:ty, $jolt_fr:ty, $ark_fr:ty, $doc:literal) => {
+    ($wrapper:ident, $fq12:ty, $ark_fr:ty, $doc:literal) => {
         #[doc = $doc]
         #[derive(Clone, Copy, Eq, PartialEq)]
         #[repr(transparent)]
@@ -425,10 +451,11 @@ macro_rules! impl_jolt_gt_wrapper {
                     <$fq12 as ::ark_serialize::CanonicalDeserialize>::deserialize_with_mode(
                         reader, compress, validate,
                     )?;
-                if validate == ::ark_serialize::Validate::Yes {
-                    let _ = Self::validate_inner(inner)
-                        .map_err(|_| ::ark_serialize::SerializationError::InvalidData)?;
-                }
+                // Validated under every `Validate` mode: an unchecked zero would
+                // make `Neg`/`Sub` panic, and a non-r-torsion element would break
+                // the cyclotomic exponentiation in `scalar_mul`/`msm`.
+                let inner = Self::validate_inner(inner)
+                    .map_err(|_| ::ark_serialize::SerializationError::InvalidData)?;
                 Ok(Self(inner))
             }
         }
@@ -523,8 +550,6 @@ macro_rules! impl_jolt_gt_wrapper {
         }
 
         impl $crate::JoltGroup for $wrapper {
-            type ScalarField = $jolt_fr;
-
             #[inline(always)]
             fn identity() -> Self {
                 Self(<$fq12 as ::ark_ff::Field>::ONE)

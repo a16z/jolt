@@ -1,14 +1,15 @@
 use ark_bls12_381::{Fr as ArkFr, G2Affine, G2Projective};
-use jolt_field::Bls12381Fr;
 
 use crate::ec::ark_wrapper::impl_jolt_group_wrapper;
+use crate::ec::bls12_381::glv::g2::scalar_mul_g2;
 
 impl_jolt_group_wrapper!(
     Bls12381G2,
     G2Projective,
     G2Affine,
-    Bls12381Fr,
     ArkFr,
+    check_on_curve = true,
+    scalar_mul = scalar_mul_g2,
     "BLS12-381 G2 group element (projective coordinates)."
 );
 
@@ -85,6 +86,7 @@ mod tests {
         off_curve.serialize_uncompressed(&mut uncompressed).unwrap();
 
         assert!(Bls12381G2::deserialize_uncompressed(&uncompressed[..]).is_err());
+        assert!(Bls12381G2::deserialize_uncompressed_unchecked(&uncompressed[..]).is_err());
         assert!(Bls12381G2::from(G2Projective::from(off_curve))
             .check()
             .is_err());

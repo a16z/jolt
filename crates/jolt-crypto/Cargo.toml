@@ -39,7 +39,13 @@ bls12-381 = [
   "dep:ark-std",
   "jolt-field/bls12-381",
 ]
-parallel = ["dep:rayon", "jolt-poly/parallel"]
+parallel = [
+  "dep:rayon",
+  "jolt-poly/parallel",
+  "ark-ec?/parallel",
+  "ark-ff?/parallel",
+  "ark-std?/parallel",
+]
 
 [dependencies]
 jolt-field = { path = "../jolt-field", default-features = false }
@@ -64,6 +70,7 @@ rayon = { workspace = true, optional = true }
 jolt-optimizations = { workspace = true }
 ark-std = { workspace = true }
 rand_chacha = { workspace = true }
+sha2 = { workspace = true }
 serde_json = { workspace = true, features = ["std"] }
 bincode = { workspace = true }
 criterion = { workspace = true }

@@ -1,14 +1,14 @@
 use ark_bn254::{Fr as ArkFr, G2Affine, G2Projective};
-use jolt_field::Fr;
 
-use crate::ec::ark_wrapper::impl_jolt_group_wrapper;
+use crate::ec::ark_wrapper::{ark_scalar_mul, impl_jolt_group_wrapper};
 
 impl_jolt_group_wrapper!(
     Bn254G2,
     G2Projective,
     G2Affine,
-    Fr,
     ArkFr,
+    check_on_curve = false,
+    scalar_mul = ark_scalar_mul,
     "BN254 G2 group element (projective coordinates)."
 );
 
