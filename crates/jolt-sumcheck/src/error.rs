@@ -277,7 +277,7 @@ pub enum SumcheckError<F: Field> {
     #[error("integer sumcheck domain of size {domain_size} is not distinct in the field")]
     IntegerDomainNotDistinct { domain_size: usize },
 
-    /// A single-instance sumcheck declared degree bound zero.
+    /// A sumcheck round declared degree bound zero where at least one is required.
     #[error("sumcheck degree bound must be at least 1")]
     ZeroDegreeBound,
 
