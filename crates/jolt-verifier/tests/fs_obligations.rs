@@ -598,6 +598,8 @@ fn is_absorb_method(name: &str) -> bool {
             | "append_values"
             | "bind_derived"
             | "check_public_grind"
+            | "receive_values"
+            | "send_values"
     )
 }
 

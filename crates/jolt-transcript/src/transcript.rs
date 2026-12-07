@@ -34,7 +34,7 @@ use spongefish::{
 };
 
 use crate::challenge::message_bytes;
-use crate::codec::{word_padding, AlignedBytes, BytesMsg, INLINE_BYTES, WORD_BYTES};
+use crate::codec::{encode_values, AlignedBytes, BytesMsg, WORD_BYTES};
 use crate::pow::{nonce_word, SpongePow, CHECK_BYTES};
 use crate::{ChallengeCodec, ChallengeSetSize, UniformBytes};
 use sealed::Sealed;
@@ -106,31 +106,7 @@ pub trait Transcript: Sealed {
         if values.is_empty() {
             return;
         }
-        let mut inline = AlignedBytes::<INLINE_BYTES>::default();
-        let mut len = 0;
-        let mut values = values.iter();
-        while let Some(value) = values.next() {
-            let encoding = value.encode();
-            let encoded = encoding.as_ref();
-            let end = len + encoded.len();
-            if let Some(dst) = inline.0.get_mut(len..end) {
-                dst.copy_from_slice(encoded);
-                len = end;
-            } else {
-                let mut bytes = Vec::with_capacity(end + word_padding(end));
-                bytes.extend_from_slice(inline.0.split_at(len).0);
-                bytes.extend_from_slice(encoded);
-                // The next encoding may borrow the same storage.
-                drop(encoding);
-                for value in values {
-                    bytes.extend_from_slice(value.encode().as_ref());
-                }
-                bytes.resize(bytes.len() + word_padding(bytes.len()), 0);
-                self.absorb(&WordAligned(&bytes));
-                return;
-            }
-        }
-        self.absorb(&WordAligned(inline.0.split_at(len + word_padding(len)).0));
+        self.absorb(&encode_values(values));
     }
 
     /// Absorbs `bytes` as a [`BytesMsg`]: a `u64` length, the bytes, and zero
@@ -177,15 +153,6 @@ pub trait Transcript: Sealed {
 }
 
 impl<T: Sealed + ?Sized> Transcript for T {}
-
-/// Bytes already padded to a whole number of words, absorbed as they are.
-struct WordAligned<'a>(&'a [u8]);
-
-impl Encoding for WordAligned<'_> {
-    fn encode(&self) -> impl AsRef<[u8]> {
-        self.0
-    }
-}
 
 /// A transcript that draws challenges in `F`.
 pub trait FieldTranscript<F>: Transcript {
