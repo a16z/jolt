@@ -87,12 +87,12 @@ fn check_indices<'a>(
 )]
 fn reduce(bases: &[G1Affine], indices_sets: &[impl AsRef<[usize]> + Sync]) -> Vec<G1Affine> {
     #[cfg(feature = "parallel")]
-    fn reduce_wide_levels(points: &mut Vec<G1Affine>) {
+    fn reduce_wide_levels(mut points: Vec<G1Affine>) -> Vec<G1Affine> {
         const PAIRS_PER_CHUNK: usize = 512;
         const MIN_PARALLEL_PAIRS: usize = 2 * PAIRS_PER_CHUNK;
 
         if points.len() / 2 < MIN_PARALLEL_PAIRS {
-            return;
+            return points;
         }
         let mut next = vec![G1Affine::identity(); points.len().div_ceil(2)];
         let mut denominators = vec![Fq::ZERO; points.len() / 2];
@@ -117,8 +117,9 @@ fn reduce(bases: &[G1Affine], indices_sets: &[impl AsRef<[usize]> + Sync]) -> Ve
                     }
                 });
             next.extend_from_slice(tail);
-            std::mem::swap(points, &mut next);
+            std::mem::swap(&mut points, &mut next);
         }
+        points
     }
 
     let mut total = 0;
@@ -150,7 +151,7 @@ fn reduce(bases: &[G1Affine], indices_sets: &[impl AsRef<[usize]> + Sync]) -> Ve
 
     #[cfg(feature = "parallel")]
     if let [set] = sets.as_mut_slice() {
-        reduce_wide_levels(&mut points);
+        points = reduce_wide_levels(points);
         set.end = points.len();
     }
     let mut denominators = Vec::with_capacity(points.len() / 2);

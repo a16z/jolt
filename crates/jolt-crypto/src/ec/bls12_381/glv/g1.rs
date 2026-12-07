@@ -472,9 +472,8 @@ impl FixedBase {
 
 /// Returns `base * scalars[i]` in input order.
 ///
-/// When every scalar is equal, this computes one product and copies it. Otherwise,
-/// fewer than 64 scalars share one width-4 window table for `base`, and longer
-/// inputs share a signed width-7 fixed-base table.
+/// When every scalar is equal, this computes one product and copies it. Otherwise
+/// all scalars share one table built from `base`, chosen by the input length.
 pub fn fixed_base_vector_msm_g1(base: &G1Projective, scalars: &[Fr]) -> Vec<G1Projective> {
     let Some((&first, rest)) = scalars.split_first() else {
         return Vec::new();

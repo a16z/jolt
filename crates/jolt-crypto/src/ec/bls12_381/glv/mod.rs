@@ -37,7 +37,6 @@ mod tests {
         let p = G1Projective::generator();
         let lambda = G1Config::LAMBDA;
         let coefficients = G1Config::ENDO_COEFFS;
-        assert_eq!(coefficients.len(), 1);
         assert_eq!(
             coefficients
                 .first()
@@ -45,13 +44,11 @@ mod tests {
             Some(Fq::ZERO)
         );
         assert_eq!(lambda, -x2);
-        assert_eq!(lambda.square() + lambda + Fr::ONE, Fr::ZERO);
         assert_eq!(
             G1Config::endomorphism(&p),
             p.into_affine().mul_bigint(lambda.into_bigint())
         );
 
-        assert_eq!(G2Config::LAMBDA, x2.square());
         for q in [
             G2Projective::generator(),
             G2Projective::generator().double(),

@@ -1,3 +1,11 @@
+#![cfg_attr(
+    feature = "parallel",
+    expect(
+        clippy::unwrap_used,
+        reason = "the test builds a fixed-size thread pool"
+    )
+)]
+
 use ark_bls12_381::{Fr, G1Affine, G1Projective, G2Projective};
 use ark_ec::short_weierstrass::{Projective, SWCurveConfig};
 use ark_ec::{AdditiveGroup, AffineRepr, CurveGroup, PrimeGroup};
@@ -95,15 +103,7 @@ fn g1_routines_match_arkworks() {
 }
 
 // 1,025 points on 16 threads span full Rayon chunks and a one-point final chunk.
-// Serial builds check a prefix that still includes identity points.
 #[test]
-#[cfg_attr(
-    feature = "parallel",
-    expect(
-        clippy::unwrap_used,
-        reason = "the test builds a fixed-size thread pool"
-    )
-)]
 fn g1_updates_cross_parallel_chunks() {
     let len = if cfg!(feature = "parallel") { 1025 } else { 64 };
     let mut point = G1Projective::generator();
@@ -263,7 +263,7 @@ fn coordinates<P: SWCurveConfig>(points: &[Projective<P>]) -> Vec<[P::BaseField;
 #[test]
 fn vector_updates_reject_length_mismatch_without_writing() {
     let mut rng = ChaCha20Rng::seed_from_u64(384);
-    let scalar = Fr::rand(&mut rng);
+    let random = Fr::rand(&mut rng);
     // Unnormalized points make an in-place rewrite visible in the coordinates.
     let g1: Vec<_> = (0..4)
         .map(|_| G1Projective::rand(&mut rng).double())
@@ -271,7 +271,10 @@ fn vector_updates_reject_length_mismatch_without_writing() {
     let g2: Vec<_> = (0..4)
         .map(|_| G2Projective::rand(&mut rng).double())
         .collect();
-    for addends in [2, 4] {
+    for (addends, scalar) in [2, 4]
+        .into_iter()
+        .flat_map(|addends| [random, Fr::ONE, Fr::ZERO].map(|scalar| (addends, scalar)))
+    {
         let mismatch = Err(Bls12381RoutineError::LengthMismatch {
             expected: 3,
             actual: addends,
@@ -309,24 +312,33 @@ fn batch_additions_reject_out_of_bounds_indices() {
     let bases: Vec<_> = (0..3).map(|_| G1Projective::rand(&mut rng)).collect();
     let affines = G1Projective::normalize_batch(&bases);
     for len in [0, 3] {
-        let out_of_bounds = Bls12381RoutineError::IndexOutOfBounds {
-            index: len,
+        let out_of_bounds = |index| Bls12381RoutineError::IndexOutOfBounds {
+            index,
             bases_len: len,
         };
         let (bases, affines) = (&bases[..len], &affines[..len]);
-        assert_eq!(batch_g1_additions(affines, &[len]), Err(out_of_bounds));
-        assert_eq!(batch_g1_additions(affines, &[len, len]), Err(out_of_bounds));
-        let mut sets = vec![vec![vec![len]], vec![vec![], vec![len]]];
+        assert_eq!(batch_g1_additions(affines, &[len]), Err(out_of_bounds(len)));
+        assert_eq!(
+            batch_g1_additions(affines, &[len + 1, len]),
+            Err(out_of_bounds(len + 1))
+        );
+        let mut cases = vec![
+            (vec![vec![len]], len),
+            (vec![vec![], vec![len]], len),
+            (vec![vec![len + 1], vec![len]], len + 1),
+        ];
         if len > 0 {
-            sets.push(vec![vec![0], vec![len]]);
-            assert_eq!(batch_g1_additions(affines, &[0, len]), Err(out_of_bounds));
-        }
-        for sets in &sets {
-            assert_eq!(batch_g1_additions_multi(bases, sets), Err(out_of_bounds));
             assert_eq!(
-                batch_g1_additions_multi_affine(affines, sets),
-                Err(out_of_bounds)
+                batch_g1_additions(affines, &[0, len]),
+                Err(out_of_bounds(len))
             );
+            cases.push((vec![vec![0], vec![len]], len));
+            cases.push((vec![vec![0], vec![len + 1, len]], len + 1));
+        }
+        for (sets, index) in &cases {
+            let error = out_of_bounds(*index);
+            assert_eq!(batch_g1_additions_multi(bases, sets), Err(error));
+            assert_eq!(batch_g1_additions_multi_affine(affines, sets), Err(error));
         }
     }
 }
