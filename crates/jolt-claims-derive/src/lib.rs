@@ -260,11 +260,12 @@ fn named_fields(data: &Data, span: Span) -> Result<Vec<Field>> {
 
 /// A claim struct must have exactly one unbounded generic type parameter (the
 /// opening *cell*, conventionally `C`) and no lifetimes, consts, or
-/// where-clause: the derive instantiates it at `F` (value form), `Vec<F>`
-/// (point form), and any cell pair `__A`/`__B` (`MapCells`), so any other shape
-/// or bound would make those instantiations ill-formed. Errors clearly rather
-/// than emitting a wrongly instantiated impl.
-fn single_cell_type_param(generics: &Generics) -> Result<()> {
+/// where-clause: `#[derive(OutputClaims)]` instantiates it at `F` (value form),
+/// `Vec<F>` (point form), and unbounded `__A`/`__B` (`MapCells`), and
+/// `#[derive(InputClaims)]` enforces the same rule so both derives accept one
+/// struct shape. Errors clearly rather than emitting a wrongly instantiated
+/// impl.
+fn ensure_single_cell_generic(generics: &Generics) -> Result<()> {
     match (
         generics.where_clause.as_ref(),
         generics.params.len(),
@@ -273,7 +274,7 @@ fn single_cell_type_param(generics: &Generics) -> Result<()> {
         (None, 1, Some(GenericParam::Type(type_param))) if type_param.bounds.is_empty() => Ok(()),
         _ => Err(Error::new_spanned(
             generics,
-            "OutputClaims/InputClaims require exactly one generic type parameter (the opening cell, e.g. `<C>`)",
+            "OutputClaims/InputClaims require exactly one unbounded generic type parameter and no where clause (the opening cell, e.g. `<C>`)",
         )),
     }
 }
@@ -493,7 +494,7 @@ fn id_expr(
 
 fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
     let name = &input.ident;
-    single_cell_type_param(&input.generics)?;
+    ensure_single_cell_generic(&input.generics)?;
     let namespace = parse_namespace(&input.attrs)?;
     let struct_relation = parse_struct_relation(&input.attrs)?;
     let fields = named_fields(&input.data, name.span())?;
@@ -702,7 +703,7 @@ fn point_accessor(plan: &FieldPlan) -> TokenStream2 {
 
 fn expand_input(input: DeriveInput) -> Result<TokenStream2> {
     let name = &input.ident;
-    single_cell_type_param(&input.generics)?;
+    ensure_single_cell_generic(&input.generics)?;
     let namespace = parse_namespace(&input.attrs)?;
     let fields = named_fields(&input.data, name.span())?;
     let plans = fields
