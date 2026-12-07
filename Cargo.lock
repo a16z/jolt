@@ -3279,7 +3279,7 @@ checksum = "92ecc6618181def0457392ccd0ee51198e065e016d1d527a7ac1b6dc7c1f09d2"
 [[package]]
 name = "jeth-inlines-blake2f"
 version = "0.1.0"
-source = "git+https://github.com/a16z/jeth?rev=54d63c4bd876fb217c6670b47100e1dc5ad856f8#54d63c4bd876fb217c6670b47100e1dc5ad856f8"
+source = "git+https://github.com/a16z/jeth?rev=c1fc8cf1bf15379bf4e3db220da6960aa7d228b4#c1fc8cf1bf15379bf4e3db220da6960aa7d228b4"
 dependencies = [
  "jolt-inlines-sdk",
 ]
@@ -3287,7 +3287,7 @@ dependencies = [
 [[package]]
 name = "jeth-inlines-bls12-381"
 version = "0.1.0"
-source = "git+https://github.com/a16z/jeth?rev=54d63c4bd876fb217c6670b47100e1dc5ad856f8#54d63c4bd876fb217c6670b47100e1dc5ad856f8"
+source = "git+https://github.com/a16z/jeth?rev=c1fc8cf1bf15379bf4e3db220da6960aa7d228b4#c1fc8cf1bf15379bf4e3db220da6960aa7d228b4"
 dependencies = [
  "jolt-inlines-sdk",
 ]
@@ -3295,7 +3295,7 @@ dependencies = [
 [[package]]
 name = "jeth-inlines-bn254"
 version = "0.1.0"
-source = "git+https://github.com/a16z/jeth?rev=54d63c4bd876fb217c6670b47100e1dc5ad856f8#54d63c4bd876fb217c6670b47100e1dc5ad856f8"
+source = "git+https://github.com/a16z/jeth?rev=c1fc8cf1bf15379bf4e3db220da6960aa7d228b4#c1fc8cf1bf15379bf4e3db220da6960aa7d228b4"
 dependencies = [
  "jolt-inlines-sdk",
 ]

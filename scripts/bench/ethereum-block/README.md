@@ -31,8 +31,7 @@ from different commits
    `prepare` replaces the directory's `jeth` entry.
 3. It writes a `[patch]` table into the copy that points jeth's ten Jolt
    dependencies at this checkout. Each benchmark leg therefore builds the guest
-   against its own Jolt crates. It then moves each package of
-   `GUEST_LOCK_UPDATES` in the copy's lockfile with `cargo update --precise`.
+   against its own Jolt crates.
 4. It builds `jeth-guest` with jeth's default features and the `validate_block`
    entry point, using this repository's toolchain. It passes
    `--config 'build.warnings="warn"'` to that Cargo build, which outranks the
@@ -142,9 +141,7 @@ Then:
    ```
 
 3. If `prepare` reports a Jolt package from Git, add the package to
-   `JOLT_PACKAGES` in that file. If `cargo update` rejects an entry of
-   `GUEST_LOCK_UPDATES`, jeth's lockfile no longer holds that version: remove
-   the entry. If it rejects an input, jeth's container,
+   `JOLT_PACKAGES` in that file. If it rejects an input, jeth's container,
    code library or advice calls changed: regenerate that block's files from
    its raw files. If the raw files of block 26433846 are unavailable, no
    endpoint serves its witness any more and jeth has not frozen it, choose
@@ -162,12 +159,6 @@ a change only after it is on Jolt's main. That pull request therefore removes
 the `ethereum-block` cases from `suites.json` and that CI job, and the pull
 request that moves the pin to a jeth commit built for the new Jolt restores
 them.
-
-A dependency bump whose job fails with `failed to select a version for
-<package>` needs no change in jeth. jeth's guest lockfile holds that package at
-a version older than a new dependency of the Jolt crates accepts, and Cargo
-does not move it. That pull request adds the lockfile entry and the root
-`Cargo.lock`'s version of the package to `GUEST_LOCK_UPDATES`.
 
 A change that jeth's three inline crates cannot compile against fails every
 build of `jolt-prover` with `profiling`. That pull request also removes the
