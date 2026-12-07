@@ -48,7 +48,9 @@
 //! - `#[opening(VirtualVariant)]` — a virtual-polynomial opening.
 //! - `#[opening(VirtualVariant(Payload::PATH))]` — a payload-carrying virtual
 //!   variant, e.g. `#[opening(OpFlags(CircuitFlags::VirtualInstruction))]`. The
-//!   payload tokens are emitted verbatim, so they must resolve at the derive site.
+//!   payload tokens are emitted verbatim in both `OutputClaims<F>` and
+//!   unbounded `MapCells<A, B>` impls, so they must resolve at the derive site
+//!   without relying on `JoltField` bounds on `Self`.
 //! - `#[opening(committed = CommittedVariant)]` — a committed opening.
 //! - `#[opening(trusted_advice)]` / `#[opening(untrusted_advice)]` — an advice
 //!   opening.
@@ -492,6 +494,14 @@ fn id_expr(
     }
 }
 
+fn non_colliding_ident(base: &str, avoid: &Ident) -> Ident {
+    let mut name = base.to_owned();
+    while avoid == name.as_str() {
+        name.push('_');
+    }
+    Ident::new(&name, Span::mixed_site())
+}
+
 fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
     let name = &input.ident;
     ensure_single_cell_generic(&input.generics)?;
@@ -515,6 +525,12 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
     // Field initializers for `MapCells`, in declaration order (struct literal
     // fields evaluate in written order, so cells are visited canonically).
     let mut map_fields = Vec::new();
+    let map_a = non_colliding_ident("__A", name);
+    let map_b = non_colliding_ident("__B", name);
+    let map_e = non_colliding_ident("__E", name);
+    let map_f = Ident::new("__jolt_map_f", Span::mixed_site());
+    let map_cell = Ident::new("__jolt_map_cell", Span::mixed_site());
+    let map_index = Ident::new("__jolt_map_index", Span::mixed_site());
 
     for plan in &plans {
         let FieldPlan {
@@ -526,14 +542,15 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
         } = plan;
         if *is_many {
             let id = id_expr(&namespace, kind, relation, Some(quote!(index)));
+            let map_id = id_expr(&namespace, kind, relation, Some(quote!(#map_index)));
             order_chains.push(quote!(.chain(self.#ident.iter().enumerate().map(|(index, _)| #id))));
             map_fields.push(quote! {
                 #ident: self
                     .#ident
                     .iter()
                     .enumerate()
-                    .map(|(index, __cell)| f(&#id, __cell))
-                    .collect::<::core::result::Result<::std::vec::Vec<_>, __E>>()?,
+                    .map(|(#map_index, #map_cell)| #map_f(&#map_id, #map_cell))
+                    .collect::<::core::result::Result<::std::vec::Vec<_>, #map_e>>()?,
             });
             value_chains.push(quote!(.chain(self.#ident.iter().copied())));
             resolve_arms.push(quote! {
@@ -558,7 +575,7 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
             let id = id_expr(&namespace, kind, relation, None);
             order_chains.push(quote!(.chain(self.#ident.as_ref().map(|_| #id))));
             map_fields.push(quote! {
-                #ident: self.#ident.as_ref().map(|__cell| f(&#id, __cell)).transpose()?,
+                #ident: self.#ident.as_ref().map(|#map_cell| #map_f(&#id, #map_cell)).transpose()?,
             });
             value_chains.push(quote!(.chain(self.#ident.iter().copied())));
             resolve_arms.push(quote! {
@@ -573,7 +590,7 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
             let id = id_expr(&namespace, kind, relation, None);
             order_chains.push(quote!(.chain(::core::iter::once(#id))));
             map_fields.push(quote! {
-                #ident: f(&#id, &self.#ident)?,
+                #ident: #map_f(&#id, &self.#ident)?,
             });
             value_chains.push(quote!(.chain(::core::iter::once(self.#ident))));
             resolve_arms.push(quote! {
@@ -658,13 +675,13 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
             }
         }
 
-        impl<__A, __B> ::jolt_claims::MapCells<__A, __B, #id_ty> for #name<__A> {
-            type Mapped = #name<__B>;
+        impl<#map_a, #map_b> ::jolt_claims::MapCells<#map_a, #map_b, #id_ty> for #name<#map_a> {
+            type Mapped = #name<#map_b>;
 
-            fn try_map_cells<__E>(
+            fn try_map_cells<#map_e>(
                 &self,
-                f: &mut impl ::core::ops::FnMut(&#id_ty, &__A) -> ::core::result::Result<__B, __E>,
-            ) -> ::core::result::Result<#name<__B>, __E> {
+                #map_f: &mut impl ::core::ops::FnMut(&#id_ty, &#map_a) -> ::core::result::Result<#map_b, #map_e>,
+            ) -> ::core::result::Result<#name<#map_b>, #map_e> {
                 ::core::result::Result::Ok(#name {
                     #(#map_fields)*
                 })

@@ -110,16 +110,16 @@ pub trait OutputClaims<F: JoltField, O = JoltOpeningId> {
         O: core::fmt::Debug;
 }
 
-/// A produced-claim struct over cell type `A`, mapped cell by cell into the
-/// same struct over cell type `B`.
+/// A produced-claim carrier over cell type `A`, mapped cell by cell into the
+/// same claim carrier over cell type `B`.
 ///
 /// Cells are visited in canonical (field-declaration) order, each with its
 /// opening id, and the result has exactly the source's shape: every `Vec`
-/// family keeps its length and every `Option` cell its presence.
-/// `#[derive(OutputClaims)]` implements it; the non-derived output types
-/// implement it by hand.
+/// family keeps its length, every `Option` cell its presence, and every enum
+/// its variant. `#[derive(OutputClaims)]` implements it; the non-derived
+/// output types implement it by hand.
 pub trait MapCells<A, B, O = JoltOpeningId> {
-    /// The same struct over cell type `B`.
+    /// The same claim carrier over cell type `B`.
     type Mapped;
 
     /// Map every cell through `f`, stopping at the first error.
@@ -453,5 +453,33 @@ mod opening_family_tests {
             assert_eq!(failed, Err((expected_id, expected_value)));
             assert_eq!(calls, fail_at);
         }
+    }
+
+    #[test]
+    fn map_cells_hygiene_avoids_colliding_carrier_and_payload_names() {
+        use jolt_riscv::CircuitFlags::Load as f;
+
+        #[derive(Debug, PartialEq, Eq, OutputClaims)]
+        #[relation(SpartanOuter)]
+        struct __A<C> {
+            #[opening(OpFlags(f))]
+            flag: C,
+        }
+
+        let mapped = __A {
+            flag: Fr::from_u64(7),
+        }
+        .try_map_cells(&mut |id, value| Ok::<_, ()>((*id, *value)))
+        .unwrap();
+        assert_eq!(
+            mapped.flag,
+            (
+                JoltOpeningId::virtual_polynomial(
+                    JoltVirtualPolynomial::OpFlags(f),
+                    JoltRelationId::SpartanOuter,
+                ),
+                Fr::from_u64(7),
+            )
+        );
     }
 }
