@@ -5,10 +5,12 @@
 # jolt-dory's types are built against the patched fork. Apply the same patches
 # here so both sides see the same `ark-ff`.
 [patch.crates-io]
+ark-bls12-381 = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
 ark-bn254 = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
 ark-ec = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
 ark-ff = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
 ark-serialize = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
+dory-pcs = { git = "https://github.com/quangvdao/dory.git", rev = "572fa692a3dca5f8ee56236dc63fbbf379adf319" }
 
 [package]
 name = "jolt-dory-fuzz"
