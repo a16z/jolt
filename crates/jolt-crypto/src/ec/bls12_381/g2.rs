@@ -30,28 +30,6 @@ mod tests {
     use rand_core::SeedableRng;
 
     #[test]
-    fn deserialize_accepts_subgroup_point() {
-        let g = Bls12381::g2_generator();
-        let json = serde_json::to_string(&g).unwrap();
-        let recovered: Bls12381G2 = serde_json::from_str(&json).unwrap();
-        assert_eq!(recovered, g);
-
-        let mut compressed = Vec::new();
-        g.serialize_compressed(&mut compressed).unwrap();
-        assert_eq!(
-            Bls12381G2::deserialize_compressed(&compressed[..]).unwrap(),
-            g
-        );
-
-        let mut uncompressed = Vec::new();
-        g.serialize_uncompressed(&mut uncompressed).unwrap();
-        assert_eq!(
-            Bls12381G2::deserialize_uncompressed(&uncompressed[..]).unwrap(),
-            g
-        );
-    }
-
-    #[test]
     fn deserialize_checks_subgroup_only_when_validating() {
         let mut rng = ChaCha20Rng::seed_from_u64(29);
         let point = loop {

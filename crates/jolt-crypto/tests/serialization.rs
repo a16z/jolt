@@ -161,6 +161,15 @@ mod bls12_381_golden_and_validation {
         let g1_serde: Vec<u8> =
             serde_json::from_str(&serde_json::to_string(&g1).expect("json")).expect("vec");
         assert_eq!(g1_serde.as_slice(), &G1_GEN_COMPRESSED);
+        assert_eq!(
+            Bls12381G1::deserialize_compressed(&G1_GEN_COMPRESSED[..]).expect("deser g1"),
+            g1
+        );
+        let g1_json = serde_json::to_string(&G1_GEN_COMPRESSED.to_vec()).expect("json");
+        assert_eq!(
+            serde_json::from_str::<Bls12381G1>(&g1_json).expect("serde g1"),
+            g1
+        );
 
         let mut g1_uncomp = Vec::new();
         g1.serialize_uncompressed(&mut g1_uncomp)
@@ -184,6 +193,15 @@ mod bls12_381_golden_and_validation {
         let g2_serde: Vec<u8> =
             serde_json::from_str(&serde_json::to_string(&g2).expect("json")).expect("vec");
         assert_eq!(g2_serde.as_slice(), &G2_GEN_COMPRESSED);
+        assert_eq!(
+            Bls12381G2::deserialize_compressed(&G2_GEN_COMPRESSED[..]).expect("deser g2"),
+            g2
+        );
+        let g2_json = serde_json::to_string(&G2_GEN_COMPRESSED.to_vec()).expect("json");
+        assert_eq!(
+            serde_json::from_str::<Bls12381G2>(&g2_json).expect("serde g2"),
+            g2
+        );
 
         let mut g2_uncomp = Vec::new();
         g2.serialize_uncompressed(&mut g2_uncomp)

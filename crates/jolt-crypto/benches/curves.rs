@@ -278,7 +278,10 @@ mod suite {
 
                 // Small batches with signed narrow scalars (-2 and 0..14) and
                 // with full-width scalars, at and across the Straus cutoffs
-                // (32 terms for G1, 16 for G2), against arkworks' serial MSMs.
+                // (32 terms for G1, 24 for G2), against arkworks' `msm_u8` and
+                // `msm_bigint_serial`. With `ark-ec/parallel`,
+                // `msm_bigint_serial` still sorts the scalars and runs its
+                // full-width windows on rayon, so it is not a one-thread baseline.
                 let narrow: Vec<i64> = (0..128)
                     .map(|i| if i % 16 >= 14 { -2 } else { i % 16 })
                     .collect();
@@ -346,22 +349,30 @@ mod suite {
                                 )
                         });
                     });
-                    ark_group.bench_with_input(BenchmarkId::new("full_msm_g1", n), &n, |b, &n| {
-                        b.iter(|| {
-                            <$ark_g1>::msm_bigint_serial(
-                                black_box(&g1_ark_affs[..n]),
-                                black_box(&full_bigints[..n]),
-                            )
-                        });
-                    });
-                    ark_group.bench_with_input(BenchmarkId::new("full_msm_g2", n), &n, |b, &n| {
-                        b.iter(|| {
-                            <$ark_g2>::msm_bigint_serial(
-                                black_box(&g2_ark_affs[..n]),
-                                black_box(&full_bigints[..n]),
-                            )
-                        });
-                    });
+                    ark_group.bench_with_input(
+                        BenchmarkId::new("msm_bigint_serial_g1", n),
+                        &n,
+                        |b, &n| {
+                            b.iter(|| {
+                                <$ark_g1>::msm_bigint_serial(
+                                    black_box(&g1_ark_affs[..n]),
+                                    black_box(&full_bigints[..n]),
+                                )
+                            });
+                        },
+                    );
+                    ark_group.bench_with_input(
+                        BenchmarkId::new("msm_bigint_serial_g2", n),
+                        &n,
+                        |b, &n| {
+                            b.iter(|| {
+                                <$ark_g2>::msm_bigint_serial(
+                                    black_box(&g2_ark_affs[..n]),
+                                    black_box(&full_bigints[..n]),
+                                )
+                            });
+                        },
+                    );
                 }
                 ark_group.finish();
             }

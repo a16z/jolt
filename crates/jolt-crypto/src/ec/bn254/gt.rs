@@ -9,6 +9,7 @@ impl_jolt_gt_wrapper!(
     ArkFr,
     Fr,
     ark_deserialize = false,
+    into_inner = false,
     "BN254 target group element (pairing output).
 
 GT is mathematically multiplicative (Fq12 multiplication), but we expose it

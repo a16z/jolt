@@ -167,6 +167,10 @@ pub trait VectorCommitment:
 
     /// Verifies a row-combined opening and returns the evaluation at `entry_point`.
     ///
+    /// Checks the opening's shape (row and entry point lengths, row commitment
+    /// count, combined row length) before calling [`Self::capacity`] and
+    /// [`Self::verify`], so a malformed opening returns an error even for an
+    /// implementation whose `capacity` panics.
     fn verify_committed_rows(
         setup: &Self::Setup,
         row_commitments: &[Self::Output],

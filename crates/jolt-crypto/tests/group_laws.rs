@@ -184,7 +184,7 @@ macro_rules! curve_group_law_tests {
             #[test]
             fn msm_matches_reference_over_base_forms() {
                 let mut rng = ChaCha20Rng::seed_from_u64(73);
-                // Below and above the small-batch (Straus) cutoffs: 32 terms for G1, 16 for G2.
+                // Below and above the small-batch (Straus) cutoffs: 32 terms for G1, 24 for G2.
                 for len in [2usize, 7, 37, 64] {
                     let g1s: Vec<$g1> = (0..len)
                         .map(|_| random_g1(&mut rng) + random_g1(&mut rng))
@@ -237,15 +237,63 @@ macro_rules! curve_group_law_tests {
                 let len = 1025;
                 let g1s: Vec<$g1> = (0..len).map(|_| random_g1(&mut rng)).collect();
                 let g2s = g2_bases(&mut rng, len);
-                let scalars = signed_narrow_scalars(&mut rng, len, 8);
-                assert_eq!(
-                    <$g1>::msm(&g1s, &scalars),
-                    integer_double_and_add_msm(&g1s, &scalars)
-                );
-                assert_eq!(
-                    <$g2>::msm(&g2s, &scalars),
-                    integer_double_and_add_msm(&g2s, &scalars)
-                );
+                // 8-bit magnitudes take `msm_u8`, 64-bit ones (above u32::MAX) `msm_u64`.
+                for bits in [8, 64] {
+                    let scalars = signed_narrow_scalars(&mut rng, len, bits);
+                    assert_eq!(
+                        <$g1>::msm(&g1s, &scalars),
+                        integer_double_and_add_msm(&g1s, &scalars),
+                        "G1 {bits}-bit signed MSM mismatch"
+                    );
+                    assert_eq!(
+                        <$g2>::msm(&g2s, &scalars),
+                        integer_double_and_add_msm(&g2s, &scalars),
+                        "G2 {bits}-bit signed MSM mismatch"
+                    );
+                }
+            }
+
+            // 0, ±1, ±2, 2^k and 2^k - 1 at the top bits of both scalar
+            // fields (r - 1 and 2^k - 1 carry out of every signed window),
+            // then random full-width scalars.
+            fn edge_full_width_scalars(rng: &mut ChaCha20Rng, len: usize) -> Vec<$fr> {
+                let one = <$fr>::from_u64(1);
+                let mut power = one;
+                let mut powers = Vec::new();
+                for k in 1..=254 {
+                    power = power + power;
+                    if k >= 252 {
+                        powers.extend([power, power - one]);
+                    }
+                }
+                let mut scalars = vec![<$fr>::from_u64(0), one, -one, -(one + one), one + one];
+                scalars.extend(powers);
+                scalars.extend((scalars.len()..len).map(|_| <$fr>::random(rng)));
+                scalars.truncate(len);
+                scalars
+            }
+
+            #[test]
+            fn full_width_msm_matches_reference_on_edge_scalars_below_parallel_cutoff() {
+                let mut rng = ChaCha20Rng::seed_from_u64(76);
+                for len in [33usize, 64, 128] {
+                    let bases: Vec<$g1> = (0..len).map(|_| random_g1(&mut rng)).collect();
+                    let scalars = edge_full_width_scalars(&mut rng, len);
+                    assert_eq!(
+                        <$g1>::msm(&bases, &scalars),
+                        integer_double_and_add_msm(&bases, &scalars),
+                        "G1 full-width MSM mismatch at len {len}"
+                    );
+                }
+                for len in [17usize, 25, 32, 64] {
+                    let bases = g2_bases(&mut rng, len);
+                    let scalars = edge_full_width_scalars(&mut rng, len);
+                    assert_eq!(
+                        <$g2>::msm(&bases, &scalars),
+                        integer_double_and_add_msm(&bases, &scalars),
+                        "G2 full-width MSM mismatch at len {len}"
+                    );
+                }
             }
 
             fn random_g1(rng: &mut ChaCha20Rng) -> $g1 {

@@ -23,9 +23,13 @@ const EMPTY_GENERATORS_MSG: &str = "Pedersen setup requires at least one message
 ///
 /// Only groups whose order is the BN254 scalar field modulus give a sound
 /// commitment. In a BLS12-381 group, BN254 `Fr` scalars wrap at the wrong
-/// modulus, which breaks linearity, so every `VectorCommitment` entry point
-/// panics for `Bls12381G1`, `Bls12381G2` and `Bls12381GT`. BLS12-381 callers
-/// use [`TypedPedersen`], e.g. `TypedPedersen<Bls12381G1, Bls12381Fr>`.
+/// modulus, which breaks linearity, so the `VectorCommitment` methods
+/// `capacity`, `commit`, `verify` and `open_committed_rows` panic for
+/// `Bls12381G1`, `Bls12381G2` and `Bls12381GT`. `verify_committed_rows`
+/// panics too for a well-formed opening, but it checks the opening's shape
+/// before it calls `capacity`, so a malformed opening returns
+/// `Err(VectorOpeningError::...)` without reaching the check. BLS12-381
+/// callers use [`TypedPedersen`], e.g. `TypedPedersen<Bls12381G1, Bls12381Fr>`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(bound = "")]
 pub struct Pedersen<G: JoltGroup> {
@@ -194,8 +198,13 @@ impl<G: JoltGroup> Commitment for Pedersen<G> {
 ///
 /// # Panics
 ///
-/// Every method panics when `G` is `Bls12381G1`, `Bls12381G2` or
-/// `Bls12381GT`; use `TypedPedersen<G, Bls12381Fr>` for those groups.
+/// `capacity`, `commit`, `verify` and `open_committed_rows` panic when `G` is
+/// `Bls12381G1`, `Bls12381G2` or `Bls12381GT`; use
+/// `TypedPedersen<G, Bls12381Fr>` for those groups. `verify_committed_rows`
+/// checks the row and entry point lengths, the row commitment count and the
+/// combined row length before it calls `capacity`, so it returns
+/// `Err(VectorOpeningError::...)` for a malformed opening and panics only for
+/// a well-formed one.
 #[cfg(feature = "bn254")]
 impl<G: JoltGroup> VectorCommitment for Pedersen<G> {
     type Field = Fr;

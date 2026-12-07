@@ -28,28 +28,6 @@ mod tests {
     use rand_core::SeedableRng;
 
     #[test]
-    fn deserialize_accepts_subgroup_point() {
-        let g = Bls12381::g1_generator();
-        let json = serde_json::to_string(&g).unwrap();
-        let recovered: Bls12381G1 = serde_json::from_str(&json).unwrap();
-        assert_eq!(recovered, g);
-
-        let mut compressed = Vec::new();
-        g.serialize_compressed(&mut compressed).unwrap();
-        assert_eq!(
-            Bls12381G1::deserialize_compressed(&compressed[..]).unwrap(),
-            g
-        );
-
-        let mut uncompressed = Vec::new();
-        g.serialize_uncompressed(&mut uncompressed).unwrap();
-        assert_eq!(
-            Bls12381G1::deserialize_uncompressed(&uncompressed[..]).unwrap(),
-            g
-        );
-    }
-
-    #[test]
     fn deserialize_checks_subgroup_only_when_validating() {
         let mut rng = ChaCha20Rng::seed_from_u64(19);
         // BLS12-381 G1 has cofactor (x - 1)^2 / 3 ≈ 2^126, so a random curve point

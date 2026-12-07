@@ -87,7 +87,7 @@ pub(crate) fn ark_scalar_mul<P: CurveGroup>(point: &P, scalar: P::ScalarField) -
     *point * scalar
 }
 
-/// Smallest batch that the small-scalar MSMs and [`normalize`] split across
+/// Smallest batch that the signed-narrow MSMs and [`normalize`] split across
 /// rayon threads (as `normalize_batch` does with `ark-ec/parallel`); below it
 /// the dispatch overhead exceeds the work it spreads.
 const PARALLEL_MIN_LEN: usize = 1 << 10;
@@ -206,7 +206,11 @@ pub(crate) fn msm<C: SWCurveConfig, F: JoltField>(
     if prefers_straus(bases) {
         return straus_msm(bases, &bigints);
     }
-    Projective::msm_bigint(&to_affines(bases, trivial_z), &bigints)
+    let affines = to_affines(bases, trivial_z);
+    if bases.len() < parallel_msm_min_len::<C>() {
+        return serial_wnaf_msm(&affines, &bigints);
+    }
+    Projective::msm_bigint(&affines, &bigints)
 }
 
 /// Computes `Σᵢ scalars[i] · to_affine(&bases[i])` when every scalar is 0, 1
@@ -238,7 +242,7 @@ fn unit_scalar_msm<C: SWCurveConfig, B: Sync>(
         acc
     };
     #[cfg(feature = "parallel")]
-    if bases.len() >= PARALLEL_MIN_LEN {
+    if bases.len() >= unit_parallel_min_len::<C>() {
         let chunk_len = bases
             .len()
             .div_ceil(rayon::current_num_threads())
@@ -257,6 +261,23 @@ fn unit_scalar_msm<C: SWCurveConfig, B: Sync>(
             .into();
     }
     sum(bases, scalars).into()
+}
+
+/// Smallest batch that [`unit_scalar_msm`] splits across rayon threads, for
+/// G1 and for G2 (base field extension degree 1 and 2), chosen by the same
+/// rule as [`G1_PARALLEL_MSM_MIN_LEN`].
+#[cfg(feature = "parallel")]
+const G1_UNIT_PARALLEL_MIN_LEN: usize = 1 << 11;
+#[cfg(feature = "parallel")]
+const G2_UNIT_PARALLEL_MIN_LEN: usize = 1 << 11;
+
+#[cfg(feature = "parallel")]
+fn unit_parallel_min_len<C: SWCurveConfig>() -> usize {
+    if C::BaseField::extension_degree() == 1 {
+        G1_UNIT_PARALLEL_MIN_LEN
+    } else {
+        G2_UNIT_PARALLEL_MIN_LEN
+    }
 }
 
 /// Unsigned scalar width with an arkworks small-scalar MSM.
@@ -384,16 +405,128 @@ fn split_by_sign<C: SWCurveConfig, T, S: NarrowScalar>(
     (points, magnitudes, neg_start)
 }
 
-/// Largest batch, times the base field's extension degree, that
-/// [`straus_msm`] handles. Above it arkworks' parallel bucket MSM is faster;
-/// the cutoff shrinks for G2 because costlier additions gain more from
-/// threads (measured on BN254: G1 crossover near 32 terms, G2 near 16).
-const STRAUS_MAX_WORK: u64 = 32;
+/// Largest full-width batch that [`straus_msm`] handles, for G1 and for G2
+/// (base field extension degree 1 and 2). Above it [`serial_wnaf_msm`] is
+/// faster: measured on BN254 and BLS12-381, Straus wins through 17 terms on
+/// both groups, ties at 24, and loses from 32 terms on G2 and 33 on G1.
+const G1_STRAUS_MAX_LEN: usize = 32;
+const G2_STRAUS_MAX_LEN: usize = 24;
 
 /// Whether [`straus_msm`] is the faster MSM for this many bases.
 fn prefers_straus<C: SWCurveConfig>(bases: &[Projective<C>]) -> bool {
-    u64::try_from(bases.len())
-        .is_ok_and(|len| len.saturating_mul(C::BaseField::extension_degree()) <= STRAUS_MAX_WORK)
+    let max_len = if C::BaseField::extension_degree() == 1 {
+        G1_STRAUS_MAX_LEN
+    } else {
+        G2_STRAUS_MAX_LEN
+    };
+    bases.len() <= max_len
+}
+
+/// Smallest full-width batch that [`msm`] hands to arkworks' rayon-parallel
+/// `msm_bigint` instead of [`serial_wnaf_msm`], for G1 and for G2 (base field
+/// extension degree 1 and 2): the first measured power of two at which, with
+/// 16 rayon threads on BN254 and BLS12-381 alike, `msm_bigint` is more than
+/// 2.5 times as fast. Smaller gains (2.0x on G1 at 512 terms, 2.4x on G2 at
+/// 128) vanished on a loaded machine, where its thread dispatch stalls.
+const G1_PARALLEL_MSM_MIN_LEN: usize = 1 << 10;
+const G2_PARALLEL_MSM_MIN_LEN: usize = 1 << 8;
+
+fn parallel_msm_min_len<C: SWCurveConfig>() -> usize {
+    if C::BaseField::extension_degree() == 1 {
+        G1_PARALLEL_MSM_MIN_LEN
+    } else {
+        G2_PARALLEL_MSM_MIN_LEN
+    }
+}
+
+/// Serial bucket (Pippenger) MSM over signed `c`-bit window digits, with
+/// `2^(c-1)` buckets per window.
+///
+/// Arkworks' `msm_bigint` sorts the scalars by width class and runs its
+/// windows as rayon jobs even for a few dozen terms, where the thread
+/// dispatch costs more than the additions it spreads.
+fn serial_wnaf_msm<C: SWCurveConfig>(
+    bases: &[Affine<C>],
+    scalars: &[<C::ScalarField as PrimeField>::BigInt],
+) -> Projective<C> {
+    let terms: Vec<_> = bases
+        .iter()
+        .zip(scalars)
+        .filter(|(base, scalar)| !base.is_zero() && !scalar.is_zero())
+        .collect();
+    let len = terms.len();
+    // Canonical scalars are below 2^bits. One window more than that width
+    // needs whenever `c` divides it: the top window then has a clear high
+    // bit, so its digit, carry included, is at most 2^(c-1).
+    let bits = C::ScalarField::MODULUS_BIT_SIZE as usize + 1;
+    let c = bucket_window_bits(len, bits);
+    let windows = bits.div_ceil(c);
+    // Window-major: the digits of window `w` are `digits[w * len..][..len]`.
+    let mut digits = vec![0i32; windows * len];
+    for (i, (_, scalar)) in terms.iter().enumerate() {
+        let slots = digits.iter_mut().skip(i).step_by(len.max(1));
+        for (slot, digit) in slots.zip(signed_digits(*scalar, c, windows)) {
+            *slot = digit;
+        }
+    }
+    let mut buckets = vec![Bucket::<C>::ZERO; 1 << (c - 1)];
+    let mut acc = Bucket::<C>::ZERO;
+    for window_digits in digits.chunks_exact(len.max(1)).rev() {
+        for _ in 0..c {
+            acc.double_in_place();
+        }
+        buckets.fill(Bucket::<C>::ZERO);
+        for (&digit, (base, _)) in window_digits.iter().zip(&terms) {
+            if let Some(bucket) = buckets.get_mut(digit.unsigned_abs().wrapping_sub(1) as usize) {
+                if digit > 0 {
+                    *bucket += *base;
+                } else {
+                    *bucket -= *base;
+                }
+            }
+        }
+        // Σ_k k · buckets[k - 1] as a running suffix sum.
+        let mut running = Bucket::<C>::ZERO;
+        for bucket in buckets.iter().rev() {
+            running += bucket;
+            acc += &running;
+        }
+    }
+    acc.into()
+}
+
+/// Window width minimizing the estimated cost over `bits.div_ceil(c)`
+/// windows of `len` mixed additions plus `2^c` bucket-sum additions each.
+fn bucket_window_bits(len: usize, bits: usize) -> usize {
+    (2..=16)
+        .min_by_key(|&c| bits.div_ceil(c) * (len + (1 << c)))
+        .unwrap_or(2)
+}
+
+/// Signed base-`2^c` digits of `scalar`, least significant first: every
+/// digit but the last lies in `[-2^(c-1), 2^(c-1))` and passes a carry up.
+/// The last digit takes the final carry unchanged, so it lies in
+/// `[0, 2^(c-1)]` when `scalar < 2^((windows - 1) · c + c - 1)`.
+fn signed_digits<B: BigInteger>(
+    scalar: &B,
+    c: usize,
+    windows: usize,
+) -> impl Iterator<Item = i32> + '_ {
+    let limbs = scalar.as_ref();
+    let mask = (1u64 << c) - 1;
+    let mut carry = 0u64;
+    (0..windows).map(move |window| {
+        let bit = window * c;
+        let (limb, shift) = (bit / 64, bit % 64);
+        let low = limbs.get(limb).map_or(0, |l| l >> shift);
+        let high = match shift {
+            0 => 0,
+            _ => limbs.get(limb + 1).map_or(0, |l| l << (64 - shift)),
+        };
+        let value = ((low | high) & mask) + carry;
+        carry = u64::from(window + 1 < windows && value > mask >> 1);
+        (value as i64 - ((carry << c) as i64)) as i32
+    })
 }
 
 const STRAUS_WINDOW_BITS: usize = 4;
@@ -785,9 +918,19 @@ macro_rules! impl_jolt_group_wrapper {
 /// cyclotomic exponentiation fast paths, and r-torsion subgroup validation on decode.
 ///
 /// `CanonicalSerialize` is always implemented. `ark_deserialize = true` also
-/// implements `CanonicalDeserialize`/`Valid`; BN254 passes `false` to keep its
-/// public trait set unchanged.
+/// implements `CanonicalDeserialize`/`Valid`, and `into_inner = true` adds an
+/// inherent `into_inner`; BN254 passes `false` to both to keep its public API
+/// unchanged.
 macro_rules! impl_jolt_gt_wrapper {
+    (@into_inner false, $wrapper:ident, $fq12:ty) => {};
+    (@into_inner true, $wrapper:ident, $fq12:ty) => {
+        impl $wrapper {
+            #[inline(always)]
+            pub fn into_inner(self) -> $fq12 {
+                self.0
+            }
+        }
+    };
     (@ark_deserialize false, $wrapper:ident, $fq12:ty) => {};
     (@ark_deserialize true, $wrapper:ident, $fq12:ty) => {
         impl ::ark_serialize::Valid for $wrapper {
@@ -823,6 +966,7 @@ macro_rules! impl_jolt_gt_wrapper {
         $ark_fr:ty,
         $jolt_fr:ty,
         ark_deserialize = $ark_deserialize:tt,
+        into_inner = $into_inner:tt,
         $doc:literal
     ) => {
         #[doc = $doc]
@@ -830,12 +974,9 @@ macro_rules! impl_jolt_gt_wrapper {
         #[repr(transparent)]
         pub struct $wrapper(pub(crate) $fq12);
 
-        impl $wrapper {
-            #[inline(always)]
-            pub fn into_inner(self) -> $fq12 {
-                self.0
-            }
+        $crate::ec::ark_wrapper::impl_jolt_gt_wrapper!(@into_inner $into_inner, $wrapper, $fq12);
 
+        impl $wrapper {
             fn encode_with_mode(
                 &self,
                 compress: ::ark_serialize::Compress,
