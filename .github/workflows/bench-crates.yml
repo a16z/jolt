@@ -107,6 +107,9 @@ jobs:
             if grep -q '^transcript-blake2b = ' crates/jolt-transcript/Cargo.toml; then
               features+=,jolt-transcript/transcript-blake2b,jolt-transcript/transcript-keccak,jolt-transcript/transcript-poseidon
             fi
+            if grep -q '^bls12-381 = ' crates/jolt-crypto/Cargo.toml; then
+              features+=,jolt-crypto/bls12-381
+            fi
             bench=(
               cargo bench
               -p jolt-crypto

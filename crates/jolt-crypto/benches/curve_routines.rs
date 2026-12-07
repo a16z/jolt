@@ -480,6 +480,10 @@ fn batch_routines(size: usize, rng: &mut ChaCha20Rng) {
     reason = "the benchmark reports its configuration and column labels"
 )]
 fn main() {
+    // Custom wall-clock harness, not Criterion: skip when invoked by Criterion CI flags.
+    if std::env::args().any(|arg| arg == "--list" || arg == "--save-baseline") {
+        return;
+    }
     println!(
         "Rayon threads: {}. Median of {SAMPLES} samples in milliseconds ({FOCUSED_SAMPLES} for sparse scalars and the largest single-set sum).",
         rayon::current_num_threads()
