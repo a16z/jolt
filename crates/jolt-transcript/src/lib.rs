@@ -5,7 +5,8 @@
 //! both sides share: public messages, field challenges through each field's
 //! [`ChallengeCodec`], and proof-of-work steps whose nonce the proof carries.
 //! [`ProverTranscript`] and [`VerifierTranscript`] add the NARG string;
-//! [`CheckedTranscript`] marks the transcripts proof verifiers accept;
+//! [`CheckedTranscript`] is required by the [`VerifierInit`]-bound Jolt
+//! verifiers, `SpartanKey::verify`, and `BlindFoldProtocol::verify`, and
 //! [`ShapeTranscript`] does not implement it.
 //! [`PrivateChannel`] absorbs witness-dependent values, which a masked mode
 //! hides behind pads; on a clear transcript they are public messages.

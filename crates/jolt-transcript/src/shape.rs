@@ -1,5 +1,3 @@
-//! A transcript for learning a protocol's shape without its proof of work.
-
 use spongefish::{DuplexSpongeInit, Encoding, VerificationError, VerifierState};
 
 use crate::transcript::draw;
@@ -14,8 +12,9 @@ use crate::{
 /// shape-correct.
 ///
 /// It absorbs into and draws challenges from its own throwaway [`UniformBytes`]
-/// sponge `H`, and it prices every challenge set at `2^256` (capped at
-/// `2^256 - 1` by [`ChallengeSetSize`]), so no step asks for proof of work.
+/// sponge `H`, and it declares a saturated challenge set size (`2^256`, capped
+/// at `2^256 - 1` by [`ChallengeSetSize`]) for proof-of-work pricing, so no
+/// step asks for proof of work while draws still use the field codec.
 /// Checks routed through the transcript's `require` hook (such as
 /// [`Transcript::check_public_grind`](crate::Transcript::check_public_grind))
 /// always return `Ok(())` regardless of proof-of-work nonces. Challenge draws
@@ -30,9 +29,11 @@ use crate::{
 /// verifiers, `SpartanKey::verify`, and `BlindFoldProtocol::verify` reject it
 /// at compile time.
 ///
-/// `FieldTranscript`-generic verifiers (`jolt-sumcheck`, PCS, and stage
-/// verifiers) accept `ShapeTranscript` and price away proof of work, so it
-/// must never back a proof check.
+/// `FieldTranscript`-generic verifiers (`jolt-sumcheck` and stage verifiers,
+/// which read [`FieldTranscript::CHALLENGE_SET`] and price away proof of work
+/// under this transcript, as well as PCS verifiers, which accept
+/// `FieldTranscript` without consulting that price) still accept
+/// `ShapeTranscript`, so it must never back a proof check.
 ///
 /// ```compile_fail,E0277
 /// use jolt_transcript::{CheckedTranscript, DuplexSpongeInit, ShapeTranscript, UniformBytes};
@@ -41,12 +42,17 @@ use crate::{
 ///     needs_checked_transcript::<ShapeTranscript<H>>();
 /// }
 /// ```
+#[cfg_attr(
+    feature = "transcript-keccak",
+    doc = "```compile_fail,E0277\nuse jolt_transcript::{CheckedTranscript, Keccak, ShapeTranscript};\nfn needs_checked_transcript<T: CheckedTranscript>() {}\nneeds_checked_transcript::<ShapeTranscript<Keccak>>();\n```"
+)]
 pub struct ShapeTranscript<H: UniformBytes> {
     state: VerifierState<'static, H>,
 }
 
 impl<H: DuplexSpongeInit<U = u8> + UniformBytes> ShapeTranscript<H> {
-    /// A fresh shape transcript.
+    /// Initializes a throwaway replay state under the dedicated
+    /// `jolt-shape-replay` session with an empty proof slice.
     #[must_use]
     pub fn new() -> Self {
         Self {

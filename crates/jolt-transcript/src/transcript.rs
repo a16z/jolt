@@ -207,12 +207,12 @@ impl Encoding for WordAligned<'_> {
 
 /// A transcript that draws challenges in `F`.
 pub trait FieldTranscript<F>: Transcript {
-    /// Size of the set every challenge is drawn from: the codec's
+    /// Size of the challenge set declared for proof-of-work pricing
+    /// ([`grind_bits_for_loss`]): the codec's
     /// [`CHALLENGE_SET_SIZE`](ChallengeCodec::CHALLENGE_SET_SIZE) on production
     /// transcripts, or a saturated value on
     /// [`ShapeTranscript`](crate::ShapeTranscript) so shape replays request no
-    /// proof of work. Prices the proof of work before a challenge
-    /// ([`grind_bits_for_loss`]).
+    /// proof of work while still drawing challenges from the field codec.
     ///
     /// [`grind_bits_for_loss`]: crate::grind_bits_for_loss
     const CHALLENGE_SET: ChallengeSetSize;
