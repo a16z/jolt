@@ -23,6 +23,8 @@ mod sealed {
     pub trait Sealed {}
 }
 
+pub(crate) use sealed::Sealed;
+
 /// dory-pcs's proof type over `C`'s arkworks groups.
 pub type ArkProof<C> =
     DoryPcsProof<<C as DoryCurve>::ArkG1, <C as DoryCurve>::ArkG2, <C as DoryCurve>::ArkGT>;
@@ -33,7 +35,7 @@ pub type ArkProof<C> =
 /// `jolt_crypto::Bls12381` (feature `bls12-381`). Every conversion between
 /// the Jolt and dory-pcs wrappers is exact, since both wrap the same arkworks
 /// value. Its scalars are drawable from a Jolt transcript.
-pub trait DoryCurve: PairingGroup<ScalarField: ChallengeCodec> + Default + sealed::Sealed {
+pub trait DoryCurve: PairingGroup<ScalarField: ChallengeCodec> + Default + Sealed {
     /// dory-pcs's scalar wrapper.
     type ArkFr: DoryField + Debug;
     /// dory-pcs's G1 wrapper.
@@ -156,7 +158,7 @@ macro_rules! impl_dory_curve {
         use dory::primitives::arithmetic::DoryRoutines;
         use rayon::prelude::*;
 
-        use crate::curve::{max_proof_bytes, sealed, DoryCurve};
+        use crate::curve::{max_proof_bytes, DoryCurve, Sealed};
         use crate::routines::{JoltG1Routines, JoltG2Routines};
         use crate::types::MAX_SERIALIZED_PROOF_ROUNDS;
 
@@ -186,7 +188,7 @@ macro_rules! impl_dory_curve {
             );
         };
 
-        impl sealed::Sealed for Curve {}
+        impl Sealed for Curve {}
 
         impl DoryCurve for Curve {
             type ArkFr = ArkFr;
