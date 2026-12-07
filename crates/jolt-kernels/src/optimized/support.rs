@@ -443,8 +443,10 @@ fn extend_by_differences<F: JoltField>(
 }
 
 /// Accumulate `eq · F(value)` for a full-range `u64` with two u32 products.
-/// `eq_shifted` must be `eq · 2^32`; the two fused adds sum to exactly
-/// `eq · F(value)`.
+/// BN254's five-limb small-scalar buckets do not check for overflow and must
+/// stay below `p * 2^64` (one full-u64 product fits; splitting into u32 halves
+/// leaves more than 2^31 terms). `eq_shifted` must be `eq · 2^32`; the two
+/// fused adds sum to exactly `eq · F(value)`.
 #[inline]
 pub(crate) fn fmadd_u64_split<F: JoltField>(
     accumulator: &mut F::SmallScalarAccumulator,

@@ -1,4 +1,4 @@
-use core::{cmp::Ordering, marker::PhantomData};
+use core::{cmp::Ordering, fmt::Debug, marker::PhantomData};
 
 use ark_ff::{BigInt, Fp, MontBackend, MontConfig, PRECOMP_TABLE_SIZE};
 use num_traits::Zero;
@@ -9,7 +9,7 @@ const N: usize = 4;
 type InnerFr<C> = Fp<MontBackend<C, N>, N>;
 
 pub trait Scalar: Ring + From<InnerFr<Self::Config>> + Into<InnerFr<Self::Config>> {
-    type Config: MontConfig<N>;
+    type Config: SmallScalarLayout;
 
     #[inline(always)]
     fn montgomery(self) -> InnerFr<Self::Config> {
@@ -341,26 +341,233 @@ pub struct WideAccumulator<F> {
     field: PhantomData<fn() -> F>,
 }
 
-/// Deferred sum of signed small-scalar products.
+/// Bucket layout of [`FrSmallScalarAccumulator`] for one modulus.
 ///
-/// For a 255-bit modulus, each unreduced product is below 2^319 for a
-/// u64 scalar and below 2^318 for an i64 magnitude. The sixth limb per
-/// sign absorbs carries past 2^320, giving about 2^65 updates before
-/// a fold. The slow path folds before an update can overflow six limbs,
-/// or folds the full seven-limb sum when a merge carries out.
+/// A 255-bit modulus leaves room in five limbs for only two products with
+/// full-u64 scalars, so it uses the folding six-limb bucket. A modulus with
+/// two spare bits keeps the faster five-limb bucket, whose headroom callers
+/// respect (see its impl).
+pub trait SmallScalarLayout: MontConfig<N> {
+    type Bucket: SmallScalarBucket<Self>;
+}
+
+#[cfg(feature = "bls12-381")]
+use ark_bls12_381::FrConfig as Bls12381FrConfig;
+#[cfg(feature = "bn254")]
+use ark_bn254::FrConfig as Bn254FrConfig;
+
+#[cfg(feature = "bn254")]
+impl SmallScalarLayout for Bn254FrConfig {
+    type Bucket = Limbs<5>;
+}
+
+#[cfg(feature = "bls12-381")]
+impl SmallScalarLayout for Bls12381FrConfig {
+    type Bucket = Limbs<6>;
+}
+
+/// Unreduced sum of one sign's terms. Values are Montgomery limbs below p.
+pub trait SmallScalarBucket<C: MontConfig<N>>: Copy + Send + Sync + Debug + Eq {
+    const ZERO: Self;
+
+    fn add_value(&mut self, value: [u64; N]);
+
+    /// Adds `value * scalar`.
+    fn add_product(&mut self, value: [u64; N], scalar: u64);
+
+    fn merge_bucket(&mut self, other: &Self);
+
+    /// Returns `(pos - neg) mod p`.
+    fn reduce_signed(pos: Self, neg: Self) -> InnerFr<C>;
+}
+
+/// Five limbs per sign with no overflow check: each sign's sum must stay
+/// below `p * 2^64` (about `2^317` for BN254) so Barrett reduction remains
+/// exact without a cold overflow branch. A `u32` scalar product is below
+/// `2^286`, leaving more than `2^31` terms; a single full-`u64` product
+/// fits, and callers with wider scalars split them into `u32` halves. Only
+/// the caller's term sizes enforce this bound.
+impl<C: MontConfig<N>> SmallScalarBucket<C> for Limbs<5> {
+    const ZERO: Self = Limbs::zero();
+
+    #[inline(always)]
+    fn add_value(&mut self, value: [u64; N]) {
+        self.add_assign_trunc(&Limbs(value));
+    }
+
+    #[inline(always)]
+    fn add_product(&mut self, value: [u64; N], scalar: u64) {
+        self.add_assign_trunc(&Limbs(bigint4_mul_u64(&BigInt(value), scalar).0));
+    }
+
+    #[inline(always)]
+    fn merge_bucket(&mut self, other: &Self) {
+        self.add_assign_trunc(other);
+    }
+
+    #[inline(always)]
+    fn reduce_signed(pos: Self, neg: Self) -> InnerFr<C> {
+        const {
+            assert!(
+                C::MODULUS_NUM_SPARE_BITS >= 2,
+                "five-limb buckets need a modulus with two spare bits"
+            );
+        }
+        #[inline(always)]
+        fn reduce_mag<C: MontConfig<N>>(magnitude: Limbs<5>) -> InnerFr<C> {
+            debug_assert!(
+                compare_4(
+                    [
+                        magnitude.0[1],
+                        magnitude.0[2],
+                        magnitude.0[3],
+                        magnitude.0[4],
+                    ],
+                    C::MODULUS.0,
+                ) == Ordering::Less,
+                "five-limb small-scalar bucket exceeded p * 2^64"
+            );
+            Fp::new_unchecked(barrett_reduce_5_to_4::<C>(BigInt(magnitude.0)))
+        }
+        if pos >= neg {
+            reduce_mag::<C>(pos.sub_trunc::<5, 5>(&neg))
+        } else {
+            -reduce_mag::<C>(neg.sub_trunc::<5, 5>(&pos))
+        }
+    }
+}
+
+/// Six limbs per sign, exact for any number of terms. For a 255-bit
+/// modulus each term is below 2^319, so it carries at most one into the
+/// top limb. An update folds the bucket modulo p first when the top limb
+/// has its high bit set, and a merge folds both buckets first when either
+/// does, so neither can overflow. Both checks are single-bit tests, keeping
+/// the carry chain free of extra compares.
+impl<C: MontConfig<N>> SmallScalarBucket<C> for Limbs<6> {
+    const ZERO: Self = Limbs::zero();
+
+    #[inline(always)]
+    fn add_value(&mut self, value: [u64; N]) {
+        reserve_update::<C>(self);
+        let [v0, v1, v2, v3] = value;
+        let s = &mut self.0;
+        let mut carry = adc(&mut s[0], v0, 0);
+        carry = adc(&mut s[1], v1, carry);
+        carry = adc(&mut s[2], v2, carry);
+        carry = adc(&mut s[3], v3, carry);
+        carry = adc(&mut s[4], 0, carry);
+        s[5] = s[5].wrapping_add(carry);
+    }
+
+    #[inline(always)]
+    fn add_product(&mut self, value: [u64; N], scalar: u64) {
+        reserve_update::<C>(self);
+        let BigInt([p0, p1, p2, p3, p4]) = bigint4_mul_u64(&BigInt(value), scalar);
+        let s = &mut self.0;
+        let mut carry = adc(&mut s[0], p0, 0);
+        carry = adc(&mut s[1], p1, carry);
+        carry = adc(&mut s[2], p2, carry);
+        carry = adc(&mut s[3], p3, carry);
+        carry = adc(&mut s[4], p4, carry);
+        s[5] = s[5].wrapping_add(carry);
+    }
+
+    #[inline(always)]
+    fn merge_bucket(&mut self, other: &Self) {
+        if (self.0[5] | other.0[5]) >> 63 != 0 {
+            *self = merge_folded::<C>(*self, *other);
+            return;
+        }
+        let s = &mut self.0;
+        let o = &other.0;
+        let mut carry = adc(&mut s[0], o[0], 0);
+        carry = adc(&mut s[1], o[1], carry);
+        carry = adc(&mut s[2], o[2], carry);
+        carry = adc(&mut s[3], o[3], carry);
+        carry = adc(&mut s[4], o[4], carry);
+        s[5] = s[5].wrapping_add(o[5]).wrapping_add(carry);
+    }
+
+    #[inline(always)]
+    fn reduce_signed(pos: Self, neg: Self) -> InnerFr<C> {
+        #[inline(always)]
+        fn reduce_mag<C: MontConfig<N>>(magnitude: Limbs<6>) -> InnerFr<C> {
+            let [a, b, c, d, e, f] = magnitude.0;
+            // Barrett needs a magnitude below p * 2^64.
+            if f == 0 && e < C::MODULUS.0[N - 1] {
+                Fp::new_unchecked(barrett_reduce_5_to_4::<C>(BigInt([a, b, c, d, e])))
+            } else {
+                reduce_wide_cold::<C>(a, b, c, d, e, f)
+            }
+        }
+        if pos >= neg {
+            reduce_mag::<C>(pos.sub_trunc::<6, 6>(&neg))
+        } else {
+            -reduce_mag::<C>(neg.sub_trunc::<6, 6>(&pos))
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn reduce_wide_cold<C: MontConfig<N>>(
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    e: u64,
+    f: u64,
+) -> InnerFr<C> {
+    reduce_wide::<C>(Limbs([a, b, c, d, e, f]), 0)
+}
+
+#[inline(always)]
+fn reserve_update<C: MontConfig<N>>(bucket: &mut Limbs<6>) {
+    if bucket.0[5] >> 63 != 0 {
+        *bucket = fold_bucket::<C>(*bucket);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn fold_bucket<C: MontConfig<N>>(bucket: Limbs<6>) -> Limbs<6> {
+    let [r0, r1, r2, r3] = reduce_wide::<C>(bucket, 0).0 .0;
+    Limbs([r0, r1, r2, r3, 0, 0])
+}
+
+#[cold]
+#[inline(never)]
+fn merge_folded<C: MontConfig<N>>(mut bucket: Limbs<6>, other: Limbs<6>) -> Limbs<6> {
+    let carry = bucket.add_with_carry(&other);
+    let [r0, r1, r2, r3] = reduce_wide::<C>(bucket, u64::from(carry)).0 .0;
+    Limbs([r0, r1, r2, r3, 0, 0])
+}
+
+/// Reduces the seven-limb integer `magnitude + carry * 2^384`.
+#[inline]
+fn reduce_wide<C: MontConfig<N>>(magnitude: Limbs<6>, carry: u64) -> InnerFr<C> {
+    let [a, b, c, d, e, f] = magnitude.0;
+    let BigInt([r0, r1, r2, r3]) = barrett_reduce_5_to_4::<C>(BigInt([c, d, e, f, carry]));
+    from_unchecked_nplus2::<C>(BigInt([a, b, r0, r1, r2, r3]))
+}
+
+type Bucket<F> = <<F as Scalar>::Config as SmallScalarLayout>::Bucket;
+
+/// Deferred sum of signed small-scalar products, one unreduced bucket per
+/// sign. [`SmallScalarLayout`] selects the bucket width for the modulus.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FrSmallScalarAccumulator<F> {
-    pos: Limbs<6>,
-    neg: Limbs<6>,
+pub struct FrSmallScalarAccumulator<F: Scalar> {
+    pos: Bucket<F>,
+    neg: Bucket<F>,
     field: PhantomData<fn() -> F>,
 }
 
-impl<F> Default for FrSmallScalarAccumulator<F> {
+impl<F: Scalar> Default for FrSmallScalarAccumulator<F> {
     #[inline(always)]
     fn default() -> Self {
         Self {
-            pos: Limbs::zero(),
-            neg: Limbs::zero(),
+            pos: <Bucket<F> as SmallScalarBucket<F::Config>>::ZERO,
+            neg: <Bucket<F> as SmallScalarBucket<F::Config>>::ZERO,
             field: PhantomData,
         }
     }
@@ -368,64 +575,15 @@ impl<F> Default for FrSmallScalarAccumulator<F> {
 
 impl<F: Scalar> FrSmallScalarAccumulator<F> {
     #[inline(always)]
-    fn add_to(slots: &mut Limbs<6>, value: F) {
-        Self::reserve_update(slots);
-        slots.add_assign_trunc(&Limbs(value.limbs()));
-    }
-
-    #[inline(always)]
-    fn fmadd_magnitude(slots: &mut Limbs<6>, value: F, scalar: u64) {
-        if scalar > 1 {
-            Self::reserve_update(slots);
-            let mut carry = 0;
-            for (slot, limb) in slots.0[..N].iter_mut().zip(value.limbs()) {
-                *slot = mac_with_carry(*slot, limb, scalar, &mut carry);
-            }
-            carry = adc(&mut slots.0[N], carry, 0);
-            slots.0[N + 1] = slots.0[N + 1].wrapping_add(carry);
-        } else if scalar == 1 {
-            Self::add_to(slots, value);
+    fn fmadd_magnitude(bucket: &mut Bucket<F>, value: F, scalar: u64) {
+        if scalar == 0 {
+            return;
         }
-    }
-
-    #[inline(always)]
-    fn reserve_update(slots: &mut Limbs<6>) {
-        if slots.0[N + 1] == u64::MAX {
-            Self::fold_bucket(slots, 0);
+        if scalar == 1 {
+            bucket.add_value(value.limbs());
+            return;
         }
-    }
-
-    #[inline(always)]
-    fn merge_bucket(slots: &mut Limbs<6>, other: &Limbs<6>) {
-        if slots.add_with_carry(other) {
-            Self::fold_bucket(slots, 1);
-        }
-    }
-
-    #[cold]
-    fn fold_bucket(slots: &mut Limbs<6>, carry: u64) {
-        let reduced = Self::reduce_wide(*slots, carry);
-        let [r0, r1, r2, r3] = reduced.0 .0;
-        *slots = Limbs([r0, r1, r2, r3, 0, 0]);
-    }
-
-    #[inline]
-    fn reduce_wide(magnitude: Limbs<6>, carry: u64) -> InnerFr<F::Config> {
-        let [a, b, c, d, e, f] = magnitude.0;
-        let BigInt([r0, r1, r2, r3]) =
-            barrett_reduce_5_to_4::<F::Config>(BigInt([c, d, e, f, carry]));
-        from_unchecked_nplus2::<F::Config>(BigInt([a, b, r0, r1, r2, r3]))
-    }
-
-    #[inline]
-    fn reduce_magnitude(magnitude: Limbs<6>) -> F {
-        let [a, b, c, d, e, f] = magnitude.0;
-        let reduced = if f == 0 && e < F::Config::MODULUS.0[N - 1] {
-            Fp::new_unchecked(barrett_reduce_5_to_4::<F::Config>(BigInt([a, b, c, d, e])))
-        } else {
-            Self::reduce_wide(magnitude, 0)
-        };
-        F::from(reduced)
+        bucket.add_product(value.limbs(), scalar);
     }
 }
 
@@ -434,22 +592,18 @@ impl<F: Scalar> Accumulator for FrSmallScalarAccumulator<F> {
 
     #[inline(always)]
     fn add(&mut self, value: F) {
-        Self::add_to(&mut self.pos, value);
+        self.pos.add_value(value.limbs());
     }
 
     #[inline(always)]
     fn merge(&mut self, other: Self) {
-        Self::merge_bucket(&mut self.pos, &other.pos);
-        Self::merge_bucket(&mut self.neg, &other.neg);
+        self.pos.merge_bucket(&other.pos);
+        self.neg.merge_bucket(&other.neg);
     }
 
     #[inline(always)]
     fn reduce(self) -> F {
-        if self.pos >= self.neg {
-            Self::reduce_magnitude(self.pos.sub_trunc::<6, 6>(&self.neg))
-        } else {
-            -Self::reduce_magnitude(self.neg.sub_trunc::<6, 6>(&self.pos))
-        }
+        F::from(Bucket::<F>::reduce_signed(self.pos, self.neg))
     }
 
     #[inline(always)]
@@ -684,7 +838,7 @@ impl<F: Scalar> Accumulator for WideAccumulator<F> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ark_ff::{BigInteger, PrimeField, UniformRand};
+    use ark_ff::{BigInteger, UniformRand};
     use num_bigint::BigUint;
     use num_traits::One;
     use rand::{Rng, SeedableRng};
@@ -763,29 +917,44 @@ mod tests {
         let mut negative = FrSmallScalarAccumulator::default();
         let mut mixed = FrSmallScalarAccumulator::default();
 
-        // BN254 needs six positive terms or eleven negative terms to carry.
-        for steps in 1..=12 {
+        // Five-limb buckets require sums below `p * 2^64` (one full-`u64`
+        // product or two `i64::MIN` products fit). Six-limb buckets fold past
+        // 2^320 and hold any number of full-`u64` terms.
+        let five_limb = F::Config::MODULUS_NUM_SPARE_BITS >= 2;
+        let max_steps = if five_limb { 1 } else { 12 };
+        for steps in 1..=max_steps {
             positive.fmadd_u64(x, u64::MAX);
             negative.fmadd_i64(x, i64::MIN);
             mixed.fmadd_u64(x, u64::MAX);
             mixed.fmadd_i64(x, i64::MIN);
             let count = InnerFr::<F::Config>::from(steps);
-            for (acc, term) in [
+            for (idx, (acc, term)) in [
                 (positive, positive_term),
                 (negative, negative_term),
                 (mixed, positive_term + negative_term),
-            ] {
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 let expected = count * term;
                 assert_eq!(acc.reduce().montgomery(), expected);
 
-                let mut merged = acc;
-                merged.merge(acc);
-                assert_eq!(merged.reduce().montgomery(), expected + expected);
+                if !five_limb || idx > 0 {
+                    let mut merged = acc;
+                    merged.merge(acc);
+                    assert_eq!(merged.reduce().montgomery(), expected + expected);
+                }
             }
         }
     }
 
-    fn small_scalar_accumulator_reduces_beyond_six_limbs<F: Scalar>() {
+    #[cfg(feature = "bls12-381")]
+    fn small_scalar_accumulator_reduces_beyond_six_limbs<F: Scalar>()
+    where
+        F::Config: SmallScalarLayout<Bucket = Limbs<6>>,
+    {
+        use ark_ff::PrimeField;
+
         let raw = BigInt([u64::MAX; 6]);
         let radix_inverse = InnerFr::<F::Config>::new_unchecked(BigInt::from(1u64));
         let expected =
@@ -962,7 +1131,7 @@ mod tests {
     }
 
     macro_rules! scalar_tests {
-        ($module:ident, $field:ty, $config:ty) => {
+        ($module:ident, $field:ty, $config:ty $(, $extra:ident)*) => {
             mod $module {
                 use super::*;
                 cases!($field;
@@ -970,9 +1139,9 @@ mod tests {
                     accumulator_repeated_add_reduces_exactly,
                     small_scalar_accumulator_reduces_signed_terms,
                     small_scalar_accumulator_reduces_full_width_sums_and_merges,
-                    small_scalar_accumulator_reduces_beyond_six_limbs,
                     signed_product_accumulator_reduces_and_merges,
                     signed_product_accumulator_i128_matches_field,
+                    $($extra,)*
                 );
                 cases!($config;
                     kernel_matches_arkworks,
@@ -991,5 +1160,10 @@ mod tests {
     #[cfg(feature = "bn254")]
     scalar_tests!(bn254, Fr, Bn254Config);
     #[cfg(feature = "bls12-381")]
-    scalar_tests!(bls12_381, Bls12381Fr, Bls12381Config);
+    scalar_tests!(
+        bls12_381,
+        Bls12381Fr,
+        Bls12381Config,
+        small_scalar_accumulator_reduces_beyond_six_limbs
+    );
 }
