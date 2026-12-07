@@ -1,3 +1,4 @@
+use crate::FactoredExpr;
 use jolt_field::Ring;
 use jolt_riscv::{CircuitFlags, InstructionFlags};
 use serde::{Deserialize, Serialize};
@@ -7,8 +8,8 @@ use crate::protocols::jolt::geometry::bytecode::{
     BytecodeReadRafDimensions, BYTECODE_STAGE_GAMMA_COUNTS,
 };
 use crate::protocols::jolt::{
-    BytecodeReadRafChallenge, JoltChallengeId, JoltDerivedId, JoltExpr, JoltOpeningId,
-    JoltRelationId,
+    BytecodeReadRafChallenge, JoltChallengeId, JoltDerivedId, JoltExpr, JoltFactoredExpr,
+    JoltOpeningId, JoltRelationId,
 };
 use crate::{opening, InputClaims, OutputClaims, SumcheckChallenges, SymbolicSumcheck};
 
@@ -230,8 +231,8 @@ impl SymbolicSumcheck for ReadRafAddressPhase {
         read_raf_address_input_fold(Vec::new())
     }
 
-    fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
-        opening(bytecode_read_raf_address_phase_opening())
+    fn output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
+        FactoredExpr::product(vec![opening(bytecode_read_raf_address_phase_opening())])
     }
 }
 
