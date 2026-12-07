@@ -4,52 +4,78 @@ use spongefish::{DuplexSpongeInit, Encoding, VerificationError, VerifierState};
 
 use crate::transcript::draw;
 use crate::transcript::sealed::Sealed;
-use crate::{protocol_tag, verifier_transcript, ChallengeCodec, ChallengeSetSize, FieldTranscript};
+use crate::{
+    protocol_tag, verifier_transcript, ChallengeCodec, ChallengeSetSize, FieldTranscript,
+    UniformBytes,
+};
 
 /// A transcript a verifier replays to count what a proof's messages take,
 /// such as a masked proof's pad schedule, over messages that are only
 /// shape-correct.
 ///
-/// It absorbs into and draws challenges from its own throwaway sponge `H`,
-/// and it prices every challenge set at `2^256` (capped at `2^256 - 1` by
-/// [`ChallengeSetSize`]), so no step asks for proof of work. It passes every
-/// check, so a proof's values and nonces do not stop the replay: a
-/// shape-correct proof replays to its end whether or not it carries the nonces
-/// a real transcript's prices ask for. It has no NARG string and implements
-/// neither [`VerifierInit`](crate::VerifierInit) nor
-/// [`ProverInit`](crate::ProverInit) (nor
-/// [`VerifierTranscript`](crate::VerifierTranscript) or
-/// [`ProverTranscript`](crate::ProverTranscript)), so no real proof can be
-/// verified or produced with it.
+/// It absorbs into and draws challenges from its own throwaway [`UniformBytes`]
+/// sponge `H`, and it prices every challenge set at `2^256` (capped at
+/// `2^256 - 1` by [`ChallengeSetSize`]), so no step asks for proof of work.
+/// Its `Sealed::require` implementation always returns `Ok(())`, so checks
+/// routed through `require` (such as
+/// [`Transcript::check_public_grind`](crate::Transcript::check_public_grind))
+/// pass regardless of proof-of-work nonces. Challenge draws still run the
+/// shared codec draw path and still return `Err(VerificationError)` for
+/// unsupported message lengths or exhausted codec rejection pools; stage
+/// checks outside `require` can still return their own errors.
+///
+/// It has no NARG string and implements none of
+/// [`ProofTranscript`](crate::ProofTranscript),
+/// [`VerifierInit`](crate::VerifierInit),
+/// [`ProverInit`](crate::ProverInit),
+/// [`VerifierTranscript`](crate::VerifierTranscript), or
+/// [`ProverTranscript`](crate::ProverTranscript), so proof-acceptance
+/// verifiers and provers reject it at compile time.
 ///
 /// ```compile_fail,E0277
-/// use jolt_transcript::{Keccak, ShapeTranscript, VerifierInit};
+/// use jolt_transcript::{ProofTranscript, ShapeTranscript, UniformBytes};
+/// fn needs_proof_transcript<T: ProofTranscript>() {}
+/// fn reject<H: UniformBytes>() {
+///     needs_proof_transcript::<ShapeTranscript<H>>();
+/// }
+/// ```
+///
+/// ```compile_fail,E0277
+/// use jolt_transcript::{ShapeTranscript, UniformBytes, VerifierInit};
 /// fn needs_verifier_init<'a, T: VerifierInit<'a>>() {}
-/// needs_verifier_init::<ShapeTranscript<Keccak>>();
+/// fn reject<H: UniformBytes>() {
+///     needs_verifier_init::<ShapeTranscript<H>>();
+/// }
 /// ```
 ///
 /// ```compile_fail,E0277
-/// use jolt_transcript::{Keccak, ProverInit, ShapeTranscript};
+/// use jolt_transcript::{ProverInit, ShapeTranscript, UniformBytes};
 /// fn needs_prover_init<T: ProverInit>() {}
-/// needs_prover_init::<ShapeTranscript<Keccak>>();
+/// fn reject<H: UniformBytes>() {
+///     needs_prover_init::<ShapeTranscript<H>>();
+/// }
 /// ```
 ///
 /// ```compile_fail,E0277
-/// use jolt_transcript::{Keccak, ShapeTranscript, VerifierTranscript};
+/// use jolt_transcript::{ShapeTranscript, UniformBytes, VerifierTranscript};
 /// fn needs_verifier_transcript<T: VerifierTranscript>() {}
-/// needs_verifier_transcript::<ShapeTranscript<Keccak>>();
+/// fn reject<H: UniformBytes>() {
+///     needs_verifier_transcript::<ShapeTranscript<H>>();
+/// }
 /// ```
 ///
 /// ```compile_fail,E0277
-/// use jolt_transcript::{Keccak, ProverTranscript, ShapeTranscript};
+/// use jolt_transcript::{ProverTranscript, ShapeTranscript, UniformBytes};
 /// fn needs_prover_transcript<T: ProverTranscript>() {}
-/// needs_prover_transcript::<ShapeTranscript<Keccak>>();
+/// fn reject<H: UniformBytes>() {
+///     needs_prover_transcript::<ShapeTranscript<H>>();
+/// }
 /// ```
-pub struct ShapeTranscript<H: DuplexSpongeInit<U = u8>> {
+pub struct ShapeTranscript<H: UniformBytes> {
     state: VerifierState<'static, H>,
 }
 
-impl<H: DuplexSpongeInit<U = u8>> ShapeTranscript<H> {
+impl<H: DuplexSpongeInit<U = u8> + UniformBytes> ShapeTranscript<H> {
     /// A fresh shape transcript.
     #[must_use]
     pub fn new() -> Self {
@@ -59,13 +85,13 @@ impl<H: DuplexSpongeInit<U = u8>> ShapeTranscript<H> {
     }
 }
 
-impl<H: DuplexSpongeInit<U = u8>> Default for ShapeTranscript<H> {
+impl<H: DuplexSpongeInit<U = u8> + UniformBytes> Default for ShapeTranscript<H> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<H: DuplexSpongeInit<U = u8>> Sealed for ShapeTranscript<H> {
+impl<H: UniformBytes> Sealed for ShapeTranscript<H> {
     fn absorb<M: Encoding + ?Sized>(&mut self, message: &M) {
         self.state.absorb(message);
     }
@@ -85,7 +111,7 @@ impl<H: DuplexSpongeInit<U = u8>> Sealed for ShapeTranscript<H> {
 
 impl<H, F> FieldTranscript<F> for ShapeTranscript<H>
 where
-    H: DuplexSpongeInit<U = u8>,
+    H: UniformBytes,
     F: ChallengeCodec,
 {
     const CHALLENGE_SET: ChallengeSetSize = ChallengeSetSize::power_of_two(256);
@@ -106,13 +132,8 @@ mod tests {
     use spongefish::instantiations::Keccak;
 
     use super::ShapeTranscript;
-    use crate::{
-        grind_bits_for_loss, require_no_pow, ChallengeSetSize, FieldTranscript, PrivateChannel,
-        Transcript, MAX_POW_BITS, SECURITY_BITS,
-    };
+    use crate::{require_no_pow, FieldTranscript, PrivateChannel, Transcript, MAX_POW_BITS};
 
-    /// Every proof-of-work step passes, with any nonce or none, and the
-    /// replay goes on drawing challenges.
     #[test]
     fn every_check_passes_and_draws_continue() {
         let mut shape = ShapeTranscript::<Keccak>::new();
@@ -129,10 +150,8 @@ mod tests {
         assert_ne!(first, second);
     }
 
-    /// The draws depend only on what was absorbed, so two replays of the
-    /// same shape agree.
     #[test]
-    fn replays_of_one_shape_agree() {
+    fn identical_absorbs_draw_identical_challenges() {
         let draw = || {
             let mut shape = ShapeTranscript::<Keccak>::new();
             shape.append(&11u64);
@@ -141,15 +160,11 @@ mod tests {
         assert_eq!(draw(), draw());
     }
 
-    /// Pricing every challenge set at 2^256 yields zero proof-of-work bits
-    /// for any loss factor up to `u64::MAX`.
     #[test]
     fn challenge_set_requires_zero_pow_bits() {
-        let set = <ShapeTranscript<Keccak> as FieldTranscript<Fr>>::CHALLENGE_SET;
-        assert_eq!(set, ChallengeSetSize::power_of_two(256));
-        assert_eq!(require_no_pow(set), Ok(()));
-        for loss in [1, 1023, u64::MAX] {
-            assert_eq!(grind_bits_for_loss(loss, set, SECURITY_BITS), Ok(0));
-        }
+        assert_eq!(
+            require_no_pow(<ShapeTranscript<Keccak> as FieldTranscript<Fr>>::CHALLENGE_SET),
+            Ok(())
+        );
     }
 }

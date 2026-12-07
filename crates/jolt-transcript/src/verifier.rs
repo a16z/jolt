@@ -2,15 +2,15 @@
 
 use crate::pow::{nonce_word, SpongePow, CHECK_BYTES};
 use crate::transcript::sealed::Sealed;
-use crate::{verifier_transcript, Transcript, TAG_BYTES};
+use crate::{verifier_transcript, ProofTranscript, TAG_BYTES};
 use spongefish::{
     DuplexSpongeInit, DuplexSpongeInterface, Encoding, FromNarg, Transcript as _,
     VerificationError, VerifierState,
 };
 
-/// The verifier's side of a [`Transcript`]: messages read from the NARG
-/// string, and its end.
-pub trait VerifierTranscript: Transcript {
+/// The verifier's side of a [`Transcript`](crate::Transcript): messages read
+/// from the NARG string, and its end.
+pub trait VerifierTranscript: ProofTranscript {
     /// Reads a prover message from the NARG, absorbing it into the sponge.
     ///
     /// # Errors

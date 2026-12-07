@@ -7,16 +7,18 @@ pub use crate::coins::{OwnedCoins, ProverCoins};
 use crate::pow::{nonce_word, Leb128, SpongePow, CHECK_BYTES};
 #[cfg(feature = "prover-grinding")]
 use crate::transcript::sealed::Sealed;
+#[cfg(feature = "prover-grinding")]
+use crate::Transcript;
 #[cfg(feature = "prover-entropy")]
 use crate::{prover_transcript, ProverState as JoltProverState};
-use crate::{Transcript, TAG_BYTES};
+use crate::{ProofTranscript, TAG_BYTES};
 #[cfg(feature = "prover-grinding")]
 use spongefish::VerificationError;
 use spongefish::{DuplexSpongeInit, DuplexSpongeInterface, Encoding, ProverState};
 
-/// The prover's side of a [`Transcript`]: messages written to the NARG string
-/// and the proof-of-work nonce searches.
-pub trait ProverTranscript: Transcript {
+/// The prover's side of a [`Transcript`](crate::Transcript): messages written
+/// to the NARG string and the proof-of-work nonce searches.
+pub trait ProverTranscript: ProofTranscript {
     /// Absorbs `msg`'s [`Encoding`] and appends its NARG form
     /// ([`NargMessage::write_narg`]) for verifier replay.
     ///
@@ -97,8 +99,8 @@ pub trait ProverTranscript: Transcript {
     /// the transcript unchanged.
     ///
     /// The nonce is the least one below `2^(bits + 7)` that passes
-    /// [`check_public_grind`](Transcript::check_public_grind), which is then
-    /// applied to this transcript.
+    /// [`check_public_grind`](crate::Transcript::check_public_grind), which is
+    /// then applied to this transcript.
     ///
     /// # Errors
     /// As [`grind`](Self::grind).

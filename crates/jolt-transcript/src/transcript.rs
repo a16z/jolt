@@ -178,6 +178,18 @@ pub trait Transcript: Sealed {
 
 impl<T: Sealed + ?Sized> Transcript for T {}
 
+/// A Fiat-Shamir transcript whose checks and challenge pricing are enforced:
+/// spongefish's `ProverState` or `VerifierState` (and, under `test-utils`,
+/// `ScriptedTranscript` wrapping one).
+///
+/// Sealed. [`ShapeTranscript`](crate::ShapeTranscript) does not implement it,
+/// because shape replay bypasses `Sealed::require` and saturates
+/// [`FieldTranscript::CHALLENGE_SET`]. Standalone proof-acceptance verifiers
+/// require `ProofTranscript` (or [`VerifierTranscript`](crate::VerifierTranscript) /
+/// [`VerifierInit`](crate::VerifierInit), which imply it) so a replay
+/// transcript cannot be passed where proof acceptance is decided.
+pub trait ProofTranscript: Transcript {}
+
 /// Bytes already padded to a whole number of words, absorbed as they are.
 struct WordAligned<'a>(&'a [u8]);
 
@@ -310,6 +322,15 @@ where
         self.check(|| ok)
     }
 }
+
+impl<H, R> ProofTranscript for ProverState<H, R>
+where
+    H: DuplexSpongeInterface<U = u8>,
+    R: DuplexSpongeInit<U = u8>,
+{
+}
+
+impl<H> ProofTranscript for VerifierState<'_, H> where H: DuplexSpongeInterface<U = u8> {}
 
 impl<H, R, F> FieldTranscript<F> for ProverState<H, R>
 where

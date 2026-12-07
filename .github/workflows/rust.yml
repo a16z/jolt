@@ -1097,6 +1097,15 @@ jobs:
       - name: Test jolt-poly doctests
         if: matrix.shard == 0
         run: cargo test -p jolt-poly --doc -q
+      # nextest skips doctests. These compile_fail examples verify that
+      # ShapeTranscript cannot satisfy ProofTranscript or the role traits,
+      # cannot be passed to standalone proof verifiers, and that
+      # ProverInit::init_seeded stays test-only.
+      - name: Test transcript and standalone verifier doctests
+        if: matrix.shard == 0
+        run: |
+          cargo test -p jolt-transcript -p jolt-spartan-verifier --doc -q
+          cargo test -p jolt-zk --features blindfold --doc -q
       - name: Test isolated external sumcheck consumer
         if: matrix.shard == 0
         run: cargo nextest run --manifest-path crates/jolt-sumcheck/tests/external-consumer/Cargo.toml --locked --cargo-quiet

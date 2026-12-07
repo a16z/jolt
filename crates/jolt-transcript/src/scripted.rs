@@ -8,8 +8,8 @@ use crate::transcript::sealed::Sealed;
 #[cfg(feature = "prover-coins")]
 use crate::ProverCoins;
 use crate::{
-    ChallengeSetSize, FieldTranscript, NargMessage, ProverInit, ProverTranscript, VerifierInit,
-    VerifierTranscript, TAG_BYTES,
+    ChallengeSetSize, FieldTranscript, NargMessage, ProofTranscript, ProverInit, ProverTranscript,
+    VerifierInit, VerifierTranscript, TAG_BYTES,
 };
 use spongefish::{
     DuplexSpongeInit, DuplexSpongeInterface, Encoding, FromNarg, VerificationError, VerifierState,
@@ -188,6 +188,8 @@ impl<T: Sealed, F, S: Script<F>> Sealed for ScriptedTranscript<T, F, S> {
         self.inner.require(ok)
     }
 }
+
+impl<T: ProofTranscript, F, S: Script<F>> ProofTranscript for ScriptedTranscript<T, F, S> {}
 
 impl<T, F, S> FieldTranscript<F> for ScriptedTranscript<T, F, S>
 where
