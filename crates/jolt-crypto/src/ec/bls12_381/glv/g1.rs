@@ -160,7 +160,8 @@ struct AdditionChain {
 }
 
 impl AdditionChain {
-    fn new(digits: [u128; 2], signed: bool) -> Option<(Self, usize)> {
+    fn new(digits: [u128; 2], signed: bool) -> (Self, usize) {
+        assert_ne!(digits, [0, 0], "addition chain requires nonzero digits");
         let [mut low, mut high] = digits;
         let mut bit = 0;
         let mut addends = Vec::new();
@@ -187,7 +188,9 @@ impl AdditionChain {
             .iter()
             .any(|(_, addend)| matches!(addend.basis, Basis::NegEndomorphism));
         let mut addends = addends.into_iter().rev();
-        let (highest, first) = addends.next()?;
+        let Some((highest, first)) = addends.next() else {
+            unreachable!("nonzero G1 decomposition must produce at least one recoded addend");
+        };
         let mut previous = highest;
         let steps: Vec<_> = addends
             .map(|(bit, addend)| {
@@ -203,7 +206,7 @@ impl AdditionChain {
             trailing_doublings: previous,
             uses_endomorphism,
         };
-        Some((chain, cost))
+        (chain, cost)
     }
 
     fn mul(&self, point: G1Projective) -> G1Projective {
@@ -260,12 +263,11 @@ enum OnlineScalar {
 impl OnlineScalar {
     fn new(scalar: Fr) -> Self {
         let digits = g1_digits(scalar);
-        let (Some((binary, binary_cost)), Some((signed, signed_cost))) = (
-            AdditionChain::new(digits, false),
-            AdditionChain::new(digits, true),
-        ) else {
+        if digits == [0, 0] {
             return Self::Zero;
-        };
+        }
+        let (binary, binary_cost) = AdditionChain::new(digits, false);
+        let (signed, signed_cost) = AdditionChain::new(digits, true);
         let (chain, chain_cost) = if binary_cost <= signed_cost {
             (binary, binary_cost)
         } else {
