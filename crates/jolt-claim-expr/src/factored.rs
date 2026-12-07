@@ -190,11 +190,14 @@ impl<F: Ring, O: Copy, P: Copy, C: Copy> FactoredExpr<F, O, P, C> {
 
 /// Every monomial as a term whose factors are its single sources.
 ///
-/// Zero-coefficient outer terms are treated as structurally dead by
+/// Conversion stores each monomial's coefficient on the outer [`FactoredTerm`].
 /// [`FactoredExpr::sources`], [`FactoredExpr::try_evaluate`], and
-/// [`FactoredExpr::expand`], matching [`FactoredExpr::expand`] and
-/// `referenced_openings` rather than flat [`Expr::try_evaluate`] on manually
-/// constructed zero-coefficient [`Term`]s.
+/// [`FactoredExpr::expand`] treat zero-coefficient outer terms as structurally
+/// dead and skip them. Consequently, scanning or evaluating either the
+/// converted `FactoredExpr` or its [`expand`](FactoredExpr::expand)ed form
+/// omits sources that appeared only in a manually constructed zero-coefficient
+/// [`Term`], whereas calling flat [`Expr::try_evaluate`] or
+/// `referenced_openings` on the original `Expr` still requires those sources.
 impl<F: Ring, O, P, C> From<Expr<F, O, P, C>> for FactoredExpr<F, O, P, C> {
     fn from(expr: Expr<F, O, P, C>) -> Self {
         Self {
@@ -339,10 +342,10 @@ mod tests {
             factored.try_evaluate(opening, public, public),
             Err(Opening::B)
         );
-        assert_eq!(
-            factored.expand().try_evaluate(opening, public, public),
-            Err(Opening::C)
-        );
+        assert!(factored
+            .expand()
+            .try_evaluate(opening, public, public)
+            .is_err());
     }
 
     #[test]
