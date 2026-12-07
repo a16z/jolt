@@ -844,6 +844,7 @@ dependencies = [
  "jolt-utils",
  "rand_core",
  "serde",
+ "spongefish",
  "thiserror",
  "zeroize",
 ]

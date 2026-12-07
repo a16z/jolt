@@ -459,9 +459,11 @@ term (2).
 
 - Pinning L independently of the setup: `MAX_BLINDFOLD_GENERATORS`' uni-skip
   rationale disappears, since rounds no longer occupy witness rows.
-- Deferred: `ZkError::FoldOverflow` (Akita's one-shot fold responses);
-  extension-to-base row expansion (Akita's masked levels; `CommittedPadsView::take_ext`
-  computes the per-coordinate pad span while the channel reads base-field slices,
-  so callers decompose extension elements into base coordinates);
-  `operand_pads` (`specs/whiteout-sigma.md`, from the same shape routine, with
-  a release check that every `ProductRow.x.pad ∈ operand_pads`).
+- Deferred: the Akita producer for `ZkError::Whiteout`, `ZkError::FoldOverflow`,
+  and `ZkError::AttemptsExhausted` (the variants and `ZkError::is_rerunnable`
+  now live in `jolt-zk`, while Akita's one-shot fold and Σ-protocol producers
+  remain staged); extension-to-base row expansion (Akita's masked levels;
+  `CommittedPadsView::take_ext` computes the per-coordinate pad span while the
+  channel reads base-field slices, so callers decompose extension elements into
+  base coordinates); `operand_pads` (`specs/whiteout-sigma.md`, from the same
+  shape routine, with a release check that every `ProductRow.x.pad ∈ operand_pads`).

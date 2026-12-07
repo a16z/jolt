@@ -66,7 +66,6 @@ pub struct MaskedOpeningShape {
 /// string, so every transcript argument is the concrete spongefish verifier
 /// state of [`Self::Sponge`].
 pub trait MaskedGroupOpening<F: Field> {
-    /// The transcript sponge the opening runs on.
     type Sponge: DuplexSpongeInit<U = u8>;
     type Setup;
     type GroupCommitment;
@@ -112,14 +111,18 @@ pub trait MaskedGroupOpening<F: Field> {
     ) -> Result<Self::Prefix, ZkError>;
 
     /// The pad-layout replay of [`Self::verify_masked`], over a counting
-    /// view: it counts the masked messages' pads and checks nothing.
-    /// `transcript` reads zero bytes.
+    /// view: it counts the masked messages' pads while reading from a finite
+    /// zero-filled `transcript` buffer. It still runs the opening's public
+    /// structural and affine checks, so malformed inputs or mismatched public
+    /// coefficients are rejected rather than ignored.
     ///
     /// # Errors
     ///
-    /// [`ZkError::TranscriptRejected`] if `transcript` rejected a read,
-    /// which on zero bytes means they ran out; the caller may retry with more.
-    /// Any other [`ZkError`] if the replay cannot run the shape.
+    /// [`ZkError::TranscriptRejected`] when `transcript` runs out of zero
+    /// bytes or when a public structural check rejects; callers retrying with
+    /// a larger zero-filled buffer must cap the growth so deterministic
+    /// rejections terminate. Any other [`ZkError`] if the replay cannot run
+    /// the shape.
     fn count_masked(
         shape: &Self::Shape,
         groups: Vec<MaskedGroupClaim<F, Self::GroupCommitment>>,
@@ -132,7 +135,10 @@ pub trait MaskedGroupOpening<F: Field> {
     ///
     /// # Errors
     ///
-    /// As [`OperandShapeDomain`].
+    /// [`ZkError::InvalidRelation`] if a product operand is not a single
+    /// masked slot under [`OperandRule::MaskedSlot`](super::OperandRule::MaskedSlot),
+    /// or [`ZkError::PadsExhausted`] if auxiliary-slot allocation overflows
+    /// `usize`.
     fn prefix_shape(
         prefix: &Self::Prefix,
         shape_domain: &mut OperandShapeDomain,
@@ -144,7 +150,10 @@ pub trait MaskedGroupOpening<F: Field> {
     ///
     /// # Errors
     ///
-    /// [`ZkError`] if a row cannot be built.
+    /// [`ZkError::InvalidLayout`] if `masked_auxiliary` does not match the
+    /// layout's auxiliary range, [`ZkError::InvalidRelation`] if a row violates
+    /// the relation's operand or slot invariants, or [`ZkError::PadsExhausted`]
+    /// / [`ZkError::PadCountMismatch`] on an auxiliary-slot count mismatch.
     fn append_prefix_rows(
         prefix: &Self::Prefix,
         masked_auxiliary: &[F],
@@ -154,9 +163,15 @@ pub trait MaskedGroupOpening<F: Field> {
     /// Verifies the Σ-protocol and the response proof of `relation` over the
     /// committed pads and the prefix's residual claim.
     ///
+    /// Because this method takes a raw [`CommittedPadsView`] and a
+    /// caller-built [`ResidualRelation`], the caller must finish the
+    /// [`MaskedSession`](super::MaskedSession) (checking pad and tape
+    /// exhaustion) and assemble all prefix, cut, and Jolt rows in `relation`
+    /// before calling `verify_tail`.
+    ///
     /// # Errors
     ///
-    /// [`ZkError`] if either rejects.
+    /// [`ZkError`] if either the Σ-protocol or the response proof rejects.
     fn verify_tail(
         shape: &Self::Shape,
         prefix: &Self::Prefix,

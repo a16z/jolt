@@ -20,10 +20,10 @@ const WIPE_CHUNK: usize = 1 << 16;
 /// bytes over its whole capacity by [`wipe`] when dropped.
 ///
 /// `zeroize::Zeroizing<Vec<T>>` needs `T: Zeroize`, which the generic field
-/// types do not provide, and wipes a `Vec` twice on one thread, the second
-/// time byte by byte. It derefs to a slice only, so it never reallocates and
-/// leaves an unwiped copy behind; the `Vec` it is built from should not have
-/// reallocated either.
+/// types do not provide, and wipes on one thread. This wrapper derefs to a
+/// slice only, so it never reallocates and leaves an unwiped copy behind, and
+/// wipes large buffers in parallel under `parallel`; the `Vec` it is built
+/// from should not have reallocated either.
 pub struct SecretVec<T> {
     values: Vec<T>,
     /// [`wipe`] for `T`, taken where `T: Copy + Send` is known, so that
@@ -72,10 +72,13 @@ impl<T> Drop for SecretVec<T> {
 
 /// Empties `values` and zeroes the full byte length of its spare capacity
 /// (including any padding bytes in `T`), in parallel over chunks under
-/// `parallel`: the buffers reach tens of megabytes. `T` must own no heap,
-/// which `clear` would free unwiped.
-pub fn wipe<T: Send>(values: &mut Vec<T>) {
+/// `parallel`: the buffers reach tens of megabytes. `T: Copy` excludes
+/// custom destructors and owned heap allocations.
+pub fn wipe<T: Copy + Send>(values: &mut Vec<T>) {
     values.clear();
+    if std::mem::size_of::<T>() == 0 {
+        return;
+    }
     #[cfg(feature = "parallel")]
     values
         .spare_capacity_mut()
@@ -83,4 +86,20 @@ pub fn wipe<T: Send>(values: &mut Vec<T>) {
         .for_each(|chunk| chunk.zeroize());
     #[cfg(not(feature = "parallel"))]
     values.spare_capacity_mut().zeroize();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{wipe, SecretVec};
+
+    #[test]
+    fn wipe_and_drop_handle_zero_sized_elements() {
+        let mut units = vec![(); 4];
+        wipe(&mut units);
+        assert_eq!(units, [] as [(); 0]);
+
+        let secret = SecretVec::from(vec![(); 4]);
+        assert_eq!(secret.len(), 4);
+        drop(secret);
+    }
 }

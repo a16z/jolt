@@ -2110,7 +2110,6 @@ fn zk_error_is_rerunnable_only_for_fold_overflow_and_attempts_exhausted() {
     assert!(ZkError::AttemptsExhausted.is_rerunnable());
 
     let whiteout = ZkError::Whiteout(Box::new(ClaimMismatch));
-    assert!(!whiteout.is_rerunnable());
     assert!(whiteout
         .source()
         .and_then(|source| source.downcast_ref::<ClaimMismatch>())
@@ -2150,40 +2149,4 @@ fn zk_error_is_rerunnable_only_for_fold_overflow_and_attempts_exhausted() {
     for error in &final_errors {
         assert!(!error.is_rerunnable(), "unexpectedly rerunnable: {error}");
     }
-}
-
-#[test]
-fn opening_seam_types_preserve_pad_payload_and_shape_ordering() {
-    let layout = PadLayout::new(2, 1).unwrap();
-    let payload = PadPayload {
-        payload: vec![fr(3), fr(5)],
-    };
-    let view = CommittedPadsView::new(layout, payload.clone());
-    assert_eq!(view.commitment(), &payload);
-
-    let bounded = PrecommittedShape {
-        num_vars: 8,
-        source: DenseSource::Bounded,
-    };
-    let full = PrecommittedShape {
-        num_vars: 8,
-        source: DenseSource::FullField,
-    };
-    assert!(bounded < full);
-
-    let shape = MaskedOpeningShape {
-        precommitted: vec![bounded, full],
-        num_vars: 12,
-        num_polys: 4,
-    };
-    assert_eq!(shape.precommitted.len(), 2);
-    assert_eq!((shape.num_vars, shape.num_polys), (12, 4));
-
-    let claim = MaskedGroupClaim {
-        commitment: 7u64,
-        point: vec![fr(11), fr(13)],
-        evaluations: vec![AffineRow::masked(fr(17), PadIndex(0))],
-    };
-    assert_eq!(claim.commitment, 7u64);
-    assert_eq!(claim.evaluations.len(), 1);
 }
