@@ -945,7 +945,10 @@ fn scheduled_verifier_read_checks_pad_capacity_before_changing_transcript() {
     // The rejected read must also leave the tape values unread.
     assert!(matches!(
         session.finish(),
-        Err(ZkError::UnusedPads { unused: 1 })
+        Err(ZkError::PadCountMismatch {
+            scheduled: 1,
+            used: 0,
+        })
     ));
     let zero_pad_layout = PadLayout::new(0, 0).unwrap();
     let mut trailing_session = MaskedSession::new(
@@ -961,10 +964,7 @@ fn scheduled_verifier_read_checks_pad_capacity_before_changing_transcript() {
     ));
     assert!(matches!(
         trailing_session.finish(),
-        Err(ZkError::TrailingMaskedTape {
-            unused_values: DEGREE,
-            unused_nonces: 0,
-        })
+        Err(ZkError::MaskedTapeTrailing)
     ));
 }
 
