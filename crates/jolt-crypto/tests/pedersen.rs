@@ -420,7 +420,7 @@ macro_rules! curve_pedersen_tests {
     };
 }
 
-#[cfg(any(feature = "bn254", feature = "bls12-381"))]
+#[cfg(feature = "bls12-381")]
 use jolt_crypto::TypedPedersen;
 
 #[cfg(feature = "bn254")]
@@ -428,9 +428,77 @@ use jolt_crypto::{Bn254, Bn254G1, Pedersen};
 #[cfg(feature = "bn254")]
 use jolt_field::Fr;
 #[cfg(feature = "bn254")]
-curve_pedersen_tests!(bn254, Bn254, Bn254G1, Fr, TypedPedersen<Bn254G1, Fr>);
-#[cfg(feature = "bn254")]
 curve_pedersen_tests!(bn254_legacy, Bn254, Bn254G1, Fr, Pedersen<Bn254G1>);
+
+// `Pedersen<Bn254G1>` above runs the full suite; this covers the
+// `TypedPedersen` instantiation over the same group.
+#[cfg(feature = "bn254")]
+#[expect(clippy::unwrap_used, reason = "tests may fail loudly")]
+mod typed_bn254_smoke {
+    use jolt_crypto::{Bn254, Bn254G1, JoltGroup, PedersenSetup, TypedPedersen, VectorCommitment};
+    use jolt_field::{Field, Fr, Ring};
+    use jolt_poly::EqPolynomial;
+    use rand_chacha::ChaCha20Rng;
+    use rand_core::SeedableRng;
+
+    type Vc = TypedPedersen<Bn254G1, Fr>;
+
+    #[test]
+    fn commit_verify_and_row_opening() {
+        let mut rng = ChaCha20Rng::seed_from_u64(0x7e5);
+        let gens: Vec<Bn254G1> = (0..2).map(|_| Bn254::random_g1(&mut rng)).collect();
+        let h = Bn254::random_g1(&mut rng);
+        let setup = PedersenSetup::new(gens.clone(), h);
+        let row_len = 2;
+        let rows: Vec<Fr> = (0..4).map(|_| Fr::random(&mut rng)).collect();
+        let blindings: Vec<Fr> = (0..2).map(|_| Fr::random(&mut rng)).collect();
+
+        let commitments: Vec<Bn254G1> = rows
+            .chunks(row_len)
+            .zip(&blindings)
+            .map(|(row, blinding)| Vc::commit(&setup, row, blinding))
+            .collect();
+        assert_eq!(
+            commitments[0],
+            gens[0].scalar_mul(&rows[0])
+                + gens[1].scalar_mul(&rows[1])
+                + h.scalar_mul(&blindings[0])
+        );
+        assert!(Vc::verify(
+            &setup,
+            &commitments[1],
+            &rows[2..],
+            &blindings[1]
+        ));
+        assert!(!Vc::verify(
+            &setup,
+            &commitments[1],
+            &rows[2..],
+            &blindings[0]
+        ));
+
+        let row_point = [Fr::random(&mut rng)];
+        let entry_point = [Fr::random(&mut rng)];
+        let (opening, opened_eval) =
+            Vc::open_committed_rows(&rows, &blindings, row_len, &row_point, &entry_point).unwrap();
+        let verified_eval =
+            Vc::verify_committed_rows(&setup, &commitments, &row_point, &entry_point, &opening)
+                .unwrap();
+        let row_weights = EqPolynomial::new(row_point.to_vec()).evaluations();
+        let entry_weights = EqPolynomial::new(entry_point.to_vec()).evaluations();
+        let expected = rows
+            .chunks(row_len)
+            .zip(&row_weights)
+            .flat_map(|(row, rw)| {
+                row.iter()
+                    .zip(&entry_weights)
+                    .map(move |(v, ew)| *rw * *ew * *v)
+            })
+            .fold(Fr::from_u64(0), |acc, term| acc + term);
+        assert_eq!(opened_eval, expected);
+        assert_eq!(verified_eval, expected);
+    }
+}
 
 #[cfg(feature = "bls12-381")]
 use jolt_crypto::{Bls12381, Bls12381G1};

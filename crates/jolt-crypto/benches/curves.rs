@@ -322,6 +322,58 @@ mod suite {
                 }
                 group.finish();
 
+                // One 64-bit scalar (`one_u64`) among the signed narrow
+                // scalars above, or one full-width scalar (`one_wide`) among
+                // alternating 1 and -1, at sizes around the Straus and
+                // parallel cutoffs.
+                let one = <$jolt_fr>::from_u64(1);
+                let with_last = |n: usize, last: $jolt_fr, unit: bool| -> Vec<$jolt_fr> {
+                    let mut terms: Vec<$jolt_fr> = (0..n)
+                        .map(|i| match (unit, i % 2) {
+                            (true, 0) => one,
+                            (true, _) => -one,
+                            (false, _) => narrow_scalars[i % narrow_scalars.len()],
+                        })
+                        .collect();
+                    terms[n - 1] = last;
+                    terms
+                };
+                let wide_last = scalars[0];
+                let u64_last = <$jolt_fr>::from_u64(0xd1b5_4a32_d192_ed03);
+                let mut group = c.benchmark_group(concat!("curves/", $label));
+                group.sample_size(20);
+                group.warm_up_time(Duration::from_millis(300));
+                group.measurement_time(Duration::from_secs(1));
+                for n in [32usize, 128, 512] {
+                    let one_u64 = with_last(n, u64_last, false);
+                    let one_wide = with_last(n, wide_last, true);
+                    group.bench_with_input(BenchmarkId::new("mixed_g1_one_u64", n), &n, |b, &n| {
+                        b.iter(|| <$g1>::msm(black_box(&g1_bases[..n]), black_box(&one_u64)));
+                    });
+                    group.bench_with_input(
+                        BenchmarkId::new("mixed_g1_one_wide", n),
+                        &n,
+                        |b, &n| {
+                            b.iter(|| <$g1>::msm(black_box(&g1_bases[..n]), black_box(&one_wide)));
+                        },
+                    );
+                }
+                for n in [24usize, 128, 255] {
+                    let one_u64 = with_last(n, u64_last, false);
+                    let one_wide = with_last(n, wide_last, true);
+                    group.bench_with_input(BenchmarkId::new("mixed_g2_one_u64", n), &n, |b, &n| {
+                        b.iter(|| <$g2>::msm(black_box(&g2_bases[..n]), black_box(&one_u64)));
+                    });
+                    group.bench_with_input(
+                        BenchmarkId::new("mixed_g2_one_wide", n),
+                        &n,
+                        |b, &n| {
+                            b.iter(|| <$g2>::msm(black_box(&g2_bases[..n]), black_box(&one_wide)));
+                        },
+                    );
+                }
+                group.finish();
+
                 let mut ark_group = c.benchmark_group(concat!("curves/", $ark_label));
                 ark_group.sample_size(20);
                 ark_group.warm_up_time(Duration::from_millis(300));
