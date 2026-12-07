@@ -8,6 +8,8 @@ use ark_ff::{batch_inversion, AdditiveGroup, Field, Zero};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
+use super::Bls12381G1;
+
 /// Sums the affine points selected by `indices`. Each index must be in bounds.
 /// Repeated indices and identity points are supported.
 #[expect(clippy::indexing_slicing, reason = "base indices must be in bounds")]
@@ -24,16 +26,16 @@ pub fn batch_g1_additions(bases: &[G1Affine], indices: &[usize]) -> G1Affine {
 /// Sums the selected projective points once per index set, in input order.
 /// Each index must be in bounds. An empty set produces the identity.
 pub fn batch_g1_additions_multi(
-    bases: &[G1Projective],
+    bases: &[Bls12381G1],
     indices_sets: &[Vec<usize>],
-) -> Vec<G1Projective> {
+) -> Vec<Bls12381G1> {
     if indices_sets.is_empty() {
         return Vec::new();
     }
-    let affines = G1Projective::normalize_batch(bases);
+    let affines = G1Projective::normalize_batch(Bls12381G1::as_inner_slice(bases));
     batch_g1_additions_multi_affine(&affines, indices_sets)
         .into_iter()
-        .map(G1Projective::from)
+        .map(|a| Bls12381G1::from(G1Projective::from(a)))
         .collect()
 }
 

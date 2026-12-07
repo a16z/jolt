@@ -1,7 +1,17 @@
 use ark_bls12_381::{Fr, G1Affine, G1Projective, G2Projective};
 use ark_ec::{AdditiveGroup, AffineRepr, CurveGroup, PrimeGroup};
 use ark_ff::{Field, PrimeField, UniformRand};
-use jolt_crypto::ec::bls12_381::{batch_addition::*, glv::*};
+use jolt_crypto::ec::bls12_381::{
+    batch_addition::{
+        batch_g1_additions, batch_g1_additions_multi, batch_g1_additions_multi_affine,
+    },
+    glv::{
+        g1::fixed_base_vector_msm_g1, glv_four_scalar_mul_online, vector_add_scalar_mul_g1_online,
+        vector_add_scalar_mul_g2_online, vector_scalar_mul_add_gamma_g1_online,
+        vector_scalar_mul_add_gamma_g2_online,
+    },
+};
+use jolt_crypto::Bls12381G1;
 use rand_chacha::ChaCha20Rng;
 use rand_core::SeedableRng;
 #[cfg(feature = "parallel")]
@@ -221,11 +231,14 @@ fn affine_reductions_match_sequential_sums() {
             .collect(),
     ];
 
+    let wrapped: Vec<_> = bases.iter().copied().map(Bls12381G1::from).collect();
     let expected: Vec<G1Projective> = sets
         .iter()
         .map(|set| set.iter().map(|&i| bases[i]).sum())
         .collect();
-    assert_eq!(batch_g1_additions_multi(&bases, &sets), expected);
+    let expected_wrapped: Vec<Bls12381G1> =
+        expected.iter().copied().map(Bls12381G1::from).collect();
+    assert_eq!(batch_g1_additions_multi(&wrapped, &sets), expected_wrapped);
     let expected: Vec<G1Affine> = G1Projective::normalize_batch(&expected);
     assert_eq!(batch_g1_additions_multi_affine(&affines, &sets), expected);
     for (set, expected) in sets.iter().zip(expected) {
@@ -236,7 +249,7 @@ fn affine_reductions_match_sequential_sums() {
         [] as [G1Affine; 0]
     );
     assert_eq!(
-        batch_g1_additions_multi(&bases, &[]),
-        [] as [G1Projective; 0]
+        batch_g1_additions_multi(&wrapped, &[]),
+        [] as [Bls12381G1; 0]
     );
 }

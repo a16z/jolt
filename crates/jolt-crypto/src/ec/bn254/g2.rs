@@ -1,9 +1,14 @@
-use ark_bn254::{G2Affine, G2Projective};
+use ark_bn254::{Fr as ArkFr, G2Affine, G2Projective};
+use jolt_field::Fr;
 
-super::impl_jolt_group_wrapper!(
+use crate::ec::ark_wrapper::impl_jolt_group_wrapper;
+
+impl_jolt_group_wrapper!(
     Bn254G2,
     G2Projective,
     G2Affine,
+    Fr,
+    ArkFr,
     "BN254 G2 group element (projective coordinates)."
 );
 
@@ -11,6 +16,7 @@ super::impl_jolt_group_wrapper!(
 #[expect(clippy::unwrap_used, reason = "tests may fail loudly")]
 mod tests {
     use super::*;
+    use ark_bn254::Fq2;
     use ark_serialize::CanonicalSerialize;
     use ark_std::UniformRand;
     use rand_chacha::ChaCha20Rng;
@@ -25,7 +31,7 @@ mod tests {
     fn deserialize_rejects_on_curve_non_subgroup_point() {
         let mut rng = ChaCha20Rng::seed_from_u64(9);
         let point = loop {
-            let x = ark_bn254::Fq2::rand(&mut rng);
+            let x = Fq2::rand(&mut rng);
             if let Some(p) = G2Affine::get_point_from_x_unchecked(x, true) {
                 // Cofactor ~2^254: a random curve point is in the r-subgroup
                 // only with negligible probability.

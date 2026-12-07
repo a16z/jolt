@@ -7,7 +7,7 @@ use ark_bn254 as bn;
 use ark_ec::{AdditiveGroup, CurveGroup};
 use ark_std::UniformRand;
 use jolt_crypto::ec::{bls12_381, bn254};
-use jolt_crypto::Bn254G1;
+use jolt_crypto::{Bls12381G1, Bn254G1};
 use jolt_optimizations as production;
 use rand_chacha::ChaCha20Rng;
 use rand_core::SeedableRng;
@@ -181,7 +181,7 @@ fn g1_routines(
             ),
             &mut measure(
                 || (),
-                |()| candidate::fixed_base_vector_msm_g1(&bls_g1[0], bls_scalars),
+                |()| candidate::g1::fixed_base_vector_msm_g1(&bls_g1[0], bls_scalars),
             ),
             &mut measure(
                 || (),
@@ -333,6 +333,7 @@ fn batch_routines(size: usize, rng: &mut ChaCha20Rng) {
         .map(|_| bls::G1Projective::rand(rng).double())
         .collect();
     let wrapped: Vec<_> = bn.iter().copied().map(Bn254G1::from).collect();
+    let bls_wrapped: Vec<_> = bls.iter().copied().map(Bls12381G1::from).collect();
     let bn_affine = bn::G1Projective::normalize_batch(&bn);
     let bls_affine = bls::G1Projective::normalize_batch(&bls);
     let indices: Vec<_> = (0..size).collect();
@@ -421,7 +422,10 @@ fn batch_routines(size: usize, rng: &mut ChaCha20Rng) {
                         .collect::<Vec<_>>()
                 },
             ),
-            &mut measure(|| (), |()| candidate::batch_g1_additions_multi(&bls, &sets)),
+            &mut measure(
+                || (),
+                |()| candidate::batch_g1_additions_multi(&bls_wrapped, &sets),
+            ),
             &mut measure(
                 || (),
                 |()| {

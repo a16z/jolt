@@ -1,17 +1,84 @@
 //! Variable-time scalar multiplication for points in the prime-order subgroups.
 
-mod g1;
-mod g2;
+pub mod g1;
+pub mod g2;
 mod scalar;
 
-pub use g1::{
-    fixed_base_vector_msm_g1, vector_add_scalar_mul_g1_online,
-    vector_scalar_mul_add_gamma_g1_online,
-};
+pub use g1::{vector_add_scalar_mul_g1_online, vector_scalar_mul_add_gamma_g1_online};
 pub use g2::{
     glv_four_scalar_mul_online, vector_add_scalar_mul_g2_online,
     vector_scalar_mul_add_gamma_g2_online,
 };
+
+use ark_bls12_381::{Fr as ArkFr, G1Projective};
+use jolt_field::Bls12381Fr;
+
+use super::{Bls12381G1, Bls12381G2};
+
+/// `v[i] += scalar * generators[i]`, using 2D GLV decomposition.
+#[inline]
+pub fn vector_add_scalar_mul_g1(
+    v: &mut [Bls12381G1],
+    generators: &[Bls12381G1],
+    scalar: Bls12381Fr,
+) {
+    let v_inner = Bls12381G1::as_inner_slice_mut(v);
+    let gens_inner = Bls12381G1::as_inner_slice(generators);
+    vector_add_scalar_mul_g1_online(v_inner, gens_inner, ArkFr::from(scalar));
+}
+
+/// `v[i] = scalar * v[i] + gamma[i]`, using 2D GLV decomposition.
+#[inline]
+pub fn vector_scalar_mul_add_gamma_g1(
+    v: &mut [Bls12381G1],
+    scalar: Bls12381Fr,
+    gamma: &[Bls12381G1],
+) {
+    let v_inner = Bls12381G1::as_inner_slice_mut(v);
+    let gamma_inner = Bls12381G1::as_inner_slice(gamma);
+    vector_scalar_mul_add_gamma_g1_online(v_inner, ArkFr::from(scalar), gamma_inner);
+}
+
+/// Fixed-base MSM: `[base * scalars[0], ..., base * scalars[n-1]]`, using 2D GLV.
+#[inline]
+pub fn fixed_base_vector_msm_g1(base: &Bls12381G1, scalars: &[Bls12381Fr]) -> Vec<Bls12381G1> {
+    let ark_scalars: Vec<ArkFr> = scalars.iter().copied().map(ArkFr::from).collect();
+    let inner: G1Projective = (*base).into();
+    let results = g1::fixed_base_vector_msm_g1(&inner, &ark_scalars);
+    results.into_iter().map(Bls12381G1::from).collect()
+}
+
+/// `v[i] += scalar * generators[i]`, using 4D GLS with Frobenius endomorphism.
+#[inline]
+pub fn vector_add_scalar_mul_g2(
+    v: &mut [Bls12381G2],
+    generators: &[Bls12381G2],
+    scalar: Bls12381Fr,
+) {
+    let v_inner = Bls12381G2::as_inner_slice_mut(v);
+    let gens_inner = Bls12381G2::as_inner_slice(generators);
+    vector_add_scalar_mul_g2_online(v_inner, gens_inner, ArkFr::from(scalar));
+}
+
+/// `v[i] = scalar * v[i] + gamma[i]`, using 4D GLS with Frobenius endomorphism.
+#[inline]
+pub fn vector_scalar_mul_add_gamma_g2(
+    v: &mut [Bls12381G2],
+    scalar: Bls12381Fr,
+    gamma: &[Bls12381G2],
+) {
+    let v_inner = Bls12381G2::as_inner_slice_mut(v);
+    let gamma_inner = Bls12381G2::as_inner_slice(gamma);
+    vector_scalar_mul_add_gamma_g2_online(v_inner, ArkFr::from(scalar), gamma_inner);
+}
+
+/// Scalar multiplication of multiple G2 points by a single scalar, using 4D GLS.
+#[inline]
+pub fn glv_four_scalar_mul(scalar: Bls12381Fr, points: &[Bls12381G2]) -> Vec<Bls12381G2> {
+    let points_inner = Bls12381G2::as_inner_slice(points);
+    let results = glv_four_scalar_mul_online(ArkFr::from(scalar), points_inner);
+    results.into_iter().map(Bls12381G2::from).collect()
+}
 
 #[cfg(test)]
 mod tests {

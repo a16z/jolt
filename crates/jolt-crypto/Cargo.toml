@@ -31,7 +31,14 @@ bn254 = [
   "dep:num-traits",
   "jolt-field/bn254",
 ]
-bls12-381 = ["dep:ark-bls12-381", "dep:ark-ec", "dep:ark-ff", "dep:ark-std"]
+bls12-381 = [
+  "dep:ark-bls12-381",
+  "dep:ark-ec",
+  "dep:ark-ff",
+  "dep:ark-serialize",
+  "dep:ark-std",
+  "jolt-field/bls12-381",
+]
 parallel = ["dep:rayon", "jolt-poly/parallel"]
 
 [dependencies]
@@ -68,28 +75,27 @@ jolt-transcript = { workspace = true, features = [
 
 [[test]]
 name = "coverage"
-required-features = ["bn254"]
 
 [[test]]
 name = "group_laws"
-required-features = ["bn254"]
 
 [[test]]
 name = "pairing"
-required-features = ["bn254"]
 
 [[test]]
 name = "pedersen"
-required-features = ["bn254"]
 
 [[test]]
 name = "serialization"
-required-features = ["bn254"]
 
 [[bench]]
 name = "crypto"
 harness = false
 required-features = ["bn254"]
+
+[[bench]]
+name = "curves"
+harness = false
 
 [[test]]
 name = "bls12_381_routines"
