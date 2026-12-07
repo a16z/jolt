@@ -1093,6 +1093,9 @@ jobs:
       - name: Test jolt-zk with its prover
         if: matrix.shard == 0
         run: cargo nextest run -p jolt-zk --features prover --cargo-quiet
+      - name: Test jolt-zk with prover and parallel
+        if: matrix.shard == 0
+        run: cargo nextest run -p jolt-zk --features prover,parallel --cargo-quiet
       - name: Test jolt-poly and jolt-sumcheck with binary fields
         if: matrix.shard == 0
         run: cargo nextest run -p jolt-poly -p jolt-sumcheck --features jolt-poly/binary,jolt-sumcheck/binary,jolt-sumcheck/prover --cargo-quiet

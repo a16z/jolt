@@ -48,6 +48,7 @@ jolt-utils = { workspace = true, optional = true }
 rand_core.workspace = true
 rayon = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"] }
+spongefish.workspace = true
 thiserror.workspace = true
 zeroize = { workspace = true, features = ["alloc"] }
 

@@ -2099,3 +2099,56 @@ mod bounded_serde {
         }
     }
 }
+
+#[test]
+fn zk_error_is_rerunnable_only_for_fold_overflow_and_attempts_exhausted() {
+    use std::error::Error as StdError;
+
+    use jolt_transcript::ClaimMismatch;
+
+    assert!(ZkError::FoldOverflow { level: 0 }.is_rerunnable());
+    assert!(ZkError::AttemptsExhausted.is_rerunnable());
+
+    let whiteout = ZkError::Whiteout(Box::new(ZkError::AttemptsExhausted));
+    assert!(matches!(
+        whiteout
+            .source()
+            .and_then(|source| source.downcast_ref::<ZkError>()),
+        Some(ZkError::AttemptsExhausted)
+    ));
+
+    let final_errors = [
+        ZkError::TranscriptRejected,
+        ZkError::ChallengeRejected,
+        ZkError::MaskedTapeExhausted,
+        ZkError::MaskedTapeTrailing,
+        ZkError::PadsExhausted {
+            requested: 2,
+            remaining: 1,
+        },
+        ZkError::PadCountMismatch {
+            scheduled: 2,
+            used: 1,
+        },
+        ZkError::InvalidLayout { reason: "bad" },
+        ZkError::OperandPadsMismatch,
+        ZkError::InvalidRelation { reason: "bad" },
+        ZkError::ClaimMismatch(ClaimMismatch),
+        ZkError::RoundWidthMismatch {
+            round: 0,
+            expected: 3,
+            got: 2,
+        },
+        ZkError::RoundCountMismatch {
+            expected: 3,
+            got: 2,
+        },
+        ZkError::Sumcheck(Box::new(SumcheckError::<Fr>::ProofOfWorkRejected {
+            round: 0,
+        })),
+        whiteout,
+    ];
+    for error in &final_errors {
+        assert!(!error.is_rerunnable(), "unexpectedly rerunnable: {error}");
+    }
+}

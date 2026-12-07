@@ -4251,6 +4251,7 @@ dependencies = [
  "rand_core 0.6.4",
  "rayon",
  "serde",
+ "spongefish",
  "thiserror 2.0.21",
  "zeroize",
 ]

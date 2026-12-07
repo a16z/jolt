@@ -438,10 +438,10 @@ impl<'de, F: Deserialize<'de>> DeserializeSeed<'de> for MaskedMessagesSeed<F> {
 }
 
 /// Pads committed before the first challenge, with the back end's opening
-/// data `O`. A back end builds one with [`commit`](Self::commit), which
-/// absorbs the commitment, so masking cannot run before the commitment is in
-/// the transcript. The pads are zeroed when it is dropped; `O` wipes its own
-/// secrets.
+/// data `O`. A back end builds one with [`commit`](Self::commit) (which
+/// absorbs a public commitment directly) or [`commit_with`](Self::commit_with)
+/// (which delegates transcript binding to a proof-message callback). The pads
+/// are zeroed when it is dropped; `O` wipes its own secrets.
 pub struct CommittedPads<F, O> {
     pads: SecretVec<F>,
     cursor: Cursor,
@@ -469,6 +469,36 @@ impl<F: Field, O> CommittedPads<F, O> {
         let pads = Self::new(layout, pads, opening)?;
         transcript.append(commitment);
         Ok(pads)
+    }
+
+    /// The pads of `layout`, transferring their commitment through `transfer`
+    /// on `transcript` (for back ends that send the pad commitment as a proof
+    /// message rather than absorbing a public [`Encoding`]).
+    ///
+    /// Unlike [`commit`](Self::commit), this constructor does not absorb any
+    /// bytes itself: the back-end adapter owns binding the commitment in
+    /// `transcript` exactly once at this position and ensuring the returned
+    /// value matches what was transferred.
+    ///
+    /// Checks `pads.len() == layout.num_pads` before calling `transfer`, so a
+    /// pre-transfer length mismatch leaves `transcript` untouched. A failure
+    /// inside `transfer` may leave `transcript` partly written. In every error
+    /// path, `pads` is wiped before returning.
+    ///
+    /// # Errors
+    ///
+    /// [`ZkError::InvalidLayout`] if `pads` does not fill `layout` (before
+    /// `transfer` runs), or the error returned by `transfer`.
+    pub fn commit_with<T: Transcript + ?Sized, C>(
+        layout: PadLayout,
+        pads: Vec<F>,
+        opening: O,
+        transcript: &mut T,
+        transfer: impl FnOnce(&mut T) -> Result<C, ZkError>,
+    ) -> Result<(Self, C), ZkError> {
+        let pads = Self::new(layout, pads, opening)?;
+        let commitment = transfer(transcript)?;
+        Ok((pads, commitment))
     }
 
     /// `pads` under `layout`, with nothing absorbed. The pads are wiped on
@@ -590,7 +620,9 @@ impl<F: Field> CommittedPads<F, ()> {
 
 /// The verifier's view of the pad commitment `C`: the commitment and a
 /// cursor, no opening data. A back end builds one with
-/// [`receive`](Self::receive), at the transcript position of the commitment.
+/// [`receive`](Self::receive) (which absorbs a public commitment directly) or
+/// [`receive_with`](Self::receive_with) (which delegates reading and binding
+/// to a callback at the commitment's transcript position).
 pub struct CommittedPadsView<C> {
     commitment: C,
     cursor: Cursor,
@@ -607,6 +639,28 @@ impl<C> CommittedPadsView<C> {
     {
         transcript.append(&commitment);
         Self::new(layout, commitment)
+    }
+
+    /// The view of a pad commitment received through `transfer` on
+    /// `transcript` (for back ends that read the pad commitment as a proof
+    /// message rather than absorbing a public [`Encoding`]).
+    ///
+    /// Unlike [`receive`](Self::receive), this constructor does not read or
+    /// absorb any bytes itself: the back-end adapter owns reading and binding
+    /// the commitment exactly once at this position, validating its shape
+    /// against `layout`, and returning the commitment that was bound. A
+    /// failure inside `transfer` may leave `transcript` partly consumed.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the error returned by `transfer` without constructing a view.
+    pub fn receive_with<T: Transcript + ?Sized>(
+        layout: PadLayout,
+        transcript: &mut T,
+        transfer: impl FnOnce(&mut T) -> Result<C, ZkError>,
+    ) -> Result<Self, ZkError> {
+        let commitment = transfer(transcript)?;
+        Ok(Self::new(layout, commitment))
     }
 
     /// The view of `commitment` under `layout`, with nothing absorbed.
