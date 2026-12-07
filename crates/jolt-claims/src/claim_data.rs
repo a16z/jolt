@@ -486,10 +486,15 @@ mod opening_family_tests {
             use jolt_riscv::CircuitFlags as __A;
             use jolt_riscv::CircuitFlags::Load as __jolt_map_f;
 
+            let store_id = JoltOpeningId::virtual_polynomial(
+                JoltVirtualPolynomial::OpFlags(CircuitFlags::Store),
+                JoltRelationId::SpartanOuter,
+            );
+
             #[derive(Debug, PartialEq, Eq, OutputClaims)]
             #[relation(SpartanOuter)]
             struct PayloadAliases<C> {
-                #[opening(OpFlags(__A::Load))]
+                #[opening(OpFlags(__A::Store))]
                 type_alias: C,
                 #[opening(OpFlags(__jolt_map_f))]
                 callback_alias: C,
@@ -501,7 +506,7 @@ mod opening_family_tests {
             }
             .try_map_cells(&mut |id, value| Ok::<_, ()>((*id, *value)))
             .unwrap();
-            assert_eq!(aliased.type_alias, (load_id, Fr::from_u64(8)));
+            assert_eq!(aliased.type_alias, (store_id, Fr::from_u64(8)));
             assert_eq!(aliased.callback_alias, (load_id, Fr::from_u64(9)));
         }
     }
