@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796655608070,
+  "lastUpdate": 1796683179558,
   "repoUrl": "https://github.com/a16z/jolt",
   "entries": {
     "Benchmarks": [
@@ -276298,6 +276298,270 @@ window.BENCHMARK_DATA = {
           {
             "name": "stdlib-mem",
             "value": 889104,
+            "unit": "KB",
+            "extra": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "centelles.alberto@gmail.com",
+            "name": "Alberto Centelles",
+            "username": "Acentelles"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a91961c989c4c0f7e5e6e55295f0d7e2044a599c",
+          "message": "fix(jolt-transcript,jolt-zk): bind pad payloads once via send_values/receive_values (#2555)\n\n* fix(jolt-zk): absorb the pad commitment in commit_with and receive_with\n\nThe callback constructors left the transcript binding of the pad\ncommitment to the callback, so committed pads and a verifier view could\nbe built with nothing absorbed. Both now absorb the commitment the\ncallback returns, as commit and receive do.\n\n* test(jolt-verifier): inventory the pad-commitment absorbs of commit_with and receive_with\n\n* fix(jolt-transcript,jolt-zk): bind pad payloads once via send_values/receive_values\n\nReplace the callback-based commit_with/receive_with constructors and the trailing double-absorb of PadPayload with a fixed single-absorb codec:\n\n- jolt-transcript: add crate-private FieldValues and read_values in codec.rs, ProverTranscript::send_values, VerifierTranscript::receive_values (on VerifierState and ScriptedTranscript), and a matching word-alignment debug_assert in ProverState::send.\n- jolt-zk: remove commit_with, receive_with, and impl Encoding for PadPayload; add CommittedPads::commit_payload and CommittedPadsView::receive_payload so jolt-zk owns the single transcript transfer and leaves the transcript untouched on error.\n- jolt-verifier: update absorb-sites.inventory for the removed commit_with/receive_with absorbs and the new ScriptedTranscript::receive_values absorb hook.\n\n* refactor(jolt-transcript,jolt-zk,jolt-verifier): address review findings on #2555\n\n- jolt-verifier: inventory send_values and receive_values in fs_obligations and re-bless absorb-sites.inventory.\n- jolt-transcript: unify word-padded concatenation behind PaddedBuffer/FramedBytes in codec.rs (shared by BytesMsg, FieldValues, and Transcript::append_values); use compile-time const assert for NUM_BYTES > 0; reuse ProverInit::init_seeded in tests; trim redundant tests and narration comments; derive inline/heap test counts from INLINE_BYTES; clarify ProverState::send alignment assert message.\n- jolt-zk: deduplicate pad-length validation via checked_pads; tighten receive_payload, receive_pads docs and opening_seam tests.\n\n* refactor(jolt-transcript): deduplicate PaddedBuffer spill and FieldValues::WIDTH\n\n---------\n\nCo-authored-by: Quang Dao <qvd@andrew.cmu.edu>",
+          "timestamp": "2026-12-07T14:20:06-07:00",
+          "tree_id": "521d9c3363ecdad57cac0949ed20a9bcc9370f51",
+          "url": "https://github.com/a16z/jolt/commit/a91961c989c4c0f7e5e6e55295f0d7e2044a599c"
+        },
+        "date": 1796683167720,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "advice-demo-time",
+            "value": 3.9092,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "advice-demo-mem",
+            "value": 888340,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "alloc-time",
+            "value": 1.5483,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "alloc-mem",
+            "value": 464796,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-mem",
+            "value": 464072,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-mem",
+            "value": 463760,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-time",
+            "value": 0.8374,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-mem",
+            "value": 464316,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-mem",
+            "value": 888404,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-time",
+            "value": 1.8618,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-mem",
+            "value": 464096,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-time",
+            "value": 4.9436,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-mem",
+            "value": 464404,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-time",
+            "value": 5.0008,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-mem",
+            "value": 131564,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "modinv-time",
+            "value": 2.0958,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "modinv-mem",
+            "value": 888364,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-time",
+            "value": 0.6598,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-mem",
+            "value": 463648,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-time",
+            "value": 0.4816,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-mem",
+            "value": 464032,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-time",
+            "value": 26.8756,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-mem",
+            "value": 463608,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "random-time",
+            "value": 6.8389,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "random-mem",
+            "value": 463560,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-time",
+            "value": 38.4885,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-mem",
+            "value": 687360,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-time",
+            "value": 18.6121,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-mem",
+            "value": 612560,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-time",
+            "value": 76.7634,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-mem",
+            "value": 627968,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-time",
+            "value": 1.9031,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-mem",
+            "value": 464048,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-time",
+            "value": 2.2062,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-mem",
+            "value": 464488,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-time",
+            "value": 18.7484,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-mem",
+            "value": 888288,
             "unit": "KB",
             "extra": ""
           }
