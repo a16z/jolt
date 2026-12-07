@@ -92,6 +92,10 @@ impl SymbolicSumcheck for TrustedAddressPhase {
         TWO_PHASE_DEGREE_BOUND
     }
 
+    fn round_degree(&self, round: usize) -> usize {
+        self.dimensions.address_round_degree(round)
+    }
+
     fn input_expression<F: Ring>(&self) -> JoltExpr<F> {
         opening(cycle_phase_advice_opening(JoltAdviceKind::Trusted))
     }
@@ -134,6 +138,10 @@ impl SymbolicSumcheck for UntrustedAddressPhase {
 
     fn degree(&self) -> usize {
         TWO_PHASE_DEGREE_BOUND
+    }
+
+    fn round_degree(&self, round: usize) -> usize {
+        self.dimensions.address_round_degree(round)
     }
 
     fn input_expression<F: Ring>(&self) -> JoltExpr<F> {

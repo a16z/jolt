@@ -396,7 +396,7 @@ tracing = { version = "0.1.37", default-features = false, features = [
 ] }
 tracing-chrome = "0.7.1"
 tracing-subscriber = { version = "0.3.23", features = ["fmt", "env-filter"] }
-allocative = { version = "=0.3.6" }
+allocative = { version = "=0.4.0" }
 # No `flamegraph` feature: it pulls in inferno 0.11 (quick-xml 0.26,
 # RUSTSEC-2026-0194/0195) and only the `.pprof()` protobuf output is used.
 pprof = { version = "0.15", features = ["prost-codec", "frame-pointer"] }
