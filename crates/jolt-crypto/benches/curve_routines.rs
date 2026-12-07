@@ -6,6 +6,7 @@ use ark_bls12_381 as bls;
 use ark_bn254 as bn;
 use ark_ec::{AdditiveGroup, CurveGroup};
 use ark_std::UniformRand;
+use jolt_crypto::ec::bls12_381::Bls12381RoutineError;
 use jolt_crypto::ec::{bls12_381, bn254};
 use jolt_crypto::Bn254G1;
 use jolt_optimizations as production;
@@ -15,6 +16,7 @@ use rayon::prelude::*;
 
 const SAMPLES: usize = 7;
 const FOCUSED_SAMPLES: usize = 21;
+const RATIO_FLOOR: f64 = 0.90;
 
 fn measure<A, R>(setup: impl Fn() -> A, run: impl Fn(A) -> R) -> impl FnMut() -> Duration {
     move || {
@@ -68,9 +70,10 @@ fn compare<const N: usize>(
     let bn_speedup = bn_plain / bn;
     let bls_speedup = bls_plain / bls;
     let ratio = bls_speedup / bn_speedup;
+    let below_floor = if ratio < RATIO_FLOOR { '<' } else { ' ' };
     let vendored = ms.get(4).map_or(String::new(), |ms| format!("{ms:.3}"));
     println!(
-        "{name:32} {size:5} {bn:10.3} {bn_plain:10.3} {bls:10.3} {bls_plain:10.3}          {bn_speedup:6.2} {bls_speedup:6.2} {ratio:6.2} {vendored:>10}"
+        "{name:32} {size:5} {bn:10.3} {bn_plain:10.3} {bls:10.3} {bls_plain:10.3}          {bn_speedup:6.2} {bls_speedup:6.2} {ratio:6.3}{below_floor} {vendored:>10}"
     );
 }
 
@@ -96,7 +99,7 @@ macro_rules! update {
                     v
                 }),
                 &mut measure(bls_inputs, |mut v| {
-                    $candidate(&mut v, bls_addends, $bls_scalar);
+                    assert_eq!($candidate(&mut v, bls_addends, $bls_scalar), Ok(()));
                     v
                 }),
                 &mut measure(bls_inputs, |mut v| {
@@ -305,20 +308,20 @@ fn g2_routines(
 }
 
 macro_rules! gamma_adapters {
-    ($point:ident; $(($name:ident, $curve:ident, $routine:path)),+ $(,)?) => {
-        $(fn $name(v: &mut [$curve::$point], addends: &[$curve::$point], scalar: $curve::Fr) {
-            $routine(v, scalar, addends);
+    ($point:ident; $(($name:ident, $curve:ident, $routine:path $(=> $output:ty)?)),+ $(,)?) => {
+        $(fn $name(v: &mut [$curve::$point], addends: &[$curve::$point], scalar: $curve::Fr) $(-> $output)? {
+            $routine(v, scalar, addends)
         })+
     };
 }
 gamma_adapters!(G1Projective;
     (bn_gamma_g1, bn, production::vector_scalar_mul_add_gamma_g1_online),
-    (bls_gamma_g1, bls, bls12_381::glv::vector_scalar_mul_add_gamma_g1_online),
+    (bls_gamma_g1, bls, bls12_381::glv::vector_scalar_mul_add_gamma_g1_online => Result<(), Bls12381RoutineError>),
     (vendored_gamma_g1, bn, bn254::glv::dory_g1::vector_scalar_mul_add_gamma_g1_online),
 );
 gamma_adapters!(G2Projective;
     (bn_gamma_g2, bn, production::vector_scalar_mul_add_gamma_g2_online),
-    (bls_gamma_g2, bls, bls12_381::glv::vector_scalar_mul_add_gamma_g2_online),
+    (bls_gamma_g2, bls, bls12_381::glv::vector_scalar_mul_add_gamma_g2_online => Result<(), Bls12381RoutineError>),
     (vendored_gamma_g2, bn, bn254::glv::dory_g2::vector_scalar_mul_add_gamma_g2_online),
 );
 
@@ -483,10 +486,10 @@ fn main() {
         return;
     }
     println!(
-        "Rayon threads: {}. Median of {SAMPLES} samples in milliseconds ({FOCUSED_SAMPLES} for sparse scalars and the largest single-set sum).",
+        "Rayon threads: {}. Median of {SAMPLES} samples in milliseconds ({FOCUSED_SAMPLES} for sparse scalars and the largest single-set sum). `<` marks an unrounded ratio below {RATIO_FLOOR:.2}.",
         rayon::current_num_threads()
     );
-    println!("Routine                           Size      BN opt   BN plain    BLS opt  BLS plain   BN x  BLS x  Ratio  BN other");
+    println!("Routine                           Size      BN opt   BN plain    BLS opt  BLS plain   BN x  BLS x  Ratio   BN other");
     let mut rng = ChaCha20Rng::seed_from_u64(381);
     for log_size in [10, 12, 14] {
         scalar_routines(1 << log_size, &mut rng);

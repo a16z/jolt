@@ -6,6 +6,7 @@ use ark_std::{cfg_iter, cfg_iter_mut};
 use rayon::prelude::*;
 
 use super::scalar::radix_digits;
+use crate::ec::bls12_381::{check_lengths, Bls12381RoutineError};
 
 // For the twist factor xi = 1 + u, the projective multipliers are
 // xi^((1-p)/3) and xi^((1-p)/2). Conjugate Z as well as X and Y.
@@ -218,32 +219,40 @@ pub fn glv_four_scalar_mul_online(scalar: Fr, points: &[G2Projective]) -> Vec<G2
     cfg_iter!(points).map(|point| scalar.mul(point)).collect()
 }
 
-/// Adds `scalar * generators[i]` to each `v[i]`. The slices must have equal lengths.
+/// Adds `scalar * generators[i]` to each `v[i]`.
+///
+/// Returns [`Bls12381RoutineError::LengthMismatch`] and leaves `v` unchanged
+/// when the slices have different lengths.
 pub fn vector_add_scalar_mul_g2_online(
     v: &mut [G2Projective],
     generators: &[G2Projective],
     scalar: Fr,
-) {
-    assert_eq!(v.len(), generators.len());
+) -> Result<(), Bls12381RoutineError> {
+    check_lengths(v.len(), generators.len())?;
     let scalar = JointScalar::new(scalar);
     cfg_iter_mut!(v)
         .zip(cfg_iter!(generators))
         .for_each(|(v, base)| {
             *v += scalar.mul(base);
         });
+    Ok(())
 }
 
-/// Replaces each `v[i]` with `scalar * v[i] + gamma[i]`. The slices must have equal lengths.
+/// Replaces each `v[i]` with `scalar * v[i] + gamma[i]`.
+///
+/// Returns [`Bls12381RoutineError::LengthMismatch`] and leaves `v` unchanged
+/// when the slices have different lengths.
 pub fn vector_scalar_mul_add_gamma_g2_online(
     v: &mut [G2Projective],
     scalar: Fr,
     gamma: &[G2Projective],
-) {
-    assert_eq!(v.len(), gamma.len());
+) -> Result<(), Bls12381RoutineError> {
+    check_lengths(v.len(), gamma.len())?;
     let scalar = JointScalar::new(scalar);
     cfg_iter_mut!(v)
         .zip(cfg_iter!(gamma))
         .for_each(|(v, &gamma)| {
             *v = scalar.mul(v) + gamma;
         });
+    Ok(())
 }

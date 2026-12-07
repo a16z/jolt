@@ -8,49 +8,119 @@ use ark_ff::{batch_inversion, AdditiveGroup, Field, Zero};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
-/// Sums the affine points selected by `indices`. Each index must be in bounds.
-/// Repeated indices and identity points are supported.
-#[expect(clippy::indexing_slicing, reason = "base indices must be in bounds")]
-pub fn batch_g1_additions(bases: &[G1Affine], indices: &[usize]) -> G1Affine {
+pub use super::Bls12381RoutineError;
+
+/// Sums the affine points selected by `indices`. Repeated indices and identity
+/// points are supported.
+///
+/// Returns [`Bls12381RoutineError::IndexOutOfBounds`] for the first index past
+/// the end of `bases`.
+pub fn batch_g1_additions(
+    bases: &[G1Affine],
+    indices: &[usize],
+) -> Result<G1Affine, Bls12381RoutineError> {
     match indices {
-        [] => G1Affine::identity(),
-        &[index] => bases[index],
-        _ => reduce(bases, &[indices])
-            .pop()
-            .unwrap_or_else(G1Affine::identity),
+        [] => Ok(G1Affine::identity()),
+        &[index] => bases
+            .get(index)
+            .copied()
+            .ok_or(Bls12381RoutineError::IndexOutOfBounds {
+                index,
+                bases_len: bases.len(),
+            }),
+        _ => {
+            check_indices(bases.len(), indices)?;
+            match reduce(bases, &[indices]).as_slice() {
+                &[sum] => Ok(sum),
+                _ => unreachable!("reduce returns one sum per index set"),
+            }
+        }
     }
 }
 
 /// Sums the selected projective points once per index set, in input order.
-/// Each index must be in bounds. An empty set produces the identity.
+/// An empty set produces the identity.
+///
+/// Returns [`Bls12381RoutineError::IndexOutOfBounds`] for the first index past
+/// the end of `bases`, before normalizing any base.
 pub fn batch_g1_additions_multi(
     bases: &[G1Projective],
     indices_sets: &[Vec<usize>],
-) -> Vec<G1Projective> {
+) -> Result<Vec<G1Projective>, Bls12381RoutineError> {
+    check_indices(bases.len(), indices_sets.iter().flatten())?;
     if indices_sets.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let affines = G1Projective::normalize_batch(bases);
-    batch_g1_additions_multi_affine(&affines, indices_sets)
+    Ok(reduce(&affines, indices_sets)
         .into_iter()
         .map(G1Projective::from)
-        .collect()
+        .collect())
 }
 
 /// Sums the selected affine points once per index set, in input order.
-/// Each index must be in bounds. An empty set produces the identity.
+/// An empty set produces the identity.
+///
+/// Returns [`Bls12381RoutineError::IndexOutOfBounds`] for the first index past
+/// the end of `bases`.
 pub fn batch_g1_additions_multi_affine(
     bases: &[G1Affine],
     indices_sets: &[Vec<usize>],
-) -> Vec<G1Affine> {
-    reduce(bases, indices_sets)
+) -> Result<Vec<G1Affine>, Bls12381RoutineError> {
+    check_indices(bases.len(), indices_sets.iter().flatten())?;
+    Ok(reduce(bases, indices_sets))
+}
+
+fn check_indices<'a>(
+    bases_len: usize,
+    indices: impl IntoIterator<Item = &'a usize>,
+) -> Result<(), Bls12381RoutineError> {
+    match indices.into_iter().find(|&&index| index >= bases_len) {
+        Some(&index) => Err(Bls12381RoutineError::IndexOutOfBounds { index, bases_len }),
+        None => Ok(()),
+    }
 }
 
 #[expect(
     clippy::indexing_slicing,
-    reason = "reduction reads and writes stay within each original segment"
+    reason = "callers validate every base index, and reduction reads and writes stay within each original segment"
 )]
 fn reduce(bases: &[G1Affine], indices_sets: &[impl AsRef<[usize]> + Sync]) -> Vec<G1Affine> {
+    #[cfg(feature = "parallel")]
+    fn reduce_wide_levels(points: &mut Vec<G1Affine>) {
+        const PAIRS_PER_CHUNK: usize = 512;
+        const MIN_PARALLEL_PAIRS: usize = 2 * PAIRS_PER_CHUNK;
+
+        if points.len() / 2 < MIN_PARALLEL_PAIRS {
+            return;
+        }
+        let mut next = vec![G1Affine::identity(); points.len().div_ceil(2)];
+        let mut denominators = vec![Fq::ZERO; points.len() / 2];
+        while points.len() / 2 >= MIN_PARALLEL_PAIRS {
+            let (pairs, tail) = points.as_chunks::<2>();
+            let pair_count = pairs.len();
+            denominators.truncate(pair_count);
+            next.truncate(pair_count);
+            // Each worker can invert its own block and write disjoint outputs.
+            // The second point buffer keeps these writes clear of unread pairs.
+            pairs
+                .par_chunks(PAIRS_PER_CHUNK)
+                .zip(denominators.par_chunks_mut(PAIRS_PER_CHUNK))
+                .zip(next.par_chunks_mut(PAIRS_PER_CHUNK))
+                .for_each(|((pairs, inverses), sums)| {
+                    for (&[a, b], inverse) in pairs.iter().zip(&mut *inverses) {
+                        *inverse = denominator(a, b);
+                    }
+                    serial_batch_inversion_and_mul(inverses, &Fq::ONE);
+                    for ((&[a, b], &inverse), sum) in pairs.iter().zip(&*inverses).zip(sums) {
+                        *sum = add_affine(a, b, inverse);
+                    }
+                });
+            next.extend_from_slice(tail);
+            std::mem::swap(points, &mut next);
+        }
+    }
+
     let mut total = 0;
     let mut sets: Vec<_> = indices_sets
         .iter()
@@ -125,44 +195,6 @@ fn reduce(bases: &[G1Affine], indices_sets: &[impl AsRef<[usize]> + Sync]) -> Ve
             }
         })
         .collect()
-}
-
-#[cfg(feature = "parallel")]
-#[expect(
-    clippy::indexing_slicing,
-    reason = "both scratch buffers start large enough for the first level and each next level has fewer pairs"
-)]
-fn reduce_wide_levels(points: &mut Vec<G1Affine>) {
-    const PAIRS_PER_CHUNK: usize = 512;
-    const MIN_PARALLEL_PAIRS: usize = 2 * PAIRS_PER_CHUNK;
-
-    if points.len() / 2 < MIN_PARALLEL_PAIRS {
-        return;
-    }
-    let mut next = vec![G1Affine::identity(); points.len().div_ceil(2)];
-    let mut denominators = vec![Fq::ZERO; points.len() / 2];
-    while points.len() / 2 >= MIN_PARALLEL_PAIRS {
-        let (pairs, tail) = points.as_chunks::<2>();
-        let pair_count = pairs.len();
-        // Each worker can invert its own block and write disjoint outputs.
-        // The second point buffer keeps these writes clear of unread pairs.
-        pairs
-            .par_chunks(PAIRS_PER_CHUNK)
-            .zip(denominators[..pair_count].par_chunks_mut(PAIRS_PER_CHUNK))
-            .zip(next[..pair_count].par_chunks_mut(PAIRS_PER_CHUNK))
-            .for_each(|((pairs, inverses), sums)| {
-                for (&[a, b], inverse) in pairs.iter().zip(&mut *inverses) {
-                    *inverse = denominator(a, b);
-                }
-                serial_batch_inversion_and_mul(inverses, &Fq::ONE);
-                for ((&[a, b], &inverse), sum) in pairs.iter().zip(&*inverses).zip(sums) {
-                    *sum = add_affine(a, b, inverse);
-                }
-            });
-        next.truncate(pair_count);
-        next.extend_from_slice(tail);
-        std::mem::swap(points, &mut next);
-    }
 }
 
 fn denominator(a: G1Affine, b: G1Affine) -> Fq {

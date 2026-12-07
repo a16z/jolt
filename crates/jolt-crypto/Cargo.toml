@@ -41,7 +41,6 @@ jolt-transcript = { path = "../jolt-transcript", default-features = false }
 serde = { workspace = true, features = ["derive", "alloc"] }
 rand_core = { workspace = true }
 
-# Arkworks curve backends
 ark-bls12-381 = { workspace = true, features = ["curve"], optional = true }
 ark-bn254 = { workspace = true, features = ["curve"], optional = true }
 ark-ec = { workspace = true, optional = true }

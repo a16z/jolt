@@ -7,6 +7,7 @@ use ark_std::{cfg_iter, Zero};
 use rayon::prelude::*;
 
 use super::scalar::g1_digits;
+use crate::ec::bls12_381::{check_lengths, Bls12381RoutineError};
 
 const NAF_WIDTH: u32 = 4;
 const NAF_ODD_MULTIPLES: usize = 1 << (NAF_WIDTH - 2);
@@ -50,7 +51,6 @@ fn naf_digit(value: &mut u128, width: u32) -> i8 {
     digit
 }
 
-// Share the joint width-4 NAF schedule across all bases in a Dory round.
 struct JointScalar {
     steps: Vec<(u32, i8, i8)>,
 }
@@ -207,6 +207,13 @@ impl AdditionChain {
     }
 
     fn mul(&self, point: G1Projective) -> G1Projective {
+        #[inline]
+        fn double_n(point: &mut G1Projective, count: u32) {
+            for _ in 0..count {
+                let _ = point.double_in_place();
+            }
+        }
+
         if point.is_zero() {
             return point;
         }
@@ -239,13 +246,6 @@ impl AdditionChain {
         double_n(&mut sum, self.trailing_doublings);
         sum.z *= point.z;
         sum
-    }
-}
-
-#[inline]
-fn double_n(point: &mut G1Projective, count: u32) {
-    for _ in 0..count {
-        let _ = point.double_in_place();
     }
 }
 
@@ -322,8 +322,8 @@ fn add_projective(a: &G1Projective, b: &G1Projective) -> G1Projective {
             G1Projective::zero()
         };
     }
-    // Jacobian addition with Z3 = Z1*Z2*H. This scale also removes four
-    // doublings from the X and Y formulas used by add-2007-bl.
+    // Jacobian addition with Z3 = Z1*Z2*H. Relative to the fork's add-2007-bl,
+    // this scale removes three doublings from the X and Y formulas and one from Z.
     let h = u2 - u1;
     let h_squared = h.square();
     let j = -h * h_squared;
@@ -357,38 +357,46 @@ fn update_vectors(
     });
 }
 
-/// Adds `scalar * generators[i]` to each `v[i]`. The slices must have equal lengths.
+/// Adds `scalar * generators[i]` to each `v[i]`.
+///
+/// Returns [`Bls12381RoutineError::LengthMismatch`] and leaves `v` unchanged
+/// when the slices have different lengths.
 pub fn vector_add_scalar_mul_g1_online(
     v: &mut [G1Projective],
     generators: &[G1Projective],
     scalar: Fr,
-) {
-    assert_eq!(v.len(), generators.len());
+) -> Result<(), Bls12381RoutineError> {
+    check_lengths(v.len(), generators.len())?;
     if scalar == Fr::ONE {
         update_vectors(v, generators, |v, base| *v = add_projective(v, base));
-        return;
+        return Ok(());
     }
     let scalar = OnlineScalar::new(scalar);
     update_vectors(v, generators, |v, &base| {
         *v = add_projective(v, &scalar.mul(base));
     });
+    Ok(())
 }
 
-/// Replaces each `v[i]` with `scalar * v[i] + gamma[i]`. The slices must have equal lengths.
+/// Replaces each `v[i]` with `scalar * v[i] + gamma[i]`.
+///
+/// Returns [`Bls12381RoutineError::LengthMismatch`] and leaves `v` unchanged
+/// when the slices have different lengths.
 pub fn vector_scalar_mul_add_gamma_g1_online(
     v: &mut [G1Projective],
     scalar: Fr,
     gamma: &[G1Projective],
-) {
-    assert_eq!(v.len(), gamma.len());
+) -> Result<(), Bls12381RoutineError> {
+    check_lengths(v.len(), gamma.len())?;
     if scalar == Fr::ONE {
         update_vectors(v, gamma, |v, gamma| *v = add_projective(v, gamma));
-        return;
+        return Ok(());
     }
     let scalar = OnlineScalar::new(scalar);
     update_vectors(v, gamma, |v, gamma| {
         *v = add_projective(&scalar.mul(*v), gamma);
     });
+    Ok(())
 }
 
 const FIXED_WIDTH: u32 = 7;
@@ -462,7 +470,11 @@ impl FixedBase {
     }
 }
 
-/// Returns `base * scalars[i]` in input order, sharing the fixed-base table.
+/// Returns `base * scalars[i]` in input order.
+///
+/// When every scalar is equal, this computes one product and copies it. Otherwise,
+/// fewer than 64 scalars share one width-4 window table for `base`, and longer
+/// inputs share a signed width-7 fixed-base table.
 pub fn fixed_base_vector_msm_g1(base: &G1Projective, scalars: &[Fr]) -> Vec<G1Projective> {
     let Some((&first, rest)) = scalars.split_first() else {
         return Vec::new();
