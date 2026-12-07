@@ -29,8 +29,9 @@ use crate::{
 /// [`VerifierInit`](crate::VerifierInit),
 /// [`ProverInit`](crate::ProverInit),
 /// [`VerifierTranscript`](crate::VerifierTranscript), or
-/// [`ProverTranscript`](crate::ProverTranscript), so proof-acceptance
-/// verifiers and provers reject it at compile time.
+/// [`ProverTranscript`](crate::ProverTranscript), so entry points bounded on
+/// those traits (the top-level Jolt verifiers and provers, `SpartanKey::verify`,
+/// and `BlindFoldProtocol::verify`) reject it at compile time.
 ///
 /// ```compile_fail,E0277
 /// use jolt_transcript::{ProofTranscript, ShapeTranscript, UniformBytes};
@@ -135,7 +136,7 @@ mod tests {
     use crate::{require_no_pow, FieldTranscript, PrivateChannel, Transcript, MAX_POW_BITS};
 
     #[test]
-    fn every_check_passes_and_draws_continue() {
+    fn public_grind_checks_pass_and_draws_continue() {
         let mut shape = ShapeTranscript::<Keccak>::new();
         shape.append(&7u64);
         shape.append_bytes(b"shape");

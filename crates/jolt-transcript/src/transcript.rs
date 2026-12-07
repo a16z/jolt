@@ -159,6 +159,9 @@ pub trait Transcript: Sealed {
     /// `VerificationError` if `bits > MAX_POW_BITS`, if a nonce is missing,
     /// present at `bits == 0` or out of range, or if it fails the check. The
     /// verifier's state is poisoned then, so `check_eof` fails too.
+    /// [`ShapeTranscript`](crate::ShapeTranscript) is the sole exception: its
+    /// `Sealed::require` ignores the predicate and returns `Ok(())` for shape
+    /// replays.
     fn check_public_grind(
         &mut self,
         bits: u32,
@@ -178,9 +181,11 @@ pub trait Transcript: Sealed {
 
 impl<T: Sealed + ?Sized> Transcript for T {}
 
-/// A Fiat-Shamir transcript whose checks and challenge pricing are enforced:
-/// spongefish's `ProverState` or `VerifierState` (and, under `test-utils`,
-/// `ScriptedTranscript` wrapping one).
+/// A Fiat-Shamir transcript permitted in proof verification: spongefish's
+/// `ProverState` and `VerifierState` (which enforce codec challenge pricing
+/// and `Sealed::require`), plus `test-utils`'s `ScriptedTranscript` wrapper
+/// when its inner transcript implements `ProofTranscript` (for verifier test
+/// coverage; see `ScriptedTranscript`'s own test-only contract).
 ///
 /// Sealed. [`ShapeTranscript`](crate::ShapeTranscript) does not implement it,
 /// because shape replay bypasses `Sealed::require` and saturates
@@ -202,8 +207,11 @@ impl Encoding for WordAligned<'_> {
 /// A transcript that draws challenges in `F`.
 pub trait FieldTranscript<F>: Transcript {
     /// Size of the set every challenge is drawn from: the codec's
-    /// [`CHALLENGE_SET_SIZE`](ChallengeCodec::CHALLENGE_SET_SIZE). Prices the
-    /// proof of work before a challenge ([`grind_bits_for_loss`]).
+    /// [`CHALLENGE_SET_SIZE`](ChallengeCodec::CHALLENGE_SET_SIZE) on production
+    /// transcripts, or a saturated value on
+    /// [`ShapeTranscript`](crate::ShapeTranscript) so shape replays request no
+    /// proof of work. Prices the proof of work before a challenge
+    /// ([`grind_bits_for_loss`]).
     ///
     /// [`grind_bits_for_loss`]: crate::grind_bits_for_loss
     const CHALLENGE_SET: ChallengeSetSize;
