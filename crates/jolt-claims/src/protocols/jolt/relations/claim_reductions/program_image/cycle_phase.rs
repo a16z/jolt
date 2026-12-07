@@ -65,6 +65,10 @@ impl SymbolicSumcheck for CyclePhase {
         TWO_PHASE_DEGREE_BOUND
     }
 
+    fn round_degree(&self, round: usize) -> usize {
+        self.shape.cycle_round_degree(round)
+    }
+
     fn input_expression<F: Ring>(&self) -> JoltExpr<F> {
         opening(ram_val_check_contribution_opening())
     }
