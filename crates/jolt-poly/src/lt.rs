@@ -24,9 +24,7 @@
 //! (shrinking `lt_hi` and `eq_hi`), then all lo vars (shrinking `lt_lo`).
 //! Total memory stays at 3 · √N throughout.
 
-use jolt_field::JoltField;
-
-use crate::EqPolynomial;
+use crate::{EqPolynomial, PolyField};
 
 /// Split less-than polynomial for efficient sumcheck binding.
 ///
@@ -34,7 +32,7 @@ use crate::EqPolynomial;
 /// values on demand via `LT[j] = lt_hi[j_hi] + eq_hi[j_hi] · lt_lo[j_lo]`.
 ///
 /// Supports HighToLow binding only (MSB first).
-pub struct LtPolynomial<F: JoltField> {
+pub struct LtPolynomial<F: PolyField> {
     lt_lo: Vec<F>,
     lt_hi: Vec<F>,
     eq_hi: Vec<F>,
@@ -42,7 +40,7 @@ pub struct LtPolynomial<F: JoltField> {
     n_hi_vars: usize,
 }
 
-impl<F: JoltField> LtPolynomial<F> {
+impl<F: PolyField> LtPolynomial<F> {
     /// Creates a split LT polynomial for the fixed point `r` (big-endian).
     ///
     /// Splits at `r.len() / 2`: the first half is `r_hi`, the second is `r_lo`.
@@ -140,10 +138,10 @@ impl<F: JoltField> LtPolynomial<F> {
 /// - Right half `y`: `y' = x·r_i` (propagates eq term through x_i=1)
 ///
 /// Time: O(n·2^n). Space: O(2^n).
-fn lt_evals<F: JoltField>(r: &[F]) -> Vec<F> {
+fn lt_evals<F: PolyField>(r: &[F]) -> Vec<F> {
     let n = r.len();
     jolt_utils::math::assert_shiftable_dim(n);
-    let mut evals = jolt_utils::unsafe_allocate_zero_vec(1usize << n);
+    let mut evals = F::zeroed_vec(1usize << n);
     for (i, &ri) in r.iter().rev().enumerate() {
         let (left, right) = evals.split_at_mut(1 << i);
         left.iter_mut().zip(right.iter_mut()).for_each(|(x, y)| {
@@ -155,7 +153,7 @@ fn lt_evals<F: JoltField>(r: &[F]) -> Vec<F> {
 }
 
 #[inline]
-fn bind_in_place<F: JoltField>(v: &mut Vec<F>, challenge: F) {
+fn bind_in_place<F: PolyField>(v: &mut Vec<F>, challenge: F) {
     let half = v.len() / 2;
     for j in 0..half {
         let lo = v[j];

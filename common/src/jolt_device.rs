@@ -353,19 +353,18 @@ impl JoltDevice {
 }
 
 pub fn bytes_to_words_le(bytes: &[u8]) -> Vec<u64> {
-    bytes
-        .chunks(8)
-        .map(|chunk| {
-            let mut value = 0u64;
-            for (index, byte) in chunk.iter().enumerate() {
-                value |= u64::from(*byte) << (8 * index);
-            }
-            value
-        })
-        .collect()
+    let (whole, tail) = bytes.as_chunks::<8>();
+    let mut words = Vec::with_capacity(bytes.len().div_ceil(8));
+    words.extend(whole.iter().copied().map(u64::from_le_bytes));
+    if !tail.is_empty() {
+        let mut last = [0; 8];
+        last.iter_mut().zip(tail).for_each(|(dst, src)| *dst = *src);
+        words.push(u64::from_le_bytes(last));
+    }
+    words
 }
 
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct MemoryConfig {
     pub max_input_size: u64,
     pub max_trusted_advice_size: u64,

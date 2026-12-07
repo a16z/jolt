@@ -1,4 +1,4 @@
-use crate::MultilinearEvaluation;
+use crate::{MultilinearEvaluation, PolyField};
 use jolt_field::Field;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -7,7 +7,6 @@ pub mod alloc;
 mod build;
 mod cached;
 mod scalar;
-use jolt_field::JoltField;
 pub use scalar::{
     boolean_bits_msb, boolean_index_msb, boolean_point_msb, eq_index, eq_index_msb, try_eq_mle,
 };
@@ -116,7 +115,7 @@ impl<F: Field> EqPolynomial<F> {
     }
 }
 
-impl<F: JoltField> MultilinearEvaluation<F> for EqPolynomial<F> {
+impl<F: PolyField> MultilinearEvaluation<F> for EqPolynomial<F> {
     fn num_vars(&self) -> usize {
         self.point.len()
     }
