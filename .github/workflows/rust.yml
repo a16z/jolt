@@ -1083,6 +1083,11 @@ jobs:
       - name: Test jolt-utils with parallel
         if: matrix.shard == 2
         run: cargo nextest run -p jolt-utils --features parallel --cargo-quiet
+      - name: Test jolt-crypto with bls12-381
+        if: matrix.shard == 1
+        run: |
+          cargo nextest run -p jolt-crypto --features bls12-381 --cargo-quiet
+          cargo nextest run -p jolt-crypto --no-default-features --features bls12-381 --cargo-quiet
       - name: Test jolt-sumcheck with committed proofs
         if: matrix.shard == 0
         run: cargo nextest run -p jolt-sumcheck --features committed,prover --cargo-quiet
