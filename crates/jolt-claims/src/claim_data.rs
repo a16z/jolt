@@ -478,4 +478,68 @@ mod opening_family_tests {
             }
         );
     }
+
+    #[derive(Debug, PartialEq, Eq, OutputClaims)]
+    #[relation(RamValCheck)]
+    struct Tail<C: ?Sized> {
+        #[opening(RamRa)]
+        ram_ra: C,
+    }
+
+    #[test]
+    fn map_cells_skips_maybe_sized_bound() {
+        let source = Tail { ram_ra: 7u32 };
+        let expected_id = JoltOpeningId::virtual_polynomial(
+            JoltVirtualPolynomial::RamRa,
+            JoltRelationId::RamValCheck,
+        );
+        let mapped = source
+            .try_map_cells(&mut |id, value| {
+                assert_eq!(*id, expected_id);
+                Ok::<String, ()>(format!("tail:{value}"))
+            })
+            .unwrap();
+        assert_eq!(
+            mapped,
+            Tail {
+                ram_ra: "tail:7".to_owned(),
+            }
+        );
+    }
+
+    trait CellBound<T> {
+        type C;
+    }
+
+    impl<T> CellBound<T> for T {
+        type C = ();
+    }
+
+    #[derive(Debug, PartialEq, Eq, OutputClaims)]
+    #[relation(RamValCheck)]
+    struct AssocBounded<C: CellBound<C, C: Clone>> {
+        #[opening(RamRa)]
+        ram_ra: C,
+    }
+
+    #[test]
+    fn map_cells_preserves_associated_type_names_in_bounds() {
+        let source = AssocBounded { ram_ra: 9u32 };
+        let expected_id = JoltOpeningId::virtual_polynomial(
+            JoltVirtualPolynomial::RamRa,
+            JoltRelationId::RamValCheck,
+        );
+        let mapped = source
+            .try_map_cells(&mut |id, value| {
+                assert_eq!(*id, expected_id);
+                Ok::<String, ()>(format!("assoc:{value}"))
+            })
+            .unwrap();
+        assert_eq!(
+            mapped,
+            AssocBounded {
+                ram_ra: "assoc:9".to_owned(),
+            }
+        );
+    }
 }

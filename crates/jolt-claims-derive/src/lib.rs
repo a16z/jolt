@@ -108,11 +108,12 @@
 mod tests;
 
 use proc_macro::TokenStream;
-use proc_macro2::{Group, Spacing, Span, TokenStream as TokenStream2, TokenTree};
+use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::quote;
 use syn::{
-    parse_macro_input, Attribute, Data, DeriveInput, Error, Field, Fields, GenericParam, Generics,
-    Ident, Path, Result, Type, TypeParam,
+    parse_macro_input, punctuated::Punctuated, AngleBracketedGenericArguments, Attribute, Data,
+    DeriveInput, Error, Field, Fields, GenericArgument, GenericParam, Generics, Ident, Path,
+    PathArguments, Result, ReturnType, Token, Type, TypeParam, TypeParamBound,
 };
 
 /// Owning relation comes from the struct-level `#[relation(..)]`.
@@ -274,58 +275,139 @@ fn single_cell_type_param(generics: &Generics) -> Result<&TypeParam> {
     }
 }
 
-fn substitute_type_param(
-    tokens: TokenStream2,
+fn substitute_bound(bound: &mut TypeParamBound, target: &Ident, replacement: &Ident) {
+    if let TypeParamBound::Trait(trait_bound) = bound {
+        substitute_path(&mut trait_bound.path, target, replacement);
+    }
+}
+
+fn substitute_path(path: &mut Path, target: &Ident, replacement: &Ident) {
+    for segment in &mut path.segments {
+        substitute_path_arguments(&mut segment.arguments, target, replacement);
+    }
+}
+
+fn substitute_return_type(output: &mut ReturnType, target: &Ident, replacement: &Ident) {
+    if let ReturnType::Type(_, ty) = output {
+        substitute_type(ty, target, replacement);
+    }
+}
+
+fn substitute_angle_bracketed(
+    args: &mut AngleBracketedGenericArguments,
     target: &Ident,
     replacement: &Ident,
-) -> TokenStream2 {
-    let mut out = Vec::new();
-    let mut iter = tokens.into_iter().peekable();
-    let mut prev_punct: Option<char> = None;
-    let mut prev_two_colons = false;
-    while let Some(tt) = iter.next() {
-        match tt {
-            TokenTree::Group(group) => {
-                let mut inner = Group::new(
-                    group.delimiter(),
-                    substitute_type_param(group.stream(), target, replacement),
-                );
-                inner.set_span(group.span());
-                out.push(TokenTree::Group(inner));
-                prev_punct = None;
-                prev_two_colons = false;
-            }
-            TokenTree::Ident(ident) => {
-                let followed_by_assign = matches!(
-                    iter.peek(),
-                    Some(TokenTree::Punct(p)) if p.as_char() == '=' && p.spacing() == Spacing::Alone
-                );
-                let qualified_or_lifetime =
-                    prev_two_colons || matches!(prev_punct, Some('.' | '\''));
-                if ident == *target && !qualified_or_lifetime && !followed_by_assign {
-                    let mut replaced = replacement.clone();
-                    replaced.set_span(ident.span());
-                    out.push(TokenTree::Ident(replaced));
-                } else {
-                    out.push(TokenTree::Ident(ident));
+) {
+    for arg in &mut args.args {
+        match arg {
+            GenericArgument::Type(ty) => substitute_type(ty, target, replacement),
+            GenericArgument::AssocType(assoc) => {
+                if let Some(generics) = &mut assoc.generics {
+                    substitute_angle_bracketed(generics, target, replacement);
                 }
-                prev_punct = None;
-                prev_two_colons = false;
+                substitute_type(&mut assoc.ty, target, replacement);
             }
-            TokenTree::Punct(punct) => {
-                let ch = punct.as_char();
-                prev_two_colons = ch == ':' && prev_punct == Some(':');
-                prev_punct = Some(ch);
-                out.push(TokenTree::Punct(punct));
+            GenericArgument::Constraint(constraint) => {
+                if let Some(generics) = &mut constraint.generics {
+                    substitute_angle_bracketed(generics, target, replacement);
+                }
+                for bound in &mut constraint.bounds {
+                    substitute_bound(bound, target, replacement);
+                }
             }
-            TokenTree::Literal(lit) => {
-                out.push(TokenTree::Literal(lit));
-                prev_punct = None;
-                prev_two_colons = false;
-            }
+            _ => {}
         }
     }
-    out.into_iter().collect()
+}
+
+fn substitute_path_arguments(args: &mut PathArguments, target: &Ident, replacement: &Ident) {
+    match args {
+        PathArguments::None => {}
+        PathArguments::AngleBracketed(bracketed) => {
+            substitute_angle_bracketed(bracketed, target, replacement);
+        }
+        PathArguments::Parenthesized(paren) => {
+            for input in &mut paren.inputs {
+                substitute_type(&mut input.ty, target, replacement);
+            }
+            substitute_return_type(&mut paren.output, target, replacement);
+        }
+    }
+}
+
+fn substitute_type(ty: &mut Type, target: &Ident, replacement: &Ident) {
+    match ty {
+        Type::Path(type_path) => {
+            if type_path.qself.is_none() && type_path.path.is_ident(target) {
+                let mut replaced = replacement.clone();
+                if let Some(segment) = type_path.path.segments.first() {
+                    replaced.set_span(segment.ident.span());
+                }
+                type_path.path = Path::from(replaced);
+                return;
+            }
+            if let Some(qself) = &mut type_path.qself {
+                substitute_type(&mut qself.ty, target, replacement);
+            }
+            substitute_path(&mut type_path.path, target, replacement);
+        }
+        Type::Reference(type_ref) => substitute_type(&mut type_ref.elem, target, replacement),
+        Type::Slice(type_slice) => substitute_type(&mut type_slice.elem, target, replacement),
+        Type::Array(type_array) => substitute_type(&mut type_array.elem, target, replacement),
+        Type::Tuple(type_tuple) => {
+            for elem in &mut type_tuple.elems {
+                substitute_type(elem, target, replacement);
+            }
+        }
+        Type::Ptr(type_ptr) => substitute_type(&mut type_ptr.elem, target, replacement),
+        Type::Paren(type_paren) => substitute_type(&mut type_paren.elem, target, replacement),
+        Type::Group(type_group) => substitute_type(&mut type_group.elem, target, replacement),
+        Type::TraitObject(type_trait_obj) => {
+            for bound in &mut type_trait_obj.bounds {
+                substitute_bound(bound, target, replacement);
+            }
+        }
+        Type::ImplTrait(type_impl_trait) => {
+            for bound in &mut type_impl_trait.bounds {
+                substitute_bound(bound, target, replacement);
+            }
+        }
+        Type::FnPtr(type_fn_ptr) => {
+            for input in &mut type_fn_ptr.inputs {
+                substitute_type(&mut input.ty, target, replacement);
+            }
+            substitute_return_type(&mut type_fn_ptr.output, target, replacement);
+        }
+        _ => {}
+    }
+}
+
+fn map_cell_param(
+    bounds: &Punctuated<TypeParamBound, Token![+]>,
+    target: &Ident,
+    param_name: &str,
+) -> TokenStream2 {
+    let param_ident = Ident::new(param_name, Span::call_site());
+    let mapped_bounds: Punctuated<TypeParamBound, Token![+]> = bounds
+        .iter()
+        .filter(|bound| {
+            // `MapCells` requires `Sized` source and destination cells; skip `?Sized`.
+            !matches!(
+                bound,
+                TypeParamBound::Trait(trait_bound) if trait_bound.maybe.is_some()
+            )
+        })
+        .map(|bound| {
+            let mut bound = bound.clone();
+            substitute_bound(&mut bound, target, &param_ident);
+            bound
+        })
+        .collect();
+    if mapped_bounds.is_empty() {
+        quote!(#param_ident)
+    } else {
+        quote!(#param_ident: #mapped_bounds)
+    }
 }
 
 fn parse_struct_relation(attrs: &[Attribute]) -> Result<Option<Ident>> {
@@ -672,17 +754,8 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
         }
     });
 
-    let (map_a_param, map_b_param) = if cell_param.bounds.is_empty() {
-        (quote!(__A), quote!(__B))
-    } else {
-        let bounds = &cell_param.bounds;
-        let bounds_tokens = quote!(#bounds);
-        let a_ident = Ident::new("__A", Span::call_site());
-        let b_ident = Ident::new("__B", Span::call_site());
-        let a_bounds = substitute_type_param(bounds_tokens.clone(), &cell_param.ident, &a_ident);
-        let b_bounds = substitute_type_param(bounds_tokens, &cell_param.ident, &b_ident);
-        (quote!(__A: #a_bounds), quote!(__B: #b_bounds))
-    };
+    let map_a_param = map_cell_param(&cell_param.bounds, &cell_param.ident, "__A");
+    let map_b_param = map_cell_param(&cell_param.bounds, &cell_param.ident, "__B");
 
     Ok(quote! {
         impl<F: ::jolt_field::JoltField> ::jolt_claims::OutputClaims<F, #id_ty> for #name<F> {
