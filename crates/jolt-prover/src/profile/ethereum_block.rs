@@ -47,6 +47,14 @@ const JOLT_PACKAGES: [&str; 10] = [
     "tracer",
 ];
 
+/// Registry packages that jeth's guest lockfile holds at a version too old for
+/// this checkout's Jolt crates, each as its lockfile entry and the version of
+/// the root `Cargo.lock`. Cargo moves a locked version for a requirement that
+/// a patched Jolt manifest states, but not for one that a registry package new
+/// to the lockfile states: there it fails with `failed to select a version`.
+/// `cargo update` rejects an entry that jeth's lockfile no longer holds.
+const GUEST_LOCK_UPDATES: [(&str, &str); 1] = [("syn@3.0.3", "3.0.10")];
+
 /// Checked-in inputs, relative to the workspace root: `<block>/input.bin` and
 /// `<block>/advice.bin`.
 const INPUTS: &str = "scripts/bench/ethereum-block";
@@ -145,6 +153,17 @@ impl Packages {
         }
         fs::create_dir_all(staged.join(".cargo")).expect("create the jeth copy");
         fs::write(staged.join(".cargo/config.toml"), config).expect("write the Jolt patch table");
+        for (entry, version) in GUEST_LOCK_UPDATES {
+            let status = Command::new("cargo")
+                .args(["update", entry, "--precise", version])
+                .current_dir(staged.join("crates/guest"))
+                .status()
+                .expect("run cargo update");
+            assert!(
+                status.success(),
+                "cargo update could not move {entry} to {version} in jeth's guest lockfile"
+            );
+        }
         staged
     }
 }
