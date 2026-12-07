@@ -7,6 +7,8 @@
 //! batched PCS opening. Dory layout parameters (`main_k`, `main_t`, layout,
 //! configured column count) are passed explicitly.
 
+use std::sync::Arc;
+
 use jolt_field::JoltField;
 
 use super::super::dimensions::{CommitmentMatrixShape, TracePolynomialOrder};
@@ -15,13 +17,23 @@ use super::super::error::PointGeometryError;
 /// Degree bound shared by all two-phase precommitted reduction sumchecks.
 pub const TWO_PHASE_DEGREE_BOUND: usize = 2;
 
-/// Round counts of a two-phase precommitted claim reduction, shared by the
-/// advice, committed-bytecode, and program-image reductions.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PrecommittedRounds {
+    All {
+        has_address_phase: bool,
+    },
+    Scheduled {
+        cycle: Arc<[usize]>,
+        address: Arc<[usize]>,
+    },
+}
+
+/// Round geometry shared by the advice, bytecode, and program-image reductions.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrecommittedReductionDimensions {
     cycle_phase_total_rounds: usize,
     address_phase_total_rounds: usize,
-    has_address_phase: bool,
+    rounds: PrecommittedRounds,
 }
 
 impl PrecommittedReductionDimensions {
@@ -33,27 +45,50 @@ impl PrecommittedReductionDimensions {
         Self {
             cycle_phase_total_rounds,
             address_phase_total_rounds,
-            has_address_phase,
+            rounds: PrecommittedRounds::All { has_address_phase },
         }
     }
 
     /// Full cycle-phase sumcheck round count, including rounds this
     /// polynomial skips.
-    pub const fn cycle_phase_total_rounds(self) -> usize {
+    pub const fn cycle_phase_total_rounds(&self) -> usize {
         self.cycle_phase_total_rounds
     }
 
     /// Full address-phase sumcheck round count, including rounds this
     /// polynomial skips.
-    pub const fn address_phase_total_rounds(self) -> usize {
+    pub const fn address_phase_total_rounds(&self) -> usize {
         self.address_phase_total_rounds
     }
 
     /// The address phase only runs for this polynomial when it has active
     /// address-phase rounds; otherwise the reduction finalizes at the
     /// cycle-phase handoff.
-    pub const fn has_address_phase(self) -> bool {
-        self.has_address_phase
+    pub fn has_address_phase(&self) -> bool {
+        match &self.rounds {
+            PrecommittedRounds::All { has_address_phase } => *has_address_phase,
+            PrecommittedRounds::Scheduled { address, .. } => !address.is_empty(),
+        }
+    }
+
+    pub(crate) fn cycle_round_degree(&self, round: usize) -> usize {
+        match &self.rounds {
+            PrecommittedRounds::Scheduled { cycle, .. } if cycle.binary_search(&round).is_err() => {
+                0
+            }
+            _ => TWO_PHASE_DEGREE_BOUND,
+        }
+    }
+
+    pub(crate) fn address_round_degree(&self, round: usize) -> usize {
+        match &self.rounds {
+            PrecommittedRounds::Scheduled { address, .. }
+                if address.binary_search(&round).is_err() =>
+            {
+                0
+            }
+            _ => TWO_PHASE_DEGREE_BOUND,
+        }
     }
 }
 
@@ -113,9 +148,9 @@ pub struct PrecommittedSchedulingReference {
 pub struct PrecommittedClaimReduction {
     scheduling_reference: PrecommittedSchedulingReference,
     poly_opening_round_permutation_be: Vec<usize>,
-    cycle_phase_rounds: Vec<usize>,
+    cycle_phase_rounds: Arc<[usize]>,
     cycle_phase_total_rounds: usize,
-    address_phase_rounds: Vec<usize>,
+    address_phase_rounds: Arc<[usize]>,
     address_phase_total_rounds: usize,
 }
 
@@ -176,9 +211,9 @@ impl PrecommittedClaimReduction {
         Ok(Self {
             scheduling_reference,
             poly_opening_round_permutation_be,
-            cycle_phase_rounds,
+            cycle_phase_rounds: cycle_phase_rounds.into(),
             cycle_phase_total_rounds: scheduling_reference.cycle_alignment_rounds,
-            address_phase_rounds,
+            address_phase_rounds: address_phase_rounds.into(),
             address_phase_total_rounds: scheduling_reference.address_rounds,
         })
     }
@@ -268,11 +303,14 @@ impl PrecommittedClaimReduction {
     }
 
     pub fn reduction_dimensions(&self) -> PrecommittedReductionDimensions {
-        PrecommittedReductionDimensions::new(
-            self.cycle_phase_total_rounds,
-            self.address_phase_total_rounds,
-            self.num_address_phase_rounds() > 0,
-        )
+        PrecommittedReductionDimensions {
+            cycle_phase_total_rounds: self.cycle_phase_total_rounds,
+            address_phase_total_rounds: self.address_phase_total_rounds,
+            rounds: PrecommittedRounds::Scheduled {
+                cycle: Arc::clone(&self.cycle_phase_rounds),
+                address: Arc::clone(&self.address_phase_rounds),
+            },
+        }
     }
 
     pub fn num_address_phase_rounds(&self) -> usize {

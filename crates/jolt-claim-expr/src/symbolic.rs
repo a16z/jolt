@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use jolt_algebra::Ring;
 
-use crate::{Expr, Source, SumcheckDomain};
+use crate::{Expr, FactoredExpr, Source, SumcheckDomain};
 
 /// Pure symbolic description of one sumcheck relation: its id, sumcheck spec, and
 /// input/output algebra over the relation's id types. The expression methods are
@@ -53,8 +53,17 @@ pub trait SymbolicSumcheck {
     /// The sumcheck round count, derived from [`Shape`](Self::Shape).
     fn rounds(&self) -> usize;
 
-    /// The per-round degree bound, derived from [`Shape`](Self::Shape).
+    /// The declared degree upper bound for every round, derived from [`Shape`](Self::Shape).
     fn degree(&self) -> usize;
+
+    /// The degree bound of the relation's own round `round` (`0..rounds()`),
+    /// at most [`degree`](Self::degree). A batch bounds each round by the
+    /// largest degree its active members declare for it
+    /// (`jolt_sumcheck::DegreeSchedule::batched`), so a relation whose phases
+    /// have lower degree states them here. Defaults to `degree()`.
+    fn round_degree(&self, _round: usize) -> usize {
+        self.degree()
+    }
 
     fn input_expression<F: Ring>(
         &self,
@@ -62,6 +71,16 @@ pub trait SymbolicSumcheck {
     fn output_expression<F: Ring>(
         &self,
     ) -> Expr<F, Self::OpeningId, Self::DerivedId, Self::ChallengeId>;
+
+    /// The output formula in factored form. A relation whose output is a
+    /// product of sums states it here and calls [`FactoredExpr::expand`] in
+    /// [`output_expression`](Self::output_expression). The default is one
+    /// term per monomial.
+    fn output_factored<F: Ring>(
+        &self,
+    ) -> FactoredExpr<F, Self::OpeningId, Self::DerivedId, Self::ChallengeId> {
+        self.output_expression().into()
+    }
 
     /// The distinct opening ids this relation *produces*, read off its
     /// [`output_expression`](Self::output_expression) — which references every

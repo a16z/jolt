@@ -1,3 +1,5 @@
+use crate::EBREAK_WORD;
+
 /// Expand a 16-bit RVC instruction into the RV64 32-bit instruction word that
 /// Jolt's decoder expects.
 ///
@@ -280,7 +282,7 @@ pub fn uncompress_rv64_instruction(halfword: u16) -> u32 {
                     (0, r, 0) if r != 0 => return (rs1 << 15) | 0x67,
                     (0, 0, r2) if r2 != 0 => return 0x13,
                     (0, rd, rs2) => return (rs2 << 20) | (rd << 7) | 0x33,
-                    (1, 0, 0) => return 0x0010_0073,
+                    (1, 0, 0) => return EBREAK_WORD,
                     (1, rs1, 0) if rs1 != 0 => return (rs1 << 15) | (1 << 7) | 0x67,
                     (1, 0, rs2) if rs2 != 0 => return 0x13,
                     (1, rs1, rs2) => return (rs2 << 20) | (rs1 << 15) | (rs1 << 7) | 0x33,

@@ -9,7 +9,7 @@ use jolt_riscv::{
 };
 use jolt_riscv::{
     JoltInstructionProfile, NormalizedOperands, SourceExtension, SourceInlineKey,
-    SourceInstruction, SourceInstructionKind, SourceInstructionRow, JOLT_SUCCESS_WORD,
+    SourceInstruction, SourceInstructionKind, SourceInstructionRow, EBREAK_WORD, JOLT_SUCCESS_WORD,
 };
 
 use crate::ProgramError;
@@ -195,7 +195,7 @@ fn decode_amo(word: u32) -> Result<SourceInstructionKind, ProgramError> {
 fn decode_system(word: u32) -> Result<SourceInstructionKind, ProgramError> {
     match (funct3(word), funct7(word), (word >> 20) & 0x1f) {
         (0, 0, 0) if word == 0x00000073 => Ok(SourceInstructionKind::ECALL),
-        (0, 0, 1) if word == 0x00100073 => Ok(SourceInstructionKind::EBREAK),
+        (0, 0, 1) if word == EBREAK_WORD => Ok(SourceInstructionKind::EBREAK),
         (0, 0x18, 2) if word == 0x30200073 => Ok(SourceInstructionKind::MRET),
         (1, _, _) => Ok(SourceInstructionKind::CSRRW),
         (2, _, _) => Ok(SourceInstructionKind::CSRRS),

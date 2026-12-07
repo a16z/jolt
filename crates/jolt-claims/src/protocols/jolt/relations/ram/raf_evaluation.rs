@@ -66,6 +66,14 @@ impl SymbolicSumcheck for RafEvaluation {
         2
     }
 
+    fn round_degree(&self, round: usize) -> usize {
+        if self.shape.read_write().address_round_bit(round).is_none() {
+            0
+        } else {
+            self.degree()
+        }
+    }
+
     fn input_expression<F: Ring>(&self) -> JoltExpr<F> {
         constant(F::pow2(self.shape.phase3_cycle_rounds())) * opening(ram_address_spartan())
     }
