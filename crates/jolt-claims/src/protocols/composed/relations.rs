@@ -312,7 +312,7 @@ impl<B> ReadRafAddressPhase<B> {
 mod tests {
     use super::super::claims::FieldProductUniskipInputs;
     use super::*;
-    use crate::{referenced_openings, InputClaims, OutputClaims};
+    use crate::{InputClaims, OutputClaims};
     use jolt_field::Fr;
     use std::collections::BTreeSet;
 
@@ -321,10 +321,6 @@ mod tests {
         let outer = OuterRemainder::new(SpartanOuterDimensions::rv64(3));
         let outer_ids = outer.expected_output_openings::<Fr>();
         assert_eq!(outer_ids.len(), 51);
-        assert_eq!(
-            outer_ids,
-            referenced_openings([outer.output_expression::<Fr>().expand()])
-        );
         let outputs = OuterOutputs::<Fr>::from_opening_values(|id| {
             outer_ids.contains(id).then_some(Fr::from_u64(1))
         })

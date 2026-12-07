@@ -129,19 +129,7 @@ mod tests {
     use crate::protocols::jolt::{
         JoltChallengeId, JoltDerivedId, JoltOpeningId, JoltPolynomialId, JoltVirtualPolynomial,
     };
-    use crate::referenced_openings;
     use jolt_field::{Fr, Ring};
-
-    #[test]
-    fn expected_output_openings_match_expanded_output() {
-        let dimensions =
-            InstructionReadRafDimensions::new(5, 128, NonZeroUsize::MIN.saturating_add(2));
-        let relation = ReadRaf::new(dimensions);
-        assert_eq!(
-            relation.expected_output_openings::<Fr>(),
-            referenced_openings([relation.output_expression::<Fr>().expand()])
-        );
-    }
 
     #[test]
     fn read_raf_evaluates_like_core_formula() {

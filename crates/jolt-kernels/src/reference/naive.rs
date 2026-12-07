@@ -1,15 +1,16 @@
-//! The naive reference prover: a slow but correct prover for any relation,
-//! derived from the observation that a relation's factored output *is* its
-//! sumcheck summand.
-//! (Derived ids correspond one-to-one with multilinears by design; uni-skip
-//! first rounds — single univariate rounds — are the uni-skip prover's job,
-//! not the naive tier's.)
+//! The naive reference prover: a slow but correct prover for relations whose
+//! factored output expression is their sumcheck summand. Relations whose
+//! symbolic output is only a staged intermediate (such as the Booleanity and
+//! bytecode address phases) use hand-written reference kernels, and uni-skip
+//! first rounds (single univariate rounds) are handled by the uni-skip prover.
+//! (Derived ids correspond one-to-one with multilinears by design.)
 //!
-//! Its state is one dense table per source: `Opening` leaves resolve to
-//! polynomials materialized from the witness, `Challenge` leaves to the drawn
-//! scalars, and `Derived` leaves to the polynomial forms of what the
-//! verifier's `derive_output_term` evaluates at a point (eq/LT/selector
-//! tables, materialized over the domain by the caller). A relation's
+//! Its state holds one dense table per `Opening` and `Derived` leaf alongside
+//! pre-resolved scalar `challenge_values`: `Opening` leaves resolve to
+//! polynomials materialized from the witness, `Derived` leaves resolve to the
+//! polynomial forms of what the verifier's `derive_output_term` evaluates at a
+//! point (eq/LT/selector tables, materialized over the domain by the caller),
+//! and `Challenge` leaves resolve directly to their drawn scalars. A relation's
 //! dual-role openings — ids appearing on both its typed `InputClaims` and
 //! `OutputClaims` structs — are inferred, not declared: an opening id names
 //! exactly one claim cell system-wide, so a shared id *is* the same cell and
@@ -80,9 +81,9 @@ pub(crate) fn sample_dense_round<F: JoltField>(
     Ok(UnivariatePoly::from_evals(&evals))
 }
 
-/// See the module docs. Construct with every leaf table the relation's output
-/// expression references; [`new`](Self::new) validates coverage and sizes so
-/// the round loop cannot miss a leaf.
+/// See the module docs. Construct with every opening and derived table the
+/// relation's output expression references; [`new`](Self::new) validates
+/// coverage and sizes so the round loop cannot miss a leaf.
 pub struct NaiveSumcheckProver<F, R>
 where
     F: JoltField,

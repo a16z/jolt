@@ -216,18 +216,8 @@ impl SymbolicSumcheck for OuterRemainder {
 mod tests {
     use super::*;
     use crate::protocols::jolt::JoltVirtualPolynomial;
-    use crate::referenced_openings;
     use jolt_field::Fr;
     use jolt_riscv::CIRCUIT_FLAGS;
-
-    #[test]
-    fn expected_output_openings_match_expanded_output() {
-        let relation = OuterRemainder::new(SpartanOuterDimensions::rv64(3));
-        assert_eq!(
-            relation.expected_output_openings::<Fr>(),
-            referenced_openings([relation.output_expression::<Fr>().expand()])
-        );
-    }
 
     /// Pins the circuit-flag coverage of the outer-remainder output claims: every
     /// `CircuitFlags` variant has a field (a newly added flag missing its field

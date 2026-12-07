@@ -147,24 +147,3 @@ impl SymbolicSumcheck for LatticeDigitZeroClaimReduction {
         output
     }
 }
-
-#[cfg(test)]
-#[expect(clippy::unwrap_used)]
-mod tests {
-    use super::*;
-    use crate::protocols::jolt::geometry::ra::JoltRaPolynomialLayout;
-    use crate::referenced_openings;
-    use jolt_field::Fr;
-
-    #[test]
-    fn expected_output_openings_match_expanded_output() {
-        let layout = JoltRaPolynomialLayout::new(2, 3, 2).unwrap();
-        let relation = LatticeDigitZeroClaimReduction::new(
-            HammingWeightClaimReductionDimensions::new(layout, 32),
-        );
-        assert_eq!(
-            relation.expected_output_openings::<Fr>(),
-            referenced_openings([relation.output_expression::<Fr>().expand()])
-        );
-    }
-}

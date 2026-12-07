@@ -58,7 +58,7 @@ impl SymbolicSumcheck for Mock {
         FactoredExpr::product(vec![
             two * opening(Opening::A) + challenge(Challenge::Gamma),
             opening(Opening::B) + Expr::one(),
-        ]) + (-derived(Derived::Offset) * opening(Opening::A))
+        ]) + FactoredExpr::from(-derived(Derived::Offset) * opening(Opening::A))
     }
 }
 
@@ -85,9 +85,14 @@ fn nested_output_expression_evaluates_to_hand_computed_value() {
 
 #[test]
 fn expected_output_openings_deduplicate_and_skip_non_opening_leaves() {
-    let openings = Mock::new(()).expected_output_openings::<Fr>();
+    let mock = Mock::new(());
+    let openings = mock.expected_output_openings::<Fr>();
     let expected: BTreeSet<Opening> = [Opening::A, Opening::B].into_iter().collect();
     assert_eq!(openings, expected);
+    assert_eq!(
+        openings,
+        referenced_openings([mock.output_expression::<Fr>().expand()])
+    );
 }
 
 #[test]

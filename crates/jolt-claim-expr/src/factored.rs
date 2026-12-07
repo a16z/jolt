@@ -26,9 +26,10 @@ impl<F: Ring, O, P, C> FactoredTerm<F, O, P, C> {
 
 /// A sum of [`FactoredTerm`]s.
 ///
-/// Numerical equivalence between direct evaluation ([`Self::evaluate`] /
-/// [`Self::try_evaluate`]) and [`Self::expand`] assumes a commutative ring
-/// (such as Jolt's scalar fields).
+/// Direct evaluation ([`Self::evaluate`] / [`Self::try_evaluate`]) matches
+/// [`Self::expand`] in value and in rejecting missing sources whenever `F` is a
+/// commutative ring (such as Jolt's scalar fields) and each resolver maps every
+/// source id consistently to the same value or failure across repeated lookups.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FactoredExpr<F, O, P = (), C = usize> {
     pub terms: Vec<FactoredTerm<F, O, P, C>>,
@@ -76,8 +77,8 @@ impl<F: Ring, O, P, C> FactoredExpr<F, O, P, C> {
             .flat_map(|term| term.factors)
     }
 
-    /// Evaluates each surviving term and factor directly, assuming a
-    /// commutative ring for equivalence with [`Self::expand`].
+    /// Evaluates each surviving term and factor directly. See [`FactoredExpr`]
+    /// for the equivalence contract with [`Self::expand`].
     pub fn evaluate<OpeningValue, ChallengeValue, DerivedValue>(
         &self,
         mut resolve_opening: OpeningValue,
@@ -108,8 +109,8 @@ impl<F: Ring, O, P, C> FactoredExpr<F, O, P, C> {
     /// first resolver error encountered in that order. When multiple sources
     /// fail across different factors, the reported error can differ from
     /// expanded monomial order, though the required source set and rejection of
-    /// incomplete assignments match. Numerical equivalence with [`Self::expand`]
-    /// assumes a commutative ring (such as Jolt's scalar fields).
+    /// incomplete assignments match under the [`FactoredExpr`] equivalence
+    /// contract.
     pub fn try_evaluate<OpeningValue, ChallengeValue, DerivedValue, Error>(
         &self,
         mut resolve_opening: OpeningValue,
@@ -173,9 +174,8 @@ impl<F: Ring, O, P, C> FactoredExpr<F, O, P, C> {
 impl<F: Ring, O: Copy, P: Copy, C: Copy> FactoredExpr<F, O, P, C> {
     /// The flat monomial form: each term multiplied out.
     ///
-    /// Numerical equivalence with direct evaluation ([`Self::evaluate`] /
-    /// [`Self::try_evaluate`]) assumes a commutative ring (such as Jolt's
-    /// scalar fields).
+    /// See [`FactoredExpr`] for the equivalence contract with direct evaluation
+    /// ([`Self::evaluate`] / [`Self::try_evaluate`]).
     pub fn expand(self) -> Expr<F, O, P, C> {
         self.terms.into_iter().fold(Expr::zero(), |sum, term| {
             sum + term
@@ -228,14 +228,6 @@ impl<F, O, P, C> Add for FactoredExpr<F, O, P, C> {
     }
 }
 
-impl<F: Ring, O, P, C> Add<Expr<F, O, P, C>> for FactoredExpr<F, O, P, C> {
-    type Output = Self;
-
-    fn add(self, rhs: Expr<F, O, P, C>) -> Self::Output {
-        self + Self::from(rhs)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,7 +257,7 @@ mod tests {
         let right: E = opening(Opening::C) + derived(1u8);
         let factored = FactoredExpr::product(vec![derived(2u8), left, right])
             .scale(Fr::from_u64(2))
-            + opening(Opening::B) * opening(Opening::C);
+            + FactoredExpr::from(opening(Opening::B) * opening(Opening::C));
         let opening = |id: &Opening| Ok::<_, Opening>(opening_value(id));
         let challenge = |_: &u8| Ok(Fr::from_u64(11));
         let derived = |_: &u8| Ok(Fr::from_u64(13));
@@ -359,5 +351,28 @@ mod tests {
             .flat_map(|term| &term.factors)
             .all(|factor| factor.terms.len() == 1 && factor.terms[0].factors.len() == 1));
         assert_eq!(factored.expand(), expr);
+
+        let zero_monomial: E = Expr {
+            terms: vec![Term {
+                coefficient: Fr::zero(),
+                factors: vec![Source::Opening(Opening::A)],
+            }],
+        };
+        let converted = FactoredExpr::from(zero_monomial.clone());
+        let missing_a = |id: &Opening| Err(*id);
+        let public = |_: &u8| Ok(Fr::one());
+        assert_eq!(
+            zero_monomial.try_evaluate(missing_a, public, public),
+            Err(Opening::A)
+        );
+        assert_eq!(
+            converted.try_evaluate(missing_a, public, public),
+            Ok(Fr::zero())
+        );
+        assert_eq!(converted.sources().count(), 0);
+        assert_eq!(
+            converted.expand().try_evaluate(missing_a, public, public),
+            Ok(Fr::zero())
+        );
     }
 }

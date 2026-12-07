@@ -72,9 +72,15 @@ pub trait SymbolicSumcheck {
         &self,
     ) -> FactoredExpr<F, Self::OpeningId, Self::DerivedId, Self::ChallengeId>;
 
-    /// The distinct opening ids this relation *produces*, read off its
-    /// factors of [`output_expression`](Self::output_expression). The formula
-    /// must reference every produced opening at the relation's configured size.
+    /// The distinct opening ids referenced by the factors of
+    /// [`output_expression`](Self::output_expression).
+    ///
+    /// This is only the expression-referenced opening set, not necessarily the
+    /// full wire set absorbed into the transcript. Relations that emit extra
+    /// staged openings or skip aliased openings (for example Stage 2
+    /// `WriteLookupOutputToRD`/`VirtualInstruction` or Stage 6a committed
+    /// bytecode staged openings) adjust this set in
+    /// `ConcreteSumcheck::wire_output_openings`.
     fn expected_output_openings<F: Ring>(&self) -> BTreeSet<Self::OpeningId>
     where
         Self::OpeningId: Ord,
