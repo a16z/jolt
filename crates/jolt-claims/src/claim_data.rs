@@ -6,9 +6,11 @@
 //! canonical opening **order** and **count** a single-sourced consequence of a
 //! struct's field declaration order, instead of the hand-written copies that
 //! historically drift apart. Each relation's claim struct is generic over an
-//! opening *cell* instantiated at `F` (the serialized wire value) or `Vec<F>`
-//! (the verifier-derived opening point); the derives emit the value resolver on
-//! the `F` form and the point accessors on the `Vec<F>` form.
+//! opening *cell* instantiated at `F` (the serialized wire value), `Vec<F>`
+//! (the verifier-derived opening point), or another cell type mapped via
+//! [`MapCells`]. Both derives emit the value resolver on the `F` form and the
+//! point accessors on the `Vec<F>` form, and `#[derive(OutputClaims)]` also
+//! emits [`MapCells`] over any cell pair.
 //!
 //! Transcript I/O (`append_openings`, `draw_challenges`) deliberately lives in
 //! `jolt-verifier`: `jolt-claims` stays free of any `Transcript` dependency. The
@@ -113,9 +115,9 @@ pub trait OutputClaims<F: JoltField, O = JoltOpeningId> {
 ///
 /// Cells are visited in canonical (field-declaration) order, each with its
 /// opening id, and the result has exactly the source's shape: every `Vec`
-/// family keeps its length and every `Option` cell its presence. The masked
-/// verifier uses it to read masked claims in the shape of its derived output
-/// points. `#[derive(OutputClaims)]` implements it.
+/// family keeps its length and every `Option` cell its presence.
+/// `#[derive(OutputClaims)]` implements it; the non-derived output types
+/// implement it by hand.
 pub trait MapCells<A, B, O = JoltOpeningId> {
     /// The same struct over cell type `B`.
     type Mapped;
@@ -360,34 +362,37 @@ mod opening_family_tests {
 
     #[test]
     fn map_cells_follows_canonical_order_and_keeps_shape() {
+        let untrusted_id = JoltOpeningId::UntrustedAdvice {
+            relation: JoltRelationId::RamValCheck,
+        };
+        let trusted_id = JoltOpeningId::TrustedAdvice {
+            relation: JoltRelationId::RamValCheck,
+        };
+        let ram_ra_id = JoltOpeningId::virtual_polynomial(
+            JoltVirtualPolynomial::RamRa,
+            JoltRelationId::RamValCheck,
+        );
+        let instruction_ra_0 = JoltOpeningId::committed(
+            JoltCommittedPolynomial::InstructionRa(0),
+            JoltRelationId::RamValCheck,
+        );
+        let instruction_ra_1 = JoltOpeningId::committed(
+            JoltCommittedPolynomial::InstructionRa(1),
+            JoltRelationId::RamValCheck,
+        );
+
         let source = Mixed {
             untrusted_advice: None,
             trusted_advice: Some(Fr::from_u64(1)),
             ram_ra: Fr::from_u64(2),
             instruction_ra: vec![Fr::from_u64(3), Fr::from_u64(4)],
         };
-        let expected_ids = vec![
-            JoltOpeningId::TrustedAdvice {
-                relation: JoltRelationId::RamValCheck,
-            },
-            JoltOpeningId::virtual_polynomial(
-                JoltVirtualPolynomial::RamRa,
-                JoltRelationId::RamValCheck,
-            ),
-            JoltOpeningId::committed(
-                JoltCommittedPolynomial::InstructionRa(0),
-                JoltRelationId::RamValCheck,
-            ),
-            JoltOpeningId::committed(
-                JoltCommittedPolynomial::InstructionRa(1),
-                JoltRelationId::RamValCheck,
-            ),
-        ];
+        let expected_ids = vec![trusted_id, ram_ra_id, instruction_ra_0, instruction_ra_1];
         let mut visited = Vec::new();
         let mapped = source
             .try_map_cells(&mut |id, value| {
                 visited.push(*id);
-                Ok::<u64, ()>(visited.len() as u64 * 10 + u64::from(*value == Fr::from_u64(1)))
+                Ok::<(JoltOpeningId, Fr), ()>((*id, *value))
             })
             .unwrap();
         assert_eq!(visited, expected_ids);
@@ -396,9 +401,12 @@ mod opening_family_tests {
             mapped,
             Mixed {
                 untrusted_advice: None,
-                trusted_advice: Some(11),
-                ram_ra: 20,
-                instruction_ra: vec![30, 40],
+                trusted_advice: Some((trusted_id, Fr::from_u64(1))),
+                ram_ra: (ram_ra_id, Fr::from_u64(2)),
+                instruction_ra: vec![
+                    (instruction_ra_0, Fr::from_u64(3)),
+                    (instruction_ra_1, Fr::from_u64(4)),
+                ],
             }
         );
 
@@ -410,176 +418,40 @@ mod opening_family_tests {
         };
         let mut empty_visited = Vec::new();
         let mapped_empty = empty_vec_source
-            .try_map_cells(&mut |id, _| {
+            .try_map_cells(&mut |id, value| {
                 empty_visited.push(*id);
-                Ok::<u64, ()>(empty_visited.len() as u64)
+                Ok::<(JoltOpeningId, Fr), ()>((*id, *value))
             })
             .unwrap();
-        assert_eq!(
-            empty_visited,
-            vec![
-                JoltOpeningId::UntrustedAdvice {
-                    relation: JoltRelationId::RamValCheck,
-                },
-                JoltOpeningId::virtual_polynomial(
-                    JoltVirtualPolynomial::RamRa,
-                    JoltRelationId::RamValCheck,
-                ),
-            ]
-        );
+        assert_eq!(empty_visited, vec![untrusted_id, ram_ra_id]);
         assert_eq!(empty_visited, empty_vec_source.canonical_order());
         assert_eq!(
             mapped_empty,
             Mixed {
-                untrusted_advice: Some(1),
+                untrusted_advice: Some((untrusted_id, Fr::from_u64(5))),
                 trusted_advice: None,
-                ram_ra: 2,
+                ram_ra: (ram_ra_id, Fr::from_u64(6)),
                 instruction_ra: Vec::new(),
             }
         );
 
-        let mut calls = 0;
-        let failed = source.try_map_cells(&mut |_, _| {
-            calls += 1;
-            if calls == 2 {
-                Err(calls)
-            } else {
-                Ok(0u64)
-            }
-        });
-        assert_eq!(failed, Err(2));
-        assert_eq!(calls, 2);
-    }
-
-    #[derive(Debug, PartialEq, Eq, OutputClaims)]
-    #[relation(RamValCheck)]
-    struct Bounded<C: Clone> {
-        #[opening(RamRa)]
-        ram_ra: C,
-    }
-
-    #[test]
-    fn map_cells_preserves_cell_bounds() {
-        let source = Bounded { ram_ra: 42u32 };
-        let expected_id = JoltOpeningId::virtual_polynomial(
-            JoltVirtualPolynomial::RamRa,
-            JoltRelationId::RamValCheck,
-        );
-        let mapped = source
-            .try_map_cells(&mut |id, value| {
-                assert_eq!(*id, expected_id);
-                Ok::<String, ()>(format!("cell:{value}"))
-            })
-            .unwrap();
-        assert_eq!(
-            mapped,
-            Bounded {
-                ram_ra: "cell:42".to_owned(),
-            }
-        );
-    }
-
-    #[derive(Debug, PartialEq, Eq, OutputClaims)]
-    #[relation(RamValCheck)]
-    struct Tail<C: ?Sized> {
-        #[opening(RamRa)]
-        ram_ra: C,
-    }
-
-    #[test]
-    fn map_cells_skips_maybe_sized_bound() {
-        let source = Tail { ram_ra: 7u32 };
-        let expected_id = JoltOpeningId::virtual_polynomial(
-            JoltVirtualPolynomial::RamRa,
-            JoltRelationId::RamValCheck,
-        );
-        let mapped = source
-            .try_map_cells(&mut |id, value| {
-                assert_eq!(*id, expected_id);
-                Ok::<String, ()>(format!("tail:{value}"))
-            })
-            .unwrap();
-        assert_eq!(
-            mapped,
-            Tail {
-                ram_ra: "tail:7".to_owned(),
-            }
-        );
-    }
-
-    trait CellBound<T> {
-        type C;
-    }
-
-    impl<T> CellBound<T> for T {
-        type C = ();
-    }
-
-    #[derive(Debug, PartialEq, Eq, OutputClaims)]
-    #[relation(RamValCheck)]
-    struct AssocBounded<C: CellBound<C, C: Clone>> {
-        #[opening(RamRa)]
-        ram_ra: C,
-    }
-
-    #[test]
-    fn map_cells_preserves_associated_type_names_in_bounds() {
-        let source = AssocBounded { ram_ra: 9u32 };
-        let expected_id = JoltOpeningId::virtual_polynomial(
-            JoltVirtualPolynomial::RamRa,
-            JoltRelationId::RamValCheck,
-        );
-        let mapped = source
-            .try_map_cells(&mut |id, value| {
-                assert_eq!(*id, expected_id);
-                Ok::<String, ()>(format!("assoc:{value}"))
-            })
-            .unwrap();
-        assert_eq!(
-            mapped,
-            AssocBounded {
-                ram_ra: "assoc:9".to_owned(),
-            }
-        );
-    }
-
-    trait Project {
-        type Part;
-    }
-
-    impl<T> Project for T {
-        type Part = ();
-    }
-
-    trait Accepts<T> {}
-
-    impl<T> Accepts<()> for T {}
-
-    #[derive(Debug, PartialEq, Eq, OutputClaims)]
-    #[relation(RamValCheck)]
-    struct Projected<C: Project + Accepts<C::Part>> {
-        #[opening(RamRa)]
-        ram_ra: C,
-    }
-
-    #[test]
-    fn map_cells_substitutes_shorthand_associated_type_paths() {
-        let source = Projected { ram_ra: 11u32 };
-        let expected_id = JoltOpeningId::virtual_polynomial(
-            JoltVirtualPolynomial::RamRa,
-            JoltRelationId::RamValCheck,
-        );
-        let mapped = source
-            .try_map_cells(&mut |id, value| {
-                assert_eq!(*id, expected_id);
-                Ok::<String, ()>(format!("proj:{value}"))
-            })
-            .unwrap();
-        assert_eq!(
-            mapped,
-            Projected {
-                ram_ra: "proj:11".to_owned(),
-            }
-        );
+        for (fail_at, expected_id, expected_value) in [
+            (1usize, trusted_id, Fr::from_u64(1)),
+            (2, ram_ra_id, Fr::from_u64(2)),
+            (3, instruction_ra_0, Fr::from_u64(3)),
+            (4, instruction_ra_1, Fr::from_u64(4)),
+        ] {
+            let mut calls = 0usize;
+            let failed = source.try_map_cells(&mut |id, value| {
+                calls += 1;
+                if calls == fail_at {
+                    Err((*id, *value))
+                } else {
+                    Ok((*id, *value))
+                }
+            });
+            assert_eq!(failed, Err((expected_id, expected_value)));
+            assert_eq!(calls, fail_at);
+        }
     }
 }

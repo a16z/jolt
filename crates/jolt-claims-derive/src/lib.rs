@@ -3,33 +3,38 @@
 //! These derives operate on a single relation's claim struct. They emit the
 //! per-struct encode/resolve impls so that the canonical opening **order** is
 //! single-sourced from the struct's field declaration order (rather than
-//! hand-written, where copies drift). They generate impls
-//! of the `OutputClaims` / `InputClaims` traits defined in `jolt_claims`; the
-//! generated code references those traits through `::jolt_claims::*` (absolute
-//! paths), so the derives can be applied to structs in any crate that depends on
-//! `jolt-claims`.
+//! hand-written, where copies drift). They generate impls of the
+//! `OutputClaims` / `InputClaims` / `MapCells` traits defined in `jolt_claims`;
+//! the generated code references those traits through `::jolt_claims::*`
+//! (absolute paths), so the derives can be applied to structs in any crate that
+//! depends on `jolt-claims`.
 //!
 //! The claim struct is generic over an opening *cell*, instantiated at `F` (the
-//! serialized wire value) or `Vec<F>` (the verifier-derived opening point). Each
-//! derive emits the value resolver (`OutputClaims` / `InputClaims`) on the `F`
-//! form and per-field point accessors on the `Vec<F>` form, so one struct
-//! definition serves both forms with no `GetValue` / `GetPoint` cell trait
-//! indirection.
+//! serialized wire value), `Vec<F>` (the verifier-derived opening point), or
+//! any cell pair `__A`/`__B` mapped via `MapCells`. Each derive emits the value
+//! resolver (`OutputClaims` / `InputClaims`) on the `F` form and per-field
+//! point accessors on the `Vec<F>` form, and `#[derive(OutputClaims)]` also
+//! emits `MapCells` over any cell pair, so one struct definition serves every
+//! cell form with no `GetValue` / `GetPoint` cell trait indirection.
 //!
 //! ## `#[derive(OutputClaims)]`
 //!
 //! For a relation's *produced*-claim struct. Requires a struct-level
 //! `#[relation(RelationVariant)]` (the owning `JoltRelationId`) when the struct
-//! has leaf opening fields. Each field is either a leaf opening (annotated with
-//! `#[opening(..)]`) or a nested aggregate (no annotation; its type must also
-//! implement `OutputClaims`). An `Option<C>` leaf is a *conditional* opening: it
-//! contributes to `opening_values` / `canonical_order` and resolves by id only when
-//! `Some` (used for advice / committed-program openings that are present only in
-//! some proof configurations).
+//! has leaf opening fields. Every field must be a leaf opening annotated with
+//! `#[opening(..)]` (nested aggregates are rejected; aggregate carriers
+//! implement `OutputClaims` and `MapCells` by hand). An `Option<C>` leaf is a
+//! *conditional* opening: it contributes to `opening_values` /
+//! `canonical_order` and resolves by id only when `Some` (used for advice /
+//! committed-program openings that are present only in some proof
+//! configurations).
 //!
-//! A struct whose fields are all plain scalar cells additionally gets
-//! `from_shared_point` on the point cell: the constructor for a relation whose
-//! produced openings all open at one derived point.
+//! Also emits `MapCells<__A, __B, _>` over any cell pair `__A`/`__B`, visiting
+//! each cell in canonical order with its opening id while preserving `Vec`
+//! lengths and `Option` presence. A struct whose fields are all plain scalar
+//! cells additionally gets `from_shared_point` on the point cell: the
+//! constructor for a relation whose produced openings all open at one derived
+//! point.
 //!
 //! ## `#[derive(InputClaims)]`
 //!
@@ -111,9 +116,8 @@ use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::quote;
 use syn::{
-    parse_macro_input, punctuated::Punctuated, AngleBracketedGenericArguments, Attribute, Data,
-    DeriveInput, Error, Field, Fields, GenericArgument, GenericParam, Generics, Ident, Path,
-    PathArguments, Result, ReturnType, Token, Type, TypeParam, TypeParamBound,
+    parse_macro_input, Attribute, Data, DeriveInput, Error, Field, Fields, GenericParam, Generics,
+    Ident, Path, Result, Type,
 };
 
 /// Owning relation comes from the struct-level `#[relation(..)]`.
@@ -254,160 +258,23 @@ fn named_fields(data: &Data, span: Span) -> Result<Vec<Field>> {
     }
 }
 
-/// A claim struct must have exactly one generic type parameter (the opening
-/// *cell*, conventionally `C`) and no lifetimes, consts, or where-clause: the
-/// derive instantiates it at `F` (value form) and `Vec<F>` (point form), so any
-/// other shape would make those instantiations ill-formed. Errors clearly rather
+/// A claim struct must have exactly one unbounded generic type parameter (the
+/// opening *cell*, conventionally `C`) and no lifetimes, consts, or
+/// where-clause: the derive instantiates it at `F` (value form), `Vec<F>`
+/// (point form), and any cell pair `__A`/`__B` (`MapCells`), so any other shape
+/// or bound would make those instantiations ill-formed. Errors clearly rather
 /// than emitting a wrongly instantiated impl.
-fn single_cell_type_param(generics: &Generics) -> Result<&TypeParam> {
-    if generics.where_clause.is_some() || generics.params.len() != 1 {
-        return Err(Error::new_spanned(
-            generics,
-            "OutputClaims/InputClaims require exactly one generic type parameter (the opening cell, e.g. `<C>`)",
-        ));
-    }
-    match generics.params.first() {
-        Some(GenericParam::Type(type_param)) => Ok(type_param),
+fn single_cell_type_param(generics: &Generics) -> Result<()> {
+    match (
+        generics.where_clause.as_ref(),
+        generics.params.len(),
+        generics.params.first(),
+    ) {
+        (None, 1, Some(GenericParam::Type(type_param))) if type_param.bounds.is_empty() => Ok(()),
         _ => Err(Error::new_spanned(
             generics,
             "OutputClaims/InputClaims require exactly one generic type parameter (the opening cell, e.g. `<C>`)",
         )),
-    }
-}
-
-fn substitute_bound(bound: &mut TypeParamBound, target: &Ident, replacement: &Ident) {
-    if let TypeParamBound::Trait(trait_bound) = bound {
-        substitute_path(&mut trait_bound.path, target, replacement);
-    }
-}
-
-fn substitute_path(path: &mut Path, target: &Ident, replacement: &Ident) {
-    for segment in &mut path.segments {
-        substitute_path_arguments(&mut segment.arguments, target, replacement);
-    }
-}
-
-fn substitute_return_type(output: &mut ReturnType, target: &Ident, replacement: &Ident) {
-    if let ReturnType::Type(_, ty) = output {
-        substitute_type(ty, target, replacement);
-    }
-}
-
-fn substitute_angle_bracketed(
-    args: &mut AngleBracketedGenericArguments,
-    target: &Ident,
-    replacement: &Ident,
-) {
-    for arg in &mut args.args {
-        match arg {
-            GenericArgument::Type(ty) => substitute_type(ty, target, replacement),
-            GenericArgument::AssocType(assoc) => {
-                if let Some(generics) = &mut assoc.generics {
-                    substitute_angle_bracketed(generics, target, replacement);
-                }
-                substitute_type(&mut assoc.ty, target, replacement);
-            }
-            GenericArgument::Constraint(constraint) => {
-                if let Some(generics) = &mut constraint.generics {
-                    substitute_angle_bracketed(generics, target, replacement);
-                }
-                for bound in &mut constraint.bounds {
-                    substitute_bound(bound, target, replacement);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn substitute_path_arguments(args: &mut PathArguments, target: &Ident, replacement: &Ident) {
-    match args {
-        PathArguments::None => {}
-        PathArguments::AngleBracketed(bracketed) => {
-            substitute_angle_bracketed(bracketed, target, replacement);
-        }
-        PathArguments::Parenthesized(paren) => {
-            for input in &mut paren.inputs {
-                substitute_type(&mut input.ty, target, replacement);
-            }
-            substitute_return_type(&mut paren.output, target, replacement);
-        }
-    }
-}
-
-fn substitute_type(ty: &mut Type, target: &Ident, replacement: &Ident) {
-    match ty {
-        Type::Path(type_path) => {
-            if type_path.qself.is_none() && type_path.path.leading_colon.is_none() {
-                if let Some(first) = type_path.path.segments.first_mut() {
-                    if first.ident == *target && matches!(first.arguments, PathArguments::None) {
-                        let mut replaced = replacement.clone();
-                        replaced.set_span(first.ident.span());
-                        first.ident = replaced;
-                    }
-                }
-            }
-            if let Some(qself) = &mut type_path.qself {
-                substitute_type(&mut qself.ty, target, replacement);
-            }
-            substitute_path(&mut type_path.path, target, replacement);
-        }
-        Type::Reference(type_ref) => substitute_type(&mut type_ref.elem, target, replacement),
-        Type::Slice(type_slice) => substitute_type(&mut type_slice.elem, target, replacement),
-        Type::Array(type_array) => substitute_type(&mut type_array.elem, target, replacement),
-        Type::Tuple(type_tuple) => {
-            for elem in &mut type_tuple.elems {
-                substitute_type(elem, target, replacement);
-            }
-        }
-        Type::Ptr(type_ptr) => substitute_type(&mut type_ptr.elem, target, replacement),
-        Type::Paren(type_paren) => substitute_type(&mut type_paren.elem, target, replacement),
-        Type::Group(type_group) => substitute_type(&mut type_group.elem, target, replacement),
-        Type::TraitObject(type_trait_obj) => {
-            for bound in &mut type_trait_obj.bounds {
-                substitute_bound(bound, target, replacement);
-            }
-        }
-        Type::ImplTrait(type_impl_trait) => {
-            for bound in &mut type_impl_trait.bounds {
-                substitute_bound(bound, target, replacement);
-            }
-        }
-        Type::FnPtr(type_fn_ptr) => {
-            for input in &mut type_fn_ptr.inputs {
-                substitute_type(&mut input.ty, target, replacement);
-            }
-            substitute_return_type(&mut type_fn_ptr.output, target, replacement);
-        }
-        _ => {}
-    }
-}
-
-fn map_cell_param(
-    bounds: &Punctuated<TypeParamBound, Token![+]>,
-    target: &Ident,
-    param_name: &str,
-) -> TokenStream2 {
-    let param_ident = Ident::new(param_name, Span::call_site());
-    let mapped_bounds: Punctuated<TypeParamBound, Token![+]> = bounds
-        .iter()
-        .filter(|bound| {
-            // `MapCells` requires `Sized` source and destination cells; skip `?Sized`.
-            !matches!(
-                bound,
-                TypeParamBound::Trait(trait_bound) if trait_bound.maybe.is_some()
-            )
-        })
-        .map(|bound| {
-            let mut bound = bound.clone();
-            substitute_bound(&mut bound, target, &param_ident);
-            bound
-        })
-        .collect();
-    if mapped_bounds.is_empty() {
-        quote!(#param_ident)
-    } else {
-        quote!(#param_ident: #mapped_bounds)
     }
 }
 
@@ -626,7 +493,7 @@ fn id_expr(
 
 fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
     let name = &input.ident;
-    let cell_param = single_cell_type_param(&input.generics)?;
+    single_cell_type_param(&input.generics)?;
     let namespace = parse_namespace(&input.attrs)?;
     let struct_relation = parse_struct_relation(&input.attrs)?;
     let fields = named_fields(&input.data, name.span())?;
@@ -755,9 +622,6 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
         }
     });
 
-    let map_a_param = map_cell_param(&cell_param.bounds, &cell_param.ident, "__A");
-    let map_b_param = map_cell_param(&cell_param.bounds, &cell_param.ident, "__B");
-
     Ok(quote! {
         impl<F: ::jolt_field::JoltField> ::jolt_claims::OutputClaims<F, #id_ty> for #name<F> {
             fn canonical_order(&self) -> ::std::vec::Vec<#id_ty> {
@@ -793,7 +657,7 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
             }
         }
 
-        impl<#map_a_param, #map_b_param> ::jolt_claims::MapCells<__A, __B, #id_ty> for #name<__A> {
+        impl<__A, __B> ::jolt_claims::MapCells<__A, __B, #id_ty> for #name<__A> {
             type Mapped = #name<__B>;
 
             fn try_map_cells<__E>(
@@ -838,7 +702,7 @@ fn point_accessor(plan: &FieldPlan) -> TokenStream2 {
 
 fn expand_input(input: DeriveInput) -> Result<TokenStream2> {
     let name = &input.ident;
-    let _ = single_cell_type_param(&input.generics)?;
+    single_cell_type_param(&input.generics)?;
     let namespace = parse_namespace(&input.attrs)?;
     let fields = named_fields(&input.data, name.span())?;
     let plans = fields

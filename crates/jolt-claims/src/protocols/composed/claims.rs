@@ -223,30 +223,29 @@ mod tests {
             },
         };
 
-        let expected_ids = vec![
-            ComposedOpeningId::Jolt(JoltOpeningId::virtual_polynomial(
-                JoltVirtualPolynomial::UnivariateSkip,
-                JoltRelationId::SpartanProductVirtualization,
-            )),
-            ComposedOpeningId::FieldInline(FieldInlineOpeningId::virtual_polynomial(
-                FieldInlineVirtualPolynomial::FieldRs1Value,
-                FieldInlineRelationId::FieldRegistersProduct,
-            )),
-            ComposedOpeningId::FieldInline(FieldInlineOpeningId::virtual_polynomial(
-                FieldInlineVirtualPolynomial::FieldRs2Value,
-                FieldInlineRelationId::FieldRegistersProduct,
-            )),
-            ComposedOpeningId::FieldInline(FieldInlineOpeningId::virtual_polynomial(
-                FieldInlineVirtualPolynomial::FieldRdValue,
-                FieldInlineRelationId::FieldRegistersProduct,
-            )),
-        ];
+        let uniskip_id = ComposedOpeningId::Jolt(JoltOpeningId::virtual_polynomial(
+            JoltVirtualPolynomial::UnivariateSkip,
+            JoltRelationId::SpartanProductVirtualization,
+        ));
+        let rs1_id = ComposedOpeningId::FieldInline(FieldInlineOpeningId::virtual_polynomial(
+            FieldInlineVirtualPolynomial::FieldRs1Value,
+            FieldInlineRelationId::FieldRegistersProduct,
+        ));
+        let rs2_id = ComposedOpeningId::FieldInline(FieldInlineOpeningId::virtual_polynomial(
+            FieldInlineVirtualPolynomial::FieldRs2Value,
+            FieldInlineRelationId::FieldRegistersProduct,
+        ));
+        let rd_id = ComposedOpeningId::FieldInline(FieldInlineOpeningId::virtual_polynomial(
+            FieldInlineVirtualPolynomial::FieldRdValue,
+            FieldInlineRelationId::FieldRegistersProduct,
+        ));
+        let expected_ids = vec![uniskip_id, rs1_id, rs2_id, rd_id];
 
         let mut visited = Vec::new();
         let mapped = composed
             .try_map_cells(&mut |id, value| {
                 visited.push(*id);
-                Ok::<u64, ()>(visited.len() as u64 * 10 + u64::from(*value == Fr::from_u64(3)))
+                Ok::<(ComposedOpeningId, Fr), ()>((*id, *value))
             })
             .unwrap();
         assert_eq!(visited, expected_ids);
@@ -254,11 +253,13 @@ mod tests {
         assert_eq!(
             mapped,
             ComposedClaims {
-                base: ProductUniskipOutputClaims { uniskip: 10 },
+                base: ProductUniskipOutputClaims {
+                    uniskip: (uniskip_id, Fr::from_u64(1)),
+                },
                 field_inline: FieldRegistersProductOutputClaims {
-                    rs1_value: 20,
-                    rs2_value: 31,
-                    rd_value: 40,
+                    rs1_value: (rs1_id, Fr::from_u64(2)),
+                    rs2_value: (rs2_id, Fr::from_u64(3)),
+                    rd_value: (rd_id, Fr::from_u64(4)),
                 },
             }
         );
@@ -288,16 +289,18 @@ mod tests {
         });
         let mut empty_visited = Vec::new();
         let mapped_empty = empty_ext
-            .try_map_cells(&mut |id, _| {
+            .try_map_cells(&mut |id, value| {
                 empty_visited.push(*id);
-                Ok::<u64, ()>(99)
+                Ok::<(ComposedOpeningId, Fr), ()>((*id, *value))
             })
             .unwrap();
         assert_eq!(empty_visited, empty_ext.canonical_order());
         assert_eq!(
             mapped_empty,
             ComposedClaims {
-                base: ProductUniskipOutputClaims { uniskip: 99 },
+                base: ProductUniskipOutputClaims {
+                    uniskip: (uniskip_id, Fr::from_u64(7)),
+                },
                 field_inline: EmptyClaims,
             }
         );
