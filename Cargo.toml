@@ -210,11 +210,9 @@ ark-ff = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist
 ark-ec = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
 ark-serialize = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
 
-# Akita consumes jolt-algebra (starting with Akita #375), jolt-claim-expr,
-# jolt-field, jolt-poly, jolt-sumcheck, jolt-transcript, jolt-zk and, under
-# `ntt-inline`, jolt-inlines-ntt from this Git source. Redirect them to the
-# workspace members so Cargo resolves one shared identity for each: Akita then
-# runs on Jolt's own algebra, claim-expr, sumcheck, transcript, and masking types.
+# When Akita depends on a Jolt crate from this Git source, redirect it to the
+# workspace copy so both sides resolve a single package identity and share the
+# same Rust types.
 [patch."https://github.com/a16z/jolt"]
 jolt-algebra = { path = "crates/jolt-algebra" }
 jolt-claim-expr = { path = "crates/jolt-claim-expr" }
