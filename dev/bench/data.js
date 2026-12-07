@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796613230283,
+  "lastUpdate": 1796616607205,
   "repoUrl": "https://github.com/a16z/jolt",
   "entries": {
     "Benchmarks": [
@@ -273658,6 +273658,270 @@ window.BENCHMARK_DATA = {
           {
             "name": "stdlib-mem",
             "value": 888532,
+            "unit": "KB",
+            "extra": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "53157953+markosg04@users.noreply.github.com",
+            "name": "Markos",
+            "username": "markosg04"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2cf2179e95701a8a7cce1d3be9dab6e11743a96d",
+          "message": "feat(jolt-sumcheck): public per-round degree schedule for batched sumchecks (#2336)\n\n* feat(jolt-transcript): private-message seam for witness-dependent absorbs\n\nAdd `PrivateChannel::append_private`, which absorbs a message of\nwitness-dependent field values. The one implementation, for every\n`Transcript`, absorbs exactly what `append_values` absorbs, so clear\nproofs are unchanged; a masked channel will absorb `value + pad`.\n\nRoute the clear sumcheck absorbs through it: batch input claims (one\nmessage per claim), compressed and full round coefficients (the count\nword stays public), uni-skip output claims, and stage output claims\n(generated `append_output_claims`, `OutputAppend`, stage 4 and stage 6b).\nOutput claims that were appended one value at a time are now one message\nof the same whole-word bytes. The FS census learns the method name.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* feat(jolt-transcript): claim domain for verifier checks written once\n\nAdd `ClaimDomain<F>`: public constants, sums, public scalings, products\ninto a new auxiliary slot, and the check `x · y = target`, so a verifier\ncheck is written once as a generic function and every verifier that runs\nit evaluates the same formula. Its first consumers are Akita's fold stage\nchecks, which use exactly this surface.\n\n`ClearDomain` is the clear verifier's domain: values are field elements and\na failed check is `ClaimMismatch`. The trait docs state the contract a\nmasked domain must meet (slots allocated from formula structure only, in\nthe same order across domains; `x` a single slot); `ClearDomain` only\ncompares values and does not enforce that rule. No masked domain exists\nyet.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* feat(jolt-sumcheck): single-instance sumcheck driver with eq-factored rounds\n\nAdd `prove_single`/`verify_single` for one unbatched instance with a\npublic degree bound. The verifier returns the round challenges and the\noutput claim before any oracle check, so the caller can absorb late\nclaims first. Rounds are compressed (`s` without its linear coefficient)\nor eq-factored (`s = eq(τ_i, X)·q(X)`, `q` sent without its constant\ncoefficient, running claims normalized to `q(r_i)`); `EqFactoredRound` is\nthe matching `SumcheckDomain`, and `OmittedConstantPoly` recovers `q0`\nfrom the round check.\n\nEvery round sends exactly `degree` coefficients, so its length is fixed\nby the public instance and absorbs with no count word. On the transcript:\nthe input claim as a derived claim, then per round the coefficients as\none private message, the round's proof of work at the instance's degree,\nand the challenge. The proof is a `SingleSumcheckProof` holding the wire\ncoefficients and nonces.\n\n`ProveRounds` gains a kernel error parameter defaulting to\n`SumcheckError`, so `prove_single` can drive a kernel that reports its\nown failures; the batched engine is unchanged.\n\n`PrivateChannel` gains `bind_derived`, which binds a claim the verifier\ncan already derive from earlier absorbs: a clear transcript absorbs it as\na public value, a masked channel binds nothing. The single driver binds\nits input claim this way, so the caller must supply a derived claim.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* feat(jolt-sumcheck): public per-round degree schedule for batched sumchecks\n\nA batched sumcheck bounded every round by the largest degree of any\nmember, so stage 5's 128 instruction read-RAF address rounds (true degree\n2) were checked against, and on a small challenge field ground at, the\ncycle-round degree.\n\n`jolt_sumcheck::DegreeSchedule` fixes each round's degree bound:\n`DegreeSchedule::batched` takes the largest degree declared by the members\nactive in that round (at least 1) and rejects a member round declared\nabove the member's own degree bound. Relations declare per-round degrees\nthrough `SymbolicSumcheck::round_degree` (default `degree()`); instruction\nread-RAF declares its address rounds at degree 2. The generated\n`degree_schedule` is the one derivation that `begin_batch` (prover and\nclear verifier) and `verify_zk` read; `BatchPrelude` carries it in place\nof `max_num_vars`/`max_degree`.\n\nThe prover rejects a member polynomial above its round's degree with\n`RoundDegreeBoundExceeded` before the round is sent. The clear verifier\n(`SumcheckProof::verify_compressed_scheduled`, which replaces\n`verify_compressed_boolean`) rejects a round above its degree and prices\neach round's proof of work at that degree, so a proof carries one nonce\nper round whose difficulty is positive.\n\nRounds keep main's encoding: the prover trims zero leading coefficients\nand absorbs a count word, so Dory proofs are byte-identical (BN254\nchallenges need no proof of work). Akita proofs change: their nonces are\nground at the per-round difficulty.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* feat(jolt-sumcheck): single-instance driver with transport/claim-algebra seam\n\n* fix(jolt-sumcheck): one shape authority for the single-instance verifier\n\n* fix(jolt-sumcheck): move the clear prover channel into single/prover.rs\n\nThe Fiat-Shamir inventory walker skips files named prover.rs. Keeping the\nprover channel there leaves the verifier inventory with only the verifier's\nsites, which moved from verify_single into ClearVerifierRounds unchanged\n(two absorb sites, one challenge site). Re-blessed with JOLT_FS_BLESS=1.\n\n* docs(jolt-transcript): state what the private-message seam can carry\n\nPrivateChannel is infallible and returns nothing, so a masked channel cannot\nimplement it: say it marks witness-dependent absorbs in clear mode and that\nmasking needs a fallible seam that returns pad slots. Limit the merged-absorb\nbyte claim to sponges without framing (Keccak, Blake2b); Poseidon frames each\nabsorb with its length. Point at the absorb inventory instead of a partial list\nof the remaining plain witness absorbs.\n\n* feat(jolt-transcript): land ClaimDomain's final shape\n\nMove define_auxiliary, products_into and check_zero, and product_into as a\nprovided method, from #2342 into this PR, so implementations written against\nClaimDomain do not break when the masked domains land. Run the claim-domain\ntests in a plain cargo test: they now take their field from a jolt-field\ndev-dependency instead of this crate's solinas feature.\n\n* docs(jolt-transcript): bind_derived describes the clear transcript only\n\nA masked transport cannot implement PrivateChannel, so the trait no longer\npromises how a masked channel binds a derived claim. The masked transports\nbind it through the sumcheck round channels.\n\n* feat(jolt-sumcheck): round channels take the wire width and the proof-of-work degree\n\nverify_round now takes a RoundSpec { width, degree }. A single instance's\nwire carries exactly its degree bound, but a masked batch round in the full\nformat carries degree + 1 values and still prices its proof of work at the\ndegree, so the masked rounds can read through this seam instead of a second\nreader trait. The clear channel rejects a degree other than the one its\nnonces were checked for, before touching the transcript.\n\n* fix(jolt-sumcheck): validate the degree schedule up front; fixed-work degree scan\n\nverify_compressed_scheduled now validates the schedule before any round, so\na zero-degree round fails with ZeroBatchDegree instead of a misleading round\nerror. prove_batch checks the coefficients above each round's bound with a\nscan whose length depends only on public sizes, instead of an early-exit\nrposition over secret coefficients.\n\n* fix(jolt-sumcheck): remove unused Transcript import in binary_fields test\n\n* fix(sumcheck): address degree schedule review findings\n\n* test(jolt-sumcheck): assert committed degree bound directly and clean test comments\n\n* Tighten structural sumcheck round degrees\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: Quang Dao <qvd@andrew.cmu.edu>",
+          "timestamp": "2026-12-06T20:09:24-07:00",
+          "tree_id": "ffc4c1ec85135ef5a5c0ab4ad7aeb5230520f23f",
+          "url": "https://github.com/a16z/jolt/commit/2cf2179e95701a8a7cce1d3be9dab6e11743a96d"
+        },
+        "date": 1796616598196,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "advice-demo-time",
+            "value": 3.8313,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "advice-demo-mem",
+            "value": 891156,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "alloc-time",
+            "value": 1.2162,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "alloc-mem",
+            "value": 464016,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-mem",
+            "value": 464276,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-mem",
+            "value": 464040,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-time",
+            "value": 0.6673,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-mem",
+            "value": 464196,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-mem",
+            "value": 888420,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-time",
+            "value": 1.4705,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-mem",
+            "value": 464272,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-time",
+            "value": 3.9434,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-mem",
+            "value": 464056,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-time",
+            "value": 3.9474,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-mem",
+            "value": 134408,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "modinv-time",
+            "value": 1.6232,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "modinv-mem",
+            "value": 888664,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-time",
+            "value": 0.523,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-mem",
+            "value": 464124,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-time",
+            "value": 0.3839,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-mem",
+            "value": 464520,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-time",
+            "value": 20.9356,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-mem",
+            "value": 463892,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "random-time",
+            "value": 4.5529,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "random-mem",
+            "value": 463692,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-time",
+            "value": 29.8029,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-mem",
+            "value": 692560,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-time",
+            "value": 14.4512,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-mem",
+            "value": 608388,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-time",
+            "value": 59.9699,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-mem",
+            "value": 626968,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-time",
+            "value": 1.5085,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-mem",
+            "value": 463676,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-time",
+            "value": 1.7366,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-mem",
+            "value": 464276,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-time",
+            "value": 14.7256,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-mem",
+            "value": 890792,
             "unit": "KB",
             "extra": ""
           }
