@@ -26,7 +26,7 @@ use jolt_openings::{CommitmentScheme, OpeningsError};
 use jolt_poly::EqPolynomial;
 use jolt_r1cs::ConstraintMatrixEvalError;
 use jolt_sumcheck::{BooleanHypercube, CompressedSumcheckProof, SumcheckClaim, SumcheckError};
-use jolt_transcript::{Encoding, FieldTranscript, ProofTranscript, VerificationError};
+use jolt_transcript::{CheckedTranscript, Encoding, FieldTranscript, VerificationError};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -100,14 +100,16 @@ impl<F: JoltField + Encoding> SpartanKey<F> {
     ///
     /// The application's key policy must fix PCS setup and transcript choices.
     /// Container decoding limits and authentication remain application-owned.
-    /// Requires a [`ProofTranscript`], so
+    /// Requires a [`CheckedTranscript`], so
     /// [`ShapeTranscript`](jolt_transcript::ShapeTranscript) is rejected:
     ///
     /// ```compile_fail,E0277
     /// use jolt_field::JoltField;
     /// use jolt_openings::CommitmentScheme;
     /// use jolt_spartan_verifier::{SpartanKey, SpartanProof};
-    /// use jolt_transcript::{ChallengeCodec, Encoding, ShapeTranscript, UniformBytes};
+    /// use jolt_transcript::{
+    ///     ChallengeCodec, DuplexSpongeInit, Encoding, ShapeTranscript, UniformBytes,
+    /// };
     ///
     /// fn reject<F, PCS, H>(
     ///     key: &SpartanKey<F>,
@@ -119,7 +121,7 @@ impl<F: JoltField + Encoding> SpartanKey<F> {
     ///     F: JoltField + Encoding + ChallengeCodec,
     ///     PCS: CommitmentScheme<Field = F>,
     ///     PCS::Output: Encoding,
-    ///     H: UniformBytes,
+    ///     H: DuplexSpongeInit<U = u8> + UniformBytes,
     /// {
     ///     let _ = key.verify::<PCS>(public_inputs, proof, setup, transcript);
     /// }
@@ -129,7 +131,7 @@ impl<F: JoltField + Encoding> SpartanKey<F> {
         public_inputs: &[F],
         proof: &SpartanProof<F, PCS::Output, PCS::Proof>,
         pcs_setup: &PCS::VerifierSetup,
-        transcript: &mut (impl FieldTranscript<F> + ProofTranscript),
+        transcript: &mut (impl FieldTranscript<F> + CheckedTranscript),
     ) -> Result<(), SpartanError<F>>
     where
         PCS::Output: Encoding,

@@ -11,14 +11,14 @@ use crate::transcript::sealed::Sealed;
 use crate::Transcript;
 #[cfg(feature = "prover-entropy")]
 use crate::{prover_transcript, ProverState as JoltProverState};
-use crate::{ProofTranscript, TAG_BYTES};
+use crate::{CheckedTranscript, TAG_BYTES};
 #[cfg(feature = "prover-grinding")]
 use spongefish::VerificationError;
 use spongefish::{DuplexSpongeInit, DuplexSpongeInterface, Encoding, ProverState};
 
 /// The prover's side of a [`Transcript`](crate::Transcript): messages written
 /// to the NARG string and the proof-of-work nonce searches.
-pub trait ProverTranscript: ProofTranscript {
+pub trait ProverTranscript: CheckedTranscript {
     /// Absorbs `msg`'s [`Encoding`] and appends its NARG form
     /// ([`NargMessage::write_narg`]) for verifier replay.
     ///

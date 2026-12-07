@@ -159,9 +159,8 @@ pub trait Transcript: Sealed {
     /// `VerificationError` if `bits > MAX_POW_BITS`, if a nonce is missing,
     /// present at `bits == 0` or out of range, or if it fails the check. The
     /// verifier's state is poisoned then, so `check_eof` fails too.
-    /// [`ShapeTranscript`](crate::ShapeTranscript) is the sole exception: its
-    /// `Sealed::require` ignores the predicate and returns `Ok(())` for shape
-    /// replays.
+    /// On a [`ShapeTranscript`](crate::ShapeTranscript) this always returns
+    /// `Ok(())`.
     fn check_public_grind(
         &mut self,
         bits: u32,
@@ -181,19 +180,21 @@ pub trait Transcript: Sealed {
 
 impl<T: Sealed + ?Sized> Transcript for T {}
 
-/// A Fiat-Shamir transcript permitted in proof verification: spongefish's
-/// `ProverState` and `VerifierState` (which enforce codec challenge pricing
-/// and `Sealed::require`), plus `test-utils`'s `ScriptedTranscript` wrapper
-/// when its inner transcript implements `ProofTranscript` (for verifier test
-/// coverage; see `ScriptedTranscript`'s own test-only contract).
+/// Marks the Fiat-Shamir transcripts accepted by checked proof verifiers:
+/// spongefish's `ProverState` and `VerifierState`, and the test-only
+/// `ScriptedTranscript` wrapper when its inner transcript implements
+/// `CheckedTranscript` (note that `ScriptedTranscript` saturates challenge
+/// pricing under its default script; see its own test-only contract).
 ///
-/// Sealed. [`ShapeTranscript`](crate::ShapeTranscript) does not implement it,
-/// because shape replay bypasses `Sealed::require` and saturates
-/// [`FieldTranscript::CHALLENGE_SET`]. Standalone proof-acceptance verifiers
-/// require `ProofTranscript` (or [`VerifierTranscript`](crate::VerifierTranscript) /
-/// [`VerifierInit`](crate::VerifierInit), which imply it) so a replay
-/// transcript cannot be passed where proof acceptance is decided.
-pub trait ProofTranscript: Transcript {}
+/// Sealed. [`ShapeTranscript`](crate::ShapeTranscript) does not implement it
+/// because shape replay bypasses `require` checks. The
+/// [`VerifierInit`](crate::VerifierInit)-bound Jolt verifiers,
+/// `SpartanKey::verify`, and `BlindFoldProtocol::verify` require
+/// `CheckedTranscript` (directly or through
+/// [`VerifierTranscript`](crate::VerifierTranscript) /
+/// [`VerifierInit`](crate::VerifierInit)) and reject `ShapeTranscript` at
+/// compile time.
+pub trait CheckedTranscript: Transcript {}
 
 /// Bytes already padded to a whole number of words, absorbed as they are.
 struct WordAligned<'a>(&'a [u8]);
@@ -331,14 +332,14 @@ where
     }
 }
 
-impl<H, R> ProofTranscript for ProverState<H, R>
+impl<H, R> CheckedTranscript for ProverState<H, R>
 where
     H: DuplexSpongeInterface<U = u8>,
     R: DuplexSpongeInit<U = u8>,
 {
 }
 
-impl<H> ProofTranscript for VerifierState<'_, H> where H: DuplexSpongeInterface<U = u8> {}
+impl<H> CheckedTranscript for VerifierState<'_, H> where H: DuplexSpongeInterface<U = u8> {}
 
 impl<H, R, F> FieldTranscript<F> for ProverState<H, R>
 where

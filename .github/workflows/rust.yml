@@ -1098,8 +1098,8 @@ jobs:
         if: matrix.shard == 0
         run: cargo test -p jolt-poly --doc -q
       # nextest skips doctests. These compile_fail examples verify that
-      # ShapeTranscript cannot satisfy ProofTranscript or the role traits,
-      # cannot be passed to standalone proof verifiers, and that
+      # ShapeTranscript cannot satisfy CheckedTranscript, cannot be passed
+      # to SpartanKey::verify or BlindFoldProtocol::verify, and that
       # ProverInit::init_seeded stays test-only.
       - name: Test transcript and standalone verifier doctests
         if: matrix.shard == 0
