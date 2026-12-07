@@ -59,7 +59,20 @@ impl SymbolicSumcheck for ReadRaf {
     }
 
     fn degree(&self) -> usize {
-        self.shape.num_committed_ra_polys() + 1
+        let cycle_degree = self.shape.num_committed_ra_polys() + 1;
+        match (self.shape.log_k(), self.shape.log_t()) {
+            (0, _) => cycle_degree,
+            (_, 0) => 2,
+            _ => 2.max(cycle_degree),
+        }
+    }
+
+    fn round_degree(&self, round: usize) -> usize {
+        if round < self.shape.log_k() {
+            2
+        } else {
+            self.shape.num_committed_ra_polys() + 1
+        }
     }
 
     fn input_expression<F: Ring>(&self) -> JoltExpr<F> {
