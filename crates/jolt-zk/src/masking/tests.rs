@@ -111,8 +111,7 @@ fn masked_uniskip_requires_a_positive_degree_bound() {
             round: 0,
         })
     ));
-    assert!(tape.values.is_empty());
-    assert!(tape.nonces.is_empty());
+    assert_eq!(tape, MaskedMessages::default());
 
     let result = prove_uniskip_masked(
         &mut pads,
