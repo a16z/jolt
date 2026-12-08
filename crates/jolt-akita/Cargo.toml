@@ -13,7 +13,7 @@ default = ["parallel"]
 # Akita's rayon-backed kernels and backend thread pool. A single-core zkVM
 # guest builds without it; Jolt's own prover kernels in this crate still link
 # rayon, which a guest verifier never calls.
-parallel = ["akita-pcs/parallel"]
+parallel = ["akita-pcs/parallel", "akita-whiteout?/parallel"]
 # Akita's NTT kernels over the jolt-inlines NTT inline, for a RISC-V guest
 # verifier. Akita runs on Jolt's Keccak transcript sponge, for which
 # jolt-transcript has no guest inline.
@@ -21,6 +21,16 @@ ntt-inline = ["akita-pcs/ntt-inline"]
 # Enables field-inline schedule coverage alongside the prover's field profile.
 field-inline = []
 profiling = ["parallel"]
+zk = [
+  "dep:akita-whiteout",
+  "dep:bincode",
+  "dep:jolt-sumcheck",
+  "dep:jolt-zk",
+  "dep:rand_core",
+  "akita-whiteout/prover",
+  "akita-whiteout/simd",
+  "jolt-zk/masking-prover",
+]
 
 [dependencies]
 # Jolt keeps its own catalogs for Jolt-specific trace shapes; Akita's shipped
@@ -37,6 +47,8 @@ akita-types.workspace = true
 akita-verifier.workspace = true
 akita-prover.workspace = true
 akita-params.workspace = true
+akita-whiteout = { workspace = true, optional = true }
+bincode = { workspace = true, optional = true }
 # Canonical trace geometry without selecting the Akita PIOP feature.
 jolt-claims.workspace = true
 jolt-crypto = { path = "../jolt-crypto", default-features = false, features = [
@@ -54,6 +66,9 @@ jolt-transcript = { path = "../jolt-transcript", default-features = false, featu
   "prover-entropy",
   "solinas",
 ] }
+jolt-sumcheck = { workspace = true, optional = true }
+jolt-zk = { workspace = true, optional = true }
+rand_core = { workspace = true, optional = true, features = ["getrandom"] }
 rayon.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_bytes.workspace = true
@@ -66,3 +81,7 @@ jolt-transcript = { workspace = true, default-features = false, features = [
   "transcript-blake2b",
 ] }
 serde_json = { workspace = true, features = ["std"] }
+
+[[test]]
+name = "whiteout_masked_opening"
+required-features = ["zk"]

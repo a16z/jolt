@@ -47,6 +47,8 @@ mod shape_guard;
 mod trace_onehot;
 mod verifier_resources;
 mod verifier_setup;
+#[cfg(feature = "zk")]
+pub mod whiteout;
 
 pub use akita_pcs::{AkitaError, TrustedBytes};
 

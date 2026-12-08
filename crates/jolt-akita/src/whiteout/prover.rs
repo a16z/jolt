@@ -1,0 +1,457 @@
+use akita_config::CommitmentConfig;
+use akita_params::{BasisMode, PrecommittedGroupProfiles};
+use akita_pcs::{
+    custom_source::SignedBlockPoly, AkitaError, CommitOutput, GroupContext,
+    SelectedProverOpeningData,
+};
+use akita_prover::{prove_masked_prefix, FoldResponseError, ResidualOpening, SecretFieldVec};
+use akita_transcript::TranscriptSponge;
+use akita_types::{OpeningClaims, PolynomialGroupClaims};
+use akita_whiteout::{
+    backend::{
+        WhiteoutBackend, WhiteoutProveTimingsNs, WhiteoutResidualCommitment,
+        WhiteoutResidualWitness,
+    },
+    completion::{
+        AkitaCompletionCommitment, AkitaCompletionHint, AkitaCompletionProof,
+        AkitaCompletionProver, AkitaCompletionVerifier, CompletionI16, CompletionPcsProver,
+        CompletionPcsVerifier,
+    },
+    pad_commit::{commit_pad_payload, PadOpening},
+    sigma::ResidualAnchorCommitment,
+};
+use jolt_poly::MultilinearPoly;
+use jolt_transcript::{prover_transcript, BytesMsg, ProverTranscript, Transcript};
+use jolt_zk::masking::{CommittedPads, PadLayout, PadPayload, ResidualRelation, ZkError};
+use rand_core::{CryptoRng, RngCore};
+
+use crate::{
+    adapters::{
+        akita_ordered_evaluations, one_hot_polynomial, reverse_point, serialize_akita,
+        with_backend_pool, AkitaBackendDensePoly, AkitaBackendFlavor, AkitaBackendHint,
+        AkitaHintSource,
+    },
+    AkitaCommitment, AkitaField, AkitaProverHint, AkitaProverTranscript,
+};
+
+use super::{
+    backend_error,
+    opening::{GroupClaim, MAX_TAIL_BYTES, TAIL_DOMAIN},
+    setup::{
+        plan_completion, with_opening, Opening, PlannedOpening, Precommit, PreparedPcs, Producer,
+    },
+    AkitaWhiteoutOpening, AkitaWhiteoutProof, AkitaWhiteoutShape,
+};
+
+pub type AkitaWhiteoutProverPads = CommittedPads<AkitaField, PadOpening<AkitaField>>;
+
+/// Prover state at the cut, including the private auxiliary values to mask.
+pub struct AkitaWhiteoutProverPrefix {
+    residual: ResidualOpening<AkitaField, AkitaField>,
+    auxiliary: SecretFieldVec<AkitaField>,
+}
+
+impl AkitaWhiteoutProverPrefix {
+    pub fn auxiliary(&self) -> &[AkitaField] {
+        self.auxiliary.as_slice()
+    }
+}
+
+impl AkitaWhiteoutShape {
+    /// Commit one group in statement order with fresh Akita hiding randomness.
+    /// The returned hint is needed for this group's prefix proof.
+    pub fn commit_group(
+        &self,
+        index: usize,
+        layout_digest: [u8; 32],
+        polynomials: &[impl MultilinearPoly<AkitaField>],
+    ) -> Result<(AkitaCommitment, AkitaProverHint), ZkError> {
+        let (group, flavor, k) = self.group_metadata(index)?;
+        let num_vars = group.num_vars();
+        let poly_count = group.num_polynomials();
+        if polynomials.len() != poly_count
+            || polynomials.iter().any(|poly| poly.num_vars() != num_vars)
+        {
+            return Err(ZkError::InvalidRelation {
+                reason: "witness polynomials disagree with the Whiteout group shape",
+            });
+        }
+        let output = with_backend_pool(|| {
+            with_opening!(&self.opening, |opening| {
+                if let Some(producer) = self.precommitted.get(index) {
+                    return match producer {
+                        Precommit::Bounded(producer) => {
+                            opening.commit_precommit(producer, polynomials)
+                        }
+                        Precommit::FullField(producer) => {
+                            opening.commit_precommit(producer, polynomials)
+                        }
+                    };
+                }
+                let source = match flavor {
+                    AkitaBackendFlavor::Dense => opening
+                        .pcs
+                        .backend
+                        .import_source(dense_sources(polynomials)?),
+                    AkitaBackendFlavor::OneHot => {
+                        let columns = polynomials
+                            .iter()
+                            .map(|poly| {
+                                one_hot_polynomial(poly, k)
+                                    .map_err(backend_error)?
+                                    .ok_or(ZkError::InvalidRelation {
+                                    reason:
+                                        "Whiteout trace group requires row-major one-hot columns",
+                                })
+                            })
+                            .collect::<Result<Vec<_>, _>>()?;
+                        opening.pcs.backend.import_source(columns)
+                    }
+                }
+                .map_err(backend_error)?;
+                let row = opening
+                    .pcs
+                    .catalog
+                    .resolve_selection(opening.selection)
+                    .map_err(backend_error)?;
+                opening
+                    .pcs
+                    .backend
+                    .commit(
+                        &opening.pcs.catalog,
+                        &source,
+                        GroupContext::explicit(&row.profiles().final_group),
+                    )
+                    .map_err(backend_error)
+            })
+        })?;
+        let commitment = AkitaCommitment {
+            backend_flavor: flavor,
+            layout_digest,
+            num_vars,
+            poly_count,
+            one_hot_k: k,
+            backend_coeff_len: output.committed_group.rows().coeff_len(),
+            serialized_backend_bytes: serialize_akita(output.committed_group.commitment())
+                .map_err(backend_error)?,
+        };
+        let source = match flavor {
+            AkitaBackendFlavor::Dense => AkitaHintSource::Dense { poly_count },
+            AkitaBackendFlavor::OneHot => AkitaHintSource::OneHot {
+                poly_count,
+                one_hot_k: k,
+            },
+        };
+        let hint = AkitaProverHint {
+            commitment: commitment.clone(),
+            backend: Some((output.committed_group, output.private_handle)),
+            source,
+        };
+        Ok((commitment, hint))
+    }
+}
+
+impl AkitaWhiteoutOpening {
+    pub fn commit_pads<R: RngCore + CryptoRng + Send>(
+        shape: &AkitaWhiteoutShape,
+        layout: &PadLayout,
+        transcript: &mut AkitaProverTranscript,
+        rng: &mut R,
+    ) -> Result<(AkitaWhiteoutProverPads, PadPayload<AkitaField>), ZkError> {
+        let tail = shape.tail(layout)?;
+        with_backend_pool(|| commit_pad_payload(tail.pad_setup(), layout, transcript, rng))
+    }
+
+    /// Prove through the cut. The caller absorbs the masked evaluations
+    /// and advances the pad cursor before calling this method.
+    pub fn prove_masked(
+        shape: &AkitaWhiteoutShape,
+        groups: Vec<GroupClaim>,
+        hints: Vec<AkitaProverHint>,
+        pads: &mut AkitaWhiteoutProverPads,
+        transcript: &mut AkitaProverTranscript,
+    ) -> Result<AkitaWhiteoutProverPrefix, ZkError> {
+        shape.validate_groups(&groups)?;
+        if groups.len() != hints.len() {
+            return Err(ZkError::InvalidRelation {
+                reason: "wrong number of Whiteout hints",
+            });
+        }
+        let mut claims = Vec::with_capacity(groups.len());
+        let mut handles = Vec::with_capacity(groups.len());
+        let mut forms = Vec::new();
+        for (group, hint) in groups.into_iter().zip(hints) {
+            if group.commitment != hint.commitment {
+                return Err(ZkError::InvalidRelation {
+                    reason: "Whiteout hint differs from its public commitment",
+                });
+            }
+            let (commitment, handle) = hint.backend.ok_or(ZkError::InvalidRelation {
+                reason: "Whiteout hint has no backend source",
+            })?;
+            let evaluations = group
+                .evaluations
+                .iter()
+                .map(|row| row.evaluate(pads.pads(), &[]))
+                .collect::<Result<Vec<_>, _>>()?;
+            claims.push(
+                PolynomialGroupClaims::new(reverse_point(&group.point), evaluations, commitment)
+                    .map_err(backend_error)?,
+            );
+            handles.push(handle);
+            forms.extend(group.evaluations);
+        }
+        let claims = OpeningClaims::from_groups(claims).map_err(backend_error)?;
+        let (residual, auxiliary) = with_backend_pool(|| {
+            with_opening!(&shape.opening, |opening| {
+                let pcs = &opening.pcs;
+                let opening_data =
+                    SelectedProverOpeningData::from_committed_claims(claims, handles, &pcs.catalog)
+                        .map_err(backend_error)?;
+                prove_masked_prefix(
+                    pcs.expanded.expanded.descriptor(),
+                    &pcs.catalog,
+                    &pcs.backend,
+                    &pcs.prefixes,
+                    opening_data,
+                    &forms,
+                    pads,
+                    transcript,
+                    &shape.compressor,
+                    BasisMode::Lagrange,
+                )
+                .map_err(|err| match err {
+                    FoldResponseError::FoldOverflow { level } => ZkError::FoldOverflow { level },
+                    FoldResponseError::Akita(error) => backend_error(error),
+                })
+            })
+        })?;
+        Ok(AkitaWhiteoutProverPrefix {
+            residual,
+            auxiliary,
+        })
+    }
+
+    /// Finish the opening over the rows the caller assembled from a prefix
+    /// replay and any Jolt checks. Sends the structured Whiteout proof as
+    /// one framed message in the live NARG.
+    pub fn prove_tail<R: RngCore + CryptoRng + Send>(
+        shape: &AkitaWhiteoutShape,
+        prefix: AkitaWhiteoutProverPrefix,
+        relation: &ResidualRelation<AkitaField>,
+        pads: AkitaWhiteoutProverPads,
+        transcript: &mut AkitaProverTranscript,
+        rng: &mut R,
+    ) -> Result<(AkitaWhiteoutProof, WhiteoutProveTimingsNs), ZkError> {
+        let tail = shape.tail(pads.layout())?;
+        let residual = WhiteoutResidualCommitment::with_anchor(ResidualAnchorCommitment {
+            cm_u_a: prefix.residual.residual_payload.clone(),
+            eval_point_htl: prefix.residual.point.as_slice().to_vec(),
+        });
+        let witness = WhiteoutResidualWitness::from_residual_opening(prefix.residual);
+        // The structured proof carries the tail's messages. Replay them on
+        // a subtranscript bound to the prefix before absorbing the frame.
+        let bridge = transcript.verifier_message::<[u8; 32]>();
+        let mut tail_transcript = prover_transcript::<TranscriptSponge>(&TAIL_DOMAIN, &bridge);
+        let (proof, timings) = with_backend_pool(|| {
+            WhiteoutBackend::prove_with_timings(
+                &tail,
+                relation,
+                pads,
+                &residual,
+                &witness,
+                &mut tail_transcript,
+                rng,
+            )
+        })?;
+        if !tail_transcript.narg_string().is_empty() {
+            return Err(ZkError::InvalidRelation {
+                reason: "Whiteout tail wrote unframed proof bytes",
+            });
+        }
+        let bytes = bincode::serde::encode_to_vec(&proof, bincode::config::standard())
+            .map_err(backend_error)?;
+        if bytes.len() > MAX_TAIL_BYTES {
+            return Err(ZkError::InvalidRelation {
+                reason: "Whiteout tail exceeds its wire limit",
+            });
+        }
+        transcript.send(&BytesMsg(bytes));
+        Ok((proof, timings))
+    }
+}
+
+impl<Cfg: CommitmentConfig<Field = AkitaField, ExtField = AkitaField>> PlannedOpening<Cfg> {
+    fn commit_precommit<
+        ProducerCfg: CommitmentConfig<Field = AkitaField, ExtField = AkitaField>,
+    >(
+        &self,
+        producer: &Producer<ProducerCfg>,
+        polys: &[impl MultilinearPoly<AkitaField>],
+    ) -> Result<CommitOutput<AkitaField, AkitaField>, ZkError> {
+        let dense = dense_sources(polys)?;
+        let source = self
+            .pcs
+            .backend
+            .import_source(dense)
+            .map_err(backend_error)?;
+        self.pcs
+            .backend
+            .commit(
+                &producer.catalog,
+                &source,
+                GroupContext::explicit(&producer.profile),
+            )
+            .map_err(backend_error)
+    }
+}
+
+fn dense_sources(
+    polys: &[impl MultilinearPoly<AkitaField>],
+) -> Result<Vec<AkitaBackendDensePoly>, ZkError> {
+    polys
+        .iter()
+        .map(|poly| {
+            let evals = akita_ordered_evaluations(poly).map_err(backend_error)?;
+            AkitaBackendDensePoly::from_field_evals(poly.num_vars(), evals).map_err(backend_error)
+        })
+        .collect()
+}
+
+type CompletionHint = AkitaCompletionHint<AkitaField, AkitaBackendHint>;
+
+pub(super) struct Completion {
+    pcs: PreparedPcs<CompletionI16>,
+    verifier: AkitaCompletionVerifier<CompletionI16>,
+}
+
+impl Completion {
+    pub(super) fn new(nu_z: usize, nu_aux: usize) -> Result<Self, AkitaError> {
+        let pcs = plan_completion(nu_z, nu_aux)?;
+        let verifier = AkitaCompletionVerifier::new(pcs.verifier.clone());
+        Ok(Self { pcs, verifier })
+    }
+
+    fn prover(
+        &self,
+    ) -> impl CompletionPcsProver<
+        AkitaField,
+        Commitment = AkitaCompletionCommitment,
+        OpeningProof = AkitaCompletionProof,
+        OpeningHint = CompletionHint,
+    > + '_ {
+        AkitaCompletionProver::new(
+            self.pcs.verifier.clone(),
+            self.pcs.expanded.expanded.descriptor().clone(),
+            self.pcs.catalog.clone(),
+            &self.pcs.backend,
+            &self.pcs.prefixes,
+            |z_lo, z_hi, aux, nu_z, nu_aux| {
+                let backend = &self.pcs.backend;
+                let catalog = &self.pcs.catalog;
+                let source_z = backend.import_source(vec![
+                    SignedBlockPoly::i16(z_lo, nu_z)?,
+                    SignedBlockPoly::i16(z_hi, nu_z)?,
+                ])?;
+                let z = backend.commit(
+                    catalog,
+                    &source_z,
+                    GroupContext::scheduler_without_precommitted_groups(),
+                )?;
+                let profiles =
+                    PrecommittedGroupProfiles::from_profiles(vec![*z.committed_group.profile()])?;
+                let source_aux = backend.import_source(vec![SignedBlockPoly::i8(aux, nu_aux)?])?;
+                let aux = backend.commit(
+                    catalog,
+                    &source_aux,
+                    GroupContext::scheduler_with_precommitted_groups(&profiles),
+                )?;
+                Ok(CompletionHint {
+                    cm_z: z.committed_group,
+                    handle_z: z.private_handle,
+                    cm_aux: aux.committed_group,
+                    handle_aux: aux.private_handle,
+                })
+            },
+        )
+    }
+}
+
+impl CompletionPcsVerifier<AkitaField> for Completion {
+    type Commitment = AkitaCompletionCommitment;
+    type OpeningProof = AkitaCompletionProof;
+
+    fn absorb_commitment<T: Transcript>(
+        &self,
+        commitment: &Self::Commitment,
+        transcript: &mut T,
+    ) -> Result<(), AkitaError> {
+        self.verifier.absorb_commitment(commitment, transcript)
+    }
+
+    fn verify_opening(
+        &self,
+        commitment: &Self::Commitment,
+        nu_z: usize,
+        nu_aux: usize,
+        r_z: &[AkitaField],
+        v_z_lo: AkitaField,
+        v_z_hi: AkitaField,
+        r_aux: &[AkitaField],
+        v_aux: AkitaField,
+        proof: &Self::OpeningProof,
+        session_tag: &[u8; 32],
+    ) -> Result<(), AkitaError> {
+        self.verifier.verify_opening(
+            commitment,
+            nu_z,
+            nu_aux,
+            r_z,
+            v_z_lo,
+            v_z_hi,
+            r_aux,
+            v_aux,
+            proof,
+            session_tag,
+        )
+    }
+}
+
+impl CompletionPcsProver<AkitaField> for Completion {
+    type OpeningHint = CompletionHint;
+
+    fn commit_completion_groups(
+        &self,
+        z_lo: Vec<i16>,
+        z_hi: Vec<i16>,
+        aux: Vec<i8>,
+        nu_z: usize,
+        nu_aux: usize,
+    ) -> Result<(Self::Commitment, Self::OpeningHint), AkitaError> {
+        self.prover()
+            .commit_completion_groups(z_lo, z_hi, aux, nu_z, nu_aux)
+    }
+
+    fn prove_opening(
+        &self,
+        commitment: &Self::Commitment,
+        hint: Self::OpeningHint,
+        r_z: &[AkitaField],
+        v_z_lo: AkitaField,
+        v_z_hi: AkitaField,
+        r_aux: &[AkitaField],
+        v_aux: AkitaField,
+        session_tag: &[u8; 32],
+    ) -> Result<Self::OpeningProof, AkitaError> {
+        self.prover().prove_opening(
+            commitment,
+            hint,
+            r_z,
+            v_z_lo,
+            v_z_hi,
+            r_aux,
+            v_aux,
+            session_tag,
+        )
+    }
+}
