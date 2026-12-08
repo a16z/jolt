@@ -23,6 +23,7 @@ ark-bls12-381 = { workspace = true, features = ["curve"], optional = true }
 ark-bn254 = { workspace = true, features = ["curve"], optional = true }
 ark-ec = { workspace = true }
 ark-serialize = { workspace = true, features = ["std"] }
+rand_core = { workspace = true, features = ["getrandom"] }
 
 [features]
 default = ["bn254", "parallel"]
@@ -61,7 +62,6 @@ jolt-transcript = { workspace = true, features = [
 ] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-rand_core = { workspace = true }
 rand_chacha = { workspace = true }
 
 [[bench]]
