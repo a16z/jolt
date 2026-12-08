@@ -5,6 +5,7 @@
 
 use std::{
     collections::BTreeMap,
+    env,
     fmt::Debug,
     process::Command,
     sync::{Arc, Mutex},
@@ -18,6 +19,8 @@ use tracing::{
     Event, Metadata, Subscriber,
 };
 
+#[cfg(not(feature = "zk"))]
+use super::prove_clear;
 use super::{config, fibonacci, muldiv, preprocess, witness_config};
 #[cfg(feature = "zk")]
 use super::{setup, tail, whiteout, AkitaWhiteoutOpening, OsRng};
@@ -84,17 +87,21 @@ impl Visit for NumericFields<'_> {
 #[test]
 #[ignore = "release benchmark, spawns one fresh measured process per workload"]
 fn clear_vs_whiteout() {
-    const WORKLOAD: &str = "JOLT_WHITEOUT_BENCH_WORKLOAD";
-    if let Ok(name) = std::env::var(WORKLOAD) {
+    const CHILD_WORKLOAD: &str = "JOLT_WHITEOUT_BENCH_CHILD";
+    if let Ok(name) = env::var(CHILD_WORKLOAD) {
         #[cfg(feature = "zk")]
         super::support::with_zk_stack(move || measure(&name));
         #[cfg(not(feature = "zk"))]
         measure(&name);
         return;
     }
-    let binary = std::env::current_exe().expect("benchmark executable");
-    for name in ["muldiv", "fib1500", "fib5800", "fib20000"] {
-        let output = Command::new("/usr/bin/time")
+    let binary = env::current_exe().expect("benchmark executable");
+    let workloads = env::var("JOLT_BENCH_WORKLOAD")
+        .unwrap_or_else(|_| "muldiv,fib1500,fib5800,fib20000".into());
+    let threads = env::var_os("JOLT_BENCH_THREADS");
+    for name in workloads.split(',').map(str::trim) {
+        let mut command = Command::new("/usr/bin/time");
+        let _ = command
             .args(if cfg!(target_os = "macos") {
                 ["-l"]
             } else {
@@ -107,13 +114,19 @@ fn clear_vs_whiteout() {
                 "--ignored",
                 "--nocapture",
             ])
-            .env("RAYON_NUM_THREADS", "1")
-            .env(WORKLOAD, name)
-            .output()
-            .expect("launch benchmark");
+            .env_remove("RAYON_NUM_THREADS")
+            .env(CHILD_WORKLOAD, name);
+        if let Some(threads) = &threads {
+            let _ = command.env("RAYON_NUM_THREADS", threads);
+        }
+        let output = command.output().expect("launch benchmark");
         print!("{}", String::from_utf8_lossy(&output.stdout));
         let stats = String::from_utf8_lossy(&output.stderr);
-        assert!(output.status.success(), "{name}: {stats}");
+        assert!(
+            output.status.success(),
+            "{name}: {}\n{stats}",
+            output.status
+        );
         for line in stats.lines().filter(|line| {
             line.contains("maximum resident set size") || line.contains("Maximum resident set size")
         }) {
@@ -146,9 +159,22 @@ fn measure(name: &str) {
         JoltVmWitnessInputs::new(&run.program, &program, run.trace),
     );
     let witness_ms = witness_start.elapsed().as_secs_f64() * 1e3;
-    let timings = Measurements::default();
     #[cfg(feature = "zk")]
     let setup = setup(&config);
+    #[cfg(feature = "zk")]
+    let cold_tail_setup_ms = {
+        let warmup = Measurements::default();
+        tracing::subscriber::with_default(warmup.clone(), || {
+            let _ = whiteout::prove(&witness, &prep, &setup, &config, None, &io, &mut OsRng)
+                .expect("warm Whiteout setup");
+        });
+        let timings = warmup.0.lock().expect("warm-up timings lock");
+        let ns = &timings.ns;
+        (ns["whiteout_shape_setup"] + ns["whiteout_tail_setup"]) as f64 / 1e6
+    };
+    #[cfg(not(feature = "zk"))]
+    let cold_tail_setup_ms = 0.0;
+    let timings = Measurements::default();
     let prove_start = Instant::now();
     let proof = tracing::subscriber::with_default(timings.clone(), || {
         #[cfg(feature = "zk")]
@@ -157,21 +183,11 @@ fn measure(name: &str) {
                 .expect("benchmark Whiteout prove")
         }
         #[cfg(not(feature = "zk"))]
-        {
-            use jolt_akita::{AkitaField, AkitaScheme};
-            use jolt_prover::{akita, akita::preprocessing::AkitaVc, JoltBackend};
-            use jolt_transcript::{Keccak, ProverState};
-            akita::prove::<AkitaField, AkitaScheme, AkitaVc, ProverState<Keccak>>(
-                JoltBackend::optimized().with_witness(&witness),
-                &prep,
-                &config,
-                None,
-                &io,
-            )
-            .expect("benchmark clear prove")
-        }
+        prove_clear(&witness, &prep, &config, &io)
     });
     let prove_ms = prove_start.elapsed().as_secs_f64() * 1e3;
+    #[cfg(feature = "parallel")]
+    println!("{name} rayon_threads={}", rayon::current_num_threads());
     let verify_start = Instant::now();
     let mut phase_start = verify_start;
     let mut verify_breakdown = BTreeMap::new();
@@ -215,11 +231,11 @@ fn measure(name: &str) {
     let bytes = postcard::to_stdvec(&proof)
         .expect("encode benchmark proof")
         .len();
-    println!("{name} T={} proof_bytes={bytes} preprocessing_ms={prep_ms:.3} witness_ms={witness_ms:.3} prove_ms={prove_ms:.3} verify_ms={verify_ms:.3}", config.trace_length);
-    println!(
-        "{name} prover_breakdown_ns={:?}",
-        timings.0.lock().expect("timings lock").ns
-    );
+    println!("{name} T={} proof_bytes={bytes} preprocessing_ms={prep_ms:.3} witness_ms={witness_ms:.3} cold_tail_setup_ms={cold_tail_setup_ms:.3} prove_ms={prove_ms:.3} verify_ms={verify_ms:.3}", config.trace_length);
+    let timings = timings.0.lock().expect("timings lock");
+    assert!(!timings.ns.contains_key("whiteout_shape_setup"));
+    assert!(!timings.ns.contains_key("whiteout_tail_setup"));
+    println!("{name} prover_breakdown_ns={:?}", timings.ns);
     #[cfg(feature = "zk")]
     {
         let frames = tail::decode(&proof, &prep, &setup, &io);

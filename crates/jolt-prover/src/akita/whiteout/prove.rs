@@ -31,7 +31,44 @@ use crate::{
 type Opening = AkitaWhiteoutOpening;
 pub type WhiteoutJoltProof = WhiteoutProof<AkitaField, AkitaCommitment>;
 
+const MAX_FRESH_COIN_RUNS: usize = 3;
+
 pub fn prove<R: CryptoRng + RngCore + Send>(
+    witness: impl JoltWitnessPlane<AkitaField>,
+    preprocessing: &AkitaProverPreprocessing,
+    setup: &AkitaWhiteoutSetup,
+    config: &ProverConfig,
+    trusted_advice: Option<&AdviceObject<AkitaScheme>>,
+    public_io: &JoltDevice,
+    rng: &mut R,
+) -> Result<WhiteoutJoltProof, ProverError<AkitaField>> {
+    with_fresh_coins(|| {
+        prove_once(
+            &witness,
+            preprocessing,
+            setup,
+            config,
+            trusted_advice,
+            public_io,
+            rng,
+        )
+    })
+}
+
+fn with_fresh_coins<T>(
+    mut run: impl FnMut() -> Result<T, ProverError<AkitaField>>,
+) -> Result<T, ProverError<AkitaField>> {
+    for _ in 1..MAX_FRESH_COIN_RUNS {
+        match run() {
+            Err(ProverError::Verifier(VerifierError::Whiteout(error))) if error.is_rerunnable() => {
+            }
+            outcome => return outcome,
+        }
+    }
+    run()
+}
+
+fn prove_once<R: CryptoRng + RngCore + Send>(
     witness: impl JoltWitnessPlane<AkitaField>,
     preprocessing: &AkitaProverPreprocessing,
     setup: &AkitaWhiteoutSetup,
@@ -237,4 +274,52 @@ pub fn prove<R: CryptoRng + RngCore + Send>(
         masked_messages: messages,
         narg: transcript.narg_string().to_vec(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use jolt_zk::masking::ZkError;
+
+    use super::*;
+
+    #[test]
+    fn fresh_coin_runs_retry_only_exhaustion() {
+        let mut calls = 0;
+        let result = with_fresh_coins(|| {
+            calls += 1;
+            match calls {
+                1 => Err(VerifierError::from(ZkError::FoldOverflow { level: 2 }).into()),
+                2 => Err(VerifierError::from(ZkError::AttemptsExhausted).into()),
+                _ => Ok(()),
+            }
+        });
+        assert!(result.is_ok());
+        assert_eq!(calls, 3);
+
+        calls = 0;
+        let result = with_fresh_coins(|| {
+            calls += 1;
+            Err::<(), _>(VerifierError::from(ZkError::AttemptsExhausted).into())
+        });
+        assert!(matches!(
+            result,
+            Err(ProverError::Verifier(VerifierError::Whiteout(
+                ZkError::AttemptsExhausted
+            )))
+        ));
+        assert_eq!(calls, 3);
+
+        calls = 0;
+        let result = with_fresh_coins(|| {
+            calls += 1;
+            Err::<(), _>(VerifierError::from(ZkError::InvalidRelation { reason: "test" }).into())
+        });
+        assert!(matches!(
+            result,
+            Err(ProverError::Verifier(VerifierError::Whiteout(
+                ZkError::InvalidRelation { .. }
+            )))
+        ));
+        assert_eq!(calls, 1);
+    }
 }

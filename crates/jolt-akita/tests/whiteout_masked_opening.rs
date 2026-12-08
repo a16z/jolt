@@ -318,6 +318,32 @@ fn jolt_group_roundtrip() {
     );
 }
 
+#[test]
+fn tail_rejects_a_different_config() {
+    let proof = baseline();
+    let geometry = geometry();
+    let setup = AkitaWhiteoutSetup::new(
+        AkitaWhiteoutFinalGroup::OneHotK256,
+        WhiteoutConfig::new(2, 7, 81, 256).unwrap(),
+    )
+    .unwrap();
+    let changed_shape = Opening::shape(&setup, &geometry.groups).unwrap();
+    let PrefixReplay {
+        mut transcript,
+        prefix,
+        session,
+        relation,
+    } = replay_prefix(&geometry.shape, &proof.layout, &proof.groups, &proof.narg).unwrap();
+    assert!(Opening::verify_tail(
+        &changed_shape,
+        &prefix,
+        &relation,
+        &session,
+        &mut transcript
+    )
+    .is_err());
+}
+
 fn tamper_tail(proof: &Proof, change: impl FnOnce(&mut AkitaWhiteoutProof)) -> Vec<u8> {
     let mut tail = proof.tail.clone();
     change(&mut tail);

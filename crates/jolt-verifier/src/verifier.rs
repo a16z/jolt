@@ -458,6 +458,13 @@ where
     VC::Output: Encoding,
     T: Transcript,
 {
+    #[cfg(all(feature = "akita", feature = "zk"))]
+    if JOLT_VERIFIER_CONFIG.zk == ZkConfig::Whiteout {
+        return Err(VerifierError::ProtocolAxisUnimplemented {
+            axis: "zero knowledge",
+            pending: "Whiteout proofs must use verify_whiteout",
+        });
+    }
     validate_proof_config(&JOLT_VERIFIER_CONFIG, proof.protocol)?;
     validate_proof_consistency(proof, JOLT_VERIFIER_CONFIG.zk == ZkConfig::BlindFold)?;
     let checked = validate_inputs(

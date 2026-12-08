@@ -303,7 +303,8 @@ impl AkitaWhiteoutOpening {
         // The structured proof carries the tail's messages. Replay them on
         // a subtranscript bound to the prefix before absorbing the frame.
         let bridge = transcript.verifier_message::<[u8; 32]>();
-        let mut tail_transcript = prover_transcript::<TranscriptSponge>(&TAIL_DOMAIN, &bridge);
+        let context = shape.tail_context(bridge, pads.layout());
+        let mut tail_transcript = prover_transcript::<TranscriptSponge>(&TAIL_DOMAIN, &context);
         let (proof, timings) = with_backend_pool(|| {
             WhiteoutBackend::prove_with_timings(
                 &tail,

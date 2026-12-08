@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 use common::jolt_device::JoltDevice;
 use jolt_claims::protocols::jolt::{geometry::dimensions::JoltFormulaDimensions, JoltRelationId};
 use jolt_crypto::VectorCommitment;
@@ -319,9 +321,22 @@ impl PadSchedule {
             .into());
         }
         let mut values = ValuesDomain::with_operands(OperandRule::MaskedSlot);
-        residual.check_stages(&mut values, base_slots, |opening| {
-            opening.masked - pads.get(opening.pad.0).copied().unwrap_or_else(F::zero)
-        })?;
+        let missing_pad = Cell::new(false);
+        let result = residual.check_stages(&mut values, base_slots, |opening| {
+            if let Some(&pad) = pads.get(opening.pad.0) {
+                opening.masked - pad
+            } else {
+                missing_pad.set(true);
+                opening.masked
+            }
+        });
+        if missing_pad.get() {
+            return Err(ZkError::InvalidLayout {
+                reason: "Whiteout opening refers to a missing pad",
+            }
+            .into());
+        }
+        result?;
         Ok(values.auxiliary)
     }
 }

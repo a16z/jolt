@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use akita_config::CommitmentConfig;
-use akita_params::{BasisMode, PolynomialGroupLayout};
+use akita_params::{whiteout::WhiteoutConfig, BasisMode, PolynomialGroupLayout};
 use akita_pcs::AkitaError;
 use akita_transcript::TranscriptSponge;
 use akita_types::{GroupBatchStatement, MaskedOpeningClaims, OpeningClaims, PolynomialGroupClaims};
@@ -13,9 +13,9 @@ use akita_whiteout::{
 };
 use jolt_field::Zero;
 use jolt_sumcheck::PadSlots;
-use jolt_transcript::{protocol_tag, verifier_transcript, BytesMsg, VerifierState};
+use jolt_transcript::{protocol_tag, verifier_transcript, BytesMsg, Encoding, VerifierState};
 use jolt_zk::masking::{
-    CommittedPadsView, FinishedMaskedSession, MaskedGroupClaim, MaskedGroupOpening,
+    CommittedPadsView, DenseSource, FinishedMaskedSession, MaskedGroupClaim, MaskedGroupOpening,
     MaskedOpeningShape, OperandShapeDomain, PadLayout, PadPayload, ResidualRelation, ResidualRows,
     ZkError,
 };
@@ -32,7 +32,7 @@ use super::{
     AkitaWhiteoutFinalGroup, AkitaWhiteoutSetup, AkitaWhiteoutShape,
 };
 
-pub(super) const TAIL_DOMAIN: [u8; 32] = protocol_tag(b"jolt-whiteout/tail/v1");
+pub(super) const TAIL_DOMAIN: [u8; 32] = protocol_tag(b"jolt-whiteout/tail/v2");
 pub(super) const MAX_TAIL_BYTES: usize = 64 * 1024 * 1024;
 pub(super) type GroupClaim = MaskedGroupClaim<AkitaField, AkitaCommitment>;
 
@@ -41,6 +41,45 @@ pub type AkitaWhiteoutProof =
 
 /// Opens a batch over one-time pads and proves the resulting residual relation.
 pub struct AkitaWhiteoutOpening;
+
+pub(super) struct TailContext<'a> {
+    pub(super) bridge: [u8; 32],
+    pub(super) config: WhiteoutConfig,
+    pub(super) final_group: AkitaWhiteoutFinalGroup,
+    pub(super) layout: &'a PadLayout,
+}
+
+impl Encoding for TailContext<'_> {
+    fn encode(&self) -> impl AsRef<[u8]> {
+        let group = match self.final_group {
+            AkitaWhiteoutFinalGroup::OneHotK16 => 0,
+            AkitaWhiteoutFinalGroup::OneHotK256 => 1,
+            AkitaWhiteoutFinalGroup::Dense(DenseSource::Bounded) => 2,
+            AkitaWhiteoutFinalGroup::Dense(DenseSource::FullField) => 3,
+        };
+        let layout = self.layout;
+        let words = [
+            u64::from(self.config.cut_level()),
+            u64::from(self.config.response_digits()),
+            u64::from(self.config.rej1_alpha()),
+            self.config.residual_ring_dimension() as u64,
+            group,
+            layout.num_pads as u64,
+            layout.auxiliary.start as u64,
+            layout.auxiliary.end as u64,
+            layout.operand_pads.len() as u64,
+        ];
+        let mut bytes = self.bridge.to_vec();
+        bytes.extend(words.into_iter().flat_map(u64::to_le_bytes));
+        bytes.extend(
+            layout
+                .operand_pads
+                .iter()
+                .flat_map(|pad| (pad.0 as u64).to_le_bytes()),
+        );
+        bytes
+    }
+}
 
 impl MaskedGroupOpening<AkitaField> for AkitaWhiteoutOpening {
     type Sponge = TranscriptSponge;
@@ -161,8 +200,9 @@ impl MaskedGroupOpening<AkitaField> for AkitaWhiteoutOpening {
         let residual = WhiteoutResidualCommitment::from_residual_claim(prefix.residual_claim());
         let commitment =
             WhiteoutPadCommitment::from_pad_payload(session.pads().commitment().clone());
+        let context = shape.tail_context(bridge, layout);
         let mut tail_transcript =
-            verifier_transcript::<TranscriptSponge>(&TAIL_DOMAIN, &bridge, &[]);
+            verifier_transcript::<TranscriptSponge>(&TAIL_DOMAIN, &context, &[]);
         with_backend_pool(|| {
             WhiteoutBackend::verify_residual_inner(
                 &tail,
@@ -180,6 +220,19 @@ impl MaskedGroupOpening<AkitaField> for AkitaWhiteoutOpening {
 }
 
 impl AkitaWhiteoutShape {
+    pub(super) fn tail_context<'a>(
+        &self,
+        bridge: [u8; 32],
+        layout: &'a PadLayout,
+    ) -> TailContext<'a> {
+        TailContext {
+            bridge,
+            config: self.config(),
+            final_group: self.final_group,
+            layout,
+        }
+    }
+
     pub(super) fn group_metadata(
         &self,
         index: usize,

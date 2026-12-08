@@ -17,18 +17,22 @@ mod benchmark;
 mod tail;
 
 use common::jolt_device::JoltDevice;
-use jolt_akita::{AkitaChunkProfile, AkitaField, AkitaScheduleArtifacts};
+use jolt_akita::{AkitaChunkProfile, AkitaField, AkitaScheduleArtifacts, AkitaScheme};
 use jolt_prover::{
-    akita::preprocessing::{preprocess_full_with_advice, AkitaProverPreprocessing},
-    ProverConfig,
+    akita::{
+        self,
+        preprocessing::{preprocess_full_with_advice, AkitaProverPreprocessing, AkitaVc},
+    },
+    JoltBackend, ProverConfig,
 };
-use jolt_witness::JoltVmWitnessConfig;
+use jolt_transcript::{Keccak, ProverState};
+use jolt_verifier::JoltProof;
+use jolt_witness::{JoltVmWitnessConfig, JoltVmWitnessInputs, JoltWitnessPlane, TraceBackend};
 use support::{GuestCase, PreparedGuest};
 
 #[cfg(feature = "zk")]
 use {
     akita_params::whiteout::WhiteoutConfig,
-    jolt_akita::AkitaScheme,
     jolt_field::One,
     jolt_prover::{
         akita::whiteout::{
@@ -36,10 +40,8 @@ use {
             WhiteoutJoltProof,
         },
         akita::witness::AdviceObject,
-        ProverError,
     },
     jolt_verifier::VerifierError,
-    jolt_witness::{JoltVmWitnessInputs, TraceBackend},
     rand_core::OsRng,
 };
 
@@ -104,6 +106,22 @@ fn witness_config(config: &ProverConfig, io: &JoltDevice) -> JoltVmWitnessConfig
     .include_trusted_advice(!io.trusted_advice.is_empty())
 }
 
+fn prove_clear(
+    witness: impl JoltWitnessPlane<AkitaField>,
+    prep: &AkitaProverPreprocessing,
+    config: &ProverConfig,
+    io: &JoltDevice,
+) -> JoltProof<AkitaScheme, AkitaVc> {
+    akita::prove::<AkitaField, AkitaScheme, AkitaVc, ProverState<Keccak>>(
+        JoltBackend::optimized().with_witness(witness),
+        prep,
+        config,
+        None,
+        io,
+    )
+    .expect("prove clear Akita guest")
+}
+
 #[cfg(feature = "zk")]
 fn setup(config: &ProverConfig) -> AkitaWhiteoutSetup {
     let group = match config.one_hot_config.committed_chunk_bits() {
@@ -119,10 +137,6 @@ fn setup(config: &ProverConfig) -> AkitaWhiteoutSetup {
 }
 
 #[cfg(feature = "zk")]
-#[expect(
-    clippy::panic,
-    reason = "this fixture stops on a non-retryable proof error"
-)]
 fn prove(
     run: PreparedGuest,
     preprocessing: &AkitaProverPreprocessing,
@@ -136,23 +150,49 @@ fn prove(
         witness_config(config, &io),
         JoltVmWitnessInputs::new(&run.program, &program, run.trace),
     );
-    for _ in 0..4 {
-        match whiteout::prove(
-            &witness,
-            preprocessing,
-            setup,
-            config,
-            trusted,
-            &io,
-            &mut OsRng,
-        ) {
-            Ok(proof) => return (proof, io),
-            Err(ProverError::Verifier(VerifierError::Whiteout(error))) if error.is_rerunnable() => {
-            }
-            Err(error) => panic!("prove Whiteout guest: {error:#?}"),
-        }
-    }
-    panic!("Whiteout proof exhausted fresh attempts");
+    let proof = whiteout::prove(
+        witness,
+        preprocessing,
+        setup,
+        config,
+        trusted,
+        &io,
+        &mut OsRng,
+    )
+    .expect("prove Whiteout guest");
+    (proof, io)
+}
+
+#[cfg(feature = "zk")]
+#[test]
+fn whiteout_verifier_rejects_clear_payload() {
+    use jolt_transcript::VerifierState;
+    use jolt_verifier::{config::JOLT_VERIFIER_CONFIG, verify};
+
+    let run = muldiv();
+    let config = config(&run);
+    let preprocessing = preprocess(&run, &config);
+    let io = run.trace.device.clone();
+    let program = preprocessing.program_arc().expect("full program");
+    let witness = TraceBackend::new(
+        witness_config(&config, &io),
+        JoltVmWitnessInputs::new(&run.program, &program, run.trace),
+    );
+    let mut proof = prove_clear(witness, &preprocessing, &config, &io);
+    proof.protocol = JOLT_VERIFIER_CONFIG;
+    let result = verify::<AkitaField, AkitaScheme, AkitaVc, VerifierState<'_, Keccak>>(
+        &preprocessing.verifier,
+        &io,
+        &proof,
+        None,
+    );
+    assert!(matches!(
+        result,
+        Err(VerifierError::ProtocolAxisUnimplemented {
+            axis: "zero knowledge",
+            ..
+        })
+    ));
 }
 
 #[cfg(feature = "zk")]

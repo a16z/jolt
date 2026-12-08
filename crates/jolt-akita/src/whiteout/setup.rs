@@ -10,7 +10,7 @@ use akita_config::{
     TrustedScheduleCatalog,
 };
 use akita_params::{
-    sis::{min_secure_l2_rank, CommittedSourceClass, CommittedSourceContract, SisModulusProfileId},
+    sis::{CommittedSourceClass, CommittedSourceContract, SisModulusProfileId},
     whiteout::{
         AdmittedZkSchedule, ResidualGeometry, WhiteoutConfig, WhiteoutL2Input, WhiteoutL2Plan,
         ZkOpeningSchedule, DEFAULT_BOX_CAP_FAILURE_BITS, DEFAULT_CHALLENGE_OP_NORM,
@@ -173,6 +173,10 @@ pub struct AkitaWhiteoutShape {
 pub(super) type TailSetup = WhiteoutSetup<AkitaField, Completion>;
 
 impl AkitaWhiteoutShape {
+    pub(super) fn config(&self) -> WhiteoutConfig {
+        self.geometry.config
+    }
+
     pub(super) fn tail(&self, layout: &PadLayout) -> Result<Arc<TailSetup>, ZkError> {
         if layout.auxiliary.start > layout.auxiliary.end || layout.auxiliary.end != layout.num_pads
         {
@@ -199,6 +203,13 @@ impl AkitaWhiteoutShape {
             self.witness_len,
             ANCHOR_SEED,
         ))?;
+        if anchor.n_a() < MIN_RESIDUAL_SIGMA_BINDING_RANK
+            || anchor.n_b() < MIN_RESIDUAL_SIGMA_BINDING_RANK
+        {
+            return Err(AkitaError::InvalidSetup(
+                "Whiteout anchor ranks are below the residual binding minimum".into(),
+            ));
+        }
         let d = anchor.ring_dim();
         let pad_geometry = PadCommitmentParams::new(d, MIN_RESIDUAL_SIGMA_BINDING_RANK, layout)?;
         let const_ops_cells = pad_geometry.const_op_ring_cols * d;
@@ -231,23 +242,22 @@ impl AkitaWhiteoutShape {
         let mut plan = WhiteoutL2Plan::select(&input)?;
         // The prefix fixes the anchor before pad counting. Budget any excess
         // radix-16 anchor salt as additional private radix-16 cells.
+        let insufficient_salt = || {
+            AkitaError::InvalidSetup(
+                "Whiteout anchor salt is shorter than the L2 plan requires".into(),
+            )
+        };
         let excess_salt = anchor
             .r_a_len()
-            .saturating_sub(plan.anchor_salt_columns * d);
+            .checked_sub(plan.anchor_salt_columns * d)
+            .ok_or_else(insufficient_salt)?;
         if excess_salt != 0 {
             input.pad_cells += excess_salt;
-            plan = WhiteoutL2Plan::select(&input)?;
-        }
-        let profile = &anchor.geometry().profile;
-        for (rank, width) in [
-            (anchor.n_a(), anchor.cols_a()),
-            (anchor.n_b(), profile.outer.matrix.input_width()),
-        ] {
-            if min_secure_l2_rank(plan.sis_l2_key, width as u64).is_none_or(|need| rank < need) {
-                return Err(AkitaError::InvalidSetup(format!(
-                    "Whiteout anchor rank {rank} is not certified for {width} columns"
-                )));
+            let adjusted = WhiteoutL2Plan::select(&input)?;
+            if anchor.r_a_len() < adjusted.anchor_salt_columns * d {
+                return Err(insufficient_salt());
             }
+            plan = adjusted;
         }
         let pad_setup = PadCommitmentSetup::from_l2_plan(PAD_SEED, &plan, layout)?;
         let sigma =
@@ -255,11 +265,6 @@ impl AkitaWhiteoutShape {
         let v_len = SigmaWitnessLayout::compute_v_len(Some(&anchor), &pad_setup);
         let first = FirstMessageCommitSetup::new(FIRST_MESSAGE_SEED, v_len)?;
         let witness = SigmaWitnessLayout::compute(Some(&anchor), &pad_setup, &first)?;
-        if witness.n_priv > plan.n_priv || witness.n_pub != plan.n_pub {
-            return Err(AkitaError::InvalidSetup(
-                "Whiteout witness length exceeds the L2 plan".into(),
-            ));
-        }
         let completion = Completion::new(plan.projection.nu_z() as usize, witness.nu_aux)?;
         WhiteoutSetup::new(pad_setup, Some(anchor), sigma, completion)
     }
