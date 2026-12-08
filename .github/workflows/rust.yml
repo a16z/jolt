@@ -266,6 +266,12 @@ jobs:
           --features host,field-inline
           --
           -D warnings
+      # No workspace crate enables jolt-crypto's bls12-381 feature, so the
+      # workspace-wide invocations above never build the BLS12-381 code.
+      - name: cargo clippy -p jolt-crypto --features bls12-381
+        run: cargo clippy -p jolt-crypto --all-targets --features bls12-381 -- -D warnings
+      - name: cargo clippy -p jolt-crypto --no-default-features --features bls12-381
+        run: cargo clippy -p jolt-crypto --all-targets --no-default-features --features bls12-381 -- -D warnings
 
   machete:
     runs-on: ubuntu-latest
@@ -1085,6 +1091,11 @@ jobs:
       - name: Test jolt-utils with parallel
         if: matrix.shard == 2
         run: cargo nextest run -p jolt-utils --features parallel --cargo-quiet
+      - name: Test jolt-crypto with bls12-381
+        if: matrix.shard == 1
+        run: |
+          cargo nextest run -p jolt-crypto --features bls12-381 --cargo-quiet
+          cargo nextest run -p jolt-crypto --no-default-features --features bls12-381 --cargo-quiet
       - name: Test jolt-sumcheck with committed proofs
         if: matrix.shard == 0
         run: cargo nextest run -p jolt-sumcheck --features committed,prover --cargo-quiet
