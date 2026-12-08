@@ -11,8 +11,10 @@ use crate::curve::{ArkProof, DoryCurve};
 
 /// Caps the upstream `Vec::with_capacity(num_rounds)` allocation against
 /// attacker-supplied round counts during proof deserialization. Real Dory
-/// proofs use `num_rounds = ceil(log2(N/2))` for an N-coefficient polynomial,
-/// so 64 covers polynomials up to 2^65 evaluations.
+/// proofs use `num_rounds = ceil(log2(N/2))` for an N-coefficient polynomial.
+/// This pre-check admits 64 rounds, but dory-pcs's `ark_serde.rs` then
+/// rejects 64 or more (2^64 columns are not addressable), so a proof parses
+/// with at most 63 rounds.
 pub(crate) const MAX_SERIALIZED_PROOF_ROUNDS: usize = 64;
 
 /// Dory commitment: a target-group element of `C`.

@@ -19,7 +19,7 @@ use jolt_poly::MultilinearPoly;
 use jolt_transcript::FieldTranscript;
 use rayon::prelude::*;
 
-use crate::curve::DoryCurve;
+use crate::curve::{DoryCurve, Private};
 use crate::transcript::JoltToDoryTranscript;
 use crate::types::{
     DoryCommitmentOf, DoryHintOf, DoryProofOf, DoryProverSetupOf, DoryVerifierSetupOf,
@@ -68,7 +68,7 @@ impl<C: DoryCurve> DorySchemeOf<C> {
         // also stops concurrent processes from each generating a URS.
         #[cfg(not(target_arch = "wasm32"))]
         let _urs_lock = crate::urs_lock::lock_urs_cache();
-        let setup = C::load_or_generate_setup(canonical_max_num_vars);
+        let setup = C::load_or_generate_setup(canonical_max_num_vars, Private);
 
         // Deliberately NOT priming dory's global prepared-point cache: it
         // holds one setup's points per curve, so a process touching two setup

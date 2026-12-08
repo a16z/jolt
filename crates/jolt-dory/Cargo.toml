@@ -22,7 +22,7 @@ tracing.workspace = true
 ark-bls12-381 = { workspace = true, features = ["curve"], optional = true }
 ark-bn254 = { workspace = true, features = ["curve"], optional = true }
 ark-ec = { workspace = true }
-ark-serialize = { workspace = true }
+ark-serialize = { workspace = true, features = ["std"] }
 
 [features]
 default = ["bn254", "parallel"]

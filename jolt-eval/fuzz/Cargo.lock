@@ -734,8 +734,7 @@ dependencies = [
 [[package]]
 name = "dory-derive"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc9c63de9e3d87d5be179ce2ddde4f31d95c12c1f20ccdbc3a70b004813959ca"
+source = "git+https://github.com/quangvdao/dory.git?rev=572fa692a3dca5f8ee56236dc63fbbf379adf319#572fa692a3dca5f8ee56236dc63fbbf379adf319"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -745,8 +744,7 @@ dependencies = [
 [[package]]
 name = "dory-pcs"
 version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b5d5f7616b5c004760187ebfd126cabe14ec311b7b57f6ae6c9dac71284eb7f"
+source = "git+https://github.com/quangvdao/dory.git?rev=572fa692a3dca5f8ee56236dc63fbbf379adf319#572fa692a3dca5f8ee56236dc63fbbf379adf319"
 dependencies = [
  "ark-bn254",
  "ark-ec",

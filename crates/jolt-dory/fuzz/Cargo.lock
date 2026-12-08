@@ -48,6 +48,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3d036a3c4ab069c7b410a2ce876bd74808d2d0888a82667669f8e783a898bf1"
 
 [[package]]
+name = "ark-bls12-381"
+version = "0.5.0"
+source = "git+https://github.com/a16z/arkworks-algebra?branch=dev%2Ftwist-shout#b8f0f5129501c42c8a934f4832746d335c8f8ca1"
+dependencies = [
+ "ark-ec",
+ "ark-ff",
+ "ark-serialize",
+ "ark-std",
+]
+
+[[package]]
 name = "ark-bn254"
 version = "0.5.0"
 source = "git+https://github.com/a16z/arkworks-algebra?branch=dev%2Ftwist-shout#b8f0f5129501c42c8a934f4832746d335c8f8ca1"
@@ -394,6 +405,7 @@ name = "dory-pcs"
 version = "0.5.0"
 source = "git+https://github.com/quangvdao/dory.git?rev=572fa692a3dca5f8ee56236dc63fbbf379adf319#572fa692a3dca5f8ee56236dc63fbbf379adf319"
 dependencies = [
+ "ark-bls12-381",
  "ark-bn254",
  "ark-ec",
  "ark-ff",
@@ -541,6 +553,7 @@ dependencies = [
 name = "jolt-algebra"
 version = "0.1.0"
 dependencies = [
+ "ark-bls12-381",
  "ark-bn254",
  "ark-ff",
  "ark-serialize",
@@ -557,6 +570,7 @@ dependencies = [
 name = "jolt-crypto"
 version = "0.1.0"
 dependencies = [
+ "ark-bls12-381",
  "ark-bn254",
  "ark-ec",
  "ark-ff",
@@ -571,12 +585,14 @@ dependencies = [
  "rand_core",
  "rayon",
  "serde",
+ "thiserror",
 ]
 
 [[package]]
 name = "jolt-dory"
 version = "0.1.0"
 dependencies = [
+ "ark-bls12-381",
  "ark-bn254",
  "ark-ec",
  "ark-serialize",
@@ -598,6 +614,7 @@ version = "0.0.0"
 dependencies = [
  "bincode 2.0.1",
  "dory-pcs",
+ "jolt-crypto",
  "jolt-dory",
  "jolt-field",
  "jolt-openings",
@@ -1179,8 +1196,3 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
-
-[[patch.unused]]
-name = "ark-bls12-381"
-version = "0.5.0"
-source = "git+https://github.com/a16z/arkworks-algebra?branch=dev%2Ftwist-shout#b8f0f5129501c42c8a934f4832746d335c8f8ca1"

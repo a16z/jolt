@@ -6,11 +6,10 @@
 //! hint, proof, setup, streaming and transcript code is generic over it.
 
 use std::fmt::Debug;
-use std::io::Read;
 use std::ops::Deref;
 
 use ark_ec::{CurveGroup, VariableBaseMSM};
-use ark_serialize::{CanonicalDeserialize, CanonicalSerialize, SerializationError};
+use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use dory::primitives::arithmetic::{
     DoryRoutines, Field as DoryField, Group as DoryGroup, PairingCurve,
 };
@@ -20,10 +19,74 @@ use jolt_crypto::PairingGroup;
 use jolt_transcript::ChallengeCodec;
 
 mod sealed {
-    pub trait Sealed {}
+    use std::io::Read;
+
+    use ark_serialize::SerializationError;
+
+    use super::{ArkProof, DoryCurve};
+
+    /// Token required to call [`Sealed::load_or_generate_setup`], ensuring only
+    /// `DorySchemeOf::setup_prover` (which holds the URS lock) invokes it.
+    pub struct Private;
+
+    /// Crate-private half of [`DoryCurve`]: the setup loader, which bypasses
+    /// `DorySchemeOf::setup_prover`'s URS lock, and the conversion and serde
+    /// helpers the scheme uses internally.
+    pub trait Sealed {
+        /// Loads the prover setup for `max_log_n` from dory-pcs's per-curve
+        /// disk cache, generating and saving it when absent. On `wasm32`,
+        /// generates it.
+        fn load_or_generate_setup(max_log_n: usize, _: Private) -> Self::ArkProverSetup
+        where
+            Self: DoryCurve;
+
+        fn fr_to_ark(f: &Self::ScalarField) -> Self::ArkFr
+        where
+            Self: DoryCurve;
+        fn ark_to_fr(f: &Self::ArkFr) -> Self::ScalarField
+        where
+            Self: DoryCurve;
+        fn gt_to_ark(gt: &Self::GT) -> Self::ArkGT
+        where
+            Self: DoryCurve;
+        fn ark_to_gt(gt: &Self::ArkGT) -> Self::GT
+        where
+            Self: DoryCurve;
+        fn ark_to_g1(g: Self::ArkG1) -> Self::G1
+        where
+            Self: DoryCurve;
+        fn g1_vec_to_ark(v: Vec<Self::G1>) -> Vec<Self::ArkG1>
+        where
+            Self: DoryCurve;
+        fn ark_to_g1_vec(v: Vec<Self::ArkG1>) -> Vec<Self::G1>
+        where
+            Self: DoryCurve;
+        fn ark_g1_to_projective(g: &Self::ArkG1) -> Self::G1Projective
+        where
+            Self: DoryCurve;
+        fn ark_g1_from_projective(g: Self::G1Projective) -> Self::ArkG1
+        where
+            Self: DoryCurve;
+
+        /// Sums `bases` over each index set with batched affine additions.
+        /// Every index must be below `bases.len()`.
+        fn batch_g1_additions_multi_affine(
+            bases: &[Self::G1Affine],
+            indices_sets: &[Vec<usize>],
+        ) -> Vec<Self::G1Affine>
+        where
+            Self: DoryCurve;
+
+        fn serialize_proof(proof: &ArkProof<Self>) -> Result<Vec<u8>, SerializationError>
+        where
+            Self: DoryCurve;
+        fn deserialize_proof<R: Read>(reader: R) -> Result<ArkProof<Self>, SerializationError>
+        where
+            Self: DoryCurve;
+    }
 }
 
-pub(crate) use sealed::Sealed;
+pub(crate) use sealed::{Private, Sealed};
 
 /// dory-pcs's proof type over `C`'s arkworks groups.
 pub type ArkProof<C> =
@@ -93,29 +156,6 @@ pub trait DoryCurve: PairingGroup<ScalarField: ChallengeCodec> + Default + Seale
     const G1_BYTES: usize;
     const G2_BYTES: usize;
     const GT_BYTES: usize;
-
-    /// Loads the prover setup for `max_log_n` from dory-pcs's per-curve disk
-    /// cache, generating and saving it when absent. On `wasm32`, generates it.
-    fn load_or_generate_setup(max_log_n: usize) -> Self::ArkProverSetup;
-
-    fn fr_to_ark(f: &Self::ScalarField) -> Self::ArkFr;
-    fn ark_to_fr(f: &Self::ArkFr) -> Self::ScalarField;
-    fn gt_to_ark(gt: &Self::GT) -> Self::ArkGT;
-    fn ark_to_gt(gt: &Self::ArkGT) -> Self::GT;
-    fn ark_to_g1(g: Self::ArkG1) -> Self::G1;
-    fn g1_vec_to_ark(v: Vec<Self::G1>) -> Vec<Self::ArkG1>;
-    fn ark_to_g1_vec(v: Vec<Self::ArkG1>) -> Vec<Self::G1>;
-    fn ark_g1_to_projective(g: &Self::ArkG1) -> Self::G1Projective;
-    fn ark_g1_from_projective(g: Self::G1Projective) -> Self::ArkG1;
-
-    /// Sums `bases` over each index set with batched affine additions.
-    fn batch_g1_additions_multi_affine(
-        bases: &[Self::G1Affine],
-        indices_sets: &[Vec<usize>],
-    ) -> Vec<Self::G1Affine>;
-
-    fn serialize_proof(proof: &ArkProof<Self>) -> Result<Vec<u8>, SerializationError>;
-    fn deserialize_proof<R: Read>(reader: R) -> Result<ArkProof<Self>, SerializationError>;
 }
 
 /// Size of the largest proof with `rounds` reduce rounds, from the
@@ -158,7 +198,7 @@ macro_rules! impl_dory_curve {
         use dory::primitives::arithmetic::DoryRoutines;
         use rayon::prelude::*;
 
-        use crate::curve::{max_proof_bytes, DoryCurve, Sealed};
+        use crate::curve::{max_proof_bytes, DoryCurve, Private, Sealed};
         use crate::routines::{JoltG1Routines, JoltG2Routines};
         use crate::types::MAX_SERIALIZED_PROOF_ROUNDS;
 
@@ -188,8 +228,6 @@ macro_rules! impl_dory_curve {
             );
         };
 
-        impl Sealed for Curve {}
-
         impl DoryCurve for Curve {
             type ArkFr = ArkFr;
             type ArkG1 = ArkG1;
@@ -208,8 +246,10 @@ macro_rules! impl_dory_curve {
             const G1_BYTES: usize = $g1_bytes;
             const G2_BYTES: usize = $g2_bytes;
             const GT_BYTES: usize = $gt_bytes;
+        }
 
-            fn load_or_generate_setup(max_log_n: usize) -> ArkworksProverSetup {
+        impl Sealed for Curve {
+            fn load_or_generate_setup(max_log_n: usize, _: Private) -> ArkworksProverSetup {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     ArkworksProverSetup::new_from_urs(max_log_n)
@@ -456,10 +496,79 @@ mod bls12_381 {
         ArkDoryProof, ArkFr, ArkG1, ArkG2, ArkGT, ArkworksProverSetup, ArkworksVerifierSetup,
         G1Routines, G2Routines, BLS12_381 as Engine,
     };
-    use jolt_crypto::ec::bls12_381::batch_addition::batch_g1_additions_multi_affine;
-    use jolt_crypto::ec::bls12_381::glv::{g1 as glv_g1, g2 as glv_g2};
+    use jolt_crypto::ec::bls12_381::batch_addition;
     use jolt_crypto::{Bls12381 as Curve, Bls12381G1 as JoltG1, Bls12381GT as JoltGT};
     use jolt_field::Bls12381Fr as JoltFr;
+
+    // jolt-crypto's BLS12-381 vector updates and batch addition return
+    // `Result`s for mismatched lengths and out-of-range indices. These
+    // adapters give them BN254's infallible signatures so `impl_dory_curve!`
+    // stays uniform. Their callers rule out both errors first: the
+    // `DoryRoutines` impls assert equal lengths, and `streaming.rs` only
+    // collects column indices below the base-prefix length.
+    fn batch_g1_additions_multi_affine(
+        bases: &[G1Affine],
+        indices_sets: &[Vec<usize>],
+    ) -> Vec<G1Affine> {
+        match batch_addition::batch_g1_additions_multi_affine(bases, indices_sets) {
+            Ok(sums) => sums,
+            Err(err) => unreachable!("precondition checked by caller: {err}"),
+        }
+    }
+
+    mod glv_g1 {
+        use ark_bls12_381::{Fr, G1Projective};
+        use jolt_crypto::ec::bls12_381::glv::g1;
+
+        pub(super) use g1::fixed_base_vector_msm_g1;
+
+        pub(super) fn vector_add_scalar_mul_g1_online(
+            v: &mut [G1Projective],
+            generators: &[G1Projective],
+            scalar: Fr,
+        ) {
+            if let Err(err) = g1::vector_add_scalar_mul_g1_online(v, generators, scalar) {
+                unreachable!("precondition checked by caller: {err}");
+            }
+        }
+
+        pub(super) fn vector_scalar_mul_add_gamma_g1_online(
+            v: &mut [G1Projective],
+            scalar: Fr,
+            gamma: &[G1Projective],
+        ) {
+            if let Err(err) = g1::vector_scalar_mul_add_gamma_g1_online(v, scalar, gamma) {
+                unreachable!("precondition checked by caller: {err}");
+            }
+        }
+    }
+
+    mod glv_g2 {
+        use ark_bls12_381::{Fr, G2Projective};
+        use jolt_crypto::ec::bls12_381::glv::g2;
+
+        pub(super) use g2::glv_four_scalar_mul_online;
+
+        pub(super) fn vector_add_scalar_mul_g2_online(
+            v: &mut [G2Projective],
+            generators: &[G2Projective],
+            scalar: Fr,
+        ) {
+            if let Err(err) = g2::vector_add_scalar_mul_g2_online(v, generators, scalar) {
+                unreachable!("precondition checked by caller: {err}");
+            }
+        }
+
+        pub(super) fn vector_scalar_mul_add_gamma_g2_online(
+            v: &mut [G2Projective],
+            scalar: Fr,
+            gamma: &[G2Projective],
+        ) {
+            if let Err(err) = g2::vector_scalar_mul_add_gamma_g2_online(v, scalar, gamma) {
+                unreachable!("precondition checked by caller: {err}");
+            }
+        }
+    }
 
     // BN254's 512 KiB cap scaled by the GT width ratio 576 / 384, the
     // element that dominates every round.
