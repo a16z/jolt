@@ -17,8 +17,15 @@
 
 #[cfg(feature = "binary")]
 use jolt_field::CanonicalBytes;
-#[cfg(any(feature = "solinas", feature = "bn254", feature = "binary"))]
+#[cfg(any(
+    feature = "solinas",
+    feature = "bn254",
+    feature = "bls12-381",
+    feature = "binary"
+))]
 use jolt_field::CanonicalEncoding;
+#[cfg(feature = "bls12-381")]
+use jolt_field::{Bls12381Fq, Bls12381Fr};
 #[cfg(feature = "solinas")]
 use jolt_field::{
     Ext2, ExtField, Fp128, Fp32, Fp64, FpExt4, FpExt8, Prime128Offset275, Prime24Offset3,
@@ -91,6 +98,14 @@ mod sealed {
 /// cap allows at most 299,593 < 2^19 elements, so the whole message has
 /// TV < 2^-177, within the 2^-161 budget; the width would meet the budget up
 /// to 2^35 elements.
+///
+/// # BLS12-381 (`bls12-381`)
+///
+/// `Bls12381Fr` reduces 56 bytes per element and `Bls12381Fq` reduces 72
+/// bytes per element. Both widths are whole words. The respective moduli
+/// have 255 and 381 bits, leaving 193 and 195 bits of slack. By the same TV
+/// bound as BN254, even a message of 2^19 elements has TV below 2^-176
+/// for either field.
 ///
 /// # Binary fields (`binary`)
 ///
@@ -323,13 +338,9 @@ extension_codec!(FpExt4, 4);
 #[cfg(feature = "solinas")]
 extension_codec!(FpExt8, 8);
 
-/// Bytes per BN254 element in every message: seven words.
-#[cfg(feature = "bn254")]
-const BN254_ELEMENT_BYTES: usize = 56;
-
-#[cfg(feature = "bn254")]
+#[cfg(any(feature = "bn254", feature = "bls12-381"))]
 macro_rules! reduction_codec {
-    ($($field:ident),+ $(,)?) => {$(
+    ($($field:ident => $width:literal),+ $(,)?) => {$(
         impl Sealed for $field {}
 
         impl ChallengeCodec for $field {
@@ -337,11 +348,11 @@ macro_rules! reduction_codec {
                 ChallengeSetSize::from_limbs(<Self as CanonicalEncoding>::CHALLENGE_SET_LIMBS);
 
             fn challenge_bytes(len: usize) -> Option<usize> {
-                len.checked_mul(BN254_ELEMENT_BYTES)
+                len.checked_mul($width)
             }
 
             fn decode_challenge(bytes: &[u8]) -> Option<Self> {
-                (bytes.len() == BN254_ELEMENT_BYTES).then(|| Self::from_bytes_le_reduced(bytes))
+                (bytes.len() == $width).then(|| Self::from_bytes_le_reduced(bytes))
             }
 
             fn decode_challenges(bytes: &[u8], len: usize) -> Option<Vec<Self>> {
@@ -349,7 +360,7 @@ macro_rules! reduction_codec {
                     return None;
                 }
                 let mut result = Vec::with_capacity(len);
-                for chunk in bytes.chunks_exact(BN254_ELEMENT_BYTES) {
+                for chunk in bytes.chunks_exact($width) {
                     result.push(Self::from_bytes_le_reduced(chunk));
                 }
                 Some(result)
@@ -359,7 +370,10 @@ macro_rules! reduction_codec {
 }
 
 #[cfg(feature = "bn254")]
-reduction_codec!(Fr, Fq);
+reduction_codec!(Fr => 56, Fq => 56);
+
+#[cfg(feature = "bls12-381")]
+reduction_codec!(Bls12381Fr => 56, Bls12381Fq => 72);
 
 // F8/F64/F128 checked decoding wraps the entire little-endian integer;
 // F192 checked decoding accepts every 24-byte tuple of three F64 coordinates.
