@@ -139,7 +139,7 @@ mod tests {
     use rand_core::SeedableRng;
 
     #[test]
-    fn suffix_sums_match_dense_boolean_tables() {
+    fn prefix_and_suffix_sums_match_dense_boolean_tables() {
         let mut rng = ChaCha20Rng::seed_from_u64(849);
         for bits in 0..9 {
             for kind in 0..3 {
@@ -150,13 +150,17 @@ mod tests {
                         _ => Fr::random(&mut rng),
                     })
                     .collect();
-                let table: Vec<Fr> = EqPolynomial::evals(&point, None);
-                for index in 0..table.len() {
+                let table = EqPolynomial::new(point.clone()).evaluations();
+                let mut prefix = Fr::zero();
+                for (index, &weight) in table.iter().enumerate() {
+                    assert_eq!(EqPolynomial::prefix_sum(&point, index), prefix);
                     assert_eq!(
                         EqPolynomial::suffix_sum(&point, index),
                         table[index..].iter().copied().sum::<Fr>()
                     );
+                    prefix += weight;
                 }
+                assert_eq!(EqPolynomial::prefix_sum(&point, table.len()), prefix);
                 assert_eq!(EqPolynomial::suffix_sum(&point, table.len()), Fr::zero());
             }
         }

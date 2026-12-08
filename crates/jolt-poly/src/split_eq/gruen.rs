@@ -1,3 +1,5 @@
+#[cfg(feature = "parallel")]
+use super::PAR_FACTOR_MIN_VARS;
 use crate::eq::alloc::{check_layout, domain_len, EqAlloc, Global};
 use crate::{BindingOrder, EqPolynomial, PointLike, Polynomial, HIGH_TO_LOW};
 use jolt_field::Field;
@@ -98,7 +100,11 @@ impl<F: Field> GruenSplitEqPolynomial<F> {
             }
         };
         #[cfg(feature = "parallel")]
-        let (e_out_vec, e_in_vec) = rayon::join(|| allocate(out_point), || allocate(in_point));
+        let (e_out_vec, e_in_vec) = if out_point.len().max(in_point.len()) >= PAR_FACTOR_MIN_VARS {
+            rayon::join(|| allocate(out_point), || allocate(in_point))
+        } else {
+            (allocate(out_point), allocate(in_point))
+        };
         #[cfg(not(feature = "parallel"))]
         let (e_out_vec, e_in_vec) = (allocate(out_point), allocate(in_point));
         Ok(Self {
