@@ -6,6 +6,7 @@ use ark_std::{cfg_iter, cfg_iter_mut};
 use rayon::prelude::*;
 
 use super::scalar::radix_digits;
+use crate::ec::bls12_381::{check_lengths, Bls12381RoutineError};
 
 // For the twist factor xi = 1 + u, the projective multipliers are
 // xi^((1-p)/3) and xi^((1-p)/2). Conjugate Z as well as X and Y.
@@ -167,15 +168,19 @@ impl JointSchedule {
         }
     }
 
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "every table index is a four-bit mask"
-    )]
     fn mul(&self, point: &G2Projective) -> G2Projective {
         let mut table = [G2Projective::ZERO; 16];
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "Basis discriminants are four-bit masks below the table length 16"
+        )]
         if self.active & Basis::Point as u8 != 0 {
             table[Basis::Point as usize] = *point;
         }
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "Basis discriminants are four-bit masks below the table length 16"
+        )]
         if self.active & Basis::PsiSquared as u8 != 0 {
             table[Basis::PsiSquared as usize] = psi_squared(point);
         }
@@ -183,13 +188,25 @@ impl JointSchedule {
         let neg_psi_cubed_active = self.active & Basis::NegPsiCubed as u8 != 0;
         if neg_psi || neg_psi_cubed_active {
             let (y, z) = odd_frobenius_yz(point);
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "Basis discriminants are four-bit masks below the table length 16"
+            )]
             if neg_psi {
                 table[Basis::NegPsi as usize] = G2Projective::new_unchecked(psi_x(point.x), -y, z);
             }
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "Basis discriminants are four-bit masks below the table length 16"
+            )]
             if neg_psi_cubed_active {
                 table[Basis::NegPsiCubed as usize] = neg_psi_cubed(point.x, y, z);
             }
         }
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "combination masks, prefixes and their isolated bits are four-bit masks below the table length 16"
+        )]
         for combination in &self.combinations {
             let mut sum = table[usize::from(combination.prefix)];
             let mut remaining = combination.remaining;
@@ -204,6 +221,10 @@ impl JointSchedule {
         let mut sum = G2Projective::ZERO;
         for &mask in &self.masks {
             let _ = sum.double_in_place();
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "digit-column masks are four-bit masks below the table length 16"
+            )]
             if mask != 0 {
                 sum += table[usize::from(mask)];
             }
@@ -218,32 +239,40 @@ pub fn glv_four_scalar_mul_online(scalar: Fr, points: &[G2Projective]) -> Vec<G2
     cfg_iter!(points).map(|point| scalar.mul(point)).collect()
 }
 
-/// Adds `scalar * generators[i]` to each `v[i]`. The slices must have equal lengths.
+/// Adds `scalar * generators[i]` to each `v[i]`.
+///
+/// Returns [`Bls12381RoutineError::LengthMismatch`] and leaves `v` unchanged
+/// when the slices have different lengths.
 pub fn vector_add_scalar_mul_g2_online(
     v: &mut [G2Projective],
     generators: &[G2Projective],
     scalar: Fr,
-) {
-    assert_eq!(v.len(), generators.len());
+) -> Result<(), Bls12381RoutineError> {
+    check_lengths(v.len(), generators.len())?;
     let scalar = JointScalar::new(scalar);
     cfg_iter_mut!(v)
         .zip(cfg_iter!(generators))
         .for_each(|(v, base)| {
             *v += scalar.mul(base);
         });
+    Ok(())
 }
 
-/// Replaces each `v[i]` with `scalar * v[i] + gamma[i]`. The slices must have equal lengths.
+/// Replaces each `v[i]` with `scalar * v[i] + gamma[i]`.
+///
+/// Returns [`Bls12381RoutineError::LengthMismatch`] and leaves `v` unchanged
+/// when the slices have different lengths.
 pub fn vector_scalar_mul_add_gamma_g2_online(
     v: &mut [G2Projective],
     scalar: Fr,
     gamma: &[G2Projective],
-) {
-    assert_eq!(v.len(), gamma.len());
+) -> Result<(), Bls12381RoutineError> {
+    check_lengths(v.len(), gamma.len())?;
     let scalar = JointScalar::new(scalar);
     cfg_iter_mut!(v)
         .zip(cfg_iter!(gamma))
         .for_each(|(v, &gamma)| {
             *v = scalar.mul(v) + gamma;
         });
+    Ok(())
 }

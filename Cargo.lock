@@ -3534,6 +3534,7 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4252,6 +4253,7 @@ dependencies = [
 name = "jolt-zk"
 version = "0.1.0"
 dependencies = [
+ "jolt-claim-expr",
  "jolt-claims",
  "jolt-crypto",
  "jolt-field",
@@ -4264,7 +4266,9 @@ dependencies = [
  "rand_core 0.6.4",
  "rayon",
  "serde",
+ "spongefish",
  "thiserror 2.0.21",
+ "zeroize",
 ]
 
 [[package]]

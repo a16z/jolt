@@ -135,11 +135,7 @@ impl UnbatchedRelation {
             })
     }
 
-    pub fn folded_output<F: Ring>(&self) -> JoltExpr<F> {
-        self.folded_output_factored().expand()
-    }
-
-    pub(crate) fn folded_output_factored<F: Ring>(&self) -> JoltFactoredExpr<F> {
+    pub fn folded_output<F: Ring>(&self) -> JoltFactoredExpr<F> {
         let gamma: JoltExpr<F> = challenge(self.gamma);
         self.claims
             .iter()

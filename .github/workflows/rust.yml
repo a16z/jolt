@@ -152,6 +152,10 @@ jobs:
       # library without the dev-dependency on jolt-prover.
       - name: cargo clippy verifier-only sumcheck and BlindFold
         run: cargo clippy -p jolt-sumcheck -p jolt-zk --all-targets
+      # jolt-zk's `test-support` (uncommitted pads for other crates' tests of
+      # the masked channel) is enabled by no workspace crate.
+      - name: cargo clippy -p jolt-zk --features test-support
+        run: cargo clippy -p jolt-zk --all-targets --features test-support
       - name: cargo clippy -p jolt-verifier --lib
         run: cargo clippy -p jolt-verifier --lib
       - name: Check the verifier graph leaves out the prover's grinding
@@ -264,6 +268,12 @@ jobs:
           --features host,field-inline
           --
           -D warnings
+      # No workspace crate enables jolt-crypto's bls12-381 feature, so the
+      # workspace-wide invocations above never build the BLS12-381 code.
+      - name: cargo clippy -p jolt-crypto --features bls12-381
+        run: cargo clippy -p jolt-crypto --all-targets --features bls12-381 -- -D warnings
+      - name: cargo clippy -p jolt-crypto --no-default-features --features bls12-381
+        run: cargo clippy -p jolt-crypto --all-targets --no-default-features --features bls12-381 -- -D warnings
 
   machete:
     runs-on: ubuntu-latest
@@ -1096,6 +1106,9 @@ jobs:
       - name: Test jolt-zk with its prover
         if: matrix.shard == 0
         run: cargo nextest run -p jolt-zk --features prover --cargo-quiet
+      - name: Test jolt-zk with prover and parallel
+        if: matrix.shard == 0
+        run: cargo nextest run -p jolt-zk --features prover,parallel --cargo-quiet
       - name: Test jolt-poly and jolt-sumcheck with binary fields
         if: matrix.shard == 0
         run: cargo nextest run -p jolt-poly -p jolt-sumcheck --features jolt-poly/binary,jolt-sumcheck/binary,jolt-sumcheck/prover --cargo-quiet

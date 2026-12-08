@@ -1,94 +1,79 @@
 //! Affine tree reductions using Montgomery batch inversion at each level.
 
-use ark_bls12_381::{Fq, G1Affine, G1Projective};
-use ark_ec::CurveGroup;
-#[cfg(feature = "parallel")]
-use ark_ff::fields::serial_batch_inversion_and_mul;
+use ark_bls12_381::{Fq, G1Affine};
 use ark_ff::{batch_inversion, AdditiveGroup, Field, Zero};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
-/// Sums the affine points selected by `indices`. Each index must be in bounds.
-/// Repeated indices and identity points are supported.
-#[expect(clippy::indexing_slicing, reason = "base indices must be in bounds")]
-pub fn batch_g1_additions(bases: &[G1Affine], indices: &[usize]) -> G1Affine {
-    match indices {
-        [] => G1Affine::identity(),
-        &[index] => bases[index],
-        _ => reduce(bases, &[indices])
-            .pop()
-            .unwrap_or_else(G1Affine::identity),
-    }
-}
-
-/// Sums the selected projective points once per index set, in input order.
-/// Each index must be in bounds. An empty set produces the identity.
-pub fn batch_g1_additions_multi(
-    bases: &[G1Projective],
-    indices_sets: &[Vec<usize>],
-) -> Vec<G1Projective> {
-    if indices_sets.is_empty() {
-        return Vec::new();
-    }
-    let affines = G1Projective::normalize_batch(bases);
-    batch_g1_additions_multi_affine(&affines, indices_sets)
-        .into_iter()
-        .map(G1Projective::from)
-        .collect()
-}
+pub use super::Bls12381RoutineError;
 
 /// Sums the selected affine points once per index set, in input order.
-/// Each index must be in bounds. An empty set produces the identity.
+/// An empty set produces the identity.
+///
+/// Returns [`Bls12381RoutineError::IndexOutOfBounds`] for the first index past
+/// the end of `bases`.
 pub fn batch_g1_additions_multi_affine(
     bases: &[G1Affine],
     indices_sets: &[Vec<usize>],
-) -> Vec<G1Affine> {
-    reduce(bases, indices_sets)
+) -> Result<Vec<G1Affine>, Bls12381RoutineError> {
+    check_indices(bases.len(), indices_sets.iter().flatten())?;
+    Ok(reduce(bases, indices_sets))
 }
 
-#[expect(
-    clippy::indexing_slicing,
-    reason = "reduction reads and writes stay within each original segment"
-)]
-fn reduce(bases: &[G1Affine], indices_sets: &[impl AsRef<[usize]> + Sync]) -> Vec<G1Affine> {
+fn check_indices<'a>(
+    bases_len: usize,
+    indices: impl IntoIterator<Item = &'a usize>,
+) -> Result<(), Bls12381RoutineError> {
+    match indices.into_iter().find(|&&index| index >= bases_len) {
+        Some(&index) => Err(Bls12381RoutineError::IndexOutOfBounds { index, bases_len }),
+        None => Ok(()),
+    }
+}
+
+fn reduce(bases: &[G1Affine], indices_sets: &[Vec<usize>]) -> Vec<G1Affine> {
     let mut total = 0;
     let mut sets: Vec<_> = indices_sets
         .iter()
         .map(|indices| {
             let start = total;
-            total += indices.as_ref().len();
+            total += indices.len();
             start..total
         })
         .collect();
-    let indices = indices_sets.iter().flat_map(|set| set.as_ref()).copied();
+    let indices = indices_sets.iter().flatten().copied();
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "batch_g1_additions_multi_affine runs check_indices on every index before calling reduce"
+    )]
+    let gather = |index: usize| bases[index];
     let mut points = Vec::with_capacity(total);
     #[cfg(feature = "parallel")]
-    if total >= 2048 && sets.len() > 1 {
+    if total >= 2048 {
         // Indexed collection writes directly into disjoint ranges of the flat point buffer.
         let mut flat_indices = Vec::with_capacity(total);
         flat_indices.extend(indices);
         flat_indices
             .into_par_iter()
             .with_min_len(512)
-            .map(|index| bases[index])
+            .map(gather)
             .collect_into_vec(&mut points);
     } else {
-        points.extend(indices.map(|index| bases[index]));
+        points.extend(indices.map(gather));
     }
     #[cfg(not(feature = "parallel"))]
-    points.extend(indices.map(|index| bases[index]));
+    points.extend(indices.map(gather));
 
-    #[cfg(feature = "parallel")]
-    if let [set] = sets.as_mut_slice() {
-        reduce_wide_levels(&mut points);
-        set.end = points.len();
-    }
     let mut denominators = Vec::with_capacity(points.len() / 2);
 
     loop {
         denominators.clear();
         for set in &sets {
-            for &[a, b] in points[set.clone()].as_chunks::<2>().0 {
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "every set lies within points: the gather sizes points to cover all sets and each level only lowers set.end"
+            )]
+            let segment = &points[set.clone()];
+            for &[a, b] in segment.as_chunks::<2>().0 {
                 denominators.push(denominator(a, b));
             }
         }
@@ -98,6 +83,10 @@ fn reduce(bases: &[G1Affine], indices_sets: &[impl AsRef<[usize]> + Sync]) -> Ve
         batch_inversion(&mut denominators);
 
         let mut inverses = denominators.iter().copied();
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "read advances by 2 from set.start while write advances by 1 within set, and odd tails stay inside set"
+        )]
         for set in &mut sets {
             let mut write = set.start;
             for (read, inverse) in set
@@ -121,48 +110,15 @@ fn reduce(bases: &[G1Affine], indices_sets: &[impl AsRef<[usize]> + Sync]) -> Ve
             if set.is_empty() {
                 G1Affine::identity()
             } else {
-                points[set.start]
+                #[expect(
+                    clippy::indexing_slicing,
+                    reason = "a non-empty set lies within points, so set.start indexes its reduced sum"
+                )]
+                let sum = points[set.start];
+                sum
             }
         })
         .collect()
-}
-
-#[cfg(feature = "parallel")]
-#[expect(
-    clippy::indexing_slicing,
-    reason = "both scratch buffers start large enough for the first level and each next level has fewer pairs"
-)]
-fn reduce_wide_levels(points: &mut Vec<G1Affine>) {
-    const PAIRS_PER_CHUNK: usize = 512;
-    const MIN_PARALLEL_PAIRS: usize = 2 * PAIRS_PER_CHUNK;
-
-    if points.len() / 2 < MIN_PARALLEL_PAIRS {
-        return;
-    }
-    let mut next = vec![G1Affine::identity(); points.len().div_ceil(2)];
-    let mut denominators = vec![Fq::ZERO; points.len() / 2];
-    while points.len() / 2 >= MIN_PARALLEL_PAIRS {
-        let (pairs, tail) = points.as_chunks::<2>();
-        let pair_count = pairs.len();
-        // Each worker can invert its own block and write disjoint outputs.
-        // The second point buffer keeps these writes clear of unread pairs.
-        pairs
-            .par_chunks(PAIRS_PER_CHUNK)
-            .zip(denominators[..pair_count].par_chunks_mut(PAIRS_PER_CHUNK))
-            .zip(next[..pair_count].par_chunks_mut(PAIRS_PER_CHUNK))
-            .for_each(|((pairs, inverses), sums)| {
-                for (&[a, b], inverse) in pairs.iter().zip(&mut *inverses) {
-                    *inverse = denominator(a, b);
-                }
-                serial_batch_inversion_and_mul(inverses, &Fq::ONE);
-                for ((&[a, b], &inverse), sum) in pairs.iter().zip(&*inverses).zip(sums) {
-                    *sum = add_affine(a, b, inverse);
-                }
-            });
-        next.truncate(pair_count);
-        next.extend_from_slice(tail);
-        std::mem::swap(points, &mut next);
-    }
 }
 
 fn denominator(a: G1Affine, b: G1Affine) -> Fq {

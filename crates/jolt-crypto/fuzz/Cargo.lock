@@ -441,6 +441,7 @@ dependencies = [
  "rand_core",
  "rayon",
  "serde",
+ "thiserror",
 ]
 
 [[package]]

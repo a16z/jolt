@@ -833,6 +833,7 @@ dependencies = [
 name = "jolt-zk"
 version = "0.1.0"
 dependencies = [
+ "jolt-claim-expr",
  "jolt-claims",
  "jolt-crypto",
  "jolt-field",
@@ -843,7 +844,9 @@ dependencies = [
  "jolt-utils",
  "rand_core",
  "serde",
+ "spongefish",
  "thiserror",
+ "zeroize",
 ]
 
 [[package]]

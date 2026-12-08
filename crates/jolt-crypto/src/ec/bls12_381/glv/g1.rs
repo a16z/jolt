@@ -7,6 +7,7 @@ use ark_std::{cfg_iter, Zero};
 use rayon::prelude::*;
 
 use super::scalar::g1_digits;
+use crate::ec::bls12_381::{check_lengths, Bls12381RoutineError};
 
 const NAF_WIDTH: u32 = 4;
 const NAF_ODD_MULTIPLES: usize = 1 << (NAF_WIDTH - 2);
@@ -50,7 +51,6 @@ fn naf_digit(value: &mut u128, width: u32) -> i8 {
     digit
 }
 
-// Share the joint width-4 NAF schedule across all bases in a Dory round.
 struct JointScalar {
     steps: Vec<(u32, i8, i8)>,
 }
@@ -108,10 +108,10 @@ impl JointScalar {
         sum
     }
 
-    fn add_digit(sum: &mut G1Projective, table: &[G1Projective], digit: i8) {
+    fn add_digit(sum: &mut G1Projective, table: &[G1Projective; NAF_ODD_MULTIPLES], digit: i8) {
         #[expect(
             clippy::indexing_slicing,
-            reason = "the schedule selects a table that contains every nonzero digit's odd multiple"
+            reason = "width-NAF_WIDTH NAF digits are odd with |digit| < 2^(NAF_WIDTH - 1), so |digit| / 2 < NAF_ODD_MULTIPLES"
         )]
         if digit != 0 {
             let point = table[usize::from(digit.unsigned_abs()) / 2];
@@ -120,9 +120,12 @@ impl JointScalar {
     }
 }
 
-// Single-thread costs measured on an Apple M4 Max, in units of about 25 ns:
-// Jacobian doubling, mixed addition, projective addition, and the odd-multiple
-// table. They pick between the table-free chain and the width-4 window.
+// Single-thread costs in units of about 25 ns. The first four were measured on
+// an Apple M4 Max: Jacobian doubling, mixed addition, projective addition, and
+// the odd-multiple table. ENDO_TABLE_COST, the extra cost of mapping the four
+// odd multiples through the endomorphism for the joint window, is an estimate,
+// not a measurement. The costs pick between the table-free chain and the
+// width-4 window.
 const DOUBLE_COST: usize = 8;
 const MIXED_ADD_COST: usize = 12;
 const ADD_COST: usize = 17;
@@ -160,7 +163,7 @@ struct AdditionChain {
 }
 
 impl AdditionChain {
-    fn new(digits: [u128; 2], signed: bool) -> Option<(Self, usize)> {
+    fn new(digits: [u128; 2], signed: bool) -> (Self, usize) {
         let [mut low, mut high] = digits;
         let mut bit = 0;
         let mut addends = Vec::new();
@@ -187,7 +190,9 @@ impl AdditionChain {
             .iter()
             .any(|(_, addend)| matches!(addend.basis, Basis::NegEndomorphism));
         let mut addends = addends.into_iter().rev();
-        let (highest, first) = addends.next()?;
+        let Some((highest, first)) = addends.next() else {
+            unreachable!("nonzero G1 decomposition must produce at least one recoded addend");
+        };
         let mut previous = highest;
         let steps: Vec<_> = addends
             .map(|(bit, addend)| {
@@ -203,10 +208,18 @@ impl AdditionChain {
             trailing_doublings: previous,
             uses_endomorphism,
         };
-        Some((chain, cost))
+        (chain, cost)
     }
 
     fn mul(&self, point: G1Projective) -> G1Projective {
+        #[inline]
+        fn double_n(mut point: G1Projective, count: u32) -> G1Projective {
+            for _ in 0..count {
+                let _ = point.double_in_place();
+            }
+            point
+        }
+
         if point.is_zero() {
             return point;
         }
@@ -233,19 +246,12 @@ impl AdditionChain {
         };
         let mut sum = G1Projective::from(addend(self.first));
         for &(doublings, next) in &self.steps {
-            double_n(&mut sum, doublings);
+            sum = double_n(sum, doublings);
             sum += addend(next);
         }
-        double_n(&mut sum, self.trailing_doublings);
+        sum = double_n(sum, self.trailing_doublings);
         sum.z *= point.z;
         sum
-    }
-}
-
-#[inline]
-fn double_n(point: &mut G1Projective, count: u32) {
-    for _ in 0..count {
-        let _ = point.double_in_place();
     }
 }
 
@@ -259,12 +265,11 @@ enum OnlineScalar {
 impl OnlineScalar {
     fn new(scalar: Fr) -> Self {
         let digits = g1_digits(scalar);
-        let (Some((binary, binary_cost)), Some((signed, signed_cost))) = (
-            AdditionChain::new(digits, false),
-            AdditionChain::new(digits, true),
-        ) else {
+        if digits == [0, 0] {
             return Self::Zero;
-        };
+        }
+        let (binary, binary_cost) = AdditionChain::new(digits, false);
+        let (signed, signed_cost) = AdditionChain::new(digits, true);
         let (chain, chain_cost) = if binary_cost <= signed_cost {
             (binary, binary_cost)
         } else {
@@ -322,8 +327,8 @@ fn add_projective(a: &G1Projective, b: &G1Projective) -> G1Projective {
             G1Projective::zero()
         };
     }
-    // Jacobian addition with Z3 = Z1*Z2*H. This scale also removes four
-    // doublings from the X and Y formulas used by add-2007-bl.
+    // Jacobian addition with Z3 = Z1*Z2*H. Relative to the fork's add-2007-bl,
+    // this scale removes three doublings from the X and Y formulas and one from Z.
     let h = u2 - u1;
     let h_squared = h.square();
     let j = -h * h_squared;
@@ -342,8 +347,9 @@ fn update_vectors(
 ) {
     #[cfg(feature = "parallel")]
     let pairs = {
-        // Short chunks keep the last chunk on a slow core short; on macpro
-        // 64 per thread measured best for sparse scalars at 16,384 points.
+        // Short chunks keep the last chunk on a slow core short; on an Apple
+        // M4 Max with 16 Rayon threads, 64 chunks per thread measured best for
+        // sparse scalars at 16,384 points.
         let units = 64 * rayon::current_num_threads();
         let chunk = v.len().div_ceil(units).max(8);
         v.par_chunks_mut(chunk).zip(addends.par_chunks(chunk))
@@ -357,38 +363,46 @@ fn update_vectors(
     });
 }
 
-/// Adds `scalar * generators[i]` to each `v[i]`. The slices must have equal lengths.
+/// Adds `scalar * generators[i]` to each `v[i]`.
+///
+/// Returns [`Bls12381RoutineError::LengthMismatch`] and leaves `v` unchanged
+/// when the slices have different lengths.
 pub fn vector_add_scalar_mul_g1_online(
     v: &mut [G1Projective],
     generators: &[G1Projective],
     scalar: Fr,
-) {
-    assert_eq!(v.len(), generators.len());
+) -> Result<(), Bls12381RoutineError> {
+    check_lengths(v.len(), generators.len())?;
     if scalar == Fr::ONE {
         update_vectors(v, generators, |v, base| *v = add_projective(v, base));
-        return;
+        return Ok(());
     }
     let scalar = OnlineScalar::new(scalar);
     update_vectors(v, generators, |v, &base| {
         *v = add_projective(v, &scalar.mul(base));
     });
+    Ok(())
 }
 
-/// Replaces each `v[i]` with `scalar * v[i] + gamma[i]`. The slices must have equal lengths.
+/// Replaces each `v[i]` with `scalar * v[i] + gamma[i]`.
+///
+/// Returns [`Bls12381RoutineError::LengthMismatch`] and leaves `v` unchanged
+/// when the slices have different lengths.
 pub fn vector_scalar_mul_add_gamma_g1_online(
     v: &mut [G1Projective],
     scalar: Fr,
     gamma: &[G1Projective],
-) {
-    assert_eq!(v.len(), gamma.len());
+) -> Result<(), Bls12381RoutineError> {
+    check_lengths(v.len(), gamma.len())?;
     if scalar == Fr::ONE {
         update_vectors(v, gamma, |v, gamma| *v = add_projective(v, gamma));
-        return;
+        return Ok(());
     }
     let scalar = OnlineScalar::new(scalar);
     update_vectors(v, gamma, |v, gamma| {
         *v = add_projective(&scalar.mul(*v), gamma);
     });
+    Ok(())
 }
 
 const FIXED_WIDTH: u32 = 7;
@@ -462,7 +476,10 @@ impl FixedBase {
     }
 }
 
-/// Returns `base * scalars[i]` in input order, sharing the fixed-base table.
+/// Returns `base * scalars[i]` in input order.
+///
+/// When every scalar is equal, this computes one product and copies it. Otherwise
+/// all scalars share one table built from `base`, chosen by the input length.
 pub fn fixed_base_vector_msm_g1(base: &G1Projective, scalars: &[Fr]) -> Vec<G1Projective> {
     let Some((&first, rest)) = scalars.split_first() else {
         return Vec::new();

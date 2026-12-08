@@ -9,12 +9,8 @@ use crate::protocols::jolt::{
     JoltChallengeId, JoltDerivedId, JoltExpr, JoltFactoredExpr, JoltOpeningId, JoltRelationId,
     SpartanOuterPublic,
 };
-use std::collections::BTreeSet;
 
-use crate::{
-    derived, opening, referenced_openings, FactoredExpr, InputClaims, OutputClaims,
-    SymbolicSumcheck,
-};
+use crate::{derived, opening, FactoredExpr, InputClaims, OutputClaims, SymbolicSumcheck};
 
 /// Consumed Spartan outer remainder input: the uni-skip's reduced opening. The
 /// relation reads only this value (its output point comes from its own sumcheck
@@ -206,25 +202,13 @@ impl SymbolicSumcheck for OuterRemainder {
         opening(outer_uniskip_opening())
     }
 
-    fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
-        self.output_factored().expand()
-    }
-
-    fn output_factored<F: Ring>(&self) -> JoltFactoredExpr<F> {
+    fn output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
         let (az, bz) = self.output_factor_expressions();
         FactoredExpr::product(vec![
             derived(JoltDerivedId::from(SpartanOuterPublic::TauKernel)),
             az,
             bz,
         ])
-    }
-
-    /// The openings of `az` and `bz`, without expanding their product: each
-    /// expanded term is a distinct weight-indexed monomial with coefficient
-    /// one, so no term cancels and the product references exactly these.
-    fn expected_output_openings<F: Ring>(&self) -> BTreeSet<JoltOpeningId> {
-        let (az, bz) = self.output_factor_expressions::<F>();
-        referenced_openings([az, bz])
     }
 }
 
@@ -234,15 +218,6 @@ mod tests {
     use crate::protocols::jolt::JoltVirtualPolynomial;
     use jolt_field::Fr;
     use jolt_riscv::CIRCUIT_FLAGS;
-
-    #[test]
-    fn expected_output_openings_match_expanded_output() {
-        let relation = OuterRemainder::new(SpartanOuterDimensions::rv64(3));
-        assert_eq!(
-            relation.expected_output_openings::<Fr>(),
-            referenced_openings([relation.output_expression::<Fr>()])
-        );
-    }
 
     /// Pins the circuit-flag coverage of the outer-remainder output claims: every
     /// `CircuitFlags` variant has a field (a newly added flag missing its field
