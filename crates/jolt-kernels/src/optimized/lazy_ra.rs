@@ -628,15 +628,18 @@ pub(super) fn double_branches<F: JoltField>(
     factors: usize,
     challenge: F,
 ) -> Vec<Vec<F>> {
-    let one_minus = F::one() - challenge;
-    let double = |(column, table): (usize, Vec<F>)| -> Vec<F> {
+    let double = |(column, mut table): (usize, Vec<F>)| -> Vec<F> {
         if !column.is_multiple_of(factors) {
             return table;
         }
-        let mut next = Vec::with_capacity(table.len() * 2);
-        next.extend(table.iter().map(|value| one_minus * *value));
-        next.extend(table.iter().map(|value| challenge * *value));
-        next
+        let len = table.len();
+        table.reserve_exact(len);
+        for index in 0..len {
+            let high = challenge * table[index];
+            table[index] -= high;
+            table.push(high);
+        }
+        table
     };
     #[cfg(feature = "parallel")]
     {

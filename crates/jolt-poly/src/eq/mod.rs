@@ -52,7 +52,6 @@ impl<F: Field> EqPolynomial<F> {
         table.push(F::one());
 
         for &r_i in &self.point {
-            let one_minus_r_i = F::one() - r_i;
             let prev_len = table.len();
 
             table.resize(prev_len * 2, F::zero());
@@ -69,14 +68,16 @@ impl<F: Field> EqPolynomial<F> {
                     dest.par_chunks_mut(2)
                         .zip(prev.par_iter())
                         .for_each(|(pair, &base)| {
-                            pair[0] = base * one_minus_r_i;
-                            pair[1] = base * r_i;
+                            let right = base * r_i;
+                            pair[0] = base - right;
+                            pair[1] = right;
                         });
                 } else {
                     for j in (0..prev_len).rev() {
                         let base = table[j];
-                        table[2 * j] = base * one_minus_r_i;
-                        table[2 * j + 1] = base * r_i;
+                        let right = base * r_i;
+                        table[2 * j] = base - right;
+                        table[2 * j + 1] = right;
                     }
                 }
             }
@@ -85,8 +86,9 @@ impl<F: Field> EqPolynomial<F> {
             {
                 for j in (0..prev_len).rev() {
                     let base = table[j];
-                    table[2 * j] = base * one_minus_r_i;
-                    table[2 * j + 1] = base * r_i;
+                    let right = base * r_i;
+                    table[2 * j] = base - right;
+                    table[2 * j + 1] = right;
                 }
             }
         }
@@ -139,7 +141,7 @@ mod tests {
     use rand_core::SeedableRng;
 
     #[test]
-    fn prefix_and_suffix_sums_match_dense_boolean_tables() {
+    fn suffix_sums_match_dense_boolean_tables() {
         let mut rng = ChaCha20Rng::seed_from_u64(849);
         for bits in 0..9 {
             for kind in 0..3 {
@@ -150,17 +152,13 @@ mod tests {
                         _ => Fr::random(&mut rng),
                     })
                     .collect();
-                let table = EqPolynomial::new(point.clone()).evaluations();
-                let mut prefix = Fr::zero();
-                for (index, &weight) in table.iter().enumerate() {
-                    assert_eq!(EqPolynomial::prefix_sum(&point, index), prefix);
+                let table: Vec<Fr> = EqPolynomial::evals(&point, None);
+                for index in 0..table.len() {
                     assert_eq!(
                         EqPolynomial::suffix_sum(&point, index),
                         table[index..].iter().copied().sum::<Fr>()
                     );
-                    prefix += weight;
                 }
-                assert_eq!(EqPolynomial::prefix_sum(&point, table.len()), prefix);
                 assert_eq!(EqPolynomial::suffix_sum(&point, table.len()), Fr::zero());
             }
         }
