@@ -15,6 +15,8 @@ ml-dsa = "0.1.2"
 [dev-dependencies]
 hex.workspace = true
 rand = { workspace = true, features = ["std", "std_rng"] }
+serde.workspace = true
+serde_json = { workspace = true, features = ["std"] }
 
 [package.metadata.cargo-machete]
 ignored = ["jolt-inlines-keccak256", "jolt-inlines-ntt"]

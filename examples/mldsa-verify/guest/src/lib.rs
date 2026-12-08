@@ -1,5 +1,7 @@
-//! ML-DSA (FIPS 204) signature verification for all three parameter sets,
-//! run entirely in the guest, over two interchangeable backends:
+//! ML-DSA (FIPS 204) signature verification for all three parameter sets and
+//! every verification interface of the standard (ML-DSA.Verify with a context,
+//! HashML-DSA.Verify, ML-DSA.Verify_internal and external mu), run entirely in
+//! the guest over two interchangeable backends:
 //! [`Software`] (RustCrypto SHAKE and the Dilithium reference NTT) and
 //! [`Inlines`] (SHAKE over the Keccak-f[1600] inline, plus the NTT256 and
 //! pointwise-dot inlines). Sampling, decoding and hints are shared, so the
@@ -16,6 +18,9 @@ use jolt_inlines_ntt::{
     forward_ntt256, inverse_ntt256, pointwise_dot64x8, Ntt256Table, DEGREE as DOT_LANES,
     DOT8_PRODUCTS, NTT256_DEGREE as N,
 };
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha224, Sha256, Sha384, Sha512, Sha512_224, Sha512_256};
+use sha3::{Sha3_224, Sha3_256, Sha3_384, Sha3_512};
 use shake::{
     ExtendableOutput, Shake as SoftShake, Shake128 as SoftShake128, Shake256 as SoftShake256,
     ShakeReader as SoftShakeReader, Update, XofReader,
@@ -30,6 +35,122 @@ const SHAKE256_RATE: usize = 136;
 const MAX_W1_BYTES: usize = MAX_K * N * 4 / 8;
 
 static TABLE: Ntt256Table = Ntt256Table::new(Q as u32, 1753);
+
+/// The message input of one FIPS 204 verification algorithm.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum Message<'a> {
+    /// ML-DSA.Verify (Algorithm 3): `M' = 0 || |ctx| || ctx || msg`.
+    Pure { ctx: &'a [u8], msg: &'a [u8] },
+    /// HashML-DSA.Verify (Algorithm 5): `M' = 1 || |ctx| || ctx || OID ||
+    /// PH(msg)`, with `PH(msg)` computed in the guest.
+    PreHash {
+        ctx: &'a [u8],
+        hash: PreHash,
+        msg: &'a [u8],
+    },
+    /// ML-DSA.Verify_internal (Algorithm 8) of an already formatted `M'`.
+    Internal(&'a [u8]),
+    /// Algorithm 8 with `mu = H(tr || M', 64)` supplied by the caller, who
+    /// thereby takes responsibility for binding `mu` to `pk` and the message.
+    ExternalMu(&'a [u8]),
+}
+
+/// The pre-hash functions FIPS 204 approves for HashML-DSA.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum PreHash {
+    Sha2_224,
+    Sha2_256,
+    Sha2_384,
+    Sha2_512,
+    Sha2_512_224,
+    Sha2_512_256,
+    Sha3_224,
+    Sha3_256,
+    Sha3_384,
+    Sha3_512,
+    /// SHAKE128 with 256-bit output.
+    Shake128,
+    /// SHAKE256 with 512-bit output.
+    Shake256,
+}
+
+impl PreHash {
+    /// DER encoding of the hash's OID, 2.16.840.1.101.3.4.2.x.
+    fn oid(self) -> [u8; 11] {
+        let arc = match self {
+            Self::Sha2_256 => 1,
+            Self::Sha2_384 => 2,
+            Self::Sha2_512 => 3,
+            Self::Sha2_224 => 4,
+            Self::Sha2_512_224 => 5,
+            Self::Sha2_512_256 => 6,
+            Self::Sha3_224 => 7,
+            Self::Sha3_256 => 8,
+            Self::Sha3_384 => 9,
+            Self::Sha3_512 => 10,
+            Self::Shake128 => 11,
+            Self::Shake256 => 12,
+        };
+        [
+            0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, arc,
+        ]
+    }
+
+    /// Writes `PH(msg)` to the front of `out` and returns its length.
+    fn digest<B: Backend>(self, msg: &[u8], out: &mut [u8; 64]) -> usize {
+        fn copy(out: &mut [u8; 64], digest: &[u8]) -> usize {
+            out[..digest.len()].copy_from_slice(digest);
+            digest.len()
+        }
+        match self {
+            Self::Sha2_224 => copy(out, &Sha224::digest(msg)),
+            Self::Sha2_256 => copy(out, &Sha256::digest(msg)),
+            Self::Sha2_384 => copy(out, &Sha384::digest(msg)),
+            Self::Sha2_512 => copy(out, &Sha512::digest(msg)),
+            Self::Sha2_512_224 => copy(out, &Sha512_224::digest(msg)),
+            Self::Sha2_512_256 => copy(out, &Sha512_256::digest(msg)),
+            Self::Sha3_224 => copy(out, &Sha3_224::digest(msg)),
+            Self::Sha3_256 => copy(out, &Sha3_256::digest(msg)),
+            Self::Sha3_384 => copy(out, &Sha3_384::digest(msg)),
+            Self::Sha3_512 => copy(out, &Sha3_512::digest(msg)),
+            Self::Shake128 => {
+                xof::<B::Shake128>(&[msg]).squeeze(&mut out[..32]);
+                32
+            }
+            Self::Shake256 => {
+                xof::<B::Shake256>(&[msg]).squeeze(out);
+                64
+            }
+        }
+    }
+}
+
+/// `mu` (FIPS 204 Algorithms 2/4 and 7 line 6) for `message` under `pk`, or
+/// `None` when a context exceeds 255 bytes or an external `mu` is not 64
+/// bytes, both of which make verification return false.
+fn message_representative<B: Backend>(pk: &[u8], message: &Message<'_>) -> Option<[u8; 64]> {
+    let tr = || h64::<B>(&[pk]);
+    match *message {
+        Message::Pure { ctx, msg } => {
+            let ctx_len = u8::try_from(ctx.len()).ok()?;
+            Some(h64::<B>(&[&tr(), &[0, ctx_len], ctx, msg]))
+        }
+        Message::PreHash { ctx, hash, msg } => {
+            let ctx_len = u8::try_from(ctx.len()).ok()?;
+            let mut digest = [0; 64];
+            let len = hash.digest::<B>(msg, &mut digest);
+            Some(h64::<B>(&[
+                &tr(),
+                &[1, ctx_len],
+                ctx,
+                &hash.oid(),
+                &digest[..len],
+            ]))
+        }
+        Message::Internal(m_prime) => Some(h64::<B>(&[&tr(), m_prime])),
+        Message::ExternalMu(mu) => mu.try_into().ok(),
+    }
+}
 
 /// FIPS 204 Table 1 parameters that verification uses.
 #[derive(Clone, Copy)]
@@ -597,10 +718,10 @@ fn decode_signature<'a>(params: &Params, sig: &'a [u8]) -> Option<Signature<'a>>
     })
 }
 
-/// ML-DSA.Verify (FIPS 204 Algorithm 3 with Algorithm 8) with an empty
-/// context. `A_hat` is generated one row at a time, so the working set is
-/// `l + 3` polynomials rather than the `k * l` matrix.
-fn verify<B: Backend>(params: &Params, pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+/// FIPS 204 verification of `sig` on `message` under `pk` (Algorithm 8 after
+/// the interface's `M'` formatting). `A_hat` is generated one row at a time,
+/// so the working set is `l + 3` polynomials rather than the `k * l` matrix.
+fn verify<B: Backend>(params: &Params, pk: &[u8], message: &Message<'_>, sig: &[u8]) -> bool {
     if pk.len() != params.pk_len() {
         return false;
     }
@@ -618,8 +739,10 @@ fn verify<B: Backend>(params: &Params, pk: &[u8], msg: &[u8], sig: &[u8]) -> boo
         end_cycle_tracking("decode_and_hash");
         return false;
     };
-    let tr = h64::<B>(&[pk]);
-    let mu = h64::<B>(&[&tr, &[0, 0], msg]);
+    let Some(mu) = message_representative::<B>(pk, message) else {
+        end_cycle_tracking("decode_and_hash");
+        return false;
+    };
     let c = sample_in_ball::<B>(c_tilde, params.tau);
     end_cycle_tracking("decode_and_hash");
 
@@ -703,17 +826,18 @@ fn verify<B: Backend>(params: &Params, pk: &[u8], msg: &[u8], sig: &[u8]) -> boo
     accepted
 }
 
-/// `pk`, `msg` and `sig` share the 16 KiB input region, which caps messages
-/// near 12.6 KB for ML-DSA-44, 10.5 KB for ML-DSA-65 and 9.1 KB for ML-DSA-87;
-/// longer inputs are refused on the host before the guest runs.
+/// `pk`, `message` and `sig` share the 16 KiB input region, which caps the
+/// message plus context near 12.6 KB for ML-DSA-44, 10.5 KB for ML-DSA-65 and
+/// 9.1 KB for ML-DSA-87 (every ACVP sigVer vector fits); longer inputs are
+/// refused on the host before the guest runs.
 #[jolt::provable(
     stack_size = 131_072,
     heap_size = 16_384,
     max_input_size = 16_384,
     max_trace_length = 16_777_216
 )]
-fn mldsa_verify_software(level: u8, pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
-    Params::from_level(level).is_some_and(|params| verify::<Software>(&params, pk, msg, sig))
+fn mldsa_verify_software(level: u8, pk: &[u8], message: Message<'_>, sig: &[u8]) -> bool {
+    Params::from_level(level).is_some_and(|params| verify::<Software>(&params, pk, &message, sig))
 }
 
 /// `mldsa_verify_software` with the inline backend; same input limits.
@@ -723,8 +847,8 @@ fn mldsa_verify_software(level: u8, pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
     max_input_size = 16_384,
     max_trace_length = 16_777_216
 )]
-fn mldsa_verify_inlines(level: u8, pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
-    Params::from_level(level).is_some_and(|params| verify::<Inlines>(&params, pk, msg, sig))
+fn mldsa_verify_inlines(level: u8, pk: &[u8], message: Message<'_>, sig: &[u8]) -> bool {
+    Params::from_level(level).is_some_and(|params| verify::<Inlines>(&params, pk, &message, sig))
 }
 
 #[cfg(test)]

@@ -4632,6 +4632,8 @@ dependencies = [
  "ml-dsa",
  "mldsa-verify-guest",
  "rand 0.8.7",
+ "serde",
+ "serde_json",
  "tracing",
  "tracing-subscriber",
 ]
@@ -4646,6 +4648,9 @@ dependencies = [
  "jolt-sdk",
  "ml-dsa",
  "rand 0.8.7",
+ "serde",
+ "sha2 0.11.1",
+ "sha3 0.12.0",
  "shake",
 ]
 

@@ -1,10 +1,15 @@
 use std::time::Instant;
 
+use guest::Message;
 use ml_dsa::signature::{Keypair, SignatureEncoding, Signer, Verifier};
 use ml_dsa::{MlDsa44, MlDsa65, MlDsa87, MlDsaParams, SigningKey};
 use tracing::info;
 
 const MESSAGE: &[u8] = b"jolt ml-dsa guest verification benchmark";
+const PURE: Message<'static> = Message::Pure {
+    ctx: &[],
+    msg: MESSAGE,
+};
 
 struct Vector {
     level: u8,
@@ -63,9 +68,9 @@ pub fn main() {
 
     for v in &vectors {
         for verify in [guest::mldsa_verify_software, guest::mldsa_verify_inlines] {
-            assert!(verify(v.level, &v.pk, MESSAGE, &v.sig));
+            assert!(verify(v.level, &v.pk, PURE, &v.sig));
             for sig in v.malformed() {
-                assert!(!verify(v.level, &v.pk, MESSAGE, &sig));
+                assert!(!verify(v.level, &v.pk, PURE, &sig));
             }
         }
     }
@@ -74,9 +79,9 @@ pub fn main() {
     let mut rows = Vec::new();
     for v in &vectors {
         info!("ML-DSA-{} software", v.level);
-        let software = guest::analyze_mldsa_verify_software(v.level, &v.pk, MESSAGE, &v.sig);
+        let software = guest::analyze_mldsa_verify_software(v.level, &v.pk, PURE, &v.sig);
         info!("ML-DSA-{} inlines", v.level);
-        let inlines = guest::analyze_mldsa_verify_inlines(v.level, &v.pk, MESSAGE, &v.sig);
+        let inlines = guest::analyze_mldsa_verify_inlines(v.level, &v.pk, PURE, &v.sig);
         rows.push((v.level, [software.trace_len(), inlines.trace_len()]));
     }
     println!("| Parameter set | Software cycles | Inline cycles | Saved | Speedup |");
@@ -104,14 +109,14 @@ pub fn main() {
         let verify = guest::build_verifier_mldsa_verify_inlines(verifier_preprocessing);
 
         let now = Instant::now();
-        let (output, proof, io) = prove(v.level, &v.pk, MESSAGE, &v.sig);
+        let (output, proof, io) = prove(v.level, &v.pk, PURE, &v.sig);
         info!(
             "ML-DSA-{level} inline prover runtime: {} s",
             now.elapsed().as_secs_f64()
         );
         assert!(output, "guest rejected a valid signature");
         let now = Instant::now();
-        verify(v.level, &v.pk, MESSAGE, &v.sig, output, io.panic, proof)
+        verify(v.level, &v.pk, PURE, &v.sig, output, io.panic, proof)
             .expect("proof verification failed");
         info!("verifier runtime: {} s", now.elapsed().as_secs_f64());
     }
