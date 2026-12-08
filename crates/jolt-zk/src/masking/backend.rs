@@ -7,7 +7,9 @@ use jolt_field::Field;
 use jolt_sumcheck::SumcheckError;
 #[cfg(feature = "masking-prover")]
 use jolt_transcript::ProverTranscript;
-use jolt_transcript::{ClaimMismatch, Encoding, FieldTranscript, Transcript, VerificationError};
+use jolt_transcript::{
+    CheckedTranscript, ClaimMismatch, Encoding, FieldTranscript, Transcript, VerificationError,
+};
 #[cfg(feature = "masking-prover")]
 use rand_core::{CryptoRng, RngCore};
 use thiserror::Error as ThisError;
@@ -183,11 +185,12 @@ pub trait ZkBackend<F> {
 
     /// Verifies `proof` of the residual relation over the pad commitment.
     /// Callers use [`verify`](Self::verify) to also check layout equality.
+    /// Requires a [`CheckedTranscript`].
     ///
     /// # Errors
     ///
     /// A rejected proof.
-    fn verify_residual<T: FieldTranscript<F>>(
+    fn verify_residual<T: FieldTranscript<F> + CheckedTranscript>(
         setup: &Self::Setup,
         relation: &ResidualRelation<F>,
         session: &FinishedMaskedSession<Self::PadCommitment>,
@@ -197,12 +200,37 @@ pub trait ZkBackend<F> {
     ) -> Result<(), ZkError>;
 
     /// Checks the layout and finishes `session` before verifying the residual proof.
+    /// Requires a [`CheckedTranscript`], so
+    /// [`ShapeTranscript`](jolt_transcript::ShapeTranscript) is rejected:
+    ///
+    /// ```compile_fail,E0277
+    /// use jolt_field::Field;
+    /// use jolt_transcript::{
+    ///     ChallengeCodec, DuplexSpongeInit, ShapeTranscript, UniformBytes,
+    /// };
+    /// use jolt_zk::masking::{MaskedSession, ResidualRelation, ZkBackend};
+    ///
+    /// fn reject<F, B, H>(
+    ///     setup: &B::Setup,
+    ///     relation: &ResidualRelation<F>,
+    ///     session: MaskedSession<'_, F, B::PadCommitment>,
+    ///     residual: &B::ResidualCommitment,
+    ///     proof: &B::Proof,
+    ///     transcript: &mut ShapeTranscript<H>,
+    /// ) where
+    ///     F: Field + ChallengeCodec,
+    ///     B: ZkBackend<F>,
+    ///     H: DuplexSpongeInit<U = u8> + UniformBytes,
+    /// {
+    ///     let _ = B::verify(setup, relation, session, residual, proof, transcript);
+    /// }
+    /// ```
     ///
     /// # Errors
     ///
     /// [`ZkError::InvalidLayout`] if the layouts differ. Propagates errors from
     /// [`MaskedSession::finish`] and [`verify_residual`](Self::verify_residual).
-    fn verify<T: FieldTranscript<F>>(
+    fn verify<T: FieldTranscript<F> + CheckedTranscript>(
         setup: &Self::Setup,
         relation: &ResidualRelation<F>,
         session: MaskedSession<'_, F, Self::PadCommitment>,
