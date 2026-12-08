@@ -3,16 +3,16 @@
 use crate::codec::{read_values, FieldValues};
 use crate::pow::{nonce_word, SpongePow, CHECK_BYTES};
 use crate::transcript::sealed::Sealed;
-use crate::{verifier_transcript, Transcript, TAG_BYTES};
+use crate::{verifier_transcript, CheckedTranscript, TAG_BYTES};
 use jolt_field::CanonicalEncoding;
 use spongefish::{
     DuplexSpongeInit, DuplexSpongeInterface, Encoding, FromNarg, Transcript as _,
     VerificationError, VerifierState,
 };
 
-/// The verifier's side of a [`Transcript`]: messages read from the NARG
-/// string, and its end.
-pub trait VerifierTranscript: Transcript {
+/// The verifier's side of a [`Transcript`](crate::Transcript): messages read
+/// from the NARG string, and its end.
+pub trait VerifierTranscript: CheckedTranscript {
     /// Reads a prover message from the NARG, absorbing it into the sponge.
     ///
     /// # Errors

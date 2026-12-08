@@ -14,8 +14,8 @@ use jolt_sumcheck::{
     PadSlots, RoundWire, SumcheckDomain, SumcheckDomainSpec, SumcheckError, SumcheckRecorder,
 };
 use jolt_transcript::{
-    protocol_tag, prover_transcript, verifier_transcript, Blake2b512, BytesMsg, ClaimDomain,
-    FieldTranscript, Transcript, TAG_BYTES,
+    protocol_tag, prover_transcript, verifier_transcript, Blake2b512, BytesMsg, CheckedTranscript,
+    ClaimDomain, FieldTranscript, Transcript, TAG_BYTES,
 };
 use rand_chacha::ChaCha20Rng;
 use rand_core::{RngCore, SeedableRng};
@@ -336,7 +336,7 @@ impl ZkBackend<Fr> for TestBackend {
         ))
     }
 
-    fn verify_residual<T: FieldTranscript<Fr>>(
+    fn verify_residual<T: FieldTranscript<Fr> + CheckedTranscript>(
         called: &Self::Setup,
         _: &ResidualRelation<Fr>,
         _: &FinishedMaskedSession<Self::PadCommitment>,
