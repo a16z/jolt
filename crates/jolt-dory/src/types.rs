@@ -9,10 +9,10 @@ use jolt_field::Fr;
 use jolt_transcript::Encoding;
 use serde::{de::Error, Deserialize, Deserializer, Serialize, Serializer};
 
-/// Caps the upstream `Vec::with_capacity(num_rounds)` allocation against
-/// attacker-supplied round counts during proof deserialization. Real Dory
-/// proofs use `num_rounds = ceil(log2(N/2))` for an N-coefficient polynomial,
-/// so 64 covers polynomials up to 2^65 evaluations.
+/// Caps attacker-supplied round counts during proof deserialization. Real
+/// Dory proofs use `num_rounds = ceil(log2(N/2))` for an N-coefficient
+/// polynomial, so 64 covers polynomials up to 2^65 evaluations. dory-pcs
+/// itself rejects 64 or more rounds before it allocates.
 pub const MAX_SERIALIZED_PROOF_ROUNDS: usize = 64;
 
 /// Byte-size cap on a serialized proof, checked before any parsing. A
@@ -227,9 +227,10 @@ fn validate_verifier_setup_structure(buf: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Pre-validates the round count from the proof's wire bytes before invoking
-/// the upstream `CanonicalDeserialize`, which calls `Vec::with_capacity(num_rounds)`
-/// and would OOM on attacker-supplied lengths near `u32::MAX`.
+/// Pre-validates the round count from the proof's wire bytes, so an oversized
+/// count fails with a named error before the upstream `CanonicalDeserialize`
+/// runs. The upstream parser bounds the count itself before it calls
+/// `Vec::with_capacity(num_rounds)`; this scan no longer guards that allocation.
 ///
 /// The prefix elements are parsed with `Validate::No`: this scan only needs
 /// their wire width to locate the round count, and the real parse that
