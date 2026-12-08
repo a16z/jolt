@@ -9,8 +9,8 @@ use crate::transcript::sealed::Sealed;
 #[cfg(feature = "prover-coins")]
 use crate::ProverCoins;
 use crate::{
-    ChallengeSetSize, FieldTranscript, NargMessage, ProverInit, ProverTranscript, VerifierInit,
-    VerifierTranscript, TAG_BYTES,
+    ChallengeSetSize, CheckedTranscript, FieldTranscript, NargMessage, ProverInit,
+    ProverTranscript, VerifierInit, VerifierTranscript, TAG_BYTES,
 };
 use jolt_field::CanonicalEncoding;
 use spongefish::{
@@ -190,6 +190,8 @@ impl<T: Sealed, F, S: Script<F>> Sealed for ScriptedTranscript<T, F, S> {
         self.inner.require(ok)
     }
 }
+
+impl<T: CheckedTranscript, F, S: Script<F>> CheckedTranscript for ScriptedTranscript<T, F, S> {}
 
 impl<T, F, S> FieldTranscript<F> for ScriptedTranscript<T, F, S>
 where

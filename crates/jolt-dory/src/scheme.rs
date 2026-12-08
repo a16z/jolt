@@ -15,6 +15,7 @@ use jolt_field::Fr;
 use jolt_openings::{AdditivelyHomomorphic, CommitmentScheme, OpeningsError, ZkOpeningScheme};
 use jolt_poly::MultilinearPoly;
 use jolt_transcript::FieldTranscript;
+use rand_core::{CryptoRng, OsRng, RngCore};
 use rayon::prelude::*;
 
 use crate::routines::{JoltG1Routines, JoltG2Routines};
@@ -266,6 +267,7 @@ impl CommitmentScheme for DoryScheme {
                 sigma,
                 &setup.0,
                 &mut dory_transcript,
+                &mut OsRng,
             )
             .map_err(|e| OpeningsError::ProveFailed(format!("dory::prove failed: {e:?}")))?;
         dory_transcript.finish()?;
@@ -403,6 +405,7 @@ impl ZkOpeningScheme for DoryScheme {
                 sigma,
                 &setup.0,
                 &mut dory_transcript,
+                &mut OsRng,
             )
             .map_err(|e| OpeningsError::ProveFailed(format!("dory::prove (ZK) failed: {e:?}")))?;
         dory_transcript.finish()?;
@@ -565,7 +568,7 @@ pub(crate) fn commit_rows_tier_2<M: Mode>(
 ) -> (ArkGT, ArkFr) {
     let g2_bases = srs_prefix(&setup.0.g2_vec, row_commitments.len());
     let tier_2 = <InnerBN254 as PairingCurve>::multi_pair_g2_setup(row_commitments, g2_bases);
-    let commit_blind = M::sample::<ArkFr>();
+    let commit_blind = M::sample::<ArkFr, _>(&mut OsRng);
     let tier_2 = M::mask(tier_2, &setup.0.ht, &commit_blind);
     (tier_2, commit_blind)
 }
@@ -614,6 +617,7 @@ impl<S: MultilinearPoly<Fr> + ?Sized> DoryPolynomial<ArkFr> for DorySourceAdapte
         _nu: usize,
         _sigma: usize,
         _setup: &dory::setup::ProverSetup<E>,
+        _rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<(E::GT, Vec<E::G1>, ArkFr), dory::error::DoryError>
     where
         E: PairingCurve,
@@ -709,6 +713,7 @@ mod tests {
             WIDE.1,
             &setup.0,
             &mut dory_transcript,
+            &mut OsRng,
         )
         .unwrap();
         dory_transcript.finish().unwrap();
