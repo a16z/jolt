@@ -9,11 +9,11 @@ use jolt_field::Fr;
 use jolt_transcript::Encoding;
 use serde::{de::Error, Deserialize, Deserializer, Serialize, Serializer};
 
-/// Caps attacker-supplied round counts during proof deserialization. Real
-/// Dory proofs use `num_rounds = ceil(log2(N/2))` for an N-coefficient
-/// polynomial, so 64 covers polynomials up to 2^65 evaluations. dory-pcs
-/// itself rejects 64 or more rounds before it allocates.
-pub const MAX_SERIALIZED_PROOF_ROUNDS: usize = 64;
+/// Caps attacker-supplied round counts during proof deserialization, matching
+/// `dory-pcs`'s `num_rounds < 64` bound. Jolt's balanced matrix runs
+/// `sigma = ceil(log2(N) / 2)` rounds for an N-coefficient polynomial, so 63
+/// rounds cover up to 2^126 evaluations (or 2^63 in a single row).
+pub const MAX_SERIALIZED_PROOF_ROUNDS: usize = 63;
 
 /// Byte-size cap on a serialized proof, checked before any parsing. A
 /// well-formed proof is ~4.7 KiB per round (12 group elements, GT-dominated)
@@ -212,7 +212,7 @@ fn validate_verifier_setup_structure(buf: &[u8]) -> Result<(), String> {
                 "Dory verifier setup {field} length ({len}) exceeds maximum ({MAX_SETUP_GT_VECTOR_LEN})"
             ));
         }
-        // len <= 65 and gt_size is a few hundred bytes: no overflow.
+        // len <= 64 and gt_size is a few hundred bytes: no overflow.
         offset += 8 + (len as usize) * gt_size;
     }
 
@@ -227,10 +227,8 @@ fn validate_verifier_setup_structure(buf: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Pre-validates the round count from the proof's wire bytes, so an oversized
-/// count fails with a named error before the upstream `CanonicalDeserialize`
-/// runs. The upstream parser bounds the count itself before it calls
-/// `Vec::with_capacity(num_rounds)`; this scan no longer guards that allocation.
+/// Pre-validates the round count from the proof's wire bytes so an oversized
+/// count fails with a named error before upstream `CanonicalDeserialize` runs.
 ///
 /// The prefix elements are parsed with `Validate::No`: this scan only needs
 /// their wire width to locate the round count, and the real parse that
@@ -499,15 +497,15 @@ mod tests {
             .serialize_compressed(&mut prefix)
             .expect("serialize VMV.e1");
 
-        let mut oversized_rounds = Vec::new();
-        u32::MAX
-            .serialize_compressed(&mut oversized_rounds)
-            .expect("serialize round count");
-        bytes[prefix.len()..prefix.len() + oversized_rounds.len()]
-            .copy_from_slice(&oversized_rounds);
+        for count in [MAX_SERIALIZED_PROOF_ROUNDS as u32 + 1, u32::MAX] {
+            let mut oversized_rounds = Vec::new();
+            count
+                .serialize_compressed(&mut oversized_rounds)
+                .expect("serialize round count");
+            bytes[prefix.len()..prefix.len() + oversized_rounds.len()]
+                .copy_from_slice(&oversized_rounds);
 
-        let encoded = serde_json::to_vec(&bytes).expect("encode proof bytes");
-        let result = serde_json::from_slice::<DoryProof>(&encoded);
-        assert!(result.is_err(), "oversized round count must be rejected");
+            assert_rejected_with::<DoryProof>(&bytes, "exceeds maximum");
+        }
     }
 }
