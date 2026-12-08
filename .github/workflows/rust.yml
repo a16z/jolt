@@ -288,8 +288,16 @@ jobs:
         run: cargo clippy -p jolt-prover --all-targets --features bls12-381,profiling -- -D warnings
       - name: cargo clippy -p jolt-verifier --features bls12-381
         run: cargo clippy -p jolt-verifier --all-targets --features bls12-381 -- -D warnings
+      - name: cargo clippy -p jolt-verifier --features bls12-381,prover-fixtures
+        run: cargo clippy -p jolt-verifier --all-targets --features bls12-381,prover-fixtures -- -D warnings
+      - name: cargo clippy -p jolt-verifier --features bls12-381,prover-fixtures,zk
+        run: cargo clippy -p jolt-verifier --all-targets --features bls12-381,prover-fixtures,zk -- -D warnings
       - name: cargo clippy -p jolt-sdk --features host,bls12-381
         run: cargo clippy -p jolt-sdk --all-targets --features host,bls12-381 -- -D warnings
+      - name: cargo clippy -p jolt-sdk --features host,bls12-381,zk
+        run: cargo clippy -p jolt-sdk --all-targets --features host,bls12-381,zk -- -D warnings
+      - name: cargo clippy -p jolt-sdk --features guest-verifier,bls12-381
+        run: cargo clippy -p jolt-sdk --features guest-verifier,bls12-381 -- -D warnings
 
   machete:
     runs-on: ubuntu-latest
@@ -473,9 +481,12 @@ jobs:
   test-prover-bls12-381:
     runs-on: ubuntu-latest
     name: Test jolt-prover (bls12-381)
-    # Representative guests over Dory on BLS12-381, clear and ZK: plain,
-    # hashing, a full padded domain, trusted advice, committed programs and
-    # BlindFold tampering. The BN254 lanes run the full suites.
+    # Dory on BLS12-381: the jolt-prover unit tests, then representative
+    # guests. Clear: plain (fibonacci), hashing (sha2), a full padded domain
+    # (exact_domain), trusted and untrusted advice (advice_consumer), and a
+    # committed program (backend_contract's committed streaming proof). ZK:
+    # all of zk_e2e (reference backend, BlindFold tampering, committed program)
+    # and advice_consumer. The BN254 lanes run the full suites.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
@@ -505,12 +516,19 @@ jobs:
         uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2
         with:
           tool: nextest
+      - name: Run BLS12-381 jolt-prover unit tests
+        run: cargo nextest run --cargo-profile ci -p jolt-prover --lib --features bls12-381 --cargo-quiet
       - name: Run BLS12-381 clear end-to-end tests
         run: >-
           cargo nextest run --cargo-profile ci -p jolt-prover --features prover-fixtures,bls12-381
-          -E 'binary(e2e_matrix) & test(/::clear::(fibonacci|sha2|exact_domain|advice_consumer)$/)'
+          --test e2e_matrix --test backend_contract --cargo-quiet
+          -E '(binary(e2e_matrix) & test(/::clear::(fibonacci|sha2|exact_domain|advice_consumer)$/))
+          | (binary(backend_contract) & test(=tests::streaming_kernels_reproduce_the_default_committed_proof))'
       - name: Run BLS12-381 ZK end-to-end tests
-        run: cargo nextest run --cargo-profile ci -p jolt-prover --features prover-fixtures,bls12-381,zk -E 'binary(zk_e2e)'
+        run: >-
+          cargo nextest run --cargo-profile ci -p jolt-prover --features prover-fixtures,bls12-381,zk
+          --test zk_e2e --test e2e_matrix --cargo-quiet
+          -E 'binary(zk_e2e) | (binary(e2e_matrix) & test(/::zk::advice_consumer$/))'
 
   test-prover-akita:
     runs-on: ubuntu-latest

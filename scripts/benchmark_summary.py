@@ -8,6 +8,14 @@ import sys
 BENCHMARKS = ['fibonacci', 'sha2-chain', 'sha3-chain', 'btreemap']
 BENCHMARK_LABELS = ['Fibonacci', 'SHA2-chain', 'SHA3-chain', 'BTreeMap']
 
+# `benchmark_name` suffix of each protocol's CSV rows (`PROTOCOL_SUFFIX` in
+# crates/jolt-prover/src/profile.rs).
+PROTOCOL_ROW_SUFFIXES = {
+    'dory': '',
+    'dory-bls12-381': '_bls12_381',
+    'akita': '_akita',
+}
+
 METRICS = {
     'proving_hz': {'label': 'Prover Speed (kHz)', 'format': '{:.1f}', 'suffix': ' kHz'},
     'prover_time_s': {'label': 'Prover Time', 'format': '{:.2f}', 'suffix': 's'},
@@ -43,7 +51,8 @@ def main():
     parser.add_argument('--metric', default='proving_hz',
                         choices=list(METRICS.keys()),
                         help='Metric to display in the table')
-    parser.add_argument('--protocol', choices=['dory', 'akita'], default='dory',
+    parser.add_argument('--protocol', choices=list(PROTOCOL_ROW_SUFFIXES),
+                        default='dory',
                         help='Protocol rows to display (default: dory)')
     parser.add_argument('--backend', default='reference',
                         help='Kernel backend rows to display, as named in the '
@@ -103,7 +112,7 @@ def main():
         row_data = data[scale]
         values = []
         for bench in BENCHMARKS:
-            row_name = bench if args.protocol == 'dory' else f'{bench}_akita'
+            row_name = bench + PROTOCOL_ROW_SUFFIXES[args.protocol]
             if args.protocol == 'akita' and args.akita_chunk_profile != 'w1r0':
                 row_name += f'_{args.akita_chunk_profile}'
             if row_name in row_data:

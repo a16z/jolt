@@ -14,10 +14,11 @@
 //!
 //! Pipeline: guest compile/decode, modular preprocessing and trace
 //! (`TracerBackend`), derived `ProverConfig`, `TraceBackend` witness, the
-//! compiled protocol's prove over the selected backend — `dory::prove`, or
-//! `akita::prove` on the Akita build (artifact names gain an `_akita`
-//! suffix so the two protocols' runs never collide) — and a full
-//! `jolt_verifier::verify` as the correctness gate. PCS setup, prove, and
+//! compiled protocol's prove over the selected backend — `dory::prove` over
+//! BN254 by default or over BLS12-381 on the `bls12-381` build, or
+//! `akita::prove` on the Akita build (BLS12-381 and Akita artifact names gain
+//! a `_bls12_381` or `_akita` suffix so the protocols' runs never collide) —
+//! and a full `jolt_verifier::verify` as the correctness gate. PCS setup, prove, and
 //! verifier latency under explicit host-parallel and single-threaded
 //! pools are measured separately. With a prebuilt ELF and fixed input file,
 //! `--result-json` also reports the interval through proof serialization,
@@ -107,10 +108,11 @@ const PROTOCOL_SUFFIX: &str = "_bls12_381";
 #[cfg(feature = "akita")]
 const PROTOCOL_SUFFIX: &str = "_akita";
 
-/// The compiled protocol's name: `run.protocol` in `summary.json`, `pcs` in
-/// `--result-json` (checked against the suite case by `scripts/bench/run.py`),
-/// and the `--protocol` value `scripts/benchmark_summary.py` selects its rows by
-/// (the scripts accept only `dory` and `akita`; BLS12-381 runs are local only).
+/// The compiled protocol's name: `dory` (BN254 Dory), `dory-bls12-381`, or
+/// `akita`. It is `run.protocol` in `summary.json`, `pcs` in `--result-json`,
+/// and the `--protocol` value `scripts/benchmark_summary.py` selects its rows
+/// by. `scripts/bench/run.py` accepts only `dory` and `akita` suite cases, so
+/// BLS12-381 runs are local only.
 #[cfg(not(any(feature = "akita", feature = "bls12-381")))]
 const PROTOCOL: &str = "dory";
 #[cfg(all(feature = "bls12-381", not(feature = "akita")))]

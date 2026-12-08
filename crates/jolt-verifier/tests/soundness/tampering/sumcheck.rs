@@ -41,13 +41,18 @@ use jolt_claims::protocols::jolt::{
     PrecommittedReductionLayout,
 };
 #[cfg(all(feature = "prover-fixtures", not(feature = "zk")))]
-use jolt_claims::{protocols::jolt::geometry::spartan, protocols::jolt::relations, OutputClaims};
+use jolt_claims::{
+    protocols::jolt::geometry::spartan,
+    protocols::jolt::relations::ram::RamRaVirtualizationOutputClaims, OutputClaims,
+};
 #[cfg(all(feature = "prover-fixtures", not(feature = "zk")))]
-use jolt_field::{Fr, Ring};
+use jolt_field::Ring;
 #[cfg(all(feature = "prover-fixtures", not(feature = "zk")))]
 use jolt_lookup_tables::{LookupTableKind, XLEN as RISCV_XLEN};
 #[cfg(all(feature = "prover-fixtures", not(feature = "zk")))]
 use jolt_poly::{CompressedPoly, UnivariatePoly};
+#[cfg(all(feature = "prover-fixtures", not(feature = "zk")))]
+use jolt_prover::dory::{DoryField, DoryG1};
 #[cfg(all(feature = "prover-fixtures", not(feature = "zk")))]
 use jolt_sumcheck::{ClearProof, SumcheckProof};
 #[cfg(all(feature = "prover-fixtures", not(feature = "zk")))]
@@ -755,7 +760,7 @@ fn tamper_stage7_batch_round_counts(base: &VerifierFixtureCase) {
 }
 
 #[cfg(all(feature = "prover-fixtures", not(feature = "zk")))]
-fn clear_full_round_count(proof: &SumcheckProof<Fr, jolt_crypto::Bn254G1>) -> usize {
+fn clear_full_round_count(proof: &SumcheckProof<DoryField, DoryG1>) -> usize {
     let SumcheckProof::Clear(ClearProof::Full(proof)) = proof else {
         panic!("converted verifier fixture must use a clear full uni-skip proof");
     };
@@ -763,7 +768,7 @@ fn clear_full_round_count(proof: &SumcheckProof<Fr, jolt_crypto::Bn254G1>) -> us
 }
 
 #[cfg(all(feature = "prover-fixtures", not(feature = "zk")))]
-fn compressed_round_count(proof: &SumcheckProof<Fr, jolt_crypto::Bn254G1>) -> usize {
+fn compressed_round_count(proof: &SumcheckProof<DoryField, DoryG1>) -> usize {
     let SumcheckProof::Clear(ClearProof::Compressed(proof)) = proof else {
         panic!("converted verifier fixture must use a clear compressed sumcheck proof");
     };
@@ -771,21 +776,18 @@ fn compressed_round_count(proof: &SumcheckProof<Fr, jolt_crypto::Bn254G1>) -> us
 }
 
 #[cfg(all(feature = "prover-fixtures", not(feature = "zk")))]
-fn mutate_full_round(proof: &mut SumcheckProof<Fr, jolt_crypto::Bn254G1>, round_index: usize) {
+fn mutate_full_round(proof: &mut SumcheckProof<DoryField, DoryG1>, round_index: usize) {
     let SumcheckProof::Clear(ClearProof::Full(proof)) = proof else {
         panic!("converted verifier fixture must use a clear full uni-skip proof");
     };
     let Some(round) = proof.round_polynomials.get_mut(round_index) else {
         panic!("converted verifier fixture is missing expected uni-skip round {round_index}");
     };
-    *round = UnivariatePoly::new(vec![Fr::from_u64(round_index as u64 + 1)]);
+    *round = UnivariatePoly::new(vec![DoryField::from_u64(round_index as u64 + 1)]);
 }
 
 #[cfg(all(feature = "prover-fixtures", not(feature = "zk")))]
-fn mutate_compressed_round(
-    proof: &mut SumcheckProof<Fr, jolt_crypto::Bn254G1>,
-    round_index: usize,
-) {
+fn mutate_compressed_round(proof: &mut SumcheckProof<DoryField, DoryG1>, round_index: usize) {
     let SumcheckProof::Clear(ClearProof::Compressed(proof)) = proof else {
         panic!("converted verifier fixture must use a clear compressed sumcheck proof");
     };
@@ -796,12 +798,12 @@ fn mutate_compressed_round(
     let Some(constant) = coefficients.first_mut() else {
         panic!("converted verifier fixture must contain a compressed round's constant term");
     };
-    *constant += Fr::from_u64(round_index as u64 + 1);
+    *constant += DoryField::from_u64(round_index as u64 + 1);
     *round = CompressedPoly::new(coefficients);
 }
 
 #[cfg(all(feature = "prover-fixtures", not(feature = "zk")))]
-fn pop_full_round(proof: &mut SumcheckProof<Fr, jolt_crypto::Bn254G1>) {
+fn pop_full_round(proof: &mut SumcheckProof<DoryField, DoryG1>) {
     let SumcheckProof::Clear(ClearProof::Full(proof)) = proof else {
         panic!("converted verifier fixture must use a clear full uni-skip proof");
     };
@@ -813,17 +815,17 @@ fn pop_full_round(proof: &mut SumcheckProof<Fr, jolt_crypto::Bn254G1>) {
 }
 
 #[cfg(all(feature = "prover-fixtures", not(feature = "zk")))]
-fn push_full_round(proof: &mut SumcheckProof<Fr, jolt_crypto::Bn254G1>) {
+fn push_full_round(proof: &mut SumcheckProof<DoryField, DoryG1>) {
     let SumcheckProof::Clear(ClearProof::Full(proof)) = proof else {
         panic!("converted verifier fixture must use a clear full uni-skip proof");
     };
     proof
         .round_polynomials
-        .push(UnivariatePoly::new(vec![Fr::from_u64(1)]));
+        .push(UnivariatePoly::new(vec![DoryField::from_u64(1)]));
 }
 
 #[cfg(all(feature = "prover-fixtures", not(feature = "zk")))]
-fn pop_compressed_round(proof: &mut SumcheckProof<Fr, jolt_crypto::Bn254G1>) {
+fn pop_compressed_round(proof: &mut SumcheckProof<DoryField, DoryG1>) {
     let SumcheckProof::Clear(ClearProof::Compressed(proof)) = proof else {
         panic!("converted verifier fixture must use a clear compressed sumcheck proof");
     };
@@ -835,13 +837,13 @@ fn pop_compressed_round(proof: &mut SumcheckProof<Fr, jolt_crypto::Bn254G1>) {
 }
 
 #[cfg(all(feature = "prover-fixtures", not(feature = "zk")))]
-fn push_compressed_round(proof: &mut SumcheckProof<Fr, jolt_crypto::Bn254G1>) {
+fn push_compressed_round(proof: &mut SumcheckProof<DoryField, DoryG1>) {
     let SumcheckProof::Clear(ClearProof::Compressed(proof)) = proof else {
         panic!("converted verifier fixture must use a clear compressed sumcheck proof");
     };
     proof
         .round_polynomials
-        .push(CompressedPoly::new(vec![Fr::from_u64(1)]));
+        .push(CompressedPoly::new(vec![DoryField::from_u64(1)]));
 }
 
 #[cfg(all(feature = "prover-fixtures", not(feature = "zk")))]
@@ -851,7 +853,7 @@ fn offset_claim_rejects(base: &VerifierFixtureCase, target_name: &str, id: JoltO
         base,
         |case| {
             assert!(
-                offset_opening_claim(&mut case.proof, id, Fr::from_u64(1)),
+                offset_opening_claim(&mut case.proof, id, DoryField::from_u64(1)),
                 "converted verifier fixture is missing opening claim {id:?}"
             );
         },
@@ -1094,8 +1096,11 @@ fn stage6_formula_output_openings(
         ));
     }
     openings.extend(
-        relations::ram::RamRaVirtualizationOutputClaims::<Fr> {
-            ram_ra: vec![Fr::zero(); dimensions.ram_ra_virtualization.num_committed_ra_polys()],
+        RamRaVirtualizationOutputClaims::<DoryField> {
+            ram_ra: vec![
+                DoryField::zero();
+                dimensions.ram_ra_virtualization.num_committed_ra_polys()
+            ],
         }
         .canonical_order()
         .into_iter()
