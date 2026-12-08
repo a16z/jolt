@@ -4622,6 +4622,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "mldsa-verifier"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "jolt-inlines-keccak256",
+ "jolt-inlines-ntt",
+ "jolt-platform",
+ "ml-dsa",
+ "rand 0.8.7",
+ "serde",
+ "sha2 0.11.1",
+ "sha3 0.12.0",
+ "shake",
+]
+
+[[package]]
 name = "mldsa-verify"
 version = "0.1.0"
 dependencies = [
@@ -4642,16 +4658,8 @@ dependencies = [
 name = "mldsa-verify-guest"
 version = "0.1.0"
 dependencies = [
- "hex",
- "jolt-inlines-keccak256",
- "jolt-inlines-ntt",
  "jolt-sdk",
- "ml-dsa",
- "rand 0.8.7",
- "serde",
- "sha2 0.11.1",
- "sha3 0.12.0",
- "shake",
+ "mldsa-verifier",
 ]
 
 [[package]]

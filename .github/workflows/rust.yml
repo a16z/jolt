@@ -1270,7 +1270,7 @@ jobs:
       # contracts of the NTT256, DOT8 and SHAKE inlines. The ignored traced
       # variant needs a jolt CLI and stays manual.
       - name: Test the ML-DSA example against RustCrypto
-        run: cargo nextest run -p mldsa-verify -p mldsa-verify-guest --cargo-quiet
+        run: cargo nextest run -p mldsa-verify -p mldsa-verifier --cargo-quiet
 
   test-sdk-verifier:
     name: Jolt SDK Verifier Tests

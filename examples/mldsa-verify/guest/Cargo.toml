@@ -9,21 +9,10 @@ field-inline = ["jolt/field-inline"]
 
 [dependencies]
 jolt = { package = "jolt-sdk", path = "../../../jolt-sdk" }
-jolt-inlines-keccak256.workspace = true
-jolt-inlines-ntt.workspace = true
-serde.workspace = true
-sha2.workspace = true
-sha3.workspace = true
-shake.workspace = true
-
-[dev-dependencies]
-hex.workspace = true
-jolt = { package = "jolt-sdk", path = "../../../jolt-sdk", features = ["host"] }
-jolt-inlines-keccak256 = { workspace = true, features = ["host"] }
-ml-dsa = "0.1.2"
-rand = { workspace = true, features = ["std", "std_rng"] }
+mldsa-verifier = { path = "../verifier" }
 
 [lib]
+test = false
 doctest = false
 bench = false
 
