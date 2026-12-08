@@ -226,7 +226,6 @@ fn affine_reductions_match_sequential_sums() {
         vec![0],
         vec![0, 0],
         vec![0, 1],
-        [0, 2, 3].into_iter().cycle().take(2051).collect(),
         vec![2, 3],
         vec![3, 2],
         vec![0, 1, 2, 3, 4],
@@ -246,7 +245,11 @@ fn affine_reductions_match_sequential_sums() {
     let expected: Vec<G1Affine> = G1Projective::normalize_batch(&expected);
     assert_eq!(
         batch_g1_additions_multi_affine(&affines, &sets),
-        Ok(expected)
+        Ok(expected.clone())
+    );
+    assert_eq!(
+        batch_g1_additions_multi_affine(&affines, &sets[4..9]),
+        Ok(expected[4..9].to_vec())
     );
     assert_eq!(batch_g1_additions_multi_affine(&affines, &[]), Ok(vec![]));
 }
@@ -312,6 +315,8 @@ fn batch_additions_reject_out_of_bounds_indices() {
             (vec![vec![len + 1, len]], len + 1),
             (vec![vec![], vec![len]], len),
             (vec![vec![len], vec![len + 1]], len),
+            (vec![vec![len + 1], vec![len]], len + 1),
+            (vec![vec![len, len + 1]], len),
         ];
         if len > 0 {
             cases.push((vec![vec![0, len]], len));

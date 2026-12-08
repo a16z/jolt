@@ -53,7 +53,19 @@ fn main() {
         "Rayon threads: {}. Median of {SAMPLES} samples in milliseconds ({FOCUSED_SAMPLES} for sparse scalars). `<` marks an unrounded ratio below {RATIO_FLOOR:.2}.",
         rayon::current_num_threads()
     );
-    println!("Routine                           Size      BN opt   BN plain    BLS opt  BLS plain   BN x  BLS x  Ratio   BN other");
+    println!(
+        "{:32} {:>5} {:>10} {:>10} {:>10} {:>10} {:>6} {:>6} {:>6}  {:>10}",
+        "Routine",
+        "Size",
+        "BN opt",
+        "BN plain",
+        "BLS opt",
+        "BLS plain",
+        "BN x",
+        "BLS x",
+        "Ratio",
+        "BN other"
+    );
     /// `times` holds one sample per round of `compare`, so it is non-empty.
     fn median_ms(mut times: Vec<Duration>) -> f64 {
         let middle = times.len() / 2;
@@ -83,7 +95,7 @@ fn main() {
         let ratio = bls_speedup / bn_speedup;
         let below_floor = if ratio < RATIO_FLOOR { '<' } else { ' ' };
         println!(
-            "{name:32} {size:5} {bn:10.3} {bn_plain:10.3} {bls:10.3} {bls_plain:10.3}          {bn_speedup:6.2} {bls_speedup:6.2} {ratio:6.3}{below_floor} {bn_other:10.3}"
+            "{name:32} {size:5} {bn:10.3} {bn_plain:10.3} {bls:10.3} {bls_plain:10.3} {bn_speedup:6.2} {bls_speedup:6.2} {ratio:6.3}{below_floor} {bn_other:10.3}"
         );
     }
 

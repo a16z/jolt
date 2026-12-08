@@ -43,7 +43,7 @@ fn reduce(bases: &[G1Affine], indices_sets: &[Vec<usize>]) -> Vec<G1Affine> {
     let indices = indices_sets.iter().flatten().copied();
     #[expect(
         clippy::indexing_slicing,
-        reason = "callers pre-validate every index against bases.len()"
+        reason = "batch_g1_additions_multi_affine runs check_indices on every index before calling reduce"
     )]
     let gather = |index: usize| bases[index];
     let mut points = Vec::with_capacity(total);

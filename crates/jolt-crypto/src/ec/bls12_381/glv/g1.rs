@@ -108,10 +108,10 @@ impl JointScalar {
         sum
     }
 
-    fn add_digit(sum: &mut G1Projective, table: &[G1Projective], digit: i8) {
+    fn add_digit(sum: &mut G1Projective, table: &[G1Projective; NAF_ODD_MULTIPLES], digit: i8) {
         #[expect(
             clippy::indexing_slicing,
-            reason = "the schedule selects a table that contains every nonzero digit's odd multiple"
+            reason = "width-NAF_WIDTH NAF digits are odd with |digit| < 2^(NAF_WIDTH - 1), so |digit| / 2 < NAF_ODD_MULTIPLES"
         )]
         if digit != 0 {
             let point = table[usize::from(digit.unsigned_abs()) / 2];
@@ -164,7 +164,6 @@ struct AdditionChain {
 
 impl AdditionChain {
     fn new(digits: [u128; 2], signed: bool) -> (Self, usize) {
-        assert_ne!(digits, [0, 0], "addition chain requires nonzero digits");
         let [mut low, mut high] = digits;
         let mut bit = 0;
         let mut addends = Vec::new();
