@@ -120,11 +120,7 @@ impl SymbolicSumcheck for LatticeDigitZeroClaimReduction {
         input
     }
 
-    fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
-        self.output_factored().expand()
-    }
-
-    fn output_factored<F: Ring>(&self) -> JoltFactoredExpr<F> {
+    fn output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
         let eq_booleanity = derived(HammingWeightClaimReductionPublic::EqBooleanity);
         let eq_booleanity_digit_zero =
             derived(HammingWeightClaimReductionPublic::EqBooleanityAtDigitZero);
@@ -154,8 +150,8 @@ impl SymbolicSumcheck for LatticeDigitZeroClaimReduction {
     }
 
     /// Every output term is one reduced opening times a coefficient built from
-    /// public values and challenges alone, so the openings are listed
-    /// without expanding the output.
+    /// public values and challenges alone, so the openings are listed directly
+    /// without constructing the symbolic expression.
     fn expected_output_openings<F: Ring>(&self) -> BTreeSet<JoltOpeningId> {
         self.shape.layout.polynomials().map(reduced_claim).collect()
     }
@@ -166,18 +162,23 @@ impl SymbolicSumcheck for LatticeDigitZeroClaimReduction {
 mod tests {
     use super::*;
     use crate::protocols::jolt::geometry::ra::JoltRaPolynomialLayout;
-    use crate::referenced_openings;
+    use crate::Source;
     use jolt_field::Fr;
 
     #[test]
-    fn expected_output_openings_match_expanded_output() {
+    fn expected_output_openings_match_output_expression_sources() {
         let layout = JoltRaPolynomialLayout::new(2, 3, 2).unwrap();
         let relation = LatticeDigitZeroClaimReduction::new(
             HammingWeightClaimReductionDimensions::new(layout, 32),
         );
-        assert_eq!(
-            relation.expected_output_openings::<Fr>(),
-            referenced_openings([relation.output_expression::<Fr>()])
-        );
+        let from_expr: BTreeSet<_> = relation
+            .output_expression::<Fr>()
+            .sources()
+            .filter_map(|source| match source {
+                Source::Opening(id) => Some(*id),
+                Source::Challenge(_) | Source::Derived(_) => None,
+            })
+            .collect();
+        assert_eq!(relation.expected_output_openings::<Fr>(), from_expr);
     }
 }

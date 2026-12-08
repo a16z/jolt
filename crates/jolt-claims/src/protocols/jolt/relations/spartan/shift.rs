@@ -150,11 +150,7 @@ impl SymbolicSumcheck for Shift {
         Self::unbatched_relation().folded_input()
     }
 
-    fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
+    fn output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
         Self::unbatched_relation().folded_output()
-    }
-
-    fn output_factored<F: Ring>(&self) -> JoltFactoredExpr<F> {
-        Self::unbatched_relation().folded_output_factored()
     }
 }

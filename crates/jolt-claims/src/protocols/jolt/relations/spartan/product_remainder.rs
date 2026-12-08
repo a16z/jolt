@@ -113,11 +113,7 @@ impl SymbolicSumcheck for ProductRemainder {
         opening(product_uniskip_opening())
     }
 
-    fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
-        self.output_factored().expand()
-    }
-
-    fn output_factored<F: Ring>(&self) -> JoltFactoredExpr<F> {
+    fn output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
         FactoredExpr::product(vec![
             product_tau_kernel(),
             self.left_factor_expression(),
