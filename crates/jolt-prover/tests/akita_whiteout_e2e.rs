@@ -27,7 +27,7 @@ use jolt_prover::{
 };
 use jolt_transcript::{Keccak, ProverState};
 use jolt_verifier::JoltProof;
-use jolt_witness::{JoltVmWitnessConfig, JoltVmWitnessInputs, JoltWitnessPlane, TraceBackend};
+use jolt_witness::{JoltVmWitnessConfig, JoltWitnessPlane};
 use support::{GuestCase, PreparedGuest};
 
 #[cfg(feature = "zk")]
@@ -42,6 +42,7 @@ use {
         akita::witness::AdviceObject,
     },
     jolt_verifier::VerifierError,
+    jolt_witness::{JoltVmWitnessInputs, TraceBackend},
     rand_core::OsRng,
 };
 
