@@ -7,7 +7,6 @@ ark-bn254 = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/tw
 ark-ec = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
 ark-ff = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
 ark-serialize = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
-dory-pcs = { git = "https://github.com/quangvdao/dory.git", rev = "572fa692a3dca5f8ee56236dc63fbbf379adf319" }
 
 [package]
 name = "jolt-openings-fuzz"
