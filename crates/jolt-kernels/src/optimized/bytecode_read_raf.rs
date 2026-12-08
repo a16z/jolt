@@ -912,10 +912,7 @@ impl<F: JoltField> LazyFusedInc<F> {
                 prefix_len,
                 tail,
             } => {
-                let one_minus = F::one() - challenge;
-                let mut next = Vec::with_capacity(2 * branch_weights.len());
-                next.extend(branch_weights.iter().map(|weight| one_minus * *weight));
-                next.extend(branch_weights.iter().map(|weight| challenge * *weight));
+                let next = super::lazy_ra::double_table(std::mem::take(branch_weights), challenge);
                 if next.len() < 16 {
                     *branch_weights = next;
                 } else {

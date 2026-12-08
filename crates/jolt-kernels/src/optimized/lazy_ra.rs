@@ -618,28 +618,34 @@ fn gather_product<F: JoltField, S: ChunkIndexSource>(
     sum.reduce()
 }
 
-/// Doubles every polynomial's branch set for the next bound bit: the first
-/// half keeps the existing branches scaled by `1 − challenge` (bit 0), the
-/// second half by `challenge` (bit 1) — offset layout
-/// `b0 + 2·b1 + 4·b2`, matching the low bits of the original cycle index.
-/// Only lead columns carry branches; trailing columns pass through.
+/// Doubles a branch table for the next bound bit: the first half keeps the
+/// existing branches scaled by `1 − challenge` (bit 0), the second half by
+/// `challenge` (bit 1) — offset layout `b0 + 2·b1 + 4·b2`, matching the low
+/// bits of the original cycle index.
+pub(super) fn double_table<F: JoltField>(mut table: Vec<F>, challenge: F) -> Vec<F> {
+    let len = table.len();
+    table.reserve_exact(len);
+    for index in 0..len {
+        let high = challenge * table[index];
+        table[index] -= high;
+        table.push(high);
+    }
+    table
+}
+
+/// Doubles every polynomial's branch set with [`double_table`]. Only lead
+/// columns carry branches; trailing columns pass through.
 pub(super) fn double_branches<F: JoltField>(
     tables: Vec<Vec<F>>,
     factors: usize,
     challenge: F,
 ) -> Vec<Vec<F>> {
-    let double = |(column, mut table): (usize, Vec<F>)| -> Vec<F> {
-        if !column.is_multiple_of(factors) {
-            return table;
+    let double = |(column, table): (usize, Vec<F>)| -> Vec<F> {
+        if column.is_multiple_of(factors) {
+            double_table(table, challenge)
+        } else {
+            table
         }
-        let len = table.len();
-        table.reserve_exact(len);
-        for index in 0..len {
-            let high = challenge * table[index];
-            table[index] -= high;
-            table.push(high);
-        }
-        table
     };
     #[cfg(feature = "parallel")]
     {
