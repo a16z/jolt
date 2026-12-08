@@ -70,21 +70,22 @@ where
         instruction_ra_claims.rounds(),
         inc_claims.rounds(),
     )?;
-    for term in booleanity_claims.output_expression::<PCS::Field>().terms {
-        for factor in term.factors {
-            if let Source::Derived(
-                id @ JoltDerivedId::Booleanity(BooleanityPublic::GammaPow { exponent }),
-            ) = factor
-            {
-                if !values.has_public(id.into()) {
-                    values.public(
-                        id,
-                        jolt_claims::protocols::jolt::geometry::claim_reductions::hamming_weight::gamma_pow(
-                            input.stage6a.challenges.booleanity.gamma,
-                            exponent,
-                        ),
-                    )?;
-                }
+    for &factor in booleanity_claims
+        .output_expression::<PCS::Field>()
+        .sources()
+    {
+        if let Source::Derived(
+            id @ JoltDerivedId::Booleanity(BooleanityPublic::GammaPow { exponent }),
+        ) = factor
+        {
+            if !values.has_public(id.into()) {
+                values.public(
+                    id,
+                    jolt_claims::protocols::jolt::geometry::claim_reductions::hamming_weight::gamma_pow(
+                        input.stage6a.challenges.booleanity.gamma,
+                        exponent,
+                    ),
+                )?;
             }
         }
     }

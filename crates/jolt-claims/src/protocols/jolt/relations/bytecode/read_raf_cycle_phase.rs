@@ -54,11 +54,7 @@ impl SymbolicSumcheck for ReadRafCyclePhase {
         opening(bytecode_read_raf_address_phase_opening())
     }
 
-    fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
-        self.output_factored().expand()
-    }
-
-    fn output_factored<F: Ring>(&self) -> JoltFactoredExpr<F> {
+    fn output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
         read_raf_cycle_output(self.shape.0, self.shape.1)
     }
 }
@@ -78,7 +74,7 @@ mod tests {
         let num_val_stages = 5;
         let relation =
             ReadRafCyclePhase::new((BytecodeReadRafDimensions::new(10, 12, 3), num_val_stages));
-        let factored = relation.output_factored::<Fr>();
+        let factored = relation.output_expression::<Fr>();
         assert_eq!(factored.terms.len(), 1);
         assert_eq!(factored.terms[0].factors.len(), 4);
 

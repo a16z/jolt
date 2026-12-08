@@ -70,39 +70,31 @@ pub trait SymbolicSumcheck {
     ) -> Expr<F, Self::OpeningId, Self::DerivedId, Self::ChallengeId>;
     fn output_expression<F: Ring>(
         &self,
-    ) -> Expr<F, Self::OpeningId, Self::DerivedId, Self::ChallengeId>;
+    ) -> FactoredExpr<F, Self::OpeningId, Self::DerivedId, Self::ChallengeId>;
 
-    /// The output formula in factored form. A relation whose output is a
-    /// product of sums states it here and calls [`FactoredExpr::expand`] in
-    /// [`output_expression`](Self::output_expression). The default is one
-    /// term per monomial.
-    fn output_factored<F: Ring>(
-        &self,
-    ) -> FactoredExpr<F, Self::OpeningId, Self::DerivedId, Self::ChallengeId> {
-        self.output_expression().into()
-    }
-
-    /// The distinct opening ids this relation *produces*, read off its
-    /// [`output_expression`](Self::output_expression) — which references every
-    /// produced opening, expanded by the size parameters (it loops over indexed
-    /// families like lookup tables and RA chunks). This is the relation's expected
-    /// output-claim shape, derived symbolically so no relation hand-writes it; it
-    /// holds because the output check constrains every produced opening (an
-    /// unconstrained produced opening would be unsound). The field `F` only
-    /// instantiates the expression — the ids are field-independent.
+    /// The distinct opening ids visited by
+    /// [`FactoredExpr::sources`](FactoredExpr::sources) on
+    /// [`output_expression`](Self::output_expression).
+    ///
+    /// Structurally dead products (a zero outer coefficient or an empty factor)
+    /// contribute no ids; live factors that evaluate to zero at runtime still
+    /// retain their ids.
+    ///
+    /// This is only the expression-referenced opening set, not necessarily the
+    /// full wire set absorbed into the transcript. Relations that emit extra
+    /// staged openings or skip aliased openings (for example Stage 2
+    /// `WriteLookupOutputToRD`/`VirtualInstruction` or Stage 6a committed
+    /// bytecode staged openings) adjust this set in
+    /// `ConcreteSumcheck::wire_output_openings`.
     fn expected_output_openings<F: Ring>(&self) -> BTreeSet<Self::OpeningId>
     where
         Self::OpeningId: Ord,
     {
-        referenced_openings([self.output_expression::<F>()])
+        referenced_openings(self.output_expression::<F>().into_factors())
     }
 }
 
 /// The distinct opening ids referenced by `expressions`.
-///
-/// A relation whose output is a product of factors can pass the factors
-/// instead of their expansion when no product term cancels: then the product
-/// references exactly the openings of its factors.
 pub fn referenced_openings<F, O: Ord, D, C>(
     expressions: impl IntoIterator<Item = Expr<F, O, D, C>>,
 ) -> BTreeSet<O> {

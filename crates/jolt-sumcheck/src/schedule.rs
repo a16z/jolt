@@ -111,7 +111,7 @@ impl DegreeSchedule {
     ///
     /// [`SumcheckError::ZeroBatchDegree`] or [`SumcheckError::DegreeOverflow`]
     /// at the first offending round.
-    pub(crate) fn validate<F: Field>(&self) -> Result<(), SumcheckError<F>> {
+    pub fn validate<F: Field>(&self) -> Result<(), SumcheckError<F>> {
         for (round, &degree) in self.degrees.iter().enumerate() {
             if degree == 0 {
                 return Err(SumcheckError::ZeroBatchDegree {
