@@ -23,6 +23,14 @@ compile_error!(
      Akita commitment axis (a lattice-friendly hiding commitment is a future workstream)"
 );
 
+// BLS12-381 replaces only the Dory curve. Akita proves over its own lattice
+// field, and the tracer fixes the field-inline unit's modulus to BN254's
+// scalar field on the Dory path.
+#[cfg(all(feature = "bls12-381", feature = "akita"))]
+compile_error!("the `bls12-381` and `akita` features are mutually exclusive");
+#[cfg(all(feature = "bls12-381", feature = "field-inline"))]
+compile_error!("the `bls12-381` and `field-inline` features are mutually exclusive");
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ZkConfig {
     Transparent,

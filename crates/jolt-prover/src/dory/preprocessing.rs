@@ -9,9 +9,8 @@ use jolt_claims::protocols::jolt::geometry::{
 };
 #[cfg(feature = "zk")]
 use jolt_crypto::DeriveSetup;
-use jolt_crypto::{Bn254G1, Pedersen, PedersenSetup};
-use jolt_dory::{DoryCommitment, DoryScheme};
-use jolt_field::{Fr, Ring};
+use jolt_crypto::PedersenSetup;
+use jolt_field::Ring;
 use jolt_kernels::committed_program::{
     build_committed_bytecode_coeffs, program_image_words_padded,
 };
@@ -30,10 +29,37 @@ use crate::{
     PreprocessingError,
 };
 
-pub type DoryProverPreprocessing = JoltProverPreprocessing<DoryScheme, Pedersen<Bn254G1>>;
-pub type DoryVerifierPreprocessing = JoltVerifierPreprocessing<DoryScheme, Pedersen<Bn254G1>>;
+#[cfg(not(feature = "bls12-381"))]
+mod curve {
+    pub use jolt_crypto::Bn254G1 as DoryG1;
+    use jolt_crypto::Pedersen;
+    pub use jolt_dory::{DoryCommitment, DoryHint, DoryScheme as DoryCurveScheme};
+    pub use jolt_field::Fr as DoryField;
 
-impl JoltProverPreprocessing<DoryScheme, Pedersen<Bn254G1>> {
+    pub type DoryVc = Pedersen<DoryG1>;
+}
+
+#[cfg(feature = "bls12-381")]
+mod curve {
+    pub use jolt_crypto::Bls12381G1 as DoryG1;
+    use jolt_crypto::TypedPedersen;
+    pub use jolt_dory::{
+        Bls12381DoryCommitment as DoryCommitment, Bls12381DoryHint as DoryHint,
+        Bls12381DoryScheme as DoryCurveScheme,
+    };
+    pub use jolt_field::Bls12381Fr as DoryField;
+
+    pub type DoryVc = TypedPedersen<DoryG1, DoryField>;
+}
+
+/// The Dory instantiation this build proves with: BN254 by default,
+/// BLS12-381 under the `bls12-381` feature.
+pub use curve::{DoryCommitment, DoryCurveScheme, DoryField, DoryG1, DoryHint, DoryVc};
+
+pub type DoryProverPreprocessing = JoltProverPreprocessing<DoryCurveScheme, DoryVc>;
+pub type DoryVerifierPreprocessing = JoltVerifierPreprocessing<DoryCurveScheme, DoryVc>;
+
+impl JoltProverPreprocessing<DoryCurveScheme, DoryVc> {
     pub fn verifier_preprocessing(&self) -> DoryVerifierPreprocessing {
         self.verifier.clone()
     }
@@ -43,7 +69,7 @@ impl JoltProverPreprocessing<DoryScheme, Pedersen<Bn254G1>> {
         clippy::expect_used,
         reason = "the ZK constructor always installs the BlindFold setup"
     )]
-    pub fn blindfold_setup(&self) -> PedersenSetup<Bn254G1> {
+    pub fn blindfold_setup(&self) -> PedersenSetup<DoryG1> {
         self.verifier
             .vc_setup
             .clone()
@@ -59,10 +85,10 @@ pub fn from_shared(
         &[],
         shared.program.max_padded_trace_length,
     );
-    let pcs_setup = DoryScheme::setup_prover(total_vars);
+    let pcs_setup = DoryCurveScheme::setup_prover(total_vars);
     let verifier = from_shared_parts(
         &shared,
-        DoryScheme::verifier_setup(&pcs_setup),
+        DoryCurveScheme::verifier_setup(&pcs_setup),
         blindfold_setup(&pcs_setup),
     )?;
     Ok(JoltProverPreprocessing {
@@ -74,8 +100,8 @@ pub fn from_shared(
 
 pub fn from_shared_parts(
     shared: &JoltSharedPreprocessing,
-    pcs_setup: <DoryScheme as CommitmentScheme>::VerifierSetup,
-    vc_setup: Option<PedersenSetup<Bn254G1>>,
+    pcs_setup: <DoryCurveScheme as CommitmentScheme>::VerifierSetup,
+    vc_setup: Option<PedersenSetup<DoryG1>>,
 ) -> Result<DoryVerifierPreprocessing, PreprocessingError> {
     JoltVerifierPreprocessing::new(
         ProgramPreprocessing::Full(Arc::clone(&shared.program)),
@@ -108,7 +134,7 @@ pub fn preprocess_committed_with_order(
             }
         })?;
     let image_candidate = program_image::precommitted_candidate(full.ram.bytecode_words.len());
-    let pcs_setup = DoryScheme::setup_prover(setup_total_vars(
+    let pcs_setup = DoryCurveScheme::setup_prover(setup_total_vars(
         &full.memory_layout,
         &[bytecode_candidate, image_candidate],
         full.max_padded_trace_length,
@@ -127,7 +153,7 @@ pub fn preprocess_committed_with_order(
     };
     let verifier = JoltVerifierPreprocessing::new(
         ProgramPreprocessing::Committed(committed_program),
-        DoryScheme::verifier_setup(&pcs_setup),
+        DoryCurveScheme::verifier_setup(&pcs_setup),
         blindfold_setup(&pcs_setup),
     )?;
     Ok(JoltProverPreprocessing {
@@ -145,7 +171,7 @@ pub fn preprocess_committed_with_order(
 pub fn commit_trusted_advice(
     preprocessing: &DoryProverPreprocessing,
     advice_bytes: &[u8],
-) -> Result<TrustedAdviceCommitment<DoryScheme>, PreprocessingError> {
+) -> Result<TrustedAdviceCommitment<DoryCurveScheme>, PreprocessingError> {
     let max_bytes = usize::try_from(
         preprocessing
             .verifier
@@ -162,17 +188,17 @@ pub fn commit_trusted_advice(
                 reason: error.to_string(),
             }
         })?;
-    let evaluations: Vec<Fr> = words.into_iter().map(Fr::from_u64).collect();
+    let evaluations: Vec<DoryField> = words.into_iter().map(DoryField::from_u64).collect();
     #[cfg(feature = "zk")]
-    let (commitment, hint) = DoryScheme::commit_zk(&evaluations, &preprocessing.pcs_setup)?;
+    let (commitment, hint) = DoryCurveScheme::commit_zk(&evaluations, &preprocessing.pcs_setup)?;
     #[cfg(not(feature = "zk"))]
-    let (commitment, hint) = DoryScheme::commit(&evaluations, &preprocessing.pcs_setup)?;
+    let (commitment, hint) = DoryCurveScheme::commit(&evaluations, &preprocessing.pcs_setup)?;
     Ok(TrustedAdviceCommitment { commitment, hint })
 }
 
 fn blindfold_setup(
-    setup: &<DoryScheme as CommitmentScheme>::ProverSetup,
-) -> Option<PedersenSetup<Bn254G1>> {
+    setup: &<DoryCurveScheme as CommitmentScheme>::ProverSetup,
+) -> Option<PedersenSetup<DoryG1>> {
     #[cfg(feature = "zk")]
     {
         Some(PedersenSetup::derive(setup, MAX_BLINDFOLD_GENERATORS))
@@ -209,44 +235,35 @@ fn setup_total_vars(
 }
 
 fn commit_table(
-    table: &[Fr],
+    table: &[DoryField],
     row_width: usize,
-    setup: &<DoryScheme as CommitmentScheme>::ProverSetup,
-) -> (
-    DoryCommitment,
-    <DoryScheme as CommitmentScheme>::OpeningHint,
-) {
-    let mut partial = DoryScheme::begin(setup);
+    setup: &<DoryCurveScheme as CommitmentScheme>::ProverSetup,
+) -> (DoryCommitment, DoryHint) {
+    let mut partial = DoryCurveScheme::begin(setup);
     for row in table.chunks(row_width) {
-        DoryScheme::feed(&mut partial, row, setup);
+        DoryCurveScheme::feed(&mut partial, row, setup);
     }
     #[cfg(feature = "zk")]
     {
-        DoryScheme::finish_zk_with_hint(partial, setup)
+        DoryCurveScheme::finish_zk_with_hint(partial, setup)
     }
     #[cfg(not(feature = "zk"))]
     {
-        DoryScheme::finish_with_hint(partial, setup)
+        DoryCurveScheme::finish_with_hint(partial, setup)
     }
 }
 
 fn commit_bytecode(
     full: &JoltProgramPreprocessing,
     trace_order: TracePolynomialOrder,
-    setup: &<DoryScheme as CommitmentScheme>::ProverSetup,
-) -> Result<
-    (
-        DoryCommitment,
-        <DoryScheme as CommitmentScheme>::OpeningHint,
-    ),
-    PreprocessingError,
-> {
+    setup: &<DoryCurveScheme as CommitmentScheme>::ProverSetup,
+) -> Result<(DoryCommitment, DoryHint), PreprocessingError> {
     let candidate = bytecode::bytecode_total_vars(full.bytecode.code_size).map_err(|error| {
         PreprocessingError::InvalidCommittedProgram {
             reason: error.to_string(),
         }
     })?;
-    let table = build_committed_bytecode_coeffs::<Fr>(&full.bytecode.bytecode, trace_order)
+    let table = build_committed_bytecode_coeffs::<DoryField>(&full.bytecode.bytecode, trace_order)
         .map_err(|error| PreprocessingError::InvalidCommittedProgram {
             reason: error.to_string(),
         })?;
@@ -257,14 +274,11 @@ fn commit_bytecode(
 fn commit_program_image(
     full: &JoltProgramPreprocessing,
     candidate: usize,
-    setup: &<DoryScheme as CommitmentScheme>::ProverSetup,
-) -> (
-    DoryCommitment,
-    <DoryScheme as CommitmentScheme>::OpeningHint,
-) {
-    let evaluations: Vec<Fr> = program_image_words_padded(&full.ram.bytecode_words)
+    setup: &<DoryCurveScheme as CommitmentScheme>::ProverSetup,
+) -> (DoryCommitment, DoryHint) {
+    let evaluations: Vec<DoryField> = program_image_words_padded(&full.ram.bytecode_words)
         .into_iter()
-        .map(Fr::from_u64)
+        .map(DoryField::from_u64)
         .collect();
     let row_width = 1usize << CommitmentMatrixShape::balanced(candidate).column_vars();
     commit_table(&evaluations, row_width, setup)

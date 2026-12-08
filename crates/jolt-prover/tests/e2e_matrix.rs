@@ -664,10 +664,8 @@ mod matrix {
     mod mode {
         use super::StreamingFamilies;
         use common::jolt_device::JoltDevice;
-        use jolt_crypto::{Bn254G1, Pedersen};
-        use jolt_dory::DoryScheme;
-        use jolt_field::Fr;
-        use jolt_prover::{dory, JoltBackend, JoltSharedPreprocessing, ProverConfig};
+        use jolt_prover::dory::{self, DoryCurveScheme, DoryField, DoryVc};
+        use jolt_prover::{JoltBackend, JoltSharedPreprocessing, ProverConfig};
         use jolt_transcript::{Keccak, ProverState, VerifierState};
         use jolt_witness::{JoltVmWitnessConfig, JoltVmWitnessInputs, TraceBackend};
 
@@ -699,11 +697,11 @@ mod matrix {
         /// Returns the verified proof's postcard bytes.
         pub(super) fn prove_with_config(
             case: &GuestCase,
-            backend: JoltBackend<Fr, DoryScheme>,
+            backend: JoltBackend<DoryField, DoryCurveScheme>,
             configure: impl FnOnce(&mut ProverConfig),
         ) -> Vec<u8> {
             let prepared = support::prepare(case);
-            let mut config = ProverConfig::derive_from_dimensions::<Fr>(
+            let mut config = ProverConfig::derive_from_dimensions::<DoryField>(
                 prepared.trace.dimensions,
                 &prepared.preprocessing.memory_layout,
                 prepared.preprocessing.ram.min_bytecode_address,
@@ -734,7 +732,7 @@ mod matrix {
                 .include_trusted_advice(trusted.is_some()),
                 JoltVmWitnessInputs::new(&prepared.program, &program_preprocessing, prepared.trace),
             );
-            let proof = dory::prove::<Fr, DoryScheme, Pedersen<Bn254G1>, ProverState<Keccak>>(
+            let proof = dory::prove::<DoryField, DoryCurveScheme, DoryVc, ProverState<Keccak>>(
                 backend.with_witness(&witness),
                 &preprocessing,
                 &config,
@@ -743,7 +741,7 @@ mod matrix {
             )
             .expect("Dory proof");
             let verify = |public_io: &JoltDevice| {
-                jolt_verifier::verify::<Fr, DoryScheme, Pedersen<Bn254G1>, VerifierState<'_, Keccak>>(
+                jolt_verifier::verify::<DoryField, DoryCurveScheme, DoryVc, VerifierState<'_, Keccak>>(
                     &preprocessing.verifier,
                     public_io,
                     &proof,

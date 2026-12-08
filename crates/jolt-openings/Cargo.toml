@@ -23,6 +23,7 @@ tracing.workspace = true
 [features]
 default = ["bn254", "parallel"]
 bn254 = ["jolt-crypto/bn254", "jolt-field/bn254"]
+bls12-381 = ["jolt-crypto/bls12-381", "jolt-field/bls12-381"]
 parallel = ["jolt-crypto/parallel", "jolt-poly/parallel"]
 
 [dev-dependencies]

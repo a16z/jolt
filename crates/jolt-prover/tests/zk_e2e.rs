@@ -24,10 +24,10 @@ mod zk {
     extern crate jolt_inlines_keccak256;
 
     use common::jolt_device::JoltDevice;
-    use jolt_crypto::{Bn254G1, Pedersen};
-    use jolt_dory::{DoryCommitment, DoryScheme};
-    use jolt_field::{Fr, Ring};
-    use jolt_prover::dory::DoryProverPreprocessing;
+    use jolt_field::Ring;
+    use jolt_prover::dory::{
+        DoryCommitment, DoryCurveScheme, DoryField, DoryProverPreprocessing, DoryVc,
+    };
     use jolt_prover::{JoltBackend, JoltSharedPreprocessing, ProverConfig};
     use jolt_riscv::JoltTraceRow;
     use jolt_transcript::{Keccak, ProverState, VerifierState};
@@ -37,7 +37,7 @@ mod zk {
 
     use crate::support::{self, with_zk_stack, GuestCase, PreparedGuest};
 
-    type Proof = JoltProof<DoryScheme, Pedersen<Bn254G1>>;
+    type Proof = JoltProof<DoryCurveScheme, DoryVc>;
 
     struct ProvedGuest {
         preprocessing: DoryProverPreprocessing,
@@ -54,7 +54,7 @@ mod zk {
     }
 
     fn derive_config(run: &PreparedGuest) -> ProverConfig {
-        ProverConfig::derive_from_dimensions::<Fr>(
+        ProverConfig::derive_from_dimensions::<DoryField>(
             run.trace.dimensions,
             &run.preprocessing.memory_layout,
             run.preprocessing.ram.min_bytecode_address,
@@ -66,7 +66,7 @@ mod zk {
 
     fn prove_guest(
         case: GuestCase,
-        backend: JoltBackend<Fr, DoryScheme>,
+        backend: JoltBackend<DoryField, DoryCurveScheme>,
         inspect_trace: impl FnOnce(&[JoltTraceRow]),
     ) -> ProvedGuest {
         let run = support::prepare(&case);
@@ -97,7 +97,7 @@ mod zk {
                 .expect("trusted advice commitment")
         });
         let proof =
-            jolt_prover::dory::prove::<Fr, DoryScheme, Pedersen<Bn254G1>, ProverState<Keccak>>(
+            jolt_prover::dory::prove::<DoryField, DoryCurveScheme, DoryVc, ProverState<Keccak>>(
                 backend.with_witness(&witness),
                 &preprocessing,
                 &config,
@@ -113,12 +113,12 @@ mod zk {
         }
     }
 
-    fn prove_muldiv(backend: JoltBackend<Fr, DoryScheme>) -> ProvedGuest {
+    fn prove_muldiv(backend: JoltBackend<DoryField, DoryCurveScheme>) -> ProvedGuest {
         prove_guest(muldiv_case(), backend, |_| {})
     }
 
     fn verify(proved: &ProvedGuest) -> Result<(), VerifierError> {
-        jolt_verifier::verify::<Fr, DoryScheme, Pedersen<Bn254G1>, VerifierState<'_, Keccak>>(
+        jolt_verifier::verify::<DoryField, DoryCurveScheme, DoryVc, VerifierState<'_, Keccak>>(
             &proved.preprocessing.verifier,
             &proved.public_io,
             &proved.proof,
@@ -144,7 +144,7 @@ mod zk {
             let JoltProofClaims::Zk { blindfold_proof } = &mut proved.proof.claims else {
                 panic!("ZK proof must carry BlindFold claims");
             };
-            blindfold_proof.random_u += Fr::from_u64(1);
+            blindfold_proof.random_u += DoryField::from_u64(1);
             assert!(verify(&proved).is_err());
         });
     }
@@ -166,16 +166,20 @@ mod zk {
                 ),
                 JoltVmWitnessInputs::new(&run.program, &program_preprocessing, run.trace),
             );
-            let proof =
-                jolt_prover::dory::prove::<Fr, DoryScheme, Pedersen<Bn254G1>, ProverState<Keccak>>(
-                    JoltBackend::reference().with_witness(&witness),
-                    &preprocessing,
-                    &config,
-                    None,
-                    &public_io,
-                )
-                .expect("committed ZK prove");
-            jolt_verifier::verify::<Fr, DoryScheme, Pedersen<Bn254G1>, VerifierState<'_, Keccak>>(
+            let proof = jolt_prover::dory::prove::<
+                DoryField,
+                DoryCurveScheme,
+                DoryVc,
+                ProverState<Keccak>,
+            >(
+                JoltBackend::reference().with_witness(&witness),
+                &preprocessing,
+                &config,
+                None,
+                &public_io,
+            )
+            .expect("committed ZK prove");
+            jolt_verifier::verify::<DoryField, DoryCurveScheme, DoryVc, VerifierState<'_, Keccak>>(
                 &preprocessing.verifier,
                 &public_io,
                 &proof,

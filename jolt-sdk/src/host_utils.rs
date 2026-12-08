@@ -10,14 +10,6 @@ use std::{
 use common::constants::RAM_START_ADDRESS;
 #[cfg(feature = "host")]
 use jolt_crypto::PedersenSetup;
-#[cfg(any(feature = "host", feature = "guest-verifier"))]
-use jolt_crypto::{Bn254G1, Pedersen};
-#[cfg(feature = "host")]
-use jolt_dory::DoryHint;
-#[cfg(any(feature = "host", feature = "guest-verifier"))]
-use jolt_dory::{DoryCommitment, DoryScheme};
-#[cfg(any(feature = "host", feature = "guest-verifier"))]
-use jolt_field::Fr;
 #[cfg(all(feature = "host", not(feature = "akita")))]
 use jolt_prover::dory::stages::stage0::TrustedAdviceCommitment;
 #[cfg(feature = "host")]
@@ -47,6 +39,46 @@ use tracer::TracerInlineExpansionProvider;
 
 #[cfg(feature = "host")]
 pub use jolt_host as host;
+
+/// The Dory instantiation: BN254 by default, BLS12-381 under the `bls12-381`
+/// feature. Guest verifiers do not link jolt-prover, so this mirrors
+/// `jolt_prover::dory`'s selection.
+#[cfg(all(
+    any(feature = "host", feature = "guest-verifier"),
+    not(feature = "bls12-381")
+))]
+mod curve {
+    pub use jolt_crypto::Bn254G1 as DoryG1;
+    use jolt_crypto::Pedersen;
+    #[cfg(feature = "host")]
+    pub use jolt_dory::DoryHint;
+    pub use jolt_dory::{DoryCommitment, DoryScheme as DoryCurveScheme};
+    pub use jolt_field::Fr as DoryField;
+
+    pub type DoryVc = Pedersen<DoryG1>;
+}
+
+#[cfg(all(
+    any(feature = "host", feature = "guest-verifier"),
+    feature = "bls12-381"
+))]
+mod curve {
+    pub use jolt_crypto::Bls12381G1 as DoryG1;
+    use jolt_crypto::TypedPedersen;
+    #[cfg(feature = "host")]
+    pub use jolt_dory::Bls12381DoryHint as DoryHint;
+    pub use jolt_dory::{
+        Bls12381DoryCommitment as DoryCommitment, Bls12381DoryScheme as DoryCurveScheme,
+    };
+    pub use jolt_field::Bls12381Fr as DoryField;
+
+    pub type DoryVc = TypedPedersen<DoryG1, DoryField>;
+}
+
+#[cfg(any(feature = "host", feature = "guest-verifier"))]
+use curve::{DoryCommitment, DoryCurveScheme, DoryField, DoryVc};
+#[cfg(feature = "host")]
+use curve::{DoryG1, DoryHint};
 /// The duplex sponge of the Fiat-Shamir transcript: Keccak, or Blake2b512 with
 /// the `transcript-blake2b` feature.
 #[cfg(all(
@@ -68,9 +100,9 @@ pub use tracer::TracerBackend;
 
 pub use common::jolt_device::{JoltDevice, MemoryConfig, MemoryLayout};
 #[cfg(feature = "host")]
-pub use jolt_dory::DoryScheme as PCS;
+pub use curve::{DoryCurveScheme as PCS, DoryField as F};
 #[cfg(feature = "host")]
-pub use jolt_field::{Fr as F, JoltField};
+pub use jolt_field::JoltField;
 #[cfg(feature = "host")]
 pub use jolt_openings::CommitmentScheme;
 #[cfg(feature = "host")]
@@ -85,11 +117,11 @@ pub type ProgramPreprocessing = GenericProgramPreprocessing<PCS>;
 pub use tracer::AdviceTape;
 
 #[cfg(feature = "host")]
-pub type VerifierPCS = DoryScheme;
+pub type VerifierPCS = DoryCurveScheme;
 #[cfg(feature = "host")]
-pub type VerifierVC = Pedersen<Bn254G1>;
+pub type VerifierVC = DoryVc;
 #[cfg(feature = "host")]
-pub type VerifierField = Fr;
+pub type VerifierField = DoryField;
 #[cfg(feature = "host")]
 pub type VerifierTranscript<'a> = VerifierState<'a, ProtocolSponge>;
 #[cfg(feature = "host")]
@@ -105,7 +137,7 @@ pub type VerifierTrustedAdviceCommitment = DoryCommitment;
 pub type TrustedAdviceOpeningHint = DoryHint;
 
 #[cfg(feature = "host")]
-pub type BlindfoldSetup = PedersenSetup<Bn254G1>;
+pub type BlindfoldSetup = PedersenSetup<DoryG1>;
 
 #[cfg(feature = "host")]
 fn program_preprocessing(
@@ -170,11 +202,11 @@ pub fn verifier_preprocessing_from_prover(
 }
 
 #[cfg(all(feature = "guest-verifier", not(feature = "host")))]
-pub type VerifierPCS = DoryScheme;
+pub type VerifierPCS = DoryCurveScheme;
 #[cfg(all(feature = "guest-verifier", not(feature = "host")))]
-pub type VerifierVC = Pedersen<Bn254G1>;
+pub type VerifierVC = DoryVc;
 #[cfg(all(feature = "guest-verifier", not(feature = "host")))]
-pub type VerifierField = Fr;
+pub type VerifierField = DoryField;
 #[cfg(all(feature = "guest-verifier", not(feature = "host")))]
 pub type VerifierTranscript<'a> = VerifierState<'a, ProtocolSponge>;
 #[cfg(all(feature = "guest-verifier", not(feature = "host")))]

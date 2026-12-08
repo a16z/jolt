@@ -45,12 +45,6 @@ use std::time::{Duration, Instant};
 use clap::ValueEnum;
 #[cfg(feature = "akita")]
 use jolt_akita::{AkitaChunkProfile, AkitaField};
-#[cfg(not(feature = "akita"))]
-use jolt_crypto::{Bn254G1, Pedersen};
-#[cfg(not(feature = "akita"))]
-use jolt_dory::DoryScheme;
-#[cfg(not(feature = "akita"))]
-use jolt_field::Fr;
 use jolt_field::JoltField;
 use jolt_host::memory::Allocatable;
 use jolt_host::{GuestElf, JoltProgramSource, Program};
@@ -69,7 +63,7 @@ use jolt_program::preprocess::JoltProgramPreprocessing;
 #[cfg(feature = "field-inline")]
 use jolt_riscv::RV64IMAC_JOLT_FIELD_INLINE;
 #[cfg(not(feature = "akita"))]
-type ProofField = Fr;
+type ProofField = DoryField;
 #[cfg(feature = "akita")]
 type ProofField = AkitaField;
 #[cfg(not(feature = "akita"))]
@@ -79,6 +73,8 @@ use jolt_witness::{JoltVmWitnessConfig, JoltVmWitnessInputs, TraceBackend};
 use rayon::ThreadPoolBuilder;
 use tracer::execution_backend::TracerBackend;
 
+#[cfg(not(feature = "akita"))]
+use crate::dory::{DoryCurveScheme, DoryField, DoryVc};
 use crate::JoltBackend;
 use crate::JoltSharedPreprocessing;
 use crate::MemoryBudget;
@@ -100,19 +96,25 @@ fn scale_to_target_ops(target_cycles: usize, cycles_per_op: f64) -> u32 {
 }
 
 /// The compiled protocol's artifact-name suffix: one compiled harness proves
-/// exactly one protocol, and the Akita runs must never collide with the
-/// homomorphic runs' trace names, `latest_` links, or CSV rows (the Dory
-/// names stay unsuffixed — they are the paths existing consumers key on).
-#[cfg(not(feature = "akita"))]
+/// exactly one protocol, and the Akita and BLS12-381 Dory runs must never
+/// collide with the BN254 Dory runs' trace names, `latest_` links, or CSV rows
+/// (the BN254 Dory names stay unsuffixed — they are the paths existing
+/// consumers key on).
+#[cfg(not(any(feature = "akita", feature = "bls12-381")))]
 const PROTOCOL_SUFFIX: &str = "";
+#[cfg(all(feature = "bls12-381", not(feature = "akita")))]
+const PROTOCOL_SUFFIX: &str = "_bls12_381";
 #[cfg(feature = "akita")]
 const PROTOCOL_SUFFIX: &str = "_akita";
 
 /// The compiled protocol's name: `run.protocol` in `summary.json`, `pcs` in
 /// `--result-json` (checked against the suite case by `scripts/bench/run.py`),
-/// and the `--protocol` value `scripts/benchmark_summary.py` selects its rows by.
-#[cfg(not(feature = "akita"))]
+/// and the `--protocol` value `scripts/benchmark_summary.py` selects its rows by
+/// (the scripts accept only `dory` and `akita`; BLS12-381 runs are local only).
+#[cfg(not(any(feature = "akita", feature = "bls12-381")))]
 const PROTOCOL: &str = "dory";
+#[cfg(all(feature = "bls12-381", not(feature = "akita")))]
+const PROTOCOL: &str = "dory-bls12-381";
 #[cfg(feature = "akita")]
 const PROTOCOL: &str = "akita";
 
@@ -1155,7 +1157,7 @@ fn prove_workload(
     let memory_layout = program_preprocessing.memory_layout.clone();
     let max_trace_length = program_preprocessing.max_padded_trace_length;
 
-    let config = ProverConfig::derive_from_dimensions::<Fr>(
+    let config = ProverConfig::derive_from_dimensions::<DoryField>(
         trace_output.dimensions,
         &memory_layout,
         program_preprocessing.ram.min_bytecode_address,
@@ -1164,13 +1166,13 @@ fn prove_workload(
     )
     .expect("derive config");
     if let Some(budget) = memory_budget {
-        let budget = reserve_profile_owners::<Fr>(
+        let budget = reserve_profile_owners::<DoryField>(
             budget,
             &trace_output,
             jolt_program,
             &program_preprocessing,
         )?;
-        let _ = budget.check_known_eager::<Fr>(&config, &trace_output.trace)?;
+        let _ = budget.check_known_eager::<DoryField>(&config, &trace_output.trace)?;
     }
     let shared_preprocessing =
         JoltSharedPreprocessing::new(program_preprocessing).expect("shared preprocessing");
@@ -1195,8 +1197,8 @@ fn prove_workload(
     ));
 
     let backend = match args.backend {
-        BackendKind::Reference => JoltBackend::<Fr, DoryScheme>::reference(),
-        BackendKind::Optimized => JoltBackend::<Fr, DoryScheme>::optimized()
+        BackendKind::Reference => JoltBackend::<DoryField, DoryCurveScheme>::reference(),
+        BackendKind::Optimized => JoltBackend::<DoryField, DoryCurveScheme>::optimized()
             .with_streaming(args.streaming.unwrap_or_default().families),
     };
 
@@ -1205,7 +1207,7 @@ fn prove_workload(
     // `jolt_prover::prove` root span covers exactly this interval; the
     // Instant is the `--format none` no-subscriber baseline.
     let now = Instant::now();
-    let proof = crate::dory::prove::<Fr, DoryScheme, Pedersen<Bn254G1>, ProverState<Keccak>>(
+    let proof = crate::dory::prove::<DoryField, DoryCurveScheme, DoryVc, ProverState<Keccak>>(
         backend.with_witness(&witness),
         &prover_preprocessing,
         &config,
@@ -1232,7 +1234,7 @@ fn prove_workload(
         .build()
         .expect("single-threaded verifier pool must build");
     let verify = || {
-        jolt_verifier::verify::<Fr, DoryScheme, Pedersen<Bn254G1>, VerifierState<'_, Keccak>>(
+        jolt_verifier::verify::<DoryField, DoryCurveScheme, DoryVc, VerifierState<'_, Keccak>>(
             &prover_preprocessing.verifier,
             &public_io,
             &proof,

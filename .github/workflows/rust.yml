@@ -280,6 +280,16 @@ jobs:
         run: cargo clippy -p jolt-crypto --all-targets --features bls12-381 -- -D warnings
       - name: cargo clippy -p jolt-crypto --no-default-features --features bls12-381
         run: cargo clippy -p jolt-crypto --all-targets --no-default-features --features bls12-381 -- -D warnings
+      - name: cargo clippy -p jolt-prover --features bls12-381,prover-fixtures
+        run: cargo clippy -p jolt-prover --all-targets --features bls12-381,prover-fixtures -- -D warnings
+      - name: cargo clippy -p jolt-prover --features bls12-381,prover-fixtures,zk
+        run: cargo clippy -p jolt-prover --all-targets --features bls12-381,prover-fixtures,zk -- -D warnings
+      - name: cargo clippy -p jolt-prover --features bls12-381,profiling
+        run: cargo clippy -p jolt-prover --all-targets --features bls12-381,profiling -- -D warnings
+      - name: cargo clippy -p jolt-verifier --features bls12-381
+        run: cargo clippy -p jolt-verifier --all-targets --features bls12-381 -- -D warnings
+      - name: cargo clippy -p jolt-sdk --features host,bls12-381
+        run: cargo clippy -p jolt-sdk --all-targets --features host,bls12-381 -- -D warnings
 
   machete:
     runs-on: ubuntu-latest
@@ -459,6 +469,48 @@ jobs:
           tool: nextest
       - name: Run jolt-prover tests with zk feature
         run: cargo nextest run --cargo-profile ci -p jolt-prover --features prover-fixtures,zk
+
+  test-prover-bls12-381:
+    runs-on: ubuntu-latest
+    name: Test jolt-prover (bls12-381)
+    # Representative guests over Dory on BLS12-381, clear and ZK: plain,
+    # hashing, a full padded domain, trusted advice, committed programs and
+    # BlindFold tampering. The BN254 lanes run the full suites.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+        with:
+          components: rust-src
+          cache: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: release-tests
+          save-if: false
+          cache-directories: ~/.cache/dory
+      - name: Cache ZeroOS musl toolchain
+        id: cache-zeroos-musl
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.zeroos/musl
+          key: zeroos-musl-toolchain-musl-1.2.3-gcc-9.4.0-Linux-x86_64
+      - name: Install ZeroOS musl toolchain
+        if: steps.cache-zeroos-musl.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL https://github.com/LayerZero-Labs/ZeroOS/releases/download/musl-toolchain-musl-1.2.3-gcc-9.4.0/zeroos-musl-toolchain-musl-1.2.3-gcc-9.4.0-Linux-x86_64.tar.gz -o /tmp/zeroos-musl.tar.gz
+          mkdir -p ~/.zeroos
+          tar -xzf /tmp/zeroos-musl.tar.gz -C ~/.zeroos
+      - name: Build and install jolt CLI
+        run: cargo install --path . --locked --force --profile ci --target-dir target
+      - name: Install nextest
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2
+        with:
+          tool: nextest
+      - name: Run BLS12-381 clear end-to-end tests
+        run: >-
+          cargo nextest run --cargo-profile ci -p jolt-prover --features prover-fixtures,bls12-381
+          -E 'binary(e2e_matrix) & test(/::clear::(fibonacci|sha2|exact_domain|advice_consumer)$/)'
+      - name: Run BLS12-381 ZK end-to-end tests
+        run: cargo nextest run --cargo-profile ci -p jolt-prover --features prover-fixtures,bls12-381,zk -E 'binary(zk_e2e)'
 
   test-prover-akita:
     runs-on: ubuntu-latest
