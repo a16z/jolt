@@ -1,5 +1,4 @@
-/// BlindFold applies only to the homomorphic build: no zk protocol exists
-/// over the Akita axis (`akita` and `zk` are mutually exclusive features).
+/// BlindFold is the Dory zero-knowledge backend.
 #[cfg(not(feature = "akita"))]
 #[doc(hidden)]
 pub mod blindfold;
@@ -9,3 +8,7 @@ pub(crate) mod committed;
 pub mod inputs;
 #[doc(hidden)]
 pub mod outputs;
+
+#[cfg(all(feature = "akita", feature = "zk"))]
+#[doc(hidden)]
+pub mod whiteout;

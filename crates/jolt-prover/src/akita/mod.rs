@@ -8,3 +8,7 @@ mod stage0;
 mod stage8;
 pub mod witness;
 pub use prover::prove;
+
+mod stages;
+#[cfg(feature = "zk")]
+pub mod whiteout;

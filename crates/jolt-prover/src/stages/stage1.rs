@@ -15,7 +15,7 @@ use jolt_crypto::VectorCommitment;
 use jolt_field::JoltField;
 use jolt_kernels::{JoltBackend, KernelContext};
 use jolt_openings::CommitmentScheme;
-#[cfg(feature = "zk")]
+#[cfg(all(feature = "zk", not(feature = "akita")))]
 use jolt_sumcheck::CommittedSumcheckWitness;
 use jolt_sumcheck::SumcheckProof;
 use jolt_transcript::{FieldTranscript, ProverTranscript};
@@ -44,9 +44,9 @@ pub struct Stage1ProverOutput<F: JoltField, C> {
     pub sumcheck_proof: SumcheckProof<F, C>,
     pub claims: Stage1OutputClaims<F>,
     pub clear_output: Stage1ClearOutput<F>,
-    #[cfg(feature = "zk")]
+    #[cfg(all(feature = "zk", not(feature = "akita")))]
     pub uniskip_witness: CommittedSumcheckWitness<F>,
-    #[cfg(feature = "zk")]
+    #[cfg(all(feature = "zk", not(feature = "akita")))]
     pub committed_witness: CommittedSumcheckWitness<F>,
 }
 
@@ -92,9 +92,9 @@ where
     };
     // The committed path grinds no stage-1 nonce, matching the verifier's ZK
     // branch (ZK runs over BN254 only, where no site needs one).
-    #[cfg(feature = "zk")]
+    #[cfg(all(feature = "zk", not(feature = "akita")))]
     let pow_nonce = None;
-    #[cfg(not(feature = "zk"))]
+    #[cfg(any(not(feature = "zk"), feature = "akita"))]
     let pow_nonce = grind_pow::<F, _>(PowSite::Stage1, transcript)?;
     let challenges = sumchecks.draw_challenges(transcript)?;
     let input_points = sumchecks.empty_input_points();
@@ -105,18 +105,20 @@ where
     };
 
     let mut scheduler = backend.build_round_scheduler();
-    let proved = sumchecks.prove(
-        backend,
-        &mut *scheduler,
-        &inputs,
-        &input_points,
-        &challenges,
-        mode.recorder()?,
-        transcript,
-    )?;
-    #[cfg(feature = "zk")]
+    let proved = mode.with_recorder(|recorder| {
+        sumchecks.prove(
+            backend,
+            &mut *scheduler,
+            &inputs,
+            &input_points,
+            &challenges,
+            recorder,
+            transcript,
+        )
+    })?;
+    #[cfg(all(feature = "zk", not(feature = "akita")))]
     let (sumcheck_proof, committed_witness) = crate::recorder::split_recorded(proved.recorded)?;
-    #[cfg(not(feature = "zk"))]
+    #[cfg(any(not(feature = "zk"), feature = "akita"))]
     let sumcheck_proof = proved.recorded.proof.into();
 
     let claims = Stage1OutputClaims::new(proved_uniskip.output_claim, proved.output_claims.clone());
@@ -128,9 +130,9 @@ where
         sumcheck_proof,
         claims,
         clear_output,
-        #[cfg(feature = "zk")]
+        #[cfg(all(feature = "zk", not(feature = "akita")))]
         uniskip_witness: proved_uniskip.witness,
-        #[cfg(feature = "zk")]
+        #[cfg(all(feature = "zk", not(feature = "akita")))]
         committed_witness,
     })
 }
@@ -218,7 +220,7 @@ mod field_inline_round_trip {
 /// `stage1::verify`'s zk body over its public constituents (the tau draw,
 /// `uniskip::verify_zk`, the batch `verify_zk`) and must land on the
 /// prover's forward transcript bytes.
-#[cfg(all(test, feature = "field-inline", feature = "zk"))]
+#[cfg(all(test, feature = "field-inline", feature = "zk", not(feature = "akita")))]
 #[expect(clippy::unwrap_used, reason = "test module")]
 mod field_inline_zk {
     use common::constants::MAX_BLINDFOLD_GENERATORS;

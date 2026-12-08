@@ -9,7 +9,7 @@ mod setup;
 mod tests;
 
 pub use opening::{AkitaWhiteoutOpening, AkitaWhiteoutProof};
-pub use prover::{AkitaWhiteoutProverPads, AkitaWhiteoutProverPrefix};
+pub use prover::{AkitaPadOpening, AkitaWhiteoutProverPads, AkitaWhiteoutProverPrefix};
 pub use setup::{AkitaWhiteoutFinalGroup, AkitaWhiteoutSetup, AkitaWhiteoutShape};
 
 fn backend_error(error: impl Into<ErasedSource>) -> ZkError {

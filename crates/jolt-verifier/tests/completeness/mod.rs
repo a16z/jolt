@@ -22,5 +22,5 @@ pub mod field_inline;
     not(feature = "field-inline")
 ))]
 pub mod standard;
-#[cfg(not(feature = "field-inline"))]
+#[cfg(all(not(feature = "akita"), not(feature = "field-inline")))]
 pub mod zk;

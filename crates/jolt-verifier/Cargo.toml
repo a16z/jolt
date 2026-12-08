@@ -32,8 +32,7 @@ field-inline = [
 ]
 zk = ["jolt-prover/zk"]
 # The Akita commitment mode: native one-hot trace columns and auxiliary
-# objects share one batch opening. Mutually exclusive with
-# `zk` — one PIOP per compiled verifier.
+# objects share one batch opening. With `zk` the opening uses Whiteout.
 akita = ["jolt-prover/akita", "jolt-claims/akita", "tracer/fp128-field-inline"]
 
 [dependencies]

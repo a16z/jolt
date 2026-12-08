@@ -1,6 +1,8 @@
 use jolt_claims::protocols::jolt::{JoltCommittedPolynomial, JoltRelationId};
 use jolt_riscv::JoltInstructionKind;
 use jolt_transcript::VerificationError;
+#[cfg(all(feature = "akita", feature = "zk"))]
+use jolt_zk::masking::ZkError;
 
 use crate::config::JoltProtocolConfig;
 use crate::stages::ids::{VerifierChallengeId, VerifierDerivedId};
@@ -9,6 +11,10 @@ use jolt_claims::protocols::composed::ComposedOpeningId;
 
 #[derive(Debug, thiserror::Error)]
 pub enum VerifierError {
+    #[cfg(all(feature = "akita", feature = "zk"))]
+    #[error(transparent)]
+    Whiteout(#[from] ZkError),
+
     #[error("proof protocol config {got:?} does not match verifier config {expected:?}")]
     ProtocolConfigMismatch {
         expected: JoltProtocolConfig,

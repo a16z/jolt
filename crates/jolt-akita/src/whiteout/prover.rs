@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use akita_config::CommitmentConfig;
 use akita_params::{BasisMode, PrecommittedGroupProfiles};
 use akita_pcs::{
@@ -29,9 +31,10 @@ use crate::{
     adapters::{
         akita_ordered_evaluations, one_hot_polynomial, reverse_point, serialize_akita,
         with_backend_pool, AkitaBackendDensePoly, AkitaBackendFlavor, AkitaBackendHint,
-        AkitaHintSource,
+        AkitaHintSource, AKITA_SOURCE_RING_DIMENSION,
     },
-    AkitaCommitment, AkitaField, AkitaProverHint, AkitaProverTranscript,
+    AkitaCommitment, AkitaField, AkitaProverHint, AkitaProverTranscript, TraceOneHotColumn,
+    TraceOneHotRows,
 };
 
 use super::{
@@ -43,7 +46,8 @@ use super::{
     AkitaWhiteoutOpening, AkitaWhiteoutProof, AkitaWhiteoutShape,
 };
 
-pub type AkitaWhiteoutProverPads = CommittedPads<AkitaField, PadOpening<AkitaField>>;
+pub type AkitaPadOpening = PadOpening<AkitaField>;
+pub type AkitaWhiteoutProverPads = CommittedPads<AkitaField, AkitaPadOpening>;
 
 /// Prover state at the cut, including the private auxiliary values to mask.
 pub struct AkitaWhiteoutProverPrefix {
@@ -125,30 +129,77 @@ impl AkitaWhiteoutShape {
                     .map_err(backend_error)
             })
         })?;
-        let commitment = AkitaCommitment {
-            backend_flavor: flavor,
-            layout_digest,
-            num_vars,
+        package_group(output, layout_digest, num_vars, poly_count, flavor, k)
+    }
+
+    /// Commits the kernel's native row source without materializing its columns.
+    pub fn commit_trace(
+        &self,
+        layout_digest: [u8; 32],
+        rows: Arc<dyn TraceOneHotRows>,
+    ) -> Result<(AkitaCommitment, AkitaProverHint), ZkError> {
+        let (group, flavor, k) = self.group_metadata(self.precommitted.len())?;
+        let poly_count = group.num_polynomials();
+        let num_vars = group.num_vars();
+        if flavor != AkitaBackendFlavor::OneHot
+            || rows.num_columns() != poly_count
+            || rows.num_rows().checked_mul(k)
+                != u32::try_from(num_vars)
+                    .ok()
+                    .and_then(|bits| 1usize.checked_shl(bits))
+        {
+            return Err(ZkError::InvalidRelation {
+                reason: "invalid Whiteout trace source shape",
+            });
+        }
+        let output = with_backend_pool(|| {
+            let columns = TraceOneHotColumn::new(k, AKITA_SOURCE_RING_DIMENSION, rows)?;
+            with_opening!(&self.opening, |opening| {
+                let source = opening.pcs.backend.import_source(columns)?;
+                let row = opening.pcs.catalog.resolve_selection(opening.selection)?;
+                opening.pcs.backend.commit(
+                    &opening.pcs.catalog,
+                    &source,
+                    GroupContext::explicit(&row.profiles().final_group),
+                )
+            })
+        })
+        .map_err(backend_error)?;
+        package_group(output, layout_digest, num_vars, poly_count, flavor, k)
+    }
+}
+
+fn package_group(
+    output: CommitOutput<AkitaField, AkitaField>,
+    layout_digest: [u8; 32],
+    num_vars: usize,
+    poly_count: usize,
+    flavor: AkitaBackendFlavor,
+    k: usize,
+) -> Result<(AkitaCommitment, AkitaProverHint), ZkError> {
+    let commitment = AkitaCommitment {
+        backend_flavor: flavor,
+        layout_digest,
+        num_vars,
+        poly_count,
+        one_hot_k: k,
+        backend_coeff_len: output.committed_group.rows().coeff_len(),
+        serialized_backend_bytes: serialize_akita(output.committed_group.commitment())
+            .map_err(backend_error)?,
+    };
+    let source = match flavor {
+        AkitaBackendFlavor::Dense => AkitaHintSource::Dense { poly_count },
+        AkitaBackendFlavor::OneHot => AkitaHintSource::OneHot {
             poly_count,
             one_hot_k: k,
-            backend_coeff_len: output.committed_group.rows().coeff_len(),
-            serialized_backend_bytes: serialize_akita(output.committed_group.commitment())
-                .map_err(backend_error)?,
-        };
-        let source = match flavor {
-            AkitaBackendFlavor::Dense => AkitaHintSource::Dense { poly_count },
-            AkitaBackendFlavor::OneHot => AkitaHintSource::OneHot {
-                poly_count,
-                one_hot_k: k,
-            },
-        };
-        let hint = AkitaProverHint {
-            commitment: commitment.clone(),
-            backend: Some((output.committed_group, output.private_handle)),
-            source,
-        };
-        Ok((commitment, hint))
-    }
+        },
+    };
+    let hint = AkitaProverHint {
+        commitment: commitment.clone(),
+        backend: Some((output.committed_group, output.private_handle)),
+        source,
+    };
+    Ok((commitment, hint))
 }
 
 impl AkitaWhiteoutOpening {

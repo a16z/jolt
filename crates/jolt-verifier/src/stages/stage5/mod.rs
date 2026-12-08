@@ -4,7 +4,7 @@ pub mod instruction_read_raf;
 pub mod outputs;
 pub mod ram_ra_claim_reduction;
 pub mod registers_val_evaluation;
-mod verify;
+pub(crate) mod verify;
 
 #[cfg(feature = "field-inline")]
 pub use field_registers_val_evaluation::FieldRegistersValEvaluationOutputClaims;

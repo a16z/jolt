@@ -30,15 +30,9 @@
 //! [`error`]: ProverError
 //! [`recorder`]: ProofMode
 
-// The Akita protocol is transparent-only: its native openings have no
-// hiding mode and the BlindFold tail has no Akita plumbing (the same
-// exclusion enforced by the public prover configuration).
-#[cfg(all(feature = "akita", feature = "zk"))]
-compile_error!("the `akita` and `zk` features are mutually exclusive");
-
 #[cfg(feature = "akita")]
 pub mod akita;
-#[cfg(feature = "zk")]
+#[cfg(all(feature = "zk", not(feature = "akita")))]
 mod blindfold;
 mod boundary;
 mod config;
@@ -53,8 +47,10 @@ pub mod profile;
 mod recorder;
 pub mod stages;
 
-#[cfg(feature = "akita")]
+#[cfg(all(feature = "akita", not(feature = "zk")))]
 pub use akita::prove;
+#[cfg(all(feature = "akita", feature = "zk"))]
+pub use akita::whiteout::prove;
 pub use config::{CommittedProgramCandidates, ProverConfig};
 #[cfg(not(feature = "akita"))]
 pub use dory::prove;

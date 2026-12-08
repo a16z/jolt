@@ -91,7 +91,10 @@ impl AkitaWhiteoutSetup {
         if let Some(shape) = shapes.get(groups) {
             return Ok(Arc::clone(shape));
         }
-        let shape = Arc::new(with_backend_pool(|| self.plan(groups)).map_err(backend_error)?);
+        let shape = tracing::info_span!("whiteout_shape_setup")
+            .in_scope(|| with_backend_pool(|| self.plan(groups)))
+            .map_err(backend_error)?;
+        let shape = Arc::new(shape);
         let _ = shapes.insert(groups.clone(), Arc::clone(&shape));
         Ok(shape)
     }
@@ -181,7 +184,10 @@ impl AkitaWhiteoutShape {
         if let Some((_, tail)) = tails.iter().find(|(cached, _)| cached == layout) {
             return Ok(Arc::clone(tail));
         }
-        let tail = Arc::new(with_backend_pool(|| self.plan_tail(layout)).map_err(backend_error)?);
+        let tail = tracing::info_span!("whiteout_tail_setup")
+            .in_scope(|| with_backend_pool(|| self.plan_tail(layout)))
+            .map_err(backend_error)?;
+        let tail = Arc::new(tail);
         tails.push((layout.clone(), Arc::clone(&tail)));
         Ok(tail)
     }

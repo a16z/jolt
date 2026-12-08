@@ -46,7 +46,7 @@ field-inline = [
 # prover proves exactly one protocol: this feature swaps the proof shape to
 # the Akita envelope, so the Dory (elliptic-curve) path `src/dory` is
 # compiled out and the Akita (lattice) path `src/akita` replaces it.
-# Mutually exclusive with `zk` (compile error on the combination).
+# With `zk`, the native opening uses Whiteout.
 akita = [
   "dep:jolt-akita",
   "dep:akita-params",
@@ -67,6 +67,8 @@ zk = [
   "jolt-kernels/zk",
   "dep:jolt-zk",
   "jolt-zk/blindfold",
+  "jolt-zk/masking-prover",
+  "jolt-akita?/zk",
   "jolt-zk/parallel",
   "dep:rand_core",
   "jolt-sumcheck/committed",

@@ -93,18 +93,7 @@ where
     VC: VectorCommitment<Field = PCS::Field>,
     T: FieldTranscript<PCS::Field>,
 {
-    let log_k = crate::num::ilog2(checked.ram_K);
-    let trace_dimensions = formula_dimensions.trace;
-
-    let sumchecks = Stage5Sumchecks {
-        instruction_read_raf: InstructionReadRaf::new(formula_dimensions.instruction_read_raf),
-        ram_ra_claim_reduction: RamRaClaimReduction::new(trace_dimensions, log_k),
-        registers_val_evaluation: RegistersValEvaluation::new(trace_dimensions),
-        #[cfg(feature = "field-inline")]
-        field_registers_val_evaluation: FieldRegistersValEvaluation::new(
-            FieldRegistersTraceDimensions::new(trace_dimensions.log_t()),
-        ),
-    };
+    let sumchecks = build_stage5_batch(checked.ram_K, formula_dimensions);
 
     // Draw each relation's batching gamma in declaration order (instruction, then RAM);
     // registers draws nothing, and neither does the `field-inline` value-evaluation member.
@@ -177,5 +166,23 @@ where
             output_points,
             instruction_r_address,
         }))
+    }
+}
+
+pub(crate) fn build_stage5_batch<F: JoltField>(
+    ram_k: usize,
+    formula_dimensions: &JoltFormulaDimensions,
+) -> Stage5Sumchecks<F> {
+    let log_k = crate::num::ilog2(ram_k);
+    let trace_dimensions = formula_dimensions.trace;
+
+    Stage5Sumchecks {
+        instruction_read_raf: InstructionReadRaf::new(formula_dimensions.instruction_read_raf),
+        ram_ra_claim_reduction: RamRaClaimReduction::new(trace_dimensions, log_k),
+        registers_val_evaluation: RegistersValEvaluation::new(trace_dimensions),
+        #[cfg(feature = "field-inline")]
+        field_registers_val_evaluation: FieldRegistersValEvaluation::new(
+            FieldRegistersTraceDimensions::new(trace_dimensions.log_t()),
+        ),
     }
 }

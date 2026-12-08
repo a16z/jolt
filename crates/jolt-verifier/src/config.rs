@@ -1,7 +1,8 @@
 //! Verifier-selected protocol configuration.
 //!
 //! Every protocol axis is fixed at compile time — the `zk` feature selects
-//! BlindFold, the `akita` feature selects Akita commitments, the
+//! BlindFold with Dory or Whiteout with Akita, the `akita` feature selects
+//! Akita commitments, the
 //! `field-inline` feature enables the native
 //! field-register extension — so one compiled verifier runs exactly one
 //! protocol. A proof self-describes its axes and [`validate_proof_config`]
@@ -17,16 +18,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::VerifierError;
 
-#[cfg(all(feature = "zk", feature = "akita"))]
-compile_error!(
-    "the `zk` and `akita` features are mutually exclusive: no zk protocol exists over the \
-     Akita commitment axis (a lattice-friendly hiding commitment is a future workstream)"
-);
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ZkConfig {
     Transparent,
     BlindFold,
+    #[cfg(all(feature = "akita", feature = "zk"))]
+    Whiteout,
 }
 
 /// The commitment axis of the protocol: how committed polynomials are
@@ -52,7 +49,7 @@ impl JoltProtocolConfig {
     pub const fn for_zk(zk: bool) -> Self {
         Self {
             zk: if zk {
-                ZkConfig::BlindFold
+                ZK_PROTOCOL
             } else {
                 ZkConfig::Transparent
             },
@@ -72,8 +69,13 @@ pub const JOLT_VERIFIER_INSTRUCTION_PROFILE: JoltInstructionProfile = RV64IMAC_J
 #[cfg(not(feature = "field-inline"))]
 pub const JOLT_VERIFIER_INSTRUCTION_PROFILE: JoltInstructionProfile = RV64IMAC_JOLT;
 
+#[cfg(all(feature = "akita", feature = "zk"))]
+const ZK_PROTOCOL: ZkConfig = ZkConfig::Whiteout;
+#[cfg(not(all(feature = "akita", feature = "zk")))]
+const ZK_PROTOCOL: ZkConfig = ZkConfig::BlindFold;
+
 #[cfg(feature = "zk")]
-pub const SELECTED_ZK_CONFIG: ZkConfig = ZkConfig::BlindFold;
+pub const SELECTED_ZK_CONFIG: ZkConfig = ZK_PROTOCOL;
 
 #[cfg(not(feature = "zk"))]
 pub const SELECTED_ZK_CONFIG: ZkConfig = ZkConfig::Transparent;

@@ -4,6 +4,7 @@
 
 use std::borrow::BorrowMut;
 
+use super::stages::{prove_stages, Stages};
 use common::jolt_device::JoltDevice;
 use jolt_crypto::VectorCommitment;
 use jolt_field::{CanonicalBytes, JoltField};
@@ -14,20 +15,12 @@ use jolt_openings::{
 use jolt_transcript::{Encoding, FieldTranscript, ProverInit, ProverState};
 use jolt_verifier::config::JoltProtocolConfig;
 use jolt_verifier::proof::{ClearProofClaims, JoltProof, JoltProofClaims, JoltStageProofs};
-use jolt_verifier::stages::pow::{PowSite, StagePowNonces};
+use jolt_verifier::stages::pow::PowSite;
 
 use super::stage0::prove_stage0;
 use super::stage8::prove_stage8;
 use super::witness::AdviceObject;
 use crate::boundary::finish_stage;
-use crate::stages::stage1::prove_stage1;
-use crate::stages::stage2::prove_stage2;
-use crate::stages::stage3::prove_stage3;
-use crate::stages::stage4::prove_stage4;
-use crate::stages::stage5::prove_stage5;
-use crate::stages::stage6a::prove_stage6a;
-use crate::stages::stage6b::prove_stage6b;
-use crate::stages::stage7::prove_stage7;
 use crate::{JoltProverPreprocessing, ProofMode, ProverConfig, ProverError};
 use jolt_kernels::{JoltBackend, KernelContext};
 
@@ -50,141 +43,68 @@ where
     VC::Output: Clone + Encoding,
     T: FieldTranscript<F> + ProverInit + BorrowMut<ProverState<PCS::Sponge>>,
 {
-    // The Akita path is transparent-only (`akita` and `zk` are mutually
-    // exclusive), so the mode context carries nothing; the shared stage
-    // recipes still thread it to mint their clear recorders.
     let mode = ProofMode::<VC>::new(None)?;
-    let stage0 = prove_stage0::<F, PCS, VC, T>(
-        &mut backend,
-        preprocessing,
-        config,
-        trusted_advice,
-        public_io,
-    )?;
+    let stage0 = tracing::info_span!("akita_stage0").in_scope(|| {
+        prove_stage0::<F, PCS, VC, T>(
+            &mut backend,
+            preprocessing,
+            config,
+            trusted_advice,
+            public_io,
+        )
+    })?;
     let log_t = config.trace_length.ilog2() as usize;
     finish_stage("stage0", log_t, backend.session(), &());
     let checked = stage0.checked;
     let mut transcript = stage0.transcript;
 
-    let stage1 = prove_stage1::<F, PCS, VC, T>(&mut backend, &mode, log_t, &mut transcript)?;
-    finish_stage("stage1", log_t, backend.session(), &stage1.clear_output);
-    let stage2 = prove_stage2::<F, PCS, VC, T>(
+    let stages = prove_stages(
         &mut backend,
         &mode,
         &checked,
         config,
         public_io,
-        &stage1.clear_output,
-        &mut transcript,
-    )?;
-    finish_stage("stage2", log_t, backend.session(), &stage2.clear_output);
-    let stage3 = prove_stage3::<F, PCS, VC, T>(
-        &mut backend,
-        &mode,
-        config,
-        &stage1.clear_output,
-        &stage2.clear_output,
-        &mut transcript,
-    )?;
-    finish_stage("stage3", log_t, backend.session(), &stage3.clear_output);
-    let stage4 = prove_stage4::<F, PCS, VC, T>(
-        &mut backend,
-        &mode,
-        &checked,
-        config,
         preprocessing,
-        &stage2.clear_output,
-        &stage3.clear_output,
         &mut transcript,
     )?;
-    finish_stage("stage4", log_t, backend.session(), &stage4.clear_output);
-    let stage5 = prove_stage5::<F, PCS, VC, T>(
-        &mut backend,
-        &mode,
-        &checked,
-        config,
-        preprocessing,
-        &stage2.clear_output,
-        &stage4.clear_output,
-        &mut transcript,
-    )?;
-    finish_stage("stage5", log_t, backend.session(), &stage5.clear_output);
-    let stage6a = prove_stage6a::<F, PCS, VC, T>(
-        &mut backend,
-        &mode,
-        &checked,
-        config,
-        preprocessing,
-        &stage1.clear_output,
-        &stage2.clear_output,
-        &stage3.clear_output,
-        &stage4.clear_output,
-        &stage5.clear_output,
-        &mut transcript,
-    )?;
-    finish_stage("stage6a", log_t, backend.session(), &stage6a.clear_output);
-    let stage6b = prove_stage6b::<F, PCS, VC, T>(
-        &mut backend,
-        &mode,
-        &checked,
-        config,
-        preprocessing,
-        &stage1.clear_output,
-        &stage2.clear_output,
-        &stage3.clear_output,
-        &stage4.clear_output,
-        &stage5.clear_output,
-        &stage6a.clear_output,
-        &mut transcript,
-    )?;
-    finish_stage("stage6b", log_t, backend.session(), &stage6b.clear_output);
-    let stage7 = prove_stage7::<F, PCS, VC, T>(
-        &mut backend,
-        &mode,
-        &checked,
-        config,
-        preprocessing,
-        &stage4.clear_output,
-        &stage6b.clear_output,
-        &mut transcript,
-    )?;
-    finish_stage("stage7", log_t, backend.session(), &stage7.clear_output);
-    let (joint_opening_proof, stage8_pow_nonce) = prove_stage8::<F, PCS, VC, T>(
-        &checked,
-        config,
-        preprocessing,
-        &stage0.commitment,
-        stage0.hint,
-        &stage0.fused_inc,
-        stage0.untrusted_advice.as_ref(),
-        trusted_advice,
-        #[cfg(feature = "field-inline")]
-        &stage0.field_inc,
-        preprocessing
-            .committed_program
-            .as_ref()
-            .map(|data| &data.direct_program),
-        &stage4.clear_output,
-        &stage6b.clear_output,
-        &stage7.clear_output,
-        &mut transcript,
-    )?;
+    let mut pow_nonces = stages.nonces();
+    let Stages {
+        stage1,
+        stage2,
+        stage3,
+        stage4,
+        stage5,
+        stage6a,
+        stage6b,
+        stage7,
+    } = stages;
+    let (joint_opening_proof, stage8_pow_nonce) =
+        tracing::info_span!("akita_stage8").in_scope(|| {
+            prove_stage8::<F, PCS, VC, T>(
+                &checked,
+                config,
+                preprocessing,
+                &stage0.commitment,
+                stage0.hint,
+                &stage0.fused_inc,
+                stage0.untrusted_advice.as_ref(),
+                trusted_advice,
+                #[cfg(feature = "field-inline")]
+                &stage0.field_inc,
+                preprocessing
+                    .committed_program
+                    .as_ref()
+                    .map(|data| &data.direct_program),
+                &stage4.clear_output,
+                &stage6b.clear_output,
+                &stage7.clear_output,
+                &mut transcript,
+            )
+        })?;
     finish_stage("stage8", log_t, backend.session(), &());
     backend.finish();
 
-    let pow_nonces = StagePowNonces::from_iter([
-        (PowSite::Stage1Tau, stage1.tau_pow_nonce),
-        (PowSite::Stage1, stage1.pow_nonce),
-        (PowSite::Stage2TauHigh, stage2.tau_high_pow_nonce),
-        (PowSite::Stage2, stage2.pow_nonce),
-        (PowSite::Stage3, stage3.pow_nonce),
-        (PowSite::Stage4, stage4.pow_nonce),
-        (PowSite::Stage5, stage5.pow_nonce),
-        (PowSite::Stage6a, stage6a.pow_nonce),
-        (PowSite::Stage6b, stage6b.pow_nonce),
-        (PowSite::Stage7, stage7.pow_nonce),
-        (PowSite::Stage8, stage8_pow_nonce),
-    ]);
+    pow_nonces.set(PowSite::Stage8, stage8_pow_nonce);
 
     Ok(JoltProof {
         protocol: JoltProtocolConfig::for_zk(false),

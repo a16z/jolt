@@ -50,7 +50,7 @@ fn opening_failed(reason: impl ToString) -> VerifierError {
     }
 }
 
-fn validate_one_hot_trace_metadata<C, S>(
+pub(crate) fn validate_one_hot_trace_metadata<C, S>(
     commitment: &C,
     setup: &S,
     canonical_digest: [u8; 32],
@@ -97,7 +97,7 @@ where
     Ok(())
 }
 
-fn validate_group_commitment_metadata<C>(
+pub(crate) fn validate_group_commitment_metadata<C>(
     commitment: &C,
     layout_digest: [u8; 32],
     num_vars: usize,

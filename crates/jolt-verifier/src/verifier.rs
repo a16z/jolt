@@ -37,7 +37,7 @@ use crate::{
         JOLT_VERIFIER_CONFIG, JOLT_VERIFIER_INSTRUCTION_PROFILE, MIN_PADDED_TRACE_LENGTH,
     },
     num,
-    preprocessing::JoltVerifierPreprocessing,
+    preprocessing::{JoltVerifierPreprocessing, ProgramPreprocessing},
     proof::{JoltProof, TracePolynomialOrder},
     stages::{
         stage1, stage2, stage3, stage4, stage5, stage6a, stage6b, stage7, stage8,
@@ -237,6 +237,38 @@ where
         + BorrowMut<VerifierState<'a, PCS::Sponge>>
         + Into<VerifierState<'a, PCS::Sponge>>,
 {
+    verify_akita_observed::<F, PCS, VC, T>(
+        preprocessing,
+        public_io,
+        proof,
+        trusted_advice_commitment,
+        context,
+        |_| {},
+    )
+}
+
+/// Reports completed Akita verification phases to a profiler.
+#[cfg(feature = "akita")]
+pub fn verify_akita_observed<'a, F, PCS, VC, T>(
+    preprocessing: &JoltVerifierPreprocessing<PCS, VC>,
+    public_io: &JoltDevice,
+    proof: &'a JoltProof<PCS, VC>,
+    trusted_advice_commitment: Option<&PCS::Output>,
+    context: &mut PCS::VerificationContext<'_>,
+    mut observe: impl FnMut(&'static str),
+) -> Result<(), VerifierError>
+where
+    F: JoltField + Encoding,
+    PCS: CommitmentScheme<Field = F> + GroupBatchOpening,
+    PCS::Output: Clone + Encoding + OneHotTraceCommitmentMetadata,
+    PCS::VerifierSetup: OneHotTraceSetupMetadata,
+    VC: VectorCommitment<Field = F>,
+    VC::Output: Copy + Encoding,
+    T: FieldTranscript<F>
+        + VerifierInit<'a>
+        + BorrowMut<VerifierState<'a, PCS::Sponge>>
+        + Into<VerifierState<'a, PCS::Sponge>>,
+{
     let (checked, mut transcript) = validate_and_seed_transcript(
         preprocessing,
         public_io,
@@ -255,6 +287,7 @@ where
         JoltRelationId::InstructionReadRaf,
     )?;
 
+    observe("preamble");
     let stage1 = stage1::verify(&checked, proof, &mut transcript)?;
     let stage2 = stage2::verify(&checked, proof, &mut transcript, &stage1)?;
     let stage3 = stage3::verify(&checked, proof, &mut transcript, &stage1, &stage2)?;
@@ -307,6 +340,7 @@ where
         &stage4,
         &stage6b,
     )?;
+    observe("stages_1_to_7");
     // Akita writes its argument into the same string; its end-of-proof check
     // is the whole proof's.
     let pending = stage8::verify(
@@ -322,7 +356,9 @@ where
         context,
     )?;
 
-    PCS::check_eof(pending, transcript.into()).map_err(|_| VerifierError::NargNotConsumed)
+    PCS::check_eof(pending, transcript.into()).map_err(|_| VerifierError::NargNotConsumed)?;
+    observe("stage8");
+    Ok(())
 }
 
 /// The session every Jolt transcript is bound to: a fixed 32-byte tag.
@@ -354,6 +390,8 @@ impl Encoding for JoltStatement<'_> {
         word(match protocol.zk {
             ZkConfig::Transparent => 0,
             ZkConfig::BlindFold => 1,
+            #[cfg(all(feature = "akita", feature = "zk"))]
+            ZkConfig::Whiteout => 2,
         });
         word(match protocol.commitment {
             CommitmentConfig::Homomorphic => 0,
@@ -463,6 +501,34 @@ pub struct CheckedInputs {
     pub precommitted: PrecommittedSchedule,
 }
 
+pub(crate) fn validate_program_profile<PCS: CommitmentScheme>(
+    program: &ProgramPreprocessing<PCS>,
+) -> Result<(), VerifierError> {
+    // Full artifacts expose rows for profile and operand checks. A committed Akita
+    // artifact relies on trusted preprocessing for row validity and stage 6 for selector binding.
+    if let Some(full) = program.as_full() {
+        if let Some(row) = full
+            .bytecode
+            .bytecode
+            .iter()
+            .find(|row| !JOLT_VERIFIER_INSTRUCTION_PROFILE.supports_jolt(row.instruction_kind))
+        {
+            return Err(VerifierError::UnsupportedInstruction {
+                kind: row.instruction_kind,
+            });
+        }
+        #[cfg(feature = "field-inline")]
+        for row in &full.bytecode.bytecode {
+            jolt_program::field_inline::validate_field_inline_instruction(row).map_err(
+                |error| VerifierError::InvalidFieldInlineBytecode {
+                    reason: error.to_string(),
+                },
+            )?;
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_inputs<PCS, VC, ZkProof>(
     preprocessing: &JoltVerifierPreprocessing<PCS, VC>,
     public_io: &JoltDevice,
@@ -532,28 +598,7 @@ where
         });
     }
 
-    // Full artifacts expose rows for profile and operand checks. A committed Akita
-    // artifact relies on trusted preprocessing for row validity and stage 6 for selector binding.
-    if let Some(full) = program.as_full() {
-        if let Some(row) = full
-            .bytecode
-            .bytecode
-            .iter()
-            .find(|row| !JOLT_VERIFIER_INSTRUCTION_PROFILE.supports_jolt(row.instruction_kind))
-        {
-            return Err(VerifierError::UnsupportedInstruction {
-                kind: row.instruction_kind,
-            });
-        }
-        #[cfg(feature = "field-inline")]
-        for row in &full.bytecode.bytecode {
-            jolt_program::field_inline::validate_field_inline_instruction(row).map_err(
-                |error| VerifierError::InvalidFieldInlineBytecode {
-                    reason: error.to_string(),
-                },
-            )?;
-        }
-    }
+    validate_program_profile(program)?;
     program.validate_entry_row()?;
     #[cfg(all(feature = "field-inline", not(feature = "akita")))]
     stage6b::field_inline::require_full_program(program.committed().is_some())?;
@@ -923,7 +968,7 @@ pub fn absorb_transcript_commitments<C, T>(
 /// The proof's structural parameters in the [`JoltStatement`]. The modular
 /// prover builds it from its configuration, before it has a finished
 /// [`JoltProof`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProofTranscriptConfig {
     pub rw_config: JoltReadWriteConfig,
     pub one_hot_config: JoltOneHotConfig,

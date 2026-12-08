@@ -128,7 +128,7 @@ mod stage6b {
     // helper's canonical order, including the runtime dedup of booleanity's
     // `BytecodeRa` claims against the bytecode read-RAF points.
     jolt_verifier::stage6b_sumchecks_members!(impl_stage_prover
-        curate = |_batch, claims, points| {
+        curate = |_batch, claims, points, keep_aliases| {
             let booleanity_opening_point =
                 points.booleanity_opening_point().ok_or_else(|| {
                     VerifierError::StageClaimPublicInputFailed {
@@ -138,7 +138,7 @@ mod stage6b {
                 })?;
             Ok(stage6b_opening_values(
                 claims,
-                &points.bytecode_read_raf.bytecode_ra,
+                if keep_aliases { &[] } else { &points.bytecode_read_raf.bytecode_ra },
                 booleanity_opening_point,
             ))
         },

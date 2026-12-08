@@ -26,7 +26,7 @@ use jolt_crypto::VectorCommitment;
 use jolt_field::JoltField;
 use jolt_kernels::{JoltBackend, KernelContext};
 use jolt_openings::CommitmentScheme;
-#[cfg(feature = "zk")]
+#[cfg(all(feature = "zk", not(feature = "akita")))]
 use jolt_sumcheck::CommittedSumcheckWitness;
 use jolt_sumcheck::SumcheckProof;
 use jolt_transcript::{FieldTranscript, ProverTranscript};
@@ -61,7 +61,7 @@ pub struct Stage6bProverOutput<F: JoltField, C> {
     pub sumcheck_proof: SumcheckProof<F, C>,
     pub claims: Stage6bOutputClaims<F>,
     pub clear_output: Stage6bClearOutput<F>,
-    #[cfg(feature = "zk")]
+    #[cfg(all(feature = "zk", not(feature = "akita")))]
     pub committed_witness: CommittedSumcheckWitness<F>,
     /// The nonce ground before the post-6a draws, when their loss needs one.
     pub pow_nonce: Option<u64>,
@@ -185,18 +185,20 @@ where
     // canonical order, including the runtime booleanity-vs-bytecode point
     // dedup).
     let mut scheduler = backend.build_round_scheduler();
-    let proved = sumchecks.prove(
-        backend,
-        &mut *scheduler,
-        &inputs,
-        &input_points,
-        &cycle_challenges,
-        mode.recorder()?,
-        transcript,
-    )?;
-    #[cfg(feature = "zk")]
+    let proved = mode.with_recorder(|recorder| {
+        sumchecks.prove(
+            backend,
+            &mut *scheduler,
+            &inputs,
+            &input_points,
+            &cycle_challenges,
+            recorder,
+            transcript,
+        )
+    })?;
+    #[cfg(all(feature = "zk", not(feature = "akita")))]
     let (sumcheck_proof, committed_witness) = crate::recorder::split_recorded(proved.recorded)?;
-    #[cfg(not(feature = "zk"))]
+    #[cfg(any(not(feature = "zk"), feature = "akita"))]
     let sumcheck_proof = proved.recorded.proof.into();
 
     Ok(Stage6bProverOutput {
@@ -207,7 +209,7 @@ where
             output_points: proved.output_points,
             bytecode_reduction_weights: bytecode_weights,
         },
-        #[cfg(feature = "zk")]
+        #[cfg(all(feature = "zk", not(feature = "akita")))]
         committed_witness,
         pow_nonce,
     })
@@ -542,7 +544,7 @@ mod field_inline_round_trip {
 /// ZK with field-inline enabled: the stage-6b committed shell carries the curated row count — the
 /// alias-deduped cycle-point cell total, whose field-inline share is exactly the one
 /// spliced reduced `FieldRdInc` row.
-#[cfg(all(test, feature = "field-inline", feature = "zk"))]
+#[cfg(all(test, feature = "field-inline", feature = "zk", not(feature = "akita")))]
 #[expect(clippy::unwrap_used, reason = "test module")]
 mod field_inline_zk {
     use crate::stages::field_inline_fixtures::proving::FixtureProver;

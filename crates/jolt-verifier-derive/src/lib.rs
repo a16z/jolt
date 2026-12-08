@@ -711,6 +711,88 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
     // the transcript before invoking this driver. Without that prior binding a
     // malicious prover could choose its claim openings adaptively after seeing
     // the batching challenge.
+    let coeff_draws = plans
+        .iter()
+        .map(|plan| {
+            let id = &plan.ident;
+            if plan.is_option {
+                quote! {
+                    if self.#id.is_some() {
+                        __batching_coefficients.push(transcript.challenge()?);
+                    }
+                }
+            } else {
+                quote!(__batching_coefficients.push(transcript.challenge()?);)
+            }
+        })
+        .collect::<Vec<_>>();
+
+    let verify_masked_method = {
+        let whiteout = quote!(#krate::stages::zk::whiteout);
+        let visits = plans.iter().map(|plan| {
+            let id = &plan.ident;
+            let instance = &plan.instance;
+            let inputs_ident = format_ident!("__inputs");
+            let points_ident = format_ident!("__points");
+            let challenges_ident = format_ident!("__challenges");
+            per_member(
+                plan.is_option,
+                &[
+                    (&member_ident, quote!(self.#id)),
+                    (&inputs_ident, quote!(input_points.#id)),
+                    (&points_ident, quote!(__output_points.#id)),
+                    (&challenges_ident, quote!(challenges.#id)),
+                ],
+                quote! {
+                    __ids.extend(<#instance as #relations::ConcreteSumcheck<#f>>::masked_opening_ids(__member)?);
+                    __aliases.extend(
+                        <#instance as #relations::ConcreteSumcheck<#f>>::aliased_output_openings()
+                            .into_iter().map(|(alias, source)| (alias.into(), source.into())),
+                    );
+                    __members.push(#whiteout::member(__member, __inputs, __points, __challenges)?);
+                },
+            )
+        });
+        quote! {
+            #[cfg(all(feature = "akita", feature = "zk"))]
+            pub fn verify_masked<__C, __T>(
+                &self,
+                input_points: &#input_points_name<#f>,
+                challenges: &#challenges_name<#f>,
+                channel: &mut ::jolt_zk::masking::MaskedVerifier<'_, '_, #f, __C, __T>,
+                residual: &mut #whiteout::JoltResidual<#f>,
+            ) -> ::core::result::Result<#output_points_name<#f>, #krate::VerifierError>
+            where
+                __T: ::jolt_transcript::FieldTranscript<#f>,
+            {
+                use ::jolt_sumcheck::{BatchedMaskedRounds, RoundWire, receive_masked_rounds};
+                let __degrees = self.degree_schedule()?;
+                let mut __batching_coefficients = ::std::vec::Vec::new();
+                {
+                    let transcript = channel.transcript();
+                    #(#coeff_draws)*
+                }
+                let __wire = RoundWire::Compressed;
+                let __rounds = receive_masked_rounds(&__degrees, __wire, channel)?;
+                let __rounds = BatchedMaskedRounds::try_new(
+                    __rounds, __batching_coefficients, __degrees, __wire,
+                ).map_err(::jolt_zk::masking::ZkError::from)?;
+                let __output_points = self.derive_opening_points(&__rounds.challenges(), input_points)?;
+                let mut __ids = ::std::vec::Vec::new();
+                let mut __aliases = ::std::vec::Vec::<(#relations::ComposedOpeningId, #relations::ComposedOpeningId)>::new();
+                let mut __members = ::std::vec::Vec::new();
+                #(#visits)*
+                __ids.retain(|id| !residual.is_staged(*id));
+                residual.record(__ids.iter().copied(), channel.receive_private(__ids.len())?)?;
+                for (alias, source) in __aliases {
+                    residual.alias(alias, source)?;
+                }
+                residual.push_batch(__rounds, __members)?;
+                Ok(__output_points)
+            }
+        }
+    };
+
     let verify_zk_method = {
         let degree_fold = plans.iter().map(|plan| {
             let id = &plan.ident;
@@ -723,19 +805,6 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
 
         // Draw one batching coefficient per present member (ZK path): no claimed sums
         // are absorbed, so only the coefficients are recorded, in declaration order.
-        let coeff_draws_zk = plans.iter().map(|plan| {
-            let id = &plan.ident;
-            if plan.is_option {
-                quote! {
-                    if self.#id.is_some() {
-                        __batching_coefficients.push(transcript.challenge()?);
-                    }
-                }
-            } else {
-                quote!(__batching_coefficients.push(transcript.challenge()?);)
-            }
-        });
-
         quote! {
             /// Draw the batching coefficients and check committed sumcheck
             /// consistency.
@@ -778,7 +847,7 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                 #(#degree_fold)*
 
                 let mut __batching_coefficients = ::std::vec::Vec::new();
-                #(#coeff_draws_zk)*
+                #(#coeff_draws)*
 
                 let __consistency = proof
                     .verify_committed_consistency_dims(__max_num_vars, __max_degree, transcript)
@@ -1284,6 +1353,7 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
             #begin_batch_method
             #verify_clear_method
             #verify_zk_method
+            #verify_masked_method
             #derive_points_method
             #validate_aliases_method
             #expected_final_claim_method

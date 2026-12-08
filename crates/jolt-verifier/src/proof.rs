@@ -100,7 +100,9 @@ pub struct JoltProof<
 /// carry it only through an explicit rename.
 pub const PROOF_ARGUMENT_NEWTYPE: &str = "$jolt_verifier::proof::Argument";
 
-fn deserialize_argument<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+pub(crate) fn deserialize_argument<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<u8>, D::Error> {
     deserializer.deserialize_newtype_struct(PROOF_ARGUMENT_NEWTYPE, ArgumentVisitor)
 }
 

@@ -3,7 +3,7 @@ use jolt_claims::protocols::jolt::{
         dimensions::{TraceDimensions, REGISTER_ADDRESS_BITS},
         ram,
     },
-    JoltRelationId,
+    JoltReadWriteConfig, JoltRelationId,
 };
 use jolt_crypto::VectorCommitment;
 use jolt_field::JoltField;
@@ -97,70 +97,13 @@ where
     VC: VectorCommitment<Field = PCS::Field>,
     T: FieldTranscript<PCS::Field>,
 {
-    let log_t = crate::num::ilog2(checked.trace_length);
-    let log_k = crate::num::ilog2(checked.ram_K);
-    let trace_dimensions = TraceDimensions::new(log_t);
-    let register_dimensions = proof
-        .rw_config
-        .register_dimensions(log_t, REGISTER_ADDRESS_BITS);
-    // Eager: the proof-supplied phase split feeds round-count subtractions
-    // (`phase3_cycle_rounds` etc.) before any lazy point-derivation check.
-    register_dimensions
-        .validate_phase_split()
-        .map_err(|error| VerifierError::StageClaimPublicInputFailed {
-            stage: JoltRelationId::RegistersReadWriteChecking,
-            reason: error.to_string(),
-        })?;
-
-    let ram_read_write_opening_point = stage2.batch_output_points().ram_read_write_point();
-    let ram_output_check_opening_point = stage2.batch_output_points().ram_output_check_point();
-    #[expect(
-        clippy::arithmetic_side_effects,
-        reason = "log_k and log_t are ilog2 results (< 64); the sum cannot overflow usize"
-    )]
-    let ram_read_write_len = log_k + log_t;
-    if ram_read_write_opening_point.len() != ram_read_write_len {
-        return Err(VerifierError::StageClaimPublicInputFailed {
-            stage: JoltRelationId::RamValCheck,
-            reason: format!(
-                "RAM read-write opening point length mismatch: expected {ram_read_write_len}, got {}",
-                ram_read_write_opening_point.len()
-            ),
-        });
-    }
-    let (r_address, _r_cycle) = ram_read_write_opening_point.split_at(log_k);
-    if ram_output_check_opening_point != r_address {
-        return Err(VerifierError::StageClaimOpeningMismatch {
-            stage: format!("{:?}", JoltRelationId::RamValCheck),
-            left: ram::ram_val().into(),
-            right: ram::ram_val_final().into(),
-        });
-    }
-
-    let ram_val_check_public_eval =
-        public_initial_ram_evaluation(checked, preprocessing, r_address)?;
-    // The mode-agnostic init structure (public eval + contribution selectors and
-    // staged points); the clear arm attaches the claimed opening values below. Its
-    // decomposition must stay in lockstep with the prover's and BlindFold's.
-    let init_structure = ram_val_check_init_structure(
+    let (sumchecks, init_structure) = build_stage4_batch(
         checked,
-        proof.untrusted_advice_commitment.is_some(),
-        r_address,
-        ram_val_check_public_eval,
+        preprocessing,
+        proof.rw_config,
+        stage2.batch_output_points(),
     )?;
-
-    // Field-register dimensions use the compile-time config's phase split, so they need
-    // no validation of a proof-supplied split like the ordinary register dimensions above.
-    let sumchecks = Stage4Sumchecks {
-        registers_read_write: RegistersReadWriteChecking::new(register_dimensions),
-        #[cfg(feature = "field-inline")]
-        field_registers_read_write: FieldRegistersReadWriteChecking::new(
-            JOLT_VERIFIER_CONFIG
-                .field_inline
-                .read_write_dimensions(log_t),
-        ),
-        ram_val_check: RamValCheck::new(trace_dimensions, log_k, init_structure.decomposition()),
-    };
+    let ram_val_check_public_eval = init_structure.public_eval;
 
     // Draw the batching gammas in declaration order: the registers gamma, under `field-inline`
     // the field-register read-write gamma, then the RAM value-check gamma, each a single
@@ -296,6 +239,84 @@ fn validate_segments_in_domain(
         }
     }
     Ok(())
+}
+
+type Stage4Batch<F> = (Stage4Sumchecks<F>, RamValCheckInitStructure<F>);
+
+pub(crate) fn build_stage4_batch<PCS, VC>(
+    checked: &CheckedInputs,
+    preprocessing: &JoltVerifierPreprocessing<PCS, VC>,
+    rw_config: JoltReadWriteConfig,
+    stage2_points: &Stage2BatchOutputPoints<PCS::Field>,
+) -> Result<Stage4Batch<PCS::Field>, VerifierError>
+where
+    PCS: CommitmentScheme,
+    VC: VectorCommitment<Field = PCS::Field>,
+{
+    let log_t = crate::num::ilog2(checked.trace_length);
+    let log_k = crate::num::ilog2(checked.ram_K);
+    let trace_dimensions = TraceDimensions::new(log_t);
+    let register_dimensions = rw_config.register_dimensions(log_t, REGISTER_ADDRESS_BITS);
+    // Eager: the proof-supplied phase split feeds round-count subtractions
+    // (`phase3_cycle_rounds` etc.) before any lazy point-derivation check.
+    register_dimensions
+        .validate_phase_split()
+        .map_err(|error| VerifierError::StageClaimPublicInputFailed {
+            stage: JoltRelationId::RegistersReadWriteChecking,
+            reason: error.to_string(),
+        })?;
+
+    let ram_read_write_opening_point = stage2_points.ram_read_write_point();
+    let ram_output_check_opening_point = stage2_points.ram_output_check_point();
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "log_k and log_t are ilog2 results (< 64); the sum cannot overflow usize"
+    )]
+    let ram_read_write_len = log_k + log_t;
+    if ram_read_write_opening_point.len() != ram_read_write_len {
+        return Err(VerifierError::StageClaimPublicInputFailed {
+            stage: JoltRelationId::RamValCheck,
+            reason: format!(
+                "RAM read-write opening point length mismatch: expected {ram_read_write_len}, got {}",
+                ram_read_write_opening_point.len()
+            ),
+        });
+    }
+    let (r_address, _r_cycle) = ram_read_write_opening_point.split_at(log_k);
+    if ram_output_check_opening_point != r_address {
+        return Err(VerifierError::StageClaimOpeningMismatch {
+            stage: format!("{:?}", JoltRelationId::RamValCheck),
+            left: ram::ram_val().into(),
+            right: ram::ram_val_final().into(),
+        });
+    }
+
+    let ram_val_check_public_eval =
+        public_initial_ram_evaluation(checked, preprocessing, r_address)?;
+    // The mode-agnostic init structure (public eval + contribution selectors and
+    // staged points); the clear arm attaches the claimed opening values below. Its
+    // decomposition must stay in lockstep with the prover's and BlindFold's.
+    let init_structure = ram_val_check_init_structure(
+        checked,
+        checked.untrusted_advice_commitment_present,
+        r_address,
+        ram_val_check_public_eval,
+    )?;
+
+    // Field-register dimensions use the compile-time config's phase split, so they need
+    // no validation of a proof-supplied split like the ordinary register dimensions above.
+    let sumchecks = Stage4Sumchecks {
+        registers_read_write: RegistersReadWriteChecking::new(register_dimensions),
+        #[cfg(feature = "field-inline")]
+        field_registers_read_write: FieldRegistersReadWriteChecking::new(
+            JOLT_VERIFIER_CONFIG
+                .field_inline
+                .read_write_dimensions(log_t),
+        ),
+        ram_val_check: RamValCheck::new(trace_dimensions, log_k, init_structure.decomposition()),
+    };
+
+    Ok((sumchecks, init_structure))
 }
 
 #[cfg(test)]
