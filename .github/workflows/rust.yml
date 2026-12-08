@@ -274,8 +274,9 @@ jobs:
           --features host,field-inline
           --
           -D warnings
-      # No workspace crate enables jolt-crypto's bls12-381 feature, so the
-      # workspace-wide invocations above never build the BLS12-381 code.
+      # No default build or workspace-wide invocation enables jolt-crypto's
+      # bls12-381 feature, so the workspace-wide runs above never build the
+      # BLS12-381 code.
       - name: cargo clippy -p jolt-crypto --features bls12-381
         run: cargo clippy -p jolt-crypto --all-targets --features bls12-381 -- -D warnings
       - name: cargo clippy -p jolt-crypto --no-default-features --features bls12-381
@@ -288,10 +289,10 @@ jobs:
         run: cargo clippy -p jolt-prover --all-targets --features bls12-381,profiling -- -D warnings
       - name: cargo clippy -p jolt-verifier --features bls12-381
         run: cargo clippy -p jolt-verifier --all-targets --features bls12-381 -- -D warnings
-      - name: cargo clippy -p jolt-verifier --features bls12-381,prover-fixtures
-        run: cargo clippy -p jolt-verifier --all-targets --features bls12-381,prover-fixtures -- -D warnings
-      - name: cargo clippy -p jolt-verifier --features bls12-381,prover-fixtures,zk
-        run: cargo clippy -p jolt-verifier --all-targets --features bls12-381,prover-fixtures,zk -- -D warnings
+      - name: cargo clippy -p jolt-verifier --features bls12-381,fs-audit,prover-fixtures
+        run: cargo clippy -p jolt-verifier --all-targets --features bls12-381,fs-audit,prover-fixtures -- -D warnings
+      - name: cargo clippy -p jolt-verifier --features bls12-381,fs-audit,prover-fixtures,zk
+        run: cargo clippy -p jolt-verifier --all-targets --features bls12-381,fs-audit,prover-fixtures,zk -- -D warnings
       - name: cargo clippy -p jolt-sdk --features host,bls12-381
         run: cargo clippy -p jolt-sdk --all-targets --features host,bls12-381 -- -D warnings
       - name: cargo clippy -p jolt-sdk --features host,bls12-381,zk

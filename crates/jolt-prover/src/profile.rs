@@ -122,9 +122,10 @@ const PROTOCOL: &str = "akita";
 
 /// The run identity `modular_{workload}{protocol}_{scale}{backend}` — the
 /// trace-name stem shared by the run directory, the `latest_` link (which
-/// the sweep's resume check reads), and the artifact lock. The reference
+/// the sweep's resume check reads), and the artifact lock. The BN254 reference
 /// Dory names stay bare `modular_{workload}_{scale}` — the deterministic
-/// paths `jolt-eval` telemetry reads.
+/// paths `jolt-eval` telemetry reads; BLS12-381 Dory writes
+/// `modular_{workload}_bls12_381_{scale}`.
 fn trace_name(workload: Workload, scale: u32, backend: BackendKind) -> String {
     format!(
         "modular_{}{PROTOCOL_SUFFIX}_{scale}{}",
