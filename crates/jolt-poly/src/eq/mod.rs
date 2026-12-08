@@ -35,11 +35,11 @@ impl<F: Field> EqPolynomial<F> {
         self.point.len()
     }
 
-    /// Materializes all $2^n$ evaluations of $\widetilde{eq}(\cdot, r)$ over the Boolean hypercube,
-    /// with `point[0]` as the most significant variable.
+    /// Materializes all $2^n$ Boolean evaluations in index order, with the
+    /// first coordinate as the most significant bit, in $O(2^n)$ time and space.
     #[tracing::instrument(skip_all, name = "EqPolynomial::evaluations")]
     pub fn evaluations(&self) -> Vec<F> {
-        Self::evals(self.point.as_slice(), None)
+        Self::evals(&self.point, None)
     }
 
     /// Evaluates $\widetilde{eq}(p, r)$ at a single point without materializing the full table.
@@ -235,6 +235,24 @@ mod tests {
         let via_instance = EqPolynomial::new(x.clone()).evaluate(&y);
         let via_static = EqPolynomial::<Fr>::mle(&x, &y);
         assert_eq!(via_instance, via_static);
+    }
+
+    #[test]
+    fn large_evaluations_match_boolean_indices() {
+        let mut rng = ChaCha20Rng::seed_from_u64(500);
+        let n = 17;
+        let point: Vec<Fr> = (0..n).map(|_| Fr::random(&mut rng)).collect();
+        let table = EqPolynomial::new(point.clone()).evaluations();
+        assert_eq!(table.len(), 1 << n);
+        assert_eq!(table.iter().copied().sum::<Fr>(), Fr::one());
+
+        for (idx, &entry) in table.iter().enumerate() {
+            assert_eq!(
+                entry,
+                eq_index(&point, idx as u128),
+                "mismatch at index {idx}"
+            );
+        }
     }
 
     #[test]
