@@ -17,6 +17,7 @@ use jolt_crypto::{Commitment, DeriveSetup, JoltGroup, PedersenSetup};
 use jolt_openings::{AdditivelyHomomorphic, CommitmentScheme, OpeningsError, ZkOpeningScheme};
 use jolt_poly::MultilinearPoly;
 use jolt_transcript::FieldTranscript;
+use rand_core::{CryptoRng, OsRng, RngCore};
 use rayon::prelude::*;
 
 use crate::curve::{DoryCurve, Private};
@@ -183,6 +184,7 @@ impl<C: DoryCurve> CommitmentScheme for DorySchemeOf<C> {
                 sigma,
                 &setup.0,
                 &mut dory_transcript,
+                &mut OsRng,
             )
             .map_err(|e| OpeningsError::ProveFailed(format!("dory::prove failed: {e:?}")))?;
         dory_transcript.finish()?;
@@ -320,6 +322,7 @@ impl<C: DoryCurve> ZkOpeningScheme for DorySchemeOf<C> {
                 sigma,
                 &setup.0,
                 &mut dory_transcript,
+                &mut OsRng,
             )
             .map_err(|e| OpeningsError::ProveFailed(format!("dory::prove (ZK) failed: {e:?}")))?;
         dory_transcript.finish()?;
@@ -492,7 +495,7 @@ pub(crate) fn finish_rows<C: DoryCurve, M: Mode>(
 ) -> (DoryCommitmentOf<C>, DoryHintOf<C>) {
     let g2_bases = srs_prefix(&setup.0.g2_vec, row_commitments.len());
     let tier_2 = C::Engine::multi_pair_g2_setup(&row_commitments, g2_bases);
-    let commit_blind = M::sample::<C::ArkFr>();
+    let commit_blind = M::sample::<C::ArkFr, _>(&mut OsRng);
     let tier_2 = M::mask(tier_2, &setup.0.ht, &commit_blind);
     (
         DoryCommitmentOf(C::ark_to_gt(&tier_2)),
@@ -553,6 +556,7 @@ impl<C: DoryCurve, S: MultilinearPoly<C::ScalarField> + ?Sized> DoryPolynomial<C
         _nu: usize,
         _sigma: usize,
         _setup: &ProverSetup<E>,
+        _rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<(E::GT, Vec<E::G1>, C::ArkFr), DoryError>
     where
         E: PairingCurve,
@@ -651,6 +655,7 @@ mod tests {
             WIDE.1,
             &setup.0,
             &mut dory_transcript,
+            &mut OsRng,
         )
         .unwrap();
         dory_transcript.finish().unwrap();

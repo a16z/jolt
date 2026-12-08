@@ -7,22 +7,25 @@ pub use crate::coins::{OwnedCoins, ProverCoins};
 use crate::pow::{nonce_word, Leb128, SpongePow, CHECK_BYTES};
 #[cfg(feature = "prover-grinding")]
 use crate::transcript::sealed::Sealed;
+#[cfg(feature = "prover-grinding")]
+use crate::Transcript;
 #[cfg(feature = "prover-entropy")]
 use crate::{prover_transcript, ProverState as JoltProverState};
-use crate::{Transcript, TAG_BYTES};
+use crate::{CheckedTranscript, TAG_BYTES};
 use jolt_field::CanonicalBytes;
 #[cfg(feature = "prover-grinding")]
 use spongefish::VerificationError;
 use spongefish::{DuplexSpongeInit, DuplexSpongeInterface, Encoding, ProverState};
 
-/// The prover's side of a [`Transcript`]: messages written to the NARG string
-/// and the proof-of-work nonce searches.
-pub trait ProverTranscript: Transcript {
+/// The prover's side of a [`Transcript`](crate::Transcript): messages written
+/// to the NARG string and the proof-of-work nonce searches.
+pub trait ProverTranscript: CheckedTranscript {
     /// Absorbs `msg`'s [`Encoding`] and appends its NARG form
     /// ([`NargMessage::write_narg`]) for verifier replay.
     ///
     /// The absorbed encoding must be a whole number of eight-byte words
-    /// ([`WORD_BYTES`]), matching [`Transcript::append`]; values whose
+    /// ([`WORD_BYTES`]), matching
+    /// [`Transcript::append`](crate::Transcript::append); values whose
     /// canonical encodings are shorter than a word go through
     /// [`send_values`](Self::send_values), which zero-pads once at the end.
     ///
@@ -43,7 +46,7 @@ pub trait ProverTranscript: Transcript {
     /// Sends `values` as one prover message: canonical little-endian bytes
     /// concatenated in the NARG string, and absorbed as the same bytes
     /// zero-padded once at the end to a word (matching
-    /// [`Transcript::append_values`]).
+    /// [`Transcript::append_values`](crate::Transcript::append_values)).
     ///
     /// The verifier's schedule must fix `values.len()` from bound data and read
     /// it with
@@ -122,8 +125,8 @@ pub trait ProverTranscript: Transcript {
     /// the transcript unchanged.
     ///
     /// The nonce is the least one below `2^(bits + 7)` that passes
-    /// [`check_public_grind`](Transcript::check_public_grind), which is then
-    /// applied to this transcript.
+    /// [`check_public_grind`](crate::Transcript::check_public_grind), which is
+    /// then applied to this transcript.
     ///
     /// # Errors
     /// As [`grind`](Self::grind).

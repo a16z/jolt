@@ -9,13 +9,11 @@ use serde::{de::Error, Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::curve::{ArkProof, DoryCurve};
 
-/// Caps the upstream `Vec::with_capacity(num_rounds)` allocation against
-/// attacker-supplied round counts during proof deserialization. Real Dory
-/// proofs use `num_rounds = ceil(log2(N/2))` for an N-coefficient polynomial.
-/// This pre-check admits 64 rounds, but dory-pcs's `ark_serde.rs` then
-/// rejects 64 or more (2^64 columns are not addressable), so a proof parses
-/// with at most 63 rounds.
-pub(crate) const MAX_SERIALIZED_PROOF_ROUNDS: usize = 64;
+/// Caps attacker-supplied round counts during proof deserialization, matching
+/// `dory-pcs`'s `num_rounds < 64` bound. Jolt's balanced matrix runs
+/// `sigma = ceil(log2(N) / 2)` rounds for an N-coefficient polynomial, so 63
+/// rounds cover up to 2^126 evaluations (or 2^63 in a single row).
+pub(crate) const MAX_SERIALIZED_PROOF_ROUNDS: usize = 63;
 
 /// Dory commitment: a target-group element of `C`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -197,7 +195,7 @@ fn validate_verifier_setup_structure<C: DoryCurve>(buf: &[u8]) -> Result<(), Str
                 "Dory verifier setup {field} length ({len}) exceeds maximum ({MAX_SETUP_GT_VECTOR_LEN})"
             ));
         }
-        // len <= 65 and gt_size is a few hundred bytes: no overflow.
+        // len <= 64 and gt_size is a few hundred bytes: no overflow.
         offset += 8 + (len as usize) * gt_size;
     }
 
@@ -212,9 +210,8 @@ fn validate_verifier_setup_structure<C: DoryCurve>(buf: &[u8]) -> Result<(), Str
     Ok(())
 }
 
-/// Pre-validates the round count from the proof's wire bytes before invoking
-/// the upstream `CanonicalDeserialize`, which calls `Vec::with_capacity(num_rounds)`
-/// and would OOM on attacker-supplied lengths near `u32::MAX`.
+/// Pre-validates the round count from the proof's wire bytes so an oversized
+/// count fails with a named error before upstream `CanonicalDeserialize` runs.
 ///
 /// The prefix elements are parsed with `Validate::No`: this scan only needs
 /// their wire width to locate the round count, and the real parse that
@@ -455,13 +452,14 @@ mod tests {
         CanonicalSerialize::serialize_compressed(&vmv.c, &mut prefix).unwrap();
         CanonicalSerialize::serialize_compressed(&vmv.d2, &mut prefix).unwrap();
         CanonicalSerialize::serialize_compressed(&vmv.e1, &mut prefix).unwrap();
-        let oversized_rounds = u32::MAX.to_le_bytes();
-        bytes[prefix.len()..prefix.len() + oversized_rounds.len()]
-            .copy_from_slice(&oversized_rounds);
 
-        let encoded = serde_json::to_vec(&bytes).expect("encode proof bytes");
-        let result = serde_json::from_slice::<DoryProofOf<C>>(&encoded);
-        assert!(result.is_err(), "oversized round count must be rejected");
+        for count in [MAX_SERIALIZED_PROOF_ROUNDS as u32 + 1, u32::MAX] {
+            let oversized_rounds = count.to_le_bytes();
+            bytes[prefix.len()..prefix.len() + oversized_rounds.len()]
+                .copy_from_slice(&oversized_rounds);
+
+            assert_rejected_with::<DoryProofOf<C>>(&bytes, "exceeds maximum");
+        }
     }
 
     /// A ZK proof carries every optional field, so padding its rounds gives

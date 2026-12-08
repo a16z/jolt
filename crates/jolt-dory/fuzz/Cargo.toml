@@ -41,7 +41,7 @@ weekly-seconds = 2700
 
 [dependencies]
 libfuzzer-sys = "0.4"
-dory = { package = "dory-pcs", git = "https://github.com/quangvdao/dory.git", rev = "572fa692a3dca5f8ee56236dc63fbbf379adf319" }
+dory = { package = "dory-pcs", version = "0.6.0" }
 jolt-dory = { path = ".." }
 jolt-field = { path = "../../jolt-field" }
 jolt-openings = { path = "../../jolt-openings" }
