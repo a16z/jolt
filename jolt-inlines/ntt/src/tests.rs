@@ -281,3 +281,391 @@ fn expanded_pointwise_dot_preserves_wrapping_word_semantics() {
         assert_eq!(PointwiseDot64::read(&mut harness), expected);
     }
 }
+
+mod ntt256 {
+    use super::super::{
+        forward_ntt256, inverse_ntt256,
+        ntt256::{portable_forward, portable_inverse},
+        ntt256_builder::{ForwardNtt256, InverseNtt256},
+        Ntt256Table, NTT256_DEGREE,
+    };
+    use jolt_inlines_sdk::{
+        assert_edge_cases_match_reference, assert_random_cases_match_reference, InlineReference,
+        InlineSpec,
+    };
+    use rand::{rngs::StdRng, RngCore, SeedableRng};
+    use tracer::instruction::RISCVTrace;
+    use tracer::utils::inline_test_harness::{InlineMemoryLayout, InlineTestHarness};
+
+    const Q: i64 = 8_380_417;
+    const ZETA: i64 = 1753;
+    const R: i64 = (1i64 << 32) % Q;
+    const TABLE: Ntt256Table = Ntt256Table::new(Q as u32, ZETA as u32);
+
+    type Poly = [i32; NTT256_DEGREE];
+
+    fn pow(mut a: i64, mut n: i64) -> i64 {
+        let mut result = 1;
+        a = a.rem_euclid(Q);
+        while n != 0 {
+            if n & 1 != 0 {
+                result = result * a % Q;
+            }
+            a = a * a % Q;
+            n >>= 1;
+        }
+        result
+    }
+
+    /// FIPS 204 evaluation point of NTT slot `i`.
+    fn point(i: usize) -> i64 {
+        pow(ZETA, 2 * i64::from((i as u8).reverse_bits()) + 1)
+    }
+
+    fn evaluate(coefficients: impl Iterator<Item = i64>, x: i64) -> i64 {
+        let mut power = 1;
+        let mut sum = 0;
+        for a in coefficients {
+            sum = (sum + a.rem_euclid(Q) * power) % Q;
+            power = power * x % Q;
+        }
+        sum
+    }
+
+    fn harness() -> InlineTestHarness {
+        InlineTestHarness::new(InlineMemoryLayout::single_input(
+            size_of::<Ntt256Table>(),
+            NTT256_DEGREE * 4,
+        ))
+    }
+
+    fn load(h: &mut InlineTestHarness, state: &Poly) {
+        let mut words: Vec<u64> = TABLE
+            .zetas
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u64::from(pair[0] as u32) | (u64::from(pair[1] as u32) << 32))
+            .collect();
+        words.push(TABLE.p as u32 as u64 | (u64::from(TABLE.pinv as u32) << 32));
+        words.push(
+            TABLE.forward_scale as u32 as u64 | (u64::from(TABLE.inverse_scale as u32) << 32),
+        );
+        h.load_input64(&words);
+        h.load_state32(&state.map(|a| a as u32));
+    }
+
+    fn read(h: &mut InlineTestHarness) -> Poly {
+        let words = h.read_output32(NTT256_DEGREE);
+        core::array::from_fn(|i| words[i] as i32)
+    }
+
+    fn canonical(rng: &mut impl RngCore) -> Poly {
+        core::array::from_fn(|_| (u64::from(rng.next_u32()) % Q as u64) as i32)
+    }
+
+    impl InlineReference for ForwardNtt256 {
+        type Input = Poly;
+        type Output = Poly;
+
+        fn reference(state: &Poly) -> Poly {
+            core::array::from_fn(|i| evaluate(state.iter().map(|&a| i64::from(a)), point(i)) as i32)
+        }
+    }
+
+    impl InlineSpec for ForwardNtt256 {
+        fn edge_cases() -> impl IntoIterator<Item = Poly> {
+            let mut impulse = [0; NTT256_DEGREE];
+            impulse[1] = 1;
+            [
+                [0; NTT256_DEGREE],
+                impulse,
+                [Q as i32 - 1; NTT256_DEGREE],
+                [1 - Q as i32; NTT256_DEGREE],
+                core::array::from_fn(|i| {
+                    if i & 1 == 0 {
+                        Q as i32 - 1
+                    } else {
+                        1 - Q as i32
+                    }
+                }),
+            ]
+        }
+        fn random(rng: &mut impl RngCore) -> Poly {
+            core::array::from_fn(|_| (i64::from(rng.next_u32()) % (2 * Q - 1) - Q + 1) as i32)
+        }
+        fn harness() -> InlineTestHarness {
+            harness()
+        }
+        fn load(h: &mut InlineTestHarness, state: &Poly) {
+            load(h, state);
+        }
+        fn read(h: &mut InlineTestHarness) -> Poly {
+            read(h)
+        }
+    }
+
+    /// `R * NTT^-1(a)`: the interpolant `x` with `x(point(i)) = a[i]`, by the
+    /// inverse DFT over the 256 evaluation points.
+    impl InlineReference for InverseNtt256 {
+        type Input = Poly;
+        type Output = Poly;
+
+        fn reference(state: &Poly) -> Poly {
+            let scale = R * pow(NTT256_DEGREE as i64, Q - 2) % Q;
+            let inverse_points: Vec<i64> =
+                (0..NTT256_DEGREE).map(|i| pow(point(i), Q - 2)).collect();
+            core::array::from_fn(|j| {
+                let sum = state.iter().zip(&inverse_points).fold(0, |sum, (&a, &x)| {
+                    (sum + i64::from(a) * pow(x, j as i64)) % Q
+                });
+                (sum * scale % Q) as i32
+            })
+        }
+    }
+
+    impl InlineSpec for InverseNtt256 {
+        fn edge_cases() -> impl IntoIterator<Item = Poly> {
+            let mut impulse = [0; NTT256_DEGREE];
+            impulse[0] = 1;
+            [[0; NTT256_DEGREE], impulse, [Q as i32 - 1; NTT256_DEGREE]]
+        }
+        fn random(rng: &mut impl RngCore) -> Poly {
+            canonical(rng)
+        }
+        fn harness() -> InlineTestHarness {
+            harness()
+        }
+        fn load(h: &mut InlineTestHarness, state: &Poly) {
+            load(h, state);
+        }
+        fn read(h: &mut InlineTestHarness) -> Poly {
+            read(h)
+        }
+    }
+
+    #[test]
+    fn expanded_forward_matches_direct_evaluation() {
+        assert_edge_cases_match_reference::<ForwardNtt256>();
+        assert_random_cases_match_reference::<ForwardNtt256>(0x4e54_5432, 4);
+    }
+
+    #[test]
+    fn expanded_inverse_matches_interpolation() {
+        assert_edge_cases_match_reference::<InverseNtt256>();
+        assert_random_cases_match_reference::<InverseNtt256>(0x494e_5654, 4);
+    }
+
+    #[test]
+    fn portable_transforms_match_references() {
+        let mut rng = StdRng::seed_from_u64(0x504f_5254);
+        for _ in 0..4 {
+            let signed = ForwardNtt256::random(&mut rng);
+            let mut forward = signed;
+            forward_ntt256(&mut forward, &TABLE);
+            assert_eq!(forward, ForwardNtt256::reference(&signed));
+
+            let input = canonical(&mut rng);
+            let mut inverse = input;
+            inverse_ntt256(&mut inverse, &TABLE);
+            assert_eq!(inverse, InverseNtt256::reference(&input));
+        }
+    }
+
+    #[test]
+    fn fips204_table_constants() {
+        assert_eq!(TABLE.pinv, 58_728_449);
+        assert_eq!(TABLE.zetas[1], 25_847);
+        assert_eq!(TABLE.zetas[2], Q as i32 - 2_608_894);
+        assert_eq!(TABLE.inverse_scale, 41_978);
+    }
+
+    #[test]
+    fn expanded_transforms_preserve_wrapping_word_semantics() {
+        let extremes: [Poly; 3] = [
+            [i32::MIN; NTT256_DEGREE],
+            [i32::MAX; NTT256_DEGREE],
+            core::array::from_fn(|i| if i & 1 == 0 { i32::MIN } else { i32::MAX }),
+        ];
+        for state in extremes {
+            for (instruction, portable) in [
+                (
+                    ForwardNtt256::instruction(),
+                    portable_forward as fn(&mut Poly, &Ntt256Table),
+                ),
+                (InverseNtt256::instruction(), portable_inverse),
+            ] {
+                let mut expected = state;
+                portable(&mut expected, &TABLE);
+                let mut h = harness();
+                h.setup_registers();
+                load(&mut h, &state);
+                let mut rows = Vec::new();
+                instruction.trace(&mut h.cpu, Some(&mut rows));
+                assert_eq!(read(&mut h), expected);
+            }
+        }
+    }
+}
+
+mod dot8 {
+    use super::super::{
+        pointwise::portable_dot8, pointwise_builder::PointwiseDot64x8, pointwise_dot64x8, DEGREE,
+        DOT8_PRODUCTS,
+    };
+    use jolt_inlines_sdk::{
+        assert_edge_cases_match_reference, assert_random_cases_match_reference, InlineReference,
+        InlineSpec,
+    };
+    use rand::{rngs::StdRng, RngCore, SeedableRng};
+    use tracer::emulator::mmu::DRAM_BASE;
+    use tracer::instruction::RISCVTrace;
+    use tracer::utils::inline_test_harness::{InlineMemoryLayout, InlineTestHarness};
+
+    /// ML-DSA's modulus, and the largest prime of the documented `p < 2^28`
+    /// domain, where `8 (p - 1)^2` comes closest to the `2^31 p` bound.
+    const Q: i64 = 8_380_417;
+    const QINV: i32 = 58_728_449;
+    const P28: i64 = 268_435_399;
+    const P28INV: i32 = 937_169_399;
+    /// Junk the overwrite must discard.
+    const STALE: i32 = 0x5a5a_5a5a;
+
+    type Row = [i32; DEGREE];
+
+    #[derive(Debug, Clone)]
+    pub struct Dot8Input {
+        p: i64,
+        pinv: i32,
+        lhs: [Row; DOT8_PRODUCTS],
+        rhs: [Row; DOT8_PRODUCTS],
+    }
+
+    fn canonical(rng: &mut impl RngCore) -> Row {
+        core::array::from_fn(|_| (u64::from(rng.next_u32()) % Q as u64) as i32)
+    }
+
+    impl InlineReference for PointwiseDot64x8 {
+        type Input = Dot8Input;
+        type Output = Row;
+
+        fn reference(input: &Dot8Input) -> Row {
+            let p = input.p;
+            let mut inverse = 1i64;
+            let mut base = (1i64 << 32) % p;
+            let mut exponent = p - 2;
+            while exponent != 0 {
+                if exponent & 1 != 0 {
+                    inverse = inverse * base % p;
+                }
+                base = base * base % p;
+                exponent >>= 1;
+            }
+            core::array::from_fn(|lane| {
+                input.lhs.iter().zip(&input.rhs).fold(0i64, |sum, (a, b)| {
+                    (sum + i64::from(a[lane]) * i64::from(b[lane]) % p * inverse) % p
+                }) as i32
+            })
+        }
+    }
+
+    impl InlineSpec for PointwiseDot64x8 {
+        fn edge_cases() -> impl IntoIterator<Item = Dot8Input> {
+            [
+                (Q, QINV, 0),
+                (Q, QINV, 1),
+                (Q, QINV, Q - 1),
+                (P28, P28INV, P28 - 1),
+            ]
+            .map(|(p, pinv, value)| Dot8Input {
+                p,
+                pinv,
+                lhs: [[value as i32; DEGREE]; DOT8_PRODUCTS],
+                rhs: [[value as i32; DEGREE]; DOT8_PRODUCTS],
+            })
+        }
+        fn random(rng: &mut impl RngCore) -> Dot8Input {
+            Dot8Input {
+                p: Q,
+                pinv: QINV,
+                lhs: core::array::from_fn(|_| canonical(rng)),
+                rhs: core::array::from_fn(|_| canonical(rng)),
+            }
+        }
+        fn harness() -> InlineTestHarness {
+            InlineTestHarness::new(InlineMemoryLayout::single_input(
+                (2 * DOT8_PRODUCTS + 1) * 8 + 2 * DOT8_PRODUCTS * DEGREE * 4,
+                DEGREE * 4,
+            ))
+        }
+        fn load(h: &mut InlineTestHarness, input: &Dot8Input) {
+            let data = DRAM_BASE + (2 * DOT8_PRODUCTS + 1) as u64 * 8;
+            let mut words = (0..2 * DOT8_PRODUCTS)
+                .map(|i| data + (i * DEGREE * 4) as u64)
+                .collect::<Vec<_>>();
+            words.push(input.p as u64 | (u64::from(input.pinv as u32) << 32));
+            for row in input.lhs.iter().chain(&input.rhs) {
+                for pair in row.as_chunks::<2>().0 {
+                    words.push(u64::from(pair[0] as u32) | (u64::from(pair[1] as u32) << 32));
+                }
+            }
+            h.load_input64(&words);
+            h.load_state32(&[STALE as u32; DEGREE]);
+        }
+        fn read(h: &mut InlineTestHarness) -> Row {
+            let words = h.read_output32(DEGREE);
+            core::array::from_fn(|i| words[i] as i32)
+        }
+    }
+
+    #[test]
+    fn expanded_dot8_matches_modular_relation() {
+        assert_edge_cases_match_reference::<PointwiseDot64x8>();
+        assert_random_cases_match_reference::<PointwiseDot64x8>(0x0044_4f38, 16);
+    }
+
+    #[test]
+    fn portable_dot8_matches_modular_relation() {
+        let mut rng = StdRng::from_seed([8; 32]);
+        let cases = PointwiseDot64x8::edge_cases()
+            .into_iter()
+            .chain((0..8).map(|_| PointwiseDot64x8::random(&mut rng)));
+        for input in cases {
+            let mut actual = [STALE; DEGREE];
+            pointwise_dot64x8(
+                &mut actual,
+                input.lhs.each_ref(),
+                input.rhs.each_ref(),
+                input.p as i32,
+                input.pinv,
+            );
+            assert_eq!(actual, PointwiseDot64x8::reference(&input));
+        }
+    }
+
+    #[test]
+    fn expanded_dot8_preserves_wrapping_word_semantics() {
+        for value in [i32::MIN, i32::MAX] {
+            let input = Dot8Input {
+                p: Q,
+                pinv: QINV,
+                lhs: [[value; DEGREE]; DOT8_PRODUCTS],
+                rhs: [[value; DEGREE]; DOT8_PRODUCTS],
+            };
+            let mut expected = [STALE; DEGREE];
+            portable_dot8(
+                &mut expected,
+                input.lhs.each_ref(),
+                input.rhs.each_ref(),
+                Q as i32,
+                QINV,
+            );
+            let mut harness = PointwiseDot64x8::harness();
+            harness.setup_registers();
+            PointwiseDot64x8::load(&mut harness, &input);
+            let mut rows = Vec::new();
+            PointwiseDot64x8::instruction().trace(&mut harness.cpu, Some(&mut rows));
+            assert_eq!(PointwiseDot64x8::read(&mut harness), expected);
+        }
+    }
+}

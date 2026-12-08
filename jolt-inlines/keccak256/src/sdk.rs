@@ -159,6 +159,44 @@ fn absorb_final(state: &mut [u64; 25], input: &[u8]) {
     unsafe { keccak256_absorb_permute(state.as_mut_ptr(), block.as_ptr().cast()) };
 }
 
+/// Applies Keccak-f[1600] to `state` in place.
+///
+/// On RISC-V guests this is the bare permutation inline; with the `host`
+/// feature it is the reference implementation. [`crate::Shake`] builds its
+/// sponge on it.
+#[inline]
+pub(crate) fn keccak_f1600(state: &mut [u64; 25]) {
+    #[cfg(all(
+        not(feature = "host"),
+        any(target_arch = "riscv32", target_arch = "riscv64")
+    ))]
+    {
+        use crate::{INLINE_OPCODE, KECCAK256_FUNCT3, KECCAK256_FUNCT7};
+        // SAFETY: `state` is a live, exclusively borrowed `[u64; 25]`, so the
+        // inline's 25 doubleword loads and stores stay in bounds and aligned.
+        unsafe {
+            core::arch::asm!(
+                ".insn r {opcode}, {funct3}, {funct7}, x0, {rs1}, x0",
+                opcode = const INLINE_OPCODE,
+                funct3 = const KECCAK256_FUNCT3,
+                funct7 = const KECCAK256_FUNCT7,
+                rs1 = in(reg) state.as_mut_ptr(),
+                options(nostack)
+            );
+        }
+    }
+    #[cfg(feature = "host")]
+    crate::exec::execute_keccak_f(state);
+    #[cfg(all(
+        not(feature = "host"),
+        not(any(target_arch = "riscv32", target_arch = "riscv64"))
+    ))]
+    {
+        let _ = state;
+        panic!("keccak_f1600 requires RISC-V target or host feature");
+    }
+}
+
 /// Absorbs one Keccak-256 rate block and applies Keccak-f[1600].
 ///
 /// On RISC-V guests this is the fused inline; with the `host` feature it is

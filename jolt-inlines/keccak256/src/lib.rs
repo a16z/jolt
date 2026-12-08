@@ -15,6 +15,8 @@ pub type Keccak256State = [u64; NUM_LANES];
 
 pub mod sdk;
 pub use sdk::*;
+mod shake;
+pub use shake::{Shake, Shake128, Shake256, ShakeReader};
 
 #[cfg(feature = "host")]
 pub mod exec;

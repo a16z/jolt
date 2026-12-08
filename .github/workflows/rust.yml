@@ -1266,6 +1266,11 @@ jobs:
           for pkg in ${{ steps.discover_inlines.outputs.pkgs }}; do
             cargo nextest run --features host -p "$pkg" --no-tests=pass
           done
+      # Differential tests of the ML-DSA example against RustCrypto, the guest
+      # contracts of the NTT256, DOT8 and SHAKE inlines. The ignored traced
+      # variant needs a jolt CLI and stays manual.
+      - name: Test the ML-DSA example against RustCrypto
+        run: cargo nextest run -p mldsa-verify -p mldsa-verify-guest --cargo-quiet
 
   test-sdk-verifier:
     name: Jolt SDK Verifier Tests

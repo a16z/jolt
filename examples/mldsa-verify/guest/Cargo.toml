@@ -1,0 +1,31 @@
+[package]
+name = "mldsa-verify-guest"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+guest = []
+field-inline = ["jolt/field-inline"]
+
+[dependencies]
+jolt = { package = "jolt-sdk", path = "../../../jolt-sdk" }
+jolt-inlines-keccak256.workspace = true
+jolt-inlines-ntt.workspace = true
+shake.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
+jolt = { package = "jolt-sdk", path = "../../../jolt-sdk", features = ["host"] }
+jolt-inlines-keccak256 = { workspace = true, features = ["host"] }
+ml-dsa = "0.1.2"
+rand = { workspace = true, features = ["std", "std_rng"] }
+
+[lib]
+doctest = false
+bench = false
+
+[[bin]]
+name = "mldsa-verify-guest"
+path = "src/main.rs"
+test = false
+bench = false
