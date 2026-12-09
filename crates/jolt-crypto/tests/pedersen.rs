@@ -420,191 +420,19 @@ macro_rules! curve_pedersen_tests {
     };
 }
 
-#[cfg(feature = "bls12-381")]
-use jolt_crypto::TypedPedersen;
+#[cfg(any(feature = "bn254", feature = "bls12-381"))]
+use jolt_crypto::Pedersen;
 
 #[cfg(feature = "bn254")]
-use jolt_crypto::{Bn254, Bn254G1, Pedersen};
+use jolt_crypto::{Bn254, Bn254G1};
 #[cfg(feature = "bn254")]
 use jolt_field::Fr;
 #[cfg(feature = "bn254")]
-curve_pedersen_tests!(bn254_legacy, Bn254, Bn254G1, Fr, Pedersen<Bn254G1>);
-
-// `Pedersen<Bn254G1>` above runs the full suite; this covers the
-// `TypedPedersen` instantiation over the same group.
-#[cfg(feature = "bn254")]
-#[expect(clippy::unwrap_used, reason = "tests may fail loudly")]
-mod typed_bn254_smoke {
-    use jolt_crypto::{Bn254, Bn254G1, JoltGroup, PedersenSetup, TypedPedersen, VectorCommitment};
-    use jolt_field::{Field, Fr, Ring};
-    use jolt_poly::EqPolynomial;
-    use rand_chacha::ChaCha20Rng;
-    use rand_core::SeedableRng;
-
-    type Vc = TypedPedersen<Bn254G1, Fr>;
-
-    #[test]
-    fn commit_verify_and_row_opening() {
-        let mut rng = ChaCha20Rng::seed_from_u64(0x7e5);
-        let gens: Vec<Bn254G1> = (0..2).map(|_| Bn254::random_g1(&mut rng)).collect();
-        let h = Bn254::random_g1(&mut rng);
-        let setup = PedersenSetup::new(gens.clone(), h);
-        let row_len = 2;
-        let rows: Vec<Fr> = (0..4).map(|_| Fr::random(&mut rng)).collect();
-        let blindings: Vec<Fr> = (0..2).map(|_| Fr::random(&mut rng)).collect();
-
-        let commitments: Vec<Bn254G1> = rows
-            .chunks(row_len)
-            .zip(&blindings)
-            .map(|(row, blinding)| Vc::commit(&setup, row, blinding))
-            .collect();
-        assert_eq!(
-            commitments[0],
-            gens[0].scalar_mul(&rows[0])
-                + gens[1].scalar_mul(&rows[1])
-                + h.scalar_mul(&blindings[0])
-        );
-        assert!(Vc::verify(
-            &setup,
-            &commitments[1],
-            &rows[2..],
-            &blindings[1]
-        ));
-        assert!(!Vc::verify(
-            &setup,
-            &commitments[1],
-            &rows[2..],
-            &blindings[0]
-        ));
-
-        let row_point = [Fr::random(&mut rng)];
-        let entry_point = [Fr::random(&mut rng)];
-        let (opening, opened_eval) =
-            Vc::open_committed_rows(&rows, &blindings, row_len, &row_point, &entry_point).unwrap();
-        let verified_eval =
-            Vc::verify_committed_rows(&setup, &commitments, &row_point, &entry_point, &opening)
-                .unwrap();
-        let row_weights = EqPolynomial::new(row_point.to_vec()).evaluations();
-        let entry_weights = EqPolynomial::new(entry_point.to_vec()).evaluations();
-        let expected = rows
-            .chunks(row_len)
-            .zip(&row_weights)
-            .flat_map(|(row, rw)| {
-                row.iter()
-                    .zip(&entry_weights)
-                    .map(move |(v, ew)| *rw * *ew * *v)
-            })
-            .fold(Fr::from_u64(0), |acc, term| acc + term);
-        assert_eq!(opened_eval, expected);
-        assert_eq!(verified_eval, expected);
-    }
-}
+curve_pedersen_tests!(bn254, Bn254, Bn254G1, Fr, Pedersen<Bn254G1>);
 
 #[cfg(feature = "bls12-381")]
 use jolt_crypto::{Bls12381, Bls12381G1};
 #[cfg(feature = "bls12-381")]
 use jolt_field::Bls12381Fr;
 #[cfg(feature = "bls12-381")]
-curve_pedersen_tests!(
-    bls12_381,
-    Bls12381,
-    Bls12381G1,
-    Bls12381Fr,
-    TypedPedersen<Bls12381G1, Bls12381Fr>
-);
-
-#[cfg(feature = "bn254")]
-mod legacy_pedersen {
-    use jolt_crypto::{Bn254, Bn254G1, JoltGroup, Pedersen, PedersenSetup, VectorCommitment};
-    use jolt_field::{Fr, Ring};
-    use rand_chacha::ChaCha20Rng;
-    use rand_core::SeedableRng;
-
-    // Generic callers written against `Pedersen<G>` with BN254 `Fr` scalars
-    // must keep compiling for every `G: JoltGroup`.
-    fn legacy_pedersen<G: JoltGroup>(setup: &PedersenSetup<G>, values: &[Fr], blinding: &Fr) -> G {
-        Pedersen::<G>::commit(setup, values, blinding)
-    }
-
-    #[test]
-    fn generic_fr_caller_commits() {
-        let mut rng = ChaCha20Rng::seed_from_u64(0x1e9a);
-        let gens: Vec<Bn254G1> = (0..3).map(|_| Bn254::random_g1(&mut rng)).collect();
-        let h = Bn254::random_g1(&mut rng);
-        let setup = PedersenSetup::new(gens.clone(), h);
-        let values = [Fr::from_u64(3), Fr::from_u64(5), Fr::from_u64(7)];
-        let blinding = Fr::from_u64(11);
-
-        let expected = gens
-            .iter()
-            .zip(&values)
-            .fold(h.scalar_mul(&blinding), |acc, (g, v)| acc + g.scalar_mul(v));
-        assert_eq!(legacy_pedersen(&setup, &values, &blinding), expected);
-    }
-}
-
-// `Pedersen<G>` fixes BN254 `Fr` scalars, which wrap at the wrong modulus in
-// a BLS12-381 group, so every entry point must refuse those groups instead of
-// committing or rejecting honest openings with `CommitmentMismatch`.
-#[cfg(all(feature = "bn254", feature = "bls12-381"))]
-mod legacy_pedersen_rejects_bls12_381 {
-    use std::panic::{catch_unwind, UnwindSafe};
-
-    use jolt_crypto::{
-        Bls12381, Bls12381G1, Bls12381G2, Bls12381GT, JoltGroup, PairingGroup, Pedersen,
-        PedersenSetup, VectorCommitment, VectorCommitmentOpening,
-    };
-    use jolt_field::{Fr, Ring};
-
-    fn assert_rejects<R>(entry_point: &str, call: impl FnOnce() -> R + UnwindSafe) {
-        let result = catch_unwind(call).map(drop);
-        assert!(result.is_err(), "{entry_point} accepted a BLS12-381 group");
-        let Err(payload) = result else { return };
-        let message = payload
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| payload.downcast_ref::<&str>().copied())
-            .unwrap_or_default();
-        assert!(
-            message.contains("use TypedPedersen"),
-            "{entry_point} panicked with {message:?}"
-        );
-    }
-
-    fn assert_every_entry_point_rejects<G: JoltGroup + std::panic::RefUnwindSafe>(
-        setup: &PedersenSetup<G>,
-    ) {
-        let one = Fr::from_u64(1);
-        let opening = VectorCommitmentOpening {
-            combined_vector: vec![one],
-            combined_blinding: one,
-        };
-        assert_rejects("capacity", || Pedersen::<G>::capacity(setup));
-        assert_rejects("commit", || Pedersen::<G>::commit(setup, &[one], &one));
-        assert_rejects("verify", || {
-            Pedersen::<G>::verify(setup, &setup.blinding_generator, &[one], &one)
-        });
-        assert_rejects("open_committed_rows", || {
-            Pedersen::<G>::open_committed_rows(&[one], &[one], 1, &[], &[])
-        });
-        assert_rejects("verify_committed_rows", || {
-            Pedersen::<G>::verify_committed_rows(
-                setup,
-                &[setup.blinding_generator],
-                &[],
-                &[],
-                &opening,
-            )
-        });
-    }
-
-    #[test]
-    fn every_entry_point_panics_for_bls12_381_groups() {
-        let g1 = Bls12381::g1_generator();
-        let g2 = Bls12381::g2_generator();
-        let gt = Bls12381::pairing(&g1, &g2);
-        assert_every_entry_point_rejects::<Bls12381G1>(&PedersenSetup::new(vec![g1], g1));
-        assert_every_entry_point_rejects::<Bls12381G2>(&PedersenSetup::new(vec![g2], g2));
-        assert_every_entry_point_rejects::<Bls12381GT>(&PedersenSetup::new(vec![gt], gt));
-    }
-}
+curve_pedersen_tests!(bls12_381, Bls12381, Bls12381G1, Bls12381Fr, Pedersen<Bls12381G1>);

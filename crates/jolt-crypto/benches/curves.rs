@@ -8,7 +8,7 @@ mod suite {
     use ark_ec::{AffineRepr, CurveGroup, VariableBaseMSM};
     use ark_ff::{CyclotomicMultSubgroup, PrimeField};
     use criterion::{BenchmarkId, Criterion};
-    use jolt_crypto::{JoltGroup, PairingGroup, PedersenSetup, TypedPedersen, VectorCommitment};
+    use jolt_crypto::{JoltGroup, PairingGroup, Pedersen, PedersenSetup, VectorCommitment};
     use jolt_field::{Field, Ring};
     use rand_chacha::ChaCha20Rng;
     use rand_core::SeedableRng;
@@ -183,7 +183,7 @@ mod suite {
                     });
                     group.bench_with_input(BenchmarkId::new("pedersen", size), &size, |b, &n| {
                         b.iter(|| {
-                            TypedPedersen::<$g1, $jolt_fr>::commit(
+                            Pedersen::<$g1>::commit(
                                 black_box(&setup),
                                 black_box(&scalars[..n]),
                                 black_box(&blinding),

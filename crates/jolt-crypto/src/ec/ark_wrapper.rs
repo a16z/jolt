@@ -44,38 +44,36 @@ fn canonical_bigint<B: BigInteger>(bytes: &[u8], modulus: &B) -> Option<B> {
     (!overflow && value < *modulus).then_some(value)
 }
 
-/// Converts a generic `JoltField` element to the canonical integer of an
-/// arkworks `PrimeField` scalar via little-endian canonical bytes.
+/// Converts a curve wrapper's `JoltGroup::ScalarField` element to the
+/// canonical integer of the matching arkworks `PrimeField` via little-endian
+/// canonical bytes.
 ///
-/// WARNING: in release builds, values `>= ArkFr::MODULUS` are silently reduced
-/// mod r (`from_le_bytes_mod_order`). Callers must pass scalars from a field
-/// with modulus `<= ArkFr::MODULUS` (in practice the curve's own scalar field).
-/// A release-mode range check is deliberately omitted because this sits in
-/// per-element MSM/scalar-mul loops and the scalar type is fixed at compile
-/// time by internal callers, not untrusted input.
-///
-/// In debug builds, asserts that the source value fits in `ArkFr::MODULUS`.
+/// Every caller in this module passes the group's own `ScalarField` (pinned by
+/// `JoltGroup::ScalarField`), whose modulus equals `ArkFr::MODULUS`. The
+/// fallback via `from_le_bytes_mod_order` avoids a release-mode branch in
+/// per-element MSM/scalar-mul loops, while the `debug_assert!` catches any
+/// bug in wrapper-to-field pairing during tests.
 #[inline]
 pub(crate) fn field_to_ark_bigint<F: JoltField, ArkFr: PrimeField>(f: &F) -> ArkFr::BigInt {
     with_le_bytes(f, |bytes| {
         let canonical = canonical_bigint(bytes, &ArkFr::MODULUS);
         debug_assert!(
             canonical.is_some(),
-            "field_to_ark_bigint: source value >= target Fr modulus (silent reduction)",
+            "field_to_ark_bigint: source value >= target Fr modulus (mismatched curve scalar field)",
         );
         canonical.unwrap_or_else(|| ArkFr::from_le_bytes_mod_order(bytes).into_bigint())
     })
 }
 
-/// Converts a generic `JoltField` element to an arkworks `PrimeField` scalar,
-/// with the same contract as [`field_to_ark_bigint`].
+/// Converts a curve wrapper's `JoltGroup::ScalarField` element to an arkworks
+/// `PrimeField` scalar, with the same contract as [`field_to_ark_bigint`].
 #[inline]
 pub(crate) fn field_to_ark_fr<F: JoltField, ArkFr: PrimeField>(f: &F) -> ArkFr {
     with_le_bytes(f, |bytes| {
         let canonical = canonical_bigint(bytes, &ArkFr::MODULUS);
         debug_assert!(
             canonical.is_some(),
-            "field_to_ark_fr: source value >= target Fr modulus (silent reduction)",
+            "field_to_ark_fr: source value >= target Fr modulus (mismatched curve scalar field)",
         );
         canonical
             .and_then(ArkFr::from_bigint)
@@ -723,7 +721,7 @@ where
 }
 
 /// Generates a `#[repr(transparent)]` wrapper over an arkworks projective curve type,
-/// with all operator impls, serde, `Encoding`, `JoltGroup`, `GroupScalarField`,
+/// with all operator impls, serde, `Encoding`, `JoltGroup`,
 /// compile-time size assertions, and a safe `into_inner` accessor.
 ///
 /// `$jolt_fr` is the jolt-field scalar field of the curve. `check_on_curve`
@@ -863,9 +861,9 @@ macro_rules! impl_jolt_group_wrapper {
             }
 
             /// One-term MSM without the batch path's vector allocations.
-            fn msm_single<F: ::jolt_field::JoltField>(&self, scalar: &F) -> Self {
+            fn msm_single(&self, scalar: &$jolt_fr) -> Self {
                 use ::ark_ff::{AdditiveGroup, Field as ArkField};
-                let s = $crate::ec::ark_wrapper::field_to_ark_fr::<F, $ark_fr>(scalar);
+                let s = $crate::ec::ark_wrapper::field_to_ark_fr::<$jolt_fr, $ark_fr>(scalar);
                 if s == <$ark_fr as AdditiveGroup>::ZERO
                     || <$projective as ::ark_ff::Zero>::is_zero(&self.0)
                 {
@@ -1007,13 +1005,9 @@ macro_rules! impl_jolt_group_wrapper {
             }
         }
 
-        impl $crate::ec::group::sealed::Sealed for $wrapper {}
-
-        impl $crate::GroupScalarField for $wrapper {
-            type ScalarField = $jolt_fr;
-        }
-
         impl $crate::JoltGroup for $wrapper {
+            type ScalarField = $jolt_fr;
+
             #[inline(always)]
             fn identity() -> Self {
                 Self(<$projective as ::ark_ff::Zero>::zero())
@@ -1030,15 +1024,15 @@ macro_rules! impl_jolt_group_wrapper {
             }
 
             #[inline]
-            fn scalar_mul<F: ::jolt_field::JoltField>(&self, scalar: &F) -> Self {
+            fn scalar_mul(&self, scalar: &Self::ScalarField) -> Self {
                 Self($scalar_mul(
                     &self.0,
-                    $crate::ec::ark_wrapper::field_to_ark_fr::<F, $ark_fr>(scalar),
+                    $crate::ec::ark_wrapper::field_to_ark_fr::<$jolt_fr, $ark_fr>(scalar),
                 ))
             }
 
             #[inline]
-            fn msm<F: ::jolt_field::JoltField>(bases: &[Self], scalars: &[F]) -> Self {
+            fn msm(bases: &[Self], scalars: &[Self::ScalarField]) -> Self {
                 // Arkworks' msm_bigint silently truncates to the shorter slice,
                 // producing a wrong group element instead of failing.
                 assert_eq!(
@@ -1280,13 +1274,9 @@ macro_rules! impl_jolt_gt_wrapper {
             }
         }
 
-        impl $crate::ec::group::sealed::Sealed for $wrapper {}
-
-        impl $crate::GroupScalarField for $wrapper {
-            type ScalarField = $jolt_fr;
-        }
-
         impl $crate::JoltGroup for $wrapper {
+            type ScalarField = $jolt_fr;
+
             #[inline(always)]
             fn identity() -> Self {
                 Self(<$fq12 as ::ark_ff::Field>::ONE)
@@ -1303,18 +1293,19 @@ macro_rules! impl_jolt_gt_wrapper {
             }
 
             #[inline]
-            fn scalar_mul<F: ::jolt_field::JoltField>(&self, scalar: &F) -> Self {
+            fn scalar_mul(&self, scalar: &Self::ScalarField) -> Self {
                 use ::ark_ff::CyclotomicMultSubgroup;
                 // GT exponentiation: self^scalar (written additively as scalar * self).
                 // Cyclotomic squaring is valid only in the cyclotomic subgroup, which
                 // contains GT. This wrapper has no unchecked public constructor: values
                 // are pairing outputs, products of them, or subgroup-checked on decode.
-                let exponent = $crate::ec::ark_wrapper::field_to_ark_bigint::<F, $ark_fr>(scalar);
+                let exponent =
+                    $crate::ec::ark_wrapper::field_to_ark_bigint::<$jolt_fr, $ark_fr>(scalar);
                 Self(self.0.cyclotomic_exp(exponent))
             }
 
             #[inline]
-            fn msm<F: ::jolt_field::JoltField>(bases: &[Self], scalars: &[F]) -> Self {
+            fn msm(bases: &[Self], scalars: &[Self::ScalarField]) -> Self {
                 use ::ark_ff::{CyclotomicMultSubgroup, Field as ArkField};
                 // zip would silently truncate to the shorter slice.
                 assert_eq!(
@@ -1326,7 +1317,7 @@ macro_rules! impl_jolt_gt_wrapper {
                 let mut acc = <$fq12 as ArkField>::ONE;
                 for (base, scalar) in bases.iter().zip(scalars.iter()) {
                     let exponent =
-                        $crate::ec::ark_wrapper::field_to_ark_bigint::<F, $ark_fr>(scalar);
+                        $crate::ec::ark_wrapper::field_to_ark_bigint::<$jolt_fr, $ark_fr>(scalar);
                     acc *= base.0.cyclotomic_exp(exponent);
                 }
                 Self(acc)

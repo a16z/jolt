@@ -2,7 +2,6 @@ use std::io::Cursor;
 
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize, Compress, Validate};
 use jolt_crypto::HomomorphicCommitment;
-use jolt_field::JoltField;
 use jolt_transcript::Encoding;
 use serde::ser::Error as _;
 use serde::{de::Error, Deserialize, Deserializer, Serialize, Serializer};
@@ -28,14 +27,16 @@ impl<C: DoryCurve> Encoding for DoryCommitmentOf<C> {
     }
 }
 
-impl<C: DoryCurve, F: JoltField> HomomorphicCommitment<F> for DoryCommitmentOf<C> {
+impl<C: DoryCurve> HomomorphicCommitment<C::ScalarField> for DoryCommitmentOf<C> {
     #[inline]
     fn add(c1: &Self, c2: &Self) -> Self {
-        Self(<C::GT as HomomorphicCommitment<F>>::add(&c1.0, &c2.0))
+        Self(<C::GT as HomomorphicCommitment<C::ScalarField>>::add(
+            &c1.0, &c2.0,
+        ))
     }
 
     #[inline]
-    fn linear_combine(c1: &Self, c2: &Self, scalar: &F) -> Self {
+    fn linear_combine(c1: &Self, c2: &Self, scalar: &C::ScalarField) -> Self {
         Self(HomomorphicCommitment::linear_combine(&c1.0, &c2.0, scalar))
     }
 }

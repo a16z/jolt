@@ -777,28 +777,24 @@ mod tests {
         assert!(!vc_setup.blinding_generator.is_identity());
     }
 
-    /// `Pedersen`'s `VectorCommitment` impl is BN254-only.
-    #[cfg(feature = "bn254")]
-    #[test]
-    fn extract_vc_setup_produces_valid_pedersen_setup() {
-        use jolt_crypto::{Bn254, Bn254G1, Pedersen, VectorCommitment};
-        use jolt_field::Fr;
+    fn extract_vc_setup_produces_valid_pedersen_setup<C: DoryCurve>() {
+        use jolt_crypto::{Pedersen, VectorCommitment};
 
-        let prover_setup = DorySchemeOf::<Bn254>::setup_prover(6);
+        let prover_setup = DorySchemeOf::<C>::setup_prover(6);
 
         let capacity = 5;
-        let vc_setup = PedersenSetup::<Bn254G1>::derive(&prover_setup, capacity);
+        let vc_setup = PedersenSetup::<C::G1>::derive(&prover_setup, capacity);
 
         assert_eq!(
-            <Pedersen<Bn254G1> as VectorCommitment>::capacity(&vc_setup),
+            <Pedersen<C::G1> as VectorCommitment>::capacity(&vc_setup),
             capacity,
         );
 
-        let values: Vec<Fr> = (1..=3).map(Fr::from_u64).collect();
-        let blinding = Fr::from_u64(42);
+        let values: Vec<C::ScalarField> = (1..=3).map(C::ScalarField::from_u64).collect();
+        let blinding = C::ScalarField::from_u64(42);
         let commitment =
-            <Pedersen<Bn254G1> as VectorCommitment>::commit(&vc_setup, &values, &blinding);
-        assert!(<Pedersen<Bn254G1> as VectorCommitment>::verify(
+            <Pedersen<C::G1> as VectorCommitment>::commit(&vc_setup, &values, &blinding);
+        assert!(<Pedersen<C::G1> as VectorCommitment>::verify(
             &vc_setup,
             &commitment,
             &values,
@@ -811,5 +807,6 @@ mod tests {
         verify_rejects_another_matrix_shape,
         verify_zk_rejects_another_matrix_shape,
         derived_pedersen_setup_reuses_dory_generators,
+        extract_vc_setup_produces_valid_pedersen_setup,
     );
 }

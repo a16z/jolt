@@ -137,7 +137,7 @@ macro_rules! curve_group_law_tests {
 
             // Checks general, signed-narrow and {-1, 0, 1} scalars over
             // every base form.
-            fn assert_msm_over_base_forms<G: JoltGroup>(
+            fn assert_msm_over_base_forms<G: JoltGroup<ScalarField = $fr>>(
                 label: &str,
                 projective: Vec<G>,
                 affine_form: impl Fn(G) -> G,
@@ -350,7 +350,7 @@ macro_rules! curve_group_law_tests {
             // with the full-width terms summed by one scalar multiplication,
             // by Straus, and (`straus_max_len + 1` of them) by the serial
             // bucket MSM.
-            fn assert_mixed_class_msm<G: JoltGroup>(
+            fn assert_mixed_class_msm<G: JoltGroup<ScalarField = $fr>>(
                 label: &str,
                 projective: Vec<G>,
                 affine_form: impl Fn(G) -> G,
