@@ -9,7 +9,7 @@ use crate::{
     AkitaSetupParams,
 };
 use jolt_field::Ring;
-use jolt_openings::CommitmentScheme;
+use jolt_openings::{CommitmentScheme, VerifierCommitmentScheme};
 use jolt_poly::{MultilinearPoly, OneHotPolynomial, Polynomial};
 use jolt_transcript::{protocol_tag, prover_transcript, Blake2b512};
 

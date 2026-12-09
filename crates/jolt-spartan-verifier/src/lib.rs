@@ -22,7 +22,7 @@
 mod key;
 
 use jolt_field::JoltField;
-use jolt_openings::{CommitmentScheme, OpeningsError};
+use jolt_openings::{OpeningsError, VerifierCommitmentScheme};
 use jolt_poly::EqPolynomial;
 use jolt_r1cs::ConstraintMatrixEvalError;
 use jolt_sumcheck::{BooleanHypercube, CompressedSumcheckProof, SumcheckClaim, SumcheckError};
@@ -105,7 +105,7 @@ impl<F: JoltField + Encoding> SpartanKey<F> {
     ///
     /// ```compile_fail,E0277
     /// use jolt_field::JoltField;
-    /// use jolt_openings::CommitmentScheme;
+    /// use jolt_openings::VerifierCommitmentScheme;
     /// use jolt_spartan_verifier::{SpartanKey, SpartanProof};
     /// use jolt_transcript::{
     ///     ChallengeCodec, DuplexSpongeInit, Encoding, ShapeTranscript, UniformBytes,
@@ -119,14 +119,14 @@ impl<F: JoltField + Encoding> SpartanKey<F> {
     ///     transcript: &mut ShapeTranscript<H>,
     /// ) where
     ///     F: JoltField + Encoding + ChallengeCodec,
-    ///     PCS: CommitmentScheme<Field = F>,
+    ///     PCS: VerifierCommitmentScheme<Field = F>,
     ///     PCS::Output: Encoding,
     ///     H: DuplexSpongeInit<U = u8> + UniformBytes,
     /// {
     ///     let _ = key.verify::<PCS>(public_inputs, proof, setup, transcript);
     /// }
     /// ```
-    pub fn verify<PCS: CommitmentScheme<Field = F>>(
+    pub fn verify<PCS: VerifierCommitmentScheme<Field = F>>(
         &self,
         public_inputs: &[F],
         proof: &SpartanProof<F, PCS::Output, PCS::Proof>,

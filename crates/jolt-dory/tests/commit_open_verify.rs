@@ -8,7 +8,8 @@ use dory::backends::arkworks::ArkG1;
 use jolt_dory::DoryScheme;
 use jolt_field::{Field, Fr, Ring};
 use jolt_openings::{
-    AdditivelyHomomorphic, CommitmentScheme, StreamingCommitment, ZkOpeningScheme,
+    AdditivelyHomomorphic, CommitmentScheme, StreamingCommitment, VerifierCommitmentScheme,
+    VerifierZkOpeningScheme, ZkOpeningScheme,
 };
 use jolt_poly::{OneHotPolynomial, Polynomial};
 use jolt_transcript::{prover_transcript, Blake2b512, FieldTranscript, Keccak};

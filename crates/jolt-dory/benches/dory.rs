@@ -8,7 +8,10 @@ use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 
 use jolt_dory::{DoryScheme, DoryVerifierSetup};
 use jolt_field::{Field, Fr};
-use jolt_openings::{CommitmentScheme, StreamingCommitment, ZkOpeningScheme};
+use jolt_openings::{
+    CommitmentScheme, StreamingCommitment, VerifierCommitmentScheme, VerifierZkOpeningScheme,
+    ZkOpeningScheme,
+};
 use jolt_poly::{OneHotPolynomial, Polynomial};
 use jolt_transcript::Blake2b512;
 use rand_chacha::ChaCha20Rng;
@@ -209,11 +212,7 @@ fn bench_combine_hints(c: &mut Criterion) {
             |b, _| {
                 b.iter_batched(
                     || hints.clone(),
-                    |hs| {
-                        <DoryScheme as jolt_openings::AdditivelyHomomorphic>::combine_hints(
-                            hs, &scalars,
-                        )
-                    },
+                    |hs| DoryScheme::combine_hints(hs, &scalars),
                     criterion::BatchSize::SmallInput,
                 );
             },

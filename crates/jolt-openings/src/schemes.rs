@@ -1,12 +1,7 @@
 //! Polynomial commitment scheme (PCS) trait hierarchy.
 //!
-//! - [`CommitmentScheme`] — commit, open, verify for multilinear polynomials.
-//! - [`GroupBatchOpening`] — one opening of several commitment groups inside
-//!   the caller's transcript.
-//! - [`AdditivelyHomomorphic`] — linear combination of commitments.
-//! - [`StreamingCommitment`] — chunked commitment without full materialization.
-//! - [`ZkOpeningScheme`] — zero-knowledge commitments and opening proofs.
-//! - [`ZkStreamingCommitment`] — chunked zero-knowledge commitments.
+//! [`VerifierCommitmentScheme`] defines opening verification for multilinear
+//! polynomials. [`CommitmentScheme`] adds setup, commitment, and proof generation.
 
 use std::{fmt::Debug, marker::PhantomData};
 
@@ -53,17 +48,30 @@ pub trait GroupSetupMetadata {
     fn one_hot_num_chunked_levels(&self) -> usize;
 }
 
-/// Commit to f: F^n -> F, then prove f(r) = v for verifier-chosen r.
-pub trait CommitmentScheme: Commitment {
+/// Verifies that a committed multilinear polynomial evaluates to a claimed value.
+pub trait VerifierCommitmentScheme: Commitment {
     type Field: JoltField;
     type Proof: Clone + Debug + Eq + Send + Sync + 'static + Serialize + DeserializeOwned;
-    type ProverSetup: Clone + Send + Sync;
     type VerifierSetup: Clone + Send + Sync + Serialize + DeserializeOwned;
 
     /// Per-verification state, separate from reusable keys and proof transport.
     /// The default context must perform complete verification. Backends without
     /// additional verification state use `()`.
     type VerificationContext<'a>: Default;
+
+    fn verify(
+        commitment: &Self::Output,
+        point: &[Self::Field],
+        eval: Self::Field,
+        proof: &Self::Proof,
+        setup: &Self::VerifierSetup,
+        transcript: &mut impl FieldTranscript<Self::Field>,
+    ) -> Result<(), OpeningsError>;
+}
+
+/// Commits to a multilinear polynomial and proves its evaluation at a point.
+pub trait CommitmentScheme: VerifierCommitmentScheme {
+    type ProverSetup: Clone + Send + Sync;
 
     /// Auxiliary data from commit reused during opening (e.g. Dory row commitments).
     type OpeningHint: Clone + Send + Sync + Default;
@@ -90,15 +98,6 @@ pub trait CommitmentScheme: Commitment {
         transcript: &mut impl FieldTranscript<Self::Field>,
     ) -> Result<Self::Proof, OpeningsError>;
 
-    fn verify(
-        commitment: &Self::Output,
-        point: &[Self::Field],
-        eval: Self::Field,
-        proof: &Self::Proof,
-        setup: &Self::VerifierSetup,
-        transcript: &mut impl FieldTranscript<Self::Field>,
-    ) -> Result<(), OpeningsError>;
-
     /// Commits a group of polynomials as one commitment object whose members
     /// are opened together at a shared point. Only schemes
     /// with a native commitment group (e.g. Akita's one-hot flavor) support
@@ -113,31 +112,25 @@ pub trait CommitmentScheme: Commitment {
             "this commitment scheme has no native commitment group".to_owned(),
         ))
     }
+
+    /// Combines commit-time hints for an opening of a linear combination.
+    fn combine_hints(
+        _hints: Vec<Self::OpeningHint>,
+        _scalars: &[Self::Field],
+    ) -> Self::OpeningHint {
+        Self::OpeningHint::default()
+    }
 }
 
-/// Opens zero or more independently committed groups, then a final
+/// Verifies an opening of zero or more independently committed groups and a final
 /// commitment group, in one proof that runs inside the caller's Fiat-Shamir
-/// state. The scheme writes its messages to the caller's argument string and
-/// draws its challenges from the caller's sponge, so the caller must bind
-/// every commitment before the challenges that depend on it.
-pub trait GroupBatchOpening: CommitmentScheme {
+/// state. The caller must bind every commitment before the challenges that
+/// depend on it.
+pub trait VerifierGroupBatchOpening: VerifierCommitmentScheme {
     /// The sponge the caller's transcript must run on.
     type Sponge: DuplexSpongeInterface;
     /// A verifier acceptance that still needs [`Self::check_eof`].
     type PendingEof;
-
-    /// Proves the batch. Every opening runs from retained commit-time state;
-    /// there is deliberately no polynomial argument.
-    // TODO(#1782): fold the retained-state contract into a first-class
-    // committed-object type on this trait instead of the `OpeningHint`
-    // side-channel.
-    fn prove_batch(
-        setup: &Self::ProverSetup,
-        groups: Vec<GroupOpeningWithHint<Self::Field, Self::Output, Self::OpeningHint>>,
-        final_group: GroupOpeningClaim<Self::Field, Self::Output>,
-        final_hint: Self::OpeningHint,
-        transcript: &mut ProverState<Self::Sponge>,
-    ) -> Result<Self::Proof, OpeningsError>;
 
     /// Verifies the batch at the groups' local points. The caller must stop on
     /// an error, and pass its transcript to [`Self::check_eof`] after its own
@@ -157,6 +150,23 @@ pub trait GroupBatchOpening: CommitmentScheme {
         pending: Self::PendingEof,
         transcript: VerifierState<'_, Self::Sponge>,
     ) -> Result<(), OpeningsError>;
+}
+
+/// Proves a group batch opening inside the caller's Fiat-Shamir state.
+/// The prover writes messages to the caller's argument string and draws
+/// challenges from the caller's sponge.
+pub trait GroupBatchOpening: CommitmentScheme + VerifierGroupBatchOpening {
+    /// Proves the batch using the retained commit-time state.
+    // TODO(#1782): fold the retained-state contract into a first-class
+    // committed-object type on this trait instead of the `OpeningHint`
+    // side-channel.
+    fn prove_batch(
+        setup: &Self::ProverSetup,
+        groups: Vec<GroupOpeningWithHint<Self::Field, Self::Output, Self::OpeningHint>>,
+        final_group: GroupOpeningClaim<Self::Field, Self::Output>,
+        final_hint: Self::OpeningHint,
+        transcript: &mut ProverState<Self::Sponge>,
+    ) -> Result<Self::Proof, OpeningsError>;
 }
 
 /// Transparent derivation of a singleton commitment-object setup from an
@@ -222,18 +232,11 @@ pub trait TransparentObjectSetup: CommitmentScheme {
 }
 
 /// C = Σ s_i · C_i.
-pub trait AdditivelyHomomorphic: CommitmentScheme
+pub trait AdditivelyHomomorphic: VerifierCommitmentScheme
 where
     Self::Output: HomomorphicCommitment<Self::Field>,
 {
     fn combine(commitments: &[Self::Output], scalars: &[Self::Field]) -> Self::Output;
-
-    fn combine_hints(
-        _hints: Vec<Self::OpeningHint>,
-        _scalars: &[Self::Field],
-    ) -> Self::OpeningHint {
-        Self::OpeningHint::default()
-    }
 }
 
 /// Incremental commitment without full materialization, plus the one-hot
@@ -372,7 +375,7 @@ pub trait StreamingCommitment: CommitmentScheme {
 /// commitment. That is why [`verify_zk`](Self::verify_zk) takes no `eval`
 /// argument and returns the hiding commitment — downstream protocol layers
 /// (e.g. BlindFold) verify relations over the still-hidden evaluation.
-pub trait ZkOpeningScheme: CommitmentScheme {
+pub trait VerifierZkOpeningScheme: VerifierCommitmentScheme {
     /// Commitment to the evaluation value that an opening proof binds
     /// internally, in contrast to `Output`, which commits to the polynomial.
     type HidingCommitment: Clone
@@ -385,6 +388,19 @@ pub trait ZkOpeningScheme: CommitmentScheme {
         + DeserializeOwned
         + Encoding;
 
+    /// Verify a ZK opening proof and return the hiding commitment to the
+    /// evaluation that the proof binds internally.
+    fn verify_zk(
+        commitment: &Self::Output,
+        point: &[Self::Field],
+        proof: &Self::Proof,
+        setup: &Self::VerifierSetup,
+        transcript: &mut impl FieldTranscript<Self::Field>,
+    ) -> Result<Self::HidingCommitment, OpeningsError>;
+}
+
+/// Creates hiding polynomial commitments and proves openings of them.
+pub trait ZkOpeningScheme: CommitmentScheme + VerifierZkOpeningScheme {
     type Blind: Clone + Send + Sync;
 
     /// Commit in the scheme's ZK/hiding mode.
@@ -407,16 +423,6 @@ pub trait ZkOpeningScheme: CommitmentScheme {
         hint: Self::OpeningHint,
         transcript: &mut impl FieldTranscript<Self::Field>,
     ) -> Result<(Self::Proof, Self::HidingCommitment, Self::Blind), OpeningsError>;
-
-    /// Verify a ZK opening proof and return the hiding commitment to the
-    /// evaluation that the proof binds internally.
-    fn verify_zk(
-        commitment: &Self::Output,
-        point: &[Self::Field],
-        proof: &Self::Proof,
-        setup: &Self::VerifierSetup,
-        transcript: &mut impl FieldTranscript<Self::Field>,
-    ) -> Result<Self::HidingCommitment, OpeningsError>;
 }
 
 /// Hiding/ZK finish paths for streaming commitments whose ZK commitment mode
@@ -548,7 +554,7 @@ type HomomorphicRlcSource<'a, F> = RlcSource<F, &'a (dyn MultilinearPoly<F> + 'a
 
 impl<PCS> BatchOpeningScheme for HomomorphicBatch<PCS>
 where
-    PCS: AdditivelyHomomorphic,
+    PCS: CommitmentScheme + AdditivelyHomomorphic,
     PCS::Output: HomomorphicCommitment<PCS::Field>,
 {
     type Field = PCS::Field;

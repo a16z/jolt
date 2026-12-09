@@ -265,7 +265,7 @@ fn validate_proof_round_count(buf: &[u8]) -> Result<(), String> {
 mod tests {
     use super::*;
     use jolt_field::Field;
-    use jolt_openings::CommitmentScheme;
+    use jolt_openings::{CommitmentScheme, VerifierCommitmentScheme};
     use jolt_poly::Polynomial;
     use jolt_transcript::Blake2b512;
     use rand_chacha::ChaCha20Rng;

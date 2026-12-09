@@ -15,7 +15,7 @@ use jolt_akita::{
 };
 use jolt_openings::{
     CommitmentGroupRole, CommitmentScheme, GroupBatchOpening, GroupOpeningClaim,
-    TaggedGroupOpeningClaim, TransparentObjectSetup,
+    TaggedGroupOpeningClaim, TransparentObjectSetup, VerifierGroupBatchOpening,
 };
 use jolt_poly::{MultilinearPoly, OneHotPolynomial};
 use jolt_transcript::{

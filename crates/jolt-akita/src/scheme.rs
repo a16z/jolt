@@ -9,7 +9,8 @@ use jolt_crypto::Commitment;
 use jolt_openings::{
     BatchOpeningScheme, CommitmentGroupRole, CommitmentScheme, EvaluationClaim, GroupBatchOpening,
     GroupOpeningClaim, GroupOpeningWithHint, OpeningsError, TaggedGroupOpeningClaim,
-    TransparentObjectSetup, VerifierOpeningClaim,
+    TransparentObjectSetup, VerifierCommitmentScheme, VerifierGroupBatchOpening,
+    VerifierOpeningClaim,
 };
 use jolt_poly::{MultilinearPoly, OneHotPolynomial, Polynomial};
 use jolt_transcript::{FieldTranscript, ProverState, VerifierState};
@@ -549,12 +550,32 @@ impl AkitaScheme {
     }
 }
 
-impl CommitmentScheme for AkitaScheme {
+impl VerifierCommitmentScheme for AkitaScheme {
     type Field = AkitaField;
     type Proof = AkitaBatchProof;
-    type ProverSetup = AkitaProverSetup;
     type VerifierSetup = AkitaVerifierSetup;
     type VerificationContext<'a> = AkitaVerificationContext<'a>;
+
+    fn verify(
+        commitment: &Self::Output,
+        point: &[Self::Field],
+        eval: Self::Field,
+        proof: &Self::Proof,
+        setup: &Self::VerifierSetup,
+        transcript: &mut impl FieldTranscript<Self::Field>,
+    ) -> Result<(), OpeningsError> {
+        let statement = vec![VerifierOpeningClaim {
+            commitment: commitment.clone(),
+            evaluation: EvaluationClaim::new(point.to_vec(), eval),
+        }];
+        <AkitaNativeBatching as BatchOpeningScheme>::verify_batch(
+            setup, &statement, proof, transcript,
+        )
+    }
+}
+
+impl CommitmentScheme for AkitaScheme {
+    type ProverSetup = AkitaProverSetup;
     type OpeningHint = AkitaProverHint;
     type SetupParams = AkitaSetupParams;
 
@@ -635,23 +656,6 @@ impl CommitmentScheme for AkitaScheme {
         )
     }
 
-    fn verify(
-        commitment: &Self::Output,
-        point: &[Self::Field],
-        eval: Self::Field,
-        proof: &Self::Proof,
-        setup: &Self::VerifierSetup,
-        transcript: &mut impl FieldTranscript<Self::Field>,
-    ) -> Result<(), OpeningsError> {
-        let statement = vec![VerifierOpeningClaim {
-            commitment: commitment.clone(),
-            evaluation: EvaluationClaim::new(point.to_vec(), eval),
-        }];
-        <AkitaNativeBatching as BatchOpeningScheme>::verify_batch(
-            setup, &statement, proof, transcript,
-        )
-    }
-
     /// Commits a group of row-major one-hot polynomials through the backend's
     /// one-hot flavor — [`AkitaScheme::commit_one_hot_group`] behind the
     /// scheme-generic seam (the trait object's `one_hot_indices` accessor
@@ -702,25 +706,9 @@ impl CommitmentScheme for AkitaScheme {
 }
 
 /// Jolt's trace batch, run inside Jolt's own sponge.
-impl GroupBatchOpening for AkitaScheme {
+impl VerifierGroupBatchOpening for AkitaScheme {
     type Sponge = TranscriptSponge;
     type PendingEof = PendingEof;
-
-    fn prove_batch(
-        setup: &Self::ProverSetup,
-        auxiliary_groups: Vec<GroupOpeningWithHint<Self::Field, Self::Output, Self::OpeningHint>>,
-        final_group: GroupOpeningClaim<Self::Field, Self::Output>,
-        final_hint: Self::OpeningHint,
-        transcript: &mut ProverState<Self::Sponge>,
-    ) -> Result<Self::Proof, OpeningsError> {
-        AkitaNativeBatching::prove_trace_batch(
-            setup,
-            auxiliary_groups,
-            final_group,
-            final_hint,
-            transcript,
-        )
-    }
 
     fn verify_batch(
         setup: &Self::VerifierSetup,
@@ -760,6 +748,24 @@ impl GroupBatchOpening for AkitaScheme {
             .check_eof(transcript)
             .map(|_| ())
             .map_err(|_| OpeningsError::VerificationFailed)
+    }
+}
+
+impl GroupBatchOpening for AkitaScheme {
+    fn prove_batch(
+        setup: &Self::ProverSetup,
+        auxiliary_groups: Vec<GroupOpeningWithHint<Self::Field, Self::Output, Self::OpeningHint>>,
+        final_group: GroupOpeningClaim<Self::Field, Self::Output>,
+        final_hint: Self::OpeningHint,
+        transcript: &mut ProverState<Self::Sponge>,
+    ) -> Result<Self::Proof, OpeningsError> {
+        AkitaNativeBatching::prove_trace_batch(
+            setup,
+            auxiliary_groups,
+            final_group,
+            final_hint,
+            transcript,
+        )
     }
 }
 

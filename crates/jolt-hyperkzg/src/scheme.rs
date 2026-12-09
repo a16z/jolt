@@ -1,6 +1,6 @@
 use jolt_crypto::{Bn254G1, Commitment, JoltGroup};
 use jolt_field::{Fr, One, Zero};
-use jolt_openings::{CommitmentScheme, OpeningsError};
+use jolt_openings::{CommitmentScheme, OpeningsError, VerifierCommitmentScheme};
 use jolt_poly::MultilinearPoly;
 use jolt_transcript::FieldTranscript;
 
@@ -146,12 +146,27 @@ impl Commitment for HyperKZGScheme {
     type Output = Bn254G1;
 }
 
-impl CommitmentScheme for HyperKZGScheme {
+impl VerifierCommitmentScheme for HyperKZGScheme {
     type Field = Fr;
     type Proof = HyperKZGProof;
-    type ProverSetup = HyperKZGProverSetup;
     type VerifierSetup = HyperKZGVerifierSetup;
     type VerificationContext<'a> = ();
+
+    fn verify(
+        commitment: &Self::Output,
+        point: &[Fr],
+        evaluation: Fr,
+        proof: &Self::Proof,
+        setup: &Self::VerifierSetup,
+        transcript: &mut impl FieldTranscript<Fr>,
+    ) -> Result<(), OpeningsError> {
+        Self::verify_opening(commitment, point, evaluation, proof, setup, transcript)
+            .map_err(|_| OpeningsError::VerificationFailed)
+    }
+}
+
+impl CommitmentScheme for HyperKZGScheme {
+    type ProverSetup = HyperKZGProverSetup;
     /// The commitment returned by `commit`. `open` binds it into the statement
     /// without recomputing it, so a mismatched hint yields a rejected proof.
     type OpeningHint = Bn254G1;
@@ -209,17 +224,5 @@ impl CommitmentScheme for HyperKZGScheme {
             .map_err(|error| OpeningsError::ProveFailed(error.to_string()))?;
         Self::open_table(&poly.to_dense(), point, evaluation, setup, hint, transcript)
             .map_err(|error| OpeningsError::ProveFailed(error.to_string()))
-    }
-
-    fn verify(
-        commitment: &Self::Output,
-        point: &[Fr],
-        evaluation: Fr,
-        proof: &Self::Proof,
-        setup: &Self::VerifierSetup,
-        transcript: &mut impl FieldTranscript<Fr>,
-    ) -> Result<(), OpeningsError> {
-        Self::verify_opening(commitment, point, evaluation, proof, setup, transcript)
-            .map_err(|_| OpeningsError::VerificationFailed)
     }
 }
