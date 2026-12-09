@@ -19,8 +19,8 @@ use common::constants::RAM_START_ADDRESS;
 use common::jolt_device::{JoltDevice, MemoryConfig};
 use jolt_akita::deferred::{InheritedSetupClaims, SetupClaimAdvice, SetupMode};
 use jolt_akita::{
-    AkitaChunkProfile, AkitaError, AkitaField, AkitaProverSetup, AkitaProverTranscript,
-    AkitaScheduleArtifacts, AkitaScheme, AkitaVerifierResources, AkitaVerifierTranscript,
+    prepare_verifier_resources, AkitaChunkProfile, AkitaError, AkitaField, AkitaProverSetup,
+    AkitaProverTranscript, AkitaScheduleArtifacts, AkitaScheme, AkitaVerifierTranscript,
 };
 use jolt_akita_recursion::{
     decode_exact, AnswerTape, InnerProof, Preprocessing, Proof, ProofPair, ReplayEvent, Vc,
@@ -338,7 +338,7 @@ fn generate(
             let domain_len = prepared.pcs_setup.required_setup_domain_len()?;
             prepared.pcs_setup = prepared.pcs_setup.with_setup_domain(domain_len)?;
             prepared.verifier.pcs_setup = AkitaScheme::verifier_setup(&prepared.pcs_setup);
-            _verifier_resources = Some(AkitaVerifierResources::prepare([Ok(prepared
+            _verifier_resources = Some(prepare_verifier_resources([Ok(prepared
                 .verifier
                 .pcs_setup
                 .clone())])?);
@@ -499,13 +499,13 @@ fn run() -> Result<()> {
             }
             pair.setup_field_len = domain_len;
             let _resources =
-                AkitaVerifierResources::prepare([Ok(pair.preprocessing.pcs_setup.clone())])?;
+                prepare_verifier_resources([Ok(pair.preprocessing.pcs_setup.clone())])?;
             let _statement = replay(&pair)?;
             save(&output, &pair)
         }
         Command::ExportSetup { pair, output } => {
             let pair: ProofPair = decode_exact(&fs::read(pair)?)?;
-            let resources = AkitaVerifierResources::prepare([Ok(pair.preprocessing.pcs_setup)])?;
+            let resources = prepare_verifier_resources([Ok(pair.preprocessing.pcs_setup)])?;
             fs::write(output, resources.prepared_prefix_bytes()?)?;
             Ok(())
         }
@@ -517,7 +517,7 @@ fn run() -> Result<()> {
             let bytes = fs::read(pair)?;
             let pair: ProofPair = decode_exact(&bytes)?;
             let _resources =
-                AkitaVerifierResources::prepare([Ok(pair.preprocessing.pcs_setup.clone())])?;
+                prepare_verifier_resources([Ok(pair.preprocessing.pcs_setup.clone())])?;
             let statement = replay(&pair)?;
             let material = report.with_extension("material");
             fs::create_dir_all(&material)?;

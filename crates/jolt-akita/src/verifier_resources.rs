@@ -1,13 +1,11 @@
-use std::ops::Deref;
-
 use akita_params::SetupPrefixSlotId;
 use akita_pcs::CpuBackend;
 use akita_types::{AkitaSetupDescriptor, SetupPrefixVerifierRegistry};
-use jolt_akita_verifier::AkitaVerifierResources as VerifierResources;
+use jolt_akita_verifier::AkitaVerifierResources;
 use jolt_openings::OpeningsError;
 
 use crate::adapters::invalid_setup;
-use crate::{AkitaField, AkitaVerifierSetup, TrustedBytes};
+use crate::{AkitaField, AkitaVerifierSetup};
 
 pub(crate) fn generate_prefixes(
     descriptor: &AkitaSetupDescriptor,
@@ -25,32 +23,13 @@ pub(crate) fn generate_prefixes(
     Ok(prefixes)
 }
 
-/// Host provisioning of Akita verifier resources, including setup-prefix commitments.
-#[derive(Clone)]
-#[must_use = "setups attach to the prepared state only while it is alive"]
-pub struct AkitaVerifierResources(VerifierResources);
-
-impl AkitaVerifierResources {
-    pub fn prepare(
-        setups: impl IntoIterator<Item = Result<AkitaVerifierSetup, OpeningsError>>,
-    ) -> Result<Self, OpeningsError> {
-        VerifierResources::prepare_with_prefix_generator(setups, generate_prefixes).map(Self)
-    }
-
-    pub fn prepare_with_trusted_setup(
-        setups: impl IntoIterator<Item = Result<AkitaVerifierSetup, OpeningsError>>,
-        body: TrustedBytes,
-    ) -> Result<Self, OpeningsError> {
-        VerifierResources::prepare_with_trusted_setup(setups, body).map(Self)
-    }
-}
-
-impl Deref for AkitaVerifierResources {
-    type Target = VerifierResources;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
+/// [`AkitaVerifierResources::prepare`] for hosts that link the prover: setup-prefix
+/// commitments a schedule requires are derived from the public seed instead of
+/// rejecting the setup.
+pub fn prepare_verifier_resources(
+    setups: impl IntoIterator<Item = Result<AkitaVerifierSetup, OpeningsError>>,
+) -> Result<AkitaVerifierResources, OpeningsError> {
+    AkitaVerifierResources::prepare_with_prefix_generator(setups, generate_prefixes)
 }
 
 #[cfg(test)]

@@ -300,7 +300,8 @@ pub struct AkitaVerifierResources {
 impl AkitaVerifierResources {
     /// Audit each distinct catalog and derive one matrix from the public seed.
     /// Catalogs requiring setup-prefix commitments can use
-    /// [`Self::prepare_with_trusted_prefixes`] or [`Self::prepare_with_trusted_setup`].
+    /// [`Self::prepare_with_trusted_prefixes`] or [`Self::prepare_with_trusted_setup`];
+    /// a host that links the prover derives them with `jolt_akita::prepare_verifier_resources`.
     ///
     /// Setups prepared together share one state at the per-field maximum of their
     /// capacities, including each one-hot catalog's backend arity, and every
