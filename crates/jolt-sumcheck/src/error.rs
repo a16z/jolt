@@ -84,9 +84,9 @@ pub enum SumcheckError<F: Field> {
     BatchMemberWindowOverflow {
         /// Zero-indexed member position (declaration order).
         member: usize,
-        /// The member's activation offset.
+        /// The first round of the offending window.
         offset: usize,
-        /// The member's round count.
+        /// The offending window's length in rounds.
         rounds: usize,
     },
 
@@ -223,9 +223,9 @@ pub enum SumcheckError<F: Field> {
     BatchMemberWindowOutOfRange {
         /// Zero-indexed member position (declaration order).
         member: usize,
-        /// The member's activation offset.
+        /// The first round of the offending window.
         offset: usize,
-        /// The member's round count.
+        /// The offending window's length in rounds.
         rounds: usize,
         /// The batch's total round count.
         max_num_vars: usize,
