@@ -1615,8 +1615,23 @@ mod begin_batch_tests {
             record(|transcript| sumchecks.verify_zk(&committed_round(0), transcript));
         assert_eq!(accepted.unwrap().max_degree, 0);
 
-        let (_, rejected) =
-            record(|transcript| sumchecks.verify_zk(&committed_round(1), transcript));
+        let schedule = sumchecks.degree_schedule().unwrap();
+        let (_, accepted) = record(|transcript| {
+            committed_round(0).verify_committed_consistency_scheduled(&schedule, transcript)
+        });
+        assert!(accepted.is_ok());
+
+        let proof = committed_round(1);
+        let (events, rejected) = record(|transcript| {
+            proof.verify_committed_consistency_scheduled(&schedule, transcript)
+        });
+        assert!(matches!(
+            rejected,
+            Err(SumcheckError::DegreeBoundExceeded { got: 1, max: 0 })
+        ));
+        assert_eq!(events, []);
+
+        let (_, rejected) = record(|transcript| sumchecks.verify_zk(&proof, transcript));
         let expected = SumcheckError::<Fr>::DegreeBoundExceeded { got: 1, max: 0 }.to_string();
         assert!(matches!(
             rejected,
@@ -1637,7 +1652,10 @@ mod begin_batch_tests {
         assert!(BatchedMaskedRounds::try_new(
             vec![round],
             vec![Fr::from_u64(1)],
-            sumchecks.degree_schedule().unwrap(),
+            sumchecks
+                .degree_schedule()
+                .unwrap()
+                .into_compressed_widths(),
             RoundWire::Compressed,
         )
         .is_ok());

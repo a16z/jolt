@@ -496,13 +496,14 @@ fn expand(input: DeriveInput) -> SynResult<TokenStream2> {
                 __max_num_vars
             }
 
-            /// Compute the public wire widths for clear and masked rounds
-            /// from the present members' activation offsets and round degrees.
+            /// Compute the public degree bounds from the present members'
+            /// activation offsets and round degrees. Bounds can include zero.
+            /// Callers reading compressed clear or masked rounds directly use
+            /// `DegreeSchedule::into_compressed_widths` before reading.
             pub fn degree_schedule(
                 &self,
             ) -> ::core::result::Result<::jolt_sumcheck::DegreeSchedule, #krate::VerifierError> {
                 self.__sumcheck_degree_schedule(self.__sumcheck_max_num_vars())
-                    .map(::jolt_sumcheck::DegreeSchedule::into_compressed_widths)
             }
 
             fn __sumcheck_degree_schedule(
@@ -676,11 +677,10 @@ fn expand(input: DeriveInput) -> SynResult<TokenStream2> {
 
                 #(#sum_bindings)*
 
-                let __degrees = if __R::PAD_SCHEDULED_ROUNDS {
-                    self.degree_schedule()?
-                } else {
-                    self.__sumcheck_degree_schedule(self.__sumcheck_max_num_vars())?
-                };
+                let mut __degrees = self.degree_schedule()?;
+                if __R::PAD_SCHEDULED_ROUNDS {
+                    __degrees = __degrees.into_compressed_widths();
+                }
                 let __max_num_vars = __degrees.num_rounds();
 
                 let mut __input_claims = ::std::vec::Vec::new();
