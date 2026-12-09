@@ -9,8 +9,10 @@
 //! `jolt-optimizations` (2D decomposition for G1, 4D Frobenius for G2),
 //! which replace the stock full-width scalar multiplications per element and
 //! have no crates.io home yet. These mirror the legacy prover's
-//! `JoltG1Routines`/`JoltG2Routines`. Group results are exact, so proofs are
-//! byte-identical to the stock routines'.
+//! `JoltG1Routines`/`JoltG2Routines`, except that G2's fixed-base routine
+//! builds one Shamir table for its base and shares it across the scalars.
+//! Group results are exact, so proofs are byte-identical to the stock
+//! routines'.
 
 use ark_bn254::{Fr as ArkworksFr, G1Projective, G2Projective};
 use dory::backends::arkworks::{ArkFr, ArkG1, ArkG2, G1Routines, G2Routines};
@@ -106,15 +108,15 @@ impl DoryRoutines<ArkG2> for JoltG2Routines {
         if scalars.is_empty() {
             return vec![];
         }
-        let base_proj = base.0;
+        let table = jolt_optimizations::glv_four_precompute(&[base.0]);
         scalars
             .par_iter()
             .map(|scalar| {
                 #[expect(
                     clippy::indexing_slicing,
-                    reason = "glv_four_scalar_mul_online returns one point per base and is passed exactly one base"
+                    reason = "glv_four_scalar_mul returns one point per precomputed base and the table holds exactly one base"
                 )]
-                ArkG2(jolt_optimizations::glv_four_scalar_mul_online(scalar.0, &[base_proj])[0])
+                ArkG2(jolt_optimizations::glv_four_scalar_mul(&table, scalar.0)[0])
             })
             .collect()
     }
