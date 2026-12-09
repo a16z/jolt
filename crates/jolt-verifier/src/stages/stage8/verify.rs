@@ -43,7 +43,7 @@ use jolt_field::JoltField;
 use jolt_openings::VerifierGroupBatchOpening;
 #[cfg(not(feature = "akita"))]
 use jolt_openings::{
-    AdditivelyHomomorphic, EvaluationClaim, VerifierCommitmentScheme, VerifierOpeningClaim,
+    EvaluationClaim, VerifierAdditivelyHomomorphic, VerifierCommitmentScheme, VerifierOpeningClaim,
     VerifierZkOpeningScheme, ZkEvaluationClaim,
 };
 #[cfg(not(feature = "akita"))]
@@ -89,7 +89,7 @@ pub fn verify<F, PCS, VC, T, ZkProof>(
 where
     F: JoltField,
     PCS: VerifierCommitmentScheme<Field = F>
-        + AdditivelyHomomorphic
+        + VerifierAdditivelyHomomorphic
         + VerifierZkOpeningScheme<HidingCommitment = VC::Output>,
     PCS::Output: Clone + HomomorphicCommitment<F>,
     VC: VectorCommitment<Field = F>,
@@ -185,7 +185,7 @@ where
             .iter()
             .map(|entry| entry.commitment.clone())
             .collect();
-        let joint_commitment = PCS::combine(&commitments, &gamma_powers);
+        let joint_commitment = PCS::Output::combine(&commitments, &gamma_powers);
         let constraint_coefficients = gamma_powers
             .iter()
             .zip(&entries)
@@ -251,7 +251,7 @@ where
         .iter()
         .map(|claim| claim.commitment.clone())
         .collect::<Vec<_>>();
-    let joint_commitment = PCS::combine(&commitments, &gamma_powers);
+    let joint_commitment = PCS::Output::combine(&commitments, &gamma_powers);
     let constraint_coefficients = gamma_powers
         .iter()
         .zip(&entries)

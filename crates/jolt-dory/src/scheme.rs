@@ -13,8 +13,8 @@ use dory::Mode;
 use jolt_crypto::{Bn254G1, Bn254GT, Commitment, DeriveSetup, JoltGroup, PedersenSetup};
 use jolt_field::Fr;
 use jolt_openings::{
-    AdditivelyHomomorphic, CommitmentScheme, OpeningsError, VerifierCommitmentScheme,
-    VerifierZkOpeningScheme, ZkOpeningScheme,
+    AdditivelyHomomorphic, CommitmentScheme, OpeningsError, VerifierAdditivelyHomomorphic,
+    VerifierCommitmentScheme, VerifierZkOpeningScheme, ZkOpeningScheme,
 };
 use jolt_poly::MultilinearPoly;
 use jolt_transcript::FieldTranscript;
@@ -316,7 +316,11 @@ impl CommitmentScheme for DoryScheme {
 
         Ok(DoryProof(proof))
     }
+}
 
+impl VerifierAdditivelyHomomorphic for DoryScheme {}
+
+impl AdditivelyHomomorphic for DoryScheme {
     #[tracing::instrument(skip_all, name = "DoryScheme::combine_hints")]
     fn combine_hints(hints: Vec<Self::OpeningHint>, scalars: &[Self::Field]) -> Self::OpeningHint {
         assert_eq!(hints.len(), scalars.len());
@@ -352,20 +356,6 @@ impl CommitmentScheme for DoryScheme {
             .collect();
 
         DoryHint::new(combined, combined_blind)
-    }
-}
-
-impl AdditivelyHomomorphic for DoryScheme {
-    #[tracing::instrument(skip_all, name = "DoryScheme::combine")]
-    fn combine(commitments: &[Self::Output], scalars: &[Self::Field]) -> Self::Output {
-        assert_eq!(commitments.len(), scalars.len());
-
-        let ark_commitments: Vec<ArkGT> =
-            commitments.iter().map(|c| jolt_gt_to_ark(&c.0)).collect();
-        let ark_scalars: Vec<ArkFr> = scalars.iter().map(jolt_fr_to_ark).collect();
-        let combined = InnerBN254::gt_msm(&ark_commitments, &ark_scalars);
-
-        DoryCommitment(ark_to_jolt_gt(&combined))
     }
 }
 

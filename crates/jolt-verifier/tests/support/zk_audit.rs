@@ -2,7 +2,9 @@ use common::jolt_device::JoltDevice;
 use jolt_claims::protocols::jolt::JoltRelationId;
 use jolt_crypto::{HomomorphicCommitment, VectorCommitment};
 use jolt_field::JoltField;
-use jolt_openings::{AdditivelyHomomorphic, VerifierCommitmentScheme, VerifierZkOpeningScheme};
+use jolt_openings::{
+    VerifierAdditivelyHomomorphic, VerifierCommitmentScheme, VerifierZkOpeningScheme,
+};
 use jolt_transcript::{Encoding, FieldTranscript, VerifierInit};
 use jolt_zk::BlindFoldProtocol;
 
@@ -55,7 +57,7 @@ pub fn audit_zk_blindfold_protocol_shape<'a, F, PCS, VC, T, ZkProof>(
 where
     F: JoltField + Encoding,
     PCS: VerifierCommitmentScheme<Field = F>
-        + AdditivelyHomomorphic
+        + VerifierAdditivelyHomomorphic
         + VerifierZkOpeningScheme<HidingCommitment = VC::Output>,
     PCS::Output: Encoding + HomomorphicCommitment<F>,
     VC: VectorCommitment<Field = F>,
