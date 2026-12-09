@@ -135,7 +135,9 @@ bash examples/akita-recursion/smoke.sh
 ```
 
 To generate committed CPU inner proofs, select direct setup checking by default
-or add `--offload`:
+or add `--offload`. Native verifier-only replay of an offloaded catalog requires
+the setup-prefix commitments exported by the proving host. Pass that file through
+`--trusted-setup` only when its source is authenticated.
 
 ```bash
 cargo run --profile ci -p jolt-akita-recursion --features recursion-host -- \
@@ -144,7 +146,11 @@ cargo run --profile ci -p jolt-akita-recursion --features recursion-host -- \
 cargo run --profile ci -p jolt-akita-recursion --features recursion-host -- \
   rebind --pair benchmark-runs/new-pair.bin --setup-log 28 \
   --output benchmark-runs/new-pair-domain28.bin
+cargo run --profile ci -p jolt-akita-recursion --features recursion-host -- \
+  export-setup --pair benchmark-runs/new-pair-domain28.bin \
+  --output benchmark-runs/trusted-pair-setup.bin
 cargo run --profile ci -p jolt-akita-external --features akita --bin outer-verifier-audit -- \
+  --trusted-setup benchmark-runs/trusted-pair-setup.bin \
   --prepare-pair benchmark-runs/new-pair-domain28.bin benchmark-runs/pair-material
 JOLT_AKITA_EXTERNAL_MATERIAL="$PWD/benchmark-runs/pair-material" \
 JOLT_FUNC_NAME=verify_advice jolt build -p jolt-akita-advice-guest \

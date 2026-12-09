@@ -15,6 +15,7 @@ use jolt_akita::{
     AkitaScheduleArtifacts, AkitaScheme, AkitaSetupParams, AkitaVerifierResources,
     AkitaVerifierSetup, TrustedBytes,
 };
+use jolt_akita_verifier::{AkitaVerifierResources as VerifierResources, AkitaVerifierScheme};
 use jolt_field::Ring;
 use jolt_openings::{
     BatchOpeningScheme, CommitmentScheme, EvaluationClaim, VerifierCommitmentScheme,
@@ -160,11 +161,23 @@ impl ScalarFixture {
     }
 
     fn verify(&self, value: AkitaField) -> bool {
+        self.verify_with::<AkitaScheme>(value)
+    }
+
+    fn verify_with<PCS>(&self, value: AkitaField) -> bool
+    where
+        PCS: CommitmentScheme<
+            Field = AkitaField,
+            Output = AkitaCommitment,
+            Proof = AkitaBatchProof,
+            VerifierSetup = AkitaVerifierSetup,
+        >,
+    {
         let config = bincode::config::standard();
         let encoded = bincode::serde::encode_to_vec(&self.setup, config).unwrap();
         let (transported, _): (AkitaVerifierSetup, _) =
             bincode::serde::decode_from_slice(&encoded, config).unwrap();
-        AkitaScheme::verify(
+        PCS::verify(
             &self.commitment,
             &self.point,
             value,
@@ -260,10 +273,22 @@ fn full_setup_import_verifies_offloaded_fold_and_requires_its_prefixes() {
         .recursive_folds
         .iter()
         .any(|fold| fold.params.setup_prefix().is_some()));
-    let body = AkitaVerifierResources::prepare([Ok(fixture.setup.clone())])
-        .unwrap()
-        .prepared_setup_bytes()
+    assert!(VerifierResources::prepare([Ok(fixture.setup.clone())]).is_err());
+    let prepared = AkitaVerifierResources::prepare([Ok(fixture.setup.clone())]).unwrap();
+    let body = prepared.prepared_setup_bytes().unwrap();
+    let prefixes = prepared.prepared_prefix_bytes().unwrap();
+    drop(prepared);
+    {
+        let _prefixes = VerifierResources::prepare_with_trusted_prefixes(
+            [Ok(fixture.setup.clone())],
+            &prefixes,
+        )
         .unwrap();
+        assert!(fixture.verify_with::<AkitaVerifierScheme>(fixture.value));
+        assert!(
+            !fixture.verify_with::<AkitaVerifierScheme>(fixture.value + AkitaField::from_u64(1))
+        );
+    }
     let _imported = AkitaVerifierResources::prepare_with_trusted_setup(
         [Ok(fixture.setup.clone())],
         trust_setup(body.clone()),

@@ -3344,18 +3344,16 @@ dependencies = [
  "akita-schedules",
  "akita-transcript",
  "akita-types",
- "akita-verifier",
  "bincode 2.0.1",
+ "jolt-akita-verifier",
  "jolt-claims",
  "jolt-crypto",
  "jolt-field",
  "jolt-openings",
- "jolt-platform",
  "jolt-poly",
  "jolt-transcript",
  "rayon",
  "serde",
- "serde_bytes",
  "serde_json",
  "tracing",
 ]
@@ -3364,8 +3362,8 @@ dependencies = [
 name = "jolt-akita-advice-guest"
 version = "0.1.0"
 dependencies = [
- "jolt-akita",
  "jolt-akita-external",
+ "jolt-akita-verifier",
  "jolt-sdk",
 ]
 
@@ -3377,8 +3375,8 @@ dependencies = [
  "anyhow",
  "bincode 2.0.1",
  "common",
- "jolt-akita",
  "jolt-akita-recursion",
+ "jolt-akita-verifier",
  "jolt-field",
  "jolt-host",
  "jolt-inlines-blake2",
@@ -3396,8 +3394,8 @@ dependencies = [
 name = "jolt-akita-external-guest"
 version = "0.1.0"
 dependencies = [
- "jolt-akita",
  "jolt-akita-external",
+ "jolt-akita-verifier",
  "jolt-sdk",
 ]
 
@@ -3412,6 +3410,7 @@ dependencies = [
  "clap",
  "common",
  "jolt-akita",
+ "jolt-akita-verifier",
  "jolt-crypto",
  "jolt-host",
  "jolt-inlines-blake2",
@@ -3434,9 +3433,36 @@ dependencies = [
 name = "jolt-akita-recursion-guest"
 version = "0.1.0"
 dependencies = [
- "jolt-akita",
  "jolt-akita-recursion",
+ "jolt-akita-verifier",
  "jolt-sdk",
+]
+
+[[package]]
+name = "jolt-akita-verifier"
+version = "0.1.0"
+dependencies = [
+ "akita-algebra",
+ "akita-challenges",
+ "akita-config",
+ "akita-error",
+ "akita-params",
+ "akita-schedules",
+ "akita-serialization",
+ "akita-transcript",
+ "akita-types",
+ "akita-verifier",
+ "bincode 2.0.1",
+ "jolt-crypto",
+ "jolt-field",
+ "jolt-openings",
+ "jolt-platform",
+ "jolt-poly",
+ "jolt-transcript",
+ "rayon",
+ "serde",
+ "serde_bytes",
+ "serde_json",
 ]
 
 [[package]]
@@ -5691,7 +5717,7 @@ name = "recursion-guest"
 version = "0.1.0"
 dependencies = [
  "bincode 2.0.1",
- "jolt-akita",
+ "jolt-akita-verifier",
  "jolt-crypto",
  "jolt-field",
  "jolt-inlines-blake2",
