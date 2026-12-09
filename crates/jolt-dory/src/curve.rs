@@ -196,7 +196,6 @@ macro_rules! impl_dory_curve {
 
         use ark_serialize::{CanonicalDeserialize, CanonicalSerialize, SerializationError};
         use dory::primitives::arithmetic::DoryRoutines;
-        use rayon::prelude::*;
 
         use crate::curve::{max_proof_bytes, DoryCurve, Private, Sealed};
         use crate::routines::{JoltG1Routines, JoltG2Routines};
@@ -427,16 +426,9 @@ macro_rules! impl_dory_curve {
                 if scalars.is_empty() {
                     return vec![];
                 }
-                let base_proj = base.0;
-                scalars
-                    .par_iter()
-                    .map(|scalar| {
-                        #[expect(
-                            clippy::indexing_slicing,
-                            reason = "glv_four_scalar_mul_online returns one point per base and is passed exactly one base"
-                        )]
-                        ArkG2(glv_g2::glv_four_scalar_mul_online(scalar.0, &[base_proj])[0])
-                    })
+                glv_g2::fixed_base_vector_msm_g2(&base.0, fr_slice(scalars))
+                    .into_iter()
+                    .map(ArkG2)
                     .collect()
             }
 
@@ -477,7 +469,36 @@ mod bn254 {
     use jolt_crypto::{Bn254 as Curve, Bn254G1 as JoltG1, Bn254GT as JoltGT};
     use jolt_field::Fr as JoltFr;
     use jolt_optimizations as glv_g1;
-    use jolt_optimizations as glv_g2;
+
+    mod glv_g2 {
+        use ark_bn254::{Fr, G2Projective};
+        use jolt_optimizations::{glv_four_precompute, glv_four_scalar_mul};
+        use rayon::prelude::*;
+
+        pub(super) use jolt_optimizations::{
+            vector_add_scalar_mul_g2_online, vector_scalar_mul_add_gamma_g2_online,
+        };
+
+        /// Builds one Shamir table for `base` and shares it across the
+        /// scalars, where the online kernel would run a full 4D GLV
+        /// multiplication per scalar.
+        pub(super) fn fixed_base_vector_msm_g2(
+            base: &G2Projective,
+            scalars: &[Fr],
+        ) -> Vec<G2Projective> {
+            let table = glv_four_precompute(&[*base]);
+            scalars
+                .par_iter()
+                .map(|scalar| {
+                    #[expect(
+                        clippy::indexing_slicing,
+                        reason = "glv_four_scalar_mul returns one point per precomputed base and the table holds exactly one base"
+                    )]
+                    glv_four_scalar_mul(&table, *scalar)[0]
+                })
+                .collect()
+        }
+    }
 
     impl_dory_curve!(
         max_serialized_proof_bytes: 512 * 1024,
@@ -546,8 +567,26 @@ mod bls12_381 {
     mod glv_g2 {
         use ark_bls12_381::{Fr, G2Projective};
         use jolt_crypto::ec::bls12_381::glv::g2;
+        use rayon::prelude::*;
 
-        pub(super) use g2::glv_four_scalar_mul_online;
+        /// Runs the online kernel once per scalar: it builds its joint table
+        /// for each scalar, and jolt-crypto has no kernel that shares one
+        /// across scalars.
+        pub(super) fn fixed_base_vector_msm_g2(
+            base: &G2Projective,
+            scalars: &[Fr],
+        ) -> Vec<G2Projective> {
+            scalars
+                .par_iter()
+                .map(|scalar| {
+                    #[expect(
+                        clippy::indexing_slicing,
+                        reason = "glv_four_scalar_mul_online returns one point per base and is passed exactly one base"
+                    )]
+                    g2::glv_four_scalar_mul_online(*scalar, &[*base])[0]
+                })
+                .collect()
+        }
 
         pub(super) fn vector_add_scalar_mul_g2_online(
             v: &mut [G2Projective],

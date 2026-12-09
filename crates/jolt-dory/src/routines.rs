@@ -9,8 +9,10 @@
 //! addresses. The remaining overrides are Jolt's GLV kernels (2D
 //! decomposition for G1, 4D Frobenius for G2): `jolt-optimizations` on BN254
 //! and `jolt_crypto::ec::bls12_381::glv` on BLS12-381. They replace the stock
-//! full-width scalar multiplications per element. Group results are exact,
-//! so proofs are byte-identical to the stock routines'.
+//! full-width scalar multiplications per element; on BN254, G2's fixed-base
+//! routine also builds one Shamir table for its base and shares it across
+//! the scalars. Group results are exact, so proofs are byte-identical to the
+//! stock routines'.
 //!
 //! The `DoryRoutines` impls for each curve live in `crate::curve`, next to
 //! the layout assertions their slice casts rely on.
