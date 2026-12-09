@@ -41,7 +41,7 @@ impl<F: JoltField> Stage1OutputClaims<F> {
 /// bound point, so it completes itself lazily: `derive_opening_points` captures
 /// the point and the first `derive_output_term` call builds the table.
 #[derive(SumcheckBatch)]
-#[sumcheck_batch(crate = "crate")]
+#[sumcheck_batch(native, crate = "crate")]
 pub struct Stage1BatchSumchecks<F: JoltField> {
     /// On the prove side the remainder kernel is minted from the state the
     /// uni-skip slot parked in the proof session, through its regular

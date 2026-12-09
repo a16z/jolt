@@ -12,10 +12,25 @@ use jolt_sumcheck::{
 };
 use jolt_transcript::{
     protocol_tag, prover_transcript, verifier_transcript, FieldTranscript, Keccak, PrivateChannel,
-    RegrindingTranscript, Transcript, VerifierState,
+    RegrindingTranscript, ShapeTranscript, Transcript, VerifierState,
 };
 
 const SESSION: [u8; 32] = protocol_tag(b"jolt/sumcheck/recorder");
+
+#[test]
+fn default_recorder_rejects_a_round_above_its_bound_before_absorbing() {
+    let poly = UnivariatePoly::new([7, 11, 13].map(Fr::from_u64).to_vec());
+    let fresh = || prover_transcript::<Keccak>(&SESSION, &0u64);
+    let mut transcript = fresh();
+    assert!(matches!(
+        ClearSumcheckRecorder::new().absorb_round(&poly, 1, &mut transcript),
+        Err(SumcheckError::DegreeBoundExceeded { got: 2, max: 1 })
+    ));
+    assert_eq!(
+        FieldTranscript::<Fr>::challenge(&mut transcript).unwrap(),
+        FieldTranscript::<Fr>::challenge(&mut fresh()).unwrap(),
+    );
+}
 
 #[test]
 fn scheduled_recorder_pads_the_stored_coefficients() {
@@ -112,7 +127,10 @@ fn replay_round_preserves_a_later_valid_nonce() {
     let challenge = recorder
         .replay_round(&poly, degree, encoding, Some(submitted), &mut transcript)
         .unwrap();
-    let proof = recorder.finish(&[], &mut transcript).unwrap().proof;
+    let proof = recorder
+        .finish(&[], &mut transcript.into_inner())
+        .unwrap()
+        .proof;
     assert_eq!(proof.pow_nonces, [submitted]);
 
     let mut verifier = verifier_transcript::<Keccak>(&SESSION, &statement, &[]);
@@ -145,6 +163,22 @@ fn replay_round_preserves_a_later_valid_nonce() {
             Err(SumcheckError::ProofOfWorkRejected { round: 0 })
         ));
     }
+}
+
+#[test]
+fn replay_round_rejects_an_extra_nonce_during_shape_replay() {
+    let poly = UnivariatePoly::new([7, 11].map(Fr::from_u64).to_vec());
+    let result = ClearSumcheckRecorder::new().replay_round(
+        &poly,
+        1,
+        RoundEncoding::ScheduledWidth,
+        Some(0),
+        &mut ShapeTranscript::<Keccak>::new(),
+    );
+    assert!(matches!(
+        result,
+        Err(SumcheckError::ProofOfWorkRejected { round: 0 })
+    ));
 }
 
 #[test]

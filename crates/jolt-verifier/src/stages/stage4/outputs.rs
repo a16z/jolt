@@ -29,7 +29,7 @@ use super::registers_read_write_checking::{
 /// program-image come *before* the register openings, then `ram_ra`/`ram_inc`
 /// come *after* — which a plain per-instance concatenation cannot express. The
 /// stage therefore opts out of the generated absorb methods via
-/// `#[sumcheck_batch(no_opening_values)]` and supplies the exact interleaved
+/// `no_opening_values` and supplies the exact interleaved
 /// order below.
 ///
 /// The RAM value-check member's wire set extends its output expression
@@ -37,7 +37,7 @@ use super::registers_read_write_checking::{
 /// (see its `wire_output_openings` override), so the generated output-shape
 /// count/validator cover their presence and count.
 #[derive(SumcheckBatch)]
-#[sumcheck_batch(no_opening_values, crate = "crate")]
+#[sumcheck_batch(native, no_opening_values, crate = "crate")]
 pub struct Stage4Sumchecks<F: JoltField> {
     pub registers_read_write: RegistersReadWriteChecking<F>,
     /// The field-inline Twist read/write instance over `T * 2^log_k`. Declaration position

@@ -24,7 +24,8 @@ pub mod ids;
 /// Symbolic expressions and sumcheck descriptions for defining relations.
 pub mod expr {
     pub use jolt_claim_expr::{
-        challenge, derived, opening, Expr, FactoredExpr, Source, SumcheckDomain, SymbolicSumcheck, Term,
+        challenge, derived, opening, Expr, FactoredExpr, Source, SumcheckDomain, SymbolicSumcheck,
+        Term,
     };
 }
 

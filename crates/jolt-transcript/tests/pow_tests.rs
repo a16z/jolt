@@ -445,6 +445,20 @@ fn public_submitted_check_accepts_a_later_nonce_and_rejects_invalid_submissions(
 
 #[cfg(feature = "test-utils")]
 #[test]
+fn regrinding_cannot_be_used_as_a_checked_transcript() {
+    use jolt_transcript::{CheckedTranscript, RegrindingTranscript};
+
+    trait AmbiguousIfChecked<A> {
+        fn marker() {}
+    }
+    impl<T> AmbiguousIfChecked<()> for T {}
+    impl<T: CheckedTranscript> AmbiguousIfChecked<u8> for T {}
+
+    <RegrindingTranscript<Keccak> as AmbiguousIfChecked<_>>::marker();
+}
+
+#[cfg(feature = "test-utils")]
+#[test]
 fn regrinding_can_replay_but_submitted_check_uses_the_proofs_nonce() {
     use jolt_transcript::{RegrindingTranscript, Transcript};
 

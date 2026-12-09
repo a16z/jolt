@@ -37,7 +37,7 @@ use super::bytecode_read_raf::BytecodeReadRafAddressPhase;
 /// reproducing the pre-batch draw schedule squeeze-for-squeeze, so both fronts
 /// call it directly.
 #[derive(SumcheckBatch)]
-#[sumcheck_batch(crate = "crate")]
+#[sumcheck_batch(native, crate = "crate")]
 pub struct Stage6aSumchecks<F: JoltField> {
     pub bytecode_read_raf: BytecodeReadRafAddressPhase<F>,
     pub booleanity: BooleanityAddressPhase<F>,
