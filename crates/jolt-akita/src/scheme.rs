@@ -9,9 +9,9 @@ use akita_transcript::TranscriptSponge;
 use akita_types::PendingEof;
 use jolt_crypto::Commitment;
 use jolt_openings::{
-    BatchOpeningScheme, CommitmentGroupRole, CommitmentScheme, GroupBatchOpening,
-    GroupOpeningClaim, GroupOpeningWithHint, OpeningsError, TaggedGroupOpeningClaim,
-    TransparentObjectSetup, VerifierCommitmentScheme, VerifierGroupBatchOpening,
+    BatchOpeningScheme, CommitmentScheme, EvaluationClaim, GroupBatchOpening, GroupOpeningClaim,
+    GroupOpeningWithHint, OpeningsError, TaggedGroupOpeningClaim, TransparentObjectSetup,
+    VerifierCommitmentScheme, VerifierGroupBatchOpening, VerifierOpeningClaim,
 };
 use jolt_poly::{MultilinearPoly, OneHotPolynomial, Polynomial};
 use jolt_transcript::{FieldTranscript, ProverState, VerifierState};

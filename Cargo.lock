@@ -3457,7 +3457,6 @@ dependencies = [
  "jolt-field",
  "jolt-openings",
  "jolt-platform",
- "jolt-poly",
  "jolt-transcript",
  "rayon",
  "serde",

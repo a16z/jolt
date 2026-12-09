@@ -34,7 +34,6 @@ jolt-crypto.workspace = true
 jolt-field = { workspace = true, features = ["solinas"] }
 jolt-openings.workspace = true
 jolt-platform.workspace = true
-jolt-poly.workspace = true
 jolt-transcript = { workspace = true, features = ["solinas"] }
 rayon = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"] }
