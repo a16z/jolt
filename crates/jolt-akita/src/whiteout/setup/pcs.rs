@@ -51,9 +51,10 @@ impl<Cfg: CommitmentConfig<Field = AkitaField, ExtField = AkitaField>> PreparedP
         if let Some(prover) = self.prover.get() {
             return Ok(prover);
         }
-        let _guard = self.prover_init.lock().map_err(|_| {
-            AkitaError::Internal("Akita PCS prover initialization lock is poisoned".into())
-        })?;
+        let _guard = self
+            .prover_init
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(prover) = self.prover.get() {
             return Ok(prover);
         }

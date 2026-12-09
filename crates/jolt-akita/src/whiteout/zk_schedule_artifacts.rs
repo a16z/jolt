@@ -96,16 +96,19 @@ impl AkitaZkScheduleArtifacts {
         let directory = directory.canonicalize().map_err(|error| {
             OpeningsError::InvalidSetup(format!("{}: {error}", directory.display()))
         })?;
-        let mut bundles = BUNDLES.lock().map_err(|_| {
-            OpeningsError::InvalidSetup("Akita ZK schedule bundle cache lock is poisoned".into())
-        })?;
         let key = (directory, config);
-        if let Some(bundle) = bundles.get(&key) {
+        if let Some(bundle) = BUNDLES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+        {
             return Ok(Arc::clone(bundle));
         }
         let bundle = Arc::new(Self::from_directory(&key.0, config)?);
-        let _ = bundles.insert(key, Arc::clone(&bundle));
-        Ok(bundle)
+        let mut bundles = BUNDLES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(Arc::clone(bundles.entry(key).or_insert(bundle)))
     }
 
     fn default_directory() -> PathBuf {

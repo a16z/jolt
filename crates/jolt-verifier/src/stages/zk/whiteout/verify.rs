@@ -1,4 +1,4 @@
-use std::{cell::Cell, sync::Arc};
+use std::cell::Cell;
 
 use common::jolt_device::JoltDevice;
 use jolt_claims::protocols::jolt::{geometry::dimensions::JoltFormulaDimensions, JoltRelationId};
@@ -248,14 +248,8 @@ where
             ProgramPreprocessing::Full(full) => {
                 hash.update([0u8]);
                 hash.update(
-                    bincode::serde::encode_to_vec(
-                        (
-                            full.bytecode.entry_bytecode_index(),
-                            Arc::as_ptr(full).addr(),
-                        ),
-                        encoding,
-                    )
-                    .expect("full program identity contains only scalar fields"),
+                    bincode::serde::encode_to_vec(full.bytecode.entry_bytecode_index(), encoding)
+                        .expect("full program entry index contains only scalar fields"),
                 );
             }
             ProgramPreprocessing::Committed(committed) => {
@@ -521,6 +515,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use jolt_akita::{
         whiteout::{AkitaWhiteoutFinalGroup, AkitaWhiteoutOpening, AkitaWhiteoutSetup},
         AkitaChunkProfile, AkitaField, AkitaScheduleArtifacts, AkitaScheme,
@@ -648,6 +644,14 @@ mod tests {
         check_miss(context.pad_schedule_key());
         assert!(context.pad_layout::<Opening>(&shape).is_err());
         context.statement = &statement;
+
+        let mut cloned_preprocessing = preprocessing.clone();
+        if let ProgramPreprocessing::Full(full) = &mut cloned_preprocessing.program {
+            *full = Arc::new((**full).clone());
+        }
+        context.preprocessing = &cloned_preprocessing;
+        assert_eq!(context.pad_schedule_key(), key);
+        assert!(Opening::cached_pad_schedule(&shape, context.pad_schedule_key()).is_some());
 
         let mut changed_preprocessing = preprocessing.clone();
         if let ProgramPreprocessing::Full(full) = &mut changed_preprocessing.program {

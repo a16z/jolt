@@ -39,10 +39,14 @@ impl<'a, const D: usize> PreparedNttCommit<'a, D> {
         a_rows: &'a [&'a [CyclotomicRing<AkitaField, D>]],
     ) -> Option<Self> {
         let k = source.one_hot_k;
-        if k >= D || !D.is_multiple_of(k) || plan.n_a == 0 || plan.num_digits_inner != 1 {
+        if k >= D
+            || !D.is_multiple_of(k)
+            || plan.n_a == 0
+            || a_rows.len() != plan.n_a
+            || plan.num_digits_inner != 1
+        {
             return None;
         }
-        debug_assert_eq!(a_rows.len(), plan.n_a);
         let rows_per_ring = D / k;
         let active_positions = plan
             .num_positions_per_block
@@ -52,6 +56,9 @@ impl<'a, const D: usize> PreparedNttCommit<'a, D> {
         }
         let params = CrtNttParamSet::new([q128_primes()[0]]);
         let dot_batch = params.pointwise_dot_batch_size();
+        if dot_batch == 0 || dot_batch > MAX_DOT_BATCH {
+            return None;
+        }
         // Each signed limb convolution is bounded by positions * (D/K) * (2^16-1).
         let max_raw =
             (params.primes[0].p as usize / 2).saturating_sub(1) / (rows_per_ring * MAX_DIGIT);

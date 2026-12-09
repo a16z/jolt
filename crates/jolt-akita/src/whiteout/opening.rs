@@ -33,7 +33,7 @@ use crate::{
 
 use super::{
     backend_error,
-    setup::{poisoned_setup, with_opening, Opening, PlannedOpening},
+    setup::{with_opening, Opening, PlannedOpening},
     AkitaWhiteoutFinalGroup, AkitaWhiteoutSetup, AkitaWhiteoutShape,
 };
 
@@ -103,7 +103,11 @@ impl MaskedGroupOpening<AkitaField> for AkitaWhiteoutOpening {
     }
 
     fn cached_pad_schedule(shape: &Self::Shape, key: [u8; 32]) -> Option<(PadLayout, usize)> {
-        shape.pad_schedules.lock().ok()?.get(&key).cloned()
+        shape
+            .pad_schedules
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key)
     }
 
     fn cache_pad_schedule(
@@ -112,8 +116,11 @@ impl MaskedGroupOpening<AkitaField> for AkitaWhiteoutOpening {
         layout: &PadLayout,
         prefix_auxiliary: usize,
     ) -> Result<(), ZkError> {
-        let mut schedules = shape.pad_schedules.lock().map_err(|_| poisoned_setup())?;
-        let _ = schedules.insert(key, (layout.clone(), prefix_auxiliary));
+        shape
+            .pad_schedules
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key, layout.clone(), prefix_auxiliary);
         Ok(())
     }
 
