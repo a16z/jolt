@@ -17,6 +17,7 @@ jolt-algebra = { workspace = true }
 [features]
 default = ["bn254"]
 bn254 = ["jolt-algebra/bn254"]
+bls12-381 = ["jolt-algebra/bls12-381"]
 solinas = ["jolt-algebra/solinas"]
 binary = ["jolt-algebra/binary"]
 xgf128 = ["jolt-algebra/xgf128"]

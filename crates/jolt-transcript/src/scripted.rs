@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::mem;
 use std::panic::Location;
 
+use crate::codec::{read_values, FieldValues};
 #[cfg(feature = "prover-grinding")]
 use crate::pow::SpongePow;
 use crate::pow::{nonce_word, CHECK_BYTES};
@@ -22,9 +23,10 @@ use crate::ProverCoins;
 #[cfg(any(feature = "prover-entropy", feature = "prover-grinding"))]
 use crate::{ChallengeCodec, ProverState, UniformBytes};
 use crate::{
-    ChallengeSetSize, FieldTranscript, NargMessage, ProverInit, ProverTranscript, VerifierInit,
-    VerifierTranscript, TAG_BYTES,
+    ChallengeSetSize, CheckedTranscript, FieldTranscript, NargMessage, ProverInit,
+    ProverTranscript, VerifierInit, VerifierTranscript, TAG_BYTES,
 };
+use jolt_field::CanonicalEncoding;
 #[cfg(feature = "prover-entropy")]
 use spongefish::SessionId;
 use spongefish::{
@@ -444,6 +446,7 @@ where
         Some(result)
     }
 }
+impl<T: CheckedTranscript, F, S: Script<F>> CheckedTranscript for ScriptedTranscript<T, F, S> {}
 
 impl<T, F, S> FieldTranscript<F> for ScriptedTranscript<T, F, S>
 where
@@ -604,6 +607,9 @@ impl<H: PowSponge + UniformBytes, F: ChallengeCodec> FieldTranscript<F>
 }
 
 #[cfg(feature = "prover-grinding")]
+impl<H: PowSponge> CheckedTranscript for RegrindingTranscript<H> {}
+
+#[cfg(feature = "prover-grinding")]
 impl<H: PowSponge> ProverTranscript for RegrindingTranscript<H> {
     fn send<M: NargMessage + ?Sized>(&mut self, message: &M) {
         self.0.send(message);
@@ -650,6 +656,27 @@ where
         })?;
         self.events.push(TranscriptEvent::Absorb(absorbed));
         Ok(message)
+    }
+
+    fn receive_values<V: CanonicalEncoding>(
+        &mut self,
+        len: usize,
+    ) -> Result<Vec<V>, VerificationError> {
+        if len == 0 {
+            return self.inner.require(true).map(|()| Vec::new());
+        }
+        let script = &mut self.script;
+        let mut absorbed = Vec::new();
+        let values = self.inner.prover_message_with(
+            |reader| read_values::<V>(reader, len),
+            |values| {
+                absorbed = FieldValues(values).encode().as_ref().to_vec();
+                script.absorb_bytes(&mut absorbed);
+                absorbed.clone()
+            },
+        )?;
+        self.events.push(TranscriptEvent::Absorb(absorbed));
+        Ok(values)
     }
 
     fn check_grind(&mut self, bits: u32) -> Result<(), VerificationError> {
@@ -1033,5 +1060,82 @@ mod tests {
         let mut verifier = verifier.into_inner();
         assert_eq!(verifier.verifier_message::<[u8; 32]>(), expected);
         verifier.check_eof().unwrap();
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    reason = "tests index fixture data and assert expected outcomes"
+)]
+mod pad_payload_tests {
+    use super::*;
+    use crate::{
+        protocol_tag, verifier_transcript, ProverState, Shake128, Transcript,
+    };
+    use jolt_field::{CanonicalBytes, Prime31Offset19, Ring};
+
+    const SEED: [u8; 32] = [0xA5; 32];
+
+    #[test]
+    fn send_and_receive_values_log_padded_absorb_matching_append_values() {
+        const SESSION: [u8; TAG_BYTES] = protocol_tag(b"transcript/scripted-values");
+        let statement = 11u64;
+        let values = [
+            Prime31Offset19::from_u64(5),
+            Prime31Offset19::from_u64(0x1020_3040),
+            Prime31Offset19::from_u64(0x7FFF_FFEC),
+        ];
+        let expected_narg: Vec<u8> = values
+            .iter()
+            .flat_map(CanonicalBytes::to_bytes_le_vec)
+            .collect();
+        let mut expected_absorbed = expected_narg.clone();
+        expected_absorbed.extend_from_slice(&[0u8; 4]);
+        assert_eq!(expected_narg.len(), 12);
+        assert_eq!(expected_absorbed.len(), 16);
+
+        let mut prover: ScriptedTranscript<_, u64> = ScriptedTranscript::new(
+            ProverState::<Shake128>::init_seeded(&SESSION, &statement, SEED),
+        );
+        prover.send_values::<Prime31Offset19>(&[]);
+        assert_eq!(prover.absorbed(), Vec::<&[u8]>::new());
+        assert_eq!(prover.narg_string(), []);
+
+        prover.send_values(&values);
+        assert_eq!(prover.narg_string(), expected_narg.as_slice());
+        assert_eq!(prover.absorbed(), vec![expected_absorbed.as_slice()]);
+
+        let mut reference: ScriptedTranscript<_, u64> =
+            ScriptedTranscript::new(ProverState::<Shake128>::init_seeded(
+                &SESSION, &statement, SEED,
+            ));
+        reference.append_values(&values);
+        assert_eq!(prover.absorbed(), reference.absorbed());
+
+        let mut verifier: ScriptedTranscript<_, u64> = ScriptedTranscript::new(
+            verifier_transcript::<Shake128>(&SESSION, &statement, prover.narg_string()),
+        );
+        assert_eq!(
+            verifier.receive_values::<Prime31Offset19>(0).unwrap(),
+            Vec::new()
+        );
+        assert_eq!(verifier.absorbed(), Vec::<&[u8]>::new());
+
+        let received: Vec<Prime31Offset19> = verifier.receive_values(values.len()).unwrap();
+        assert_eq!(received, values);
+        assert_eq!(verifier.absorbed(), vec![expected_absorbed.as_slice()]);
+        verifier.check_eof().unwrap();
+
+        let mut bad_narg = expected_narg.clone();
+        bad_narg[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut bad_verifier: ScriptedTranscript<_, u64> = ScriptedTranscript::new(
+            verifier_transcript::<Shake128>(&SESSION, &statement, &bad_narg),
+        );
+        assert!(bad_verifier.receive_values::<Prime31Offset19>(3).is_err());
+        assert_eq!(bad_verifier.absorbed(), Vec::<&[u8]>::new());
+        assert!(bad_verifier.receive_values::<Prime31Offset19>(0).is_err());
+        assert!(bad_verifier.check_eof().is_err());
     }
 }

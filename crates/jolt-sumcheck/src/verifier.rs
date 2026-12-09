@@ -233,7 +233,6 @@ impl SumcheckVerifier {
         T: FieldTranscript<F>,
     {
         degrees.validate()?;
-        degrees.validate_compressed_widths()?;
         Self::check_round_count(degrees.num_rounds(), rounds.len())?;
         let exact =
             !degrees.is_uniform() || degrees.round_encoding() == RoundEncoding::ScheduledWidth;
@@ -345,7 +344,7 @@ impl SumcheckVerifier {
         T: FieldTranscript<F>,
         C: Clone + Encoding,
     {
-        degrees.validate()?;
+        degrees.validate_bounds()?;
         Self::check_round_count(degrees.num_rounds(), round_proofs.len())?;
         Self::verify_committed_rounds(degrees.degrees(), round_proofs, transcript)
     }

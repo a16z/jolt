@@ -122,7 +122,7 @@ pub fn eval_round_wire<F: Field>(format: WireFormat<F>, wire: &[F], claim: F, po
 /// `sum_i c_i point^(i+1)` for `coefficients = [c_0, c_1, ...]` by Horner's
 /// rule, one product per coefficient.
 #[inline]
-fn horner_above_constant<F: Field>(
+pub(crate) fn horner_above_constant<F: Field>(
     coefficients: impl DoubleEndedIterator<Item = F>,
     point: F,
 ) -> F {

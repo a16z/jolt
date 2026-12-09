@@ -1592,15 +1592,17 @@ pub fn double_branches<F: JoltField>(
 
 // The eager planner has already checked each lead table's next allocation.
 fn double_admitted_branches<F: JoltField>(tables: &mut [Vec<F>], factors: usize, challenge: F) {
-    let one_minus = F::one() - challenge;
     let double = |(column, table): (usize, &mut Vec<F>)| {
         if !column.is_multiple_of(factors) {
             return;
         }
-        let mut next = Vec::with_capacity(table.len() * 2);
-        next.extend(table.iter().map(|value| one_minus * *value));
-        next.extend(table.iter().map(|value| challenge * *value));
-        *table = next;
+        let len = table.len();
+        table.reserve_exact(len);
+        for index in 0..len {
+            let high = challenge * table[index];
+            table[index] -= high;
+            table.push(high);
+        }
     };
     #[cfg(feature = "parallel")]
     {

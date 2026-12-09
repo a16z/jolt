@@ -1,3 +1,5 @@
+use std::error::Error;
+
 use jolt_field::Field;
 use jolt_transcript::VerificationError;
 use std::error::Error as StdError;
@@ -21,6 +23,9 @@ pub enum SumcheckError<F: Field> {
     /// The prover could not allocate the coefficients for a scheduled round.
     #[error("could not allocate a sumcheck round with {width} coefficients")]
     RoundWidthAllocationFailed { width: usize },
+    /// A private transport failed inside a sumcheck recorder.
+    #[error("private sumcheck channel: {0}")]
+    PrivateChannel(#[source] Box<dyn Error + Send + Sync>),
 
     /// Round check failed: the domain sum did not match the expected value
     /// carried forward from the previous round.
@@ -36,13 +41,15 @@ pub enum SumcheckError<F: Field> {
     /// A round polynomial exceeded the declared degree bound.
     #[error("degree bound exceeded: degree {got}, max {max}")]
     DegreeBoundExceeded {
-        /// Actual degree of the offending round polynomial.
+        /// Reported degree; fixed-work validation may include trailing zeros.
         got: usize,
         /// Maximum allowed degree from the claim.
         max: usize,
     },
 
-    /// A compressed clear round width or a mismatched batch maximum was zero.
+    /// A batch's degree schedule gives one of its rounds degree zero. A
+    /// sumcheck round polynomial must have degree at least 1, the invariant
+    /// `SumcheckClaim::new` enforces on the verify side.
     #[error("batch declares a zero round width with {max_num_vars} rounds")]
     ZeroBatchDegree {
         /// Number of rounds that would need round polynomials.
@@ -317,7 +324,7 @@ pub enum SumcheckError<F: Field> {
     #[error("integer sumcheck domain of size {domain_size} is not distinct in the field")]
     IntegerDomainNotDistinct { domain_size: usize },
 
-    /// A sumcheck with compressed rounds declared degree bound zero.
+    /// A sumcheck round declared degree bound zero where at least one is required.
     #[error("sumcheck degree bound must be at least 1")]
     ZeroDegreeBound,
 

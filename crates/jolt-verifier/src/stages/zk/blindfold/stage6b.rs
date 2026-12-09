@@ -533,7 +533,7 @@ mod field_inline_tests {
 
         let symbolic = ReadRafCyclePhase::new((dimensions, NUM_BYTECODE_VAL_STAGES));
         let openings = bytecode::read_raf_output_openings(dimensions);
-        let lowered = map_expr(symbolic.output_expression::<Fr>()).evaluate(
+        let lowered = map_output_expr(symbolic.factored_output_expression::<Fr>()).evaluate(
             |id| match id {
                 ComposedOpeningId::Jolt(id) => openings
                     .bytecode_ra

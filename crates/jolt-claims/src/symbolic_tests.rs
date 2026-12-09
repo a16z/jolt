@@ -1,5 +1,8 @@
 use super::*;
-use crate::{challenge, constant, derived, opening, NoChallenges, NoInputs, NoOutputs};
+use crate::{
+    challenge, constant, derived, opening, FactoredExpr, NoChallenges, NoInputs, NoOutputs,
+};
+use jolt_claim_expr::impl_flat_output_expression;
 use jolt_field::{Fr, Ring};
 use std::collections::BTreeSet;
 
@@ -51,15 +54,18 @@ impl SymbolicSumcheck for Mock {
         Expr::zero()
     }
 
-    fn output_expression<F: Ring>(&self) -> Expr<F, Opening, Derived, Challenge> {
-        let two = constant::<F, _, _, _>(F::one() + F::one());
-        (two * opening(Opening::A) + challenge(Challenge::Gamma))
-            * (opening(Opening::B) + Expr::one())
-            - derived(Derived::Offset) * opening(Opening::A)
+    impl_flat_output_expression!();
+
+    fn factored_output_expression<F: Ring>(&self) -> FactoredExpr<F, Opening, Derived, Challenge> {
+        let two = constant(F::one() + F::one());
+        FactoredExpr::product(vec![
+            two * opening(Opening::A) + challenge(Challenge::Gamma),
+            opening(Opening::B) + Expr::one(),
+        ]) + FactoredExpr::from(-derived(Derived::Offset) * opening(Opening::A))
     }
 }
 
-fn resolve(expr: &Expr<Fr, Opening, Derived, Challenge>) -> Fr {
+fn resolve(expr: &FactoredExpr<Fr, Opening, Derived, Challenge>) -> Fr {
     expr.evaluate(
         |id| match id {
             Opening::A => Fr::from_u64(3),
@@ -76,20 +82,25 @@ fn resolve(expr: &Expr<Fr, Opening, Derived, Challenge>) -> Fr {
 
 #[test]
 fn nested_output_expression_evaluates_to_hand_computed_value() {
-    let output = resolve(&Mock::new(()).output_expression::<Fr>());
+    let output = resolve(&Mock::new(()).factored_output_expression::<Fr>());
     assert_eq!(output, Fr::from_u64(45));
 }
 
 #[test]
 fn expected_output_openings_deduplicate_and_skip_non_opening_leaves() {
-    let openings = Mock::new(()).expected_output_openings::<Fr>();
+    let mock = Mock::new(());
+    let openings = mock.expected_output_openings::<Fr>();
     let expected: BTreeSet<Opening> = [Opening::A, Opening::B].into_iter().collect();
     assert_eq!(openings, expected);
+    assert_eq!(
+        openings,
+        referenced_openings([mock.factored_output_expression::<Fr>().expand()])
+    );
 }
 
 #[test]
 fn try_evaluate_propagates_resolver_errors_and_agrees_with_evaluate() {
-    let expr = Mock::new(()).output_expression::<Fr>();
+    let expr = Mock::new(()).factored_output_expression::<Fr>();
 
     let failed: Result<Fr, &str> = expr.try_evaluate(
         |id| match id {

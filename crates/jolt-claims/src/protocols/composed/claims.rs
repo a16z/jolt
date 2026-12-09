@@ -7,7 +7,7 @@ use crate::protocols::field_inline::relations::{
 use crate::protocols::field_inline::FieldInlineOpeningId;
 use crate::protocols::jolt::relations::spartan as base;
 use crate::protocols::jolt::{JoltChallengeId, JoltDerivedId};
-use crate::{Expr, InputClaims, MissingOpeningValue, OutputClaims};
+use crate::{Expr, FactoredExpr, InputClaims, MapCells, MissingOpeningValue, OutputClaims};
 use jolt_field::JoltField;
 use serde::{Deserialize, Serialize};
 use std::ops::{Deref, DerefMut};
@@ -128,7 +128,42 @@ impl<F: JoltField, B: OutputClaims<F>, E: OutputClaims<F, FieldInlineOpeningId>>
     }
 }
 
+impl<A, B> MapCells<A, B, FieldInlineOpeningId> for EmptyClaims {
+    type Mapped = Self;
+
+    fn try_map_cells<E>(
+        &self,
+        _: &mut impl FnMut(&FieldInlineOpeningId, &A) -> Result<B, E>,
+    ) -> Result<Self, E> {
+        Ok(Self)
+    }
+}
+
+impl<A, B, Base, Ext> MapCells<A, B, ComposedOpeningId> for ComposedClaims<Base, Ext>
+where
+    Base: MapCells<A, B>,
+    Ext: MapCells<A, B, FieldInlineOpeningId>,
+{
+    type Mapped = ComposedClaims<Base::Mapped, Ext::Mapped>;
+
+    fn try_map_cells<E>(
+        &self,
+        f: &mut impl FnMut(&ComposedOpeningId, &A) -> Result<B, E>,
+    ) -> Result<Self::Mapped, E> {
+        Ok(ComposedClaims {
+            base: self
+                .base
+                .try_map_cells(&mut |id, cell| f(&(*id).into(), cell))?,
+            field_inline: self
+                .field_inline
+                .try_map_cells(&mut |id, cell| f(&(*id).into(), cell))?,
+        })
+    }
+}
+
 pub type ComposedExpr<F> = Expr<F, ComposedOpeningId, JoltDerivedId, JoltChallengeId>;
+pub type ComposedFactoredExpr<F> =
+    FactoredExpr<F, ComposedOpeningId, JoltDerivedId, JoltChallengeId>;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, InputClaims)]
 #[protocol(field_inline)]
@@ -165,10 +200,113 @@ pub struct FieldInlineBytecodeReadRafInputs<C> {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "test code")]
 mod tests {
     use super::*;
     use crate::protocols::composed::ExternalId;
-    use jolt_field::Fr;
+    use crate::protocols::field_inline::relations::product::FieldRegistersProductOutputClaims;
+    use crate::protocols::field_inline::{
+        FieldInlineOpeningId, FieldInlineRelationId, FieldInlineVirtualPolynomial,
+    };
+    use crate::protocols::jolt::relations::spartan::ProductUniskipOutputClaims;
+    use crate::protocols::jolt::{JoltOpeningId, JoltRelationId, JoltVirtualPolynomial};
+    use jolt_field::{Fr, Ring};
+
+    #[test]
+    fn composed_map_cells_visits_base_then_extension_and_short_circuits() {
+        let composed = ComposedClaims {
+            base: ProductUniskipOutputClaims {
+                uniskip: Fr::from_u64(1),
+            },
+            field_inline: FieldRegistersProductOutputClaims {
+                rs1_value: Fr::from_u64(2),
+                rs2_value: Fr::from_u64(3),
+                rd_value: Fr::from_u64(4),
+            },
+        };
+
+        let uniskip_id = ComposedOpeningId::Jolt(JoltOpeningId::virtual_polynomial(
+            JoltVirtualPolynomial::UnivariateSkip,
+            JoltRelationId::SpartanProductVirtualization,
+        ));
+        let rs1_id = ComposedOpeningId::FieldInline(FieldInlineOpeningId::virtual_polynomial(
+            FieldInlineVirtualPolynomial::FieldRs1Value,
+            FieldInlineRelationId::FieldRegistersProduct,
+        ));
+        let rs2_id = ComposedOpeningId::FieldInline(FieldInlineOpeningId::virtual_polynomial(
+            FieldInlineVirtualPolynomial::FieldRs2Value,
+            FieldInlineRelationId::FieldRegistersProduct,
+        ));
+        let rd_id = ComposedOpeningId::FieldInline(FieldInlineOpeningId::virtual_polynomial(
+            FieldInlineVirtualPolynomial::FieldRdValue,
+            FieldInlineRelationId::FieldRegistersProduct,
+        ));
+        let expected_ids = vec![uniskip_id, rs1_id, rs2_id, rd_id];
+
+        let mut visited = Vec::new();
+        let mapped = composed
+            .try_map_cells(&mut |id, value| {
+                visited.push(*id);
+                Ok::<(ComposedOpeningId, Fr), ()>((*id, *value))
+            })
+            .unwrap();
+        assert_eq!(visited, expected_ids);
+        assert_eq!(visited, composed.canonical_order());
+        assert_eq!(
+            mapped,
+            ComposedClaims {
+                base: ProductUniskipOutputClaims {
+                    uniskip: (uniskip_id, Fr::from_u64(1)),
+                },
+                field_inline: FieldRegistersProductOutputClaims {
+                    rs1_value: (rs1_id, Fr::from_u64(2)),
+                    rs2_value: (rs2_id, Fr::from_u64(3)),
+                    rd_value: (rd_id, Fr::from_u64(4)),
+                },
+            }
+        );
+
+        let mut calls = 0usize;
+        let base_err = composed.try_map_cells(&mut |_, _| {
+            calls += 1;
+            Err::<u64, usize>(calls)
+        });
+        assert_eq!(base_err, Err(1));
+        assert_eq!(calls, 1);
+
+        let mut ext_calls = 0usize;
+        let ext_err = composed.try_map_cells(&mut |_, _| {
+            ext_calls += 1;
+            if ext_calls == 3 {
+                Err(ext_calls)
+            } else {
+                Ok(0u64)
+            }
+        });
+        assert_eq!(ext_err, Err(3));
+        assert_eq!(ext_calls, 3);
+
+        let empty_ext: UniskipOutputs<Fr> = ComposedClaims::from(ProductUniskipOutputClaims {
+            uniskip: Fr::from_u64(7),
+        });
+        let mut empty_visited = Vec::new();
+        let mapped_empty = empty_ext
+            .try_map_cells(&mut |id, value| {
+                empty_visited.push(*id);
+                Ok::<(ComposedOpeningId, Fr), ()>((*id, *value))
+            })
+            .unwrap();
+        assert_eq!(empty_visited, empty_ext.canonical_order());
+        assert_eq!(
+            mapped_empty,
+            ComposedClaims {
+                base: ProductUniskipOutputClaims {
+                    uniskip: (uniskip_id, Fr::from_u64(7)),
+                },
+                field_inline: EmptyClaims,
+            }
+        );
+    }
 
     #[test]
     fn composed_claims_do_not_resolve_external_openings() {

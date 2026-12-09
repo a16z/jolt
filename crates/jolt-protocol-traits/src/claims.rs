@@ -1,12 +1,21 @@
 //! Opening and challenge contracts for defining relations with their own identifiers.
 //!
-//! The claim derives use field declaration order for both id resolution and
-//! canonical encoding. A relation's claim struct uses `F` for scalar values
-//! and `Vec<F>` for the opening points derived by the verifier.
+//! This is the *order + id-resolution* half of the per-relation opening-claim
+//! plumbing. It is implemented by `#[derive(OutputClaims)]` /
+//! `#[derive(InputClaims)]` on each relation's claim struct and makes the
+//! canonical opening **order** and **count** a single-sourced consequence of a
+//! struct's field declaration order, instead of the hand-written copies that
+//! historically drift apart. Each relation's claim struct is generic over an
+//! opening *cell* instantiated at `F` (the serialized wire value), `Vec<F>`
+//! (the verifier-derived opening point), or another cell type mapped via
+//! [`MapCells`]. Both derives emit the value resolver on the `F` form and the
+//! point accessors on the `Vec<F>` form, and `#[derive(OutputClaims)]` also
+//! emits [`MapCells`] over any cell pair.
 //!
 //! For a relation with its own identifiers, set
 //! `#[claims(crate = "::jolt_protocol_traits::claims")]` to use these contracts
 //! and use `#[protocol(ids = path)]` to select its identifier module.
+//! Add `map_cells` to the `#[claims(..)]` attribute to derive [`MapCells`].
 
 use core::{fmt::Debug, marker::PhantomData};
 
@@ -76,7 +85,7 @@ pub trait OutputClaims<F: JoltField, O = JoltOpeningId> {
     fn canonical_order(&self) -> Vec<O>;
 
     /// Resolve a produced opening's value by id, for evaluating the relation's
-    /// output `Expr`. Returns `None` for ids this struct does not carry (callers
+    /// output `FactoredExpr`. Returns `None` for ids this struct does not carry (callers
     /// turn that into a `MissingOpeningClaim` error).
     fn resolve_output(&self, id: &O) -> Option<F>;
 
@@ -90,6 +99,34 @@ pub trait OutputClaims<F: JoltField, O = JoltOpeningId> {
     where
         Self: Sized,
         O: Debug;
+}
+
+/// A produced-claim carrier over cell type `A`, mapped cell by cell into the
+/// same claim carrier over cell type `B`.
+///
+/// Cells are visited in canonical (field-declaration) order, each with its
+/// opening id, and the result has exactly the source's shape: every `Vec`
+/// family keeps its length, every `Option` cell its presence, and every enum
+/// its variant. `#[derive(OutputClaims)]` implements it; the non-derived
+/// output types implement it by hand.
+pub trait MapCells<A, B, O = JoltOpeningId> {
+    /// The same claim carrier over cell type `B`.
+    type Mapped;
+
+    /// Map every cell through `f`, stopping at the first error.
+    fn try_map_cells<E>(
+        &self,
+        f: &mut impl FnMut(&O, &A) -> Result<B, E>,
+    ) -> Result<Self::Mapped, E>;
+}
+
+/// Support trait used by `#[derive(OutputClaims)]` to evaluate fixed opening
+/// IDs for `MapCells` in an unbounded `impl` for `Carrier<()>` referenced by
+/// absolute path, keeping all generated type and value names out of the
+/// payload's lexical scope while preserving `Self`.
+#[doc(hidden)]
+pub trait __MapCellId<const INDEX: usize, O> {
+    fn id() -> O;
 }
 
 /// The input-formula resolver for a relation's *consumed* opening-claim struct
@@ -123,7 +160,7 @@ pub trait SumcheckChallenges<F: JoltField, C = JoltChallengeId>: Sized {
         -> Result<Self, ChallengeDrawError>;
 
     /// Resolve a drawn Fiat-Shamir challenge by id, for evaluating a relation's
-    /// input/output `Expr`. Returns `None` for ids this struct does not carry.
+    /// input `Expr` or output `FactoredExpr`. Returns `None` for ids this struct does not carry.
     fn resolve_challenge(&self, id: &C) -> Option<F>;
 }
 
@@ -236,8 +273,9 @@ mod sumcheck_challenges_tests {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "test code")]
 mod opening_family_tests {
-    use super::{InputClaims, OutputClaims};
+    use super::{InputClaims, MapCells, OutputClaims};
     use crate::ids::jolt::{
         JoltCommittedPolynomial, JoltOpeningId, JoltRelationId, JoltVirtualPolynomial,
     };
@@ -298,6 +336,235 @@ mod opening_family_tests {
                     None
                 );
             }
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq, OutputClaims)]
+    #[claims(crate = "crate::claims", map_cells)]
+    #[relation(RamValCheck)]
+    struct Mixed<C> {
+        #[opening(untrusted_advice)]
+        untrusted_advice: Option<C>,
+        #[opening(trusted_advice)]
+        trusted_advice: Option<C>,
+        #[opening(RamRa)]
+        ram_ra: C,
+        #[opening(committed = InstructionRa)]
+        instruction_ra: Vec<C>,
+    }
+
+    #[test]
+    fn map_cells_follows_canonical_order_and_keeps_shape() {
+        let untrusted_id = JoltOpeningId::UntrustedAdvice {
+            relation: JoltRelationId::RamValCheck,
+        };
+        let trusted_id = JoltOpeningId::TrustedAdvice {
+            relation: JoltRelationId::RamValCheck,
+        };
+        let ram_ra_id = JoltOpeningId::virtual_polynomial(
+            JoltVirtualPolynomial::RamRa,
+            JoltRelationId::RamValCheck,
+        );
+        let instruction_ra_0 = JoltOpeningId::committed(
+            JoltCommittedPolynomial::InstructionRa(0),
+            JoltRelationId::RamValCheck,
+        );
+        let instruction_ra_1 = JoltOpeningId::committed(
+            JoltCommittedPolynomial::InstructionRa(1),
+            JoltRelationId::RamValCheck,
+        );
+
+        let source = Mixed {
+            untrusted_advice: None,
+            trusted_advice: Some(Fr::from_u64(1)),
+            ram_ra: Fr::from_u64(2),
+            instruction_ra: vec![Fr::from_u64(3), Fr::from_u64(4)],
+        };
+        let expected_ids = vec![trusted_id, ram_ra_id, instruction_ra_0, instruction_ra_1];
+        let mut visited = Vec::new();
+        let mapped = source
+            .try_map_cells(&mut |id, value| {
+                visited.push(*id);
+                Ok::<(JoltOpeningId, Fr), ()>((*id, *value))
+            })
+            .unwrap();
+        assert_eq!(visited, expected_ids);
+        assert_eq!(visited, source.canonical_order());
+        assert_eq!(
+            mapped,
+            Mixed {
+                untrusted_advice: None,
+                trusted_advice: Some((trusted_id, Fr::from_u64(1))),
+                ram_ra: (ram_ra_id, Fr::from_u64(2)),
+                instruction_ra: vec![
+                    (instruction_ra_0, Fr::from_u64(3)),
+                    (instruction_ra_1, Fr::from_u64(4)),
+                ],
+            }
+        );
+
+        let empty_vec_source = Mixed {
+            untrusted_advice: Some(Fr::from_u64(5)),
+            trusted_advice: None,
+            ram_ra: Fr::from_u64(6),
+            instruction_ra: Vec::new(),
+        };
+        let mut empty_visited = Vec::new();
+        let mapped_empty = empty_vec_source
+            .try_map_cells(&mut |id, value| {
+                empty_visited.push(*id);
+                Ok::<(JoltOpeningId, Fr), ()>((*id, *value))
+            })
+            .unwrap();
+        assert_eq!(empty_visited, vec![untrusted_id, ram_ra_id]);
+        assert_eq!(empty_visited, empty_vec_source.canonical_order());
+        assert_eq!(
+            mapped_empty,
+            Mixed {
+                untrusted_advice: Some((untrusted_id, Fr::from_u64(5))),
+                trusted_advice: None,
+                ram_ra: (ram_ra_id, Fr::from_u64(6)),
+                instruction_ra: Vec::new(),
+            }
+        );
+
+        for (fail_at, expected_id, expected_value) in [
+            (1usize, trusted_id, Fr::from_u64(1)),
+            (2, ram_ra_id, Fr::from_u64(2)),
+            (3, instruction_ra_0, Fr::from_u64(3)),
+            (4, instruction_ra_1, Fr::from_u64(4)),
+        ] {
+            let mut calls = 0usize;
+            let failed = source.try_map_cells(&mut |id, value| {
+                calls += 1;
+                if calls == fail_at {
+                    Err((*id, *value))
+                } else {
+                    Ok((*id, *value))
+                }
+            });
+            assert_eq!(failed, Err((expected_id, expected_value)));
+            assert_eq!(calls, fail_at);
+        }
+    }
+
+    #[test]
+    fn map_cells_hygiene_matches_canonical_order_under_name_collisions() {
+        use jolt_riscv::CircuitFlags;
+
+        let pc_id = JoltOpeningId::virtual_polynomial(
+            JoltVirtualPolynomial::PC,
+            JoltRelationId::SpartanOuter,
+        );
+        let load_id = JoltOpeningId::virtual_polynomial(
+            JoltVirtualPolynomial::OpFlags(CircuitFlags::Load),
+            JoltRelationId::SpartanOuter,
+        );
+        let store_id = JoltOpeningId::virtual_polynomial(
+            JoltVirtualPolynomial::OpFlags(CircuitFlags::Store),
+            JoltRelationId::SpartanOuter,
+        );
+        let subtract_operands_id = JoltOpeningId::virtual_polynomial(
+            JoltVirtualPolynomial::OpFlags(CircuitFlags::SubtractOperands),
+            JoltRelationId::SpartanOuter,
+        );
+
+        {
+            #[derive(Debug, PartialEq, Eq, OutputClaims)]
+            #[claims(crate = "crate::claims", map_cells)]
+            #[relation(SpartanOuter)]
+            struct r#__A<C> {
+                #[opening(PC)]
+                pc: C,
+            }
+
+            let source = r#__A {
+                pc: Fr::from_u64(7),
+            };
+            let mapped = source
+                .try_map_cells(&mut |id, value| Ok::<_, ()>((*id, *value)))
+                .unwrap();
+            assert_eq!(
+                [mapped.pc.0].as_slice(),
+                source.canonical_order().as_slice()
+            );
+            assert_eq!(mapped.pc, (pc_id, Fr::from_u64(7)));
+        }
+
+        {
+            use jolt_riscv::CircuitFlags as __A;
+            use jolt_riscv::CircuitFlags::Load as __jolt_map_f;
+
+            #[derive(Debug, PartialEq, Eq, OutputClaims)]
+            #[claims(crate = "crate::claims", map_cells)]
+            #[relation(SpartanOuter)]
+            struct NeighborUnderAmbientAlias<C> {
+                #[opening(PC)]
+                pc: C,
+            }
+
+            macro_rules! ambient_flag_val {
+                () => {
+                    __jolt_map_f
+                };
+            }
+            macro_rules! ambient_flag_ty {
+                () => {
+                    __A::Store
+                };
+            }
+
+            #[derive(Debug, PartialEq, Eq, OutputClaims)]
+            #[claims(crate = "crate::claims", map_cells)]
+            #[relation(SpartanOuter)]
+            struct MacroExpandedPayloads<C> {
+                #[opening(OpFlags(ambient_flag_val!()))]
+                value_macro: C,
+                #[opening(OpFlags(ambient_flag_ty!()))]
+                type_macro: C,
+                #[opening(OpFlags(Self::FLAG))]
+                self_const: C,
+            }
+
+            impl<C> MacroExpandedPayloads<C> {
+                const FLAG: CircuitFlags = CircuitFlags::SubtractOperands;
+            }
+
+            let neighbor_source = NeighborUnderAmbientAlias {
+                pc: Fr::from_u64(10),
+            };
+            let neighbor = neighbor_source
+                .try_map_cells(&mut |id, value| Ok::<_, ()>((*id, *value)))
+                .unwrap();
+            assert_eq!(
+                [neighbor.pc.0].as_slice(),
+                neighbor_source.canonical_order().as_slice()
+            );
+            assert_eq!(neighbor.pc, (pc_id, Fr::from_u64(10)));
+
+            let macro_source = MacroExpandedPayloads {
+                value_macro: Fr::from_u64(11),
+                type_macro: Fr::from_u64(13),
+                self_const: Fr::from_u64(15),
+            };
+            let macro_mapped = macro_source
+                .try_map_cells(&mut |id, value| Ok::<_, ()>((*id, *value)))
+                .unwrap();
+            assert_eq!(
+                [
+                    macro_mapped.value_macro.0,
+                    macro_mapped.type_macro.0,
+                    macro_mapped.self_const.0,
+                ]
+                .as_slice(),
+                macro_source.canonical_order().as_slice()
+            );
+            assert_eq!(macro_mapped.value_macro, (load_id, Fr::from_u64(11)));
+            assert_eq!(macro_mapped.type_macro, (store_id, Fr::from_u64(13)));
+            assert_eq!(
+                macro_mapped.self_const,
+                (subtract_operands_id, Fr::from_u64(15))
+            );
         }
     }
 }

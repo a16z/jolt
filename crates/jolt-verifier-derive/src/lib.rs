@@ -716,8 +716,8 @@ fn expand(input: DeriveInput) -> SynResult<TokenStream2> {
     };
 
     // The composed clear-path driver: begin the batch (clear recorder, so the
-    // claim absorbs are appended), verify the single-instance compressed-boolean
-    // sumcheck, derive the produced opening points at the reduced point, and check
+    // claim absorbs are appended), verify the scheduled compressed sumcheck,
+    // derive the produced opening points at the reduced point, and check
     // the reduced claim against the expected final-claim fold — the tail every
     // stage repeats verbatim. Validation (`validate_output_claims`,
     // member-presence guards) and the canonical opening absorb stay with the
@@ -725,7 +725,8 @@ fn expand(input: DeriveInput) -> SynResult<TokenStream2> {
     let verify_clear_method = quote! {
         /// Run the clear-path batched verification in one call: `begin_batch`
         /// (with a clear recorder, so the claim absorbs are appended), the
-        /// single-instance `SumcheckProof::verify_compressed_scheduled`,
+        /// `SumcheckProof::verify_compressed_scheduled` at the
+        /// batch's [`Self::degree_schedule`],
         /// [`Self::derive_opening_points`] at the reduced point, then the
         /// [`Self::expected_final_claim`] equality check (attributed to `stage`
         /// on mismatch). Returns the produced opening points.
@@ -835,6 +836,12 @@ fn expand(input: DeriveInput) -> SynResult<TokenStream2> {
         }
     };
 
+    // Soundness ordering: because the batching coefficients are squeezed here
+    // (before the consistency rounds) and no claim scalars are absorbed, the
+    // caller MUST have already absorbed commitments to those claim scalars into
+    // the transcript before invoking this driver. Without that prior binding a
+    // malicious prover could choose its claim openings adaptively after seeing
+    // the batching challenge.
     let verify_zk_method = {
         // Draw one batching coefficient per present member (ZK path): no claimed sums
         // are absorbed, so only the coefficients are recorded, in declaration order.

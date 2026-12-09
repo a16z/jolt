@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use jolt_algebra::Ring;
 
-use crate::{Expr, Source, SumcheckDomain};
+use crate::{Expr, FactoredExpr, Source, SumcheckDomain};
 
 /// Pure symbolic description of one sumcheck relation: its id, sumcheck spec, and
 /// input/output algebra over the relation's id types. The expression methods are
@@ -72,14 +72,15 @@ pub trait SymbolicSumcheck {
         &self,
     ) -> Expr<F, Self::OpeningId, Self::DerivedId, Self::ChallengeId>;
 
-    /// The distinct opening ids this relation *produces*, read off its
-    /// [`output_expression`](Self::output_expression) — which references every
-    /// produced opening, expanded by the size parameters (it loops over indexed
-    /// families like lookup tables and RA chunks). This is the relation's expected
-    /// output-claim shape, derived symbolically so no relation hand-writes it; it
-    /// holds because the output check constrains every produced opening (an
-    /// unconstrained produced opening would be unsound). The field `F` only
-    /// instantiates the expression — the ids are field-independent.
+    /// The output polynomial in factored form for evaluation and lowering.
+    fn factored_output_expression<F: Ring>(
+        &self,
+    ) -> FactoredExpr<F, Self::OpeningId, Self::DerivedId, Self::ChallengeId> {
+        self.output_expression().into()
+    }
+
+    /// The opening ids referenced by the output polynomial. Concrete
+    /// relations adjust this set for staged and aliased wire openings.
     fn expected_output_openings<F: Ring>(&self) -> BTreeSet<Self::OpeningId>
     where
         Self::OpeningId: Ord,
@@ -89,10 +90,6 @@ pub trait SymbolicSumcheck {
 }
 
 /// The distinct opening ids referenced by `expressions`.
-///
-/// A relation whose output is a product of factors can pass the factors
-/// instead of their expansion when no product term cancels: then the product
-/// references exactly the openings of its factors.
 pub fn referenced_openings<F, O: Ord, D, C>(
     expressions: impl IntoIterator<Item = Expr<F, O, D, C>>,
 ) -> BTreeSet<O> {
@@ -107,4 +104,35 @@ pub fn referenced_openings<F, O: Ord, D, C>(
         }
     }
     openings
+}
+
+/// Supplies the flat output interface for a relation defined in factored form.
+#[macro_export]
+macro_rules! impl_flat_output_expression {
+    (flat_only) => {
+        fn output_expression<F: $crate::__Ring>(
+            &self,
+        ) -> $crate::Expr<F, Self::OpeningId, Self::DerivedId, Self::ChallengeId> {
+            self.factored_output_expression().expand()
+        }
+    };
+
+    () => {
+        $crate::impl_flat_output_expression!(flat_only);
+
+        fn expected_output_openings<F: $crate::__Ring>(
+            &self,
+        ) -> ::std::collections::BTreeSet<Self::OpeningId>
+        where
+            Self::OpeningId: Ord,
+        {
+            self.factored_output_expression::<F>()
+                .sources()
+                .filter_map(|source| match source {
+                    $crate::Source::Opening(id) => Some(*id),
+                    _ => None,
+                })
+                .collect()
+        }
+    };
 }

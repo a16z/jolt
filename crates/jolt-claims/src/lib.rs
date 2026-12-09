@@ -35,10 +35,12 @@ pub mod twist;
 
 use jolt_claim_expr::formula_error;
 pub use jolt_claim_expr::{
-    challenge, constant, derived, opening, referenced_openings, Expr, Source, SumcheckDomain,
-    SymbolicSumcheck, Term,
+    challenge, constant, derived, impl_flat_output_expression, opening, referenced_openings, Expr,
+    FactoredExpr, FactoredTerm, Source, SumcheckDomain, SymbolicSumcheck, Term,
 };
+#[doc(hidden)]
+pub use jolt_protocol_traits::claims::__MapCellId;
 pub use jolt_protocol_traits::claims::{
-    ChallengeDrawError, InputClaims, MissingOpeningValue, NoChallenges, NoInputs, NoOutputs,
-    OutputClaims, SumcheckChallenges,
+    ChallengeDrawError, InputClaims, MapCells, MissingOpeningValue, NoChallenges, NoInputs,
+    NoOutputs, OutputClaims, SumcheckChallenges,
 };

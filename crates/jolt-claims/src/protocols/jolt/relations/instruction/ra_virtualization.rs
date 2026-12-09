@@ -1,3 +1,4 @@
+use jolt_claim_expr::impl_flat_output_expression;
 use jolt_field::Ring;
 use serde::{Deserialize, Serialize};
 
@@ -7,7 +8,7 @@ use crate::protocols::jolt::geometry::instruction::{
 };
 use crate::protocols::jolt::{
     InstructionRaVirtualizationChallenge, InstructionRaVirtualizationPublic, JoltExpr,
-    JoltRelationId,
+    JoltFactoredExpr, JoltRelationId,
 };
 use crate::SymbolicSumcheck;
 use crate::{challenge, derived, InputClaims, OutputClaims, SumcheckChallenges};
@@ -78,7 +79,9 @@ impl SymbolicSumcheck for RaVirtualization {
         weighted_instruction_ra_sum(self.shape, gamma)
     }
 
-    fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
+    impl_flat_output_expression!();
+
+    fn factored_output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
         let gamma = challenge(InstructionRaVirtualizationChallenge::Gamma);
         let eq_cycle = derived(InstructionRaVirtualizationPublic::EqCycle);
         let mut output = JoltExpr::zero();
@@ -88,6 +91,6 @@ impl SymbolicSumcheck for RaVirtualization {
                     * gamma.clone().pow(virtual_index)
                     * committed_instruction_ra_product(self.shape, virtual_index);
         }
-        output
+        output.into()
     }
 }

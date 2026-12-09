@@ -8,11 +8,11 @@
 )]
 
 use jolt_crypto::{Bn254, Bn254G1, JoltGroup, Pedersen, PedersenSetup, VectorCommitment};
-use jolt_field::{Field, Fr, Prime128Offset6A23801F, Prime32Offset99, Ring};
+use jolt_field::{Field, Fr, Prime128Offset6A23801F, Prime32Offset99, Ring, Zero};
 use jolt_poly::{CompressedPoly, UnivariatePoly};
 use jolt_transcript::{
-    prover_transcript, Blake2b512, Encoding, FieldTranscript, ProverState, ProverTranscript,
-    Transcript,
+    prover_transcript, Blake2b512, Encoding, FieldTranscript, PrivateChannel, ProverState,
+    ProverTranscript, Transcript,
 };
 use rand_core::OsRng;
 
@@ -24,10 +24,11 @@ use crate::committed::{
 use crate::error::SumcheckError;
 use crate::proof::{ClearProof, ClearSumcheckProof, CompressedSumcheckProof, SumcheckProof};
 use crate::round_proof::{append_compressed_round, ClearRound, RoundMessage};
+use crate::schedule::{DegreeSchedule, MemberDegrees};
 use crate::verifier::SumcheckVerifier;
 use crate::{
     round_pow_bits, BatchedCommittedSumcheckConsistency, BooleanHypercube, CenteredIntegerDomain,
-    DegreeSchedule, MemberDegrees, SumcheckDomain,
+    RoundEncoding, SumcheckDomain,
 };
 
 type F = Fr;
@@ -1195,7 +1196,7 @@ fn sumcheck_statement_new_rejects_degree_zero() {
 }
 
 /// Drive an honest degree-1 sumcheck through the clear recorder and check the
-/// assembled proof against `verify_compressed_boolean` on a twin transcript:
+/// assembled proof against `verify_compressed_scheduled` on a twin transcript:
 /// the recorder's writes (claim absorb, compressed round polys, opening-claim
 /// absorb) must be byte-identical to what the verifier reads back, and the
 /// verifier's reduction must land on the prover's bound value.
@@ -1237,7 +1238,11 @@ fn clear_recorder_roundtrip_matches_compressed_verifier() {
         prover_transcript::<Blake2b512>(&jolt_transcript::protocol_tag(b"recorder-test"), b"");
     verifier_transcript.append(&claimed_sum);
     let reduction = SumcheckProof::<F, Bn254G1>::from(recorded.proof)
-        .verify_compressed_boolean(num_vars, 1, claimed_sum, &mut verifier_transcript)
+        .verify_compressed_scheduled(
+            &DegreeSchedule::uniform(num_vars, 1),
+            claimed_sum,
+            &mut verifier_transcript,
+        )
         .unwrap();
     verifier_transcript.append(&reduction.value);
 
@@ -1357,7 +1362,7 @@ fn prove_batch_rejects_zero_max_degree() {
 /// Twin-transcript lock for the batched engine, padding included: a
 /// 3-round and a 1-round member proved through `prove_batch` with the clear
 /// recorder must be byte-identical to the verifier's head-replica +
-/// `verify_compressed_boolean` + opening-claim absorbs, and the reduction must
+/// `verify_compressed_scheduled` + opening-claim absorbs, and the reduction must
 /// land on the prover's final claim and challenges.
 #[test]
 fn prove_batch_clear_twin_matches_compressed_verifier_with_padding() {
@@ -1377,7 +1382,7 @@ fn prove_batch_clear_twin_matches_compressed_verifier_with_padding() {
     recorder.absorb_input_claims(&[sum_long, sum_short], &mut prover_state);
     let coeff_long: F = prover_state.challenge().unwrap();
     let coeff_short: F = prover_state.challenge().unwrap();
-    let prelude = BatchPrelude::new(
+    let prelude = BatchPrelude::try_new_scheduled(
         vec![
             BatchMember {
                 input_claim: sum_long,
@@ -1392,9 +1397,9 @@ fn prove_batch_clear_twin_matches_compressed_verifier_with_padding() {
                 offset: 2,
             },
         ],
-        3,
-        1,
-    );
+        DegreeSchedule::uniform(3, 1),
+    )
+    .unwrap();
     let mut members: Vec<&mut dyn ProveRounds<F>> = vec![&mut long, &mut short];
     let proved = prove_batch(
         &prelude,
@@ -1428,7 +1433,11 @@ fn prove_batch_clear_twin_matches_compressed_verifier_with_padding() {
         verifier_coeff_long * sum_long + verifier_coeff_short * sum_short.mul_pow_2(2);
     assert_eq!(claimed_sum, prelude.claimed_sum);
     let reduction = SumcheckProof::<F, Bn254G1>::from(recorded.proof)
-        .verify_compressed_boolean(3, 1, claimed_sum, &mut verifier_transcript)
+        .verify_compressed_scheduled(
+            &DegreeSchedule::uniform(3, 1),
+            claimed_sum,
+            &mut verifier_transcript,
+        )
         .unwrap();
     for value in &proved.member_claims {
         verifier_transcript.append(value);
@@ -1468,7 +1477,7 @@ fn prove_batch_clear_twin_head_aligned_member() {
     recorder.absorb_input_claims(&[sum_long, sum_short], &mut prover_state);
     let coeff_long: F = prover_state.challenge().unwrap();
     let coeff_short: F = prover_state.challenge().unwrap();
-    let prelude = BatchPrelude::new(
+    let prelude = BatchPrelude::try_new_scheduled(
         vec![
             BatchMember {
                 input_claim: sum_long,
@@ -1483,9 +1492,9 @@ fn prove_batch_clear_twin_head_aligned_member() {
                 offset: 0,
             },
         ],
-        3,
-        1,
-    );
+        DegreeSchedule::uniform(3, 1),
+    )
+    .unwrap();
     let mut members: Vec<&mut dyn ProveRounds<F>> = vec![&mut long, &mut short];
     let proved = prove_batch(
         &prelude,
@@ -1518,7 +1527,11 @@ fn prove_batch_clear_twin_head_aligned_member() {
         verifier_coeff_long * sum_long + verifier_coeff_short * sum_short.mul_pow_2(2);
     assert_eq!(claimed_sum, prelude.claimed_sum);
     let reduction = SumcheckProof::<F, Bn254G1>::from(recorded.proof)
-        .verify_compressed_boolean(3, 1, claimed_sum, &mut verifier_transcript)
+        .verify_compressed_scheduled(
+            &DegreeSchedule::uniform(3, 1),
+            claimed_sum,
+            &mut verifier_transcript,
+        )
         .unwrap();
     for value in &proved.member_claims {
         verifier_transcript.append(value);
@@ -1559,7 +1572,7 @@ fn prove_batch_committed_twin_matches_committed_consistency() {
     recorder.absorb_input_claims(&[sum_long, sum_short], &mut prover_state);
     let coeff_long: F = prover_state.challenge().unwrap();
     let coeff_short: F = prover_state.challenge().unwrap();
-    let prelude = BatchPrelude::new(
+    let prelude = BatchPrelude::try_new_scheduled(
         vec![
             BatchMember {
                 input_claim: sum_long,
@@ -1574,9 +1587,9 @@ fn prove_batch_committed_twin_matches_committed_consistency() {
                 offset: 2,
             },
         ],
-        3,
-        1,
-    );
+        DegreeSchedule::uniform(3, 1),
+    )
+    .unwrap();
     let mut members: Vec<&mut dyn ProveRounds<F>> = vec![&mut long, &mut short];
     let proved = prove_batch(
         &prelude,
@@ -1966,4 +1979,300 @@ fn committed_rounds_reject_a_challenge_set_that_needs_pow() {
         ),
         Err(SumcheckError::NeedsProofOfWork)
     ));
+}
+
+/// Each scheduled round's proof of work is priced at its own degree.
+/// `prove_batch` proves a batch whose last round is scheduled at a lower
+/// degree than the first two; that round's nonce is then replaced by one
+/// built to pass its own difficulty and fail the batch maximum's. The
+/// scheduled verifier accepts it. The independent replay absorbs only the
+/// fixed-width coefficients and checks that the nonce fails at the higher
+/// difficulty.
+#[test]
+fn scheduled_rounds_grind_at_their_own_degree() {
+    use crate::batch::{BatchMember, BatchPrelude};
+    use crate::prover::{prove_batch, ProveRounds, SequentialRounds};
+    use crate::recorder::{ClearSumcheckRecorder, SumcheckRecorder};
+
+    /// A multilinear table over Akita's field, bound high to low: a batch member
+    /// whose rounds are linear, whatever degree the batch schedules them at.
+    struct LinearMember(Vec<P>);
+
+    impl ProveRounds<P> for LinearMember {
+        fn num_rounds(&self) -> usize {
+            self.0.len().trailing_zeros() as usize
+        }
+
+        fn prove_round(
+            &mut self,
+            bind: Option<P>,
+            _round: usize,
+            _previous_claim: P,
+        ) -> Result<UnivariatePoly<P>, SumcheckError<P>> {
+            if let Some(challenge) = bind {
+                self.finish_rounds(challenge)?;
+            }
+            let half = self.0.len() / 2;
+            let eval_0: P = self.0[..half].iter().copied().sum();
+            let eval_1: P = self.0[half..].iter().copied().sum();
+            Ok(UnivariatePoly::new(vec![eval_0, eval_1 - eval_0]))
+        }
+
+        fn finish_rounds(&mut self, bind: P) -> Result<(), SumcheckError<P>> {
+            let half = self.0.len() / 2;
+            for i in 0..half {
+                self.0[i] = self.0[i] + bind * (self.0[i + half] - self.0[i]);
+            }
+            self.0.truncate(half);
+            Ok(())
+        }
+    }
+
+    let (low, high) = (2, 8);
+    let (low_bits, high_bits) = (
+        round_pow_bits::<P, PT>(low).unwrap(),
+        round_pow_bits::<P, PT>(high).unwrap(),
+    );
+    assert!(0 < low_bits && low_bits < high_bits);
+
+    let table: Vec<P> = (1..=8).map(P::from_u64).collect();
+    let claimed_sum = compute_sum(&table);
+    let degrees = DegreeSchedule::batched::<P>(
+        3,
+        [MemberDegrees {
+            offset: 0,
+            degree: high,
+            round_degrees: vec![high, high, low],
+        }],
+    )
+    .unwrap()
+    .with_round_encoding(RoundEncoding::ScheduledWidth);
+    let prelude = BatchPrelude::try_new_scheduled(
+        vec![BatchMember {
+            input_claim: claimed_sum,
+            coefficient: P::from_u64(1),
+            rounds: 3,
+            offset: 0,
+        }],
+        degrees.clone(),
+    )
+    .unwrap();
+    let session = jolt_transcript::protocol_tag(b"scheduled-pow");
+    let mut member = LinearMember(table);
+    let mut members: Vec<&mut dyn ProveRounds<P>> = vec![&mut member];
+    let mut recorder = ClearSumcheckRecorder::<P>::new();
+    let proved = prove_batch(
+        &prelude,
+        &mut members,
+        &mut SequentialRounds,
+        &mut recorder,
+        &mut prover_transcript::<Blake2b512>(&session, b""),
+    )
+    .unwrap();
+    assert_eq!(proved.challenges.len(), 3);
+    let mut proof = recorder
+        .finish(&[], &mut prover_transcript::<Blake2b512>(&session, b""))
+        .unwrap()
+        .proof;
+    assert_eq!(proof.pow_nonces.len(), 3);
+
+    for (poly, width) in proof.round_polynomials.iter().zip([8, 8, 2]) {
+        let sent = poly.coeffs_except_linear_term();
+        assert_eq!(sent.len(), width);
+        assert!(sent[1..].iter().all(|c| c.is_zero()));
+    }
+
+    let before_last = || {
+        let mut transcript = prover_transcript::<Blake2b512>(&session, b"");
+        for (round, poly) in proof.round_polynomials.iter().enumerate() {
+            transcript.append_private(poly.coeffs_except_linear_term());
+            if round == 2 {
+                return transcript;
+            }
+            transcript
+                .check_public_grind(high_bits, Some(proof.pow_nonces[round]))
+                .unwrap();
+            let challenge: P = transcript.challenge().unwrap();
+            assert_eq!(challenge, proved.challenges[round]);
+        }
+        unreachable!("the proof has three rounds")
+    };
+    before_last()
+        .check_public_grind(low_bits, Some(proof.pow_nonces[2]))
+        .unwrap();
+    let nonce = (0..u64::MAX)
+        .find(|&nonce| {
+            before_last()
+                .check_public_grind(low_bits, Some(nonce))
+                .is_ok()
+                && before_last()
+                    .check_public_grind(high_bits, Some(nonce))
+                    .is_err()
+        })
+        .unwrap();
+
+    let mut replay = before_last();
+    replay.check_public_grind(low_bits, Some(nonce)).unwrap();
+    let final_challenge: P = replay.challenge().unwrap();
+    proof.pow_nonces[2] = nonce;
+
+    let reduction = SumcheckVerifier::verify_compressed_scheduled(
+        claimed_sum,
+        &degrees,
+        &proof,
+        BooleanHypercube,
+        &mut prover_transcript::<Blake2b512>(&session, b""),
+    )
+    .unwrap();
+    assert_eq!(
+        reduction.point.as_slice(),
+        &[proved.challenges[0], proved.challenges[1], final_challenge],
+    );
+}
+
+#[test]
+fn scheduled_verify_rejects_wrong_width_before_absorbing_any_round() {
+    let constant = F::from_u64(1);
+    let degrees = DegreeSchedule::batched::<F>(
+        3,
+        [MemberDegrees {
+            offset: 0,
+            degree: 3,
+            round_degrees: vec![3, 2, 1],
+        }],
+    )
+    .unwrap()
+    .with_round_encoding(RoundEncoding::ScheduledWidth);
+    let session = jolt_transcript::protocol_tag(b"scheduled-width");
+    for got in [0, 1, 3] {
+        let proof = CompressedSumcheckProof {
+            round_polynomials: vec![
+                CompressedPoly::new(vec![constant; 3]),
+                CompressedPoly::new(vec![F::zero(); got]),
+                CompressedPoly::new(vec![constant]),
+            ],
+            pow_nonces: Vec::new(),
+        };
+        let mut transcript = prover_transcript::<Blake2b512>(&session, b"");
+        let mut untouched = prover_transcript::<Blake2b512>(&session, b"");
+        let result = SumcheckVerifier::verify_compressed_scheduled(
+            F::zero(),
+            &degrees,
+            &proof,
+            BooleanHypercube,
+            &mut transcript,
+        );
+        assert!(matches!(
+            (got, result),
+            (
+                0,
+                Err(SumcheckError::CompressedPolynomialTooShort { round: 1, got: 0 })
+            ) | (
+                1,
+                Err(SumcheckError::WrongRoundWidth {
+                    round: 1,
+                    expected: 2,
+                    got: 1
+                })
+            ) | (
+                3,
+                Err(SumcheckError::DegreeBoundExceeded { got: 3, max: 2 })
+            )
+        ));
+        assert_eq!(
+            transcript.verifier_message::<[u8; 32]>(),
+            untouched.verifier_message::<[u8; 32]>()
+        );
+    }
+}
+
+#[test]
+fn scheduled_verify_rejects_a_zero_degree_schedule() {
+    let proof = CompressedSumcheckProof {
+        round_polynomials: vec![CompressedPoly::new(vec![F::from_u64(1)]); 2],
+        pow_nonces: Vec::new(),
+    };
+    let mut transcript =
+        prover_transcript::<Blake2b512>(&jolt_transcript::protocol_tag(b"scheduled-degree"), b"");
+    let mut untouched =
+        prover_transcript::<Blake2b512>(&jolt_transcript::protocol_tag(b"scheduled-degree"), b"");
+    assert!(matches!(
+        SumcheckVerifier::verify_compressed_scheduled(
+            F::from_u64(0),
+            &DegreeSchedule::uniform(2, 0),
+            &proof,
+            BooleanHypercube,
+            &mut transcript,
+        ),
+        Err(SumcheckError::ZeroBatchDegree { max_num_vars: 2 })
+    ));
+    assert_eq!(
+        transcript.verifier_message::<[u8; 32]>(),
+        untouched.verifier_message::<[u8; 32]>()
+    );
+}
+
+#[test]
+fn prove_batch_rejects_a_member_above_its_round_degree() {
+    use crate::batch::{BatchMember, BatchPrelude};
+    use crate::prover::{prove_batch, ProveRounds, SequentialRounds};
+    use crate::recorder::ClearSumcheckRecorder;
+
+    struct Quadratic;
+    impl ProveRounds<F> for Quadratic {
+        fn num_rounds(&self) -> usize {
+            1
+        }
+
+        fn prove_round(
+            &mut self,
+            _bind: Option<F>,
+            _round: usize,
+            previous_claim: F,
+        ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+            // s(X) = c0 + X^2 with s(0) + s(1) = previous_claim.
+            let c0 = (previous_claim - F::from_u64(1)) * F::from_u64(2).inverse().unwrap();
+            Ok(UnivariatePoly::new(vec![
+                c0,
+                F::from_u64(0),
+                F::from_u64(1),
+            ]))
+        }
+
+        fn finish_rounds(&mut self, _bind: F) -> Result<(), SumcheckError<F>> {
+            Ok(())
+        }
+    }
+
+    let claim = F::from_u64(9);
+    let prelude = BatchPrelude::try_new_scheduled(
+        vec![BatchMember {
+            input_claim: claim,
+            coefficient: F::from_u64(1),
+            rounds: 1,
+            offset: 0,
+        }],
+        DegreeSchedule::uniform(1, 1),
+    )
+    .unwrap();
+    let mut member = Quadratic;
+    let mut members: Vec<&mut dyn ProveRounds<F>> = vec![&mut member];
+    let mut transcript =
+        prover_transcript::<Blake2b512>(&jolt_transcript::protocol_tag(b"round-degree"), b"");
+    let mut untouched =
+        prover_transcript::<Blake2b512>(&jolt_transcript::protocol_tag(b"round-degree"), b"");
+    assert!(matches!(
+        prove_batch(
+            &prelude,
+            &mut members,
+            &mut SequentialRounds,
+            &mut ClearSumcheckRecorder::<F>::new(),
+            &mut transcript,
+        ),
+        Err(SumcheckError::DegreeBoundExceeded { got: 2, max: 1 })
+    ));
+    assert_eq!(
+        transcript.verifier_message::<[u8; 32]>(),
+        untouched.verifier_message::<[u8; 32]>()
+    );
 }

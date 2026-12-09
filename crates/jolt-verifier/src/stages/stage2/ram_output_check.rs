@@ -7,7 +7,7 @@
 //!
 //! The relation has no input opening; its claimed sum is the constant zero.
 
-use jolt_claims::protocols::jolt::relations;
+use jolt_claims::protocols::jolt::relations::ram::OutputCheck;
 pub use jolt_claims::protocols::jolt::relations::ram::{
     RamOutputCheckChallenges, RamOutputCheckInputClaims, RamOutputCheckOutputClaims,
 };
@@ -25,7 +25,7 @@ use crate::VerifierError;
 
 #[derive(Clone)]
 pub struct RamOutputCheck<F: JoltField> {
-    symbolic: relations::ram::OutputCheck,
+    symbolic: OutputCheck,
     read_write_dimensions: ReadWriteDimensions,
     public_memory: PublicIoMemory,
     _field: core::marker::PhantomData<F>,
@@ -34,7 +34,8 @@ pub struct RamOutputCheck<F: JoltField> {
 impl<F: JoltField> RamOutputCheck<F> {
     pub fn new(read_write_dimensions: ReadWriteDimensions, public_memory: PublicIoMemory) -> Self {
         Self {
-            symbolic: relations::ram::OutputCheck::new(read_write_dimensions),
+            symbolic: OutputCheck::new(read_write_dimensions)
+                .with_io_mask(public_memory.io_mask_start..public_memory.io_mask_end),
             read_write_dimensions,
             public_memory,
             _field: core::marker::PhantomData,
@@ -108,7 +109,7 @@ impl<F: JoltField> RamOutputCheck<F> {
 }
 
 impl<F: JoltField> ConcreteSumcheck<F> for RamOutputCheck<F> {
-    type Symbolic = relations::ram::OutputCheck;
+    type Symbolic = OutputCheck;
 
     fn symbolic(&self) -> &Self::Symbolic {
         &self.symbolic

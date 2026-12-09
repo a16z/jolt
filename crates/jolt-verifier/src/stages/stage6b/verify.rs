@@ -130,7 +130,7 @@ where
         // The committed-claim count is the derived output-point-cell total minus the
         // runtime aliases between the booleanity bytecode-RA openings and the
         // bytecode read-RAF openings — a point-equality dedup that is not expressible
-        // from the output Exprs, so it stays hand-written.
+        // from the output expressions, so it stays hand-written.
         let booleanity_opening_point =
             cycle_points.booleanity_opening_point().ok_or_else(|| {
                 VerifierError::StageClaimPublicInputFailed {

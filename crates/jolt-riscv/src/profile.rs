@@ -53,14 +53,26 @@ pub struct JoltInstructionProfile {
     pub inline_extensions: &'static [InlineExtension],
 }
 
-/// RV64I base instructions, with no compressed, custom, or inline extensions.
+/// Source-ISA decode profile for plain RV64I, with no compressed, custom, or
+/// inline extensions (used by `a16z/binary-jolt` for source-level profile checks).
+///
+/// Not a Jolt virtual-sequence expansion target: it omits `JoltCustom` (so
+/// decode rejects `jolt.success`) and does not enable `BitManipulation` or
+/// `IntegerMultiply`, so expanding `sb`/`sh`/`sw` (which emit `ANDN`) or
+/// `sll`/`sllw` (which emit `MUL`/`MULW`) fails with
+/// `ExpansionError::IllegalTargetInstruction`.
 pub const RV64I: JoltInstructionProfile = JoltInstructionProfile {
     source_extensions: &[SourceExtension::Rv64I],
     inline_extensions: &[],
 };
 
-/// RV64I base and RV64M instructions, with no compressed, custom, or inline
-/// extensions.
+/// Source-ISA decode profile for plain RV64IM, with no compressed, custom, or
+/// inline extensions (used by `a16z/binary-jolt` for source-level profile checks).
+///
+/// Not a Jolt virtual-sequence expansion target: it omits `JoltCustom` (so
+/// decode rejects `jolt.success`) and does not enable `BitManipulation`, so
+/// expanding `sb`/`sh`/`sw` (which emit `ANDN`) fails with
+/// `ExpansionError::IllegalTargetInstruction`.
 pub const RV64IM: JoltInstructionProfile = JoltInstructionProfile {
     source_extensions: &[SourceExtension::Rv64I, SourceExtension::Rv64M],
     inline_extensions: &[],

@@ -53,21 +53,21 @@ where
         )),
         gamma,
     )?;
-    for expression in [
-        hamming_claims.input_expression::<PCS::Field>(),
-        hamming_claims.output_expression::<PCS::Field>(),
-    ] {
-        for term in expression.terms {
-            for factor in term.factors {
-                if let Source::Derived(
-                    id @ JoltDerivedId::HammingWeightClaimReduction(
-                        HammingWeightClaimReductionPublic::GammaPow(exponent),
-                    ),
-                ) = factor
-                {
-                    values.public(id, hamming_weight::gamma_pow(gamma, exponent))?;
-                }
-            }
+    let hamming_input = hamming_claims.input_expression::<PCS::Field>();
+    let hamming_output = hamming_claims.factored_output_expression::<PCS::Field>();
+    let hamming_sources = hamming_input
+        .terms
+        .iter()
+        .flat_map(|term| &term.factors)
+        .chain(hamming_output.sources());
+    for &source in hamming_sources {
+        if let Source::Derived(
+            id @ JoltDerivedId::HammingWeightClaimReduction(
+                HammingWeightClaimReductionPublic::GammaPow(exponent),
+            ),
+        ) = source
+        {
+            values.public(id, hamming_weight::gamma_pow(gamma, exponent))?;
         }
     }
     let hamming_point = input

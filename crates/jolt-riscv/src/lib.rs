@@ -39,7 +39,8 @@ mod uncompress;
 /// every other one, keeping those fields reserved.
 pub const JOLT_SUCCESS_WORD: u32 = 0x0000_305b;
 
-/// The 32-bit encoding of the RISC-V `ebreak` instruction.
+/// The exact SYSTEM word accepted as `EBREAK` by both decoders and emitted by
+/// `c.ebreak` uncompression.
 pub const EBREAK_WORD: u32 = 0x0010_0073;
 
 /// Calls `$callback! { instructions: [..] }` with every source instruction

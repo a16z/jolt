@@ -8,8 +8,12 @@
 //! `grind_bits_for_loss(d, T::challenge_set(), SECURITY_BITS)`, where
 //! `T::challenge_set()` is the [`FieldTranscript`] challenge set for `F`.
 //!
-//! The public degree bound for each round determines its difficulty. The proof
-//! lists one nonce for each round with positive difficulty, in round order.
+//! `d` is always the verifier's degree bound for the round (the claim's, or
+//! the round's entry in a batch's public degree schedule), never a degree the
+//! prover declares, so the difficulty is fixed by the protocol parameters and
+//! the proof cannot lower it. The nonces sit in the proof as a plain list next
+//! to the round messages: one for each round whose difficulty is positive, in
+//! round order.
 //!
 //! Only clear proofs grind. Committed (zero-knowledge) proofs run over BN254,
 //! whose challenges need no proof of work, and check that with

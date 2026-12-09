@@ -2,6 +2,7 @@
 //! digit-zero virtualized; RAM commits its digit-zero row and reduces unrecentered
 //! booleanity and virtualization legs.
 
+use jolt_claim_expr::impl_flat_output_expression;
 use std::collections::BTreeSet;
 
 use jolt_field::Ring;
@@ -14,9 +15,9 @@ use crate::protocols::jolt::geometry::claim_reductions::hamming_weight::{
 use crate::protocols::jolt::geometry::ra::JoltRaPolynomial;
 use crate::protocols::jolt::relations::claim_reductions::hamming_weight::HammingWeightClaimReductionChallenges;
 use crate::protocols::jolt::{
-    HammingWeightClaimReductionPublic, JoltExpr, JoltOpeningId, JoltRelationId,
+    HammingWeightClaimReductionPublic, JoltExpr, JoltFactoredExpr, JoltOpeningId, JoltRelationId,
 };
-use crate::{derived, opening, InputClaims, OutputClaims, SymbolicSumcheck};
+use crate::{derived, opening, FactoredExpr, InputClaims, OutputClaims, SymbolicSumcheck};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, InputClaims)]
 pub struct LatticeDigitZeroClaimReductionInputClaims<C> {
@@ -120,11 +121,13 @@ impl SymbolicSumcheck for LatticeDigitZeroClaimReduction {
         input
     }
 
-    fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
+    impl_flat_output_expression!(flat_only);
+
+    fn factored_output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
         let eq_booleanity = derived(HammingWeightClaimReductionPublic::EqBooleanity);
         let eq_booleanity_digit_zero =
             derived(HammingWeightClaimReductionPublic::EqBooleanityAtDigitZero);
-        let mut output = JoltExpr::zero();
+        let mut output = FactoredExpr::zero();
 
         for (i, polynomial) in self.shape.layout.polynomials().enumerate() {
             let eq_virtualization = derived(HammingWeightClaimReductionPublic::EqVirtualization(i));
@@ -143,14 +146,15 @@ impl SymbolicSumcheck for LatticeDigitZeroClaimReduction {
                             * (eq_virtualization - eq_virtualization_digit_zero)
                 }
             };
-            output = output + coefficient * opening(reduced_claim(polynomial));
+            output = output
+                + FactoredExpr::product(vec![coefficient, opening(reduced_claim(polynomial))]);
         }
         output
     }
 
     /// Every output term is one reduced opening times a coefficient built from
-    /// public values and challenges alone, so the openings are listed
-    /// without expanding the output.
+    /// public values and challenges alone, so the openings are listed directly
+    /// without constructing the symbolic expression.
     fn expected_output_openings<F: Ring>(&self) -> BTreeSet<JoltOpeningId> {
         self.shape.layout.polynomials().map(reduced_claim).collect()
     }
@@ -161,18 +165,23 @@ impl SymbolicSumcheck for LatticeDigitZeroClaimReduction {
 mod tests {
     use super::*;
     use crate::protocols::jolt::geometry::ra::JoltRaPolynomialLayout;
-    use crate::referenced_openings;
+    use crate::Source;
     use jolt_field::Fr;
 
     #[test]
-    fn expected_output_openings_match_expanded_output() {
+    fn expected_output_openings_match_output_expression_sources() {
         let layout = JoltRaPolynomialLayout::new(2, 3, 2).unwrap();
         let relation = LatticeDigitZeroClaimReduction::new(
             HammingWeightClaimReductionDimensions::new(layout, 32),
         );
-        assert_eq!(
-            relation.expected_output_openings::<Fr>(),
-            referenced_openings([relation.output_expression::<Fr>()])
-        );
+        let from_expr: BTreeSet<_> = relation
+            .factored_output_expression::<Fr>()
+            .sources()
+            .filter_map(|source| match source {
+                Source::Opening(id) => Some(*id),
+                Source::Challenge(_) | Source::Derived(_) => None,
+            })
+            .collect();
+        assert_eq!(relation.expected_output_openings::<Fr>(), from_expr);
     }
 }

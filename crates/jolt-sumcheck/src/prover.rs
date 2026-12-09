@@ -32,7 +32,7 @@ use crate::error::SumcheckError;
 use crate::pow::grind_round;
 use crate::proof::{ClearSumcheckProof, SumcheckProof};
 use crate::recorder::SumcheckRecorder;
-use crate::round_proof::{RoundEncoding, RoundMessage};
+use crate::round_proof::{excess_degree, RoundEncoding, RoundMessage};
 
 mod rounds;
 use rounds::trim_round_polynomial;
@@ -649,7 +649,7 @@ where
 #[tracing::instrument(
     skip_all,
     name = "prove_batch",
-    fields(num_rounds = prelude.max_num_vars, members = members.len())
+    fields(num_rounds = prelude.max_num_vars(), members = members.len())
 )]
 pub fn prove_batch_with_groups<F, R, T>(
     prelude: &BatchPrelude<F>,
@@ -848,14 +848,7 @@ where
             .iter()
             .filter_map(|item| item.message.as_ref().map(|poly| (item, poly)))
         {
-            if let Some(got) = poly
-                .coefficients()
-                .iter()
-                .enumerate()
-                .skip(width)
-                .rfind(|(_, coefficient)| !coefficient.is_zero())
-                .map(|(index, _)| index)
-            {
+            if let Some(got) = excess_degree(poly.coefficients(), degree) {
                 return Err(SumcheckError::DegreeBoundExceeded { got, max: degree });
             }
             if let WorkTarget::Group { .. } = item.target {
@@ -1034,7 +1027,7 @@ pub struct ProvedUniskipCommitted<F: Field, C> {
 /// Self-check the uni-skip round polynomial against the verifier's round
 /// checks before anything reaches the transcript: degree bound and
 /// centered-integer-domain round sum.
-fn check_uniskip_round<F: Field + Encoding>(
+pub fn check_uniskip_round<F: Field + Encoding>(
     round_poly: &UnivariatePoly<F>,
     input_claim: F,
     degree: usize,

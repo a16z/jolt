@@ -136,11 +136,11 @@ fn verify_address_witness(
         let samples: Vec<_> =
             (0..=degree as u64)
                 .map(|sample| {
-                    (0..1usize << (batch.max_num_vars - round - 1))
+                    (0..1usize << (batch.max_num_vars() - round - 1))
                         .map(|vertex| {
                             let mut point = bindings.clone();
                             point.push(Fr::from_u64(sample));
-                            point.extend((round + 1..batch.max_num_vars).map(|bit| {
+                            point.extend((round + 1..batch.max_num_vars()).map(|bit| {
                                 Fr::from_u64(((vertex >> (bit - round - 1)) & 1) as u64)
                             }));
                             let output_points = sumchecks

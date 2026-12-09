@@ -1,3 +1,4 @@
+use jolt_claim_expr::impl_flat_output_expression;
 use jolt_field::Ring;
 use jolt_riscv::{CircuitFlags, InstructionFlags};
 use serde::{Deserialize, Serialize};
@@ -9,9 +10,9 @@ use crate::protocols::jolt::geometry::spartan::{
     PRODUCT_REMAINDER_DEGREE,
 };
 use crate::protocols::jolt::{
-    JoltChallengeId, JoltDerivedId, JoltExpr, JoltOpeningId, JoltRelationId,
+    JoltChallengeId, JoltDerivedId, JoltExpr, JoltFactoredExpr, JoltOpeningId, JoltRelationId,
 };
-use crate::{opening, InputClaims, OutputClaims, SymbolicSumcheck};
+use crate::{opening, FactoredExpr, InputClaims, OutputClaims, SymbolicSumcheck};
 
 /// Produced product-remainder openings (the eight virtualized instruction-product
 /// operands and flags), all sharing the single product opening point. Generic over
@@ -113,7 +114,13 @@ impl SymbolicSumcheck for ProductRemainder {
         opening(product_uniskip_opening())
     }
 
-    fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
-        product_tau_kernel() * self.left_factor_expression() * self.right_factor_expression()
+    impl_flat_output_expression!();
+
+    fn factored_output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
+        FactoredExpr::product(vec![
+            product_tau_kernel(),
+            self.left_factor_expression(),
+            self.right_factor_expression(),
+        ])
     }
 }

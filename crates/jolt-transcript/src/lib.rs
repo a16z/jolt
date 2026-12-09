@@ -4,7 +4,11 @@
 //! `VerifierState`. [`Transcript`] and [`FieldTranscript`] are the operations
 //! both sides share: public messages, field challenges through each field's
 //! [`ChallengeCodec`], and proof-of-work steps whose nonce the proof carries.
-//! [`ProverTranscript`] and [`VerifierTranscript`] add the NARG string.
+//! [`ProverTranscript`] and [`VerifierTranscript`] add the NARG string;
+//! [`CheckedTranscript`] is required by the [`VerifierInit`]-bound Jolt
+//! verifiers, `SpartanKey::verify`, `BlindFoldProtocol::verify`, and
+//! `ZkBackend::verify` / `ZkBackend::verify_residual`, and [`ShapeTranscript`]
+//! does not implement it.
 //! [`PrivateChannel`] absorbs witness-dependent values, which a masked mode
 //! hides behind pads; on a clear transcript they are public messages.
 //! [`ClaimDomain`] is what a verifier check on witness-dependent values is
@@ -68,6 +72,7 @@ mod public_trial;
 mod scripted;
 mod setup;
 mod shake128;
+mod shape;
 mod transcript;
 mod verifier;
 #[cfg(feature = "test-utils")]
@@ -116,8 +121,9 @@ pub use scripted::{
 pub use setup::prover_transcript;
 pub use setup::{session_id, verifier_transcript, PROTOCOL_ID};
 pub use shake128::{ProverState, Shake128, Shake128Hasher};
-pub use spongefish::{Encoding, VerificationError, VerifierState};
-pub use transcript::{FieldTranscript, Transcript};
+pub use shape::ShapeTranscript;
+pub use spongefish::{DuplexSpongeInit, Encoding, VerificationError, VerifierState};
+pub use transcript::{CheckedTranscript, FieldTranscript, Transcript};
 pub use verifier::{VerifierInit, VerifierTranscript};
 #[cfg(all(feature = "test-utils", feature = "transcript-keccak"))]
 pub use work::CountingKeccak;

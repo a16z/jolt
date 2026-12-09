@@ -8,26 +8,30 @@
 //! through `::jolt_claims` and the field trait through `::jolt_field::JoltField`.
 //!
 //! The claim struct is generic over an opening *cell*, instantiated at `F` (the
-//! serialized wire value) or `Vec<F>` (the verifier-derived opening point). Each
-//! derive emits the value resolver (`OutputClaims` / `InputClaims`) on the `F`
-//! form and per-field point accessors on the `Vec<F>` form, so one struct
-//! definition serves both forms with no `GetValue` / `GetPoint` cell trait
-//! indirection.
+//! serialized wire value), `Vec<F>` (the verifier-derived opening point), or
+//! any cell pair `__A`/`__B` mapped via `MapCells`. Each derive emits the value
+//! resolver (`OutputClaims` / `InputClaims`) on the `F` form and per-field
+//! point accessors on the `Vec<F>` form, and `#[derive(OutputClaims)]` also
+//! emits `MapCells` over any cell pair, so one struct definition serves every
+//! cell form with no `GetValue` / `GetPoint` cell trait indirection.
 //!
 //! ## `#[derive(OutputClaims)]`
 //!
 //! For a relation's *produced*-claim struct. Requires a struct-level
-//! `#[relation(RelationVariant)]` naming the producing relation when the struct
-//! has leaf opening fields. Each field is either a leaf opening (annotated with
-//! `#[opening(..)]`) or a nested aggregate (no annotation; its type must also
-//! implement `OutputClaims`). An `Option<C>` leaf is a *conditional* opening: it
-//! contributes to `opening_values` / `canonical_order` and resolves by id only when
-//! `Some` (used for advice / committed-program openings that are present only in
-//! some proof configurations).
+//! `#[relation(RelationVariant)]` (the owning `JoltRelationId`) when the struct
+//! has leaf opening fields. Every field must be a leaf opening annotated with
+//! `#[opening(..)]` (nested aggregates are rejected; aggregate carriers
+//! implement `OutputClaims` and `MapCells` by hand). An `Option<C>` leaf is a
+//! *conditional* opening: it contributes to `opening_values` /
+//! `canonical_order` and resolves by id only when `Some` (used for advice /
+//! committed-program openings that are present only in some proof
+//! configurations).
 //!
-//! A struct whose fields are all plain scalar cells additionally gets
-//! `from_shared_point` on the point cell: the constructor for a relation whose
-//! produced openings all open at one derived point.
+//! With the default claim contracts, also emits `MapCells<__A, __B, _>` over
+//! any cell pair `__A`/`__B`. It visits each cell in canonical order with its
+//! opening id and preserves `Vec` lengths and `Option` presence. A struct whose
+//! fields are all plain scalar cells also gets `from_shared_point`, which
+//! constructs the point form when all its produced openings share a point.
 //!
 //! ## `#[derive(InputClaims)]`
 //!
@@ -41,7 +45,11 @@
 //! - `#[opening(VirtualVariant)]` — a virtual-polynomial opening.
 //! - `#[opening(VirtualVariant(Payload::PATH))]` — a payload-carrying virtual
 //!   variant, e.g. `#[opening(OpFlags(CircuitFlags::VirtualInstruction))]`. The
-//!   payload tokens are emitted verbatim, so they must resolve at the derive site.
+//!   payload tokens are emitted verbatim, so they must resolve at the derive
+//!   site. For `#[derive(OutputClaims)]`, fixed payloads are also evaluated in
+//!   an unbounded `impl ... for Carrier<()>` helper used by `MapCells<A, B>`,
+//!   so they must denote a fixed opening independent of the cell type `C`
+//!   (without relying on `JoltField` bounds on `Self`).
 //! - `#[opening(committed = CommittedVariant)]` — a committed opening.
 //! - `#[opening(trusted_advice)]` / `#[opening(untrusted_advice)]` — an advice
 //!   opening.
@@ -107,6 +115,8 @@
 //! own relations. The generated code uses that module for the claim traits,
 //! their errors, and `JoltField`. The `#[protocol(..)]` attribute selects the
 //! identifier namespace independently.
+//! For `OutputClaims`, add `map_cells` inside `#[claims(..)]` when the selected
+//! module also supplies `MapCells` and `__MapCellId`.
 
 // In the jolt-verifier runtime closure: stricter panic and unsafe discipline
 // than the workspace lints (specs/verifier-closure-lints.md).
@@ -128,12 +138,14 @@
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeSet;
+
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::quote;
 use syn::{
-    parse::ParseStream, parse_macro_input, Attribute, Data, DeriveInput, Error, Field, Fields,
-    GenericParam, Generics, Ident, LitStr, Path, Result, Token, Type,
+    ext::IdentExt, parse::ParseStream, parse_macro_input, Attribute, Data, DeriveInput, Error,
+    Field, Fields, GenericParam, Generics, Ident, LitStr, Path, Result, Token, Type,
 };
 
 /// Owning relation comes from the struct-level `#[relation(..)]`.
@@ -262,6 +274,7 @@ fn parse_namespace(attrs: &[Attribute]) -> Result<Namespace> {
 struct Runtime {
     claims: TokenStream2,
     field_trait: TokenStream2,
+    map_cells: bool,
 }
 
 fn parse_runtime(attrs: &[Attribute]) -> Result<Runtime> {
@@ -270,6 +283,7 @@ fn parse_runtime(attrs: &[Attribute]) -> Result<Runtime> {
         return Ok(Runtime {
             claims: quote!(::jolt_claims),
             field_trait: quote!(::jolt_field::JoltField),
+            map_cells: true,
         });
     };
     if let Some(duplicate) = overrides.next() {
@@ -278,14 +292,25 @@ fn parse_runtime(attrs: &[Attribute]) -> Result<Runtime> {
             "duplicate #[claims(..)] attribute",
         ));
     }
-    let path = attr.parse_args_with(|input: ParseStream<'_>| {
+    attr.parse_args_with(|input: ParseStream<'_>| {
         let _: Token![crate] = input.parse()?;
         let _: Token![=] = input.parse()?;
-        input.parse::<LitStr>()?.parse_with(Path::parse_mod_style)
-    })?;
-    Ok(Runtime {
-        claims: quote!(#path),
-        field_trait: quote!(#path::JoltField),
+        let path = input.parse::<LitStr>()?.parse_with(Path::parse_mod_style)?;
+        let map_cells = if input.is_empty() {
+            false
+        } else {
+            let _: Token![,] = input.parse()?;
+            let option: Ident = input.parse()?;
+            if option != "map_cells" {
+                return Err(Error::new(option.span(), "expected `map_cells`"));
+            }
+            true
+        };
+        Ok(Runtime {
+            claims: quote!(#path),
+            field_trait: quote!(#path::JoltField),
+            map_cells,
+        })
     })
 }
 
@@ -332,23 +357,31 @@ fn named_fields(data: &Data, span: Span) -> Result<Vec<Field>> {
 }
 
 /// A claim struct must have exactly one generic type parameter (the opening
-/// *cell*, conventionally `C`) and no lifetimes, consts, or where-clause: the
-/// derive instantiates it at `F` (value form) and `Vec<F>` (point form), so any
-/// other shape would make those instantiations ill-formed. Errors clearly rather
-/// than emitting a wrongly instantiated impl.
-fn ensure_single_cell_generic(generics: &Generics) -> Result<()> {
-    let type_params = generics
-        .params
-        .iter()
-        .filter(|param| matches!(param, GenericParam::Type(_)))
-        .count();
-    if generics.where_clause.is_some() || generics.params.len() != 1 || type_params != 1 {
-        return Err(Error::new_spanned(
+/// *cell*, conventionally `C`) and no lifetimes, consts, or where-clause.
+/// `#[derive(OutputClaims)]` additionally requires `C` to be unbounded because
+/// it instantiates the carrier at arbitrary cell types `__A` and `__B` for
+/// `MapCells`; `#[derive(InputClaims)]` only instantiates at `F: JoltField`
+/// and `Vec<F>`, so inline bounds on `C` remain accepted there.
+fn ensure_single_cell_generic(generics: &Generics, require_unbounded: bool) -> Result<()> {
+    match (
+        generics.where_clause.as_ref(),
+        generics.params.len(),
+        generics.params.first(),
+    ) {
+        (None, 1, Some(GenericParam::Type(type_param)))
+            if !require_unbounded || type_param.bounds.is_empty() =>
+        {
+            Ok(())
+        }
+        _ if require_unbounded => Err(Error::new_spanned(
             generics,
-            "OutputClaims/InputClaims require exactly one generic type parameter (the opening cell, e.g. `<C>`)",
-        ));
+            "OutputClaims requires exactly one unbounded generic type parameter and no where clause (the opening cell, e.g. `<C>`)",
+        )),
+        _ => Err(Error::new_spanned(
+            generics,
+            "InputClaims requires exactly one generic type parameter and no where clause (the opening cell, e.g. `<C>`)",
+        )),
     }
-    Ok(())
 }
 
 fn parse_struct_relation(attrs: &[Attribute]) -> Result<Option<Ident>> {
@@ -565,13 +598,23 @@ fn id_expr(
     }
 }
 
+fn non_colliding_ident(base: &str, avoid: &mut BTreeSet<String>) -> Ident {
+    let mut name = base.to_owned();
+    while avoid.contains(&name) {
+        name.push('_');
+    }
+    let _ = avoid.insert(name.clone());
+    Ident::new(&name, Span::mixed_site())
+}
+
 fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
     let name = &input.ident;
-    ensure_single_cell_generic(&input.generics)?;
+    ensure_single_cell_generic(&input.generics, true)?;
     let namespace = parse_namespace(&input.attrs)?;
     let Runtime {
         claims,
         field_trait,
+        map_cells,
     } = parse_runtime(&input.attrs)?;
     let struct_relation = parse_struct_relation(&input.attrs)?;
     let fields = named_fields(&input.data, name.span())?;
@@ -589,8 +632,22 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
     let mut value_chains = Vec::new();
     let mut resolve_arms = Vec::new();
     let mut construct_fields = Vec::new();
+    // Field initializers for `MapCells`, in declaration order (struct literal
+    // fields evaluate in written order, so cells are visited canonically).
+    let mut map_fields = Vec::new();
+    // Fixed-opening ID impls on `#claims::__MapCellId<INDEX, #id_ty>`
+    // for `#name<()>` emitted directly at item scope (zero local trait, type
+    // parameter, or value names in payload scope, with `Self = #name<()>`).
+    let mut map_id_impls = Vec::new();
+    let mut avoid = BTreeSet::from([name.unraw().to_string()]);
+    let map_a = non_colliding_ident("__A", &mut avoid);
+    let map_b = non_colliding_ident("__B", &mut avoid);
+    let map_e = non_colliding_ident("__E", &mut avoid);
+    let map_f = non_colliding_ident("__jolt_map_f", &mut avoid);
+    let map_cell = non_colliding_ident("__jolt_map_cell", &mut avoid);
+    let map_index = non_colliding_ident("__jolt_map_index", &mut avoid);
 
-    for plan in &plans {
+    for (field_idx, plan) in plans.iter().enumerate() {
         let FieldPlan {
             ident,
             is_option,
@@ -600,7 +657,16 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
         } = plan;
         if *is_many {
             let id = id_expr(&namespace, kind, relation, Some(quote!(index)));
+            let map_id = id_expr(&namespace, kind, relation, Some(quote!(#map_index)));
             order_chains.push(quote!(.chain(self.#ident.iter().enumerate().map(|(index, _)| #id))));
+            map_fields.push(quote! {
+                #ident: self
+                    .#ident
+                    .iter()
+                    .enumerate()
+                    .map(|(#map_index, #map_cell)| #map_f(&#map_id, #map_cell))
+                    .collect::<::core::result::Result<::std::vec::Vec<_>, #map_e>>()?,
+            });
             value_chains.push(quote!(.chain(self.#ident.iter().copied())));
             resolve_arms.push(quote! {
                 if let #id = *id {
@@ -622,7 +688,24 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
             });
         } else if *is_option {
             let id = id_expr(&namespace, kind, relation, None);
+            map_id_impls.push(quote! {
+                impl #claims::__MapCellId<#field_idx, #id_ty> for #name<()> {
+                    fn id() -> #id_ty { #id }
+                }
+            });
             order_chains.push(quote!(.chain(self.#ident.as_ref().map(|_| #id))));
+            map_fields.push(quote! {
+                #ident: self
+                    .#ident
+                    .as_ref()
+                    .map(|#map_cell| {
+                        #map_f(
+                            &<#name<()> as #claims::__MapCellId<#field_idx, #id_ty>>::id(),
+                            #map_cell,
+                        )
+                    })
+                    .transpose()?,
+            });
             value_chains.push(quote!(.chain(self.#ident.iter().copied())));
             resolve_arms.push(quote! {
                 if let ::core::option::Option::Some(__value) = &self.#ident {
@@ -634,7 +717,18 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
             construct_fields.push(quote!(#ident: resolve(&#id),));
         } else {
             let id = id_expr(&namespace, kind, relation, None);
+            map_id_impls.push(quote! {
+                impl #claims::__MapCellId<#field_idx, #id_ty> for #name<()> {
+                    fn id() -> #id_ty { #id }
+                }
+            });
             order_chains.push(quote!(.chain(::core::iter::once(#id))));
+            map_fields.push(quote! {
+                #ident: #map_f(
+                    &<#name<()> as #claims::__MapCellId<#field_idx, #id_ty>>::id(),
+                    &self.#ident,
+                )?,
+            });
             value_chains.push(quote!(.chain(::core::iter::once(self.#ident))));
             resolve_arms.push(quote! {
                 if *id == (#id) {
@@ -683,6 +777,37 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
         }
     });
 
+    let map_cells_impl = map_cells.then(|| {
+        quote! {
+            #(#map_id_impls)*
+
+            const _: () = {
+                // Underscore-prefixed `fn` items silence `dead_code` without
+                // emitting lint attributes (safe under `#![forbid(dead_code)]`)
+                // and shadow ambient value-namespace imports (unit variants or
+                // constants) so the parameter/closure bindings below cannot
+                // trigger E0308/E0530. Fixed opening payloads already resolved
+                // in the zero-generic `#claims::__MapCellId` impls above.
+                fn #map_f() {}
+                fn #map_cell() {}
+                fn #map_index() {}
+
+                impl<#map_a, #map_b> #claims::MapCells<#map_a, #map_b, #id_ty> for #name<#map_a> {
+                    type Mapped = #name<#map_b>;
+
+                    fn try_map_cells<#map_e>(
+                        &self,
+                        #map_f: &mut impl ::core::ops::FnMut(&#id_ty, &#map_a) -> ::core::result::Result<#map_b, #map_e>,
+                    ) -> ::core::result::Result<#name<#map_b>, #map_e> {
+                        ::core::result::Result::Ok(#name {
+                            #(#map_fields)*
+                        })
+                    }
+                }
+            };
+        }
+    });
+
     Ok(quote! {
         impl<F: #field_trait> #claims::OutputClaims<F, #id_ty> for #name<F> {
             fn canonical_order(&self) -> ::std::vec::Vec<#id_ty> {
@@ -718,6 +843,8 @@ fn expand_output(input: DeriveInput) -> Result<TokenStream2> {
             }
         }
 
+        #map_cells_impl
+
         impl<F: #field_trait> #name<::std::vec::Vec<F>> {
             #from_shared_point
             #(#point_accessors)*
@@ -750,11 +877,12 @@ fn point_accessor(plan: &FieldPlan) -> TokenStream2 {
 
 fn expand_input(input: DeriveInput) -> Result<TokenStream2> {
     let name = &input.ident;
-    ensure_single_cell_generic(&input.generics)?;
+    ensure_single_cell_generic(&input.generics, false)?;
     let namespace = parse_namespace(&input.attrs)?;
     let Runtime {
         claims,
         field_trait,
+        ..
     } = parse_runtime(&input.attrs)?;
     let fields = named_fields(&input.data, name.span())?;
     let plans = fields
@@ -899,6 +1027,7 @@ fn expand_challenges(input: DeriveInput) -> Result<TokenStream2> {
     let Runtime {
         claims,
         field_trait,
+        ..
     } = parse_runtime(&input.attrs)?;
     let challenge_id_ty = namespace.challenge_id.clone();
     let field = field_type_param(&input.generics)?;

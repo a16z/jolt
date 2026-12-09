@@ -1,3 +1,4 @@
+use jolt_claim_expr::impl_flat_output_expression;
 use jolt_field::Ring;
 use serde::{Deserialize, Serialize};
 
@@ -10,7 +11,7 @@ use crate::protocols::field_inline::{
     FieldInlineRelationId, FieldRegistersTraceDimensions,
 };
 use crate::SymbolicSumcheck;
-use crate::{InputClaims, OutputClaims};
+use crate::{FactoredExpr, InputClaims, OutputClaims};
 
 /// Produced field-product openings: the three factor openings the selected field-inline
 /// lanes reference at the shared product-remainder point (`FieldRdValue` is the
@@ -77,8 +78,15 @@ impl SymbolicSumcheck for FieldProduct {
         opening(field_product_opening())
     }
 
-    fn output_expression<F: Ring>(&self) -> FieldInlineExpr<F> {
-        opening(field_rs1_value_product()) * opening(field_rs2_value_product())
+    impl_flat_output_expression!();
+
+    fn factored_output_expression<F: Ring>(
+        &self,
+    ) -> FactoredExpr<F, FieldInlineOpeningId, FieldInlineDerivedId, FieldInlineChallengeId> {
+        FactoredExpr::product(vec![
+            opening(field_rs1_value_product()),
+            opening(field_rs2_value_product()),
+        ])
     }
 }
 

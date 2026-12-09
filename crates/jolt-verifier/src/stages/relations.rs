@@ -130,7 +130,7 @@ where
     ChallengeIdOf<F, Self>: Copy + Debug + Into<VerifierChallengeId> + NativeId,
 {
     /// The relation's pure symbolic algebra: id types, sumcheck spec, and the
-    /// input/output `Expr`s. The concrete instance holds its `Self::Symbolic` and
+    /// input `Expr` / output `FactoredExpr`. The concrete instance holds its `Self::Symbolic` and
     /// sources its claim expressions and spec from it. The id family is the
     /// symbolic relation's own — every id this trait exposes is a projection of
     /// it, so relations from any protocol family (jolt, field-inline) implement
@@ -152,17 +152,14 @@ where
         self.symbolic().rounds()
     }
 
-    /// The maximum degree bound. By default the batch uses this bound in
-    /// every member round. An override of [`Self::round_degrees`] can tighten
-    /// individual rounds subject to this maximum.
+    /// The maximum degree bound for any round of this relation.
     fn degree(&self) -> usize {
         self.symbolic().degree()
     }
 
     /// The declared degree bounds in the instance's round order, with exactly
-    /// [`Self::rounds`] entries. The default repeats [`Self::degree`]. A
-    /// member can override this method to use [`SymbolicSumcheck::round_degree`]
-    /// or another tighter bound. Derive each bound from verifier-approved
+    /// [`Self::rounds`] entries. Uses the symbolic schedule unless the concrete
+    /// relation changes the maximum degree. Derive bounds from verifier-approved
     /// statement data. Each bound must be at most [`Self::degree`] and cover
     /// the honest round polynomial for every assignment of the earlier
     /// challenges.
@@ -177,7 +174,13 @@ where
         degrees
             .try_reserve_exact(rounds)
             .map_err(|_| SumcheckError::ScheduleAllocationFailed { rounds })?;
-        degrees.resize(rounds, self.degree());
+        let symbolic = self.symbolic();
+        let degree = self.degree();
+        if degree == symbolic.degree() {
+            degrees.extend((0..rounds).map(|round| symbolic.round_degree(round)));
+        } else {
+            degrees.resize(rounds, degree);
+        }
         Ok(degrees)
     }
 
@@ -219,7 +222,7 @@ where
 
     /// This relation's cross-relation opening aliases, as `(aliased, canonical
     /// source)` id pairs: each aliased opening is produced by this relation's
-    /// output `Expr` but is the same polynomial, at the same (structurally
+    /// output expression (`FactoredExpr`) but is the same polynomial, at the same (structurally
     /// identical) point, as the `source` opening produced by another member of the
     /// same stage batch. Aliased openings appear on the wire claims struct as
     /// plain (present) cells but are absorbed/committed once via their source, so
@@ -238,10 +241,11 @@ where
     /// Point equality is NOT checked at runtime: opening points are derived (not
     /// wire data), and an alias is only declarable when both relations bind the
     /// same batch-point slice and derive it identically — a structural invariant.
-    /// The declaration invariants (each aliased id owned + `Expr`-referenced by
-    /// the declaring relation, each source absorbed by another member binding an
-    /// identical point slice) are pinned by hand-written tests in each declaring
-    /// stage (`alias_declarations_are_valid`).
+    /// The declaration invariants are pinned by hand-written tests in each
+    /// declaring stage: `alias_declarations_are_valid` checks alias ownership,
+    /// output-expression membership, and canonical wire membership, while
+    /// `aliased_members_derive_identical_opening_points` checks matching round
+    /// counts, offsets, and derived opening points.
     fn aliased_output_openings() -> Vec<(OpeningIdOf<F, Self>, OpeningIdOf<F, Self>)>
     where
         Self: Sized,
@@ -258,10 +262,10 @@ where
     }
 
     /// The opening ids this instance absorbs into the transcript (and commits in
-    /// ZK): the output-`Expr`-referenced set minus the aliased openings (absorbed
+    /// ZK): the output-expression-referenced set minus the aliased openings (absorbed
     /// once via their canonical source). The generated `output_claim_count` sums
     /// these; the generated `validate_output_claims` compares the wire claims
-    /// against them. A relation that absorbs openings its own output `Expr` does
+    /// against them. A relation that absorbs openings its own output expression does
     /// not reference (values whose constraining fold happens downstream, e.g. the
     /// product remainder's stage-6a-consumed flags) overrides this to add them.
     fn wire_output_openings(&self) -> BTreeSet<OpeningIdOf<F, Self>>
@@ -502,24 +506,27 @@ where
     F: JoltField,
     S: ConcreteSumcheck<F>,
 {
-    relation.symbolic().output_expression::<F>().try_evaluate(
-        |id| {
-            let composite = checked_opening_id::<F, S>(*id)?;
-            output_values
-                .resolve_output(id)
-                .ok_or(VerifierError::MissingOpeningClaim { id: composite })
-        },
-        |id| {
-            let composite = checked_challenge_id::<F, S>(*id)?;
-            challenges
-                .resolve_challenge(id)
-                .ok_or(VerifierError::MissingStageClaimChallenge { id: composite })
-        },
-        |id| {
-            let _ = checked_derived_id::<F, S>(*id)?;
-            derived(id)
-        },
-    )
+    relation
+        .symbolic()
+        .factored_output_expression::<F>()
+        .try_evaluate(
+            |id| {
+                let composite = checked_opening_id::<F, S>(*id)?;
+                output_values
+                    .resolve_output(id)
+                    .ok_or(VerifierError::MissingOpeningClaim { id: composite })
+            },
+            |id| {
+                let composite = checked_challenge_id::<F, S>(*id)?;
+                challenges
+                    .resolve_challenge(id)
+                    .ok_or(VerifierError::MissingStageClaimChallenge { id: composite })
+            },
+            |id| {
+                let _ = checked_derived_id::<F, S>(*id)?;
+                derived(id)
+            },
+        )
 }
 
 /// One member's absorbed opening scalars: its claims' `canonical_order`-aligned
@@ -1416,8 +1423,9 @@ mod sumcheck_batch_derive_tests {
 #[expect(clippy::unwrap_used)]
 mod begin_batch_tests {
     use core::marker::PhantomData;
+    use jolt_claims::impl_flat_output_expression;
 
-    use super::draw_recording::{record, TranscriptEvent};
+    use super::draw_recording::{record, squeeze, TranscriptEvent};
     use super::{ConcreteOutputExpr, ConcreteSumcheck, SumcheckInputPoints, SumcheckOutputPoints};
     use crate::stages::stage5::{InstructionReadRaf, RegistersValEvaluation};
     use crate::VerifierError;
@@ -1430,7 +1438,7 @@ mod begin_batch_tests {
         RegistersValEvaluationInputClaims, RegistersValEvaluationOutputClaims,
     };
     use jolt_claims::protocols::jolt::{
-        JoltChallengeId, JoltDerivedId, JoltExpr, JoltOpeningId, JoltRelationId,
+        JoltChallengeId, JoltDerivedId, JoltExpr, JoltFactoredExpr, JoltOpeningId, JoltRelationId,
     };
     use jolt_claims::{
         InputClaims, MissingOpeningValue, NoChallenges, OutputClaims, SymbolicSumcheck,
@@ -1457,10 +1465,10 @@ mod begin_batch_tests {
     fn fixture(registers: bool) -> HeadFixtureSumchecks<Fr> {
         HeadFixtureSumchecks {
             instruction_read_raf: InstructionReadRaf::new(
-                InstructionReadRafDimensions::try_from((5, 128, 3)).unwrap(),
+                InstructionReadRafDimensions::try_from((5, 128, 4)).unwrap(),
             ),
             registers_val_evaluation: registers
-                .then(|| RegistersValEvaluation::new(TraceDimensions::new(4))),
+                .then(|| RegistersValEvaluation::new(TraceDimensions::new(7))),
         }
     }
 
@@ -1534,7 +1542,7 @@ mod begin_batch_tests {
         let schedule = sumchecks.degree_schedule().unwrap();
         assert!(schedule
             .degrees()
-            .eq([prefix, suffix, suffix, suffix, suffix, suffix]));
+            .eq([prefix, prefix, prefix, prefix, suffix, suffix]));
     }
 
     #[derive(Clone)]
@@ -1670,8 +1678,10 @@ mod begin_batch_tests {
             JoltExpr::zero()
         }
 
-        fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
-            JoltExpr::zero()
+        impl_flat_output_expression!();
+
+        fn factored_output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
+            JoltFactoredExpr::zero()
         }
     }
 
@@ -2025,7 +2035,7 @@ mod begin_batch_tests {
                 },
             ],
         );
-        assert_eq!(batch.max_num_vars, max_num_vars);
+        assert_eq!(batch.max_num_vars(), max_num_vars);
         assert_eq!(
             batch.claimed_sum,
             instruction_coeff * instruction_sum.mul_pow_2(max_num_vars - instruction_rounds)
@@ -2059,7 +2069,51 @@ mod begin_batch_tests {
             1,
         );
         assert_eq!(batch.members.len(), 1);
-        assert_eq!(batch.max_num_vars, sumchecks.instruction_read_raf.rounds());
+        assert_eq!(
+            batch.max_num_vars(),
+            sumchecks.instruction_read_raf.rounds()
+        );
         assert_eq!(coefficients.registers_val_evaluation, None);
+    }
+
+    #[test]
+    fn degree_schedule_follows_declared_round_degrees() {
+        let without_registers = fixture(false).degree_schedule().unwrap();
+        assert!(without_registers
+            .degrees()
+            .eq([vec![2; 128], vec![6; 5]].concat()));
+
+        let with_registers = fixture(true).degree_schedule().unwrap();
+        assert!(with_registers
+            .degrees()
+            .eq([vec![2; 126], vec![3; 2], vec![6; 5]].concat()));
+    }
+
+    #[derive(super::SumcheckBatch)]
+    #[sumcheck_batch(crate = "crate")]
+    struct ZeroRoundSumchecks<F: JoltField> {
+        registers_val_evaluation: Option<RegistersValEvaluation<F>>,
+    }
+
+    #[test]
+    fn committed_preserves_zero_round_member_degree() {
+        let batch = ZeroRoundSumchecks::<Fr> {
+            registers_val_evaluation: Some(RegistersValEvaluation::new(TraceDimensions::new(0))),
+        };
+        let proof = SumcheckProof::<Fr, u64>::Committed(CommittedSumcheckProof::default());
+        let (events, verified) = record(|t| batch.verify_zk(&proof, t));
+        let verified = verified.unwrap();
+
+        assert_eq!(verified.max_num_vars, 0);
+        assert_eq!(verified.max_degree, 3);
+        assert_eq!(verified.consistency.rounds, []);
+        assert_eq!(verified.batching_coefficients, [Fr::from_u64(1)]);
+        assert_eq!(
+            events,
+            [
+                squeeze(1),
+                TranscriptEvent::Absorb(0u64.to_le_bytes().to_vec())
+            ],
+        );
     }
 }

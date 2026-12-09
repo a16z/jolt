@@ -486,7 +486,7 @@ mod tests {
             .unwrap();
         let symbolic_output = relation
             .symbolic()
-            .output_expression::<Fr>()
+            .factored_output_expression::<Fr>()
             .try_evaluate(
                 |id| {
                     output_values
@@ -550,7 +550,7 @@ mod tests {
             .unwrap();
         let symbolic_output = relation
             .symbolic()
-            .output_expression::<Fr>()
+            .factored_output_expression::<Fr>()
             .try_evaluate(
                 |id| {
                     output_values

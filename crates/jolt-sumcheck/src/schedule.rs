@@ -119,7 +119,7 @@ impl DegreeSchedule {
             }
         }
         let schedule = Self::from_rounds(degrees, declared_max);
-        schedule.validate()?;
+        schedule.validate_bounds()?;
         Ok(schedule)
     }
 
@@ -199,7 +199,13 @@ impl DegreeSchedule {
         matches!(self.bounds, DegreeBounds::Uniform { .. })
     }
 
-    pub(crate) fn validate<F: Field>(&self) -> Result<(), SumcheckError<F>> {
+    /// Checks coefficient counts and the minimum degree for a compressed round.
+    pub fn validate<F: Field>(&self) -> Result<(), SumcheckError<F>> {
+        self.validate_bounds()?;
+        self.validate_compressed_widths()
+    }
+
+    pub(crate) fn validate_bounds<F: Field>(&self) -> Result<(), SumcheckError<F>> {
         let count = if self.is_uniform() {
             1
         } else {

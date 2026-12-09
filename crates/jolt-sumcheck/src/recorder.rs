@@ -43,7 +43,7 @@ use crate::proof::CompressedSumcheckProof;
 #[cfg(all(feature = "committed", feature = "prover"))]
 use crate::proof::SumcheckProof;
 #[cfg(feature = "prover")]
-use crate::round_proof::RoundEncoding;
+use crate::round_proof::{compressed_wire, RoundEncoding};
 #[cfg(feature = "prover")]
 use crate::schedule::DegreeSchedule;
 
@@ -177,6 +177,13 @@ impl<F: Field> ClearSumcheckRecorder<F> {
             pow_nonces: Vec::new(),
         }
     }
+
+    /// Retains the length-prefixed compressed round encoding used by standalone
+    /// Spartan proofs and verified by `SumcheckVerifier::verify_compressed`.
+    #[cfg(feature = "prover")]
+    pub fn length_prefixed() -> Self {
+        Self::new()
+    }
 }
 
 #[cfg(feature = "prover")]
@@ -246,7 +253,9 @@ impl<F: Field + Encoding> ClearSumcheckRecorder<F> {
     {
         let compressed = match encoding {
             RoundEncoding::CountPrefixed => round_poly.compress(),
-            RoundEncoding::ScheduledWidth => compress_at_width(round_poly, degree_bound)?,
+            RoundEncoding::ScheduledWidth => {
+                CompressedPoly::new(compressed_wire(round_poly, degree_bound)?)
+            }
         };
         encoding.absorb_compressed_round(transcript, compressed.coeffs_except_linear_term());
         let round = self.round_polynomials.len();
@@ -335,35 +344,6 @@ impl<F: Field + Encoding> SumcheckRecorder<F> for ClearSumcheckRecorder<F> {
             committed_witness: None,
         })
     }
-}
-
-#[cfg(feature = "prover")]
-fn compress_at_width<F: Field>(
-    round_poly: &UnivariatePoly<F>,
-    degree: usize,
-) -> Result<CompressedPoly<F>, SumcheckError<F>> {
-    if degree == 0 {
-        return Err(SumcheckError::ZeroDegreeBound);
-    }
-    let full_width = degree
-        .checked_add(1)
-        .ok_or(SumcheckError::DegreeOverflow { degree })?;
-    let coefficients = round_poly.coefficients();
-    if let Some((got, _)) = coefficients
-        .iter()
-        .enumerate()
-        .skip(full_width)
-        .rfind(|(_, coefficient)| !coefficient.is_zero())
-    {
-        return Err(SumcheckError::DegreeBoundExceeded { got, max: degree });
-    }
-    let mut sent = Vec::new();
-    sent.try_reserve_exact(degree)
-        .map_err(|_| SumcheckError::RoundWidthAllocationFailed { width: degree })?;
-    sent.push(coefficients.first().copied().unwrap_or_else(F::zero));
-    sent.extend(coefficients.iter().take(full_width).skip(2).copied());
-    sent.resize(degree, F::zero());
-    Ok(CompressedPoly::new(sent))
 }
 
 /// The committed (ZK) recorder: Pedersen-commits each round polynomial and the

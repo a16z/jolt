@@ -182,9 +182,9 @@ mod twin_tests {
     use core::marker::PhantomData;
 
     use jolt_claims::protocols::jolt::{
-        JoltExpr, JoltOpeningId, JoltRelationId, JoltVirtualPolynomial,
+        JoltExpr, JoltFactoredExpr, JoltOpeningId, JoltRelationId, JoltVirtualPolynomial,
     };
-    use jolt_claims::{opening, NoChallenges, OutputClaims as _, SymbolicSumcheck};
+    use jolt_claims::{opening, FactoredExpr, NoChallenges, OutputClaims as _, SymbolicSumcheck};
     use jolt_field::{Fr, JoltField, Ring};
     use jolt_kernels::{
         KernelContext, KernelError, KernelSlots, PrepareKernel, ProofSession, ProverInputs,
@@ -275,11 +275,13 @@ mod twin_tests {
                     ))
                 }
 
-                fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
-                    opening(JoltOpeningId::virtual_polynomial(
+                jolt_claims::impl_flat_output_expression!();
+
+                fn factored_output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
+                    FactoredExpr::product(vec![opening(JoltOpeningId::virtual_polynomial(
                         JoltVirtualPolynomial::$output,
                         JoltRelationId::$rel,
-                    ))
+                    ))])
                 }
             }
 

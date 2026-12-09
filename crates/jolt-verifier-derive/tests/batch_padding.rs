@@ -124,8 +124,8 @@ fn clear_verifies_mixed_lengths_with_zero_extension() {
     let second_sum = combined * (one - first_challenge);
     let proof = SumcheckProof::<F128, u64>::from(CompressedSumcheckProof {
         round_polynomials: vec![
-            UnivariatePoly::new(vec![combined, -combined]).compress(),
-            UnivariatePoly::new(vec![second_sum, -second_sum]).compress(),
+            UnivariatePoly::new(vec![combined, -combined, zero, zero]).compress(),
+            UnivariatePoly::new(vec![second_sum, -second_sum, zero, zero]).compress(),
         ],
         pow_nonces: Vec::new(),
     });

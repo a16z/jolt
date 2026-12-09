@@ -155,8 +155,8 @@ impl<F: JoltField> ConcreteSumcheck<F> for RamReadWriteChecking<F> {
     /// Evaluates the cycle equality once, and the write-protected mask once
     /// because its weight occurs once in the output expression. The generic
     /// evaluator calls [`derive_output_term`](Self::derive_output_term) per
-    /// leaf, and `EqCycle` weights three of the four claims, so it would
-    /// evaluate the cycle equality five times.
+    /// leaf, visiting three `EqCycle` leaves and one `WriteProtectedEqCycle`
+    /// leaf, so it would evaluate the cycle equality four times.
     fn expected_output(
         &self,
         _input_points: &RamReadWriteInputClaims<Vec<F>>,
@@ -165,24 +165,26 @@ impl<F: JoltField> ConcreteSumcheck<F> for RamReadWriteChecking<F> {
         challenges: &RamReadWriteChallenges<F>,
     ) -> Result<F, VerifierError> {
         let (r_address, eq_cycle) = self.address_and_eq_cycle(output_points.val())?;
-        self.symbolic().output_expression::<F>().try_evaluate(
-            |id| {
-                output_values
-                    .resolve_output(id)
-                    .ok_or(VerifierError::MissingOpeningClaim { id: (*id).into() })
-            },
-            |id| {
-                challenges
-                    .resolve_challenge(id)
-                    .ok_or(VerifierError::MissingStageClaimChallenge { id: (*id).into() })
-            },
-            |id| {
-                let JoltDerivedId::RamReadWrite(public_id) = id else {
-                    return Err(VerifierError::MissingStageClaimDerived { id: (*id).into() });
-                };
-                self.public_value(*public_id, r_address, eq_cycle)
-            },
-        )
+        self.symbolic()
+            .factored_output_expression::<F>()
+            .try_evaluate(
+                |id| {
+                    output_values
+                        .resolve_output(id)
+                        .ok_or(VerifierError::MissingOpeningClaim { id: (*id).into() })
+                },
+                |id| {
+                    challenges
+                        .resolve_challenge(id)
+                        .ok_or(VerifierError::MissingStageClaimChallenge { id: (*id).into() })
+                },
+                |id| {
+                    let JoltDerivedId::RamReadWrite(public_id) = id else {
+                        return Err(VerifierError::MissingStageClaimDerived { id: (*id).into() });
+                    };
+                    self.public_value(*public_id, r_address, eq_cycle)
+                },
+            )
     }
 
     fn derive_output_term(
@@ -276,7 +278,7 @@ mod tests {
         let challenges = RamReadWriteChallenges { gamma: fr(13) };
         let expected = relation
             .symbolic()
-            .output_expression::<Fr>()
+            .factored_output_expression::<Fr>()
             .try_evaluate(
                 |id| Ok::<_, VerifierError>(output_values.resolve_output(id).unwrap()),
                 |id| Ok(challenges.resolve_challenge(id).unwrap()),

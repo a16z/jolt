@@ -57,9 +57,11 @@
 //! | `r1cs` | R1CS lowering for sumcheck verifier equations (`r1cs` feature) |
 //! | [`schedule`] | [`DegreeSchedule`] defines the public degree bound of each round |
 //! | [`round_proof`] | [`RoundMessage`] and [`ClearRound`] traits |
+//! | [`schedule`] | [`DegreeSchedule`] — a batch's public per-round degree bounds |
 //! | [`single`] | `prove_single` and [`verify_single`] — one unbatched instance, compressed or eq-factored |
 //! | [`committed`] | Commitment-backed round messages |
 //! | [`error`] | [`SumcheckError`] variants |
+//! | [`masked`] | [`receive_masked_rounds`] — fixed-width masked rounds validated for schedule and wire width and recorded for residual lowering |
 //!
 //! # Public API
 //!
@@ -126,6 +128,7 @@ pub mod claim;
 pub mod committed;
 pub mod domain;
 pub mod error;
+pub mod masked;
 pub mod padding;
 mod pow;
 pub mod proof;
@@ -161,6 +164,7 @@ pub use domain::{
     BooleanHypercube, CenteredIntegerDomain, EqFactoredRound, SumcheckDomain, SumcheckDomainSpec,
 };
 pub use error::{RoundTarget, SumcheckError};
+pub use masked::{receive_masked_rounds, BatchedMaskedRounds, MaskedRound, PadSlots, RoundWire};
 pub use padding::{ConstantTail, PaddingError};
 #[cfg(feature = "prover")]
 pub use pow::grind_round;
@@ -170,10 +174,10 @@ pub use proof::{ClearProof, ClearSumcheckProof, CompressedSumcheckProof, Sumchec
 pub use prover::prove_uniskip_committed;
 #[cfg(feature = "prover")]
 pub use prover::{
-    prove_batch, prove_batch_with_groups, prove_uniskip_clear, FinishWork, GroupMemberInput,
-    GroupedRounds, ProveRounds, ProvedBatch, ProvedUniskip, ProvedUniskipCommitted, RoundGroup,
-    RoundGroupKey, RoundGroupMember, RoundLabels, RoundMember, RoundScheduler, RoundWork,
-    SequentialRounds,
+    check_uniskip_round, prove_batch, prove_batch_with_groups, prove_uniskip_clear, FinishWork,
+    GroupMemberInput, GroupedRounds, ProveRounds, ProvedBatch, ProvedUniskip,
+    ProvedUniskipCommitted, RoundGroup, RoundGroupKey, RoundGroupMember, RoundLabels, RoundMember,
+    RoundScheduler, RoundWork, SequentialRounds,
 };
 #[cfg(feature = "r1cs")]
 pub use r1cs::{
@@ -184,7 +188,10 @@ pub use r1cs::{
 #[cfg(all(feature = "committed", feature = "prover"))]
 pub use recorder::CommittedSumcheckRecorder;
 pub use recorder::{ClearSumcheckRecorder, RecordedSumcheck, SumcheckRecorder};
-pub use round_proof::{append_compressed_round, ClearRound, RoundEncoding, RoundMessage};
+pub use round_proof::{
+    append_compressed_round, compressed_wire, padded_coefficients, ClearRound, RoundEncoding,
+    RoundMessage,
+};
 pub use schedule::{DegreeSchedule, MemberDegrees};
 #[cfg(feature = "prover")]
 pub use single::{prove_single, prove_single_with, ClearProverRounds, ProverRoundChannel};

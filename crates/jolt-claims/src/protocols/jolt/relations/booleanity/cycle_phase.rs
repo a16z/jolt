@@ -1,3 +1,4 @@
+use jolt_claim_expr::impl_flat_output_expression;
 use jolt_field::Ring;
 
 use super::monolith::{BooleanityInputClaims, BooleanityOutputClaims};
@@ -5,7 +6,7 @@ use crate::opening;
 use crate::protocols::jolt::geometry::booleanity::{
     booleanity_address_phase_opening, booleanity_cycle_output, BooleanityDimensions,
 };
-use crate::protocols::jolt::{BooleanityChallenge, JoltExpr, JoltRelationId};
+use crate::protocols::jolt::{BooleanityChallenge, JoltExpr, JoltFactoredExpr, JoltRelationId};
 use crate::{SumcheckChallenges, SymbolicSumcheck};
 
 /// Fiat-Shamir challenge drawn by the cycle-phase split of the booleanity
@@ -56,7 +57,9 @@ impl SymbolicSumcheck for BooleanityCyclePhase {
         opening(booleanity_address_phase_opening())
     }
 
-    fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
+    impl_flat_output_expression!();
+
+    fn factored_output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
         booleanity_cycle_output(self.shape)
     }
 }

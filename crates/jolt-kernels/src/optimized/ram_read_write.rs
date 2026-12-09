@@ -891,7 +891,7 @@ mod tests {
         let ra: Vec<Fr> = witness.oracle_table(ram_ra().polynomial_id()).unwrap();
         let val: Vec<Fr> = witness.oracle_table(ram_val().polynomial_id()).unwrap();
         let inc: Vec<Fr> = witness.oracle_table(ram_inc().polynomial_id()).unwrap();
-        let expression = relation.symbolic().output_expression::<Fr>();
+        let expression = relation.symbolic().factored_output_expression::<Fr>();
         let mut claim = Fr::from_u64(0);
         for k in 0..1usize << relation.ram_log_k() {
             for (j, &eq_j) in eq.iter().enumerate() {

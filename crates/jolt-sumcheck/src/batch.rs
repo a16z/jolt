@@ -33,7 +33,8 @@ pub struct BatchMember<F> {
 }
 
 /// The computed head of a batched sumcheck: the present members (declaration
-/// order), the combined claim, and the batch dimensions.
+/// order), the combined claim, and the batch's degree schedule, whose length
+/// is the batch's round count.
 ///
 /// # Construction
 ///
@@ -44,7 +45,7 @@ pub struct BatchMember<F> {
 ///
 /// # Padding rules
 ///
-/// Write `n = max_num_vars` and `W = [offset, offset + rounds)` for a member's
+/// Write `n = max_num_vars()` and `W = [offset, offset + rounds)` for a member's
 /// active window. The field selects the rule: invertible `F::from_u64(2)` gives
 /// constant extension; otherwise the summand is zero-extended.
 ///
@@ -148,7 +149,7 @@ impl<F: Field> BatchPrelude<F> {
         let max_num_vars = degrees.num_rounds();
         let max_degree = degrees.max_degree();
         validate_batch_dimensions(&members, max_num_vars, max_degree)?;
-        degrees.validate()?;
+        degrees.validate_bounds()?;
         Ok(Self::with_degrees(
             members,
             max_num_vars,
@@ -185,6 +186,11 @@ impl<F: Field> BatchPrelude<F> {
         &self.degrees
     }
 
+    /// The batch's round count.
+    pub fn max_num_vars(&self) -> usize {
+        self.degrees.num_rounds()
+    }
+
     /// Returns `λ` such that an honest member's final claim is `λ * g(r_W)`.
     /// A verifier must check its reduced value against
     /// `Σ_i coefficient_i * member_output_scale(i, r) * g_i(r_W)` using the
@@ -210,9 +216,9 @@ impl<F: Field> BatchPrelude<F> {
                     member,
                     members: self.members.len(),
                 })?;
-        if challenges.len() != self.max_num_vars {
+        if challenges.len() != self.max_num_vars() {
             return Err(SumcheckError::WrongNumberOfRounds {
-                expected: self.max_num_vars,
+                expected: self.max_num_vars(),
                 got: challenges.len(),
             });
         }
@@ -233,7 +239,7 @@ impl<F: Field> BatchPrelude<F> {
                 scheduled_degree,
             });
         }
-        self.degrees.validate()
+        self.degrees.validate_bounds()
     }
 }
 
@@ -310,12 +316,48 @@ fn validate_member_windows<F: Field>(
     Ok(())
 }
 
+/// The tail-aligned offset `max_num_vars - num_vars` of a member with
+/// `num_vars` rounds in a batch of `max_num_vars` rounds, `total` of which
+/// were recorded. The one owner of a batch's member windows, with
+/// [`instance_window`].
+pub(crate) fn tail_offset<F: Field>(
+    max_num_vars: usize,
+    num_vars: usize,
+    total: usize,
+) -> Result<usize, SumcheckError<F>> {
+    max_num_vars
+        .checked_sub(num_vars)
+        .ok_or(SumcheckError::BatchedPointOutOfRange {
+            offset: 0,
+            num_vars,
+            total,
+        })
+}
+
+/// The `num_vars` recorded rounds starting at `offset`.
+pub(crate) fn instance_window<F: Field, R>(
+    rounds: &[R],
+    offset: usize,
+    num_vars: usize,
+) -> Result<&[R], SumcheckError<F>> {
+    let end = offset
+        .checked_add(num_vars)
+        .ok_or(SumcheckError::BatchedPointRangeOverflow { offset, num_vars })?;
+    rounds
+        .get(offset..end)
+        .ok_or(SumcheckError::BatchedPointOutOfRange {
+            offset,
+            num_vars,
+            total: rounds.len(),
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use jolt_field::{Prime64Offset59, Ring};
 
     use super::{BatchMember, BatchPrelude};
-    use crate::SumcheckError;
+    use crate::{DegreeSchedule, SumcheckError};
 
     type F = Prime64Offset59;
 
@@ -343,7 +385,7 @@ mod tests {
     #[test]
     fn checked_constructor_rejects_rounds_larger_than_batch() {
         assert!(matches!(
-            BatchPrelude::try_new(vec![member(3, 0)], 2, 1),
+            BatchPrelude::try_new_scheduled(vec![member(3, 0)], DegreeSchedule::uniform(2, 1)),
             Err(SumcheckError::BatchMemberRoundsOutOfRange {
                 member: 0,
                 rounds: 3,
@@ -355,7 +397,10 @@ mod tests {
     #[test]
     fn checked_constructor_rejects_window_overflow() {
         assert!(matches!(
-            BatchPrelude::try_new(vec![member(1, usize::MAX)], 2, 1),
+            BatchPrelude::try_new_scheduled(
+                vec![member(1, usize::MAX)],
+                DegreeSchedule::uniform(2, 1)
+            ),
             Err(SumcheckError::BatchMemberWindowOverflow {
                 member: 0,
                 offset: usize::MAX,
@@ -367,7 +412,7 @@ mod tests {
     #[test]
     fn checked_constructor_rejects_window_outside_batch() {
         assert!(matches!(
-            BatchPrelude::try_new(vec![member(2, 1)], 2, 1),
+            BatchPrelude::try_new_scheduled(vec![member(2, 1)], DegreeSchedule::uniform(2, 1)),
             Err(SumcheckError::BatchMemberWindowOutOfRange {
                 member: 0,
                 offset: 1,
@@ -380,7 +425,10 @@ mod tests {
     #[test]
     fn checked_constructor_rejects_degree_overflow() {
         assert!(matches!(
-            BatchPrelude::<F>::try_new(Vec::new(), 0, usize::MAX),
+            BatchPrelude::<F>::try_new_scheduled(
+                Vec::new(),
+                DegreeSchedule::uniform(1, usize::MAX)
+            ),
             Err(SumcheckError::DegreeOverflow { degree: usize::MAX })
         ));
     }

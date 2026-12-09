@@ -1,9 +1,10 @@
+use jolt_claim_expr::impl_flat_output_expression;
 use jolt_riscv::InstructionFlags;
 use serde::{Deserialize, Serialize};
 
 use crate::protocols::jolt::geometry::instruction::INPUT_VIRTUALIZATION_DEGREE;
 use crate::protocols::jolt::{
-    InstructionInputChallenge, InstructionInputPublic, JoltExpr, JoltRelationId,
+    InstructionInputChallenge, InstructionInputPublic, JoltExpr, JoltFactoredExpr, JoltRelationId,
     JoltVirtualPolynomial, TraceDimensions, UnbatchedClaim, UnbatchedClaimExpr, UnbatchedRelation,
 };
 use crate::SymbolicSumcheck;
@@ -138,7 +139,9 @@ impl SymbolicSumcheck for InputVirtualization {
         Self::unbatched_relation().folded_input()
     }
 
-    fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
+    impl_flat_output_expression!();
+
+    fn factored_output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
         Self::unbatched_relation().folded_output()
     }
 }

@@ -1,3 +1,4 @@
+use jolt_claim_expr::impl_flat_output_expression;
 use jolt_field::Ring;
 use serde::{Deserialize, Serialize};
 
@@ -5,11 +6,13 @@ use crate::protocols::jolt::geometry::ram::{
     ram_ra, ram_ra_claim_reduction, ram_ra_raf_evaluation, ram_ra_val_check,
 };
 use crate::protocols::jolt::{
-    JoltExpr, JoltRelationId, RamRaClaimReductionChallenge, RamRaClaimReductionPublic,
-    TraceDimensions,
+    JoltExpr, JoltFactoredExpr, JoltRelationId, RamRaClaimReductionChallenge,
+    RamRaClaimReductionPublic, TraceDimensions,
 };
 use crate::SymbolicSumcheck;
-use crate::{challenge, derived, opening, InputClaims, OutputClaims, SumcheckChallenges};
+use crate::{
+    challenge, derived, opening, FactoredExpr, InputClaims, OutputClaims, SumcheckChallenges,
+};
 
 /// Produced RAM-RA reduced opening, generic over the opening cell (`F` for the
 /// serialized wire value, `Vec<F>` for the derived opening point).
@@ -87,11 +90,15 @@ impl SymbolicSumcheck for RaClaimReduction {
             + gamma.clone().pow(2) * opening(ram_ra_val_check())
     }
 
-    fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
+    impl_flat_output_expression!();
+
+    fn factored_output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
         let gamma = challenge(RamRaClaimReductionChallenge::Gamma);
-        (derived(RamRaClaimReductionPublic::EqCycleRaf)
-            + gamma.clone() * derived(RamRaClaimReductionPublic::EqCycleReadWrite)
-            + gamma.pow(2) * derived(RamRaClaimReductionPublic::EqCycleValCheck))
-            * opening(ram_ra_claim_reduction())
+        FactoredExpr::product(vec![
+            derived(RamRaClaimReductionPublic::EqCycleRaf)
+                + gamma.clone() * derived(RamRaClaimReductionPublic::EqCycleReadWrite)
+                + gamma.pow(2) * derived(RamRaClaimReductionPublic::EqCycleValCheck),
+            opening(ram_ra_claim_reduction()),
+        ])
     }
 }

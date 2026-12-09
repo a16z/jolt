@@ -23,6 +23,8 @@
 //! disjointness check on the public bytecode re-verifies this per row at
 //! preprocessing.
 
+use crate::FactoredExpr;
+use jolt_claim_expr::impl_flat_output_expression;
 use jolt_field::{JoltField, Ring};
 use serde::{Deserialize, Serialize};
 
@@ -40,7 +42,7 @@ use crate::protocols::jolt::relations::bytecode::{
 };
 use crate::protocols::jolt::relations::claim_reductions::increments::IncClaimReductionInputClaims;
 use crate::protocols::jolt::{
-    JoltChallengeId, JoltDerivedId, JoltExpr, JoltOpeningId, JoltRelationId,
+    JoltChallengeId, JoltDerivedId, JoltExpr, JoltFactoredExpr, JoltOpeningId, JoltRelationId,
 };
 use crate::{opening, InputClaims, OutputClaims, SymbolicSumcheck};
 
@@ -113,15 +115,17 @@ impl SymbolicSumcheck for LatticeReadRafAddressPhase {
     }
 
     fn degree(&self) -> usize {
-        self.shape.num_committed_ra_polys() + 1
+        2
     }
 
     fn input_expression<F: Ring>(&self) -> JoltExpr<F> {
         read_raf_address_input_fold(fused_inc_stage_claims())
     }
 
-    fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
-        opening(bytecode_read_raf_address_phase_opening())
+    impl_flat_output_expression!();
+
+    fn factored_output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
+        FactoredExpr::product(vec![opening(bytecode_read_raf_address_phase_opening())])
     }
 }
 
@@ -178,7 +182,9 @@ impl SymbolicSumcheck for LatticeReadRafCyclePhase {
         opening(bytecode_read_raf_address_phase_opening())
     }
 
-    fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
+    impl_flat_output_expression!();
+
+    fn factored_output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
         read_raf_cycle_output_lattice(self.shape)
     }
 }
@@ -220,7 +226,9 @@ impl SymbolicSumcheck for LatticeReadRafCyclePhaseCommitted {
         opening(bytecode_read_raf_address_phase_opening())
     }
 
-    fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
+    impl_flat_output_expression!();
+
+    fn factored_output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
         read_raf_cycle_output_committed_lattice(self.shape)
     }
 }
