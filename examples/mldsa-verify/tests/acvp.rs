@@ -169,7 +169,7 @@ fn assert_native(vectors: &[Vector]) {
 #[test]
 fn acvp_subsets_native() {
     let vectors = subsets();
-    assert_eq!(vectors.len(), 66 + 12);
+    assert_eq!(vectors.len(), 20 + 12);
     assert_native(&vectors);
 }
 

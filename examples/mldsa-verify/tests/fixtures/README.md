@@ -9,14 +9,14 @@ test's `sk`, `rnd` and `deferred` fields removed:
 | `acvp-ml-dsa-sigver.json` | `ML-DSA-sigVer-FIPS204/internalProjection.json` | `4854f7925098fab1a5d934ad9d18c7173588257fded326749977630d5fe9173a` |
 | `acvp-ml-dsa-siggen-prehash.json` | `ML-DSA-sigGen-FIPS204/internalProjection.json` | `ba88872cab864233a00a440bd8702fc6592ab28c46f556d608c82e36a6b0d3b6` |
 
-The sigVer subset keeps, for every parameter set and every interface (external
-pure, external pre-hash, internal, internal with external mu), the smallest
-test of each `reason` (valid, modified message, modified `z`, modified hint,
-modified commitment), plus the smallest pre-hash test of each `hashAlg`: 66 of
-180 tests. sigVer has only three valid pre-hash tests per parameter set, so a
-wrong digest or OID for most hash functions would still reject every invalid
-vector; the sigGen subset adds one valid pre-hash signature per `hashAlg`,
-rotating over the parameter sets: 12 of 360 tests.
+The sigVer subset keeps one test per interface (external pure, external
+pre-hash, internal, internal with external mu) and `reason` (valid, modified
+message, modified `z`, modified hint, modified commitment), the smallest of its
+parameter set, which rotates so that every reason is tested at every parameter
+set: 20 of 180 tests. sigVer has only three valid pre-hash tests per parameter
+set, so a wrong digest or OID for most hash functions would still reject every
+invalid vector; the sigGen subset adds the smallest valid pre-hash signature of
+each `hashAlg`: 12 of 360 tests.
 
 `tests/acvp.rs` also runs both full files:
 
