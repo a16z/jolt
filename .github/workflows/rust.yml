@@ -142,6 +142,12 @@ jobs:
       # that no workspace consumer enables together, so lint them all here.
       - name: cargo clippy -p jolt-transcript --all-features
         run: cargo clippy -p jolt-transcript --all-targets --all-features
+      # No workspace consumer enables jolt-dory's BLS12-381 instance, so lint it
+      # next to BN254 and on its own (the build without ark-bn254).
+      - name: cargo clippy -p jolt-dory --features bls12-381
+        run: |
+          cargo clippy -p jolt-dory --all-targets --features bls12-381
+          cargo clippy -p jolt-dory --all-targets --no-default-features --features bls12-381,parallel
       # --all-features also selects Keccak-256 digests and every sponge; lint the
       # default sponge with the nonce search on its own.
       - name: cargo clippy -p jolt-transcript --features bn254,solinas,binary,prover-grinding
@@ -1099,6 +1105,9 @@ jobs:
           cargo nextest run -p jolt-crypto --features bls12-381 --cargo-quiet
           cargo nextest run -p jolt-crypto --no-default-features --features bls12-381 --cargo-quiet
           cargo nextest run -p jolt-crypto --no-default-features --features bls12-381,parallel --cargo-quiet
+      - name: Test jolt-dory with bls12-381
+        if: matrix.shard == 1
+        run: cargo nextest run -p jolt-dory --features bls12-381 --cargo-quiet
       - name: Test jolt-sumcheck with committed proofs
         if: matrix.shard == 0
         run: cargo nextest run -p jolt-sumcheck --features committed,prover --cargo-quiet
