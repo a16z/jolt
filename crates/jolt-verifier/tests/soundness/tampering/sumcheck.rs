@@ -308,7 +308,7 @@ fn real_advice_case() -> VerifierFixtureCase {
     crate::support::verifier_fixtures::standard_advice_consumer_case()
 }
 
-// Field-inline verification currently requires full public bytecode.
+// This Dory fixture requires the ordinary instruction profile.
 #[cfg(all(
     feature = "prover-fixtures",
     not(feature = "zk"),
@@ -792,7 +792,12 @@ fn mutate_compressed_round(
     let Some(round) = proof.round_polynomials.get_mut(round_index) else {
         panic!("converted verifier fixture is missing expected compressed round {round_index}");
     };
-    *round = CompressedPoly::new(vec![Fr::from_u64(round_index as u64 + 1)]);
+    let mut coefficients = round.coeffs_except_linear_term().to_vec();
+    let Some(constant) = coefficients.first_mut() else {
+        panic!("converted verifier fixture must contain a compressed round's constant term");
+    };
+    *constant += Fr::from_u64(round_index as u64 + 1);
+    *round = CompressedPoly::new(coefficients);
 }
 
 #[cfg(all(feature = "prover-fixtures", not(feature = "zk")))]
@@ -885,7 +890,7 @@ fn stage2_formula_output_openings() -> Vec<(&'static str, JoltOpeningId)> {
         [
             spartan::left_instruction_input_product(),
             spartan::right_instruction_input_product(),
-            spartan::jump_flag_product(),
+            spartan::is_noop_product(),
             spartan::lookup_output_product(),
             spartan::branch_flag_product(),
             spartan::next_is_noop_product(),

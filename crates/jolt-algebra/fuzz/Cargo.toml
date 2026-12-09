@@ -63,10 +63,41 @@ pr-seconds = 30
 daily-seconds = 600
 weekly-seconds = 1500
 
+[package.metadata.jolt-fuzz.targets.bls12_381_field_arith]
+focus = "correctness"
+pr-seconds = 30
+daily-seconds = 600
+weekly-seconds = 1500
+
+[package.metadata.jolt-fuzz.targets.bls12_381_from_bytes]
+focus = "defensive"
+pr-seconds = 15
+daily-seconds = 300
+weekly-seconds = 900
+
+[package.metadata.jolt-fuzz.targets.bls12_381_signed_accumulator_diff]
+focus = "correctness"
+pr-seconds = 30
+daily-seconds = 600
+weekly-seconds = 1500
+
+[package.metadata.jolt-fuzz.targets.bls12_381_wide_accumulator_fmadd]
+focus = "correctness"
+pr-seconds = 30
+daily-seconds = 600
+weekly-seconds = 1500
+
+[package.metadata.jolt-fuzz.targets.bls12_381_wide_accumulator_merge]
+focus = "correctness"
+pr-seconds = 30
+daily-seconds = 600
+weekly-seconds = 1500
+
 [dependencies]
 libfuzzer-sys = "0.4"
 jolt-algebra = { path = "..", default-features = false, features = [
   "bn254",
+  "bls12-381",
   "fuzzing",
   "solinas",
 ] }
@@ -134,4 +165,39 @@ name = "fp64_scalar_differential"
 path = "fuzz_targets/fp64_scalar_differential.rs"
 doc = false
 test = false
+bench = false
+
+[[bin]]
+name = "bls12_381_field_arith"
+path = "fuzz_targets/bls12_381_field_arith.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bls12_381_from_bytes"
+path = "fuzz_targets/bls12_381_from_bytes.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bls12_381_signed_accumulator_diff"
+path = "fuzz_targets/bls12_381_signed_accumulator_diff.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bls12_381_wide_accumulator_fmadd"
+path = "fuzz_targets/bls12_381_wide_accumulator_fmadd.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bls12_381_wide_accumulator_merge"
+path = "fuzz_targets/bls12_381_wide_accumulator_merge.rs"
+test = false
+doc = false
 bench = false

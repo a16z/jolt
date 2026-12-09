@@ -2,12 +2,17 @@
 //!
 //! Table cases check native expected output and the halt that ends the run,
 //! prove with the optimized backend, and verify through the public verifier
-//! API. Field-inline builds select the active field-ops and field-limbs cases
+//! API, which must also reject each proof under the opposite panic claim.
+//! Field-inline builds select the active field-ops and field-limbs cases
 //! and the inactive muldiv case; ordinary builds select the general guest
 //! table. Both tables also prove `exact_domain`, a run that fills its padded
-//! domain with no padding row, and `panic_halt`, a guest panic proved with
-//! `panic = true`. Akita builds also prove `fibonacci_ring_512` and assert the
-//! ring dimension of its trace commitment. Specialized suites retain tampering,
+//! domain with no padding row, `panic_halt`, a guest panic proved with
+//! `panic = true`, and `ram_padding`, loads and stores in the I/O gap and the
+//! heap padding. The general table also proves `exit_zero` and `exit_one`
+//! (every exit code halts at `ebreak`, so both prove with `panic = true`) and
+//! `protected_rewrite`, same-value stores to write-protected words. Akita
+//! builds also prove `fibonacci_ring_512` and assert the ring dimension of its
+//! trace commitment. Specialized suites retain tampering,
 //! reference-backend parity, committed programs, and other mode-specific checks.
 
 #[cfg(feature = "prover-fixtures")]
@@ -43,9 +48,31 @@ mod matrix {
     #[cfg(feature = "field-inline")]
     use jolt_host::field_inline::canonical_limbs;
 
+    use common::constants::RAM_START_ADDRESS;
+    use common::jolt_device::{JoltDevice, MemoryConfig, MemoryLayout};
     use jolt_kernels::optimized::StreamingFamilies;
 
     use crate::support::GuestCase;
+
+    /// Checks that `verify` rejects the proof under the opposite panic claim.
+    /// The claim is part of the statement, so the flip diverges the transcript
+    /// before stage 1: this pins statement binding, not lane 3, which
+    /// `engine_twins.rs` `halting::lane_three_binds_the_claimed_panic_bit`
+    /// isolates in the base build.
+    fn assert_rejects_the_opposite_panic_claim<E>(
+        public_io: &JoltDevice,
+        verify: impl FnOnce(&JoltDevice) -> Result<(), E>,
+    ) {
+        let flipped = JoltDevice {
+            panic: !public_io.panic,
+            ..public_io.clone()
+        };
+        assert!(
+            verify(&flipped).is_err(),
+            "the proof also verifies with panic = {}",
+            flipped.panic
+        );
+    }
 
     #[cfg(not(feature = "field-inline"))]
     fn encode<T: Serialize>(value: &T) -> Vec<u8> {
@@ -205,6 +232,72 @@ mod matrix {
         }
     }
 
+    /// The memory-ops guest's `ram_padding` entry at the first I/O-gap word,
+    /// the first heap-padding word and the last word of the admitted RAM
+    /// domain of the layout the harness builds the guest with.
+    fn ram_padding() -> GuestCase {
+        let probe = GuestCase {
+            func: Some("ram_padding"),
+            ..GuestCase::new("memory-ops-guest")
+        };
+        let (_, _, program_size, _) = crate::support::program(&probe).decode();
+        let layout = MemoryLayout::try_new(&MemoryConfig {
+            program_size: Some(program_size),
+            ..MemoryConfig::default()
+        })
+        .expect("the guest's memory layout");
+        let ram_end = RAM_START_ADDRESS + layout.ram_size().expect("the admitted RAM domain");
+        assert!(layout.io_end < RAM_START_ADDRESS && layout.heap_end < ram_end);
+        let addresses = [layout.io_end, layout.heap_end, ram_end - 8];
+        let loads: [[u64; 3]; 3] = std::array::from_fn(|i| {
+            let stored = 0x0123_4567_89ab_cdef ^ i as u64;
+            [0, stored, (stored & 0x00ff_ffff_ffff_ffff) | (0xa5 << 56)]
+        });
+        GuestCase {
+            inputs: postcard::to_stdvec(&addresses).expect("serialize the addresses"),
+            expected_output: Some(postcard::to_stdvec(&loads).expect("serialize the loads")),
+            ..probe
+        }
+    }
+
+    /// The memory-ops guest's `exit_halt` entry: `jolt::runtime::exit(code)`
+    /// ends the run at `ebreak` for every code, so even `exit(0)` proves with
+    /// `panic = true` and no output.
+    #[cfg(not(feature = "field-inline"))]
+    fn exit_halt(code: i32) -> GuestCase {
+        GuestCase {
+            func: Some("exit_halt"),
+            inputs: postcard::to_stdvec(&code).expect("serialize the exit code"),
+            expected_output: Some(Vec::new()),
+            panics: true,
+            ..GuestCase::new("memory-ops-guest")
+        }
+    }
+
+    /// The memory-ops guest's `protected_rewrite` entry: it stores the value
+    /// already held by the first input word, the first stack-canary word and
+    /// a code word back to each, which write protection admits because no
+    /// protected word changes.
+    #[cfg(not(feature = "field-inline"))]
+    fn protected_rewrite() -> GuestCase {
+        let probe = GuestCase {
+            func: Some("protected_rewrite"),
+            ..GuestCase::new("memory-ops-guest")
+        };
+        let (_, _, program_size, _) = crate::support::program(&probe).decode();
+        let layout = MemoryLayout::try_new(&MemoryConfig {
+            program_size: Some(program_size),
+            ..MemoryConfig::default()
+        })
+        .expect("the guest's memory layout");
+        GuestCase {
+            inputs: postcard::to_stdvec(&[layout.input_start, layout.stack_end])
+                .expect("serialize the addresses"),
+            expected_output: Some(encode(&3u8)),
+            ..probe
+        }
+    }
+
     /// The fibonacci guest's `fib(n)`, with the wrapping `u128` additions of
     /// its release build.
     #[cfg(feature = "akita")]
@@ -242,6 +335,9 @@ mod matrix {
                 };
                 exact_domain => super::exact_domain();
                 panic_halt => super::panic_halt();
+                exit_zero => super::exit_halt(0);
+                exit_one => super::exit_halt(1);
+                protected_rewrite => super::protected_rewrite();
                 fibonacci => GuestCase {
                     inputs: encode(&100u32),
                     expected_output: Some(encode(&354_224_848_179_261_915_075u128)),
@@ -252,12 +348,7 @@ mod matrix {
                     expected_output: Some(encode(&memory_ops_reference())),
                     ..GuestCase::new("memory-ops-guest")
                 };
-                // Stores the last byte below the linker's `__heap_end`.
-                heap_top => GuestCase {
-                    func: Some("heap_top"),
-                    expected_output: Some(encode(&0xa523_4567_89ab_cdef_u64)),
-                    ..GuestCase::new("memory-ops-guest")
-                };
+                ram_padding => super::ram_padding();
                 // 127 bytes: one full block through the initial compression,
                 // then a 63-byte tail that needs the two-block padding, so both
                 // SHA-256 inline instructions run.
@@ -362,6 +453,7 @@ mod matrix {
                 field_ops => crate::support::field_inline::field_ops();
                 exact_domain => super::exact_domain();
                 panic_halt => super::panic_halt();
+                ram_padding => super::ram_padding();
                 field_limbs => super::field_limbs();
                 muldiv => crate::support::field_inline::muldiv();
             }
@@ -474,9 +566,104 @@ mod matrix {
         );
     }
 
+    #[cfg(all(feature = "akita", feature = "field-inline"))]
+    mod akita_committed {
+        use super::Field;
+        use crate::support::field_inline::akita::ProveOutput;
+        use crate::support::{field_inline, GuestCase};
+        use jolt_akita::AkitaChunkProfile;
+        use jolt_field::Ring;
+        use jolt_prover::JoltBackend;
+        use jolt_verifier::proof::JoltProofClaims;
+        use serde::{de::DeserializeOwned, Serialize};
+
+        fn transport<T: Serialize + DeserializeOwned>(value: &T) -> T {
+            let bytes = bincode::serde::encode_to_vec(value, bincode::config::standard())
+                .expect("encode artifact");
+            let (result, consumed) =
+                bincode::serde::decode_from_slice(&bytes, bincode::config::standard())
+                    .expect("decode artifact");
+            assert_eq!(consumed, bytes.len());
+            result
+        }
+
+        fn verify_guest(case: GuestCase, profile: AkitaChunkProfile) -> ProveOutput {
+            let (mut output, ()) = field_inline::akita::prove(
+                &case,
+                Some(profile),
+                JoltBackend::optimized(),
+                |_, _, _| (),
+            );
+            output.verifier_preprocessing = transport(&output.verifier_preprocessing);
+            assert!(output.verifier_preprocessing.program.committed().is_some());
+            output.proof = transport(&output.proof);
+            output
+                .verify(&output.public_io, &output.proof)
+                .expect("verify transported committed field-inline proof");
+            super::assert_rejects_the_opposite_panic_claim(&output.public_io, |public_io| {
+                output.verify(public_io, &output.proof)
+            });
+            output
+        }
+
+        #[test]
+        fn field_ops() {
+            let output = verify_guest(field_inline::field_ops(), AkitaChunkProfile::new(1, 0));
+            let cases: [fn(&mut Vec<Field>); 6] = [
+                |values| values[5] += Field::from_u64(1),
+                |values| values[6] += Field::from_u64(1),
+                |values| values[7] += Field::from_u64(1),
+                |values| values.swap(6, 7),
+                |values| values.truncate(7),
+                |values| values.push(Field::from_u64(0)),
+            ];
+            for change in cases {
+                let mut proof = output.proof.clone();
+                let JoltProofClaims::Clear(claims) = &mut proof.claims else {
+                    unreachable!("Akita proofs carry clear claims");
+                };
+                let values = &mut claims.stage6a.bytecode_read_raf.val_stages;
+                assert_eq!(values.len(), 8);
+                change(values);
+                assert!(output.verify(&output.public_io, &proof).is_err());
+            }
+        }
+
+        #[test]
+        fn field_limbs() {
+            let _ = verify_guest(super::field_limbs(), AkitaChunkProfile::new(1, 0));
+        }
+
+        #[test]
+        fn muldiv() {
+            let output = verify_guest(field_inline::muldiv(), AkitaChunkProfile::new(1, 0));
+            let JoltProofClaims::Clear(claims) = &output.proof.claims else {
+                unreachable!("Akita proofs carry clear claims");
+            };
+            assert_eq!(
+                &claims.stage6a.bytecode_read_raf.val_stages[6..],
+                &[Field::from_u64(0); 2]
+            );
+        }
+
+        #[test]
+        fn field_ops_with_advice() {
+            for (untrusted, trusted) in [(true, false), (false, true), (true, true)] {
+                let mut guest = field_inline::field_ops();
+                if untrusted {
+                    guest.untrusted_advice = vec![7];
+                }
+                if trusted {
+                    guest.trusted_advice = vec![11];
+                }
+                let _ = verify_guest(guest, AkitaChunkProfile::new(8, 2));
+            }
+        }
+    }
     #[cfg(all(not(feature = "akita"), not(feature = "field-inline")))]
     mod mode {
         use super::StreamingFamilies;
+        use common::jolt_device::JoltDevice;
         use jolt_crypto::{Bn254G1, Pedersen};
         use jolt_dory::DoryScheme;
         use jolt_field::Fr;
@@ -555,13 +742,16 @@ mod matrix {
                 &public_io,
             )
             .expect("Dory proof");
-            jolt_verifier::verify::<Fr, DoryScheme, Pedersen<Bn254G1>, VerifierState<'_, Keccak>>(
-                &preprocessing.verifier,
-                &public_io,
-                &proof,
-                trusted.as_ref().map(|advice| &advice.commitment),
-            )
-            .expect("Dory proof must verify");
+            let verify = |public_io: &JoltDevice| {
+                jolt_verifier::verify::<Fr, DoryScheme, Pedersen<Bn254G1>, VerifierState<'_, Keccak>>(
+                    &preprocessing.verifier,
+                    public_io,
+                    &proof,
+                    trusted.as_ref().map(|advice| &advice.commitment),
+                )
+            };
+            verify(&public_io).expect("Dory proof must verify");
+            super::assert_rejects_the_opposite_panic_claim(&public_io, verify);
             postcard::to_stdvec(&proof).expect("encode proof")
         }
     }
@@ -569,6 +759,7 @@ mod matrix {
     #[cfg(all(feature = "akita", not(feature = "field-inline")))]
     mod mode {
         use super::StreamingFamilies;
+        use common::jolt_device::JoltDevice;
         use jolt_akita::{AkitaChunkProfile, AkitaField, AkitaScheduleArtifacts, AkitaScheme};
         use jolt_prover::akita;
         use jolt_prover::akita::preprocessing::{self, AkitaVc};
@@ -664,13 +855,16 @@ mod matrix {
                 &public_io,
             )
             .expect("Akita proof");
-            jolt_verifier::verify::<AkitaField, AkitaScheme, AkitaVc, VerifierState<'_, Keccak>>(
-                &preprocessing.verifier,
-                &public_io,
-                &proof,
-                trusted.as_ref().map(|object| &object.commitment),
-            )
-            .expect("Akita proof must verify");
+            let verify = |public_io: &JoltDevice| {
+                jolt_verifier::verify::<AkitaField, AkitaScheme, AkitaVc, VerifierState<'_, Keccak>>(
+                    &preprocessing.verifier,
+                    public_io,
+                    &proof,
+                    trusted.as_ref().map(|object| &object.commitment),
+                )
+            };
+            verify(&public_io).expect("Akita proof must verify");
+            super::assert_rejects_the_opposite_panic_claim(&public_io, verify);
             if families != StreamingFamilies::default() {
                 preprocessing.pcs_setup = eager_setup;
                 let eager = akita::prove::<AkitaField, AkitaScheme, AkitaVc, ProverState<Keccak>>(
@@ -725,6 +919,9 @@ mod matrix {
                     dory::prove(case, JoltBackend::optimized().with_streaming(families));
                 dory::verify_full(&preprocessing, &public_io, &proof)
                     .expect("field-inline Dory proof must verify");
+                super::assert_rejects_the_opposite_panic_claim(&public_io, |public_io| {
+                    dory::verify_full(&preprocessing, public_io, &proof)
+                });
                 #[cfg(not(feature = "zk"))]
                 if families != StreamingFamilies::default() {
                     let (_, _, eager) = dory::prove(case, JoltBackend::optimized());
@@ -747,17 +944,18 @@ mod matrix {
         ) -> usize {
             let (output, ()) = akita::prove(
                 case,
+                None,
                 JoltBackend::optimized().with_streaming(families),
                 |_, _, _| (),
             );
-            akita::verify_full(
-                &output.verifier_preprocessing,
-                &output.public_io,
-                &output.proof,
-            )
-            .expect("field-inline Akita proof must verify");
+            output
+                .verify(&output.public_io, &output.proof)
+                .expect("field-inline Akita proof must verify");
+            super::assert_rejects_the_opposite_panic_claim(&output.public_io, |public_io| {
+                output.verify(public_io, &output.proof)
+            });
             if families != StreamingFamilies::default() {
-                let (eager, ()) = akita::prove(case, JoltBackend::optimized(), |_, _, _| ());
+                let (eager, ()) = akita::prove(case, None, JoltBackend::optimized(), |_, _, _| ());
                 assert_eq!(
                     postcard::to_stdvec(&output.proof).expect("encode streaming proof"),
                     postcard::to_stdvec(&eager.proof).expect("encode eager proof"),

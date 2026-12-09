@@ -32,7 +32,11 @@
 //! sumcheck. Their output expression is the batching-coefficient-weighted sum
 //! of component output expressions. This keeps the hidden claim relation in one
 //! place: the same formula metadata used by clear verification is what
-//! BlindFold lowers into R1CS.
+//! BlindFold lowers into R1CS. The power-of-two input scaling with an unscaled
+//! output is constant-extension padding, which requires 2 to be invertible in
+//! the field. Every stage's ZK path takes its batch consistency from the
+//! generated `verify_zk` (`jolt-verifier-derive`), which rejects a field of
+//! characteristic 2.
 //!
 //! Stage 8 contributes the final opening binding. The verifier has already
 //! formed the linear PCS batch, so the BlindFold statement adds one final
@@ -105,7 +109,7 @@ use jolt_claims::{
         RegistersReadWriteChallenge, RegistersReadWritePublic, RegistersValEvaluationPublic,
         SpartanOuterPublic, SpartanShiftChallenge, SpartanShiftPublic,
     },
-    Expr, OutputClaims, Source, SymbolicSumcheck, Term,
+    Expr, FactoredExpr, OutputClaims, Source, SymbolicSumcheck, Term,
 };
 use jolt_crypto::VectorCommitment;
 use jolt_field::JoltField;
@@ -376,7 +380,7 @@ where
 
 /// Lower one symbolic relation into its `(rounds, input, output)` batch tuple.
 /// Generic over the relation's id family: jolt and field-inline relations both
-/// lower through [`map_expr`] into the composite-id [`VerifierExpr`], so the
+/// use the composite-id [`VerifierExpr`] for BlindFold, so the
 /// hidden claim algebra is single-sourced from each family's symbolic
 /// expressions.
 fn relation_claim<F, S>(relation: &S) -> (usize, VerifierExpr<F>, VerifierExpr<F>)
@@ -390,7 +394,7 @@ where
     (
         relation.rounds(),
         map_expr(relation.input_expression::<F>()),
-        map_expr(relation.output_expression::<F>()),
+        map_output_expr(relation.output_expression::<F>()),
     )
 }
 
@@ -420,17 +424,34 @@ where
             .into_iter()
             .map(|term| Term {
                 coefficient: term.coefficient,
-                factors: term
-                    .factors
-                    .into_iter()
-                    .map(|source| match source {
-                        Source::Opening(id) => Source::Opening(id.into()),
-                        Source::Derived(id) => Source::Derived(id.into()),
-                        Source::Challenge(id) => Source::Derived(id.into()),
-                    })
-                    .collect(),
+                factors: term.factors.into_iter().map(map_source).collect(),
             })
             .collect(),
+    }
+}
+
+// BlindFoldStage stores flat Expr claims, which assert_claim_expr_eq lowers
+// monomial by monomial. Keep the expansion here at that boundary.
+fn map_output_expr<F, O, P, C>(expr: FactoredExpr<F, O, P, C>) -> VerifierExpr<F>
+where
+    F: JoltField,
+    O: Into<ComposedOpeningId>,
+    P: Into<VerifierPublicId>,
+    C: Into<VerifierPublicId>,
+{
+    expr.map_sources(map_source).expand()
+}
+
+fn map_source<O, P, C>(source: Source<O, P, C>) -> Source<ComposedOpeningId, VerifierPublicId>
+where
+    O: Into<ComposedOpeningId>,
+    P: Into<VerifierPublicId>,
+    C: Into<VerifierPublicId>,
+{
+    match source {
+        Source::Opening(id) => Source::Opening(id.into()),
+        Source::Derived(id) => Source::Derived(id.into()),
+        Source::Challenge(id) => Source::Derived(id.into()),
     }
 }
 
@@ -822,7 +843,7 @@ where
             return Err(crate::stages::stage6b::field_inline::committed_program_rejection());
             #[cfg(not(feature = "field-inline"))]
             {
-                let v = bytecode::read_raf_committed_public_values::<PCS::Field>(
+                let v = bytecode::read_raf_committed_public_values(
                     BytecodeReadRafCommittedEvaluationInputs {
                         r_address: &bytecode_r_address,
                         r_cycle: &bytecode_r_cycle,
@@ -833,9 +854,14 @@ where
                             stage4_cycle,
                             stage5_cycle,
                         ],
+                        extra_cycle_points: [],
                         entry_bytecode_index,
                     },
-                );
+                )
+                .map_err(|e| VerifierError::StageClaimPublicInputFailed {
+                    stage: JoltRelationId::BytecodeReadRaf,
+                    reason: e.to_string(),
+                })?;
                 for (index, stage_cycle_eq) in v.stage_cycle_eqs.iter().enumerate() {
                     values.public(
                         JoltDerivedId::from(BytecodeReadRafPublic::StageCycleEq(index)),

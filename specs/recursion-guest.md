@@ -215,9 +215,11 @@ With `--embed` the host also:
   tables once. Expression storage is reused when multiplying by a monomial,
   and opening ids are word-aligned.
 - **Outer-remainder opening set.** `expected_output_openings` reads the stage-1
-  remainder's openings off its two linear factors instead of expanding
-  `tau·Az·Bz` into thousands of terms; a test pins the result to the expanded
-  form.
+  remainder's openings off its factored `output_expression` instead of expanding
+  `tau·Az·Bz` into thousands of terms. A generic mock test compares
+  `expected_output_openings` against the expanded expression, and the
+  field-inline composed-relation test checks the 51 expected opening ids and
+  typed outputs directly.
 - **Transcript batching.** Sumcheck round coefficients and each batch of opening
   claims absorb as one labeled message (count plus big-endian values). This is
   a transcript format change for every proof.

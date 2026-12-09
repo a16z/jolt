@@ -1,3 +1,4 @@
+use crate::FactoredExpr;
 use jolt_field::Ring;
 use jolt_riscv::{CircuitFlags, InstructionFlags};
 use serde::{Deserialize, Serialize};
@@ -7,8 +8,8 @@ use crate::protocols::jolt::geometry::bytecode::{
     BytecodeReadRafDimensions, BYTECODE_STAGE_GAMMA_COUNTS,
 };
 use crate::protocols::jolt::{
-    BytecodeReadRafChallenge, JoltChallengeId, JoltDerivedId, JoltExpr, JoltOpeningId,
-    JoltRelationId,
+    BytecodeReadRafChallenge, JoltChallengeId, JoltDerivedId, JoltExpr, JoltFactoredExpr,
+    JoltOpeningId, JoltRelationId,
 };
 use crate::{opening, InputClaims, OutputClaims, SumcheckChallenges, SymbolicSumcheck};
 
@@ -70,6 +71,10 @@ pub struct BytecodeReadRafAddressPhaseInputClaims<C> {
     pub outer_is_first_in_sequence: C,
     #[opening(OpFlags(CircuitFlags::IsLastInSequence), from = SpartanOuter)]
     pub outer_is_last_in_sequence: C,
+    #[opening(OpFlags(CircuitFlags::Halt), from = SpartanOuter)]
+    pub outer_halt: C,
+    #[opening(OpFlags(CircuitFlags::HaltPanic), from = SpartanOuter)]
+    pub outer_halt_panic: C,
     #[cfg(feature = "field-inline")]
     #[opening(OpFlags(CircuitFlags::FieldAdd), from = SpartanOuter)]
     pub outer_field_add: C,
@@ -102,8 +107,8 @@ pub struct BytecodeReadRafAddressPhaseInputClaims<C> {
     pub outer_field_advice_limb: C,
     #[opening(PC, from = SpartanOuter)]
     pub outer_pc: C,
-    #[opening(OpFlags(CircuitFlags::Jump), from = SpartanProductVirtualization)]
-    pub product_jump: C,
+    #[opening(InstructionFlags(InstructionFlags::IsNoop), from = SpartanProductVirtualization)]
+    pub product_is_noop: C,
     #[opening(InstructionFlags(InstructionFlags::Branch), from = SpartanProductVirtualization)]
     pub product_branch: C,
     #[opening(OpFlags(CircuitFlags::WriteLookupOutputToRD), from = SpartanProductVirtualization)]
@@ -219,15 +224,15 @@ impl SymbolicSumcheck for ReadRafAddressPhase {
     }
 
     fn degree(&self) -> usize {
-        self.shape.num_committed_ra_polys() + 1
+        2
     }
 
     fn input_expression<F: Ring>(&self) -> JoltExpr<F> {
         read_raf_address_input_fold(Vec::new())
     }
 
-    fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
-        opening(bytecode_read_raf_address_phase_opening())
+    fn output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
+        FactoredExpr::product(vec![opening(bytecode_read_raf_address_phase_opening())])
     }
 }
 

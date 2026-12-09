@@ -22,6 +22,7 @@ tracing.workspace = true
 ark-bn254 = { workspace = true }
 ark-ec = { workspace = true }
 ark-serialize = { workspace = true }
+rand_core = { workspace = true, features = ["getrandom"] }
 
 [features]
 default = ["parallel"]
@@ -44,7 +45,6 @@ jolt-transcript = { workspace = true, features = [
   "transcript-keccak",
 ] }
 serde_json = { workspace = true }
-rand_core = { workspace = true }
 rand_chacha = { workspace = true }
 
 [[bench]]
