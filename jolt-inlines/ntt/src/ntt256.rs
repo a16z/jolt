@@ -109,7 +109,9 @@ pub fn forward_ntt256(state: &mut [i32; NTT256_DEGREE], table: &Ntt256Table) {
 /// canonical residue of `2^32 * NTT^-1(a)[i]`.
 ///
 /// For that semantics inputs must lie in `[0, p)` with `p < 2^23`; the eight
-/// unreduced Gentleman-Sande layers then stay below `256p < 2^31`.
+/// unreduced Gentleman-Sande layers then stay below `256p < 2^31`. Outside
+/// that domain the result follows the same wrapping arithmetic as
+/// [`forward_ntt256`].
 #[inline]
 pub fn inverse_ntt256(state: &mut [i32; NTT256_DEGREE], table: &Ntt256Table) {
     #[cfg(target_arch = "riscv64")]

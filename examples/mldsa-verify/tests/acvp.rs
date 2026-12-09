@@ -4,8 +4,9 @@
 //! verdict; sigGen vectors are all valid signatures and are the only ones
 //! that pin every pre-hash function. See `fixtures/README.md`.
 
+mod common;
+
 use guest::{Message, PreHash};
-use jolt_sdk::postcard;
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -154,19 +155,12 @@ fn full(variable: &str) -> Vec<Vector> {
 
 fn assert_native(vectors: &[Vector]) {
     for vector in vectors {
-        for (name, verify) in [
-            (
-                "software",
-                guest::mldsa_verify_software as fn(u8, &[u8], Message<'_>, &[u8]) -> bool,
-            ),
-            ("inlines", guest::mldsa_verify_inlines),
-        ] {
+        let message = vector.message();
+        for (name, accepted) in common::native(vector.level, &vector.pk, message, &vector.sig) {
             assert_eq!(
-                verify(vector.level, &vector.pk, vector.message(), &vector.sig),
-                vector.expected,
+                accepted, vector.expected,
                 "{name} tcId {} {:?}",
-                vector.tc_id,
-                vector.interface
+                vector.tc_id, vector.interface
             );
         }
     }
@@ -194,29 +188,8 @@ fn full_acvp_native() {
 #[ignore = "builds both guests with the jolt CLI (set JOLT_PATH to a current build); run with --run-ignored"]
 fn acvp_subsets_traced() {
     for vector in subsets() {
-        for (name, output) in [
-            (
-                "software",
-                guest::trace_mldsa_verify_software(
-                    vector.level,
-                    &vector.pk,
-                    vector.message(),
-                    &vector.sig,
-                ),
-            ),
-            (
-                "inlines",
-                guest::trace_mldsa_verify_inlines(
-                    vector.level,
-                    &vector.pk,
-                    vector.message(),
-                    &vector.sig,
-                ),
-            ),
-        ] {
-            let device = output.expect("trace").device;
-            assert!(!device.panic, "{name} tcId {} panicked", vector.tc_id);
-            let accepted: bool = postcard::from_bytes(&device.outputs).expect("bool output");
+        let message = vector.message();
+        for (name, accepted) in common::traced(vector.level, &vector.pk, message, &vector.sig) {
             assert_eq!(
                 accepted, vector.expected,
                 "{name} tcId {} {:?}",

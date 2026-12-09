@@ -1267,10 +1267,35 @@ jobs:
             cargo nextest run --features host -p "$pkg" --no-tests=pass
           done
       # Differential tests of the ML-DSA example against RustCrypto, the guest
-      # contracts of the NTT256, DOT8 and SHAKE inlines. The ignored traced
-      # variant needs a jolt CLI and stays manual.
+      # contracts of the NTT256, DOT8 and SHAKE inlines. Natively the inline
+      # backend runs the portable models; test-mldsa-traced runs the expansions.
       - name: Test the ML-DSA example against RustCrypto
         run: cargo nextest run -p mldsa-verify -p mldsa-verifier --cargo-quiet
+
+  # The NIST ACVP subsets through the RISC-V guests in the tracer: the only
+  # lane that compiles the inlines' riscv64 asm and runs their expansions end
+  # to end, on accepted and rejected signatures.
+  test-mldsa-traced:
+    name: Test the ML-DSA guests in the tracer
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+        with:
+          components: rust-src
+          cache: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: release-tests
+          save-if: false
+      - name: Build and install jolt CLI
+        run: cargo install --path . --locked --force --profile ci --target-dir target
+      - name: Install nextest
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2
+        with:
+          tool: nextest
+      - name: Run the ACVP subsets through both traced guests
+        run: cargo nextest run --cargo-profile ci -p mldsa-verify --run-ignored only -E 'test(acvp_subsets_traced)' --cargo-quiet
 
   test-sdk-verifier:
     name: Jolt SDK Verifier Tests

@@ -3,8 +3,9 @@
 //! pure (with context), internal and external-mu interfaces. HashML-DSA,
 //! which RustCrypto lacks, is covered by the NIST ACVP vectors in `acvp.rs`.
 
+mod common;
+
 use guest::Message;
-use jolt_sdk::postcard;
 use ml_dsa::common::array::Array;
 use ml_dsa::signature::SignatureEncoding;
 use ml_dsa::{
@@ -241,45 +242,25 @@ fn native_guest_matches_ml_dsa() {
         let (sig, sig_start) = misaligned(&case.sig, (index / 8) % 8);
         let pk = &pk[pk_start..pk_start + case.pk.len()];
         let sig = &sig[sig_start..sig_start + case.sig.len()];
-        for (name, verify) in [
-            (
-                "software",
-                guest::mldsa_verify_software as fn(u8, &[u8], Message<'_>, &[u8]) -> bool,
-            ),
-            ("inlines", guest::mldsa_verify_inlines),
-        ] {
+        let message = case.input.message();
+        for (name, accepted) in common::native(case.level, pk, message, sig) {
             assert_eq!(
-                verify(case.level, pk, case.input.message(), sig),
+                accepted,
                 case.expected,
-                "{name} ML-DSA-{} {:?} sig {}",
+                "{name} ML-DSA-{} {message:?} sig {}",
                 case.level,
-                case.input.message(),
                 hex::encode(&case.sig)
             );
         }
     }
 }
 
-/// Runs the RISC-V guests in the tracer, so the inline backend executes the
-/// registered NTT256, pointwise-dot and Keccak expansions.
 #[test]
 #[ignore = "builds both guests with the jolt CLI (set JOLT_PATH to a current build); run with --run-ignored"]
 fn traced_guest_matches_ml_dsa() {
     for case in all_cases(iterations("MLDSA_TRACE_ITERS", 3)) {
         let message = case.input.message();
-        for (name, output) in [
-            (
-                "software",
-                guest::trace_mldsa_verify_software(case.level, &case.pk, message, &case.sig),
-            ),
-            (
-                "inlines",
-                guest::trace_mldsa_verify_inlines(case.level, &case.pk, message, &case.sig),
-            ),
-        ] {
-            let device = output.expect("trace").device;
-            assert!(!device.panic, "{name} ML-DSA-{} panicked", case.level);
-            let accepted: bool = postcard::from_bytes(&device.outputs).expect("bool output");
+        for (name, accepted) in common::traced(case.level, &case.pk, message, &case.sig) {
             assert_eq!(
                 accepted,
                 case.expected,

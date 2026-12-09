@@ -84,7 +84,7 @@ pub fn main() {
         let inlines = guest::analyze_mldsa_verify_inlines(v.level, &v.pk, PURE, &v.sig);
         rows.push((v.level, [software.trace_len(), inlines.trace_len()]));
     }
-    println!("| Parameter set | Software cycles | Inline cycles | Saved | Speedup |");
+    println!("| Parameter set | No-inline cycles | Inline cycles | Saved | Speedup |");
     println!("|---|---:|---:|---:|---:|");
     for (level, [software, inline]) in rows {
         println!(

@@ -472,12 +472,23 @@ mod ntt256 {
         }
     }
 
+    /// Montgomery-form constants of the Dilithium reference code, and the
+    /// first zetas of FIPS 204 Appendix B once taken out of Montgomery form.
     #[test]
-    fn fips204_table_constants() {
+    fn table_matches_reference_constants_and_fips204_zetas() {
         assert_eq!(TABLE.pinv, 58_728_449);
         assert_eq!(TABLE.zetas[1], 25_847);
         assert_eq!(TABLE.zetas[2], Q as i32 - 2_608_894);
         assert_eq!(TABLE.inverse_scale, 41_978);
+        let r_inverse = pow(R, Q - 2);
+        let plain: Vec<i64> = TABLE.zetas[1..6]
+            .iter()
+            .map(|&zeta| i64::from(zeta) * r_inverse % Q)
+            .collect();
+        assert_eq!(
+            plain,
+            [4_808_194, 3_765_607, 3_761_513, 5_178_923, 5_496_691]
+        );
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! every verification interface of the standard (ML-DSA.Verify with a context,
 //! HashML-DSA.Verify, ML-DSA.Verify_internal and external mu), written for the
 //! Jolt guest over two interchangeable backends: [`verify_software`]
-//! (RustCrypto SHAKE and the Dilithium reference NTT) and [`verify_inlines`]
+//! (RustCrypto SHAKE and a portable Montgomery NTT) and [`verify_inlines`]
 //! (SHAKE over the Keccak-f[1600] inline, plus the NTT256 and pointwise-dot
 //! inlines). Sampling, decoding and hints are shared, so the two cycle counts
 //! isolate what the inlines save.
@@ -55,7 +55,8 @@ pub enum Message<'a> {
     ExternalMu(&'a [u8]),
 }
 
-/// The pre-hash functions FIPS 204 approves for HashML-DSA.
+/// The pre-hash functions NIST's ACVP tests for HashML-DSA (FIPS 204
+/// Section 5.4).
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum PreHash {
     Sha2_224,
@@ -75,7 +76,10 @@ pub enum PreHash {
 }
 
 impl PreHash {
-    /// DER encoding of the hash's OID, 2.16.840.1.101.3.4.2.x.
+    /// DER encoding of the hash's OID, 2.16.840.1.101.3.4.2.x. FIPS 204
+    /// Algorithms 4 and 5 print only the SHA-256, SHA-512 and SHAKE128 ones;
+    /// the other arcs are from NIST's Computer Security Objects Register, and
+    /// the sigGen ACVP fixture pins all twelve.
     fn oid(self) -> [u8; 11] {
         let arc = match self {
             Self::Sha2_256 => 1,
@@ -428,6 +432,11 @@ trait Backend {
     fn dot(acc: &mut Poly, lhs: &[&Poly], rhs: &[&Poly]);
 }
 
+/// The baseline: everything the inline backend does, in plain Rust and
+/// without the inline crates' portable models, so its cycle count is what the
+/// guest pays on `main`. The NTT reuses the inline's Montgomery table and
+/// canonical output rather than the reference code's centered zetas, so that
+/// both backends produce the same words.
 struct Software;
 
 fn montgomery_reduce(a: i64) -> i32 {
