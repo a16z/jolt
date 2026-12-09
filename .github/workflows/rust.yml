@@ -1098,6 +1098,7 @@ jobs:
         run: |
           cargo nextest run -p jolt-crypto --features bls12-381 --cargo-quiet
           cargo nextest run -p jolt-crypto --no-default-features --features bls12-381 --cargo-quiet
+          cargo nextest run -p jolt-crypto --no-default-features --features bls12-381,parallel --cargo-quiet
       - name: Test jolt-sumcheck with committed proofs
         if: matrix.shard == 0
         run: cargo nextest run -p jolt-sumcheck --features committed,prover --cargo-quiet

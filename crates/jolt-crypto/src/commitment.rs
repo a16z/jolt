@@ -9,6 +9,8 @@ use jolt_poly::EqPolynomial;
 use jolt_transcript::Encoding;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
+use crate::JoltGroup;
+
 #[cfg(feature = "parallel")]
 const PAR_THRESHOLD: usize = 1024;
 
@@ -190,7 +192,6 @@ pub trait VectorCommitment:
     }
 
     /// Verifies a row-combined opening and returns the evaluation at `entry_point`.
-    ///
     fn verify_committed_rows(
         setup: &Self::Setup,
         row_commitments: &[Self::Output],
@@ -314,10 +315,21 @@ impl Error for VectorOpeningError {}
 /// reduction with `C::default()`, so a non-identity default adds an
 /// unintended offset to every aggregate.
 ///
-/// Blanket-implemented for [`JoltGroup`](crate::JoltGroup) over any field
+/// Blanket-implemented for [`JoltGroup`](crate::JoltGroup) over its own
+/// [`ScalarField`](crate::JoltGroup::ScalarField)
 /// (via `scalar_mul` + addition; `JoltGroup` requires `Default == identity`).
 /// Non-group commitment types (e.g., lattice vectors) can implement this
 /// trait directly for their native scalar field.
+#[cfg_attr(
+    all(feature = "bn254", feature = "bls12-381"),
+    doc = r"
+```compile_fail,E0271
+use jolt_crypto::{Bls12381G1, HomomorphicCommitment};
+fn assert_homomorphic<C: HomomorphicCommitment<F>, F: jolt_field::JoltField>() {}
+assert_homomorphic::<Bls12381G1, jolt_field::Fr>();
+```
+"
+)]
 pub trait HomomorphicCommitment<F: JoltField>: Clone + Default {
     #[must_use]
     fn add(c1: &Self, c2: &Self) -> Self;
@@ -493,14 +505,14 @@ where
         })
 }
 
-impl<G: crate::JoltGroup, F: JoltField> HomomorphicCommitment<F> for G {
+impl<G: JoltGroup> HomomorphicCommitment<G::ScalarField> for G {
     #[inline]
     fn add(c1: &G, c2: &G) -> G {
         *c1 + c2
     }
 
     #[inline]
-    fn linear_combine(c1: &G, c2: &G, scalar: &F) -> G {
+    fn linear_combine(c1: &G, c2: &G, scalar: &G::ScalarField) -> G {
         *c1 + c2.scalar_mul(scalar)
     }
 }

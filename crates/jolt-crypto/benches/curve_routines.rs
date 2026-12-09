@@ -168,7 +168,7 @@ fn main() {
                 ),
                 &mut measure(
                     || (),
-                    |()| candidate_glv::fixed_base_vector_msm_g1(&bls_g1[0], bls_scalars),
+                    |()| candidate_glv::g1::fixed_base_vector_msm_g1(&bls_g1[0], bls_scalars),
                 ),
                 &mut measure(
                     || (),

@@ -10,7 +10,14 @@ use ark_bls12_381::{Fr, G1Affine, G1Projective, G2Projective};
 use ark_ec::short_weierstrass::{Projective, SWCurveConfig};
 use ark_ec::{AdditiveGroup, AffineRepr, CurveGroup, PrimeGroup};
 use ark_ff::{Field, PrimeField, UniformRand};
-use jolt_crypto::ec::bls12_381::{batch_addition::*, glv::*};
+use jolt_crypto::ec::bls12_381::{
+    batch_addition::batch_g1_additions_multi_affine,
+    glv::{
+        g1::fixed_base_vector_msm_g1, glv_four_scalar_mul_online, vector_add_scalar_mul_g1_online,
+        vector_add_scalar_mul_g2_online, vector_scalar_mul_add_gamma_g1_online,
+        vector_scalar_mul_add_gamma_g2_online, Bls12381RoutineError,
+    },
+};
 use rand_chacha::ChaCha20Rng;
 use rand_core::SeedableRng;
 #[cfg(feature = "parallel")]
