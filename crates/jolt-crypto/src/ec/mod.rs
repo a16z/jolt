@@ -2,13 +2,13 @@
 pub(crate) mod ark_wrapper;
 
 mod group;
-pub use group::{GroupScalarField, JoltGroup};
+pub use group::JoltGroup;
 
 mod pairing;
 pub use pairing::PairingGroup;
 
 mod pedersen;
-pub use pedersen::{Pedersen, PedersenSetup, TypedPedersen};
+pub use pedersen::{Pedersen, PedersenSetup};
 
 #[cfg(feature = "bn254")]
 pub mod bn254;
