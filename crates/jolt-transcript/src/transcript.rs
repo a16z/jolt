@@ -199,8 +199,11 @@ pub trait CheckedTranscript: Transcript {}
 /// struct LocalSponge;
 /// impl DuplexSpongeInterface for LocalSponge {
 ///     type U = u8;
-///     fn absorb(&mut self, _: &[u8]) -> &mut Self { unimplemented!() }
-///     fn squeeze(&mut self, _: &mut [u8]) -> &mut Self { unimplemented!() }
+///     fn absorb(&mut self, _: &[u8]) -> &mut Self { self }
+///     fn squeeze(&mut self, out: &mut [u8]) -> &mut Self {
+///         out.fill(0);
+///         self
+///     }
 /// }
 ///
 /// struct LocalField(bool);
@@ -212,9 +215,9 @@ pub trait CheckedTranscript: Transcript {}
 /// }
 ///
 /// impl FieldTranscript<LocalField> for VerifierState<'_, LocalSponge> {
-///     fn challenge_set() -> ChallengeSetSize { unimplemented!() }
+///     fn challenge_set() -> ChallengeSetSize { ChallengeSetSize::SATURATED }
 ///     fn challenge_vector(&mut self, _: usize) -> Result<Vec<LocalField>, VerificationError> {
-///         unimplemented!()
+///         Ok(Vec::new())
 ///     }
 /// }
 /// ```
