@@ -524,7 +524,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(big(Bls12381Fr::challenge_set_size()), r);
-        assert_eq!(Bls12381Fq::challenge_set_size(), ChallengeSetSize::SATURATED);
+        assert_eq!(
+            Bls12381Fq::challenge_set_size(),
+            ChallengeSetSize::SATURATED
+        );
         assert_eq!(
             grind_bits_for_loss(u64::MAX, Bls12381Fr::challenge_set_size(), 192),
             Ok(2)

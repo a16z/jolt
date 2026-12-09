@@ -141,17 +141,13 @@ mod tests {
 
     #[test]
     fn challenge_set_requires_zero_pow_bits() {
+        type F = Prime64Offset59;
+        let checked = <VerifierState<'_, Keccak> as FieldTranscript<F>>::challenge_set();
+        let shape = <ShapeTranscript<Keccak> as FieldTranscript<F>>::challenge_set();
         assert_eq!(
-            require_no_pow(
-                <VerifierState<'_, Keccak> as FieldTranscript<Prime64Offset59>>::challenge_set()
-            ),
-            Err(GrindBitsError::NeedsProofOfWork),
+            require_no_pow(checked),
+            Err(GrindBitsError::NeedsProofOfWork)
         );
-        assert_eq!(
-            require_no_pow(
-                <ShapeTranscript<Keccak> as FieldTranscript<Prime64Offset59>>::challenge_set()
-            ),
-            Ok(()),
-        );
+        assert_eq!(require_no_pow(shape), Ok(()));
     }
 }
