@@ -1,6 +1,6 @@
 //! Admitted one-hot family shapes, independent of schedule catalog inventories.
 
-use akita_pcs::AkitaError;
+use akita_error::AkitaError;
 
 use crate::configs::AkitaChunkProfile;
 

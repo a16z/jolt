@@ -28,6 +28,7 @@ members = [
   "crates/jolt-claims",
   "crates/jolt-claims-derive",
   "crates/jolt-akita",
+  "crates/jolt-akita-verifier",
   "crates/jolt-zk",
   "crates/jolt-crypto",
   "crates/jolt-program",
@@ -326,6 +327,7 @@ akita-error = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "d50f
 akita-pcs = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "d50f700fb1a292395a717cef0e6f437c7ce2cdb1", default-features = false }
 akita-planner = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "d50f700fb1a292395a717cef0e6f437c7ce2cdb1", default-features = false }
 akita-schedules = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "d50f700fb1a292395a717cef0e6f437c7ce2cdb1", default-features = false }
+akita-serialization = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "d50f700fb1a292395a717cef0e6f437c7ce2cdb1" }
 akita-challenges = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "d50f700fb1a292395a717cef0e6f437c7ce2cdb1", default-features = false }
 akita-types = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "d50f700fb1a292395a717cef0e6f437c7ce2cdb1", default-features = false }
 akita-params = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "d50f700fb1a292395a717cef0e6f437c7ce2cdb1", default-features = false }
@@ -459,6 +461,7 @@ secp256k1 = { version = "0.33", features = ["recovery", "rand"] }
 common = { path = "./common", default-features = false }
 tracer = { path = "./tracer", default-features = false }
 jolt-akita = { path = "./crates/jolt-akita" }
+jolt-akita-verifier = { path = "./crates/jolt-akita-verifier", default-features = false }
 jolt-zk = { path = "./crates/jolt-zk" }
 jolt-claim-expr = { path = "./crates/jolt-claim-expr" }
 jolt-claims = { path = "./crates/jolt-claims" }

@@ -165,6 +165,26 @@ jobs:
             echo "jolt-verifier enables the prover's proof-of-work search" >&2
             exit 1
           fi
+      - name: Lint the isolated Akita verifier
+        run: |
+          cargo clippy -p jolt-akita-verifier --lib
+          cargo clippy -p jolt-akita-verifier --lib --no-default-features
+      - name: Check the Akita verifier graph excludes prover dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          forbidden='^(akita-(prover|planner|pcs|setup|constant-time)|prover-entropy|prover-grinding|yolocrypto|getrandom) v|feature "(prover-entropy|prover-grinding|yolocrypto)"'
+          for mode in default no-default; do
+            args=()
+            if [[ "$mode" == no-default ]]; then
+              args+=(--no-default-features)
+            fi
+            tree=$(cargo tree -p jolt-akita-verifier "${args[@]}" -e normal,features --prefix none)
+            if grep -E "$forbidden" <<<"$tree"; then
+              echo "jolt-akita-verifier pulls in prover dependencies ($mode features)" >&2
+              exit 1
+            fi
+          done
       # jolt-poly's and jolt-sumcheck's binary features gate the F8 sumcheck
       # domain. No workspace crate enables them, so build them explicitly.
       - name: cargo clippy -p jolt-poly -p jolt-sumcheck --features binary
@@ -229,6 +249,7 @@ jobs:
           -p jolt-lookup-tables
           -p jolt-kernels
           -p jolt-akita
+          -p jolt-akita-verifier
           --all-targets
           --features field-inline
           --

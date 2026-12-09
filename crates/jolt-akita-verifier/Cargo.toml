@@ -1,0 +1,49 @@
+[package]
+name = "jolt-akita-verifier"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Akita PCS verification for the Jolt zkVM"
+
+[package.metadata.cargo-machete]
+# The pinned akita-verifier exposes the NTT inline through akita-algebra.
+ignored = ["akita-algebra"]
+
+[lints]
+workspace = true
+
+[features]
+default = ["parallel"]
+parallel = ["akita-verifier/parallel", "jolt-openings/parallel", "dep:rayon"]
+ntt-inline = ["akita-algebra/ntt-inline"]
+field-inline = []
+profiling = ["parallel"]
+
+[dependencies]
+akita-algebra = { workspace = true, optional = true }
+akita-challenges.workspace = true
+akita-config.workspace = true
+akita-error.workspace = true
+akita-params.workspace = true
+akita-schedules.workspace = true
+akita-serialization.workspace = true
+akita-transcript = { workspace = true, features = ["transcript-keccak"] }
+akita-types.workspace = true
+akita-verifier = { workspace = true, features = ["transcript-keccak"] }
+jolt-crypto.workspace = true
+jolt-field = { workspace = true, features = ["solinas"] }
+jolt-openings.workspace = true
+jolt-platform.workspace = true
+jolt-poly.workspace = true
+jolt-transcript = { workspace = true, features = ["solinas"] }
+rayon = { workspace = true, optional = true }
+serde = { workspace = true, features = ["derive"] }
+serde_bytes.workspace = true
+
+[dev-dependencies]
+bincode.workspace = true
+serde_json = { workspace = true, features = ["std"] }
+jolt-transcript = { workspace = true, features = [
+  "prover-entropy",
+  "transcript-blake2b",
+] }
