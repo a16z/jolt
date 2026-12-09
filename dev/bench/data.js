@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796848212774,
+  "lastUpdate": 1796854804364,
   "repoUrl": "https://github.com/a16z/jolt",
   "entries": {
     "Benchmarks": [
@@ -278146,6 +278146,270 @@ window.BENCHMARK_DATA = {
           {
             "name": "stdlib-mem",
             "value": 889088,
+            "unit": "KB",
+            "extra": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "qvd@andrew.cmu.edu",
+            "name": "Quang Dao",
+            "username": "quangvdao"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1c0355928a68257199dfc31405d4c59d35d2e2f4",
+          "message": "feat(jolt-crypto): add BLS12-381 group wrappers and PairingGroup (#2561)\n\n* feat(jolt-crypto): add BLS12-381 GLV, GLS and batch-addition routines\n\n* fix(jolt-crypto): address BLS12-381 GLV review round 1\n\n* feat(jolt-algebra): add BLS12-381 field backend with shared Montgomery kernel\n\n* fix(jolt-algebra): address BLS12-381 field review round 1\n\n* fix(jolt-crypto): address BLS12-381 GLV review round 2\n\n* chore(jolt-crypto): format fuzz manifest with taplo\n\n* fix(jolt-algebra): branchless overflow in small-scalar accumulator\n\n* fix(ci): enable jolt-crypto/bls12-381 in bench-crates and skip curve_routines Criterion flags\n\n* perf(jolt-crypto): close BLS12-381 G1 chunking and sparse-scalar gaps\n\n* fix(jolt-crypto): run BLS12-381 tests in CI and satisfy style import check\n\n* perf(jolt-algebra): keep five-limb small-scalar buckets on BN254 and test BLS12-381 in CI\n\n* fix(jolt-algebra): restore 32-bit scalar bound in BN254 accumulator fuzz target\n\n* feat(jolt-crypto): add BLS12-381 curve wrappers and PairingGroup\n\n* fix(jolt-crypto): address curve-r1 review findings\n\n* fix(jolt-crypto): address curve-r2 review findings\n\n* fix(jolt-crypto): address curve-r3 review findings\n\n* fix(jolt-crypto): address curve-r4 review findings\n\n* fix(jolt-crypto): address curve-r5 review findings\n\n* fix(jolt-crypto): address curve-r6 minor and nit\n\n* feat(jolt-crypto): unify Pedersen and bind JoltGroup to ScalarField\n\n* style(jolt-crypto): run rustfmt\n\n* perf(jolt-dory): share one Shamir table across G2 fixed-base multiplications\n\n`JoltG2Routines::fixed_base_vector_scalar_mul` ran the one-scalar,\nmany-points kernel once per scalar on a one-point slice: a full\nvariable-base 4D GLV multiplication each time, about 65 doublings and 130\nadditions. It now builds jolt-optimizations' 256-entry signed Shamir table\nfor the base once (`glv_four_precompute`) and reuses it for every scalar\n(`glv_four_scalar_mul`), which needs at most one addition per doubling.\nThe points are identical, so proofs do not change.\n\nOne base and n scalars, 16 threads (EPYC 9554P VM), median of 7 alternating\npasses, table build included:\n\n    n       before    after\n    2^10     29 ms    20 ms\n    2^11     65 ms    43 ms\n    2^14    415 ms   240 ms\n\nSingle-threaded at n = 2^10: 295 us to 166 us per scalar. Below 8 scalars\nthe table costs more than it saves, by at most about 0.35 ms per call.\ndory-pcs calls the routine once per opening proof, with 2^sigma scalars\n(sigma = ceil(num_vars / 2)).\n\nOther implementations: this is the BN254 path, the only curve jolt-dory has\non this branch. jolt-crypto's BLS12-381 4D GLS kernel has no shared-table\nvariant, so a BLS12-381 Dory port keeps the per-scalar kernel until one\nexists. Akita has no counterpart of this routine.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Michael Zhu <mchl.zhu.96@gmail.com>\nCo-authored-by: Claude Fable 5.2 <noreply@anthropic.com>",
+          "timestamp": "2026-12-09T13:15:29-08:00",
+          "tree_id": "9e9ba14a29c70217b14ddf0843ac19ab8fe8c413",
+          "url": "https://github.com/a16z/jolt/commit/1c0355928a68257199dfc31405d4c59d35d2e2f4"
+        },
+        "date": 1796854793280,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "advice-demo-time",
+            "value": 3.4806,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "advice-demo-mem",
+            "value": 892272,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "alloc-time",
+            "value": 1.2035,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "alloc-mem",
+            "value": 464068,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-mem",
+            "value": 464268,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-mem",
+            "value": 463820,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-time",
+            "value": 0.6591,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-mem",
+            "value": 463748,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-mem",
+            "value": 889196,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-time",
+            "value": 1.5811,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-mem",
+            "value": 463912,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-time",
+            "value": 3.8674,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-mem",
+            "value": 463768,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-time",
+            "value": 3.8798,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-mem",
+            "value": 132252,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "modinv-time",
+            "value": 1.599,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "modinv-mem",
+            "value": 889448,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-time",
+            "value": 0.5208,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-mem",
+            "value": 463844,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-time",
+            "value": 0.3822,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-mem",
+            "value": 464152,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-time",
+            "value": 20.4884,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-mem",
+            "value": 463472,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "random-time",
+            "value": 4.7615,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "random-mem",
+            "value": 463980,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-time",
+            "value": 29.7045,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-mem",
+            "value": 731520,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-time",
+            "value": 14.0217,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-mem",
+            "value": 616648,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-time",
+            "value": 59.9533,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-mem",
+            "value": 628208,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-time",
+            "value": 1.4891,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-mem",
+            "value": 464008,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-time",
+            "value": 1.7306,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-mem",
+            "value": 463936,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-time",
+            "value": 15.8455,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-mem",
+            "value": 889556,
             "unit": "KB",
             "extra": ""
           }
