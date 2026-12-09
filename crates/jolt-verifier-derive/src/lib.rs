@@ -87,7 +87,7 @@
 //!   their own.
 //! - `expected_final_claim` — run `validate_aliases`, then fold the members'
 //!   `ConcreteSumcheck::expected_output` with the batch coefficients and the
-//!   padding rule's output multipliers: `BatchPrelude::member_output_scale` on
+//!   padding rule's output multipliers: `BatchPrelude::member_output_scales` on
 //!   the head `begin_batch` returned, at the reduction's challenge vector.
 //! - `validate_aliases` — each member's declared `(aliased, source)` opening pairs,
 //!   via `relations::validate_member_aliases` against the batch-wide resolver. Run
@@ -1162,7 +1162,7 @@ fn expand(input: DeriveInput) -> SynResult<TokenStream2> {
             /// `batch` is the head [`Self::begin_batch`] returned and
             /// `batch_point` the challenge vector of its reduction. They give
             /// each multiplier through
-            /// `jolt_sumcheck::BatchPrelude::member_output_scale`. Under
+            /// `jolt_sumcheck::BatchPrelude::member_output_scales`. Under
             /// constant extension every multiplier is one and neither is read.
             #[expect(
                 clippy::too_many_arguments,
@@ -1184,8 +1184,6 @@ fn expand(input: DeriveInput) -> SynResult<TokenStream2> {
                 self.validate_aliases(output_values)?;
                 let mut __terms = ::std::vec::Vec::new();
                 #(#output_terms)*
-                // `member_output_scale` inverts 2 on every call to find the
-                // rule, so the lookup is skipped where every multiplier is one.
                 let __expected: #f = if #uses_zero_extension {
                     if __terms.len() != batch.members.len() {
                         return ::core::result::Result::Err(
@@ -1196,19 +1194,13 @@ fn expand(input: DeriveInput) -> SynResult<TokenStream2> {
                             },
                         );
                     }
-                    __terms
-                        .into_iter()
-                        .enumerate()
-                        .map(|(__index, __term)| {
-                            batch
-                                .member_output_scale(__index, batch_point)
-                                .map(|__scale| __term * __scale)
-                        })
-                        .sum::<::core::result::Result<#f, _>>()
+                    let __scales = batch
+                        .member_output_scales(batch_point)
                         .map_err(|error| #krate::VerifierError::StageClaimSumcheckFailed {
                             stage: #base_lit.to_string(),
                             reason: error.to_string(),
-                        })?
+                        })?;
+                    __terms.into_iter().zip(__scales).map(|(term, scale)| term * scale).sum()
                 } else {
                     __terms.into_iter().sum()
                 };

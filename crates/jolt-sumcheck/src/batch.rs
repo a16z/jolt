@@ -81,34 +81,41 @@ impl<F> BatchMember<F> {
             .iter()
             .fold(0usize, |total, &(_, rounds)| total.saturating_add(rounds))
     }
-
-    pub(crate) fn local_round(&self, round: usize) -> Option<usize> {
-        let mut preceding = 0;
-        for &(offset, rounds) in &self.windows {
-            let in_window = round.checked_sub(offset)?;
-            if in_window < rounds {
-                return Some(preceding + in_window);
-            }
-            preceding += rounds;
-        }
-        None
-    }
-
-    pub(crate) fn is_active(&self, round: usize) -> bool {
-        self.local_round(round).is_some()
-    }
 }
 
 impl<F: Field> BatchMember<F> {
+    pub(crate) fn validate_arity(
+        &self,
+        member: usize,
+        rounds: usize,
+    ) -> Result<(), SumcheckError<F>> {
+        let expected = self.num_rounds();
+        if rounds != expected {
+            return Err(SumcheckError::BatchMemberRoundsMismatch {
+                member,
+                expected,
+                got: rounds,
+            });
+        }
+        Ok(())
+    }
+
     fn output_scale(&self, challenges: &[F], padding: &PaddingRule<F>) -> F {
         match padding {
             PaddingRule::ConstantExtension { .. } => F::one(),
-            PaddingRule::ZeroExtension => challenges
-                .iter()
-                .enumerate()
-                .filter(|(round, _)| !self.is_active(*round))
-                .map(|(_, challenge)| F::one() - challenge)
-                .product(),
+            PaddingRule::ZeroExtension => {
+                let apply_gap = |scale, challenge| scale * (F::one() - challenge);
+                let mut scale = F::one();
+                let mut end = 0;
+                let mut remaining = challenges;
+                for &(offset, rounds) in self.windows.iter().filter(|&&(_, rounds)| rounds != 0) {
+                    let (gap, rest) = remaining.split_at(offset - end);
+                    scale = gap.iter().fold(scale, apply_gap);
+                    remaining = rest.split_at(rounds).1;
+                    end = offset + rounds;
+                }
+                remaining.iter().fold(scale, apply_gap)
+            }
         }
     }
 }
@@ -226,20 +233,42 @@ impl<F: Field> BatchPrelude<F> {
         Ok(described.output_scale(challenges, &PaddingRule::for_field()))
     }
 
+    /// Returns the output multipliers in batch member order after checking the
+    /// batch dimensions and challenge count once.
+    ///
+    /// # Errors
+    /// Returns an error for invalid batch dimensions or challenge count, as
+    /// [`Self::member_output_scale`] does.
+    pub fn member_output_scales<'a>(
+        &'a self,
+        challenges: &'a [F],
+    ) -> Result<impl Iterator<Item = F> + 'a, SumcheckError<F>> {
+        self.validate()?;
+        self.validate_challenge_count(challenges)?;
+        let padding = PaddingRule::for_field();
+        Ok(self
+            .members
+            .iter()
+            .map(move |member| member.output_scale(challenges, &padding)))
+    }
+
     /// Returns the member's opening point in local round order by concatenating
     /// the challenge slices of its windows.
     ///
     /// # Errors
     ///
     /// Validates the batch, member index and challenge count as
-    /// [`Self::member_output_scale`] does.
+    /// [`Self::member_output_scale`] does. Rejects a member whose windows
+    /// do not cover exactly `expected_rounds` coordinates.
     pub fn instance_point(
         &self,
         member: usize,
+        expected_rounds: usize,
         challenges: &[F],
     ) -> Result<Vec<F>, SumcheckError<F>> {
         let described = self.member_at_point(member, challenges)?;
-        let mut point = Vec::with_capacity(described.num_rounds());
+        described.validate_arity(member, expected_rounds)?;
+        let mut point = Vec::with_capacity(expected_rounds);
         for &(offset, rounds) in &described.windows {
             point.extend_from_slice(instance_window(challenges, offset, rounds)?);
         }
@@ -259,13 +288,18 @@ impl<F: Field> BatchPrelude<F> {
                     member,
                     members: self.members.len(),
                 })?;
+        self.validate_challenge_count(challenges)?;
+        Ok(described)
+    }
+
+    fn validate_challenge_count(&self, challenges: &[F]) -> Result<(), SumcheckError<F>> {
         if challenges.len() != self.max_num_vars() {
             return Err(SumcheckError::WrongNumberOfRounds {
                 expected: self.max_num_vars(),
                 got: challenges.len(),
             });
         }
-        Ok(described)
+        Ok(())
     }
 
     pub(crate) fn validate(&self) -> Result<(), SumcheckError<F>> {

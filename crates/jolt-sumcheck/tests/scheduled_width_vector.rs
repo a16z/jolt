@@ -323,13 +323,44 @@ fn gapped_window_matches_cube<F: Field + ChallengeCodec + Encoding>(idle_degree:
     .unwrap();
     let point = &proved.challenges;
     assert_eq!(
-        prelude.instance_point(0, point).unwrap(),
+        prelude
+            .instance_point(0, product.num_rounds(), point)
+            .unwrap(),
         [point[1], point[3], point[4]]
     );
     assert_eq!(prelude.member_output_scale(0, point).unwrap(), scale(point));
-    let expected = evaluate(&product, point) * scale(point);
+    assert!(prelude
+        .member_output_scales(point)
+        .unwrap()
+        .eq([scale(point)]));
+    let native = evaluate(&product, point);
+    assert_eq!(product.partial_evaluation, native);
+    let expected = native * scale(point);
     assert_eq!(proved.member_claims, [expected]);
     assert_eq!(proved.final_claim, coefficient * expected);
+}
+
+#[test]
+fn opening_point_rejects_windows_with_wrong_arity() {
+    let product = Product::<Fr>::new();
+    let prelude = BatchPrelude::try_new(
+        vec![BatchMember {
+            input_claim: product.sums.into_iter().product(),
+            coefficient: Fr::one(),
+            windows: vec![(0, 1), (2, 1)],
+        }],
+        4,
+        4,
+    )
+    .unwrap();
+    assert!(matches!(
+        prelude.instance_point(0, product.num_rounds(), &[Fr::one(); 4]),
+        Err(SumcheckError::BatchMemberRoundsMismatch {
+            member: 0,
+            expected: 2,
+            got: 3
+        })
+    ));
 }
 
 #[test]

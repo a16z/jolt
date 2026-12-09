@@ -558,8 +558,44 @@ impl<F: Field> ClaimState<F> {
     }
 }
 
-enum MemberRole<F> {
-    Individual(ClaimState<F>),
+/// Advances through validated windows as the batch visits rounds in order.
+struct WindowCursor<'a> {
+    remaining: &'a [(usize, usize)],
+    preceding: usize,
+    local_round: Option<usize>,
+}
+
+impl<'a> WindowCursor<'a> {
+    fn new(windows: &'a [(usize, usize)]) -> Self {
+        Self {
+            remaining: windows,
+            preceding: 0,
+            local_round: None,
+        }
+    }
+
+    fn advance(&mut self, round: usize) -> Option<usize> {
+        self.local_round = None;
+        while let Some((&(offset, rounds), rest)) = self.remaining.split_first() {
+            let Some(in_window) = round.checked_sub(offset) else {
+                break;
+            };
+            if in_window < rounds {
+                self.local_round = Some(self.preceding + in_window);
+                break;
+            }
+            self.preceding += rounds;
+            self.remaining = rest;
+        }
+        self.local_round
+    }
+}
+
+enum MemberRole<'p, F> {
+    Individual {
+        claim: ClaimState<F>,
+        cursor: WindowCursor<'p>,
+    },
     /// Index into the registered groups and the member's slot there.
     Grouped {
         run: usize,
@@ -576,7 +612,7 @@ struct GroupRun<'g, 'p, F: Field> {
     owner: &'g mut dyn GroupedRounds<F>,
     labels: RoundLabels,
     first_member: usize,
-    window: &'p BatchMember<F>,
+    cursor: WindowCursor<'p>,
     /// Member indices in declaration order.
     members: Vec<usize>,
     claim: ClaimState<F>,
@@ -669,14 +705,7 @@ where
         });
     }
     for (index, (member, described)) in members.iter().zip(&prelude.members).enumerate() {
-        let expected = described.num_rounds();
-        if member.rounds.num_rounds() != expected {
-            return Err(SumcheckError::BatchMemberRoundsMismatch {
-                member: index,
-                expected,
-                got: member.rounds.num_rounds(),
-            });
-        }
+        described.validate_arity(index, member.rounds.num_rounds())?;
     }
     prelude.validate()?;
     let max_num_vars = prelude.max_num_vars;
@@ -700,14 +729,13 @@ where
         }
     }
     let mut memberships: Vec<Membership<'_, F>> = groups.iter().map(|_| Vec::new()).collect();
-    let mut roles: Vec<MemberRole<F>> = Vec::with_capacity(members.len());
+    let mut roles: Vec<MemberRole<'_, F>> = Vec::with_capacity(members.len());
     for (index, (member, described)) in members.iter().zip(&prelude.members).enumerate() {
         let Some(advertised) = member.rounds.round_group() else {
-            roles.push(MemberRole::Individual(ClaimState::individual(
-                described,
-                &padding_rule,
-                max_num_vars,
-            )));
+            roles.push(MemberRole::Individual {
+                claim: ClaimState::individual(described, &padding_rule, max_num_vars),
+                cursor: WindowCursor::new(&described.windows),
+            });
             continue;
         };
         let Some((run, membership)) = groups
@@ -775,7 +803,7 @@ where
             owner: &mut *group.rounds,
             labels: group.labels,
             first_member,
-            window,
+            cursor: WindowCursor::new(&window.windows),
             members: membership.iter().map(|&(index, _, _)| index).collect(),
             claim: ClaimState::group(native, window.num_rounds(), &padding_rule, max_num_vars),
             delivered: None,
@@ -795,7 +823,7 @@ where
         batched_coefficients.resize(width, F::zero());
         let mut work: Vec<RoundWork<'_, F>> = Vec::with_capacity(runs.len() + members.len());
         for run in &mut runs {
-            let Some(local_round) = run.window.local_round(round) else {
+            let Some(local_round) = run.cursor.advance(round) else {
                 run.claim
                     .contribute_inactive(&padding_rule, &mut batched_coefficients);
                 continue;
@@ -812,16 +840,11 @@ where
                 local_round,
             ));
         }
-        for (index, ((member, role), described)) in members
-            .iter_mut()
-            .zip(roles.iter_mut())
-            .zip(&prelude.members)
-            .enumerate()
-        {
-            let MemberRole::Individual(claim) = role else {
+        for (index, (member, role)) in members.iter_mut().zip(&mut roles).enumerate() {
+            let MemberRole::Individual { claim, cursor } = role else {
                 continue;
             };
-            let Some(local_round) = described.local_round(round) else {
+            let Some(local_round) = cursor.advance(round) else {
                 claim.contribute_inactive(&padding_rule, &mut batched_coefficients);
                 continue;
             };
@@ -891,20 +914,20 @@ where
                 item.state.pending_bind = Some(challenge);
             }
         }
-        for (role, described) in roles.iter_mut().zip(&prelude.members) {
-            if let MemberRole::Individual(claim) = role {
-                if !described.is_active(round) {
+        for role in &mut roles {
+            if let MemberRole::Individual { claim, cursor } = role {
+                if cursor.local_round.is_none() {
                     claim.bind_inactive(&padding_rule, challenge);
                 }
             }
         }
         for run in &mut runs {
-            if !run.window.is_active(round) {
+            if run.cursor.local_round.is_none() {
                 run.claim.bind_inactive(&padding_rule, challenge);
             }
         }
         for run in &runs {
-            if let Some(local_round) = run.window.local_round(round) {
+            if let Some(local_round) = run.cursor.local_round {
                 for &index in &run.members {
                     let member = member_at(members, index)?;
                     let _span = (member.labels.prove)().entered();
@@ -918,10 +941,13 @@ where
 
     let mut finishes: Vec<FinishWork<'_, F>> = Vec::with_capacity(members.len() + runs.len());
     for (index, (member, role)) in members.iter_mut().zip(&roles).enumerate() {
-        if let MemberRole::Individual(ClaimState {
-            pending_bind: Some(bind),
+        if let MemberRole::Individual {
+            claim: ClaimState {
+                pending_bind: Some(bind),
+                ..
+            },
             ..
-        }) = role
+        } = role
         {
             finishes.push(FinishWork {
                 target: WorkTarget::Member {
@@ -967,7 +993,7 @@ where
     let member_claims = roles
         .iter()
         .map(|role| match role {
-            MemberRole::Individual(claim) => Ok(claim.output(claim.value)),
+            MemberRole::Individual { claim, .. } => Ok(claim.output(claim.value)),
             MemberRole::Grouped { run, slot } => {
                 let groups = runs.len();
                 let run = runs
