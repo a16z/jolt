@@ -498,8 +498,8 @@ fn expand(input: DeriveInput) -> SynResult<TokenStream2> {
 
             /// Compute the public degree bounds from the present members'
             /// activation offsets and round degrees. Bounds can include zero.
-            /// Callers reading compressed clear or masked rounds directly use
-            /// `DegreeSchedule::into_compressed_widths` before reading.
+            /// Masked readers handle the compressed width conversion. Direct
+            /// compressed clear readers use `DegreeSchedule::into_compressed_widths`.
             pub fn degree_schedule(
                 &self,
             ) -> ::core::result::Result<::jolt_sumcheck::DegreeSchedule, #krate::VerifierError> {

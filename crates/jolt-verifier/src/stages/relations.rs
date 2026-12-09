@@ -1429,6 +1429,7 @@ mod sumcheck_batch_derive_tests {
 #[expect(clippy::unwrap_used)]
 mod begin_batch_tests {
     use core::marker::PhantomData;
+    use std::borrow::Cow;
 
     use super::draw_recording::{record, squeeze, TranscriptEvent};
     use super::{ConcreteOutputExpr, ConcreteSumcheck, SumcheckInputPoints, SumcheckOutputPoints};
@@ -1454,9 +1455,10 @@ mod begin_batch_tests {
     use jolt_field::{Fr, JoltField, Ring, F128};
     use jolt_poly::CompressedPoly;
     use jolt_sumcheck::{
-        BatchMember, BatchedMaskedRounds, ClearSumcheckRecorder, CommittedOutputClaims,
-        CommittedRound, CommittedSumcheckProof, CompressedSumcheckProof, MaskedRound, PadSlots,
-        RoundWire, SumcheckError, SumcheckProof,
+        receive_masked_rounds, BatchMember, BatchedMaskedRounds, ClearSumcheckRecorder,
+        CommittedOutputClaims, CommittedRound, CommittedSumcheckProof, CompressedSumcheckProof,
+        MaskedRound, PadSlots, RoundSpec, RoundWire, SumcheckError, SumcheckProof,
+        VerifierRoundChannel,
     };
     use jolt_transcript::{
         protocol_tag, prover_transcript, FieldTranscript, Keccak, Script, ScriptedTranscript,
@@ -1640,25 +1642,71 @@ mod begin_batch_tests {
     }
 
     #[test]
-    fn masked_reader_uses_the_generated_width_for_a_constant_round() {
+    fn masked_readers_accept_the_generated_schedule_for_a_constant_round() {
+        struct OneRound<'a> {
+            message: &'a MaskedRound<Fr>,
+            requests: Vec<(usize, RoundSpec)>,
+        }
+
+        impl VerifierRoundChannel<Fr> for OneRound<'_> {
+            type Error = SumcheckError<Fr>;
+            type Slots = PadSlots;
+
+            fn verify_round<R>(
+                &mut self,
+                round: usize,
+                spec: RoundSpec,
+                visit: impl FnOnce(Cow<'_, [Fr]>, PadSlots, Fr) -> Result<R, Self::Error>,
+            ) -> Result<R, Self::Error> {
+                self.requests.push((round, spec));
+                visit(
+                    Cow::Borrowed(&self.message.wire),
+                    self.message.slots,
+                    self.message.challenge,
+                )
+            }
+        }
+
         let sumchecks = ZeroRelationSumchecks::<Fr> {
             zero: ZeroRelationMember(ZeroRelation::new(1), PhantomData),
         };
+        let schedule = sumchecks.degree_schedule().unwrap();
+        assert!(schedule.degrees().eq([0]));
         let round = MaskedRound {
             wire: vec![Fr::from_u64(7)],
             slots: PadSlots { start: 0, len: 1 },
             challenge: Fr::from_u64(11),
         };
-        assert!(BatchedMaskedRounds::try_new(
-            vec![round],
+        let mut channel = OneRound {
+            message: &round,
+            requests: Vec::new(),
+        };
+        let received = receive_masked_rounds(&schedule, RoundWire::Compressed, &mut channel);
+        let batch = BatchedMaskedRounds::try_new(
+            vec![round.clone()],
             vec![Fr::from_u64(1)],
-            sumchecks
-                .degree_schedule()
-                .unwrap()
-                .into_compressed_widths(),
+            schedule,
             RoundWire::Compressed,
-        )
-        .is_ok());
+        );
+        assert!(
+            received.is_ok() && batch.is_ok(),
+            "received {received:?}, batch {batch:?}"
+        );
+        let expected = std::slice::from_ref(&round);
+        assert_eq!(received.unwrap(), expected);
+        assert_eq!(
+            channel.requests,
+            [(
+                0,
+                RoundSpec {
+                    width: 1,
+                    degree: 1
+                }
+            )]
+        );
+        let batch = batch.unwrap();
+        assert_eq!(batch.rounds(), expected);
+        assert!(batch.degrees().degrees().eq([1]));
     }
 
     #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

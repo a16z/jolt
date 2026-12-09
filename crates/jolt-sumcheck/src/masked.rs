@@ -2,6 +2,8 @@
 //! so the verifier records each round's wire values, pad slots and
 //! challenge, and leaves the round checks to the residual relation.
 
+use std::borrow::Cow;
+
 use jolt_field::Field;
 
 use crate::batch::{instance_window, tail_offset};
@@ -41,6 +43,20 @@ pub enum RoundWire {
 }
 
 impl RoundWire {
+    fn prepare_schedule<F: Field>(
+        self,
+        degrees: Cow<'_, DegreeSchedule>,
+    ) -> Result<Cow<'_, DegreeSchedule>, SumcheckError<F>> {
+        degrees.validate_bounds()?;
+        match degrees.validate_compressed_widths() {
+            Ok(()) => Ok(degrees),
+            Err(SumcheckError::ZeroBatchDegree { .. }) if self == Self::Compressed => {
+                Ok(Cow::Owned(degrees.into_owned().into_compressed_widths()))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// The number of values a round of degree bound `degree` sends.
     ///
     /// # Errors
@@ -75,20 +91,22 @@ pub struct BatchedMaskedRounds<F> {
 
 impl<F: Field> BatchedMaskedRounds<F> {
     /// Checks that `rounds` holds one round per entry of `degrees`, each
-    /// carrying the `wire` format's width at that degree.
+    /// carrying the `wire` format's width at that degree. For compressed
+    /// rounds, degree-zero bounds are stored at effective degree one.
     ///
     /// # Errors
     ///
-    /// [`SumcheckError::ZeroBatchDegree`] or [`SumcheckError::DegreeOverflow`]
-    /// for an invalid schedule. [`SumcheckError::WrongNumberOfRounds`] and
-    /// [`SumcheckError::WrongRoundWidth`] report mismatches with the schedule.
+    /// [`SumcheckError::ZeroBatchDegree`] for zero bounds in full rounds or
+    /// [`SumcheckError::DegreeOverflow`] for an overflowing coefficient count.
+    /// [`SumcheckError::WrongNumberOfRounds`] and [`SumcheckError::WrongRoundWidth`]
+    /// report mismatches with the schedule.
     pub fn try_new(
         rounds: Vec<MaskedRound<F>>,
         batching_coefficients: Vec<F>,
         degrees: DegreeSchedule,
         wire: RoundWire,
     ) -> Result<Self, SumcheckError<F>> {
-        degrees.validate()?;
+        let degrees = wire.prepare_schedule(Cow::Owned(degrees))?.into_owned();
         if rounds.len() != degrees.num_rounds() {
             return Err(SumcheckError::WrongNumberOfRounds {
                 expected: degrees.num_rounds(),
@@ -172,15 +190,17 @@ impl<F: Field> BatchedMaskedRounds<F> {
 
 /// Validates `degrees` before reading one masked round per entry. The channel
 /// checks proof of work at the scheduled degree before drawing the challenge,
-/// and this function checks the returned wire width. Compressed rounds omit
+/// using effective degree one for compressed degree-zero rounds. This function
+/// checks the returned wire width. Compressed rounds omit
 /// the linear coefficient so the residual reconstruction satisfies the scalar
 /// sumcheck identity by construction; full rounds defer that identity to a
 /// residual check.
 ///
 /// # Errors
 ///
-/// Returns [`SumcheckError::ZeroBatchDegree`], [`SumcheckError::DegreeOverflow`],
-/// or [`SumcheckError::WrongRoundWidth`] converted to the channel's error type.
+/// Returns [`SumcheckError::ZeroBatchDegree`] for zero bounds in full rounds,
+/// [`SumcheckError::DegreeOverflow`] for an overflowing coefficient count, or
+/// [`SumcheckError::WrongRoundWidth`], converted to the channel's error type.
 /// Propagates channel errors such as a truncated proof, an exhausted pad
 /// schedule, or a rejected proof of work.
 pub fn receive_masked_rounds<F, C>(
@@ -192,7 +212,7 @@ where
     F: Field,
     C: VerifierRoundChannel<F, Slots = PadSlots>,
 {
-    degrees.validate::<F>()?;
+    let degrees = wire.prepare_schedule::<F>(Cow::Borrowed(degrees))?;
     let mut rounds = Vec::with_capacity(degrees.num_rounds());
     for (round, degree) in degrees.degrees().enumerate() {
         let width = wire.width::<F>(degree)?;
@@ -310,13 +330,12 @@ mod tests {
 
     #[test]
     fn masked_rounds_validate_the_schedule_before_reading() {
-        let wire = RoundWire::Compressed;
         let mut tape = Tape {
             next_slot: 0,
             specs: Vec::new(),
             short: 0,
         };
-        for degree in [0, usize::MAX] {
+        for (degree, wire) in [(0, RoundWire::Full), (usize::MAX, RoundWire::Compressed)] {
             let schedule = DegreeSchedule::uniform(1, degree);
             let error = receive_masked_rounds(&schedule, wire, &mut tape).unwrap_err();
             assert_eq!(tape.specs, []);
@@ -339,6 +358,7 @@ mod tests {
             }
         }
 
+        let wire = RoundWire::Compressed;
         let schedule = DegreeSchedule::uniform(0, 0);
         let rounds = receive_masked_rounds(&schedule, wire, &mut tape).unwrap();
         assert_eq!(tape.specs, []);
