@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::{cell::Cell, sync::Arc};
 
 use common::jolt_device::JoltDevice;
 use jolt_claims::protocols::jolt::{geometry::dimensions::JoltFormulaDimensions, JoltRelationId};
@@ -6,8 +6,8 @@ use jolt_crypto::VectorCommitment;
 use jolt_field::JoltField;
 use jolt_openings::{CommitmentScheme, GroupCommitmentMetadata, GroupSetupMetadata};
 use jolt_transcript::{
-    verifier_transcript, ChallengeCodec, Encoding, FieldTranscript, ShapeTranscript, Transcript,
-    UniformBytes, VerifierState,
+    verifier_transcript, BytesMsg, ChallengeCodec, DigestHasher, Encoding, FieldTranscript,
+    ShapeTranscript, Transcript, UniformBytes, VerifierState,
 };
 use jolt_zk::masking::{
     CommittedPadsView, FinishedMaskedSession, MaskedGroupOpening, MaskedMessages, MaskedReader,
@@ -15,6 +15,7 @@ use jolt_zk::masking::{
     ZkError,
 };
 use serde::{Deserialize, Serialize};
+use sha3::Digest;
 
 use super::{
     groups::{GroupPlans, Groups},
@@ -31,8 +32,8 @@ use crate::{
     },
     validate_inputs_from_parts,
     verifier::validate_program_profile,
-    CheckedInputs, JoltStatement, JoltVerifierPreprocessing, ProofTranscriptConfig, VerifierError,
-    JOLT_SESSION,
+    CheckedInputs, JoltStatement, JoltVerifierPreprocessing, ProgramPreprocessing,
+    ProofTranscriptConfig, VerifierError, JOLT_SESSION,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,11 +194,99 @@ where
         )
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "these serde structs contain only scalar fields and ranges"
+    )]
+    fn pad_schedule_key(&self) -> [u8; 32] {
+        let mut hash = DigestHasher::new();
+        hash.update(b"jolt/whiteout-pad-schedule-key/v1");
+        let d = self.dimensions;
+        let dimensions = [
+            d.trace.log_t(),
+            d.ra_layout.instruction(),
+            d.ra_layout.bytecode(),
+            d.ra_layout.ram(),
+            d.instruction_read_raf.log_t(),
+            d.instruction_read_raf.instruction_address_bits(),
+            d.instruction_read_raf.num_virtual_ra_polys(),
+            d.instruction_ra_virtualization.log_t(),
+            d.instruction_ra_virtualization.num_virtual_ra_polys(),
+            d.instruction_ra_virtualization.num_committed_per_virtual(),
+            d.instruction_ra_virtualization.num_committed_ra_polys(),
+            d.bytecode_read_raf.log_t(),
+            d.bytecode_read_raf.log_k(),
+            d.bytecode_read_raf.num_committed_ra_polys(),
+            d.ram_ra_virtualization.log_t(),
+            d.ram_ra_virtualization.num_committed_ra_polys(),
+        ];
+        let checked = &self.checked;
+        let program = &self.preprocessing.program;
+        let encoding = bincode::config::standard();
+        hash.update(
+            bincode::serde::encode_to_vec(
+                (
+                    self.statement.protocol,
+                    self.statement.config,
+                    checked.trace_length,
+                    checked.ram_K,
+                    checked.untrusted_advice_commitment_present,
+                    checked.trusted_advice_commitment_present,
+                    checked.zk,
+                    dimensions,
+                    checked.public_io.panic,
+                    &checked.public_io.memory_layout,
+                    program.bytecode_len(),
+                    program.program_image_len_words(),
+                    checked.preprocessing_digest,
+                ),
+                encoding,
+            )
+            .expect("pad schedule shape encodes into a byte vector"),
+        );
+        match program {
+            ProgramPreprocessing::Full(full) => {
+                hash.update([0u8]);
+                hash.update(
+                    bincode::serde::encode_to_vec(
+                        (
+                            full.bytecode.entry_bytecode_index(),
+                            Arc::as_ptr(full).addr(),
+                        ),
+                        encoding,
+                    )
+                    .expect("full program identity contains only scalar fields"),
+                );
+            }
+            ProgramPreprocessing::Committed(committed) => {
+                hash.update([1u8]);
+                hash.update(
+                    bincode::serde::encode_to_vec(&committed.meta, encoding)
+                        .expect("committed program metadata contains only scalar fields"),
+                );
+                for commitment in [
+                    &committed.bytecode_commitment,
+                    &committed.program_image_commitment,
+                ] {
+                    hash.update(BytesMsg(commitment.encode().as_ref()).encode());
+                }
+            }
+        }
+        hash.finalize().into()
+    }
+
     pub fn pad_layout<M>(&self, shape: &M::Shape) -> Result<PadSchedule, VerifierError>
     where
         M: MaskedGroupOpening<PCS::Field, GroupCommitment = PCS::Output>,
         M::Sponge: UniformBytes,
     {
+        let key = self.pad_schedule_key();
+        if let Some((layout, prefix_auxiliary)) = M::cached_pad_schedule(shape, key) {
+            return Ok(PadSchedule {
+                layout,
+                prefix_auxiliary,
+            });
+        }
         let mut transcript = ShapeTranscript::<M::Sponge>::new();
         let nonces = StagePowNonces::new();
         let mut session = MaskedSession::new(CommittedPadsView::counting(), MaskedReader::zeros());
@@ -212,10 +301,12 @@ where
             .check_stages(&mut domain, session.pads.used(), |opening| {
                 Some(opening.pad)
             })?;
-        Ok(PadSchedule {
+        let schedule = PadSchedule {
             layout: domain.layout()?,
             prefix_auxiliary,
-        })
+        };
+        M::cache_pad_schedule(shape, key, &schedule.layout, schedule.prefix_auxiliary)?;
+        Ok(schedule)
     }
 
     fn verifier_session<'m, M>(
@@ -426,4 +517,143 @@ where
     transcript.check_eof()?;
     observe("whiteout_tail");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use jolt_akita::{
+        whiteout::{AkitaWhiteoutFinalGroup, AkitaWhiteoutOpening, AkitaWhiteoutSetup},
+        AkitaChunkProfile, AkitaField, AkitaScheduleArtifacts, AkitaScheme,
+    };
+    use jolt_crypto::NoVectorCommitment;
+    use jolt_program::preprocess::compute_min_ram_k;
+    use jolt_prover::ProverConfig;
+
+    use super::*;
+    use crate::{config::MIN_PADDED_TRACE_LENGTH, verifier::tests::test_program};
+
+    #[test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "construct a valid Whiteout verifier fixture"
+    )]
+    fn whiteout_pad_schedule_cache_misses_on_statement_changes() {
+        type Opening = AkitaWhiteoutOpening;
+        let mut program = test_program();
+        program.ram.min_bytecode_address = common::constants::RAM_START_ADDRESS;
+        program.ram.bytecode_words = vec![0];
+        let memory = program.memory_layout.clone();
+        let trace_length = MIN_PADDED_TRACE_LENGTH;
+        let ram_k = compute_min_ram_k(
+            program.ram.min_bytecode_address,
+            program.ram.bytecode_words.len(),
+            &memory,
+        )
+        .unwrap();
+        let prover_config =
+            ProverConfig::from_padded_dimensions::<AkitaField>(trace_length, ram_k, trace_length)
+                .unwrap();
+        let config = ProofTranscriptConfig {
+            rw_config: prover_config.rw_config,
+            one_hot_config: prover_config.one_hot_config,
+            trace_polynomial_order: prover_config.trace_polynomial_order,
+        };
+        let dimensions = formula_dimensions_from_parts(
+            config.one_hot_config,
+            crate::num::ilog2(trace_length),
+            program.bytecode.code_size,
+            ram_k,
+            JoltRelationId::HammingWeightClaimReduction,
+        )
+        .unwrap();
+        let plans =
+            GroupPlans::from_shape(&config, &dimensions, &memory, (false, false), None).unwrap();
+        let groups = plans.shape();
+        let mode = serde_json::from_value(serde_json::json!({
+            "cut_level": 2,
+            "response_digits": 7,
+            "rej1_alpha": 24,
+            "residual_ring_dimension": 256,
+        }))
+        .unwrap();
+        let setup =
+            AkitaWhiteoutSetup::new_on_demand(AkitaWhiteoutFinalGroup::OneHotK16, mode).unwrap();
+        let shape = setup.prepare_shape(&groups).unwrap();
+        let total_precommitted = groups.precommitted.len();
+        let statement = WhiteoutStatement {
+            protocol: JOLT_VERIFIER_CONFIG,
+            config,
+            trace_length,
+            ram_k,
+            trace_commitment: shape
+                .counting_commitment(total_precommitted, plans.trace.layout_digest())
+                .unwrap(),
+            fused_inc_commitment: shape
+                .counting_commitment(
+                    total_precommitted.saturating_sub(1),
+                    plans.fused_inc.layout_digest(),
+                )
+                .unwrap(),
+            untrusted_advice_commitment: None,
+            #[cfg(feature = "field-inline")]
+            field_inc_commitment: shape
+                .counting_commitment(0, plans.field_inc.layout_digest())
+                .unwrap(),
+        };
+        let schedules =
+            AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::default());
+        let (_, pcs_setup) = shape
+            .witness_setup(schedules, plans.trace.layout_digest())
+            .unwrap();
+        let preprocessing =
+            JoltVerifierPreprocessing::<AkitaScheme, NoVectorCommitment<AkitaField>>::new(
+                ProgramPreprocessing::Full(Arc::new(program)),
+                pcs_setup,
+                None,
+            )
+            .unwrap();
+        let io = JoltDevice {
+            memory_layout: memory,
+            ..JoltDevice::default()
+        };
+        let mut context = WhiteoutContext::new(&preprocessing, &statement, &io, None).unwrap();
+        let key = context.pad_schedule_key();
+        assert!(Opening::cached_pad_schedule(&shape, key).is_none());
+        let schedule = context.pad_layout::<Opening>(&shape).unwrap();
+        assert_eq!(
+            Opening::cached_pad_schedule(&shape, key),
+            Some((schedule.layout, schedule.prefix_auxiliary)),
+        );
+
+        let check_miss = |key| assert!(Opening::cached_pad_schedule(&shape, key).is_none());
+        let original = context.checked.clone();
+        let edits: [fn(&mut CheckedInputs); 7] = [
+            |c| c.trace_length <<= 1,
+            |c| c.ram_K <<= 1,
+            |c| c.untrusted_advice_commitment_present = true,
+            |c| c.trusted_advice_commitment_present = true,
+            |c| c.zk = false,
+            |c| c.public_io.panic = true,
+            |c| c.public_io.memory_layout.max_input_size ^= 1,
+        ];
+        for edit in edits {
+            edit(&mut context.checked);
+            check_miss(context.pad_schedule_key());
+            context.checked = original.clone();
+        }
+
+        let mut changed_statement = statement.clone();
+        changed_statement.config.rw_config.ram_rw_phase1_num_rounds = u8::MAX;
+        context.statement = &changed_statement;
+        check_miss(context.pad_schedule_key());
+        assert!(context.pad_layout::<Opening>(&shape).is_err());
+        context.statement = &statement;
+
+        let mut changed_preprocessing = preprocessing.clone();
+        if let ProgramPreprocessing::Full(full) = &mut changed_preprocessing.program {
+            Arc::make_mut(full).bytecode.code_size <<= 1;
+        }
+        context.preprocessing = &changed_preprocessing;
+        check_miss(context.pad_schedule_key());
+    }
 }

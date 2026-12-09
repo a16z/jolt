@@ -232,28 +232,44 @@ fn measure(name: &str) {
         prove_clear(&witness, &prep, &config, &io)
     });
     let prove_ms = prove_start.elapsed().as_secs_f64() * 1e3;
+    let bytes = postcard::to_stdvec(&proof)
+        .expect("encode benchmark proof")
+        .len();
+    drop(witness);
+    #[cfg(feature = "zk")]
+    let tail_sizes = {
+        let frames = tail::decode(&proof, &prep, &prover_setup, &io);
+        let sizes = (
+            frames.pad_len,
+            frames.tail_offset - frames.pad_len,
+            proof.narg.len() - frames.tail_offset,
+            frames.proof.completion.opening_proof.proof_bytes.len(),
+            postcard::to_stdvec(&proof.masked_messages)
+                .expect("encode masked tape")
+                .len(),
+        );
+        drop(prover_setup);
+        sizes
+    };
+    drop(prep.pcs_setup);
+    let verifier_prep = prep.verifier;
+
     #[cfg(feature = "parallel")]
     println!("{name} rayon_threads={}", rayon::current_num_threads());
     let verify_prep_start = Instant::now();
     #[cfg(feature = "zk")]
     let verifier_setup = {
         let setup = setup(&config);
-        let _ = whiteout::prepare_verifier(&prep.verifier, &setup, &config, false, false)
+        let _ = whiteout::prepare_verifier(&verifier_prep, &setup, &config, false, false)
             .expect("Akita ZK verifier preprocessing");
         setup
     };
     #[cfg(not(feature = "zk"))]
-    let verifier_prep = {
-        use jolt_akita::AkitaScheme;
-        use jolt_openings::CommitmentScheme;
-        use jolt_verifier::JoltVerifierPreprocessing;
-        JoltVerifierPreprocessing::new(
-            prep.verifier.program.clone(),
-            AkitaScheme::verifier_setup(&prep.pcs_setup),
-            None,
-        )
-        .expect("clear Akita verifier preprocessing")
-    };
+    use jolt_verifier::JoltVerifierPreprocessing;
+    #[cfg(not(feature = "zk"))]
+    let verifier_prep =
+        JoltVerifierPreprocessing::new(verifier_prep.program, verifier_prep.pcs_setup, None)
+            .expect("clear Akita verifier preprocessing");
     let verifier_preprocess_ms = verify_prep_start.elapsed().as_secs_f64() * 1e3;
     let verify_start = Instant::now();
     let mut phase_start = verify_start;
@@ -265,7 +281,7 @@ fn measure(name: &str) {
     };
     #[cfg(feature = "zk")]
     jolt_verifier::stages::zk::whiteout::verify_whiteout_observed::<_, _, AkitaWhiteoutOpening>(
-        &prep.verifier,
+        &verifier_prep,
         &verifier_setup,
         &proof,
         &io,
@@ -295,9 +311,6 @@ fn measure(name: &str) {
     }
     let verify_ms = verify_start.elapsed().as_secs_f64() * 1e3;
     println!("{name} verifier_breakdown_ns={verify_breakdown:?}");
-    let bytes = postcard::to_stdvec(&proof)
-        .expect("encode benchmark proof")
-        .len();
     println!("{name} T={} proof_bytes={bytes} prover_preprocess_ms={prep_ms:.3} verifier_preprocess_ms={verifier_preprocess_ms:.3} witness_ms={witness_ms:.3} warm_prove_ms={prove_ms:.3} verify_ms={verify_ms:.3}", config.trace_length);
     let timings = timings.0.lock().expect("timings lock");
     assert!(!timings.ns.contains_key("whiteout_shape_setup"));
@@ -308,11 +321,8 @@ fn measure(name: &str) {
     );
     #[cfg(feature = "zk")]
     {
-        let frames = tail::decode(&proof, &prep, &verifier_setup, &io);
-        println!("{name} pad_bytes={} masked_prefix_bytes={} tail_bytes={} completion_opening_bytes={} masked_tape_bytes={}",
-            frames.pad_len, frames.tail_offset - frames.pad_len, proof.narg.len() - frames.tail_offset,
-            frames.proof.completion.opening_proof.proof_bytes.len(),
-            postcard::to_stdvec(&proof.masked_messages).expect("encode masked tape").len());
+        let (pad, prefix, tail, completion, tape) = tail_sizes;
+        println!("{name} pad_bytes={pad} masked_prefix_bytes={prefix} tail_bytes={tail} completion_opening_bytes={completion} masked_tape_bytes={tape}");
     }
     #[cfg(not(feature = "zk"))]
     println!(

@@ -6,7 +6,7 @@ use jolt_field::{Fp128x8i32, Zero};
 use rayon::prelude::*;
 
 use super::digit_windows::{flush_digit_accumulators, DigitWindows};
-use super::ntt_commit::{PreparedNttCommit, MAX_NTT_POSITIONS};
+use super::ntt_commit::PreparedNttCommit;
 use super::source::TraceOneHotColumn;
 use super::traversal::{
     flush_deferred_rank, flush_wide, row_is_committed, trace_block_task_schedule,
@@ -72,13 +72,11 @@ pub(super) fn commit_columns<const D: usize>(
             COMMIT_TASKS_PER_RAYON_WORKER,
         );
         let num_columns = source.rows.num_columns();
-        let ntt_commit = a_rows
-            .first()
-            .and_then(|row| PreparedNttCommit::new(source, plan, row));
-        if ntt_commit.is_some() {
+        let ntt_commit = PreparedNttCommit::new(source, plan, &a_rows);
+        if let Some(ntt_commit) = &ntt_commit {
             // Splitting inside a reconstruction batch repeats inverse transforms
             // and leaves each task with a separately reduced partial commitment.
-            schedule = schedule.with_ring_alignment(MAX_NTT_POSITIONS);
+            schedule = schedule.with_ring_alignment(ntt_commit.max_ntt_positions());
         }
         let _accumulate_span = tracing::info_span!(
             "trace_onehot_commit_accumulate",

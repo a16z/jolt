@@ -206,10 +206,13 @@ impl AkitaWhiteoutSetup {
             witness_len,
             compressor,
             tails: Mutex::new(Vec::new()),
+            pad_schedules: Mutex::new(BTreeMap::new()),
             artifacts: self.artifacts.clone(),
         })
     }
 }
+
+type PadSchedules = BTreeMap<[u8; 32], (PadLayout, usize)>;
 
 pub struct AkitaWhiteoutShape {
     pub(super) groups: MaskedOpeningShape,
@@ -221,6 +224,7 @@ pub struct AkitaWhiteoutShape {
     witness_len: usize,
     artifacts: Option<Arc<AkitaZkScheduleArtifacts>>,
     tails: Mutex<Vec<(PadLayout, Arc<TailSetup>)>>,
+    pub(super) pad_schedules: Mutex<PadSchedules>,
 }
 
 pub(super) type TailSetup = WhiteoutSetup<AkitaField, Completion>;
@@ -277,10 +281,17 @@ impl AkitaWhiteoutShape {
     pub fn prepare_tail_prover(&self, layout: &PadLayout) -> Result<(), ZkError> {
         let tail = self.prepare_tail(layout)?;
         with_backend_pool(|| {
+            with_opening!(&self.opening, |opening| opening.pcs.prover().map(|_| ()))?;
+            tail.completion_pcs().prepare_prover()?;
             self.compressor.prepare_prover();
             tail.prepare_prover();
-        });
-        Ok(())
+            Ok::<(), AkitaError>(())
+        })
+        .map_err(backend_error)
+    }
+
+    pub fn release_post_commit_residency(&self) -> Result<(), ZkError> {
+        with_opening!(&self.opening, |opening| opening.pcs.trim_caches()).map_err(backend_error)
     }
 
     pub(super) fn plan_tail(
@@ -441,7 +452,7 @@ pub(super) fn producer_config(config: WhiteoutConfig) -> Result<WhiteoutConfig, 
     )
 }
 
-fn poisoned_setup() -> ZkError {
+pub(super) fn poisoned_setup() -> ZkError {
     ZkError::InvalidLayout {
         reason: "Whiteout setup cache lock is poisoned",
     }
@@ -458,12 +469,17 @@ impl<Cfg: CommitmentConfig<Field = AkitaField, ExtField = AkitaField>> Commitmen
     const RING_DIMENSION_SCHEDULE: RingDimensionSchedule = Cfg::RING_DIMENSION_SCHEDULE;
     const IS_ZK: bool = true;
 
+    #[expect(
+        clippy::panic,
+        reason = "a new base family needs an explicit mode catalog"
+    )]
     fn schedule_family_name() -> &'static str {
         match Cfg::schedule_family_name() {
             "jolt-fp128-onehot-k16-direct-planner" => "jolt-fp128-zk-onehot-k16",
             "jolt-fp128-onehot-k256-direct-planner" => "jolt-fp128-zk-onehot-k256",
             "jolt-fp128-dense-bounded" => "jolt-fp128-zk-dense-bounded",
-            _ => "jolt-fp128-zk-dense-full",
+            "jolt-fp128-dense-full" => "jolt-fp128-zk-dense-full",
+            unknown => panic!("unknown Akita ZK schedule family {unknown}"),
         }
     }
     fn decomposition() -> DecompositionParams {

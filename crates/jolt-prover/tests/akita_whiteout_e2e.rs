@@ -48,7 +48,6 @@ use {
     jolt_verifier::VerifierError,
     jolt_witness::{JoltVmWitnessInputs, TraceBackend},
     rand_core::OsRng,
-    std::sync::{Arc, LazyLock},
 };
 
 fn prepare(name: &'static str, inputs: Vec<u8>, output: Vec<u8>) -> PreparedGuest {
@@ -141,14 +140,10 @@ fn setup(config: &ProverConfig) -> AkitaWhiteoutSetup {
     };
     const ALPHA: u32 = 24;
     let Ok(alpha) = std::env::var("JOLT_ZK_ALPHA") else {
-        static ARTIFACTS: LazyLock<Arc<AkitaZkScheduleArtifacts>> = LazyLock::new(|| {
-            let config = WhiteoutConfig::new(3, 7, ALPHA, 256).expect("Akita ZK configuration");
-            Arc::new(
-                AkitaZkScheduleArtifacts::from_default_directory(config)
-                    .expect("Akita ZK artifacts"),
-            )
-        });
-        return AkitaWhiteoutSetup::from_zk_schedule_artifacts(group, Arc::clone(&ARTIFACTS));
+        let config = WhiteoutConfig::new(3, 7, ALPHA, 256).expect("Akita ZK configuration");
+        let artifacts = AkitaZkScheduleArtifacts::shared_from_default_directory(config)
+            .expect("Akita ZK artifacts");
+        return AkitaWhiteoutSetup::from_zk_schedule_artifacts(group, artifacts);
     };
     let alpha = alpha.parse().expect("integer alpha");
     let cut = std::env::var("JOLT_ZK_CUT").map_or_else(

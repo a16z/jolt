@@ -1,48 +1,52 @@
 use akita_algebra::{CrtNttParamSet, CyclotomicCrtNtt, DigitMontLut, MontCoeff};
 
-/// Coefficients per committed row window of a `K = 16` one-hot ring.
-pub(super) const WINDOW: usize = 16;
-/// Row windows per `D = 512` ring.
-pub(super) const ROWS: usize = 32;
-
 /// Forward negacyclic NTT of a binary ring in which every row window sets at
 /// most one coefficient, in a fixed permutation of the library's slot order.
 ///
-/// Write `X^(WINDOW*r + v)` for the coefficient of row `r` and hot value `v`.
+/// Write `X^(window*r + v)` for the coefficient of row `r` and hot value `v`.
 /// Every NTT slot evaluates at a root `alpha` with `alpha^D = -1`, and the
-/// slots split into `ROWS` classes sharing `beta = alpha^WINDOW`. Within a
-/// class, `alpha = gamma * omega^t` for a primitive `WINDOW`-th root `omega`,
+/// slots split into `rows` classes sharing `beta = alpha^window`. Within a
+/// class, `alpha = gamma * omega^t` for a primitive `window`-th root `omega`,
 /// so slot `(class, t)` equals `sum_v omega^(t v) * A[v][class]`, where
 /// `A[v][class]` sums `scale * beta^r * gamma^v` over the rows with value `v`.
 /// The row terms are tabulated, leaving vector additions per committed row and
-/// one `WINDOW`-point DFT across classes.
+/// one `window`-point DFT across classes.
 ///
 /// The roots, Montgomery scale and slot order are read from the library's own
-/// transform of `1` and `X`, so lane `i` agrees modulo `p` with the library's
-/// slot [`Self::slot`]`(i)`. Pointwise products are order-agnostic: callers
+/// transform of `1` and `X`, so lane `i` agrees modulo `p` with the library slot
+/// `slots[i]`. Pointwise products are order-agnostic: callers
 /// permute their other operand with [`Self::to_lane_order`] and restore
 /// library order with [`Self::to_library_order`] before an inverse NTT.
 /// Outputs are canonical, within the `(-p, p)` contract of those products.
 pub(super) struct OneHotNtt {
     p: u32,
-    /// `[v][r]` lanes of `scale * beta_class^r * gamma_class^v`.
-    row_terms: Vec<[u32; ROWS]>,
-    /// `omega^j` and its Shoup quotient for the DIF twiddles `j < WINDOW / 2`.
-    twiddles: [(u32, u32); WINDOW / 2],
-    /// Library slot of lane `ROWS * i + class`, where DIF row `i` holds the
+    window: usize,
+    rows: usize,
+    /// `[value][row][class]` lanes of `scale * beta_class^r * gamma_class^v`.
+    row_terms: Vec<u32>,
+    /// `omega^j` and its Shoup quotient for the DIF twiddles `j < window / 2`.
+    twiddles: Vec<(u32, u32)>,
+    /// Library slot of lane `rows * i + class`, where DIF row `i` holds the
     /// bit-reversed DFT index.
-    slots: Vec<u16>,
+    slots: Vec<usize>,
 }
 
 impl OneHotNtt {
     pub(super) fn new<const D: usize>(
         params: &CrtNttParamSet<i32, 1, D>,
         lut: &DigitMontLut<i32, 1>,
+        window: usize,
     ) -> Option<Self> {
         let p = u32::try_from(params.primes[0].p).ok()?;
-        if D != WINDOW * ROWS || p >= 1 << 30 {
+        if window < 2
+            || !window.is_power_of_two()
+            || D < window
+            || !D.is_multiple_of(window)
+            || p >= 1 << 30
+        {
             return None;
         }
+        let rows = D / window;
         let image = |shift: usize| {
             let mut digits = [0i8; D];
             digits[shift] = 1;
@@ -59,11 +63,11 @@ impl OneHotNtt {
         let scale_inv = inverse(scale, p);
         let alphas = x.map(|value| mul(value, scale_inv, p));
 
-        let mut class_of = [usize::MAX; D];
-        let mut betas = Vec::with_capacity(ROWS);
-        let mut gammas = Vec::with_capacity(ROWS);
+        let mut class_of = [0; D];
+        let mut betas = Vec::with_capacity(rows);
+        let mut gammas = Vec::with_capacity(rows);
         for (slot, &alpha) in alphas.iter().enumerate() {
-            let beta = pow(alpha, WINDOW as u64, p);
+            let beta = pow(alpha, window as u64, p);
             let class = betas
                 .iter()
                 .position(|&known| known == beta)
@@ -72,125 +76,239 @@ impl OneHotNtt {
                     gammas.push(alpha);
                     betas.len() - 1
                 });
-            if class >= ROWS {
+            if class >= rows {
                 return None;
             }
             class_of[slot] = class;
         }
-        if betas.len() != ROWS {
+        if betas.len() != rows {
             return None;
         }
 
+        let gamma_inverses: Vec<_> = gammas.iter().map(|&gamma| inverse(gamma, p)).collect();
         let omega = (0..D)
             .filter(|&slot| class_of[slot] == 0)
-            .map(|slot| mul(alphas[slot], inverse(gammas[0], p), p))
-            .find(|&ratio| pow(ratio, (WINDOW / 2) as u64, p) != 1)?;
-        if pow(omega, WINDOW as u64, p) != 1 {
+            .map(|slot| mul(alphas[slot], gamma_inverses[0], p))
+            .find(|&ratio| pow(ratio, (window / 2) as u64, p) != 1)?;
+        if pow(omega, window as u64, p) != 1 {
             return None;
         }
-        let omega_powers: Vec<u32> = (0..WINDOW as u64).map(|j| pow(omega, j, p)).collect();
+        let omega_powers: Vec<u32> = (0..window as u64).map(|j| pow(omega, j, p)).collect();
 
-        let mut slots = vec![u16::MAX; D];
+        let mut slots = vec![None; D];
         for (slot, &alpha) in alphas.iter().enumerate() {
             let class = class_of[slot];
-            let ratio = mul(alpha, inverse(gammas[class], p), p);
+            let ratio = mul(alpha, gamma_inverses[class], p);
             let t = omega_powers.iter().position(|&power| power == ratio)?;
-            let lane = &mut slots[ROWS * bit_reverse(t) + class];
-            if *lane != u16::MAX {
+            let lane = &mut slots[rows * bit_reverse(t, window) + class];
+            if lane.replace(slot).is_some() {
                 return None;
             }
-            *lane = u16::try_from(slot).ok()?;
         }
 
-        let mut row_terms = vec![[0u32; ROWS]; WINDOW * ROWS];
+        let mut row_terms = vec![0u32; D * rows];
         for (class, (&beta, &gamma)) in betas.iter().zip(&gammas).enumerate() {
             let mut gamma_power = scale;
-            for v in 0..WINDOW {
+            for v in 0..window {
                 let mut term = gamma_power;
-                for r in 0..ROWS {
-                    row_terms[v * ROWS + r][class] = term;
+                for r in 0..rows {
+                    row_terms[(v * rows + r) * rows + class] = term;
                     term = mul(term, beta, p);
                 }
                 gamma_power = mul(gamma_power, gamma, p);
             }
         }
-        let twiddles = std::array::from_fn(|j| (omega_powers[j], shoup(omega_powers[j], p)));
+        let twiddles = omega_powers[..window / 2]
+            .iter()
+            .map(|&w| (w, shoup(w, p)))
+            .collect();
 
         Some(Self {
             p,
+            window,
+            rows,
             row_terms,
             twiddles,
-            slots,
+            slots: slots.into_iter().collect::<Option<_>>()?,
         })
     }
 
-    /// Transform the binary ring with ones at `shifts`, each `WINDOW * row +
+    /// Transform the binary ring with ones at `shifts`, each `window * row +
     /// value` with at most one shift per row, into `out` in lane order.
     pub(super) fn transform<const D: usize>(
         &self,
         shifts: &[usize],
         out: &mut [MontCoeff<i32>; D],
     ) {
-        // Every lane stays in [0, 2p): additions reach at most 4p < 2^32,
-        // Shoup products accept any u32 and return [0, 2p).
-        let mut lanes = [[0u32; ROWS]; WINDOW];
-        for &shift in shifts {
-            let value = shift % WINDOW;
-            self.add_terms(
-                &mut lanes[value],
-                &self.row_terms[value * ROWS + shift / WINDOW],
-            );
-        }
-        for half in [8, 4, 2] {
-            let stride = WINDOW / (2 * half);
-            for start in (0..WINDOW).step_by(2 * half) {
-                let (lo, hi) = lanes[start..start + 2 * half].split_at_mut(half);
-                for (j, (a, b)) in lo.iter_mut().zip(hi).enumerate() {
-                    self.butterfly(a, b, self.twiddles[j * stride]);
-                }
-            }
-        }
-        for (pair, out) in lanes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .zip(out.as_chunks_mut::<{ 2 * ROWS }>().0)
-        {
-            self.final_butterfly(&pair[0], &pair[1], out);
+        match self.rows {
+            16 => self.transform_fixed::<D, 16>(shifts, out),
+            32 => self.transform_fixed::<D, 32>(shifts, out),
+            64 => self.transform_fixed::<D, 64>(shifts, out),
+            128 => self.transform_fixed::<D, 128>(shifts, out),
+            _ => self.transform_dynamic(shifts, out),
         }
     }
 
-    // The lane helpers stay out of line and index fixed-length arrays:
-    // inlined into `transform`, LLVM fully unrolls their 32-lane loops before
-    // vectorizing and emits scalar code.
+    fn transform_fixed<const D: usize, const ROWS: usize>(
+        &self,
+        shifts: &[usize],
+        out: &mut [MontCoeff<i32>; D],
+    ) {
+        // Every lane stays in [0, 2p): additions reach at most 4p < 2^32,
+        // Shoup products accept any u32 and return [0, 2p).
+        let window = self.window;
+        let mut lanes = [0u32; D];
+        let (lane_chunks, _) = lanes.as_chunks_mut::<ROWS>();
+        let (term_chunks, _) = self.row_terms.as_chunks::<ROWS>();
+        let log_window = window.trailing_zeros();
+        let value_mask = window - 1;
+        for &shift in shifts {
+            let value = shift & value_mask;
+            let row = shift >> log_window;
+            self.add_terms_fixed(&mut lane_chunks[value], &term_chunks[value * ROWS + row]);
+        }
+        let mut half = window / 2;
+        while half > 1 {
+            let stride = window / (2 * half);
+            for block in lane_chunks.chunks_exact_mut(2 * half) {
+                let (lo, hi) = block.split_at_mut(half);
+                for (j, (a, b)) in lo.iter_mut().zip(hi).enumerate() {
+                    self.butterfly_fixed(a, b, self.twiddles[j * stride]);
+                }
+            }
+            half /= 2;
+        }
+        let (out_chunks, _) = out.as_chunks_mut::<ROWS>();
+        for ([a, b], [out_a, out_b]) in lane_chunks
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(out_chunks.as_chunks_mut::<2>().0)
+        {
+            self.final_butterfly_fixed(a, b, out_a, out_b);
+        }
+    }
+
+    fn transform_dynamic<const D: usize>(&self, shifts: &[usize], out: &mut [MontCoeff<i32>; D]) {
+        // Every lane stays in [0, 2p): additions reach at most 4p < 2^32,
+        // Shoup products accept any u32 and return [0, 2p).
+        let (window, rows) = (self.window, self.rows);
+        let mut lanes = [0u32; D];
+        let log_window = window.trailing_zeros();
+        for &shift in shifts {
+            let value_start = (shift & (window - 1)) * rows;
+            let term_start = (value_start + (shift >> log_window)) * rows;
+            self.add_terms(
+                &mut lanes[value_start..][..rows],
+                &self.row_terms[term_start..][..rows],
+            );
+        }
+        let mut half = window / 2;
+        while half > 1 {
+            let stride = window / (2 * half);
+            for block in lanes.chunks_exact_mut(2 * half * rows) {
+                let (lo, hi) = block.split_at_mut(half * rows);
+                for (j, (a, b)) in lo
+                    .chunks_exact_mut(rows)
+                    .zip(hi.chunks_exact_mut(rows))
+                    .enumerate()
+                {
+                    self.butterfly(a, b, self.twiddles[j * stride]);
+                }
+            }
+            half /= 2;
+        }
+        for (pair, out) in lanes
+            .chunks_exact(2 * rows)
+            .zip(out.chunks_exact_mut(2 * rows))
+        {
+            let (a, b) = pair.split_at(rows);
+            self.final_butterfly(a, b, out);
+        }
+    }
+
+    // Keeping the lane loops out of line prevents LLVM from fully unrolling
+    // them before vectorization.
 
     #[inline(never)]
-    fn add_terms(&self, lanes: &mut [u32; ROWS], terms: &[u32; ROWS]) {
+    fn add_terms_fixed<const ROWS: usize>(&self, lanes: &mut [u32; ROWS], terms: &[u32; ROWS]) {
         let p2 = 2 * self.p;
-        for lane in 0..ROWS {
-            lanes[lane] = reduce(lanes[lane] + terms[lane], p2);
+        for (lane, &term) in lanes.iter_mut().zip(terms) {
+            *lane = reduce(*lane + term, p2);
+        }
+    }
+
+    /// DIF butterfly `(a + b, (a - b) * w)` at compile-time lane width `ROWS`.
+    #[inline(never)]
+    fn butterfly_fixed<const ROWS: usize>(
+        &self,
+        a: &mut [u32; ROWS],
+        b: &mut [u32; ROWS],
+        (w, w_shoup): (u32, u32),
+    ) {
+        let (p, p2) = (self.p, 2 * self.p);
+        if w == 1 {
+            for (a, b) in a.iter_mut().zip(b) {
+                let (x, y) = (*a, *b);
+                *a = reduce(x + y, p2);
+                *b = reduce(x + p2 - y, p2);
+            }
+            return;
+        }
+        for (a, b) in a.iter_mut().zip(b) {
+            let (x, y) = (*a, *b);
+            let difference = x + p2 - y;
+            *a = reduce(x + y, p2);
+            let quotient = ((u64::from(difference) * u64::from(w_shoup)) >> 32) as u32;
+            *b = difference
+                .wrapping_mul(w)
+                .wrapping_sub(quotient.wrapping_mul(p));
+        }
+    }
+
+    /// The last DIF stage, whose twiddles are all one, at compile-time lane width `ROWS`.
+    #[inline(never)]
+    fn final_butterfly_fixed<const ROWS: usize>(
+        &self,
+        a: &[u32; ROWS],
+        b: &[u32; ROWS],
+        out_a: &mut [MontCoeff<i32>; ROWS],
+        out_b: &mut [MontCoeff<i32>; ROWS],
+    ) {
+        let (p, p2) = (self.p, 2 * self.p);
+        for ((&x, &y), (out_a, out_b)) in a.iter().zip(b).zip(out_a.iter_mut().zip(out_b)) {
+            *out_a = MontCoeff::from_raw(reduce(reduce(x + y, p2), p) as i32);
+            *out_b = MontCoeff::from_raw(reduce(reduce(x + p2 - y, p2), p) as i32);
+        }
+    }
+
+    #[inline(never)]
+    fn add_terms(&self, lanes: &mut [u32], terms: &[u32]) {
+        let p2 = 2 * self.p;
+        for (lane, &term) in lanes.iter_mut().zip(terms) {
+            *lane = reduce(*lane + term, p2);
         }
     }
 
     /// DIF butterfly `(a + b, (a - b) * w)`; the unit twiddle skips the
     /// product.
     #[inline(never)]
-    fn butterfly(&self, a: &mut [u32; ROWS], b: &mut [u32; ROWS], (w, w_shoup): (u32, u32)) {
+    fn butterfly(&self, a: &mut [u32], b: &mut [u32], (w, w_shoup): (u32, u32)) {
         let (p, p2) = (self.p, 2 * self.p);
         if w == 1 {
-            for lane in 0..ROWS {
-                let (x, y) = (a[lane], b[lane]);
-                a[lane] = reduce(x + y, p2);
-                b[lane] = reduce(x + p2 - y, p2);
+            for (a, b) in a.iter_mut().zip(b) {
+                let (x, y) = (*a, *b);
+                *a = reduce(x + y, p2);
+                *b = reduce(x + p2 - y, p2);
             }
             return;
         }
-        for lane in 0..ROWS {
-            let (x, y) = (a[lane], b[lane]);
+        for (a, b) in a.iter_mut().zip(b) {
+            let (x, y) = (*a, *b);
             let difference = x + p2 - y;
-            a[lane] = reduce(x + y, p2);
+            *a = reduce(x + y, p2);
             let quotient = ((u64::from(difference) * u64::from(w_shoup)) >> 32) as u32;
-            b[lane] = difference
+            *b = difference
                 .wrapping_mul(w)
                 .wrapping_sub(quotient.wrapping_mul(p));
         }
@@ -198,13 +316,12 @@ impl OneHotNtt {
 
     /// The last DIF stage, whose twiddles are all one, written canonically.
     #[inline(never)]
-    fn final_butterfly(&self, a: &[u32; ROWS], b: &[u32; ROWS], out: &mut [MontCoeff<i32>]) {
+    fn final_butterfly(&self, a: &[u32], b: &[u32], out: &mut [MontCoeff<i32>]) {
         let (p, p2) = (self.p, 2 * self.p);
-        let (out_a, out_b) = out.split_at_mut(ROWS);
-        for lane in 0..ROWS {
-            let (x, y) = (a[lane], b[lane]);
-            out_a[lane] = MontCoeff::from_raw(reduce(reduce(x + y, p2), p) as i32);
-            out_b[lane] = MontCoeff::from_raw(reduce(reduce(x + p2 - y, p2), p) as i32);
+        let (out_a, out_b) = out.split_at_mut(self.rows);
+        for ((&x, &y), (out_a, out_b)) in a.iter().zip(b).zip(out_a.iter_mut().zip(out_b)) {
+            *out_a = MontCoeff::from_raw(reduce(reduce(x + y, p2), p) as i32);
+            *out_b = MontCoeff::from_raw(reduce(reduce(x + p2 - y, p2), p) as i32);
         }
     }
 
@@ -212,7 +329,7 @@ impl OneHotNtt {
     pub(super) fn to_lane_order<const D: usize>(&self, ring: &mut [MontCoeff<i32>; D]) {
         let library = *ring;
         for (lane, &slot) in ring.iter_mut().zip(&self.slots) {
-            *lane = library[usize::from(slot)];
+            *lane = library[slot];
         }
     }
 
@@ -220,7 +337,7 @@ impl OneHotNtt {
     pub(super) fn to_library_order<const D: usize>(&self, ring: &mut [MontCoeff<i32>; D]) {
         let lanes = *ring;
         for (&value, &slot) in lanes.iter().zip(&self.slots) {
-            ring[usize::from(slot)] = value;
+            ring[slot] = value;
         }
     }
 }
@@ -230,8 +347,8 @@ fn reduce(value: u32, bound: u32) -> u32 {
     value.min(value.wrapping_sub(bound))
 }
 
-fn bit_reverse(index: usize) -> usize {
-    index.reverse_bits() >> (usize::BITS - WINDOW.trailing_zeros())
+fn bit_reverse(index: usize, window: usize) -> usize {
+    index.reverse_bits() >> (usize::BITS - window.trailing_zeros())
 }
 
 fn shoup(w: u32, p: u32) -> u32 {
@@ -265,9 +382,7 @@ mod tests {
     use super::*;
     use akita_algebra::tables::q128_primes;
 
-    const D: usize = WINDOW * ROWS;
-
-    fn library(
+    fn library<const D: usize>(
         shifts: &[usize],
         params: &CrtNttParamSet<i32, 1, D>,
         lut: &DigitMontLut<i32, 1>,
@@ -281,11 +396,11 @@ mod tests {
         ring.limbs[0].map(MontCoeff::raw)
     }
 
-    #[test]
-    fn matches_library_transform_modulo_prime() {
-        let params = CrtNttParamSet::new([q128_primes()[0]]);
+    fn check_transform<const D: usize>(window: usize) {
+        let rows = D / window;
+        let params = CrtNttParamSet::<i32, 1, D>::new([q128_primes()[0]]);
         let lut = DigitMontLut::new_with_digit_bound(&params, 2);
-        let ntt = OneHotNtt::new(&params, &lut).unwrap();
+        let ntt = OneHotNtt::new(&params, &lut, window).unwrap();
         let p = params.primes[0].p;
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = |bound: usize| {
@@ -296,15 +411,15 @@ mod tests {
         };
         let mut cases: Vec<Vec<usize>> = vec![
             vec![],
-            (0..ROWS).map(|row| row * WINDOW).collect(),
-            (0..ROWS).map(|row| row * WINDOW + WINDOW - 1).collect(),
+            (0..rows).map(|row| row * window).collect(),
+            (0..rows).map(|row| row * window + window - 1).collect(),
             vec![D - 1],
         ];
         for _ in 0..64 {
             let mut shifts = Vec::new();
-            for row in 0..ROWS {
+            for row in 0..rows {
                 if next(4) != 0 {
-                    shifts.push(row * WINDOW + next(WINDOW));
+                    shifts.push(row * window + next(window));
                 }
             }
             cases.push(shifts);
@@ -329,5 +444,15 @@ mod tests {
                 );
             }
         }
+    }
+    #[test]
+    fn matches_library_transform_modulo_prime() {
+        check_transform::<64>(16);
+        check_transform::<128>(16);
+        check_transform::<256>(16);
+        check_transform::<512>(16);
+        check_transform::<512>(256);
+        check_transform::<64>(2);
+        check_transform::<64>(64);
     }
 }

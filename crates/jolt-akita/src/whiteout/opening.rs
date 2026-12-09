@@ -33,7 +33,7 @@ use crate::{
 
 use super::{
     backend_error,
-    setup::{with_opening, Opening, PlannedOpening},
+    setup::{poisoned_setup, with_opening, Opening, PlannedOpening},
     AkitaWhiteoutFinalGroup, AkitaWhiteoutSetup, AkitaWhiteoutShape,
 };
 
@@ -76,6 +76,7 @@ impl Encoding for TailContext<'_> {
             layout.operand_pads.len() as u64,
         ];
         let mut bytes = self.bridge.to_vec();
+        bytes.push(u8::from(self.manifest.is_some()));
         if let Some(manifest) = self.manifest {
             bytes.extend(manifest);
         }
@@ -99,6 +100,21 @@ impl MaskedGroupOpening<AkitaField> for AkitaWhiteoutOpening {
 
     fn shape(setup: &Self::Setup, groups: &MaskedOpeningShape) -> Result<Self::Shape, ZkError> {
         setup.derive(groups)
+    }
+
+    fn cached_pad_schedule(shape: &Self::Shape, key: [u8; 32]) -> Option<(PadLayout, usize)> {
+        shape.pad_schedules.lock().ok()?.get(&key).cloned()
+    }
+
+    fn cache_pad_schedule(
+        shape: &Self::Shape,
+        key: [u8; 32],
+        layout: &PadLayout,
+        prefix_auxiliary: usize,
+    ) -> Result<(), ZkError> {
+        let mut schedules = shape.pad_schedules.lock().map_err(|_| poisoned_setup())?;
+        let _ = schedules.insert(key, (layout.clone(), prefix_auxiliary));
+        Ok(())
     }
 
     fn receive_pads(

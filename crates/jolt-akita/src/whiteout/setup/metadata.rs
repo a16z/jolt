@@ -36,6 +36,9 @@ impl AkitaWhiteoutShape {
             .to_artifact_bytes())
         .map_err(|error| OpeningsError::InvalidSetup(error.to_string()))?;
         let verifier = AkitaVerifierSetup {
+            // `max_num_vars` is the canonical `OneHotTrace` column arity checked by
+            // `validate_one_hot_trace_metadata` and `OneHotTraceSetupMetadata`; larger
+            // precommitted groups are covered by `one_hot_backend_num_vars()` via the catalog.
             max_num_vars: self.groups.num_vars,
             max_num_polys_per_commitment_group: self.groups.num_polys,
             max_total_batch_polys: self.groups.num_polys + self.groups.precommitted.len(),
@@ -59,5 +62,50 @@ impl AkitaWhiteoutShape {
             verifier: verifier.clone(),
         };
         Ok((prover, verifier))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use akita_params::whiteout::WhiteoutConfig;
+    use jolt_zk::masking::{DenseSource, MaskedOpeningShape, PrecommittedShape};
+
+    use super::*;
+    use crate::whiteout::AkitaWhiteoutSetup;
+
+    #[test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "the opening and witness setup are test fixtures"
+    )]
+    fn whiteout_witness_setup_covers_larger_precommitted_group() {
+        let setup = AkitaWhiteoutSetup::new_on_demand(
+            AkitaWhiteoutFinalGroup::OneHotK16,
+            WhiteoutConfig::new(2, 7, 24, 256).unwrap(),
+        )
+        .unwrap();
+        let groups = MaskedOpeningShape {
+            precommitted: vec![PrecommittedShape {
+                num_vars: 17,
+                source: DenseSource::Bounded,
+            }],
+            num_vars: 16,
+            num_polys: 39,
+        };
+        let shape = setup.prepare_shape(&groups).unwrap();
+        let schedules =
+            AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::default());
+        let (_, verifier) = shape.witness_setup(schedules, [0; 32]).unwrap();
+        assert_eq!(verifier.max_num_vars(), 16);
+        let max_precommitted = with_opening!(&shape.opening, |opening| {
+            opening
+                .pcs
+                .catalog
+                .rows()
+                .flat_map(|row| &row.profiles().precommitteds)
+                .map(|profile| profile.group.num_vars())
+                .max()
+        });
+        assert_eq!(max_precommitted, Some(17));
     }
 }

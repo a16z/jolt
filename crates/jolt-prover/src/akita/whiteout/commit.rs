@@ -215,8 +215,11 @@ impl TraceOneHotCommitment for WitnessScheme {
             .map_err(commit_failed)
     }
 
-    fn release_post_commit_residency(_: &Setup) -> Result<(), OpeningsError> {
-        Ok(())
+    fn release_post_commit_residency(setup: &Setup) -> Result<(), OpeningsError> {
+        setup
+            .whiteout
+            .release_post_commit_residency()
+            .map_err(commit_failed)
     }
 }
 

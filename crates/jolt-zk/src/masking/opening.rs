@@ -88,6 +88,21 @@ pub trait MaskedGroupOpening<F: Field> {
     /// [`ZkError`] if the setup has no masked opening of that shape.
     fn shape(setup: &Self::Setup, groups: &MaskedOpeningShape) -> Result<Self::Shape, ZkError>;
 
+    /// Looks up a pad layout and prefix size scoped to this shape and replay key.
+    fn cached_pad_schedule(_shape: &Self::Shape, _key: [u8; 32]) -> Option<(PadLayout, usize)> {
+        None
+    }
+
+    /// Stores a schedule computed by the caller for this shape and replay key.
+    fn cache_pad_schedule(
+        _shape: &Self::Shape,
+        _key: [u8; 32],
+        _layout: &PadLayout,
+        _prefix_auxiliary: usize,
+    ) -> Result<(), ZkError> {
+        Ok(())
+    }
+
     /// Reads the pad commitment of `layout`, at its transcript position
     /// before the first challenge, through
     /// [`CommittedPadsView::receive_payload`].

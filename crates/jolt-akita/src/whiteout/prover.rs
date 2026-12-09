@@ -90,11 +90,9 @@ impl AkitaWhiteoutShape {
                         }
                     };
                 }
+                let backend = &opening.pcs.prover().map_err(backend_error)?.backend;
                 let source = match flavor {
-                    AkitaBackendFlavor::Dense => opening
-                        .pcs
-                        .backend
-                        .import_source(dense_sources(polynomials)?),
+                    AkitaBackendFlavor::Dense => backend.import_source(dense_sources(polynomials)?),
                     AkitaBackendFlavor::OneHot => {
                         let columns = polynomials
                             .iter()
@@ -107,7 +105,7 @@ impl AkitaWhiteoutShape {
                                 })
                             })
                             .collect::<Result<Vec<_>, _>>()?;
-                        opening.pcs.backend.import_source(columns)
+                        backend.import_source(columns)
                     }
                 }
                 .map_err(backend_error)?;
@@ -116,9 +114,7 @@ impl AkitaWhiteoutShape {
                     .catalog
                     .resolve_selection(opening.selection)
                     .map_err(backend_error)?;
-                opening
-                    .pcs
-                    .backend
+                backend
                     .commit(
                         &opening.pcs.catalog,
                         &source,
@@ -153,9 +149,10 @@ impl AkitaWhiteoutShape {
         let output = with_backend_pool(|| {
             let columns = TraceOneHotColumn::new(k, AKITA_SOURCE_RING_DIMENSION, rows)?;
             with_opening!(&self.opening, |opening| {
-                let source = opening.pcs.backend.import_source(columns)?;
+                let backend = &opening.pcs.prover()?.backend;
+                let source = backend.import_source(columns)?;
                 let row = opening.pcs.catalog.resolve_selection(opening.selection)?;
-                opening.pcs.backend.commit(
+                backend.commit(
                     &opening.pcs.catalog,
                     &source,
                     GroupContext::explicit(&row.profiles().final_group),
@@ -254,14 +251,15 @@ impl AkitaWhiteoutOpening {
         let (residual, auxiliary) = with_backend_pool(|| {
             with_opening!(&shape.opening, |opening| {
                 let pcs = &opening.pcs;
+                let prover = pcs.prover().map_err(backend_error)?;
                 let opening_data =
                     SelectedProverOpeningData::from_committed_claims(claims, handles, &pcs.catalog)
                         .map_err(backend_error)?;
                 prove_masked_prefix(
                     pcs.expanded.expanded.descriptor(),
                     &pcs.catalog,
-                    &pcs.backend,
-                    &pcs.prefixes,
+                    &prover.backend,
+                    &prover.prefixes,
                     opening_data,
                     &forms,
                     pads,
@@ -340,13 +338,9 @@ impl<Cfg: CommitmentConfig<Field = AkitaField, ExtField = AkitaField>> PlannedOp
         polys: &[impl MultilinearPoly<AkitaField>],
     ) -> Result<CommitOutput<AkitaField, AkitaField>, ZkError> {
         let dense = dense_sources(polys)?;
-        let source = self
-            .pcs
-            .backend
-            .import_source(dense)
-            .map_err(backend_error)?;
-        self.pcs
-            .backend
+        let backend = &self.pcs.prover().map_err(backend_error)?.backend;
+        let source = backend.import_source(dense).map_err(backend_error)?;
+        backend
             .commit(
                 &producer.catalog,
                 &source,
@@ -389,22 +383,30 @@ impl Completion {
         }
     }
 
+    pub(super) fn prepare_prover(&self) -> Result<(), AkitaError> {
+        self.pcs.prover().map(|_| ())
+    }
+
     fn prover(
         &self,
-    ) -> impl CompletionPcsProver<
-        AkitaField,
-        Commitment = AkitaCompletionCommitment,
-        OpeningProof = AkitaCompletionProof,
-        OpeningHint = CompletionHint,
-    > + '_ {
-        AkitaCompletionProver::new(
+    ) -> Result<
+        impl CompletionPcsProver<
+                AkitaField,
+                Commitment = AkitaCompletionCommitment,
+                OpeningProof = AkitaCompletionProof,
+                OpeningHint = CompletionHint,
+            > + '_,
+        AkitaError,
+    > {
+        let prover = self.pcs.prover()?;
+        Ok(AkitaCompletionProver::new(
             self.pcs.verifier.clone(),
             self.pcs.expanded.expanded.descriptor().clone(),
             self.pcs.catalog.clone(),
-            &self.pcs.backend,
-            &self.pcs.prefixes,
+            &prover.backend,
+            &prover.prefixes,
             |z, aux, nu_z, nu_aux| {
-                let backend = &self.pcs.backend;
+                let backend = &prover.backend;
                 let source_z = backend.import_source(vec![SignedBlockPoly::i32(z, nu_z)?])?;
                 let z = backend.commit(
                     &self.cat_z,
@@ -426,7 +428,7 @@ impl Completion {
                     handle_aux: aux.private_handle,
                 })
             },
-        )
+        ))
     }
 }
 
@@ -478,7 +480,8 @@ impl CompletionPcsProver<AkitaField> for Completion {
         nu_z: usize,
         nu_aux: usize,
     ) -> Result<(Self::Commitment, Self::OpeningHint), AkitaError> {
-        self.prover().commit_completion_groups(z, aux, nu_z, nu_aux)
+        self.prover()?
+            .commit_completion_groups(z, aux, nu_z, nu_aux)
     }
 
     fn prove_opening(
@@ -491,7 +494,7 @@ impl CompletionPcsProver<AkitaField> for Completion {
         v_aux: AkitaField,
         session_tag: &[u8; 32],
     ) -> Result<Self::OpeningProof, AkitaError> {
-        self.prover()
+        self.prover()?
             .prove_opening(commitment, hint, r_z, v_z, r_aux, v_aux, session_tag)
     }
 }

@@ -1,7 +1,8 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs,
     path::{Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex},
 };
 
 use akita_config::{policy_of, CommitmentConfig, TrustedScheduleCatalog};
@@ -76,9 +77,40 @@ fn admit<C: CommitmentConfig>(
 
 impl AkitaZkScheduleArtifacts {
     pub fn from_default_directory(config: WhiteoutConfig) -> Result<Self, OpeningsError> {
-        let directory = std::env::var_os("JOLT_AKITA_SCHEDULE_DIR")
-            .map_or_else(AkitaScheduleArtifacts::packaged_directory, PathBuf::from);
-        Self::from_directory(&directory, config)
+        Self::from_directory(&Self::default_directory(), config)
+    }
+
+    pub fn shared_from_default_directory(
+        config: WhiteoutConfig,
+    ) -> Result<Arc<Self>, OpeningsError> {
+        Self::shared_from_directory(&Self::default_directory(), config)
+    }
+
+    pub fn shared_from_directory(
+        directory: &Path,
+        config: WhiteoutConfig,
+    ) -> Result<Arc<Self>, OpeningsError> {
+        type Bundles = HashMap<(PathBuf, WhiteoutConfig), Arc<AkitaZkScheduleArtifacts>>;
+        static BUNDLES: LazyLock<Mutex<Bundles>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+        let directory = directory.canonicalize().map_err(|error| {
+            OpeningsError::InvalidSetup(format!("{}: {error}", directory.display()))
+        })?;
+        let mut bundles = BUNDLES.lock().map_err(|_| {
+            OpeningsError::InvalidSetup("Akita ZK schedule bundle cache lock is poisoned".into())
+        })?;
+        let key = (directory, config);
+        if let Some(bundle) = bundles.get(&key) {
+            return Ok(Arc::clone(bundle));
+        }
+        let bundle = Arc::new(Self::from_directory(&key.0, config)?);
+        let _ = bundles.insert(key, Arc::clone(&bundle));
+        Ok(bundle)
+    }
+
+    fn default_directory() -> PathBuf {
+        std::env::var_os("JOLT_AKITA_SCHEDULE_DIR")
+            .map_or_else(AkitaScheduleArtifacts::packaged_directory, PathBuf::from)
     }
 
     pub fn from_directory(directory: &Path, config: WhiteoutConfig) -> Result<Self, OpeningsError> {

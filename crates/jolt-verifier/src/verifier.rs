@@ -458,6 +458,7 @@ where
     VC::Output: Encoding,
     T: Transcript,
 {
+    validate_proof_config(&JOLT_VERIFIER_CONFIG, proof.protocol)?;
     #[cfg(all(feature = "akita", feature = "zk"))]
     if JOLT_VERIFIER_CONFIG.zk == ZkConfig::Whiteout {
         return Err(VerifierError::ProtocolAxisUnimplemented {
@@ -465,7 +466,6 @@ where
             pending: "Whiteout proofs must use verify_whiteout",
         });
     }
-    validate_proof_config(&JOLT_VERIFIER_CONFIG, proof.protocol)?;
     validate_proof_consistency(proof, JOLT_VERIFIER_CONFIG.zk == ZkConfig::BlindFold)?;
     let checked = validate_inputs(
         preprocessing,
@@ -1203,7 +1203,7 @@ where
         reason = "field-inline selects composed claim and opening types"
     )
 )]
-mod tests {
+pub(super) mod tests {
     use bincode::error::DecodeError;
     use jolt_claims::protocols::jolt::relations::booleanity::BooleanityOutputClaims;
     use postcard::Error as PostcardError;
@@ -1353,7 +1353,6 @@ mod tests {
         ));
     }
 
-    #[cfg(not(all(feature = "akita", feature = "zk")))]
     #[test]
     fn protocol_and_payload_reject_before_preprocessing_validation() {
         use jolt_transcript::{verifier_transcript, Keccak};
@@ -1383,10 +1382,21 @@ mod tests {
         ));
         proof.protocol = JOLT_VERIFIER_CONFIG;
         proof.stages.stage1_sumcheck_proof = sumcheck_proof(!is_zk);
-        assert!(matches!(
+        let result =
             validate_and_seed_transcript(&preprocessing, &public_io, &proof, None, |statement| {
                 verifier_transcript::<Keccak>(&JOLT_SESSION, statement, &[])
-            }),
+            });
+        #[cfg(all(feature = "akita", feature = "zk"))]
+        assert!(matches!(
+            result,
+            Err(VerifierError::ProtocolAxisUnimplemented {
+                axis: "zero knowledge",
+                ..
+            })
+        ));
+        #[cfg(not(all(feature = "akita", feature = "zk")))]
+        assert!(matches!(
+            result,
             Err(VerifierError::ExpectedClearProof {
                 field: "stage1_sumcheck_proof"
             } | VerifierError::ExpectedCommittedProof {
@@ -2240,7 +2250,7 @@ mod tests {
     }
 
     #[expect(clippy::expect_used, reason = "test fixture")]
-    fn test_preprocessing() -> JoltVerifierPreprocessing<TestPcs, Pedersen<Bn254G1>> {
+    pub(crate) fn test_program() -> JoltProgramPreprocessing {
         let entry_row = JoltInstructionRow {
             instruction_kind: JoltInstructionKind::ADDI,
             address: usize::try_from(RAM_START_ADDRESS).expect("RAM start fits usize"),
@@ -2251,7 +2261,7 @@ mod tests {
             },
             ..JoltInstructionRow::default()
         };
-        let program = JoltProgramPreprocessing::new(
+        JoltProgramPreprocessing::new(
             vec![entry_row],
             Vec::new(),
             test_memory_layout(),
@@ -2259,7 +2269,12 @@ mod tests {
             MIN_PADDED_TRACE_LENGTH,
             JOLT_VERIFIER_INSTRUCTION_PROFILE,
         )
-        .expect("test program");
+        .expect("test program")
+    }
+
+    #[expect(clippy::expect_used, reason = "test fixture")]
+    fn test_preprocessing() -> JoltVerifierPreprocessing<TestPcs, Pedersen<Bn254G1>> {
+        let program = test_program();
         #[cfg(feature = "zk")]
         let vc_setup = Some(PedersenSetup::new(
             vec![Bn254G1::default(); MAX_BLINDFOLD_GENERATORS],
