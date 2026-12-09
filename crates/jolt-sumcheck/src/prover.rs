@@ -597,10 +597,7 @@ enum MemberRole<'p, F> {
         cursor: WindowCursor<'p>,
     },
     /// Index into the registered groups and the member's slot there.
-    Grouped {
-        run: usize,
-        slot: usize,
-    },
+    Grouped { run: usize, slot: usize },
 }
 
 /// One registered owner's advertising members, in declaration order:
@@ -942,10 +939,11 @@ where
     let mut finishes: Vec<FinishWork<'_, F>> = Vec::with_capacity(members.len() + runs.len());
     for (index, (member, role)) in members.iter_mut().zip(&roles).enumerate() {
         if let MemberRole::Individual {
-            claim: ClaimState {
-                pending_bind: Some(bind),
-                ..
-            },
+            claim:
+                ClaimState {
+                    pending_bind: Some(bind),
+                    ..
+                },
             ..
         } = role
         {
