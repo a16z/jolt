@@ -71,10 +71,10 @@ mod curve {
     pub use jolt_field::Bls12381Fr as DoryField;
 }
 
-#[cfg(any(feature = "host", feature = "guest-verifier"))]
-use curve::{DoryCommitment, DoryCurveScheme, DoryField, DoryG1};
 #[cfg(feature = "host")]
 use curve::DoryHint;
+#[cfg(any(feature = "host", feature = "guest-verifier"))]
+use curve::{DoryCommitment, DoryCurveScheme, DoryField, DoryG1};
 #[cfg(any(feature = "host", feature = "guest-verifier"))]
 type DoryVc = Pedersen<DoryG1>;
 /// The duplex sponge of the Fiat-Shamir transcript: Keccak, or Blake2b512 with

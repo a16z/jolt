@@ -435,4 +435,10 @@ use jolt_crypto::{Bls12381, Bls12381G1};
 #[cfg(feature = "bls12-381")]
 use jolt_field::Bls12381Fr;
 #[cfg(feature = "bls12-381")]
-curve_pedersen_tests!(bls12_381, Bls12381, Bls12381G1, Bls12381Fr, Pedersen<Bls12381G1>);
+curve_pedersen_tests!(
+    bls12_381,
+    Bls12381,
+    Bls12381G1,
+    Bls12381Fr,
+    Pedersen<Bls12381G1>
+);
