@@ -20,8 +20,10 @@ use tracing::{
 };
 
 #[cfg(not(feature = "zk"))]
+use super::preprocess;
+#[cfg(not(feature = "zk"))]
 use super::prove_clear;
-use super::{config, fibonacci, muldiv, preprocess, witness_config};
+use super::{config, fibonacci, muldiv, witness_config};
 #[cfg(feature = "zk")]
 use super::{setup, tail, whiteout, AkitaWhiteoutOpening, OsRng};
 
@@ -83,12 +85,15 @@ impl Visit for NumericFields<'_> {
 }
 
 // Run the same command with akita,prover-fixtures or akita,zk,prover-fixtures:
-// cargo test --release -p jolt-prover --features <features> --test akita_whiteout_e2e -- --ignored --nocapture
+// cargo nextest run --release -p jolt-prover --features <features> --test akita_whiteout_e2e --run-ignored ignored-only --no-capture -E "test(clear_vs_whiteout)"
 #[test]
 #[ignore = "release benchmark, spawns one fresh measured process per workload"]
 fn clear_vs_whiteout() {
     const CHILD_WORKLOAD: &str = "JOLT_WHITEOUT_BENCH_CHILD";
     if let Ok(name) = env::var(CHILD_WORKLOAD) {
+        if name == "fib320000" {
+            cap_rss();
+        }
         #[cfg(feature = "zk")]
         super::support::with_zk_stack(move || measure(&name));
         #[cfg(not(feature = "zk"))]
@@ -122,17 +127,40 @@ fn clear_vs_whiteout() {
         let output = command.output().expect("launch benchmark");
         print!("{}", String::from_utf8_lossy(&output.stdout));
         let stats = String::from_utf8_lossy(&output.stderr);
+        let rss_limit = output.status.code() == Some(75);
         assert!(
-            output.status.success(),
+            output.status.success() || rss_limit,
             "{name}: {}\n{stats}",
             output.status
         );
+        if rss_limit {
+            println!("{name} stopped at the 20 GiB RSS limit");
+        }
         for line in stats.lines().filter(|line| {
             line.contains("maximum resident set size") || line.contains("Maximum resident set size")
         }) {
             println!("{name} {line}");
         }
     }
+}
+
+fn cap_rss() {
+    let pid = std::process::id().to_string();
+    let _ = std::thread::spawn(move || loop {
+        if let Ok(sample) = Command::new("/bin/ps")
+            .args(["-o", "rss=", "-p", &pid])
+            .output()
+        {
+            let rss = String::from_utf8_lossy(&sample.stdout);
+            if let Ok(kib) = rss.trim().parse::<u64>() {
+                if kib >= 20 * 1024 * 1024 {
+                    println!("peak_rss_mib={:.1} at memory guard", kib as f64 / 1024.0);
+                    std::process::exit(75);
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    });
 }
 
 #[expect(
@@ -144,12 +172,37 @@ fn measure(name: &str) {
         "muldiv" => muldiv(),
         "fib1500" => fibonacci(1500, 1 << 16),
         "fib5800" => fibonacci(5800, 1 << 16),
+        "fib10" => fibonacci(10, 1 << 16),
         "fib20000" => fibonacci(20_000, 1 << 18),
+        "fib80000" => fibonacci(80_000, 1 << 20),
+        "fib160000" => fibonacci(160_000, 1 << 21),
+        "fib320000" => fibonacci(320_000, 1 << 22),
         _ => panic!("unknown benchmark workload {name}"),
     };
     let config = config(&run);
+    #[cfg(feature = "zk")]
+    let config = {
+        let mut config = config;
+        if env::var_os("JOLT_ZK_BENCH_K256").is_some() {
+            config.one_hot_config.log_k_chunk = 8;
+        }
+        config
+    };
     let prep_start = Instant::now();
+    #[cfg(not(feature = "zk"))]
     let prep = preprocess(&run, &config);
+    #[cfg(feature = "zk")]
+    let prover_setup = setup(&config);
+    #[cfg(feature = "zk")]
+    let prep = whiteout::preprocess_full(
+        &super::clear_schedules(),
+        &prover_setup,
+        run.preprocessing.clone(),
+        &config,
+        false,
+        false,
+    )
+    .expect("Akita ZK prover preprocessing");
     let prep_ms = prep_start.elapsed().as_secs_f64() * 1e3;
     let io = run.trace.device.clone();
     let program = prep.program_arc().expect("prover program");
@@ -159,28 +212,21 @@ fn measure(name: &str) {
         JoltVmWitnessInputs::new(&run.program, &program, run.trace),
     );
     let witness_ms = witness_start.elapsed().as_secs_f64() * 1e3;
-    #[cfg(feature = "zk")]
-    let setup = setup(&config);
-    #[cfg(feature = "zk")]
-    let cold_tail_setup_ms = {
-        let warmup = Measurements::default();
-        tracing::subscriber::with_default(warmup.clone(), || {
-            let _ = whiteout::prove(&witness, &prep, &setup, &config, None, &io, &mut OsRng)
-                .expect("warm Whiteout setup");
-        });
-        let timings = warmup.0.lock().expect("warm-up timings lock");
-        let ns = &timings.ns;
-        (ns["whiteout_shape_setup"] + ns["whiteout_tail_setup"]) as f64 / 1e6
-    };
-    #[cfg(not(feature = "zk"))]
-    let cold_tail_setup_ms = 0.0;
     let timings = Measurements::default();
     let prove_start = Instant::now();
     let proof = tracing::subscriber::with_default(timings.clone(), || {
         #[cfg(feature = "zk")]
         {
-            whiteout::prove(&witness, &prep, &setup, &config, None, &io, &mut OsRng)
-                .expect("benchmark Whiteout prove")
+            whiteout::prove(
+                &witness,
+                &prep,
+                &prover_setup,
+                &config,
+                None,
+                &io,
+                &mut OsRng,
+            )
+            .expect("benchmark Whiteout prove")
         }
         #[cfg(not(feature = "zk"))]
         prove_clear(&witness, &prep, &config, &io)
@@ -188,6 +234,27 @@ fn measure(name: &str) {
     let prove_ms = prove_start.elapsed().as_secs_f64() * 1e3;
     #[cfg(feature = "parallel")]
     println!("{name} rayon_threads={}", rayon::current_num_threads());
+    let verify_prep_start = Instant::now();
+    #[cfg(feature = "zk")]
+    let verifier_setup = {
+        let setup = setup(&config);
+        let _ = whiteout::prepare_verifier(&prep.verifier, &setup, &config, false, false)
+            .expect("Akita ZK verifier preprocessing");
+        setup
+    };
+    #[cfg(not(feature = "zk"))]
+    let verifier_prep = {
+        use jolt_akita::AkitaScheme;
+        use jolt_openings::CommitmentScheme;
+        use jolt_verifier::JoltVerifierPreprocessing;
+        JoltVerifierPreprocessing::new(
+            prep.verifier.program.clone(),
+            AkitaScheme::verifier_setup(&prep.pcs_setup),
+            None,
+        )
+        .expect("clear Akita verifier preprocessing")
+    };
+    let verifier_preprocess_ms = verify_prep_start.elapsed().as_secs_f64() * 1e3;
     let verify_start = Instant::now();
     let mut phase_start = verify_start;
     let mut verify_breakdown = BTreeMap::new();
@@ -199,7 +266,7 @@ fn measure(name: &str) {
     #[cfg(feature = "zk")]
     jolt_verifier::stages::zk::whiteout::verify_whiteout_observed::<_, _, AkitaWhiteoutOpening>(
         &prep.verifier,
-        &setup,
+        &verifier_setup,
         &proof,
         &io,
         None,
@@ -217,7 +284,7 @@ fn measure(name: &str) {
             AkitaVc,
             VerifierState<'_, Keccak>,
         >(
-            &prep.verifier,
+            &verifier_prep,
             &io,
             &proof,
             None,
@@ -231,14 +298,17 @@ fn measure(name: &str) {
     let bytes = postcard::to_stdvec(&proof)
         .expect("encode benchmark proof")
         .len();
-    println!("{name} T={} proof_bytes={bytes} preprocessing_ms={prep_ms:.3} witness_ms={witness_ms:.3} cold_tail_setup_ms={cold_tail_setup_ms:.3} prove_ms={prove_ms:.3} verify_ms={verify_ms:.3}", config.trace_length);
+    println!("{name} T={} proof_bytes={bytes} prover_preprocess_ms={prep_ms:.3} verifier_preprocess_ms={verifier_preprocess_ms:.3} witness_ms={witness_ms:.3} warm_prove_ms={prove_ms:.3} verify_ms={verify_ms:.3}", config.trace_length);
     let timings = timings.0.lock().expect("timings lock");
     assert!(!timings.ns.contains_key("whiteout_shape_setup"));
     assert!(!timings.ns.contains_key("whiteout_tail_setup"));
-    println!("{name} prover_breakdown_ns={:?}", timings.ns);
+    println!(
+        "{name} shape_ms=0.0 tail_setup_ms=0.0 prover_breakdown_ns={:?}",
+        timings.ns
+    );
     #[cfg(feature = "zk")]
     {
-        let frames = tail::decode(&proof, &prep, &setup, &io);
+        let frames = tail::decode(&proof, &prep, &verifier_setup, &io);
         println!("{name} pad_bytes={} masked_prefix_bytes={} tail_bytes={} completion_opening_bytes={} masked_tape_bytes={}",
             frames.pad_len, frames.tail_offset - frames.pad_len, proof.narg.len() - frames.tail_offset,
             frames.proof.completion.opening_proof.proof_bytes.len(),

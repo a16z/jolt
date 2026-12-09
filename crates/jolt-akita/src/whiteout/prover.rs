@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use akita_config::CommitmentConfig;
+use akita_config::{CommitmentConfig, TrustedScheduleCatalog};
 use akita_params::{BasisMode, PrecommittedGroupProfiles};
 use akita_pcs::{
     custom_source::SignedBlockPoly, AkitaError, CommitOutput, GroupContext,
@@ -16,8 +16,8 @@ use akita_whiteout::{
     },
     completion::{
         AkitaCompletionCommitment, AkitaCompletionHint, AkitaCompletionProof,
-        AkitaCompletionProver, AkitaCompletionVerifier, CompletionI16, CompletionPcsProver,
-        CompletionPcsVerifier,
+        AkitaCompletionProver, AkitaCompletionVerifier, CompletionAux2, CompletionPcsProver,
+        CompletionPcsVerifier, CompletionZ31,
     },
     pad_commit::{commit_pad_payload, PadOpening},
     sigma::ResidualAnchorCommitment,
@@ -40,9 +40,7 @@ use crate::{
 use super::{
     backend_error,
     opening::{GroupClaim, MAX_TAIL_BYTES, TAIL_DOMAIN},
-    setup::{
-        plan_completion, with_opening, Opening, PlannedOpening, Precommit, PreparedPcs, Producer,
-    },
+    setup::{with_opening, Opening, PlannedOpening, Precommit, PreparedPcs, Producer},
     AkitaWhiteoutOpening, AkitaWhiteoutProof, AkitaWhiteoutShape,
 };
 
@@ -373,15 +371,22 @@ fn dense_sources(
 type CompletionHint = AkitaCompletionHint<AkitaField, AkitaBackendHint>;
 
 pub(super) struct Completion {
-    pcs: PreparedPcs<CompletionI16>,
-    verifier: AkitaCompletionVerifier<CompletionI16>,
+    cat_z: TrustedScheduleCatalog<CompletionZ31>,
+    pcs: PreparedPcs<CompletionAux2>,
+    verifier: AkitaCompletionVerifier<CompletionAux2>,
 }
 
 impl Completion {
-    pub(super) fn new(nu_z: usize, nu_aux: usize) -> Result<Self, AkitaError> {
-        let pcs = plan_completion(nu_z, nu_aux)?;
-        let verifier = AkitaCompletionVerifier::new(pcs.verifier.clone());
-        Ok(Self { pcs, verifier })
+    pub(super) fn new(
+        cat_z: TrustedScheduleCatalog<CompletionZ31>,
+        pcs: PreparedPcs<CompletionAux2>,
+    ) -> Self {
+        let verifier = AkitaCompletionVerifier::new(Arc::clone(&pcs.verifier));
+        Self {
+            cat_z,
+            pcs,
+            verifier,
+        }
     }
 
     fn prover(
@@ -398,15 +403,11 @@ impl Completion {
             self.pcs.catalog.clone(),
             &self.pcs.backend,
             &self.pcs.prefixes,
-            |z_lo, z_hi, aux, nu_z, nu_aux| {
+            |z, aux, nu_z, nu_aux| {
                 let backend = &self.pcs.backend;
-                let catalog = &self.pcs.catalog;
-                let source_z = backend.import_source(vec![
-                    SignedBlockPoly::i16(z_lo, nu_z)?,
-                    SignedBlockPoly::i16(z_hi, nu_z)?,
-                ])?;
+                let source_z = backend.import_source(vec![SignedBlockPoly::i32(z, nu_z)?])?;
                 let z = backend.commit(
-                    catalog,
+                    &self.cat_z,
                     &source_z,
                     GroupContext::scheduler_without_precommitted_groups(),
                 )?;
@@ -414,7 +415,7 @@ impl Completion {
                     PrecommittedGroupProfiles::from_profiles(vec![*z.committed_group.profile()])?;
                 let source_aux = backend.import_source(vec![SignedBlockPoly::i8(aux, nu_aux)?])?;
                 let aux = backend.commit(
-                    catalog,
+                    &self.pcs.catalog,
                     &source_aux,
                     GroupContext::scheduler_with_precommitted_groups(&profiles),
                 )?;
@@ -447,8 +448,7 @@ impl CompletionPcsVerifier<AkitaField> for Completion {
         nu_z: usize,
         nu_aux: usize,
         r_z: &[AkitaField],
-        v_z_lo: AkitaField,
-        v_z_hi: AkitaField,
+        v_z: AkitaField,
         r_aux: &[AkitaField],
         v_aux: AkitaField,
         proof: &Self::OpeningProof,
@@ -459,8 +459,7 @@ impl CompletionPcsVerifier<AkitaField> for Completion {
             nu_z,
             nu_aux,
             r_z,
-            v_z_lo,
-            v_z_hi,
+            v_z,
             r_aux,
             v_aux,
             proof,
@@ -474,14 +473,12 @@ impl CompletionPcsProver<AkitaField> for Completion {
 
     fn commit_completion_groups(
         &self,
-        z_lo: Vec<i16>,
-        z_hi: Vec<i16>,
+        z: Vec<i32>,
         aux: Vec<i8>,
         nu_z: usize,
         nu_aux: usize,
     ) -> Result<(Self::Commitment, Self::OpeningHint), AkitaError> {
-        self.prover()
-            .commit_completion_groups(z_lo, z_hi, aux, nu_z, nu_aux)
+        self.prover().commit_completion_groups(z, aux, nu_z, nu_aux)
     }
 
     fn prove_opening(
@@ -489,21 +486,12 @@ impl CompletionPcsProver<AkitaField> for Completion {
         commitment: &Self::Commitment,
         hint: Self::OpeningHint,
         r_z: &[AkitaField],
-        v_z_lo: AkitaField,
-        v_z_hi: AkitaField,
+        v_z: AkitaField,
         r_aux: &[AkitaField],
         v_aux: AkitaField,
         session_tag: &[u8; 32],
     ) -> Result<Self::OpeningProof, AkitaError> {
-        self.prover().prove_opening(
-            commitment,
-            hint,
-            r_z,
-            v_z_lo,
-            v_z_hi,
-            r_aux,
-            v_aux,
-            session_tag,
-        )
+        self.prover()
+            .prove_opening(commitment, hint, r_z, v_z, r_aux, v_aux, session_tag)
     }
 }

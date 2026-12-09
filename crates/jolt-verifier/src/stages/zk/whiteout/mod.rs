@@ -9,6 +9,6 @@ pub use residual::{JoltResidual, Member, Opening, ResolvedExpr};
 
 pub use groups::GroupPlans;
 pub use verify::{
-    verify_whiteout, verify_whiteout_observed, PadSchedule, WhiteoutContext, WhiteoutProof,
-    WhiteoutStatement,
+    pad_layout_from_preprocessing, verify_whiteout, verify_whiteout_observed, PadSchedule,
+    WhiteoutContext, WhiteoutProof, WhiteoutStatement,
 };

@@ -64,7 +64,7 @@ fn geometry() -> &'static Geometry {
             num_vars: trace.num_vars(),
             num_polys: trace.ids().len(),
         };
-        let setup = AkitaWhiteoutSetup::new(
+        let setup = AkitaWhiteoutSetup::new_on_demand(
             AkitaWhiteoutFinalGroup::OneHotK256,
             WhiteoutConfig::new(2, 7, 80, 256).unwrap(),
         )
@@ -322,7 +322,7 @@ fn jolt_group_roundtrip() {
 fn tail_rejects_a_different_config() {
     let proof = baseline();
     let geometry = geometry();
-    let setup = AkitaWhiteoutSetup::new(
+    let setup = AkitaWhiteoutSetup::new_on_demand(
         AkitaWhiteoutFinalGroup::OneHotK256,
         WhiteoutConfig::new(2, 7, 81, 256).unwrap(),
     )

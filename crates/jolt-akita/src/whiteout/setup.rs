@@ -5,11 +5,9 @@ use std::{
 };
 
 use akita_challenges::SparseChallengeConfig;
-use akita_config::{
-    policy_of, required_setup_prefix_slot_ids_for_schedule, CommitmentConfig,
-    TrustedScheduleCatalog,
-};
+use akita_config::{policy_of, CommitmentConfig, SetupRequirements, TrustedScheduleCatalog};
 use akita_params::{
+    digest_descriptor_bytes,
     sis::{CommittedSourceClass, CommittedSourceContract, SisModulusProfileId},
     whiteout::{
         AdmittedZkSchedule, ResidualGeometry, WhiteoutConfig, WhiteoutL2Input, WhiteoutL2Plan,
@@ -19,38 +17,39 @@ use akita_params::{
     },
     ChunkedWitnessCfg, CommittedGroupBatchProfile, DecompositionParams, FoldSchedule,
     GroupCommitPhaseParams, OpeningScheduleSelection, PolynomialGroupLayout, ScheduleLookupKey,
+    SetupMatrixCapacity,
 };
-use akita_pcs::{AkitaCommitmentScheme, AkitaError, AkitaVerifier, CpuBackend};
-use akita_planner::{find_schedule, find_zk_schedule};
-use akita_prover::SetupPrefixProverRegistry;
+use akita_pcs::AkitaError;
+use akita_planner::find_zk_schedule;
 use akita_schedules::RingDimensionSchedule;
 use akita_whiteout::{
-    backend::WhiteoutSetup,
-    completion::CompletionI16,
+    backend::{required_zk_shared_matrix_elements, WhiteoutSetup},
     pad_commit::{
         PadCommitmentParams, PadCommitmentSetup, TwoLevelBinaryCompression, PAD_DIGITS_PER_SCALAR,
     },
     sigma::{FirstMessageCommitSetup, ResidualAnchorSetup, SigmaParams, SigmaWitnessLayout},
+    zk_schedule_manifest::{compute_zk_tail_digest, ZkTailManifestEntry},
 };
 use jolt_field::CanonicalEncoding;
-use jolt_transcript::protocol_tag;
 use jolt_zk::masking::{DenseSource, MaskedOpeningShape, PadLayout, ZkError};
 
 use crate::{
-    adapters::{with_backend_pool, AkitaBackend, AkitaBackendHint, AkitaBackendProverSetup},
+    adapters::{with_backend_pool, AkitaBackendProverSetup},
     configs::{JoltDenseBounded, JoltDenseFull, JoltOneHotK16Direct, JoltOneHotK256Direct},
     AkitaField,
 };
 
-use super::{backend_error, prover::Completion};
+use super::{backend_error, prover::Completion, AkitaZkScheduleArtifacts};
 
-const CHUNKING: ChunkedWitnessCfg = ChunkedWitnessCfg::default_non_chunked();
-const ANCHOR_SEED: [u8; 32] = protocol_tag(b"jolt-whiteout/anchor/v1");
-const PAD_SEED: [u8; 32] = protocol_tag(b"jolt-whiteout/pads/v1");
-const FIRST_MESSAGE_SEED: [u8; 32] = protocol_tag(b"jolt-whiteout/first-message/v1");
+mod completion;
+mod metadata;
+mod pcs;
+pub(super) use completion::planned_completion;
+use completion::resolve_completion;
+pub(super) use pcs::PreparedPcs;
 
-/// Producer contract for the final masked group. Preprocessing fixes this
-/// independently of commitment headers supplied by a proof.
+pub(super) const CHUNKING: ChunkedWitnessCfg = ChunkedWitnessCfg::default_non_chunked();
+/// Preprocessing fixes this contract independently of proof commitment headers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AkitaWhiteoutFinalGroup {
     OneHotK16,
@@ -58,16 +57,34 @@ pub enum AkitaWhiteoutFinalGroup {
     Dense(DenseSource),
 }
 
-/// Trusted Whiteout policy and the shapes derived from it. Reuse this setup
-/// for proofs under the same policy to reuse Akita's planned rows.
 pub struct AkitaWhiteoutSetup {
     final_group: AkitaWhiteoutFinalGroup,
     config: WhiteoutConfig,
     shapes: Mutex<BTreeMap<MaskedOpeningShape, Arc<AkitaWhiteoutShape>>>,
+    artifacts: Option<Arc<AkitaZkScheduleArtifacts>>,
 }
 
 impl AkitaWhiteoutSetup {
-    pub fn new(
+    pub fn from_zk_schedule_artifacts(
+        final_group: AkitaWhiteoutFinalGroup,
+        artifacts: Arc<AkitaZkScheduleArtifacts>,
+    ) -> Self {
+        Self {
+            final_group,
+            config: artifacts.config(),
+            shapes: Mutex::new(BTreeMap::new()),
+            artifacts: Some(artifacts),
+        }
+    }
+
+    pub fn manifest_digest(&self) -> Option<[u8; 32]> {
+        self.artifacts
+            .as_ref()
+            .map(|artifacts| artifacts.manifest_digest())
+    }
+
+    #[doc(hidden)]
+    pub fn new_on_demand(
         final_group: AkitaWhiteoutFinalGroup,
         config: WhiteoutConfig,
     ) -> Result<Self, ZkError> {
@@ -80,10 +97,11 @@ impl AkitaWhiteoutSetup {
             final_group,
             config,
             shapes: Mutex::new(BTreeMap::new()),
+            artifacts: None,
         })
     }
 
-    pub(super) fn derive(
+    pub fn prepare_shape(
         &self,
         groups: &MaskedOpeningShape,
     ) -> Result<Arc<AkitaWhiteoutShape>, ZkError> {
@@ -99,19 +117,40 @@ impl AkitaWhiteoutSetup {
         Ok(shape)
     }
 
+    pub(super) fn derive(
+        &self,
+        groups: &MaskedOpeningShape,
+    ) -> Result<Arc<AkitaWhiteoutShape>, ZkError> {
+        if self.artifacts.is_none() {
+            return self.prepare_shape(groups);
+        }
+        self.shapes
+            .lock()
+            .map_err(|_| poisoned_setup())?
+            .get(groups)
+            .cloned()
+            .ok_or(ZkError::InvalidLayout {
+                reason: "Akita ZK opening shape has not been prepared",
+            })
+    }
+
     fn plan(&self, groups: &MaskedOpeningShape) -> Result<AkitaWhiteoutShape, AkitaError> {
         let zk = ZkOpeningSchedule::from_config(self.config);
-        // A precommitment uses only the producer's root profile. Its
-        // standalone cut is independent of the grouped opening's cut.
-        let producer_zk = ZkOpeningSchedule::from_config(WhiteoutConfig::new(2, 7, 80, 256)?);
+        let producer_zk = ZkOpeningSchedule::from_config(producer_config(self.config)?);
         let mut precommitted = Vec::with_capacity(groups.precommitted.len());
         for group in &groups.precommitted {
             let layout = PolynomialGroupLayout::new(group.num_vars, 1);
             let producer = match group.source {
-                DenseSource::Bounded => Precommit::Bounded(Producer::plan(layout, producer_zk)?),
-                DenseSource::FullField => {
-                    Precommit::FullField(Producer::plan(layout, producer_zk)?)
-                }
+                DenseSource::Bounded => Precommit::Bounded(Producer::resolve(
+                    layout,
+                    producer_zk,
+                    self.artifacts.as_ref().map(|a| &a.bounded),
+                )?),
+                DenseSource::FullField => Precommit::FullField(Producer::resolve(
+                    layout,
+                    producer_zk,
+                    self.artifacts.as_ref().map(|a| &a.full),
+                )?),
             };
             precommitted.push(producer);
         }
@@ -128,23 +167,36 @@ impl AkitaWhiteoutSetup {
                 DenseSource::FullField => JoltDenseFull::committed_source_contract(),
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let artifacts = self.artifacts.as_deref();
+        macro_rules! resolve {
+            ($variant:ident, $catalog:ident) => {
+                Opening::$variant(resolve_opening(
+                    &key,
+                    &contracts,
+                    zk,
+                    artifacts.map(|a| &a.$catalog),
+                    artifacts,
+                )?)
+            };
+        }
         let opening = match self.final_group {
-            AkitaWhiteoutFinalGroup::OneHotK16 => Opening::K16(plan_opening(&key, &contracts, zk)?),
-            AkitaWhiteoutFinalGroup::OneHotK256 => {
-                Opening::K256(plan_opening(&key, &contracts, zk)?)
-            }
-            AkitaWhiteoutFinalGroup::Dense(DenseSource::Bounded) => {
-                Opening::Bounded(plan_opening(&key, &contracts, zk)?)
-            }
-            AkitaWhiteoutFinalGroup::Dense(DenseSource::FullField) => {
-                Opening::FullField(plan_opening(&key, &contracts, zk)?)
-            }
+            AkitaWhiteoutFinalGroup::OneHotK16 => resolve!(K16, k16),
+            AkitaWhiteoutFinalGroup::OneHotK256 => resolve!(K256, k256),
+            AkitaWhiteoutFinalGroup::Dense(DenseSource::Bounded) => resolve!(Bounded, bounded),
+            AkitaWhiteoutFinalGroup::Dense(DenseSource::FullField) => resolve!(FullField, full),
         };
         let (geometry, witness_len) = with_opening!(&opening, |opening| (
             opening.geometry.clone(),
             opening.witness_len
         ));
-        let compressor = TwoLevelBinaryCompression::new(ANCHOR_SEED, geometry.commitment_len()?)?;
+        let compressor =
+            with_opening!(
+                &opening,
+                |opening| TwoLevelBinaryCompression::from_expanded(
+                    Arc::clone(&opening.pcs.expanded.expanded),
+                    geometry.commitment_len()?,
+                )
+            )?;
         Ok(AkitaWhiteoutShape {
             groups: groups.clone(),
             final_group: self.final_group,
@@ -154,11 +206,11 @@ impl AkitaWhiteoutSetup {
             witness_len,
             compressor,
             tails: Mutex::new(Vec::new()),
+            artifacts: self.artifacts.clone(),
         })
     }
 }
 
-/// Public geometry for one ordered group shape, with reusable Akita setup.
 pub struct AkitaWhiteoutShape {
     pub(super) groups: MaskedOpeningShape,
     pub(super) final_group: AkitaWhiteoutFinalGroup,
@@ -167,17 +219,24 @@ pub struct AkitaWhiteoutShape {
     pub(super) compressor: TwoLevelBinaryCompression<AkitaField>,
     geometry: ResidualGeometry,
     witness_len: usize,
+    artifacts: Option<Arc<AkitaZkScheduleArtifacts>>,
     tails: Mutex<Vec<(PadLayout, Arc<TailSetup>)>>,
 }
 
 pub(super) type TailSetup = WhiteoutSetup<AkitaField, Completion>;
 
 impl AkitaWhiteoutShape {
+    pub(super) fn manifest_digest(&self) -> Option<[u8; 32]> {
+        self.artifacts
+            .as_ref()
+            .map(|artifacts| artifacts.manifest_digest())
+    }
+
     pub(super) fn config(&self) -> WhiteoutConfig {
         self.geometry.config
     }
 
-    pub(super) fn tail(&self, layout: &PadLayout) -> Result<Arc<TailSetup>, ZkError> {
+    fn prepare_tail(&self, layout: &PadLayout) -> Result<Arc<TailSetup>, ZkError> {
         if layout.auxiliary.start > layout.auxiliary.end || layout.auxiliary.end != layout.num_pads
         {
             return Err(ZkError::InvalidLayout {
@@ -191,18 +250,49 @@ impl AkitaWhiteoutShape {
         let tail = tracing::info_span!("whiteout_tail_setup")
             .in_scope(|| with_backend_pool(|| self.plan_tail(layout)))
             .map_err(backend_error)?;
-        let tail = Arc::new(tail);
+        let tail = Arc::new(tail.0);
         tails.push((layout.clone(), Arc::clone(&tail)));
         Ok(tail)
     }
 
-    fn plan_tail(&self, layout: &PadLayout) -> Result<TailSetup, AkitaError> {
-        let anchor = with_opening!(&self.opening, |opening| ResidualAnchorSetup::new(
+    pub(super) fn tail(&self, layout: &PadLayout) -> Result<Arc<TailSetup>, ZkError> {
+        if self.artifacts.is_none() {
+            return self.prepare_tail(layout);
+        }
+        self.tails
+            .lock()
+            .map_err(|_| poisoned_setup())?
+            .iter()
+            .find(|(cached, _)| cached == layout)
+            .map(|(_, tail)| Arc::clone(tail))
+            .ok_or(ZkError::InvalidLayout {
+                reason: "Akita ZK tail has not been prepared for this pad layout",
+            })
+    }
+
+    pub fn prepare_tail_verifier(&self, layout: &PadLayout) -> Result<(), ZkError> {
+        self.prepare_tail(layout).map(|_| ())
+    }
+
+    pub fn prepare_tail_prover(&self, layout: &PadLayout) -> Result<(), ZkError> {
+        let tail = self.prepare_tail(layout)?;
+        with_backend_pool(|| {
+            self.compressor.prepare_prover();
+            tail.prepare_prover();
+        });
+        Ok(())
+    }
+
+    pub(super) fn plan_tail(
+        &self,
+        layout: &PadLayout,
+    ) -> Result<(TailSetup, ZkTailManifestEntry), AkitaError> {
+        let expanded = with_opening!(&self.opening, |opening| opening.pcs.expanded.clone());
+        let anchor = ResidualAnchorSetup::new(
             self.geometry.clone(),
-            &opening.pcs.expanded.expanded,
+            Arc::clone(&expanded.expanded),
             self.witness_len,
-            ANCHOR_SEED,
-        ))?;
+        )?;
         if anchor.n_a() < MIN_RESIDUAL_SIGMA_BINDING_RANK
             || anchor.n_b() < MIN_RESIDUAL_SIGMA_BINDING_RANK
         {
@@ -240,8 +330,7 @@ impl AkitaWhiteoutShape {
             box_cap_failure_bits: DEFAULT_BOX_CAP_FAILURE_BITS,
         };
         let mut plan = WhiteoutL2Plan::select(&input)?;
-        // The prefix fixes the anchor before pad counting. Budget any excess
-        // radix-16 anchor salt as additional private radix-16 cells.
+        // Budget the prefix's excess anchor salt as private radix-16 cells.
         let insufficient_salt = || {
             AkitaError::InvalidSetup(
                 "Whiteout anchor salt is shorter than the L2 plan requires".into(),
@@ -259,15 +348,97 @@ impl AkitaWhiteoutShape {
             }
             plan = adjusted;
         }
-        let pad_setup = PadCommitmentSetup::from_l2_plan(PAD_SEED, &plan, layout)?;
-        let sigma =
-            SigmaParams::from_l2_plan(&plan, f64::from(config.rej1_alpha()), FIRST_MESSAGE_SEED)?;
-        let v_len = SigmaWitnessLayout::compute_v_len(Some(&anchor), &pad_setup);
-        let first = FirstMessageCommitSetup::new(FIRST_MESSAGE_SEED, v_len)?;
+        let pad_params = PadCommitmentParams::from_l2_plan(&plan, layout)?;
+        let v_len = SigmaWitnessLayout::required_v_len(Some(&self.geometry), &pad_params)?;
+        let required =
+            required_zk_shared_matrix_elements(Some(&self.geometry), &pad_params, v_len)?;
+        if required > expanded.expanded.shared_matrix().num_field_elements() {
+            return Err(AkitaError::InvalidSetup(format!(
+                "Akita ZK tail requires {required} shared matrix elements"
+            )));
+        }
+        let pad_setup = PadCommitmentSetup::from_l2_plan_expanded(
+            Arc::clone(&expanded.expanded),
+            &plan,
+            layout,
+        )?;
+        let sigma = SigmaParams::from_l2_plan(&plan, f64::from(config.rej1_alpha()))?;
+        let first = FirstMessageCommitSetup::from_expanded(Arc::clone(&expanded.expanded), v_len)?;
         let witness = SigmaWitnessLayout::compute(Some(&anchor), &pad_setup, &first)?;
-        let completion = Completion::new(plan.projection.nu_z() as usize, witness.nu_aux)?;
-        WhiteoutSetup::new(pad_setup, Some(anchor), sigma, completion)
+        let nu_z = plan.projection.nu_z() as usize;
+        let nu_aux = witness.nu_aux;
+        let entry = self.tail_entry(layout, &plan, &pad_params, &sigma, v_len, nu_aux, required);
+        if let Some(artifacts) = &self.artifacts {
+            if artifacts.tail(entry.tail_key())? != &entry {
+                return Err(AkitaError::InvalidSetup(
+                    "Akita ZK tail parameters differ from the manifest".into(),
+                ));
+            }
+        }
+        let completion = resolve_completion(nu_z, nu_aux, expanded, self.artifacts.as_deref())?;
+        Ok((
+            WhiteoutSetup::new(pad_setup, Some(anchor), sigma, completion)?,
+            entry,
+        ))
     }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Binds the complete upstream tail digest inputs."
+    )]
+    fn tail_entry(
+        &self,
+        layout: &PadLayout,
+        plan: &WhiteoutL2Plan,
+        pad: &PadCommitmentParams,
+        sigma: &SigmaParams,
+        v_len: usize,
+        nu_aux: usize,
+        required_stream_len: usize,
+    ) -> ZkTailManifestEntry {
+        let nu_z = plan.projection.nu_z() as usize;
+        ZkTailManifestEntry {
+            opening_row_digest: with_opening!(&self.opening, |opening| opening
+                .selection
+                .row_digest),
+            pad_layout_digest: pad_layout_digest(layout),
+            nu_z,
+            nu_aux,
+            required_stream_len,
+            tail_digest: compute_zk_tail_digest(
+                plan,
+                pad,
+                sigma,
+                v_len,
+                nu_z,
+                nu_aux,
+                required_stream_len,
+            ),
+        }
+    }
+}
+
+fn pad_layout_digest(layout: &PadLayout) -> [u8; 32] {
+    let mut bytes = b"jolt/akita-zk-pad-layout/v1".to_vec();
+    bytes.extend(
+        [
+            layout.num_pads,
+            layout.auxiliary.start,
+            layout.auxiliary.end,
+        ]
+        .into_iter()
+        .chain(layout.operand_pads.iter().map(|pad| pad.0))
+        .flat_map(|size| (size as u64).to_le_bytes()),
+    );
+    digest_descriptor_bytes(&bytes)
+}
+
+pub(super) fn producer_config(config: WhiteoutConfig) -> Result<WhiteoutConfig, AkitaError> {
+    WhiteoutConfig::new(
+        2,
+        config.response_digits(),
+        config.rej1_alpha(),
+        config.residual_ring_dimension(),
+    )
 }
 
 fn poisoned_setup() -> ZkError {
@@ -288,7 +459,12 @@ impl<Cfg: CommitmentConfig<Field = AkitaField, ExtField = AkitaField>> Commitmen
     const IS_ZK: bool = true;
 
     fn schedule_family_name() -> &'static str {
-        Cfg::schedule_family_name()
+        match Cfg::schedule_family_name() {
+            "jolt-fp128-onehot-k16-direct-planner" => "jolt-fp128-zk-onehot-k16",
+            "jolt-fp128-onehot-k256-direct-planner" => "jolt-fp128-zk-onehot-k256",
+            "jolt-fp128-dense-bounded" => "jolt-fp128-zk-dense-bounded",
+            _ => "jolt-fp128-zk-dense-full",
+        }
     }
     fn decomposition() -> DecompositionParams {
         Cfg::decomposition()
@@ -336,33 +512,76 @@ pub(super) struct PlannedOpening<Cfg: CommitmentConfig> {
     witness_len: usize,
 }
 
-fn plan_opening<Cfg: CommitmentConfig<Field = AkitaField, ExtField = AkitaField>>(
+fn resolve_opening<Cfg: CommitmentConfig<Field = AkitaField, ExtField = AkitaField>>(
     key: &ScheduleLookupKey,
     contracts: &[CommittedSourceContract],
     zk: ZkOpeningSchedule,
+    catalog: Option<&TrustedScheduleCatalog<Cfg>>,
+    artifacts: Option<&AkitaZkScheduleArtifacts>,
 ) -> Result<PlannedOpening<Cfg>, AkitaError> {
     let contract = Cfg::committed_source_contract()?;
-    let schedule = find_zk_schedule(
-        key,
-        contract,
-        contracts,
-        &policy_of::<Cfg>(CHUNKING),
-        Cfg::ring_challenge_config,
-        zk,
-    )?
-    .schedule;
-    let admitted = AdmittedZkSchedule::new(&schedule, contract, Cfg::EXT_DEGREE)?;
+    let catalog = match catalog {
+        Some(catalog) => catalog.clone(),
+        None => planned_catalog::<Cfg>(key, contracts, zk)?,
+    };
+    let row = catalog.resolve_key(key)?;
+    let schedule = row.schedule();
+    let admitted = AdmittedZkSchedule::new(schedule, contract, Cfg::EXT_DEGREE)?;
     let geometry = ResidualGeometry::new(admitted, AkitaField::MODULUS_BITS)?;
     let witness_len = schedule
         .recursive_folds
-        .get(zk.cut_level() as usize - 1)
+        .get(geometry.config.cut_level() as usize - 1)
         .ok_or_else(|| AkitaError::InvalidSetup("missing Whiteout cut fold".into()))?
         .output_witness_len;
-    let profile = profiles(key, &schedule);
-    let catalog = TrustedScheduleCatalog::try_from_rows([(profile, schedule)], CHUNKING)?;
-    let row = catalog.resolve_key(key)?;
     let selection = row.selection();
-    let pcs = PreparedPcs::new(catalog.clone(), key, row.schedule())?;
+    let max_vars = key
+        .precommitteds
+        .iter()
+        .map(|profile| profile.group.num_vars())
+        .fold(key.final_group.num_vars().max(27), usize::max);
+    let max_polys = key.opening_layout()?.num_total_polynomials().max(2);
+    let mut requirements = SetupRequirements::from_catalog(&catalog, max_vars, max_polys)?;
+    let min_matrix_len = match artifacts {
+        Some(artifacts) => {
+            if geometry.config != zk.config() && geometry.config != producer_config(zk.config())? {
+                return Err(AkitaError::InvalidSetup(
+                    "Akita ZK opening configuration differs from the manifest".into(),
+                ));
+            }
+            requirements = requirements
+                .union(SetupRequirements::from_catalog(
+                    &artifacts.z,
+                    max_vars,
+                    max_polys,
+                )?)?
+                .union(SetupRequirements::from_catalog(
+                    &artifacts.aux,
+                    max_vars,
+                    max_polys,
+                )?)?;
+            artifacts.matrix_len(selection.row_digest).ok_or_else(|| {
+                AkitaError::UnsupportedSchedule("missing Akita ZK tail for the opening row".into())
+            })?
+        }
+        None => metadata::OFFLINE_MATRIX_ELEMENTS,
+    };
+    let capacity = requirements.matrix_capacity();
+    let expanded = if capacity.num_field_elements >= min_matrix_len {
+        akita_setup::new_prover_setup(&requirements)?
+    } else if requirements.prefix_slot_ids().is_empty() {
+        AkitaBackendProverSetup::generate_with_capacity(
+            max_vars,
+            max_polys,
+            SetupMatrixCapacity {
+                num_field_elements: min_matrix_len,
+            },
+        )?
+    } else {
+        return Err(AkitaError::InvalidSetup(
+            "Akita ZK tail exceeds the catalog setup capacity".into(),
+        ));
+    };
+    let pcs = PreparedPcs::new(catalog.clone(), key, row.schedule(), expanded)?;
     Ok(PlannedOpening {
         pcs,
         selection,
@@ -371,13 +590,30 @@ fn plan_opening<Cfg: CommitmentConfig<Field = AkitaField, ExtField = AkitaField>
     })
 }
 
+pub(super) fn planned_catalog<Cfg: CommitmentConfig<Field = AkitaField, ExtField = AkitaField>>(
+    key: &ScheduleLookupKey,
+    contracts: &[CommittedSourceContract],
+    zk: ZkOpeningSchedule,
+) -> Result<TrustedScheduleCatalog<Cfg>, AkitaError> {
+    let schedule = find_zk_schedule(
+        key,
+        Cfg::committed_source_contract()?,
+        contracts,
+        &policy_of::<Cfg>(CHUNKING),
+        Cfg::ring_challenge_config,
+        zk,
+    )?
+    .schedule;
+    TrustedScheduleCatalog::try_from_rows([(profiles(key, &schedule), schedule)], CHUNKING)
+}
+
 pub(super) enum Precommit {
     Bounded(Producer<Zk<JoltDenseBounded>>),
     FullField(Producer<Zk<JoltDenseFull>>),
 }
 
 impl Precommit {
-    fn profile(&self) -> GroupCommitPhaseParams {
+    pub(super) fn profile(&self) -> GroupCommitPhaseParams {
         match self {
             Self::Bounded(producer) => producer.profile,
             Self::FullField(producer) => producer.profile,
@@ -391,57 +627,18 @@ pub(super) struct Producer<Cfg: CommitmentConfig> {
 }
 
 impl<Cfg: CommitmentConfig<Field = AkitaField, ExtField = AkitaField>> Producer<Cfg> {
-    fn plan(layout: PolynomialGroupLayout, zk: ZkOpeningSchedule) -> Result<Self, AkitaError> {
-        let key = ScheduleLookupKey::single(layout);
-        let schedule = find_zk_schedule(
-            &key,
-            Cfg::committed_source_contract()?,
-            &[],
-            &policy_of::<Cfg>(CHUNKING),
-            Cfg::ring_challenge_config,
-            zk,
-        )?
-        .schedule;
-        let profiles = profiles(&key, &schedule);
-        let profile = profiles.final_group;
-        let catalog = TrustedScheduleCatalog::try_from_rows([(profiles, schedule)], CHUNKING)?;
-        Ok(Self { profile, catalog })
-    }
-}
-
-pub(super) struct PreparedPcs<Cfg: CommitmentConfig> {
-    pub(super) catalog: TrustedScheduleCatalog<Cfg>,
-    pub(super) expanded: AkitaBackendProverSetup,
-    pub(super) verifier: Arc<AkitaVerifier<Cfg>>,
-    pub(super) backend: AkitaBackend,
-    pub(super) prefixes: SetupPrefixProverRegistry<AkitaField, AkitaBackendHint>,
-}
-
-impl<Cfg: CommitmentConfig<Field = AkitaField, ExtField = AkitaField>> PreparedPcs<Cfg> {
-    fn new(
-        catalog: TrustedScheduleCatalog<Cfg>,
-        key: &ScheduleLookupKey,
-        schedule: &FoldSchedule,
+    fn resolve(
+        layout: PolynomialGroupLayout,
+        zk: ZkOpeningSchedule,
+        catalog: Option<&TrustedScheduleCatalog<Cfg>>,
     ) -> Result<Self, AkitaError> {
-        let scheme = AkitaCommitmentScheme::new(catalog.clone());
-        let layout = key.opening_layout()?;
-        let max_vars = key
-            .precommitteds
-            .iter()
-            .map(|profile| profile.group.num_vars())
-            .fold(key.final_group.num_vars(), usize::max);
-        let expanded = scheme.setup_prover(max_vars, layout.num_total_polynomials())?;
-        let verifier = Arc::new(scheme.verifier(scheme.setup_verifier(&expanded)?)?);
-        let backend = CpuBackend::new(Arc::clone(&expanded.expanded))?;
-        let prefix_ids = required_setup_prefix_slot_ids_for_schedule(schedule, &layout)?;
-        let prefixes = backend.import_setup_prefixes(&expanded.prefix_slots, &prefix_ids)?;
-        Ok(Self {
-            catalog,
-            expanded,
-            verifier,
-            backend,
-            prefixes,
-        })
+        let key = ScheduleLookupKey::single(layout);
+        let catalog = match catalog {
+            Some(catalog) => catalog.clone(),
+            None => planned_catalog::<Cfg>(&key, &[], zk)?,
+        };
+        let profile = catalog.resolve_key(&key)?.profiles().final_group;
+        Ok(Self { profile, catalog })
     }
 }
 
@@ -450,43 +647,4 @@ fn profiles(key: &ScheduleLookupKey, schedule: &FoldSchedule) -> CommittedGroupB
         final_group: schedule.root.params.own_group().profile,
         precommitteds: key.precommitteds.clone(),
     }
-}
-
-pub(super) fn plan_completion(
-    nu_z: usize,
-    nu_aux: usize,
-) -> Result<PreparedPcs<CompletionI16>, AkitaError> {
-    let contract = CompletionI16::committed_source_contract()?;
-    let policy = policy_of::<CompletionI16>(CHUNKING);
-    let pre_key = ScheduleLookupKey::single(PolynomialGroupLayout::new(nu_z, 2));
-    let pre = find_schedule(
-        &pre_key,
-        contract,
-        &[],
-        &policy,
-        CompletionI16::ring_challenge_config,
-    )?
-    .schedule;
-    let pre_profiles = profiles(&pre_key, &pre);
-    let key = ScheduleLookupKey {
-        root_accumulated_setup_prefix_len: 0,
-        final_group: PolynomialGroupLayout::new(nu_aux, 1),
-        precommitteds: vec![pre_profiles.final_group],
-    };
-    let schedule = find_schedule(
-        &key,
-        contract,
-        &[contract],
-        &policy,
-        CompletionI16::ring_challenge_config,
-    )?
-    .schedule;
-    let catalog = TrustedScheduleCatalog::try_from_rows(
-        [
-            (pre_profiles, pre),
-            (profiles(&key, &schedule), schedule.clone()),
-        ],
-        CHUNKING,
-    )?;
-    PreparedPcs::new(catalog, &key, &schedule)
 }

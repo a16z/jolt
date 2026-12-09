@@ -199,8 +199,6 @@ where
         M::Sponge: UniformBytes,
     {
         let mut transcript = ShapeTranscript::<M::Sponge>::new();
-        transcript.append(&self.statement());
-        self.absorb_commitments(&mut transcript);
         let nonces = StagePowNonces::new();
         let mut session = MaskedSession::new(CommittedPadsView::counting(), MaskedReader::zeros());
         let replay = self.replay(&nonces, &mut session, &mut transcript)?;
@@ -305,6 +303,29 @@ where
         rows.finish()?;
         Ok((prefix, relation, session))
     }
+}
+
+/// Replays the pad schedule using shape commitments and the program memory layout.
+pub fn pad_layout_from_preprocessing<PCS, VC, M>(
+    preprocessing: &JoltVerifierPreprocessing<PCS, VC>,
+    statement: &WhiteoutStatement<PCS::Output>,
+    trusted_advice: Option<&PCS::Output>,
+    shape: &M::Shape,
+) -> Result<PadSchedule, VerifierError>
+where
+    PCS: CommitmentScheme,
+    PCS::VerifierSetup: GroupSetupMetadata,
+    PCS::Output: GroupCommitmentMetadata + Clone + Encoding,
+    PCS::Field: ChallengeCodec,
+    VC: VectorCommitment<Field = PCS::Field>,
+    M: MaskedGroupOpening<PCS::Field, GroupCommitment = PCS::Output>,
+    M::Sponge: UniformBytes,
+{
+    let io = JoltDevice {
+        memory_layout: preprocessing.program.memory_layout().clone(),
+        ..JoltDevice::default()
+    };
+    WhiteoutContext::new(preprocessing, statement, &io, trusted_advice)?.pad_layout::<M>(shape)
 }
 
 impl PadSchedule {

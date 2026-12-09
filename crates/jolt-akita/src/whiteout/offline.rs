@@ -1,0 +1,233 @@
+use std::{collections::BTreeMap, error::Error, fs, path::Path};
+
+use akita_config::{CommitmentConfig, TrustedScheduleCatalog};
+use akita_params::{
+    whiteout::{WhiteoutConfig, ZkOpeningSchedule},
+    CommittedGroupBatchProfile, FoldSchedule, PolynomialGroupLayout, ScheduleLookupKey,
+    ScheduleRowDigest,
+};
+use akita_pcs::AkitaError;
+use akita_types::sample_akita_setup_seed;
+use akita_whiteout::zk_schedule_manifest::AkitaZkScheduleManifest;
+use jolt_zk::masking::{DenseSource, MaskedOpeningShape, PadIndex, PadLayout, PrecommittedShape};
+use serde::{Deserialize, Serialize};
+
+use crate::configs::{JoltDenseBounded, JoltDenseFull};
+
+use super::{
+    setup::{planned_catalog, planned_completion, producer_config, Opening, Zk, CHUNKING},
+    zk_schedule_artifacts::{policy_binding, AUX2_FILE, MANIFEST_FILE, Z31_FILE},
+    AkitaWhiteoutFinalGroup, AkitaWhiteoutSetup,
+};
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum ZkScheduleGroup {
+    OneHotK16,
+    OneHotK256,
+    DenseBounded,
+    DenseFull,
+}
+
+impl From<ZkScheduleGroup> for AkitaWhiteoutFinalGroup {
+    fn from(group: ZkScheduleGroup) -> Self {
+        match group {
+            ZkScheduleGroup::OneHotK16 => Self::OneHotK16,
+            ZkScheduleGroup::OneHotK256 => Self::OneHotK256,
+            ZkScheduleGroup::DenseBounded => Self::Dense(DenseSource::Bounded),
+            ZkScheduleGroup::DenseFull => Self::Dense(DenseSource::FullField),
+        }
+    }
+}
+
+/// One public input to the offline generator, taken from a Jolt pad-count replay.
+#[derive(Serialize, Deserialize)]
+pub struct ZkScheduleCase {
+    pub group: ZkScheduleGroup,
+    pub cut: u32,
+    pub num_vars: usize,
+    pub num_polys: usize,
+    /// Ordered dense precommit arities and whether the source is full-field.
+    pub precommitted: Vec<(usize, bool)>,
+    pads: Option<PadCounts>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PadCounts {
+    base: usize,
+    auxiliary: usize,
+    operands: Vec<usize>,
+}
+
+impl ZkScheduleCase {
+    pub fn from_layout(
+        group: ZkScheduleGroup,
+        cut: u32,
+        shape: &MaskedOpeningShape,
+        layout: &PadLayout,
+    ) -> Self {
+        let mut case = Self::opening_only(group, cut, shape);
+        case.pads = Some(PadCounts {
+            base: layout.auxiliary.start,
+            auxiliary: layout.auxiliary.len(),
+            operands: layout.operand_pads.iter().map(|pad| pad.0).collect(),
+        });
+        case
+    }
+
+    pub fn opening_only(group: ZkScheduleGroup, cut: u32, shape: &MaskedOpeningShape) -> Self {
+        Self {
+            group,
+            cut,
+            num_vars: shape.num_vars,
+            num_polys: shape.num_polys,
+            precommitted: shape
+                .precommitted
+                .iter()
+                .map(|group| (group.num_vars, group.source == DenseSource::FullField))
+                .collect(),
+            pads: None,
+        }
+    }
+
+    fn shape(&self) -> MaskedOpeningShape {
+        MaskedOpeningShape {
+            num_vars: self.num_vars,
+            num_polys: self.num_polys,
+            precommitted: self
+                .precommitted
+                .iter()
+                .map(|&(num_vars, full)| PrecommittedShape {
+                    num_vars,
+                    source: if full {
+                        DenseSource::FullField
+                    } else {
+                        DenseSource::Bounded
+                    },
+                })
+                .collect(),
+        }
+    }
+
+    fn layout(&self) -> std::result::Result<Option<PadLayout>, jolt_zk::masking::ZkError> {
+        self.pads.as_ref().map(PadCounts::layout).transpose()
+    }
+}
+
+impl PadCounts {
+    fn layout(&self) -> std::result::Result<PadLayout, jolt_zk::masking::ZkError> {
+        let mut layout = PadLayout::new(self.base, self.auxiliary)?;
+        layout.operand_pads = self.operands.iter().copied().map(PadIndex).collect();
+        Ok(layout)
+    }
+}
+
+type Rows = BTreeMap<ScheduleRowDigest, (CommittedGroupBatchProfile, FoldSchedule)>;
+
+fn collect<C: CommitmentConfig>(rows: &mut Rows, catalog: &TrustedScheduleCatalog<C>) {
+    for row in catalog.rows() {
+        let _ = rows
+            .entry(row.selection().row_digest)
+            .or_insert_with(|| (row.profiles().clone(), row.schedule().clone()));
+    }
+}
+
+fn save<C: CommitmentConfig>(directory: &Path, file: &str, rows: Rows) -> Result<[u8; 32]> {
+    let catalog = TrustedScheduleCatalog::<C>::try_from_rows(rows.into_values(), CHUNKING)?;
+    fs::write(directory.join(file), catalog.to_artifact_bytes()?)?;
+    Ok(catalog.catalog_digest())
+}
+
+/// Generates Jolt's Akita ZK catalogs from public shape and pad-count records.
+pub fn generate_zk_schedules(
+    directory: &Path,
+    config: WhiteoutConfig,
+    cases: Vec<ZkScheduleCase>,
+) -> Result<()> {
+    use crate::configs::{JoltOneHotK16Direct, JoltOneHotK256Direct};
+
+    type K16 = Zk<JoltOneHotK16Direct>;
+    type K256 = Zk<JoltOneHotK256Direct>;
+    type Bounded = Zk<JoltDenseBounded>;
+    type Full = Zk<JoltDenseFull>;
+
+    let mut k16 = Rows::new();
+    let mut k256 = Rows::new();
+    let mut bounded = Rows::new();
+    let mut full = Rows::new();
+    let mut z = Rows::new();
+    let mut aux = Rows::new();
+    let mut tails = BTreeMap::new();
+    let mut setups = BTreeMap::new();
+    for case in cases {
+        if case.cut != 2 && case.cut != config.cut_level() {
+            return Err(
+                AkitaError::InvalidSetup("invalid cut in Akita ZK schedule input".into()).into(),
+            );
+        }
+        let setup = setups.entry((case.group as u8, case.cut)).or_insert(
+            AkitaWhiteoutSetup::new_on_demand(
+                case.group.into(),
+                WhiteoutConfig::new(
+                    case.cut,
+                    config.response_digits(),
+                    config.rej1_alpha(),
+                    config.residual_ring_dimension(),
+                )?,
+            )?,
+        );
+        let shape = setup.prepare_shape(&case.shape())?;
+        match &shape.opening {
+            Opening::K16(opening) => collect(&mut k16, &opening.pcs.catalog),
+            Opening::K256(opening) => collect(&mut k256, &opening.pcs.catalog),
+            Opening::Bounded(opening) => collect(&mut bounded, &opening.pcs.catalog),
+            Opening::FullField(opening) => collect(&mut full, &opening.pcs.catalog),
+        }
+        for producer in &shape.precommitted {
+            use super::setup::Precommit;
+            match producer {
+                Precommit::Bounded(producer) => collect(&mut bounded, &producer.catalog),
+                Precommit::FullField(producer) => collect(&mut full, &producer.catalog),
+            }
+        }
+        let Some(layout) = case.layout()? else {
+            continue;
+        };
+        let (_, tail) = shape.plan_tail(&layout)?;
+        let (cat_z, cat_aux) = planned_completion(tail.nu_z, tail.nu_aux)?;
+        collect(&mut z, &cat_z);
+        collect(&mut aux, &cat_aux);
+        let _ = tails.insert(tail.tail_key(), tail);
+    }
+    if full.is_empty() {
+        let key = ScheduleLookupKey::single(PolynomialGroupLayout::new(16, 1));
+        let zk = ZkOpeningSchedule::from_config(producer_config(config)?);
+        collect(&mut full, &planned_catalog::<Full>(&key, &[], zk)?);
+    }
+
+    fs::create_dir_all(directory)?;
+    let mut opening_catalogs = BTreeMap::new();
+    macro_rules! save_opening {
+        ($cfg:ty, $rows:expr) => {{
+            let family = <$cfg>::schedule_family_name();
+            let digest = save::<$cfg>(directory, &format!("{family}.aks"), $rows)?;
+            let _ = opening_catalogs.insert(family.to_owned(), digest);
+        }};
+    }
+    save_opening!(K16, k16);
+    save_opening!(K256, k256);
+    save_opening!(Bounded, bounded);
+    save_opening!(Full, full);
+    let manifest = AkitaZkScheduleManifest::new(
+        policy_binding(),
+        &sample_akita_setup_seed(),
+        config,
+        opening_catalogs,
+        save::<akita_whiteout::completion::CompletionZ31>(directory, Z31_FILE, z)?,
+        save::<akita_whiteout::completion::CompletionAux2>(directory, AUX2_FILE, aux)?,
+        tails.into_values().collect(),
+    )?;
+    fs::write(directory.join(MANIFEST_FILE), manifest.to_artifact_bytes()?)?;
+    Ok(())
+}

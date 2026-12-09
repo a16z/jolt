@@ -1353,6 +1353,7 @@ mod tests {
         ));
     }
 
+    #[cfg(not(all(feature = "akita", feature = "zk")))]
     #[test]
     fn protocol_and_payload_reject_before_preprocessing_validation() {
         use jolt_transcript::{verifier_transcript, Keccak};
@@ -1830,7 +1831,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "zk")]
+    #[cfg(all(feature = "zk", not(feature = "akita")))]
     #[test]
     fn validate_inputs_rejects_missing_zk_vector_commitment_setup() {
         let mut preprocessing = test_preprocessing();
@@ -1847,7 +1848,7 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "zk")]
+    #[cfg(all(feature = "zk", not(feature = "akita")))]
     #[test]
     fn validate_inputs_rejects_small_zk_vector_commitment_setup() {
         let mut preprocessing = test_preprocessing();
@@ -1865,6 +1866,52 @@ mod tests {
             validate_inputs(&preprocessing, &public_io, &proof, false),
             Err(VerifierError::InvalidVectorCommitmentCapacity { got: 1, .. })
         ));
+    }
+
+    #[cfg(all(feature = "akita", feature = "zk"))]
+    #[test]
+    fn whiteout_admits_preprocessing_without_blindfold_generators() {
+        use jolt_transcript::{verifier_transcript, Keccak};
+
+        let mut preprocessing = test_preprocessing();
+        let public_io = JoltDevice {
+            memory_layout: preprocessing.program.memory_layout().clone(),
+            ..JoltDevice::default()
+        };
+        let proof = proof_with_zk(true, zk_claims());
+        for setup in [
+            None,
+            Some(PedersenSetup::new(
+                vec![Bn254G1::default()],
+                Bn254G1::default(),
+            )),
+        ] {
+            preprocessing.vc_setup = setup;
+            let checked = validate_inputs(&preprocessing, &public_io, &proof, false);
+            assert!(
+                matches!(
+                    checked,
+                    Ok(CheckedInputs {
+                        vc_capacity: None,
+                        ..
+                    })
+                ),
+                "{checked:?}"
+            );
+            assert!(matches!(
+                validate_and_seed_transcript(
+                    &preprocessing,
+                    &public_io,
+                    &proof,
+                    None,
+                    |statement| { verifier_transcript::<Keccak>(&JOLT_SESSION, statement, &[]) }
+                ),
+                Err(VerifierError::ProtocolAxisUnimplemented {
+                    axis: "zero knowledge",
+                    pending: "Whiteout proofs must use verify_whiteout"
+                })
+            ));
+        }
     }
 
     fn proof_with_zk(is_zk: bool, claims: TestClaims) -> TestProof {

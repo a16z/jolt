@@ -13,6 +13,9 @@ mod support;
 #[path = "akita_whiteout/benchmark.rs"]
 mod benchmark;
 #[cfg(feature = "zk")]
+#[path = "akita_whiteout/schedule_cases.rs"]
+mod schedule_cases;
+#[cfg(feature = "zk")]
 #[path = "akita_whiteout/tail.rs"]
 mod tail;
 
@@ -33,6 +36,7 @@ use support::{GuestCase, PreparedGuest};
 #[cfg(feature = "zk")]
 use {
     akita_params::whiteout::WhiteoutConfig,
+    jolt_akita::whiteout::AkitaZkScheduleArtifacts,
     jolt_field::One,
     jolt_prover::{
         akita::whiteout::{
@@ -44,6 +48,7 @@ use {
     jolt_verifier::VerifierError,
     jolt_witness::{JoltVmWitnessInputs, TraceBackend},
     rand_core::OsRng,
+    std::sync::{Arc, LazyLock},
 };
 
 fn prepare(name: &'static str, inputs: Vec<u8>, output: Vec<u8>) -> PreparedGuest {
@@ -65,9 +70,13 @@ fn config(run: &PreparedGuest) -> ProverConfig {
     .expect("derive config")
 }
 
+fn clear_schedules() -> std::sync::Arc<AkitaScheduleArtifacts> {
+    AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::new(8, 2))
+}
+
 fn preprocess(run: &PreparedGuest, config: &ProverConfig) -> AkitaProverPreprocessing {
     preprocess_full_with_advice(
-        &AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::new(8, 2)),
+        &clear_schedules(),
         run.preprocessing.clone(),
         config,
         !run.trace.device.untrusted_advice.is_empty(),
@@ -130,11 +139,50 @@ fn setup(config: &ProverConfig) -> AkitaWhiteoutSetup {
         8 => AkitaWhiteoutFinalGroup::OneHotK256,
         bits => unreachable!("invalid Akita chunk width {bits}"),
     };
-    AkitaWhiteoutSetup::new(
+    const ALPHA: u32 = 24;
+    let Ok(alpha) = std::env::var("JOLT_ZK_ALPHA") else {
+        static ARTIFACTS: LazyLock<Arc<AkitaZkScheduleArtifacts>> = LazyLock::new(|| {
+            let config = WhiteoutConfig::new(3, 7, ALPHA, 256).expect("Akita ZK configuration");
+            Arc::new(
+                AkitaZkScheduleArtifacts::from_default_directory(config)
+                    .expect("Akita ZK artifacts"),
+            )
+        });
+        return AkitaWhiteoutSetup::from_zk_schedule_artifacts(group, Arc::clone(&ARTIFACTS));
+    };
+    let alpha = alpha.parse().expect("integer alpha");
+    let cut = std::env::var("JOLT_ZK_CUT").map_or_else(
+        |_| {
+            if config.trace_length >= (1 << 14) {
+                3
+            } else {
+                2
+            }
+        },
+        |value| value.parse().expect("integer cut"),
+    );
+    AkitaWhiteoutSetup::new_on_demand(
         group,
-        WhiteoutConfig::new(2, 7, 80, 256).expect("Whiteout parameters"),
+        WhiteoutConfig::new(cut, 7, alpha, 256).expect("Whiteout parameters"),
     )
     .expect("Whiteout setup")
+}
+
+#[cfg(feature = "zk")]
+fn preprocess_whiteout(
+    run: &PreparedGuest,
+    config: &ProverConfig,
+    setup: &AkitaWhiteoutSetup,
+) -> AkitaProverPreprocessing {
+    whiteout::preprocess_full(
+        &clear_schedules(),
+        setup,
+        run.preprocessing.clone(),
+        config,
+        !run.trace.device.untrusted_advice.is_empty(),
+        false,
+    )
+    .expect("Akita ZK prover preprocessing")
 }
 
 #[cfg(feature = "zk")]
@@ -202,9 +250,10 @@ fn whiteout_muldiv_rejects_tampering() {
     support::with_zk_stack(|| {
         let run = muldiv();
         let config = config(&run);
-        let preprocessing = preprocess(&run, &config);
+        let prover_setup = setup(&config);
+        let preprocessing = preprocess_whiteout(&run, &config, &prover_setup);
+        let (proof, io) = prove(run, &preprocessing, &prover_setup, &config, None);
         let setup = setup(&config);
-        let (proof, io) = prove(run, &preprocessing, &setup, &config, None);
         let verify = |proof: &WhiteoutJoltProof, io| {
             whiteout::verify_whiteout::<_, _, AkitaWhiteoutOpening>(
                 &preprocessing.verifier,
@@ -214,6 +263,28 @@ fn whiteout_muldiv_rejects_tampering() {
                 None,
             )
         };
+        assert!(verify(&proof, &io).is_err(), "unprepared verifier");
+        let prepared_layout =
+            whiteout::prepare_verifier(&preprocessing.verifier, &setup, &config, false, false)
+                .expect("prepare verifier pad schedule");
+        let context = jolt_verifier::stages::zk::whiteout::WhiteoutContext::new(
+            &preprocessing.verifier,
+            &proof.statement,
+            &io,
+            None,
+        )
+        .expect("Whiteout verification context");
+        let shape = setup
+            .prepare_shape(&context.groups.shape())
+            .expect("opening shape");
+        let proof_layout = context
+            .pad_layout::<AkitaWhiteoutOpening>(&shape)
+            .expect("proof pad schedule");
+        assert_eq!(prepared_layout.layout, proof_layout.layout);
+        assert_eq!(
+            prepared_layout.prefix_auxiliary,
+            proof_layout.prefix_auxiliary
+        );
         verify(&proof, &io).expect("verify Whiteout muldiv");
         let encoded = postcard::to_stdvec(&proof).expect("serialize proof");
         let decoded = postcard::from_bytes(&encoded).expect("deserialize proof");
@@ -272,8 +343,8 @@ fn whiteout_private_advice_marginals() {
     support::with_zk_stack(|| {
         let run = advice(17);
         let shape = config(&run);
-        let preprocessing = preprocess(&run, &shape);
         let setup = setup(&shape);
+        let preprocessing = preprocess_whiteout(&run, &shape, &setup);
         let mut public_statement = None;
         let mut pad_frames = BTreeSet::new();
         let mut projection_responses = BTreeSet::new();
@@ -346,17 +417,22 @@ fn whiteout_private_advice_marginals() {
 }
 
 #[cfg(feature = "zk")]
+fn committed_advice() -> PreparedGuest {
+    let encode = |value: u64| postcard::to_stdvec(&value).expect("encode guest data");
+    support::prepare(&GuestCase {
+        inputs: encode(12),
+        expected_output: Some(encode(26)),
+        trusted_advice: encode(7),
+        untrusted_advice: encode(5),
+        ..GuestCase::new("advice-consumer-guest")
+    })
+}
+
+#[cfg(feature = "zk")]
 #[test]
 fn whiteout_committed_program_and_trusted_advice() {
     support::with_zk_stack(|| {
-        let encode = |value: u64| postcard::to_stdvec(&value).expect("encode guest data");
-        let run = support::prepare(&GuestCase {
-            inputs: encode(12),
-            expected_output: Some(encode(26)),
-            trusted_advice: encode(7),
-            untrusted_advice: encode(5),
-            ..GuestCase::new("advice-consumer-guest")
-        });
+        let run = committed_advice();
         let config = config(&run);
         let setup = setup(&config);
         let schedules =

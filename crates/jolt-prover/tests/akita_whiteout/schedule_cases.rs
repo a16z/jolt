@@ -1,0 +1,164 @@
+use std::{env, fs, sync::Arc};
+
+use jolt_akita::whiteout::AkitaWhiteoutSetup;
+use jolt_akita::whiteout::{ZkScheduleCase, ZkScheduleGroup};
+use jolt_claims::protocols::jolt::JoltRelationId;
+use jolt_verifier::{
+    config::MIN_PADDED_TRACE_LENGTH,
+    stages::{formula_dimensions_from_parts, zk::whiteout::GroupPlans},
+    JoltVerifierPreprocessing, ProgramPreprocessing, ProofTranscriptConfig,
+};
+
+use super::{
+    advice, committed_advice, config, fibonacci, muldiv, whiteout, AkitaChunkProfile, AkitaField,
+    AkitaScheduleArtifacts, PreparedGuest, ProverConfig, WhiteoutConfig,
+};
+
+#[test]
+#[ignore = "offline input for gen_zk_schedules"]
+fn collect_zk_schedule_cases() {
+    let path =
+        env::var_os("JOLT_ZK_SCHEDULE_CASES").expect("destination for public schedule inputs");
+    let alpha = env::var("JOLT_ZK_ALPHA")
+        .unwrap_or_else(|_| "24".into())
+        .parse()
+        .expect("integer alpha");
+    super::support::with_zk_stack(move || {
+        let schedules =
+            AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::new(8, 2));
+        let mut cases = Vec::new();
+        let fib = fibonacci(10, 1 << 22);
+        let mut fib_config = config(&fib);
+        // These PCS rows cover synthetic K=256 openings below the Jolt trace floor.
+        for log_t in 8..MIN_PADDED_TRACE_LENGTH.ilog2() {
+            fib_config.trace_length = 1 << log_t;
+            cases.push(collect(
+                &schedules,
+                &fib,
+                fib_config,
+                ZkScheduleGroup::OneHotK256,
+                alpha,
+                false,
+            ));
+        }
+        for log_t in MIN_PADDED_TRACE_LENGTH.ilog2()..=22 {
+            let config = ProverConfig::from_padded_dimensions::<AkitaField>(
+                1 << log_t,
+                config(&fib).ram_K,
+                1 << 22,
+            )
+            .expect("Fibonacci pad replay configuration");
+            for group in [ZkScheduleGroup::OneHotK16, ZkScheduleGroup::OneHotK256] {
+                cases.push(collect(&schedules, &fib, config, group, alpha, false));
+            }
+        }
+        for run in [muldiv(), advice(17)] {
+            cases.push(collect(
+                &schedules,
+                &run,
+                config(&run),
+                ZkScheduleGroup::OneHotK16,
+                alpha,
+                false,
+            ));
+        }
+        let run = committed_advice();
+        cases.push(collect(
+            &schedules,
+            &run,
+            config(&run),
+            ZkScheduleGroup::OneHotK16,
+            alpha,
+            true,
+        ));
+        fs::write(
+            path,
+            serde_json::to_vec(&cases).expect("serialize public shapes"),
+        )
+        .expect("record public shapes");
+    });
+}
+
+fn collect(
+    schedules: &Arc<AkitaScheduleArtifacts>,
+    run: &PreparedGuest,
+    mut config: ProverConfig,
+    group: ZkScheduleGroup,
+    alpha: u32,
+    committed: bool,
+) -> ZkScheduleCase {
+    if matches!(group, ZkScheduleGroup::OneHotK256) {
+        config.one_hot_config.log_k_chunk = 8;
+    }
+    let advice = (
+        !run.trace.device.untrusted_advice.is_empty(),
+        !run.trace.device.trusted_advice.is_empty(),
+    );
+    let program = &run.preprocessing;
+    let plans = GroupPlans::from_shape(
+        &ProofTranscriptConfig {
+            rw_config: config.rw_config,
+            one_hot_config: config.one_hot_config,
+            trace_polynomial_order: config.trace_polynomial_order,
+        },
+        &formula_dimensions_from_parts(
+            config.one_hot_config,
+            config.trace_length.ilog2() as usize,
+            program.bytecode.code_size,
+            config.ram_K,
+            JoltRelationId::HammingWeightClaimReduction,
+        )
+        .expect("Jolt opening dimensions"),
+        &program.memory_layout,
+        advice,
+        committed.then_some((program.bytecode.code_size, program.ram.bytecode_words.len())),
+    )
+    .expect("Jolt opening groups");
+    let shape = plans.shape();
+    let cut = if config.trace_length < (1 << 14) {
+        2
+    } else {
+        3
+    };
+    if config.trace_length < MIN_PADDED_TRACE_LENGTH {
+        return ZkScheduleCase::opening_only(group, cut, &shape);
+    }
+    let setup = AkitaWhiteoutSetup::new_on_demand(
+        group.into(),
+        WhiteoutConfig::new(cut, 7, alpha, 256).expect("Whiteout configuration"),
+    )
+    .expect("offline setup");
+    let verifier = if committed {
+        whiteout::preprocess_committed(
+            schedules,
+            &setup,
+            program.clone(),
+            &config,
+            advice.0,
+            advice.1,
+        )
+        .expect("committed pad replay preprocessing")
+        .verifier
+    } else {
+        let (_, verifier_setup) = setup
+            .prepare_shape(&shape)
+            .expect("Akita ZK opening shape")
+            .witness_setup(Arc::clone(schedules), plans.trace.layout_digest())
+            .expect("Akita ZK verifier setup");
+        JoltVerifierPreprocessing::new(
+            ProgramPreprocessing::Full(Arc::new(program.clone())),
+            verifier_setup,
+            None,
+        )
+        .expect("pad replay preprocessing")
+    };
+    let schedule = whiteout::prepare_verifier(&verifier, &setup, &config, advice.0, advice.1)
+        .map_err(|error| {
+            format!(
+                "pad replay at {group:?} T={} cut={cut}: {error:?}",
+                config.trace_length
+            )
+        })
+        .expect("count Jolt Akita ZK pads");
+    ZkScheduleCase::from_layout(group, cut, &shape, &schedule.layout)
+}

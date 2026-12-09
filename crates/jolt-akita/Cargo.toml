@@ -23,10 +23,12 @@ field-inline = []
 profiling = ["parallel"]
 zk = [
   "dep:akita-whiteout",
+  "dep:akita-setup",
   "dep:bincode",
   "dep:jolt-sumcheck",
   "dep:jolt-zk",
   "dep:rand_core",
+  "dep:serde_json",
   "akita-whiteout/prover",
   "akita-whiteout/simd",
   "jolt-zk/masking-prover",
@@ -47,6 +49,7 @@ akita-types.workspace = true
 akita-verifier.workspace = true
 akita-prover.workspace = true
 akita-params.workspace = true
+akita-setup = { workspace = true, optional = true, features = ["disk-persistence"] }
 akita-whiteout = { workspace = true, optional = true }
 bincode = { workspace = true, optional = true }
 # Canonical trace geometry without selecting the Akita PIOP feature.
@@ -72,6 +75,7 @@ rand_core = { workspace = true, optional = true, features = ["getrandom"] }
 rayon.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_bytes.workspace = true
+serde_json = { workspace = true, optional = true, features = ["std"] }
 tracing.workspace = true
 
 [dev-dependencies]
@@ -84,4 +88,8 @@ serde_json = { workspace = true, features = ["std"] }
 
 [[test]]
 name = "whiteout_masked_opening"
+required-features = ["zk"]
+
+[[bin]]
+name = "gen_zk_schedules"
 required-features = ["zk"]

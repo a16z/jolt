@@ -4,7 +4,9 @@ use akita_config::CommitmentConfig;
 use akita_params::{whiteout::WhiteoutConfig, BasisMode, PolynomialGroupLayout};
 use akita_pcs::AkitaError;
 use akita_transcript::TranscriptSponge;
-use akita_types::{GroupBatchStatement, MaskedOpeningClaims, OpeningClaims, PolynomialGroupClaims};
+use akita_types::{
+    GroupBatchStatement, MaskedOpeningClaims, OpeningClaims, PolynomialGroupClaims, RingVec,
+};
 use akita_verifier::MaskedPrefix;
 use akita_whiteout::{
     backend::{WhiteoutBackend, WhiteoutProof, WhiteoutResidualCommitment},
@@ -21,7 +23,10 @@ use jolt_zk::masking::{
 };
 
 use crate::{
-    adapters::{reverse_point, with_backend_pool, AkitaBackendCommitment, AkitaBackendFlavor},
+    adapters::{
+        reverse_point, serialize_akita, with_backend_pool, AkitaBackendCommitment,
+        AkitaBackendCommitmentPayload, AkitaBackendFlavor,
+    },
     shape_guard::deserialize_checked_grouped_backend_payload,
     AkitaCommitment, AkitaField, AKITA_ONE_HOT_K16, AKITA_ONE_HOT_K256,
 };
@@ -44,6 +49,7 @@ pub struct AkitaWhiteoutOpening;
 
 pub(super) struct TailContext<'a> {
     pub(super) bridge: [u8; 32],
+    pub(super) manifest: Option<[u8; 32]>,
     pub(super) config: WhiteoutConfig,
     pub(super) final_group: AkitaWhiteoutFinalGroup,
     pub(super) layout: &'a PadLayout,
@@ -70,6 +76,9 @@ impl Encoding for TailContext<'_> {
             layout.operand_pads.len() as u64,
         ];
         let mut bytes = self.bridge.to_vec();
+        if let Some(manifest) = self.manifest {
+            bytes.extend(manifest);
+        }
         bytes.extend(words.into_iter().flat_map(u64::to_le_bytes));
         bytes.extend(
             layout
@@ -220,6 +229,42 @@ impl MaskedGroupOpening<AkitaField> for AkitaWhiteoutOpening {
 }
 
 impl AkitaWhiteoutShape {
+    /// Commitment metadata and zero coefficients for public pad-shape replay.
+    pub fn counting_commitment(
+        &self,
+        index: usize,
+        layout_digest: [u8; 32],
+    ) -> Result<AkitaCommitment, ZkError> {
+        let (layout, backend_flavor, one_hot_k) = self.group_metadata(index)?;
+        let profile = if let Some(producer) = self.precommitted.get(index) {
+            producer.profile()
+        } else {
+            with_opening!(&self.opening, |opening| opening
+                .pcs
+                .catalog
+                .resolve_selection(opening.selection)
+                .map(|row| row.profiles().final_group))
+            .map_err(backend_error)?
+        };
+        let backend_coeff_len = profile
+            .outer_compression_plan()
+            .map_err(backend_error)?
+            .terminal_coefficients();
+        let payload = AkitaBackendCommitmentPayload::new(RingVec::from_coeffs(vec![
+                AkitaField::zero();
+                backend_coeff_len
+            ]));
+        Ok(AkitaCommitment {
+            backend_flavor,
+            layout_digest,
+            num_vars: layout.num_vars(),
+            poly_count: layout.num_polynomials(),
+            one_hot_k,
+            backend_coeff_len,
+            serialized_backend_bytes: serialize_akita(&payload).map_err(backend_error)?,
+        })
+    }
+
     pub(super) fn tail_context<'a>(
         &self,
         bridge: [u8; 32],
@@ -227,6 +272,7 @@ impl AkitaWhiteoutShape {
     ) -> TailContext<'a> {
         TailContext {
             bridge,
+            manifest: self.manifest_digest(),
             config: self.config(),
             final_group: self.final_group,
             layout,
