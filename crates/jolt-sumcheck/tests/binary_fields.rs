@@ -10,8 +10,8 @@ use jolt_sumcheck::{
     append_compressed_round, prove_batch, prove_uniskip_clear, round_pow_bits, BatchMember,
     BatchPrelude, BooleanHypercube, CenteredIntegerDomain, ClearProof, ClearSumcheckRecorder,
     CompressedSumcheckProof, DegreeSchedule, EvaluationClaim, MemberDegrees, ProveRounds,
-    ProvedBatch, RoundMessage, SequentialRounds, SumcheckClaim, SumcheckDomain, SumcheckDomainSpec,
-    SumcheckError, SumcheckProof, SumcheckRecorder, SumcheckVerifier,
+    ProvedBatch, RoundEncoding, RoundMessage, SequentialRounds, SumcheckClaim, SumcheckDomain,
+    SumcheckDomainSpec, SumcheckError, SumcheckProof, SumcheckRecorder, SumcheckVerifier,
 };
 use jolt_transcript::{
     prover_transcript, Blake2b512, ChallengeCodec, Encoding, FieldTranscript, PrivateChannel,
@@ -710,7 +710,7 @@ fn scheduled_pow_skips_zero_difficulty_round() {
         }],
     )
     .unwrap()
-    .with_round_encoding(jolt_sumcheck::RoundEncoding::ScheduledWidth);
+    .with_round_encoding(RoundEncoding::ScheduledWidth);
     let mut proof = CompressedSumcheckProof {
         round_polynomials: [2, 1, 4]
             .into_iter()
