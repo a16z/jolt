@@ -166,7 +166,7 @@ impl ScalarFixture {
 
     fn verify_with<PCS>(&self, value: AkitaField) -> bool
     where
-        PCS: CommitmentScheme<
+        PCS: VerifierCommitmentScheme<
             Field = AkitaField,
             Output = AkitaCommitment,
             Proof = AkitaBatchProof,
