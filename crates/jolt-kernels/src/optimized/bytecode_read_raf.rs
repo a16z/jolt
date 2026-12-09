@@ -79,6 +79,8 @@ use rayon::prelude::*;
 use super::constant_suffix::ConstantSuffix;
 use super::eq_prefix::EqPrefix;
 use super::instruction_read_raf::InstructionCycleRow;
+#[cfg(feature = "akita")]
+use super::lazy_ra::double_branch_table;
 use super::lazy_ra::{ChunkIndexSource, LazyFoldedRa};
 use super::support::{
     bind_all, eq_table, gamma_powers, map_reduce_chunks, merge_evals, pair, par_sum_pair_groups,
@@ -908,33 +910,19 @@ impl<F: JoltField> LazyFusedInc<F> {
         match self {
             Self::Lazy {
                 branch_weights,
-                rows,
                 prefix_len,
                 tail,
+                ..
             } => {
-                let one_minus = F::one() - challenge;
-                let mut next = Vec::with_capacity(2 * branch_weights.len());
-                next.extend(branch_weights.iter().map(|weight| one_minus * *weight));
-                next.extend(branch_weights.iter().map(|weight| challenge * *weight));
-                if next.len() < 16 {
-                    *branch_weights = next;
-                } else {
-                    let len = prefix_len.div_ceil(next.len());
-                    let evaluate = |index: usize| {
-                        next.iter()
-                            .enumerate()
-                            .fold(F::zero(), |acc, (offset, weight)| {
-                                acc + *weight * rows[index * next.len() + offset].fused_inc::<F>()
-                            })
-                    };
+                double_branch_table(branch_weights, challenge);
+                let width = branch_weights.len();
+                if width >= 16 {
+                    let indices = 0..prefix_len.div_ceil(width);
+                    let tail = *tail;
                     #[cfg(feature = "parallel")]
-                    let evals = (0..len).into_par_iter().map(evaluate).collect();
-                    #[cfg(not(feature = "parallel"))]
-                    let evals = (0..len).map(evaluate).collect();
-                    *self = Self::Prefix {
-                        values: evals,
-                        tail: *tail,
-                    };
+                    let indices = indices.into_par_iter();
+                    let values = indices.map(|index| self.value(index)).collect();
+                    *self = Self::Prefix { values, tail };
                 }
             }
             Self::Prefix { values, tail } => {

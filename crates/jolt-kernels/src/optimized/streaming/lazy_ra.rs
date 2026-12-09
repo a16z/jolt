@@ -35,7 +35,9 @@ use jolt_witness::{WitnessBundle, WitnessError};
 use rayon::prelude::*;
 
 use super::{split_at_tasks, task_ranges, DenseCap, VISIT_ROWS};
-use crate::optimized::lazy_ra::{double_branches, LazyBind, LazyFoldedRa, DEFAULT_MAX_WIDTH};
+use crate::optimized::lazy_ra::{
+    double_branch_table, double_branches, LazyBind, LazyFoldedRa, DEFAULT_MAX_WIDTH,
+};
 use crate::optimized::support::BundleStore;
 
 /// The default family's materializing bind, its fourth.
@@ -426,8 +428,7 @@ impl<F: JoltField, S: RowIndexSource> StreamedFoldedRa<F, S> {
             return self.materialize(Some(challenge), columns).map(Some);
         }
         self.tables = double_branches(std::mem::take(&mut self.tables), self.factors, challenge);
-        self.weights =
-            double_branches(vec![std::mem::take(&mut self.weights)], 1, challenge).concat();
+        double_branch_table(&mut self.weights, challenge);
         self.depth += 1;
         match step {
             LazyBind::Double => Ok(None),
@@ -463,8 +464,12 @@ impl<F: JoltField, S: RowIndexSource> StreamedFoldedRa<F, S> {
         let polys = self.num_polys();
         let width = 1usize << self.depth;
         let unit = if bind.is_some() { 2 * width } else { width };
-        let doubled = bind
-            .map(|challenge| double_branches(vec![self.weights.clone()], 1, challenge).concat());
+        let doubled = bind.map(|challenge| {
+            let mut weights = Vec::with_capacity(unit);
+            weights.extend_from_slice(&self.weights);
+            double_branch_table(&mut weights, challenge);
+            weights
+        });
         let weights = doubled.as_deref().unwrap_or(&self.weights);
         // `prefix` is at most the domain's cycles ([`Self::over`]), so these
         // are at most its `2^rounds / unit` rows.
