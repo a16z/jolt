@@ -1,10 +1,11 @@
 use jolt_field::Ring;
 use std::ops::{Add, Mul, Sub};
 
-use crate::{challenge, derived, opening};
+use crate::{challenge, derived, opening, FactoredExpr};
 
 use super::{
-    JoltChallengeId, JoltDerivedId, JoltExpr, JoltOpeningId, JoltPolynomialId, JoltRelationId,
+    JoltChallengeId, JoltDerivedId, JoltExpr, JoltFactoredExpr, JoltOpeningId, JoltPolynomialId,
+    JoltRelationId,
 };
 
 /// A pointwise polynomial expression before a relation's claims are folded by
@@ -47,6 +48,36 @@ impl UnbatchedClaimExpr {
             Self::Add(lhs, rhs) => lhs.at_relation(relation) + rhs.at_relation(relation),
             Self::Mul(lhs, rhs) => lhs.at_relation(relation) * rhs.at_relation(relation),
             Self::Sub(lhs, rhs) => lhs.at_relation(relation) - rhs.at_relation(relation),
+        }
+    }
+
+    fn at_relation_factored<F: Ring>(&self, relation: JoltRelationId) -> JoltFactoredExpr<F> {
+        match self {
+            Self::Add(lhs, rhs) => {
+                lhs.at_relation_factored(relation) + rhs.at_relation_factored(relation)
+            }
+            Self::Sub(lhs, rhs) => {
+                lhs.at_relation_factored(relation)
+                    + rhs.at_relation_factored(relation).scale(-F::one())
+            }
+            Self::Mul(lhs, rhs) => {
+                let lhs = lhs.at_relation(relation);
+                let rhs = rhs.at_relation(relation);
+                // Every nonconstant source here is an opening.
+                if lhs
+                    .terms
+                    .iter()
+                    .chain(&rhs.terms)
+                    .all(|t| t.factors.len() <= 1)
+                {
+                    FactoredExpr::product(vec![lhs, rhs])
+                } else {
+                    (lhs * rhs).into()
+                }
+            }
+            Self::Constant(_) | Self::Polynomial(_) => {
+                FactoredExpr::product(vec![self.at_relation(relation)])
+            }
         }
     }
 }
@@ -104,16 +135,18 @@ impl UnbatchedRelation {
             })
     }
 
-    pub fn folded_output<F: Ring>(&self) -> JoltExpr<F> {
+    pub fn folded_output<F: Ring>(&self) -> JoltFactoredExpr<F> {
         let gamma: JoltExpr<F> = challenge(self.gamma);
         self.claims
             .iter()
             .enumerate()
-            .fold(JoltExpr::zero(), |folded, (index, claim)| {
-                folded
-                    + gamma.clone().pow(index)
-                        * derived(claim.output_weight)
-                        * claim.output.at_relation(self.output_relation)
+            .fold(FactoredExpr::zero(), |folded, (index, claim)| {
+                let weight = gamma.clone().pow(index) * derived(claim.output_weight);
+                let mut output = claim.output.at_relation_factored(self.output_relation);
+                for term in &mut output.terms {
+                    term.factors.insert(0, weight.clone());
+                }
+                folded + output
             })
     }
 }

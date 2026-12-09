@@ -28,6 +28,8 @@ use crate::error::SumcheckError;
 #[cfg(feature = "prover")]
 use crate::prover::ProveRounds;
 #[cfg(feature = "prover")]
+use crate::round_proof::excess_degree;
+#[cfg(feature = "prover")]
 use crate::{BooleanHypercube, EqFactoredRound, SumcheckDomain};
 #[cfg(feature = "prover")]
 use jolt_poly::UnivariatePoly;
@@ -130,17 +132,9 @@ impl<E: Field> SingleInstance<E> {
     where
         E: Encoding,
     {
-        // Kernels may sample a polynomial at more points than its degree
-        // needs, leaving zero leading coefficients. Visit every excess
-        // coefficient: length is public, only invalid kernel output errs.
-        let coefficients = poly.coefficients();
-        let excess = coefficients
-            .iter()
-            .skip(self.degree + 1)
-            .fold(false, |acc, c| acc | !c.is_zero());
-        if excess {
+        if let Some(got) = excess_degree(poly.coefficients(), self.degree) {
             return Err(SumcheckError::DegreeBoundExceeded {
-                got: coefficients.iter().rposition(|c| !c.is_zero()).unwrap_or(0),
+                got,
                 max: self.degree,
             });
         }

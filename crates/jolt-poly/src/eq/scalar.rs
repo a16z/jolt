@@ -95,12 +95,12 @@ impl<F: Field> EqPolynomial<F> {
         let mut prefix = F::one();
         let mut greater = F::zero();
         for i in 0..point.num_vars() {
-            let r = point.msb(i);
+            let right = prefix * point.msb(i);
             if start & (1 << (point.num_vars() - i - 1)) == 0 {
-                greater += prefix * r;
-                prefix *= F::one() - r;
+                greater += right;
+                prefix -= right;
             } else {
-                prefix *= r;
+                prefix = right;
             }
         }
         greater + prefix

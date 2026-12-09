@@ -723,3 +723,6 @@ mod recovery_tests;
 
 #[path = "field_only_tests.rs"]
 mod field_only_tests;
+
+#[path = "characteristic_free_tests.rs"]
+mod characteristic_free_tests;
