@@ -21,7 +21,7 @@ use jolt_claims::protocols::jolt::{
 use jolt_crypto::VectorCommitment;
 use jolt_field::JoltField;
 use jolt_lookup_tables::{LookupTableKind, XLEN as RISCV_XLEN};
-use jolt_openings::CommitmentScheme;
+use jolt_openings::VerifierCommitmentScheme;
 use jolt_riscv::CircuitFlags;
 use jolt_verifier::{
     proof::{ClearProofClaims, JoltProof, JoltProofClaims},
@@ -36,7 +36,7 @@ use jolt_verifier::{
 #[doc(hidden)]
 pub fn attach_empty_opening_claims<PCS, VC, ZkProof>(proof: &mut JoltProof<PCS, VC, ZkProof>)
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
     proof.claims = JoltProofClaims::Clear(crate::support::tamper_manifest::clear_claims(false));
@@ -49,7 +49,7 @@ pub fn offset_opening_claim<PCS, VC, ZkProof>(
     delta: PCS::Field,
 ) -> bool
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
     let Some(opening_claim) = claim_mut(proof, id) else {
@@ -65,7 +65,7 @@ pub fn opening_claim<PCS, VC, ZkProof>(
     id: native::JoltOpeningId,
 ) -> Option<PCS::Field>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
     claim(proof, id)
@@ -76,7 +76,7 @@ fn claim<PCS, VC, ZkProof>(
     id: native::JoltOpeningId,
 ) -> Option<PCS::Field>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
     let JoltProofClaims::Clear(claims) = &proof.claims else {
@@ -91,7 +91,7 @@ fn claim_mut<PCS, VC, ZkProof>(
     id: native::JoltOpeningId,
 ) -> Option<&mut PCS::Field>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
     let JoltProofClaims::Clear(claims) = &mut proof.claims else {

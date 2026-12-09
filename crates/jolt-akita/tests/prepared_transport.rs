@@ -16,7 +16,10 @@ use jolt_akita::{
     AkitaVerifierSetup, TrustedBytes,
 };
 use jolt_field::Ring;
-use jolt_openings::{BatchOpeningScheme, CommitmentScheme, EvaluationClaim, VerifierOpeningClaim};
+use jolt_openings::{
+    BatchOpeningScheme, CommitmentScheme, EvaluationClaim, VerifierCommitmentScheme,
+    VerifierOpeningClaim,
+};
 use jolt_poly::{MultilinearPoly, OneHotPolynomial, Polynomial, TensorEqTable};
 use jolt_transcript::Blake2b512;
 

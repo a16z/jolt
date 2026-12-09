@@ -7,7 +7,7 @@ use jolt_claims::protocols::jolt::{
 };
 use jolt_crypto::VectorCommitment;
 use jolt_field::JoltField;
-use jolt_openings::CommitmentScheme;
+use jolt_openings::VerifierCommitmentScheme;
 use jolt_poly::sparse_segments_mle_msb;
 use jolt_program::preprocess::PublicInitialRam;
 use jolt_transcript::FieldTranscript;
@@ -93,7 +93,7 @@ pub fn verify<PCS, VC, T, ZkProof>(
     stage3: &Stage3Output<PCS::Field, VC::Output>,
 ) -> Result<Stage4Output<PCS::Field, VC::Output>, VerifierError>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
     T: FieldTranscript<PCS::Field>,
 {
@@ -247,7 +247,7 @@ pub fn public_initial_ram_evaluation<PCS, VC>(
     r_address: &[PCS::Field],
 ) -> Result<PCS::Field, VerifierError>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
     // In committed program mode the image words are bound via the staged
