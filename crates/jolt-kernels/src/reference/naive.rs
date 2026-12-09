@@ -1,24 +1,26 @@
-//! The naive reference prover: a slow but correct prover for any relation,
-//! derived from the observation that a relation's output `Expr` *is* its
-//! sumcheck summand.
-//! (Derived ids correspond one-to-one with multilinears by design; uni-skip
-//! first rounds — single univariate rounds — are the uni-skip prover's job,
-//! not the naive tier's.)
+//! The naive reference prover: a slow but correct prover for relations whose
+//! factored output expression is their sumcheck summand. Relations whose
+//! symbolic output is only a staged intermediate (such as the Booleanity and
+//! bytecode address phases) use hand-written reference kernels, and uni-skip
+//! first rounds (single univariate rounds) are handled by the uni-skip prover.
+//! (Derived ids correspond one-to-one with multilinears by design.)
 //!
-//! Its state is one dense table per `Expr` leaf: `Opening` leaves resolve to
-//! polynomials materialized from the witness, `Challenge` leaves to the drawn
-//! scalars, and `Derived` leaves to the polynomial forms of what the
-//! verifier's `derive_output_term` evaluates at a point (eq/LT/selector
-//! tables, materialized over the domain by the caller). A relation's
+//! Its state holds dense tables keyed by distinct `Opening` and `Derived` id
+//! alongside pre-resolved scalar `challenge_values`: repeated occurrences of
+//! the same id share one table, `Opening` ids resolve to polynomials
+//! materialized from the witness, `Derived` ids resolve to the polynomial forms
+//! of what the verifier's `derive_output_term` evaluates at a point
+//! (eq/LT/selector tables, materialized over the domain by the caller), and
+//! `Challenge` ids resolve directly to their drawn scalars. A relation's
 //! dual-role openings — ids appearing on both its typed `InputClaims` and
 //! `OutputClaims` structs — are inferred, not declared: an opening id names
 //! exactly one claim cell system-wide, so a shared id *is* the same cell and
 //! the wire output value is forced to equal the consumed input claim. Typed
 //! extraction resolves them straight off the `inputs` the driver hands back
-//! (they are never `Expr` leaves, so no table produces them); the kernel
+//! (they are never sources in the output expression, so no table produces them); the kernel
 //! carries no copy. Each round message is
-//! `Expr::try_evaluate` run pointwise over the remaining hypercube — cost
-//! `O((degree+1) · 2^rounds · |Expr|)` per round, a **test oracle at harness
+//! `FactoredExpr::try_evaluate` run pointwise over the remaining hypercube — cost
+//! `O((degree+1) · 2^rounds · expression size)` per round, a **test oracle at harness
 //! scale**. It is the reference implementation optimized kernels are
 //! equivalence-tested against. The optimized RAM RAF-evaluation kernel also
 //! runs it in production proofs.
@@ -80,9 +82,9 @@ pub(crate) fn sample_dense_round<F: JoltField>(
     Ok(UnivariatePoly::from_evals(&evals))
 }
 
-/// See the module docs. Construct with every leaf table the relation's output
-/// expression references; [`new`](Self::new) validates coverage and sizes so
-/// the round loop cannot miss a leaf.
+/// See the module docs. Construct with every opening and derived table the
+/// relation's output expression references; [`new`](Self::new) validates
+/// coverage and sizes so the round loop cannot miss a leaf.
 pub struct NaiveSumcheckProver<F, R>
 where
     F: JoltField,
@@ -237,27 +239,25 @@ where
         };
         let expression = relation.symbolic().output_expression::<F>();
         let mut challenge_values = BTreeMap::new();
-        for term in &expression.terms {
-            for factor in &term.factors {
-                match factor {
-                    Source::Opening(id) => {
-                        let table = opening_tables
-                            .get(id)
-                            .ok_or(KernelError::MissingOpeningTable { id: (*id).into() })?;
-                        check_len(table, id)?;
-                    }
-                    Source::Derived(id) => {
-                        let table = derived_tables
-                            .get(id)
-                            .ok_or(KernelError::MissingDerivedTable { id: (*id).into() })?;
-                        check_len(table, id)?;
-                    }
-                    Source::Challenge(id) => {
-                        let value = challenges
-                            .resolve_challenge(id)
-                            .ok_or(KernelError::MissingChallenge { id: (*id).into() })?;
-                        let _ = challenge_values.insert(*id, value);
-                    }
+        for factor in expression.sources() {
+            match factor {
+                Source::Opening(id) => {
+                    let table = opening_tables
+                        .get(id)
+                        .ok_or(KernelError::MissingOpeningTable { id: (*id).into() })?;
+                    check_len(table, id)?;
+                }
+                Source::Derived(id) => {
+                    let table = derived_tables
+                        .get(id)
+                        .ok_or(KernelError::MissingDerivedTable { id: (*id).into() })?;
+                    check_len(table, id)?;
+                }
+                Source::Challenge(id) => {
+                    let value = challenges
+                        .resolve_challenge(id)
+                        .ok_or(KernelError::MissingChallenge { id: (*id).into() })?;
+                    let _ = challenge_values.insert(*id, value);
                 }
             }
         }
@@ -442,8 +442,8 @@ mod tests {
     use std::collections::BTreeMap;
 
     use jolt_claims::protocols::jolt::{
-        InstructionReadRafChallenge, JoltDerivedId, JoltExpr, JoltOpeningId, JoltRelationId,
-        JoltVirtualPolynomial,
+        InstructionReadRafChallenge, JoltDerivedId, JoltExpr, JoltFactoredExpr, JoltOpeningId,
+        JoltRelationId, JoltVirtualPolynomial,
     };
     use jolt_claims::{
         challenge, derived, opening, OutputClaims, SumcheckChallenges, SymbolicSumcheck,
@@ -451,7 +451,7 @@ mod tests {
     use jolt_field::{Fr, JoltField, Ring};
     use jolt_poly::{BindingOrder, EqPolynomial, Polynomial};
     use jolt_sumcheck::{
-        prove_batch, BatchMember, BatchPrelude, ClearSumcheckRecorder, ProveRounds,
+        prove_batch, BatchMember, BatchPrelude, ClearSumcheckRecorder, DegreeSchedule, ProveRounds,
         SequentialRounds, SumcheckProof, SumcheckRecorder,
     };
     use jolt_transcript::{prover_transcript, Blake2b512, FieldTranscript, Transcript};
@@ -533,14 +533,15 @@ mod tests {
             opening(virt(JoltVirtualPolynomial::UnexpandedPC))
         }
 
-        fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
-            opening(virt(JoltVirtualPolynomial::LookupOutput))
+        fn output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
+            (opening(virt(JoltVirtualPolynomial::LookupOutput))
                 * opening(virt(JoltVirtualPolynomial::LeftLookupOperand))
                 * derived(JoltDerivedId::Test)
                 + challenge(InstructionReadRafChallenge::Gamma)
                     * opening(virt(JoltVirtualPolynomial::InstructionRa(0)))
                     * opening(virt(JoltVirtualPolynomial::InstructionRa(1)))
-                + opening(virt(JoltVirtualPolynomial::RightLookupOperand))
+                + opening(virt(JoltVirtualPolynomial::RightLookupOperand)))
+            .into()
         }
     }
 
@@ -673,8 +674,7 @@ mod tests {
                 rounds: ROUNDS,
                 offset: 0,
             }],
-            ROUNDS,
-            relation.degree(),
+            DegreeSchedule::uniform(ROUNDS, relation.degree()),
         );
 
         let mut naive = NaiveSumcheckProver::new(
@@ -744,9 +744,8 @@ mod tests {
         verifier_transcript.append(&verifier_input_claim);
         let verifier_coefficient: Fr = verifier_transcript.challenge().unwrap();
         let reduction = SumcheckProof::<Fr, Fr>::from(recorded.proof)
-            .verify_compressed_boolean(
-                ROUNDS,
-                verifier_relation.degree(),
+            .verify_compressed_scheduled(
+                &DegreeSchedule::uniform(ROUNDS, verifier_relation.degree()),
                 verifier_coefficient * verifier_input_claim,
                 &mut verifier_transcript,
             )
@@ -791,8 +790,7 @@ mod tests {
                 rounds: ROUNDS,
                 offset: 0,
             }],
-            ROUNDS,
-            relation.degree(),
+            DegreeSchedule::uniform(ROUNDS, relation.degree()),
         );
         let mut recorder = ClearSumcheckRecorder::<Fr>::new();
         let inputs = ToyInputs {
@@ -999,7 +997,7 @@ mod tests {
             opening(virt(JoltVirtualPolynomial::LookupOutput))
         }
 
-        fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
+        fn output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
             self.0.output_expression::<F>()
         }
     }

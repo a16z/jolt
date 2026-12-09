@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use crate::protocols::jolt::geometry::ram::{
     ram_address_spartan, ram_ra_raf_evaluation, RamRafEvaluationDimensions,
 };
-use crate::protocols::jolt::{JoltExpr, JoltRelationId, RamRafEvaluationPublic};
+use crate::protocols::jolt::{JoltExpr, JoltFactoredExpr, JoltRelationId, RamRafEvaluationPublic};
 use crate::SymbolicSumcheck;
 use crate::{constant, derived, opening, InputClaims, OutputClaims};
 
@@ -66,11 +66,19 @@ impl SymbolicSumcheck for RafEvaluation {
         2
     }
 
+    fn round_degree(&self, round: usize) -> usize {
+        if self.shape.read_write().address_round_bit(round).is_none() {
+            0
+        } else {
+            self.degree()
+        }
+    }
+
     fn input_expression<F: Ring>(&self) -> JoltExpr<F> {
         constant(F::pow2(self.shape.phase3_cycle_rounds())) * opening(ram_address_spartan())
     }
 
-    fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
-        derived(RamRafEvaluationPublic::UnmapAddress) * opening(ram_ra_raf_evaluation())
+    fn output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
+        (derived(RamRafEvaluationPublic::UnmapAddress) * opening(ram_ra_raf_evaluation())).into()
     }
 }

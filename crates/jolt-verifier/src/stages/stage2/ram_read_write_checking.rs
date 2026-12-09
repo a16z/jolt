@@ -155,8 +155,8 @@ impl<F: JoltField> ConcreteSumcheck<F> for RamReadWriteChecking<F> {
     /// Evaluates the cycle equality once, and the write-protected mask once
     /// because its weight occurs once in the output expression. The generic
     /// evaluator calls [`derive_output_term`](Self::derive_output_term) per
-    /// leaf, and `EqCycle` weights three of the four claims, so it would
-    /// evaluate the cycle equality five times.
+    /// leaf, visiting three `EqCycle` leaves and one `WriteProtectedEqCycle`
+    /// leaf, so it would evaluate the cycle equality four times.
     fn expected_output(
         &self,
         _input_points: &RamReadWriteInputClaims<Vec<F>>,

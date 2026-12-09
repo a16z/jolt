@@ -205,18 +205,23 @@ codegen-units = 1
 ## deprecated `replace` form because the Akita cutover also needs a Git-source
 ## patch for the shared `jolt-field` package identity below.
 [patch.crates-io]
+ark-bls12-381 = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
 ark-bn254 = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
 ark-ff = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
 ark-ec = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
 ark-serialize = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
 
-# Akita consumes jolt-field, jolt-poly, jolt-transcript and, under
-# `ntt-inline`, jolt-inlines-ntt from this Git source. Redirect them to the workspace members so Cargo resolves one shared
-# identity for each: Akita then runs on Jolt's own transcript states.
+# When Akita depends on a Jolt crate from this Git source, redirect it to the
+# workspace copy so both sides resolve a single package identity and share the
+# same Rust types.
 [patch."https://github.com/a16z/jolt"]
+jolt-algebra = { path = "crates/jolt-algebra" }
+jolt-claim-expr = { path = "crates/jolt-claim-expr" }
 jolt-field = { path = "crates/jolt-field" }
 jolt-poly = { path = "crates/jolt-poly" }
+jolt-sumcheck = { path = "crates/jolt-sumcheck" }
 jolt-transcript = { path = "crates/jolt-transcript" }
+jolt-zk = { path = "crates/jolt-zk" }
 jolt-inlines-ntt = { path = "jolt-inlines/ntt" }
 
 [workspace.metadata.cargo-machete]
@@ -287,6 +292,7 @@ unused_results = "warn"
 
 [workspace.dependencies]
 # Cryptography and Math
+ark-bls12-381 = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout", default-features = false }
 ark-bn254 = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout", default-features = false }
 ark-grumpkin = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout", default-features = false }
 ark-ec = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout", default-features = false }
@@ -308,7 +314,7 @@ light-poseidon = "0.4"
 digest = "0.11"
 spongefish = { version = "=0.8.0", default-features = false }
 jolt-optimizations = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
-dory = { package = "dory-pcs", version = "0.5.0", features = [
+dory = { package = "dory-pcs", version = "0.6.0", features = [
   "backends",
   "cache",
   "disk-persistence",
@@ -394,7 +400,7 @@ tracing = { version = "0.1.37", default-features = false, features = [
 ] }
 tracing-chrome = "0.7.1"
 tracing-subscriber = { version = "0.3.23", features = ["fmt", "env-filter"] }
-allocative = { version = "=0.3.6" }
+allocative = { version = "=0.4.0" }
 # No `flamegraph` feature: it pulls in inferno 0.11 (quick-xml 0.26,
 # RUSTSEC-2026-0194/0195) and only the `.pprof()` protobuf output is used.
 pprof = { version = "0.15", features = ["prost-codec", "frame-pointer"] }
