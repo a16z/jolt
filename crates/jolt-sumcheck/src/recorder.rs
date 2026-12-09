@@ -219,6 +219,11 @@ impl<F: Field + Encoding> ClearSumcheckRecorder<F> {
             transcript,
             |transcript, bits| {
                 transcript.check_submitted_public_grind(bits, nonce)?;
+                // Shape replay bypasses the transcript's work check. The proof
+                // still needs exactly one nonce for each positive-work round.
+                if nonce.is_some() != (bits > 0) {
+                    return Err(VerificationError);
+                }
                 Ok(nonce)
             },
         )
