@@ -476,11 +476,9 @@ impl<F: JoltField> ConcreteSumcheck<F> for BytecodeReadRaf<F> {
                         _ => Err(VerifierError::MissingStageClaimChallenge { id: (*id).into() }),
                     },
                     |id| match id {
-                        JoltDerivedId::BytecodeReadRaf(BytecodeReadRafPublic::StageValue(stage))
-                            if *stage >= base_stages =>
-                        {
-                            fused_stage_value(*stage)
-                        }
+                        JoltDerivedId::BytecodeReadRaf(BytecodeReadRafPublic::StageValue(
+                            stage,
+                        )) if *stage >= base_stages => fused_stage_value(*stage),
                         JoltDerivedId::BytecodeReadRaf(BytecodeReadRafPublic::ChallengePow {
                             challenge: BytecodeReadRafChallenge::Gamma,
                             exponent,
