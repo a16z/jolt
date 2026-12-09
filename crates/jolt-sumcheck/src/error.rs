@@ -415,8 +415,9 @@ pub enum SumcheckError<F: Field> {
         member: usize,
     },
 
-    /// A member's active window differs from its group's first member's.
-    #[error("batch member {member}'s window differs from its round group's first member {first}")]
+    /// A member's list of active windows differs from that of its group's
+    /// first member.
+    #[error("batch member {member}'s windows differ from those of its round group's first member {first}")]
     RoundGroupWindowMismatch {
         /// Declaration position of the group's first member.
         first: usize,

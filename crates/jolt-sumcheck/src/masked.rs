@@ -78,10 +78,13 @@ impl RoundWire {
 /// A batched masked sumcheck: its rounds, the degree schedule they were read
 /// at, and the batching data the residual lowering folds them against.
 ///
-/// A shorter member is active only inside its window. Tail-aligned members
-/// (the default) have their challenge suffix begin at
-/// `max_num_vars - num_vars`; head-aligned members supply their offset to
-/// [`try_instance_point_at`](Self::try_instance_point_at).
+/// The offset helpers on this type describe a shorter member that is active
+/// in one window. Tail-aligned members (the default) have their challenge
+/// suffix begin at `max_num_vars - num_vars`; head-aligned members supply
+/// their offset to [`try_instance_point_at`](Self::try_instance_point_at).
+/// For a member active in several windows,
+/// [`crate::BatchPrelude::instance_point`] reads its point from the window
+/// list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BatchedMaskedRounds<F> {
     rounds: Vec<MaskedRound<F>>,

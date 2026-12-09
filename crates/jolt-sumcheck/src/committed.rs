@@ -105,11 +105,14 @@ impl<F: Copy, C: Clone> CommittedSumcheckConsistency<F, C> {
 /// values — only the per-instance batching coefficients and the combined
 /// `(max_num_vars, max_degree)` dimensions.
 ///
-/// A shorter instance is active only inside its window. Tail-aligned
-/// instances (the default — dummy rounds front-loaded) have their challenge
-/// suffix begin at `max_num_vars - num_vars`; head-aligned instances (the
-/// precommitted claim-reduction phases) bind the leading challenges and need
-/// their offset supplied explicitly via [`Self::try_instance_point_at`].
+/// The offset helpers on this type describe a shorter instance that is active
+/// in one window. Tail-aligned instances (the default, with dummy rounds
+/// front-loaded) have their challenge suffix begin at
+/// `max_num_vars - num_vars`; head-aligned instances (the precommitted
+/// claim-reduction phases) bind the leading challenges and need their offset
+/// supplied explicitly via [`Self::try_instance_point_at`]. For an instance
+/// active in several windows, [`crate::BatchPrelude::instance_point`] reads
+/// its point from the window list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BatchedCommittedSumcheckConsistency<F: Field, C> {
     pub consistency: CommittedSumcheckConsistency<F, C>,
