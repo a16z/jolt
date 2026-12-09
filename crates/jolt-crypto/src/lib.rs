@@ -15,7 +15,7 @@
 )]
 
 pub mod ec;
-pub use ec::{GroupScalarField, JoltGroup, PairingGroup, Pedersen, PedersenSetup, TypedPedersen};
+pub use ec::{JoltGroup, PairingGroup, Pedersen, PedersenSetup};
 
 mod commitment;
 pub use commitment::{

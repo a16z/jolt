@@ -9,7 +9,7 @@ use jolt_claims::protocols::jolt::geometry::{
 };
 #[cfg(feature = "zk")]
 use jolt_crypto::DeriveSetup;
-use jolt_crypto::PedersenSetup;
+use jolt_crypto::{Pedersen, PedersenSetup};
 use jolt_field::Ring;
 use jolt_kernels::committed_program::{
     build_committed_bytecode_coeffs, program_image_words_padded,
@@ -32,29 +32,24 @@ use crate::{
 #[cfg(not(feature = "bls12-381"))]
 mod curve {
     pub use jolt_crypto::Bn254G1 as DoryG1;
-    use jolt_crypto::Pedersen;
     pub use jolt_dory::{DoryCommitment, DoryHint, DoryScheme as DoryCurveScheme};
     pub use jolt_field::Fr as DoryField;
-
-    pub type DoryVc = Pedersen<DoryG1>;
 }
 
 #[cfg(feature = "bls12-381")]
 mod curve {
     pub use jolt_crypto::Bls12381G1 as DoryG1;
-    use jolt_crypto::TypedPedersen;
     pub use jolt_dory::{
         Bls12381DoryCommitment as DoryCommitment, Bls12381DoryHint as DoryHint,
         Bls12381DoryScheme as DoryCurveScheme,
     };
     pub use jolt_field::Bls12381Fr as DoryField;
-
-    pub type DoryVc = TypedPedersen<DoryG1, DoryField>;
 }
 
 /// The Dory instantiation this build proves with: BN254 by default,
 /// BLS12-381 under the `bls12-381` feature.
-pub use curve::{DoryCommitment, DoryCurveScheme, DoryField, DoryG1, DoryHint, DoryVc};
+pub use curve::{DoryCommitment, DoryCurveScheme, DoryField, DoryG1, DoryHint};
+pub type DoryVc = Pedersen<DoryG1>;
 
 pub type DoryProverPreprocessing = JoltProverPreprocessing<DoryCurveScheme, DoryVc>;
 pub type DoryVerifierPreprocessing = JoltVerifierPreprocessing<DoryCurveScheme, DoryVc>;

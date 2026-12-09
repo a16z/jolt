@@ -9,6 +9,8 @@ use jolt_poly::EqPolynomial;
 use jolt_transcript::Encoding;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
+use crate::JoltGroup;
+
 #[cfg(feature = "parallel")]
 const PAR_THRESHOLD: usize = 1024;
 
@@ -156,21 +158,40 @@ pub trait VectorCommitment:
     where
         <Self::Field as WithAccumulator>::Accumulator: Accumulator<Element = Self::Field>,
     {
-        open_rows(
-            flattened_rows,
-            row_blindings,
-            row_len,
-            row_point,
-            entry_point,
-        )
+        let row_count = point_len_to_basis_len(row_point.len())?;
+        validate_row_len(row_len, entry_point.len())?;
+        let max_len = row_count
+            .checked_mul(row_len)
+            .ok_or(VectorOpeningError::DimensionOverflow)?;
+        if flattened_rows.len() > max_len {
+            return Err(VectorOpeningError::FlattenedRowsTooLong {
+                max: max_len,
+                got: flattened_rows.len(),
+            });
+        }
+        if row_blindings.len() != row_count {
+            return Err(VectorOpeningError::RowBlindingsLengthMismatch {
+                expected: row_count,
+                got: row_blindings.len(),
+            });
+        }
+
+        let row_weights = EqPolynomial::new(row_point.to_vec()).evaluations();
+        let entry_weights = EqPolynomial::new(entry_point.to_vec()).evaluations();
+        let combined_vector = combine_rows(flattened_rows, row_len, &row_weights, max_len);
+        let combined_blinding = inner_product(row_blindings, &row_weights);
+
+        let evaluation = inner_product(&combined_vector, &entry_weights);
+        Ok((
+            VectorCommitmentOpening {
+                combined_vector,
+                combined_blinding,
+            },
+            evaluation,
+        ))
     }
 
     /// Verifies a row-combined opening and returns the evaluation at `entry_point`.
-    ///
-    /// Checks the opening's shape (row and entry point lengths, row commitment
-    /// count, combined row length) before calling [`Self::capacity`] and
-    /// [`Self::verify`], so a malformed opening returns an error even for an
-    /// implementation whose `capacity` panics.
     fn verify_committed_rows(
         setup: &Self::Setup,
         row_commitments: &[Self::Output],
@@ -294,10 +315,21 @@ impl Error for VectorOpeningError {}
 /// reduction with `C::default()`, so a non-identity default adds an
 /// unintended offset to every aggregate.
 ///
-/// Blanket-implemented for [`JoltGroup`](crate::JoltGroup) over any field
+/// Blanket-implemented for [`JoltGroup`](crate::JoltGroup) over its own
+/// [`ScalarField`](crate::JoltGroup::ScalarField)
 /// (via `scalar_mul` + addition; `JoltGroup` requires `Default == identity`).
 /// Non-group commitment types (e.g., lattice vectors) can implement this
 /// trait directly for their native scalar field.
+#[cfg_attr(
+    all(feature = "bn254", feature = "bls12-381"),
+    doc = r"
+```compile_fail,E0271
+use jolt_crypto::{Bls12381G1, HomomorphicCommitment};
+fn assert_homomorphic<C: HomomorphicCommitment<F>, F: jolt_field::JoltField>() {}
+assert_homomorphic::<Bls12381G1, jolt_field::Fr>();
+```
+"
+)]
 pub trait HomomorphicCommitment<F: JoltField>: Clone + Default {
     #[must_use]
     fn add(c1: &Self, c2: &Self) -> Self;
@@ -317,51 +349,6 @@ pub trait HomomorphicCommitment<F: JoltField>: Clone + Default {
 /// (matrix columns from lattice SRS), or hash-based (Merkle params) schemes.
 pub trait DeriveSetup<Source> {
     fn derive(source: &Source, capacity: usize) -> Self;
-}
-
-/// Implements [`VectorCommitment::open_committed_rows`] for the default
-/// method and for overrides that check preconditions first.
-pub(crate) fn open_rows<F: JoltField>(
-    flattened_rows: &[F],
-    row_blindings: &[F],
-    row_len: usize,
-    row_point: &[F],
-    entry_point: &[F],
-) -> Result<(VectorCommitmentOpening<F>, F), VectorOpeningError>
-where
-    <F as WithAccumulator>::Accumulator: Accumulator<Element = F>,
-{
-    let row_count = point_len_to_basis_len(row_point.len())?;
-    validate_row_len(row_len, entry_point.len())?;
-    let max_len = row_count
-        .checked_mul(row_len)
-        .ok_or(VectorOpeningError::DimensionOverflow)?;
-    if flattened_rows.len() > max_len {
-        return Err(VectorOpeningError::FlattenedRowsTooLong {
-            max: max_len,
-            got: flattened_rows.len(),
-        });
-    }
-    if row_blindings.len() != row_count {
-        return Err(VectorOpeningError::RowBlindingsLengthMismatch {
-            expected: row_count,
-            got: row_blindings.len(),
-        });
-    }
-
-    let row_weights = EqPolynomial::new(row_point.to_vec()).evaluations();
-    let entry_weights = EqPolynomial::new(entry_point.to_vec()).evaluations();
-    let combined_vector = combine_rows(flattened_rows, row_len, &row_weights, max_len);
-    let combined_blinding = inner_product(row_blindings, &row_weights);
-
-    let evaluation = inner_product(&combined_vector, &entry_weights);
-    Ok((
-        VectorCommitmentOpening {
-            combined_vector,
-            combined_blinding,
-        },
-        evaluation,
-    ))
 }
 
 fn validate_row_len(row_len: usize, entry_point_len: usize) -> Result<(), VectorOpeningError> {
@@ -518,14 +505,14 @@ where
         })
 }
 
-impl<G: crate::JoltGroup, F: JoltField> HomomorphicCommitment<F> for G {
+impl<G: JoltGroup> HomomorphicCommitment<G::ScalarField> for G {
     #[inline]
     fn add(c1: &G, c2: &G) -> G {
         *c1 + c2
     }
 
     #[inline]
-    fn linear_combine(c1: &G, c2: &G, scalar: &F) -> G {
+    fn linear_combine(c1: &G, c2: &G, scalar: &G::ScalarField) -> G {
         *c1 + c2.scalar_mul(scalar)
     }
 }

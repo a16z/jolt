@@ -8,6 +8,8 @@ use std::{
 
 #[cfg(feature = "host")]
 use common::constants::RAM_START_ADDRESS;
+#[cfg(any(feature = "host", feature = "guest-verifier"))]
+use jolt_crypto::Pedersen;
 #[cfg(feature = "host")]
 use jolt_crypto::PedersenSetup;
 #[cfg(all(feature = "host", not(feature = "akita")))]
@@ -49,13 +51,10 @@ pub use jolt_host as host;
 ))]
 mod curve {
     pub use jolt_crypto::Bn254G1 as DoryG1;
-    use jolt_crypto::Pedersen;
     #[cfg(feature = "host")]
     pub use jolt_dory::DoryHint;
     pub use jolt_dory::{DoryCommitment, DoryScheme as DoryCurveScheme};
     pub use jolt_field::Fr as DoryField;
-
-    pub type DoryVc = Pedersen<DoryG1>;
 }
 
 #[cfg(all(
@@ -64,21 +63,20 @@ mod curve {
 ))]
 mod curve {
     pub use jolt_crypto::Bls12381G1 as DoryG1;
-    use jolt_crypto::TypedPedersen;
     #[cfg(feature = "host")]
     pub use jolt_dory::Bls12381DoryHint as DoryHint;
     pub use jolt_dory::{
         Bls12381DoryCommitment as DoryCommitment, Bls12381DoryScheme as DoryCurveScheme,
     };
     pub use jolt_field::Bls12381Fr as DoryField;
-
-    pub type DoryVc = TypedPedersen<DoryG1, DoryField>;
 }
 
 #[cfg(any(feature = "host", feature = "guest-verifier"))]
-use curve::{DoryCommitment, DoryCurveScheme, DoryField, DoryVc};
+use curve::{DoryCommitment, DoryCurveScheme, DoryField, DoryG1};
 #[cfg(feature = "host")]
-use curve::{DoryG1, DoryHint};
+use curve::DoryHint;
+#[cfg(any(feature = "host", feature = "guest-verifier"))]
+type DoryVc = Pedersen<DoryG1>;
 /// The duplex sponge of the Fiat-Shamir transcript: Keccak, or Blake2b512 with
 /// the `transcript-blake2b` feature.
 #[cfg(all(
