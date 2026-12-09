@@ -2024,14 +2024,12 @@ mod begin_batch_tests {
                 BatchMember {
                     input_claim: instruction_sum,
                     coefficient: instruction_coeff,
-                    rounds: instruction_rounds,
-                    offset: max_num_vars - instruction_rounds,
+                    windows: vec![(max_num_vars - instruction_rounds, instruction_rounds)],
                 },
                 BatchMember {
                     input_claim: registers_sum,
                     coefficient: registers_coeff,
-                    rounds: registers_rounds,
-                    offset: max_num_vars - registers_rounds,
+                    windows: vec![(max_num_vars - registers_rounds, registers_rounds)],
                 },
             ],
         );

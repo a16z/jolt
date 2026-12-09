@@ -151,8 +151,7 @@ fn grouped_multiround_binding_matches_multilinear_oracle() {
                 .map(|(slot, row)| BatchMember {
                     input_claim: row.iter().copied().sum(),
                     coefficient: if slot == 0 { F::one() } else { F::zero() },
-                    rounds: 2,
-                    offset: 1,
+                    windows: vec![(1, 2)],
                 })
                 .collect(),
             4,

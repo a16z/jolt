@@ -70,14 +70,12 @@ fn traversal_fixture() -> (
             BatchMember {
                 input_claim: sum_long,
                 coefficient: coeff_long,
-                rounds: 3,
-                offset: 0,
+                windows: vec![(0, 3)],
             },
             BatchMember {
                 input_claim: sum_short,
                 coefficient: coeff_short,
-                rounds: 1,
-                offset: 2,
+                windows: vec![(2, 1)],
             },
         ],
         3,

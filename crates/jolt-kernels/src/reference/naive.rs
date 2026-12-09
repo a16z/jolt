@@ -849,8 +849,7 @@ mod tests {
             vec![BatchMember {
                 input_claim,
                 coefficient,
-                rounds: ROUNDS,
-                offset: 0,
+                windows: vec![(0, ROUNDS)],
             }],
             DegreeSchedule::uniform(ROUNDS, relation.degree()),
         )
@@ -966,8 +965,7 @@ mod tests {
             vec![BatchMember {
                 input_claim: claimed_sum,
                 coefficient,
-                rounds: ROUNDS,
-                offset: 0,
+                windows: vec![(0, ROUNDS)],
             }],
             DegreeSchedule::uniform(ROUNDS, relation.degree()),
         )

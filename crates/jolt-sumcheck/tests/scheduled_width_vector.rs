@@ -12,6 +12,7 @@ use jolt_sumcheck::{
 };
 use jolt_transcript::{
     protocol_tag, prover_transcript, verifier_transcript, ChallengeCodec, Encoding, Keccak,
+    KeepChallenges, ProverTranscript, ScriptedTranscript, TranscriptEvent,
 };
 use serde::Serialize;
 
@@ -53,13 +54,12 @@ impl<F: Field> ProveRounds<F> for Product<F> {
         &mut self,
         bind: Option<F>,
         round: usize,
-        _previous_claim: F,
+        previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
         if let Some(challenge) = bind {
             self.bind(round - 1, challenge);
         }
-        let scale =
-            self.partial_evaluation * self.sums.iter().skip(round + 1).copied().product::<F>();
+        let scale = previous_claim * self.sums[round].inverse().unwrap();
         Ok(UnivariatePoly::new(
             self.factors[round]
                 .coefficients()
@@ -85,13 +85,14 @@ fn hex(bytes: &[u8]) -> String {
 fn prove_and_verify<F: Field + ChallengeCodec + Encoding + Serialize>(
     encoding: RoundEncoding,
     nonce_count: usize,
-) -> Vec<String> {
+    offset: usize,
+    num_rounds: usize,
+) -> (Vec<String>, Vec<String>) {
     let schedule = DegreeSchedule::batched::<F>(
-        BOUNDS.len(),
+        num_rounds,
         [MemberDegrees {
-            offset: 0,
+            windows: vec![(offset, BOUNDS.to_vec())],
             degree: 4,
-            round_degrees: BOUNDS.to_vec(),
         }],
     )
     .unwrap()
@@ -100,15 +101,15 @@ fn prove_and_verify<F: Field + ChallengeCodec + Encoding + Serialize>(
     let mut product = Product::new();
     let prelude = BatchPrelude::try_new_scheduled(
         vec![BatchMember {
-            rounds: BOUNDS.len(),
-            offset: 0,
+            windows: vec![(offset, BOUNDS.len())],
             input_claim: product.sums.into_iter().product(),
             coefficient: F::one(),
         }],
         schedule,
     )
     .unwrap();
-    let mut prover = prover_transcript::<Keccak>(&SESSION, STATEMENT);
+    let native = prover_transcript::<Keccak>(&SESSION, STATEMENT);
+    let mut prover = ScriptedTranscript::scripted_by(native, KeepChallenges);
     let mut recorder = ClearSumcheckRecorder::new();
     let proved = prove_batch(
         &prelude,
@@ -137,13 +138,14 @@ fn prove_and_verify<F: Field + ChallengeCodec + Encoding + Serialize>(
         product
             .factors
             .iter()
-            .zip(reduced.point.as_slice())
+            .zip(&reduced.point.as_slice()[offset..offset + BOUNDS.len()])
             .map(|(factor, &point)| factor.evaluate(point))
-            .product(),
+            .product::<F>()
+            * prelude.member_output_scale(0, &proved.challenges).unwrap(),
     );
     assert_eq!(proof.pow_nonces.len(), nonce_count);
 
-    std::iter::once(hex(&bincode::serde::encode_to_vec(
+    let proof_vector = std::iter::once(hex(&bincode::serde::encode_to_vec(
         &proof,
         bincode::config::standard(),
     )
@@ -155,7 +157,16 @@ fn prove_and_verify<F: Field + ChallengeCodec + Encoding + Serialize>(
             .iter()
             .map(|challenge| hex(challenge.encode().as_ref())),
     )
-    .collect()
+    .collect();
+    let absorbs = prover
+        .events()
+        .iter()
+        .filter_map(|event| match event {
+            TranscriptEvent::Absorb(bytes) => Some(hex(bytes)),
+            TranscriptEvent::Squeeze(_) | TranscriptEvent::Challenges(_) => None,
+        })
+        .collect();
+    (proof_vector, absorbs)
 }
 
 /// The scheduled-width reference values cover the full proof and all three
@@ -163,7 +174,7 @@ fn prove_and_verify<F: Field + ChallengeCodec + Encoding + Serialize>(
 #[test]
 fn scheduled_width_encoding_matches_reference_vector() {
     assert_eq!(
-        prove_and_verify::<F128>(RoundEncoding::ScheduledWidth, 2),
+        prove_and_verify::<F128>(RoundEncoding::ScheduledWidth, 2, 0, 3).0,
         [
             concat!(
                 "03010100000000000000000000000000000004a79a843b22ca125f709d584feb8a9f2ca7",
@@ -178,7 +189,7 @@ fn scheduled_width_encoding_matches_reference_vector() {
         ]
     );
     assert_eq!(
-        prove_and_verify::<Fr>(RoundEncoding::ScheduledWidth, 0),
+        prove_and_verify::<Fr>(RoundEncoding::ScheduledWidth, 0, 0, 3).0,
         [
             concat!(
                 "030121010000000000000000000000000000000000000000000000000000000000000430",
@@ -199,11 +210,11 @@ fn scheduled_width_encoding_matches_reference_vector() {
 
 #[test]
 fn protocols_with_different_round_encodings_can_share_a_process() {
-    let count_prefixed = prove_and_verify::<F128>(RoundEncoding::CountPrefixed, 2);
-    let scheduled_width = prove_and_verify::<F128>(RoundEncoding::ScheduledWidth, 2);
+    let count_prefixed = prove_and_verify::<F128>(RoundEncoding::CountPrefixed, 2, 0, 3).0;
+    let scheduled_width = prove_and_verify::<F128>(RoundEncoding::ScheduledWidth, 2, 0, 3).0;
     assert_ne!(count_prefixed[2..], scheduled_width[2..]);
     assert_eq!(
-        prove_and_verify::<F128>(RoundEncoding::CountPrefixed, 2),
+        prove_and_verify::<F128>(RoundEncoding::CountPrefixed, 2, 0, 3).0,
         count_prefixed,
     );
 }
@@ -215,8 +226,7 @@ fn oversized_batch_round_returns_a_typed_error() {
     let mut product = Product::<Fr>::new();
     let prelude = BatchPrelude::try_new_scheduled(
         vec![BatchMember {
-            rounds: BOUNDS.len(),
-            offset: 0,
+            windows: vec![(0, BOUNDS.len())],
             input_claim: product.sums.into_iter().product(),
             coefficient: Fr::one(),
         }],
@@ -235,4 +245,95 @@ fn oversized_batch_round_returns_a_typed_error() {
         result,
         Err(SumcheckError::RoundWidthAllocationFailed { width: usize::MAX })
     ));
+}
+
+#[test]
+fn padded_single_window_matches_reference_vector() {
+    let binary = prove_and_verify::<F128>(RoundEncoding::ScheduledWidth, 2, 1, 5).1;
+    let prime = prove_and_verify::<Fr>(RoundEncoding::ScheduledWidth, 0, 1, 5).1;
+    assert_eq!(binary, [
+        "01000000000000000000000000000000",
+        "a79a843b22ca125f709d584feb8a9f2c",
+        "61d22b2fea544687ae2ada920830496461d22b2fea544687ae2ada92083049640000000000000000000000000000000000000000000000000000000000000000",
+        "0500000000000000",
+        "6f8b8a8cc45a0f67bade96fb510d9a4500000000000000000000000000000000",
+        "0300000000000000",
+        "28599b2a728a2f011e78f1af1e917920",
+        "b95cc661adb2b4f9689f24bba886fac5",
+    ]);
+    assert_eq!(prime, [
+        "4a0b000000000000000000000000000000000000000000000000000000000000",
+        "4202000000000000000000000000000000000000000000000000000000000000",
+        "217b3b2fdda3b31f537217deae654a817e7d55f985faf6c74175c89ceb3c29054d1fe0180429a3f4c10a8c5bed97ad2d277ac745e39d95d2ee667e187be30a0c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "94d7758fcde4350162614be1b489a7d6c9051446cd0a5069136647374d27332f0000000000000000000000000000000000000000000000000000000000000000",
+        "e9122e978bb865c2b3d5252db5d78d558e02eb44c0e2a5fab02d284fbbc3f121",
+        "e9122e978bb865c2b3d5252db5d78d558e02eb44c0e2a5fab02d284fbbc3f121",
+    ]);
+}
+
+fn gapped_window_matches_cube<F: Field + ChallengeCodec + Encoding>(idle_degree: usize) {
+    let mut product = Product::<F>::new();
+    let schedule = DegreeSchedule::batched::<F>(
+        6,
+        [MemberDegrees {
+            degree: 4,
+            windows: vec![(1, vec![1]), (3, vec![4, 2])],
+        }],
+    )
+    .unwrap();
+    assert!(schedule
+        .degrees()
+        .eq([idle_degree, 1, idle_degree, 4, 2, idle_degree]));
+    let coefficient = F::from_u64(11);
+    let prelude = BatchPrelude::try_new_scheduled(
+        vec![BatchMember {
+            input_claim: product.sums.into_iter().product(),
+            coefficient,
+            windows: vec![(1, 1), (3, 2)],
+        }],
+        schedule.into_compressed_widths(),
+    )
+    .unwrap();
+    let scale = |point: &[F]| {
+        if idle_degree == 1 {
+            (F::one() - point[0]) * (F::one() - point[2]) * (F::one() - point[5])
+        } else {
+            F::one()
+        }
+    };
+    let evaluate = |product: &Product<F>, point: &[F]| {
+        product.factors[0].evaluate(point[1])
+            * product.factors[1].evaluate(point[3])
+            * product.factors[2].evaluate(point[4])
+    };
+    let cube_sum = (0..64)
+        .map(|vertex| {
+            let point: [F; 6] = std::array::from_fn(|round| F::from_u64((vertex >> round) & 1));
+            evaluate(&product, &point) * scale(&point)
+        })
+        .sum::<F>();
+    assert_eq!(prelude.claimed_sum, coefficient * cube_sum);
+    let proved = prove_batch(
+        &prelude,
+        &mut [&mut product],
+        &mut SequentialRounds,
+        &mut ClearSumcheckRecorder::new(),
+        &mut prover_transcript::<Keccak>(&SESSION, STATEMENT),
+    )
+    .unwrap();
+    let point = &proved.challenges;
+    assert_eq!(
+        prelude.instance_point(0, point).unwrap(),
+        [point[1], point[3], point[4]]
+    );
+    assert_eq!(prelude.member_output_scale(0, point).unwrap(), scale(point));
+    let expected = evaluate(&product, point) * scale(point);
+    assert_eq!(proved.member_claims, [expected]);
+    assert_eq!(proved.final_claim, coefficient * expected);
+}
+
+#[test]
+fn gapped_windows_match_cube_and_output_scale_under_both_padding_rules() {
+    gapped_window_matches_cube::<F128>(1);
+    gapped_window_matches_cube::<Fr>(0);
 }

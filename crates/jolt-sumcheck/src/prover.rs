@@ -98,9 +98,9 @@ pub struct RoundMember<'a, F: Field> {
 }
 
 /// Computes the weighted polynomial of the members that advertise the same
-/// key and share a nonempty active window. The owner returns native weighted
-/// polynomials and unweighted terminal claims. The engine applies padding
-/// and records the transcript.
+/// key and have matching windows with at least one active round. The owner
+/// returns native weighted polynomials and unweighted terminal claims. The
+/// engine applies padding and records the transcript.
 pub trait GroupedRounds<F: Field>: Send {
     /// Identifies the owner to members that advertise this group.
     fn key(&self) -> &RoundGroupKey;
@@ -133,10 +133,8 @@ pub trait GroupedRounds<F: Field>: Send {
 /// members are heterogeneous.
 ///
 /// `round` indices are member-local (`0..num_rounds()`): a member is
-/// consulted only during its active window `[offset, offset + rounds)`, and
-/// never learns the batch's challenges outside it (its opening point is the
-/// length-`rounds` slice of the batch point starting at its offset —
-/// the suffix for tail-aligned members, the prefix for head-aligned ones).
+/// consulted only during its active windows. Its opening point concatenates
+/// those windows' challenges in batch order.
 ///
 /// The round API is **fused**: [`prove_round`](Self::prove_round) delivers the
 /// previous active round's challenge together with the current round's message
@@ -290,7 +288,7 @@ impl<'a, F: Field> RoundWork<'a, F> {
         self.labels
     }
 
-    /// Returns the round index within this target's active window.
+    /// Returns the round index among this target's active rounds.
     pub fn local_round(&self) -> usize {
         self.local_round
     }
@@ -500,7 +498,7 @@ struct ClaimState<F> {
 impl<F: Field> ClaimState<F> {
     fn individual(member: &BatchMember<F>, rule: &PaddingRule<F>, max_num_vars: usize) -> Self {
         Self {
-            value: rule.pad_input_claim(member.input_claim, max_num_vars - member.rounds),
+            value: rule.pad_input_claim(member.input_claim, max_num_vars - member.num_rounds()),
             padding: F::one(),
             pending_bind: None,
             scale: ClaimScale::InValue {
@@ -629,7 +627,7 @@ where
 /// engine rejects a duplicate key
 /// ([`SumcheckError::DuplicateRoundGroupOwner`]), an advertised key with no
 /// owner ([`SumcheckError::MissingRoundGroupOwner`]), an advertising member
-/// with no rounds ([`SumcheckError::RoundGroupZeroRounds`]) or a window
+/// with no rounds ([`SumcheckError::RoundGroupZeroRounds`]) or windows
 /// differing from its group's first member
 /// ([`SumcheckError::RoundGroupWindowMismatch`]), a repeated slot
 /// ([`SumcheckError::DuplicateRoundGroupSlot`]), and an owner no member
@@ -671,10 +669,11 @@ where
         });
     }
     for (index, (member, described)) in members.iter().zip(&prelude.members).enumerate() {
-        if member.rounds.num_rounds() != described.rounds {
+        let expected = described.num_rounds();
+        if member.rounds.num_rounds() != expected {
             return Err(SumcheckError::BatchMemberRoundsMismatch {
                 member: index,
-                expected: described.rounds,
+                expected,
                 got: member.rounds.num_rounds(),
             });
         }
@@ -721,11 +720,11 @@ where
         else {
             return Err(SumcheckError::MissingRoundGroupOwner { member: index });
         };
-        if described.rounds == 0 {
+        if described.num_rounds() == 0 {
             return Err(SumcheckError::RoundGroupZeroRounds { member: index });
         }
         if let Some(&(first, _, window)) = membership.first() {
-            if window.offset != described.offset || window.rounds != described.rounds {
+            if window.windows != described.windows {
                 return Err(SumcheckError::RoundGroupWindowMismatch {
                     first,
                     member: index,
@@ -778,7 +777,7 @@ where
             first_member,
             window,
             members: membership.iter().map(|&(index, _, _)| index).collect(),
-            claim: ClaimState::group(native, window.rounds, &padding_rule, max_num_vars),
+            claim: ClaimState::group(native, window.num_rounds(), &padding_rule, max_num_vars),
             delivered: None,
         });
     }
@@ -796,11 +795,11 @@ where
         batched_coefficients.resize(width, F::zero());
         let mut work: Vec<RoundWork<'_, F>> = Vec::with_capacity(runs.len() + members.len());
         for run in &mut runs {
-            if !run.window.is_active(round) {
+            let Some(local_round) = run.window.local_round(round) else {
                 run.claim
                     .contribute_inactive(&padding_rule, &mut batched_coefficients);
                 continue;
-            }
+            };
             run.delivered = run.claim.pending_bind;
             work.push(RoundWork::new(
                 WorkTarget::Group {
@@ -810,7 +809,7 @@ where
                 run.labels,
                 &mut run.claim,
                 degree,
-                round - run.window.offset,
+                local_round,
             ));
         }
         for (index, ((member, role), described)) in members
@@ -822,10 +821,10 @@ where
             let MemberRole::Individual(claim) = role else {
                 continue;
             };
-            if !described.is_active(round) {
+            let Some(local_round) = described.local_round(round) else {
                 claim.contribute_inactive(&padding_rule, &mut batched_coefficients);
                 continue;
-            }
+            };
             work.push(RoundWork::new(
                 WorkTarget::Member {
                     index,
@@ -834,7 +833,7 @@ where
                 member.labels,
                 claim,
                 degree,
-                round - described.offset,
+                local_round,
             ));
         }
         scheduler.batch_prove_round(&mut work)?;
@@ -905,13 +904,13 @@ where
             }
         }
         for run in &runs {
-            if run.window.is_active(round) {
+            if let Some(local_round) = run.window.local_round(round) {
                 for &index in &run.members {
                     let member = member_at(members, index)?;
                     let _span = (member.labels.prove)().entered();
                     member
                         .rounds
-                        .accept_group_round(run.delivered, round - run.window.offset)?;
+                        .accept_group_round(run.delivered, local_round)?;
                 }
             }
         }

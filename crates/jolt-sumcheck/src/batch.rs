@@ -14,22 +14,17 @@ use jolt_field::Field;
 use crate::{DegreeSchedule, SumcheckError};
 
 /// One present batch member: its input claim (the member's initial running
-/// claim), its batching coefficient, its round count, and its activation
-/// offset. Members are ordered by stage declaration order — the Fiat-Shamir
-/// absorb/draw order.
+/// claim), its batching coefficient, and its active windows. Members are
+/// ordered by stage declaration order — the Fiat-Shamir absorb/draw order.
 ///
-/// A member is active for rounds `[offset, offset + rounds)` and contributes
-/// the padding polynomial specified by [`BatchPrelude`] outside that window.
-/// Most members are
-/// tail-aligned (`offset = max_num_vars - rounds`, the relation's default
-/// `instance_point_offset`); the precommitted claim-reduction cycle phases
-/// are head-aligned (`offset = 0`), binding the batch's leading challenges.
+/// Each window `(offset, rounds)` covers `[offset, offset + rounds)`.
+/// The batch constructors require windows sorted by offset, disjoint, and
+/// within the batch. The member contributes padding outside their union.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BatchMember<F> {
     pub input_claim: F,
     pub coefficient: F,
-    pub rounds: usize,
-    pub offset: usize,
+    pub windows: Vec<(usize, usize)>,
 }
 
 /// The computed head of a batched sumcheck: the present members (declaration
@@ -45,11 +40,11 @@ pub struct BatchMember<F> {
 ///
 /// # Padding rules
 ///
-/// Write `n = max_num_vars()` and `W = [offset, offset + rounds)` for a member's
-/// active window. The field selects the rule: invertible `F::from_u64(2)` gives
+/// Write `n = max_num_vars()` and `W` for the union of a member's windows.
+/// The field selects the rule: invertible `F::from_u64(2)` gives
 /// constant extension; otherwise the summand is zero-extended.
 ///
-/// Under constant extension the input claim is multiplied by `2^(n - rounds)`.
+/// Under constant extension the input claim is multiplied by `2^(n - |W|)`.
 /// Each inactive round contributes the constant `claim / 2` and halves the
 /// running member claim. Active members receive that running claim and must
 /// return polynomials at its scale, including any remaining padding. The
@@ -66,7 +61,7 @@ pub struct BatchMember<F> {
 ///
 /// [`Self::member_output_scale`] exposes the output multiplier to verifiers.
 /// Its `challenges` are in temporal batch-round order: `challenges[j] = r_j`,
-/// with a member opening at the slice for `W`. The multiplier can be zero.
+/// with a member opening at [`Self::instance_point`]. The multiplier can be zero.
 /// It rejects invalid batch dimensions, an out-of-range member index, or a
 /// challenge count different from `n` with a typed [`SumcheckError`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,8 +76,26 @@ pub struct BatchPrelude<F> {
 }
 
 impl<F> BatchMember<F> {
+    pub(crate) fn num_rounds(&self) -> usize {
+        self.windows
+            .iter()
+            .fold(0usize, |total, &(_, rounds)| total.saturating_add(rounds))
+    }
+
+    pub(crate) fn local_round(&self, round: usize) -> Option<usize> {
+        let mut preceding = 0;
+        for &(offset, rounds) in &self.windows {
+            let in_window = round.checked_sub(offset)?;
+            if in_window < rounds {
+                return Some(preceding + in_window);
+            }
+            preceding += rounds;
+        }
+        None
+    }
+
     pub(crate) fn is_active(&self, round: usize) -> bool {
-        round >= self.offset && round < self.offset + self.rounds
+        self.local_round(round).is_some()
     }
 }
 
@@ -105,7 +118,7 @@ impl<F: Field> BatchPrelude<F> {
     ///
     /// # Panics
     ///
-    /// Panics if the batch dimensions or a member's activation window are
+    /// Panics if the batch dimensions or a member's windows are
     /// invalid. External callers should use [`Self::try_new`] to receive a
     /// typed error.
     #[expect(
@@ -169,7 +182,8 @@ impl<F: Field> BatchPrelude<F> {
             .iter()
             .map(|member| {
                 member.coefficient
-                    * padding.pad_input_claim(member.input_claim, max_num_vars - member.rounds)
+                    * padding
+                        .pad_input_claim(member.input_claim, max_num_vars - member.num_rounds())
             })
             .sum();
         Self {
@@ -208,6 +222,35 @@ impl<F: Field> BatchPrelude<F> {
         member: usize,
         challenges: &[F],
     ) -> Result<F, SumcheckError<F>> {
+        let described = self.member_at_point(member, challenges)?;
+        Ok(described.output_scale(challenges, &PaddingRule::for_field()))
+    }
+
+    /// Returns the member's opening point in local round order by concatenating
+    /// the challenge slices of its windows.
+    ///
+    /// # Errors
+    ///
+    /// Validates the batch, member index and challenge count as
+    /// [`Self::member_output_scale`] does.
+    pub fn instance_point(
+        &self,
+        member: usize,
+        challenges: &[F],
+    ) -> Result<Vec<F>, SumcheckError<F>> {
+        let described = self.member_at_point(member, challenges)?;
+        let mut point = Vec::with_capacity(described.num_rounds());
+        for &(offset, rounds) in &described.windows {
+            point.extend_from_slice(instance_window(challenges, offset, rounds)?);
+        }
+        Ok(point)
+    }
+
+    fn member_at_point(
+        &self,
+        member: usize,
+        challenges: &[F],
+    ) -> Result<&BatchMember<F>, SumcheckError<F>> {
         self.validate()?;
         let described =
             self.members
@@ -222,7 +265,7 @@ impl<F: Field> BatchPrelude<F> {
                 got: challenges.len(),
             });
         }
-        Ok(described.output_scale(challenges, &PaddingRule::for_field()))
+        Ok(described)
     }
 
     pub(crate) fn validate(&self) -> Result<(), SumcheckError<F>> {
@@ -286,31 +329,56 @@ fn validate_member_windows<F: Field>(
     max_num_vars: usize,
 ) -> Result<(), SumcheckError<F>> {
     for (member, described) in members.iter().enumerate() {
-        let exponent = max_num_vars.checked_sub(described.rounds).ok_or(
-            SumcheckError::BatchMemberRoundsOutOfRange {
-                member,
-                rounds: described.rounds,
-                max_num_vars,
-            },
-        )?;
+        let rounds = described.num_rounds();
+        let exponent =
+            max_num_vars
+                .checked_sub(rounds)
+                .ok_or(SumcheckError::BatchMemberRoundsOutOfRange {
+                    member,
+                    rounds,
+                    max_num_vars,
+                })?;
         // `Ring::mul_pow_2` panics above 255.
         if exponent > 255 {
             return Err(SumcheckError::BatchPaddingExponentOutOfRange { member, exponent });
         }
-        let window_end = described.offset.checked_add(described.rounds).ok_or(
-            SumcheckError::BatchMemberWindowOverflow {
+        validate_windows(member, max_num_vars, described.windows.iter().copied())?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_windows<F: Field>(
+    member: usize,
+    max_num_vars: usize,
+    windows: impl IntoIterator<Item = (usize, usize)>,
+) -> Result<(), SumcheckError<F>> {
+    let mut previous_offset = 0;
+    let mut previous_end = 0;
+    for (window, (offset, rounds)) in windows.into_iter().enumerate() {
+        let end = offset
+            .checked_add(rounds)
+            .ok_or(SumcheckError::BatchMemberWindowOverflow {
                 member,
-                offset: described.offset,
-                rounds: described.rounds,
-            },
-        )?;
-        if window_end > max_num_vars {
+                offset,
+                rounds,
+            })?;
+        if end > max_num_vars {
             return Err(SumcheckError::BatchMemberWindowOutOfRange {
                 member,
-                offset: described.offset,
-                rounds: described.rounds,
+                offset,
+                rounds,
                 max_num_vars,
             });
+        }
+        if offset < previous_offset {
+            return Err(SumcheckError::BatchMemberWindowsUnsorted { member, window });
+        }
+        previous_offset = offset;
+        if rounds != 0 {
+            if offset < previous_end {
+                return Err(SumcheckError::BatchMemberWindowsOverlap { member, window });
+            }
+            previous_end = end;
         }
     }
     Ok(())
@@ -318,8 +386,7 @@ fn validate_member_windows<F: Field>(
 
 /// The tail-aligned offset `max_num_vars - num_vars` of a member with
 /// `num_vars` rounds in a batch of `max_num_vars` rounds, `total` of which
-/// were recorded. The one owner of a batch's member windows, with
-/// [`instance_window`].
+/// were recorded.
 pub(crate) fn tail_offset<F: Field>(
     max_num_vars: usize,
     num_vars: usize,
@@ -365,8 +432,7 @@ mod tests {
         BatchMember {
             input_claim: F::from_u64(1),
             coefficient: F::from_u64(1),
-            rounds,
-            offset,
+            windows: vec![(offset, rounds)],
         }
     }
 
@@ -418,6 +484,29 @@ mod tests {
                 offset: 1,
                 rounds: 2,
                 max_num_vars: 2
+            })
+        ));
+    }
+
+    #[test]
+    fn checked_constructor_rejects_overlapping_and_unsorted_windows() {
+        let mut described = member(1, 0);
+        let check =
+            |member| BatchPrelude::try_new_scheduled(vec![member], DegreeSchedule::uniform(5, 1));
+        described.windows = vec![(0, 2), (1, 2)];
+        assert!(matches!(
+            check(described.clone()),
+            Err(SumcheckError::BatchMemberWindowsOverlap {
+                member: 0,
+                window: 1
+            })
+        ));
+        described.windows = vec![(3, 1), (1, 1)];
+        assert!(matches!(
+            check(described),
+            Err(SumcheckError::BatchMemberWindowsUnsorted {
+                member: 0,
+                window: 1
             })
         ));
     }

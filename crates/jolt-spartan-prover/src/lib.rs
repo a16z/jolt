@@ -106,8 +106,7 @@ fn prove_rounds<F: JoltField + Encoding>(
         vec![BatchMember {
             input_claim: claim,
             coefficient: F::one(),
-            rounds: member.num_rounds(),
-            offset: 0,
+            windows: vec![(0, member.num_rounds())],
         }],
         DegreeSchedule::uniform(member.num_rounds(), degree),
     )?;

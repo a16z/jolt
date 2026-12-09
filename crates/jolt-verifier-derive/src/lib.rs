@@ -474,9 +474,8 @@ fn expand(input: DeriveInput) -> SynResult<TokenStream2> {
                         );
                     }
                     __members.push(::jolt_sumcheck::MemberDegrees {
-                        offset: __member.instance_point_offset(__max_num_vars)?,
+                        windows: vec![(__member.instance_point_offset(__max_num_vars)?, __round_degrees)],
                         degree: __member.degree(),
-                        round_degrees: __round_degrees,
                     });
                 },
             )
@@ -631,8 +630,7 @@ fn expand(input: DeriveInput) -> SynResult<TokenStream2> {
                                 __members.push(::jolt_sumcheck::BatchMember {
                                     input_claim: __sum,
                                     coefficient: __coeff,
-                                    rounds: __member.rounds(),
-                                    offset: __member.instance_point_offset(__max_num_vars)?,
+                                    windows: vec![(__member.instance_point_offset(__max_num_vars)?, __member.rounds())],
                                 });
                             }
                         }
@@ -641,8 +639,7 @@ fn expand(input: DeriveInput) -> SynResult<TokenStream2> {
                             __members.push(::jolt_sumcheck::BatchMember {
                                 input_claim: #sum,
                                 coefficient: #coeff,
-                                rounds: self.#id.rounds(),
-                                offset: self.#id.instance_point_offset(__max_num_vars)?,
+                                windows: vec![(self.#id.instance_point_offset(__max_num_vars)?, self.#id.rounds())],
                             });
                         }
                     }

@@ -90,6 +90,24 @@ pub enum SumcheckError<F: Field> {
         rounds: usize,
     },
 
+    /// A window starts before the preceding window's offset.
+    #[error("batch member {member}: window {window} is out of offset order")]
+    BatchMemberWindowsUnsorted {
+        /// Zero-indexed member position.
+        member: usize,
+        /// Zero-indexed window position.
+        window: usize,
+    },
+
+    /// A nonempty window overlaps an earlier window.
+    #[error("batch member {member}: window {window} overlaps an earlier window")]
+    BatchMemberWindowsOverlap {
+        /// Zero-indexed member position.
+        member: usize,
+        /// Zero-indexed window position.
+        window: usize,
+    },
+
     /// A member declared a local round above its own degree bound.
     #[error("batch member {member}, round {round}: degree {got} exceeds member bound {max}")]
     MemberRoundDegreeAboveBound {

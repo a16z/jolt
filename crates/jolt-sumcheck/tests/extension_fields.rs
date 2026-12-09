@@ -127,8 +127,7 @@ where
         vec![BatchMember {
             input_claim,
             coefficient,
-            rounds: 2,
-            offset: 0,
+            windows: vec![(0, 2)],
         }],
         DegreeSchedule::uniform(2, 2),
     )

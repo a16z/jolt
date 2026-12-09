@@ -195,8 +195,7 @@ impl<F: JoltField + Encoding> BatchFixture<F> {
             .map(|((member, &offset), input_claim)| BatchMember {
                 input_claim,
                 coefficient: transcript.challenge().unwrap(),
-                rounds: member.rounds,
-                offset,
+                windows: vec![(offset, member.rounds)],
             })
             .collect();
         let prelude = BatchPrelude::try_new_scheduled(
@@ -265,7 +264,8 @@ impl<F: JoltField + Encoding> BatchFixture<F> {
     fn check_output_scales(&self, original: &[DenseProduct<F>]) {
         let point = &self.proved.challenges;
         for (index, (member, product)) in self.prelude.members.iter().zip(original).enumerate() {
-            let native = product.evaluate(&point[member.offset..member.offset + member.rounds]);
+            let (offset, rounds) = member.windows[0];
+            let native = product.evaluate(&point[offset..offset + rounds]);
             assert_eq!(
                 self.proved.member_claims[index],
                 self.prelude.member_output_scale(index, point).unwrap() * native,
@@ -476,14 +476,13 @@ fn rejection<F: BinaryField>() {
         .zip(&products)
         .enumerate()
         .map(|(index, (member, product))| {
+            let (offset, rounds) = member.windows[0];
             member.coefficient
                 * fixture
                     .prelude
                     .member_output_scale(index, reduced.point.as_slice())
                     .unwrap()
-                * product.evaluate(
-                    &reduced.point.as_slice()[member.offset..member.offset + member.rounds],
-                )
+                * product.evaluate(&reduced.point.as_slice()[offset..offset + rounds])
         })
         .sum();
     assert_ne!(reduced.value, expected);
@@ -555,8 +554,7 @@ fn output_scale_errors<F: BinaryField>() {
     let member = BatchMember {
         input_claim: F::sample(17),
         coefficient: F::sample(28),
-        rounds: 2,
-        offset: 1,
+        windows: vec![(1, 2)],
     };
     let prelude = BatchPrelude::try_new(vec![member.clone()], 4, 1).unwrap();
     assert!(matches!(
@@ -574,7 +572,7 @@ fn output_scale_errors<F: BinaryField>() {
         })
     ));
     let mut invalid = prelude.clone();
-    invalid.members[0].offset = 3;
+    invalid.members[0].windows[0].0 = 3;
     assert!(matches!(
         invalid.member_output_scale(0, &[F::sample(7); 4]),
         Err(SumcheckError::BatchMemberWindowOutOfRange { member: 0, .. })
@@ -704,9 +702,8 @@ fn scheduled_pow_skips_zero_difficulty_round() {
     let schedule = DegreeSchedule::batched::<F128>(
         3,
         [MemberDegrees {
-            offset: 0,
+            windows: vec![(0, vec![2, 1, 4])],
             degree: 4,
-            round_degrees: vec![2, 1, 4],
         }],
     )
     .unwrap()
@@ -769,8 +766,7 @@ fn odd_characteristic_output_scales_are_one() {
         .map(|offset| BatchMember {
             input_claim: Fr::from_u64(11),
             coefficient: Fr::from_u64(7),
-            rounds: 2,
-            offset,
+            windows: vec![(offset, 2)],
         })
         .collect();
     let prelude = BatchPrelude::try_new(members, 4, 1).unwrap();

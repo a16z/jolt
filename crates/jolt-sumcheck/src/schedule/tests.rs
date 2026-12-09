@@ -13,9 +13,8 @@ type F = Prime64Offset59;
 
 fn member(offset: usize, round_degrees: &[usize]) -> MemberDegrees {
     MemberDegrees {
-        offset,
+        windows: vec![(offset, round_degrees.to_vec())],
         degree: round_degrees.iter().copied().max().unwrap_or(1),
-        round_degrees: round_degrees.to_vec(),
     }
 }
 
@@ -282,8 +281,7 @@ mod proving {
             vec![BatchMember {
                 input_claim: F::one(),
                 coefficient: F::one(),
-                rounds,
-                offset: 0,
+                windows: vec![(0, rounds)],
             }],
             degrees,
         )?;
@@ -376,9 +374,8 @@ mod proving {
             DegreeSchedule::batched::<F>(
                 1,
                 [MemberDegrees {
-                    offset: 0,
+                    windows: vec![(0, vec![1])],
                     degree: 2,
-                    round_degrees: vec![1],
                 }],
             )
             .unwrap(),

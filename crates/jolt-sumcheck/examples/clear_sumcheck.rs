@@ -53,8 +53,7 @@ fn main() -> Result<(), SumcheckError<F>> {
         vec![BatchMember {
             input_claim: claim.claimed_sum,
             coefficient,
-            rounds: 1,
-            offset: 0,
+            windows: vec![(0, 1)],
         }],
         degrees,
     )?;

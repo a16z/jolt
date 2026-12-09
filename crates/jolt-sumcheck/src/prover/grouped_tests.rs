@@ -242,8 +242,7 @@ fn affine_prelude<F: Field>(
                 BatchMember {
                     input_claim: a + a + b,
                     coefficient,
-                    rounds: 1,
-                    offset,
+                    windows: vec![(offset, 1)],
                 }
             })
             .collect(),
@@ -499,8 +498,7 @@ fn every_registration_is_validated_before_any_owner_is_configured() {
                 BatchMember {
                     input_claim: a + a + b,
                     coefficient: F::one(),
-                    rounds: 1,
-                    offset,
+                    windows: vec![(offset, 1)],
                 }
             })
             .collect()
@@ -565,8 +563,7 @@ fn independent_keys_never_merge() {
                 BatchMember {
                     input_claim: a + a + b,
                     coefficient: F::from_u64(coefficient),
-                    rounds: 1,
-                    offset: 0,
+                    windows: vec![(0, 1)],
                 }
             })
             .collect(),
@@ -764,8 +761,7 @@ fn zero_round_prelude<F: Field>(input_claim: F) -> BatchPrelude<F> {
         vec![BatchMember {
             input_claim,
             coefficient: F::one(),
-            rounds: 0,
-            offset: 1,
+            windows: vec![(1, 0)],
         }],
         2,
         1,
@@ -932,8 +928,7 @@ fn backend_faults_keep_their_typed_source_at_every_hook() {
                     BatchMember {
                         input_claim: a + a + b,
                         coefficient: F::one(),
-                        rounds: 1,
-                        offset: 0,
+                        windows: vec![(0, 1)],
                     }
                 })
                 .collect(),

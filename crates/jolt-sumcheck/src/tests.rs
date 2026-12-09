@@ -922,9 +922,8 @@ fn scheduled_committed_proof_rejects_first_round_above_its_bound() {
     let degrees = DegreeSchedule::batched::<F>(
         2,
         [MemberDegrees {
-            offset: 0,
+            windows: vec![(0, vec![1, 3])],
             degree: 3,
-            round_degrees: vec![1, 3],
         }],
     )
     .unwrap();
@@ -1047,9 +1046,8 @@ fn committed_proof_checks_rounds_then_output_claims() {
     let degrees = DegreeSchedule::batched::<F>(
         2,
         [MemberDegrees {
-            offset: 0,
+            windows: vec![(0, vec![1, 2])],
             degree: 2,
-            round_degrees: vec![1, 2],
         }],
     )
     .unwrap();
@@ -1334,8 +1332,7 @@ fn prove_batch_rejects_zero_max_degree() {
         members: vec![BatchMember {
             input_claim: sum,
             coefficient: F::from_u64(1),
-            rounds: 2,
-            offset: 0,
+            windows: vec![(0, 2)],
         }],
         claimed_sum: sum,
         max_num_vars: 2,
@@ -1387,14 +1384,12 @@ fn prove_batch_clear_twin_matches_compressed_verifier_with_padding() {
             BatchMember {
                 input_claim: sum_long,
                 coefficient: coeff_long,
-                rounds: 3,
-                offset: 0,
+                windows: vec![(0, 3)],
             },
             BatchMember {
                 input_claim: sum_short,
                 coefficient: coeff_short,
-                rounds: 1,
-                offset: 2,
+                windows: vec![(2, 1)],
             },
         ],
         DegreeSchedule::uniform(3, 1),
@@ -1482,14 +1477,12 @@ fn prove_batch_clear_twin_head_aligned_member() {
             BatchMember {
                 input_claim: sum_long,
                 coefficient: coeff_long,
-                rounds: 3,
-                offset: 0,
+                windows: vec![(0, 3)],
             },
             BatchMember {
                 input_claim: sum_short,
                 coefficient: coeff_short,
-                rounds: 1,
-                offset: 0,
+                windows: vec![(0, 1)],
             },
         ],
         DegreeSchedule::uniform(3, 1),
@@ -1577,14 +1570,12 @@ fn prove_batch_committed_twin_matches_committed_consistency() {
             BatchMember {
                 input_claim: sum_long,
                 coefficient: coeff_long,
-                rounds: 3,
-                offset: 0,
+                windows: vec![(0, 3)],
             },
             BatchMember {
                 input_claim: sum_short,
                 coefficient: coeff_short,
-                rounds: 1,
-                offset: 2,
+                windows: vec![(2, 1)],
             },
         ],
         DegreeSchedule::uniform(3, 1),
@@ -1671,8 +1662,7 @@ fn batch_prover_records_a_degree_zero_committed_round() {
             vec![BatchMember {
                 input_claim: constant + constant,
                 coefficient: F::from_u64(1),
-                rounds: 1,
-                offset: 0,
+                windows: vec![(0, 1)],
             }],
             degrees.clone(),
         )
@@ -2040,9 +2030,8 @@ fn scheduled_rounds_grind_at_their_own_degree() {
     let degrees = DegreeSchedule::batched::<P>(
         3,
         [MemberDegrees {
-            offset: 0,
+            windows: vec![(0, vec![high, high, low])],
             degree: high,
-            round_degrees: vec![high, high, low],
         }],
     )
     .unwrap()
@@ -2051,8 +2040,7 @@ fn scheduled_rounds_grind_at_their_own_degree() {
         vec![BatchMember {
             input_claim: claimed_sum,
             coefficient: P::from_u64(1),
-            rounds: 3,
-            offset: 0,
+            windows: vec![(0, 3)],
         }],
         degrees.clone(),
     )
@@ -2136,9 +2124,8 @@ fn scheduled_verify_rejects_wrong_width_before_absorbing_any_round() {
     let degrees = DegreeSchedule::batched::<F>(
         3,
         [MemberDegrees {
-            offset: 0,
+            windows: vec![(0, vec![3, 2, 1])],
             degree: 3,
-            round_degrees: vec![3, 2, 1],
         }],
     )
     .unwrap()
@@ -2249,8 +2236,7 @@ fn prove_batch_rejects_a_member_above_its_round_degree() {
         vec![BatchMember {
             input_claim: claim,
             coefficient: F::from_u64(1),
-            rounds: 1,
-            offset: 0,
+            windows: vec![(0, 1)],
         }],
         DegreeSchedule::uniform(1, 1),
     )

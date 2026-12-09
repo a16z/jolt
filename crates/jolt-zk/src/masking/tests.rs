@@ -544,9 +544,8 @@ fn rounds_off_their_degree_schedule_are_rejected() {
     let schedule = DegreeSchedule::batched::<Fr>(
         NUM_VARS,
         [MemberDegrees {
-            offset: 0,
+            windows: vec![(0, vec![DEGREE, DEGREE + 1, DEGREE])],
             degree: DEGREE + 1,
-            round_degrees: vec![DEGREE, DEGREE + 1, DEGREE],
         }],
     )
     .unwrap();
@@ -1310,9 +1309,8 @@ mod single_instance {
         let schedule = DegreeSchedule::batched::<Fp>(
             2,
             [MemberDegrees {
-                offset: 0,
+                windows: vec![(0, vec![1, 3])],
                 degree: 3,
-                round_degrees: vec![1, 3],
             }],
         )
         .unwrap();

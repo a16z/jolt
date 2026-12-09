@@ -2,7 +2,7 @@
 
 use jolt_field::Field;
 
-use crate::batch::PaddingRule;
+use crate::batch::{validate_windows, PaddingRule};
 use crate::error::SumcheckError;
 use crate::round_proof::RoundEncoding;
 
@@ -24,17 +24,14 @@ enum DegreeBounds {
     PerRound(Vec<usize>),
 }
 
-/// One batch member's contribution to a [`DegreeSchedule`]: its activation
-/// offset in the batch, its declared degree bound `degree`, and its declared
-/// bound for each of its own rounds, each at most `degree`.
+/// One batch member's contribution to a [`DegreeSchedule`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemberDegrees {
-    /// The first batch round in which the member is active.
-    pub offset: usize,
     /// The maximum degree the member can declare for any round.
     pub degree: usize,
-    /// The member's degree bounds in its local round order.
-    pub round_degrees: Vec<usize>,
+    /// Sorted, disjoint windows. Each pair gives the offset and the degree
+    /// bounds for that window's rounds in local order.
+    pub windows: Vec<(usize, Vec<usize>)>,
 }
 
 impl DegreeSchedule {
@@ -56,9 +53,8 @@ impl DegreeSchedule {
     ///
     /// # Errors
     ///
-    /// [`SumcheckError::BatchMemberWindowOverflow`] or
-    /// [`SumcheckError::BatchMemberWindowOutOfRange`] if a member's rounds
-    /// leave the batch, and [`SumcheckError::MemberRoundDegreeAboveBound`] if a
+    /// A typed window error if a member's windows overlap, are unsorted,
+    /// or leave the batch, and [`SumcheckError::MemberRoundDegreeAboveBound`] if a
     /// member declares a round above its own degree bound.
     /// [`SumcheckError::DegreeOverflow`] if the coefficient count overflows.
     /// [`SumcheckError::ScheduleAllocationFailed`] if the round bounds cannot
@@ -73,48 +69,45 @@ impl DegreeSchedule {
             .map_err(|_| SumcheckError::ScheduleAllocationFailed { rounds: num_rounds })?;
         degrees.resize(num_rounds, 0);
         let zero_extension = matches!(PaddingRule::<F>::for_field(), PaddingRule::ZeroExtension);
-        let mut active_start = 0;
-        let mut active_end = num_rounds;
         let mut declared_max = 0;
         for (member, described) in members.into_iter().enumerate() {
             declared_max = declared_max.max(described.degree);
-            let offset = described.offset;
-            let rounds = described.round_degrees.len();
-            let window =
-                offset
-                    .checked_add(rounds)
-                    .ok_or(SumcheckError::BatchMemberWindowOverflow {
-                        member,
-                        offset,
-                        rounds,
-                    })?;
-            let slots = degrees.get_mut(offset..window).ok_or(
-                SumcheckError::BatchMemberWindowOutOfRange {
-                    member,
-                    offset,
-                    rounds,
-                    max_num_vars: num_rounds,
-                },
+            validate_windows(
+                member,
+                num_rounds,
+                described
+                    .windows
+                    .iter()
+                    .map(|(offset, bounds)| (*offset, bounds.len())),
             )?;
-            active_start = active_start.max(offset);
-            active_end = active_end.min(window);
-            for (round, (slot, degree)) in slots.iter_mut().zip(described.round_degrees).enumerate()
-            {
-                if degree > described.degree {
-                    return Err(SumcheckError::MemberRoundDegreeAboveBound {
-                        member,
-                        round,
-                        got: degree,
-                        max: described.degree,
-                    });
+            let mut end = 0;
+            let mut local_round = 0;
+            for (offset, bounds) in described.windows {
+                if bounds.is_empty() {
+                    continue;
                 }
-                *slot = (*slot).max(degree);
+                if zero_extension {
+                    for idle in degrees.iter_mut().take(offset).skip(end) {
+                        *idle = (*idle).max(1);
+                    }
+                }
+                end = offset + bounds.len();
+                for (slot, degree) in degrees.iter_mut().skip(offset).zip(bounds) {
+                    if degree > described.degree {
+                        return Err(SumcheckError::MemberRoundDegreeAboveBound {
+                            member,
+                            round: local_round,
+                            got: degree,
+                            max: described.degree,
+                        });
+                    }
+                    *slot = (*slot).max(degree);
+                    local_round += 1;
+                }
             }
-        }
-        if zero_extension {
-            for (round, degree) in degrees.iter_mut().enumerate() {
-                if round < active_start || round >= active_end {
-                    *degree = (*degree).max(1);
+            if zero_extension {
+                for idle in degrees.iter_mut().skip(end) {
+                    *idle = (*idle).max(1);
                 }
             }
         }

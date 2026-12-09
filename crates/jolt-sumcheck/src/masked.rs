@@ -266,9 +266,8 @@ mod tests {
         DegreeSchedule::batched::<F>(
             3,
             [MemberDegrees {
-                offset: 0,
+                windows: vec![(0, vec![3, 1, 2])],
                 degree: 3,
-                round_degrees: vec![3, 1, 2],
             }],
         )
         .unwrap()
