@@ -142,6 +142,17 @@ mod tests {
     }
 
     #[test]
+    fn challenge_powers_allocation_failure_leaves_the_next_draw_unchanged() {
+        let mut shape = ShapeTranscript::<Keccak>::new();
+        assert!(
+            FieldTranscript::<Prime64Offset59>::challenge_powers(&mut shape, usize::MAX).is_err()
+        );
+        let next: Prime64Offset59 = shape.challenge().unwrap();
+        let first: Prime64Offset59 = ShapeTranscript::<Keccak>::new().challenge().unwrap();
+        assert_eq!(next, first);
+    }
+
+    #[test]
     fn challenge_set_requires_zero_pow_bits() {
         assert_eq!(
             require_no_pow(<VerifierState<'_, Keccak> as FieldTranscript<

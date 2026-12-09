@@ -29,7 +29,7 @@ use super::registers_read_write_checking::{
 /// program-image come *before* the register openings, then `ram_ra`/`ram_inc`
 /// come *after* — which a plain per-instance concatenation cannot express. The
 /// stage therefore opts out of the generated absorb methods via
-/// `#[sumcheck_batch(no_opening_values)]` and supplies the exact interleaved
+/// `#[sumcheck_batch(native, no_opening_values)]` and supplies the exact interleaved
 /// order below.
 ///
 /// The RAM value-check member's wire set extends its output expression

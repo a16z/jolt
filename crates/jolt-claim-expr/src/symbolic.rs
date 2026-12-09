@@ -72,11 +72,22 @@ pub trait SymbolicSumcheck {
         &self,
     ) -> Expr<F, Self::OpeningId, Self::DerivedId, Self::ChallengeId>;
 
-    /// The output polynomial in factored form for evaluation and lowering.
+    /// The output polynomial in factored form for lowering.
     fn factored_output_expression<F: Ring>(
         &self,
     ) -> FactoredExpr<F, Self::OpeningId, Self::DerivedId, Self::ChallengeId> {
         self.output_expression().into()
+    }
+
+    /// Evaluate the declared output expression, resolving every source in flat terms.
+    fn try_evaluate_output<F: Ring, E>(
+        &self,
+        opening: impl FnMut(&Self::OpeningId) -> Result<F, E>,
+        challenge: impl FnMut(&Self::ChallengeId) -> Result<F, E>,
+        derived: impl FnMut(&Self::DerivedId) -> Result<F, E>,
+    ) -> Result<F, E> {
+        self.output_expression()
+            .try_evaluate(opening, challenge, derived)
     }
 
     /// The opening ids referenced by the output polynomial. Concrete
@@ -114,6 +125,16 @@ macro_rules! impl_flat_output_expression {
             &self,
         ) -> $crate::Expr<F, Self::OpeningId, Self::DerivedId, Self::ChallengeId> {
             self.factored_output_expression().expand()
+        }
+
+        fn try_evaluate_output<F: $crate::__Ring, E>(
+            &self,
+            opening: impl FnMut(&Self::OpeningId) -> Result<F, E>,
+            challenge: impl FnMut(&Self::ChallengeId) -> Result<F, E>,
+            derived: impl FnMut(&Self::DerivedId) -> Result<F, E>,
+        ) -> Result<F, E> {
+            self.factored_output_expression()
+                .try_evaluate(opening, challenge, derived)
         }
     };
 

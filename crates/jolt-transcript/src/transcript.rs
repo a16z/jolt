@@ -353,7 +353,9 @@ pub trait FieldTranscript<F>: Transcript + SealedField<F> {
         F: Ring,
     {
         let mut powers = Vec::new();
-        self.require(powers.try_reserve_exact(len).is_ok())?;
+        let reserved = powers.try_reserve_exact(len).map_err(|_| VerificationError);
+        self.require(reserved.is_ok())?;
+        reserved?;
         let gamma = self.challenge()?;
         powers.extend(
             std::iter::successors(Some(F::from_u64(1)), |power| Some(*power * gamma)).take(len),

@@ -70,9 +70,8 @@
 //!   verifier. Returns the stage's produced `OutputPoints`.
 //! - `verify_clear_with` uses the same batch prelude and final claim check
 //!   with a caller-supplied round verifier.
-//! - `verify_zk` — the ZK-path driver: compute the degree schedule, draw the
-//!   batching coefficients, and check committed consistency through
-//!   `SumcheckProof::verify_committed_consistency_scheduled`. This path requires
+//! - `verify_zk` — the ZK-path driver: compute the degree bounds, draw the
+//!   batching coefficients, and check committed consistency. This path requires
 //!   constant-extension padding. Committed proofs reveal no
 //!   claim scalars, so the caller must have absorbed claim COMMITMENTS beforehand
 //!   (the coefficients are squeezed before the consistency rounds). Returns
@@ -117,7 +116,9 @@
 //!
 //! `#[sumcheck_batch(round_encoding = "scheduled_width")]` uses the public
 //! schedule to determine clear round widths without absorbing coefficient counts.
-//! `round_encoding = "count_prefixed"` is the default.
+//! `round_encoding = "count_prefixed"` is the default for external batches.
+//! Native Jolt stages use `#[sumcheck_batch(native)]` for symbolic bounds
+//! and scheduled widths in clear rounds and a batch-wide bound in committed rounds.
 //!
 //! The `verify_*` drivers never name `SumcheckClaim` / `SumcheckStatement`; those
 //! stay internal to `jolt-sumcheck`.
@@ -428,13 +429,18 @@ fn expand(input: DeriveInput) -> SynResult<TokenStream2> {
     };
 
     let degree_schedule_method = {
-        let encoding = options.scheduled_width.unwrap_or_default().then(|| {
+        let encoding = options.scheduled_width.unwrap_or(options.native).then(|| {
             quote! {
                 .map(|schedule| schedule.with_round_encoding(
                     ::jolt_sumcheck::RoundEncoding::ScheduledWidth,
                 ))
             }
         });
+        let round_degrees = if options.native {
+            format_ident!("symbolic_round_degrees")
+        } else {
+            format_ident!("round_degrees")
+        };
         let schedule_error = quote! {
             |error: ::jolt_sumcheck::SumcheckError<#f>| {
                 if let ::jolt_sumcheck::SumcheckError::ScheduleAllocationFailed { rounds } = error {
@@ -462,7 +468,7 @@ fn expand(input: DeriveInput) -> SynResult<TokenStream2> {
                 &[(&member_ident, quote!(self.#id))],
                 quote! {
                     let __rounds = __member.rounds();
-                    let __round_degrees = __member.round_degrees().map_err(#schedule_error)?;
+                    let __round_degrees = __member.#round_degrees().map_err(#schedule_error)?;
                     if __round_degrees.len() != __rounds {
                         return ::core::result::Result::Err(
                             #krate::VerifierError::BatchMemberRoundDegreeCountMismatch {
@@ -490,19 +496,13 @@ fn expand(input: DeriveInput) -> SynResult<TokenStream2> {
                 __max_num_vars
             }
 
-            /// Compute the public degree bounds in batch round order from
-            /// the present members' activation offsets and round degrees.
-            ///
-            /// Raw bounds can include zero. Before calling either
-            /// `verify_compressed_scheduled` method directly, convert the
-            /// schedule with `DegreeSchedule::into_compressed_widths`, as
-            /// `verify_clear` does. The methods return `ZeroBatchDegree` for
-            /// a zero round bound. A one-coefficient clear round still
-            /// reconstructs the omitted linear term from the running sum.
+            /// Compute the public wire widths for clear and masked rounds
+            /// from the present members' activation offsets and round degrees.
             pub fn degree_schedule(
                 &self,
             ) -> ::core::result::Result<::jolt_sumcheck::DegreeSchedule, #krate::VerifierError> {
                 self.__sumcheck_degree_schedule(self.__sumcheck_max_num_vars())
+                    .map(::jolt_sumcheck::DegreeSchedule::into_compressed_widths)
             }
 
             fn __sumcheck_degree_schedule(
@@ -676,10 +676,11 @@ fn expand(input: DeriveInput) -> SynResult<TokenStream2> {
 
                 #(#sum_bindings)*
 
-                let mut __degrees = self.degree_schedule()?;
-                if __R::PAD_SCHEDULED_ROUNDS {
-                    __degrees = __degrees.into_compressed_widths();
-                }
+                let __degrees = if __R::PAD_SCHEDULED_ROUNDS {
+                    self.degree_schedule()?
+                } else {
+                    self.__sumcheck_degree_schedule(self.__sumcheck_max_num_vars())?
+                };
                 let __max_num_vars = __degrees.num_rounds();
 
                 let mut __input_claims = ::std::vec::Vec::new();
@@ -858,6 +859,40 @@ fn expand(input: DeriveInput) -> SynResult<TokenStream2> {
             }
         });
 
+        let (bounds, verify) = if options.native {
+            let max_degree_fold = plans.iter().map(|plan| {
+                let id = &plan.ident;
+                per_member(
+                    plan.is_option,
+                    &[(&member_ident, quote!(self.#id))],
+                    quote!(__max_degree = ::core::cmp::max(__max_degree, __member.degree());),
+                )
+            });
+            (
+                quote! {
+                    use #relations::ConcreteSumcheck as _;
+
+                    let mut __max_degree = 0usize;
+                    #(#max_degree_fold)*
+                },
+                quote!(verify_committed_consistency_dims(
+                    __max_num_vars,
+                    __max_degree,
+                    transcript
+                )),
+            )
+        } else {
+            (
+                quote! {
+                    let __degrees = self.__sumcheck_degree_schedule(__max_num_vars)?;
+                    let __max_degree = __degrees.max_degree();
+                },
+                quote!(verify_committed_consistency_scheduled(
+                    &__degrees, transcript
+                )),
+            )
+        };
+
         quote! {
             /// Draw the batching coefficients and check committed sumcheck consistency.
             ///
@@ -895,20 +930,20 @@ fn expand(input: DeriveInput) -> SynResult<TokenStream2> {
 
                 let __num_proof_rounds = proof.committed_round_count().map_err(#sumcheck_error)?;
                 #check_round_count
-                let __degrees = self.__sumcheck_degree_schedule(__max_num_vars)?;
+                #bounds
 
                 let mut __batching_coefficients = ::std::vec::Vec::new();
                 #(#coeff_draws_zk)*
 
                 let __consistency = proof
-                    .verify_committed_consistency_scheduled(&__degrees, transcript)
+                    .#verify
                     .map_err(#sumcheck_error)?;
 
                 ::core::result::Result::Ok(::jolt_sumcheck::BatchedCommittedSumcheckConsistency {
                     consistency: __consistency,
                     batching_coefficients: __batching_coefficients,
                     max_num_vars: __max_num_vars,
-                    max_degree: __degrees.max_degree(),
+                    max_degree: __max_degree,
                 })
             }
         }
@@ -1501,6 +1536,8 @@ struct StageOptions {
     /// per-member draw there would squeeze at the wrong transcript position, so
     /// the method must not exist to be miscalled.
     no_draw_challenges: bool,
+    /// Native Jolt stages use symbolic clear widths and batch-wide committed bounds.
+    native: bool,
     scheduled_width: Option<bool>,
     /// `#[sumcheck_batch(crate = "...")]`: the path the generated code names
     /// `jolt-verifier` by (serde's `crate` attribute shape). `None` means the
@@ -1548,13 +1585,15 @@ impl StageOptions {
                     options.no_opening_values = true;
                 } else if path.is_ident("no_output_shape") {
                     options.no_output_shape = true;
+                } else if path.is_ident("native") {
+                    options.native = true;
                 } else if path.is_ident("no_draw_challenges") {
                     options.no_draw_challenges = true;
                 } else {
                     return Err(Error::new_spanned(
                         path,
                         "unknown `sumcheck_batch` flag (supported: `no_opening_values`, \
-                         `no_output_shape`, `no_draw_challenges`, `crate`, `round_encoding`)",
+                         `no_output_shape`, `no_draw_challenges`, `native`, `crate`, `round_encoding`)",
                     ));
                 }
             }

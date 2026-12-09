@@ -174,12 +174,21 @@ where
         degrees
             .try_reserve_exact(rounds)
             .map_err(|_| SumcheckError::ScheduleAllocationFailed { rounds })?;
+        degrees.resize(rounds, self.degree());
+        Ok(degrees)
+    }
+
+    /// The symbolic round bounds used by native Jolt stage batches.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SumcheckError::ScheduleAllocationFailed`] if storage for the
+    /// bounds cannot be allocated.
+    fn symbolic_round_degrees(&self) -> Result<Vec<usize>, SumcheckError<F>> {
+        let mut degrees = self.round_degrees()?;
         let symbolic = self.symbolic();
-        let degree = self.degree();
-        if degree == symbolic.degree() {
-            degrees.extend((0..rounds).map(|round| symbolic.round_degree(round)));
-        } else {
-            degrees.resize(rounds, degree);
+        for (round, degree) in degrees.iter_mut().enumerate() {
+            *degree = symbolic.round_degree(round);
         }
         Ok(degrees)
     }
@@ -506,27 +515,24 @@ where
     F: JoltField,
     S: ConcreteSumcheck<F>,
 {
-    relation
-        .symbolic()
-        .factored_output_expression::<F>()
-        .try_evaluate(
-            |id| {
-                let composite = checked_opening_id::<F, S>(*id)?;
-                output_values
-                    .resolve_output(id)
-                    .ok_or(VerifierError::MissingOpeningClaim { id: composite })
-            },
-            |id| {
-                let composite = checked_challenge_id::<F, S>(*id)?;
-                challenges
-                    .resolve_challenge(id)
-                    .ok_or(VerifierError::MissingStageClaimChallenge { id: composite })
-            },
-            |id| {
-                let _ = checked_derived_id::<F, S>(*id)?;
-                derived(id)
-            },
-        )
+    relation.symbolic().try_evaluate_output(
+        |id| {
+            let composite = checked_opening_id::<F, S>(*id)?;
+            output_values
+                .resolve_output(id)
+                .ok_or(VerifierError::MissingOpeningClaim { id: composite })
+        },
+        |id| {
+            let composite = checked_challenge_id::<F, S>(*id)?;
+            challenges
+                .resolve_challenge(id)
+                .ok_or(VerifierError::MissingStageClaimChallenge { id: composite })
+        },
+        |id| {
+            let _ = checked_derived_id::<F, S>(*id)?;
+            derived(id)
+        },
+    )
 }
 
 /// One member's absorbed opening scalars: its claims' `canonical_order`-aligned
@@ -1423,10 +1429,10 @@ mod sumcheck_batch_derive_tests {
 #[expect(clippy::unwrap_used)]
 mod begin_batch_tests {
     use core::marker::PhantomData;
-    use jolt_claims::impl_flat_output_expression;
 
     use super::draw_recording::{record, squeeze, TranscriptEvent};
     use super::{ConcreteOutputExpr, ConcreteSumcheck, SumcheckInputPoints, SumcheckOutputPoints};
+    use crate::stages::ids::VerifierChallengeId;
     use crate::stages::stage5::{InstructionReadRaf, RegistersValEvaluation};
     use crate::VerifierError;
     use jolt_claims::protocols::jolt::geometry::dimensions::{
@@ -1438,16 +1444,19 @@ mod begin_batch_tests {
         RegistersValEvaluationInputClaims, RegistersValEvaluationOutputClaims,
     };
     use jolt_claims::protocols::jolt::{
-        JoltChallengeId, JoltDerivedId, JoltExpr, JoltFactoredExpr, JoltOpeningId, JoltRelationId,
+        JoltChallengeId, JoltDerivedId, JoltExpr, JoltOpeningId, JoltRelationId,
+        RamValCheckChallenge,
     };
     use jolt_claims::{
-        InputClaims, MissingOpeningValue, NoChallenges, OutputClaims, SymbolicSumcheck,
+        InputClaims, MissingOpeningValue, NoChallenges, OutputClaims, Source, SymbolicSumcheck,
+        Term,
     };
     use jolt_field::{Fr, JoltField, Ring, F128};
     use jolt_poly::CompressedPoly;
     use jolt_sumcheck::{
-        BatchMember, ClearSumcheckRecorder, CommittedOutputClaims, CommittedRound,
-        CommittedSumcheckProof, CompressedSumcheckProof, SumcheckError, SumcheckProof,
+        BatchMember, BatchedMaskedRounds, ClearSumcheckRecorder, CommittedOutputClaims,
+        CommittedRound, CommittedSumcheckProof, CompressedSumcheckProof, MaskedRound, PadSlots,
+        RoundWire, SumcheckError, SumcheckProof,
     };
     use jolt_transcript::{
         protocol_tag, prover_transcript, FieldTranscript, Keccak, Script, ScriptedTranscript,
@@ -1456,7 +1465,7 @@ mod begin_batch_tests {
     use serde::{Deserialize, Serialize};
 
     #[derive(super::SumcheckBatch)]
-    #[sumcheck_batch(crate = "crate")]
+    #[sumcheck_batch(native, crate = "crate")]
     struct HeadFixtureSumchecks<F: JoltField> {
         instruction_read_raf: InstructionReadRaf<F>,
         registers_val_evaluation: Option<RegistersValEvaluation<F>>,
@@ -1615,6 +1624,25 @@ mod begin_batch_tests {
         ));
     }
 
+    #[test]
+    fn masked_reader_uses_the_generated_width_for_a_constant_round() {
+        let sumchecks = ZeroRelationSumchecks::<Fr> {
+            zero: ZeroRelationMember(ZeroRelation::new(1), PhantomData),
+        };
+        let round = MaskedRound {
+            wire: vec![Fr::from_u64(7)],
+            slots: PadSlots { start: 0, len: 1 },
+            challenge: Fr::from_u64(11),
+        };
+        assert!(BatchedMaskedRounds::try_new(
+            vec![round],
+            vec![Fr::from_u64(1)],
+            sumchecks.degree_schedule().unwrap(),
+            RoundWire::Compressed,
+        )
+        .is_ok());
+    }
+
     #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
     #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
     struct EmptyClaims;
@@ -1646,7 +1674,10 @@ mod begin_batch_tests {
     }
 
     #[derive(Clone)]
-    struct ZeroRelation(usize);
+    struct ZeroRelation {
+        rounds: usize,
+        output_challenge: Option<JoltChallengeId>,
+    }
 
     impl SymbolicSumcheck for ZeroRelation {
         type RelationId = JoltRelationId;
@@ -1659,7 +1690,10 @@ mod begin_batch_tests {
         type Challenges<C> = NoChallenges<C>;
 
         fn new(rounds: usize) -> Self {
-            Self(rounds)
+            Self {
+                rounds,
+                output_challenge: None,
+            }
         }
 
         fn id() -> Self::RelationId {
@@ -1667,7 +1701,7 @@ mod begin_batch_tests {
         }
 
         fn rounds(&self) -> usize {
-            self.0
+            self.rounds
         }
 
         fn degree(&self) -> usize {
@@ -1678,10 +1712,19 @@ mod begin_batch_tests {
             JoltExpr::zero()
         }
 
-        impl_flat_output_expression!();
-
-        fn factored_output_expression<F: Ring>(&self) -> JoltFactoredExpr<F> {
-            JoltFactoredExpr::zero()
+        fn output_expression<F: Ring>(&self) -> JoltExpr<F> {
+            match self.output_challenge {
+                Some(id) => JoltExpr {
+                    terms: vec![
+                        Term::constant(F::one()),
+                        Term {
+                            coefficient: F::zero(),
+                            factors: vec![Source::Challenge(id)],
+                        },
+                    ],
+                },
+                None => JoltExpr::zero(),
+            }
         }
     }
 
@@ -1708,6 +1751,28 @@ mod begin_batch_tests {
     #[sumcheck_batch(crate = "crate")]
     struct ZeroRelationSumchecks<F: JoltField> {
         zero: ZeroRelationMember<F>,
+    }
+
+    #[test]
+    fn flat_output_checks_a_missing_challenge_in_a_zero_term() {
+        let id = JoltChallengeId::from(RamValCheckChallenge::Gamma);
+        let member = ZeroRelationMember::<Fr>(
+            ZeroRelation {
+                output_challenge: Some(id),
+                ..ZeroRelation::new(1)
+            },
+            PhantomData,
+        );
+        assert!(matches!(
+            member.expected_output(
+                &EmptyClaims,
+                &EmptyClaims,
+                &EmptyClaims,
+                &NoChallenges::default(),
+            ),
+            Err(VerifierError::MissingStageClaimChallenge { id: VerifierChallengeId::Jolt(got) })
+                if got == id
+        ));
     }
 
     #[test]

@@ -61,7 +61,7 @@ use super::ram_ra_virtualization::RamRaVirtualization;
 /// per-member draw would squeeze at the wrong transcript position if it
 /// existed to be called.
 ///
-/// The opt-out `#[sumcheck_batch(no_opening_values)]` suppresses the generated
+/// The opt-out `#[sumcheck_batch(native, no_opening_values)]` suppresses the generated
 /// absorb methods: booleanity's `bytecode_ra` openings
 /// alias the bytecode-read-RAF points and must NOT be re-absorbed, so the canonical
 /// order is curated by [`stage6b_opening_values`](super::verify::stage6b_opening_values)

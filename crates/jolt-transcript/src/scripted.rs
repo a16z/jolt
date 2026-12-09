@@ -549,6 +549,11 @@ impl<H: PowSponge> RegrindingTranscript<H> {
     pub fn sponge(&self) -> &H {
         &self.0.duplex_sponge_state
     }
+
+    /// Returns the prover after replay.
+    pub fn into_inner(self) -> ProverState<H> {
+        self.0
+    }
 }
 
 #[cfg(feature = "prover-grinding")]
@@ -579,14 +584,6 @@ impl<H: PowSponge + UniformBytes, F: ChallengeCodec> SealedField<F> for Regrindi
     fn draw_bytes(len: usize) -> Result<usize, VerificationError> {
         <ProverState<H> as SealedField<F>>::draw_bytes(len)
     }
-
-    #[cfg(feature = "parallel")]
-    fn grind_public_nonce_with_workers(
-        &mut self,
-        bits: u32,
-    ) -> Option<Result<Option<u64>, VerificationError>> {
-        <ProverState<H> as SealedField<F>>::grind_public_nonce_with_workers(&mut self.0, bits)
-    }
 }
 
 #[cfg(feature = "prover-grinding")]
@@ -603,41 +600,6 @@ impl<H: PowSponge + UniformBytes, F: ChallengeCodec> FieldTranscript<F>
 
     fn challenge(&mut self) -> Result<F, VerificationError> {
         self.0.challenge()
-    }
-}
-
-#[cfg(feature = "prover-grinding")]
-impl<H: PowSponge> CheckedTranscript for RegrindingTranscript<H> {}
-
-#[cfg(feature = "prover-grinding")]
-impl<H: PowSponge> ProverTranscript for RegrindingTranscript<H> {
-    fn send<M: NargMessage + ?Sized>(&mut self, message: &M) {
-        self.0.send(message);
-    }
-
-    fn narg_string(&self) -> &[u8] {
-        self.0.narg_string()
-    }
-
-    #[cfg(feature = "prover-coins")]
-    fn coins(&mut self) -> ProverCoins<'_> {
-        self.0.coins()
-    }
-
-    fn mix_entropy(&mut self, data: &[u8; 32]) {
-        self.0.mix_entropy(data);
-    }
-
-    fn verifier_message_oracle(&self) -> impl Fn(&[u8], &mut [u8]) + Clone + use<H> {
-        self.0.verifier_message_oracle()
-    }
-
-    fn grind(&mut self, bits: u32) -> Result<(), VerificationError> {
-        self.0.grind(bits)
-    }
-
-    fn public_grind(&mut self, bits: u32) -> Result<Option<u64>, VerificationError> {
-        self.0.public_grind(bits)
     }
 }
 
@@ -1071,9 +1033,7 @@ mod tests {
 )]
 mod pad_payload_tests {
     use super::*;
-    use crate::{
-        protocol_tag, verifier_transcript, ProverState, Shake128, Transcript,
-    };
+    use crate::{protocol_tag, verifier_transcript, ProverState, Shake128, Transcript};
     use jolt_field::{CanonicalBytes, Prime31Offset19, Ring};
 
     const SEED: [u8; 32] = [0xA5; 32];

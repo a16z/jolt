@@ -92,7 +92,7 @@ impl<F: JoltField> Stage2BatchOutputClaims<F> {
 /// With field-inline, the product contributes three more canonical openings;
 /// the field-register reduction aliases those same-polynomial, same-point claims.
 #[derive(SumcheckBatch)]
-#[sumcheck_batch(crate = "crate")]
+#[sumcheck_batch(native, crate = "crate")]
 pub struct Stage2BatchSumchecks<F: JoltField> {
     pub ram_read_write: RamReadWriteChecking<F>,
     /// On the prove side the remainder kernel is minted from the state the

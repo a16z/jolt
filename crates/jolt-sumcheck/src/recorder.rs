@@ -38,7 +38,7 @@ use crate::committed::CommittedSumcheckWitness;
 #[cfg(feature = "prover")]
 use crate::error::SumcheckError;
 #[cfg(feature = "prover")]
-use crate::pow::{grind_round, round_pow_bits};
+use crate::pow::round_pow_bits;
 use crate::proof::CompressedSumcheckProof;
 #[cfg(all(feature = "committed", feature = "prover"))]
 use crate::proof::SumcheckProof;
@@ -187,12 +187,6 @@ impl<F: Field> ClearSumcheckRecorder<F> {
 }
 
 #[cfg(feature = "prover")]
-enum RoundNonce {
-    Search,
-    Submitted(Option<u64>),
-}
-
-#[cfg(feature = "prover")]
 impl<F: Field + Encoding> ClearSumcheckRecorder<F> {
     /// Record a clear round using a nonce already selected by the prover.
     ///
@@ -216,27 +210,17 @@ impl<F: Field + Encoding> ClearSumcheckRecorder<F> {
         transcript: &mut T,
     ) -> Result<F, SumcheckError<F>>
     where
-        T: FieldTranscript<F> + ProverTranscript,
+        T: FieldTranscript<F>,
     {
-        if encoding == RoundEncoding::CountPrefixed {
-            if degree_bound == 0 {
-                return Err(SumcheckError::ZeroDegreeBound);
-            }
-            DegreeSchedule::uniform(1, degree_bound).validate()?;
-            let got = round_poly.degree().max(1);
-            if got > degree_bound {
-                return Err(SumcheckError::DegreeBoundExceeded {
-                    got,
-                    max: degree_bound,
-                });
-            }
-        }
         self.record_round(
             round_poly,
             degree_bound,
             encoding,
-            RoundNonce::Submitted(nonce),
             transcript,
+            |transcript, bits| {
+                transcript.check_submitted_public_grind(bits, nonce)?;
+                Ok(nonce)
+            },
         )
     }
 
@@ -245,35 +229,38 @@ impl<F: Field + Encoding> ClearSumcheckRecorder<F> {
         round_poly: &UnivariatePoly<F>,
         degree_bound: usize,
         encoding: RoundEncoding,
-        nonce: RoundNonce,
         transcript: &mut T,
+        apply_work: impl FnOnce(&mut T, u32) -> Result<Option<u64>, VerificationError>,
     ) -> Result<F, SumcheckError<F>>
     where
-        T: FieldTranscript<F> + ProverTranscript,
+        T: FieldTranscript<F>,
     {
         let compressed = match encoding {
-            RoundEncoding::CountPrefixed => round_poly.compress(),
+            RoundEncoding::CountPrefixed => {
+                if degree_bound == 0 {
+                    return Err(SumcheckError::ZeroDegreeBound);
+                }
+                DegreeSchedule::uniform(1, degree_bound).validate()?;
+                let got = round_poly.degree().max(1);
+                if got > degree_bound {
+                    return Err(SumcheckError::DegreeBoundExceeded {
+                        got,
+                        max: degree_bound,
+                    });
+                }
+                round_poly.compress()
+            }
             RoundEncoding::ScheduledWidth => {
                 CompressedPoly::new(compressed_wire(round_poly, degree_bound)?)
             }
         };
         encoding.absorb_compressed_round(transcript, compressed.coeffs_except_linear_term());
         let round = self.round_polynomials.len();
-        let submitted = match nonce {
-            RoundNonce::Search => {
-                grind_round(degree_bound, round, &mut self.pow_nonces, transcript)?;
-                None
-            }
-            RoundNonce::Submitted(nonce) => {
-                let bits = round_pow_bits::<F, T>(degree_bound)?;
-                transcript
-                    .check_submitted_public_grind(bits, nonce)
-                    .map_err(|_| SumcheckError::ProofOfWorkRejected { round })?;
-                nonce
-            }
-        };
+        let bits = round_pow_bits::<F, T>(degree_bound)?;
+        let nonce = apply_work(transcript, bits)
+            .map_err(|_| SumcheckError::ProofOfWorkRejected { round })?;
         let challenge = transcript.challenge()?;
-        self.pow_nonces.extend(submitted);
+        self.pow_nonces.extend(nonce);
         self.round_polynomials.push(compressed);
         Ok(challenge)
     }
@@ -321,8 +308,8 @@ impl<F: Field + Encoding> SumcheckRecorder<F> for ClearSumcheckRecorder<F> {
             round_poly,
             degree_bound,
             encoding,
-            RoundNonce::Search,
             transcript,
+            FieldTranscript::<F>::grind_public_nonce,
         )
     }
 

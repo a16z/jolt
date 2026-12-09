@@ -23,7 +23,7 @@ use super::registers_val_evaluation::{RegistersValEvaluation, RegistersValEvalua
 /// load-bearing: it fixes the canonical opening order absorbed into the transcript, which must
 /// match the prover's commitment order.
 #[derive(SumcheckBatch)]
-#[sumcheck_batch(crate = "crate")]
+#[sumcheck_batch(native, crate = "crate")]
 pub struct Stage5Sumchecks<F: JoltField> {
     pub instruction_read_raf: InstructionReadRaf<F>,
     pub ram_ra_claim_reduction: RamRaClaimReduction<F>,
@@ -176,7 +176,9 @@ mod tests {
     use jolt_claims::protocols::jolt::relations::ram::RamRaClaimReductionOutputClaims;
     use jolt_claims::protocols::jolt::relations::registers::RegistersValEvaluationOutputClaims;
     use jolt_field::{Fr, Ring};
-    use jolt_sumcheck::{CommittedSumcheckProof, SumcheckError, SumcheckProof};
+    use jolt_sumcheck::{
+        CommittedRound, CommittedSumcheckProof, RoundEncoding, SumcheckError, SumcheckProof,
+    };
     use jolt_transcript::FieldTranscript;
 
     fn fr(value: u64) -> Fr {
@@ -235,8 +237,27 @@ mod tests {
     #[test]
     fn degree_schedule_includes_all_stage_members() {
         let schedule = sumchecks().degree_schedule().unwrap();
+        assert_eq!(schedule.round_encoding(), RoundEncoding::ScheduledWidth);
         let expected = [vec![2; 128], vec![6; 4]].concat();
         assert!(schedule.degrees().eq(expected));
+    }
+
+    #[test]
+    fn verify_zk_uses_the_batch_maximum_for_address_rounds() {
+        let rounds = (0..132)
+            .map(|round| CommittedRound {
+                commitment: fr(7),
+                degree: if round == 0 { 3 } else { 2 },
+            })
+            .collect();
+        let proof = SumcheckProof::<Fr, Fr>::Committed(CommittedSumcheckProof {
+            rounds,
+            output_claims: Default::default(),
+        });
+        let (_, result) = record(|transcript| sumchecks().verify_zk(&proof, transcript));
+        let consistency = result.unwrap();
+        assert_eq!(consistency.max_degree, 6);
+        assert_eq!(consistency.consistency.rounds.first().unwrap().degree, 3);
     }
 
     fn claims() -> Stage5OutputClaims<Fr> {
