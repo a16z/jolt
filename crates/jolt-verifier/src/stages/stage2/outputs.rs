@@ -239,10 +239,39 @@ mod tests {
     };
     use jolt_field::{Fr, Ring};
     use jolt_program::preprocess::PublicIoMemory;
+    use jolt_sumcheck::{CommittedRound, CommittedSumcheckProof, SumcheckProof};
     use jolt_transcript::FieldTranscript;
 
     fn fr(value: u64) -> Fr {
         Fr::from_u64(value)
+    }
+
+    #[test]
+    fn verify_zk_rejects_an_overlong_ram_raf_window() {
+        let mut sumchecks = sumchecks();
+        let rounds = sumchecks.ram_read_write.rounds();
+        let dimensions = ReadWriteDimensions::new(5, 3, 3, 1);
+        sumchecks.ram_raf_evaluation = RamRafEvaluation::new(
+            dimensions,
+            RamRafEvaluationDimensions::try_from(dimensions).unwrap(),
+            dimensions.log_k(),
+            0,
+            Vec::new(),
+        );
+        let proof = SumcheckProof::<Fr, Fr>::Committed(CommittedSumcheckProof {
+            rounds: vec![
+                CommittedRound {
+                    commitment: fr(7),
+                    degree: 1
+                };
+                rounds
+            ],
+            output_claims: Default::default(),
+        });
+        let expected = sumchecks.degree_schedule().unwrap_err().to_string();
+        let (events, result) = record(|transcript| sumchecks.verify_zk(&proof, transcript));
+        assert_eq!(result.unwrap_err().to_string(), expected);
+        assert_eq!(events, []);
     }
 
     fn sumchecks() -> Stage2BatchSumchecks<Fr> {

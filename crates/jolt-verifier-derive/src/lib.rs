@@ -872,6 +872,7 @@ fn expand(input: DeriveInput) -> SynResult<TokenStream2> {
                 quote! {
                     use #relations::ConcreteSumcheck as _;
 
+                    ::core::mem::drop(__degrees);
                     let mut __max_degree = 0usize;
                     #(#max_degree_fold)*
                 },
@@ -884,7 +885,6 @@ fn expand(input: DeriveInput) -> SynResult<TokenStream2> {
         } else {
             (
                 quote! {
-                    let __degrees = self.__sumcheck_degree_schedule(__max_num_vars)?;
                     let __max_degree = __degrees.max_degree();
                 },
                 quote!(verify_committed_consistency_scheduled(
@@ -930,6 +930,7 @@ fn expand(input: DeriveInput) -> SynResult<TokenStream2> {
 
                 let __num_proof_rounds = proof.committed_round_count().map_err(#sumcheck_error)?;
                 #check_round_count
+                let __degrees = self.__sumcheck_degree_schedule(__max_num_vars)?;
                 #bounds
 
                 let mut __batching_coefficients = ::std::vec::Vec::new();
