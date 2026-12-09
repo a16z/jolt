@@ -82,7 +82,7 @@ use super::constant_suffix::ConstantSuffix;
 use super::eq_prefix::EqPrefix;
 use super::instruction_read_raf::InstructionCycleRow;
 #[cfg(feature = "akita")]
-use super::lazy_ra::double_branch_table;
+use super::lazy_ra::double_branches;
 use super::lazy_ra::{ChunkIndexSource, LazyFoldedRa};
 use super::support::{
     bind_all, eq_table, gamma_powers, map_reduce_chunks, merge_evals, pair, par_sum_pair_groups,
@@ -909,7 +909,7 @@ impl<F: JoltField> LazyFusedInc<F> {
         (self.value(2 * row), self.value(2 * row + 1))
     }
 
-    fn bind(&mut self, challenge: F) {
+    fn bind(&mut self, challenge: F) -> Result<(), WitnessError> {
         match self {
             Self::Lazy {
                 branch_weights,
@@ -917,7 +917,8 @@ impl<F: JoltField> LazyFusedInc<F> {
                 tail,
                 ..
             } => {
-                double_branch_table(branch_weights, challenge);
+                double_branches(std::slice::from_mut(branch_weights), 1, challenge)
+                    .map_err(table_geometry)?;
                 let width = branch_weights.len();
                 if width >= 16 {
                     let indices = 0..prefix_len.div_ceil(width);
@@ -932,6 +933,7 @@ impl<F: JoltField> LazyFusedInc<F> {
                 let _ = bind_prefix_in_place(values, challenge, *tail);
             }
         }
+        Ok(())
     }
 }
 
@@ -986,7 +988,7 @@ impl<F: JoltField> LazyRows<F> {
     fn bind(&mut self, challenge: F) -> Result<(), WitnessError> {
         self.ra.bind(challenge).map_err(table_geometry)?;
         #[cfg(feature = "akita")]
-        self.fused_inc.bind(challenge);
+        self.fused_inc.bind(challenge)?;
         Ok(())
     }
 }
