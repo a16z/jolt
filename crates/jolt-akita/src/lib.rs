@@ -30,8 +30,9 @@ pub use jolt_akita_verifier::{configs, deferred, family_contract};
 pub use jolt_akita_verifier::{
     AkitaBackendFlavor, AkitaBatchProof, AkitaChunkProfile, AkitaCommitment, AkitaError,
     AkitaField, AkitaOneHotScheduleArtifact, AkitaScheduleArtifacts, AkitaSetupParams,
-    AkitaVerificationContext, AkitaVerifierScheme, AkitaVerifierSetup, AkitaVerifierTranscript,
-    DenseGroupLayout, GroupedScheduleParams, TrustedBytes, AKITA_ONE_HOT_K16, AKITA_ONE_HOT_K256,
+    AkitaVerificationContext, AkitaVerifierResources, AkitaVerifierScheme, AkitaVerifierSetup,
+    AkitaVerifierTranscript, DenseGroupLayout, GroupedScheduleParams, TrustedBytes,
+    AKITA_ONE_HOT_K16, AKITA_ONE_HOT_K256,
 };
 
 #[cfg(feature = "profiling")]
@@ -54,4 +55,4 @@ pub use adapters::jolt_to_akita_evals;
 #[doc(hidden)]
 pub use jolt_akita_verifier::adapters::reverse_point;
 
-pub use verifier_resources::AkitaVerifierResources;
+pub use verifier_resources::prepare_verifier_resources;

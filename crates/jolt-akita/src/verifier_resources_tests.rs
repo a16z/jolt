@@ -142,14 +142,14 @@ fn a_group_wider_than_the_batch_is_rejected() {
     let mut setup = metadata(&params(14));
     setup.max_num_polys_per_commitment_group = setup.max_total_batch_polys + 1;
     assert!(PreparedRegistry::new().attach(&setup).is_err());
-    assert!(AkitaVerifierResources::prepare([Ok(setup)]).is_err());
+    assert!(prepare_verifier_resources([Ok(setup)]).is_err());
 }
 
 #[test]
 fn prepared_setup_verifies_after_the_resources_are_dropped() {
     let fixture = DenseFixture::new(14);
     let setup = metadata(&params(14));
-    let resources = AkitaVerifierResources::prepare([Ok(setup.clone())]).unwrap();
+    let resources = prepare_verifier_resources([Ok(setup.clone())]).unwrap();
     assert!(fixture.verify(&setup, fixture.evaluation));
     drop(resources);
     assert!(fixture.verify(&setup, fixture.evaluation));
@@ -267,7 +267,7 @@ fn prepare_stops_at_the_first_error() {
     .chain(std::iter::from_fn(|| -> Option<Result<_, _>> {
         panic!("prepare read past the first error")
     }));
-    assert!(AkitaVerifierResources::prepare(setups).is_err());
+    assert!(prepare_verifier_resources(setups).is_err());
 }
 
 #[test]

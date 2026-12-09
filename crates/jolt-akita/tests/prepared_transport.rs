@@ -11,11 +11,11 @@ use akita_types::{
     AkitaVerifierSetup as BackendSetup, SetupPrefixVerifierRegistry,
 };
 use jolt_akita::{
-    AkitaBatchProof, AkitaChunkProfile, AkitaCommitment, AkitaField, AkitaNativeBatching,
-    AkitaScheduleArtifacts, AkitaScheme, AkitaSetupParams, AkitaVerifierResources,
-    AkitaVerifierSetup, TrustedBytes,
+    prepare_verifier_resources, AkitaBatchProof, AkitaChunkProfile, AkitaCommitment, AkitaField,
+    AkitaNativeBatching, AkitaScheduleArtifacts, AkitaScheme, AkitaSetupParams,
+    AkitaVerifierResources, AkitaVerifierSetup, TrustedBytes,
 };
-use jolt_akita_verifier::{AkitaVerifierResources as VerifierResources, AkitaVerifierScheme};
+use jolt_akita_verifier::AkitaVerifierScheme;
 use jolt_field::Ring;
 use jolt_openings::{
     BatchOpeningScheme, CommitmentScheme, EvaluationClaim, VerifierCommitmentScheme,
@@ -213,7 +213,7 @@ fn full_setup_import_verifies_distinct_rows_without_preselection() {
         AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::new(8, 2)),
     ))
     .unwrap();
-    let body = AkitaVerifierResources::prepare([Ok(capacity.clone())])
+    let body = prepare_verifier_resources([Ok(capacity.clone())])
         .unwrap()
         .prepared_setup_bytes()
         .unwrap();
@@ -273,13 +273,13 @@ fn full_setup_import_verifies_offloaded_fold_and_requires_its_prefixes() {
         .recursive_folds
         .iter()
         .any(|fold| fold.params.setup_prefix().is_some()));
-    assert!(VerifierResources::prepare([Ok(fixture.setup.clone())]).is_err());
-    let prepared = AkitaVerifierResources::prepare([Ok(fixture.setup.clone())]).unwrap();
+    assert!(AkitaVerifierResources::prepare([Ok(fixture.setup.clone())]).is_err());
+    let prepared = prepare_verifier_resources([Ok(fixture.setup.clone())]).unwrap();
     let body = prepared.prepared_setup_bytes().unwrap();
     let prefixes = prepared.prepared_prefix_bytes().unwrap();
     drop(prepared);
     {
-        let _prefixes = VerifierResources::prepare_with_trusted_prefixes(
+        let _prefixes = AkitaVerifierResources::prepare_with_trusted_prefixes(
             [Ok(fixture.setup.clone())],
             &prefixes,
         )
@@ -328,7 +328,7 @@ fn full_setup_import_rejects_wrong_capacity_seed_and_truncated_bodies() {
         Arc::clone(&artifacts),
     ))
     .unwrap();
-    let body = AkitaVerifierResources::prepare([Ok(setup.clone())])
+    let body = prepare_verifier_resources([Ok(setup.clone())])
         .unwrap()
         .prepared_setup_bytes()
         .unwrap();
