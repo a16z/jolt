@@ -39,13 +39,12 @@ use jolt_claims::protocols::jolt::{
 use jolt_crypto::HomomorphicCommitment;
 use jolt_crypto::VectorCommitment;
 use jolt_field::JoltField;
-use jolt_openings::CommitmentScheme;
 #[cfg(feature = "akita")]
-use jolt_openings::GroupBatchOpening;
+use jolt_openings::VerifierGroupBatchOpening;
 #[cfg(not(feature = "akita"))]
 use jolt_openings::{
-    AdditivelyHomomorphic, EvaluationClaim, VerifierOpeningClaim, ZkEvaluationClaim,
-    ZkOpeningScheme,
+    AdditivelyHomomorphic, EvaluationClaim, VerifierCommitmentScheme, VerifierOpeningClaim,
+    VerifierZkOpeningScheme, ZkEvaluationClaim,
 };
 #[cfg(not(feature = "akita"))]
 use jolt_poly::Point;
@@ -89,9 +88,9 @@ pub fn verify<F, PCS, VC, T, ZkProof>(
 ) -> Result<Stage8Output<F, PCS::Output, VC::Output>, VerifierError>
 where
     F: JoltField,
-    PCS: CommitmentScheme<Field = F>
+    PCS: VerifierCommitmentScheme<Field = F>
         + AdditivelyHomomorphic
-        + ZkOpeningScheme<HidingCommitment = VC::Output>,
+        + VerifierZkOpeningScheme<HidingCommitment = VC::Output>,
     PCS::Output: Clone + HomomorphicCommitment<F>,
     VC: VectorCommitment<Field = F>,
     T: FieldTranscript<F>,
@@ -310,7 +309,7 @@ pub fn batch_entries<'a, F, PCS, VC>(
 ) -> Result<Vec<Stage8BatchEntry<'a, F, PCS::Output>>, VerifierError>
 where
     F: JoltField,
-    PCS: CommitmentScheme<Field = F>,
+    PCS: VerifierCommitmentScheme<Field = F>,
     VC: VectorCommitment<Field = F>,
 {
     let precommitted_final = |polynomial: JoltCommittedPolynomial| {
@@ -662,7 +661,7 @@ mod tests {
 
 /// Runs the Akita opening on the caller's transcript. `Ok` does not mean the
 /// opening was accepted: the caller must pass the returned token and its
-/// transcript to [`GroupBatchOpening::check_eof`] after its own last message.
+/// transcript to [`VerifierGroupBatchOpening::check_eof`] after its own last message.
 #[cfg(feature = "akita")]
 #[expect(
     clippy::too_many_arguments,
@@ -683,7 +682,7 @@ pub fn verify<'a, F, PCS, VC, T, ZkProof>(
 ) -> Result<PCS::PendingEof, VerifierError>
 where
     F: JoltField,
-    PCS: CommitmentScheme<Field = F> + GroupBatchOpening,
+    PCS: VerifierGroupBatchOpening<Field = F>,
     PCS::Output: Clone + Encoding + OneHotTraceCommitmentMetadata,
     PCS::VerifierSetup: super::OneHotTraceSetupMetadata,
     VC: VectorCommitment<Field = F>,

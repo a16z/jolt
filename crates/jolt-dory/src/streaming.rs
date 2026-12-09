@@ -460,7 +460,8 @@ mod tests {
     use jolt_field::Field;
     use jolt_field::Ring;
     use jolt_openings::{
-        CommitmentScheme, StreamingCommitment, ZkOpeningScheme, ZkStreamingCommitment,
+        CommitmentScheme, StreamingCommitment, VerifierCommitmentScheme, VerifierZkOpeningScheme,
+        ZkOpeningScheme, ZkStreamingCommitment,
     };
     use jolt_poly::{MultilinearPoly, OneHotIndexOrder, OneHotPolynomial};
     use jolt_transcript::Blake2b512;

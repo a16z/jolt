@@ -10,27 +10,31 @@ workspace = true
 
 [features]
 default = ["parallel"]
-# Akita's rayon-backed kernels and backend thread pool. A single-core zkVM
-# guest builds without it; Jolt's own prover kernels in this crate still link
-# rayon, which a guest verifier never calls.
-parallel = ["akita-pcs/parallel", "akita-whiteout?/parallel"]
+parallel = [
+  "akita-pcs/parallel",
+  "jolt-akita-verifier/parallel",
+  "akita-zk-prover?/parallel",
+  "akita-zk?/parallel",
+]
 # Akita's NTT kernels over the jolt-inlines NTT inline, for a RISC-V guest
 # verifier. Akita runs on Jolt's Keccak transcript sponge, for which
 # jolt-transcript has no guest inline.
-ntt-inline = ["akita-pcs/ntt-inline"]
+ntt-inline = ["jolt-akita-verifier/ntt-inline"]
 # Enables field-inline schedule coverage alongside the prover's field profile.
-field-inline = []
-profiling = ["parallel"]
+field-inline = ["jolt-akita-verifier/field-inline"]
+profiling = ["parallel", "jolt-akita-verifier/profiling"]
 zk = [
-  "dep:akita-whiteout",
+  "jolt-akita-verifier/zk",
+  "dep:akita-zk-prover",
+  "dep:akita-zk",
   "dep:akita-setup",
   "dep:bincode",
   "dep:jolt-sumcheck",
   "dep:jolt-zk",
   "dep:rand_core",
   "dep:serde_json",
-  "akita-whiteout/prover",
-  "akita-whiteout/simd",
+  "akita-zk/prover",
+  "akita-zk/simd",
   "jolt-zk/masking-prover",
 ]
 
@@ -46,12 +50,13 @@ akita-planner.workspace = true
 akita-schedules.workspace = true
 akita-transcript.workspace = true
 akita-types.workspace = true
-akita-verifier.workspace = true
 akita-prover.workspace = true
 akita-params.workspace = true
 akita-setup = { workspace = true, optional = true, features = ["disk-persistence"] }
-akita-whiteout = { workspace = true, optional = true }
+akita-zk-prover = { workspace = true, optional = true }
+akita-zk = { workspace = true, optional = true }
 bincode = { workspace = true, optional = true }
+jolt-akita-verifier.workspace = true
 # Canonical trace geometry without selecting the Akita PIOP feature.
 jolt-claims.workspace = true
 jolt-crypto = { path = "../jolt-crypto", default-features = false, features = [
@@ -64,7 +69,6 @@ jolt-openings = { path = "../jolt-openings", default-features = false, features 
   "parallel",
 ] }
 jolt-poly.workspace = true
-jolt-platform.workspace = true
 jolt-transcript = { path = "../jolt-transcript", default-features = false, features = [
   "prover-entropy",
   "solinas",

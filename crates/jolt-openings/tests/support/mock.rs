@@ -2,7 +2,10 @@ use std::marker::PhantomData;
 
 use jolt_crypto::{Commitment, HomomorphicCommitment};
 use jolt_field::JoltField;
-use jolt_openings::{AdditivelyHomomorphic, CommitmentScheme, OpeningsError, ZkOpeningScheme};
+use jolt_openings::{
+    AdditivelyHomomorphic, CommitmentScheme, OpeningsError, VerifierCommitmentScheme,
+    VerifierZkOpeningScheme, ZkOpeningScheme,
+};
 use jolt_poly::{MultilinearPoly, Polynomial};
 use jolt_transcript::{Encoding, FieldTranscript};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -47,15 +50,39 @@ where
     type Output = MockCommitment<F>;
 }
 
-impl<F> CommitmentScheme for MockCommitmentScheme<F>
+impl<F> VerifierCommitmentScheme for MockCommitmentScheme<F>
 where
     F: JoltField + Serialize + DeserializeOwned,
 {
     type Field = F;
     type Proof = MockProof<F>;
-    type ProverSetup = ();
     type VerifierSetup = ();
     type VerificationContext<'a> = ();
+
+    fn verify(
+        commitment: &Self::Output,
+        point: &[Self::Field],
+        eval: Self::Field,
+        proof: &Self::Proof,
+        _setup: &Self::VerifierSetup,
+        _transcript: &mut impl FieldTranscript<Self::Field>,
+    ) -> Result<(), OpeningsError> {
+        if commitment.evaluations != proof.evaluations {
+            return Err(OpeningsError::VerificationFailed);
+        }
+        let poly = Polynomial::new(proof.evaluations.clone());
+        if poly.evaluate(point) != eval {
+            return Err(OpeningsError::VerificationFailed);
+        }
+        Ok(())
+    }
+}
+
+impl<F> CommitmentScheme for MockCommitmentScheme<F>
+where
+    F: JoltField + Serialize + DeserializeOwned,
+{
+    type ProverSetup = ();
     type OpeningHint = ();
     type SetupParams = ();
 
@@ -83,24 +110,6 @@ where
     ) -> Result<Self::Proof, OpeningsError> {
         let evaluations = poly.to_dense().into_owned();
         Ok(MockProof { evaluations })
-    }
-
-    fn verify(
-        commitment: &Self::Output,
-        point: &[Self::Field],
-        eval: Self::Field,
-        proof: &Self::Proof,
-        _setup: &Self::VerifierSetup,
-        _transcript: &mut impl FieldTranscript<Self::Field>,
-    ) -> Result<(), OpeningsError> {
-        if commitment.evaluations != proof.evaluations {
-            return Err(OpeningsError::VerificationFailed);
-        }
-        let poly = Polynomial::new(proof.evaluations.clone());
-        if poly.evaluate(point) != eval {
-            return Err(OpeningsError::VerificationFailed);
-        }
-        Ok(())
     }
 }
 
@@ -154,11 +163,33 @@ impl<F: JoltField> Encoding for MockHidingCommitment<F> {
     }
 }
 
-impl<F> ZkOpeningScheme for MockCommitmentScheme<F>
+impl<F> VerifierZkOpeningScheme for MockCommitmentScheme<F>
 where
     F: JoltField + Serialize + DeserializeOwned,
 {
     type HidingCommitment = MockHidingCommitment<F>;
+
+    fn verify_zk(
+        commitment: &Self::Output,
+        point: &[Self::Field],
+        proof: &Self::Proof,
+        _setup: &Self::VerifierSetup,
+        _transcript: &mut impl FieldTranscript<Self::Field>,
+    ) -> Result<Self::HidingCommitment, OpeningsError> {
+        if commitment.evaluations != proof.evaluations {
+            return Err(OpeningsError::VerificationFailed);
+        }
+        let poly = Polynomial::new(proof.evaluations.clone());
+        Ok(MockHidingCommitment {
+            eval: poly.evaluate(point),
+        })
+    }
+}
+
+impl<F> ZkOpeningScheme for MockCommitmentScheme<F>
+where
+    F: JoltField + Serialize + DeserializeOwned,
+{
     type Blind = ();
 
     fn commit_zk<P: MultilinearPoly<Self::Field> + ?Sized>(
@@ -178,21 +209,5 @@ where
     ) -> Result<(Self::Proof, Self::HidingCommitment, Self::Blind), OpeningsError> {
         let evaluations = poly.to_dense().into_owned();
         Ok((MockProof { evaluations }, MockHidingCommitment { eval }, ()))
-    }
-
-    fn verify_zk(
-        commitment: &Self::Output,
-        point: &[Self::Field],
-        proof: &Self::Proof,
-        _setup: &Self::VerifierSetup,
-        _transcript: &mut impl FieldTranscript<Self::Field>,
-    ) -> Result<Self::HidingCommitment, OpeningsError> {
-        if commitment.evaluations != proof.evaluations {
-            return Err(OpeningsError::VerificationFailed);
-        }
-        let poly = Polynomial::new(proof.evaluations.clone());
-        Ok(MockHidingCommitment {
-            eval: poly.evaluate(point),
-        })
     }
 }

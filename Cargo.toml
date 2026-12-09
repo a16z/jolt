@@ -28,6 +28,7 @@ members = [
   "crates/jolt-claims",
   "crates/jolt-claims-derive",
   "crates/jolt-akita",
+  "crates/jolt-akita-verifier",
   "crates/jolt-zk",
   "crates/jolt-crypto",
   "crates/jolt-program",
@@ -205,6 +206,7 @@ codegen-units = 1
 ## deprecated `replace` form because the Akita cutover also needs a Git-source
 ## patch for the shared `jolt-field` package identity below.
 [patch.crates-io]
+ark-bls12-381 = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
 ark-bn254 = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
 ark-ff = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
 ark-ec = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
@@ -313,27 +315,31 @@ light-poseidon = "0.4"
 digest = "0.11"
 spongefish = { version = "=0.8.0", default-features = false }
 jolt-optimizations = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
-dory = { package = "dory-pcs", version = "0.5.0", features = [
+dory = { package = "dory-pcs", version = "0.6.0", features = [
   "backends",
   "cache",
   "disk-persistence",
   "zk",
 ] }
-akita-algebra = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "47b4c57ca06bddddce5e724d5431fe50d03a7ae2", default-features = false }
-akita-config = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "47b4c57ca06bddddce5e724d5431fe50d03a7ae2", default-features = false }
-akita-error = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "47b4c57ca06bddddce5e724d5431fe50d03a7ae2", default-features = false }
-akita-pcs = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "47b4c57ca06bddddce5e724d5431fe50d03a7ae2", default-features = false }
-akita-planner = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "47b4c57ca06bddddce5e724d5431fe50d03a7ae2", default-features = false }
-akita-projection = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "47b4c57ca06bddddce5e724d5431fe50d03a7ae2", default-features = false }
-akita-schedules = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "47b4c57ca06bddddce5e724d5431fe50d03a7ae2", default-features = false }
-akita-challenges = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "47b4c57ca06bddddce5e724d5431fe50d03a7ae2", default-features = false }
-akita-types = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "47b4c57ca06bddddce5e724d5431fe50d03a7ae2", default-features = false }
-akita-params = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "47b4c57ca06bddddce5e724d5431fe50d03a7ae2", default-features = false }
-akita-transcript = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "47b4c57ca06bddddce5e724d5431fe50d03a7ae2", default-features = false }
-akita-prover = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "47b4c57ca06bddddce5e724d5431fe50d03a7ae2", default-features = false }
-akita-verifier = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "47b4c57ca06bddddce5e724d5431fe50d03a7ae2", default-features = false }
-akita-setup = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "47b4c57ca06bddddce5e724d5431fe50d03a7ae2", default-features = false }
-akita-whiteout = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "47b4c57ca06bddddce5e724d5431fe50d03a7ae2", default-features = false }
+akita-algebra = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "06bab3c11ecf760822b8705377be315903ec17d0", default-features = false }
+akita-config = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "06bab3c11ecf760822b8705377be315903ec17d0", default-features = false }
+akita-error = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "06bab3c11ecf760822b8705377be315903ec17d0", default-features = false }
+akita-pcs = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "06bab3c11ecf760822b8705377be315903ec17d0", default-features = false }
+akita-planner = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "06bab3c11ecf760822b8705377be315903ec17d0", default-features = false }
+akita-projection = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "06bab3c11ecf760822b8705377be315903ec17d0", default-features = false }
+akita-schedules = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "06bab3c11ecf760822b8705377be315903ec17d0", default-features = false }
+akita-serialization = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "06bab3c11ecf760822b8705377be315903ec17d0" }
+akita-challenges = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "06bab3c11ecf760822b8705377be315903ec17d0", default-features = false }
+akita-types = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "06bab3c11ecf760822b8705377be315903ec17d0", default-features = false }
+akita-params = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "06bab3c11ecf760822b8705377be315903ec17d0", default-features = false }
+akita-transcript = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "06bab3c11ecf760822b8705377be315903ec17d0", default-features = false }
+akita-prover = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "06bab3c11ecf760822b8705377be315903ec17d0", default-features = false }
+akita-verifier = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "06bab3c11ecf760822b8705377be315903ec17d0", default-features = false }
+akita-setup = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "06bab3c11ecf760822b8705377be315903ec17d0", default-features = false }
+akita-zk-common = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "06bab3c11ecf760822b8705377be315903ec17d0", default-features = false }
+akita-zk-verifier = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "06bab3c11ecf760822b8705377be315903ec17d0", default-features = false }
+akita-zk-prover = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "06bab3c11ecf760822b8705377be315903ec17d0", default-features = false }
+akita-zk = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "06bab3c11ecf760822b8705377be315903ec17d0", default-features = false }
 
 # Core Utilities
 clap = { version = "4.6.1", features = ["derive"] }
@@ -461,6 +467,7 @@ secp256k1 = { version = "0.33", features = ["recovery", "rand"] }
 common = { path = "./common", default-features = false }
 tracer = { path = "./tracer", default-features = false }
 jolt-akita = { path = "./crates/jolt-akita" }
+jolt-akita-verifier = { path = "./crates/jolt-akita-verifier", default-features = false }
 jolt-zk = { path = "./crates/jolt-zk" }
 jolt-claim-expr = { path = "./crates/jolt-claim-expr" }
 jolt-claims = { path = "./crates/jolt-claims" }

@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 use ark_bls12_381::{Fr, G1Projective, G2Projective};
 use ark_ec::{AdditiveGroup, AffineRepr, CurveGroup};
 use ark_ff::{PrimeField, UniformRand};
-use jolt_crypto::ec::bls12_381::glv::{fixed_base_vector_msm_g1, glv_four_scalar_mul_online};
+use jolt_crypto::ec::bls12_381::glv::{g1::fixed_base_vector_msm_g1, glv_four_scalar_mul_online};
 use libfuzzer_sys::fuzz_target;
 use rand_chacha::ChaCha20Rng;
 use rand_core::SeedableRng;

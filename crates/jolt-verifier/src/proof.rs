@@ -3,7 +3,7 @@ pub use jolt_claims::protocols::jolt::TracePolynomialOrder;
 use jolt_claims::protocols::jolt::{JoltOneHotConfig, JoltReadWriteConfig};
 use jolt_crypto::{Commitment, VectorCommitment};
 use jolt_field::JoltField;
-use jolt_openings::CommitmentScheme;
+use jolt_openings::VerifierCommitmentScheme;
 use jolt_sumcheck::SumcheckProof;
 use jolt_zk::BlindFoldProof;
 use serde::{
@@ -35,9 +35,9 @@ pub type ProofCommitments<PCS> = <PCS as Commitment>::Output;
 /// The final-opening discharge on the homomorphic build: one RLC-batched PCS
 /// opening proof at the unified point.
 #[cfg(not(feature = "akita"))]
-pub type JointOpeningProof<PCS> = <PCS as CommitmentScheme>::Proof;
+pub type JointOpeningProof<PCS> = <PCS as VerifierCommitmentScheme>::Proof;
 #[cfg(feature = "akita")]
-pub type JointOpeningProof<PCS> = <PCS as CommitmentScheme>::Proof;
+pub type JointOpeningProof<PCS> = <PCS as VerifierCommitmentScheme>::Proof;
 
 #[expect(non_snake_case, reason = "Preserves the deployed proof field name.")]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,9 +48,9 @@ pub type JointOpeningProof<PCS> = <PCS as CommitmentScheme>::Proof;
 pub struct JoltProof<
     PCS,
     VC,
-    ZkProof = BlindFoldProof<<PCS as CommitmentScheme>::Field, <VC as Commitment>::Output>,
+    ZkProof = BlindFoldProof<<PCS as VerifierCommitmentScheme>::Field, <VC as Commitment>::Output>,
 > where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
     pub protocol: JoltProtocolConfig,
@@ -138,7 +138,7 @@ impl<'de> Visitor<'de> for ArgumentVisitor {
 
 impl<PCS, VC, ZkProof> JoltProof<PCS, VC, ZkProof>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
     /// Assemble a proof shell. Akita producers must attach `fused_inc_commitment`;
@@ -191,7 +191,7 @@ where
 
 impl<PCS, VC, ZkProof> JoltProof<PCS, VC, ZkProof>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
     pub(crate) fn clear_claims(&self) -> Result<&ClearProofClaims<PCS::Field>, VerifierError> {

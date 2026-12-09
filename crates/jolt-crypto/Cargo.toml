@@ -35,10 +35,18 @@ bls12-381 = [
   "dep:ark-bls12-381",
   "dep:ark-ec",
   "dep:ark-ff",
+  "dep:ark-serialize",
   "dep:ark-std",
   "dep:thiserror",
+  "jolt-field/bls12-381",
 ]
-parallel = ["dep:rayon", "jolt-poly/parallel"]
+parallel = [
+  "dep:rayon",
+  "jolt-poly/parallel",
+  "ark-ec?/parallel",
+  "ark-ff?/parallel",
+  "ark-std?/parallel",
+]
 
 [dependencies]
 jolt-field = { path = "../jolt-field", default-features = false }
@@ -63,6 +71,7 @@ thiserror = { workspace = true, optional = true }
 jolt-optimizations = { workspace = true }
 ark-std = { workspace = true }
 rand_chacha = { workspace = true }
+sha2 = { workspace = true }
 serde_json = { workspace = true, features = ["std"] }
 bincode = { workspace = true }
 criterion = { workspace = true }
@@ -74,28 +83,27 @@ jolt-transcript = { workspace = true, features = [
 
 [[test]]
 name = "coverage"
-required-features = ["bn254"]
 
 [[test]]
 name = "group_laws"
-required-features = ["bn254"]
 
 [[test]]
 name = "pairing"
-required-features = ["bn254"]
 
 [[test]]
 name = "pedersen"
-required-features = ["bn254"]
 
 [[test]]
 name = "serialization"
-required-features = ["bn254"]
 
 [[bench]]
 name = "crypto"
 harness = false
 required-features = ["bn254"]
+
+[[bench]]
+name = "curves"
+harness = false
 
 [[test]]
 name = "bls12_381_routines"

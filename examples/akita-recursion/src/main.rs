@@ -19,10 +19,12 @@ use common::constants::RAM_START_ADDRESS;
 use common::jolt_device::{JoltDevice, MemoryConfig};
 use jolt_akita::deferred::{InheritedSetupClaims, SetupClaimAdvice, SetupMode};
 use jolt_akita::{
-    AkitaChunkProfile, AkitaError, AkitaField, AkitaProverSetup, AkitaProverTranscript,
-    AkitaScheduleArtifacts, AkitaScheme, AkitaVerifierResources, AkitaVerifierTranscript,
+    prepare_verifier_resources, AkitaChunkProfile, AkitaError, AkitaField, AkitaProverSetup,
+    AkitaProverTranscript, AkitaScheduleArtifacts, AkitaScheme, AkitaVerifierTranscript,
 };
-use jolt_akita_recursion::{decode_exact, AnswerTape, InnerProof, ProofPair, ReplayEvent, Vc};
+use jolt_akita_recursion::{
+    decode_exact, AnswerTape, InnerProof, Preprocessing, Proof, ProofPair, ReplayEvent, Vc,
+};
 use jolt_host::{JoltProgramSource, Program};
 use jolt_inlines_sha2 as _;
 use jolt_openings::CommitmentScheme;
@@ -35,6 +37,10 @@ use jolt_prover::{
     },
     JoltBackend, ProverConfig,
 };
+use jolt_verifier::preprocessing::{
+    CommittedProgramPreprocessing, JoltVerifierPreprocessing, ProgramPreprocessing,
+};
+use jolt_verifier::JoltProof;
 use jolt_witness::{JoltVmWitnessConfig, JoltVmWitnessInputs, TraceBackend};
 use serde::Serialize;
 use tracer::execution_backend::TracerBackend;
@@ -70,6 +76,13 @@ enum Command {
         pair: PathBuf,
         #[arg(long)]
         setup_log: u32,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Export setup-prefix commitments for native replay of an offloaded pair.
+    ExportSetup {
+        #[arg(long)]
+        pair: PathBuf,
         #[arg(long)]
         output: PathBuf,
     },
@@ -202,7 +215,7 @@ fn prove(
     trace: TraceOutput,
     config: &ProverConfig,
     preprocessing: &AkitaProverPreprocessing,
-) -> Result<InnerProof> {
+) -> Result<(JoltProof<AkitaScheme, Vc>, JoltDevice)> {
     let io = trace.device.clone();
     let witness = TraceBackend::new(
         JoltVmWitnessConfig::new(
@@ -225,7 +238,36 @@ fn prove(
         None,
         &io,
     )?;
-    Ok(InnerProof { proof, io })
+    Ok((proof, io))
+}
+
+fn into_verifier_proof(proof: JoltProof<AkitaScheme, Vc>) -> Result<Proof> {
+    let bytes = bincode::serde::encode_to_vec(proof, bincode::config::standard())?;
+    Ok(decode_exact(&bytes)?)
+}
+
+fn into_verifier_preprocessing(
+    preprocessing: JoltVerifierPreprocessing<AkitaScheme, Vc>,
+) -> Preprocessing {
+    let program = match preprocessing.program {
+        ProgramPreprocessing::Full(program) => ProgramPreprocessing::Full(program),
+        ProgramPreprocessing::Committed(program) => {
+            ProgramPreprocessing::Committed(CommittedProgramPreprocessing {
+                meta: program.meta,
+                memory_layout: program.memory_layout,
+                max_padded_trace_length: program.max_padded_trace_length,
+                program_image_commitment: program.program_image_commitment,
+                bytecode_commitment: program.bytecode_commitment,
+                trace_order: program.trace_order,
+            })
+        }
+    };
+    Preprocessing {
+        program,
+        preprocessing_digest: preprocessing.preprocessing_digest,
+        pcs_setup: preprocessing.pcs_setup,
+        vc_setup: preprocessing.vc_setup,
+    }
 }
 
 fn save<T: Serialize>(path: &Path, value: &T) -> Result<()> {
@@ -296,7 +338,7 @@ fn generate(
             let domain_len = prepared.pcs_setup.required_setup_domain_len()?;
             prepared.pcs_setup = prepared.pcs_setup.with_setup_domain(domain_len)?;
             prepared.verifier.pcs_setup = AkitaScheme::verifier_setup(&prepared.pcs_setup);
-            _verifier_resources = Some(AkitaVerifierResources::prepare([Ok(prepared
+            _verifier_resources = Some(prepare_verifier_resources([Ok(prepared
                 .verifier
                 .pcs_setup
                 .clone())])?);
@@ -305,12 +347,12 @@ fn generate(
         let prepared = preprocessing.as_ref().ok_or("missing preprocessing")?;
         let planning_seconds = planning_started.elapsed().as_secs_f64();
         let prove_started = Instant::now();
-        let inner = prove(&program, trace, &config, prepared)?;
+        let (proof, io) = prove(&program, trace, &config, prepared)?;
         let prover_seconds = prove_started.elapsed().as_secs_f64();
         let offloads = prepared
             .verifier
             .pcs_setup
-            .setup_offloads(&inner.proof.joint_opening_proof)?;
+            .setup_offloads(&proof.joint_opening_proof)?;
         if offloads.is_empty() == offload {
             return Err(format!(
                 "wrong CPU inner setup policy: offload={offload}, slots={offloads:?}"
@@ -322,8 +364,8 @@ fn generate(
             let verify_started = Instant::now();
             jolt_verifier::verify::<AkitaField, AkitaScheme, Vc, AkitaVerifierTranscript<'_>>(
                 &prepared.verifier,
-                &inner.io,
-                &inner.proof,
+                &io,
+                &proof,
                 None,
             )?;
             checks.push(verify_started.elapsed().as_secs_f64());
@@ -335,12 +377,15 @@ fn generate(
         println!("inner timing {measurement}");
         measurements.push(measurement);
         println!("inner seed={seed} verify OK");
-        proofs.push(inner);
+        proofs.push(InnerProof {
+            proof: into_verifier_proof(proof)?,
+            io,
+        });
     }
     let prepared = preprocessing.ok_or("missing preprocessing")?;
     let domain_len = prepared.pcs_setup.required_setup_domain_len()?;
     let mut pair = ProofPair {
-        preprocessing: prepared.verifier,
+        preprocessing: into_verifier_preprocessing(prepared.verifier),
         inner: proofs.try_into().map_err(|_| "expected two proofs")?,
         setup_field_len: domain_len,
         answers: Vec::new(),
@@ -453,8 +498,16 @@ fn run() -> Result<()> {
                 return Err("rebind requires a larger setup prefix".into());
             }
             pair.setup_field_len = domain_len;
+            let _resources =
+                prepare_verifier_resources([Ok(pair.preprocessing.pcs_setup.clone())])?;
             let _statement = replay(&pair)?;
             save(&output, &pair)
+        }
+        Command::ExportSetup { pair, output } => {
+            let pair: ProofPair = decode_exact(&fs::read(pair)?)?;
+            let resources = prepare_verifier_resources([Ok(pair.preprocessing.pcs_setup)])?;
+            fs::write(output, resources.prepared_prefix_bytes()?)?;
+            Ok(())
         }
         Command::Trace {
             pair,
@@ -463,6 +516,8 @@ fn run() -> Result<()> {
         } => {
             let bytes = fs::read(pair)?;
             let pair: ProofPair = decode_exact(&bytes)?;
+            let _resources =
+                prepare_verifier_resources([Ok(pair.preprocessing.pcs_setup.clone())])?;
             let statement = replay(&pair)?;
             let material = report.with_extension("material");
             fs::create_dir_all(&material)?;

@@ -6,7 +6,7 @@ use jolt_claims::protocols::jolt::{
 use jolt_claims::OutputClaims;
 use jolt_crypto::VectorCommitment;
 use jolt_field::JoltField;
-use jolt_openings::CommitmentScheme;
+use jolt_openings::VerifierCommitmentScheme;
 use jolt_transcript::{FieldTranscript, PrivateChannel};
 
 #[cfg(not(feature = "akita"))]
@@ -84,7 +84,7 @@ pub fn verify<PCS, VC, T, ZkProof>(
     stage6a: &Stage6aOutput<PCS::Field, VC::Output>,
 ) -> Result<Stage6bOutput<PCS::Field, VC::Output>, VerifierError>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
     T: FieldTranscript<PCS::Field>,
 {

@@ -6,7 +6,7 @@
 
 use crate::support::{f, layout, polynomial, setup_for};
 use jolt_akita::{AkitaChunkProfile, AkitaScheduleArtifacts, AkitaScheme, AkitaSetupParams};
-use jolt_openings::{CommitmentScheme, OpeningsError};
+use jolt_openings::{CommitmentScheme, OpeningsError, VerifierCommitmentScheme};
 use jolt_poly::Polynomial;
 use jolt_transcript::{prover_transcript, Blake2b512};
 
