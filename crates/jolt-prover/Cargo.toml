@@ -8,6 +8,10 @@ repository = "https://github.com/a16z/jolt"
 keywords = ["SNARK", "zkvm", "prover"]
 categories = ["cryptography"]
 
+[package.metadata.cargo-machete]
+# Direct dep required so Cargo passes DEP_MIMALLOC_INCLUDE_DIR to build.rs.
+ignored = ["libmimalloc-sys"]
+
 [lints]
 workspace = true
 
@@ -58,6 +62,15 @@ akita = [
   # flip with it (inert while field-inline is off; the tracer forward is the
   # same weak edge the field-inline feature uses).
   "tracer?/fp128-field-inline",
+]
+# Apple GPU commitment and PIOP kernels for the Akita protocol. The proof
+# shape and transcript are identical to the `akita` feature.
+metal = [
+  "akita",
+  "jolt-akita/metal",
+  "jolt-kernels/metal",
+  "dep:mimalloc",
+  "dep:libmimalloc-sys",
 ]
 # Compile-time ZK mode: committed sumcheck recorders, hiding witness
 # commitments and stage-8 opening, and the BlindFold tail. One compiled
@@ -151,6 +164,10 @@ postcard = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["std"], optional = true }
 tracer = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+mimalloc = { version = "0.1", optional = true, default-features = false }
+libmimalloc-sys = { version = "0.1", optional = true, default-features = false }
 
 [dev-dependencies]
 bincode.workspace = true
