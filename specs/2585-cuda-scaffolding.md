@@ -1,11 +1,11 @@
 # Spec: CUDA Backend Scaffolding
 
-| Field       | Value                          |
-|-------------|--------------------------------|
-| Author(s)   | Michael Zhu                    |
-| Created     | 2026-12-10                     |
-| Status      | proposed                       |
-| PR          |                                |
+| Field       | Value                                           |
+|-------------|-------------------------------------------------|
+| Author(s)   | Michael Zhu                                     |
+| Created     | 2026-12-10                                      |
+| Status      | proposed                                        |
+| PR          | [#2585](https://github.com/a16z/jolt/pull/2585) |
 
 ## Summary
 
