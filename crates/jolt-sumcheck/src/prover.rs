@@ -71,6 +71,12 @@ pub trait ProveRounds<F: Field, Err = SumcheckError<F>> {
         RoundExecutionDomain::Host
     }
 
+    /// A handle to this member that a scheduler may move to another thread.
+    /// Execution domain alone does not make a member transferable.
+    fn as_send(&mut self) -> Option<&mut (dyn ProveRounds<F, Err> + Send)> {
+        None
+    }
+
     /// Bind `bind` — the member's previous active round's challenge (`None`
     /// on its first active round) — then compute the round polynomial for
     /// member-local `round`. `previous_claim` is the member's own running
@@ -110,6 +116,18 @@ pub struct MemberRound<'a, F: Field, Err = SumcheckError<F>> {
 }
 
 impl<F: Field, Err> MemberRound<'_, F, Err> {
+    /// Borrow just the round invocation and its output slot for another
+    /// thread, if the member supplied a transferable handle.
+    pub fn sendable(&mut self) -> Option<impl FnOnce() -> Result<(), Err> + Send + '_> {
+        let member = self.member.as_send()?;
+        let (bind, round, claim) = (self.bind, self.local_round, self.claim);
+        let message = &mut self.message;
+        Some(move || {
+            *message = Some(member.prove_round(bind, round, claim)?);
+            Ok(())
+        })
+    }
+
     pub fn run(&mut self) -> Result<(), Err> {
         self.message = Some(
             self.member

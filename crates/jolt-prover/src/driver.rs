@@ -40,6 +40,7 @@ use jolt_verifier::stages::relations::{
     SumcheckOutputClaims, SumcheckOutputPoints,
 };
 use jolt_verifier::VerifierError;
+use tracing::Span;
 
 use crate::ProverError;
 
@@ -141,9 +142,9 @@ pub struct SpannedRounds<K, SR, SF> {
 impl<F, Err, K, SR, SF> ProveRounds<F, Err> for SpannedRounds<Box<K>, SR, SF>
 where
     F: JoltField,
-    K: ProveRounds<F, Err> + ?Sized,
-    SR: Fn() -> tracing::Span,
-    SF: Fn() -> tracing::Span,
+    K: ProveRounds<F, Err> + Send + ?Sized,
+    SR: Fn() -> Span + Send,
+    SF: Fn() -> Span + Send,
 {
     fn num_rounds(&self) -> usize {
         self.inner.num_rounds()
@@ -151,6 +152,10 @@ where
 
     fn execution_domain(&self) -> RoundExecutionDomain {
         self.inner.execution_domain()
+    }
+
+    fn as_send(&mut self) -> Option<&mut (dyn ProveRounds<F, Err> + Send)> {
+        Some(self)
     }
 
     fn prove_round(
