@@ -352,7 +352,7 @@ impl<F: JoltField> StreamingInstructionInputKernel<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for StreamingInstructionInputKernel<F> {
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for StreamingInstructionInputKernel<F> {
     fn num_rounds(&self) -> usize {
         match &self.phase {
             Phase::Streamed(streamed) => streamed.challenges.total(),
@@ -365,15 +365,15 @@ impl<F: JoltField> ProveRounds<F> for StreamingInstructionInputKernel<F> {
         bind: Option<F>,
         round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
             self.bind(challenge)?;
         }
-        self.message(round, previous_claim)
+        Ok(self.message(round, previous_claim)?)
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
-        self.bind(bind)
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
+        Ok(self.bind(bind)?)
     }
 }
 

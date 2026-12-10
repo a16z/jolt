@@ -1,15 +1,37 @@
 use std::ops::Index;
 
 /// A logical table retaining one representative of its constant suffix.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 pub(crate) struct ConstantSuffix<T> {
     representatives: Vec<T>,
     len: usize,
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    on_drop: Option<fn(Vec<T>)>,
+}
+
+impl<T: Clone> Clone for ConstantSuffix<T> {
+    fn clone(&self) -> Self {
+        Self {
+            representatives: self.representatives.clone(),
+            len: self.len,
+            on_drop: None,
+        }
+    }
+}
+
+impl<T> Drop for ConstantSuffix<T> {
+    fn drop(&mut self) {
+        if let Some(return_vec) = self.on_drop.take() {
+            let mut vec = std::mem::take(&mut self.representatives);
+            vec.clear();
+            return_vec(vec);
+        }
+    }
 }
 
 impl<T: PartialEq> ConstantSuffix<T> {
-    pub(crate) fn new(mut representatives: Vec<T>, len: usize) -> Self {
+    fn build(mut representatives: Vec<T>, len: usize, on_drop: Option<fn(Vec<T>)>) -> Self {
         assert!(representatives.len() <= len);
         assert_eq!(representatives.is_empty(), len == 0);
         if let Some(last) = representatives.last() {
@@ -18,12 +40,24 @@ impl<T: PartialEq> ConstantSuffix<T> {
                 .rposition(|row| row != last)
                 .map_or(0, |i| i + 1);
             representatives.truncate(prefix + 1);
-            representatives.shrink_to_fit();
+            if on_drop.is_none() {
+                representatives.shrink_to_fit();
+            }
         }
         Self {
             representatives,
             len,
+            on_drop,
         }
+    }
+
+    pub(crate) fn new(representatives: Vec<T>, len: usize) -> Self {
+        Self::build(representatives, len, None)
+    }
+
+    /// Retains backing capacity and returns the cleared vector to `on_drop` for reuse.
+    pub(crate) fn new_pooled(representatives: Vec<T>, len: usize, on_drop: fn(Vec<T>)) -> Self {
+        Self::build(representatives, len, Some(on_drop))
     }
 }
 
@@ -58,5 +92,46 @@ impl<T> Index<usize> for ConstantSuffix<T> {
         }
         assert!(index < self.len);
         &self.representatives[self.prefix_len()]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Mutex, PoisonError};
+
+    use super::*;
+
+    #[test]
+    fn pooled_constant_suffix_retains_capacity_and_returns_once_on_drop() {
+        static RETURNED: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
+        let lock = || RETURNED.lock().unwrap_or_else(PoisonError::into_inner);
+        fn recycle(vec: Vec<u64>) {
+            RETURNED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(vec);
+        }
+
+        lock().clear();
+        let mut backing = Vec::with_capacity(64);
+        backing.extend([1u64, 2, 9, 9, 9]);
+        let ptr = backing.as_ptr();
+        let suffix = ConstantSuffix::new_pooled(backing, 16, recycle);
+        assert_eq!((suffix.prefix_len(), suffix[0], suffix[15]), (2, 1, 9));
+
+        drop(suffix.clone());
+        assert_eq!(lock().len(), 0);
+
+        drop(suffix);
+        let returned = lock();
+        assert_eq!(returned.len(), 1);
+        assert_eq!(
+            (
+                returned[0].len(),
+                returned[0].capacity(),
+                returned[0].as_ptr()
+            ),
+            (0, 64, ptr)
+        );
     }
 }

@@ -22,9 +22,9 @@
 use std::sync::Arc;
 
 use jolt_claims::protocols::jolt::{JoltDerivedId, RamRaClaimReductionPublic};
-use jolt_field::JoltField;
+use jolt_field::{Accumulator, JoltField};
 use jolt_poly::{EqPolynomial, UnivariatePoly};
-use jolt_sumcheck::{ProveRounds, SumcheckError};
+use jolt_sumcheck::ProveRounds;
 #[cfg(feature = "parallel")]
 use jolt_utils::unsafe_allocate_zero_vec;
 use jolt_verifier::stages::relations::{
@@ -82,6 +82,42 @@ impl<F: JoltField> PrepareKernel<F, RamRaClaimReduction<F>> for StreamingRamRaCl
     }
 }
 
+/// The reduction's checked geometry and input points, owned so the table
+/// construction can leave the preparing thread.
+struct ReductionInputs<F> {
+    log_t: usize,
+    ram_log_k: usize,
+    /// The RAF, read-write, and value-check input points.
+    points: [Vec<F>; TERMS],
+    gamma: F,
+}
+
+impl<F: JoltField> ReductionInputs<F> {
+    fn checked(
+        inputs: &ProverInputs<'_, F, RamRaClaimReduction<F>>,
+    ) -> Result<Self, KernelError<F>> {
+        let relation = inputs.relation;
+        let log_t = relation.trace_dimensions().log_t();
+        let ram_log_k = relation.ram_log_k();
+        let points = [
+            inputs.points.raf().to_vec(),
+            inputs.points.read_write().to_vec(),
+            inputs.points.val_check().to_vec(),
+        ];
+        if points.iter().any(|point| point.len() != ram_log_k + log_t) {
+            return Err(KernelError::InvariantViolation {
+                reason: "RAM RA claim-reduction input point has the wrong variable count",
+            });
+        }
+        Ok(Self {
+            log_t,
+            ram_log_k,
+            points,
+            gamma: inputs.challenges.gamma,
+        })
+    }
+}
+
 impl<F: JoltField> RaReductionKernel<F> {
     /// The reduction kernel over the accesses `accesses(log_T, log_K)` serves,
     /// after the input points' geometry checks.
@@ -89,38 +125,31 @@ impl<F: JoltField> RaReductionKernel<F> {
         inputs: ProverInputs<'_, F, RamRaClaimReduction<F>>,
         accesses: impl FnOnce(usize, usize) -> Result<RamAccesses, KernelError<F>>,
     ) -> Result<Box<dyn SumcheckKernel<F, Relation = RamRaClaimReduction<F>>>, KernelError<F>> {
-        let relation = inputs.relation;
-        let log_t = relation.trace_dimensions().log_t();
-        let ram_log_k = relation.ram_log_k();
-        let input_points = inputs.points;
-        let expected_len = ram_log_k + log_t;
-        for point in [
-            input_points.raf(),
-            input_points.read_write(),
-            input_points.val_check(),
-        ] {
-            if point.len() != expected_len {
-                return Err(KernelError::InvariantViolation {
-                    reason: "RAM RA claim-reduction input point has the wrong variable count",
-                });
-            }
-        }
+        let inputs = ReductionInputs::checked(&inputs)?;
+        let accesses = accesses(inputs.log_t, inputs.ram_log_k)?;
+        Ok(Box::new(Self::build(&inputs, accesses)))
+    }
+
+    fn build(inputs: &ReductionInputs<F>, accesses: RamAccesses) -> Self {
+        let ReductionInputs {
+            log_t,
+            ram_log_k,
+            ref points,
+            gamma,
+        } = *inputs;
         // The shared address prefix (the relation's `derive_opening_points`
         // hard-checks that all three inputs agree on it).
-        let r_address = &input_points.read_write()[..ram_log_k];
-
-        let accesses = accesses(log_t, ram_log_k)?;
+        let r_address = &points[1][..ram_log_k];
         let eq_address = eq_table(r_address);
 
-        let gamma = inputs.challenges.gamma;
         let gamma_powers = [F::one(), gamma, gamma * gamma];
 
         let prefix_bits = log_t / 2;
         let suffix_bits = log_t - prefix_bits;
         let cycle_points: [&[F]; TERMS] = [
-            &input_points.raf()[ram_log_k..],
-            &input_points.read_write()[ram_log_k..],
-            &input_points.val_check()[ram_log_k..],
+            &points[0][ram_log_k..],
+            &points[1][ram_log_k..],
+            &points[2][ram_log_k..],
         ];
         let eq_hi = cycle_points.map(|r| eq_table(&r[..suffix_bits]));
 
@@ -142,12 +171,12 @@ impl<F: JoltField> RaReductionKernel<F> {
             }
         };
 
-        Ok(Box::new(RaReductionKernel {
+        RaReductionKernel {
             progress: RoundProgress::new(log_t),
             prefix_bits,
             gamma_powers,
             phase,
-        }))
+        }
     }
 }
 
@@ -278,14 +307,102 @@ fn build_q_tables<F: JoltField>(
     prefix_bits: usize,
 ) -> [Vec<F>; TERMS] {
     let prefix_size = 1usize << prefix_bits;
-    accesses.scatter(prefix_size, |q: &mut [Vec<F>; TERMS], c, address| {
-        let c_lo = c & (prefix_size - 1);
-        let c_hi = c >> prefix_bits;
-        let h_c = eq_address[address];
-        for x in 0..TERMS {
-            q[x][c_lo] += h_c * eq_hi[x][c_hi];
+    match accesses {
+        RamAccesses::Column(addresses) => {
+            build_q_tables_column(addresses.prefix(), eq_address, eq_hi, prefix_size)
         }
-    })
+        RamAccesses::Events(_) => {
+            accesses.scatter(prefix_size, |q: &mut [Vec<F>; TERMS], c, address| {
+                let c_lo = c & (prefix_size - 1);
+                let c_hi = c >> prefix_bits;
+                let h_c = eq_address[address];
+                for x in 0..TERMS {
+                    q[x][c_lo] += h_c * eq_hi[x][c_hi];
+                }
+            })
+        }
+    }
+}
+
+fn build_q_tables_column<F: JoltField>(
+    prefix: &[u32],
+    eq_address: &[F],
+    eq_hi: &[Vec<F>; TERMS],
+    prefix_size: usize,
+) -> [Vec<F>; TERMS] {
+    debug_assert!(eq_address.len().is_power_of_two());
+    let mask = eq_address.len() - 1;
+    let accumulate_block = |acc: &mut [[F::Accumulator; TERMS]], c_hi: usize, chunk: &[u32]| {
+        let e = [eq_hi[0][c_hi], eq_hi[1][c_hi], eq_hi[2][c_hi]];
+        let mut add = |idx: usize, address: u32| {
+            if address != NO_ACCESS {
+                let h = eq_address[(address as usize) & mask];
+                let slot = &mut acc[idx];
+                for x in 0..TERMS {
+                    slot[x].fmadd(h, e[x]);
+                }
+            }
+        };
+        let (quads, rem) = chunk.as_chunks::<4>();
+        for (q, quad) in quads.iter().enumerate() {
+            if (quad[0] & quad[1] & quad[2] & quad[3]) != NO_ACCESS {
+                for (lane, &address) in quad.iter().enumerate() {
+                    add(4 * q + lane, address);
+                }
+            }
+        }
+        let rem_base = quads.len() * 4;
+        for (offset, &address) in rem.iter().enumerate() {
+            add(rem_base + offset, address);
+        }
+    };
+    let reduce_acc = |acc: Vec<[F::Accumulator; TERMS]>| -> [Vec<F>; TERMS] {
+        let mut tables: [Vec<F>; TERMS] = core::array::from_fn(|_| Vec::with_capacity(prefix_size));
+        for slot in acc {
+            for x in 0..TERMS {
+                tables[x].push(slot[x].reduce());
+            }
+        }
+        tables
+    };
+
+    #[cfg(feature = "parallel")]
+    {
+        const BLOCKS_PER_TASK: usize = 32;
+        prefix
+            .par_chunks(BLOCKS_PER_TASK * prefix_size)
+            .enumerate()
+            .fold(
+                || vec![[F::Accumulator::default(); TERMS]; prefix_size],
+                |mut acc, (task_idx, big_chunk)| {
+                    let hi_base = task_idx * BLOCKS_PER_TASK;
+                    for (local_hi, chunk) in big_chunk.chunks(prefix_size).enumerate() {
+                        accumulate_block(&mut acc, hi_base + local_hi, chunk);
+                    }
+                    acc
+                },
+            )
+            .map(reduce_acc)
+            .reduce(
+                || core::array::from_fn(|_| unsafe_allocate_zero_vec(prefix_size)),
+                |mut acc, tables| {
+                    for (acc_x, table) in acc.iter_mut().zip(&tables) {
+                        for (a, v) in acc_x.iter_mut().zip(table) {
+                            *a += *v;
+                        }
+                    }
+                    acc
+                },
+            )
+    }
+    #[cfg(not(feature = "parallel"))]
+    {
+        let mut acc = vec![[F::Accumulator::default(); TERMS]; prefix_size];
+        for (c_hi, chunk) in prefix.chunks(prefix_size).enumerate() {
+            accumulate_block(&mut acc, c_hi, chunk);
+        }
+        reduce_acc(acc)
+    }
 }
 
 fn gather_h_prime<F: JoltField>(
@@ -296,13 +413,61 @@ fn gather_h_prime<F: JoltField>(
     suffix_bits: usize,
 ) -> Vec<F> {
     let prefix_size = 1usize << prefix_bits;
-    let [h] = accesses.scatter(
-        1usize << suffix_bits,
-        |[h]: &mut [Vec<F>; 1], c, address| {
-            h[c >> prefix_bits] += eq_address[address] * eq_prefix[c & (prefix_size - 1)];
-        },
-    );
-    h
+    let suffix_size = 1usize << suffix_bits;
+    match accesses {
+        RamAccesses::Column(addresses) => {
+            debug_assert!(eq_address.len().is_power_of_two());
+            let mask = eq_address.len() - 1;
+            let prefix = addresses.prefix();
+            let active = prefix.len().div_ceil(prefix_size).min(suffix_size);
+            let mut h = vec![F::zero(); suffix_size];
+            let sum_chunk = |chunk: &[u32]| -> F {
+                let mut acc = F::Accumulator::default();
+                let mut add = |idx: usize, address: u32| {
+                    if address != NO_ACCESS {
+                        acc.fmadd(eq_address[(address as usize) & mask], eq_prefix[idx]);
+                    }
+                };
+                let (quads, rem) = chunk[..chunk.len().min(eq_prefix.len())].as_chunks::<4>();
+                for (q, quad) in quads.iter().enumerate() {
+                    if (quad[0] & quad[1] & quad[2] & quad[3]) != NO_ACCESS {
+                        for (lane, &address) in quad.iter().enumerate() {
+                            add(4 * q + lane, address);
+                        }
+                    }
+                }
+                let rem_base = quads.len() * 4;
+                for (offset, &address) in rem.iter().enumerate() {
+                    add(rem_base + offset, address);
+                }
+                acc.reduce()
+            };
+            #[cfg(feature = "parallel")]
+            {
+                const BLOCKS_PER_TASK: usize = 8;
+                h[..active]
+                    .par_chunks_mut(BLOCKS_PER_TASK)
+                    .zip(prefix.par_chunks(BLOCKS_PER_TASK * prefix_size))
+                    .for_each(|(slots, big_chunk)| {
+                        for (slot, chunk) in slots.iter_mut().zip(big_chunk.chunks(prefix_size)) {
+                            *slot = sum_chunk(chunk);
+                        }
+                    });
+            }
+            #[cfg(not(feature = "parallel"))]
+            h[..active]
+                .iter_mut()
+                .zip(prefix.chunks(prefix_size))
+                .for_each(|(slot, chunk)| *slot = sum_chunk(chunk));
+            h
+        }
+        RamAccesses::Events(_) => {
+            let [h] = accesses.scatter(suffix_size, |[h]: &mut [Vec<F>; 1], c, address| {
+                h[c >> prefix_bits] += eq_address[address] * eq_prefix[c & (prefix_size - 1)];
+            });
+            h
+        }
+    }
 }
 
 #[expect(
@@ -391,6 +556,9 @@ impl<F: JoltField> RaReductionKernel<F> {
         );
         let scales = core::array::from_fn(|x| EqPolynomial::<F>::mle(&r_cycle_lo[x], &r_prefix));
         self.phase = Phase::Suffix { h, eq_hi, scales };
+        if eq_address.len() >= (1 << 16) {
+            super::support::drop_on_dedicated_thread("ram-ra-claim-drop", (accesses, eq_address));
+        }
     }
 
     /// `[s(0), s(2)]` of the current round polynomial; `s(1)` comes from the
@@ -434,7 +602,7 @@ impl<F: JoltField> RaReductionKernel<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for RaReductionKernel<F> {
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for RaReductionKernel<F> {
     fn num_rounds(&self) -> usize {
         self.progress.total()
     }
@@ -444,7 +612,7 @@ impl<F: JoltField> ProveRounds<F> for RaReductionKernel<F> {
         bind: Option<F>,
         _round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
             self.bind(challenge);
         }
@@ -454,7 +622,7 @@ impl<F: JoltField> ProveRounds<F> for RaReductionKernel<F> {
         ))
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
         self.bind(bind);
         Ok(())
     }

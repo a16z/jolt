@@ -105,6 +105,9 @@ pub enum ProverError<F: JoltField> {
 /// the same failure under two names depending on path.
 impl<F: JoltField> From<SumcheckKernelError<F>> for ProverError<F> {
     fn from(error: SumcheckKernelError<F>) -> Self {
-        Self::Kernel(error.into())
+        match error {
+            SumcheckKernelError::Sumcheck(error) => Self::Sumcheck(error),
+            other => Self::Kernel(other.into()),
+        }
     }
 }

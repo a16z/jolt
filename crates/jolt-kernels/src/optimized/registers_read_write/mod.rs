@@ -18,7 +18,7 @@ use jolt_claims::protocols::jolt::geometry::dimensions::REGISTER_ADDRESS_BITS;
 use jolt_claims::protocols::jolt::{JoltDerivedId, ReadWriteDimensions, RegistersReadWritePublic};
 use jolt_field::{Accumulator, JoltField};
 use jolt_poly::{BindingOrder, GruenSplitEqPolynomial, UnivariatePoly};
-use jolt_sumcheck::{ProveRounds, SumcheckError};
+use jolt_sumcheck::ProveRounds;
 use jolt_verifier::stages::relations::{
     ConcreteSumcheckChallenges, SumcheckInputClaims, SumcheckInputPoints, SumcheckOutputPoints,
 };
@@ -221,7 +221,7 @@ impl<F: JoltField> ReadWriteKernel<F> {
         &mut self,
         round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         let e_in = self.gruen.e_in_current();
         let e_out = self.gruen.e_out_current();
         let r = self.challenges.as_slice();
@@ -246,18 +246,18 @@ impl<F: JoltField> ReadWriteKernel<F> {
                     CycleSource::Streamed { state, rows } => state
                         .q_at_one(rows, e_in, e_out, r)
                         .unwrap_or_else(|error| {
-                            failure = Some(error);
+                            failure = Some(error.into());
                             F::zero()
                         }),
                 },
             );
         match failure {
             Some(error) => Err(error),
-            None => message,
+            None => Ok(message?),
         }
     }
 
-    fn bind(&mut self, r: F) -> Result<(), SumcheckError<F>> {
+    fn bind(&mut self, r: F) -> Result<(), SumcheckKernelError<F>> {
         let round = self.challenges.bound();
         let mut layout_transitioned = false;
         if self.challenges.bound() < self.dimensions.log_t() {
@@ -359,7 +359,7 @@ impl<F: JoltField> ReadWriteKernel<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for ReadWriteKernel<F> {
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for ReadWriteKernel<F> {
     fn num_rounds(&self) -> usize {
         self.dimensions.read_write_rounds()
     }
@@ -369,18 +369,18 @@ impl<F: JoltField> ProveRounds<F> for ReadWriteKernel<F> {
         bind: Option<F>,
         round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
             self.bind(challenge)?;
         }
         if self.challenges.bound() < self.dimensions.log_t() {
             self.cycle_round_message(round, previous_claim)
         } else {
-            self.address.round_message(round, previous_claim)
+            Ok(self.address.round_message(round, previous_claim)?)
         }
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
         self.bind(bind)
     }
 }

@@ -23,6 +23,9 @@
 //! round-0 bind uses exactly sized destination allocations ([`exact_task_fill`]);
 //! later cycle binds work in place.
 
+#[cfg(test)]
+use std::ops::Range;
+
 use jolt_field::JoltField;
 use jolt_poly::{BindingOrder, Polynomial};
 #[cfg(feature = "parallel")]
@@ -352,32 +355,6 @@ pub(crate) struct CycleMajorMatrix<F> {
 }
 
 impl<F: JoltField> CycleMajorMatrix<F> {
-    /// Bind one cycle variable low-to-high: merge every adjacent row pair.
-    pub fn bind(&mut self, r: F) {
-        #[cfg(feature = "parallel")]
-        let bound: Vec<CycleMajorEntry<F>> = par_concat(
-            &self
-                .entries
-                .par_chunk_by(|a, b| a.row / 2 == b.row / 2)
-                .fold(Vec::new, |mut out, group| {
-                    let (even, odd) = split_row_pair(group);
-                    merge_bind_rows(even, odd, r, |entry| out.push(entry));
-                    out
-                })
-                .collect::<Vec<_>>(),
-        );
-        #[cfg(not(feature = "parallel"))]
-        let bound: Vec<CycleMajorEntry<F>> = {
-            let mut out = Vec::with_capacity(self.entries.len());
-            for group in self.entries.chunk_by(|a, b| a.row / 2 == b.row / 2) {
-                let (even, odd) = split_row_pair(group);
-                merge_bind_rows(even, odd, r, |entry| out.push(entry));
-            }
-            out
-        };
-        self.entries = bound;
-    }
-
     /// The quadratic factor `[q(0), q_∞]` of the phase-1 round message:
     /// `q(t) = Σ_pairs eq_head(pair) · Σ_cols ra(t)·[(1+γ)val(t)+(γ+γ²C)inc(t)+γ³]`,
     /// with `eq_head` supplied per pair index (the Gruen head weight) and
@@ -424,7 +401,7 @@ impl<F: JoltField> CycleMajorMatrix<F> {
         odd_rows_at_one(&self.entries, eq_head, |row| inc.value(row), batch, mask)
     }
 
-    /// [`Self::bind`] in place ([`bind_groups_in_place`]), without a second
+    /// Binds the matrix in place ([`bind_groups_in_place`]), without a second
     /// entry vector.
     pub fn bind_in_place(&mut self, r: F) -> Result<(), FillMismatch> {
         bind_groups_in_place(
@@ -1272,7 +1249,7 @@ impl<F: JoltField> AddressMajorMatrix<F> {
 /// One row of a [`SparseCycleColumn`] that may be nonzero.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-pub(crate) struct ColumnEntry<F> {
+struct ColumnEntry<F> {
     row: u32,
     value: F,
 }
@@ -1300,63 +1277,190 @@ pub(crate) struct SparseCycleColumn<F> {
 }
 
 impl<F: JoltField> SparseCycleColumn<F> {
-    /// The unbound `RamInc` column: each event's nonzero increment.
-    pub fn increments(log: &RamEventLog) -> Result<Self, FillMismatch> {
-        Self::from_events(
-            log,
-            |event| event.inc() != 0,
-            |event| F::from_i128(event.inc()),
-        )
+    /// Nonzero increments and the address projection over the same interval.
+    /// Only the projection needs a remapped address.
+    pub fn value_check_columns(events: &[RamEvent], eq_address: &[F]) -> (Self, Self) {
+        let (increments, addresses) = events.iter().fold((0, 0), |(inc, ra), event| {
+            (
+                inc + usize::from(event.pre_value != event.post_value),
+                ra + usize::from(event.address.is_some()),
+            )
+        });
+        let mut inc = Vec::with_capacity(increments);
+        let mut ra = Vec::with_capacity(addresses);
+        for event in events {
+            let delta = event.inc();
+            if delta != 0 {
+                inc.push(ColumnEntry {
+                    row: event.cycle,
+                    value: F::from_i128(delta),
+                });
+            }
+            if let Some(address) = event.address {
+                ra.push(ColumnEntry {
+                    row: event.cycle,
+                    value: eq_address[address as usize],
+                });
+            }
+        }
+        (Self { entries: inc }, Self { entries: ra })
     }
 
-    /// The unbound address-folded `ra(j) = eq(r_address, address(j))`:
-    /// `eq_address[address]` at every remapped access, zero-increment
-    /// accesses included; a store whose address remaps to no word has no
-    /// entry. `eq_address` spans the log's `ram_K` words, and the log checks
-    /// every address against them at collection.
-    pub fn folded_ra(log: &RamEventLog, eq_address: &[F]) -> Result<Self, FillMismatch> {
-        Self::from_events(
-            log,
-            |event| event.address.is_some(),
-            |event| {
-                event
-                    .address
-                    .map_or(F::zero(), |address| eq_address[address as usize])
-            },
-        )
-    }
+    /// Builds one tile's `(inc, ra)` columns directly from [`RamAccessColumns`]
+    /// over `range`, avoiding a transient full-trace `Vec<RamEvent>` when the
+    /// caller does not share a [`RamEventLog`]. Returns `None` when `range`
+    /// has neither nonzero increments nor remapped RAM accesses.
+    #[cfg(test)]
+    pub fn value_check_columns_from_range(
+        columns: &RamAccessColumns,
+        range: Range<usize>,
+        eq_address: &[F],
+    ) -> Option<(Self, Self)> {
+        let addresses = columns.addresses.prefix();
+        let pre = &columns.pre_values;
+        let post = &columns.post_values;
+        let addr_end = range.end.min(addresses.len());
+        let pre_end = range.end.min(pre.len());
+        let post_end = range.end.min(post.len());
 
-    fn from_events(
-        log: &RamEventLog,
-        keep: impl Fn(&RamEvent) -> bool + Sync,
-        value: impl Fn(&RamEvent) -> F + Sync,
-    ) -> Result<Self, FillMismatch> {
-        let entries = exact_task_fill(
-            &key_runs(log.events(), |event| event.cycle as usize),
-            |events| Ok(events.iter().filter(|event| keep(event)).count()),
-            |events, slots: &mut TaskSlots<'_, ColumnEntry<F>>| {
-                for event in events.iter().filter(|event| keep(event)) {
-                    slots.push(ColumnEntry {
-                        row: event.cycle,
-                        value: value(event),
+        let mut increments = 0usize;
+        let mut address_count = 0usize;
+        for cycle in range.clone() {
+            if cycle < addr_end && addresses[cycle] != NO_ACCESS {
+                address_count += 1;
+            }
+            let pre_v = if cycle < pre_end { pre[cycle] } else { 0 };
+            let post_v = if cycle < post_end { post[cycle] } else { 0 };
+            if pre_v != post_v {
+                increments += 1;
+            }
+        }
+        if increments == 0 && address_count == 0 {
+            return None;
+        }
+        let mut inc = Vec::with_capacity(increments);
+        let mut ra = Vec::with_capacity(address_count);
+        for cycle in range {
+            let pre_v = if cycle < pre_end { pre[cycle] } else { 0 };
+            let post_v = if cycle < post_end { post[cycle] } else { 0 };
+            if pre_v != post_v {
+                let delta = i128::from(post_v) - i128::from(pre_v);
+                inc.push(ColumnEntry {
+                    row: cycle as u32,
+                    value: F::from_i128(delta),
+                });
+            }
+            if cycle < addr_end {
+                let address = addresses[cycle];
+                if address != NO_ACCESS {
+                    ra.push(ColumnEntry {
+                        row: cycle as u32,
+                        value: eq_address[address as usize],
                     });
                 }
-                Ok(())
-            },
-            |mismatch| mismatch,
-        )?;
-        Ok(Self { entries })
+            }
+        }
+        Some((Self { entries: inc }, Self { entries: ra }))
     }
 
-    /// Runs of whole row pairs for one pass's tasks ([`key_runs`]).
-    pub fn pair_runs(&self) -> Vec<&[ColumnEntry<F>]> {
-        key_runs(&self.entries, |entry| entry.row as usize / 2)
+    pub fn pairs(&self) -> impl Iterator<Item = (usize, [F; 2])> + '_ {
+        self.entries.chunk_by(same_column_pair).map(column_pair)
     }
 
-    /// The row pairs of one [`Self::pair_runs`] run holding an entry, in pair
-    /// order: `(pair, [value(2·pair), value(2·pair + 1)])`.
-    pub fn run_pairs(run: &[ColumnEntry<F>]) -> impl Iterator<Item = (usize, [F; 2])> + '_ {
-        run.chunk_by(same_column_pair).map(column_pair)
+    /// Compacts the next row pair at `*read` into `entries[*write]` in place,
+    /// returning `(bound_row, bound_value)`. Always advances `*read` by 1 or 2
+    /// and `*write` by 1, so `*write <= *read` holds throughout.
+    #[inline]
+    fn bind_one_entry(
+        entries: &mut [ColumnEntry<F>],
+        read: &mut usize,
+        write: &mut usize,
+        r: F,
+        one_minus_r: F,
+    ) -> (u32, F) {
+        let first = entries[*read];
+        let bound_row = first.row / 2;
+        *read += 1;
+        let value = if first.row % 2 == 1 {
+            r * first.value
+        } else if let Some(odd) = entries.get(*read).filter(|odd| odd.row / 2 == bound_row) {
+            *read += 1;
+            first.value + r * (odd.value - first.value)
+        } else {
+            one_minus_r * first.value
+        };
+        entries[*write] = ColumnEntry {
+            row: bound_row,
+            value,
+        };
+        *write += 1;
+        (bound_row, value)
+    }
+
+    /// Compact a tile in place. At most two entries share a pair, so the
+    /// sources fit in locals and the next write cannot overlap an unread row.
+    pub fn bind_tile(&mut self, r: F, one_minus_r: F) {
+        let mut read = 0;
+        let mut write = 0;
+        while read < self.entries.len() {
+            let _ = Self::bind_one_entry(&mut self.entries, &mut read, &mut write, r, one_minus_r);
+        }
+        self.entries.truncate(write);
+    }
+
+    /// Binds one cycle variable in place on both `inc` and `ra` while emitting
+    /// each next-round `(pair, [inc_0, inc_1], [ra_0, ra_1])` where `inc` has
+    /// an entry, touching each column once with zero heap allocation.
+    pub fn bind_and_eval_tile(
+        inc: &mut Self,
+        ra: &mut Self,
+        r: F,
+        one_minus_r: F,
+        mut on_pair: impl FnMut(usize, [F; 2], [F; 2]),
+    ) {
+        let mut inc_r = 0;
+        let mut inc_w = 0;
+        let mut ra_r = 0;
+        let mut ra_w = 0;
+        let inc_len = inc.entries.len();
+        let ra_len = ra.entries.len();
+
+        while inc_r < inc_len {
+            let (b0, v0) =
+                Self::bind_one_entry(&mut inc.entries, &mut inc_r, &mut inc_w, r, one_minus_r);
+            let next_pair = b0 / 2;
+            let mut inc_pair = [F::zero(); 2];
+            inc_pair[(b0 & 1) as usize] = v0;
+            if (b0 & 1) == 0 && inc_r < inc_len && (inc.entries[inc_r].row / 2) == b0 + 1 {
+                let (_, v1) =
+                    Self::bind_one_entry(&mut inc.entries, &mut inc_r, &mut inc_w, r, one_minus_r);
+                inc_pair[1] = v1;
+            }
+
+            while ra_r < ra_len && (ra.entries[ra_r].row / 4) < next_pair {
+                let _ = Self::bind_one_entry(&mut ra.entries, &mut ra_r, &mut ra_w, r, one_minus_r);
+            }
+            let mut ra_pair = [F::zero(); 2];
+            while ra_r < ra_len && (ra.entries[ra_r].row / 4) == next_pair {
+                let (rb, rv) =
+                    Self::bind_one_entry(&mut ra.entries, &mut ra_r, &mut ra_w, r, one_minus_r);
+                ra_pair[(rb & 1) as usize] = rv;
+            }
+
+            on_pair(next_pair as usize, inc_pair, ra_pair);
+        }
+
+        while ra_r < ra_len {
+            let _ = Self::bind_one_entry(&mut ra.entries, &mut ra_r, &mut ra_w, r, one_minus_r);
+        }
+
+        inc.entries.truncate(inc_w);
+        ra.entries.truncate(ra_w);
+    }
+
+    /// Join tiles in cycle order while their row ranges are still disjoint.
+    pub fn append_tile(&mut self, other: &mut Self) {
+        self.entries.append(&mut other.entries);
     }
 
     /// Binds one cycle variable low-to-high in place, `lo + r·(hi − lo)` per
@@ -1378,6 +1482,7 @@ impl<F: JoltField> SparseCycleColumn<F> {
     /// The column's value once every cycle variable is bound; zero without
     /// an entry.
     pub fn bound_value(&self) -> F {
+        debug_assert!(self.entries.len() <= 1);
         debug_assert!(self.entries.iter().all(|entry| entry.row == 0));
         self.entries.first().map_or(F::zero(), |entry| entry.value)
     }
@@ -1445,6 +1550,7 @@ mod tests {
             )),
             pre_values: (0..CYCLES as u64).collect(),
             post_values: (1..=CYCLES as u64).collect(),
+            first_accesses: None,
         }
     }
 

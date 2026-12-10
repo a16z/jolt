@@ -32,7 +32,7 @@ use jolt_kernels::{
 };
 use jolt_poly::UnivariatePoly;
 use jolt_sumcheck::{
-    ProveRounds, RecordedSumcheck, RoundScheduler, SumcheckError, SumcheckRecorder,
+    ProveRounds, RecordedSumcheck, RoundExecutionDomain, RoundScheduler, SumcheckRecorder,
 };
 use jolt_transcript::{FieldTranscript, ProverTranscript};
 use jolt_verifier::stages::relations::{
@@ -68,7 +68,7 @@ pub trait StageProver<F: JoltField>: Sized {
     fn prove<B, Rec, T>(
         &self,
         kernels: &mut KernelContext<'_, F, B>,
-        scheduler: &mut dyn RoundScheduler<F>,
+        scheduler: &mut dyn RoundScheduler<F, SumcheckKernelError<F>>,
         inputs: &Self::InputClaims,
         input_points: &Self::InputPoints,
         challenges: &Self::Challenges,
@@ -138,10 +138,10 @@ pub struct SpannedRounds<K, SR, SF> {
     pub finish_span: SF,
 }
 
-impl<F, K, SR, SF> ProveRounds<F> for SpannedRounds<Box<K>, SR, SF>
+impl<F, Err, K, SR, SF> ProveRounds<F, Err> for SpannedRounds<Box<K>, SR, SF>
 where
     F: JoltField,
-    K: ProveRounds<F> + ?Sized,
+    K: ProveRounds<F, Err> + ?Sized,
     SR: Fn() -> tracing::Span,
     SF: Fn() -> tracing::Span,
 {
@@ -149,17 +149,21 @@ where
         self.inner.num_rounds()
     }
 
+    fn execution_domain(&self) -> RoundExecutionDomain {
+        self.inner.execution_domain()
+    }
+
     fn prove_round(
         &mut self,
         bind: Option<F>,
         round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, Err> {
         let _guard = (self.round_span)().entered();
         self.inner.prove_round(bind, round, previous_claim)
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
+    fn finish_rounds(&mut self, bind: F) -> Result<(), Err> {
         let _guard = (self.finish_span)().entered();
         self.inner.finish_rounds(bind)
     }
@@ -361,12 +365,16 @@ macro_rules! __stage_member {
         }
     };
     (round_slot required $member:ident) => {
-        ::core::option::Option::Some(&mut $member as &mut dyn ::jolt_sumcheck::ProveRounds<F>)
+        ::core::option::Option::Some(
+            &mut $member
+                as &mut dyn ::jolt_sumcheck::ProveRounds<F, ::jolt_kernels::SumcheckKernelError<F>>,
+        )
     };
     (round_slot optional $member:ident) => {
-        $member
-            .as_mut()
-            .map(|__kernel| __kernel as &mut dyn ::jolt_sumcheck::ProveRounds<F>)
+        $member.as_mut().map(|__kernel| {
+            __kernel
+                as &mut dyn ::jolt_sumcheck::ProveRounds<F, ::jolt_kernels::SumcheckKernelError<F>>
+        })
     };
     (validate required $member:ident, $self:expr, $input_points:expr, $output_points:expr, $challenges:expr) => {
         $member.inner.validate_derived_tables(
@@ -385,14 +393,17 @@ macro_rules! __stage_member {
             $challenges.$member.as_ref(),
         )?;
     };
-    (extract required $member:ident, $inputs:expr) => {
-        $member.inner.output_claims(&$inputs.$member)?
+    (extract required $member:ident, $relation:ident, $inputs:expr) => {
+        ::tracing::info_span!(concat!(stringify!($relation), "::output_claims"))
+            .in_scope(|| $member.inner.output_claims(&$inputs.$member))?
     };
-    (extract optional $member:ident, $inputs:expr) => {
-        $crate::driver::extract_optional(
-            $member.as_mut().map(|__kernel| &mut *__kernel.inner),
-            $inputs.$member.as_ref(),
-        )?
+    (extract optional $member:ident, $relation:ident, $inputs:expr) => {
+        ::tracing::info_span!(concat!(stringify!($relation), "::output_claims")).in_scope(|| {
+            $crate::driver::extract_optional(
+                $member.as_mut().map(|__kernel| &mut *__kernel.inner),
+                $inputs.$member.as_ref(),
+            )
+        })?
     };
     (park required $member:ident, $context:expr) => {
         $context.park_residue($member.inner);
@@ -466,7 +477,10 @@ macro_rules! impl_stage_prover {
             fn prove<B, Rec, T>(
                 &self,
                 kernels: &mut ::jolt_kernels::KernelContext<'_, F, B>,
-                scheduler: &mut dyn ::jolt_sumcheck::RoundScheduler<F>,
+                scheduler: &mut dyn ::jolt_sumcheck::RoundScheduler<
+                    F,
+                    ::jolt_kernels::SumcheckKernelError<F>,
+                >,
                 inputs: &Self::InputClaims,
                 input_points: &Self::InputPoints,
                 challenges: &Self::Challenges,
@@ -508,11 +522,15 @@ macro_rules! impl_stage_prover {
                     },
                 );
 
-                let mut __rounds: ::std::vec::Vec<&mut dyn ::jolt_sumcheck::ProveRounds<F>> =
-                    [$($crate::driver::__stage_member!(round_slot $presence $member),)+]
-                        .into_iter()
-                        .flatten()
-                        .collect();
+                let mut __rounds: ::std::vec::Vec<
+                    &mut dyn ::jolt_sumcheck::ProveRounds<
+                        F,
+                        ::jolt_kernels::SumcheckKernelError<F>,
+                    >,
+                > = [$($crate::driver::__stage_member!(round_slot $presence $member),)+]
+                    .into_iter()
+                    .flatten()
+                    .collect();
                 let __proved = ::jolt_sumcheck::prove_batch(
                     &__batch,
                     &mut __rounds,
@@ -528,7 +546,7 @@ macro_rules! impl_stage_prover {
                 );)+
 
                 let __output_claims = $output_claims {
-                    $($member: $crate::driver::__stage_member!(extract $presence $member, inputs),)+
+                    $($member: $crate::driver::__stage_member!(extract $presence $member, $relation, inputs),)+
                 };
                 $($crate::driver::__stage_member!(park $presence $member, kernels);)+
 

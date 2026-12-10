@@ -55,6 +55,7 @@ use jolt_claims::protocols::jolt::geometry::claim_reductions::bytecode::NUM_BYTE
 use jolt_claims::protocols::jolt::geometry::dimensions::{
     committed_address_chunks, REGISTER_ADDRESS_BITS,
 };
+
 use jolt_claims::protocols::jolt::JoltOpeningId;
 use jolt_claims::OutputClaims;
 use jolt_field::{Accumulator, JoltField};
@@ -63,7 +64,7 @@ use jolt_poly::bind_prefix_in_place;
 use jolt_poly::{
     EqPolynomial, IdentityPolynomial, MultilinearEvaluation, Polynomial, UnivariatePoly,
 };
-use jolt_sumcheck::{ProveRounds, SumcheckError};
+use jolt_sumcheck::ProveRounds;
 use jolt_verifier::stages::relations::{
     ConcreteSumcheck, SumcheckInputClaims, SumcheckOutputClaims,
 };
@@ -154,108 +155,6 @@ fn stage_pushforwards<F: JoltField, R>(
     const TILE_ADDRESSES: usize = 1024;
     const BATCH_ROWS: usize = 1 << 18;
     const FRAGMENT_ROWS: usize = 4096;
-
-    // Small domains avoid routing overhead. Their direct accumulators share a
-    // fixed per-call budget, so adding Rayon workers cannot multiply scratch
-    // without bound even when the whole domain fits in one direct tile.
-    const DIRECT_ADDRESSES: usize = 1 << 16;
-    const SCRATCH_BYTES: usize = 256 << 20;
-    let scratch_per_job = num_stages
-        .saturating_mul(addresses)
-        .saturating_mul(std::mem::size_of::<F>())
-        .saturating_mul(2)
-        .saturating_add(addresses)
-        .saturating_add(addresses.min(in_len) * std::mem::size_of::<usize>())
-        .saturating_add(
-            num_stages
-                .saturating_mul(2)
-                .saturating_mul(std::mem::size_of::<Vec<F>>()),
-        );
-    if addresses <= DIRECT_ADDRESSES && scratch_per_job <= SCRATCH_BYTES {
-        struct Tile<F> {
-            partial: Vec<Vec<F>>,
-            inner: Vec<Vec<F>>,
-            seen: Vec<bool>,
-            touched: Vec<usize>,
-        }
-        let tile = || Tile {
-            partial: (0..num_stages)
-                .map(|_| vec![F::zero(); addresses])
-                .collect(),
-            inner: (0..num_stages)
-                .map(|_| vec![F::zero(); addresses])
-                .collect(),
-            seen: vec![false; addresses],
-            touched: Vec::with_capacity(addresses.min(in_len)),
-        };
-        let accumulate = |mut tile: Tile<F>, hi: usize| -> Result<Tile<F>, WitnessError> {
-            for address in tile.touched.drain(..) {
-                for inner in &mut tile.inner {
-                    inner[address] = F::zero();
-                }
-                tile.seen[address] = false;
-            }
-            for lo in 0..in_len.min(prefix_len - hi * in_len) {
-                let row = row_at(hi * in_len + lo)?;
-                let address = pc(&row);
-                if !tile.seen[address] {
-                    tile.seen[address] = true;
-                    tile.touched.push(address);
-                }
-                let (base, weighted) = tile.inner.split_at_mut(base_stages);
-                for (inner, eq) in base.iter_mut().zip(&e_lo[..base_stages]) {
-                    inner[address] += eq[lo];
-                }
-                if !weighted.is_empty() {
-                    let weight = row_weight(&row);
-                    for (inner, eq) in weighted.iter_mut().zip(&e_lo[base_stages..]) {
-                        inner[address] += eq[lo] * weight;
-                    }
-                }
-            }
-            for &address in &tile.touched {
-                for ((partial, inner), eq) in tile.partial.iter_mut().zip(&tile.inner).zip(&e_hi) {
-                    partial[address] += inner[address] * eq[hi];
-                }
-            }
-            Ok(tile)
-        };
-        #[cfg(feature = "parallel")]
-        {
-            let merge = |mut left: Vec<Vec<F>>, right: Vec<Vec<F>>| {
-                for (left, right) in left.iter_mut().zip(right) {
-                    for (left, right) in left.iter_mut().zip(right) {
-                        *left += right;
-                    }
-                }
-                left
-            };
-            let out_len = prefix_len.div_ceil(in_len);
-            let jobs = rayon::current_num_threads()
-                .min(out_len.max(1))
-                .min(SCRATCH_BYTES / scratch_per_job);
-            let chunk = out_len.div_ceil(jobs).max(1);
-            return finish(
-                (0..out_len)
-                    .into_par_iter()
-                    .step_by(chunk)
-                    .map(|start| {
-                        (start..(start + chunk).min(out_len))
-                            .try_fold(tile(), accumulate)
-                            .map(|tile| tile.partial)
-                    })
-                    .try_reduce_with(|left, right| Ok(merge(left, right)))
-                    .transpose()?
-                    .unwrap_or_else(|| tile().partial),
-            );
-        }
-        #[cfg(not(feature = "parallel"))]
-        return finish(
-            (0..prefix_len.div_ceil(in_len))
-                .try_fold(tile(), accumulate)?
-                .partial,
-        );
-    }
 
     struct RoutedRow<F> {
         cycle: usize,
@@ -406,7 +305,14 @@ impl<F: JoltField> PrepareKernel<F, BytecodeReadRafAddressPhase<F>>
         let rows = InstructionCycleRow::shared_for_next_consumer(session, witness, cycles)?;
         let representatives = rows.representatives();
         let push_pc = InstructionCycleRow::bytecode_pc;
-        if representatives.iter().any(|row| push_pc(row) >= addresses) {
+
+        #[cfg(feature = "parallel")]
+        let out_of_domain = representatives
+            .par_iter()
+            .any(|row| push_pc(row) >= addresses);
+        #[cfg(not(feature = "parallel"))]
+        let out_of_domain = representatives.iter().any(|row| push_pc(row) >= addresses);
+        if out_of_domain {
             return Err(KernelError::InvariantViolation {
                 reason: "bytecode index outside the padded bytecode domain",
             });
@@ -767,7 +673,7 @@ impl<F: JoltField> AddressKernel<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for AddressKernel<F> {
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for AddressKernel<F> {
     fn num_rounds(&self) -> usize {
         self.progress.total()
     }
@@ -777,7 +683,7 @@ impl<F: JoltField> ProveRounds<F> for AddressKernel<F> {
         bind: Option<F>,
         _round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
             self.bind(challenge);
         }
@@ -792,7 +698,7 @@ impl<F: JoltField> ProveRounds<F> for AddressKernel<F> {
         Ok(round_poly_from_skipped_evals(&evals, previous_claim))
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
         self.bind(bind);
         Ok(())
     }
@@ -1287,6 +1193,18 @@ struct CycleKernel<F: JoltField> {
     output_openings: Vec<JoltOpeningId>,
 }
 impl<F: JoltField> CycleKernel<F> {
+    fn suffix_endpoints(&self, first_pair: usize, ra_tail: &[F]) -> (F, F) {
+        let (lo, hi) = self.combined.suffix_pair_sums(first_pair);
+        #[cfg(feature = "akita")]
+        let (lo, hi) = {
+            let (fused_lo, fused_hi) = self.fused_combined.suffix_pair_sums(first_pair);
+            let inc = self.rows.fused_inc_tail();
+            (lo + inc * fused_lo, hi + inc * fused_hi)
+        };
+        let ra = ra_tail.iter().copied().product::<F>();
+        (lo * ra, hi * ra)
+    }
+
     fn bind(&mut self, challenge: F) -> Result<(), WitnessError> {
         self.combined.bind(challenge);
         #[cfg(feature = "akita")]
@@ -1521,7 +1439,7 @@ impl<F: JoltField> CycleKernel<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for CycleKernel<F> {
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for CycleKernel<F> {
     fn num_rounds(&self) -> usize {
         self.progress.total()
     }
@@ -1531,7 +1449,7 @@ impl<F: JoltField> ProveRounds<F> for CycleKernel<F> {
         bind: Option<F>,
         _round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
             self.bind(challenge).map_err(rows_unavailable)?;
         }
@@ -1562,16 +1480,8 @@ impl<F: JoltField> ProveRounds<F> for CycleKernel<F> {
             ),
         };
 
-        let (tail_lo, tail_hi) = self.combined.suffix_pair_sums(half);
-        #[cfg(feature = "akita")]
-        let (tail_lo, tail_hi) = {
-            let (fused_lo, fused_hi) = self.fused_combined.suffix_pair_sums(half);
-            let inc = self.rows.fused_inc_tail();
-            (tail_lo + inc * fused_lo, tail_hi + inc * fused_hi)
-        };
-        let ra_tail: F = ra_tail.iter().copied().product();
-        let tail_lo = tail_lo * ra_tail;
-        let tail_step = (tail_hi * ra_tail) - tail_lo;
+        let (tail_lo, tail_hi) = self.suffix_endpoints(half, ra_tail);
+        let tail_step = tail_hi - tail_lo;
         for (slot, value) in evals.iter_mut().enumerate() {
             let t = if slot == 0 { 0 } else { slot + 1 };
             *value += tail_lo + F::from_u64(t as u64) * tail_step;
@@ -1579,8 +1489,8 @@ impl<F: JoltField> ProveRounds<F> for CycleKernel<F> {
         Ok(round_poly_from_skipped_evals(&evals, previous_claim))
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
-        self.bind(bind).map_err(rows_unavailable)
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
+        Ok(self.bind(bind).map_err(rows_unavailable)?)
     }
 }
 

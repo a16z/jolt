@@ -11,8 +11,31 @@ use jolt_claims::protocols::composed::r1cs::{
     },
     spartan_outer_opening_columns,
 };
-use jolt_field::{signed::S256, Accumulator as _, JoltField, WithAccumulator};
+use jolt_field::signed::S256;
+use jolt_field::{Accumulator as _, JoltField, WithAccumulator};
 use jolt_riscv::CircuitFlags;
+
+#[inline]
+fn fmadd_word<F: JoltField>(
+    sum: &mut <F as WithAccumulator>::SignedProductAccumulator,
+    weight: F,
+    magnitude: u128,
+    is_positive: bool,
+) {
+    if let Ok(magnitude) = u64::try_from(magnitude) {
+        sum.fmadd_signed_u64(weight, magnitude, is_positive);
+    } else if let Ok(value) = i128::try_from(magnitude) {
+        sum.fmadd_i128(weight, if is_positive { value } else { -value });
+    } else {
+        sum.fmadd_s256(
+            weight,
+            &S256::new(
+                [magnitude as u64, (magnitude >> 64) as u64, 0, 0],
+                is_positive,
+            ),
+        );
+    }
+}
 
 const FIRST_COLUMNS: [usize; 11] = [
     V_RAM_ADDRESS,
@@ -51,7 +74,6 @@ pub(super) struct PreparedBFolds<F: JoltField> {
     first: [F; 11],
     second_word: [F; 7],
     second_wide: [F; 4],
-    negative_wide: [F; 4],
     first_constant: [F; 2],
     second_constant: [F; 4],
 }
@@ -110,7 +132,6 @@ impl<F: JoltField> PreparedBFolds<F> {
         Ok(Self {
             first,
             second_word,
-            negative_wide: second_wide.map(|value| -value),
             second_wide,
             first_constant: [derived.bz_constant[0], derived.bz_constant[0] + first_d],
             second_constant: std::array::from_fn(|index| {
@@ -124,73 +145,181 @@ impl<F: JoltField> PreparedBFolds<F> {
     pub(super) fn fold(&self, row: &SpartanOuterRow) -> [F; 2] {
         let d = usize::from(row.circuit_flags[CircuitFlags::DoNotUpdateUnexpandedPC]);
         let c = usize::from(row.circuit_flags[CircuitFlags::IsCompressed]);
-        let first_values = [
-            row.ram_address.0,
-            row.ram_read_value.0,
-            row.ram_write_value.0,
-            row.rd_write_value.0,
-            row.rs2_value.0,
-            row.left_lookup_operand.0,
-            row.left_instruction_input.0,
-            row.lookup_output.0,
-            row.next_unexpanded_pc.0,
-            row.next_pc.0,
-            row.pc.0,
-        ];
         // Defer the u64 scalar products on both Fr and Fp128. Fr's general
         // accumulator would reduce each product separately.
         let mut first = <F as WithAccumulator>::SignedProductAccumulator::default();
         first.add(self.first_constant[d]);
-        for (&w, &v) in self.first.iter().zip(&first_values) {
+        for (&w, v) in self.first.iter().zip(first_words(row)) {
             if v != 0 {
                 first.fmadd_u64(w, v);
             }
         }
         let mut second = <F as WithAccumulator>::SignedProductAccumulator::default();
         second.add(self.second_constant[d + 2 * c]);
-        let second_word_values = [
-            row.ram_address.0,
-            row.rs1_value.0,
-            row.lookup_output.0,
-            row.left_instruction_input.0,
-            row.rd_write_value.0,
-            row.unexpanded_pc.0,
-            row.next_unexpanded_pc.0,
-        ];
-        for (&w, &v) in self.second_word.iter().zip(&second_word_values) {
+        for (&w, v) in self.second_word.iter().zip(second_words(row)) {
             if v != 0 {
                 second.fmadd_u64(w, v);
             }
         }
-        let [lo, hi] = row.product.0.magnitude_limbs();
-        let second_wide_values = [
-            (row.right_lookup_operand.0, false),
-            (
-                row.right_instruction_input.0.unsigned_abs(),
-                row.right_instruction_input.0 < 0,
-            ),
-            (
-                u128::from(lo) + (u128::from(hi) << 64),
-                !row.product.0.is_positive,
-            ),
-            (row.imm.0.unsigned_abs(), row.imm.0 < 0),
-        ];
-        for ((w_positive, w_negative), (v, negative)) in self
-            .second_wide
-            .iter()
-            .zip(&self.negative_wide)
-            .zip(second_wide_values)
-        {
-            if v == 0 {
-                continue;
-            }
-            let w = if negative { *w_negative } else { *w_positive };
-            if v <= u128::from(u64::MAX) {
-                second.fmadd_u64(w, v as u64);
-            } else {
-                second.fmadd_s256(w, &S256::new([v as u64, (v >> 64) as u64, 0, 0], true));
+        for (&w, (v, negative)) in self.second_wide.iter().zip(second_wides(row)) {
+            if v != 0 {
+                fmadd_word(&mut second, w, v, !negative);
             }
         }
         [first.reduce(), second.reduce()]
+    }
+}
+
+/// The row's values of `FIRST_COLUMNS`, in order.
+#[inline]
+fn first_words(row: &SpartanOuterRow) -> [u64; 11] {
+    [
+        row.ram_address.0,
+        row.ram_read_value.0,
+        row.ram_write_value.0,
+        row.rd_write_value.0,
+        row.rs2_value.0,
+        row.left_lookup_operand.0,
+        row.left_instruction_input.0,
+        row.lookup_output.0,
+        row.next_unexpanded_pc.0,
+        row.next_pc.0,
+        row.pc.0,
+    ]
+}
+
+/// The row's values of `SECOND_WORD_COLUMNS`, in order.
+#[inline]
+fn second_words(row: &SpartanOuterRow) -> [u64; 7] {
+    [
+        row.ram_address.0,
+        row.rs1_value.0,
+        row.lookup_output.0,
+        row.left_instruction_input.0,
+        row.rd_write_value.0,
+        row.unexpanded_pc.0,
+        row.next_unexpanded_pc.0,
+    ]
+}
+
+/// The row's values of `SECOND_WIDE_COLUMNS`, in order, as
+/// `(magnitude, is_negative)`.
+#[inline]
+fn second_wides(row: &SpartanOuterRow) -> [(u128, bool); 4] {
+    let [lo, hi] = row.product.0.magnitude_limbs();
+    [
+        (row.right_lookup_operand.0, false),
+        (
+            row.right_instruction_input.0.unsigned_abs(),
+            row.right_instruction_input.0 < 0,
+        ),
+        (
+            u128::from(lo) + (u128::from(hi) << 64),
+            !row.product.0.is_positive,
+        ),
+        (row.imm.0.unsigned_abs(), row.imm.0 < 0),
+    ]
+}
+
+/// The word columns either stream's B rows read: `FIRST_COLUMNS` and
+/// `SECOND_WORD_COLUMNS` with their five common columns listed once.
+const INPUT_WORD_COLUMNS: [usize; 13] = [
+    V_RAM_ADDRESS,
+    V_RAM_READ_VALUE,
+    V_RAM_WRITE_VALUE,
+    V_RD_WRITE_VALUE,
+    V_RS1_VALUE,
+    V_RS2_VALUE,
+    V_LEFT_LOOKUP_OPERAND,
+    V_LEFT_INSTRUCTION_INPUT,
+    V_LOOKUP_OUTPUT,
+    V_UNEXPANDED_PC,
+    V_NEXT_UNEXPANDED_PC,
+    V_NEXT_PC,
+    V_PC,
+];
+
+#[inline]
+fn input_words(row: &SpartanOuterRow) -> [u64; 13] {
+    [
+        row.ram_address.0,
+        row.ram_read_value.0,
+        row.ram_write_value.0,
+        row.rd_write_value.0,
+        row.rs1_value.0,
+        row.rs2_value.0,
+        row.left_lookup_operand.0,
+        row.left_instruction_input.0,
+        row.lookup_output.0,
+        row.unexpanded_pc.0,
+        row.next_unexpanded_pc.0,
+        row.next_pc.0,
+        row.pc.0,
+    ]
+}
+
+/// Weighted sums, over a set of rows, of every input the two streams' B rows
+/// read: what the uni-skip pass keeps per guard group in place of the B rows'
+/// own sums. One weight per row serves both streams, whose cycle weights
+/// differ by a constant factor.
+#[derive(Default)]
+pub(super) struct InputSums<F: JoltField> {
+    weight: <F as WithAccumulator>::SumAccumulator,
+    do_not_update: <F as WithAccumulator>::SumAccumulator,
+    is_compressed: <F as WithAccumulator>::SumAccumulator,
+    words: [<F as WithAccumulator>::SignedProductAccumulator; 13],
+    wides: [<F as WithAccumulator>::SignedProductAccumulator; 4],
+}
+
+impl<F: JoltField> InputSums<F> {
+    /// Whether the sums cover matrix column `column`.
+    pub(super) fn reads(column: usize) -> bool {
+        column == V_FLAG_DO_NOT_UPDATE_UNEXPANDED_PC
+            || column == V_FLAG_IS_COMPRESSED
+            || INPUT_WORD_COLUMNS.contains(&column)
+            || SECOND_WIDE_COLUMNS.contains(&column)
+    }
+
+    #[inline]
+    pub(super) fn add(&mut self, row: &SpartanOuterRow, weight: F) {
+        self.weight.add(weight);
+        if row.circuit_flags[CircuitFlags::DoNotUpdateUnexpandedPC] {
+            self.do_not_update.add(weight);
+        }
+        if row.circuit_flags[CircuitFlags::IsCompressed] {
+            self.is_compressed.add(weight);
+        }
+        for (sum, v) in self.words.iter_mut().zip(input_words(row)) {
+            if v != 0 {
+                sum.fmadd_u64(weight, v);
+            }
+        }
+        for (sum, (v, negative)) in self.wides.iter_mut().zip(second_wides(row)) {
+            if v != 0 {
+                fmadd_word(sum, weight, v, !negative);
+            }
+        }
+    }
+
+    /// The summed weight and each covered column's weighted sum.
+    pub(super) fn finish(self) -> (F, Vec<(usize, F)>) {
+        let mut sums = vec![
+            (
+                V_FLAG_DO_NOT_UPDATE_UNEXPANDED_PC,
+                self.do_not_update.reduce(),
+            ),
+            (V_FLAG_IS_COMPRESSED, self.is_compressed.reduce()),
+        ];
+        sums.extend(
+            INPUT_WORD_COLUMNS
+                .into_iter()
+                .zip(self.words.map(|sum| sum.reduce())),
+        );
+        sums.extend(
+            SECOND_WIDE_COLUMNS
+                .into_iter()
+                .zip(self.wides.map(|sum| sum.reduce())),
+        );
+        (self.weight.reduce(), sums)
     }
 }
