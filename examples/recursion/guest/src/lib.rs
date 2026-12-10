@@ -99,15 +99,9 @@ unsafe fn assume_static(bytes: &[u8]) -> &'static [u8] {
 }
 
 provable_with_config! {
-#[cfg(feature = "guest")]
-fn verify(bytes: &[u8]) -> u32 {
-    verify_records(bytes).unwrap_or(0)
-}
-}
-
-#[cfg(not(feature = "guest"))]
 pub fn verify(bytes: &[u8]) -> u32 {
     verify_records(bytes).unwrap_or(0)
+}
 }
 
 fn setup_result<T>(result: Result<T, RecordError>) -> Result<T, RecordError> {
