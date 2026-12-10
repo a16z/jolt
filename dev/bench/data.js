@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796933281526,
+  "lastUpdate": 1796937675951,
   "repoUrl": "https://github.com/a16z/jolt",
   "entries": {
     "Benchmarks": [
@@ -281050,6 +281050,270 @@ window.BENCHMARK_DATA = {
           {
             "name": "stdlib-mem",
             "value": 917940,
+            "unit": "KB",
+            "extra": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "8365992+moodlezoup@users.noreply.github.com",
+            "name": "Michael Zhu",
+            "username": "moodlezoup"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2b61c3e31a731622e943e4e4b01fdd1ced229408",
+          "message": "spec(cuda): CUDA backend scaffolding (#2585)\n\n* spec(cuda): CUDA backend scaffolding\n\nPlan for landing CUDA scaffolding in main without kernels: a runtime crate\n(jolt-cuda), a build helper (jolt-cuda-build) and a kernel crate\n(jolt-kernels-cuda) that overlays device kernels on JoltBackend::optimized()\nslot by slot. Seven scaffolding PRs, then two integration PRs with one pilot\nsumcheck (registers claim reduction). Synthesizes PR #1618 (Dory) and the\ninternal Akita prototype.\n\nCo-authored-by: Ben Hamlin <hamlinb@galois.com>\nCo-authored-by: Alberto Centelles <centelles.alberto@gmail.com>\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* spec(cuda): name the spec after its PR\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* spec(cuda): decide on owned driver bindings\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* spec(cuda): address review of the scaffolding spec\n\n- ZK builds assert fixed-challenge kernel equality and a verifying proof,\n  since Dory blinding, the recorders and BlindFold draw from OsRng.\n- jolt-riscv owns the trace row's layout and class-dependent decoding;\n  device accessors are generated from its description.\n- DeviceBuffer frees only after the last use on every lane.\n- BN254 Fr crosses as explicit Montgomery limbs with checked readback.\n- Admission sums demand per physical device.\n- GPU test filter matches top-level modules; GPU tests compile only\n  under gpu-tests or cuda; gpu-tests builds the pre-B1 test fatbin.\n- Provenance records the preparing factory and the built kernel.\n- Rebuilds track source directories and nvcc environment.\n- Campaigns build the candidate head and exclude the trace upload;\n  the pilot target is a merge condition.\n- Sticky CUDA errors need a fresh process for another GPU attempt.\n- GPU-label admission binds fork heads, as the benchmark label does.\n- Prototype migration waits for A4 and A5.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* spec(cuda): address second review of the scaffolding spec\n\n- Device buffers are owned by one lane at a time and move between\n  lanes with hand_to, which orders every access, not only the free.\n- The trace-row description maps each (logical value, row class) pair\n  to a slot or zero, covering the RAM values.\n- The pilot's scanner shape is fixed; missing the target blocks B1 or\n  amends the spec, so B1's acceptance names one implementation.\n- gpu-tests is declared empty in A1; A3 attaches the test fatbin.\n- Clear-build byte equality and ZK verification in the profiler check.\n- S1 defines the round scheduler's factory-only record and that absent\n  optional members record nothing; coverage spans two fixtures.\n- Invariant 10 allows the repr(transparent) Solinas representations.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* Update specs/2585-cuda-scaffolding.md\n\n* Update specs/2585-cuda-scaffolding.md\n\n---------\n\nCo-authored-by: Ben Hamlin <hamlinb@galois.com>\nCo-authored-by: Alberto Centelles <centelles.alberto@gmail.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-10T12:04:51-08:00",
+          "tree_id": "ea22fc7cacfd86d9563d199ad49e82d53d7bf7f5",
+          "url": "https://github.com/a16z/jolt/commit/2b61c3e31a731622e943e4e4b01fdd1ced229408"
+        },
+        "date": 1796937665043,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "advice-demo-time",
+            "value": 3.7238,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "advice-demo-mem",
+            "value": 888172,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "alloc-time",
+            "value": 1.4808,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "alloc-mem",
+            "value": 463736,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-mem",
+            "value": 463788,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-mem",
+            "value": 463708,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-time",
+            "value": 0.8067,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-mem",
+            "value": 463692,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-mem",
+            "value": 888096,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-time",
+            "value": 1.7758,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-mem",
+            "value": 463808,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-time",
+            "value": 5.196,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-mem",
+            "value": 464216,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-time",
+            "value": 4.717,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-mem",
+            "value": 134420,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "modinv-time",
+            "value": 1.9533,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "modinv-mem",
+            "value": 888568,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-time",
+            "value": 0.6273,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-mem",
+            "value": 463476,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-time",
+            "value": 0.4597,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-mem",
+            "value": 464172,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-time",
+            "value": 25.4672,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-mem",
+            "value": 463272,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "random-time",
+            "value": 5.3644,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "random-mem",
+            "value": 463804,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-time",
+            "value": 36.3403,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-mem",
+            "value": 729528,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-time",
+            "value": 18.0161,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-mem",
+            "value": 602328,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-time",
+            "value": 73.4252,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-mem",
+            "value": 618620,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-time",
+            "value": 1.805,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-mem",
+            "value": 463752,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-time",
+            "value": 2.0806,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-mem",
+            "value": 463816,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-time",
+            "value": 19.3313,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-mem",
+            "value": 888304,
             "unit": "KB",
             "extra": ""
           }
