@@ -243,10 +243,6 @@ const POOLED_INSTRUCTION_ROWS_MIN_CYCLES: usize = 1 << 16;
 
 static SPARE_INSTRUCTION_ROWS: Mutex<Option<Vec<InstructionCycleRow>>> = Mutex::new(None);
 
-fn drop_instruction_cycle_rows(rows: Vec<InstructionCycleRow>) {
-    drop(rows);
-}
-
 fn return_instruction_cycle_rows(rows: Vec<InstructionCycleRow>) {
     let evicted = if let Ok(mut slot) = SPARE_INSTRUCTION_ROWS.lock() {
         let replace = slot
@@ -260,19 +256,7 @@ fn return_instruction_cycle_rows(rows: Vec<InstructionCycleRow>) {
     } else {
         Some(rows)
     };
-    if let Some(evicted) = evicted {
-        drop_instruction_cycle_rows(evicted);
-    }
-}
-
-struct PooledRowsGuard(Vec<InstructionCycleRow>);
-
-impl Drop for PooledRowsGuard {
-    fn drop(&mut self) {
-        if self.0.capacity() > 0 {
-            drop_instruction_cycle_rows(std::mem::take(&mut self.0));
-        }
-    }
+    drop(evicted);
 }
 
 impl InstructionCycleRow {
@@ -302,24 +286,18 @@ impl InstructionCycleRow {
             .saturating_add(1)
             .min(cycles);
         let pool = cycles >= POOLED_INSTRUCTION_ROWS_MIN_CYCLES;
-        let rows = if pool {
+        let mut rows = if pool {
             let taken = SPARE_INSTRUCTION_ROWS
                 .lock()
                 .ok()
                 .and_then(|mut slot| slot.take());
-            match taken {
-                Some(vec) if vec.capacity() >= retained => vec,
-                Some(too_small) => {
-                    drop_instruction_cycle_rows(too_small);
-                    Vec::with_capacity(cycles)
-                }
-                None => Vec::with_capacity(cycles),
-            }
+            taken
+                .filter(|rows| rows.capacity() >= retained)
+                .unwrap_or_else(|| Vec::with_capacity(cycles))
         } else {
             Vec::with_capacity(retained)
         };
-        let mut guard = PooledRowsGuard(rows);
-        collect_par_map_into(access, retained, &mut guard.0, |row: WideInstructionRow| {
+        collect_par_map_into(access, retained, &mut rows, |row: WideInstructionRow| {
             Self::new(
                 row.lookup_index.0,
                 row.table_index.0,
@@ -330,7 +308,6 @@ impl InstructionCycleRow {
                 row.fused_inc,
             )
         })?;
-        let rows = std::mem::take(&mut guard.0);
         if pool {
             Ok(ConstantSuffix::new_pooled(
                 rows,
