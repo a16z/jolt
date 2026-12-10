@@ -47,31 +47,28 @@ struct TwoLaneRounds {
     accelerator_pool: Arc<ThreadPool>,
 }
 
-struct AcceleratorMember<'w, 'm>(
-    &'w mut MemberRound<'m, AkitaField, SumcheckKernelError<AkitaField>>,
-);
-
-// SAFETY: only `crate::metal` kernels report `RoundExecutionDomain::Accelerator`,
-// all implement `SumcheckKernel: Send`, and this wrapper uniquely borrows its member.
-unsafe impl Send for AcceleratorMember<'_, '_> {}
-
 impl RoundScheduler<AkitaField, SumcheckKernelError<AkitaField>> for TwoLaneRounds {
     fn batch_prove_round(
         &mut self,
         work: &mut [MemberRound<'_, AkitaField, SumcheckKernelError<AkitaField>>],
     ) -> Result<(), SumcheckKernelError<AkitaField>> {
-        let (accel, host): (Vec<_>, Vec<_>) = work
+        let (mut accel, host): (Vec<_>, Vec<_>) = work
             .iter_mut()
             .partition(|item| item.member.execution_domain() == RoundExecutionDomain::Accelerator);
         if accel.is_empty() || (host.is_empty() && accel.len() == 1) {
             return SequentialRounds.batch_prove_round(work);
         }
-        let lane: Vec<_> = accel.into_iter().map(AcceleratorMember).collect();
+        let Some(lane) = accel
+            .iter_mut()
+            .map(|item| item.sendable())
+            .collect::<Option<Vec<_>>>()
+        else {
+            return SequentialRounds.batch_prove_round(work);
+        };
         let lane_len = lane.len();
         let run_lane = move || {
             let span = Span::current();
-            lane.into_par_iter()
-                .try_for_each(|m| span.in_scope(|| m.0.run()))
+            lane.into_par_iter().try_for_each(|run| span.in_scope(run))
         };
         if host.is_empty() {
             return self.accelerator_pool.install(run_lane);
