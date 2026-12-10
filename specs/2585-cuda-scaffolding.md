@@ -531,7 +531,7 @@ S1 and A1 can proceed in parallel. After A2, the A3 → A4 chain and A5 proceed 
 - *Contents:* add `implementation()` to every slot trait, `PrepareKernel` and `BuildRoundScheduler` included (default `type_name`); record the factory and kernel names on the existing spans; collect `slots` into `summary.json`; bump the taxonomy version.
 - *Accept when:*
   - `profile --backend optimized --streaming ram` lists the streaming RAM factories, and a test asserts that its RAM RA virtualization entry differs from the eager run's;
-  - a `jolt-prover` test proves the `fibonacci` and `advice_consumer` guests under a capturing subscriber. Each run lists only the slots it dispatched, and together they name every `JoltBackend` slot of that build, the RAM initial openings, the advice phases and the round scheduler included;
+  - a `jolt-prover` test proves `fibonacci` and `advice_consumer` under a capturing subscriber. For each proof it checks the reported slots against the dispatches required by that protocol and preprocessing mode, including the round scheduler and any RAM initial openings. It checks that skipped optional members have no entry. Where committed-program preprocessing is supported, one fixture uses it to exercise the bytecode and program-image reduction slots.
   - `profiling_smoke` asserts that the `slots` section is present;
   - no proof-byte change.
 
