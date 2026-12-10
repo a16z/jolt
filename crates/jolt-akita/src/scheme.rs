@@ -1,6 +1,9 @@
 use crate::{AkitaScheduleArtifacts, AkitaVerificationContext};
 use akita_config::{CommitmentConfig, TrustedScheduleCatalog};
-use akita_params::{PrecommittedGroupProfiles, SUPPORTED_COMMITMENT_RING_DIMS};
+use akita_params::{
+    commit_only_setup_field_elements, GroupCommitPhaseParams, PolynomialGroupLayout,
+    PrecommittedGroupProfiles, ScheduleLookupKey, SUPPORTED_COMMITMENT_RING_DIMS,
+};
 use akita_pcs::custom_source::RootPolyMeta;
 use akita_pcs::{AkitaError, CommitOutput, CpuBackend, GroupContext, SourceHandle};
 use akita_transcript::TranscriptSponge;
@@ -18,21 +21,25 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{btree_map::Entry, BTreeMap},
     sync::Arc,
+    thread,
 };
 
 use crate::adapters::{
     akita_error, akita_ordered_evaluations, commit_failed, dense_polynomials, invalid_batch,
     invalid_setup, one_hot_polynomial, owned_one_hot_polynomial, serialize_akita,
-    validate_one_hot_k, with_backend_pool, AkitaBackend, AkitaBackendCommitment,
-    AkitaBackendDensePoly, AkitaBackendExtField, AkitaBackendFlavor, AkitaBackendHint,
-    AkitaBackendOneHotPoly, AkitaBatchProof, AkitaCommitment, AkitaField, AkitaHintSource,
-    AkitaLayoutDigest, AkitaProverHint, AkitaProverSetup, AkitaSetupFlavor, AkitaSetupParams,
-    AkitaVerifierSetup, FullWidthBackendSetup, AKITA_SOURCE_RING_DIMENSION,
+    validate_one_hot_k, with_backend_pool, with_beside_pool, with_prover_backend_pool,
+    AkitaBackend, AkitaBackendCommitment, AkitaBackendDensePoly, AkitaBackendExtField,
+    AkitaBackendFlavor, AkitaBackendHint, AkitaBackendOneHotPoly, AkitaBatchProof, AkitaCommitment,
+    AkitaField, AkitaHintSource, AkitaLayoutDigest, AkitaProverHint, AkitaProverSetup,
+    AkitaSetupFlavor, AkitaSetupParams, AkitaVerifierSetup, FullWidthBackendSetup,
+    AKITA_SOURCE_RING_DIMENSION,
 };
 use crate::configs::AkitaChunkProfile;
 use crate::deferred::SetupMode;
 use crate::native_batching::{AkitaNativeBatchPolynomials, AkitaNativeBatching};
 use crate::one_hot_family::with_one_hot_family;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use crate::trace_onehot::no_selected_row;
 use crate::trace_onehot::{TraceOneHotColumn, TraceOneHotRows};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,9 +88,38 @@ pub trait TraceOneHotCommitment: CommitmentScheme {
         group_hints: &[&Self::OpeningHint],
     ) -> Result<(Self::Output, Self::OpeningHint), OpeningsError>;
 
+    /// Commits the trace together with the auxiliary group that follows
+    /// `group_hints` in the canonical order: `last_group` commits that group
+    /// and `last_hint` reads its opening hint. The result equals committing
+    /// the group first and the trace after it; an implementation may run the
+    /// two side by side when it can tell the group's profile in advance.
+    fn commit_trace_one_hot_beside<T: Send, E: Send>(
+        setup: &Self::ProverSetup,
+        layout_digest: [u8; 32],
+        rows: Arc<dyn TraceOneHotRows>,
+        group_hints: &[&Self::OpeningHint],
+        last_group: impl FnOnce() -> Result<T, E> + Send,
+        last_hint: impl Fn(&T) -> &Self::OpeningHint,
+    ) -> Result<(T, TraceCommitResult<Self>), E> {
+        let last = last_group()?;
+        let mut hints = group_hints.to_vec();
+        hints.push(last_hint(&last));
+        let committed = Self::commit_trace_one_hot(setup, layout_digest, rows, &hints);
+        Ok((last, committed))
+    }
+
     /// Releases backend state that can be rebuilt before the opening proof.
     fn release_post_commit_residency(setup: &Self::ProverSetup) -> Result<(), OpeningsError>;
 }
+
+/// The trace result is separate from the last auxiliary group's result.
+pub type TraceCommitResult<PCS> = Result<
+    (
+        <PCS as Commitment>::Output,
+        <PCS as CommitmentScheme>::OpeningHint,
+    ),
+    OpeningsError,
+>;
 
 /// Strictly ascending roles make the ordered commitment group list
 /// unambiguous and forbid duplicate or permuted groups.
@@ -234,10 +270,120 @@ impl AkitaScheme {
         let profiles = if group_hints.is_empty() {
             None
         } else {
-            Some(Self::group_profiles(setup, group_hints)?)
+            Some(Self::group_profiles(setup, group_hints, None)?)
         };
+        Self::commit_trace_one_hot_under(setup, layout_digest, rows, profiles, false)
+    }
+
+    /// Caches the first validated catalog profile for a bounded dense object over `num_vars` variables.
+    /// Without a cached profile, [`TraceOneHotCommitment::commit_trace_one_hot_beside`] runs sequentially.
+    pub fn predict_bounded_object_profile(setup: &AkitaProverSetup, num_vars: usize) {
+        let Some(backend_setup) = setup
+            .one_hot_backend_prover_setup
+            .as_deref()
+            .or(setup.backend_prover_setup.as_deref())
+        else {
+            return;
+        };
+        let Ok(scheme) = setup.prover_bounded_dense_scheme() else {
+            return;
+        };
+        let desc = backend_setup.expanded.descriptor();
+        if desc.max_num_batched_polys == 0 || num_vars > desc.max_num_vars {
+            return;
+        }
+        let key = ScheduleLookupKey::single(PolynomialGroupLayout::singleton(num_vars));
+        let Ok(row) = scheme.schedules().resolve_key(&key) else {
+            return;
+        };
+        let profile = row.profiles().final_group;
+        if profile
+            .validate_frozen_precommit(profile.inner.matrix.sis_modulus_profile().field_bits())
+            .is_err()
+        {
+            return;
+        }
+        let Ok(required) = commit_only_setup_field_elements(
+            &profile.inner.matrix,
+            &profile.outer.matrix,
+            profile.outer_slice_count,
+        ) else {
+            return;
+        };
+        if required > backend_setup.expanded.shared_matrix().num_field_elements() {
+            return;
+        }
+        let _retained = setup.bounded_object_profile.get_or_init(|| profile);
+    }
+
+    /// Tries to prepare the Metal trace matrix transforms using the cached auxiliary group profile.
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub fn prepare_trace_commit_matrix(
+        setup: &AkitaProverSetup,
+        num_rows: usize,
+        num_columns: usize,
+    ) {
+        struct TraceShape {
+            num_rows: usize,
+            num_columns: usize,
+        }
+        impl TraceOneHotRows for TraceShape {
+            fn num_rows(&self) -> usize {
+                self.num_rows
+            }
+            fn num_columns(&self) -> usize {
+                self.num_columns
+            }
+            fn fill_row(&self, _row: usize, selected_rows: &mut [u8]) {
+                selected_rows.fill(no_selected_row());
+            }
+        }
+        let Some(Ok(profiles)) = setup
+            .bounded_object_profile
+            .get()
+            .copied()
+            .map(|predicted| Self::group_profiles(setup, &[], Some(&predicted)))
+        else {
+            return;
+        };
+        let stopped = Self::commit_trace_one_hot_under(
+            setup,
+            [0; 32],
+            Arc::new(TraceShape {
+                num_rows,
+                num_columns,
+            }),
+            Some(profiles),
+            true,
+        );
+        debug_assert!(stopped.is_err());
+    }
+
+    fn hint_profile(hint: &AkitaProverHint) -> Option<GroupCommitPhaseParams> {
+        hint.backend.as_ref().map(|(group, _)| *group.profile())
+    }
+
+    fn commit_trace_one_hot_under(
+        setup: &AkitaProverSetup,
+        layout_digest: [u8; 32],
+        rows: Arc<dyn TraceOneHotRows>,
+        profiles: Option<PrecommittedGroupProfiles>,
+        prepare_matrix: bool,
+    ) -> Result<(AkitaCommitment, AkitaProverHint), OpeningsError> {
         let source = TraceOneHotColumn::new(setup.one_hot_k(), AKITA_SOURCE_RING_DIMENSION, rows)
             .map_err(commit_failed)?;
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        let source = {
+            let verified_generation = setup.verified_matrix_generation.get().copied();
+            let mut source = source;
+            for column in &mut source {
+                column.prepare_commit_matrix = prepare_matrix;
+                column.verified_matrix_generation = verified_generation;
+            }
+            source
+        };
+        #[cfg(not(all(feature = "metal", target_os = "macos")))]
+        let _ = prepare_matrix;
         let num_vars = RootPolyMeta::num_vars(
             source
                 .first()
@@ -247,15 +393,38 @@ impl AkitaScheme {
         Self::validate_commit_shape(setup, num_vars, poly_count)?;
         let one_hot_k = setup.one_hot_k();
         let (_, backend) = setup.one_hot_backend()?;
-        let (backend_commitment, backend_hint) = with_backend_pool(|| {
+        let run_commit = || {
             let source = backend.import_source(source)?;
             let context = profiles.as_ref().map_or_else(
                 GroupContext::scheduler_without_precommitted_groups,
                 GroupContext::scheduler_with_precommitted_groups,
             );
             commit_one_hot_source(setup, backend, &source, context)
-        })
-        .map_err(commit_failed)?;
+        };
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if !prepare_matrix {
+            crate::trace_onehot::metal_commit::spawn_background_prewarm();
+        }
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        let commit_result = if prepare_matrix {
+            thread::scope(|scope| {
+                let pools = scope.spawn(crate::adapters::warm_backend_pools);
+                let result = run_commit();
+                pools
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                result
+            })
+        } else {
+            with_prover_backend_pool(run_commit)
+        };
+        #[cfg(not(all(feature = "metal", target_os = "macos")))]
+        let commit_result = with_prover_backend_pool(run_commit);
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if !prepare_matrix {
+            crate::trace_onehot::metal_commit::join_background_prewarm();
+        }
+        let (backend_commitment, backend_hint) = commit_result.map_err(commit_failed)?;
         Self::package_commitment(
             layout_digest,
             num_vars,
@@ -273,7 +442,7 @@ impl AkitaScheme {
         polynomials: Vec<AkitaBackendOneHotPoly>,
     ) -> Result<(AkitaBackendCommitment, AkitaBackendHint), OpeningsError> {
         let (_, backend) = setup.one_hot_backend()?;
-        with_backend_pool(|| {
+        with_prover_backend_pool(|| {
             let source = backend.import_source(polynomials)?;
             commit_one_hot_source(
                 setup,
@@ -288,17 +457,19 @@ impl AkitaScheme {
     /// Freezes the ordered group profiles the final trace group commits
     /// against. Order is the caller's canonical role order; the backend keys the
     /// grouped row on this exact sequence.
+    /// Appends `last`, when supplied, as the final auxiliary group's predicted profile.
     fn group_profiles(
         setup: &AkitaProverSetup,
         group_hints: &[&AkitaProverHint],
+        last: Option<&GroupCommitPhaseParams>,
     ) -> Result<PrecommittedGroupProfiles, OpeningsError> {
-        if group_hints.is_empty() {
+        let groups = group_hints.len() + usize::from(last.is_some());
+        if groups == 0 {
             return Err(invalid_batch(
                 "Akita grouped trace opening requires at least one auxiliary group",
             ));
         }
-        let required = group_hints
-            .len()
+        let required = groups
             .checked_add(1)
             .ok_or_else(|| invalid_batch("Akita auxiliary group count overflows"))?;
         if setup.max_total_batch_polys() < required {
@@ -307,7 +478,7 @@ impl AkitaScheme {
                 setup.max_total_batch_polys()
             )));
         }
-        let mut profiles = Vec::with_capacity(group_hints.len());
+        let mut profiles = Vec::with_capacity(groups);
         for hint in group_hints {
             if hint.commitment.backend_flavor != AkitaBackendFlavor::Dense
                 || hint.commitment.poly_count != 1
@@ -322,6 +493,7 @@ impl AkitaScheme {
             })?;
             profiles.push(*auxiliary_group.profile());
         }
+        profiles.extend(last.copied());
         PrecommittedGroupProfiles::from_profiles(profiles).map_err(akita_error)
     }
 
@@ -388,7 +560,7 @@ impl AkitaScheme {
         Cfg: CommitmentConfig<Field = AkitaField, ExtField = AkitaBackendExtField>,
     {
         let poly_count = dense.len();
-        let (backend_commitment, backend_hint) = with_backend_pool(|| {
+        let (backend_commitment, backend_hint) = with_prover_backend_pool(|| {
             let source = backend.import_source(dense)?;
             backend.commit(
                 schedules,
@@ -420,6 +592,50 @@ impl TraceOneHotCommitment for AkitaScheme {
         group_hints: &[&Self::OpeningHint],
     ) -> Result<(Self::Output, Self::OpeningHint), OpeningsError> {
         Self::commit_trace_one_hot(setup, layout_digest, rows, group_hints)
+    }
+
+    fn commit_trace_one_hot_beside<T: Send, E: Send>(
+        setup: &Self::ProverSetup,
+        layout_digest: [u8; 32],
+        rows: Arc<dyn TraceOneHotRows>,
+        group_hints: &[&Self::OpeningHint],
+        last_group: impl FnOnce() -> Result<T, E> + Send,
+        last_hint: impl Fn(&T) -> &Self::OpeningHint,
+    ) -> Result<(T, TraceCommitResult<Self>), E> {
+        let sequential = |last: T| {
+            let mut hints = group_hints.to_vec();
+            hints.push(last_hint(&last));
+            let committed =
+                Self::commit_trace_one_hot(setup, layout_digest, Arc::clone(&rows), &hints);
+            (last, committed)
+        };
+        let Some(predicted) = setup.bounded_object_profile.get().copied() else {
+            return Ok(sequential(last_group()?));
+        };
+        let (last, committed) = thread::scope(|scope| {
+            let group = scope.spawn(move || with_beside_pool(last_group));
+            let committed =
+                Self::group_profiles(setup, group_hints, Some(&predicted)).and_then(|profiles| {
+                    Self::commit_trace_one_hot_under(
+                        setup,
+                        layout_digest,
+                        Arc::clone(&rows),
+                        Some(profiles),
+                        false,
+                    )
+                });
+            let last = group
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            last.map(|last| (last, committed))
+        })?;
+        // The trace schedule is keyed by the exact auxiliary profiles, so a mismatch requires recommitting.
+        if Self::hint_profile(last_hint(&last)) == Some(predicted) {
+            Ok((last, committed))
+        } else {
+            tracing::warn!("auxiliary group profile differs from its prediction; recommitting");
+            Ok(sequential(last))
+        }
     }
 
     fn release_post_commit_residency(setup: &Self::ProverSetup) -> Result<(), OpeningsError> {
@@ -536,7 +752,20 @@ impl AkitaScheme {
             }
         }
         verifier.prime_backend_cache(backend_verifier_setup, one_hot_backend_verifier_setup)?;
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        let one_hot_matrix_seed_key = one_hot_backend_prover_setup.as_ref().map(|setup| {
+            (
+                setup.expanded.descriptor().setup_seed.clone(),
+                setup.expanded.shared_matrix().num_field_elements(),
+            )
+        });
         let prover = AkitaProverSetup {
+            bounded_object_profile: Default::default(),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            verified_matrix_generation: Default::default(),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            one_hot_matrix_seed_key,
+            bounded_dense_scheme: Default::default(),
             inherited_setup: None,
             full_width,
             backend_prover_setup,
@@ -769,6 +998,27 @@ impl GroupBatchOpening for AkitaScheme {
     }
 }
 
+fn commit_bounded_poly(
+    setup: &AkitaProverSetup,
+    num_vars: usize,
+    poly: AkitaBackendDensePoly,
+    layout_digest: [u8; 32],
+) -> Result<(AkitaCommitment, AkitaProverHint), OpeningsError> {
+    let backend = setup
+        .one_hot_cpu_backend
+        .as_deref()
+        .or(setup.cpu_backend.as_deref())
+        .ok_or_else(|| invalid_setup("bounded object has no prepared backend owner"))?;
+    let scheme = setup.prover_bounded_dense_scheme()?;
+    AkitaScheme::commit_dense_backend(
+        backend,
+        scheme.schedules(),
+        layout_digest,
+        num_vars,
+        vec![poly],
+    )
+}
+
 impl TransparentObjectSetup for AkitaScheme {
     type SetupContext = Arc<AkitaScheduleArtifacts>;
 
@@ -795,18 +1045,21 @@ impl TransparentObjectSetup for AkitaScheme {
         values: Vec<Self::Field>,
         layout_digest: [u8; 32],
     ) -> Result<(AkitaCommitment, AkitaProverHint), OpeningsError> {
-        let backend = setup
-            .one_hot_cpu_backend
-            .as_deref()
-            .or(setup.cpu_backend.as_deref())
-            .ok_or_else(|| invalid_setup("bounded object has no prepared backend owner"))?;
-        let scheme = setup
-            .schedule_artifacts
-            .bounded_dense_scheme()
-            .map_err(invalid_setup)?;
-        let dense =
-            vec![AkitaBackendDensePoly::from_field_prefix(num_vars, values).map_err(akita_error)?];
-        Self::commit_dense_backend(backend, scheme.schedules(), layout_digest, num_vars, dense)
+        let poly =
+            AkitaBackendDensePoly::from_field_prefix(num_vars, values).map_err(akita_error)?;
+        commit_bounded_poly(setup, num_vars, poly, layout_digest)
+    }
+
+    fn commit_bounded_u64_diffs(
+        setup: &Self::ProverSetup,
+        num_vars: usize,
+        prefix_len: usize,
+        diff: impl Fn(usize) -> (u64, u64) + Send + Sync,
+        layout_digest: [u8; 32],
+    ) -> Result<(AkitaCommitment, AkitaProverHint), OpeningsError> {
+        let poly = AkitaBackendDensePoly::from_signed_u64_diffs(num_vars, prefix_len, diff)
+            .map_err(akita_error)?;
+        commit_bounded_poly(setup, num_vars, poly, layout_digest)
     }
 
     fn commit_full_width_object<P: MultilinearPoly<Self::Field> + ?Sized>(
@@ -916,6 +1169,35 @@ mod tests {
             full.resize(1 << 14, AkitaField::zero());
             let (expected, _) = AkitaScheme::commit(&Polynomial::new(full), &bounded).unwrap();
             assert_eq!(compact, expected);
+        }
+
+        for pairs in [
+            vec![],
+            vec![(u64::MAX, 0), (0, u64::MAX), (0, 0), (17, 999)],
+            (0..4097usize)
+                .map(|i| {
+                    (
+                        (i as u64).wrapping_mul(1_000_003),
+                        (i as u64).wrapping_mul(65537),
+                    )
+                })
+                .collect(),
+        ] {
+            let expected: Vec<AkitaField> = pairs
+                .iter()
+                .map(|&(a, b)| AkitaField::from_i128(i128::from(a) - i128::from(b)))
+                .collect();
+            let (ref_c, _) =
+                AkitaScheme::commit_bounded_object(&bounded, 14, expected, [7; 32]).unwrap();
+            let (fast_c, _) = AkitaScheme::commit_bounded_u64_diffs(
+                &bounded,
+                14,
+                pairs.len(),
+                |i| pairs[i],
+                [7; 32],
+            )
+            .unwrap();
+            assert_eq!(fast_c, ref_c);
         }
     }
 
@@ -1562,5 +1844,103 @@ mod tests {
             ));
             let _unbudgeted = AkitaScheme::setup(params).unwrap();
         }
+    }
+
+    #[test]
+    fn prover_bounded_dense_scheme_cache_reuses_exact_match_and_rejects_mismatches() {
+        use crate::configs::JoltDenseFull;
+        let setup_with = |artifacts: Arc<AkitaScheduleArtifacts>| {
+            AkitaScheme::setup(AkitaSetupParams::one_hot_only(
+                14,
+                1,
+                [9; 32],
+                AKITA_ONE_HOT_K16,
+                artifacts,
+            ))
+            .unwrap()
+            .0
+        };
+        let a = AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::new(8, 2));
+        let b = AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::new(8, 2));
+        assert!(!Arc::ptr_eq(&a, &b));
+        let (sa, sb) = (setup_with(Arc::clone(&a)), setup_with(b));
+        let s1 = sa.prover_bounded_dense_scheme().unwrap();
+        assert!(Arc::ptr_eq(&s1, &sa.prover_bounded_dense_scheme().unwrap()));
+        assert!(Arc::ptr_eq(&s1, &sb.prover_bounded_dense_scheme().unwrap()));
+
+        let pkg = AkitaScheduleArtifacts::packaged_directory();
+        let mut tampered =
+            std::fs::read(pkg.join(format!("{}.aks", JoltDenseBounded::schedule_family_name())))
+                .unwrap();
+        let full =
+            std::fs::read(pkg.join(format!("{}.aks", JoltDenseFull::schedule_family_name())))
+                .unwrap();
+        *tampered.last_mut().unwrap() ^= 0xFF;
+        let mut ts = setup_with(Arc::clone(&a));
+        ts.schedule_artifacts = Arc::new(
+            AkitaScheduleArtifacts::new(
+                AkitaChunkProfile::new(8, 2),
+                tampered,
+                full,
+                a.one_hot_artifacts().to_vec(),
+            )
+            .unwrap(),
+        );
+        assert!(ts.prover_bounded_dense_scheme().is_err());
+
+        let mut os = setup_with(a);
+        os.schedule_artifacts =
+            AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::new(1, 0));
+        assert!(os.prover_bounded_dense_scheme().is_err());
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn commit_bounded_object_stays_on_beside_pool() {
+        use std::sync::Mutex;
+        use tracing::span::{Attributes, Id, Record};
+        use tracing::subscriber::with_default;
+        use tracing::{Event, Metadata, Subscriber};
+
+        struct Recorder(Arc<Mutex<Vec<(String, String)>>>);
+        impl Subscriber for Recorder {
+            fn enabled(&self, _: &Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, span: &Attributes<'_>) -> Id {
+                self.0.lock().unwrap().push((
+                    span.metadata().name().to_owned(),
+                    thread::current().name().unwrap_or("").to_owned(),
+                ));
+                Id::from_u64(1)
+            }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn event(&self, _: &Event<'_>) {}
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+        }
+
+        let artifacts =
+            AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::new(8, 2));
+        let (bounded, _) =
+            AkitaScheme::setup(AkitaSetupParams::dense_only(14, 1, [7; 32], artifacts)).unwrap();
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        with_beside_pool(|| {
+            with_default(Recorder(Arc::clone(&observed)), || {
+                let _ = AkitaScheme::commit_bounded_object(
+                    &bounded,
+                    14,
+                    vec![AkitaField::from_u64(3); 64],
+                    [7; 32],
+                )
+                .unwrap();
+            });
+        });
+        let spans = observed.lock().unwrap();
+        assert!(!spans.is_empty());
+        assert!(spans
+            .iter()
+            .all(|(_, t)| t.starts_with("jolt-akita-beside-")));
     }
 }

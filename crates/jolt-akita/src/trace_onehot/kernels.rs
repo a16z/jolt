@@ -148,7 +148,7 @@ where
         source: TraceOneHotColumnBatchView<'_, D>,
         plan: SubringCoefficientPackingPlan<'_, E>,
     ) -> Result<Vec<SubringCoefficientPackingPartials<AkitaField>>, AkitaError> {
-        coefficient_packing_partials_columns::<E, D>(source.source(), plan)?
+        let partials = coefficient_packing_partials_columns::<E, D>(source.source(), plan)?
             .into_iter()
             .map(|coordinates| {
                 SubringCoefficientPackingPartials::new(
@@ -157,6 +157,9 @@ where
                     coordinates,
                 )
             })
-            .collect()
+            .collect::<Result<Vec<_>, _>>()?;
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        super::metal_fold::prewire_cycle_rows_for_fold::<D>(source.source());
+        Ok(partials)
     }
 }

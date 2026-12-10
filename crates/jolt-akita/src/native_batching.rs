@@ -343,6 +343,11 @@ impl AkitaNativeBatching {
         .map_err(akita_error)?;
         let selection = opening.selection();
         let _span = info_span!("AkitaNativeBatching::backend_batched_prove_embedded").entered();
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        {
+            crate::trace_onehot::metal_commit::join_background_prewarm();
+            crate::adapters::install_small_work_scopes();
+        }
         with_backend_pool(|| {
             with_one_hot_family!(scheme scheme, |scheme| scheme.batched_prove_embedded(
                 backend_prover_setup,
@@ -350,11 +355,12 @@ impl AkitaNativeBatching {
                 backend,
                 transcript,
                 BasisMode::Lagrange,
-            ))?;
-            let _ = backend.trim_caches()?;
-            Ok::<_, AkitaError>(())
+            ))
         })
         .map_err(prove_failed)?;
+        if !AkitaProverSetup::holds_ntt_caches() {
+            let _ = with_backend_pool(|| backend.trim_caches()).map_err(prove_failed)?;
+        }
         Ok(AkitaBatchProof::new(selection, Vec::new()))
     }
 

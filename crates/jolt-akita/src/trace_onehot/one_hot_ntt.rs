@@ -124,24 +124,31 @@ impl OneHotNtt {
         })
     }
 
-    /// Transform the binary ring with ones at `shifts`, each `WINDOW * row +
-    /// value` with at most one shift per row, into `out` in lane order.
-    pub(super) fn transform<const D: usize>(
-        &self,
-        shifts: &[usize],
-        out: &mut [MontCoeff<i32>; D],
-    ) {
+    fn accumulate_and_dif(&self, shifts: &[usize]) -> [[u32; ROWS]; WINDOW] {
         // Every lane stays in [0, 2p): additions reach at most 4p < 2^32,
         // Shoup products accept any u32 and return [0, 2p).
         let mut lanes = [[0u32; ROWS]; WINDOW];
+        let mut active_buckets: u16 = 0;
         for &shift in shifts {
             let value = shift % WINDOW;
+            active_buckets |= 1u16 << value;
             self.add_terms(
                 &mut lanes[value],
                 &self.row_terms[value * ROWS + shift / WINDOW],
             );
         }
-        for half in [8, 4, 2] {
+        {
+            let (lo, hi) = lanes.split_at_mut(WINDOW / 2);
+            for (j, (a, b)) in lo.iter_mut().zip(hi).enumerate() {
+                if ((active_buckets >> j) & 1 == 0)
+                    && ((active_buckets >> (j + WINDOW / 2)) & 1 == 0)
+                {
+                    continue;
+                }
+                self.butterfly(a, b, self.twiddles[j]);
+            }
+        }
+        for half in [4, 2] {
             let stride = WINDOW / (2 * half);
             for start in (0..WINDOW).step_by(2 * half) {
                 let (lo, hi) = lanes[start..start + 2 * half].split_at_mut(half);
@@ -150,13 +157,24 @@ impl OneHotNtt {
                 }
             }
         }
+        lanes
+    }
+
+    /// Transform the binary ring with ones at `shifts` into `out` in lane order
+    /// with centered residues in `[-(p - 1) / 2, (p - 1) / 2]`.
+    pub(super) fn transform_centered<const D: usize>(
+        &self,
+        shifts: &[usize],
+        out: &mut [MontCoeff<i32>; D],
+    ) {
+        let lanes = self.accumulate_and_dif(shifts);
         for (pair, out) in lanes
             .as_chunks::<2>()
             .0
             .iter()
             .zip(out.as_chunks_mut::<{ 2 * ROWS }>().0)
         {
-            self.final_butterfly(&pair[0], &pair[1], out);
+            self.final_butterfly_centered(&pair[0], &pair[1], out);
         }
     }
 
@@ -196,15 +214,26 @@ impl OneHotNtt {
         }
     }
 
-    /// The last DIF stage, whose twiddles are all one, written canonically.
     #[inline(never)]
-    fn final_butterfly(&self, a: &[u32; ROWS], b: &[u32; ROWS], out: &mut [MontCoeff<i32>]) {
-        let (p, p2) = (self.p, 2 * self.p);
+    fn final_butterfly_centered(
+        &self,
+        a: &[u32; ROWS],
+        b: &[u32; ROWS],
+        out: &mut [MontCoeff<i32>],
+    ) {
+        let (p, p2, half) = (self.p, 2 * self.p, self.p / 2);
+        let center = |v: u32| {
+            MontCoeff::from_raw(if v > half {
+                v.wrapping_sub(p) as i32
+            } else {
+                v as i32
+            })
+        };
         let (out_a, out_b) = out.split_at_mut(ROWS);
         for lane in 0..ROWS {
             let (x, y) = (a[lane], b[lane]);
-            out_a[lane] = MontCoeff::from_raw(reduce(reduce(x + y, p2), p) as i32);
-            out_b[lane] = MontCoeff::from_raw(reduce(reduce(x + p2 - y, p2), p) as i32);
+            out_a[lane] = center(reduce(reduce(x + y, p2), p));
+            out_b[lane] = center(reduce(reduce(x + p2 - y, p2), p));
         }
     }
 
@@ -311,21 +340,22 @@ mod tests {
         }
         for shifts in cases {
             let expected = library(&shifts, &params, &lut);
-            let mut actual = [MontCoeff::from_raw(0); D];
-            ntt.transform(&shifts, &mut actual);
-            for (lane, &value) in actual.iter().enumerate() {
+            let mut centered = [MontCoeff::from_raw(0); D];
+            ntt.transform_centered(&shifts, &mut centered);
+            let half = p / 2;
+            for (lane, &value) in centered.iter().enumerate() {
                 assert!(
-                    (0..p).contains(&value.raw()),
-                    "lane {lane} is not canonical"
+                    (-half..=half).contains(&value.raw()),
+                    "lane {lane} is not centered: {}",
+                    value.raw()
                 );
             }
-            ntt.to_library_order(&mut actual);
-            for (slot, (&expected, actual)) in expected.iter().zip(actual).enumerate() {
-                let actual = actual.raw();
+            ntt.to_library_order(&mut centered);
+            for (slot, (&expected, actual)) in expected.iter().zip(centered).enumerate() {
                 assert_eq!(
-                    (expected - actual).rem_euclid(p),
+                    (expected - actual.raw()).rem_euclid(p),
                     0,
-                    "slot {slot} for {shifts:?}"
+                    "centered slot {slot} for {shifts:?}"
                 );
             }
         }

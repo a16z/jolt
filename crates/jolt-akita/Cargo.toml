@@ -21,6 +21,15 @@ ntt-inline = ["akita-pcs/ntt-inline"]
 # Enables field-inline schedule coverage alongside the prover's field profile.
 field-inline = []
 profiling = ["parallel"]
+# GPU execution is macOS-only.
+metal = [
+  "parallel",
+  "dep:jolt-metal",
+  "dep:bytemuck",
+  "dep:libc",
+  "jolt-field/bytemuck",
+]
+test-utils = ["jolt-metal?/test-utils"]
 
 [dependencies]
 # Jolt keeps its own catalogs for Jolt-specific trace shapes; Akita's shipped
@@ -59,6 +68,11 @@ serde = { workspace = true, features = ["derive"] }
 serde_bytes.workspace = true
 tracing.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+jolt-metal = { path = "../jolt-metal", optional = true }
+bytemuck = { workspace = true, optional = true }
+libc = { workspace = true, optional = true }
+
 [dev-dependencies]
 bincode.workspace = true
 jolt-transcript = { workspace = true, default-features = false, features = [
@@ -66,3 +80,6 @@ jolt-transcript = { workspace = true, default-features = false, features = [
   "transcript-blake2b",
 ] }
 serde_json = { workspace = true, features = ["std"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+jolt-metal = { path = "../jolt-metal", features = ["test-utils"] }

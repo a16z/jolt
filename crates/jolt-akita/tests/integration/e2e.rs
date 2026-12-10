@@ -8,7 +8,8 @@ use crate::support::{f, layout, polynomial, setup_for};
 use jolt_akita::{AkitaChunkProfile, AkitaScheduleArtifacts, AkitaScheme, AkitaSetupParams};
 use jolt_openings::{CommitmentScheme, OpeningsError, VerifierCommitmentScheme};
 use jolt_poly::Polynomial;
-use jolt_transcript::{prover_transcript, Blake2b512};
+use jolt_transcript::{protocol_tag, prover_transcript, Blake2b512};
+use rayon::ThreadPoolBuilder;
 
 #[test]
 fn akita_single_opening_roundtrips_across_dimensions() {
@@ -192,4 +193,38 @@ fn single_opening_roundtrip(
         prover_state.verifier_message::<[u8; 32]>(),
         verifier_transcript.verifier_message::<[u8; 32]>()
     );
+}
+
+#[test]
+fn prepare_stage2_matches_between_single_and_multi_thread_pools() {
+    let num_vars = 16;
+    let (prover_setup, verifier_setup) = setup_for(num_vars, 1, layout(11));
+    let poly = polynomial(num_vars, 37);
+    let point: Vec<_> = (0..num_vars).map(|i| f(5 + 3 * i as u64)).collect();
+    let eval = poly.evaluate(&point);
+    let (commitment, hint) = AkitaScheme::commit(&poly, &prover_setup).unwrap();
+    let prove_on = |threads: usize| {
+        ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .stack_size(16 * 1024 * 1024)
+            .build()
+            .unwrap()
+            .install(|| {
+                let mut tr =
+                    prover_transcript::<Blake2b512>(&protocol_tag(b"stage2-pool-parity"), b"");
+                AkitaScheme::open(
+                    &poly,
+                    &point,
+                    eval,
+                    &prover_setup,
+                    Some(hint.clone()),
+                    &mut tr,
+                )
+                .unwrap()
+            })
+    };
+    let (p1, p4) = (prove_on(1), prove_on(4));
+    assert_eq!(p1, p4);
+    let mut vtr = prover_transcript::<Blake2b512>(&protocol_tag(b"stage2-pool-parity"), b"");
+    AkitaScheme::verify(&commitment, &point, eval, &p4, &verifier_setup, &mut vtr).expect("verify");
 }
