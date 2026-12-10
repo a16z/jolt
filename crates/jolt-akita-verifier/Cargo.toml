@@ -16,7 +16,6 @@ workspace = true
 default = ["parallel"]
 parallel = ["akita-verifier/parallel", "jolt-openings/parallel", "dep:rayon"]
 ntt-inline = ["akita-algebra/ntt-inline"]
-field-inline = []
 profiling = ["parallel"]
 
 [dependencies]
