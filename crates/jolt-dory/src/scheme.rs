@@ -41,7 +41,7 @@ pub(crate) fn srs_prefix<T>(bases: &[T], n: usize) -> &[T] {
 
 /// The Dory polynomial commitment scheme over the pairing curve `C`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DorySchemeOf<C: DoryCurve>(pub(crate) PhantomData<fn() -> C>);
+pub struct DorySchemeOf<C: DoryCurve>(PhantomData<fn() -> C>);
 
 /// Dory's generator count depends on `ceil(max_log_n / 2)`, so odd/even pairs
 /// like 21 and 22 share the same generator bucket — but the URS derivation

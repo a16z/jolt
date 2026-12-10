@@ -96,52 +96,21 @@ pub use bn254_names::*;
 
 #[cfg(feature = "bn254")]
 mod bn254_names {
-    use std::marker::PhantomData;
+    use jolt_crypto::Bn254;
 
-    use jolt_crypto::{Bn254, Bn254GT};
-
-    use crate::curve::ArkProof;
     use crate::{
-        DoryCommitmentOf, DoryCurve, DoryHintOf, DoryPartialCommitmentOf, DoryProofOf,
-        DoryProverSetupOf, DorySchemeOf, DoryVerifierSetupOf,
+        DoryCommitmentOf, DoryHintOf, DoryPartialCommitmentOf, DoryProofOf, DoryProverSetupOf,
+        DorySchemeOf, DoryVerifierSetupOf,
     };
 
     /// Dory over BN254.
     pub type DoryScheme = DorySchemeOf<Bn254>;
-    /// The scheme value, for passing `DoryScheme` as an expression the way a
-    /// unit struct's name is passed.
-    #[expect(
-        non_upper_case_globals,
-        reason = "shares the type alias's name, as a unit struct's value does"
-    )]
-    pub const DoryScheme: DoryScheme = DorySchemeOf(PhantomData);
     pub type DoryCommitment = DoryCommitmentOf<Bn254>;
     pub type DoryHint = DoryHintOf<Bn254>;
     pub type DoryPartialCommitment = DoryPartialCommitmentOf<Bn254>;
     pub type DoryProof = DoryProofOf<Bn254>;
     pub type DoryProverSetup = DoryProverSetupOf<Bn254>;
     pub type DoryVerifierSetup = DoryVerifierSetupOf<Bn254>;
-
-    // A type alias cannot construct a tuple struct, so each tuple-struct
-    // alias gets a same-named constructor function.
-    #[expect(non_snake_case, reason = "constructs the type alias of the same name")]
-    pub const fn DoryCommitment(inner: Bn254GT) -> DoryCommitment {
-        DoryCommitmentOf(inner)
-    }
-    #[expect(non_snake_case, reason = "constructs the type alias of the same name")]
-    pub const fn DoryProof(inner: ArkProof<Bn254>) -> DoryProof {
-        DoryProofOf(inner)
-    }
-    #[expect(non_snake_case, reason = "constructs the type alias of the same name")]
-    pub const fn DoryProverSetup(inner: <Bn254 as DoryCurve>::ArkProverSetup) -> DoryProverSetup {
-        DoryProverSetupOf(inner)
-    }
-    #[expect(non_snake_case, reason = "constructs the type alias of the same name")]
-    pub const fn DoryVerifierSetup(
-        inner: <Bn254 as DoryCurve>::ArkVerifierSetup,
-    ) -> DoryVerifierSetup {
-        DoryVerifierSetupOf(inner)
-    }
 }
 
 #[cfg(feature = "bls12-381")]
@@ -149,78 +118,19 @@ pub use bls12_381_names::*;
 
 #[cfg(feature = "bls12-381")]
 mod bls12_381_names {
-    use std::marker::PhantomData;
+    use jolt_crypto::Bls12381;
 
-    use jolt_crypto::{Bls12381, Bls12381GT};
-
-    use crate::curve::ArkProof;
     use crate::{
-        DoryCommitmentOf, DoryCurve, DoryHintOf, DoryPartialCommitmentOf, DoryProofOf,
-        DoryProverSetupOf, DorySchemeOf, DoryVerifierSetupOf,
+        DoryCommitmentOf, DoryHintOf, DoryPartialCommitmentOf, DoryProofOf, DoryProverSetupOf,
+        DorySchemeOf, DoryVerifierSetupOf,
     };
 
     /// Dory over BLS12-381.
     pub type Bls12381DoryScheme = DorySchemeOf<Bls12381>;
-    #[expect(
-        non_upper_case_globals,
-        reason = "shares the type alias's name, as a unit struct's value does"
-    )]
-    pub const Bls12381DoryScheme: Bls12381DoryScheme = DorySchemeOf(PhantomData);
     pub type Bls12381DoryCommitment = DoryCommitmentOf<Bls12381>;
     pub type Bls12381DoryHint = DoryHintOf<Bls12381>;
     pub type Bls12381DoryPartialCommitment = DoryPartialCommitmentOf<Bls12381>;
     pub type Bls12381DoryProof = DoryProofOf<Bls12381>;
     pub type Bls12381DoryProverSetup = DoryProverSetupOf<Bls12381>;
     pub type Bls12381DoryVerifierSetup = DoryVerifierSetupOf<Bls12381>;
-
-    // A type alias cannot construct a tuple struct, so each tuple-struct
-    // alias gets a same-named constructor function.
-    #[expect(non_snake_case, reason = "constructs the type alias of the same name")]
-    pub const fn Bls12381DoryCommitment(inner: Bls12381GT) -> Bls12381DoryCommitment {
-        DoryCommitmentOf(inner)
-    }
-    #[expect(non_snake_case, reason = "constructs the type alias of the same name")]
-    pub const fn Bls12381DoryProof(inner: ArkProof<Bls12381>) -> Bls12381DoryProof {
-        DoryProofOf(inner)
-    }
-    #[expect(non_snake_case, reason = "constructs the type alias of the same name")]
-    pub const fn Bls12381DoryProverSetup(
-        inner: <Bls12381 as DoryCurve>::ArkProverSetup,
-    ) -> Bls12381DoryProverSetup {
-        DoryProverSetupOf(inner)
-    }
-    #[expect(non_snake_case, reason = "constructs the type alias of the same name")]
-    pub const fn Bls12381DoryVerifierSetup(
-        inner: <Bls12381 as DoryCurve>::ArkVerifierSetup,
-    ) -> Bls12381DoryVerifierSetup {
-        DoryVerifierSetupOf(inner)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[cfg(feature = "bn254")]
-    #[test]
-    fn bn254_tuple_aliases_are_value_constructors() {
-        use crate::{DoryCommitment, DoryProof, DoryProverSetup, DoryVerifierSetup};
-
-        let _: fn(_) -> DoryCommitment = DoryCommitment;
-        let _: fn(_) -> DoryProof = DoryProof;
-        let _: fn(_) -> DoryProverSetup = DoryProverSetup;
-        let _: fn(_) -> DoryVerifierSetup = DoryVerifierSetup;
-    }
-
-    #[cfg(feature = "bls12-381")]
-    #[test]
-    fn bls12_381_tuple_aliases_are_value_constructors() {
-        use crate::{
-            Bls12381DoryCommitment, Bls12381DoryProof, Bls12381DoryProverSetup,
-            Bls12381DoryVerifierSetup,
-        };
-
-        let _: fn(_) -> Bls12381DoryCommitment = Bls12381DoryCommitment;
-        let _: fn(_) -> Bls12381DoryProof = Bls12381DoryProof;
-        let _: fn(_) -> Bls12381DoryProverSetup = Bls12381DoryProverSetup;
-        let _: fn(_) -> Bls12381DoryVerifierSetup = Bls12381DoryVerifierSetup;
-    }
 }
