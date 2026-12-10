@@ -34,6 +34,7 @@
 
 use std::error::Error;
 use std::fs;
+use std::hash::{DefaultHasher, Hasher};
 use std::io::{Result, Write as _};
 #[cfg(not(feature = "akita"))]
 use std::num::NonZeroUsize;
@@ -43,6 +44,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::ValueEnum;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use jolt_akita::AkitaProverSetup;
 #[cfg(feature = "akita")]
 use jolt_akita::{AkitaChunkProfile, AkitaField};
 #[cfg(not(feature = "akita"))]
@@ -75,8 +78,8 @@ type ProofField = AkitaField;
 #[cfg(not(feature = "akita"))]
 use jolt_transcript::{Keccak, ProverState, VerifierState};
 use jolt_witness::{JoltVmWitnessConfig, JoltVmWitnessInputs, TraceBackend};
-#[cfg(not(feature = "akita"))]
 use rayon::ThreadPoolBuilder;
+use serde_json::Value;
 use tracer::execution_backend::TracerBackend;
 
 use crate::JoltBackend;
@@ -92,6 +95,7 @@ const CYCLES_PER_SHA3: f64 = 4330.0;
 const CYCLES_PER_BTREEMAP_OP: f64 = 1550.0;
 const CYCLES_PER_FIBONACCI_UNIT: f64 = 12.0;
 const SAFETY_MARGIN: f64 = 0.9;
+const RAYON_WORKER_STACK_BYTES: usize = 64 << 20;
 const LEGACY_TIMINGS_HEADER: &str = "benchmark_name,scale,prover_time_s,trace_length,proving_hz,proof_size,proof_size_compressed,backend";
 const TIMINGS_HEADER: &str = "benchmark_name,scale,prover_time_s,trace_length,proving_hz,proof_size,proof_size_compressed,backend,setup_time_s,verifier_parallel_time_s,verifier_single_thread_time_s,verifier_parallel_threads";
 
@@ -131,7 +135,7 @@ fn trace_name(workload: Workload, scale: u32, backend: BackendKind) -> String {
 
 /// Profiling workloads. The secp256k1 batch uses explicit operation counts
 /// from `scripts/bench/suites.json`, not the telemetry specification's scales.
-#[derive(Debug, Copy, Clone, ValueEnum)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, ValueEnum)]
 pub enum Workload {
     Fibonacci,
     Sha2Chain,
@@ -267,6 +271,9 @@ impl OutputFormat {
 pub enum BackendKind {
     Reference,
     Optimized,
+    /// Apple GPU kernels over the optimized tier (Akita only).
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    Metal,
 }
 
 impl BackendKind {
@@ -278,6 +285,18 @@ impl BackendKind {
         match self {
             Self::Reference => "reference",
             Self::Optimized => "optimized",
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal => "metal",
+        }
+    }
+
+    /// Whether `--result-json` accepts this backend: the performance tiers.
+    fn reports_result_json(self) -> bool {
+        match self {
+            Self::Reference => false,
+            Self::Optimized => true,
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal => true,
         }
     }
 
@@ -288,6 +307,8 @@ impl BackendKind {
         match self {
             Self::Reference => "",
             Self::Optimized => "_optimized",
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal => "_metal",
         }
     }
 }
@@ -312,7 +333,7 @@ fn parse_akita_chunk_profile(value: &str) -> StdResult<AkitaChunkProfile, String
 }
 
 /// `profile` subcommand arguments.
-#[derive(Debug, clap::Args)]
+#[derive(Clone, Debug, clap::Args)]
 pub struct ProfileArgs {
     /// Workload to prove.
     #[clap(long, value_enum)]
@@ -351,6 +372,23 @@ pub struct ProfileArgs {
     /// Full-resolution metrics, written only after both verifications pass.
     #[clap(long, requires_all = ["guest_elf", "input_file"])]
     pub result_json: Option<PathBuf>,
+
+    /// Write the verified proof in bincode wire format. With `--warmup`,
+    /// writes only the timed proof.
+    #[clap(long, value_name = "PATH")]
+    pub proof_out: Option<PathBuf>,
+
+    /// Verify a different workload in this process before measuring --name.
+    #[clap(long, value_enum, requires_all = ["warmup_guest_elf", "warmup_input_file", "result_json"])]
+    pub warmup: Option<Workload>,
+
+    /// Prebuilt ELF for --warmup.
+    #[clap(long, requires = "warmup")]
+    pub warmup_guest_elf: Option<PathBuf>,
+
+    /// Exact postcard input bytes for --warmup.
+    #[clap(long, requires = "warmup")]
+    pub warmup_input_file: Option<PathBuf>,
 
     /// Akita witness geometry as w<chunks>r<levels>, for example w2r3.
     #[cfg(feature = "akita")]
@@ -500,14 +538,20 @@ impl ProfileArgs {
         let name = format!("{}{PROTOCOL_SUFFIX}", self.name.as_str());
         #[cfg(feature = "akita")]
         let name = format!("{name}{}", self.chunk_profile_suffix());
-        format!("{name}{}", self.streaming_suffix())
+        format!("{name}{}{}", self.streaming_suffix(), self.warmup_suffix())
     }
 
     fn trace_name(&self, scale: u32) -> String {
         let name = trace_name(self.name, scale, self.backend);
         #[cfg(feature = "akita")]
         let name = format!("{name}{}", self.chunk_profile_suffix());
-        format!("{name}{}", self.streaming_suffix())
+        format!("{name}{}{}", self.streaming_suffix(), self.warmup_suffix())
+    }
+
+    fn warmup_suffix(&self) -> String {
+        self.warmup.map_or_else(String::new, |warmup| {
+            format!("_after_{}", warmup.as_str().replace('-', "_"))
+        })
     }
 }
 
@@ -951,7 +995,11 @@ fn reserve_profile_owners<F: JoltField>(
     Ok(budget)
 }
 
-fn run_workload(args: &ProfileArgs, scale: u32, run_dir: &Path) -> ProfileResult<()> {
+fn prove_profile_workload(
+    args: &ProfileArgs,
+    scale: u32,
+    fixed: Option<(Instant, GuestElf, Vec<u8>)>,
+) -> ProfileResult<(ProvenRun, usize)> {
     let workload = args.name;
     let backend = args.backend;
     let bench_name = workload.as_str();
@@ -959,22 +1007,23 @@ fn run_workload(args: &ProfileArgs, scale: u32, run_dir: &Path) -> ProfileResult
     let max_trace_length = 1usize << scale;
     let bench_target = (max_trace_length as f64 * SAFETY_MARGIN) as usize;
     tracing::info!("Running modular {bench_name} profile at scale 2^{scale}");
-
-    if args.result_json.is_some() {
-        assert_eq!(args.backend, BackendKind::Optimized);
-        assert_eq!(args.format, OutputFormat::None);
-        assert!(args.guest_elf.is_some() && args.input_file.is_some());
-    }
-    let e2e_start = Instant::now();
-    let input = args.input_file.as_ref().map_or_else(
-        || workload.input(bench_target),
-        |path| fs::read(path).expect("read fixed guest input"),
-    );
+    let (e2e_start, elf, input) = if let Some((start, elf, input)) = fixed {
+        (start, Some(elf), input)
+    } else {
+        let start = Instant::now();
+        let input = args.input_file.as_ref().map_or_else(
+            || workload.input(bench_target),
+            |path| fs::read(path).expect("read fixed guest input"),
+        );
+        let elf = args
+            .guest_elf
+            .as_ref()
+            .map(|path| GuestElf::read(path.clone()).expect("read prebuilt guest ELF"));
+        (start, elf, input)
+    };
 
     let mut program = workload.program();
-    if let Some(path) = &args.guest_elf {
-        program.elf = Some(GuestElf::read(path.clone()).expect("read prebuilt guest ELF"));
-    }
+    program.elf = elf;
     #[cfg(feature = "field-inline")]
     if workload.uses_field_inline() {
         program.enable_field_inline();
@@ -1037,25 +1086,119 @@ fn run_workload(args: &ProfileArgs, scale: u32, run_dir: &Path) -> ProfileResult
         e2e_start,
         memory_budget,
     )?;
-    let (duration, proof_size) = (run.duration, run.proof_size);
+    Ok((run, trace_length))
+}
 
+fn measurement(args: &ProfileArgs, scale: u32, run: &ProvenRun, trace_length: usize) -> Value {
+    serde_json::json!({
+        "workload": args.name.as_str(),
+        "pcs": PROTOCOL,
+        "backend": args.backend.as_str(),
+        "streaming_families": args.streaming_families(),
+        "scale_log2": scale,
+        "e2e_s": run.e2e_duration.as_secs_f64(),
+        "prove_s": run.duration.as_secs_f64(),
+        "setup_s": run.setup_duration.as_secs_f64(),
+        "verify_s": run.verifier_parallel.seconds(),
+        "verify_single_s": run.verifier_single_threaded.seconds(),
+        "proof_bytes": run.proof_size,
+        "public_output": &run.public_output,
+        "trace_rows": trace_length,
+        "padded_trace_rows": run.padded_trace_rows,
+    })
+}
+
+fn workload_fingerprint(bytes: &[u8]) -> u64 {
+    let mut hash = DefaultHasher::new();
+    hash.write(bytes);
+    hash.finish()
+}
+
+struct WarmProvenRun {
+    measured: (ProvenRun, usize),
+    warmup: Value,
+}
+
+fn prove_with_warmup(
+    args: &ProfileArgs,
+    scale: u32,
+    warmup: Workload,
+) -> ProfileResult<WarmProvenRun> {
+    let (Some(elf), Some(input), Some(warmup_elf), Some(warmup_input), Some(_)) = (
+        &args.guest_elf,
+        &args.input_file,
+        &args.warmup_guest_elf,
+        &args.warmup_input_file,
+        &args.result_json,
+    ) else {
+        return Err("--warmup requires both guests' ELFs and inputs and --result-json".into());
+    };
+    let mut warmup_args = args.clone();
+    warmup_args.name = warmup;
+    warmup_args.proof_out = None;
+    let warmup_start = Instant::now();
+    let warmup_elf = GuestElf::read(warmup_elf.clone())?;
+    let warmup_input = fs::read(warmup_input)?;
+    let warmup_elf_id = workload_fingerprint(warmup_elf.bytes());
+    let warmup_input_id = workload_fingerprint(&warmup_input);
+    let warmup_metrics = {
+        let (run, rows) = prove_profile_workload(
+            &warmup_args,
+            scale,
+            Some((warmup_start, warmup_elf, warmup_input)),
+        )?;
+        measurement(&warmup_args, scale, &run, rows)
+    };
+
+    let e2e_start = Instant::now();
+    let elf = GuestElf::read(elf.clone())?;
+    let input = fs::read(input)?;
+    if args.name == warmup || workload_fingerprint(elf.bytes()) == warmup_elf_id {
+        return Err("consecutive proofs must use different workloads and guest ELFs".into());
+    }
+    if workload_fingerprint(&input) == warmup_input_id {
+        return Err("each proof must use fresh input bytes".into());
+    }
+    let measured = prove_profile_workload(args, scale, Some((e2e_start, elf, input)))?;
+    Ok(WarmProvenRun {
+        measured,
+        warmup: warmup_metrics,
+    })
+}
+
+fn run_workload(args: &ProfileArgs, scale: u32, run_dir: &Path) -> ProfileResult<()> {
+    // Rayon workers default to 2 MiB stacks, and a worker that waits in a
+    // nested `join` runs stolen jobs on top of its own frames: a full-size
+    // Metal run aborted with a worker stack overflow before the proof.
+    // Akita's own harness sizes its pool the same way. The stacks are
+    // reserved address space, committed only as they are touched.
+    if let Err(error) = ThreadPoolBuilder::new()
+        .stack_size(RAYON_WORKER_STACK_BYTES)
+        .thread_name(|index| format!("jolt-rayon-{index}"))
+        .build_global()
+    {
+        tracing::warn!(%error, "the global Rayon pool was already built with default stacks");
+    }
+
+    if args.result_json.is_some() {
+        assert!(args.backend.reports_result_json());
+        assert_eq!(args.format, OutputFormat::None);
+        assert!(args.guest_elf.is_some() && args.input_file.is_some());
+    }
+    let ((run, trace_length), warmup) = if let Some(warmup) = args.warmup {
+        let run = prove_with_warmup(args, scale, warmup)?;
+        (run.measured, Some(run.warmup))
+    } else {
+        (prove_profile_workload(args, scale, None)?, None)
+    };
+    let (duration, proof_size) = (run.duration, run.proof_size);
+    let bench_name = args.name.as_str();
+    let backend_label = args.backend.as_str();
     if let Some(path) = &args.result_json {
-        let metrics = serde_json::json!({
-            "workload": bench_name,
-            "pcs": PROTOCOL,
-            "backend": backend_label,
-            "streaming_families": args.streaming_families(),
-            "scale_log2": scale,
-            "e2e_s": run.e2e_duration.as_secs_f64(),
-            "prove_s": duration.as_secs_f64(),
-            "setup_s": run.setup_duration.as_secs_f64(),
-            "verify_s": run.verifier_parallel.seconds(),
-            "verify_single_s": run.verifier_single_threaded.seconds(),
-            "proof_bytes": proof_size,
-            "public_output": &run.public_output,
-            "trace_rows": trace_length,
-            "padded_trace_rows": run.padded_trace_rows,
-        });
+        let mut metrics = measurement(args, scale, &run, trace_length);
+        if let Some(warmup) = warmup {
+            metrics["warmup"] = warmup;
+        }
         fs::write(
             path,
             serde_json::to_vec(&metrics).expect("encode measurement"),
@@ -1194,17 +1337,15 @@ fn prove_workload(
         JoltVmWitnessInputs::new(jolt_program, &program_preprocessing, trace_output),
     ));
 
+    // Measured window: the full modular prove in cold mode, plus backend
+    // construction and teardown in warm mode (`Instant` is the `--format none`
+    // no-subscriber baseline).
+    let now = Instant::now();
     let backend = match args.backend {
         BackendKind::Reference => JoltBackend::<Fr, DoryScheme>::reference(),
         BackendKind::Optimized => JoltBackend::<Fr, DoryScheme>::optimized()
             .with_streaming(args.streaming.unwrap_or_default().families),
     };
-
-    // --- The measured window: the full modular prove (witness
-    // materialization, commitment, all sumcheck stages, joint opening). The
-    // `jolt_prover::prove` root span covers exactly this interval; the
-    // Instant is the `--format none` no-subscriber baseline.
-    let now = Instant::now();
     let proof = crate::dory::prove::<Fr, DoryScheme, Pedersen<Bn254G1>, ProverState<Keccak>>(
         backend.with_witness(&witness),
         &prover_preprocessing,
@@ -1213,11 +1354,17 @@ fn prove_workload(
         &public_io,
     )
     .expect("modular prove");
+    if args.warmup.is_some() {
+        drop(backend);
+        drop(witness);
+        drop(prover_preprocessing.pcs_setup);
+        jolt_kernels::mem::wait_for_background_work();
+    }
     let duration = now.elapsed();
 
-    let proof_size = bincode::serde::encode_to_vec(&proof, bincode::config::standard())
-        .expect("serialize proof")
-        .len();
+    let proof_wire = bincode::serde::encode_to_vec(&proof, bincode::config::standard())
+        .expect("serialize proof");
+    let proof_size = proof_wire.len();
     let e2e_duration = e2e_start.elapsed();
 
     let parallel_threads = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
@@ -1244,6 +1391,10 @@ fn prove_workload(
         .install(|| measure_verifier(VerificationMode::Parallel, parallel_threads, verify));
     let verifier_single_threaded = single_threaded_pool
         .install(|| measure_verifier(VerificationMode::SingleThreaded, 1, verify));
+
+    if let Some(path) = &args.proof_out {
+        fs::write(path, &proof_wire)?;
+    }
 
     Ok(ProvenRun {
         duration,
@@ -1273,11 +1424,14 @@ fn prove_workload(
     use jolt_transcript::{Keccak, ProverState, VerifierState};
     use jolt_verifier::{JoltVerifierPreprocessing, ProgramPreprocessing};
 
-    let backend = match args.backend {
-        BackendKind::Reference => JoltBackend::reference(),
-        BackendKind::Optimized => {
-            JoltBackend::optimized().with_streaming(args.streaming.unwrap_or_default().families)
-        }
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    let cold_metal = if args.warmup.is_none() && args.backend == BackendKind::Metal {
+        jolt_akita::set_metal_pcs(true);
+        Some(JoltBackend::metal_for_trace(
+            trace_output.trace.proof_len().next_power_of_two(),
+        )?)
+    } else {
+        None
     };
 
     let memory_layout = program_preprocessing.memory_layout.clone();
@@ -1314,6 +1468,8 @@ fn prove_workload(
         &[],
     )
     .expect("Akita setup parameters");
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    let bytecode_len = program_preprocessing.bytecode.code_size;
     let shared = JoltSharedPreprocessing::new(program_preprocessing).expect("shared preprocessing");
     let setup_span = tracing::info_span!("profile_pcs_setup", protocol = PROTOCOL);
     let setup_guard = setup_span.enter();
@@ -1334,6 +1490,12 @@ fn prove_workload(
     };
     let pcs_setup = if args.streaming.unwrap_or_default().ring_switch {
         pcs_setup.with_streamed_ring_switch()?
+    } else {
+        pcs_setup
+    };
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    let pcs_setup = if cold_metal.is_some() {
+        prepare_metal_pcs(pcs_setup, &config, bytecode_len)
     } else {
         pcs_setup
     };
@@ -1362,27 +1524,68 @@ fn prove_workload(
         ),
         JoltVmWitnessInputs::new(jolt_program, &program_preprocessing, trace_output),
     );
-    // --- The measured window: the full Akita prove (OneHotTrace assembly
-    // and native commit, all sumcheck stages, and the native grouped opening).
-    // The `jolt_prover::prove` root span covers exactly
-    // this interval; the Instant is the `--format none` baseline.
+    // Measured window: the full Akita prove in cold mode, plus backend
+    // construction, Metal setup preparation, and teardown in warm mode
+    // (`Instant` is the `--format none` baseline).
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    let mut prover_preprocessing = prover_preprocessing;
     let now = Instant::now();
+    let backend = match args.backend {
+        BackendKind::Reference => JoltBackend::reference(),
+        BackendKind::Optimized => {
+            JoltBackend::optimized().with_streaming(args.streaming.unwrap_or_default().families)
+        }
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        BackendKind::Metal => {
+            if let Some(backend) = cold_metal {
+                backend
+            } else {
+                jolt_akita::set_metal_pcs(true);
+                let backend = JoltBackend::metal_for_trace(config.trace_length)?;
+                prover_preprocessing.pcs_setup =
+                    prepare_metal_pcs(prover_preprocessing.pcs_setup, &config, bytecode_len);
+                backend
+            }
+        }
+    };
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    let mut retained_witness = None;
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    let context = if args.warmup.is_some() && args.backend == BackendKind::Metal {
+        backend
+            .with_witness(witness)
+            .release_witness_before_opening()
+    } else {
+        backend.with_witness(&*retained_witness.insert(witness))
+    };
+    #[cfg(not(all(feature = "metal", target_os = "macos")))]
+    let context = backend.with_witness(&witness);
     let proof = crate::akita::prove::<AkitaField, AkitaScheme, AkitaVc, ProverState<Keccak>>(
-        backend.with_witness(&witness),
+        context,
         &prover_preprocessing,
         &config,
         None,
         &public_io,
     )
     .expect("modular Akita prove");
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    let witness = retained_witness;
+    if args.warmup.is_some() {
+        drop(witness);
+        drop(prover_preprocessing.pcs_setup);
+        jolt_kernels::mem::wait_for_background_work();
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        backend.wait_for_pending_metal_commands()?;
+        drop(backend);
+    }
     let duration = now.elapsed();
 
     // Akita's opening is the argument string's suffix, after the stage 1-7
     // prover messages.
     let argument_string_size = proof.narg.len();
-    let proof_size = bincode::serde::encode_to_vec(&proof, bincode::config::standard())
-        .expect("serialize Akita proof")
-        .len();
+    let proof_wire = bincode::serde::encode_to_vec(&proof, bincode::config::standard())
+        .expect("serialize Akita proof");
+    let proof_size = proof_wire.len();
     let e2e_duration = e2e_start.elapsed();
     tracing::info!(
         argument_string_size,
@@ -1407,6 +1610,10 @@ fn prove_workload(
         measure_verifier(VerificationMode::SingleThreaded, 1, verify)
     });
 
+    if let Some(path) = &args.proof_out {
+        fs::write(path, &proof_wire)?;
+    }
+
     Ok(ProvenRun {
         duration,
         e2e_duration,
@@ -1417,6 +1624,26 @@ fn prove_workload(
         padded_trace_rows: config.trace_length,
         public_output: public_io.outputs,
     })
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+fn prepare_metal_pcs(
+    setup: AkitaProverSetup,
+    config: &ProverConfig,
+    bytecode_len: usize,
+) -> AkitaProverSetup {
+    use jolt_akita::AkitaScheme;
+    use jolt_claims::protocols::jolt::lattice::increments::FusedIncLayout;
+
+    let setup = setup.with_resident_ntt_caches();
+    AkitaScheme::predict_bounded_object_profile(
+        &setup,
+        FusedIncLayout::new(config.trace_length.ilog2() as usize).num_vars(),
+    );
+    if let Ok((shape, _, _)) = crate::akita::one_hot_trace_setup_shape(config, bytecode_len) {
+        AkitaScheme::prepare_trace_commit_matrix(&setup, config.trace_length, shape.num_polys);
+    }
+    setup
 }
 
 fn profile_witness(config: JoltVmWitnessConfig, inputs: JoltVmWitnessInputs) -> TraceBackend {

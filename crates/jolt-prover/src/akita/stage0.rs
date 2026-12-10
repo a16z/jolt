@@ -107,6 +107,8 @@ where
         untrusted_advice_present,
         false,
     )?;
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    backend.publish_metal_write_protected_intervals(&checked.write_protected_word_intervals);
 
     let mut transcript = T::init(
         &JOLT_SESSION,
