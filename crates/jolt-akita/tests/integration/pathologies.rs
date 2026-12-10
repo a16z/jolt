@@ -14,12 +14,14 @@ use jolt_akita::{
     AkitaBackendFlavor, AkitaBatchProof, AkitaCommitment, AkitaNativeBatchStatement,
     AkitaNativeBatching, AkitaScheme,
 };
-use jolt_openings::{BatchOpeningScheme, CommitmentScheme, OpeningsError};
+use jolt_openings::{
+    BatchOpeningScheme, CommitmentScheme, OpeningsError, VerifierCommitmentScheme,
+};
 use jolt_poly::{MultilinearPoly, OneHotPolynomial, Polynomial};
 use jolt_transcript::{prover_transcript, Blake2b512};
 use serde_json::{json, Value};
 
-type VerifierSetup = <AkitaScheme as CommitmentScheme>::VerifierSetup;
+type VerifierSetup = <AkitaScheme as VerifierCommitmentScheme>::VerifierSetup;
 
 #[test]
 fn akita_public_commit_rejects_unsupported_one_hot_shape() {

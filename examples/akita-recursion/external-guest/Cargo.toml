@@ -6,7 +6,7 @@ publish = false
 [features]
 guest = [
   "dep:jolt-akita-external",
-  "dep:jolt-akita",
+  "dep:jolt-akita-verifier",
   "jolt/guest-std",
   "jolt/stdout",
   "jolt/random",
@@ -17,7 +17,7 @@ jolt = { package = "jolt-sdk", path = "../../../jolt-sdk", default-features = fa
 jolt-akita-external = { path = "../replay", features = [
   "akita",
 ], optional = true }
-jolt-akita = { workspace = true, optional = true }
+jolt-akita-verifier = { workspace = true, optional = true }
 [lib]
 test = false
 doctest = false

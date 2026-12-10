@@ -14,7 +14,10 @@ use dory::primitives::poly::{MultilinearLagrange, Polynomial as DoryPolynomial};
 use dory::setup::ProverSetup;
 use dory::Mode;
 use jolt_crypto::{Commitment, DeriveSetup, JoltGroup, PedersenSetup};
-use jolt_openings::{AdditivelyHomomorphic, CommitmentScheme, OpeningsError, ZkOpeningScheme};
+use jolt_openings::{
+    AdditivelyHomomorphic, CommitmentScheme, OpeningsError, VerifierAdditivelyHomomorphic,
+    VerifierCommitmentScheme, VerifierZkOpeningScheme, ZkOpeningScheme,
+};
 use jolt_poly::MultilinearPoly;
 use jolt_transcript::FieldTranscript;
 use rand_core::{CryptoRng, OsRng, RngCore};
@@ -117,12 +120,51 @@ impl<C: DoryCurve> Commitment for DorySchemeOf<C> {
     type Output = DoryCommitmentOf<C>;
 }
 
-impl<C: DoryCurve> CommitmentScheme for DorySchemeOf<C> {
+impl<C: DoryCurve> VerifierCommitmentScheme for DorySchemeOf<C> {
     type Field = C::ScalarField;
     type Proof = DoryProofOf<C>;
-    type ProverSetup = DoryProverSetupOf<C>;
     type VerifierSetup = DoryVerifierSetupOf<C>;
     type VerificationContext<'a> = ();
+
+    #[tracing::instrument(skip_all, name = "DoryScheme::verify")]
+    fn verify(
+        commitment: &Self::Output,
+        point: &[C::ScalarField],
+        eval: C::ScalarField,
+        proof: &Self::Proof,
+        setup: &Self::VerifierSetup,
+        transcript: &mut impl FieldTranscript<Self::Field>,
+    ) -> Result<(), OpeningsError> {
+        check_matrix_shape(proof, point.len())?;
+        let ark_point = ark_point::<C>(point);
+        let ark_eval = C::fr_to_ark(&eval);
+        let ark_commitment = C::gt_to_ark(&commitment.0);
+        let mut dory_transcript = JoltToDoryTranscript::<C, _>::new(transcript);
+
+        if proof.0.e2.is_some()
+            || proof.0.y_com.is_some()
+            || proof.0.sigma1_proof.is_some()
+            || proof.0.sigma2_proof.is_some()
+            || proof.0.scalar_product_proof.is_some()
+        {
+            return Err(OpeningsError::VerificationFailed);
+        }
+
+        dory::verify::<C::ArkFr, C::Engine, C::G1Routines, C::G2Routines, _>(
+            ark_commitment,
+            ark_eval,
+            &ark_point,
+            &proof.0,
+            (*setup.0).clone(),
+            &mut dory_transcript,
+        )
+        .map_err(|_| OpeningsError::VerificationFailed)?;
+        dory_transcript.finish()
+    }
+}
+
+impl<C: DoryCurve> CommitmentScheme for DorySchemeOf<C> {
+    type ProverSetup = DoryProverSetupOf<C>;
     type OpeningHint = DoryHintOf<C>;
     type SetupParams = usize;
 
@@ -191,57 +233,11 @@ impl<C: DoryCurve> CommitmentScheme for DorySchemeOf<C> {
 
         Ok(DoryProofOf(proof))
     }
-
-    #[tracing::instrument(skip_all, name = "DoryScheme::verify")]
-    fn verify(
-        commitment: &Self::Output,
-        point: &[C::ScalarField],
-        eval: C::ScalarField,
-        proof: &Self::Proof,
-        setup: &Self::VerifierSetup,
-        transcript: &mut impl FieldTranscript<Self::Field>,
-    ) -> Result<(), OpeningsError> {
-        check_matrix_shape(proof, point.len())?;
-        let ark_point = ark_point::<C>(point);
-        let ark_eval = C::fr_to_ark(&eval);
-        let ark_commitment = C::gt_to_ark(&commitment.0);
-        let mut dory_transcript = JoltToDoryTranscript::<C, _>::new(transcript);
-
-        if proof.0.e2.is_some()
-            || proof.0.y_com.is_some()
-            || proof.0.sigma1_proof.is_some()
-            || proof.0.sigma2_proof.is_some()
-            || proof.0.scalar_product_proof.is_some()
-        {
-            return Err(OpeningsError::VerificationFailed);
-        }
-
-        dory::verify::<C::ArkFr, C::Engine, C::G1Routines, C::G2Routines, _>(
-            ark_commitment,
-            ark_eval,
-            &ark_point,
-            &proof.0,
-            (*setup.0).clone(),
-            &mut dory_transcript,
-        )
-        .map_err(|_| OpeningsError::VerificationFailed)?;
-        dory_transcript.finish()
-    }
 }
 
+impl<C: DoryCurve> VerifierAdditivelyHomomorphic for DorySchemeOf<C> {}
+
 impl<C: DoryCurve> AdditivelyHomomorphic for DorySchemeOf<C> {
-    #[tracing::instrument(skip_all, name = "DoryScheme::combine")]
-    fn combine(commitments: &[Self::Output], scalars: &[Self::Field]) -> Self::Output {
-        assert_eq!(commitments.len(), scalars.len());
-
-        let ark_commitments: Vec<C::ArkGT> =
-            commitments.iter().map(|c| C::gt_to_ark(&c.0)).collect();
-        let ark_scalars: Vec<C::ArkFr> = scalars.iter().map(C::fr_to_ark).collect();
-        let combined = C::Engine::gt_msm(&ark_commitments, &ark_scalars);
-
-        DoryCommitmentOf(C::ark_to_gt(&combined))
-    }
-
     #[tracing::instrument(skip_all, name = "DoryScheme::combine_hints")]
     fn combine_hints(hints: Vec<Self::OpeningHint>, scalars: &[Self::Field]) -> Self::OpeningHint {
         assert_eq!(hints.len(), scalars.len());
@@ -280,8 +276,46 @@ impl<C: DoryCurve> AdditivelyHomomorphic for DorySchemeOf<C> {
     }
 }
 
-impl<C: DoryCurve> ZkOpeningScheme for DorySchemeOf<C> {
+impl<C: DoryCurve> VerifierZkOpeningScheme for DorySchemeOf<C> {
     type HidingCommitment = C::G1;
+
+    #[tracing::instrument(skip_all, name = "DoryScheme::verify_zk")]
+    fn verify_zk(
+        commitment: &Self::Output,
+        point: &[C::ScalarField],
+        proof: &Self::Proof,
+        setup: &Self::VerifierSetup,
+        transcript: &mut impl FieldTranscript<Self::Field>,
+    ) -> Result<Self::HidingCommitment, OpeningsError> {
+        check_matrix_shape(proof, point.len())?;
+        let ark_point = ark_point::<C>(point);
+        // In ZK mode dory::verify reads the evaluation commitment from `proof.y_com`,
+        // so the caller-side eval is unused here.
+        let dummy_eval = <C::ArkFr as DoryField>::zero();
+        let ark_commitment = C::gt_to_ark(&commitment.0);
+        let mut dory_transcript = JoltToDoryTranscript::<C, _>::new(transcript);
+        let hiding_commitment = proof
+            .0
+            .y_com
+            .map(C::ark_to_g1)
+            .ok_or(OpeningsError::VerificationFailed)?;
+
+        dory::verify::<C::ArkFr, C::Engine, C::G1Routines, C::G2Routines, _>(
+            ark_commitment,
+            dummy_eval,
+            &ark_point,
+            &proof.0,
+            (*setup.0).clone(),
+            &mut dory_transcript,
+        )
+        .map_err(|_| OpeningsError::VerificationFailed)?;
+        dory_transcript.finish()?;
+
+        Ok(hiding_commitment)
+    }
+}
+
+impl<C: DoryCurve> ZkOpeningScheme for DorySchemeOf<C> {
     type Blind = C::ScalarField;
 
     fn commit_zk<P: MultilinearPoly<C::ScalarField> + ?Sized>(
@@ -336,41 +370,6 @@ impl<C: DoryCurve> ZkOpeningScheme for DorySchemeOf<C> {
         })?;
 
         Ok((DoryProofOf(proof), y_com, blinding))
-    }
-
-    #[tracing::instrument(skip_all, name = "DoryScheme::verify_zk")]
-    fn verify_zk(
-        commitment: &Self::Output,
-        point: &[C::ScalarField],
-        proof: &Self::Proof,
-        setup: &Self::VerifierSetup,
-        transcript: &mut impl FieldTranscript<Self::Field>,
-    ) -> Result<Self::HidingCommitment, OpeningsError> {
-        check_matrix_shape(proof, point.len())?;
-        let ark_point = ark_point::<C>(point);
-        // In ZK mode dory::verify reads the evaluation commitment from `proof.y_com`,
-        // so the caller-side eval is unused here.
-        let dummy_eval = <C::ArkFr as DoryField>::zero();
-        let ark_commitment = C::gt_to_ark(&commitment.0);
-        let mut dory_transcript = JoltToDoryTranscript::<C, _>::new(transcript);
-        let hiding_commitment = proof
-            .0
-            .y_com
-            .map(C::ark_to_g1)
-            .ok_or(OpeningsError::VerificationFailed)?;
-
-        dory::verify::<C::ArkFr, C::Engine, C::G1Routines, C::G2Routines, _>(
-            ark_commitment,
-            dummy_eval,
-            &ark_point,
-            &proof.0,
-            (*setup.0).clone(),
-            &mut dory_transcript,
-        )
-        .map_err(|_| OpeningsError::VerificationFailed)?;
-        dory_transcript.finish()?;
-
-        Ok(hiding_commitment)
     }
 }
 

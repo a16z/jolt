@@ -1,6 +1,7 @@
 use std::io::Cursor;
 
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize, Compress, Validate};
+use dory::primitives::arithmetic::PairingCurve;
 use jolt_crypto::HomomorphicCommitment;
 use jolt_transcript::Encoding;
 use serde::ser::Error as _;
@@ -38,6 +39,24 @@ impl<C: DoryCurve> HomomorphicCommitment<C::ScalarField> for DoryCommitmentOf<C>
     #[inline]
     fn linear_combine(c1: &Self, c2: &Self, scalar: &C::ScalarField) -> Self {
         Self(HomomorphicCommitment::linear_combine(&c1.0, &c2.0, scalar))
+    }
+
+    /// Uses dory-pcs's windowed GT multi-exponentiation; `C::GT`'s `msm`
+    /// exponentiates term by term.
+    #[tracing::instrument(skip_all, name = "DoryCommitment::combine")]
+    fn combine(commitments: &[Self], scalars: &[C::ScalarField]) -> Self {
+        assert_eq!(
+            commitments.len(),
+            scalars.len(),
+            "combine: commitments/scalars length mismatch"
+        );
+        let ark_commitments: Vec<C::ArkGT> =
+            commitments.iter().map(|c| C::gt_to_ark(&c.0)).collect();
+        let ark_scalars: Vec<C::ArkFr> = scalars.iter().map(C::fr_to_ark).collect();
+        Self(C::ark_to_gt(&C::Engine::gt_msm(
+            &ark_commitments,
+            &ark_scalars,
+        )))
     }
 }
 
@@ -250,7 +269,7 @@ mod tests {
     use ark_ec::PrimeGroup;
     use dory::primitives::{Compress as DoryCompress, DorySerialize};
     use jolt_field::{Field, Ring};
-    use jolt_openings::{CommitmentScheme, ZkOpeningScheme};
+    use jolt_openings::{CommitmentScheme, VerifierCommitmentScheme, ZkOpeningScheme};
     use jolt_poly::Polynomial;
     use jolt_transcript::{protocol_tag, prover_transcript, Blake2b512};
     use rand_chacha::ChaCha20Rng;

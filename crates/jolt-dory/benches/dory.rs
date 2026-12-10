@@ -19,10 +19,12 @@ use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use jolt_crypto::Bls12381;
 #[cfg(feature = "bn254")]
 use jolt_crypto::Bn254;
-use jolt_dory::{DoryCurve, DorySchemeOf};
+use jolt_crypto::HomomorphicCommitment;
+use jolt_dory::{DoryCommitmentOf, DoryCurve, DorySchemeOf};
 use jolt_field::Field;
 use jolt_openings::{
-    AdditivelyHomomorphic, CommitmentScheme, StreamingCommitment, ZkOpeningScheme,
+    AdditivelyHomomorphic, CommitmentScheme, StreamingCommitment, VerifierCommitmentScheme,
+    VerifierZkOpeningScheme, ZkOpeningScheme,
 };
 use jolt_poly::{OneHotPolynomial, Polynomial};
 use jolt_transcript::{protocol_tag, prover_transcript, Blake2b512};
@@ -206,10 +208,7 @@ fn bench_combine<C: DoryCurve>(c: &mut Criterion, prefix: &str) {
 
         group.bench_with_input(BenchmarkId::from_parameter(num_vars), &num_vars, |b, _| {
             b.iter(|| {
-                <DorySchemeOf<C> as AdditivelyHomomorphic>::combine(
-                    &[commit_a.clone(), commit_b.clone()],
-                    &[s_a, s_b],
-                )
+                DoryCommitmentOf::<C>::combine(&[commit_a.clone(), commit_b.clone()], &[s_a, s_b])
             });
         });
     }
@@ -239,7 +238,7 @@ fn bench_combine_hints<C: DoryCurve>(c: &mut Criterion, prefix: &str) {
             |b, _| {
                 b.iter_batched(
                     || hints.clone(),
-                    |hs| <DorySchemeOf<C> as AdditivelyHomomorphic>::combine_hints(hs, &scalars),
+                    |hs| DorySchemeOf::<C>::combine_hints(hs, &scalars),
                     criterion::BatchSize::SmallInput,
                 );
             },
