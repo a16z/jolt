@@ -8,10 +8,10 @@
 //! selected row's own grammar.
 
 use akita_config::{CommitmentConfig, TrustedScheduleCatalog};
+use akita_error::AkitaError;
 use akita_params::{
     GroupCommitPhaseParams, OpeningClaimsLayout, OpeningScheduleSelection, PolynomialGroupLayout,
 };
-use akita_pcs::AkitaError;
 use akita_schedules::ResolvedScheduleRow;
 use jolt_field::Zero;
 use jolt_openings::OpeningsError;
@@ -135,7 +135,7 @@ fn expected_commitment_coeff_len_for_profile(
 }
 
 fn field_elem_bytes() -> usize {
-    use akita_pcs::AkitaSerialize;
+    use akita_serialization::AkitaSerialize;
     AkitaField::zero().compressed_size()
 }
 

@@ -9,9 +9,9 @@ use std::sync::Arc;
 
 use crate::support::{f, layout, polynomial};
 use jolt_akita::{
-    AkitaChunkProfile, AkitaScheduleArtifacts, AkitaScheme, AkitaSetupParams,
-    AkitaVerifierResources, AkitaVerifierSetup, GroupedScheduleParams, TraceOneHotRows,
-    TrustedBytes, AKITA_ONE_HOT_K16,
+    prepare_verifier_resources, AkitaChunkProfile, AkitaScheduleArtifacts, AkitaScheme,
+    AkitaSetupParams, AkitaVerifierResources, AkitaVerifierSetup, GroupedScheduleParams,
+    TraceOneHotRows, TrustedBytes, AKITA_ONE_HOT_K16,
 };
 use jolt_openings::{
     CommitmentGroupRole, CommitmentScheme, GroupBatchOpening, GroupOpeningClaim,
@@ -136,7 +136,7 @@ fn grouped_opening_proves_advice_larger_than_the_trace_group() {
         AkitaScheme::check_eof(pending, verifier_state).expect("the argument is read whole");
     }
 
-    let body = AkitaVerifierResources::prepare([Ok(transported.clone())])
+    let body = prepare_verifier_resources([Ok(transported.clone())])
         .expect("producer should prepare the grouped setup")
         .prepared_setup_bytes()
         .expect("producer should export its matrix and prefixes");
