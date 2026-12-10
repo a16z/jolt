@@ -1,7 +1,7 @@
 //! Return allocator-retained pages to the OS at memory lifetime boundaries.
 
 use std::any::Any;
-#[cfg(any(test, feature = "parallel"))]
+#[cfg(any(test, feature = "parallel", feature = "metal"))]
 use std::io::Result as IoResult;
 #[cfg(feature = "parallel")]
 use std::sync::Condvar;
@@ -18,7 +18,7 @@ fn unwind_if_safe(panic: Option<Box<dyn Any + Send>>) {
     }
 }
 
-#[cfg(any(test, feature = "parallel"))]
+#[cfg(any(test, feature = "parallel", feature = "metal"))]
 pub(crate) fn track_background_thread(worker: IoResult<JoinHandle<()>>) {
     let Ok(worker) = worker else { return };
     let first_panic = {
@@ -131,7 +131,7 @@ const PURGE_MIN_LOG_T: usize = 22;
 
 /// Purge after a large allocation generation dies.
 pub fn purge_retained_memory(log_t: usize) {
-    if log_t >= PURGE_MIN_LOG_T {
+    if !cfg!(feature = "metal") && log_t >= PURGE_MIN_LOG_T {
         let _ = release_retained_memory();
     }
 }

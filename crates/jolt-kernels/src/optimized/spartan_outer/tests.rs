@@ -101,6 +101,9 @@ fn synthetic_rows(log_t: usize, seed: u64) -> Vec<SpartanOuterRow> {
                 next_pc: NextPc(next() >> 20),
                 next_is_virtual: NextIsVirtual(bit()),
                 next_is_first_in_sequence: NextIsFirstInSequence(bit()),
+                branch_flag: false,
+                is_noop: false,
+                next_is_noop: false,
                 lookup_output: LookupOutput(next()),
                 circuit_flags: CIRCUIT_FLAGS.into_iter().fold(
                     CircuitFlagSet::default(),
@@ -421,6 +424,8 @@ fn parity_case_with_eq(
                     }
                 }
                 OuterTables::Streamed { .. } => assert!(round < depth),
+                #[cfg(feature = "metal")]
+                OuterTables::Offloaded => panic!("the optimized kernel keeps its tables"),
             }
         }
         assert_eq!(

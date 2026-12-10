@@ -53,6 +53,53 @@ impl<F: JoltField> PrepareKernel<F, RamRafEvaluation<F>> for OptimizedBackend {
     }
 }
 
+#[cfg(all(feature = "parallel", feature = "metal", target_os = "macos"))]
+type PreparedRamRaf<F> =
+    Result<Box<dyn SumcheckKernel<F, Relation = RamRafEvaluation<F>>>, KernelError<F>>;
+
+#[cfg(all(feature = "parallel", feature = "metal", target_os = "macos"))]
+impl OptimizedBackend {
+    /// [`PrepareKernel::prepare`] for the RAF slot, split where the trace is
+    /// read: the returned job waits for the session's address column
+    /// ([`SharedRamAddresses::begin`]), folds it and finishes the kernel. This
+    /// member's rounds are the batch's last `log K`, so a caller that runs
+    /// the job on another thread keeps both trace passes off the batch's
+    /// first round. `None` when the witness cannot serve another thread.
+    pub(crate) fn prepare_ram_raf_later<F: JoltField>(
+        session: &mut ProofSession,
+        witness: &dyn JoltWitnessPlane<F>,
+        inputs: &ProverInputs<'_, F, RamRafEvaluation<F>>,
+    ) -> Result<Option<impl FnOnce() -> PreparedRamRaf<F> + Send + 'static>, KernelError<F>> {
+        let relation = inputs.relation;
+        let dimensions = relation.read_write_dimensions();
+        let ram_log_k = relation.ram_log_k();
+        let tau_low = relation.tau_low();
+        if tau_low.len() != dimensions.log_t() || ram_log_k != dimensions.log_k() {
+            return Err(KernelError::InvariantViolation {
+                reason: "RAM RAF evaluation inputs disagree with the trace/address geometry",
+            });
+        }
+        let Some(pending) = SharedRamAddresses::begin(session, witness, dimensions.log_t()) else {
+            return Ok(None);
+        };
+        let addresses = 1usize << ram_log_k;
+        let lowest_address = relation.lowest_address();
+        let relation = relation.clone();
+        let tau_low = tau_low.to_vec();
+        Ok(Some(move || {
+            let address_column = pending.get()?;
+            super::ram_trace::validate_addresses(&address_column, addresses)?;
+            let ra_folded = super::ram_trace::fold_cycles(&address_column, &tau_low, addresses);
+            let kernel = Box::new(RafEvaluationKernel::new(
+                ram_log_k,
+                lowest_address,
+                ra_folded,
+            )?);
+            RamAddressKernel::wrap(kernel, dimensions, &relation)
+        }))
+    }
+}
+
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 struct RafEvaluationKernel<F: JoltField> {
     progress: RoundProgress,

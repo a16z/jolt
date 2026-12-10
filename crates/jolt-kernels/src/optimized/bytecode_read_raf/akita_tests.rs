@@ -48,11 +48,12 @@ fn address_parity(log_t: usize, log_k_chunk: u8, committed_program: bool, kernel
     });
 }
 
-fn address_parity_on(
-    backend: &dyn JoltWitnessPlane<Fr>,
+fn address_case(
     dimensions: BytecodeReadRafDimensions,
     committed_program: bool,
-    kernel: &AddressSlot,
+) -> (
+    BytecodeReadRafAddressPhase<Fr>,
+    BytecodeReadRafAddressPhaseChallenges<Fr>,
 ) {
     let log_t = dimensions.log_t();
     let relation = BytecodeReadRafAddressPhase::new(
@@ -70,7 +71,6 @@ fn address_parity_on(
         },
         0,
     );
-    // The relation requires field-inline geometry even for inactive fixtures.
     #[cfg(feature = "field-inline")]
     let relation = relation.with_field_inline_geometry(FieldInlineBytecodeReadRafGeometry {
         read_write_point: synthetic_point(FIELD_REGISTERS_LOG_K + log_t, 61),
@@ -84,6 +84,16 @@ fn address_parity_on(
         stage4_gamma: Fr::from_u64(13),
         stage5_gamma: Fr::from_u64(17),
     };
+    (relation, challenges)
+}
+
+fn address_parity_on(
+    backend: &dyn JoltWitnessPlane<Fr>,
+    dimensions: BytecodeReadRafDimensions,
+    committed_program: bool,
+    kernel: &AddressSlot,
+) {
+    let (relation, challenges) = address_case(dimensions, committed_program);
     let claims = SumcheckInputClaims::<Fr, BytecodeReadRafAddressPhase<Fr>>::default();
     let input_points = SumcheckInputPoints::<Fr, BytecodeReadRafAddressPhase<Fr>>::default();
 
@@ -147,43 +157,52 @@ fn cycle_parity(log_t: usize, log_k_chunk: u8, kernel: &CycleSlot) {
 
 /// The cycle-phase relation the parity cases prove over a backend, with its
 /// inputs.
-struct CycleCase {
-    relation: BytecodeReadRafCycle<Fr>,
-    challenges: BytecodeReadRafCyclePhaseCommittedChallenges<Fr>,
-    claims: BytecodeReadRafInputClaims<Fr>,
-    points: BytecodeReadRafInputClaims<Vec<Fr>>,
+struct CycleCase<F: JoltField> {
+    relation: BytecodeReadRafCycle<F>,
+    challenges: BytecodeReadRafCyclePhaseCommittedChallenges<F>,
+    claims: BytecodeReadRafInputClaims<F>,
+    points: BytecodeReadRafInputClaims<Vec<F>>,
 }
 
-impl CycleCase {
+impl<F: JoltField> CycleCase<F> {
     fn new(backend: &TraceBackend, base_dimensions: BooleanityDimensions) -> Self {
         let log_t = base_dimensions.log_t;
         let program = backend.program_preprocessing();
         let dimensions = read_raf_dimensions(backend, base_dimensions);
-        let stage_cycle_points =
-            std::array::from_fn(|stage| synthetic_point(log_t, 11 + stage as u64));
+        let point = |len: usize, seed: u64| {
+            (0..len as u64)
+                .map(|index| {
+                    F::from_u64(
+                        seed.wrapping_mul(6_364_136_223_846_793_005)
+                            .wrapping_add(index * 2 + 3),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let stage_cycle_points = std::array::from_fn(|stage| point(log_t, 11 + stage as u64));
         let address_challenges = BytecodeReadRafAddressPhaseChallenges {
-            gamma: Fr::from_u64(3),
-            stage1_gamma: Fr::from_u64(5),
-            stage2_gamma: Fr::from_u64(7),
-            stage3_gamma: Fr::from_u64(11),
-            stage4_gamma: Fr::from_u64(13),
-            stage5_gamma: Fr::from_u64(17),
+            gamma: F::from_u64(3),
+            stage1_gamma: F::from_u64(5),
+            stage2_gamma: F::from_u64(7),
+            stage3_gamma: F::from_u64(11),
+            stage4_gamma: F::from_u64(13),
+            stage5_gamma: F::from_u64(17),
         };
         let stage_gammas = address_challenges.stage_gamma_powers();
         #[cfg(feature = "field-inline")]
-        let field_read_write_point = synthetic_point(FIELD_REGISTERS_LOG_K + log_t, 41);
+        let field_read_write_point = point(FIELD_REGISTERS_LOG_K + log_t, 41);
         #[cfg(feature = "field-inline")]
-        let field_val_evaluation_point = synthetic_point(FIELD_REGISTERS_LOG_K + log_t, 43);
+        let field_val_evaluation_point = point(FIELD_REGISTERS_LOG_K + log_t, 43);
         let relation = BytecodeReadRafCycle::full(BytecodeReadRafCycleInputs {
             dimensions,
-            r_address: synthetic_point(dimensions.log_k(), 19),
+            r_address: point(dimensions.log_k(), 19),
             stage_cycle_points,
             entry_bytecode_index: 0,
             committed_chunk_bits: base_dimensions.log_k_chunk,
             table_fold: Some(BytecodeReadRafTableFoldInputs {
                 bytecode: &program.bytecode.bytecode,
-                register_read_write_point: &synthetic_point(REGISTER_ADDRESS_BITS, 23),
-                register_val_evaluation_point: &synthetic_point(REGISTER_ADDRESS_BITS, 29),
+                register_read_write_point: &point(REGISTER_ADDRESS_BITS, 23),
+                register_val_evaluation_point: &point(REGISTER_ADDRESS_BITS, 29),
                 stage_gammas: std::array::from_fn(|stage| stage_gammas[stage].as_slice()),
             }),
             // All-inactive and well-formed, mirroring `run_pair`: the composed
@@ -206,14 +225,14 @@ impl CycleCase {
         Self {
             relation,
             challenges: BytecodeReadRafCyclePhaseCommittedChallenges {
-                gamma: Fr::from_u64(31),
+                gamma: F::from_u64(31),
             },
-            claims: BytecodeReadRafInputClaims::<Fr>::default(),
-            points: BytecodeReadRafInputClaims::<Vec<Fr>>::default(),
+            claims: BytecodeReadRafInputClaims::<F>::default(),
+            points: BytecodeReadRafInputClaims::<Vec<F>>::default(),
         }
     }
 
-    fn inputs(&self) -> ProverInputs<'_, Fr, BytecodeReadRafCycle<Fr>> {
+    fn inputs(&self) -> ProverInputs<'_, F, BytecodeReadRafCycle<F>> {
         ProverInputs {
             relation: &self.relation,
             claims: &self.claims,
@@ -383,6 +402,58 @@ fn streaming_cycle_serves_a_one_cycle_domain() {
     });
 }
 
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+fn metal_bytecode_omits_padding_through_bind_and_cpu_handoff() {
+    use crate::metal::{BytecodeReadRafMetalConfig, MetalBackend, MetalConfig};
+    use crate::JoltBackend;
+    use jolt_akita::{AkitaField, AkitaScheme};
+    use jolt_field::{Field, One, Zero};
+    use jolt_sumcheck::RoundExecutionDomain;
+    use rand_chacha::ChaCha20Rng;
+    use rand_core::SeedableRng;
+
+    let metal = MetalBackend::new(MetalConfig {
+        bytecode_read_raf: BytecodeReadRafMetalConfig {
+            trace_cutoff_elements: 1,
+            cutoff_elements: 64,
+            ..BytecodeReadRafMetalConfig::default()
+        },
+        ..MetalConfig::default()
+    })
+    .unwrap();
+    let backend = JoltBackend::<AkitaField, AkitaScheme>::optimized().with_metal_compute(&metal);
+    let log_t = 11;
+    let mut rng = ChaCha20Rng::seed_from_u64(822);
+    for rows in [1, 1503, 2048] {
+        with_trace_backend(log_t, 4, mixed_rows(rows), |trace, dimensions| {
+            let case = CycleCase::<AkitaField>::new(trace, dimensions);
+            let random_binds: Vec<AkitaField> =
+                (0..log_t).map(|_| AkitaField::random(&mut rng)).collect();
+            for binds in [
+                vec![AkitaField::zero(); log_t],
+                vec![AkitaField::one(); log_t],
+                random_binds,
+            ] {
+                let mut cpu = ReferenceBackend
+                    .prepare(&mut ProofSession::default(), trace, case.inputs())
+                    .unwrap();
+                let mut gpu = backend
+                    .bytecode_read_raf_cycle
+                    .prepare(&mut ProofSession::default(), trace, case.inputs())
+                    .unwrap();
+                assert_eq!(gpu.execution_domain(), RoundExecutionDomain::Accelerator);
+                let claim = probe_input_claim(cpu.as_mut());
+                run_lockstep(cpu.as_mut(), gpu.as_mut(), claim, &binds);
+                assert_eq!(
+                    cpu.output_claims(&case.claims).unwrap(),
+                    gpu.output_claims(&case.claims).unwrap(),
+                );
+            }
+        });
+    }
+}
+
 /// The streaming cycle kernel holds one coefficient in each coefficient
 /// table, cycle 0's, and no table by cycle until the first bind at which its
 /// RA factors, its two coefficient tables and the fused increment fit its
@@ -472,4 +543,155 @@ fn streaming_address_matches_reference_over_resident_rows() {
             &StreamingBytecodeReadRafAddress,
         );
     }
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+fn early_pushforwards_covers_domain_and_prepare_rejects_out_of_domain_pc() {
+    use jolt_witness::witnesses::FusedInc;
+
+    use crate::optimized::instruction_read_raf::SharedInstructionRows;
+
+    with_booleanity_backend(4, 4, |backend, base_dimensions| {
+        let dimensions = read_raf_dimensions(backend, base_dimensions);
+        let (addresses, cycles) = (1usize << dimensions.log_k(), 1usize << dimensions.log_t());
+        let make_rows = |bad_pc: Option<usize>| {
+            let mut reps: Vec<_> = (0..cycles)
+                .map(|i| {
+                    InstructionCycleRow::new(
+                        i as u128,
+                        None,
+                        false,
+                        i % addresses,
+                        None,
+                        FusedInc(1),
+                    )
+                })
+                .collect();
+            if let Some(pc) = bad_pc {
+                reps[0] = InstructionCycleRow::new(0, None, false, pc, None, FusedInc(1));
+            }
+            Arc::new(ConstantSuffix::from(reps))
+        };
+        let make_early = |rows: &Arc<ConstantSuffix<InstructionCycleRow>>, seed: u64| {
+            EarlyPushforwards::<Fr>::new(
+                BytecodePushforwardSeed {
+                    base: vec![synthetic_point(dimensions.log_t(), seed)],
+                    weighted: vec![],
+                },
+                Arc::clone(rows),
+            )
+        };
+
+        let (good_rows, distinct_rows) = (make_rows(None), make_rows(None));
+        let early_good = make_early(&good_rows, 1);
+        assert!(!early_good.covers_domain(&good_rows, addresses));
+        early_good.start();
+        let _ = early_good.finish();
+        assert!(early_good.covers_domain(&good_rows, addresses));
+        assert!(early_good.covers_domain(&good_rows, addresses * 2));
+        assert!(!early_good.covers_domain(&distinct_rows, addresses));
+        assert!(!early_good.covers_domain(&good_rows, addresses / 2));
+
+        let bad_rows = make_rows(Some(addresses));
+        let early_bad = Arc::new(make_early(&bad_rows, 2));
+        early_bad.start();
+        let _ = early_bad.finish();
+        assert!(!early_bad.covers_domain(&bad_rows, addresses));
+
+        let (relation, challenges) = address_case(dimensions, false);
+        let claims = SumcheckInputClaims::<Fr, BytecodeReadRafAddressPhase<Fr>>::default();
+        let points = SumcheckInputPoints::<Fr, BytecodeReadRafAddressPhase<Fr>>::default();
+        let mut session = ProofSession::default();
+        session.park(SharedInstructionRows(bad_rows));
+        session.park(early_bad);
+        let result = OptimizedBytecodeReadRafAddress.prepare(
+            &mut session,
+            backend,
+            ProverInputs {
+                relation: &relation,
+                claims: &claims,
+                points: &points,
+                challenges: &challenges,
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(KernelError::InvariantViolation {
+                reason: "bytecode index outside the padded bytecode domain"
+            })
+        ));
+    });
+}
+
+// Detached pushforward workers could retain trace storage after the proof ends.
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+fn early_pushforwards_drop_joins_running_workers() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::thread;
+    use std::time::Duration;
+
+    use jolt_witness::witnesses::FusedInc;
+
+    let rows = Arc::new(ConstantSuffix::from(vec![InstructionCycleRow::new(
+        0,
+        None,
+        false,
+        0,
+        None,
+        FusedInc(0),
+    )]));
+    let early = EarlyPushforwards::<Fr>::new(
+        BytecodePushforwardSeed {
+            base: vec![],
+            weighted: vec![],
+        },
+        rows,
+    );
+    let finished = Arc::new(AtomicBool::new(false));
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let worker_flag = Arc::clone(&finished);
+    let handle = thread::spawn(move || {
+        let _ = started_tx.send(());
+        let _ = release_rx.recv();
+        worker_flag.store(true, Ordering::Release);
+        Ok(None)
+    });
+    early
+        .running
+        .lock()
+        .unwrap()
+        .push(EarlyJob::Running(handle));
+    started_rx.recv().unwrap();
+
+    let (dropped_tx, dropped_rx) = mpsc::channel();
+    let dropper_flag = Arc::clone(&finished);
+    let dropper = thread::spawn(move || {
+        drop(early);
+        let _ = dropped_tx.send(dropper_flag.load(Ordering::Acquire));
+    });
+
+    let saw_finished = match dropped_rx.recv_timeout(Duration::from_millis(20)) {
+        Err(RecvTimeoutError::Timeout) => {
+            let _ = release_tx.send(());
+            dropped_rx.recv().unwrap()
+        }
+        Ok(done) => {
+            let _ = release_tx.send(());
+            assert!(
+                done,
+                "EarlyPushforwards::drop returned before running worker finished"
+            );
+            false
+        }
+        Err(RecvTimeoutError::Disconnected) => false,
+    };
+    dropper.join().unwrap();
+    assert!(
+        saw_finished,
+        "EarlyPushforwards::drop must join running worker threads"
+    );
 }

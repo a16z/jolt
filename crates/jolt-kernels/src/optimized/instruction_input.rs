@@ -252,6 +252,43 @@ impl<F: JoltField> OptimizedInstructionInputKernel<F> {
         })
     }
 
+    /// The kernel resumed after a device ran `bound_rounds` rounds, passing
+    /// its already-bound split-eq state and the active prefix (`0..prefix_len`,
+    /// with implicit zero suffix) of all ten tables in output-claim order.
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn resume_dense_prefix(
+        gruen: GruenSplitEqPolynomial<F>,
+        gamma: F,
+        total_rounds: usize,
+        bound_rounds: usize,
+        prefix_len: usize,
+        tables: Vec<Vec<F>>,
+    ) -> Result<Self, KernelError<F>> {
+        let remaining = total_rounds.checked_sub(bound_rounds);
+        if tables.len() != NUM_TABLES
+            || remaining.is_none_or(|remaining| {
+                prefix_len > (1usize << remaining)
+                    || tables.iter().any(|table| table.len() != prefix_len)
+            })
+        {
+            return Err(KernelError::InvariantViolation {
+                reason: "instruction input dense handoff has the wrong shape",
+            });
+        }
+        let mut progress = RoundProgress::new(total_rounds);
+        for _ in 0..bound_rounds {
+            progress.advance();
+        }
+        Ok(Self {
+            prefix_len,
+            tail: [F::zero(); NUM_TABLES],
+            progress,
+            gamma,
+            state: InputState::Dense(tables),
+            gruen,
+        })
+    }
+
     /// Constant and leading coefficients of the native quadratic, with its
     /// endpoint at one when the equality factor cannot recover it.
     fn native_q_terms<const TERMS: usize>(
@@ -881,6 +918,132 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    #[cfg(all(feature = "akita", feature = "metal", target_os = "macos"))]
+    #[test]
+    fn serial_dense_cutoff_boundary_and_exceptional_q1() {
+        use super::{
+            bind_prefix_serial_in_place, operand_product, NUM_TABLES, SERIAL_DENSE_PAIR_CUTOFF,
+        };
+        use jolt_field::{One as _, Ring as _, Zero as _};
+        use jolt_poly::GruenSplitEqPolynomial;
+
+        type F = Prime128Offset6A23801F;
+        let eval_dense = |tables: &[Vec<F>], gruen: &GruenSplitEqPolynomial<F>, gamma: F| {
+            let (e_out, e_in) = (gruen.e_out_current(), gruen.e_in_current());
+            let mut out = [F::zero(); 3];
+            for pair in 0..tables[0].len().div_ceil(2) {
+                let w = e_out[pair / e_in.len()] * e_in[pair % e_in.len()];
+                let at_0 = core::array::from_fn(|t| tables[t][2 * pair]);
+                let at_1 = core::array::from_fn(|t| {
+                    tables[t].get(2 * pair + 1).copied().unwrap_or_else(F::zero)
+                });
+                let step = core::array::from_fn(|t| at_1[t] - at_0[t]);
+                out[0] += w * operand_product(&at_0, gamma);
+                out[1] += w * operand_product(&at_1, gamma);
+                out[2] += w * operand_product(&step, gamma);
+            }
+            out
+        };
+        for (prefix_len, exceptional, gamma) in [
+            (2 * SERIAL_DENSE_PAIR_CUTOFF - 1, true, -F::one()),
+            (2 * SERIAL_DENSE_PAIR_CUTOFF + 1, false, F::zero()),
+        ] {
+            let (total_rounds, bound_rounds) = (17usize, 2usize);
+            let r_product: Vec<F> = (0..total_rounds)
+                .map(|i| {
+                    if exceptional && i == total_rounds - 1 - bound_rounds {
+                        F::zero()
+                    } else {
+                        F::from_u64(31 + 17 * i as u64)
+                    }
+                })
+                .collect();
+            let mut gruen = GruenSplitEqPolynomial::new(&r_product, BindingOrder::LowToHigh);
+            for b in 0..bound_rounds {
+                gruen
+                    .round_mut()
+                    .unwrap()
+                    .bind(F::from_u64(5 + 3 * b as u64));
+            }
+            let mut tables: Vec<Vec<F>> = (0..NUM_TABLES)
+                .map(|t| {
+                    (0..prefix_len)
+                        .map(|i| {
+                            [
+                                F::zero(),
+                                F::one(),
+                                -F::one(),
+                                F::from_u64((i + t + 3) as u64),
+                            ][(i + t) % 4]
+                        })
+                        .collect()
+                })
+                .collect();
+            let mut kernel = OptimizedInstructionInputKernel::resume_dense_prefix(
+                gruen.clone(),
+                gamma,
+                total_rounds,
+                bound_rounds,
+                prefix_len,
+                tables.clone(),
+            )
+            .unwrap();
+            let challenges = [F::zero(), F::one(), -F::one(), F::from_u64(97)];
+            let desc0 = eval_dense(&tables, &gruen, gamma);
+            let (l0, l1) = gruen.round().unwrap().linear_evals();
+            let mut claim = l0 * desc0[0] + l1 * desc0[1];
+            for step in 0..(total_rounds - bound_rounds) {
+                let bind = step
+                    .checked_sub(1)
+                    .map(|s| challenges[s % challenges.len()]);
+                if let Some(c) = bind {
+                    gruen.round_mut().unwrap().bind(c);
+                    for t in &mut tables {
+                        bind_prefix_serial_in_place(t, c, F::zero());
+                    }
+                }
+                let desc = eval_dense(&tables, &gruen, gamma);
+                let expected = gruen
+                    .round()
+                    .unwrap()
+                    .gruen_poly_deg_3(desc[0], desc[2], claim, || desc[1])
+                    .unwrap();
+                assert_eq!(
+                    kernel
+                        .prove_round(bind, bound_rounds + step, claim)
+                        .unwrap()
+                        .coefficients(),
+                    expected.coefficients()
+                );
+                claim = expected.evaluate(challenges[step % challenges.len()]);
+            }
+            let last_c = challenges[(total_rounds - bound_rounds - 1) % challenges.len()];
+            kernel.finish_rounds(last_c).unwrap();
+            let o = kernel
+                .output_claims(&InstructionInputInputClaims {
+                    right_instruction_input: F::zero(),
+                    left_instruction_input: F::zero(),
+                })
+                .unwrap();
+            let got = [
+                o.left_operand_is_rs1,
+                o.rs1_value,
+                o.left_operand_is_pc,
+                o.unexpanded_pc,
+                o.right_operand_is_rs2,
+                o.rs2_value,
+                o.right_operand_is_imm,
+                o.imm,
+                o.right_operand_is_rd_write_value,
+                o.rd_write_value,
+            ];
+            for (t, val) in got.into_iter().enumerate() {
+                let hi = tables[t].get(1).copied().unwrap_or_else(F::zero);
+                assert_eq!(val, tables[t][0] + last_c * (hi - tables[t][0]));
             }
         }
     }

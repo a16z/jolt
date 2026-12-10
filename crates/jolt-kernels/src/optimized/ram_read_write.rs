@@ -53,6 +53,10 @@ use jolt_witness::JoltWitnessPlane;
 
 use super::prefix_product::PrefixColumn;
 use super::ram_events::RamEventLog;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use super::ram_trace::RamAccessColumnsCarry;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(crate) use super::ram_trace::NO_ACCESS;
 use super::ram_trace::{ram_access_columns_bytes, RamAccessColumns};
 use super::read_write::{IntervalMask, ReadWriteBatch, ReadWriteOrder};
 pub(crate) use super::rw_matrix::CycleMajorEntry;
@@ -147,6 +151,18 @@ pub(crate) struct RamReadWriteKernel<F: JoltField> {
     mask: IntervalMask<F>,
     log_t: usize,
     log_k: usize,
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    unbound: UnboundColumns,
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+enum UnboundColumns {
+    Released,
+    /// Requested through [`RamReadWriteKernel::keep_unbound_columns`].
+    Wanted,
+    /// Parked for the stage-4 value check when the batch ends.
+    Kept(RamAccessColumns),
 }
 
 impl<F: JoltField> Phase<F> {
@@ -180,7 +196,24 @@ impl<F: JoltField> RamReadWriteKernel<F> {
             mask: IntervalMask::new(inputs.relation.write_protected_word_intervals())?,
             log_t,
             log_k,
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            unbound: UnboundColumns::Released,
         })
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    fn release_unbound(&mut self, columns: RamAccessColumns) {
+        if matches!(self.unbound, UnboundColumns::Wanted) {
+            self.unbound = UnboundColumns::Kept(columns);
+            return;
+        }
+        crate::mem::drop_in_background_thread(columns);
+    }
+
+    /// Parks the unbound columns in [`RamAccessColumnsCarry`] at the end of the batch so stage 4 can skip a trace pass.
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn keep_unbound_columns(&mut self) {
+        self.unbound = UnboundColumns::Wanted;
     }
 
     fn ingest(&mut self, r: F, round: usize) -> Result<(), SumcheckError<F>> {
@@ -194,7 +227,9 @@ impl<F: JoltField> RamReadWriteKernel<F> {
                 let inc = inc
                     .into_inner()
                     .unwrap_or_else(|| increment_column(&columns));
-
+                #[cfg(all(feature = "metal", target_os = "macos"))]
+                self.release_unbound(columns);
+                #[cfg(not(all(feature = "metal", target_os = "macos")))]
                 crate::mem::drop_in_background_thread(columns);
                 self.finish_cycle_bind(matrix, inc, gruen, r, round)?
             }
@@ -741,6 +776,16 @@ impl<F: JoltField> SumcheckKernel<F> for RamReadWriteKernel<F> {
             merged_eq[0] * self.mask.value(0),
         )
     }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    fn park_residue(mut self: Box<Self>, session: &mut ProofSession) {
+        if let UnboundColumns::Kept(columns) =
+            std::mem::replace(&mut self.unbound, UnboundColumns::Released)
+        {
+            session.park(RamAccessColumnsCarry(columns));
+        }
+        crate::mem::drop_in_background_thread(self);
+    }
 }
 
 fn sparse_bind_failed<F: JoltField>(_: FillMismatch) -> SumcheckError<F> {
@@ -782,6 +827,19 @@ fn geometry<F: JoltField>(
 )]
 pub(crate) struct RamValFinalCarry<F: JoltField>(pub(crate) Vec<F>);
 
+/// Pre-materialized `RamValFinal` and its carry clone, computed on idle host
+/// cores during Stage 1's GPU remainder fill.
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[cfg_attr(
+    feature = "allocative",
+    derive(allocative::Allocative),
+    allocative(bound = "F: JoltField")
+)]
+pub(crate) struct EarlyRamValFinal<F: JoltField> {
+    pub(crate) val_final: Vec<F>,
+    pub(crate) carry: Vec<F>,
+}
+
 impl<F: JoltField> PrepareKernel<F, RamReadWriteChecking<F>> for OptimizedBackend {
     fn prepare(
         &self,
@@ -803,10 +861,43 @@ impl<F: JoltField> RamReadWriteKernel<F> {
         inputs: &ProverInputs<'_, F, RamReadWriteChecking<F>>,
     ) -> Result<Self, KernelError<F>> {
         let columns = Self::access_columns(session, witness, inputs)?;
-
-        let (val_init, val_final) = Self::initial_values(witness, inputs, &columns)?;
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        let early = session
+            .take::<EarlyRamValFinal<F>>()
+            .map(|e| (e.val_final, e.carry));
+        #[cfg(not(all(feature = "metal", target_os = "macos")))]
+        let early = None;
+        let (val_init, val_final) = Self::initial_values(witness, inputs, &columns, early)?;
         session.park(val_final);
         Self::from_columns(inputs, columns, val_init)
+    }
+
+    /// [`Self::prepare`] with `beside` running on a thread of its own over
+    /// the trace's access columns and the relation's write-protection test,
+    /// while the rest of the preparation reads the same columns here.
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn prepare_beside<R: Send>(
+        session: &mut ProofSession,
+        witness: &dyn JoltWitnessPlane<F>,
+        inputs: &ProverInputs<'_, F, RamReadWriteChecking<F>>,
+        beside: impl FnOnce(&RamAccessColumns, &(dyn Fn(usize) -> bool + Sync)) -> R + Send,
+    ) -> Result<(Self, R), KernelError<F>> {
+        let columns = Self::access_columns(session, witness, inputs)?;
+        let early = session
+            .take::<EarlyRamValFinal<F>>()
+            .map(|e| (e.val_final, e.carry));
+        let mask = IntervalMask::<F>::new(inputs.relation.write_protected_word_intervals())?;
+        let (values, beside) = std::thread::scope(|scope| {
+            let columns = &columns;
+            let protected = |address: usize| mask.contains_unbound(address);
+            let beside = scope.spawn(move || beside(columns, &protected));
+            let values = Self::initial_values(witness, inputs, columns, early);
+            (values, beside.join())
+        });
+        let beside = beside.unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+        let (val_init, val_final) = values?;
+        session.park(val_final);
+        Ok((Self::from_columns(inputs, columns, val_init)?, beside))
     }
 
     fn access_columns(
@@ -824,19 +915,32 @@ impl<F: JoltField> RamReadWriteKernel<F> {
         witness: &dyn JoltWitnessPlane<F>,
         inputs: &ProverInputs<'_, F, RamReadWriteChecking<F>>,
         columns: &RamAccessColumns,
+        early: Option<(Vec<F>, Vec<F>)>,
     ) -> Result<(Polynomial<F>, RamValFinalCarry<F>), KernelError<F>> {
         let (log_t, log_k, ..) = geometry(inputs.relation)?;
         let inc_rows = witness.shape(ram_inc().polynomial_id())?.rows();
         let expected_k = 1usize << log_k;
-        let val_final = witness.oracle_table(JoltPolynomialId::Virtual(
-            JoltVirtualPolynomial::RamValFinal,
-        ))?;
-        if inc_rows != 1usize << log_t || val_final.len() != expected_k {
-            return Err(KernelError::InvariantViolation {
-                reason: "RAM read-write witness tables disagree with the relation geometry",
-            });
-        }
-        let carry = RamValFinalCarry(val_final.clone());
+        let (val_final, carry) = match early {
+            Some((val_final, carry))
+                if inc_rows == 1usize << log_t
+                    && val_final.len() == expected_k
+                    && carry.len() == expected_k =>
+            {
+                (val_final, RamValFinalCarry(carry))
+            }
+            _ => {
+                let val_final = witness.oracle_table(JoltPolynomialId::Virtual(
+                    JoltVirtualPolynomial::RamValFinal,
+                ))?;
+                if inc_rows != 1usize << log_t || val_final.len() != expected_k {
+                    return Err(KernelError::InvariantViolation {
+                        reason: "RAM read-write witness tables disagree with the relation geometry",
+                    });
+                }
+                let carry = RamValFinalCarry(val_final.clone());
+                (val_final, carry)
+            }
+        };
         Ok((
             Polynomial::new(columns.reconstruct_val_init(val_final)),
             carry,
@@ -872,7 +976,27 @@ impl<F: JoltField> RamReadWriteKernel<F> {
         RamReadWriteKernel::new(inputs, phase, val_init, log_t, log_k)
     }
 
-    #[cfg(test)]
+    /// The unbound access columns of a cycle-first kernel before its first
+    /// bind, for a device that produces the first cycle rounds from them.
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn unbound_columns(&self) -> Option<&RamAccessColumns> {
+        match &self.phase {
+            Some(Phase::Round0 { columns, .. }) => Some(columns),
+            _ => None,
+        }
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn write_protected(&self, address: usize) -> bool {
+        self.mask.contains_unbound(address)
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn log_t(&self) -> usize {
+        self.log_t
+    }
+
+    #[cfg(any(test, all(feature = "metal", target_os = "macos")))]
     fn take_round0_and_bind_gruen(
         &mut self,
         challenges: &[F],
@@ -892,9 +1016,38 @@ impl<F: JoltField> RamReadWriteKernel<F> {
         Ok((columns, gruen))
     }
 
+    /// Resumes an unbound cycle-first kernel after a device bound the cycle
+    /// variables `challenges` (low to high): `entries` is the bound sparse
+    /// matrix sorted by `(row, col)` and `inc` the bound increment column
+    /// over the rows that hold an access.
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn resume_cycle(
+        &mut self,
+        challenges: &[F],
+        entries: Vec<CycleMajorEntry<F>>,
+        inc: Vec<F>,
+    ) -> Result<(), SumcheckError<F>> {
+        if challenges.is_empty() || challenges.len() > self.log_t {
+            return Err(Phase::error());
+        }
+        let (columns, gruen) = self.take_round0_and_bind_gruen(challenges)?;
+        let inc = PrefixColumn {
+            values: inc,
+            tail: [F::zero(); 2],
+        };
+        let matrix = CycleMajorMatrix { entries };
+        self.phase = Some(if challenges.len() == self.log_t {
+            self.finish_cycle_rounds(matrix, gruen, inc)
+        } else {
+            Phase::Cycle { matrix, inc, gruen }
+        });
+        self.release_unbound(columns);
+        Ok(())
+    }
+
     /// Whether [`Self::resume_address_dense`] can accept a fully cycle-bound
     /// device handoff for this kernel's address domain.
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "metal", target_os = "macos")))]
     pub(crate) fn can_resume_dense_address(&self) -> bool {
         self.log_k == 0 || self.can_use_dense_address()
     }
@@ -902,7 +1055,7 @@ impl<F: JoltField> RamReadWriteKernel<F> {
     /// Resumes an unbound cycle-first kernel after a device bound all `log_t`
     /// cycle variables, scattering the single-row `(col -> (val, ra))` cells
     /// straight into dense address arrays (or `Done` when `log_k == 0`).
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "metal", target_os = "macos")))]
     pub(crate) fn resume_address_dense(
         &mut self,
         challenges: &[F],
@@ -928,7 +1081,9 @@ impl<F: JoltField> RamReadWriteKernel<F> {
         } else {
             self.enter_dense_address(merged_eq, inc_scalar, scatter)
         });
-
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        self.release_unbound(columns);
+        #[cfg(not(all(feature = "metal", target_os = "macos")))]
         crate::mem::drop_in_background_thread(columns);
         Ok(())
     }
@@ -1682,6 +1837,89 @@ mod tests {
             .unwrap()
             .first_bind;
         assert_eq!(bytes, 118_284_976);
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    fn consumes_early_ram_val_final_and_falls_back_on_geometry_mismatch() {
+        let shape = FixtureShape {
+            log_t: 4,
+            ram_k: 16,
+        };
+        let ops = vec![
+            RamOp::Write { word: 3, post: 5 },
+            RamOp::Read { word: 3 },
+            RamOp::Write { word: 7, post: 9 },
+            RamOp::Read { word: 4 },
+        ];
+        with_ram_fixture_init(shape, vec![0, 2, 4, 6], ops, |witness| {
+            let relation = RamReadWriteChecking::<Fr>::new(
+                ReadWriteDimensions::new(shape.log_t, shape.log_k(), shape.log_t, 0),
+                shape.log_k(),
+                random_scalars(shape.log_t, 17),
+                vec![(3, 6)],
+            );
+            let claims = RamReadWriteInputClaims {
+                ram_read_value: Fr::from_u64(0),
+                ram_write_value: Fr::from_u64(0),
+                load: Fr::from_u64(0),
+                store: Fr::from_u64(0),
+            };
+            let points = RamReadWriteInputClaims::<Vec<Fr>>::default();
+            let challenges = RamReadWriteChallenges {
+                gamma: random_scalars(1, 23)[0],
+            };
+            let inputs = || ProverInputs {
+                relation: &relation,
+                claims: &claims,
+                points: &points,
+                challenges: &challenges,
+            };
+            let input_claim = dense_input_claim(witness, &relation, &challenges);
+            let val_final = witness
+                .oracle_table(JoltPolynomialId::Virtual(
+                    JoltVirtualPolynomial::RamValFinal,
+                ))
+                .unwrap();
+            let mut sentinel = val_final.clone();
+            sentinel[0] += Fr::from_u64(1);
+            let short = val_final[..val_final.len() - 1].to_vec();
+
+            for (vf, carry, expected_carry, check_parity) in [
+                (val_final.clone(), val_final.clone(), &val_final, true),
+                (val_final.clone(), sentinel.clone(), &sentinel, false),
+                (short.clone(), val_final.clone(), &val_final, true),
+                (val_final.clone(), short, &val_final, true),
+            ] {
+                let mut session = ProofSession::default();
+                session.park(EarlyRamValFinal {
+                    val_final: vf,
+                    carry,
+                });
+                let opt = PrepareKernel::<Fr, _>::prepare(
+                    &OptimizedBackend,
+                    &mut session,
+                    witness,
+                    inputs(),
+                )
+                .unwrap();
+                assert!(session.take::<EarlyRamValFinal<Fr>>().is_none());
+                assert_eq!(
+                    session.take::<RamValFinalCarry<Fr>>().unwrap().0,
+                    *expected_carry
+                );
+                if check_parity {
+                    let reference = PrepareKernel::<Fr, _>::prepare(
+                        &ReferenceBackend,
+                        &mut ProofSession::default(),
+                        witness,
+                        inputs(),
+                    )
+                    .unwrap();
+                    assert_parity(reference, opt, input_claim, &inputs(), 71);
+                }
+            }
+        });
     }
 
     #[test]

@@ -73,6 +73,11 @@ impl<T> ConstantSuffix<T> {
     pub(crate) fn representatives(&self) -> &[T] {
         &self.representatives
     }
+
+    #[cfg(all(feature = "akita", feature = "metal", target_os = "macos"))]
+    pub(crate) fn is_pooled(&self) -> bool {
+        self.on_drop.is_some()
+    }
 }
 
 impl<T: PartialEq> From<Vec<T>> for ConstantSuffix<T> {

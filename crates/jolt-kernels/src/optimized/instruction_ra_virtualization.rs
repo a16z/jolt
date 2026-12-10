@@ -36,10 +36,14 @@
 
 use crate::optimized::support::eq_round_error;
 mod categorical;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+mod metal;
 mod streaming;
 
 use std::sync::Arc;
 
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub use metal::InstructionRaSeed;
 use streaming::rows_unavailable;
 pub use streaming::StreamingInstructionRaVirtualization;
 

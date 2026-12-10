@@ -344,6 +344,70 @@ fn cycle_kernel_matches_reference_at_exceptional_eq_points() {
     }
 }
 
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+fn metal_booleanity_endpoint_matches_cpu_across_handoffs() {
+    use jolt_field::One as _;
+
+    use super::metal::MetalBooleanityCycleKernel;
+    use crate::metal::solinas::{BooleanitySequenceConfig, SolinasMetal};
+
+    type F = Prime128Offset6A23801F;
+    let context = SolinasMetal::for_akita().unwrap();
+    let log_t = 18;
+    with_trace_backend(log_t, 4, mixed_rows(31), |backend, dimensions| {
+        let rows = InstructionCycleRow::collect::<F>(backend, 1 << log_t).unwrap();
+        let columns = BooleanityColumns::new::<F>(backend, dimensions).unwrap();
+        for cutoff in [1 << 10, 1 << 7] {
+            for round in [8, 9] {
+                for coordinate in [F::zero(), F::one()] {
+                    let mut cycle_pt = point(400, log_t);
+                    cycle_pt[log_t - 1 - round] = coordinate;
+                    let case = CycleCase::new(dimensions, F::from_u64(31), cycle_pt);
+                    let mut cpu = OptimizedBooleanityCycle
+                        .prepare(&mut ProofSession::default(), backend, case.inputs())
+                        .unwrap();
+                    let mut metal = MetalBooleanityCycleKernel::prepare(
+                        &context,
+                        1 << log_t,
+                        cutoff,
+                        BooleanitySequenceConfig::default(),
+                        &mut ProofSession::default(),
+                        backend,
+                        case.inputs(),
+                    )
+                    .unwrap();
+                    let rel = &case.relation;
+                    let scalar = try_eq_mle(rel.r_address(), rel.reference_address()).unwrap();
+                    let address = EqPolynomial::evals(rel.r_address(), None);
+                    let cycle = EqPolynomial::<F>::evals_prefix(
+                        rel.reference_cycle(),
+                        None,
+                        rows.prefix_len(),
+                    );
+                    let suffix = F::one() - cycle.iter().copied().sum::<F>();
+                    let mut claim = F::zero();
+                    let mut weight = scalar;
+                    for selector in &columns.selectors {
+                        let term = |row| {
+                            let x = selector.index(row).map_or(F::zero(), |k| address[k]);
+                            x * (x - F::one())
+                        };
+                        let prefix: F = cycle
+                            .iter()
+                            .zip(rows.representatives())
+                            .map(|(&eq, r)| eq * term(r))
+                            .sum();
+                        claim += weight * (prefix + suffix * term(&rows[rows.prefix_len()]));
+                        weight *= case.challenges.gamma.square();
+                    }
+                    case.assert_parity(claim, cpu.as_mut(), metal.as_mut());
+                }
+            }
+        }
+    });
+}
+
 #[test]
 fn cycle_kernel_matches_reference_with_zero_batching_gamma() {
     cycle_parity_with_gamma(5, 4, false, Fr::from_u64(0));
