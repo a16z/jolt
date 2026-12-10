@@ -31,6 +31,14 @@
       },
       "default": {}
     },
+    "kernels": {
+      "description": "The kernel each batch member's `<Relation>::prepare` span built: one\nentry per distinct pair, in trace order.",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/KernelRecord"
+      }
+    },
     "peak_footprint_gib": {
       "description": "Process-lifetime peak physical footprint, in GiB, sampled with\n`peak_rss_gib`. On macOS it counts pages the kernel compressed under\nmemory pressure, which RSS omits (the `peak memory footprint` of\n`/usr/bin/time -l`); elsewhere it equals `peak_rss_gib`.",
       "type": [
@@ -66,14 +74,6 @@
       "type": "integer",
       "format": "uint32",
       "minimum": 0
-    },
-    "slots": {
-      "description": "The implementation that served each backend slot call: one entry per\ndistinct record, in trace order.",
-      "type": "array",
-      "default": [],
-      "items": {
-        "$ref": "#/$defs/SlotRecord"
-      }
     },
     "spans": {
       "description": "Per-label aggregates over every span instance on every thread.",
@@ -216,6 +216,25 @@
         "roots"
       ]
     },
+    "KernelRecord": {
+      "description": "One `<Relation>::prepare` span's `kernel` field.",
+      "type": "object",
+      "properties": {
+        "kernel": {
+          "description": "The type of the `SumcheckKernel` it built.",
+          "type": "string"
+        },
+        "span": {
+          "description": "The span's label.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "span",
+        "kernel"
+      ]
+    },
     "PrivilegeScope": {
       "type": "string",
       "enum": [
@@ -340,39 +359,6 @@
         "scale_log2",
         "backend",
         "timestamp_unix_secs"
-      ]
-    },
-    "SlotRecord": {
-      "description": "One backend slot call's provenance, read from the `slot`, `prepared_by`\nand `kernel` fields of the span around the call (see the taxonomy's slot\nprovenance section).",
-      "type": "object",
-      "properties": {
-        "kernel": {
-          "description": "The `SumcheckKernel` that type built; `null` for slots that build\nnone.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "prepared_by": {
-          "description": "The type installed in that field.",
-          "type": "string"
-        },
-        "slot": {
-          "description": "The `JoltBackend` field the call dispatched through.",
-          "type": "string"
-        },
-        "stage": {
-          "description": "The innermost `prove_stage*` span enclosing the call, or carrying the\nrecord itself; `null` when the call ran outside every stage span.",
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "slot",
-        "prepared_by"
       ]
     },
     "SpanAggregate": {

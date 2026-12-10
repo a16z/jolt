@@ -78,7 +78,7 @@ Each invariant names the mechanism that enforces it.
    - After admission, any device failure is a typed error that fails the proof: no silent retry, and no partial result handed to the CPU.
    - Under `Policy::Strict` a decline is itself an error.
    - *Enforced by:* `DeviceSlot`, the single place this policy is implemented.
-7. **Provenance.** Every slot call records the concrete implementation that served it, including a CPU kernel running a device scanner. Profiles and tests can read the record. Silent fallback is a bug (`specs/clean-slate-prover.md`, "Seam contract" item 5).
+7. **Provenance.** Every batch member's prepare records the type of the kernel that served it. A scanner-generic kernel names its scanner in its type, so a CPU kernel running a device scanner is distinguishable from one running the CPU scanner. Profiles and tests can read the record. Silent fallback is a bug (`specs/clean-slate-prover.md`, "Seam contract" item 5).
    - *Enforced by:* S1 below, plus Strict-mode e2e tests that assert the expected served-by set.
 8. **No panics in device-facing code.** `jolt-cuda` and `jolt-kernels-cuda` non-test code does not `unwrap`, `expect`, `panic!`, `unreachable!` or index without a checked bound. This matches `jolt-metal` invariant 5.
    - *Unsafe confinement:* `unsafe` is confined to `jolt_cuda::sys` (FFI), `jolt_cuda::launch` (the generated launcher body), and each kernel's single typed launcher, whose `SAFETY:` comment names the kernel's documented bounds contract.
@@ -196,7 +196,7 @@ No host oracle is kept in production code under `expect(dead_code)`, and no test
 ### Performance
 
 - **CPU backends:** no change.
-  - The scaffolding adds no code to CPU paths. S1 adds one span field per slot call, and B1 moves the registers claim reduction's two passes behind a scanner trait.
+  - The scaffolding adds no code to CPU paths. S1 adds one span field per batch member's prepare, and B1 moves the registers claim reduction's two passes behind a scanner trait.
   - Check with `profile --backend optimized --name sha2-chain` before and after S1 and B1, within noise.
 - **Transfers:** pinned, double-buffered H2D of the trace reaches at least 80% of the host-to-device bandwidth `cuda_probe --bandwidth` measures on the same machine, at 2^24 rows. `summary.json` reports the measured figure.
 - **Launch overhead:** `examples/launch_latency.rs` (A3, `required-features = ["gpu-tests"]`) reports empty-kernel launch-plus-sync latency. Kernel PRs use it to choose between a scanner port and a full device round loop.
@@ -383,14 +383,13 @@ Uni-skip, commit, joint-opening and RAM-initial-opening slots get the same wrapp
 
 Both are backend-agnostic and ungated, so `jolt-metal` can use them too.
 
-**Provenance (S1).** A slot's record names both the factory that prepared it and the kernel it built, because the kernel type alone is ambiguous: the eager (`OptimizedBackend`) and streaming (`StreamingRamRaVirtualization`) RAM RA virtualization factories both build a `RamRaVirtualizationKernel`.
-- Every slot trait gains `fn implementation(&self) -> &'static str`, defaulting to `std::any::type_name::<Self>()`: `PrepareKernel`, `SumcheckKernel`, `UniskipKernel`, `CommitWitness`, `JointOpeningPolynomials`, `RamInitialOpeningEvaluation` and `BuildRoundScheduler`. A scanner-generic kernel's name includes its scanner type.
-- The generated stage drivers record the factory's and the built kernel's names on each member's existing prepare span. The commit, uni-skip, RAM-initial-opening and joint-opening slots record their factory's name on their existing spans.
-- The round scheduler gets a factory-only record. Each stage declares a scheduler-factory field on its enclosing `prove_stageN` span and records the factory name there when it calls `build_round_scheduler`. The returned `RoundScheduler` needs no name method.
-- `kernel` is present only for slots whose factory returns a `SumcheckKernel`.
-- A record is written only when a slot runs. An optional member whose instance is absent, such as an advice phase in a proof without advice (`prepare_optional` returns `None`), runs no factory and records nothing.
-- `jolt-profiling` collects the fields into `summary.json` as `slots: [{stage, slot, prepared_by, kernel, declined}]`. This is a taxonomy version bump.
-- An admitted `DeviceSlot` reports itself as `prepared_by`. A declining one reports the fallback factory that ran, with the `Decline` in `declined`, so the record shows which path served the slot.
+**Provenance (S1).** Each batch member's `<Relation>::prepare` span records `kernel`, the type of the `SumcheckKernel` it built, from `SumcheckKernel::implementation()` (default `std::any::type_name::<Self>()`). `jolt-profiling` collects the records into `summary.json` as `kernels: [{span, kernel}]`, one entry per distinct pair, in trace order. The kernel type is what tells implementations apart:
+- A scanner-generic kernel names its scanner type, so a scanner port shows the CUDA scanner when its `DeviceSlot` is admitted and the CPU scanner when it declines.
+- A kernel that owns its device round loop is its own type.
+- A record is written only when a member runs. An optional member whose instance is absent, such as an advice phase in a proof without advice, records nothing.
+- The factory is not recorded: the kernel type identifies the implementation, and the span label identifies the slot, since the registry has one slot per relation.
+- The uni-skip, commit, RAM-initial-opening, joint-opening and round-scheduler slots gain a record in the PR that gives them their first device implementation.
+- B1 adds the decline reason: a declining `DeviceSlot` records its `Decline` on the same span, and the summary's record gains `declined`.
 
 **Configuration.**
 
@@ -515,7 +514,7 @@ Each PR builds, lints and tests on its own and leaves main shippable. A-series P
 
 | PR | Title | Depends on | Size (non-test lines, approximate) | Co-authors, by source |
 |---|---|---|---|---|
-| S1 | Slot provenance in spans and `summary.json` | — | 300 | — |
+| S1 | Kernel provenance in prepare spans and `summary.json` | — | 100 | — |
 | A1 | `jolt-cuda`: driver, devices, errors, probe, report script, isolation check, GPU-less lane | — | 1,050 | #1618 (GPU-less lane); prototype (driver table) |
 | A2 | `jolt-cuda`: streams, fences, pooled buffers, pinned staging | A1 | 1,200 | #1618 (pool policy, staging); prototype (lanes, fences) |
 | A3 | `jolt-cuda-build`, `kernels!`/`device_abi!`, `Module`, header generation, sanitizer report | A2 | 1,300 | — |
@@ -527,12 +526,11 @@ Each PR builds, lints and tests on its own and leaves main shippable. A-series P
 
 S1 and A1 can proceed in parallel. After A2, the A3 → A4 chain and A5 proceed in parallel. A6 lands once a16z IT has provisioned the runner; nothing before B2 waits for it.
 
-**S1 — Slot provenance.**
-- *Contents:* add `implementation()` to every slot trait, `PrepareKernel` and `BuildRoundScheduler` included (default `type_name`); record the factory and kernel names on the existing spans; collect `slots` into `summary.json`; bump the taxonomy version.
+**S1 — Kernel provenance.**
+- *Contents:* `SumcheckKernel::implementation()` (default `type_name`); the stage drivers record it as `kernel` on each member's `<Relation>::prepare` span; `jolt-profiling` collects `kernels` into `summary.json`; the field is additive, so the taxonomy version is unchanged.
 - *Accept when:*
-  - `profile --backend optimized --streaming ram` lists the streaming RAM factories, and a test asserts that its RAM RA virtualization entry differs from the eager run's;
-  - a `jolt-prover` test proves `fibonacci` and `advice_consumer` under a capturing subscriber. For each proof it checks the reported slots against the dispatches required by that protocol and preprocessing mode, including the round scheduler and any RAM initial openings. It checks that skipped optional members have no entry. Where committed-program preprocessing is supported, one fixture uses it to exercise the bytecode and program-image reduction slots.
-  - `profiling_smoke` asserts that the `slots` section is present;
+  - a `jolt-profiling` test builds `kernels` from a trace, one entry per distinct pair in trace order;
+  - `profiling_smoke` asserts the registers claim reduction's entry;
   - no proof-byte change.
 
 **A1 — Driver and devices.**

@@ -14,7 +14,6 @@ use jolt_verifier::{
 };
 
 use super::witness::{commit_advice, AdviceObject};
-use crate::stages::slot_span;
 use crate::{JoltProverPreprocessing, ProverConfig, ProverError};
 #[cfg(feature = "field-inline")]
 use jolt_kernels::akita::commitment::FieldIncObject;
@@ -164,7 +163,7 @@ where
         hint,
         #[cfg(feature = "field-inline")]
         field_inc,
-    } = slot_span!("akita_main_commit_with_precommitted", backend, commit).in_scope(|| {
+    } = tracing::info_span!("akita_main_commit_with_precommitted").in_scope(|| {
         backend.commit_witness(WitnessCommitRequest::new(
             &preprocessing.pcs_setup,
             one_hot_trace_shape,

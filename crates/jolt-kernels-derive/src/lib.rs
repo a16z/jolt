@@ -3,14 +3,12 @@
 //! [`macro@KernelSlots`] turns a plainly declared kernel registry — a struct
 //! whose sumcheck slots are `Box<dyn PrepareKernel<F, R>>` fields — into its
 //! type-indexed resolution: one `jolt_kernels::PrepareKernel<F, R>` impl per
-//! slot, delegating `prepare` and `implementation` to `self.<field>`, and one
-//! `jolt_kernels::KernelSlot<F, R>` impl naming the slot by the field's
-//! identifier. The field's own type IS the relation→slot mapping — declared
-//! once, restated nowhere. Fields whose type never names `PrepareKernel`
-//! (bespoke slots such as commitment streaming or the joint opening) are
-//! skipped. The test is syntactic: a field whose type names `PrepareKernel` in
-//! any other shape (an extra object bound, a wrapper, a wrong argument count)
-//! is a derive error at that field, while a slot
+//! slot, delegating `prepare` to `self.<field>`. The field's own type IS the
+//! relation→slot mapping — declared once, restated nowhere. Fields whose type
+//! never names `PrepareKernel` (bespoke slots such as commitment streaming or
+//! the joint opening) are skipped. The test is syntactic: a field whose type
+//! names `PrepareKernel` in any other shape (an extra object bound, a wrapper,
+//! a wrong argument count) is a derive error at that field, while a slot
 //! spelled through a type alias or a renamed import never names it, is
 //! skipped, and surfaces as a missing `PrepareKernel` bound at the consumer
 //! that needs it. The emitted impls reference `PrepareKernel` and its
@@ -28,7 +26,6 @@ mod tests;
 use proc_macro::TokenStream;
 use proc_macro2::{TokenStream as TokenStream2, TokenTree};
 use quote::{quote, ToTokens};
-use syn::ext::IdentExt;
 use syn::{
     parse_macro_input, Data, DeriveInput, Error, Fields, GenericArgument, Meta, PathArguments,
     Type, TypeParamBound,
@@ -36,8 +33,7 @@ use syn::{
 
 /// Emit one `jolt_kernels::PrepareKernel<F, R>` impl per `Box<dyn
 /// PrepareKernel<F, R>>` field of the registry struct, delegating `prepare`
-/// and `implementation` to that field, and one `jolt_kernels::KernelSlot<F, R>`
-/// impl naming the field. Fields whose type does not name `PrepareKernel` are
+/// to that field. Fields whose type does not name `PrepareKernel` are
 /// skipped; any other field naming it is rejected.
 /// `#[kernel_slots(crate = "...")]` overrides the `::jolt_kernels` path the
 /// impls name the trait crate by (the defining crate passes `"crate"`). See
@@ -76,9 +72,7 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
     let mut impls = Vec::new();
     let mut errors: Option<Error> = None;
     for field in fields {
-        let Some(ident) = &field.ident else {
-            continue;
-        };
+        let ident = &field.ident;
         if !names_prepare_kernel(field.ty.to_token_stream()) {
             continue;
         }
@@ -93,7 +87,6 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
             }
             continue;
         };
-        let slot = ident.unraw().to_string();
         impls.push(quote! {
             impl #impl_generics #krate::PrepareKernel<#f, #r> for #name #ty_generics
             #where_clause
@@ -109,16 +102,6 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                 > {
                     self.#ident.prepare(session, witness, inputs)
                 }
-
-                fn implementation(&self) -> &'static str {
-                    self.#ident.implementation()
-                }
-            }
-
-            impl #impl_generics #krate::KernelSlot<#f, #r> for #name #ty_generics
-            #where_clause
-            {
-                const NAME: &'static str = #slot;
             }
         });
     }

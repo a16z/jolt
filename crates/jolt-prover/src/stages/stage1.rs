@@ -20,9 +20,8 @@ use jolt_sumcheck::CommittedSumcheckWitness;
 use jolt_sumcheck::SumcheckProof;
 use jolt_transcript::{FieldTranscript, ProverTranscript};
 use jolt_verifier::stages::pow::PowSite;
-use tracing::Span;
 
-use crate::stages::{grind_pow, record_slot, slot_span};
+use crate::stages::grind_pow;
 use jolt_verifier::stages::stage1::outer_remainder::{
     outer_remainder_input_values_from_uniskip_output, OuterRemainder,
 };
@@ -52,10 +51,7 @@ pub struct Stage1ProverOutput<F: JoltField, C> {
 }
 
 /// Prove stage 1 on `transcript` (positioned at the stage-0 boundary).
-#[tracing::instrument(
-    skip_all,
-    fields(slot = tracing::field::Empty, prepared_by = tracing::field::Empty)
-)]
+#[tracing::instrument(skip_all)]
 pub fn prove_stage1<F, PCS, VC, T>(
     backend: &mut KernelContext<'_, F, JoltBackend<F, PCS>>,
     mode: &ProofMode<'_, VC>,
@@ -73,19 +69,11 @@ where
     // Backend-neutral kernel-seam spans at the call boundary, so every
     // `UniskipKernel` implementation inherits them — see the taxonomy's
     // kernel-seam contract.
-    slot_span!(
-        "SpartanOuterUniskip::prepare",
-        backend,
-        spartan_outer_uniskip
-    )
-    .in_scope(|| backend.prepare_outer_uniskip(log_t, &tau))?;
+    tracing::info_span!("SpartanOuterUniskip::prepare")
+        .in_scope(|| backend.prepare_outer_uniskip(log_t, &tau))?;
 
-    let uniskip_poly = slot_span!(
-        "SpartanOuterUniskip::first_round_poly",
-        backend,
-        spartan_outer_uniskip
-    )
-    .in_scope(|| backend.outer_uniskip_poly())?;
+    let uniskip_poly = tracing::info_span!("SpartanOuterUniskip::first_round_poly")
+        .in_scope(|| backend.outer_uniskip_poly())?;
     let proved_uniskip = mode.prove_uniskip(
         uniskip_poly,
         F::zero(),
@@ -116,7 +104,6 @@ where
         ),
     };
 
-    record_slot!(Span::current(), backend, round_scheduler);
     let mut scheduler = backend.build_round_scheduler();
     let proved = sumchecks.prove(
         backend,

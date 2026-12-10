@@ -25,9 +25,8 @@ use jolt_transcript::{FieldTranscript, ProverTranscript};
 #[cfg(feature = "field-inline")]
 use jolt_verifier::config::JOLT_VERIFIER_CONFIG;
 use jolt_verifier::stages::pow::PowSite;
-use tracing::Span;
 
-use crate::stages::{grind_pow, record_slot, slot_span};
+use crate::stages::grind_pow;
 use jolt_verifier::stages::stage2::outputs::Stage2ClearOutput;
 use jolt_verifier::stages::stage3::outputs::Stage3ClearOutput;
 #[cfg(feature = "field-inline")]
@@ -61,10 +60,7 @@ pub struct Stage4ProverOutput<F: JoltField, C> {
 
 /// Prove stage 4 on `transcript` (positioned at the stage-3 boundary).
 #[expect(clippy::too_many_arguments, reason = "the stage's upstream carriers")]
-#[tracing::instrument(
-    skip_all,
-    fields(slot = tracing::field::Empty, prepared_by = tracing::field::Empty)
-)]
+#[tracing::instrument(skip_all)]
 pub fn prove_stage4<F, PCS, VC, T>(
     backend: &mut KernelContext<'_, F, JoltBackend<F, PCS>>,
     mode: &ProofMode<'_, VC>,
@@ -139,12 +135,8 @@ where
     let values = if openings.is_empty() {
         Vec::new()
     } else {
-        slot_span!(
-            "RamInitialOpeningEvaluation::evaluate",
-            backend,
-            ram_initial_openings
-        )
-        .in_scope(|| backend.evaluate_ram_initial_openings(&openings))?
+        tracing::info_span!("RamInitialOpeningEvaluation::evaluate")
+            .in_scope(|| backend.evaluate_ram_initial_openings(&openings))?
     };
     if values.len() != openings.len() {
         return Err(ProverError::InvariantViolation {
@@ -212,7 +204,6 @@ where
     // at prepare), and the stage's `no_opening_values` absorb order is the
     // batch's hand-written `opening_values` replacement (staged openings
     // first, then registers, then RAM) — the driver's default curation.
-    record_slot!(Span::current(), backend, round_scheduler);
     let mut scheduler = backend.build_round_scheduler();
     let proved = sumchecks.prove(
         backend,

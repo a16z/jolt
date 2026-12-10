@@ -1,5 +1,5 @@
 //! The versioned span taxonomy for the modular prover — **the normative
-//! schema** for every span the pipeline emits ([`TAXONOMY_VERSION`] = 6).
+//! schema** for every span the pipeline emits ([`TAXONOMY_VERSION`] = 5).
 //!
 //! One instrumentation layer, two renderings: the same `tracing` span stream
 //! becomes both the Perfetto-viewable chrome trace and the machine-queryable
@@ -59,25 +59,12 @@
 //!
 //! - [`ROOT_SPAN`] carries `trace_length`,
 //! - `prove_batch` carries `num_rounds` and `members`,
-//! - `sumcheck_round` carries `round`.
+//! - `sumcheck_round` carries `round`,
+//! - `<Relation>::prepare` carries `kernel`, the type of the `SumcheckKernel`
+//!   it built (`summary.json`'s `kernels`).
 //!
-//! Everything else is label-only apart from the slot provenance fields below;
-//! fields are additive (adding one is not a schema change, removing or
-//! renaming one is).
-//!
-//! ## Slot provenance
-//!
-//! Every span around a `JoltBackend` slot call records `slot` (the registry
-//! field it dispatched through) and `prepared_by` (the implementation installed
-//! there); `summary.json`'s `slots` section is built from them:
-//!
-//! - `<Relation>::prepare` also records `kernel`, the built `SumcheckKernel`,
-//!   and records nothing for an absent optional member, which makes no call,
-//! - `prove_stage1` through `prove_stage7` record the `round_scheduler` slot,
-//! - [`UNISKIP_SEAM_SPANS`], `commit_witness`, [`ADVICE_SEAM_SPANS`],
-//!   `commit_field_inline_witness`, `akita_main_commit_with_precommitted`,
-//!   [`INITIAL_RAM_OPENING_SEAM_SPANS`] and `JointOpeningPolynomials::prepare`
-//!   record the slot they wrap.
+//! Everything else is label-only; fields are additive (adding one is not a
+//! schema change, removing or renaming one is).
 //!
 //! # Evolving the taxonomy
 //!
@@ -92,7 +79,7 @@
 //!    explicitly after taxonomy changes.
 
 /// Version of the span label set documented in this module.
-pub const TAXONOMY_VERSION: u32 = 6;
+pub const TAXONOMY_VERSION: u32 = 5;
 
 /// Proof configuration derived by the SDK and profile harness before entering
 /// [`ROOT_SPAN`]. Callers may supply their own configuration, so this is outside

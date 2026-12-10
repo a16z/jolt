@@ -90,11 +90,6 @@ use crate::{CommitWitness, KernelError, WitnessCommitment};
 /// per-proof state cannot leak onto the long-lived backend.
 pub trait BuildRoundScheduler<F: JoltField> {
     fn build(&self, session: &mut ProofSession) -> Box<dyn RoundScheduler<F>>;
-
-    /// The concrete type serving this slot, as provenance records name it.
-    fn implementation(&self) -> &'static str {
-        std::any::type_name::<Self>()
-    }
 }
 
 /// The universal backend trait behind [`JoltBackend`]'s naive-served slots:
@@ -135,25 +130,6 @@ where
         witness: &dyn JoltWitnessPlane<F>,
         inputs: ProverInputs<'_, F, R>,
     ) -> Result<Box<dyn SumcheckKernel<F, Relation = R>>, KernelError<F>>;
-
-    /// The concrete type serving this slot, as provenance records name it.
-    /// An impl that forwards `prepare` to another factory reports that
-    /// factory, as the `#[derive(KernelSlots)]` delegations do; otherwise
-    /// every record would name the wrapper.
-    fn implementation(&self) -> &'static str {
-        std::any::type_name::<Self>()
-    }
-}
-
-/// The registry field serving `R`, which provenance records name the slot
-/// by. `#[derive(KernelSlots)]` implements it beside each delegating
-/// [`PrepareKernel`] impl, so the name is the field's own identifier.
-pub trait KernelSlot<F, R>: PrepareKernel<F, R>
-where
-    F: JoltField,
-    R: ConcreteSumcheck<F>,
-{
-    const NAME: &'static str;
 }
 
 /// The kernel registry: one independently swappable slot per kernel entry.
@@ -260,11 +236,6 @@ impl<'a, F: JoltField, B: ?Sized> KernelContext<'a, F, B> {
     /// Inspect proof-local state without detaching it from this execution.
     pub fn session(&self) -> &ProofSession {
         &self.session
-    }
-
-    /// The registry this execution dispatches through.
-    pub fn registry(&self) -> &'a B {
-        self.registry
     }
 
     /// Release the completed execution, dropping retained kernel state in the background.
@@ -656,10 +627,10 @@ mod kernel_slots_derive_tests {
     // Compiling proves the derive's wiring end to end: the generic bound
     // resolves (a delegating impl exists for the kernel field) and the
     // non-kernel fields were skipped (an impl emitted for them would not
-    // type-check). The emitted `prepare` delegates to the one field of the
-    // matching slot type, and a second slot for the same relation would be a
-    // conflicting-impl error, so a mis-wired delegation is unrepresentable;
-    // the test probes only the provenance the delegation reports.
+    // type-check). No behavioral probe is needed: the emitted body delegates
+    // to the one field of the matching slot type, and a second slot for the
+    // same relation would be a conflicting-impl error, so a mis-wired
+    // delegation is unrepresentable.
     #[derive(KernelSlots)]
     #[kernel_slots(crate = "crate")]
     struct ToyRegistry<F: JoltField> {
@@ -677,13 +648,5 @@ mod kernel_slots_derive_tests {
         };
         assert_eq!(registry.label, "toy");
         assert_eq!(registry.slot_count, 1);
-        assert_eq!(
-            PrepareKernel::<Fr, SpartanShift<Fr>>::implementation(&registry),
-            std::any::type_name::<StubPrepare>()
-        );
-        assert_eq!(
-            <ToyRegistry<Fr> as KernelSlot<Fr, SpartanShift<Fr>>>::NAME,
-            "shift"
-        );
     }
 }

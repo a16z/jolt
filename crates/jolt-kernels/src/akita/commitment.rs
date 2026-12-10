@@ -117,9 +117,4 @@ pub trait CommitWitness<F: JoltField, PCS: CommitmentScheme<Field = F>> {
         witness: &dyn JoltWitnessPlane<F>,
         request: WitnessCommitRequest<'_, PCS>,
     ) -> Result<WitnessCommitment<PCS>, KernelError<F>>;
-
-    /// The concrete type serving this slot, as provenance records name it.
-    fn implementation(&self) -> &'static str {
-        std::any::type_name::<Self>()
-    }
 }

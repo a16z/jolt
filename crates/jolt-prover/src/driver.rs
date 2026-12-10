@@ -7,7 +7,7 @@
 //! presence is ever restated on the prove side. One recorder-generic
 //! [`prove`](StageProver::prove) runs the whole body: `begin_batch` (the
 //! generated shared head) → per-member kernel `prepare` in declaration order
-//! (through [`KernelSource`], the per-stage `KernelSlot` bound collector) →
+//! (through [`KernelSource`], the per-stage `PrepareKernel` bound collector) →
 //! the engine round loop → derived opening points → per-member
 //! `validate_derived_tables` → typed extraction into the stage's
 //! `OutputClaims` aggregate → per-member `park_residue` (cross-batch residues
@@ -28,7 +28,7 @@ use jolt_field::JoltField;
 #[cfg(feature = "allocative")]
 use jolt_kernels::ProofSession;
 use jolt_kernels::{
-    KernelContext, KernelSlot, PrepareKernel, ProverInputs, SumcheckKernel, SumcheckKernelError,
+    KernelContext, PrepareKernel, ProverInputs, SumcheckKernel, SumcheckKernelError,
 };
 use jolt_poly::UnivariatePoly;
 use jolt_sumcheck::{
@@ -96,7 +96,7 @@ pub trait StageProver<F: JoltField>: Sized {
 }
 
 /// The per-stage kernel-source bound collector: `impl_stage_prover!` emits
-/// one blanket impl per stage — over any `B` carrying `KernelSlot<F, R>`
+/// one blanket impl per stage — over any `B` carrying `PrepareKernel<F, R>`
 /// for exactly that stage's member relations — so [`StageProver::prove`]'s `B`
 /// bound stays uniform while each stage demands exactly its members' slots.
 /// `prepare_members` mints the typed kernel bundle in declaration order
@@ -185,10 +185,10 @@ pub fn mid_stage_flamegraph(
     });
 }
 
-/// Mint one required member's kernel through the source's [`KernelSlot`],
-/// recording the slot, its factory, and the built kernel on `span`.
+/// Mint one required member's kernel through the source's [`PrepareKernel`]
+/// slot, and record its type as the `kernel` field of the current span, the
+/// member's `<Relation>::prepare` span.
 pub fn prepare_required<F, R, B>(
-    span: &Span,
     kernels: &mut KernelContext<'_, F, B>,
     relation: &R,
     claims: &SumcheckInputClaims<F, R>,
@@ -198,19 +198,15 @@ pub fn prepare_required<F, R, B>(
 where
     F: JoltField,
     R: ConcreteSumcheck<F>,
-    B: KernelSlot<F, R> + ?Sized,
+    B: PrepareKernel<F, R> + ?Sized,
 {
-    let _ = span.record("slot", display(B::NAME)).record(
-        "prepared_by",
-        display(PrepareKernel::<F, R>::implementation(kernels.registry())),
-    );
     let kernel = kernels.prepare(ProverInputs {
         relation,
         claims,
         points,
         challenges,
     })?;
-    let _ = span.record("kernel", display(kernel.implementation()));
+    let _ = Span::current().record("kernel", display(kernel.implementation()));
     Ok(kernel)
 }
 
@@ -224,7 +220,6 @@ where
     reason = "the conditional member's Option-wrapped cell and boxed-kernel types, spelled in full"
 )]
 pub fn prepare_optional<F, R, B>(
-    span: &Span,
     kernels: &mut KernelContext<'_, F, B>,
     relation: Option<&R>,
     claims: Option<&SumcheckInputClaims<F, R>>,
@@ -234,11 +229,11 @@ pub fn prepare_optional<F, R, B>(
 where
     F: JoltField,
     R: ConcreteSumcheck<F>,
-    B: KernelSlot<F, R> + ?Sized,
+    B: PrepareKernel<F, R> + ?Sized,
 {
     match (relation, claims, points, challenges) {
         (Some(relation), Some(claims), Some(points), Some(challenges)) => Ok(Some(
-            prepare_required(span, kernels, relation, claims, points, challenges)?,
+            prepare_required(kernels, relation, claims, points, challenges)?,
         )),
         (None, None, None, None) => Ok(None),
         (Some(relation), _, _, _) => Err(VerifierError::StageClaimSumcheckFailed {
@@ -317,19 +312,13 @@ macro_rules! __stage_member {
             ::std::boxed::Box<dyn ::jolt_kernels::SumcheckKernel<F, Relation = $relation<F>>>,
         >
     };
-    (prepare_span $relation:ident) => {
+    (prepare required $member:ident, $relation:ident, $source:expr, $batch:expr, $inputs:expr, $points:expr, $challenges:expr) => {
         ::tracing::info_span!(
             concat!(stringify!($relation), "::prepare"),
-            slot = ::tracing::field::Empty,
-            prepared_by = ::tracing::field::Empty,
-            kernel = ::tracing::field::Empty,
+            kernel = ::tracing::field::Empty
         )
-    };
-    (prepare required $member:ident, $relation:ident, $source:expr, $batch:expr, $inputs:expr, $points:expr, $challenges:expr) => {{
-        let __span = $crate::driver::__stage_member!(prepare_span $relation);
-        __span.in_scope(|| {
+        .in_scope(|| {
             $crate::driver::prepare_required::<F, $relation<F>, _>(
-                &__span,
                 $source,
                 &$batch.$member,
                 &$inputs.$member,
@@ -337,12 +326,14 @@ macro_rules! __stage_member {
                 &$challenges.$member,
             )
         })?
-    }};
-    (prepare optional $member:ident, $relation:ident, $source:expr, $batch:expr, $inputs:expr, $points:expr, $challenges:expr) => {{
-        let __span = $crate::driver::__stage_member!(prepare_span $relation);
-        __span.in_scope(|| {
+    };
+    (prepare optional $member:ident, $relation:ident, $source:expr, $batch:expr, $inputs:expr, $points:expr, $challenges:expr) => {
+        ::tracing::info_span!(
+            concat!(stringify!($relation), "::prepare"),
+            kernel = ::tracing::field::Empty
+        )
+        .in_scope(|| {
             $crate::driver::prepare_optional::<F, $relation<F>, _>(
-                &__span,
                 $source,
                 $batch.$member.as_ref(),
                 $inputs.$member.as_ref(),
@@ -350,7 +341,7 @@ macro_rules! __stage_member {
                 $challenges.$member.as_ref(),
             )
         })?
-    }};
+    };
     // Rebind the member's kernel inside the instrumentation-only
     // [`SpannedRounds`](crate::driver::SpannedRounds) shim; later arms reach
     // the kernel through `.inner`.
@@ -605,7 +596,7 @@ macro_rules! impl_stage_prover {
 
         impl<F: ::jolt_field::JoltField, B> $crate::driver::KernelSource<F, $batch<F>> for ::jolt_kernels::KernelContext<'_, F, B>
         where
-            B: ?Sized $(+ ::jolt_kernels::KernelSlot<F, $relation<F>>)+,
+            B: ?Sized $(+ ::jolt_kernels::PrepareKernel<F, $relation<F>>)+,
         {
             fn prepare_members(
                 &mut self,

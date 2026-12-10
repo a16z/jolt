@@ -202,7 +202,6 @@ mod twin_tests {
         ChunkVisitor, JoltWitnessOracle, JoltWitnessPlane, ProgramSource, RowSource, Shape,
         WitnessError,
     };
-    use tracing::Span;
 
     use crate::driver::{impl_stage_prover, Proved};
     use crate::{ProverError, StageProver as _};
@@ -977,7 +976,6 @@ mod twin_tests {
         };
 
         let error = crate::driver::prepare_optional::<Fr, ToyBeta<Fr>, _>(
-            &Span::none(),
             &mut KernelContext::new(&kernels, NoWitness, ProofSession::default()),
             None,
             Some(&claims),

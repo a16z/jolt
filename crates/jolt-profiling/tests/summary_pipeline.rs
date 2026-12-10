@@ -3,8 +3,8 @@
 
 use jolt_profiling::span_boundary::{BoundarySamples, SpanCounters, StageBoundaryRow};
 use jolt_profiling::summary::{
-    build_summary, convert_counter_events, parse_folded, summary_path, ProfileSummary, SlotRecord,
-    SummaryContext, SUMMARY_SCHEMA_JSON,
+    build_summary, convert_counter_events, parse_folded, summary_path, KernelRecord,
+    ProfileSummary, SummaryContext, SUMMARY_SCHEMA_JSON,
 };
 use jolt_profiling::taxonomy::{self, ROOT_SPAN};
 use jolt_profiling::{CoreCounters, CounterSource, CounterValues, PeakMemory};
@@ -414,23 +414,19 @@ fn repeated_labels_pair_rows_by_occurrence() {
 }
 
 #[test]
-fn slot_records_join_their_stage_once_each() {
+fn kernel_records_are_listed_once_each_in_trace_order() {
     let events: Vec<Value> = serde_json::from_str(
         r#"[
         {"ph":"B","name":"jolt_prover::prove","ts":0.0,"pid":1,"tid":1},
-        {"ph":"B","name":"prove_stage0","ts":10.0,"pid":1,"tid":1},
-        {"ph":"B","name":"commit_witness","ts":20.0,"pid":1,"tid":1},
-        {"ph":"E","name":"commit_witness","ts":30.0,"pid":1,"tid":1,"args":{"slot":"commit","prepared_by":"Commit"}},
-        {"ph":"B","name":"commit_witness","ts":40.0,"pid":1,"tid":1},
-        {"ph":"E","name":"commit_witness","ts":50.0,"pid":1,"tid":1,"args":{"slot":"commit","prepared_by":"Commit"}},
-        {"ph":"E","name":"prove_stage0","ts":60.0,"pid":1,"tid":1},
-        {"ph":"B","name":"prove_stage3","ts":70.0,"pid":1,"tid":1},
-        {"ph":"B","name":"Stage3::prove","ts":80.0,"pid":1,"tid":1},
-        {"ph":"B","name":"Shift::prepare","ts":90.0,"pid":1,"tid":1},
-        {"ph":"E","name":"Shift::prepare","ts":100.0,"pid":1,"tid":1,"args":{"slot":"shift","prepared_by":"Factory","kernel":"Kernel"}},
-        {"ph":"E","name":"Stage3::prove","ts":110.0,"pid":1,"tid":1},
-        {"ph":"E","name":"prove_stage3","ts":120.0,"pid":1,"tid":1,"args":{"slot":"round_scheduler","prepared_by":"Scheduler"}},
-        {"ph":"E","name":"jolt_prover::prove","ts":130.0,"pid":1,"tid":1}
+        {"ph":"B","name":"Shift::prepare","ts":10.0,"pid":1,"tid":1},
+        {"ph":"E","name":"Shift::prepare","ts":20.0,"pid":1,"tid":1,"args":{"kernel":"ShiftKernel"}},
+        {"ph":"B","name":"Booleanity::prepare","ts":30.0,"pid":1,"tid":1},
+        {"ph":"E","name":"Booleanity::prepare","ts":40.0,"pid":1,"tid":1,"args":{"kernel":"BooleanityKernel"}},
+        {"ph":"B","name":"Shift::prepare","ts":50.0,"pid":1,"tid":1},
+        {"ph":"E","name":"Shift::prepare","ts":60.0,"pid":1,"tid":1,"args":{"kernel":"ShiftKernel"}},
+        {"ph":"B","name":"commit_witness","ts":70.0,"pid":1,"tid":1},
+        {"ph":"E","name":"commit_witness","ts":80.0,"pid":1,"tid":1,"args":{"columns":"3"}},
+        {"ph":"E","name":"jolt_prover::prove","ts":90.0,"pid":1,"tid":1}
     ]"#,
     )
     .unwrap();
@@ -443,18 +439,15 @@ fn slot_records_join_their_stage_once_each() {
         None,
         Default::default(),
     );
-    let record = |stage: &str, slot: &str, prepared_by: &str, kernel: Option<&str>| SlotRecord {
-        stage: Some(stage.to_string()),
-        slot: slot.to_string(),
-        prepared_by: prepared_by.to_string(),
-        kernel: kernel.map(str::to_string),
+    let record = |span: &str, kernel: &str| KernelRecord {
+        span: span.to_string(),
+        kernel: kernel.to_string(),
     };
     assert_eq!(
-        summary.slots,
+        summary.kernels,
         [
-            record("prove_stage0", "commit", "Commit", None),
-            record("prove_stage3", "shift", "Factory", Some("Kernel")),
-            record("prove_stage3", "round_scheduler", "Scheduler", None),
+            record("Shift::prepare", "ShiftKernel"),
+            record("Booleanity::prepare", "BooleanityKernel"),
         ]
     );
 }

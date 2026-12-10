@@ -31,7 +31,6 @@ use jolt_verifier::{
 use jolt_witness::WitnessBundle;
 
 use crate::config::advice_total_vars;
-use crate::stages::slot_span;
 use crate::{CommittedProgramCandidates, JoltProverPreprocessing, ProverConfig, ProverError};
 
 /// The externally supplied trusted-advice commitment (produced at
@@ -197,10 +196,8 @@ where
     // The `commit_witness` kernel-seam span sits at this call boundary, not
     // on any one backend impl, so every `CommitWitness` backend inherits it
     // (the taxonomy advertises it as backend-neutral).
-    let committed = slot_span!(
+    let committed = tracing::info_span!(
         "commit_witness",
-        backend,
-        commit,
         columns = ids.len(),
         total_vars = grid.total_vars
     )
@@ -233,10 +230,8 @@ where
             order: TracePolynomialOrder::CycleMajor,
         };
         // Backend-neutral seam span, like `commit_witness` above.
-        let advice = slot_span!(
+        let advice = tracing::info_span!(
             "commit_advice",
-            backend,
-            commit,
             id = ?JoltCommittedPolynomial::UntrustedAdvice
         )
         .in_scope(|| {
@@ -318,13 +313,8 @@ where
 {
     let ids = FieldInlineCommittedPolynomial::ALL;
     // Backend-neutral seam span, like `commit_witness`.
-    let committed = slot_span!(
-        "commit_field_inline_witness",
-        backend,
-        commit,
-        columns = ids.len()
-    )
-    .in_scope(|| backend.commit_field_inline_witness(&ids, grid, setup))?;
+    let committed = tracing::info_span!("commit_field_inline_witness", columns = ids.len())
+        .in_scope(|| backend.commit_field_inline_witness(&ids, grid, setup))?;
 
     let mut rd_inc = None;
     let mut hints = Vec::with_capacity(committed.len());

@@ -28,37 +28,6 @@ pub mod stage6a;
 pub mod stage6b;
 pub mod stage7;
 
-/// Records on `$span` the `JoltBackend` slot a call dispatches through,
-/// named by its registry field, and the implementation installed there. The
-/// span must declare `slot` and `prepared_by`; [`slot_span!`] does.
-macro_rules! record_slot {
-    ($span:expr, $kernels:expr, $slot:ident) => {{
-        let _ = $span
-            .record("slot", ::tracing::field::display(stringify!($slot)))
-            .record(
-                "prepared_by",
-                ::tracing::field::display($kernels.registry().$slot.implementation()),
-            );
-    }};
-}
-
-/// An `INFO` span named `$name` around one call into the `JoltBackend` slot
-/// `$slot`, recorded by [`record_slot!`]; trailing tokens are further fields.
-macro_rules! slot_span {
-    ($name:literal, $kernels:expr, $slot:ident $(, $($field:tt)+)?) => {{
-        let span = ::tracing::info_span!(
-            $name,
-            slot = ::tracing::field::Empty,
-            prepared_by = ::tracing::field::Empty
-            $(, $($field)+)?
-        );
-        $crate::stages::record_slot!(span, $kernels, $slot);
-        span
-    }};
-}
-
-pub(crate) use {record_slot, slot_span};
-
 /// Grinds the nonce of the burst at `site` right before its first draw, the
 /// prover's side of `jolt_verifier::stages::pow::check_pow`. Returns `None`
 /// when the difficulty is zero.

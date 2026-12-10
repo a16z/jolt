@@ -146,9 +146,9 @@ fn profile_run_emits_conformant_artifacts() {
     assert!(summary.peak_rss_gib.is_some());
     assert!(summary.peak_footprint_gib.is_some());
     assert!(summary
-        .slots
+        .kernels
         .iter()
-        .any(|record| record.slot == "round_scheduler"));
+        .any(|record| record.span == "RegistersClaimReduction::prepare"));
 
     assert!(trace.iter().all(|e| {
         e.get("args")
