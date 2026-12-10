@@ -5,10 +5,12 @@
 )]
 
 use dory::backends::arkworks::ArkG1;
-use jolt_dory::DoryScheme;
+use jolt_crypto::HomomorphicCommitment;
+use jolt_dory::{DoryCommitment, DoryScheme};
 use jolt_field::{Field, Fr, Ring};
 use jolt_openings::{
-    AdditivelyHomomorphic, CommitmentScheme, StreamingCommitment, ZkOpeningScheme,
+    AdditivelyHomomorphic, CommitmentScheme, StreamingCommitment, VerifierCommitmentScheme,
+    VerifierZkOpeningScheme, ZkOpeningScheme,
 };
 use jolt_poly::{OneHotPolynomial, Polynomial};
 use jolt_transcript::{prover_transcript, Blake2b512, FieldTranscript, Keccak};
@@ -338,7 +340,7 @@ fn combine_linear_combination() {
     let c1 = <Fr as Field>::random(&mut rng);
     let c2 = <Fr as Field>::random(&mut rng);
 
-    let combined = DoryScheme::combine(&[commit_a, commit_b], &[c1, c2]);
+    let combined = DoryCommitment::combine(&[commit_a, commit_b], &[c1, c2]);
 
     let weighted_evals: Vec<Fr> = poly_a
         .evaluations()
@@ -627,7 +629,7 @@ fn zk_combined_commitment_and_hint_verify() {
 
     let c1 = <Fr as Field>::random(&mut rng);
     let c2 = <Fr as Field>::random(&mut rng);
-    let combined_commitment = DoryScheme::combine(&[commit_a, commit_b], &[c1, c2]);
+    let combined_commitment = DoryCommitment::combine(&[commit_a, commit_b], &[c1, c2]);
     let combined_hint = DoryScheme::combine_hints(vec![hint_a, hint_b], &[c1, c2]);
 
     let weighted_evals: Vec<Fr> = poly_a
@@ -756,7 +758,7 @@ fn ragged_hint_combination_verifies() {
 
     let c1 = <Fr as Field>::random(&mut rng);
     let c2 = <Fr as Field>::random(&mut rng);
-    let combined_commitment = DoryScheme::combine(&[wide_commit, narrow_commit], &[c1, c2]);
+    let combined_commitment = DoryCommitment::combine(&[wide_commit, narrow_commit], &[c1, c2]);
     let combined_hint = DoryScheme::combine_hints(vec![wide_hint, narrow_hint], &[c1, c2]);
 
     let mut narrow_embedded = narrow.evaluations().to_vec();

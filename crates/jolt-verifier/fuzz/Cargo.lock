@@ -851,18 +851,39 @@ dependencies = [
  "akita-schedules",
  "akita-transcript",
  "akita-types",
- "akita-verifier",
+ "jolt-akita-verifier",
  "jolt-claims",
  "jolt-crypto",
  "jolt-field",
  "jolt-openings",
- "jolt-platform",
  "jolt-poly",
  "jolt-transcript",
  "rayon",
  "serde",
- "serde_bytes",
  "tracing",
+]
+
+[[package]]
+name = "jolt-akita-verifier"
+version = "0.1.0"
+dependencies = [
+ "akita-challenges",
+ "akita-config",
+ "akita-error",
+ "akita-params",
+ "akita-schedules",
+ "akita-serialization",
+ "akita-transcript",
+ "akita-types",
+ "akita-verifier",
+ "jolt-crypto",
+ "jolt-field",
+ "jolt-openings",
+ "jolt-platform",
+ "jolt-transcript",
+ "rayon",
+ "serde",
+ "serde_bytes",
 ]
 
 [[package]]

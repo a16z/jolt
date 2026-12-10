@@ -2,14 +2,16 @@ use crate::{AkitaScheduleArtifacts, AkitaVerificationContext};
 use akita_config::{CommitmentConfig, TrustedScheduleCatalog};
 use akita_params::{PrecommittedGroupProfiles, SUPPORTED_COMMITMENT_RING_DIMS};
 use akita_pcs::custom_source::RootPolyMeta;
-use akita_pcs::{AkitaError, CommitOutput, CpuBackend, GroupContext, SourceHandle};
+use akita_pcs::{
+    AkitaCommitmentScheme, AkitaError, CommitOutput, CpuBackend, GroupContext, SourceHandle,
+};
 use akita_transcript::TranscriptSponge;
 use akita_types::PendingEof;
 use jolt_crypto::Commitment;
 use jolt_openings::{
-    BatchOpeningScheme, CommitmentGroupRole, CommitmentScheme, EvaluationClaim, GroupBatchOpening,
-    GroupOpeningClaim, GroupOpeningWithHint, OpeningsError, TaggedGroupOpeningClaim,
-    TransparentObjectSetup, VerifierOpeningClaim,
+    BatchOpeningScheme, CommitmentScheme, EvaluationClaim, GroupBatchOpening, GroupOpeningClaim,
+    GroupOpeningWithHint, OpeningsError, TaggedGroupOpeningClaim, TransparentObjectSetup,
+    VerifierCommitmentScheme, VerifierGroupBatchOpening, VerifierOpeningClaim,
 };
 use jolt_poly::{MultilinearPoly, OneHotPolynomial, Polynomial};
 use jolt_transcript::{FieldTranscript, ProverState, VerifierState};
@@ -20,27 +22,26 @@ use std::{
 };
 
 use crate::adapters::{
-    akita_error, akita_ordered_evaluations, commit_failed, dense_polynomials, invalid_batch,
-    invalid_setup, one_hot_polynomial, owned_one_hot_polynomial, serialize_akita,
-    validate_one_hot_k, with_backend_pool, AkitaBackend, AkitaBackendCommitment,
+    akita_error, akita_ordered_evaluations, backend_verifier_setup, commit_failed,
+    dense_polynomials, invalid_batch, invalid_setup, one_hot_polynomial, owned_one_hot_polynomial,
+    serialize_akita, validate_one_hot_k, with_backend_pool, AkitaBackend, AkitaBackendCommitment,
     AkitaBackendDensePoly, AkitaBackendExtField, AkitaBackendFlavor, AkitaBackendHint,
     AkitaBackendOneHotPoly, AkitaBatchProof, AkitaCommitment, AkitaField, AkitaHintSource,
     AkitaLayoutDigest, AkitaProverHint, AkitaProverSetup, AkitaSetupFlavor, AkitaSetupParams,
     AkitaVerifierSetup, FullWidthBackendSetup, AKITA_SOURCE_RING_DIMENSION,
 };
 use crate::configs::AkitaChunkProfile;
-use crate::deferred::SetupMode;
 use crate::native_batching::{AkitaNativeBatchPolynomials, AkitaNativeBatching};
 use crate::one_hot_family::with_one_hot_family;
 use crate::trace_onehot::{TraceOneHotColumn, TraceOneHotRows};
+use crate::verifier_resources::generate_prefixes;
+use crate::AkitaVerifierScheme;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AkitaScheme;
 
 /// Jolt's prover transcript over the sponge Akita's opening runs in.
 pub type AkitaProverTranscript = ProverState<TranscriptSponge>;
-/// Jolt's verifier transcript over the sponge Akita's opening runs in.
-pub type AkitaVerifierTranscript<'a> = VerifierState<'a, TranscriptSponge>;
 
 fn split_commit_output(
     output: CommitOutput<AkitaField, AkitaBackendExtField>,
@@ -58,10 +59,10 @@ fn commit_one_hot_source(
 ) -> Result<(AkitaBackendCommitment, AkitaBackendHint), AkitaError> {
     let scheme = setup
         .verifier
-        .one_hot_scheme()
+        .typed_one_hot_catalog()
         .map_err(|error| AkitaError::InvalidSetup(error.to_string()))?;
     with_one_hot_family!(scheme scheme, |scheme| backend.commit(
-        scheme.schedules(),
+        scheme,
         source,
         context
     ))
@@ -82,27 +83,6 @@ pub trait TraceOneHotCommitment: CommitmentScheme {
 
     /// Releases backend state that can be rebuilt before the opening proof.
     fn release_post_commit_residency(setup: &Self::ProverSetup) -> Result<(), OpeningsError>;
-}
-
-/// Strictly ascending roles make the ordered commitment group list
-/// unambiguous and forbid duplicate or permuted groups.
-pub(crate) fn validate_group_order(
-    roles: impl IntoIterator<Item = CommitmentGroupRole>,
-) -> Result<(), OpeningsError> {
-    let mut previous: Option<CommitmentGroupRole> = None;
-    for role in roles {
-        if let Some(previous) = previous {
-            if role.order() <= previous.order() {
-                return Err(invalid_batch(format!(
-                    "Akita commitment groups must be in canonical ascending order, found {} after {}",
-                    role.diagnostic_name(),
-                    previous.diagnostic_name()
-                )));
-            }
-        }
-        previous = Some(role);
-    }
-    Ok(())
 }
 
 impl AkitaScheme {
@@ -129,7 +109,7 @@ impl AkitaScheme {
         let dense = dense_polynomials(polynomials)?;
         Self::commit_dense_backend(
             setup.dense_backend()?.1,
-            setup.verifier.dense_scheme()?.schedules(),
+            setup.verifier.dense_catalog()?,
             layout_digest,
             num_vars,
             dense,
@@ -473,16 +453,15 @@ impl AkitaScheme {
             if params.flavor == AkitaSetupFlavor::OneHot {
                 (None, None, None)
             } else {
-                let scheme = verifier.dense_scheme()?;
+                let scheme = verifier.dense_catalog()?;
                 let backend_prover_setup = with_backend_pool(|| {
-                    scheme.setup_prover(params.max_num_vars, params.max_total_batch_polys)
+                    AkitaCommitmentScheme::new(scheme.clone())
+                        .setup_prover(params.max_num_vars, params.max_total_batch_polys)
                 })
                 .map_err(invalid_setup)?;
                 let cpu_backend = CpuBackend::new(Arc::clone(&backend_prover_setup.expanded))
                     .map_err(invalid_setup)?;
-                let backend_verifier_setup =
-                    with_backend_pool(|| scheme.setup_verifier(&backend_prover_setup))
-                        .map_err(invalid_setup)?;
+                let backend_verifier_setup = backend_verifier_setup(&backend_prover_setup)?;
                 (
                     Some(Arc::new(backend_prover_setup)),
                     Some(Arc::new(cpu_backend)),
@@ -509,7 +488,11 @@ impl AkitaScheme {
         if let Some(request) = &params.grouped_schedule {
             let arities = request.full_width_arities().collect::<Vec<_>>();
             if !arities.is_empty() {
-                let scheme = artifacts.full_dense_scheme().map_err(invalid_setup)?;
+                let scheme = AkitaCommitmentScheme::new(
+                    artifacts
+                        .full_dense_catalog_binding()
+                        .map_err(invalid_setup)?,
+                );
                 for num_vars in arities {
                     if let Entry::Vacant(entry) = full_width.entry(num_vars) {
                         // The grouped catalog provisions each admitted precommitted
@@ -549,12 +532,34 @@ impl AkitaScheme {
     }
 }
 
-impl CommitmentScheme for AkitaScheme {
+impl VerifierCommitmentScheme for AkitaScheme {
     type Field = AkitaField;
     type Proof = AkitaBatchProof;
-    type ProverSetup = AkitaProverSetup;
     type VerifierSetup = AkitaVerifierSetup;
     type VerificationContext<'a> = AkitaVerificationContext<'a>;
+
+    fn verify(
+        commitment: &Self::Output,
+        point: &[Self::Field],
+        eval: Self::Field,
+        proof: &Self::Proof,
+        setup: &Self::VerifierSetup,
+        transcript: &mut impl FieldTranscript<Self::Field>,
+    ) -> Result<(), OpeningsError> {
+        AkitaVerifierScheme::verify_with_prefix_generator(
+            commitment,
+            point,
+            eval,
+            proof,
+            setup,
+            transcript,
+            Some(generate_prefixes),
+        )
+    }
+}
+
+impl CommitmentScheme for AkitaScheme {
+    type ProverSetup = AkitaProverSetup;
     type OpeningHint = AkitaProverHint;
     type SetupParams = AkitaSetupParams;
 
@@ -601,7 +606,7 @@ impl CommitmentScheme for AkitaScheme {
             vec![AkitaBackendDensePoly::from_field_evals(num_vars, evals).map_err(akita_error)?];
         Self::commit_dense_backend(
             setup.dense_backend()?.1,
-            setup.verifier.dense_scheme()?.schedules(),
+            setup.verifier.dense_catalog()?,
             setup.default_layout_digest(),
             num_vars,
             dense,
@@ -632,23 +637,6 @@ impl CommitmentScheme for AkitaScheme {
             polynomials,
             hint,
             transcript,
-        )
-    }
-
-    fn verify(
-        commitment: &Self::Output,
-        point: &[Self::Field],
-        eval: Self::Field,
-        proof: &Self::Proof,
-        setup: &Self::VerifierSetup,
-        transcript: &mut impl FieldTranscript<Self::Field>,
-    ) -> Result<(), OpeningsError> {
-        let statement = vec![VerifierOpeningClaim {
-            commitment: commitment.clone(),
-            evaluation: EvaluationClaim::new(point.to_vec(), eval),
-        }];
-        <AkitaNativeBatching as BatchOpeningScheme>::verify_batch(
-            setup, &statement, proof, transcript,
         )
     }
 
@@ -702,10 +690,38 @@ impl CommitmentScheme for AkitaScheme {
 }
 
 /// Jolt's trace batch, run inside Jolt's own sponge.
-impl GroupBatchOpening for AkitaScheme {
+impl VerifierGroupBatchOpening for AkitaScheme {
     type Sponge = TranscriptSponge;
     type PendingEof = PendingEof;
 
+    fn verify_batch(
+        setup: &Self::VerifierSetup,
+        auxiliary_groups: &[TaggedGroupOpeningClaim<Self::Field, Self::Output>],
+        final_group: &GroupOpeningClaim<Self::Field, Self::Output>,
+        proof: &Self::Proof,
+        transcript: &mut VerifierState<'_, Self::Sponge>,
+        context: &mut Self::VerificationContext<'_>,
+    ) -> Result<PendingEof, OpeningsError> {
+        AkitaVerifierScheme::verify_trace_with_prefix_generator(
+            setup,
+            auxiliary_groups,
+            final_group,
+            proof,
+            transcript,
+            context,
+            Some(generate_prefixes),
+        )
+    }
+
+    fn check_eof(
+        pending: PendingEof,
+        transcript: VerifierState<'_, Self::Sponge>,
+    ) -> Result<(), OpeningsError> {
+        AkitaVerifierScheme::check_eof(pending, transcript)
+    }
+}
+
+impl GroupBatchOpening for AkitaScheme {
     fn prove_batch(
         setup: &Self::ProverSetup,
         auxiliary_groups: Vec<GroupOpeningWithHint<Self::Field, Self::Output, Self::OpeningHint>>,
@@ -720,46 +736,6 @@ impl GroupBatchOpening for AkitaScheme {
             final_hint,
             transcript,
         )
-    }
-
-    fn verify_batch(
-        setup: &Self::VerifierSetup,
-        auxiliary_groups: &[TaggedGroupOpeningClaim<Self::Field, Self::Output>],
-        final_group: &GroupOpeningClaim<Self::Field, Self::Output>,
-        proof: &Self::Proof,
-        transcript: &mut VerifierState<'_, Self::Sponge>,
-        context: &mut Self::VerificationContext<'_>,
-    ) -> Result<PendingEof, OpeningsError> {
-        if context.mode == SetupMode::Defer && context.accumulator.is_none() {
-            return Err(invalid_batch(
-                "deferred verification requires a setup accumulator",
-            ));
-        }
-        if let Some(marker) = context.cycle_marker {
-            jolt_platform::start_cycle_tracking(marker);
-        }
-        let result = AkitaNativeBatching::verify_trace_batch(
-            setup,
-            auxiliary_groups,
-            final_group,
-            proof,
-            transcript,
-            context,
-        );
-        if let Some(marker) = context.cycle_marker {
-            jolt_platform::end_cycle_tracking(marker);
-        }
-        result
-    }
-
-    fn check_eof(
-        pending: PendingEof,
-        transcript: VerifierState<'_, Self::Sponge>,
-    ) -> Result<(), OpeningsError> {
-        pending
-            .check_eof(transcript)
-            .map(|_| ())
-            .map_err(|_| OpeningsError::VerificationFailed)
     }
 }
 
@@ -796,11 +772,11 @@ impl TransparentObjectSetup for AkitaScheme {
             .ok_or_else(|| invalid_setup("bounded object has no prepared backend owner"))?;
         let scheme = setup
             .schedule_artifacts
-            .bounded_dense_scheme()
+            .bounded_dense_catalog()
             .map_err(invalid_setup)?;
         let dense =
             vec![AkitaBackendDensePoly::from_field_prefix(num_vars, values).map_err(akita_error)?];
-        Self::commit_dense_backend(backend, scheme.schedules(), layout_digest, num_vars, dense)
+        Self::commit_dense_backend(backend, &scheme, layout_digest, num_vars, dense)
     }
 
     fn commit_full_width_object<P: MultilinearPoly<Self::Field> + ?Sized>(
@@ -865,13 +841,14 @@ mod tests {
     #![expect(clippy::panic, reason = "tests reject impossible fixture variants")]
 
     use super::*;
-    use crate::adapters::{AkitaVerifierScheduleArtifacts, AKITA_ONE_HOT_K16, AKITA_ONE_HOT_K256};
     use crate::configs::JoltDenseBounded;
     use crate::one_hot_family::OneHotFamily;
     use crate::AkitaOneHotScheduleArtifact;
+    use crate::{AKITA_ONE_HOT_K16, AKITA_ONE_HOT_K256};
     use akita_config::CommitmentConfig;
     use akita_params::PolynomialGroupLayout;
     use akita_schedules::ValidatedScheduleCatalog;
+    use jolt_akita_verifier::adapters::AkitaVerifierScheduleArtifacts;
     use jolt_field::{Ring, Zero};
     use jolt_transcript::{prover_transcript, Blake2b512};
 
@@ -1146,9 +1123,8 @@ mod tests {
             AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::new(8, 2)),
         ))
         .unwrap();
-        let selection = with_one_hot_family!(scheme verifier_setup.one_hot_scheme().unwrap(), |scheme| {
+        let selection = with_one_hot_family!(scheme verifier_setup.typed_one_hot_catalog().unwrap(), |scheme| {
             scheme
-                .schedules()
                 .rows()
                 .find(|row| !row.profiles().precommitteds.is_empty())
                 .unwrap()
@@ -1157,9 +1133,8 @@ mod tests {
         let json = serde_json::to_string(&verifier_setup).unwrap();
 
         let transported: AkitaVerifierSetup = serde_json::from_str(&json).unwrap();
-        let resolved = with_one_hot_family!(scheme transported.one_hot_scheme().unwrap(), |scheme| {
+        let resolved = with_one_hot_family!(scheme transported.typed_one_hot_catalog().unwrap(), |scheme| {
             scheme
-                .schedules()
                 .resolve_selection(selection)
                 .expect("transported grouped setup must carry its schedule row")
         });
@@ -1345,11 +1320,7 @@ mod tests {
         prepared
             .prepare_verifier(proof.schedule_row_digest())
             .unwrap();
-        let full_digest = verifier_setup
-            .dense_scheme()
-            .unwrap()
-            .schedules()
-            .catalog_digest();
+        let full_digest = verifier_setup.dense_catalog().unwrap().catalog_digest();
         let encoded =
             bincode::serde::encode_to_vec(&prepared, bincode::config::standard()).unwrap();
         let (mut transported, _): (AkitaVerifierSetup, _) =
@@ -1368,10 +1339,7 @@ mod tests {
         };
         // The view keeps the complete catalog's transcript identity.
         for setup in [&prepared, &transported] {
-            assert_eq!(
-                setup.dense_scheme().unwrap().schedules().catalog_digest(),
-                full_digest
-            );
+            assert_eq!(setup.dense_catalog().unwrap().catalog_digest(), full_digest);
         }
         verify(&prepared).unwrap();
         // A decoded record's inline key is never used unchecked.

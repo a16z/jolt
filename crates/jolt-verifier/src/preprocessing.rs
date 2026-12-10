@@ -1,7 +1,7 @@
 use common::jolt_device::MemoryLayout;
 use jolt_claims::protocols::jolt::{JoltRelationId, TracePolynomialOrder};
 use jolt_crypto::VectorCommitment;
-use jolt_openings::CommitmentScheme;
+use jolt_openings::VerifierCommitmentScheme;
 use jolt_program::preprocess::{compute_max_ram_k, JoltProgramPreprocessing, ProgramMetadata};
 use jolt_transcript::DigestHasher;
 use serde::de::DeserializeOwned;
@@ -18,7 +18,7 @@ use crate::VerifierError;
     serialize = "PCS::Output: Serialize",
     deserialize = "PCS::Output: serde::de::DeserializeOwned"
 ))]
-pub struct CommittedProgramPreprocessing<PCS: CommitmentScheme> {
+pub struct CommittedProgramPreprocessing<PCS: VerifierCommitmentScheme> {
     pub meta: ProgramMetadata,
     pub memory_layout: MemoryLayout,
     pub max_padded_trace_length: usize,
@@ -51,7 +51,7 @@ pub struct CommittedProgramPreprocessing<PCS: CommitmentScheme> {
         into = "AkitaFieldProgramWire<PCS>"
     )
 )]
-pub enum ProgramPreprocessing<PCS: CommitmentScheme> {
+pub enum ProgramPreprocessing<PCS: VerifierCommitmentScheme> {
     /// `Arc` so witness backends take an owning handle without deep-cloning
     /// the program-sized tables (serde `rc`: serializes as the contents).
     Full(Arc<JoltProgramPreprocessing>),
@@ -74,7 +74,7 @@ type AkitaFieldProgramWire<PCS> =
     FieldProgramWire<Arc<JoltProgramPreprocessing>, CommittedProgramPreprocessing<PCS>>;
 
 #[cfg(all(feature = "akita", feature = "field-inline"))]
-impl<PCS: CommitmentScheme> From<ProgramPreprocessing<PCS>> for AkitaFieldProgramWire<PCS> {
+impl<PCS: VerifierCommitmentScheme> From<ProgramPreprocessing<PCS>> for AkitaFieldProgramWire<PCS> {
     fn from(program: ProgramPreprocessing<PCS>) -> Self {
         match program {
             ProgramPreprocessing::Full(full) => Self::Full(full),
@@ -84,7 +84,9 @@ impl<PCS: CommitmentScheme> From<ProgramPreprocessing<PCS>> for AkitaFieldProgra
 }
 
 #[cfg(all(feature = "akita", feature = "field-inline"))]
-impl<PCS: CommitmentScheme> TryFrom<AkitaFieldProgramWire<PCS>> for ProgramPreprocessing<PCS> {
+impl<PCS: VerifierCommitmentScheme> TryFrom<AkitaFieldProgramWire<PCS>>
+    for ProgramPreprocessing<PCS>
+{
     type Error = &'static str;
 
     fn try_from(wire: AkitaFieldProgramWire<PCS>) -> Result<Self, Self::Error> {
@@ -98,7 +100,7 @@ impl<PCS: CommitmentScheme> TryFrom<AkitaFieldProgramWire<PCS>> for ProgramPrepr
     }
 }
 
-impl<PCS: CommitmentScheme> ProgramPreprocessing<PCS> {
+impl<PCS: VerifierCommitmentScheme> ProgramPreprocessing<PCS> {
     pub fn as_full(&self) -> Option<&JoltProgramPreprocessing> {
         match self {
             Self::Full(full) => Some(full),
@@ -240,7 +242,7 @@ const PROGRAM_PREPROCESSING_DIGEST_DOMAIN: &[u8] =
 const PROGRAM_PREPROCESSING_DIGEST_DOMAIN: &[u8] =
     b"jolt/program-preprocessing/akita-whole-bytecode/field-inline/v3";
 
-impl<PCS: CommitmentScheme> ProgramPreprocessing<PCS> {
+impl<PCS: VerifierCommitmentScheme> ProgramPreprocessing<PCS> {
     /// The 32-byte program binding absorbed first into the Fiat-Shamir
     /// preamble: the selected digest hash ([`jolt_transcript::DIGEST_HASH`],
     /// SHA3-256 by default) over the domain tag and this value's bincode
@@ -285,7 +287,7 @@ impl<PCS: CommitmentScheme> ProgramPreprocessing<PCS> {
 )]
 pub struct JoltVerifierPreprocessing<PCS, VC>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
     pub program: ProgramPreprocessing<PCS>,
@@ -306,7 +308,7 @@ fn validate_memory_layout_admission(memory_layout: &MemoryLayout) -> Result<(), 
 
 impl<PCS, VC> JoltVerifierPreprocessing<PCS, VC>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
     pub fn new(
@@ -340,7 +342,7 @@ where
 ))]
 pub struct VerifierPreprocessingWire<PCS, VC>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
     pub program: ProgramPreprocessing<PCS>,
@@ -350,7 +352,7 @@ where
 
 impl<PCS, VC> TryFrom<VerifierPreprocessingWire<PCS, VC>> for JoltVerifierPreprocessing<PCS, VC>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
     type Error = VerifierError;
@@ -362,7 +364,7 @@ where
 
 impl<PCS, VC> From<JoltVerifierPreprocessing<PCS, VC>> for VerifierPreprocessingWire<PCS, VC>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
     fn from(preprocessing: JoltVerifierPreprocessing<PCS, VC>) -> Self {
