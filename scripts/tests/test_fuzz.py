@@ -78,8 +78,9 @@ class FuzzInventoryTests(unittest.TestCase):
         root: Path,
         crate: str = "sample",
         targets: tuple[str, ...] = ("alpha", "beta"),
+        policies: dict[str, str] | None = None,
     ) -> Path:
-        fuzz_dir = self.make_workspace(root, crate, targets)
+        fuzz_dir = self.make_workspace(root, crate, targets, policies=policies)
         (fuzz_dir / "rust-toolchain.toml").write_text(
             "[toolchain]\n"
             f'channel = "{FUZZ.PINNED_NIGHTLY}"\n'
@@ -296,6 +297,21 @@ class FuzzInventoryTests(unittest.TestCase):
             ):
                 FUZZ.discover_workspaces(root)
 
+    def test_rejects_invalid_max_len(self) -> None:
+        for value in ("0", "-1", '"8192"', "8192.0", "true"):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                self.make_workspace(
+                    root,
+                    targets=("alpha",),
+                    policies={"alpha": f"{self.DEFAULT_POLICY}max-len = {value}\n"},
+                )
+
+                with self.assertRaisesRegex(
+                    FUZZ.FuzzConfigurationError, "max-len must be a positive integer"
+                ):
+                    FUZZ.discover_workspaces(root)
+
     def test_check_reports_workspace_profile_runtimes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -437,6 +453,47 @@ class FuzzInventoryTests(unittest.TestCase):
             for command in commands:
                 self.assertIn("--features", command)
                 self.assertEqual(command[command.index("--features") + 1], "zk,fuzzing")
+
+    def test_run_caps_inputs_at_the_target_max_len_unless_overridden(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            self.make_validated_workspace(
+                root,
+                policies={
+                    "alpha": f"{self.DEFAULT_POLICY}max-len = 8192\n",
+                    "beta": self.DEFAULT_POLICY,
+                },
+            )
+            commands = []
+
+            with (
+                mock.patch.object(FUZZ, "repository_root", return_value=root),
+                mock.patch.object(FUZZ, "check_cargo_fuzz_version"),
+                mock.patch.object(FUZZ, "check_workspace"),
+                mock.patch.object(
+                    FUZZ,
+                    "run_command",
+                    side_effect=lambda command, **_: commands.append(command) or 0,
+                ),
+                redirect_stdout(StringIO()),
+            ):
+                self.assertEqual(FUZZ.main(("run", "--seconds", "1")), 0)
+                self.assertEqual(
+                    FUZZ.main(("run", "--seconds", "1", "--max-len", "64")), 0
+                )
+
+            # Per target: the corpus replay, then the fuzzing run.
+            self.assertEqual(
+                [
+                    argument
+                    for command in commands
+                    for argument in command
+                    if argument.startswith("-max_len=")
+                ],
+                ["-max_len=8192"] * 2
+                + [f"-max_len={FUZZ.DEFAULT_MAX_LEN}"] * 2
+                + ["-max_len=64"] * 4,
+            )
 
     def test_target_triple_reaches_cargo_fuzz_commands(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -638,6 +695,30 @@ class FuzzInventoryTests(unittest.TestCase):
                 FUZZ.FuzzConfigurationError, "has no checked-in seed"
             ):
                 FUZZ.check_workspace(root, workspace, resolve=False)
+
+    def test_validation_rejects_input_longer_than_max_len(self) -> None:
+        for kind in ("seeds", "regressions"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                fuzz_dir = self.make_validated_workspace(
+                    root,
+                    targets=("alpha",),
+                    policies={"alpha": f"{self.DEFAULT_POLICY}max-len = 8\n"},
+                )
+                input_dir = fuzz_dir / kind / "alpha"
+                input_dir.mkdir(parents=True, exist_ok=True)
+                (input_dir / "at-cap").write_bytes(bytes(8))
+                workspace = FUZZ.discover_workspaces(root)[0]
+
+                FUZZ.check_workspace(root, workspace, resolve=False)
+
+                (input_dir / "over-cap").write_bytes(bytes(9))
+                with self.assertRaisesRegex(
+                    FUZZ.FuzzConfigurationError,
+                    f"{kind}/alpha/over-cap is 9 bytes, "
+                    "over sample/alpha's max-len of 8",
+                ):
+                    FUZZ.check_workspace(root, workspace, resolve=False)
 
     def test_reproduce_and_tmin_invoke_cargo_fuzz_on_the_artifact(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

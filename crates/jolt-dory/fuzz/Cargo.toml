@@ -23,6 +23,9 @@ cargo-fuzz = true
 [package.metadata.jolt-fuzz.targets.deser_commitment]
 focus = "defensive"
 cargo-features = ["bls12-381"]
+# A serialized verifier setup and a BLS12-381 proof are longer than the
+# runner's 4096-byte default.
+max-len = 8192
 pr-seconds = 15
 daily-seconds = 300
 weekly-seconds = 900
