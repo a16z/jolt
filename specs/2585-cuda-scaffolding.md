@@ -58,7 +58,7 @@ Each invariant names the mechanism that enforces it.
    - *Enforced by:* `scripts/check-gpu-isolation.sh`, a generalization of `scripts/check-metal-isolation.sh`, in `rust.yml`.
 3. **Toolkit isolation.**
    - Every workspace crate, including `jolt-kernels-cuda`, builds, lints and documents without the CUDA toolkit.
-   - Only two features run nvcc: `jolt-kernels-cuda`'s `cuda`, which compiles and embeds device code, and `jolt-cuda`'s `gpu-tests`, which compiles the test kernels its GPU tests load. A3's GPU tests need a loadable fatbin before `jolt-kernels-cuda` exists.
+   - Only two features run nvcc: `jolt-kernels-cuda`'s `cuda`, which compiles and embeds device code, and `jolt-cuda`'s `gpu-tests`, which compiles the test kernels its GPU tests load. A1 declares `gpu-tests` empty, to gate `jolt-cuda`'s device tests; A3 attaches nvcc and the test kernels to it, since A3's GPU tests need a loadable fatbin before `jolt-kernels-cuda` exists.
    - At run time only the driver (`libcuda.so.1`) is needed.
    - *Enforced by:* the ordinary workspace clippy job, and a `rust.yml` doc step added in A1 and extended in B1: `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps` and `cargo test --doc` on `jolt-cuda`, `jolt-cuda-build` and `jolt-kernels-cuda`. Both run without a toolkit. The GPU-less CUDA lane, which has one, builds both features.
 4. **Additive feature.**
@@ -89,7 +89,7 @@ Each invariant names the mechanism that enforces it.
    - Device ABI structs and kernel prototypes are declared once in Rust and emitted into a header. Every `.cu` file includes that header, so a definition whose parameters disagree with the Rust declaration fails to compile: two `extern "C"` declarations of one name with different parameter lists are ill-formed.
    - No test greps source text.
    - *Enforced by:* generated headers checked into the repository, a host-only freshness test that fails with the regeneration command, and a compile-fail fixture in the CUDA lane.
-10. **Explicit transfer representation and checked readback.** Each `CudaField` names a `#[repr(C)]` device representation. A device field value becomes a host field element only through `CudaField::read`, which verifies canonical form.
+10. **Explicit transfer representation and checked readback.** Each `CudaField` names its device representation: a `#[repr(C)]` type, or a `#[repr(transparent)]` type over a scalar or limb array whose layout it documents. A device field value becomes a host field element only through `CudaField::read`, which verifies canonical form.
     - Solinas fields transfer as themselves, through the `NoUninit` and `CheckedBitPattern` impls `jolt-algebra` already has for `Fp64` and `Fp128` and `jolt-metal` uses.
     - BN254 `Fr` is `#[repr(transparent)]` over arkworks' `Fp`, but `Fp` and its inner `BigInt` use Rust's default layout in the pinned fork, so no bytemuck impl on `Fr` can meet bytemuck's contract. It transfers as `Bn254FrLimbs([u64; 4])`, its Montgomery limbs from `inner_limbs()`. Readback checks that the limbs are below the modulus and rebuilds `Fr` through a constructor from Montgomery limbs that A4 adds to `jolt-algebra`.
     - Converting a host `Fr` slice costs a host pass, so kernels build bulk field data on the device where they can.
@@ -154,7 +154,7 @@ These hold once the A, S and B PRs have merged. Each PR's own criteria are liste
   - the device descriptor;
   - the per-slot served-by table, in which the registers claim reduction is served by the optimized kernel with the CUDA scanner, and every other slot by its optimized kernel;
   - transfer totals.
-- [ ] `profile --backend optimized` produces identical proof bytes and an identical served-by table with and without the `cuda` feature.
+- [ ] With and without the `cuda` feature, `profile --backend optimized` selects the same implementations (an identical served-by table). In clear builds it also produces identical proof bytes; in `zk` builds the kernel outputs at fixed challenges are equal and the proof verifies (invariant 1).
 - [ ] Grep gates: no `cfg(feature = "cuda")` outside the places invariant 4 lists, no `__CUDA_ARCH__` outside `jolt-cuda/include/`, and no `env::var` in device-facing non-test code.
 
 ### Testing Strategy
@@ -259,14 +259,15 @@ jolt-prover --cuda--> jolt-kernels-cuda --> jolt-kernels (__device seams), jolt-
 
 **Memory.**
 - `DeviceBuffer<T: DeviceCopy>` allocates from the context's stream-ordered pool on its owning lane's stream. Pool support (`CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED`) is checked at setup.
-- CUDA requires every access to a stream-ordered allocation to come after the allocation and before the free in device execution order. A buffer therefore holds a `Fence` for its last use on each other lane:
-  - the copy and launch APIs take buffers by reference; when one enqueues a read or write of a buffer on a lane other than its owner, it records a fence after that work and stores it in the buffer, replacing that lane's previous fence;
-  - `Drop` makes the owning stream wait on every stored fence (`cuStreamWaitEvent`) before it enqueues `cuMemFreeAsync`;
-  - a lane that reads data another lane wrote waits on the writer's fence first, through the same APIs.
+- CUDA requires every access to a stream-ordered allocation to come after the allocation and before the free in device execution order, and conflicting accesses from two streams must be ordered as well. `jolt-cuda` meets both by serializing each buffer's uses on one lane at a time:
+  - A `DeviceBuffer` has an owning lane, at first the lane it was allocated on. The copy and launch APIs accept a buffer only on its owning lane's stream; otherwise they return `Fault` (a launcher contract violation) and enqueue nothing. Every use therefore follows the allocation and every earlier use, in stream order.
+  - `hand_to(lane)` moves ownership. It records a `Fence` on the current owner's stream and makes the new lane's stream wait on it (`cuStreamWaitEvent`), so every earlier access on the old lane precedes every later one on the new lane. It changes the owner only after both calls succeed; if either fails, the buffer stays with its old lane, whose stream already orders its work. A batch handoff moves several buffers behind one fence.
+  - `Drop` enqueues `cuMemFreeAsync` on the owning lane's stream, after every use in stream order.
+  - One buffer is never used on two lanes at once. A kernel family that needs concurrent reads adds read sharing, with per-lane read fences, together with that family.
 
-  Callers cannot skip the recording, and the rule holds on error paths because it lives in `Drop`. After a sticky error (see Errors) the waits and frees fail with the context; `Drop` logs the failure and does not panic.
+  Callers cannot bypass these rules, and they hold on error paths: a failed handoff leaves the buffer with a lane whose stream orders its work, and `Drop` frees there. After a sticky error (see Errors) the frees fail with the context; `Drop` logs the failure and does not panic.
 - `CudaBackend::new` sets the pool's release threshold only when the caller has left the driver default. This is PR #1618's policy, with its test.
-- `PinnedBuffer<T>` is page-locked host memory for staging. `copy_in_staged` pipelines a host slice through two pinned buffers, as both sources do.
+- `PinnedBuffer<T>` is page-locked host memory for staging. `copy_in_staged` pipelines a host slice through two pinned buffers, as both sources do. Before refilling a staging buffer, the host waits on the fence of the copy that last read it.
 - `CudaConfig::debug_poison` fills new allocations with `0xA5` for kernel development. Sanitizer initcheck is the CI mechanism.
 
 **Launch.** A kernel is declared once in a dependency-free `abi` module:
@@ -287,7 +288,7 @@ Kernel modules wrap the launcher in a safe function that establishes the bounds,
 **ABI structs.** `device_abi!` declares `#[repr(C)]` structs that cross to the device. It emits `const` offset and size assertions on the Rust side and a C struct with `static_assert(offsetof(...))` on the device side. It serves structs whose fields the declaring crate can see.
 
 **The trace row.** `JoltTraceRow` is a 64-byte `#[repr(C)]` row in `jolt-riscv`, but its fields are private and its four value slots are aliased: what a slot means depends on the row's class. A load keeps its RAM address in slot 1, so its logical `rs2` value is 0; a store keeps its address in slot 3, so its logical `rd` write value is 0. `jolt-kernels-cuda` therefore cannot pin the row with `offset_of!`, and reading a slot as a register value would change the sumcheck. `jolt-riscv` owns both the layout and the decoding:
-- B1 adds a `#[doc(hidden)]` const description of the row to `jolt-riscv`: its size, each field's offset (computed there with `offset_of!`), where the load and store class flags live, and for each logical value its slot and the class that zeroes it.
+- B1 adds a `#[doc(hidden)]` const description of the row to `jolt-riscv`: its size, each field's offset (computed there with `offset_of!`), where the load and store class flags live, and a table mapping each `(logical value, row class)` pair to a slot or to zero, over the classes load, store and other. A single slot per value would not do: the RAM values switch slots by class (`ram_address` is slot 1 on a load, slot 3 on a store and zero otherwise; the RAM read and write values switch too).
 - The row's own accessors are written over that description, so host and device decode from one owner.
 - `jolt-kernels-cuda`'s header generator emits `jolt/trace_row.cuh` from it: the offsets, a size `static_assert`, and one device accessor per logical value.
 
@@ -365,7 +366,7 @@ Uni-skip, commit, joint-opening and RAM-initial-opening slots get the same wrapp
 - Many optimized kernels spend their device-worthy time in one or two T-sized passes; for the pilot, these are a weighted suffix sum and a mid-sumcheck fold. Their rounds then run over √T-sized tables, where a device launch costs more than the arithmetic.
 - Such a kernel moves those passes behind a scanner trait inside its `jolt-kernels` optimized module, for example `trait RegistersScanner<F>`. The CPU scanner is the existing code. The kernel struct becomes generic over its scanner, and its rounds, claims and pins are unchanged, so they keep one owner (invariant 14).
 - The trait and a constructor taking a scanner are exported through `jolt_kernels::__device`.
-- `jolt-kernels-cuda` implements the scanner over `ResidentTrace`. Each worker computes partials over its own cycle shard, and the host adds them in worker order. Field sums are exact, so the tables, and the proof bytes, equal the CPU scanner's.
+- `jolt-kernels-cuda` implements the scanner over `ResidentTrace`. Each worker computes partials over its own cycle shard, and the host adds them in worker order. Field sums are exact, so the tables equal the CPU scanner's. In clear builds so do the proof bytes; in `zk` builds invariant 1's fixed-challenge check and verification apply.
 - Kernels whose tables stay T-sized for many rounds use a full device port instead. Examples are booleanity, instruction read-RAF and RAM read-write checking.
 
 **Residency.** `ResidentTrace` is `ProofSession` state, created by the first admitted slot that needs the trace.
@@ -384,7 +385,10 @@ Both are backend-agnostic and ungated, so `jolt-metal` can use them too.
 
 **Provenance (S1).** A slot's record names both the factory that prepared it and the kernel it built, because the kernel type alone is ambiguous: the eager (`OptimizedBackend`) and streaming (`StreamingRamRaVirtualization`) RAM RA virtualization factories both build a `RamRaVirtualizationKernel`.
 - Every slot trait gains `fn implementation(&self) -> &'static str`, defaulting to `std::any::type_name::<Self>()`: `PrepareKernel`, `SumcheckKernel`, `UniskipKernel`, `CommitWitness`, `JointOpeningPolynomials`, `RamInitialOpeningEvaluation` and `BuildRoundScheduler`. A scanner-generic kernel's name includes its scanner type.
-- The generated stage drivers record the factory's and the built kernel's names on each member's existing prepare span. The non-sumcheck slots (commit, uni-skip, RAM initial openings, joint opening, round scheduler) record theirs on their existing spans.
+- The generated stage drivers record the factory's and the built kernel's names on each member's existing prepare span. The commit, uni-skip, RAM-initial-opening and joint-opening slots record their factory's name on their existing spans.
+- The round scheduler gets a factory-only record: each stage records the factory's name on its batch span when it calls `build_round_scheduler`. The returned `RoundScheduler` gains no name method.
+- `kernel` is present only for slots whose factory returns a `SumcheckKernel`.
+- A record is written only when a slot runs. An optional member whose instance is absent, such as an advice phase in a proof without advice (`prepare_optional` returns `None`), runs no factory and records nothing.
 - `jolt-profiling` collects the fields into `summary.json` as `slots: [{stage, slot, prepared_by, kernel, declined}]`. This is a taxonomy version bump.
 - An admitted `DeviceSlot` reports itself as `prepared_by`. A declining one reports the fallback factory that ran, with the `Decline` in `declined`, so the record shows which path served the slot.
 
@@ -419,7 +423,7 @@ The same relation exists in Dory and Akita builds, so it is the first kernel ins
 - **Shape:** scanner port. The device runs the `eq(τ_hi)`-weighted `Q` build, `Q(x_lo) = Σ_{x_hi} eq(τ_hi)[x_hi]·(rd + γ·rs1 + γ²·rs2)(x_hi‖x_lo)`, at prepare, and the phase-2 fold of the three value columns by `eq(r_prefix)`. The √T-sized P·Q rounds and the dense tail stay in `optimized::registers_claim_reduction` behind `RegistersScanner`.
 - **From PR #1618:** native-`u64` dot products per column, with γ applied after reduction; the fold that never builds a full field-valued copy of a column.
 - **From the prototype:** the scanner seam itself; per-worker partials summed on the host in worker order rather than assembled on GPU 0; decline when cycles per worker fall below the kernel's minimum.
-- **Measured choice:** the Performance pilot targets are a merge condition for B1. If the scanner port misses the PR #1618 target, B1 ports the pilot as a full device round loop (form b) instead and records both measurements; the next prefix–suffix port starts from the shape that won.
+- **Fixed shape:** B1 ships the scanner port, and the Performance pilot targets are a merge condition. If the scanner misses PR #1618's target, B1 does not merge as it stands: either the scanner improves until it meets the target, or this spec is amended first, recording both measurements and changing the pilot's shape, invariant 14's default form and the acceptance criteria that name the scanner.
 
 #### PCS boundary
 
@@ -527,26 +531,28 @@ S1 and A1 can proceed in parallel. After A2, the A3 → A4 chain and A5 proceed 
 - *Contents:* add `implementation()` to every slot trait, `PrepareKernel` and `BuildRoundScheduler` included (default `type_name`); record the factory and kernel names on the existing spans; collect `slots` into `summary.json`; bump the taxonomy version.
 - *Accept when:*
   - `profile --backend optimized --streaming ram` lists the streaming RAM factories, and a test asserts that its RAM RA virtualization entry differs from the eager run's;
-  - every slot of `JoltBackend`, the RAM initial openings and the round scheduler included, has an entry;
+  - a `jolt-prover` test proves the `fibonacci` and `advice_consumer` guests under a capturing subscriber. Each run lists only the slots it dispatched, and together they name every `JoltBackend` slot of that build, the RAM initial openings, the advice phases and the round scheduler included;
   - `profiling_smoke` asserts that the `slots` section is present;
   - no proof-byte change.
 
 **A1 — Driver and devices.**
-- *Contents:* `sys` driver table; `Device::count`/`open`; `DeviceDescriptor` (name, compute capability, SM count, memory, PCI bus, memory-pool support, driver version); thread-bound `Context`; `CudaError`/`ErrorClass`; `examples/cuda_probe.rs` (exit 0 or 2, `--bandwidth` added in A2); `scripts/cuda-report.sh` (probe, `gpu::` tests and versions, as Markdown); `scripts/check-gpu-isolation.sh` and the toolkit-free doc step (invariant 3) in `rust.yml`; `.github/workflows/cuda.yml` GPU-less job (toolkit container, clippy, host tests under `not test(/(^|::)gpu::/)`, probe exits 2).
+- *Contents:* `sys` driver table; `Device::count`/`open`; `DeviceDescriptor` (name, compute capability, SM count, memory, PCI bus, memory-pool support, driver version); thread-bound `Context`; `CudaError`/`ErrorClass`; `examples/cuda_probe.rs` (exit 0 or 2, `--bandwidth` added in A2); the `gpu-tests` feature, empty until A3, gating `jolt-cuda`'s device tests; `scripts/cuda-report.sh` (probe, `gpu::` tests and versions, as Markdown); `scripts/check-gpu-isolation.sh` and the toolkit-free doc step (invariant 3) in `rust.yml`; `.github/workflows/cuda.yml` GPU-less job (toolkit container, clippy, host tests under `not test(/(^|::)gpu::/)`, probe exits 2).
 - *Accept when:*
   - it builds without a toolkit on Linux and macOS;
+  - a `gpu::` test opens device 0 and reads its descriptor;
   - the crate-root no-panic lints are on;
   - the isolation self-test passes.
 
 **A2 — Memory and transfers.**
-- *Contents:* `Lane`, `Stream`, `Fence`; `DeviceBuffer<T>` on stream-ordered pools, with last-use fences per lane; pool-threshold policy; `PinnedBuffer<T>` and two-buffer staged copies; per-context `TransferTally`; `debug_poison`.
+- *Contents:* `Lane`, `Stream`, `Fence`; `DeviceBuffer<T>` on stream-ordered pools, with lane ownership and `hand_to`; pool-threshold policy; `PinnedBuffer<T>` and two-buffer staged copies; per-context `TransferTally`; `debug_poison`.
 - *Accept when:*
   - `gpu::` tests cover round trips of every copy path, staging at sizes that are not a multiple of the stage, fence ordering across lanes, and threshold respect (PR #1618's test);
-  - a `gpu::` test writes a buffer on the transfer lane, reads it on the compute lane with a device-to-device copy, drops it at once, reuses the freed bytes from a new allocation, and finds the copy's result intact; the sanitizer pass (A3 onward) reports no access after free;
+  - `gpu::` tests cover each cross-lane case: a first write on the compute lane right after allocation on the transfer lane and a handoff; an overwrite on the transfer lane, after a handoff back, while the compute lane's earlier read is still queued, leaving that read's result unchanged; and a drop right after a handoff, with the freed bytes reused by a new allocation and the earlier copy's result intact. From A3 on, memcheck reports no access after free;
+  - a use on a non-owning lane returns `Fault` and enqueues nothing;
   - `cuda_probe --bandwidth` reports pinned H2D and D2H bandwidth.
 
 **A3 — Build, ABI, launch.**
-- *Contents:* the `jolt-cuda-build` helper (arch list, fatbin, depfile, include export, empty-fatbin path without the feature); `kernels!` and `device_abi!`; `Module::load` with eager symbol resolution; header generation plus freshness test; the driver-table prototypes compiled against `cuda.h`; the `gpu-tests` feature, which compiles the test-only kernels under `jolt-cuda/tests/kernels/` into a test fatbin that production code never loads; `examples/launch_latency.rs` over the test fatbin's empty kernel; the four `compute-sanitizer` tools (memcheck, racecheck, initcheck, synccheck) in `scripts/cuda-report.sh`.
+- *Contents:* the `jolt-cuda-build` helper (arch list, fatbin, depfile, include export, empty-fatbin path without the feature); `kernels!` and `device_abi!`; `Module::load` with eager symbol resolution; header generation plus freshness test; the driver-table prototypes compiled against `cuda.h`; nvcc and the test-only kernels under `jolt-cuda/tests/kernels/`, attached to the `gpu-tests` feature and compiled into a test fatbin that production code never loads; `examples/launch_latency.rs` over the test fatbin's empty kernel; the four `compute-sanitizer` tools (memcheck, racecheck, initcheck, synccheck) in `scripts/cuda-report.sh`.
 - *Accept when:*
   - the compile-fail fixture (a definition whose parameters disagree with its declaration) fails in the CUDA lane, and so does a driver-table entry whose signature disagrees with `cuda.h`;
   - editing an included header rebuilds its dependents, adding a `.cu` file builds it, and changing only `JOLT_CUDA_ARCHS` rebuilds the fatbin;
@@ -587,7 +593,7 @@ S1 and A1 can proceed in parallel. After A2, the A3 → A4 chain and A5 proceed 
   - the `jolt-prover` `cuda` feature with `--backend cuda`, `--gpus`, `--cuda-strict`, and the `summary.json` sections;
   - `scripts/cuda-campaign.sh` (see Benchmark campaigns).
 - *Accept when:*
-  - the CUDA scanner's `Q` and fold tables equal the CPU scanner's at 2^10–2^20 cycles on `Fr`, and on `Fp128` in an `akita` build, at gangs `[0]` and `[0, 0]`, on traces whose loads and stores have nonzero addresses;
+  - the CUDA scanner's `Q` and fold tables equal the CPU scanner's at 2^10–2^20 cycles on `Fr`, and on `Fp128` in an `akita` build, at gangs `[0]` and `[0, 0]`, on traces whose loads and stores have nonzero addresses, such as the `memory_ops` guest's;
   - the kernel's round polynomials and output claims equal the reference tier's, in clear and `zk` builds;
   - host admission tests decline gang `[0, 0]` when the two workers' combined demand exceeds the card;
   - a forced `Capacity` decline is recorded and falls back under `Fallback`, and errors under `Strict`;
