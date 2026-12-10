@@ -9,9 +9,15 @@
 //! (`scripts/check-gpu-isolation.sh`).
 //!
 //! [`Device`] enumerates devices and reads their [`DeviceDescriptor`]s; a
-//! [`Context`] is a CUDA context owned by the thread that created it. Every
-//! failure is a [`CudaError`] whose [`ErrorClass`] says what the caller may
-//! do. Design: `specs/2585-cuda-scaffolding.md`.
+//! [`Context`] is a CUDA context owned by the thread that created it, with
+//! one stream per [`Lane`]. A [`DeviceBuffer`] is device memory from the
+//! context's stream-ordered pool, used only on the lane that owns it until
+//! [`DeviceBuffer::hand_to`] moves it; host copies go through pageable
+//! memory, a page-locked [`PinnedBuffer`], or a two-buffer [`Staging`], and
+//! the context tallies them. A [`Fence`] is a recorded point on a lane that
+//! any thread may wait on. Every failure is a [`CudaError`] whose
+//! [`ErrorClass`] says what the caller may do. Design:
+//! `specs/2585-cuda-scaffolding.md`.
 
 #![deny(
     unsafe_code,
@@ -24,11 +30,16 @@
     clippy::unwrap_used
 )]
 
+mod buffer;
 mod context;
 mod device;
 mod error;
+mod stream;
 mod sys;
 
-pub use context::Context;
+pub use buffer::{DeviceBuffer, Staging};
+pub use context::{Context, ContextOptions, TransferTally, Transfers};
 pub use device::{ComputeCapability, Device, DeviceDescriptor, DriverVersion, PciAddress};
-pub use error::{CudaError, DriverStatus, ErrorClass};
+pub use error::{CudaError, DriverStatus, ErrorClass, Violation};
+pub use stream::{Fence, Lane, Stream};
+pub use sys::PinnedBuffer;

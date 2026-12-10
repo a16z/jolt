@@ -2,6 +2,7 @@ use std::fmt::{Display, Formatter, Result as FmtResult};
 
 use thiserror::Error;
 
+use crate::stream::Lane;
 use crate::sys::{
     CUDA_ERROR_COMPAT_NOT_SUPPORTED_ON_DEVICE, CUDA_ERROR_DEVICE_NOT_LICENSED,
     CUDA_ERROR_DEVICE_UNAVAILABLE, CUDA_ERROR_INVALID_DEVICE, CUDA_ERROR_NO_DEVICE,
@@ -21,9 +22,10 @@ pub enum ErrorClass {
     /// usable. Fail the proof; it may be proved again on the GPU or the CPU.
     Transient,
     /// The device or the work failed: an illegal or misaligned address, a
-    /// launch failure or timeout, an uncorrectable ECC error, or any status
-    /// this crate does not single out. Fail the proof, and never retry it on
-    /// the device silently; it may be proved again on the CPU.
+    /// launch failure or timeout, an uncorrectable ECC error, a call that
+    /// broke the runtime's contract, or any status this crate does not
+    /// single out. Fail the proof, and never retry it on the device
+    /// silently; it may be proved again on the CPU.
     Fault,
 }
 
@@ -91,21 +93,68 @@ pub enum CudaError {
     ComputeModeProhibited { ordinal: u32, status: DriverStatus },
 
     /// A driver call failed. `operation` is the call's exported symbol,
-    /// followed by the attribute for `cuDeviceGetAttribute`.
+    /// followed by the attribute for `cuDeviceGetAttribute` and the pool
+    /// attributes.
     #[error("{operation} failed: {status}")]
     Driver {
         operation: &'static str,
         status: DriverStatus,
     },
+
+    /// The device cannot allocate from stream-ordered memory pools
+    /// (`CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED` is 0), which every
+    /// [`DeviceBuffer`](crate::DeviceBuffer) needs.
+    #[error("CUDA device {ordinal} does not support stream-ordered memory pools")]
+    NoMemoryPools { ordinal: u32 },
+
+    /// A call broke the runtime's contract, and enqueued nothing.
+    #[error("{operation}: {violation}")]
+    Contract {
+        operation: &'static str,
+        violation: Violation,
+    },
+
+    /// `cuMemHostAlloc` succeeded but returned a null pointer or one not
+    /// aligned for the element type.
+    #[error("cuMemHostAlloc returned address {address:#x}, which is null or not aligned to {align} bytes")]
+    UnusablePinnedMemory { address: usize, align: usize },
+}
+
+/// How a call broke the runtime's contract. Each is a bug in the caller,
+/// classed [`ErrorClass::Fault`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+pub enum Violation {
+    /// A buffer was used on a lane other than the one that owns it.
+    #[error("the buffer belongs to the {owner:?} lane, not the {lane:?} lane")]
+    WrongLane { owner: Lane, lane: Lane },
+    /// A buffer or staging was used with a stream of another context.
+    #[error("the buffer or staging belongs to another context")]
+    OtherContext,
+    /// Bytes `[offset, offset + len)` do not lie inside a buffer of
+    /// `capacity` bytes.
+    #[error("bytes {offset}..{offset} + {len} lie outside a {capacity}-byte buffer")]
+    OutOfBounds {
+        offset: usize,
+        len: usize,
+        capacity: usize,
+    },
+    /// A copy between buffers of different lengths, in elements.
+    #[error("the source holds {from} elements and the destination {to}")]
+    LengthMismatch { from: usize, to: usize },
+    /// `len` elements of `element_bytes` bytes overflow `usize`.
+    #[error("{len} elements of {element_bytes} bytes overflow usize")]
+    TooLarge { len: usize, element_bytes: usize },
 }
 
 impl CudaError {
     pub fn class(&self) -> ErrorClass {
         match self {
-            Self::NoDriver { .. } | Self::NoDevice { .. } | Self::ComputeModeProhibited { .. } => {
-                ErrorClass::Unavailable
-            }
+            Self::NoDriver { .. }
+            | Self::NoDevice { .. }
+            | Self::ComputeModeProhibited { .. }
+            | Self::NoMemoryPools { .. } => ErrorClass::Unavailable,
             Self::Init { status } | Self::Driver { status, .. } => status.class(),
+            Self::Contract { .. } | Self::UnusablePinnedMemory { .. } => ErrorClass::Fault,
         }
     }
 }
@@ -164,6 +213,38 @@ mod tests {
             };
             assert_eq!(init.class(), class, "cuInit: {name} ({code})");
             assert_eq!(call.class(), class, "call: {name} ({code})");
+        }
+    }
+
+    /// A device without memory pools cannot be used, and a broken contract
+    /// or unusable pinned memory is a fault, per the error model.
+    #[test]
+    fn runtime_errors_have_the_specified_class() {
+        let errors = [
+            (
+                CudaError::NoMemoryPools { ordinal: 0 },
+                ErrorClass::Unavailable,
+            ),
+            (
+                CudaError::Contract {
+                    operation: "DeviceBuffer::copy_in",
+                    violation: Violation::WrongLane {
+                        owner: Lane::Compute,
+                        lane: Lane::Transfer,
+                    },
+                },
+                ErrorClass::Fault,
+            ),
+            (
+                CudaError::UnusablePinnedMemory {
+                    address: 0,
+                    align: 8,
+                },
+                ErrorClass::Fault,
+            ),
+        ];
+        for (error, class) in errors {
+            assert_eq!(error.class(), class, "{error}");
         }
     }
 }
