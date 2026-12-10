@@ -174,6 +174,12 @@ impl RandomAccessRows {
         })
     }
 
+    /// The shared execution storage behind the rows, for consumers that read
+    /// its proof rows in place.
+    pub fn trace(&self) -> &Arc<TraceData> {
+        &self.rows
+    }
+
     /// Padded cycle-domain size.
     pub fn cycles(&self) -> usize {
         self.cycles
@@ -234,6 +240,44 @@ impl RandomAccessRows {
             }
             visit(start, &bundles)?;
             start = end;
+        }
+        Ok(())
+    }
+
+    /// Visits each cycle in `range` in order without allocating a chunk buffer,
+    /// hoisting the witness environment and physical slice outside the loop.
+    pub fn for_each_bundle<B: WitnessBundle>(
+        &self,
+        range: Range<usize>,
+        mut visit: impl FnMut(usize, B),
+    ) -> Result<(), WitnessError> {
+        if range.start > range.end || range.end > self.cycles {
+            return Err(WitnessError::InvalidDimensions {
+                label: JOLT_VM_LABEL,
+                reason: format!(
+                    "cycle range [{}, {}) exceeds the domain of {} cycles",
+                    range.start, range.end, self.cycles
+                ),
+            });
+        }
+        let env = WitnessEnv::new(&self.preprocessing);
+        let physical = self.rows.proof_rows();
+        let phys_end = range.end.min(physical.len());
+        if range.start < phys_end {
+            let last_phys = phys_end.min(physical.len().saturating_sub(1));
+            for index in range.start..last_phys {
+                let next = (index + 1 < self.cycles).then(|| &physical[index + 1]);
+                visit(index, B::from_row(&physical[index], next, &env)?);
+            }
+            for index in last_phys.max(range.start)..phys_end {
+                let next = (index + 1 < self.cycles)
+                    .then(|| physical.get(index + 1).unwrap_or(&self.padding));
+                visit(index, B::from_row(&physical[index], next, &env)?);
+            }
+        }
+        for index in phys_end.max(range.start)..range.end {
+            let next = (index + 1 < self.cycles).then_some(&self.padding);
+            visit(index, B::from_row(&self.padding, next, &env)?);
         }
         Ok(())
     }

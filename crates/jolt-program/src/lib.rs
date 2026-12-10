@@ -5,7 +5,12 @@
 
 // In the jolt-verifier runtime closure: stricter panic and unsafe discipline
 // than the workspace lints (specs/verifier-closure-lints.md).
-#![forbid(unsafe_code)]
+#![cfg_attr(not(feature = "page-aligned-trace"), forbid(unsafe_code))]
+// `execution::trace::page_aligned` is the crate's only unsafe code.
+#![cfg_attr(
+    feature = "page-aligned-trace",
+    deny(unsafe_code, unsafe_op_in_unsafe_fn)
+)]
 #![deny(
     clippy::indexing_slicing,
     clippy::get_unwrap,
