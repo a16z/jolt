@@ -16,7 +16,6 @@ use crate::scheme::validate_group_order;
 use crate::shape_guard::{
     deserialize_checked_backend_payload, deserialize_checked_grouped_backend_payload,
 };
-use crate::verifier_resources::PrefixGenerator;
 use crate::{
     AkitaBackendFlavor, AkitaBatchProof, AkitaCommitment, AkitaField, AkitaVerificationContext,
     AkitaVerifierSetup, AKITA_ONE_HOT_K16, AKITA_ONE_HOT_K256,
@@ -193,7 +192,6 @@ impl AkitaNativeBatching {
         proof: &AkitaBatchProof,
         transcript: &mut VerifierChannel<'_>,
         context: &mut AkitaVerificationContext<'_>,
-        generate_prefixes: Option<PrefixGenerator>,
     ) -> Result<PendingEof, OpeningsError> {
         validate_trace_batch_statement(setup, auxiliary_groups, main)?;
         // Akita's argument lives in Jolt's argument string. Bytes here would be
@@ -236,9 +234,6 @@ impl AkitaNativeBatching {
         );
         let claims = OpeningClaims::from_groups(group_claims).map_err(akita_error)?;
         let statement = GroupBatchStatement::new(proof.selection(), claims).map_err(akita_error)?;
-        if let Some(generate_prefixes) = generate_prefixes {
-            setup.prepare_backend_with(AkitaBackendFlavor::OneHot, generate_prefixes)?;
-        }
         let verifier = setup.one_hot_verifier()?;
         let verified = if let Some(accumulator) = context.accumulator.as_mut() {
             let policy = match context.mode {
@@ -349,25 +344,11 @@ pub fn validate_statement(
 
 impl AkitaNativeBatching {
     /// Verifies a standalone Akita argument under [`standalone_session`].
-    #[cfg(test)]
-    fn verify_batch<T>(
+    pub fn verify_batch<T>(
         setup: &AkitaVerifierSetup,
         statement: &[VerifierOpeningClaim<AkitaField, AkitaCommitment>],
         proof: &AkitaBatchProof,
         transcript: &mut T,
-    ) -> Result<(), OpeningsError>
-    where
-        T: FieldTranscript<AkitaField>,
-    {
-        Self::verify_batch_with_prefix_generator(setup, statement, proof, transcript, None)
-    }
-
-    pub fn verify_batch_with_prefix_generator<T>(
-        setup: &AkitaVerifierSetup,
-        statement: &[VerifierOpeningClaim<AkitaField, AkitaCommitment>],
-        proof: &AkitaBatchProof,
-        transcript: &mut T,
-        generate_prefixes: Option<PrefixGenerator>,
     ) -> Result<(), OpeningsError>
     where
         T: FieldTranscript<AkitaField>,
@@ -412,9 +393,6 @@ impl AkitaNativeBatching {
         let claims = OpeningClaims::from_groups(vec![group]).map_err(akita_error)?;
         let batch_statement =
             GroupBatchStatement::new(proof.selection(), claims).map_err(akita_error)?;
-        if let Some(generate_prefixes) = generate_prefixes {
-            setup.prepare_backend_with(commitment.backend_flavor, generate_prefixes)?;
-        }
         match commitment.backend_flavor {
             AkitaBackendFlavor::Dense => {
                 let verifier = setup.dense_verifier()?;
@@ -493,6 +471,7 @@ mod tests {
             }
             .into(),
             prepared: None,
+            setup_prefixes: None,
             backend_cache: Default::default(),
         };
         let mut serialized = serde_json::to_value(setup).unwrap();
@@ -531,6 +510,7 @@ mod tests {
             }
             .into(),
             prepared: None,
+            setup_prefixes: None,
             backend_cache: Default::default(),
         };
         let dense = || commitment(AkitaBackendFlavor::Dense, 14, [7; 32], 0);
@@ -582,6 +562,7 @@ mod tests {
             }
             .into(),
             prepared: None,
+            setup_prefixes: None,
             backend_cache: Default::default(),
         };
         let dense = commitment(AkitaBackendFlavor::Dense, 14, [7; 32], 0);

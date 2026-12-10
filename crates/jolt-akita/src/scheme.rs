@@ -26,9 +26,10 @@ use crate::adapters::{
     dense_polynomials, invalid_batch, invalid_setup, one_hot_polynomial, owned_one_hot_polynomial,
     serialize_akita, validate_one_hot_k, with_backend_pool, AkitaBackend, AkitaBackendCommitment,
     AkitaBackendDensePoly, AkitaBackendExtField, AkitaBackendFlavor, AkitaBackendHint,
-    AkitaBackendOneHotPoly, AkitaBatchProof, AkitaCommitment, AkitaField, AkitaHintSource,
-    AkitaLayoutDigest, AkitaProverHint, AkitaProverSetup, AkitaSetupFlavor, AkitaSetupParams,
-    AkitaVerifierSetup, FullWidthBackendSetup, AKITA_SOURCE_RING_DIMENSION,
+    AkitaBackendOneHotPoly, AkitaBackendVerifierSetup, AkitaBatchProof, AkitaCommitment,
+    AkitaField, AkitaHintSource, AkitaLayoutDigest, AkitaProverHint, AkitaProverSetup,
+    AkitaSetupFlavor, AkitaSetupParams, AkitaVerifierSetup, FullWidthBackendSetup,
+    AKITA_SOURCE_RING_DIMENSION,
 };
 use crate::configs::AkitaChunkProfile;
 use crate::native_batching::{AkitaNativeBatchPolynomials, AkitaNativeBatching};
@@ -446,7 +447,7 @@ impl AkitaScheme {
         params: AkitaSetupParams,
         matrix_byte_limit: Option<usize>,
     ) -> Result<(AkitaProverSetup, AkitaVerifierSetup), OpeningsError> {
-        let verifier = Self::verifier_setup_from_params(&params)?;
+        let mut verifier = Self::verifier_setup_shape(&params)?;
         let artifacts = &params.schedule_artifacts;
         let one_hot_log_k = validate_one_hot_k(params.one_hot_k).map_err(invalid_setup)?;
         let (backend_prover_setup, cpu_backend, backend_verifier_setup) =
@@ -517,6 +518,12 @@ impl AkitaScheme {
                 }
             }
         }
+        let built = [&backend_verifier_setup, &one_hot_backend_verifier_setup]
+            .into_iter()
+            .flatten()
+            .map(AkitaBackendVerifierSetup::prefix_slots)
+            .collect::<Vec<_>>();
+        verifier.store_setup_prefixes(&built, generate_prefixes)?;
         verifier.prime_backend_cache(backend_verifier_setup, one_hot_backend_verifier_setup)?;
         let prover = AkitaProverSetup {
             inherited_setup: None,
@@ -546,15 +553,7 @@ impl VerifierCommitmentScheme for AkitaScheme {
         setup: &Self::VerifierSetup,
         transcript: &mut impl FieldTranscript<Self::Field>,
     ) -> Result<(), OpeningsError> {
-        AkitaVerifierScheme::verify_with_prefix_generator(
-            commitment,
-            point,
-            eval,
-            proof,
-            setup,
-            transcript,
-            Some(generate_prefixes),
-        )
+        AkitaVerifierScheme::verify(commitment, point, eval, proof, setup, transcript)
     }
 }
 
@@ -702,14 +701,13 @@ impl VerifierGroupBatchOpening for AkitaScheme {
         transcript: &mut VerifierState<'_, Self::Sponge>,
         context: &mut Self::VerificationContext<'_>,
     ) -> Result<PendingEof, OpeningsError> {
-        AkitaVerifierScheme::verify_trace_with_prefix_generator(
+        <AkitaVerifierScheme as VerifierGroupBatchOpening>::verify_batch(
             setup,
             auxiliary_groups,
             final_group,
             proof,
             transcript,
             context,
-            Some(generate_prefixes),
         )
     }
 

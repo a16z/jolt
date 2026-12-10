@@ -429,11 +429,12 @@ mod wire_tests {
     #[test]
     fn current_setup_encoding_decodes_with_optional_payloads() {
         // Frozen transport fixture: small dimensions, digest [3; 32], K16,
-        // OneHot catalog Some(b"abc"), no prepared verifier. Catalog validity
-        // is checked by the backend separately from this wire-format contract.
+        // OneHot catalog Some(b"abc"), no prepared verifier, no setup-prefix
+        // commitments. Catalog validity is checked by the backend separately
+        // from this wire-format contract.
         const BYTES: &[u8] = &[
             2, 1, 1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
-            3, 3, 3, 3, 3, 3, 16, 1, 1, 0, 1, 3, 97, 98, 99, 0,
+            3, 3, 3, 3, 3, 3, 16, 1, 1, 0, 1, 3, 97, 98, 99, 0, 0,
         ];
         let config = bincode::config::standard();
         let (setup, consumed): (AkitaVerifierSetup, _) =
@@ -450,6 +451,7 @@ mod wire_tests {
             }
             .into(),
             prepared: None,
+            setup_prefixes: None,
             backend_cache: Default::default(),
         };
         assert_eq!(consumed, BYTES.len());
@@ -464,10 +466,11 @@ mod wire_tests {
         )
         .is_err());
 
-        let mut prepared_bytes = BYTES[..BYTES.len() - 1].to_vec();
+        let mut prepared_bytes = BYTES[..BYTES.len() - 2].to_vec();
         prepared_bytes.extend_from_slice(&[1, 1]); // Some, OneHot
         prepared_bytes.extend_from_slice(&[4; 32]);
         prepared_bytes.extend_from_slice(&[0, 1, 1, 9, 0]); // None, Some([9]), None
+        prepared_bytes.push(0);
         expected.prepared = Some(PreparedVerifier {
             flavor: AkitaBackendFlavor::OneHot,
             row_digest: [4; 32],

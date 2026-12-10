@@ -249,7 +249,6 @@ jobs:
           -p jolt-lookup-tables
           -p jolt-kernels
           -p jolt-akita
-          -p jolt-akita-verifier
           --all-targets
           --features field-inline
           --

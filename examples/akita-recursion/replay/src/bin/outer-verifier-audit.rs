@@ -5,8 +5,7 @@ use jolt_akita_external::pair_api::{ProofPair, Vc};
 use jolt_akita_external::{ExternalInput, OuterAdvice, PairAdvice, Tape};
 use jolt_akita_verifier::deferred::SetupMode;
 use jolt_akita_verifier::{
-    AkitaField, AkitaVerifierResources, AkitaVerifierScheme, AkitaVerifierSetup,
-    AkitaVerifierTranscript,
+    AkitaField, AkitaVerifierResources, AkitaVerifierScheme, AkitaVerifierTranscript,
 };
 use jolt_field::Ring;
 use std::{
@@ -15,22 +14,11 @@ use std::{
     time::Instant,
 };
 fn main() -> Result<()> {
-    let mut args: Vec<_> = std::env::args_os().collect();
-    let trusted_setup = if args.get(1).is_some_and(|arg| arg == "--trusted-setup") {
-        ensure!(
-            args.len() > 2,
-            "--trusted-setup requires a path to host-exported setup-prefix commitments"
-        );
-        let key = fs::read(&args[2])?;
-        args.drain(1..3);
-        Some(key)
-    } else {
-        None
-    };
-    let trusted_setup = trusted_setup.as_deref();
+    let args: Vec<_> = std::env::args_os().collect();
     if args.len() == 4 && args[1] == "--import-json" {
         let input: ExternalInput = serde_json::from_slice(&fs::read(&args[2])?)?;
-        let _resources = prepare_resources(&input.preprocessing.pcs_setup, trusted_setup)?;
+        let _resources =
+            AkitaVerifierResources::prepare([Ok(input.preprocessing.pcs_setup.clone())])?;
         let checked = input
             .replay(SetupMode::Check, &mut Tape(input.answers.iter()), |_| {})
             .map_err(|e| anyhow!(e))?;
@@ -44,13 +32,13 @@ fn main() -> Result<()> {
     if args.len() == 4 && args[1] == "--prepare-pair" {
         let pair =
             jolt_akita_external::decode_exact(&fs::read(&args[2])?).map_err(|e| anyhow!(e))?;
-        prepare_pair(pair, &PathBuf::from(&args[3]), trusted_setup)?;
+        prepare_pair(pair, &PathBuf::from(&args[3]))?;
         return Ok(());
     }
     if args.len() == 4 && args[1] == "--prepare" {
         let input = jolt_akita_external::decode_exact::<ExternalInput>(&fs::read(&args[2])?)
             .map_err(|e| anyhow!(e))?;
-        prepare(input, &PathBuf::from(&args[3]), trusted_setup)?;
+        prepare(input, &PathBuf::from(&args[3]))?;
         return Ok(());
     }
     ensure!(
@@ -65,7 +53,7 @@ fn main() -> Result<()> {
     let (expected, tail): (Vec<u8>, &[u8]) = postcard::take_from_bytes(&output)?;
     ensure!(tail.iter().all(|b| *b == 0), "nonzero output padding");
     let start = Instant::now();
-    let _resources = prepare_resources(&input.preprocessing.pcs_setup, trusted_setup)?;
+    let _resources = AkitaVerifierResources::prepare([Ok(input.preprocessing.pcs_setup.clone())])?;
     let preparation = start.elapsed().as_secs_f64();
     ensure!(
         jolt_verifier::verify::<AkitaField, AkitaVerifierScheme, Vc, AkitaVerifierTranscript<'_>>(
@@ -159,19 +147,6 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn prepare_resources(
-    setup: &AkitaVerifierSetup,
-    trusted_setup: Option<&[u8]>,
-) -> Result<AkitaVerifierResources> {
-    let setups = [Ok(setup.clone())];
-    match trusted_setup {
-        Some(prefixes) => Ok(AkitaVerifierResources::prepare_with_trusted_prefixes(
-            setups, prefixes,
-        )?),
-        None => Ok(AkitaVerifierResources::prepare(setups)?),
-    }
-}
-
 fn expected_pending(input: &ExternalInput) -> Result<usize> {
     let setup = &input.preprocessing.pcs_setup;
     let catalog = setup.one_hot_catalog()?;
@@ -187,9 +162,9 @@ fn expected_pending(input: &ExternalInput) -> Result<usize> {
         .checked_sub(offloads.len())
         .ok_or_else(|| anyhow!("offloading count exceeds schedule"))
 }
-fn prepare(input: ExternalInput, dir: &Path, trusted_setup: Option<&[u8]>) -> Result<()> {
+fn prepare(input: ExternalInput, dir: &Path) -> Result<()> {
     ensure!(!dir.exists(), "choose a fresh preparation directory");
-    let _resources = prepare_resources(&input.preprocessing.pcs_setup, trusted_setup)?;
+    let _resources = AkitaVerifierResources::prepare([Ok(input.preprocessing.pcs_setup.clone())])?;
     let mut tape = Tape(input.answers.iter());
     let statement = input
         .replay(SetupMode::Defer, &mut tape, |_| {})
@@ -240,10 +215,10 @@ fn prepare(input: ExternalInput, dir: &Path, trusted_setup: Option<&[u8]>) -> Re
     Ok(())
 }
 
-fn prepare_pair(mut pair: ProofPair, dir: &Path, trusted_setup: Option<&[u8]>) -> Result<()> {
+fn prepare_pair(mut pair: ProofPair, dir: &Path) -> Result<()> {
     use jolt_akita_external::pair_api::AnswerTape;
     ensure!(!dir.exists(), "choose a fresh preparation directory");
-    let _resources = prepare_resources(&pair.preprocessing.pcs_setup, trusted_setup)?;
+    let _resources = AkitaVerifierResources::prepare([Ok(pair.preprocessing.pcs_setup.clone())])?;
     let checked = pair
         .replay(
             SetupMode::Check,
