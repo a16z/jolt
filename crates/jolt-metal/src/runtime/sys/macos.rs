@@ -6,22 +6,30 @@
 //! Callers validate arguments before calling in here; this layer only checks
 //! what Metal itself reports (nil objects, `NSError`s, command-buffer status).
 
+use std::ffi::c_void;
 use std::panic::AssertUnwindSafe;
-use std::ptr::NonNull;
+use std::ptr::{self, NonNull};
 use std::slice;
 use std::time::Duration;
 
-use objc2::exception;
+use objc2::encode::{Encode, Encoding};
+use objc2::msg_send;
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::ProtocolType;
+use objc2::{available, exception};
+#[cfg(feature = "test-utils")]
+use objc2_foundation::NSURL;
 use objc2_foundation::{NSError, NSString};
+#[cfg(feature = "test-utils")]
+use objc2_metal::{MTLBinaryArchive, MTLBinaryArchiveDescriptor, MTLComputePipelineDescriptor};
 use objc2_metal::{
-    MTLBinding, MTLBindingType, MTLBuffer, MTLBufferBinding, MTLCommandBuffer,
+    MTLBinding, MTLBindingAccess, MTLBindingType, MTLBuffer, MTLBufferBinding, MTLCommandBuffer,
     MTLCommandBufferErrorDomain, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
     MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePipelineState,
     MTLCreateSystemDefaultDevice, MTLDevice, MTLDispatchType, MTLGPUFamily, MTLLanguageVersion,
-    MTLLibrary, MTLPipelineOption, MTLResourceOptions, MTLSize,
+    MTLLibrary, MTLPipelineOption, MTLResidencySet, MTLResidencySetDescriptor, MTLResourceOptions,
+    MTLSize,
 };
 
 use crate::error::{CommandBufferError, MetalError};
@@ -35,6 +43,16 @@ use crate::runtime::sys::RawBatchOutcome;
 // otherwise link it.
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {}
+
+extern "C" {
+    fn getpagesize() -> i32;
+}
+
+pub(crate) fn host_page_size() -> usize {
+    // SAFETY: `getpagesize()` is a pure POSIX query on macOS.
+    let size = unsafe { getpagesize() };
+    usize::try_from(size).unwrap_or(16_384).max(4_096)
+}
 
 /// The Apple GPU families probed, lowest first. Family 7 (M1) is the floor.
 const APPLE_FAMILIES: [(MTLGPUFamily, u32); 4] = [
@@ -107,17 +125,24 @@ impl RawDevice {
     }
 
     pub(crate) fn new_zeroed_buffer(&self, bytes: usize) -> Result<RawBuffer, MetalError> {
+        let buffer = self.new_zeroed_buffer_unfaulted(bytes)?;
+        // SAFETY: `contents` points to `allocated` writable bytes of a
+        // shared-storage buffer that no command buffer references yet.
+        unsafe { buffer.contents.write_bytes(0, buffer.allocated) };
+        Ok(buffer)
+    }
+
+    pub(crate) fn new_zeroed_buffer_unfaulted(
+        &self,
+        bytes: usize,
+    ) -> Result<RawBuffer, MetalError> {
         let length = bytes.max(MIN_ALLOCATION);
         let raw = objc("newBufferWithLength", || {
             self.raw
                 .newBufferWithLength_options(length, buffer_options())
         })?
         .ok_or(MetalError::AllocationFailed { bytes })?;
-        let buffer = RawBuffer::new(raw)?;
-        // SAFETY: `contents` points to `allocated` writable bytes of a
-        // shared-storage buffer that no command buffer references yet.
-        unsafe { buffer.contents.write_bytes(0, buffer.allocated) };
-        Ok(buffer)
+        RawBuffer::new(raw)
     }
 
     pub(crate) fn new_buffer_with_bytes(&self, data: &[u8]) -> Result<RawBuffer, MetalError> {
@@ -137,6 +162,38 @@ impl RawDevice {
         })?
         .ok_or(MetalError::AllocationFailed { bytes: data.len() })?;
         RawBuffer::new(raw)
+    }
+
+    /// # Safety
+    /// `ptr` must be page-aligned with `backing_bytes` (nonzero multiple of page size)
+    /// immutable bytes outliving the returned buffer and all commands using it.
+    pub(crate) unsafe fn new_buffer_with_bytes_no_copy(
+        &self,
+        ptr: NonNull<c_void>,
+        backing_bytes: usize,
+    ) -> Result<RawBuffer, MetalError> {
+        #[repr(transparent)]
+        struct NullBlock(*const c_void);
+        // SAFETY: ObjC block pointers have pointer ABI with encoding `@?`.
+        unsafe impl Encode for NullBlock {
+            const ENCODING: Encoding = Encoding::Block;
+        }
+        let raw: Option<Retained<ProtocolObject<dyn MTLBuffer>>> =
+            objc("newBufferWithBytesNoCopy", || {
+                // SAFETY: caller upholds page alignment, backing_bytes, and lifetime.
+                unsafe {
+                    msg_send![
+                        &*self.raw,
+                        newBufferWithBytesNoCopy: ptr.as_ptr(),
+                        length: backing_bytes,
+                        options: buffer_options(),
+                        deallocator: NullBlock(ptr::null()),
+                    ]
+                }
+            })?;
+        RawBuffer::new(raw.ok_or(MetalError::AllocationFailed {
+            bytes: backing_bytes,
+        })?)
     }
 
     pub(crate) fn compile(&self, source: &str) -> Result<RawLibrary, MetalError> {
@@ -233,6 +290,7 @@ impl RawLibrary {
                     name: binding.name().to_string(),
                     index: binding.index(),
                     data_size: binding.bufferDataSize(),
+                    read_only: binding.access() == MTLBindingAccess::ReadOnly,
                 });
             }
             let info = PipelineInfo {
@@ -241,6 +299,61 @@ impl RawLibrary {
                 slots,
             };
             Ok((RawPipeline(raw), info))
+        })?
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub(crate) fn pipeline_binary_archive(
+        &self,
+        device: &RawDevice,
+        kernel: &str,
+    ) -> Result<Vec<u8>, MetalError> {
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+        struct TempFile(PathBuf);
+        impl Drop for TempFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let failed = |reason: String| MetalError::Pipeline {
+            kernel: kernel.to_owned(),
+            reason,
+        };
+        let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temp_path = TempFile(std::env::temp_dir().join(format!(
+            "jolt-metal-archive-{}-{sequence}.metallib",
+            std::process::id()
+        )));
+        let path_str = temp_path
+            .0
+            .to_str()
+            .ok_or_else(|| failed("temporary archive path is not valid UTF-8".to_owned()))?;
+
+        objc("pipeline binary archive", || {
+            let function = self
+                .0
+                .newFunctionWithName(&NSString::from_str(kernel))
+                .ok_or_else(|| failed("no such function in the library".to_owned()))?;
+            let archive_desc = MTLBinaryArchiveDescriptor::new();
+            let archive = device
+                .raw
+                .newBinaryArchiveWithDescriptor_error(&archive_desc)
+                .map_err(|error| failed(describe(&error)))?;
+            let pipeline_desc = MTLComputePipelineDescriptor::new();
+            pipeline_desc.setComputeFunction(Some(&function));
+            archive
+                .addComputePipelineFunctionsWithDescriptor_error(&pipeline_desc)
+                .map_err(|error| failed(describe(&error)))?;
+            let url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(path_str), false);
+            archive
+                .serializeToURL_error(&url)
+                .map_err(|error| failed(describe(&error)))?;
+            std::fs::read(&temp_path.0).map_err(|error| failed(error.to_string()))
         })?
     }
 }
@@ -255,6 +368,14 @@ pub(crate) struct RawBuffer {
     allocated: usize,
 }
 
+// SAFETY: an `MTLBuffer` may be retained, released and bound from any thread,
+// and `contents` stays valid for the buffer's lifetime wherever it is used.
+// Host access to the contents needs `&mut self`.
+unsafe impl Send for RawBuffer {}
+// SAFETY: a shared reference only binds the buffer to a command encoder,
+// which Metal allows from several threads at once.
+unsafe impl Sync for RawBuffer {}
+
 impl RawBuffer {
     fn new(raw: Retained<ProtocolObject<dyn MTLBuffer>>) -> Result<Self, MetalError> {
         let (contents, allocated) = objc("buffer contents", || (raw.contents(), raw.length()))?;
@@ -263,6 +384,34 @@ impl RawBuffer {
             contents: contents.cast(),
             allocated,
         })
+    }
+
+    pub(crate) fn attach_residency(
+        &self,
+        device: &RawDevice,
+    ) -> Result<Option<RawBufferResidency>, MetalError> {
+        if !available!(macos = 15.0) {
+            return Ok(None);
+        }
+        objc("buffer residency request", || {
+            let descriptor = MTLResidencySetDescriptor::new();
+            let set = device
+                .raw
+                .newResidencySetWithDescriptor_error(&descriptor)
+                .map_err(|error| MetalError::Unavailable {
+                    reason: format!("cannot create a residency set: {}", describe(&error)),
+                })?;
+            set.addAllocation(ProtocolObject::from_ref(&*self.raw));
+            set.commit();
+            let residency = RawBufferResidency {
+                set,
+                queue: device.queue.clone(),
+                _buffer: self.raw.clone(),
+            };
+            residency.queue.addResidencySet(&residency.set);
+            residency.set.requestResidency();
+            Ok(Some(residency))
+        })?
     }
 
     /// The first `len` bytes of the buffer, for the host.
@@ -279,6 +428,37 @@ impl RawBuffer {
         // GPU work; the caller checked that no GPU access is in flight; the
         // slice borrows `self`, so the buffer outlives it.
         Some(unsafe { slice::from_raw_parts(self.contents.as_ptr(), len) })
+    }
+
+    pub(crate) fn host_bytes_mut(&mut self, len: usize) -> Option<&mut [u8]> {
+        if len > self.allocated {
+            return None;
+        }
+        // SAFETY: as in `host_bytes`; the exclusive borrow of `self` makes
+        // this the only view of the allocation.
+        Some(unsafe { slice::from_raw_parts_mut(self.contents.as_ptr(), len) })
+    }
+}
+
+pub(crate) struct RawBufferResidency {
+    set: Retained<ProtocolObject<dyn MTLResidencySet>>,
+    queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    _buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
+}
+
+// SAFETY: CPU-side configuration finishes before publication. The only
+// subsequent messages are removal from the queue and ending the request from
+// the handle's unique Drop; Metal preserves sets on committed commands.
+unsafe impl Send for RawBufferResidency {}
+// SAFETY: shared references cannot call methods on the set or buffer.
+unsafe impl Sync for RawBufferResidency {}
+
+impl Drop for RawBufferResidency {
+    fn drop(&mut self) {
+        let _ = objc("detach buffer residency", || {
+            self.queue.removeResidencySet(&self.set);
+        });
+        let _ = objc("buffer residency release", || self.set.endResidency());
     }
 }
 
@@ -338,7 +518,6 @@ impl RawCommandBatch {
     }
 
     /// Submits the batch and blocks until the GPU finishes it.
-    ///
     pub(crate) fn commit_and_wait(mut self) -> RawBatchOutcome {
         self.encoding = false;
         match objc("command buffer submission", || {

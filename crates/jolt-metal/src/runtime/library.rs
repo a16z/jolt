@@ -3,6 +3,8 @@ use std::fmt::Write;
 use std::sync::Arc;
 
 use crate::error::MetalError;
+#[cfg(feature = "test-utils")]
+use crate::runtime::archive::{inspect_pipeline_binary_archive, PipelineArchiveInspection};
 use crate::runtime::device::Device;
 use crate::runtime::sys::RawPipeline;
 
@@ -158,6 +160,8 @@ pub(crate) struct ArgumentSlot {
     pub(crate) index: usize,
     /// Size of the pointee (`device T*`) or referent (`constant T&`).
     pub(crate) data_size: usize,
+    /// The kernel cannot write through the argument (`device const T*`).
+    pub(crate) read_only: bool,
 }
 
 pub(crate) struct PipelineInfo {
@@ -238,6 +242,29 @@ impl ShaderLibrary {
             .ok_or_else(|| MetalError::UnknownPipeline {
                 name: name.to_owned(),
             })
+    }
+
+    /// Compiles every kernel declared in `spec` into a per-pipeline Metal
+    /// binary archive and returns its parsed GPU object inspection.
+    #[cfg(feature = "test-utils")]
+    pub fn inspect_binary_archives(
+        device: &Device,
+        spec: &LibrarySpec,
+    ) -> Result<BTreeMap<String, PipelineArchiveInspection>, MetalError> {
+        let library = device.sys.compile(&spec.assemble()?)?;
+        let mut reports = BTreeMap::new();
+        for decl in &spec.kernels {
+            let kernel = decl.host_name();
+            let archive_bytes = library.pipeline_binary_archive(&device.sys, kernel)?;
+            let inspection = inspect_pipeline_binary_archive(&archive_bytes).map_err(|reason| {
+                MetalError::Pipeline {
+                    kernel: kernel.to_owned(),
+                    reason,
+                }
+            })?;
+            let _ = reports.insert(kernel.to_owned(), inspection);
+        }
+        Ok(reports)
     }
 }
 

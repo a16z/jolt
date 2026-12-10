@@ -11,6 +11,9 @@ categories = ["cryptography"]
 [lints]
 workspace = true
 
+[features]
+test-utils = ["objc2-foundation/NSURL", "objc2-metal/MTLBinaryArchive"]
+
 [dependencies]
 bytemuck = { workspace = true }
 jolt-field = { path = "../jolt-field", default-features = false, features = [
@@ -59,6 +62,7 @@ objc2-metal = { workspace = true, features = [
   "MTLComputePipeline",
   "MTLDevice",
   "MTLLibrary",
+  "MTLResidencySet",
   "MTLResource",
   "MTLTypes",
   # `GPUStartTime` / `GPUEndTime` return a `CFTimeInterval`.

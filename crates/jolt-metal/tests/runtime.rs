@@ -217,6 +217,15 @@ mod gpu {
                 Grid::linear(1 << 32, 64),
                 "32-bit thread position",
             ),
+            (
+                vec![
+                    Binding::buffer(&ones),
+                    Binding::buffer(&ones),
+                    Binding::read_only_buffer(&out),
+                ],
+                grid,
+                "bound read-only",
+            ),
         ];
         for (bindings, grid, reason) in &rejected {
             // SAFETY: none of these rejected calls reaches shader execution;
@@ -233,8 +242,8 @@ mod gpu {
         assert_eq!(error.class(), ErrorClass::Fault);
 
         let valid = [
-            Binding::buffer(&ones),
-            Binding::buffer(&ones),
+            Binding::read_only_buffer(&ones),
+            Binding::read_only_buffer(&ones),
             Binding::buffer(&out),
         ];
         // SAFETY: every lane accesses its same in-bounds index in 64-element buffers.
@@ -371,5 +380,17 @@ mod gpu {
         assert_eq!(out.read().unwrap(), [0u32; 0]);
         // A batch dropped without committing runs nothing and must not raise.
         drop(Batch::new(&device).unwrap());
+    }
+
+    #[test]
+    fn zeroed_unfaulted_buffer_starts_all_zero() {
+        let (_gpu, device) = gpu("zeroed_unfaulted_buffer_starts_all_zero");
+        // Span multiple 16 KiB Apple Silicon pages and exercise fresh allocation
+        // right after dropping a dirty buffer of the same size.
+        const WORDS: usize = 32 * 1024;
+        let dirty = DeviceBuffer::from_slice(&device, &vec![0xdead_beef_u32; WORDS]).unwrap();
+        drop(dirty);
+        let mut buf = DeviceBuffer::<u32>::zeroed_unfaulted(&device, WORDS).unwrap();
+        assert!(buf.read().unwrap().iter().all(|&word| word == 0));
     }
 }
