@@ -273,22 +273,13 @@ fn full_setup_import_verifies_offloaded_fold_and_requires_its_prefixes() {
         .recursive_folds
         .iter()
         .any(|fold| fold.params.setup_prefix().is_some()));
-    assert!(AkitaVerifierResources::prepare([Ok(fixture.setup.clone())]).is_err());
-    let prepared = prepare_verifier_resources([Ok(fixture.setup.clone())]).unwrap();
-    let body = prepared.prepared_setup_bytes().unwrap();
-    let prefixes = prepared.prepared_prefix_bytes().unwrap();
-    drop(prepared);
-    {
-        let _prefixes = AkitaVerifierResources::prepare_with_trusted_prefixes(
-            [Ok(fixture.setup.clone())],
-            &prefixes,
-        )
+    // The transported setup carries the fold's prefix commitments.
+    assert!(fixture.verify_with::<AkitaVerifierScheme>(fixture.value));
+    assert!(!fixture.verify_with::<AkitaVerifierScheme>(fixture.value + AkitaField::from_u64(1)));
+    let body = AkitaVerifierResources::prepare([Ok(fixture.setup.clone())])
+        .unwrap()
+        .prepared_setup_bytes()
         .unwrap();
-        assert!(fixture.verify_with::<AkitaVerifierScheme>(fixture.value));
-        assert!(
-            !fixture.verify_with::<AkitaVerifierScheme>(fixture.value + AkitaField::from_u64(1))
-        );
-    }
     let _imported = AkitaVerifierResources::prepare_with_trusted_setup(
         [Ok(fixture.setup.clone())],
         trust_setup(body.clone()),

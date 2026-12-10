@@ -81,7 +81,8 @@ impl DenseFixture {
 }
 
 fn prepared(registry: &PreparedRegistry, setups: Vec<AkitaVerifierSetup>) -> Arc<Prepared> {
-    let prepared = Arc::new(Prepared::new(setups.into_iter().map(Ok), generate_prefixes).unwrap());
+    let prepared =
+        Arc::new(Prepared::new(setups.into_iter().map(Ok), Some(generate_prefixes)).unwrap());
     registry.publish(&prepared);
     prepared
 }
@@ -91,10 +92,10 @@ fn unprepared_setups_build_unpublished_state_shared_by_clones() {
     let fixture = DenseFixture::new(14);
     let registry = PreparedRegistry::new();
     let setup = metadata(&params(14));
-    registry.attach_with(&setup, generate_prefixes).unwrap();
+    registry.attach(&setup).unwrap();
     let clone = setup.clone();
     let other = metadata(&params(14));
-    registry.attach_with(&other, generate_prefixes).unwrap();
+    registry.attach(&other).unwrap();
     assert!(registry.states().is_empty());
     assert!(std::ptr::eq(
         setup.dense_verifier().unwrap(),
@@ -114,22 +115,20 @@ fn setups_attach_to_the_smallest_covering_prepared_state() {
     let large = prepared(&registry, vec![metadata(&params(30))]);
     let small = prepared(&registry, vec![metadata(&params(15))]);
     let setup = metadata(&params(14));
-    registry.attach_with(&setup, generate_prefixes).unwrap();
+    registry.attach(&setup).unwrap();
     assert!(Arc::ptr_eq(
         setup.dense_verifier().unwrap().setup().expanded(),
         small.material.expanded()
     ));
     let transported: AkitaVerifierSetup =
         serde_json::from_str(&serde_json::to_string(&setup).unwrap()).unwrap();
-    registry
-        .attach_with(&transported, generate_prefixes)
-        .unwrap();
+    registry.attach(&transported).unwrap();
     assert!(std::ptr::eq(
         setup.dense_verifier().unwrap(),
         transported.dense_verifier().unwrap()
     ));
     let wide = metadata(&params(30));
-    registry.attach_with(&wide, generate_prefixes).unwrap();
+    registry.attach(&wide).unwrap();
     assert!(Arc::ptr_eq(
         wide.dense_verifier().unwrap().setup().expanded(),
         large.material.expanded()
@@ -168,7 +167,7 @@ fn one_hot_proofs_use_the_same_warm_backend_at_different_arities() {
     );
     let bound = [14, 15].map(|vars| {
         let setup = metadata(&request(vars));
-        registry.attach_with(&setup, generate_prefixes).unwrap();
+        registry.attach(&setup).unwrap();
         (vars, setup)
     });
     assert!(std::ptr::eq(
@@ -217,7 +216,7 @@ fn prepared_resources_hold_every_required_prefix_and_only_the_verifier_matrix() 
     let requirements = AkitaVerifierRequirements::for_setups(std::slice::from_ref(&setup)).unwrap();
     assert!(!requirements.prefix_slots.is_empty());
     assert!(requirements.prefix_field_elements > requirements.retained_field_elements);
-    let state = Prepared::new([Ok(setup)], generate_prefixes).unwrap();
+    let state = Prepared::new([Ok(setup)], None).unwrap();
     let material = &state.material;
     assert_eq!(
         material.expanded().descriptor().num_field_elements,
@@ -240,7 +239,7 @@ fn every_catalog_holds_the_prefixes_of_the_rows_its_state_admits() {
         Arc::clone(&artifacts),
     ));
     let dense = metadata(&AkitaSetupParams::dense_only(30, 1, [0; 32], artifacts));
-    let state = Prepared::new([Ok(one_hot.clone()), Ok(dense)], generate_prefixes).unwrap();
+    let state = Prepared::new([Ok(one_hot.clone()), Ok(dense)], Some(generate_prefixes)).unwrap();
     let descriptor = state.material.expanded().descriptor();
     with_one_hot_family!(scheme one_hot.typed_one_hot_catalog().unwrap(), |scheme| {
         let admitted = SetupRequirements::from_catalog(
@@ -275,11 +274,11 @@ fn dropping_every_handle_stops_new_attachments() {
     let registry = PreparedRegistry::new();
     let state = prepared(&registry, vec![metadata(&params(15))]);
     let attached = metadata(&params(14));
-    registry.attach_with(&attached, generate_prefixes).unwrap();
+    registry.attach(&attached).unwrap();
     drop(state);
     assert!(registry.states().is_empty());
     let later = metadata(&params(14));
-    registry.attach_with(&later, generate_prefixes).unwrap();
+    registry.attach(&later).unwrap();
     assert!(!std::ptr::eq(
         attached.dense_verifier().unwrap(),
         later.dense_verifier().unwrap()
@@ -292,7 +291,7 @@ fn the_newest_of_equal_states_is_attached() {
     let _older = prepared(&registry, vec![metadata(&params(15))]);
     let newer = prepared(&registry, vec![metadata(&params(15))]);
     let setup = metadata(&params(14));
-    registry.attach_with(&setup, generate_prefixes).unwrap();
+    registry.attach(&setup).unwrap();
     assert!(Arc::ptr_eq(
         setup.dense_verifier().unwrap().setup().expanded(),
         newer.material.expanded()
@@ -320,7 +319,7 @@ fn setups_attach_up_to_the_state_capacity() {
     ));
     let state = prepared(&registry, vec![one_hot(20, 1), dense]);
     let wider = one_hot(25, 1);
-    registry.attach_with(&wider, generate_prefixes).unwrap();
+    registry.attach(&wider).unwrap();
     assert!(std::ptr::eq(
         wider.one_hot_verifier().unwrap(),
         state.catalog(&wider).unwrap().one_hot_verifier().unwrap()
@@ -383,7 +382,7 @@ fn transported_setups_verify_a_proof_through_a_setup_prefix_fold() {
     };
     let registry = PreparedRegistry::new();
     let alone = transported();
-    registry.attach_with(&alone, generate_prefixes).unwrap();
+    registry.attach(&alone).unwrap();
     assert!(verifies(&alone, evaluation));
     assert!(!verifies(&alone, evaluation + AkitaField::from_u64(1)));
     drop(alone);
@@ -393,7 +392,7 @@ fn transported_setups_verify_a_proof_through_a_setup_prefix_fold() {
     let state = prepared(&registry, vec![transported(), dense]);
     assert!(state.material.expanded().descriptor().max_num_vars > 27);
     let attached = transported();
-    registry.attach_with(&attached, generate_prefixes).unwrap();
+    registry.attach(&attached).unwrap();
     let expanded = with_one_hot_family!(verifier attached.one_hot_verifier().unwrap(), |verifier| {
         Arc::clone(verifier.setup().expanded())
     });

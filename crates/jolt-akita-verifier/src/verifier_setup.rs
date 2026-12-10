@@ -90,6 +90,7 @@ impl AkitaVerifierSetup {
             one_hot_k: params.one_hot_k,
             schedule_artifacts: schedule_artifacts.into(),
             prepared: None,
+            setup_prefixes: None,
             backend_cache: BackendVerifierCache::default(),
         })
     }
