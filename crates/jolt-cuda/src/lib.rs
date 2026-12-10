@@ -3,8 +3,9 @@
 //! The CUDA driver API is loaded from `libcuda.so.1` at run time, so building
 //! needs no CUDA toolkit, and a machine without the driver gets an
 //! [`ErrorClass::Unavailable`] error rather than a link or load failure. On
-//! targets other than Linux nothing is loaded and every device query returns
-//! that error. The crate never enters a verifier dependency graph
+//! macOS and Windows nothing is loaded and every device query returns that
+//! error; targets without dynamic loading, such as `wasm32`, are not
+//! supported. The crate never enters a verifier dependency graph
 //! (`scripts/check-gpu-isolation.sh`).
 //!
 //! [`Device`] enumerates devices and reads their [`DeviceDescriptor`]s; a

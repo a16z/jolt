@@ -9,8 +9,9 @@ The crate never enters a verifier dependency graph;
 `scripts/check-gpu-isolation.sh` enforces this in CI. Building it needs no
 CUDA toolkit: the driver's entry points are resolved from `libcuda.so.1` when
 first used, all together, so a missing library or entry point is an
-`Unavailable` error rather than a link failure or a panic. On targets other
-than Linux nothing is loaded and every device query returns `Unavailable`.
+`Unavailable` error rather than a link failure or a panic. On macOS and
+Windows nothing is loaded and every device query returns `Unavailable`;
+targets without dynamic loading, such as `wasm32`, are not supported.
 
 ## Requirements
 
@@ -25,7 +26,8 @@ driver or a device is unavailable, and 1 on any other error.
 ## Errors
 
 Every failure is a `CudaError`. Driver failures carry the operation (the
-driver's exported symbol) and the `CUresult` with the driver's name for it.
+driver's exported symbol, followed by the attribute for
+`cuDeviceGetAttribute`) and the `CUresult` with the driver's name for it.
 `CudaError::class()` says what the caller may do:
 
 | Class | Meaning | Caller may |

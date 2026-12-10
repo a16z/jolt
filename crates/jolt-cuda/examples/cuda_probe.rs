@@ -3,8 +3,8 @@
 //! Exit status: 0 when there is at least one device and each opens a context;
 //! 2 when the driver or a device is unavailable (no `libcuda.so.1`, no
 //! device, a target other than Linux); 1 on any other error.
-//! `scripts/cuda-report.sh` and the CUDA workflow read both the output and
-//! the status.
+//! `scripts/cuda-report.sh` records the output, and it and the CUDA workflow
+//! check the status.
 
 #![expect(clippy::print_stdout, reason = "the probe's output is its report")]
 
@@ -31,7 +31,6 @@ fn main() -> ExitCode {
     }
 }
 
-/// Prints each device's descriptor and returns the number of devices.
 fn probe() -> Result<u32, CudaError> {
     let count = Device::count()?;
     println!("devices: {count}");

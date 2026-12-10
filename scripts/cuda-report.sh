@@ -4,10 +4,6 @@ set -euo pipefail
 # Runs the jolt-cuda GPU tests (`gpu::`) on this machine and prints a Markdown
 # report to paste into the PR. Until CI has a GPU runner, this report is the
 # record of their results (crates/jolt-cuda/README.md).
-#
-# It records the machine, the driver, the toolchains and `cuda_probe`'s
-# output, then runs the GPU tests. Exits non-zero if the probe finds no usable
-# device or a test fails.
 
 if [[ "$(uname -s)" != Linux ]]; then
   echo "error: the CUDA report runs on Linux only" >&2
@@ -22,19 +18,23 @@ if ! git diff --quiet HEAD -- crates/jolt-cuda Cargo.toml Cargo.lock ||
   dirty=" (uncommitted changes in crates/jolt-cuda or the manifests)"
 fi
 
-cpu="$(sed -n 's/^model name[[:space:]]*: //p' /proc/cpuinfo | head -n 1)"
+cpu="$(awk '/^model name/ { sub(/^[^:]*:[[:space:]]*/, ""); print; exit }' /proc/cpuinfo)"
 memory_gib="$(awk '/^MemTotal:/ { printf "%d", $2 / 1048576 }' /proc/meminfo)"
 os="$(sed -n 's/^PRETTY_NAME="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' /etc/os-release)"
-if command -v nvidia-smi >/dev/null; then
-  gpus="$(nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader |
-    paste -sd ';' - | sed 's/;/; /g')"
-else
+# A failing query is recorded in the report; the probe below decides the exit.
+if ! command -v nvidia-smi >/dev/null; then
   gpus="nvidia-smi not found"
-fi
-if command -v nvcc >/dev/null; then
-  nvcc="$(nvcc --version | sed -n 's/^Cuda compilation tools, //p')"
+elif query="$(nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader 2>&1)"; then
+  gpus="$(paste -sd ';' <<<"$query" | sed 's/;/; /g')"
 else
+  gpus="nvidia-smi failed (exit $?): ${query%%$'\n'*}"
+fi
+if ! command -v nvcc >/dev/null; then
   nvcc="not found"
+elif version="$(nvcc --version 2>&1)"; then
+  nvcc="$(sed -n 's/^Cuda compilation tools, //p' <<<"$version")"
+else
+  nvcc="nvcc --version failed (exit $?)"
 fi
 
 echo "### jolt-cuda local report"

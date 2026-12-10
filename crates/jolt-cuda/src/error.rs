@@ -74,13 +74,21 @@ pub enum CudaError {
     #[error("CUDA driver unavailable: {reason}")]
     NoDriver { reason: String },
 
+    /// `cuInit` failed. It can report an error left by earlier asynchronous
+    /// work in the process, so the status decides the class.
     #[error("cuInit failed: {status}")]
     Init { status: DriverStatus },
 
     #[error("no CUDA device has ordinal {ordinal}; the driver reports {count}")]
     NoDevice { ordinal: u32, count: u32 },
 
-    /// A driver call failed. `operation` is its exported symbol.
+    /// The device's compute mode is `CU_COMPUTEMODE_PROHIBITED`, so no
+    /// context can be created on it.
+    #[error("CUDA device {ordinal} is in compute-prohibited mode")]
+    ComputeModeProhibited { ordinal: u32 },
+
+    /// A driver call failed. `operation` is the call's exported symbol,
+    /// followed by the attribute for `cuDeviceGetAttribute`.
     #[error("{operation} failed: {status}")]
     Driver {
         operation: &'static str,
@@ -91,10 +99,10 @@ pub enum CudaError {
 impl CudaError {
     pub fn class(&self) -> ErrorClass {
         match self {
-            Self::NoDriver { .. } | Self::Init { .. } | Self::NoDevice { .. } => {
+            Self::NoDriver { .. } | Self::NoDevice { .. } | Self::ComputeModeProhibited { .. } => {
                 ErrorClass::Unavailable
             }
-            Self::Driver { status, .. } => status.class(),
+            Self::Init { status } | Self::Driver { status, .. } => status.class(),
         }
     }
 }
@@ -104,7 +112,8 @@ mod tests {
     use super::*;
 
     /// Codes and names from `cuda.h` (CUDA 12.8), with the class the error
-    /// model in `specs/2585-cuda-scaffolding.md` gives each.
+    /// model in `specs/2585-cuda-scaffolding.md` gives each, whether `cuInit`
+    /// or a later call returns it.
     #[test]
     fn driver_statuses_have_the_specified_class() {
         let header = [
@@ -145,7 +154,13 @@ mod tests {
                 name: None,
                 description: None,
             };
-            assert_eq!(status.class(), class, "{name} ({code})");
+            let init = CudaError::Init { status };
+            let call = CudaError::Driver {
+                operation: "cuCtxCreate_v2",
+                status,
+            };
+            assert_eq!(init.class(), class, "cuInit: {name} ({code})");
+            assert_eq!(call.class(), class, "call: {name} ({code})");
         }
     }
 }

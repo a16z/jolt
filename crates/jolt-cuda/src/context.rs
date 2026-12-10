@@ -1,6 +1,6 @@
 use crate::device::Device;
 use crate::error::CudaError;
-use crate::sys::RawContext;
+use crate::sys::{RawContext, CUDA_ERROR_UNKNOWN};
 
 /// A CUDA context on one device, owned by the thread that created it.
 ///
@@ -25,8 +25,18 @@ impl Context {
     /// Creates a context on `device` for the calling thread. The thread's
     /// current context is the same afterwards as before.
     pub fn new(device: &Device) -> Result<Self, CudaError> {
-        Ok(Self {
-            _raw: device.driver.create_context(device.handle)?,
-        })
+        match device.driver.create_context(device.handle) {
+            Ok(raw) => Ok(Self { _raw: raw }),
+            // The driver reports a compute-prohibited device only as
+            // `CUDA_ERROR_UNKNOWN`; any other `UNKNOWN` stays a fault.
+            Err(CudaError::Driver { status, .. })
+                if status.code == CUDA_ERROR_UNKNOWN && device.compute_mode_prohibited() =>
+            {
+                Err(CudaError::ComputeModeProhibited {
+                    ordinal: device.descriptor().ordinal,
+                })
+            }
+            Err(error) => Err(error),
+        }
     }
 }

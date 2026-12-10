@@ -36,6 +36,9 @@ pub(crate) const CUDA_ERROR_DEVICE_NOT_LICENSED: CUresult = 102;
 pub(crate) const CUDA_ERROR_SYSTEM_NOT_READY: CUresult = 802;
 pub(crate) const CUDA_ERROR_SYSTEM_DRIVER_MISMATCH: CUresult = 803;
 pub(crate) const CUDA_ERROR_COMPAT_NOT_SUPPORTED_ON_DEVICE: CUresult = 804;
+pub(crate) const CUDA_ERROR_UNKNOWN: CUresult = 999;
+
+pub(crate) const CU_COMPUTEMODE_PROHIBITED: c_int = 2;
 
 const LIBRARY: &str = "libcuda.so.1";
 
@@ -44,7 +47,6 @@ const NAME_CAPACITY: usize = 256;
 
 macro_rules! driver_table {
     ($($symbol:ident: fn($($arg:ty),* $(,)?);)*) => {
-        /// Entry points of `libcuda.so.1`, each named by its exported symbol.
         #[expect(non_snake_case, reason = "fields are the driver's exported symbol names")]
         struct Table {
             $($symbol: unsafe extern "C" fn($($arg),*) -> CUresult,)*
@@ -87,11 +89,11 @@ driver_table! {
     cuGetErrorString: fn(CUresult, *mut *const c_char);
 }
 
-/// The `CUdevice_attribute`s a [`DeviceDescriptor`](crate::DeviceDescriptor)
-/// reads, with their `cuda.h` values.
+/// The `CUdevice_attribute`s this crate reads, with their `cuda.h` values.
 #[derive(Clone, Copy)]
 pub(crate) enum DeviceAttribute {
     SmCount = 16,
+    ComputeMode = 20,
     PciBusId = 33,
     PciDeviceId = 34,
     PciDomainId = 50,
@@ -104,6 +106,7 @@ impl DeviceAttribute {
     fn operation(self) -> &'static str {
         match self {
             Self::SmCount => "cuDeviceGetAttribute(CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)",
+            Self::ComputeMode => "cuDeviceGetAttribute(CU_DEVICE_ATTRIBUTE_COMPUTE_MODE)",
             Self::PciBusId => "cuDeviceGetAttribute(CU_DEVICE_ATTRIBUTE_PCI_BUS_ID)",
             Self::PciDeviceId => "cuDeviceGetAttribute(CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID)",
             Self::PciDomainId => "cuDeviceGetAttribute(CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID)",

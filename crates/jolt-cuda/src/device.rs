@@ -2,7 +2,13 @@ use std::ffi::c_int;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 
 use crate::error::CudaError;
-use crate::sys::{self, CUdevice, DeviceAttribute, Driver};
+use crate::sys::{self, CUdevice, DeviceAttribute, Driver, CU_COMPUTEMODE_PROHIBITED};
+
+/// Drivers before CUDA 11.2 reject the memory-pool support query.
+const MEMORY_POOLS_DRIVER: DriverVersion = DriverVersion {
+    major: 11,
+    minor: 2,
+};
 
 /// A CUDA device, with the [`DeviceDescriptor`] read when it was opened.
 ///
@@ -19,7 +25,7 @@ impl Device {
     ///
     /// The first call into this crate loads `libcuda.so.1` and initializes
     /// the driver. If either fails, this and every later call return the
-    /// same [`ErrorClass::Unavailable`](crate::ErrorClass::Unavailable) error.
+    /// same error.
     pub fn count() -> Result<u32, CudaError> {
         let count = sys::driver()?.device_count()?;
         Ok(u32::try_from(count).unwrap_or(0))
@@ -38,6 +44,9 @@ impl Device {
                 .device_attribute(handle, attribute)
                 .map(|value| value as u32)
         };
+        let driver_version = DriverVersion::from_raw(driver.driver_version()?);
+        let memory_pools_supported = driver_version >= MEMORY_POOLS_DRIVER
+            && attribute(DeviceAttribute::MemoryPoolsSupported)? != 0;
         let descriptor = DeviceDescriptor {
             ordinal,
             name: driver.device_name(handle)?,
@@ -52,8 +61,8 @@ impl Device {
                 bus: attribute(DeviceAttribute::PciBusId)?,
                 device: attribute(DeviceAttribute::PciDeviceId)?,
             },
-            memory_pools_supported: attribute(DeviceAttribute::MemoryPoolsSupported)? != 0,
-            driver_version: DriverVersion::from_raw(driver.driver_version()?),
+            memory_pools_supported,
+            driver_version,
         };
         Ok(Self {
             driver,
@@ -64,6 +73,14 @@ impl Device {
 
     pub fn descriptor(&self) -> &DeviceDescriptor {
         &self.descriptor
+    }
+
+    /// Whether the device's compute mode is currently
+    /// `CU_COMPUTEMODE_PROHIBITED`; `false` if the query fails.
+    pub(crate) fn compute_mode_prohibited(&self) -> bool {
+        self.driver
+            .device_attribute(self.handle, DeviceAttribute::ComputeMode)
+            .is_ok_and(|mode| mode == CU_COMPUTEMODE_PROHIBITED)
     }
 }
 
@@ -117,7 +134,7 @@ impl Display for PciAddress {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DriverVersion {
     pub major: u32,
     pub minor: u32,
