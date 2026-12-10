@@ -10,7 +10,7 @@ use std::fmt::Debug;
 use jolt_claims::protocols::composed::ComposedOpeningId;
 use jolt_claims::MissingOpeningValue;
 use jolt_field::{Field, JoltField};
-use jolt_sumcheck::ProveRounds;
+use jolt_sumcheck::{ProveRounds, SumcheckError};
 use jolt_verifier::stages::ids::VerifierDerivedId;
 use jolt_verifier::stages::relations::{
     ConcreteSumcheck, ConcreteSumcheckChallenges, SumcheckInputClaims, SumcheckInputPoints,
@@ -53,6 +53,18 @@ pub enum SumcheckKernelError<F: Field> {
     /// violated — a bug, never a capability gap.
     #[error("kernel invariant violated: {reason}")]
     InvariantViolation { reason: &'static str },
+
+    /// A sumcheck engine or round-check failure.
+    #[error(transparent)]
+    Sumcheck(#[from] SumcheckError<F>),
+
+    /// A prove-side compute backend failed during round proving or claim extraction.
+    #[error("{backend} compute backend failed: {message}")]
+    ComputeBackend {
+        backend: &'static str,
+        /// Device or runtime error reported by that backend.
+        message: String,
+    },
 }
 
 /// The typed prove-side counterpart of a batch member: pairs the object-safe
@@ -77,7 +89,9 @@ pub enum SumcheckKernelError<F: Field> {
 // site), and spelling them with the relation's own id families — required for
 // non-jolt protocol families — would name `Self` in a bound's type arguments,
 // which breaks dyn compatibility.
-pub trait SumcheckKernel<F: JoltField>: ProveRounds<F> + MaybeAllocative + Send {
+pub trait SumcheckKernel<F: JoltField>:
+    ProveRounds<F, SumcheckKernelError<F>> + MaybeAllocative + Send
+{
     type Relation: ConcreteSumcheck<F>;
 
     /// Extract the member's typed produced-opening values from its fully

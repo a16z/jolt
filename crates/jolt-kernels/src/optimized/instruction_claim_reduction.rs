@@ -24,7 +24,10 @@ use jolt_witness::{JoltWitnessPlane, WitnessBundle, WitnessError};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
+use std::sync::Arc;
+
 use super::prefix_product::PrefixColumn;
+use super::stage2_openings::Stage2Openings;
 use super::support::{
     fallible_collect_bytes, pin_derived_term, BundleStore, GruenRoundMessage, RoundProgress,
 };
@@ -102,17 +105,22 @@ impl<F: JoltField> PrepareKernel<F, InstructionClaimReduction<F>>
 {
     fn prepare(
         &self,
-        _session: &mut ProofSession,
+        session: &mut ProofSession,
         witness: &dyn JoltWitnessPlane<F>,
         inputs: ProverInputs<'_, F, InstructionClaimReduction<F>>,
     ) -> Result<Box<dyn SumcheckKernel<F, Relation = InstructionClaimReduction<F>>>, KernelError<F>>
     {
-        let rows = BundleStore::resolve(witness, 1usize << inputs.relation.tau_low().len())?;
-        Ok(Box::new(OptimizedInstructionClaimReductionKernel::new(
-            inputs.relation.tau_low(),
-            rows,
-            inputs.challenges.gamma,
-        )?))
+        let cycles = 1usize << inputs.relation.tau_low().len();
+        let rows = BundleStore::resolve(witness, cycles)?;
+        let shared = Stage2Openings::shared(session, &rows, cycles);
+        Ok(Box::new(
+            OptimizedInstructionClaimReductionKernel::new(
+                inputs.relation.tau_low(),
+                rows,
+                inputs.challenges.gamma,
+            )?
+            .with_shared_openings(shared),
+        ))
     }
 }
 
@@ -177,15 +185,55 @@ pub struct OptimizedInstructionClaimReductionKernel<F: JoltField> {
     combined: PrefixColumn<F>,
     prefix_cycles: usize,
     rows: BundleStore<InstructionOperandRow>,
+    /// The opening walk shared with the batch's product remainder.
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    shared_openings: Option<Arc<Stage2Openings<F>>>,
     gruen: GruenSplitEqPolynomial<F>,
     bound_challenges: Vec<F>,
 }
 
 impl<F: JoltField> OptimizedInstructionClaimReductionKernel<F> {
+    pub(crate) fn with_shared_openings(mut self, shared: Option<Arc<Stage2Openings<F>>>) -> Self {
+        self.shared_openings = shared;
+        self
+    }
+
     pub(crate) fn new(
         tau_low: &[F],
         rows: BundleStore<InstructionOperandRow>,
         gamma: F,
+    ) -> Result<Self, KernelError<F>> {
+        Self::with_combined(tau_low, rows, gamma, |_, prefix_cycles, _, cell| {
+            Self::collect_combined(prefix_cycles, cell)
+        })
+    }
+
+    pub(crate) fn collect_combined(
+        prefix_cycles: usize,
+        cell: &(dyn Fn(usize) -> Result<F, WitnessError> + Sync),
+    ) -> Result<Vec<F>, KernelError<F>> {
+        #[cfg(feature = "parallel")]
+        {
+            Ok(par_collect_windows(prefix_cycles, cell)?)
+        }
+        #[cfg(not(feature = "parallel"))]
+        {
+            Ok((0..prefix_cycles).map(cell).collect::<Result<_, _>>()?)
+        }
+    }
+
+    /// Passes the split-eq state, prefix length, suffix value, and per-cycle evaluator to `materialize`.
+    /// Return the whole prefix, or an empty vector if the device will restore it before the first host round.
+    pub(crate) fn with_combined(
+        tau_low: &[F],
+        rows: BundleStore<InstructionOperandRow>,
+        gamma: F,
+        materialize: impl FnOnce(
+            &GruenSplitEqPolynomial<F>,
+            usize,
+            F,
+            &(dyn Fn(usize) -> Result<F, WitnessError> + Sync),
+        ) -> Result<Vec<F>, KernelError<F>>,
     ) -> Result<Self, KernelError<F>> {
         let log_t = tau_low.len();
         if let BundleStore::Retained(rows) = &rows {
@@ -202,19 +250,10 @@ impl<F: JoltField> OptimizedInstructionClaimReductionKernel<F> {
         let access = rows.access();
         let prefix_cycles = access.constant_suffix_start(cycles)?;
         let tail = coefficients.combine(&access.row(prefix_cycles.min(cycles - 1))?);
-        let combined: Vec<F> = {
-            let coefficients = &coefficients;
-            let cell =
-                |j: usize| -> Result<F, WitnessError> { Ok(coefficients.combine(&access.row(j)?)) };
-            #[cfg(feature = "parallel")]
-            {
-                par_collect_windows(prefix_cycles, cell)?
-            }
-            #[cfg(not(feature = "parallel"))]
-            {
-                (0..prefix_cycles).map(cell).collect::<Result<_, _>>()?
-            }
-        };
+        let gruen = GruenSplitEqPolynomial::new(tau_low, BindingOrder::LowToHigh);
+        let combined = materialize(&gruen, prefix_cycles, tail, &|j| {
+            Ok(coefficients.combine(&access.row(j)?))
+        })?;
         Ok(Self {
             progress: RoundProgress::new(log_t),
             combined: PrefixColumn {
@@ -223,13 +262,27 @@ impl<F: JoltField> OptimizedInstructionClaimReductionKernel<F> {
             },
             prefix_cycles,
             rows,
-            gruen: GruenSplitEqPolynomial::new(tau_low, BindingOrder::LowToHigh),
+            shared_openings: None,
+            gruen,
             bound_challenges: Vec::with_capacity(log_t),
         })
     }
 
     fn operand_claims(&self) -> Result<[F; NUM_TABLES], WitnessError> {
         let reversed: Vec<F> = self.bound_challenges.iter().rev().copied().collect();
+        if let Some(values) = self
+            .shared_openings
+            .as_ref()
+            .and_then(|shared| shared.at(&reversed))
+        {
+            return Ok([
+                values.lookup_output,
+                values.left_lookup_operand,
+                values.right_lookup_operand,
+                values.left_instruction_input,
+                values.right_instruction_input,
+            ]);
+        }
         let split = reversed.len() / 2;
         let (r_hi, r_lo) = reversed.split_at(split);
         let e_hi = EqPolynomial::<F>::evals(r_hi, None);
@@ -353,7 +406,75 @@ impl<F: JoltField> OptimizedInstructionClaimReductionKernel<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for OptimizedInstructionClaimReductionKernel<F> {
+#[cfg(all(feature = "metal", target_os = "macos"))]
+impl<F: JoltField> OptimizedInstructionClaimReductionKernel<F> {
+    /// The five operand weights of the combined table in claim order, then
+    /// the right lookup operand's weight on its high 64 bits: what a backend
+    /// combining the operand columns itself applies.
+    pub(crate) fn operand_weights(gamma: F) -> [F; 6] {
+        let coefficients = CombineCoefficients::new(gamma);
+        let [lookup_output, left_lookup, right_lookup, left_input, right_input] =
+            coefficients.gamma_powers;
+        [
+            lookup_output,
+            left_lookup,
+            right_lookup,
+            left_input,
+            right_input,
+            coefficients.right_lookup_hi,
+        ]
+    }
+
+    pub(crate) fn metal_weights(&self) -> (&[F], &[F]) {
+        (self.gruen.e_in_current(), self.gruen.e_out_current())
+    }
+
+    /// Binds the split-eq state only; the combined table binds on the device.
+    pub(crate) fn metal_bind_offloaded(&mut self, challenge: F) -> Result<(), SumcheckError<F>> {
+        let round = self.progress.bound();
+        self.gruen
+            .round_mut()
+            .ok_or_else(|| eq_round_error(round))?
+            .bind(challenge);
+        self.bound_challenges.push(challenge);
+        self.progress.advance();
+        Ok(())
+    }
+
+    /// The round polynomial from the device's `Σ_y E(y)·(C(1, y) − C(0, y))`:
+    /// the inner sum is linear in `t`, so the previous claim
+    /// `ℓ(0)·q(0) + ℓ(1)·q(1)` fixes `q(0)`.
+    pub(crate) fn metal_message(
+        &self,
+        slope: F,
+        round: usize,
+        previous_claim: F,
+    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+        let gruen = self.gruen.round().ok_or_else(|| eq_round_error(round))?;
+        let (l_zero, l_one) = gruen.linear_evals();
+        let inverse = (l_zero + l_one)
+            .inverse()
+            .ok_or(SumcheckError::RoundCheckFailed {
+                round,
+                expected: previous_claim,
+                actual: F::zero(),
+            })?;
+        let q_zero = (previous_claim - l_one * slope) * inverse;
+        let q_one = q_zero + slope;
+        gruen.checked_round_poly(&mut [q_zero, q_one, q_one + slope], previous_claim, round)
+    }
+
+    pub(crate) fn metal_restore_dense(&mut self, values: Vec<F>) {
+        self.combined = PrefixColumn {
+            values,
+            tail: [F::zero(); 2],
+        };
+    }
+}
+
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>>
+    for OptimizedInstructionClaimReductionKernel<F>
+{
     fn num_rounds(&self) -> usize {
         self.progress.total()
     }
@@ -363,15 +484,15 @@ impl<F: JoltField> ProveRounds<F> for OptimizedInstructionClaimReductionKernel<F
         bind: Option<F>,
         round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
             self.bind(challenge)?;
         }
-        self.message(round, previous_claim)
+        Ok(self.message(round, previous_claim)?)
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
-        self.bind(bind)
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
+        Ok(self.bind(bind)?)
     }
 }
 

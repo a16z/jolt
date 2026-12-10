@@ -9,7 +9,7 @@
 use jolt_claims::protocols::jolt::{JoltDerivedId, RamValCheckPublic};
 use jolt_field::{Accumulator, JoltField};
 use jolt_poly::{bind_prefix_in_place, UnivariatePoly};
-use jolt_sumcheck::{ProveRounds, SumcheckError};
+use jolt_sumcheck::ProveRounds;
 use jolt_verifier::stages::relations::{
     ConcreteSumcheckChallenges, SumcheckInputClaims, SumcheckInputPoints, SumcheckOutputPoints,
 };
@@ -22,7 +22,7 @@ use std::sync::Arc;
 use super::lazy_ra::{ChunkIndexSource, LazyBind, LazyFoldedRa, DEFAULT_MAX_WIDTH};
 use super::ram_events::RamEventLog;
 use super::ram_trace::{ram_access_columns_bytes, RamAccessColumns, RamAddresses, NO_ACCESS};
-use super::rw_matrix::{ColumnEntry, SparseCycleColumn};
+use super::rw_matrix::SparseCycleColumn;
 use super::support::{
     accumulate_triple_product, bound_pair, map_indices, pin_derived_term,
     triple_product_round_evals, RoundProgress, SplitLt,
@@ -65,24 +65,25 @@ impl<F: JoltField> PrepareKernel<F, RamValCheck<F>> for OptimizedBackend {
         witness: &dyn JoltWitnessPlane<F>,
         inputs: ProverInputs<'_, F, RamValCheck<F>>,
     ) -> Result<Box<dyn SumcheckKernel<F, Relation = RamValCheck<F>>>, KernelError<F>> {
-        let ValueCheckPoint {
-            log_t,
-            ram_log_k,
-            r_address,
-            r_cycle,
-        } = value_check_point(&inputs)?;
+        Ok(Box::new(RamValCheckKernel::unbound(
+            session, witness, &inputs,
+        )?))
+    }
+}
 
-        // Reuse stage 2 addresses; collect only the short-lived values.
-        let columns = RamAccessColumns::collect_full(session, witness, log_t)?;
-        super::ram_trace::validate_addresses(&columns.addresses, 1usize << ram_log_k)?;
-        let addresses = Arc::clone(&columns.addresses);
-
-        Ok(Box::new(RamValCheckKernel {
-            progress: RoundProgress::new(log_t),
-            inc: IncColumn::Raw(columns),
-            ra: LazyFoldedRa::new(vec![eq_table(r_address)], RamAddressIndices { addresses }),
-            lt: SplitLt::new_plus_constant(r_cycle, inputs.challenges.gamma),
-        }))
+#[cfg(all(feature = "metal", target_os = "macos"))]
+impl OptimizedBackend {
+    pub(crate) fn ram_val_check_sparse_from_columns<F: JoltField>(
+        log_t: usize,
+        columns: &RamAccessColumns,
+        eq_address: &[F],
+        r_cycle: &[F],
+        gamma: F,
+    ) -> Box<dyn SumcheckKernel<F, Relation = RamValCheck<F>>> {
+        let lt = SplitLt::new_plus_constant(r_cycle, gamma);
+        Box::new(SparseValCheckKernel::from_columns(
+            log_t, columns, eq_address, lt,
+        ))
     }
 }
 
@@ -311,6 +312,60 @@ struct RamValCheckKernel<F: JoltField> {
 }
 
 impl<F: JoltField> RamValCheckKernel<F> {
+    fn unbound(
+        session: &mut ProofSession,
+        witness: &dyn JoltWitnessPlane<F>,
+        inputs: &ProverInputs<'_, F, RamValCheck<F>>,
+    ) -> Result<Self, KernelError<F>> {
+        let ValueCheckPoint {
+            log_t,
+            ram_log_k,
+            r_address,
+            r_cycle,
+        } = value_check_point(inputs)?;
+
+        let columns = RamAccessColumns::collect_full(session, witness, log_t)?;
+        super::ram_trace::validate_addresses(&columns.addresses, 1usize << ram_log_k)?;
+        let addresses = Arc::clone(&columns.addresses);
+
+        Ok(Self {
+            progress: RoundProgress::new(log_t),
+            inc: IncColumn::Raw(columns),
+            ra: LazyFoldedRa::new(vec![eq_table(r_address)], RamAddressIndices { addresses }),
+            lt: SplitLt::new_plus_constant(r_cycle, inputs.challenges.gamma),
+        })
+    }
+
+    /// The current round's evaluations, each arm keeping its representation
+    /// branch outside the inner loop.
+    fn round_evals(&self) -> [F; 3] {
+        let ra = |y: usize| self.ra.lo_hi(0, y);
+        let lt = |y: usize| self.lt.pair(y);
+        match &self.inc {
+            IncColumn::Raw(columns) => triple_product_round_evals(
+                columns.value_prefix_len().div_ceil(2),
+                |y| (columns.increment(2 * y), columns.increment(2 * y + 1)),
+                ra,
+                lt,
+            ),
+            IncColumn::RawBound { columns, r1 } => triple_product_round_evals(
+                columns.value_prefix_len().div_ceil(4),
+                |y| {
+                    let inc = |j| columns.increment(j);
+                    (bound_pair(inc, *r1, 2 * y), bound_pair(inc, *r1, 2 * y + 1))
+                },
+                ra,
+                lt,
+            ),
+            IncColumn::Bound(inc) => triple_product_round_evals(
+                inc.len().div_ceil(2),
+                |y| (inc[2 * y], inc.get(2 * y + 1).copied().unwrap_or(F::zero())),
+                ra,
+                lt,
+            ),
+        }
+    }
+
     fn bind(&mut self, challenge: F) {
         let mut freed_columns = false;
         if let IncColumn::Bound(inc) = &mut self.inc {
@@ -320,6 +375,7 @@ impl<F: JoltField> RamValCheckKernel<F> {
                 addresses: Arc::new(Vec::new().into()),
                 pre_values: Vec::new(),
                 post_values: Vec::new(),
+                first_accesses: None,
             });
             self.inc = match std::mem::replace(&mut self.inc, placeholder) {
                 IncColumn::Raw(columns) => IncColumn::RawBound {
@@ -346,7 +402,7 @@ impl<F: JoltField> RamValCheckKernel<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for RamValCheckKernel<F> {
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for RamValCheckKernel<F> {
     fn num_rounds(&self) -> usize {
         self.progress.total()
     }
@@ -356,42 +412,16 @@ impl<F: JoltField> ProveRounds<F> for RamValCheckKernel<F> {
         bind: Option<F>,
         _round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
             self.bind(challenge);
         }
-
-        // Each arm keeps representation branches outside the inner loop.
-        let ra = |y: usize| self.ra.lo_hi(0, y);
-        let lt = |y: usize| self.lt.pair(y);
-        let evals = match &self.inc {
-            IncColumn::Raw(columns) => triple_product_round_evals(
-                columns.value_prefix_len().div_ceil(2),
-                |y| (columns.increment(2 * y), columns.increment(2 * y + 1)),
-                ra,
-                lt,
-            ),
-            IncColumn::RawBound { columns, r1 } => triple_product_round_evals(
-                columns.value_prefix_len().div_ceil(4),
-                |y| {
-                    let inc = |j| columns.increment(j);
-                    (bound_pair(inc, *r1, 2 * y), bound_pair(inc, *r1, 2 * y + 1))
-                },
-                ra,
-                lt,
-            ),
-            IncColumn::Bound(inc) => triple_product_round_evals(
-                inc.len().div_ceil(2),
-                |y| (inc[2 * y], inc.get(2 * y + 1).copied().unwrap_or(F::zero())),
-                ra,
-                lt,
-            ),
-        };
+        let evals = self.round_evals();
 
         Ok(UnivariatePoly::from_evals_and_hint(previous_claim, &evals))
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
         self.bind(bind);
         Ok(())
     }
@@ -449,70 +479,191 @@ impl<F: JoltField> PrepareKernel<F, RamValCheck<F>> for StreamingRamValCheck {
             r_address,
             r_cycle,
         } = value_check_point(&inputs)?;
-        let fill_mismatch = |_| KernelError::InvariantViolation {
-            reason: "RAM event entries disagree between the count and fill passes",
-        };
         // Shared, not taken: the stage-5 RA claim reduction consumes the log.
         let log = RamEventLog::shared(session, witness, log_t, 1usize << ram_log_k)?;
         let eq_address = eq_table(r_address);
-        Ok(Box::new(SparseValCheckKernel {
-            progress: RoundProgress::new(log_t),
-            inc: SparseCycleColumn::increments(&log).map_err(fill_mismatch)?,
-            ra: SparseCycleColumn::folded_ra(&log, &eq_address).map_err(fill_mismatch)?,
-            lt: SplitLt::new_plus_constant(r_cycle, inputs.challenges.gamma),
-        }))
+        let lt = SplitLt::new_plus_constant(r_cycle, inputs.challenges.gamma);
+        Ok(Box::new(SparseValCheckKernel::new(
+            log_t,
+            &log,
+            &eq_address,
+            lt,
+        )))
+    }
+}
+
+/// Tile boundaries align to bind rounds: no pair crosses them until the
+/// first `TILE_BITS` challenges have been bound.
+const TILE_BITS: usize = 16;
+
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+struct ValueCheckTile<F: JoltField> {
+    inc: SparseCycleColumn<F>,
+    ra: SparseCycleColumn<F>,
+}
+
+impl<F: JoltField> ValueCheckTile<F> {
+    fn bind(&mut self, challenge: F, complement: F) {
+        self.inc.bind_tile(challenge, complement);
+        self.ra.bind_tile(challenge, complement);
+    }
+
+    /// `[s(0), s(2), s(3)]` of `Σ_y inc_y(t) · ra_y(t) · lt_y(t)` over the
+    /// pairs where `inc` has an entry: each run of whole pairs seeks `ra` once
+    /// and merge-walks it, a pair without an access reading zero.
+    fn round_evals(&self, lt: &SplitLt<F>) -> [F; 3] {
+        let mut pairs = self.inc.pairs().peekable();
+        let mut ra = self.ra.cursor(pairs.peek().map_or(0, |&(pair, _)| pair));
+        let mut acc = [F::Accumulator::default(); 3];
+        for (pair, [inc_0, inc_1]) in pairs {
+            let [ra_0, ra_1] = ra.pair(pair);
+            accumulate_triple_product(&mut acc, (inc_0, inc_1), (ra_0, ra_1), lt.pair(pair));
+        }
+        acc.map(F::Accumulator::reduce)
+    }
+
+    /// Single-pass in-place bind of `inc` and `ra` fused with the next round's
+    /// `[s(0), s(2), s(3)]` accumulation.
+    fn bind_and_eval(&mut self, challenge: F, complement: F, lt: &SplitLt<F>) -> [F; 3] {
+        let mut acc = [F::Accumulator::default(); 3];
+        SparseCycleColumn::bind_and_eval_tile(
+            &mut self.inc,
+            &mut self.ra,
+            challenge,
+            complement,
+            |pair, [inc_0, inc_1], [ra_0, ra_1]| {
+                accumulate_triple_product(&mut acc, (inc_0, inc_1), (ra_0, ra_1), lt.pair(pair));
+            },
+        );
+        acc.map(F::Accumulator::reduce)
     }
 }
 
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 struct SparseValCheckKernel<F: JoltField> {
     progress: RoundProgress,
-    inc: SparseCycleColumn<F>,
-    ra: SparseCycleColumn<F>,
+    tiles: Vec<ValueCheckTile<F>>,
     lt: SplitLt<F>,
 }
 
 impl<F: JoltField> SparseValCheckKernel<F> {
-    fn bind(&mut self, challenge: F) -> Result<(), SumcheckError<F>> {
-        let sparse_bind = |_| SumcheckError::MissingEvaluationSource {
-            kind: "RAM value-check sparse bind (count and fill disagree)",
+    #[cfg(any(test, all(feature = "metal", target_os = "macos")))]
+    fn from_columns(
+        log_t: usize,
+        columns: &RamAccessColumns,
+        eq_address: &[F],
+        lt: SplitLt<F>,
+    ) -> Self {
+        let tile_size = 1usize << TILE_BITS;
+        let cycles = columns
+            .value_prefix_len()
+            .max(columns.addresses.prefix().len());
+        let num_tiles = cycles.div_ceil(tile_size);
+        let build = |tile: usize| {
+            let start = tile << TILE_BITS;
+            let end = (start + tile_size).min(cycles);
+            SparseCycleColumn::value_check_columns_from_range(columns, start..end, eq_address)
+                .map(|(inc, ra)| ValueCheckTile { inc, ra })
         };
-        self.inc.bind(challenge).map_err(sparse_bind)?;
-        self.ra.bind(challenge).map_err(sparse_bind)?;
-        self.lt.bind(challenge);
-        self.progress.advance();
-        Ok(())
+        #[cfg(feature = "parallel")]
+        let tiles = (0..num_tiles).into_par_iter().filter_map(build).collect();
+        #[cfg(not(feature = "parallel"))]
+        let tiles = (0..num_tiles).filter_map(build).collect();
+        Self {
+            progress: RoundProgress::new(log_t),
+            tiles,
+            lt,
+        }
     }
 
-    /// `[s(0), s(2), s(3)]` of `Σ_y inc_y(t) · ra_y(t) · lt_y(t)` over the
-    /// pairs where `inc` has an entry: each run of whole pairs seeks `ra` once
-    /// and merge-walks it, a pair without an access reading zero.
-    fn round_evals(&self) -> [F; 3] {
-        let task = |run: &&[ColumnEntry<F>]| -> [F; 3] {
-            let mut pairs = SparseCycleColumn::run_pairs(run).peekable();
-            let mut ra = self.ra.cursor(pairs.peek().map_or(0, |&(pair, _)| pair));
-            let mut acc = [F::Accumulator::default(); 3];
-            for (pair, [inc_0, inc_1]) in pairs {
-                let [ra_0, ra_1] = ra.pair(pair);
-                accumulate_triple_product(
-                    &mut acc,
-                    (inc_0, inc_1),
-                    (ra_0, ra_1),
-                    self.lt.pair(pair),
-                );
-            }
-            acc.map(F::Accumulator::reduce)
+    fn new(log_t: usize, log: &RamEventLog, eq_address: &[F], lt: SplitLt<F>) -> Self {
+        let mut rest = log.events();
+        let mut runs = Vec::new();
+        while let Some(first) = rest.first() {
+            let tile = first.cycle >> TILE_BITS;
+            let end = rest.partition_point(|event| event.cycle >> TILE_BITS == tile);
+            let (run, tail) = rest.split_at(end);
+            runs.push(run);
+            rest = tail;
+        }
+        let build = |events| {
+            let (inc, ra) = SparseCycleColumn::value_check_columns(events, eq_address);
+            ValueCheckTile { inc, ra }
         };
-        let runs = self.inc.pair_runs();
+        #[cfg(feature = "parallel")]
+        let tiles = runs.into_par_iter().map(build).collect();
+        #[cfg(not(feature = "parallel"))]
+        let tiles = runs.into_iter().map(build).collect();
+        Self {
+            progress: RoundProgress::new(log_t),
+            tiles,
+            lt,
+        }
+    }
+
+    fn bind(&mut self, challenge: F) {
+        let complement = F::one() - challenge;
+        let bind = |tile: &mut ValueCheckTile<F>| tile.bind(challenge, complement);
+        #[cfg(feature = "parallel")]
+        let ran_par = self.tiles.len() > 1 && self.progress.bound() + 1 < TILE_BITS;
+        #[cfg(feature = "parallel")]
+        if ran_par {
+            self.tiles.par_iter_mut().for_each(bind);
+        }
+        #[cfg(not(feature = "parallel"))]
+        let ran_par = false;
+        if !ran_par {
+            self.tiles.iter_mut().for_each(bind);
+        }
+
+        self.lt.bind(challenge);
+        self.progress.advance();
+        if self.progress.bound() == TILE_BITS {
+            // The next bind can pair rows from different tiles; each tile holds at most one row.
+            if let Some((first, tail)) = self.tiles.split_first_mut() {
+                for tile in tail {
+                    first.inc.append_tile(&mut tile.inc);
+                    first.ra.append_tile(&mut tile.ra);
+                }
+            }
+            self.tiles.truncate(1);
+        }
+    }
+
+    fn round_evals(&self) -> [F; 3] {
+        let task = |tile: &ValueCheckTile<F>| tile.round_evals(&self.lt);
         let add = |a: [F; 3], b: [F; 3]| [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
         #[cfg(feature = "parallel")]
-        return runs.par_iter().map(task).reduce(|| [F::zero(); 3], add);
-        #[cfg(not(feature = "parallel"))]
-        runs.iter().map(task).fold([F::zero(); 3], add)
+        if self.tiles.len() > 1 {
+            return self
+                .tiles
+                .par_iter()
+                .map(task)
+                .reduce(|| [F::zero(); 3], add);
+        }
+        self.tiles.iter().map(task).fold([F::zero(); 3], add)
+    }
+
+    fn bind_and_eval(&mut self, challenge: F) -> [F; 3] {
+        let complement = F::one() - challenge;
+        self.lt.bind(challenge);
+        self.progress.advance();
+        let lt = &self.lt;
+        let task = |tile: &mut ValueCheckTile<F>| tile.bind_and_eval(challenge, complement, lt);
+        let add = |a: [F; 3], b: [F; 3]| [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+        #[cfg(feature = "parallel")]
+        if self.tiles.len() > 1 {
+            return self
+                .tiles
+                .par_iter_mut()
+                .map(task)
+                .reduce(|| [F::zero(); 3], add);
+        }
+        self.tiles.iter_mut().map(task).fold([F::zero(); 3], add)
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for SparseValCheckKernel<F> {
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for SparseValCheckKernel<F> {
     fn num_rounds(&self) -> usize {
         self.progress.total()
     }
@@ -522,18 +673,23 @@ impl<F: JoltField> ProveRounds<F> for SparseValCheckKernel<F> {
         bind: Option<F>,
         _round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
-        if let Some(challenge) = bind {
-            self.bind(challenge)?;
-        }
-        Ok(UnivariatePoly::from_evals_and_hint(
-            previous_claim,
-            &self.round_evals(),
-        ))
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
+        let evals = match bind {
+            Some(challenge) if self.progress.bound() + 1 < TILE_BITS => {
+                self.bind_and_eval(challenge)
+            }
+            Some(challenge) => {
+                self.bind(challenge);
+                self.round_evals()
+            }
+            None => self.round_evals(),
+        };
+        Ok(UnivariatePoly::from_evals_and_hint(previous_claim, &evals))
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
-        self.bind(bind)
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
+        self.bind(bind);
+        Ok(())
     }
 }
 
@@ -545,11 +701,11 @@ impl<F: JoltField> SumcheckKernel<F> for SparseValCheckKernel<F> {
         inputs: &SumcheckInputClaims<F, Self::Relation>,
     ) -> Result<RamValCheckOutputClaims<F>, SumcheckKernelError<F>> {
         self.progress.require_complete()?;
-        Ok(output_claims_at(
-            inputs,
-            self.ra.bound_value(),
-            self.inc.bound_value(),
-        ))
+        debug_assert!(self.tiles.len() <= 1);
+        let (ram_ra, ram_inc) = self.tiles.first().map_or((F::zero(), F::zero()), |tile| {
+            (tile.ra.bound_value(), tile.inc.bound_value())
+        });
+        Ok(output_claims_at(inputs, ram_ra, ram_inc))
     }
 
     fn validate_derived_tables(
@@ -574,7 +730,7 @@ mod tests {
     use jolt_claims::protocols::jolt::relations::ram::{
         RamValCheckChallenges, RamValCheckInputClaims,
     };
-    use jolt_field::{Fr, Ring};
+    use jolt_field::{Fr, One, Ring, Zero};
     use jolt_poly::LtPolynomial;
 
     use jolt_witness::{JoltWitnessOracle, TraceBackend};
@@ -771,5 +927,106 @@ mod tests {
             scalar_window_bytes::<Fr>(13, 4096, 4096),
             Some(376_832 + 14_336)
         );
+    }
+
+    #[test]
+    fn sparse_val_check_fused_bind_and_eval_matches_reference_across_tile_boundary() {
+        let log_t = TILE_BITS + 2;
+        let cycles = 1usize << log_t;
+        let mut ops = vec![RamOp::None; cycles];
+        for tile in 0..4usize {
+            let base = tile << TILE_BITS;
+            let word = ((tile * 5 + 3) % 32) as u64;
+            ops[base + 1] = RamOp::Write {
+                word,
+                post: (tile as u64 + 1) * 11,
+            };
+            ops[base + 2] = RamOp::Read { word };
+            ops[base + 17] = RamOp::UnmappedWrite {
+                pre: (tile as u64) * 3,
+                post: (tile as u64) * 3 + 7,
+            };
+            ops[base + (1 << TILE_BITS) - 2] = RamOp::Write {
+                word: ((tile * 7 + 1) % 32) as u64,
+                post: (tile as u64 + 2) * 19,
+            };
+        }
+        run_parity(FixtureShape { log_t, ram_k: 32 }, ops, 907);
+        run_parity(
+            FixtureShape { log_t, ram_k: 32 },
+            vec![RamOp::None; cycles],
+            908,
+        );
+    }
+
+    #[test]
+    fn sparse_val_check_from_columns_matches_event_log_across_jagged_prefixes_and_empty_tiles() {
+        let log_t = TILE_BITS + 2;
+        let ram_k = 16usize;
+        let eq_address = eq_table(&random_scalars(4, 0x51A7));
+        let r_cycle = random_scalars(log_t, 0x51A8);
+        let gamma = Fr::from_u64(37);
+        let tile_size = 1usize << TILE_BITS;
+        let mut addrs = vec![NO_ACCESS; 2 * tile_size + 11];
+        let mut pre = vec![0u64; 3 * tile_size + 29];
+        let mut post = vec![0u64; 3 * tile_size + 5];
+        (addrs[0], addrs[1], addrs[tile_size - 1]) = (3, 7, 15);
+        (addrs[2 * tile_size + 3], addrs[2 * tile_size + 10]) = (9, 11);
+        (pre[1], post[1]) = (10, 25);
+        (pre[2], post[2]) = (99, 12);
+        (pre[tile_size - 1], post[tile_size - 1]) = (4, 4);
+        (pre[2 * tile_size + 10], post[2 * tile_size + 10]) = (1, 9);
+        (pre[3 * tile_size + 2], post[3 * tile_size + 2]) = (7, 19);
+        pre[3 * tile_size + 20] = 44;
+
+        let columns = RamAccessColumns {
+            addresses: Arc::new(RamAddresses::from(addrs)),
+            pre_values: pre,
+            post_values: post,
+            first_accesses: None,
+        };
+        let log = RamEventLog::from_columns(&columns, log_t, ram_k);
+        let rand = random_scalars(log_t, 0x51A9);
+        let mixed: Vec<Fr> = (0..log_t)
+            .map(|r| [Fr::zero(), Fr::one(), Fr::zero() - Fr::one(), rand[r]][r % 4])
+            .collect();
+        for challenges in [vec![Fr::zero(); log_t], vec![Fr::one(); log_t], mixed] {
+            let mut via_col = SparseValCheckKernel::from_columns(
+                log_t,
+                &columns,
+                &eq_address,
+                SplitLt::new_plus_constant(&r_cycle, gamma),
+            );
+            let mut via_log = SparseValCheckKernel::new(
+                log_t,
+                &log,
+                &eq_address,
+                SplitLt::new_plus_constant(&r_cycle, gamma),
+            );
+            assert_eq!(via_col.tiles.len(), via_log.tiles.len());
+            assert_eq!(via_col.round_evals(), via_log.round_evals());
+            for (round, &challenge) in challenges.iter().enumerate() {
+                let e_col = if round + 1 < TILE_BITS {
+                    Some(via_col.bind_and_eval(challenge))
+                } else {
+                    via_col.bind(challenge);
+                    (round + 1 < log_t).then(|| via_col.round_evals())
+                };
+                via_log.bind(challenge);
+                if let Some(e_col) = e_col {
+                    assert_eq!(e_col, via_log.round_evals(), "round {round}");
+                }
+            }
+            assert_eq!(
+                (
+                    via_col.tiles[0].ra.bound_value(),
+                    via_col.tiles[0].inc.bound_value()
+                ),
+                (
+                    via_log.tiles[0].ra.bound_value(),
+                    via_log.tiles[0].inc.bound_value()
+                ),
+            );
+        }
     }
 }

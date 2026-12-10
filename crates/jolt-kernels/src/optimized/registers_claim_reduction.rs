@@ -75,6 +75,32 @@ impl WitnessBundle for RegisterValuesRow {
 
 pub struct OptimizedRegistersClaimReduction;
 
+#[cfg(all(feature = "metal", target_os = "macos"))]
+type PreparedClaimReduction<F> =
+    Result<Box<dyn SumcheckKernel<F, Relation = RegistersClaimReduction<F>>>, KernelError<F>>;
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(crate) struct ClaimReductionFolds<F> {
+    tau: Vec<F>,
+    folds: Vec<[F; 3]>,
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+impl<F> ClaimReductionFolds<F> {
+    pub(crate) fn from_parts(tau: Vec<F>, folds: Vec<[F; 3]>) -> Self {
+        Self { tau, folds }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn parts(&self) -> (&[F], &[[F; 3]]) {
+        (&self.tau, &self.folds)
+    }
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(crate) type RegistersDenseFoldFn<F> =
+    Box<dyn FnOnce(&[F]) -> Result<Option<[Vec<F>; 3]>, SumcheckKernelError<F>> + Send>;
+
 /// Prefix entries per Q-build block.
 const BLOCK: usize = 32;
 
@@ -85,6 +111,97 @@ const fn suffix_vars(log_t: usize) -> usize {
 }
 
 impl OptimizedRegistersClaimReduction {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) const fn dense_transition_round(log_t: usize) -> usize {
+        log_t - suffix_vars(log_t)
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn folds_later<F: JoltField>(
+        witness: &dyn JoltWitnessPlane<F>,
+        tau: &[F],
+    ) -> Result<
+        impl FnOnce() -> Result<ClaimReductionFolds<F>, KernelError<F>> + Send + 'static,
+        KernelError<F>,
+    > {
+        let values = BundleStore::<RegisterValuesRow>::resolve(witness, 1usize << tau.len())?;
+        let tau = tau.to_vec();
+        Ok(move || {
+            let log_t = tau.len();
+            let cycles = 1usize << log_t;
+            let access = values.access();
+            let prefix_cycles = access.constant_suffix_start(cycles)?;
+            let (tau_hi, tau_lo) = tau.split_at(suffix_vars(log_t));
+            let prefix_vars = tau_lo.len();
+            let width = 1usize << prefix_vars;
+            const FOLD_TILE: usize = 128;
+            let weights: Vec<[F; 2]> = EqPolynomial::<F>::evals(tau_hi, None)
+                .into_iter()
+                .take(prefix_cycles.div_ceil(width))
+                .map(|weight| [weight, weight.mul_pow_2(32)])
+                .collect();
+
+            let tile_len = width
+                .div_ceil(pool_workers())
+                .next_power_of_two()
+                .min(FOLD_TILE);
+            let mut folds = vec![[F::zero(); 3]; width];
+            let fold_tile = |(tile, output): (usize, &mut [[F; 3]])| -> Result<(), WitnessError> {
+                let first = tile * tile_len;
+                let mut sums = vec![[F::SmallScalarAccumulator::default(); 3]; output.len()];
+                for (x_hi, &[weight, shifted]) in weights.iter().enumerate() {
+                    let first_cycle = (x_hi << prefix_vars) + first;
+                    let live = prefix_cycles.saturating_sub(first_cycle);
+                    for (x_lo, sum) in sums.iter_mut().take(live).enumerate() {
+                        let row = access.row(first_cycle + x_lo)?.0;
+                        for (accumulator, value) in sum.iter_mut().zip(row) {
+                            fmadd_u64_split(accumulator, weight, shifted, value);
+                        }
+                    }
+                }
+                for (output, sum) in output.iter_mut().zip(sums) {
+                    *output = sum.map(Accumulator::reduce);
+                }
+                Ok(())
+            };
+            #[cfg(feature = "parallel")]
+            folds
+                .par_chunks_mut(tile_len)
+                .enumerate()
+                .try_for_each(fold_tile)?;
+            #[cfg(not(feature = "parallel"))]
+            folds
+                .chunks_mut(tile_len)
+                .enumerate()
+                .try_for_each(fold_tile)?;
+            Ok(ClaimReductionFolds { tau, folds })
+        })
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn prepare_later_with_dense_fold<F: JoltField>(
+        witness: &dyn JoltWitnessPlane<F>,
+        inputs: &ProverInputs<'_, F, RegistersClaimReduction<F>>,
+        early: impl FnOnce() -> Result<Option<ClaimReductionFolds<F>>, KernelError<F>> + Send + 'static,
+        dense_fold: Option<RegistersDenseFoldFn<F>>,
+    ) -> Result<impl FnOnce() -> PreparedClaimReduction<F> + Send + 'static, KernelError<F>> {
+        let log_t = inputs.relation.rounds();
+        if log_t == 0 {
+            return Err(KernelError::Unsupported {
+                reason: "optimized registers claim reduction requires at least one cycle round",
+            });
+        }
+        let tau = inputs.relation.product_uniskip_tau_low().to_vec();
+        if tau.len() != log_t {
+            return Err(KernelError::InvariantViolation {
+                reason: "registers claim-reduction tau point has the wrong variable count",
+            });
+        }
+        let values = BundleStore::<RegisterValuesRow>::resolve(witness, 1usize << log_t)?;
+        let gamma = inputs.challenges.gamma;
+        Ok(move || Self::prepare_registers_kernel(log_t, tau, gamma, values, early()?, dense_fold))
+    }
+
     /// Peak bytes of the kernel over `2^log_t` cycles, or `None` past
     /// `usize::MAX`, with `P` prefix and `S` suffix entries ([`suffix_vars`]).
     /// Preparation holds the `P`-entry prefix eq table, the `S`-entry suffix
@@ -134,8 +251,34 @@ impl<F: JoltField> PrepareKernel<F, RegistersClaimReduction<F>>
                 reason: "registers claim-reduction tau point has the wrong variable count",
             });
         }
+        let values = BundleStore::<RegisterValuesRow>::resolve(witness, 1usize << log_t)?;
+        Self::prepare_registers_kernel(
+            log_t,
+            tau.to_vec(),
+            inputs.challenges.gamma,
+            values,
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            None,
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            None,
+        )
+    }
+}
+
+impl OptimizedRegistersClaimReduction {
+    fn prepare_registers_kernel<F: JoltField>(
+        log_t: usize,
+        tau: Vec<F>,
+        gamma: F,
+        values: BundleStore<RegisterValuesRow>,
+        #[cfg(all(feature = "metal", target_os = "macos"))] early: Option<ClaimReductionFolds<F>>,
+        #[cfg(all(feature = "metal", target_os = "macos"))] dense_fold: Option<
+            RegistersDenseFoldFn<F>,
+        >,
+    ) -> Result<Box<dyn SumcheckKernel<F, Relation = RegistersClaimReduction<F>>>, KernelError<F>>
+    {
         let cycles = 1usize << log_t;
-        let values = BundleStore::<RegisterValuesRow>::resolve(witness, cycles)?;
+        let tau: &[F] = &tau;
         let access = values.access();
         let prefix_cycles = access.constant_suffix_start(cycles)?;
         let tail = access
@@ -143,7 +286,6 @@ impl<F: JoltField> PrepareKernel<F, RegistersClaimReduction<F>>
             .0
             .map(F::from_u64);
 
-        let gamma = inputs.challenges.gamma;
         let gamma_sq = gamma * gamma;
 
         let (tau_hi, tau_lo) = tau.split_at(suffix_vars(log_t));
@@ -191,14 +333,38 @@ impl<F: JoltField> PrepareKernel<F, RegistersClaimReduction<F>>
                 Ok(())
             };
         let mut q = vec![F::zero(); 1 << prefix_vars];
-        #[cfg(feature = "parallel")]
-        q.par_chunks_mut(BLOCK)
-            .enumerate()
-            .try_for_each(build_q_block)?;
-        #[cfg(not(feature = "parallel"))]
-        q.chunks_mut(BLOCK)
-            .enumerate()
-            .try_for_each(build_q_block)?;
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if let Some(early) = early.filter(|e| e.tau == tau) {
+            for ((x_lo, q), fold) in q.iter_mut().enumerate().zip(&early.folds) {
+                let weight = tail_weight
+                    + if partial != 0 && x_lo >= partial {
+                        partial_weight
+                    } else {
+                        F::zero()
+                    };
+                *q = fold[0] + gamma * fold[1] + gamma_sq * fold[2] + weight * tail_value;
+            }
+        } else {
+            #[cfg(feature = "parallel")]
+            q.par_chunks_mut(BLOCK)
+                .enumerate()
+                .try_for_each(build_q_block)?;
+            #[cfg(not(feature = "parallel"))]
+            q.chunks_mut(BLOCK)
+                .enumerate()
+                .try_for_each(build_q_block)?;
+        }
+        #[cfg(not(all(feature = "metal", target_os = "macos")))]
+        {
+            #[cfg(feature = "parallel")]
+            q.par_chunks_mut(BLOCK)
+                .enumerate()
+                .try_for_each(build_q_block)?;
+            #[cfg(not(feature = "parallel"))]
+            q.chunks_mut(BLOCK)
+                .enumerate()
+                .try_for_each(build_q_block)?;
+        }
 
         Ok(Box::new(ClaimReductionKernel {
             log_t,
@@ -209,10 +375,11 @@ impl<F: JoltField> PrepareKernel<F, RegistersClaimReduction<F>>
             values,
             phase: Phase::PrefixSuffix { p, q },
             challenges: RoundChallenges::new(log_t),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            dense_fold,
         }))
     }
 }
-
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 enum Phase<F> {
     /// First half of the rounds: the P·Q buffers over the prefix variables.
@@ -238,55 +405,82 @@ struct ClaimReductionKernel<F: JoltField> {
     values: BundleStore<RegisterValuesRow>,
     phase: Phase<F>,
     challenges: RoundChallenges<F>,
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    dense_fold: Option<RegistersDenseFoldFn<F>>,
 }
 
 impl<F: JoltField> ClaimReductionKernel<F> {
-    fn transition_to_dense(&mut self) -> Result<(), WitnessError> {
+    fn transition_to_dense(&mut self) -> Result<(), SumcheckKernelError<F>> {
         let bound = self.challenges.bound();
         let r_prefix: Vec<F> = self.challenges.as_slice().iter().rev().copied().collect();
-        let eq_prefix = EqPolynomial::<F>::evals(&r_prefix, None);
-        let eq_prefix_shifted: Vec<F> = eq_prefix.iter().map(|eq| eq.mul_pow_2(32)).collect();
-        let chunk = eq_prefix.len();
-        let remaining = 1usize << (self.log_t - bound);
-        let access = self.values.access();
-        let tail = access
-            .row(self.prefix_cycles.min((1usize << self.log_t) - 1))?
-            .0
-            .map(F::from_u64);
-        let boundary_mass = EqPolynomial::<F>::suffix_sum(&r_prefix, self.prefix_cycles % chunk);
-
-        let fold_chunk = |chunk_index: usize| -> Result<[F; 3], WitnessError> {
-            let base = chunk_index * chunk;
-            let live = self.prefix_cycles.saturating_sub(base).min(chunk);
-            if live == 0 {
-                return Ok(tail);
-            }
-            let mut fold = [F::SmallScalarAccumulator::default(); 3];
-            for (offset, (&eq, &eq_shifted)) in eq_prefix[..live]
-                .iter()
-                .zip(&eq_prefix_shifted[..live])
-                .enumerate()
-            {
-                let row = access.row(base + offset)?;
-                fmadd_u64_split(&mut fold[0], eq, eq_shifted, row.0[0]);
-                fmadd_u64_split(&mut fold[1], eq, eq_shifted, row.0[1]);
-                fmadd_u64_split(&mut fold[2], eq, eq_shifted, row.0[2]);
-            }
-            let mut values = fold.map(F::SmallScalarAccumulator::reduce);
-            if live < chunk {
-                for (value, tail) in values.iter_mut().zip(tail) {
-                    *value += boundary_mass * tail;
-                }
-            }
-            Ok(values)
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        let prefolded = match self.dense_fold.take() {
+            Some(fold) => fold(&r_prefix)?,
+            None => None,
         };
-        #[cfg(feature = "parallel")]
-        let folds: Vec<[F; 3]> = (0..remaining)
-            .into_par_iter()
-            .map(fold_chunk)
-            .collect::<Result<_, _>>()?;
-        #[cfg(not(feature = "parallel"))]
-        let folds: Vec<[F; 3]> = (0..remaining).map(fold_chunk).collect::<Result<_, _>>()?;
+        #[cfg(not(all(feature = "metal", target_os = "macos")))]
+        let prefolded: Option<[Vec<F>; 3]> = None;
+
+        let [rd_write_value, rs1_value, rs2_value] = if let Some(cols) = prefolded {
+            cols
+        } else {
+            let missing = |_| {
+                SumcheckKernelError::Sumcheck(SumcheckError::MissingEvaluationSource {
+                    kind: "register values row",
+                })
+            };
+            let eq_prefix = EqPolynomial::<F>::evals(&r_prefix, None);
+            let eq_prefix_shifted: Vec<F> = eq_prefix.iter().map(|eq| eq.mul_pow_2(32)).collect();
+            let chunk = eq_prefix.len();
+            let remaining = 1usize << (self.log_t - bound);
+            let access = self.values.access();
+            let tail = access
+                .row(self.prefix_cycles.min((1usize << self.log_t) - 1))
+                .map_err(missing)?
+                .0
+                .map(F::from_u64);
+            let boundary_mass =
+                EqPolynomial::<F>::suffix_sum(&r_prefix, self.prefix_cycles % chunk);
+
+            let fold_chunk = |chunk_index: usize| -> Result<[F; 3], WitnessError> {
+                let base = chunk_index * chunk;
+                let live = self.prefix_cycles.saturating_sub(base).min(chunk);
+                if live == 0 {
+                    return Ok(tail);
+                }
+                let mut fold = [F::SmallScalarAccumulator::default(); 3];
+                for (offset, (&eq, &eq_shifted)) in eq_prefix[..live]
+                    .iter()
+                    .zip(&eq_prefix_shifted[..live])
+                    .enumerate()
+                {
+                    let row = access.row(base + offset)?;
+                    fmadd_u64_split(&mut fold[0], eq, eq_shifted, row.0[0]);
+                    fmadd_u64_split(&mut fold[1], eq, eq_shifted, row.0[1]);
+                    fmadd_u64_split(&mut fold[2], eq, eq_shifted, row.0[2]);
+                }
+                let mut values = fold.map(F::SmallScalarAccumulator::reduce);
+                if live < chunk {
+                    for (value, tail) in values.iter_mut().zip(tail) {
+                        *value += boundary_mass * tail;
+                    }
+                }
+                Ok(values)
+            };
+            #[cfg(feature = "parallel")]
+            let folds: Vec<[F; 3]> = (0..remaining)
+                .into_par_iter()
+                .map(fold_chunk)
+                .collect::<Result<_, _>>()
+                .map_err(missing)?;
+            #[cfg(not(feature = "parallel"))]
+            let folds: Vec<[F; 3]> = (0..remaining)
+                .map(fold_chunk)
+                .collect::<Result<_, _>>()
+                .map_err(missing)?;
+            core::array::from_fn(|i| folds.iter().map(|fold| fold[i]).collect())
+        };
 
         self.values = BundleStore::Retained(Vec::new());
 
@@ -294,21 +488,17 @@ impl<F: JoltField> ClaimReductionKernel<F> {
         let eq_prefix_eval = EqPolynomial::<F>::mle(&r_prefix, tau_lo);
         self.phase = Phase::Dense {
             eq: EqPolynomial::<F>::evals(tau_hi, Some(eq_prefix_eval)),
-            rd_write_value: folds.iter().map(|fold| fold[0]).collect(),
-            rs1_value: folds.iter().map(|fold| fold[1]).collect(),
-            rs2_value: folds.iter().map(|fold| fold[2]).collect(),
+            rd_write_value,
+            rs1_value,
+            rs2_value,
         };
         Ok(())
     }
 
-    fn bind(&mut self, r: F) -> Result<(), SumcheckError<F>> {
+    fn bind(&mut self, r: F) -> Result<(), SumcheckKernelError<F>> {
         self.challenges.push(r);
         if matches!(&self.phase, Phase::PrefixSuffix { p, .. } if p.len() == 2) {
-            return self.transition_to_dense().map_err(|_| {
-                SumcheckError::MissingEvaluationSource {
-                    kind: "register values row",
-                }
-            });
+            return self.transition_to_dense();
         }
         match &mut self.phase {
             Phase::PrefixSuffix { p, q } => {
@@ -331,7 +521,7 @@ impl<F: JoltField> ClaimReductionKernel<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for ClaimReductionKernel<F> {
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for ClaimReductionKernel<F> {
     fn num_rounds(&self) -> usize {
         self.log_t
     }
@@ -341,7 +531,7 @@ impl<F: JoltField> ProveRounds<F> for ClaimReductionKernel<F> {
         bind: Option<F>,
         _round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
             self.bind(challenge)?;
         }
@@ -386,7 +576,7 @@ impl<F: JoltField> ProveRounds<F> for ClaimReductionKernel<F> {
         Ok(UnivariatePoly::from_evals_and_hint(previous_claim, &evals))
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
         self.bind(bind)
     }
 }

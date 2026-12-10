@@ -36,10 +36,14 @@
 
 use crate::optimized::support::eq_round_error;
 mod categorical;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+mod metal;
 mod streaming;
 
 use std::sync::Arc;
 
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub use metal::InstructionRaSeed;
 use streaming::rows_unavailable;
 pub use streaming::StreamingInstructionRaVirtualization;
 
@@ -48,8 +52,8 @@ use super::instruction_read_raf::{InstructionCycleRow, LookupIndexChunks, Lookup
 use super::lazy_ra::LazyFoldedRa;
 use super::streaming::StreamedFoldedRa;
 use super::support::{
-    accumulate_product_grid, map_indices, pin_derived_term, product_grid_scratch_len,
-    GruenRoundMessage, RoundProgress, MAX_GRID_FACTORS,
+    accumulate_product_grid, fold_out_in_prefix, map_indices, pin_derived_term,
+    product_grid_scratch_len, GruenRoundMessage, RoundProgress, MAX_GRID_FACTORS,
 };
 use crate::reference::views::eq_table;
 use crate::{
@@ -279,7 +283,8 @@ impl<F: JoltField> OptimizedInstructionRaVirtualizationKernel<F> {
         let block_lanes = if let Some(lanes) = self.categorical_lanes(prefix_pairs) {
             lanes
         } else {
-            self.gruen.par_fold_out_in_prefix(
+            fold_out_in_prefix(
+                &self.gruen,
                 prefix_pairs,
                 || Scratch {
                     lanes: vec![F::Accumulator::default(); n],
@@ -463,7 +468,9 @@ impl<F: JoltField> OptimizedInstructionRaVirtualizationKernel<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for OptimizedInstructionRaVirtualizationKernel<F> {
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>>
+    for OptimizedInstructionRaVirtualizationKernel<F>
+{
     fn num_rounds(&self) -> usize {
         self.progress.total()
     }
@@ -473,15 +480,15 @@ impl<F: JoltField> ProveRounds<F> for OptimizedInstructionRaVirtualizationKernel
         bind: Option<F>,
         round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
             self.bind(challenge)?;
         }
-        self.message(round, previous_claim)
+        Ok(self.message(round, previous_claim)?)
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
-        self.bind(bind)
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
+        Ok(self.bind(bind)?)
     }
 }
 

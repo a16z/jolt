@@ -31,7 +31,7 @@
 
 use jolt_claims::protocols::jolt::{JoltDerivedId, SpartanShiftPublic};
 use jolt_field::{Accumulator, JoltField};
-use jolt_poly::{EqPlusOnePrefixSuffix, EqPolynomial, Polynomial, UnivariatePoly};
+use jolt_poly::{EqPlusOnePolynomial, EqPlusOnePrefixSuffix, EqPolynomial, UnivariatePoly};
 use jolt_riscv::{CircuitFlags, InstructionFlags};
 use jolt_sumcheck::{ProveRounds, SumcheckError};
 use jolt_verifier::stages::relations::{
@@ -71,6 +71,97 @@ struct SpartanShiftRow {
 
 pub struct OptimizedSpartanShift;
 
+#[cfg(all(feature = "metal", target_os = "macos"))]
+type PreparedShift<F> =
+    Result<Box<dyn SumcheckKernel<F, Relation = SpartanShift<F>>>, KernelError<F>>;
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(crate) struct ShiftFolds<F> {
+    r_outer: Vec<F>,
+    outer: Vec<[F; 8]>,
+    noops: Option<Vec<usize>>,
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+impl<F> ShiftFolds<F> {
+    pub(crate) const NOOP_LIMIT: usize = 1 << 16;
+
+    pub(crate) fn from_parts(
+        r_outer: Vec<F>,
+        outer: Vec<[F; 8]>,
+        noops: Option<Vec<usize>>,
+    ) -> Self {
+        Self {
+            r_outer,
+            outer,
+            noops,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn parts(&self) -> (&[F], &[[F; 8]], Option<&[usize]>) {
+        (&self.r_outer, &self.outer, self.noops.as_deref())
+    }
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+impl<F: JoltField> ShiftFolds<F> {
+    fn fused(
+        &self,
+        gamma_powers: &[F; 5],
+        suffix_rows: &[[F; 4]],
+        prefix_cycles: usize,
+        prefix_vars: usize,
+    ) -> Vec<[F; 4]> {
+        let width = 1usize << prefix_vars;
+        let (full, partial) = (prefix_cycles / width, prefix_cycles % width);
+        let full_blocks: [F; 2] = core::array::from_fn(|b| {
+            suffix_rows[..full.min(suffix_rows.len())]
+                .iter()
+                .map(|r| r[2 + b])
+                .sum()
+        });
+        let partial_block = suffix_rows.get(full).copied().unwrap_or([F::zero(); 4]);
+        let mut noops = vec![[F::zero(); 2]; width];
+        for &cycle in self.noops.iter().flatten() {
+            if let Some(suffix) = suffix_rows.get(cycle >> prefix_vars) {
+                let sums = &mut noops[cycle & (width - 1)];
+                sums[0] += suffix[2];
+                sums[1] += suffix[3];
+            }
+        }
+        self.outer
+            .iter()
+            .zip(noops)
+            .enumerate()
+            .map(|(x_lo, (outer, noops))| {
+                let prod = |b: usize| {
+                    full_blocks[b]
+                        + if x_lo < partial {
+                            partial_block[2 + b]
+                        } else {
+                            F::zero()
+                        }
+                        - noops[b]
+                };
+                let fuse = |b: usize| {
+                    outer[b]
+                        + gamma_powers[1] * outer[2 + b]
+                        + gamma_powers[2] * outer[4 + b]
+                        + gamma_powers[3] * outer[6 + b]
+                };
+                [fuse(0), fuse(1), prod(0), prod(1)]
+            })
+            .collect()
+    }
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(crate) type ShiftDenseFoldFn<F> = Box<
+    dyn FnOnce(&[F], &mut dyn FnMut()) -> Result<Option<[Vec<F>; 5]>, SumcheckKernelError<F>>
+        + Send,
+>;
+
 /// Prefix entries per Q-build block.
 const BLOCK: usize = 32;
 
@@ -105,6 +196,136 @@ impl OptimizedSpartanShift {
     }
 }
 
+#[cfg(all(feature = "metal", target_os = "macos"))]
+impl OptimizedSpartanShift {
+    pub(crate) fn folds_later<F: JoltField>(
+        witness: &dyn JoltWitnessPlane<F>,
+        r_outer: &[F],
+    ) -> Result<
+        impl FnOnce() -> Result<ShiftFolds<F>, KernelError<F>> + Send + 'static,
+        KernelError<F>,
+    > {
+        let cycles = 1usize << r_outer.len();
+        let rows = BundleStore::<SpartanShiftRow>::resolve(witness, cycles)?;
+        let r_outer = r_outer.to_vec();
+        Ok(move || -> Result<ShiftFolds<F>, KernelError<F>> {
+            let access = rows.access();
+            let prefix_cycles = access.constant_suffix_start(cycles)?;
+            let outer_eq = EqPlusOnePrefixSuffix::new(&r_outer);
+            let prefix_vars = outer_eq.prefix_0.len().trailing_zeros() as usize;
+            let width = 1usize << prefix_vars;
+            let live_high = prefix_cycles.div_ceil(width);
+            const FOLD_TILE: usize = 128;
+            let weights: Vec<[F; 4]> = (0..live_high)
+                .map(|x_hi| {
+                    let s0 = outer_eq.suffix_0[x_hi];
+                    let s1 = outer_eq.suffix_1[x_hi];
+                    [s0, s0.mul_pow_2(32), s1, s1.mul_pow_2(32)]
+                })
+                .collect();
+            let tile_len = width
+                .div_ceil(pool_workers())
+                .next_power_of_two()
+                .min(FOLD_TILE);
+            let mut outer = vec![[F::zero(); 8]; width];
+            let fold_tile = |(tile, output): (usize, &mut [[F; 8]])| -> Result<_, WitnessError> {
+                let first = tile * tile_len;
+                let mut pc_sums = vec![[F::SmallScalarAccumulator::default(); 4]; output.len()];
+                let mut flag_sums = vec![[F::zero(); 4]; output.len()];
+                let mut tile_noops: Option<Vec<usize>> = Some(Vec::new());
+                for (x_hi, &[s0, s0_shifted, s1, s1_shifted]) in weights.iter().enumerate() {
+                    let first_cycle = (x_hi << prefix_vars) + first;
+                    let live = prefix_cycles.saturating_sub(first_cycle);
+                    for (x_lo, (pcs, flags)) in pc_sums
+                        .iter_mut()
+                        .zip(&mut flag_sums)
+                        .take(live)
+                        .enumerate()
+                    {
+                        let cycle = first_cycle + x_lo;
+                        let row = access.row(cycle)?;
+                        fmadd_u64_split(&mut pcs[0], s0, s0_shifted, row.unexpanded_pc.0);
+                        fmadd_u64_split(&mut pcs[1], s1, s1_shifted, row.unexpanded_pc.0);
+                        fmadd_u64_split(&mut pcs[2], s0, s0_shifted, row.pc.0);
+                        fmadd_u64_split(&mut pcs[3], s1, s1_shifted, row.pc.0);
+                        if row.is_virtual.0 {
+                            flags[0] += s0;
+                            flags[1] += s1;
+                        }
+                        if row.is_first_in_sequence.0 {
+                            flags[2] += s0;
+                            flags[3] += s1;
+                        }
+                        if row.is_noop.0 {
+                            if let Some(list) = &mut tile_noops {
+                                list.push(cycle);
+                                if list.len() > ShiftFolds::<F>::NOOP_LIMIT {
+                                    tile_noops = None;
+                                }
+                            }
+                        }
+                    }
+                }
+                for ((out, pcs), flags) in output.iter_mut().zip(pc_sums).zip(flag_sums) {
+                    let [p0, p1, p2, p3] = pcs.map(Accumulator::reduce);
+                    *out = [p0, p1, p2, p3, flags[0], flags[1], flags[2], flags[3]];
+                }
+                Ok(tile_noops)
+            };
+            #[cfg(feature = "parallel")]
+            let tile_noops_list = outer
+                .par_chunks_mut(tile_len)
+                .enumerate()
+                .map(fold_tile)
+                .collect::<Result<Vec<_>, WitnessError>>()?;
+            #[cfg(not(feature = "parallel"))]
+            let tile_noops_list = outer
+                .chunks_mut(tile_len)
+                .enumerate()
+                .map(fold_tile)
+                .collect::<Result<Vec<_>, WitnessError>>()?;
+            let mut noops: Option<Vec<usize>> = Some(Vec::new());
+            for tile in tile_noops_list {
+                noops = noops.zip(tile).and_then(|(mut acc, part)| {
+                    acc.extend(part);
+                    (acc.len() <= ShiftFolds::<F>::NOOP_LIMIT).then_some(acc)
+                });
+            }
+            Ok(ShiftFolds {
+                r_outer,
+                outer,
+                noops,
+            })
+        })
+    }
+
+    pub(crate) fn prepare_later_with_dense_fold<F: JoltField>(
+        witness: &dyn JoltWitnessPlane<F>,
+        inputs: &ProverInputs<'_, F, SpartanShift<F>>,
+        early: impl FnOnce() -> Result<Option<ShiftFolds<F>>, KernelError<F>> + Send + 'static,
+        dense_fold: Option<ShiftDenseFoldFn<F>>,
+    ) -> Result<impl FnOnce() -> PreparedShift<F> + Send + 'static, KernelError<F>> {
+        let log_t = inputs.relation.rounds();
+        if log_t == 0 {
+            return Err(KernelError::Unsupported {
+                reason: "optimized Spartan shift requires at least one cycle round",
+            });
+        }
+        let r_outer = inputs.relation.product_uniskip_tau_low().to_vec();
+        let r_product = inputs.relation.product_remainder_opening_point().to_vec();
+        if r_outer.len() != log_t || r_product.len() != log_t {
+            return Err(KernelError::InvariantViolation {
+                reason: "Spartan shift eq+1 point has the wrong variable count",
+            });
+        }
+        let rows = BundleStore::<SpartanShiftRow>::resolve(witness, 1usize << log_t)?;
+        let gamma = inputs.challenges.gamma;
+        Ok(move || {
+            Self::prepare_shift_kernel(log_t, r_outer, r_product, gamma, rows, early()?, dense_fold)
+        })
+    }
+}
+
 impl<F: JoltField> PrepareKernel<F, SpartanShift<F>> for OptimizedSpartanShift {
     fn prepare(
         &self,
@@ -126,13 +347,38 @@ impl<F: JoltField> PrepareKernel<F, SpartanShift<F>> for OptimizedSpartanShift {
                 reason: "Spartan shift eq+1 point has the wrong variable count",
             });
         }
+        let rows = BundleStore::<SpartanShiftRow>::resolve(witness, 1usize << log_t)?;
+        Self::prepare_shift_kernel(
+            log_t,
+            r_outer.to_vec(),
+            r_product.to_vec(),
+            inputs.challenges.gamma,
+            rows,
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            None,
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            None,
+        )
+    }
+}
+
+impl OptimizedSpartanShift {
+    fn prepare_shift_kernel<F: JoltField>(
+        log_t: usize,
+        r_outer: Vec<F>,
+        r_product: Vec<F>,
+        gamma: F,
+        rows: BundleStore<SpartanShiftRow>,
+        #[cfg(all(feature = "metal", target_os = "macos"))] early: Option<ShiftFolds<F>>,
+        #[cfg(all(feature = "metal", target_os = "macos"))] dense_fold: Option<ShiftDenseFoldFn<F>>,
+    ) -> Result<Box<dyn SumcheckKernel<F, Relation = SpartanShift<F>>>, KernelError<F>> {
         let cycles = 1usize << log_t;
-        let rows = BundleStore::<SpartanShiftRow>::resolve(witness, cycles)?;
+        let (r_outer, r_product): (&[F], &[F]) = (&r_outer, &r_product);
         let access = rows.access();
         let prefix_cycles = access.constant_suffix_start(cycles)?;
         let tail = access.row(prefix_cycles.min(cycles - 1))?;
 
-        let gamma_powers: [F; 5] = gamma_powers_array(inputs.challenges.gamma);
+        let gamma_powers: [F; 5] = gamma_powers_array(gamma);
 
         let outer = EqPlusOnePrefixSuffix::new(r_outer);
         let product = EqPlusOnePrefixSuffix::new(r_product);
@@ -235,16 +481,49 @@ impl<F: JoltField> PrepareKernel<F, SpartanShift<F>> for OptimizedSpartanShift {
                 Ok(())
             };
         let mut q_rows = vec![[F::zero(); 4]; 1 << prefix_vars];
-        #[cfg(feature = "parallel")]
-        q_rows
-            .par_chunks_mut(BLOCK)
-            .enumerate()
-            .try_for_each(build_q_block)?;
-        #[cfg(not(feature = "parallel"))]
-        q_rows
-            .chunks_mut(BLOCK)
-            .enumerate()
-            .try_for_each(build_q_block)?;
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if let Some(early) = early.filter(|e| e.r_outer == r_outer && e.noops.is_some()) {
+            let folds = early.fused(&gamma_powers, &suffix_rows, prefix_cycles, prefix_vars);
+            for (x_lo, (q, fold)) in q_rows.iter_mut().zip(folds).enumerate() {
+                let weights: [F; 4] = core::array::from_fn(|i| {
+                    tail_weights[i]
+                        + if partial != 0 && x_lo >= partial {
+                            partial_weights[i]
+                        } else {
+                            F::zero()
+                        }
+                });
+                let prod_tail = |w: F| if tail.is_noop.0 { F::zero() } else { w };
+                q[0] = fold[0] + weights[0] * tail_outer;
+                q[1] = fold[1] + weights[1] * tail_outer;
+                q[2] = gamma_powers[4] * (fold[2] + prod_tail(weights[2]));
+                q[3] = gamma_powers[4] * (fold[3] + prod_tail(weights[3]));
+            }
+        } else {
+            #[cfg(feature = "parallel")]
+            q_rows
+                .par_chunks_mut(BLOCK)
+                .enumerate()
+                .try_for_each(build_q_block)?;
+            #[cfg(not(feature = "parallel"))]
+            q_rows
+                .chunks_mut(BLOCK)
+                .enumerate()
+                .try_for_each(build_q_block)?;
+        }
+        #[cfg(not(all(feature = "metal", target_os = "macos")))]
+        {
+            #[cfg(feature = "parallel")]
+            q_rows
+                .par_chunks_mut(BLOCK)
+                .enumerate()
+                .try_for_each(build_q_block)?;
+            #[cfg(not(feature = "parallel"))]
+            q_rows
+                .chunks_mut(BLOCK)
+                .enumerate()
+                .try_for_each(build_q_block)?;
+        }
 
         let [q_0, q_1, q_2, q_3]: [Vec<F>; 4] =
             core::array::from_fn(|pair| q_rows.iter().map(|q| q[pair]).collect());
@@ -264,10 +543,11 @@ impl<F: JoltField> PrepareKernel<F, SpartanShift<F>> for OptimizedSpartanShift {
             rows,
             phase: Phase::PrefixSuffix { pairs },
             challenges: RoundChallenges::new(log_t),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            dense_fold,
         }))
     }
 }
-
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 enum Phase<F> {
     /// First half of the rounds: the four `(P, Q)` pairs over the prefix
@@ -296,109 +576,150 @@ struct ShiftKernel<F: JoltField> {
     rows: BundleStore<SpartanShiftRow>,
     phase: Phase<F>,
     challenges: RoundChallenges<F>,
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    dense_fold: Option<ShiftDenseFoldFn<F>>,
 }
 
 impl<F: JoltField> ShiftKernel<F> {
-    fn transition_to_dense(&mut self) -> Result<(), WitnessError> {
+    fn transition_to_dense(&mut self, prefix: [F; 4]) -> Result<(), SumcheckKernelError<F>> {
         let bound = self.challenges.bound();
         let r_prefix: Vec<F> = self.challenges.as_slice().iter().rev().copied().collect();
-        let eq_prefix = EqPolynomial::<F>::evals(&r_prefix, None);
-        let eq_prefix_shifted: Vec<F> = eq_prefix.iter().map(|eq| eq.mul_pow_2(32)).collect();
-        let chunk = eq_prefix.len();
-        let remaining = 1usize << (self.log_t - bound);
-        let access = self.rows.access();
-        let tail_row = access.row(self.prefix_cycles.min((1usize << self.log_t) - 1))?;
-        let tail = [
-            F::from_u64(tail_row.unexpanded_pc.0),
-            F::from_u64(tail_row.pc.0),
-            F::from_u64(u64::from(tail_row.is_virtual.0)),
-            F::from_u64(u64::from(tail_row.is_first_in_sequence.0)),
-            F::from_u64(u64::from(tail_row.is_noop.0)),
-        ];
-        let boundary_mass = EqPolynomial::<F>::suffix_sum(&r_prefix, self.prefix_cycles % chunk);
-
-        let fold_chunk = |chunk_index: usize| -> Result<[F; 5], WitnessError> {
-            let base = chunk_index * chunk;
-            let live = self.prefix_cycles.saturating_sub(base).min(chunk);
-            if live == 0 {
-                return Ok(tail);
-            }
-            let mut pc_folds = [F::SmallScalarAccumulator::default(); 2];
-            let mut flag_folds = [F::zero(); 3];
-            for (offset, (&eq, &eq_shifted)) in eq_prefix[..live]
-                .iter()
-                .zip(&eq_prefix_shifted[..live])
-                .enumerate()
-            {
-                let row = access.row(base + offset)?;
-                fmadd_u64_split(&mut pc_folds[0], eq, eq_shifted, row.unexpanded_pc.0);
-                fmadd_u64_split(&mut pc_folds[1], eq, eq_shifted, row.pc.0);
-                if row.is_virtual.0 {
-                    flag_folds[0] += eq;
-                }
-                if row.is_first_in_sequence.0 {
-                    flag_folds[1] += eq;
-                }
-                if row.is_noop.0 {
-                    flag_folds[2] += eq;
-                }
-            }
-            let mut values = [
-                pc_folds[0].reduce(),
-                pc_folds[1].reduce(),
-                flag_folds[0],
-                flag_folds[1],
-                flag_folds[2],
-            ];
-            if live < chunk {
-                for (value, tail) in values.iter_mut().zip(tail) {
-                    *value += boundary_mass * tail;
-                }
-            }
-            Ok(values)
+        let recombine = |point: &[F], prefix_0: F, prefix_1: F| -> Vec<F> {
+            let suffix = &point[..EqPlusOnePrefixSuffix::<F>::suffix_vars(point.len())];
+            let (eq, eq_plus_one) = EqPlusOnePolynomial::evals(suffix, None);
+            eq.iter()
+                .zip(&eq_plus_one)
+                .map(|(&suffix_0, &suffix_1)| prefix_0 * suffix_0 + prefix_1 * suffix_1)
+                .collect()
         };
-        #[cfg(feature = "parallel")]
-        let folds: Vec<[F; 5]> = (0..remaining)
-            .into_par_iter()
-            .map(fold_chunk)
-            .collect::<Result<_, _>>()?;
-        #[cfg(not(feature = "parallel"))]
-        let folds: Vec<[F; 5]> = (0..remaining).map(fold_chunk).collect::<Result<_, _>>()?;
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        let (mut eq_plus_one_outer, mut eq_plus_one_product) = (None, None);
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        let prefolded = match self.dense_fold.take() {
+            Some(fold) => {
+                let mut overlap = || {
+                    eq_plus_one_outer = Some(recombine(&self.r_outer, prefix[0], prefix[1]));
+                    eq_plus_one_product = Some(recombine(&self.r_product, prefix[2], prefix[3]));
+                };
+                fold(&r_prefix, &mut overlap)?
+            }
+            None => None,
+        };
+        #[cfg(not(all(feature = "metal", target_os = "macos")))]
+        let (prefolded, eq_plus_one_outer, eq_plus_one_product) = (None::<[Vec<F>; 5]>, None, None);
+
+        let [unexpanded_pc, pc, is_virtual, is_first_in_sequence, is_noop] = if let Some(cols) =
+            prefolded
+        {
+            cols
+        } else {
+            let missing = |_| {
+                SumcheckKernelError::Sumcheck(SumcheckError::MissingEvaluationSource {
+                    kind: "spartan shift row",
+                })
+            };
+            let eq_prefix = EqPolynomial::<F>::evals(&r_prefix, None);
+            let eq_prefix_shifted: Vec<F> = eq_prefix.iter().map(|eq| eq.mul_pow_2(32)).collect();
+            let chunk = eq_prefix.len();
+            let remaining = 1usize << (self.log_t - bound);
+            let access = self.rows.access();
+            let tail_row = access
+                .row(self.prefix_cycles.min((1usize << self.log_t) - 1))
+                .map_err(missing)?;
+            let tail = [
+                F::from_u64(tail_row.unexpanded_pc.0),
+                F::from_u64(tail_row.pc.0),
+                F::from_u64(u64::from(tail_row.is_virtual.0)),
+                F::from_u64(u64::from(tail_row.is_first_in_sequence.0)),
+                F::from_u64(u64::from(tail_row.is_noop.0)),
+            ];
+            let boundary_mass =
+                EqPolynomial::<F>::suffix_sum(&r_prefix, self.prefix_cycles % chunk);
+
+            let fold_chunk = |chunk_index: usize| -> Result<[F; 5], WitnessError> {
+                let base = chunk_index * chunk;
+                let live = self.prefix_cycles.saturating_sub(base).min(chunk);
+                if live == 0 {
+                    return Ok(tail);
+                }
+                let mut pc_folds = [F::SmallScalarAccumulator::default(); 2];
+                let mut flag_folds = [F::zero(); 3];
+                for (offset, (&eq, &eq_shifted)) in eq_prefix[..live]
+                    .iter()
+                    .zip(&eq_prefix_shifted[..live])
+                    .enumerate()
+                {
+                    let row = access.row(base + offset)?;
+                    fmadd_u64_split(&mut pc_folds[0], eq, eq_shifted, row.unexpanded_pc.0);
+                    fmadd_u64_split(&mut pc_folds[1], eq, eq_shifted, row.pc.0);
+                    if row.is_virtual.0 {
+                        flag_folds[0] += eq;
+                    }
+                    if row.is_first_in_sequence.0 {
+                        flag_folds[1] += eq;
+                    }
+                    if row.is_noop.0 {
+                        flag_folds[2] += eq;
+                    }
+                }
+                let mut values = [
+                    pc_folds[0].reduce(),
+                    pc_folds[1].reduce(),
+                    flag_folds[0],
+                    flag_folds[1],
+                    flag_folds[2],
+                ];
+                if live < chunk {
+                    for (value, tail) in values.iter_mut().zip(tail) {
+                        *value += boundary_mass * tail;
+                    }
+                }
+                Ok(values)
+            };
+            #[cfg(feature = "parallel")]
+            let folds: Vec<[F; 5]> = (0..remaining)
+                .into_par_iter()
+                .map(fold_chunk)
+                .collect::<Result<_, _>>()
+                .map_err(missing)?;
+            #[cfg(not(feature = "parallel"))]
+            let folds: Vec<[F; 5]> = (0..remaining)
+                .map(fold_chunk)
+                .collect::<Result<_, _>>()
+                .map_err(missing)?;
+            core::array::from_fn(|i| folds.iter().map(|fold| fold[i]).collect())
+        };
 
         self.rows = BundleStore::Retained(Vec::new());
 
-        let recombine = |point: &[F]| -> Vec<F> {
-            let split = EqPlusOnePrefixSuffix::new(point);
-            let prefix_0_eval = Polynomial::new(split.prefix_0).evaluate(&r_prefix);
-            let prefix_1_eval = Polynomial::new(split.prefix_1).evaluate(&r_prefix);
-            split
-                .suffix_0
-                .iter()
-                .zip(split.suffix_1.iter())
-                .map(|(&suffix_0, &suffix_1)| prefix_0_eval * suffix_0 + prefix_1_eval * suffix_1)
-                .collect()
-        };
+        let eq_plus_one_outer =
+            eq_plus_one_outer.unwrap_or_else(|| recombine(&self.r_outer, prefix[0], prefix[1]));
+        let eq_plus_one_product =
+            eq_plus_one_product.unwrap_or_else(|| recombine(&self.r_product, prefix[2], prefix[3]));
 
         self.phase = Phase::Dense {
-            eq_plus_one_outer: recombine(&self.r_outer),
-            eq_plus_one_product: recombine(&self.r_product),
-            unexpanded_pc: folds.iter().map(|fold| fold[0]).collect(),
-            pc: folds.iter().map(|fold| fold[1]).collect(),
-            is_virtual: folds.iter().map(|fold| fold[2]).collect(),
-            is_first_in_sequence: folds.iter().map(|fold| fold[3]).collect(),
-            is_noop: folds.iter().map(|fold| fold[4]).collect(),
+            eq_plus_one_outer,
+            eq_plus_one_product,
+            unexpanded_pc,
+            pc,
+            is_virtual,
+            is_first_in_sequence,
+            is_noop,
         };
         Ok(())
     }
 
-    fn bind(&mut self, r: F) -> Result<(), SumcheckError<F>> {
+    fn bind(&mut self, r: F) -> Result<(), SumcheckKernelError<F>> {
         self.challenges.push(r);
-        if matches!(&self.phase, Phase::PrefixSuffix { pairs } if pairs[0].0.len() == 2) {
-            return self.transition_to_dense().map_err(|_| {
-                SumcheckError::MissingEvaluationSource {
-                    kind: "spartan shift row",
-                }
-            });
+        if let Phase::PrefixSuffix { pairs } = &self.phase {
+            if pairs[0].0.len() == 2 {
+                let prefix = core::array::from_fn(|i| {
+                    let p = &pairs[i].0;
+                    p[0] + r * (p[1] - p[0])
+                });
+                return self.transition_to_dense(prefix);
+            }
         }
         match &mut self.phase {
             Phase::PrefixSuffix { pairs } => {
@@ -433,7 +754,7 @@ impl<F: JoltField> ShiftKernel<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for ShiftKernel<F> {
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for ShiftKernel<F> {
     fn num_rounds(&self) -> usize {
         self.log_t
     }
@@ -443,7 +764,7 @@ impl<F: JoltField> ProveRounds<F> for ShiftKernel<F> {
         bind: Option<F>,
         _round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
             self.bind(challenge)?;
         }
@@ -509,7 +830,7 @@ impl<F: JoltField> ProveRounds<F> for ShiftKernel<F> {
         Ok(UnivariatePoly::from_evals_and_hint(previous_claim, &evals))
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
         self.bind(bind)
     }
 }

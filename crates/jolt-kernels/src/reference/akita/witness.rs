@@ -2,8 +2,14 @@
 
 #[cfg(feature = "field-inline")]
 use crate::field_inline::FieldIncrementColumn;
-use crate::KernelError;
-use jolt_akita::{no_selected_row, TraceOneHotRows};
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use crate::optimized::constant_suffix::ConstantSuffix;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use crate::optimized::instruction_read_raf::InstructionCycleRow;
+use crate::{KernelError, ProofSession};
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use jolt_akita::PackedCycleRowsView;
+use jolt_akita::{no_selected_row, PackedK16Layout, TraceOneHotRows};
 use jolt_claims::protocols::jolt::geometry::ra::JoltRaPolynomialLayout;
 use jolt_claims::protocols::jolt::lattice::strategy::OneHotTraceLayoutPlan;
 use jolt_field::JoltField;
@@ -15,6 +21,8 @@ use jolt_witness::{
 use rayon::prelude::*;
 #[cfg(not(feature = "field-inline"))]
 use std::marker::PhantomData;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use std::sync::Weak;
 use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, WitnessBundle)]
@@ -105,18 +113,39 @@ impl OneHotTraceColumns {
     ) -> bool {
         let (instruction, rest) = selected_rows.split_at_mut(self.layout.instruction());
         let (bytecode, ram) = rest.split_at_mut(self.layout.bytecode());
-        for (mut value, columns) in [
-            (row.lookup_index.0, instruction),
-            (row.bytecode_pc.0 as u128, bytecode),
-            (row.ram_address.0.unwrap_or(0) as u128, ram),
-        ] {
-            for column in columns.iter_mut().rev() {
+        let lookup = row.lookup_index.0;
+        if BITS == 4 && instruction.len() == 32 {
+            let (high, low) = instruction.split_at_mut(16);
+            high.copy_from_slice(&nibbles_msb_first((lookup >> 64) as u64));
+            low.copy_from_slice(&nibbles_msb_first(lookup as u64));
+        } else {
+            let mut value = lookup;
+            for column in instruction.iter_mut().rev() {
                 *column = (value & ((1 << BITS) - 1)) as u8;
                 value >>= BITS;
             }
         }
+        for (mut value, columns) in [
+            (row.bytecode_pc.0 as u64, bytecode),
+            (row.ram_address.0.unwrap_or(0), ram),
+        ] {
+            for column in columns.iter_mut().rev() {
+                *column = (value & ((1 << BITS) - 1)) as u8;
+                value = value.checked_shr(BITS as u32).unwrap_or(0);
+            }
+        }
         row.ram_address.0.is_some()
     }
+}
+
+#[inline]
+fn nibbles_msb_first(word: u64) -> [u8; 16] {
+    let mut spread = u128::from(word);
+    spread = (spread | (spread << 32)) & 0x0000_0000_ffff_ffff_0000_0000_ffff_ffff;
+    spread = (spread | (spread << 16)) & 0x0000_ffff_0000_ffff_0000_ffff_0000_ffff;
+    spread = (spread | (spread << 8)) & 0x00ff_00ff_00ff_00ff_00ff_00ff_00ff_00ff;
+    spread = (spread | (spread << 4)) & 0x0f0f_0f0f_0f0f_0f0f_0f0f_0f0f_0f0f_0f0f;
+    spread.to_be_bytes()
 }
 
 /// Extracts rows on every read from the witness plane's compact
@@ -127,6 +156,80 @@ impl OneHotTraceColumns {
 struct ExtractedRows {
     access: RandomAccessRows,
     extraction_error: OnceLock<WitnessError>,
+    /// Set by [`attach_committed_trace_cycle_rows`]: the session's packed
+    /// per-cycle rows, which carry the three values a selector row is made
+    /// of. Reads made after that slice them instead of extracting.
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    cycle_rows: OnceLock<Arc<ConstantSuffix<InstructionCycleRow>>>,
+}
+
+impl ExtractedRows {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    fn cycle_row(&self, row: usize) -> Option<OneHotTraceSourceRow> {
+        let rows = self.cycle_rows.get()?;
+        (row < rows.len()).then(|| {
+            let row = &rows[row];
+            OneHotTraceSourceRow {
+                lookup_index: LookupIndex(row.lookup_index()),
+                bytecode_pc: BytecodePc(row.bytecode_pc()),
+                ram_address: RemappedRamAddress(row.remapped_ram_address()),
+            }
+        })
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    fn source_row(&self, row: usize) -> Option<OneHotTraceSourceRow> {
+        self.cycle_row(row).or_else(|| self.window(row))
+    }
+
+    #[cfg(not(all(feature = "metal", target_os = "macos")))]
+    fn source_row(&self, row: usize) -> Option<OneHotTraceSourceRow> {
+        self.window(row)
+    }
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+struct CommittedTraceRows(
+    #[cfg_attr(feature = "allocative", allocative(skip))] Weak<OneHotTraceRows>,
+);
+
+/// Has the committed trace's later reads slice their selector rows from
+/// `rows`, the packed per-cycle rows stage 5 collects and stages 6-7 keep,
+/// instead of extracting each row from the trace again. `rows` must be the
+/// same trace's rows; a length other than the trace's is ignored.
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(crate) fn attach_committed_trace_cycle_rows(
+    session: &mut ProofSession,
+    rows: &Arc<ConstantSuffix<InstructionCycleRow>>,
+) {
+    let Some(committed) = session
+        .take::<CommittedTraceRows>()
+        .and_then(|source| source.0.upgrade())
+    else {
+        return;
+    };
+    if let SelectedRows::Extracted(extracted) = &committed.selected_rows {
+        if rows.len() == committed.num_rows {
+            let _ = extracted.cycle_rows.set(Arc::clone(rows));
+        }
+    }
+}
+
+struct MaterializedRows {
+    selected_rows: Vec<u8>,
+    ram_active_rows: Vec<u64>,
+}
+
+impl MaterializedRows {
+    fn fill_rows(&self, num_columns: usize, row_start: usize, selected_rows: &mut [u8]) {
+        let start = row_start * num_columns;
+        selected_rows.copy_from_slice(&self.selected_rows[start..start + selected_rows.len()]);
+    }
+
+    fn ram_active(&self, row: usize) -> bool {
+        self.ram_active_rows[row / u64::BITS as usize] & (1u64 << (row % u64::BITS as usize)) != 0
+    }
 }
 
 impl ExtractedRows {
@@ -143,10 +246,7 @@ impl ExtractedRows {
 enum SelectedRows {
     Extracted(ExtractedRows),
     /// Materialized for witness planes without random access.
-    Packed {
-        selected_rows: Vec<u8>,
-        ram_active_rows: Vec<u64>,
-    },
+    Packed(MaterializedRows),
 }
 
 /// Row-major `OneHotTrace` rows in the plan's canonical semantic-column order.
@@ -187,7 +287,7 @@ impl OneHotTraceRows {
             SelectedRows::Extracted(rows) => {
                 rows.extraction_error.get().cloned().map_or(Ok(()), Err)
             }
-            SelectedRows::Packed { .. } => Ok(()),
+            SelectedRows::Packed(_) => Ok(()),
         }
     }
 }
@@ -196,7 +296,7 @@ impl TraceOneHotRows for OneHotTraceRows {
     fn nonzero_prefix_len(&self) -> usize {
         match &self.selected_rows {
             SelectedRows::Extracted(rows) => rows.access.physical_cycles(),
-            SelectedRows::Packed { .. } => self.num_rows,
+            SelectedRows::Packed(_) => self.num_rows,
         }
     }
 
@@ -220,7 +320,7 @@ impl TraceOneHotRows for OneHotTraceRows {
                 for (row_offset, selected_rows) in
                     selected_rows.chunks_exact_mut(num_columns).enumerate()
                 {
-                    match rows.window(row_start + row_offset) {
+                    match rows.source_row(row_start + row_offset) {
                         Some(row) => {
                             let _ = self.columns.fill(row, selected_rows);
                         }
@@ -228,13 +328,7 @@ impl TraceOneHotRows for OneHotTraceRows {
                     }
                 }
             }
-            SelectedRows::Packed {
-                selected_rows: packed,
-                ..
-            } => {
-                let start = row_start * num_columns;
-                selected_rows.copy_from_slice(&packed[start..start + selected_rows.len()]);
-            }
+            SelectedRows::Packed(packed) => packed.fill_rows(num_columns, row_start, selected_rows),
         }
     }
 
@@ -246,7 +340,7 @@ impl TraceOneHotRows for OneHotTraceRows {
                     .zip(masks)
                     .enumerate()
                 {
-                    let ram_active = if let Some(row) = rows.window(row_start + offset) {
+                    let ram_active = if let Some(row) = rows.source_row(row_start + offset) {
                         self.columns.fill(row, selected)
                     } else {
                         selected.fill(no_selected_row());
@@ -259,7 +353,7 @@ impl TraceOneHotRows for OneHotTraceRows {
                     };
                 }
             }
-            SelectedRows::Packed { .. } => {
+            SelectedRows::Packed(_) => {
                 self.fill_rows(row_start, selected_rows);
                 self.fill_committed_digit_zero_masks(row_start, masks);
             }
@@ -271,18 +365,148 @@ impl TraceOneHotRows for OneHotTraceRows {
             SelectedRows::Extracted(rows) => rows
                 .window::<RamAccessRow>(row)
                 .is_some_and(|row| row.ram_address.0.is_some()),
-            SelectedRows::Packed {
-                ram_active_rows, ..
-            } => {
-                ram_active_rows[row / u64::BITS as usize] & (1u64 << (row % u64::BITS as usize))
-                    != 0
-            }
+            SelectedRows::Packed(packed) => packed.ram_active(row),
         };
         if ram_active {
             self.ram_digit_zero_mask
         } else {
             0
         }
+    }
+
+    fn packed_k16_layout(&self) -> Option<PackedK16Layout> {
+        if !matches!(self.selected_rows, SelectedRows::Extracted(_))
+            || !matches!(self.columns.bits, TraceChunkBits::Four)
+        {
+            return None;
+        }
+        let instruction_cols = self.columns.layout.instruction();
+        let bytecode_cols = self.columns.layout.bytecode();
+        let ram_cols = self.columns.layout.ram();
+        if instruction_cols > 32 || bytecode_cols > 16 || ram_cols > 15 {
+            return None;
+        }
+        let expected_ram_mask = if ram_cols == 0 {
+            0
+        } else {
+            ((1u64 << ram_cols) - 1) << (instruction_cols + bytecode_cols)
+        };
+        if self.ram_digit_zero_mask != expected_ram_mask {
+            return None;
+        }
+        Some(PackedK16Layout {
+            instruction_cols,
+            bytecode_cols,
+            ram_cols,
+        })
+    }
+
+    fn fill_packed_k16_planes(
+        &self,
+        row_start: usize,
+        lookup_hi: &mut [u64],
+        lookup_lo: &mut [u64],
+        bytecode: &mut [u64],
+        ram: &mut [u64],
+    ) {
+        let len = lookup_hi.len();
+        let SelectedRows::Extracted(rows) = &self.selected_rows else {
+            unreachable!("packed_k16_layout only accepts Extracted rows");
+        };
+        const RAM_ACTIVE_BIT: u64 = 1u64 << 63;
+        const RAM_ADDR_MASK: u64 = (1u64 << 60) - 1;
+        let zero_from =
+            |start: usize, hi: &mut [u64], lo: &mut [u64], bc: &mut [u64], rm: &mut [u64]| {
+                if start < len {
+                    hi[start..].fill(0);
+                    lo[start..].fill(0);
+                    bc[start..].fill(0);
+                    rm[start..].fill(0);
+                }
+            };
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if let Some(cycle_rows) = rows.cycle_rows.get() {
+            let valid = cycle_rows.len().saturating_sub(row_start).min(len);
+            let reps = cycle_rows.representatives();
+            let encode_ram = |p1: u64| {
+                if p1 != 0 {
+                    ((p1 - 1) & RAM_ADDR_MASK) | RAM_ACTIVE_BIT
+                } else {
+                    0
+                }
+            };
+            let rep_n = reps.len().saturating_sub(row_start).min(valid);
+            if rep_n > 0 {
+                for (row, (((hi, lo), bc), rm)) in reps[row_start..row_start + rep_n].iter().zip(
+                    lookup_hi[..rep_n]
+                        .iter_mut()
+                        .zip(lookup_lo[..rep_n].iter_mut())
+                        .zip(bytecode[..rep_n].iter_mut())
+                        .zip(ram[..rep_n].iter_mut()),
+                ) {
+                    *hi = row.lookup_index_hi();
+                    *lo = row.lookup_index_lo();
+                    *bc = row.bytecode_pc() as u64;
+                    *rm = encode_ram(row.ram_address_plus_one());
+                }
+            }
+            if rep_n < valid {
+                if let Some(last) = reps.last() {
+                    lookup_hi[rep_n..valid].fill(last.lookup_index_hi());
+                    lookup_lo[rep_n..valid].fill(last.lookup_index_lo());
+                    bytecode[rep_n..valid].fill(last.bytecode_pc() as u64);
+                    ram[rep_n..valid].fill(encode_ram(last.ram_address_plus_one()));
+                }
+            }
+            zero_from(valid, lookup_hi, lookup_lo, bytecode, ram);
+            return;
+        }
+        let end = (row_start + len).min(rows.access.cycles());
+        let valid = end.saturating_sub(row_start);
+        if valid > 0 {
+            let res =
+                rows.access
+                    .for_each_bundle::<OneHotTraceSourceRow>(row_start..end, |c, row| {
+                        let i = c - row_start;
+                        lookup_hi[i] = (row.lookup_index.0 >> 64) as u64;
+                        lookup_lo[i] = row.lookup_index.0 as u64;
+                        bytecode[i] = row.bytecode_pc.0 as u64;
+                        ram[i] = row
+                            .ram_address
+                            .0
+                            .map_or(0, |a| (a & RAM_ADDR_MASK) | RAM_ACTIVE_BIT);
+                    });
+            if let Err(error) = res {
+                let _ = rows.extraction_error.set(error);
+                zero_from(0, lookup_hi, lookup_lo, bytecode, ram);
+                return;
+            }
+        }
+        zero_from(valid, lookup_hi, lookup_lo, bytecode, ram);
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    fn packed_cycle_rows(&self) -> Option<PackedCycleRowsView<'_>> {
+        let _ = self.packed_k16_layout()?;
+        let SelectedRows::Extracted(rows) = &self.selected_rows else {
+            return None;
+        };
+        let cycle_rows = rows.cycle_rows.get()?;
+        let reps = cycle_rows.representatives();
+        if reps.is_empty() {
+            return None;
+        }
+        Some(PackedCycleRowsView {
+            words: InstructionCycleRow::as_u64_words_slice(reps),
+            stride_u64: InstructionCycleRow::AKITA_STRIDE_U64,
+            lookup_hi_off: InstructionCycleRow::AKITA_LOOKUP_HI_OFF,
+            lookup_lo_off: InstructionCycleRow::AKITA_LOOKUP_LO_OFF,
+            bytecode_off: InstructionCycleRow::AKITA_BYTECODE_OFF,
+            bytecode_mask: InstructionCycleRow::AKITA_BYTECODE_MASK,
+            ram_plus_one_off: InstructionCycleRow::AKITA_RAM_PLUS_ONE_OFF,
+            num_reps: reps.len(),
+            pooled_backing_ptr: cycle_rows.is_pooled().then_some(reps.as_ptr() as usize),
+        })
     }
 }
 
@@ -291,6 +515,7 @@ impl TraceOneHotRows for OneHotTraceRows {
 /// yield a view that extracts rows on demand; others are materialized once.
 #[tracing::instrument(skip_all, name = "assemble_one_hot_trace")]
 pub(super) fn assemble_one_hot_trace_rows<F: JoltField>(
+    _session: &mut ProofSession,
     witness: &dyn JoltWitnessPlane<F>,
     plan: &OneHotTraceLayoutPlan,
     ra_layout: JoltRaPolynomialLayout,
@@ -342,6 +567,8 @@ pub(super) fn assemble_one_hot_trace_rows<F: JoltField>(
         SelectedRows::Extracted(ExtractedRows {
             access,
             extraction_error: OnceLock::new(),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            cycle_rows: OnceLock::new(),
         })
     } else {
         let mut selected_rows = vec![0u8; num_rows * num_columns];
@@ -357,18 +584,21 @@ pub(super) fn assemble_one_hot_trace_rows<F: JoltField>(
                     1u64 << (row_index % u64::BITS as usize);
             }
         }
-        SelectedRows::Packed {
+        SelectedRows::Packed(MaterializedRows {
             selected_rows,
             ram_active_rows,
-        }
+        })
     };
+    let rows = Arc::new(OneHotTraceRows {
+        num_rows,
+        columns,
+        ram_digit_zero_mask,
+        selected_rows,
+    });
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    _session.park(CommittedTraceRows(Arc::downgrade(&rows)));
     Ok(AssembledTrace {
-        rows: Arc::new(OneHotTraceRows {
-            num_rows,
-            columns,
-            ram_digit_zero_mask,
-            selected_rows,
-        }),
+        rows,
         #[cfg(feature = "field-inline")]
         increments: FieldIncrementColumn::from_prefix(increments, num_rows)?,
         #[cfg(not(feature = "field-inline"))]
@@ -380,6 +610,45 @@ pub(super) fn assemble_one_hot_trace_rows<F: JoltField>(
 mod tests {
     use super::*;
     use std::error::Error;
+
+    #[cfg(all(feature = "metal", target_os = "macos", not(feature = "field-inline")))]
+    #[test]
+    fn interleaved_trace_rows_attach_to_their_own_opening() -> Result<(), Box<dyn Error>> {
+        use crate::optimized::testing::{ram_fixture, FixtureShape, RamOp};
+        use jolt_claims::protocols::jolt::lattice::{OneHotTraceShape, ONE_HOT_TRACE_LAYOUT};
+        use jolt_field::Fr;
+
+        let shape = OneHotTraceShape {
+            log_t: 2,
+            log_k_chunk: 4,
+            ra_layout: JoltRaPolynomialLayout::new(32, 1, 1)?,
+        };
+        let plan = ONE_HOT_TRACE_LAYOUT.plan(&shape)?;
+        let fshape = FixtureShape {
+            log_t: shape.log_t,
+            ram_k: 16,
+        };
+        let first = ram_fixture(fshape, vec![], vec![RamOp::Read { word: 2 }]);
+        let second = ram_fixture(fshape, vec![], vec![RamOp::Read { word: 7 }]);
+        let (mut s1, mut s2) = (ProofSession::default(), ProofSession::default());
+        let src1 =
+            assemble_one_hot_trace_rows::<Fr>(&mut s1, &first, &plan, shape.ra_layout, 4, 2)?.rows;
+        let src2 =
+            assemble_one_hot_trace_rows::<Fr>(&mut s2, &second, &plan, shape.ra_layout, 4, 2)?.rows;
+        let row0 = |s: &OneHotTraceRows| {
+            let mut r = vec![0; s.num_columns()];
+            s.fill_row(0, &mut r);
+            r
+        };
+        let (r1, r2) = (row0(&src1), row0(&src2));
+        assert_ne!(r1, r2);
+        let rows = Arc::new(InstructionCycleRow::collect::<Fr>(&first, src1.num_rows())?);
+        attach_committed_trace_cycle_rows(&mut s1, &rows);
+        assert_eq!((row0(&src1), row0(&src2)), (r1, r2));
+        assert!(matches!(&src1.selected_rows, SelectedRows::Extracted(e)
+            if e.cycle_rows.get().is_some_and(|a| Arc::ptr_eq(a, &rows))));
+        Ok(())
+    }
 
     #[test]
     fn chunk_order_and_ram_presence_match_frozen_encodings() -> Result<(), Box<dyn Error>> {

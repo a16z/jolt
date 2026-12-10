@@ -40,13 +40,25 @@
 //! column: the pushforward slot and the committed one-hot hot index are the
 //! same value on every row.
 
+#[cfg(all(feature = "metal", target_os = "macos"))]
+mod metal;
 mod streaming;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(crate) use metal::{bytecode_cycle_column, BytecodeCycleHost, ColumnsPoll};
 
 #[cfg(feature = "field-inline")]
 use jolt_claims::protocols::field_inline::geometry::bytecode::FieldBytecodeLeg;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use std::any::Any;
 use std::collections::HashMap;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use std::io::Result as IoResult;
 use std::ops::Range;
 use std::sync::Arc;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use std::thread::{Builder, JoinHandle};
 
 use jolt_claims::protocols::jolt::geometry::bytecode::{
     self, read_raf_stage_values, BytecodeReadRafStageValueInputs,
@@ -55,6 +67,7 @@ use jolt_claims::protocols::jolt::geometry::claim_reductions::bytecode::NUM_BYTE
 use jolt_claims::protocols::jolt::geometry::dimensions::{
     committed_address_chunks, REGISTER_ADDRESS_BITS,
 };
+
 use jolt_claims::protocols::jolt::JoltOpeningId;
 use jolt_claims::OutputClaims;
 use jolt_field::{Accumulator, JoltField};
@@ -63,7 +76,7 @@ use jolt_poly::bind_prefix_in_place;
 use jolt_poly::{
     EqPolynomial, IdentityPolynomial, MultilinearEvaluation, Polynomial, UnivariatePoly,
 };
-use jolt_sumcheck::{ProveRounds, SumcheckError};
+use jolt_sumcheck::ProveRounds;
 use jolt_verifier::stages::relations::{
     ConcreteSumcheck, SumcheckInputClaims, SumcheckOutputClaims,
 };
@@ -87,12 +100,348 @@ use super::support::{
     par_sum_pair_groups_reusing, repeat_hash, repeats_often_in_window,
     round_poly_from_skipped_evals, RepeatCache, RoundProgress,
 };
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use super::support::{run_in_head_start_pool, HeadStartQos};
 use crate::{
     KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
 };
 
 use streaming::{rows_unavailable, StreamedRows};
 pub use streaming::{StreamingBytecodeReadRafAddress, StreamingBytecodeReadRafCycle};
+
+/// Cycle points fixed before stage 5 ends, parked so pushforwards can run early.
+/// Reused only when a point matches the address phase's own.
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+pub struct BytecodePushforwardSeed<F: JoltField> {
+    pub base: Vec<Vec<F>>,
+    pub weighted: Vec<Vec<F>>,
+}
+
+pub(crate) struct EarlyPushforwardValues<F> {
+    base: Vec<(Vec<F>, Vec<F>)>,
+    weighted: Vec<(Vec<F>, Vec<F>)>,
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+enum WaitState {
+    Waiting,
+    Urgent,
+    Cancelled,
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+struct WaitSignal {
+    state: WaitState,
+    columns_generation: u64,
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+type EarlyPushforwardResult<F> = Result<Option<EarlyPushforwardValues<F>>, KernelError<F>>;
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+enum EarlyJob<F: JoltField> {
+    Running(JoinHandle<EarlyPushforwardResult<F>>),
+    Failed(KernelError<F>),
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+pub(crate) struct EarlyPushforwards<F: JoltField> {
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    pending: Mutex<Option<BytecodePushforwardSeed<F>>>,
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    rows: Arc<ConstantSuffix<InstructionCycleRow>>,
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    running: Mutex<Vec<EarlyJob<F>>>,
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    addresses: Arc<OnceLock<Option<usize>>>,
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    wait_signal: Arc<(Mutex<WaitSignal>, Condvar)>,
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+impl<F: JoltField> EarlyPushforwards<F> {
+    pub(crate) fn new(
+        seed: BytecodePushforwardSeed<F>,
+        rows: Arc<ConstantSuffix<InstructionCycleRow>>,
+    ) -> Self {
+        Self {
+            pending: Mutex::new(Some(seed)),
+            rows,
+            running: Mutex::new(Vec::new()),
+            addresses: Arc::new(OnceLock::new()),
+            wait_signal: Arc::new((
+                Mutex::new(WaitSignal {
+                    state: WaitState::Waiting,
+                    columns_generation: 0,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    fn signal_waiters(&self, next: WaitState) {
+        let (lock, condvar) = &*self.wait_signal;
+        let mut signal = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if next > signal.state {
+            signal.state = next;
+            condvar.notify_all();
+        }
+    }
+
+    pub(crate) fn notify_columns_changed(&self) {
+        let (lock, condvar) = &*self.wait_signal;
+        let mut signal = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        signal.columns_generation = signal.columns_generation.wrapping_add(1);
+        condvar.notify_all();
+    }
+
+    pub(crate) fn signal_urgent(&self) {
+        self.signal_waiters(WaitState::Urgent);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start(&self) {
+        if let Some(seed) = self.take_pending() {
+            self.spawn(seed, true);
+        }
+    }
+
+    fn take_pending(&self) -> Option<BytecodePushforwardSeed<F>> {
+        self.pending.lock().ok().and_then(|mut seed| seed.take())
+    }
+
+    pub(crate) fn start_late(&self, seed: BytecodePushforwardSeed<F>) {
+        self.spawn(seed, false);
+    }
+
+    fn spawn(&self, seed: BytecodePushforwardSeed<F>, beside: bool) {
+        let (rows, addresses) = (Arc::clone(&self.rows), Arc::clone(&self.addresses));
+        self.track(
+            Builder::new()
+                .name("bytecode-pushforwards".to_owned())
+                .spawn(move || {
+                    let _span = tracing::info_span!("BytecodeReadRaf::early_pushforwards", beside)
+                        .entered();
+                    host_pushforwards(&rows, &addresses, seed, beside)
+                }),
+        );
+    }
+
+    fn track(&self, job: IoResult<JoinHandle<EarlyPushforwardResult<F>>>) {
+        let entry = match job {
+            Ok(handle) => EarlyJob::Running(handle),
+            Err(error) => EarlyJob::Failed(
+                SumcheckKernelError::ComputeBackend {
+                    backend: "host",
+                    message: format!("failed to spawn bytecode-pushforwards thread: {error}"),
+                }
+                .into(),
+            ),
+        };
+        self.push_job(entry);
+    }
+
+    fn push_job(&self, entry: EarlyJob<F>) {
+        self.running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(entry);
+    }
+
+    pub(crate) fn covers_domain(
+        &self,
+        rows: &Arc<ConstantSuffix<InstructionCycleRow>>,
+        addresses: usize,
+    ) -> bool {
+        Arc::ptr_eq(&self.rows, rows)
+            && self
+                .addresses
+                .get()
+                .copied()
+                .flatten()
+                .is_some_and(|bound| bound <= addresses)
+    }
+
+    pub(crate) fn finish(&self) -> EarlyPushforwardResult<F> {
+        self.signal_waiters(WaitState::Urgent);
+        let running =
+            std::mem::take(&mut *self.running.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut combined: Option<EarlyPushforwardValues<F>> = None;
+        let mut first_error: Option<KernelError<F>> = None;
+        let mut panic_payload: Option<Box<dyn Any + Send>> = None;
+        for job in running {
+            let outcome = match job {
+                EarlyJob::Running(handle) => match handle.join() {
+                    Ok(result) => result,
+                    Err(payload) => {
+                        if panic_payload.is_none() {
+                            panic_payload = Some(payload);
+                        }
+                        continue;
+                    }
+                },
+                EarlyJob::Failed(error) => Err(error),
+            };
+            match outcome {
+                Ok(Some(values)) => match &mut combined {
+                    Some(all) => {
+                        all.base.extend(values.base);
+                        all.weighted.extend(values.weighted);
+                    }
+                    None => combined = Some(values),
+                },
+                Ok(None) => {}
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
+        }
+        if let Some(payload) = panic_payload {
+            std::panic::resume_unwind(payload);
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        Ok(combined)
+    }
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+impl<F: JoltField> Drop for EarlyPushforwards<F> {
+    fn drop(&mut self) {
+        self.signal_waiters(WaitState::Cancelled);
+        let mut panic_payload: Option<Box<dyn Any + Send>> = None;
+        for job in std::mem::take(
+            self.running
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner),
+        ) {
+            if let EarlyJob::Running(handle) = job {
+                if let Err(payload) = handle.join() {
+                    if panic_payload.is_none() {
+                        panic_payload = Some(payload);
+                    }
+                }
+            }
+        }
+        if let Some(payload) = panic_payload {
+            if !std::thread::panicking() {
+                std::panic::resume_unwind(payload);
+            }
+        }
+    }
+}
+
+/// Skip large speculative tables; `covers_domain` can still use the recorded PC bound.
+#[cfg(all(feature = "metal", target_os = "macos"))]
+const EARLY_HOST_MAX_ADDRESSES: usize = 1 << 22;
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+fn host_pushforwards<F: JoltField>(
+    rows: &ConstantSuffix<InstructionCycleRow>,
+    addresses: &OnceLock<Option<usize>>,
+    seed: BytecodePushforwardSeed<F>,
+    beside: bool,
+) -> EarlyPushforwardResult<F> {
+    let representatives = rows.representatives();
+    let Some(addresses) = *addresses.get_or_init(|| {
+        let pc = InstructionCycleRow::bytecode_pc;
+        #[cfg(feature = "parallel")]
+        let last = representatives.par_iter().map(pc).max()?;
+        #[cfg(not(feature = "parallel"))]
+        let last = representatives.iter().map(pc).max()?;
+        Some(last.checked_add(1)?.next_power_of_two())
+    }) else {
+        return Ok(None);
+    };
+    if addresses > EARLY_HOST_MAX_ADDRESSES {
+        return Ok(None);
+    }
+    let pushforwards = || {
+        stage_pushforwards(
+            &seed.base,
+            &seed.weighted,
+            |cycle| Ok(representatives[cycle]),
+            rows.prefix_len(),
+            addresses,
+            InstructionCycleRow::bytecode_pc,
+            InstructionCycleRow::fused_inc::<F>,
+        )
+    };
+    let mut values = if beside {
+        run_in_head_start_pool(HeadStartQos::Default, pushforwards)
+    } else {
+        pushforwards()
+    }?
+    .into_iter();
+    let BytecodePushforwardSeed { base, weighted } = seed;
+    Ok(Some(EarlyPushforwardValues {
+        base: base.into_iter().zip(values.by_ref()).collect(),
+        weighted: weighted.into_iter().zip(values).collect(),
+    }))
+}
+
+fn stage_pushforwards_reusing<F: JoltField, R>(
+    early: Option<EarlyPushforwardValues<F>>,
+    (base_points, weighted_points): (&[Vec<F>], &[Vec<F>]),
+    row_at: impl Fn(usize) -> Result<R, WitnessError> + Sync,
+    prefix_len: usize,
+    addresses: usize,
+    pc: impl Fn(&R) -> usize + Sync,
+    row_weight: impl Fn(&R) -> F + Sync,
+) -> Result<Vec<Vec<F>>, WitnessError> {
+    let lookup = |known: Option<&[(Vec<F>, Vec<F>)]>, points: &[Vec<F>]| -> Vec<Option<Vec<F>>> {
+        points
+            .iter()
+            .map(|point| {
+                let (_, values) = known?
+                    .iter()
+                    .find(|(k, v)| k == point && v.len() <= addresses)?;
+                let mut v = values.clone();
+                v.resize(addresses, F::zero());
+                Some(v)
+            })
+            .collect()
+    };
+    let base_hits = lookup(early.as_ref().map(|e| e.base.as_slice()), base_points);
+    let weighted_hits = lookup(
+        early.as_ref().map(|e| e.weighted.as_slice()),
+        weighted_points,
+    );
+    let _span = tracing::info_span!(
+        "BytecodeReadRaf::pushforwards",
+        reused = base_hits.iter().chain(&weighted_hits).flatten().count(),
+        points = base_hits.len() + weighted_hits.len()
+    )
+    .entered();
+    let missing = |points: &[Vec<F>], hits: &[Option<Vec<F>>]| -> Vec<Vec<F>> {
+        points
+            .iter()
+            .zip(hits)
+            .filter(|(_, h)| h.is_none())
+            .map(|(p, _)| p.clone())
+            .collect()
+    };
+    let mut computed = stage_pushforwards(
+        &missing(base_points, &base_hits),
+        &missing(weighted_points, &weighted_hits),
+        row_at,
+        prefix_len,
+        addresses,
+        pc,
+        row_weight,
+    )?
+    .into_iter();
+    Ok(base_hits
+        .into_iter()
+        .chain(weighted_hits)
+        .filter_map(|hit| hit.or_else(|| computed.next()))
+        .collect())
+}
 
 /// `row_at` serves the cycles up to `prefix_len`, whose row every later cycle
 /// of the domain repeats.
@@ -154,108 +503,6 @@ fn stage_pushforwards<F: JoltField, R>(
     const TILE_ADDRESSES: usize = 1024;
     const BATCH_ROWS: usize = 1 << 18;
     const FRAGMENT_ROWS: usize = 4096;
-
-    // Small domains avoid routing overhead. Their direct accumulators share a
-    // fixed per-call budget, so adding Rayon workers cannot multiply scratch
-    // without bound even when the whole domain fits in one direct tile.
-    const DIRECT_ADDRESSES: usize = 1 << 16;
-    const SCRATCH_BYTES: usize = 256 << 20;
-    let scratch_per_job = num_stages
-        .saturating_mul(addresses)
-        .saturating_mul(std::mem::size_of::<F>())
-        .saturating_mul(2)
-        .saturating_add(addresses)
-        .saturating_add(addresses.min(in_len) * std::mem::size_of::<usize>())
-        .saturating_add(
-            num_stages
-                .saturating_mul(2)
-                .saturating_mul(std::mem::size_of::<Vec<F>>()),
-        );
-    if addresses <= DIRECT_ADDRESSES && scratch_per_job <= SCRATCH_BYTES {
-        struct Tile<F> {
-            partial: Vec<Vec<F>>,
-            inner: Vec<Vec<F>>,
-            seen: Vec<bool>,
-            touched: Vec<usize>,
-        }
-        let tile = || Tile {
-            partial: (0..num_stages)
-                .map(|_| vec![F::zero(); addresses])
-                .collect(),
-            inner: (0..num_stages)
-                .map(|_| vec![F::zero(); addresses])
-                .collect(),
-            seen: vec![false; addresses],
-            touched: Vec::with_capacity(addresses.min(in_len)),
-        };
-        let accumulate = |mut tile: Tile<F>, hi: usize| -> Result<Tile<F>, WitnessError> {
-            for address in tile.touched.drain(..) {
-                for inner in &mut tile.inner {
-                    inner[address] = F::zero();
-                }
-                tile.seen[address] = false;
-            }
-            for lo in 0..in_len.min(prefix_len - hi * in_len) {
-                let row = row_at(hi * in_len + lo)?;
-                let address = pc(&row);
-                if !tile.seen[address] {
-                    tile.seen[address] = true;
-                    tile.touched.push(address);
-                }
-                let (base, weighted) = tile.inner.split_at_mut(base_stages);
-                for (inner, eq) in base.iter_mut().zip(&e_lo[..base_stages]) {
-                    inner[address] += eq[lo];
-                }
-                if !weighted.is_empty() {
-                    let weight = row_weight(&row);
-                    for (inner, eq) in weighted.iter_mut().zip(&e_lo[base_stages..]) {
-                        inner[address] += eq[lo] * weight;
-                    }
-                }
-            }
-            for &address in &tile.touched {
-                for ((partial, inner), eq) in tile.partial.iter_mut().zip(&tile.inner).zip(&e_hi) {
-                    partial[address] += inner[address] * eq[hi];
-                }
-            }
-            Ok(tile)
-        };
-        #[cfg(feature = "parallel")]
-        {
-            let merge = |mut left: Vec<Vec<F>>, right: Vec<Vec<F>>| {
-                for (left, right) in left.iter_mut().zip(right) {
-                    for (left, right) in left.iter_mut().zip(right) {
-                        *left += right;
-                    }
-                }
-                left
-            };
-            let out_len = prefix_len.div_ceil(in_len);
-            let jobs = rayon::current_num_threads()
-                .min(out_len.max(1))
-                .min(SCRATCH_BYTES / scratch_per_job);
-            let chunk = out_len.div_ceil(jobs).max(1);
-            return finish(
-                (0..out_len)
-                    .into_par_iter()
-                    .step_by(chunk)
-                    .map(|start| {
-                        (start..(start + chunk).min(out_len))
-                            .try_fold(tile(), accumulate)
-                            .map(|tile| tile.partial)
-                    })
-                    .try_reduce_with(|left, right| Ok(merge(left, right)))
-                    .transpose()?
-                    .unwrap_or_else(|| tile().partial),
-            );
-        }
-        #[cfg(not(feature = "parallel"))]
-        return finish(
-            (0..prefix_len.div_ceil(in_len))
-                .try_fold(tile(), accumulate)?
-                .partial,
-        );
-    }
 
     struct RoutedRow<F> {
         cycle: usize,
@@ -406,10 +653,34 @@ impl<F: JoltField> PrepareKernel<F, BytecodeReadRafAddressPhase<F>>
         let rows = InstructionCycleRow::shared_for_next_consumer(session, witness, cycles)?;
         let representatives = rows.representatives();
         let push_pc = InstructionCycleRow::bytecode_pc;
-        if representatives.iter().any(|row| push_pc(row) >= addresses) {
-            return Err(KernelError::InvariantViolation {
-                reason: "bytecode index outside the padded bytecode domain",
-            });
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        let early_handle = session.take::<Arc<EarlyPushforwards<F>>>();
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        let early = early_handle
+            .as_ref()
+            .map(|early| early.finish())
+            .transpose()?
+            .flatten();
+        #[cfg(not(all(feature = "metal", target_os = "macos")))]
+        let early = None;
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        let domain_verified = early_handle
+            .as_ref()
+            .is_some_and(|early| early.covers_domain(&rows, addresses));
+        #[cfg(not(all(feature = "metal", target_os = "macos")))]
+        let domain_verified = false;
+        if !domain_verified {
+            #[cfg(feature = "parallel")]
+            let out_of_domain = representatives
+                .par_iter()
+                .any(|row| push_pc(row) >= addresses);
+            #[cfg(not(feature = "parallel"))]
+            let out_of_domain = representatives.iter().any(|row| push_pc(row) >= addresses);
+            if out_of_domain {
+                return Err(KernelError::InvariantViolation {
+                    reason: "bytecode index outside the padded bytecode domain",
+                });
+            }
         }
         #[cfg(not(feature = "akita"))]
         let row_weight = |_: &InstructionCycleRow| F::one();
@@ -422,6 +693,7 @@ impl<F: JoltField> PrepareKernel<F, BytecodeReadRafAddressPhase<F>>
             rows.prefix_len(),
             push_pc,
             row_weight,
+            early,
         )?))
     }
 }
@@ -437,6 +709,7 @@ impl<F: JoltField> AddressKernel<F> {
         prefix_len: usize,
         pc: impl Fn(&R) -> usize + Sync,
         row_weight: impl Fn(&R) -> F + Sync,
+        early: Option<EarlyPushforwardValues<F>>,
     ) -> Result<Self, KernelError<F>> {
         let relation = inputs.relation;
         let dimensions = relation.dimensions();
@@ -547,9 +820,9 @@ impl<F: JoltField> AddressKernel<F> {
         #[cfg(not(feature = "field-inline"))]
         let walk_points: &[Vec<F>] = stage_cycle_points;
         #[cfg_attr(not(feature = "field-inline"), expect(unused_mut))]
-        let mut pushforwards = stage_pushforwards(
-            walk_points,
-            fused_cycle_points,
+        let mut pushforwards = stage_pushforwards_reusing(
+            early,
+            (walk_points, fused_cycle_points),
             &row_at,
             prefix_len,
             addresses,
@@ -675,6 +948,9 @@ impl<F: JoltField> FieldInlineAddressLegs<F> {
     }
 }
 
+#[cfg(all(feature = "metal", target_os = "macos"))]
+const DIRECT_PUSHFORWARD_ADDRESSES: usize = 1 << 16;
+
 #[derive(Clone, Copy)]
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 enum StageVal {
@@ -767,7 +1043,7 @@ impl<F: JoltField> AddressKernel<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for AddressKernel<F> {
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for AddressKernel<F> {
     fn num_rounds(&self) -> usize {
         self.progress.total()
     }
@@ -777,7 +1053,7 @@ impl<F: JoltField> ProveRounds<F> for AddressKernel<F> {
         bind: Option<F>,
         _round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
             self.bind(challenge);
         }
@@ -792,7 +1068,7 @@ impl<F: JoltField> ProveRounds<F> for AddressKernel<F> {
         Ok(round_poly_from_skipped_evals(&evals, previous_claim))
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
         self.bind(bind);
         Ok(())
     }
@@ -943,8 +1219,20 @@ impl<F: JoltField> PrepareKernel<F, BytecodeReadRafCycle<F>> for OptimizedByteco
         inputs: ProverInputs<'_, F, BytecodeReadRafCycle<F>>,
     ) -> Result<Box<dyn SumcheckKernel<F, Relation = BytecodeReadRafCycle<F>>>, KernelError<F>>
     {
+        Self::cycle_kernel(session, witness, inputs, None)
+            .map(|kernel| Box::new(kernel) as Box<dyn SumcheckKernel<F, Relation = _>>)
+    }
+}
+
+impl OptimizedBytecodeReadRafCycle {
+    fn cycle_kernel<F: JoltField>(
+        session: &mut ProofSession,
+        witness: &dyn JoltWitnessPlane<F>,
+        inputs: ProverInputs<'_, F, BytecodeReadRafCycle<F>>,
+        explicit: Option<usize>,
+    ) -> Result<CycleKernel<F>, KernelError<F>> {
         let cycles = 1usize << inputs.relation.dimensions().log_t();
-        Ok(Box::new(CycleKernel::new(
+        CycleKernel::with_explicit_coefficients(
             &inputs,
             |chunk_eqs, selectors| {
                 let rows = InstructionCycleRow::shared(session, witness, cycles)?;
@@ -964,7 +1252,8 @@ impl<F: JoltField> PrepareKernel<F, BytecodeReadRafCycle<F>> for OptimizedByteco
                     ),
                 }))
             },
-        )?))
+            explicit,
+        )
     }
 }
 
@@ -1025,6 +1314,18 @@ impl<F: JoltField> CycleKernel<F> {
         inputs: &ProverInputs<'_, F, BytecodeReadRafCycle<F>>,
         rows: impl FnOnce(Vec<Vec<F>>, Vec<RaChunkSelector>) -> Result<CycleRows<F>, KernelError<F>>,
     ) -> Result<Self, KernelError<F>> {
+        Self::with_explicit_coefficients(inputs, rows, None)
+    }
+
+    /// [`Self::new`] with the coefficient tables explicit over the first
+    /// `explicit` cycles instead of the rows' own prefix. The rounds read the
+    /// tables by pair row over the rows' prefix, so a caller passing a
+    /// shorter one must extend them before the kernel proves a round.
+    fn with_explicit_coefficients(
+        inputs: &ProverInputs<'_, F, BytecodeReadRafCycle<F>>,
+        rows: impl FnOnce(Vec<Vec<F>>, Vec<RaChunkSelector>) -> Result<CycleRows<F>, KernelError<F>>,
+        explicit: Option<usize>,
+    ) -> Result<Self, KernelError<F>> {
         let relation = inputs.relation;
         let dimensions = relation.dimensions();
         let r_address = relation.r_address();
@@ -1049,7 +1350,7 @@ impl<F: JoltField> CycleKernel<F> {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let rows = rows(chunk_eqs, selectors)?;
-        let explicit_cycles = rows.explicit_cycles();
+        let explicit_cycles = explicit.unwrap_or_else(|| rows.explicit_cycles());
 
         // The combined coefficient table: every non-RA factor of the summand is linear
         // in one cycle table, so   C(j) = Σ_s (γ^s·val_s + raf_s·int_r)·eq_s(j) +
@@ -1287,6 +1588,18 @@ struct CycleKernel<F: JoltField> {
     output_openings: Vec<JoltOpeningId>,
 }
 impl<F: JoltField> CycleKernel<F> {
+    fn suffix_endpoints(&self, first_pair: usize, ra_tail: &[F]) -> (F, F) {
+        let (lo, hi) = self.combined.suffix_pair_sums(first_pair);
+        #[cfg(feature = "akita")]
+        let (lo, hi) = {
+            let (fused_lo, fused_hi) = self.fused_combined.suffix_pair_sums(first_pair);
+            let inc = self.rows.fused_inc_tail();
+            (lo + inc * fused_lo, hi + inc * fused_hi)
+        };
+        let ra = ra_tail.iter().copied().product::<F>();
+        (lo * ra, hi * ra)
+    }
+
     fn bind(&mut self, challenge: F) -> Result<(), WitnessError> {
         self.combined.bind(challenge);
         #[cfg(feature = "akita")]
@@ -1521,7 +1834,7 @@ impl<F: JoltField> CycleKernel<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for CycleKernel<F> {
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for CycleKernel<F> {
     fn num_rounds(&self) -> usize {
         self.progress.total()
     }
@@ -1531,7 +1844,7 @@ impl<F: JoltField> ProveRounds<F> for CycleKernel<F> {
         bind: Option<F>,
         _round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
             self.bind(challenge).map_err(rows_unavailable)?;
         }
@@ -1562,16 +1875,8 @@ impl<F: JoltField> ProveRounds<F> for CycleKernel<F> {
             ),
         };
 
-        let (tail_lo, tail_hi) = self.combined.suffix_pair_sums(half);
-        #[cfg(feature = "akita")]
-        let (tail_lo, tail_hi) = {
-            let (fused_lo, fused_hi) = self.fused_combined.suffix_pair_sums(half);
-            let inc = self.rows.fused_inc_tail();
-            (tail_lo + inc * fused_lo, tail_hi + inc * fused_hi)
-        };
-        let ra_tail: F = ra_tail.iter().copied().product();
-        let tail_lo = tail_lo * ra_tail;
-        let tail_step = (tail_hi * ra_tail) - tail_lo;
+        let (tail_lo, tail_hi) = self.suffix_endpoints(half, ra_tail);
+        let tail_step = tail_hi - tail_lo;
         for (slot, value) in evals.iter_mut().enumerate() {
             let t = if slot == 0 { 0 } else { slot + 1 };
             *value += tail_lo + F::from_u64(t as u64) * tail_step;
@@ -1579,8 +1884,8 @@ impl<F: JoltField> ProveRounds<F> for CycleKernel<F> {
         Ok(round_poly_from_skipped_evals(&evals, previous_claim))
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
-        self.bind(bind).map_err(rows_unavailable)
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
+        Ok(self.bind(bind).map_err(rows_unavailable)?)
     }
 }
 

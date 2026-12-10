@@ -519,12 +519,18 @@ impl<F: JoltField, S: ChunkIndexSource> LazyFoldedRa<F, S> {
             }
             Self::Prefix { mut values, tail } => {
                 #[cfg(feature = "parallel")]
-                values
-                    .par_iter_mut()
-                    .zip(&tail)
-                    .for_each(|(values, &tail)| {
+                if values.first().is_some_and(|v| v.len() >= 1 << 10) {
+                    values
+                        .par_iter_mut()
+                        .zip(&tail)
+                        .for_each(|(values, &tail)| {
+                            let _ = bind_prefix_in_place(values, challenge, tail);
+                        });
+                } else {
+                    for (values, &tail) in values.iter_mut().zip(&tail) {
                         let _ = bind_prefix_in_place(values, challenge, tail);
-                    });
+                    }
+                }
                 #[cfg(not(feature = "parallel"))]
                 for (values, &tail) in values.iter_mut().zip(&tail) {
                     let _ = bind_prefix_in_place(values, challenge, tail);

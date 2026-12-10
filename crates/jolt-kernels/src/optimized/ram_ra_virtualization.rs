@@ -34,11 +34,11 @@ use jolt_verifier::stages::relations::{
 use jolt_verifier::stages::stage6b::ram_ra_virtualization::RamRaVirtualization;
 use jolt_witness::JoltWitnessPlane;
 
-use super::lazy_ra::{ChunkIndexSource, LazyFoldedRa};
+use super::lazy_ra::{ChunkIndexSource, LazyFoldedRa, PairedBranchTables};
 use super::ram_trace::{RamAddresses, SharedRamAddresses, NO_ACCESS};
 use super::support::{
-    accumulate_product_grid, pin_derived_term, product_grid_scratch_len, GruenRoundMessage,
-    RoundProgress, MAX_GRID_FACTORS,
+    accumulate_product_grid, fold_out_in_prefix, pin_derived_term, product_grid_scratch_len,
+    GruenRoundMessage, RoundProgress, MAX_GRID_FACTORS,
 };
 use super::OptimizedBackend;
 use crate::reference::views::eq_table;
@@ -152,6 +152,15 @@ struct RamAddressChunks {
     committed_chunk_bits: usize,
 }
 
+impl RamAddressChunks {
+    #[inline]
+    fn chunk(&self, address: u32, factor: usize) -> usize {
+        let shift = (self.num_committed - 1 - factor) * self.committed_chunk_bits;
+        let mask = (1u64 << self.committed_chunk_bits) - 1;
+        ((u64::from(address) >> shift) & mask) as usize
+    }
+}
+
 impl ChunkIndexSource for RamAddressChunks {
     fn gather_pairs<F: JoltField>(
         &self,
@@ -160,12 +169,77 @@ impl ChunkIndexSource for RamAddressChunks {
         row: usize,
         out: &mut [(F, F)],
     ) {
+        let prefix = self.addresses.prefix();
+        let prefix_len = prefix.len();
         let start = 2 * row * width;
-        // Every committed selector vanishes on a no-access cycle.
-        if self.addresses.no_access_in(start..start + 2 * width) {
-            out.fill((F::zero(), F::zero()));
-        } else {
-            super::lazy_ra::gather_pairs_by_index(self, tables, width, row, out);
+        out.fill((F::zero(), F::zero()));
+        if start >= prefix_len {
+            return;
+        }
+        if width == 1 {
+            let a0 = prefix[start];
+            let a1 = prefix.get(start + 1).copied().unwrap_or(NO_ACCESS);
+            if a0 != NO_ACCESS || a1 != NO_ACCESS {
+                for (i, (slot, table)) in out.iter_mut().zip(tables).enumerate() {
+                    if a0 != NO_ACCESS {
+                        slot.0 = table[self.chunk(a0, i)];
+                    }
+                    if a1 != NO_ACCESS {
+                        slot.1 = table[self.chunk(a1, i)];
+                    }
+                }
+            }
+            return;
+        }
+        for (side, slice_start) in [(0usize, start), (1, start + width)] {
+            if slice_start >= prefix_len {
+                continue;
+            }
+            for (offset, &addr) in prefix[slice_start..(slice_start + width).min(prefix_len)]
+                .iter()
+                .enumerate()
+            {
+                if addr == NO_ACCESS {
+                    continue;
+                }
+                for (i, (slot, table)) in out.iter_mut().zip(tables).enumerate() {
+                    let val = table[offset * (table.len() / width) + self.chunk(addr, i)];
+                    if side == 0 {
+                        slot.0 += val;
+                    } else {
+                        slot.1 += val;
+                    }
+                }
+            }
+        }
+    }
+
+    fn gather_values<F: JoltField>(
+        &self,
+        tables: &[Vec<F>],
+        width: usize,
+        row: usize,
+        out: &mut [&mut [F]],
+        output_row: usize,
+    ) {
+        for column in out.iter_mut() {
+            column[output_row] = F::zero();
+        }
+        let prefix = self.addresses.prefix();
+        let start = row * width;
+        if start >= prefix.len() {
+            return;
+        }
+        for (offset, &addr) in prefix[start..(start + width).min(prefix.len())]
+            .iter()
+            .enumerate()
+        {
+            if addr == NO_ACCESS {
+                continue;
+            }
+            for (i, (column, table)) in out.iter_mut().zip(tables).enumerate() {
+                column[output_row] += table[offset * (table.len() / width) + self.chunk(addr, i)];
+            }
         }
     }
 
@@ -182,14 +256,33 @@ impl ChunkIndexSource for RamAddressChunks {
     }
 
     #[inline]
+    fn visit_paired_branches<F: JoltField, const BRANCHES: usize>(
+        &self,
+        tables: &PairedBranchTables<F>,
+        start: usize,
+        visit: impl FnMut(usize, F),
+    ) {
+        if self.committed_chunk_bits == 4 && self.num_committed <= 8 && BRANCHES <= 32 {
+            let prefix = self.addresses.prefix();
+            let slice = if start < prefix.len() {
+                let end = (start + BRANCHES).min(prefix.len());
+                &prefix[start..end]
+            } else {
+                &[]
+            };
+            tables.visit_sparse_four_bit_u32::<BRANCHES>(slice, NO_ACCESS, visit);
+        } else {
+            tables.visit_indexed(self, 0..tables.columns(), start, BRANCHES / 2, visit);
+        }
+    }
+
+    #[inline]
     fn index(&self, i: usize, j: usize) -> Option<usize> {
         let address = self.addresses[j];
         if address == NO_ACCESS {
             return None;
         }
-        let shift = (self.num_committed - 1 - i) * self.committed_chunk_bits;
-        let mask = (1u128 << self.committed_chunk_bits) - 1;
-        Some(((u128::from(address) >> shift) & mask) as usize)
+        Some(self.chunk(address, i))
     }
 }
 
@@ -245,92 +338,177 @@ impl<F: JoltField> RamRaVirtualizationKernel<F> {
         struct Scratch<F: JoltField> {
             lanes: Vec<F::Accumulator>,
             zero_side_sums: [F::Accumulator; 2],
+            const_sum: F::Accumulator,
             pairs: Vec<(F, F)>,
             evals: Vec<F>,
             steps: Vec<F>,
             grid: Vec<F>,
         }
 
-        let block_lanes = self.gruen.par_fold_out_in_prefix(
-            prefix_pairs,
-            || Scratch {
-                lanes: vec![F::Accumulator::default(); num_committed],
-                zero_side_sums: [F::Accumulator::default(); 2],
-                pairs: vec![(F::zero(), F::zero()); num_committed],
-                evals: vec![F::zero(); num_committed],
-                steps: vec![F::zero(); num_committed],
-                grid: vec![F::zero(); product_grid_scratch_len(num_committed)],
-            },
-            |scratch, row, _x_in, e_in| {
-                folded_ra.lo_hi_all(row, &mut scratch.pairs);
-                let (lo, hi) = scratch.pairs[0];
-                // A zero linear factor annihilates every product-grid evaluation.
-                if lo.is_zero() && hi.is_zero() {
-                    return;
+        let make_scratch = |pairs_len: usize| Scratch {
+            lanes: vec![F::Accumulator::default(); num_committed],
+            zero_side_sums: [F::Accumulator::default(); 2],
+            const_sum: F::Accumulator::default(),
+            pairs: vec![(F::zero(), F::zero()); pairs_len],
+            evals: vec![F::zero(); num_committed],
+            steps: vec![F::zero(); num_committed],
+            grid: vec![F::zero(); product_grid_scratch_len(num_committed)],
+        };
+        let finalize = |_x_out: usize, e_out: F, mut scratch: Scratch<F>| {
+            for (sum, grid) in scratch.zero_side_sums.into_iter().zip(&zero_side_grids) {
+                let sum = sum.reduce();
+                for (lane, &coefficient) in scratch.lanes.iter_mut().zip(grid) {
+                    lane.fmadd(sum, coefficient);
                 }
-                let zero_side = if lo.is_zero()
-                    && scratch.pairs[1..].iter().all(|pair| pair.0.is_zero())
-                {
-                    Some(0)
-                } else if hi.is_zero() && scratch.pairs[1..].iter().all(|pair| pair.1.is_zero()) {
-                    Some(1)
-                } else {
-                    None
-                };
-                if let Some(side) = zero_side {
-                    let select = |&(lo, hi): &(F, F)| if side == 0 { hi } else { lo };
-                    let last = num_committed - 1;
-                    let product = scratch.pairs[..last]
-                        .iter()
-                        .fold(e_in, |product, pair| product * select(pair));
-                    scratch.zero_side_sums[side].fmadd(product, select(&scratch.pairs[last]));
-                    return;
+            }
+            let const_val = scratch.const_sum.reduce();
+            for lane in &mut scratch.lanes[..num_committed - 1] {
+                lane.add(const_val);
+            }
+            let mut out = vec![F::Accumulator::default(); num_committed];
+            for (out, lane) in out.iter_mut().zip(scratch.lanes) {
+                out.fmadd(e_out, lane.reduce());
+            }
+            out
+        };
+        let merge = |mut a: Vec<F::Accumulator>, b: Vec<F::Accumulator>| {
+            for (a, b) in a.iter_mut().zip(b) {
+                a.merge(b);
+            }
+            a
+        };
+
+        let block_lanes = if let LazyFoldedRa::Lazy {
+            tables,
+            width: 1,
+            factors: 1,
+            source,
+            ..
+        } = folded_ra
+        {
+            let prefix = source.addresses.prefix();
+            let last = num_committed - 1;
+            let accum_single = |target: &mut F::Accumulator, addr: u32, e_in: F| {
+                let mut prod = e_in;
+                for (i, table) in tables[..last].iter().enumerate() {
+                    prod *= table[source.chunk(addr, i)];
                 }
-                for ((&(lo, hi), eval), step) in scratch
-                    .pairs
-                    .iter()
-                    .zip(scratch.evals.iter_mut())
-                    .zip(scratch.steps.iter_mut())
-                {
-                    *eval = hi;
-                    *step = hi - lo;
-                }
-                scratch.evals[0] *= e_in;
-                scratch.steps[0] *= e_in;
-                accumulate_product_grid(
-                    &scratch.evals,
-                    &scratch.steps,
-                    &mut scratch.lanes,
-                    &mut scratch.grid,
-                );
-            },
-            |_x_out, e_out, mut scratch| {
-                for (sum, grid) in scratch.zero_side_sums.into_iter().zip(&zero_side_grids) {
-                    let sum = sum.reduce();
-                    for (lane, &coefficient) in scratch.lanes.iter_mut().zip(grid) {
-                        lane.fmadd(sum, coefficient);
+                target.fmadd(prod, tables[last][source.chunk(addr, last)]);
+            };
+            fold_out_in_prefix(
+                &self.gruen,
+                prefix_pairs,
+                || make_scratch(0),
+                |scratch, row, _x_in, e_in| {
+                    let start = 2 * row;
+                    let a0 = prefix[start];
+                    let a1 = prefix.get(start + 1).copied().unwrap_or(NO_ACCESS);
+                    if a0 == NO_ACCESS && a1 == NO_ACCESS {
+                        return;
                     }
-                }
-                let mut out = vec![F::Accumulator::default(); num_committed];
-                for (out, lane) in out.iter_mut().zip(scratch.lanes) {
-                    out.fmadd(e_out, lane.reduce());
-                }
-                out
-            },
-            |mut a, b| {
-                for (a, b) in a.iter_mut().zip(b) {
-                    a.merge(b);
-                }
-                a
-            },
-        );
+                    if a0 == NO_ACCESS {
+                        accum_single(&mut scratch.zero_side_sums[0], a1, e_in);
+                        return;
+                    }
+                    if a1 == NO_ACCESS {
+                        accum_single(&mut scratch.zero_side_sums[1], a0, e_in);
+                        return;
+                    }
+                    if a0 == a1 {
+                        accum_single(&mut scratch.const_sum, a0, e_in);
+                        return;
+                    }
+                    for (i, ((table, eval), step)) in tables
+                        .iter()
+                        .zip(scratch.evals.iter_mut())
+                        .zip(scratch.steps.iter_mut())
+                        .enumerate()
+                    {
+                        let lo = table[source.chunk(a0, i)];
+                        let hi = table[source.chunk(a1, i)];
+                        *eval = hi;
+                        *step = hi - lo;
+                    }
+                    scratch.evals[0] *= e_in;
+                    scratch.steps[0] *= e_in;
+                    accumulate_product_grid(
+                        &scratch.evals,
+                        &scratch.steps,
+                        &mut scratch.lanes,
+                        &mut scratch.grid,
+                    );
+                },
+                finalize,
+                merge,
+            )
+        } else {
+            fold_out_in_prefix(
+                &self.gruen,
+                prefix_pairs,
+                || make_scratch(num_committed),
+                |scratch, row, _x_in, e_in| {
+                    folded_ra.lo_hi_all(row, &mut scratch.pairs);
+                    let (lo, hi) = scratch.pairs[0];
+                    if lo.is_zero() && hi.is_zero() {
+                        return;
+                    }
+                    let zero_side = if lo.is_zero()
+                        && scratch.pairs[1..].iter().all(|pair| pair.0.is_zero())
+                    {
+                        Some(0)
+                    } else if hi.is_zero() && scratch.pairs[1..].iter().all(|pair| pair.1.is_zero())
+                    {
+                        Some(1)
+                    } else {
+                        None
+                    };
+                    if let Some(side) = zero_side {
+                        let select = |&(lo, hi): &(F, F)| if side == 0 { hi } else { lo };
+                        let last = num_committed - 1;
+                        let product = scratch.pairs[..last]
+                            .iter()
+                            .fold(e_in, |product, pair| product * select(pair));
+                        scratch.zero_side_sums[side].fmadd(product, select(&scratch.pairs[last]));
+                        return;
+                    }
+                    if lo == hi && scratch.pairs[1..].iter().all(|pair| pair.0 == pair.1) {
+                        let last = num_committed - 1;
+                        let product = scratch.pairs[..last]
+                            .iter()
+                            .fold(e_in, |product, pair| product * pair.0);
+                        scratch.const_sum.fmadd(product, scratch.pairs[last].0);
+                        return;
+                    }
+                    for ((&(lo, hi), eval), step) in scratch
+                        .pairs
+                        .iter()
+                        .zip(scratch.evals.iter_mut())
+                        .zip(scratch.steps.iter_mut())
+                    {
+                        *eval = hi;
+                        *step = hi - lo;
+                    }
+                    scratch.evals[0] *= e_in;
+                    scratch.steps[0] *= e_in;
+                    accumulate_product_grid(
+                        &scratch.evals,
+                        &scratch.steps,
+                        &mut scratch.lanes,
+                        &mut scratch.grid,
+                    );
+                },
+                finalize,
+                merge,
+            )
+        };
 
         let q_evals: Vec<F> = block_lanes.into_iter().map(|lane| lane.reduce()).collect();
         self.gruen
             .round()
             .ok_or_else(|| eq_round_error(round))?
             .checked_toom(&q_evals, previous_claim, round, || {
-                self.gruen.par_fold_out_in_prefix(
+                fold_out_in_prefix(
+                    &self.gruen,
                     prefix_pairs,
                     || {
                         (
@@ -366,7 +544,8 @@ impl<F: JoltField> RamRaVirtualizationKernel<F> {
             self.folded_ra.prefix_len().div_ceil(2)
         };
 
-        let mut q_evals = self.gruen.par_fold_out_in_prefix(
+        let mut q_evals = fold_out_in_prefix(
+            &self.gruen,
             prefix_pairs,
             || vec![F::zero(); points],
             |acc, row, _x_in, e_in| {
@@ -416,7 +595,7 @@ impl<F: JoltField> RamRaVirtualizationKernel<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for RamRaVirtualizationKernel<F> {
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for RamRaVirtualizationKernel<F> {
     fn num_rounds(&self) -> usize {
         self.progress.total()
     }
@@ -426,15 +605,15 @@ impl<F: JoltField> ProveRounds<F> for RamRaVirtualizationKernel<F> {
         bind: Option<F>,
         round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
             self.bind(challenge)?;
         }
-        self.message(round, previous_claim)
+        Ok(self.message(round, previous_claim)?)
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
-        self.bind(bind)
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
+        Ok(self.bind(bind)?)
     }
 }
 
@@ -838,6 +1017,44 @@ mod tests {
                 RamOp::Write { word: 5, post: 1 },
             ],
             439,
+        );
+    }
+
+    #[test]
+    fn parity_large_trace_exercises_fold_threshold_and_gather_pairs() {
+        let mut ops = vec![RamOp::None; 3072];
+        for (i, slot) in ops[..512].iter_mut().enumerate() {
+            let word = ((i / 2) % 256) as u64;
+            *slot = if i % 4 == 0 {
+                RamOp::Write {
+                    word,
+                    post: (i as u64) + 1,
+                }
+            } else {
+                RamOp::Read { word }
+            };
+        }
+        for (offset, slot) in ops[1536..3072].iter_mut().enumerate() {
+            let i = 1536 + offset;
+            if i % 3 != 0 {
+                let word = (((i * 73) ^ (i >> 2)) & 0x3fff) as u64;
+                *slot = if i % 5 == 0 {
+                    RamOp::Write {
+                        word,
+                        post: (i as u64) * 3 + 7,
+                    }
+                } else {
+                    RamOp::Read { word }
+                };
+            }
+        }
+        run_parity(
+            FixtureShape {
+                log_t: 12,
+                ram_k: 1 << 14,
+            },
+            ops,
+            479,
         );
     }
 }

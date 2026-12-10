@@ -456,7 +456,7 @@ impl<F: JoltField> BytecodeReadRafAddressKernel<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for BytecodeReadRafAddressKernel<F> {
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for BytecodeReadRafAddressKernel<F> {
     fn num_rounds(&self) -> usize {
         self.rounds
     }
@@ -466,7 +466,7 @@ impl<F: JoltField> ProveRounds<F> for BytecodeReadRafAddressKernel<F> {
         bind: Option<F>,
         round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
             self.bind(challenge);
         }
@@ -504,12 +504,13 @@ impl<F: JoltField> ProveRounds<F> for BytecodeReadRafAddressKernel<F> {
                 round,
                 expected: previous_claim,
                 actual: round_sum,
-            });
+            }
+            .into());
         }
         Ok(UnivariatePoly::from_evals(&evals))
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
         self.bind(bind);
         Ok(())
     }
@@ -814,7 +815,9 @@ impl<F: JoltField> ComposedBytecodeReadRafCycleKernel<F> {
 }
 
 #[cfg(feature = "field-inline")]
-impl<F: JoltField> ProveRounds<F> for ComposedBytecodeReadRafCycleKernel<F> {
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>>
+    for ComposedBytecodeReadRafCycleKernel<F>
+{
     fn num_rounds(&self) -> usize {
         self.rounds
     }
@@ -824,35 +827,41 @@ impl<F: JoltField> ProveRounds<F> for ComposedBytecodeReadRafCycleKernel<F> {
         bind: Option<F>,
         round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
             self.bind(challenge);
         }
         let half = self.coefficient.evals().len() / 2;
         let order = BindingOrder::LowToHigh;
-        sample_dense_round(half, self.degree, round, previous_claim, |y, point| {
-            #[cfg_attr(not(feature = "akita"), expect(unused_mut))]
-            let mut coefficient = self
-                .coefficient
-                .sumcheck_round_eval_with_order(y, point, order);
-            #[cfg(feature = "akita")]
-            {
-                coefficient += self
-                    .fused
+        Ok(sample_dense_round(
+            half,
+            self.degree,
+            round,
+            previous_claim,
+            |y, point| {
+                #[cfg_attr(not(feature = "akita"), expect(unused_mut))]
+                let mut coefficient = self
                     .coefficient
-                    .sumcheck_round_eval_with_order(y, point, order)
-                    * self
+                    .sumcheck_round_eval_with_order(y, point, order);
+                #[cfg(feature = "akita")]
+                {
+                    coefficient += self
                         .fused
-                        .values
-                        .sumcheck_round_eval_with_order(y, point, order);
-            }
-            Ok(self.bytecode_ra.iter().fold(coefficient, |product, table| {
-                product * table.sumcheck_round_eval_with_order(y, point, order)
-            }))
-        })
+                        .coefficient
+                        .sumcheck_round_eval_with_order(y, point, order)
+                        * self
+                            .fused
+                            .values
+                            .sumcheck_round_eval_with_order(y, point, order);
+                }
+                Ok(self.bytecode_ra.iter().fold(coefficient, |product, table| {
+                    product * table.sumcheck_round_eval_with_order(y, point, order)
+                }))
+            },
+        )?)
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
         self.bind(bind);
         Ok(())
     }

@@ -35,7 +35,10 @@ use jolt_witness::{JoltWitnessPlane, WitnessBundle, WitnessError};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
-use super::support::{pin_derived_term, BundleStore, GruenRoundMessage, RoundProgress};
+use super::support::{
+    fold_out_in_prefix_with_threshold, pin_derived_term, BundleStore, GruenRoundMessage,
+    RoundProgress,
+};
 use crate::{
     KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
 };
@@ -50,6 +53,28 @@ const LATE_PURGE_ROUNDS: usize = 8;
 
 #[cfg(feature = "parallel")]
 const MATERIALIZE_CHUNK: usize = 1 << 12;
+
+/// Below this pair count, dense sumcheck rounds run serially on the calling
+/// thread to avoid Rayon synchronization against concurrent head-start work.
+const SERIAL_DENSE_PAIR_CUTOFF: usize = 1 << 13;
+
+fn bind_prefix_serial_in_place<F: JoltField>(values: &mut Vec<F>, scalar: F, boundary: F) {
+    let n = values.len();
+    if n == 0 {
+        return;
+    }
+    let pairs = n / 2;
+    for k in 0..pairs {
+        let lo = values[2 * k];
+        let hi = values[2 * k + 1];
+        values[k] = scalar.mul_add(hi - lo, lo);
+    }
+    if !n.is_multiple_of(2) {
+        let lo = values[n - 1];
+        values[pairs] = scalar.mul_add(boundary - lo, lo);
+    }
+    values.truncate(n.div_ceil(2));
+}
 
 /// One cycle's ten operand/flag values as native scalars.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, WitnessBundle)]
@@ -93,7 +118,7 @@ impl InstructionInputRow {
     }
 
     #[inline]
-    fn field_values<F: JoltField>(&self) -> [F; NUM_TABLES] {
+    pub(crate) fn field_values<F: JoltField>(&self) -> [F; NUM_TABLES] {
         [
             self.is_rs1.to_field(),
             self.rs1_value.to_field(),
@@ -227,6 +252,43 @@ impl<F: JoltField> OptimizedInstructionInputKernel<F> {
         })
     }
 
+    /// The kernel resumed after a device ran `bound_rounds` rounds, passing
+    /// its already-bound split-eq state and the active prefix (`0..prefix_len`,
+    /// with implicit zero suffix) of all ten tables in output-claim order.
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn resume_dense_prefix(
+        gruen: GruenSplitEqPolynomial<F>,
+        gamma: F,
+        total_rounds: usize,
+        bound_rounds: usize,
+        prefix_len: usize,
+        tables: Vec<Vec<F>>,
+    ) -> Result<Self, KernelError<F>> {
+        let remaining = total_rounds.checked_sub(bound_rounds);
+        if tables.len() != NUM_TABLES
+            || remaining.is_none_or(|remaining| {
+                prefix_len > (1usize << remaining)
+                    || tables.iter().any(|table| table.len() != prefix_len)
+            })
+        {
+            return Err(KernelError::InvariantViolation {
+                reason: "instruction input dense handoff has the wrong shape",
+            });
+        }
+        let mut progress = RoundProgress::new(total_rounds);
+        for _ in 0..bound_rounds {
+            progress.advance();
+        }
+        Ok(Self {
+            prefix_len,
+            tail: [F::zero(); NUM_TABLES],
+            progress,
+            gamma,
+            state: InputState::Dense(tables),
+            gruen,
+        })
+    }
+
     /// Constant and leading coefficients of the native quadratic, with its
     /// endpoint at one when the equality factor cannot recover it.
     fn native_q_terms<const TERMS: usize>(
@@ -285,28 +347,26 @@ impl<F: JoltField> OptimizedInstructionInputKernel<F> {
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
         let pairs = self.prefix_len.div_ceil(2);
-        let coefficients = self.gruen.par_fold_out_in_prefix(
+        let threshold = SERIAL_DENSE_PAIR_CUTOFF + 1;
+        let coefficients = fold_out_in_prefix_with_threshold(
+            &self.gruen,
             pairs,
+            threshold,
             || [F::Accumulator::default(); 4],
             |lanes, row, _x_in, e_in| {
-                // Separate left/right lanes let gamma be applied once per
-                // block, rather than once per row or evaluation point.
                 let mut inner = [F::Accumulator::default(); 4];
                 for pair in 0..5 {
                     let (flag_0, flag_1) = pair_at(2 * pair, row);
                     let (value_0, value_1) = pair_at(2 * pair + 1, row);
-                    let flag_m = flag_1 - flag_0;
-                    let value_m = value_1 - value_0;
                     let offset = if pair < 2 { 0 } else { 2 };
                     inner[offset].fmadd(flag_0, value_0);
-                    inner[offset + 1].fmadd(flag_m, value_m);
+                    inner[offset + 1].fmadd(flag_1 - flag_0, value_1 - value_0);
                 }
                 for (lane, inner) in lanes.iter_mut().zip(inner) {
                     lane.fmadd(e_in, inner.reduce());
                 }
             },
-            |_x_out, e_out, lanes| {
-                let [left_0, left_2, right_0, right_2] = lanes;
+            |_x_out, e_out, [left_0, left_2, right_0, right_2]| {
                 [
                     e_out * (right_0.reduce() + self.gamma * left_0.reduce()),
                     e_out * (right_2.reduce() + self.gamma * left_2.reduce()),
@@ -324,10 +384,11 @@ impl<F: JoltField> OptimizedInstructionInputKernel<F> {
                 previous_claim,
                 round,
                 || {
-                    // Exceptional equality challenges require q(1) explicitly.
                     suffix
-                        + self.gruen.par_fold_out_in_prefix(
+                        + fold_out_in_prefix_with_threshold(
+                            &self.gruen,
                             pairs,
+                            threshold,
                             F::Accumulator::default,
                             |sum, row, _x_in, e_in| {
                                 let values = core::array::from_fn(|i| pair_at(i, row).1);
@@ -504,8 +565,14 @@ impl<F: JoltField> OptimizedInstructionInputKernel<F> {
                 }
             }
             InputState::Dense(tables) => {
-                for (table, tail) in tables.iter_mut().zip(self.tail) {
-                    let _ = bind_prefix_in_place(table, challenge, tail);
+                if self.prefix_len <= 2 * SERIAL_DENSE_PAIR_CUTOFF {
+                    for (table, tail) in tables.iter_mut().zip(self.tail) {
+                        bind_prefix_serial_in_place(table, challenge, tail);
+                    }
+                } else {
+                    for (table, tail) in tables.iter_mut().zip(self.tail) {
+                        let _ = bind_prefix_in_place(table, challenge, tail);
+                    }
                 }
                 if self.progress.bound() + 1 == LATE_PURGE_ROUNDS {
                     purge_retained_memory(self.progress.total());
@@ -534,7 +601,7 @@ impl<F: JoltField> OptimizedInstructionInputKernel<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for OptimizedInstructionInputKernel<F> {
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for OptimizedInstructionInputKernel<F> {
     fn num_rounds(&self) -> usize {
         self.progress.total()
     }
@@ -544,15 +611,15 @@ impl<F: JoltField> ProveRounds<F> for OptimizedInstructionInputKernel<F> {
         bind: Option<F>,
         round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
             self.bind(challenge)?;
         }
-        self.message(round, previous_claim)
+        Ok(self.message(round, previous_claim)?)
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
-        self.bind(bind)
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
+        Ok(self.bind(bind)?)
     }
 }
 
@@ -851,6 +918,132 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    #[cfg(all(feature = "akita", feature = "metal", target_os = "macos"))]
+    #[test]
+    fn serial_dense_cutoff_boundary_and_exceptional_q1() {
+        use super::{
+            bind_prefix_serial_in_place, operand_product, NUM_TABLES, SERIAL_DENSE_PAIR_CUTOFF,
+        };
+        use jolt_field::{One as _, Ring as _, Zero as _};
+        use jolt_poly::GruenSplitEqPolynomial;
+
+        type F = Prime128Offset6A23801F;
+        let eval_dense = |tables: &[Vec<F>], gruen: &GruenSplitEqPolynomial<F>, gamma: F| {
+            let (e_out, e_in) = (gruen.e_out_current(), gruen.e_in_current());
+            let mut out = [F::zero(); 3];
+            for pair in 0..tables[0].len().div_ceil(2) {
+                let w = e_out[pair / e_in.len()] * e_in[pair % e_in.len()];
+                let at_0 = core::array::from_fn(|t| tables[t][2 * pair]);
+                let at_1 = core::array::from_fn(|t| {
+                    tables[t].get(2 * pair + 1).copied().unwrap_or_else(F::zero)
+                });
+                let step = core::array::from_fn(|t| at_1[t] - at_0[t]);
+                out[0] += w * operand_product(&at_0, gamma);
+                out[1] += w * operand_product(&at_1, gamma);
+                out[2] += w * operand_product(&step, gamma);
+            }
+            out
+        };
+        for (prefix_len, exceptional, gamma) in [
+            (2 * SERIAL_DENSE_PAIR_CUTOFF - 1, true, -F::one()),
+            (2 * SERIAL_DENSE_PAIR_CUTOFF + 1, false, F::zero()),
+        ] {
+            let (total_rounds, bound_rounds) = (17usize, 2usize);
+            let r_product: Vec<F> = (0..total_rounds)
+                .map(|i| {
+                    if exceptional && i == total_rounds - 1 - bound_rounds {
+                        F::zero()
+                    } else {
+                        F::from_u64(31 + 17 * i as u64)
+                    }
+                })
+                .collect();
+            let mut gruen = GruenSplitEqPolynomial::new(&r_product, BindingOrder::LowToHigh);
+            for b in 0..bound_rounds {
+                gruen
+                    .round_mut()
+                    .unwrap()
+                    .bind(F::from_u64(5 + 3 * b as u64));
+            }
+            let mut tables: Vec<Vec<F>> = (0..NUM_TABLES)
+                .map(|t| {
+                    (0..prefix_len)
+                        .map(|i| {
+                            [
+                                F::zero(),
+                                F::one(),
+                                -F::one(),
+                                F::from_u64((i + t + 3) as u64),
+                            ][(i + t) % 4]
+                        })
+                        .collect()
+                })
+                .collect();
+            let mut kernel = OptimizedInstructionInputKernel::resume_dense_prefix(
+                gruen.clone(),
+                gamma,
+                total_rounds,
+                bound_rounds,
+                prefix_len,
+                tables.clone(),
+            )
+            .unwrap();
+            let challenges = [F::zero(), F::one(), -F::one(), F::from_u64(97)];
+            let desc0 = eval_dense(&tables, &gruen, gamma);
+            let (l0, l1) = gruen.round().unwrap().linear_evals();
+            let mut claim = l0 * desc0[0] + l1 * desc0[1];
+            for step in 0..(total_rounds - bound_rounds) {
+                let bind = step
+                    .checked_sub(1)
+                    .map(|s| challenges[s % challenges.len()]);
+                if let Some(c) = bind {
+                    gruen.round_mut().unwrap().bind(c);
+                    for t in &mut tables {
+                        bind_prefix_serial_in_place(t, c, F::zero());
+                    }
+                }
+                let desc = eval_dense(&tables, &gruen, gamma);
+                let expected = gruen
+                    .round()
+                    .unwrap()
+                    .gruen_poly_deg_3(desc[0], desc[2], claim, || desc[1])
+                    .unwrap();
+                assert_eq!(
+                    kernel
+                        .prove_round(bind, bound_rounds + step, claim)
+                        .unwrap()
+                        .coefficients(),
+                    expected.coefficients()
+                );
+                claim = expected.evaluate(challenges[step % challenges.len()]);
+            }
+            let last_c = challenges[(total_rounds - bound_rounds - 1) % challenges.len()];
+            kernel.finish_rounds(last_c).unwrap();
+            let o = kernel
+                .output_claims(&InstructionInputInputClaims {
+                    right_instruction_input: F::zero(),
+                    left_instruction_input: F::zero(),
+                })
+                .unwrap();
+            let got = [
+                o.left_operand_is_rs1,
+                o.rs1_value,
+                o.left_operand_is_pc,
+                o.unexpanded_pc,
+                o.right_operand_is_rs2,
+                o.rs2_value,
+                o.right_operand_is_imm,
+                o.imm,
+                o.right_operand_is_rd_write_value,
+                o.rd_write_value,
+            ];
+            for (t, val) in got.into_iter().enumerate() {
+                let hi = tables[t].get(1).copied().unwrap_or_else(F::zero);
+                assert_eq!(val, tables[t][0] + last_c * (hi - tables[t][0]));
             }
         }
     }

@@ -32,6 +32,8 @@ use jolt_claims::protocols::jolt::geometry::spartan::{
 };
 use jolt_claims::protocols::jolt::{JoltDerivedId, SpartanProductVirtualizationPublic};
 use jolt_claims::{InputClaims as _, NoChallenges, OutputClaims as _};
+use std::sync::Arc;
+
 use jolt_field::signed::{S128, S192, S256};
 use jolt_field::{Accumulator as _, JoltField, WithAccumulator};
 use jolt_poly::lagrange::{
@@ -50,7 +52,8 @@ use jolt_verifier::stages::stage2::product_uniskip::ProductUniskip;
 #[cfg(feature = "field-inline")]
 use jolt_witness::field_inline::FieldInlineSpartanRow;
 use jolt_witness::witnesses::{
-    InstructionFlag, LeftInstructionInput, LookupOutput, NextIsNoop, OpFlag, RightInstructionInput,
+    InstructionFlag, LeftInstructionInput, LeftLookupOperand, LookupOutput, NextIsNoop, OpFlag,
+    RightInstructionInput, RightLookupOperand,
 };
 use jolt_witness::{JoltWitnessPlane, WitnessBundle, WitnessError};
 #[cfg(feature = "parallel")]
@@ -59,6 +62,9 @@ use rayon::prelude::*;
 use super::prefix_product::PrefixColumn;
 #[cfg(feature = "field-inline")]
 use super::spartan_outer::{FieldInlineRowCursor, FieldSpartanCarry};
+#[cfg(feature = "metal")]
+use super::stage2_openings::Stage2OpeningValues;
+use super::stage2_openings::Stage2Openings;
 #[cfg(feature = "field-inline")]
 use super::support::map_reduce_chunks;
 use super::support::{
@@ -100,6 +106,22 @@ pub struct SpartanProductRow {
     pub next_is_noop: NextIsNoop,
     #[opening(OpFlags(CircuitFlags::VirtualInstruction))]
     pub virtual_instruction: OpFlag,
+    /// The lookup operands are not product-lane columns: they ride the same
+    /// row extraction for a backend that builds stage 2's other tables from
+    /// this pass ([`ProductRowObserver`]).
+    #[opening(LeftLookupOperand)]
+    pub left_lookup_operand: LeftLookupOperand,
+    #[opening(RightLookupOperand)]
+    pub right_lookup_operand: RightLookupOperand,
+}
+
+pub(crate) trait ProductRowObserver: Sync {
+    /// A cycle before the trace's constant suffix. Called once per cycle,
+    /// from the pass's worker threads.
+    fn row(&self, cycle: usize, row: &SpartanProductRow);
+
+    /// The row every cycle from `start` on repeats.
+    fn suffix(&self, start: usize, row: &SpartanProductRow);
 }
 
 impl SpartanProductRow {
@@ -140,7 +162,7 @@ impl SpartanProductRow {
 
     /// Lane 3's right factor, `NextIsNoop − IsNoop`.
     #[inline]
-    fn noop_step(&self) -> i64 {
+    pub(crate) fn noop_step(&self) -> i64 {
         i64::from(self.next_is_noop.0) - i64::from(self.is_noop.0)
     }
 }
@@ -263,11 +285,53 @@ struct SpartanProductCarry<F: JoltField> {
     extension_values: Vec<F>,
 }
 
+/// The weighted sums the uni-skip extension nodes are formed from: `LI·RI`,
+/// `LO·RI` and `RI` over all rows, and per `(BR, NS)` group — index
+/// `3·BR + NS + 1` — the summed weight, `LI` and `LO`.
+#[cfg(all(feature = "metal", not(feature = "field-inline")))]
+pub(crate) struct ProductUniskipSums<F> {
+    pub(crate) left_input_right_input: F,
+    pub(crate) lookup_output_right_input: F,
+    pub(crate) right_input: F,
+    pub(crate) groups: [(F, F, F); 6],
+}
+
+#[cfg(all(feature = "metal", not(feature = "field-inline")))]
+impl<F: JoltField> ProductUniskipSums<F> {
+    fn extension_values(
+        &self,
+        coefficients: &[[i64; DOMAIN]; EXTENSION_SIZE],
+    ) -> [F; EXTENSION_SIZE] {
+        let halt = F::from_u64(u64::from(PRODUCT_HALT_LANE_LEFT_FACTOR));
+        let Self {
+            left_input_right_input,
+            lookup_output_right_input,
+            right_input,
+            groups,
+        } = *self;
+        coefficients.map(|c| {
+            let c = c.map(F::from_i64);
+            let mut value = c[0]
+                * (c[0] * left_input_right_input
+                    + c[1] * lookup_output_right_input
+                    + c[2] * halt * right_input);
+            for (index, (weight, left_input, lookup_output)) in groups.into_iter().enumerate() {
+                let branch = F::from_u64((index / 3) as u64);
+                let noop_step = F::from_i64((index % 3) as i64 - 1);
+                value += (c[1] * branch + c[2] * noop_step)
+                    * (c[0] * left_input + c[1] * lookup_output + c[2] * halt * weight);
+            }
+            value
+        })
+    }
+}
+
 fn extension_t1_values<F: JoltField>(
     rows: &BundleAccess<'_, SpartanProductRow>,
     prefix_cycles: usize,
     tau_low: &[F],
     #[cfg(feature = "field-inline")] field_rows: &[(usize, FieldInlineSpartanRow<F>)],
+    observer: Option<&dyn ProductRowObserver>,
 ) -> Result<Vec<F>, WitnessError> {
     let split = tau_low.len() / 2;
     let (out_point, in_point) = tau_low.split_at(split);
@@ -292,6 +356,9 @@ fn extension_t1_values<F: JoltField>(
         {
             let t = x_out * in_len + x_in;
             let row = rows.row(t)?;
+            if let Some(observer) = observer {
+                observer.row(t, &row);
+            }
             #[cfg(feature = "field-inline")]
             if let Some(field_row) = field_cursor.advance(t) {
                 let products = field_extension_products(&row, field_row, &field_coefficients);
@@ -320,7 +387,11 @@ fn extension_t1_values<F: JoltField>(
     let mut values = try_par_sum_vecs(prefix_cycles.div_ceil(in_len), EXTENSION_SIZE, block)?;
     if prefix_cycles < 1usize << tau_low.len() {
         let mass = EqPolynomial::suffix_sum(tau_low, prefix_cycles);
-        let products = extension_products(&rows.row(prefix_cycles)?, &coefficients);
+        let tail = rows.row(prefix_cycles)?;
+        if let Some(observer) = observer {
+            observer.suffix(prefix_cycles, &tail);
+        }
+        let products = extension_products(&tail, &coefficients);
         for (value, product) in values.iter_mut().zip(products) {
             let mut accumulator = <F as WithAccumulator>::SignedProductAccumulator::default();
             accumulator.fmadd_s256(mass, &product);
@@ -355,6 +426,73 @@ impl OptimizedProductUniskip {
             BundleStore::Retained(rows),
             #[cfg(feature = "field-inline")]
             field_rows,
+            None,
+        )
+    }
+
+    #[cfg(feature = "field-inline")]
+    fn field_rows<F: JoltField>(
+        session: &mut ProofSession,
+        witness: &dyn JoltWitnessPlane<F>,
+    ) -> Result<Vec<(usize, FieldInlineSpartanRow<F>)>, KernelError<F>> {
+        if let Some(carry) = session.take::<FieldSpartanCarry<F>>() {
+            return Ok(carry.0);
+        }
+        Ok(witness
+            .field_inline()
+            .ok_or(KernelError::Witness(WitnessError::UnavailableView {
+                label: "composed Spartan product field-inline oracle",
+            }))?
+            .field_inline_spartan_rows()?)
+    }
+
+    /// [`UniskipKernel::prepare`] from the pass's sums, for a backend that
+    /// formed them over the whole cycle domain itself.
+    #[cfg(all(feature = "metal", not(feature = "field-inline")))]
+    pub(crate) fn prepare_from_sums<F: JoltField>(
+        session: &mut ProofSession,
+        log_t: usize,
+        tau_low: &[F],
+        witness: &dyn JoltWitnessPlane<F>,
+        sums: &ProductUniskipSums<F>,
+    ) -> Result<(), KernelError<F>> {
+        if tau_low.len() != log_t {
+            return Err(KernelError::InvariantViolation {
+                reason: "Spartan product tau_low must carry log_t challenges",
+            });
+        }
+        let rows = BundleStore::resolve(witness, 1usize << log_t)?;
+        let prefix_cycles = rows.access().constant_suffix_start(1 << log_t)?;
+        session.park(SpartanProductCarry {
+            log_t,
+            prefix_cycles,
+            tau_low: tau_low.to_vec(),
+            rows,
+            extension_values: sums.extension_values(&extension_coefficients()).to_vec(),
+        });
+        Ok(())
+    }
+
+    #[cfg(feature = "metal")]
+    pub(crate) fn prepare_observed<F: JoltField>(
+        session: &mut ProofSession,
+        log_t: usize,
+        tau_low: &[F],
+        witness: &dyn JoltWitnessPlane<F>,
+        observer: &dyn ProductRowObserver,
+    ) -> Result<(), KernelError<F>> {
+        let _span = tracing::info_span!("SpartanProductUniskip::prepare").entered();
+        let rows = BundleStore::resolve(witness, 1usize << log_t)?;
+        #[cfg(feature = "field-inline")]
+        let field_rows = Self::field_rows(session, witness)?;
+        Self::prepare_from_store(
+            session,
+            log_t,
+            tau_low,
+            rows,
+            #[cfg(feature = "field-inline")]
+            field_rows,
+            Some(observer),
         )
     }
 
@@ -364,6 +502,7 @@ impl OptimizedProductUniskip {
         tau_low: &[F],
         rows: BundleStore<SpartanProductRow>,
         #[cfg(feature = "field-inline")] field_rows: Vec<(usize, FieldInlineSpartanRow<F>)>,
+        observer: Option<&dyn ProductRowObserver>,
     ) -> Result<(), KernelError<F>> {
         if tau_low.len() != log_t {
             return Err(KernelError::InvariantViolation {
@@ -382,6 +521,7 @@ impl OptimizedProductUniskip {
             tau_low,
             #[cfg(feature = "field-inline")]
             &field_rows,
+            observer,
         )?;
         session.park(SpartanProductCarry {
             log_t,
@@ -409,16 +549,7 @@ impl<F: JoltField> UniskipKernel<F, ProductRemainder<F>, ProductUniskipUpstream<
     ) -> Result<(), KernelError<F>> {
         let rows = BundleStore::resolve(witness, 1usize << log_t)?;
         #[cfg(feature = "field-inline")]
-        let field_rows = if let Some(carry) = session.take::<FieldSpartanCarry<F>>() {
-            carry.0
-        } else {
-            witness
-                .field_inline()
-                .ok_or(KernelError::Witness(WitnessError::UnavailableView {
-                    label: "composed Spartan product field-inline oracle",
-                }))?
-                .field_inline_spartan_rows()?
-        };
+        let field_rows = Self::field_rows(session, witness)?;
         Self::prepare_from_store(
             session,
             log_t,
@@ -426,6 +557,7 @@ impl<F: JoltField> UniskipKernel<F, ProductRemainder<F>, ProductUniskipUpstream<
             rows,
             #[cfg(feature = "field-inline")]
             field_rows,
+            None,
         )
     }
 
@@ -530,7 +662,186 @@ impl<F: JoltField> PrepareKernel<F, ProductRemainder<F>> for OptimizedProductRem
         inputs: ProverInputs<'_, F, ProductRemainder<F>>,
     ) -> Result<Box<dyn SumcheckKernel<F, Relation = ProductRemainder<F>>>, KernelError<F>> {
         let carry = take_carry(session)?;
-        Ok(Box::new(ProductRemainderKernel::prepare(carry, &inputs)?))
+        let mut kernel = ProductRemainderKernel::prepare(carry, &inputs)?;
+        kernel.share_openings(session);
+        Ok(Box::new(kernel))
+    }
+}
+
+#[cfg(feature = "metal")]
+type PreparedProductRemainder<F> =
+    Result<Box<dyn SumcheckKernel<F, Relation = ProductRemainder<F>>>, KernelError<F>>;
+
+#[cfg(feature = "metal")]
+impl OptimizedProductRemainder {
+    pub(crate) fn prepare_tables_later<F: JoltField>(
+        session: &mut ProofSession,
+        inputs: &ProverInputs<'_, F, ProductRemainder<F>>,
+    ) -> Result<impl FnOnce() -> PreparedProductRemainder<F> + Send + 'static, KernelError<F>> {
+        let mut kernel = ProductRemainderKernel::unfilled(take_carry(session)?, inputs)?;
+        kernel.share_openings(session);
+        Ok(move || {
+            kernel.fill_eager_tables()?;
+            Ok(Box::new(kernel) as Box<_>)
+        })
+    }
+}
+
+#[cfg(feature = "metal")]
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+pub(crate) struct OffloadedProductRemainder<F: JoltField>(ProductRemainderKernel<F>);
+
+#[cfg(feature = "metal")]
+impl<F: JoltField> OffloadedProductRemainder<F> {
+    pub(crate) fn unfilled(
+        session: &mut ProofSession,
+        inputs: &ProverInputs<'_, F, ProductRemainder<F>>,
+    ) -> Result<Self, KernelError<F>> {
+        let mut kernel = ProductRemainderKernel::unfilled(take_carry(session)?, inputs)?;
+        kernel.share_openings(session);
+        Ok(Self(kernel))
+    }
+
+    pub(crate) fn cycles(&self) -> usize {
+        1 << self.0.challenges.total()
+    }
+
+    pub(crate) fn weights(&self) -> (&[F], &[F]) {
+        (
+            self.0.split_eq.e_in_current(),
+            self.0.split_eq.e_out_current(),
+        )
+    }
+
+    pub(crate) fn fill(&mut self, left: &mut [F], right: &mut [F]) -> Result<(), KernelError<F>> {
+        let stored_cycles = self.0.stored_cycles();
+        if left.len() != self.cycles() || right.len() != left.len() {
+            return Err(KernelError::InvariantViolation {
+                reason: "offloaded product tables disagree with the cycle domain",
+            });
+        }
+        let (left_prefix, left_suffix) = left.split_at_mut(stored_cycles);
+        let (right_prefix, right_suffix) = right.split_at_mut(stored_cycles);
+        let (endpoints, [left_tail, right_tail]) =
+            self.0.fill_factor_tables(left_prefix, right_prefix)?;
+        left_suffix.fill(left_tail);
+        right_suffix.fill(right_tail);
+        self.0.tables = ProductTables::Offloaded;
+        self.0.pending_endpoints = Some(endpoints);
+        Ok(())
+    }
+
+    pub(crate) fn lane_weights(&self) -> Result<[F; 4], KernelError<F>> {
+        let &[first, second, third] = self.0.lagrange_weights.as_slice() else {
+            return Err(KernelError::InvariantViolation {
+                reason: "the product remainder expects three lane weights",
+            });
+        };
+        Ok([
+            first,
+            second,
+            third,
+            third.mul_u64(u64::from(PRODUCT_HALT_LANE_LEFT_FACTOR)),
+        ])
+    }
+
+    pub(crate) fn cycle_point(&self) -> Vec<F> {
+        self.0.challenges.as_slice().iter().rev().copied().collect()
+    }
+
+    pub(crate) fn provide_openings(&self, point: Vec<F>, values: Stage2OpeningValues<F>) {
+        if let Some(shared) = &self.0.shared_openings {
+            shared.provide(point, values);
+        }
+    }
+
+    pub(crate) fn offload_tables(&mut self) {
+        self.0.tables = ProductTables::Offloaded;
+        self.0.pending_endpoints = None;
+    }
+
+    pub(crate) fn has_first_message(&self) -> bool {
+        self.0.pending_endpoints.is_some()
+    }
+
+    pub(crate) fn into_host(
+        mut self,
+    ) -> Result<Box<dyn SumcheckKernel<F, Relation = ProductRemainder<F>>>, KernelError<F>> {
+        self.0.fill_eager_tables()?;
+        Ok(Box::new(self.0))
+    }
+
+    pub(crate) fn first_message(
+        &mut self,
+        round: usize,
+        previous_claim: F,
+    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+        let (q_zero, q_infinity) =
+            self.0
+                .pending_endpoints
+                .take()
+                .ok_or(SumcheckError::MissingEvaluationSource {
+                    kind: "Spartan product round-0 endpoints",
+                })?;
+        self.0
+            .split_eq
+            .round()
+            .ok_or_else(|| eq_round_error(round))?
+            .checked_cubic_non_vanishing(
+                q_zero,
+                q_infinity,
+                previous_claim,
+                round,
+                "offloaded Spartan product round with a vanishing eq factor",
+            )
+    }
+
+    pub(crate) fn bind_offloaded(&mut self, challenge: F) -> Result<(), SumcheckError<F>> {
+        let round = self.0.challenges.bound();
+        self.0
+            .split_eq
+            .round_mut()
+            .ok_or_else(|| eq_round_error(round))?
+            .bind(challenge);
+        self.0.challenges.push(challenge);
+        Ok(())
+    }
+
+    pub(crate) fn message(
+        &self,
+        q_evals: &[F],
+        round: usize,
+        previous_claim: F,
+    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+        self.0
+            .split_eq
+            .round()
+            .ok_or_else(|| eq_round_error(round))?
+            .checked_toom_non_vanishing(
+                q_evals,
+                previous_claim,
+                round,
+                "offloaded Spartan product round with a vanishing eq factor",
+            )
+    }
+
+    pub(crate) fn restore_dense(&mut self, left: Vec<F>, right: Vec<F>) {
+        let table = |values| PrefixColumn {
+            values,
+            tail: [F::zero(); 2],
+        };
+        self.0.tables = ProductTables::Dense {
+            left: table(left),
+            right: table(right),
+        };
+    }
+
+    pub(crate) fn host(&mut self) -> &mut impl SumcheckKernel<F, Relation = ProductRemainder<F>> {
+        &mut self.0
+    }
+
+    pub(crate) fn host_ref(&self) -> &impl SumcheckKernel<F, Relation = ProductRemainder<F>> {
+        &self.0
     }
 }
 
@@ -543,6 +854,9 @@ enum ProductTables<F: JoltField> {
         left: PrefixColumn<F>,
         right: PrefixColumn<F>,
     },
+    /// A backend holds the dense tables ([`OffloadedProductRemainder`]).
+    #[cfg(feature = "metal")]
+    Offloaded,
 }
 
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
@@ -555,12 +869,22 @@ struct ProductRemainderKernel<F: JoltField> {
     pending_endpoints: Option<(F, F)>,
     challenges: RoundChallenges<F>,
     rows: BundleStore<SpartanProductRow>,
+    /// The opening walk shared with the batch's instruction claim reduction.
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    shared_openings: Option<Arc<Stage2Openings<F>>>,
     #[cfg(feature = "field-inline")]
     #[cfg_attr(feature = "allocative", allocative(visit = crate::backend::visit_heap_free_elements))]
     field_rows: Vec<(usize, FieldInlineSpartanRow<F>)>,
     lagrange_weights: Vec<F>,
 }
+type FilledFactorTables<F> = ((F, F), [F; 2]);
+
 impl<F: JoltField> ProductRemainderKernel<F> {
+    fn share_openings(&mut self, session: &mut ProofSession) {
+        self.shared_openings =
+            Stage2Openings::shared(session, &self.rows, 1usize << self.challenges.total());
+    }
+
     fn unfilled(
         carry: SpartanProductCarry<F>,
         inputs: &ProverInputs<'_, F, ProductRemainder<F>>,
@@ -600,6 +924,7 @@ impl<F: JoltField> ProductRemainderKernel<F> {
             pending_endpoints: None,
             challenges: RoundChallenges::new(rounds),
             rows,
+            shared_openings: None,
             #[cfg(feature = "field-inline")]
             field_rows,
             lagrange_weights: weights,
@@ -620,14 +945,43 @@ impl<F: JoltField> ProductRemainderKernel<F> {
         }
     }
 
+    /// The prefix cycles the dense tables store: the odd boundary pair stays
+    /// explicit, its second row being a tail representative.
+    fn stored_cycles(&self) -> usize {
+        self.prefix_cycles.div_ceil(2) * 2
+    }
+
     fn fill_eager_tables(&mut self) -> Result<(), KernelError<F>> {
-        let prefix_cycles = self.prefix_cycles;
-        let rows = &self.rows;
-        let split_eq = &self.split_eq;
-        // Keep the odd boundary pair explicit; its second row is a tail representative.
-        let stored_cycles = prefix_cycles.div_ceil(2) * 2;
+        let stored_cycles = self.stored_cycles();
         let mut left: Vec<F> = unsafe_allocate_zero_vec(stored_cycles);
         let mut right: Vec<F> = unsafe_allocate_zero_vec(stored_cycles);
+        let (endpoints, [left_tail, right_tail]) =
+            self.fill_factor_tables(&mut left, &mut right)?;
+        self.tables = ProductTables::Dense {
+            left: PrefixColumn {
+                values: left,
+                tail: [left_tail; 2],
+            },
+            right: PrefixColumn {
+                values: right,
+                tail: [right_tail; 2],
+            },
+        };
+        self.pending_endpoints = Some(endpoints);
+        Ok(())
+    }
+
+    /// Writes the factors of the stored prefix cycles into `left` and
+    /// `right`, [`Self::stored_cycles`] long each, and returns round 0's
+    /// endpoints with the constant suffix's factors.
+    fn fill_factor_tables(
+        &self,
+        left: &mut [F],
+        right: &mut [F],
+    ) -> Result<FilledFactorTables<F>, KernelError<F>> {
+        let rows = &self.rows;
+        let split_eq = &self.split_eq;
+        let stored_cycles = self.stored_cycles();
         let e_out = split_eq.e_out_current();
         let e_in = split_eq.e_in_current();
         let in_len = e_in.len();
@@ -695,18 +1049,7 @@ impl<F: JoltField> ProductRemainderKernel<F> {
             endpoints.0 + split_eq.suffix_weight(stored_cycles / 2) * left_tail * right_tail,
             endpoints.1,
         );
-        self.tables = ProductTables::Dense {
-            left: PrefixColumn {
-                values: left,
-                tail: [left_tail; 2],
-            },
-            right: PrefixColumn {
-                values: right,
-                tail: [right_tail; 2],
-            },
-        };
-        self.pending_endpoints = Some(endpoints);
-        Ok(())
+        Ok((endpoints, [left_tail, right_tail]))
     }
 
     fn prepare(
@@ -743,9 +1086,29 @@ impl<F: JoltField> ProductRemainderKernel<F> {
         PrefixCycleWeights::new(&reversed, self.prefix_cycles)
     }
 
-    /// The eight produced opening values at the bound cycle point: one
-    /// eq-weighted walk over the typed rows, in the output claims' canonical
-    /// field order.
+    /// The eight opening values, from the backend's shared openings when
+    /// recorded, otherwise from a host walk over the typed rows.
+    fn opening_values(&self, weights: &PrefixCycleWeights<F>) -> Result<Vec<F>, WitnessError> {
+        let point: Vec<F> = self.challenges.as_slice().iter().rev().copied().collect();
+        let Some(values) = self
+            .shared_openings
+            .as_ref()
+            .and_then(|shared| shared.at(&point))
+        else {
+            return self.claimed_inputs(weights);
+        };
+        Ok(vec![
+            values.left_instruction_input,
+            values.right_instruction_input,
+            values.is_noop,
+            values.write_lookup_output_to_rd,
+            values.lookup_output,
+            values.branch_flag,
+            values.next_is_noop,
+            values.virtual_instruction,
+        ])
+    }
+
     fn claimed_inputs(&self, weights: &PrefixCycleWeights<F>) -> Result<Vec<F>, WitnessError> {
         let access = self.rows.access();
 
@@ -757,14 +1120,26 @@ impl<F: JoltField> ProductRemainderKernel<F> {
             let mut flags: [<F as WithAccumulator>::SmallScalarAccumulator; 5] = Default::default();
             for (t, &weight) in (block.start..).zip(block.inner) {
                 let row = access.row(t)?;
-                words[0].fmadd_u64(weight, row.left_instruction_input.0);
-                words[1].fmadd_i128(weight, row.right_instruction_input.0);
-                words[2].fmadd_u64(weight, row.lookup_output.0);
-                flags[0].fmadd_u64(weight, u64::from(row.is_noop.0));
-                flags[1].fmadd_u64(weight, u64::from(row.write_lookup_output_to_rd.0));
-                flags[2].fmadd_u64(weight, u64::from(row.branch_flag.0));
-                flags[3].fmadd_u64(weight, u64::from(row.next_is_noop.0));
-                flags[4].fmadd_u64(weight, u64::from(row.virtual_instruction.0));
+                if row.left_instruction_input.0 != 0 {
+                    words[0].fmadd_u64(weight, row.left_instruction_input.0);
+                }
+                if row.right_instruction_input.0 != 0 {
+                    words[1].fmadd_i128(weight, row.right_instruction_input.0);
+                }
+                if row.lookup_output.0 != 0 {
+                    words[2].fmadd_u64(weight, row.lookup_output.0);
+                }
+                for (flag, set) in flags.iter_mut().zip([
+                    row.is_noop.0,
+                    row.write_lookup_output_to_rd.0,
+                    row.branch_flag.0,
+                    row.next_is_noop.0,
+                    row.virtual_instruction.0,
+                ]) {
+                    if set {
+                        flag.fmadd_u64(weight, 1);
+                    }
+                }
             }
             let [left_input, right_input, lookup_output] = words;
             let [is_noop, write_lookup, branch, next_is_noop, virtual_instruction] = flags;
@@ -808,7 +1183,7 @@ impl<F: JoltField> ProductRemainderKernel<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for ProductRemainderKernel<F> {
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for ProductRemainderKernel<F> {
     fn num_rounds(&self) -> usize {
         self.challenges.total()
     }
@@ -818,7 +1193,7 @@ impl<F: JoltField> ProveRounds<F> for ProductRemainderKernel<F> {
         bind: Option<F>,
         round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
             self.bind(challenge)?;
         }
@@ -828,22 +1203,29 @@ impl<F: JoltField> ProveRounds<F> for ProductRemainderKernel<F> {
             }
         }
         match &self.tables {
-            ProductTables::Streamed { .. } => self.streamed_round(round, previous_claim),
+            ProductTables::Streamed { .. } => Ok(self.streamed_round(round, previous_claim)?),
+            #[cfg(feature = "metal")]
+            ProductTables::Offloaded => Err(SumcheckError::MissingEvaluationSource {
+                kind: "Spartan product tables held by a backend",
+            }
+            .into()),
             ProductTables::Dense { left, right } => {
                 let gruen_round = self.split_eq.round().ok_or_else(|| eq_round_error(round))?;
                 let (q_zero, q_infinity) = self
                     .pending_endpoints
                     .take()
                     .unwrap_or_else(|| left.product_endpoints(right, &self.split_eq));
-                gruen_round.checked_cubic(q_zero, q_infinity, previous_claim, round, || {
-                    left.product_at_one(right, &self.split_eq)
-                })
+                Ok(
+                    gruen_round.checked_cubic(q_zero, q_infinity, previous_claim, round, || {
+                        left.product_at_one(right, &self.split_eq)
+                    })?,
+                )
             }
         }
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
-        self.bind(bind)
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
+        Ok(self.bind(bind)?)
     }
 }
 
@@ -876,7 +1258,7 @@ impl<F: JoltField> SumcheckKernel<F> for ProductRemainderKernel<F> {
         let claims: BTreeMap<OpeningIdOf<F, Self::Relation>, F> = ids
             .into_iter()
             .map(Into::into)
-            .zip(self.claimed_inputs(&weights).map_err(|_| {
+            .zip(self.opening_values(&weights).map_err(|_| {
                 SumcheckKernelError::InvariantViolation {
                     reason: "product opening walk re-extraction failed after the rounds",
                 }
@@ -933,6 +1315,7 @@ impl<F: JoltField> SumcheckKernel<F> for ProductRemainderKernel<F> {
 
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "test module")]
+#[cfg_attr(feature = "metal", expect(clippy::panic, reason = "test module"))]
 mod tests {
     use crate::optimized::parity::ExceptionalEq;
     #[cfg(feature = "field-inline")]
@@ -1014,6 +1397,8 @@ mod tests {
                     branch_flag: InstructionFlag(bits & 4 == 4),
                     next_is_noop: NextIsNoop(bits & 8 == 8),
                     virtual_instruction: OpFlag(bits & 16 == 16),
+                    left_lookup_operand: LeftLookupOperand(0),
+                    right_lookup_operand: RightLookupOperand(0),
                 }
             })
             .collect()
@@ -1379,6 +1764,8 @@ mod tests {
                         }
                     }
                     ProductTables::Streamed { .. } => assert!(round < depth),
+                    #[cfg(feature = "metal")]
+                    ProductTables::Offloaded => panic!("the optimized kernel keeps its tables"),
                 }
             }
             assert_eq!(
