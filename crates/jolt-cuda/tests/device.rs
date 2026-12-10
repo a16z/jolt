@@ -22,8 +22,6 @@ mod gpu {
         assert!(descriptor.driver_version.major > 0);
     }
 
-    /// `Context::new` leaves the thread's current context in place, both
-    /// while the new context lives and after it is destroyed.
     #[test]
     fn creating_a_context_keeps_the_current_one() {
         let device = device();

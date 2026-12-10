@@ -1,10 +1,12 @@
 //! The CUDA driver API, loaded from `libcuda.so.1` at run time.
 //!
-//! [`driver`] resolves every entry point in the table together and calls
-//! `cuInit`, once per process, so a missing library or entry point is an
+//! [`driver`] loads the library and resolves every entry point in the table
+//! together, once per process, so a missing library or entry point is an
 //! [`ErrorClass::Unavailable`](crate::ErrorClass::Unavailable) error rather
-//! than a failure inside a later call. The loaded table is the crate's only
-//! process-global state.
+//! than a failure inside a later call. It then calls `cuInit` on each call
+//! until `cuInit` succeeds once, so a caller may try the GPU again after a
+//! [`ErrorClass::Transient`](crate::ErrorClass::Transient) initialization
+//! failure. The loaded driver is the crate's only process-global state.
 //!
 //! Each entry's type transcribes its prototype in `cuda.h`. `CUresult` and
 //! `CUdevice_attribute` are C enums with no negative enumerator, which GCC
@@ -16,6 +18,7 @@
 use std::error::Error;
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use libloading::{Error as LibraryError, Library};
@@ -36,9 +39,9 @@ pub(crate) const CUDA_ERROR_DEVICE_NOT_LICENSED: CUresult = 102;
 pub(crate) const CUDA_ERROR_SYSTEM_NOT_READY: CUresult = 802;
 pub(crate) const CUDA_ERROR_SYSTEM_DRIVER_MISMATCH: CUresult = 803;
 pub(crate) const CUDA_ERROR_COMPAT_NOT_SUPPORTED_ON_DEVICE: CUresult = 804;
-pub(crate) const CUDA_ERROR_UNKNOWN: CUresult = 999;
+const CUDA_ERROR_UNKNOWN: CUresult = 999;
 
-pub(crate) const CU_COMPUTEMODE_PROHIBITED: c_int = 2;
+const CU_COMPUTEMODE_PROHIBITED: c_int = 2;
 
 const LIBRARY: &str = "libcuda.so.1";
 
@@ -125,73 +128,64 @@ impl DeviceAttribute {
 
 /// The loaded driver.
 ///
-/// Every `Driver`, and the library of every [`LoadError::Init`], ends up in
-/// [`DRIVER`], which is never dropped. The driver library therefore stays
-/// loaded for the rest of the process, and so do the entry points and the
-/// strings `cuGetErrorName` and `cuGetErrorString` return.
+/// The one `Driver` lives in [`DRIVER`], which is never dropped. The driver
+/// library therefore stays loaded for the rest of the process, and so do the
+/// entry points and the strings `cuGetErrorName` and `cuGetErrorString`
+/// return, including those describing a failed `cuInit`.
 pub(crate) struct Driver {
     table: Table,
+    initialized: AtomicBool,
     _library: Library,
 }
 
-enum LoadError {
-    /// Not Linux, or `libcuda.so.1` or one of its entry points is missing.
-    Missing(String),
-    Init {
-        status: DriverStatus,
-        _library: Library,
-    },
-}
+/// The loaded driver, or why it could not be loaded: not Linux, or
+/// `libcuda.so.1` or one of its entry points is missing.
+static DRIVER: OnceLock<Result<Driver, String>> = OnceLock::new();
 
-static DRIVER: OnceLock<Result<Driver, LoadError>> = OnceLock::new();
-
-/// The process's CUDA driver, loaded and initialized on first use. A failure
-/// is kept, so every later call reports it again.
+/// The process's CUDA driver, loaded on first use and initialized by the
+/// first call on which `cuInit` succeeds. A failure to load is kept, so every
+/// later call reports it again; a failed `cuInit` is not, so the next call
+/// asks the driver again.
 pub(crate) fn driver() -> Result<&'static Driver, CudaError> {
-    match DRIVER.get_or_init(Driver::load) {
-        Ok(driver) => Ok(driver),
-        Err(LoadError::Missing(reason)) => Err(CudaError::NoDriver {
+    let driver = DRIVER
+        .get_or_init(Driver::load)
+        .as_ref()
+        .map_err(|reason| CudaError::NoDriver {
             reason: reason.clone(),
-        }),
-        Err(LoadError::Init { status, .. }) => Err(CudaError::Init { status: *status }),
+        })?;
+    if !driver.initialized.load(Ordering::Acquire) {
+        // SAFETY: `cuInit` takes its flags by value, and 0 is the only valid
+        // value.
+        let status = unsafe { (driver.table.cuInit)(0) };
+        if status != CUDA_SUCCESS {
+            return Err(CudaError::Init {
+                status: driver.status(status),
+            });
+        }
+        driver.initialized.store(true, Ordering::Release);
     }
+    Ok(driver)
 }
 
 impl Driver {
-    fn load() -> Result<Self, LoadError> {
+    fn load() -> Result<Self, String> {
         if !cfg!(target_os = "linux") {
-            return Err(LoadError::Missing(
-                "the CUDA driver is loaded only on Linux".to_owned(),
-            ));
+            return Err("the CUDA driver is loaded only on Linux".to_owned());
         }
         // SAFETY: loading runs the library's initializers. `libcuda.so.1` is
         // the NVIDIA driver's user-mode library, which every CUDA program
         // loads this way; its initializers require nothing of the caller.
-        let library = unsafe { Library::new(LIBRARY) }.map_err(|error| {
-            LoadError::Missing(format!("cannot load {LIBRARY}: {}", describe(&error)))
-        })?;
+        let library = unsafe { Library::new(LIBRARY) }
+            .map_err(|error| format!("cannot load {LIBRARY}: {}", describe(&error)))?;
         // SAFETY: `library` is the CUDA driver.
         let table = unsafe { Table::resolve(&library) }.map_err(|error| {
-            LoadError::Missing(format!(
-                "{LIBRARY} lacks a driver entry point: {}",
-                describe(&error)
-            ))
+            format!("{LIBRARY} lacks a driver entry point: {}", describe(&error))
         })?;
-        let driver = Self {
+        Ok(Self {
             table,
+            initialized: AtomicBool::new(false),
             _library: library,
-        };
-        // SAFETY: `cuInit` takes its flags by value, and 0 is the only valid
-        // value.
-        let status = unsafe { (driver.table.cuInit)(0) };
-        if status == CUDA_SUCCESS {
-            Ok(driver)
-        } else {
-            Err(LoadError::Init {
-                status: driver.status(status),
-                _library: driver._library,
-            })
-        }
+        })
     }
 
     fn status(&self, code: CUresult) -> DriverStatus {
@@ -288,14 +282,34 @@ impl Driver {
         Ok(value)
     }
 
-    /// Creates a context on `device`, leaving the calling thread's context
-    /// stack as it was.
-    pub(crate) fn create_context(&'static self, device: CUdevice) -> Result<RawContext, CudaError> {
+    /// Creates a context on `device`, the device with ordinal `ordinal`,
+    /// leaving the calling thread's context stack as it was.
+    pub(crate) fn create_context(
+        &'static self,
+        device: CUdevice,
+        ordinal: u32,
+    ) -> Result<RawContext, CudaError> {
         let mut handle = ptr::null_mut();
         // SAFETY: `handle` is a live out-pointer; flags 0 is
         // `CU_CTX_SCHED_AUTO`.
         let status = unsafe { (self.table.cuCtxCreate_v2)(&raw mut handle, 0, device) };
-        self.check(status, "cuCtxCreate_v2")?;
+        if status != CUDA_SUCCESS {
+            let status = self.status(status);
+            // The driver reports a compute-prohibited device only as
+            // `CUDA_ERROR_UNKNOWN`; any other `UNKNOWN` stays a fault.
+            let prohibited = status.code == CUDA_ERROR_UNKNOWN
+                && self
+                    .device_attribute(device, DeviceAttribute::ComputeMode)
+                    .is_ok_and(|mode| mode == CU_COMPUTEMODE_PROHIBITED);
+            return Err(if prohibited {
+                CudaError::ComputeModeProhibited { ordinal, status }
+            } else {
+                CudaError::Driver {
+                    operation: "cuCtxCreate_v2",
+                    status,
+                }
+            });
+        }
         // If the pop below fails, dropping `context` destroys it, and
         // `cuCtxDestroy_v2` also pops a context current to the calling thread.
         let context = RawContext {

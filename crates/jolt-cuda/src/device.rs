@@ -2,7 +2,7 @@ use std::ffi::c_int;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 
 use crate::error::CudaError;
-use crate::sys::{self, CUdevice, DeviceAttribute, Driver, CU_COMPUTEMODE_PROHIBITED};
+use crate::sys::{self, CUdevice, DeviceAttribute, Driver};
 
 /// Drivers before CUDA 11.2 reject the memory-pool support query.
 const MEMORY_POOLS_DRIVER: DriverVersion = DriverVersion {
@@ -23,9 +23,10 @@ pub struct Device {
 impl Device {
     /// The number of devices the driver exposes.
     ///
-    /// The first call into this crate loads `libcuda.so.1` and initializes
-    /// the driver. If either fails, this and every later call return the
-    /// same error.
+    /// The first call into this crate loads `libcuda.so.1`; if that fails,
+    /// this and every later call return the same error. Each call then
+    /// initializes the driver until initialization succeeds once, so a call
+    /// after a failed initialization tries it again.
     pub fn count() -> Result<u32, CudaError> {
         let count = sys::driver()?.device_count()?;
         Ok(u32::try_from(count).unwrap_or(0))
@@ -73,14 +74,6 @@ impl Device {
 
     pub fn descriptor(&self) -> &DeviceDescriptor {
         &self.descriptor
-    }
-
-    /// Whether the device's compute mode is currently
-    /// `CU_COMPUTEMODE_PROHIBITED`; `false` if the query fails.
-    pub(crate) fn compute_mode_prohibited(&self) -> bool {
-        self.driver
-            .device_attribute(self.handle, DeviceAttribute::ComputeMode)
-            .is_ok_and(|mode| mode == CU_COMPUTEMODE_PROHIBITED)
     }
 }
 

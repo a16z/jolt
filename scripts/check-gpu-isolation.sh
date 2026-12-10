@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+shopt -s inherit_errexit
 
 # Keeps CUDA out of the verifier (specs/2585-cuda-scaffolding.md, invariant 2).
 #
@@ -9,8 +10,8 @@ set -euo pipefail
 # enabling a feature directly on one of the verifier's dependencies (such as
 # `jolt-poly/<feature>`) and features unified across members. `libloading` is
 # forbidden because `jolt-cuda` loads the driver through it. Dev-dependencies
-# are excluded: verifier tests may build a prover.
-# scripts/check-metal-isolation.sh does the same for Metal.
+# are excluded: verifier tests may build a prover. Each version of a
+# forbidden package in Cargo.lock is checked by its package ID.
 export CARGO_TERM_COLOR=never
 
 roots=(jolt-verifier jolt-algebra jolt-field)
@@ -20,40 +21,57 @@ in_lockfile() {
   grep -qx "name = \"$1\"" Cargo.lock
 }
 
+# `name@version` for each version of package `$1` in Cargo.lock.
+package_ids() {
+  awk -v name="$1" '$0 == "name = \"" name "\"" {
+    getline
+    gsub(/^version = "|"$/, "")
+    print name "@" $0
+  }' Cargo.lock
+}
+
 tree() {
   cargo tree --locked --workspace --all-features --target all -e normal,build "$@"
 }
 
-# The packages from which `$1` is reachable, `$1` included.
-dependents() {
-  tree --invert "$1" --prefix none --format '{p}' | cut -d' ' -f1 | sort -u
-}
-
 cd "$(git rev-parse --show-toplevel)"
 
-# Self-test: the roots and jolt-cuda must exist, and the walk must follow
-# edges transitively, so the check below cannot pass vacuously.
-for package in "${roots[@]}" jolt-cuda; do
+# One line per forbidden package ID and package it is reachable from, the
+# package itself included: "<id> <package>".
+reach=$(
+  for crate in "${forbidden[@]}"; do
+    for id in $(package_ids "$crate"); do
+      tree --invert "$id" --prefix none --format '{p}' | cut -d' ' -f1 | sort -u |
+        sed "s/^/$id /"
+    done
+  done
+)
+
+# The forbidden package IDs reachable from package `$1`.
+reached_from() {
+  awk -v package="$1" '$2 == package { print $1 }' <<<"$reach"
+}
+
+# Self-test, through the detection the check below uses: the roots must be in
+# Cargo.lock, and jolt-cuda must be found to reach libloading, so neither a
+# misnamed root nor a filter that matches nothing lets the check pass.
+for package in "${roots[@]}"; do
   if ! in_lockfile "$package"; then
     echo "error: self-test failed: $package is not in Cargo.lock" >&2
     exit 1
   fi
 done
-if ! dependents libloading | grep -qx jolt-cuda; then
-  echo "error: self-test failed: libloading is not reachable from jolt-cuda" >&2
+if ! reached_from jolt-cuda | grep -q '^libloading@'; then
+  echo "error: self-test failed: libloading is not found reachable from jolt-cuda" >&2
   exit 1
 fi
 
 status=0
-for crate in "${forbidden[@]}"; do
-  in_lockfile "$crate" || continue
-  reached=$(dependents "$crate")
-  for root in "${roots[@]}"; do
-    if grep -qx "$root" <<<"$reached"; then
-      echo "error: $crate is reachable from $root:" >&2
-      tree --invert "$crate" >&2
-      status=1
-    fi
+for root in "${roots[@]}"; do
+  for id in $(reached_from "$root"); do
+    echo "error: $id is reachable from $root:" >&2
+    tree --invert "$id" >&2
+    status=1
   done
 done
 if [[ $status -eq 0 ]]; then

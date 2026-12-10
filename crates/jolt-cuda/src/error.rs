@@ -75,17 +75,20 @@ pub enum CudaError {
     NoDriver { reason: String },
 
     /// `cuInit` failed. It can report an error left by earlier asynchronous
-    /// work in the process, so the status decides the class.
+    /// work in the process, so the status decides the class. The next call
+    /// that needs the driver calls `cuInit` again.
     #[error("cuInit failed: {status}")]
     Init { status: DriverStatus },
 
     #[error("no CUDA device has ordinal {ordinal}; the driver reports {count}")]
     NoDevice { ordinal: u32, count: u32 },
 
-    /// The device's compute mode is `CU_COMPUTEMODE_PROHIBITED`, so no
-    /// context can be created on it.
-    #[error("CUDA device {ordinal} is in compute-prohibited mode")]
-    ComputeModeProhibited { ordinal: u32 },
+    /// `cuCtxCreate_v2` failed with `status` on a device whose compute mode
+    /// is `CU_COMPUTEMODE_PROHIBITED`, so no context can be created on it.
+    #[error(
+        "cuCtxCreate_v2 failed: {status}; CUDA device {ordinal} is in compute-prohibited mode"
+    )]
+    ComputeModeProhibited { ordinal: u32, status: DriverStatus },
 
     /// A driver call failed. `operation` is the call's exported symbol,
     /// followed by the attribute for `cuDeviceGetAttribute`.
