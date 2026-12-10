@@ -516,7 +516,7 @@ mod tests {
             // Keeps a first bind's one-time allocations out of the measurement.
             kernel().bind(challenge).unwrap();
             let mut kernel = kernel();
-            let ((), peak) = peak_above_start(|| kernel.bind(challenge).unwrap());
+            let ((), peak) = peak_above_start(|| kernel.bind(challenge).unwrap()).unwrap();
             let tables = 2 * (1 << (LOG_T - 1)) * size_of::<Fr>();
             assert!(
                 (tables..tables + tables / 8).contains(&peak),
