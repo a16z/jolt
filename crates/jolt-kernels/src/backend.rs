@@ -7,8 +7,10 @@
 //! `specs/clean-slate-prover.md`, "The backend seam".
 
 use std::any::{Any, TypeId};
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use crate::metal::MetalBackend;
 use std::collections::HashMap;
-#[cfg(all(feature = "allocative", feature = "field-inline"))]
 use std::sync::Arc;
 
 #[cfg(feature = "allocative")]
@@ -73,10 +75,11 @@ use jolt_sumcheck::RoundScheduler;
 
 #[cfg(feature = "akita")]
 use crate::akita::commitment::WitnessCommitRequest;
-use crate::kernel::{ProverInputs, SumcheckKernel};
+use crate::kernel::{ProverInputs, SumcheckKernel, SumcheckKernelError};
 #[cfg(not(feature = "akita"))]
 use crate::opening::JointOpeningPolynomials;
 use crate::opening::{RamInitialOpening, RamInitialOpeningEvaluation};
+use crate::optimized::stage2_openings::Stage2Openings;
 use crate::uniskip::{ProductUniskipUpstream, UniskipKernel};
 #[cfg(all(feature = "field-inline", not(feature = "akita")))]
 use crate::FieldInlineWitnessCommitment;
@@ -89,7 +92,10 @@ use crate::{CommitWitness, KernelError, WitnessCommitment};
 /// traversal shares the carry its kernels park in `prepare`, and so
 /// per-proof state cannot leak onto the long-lived backend.
 pub trait BuildRoundScheduler<F: JoltField> {
-    fn build(&self, session: &mut ProofSession) -> Box<dyn RoundScheduler<F>>;
+    fn build(
+        &self,
+        session: &mut ProofSession,
+    ) -> Box<dyn RoundScheduler<F, SumcheckKernelError<F>>>;
 }
 
 /// The universal backend trait behind [`JoltBackend`]'s naive-served slots:
@@ -157,6 +163,8 @@ where
 {
     pub commit: Box<dyn CommitWitness<F, PCS>>,
     pub round_scheduler: Box<dyn BuildRoundScheduler<F>>,
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) metal: Option<MetalBackend>,
     pub spartan_outer_uniskip: Box<dyn UniskipKernel<F, OuterRemainder<F>>>,
     pub spartan_outer_remainder: Box<dyn PrepareKernel<F, OuterRemainder<F>>>,
     pub spartan_product_uniskip:
@@ -215,6 +223,7 @@ pub struct KernelContext<'a, F: JoltField, B: ?Sized> {
     registry: &'a B,
     witness: Box<dyn JoltWitnessPlane<F> + 'a>,
     session: ProofSession,
+    release_witness_before_opening: bool,
 }
 
 impl<'a, F: JoltField, B: ?Sized> KernelContext<'a, F, B> {
@@ -230,6 +239,7 @@ impl<'a, F: JoltField, B: ?Sized> KernelContext<'a, F, B> {
             registry,
             witness: Box::new(witness),
             session,
+            release_witness_before_opening: false,
         }
     }
 
@@ -238,9 +248,44 @@ impl<'a, F: JoltField, B: ?Sized> KernelContext<'a, F, B> {
         &self.session
     }
 
+    /// Park a cross-stage carry in the proof session ([`ProofSession::park`])
+    /// from a stage front.
+    pub fn park<T: Any + MaybeAllocative + Send>(&mut self, value: T) {
+        self.session.park(value);
+    }
+
     /// Release the completed execution, dropping retained kernel state in the background.
     pub fn finish(self) {
         crate::mem::drop_in_background_thread(self.session);
+    }
+
+    pub fn release_witness_before_opening(mut self) -> Self {
+        self.release_witness_before_opening = true;
+        self
+    }
+
+    /// The opening owns its committed sources; it does not borrow the bound witness.
+    pub fn open_and_finish<T, E>(
+        self,
+        open: impl FnOnce(&ProofSession) -> Result<T, E>,
+    ) -> Result<T, E> {
+        if !self.release_witness_before_opening {
+            let proof = open(&self.session)?;
+            self.finish();
+            return Ok(proof);
+        }
+
+        let Self {
+            witness,
+            mut session,
+            ..
+        } = self;
+        // The stage-2 memo retains the trace despite having no opening consumer.
+        drop(session.take::<Arc<Stage2Openings<F>>>());
+        drop(witness);
+        let proof = open(&session)?;
+        crate::mem::drop_in_background_thread(session);
+        Ok(proof)
     }
 
     pub fn park_residue<R: ConcreteSumcheck<F> + 'static>(
@@ -273,6 +318,34 @@ impl<'a, F: JoltField, B: ?Sized> KernelContext<'a, F, B> {
     }
 }
 
+#[cfg(all(feature = "metal", target_os = "macos"))]
+impl<F: JoltField, PCS: CommitmentScheme<Field = F>> KernelContext<'_, F, JoltBackend<F, PCS>> {
+    /// Lets the installed Metal routes begin trace-only preparation of later
+    /// stages; call it ahead of stage 0.
+    pub fn begin_metal_head_starts(&mut self) {
+        if let Some(metal) = &self.registry.metal {
+            crate::metal::begin_head_starts(metal, &mut self.session, self.witness.random_access());
+        }
+    }
+
+    /// Publishes the checked write-protected RAM word intervals to any
+    /// in-flight Metal RAM prefix head start so it can mark protected accesses
+    /// during its single fill pass without a stage-2 patch scan.
+    pub fn publish_metal_write_protected_intervals(&mut self, intervals: &[(usize, usize)]) {
+        if self.registry.metal.is_some() {
+            crate::metal::publish_write_protected_intervals(&self.session, intervals);
+        }
+    }
+
+    /// Lets the installed Metal routes begin what stage 3's points allow;
+    /// call it after parking them, ahead of stage 4.
+    pub fn begin_metal_stage4_head_starts(&mut self) {
+        if let Some(metal) = &self.registry.metal {
+            crate::metal::begin_stage4_head_starts(metal, &mut self.session);
+        }
+    }
+}
+
 impl<F: JoltField, PCS: CommitmentScheme<Field = F>> JoltBackend<F, PCS> {
     /// Borrow the registry for a proof with owned or borrowed execution data.
     pub fn with_witness<'a>(
@@ -284,7 +357,7 @@ impl<F: JoltField, PCS: CommitmentScheme<Field = F>> JoltBackend<F, PCS> {
 }
 
 impl<F: JoltField, PCS: CommitmentScheme<Field = F>> KernelContext<'_, F, JoltBackend<F, PCS>> {
-    pub fn build_round_scheduler(&mut self) -> Box<dyn RoundScheduler<F>> {
+    pub fn build_round_scheduler(&mut self) -> Box<dyn RoundScheduler<F, SumcheckKernelError<F>>> {
         self.registry.round_scheduler.build(&mut self.session)
     }
 
