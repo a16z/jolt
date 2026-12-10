@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796932532596,
+  "lastUpdate": 1796933281526,
   "repoUrl": "https://github.com/a16z/jolt",
   "entries": {
     "Benchmarks": [
@@ -280786,6 +280786,270 @@ window.BENCHMARK_DATA = {
           {
             "name": "stdlib-mem",
             "value": 889100,
+            "unit": "KB",
+            "extra": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "qvd@andrew.cmu.edu",
+            "name": "Quang Dao",
+            "username": "quangvdao"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "aef5d5d6109db55d3a1172558a9ad7b8eeb52157",
+          "message": "refactor(akita): extract jolt-akita-verifier and enforce CI verifier isolation (#2570)\n\n* refactor(openings,verifier): split verifier and prover CommitmentScheme traits (#2572)\n\n* refactor(openings,verifier): split VerifierCommitmentScheme from prover CommitmentScheme traits\n\n* fix(jolt-sdk): use VerifierCommitmentScheme::VerifierSetup in #[jolt::provable]\n\n* refactor(crypto,openings): move combine onto HomomorphicCommitment\n\n`combine` reads only the commitment type and its field, so it now lives\non `HomomorphicCommitment` with a default fold over `linear_combine`,\nwhich replaces jolt-crypto's private `combine_commitments`. Group\ncommitments use their MSM, and `DoryCommitment` keeps dory-pcs's GT\nmulti-exponentiation.\n\n`AdditivelyHomomorphic` now splits like the PR's other traits.\n`VerifierAdditivelyHomomorphic` is a method-free marker for schemes whose\ncommitment map is linear and whose combined commitments open. The\nprover-side `AdditivelyHomomorphic` owns `combine_hints`, which no longer\nsits on every `CommitmentScheme` with a default that returns an empty\nhint.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Michael Zhu <mchl.zhu.96@gmail.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\n\n* refactor(akita): split jolt-akita-verifier from prover dependencies and enforce CI graph isolation\n\n* refactor(akita): replace the AkitaVerifierResources wrapper with a function\n\njolt_akita::AkitaVerifierResources was a newtype over the verifier\ncrate's type whose only behavior was a prepare that derives setup-prefix\ncommitments with the prover's CpuBackend. Two public types with one name\nand different prepare semantics let an import swap compile and then fail\non schedules with prefix slots.\n\njolt_akita now re-exports jolt_akita_verifier::AkitaVerifierResources and\nexposes prepare_verifier_resources for the prefix-deriving path. The\nforwarding prepare_with_trusted_setup and the Deref impl go away.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* refactor(akita-verifier): implement VerifierCommitmentScheme and VerifierGroupBatchOpening directly\n\n* chore(deps): bump crate-ci/typos from 1.52.2 to 1.53.0 (#2575)\n\nBumps [crate-ci/typos](https://github.com/crate-ci/typos) from 1.52.2 to 1.53.0.\n- [Release notes](https://github.com/crate-ci/typos/releases)\n- [Changelog](https://github.com/crate-ci/typos/blob/main/CHANGELOG.md)\n- [Commits](https://github.com/crate-ci/typos/compare/276087d9a4f06398b3e04825487805e2d7375888...530a344fe896d73d3051f14d9985d10463c95fba)\n\n---\nupdated-dependencies:\n- dependency-name: crate-ci/typos\n  dependency-version: 1.53.0\n  dependency-type: direct:production\n  update-type: version-update:semver-minor\n...\n\nSigned-off-by: dependabot[bot] <support@github.com>\nCo-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>\n\n* chore(deps): bump actions/setup-node from 7.1.0 to 7.2.0 (#2577)\n\nBumps [actions/setup-node](https://github.com/actions/setup-node) from 7.1.0 to 7.2.0.\n- [Release notes](https://github.com/actions/setup-node/releases)\n- [Commits](https://github.com/actions/setup-node/compare/949feb2413d6458794dcd2491c4babbbce0c15c1...8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce)\n\n---\nupdated-dependencies:\n- dependency-name: actions/setup-node\n  dependency-version: 7.2.0\n  dependency-type: direct:production\n  update-type: version-update:semver-minor\n...\n\nSigned-off-by: dependabot[bot] <support@github.com>\nCo-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>\n\n* chore(deps): bump astral-sh/setup-uv from 10.4.0 to 10.4.2 (#2579)\n\nBumps [astral-sh/setup-uv](https://github.com/astral-sh/setup-uv) from 10.4.0 to 10.4.2.\n- [Release notes](https://github.com/astral-sh/setup-uv/releases)\n- [Commits](https://github.com/astral-sh/setup-uv/compare/1db35dd8eee11c5894872e0b383ae6c406cf738d...36300bab3f61b84e19f32b6bd26b7897f3c7e951)\n\n---\nupdated-dependencies:\n- dependency-name: astral-sh/setup-uv\n  dependency-version: 10.4.2\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n...\n\nSigned-off-by: dependabot[bot] <support@github.com>\nCo-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>\n\n* chore(deps): bump spinners from 4.2.0 to 5.0.0 (#2574)\n\nBumps [spinners](https://github.com/fgribreau/spinners) from 4.2.0 to 5.0.0.\n- [Release notes](https://github.com/fgribreau/spinners/releases)\n- [Commits](https://github.com/fgribreau/spinners/compare/v4.2.0...v5.0.0)\n\n---\nupdated-dependencies:\n- dependency-name: spinners\n  dependency-version: 5.0.0\n  dependency-type: direct:production\n  update-type: version-update:semver-major\n...\n\nSigned-off-by: dependabot[bot] <support@github.com>\nCo-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>\n\n* chore(deps): bump cc from 1.11.1 to 1.13.0 (#2576)\n\nBumps [cc](https://github.com/rust-lang/cc-rs) from 1.11.1 to 1.13.0.\n- [Release notes](https://github.com/rust-lang/cc-rs/releases)\n- [Changelog](https://github.com/rust-lang/cc-rs/blob/main/CHANGELOG.md)\n- [Commits](https://github.com/rust-lang/cc-rs/compare/cc-v1.11.1...cc-v1.13.0)\n\n---\nupdated-dependencies:\n- dependency-name: cc\n  dependency-version: 1.13.0\n  dependency-type: direct:production\n  update-type: version-update:semver-minor\n...\n\nSigned-off-by: dependabot[bot] <support@github.com>\nCo-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>\n\n* chore(deps): bump taiki-e/install-action from 2.90.13 to 2.90.16 (#2573)\n\nUpdate the pinned installer and replace yanked ecdsa 0.17.0 with 0.17.1 so the existing Cargo Audit check passes without exceptions.\n\n* chore(deps): bump env_logger from 0.11.11 to 0.11.12 (#2580)\n\nLock the requested env_logger version and its required Jiff 1 dependencies without rewriting unrelated Windows dependency entries.\n\n---------\n\nSigned-off-by: dependabot[bot] <support@github.com>\nCo-authored-by: Michael Zhu <mchl.zhu.96@gmail.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>\nCo-authored-by: Michael Zhu <8365992+moodlezoup@users.noreply.github.com>",
+          "timestamp": "2026-12-10T11:17:24-08:00",
+          "tree_id": "2081720cbe9a399f1becaaa8d69e8a35a1cd3599",
+          "url": "https://github.com/a16z/jolt/commit/aef5d5d6109db55d3a1172558a9ad7b8eeb52157"
+        },
+        "date": 1796933273754,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "advice-demo-time",
+            "value": 2.6409,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "advice-demo-mem",
+            "value": 917060,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "alloc-time",
+            "value": 0.8284,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "alloc-mem",
+            "value": 464136,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-mem",
+            "value": 464000,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-mem",
+            "value": 463640,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-time",
+            "value": 0.4531,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-mem",
+            "value": 464128,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-mem",
+            "value": 917188,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-time",
+            "value": 0.9947,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-mem",
+            "value": 463820,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-time",
+            "value": 2.6338,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-mem",
+            "value": 463620,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-time",
+            "value": 2.6272,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-mem",
+            "value": 131044,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "modinv-time",
+            "value": 1.1222,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "modinv-mem",
+            "value": 917940,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-time",
+            "value": 0.358,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-mem",
+            "value": 463852,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-time",
+            "value": 0.2584,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-mem",
+            "value": 463872,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-time",
+            "value": 14.3515,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-mem",
+            "value": 463432,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "random-time",
+            "value": 2.9865,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "random-mem",
+            "value": 463472,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-time",
+            "value": 20.5197,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-mem",
+            "value": 729372,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-time",
+            "value": 9.4581,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-mem",
+            "value": 611432,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-time",
+            "value": 41.7697,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-mem",
+            "value": 619416,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-time",
+            "value": 1.0084,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-mem",
+            "value": 464148,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-time",
+            "value": 1.1821,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-mem",
+            "value": 464104,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-time",
+            "value": 10.8869,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-mem",
+            "value": 917940,
             "unit": "KB",
             "extra": ""
           }
