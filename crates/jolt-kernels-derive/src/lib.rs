@@ -6,11 +6,11 @@
 //! slot, delegating `prepare` and `implementation` to `self.<field>`, and one
 //! `jolt_kernels::KernelSlot<F, R>` impl naming the slot by the field's
 //! identifier. The field's own type IS the relation→slot mapping — declared
-//! once, restated nowhere. Fields whose type
-//! never names `PrepareKernel` (bespoke slots such as commitment streaming or
-//! the joint opening) are skipped. The test is syntactic: a field whose type
-//! names `PrepareKernel` in any other shape (an extra object bound, a wrapper,
-//! a wrong argument count) is a derive error at that field, while a slot
+//! once, restated nowhere. Fields whose type never names `PrepareKernel`
+//! (bespoke slots such as commitment streaming or the joint opening) are
+//! skipped. The test is syntactic: a field whose type names `PrepareKernel` in
+//! any other shape (an extra object bound, a wrapper, a wrong argument count)
+//! is a derive error at that field, while a slot
 //! spelled through a type alias or a renamed import never names it, is
 //! skipped, and surfaces as a missing `PrepareKernel` bound at the consumer
 //! that needs it. The emitted impls reference `PrepareKernel` and its
