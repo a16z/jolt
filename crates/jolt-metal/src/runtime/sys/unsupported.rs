@@ -2,12 +2,18 @@
 //! uninhabited and its methods are statically unreachable.
 
 use std::env::consts::OS;
+use std::ffi::c_void;
+use std::ptr::NonNull;
 
 use crate::error::MetalError;
 use crate::runtime::batch::Binding;
 use crate::runtime::device::DeviceInfo;
 use crate::runtime::library::PipelineInfo;
 use crate::runtime::sys::RawBatchOutcome;
+
+pub(crate) fn host_page_size() -> usize {
+    4_096
+}
 
 pub(crate) enum RawDevice {}
 
@@ -26,7 +32,26 @@ impl RawDevice {
         match *self {}
     }
 
+    pub(crate) fn new_zeroed_buffer_unfaulted(
+        &self,
+        _bytes: usize,
+    ) -> Result<RawBuffer, MetalError> {
+        match *self {}
+    }
+
     pub(crate) fn new_buffer_with_bytes(&self, _data: &[u8]) -> Result<RawBuffer, MetalError> {
+        match *self {}
+    }
+
+    /// # Safety
+    ///
+    /// Same safety contract as `macos::RawDevice::new_buffer_with_bytes_no_copy`;
+    /// unreachable because `RawDevice` is uninhabited on non-macOS targets.
+    pub(crate) unsafe fn new_buffer_with_bytes_no_copy(
+        &self,
+        _ptr: NonNull<c_void>,
+        _backing_bytes: usize,
+    ) -> Result<RawBuffer, MetalError> {
         match *self {}
     }
 
@@ -49,14 +74,35 @@ impl RawLibrary {
     ) -> Result<(RawPipeline, PipelineInfo), MetalError> {
         match *self {}
     }
+
+    #[cfg(feature = "test-utils")]
+    pub(crate) fn pipeline_binary_archive(
+        &self,
+        _device: &RawDevice,
+        _kernel: &str,
+    ) -> Result<Vec<u8>, MetalError> {
+        match *self {}
+    }
 }
 
 pub(crate) enum RawPipeline {}
 
 pub(crate) enum RawBuffer {}
+pub(crate) enum RawBufferResidency {}
 
 impl RawBuffer {
+    pub(crate) fn attach_residency(
+        &self,
+        _device: &RawDevice,
+    ) -> Result<Option<RawBufferResidency>, MetalError> {
+        match *self {}
+    }
+
     pub(crate) fn host_bytes(&mut self, _len: usize) -> Option<&[u8]> {
+        match *self {}
+    }
+
+    pub(crate) fn host_bytes_mut(&mut self, _len: usize) -> Option<&mut [u8]> {
         match *self {}
     }
 }
