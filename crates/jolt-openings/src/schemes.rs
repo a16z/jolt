@@ -112,14 +112,6 @@ pub trait CommitmentScheme: VerifierCommitmentScheme {
             "this commitment scheme has no native commitment group".to_owned(),
         ))
     }
-
-    /// Combines commit-time hints for an opening of a linear combination.
-    fn combine_hints(
-        _hints: Vec<Self::OpeningHint>,
-        _scalars: &[Self::Field],
-    ) -> Self::OpeningHint {
-        Self::OpeningHint::default()
-    }
 }
 
 /// Verifies an opening of zero or more independently committed groups and a final
@@ -231,12 +223,31 @@ pub trait TransparentObjectSetup: CommitmentScheme {
     ) -> Result<(Self::ProverSetup, Self::VerifierSetup), OpeningsError>;
 }
 
-/// C = Σ s_i · C_i.
-pub trait AdditivelyHomomorphic: VerifierCommitmentScheme
+/// A scheme whose commitment map is linear: if `C_i` commits to `f_i`, then
+/// [`HomomorphicCommitment::combine`] of the `C_i` with scalars `s_i` commits
+/// to `Σ s_i · f_i`, and [`VerifierCommitmentScheme::verify`] checks openings
+/// of that combined commitment. A random linear combination of opening claims
+/// therefore reduces to one opening.
+///
+/// The implementing scheme asserts this; no type enforces it. A linear
+/// `Output` alone does not suffice: a lattice commitment is linear, but a
+/// combination with full-field scalars leaves the norm bound its openings
+/// require.
+pub trait VerifierAdditivelyHomomorphic: VerifierCommitmentScheme
 where
     Self::Output: HomomorphicCommitment<Self::Field>,
 {
-    fn combine(commitments: &[Self::Output], scalars: &[Self::Field]) -> Self::Output;
+}
+
+/// Opens linear combinations of commitments for a
+/// [`VerifierAdditivelyHomomorphic`] scheme.
+pub trait AdditivelyHomomorphic: CommitmentScheme + VerifierAdditivelyHomomorphic
+where
+    Self::Output: HomomorphicCommitment<Self::Field>,
+{
+    /// Combines commit-time hints into the hint for opening the commitment
+    /// that [`HomomorphicCommitment::combine`] forms from the same scalars.
+    fn combine_hints(hints: Vec<Self::OpeningHint>, scalars: &[Self::Field]) -> Self::OpeningHint;
 }
 
 /// Incremental commitment without full materialization, plus the one-hot
@@ -554,7 +565,7 @@ type HomomorphicRlcSource<'a, F> = RlcSource<F, &'a (dyn MultilinearPoly<F> + 'a
 
 impl<PCS> BatchOpeningScheme for HomomorphicBatch<PCS>
 where
-    PCS: CommitmentScheme + AdditivelyHomomorphic,
+    PCS: AdditivelyHomomorphic,
     PCS::Output: HomomorphicCommitment<PCS::Field>,
 {
     type Field = PCS::Field;
@@ -626,7 +637,7 @@ where
         let scalars = transcript.challenge_powers(statement.claims.len())?;
         let joint_eval = statement.joint_eval(&scalars);
         let commitments = statement.commitments();
-        let joint_commitment = PCS::combine(&commitments, &scalars);
+        let joint_commitment = PCS::Output::combine(&commitments, &scalars);
         PCS::verify(
             &joint_commitment,
             statement.point.as_slice(),
@@ -804,7 +815,7 @@ where
             ));
         }
         let scalars = transcript.challenge_powers(commitments.len())?;
-        let joint_commitment = PCS::combine(&commitments, &scalars);
+        let joint_commitment = PCS::Output::combine(&commitments, &scalars);
         let hiding_commitment = PCS::verify_zk(
             &joint_commitment,
             point.as_slice(),

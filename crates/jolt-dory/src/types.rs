@@ -2,12 +2,15 @@ use std::io::Cursor;
 
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use dory::backends::arkworks::{
-    ArkDoryProof, ArkG1, ArkG2, ArkGT, ArkworksProverSetup, ArkworksVerifierSetup,
+    ArkDoryProof, ArkFr, ArkG1, ArkG2, ArkGT, ArkworksProverSetup, ArkworksVerifierSetup, BN254,
 };
+use dory::primitives::arithmetic::PairingCurve;
 use jolt_crypto::{Bn254G1, Bn254GT, HomomorphicCommitment};
 use jolt_field::Fr;
 use jolt_transcript::Encoding;
 use serde::{de::Error, Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::scheme::{ark_to_jolt_gt, jolt_fr_to_ark, jolt_gt_to_ark};
 
 /// Caps attacker-supplied round counts during proof deserialization, matching
 /// `dory-pcs`'s `num_rounds < 64` bound. Jolt's balanced matrix runs
@@ -61,6 +64,24 @@ impl HomomorphicCommitment<Fr> for DoryCommitment {
     #[inline]
     fn linear_combine(c1: &Self, c2: &Self, scalar: &Fr) -> Self {
         Self(HomomorphicCommitment::linear_combine(&c1.0, &c2.0, scalar))
+    }
+
+    /// Uses dory-pcs's windowed GT multi-exponentiation; `Bn254GT::msm`
+    /// exponentiates term by term.
+    #[tracing::instrument(skip_all, name = "DoryCommitment::combine")]
+    fn combine(commitments: &[Self], scalars: &[Fr]) -> Self {
+        assert_eq!(
+            commitments.len(),
+            scalars.len(),
+            "combine: commitments/scalars length mismatch"
+        );
+        let ark_commitments: Vec<ArkGT> =
+            commitments.iter().map(|c| jolt_gt_to_ark(&c.0)).collect();
+        let ark_scalars: Vec<ArkFr> = scalars.iter().map(jolt_fr_to_ark).collect();
+        Self(ark_to_jolt_gt(&BN254::gt_msm(
+            &ark_commitments,
+            &ark_scalars,
+        )))
     }
 }
 

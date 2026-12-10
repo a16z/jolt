@@ -6,11 +6,12 @@
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 
-use jolt_dory::{DoryScheme, DoryVerifierSetup};
+use jolt_crypto::HomomorphicCommitment;
+use jolt_dory::{DoryCommitment, DoryScheme, DoryVerifierSetup};
 use jolt_field::{Field, Fr};
 use jolt_openings::{
-    CommitmentScheme, StreamingCommitment, VerifierCommitmentScheme, VerifierZkOpeningScheme,
-    ZkOpeningScheme,
+    AdditivelyHomomorphic, CommitmentScheme, StreamingCommitment, VerifierCommitmentScheme,
+    VerifierZkOpeningScheme, ZkOpeningScheme,
 };
 use jolt_poly::{OneHotPolynomial, Polynomial};
 use jolt_transcript::Blake2b512;
@@ -178,12 +179,7 @@ fn bench_combine(c: &mut Criterion) {
         let s_b = <Fr as Field>::random(&mut rng);
 
         group.bench_with_input(BenchmarkId::from_parameter(num_vars), &num_vars, |b, _| {
-            b.iter(|| {
-                <DoryScheme as jolt_openings::AdditivelyHomomorphic>::combine(
-                    &[commit_a.clone(), commit_b.clone()],
-                    &[s_a, s_b],
-                )
-            });
+            b.iter(|| DoryCommitment::combine(&[commit_a.clone(), commit_b.clone()], &[s_a, s_b]));
         });
     }
     group.finish();

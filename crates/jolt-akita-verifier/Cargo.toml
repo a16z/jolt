@@ -28,7 +28,6 @@ zk = [
   "dep:jolt-zk",
 ]
 ntt-inline = ["akita-algebra/ntt-inline"]
-field-inline = []
 profiling = ["parallel"]
 
 [dependencies]

@@ -130,7 +130,7 @@ jobs:
           target: ${{ matrix.workspace == 'jolt-eval' && 'riscv64imac-unknown-none-elf' || '' }}
           cache: false
       - name: Install pinned cargo-fuzz
-        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: cargo-fuzz@0.13.2
       # Caches follow rust.yml's strategy: only main saves, because a

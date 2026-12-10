@@ -3,8 +3,8 @@ use std::marker::PhantomData;
 use jolt_crypto::{Commitment, HomomorphicCommitment};
 use jolt_field::JoltField;
 use jolt_openings::{
-    AdditivelyHomomorphic, CommitmentScheme, OpeningsError, VerifierCommitmentScheme,
-    VerifierZkOpeningScheme, ZkOpeningScheme,
+    AdditivelyHomomorphic, CommitmentScheme, OpeningsError, VerifierAdditivelyHomomorphic,
+    VerifierCommitmentScheme, VerifierZkOpeningScheme, ZkOpeningScheme,
 };
 use jolt_poly::{MultilinearPoly, Polynomial};
 use jolt_transcript::{Encoding, FieldTranscript};
@@ -132,22 +132,19 @@ impl<F: JoltField> HomomorphicCommitment<F> for MockCommitment<F> {
     }
 }
 
+impl<F> VerifierAdditivelyHomomorphic for MockCommitmentScheme<F> where
+    F: JoltField + Serialize + DeserializeOwned
+{
+}
+
 impl<F> AdditivelyHomomorphic for MockCommitmentScheme<F>
 where
     F: JoltField + Serialize + DeserializeOwned,
 {
-    fn combine(commitments: &[Self::Output], scalars: &[Self::Field]) -> Self::Output {
-        assert_eq!(commitments.len(), scalars.len());
-        let len = commitments.first().map_or(0, |c| c.evaluations.len());
-        let mut result = vec![F::zero(); len];
-        for (commitment, scalar) in commitments.iter().zip(scalars.iter()) {
-            for (result, evaluation) in result.iter_mut().zip(commitment.evaluations.iter()) {
-                *result += *scalar * *evaluation;
-            }
-        }
-        MockCommitment {
-            evaluations: result,
-        }
+    fn combine_hints(
+        _hints: Vec<Self::OpeningHint>,
+        _scalars: &[Self::Field],
+    ) -> Self::OpeningHint {
     }
 }
 

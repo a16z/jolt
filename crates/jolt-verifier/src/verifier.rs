@@ -13,7 +13,7 @@ use jolt_openings::VerifierCommitmentScheme;
 #[cfg(feature = "akita")]
 use jolt_openings::VerifierGroupBatchOpening;
 #[cfg(not(feature = "akita"))]
-use jolt_openings::{AdditivelyHomomorphic, VerifierZkOpeningScheme};
+use jolt_openings::{VerifierAdditivelyHomomorphic, VerifierZkOpeningScheme};
 use jolt_program::preprocess::ram::write_protected_word_intervals;
 use jolt_program::preprocess::{compute_max_ram_k, compute_min_ram_k};
 use jolt_sumcheck::SumcheckProof;
@@ -56,7 +56,7 @@ pub fn verify<'a, F, PCS, VC, T>(
 where
     F: JoltField + Encoding,
     PCS: VerifierCommitmentScheme<Field = F>
-        + AdditivelyHomomorphic
+        + VerifierAdditivelyHomomorphic
         + VerifierZkOpeningScheme<HidingCommitment = VC::Output>,
     PCS::Output: Encoding + HomomorphicCommitment<F>,
     VC: VectorCommitment<Field = F>,

@@ -21,7 +21,7 @@ parallel = [
 # jolt-transcript has no guest inline.
 ntt-inline = ["jolt-akita-verifier/ntt-inline"]
 # Enables field-inline schedule coverage alongside the prover's field profile.
-field-inline = ["jolt-akita-verifier/field-inline"]
+field-inline = []
 profiling = ["parallel", "jolt-akita-verifier/profiling"]
 zk = [
   "jolt-akita-verifier/zk",

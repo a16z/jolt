@@ -210,6 +210,7 @@ impl AkitaZkVerifierShape {
                 one_hot: bytes.into(),
             }),
             prepared: None,
+            setup_prefixes: None,
             backend_cache: BackendVerifierCache::default(),
         })
     }
