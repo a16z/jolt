@@ -56,11 +56,20 @@ use crate::round_proof::{excess_degree, RoundMessage};
 /// member's first active round, and the final active round's challenge arrives
 /// through the terminal [`finish_rounds`](Self::finish_rounds).
 ///
-/// `Err` is the kernel's error. The batched engine uses the default
-/// [`SumcheckError`]; [`prove_single`](crate::prove_single) takes any error
-/// that embeds one, so a kernel can report its own failures.
+/// `Err` is the kernel's error. Both [`prove_batch`] and
+/// [`prove_single`](crate::prove_single) take any error that embeds
+/// [`SumcheckError`], so a kernel can report its own failures; the default is
+/// [`SumcheckError`].
 pub trait ProveRounds<F: Field, Err = SumcheckError<F>> {
     fn num_rounds(&self) -> usize;
+
+    /// Where the member's next [`prove_round`](Self::prove_round) call spends
+    /// its time. Scheduling metadata only: a [`RoundScheduler`] may overlap
+    /// accelerator members with host members; the statement, messages, and
+    /// transcript do not depend on it.
+    fn execution_domain(&self) -> RoundExecutionDomain {
+        RoundExecutionDomain::Host
+    }
 
     /// Bind `bind` — the member's previous active round's challenge (`None`
     /// on its first active round) — then compute the round polynomial for
@@ -81,17 +90,27 @@ pub trait ProveRounds<F: Field, Err = SumcheckError<F>> {
     fn finish_rounds(&mut self, bind: F) -> Result<(), Err>;
 }
 
-pub struct MemberRound<'a, F: Field> {
+/// The resource a member's next round occupies.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RoundExecutionDomain {
+    /// The host thread pool.
+    #[default]
+    Host,
+    /// A compute device; the calling thread mostly waits.
+    Accelerator,
+}
+
+pub struct MemberRound<'a, F: Field, Err = SumcheckError<F>> {
     pub index: usize,
     pub local_round: usize,
     pub bind: Option<F>,
     pub claim: F,
-    pub member: &'a mut dyn ProveRounds<F>,
+    pub member: &'a mut dyn ProveRounds<F, Err>,
     pub message: Option<UnivariatePoly<F>>,
 }
 
-impl<F: Field> MemberRound<'_, F> {
-    pub fn run(&mut self) -> Result<(), SumcheckError<F>> {
+impl<F: Field, Err> MemberRound<'_, F, Err> {
+    pub fn run(&mut self) -> Result<(), Err> {
         self.message = Some(
             self.member
                 .prove_round(self.bind, self.local_round, self.claim)?,
@@ -101,13 +120,13 @@ impl<F: Field> MemberRound<'_, F> {
 }
 
 /// One ever-active member and its final bind, for after the round loop.
-pub struct MemberFinish<'a, F: Field> {
+pub struct MemberFinish<'a, F: Field, Err = SumcheckError<F>> {
     pub bind: F,
-    pub member: &'a mut dyn ProveRounds<F>,
+    pub member: &'a mut dyn ProveRounds<F, Err>,
 }
 
-impl<F: Field> MemberFinish<'_, F> {
-    pub fn run(&mut self) -> Result<(), SumcheckError<F>> {
+impl<F: Field, Err> MemberFinish<'_, F, Err> {
+    pub fn run(&mut self) -> Result<(), Err> {
         self.member.finish_rounds(self.bind)
     }
 }
@@ -116,27 +135,19 @@ impl<F: Field> MemberFinish<'_, F> {
 /// activity, padding, fold, round-sum checks, and transcript stay in
 /// [`prove_batch`]. Leaving a handle's message unset is
 /// [`SumcheckError::MissingRoundMessage`].
-pub trait RoundScheduler<F: Field> {
-    fn batch_prove_round(
-        &mut self,
-        work: &mut [MemberRound<'_, F>],
-    ) -> Result<(), SumcheckError<F>>;
+pub trait RoundScheduler<F: Field, Err = SumcheckError<F>> {
+    fn batch_prove_round(&mut self, work: &mut [MemberRound<'_, F, Err>]) -> Result<(), Err>;
 
-    fn batch_finish_rounds(
-        &mut self,
-        finishes: &mut [MemberFinish<'_, F>],
-    ) -> Result<(), SumcheckError<F>>;
+    fn batch_finish_rounds(&mut self, finishes: &mut [MemberFinish<'_, F, Err>])
+        -> Result<(), Err>;
 }
 
 /// Declaration-order traversal. Stateless.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SequentialRounds;
 
-impl<F: Field> RoundScheduler<F> for SequentialRounds {
-    fn batch_prove_round(
-        &mut self,
-        work: &mut [MemberRound<'_, F>],
-    ) -> Result<(), SumcheckError<F>> {
+impl<F: Field, Err> RoundScheduler<F, Err> for SequentialRounds {
+    fn batch_prove_round(&mut self, work: &mut [MemberRound<'_, F, Err>]) -> Result<(), Err> {
         for item in work.iter_mut() {
             item.run()?;
         }
@@ -145,8 +156,8 @@ impl<F: Field> RoundScheduler<F> for SequentialRounds {
 
     fn batch_finish_rounds(
         &mut self,
-        finishes: &mut [MemberFinish<'_, F>],
-    ) -> Result<(), SumcheckError<F>> {
+        finishes: &mut [MemberFinish<'_, F, Err>],
+    ) -> Result<(), Err> {
         for item in finishes.iter_mut() {
             item.run()?;
         }
@@ -201,23 +212,25 @@ fn trim_round_polynomial<F: Field>(mut coefficients: Vec<F>) -> UnivariatePoly<F
     name = "prove_batch",
     fields(num_rounds = prelude.max_num_vars(), members = members.len())
 )]
-pub fn prove_batch<F, R, T>(
+pub fn prove_batch<F, R, T, Err>(
     prelude: &BatchPrelude<F>,
-    members: &mut [&mut dyn ProveRounds<F>],
-    scheduler: &mut dyn RoundScheduler<F>,
+    members: &mut [&mut dyn ProveRounds<F, Err>],
+    scheduler: &mut dyn RoundScheduler<F, Err>,
     recorder: &mut R,
     transcript: &mut T,
-) -> Result<ProvedBatch<F>, SumcheckError<F>>
+) -> Result<ProvedBatch<F>, Err>
 where
     F: Field,
     R: SumcheckRecorder<F>,
     T: FieldTranscript<F> + ProverTranscript,
+    Err: From<SumcheckError<F>>,
 {
     if members.len() != prelude.members.len() {
         return Err(SumcheckError::BatchMemberCountMismatch {
             expected: prelude.members.len(),
             got: members.len(),
-        });
+        }
+        .into());
     }
     for (index, (member, described)) in members.iter().zip(&prelude.members).enumerate() {
         if member.num_rounds() != described.rounds {
@@ -225,7 +238,8 @@ where
                 member: index,
                 expected: described.rounds,
                 got: member.num_rounds(),
-            });
+            }
+            .into());
         }
     }
     prelude.validate()?;
@@ -259,7 +273,7 @@ where
         let _round_span = tracing::info_span!("sumcheck_round", round).entered();
 
         let mut batched_coefficients = vec![F::zero(); degree + 1];
-        let mut work: Vec<MemberRound<'_, F>> = Vec::with_capacity(members.len());
+        let mut work: Vec<MemberRound<'_, F, Err>> = Vec::with_capacity(members.len());
         for (index, ((member, described), (claim, pending_bind))) in members
             .iter_mut()
             .zip(&prelude.members)
@@ -308,7 +322,8 @@ where
                     member: item.index,
                     got,
                     max: degree,
-                });
+                }
+                .into());
             }
             let out_of_range = || SumcheckError::RoundMemberIndexOutOfRange {
                 member: item.index,
@@ -333,7 +348,8 @@ where
                 round,
                 expected: running_claim,
                 actual: round_sum,
-            });
+            }
+            .into());
         }
 
         let challenge = recorder.absorb_round(&batched_poly, degree, transcript)?;
@@ -366,7 +382,7 @@ where
         .map(|claim| claim.padding * claim.native)
         .collect();
 
-    let mut finishes: Vec<MemberFinish<'_, F>> = Vec::with_capacity(members.len());
+    let mut finishes: Vec<MemberFinish<'_, F, Err>> = Vec::with_capacity(members.len());
     for (member, bind) in members.iter_mut().zip(pending_binds.iter()) {
         if let Some(bind) = *bind {
             finishes.push(MemberFinish {
