@@ -8,8 +8,9 @@ use std::{
     collections::BTreeMap,
     env,
     fmt::Debug,
+    io::{BufRead, BufReader},
     num::NonZeroUsize,
-    process::Command,
+    process::{self, Command, Stdio},
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -36,8 +37,8 @@ struct Timings {
     ns: BTreeMap<&'static str, u64>,
 }
 
-#[derive(Clone, Default)]
-struct Measurements(Arc<Mutex<Timings>>);
+#[derive(Clone)]
+struct Measurements(Arc<Mutex<Timings>>, bool);
 
 impl Subscriber for Measurements {
     fn enabled(&self, meta: &Metadata<'_>) -> bool {
@@ -64,8 +65,12 @@ impl Subscriber for Measurements {
     }
 
     fn enter(&self, id: &Id) {
-        self.0.lock().expect("timings lock").spans[id.into_u64() as usize - 1].1 =
-            Some(Instant::now());
+        let mut state = self.0.lock().expect("timings lock");
+        let (name, started) = &mut state.spans[id.into_u64() as usize - 1];
+        if self.1 {
+            eprintln!("phase_enter={name} pid={}", process::id());
+        }
+        *started = Some(Instant::now());
     }
 
     fn exit(&self, id: &Id) {
@@ -73,6 +78,9 @@ impl Subscriber for Measurements {
         let (name, started) = &mut state.spans[id.into_u64() as usize - 1];
         let (name, time) = (*name, started.take().expect("paired span").elapsed());
         *state.ns.entry(name).or_default() += time.as_nanos() as u64;
+        if self.1 {
+            eprintln!("phase_exit={name} pid={}", process::id());
+        }
     }
 }
 
@@ -126,33 +134,93 @@ fn clear_vs_akita_zk() {
         if let Some(threads) = &threads {
             let _ = command.env("RAYON_NUM_THREADS", threads);
         }
-        let output = command.output().expect("launch benchmark");
-        print!("{}", String::from_utf8_lossy(&output.stdout));
-        let stats = String::from_utf8_lossy(&output.stderr);
-        eprint!("{stats}");
-        assert!(output.status.success(), "{name}: {}", output.status);
-        let rss = stats
-            .lines()
-            .find_map(|line| {
+        let mut child = command
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("launch benchmark");
+        let stderr = child.stderr.take().expect("benchmark stderr pipe");
+        let mut rss = None;
+        for line in BufReader::new(stderr).lines() {
+            let line = line.expect("read benchmark stderr");
+            eprintln!("{line}");
+            rss = rss.or_else(|| {
                 if let Some((bytes, _)) = line.trim().split_once("  maximum resident set size") {
                     bytes.trim().parse::<u64>().ok()
                 } else if let Some((_, kib)) =
                     line.split_once("Maximum resident set size (kbytes):")
                 {
-                    kib.trim()
-                        .parse::<u64>()
-                        .ok()
-                        .and_then(|size| size.checked_mul(1024))
+                    kib.trim().parse::<u64>().ok()?.checked_mul(1024)
                 } else {
                     None
                 }
-            })
-            .expect("time reports maximum resident set size");
-        println!(
-            "{name} peak_rss_bytes={rss} peak_rss_mib={:.3}",
-            rss as f64 / (1024.0 * 1024.0)
-        );
+            });
+        }
+        let status = child.wait().expect("wait for benchmark");
+        if let Some(rss) = rss {
+            println!(
+                "{name} peak_rss_bytes={rss} peak_rss_mib={:.3}",
+                rss as f64 / (1024.0 * 1024.0)
+            );
+        }
+        assert!(status.success(), "{name}: {status}");
+        assert!(rss.is_some(), "{name}: time did not report peak RSS");
     }
+}
+
+#[cfg(feature = "zk")]
+#[test]
+#[ignore = "checks large-domain O6 benchmark schedule admission without long guest executions"]
+fn akita_zk_benchmark_schedule_admission() {
+    use super::{AkitaField, ProverConfig};
+
+    super::support::with_zk_stack(|| {
+        let run = fibonacci(10, 1 << 26);
+        let ram_size = config(&run).ram_K;
+        let schedules = super::clear_schedules();
+        let mut all_admitted = true;
+        for log_trace_length in 24..=26 {
+            for log_k_chunk in [4, 8] {
+                let mut config = ProverConfig::from_padded_dimensions::<AkitaField>(
+                    1 << log_trace_length,
+                    ram_size,
+                    1 << 26,
+                )
+                .expect("benchmark trace dimensions");
+                config.one_hot_config.log_k_chunk = log_k_chunk;
+                let prover = setup(&config);
+                let result = zk::preprocess_full(
+                    &schedules,
+                    &prover,
+                    run.preprocessing.clone(),
+                    &config,
+                    false,
+                    false,
+                )
+                .map_err(|error| error.to_string())
+                .and_then(|preprocessing| {
+                    drop(prover);
+                    drop(preprocessing.pcs_setup);
+                    prepare_verifier(
+                        &preprocessing.verifier,
+                        &verifier_setup(&config),
+                        &config,
+                        (false, false),
+                    )
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+                });
+                let k = 1 << log_k_chunk;
+                match result {
+                    Ok(()) => println!("T=2^{log_trace_length} OneHotK{k}: admitted"),
+                    Err(error) => {
+                        all_admitted = false;
+                        println!("T=2^{log_trace_length} OneHotK{k}: {error}");
+                    }
+                }
+            }
+        }
+        assert!(all_admitted, "missing benchmark schedule coverage");
+    });
 }
 
 #[expect(
@@ -160,6 +228,13 @@ fn clear_vs_akita_zk() {
     reason = "fail the benchmark on an invalid workload selector"
 )]
 fn measure(name: &str) {
+    let memory_phases = env::var_os("JOLT_BENCH_MEMORY_PHASES").is_some();
+    let phase = |phase| {
+        if memory_phases {
+            eprintln!("phase={phase} pid={}", process::id());
+        }
+    };
+    phase("guest_trace");
     let run = match name {
         "muldiv" => muldiv(),
         "fib1500" => fibonacci(1500, 1 << 16),
@@ -171,6 +246,8 @@ fn measure(name: &str) {
         "fib320000" => fibonacci(320_000, 1 << 22),
         "fib640000" => fibonacci(640_000, 1 << 23),
         "fib1280000" => fibonacci(1_280_000, 1 << 24),
+        "fib2560000" => fibonacci(2_560_000, 1 << 25),
+        "fib5120000" => fibonacci(5_120_000, 1 << 26),
         "sha2" => sha2(),
         "sha2_chain" => sha2_chain(),
         _ => panic!("unknown benchmark workload {name}"),
@@ -184,6 +261,8 @@ fn measure(name: &str) {
         }
         config
     };
+    println!("{name} trace_length={}", config.trace_length);
+    phase("prover_preprocessing");
     let prep_start = Instant::now();
     #[cfg(not(feature = "zk"))]
     let prep = preprocess(&run, &config);
@@ -202,13 +281,15 @@ fn measure(name: &str) {
     let prep_ms = prep_start.elapsed().as_secs_f64() * 1e3;
     let io = run.trace.device.clone();
     let program = prep.program_arc().expect("prover program");
+    phase("witness");
     let witness_start = Instant::now();
     let witness = TraceBackend::new(
         witness_config(&config, &io),
         JoltVmWitnessInputs::new(&run.program, &program, run.trace),
     );
     let witness_ms = witness_start.elapsed().as_secs_f64() * 1e3;
-    let timings = Measurements::default();
+    let timings = Measurements(Arc::default(), memory_phases);
+    phase("prove");
     let prove_start = Instant::now();
     let proof = tracing::subscriber::with_default(timings.clone(), || {
         #[cfg(feature = "zk")]
@@ -228,6 +309,7 @@ fn measure(name: &str) {
         prove_clear(&witness, &prep, &config, &io)
     });
     let prove_ms = prove_start.elapsed().as_secs_f64() * 1e3;
+    phase("proof_size");
     let bytes = postcard::to_stdvec(&proof)
         .expect("encode benchmark proof")
         .len();
@@ -252,6 +334,7 @@ fn measure(name: &str) {
 
     #[cfg(feature = "parallel")]
     println!("{name} rayon_threads={}", rayon::current_num_threads());
+    phase("verifier_preprocessing");
     let verify_prep_start = Instant::now();
     #[cfg(feature = "zk")]
     let verifier_setup = {
@@ -341,6 +424,7 @@ fn measure(name: &str) {
         (verify_start.elapsed().as_nanos(), phases)
     };
     let mut results = [BTreeMap::<&str, Vec<u128>>::new(), BTreeMap::new()];
+    phase("verify");
     for pool in &pools {
         let _ = pool.install(verify);
     }
@@ -361,7 +445,7 @@ fn measure(name: &str) {
             let min = values[0] as f64 / 1e6;
             let median =
                 (values[(values.len() - 1) / 2] as f64 + values[values.len() / 2] as f64) / 2e6;
-            println!("{name} verify_threads={threads} verify_iterations={iterations} phase={phase} min_ms={min:.3} median_ms={median:.3}");
+            println!("{name} Verify {threads}T verify_threads={threads} verify_iterations={iterations} phase={phase} min_ms={min:.3} median_ms={median:.3}");
         }
     }
     println!("{name} T={} proof_bytes={bytes} prover_preprocess_ms={prep_ms:.3} verifier_preprocess_ms={verifier_preprocess_ms:.3} witness_ms={witness_ms:.3} warm_prove_ms={prove_ms:.3}", config.trace_length);
