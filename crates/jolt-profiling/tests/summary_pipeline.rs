@@ -414,19 +414,27 @@ fn repeated_labels_pair_rows_by_occurrence() {
 }
 
 #[test]
-fn kernel_records_are_listed_once_each_in_trace_order() {
+fn jolt_span_kernels_are_listed_once_per_pair_in_trace_order() {
     let events: Vec<Value> = serde_json::from_str(
         r#"[
-        {"ph":"B","name":"jolt_prover::prove","ts":0.0,"pid":1,"tid":1},
-        {"ph":"B","name":"Shift::prepare","ts":10.0,"pid":1,"tid":1},
-        {"ph":"E","name":"Shift::prepare","ts":20.0,"pid":1,"tid":1,"args":{"kernel":"ShiftKernel"}},
-        {"ph":"B","name":"Booleanity::prepare","ts":30.0,"pid":1,"tid":1},
-        {"ph":"E","name":"Booleanity::prepare","ts":40.0,"pid":1,"tid":1,"args":{"kernel":"BooleanityKernel"}},
-        {"ph":"B","name":"Shift::prepare","ts":50.0,"pid":1,"tid":1},
-        {"ph":"E","name":"Shift::prepare","ts":60.0,"pid":1,"tid":1,"args":{"kernel":"ShiftKernel"}},
-        {"ph":"B","name":"commit_witness","ts":70.0,"pid":1,"tid":1},
-        {"ph":"E","name":"commit_witness","ts":80.0,"pid":1,"tid":1,"args":{"columns":"3"}},
-        {"ph":"E","name":"jolt_prover::prove","ts":90.0,"pid":1,"tid":1}
+        {"ph":"B","name":"jolt_prover::prove","cat":"jolt_prover::prover","ts":0.0,"pid":1,"tid":1},
+        {"ph":"B","name":"Shift::prepare","cat":"jolt_prover::stages::drivers::stage3","ts":10.0,"pid":1,"tid":1},
+        {"ph":"E","name":"Shift::prepare","cat":"jolt_prover::stages::drivers::stage3","ts":20.0,"pid":1,"tid":1,"args":{"kernel":"ShiftKernel"}},
+        {"ph":"B","name":"Booleanity::prepare","cat":"jolt_prover::stages::drivers::stage6b","ts":30.0,"pid":1,"tid":1},
+        {"ph":"E","name":"Booleanity::prepare","cat":"jolt_prover::stages::drivers::stage6b","ts":40.0,"pid":1,"tid":1,"args":{"kernel":"NaiveSumcheckProver"}},
+        {"ph":"B","name":"Shift::prepare","cat":"jolt_prover::stages::drivers::stage3","ts":50.0,"pid":1,"tid":1},
+        {"ph":"E","name":"Shift::prepare","cat":"jolt_prover::stages::drivers::stage3","ts":60.0,"pid":1,"tid":1,"args":{"kernel":"ShiftKernel"}},
+        {"ph":"B","name":"Shift::prepare","cat":"jolt_prover::stages::drivers::stage3","ts":70.0,"pid":1,"tid":1},
+        {"ph":"E","name":"Shift::prepare","cat":"jolt_prover::stages::drivers::stage3","ts":80.0,"pid":1,"tid":1,"args":{"kernel":"StreamingShiftKernel"}},
+        {"ph":"B","name":"RamValCheck::prepare","cat":"jolt_prover::stages::drivers::stage4","ts":90.0,"pid":1,"tid":1},
+        {"ph":"E","name":"RamValCheck::prepare","cat":"jolt_prover::stages::drivers::stage4","ts":100.0,"pid":1,"tid":1,"args":{"kernel":"NaiveSumcheckProver"}},
+        {"ph":"B","name":"TrustedAdviceCyclePhase::prepare","cat":"jolt_prover::stages::drivers::stage6b","ts":110.0,"pid":1,"tid":1},
+        {"ph":"E","name":"TrustedAdviceCyclePhase::prepare","cat":"jolt_prover::stages::drivers::stage6b","ts":120.0,"pid":1,"tid":1},
+        {"ph":"B","name":"stage3_setup_index_pass","cat":"akita_cpu_backend::opaque::sumcheck::stage3::product_table","ts":130.0,"pid":1,"tid":1},
+        {"ph":"E","name":"stage3_setup_index_pass","cat":"akita_cpu_backend::opaque::sumcheck::stage3::product_table","ts":140.0,"pid":1,"tid":1,"args":{"kernel":"\"rectangular_base_field\""}},
+        {"ph":"B","name":"commit_witness","cat":"jolt_prover::dory::stages::stage0","ts":150.0,"pid":1,"tid":1},
+        {"ph":"E","name":"commit_witness","cat":"jolt_prover::dory::stages::stage0","ts":160.0,"pid":1,"tid":1,"args":{"kernel":"DeviceCommit"}},
+        {"ph":"E","name":"jolt_prover::prove","cat":"jolt_prover::prover","ts":170.0,"pid":1,"tid":1,"args":{"trace_length":"8192"}}
     ]"#,
     )
     .unwrap();
@@ -447,7 +455,10 @@ fn kernel_records_are_listed_once_each_in_trace_order() {
         summary.kernels,
         [
             record("Shift::prepare", "ShiftKernel"),
-            record("Booleanity::prepare", "BooleanityKernel"),
+            record("Booleanity::prepare", "NaiveSumcheckProver"),
+            record("Shift::prepare", "StreamingShiftKernel"),
+            record("RamValCheck::prepare", "NaiveSumcheckProver"),
+            record("commit_witness", "DeviceCommit"),
         ]
     );
 }

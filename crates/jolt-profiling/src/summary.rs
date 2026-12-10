@@ -129,19 +129,19 @@ pub struct ProfileSummary {
     /// detail stays in those files and renders in the run's `memory.html`.
     #[serde(default)]
     pub heap: BTreeMap<String, HeapSnapshot>,
-    /// The kernel each batch member's `<Relation>::prepare` span built: one
-    /// entry per distinct pair, in trace order.
+    /// The kernels the run built: the distinct (span label, `kernel` field)
+    /// pairs, in trace order, over spans whose tracing target starts with
+    /// `jolt_`. Batch members' `<Relation>::prepare` spans carry the field.
     #[serde(default)]
     pub kernels: Vec<KernelRecord>,
 }
 
-/// One `<Relation>::prepare` span's `kernel` field.
+/// A span label and the `kernel` field one of its instances recorded.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct KernelRecord {
-    /// The span's label.
     pub span: String,
-    /// The type of the `SumcheckKernel` it built.
+    /// The type of the `SumcheckKernel` the span built.
     pub kernel: String,
 }
 
@@ -504,10 +504,19 @@ pub(crate) fn aggregate_events(events: &[Value], root_span: &str) -> TraceAggreg
                 if let Some(parent) = stack.last_mut() {
                     parent.child_us += dur_us;
                 }
+                // tracing-chrome writes a span's target as `cat`. Other
+                // crates' spans carry `kernel` fields of their own (Akita's
+                // `stage3_setup_*` passes), so only targets that start with
+                // `jolt_` are kernel records.
+                let from_jolt = obj
+                    .get("cat")
+                    .and_then(Value::as_str)
+                    .is_some_and(|target| target.starts_with("jolt_"));
                 if let Some(kernel) = obj
                     .get("args")
                     .and_then(|args| args.get("kernel"))
                     .and_then(Value::as_str)
+                    .filter(|_| from_jolt)
                 {
                     let record = KernelRecord {
                         span: open.name.clone(),

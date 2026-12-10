@@ -144,8 +144,8 @@ impl<F, K, SR, SF> ProveRounds<F> for SpannedRounds<Box<K>, SR, SF>
 where
     F: JoltField,
     K: ProveRounds<F> + ?Sized,
-    SR: Fn() -> tracing::Span,
-    SF: Fn() -> tracing::Span,
+    SR: Fn() -> Span,
+    SF: Fn() -> Span,
 {
     fn num_rounds(&self) -> usize {
         self.inner.num_rounds()
