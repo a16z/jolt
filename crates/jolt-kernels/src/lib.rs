@@ -59,7 +59,8 @@ pub mod uniskip;
 #[cfg(feature = "akita")]
 pub use akita::commitment::{CommitWitness, WitnessCommitRequest, WitnessCommitment};
 pub use backend::{
-    BuildRoundScheduler, JoltBackend, KernelContext, MaybeAllocative, PrepareKernel, ProofSession,
+    BuildRoundScheduler, JoltBackend, KernelContext, KernelSlot, MaybeAllocative, PrepareKernel,
+    ProofSession,
 };
 #[cfg(not(feature = "akita"))]
 pub use commitment::finish_streamed;

@@ -133,6 +133,11 @@ pub trait SumcheckKernel<F: JoltField>: ProveRounds<F> + MaybeAllocative + Send 
     {
         crate::mem::drop_in_background_thread(self);
     }
+
+    /// The concrete kernel type, as provenance records name it.
+    fn implementation(&self) -> &'static str {
+        std::any::type_name::<Self>()
+    }
 }
 
 /// One batch member's prepare-time protocol inputs, bundled: the stage's

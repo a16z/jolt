@@ -73,14 +73,19 @@ fn two_argument_slot_resolves_and_bespoke_fields_are_skipped() {
     })
     .expect("expansion should succeed");
     let file = syn::parse2::<File>(tokens).expect("expansion must parse as items");
-    let [Item::Impl(item)] = &file.items[..] else {
-        panic!("expected exactly one impl, got {}", file.items.len());
+    let [Item::Impl(prepare), Item::Impl(slot)] = &file.items[..] else {
+        panic!("expected exactly two impls, got {}", file.items.len());
     };
-    let (trait_path, _) = item.trait_.as_ref().expect("a trait impl");
-    let trait_segment = trait_path.segments.last().expect("a trait path");
-    let expected: PathSegment = parse_quote!(PrepareKernel<F, R>);
-    assert_eq!(
-        trait_segment.to_token_stream().to_string(),
-        expected.to_token_stream().to_string()
-    );
+    let expected: [PathSegment; 2] = [
+        parse_quote!(PrepareKernel<F, R>),
+        parse_quote!(KernelSlot<F, R>),
+    ];
+    for (item, expected) in [prepare, slot].into_iter().zip(expected) {
+        let (trait_path, _) = item.trait_.as_ref().expect("a trait impl");
+        let trait_segment = trait_path.segments.last().expect("a trait path");
+        assert_eq!(
+            trait_segment.to_token_stream().to_string(),
+            expected.to_token_stream().to_string()
+        );
+    }
 }

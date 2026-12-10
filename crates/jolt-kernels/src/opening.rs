@@ -70,6 +70,11 @@ pub trait JointOpeningPolynomials<F: JoltField> {
         witness: &dyn JoltWitnessPlane<F>,
         grid: CommitmentGrid,
     ) -> Result<Box<dyn MultilinearPoly<F>>, KernelError<F>>;
+
+    /// The concrete type serving this slot, as provenance records name it.
+    fn implementation(&self) -> &'static str {
+        std::any::type_name::<Self>()
+    }
 }
 
 /// A private contribution to stage 4's initial RAM evaluation. Points are
@@ -97,6 +102,11 @@ pub trait RamInitialOpeningEvaluation<F: JoltField> {
         openings: &[RamInitialOpening<'_, F>],
         witness: &dyn JoltWitnessPlane<F>,
     ) -> Result<Vec<F>, KernelError<F>>;
+
+    /// The concrete type serving this slot, as provenance records name it.
+    fn implementation(&self) -> &'static str {
+        std::any::type_name::<Self>()
+    }
 }
 
 pub(crate) fn evaluate_program_image<F: JoltField>(

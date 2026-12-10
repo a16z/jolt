@@ -64,4 +64,9 @@ where
         late_tau: &[F],
         inputs: &I,
     ) -> Result<UnivariatePoly<F>, KernelError<F>>;
+
+    /// The concrete type serving this slot, as provenance records name it.
+    fn implementation(&self) -> &'static str {
+        std::any::type_name::<Self>()
+    }
 }
