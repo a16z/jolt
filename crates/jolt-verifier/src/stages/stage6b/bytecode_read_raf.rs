@@ -8,7 +8,7 @@
 //! address phase.
 
 #[cfg(all(feature = "akita", feature = "zk"))]
-use crate::stages::zk::whiteout::{resolve_output, ResolvedExpr};
+use crate::stages::zk::akita_zk::{resolve_output, ResolvedExpr};
 #[cfg(all(feature = "akita", feature = "field-inline"))]
 use jolt_claims::protocols::field_inline::geometry::bytecode::FieldBytecodeLeg;
 pub use jolt_claims::protocols::jolt::geometry::bytecode::READ_RAF_CYCLE_STAGES;

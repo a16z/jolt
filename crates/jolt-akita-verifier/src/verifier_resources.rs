@@ -169,14 +169,8 @@ impl AkitaVerifierRequirements {
         &self,
         prefixes: SetupPrefixVerifierRegistry<AkitaField>,
     ) -> Result<AkitaBackendVerifierSetup, OpeningsError> {
-        let fields = self.retained_field_elements;
-        let seed = sample_akita_setup_seed();
-        let expanded = Arc::new(
-            AkitaExpandedSetup::from_trusted_seed_derived_parts_unchecked(
-                self.descriptor(fields),
-                derive_public_matrix_prefix(fields, &seed),
-            ),
-        );
+        let expanded =
+            AkitaVerifierResources::derive_matrix(self.descriptor(self.retained_field_elements));
         AkitaBackendVerifierSetup::from_parts(expanded, prefixes).map_err(invalid_setup)
     }
 }
@@ -298,6 +292,14 @@ pub struct AkitaVerifierResources {
 }
 
 impl AkitaVerifierResources {
+    pub(crate) fn derive_matrix(
+        descriptor: AkitaSetupDescriptor,
+    ) -> Arc<AkitaExpandedSetup<AkitaField>> {
+        let matrix =
+            derive_public_matrix_prefix(descriptor.num_field_elements, &descriptor.setup_seed);
+        Arc::new(AkitaExpandedSetup::from_trusted_seed_derived_parts_unchecked(descriptor, matrix))
+    }
+
     /// Audit each distinct catalog and derive one matrix from the public seed.
     /// Catalogs requiring setup-prefix commitments can use
     /// [`Self::prepare_with_trusted_prefixes`] or [`Self::prepare_with_trusted_setup`];

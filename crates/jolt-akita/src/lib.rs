@@ -25,7 +25,7 @@ mod trace_onehot;
 mod verifier_resources;
 mod verifier_setup;
 #[cfg(feature = "zk")]
-pub mod whiteout;
+pub mod zk;
 
 use jolt_akita_verifier::one_hot_family;
 pub use jolt_akita_verifier::{configs, deferred, family_contract};
@@ -36,6 +36,10 @@ pub use jolt_akita_verifier::{
     AkitaVerifierTranscript, DenseGroupLayout, GroupedScheduleParams, TrustedBytes,
     AKITA_ONE_HOT_K16, AKITA_ONE_HOT_K256,
 };
+
+#[cfg(feature = "parallel")]
+#[doc(hidden)]
+pub use jolt_akita_verifier::pool::verifier_pool;
 
 #[cfg(feature = "profiling")]
 #[doc(hidden)]

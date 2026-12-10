@@ -1,0 +1,22 @@
+//! Akita's masked opening and Whiteout response proof in Jolt's NARG.
+
+use jolt_zk::masking::{ErasedSource, ZkError};
+
+mod offline;
+mod prover;
+mod setup;
+#[cfg(doctest)]
+mod tests;
+
+pub use jolt_akita_verifier::zk::{
+    measure_verification, AkitaZkFinalGroup, AkitaZkOpening, AkitaZkProof,
+    AkitaZkScheduleArtifacts, AkitaZkVerifierSetup, AkitaZkVerifierShape,
+};
+#[doc(hidden)]
+pub use offline::{generate_zk_schedules, ZkScheduleCase, ZkScheduleGroup};
+pub use prover::{AkitaPadOpening, AkitaZkProverPads, AkitaZkProverPrefix};
+pub use setup::{AkitaZkSetup, AkitaZkShape};
+
+fn backend_error(error: impl Into<ErasedSource>) -> ZkError {
+    ZkError::Whiteout(error.into())
+}

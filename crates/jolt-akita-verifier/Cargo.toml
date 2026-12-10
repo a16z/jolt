@@ -14,7 +14,19 @@ workspace = true
 
 [features]
 default = ["parallel"]
-parallel = ["akita-verifier/parallel", "jolt-openings/parallel", "dep:rayon"]
+parallel = [
+  "akita-verifier/parallel",
+  "akita-zk-verifier?/parallel",
+  "jolt-openings/parallel",
+  "dep:rayon",
+]
+zk = [
+  "dep:akita-zk-common",
+  "dep:akita-zk-verifier",
+  "dep:bincode",
+  "dep:jolt-sumcheck",
+  "dep:jolt-zk",
+]
 ntt-inline = ["akita-algebra/ntt-inline"]
 field-inline = []
 profiling = ["parallel"]
@@ -30,12 +42,16 @@ akita-serialization.workspace = true
 akita-transcript = { workspace = true, features = ["transcript-keccak"] }
 akita-types.workspace = true
 akita-verifier = { workspace = true, features = ["transcript-keccak"] }
+akita-zk-common = { workspace = true, optional = true, features = ["std"] }
+akita-zk-verifier = { workspace = true, optional = true }
+bincode = { workspace = true, optional = true }
 jolt-crypto.workspace = true
 jolt-field = { workspace = true, features = ["solinas"] }
 jolt-openings.workspace = true
 jolt-platform.workspace = true
-jolt-poly.workspace = true
+jolt-sumcheck = { workspace = true, optional = true }
 jolt-transcript = { workspace = true, features = ["solinas"] }
+jolt-zk = { workspace = true, optional = true }
 rayon = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"] }
 serde_bytes.workspace = true

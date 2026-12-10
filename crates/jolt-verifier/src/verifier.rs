@@ -259,7 +259,7 @@ pub fn verify_akita_observed<'a, F, PCS, VC, T>(
 ) -> Result<(), VerifierError>
 where
     F: JoltField + Encoding,
-    PCS: CommitmentScheme<Field = F> + GroupBatchOpening,
+    PCS: VerifierGroupBatchOpening<Field = F>,
     PCS::Output: Clone + Encoding + OneHotTraceCommitmentMetadata,
     PCS::VerifierSetup: OneHotTraceSetupMetadata,
     VC: VectorCommitment<Field = F>,
@@ -463,7 +463,7 @@ where
     if JOLT_VERIFIER_CONFIG.zk == ZkConfig::Whiteout {
         return Err(VerifierError::ProtocolAxisUnimplemented {
             axis: "zero knowledge",
-            pending: "Whiteout proofs must use verify_whiteout",
+            pending: "Whiteout proofs must use verify_akita_zk",
         });
     }
     validate_proof_consistency(proof, JOLT_VERIFIER_CONFIG.zk == ZkConfig::BlindFold)?;
@@ -508,7 +508,7 @@ pub struct CheckedInputs {
     pub precommitted: PrecommittedSchedule,
 }
 
-pub(crate) fn validate_program_profile<PCS: CommitmentScheme>(
+pub(crate) fn validate_program_profile<PCS: VerifierCommitmentScheme>(
     program: &ProgramPreprocessing<PCS>,
 ) -> Result<(), VerifierError> {
     // Full artifacts expose rows for profile and operand checks. A committed Akita
@@ -1850,7 +1850,7 @@ pub(super) mod tests {
 
     #[cfg(all(feature = "akita", feature = "zk"))]
     #[test]
-    fn whiteout_admits_preprocessing_without_blindfold_generators() {
+    fn akita_zk_admits_preprocessing_without_blindfold_generators() {
         use jolt_transcript::{verifier_transcript, Keccak};
 
         let mut preprocessing = test_preprocessing();
@@ -1888,7 +1888,7 @@ pub(super) mod tests {
                 ),
                 Err(VerifierError::ProtocolAxisUnimplemented {
                     axis: "zero knowledge",
-                    pending: "Whiteout proofs must use verify_whiteout"
+                    pending: "Whiteout proofs must use verify_akita_zk"
                 })
             ));
         }

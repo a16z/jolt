@@ -1,5 +1,5 @@
 //! The shared masking front end (Whiteout §3.2 and §4.1;
-//! `specs/whiteout-masking.md`).
+//! `specs/akita-zk-masking.md`).
 //!
 //! Every private field message goes out as m̂ = m + p, with the pads p
 //! committed before the first challenge. The verifier records each masked

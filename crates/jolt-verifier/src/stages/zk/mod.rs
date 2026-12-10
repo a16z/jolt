@@ -11,4 +11,4 @@ pub mod outputs;
 
 #[cfg(all(feature = "akita", feature = "zk"))]
 #[doc(hidden)]
-pub mod whiteout;
+pub mod akita_zk;

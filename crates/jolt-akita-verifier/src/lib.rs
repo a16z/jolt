@@ -48,6 +48,8 @@ mod shape_guard;
 #[doc(hidden)]
 pub mod verifier_resources;
 mod verifier_setup;
+#[cfg(feature = "zk")]
+pub mod zk;
 
 pub use akita_error::AkitaError;
 pub use akita_serialization::TrustedBytes;

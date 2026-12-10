@@ -50,7 +50,7 @@ pub mod stages;
 #[cfg(all(feature = "akita", not(feature = "zk")))]
 pub use akita::prove;
 #[cfg(all(feature = "akita", feature = "zk"))]
-pub use akita::whiteout::prove;
+pub use akita::zk::prove;
 pub use config::{CommittedProgramCandidates, ProverConfig};
 #[cfg(not(feature = "akita"))]
 pub use dory::prove;

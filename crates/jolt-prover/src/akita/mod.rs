@@ -11,4 +11,4 @@ pub use prover::prove;
 
 mod stages;
 #[cfg(feature = "zk")]
-pub mod whiteout;
+pub mod zk;

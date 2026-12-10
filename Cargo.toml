@@ -468,7 +468,7 @@ common = { path = "./common", default-features = false }
 tracer = { path = "./tracer", default-features = false }
 jolt-akita = { path = "./crates/jolt-akita" }
 jolt-akita-verifier = { path = "./crates/jolt-akita-verifier", default-features = false }
-jolt-zk = { path = "./crates/jolt-zk" }
+jolt-zk = { path = "./crates/jolt-zk", default-features = false }
 jolt-claim-expr = { path = "./crates/jolt-claim-expr" }
 jolt-claims = { path = "./crates/jolt-claims" }
 jolt-claims-derive = { path = "./crates/jolt-claims-derive" }
@@ -493,7 +493,7 @@ jolt-poly = { path = "./crates/jolt-poly", default-features = false }
 jolt-r1cs = { path = "./crates/jolt-r1cs" }
 jolt-transcript = { path = "./crates/jolt-transcript", default-features = false }
 jolt-utils = { path = "./crates/jolt-utils" }
-jolt-sumcheck = { path = "./crates/jolt-sumcheck" }
+jolt-sumcheck = { path = "./crates/jolt-sumcheck", default-features = false }
 jolt-riscv = { path = "./crates/jolt-riscv", default-features = false }
 jolt-program = { path = "./crates/jolt-program", default-features = false }
 jolt-tracer-x86 = { path = "./crates/jolt-tracer-x86" }

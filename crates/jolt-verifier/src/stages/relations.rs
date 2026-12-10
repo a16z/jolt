@@ -29,7 +29,7 @@ use jolt_transcript::{FieldTranscript, PrivateChannel};
 
 use crate::stages::ids::{VerifierChallengeId, VerifierDerivedId};
 #[cfg(all(feature = "akita", feature = "zk"))]
-use crate::stages::zk::whiteout::ResolvedExpr;
+use crate::stages::zk::akita_zk::ResolvedExpr;
 use crate::VerifierError;
 
 /// Re-exported for the `#[derive(SumcheckBatch)]`-generated batch-wide alias
@@ -334,7 +334,7 @@ where
 
     #[cfg(all(feature = "akita", feature = "zk"))]
     fn masked_opening_ids(&self) -> Result<Vec<ComposedOpeningId>, VerifierError> {
-        crate::stages::zk::whiteout::canonical_opening_ids(self)
+        crate::stages::zk::akita_zk::canonical_opening_ids(self)
     }
 
     #[cfg(all(feature = "akita", feature = "zk"))]
@@ -344,7 +344,7 @@ where
         output_points: &SumcheckOutputPoints<F, Self>,
         challenges: &ConcreteSumcheckChallenges<F, Self>,
     ) -> Result<ResolvedExpr<F>, VerifierError> {
-        crate::stages::zk::whiteout::resolve_output(
+        crate::stages::zk::akita_zk::resolve_output(
             self.symbolic().output_expression::<F>(),
             |id| self.derive_output_term(id, input_points, output_points, challenges),
             |id| {

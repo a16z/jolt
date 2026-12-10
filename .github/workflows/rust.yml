@@ -173,11 +173,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          forbidden='^(akita-(prover|planner|pcs|setup|constant-time)|prover-entropy|prover-grinding|yolocrypto|getrandom) v|feature "(prover-entropy|prover-grinding|yolocrypto)"'
-          for mode in default no-default; do
+          forbidden='^(akita-(prover|planner|pcs|setup|constant-time|zk-prover|zk)|prover-entropy|prover-grinding|yolocrypto|getrandom) v|feature "(prover|prover-entropy|prover-grinding|yolocrypto|masking-prover)"'
+          for mode in default no-default default-zk no-default-zk; do
             args=()
-            if [[ "$mode" == no-default ]]; then
+            if [[ "$mode" == no-default* ]]; then
               args+=(--no-default-features)
+            fi
+            if [[ "$mode" == *-zk ]]; then
+              args+=(--features zk)
             fi
             tree=$(cargo tree -p jolt-akita-verifier "${args[@]}" -e normal,features --prefix none)
             if grep -E "$forbidden" <<<"$tree"; then

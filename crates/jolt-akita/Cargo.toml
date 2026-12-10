@@ -52,7 +52,7 @@ akita-transcript.workspace = true
 akita-types.workspace = true
 akita-prover.workspace = true
 akita-params.workspace = true
-akita-setup = { workspace = true, optional = true, features = ["disk-persistence"] }
+akita-setup = { workspace = true, optional = true }
 akita-zk-prover = { workspace = true, optional = true }
 akita-zk = { workspace = true, optional = true }
 bincode = { workspace = true, optional = true }
@@ -91,7 +91,7 @@ jolt-transcript = { workspace = true, default-features = false, features = [
 serde_json = { workspace = true, features = ["std"] }
 
 [[test]]
-name = "whiteout_masked_opening"
+name = "akita_zk_masked_opening"
 required-features = ["zk"]
 
 [[bin]]

@@ -627,8 +627,8 @@ fn is_source_type(name: &str) -> bool {
             | "ProgramMetadata"
             | "ProgramPreprocessing"
             | "MaskedMessages"
-            | "WhiteoutProof"
-            | "WhiteoutStatement"
+            | "AkitaZkJoltProof"
+            | "AkitaZkStatement"
             | "ZkConfig"
     )
 }

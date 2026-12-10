@@ -13,7 +13,7 @@ use jolt_claims::protocols::composed::ComposedOpeningId;
 pub enum VerifierError {
     #[cfg(all(feature = "akita", feature = "zk"))]
     #[error(transparent)]
-    Whiteout(#[from] ZkError),
+    AkitaZk(#[from] ZkError),
 
     #[error("proof protocol config {got:?} does not match verifier config {expected:?}")]
     ProtocolConfigMismatch {

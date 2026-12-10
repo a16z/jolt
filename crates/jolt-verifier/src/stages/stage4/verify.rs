@@ -250,7 +250,7 @@ pub(crate) fn build_stage4_batch<PCS, VC>(
     stage2_points: &Stage2BatchOutputPoints<PCS::Field>,
 ) -> Result<Stage4Batch<PCS::Field>, VerifierError>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
     let log_t = crate::num::ilog2(checked.trace_length);

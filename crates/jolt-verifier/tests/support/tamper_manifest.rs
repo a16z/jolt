@@ -1368,7 +1368,7 @@ fn relation_phase_from_stage_string(stage: &str) -> Option<VerifierPhase> {
 pub fn observed_rejection_phase(error: &VerifierError) -> Option<VerifierPhase> {
     match error {
         #[cfg(all(feature = "akita", feature = "zk"))]
-        VerifierError::Whiteout(_) => None,
+        VerifierError::AkitaZk(_) => None,
         VerifierError::ProtocolConfigMismatch { .. }
         | VerifierError::ExpectedClearProof { .. }
         | VerifierError::ExpectedCommittedProof { .. }

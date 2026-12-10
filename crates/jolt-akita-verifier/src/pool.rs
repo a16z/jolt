@@ -7,16 +7,34 @@ use std::{
     io::{Error as IoError, ErrorKind},
 };
 
-#[cfg(feature = "profiling")]
-use std::{cell::Cell, num::NonZeroUsize};
+#[cfg(feature = "parallel")]
+use std::cell::Cell;
+#[cfg(feature = "parallel")]
+use std::num::NonZeroUsize;
 
 #[cfg(feature = "parallel")]
-use rayon::{ThreadPool, ThreadPoolBuilder};
+use rayon::{ThreadPool, ThreadPoolBuildError, ThreadPoolBuilder};
 
 /// Worker stack size for [`with_backend_pool`]. Stacks are lazily committed,
 /// so oversizing costs virtual address space only.
 #[cfg(feature = "parallel")]
 const BACKEND_WORKER_STACK_BYTES: usize = 64 * 1024 * 1024;
+
+#[cfg(feature = "parallel")]
+thread_local! {
+    static IN_VERIFIER_POOL: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Create a pool for timing the entire verifier at an explicit thread count.
+#[cfg(feature = "parallel")]
+#[doc(hidden)]
+pub fn verifier_pool(threads: NonZeroUsize) -> Result<ThreadPool, ThreadPoolBuildError> {
+    ThreadPoolBuilder::new()
+        .num_threads(threads.get())
+        .stack_size(BACKEND_WORKER_STACK_BYTES)
+        .start_handler(|_| IN_VERIFIER_POOL.set(true))
+        .build()
+}
 
 /// `None` where the platform cannot spawn threads at all (wasm32), the case in
 /// which rayon itself runs its global pool on the current thread.
@@ -150,6 +168,10 @@ pub fn host_parallel_verifier_threads() -> usize {
 pub fn with_backend_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     #[cfg(not(feature = "parallel"))]
     return f();
+    #[cfg(feature = "parallel")]
+    if IN_VERIFIER_POOL.get() {
+        return f();
+    }
     #[cfg(feature = "profiling")]
     match PROFILE_BACKEND_POOL.with(Cell::get) {
         ProfileBackendPool::HostParallel => return host_parallel_verifier_pool().install(f),

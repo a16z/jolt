@@ -28,7 +28,7 @@ use rand_core::OsRng;
 use crate::ProverError;
 
 #[cfg(all(feature = "akita", feature = "zk"))]
-use jolt_akita::whiteout::AkitaPadOpening;
+use jolt_akita::zk::AkitaPadOpening;
 #[cfg(all(feature = "akita", feature = "zk"))]
 use jolt_sumcheck::CompressedSumcheckProof;
 #[cfg(all(feature = "akita", feature = "zk"))]
@@ -36,7 +36,7 @@ use jolt_zk::masking::{prove_uniskip_masked, CommittedPads, MaskedMessages};
 #[cfg(all(feature = "akita", feature = "zk"))]
 use std::cell::RefCell;
 #[cfg(all(feature = "akita", feature = "zk"))]
-#[path = "akita/whiteout/recorder.rs"]
+#[path = "akita/zk/recorder.rs"]
 mod masked;
 #[cfg(all(feature = "akita", feature = "zk"))]
 pub use masked::ModeRecorder;
@@ -97,7 +97,7 @@ impl<'a, VC: VectorCommitment> ProofMode<'a, VC> {
     }
 
     #[cfg(all(feature = "akita", feature = "zk"))]
-    pub(crate) fn whiteout(
+    pub(crate) fn akita_zk(
         pads: &'a mut CommittedPads<VC::Field, AkitaPadOpening>,
         messages: &'a mut MaskedMessages<VC::Field>,
     ) -> Self {

@@ -1,8 +1,8 @@
 use std::{env, error::Error, fs, path::PathBuf};
 
-use akita_params::whiteout::WhiteoutConfig;
+use akita_params::zk::AkitaZkConfig;
 use jolt_akita::{
-    whiteout::{generate_zk_schedules, ZkScheduleCase},
+    zk::{generate_zk_schedules, ZkScheduleCase},
     AkitaScheduleArtifacts,
 };
 
@@ -23,7 +23,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     if args.next().is_some() {
         return Err("unexpected argument".into());
     }
-    let config = WhiteoutConfig::new(3, 7, alpha, 256)?;
+    let config = AkitaZkConfig::new(3, 7, alpha, 256)?;
     let cases: Vec<ZkScheduleCase> = serde_json::from_slice(&fs::read(input)?)?;
     generate_zk_schedules(&output, config, cases)
 }

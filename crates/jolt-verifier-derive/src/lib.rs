@@ -728,7 +728,7 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
         .collect::<Vec<_>>();
 
     let verify_masked_method = {
-        let whiteout = quote!(#krate::stages::zk::whiteout);
+        let akita_zk = quote!(#krate::stages::zk::akita_zk);
         let visits = plans.iter().map(|plan| {
             let id = &plan.ident;
             let instance = &plan.instance;
@@ -749,7 +749,7 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                         <#instance as #relations::ConcreteSumcheck<#f>>::aliased_output_openings()
                             .into_iter().map(|(alias, source)| (alias.into(), source.into())),
                     );
-                    __members.push(#whiteout::member(__member, __inputs, __points, __challenges)?);
+                    __members.push(#akita_zk::member(__member, __inputs, __points, __challenges)?);
                 },
             )
         });
@@ -760,7 +760,7 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                 input_points: &#input_points_name<#f>,
                 challenges: &#challenges_name<#f>,
                 channel: &mut ::jolt_zk::masking::MaskedVerifier<'_, '_, #f, __C, __T>,
-                residual: &mut #whiteout::JoltResidual<#f>,
+                residual: &mut #akita_zk::JoltResidual<#f>,
             ) -> ::core::result::Result<#output_points_name<#f>, #krate::VerifierError>
             where
                 __T: ::jolt_transcript::FieldTranscript<#f>,
