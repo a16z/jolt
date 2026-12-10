@@ -11,6 +11,7 @@ use akita_types::{sample_akita_setup_seed, SetupPrefixVerifierRegistry};
 use akita_zk::{
     completion::{CompletionAux2, CompletionZ31},
     zk_schedule_manifest::AkitaZkScheduleManifest,
+    Q128Profile,
 };
 use jolt_akita_verifier::zk::{
     config::{producer_config, Zk, CHUNKING},
@@ -238,7 +239,7 @@ pub fn generate_zk_schedules(
     save_opening!(Full, full);
     let prefix_bytes = serialize_akita(&prefixes)?;
     fs::write(directory.join(PREFIXES_FILE), &prefix_bytes)?;
-    let manifest = AkitaZkScheduleManifest::new(
+    let manifest = AkitaZkScheduleManifest::new::<Q128Profile>(
         policy_binding(&prefix_bytes),
         &seed,
         config,

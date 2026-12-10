@@ -17,14 +17,17 @@ use akita_zk::{
         CompletionPcsVerifier, CompletionZ31,
     },
     pad_commit::{commit_pad_payload, PadOpening},
-    sigma::ResidualAnchorCommitment,
 };
-use akita_zk_prover::{prove_with_timings, PreparedCompression};
-use jolt_akita_verifier::zk::opening::{MAX_TAIL_BYTES, TAIL_DOMAIN};
+use akita_zk_prover::{prove_with_timings, residual_commitment_from_opening, PreparedCompression};
+use jolt_akita_verifier::zk::{
+    opening::{MAX_TAIL_BYTES, TAIL_DOMAIN},
+    AkitaZkOpening, AkitaZkVerifierShape,
+};
 use jolt_poly::MultilinearPoly;
 use jolt_transcript::{prover_transcript, BytesMsg, ProverTranscript, Transcript};
 use jolt_zk::masking::{
-    CommittedPads, MaskedGroupClaim, PadLayout, PadPayload, ResidualRelation, ZkError,
+    CommittedPads, CommittedPadsView, MaskedGroupClaim, MaskedGroupOpening, PadLayout, PadPayload,
+    ResidualRelation, ZkError,
 };
 use rand_core::{CryptoRng, RngCore};
 
@@ -34,8 +37,8 @@ use crate::{
         with_backend_pool, AkitaBackendDensePoly, AkitaBackendFlavor, AkitaBackendHint,
         AkitaHintSource, AKITA_SOURCE_RING_DIMENSION,
     },
-    AkitaCommitment, AkitaField, AkitaProverHint, AkitaProverTranscript, TraceOneHotColumn,
-    TraceOneHotRows,
+    AkitaCommitment, AkitaField, AkitaProverHint, AkitaProverTranscript, AkitaVerifierTranscript,
+    TraceOneHotColumn, TraceOneHotRows,
 };
 
 use super::{
@@ -52,12 +55,33 @@ pub type AkitaZkProverPads = CommittedPads<AkitaField, AkitaPadOpening>;
 /// Prover state at the cut, including the private auxiliary values to mask.
 pub struct AkitaZkProverPrefix {
     residual: ResidualOpening<AkitaField, AkitaField>,
+    commitment: AkitaZkResidualCommitment<AkitaField>,
     auxiliary: SecretFieldVec<AkitaField>,
 }
 
 impl AkitaZkProverPrefix {
     pub fn auxiliary(&self) -> &[AkitaField] {
         self.auxiliary.as_slice()
+    }
+
+    pub fn lower_masked<P: Send>(
+        &self,
+        shape: &AkitaZkVerifierShape,
+        groups: Vec<GroupClaim>,
+        pads: &mut CommittedPadsView<P>,
+        transcript: &mut AkitaVerifierTranscript<'_>,
+    ) -> Result<<AkitaZkOpening as MaskedGroupOpening<AkitaField>>::Prefix, ZkError> {
+        AkitaZkOpening::lower_proved_masked(
+            shape,
+            groups,
+            pads,
+            transcript,
+            self.residual
+                .stage2_oracle_weights
+                .as_deref()
+                .unwrap_or_default(),
+            &self.commitment,
+        )
     }
 }
 
@@ -323,6 +347,7 @@ impl AkitaZkShape {
             })
         })?;
         Ok(AkitaZkProverPrefix {
+            commitment: residual_commitment_from_opening(&residual),
             residual,
             auxiliary,
         })
@@ -340,10 +365,6 @@ impl AkitaZkShape {
         rng: &mut R,
     ) -> Result<(AkitaZkProof, AkitaZkProveTimingsNs), ZkError> {
         let tail = self.tail(pads.layout())?;
-        let residual = AkitaZkResidualCommitment::with_anchor(ResidualAnchorCommitment {
-            cm_u_a: prefix.residual.residual_payload.clone(),
-            eval_point_htl: prefix.residual.point.as_slice().to_vec(),
-        });
         let witness = AkitaZkResidualWitness::from_residual_opening(prefix.residual);
         // The structured proof carries the tail's messages. Replay them on
         // a subtranscript bound to the prefix before absorbing the frame.
@@ -355,7 +376,7 @@ impl AkitaZkShape {
                 &tail,
                 relation,
                 pads,
-                &residual,
+                &prefix.commitment,
                 &witness,
                 &mut tail_transcript,
                 rng,

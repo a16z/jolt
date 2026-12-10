@@ -15,8 +15,8 @@ use akita_types::AkitaSetupDescriptor;
 use akita_verifier::AkitaVerifier;
 use akita_zk_common::{
     completion::{AkitaCompletionCommitment, AkitaCompletionProof, CompletionPcsVerifier},
-    AkitaZkSetup, CompletionAux2, CompletionZ31, ResidualAnchorSetup, TwoLevelBinaryCompression,
-    ZkTailManifestEntry,
+    AkitaZkSetup, CompletionAux2, CompletionZ31, Q128Profile, ResidualAnchorSetup,
+    TwoLevelBinaryCompression, ZkTailManifestEntry,
 };
 use akita_zk_verifier::AkitaCompletionVerifier;
 use jolt_field::CanonicalEncoding;
@@ -236,7 +236,7 @@ impl AkitaZkVerifierShape {
     }
 
     #[doc(hidden)]
-    pub fn install_tail<Pcs>(&self, layout: &PadLayout, tail: Arc<AkitaZkSetup<AkitaField, Pcs>>)
+    pub fn install_tail<Pcs>(&self, layout: &PadLayout, tail: Arc<AkitaZkSetup<Q128Profile, Pcs>>)
     where
         Pcs: CompletionPcsVerifier<
                 AkitaField,
@@ -263,7 +263,8 @@ impl AkitaZkVerifierShape {
     fn resolve_tail(
         &self,
         layout: &PadLayout,
-    ) -> Result<AkitaZkSetup<AkitaField, AkitaCompletionVerifier<CompletionAux2>>, AkitaError> {
+    ) -> Result<AkitaZkSetup<Q128Profile, AkitaCompletionVerifier<CompletionAux2>>, AkitaError>
+    {
         let artifacts = self.artifacts.as_ref().ok_or_else(|| {
             AkitaError::InvalidSetup("Akita ZK verifier tail requires a prepared schedule".into())
         })?;
@@ -292,7 +293,7 @@ impl AkitaZkVerifierShape {
             None,
             SetupMode::Check,
         )?;
-        AkitaZkSetup::new(
+        AkitaZkSetup::<Q128Profile, _>::new(
             plan.pad_setup,
             Some(anchor),
             plan.sigma,

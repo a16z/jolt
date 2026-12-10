@@ -110,7 +110,8 @@ uses it.
 
 The bundle uses rejection parameter `alpha = 32`, seven response digits,
 and residual ring dimension 256. The Fibonacci trace grid uses cut 2 below
-`2^14` cycles and cut 3 from `2^14` through `2^24`. The one-hot rows
+`2^14` cycles and cut 3 from `2^14` through `2^26`. The packaged K16 and K256
+rows cover Fibonacci traces through `2^26` without a schedule override. The one-hot rows
 offload the root setup to level 1 from `2^22` cycles. The K256 catalog also
 includes synthetic opening rows down to `2^8` cycles. Jolt's Akita verifier
 requires at least `2^12` padded cycles, so those rows have no Jolt tail entry.
@@ -124,14 +125,14 @@ revision. The shape collector uses the workspace CLI to link each guest.
   cargo build --locked --profile ci -p jolt --bin jolt
 /usr/bin/lockf -t 1800 /tmp/macpro-wo-cargo.lock env CARGO_BUILD_JOBS=8 PAGER=cat NEXTEST_NO_PAGER=1 \
   PATH="$PWD/target/ci:$PATH" JOLT_ZK_SCHEDULE_CASES="$PWD/target/akita-zk-shapes.json" JOLT_ZK_ALPHA=32 \
+  JOLT_ZK_SCHEDULE_MAX_LOG_T=26 \
   cargo nextest run --locked --cargo-profile ci -p jolt-prover --features akita,zk,prover-fixtures \
     --test akita_zk_e2e --run-ignored ignored-only -E 'test(collect_zk_schedule_cases)'
 /usr/bin/lockf -t 1800 /tmp/macpro-wo-cargo.lock env CARGO_BUILD_JOBS=8 PAGER=cat NEXTEST_NO_PAGER=1 \
-  cargo run --locked --profile ci -p jolt-akita --features zk --bin gen_zk_schedules -- \
-    target/akita-zk-shapes.json 32 crates/jolt-akita/schedules
+  cargo build --locked --profile ci -p jolt-akita --features zk --bin gen_zk_schedules
+target/ci/gen_zk_schedules target/akita-zk-shapes.json 32 crates/jolt-akita/schedules
 ```
 
-To generate a separate benchmark bundle through `2^26`, set
-`JOLT_ZK_SCHEDULE_MAX_LOG_T=26` when collecting layouts. Copy the Clear
-`.aks` files into the benchmark directory and pass that directory to the ZK
-generator. Point `JOLT_AKITA_SCHEDULE_DIR` at the completed bundle.
+Run the offline generator outside the Cargo lock. To generate a separate
+bundle, copy the Clear `.aks` files into the output directory first and point
+`JOLT_AKITA_SCHEDULE_DIR` at the completed bundle.

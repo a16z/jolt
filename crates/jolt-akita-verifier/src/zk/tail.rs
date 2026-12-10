@@ -8,14 +8,14 @@ use akita_params::{
         DEFAULT_PROJECTION_HONEST_ABORT_BITS, DEFAULT_WEAK_OPENING_FACTOR,
         MIN_RESIDUAL_SIGMA_BINDING_RANK, RESIDUAL_RANDOMNESS_LOG_BASIS,
     },
-    ScheduleRowDigest, SisModulusProfileId,
+    ScheduleRowDigest,
 };
 use akita_zk_common::{
     compute_zk_tail_digest,
     pad_commit::{PadCommitmentParams, PadCommitmentSetup, PAD_DIGITS_PER_SCALAR},
     required_zk_shared_matrix_elements,
     sigma::{FirstMessageCommitSetup, ResidualAnchorSetup, SigmaParams, SigmaWitnessLayout},
-    ZkTailManifestEntry,
+    AkitaZkProfile, Q128Profile, ZkTailManifestEntry,
 };
 use jolt_zk::masking::PadLayout;
 
@@ -41,12 +41,18 @@ impl TailPlan {
             ));
         }
         let d = anchor.ring_dim();
-        let pad_geometry = PadCommitmentParams::new(d, MIN_RESIDUAL_SIGMA_BINDING_RANK, layout)?;
+        let pad_geometry = PadCommitmentParams::new(
+            Q128Profile::MODULUS_PROFILE,
+            d,
+            MIN_RESIDUAL_SIGMA_BINDING_RANK,
+            layout,
+        )?;
         let const_ops_cells = pad_geometry.const_op_ring_cols * d;
         let half = 1u64 << (RESIDUAL_RANDOMNESS_LOG_BASIS - 1);
         let config = anchor.geometry().config;
         let mut input = AkitaZkL2Input {
-            modulus: SisModulusProfileId::Q128Offset6A23801F,
+            modulus: Q128Profile::MODULUS_PROFILE,
+            claim_extension_degree: Q128Profile::EXT_DEGREE,
             rej1_alpha: config.rej1_alpha(),
             ring_dimension: Some(d),
             residual_witness_priv_len: anchor.w_k_padded_len(),
@@ -96,7 +102,8 @@ impl TailPlan {
         let pad_setup =
             PadCommitmentSetup::from_l2_plan_expanded(Arc::clone(expanded), &plan, layout)?;
         let sigma = SigmaParams::from_l2_plan(&plan, f64::from(config.rej1_alpha()))?;
-        let first = FirstMessageCommitSetup::from_expanded(Arc::clone(expanded), v_len)?;
+        let first =
+            FirstMessageCommitSetup::<AkitaField>::from_expanded(Arc::clone(expanded), v_len)?;
         let witness = SigmaWitnessLayout::compute(Some(anchor), &pad_setup, &first)?;
         let nu_z = plan.projection.nu_z() as usize;
         let nu_aux = witness.nu_aux;

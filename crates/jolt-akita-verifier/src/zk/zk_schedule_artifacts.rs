@@ -19,6 +19,7 @@ use akita_types::{sample_akita_setup_seed, SetupPrefixVerifierRegistry};
 use akita_zk_common::{
     completion::{CompletionAux2, CompletionZ31},
     zk_schedule_manifest::{AkitaZkScheduleManifest, ZkTailManifestEntry},
+    Q128Profile,
 };
 use jolt_openings::OpeningsError;
 
@@ -141,7 +142,7 @@ impl AkitaZkScheduleArtifacts {
         let bytes = read(directory, MANIFEST_FILE)?;
         let prefix_bytes = read(directory, PREFIXES_FILE)?;
         let seed = sample_akita_setup_seed();
-        let manifest = AkitaZkScheduleManifest::from_artifact_bytes(
+        let manifest = AkitaZkScheduleManifest::from_artifact_bytes::<Q128Profile>(
             &bytes,
             &seed,
             policy_binding(&prefix_bytes),

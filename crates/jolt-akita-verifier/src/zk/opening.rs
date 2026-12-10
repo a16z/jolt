@@ -6,13 +6,14 @@ use akita_params::{zk::AkitaZkConfig, BasisMode, PolynomialGroupLayout};
 use akita_transcript::TranscriptSponge;
 use akita_types::{
     GroupBatchStatement, MaskedOpeningClaims, OpeningClaims, PolynomialGroupClaims, RingVec,
+    Stage2OracleWeights,
 };
 use akita_verifier::MaskedPrefix;
 use akita_zk_common::{
-    backend::{AkitaZkProof as BackendProof, AkitaZkResidualCommitment},
+    backend::{AkitaZkProof as BackendProof, AkitaZkResidualCommitment, ProfileSetup},
     completion::{AkitaCompletionCommitment, AkitaCompletionProof, CompletionPcsVerifier},
     pad_commit::{AkitaZkPadCommitment, PadCommitmentSetup},
-    AkitaZkSetup,
+    AkitaZkProfile, Q128Profile,
 };
 use akita_zk_verifier::{
     receive_pad_payload, residual_commitment_from_claim, AkitaZkVerifierBackend,
@@ -61,7 +62,16 @@ pub(super) trait TailVerifier: Send + Sync {
     ) -> Result<(), ZkError>;
 }
 
-impl<Pcs> TailVerifier for AkitaZkSetup<AkitaField, Pcs>
+impl<Pcs> TailVerifier
+    for ProfileSetup<
+        AkitaField,
+        AkitaField,
+        Pcs,
+        { Q128Profile::FIRST_MSG_RING_DIM },
+        { Q128Profile::COMPRESSION_D1 },
+        { Q128Profile::COMPRESSION_D2 },
+        { Q128Profile::CRT_NUM_PRIMES },
+    >
 where
     Pcs: CompletionPcsVerifier<
             AkitaField,
@@ -82,7 +92,7 @@ where
         proof: &AkitaZkProof,
         transcript: &mut VerifierState<'_, TranscriptSponge>,
     ) -> Result<(), ZkError> {
-        AkitaZkVerifierBackend::verify_residual_inner(
+        AkitaZkVerifierBackend::<Q128Profile, Pcs>::verify_residual_inner(
             self,
             relation,
             &relation.layout,
@@ -96,6 +106,49 @@ where
 
 /// Opens a batch over one-time pads and proves the resulting residual relation.
 pub struct AkitaZkOpening;
+
+impl AkitaZkOpening {
+    /// Lower a locally proved prefix using its Stage 2 weights and check its cut commitment.
+    /// Verify received proofs with `MaskedGroupOpening::verify_masked`.
+    pub fn lower_proved_masked<P: Send>(
+        shape: &AkitaZkVerifierShape,
+        groups: Vec<GroupClaim>,
+        pads: &mut CommittedPadsView<P>,
+        transcript: &mut VerifierState<'_, TranscriptSponge>,
+        proved_stage2: &[Stage2OracleWeights<AkitaField>],
+        residual: &AkitaZkResidualCommitment<AkitaField>,
+    ) -> Result<MaskedPrefix<AkitaField, AkitaField>, ZkError> {
+        if proved_stage2.is_empty() {
+            return Err(ZkError::InvalidRelation {
+                reason: "Akita ZK prover prefix has no Stage 2 oracle weights",
+            });
+        }
+        shape.validate_groups(&groups)?;
+        let prefix = with_opening!(&shape.opening, |opening| opening.replay(
+            groups,
+            |statement, forms| {
+                with_backend_pool(|| {
+                    opening.verifier.lower_proved_masked_prefix(
+                        transcript,
+                        pads,
+                        statement,
+                        forms,
+                        &shape.compressor,
+                        BasisMode::Lagrange,
+                        proved_stage2,
+                    )
+                })
+                .map_err(backend_error)
+            }
+        ))?;
+        if residual_commitment_from_claim(prefix.residual_claim()) != *residual {
+            return Err(ZkError::InvalidRelation {
+                reason: "Akita ZK prover and lowered prefix disagree on the cut commitment",
+            });
+        }
+        Ok(prefix)
+    }
+}
 
 pub struct TailContext<'a> {
     pub(super) bridge: [u8; 32],

@@ -19,7 +19,7 @@ use jolt_verifier::{
     validate_inputs_from_parts, ProofTranscriptConfig, VerifierError, JOLT_SESSION,
 };
 use jolt_witness::JoltWitnessPlane;
-use jolt_zk::masking::{MaskedGroupOpening, MaskedMessages, MaskedReader, MaskedSession};
+use jolt_zk::masking::{MaskedMessages, MaskedReader, MaskedSession};
 use rand_core::{CryptoRng, RngCore};
 
 use super::{commit::CommitTrace, preprocessing::commit_advice};
@@ -267,9 +267,9 @@ fn prove_once<R: CryptoRng + RngCore + Send>(
                 reason: "Akita ZK masked opening truncated the prover transcript",
             })?;
     let mut replay = AkitaVerifierTranscript::from_parts(prefix_sponge, prefix_bytes);
-    let checked_prefix =
-        Opening::verify_masked(shape.verifier_shape(), groups, &mut pad_view, &mut replay)
-            .map_err(VerifierError::from)?;
+    let checked_prefix = prefix
+        .lower_masked(shape.verifier_shape(), groups, &mut pad_view, &mut replay)
+        .map_err(VerifierError::from)?;
     let (relation, _) = schedule.finish_relation::<_, Opening>(
         &residual,
         &checked_prefix,

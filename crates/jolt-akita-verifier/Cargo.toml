@@ -43,7 +43,7 @@ akita-transcript = { workspace = true, features = ["transcript-keccak"] }
 akita-types.workspace = true
 akita-verifier = { workspace = true, features = ["transcript-keccak"] }
 akita-zk-common = { workspace = true, optional = true, features = ["std"] }
-akita-zk-verifier = { workspace = true, optional = true }
+akita-zk-verifier = { workspace = true, optional = true, features = ["simd"] }
 bincode = { workspace = true, optional = true }
 jolt-crypto.workspace = true
 jolt-field = { workspace = true, features = ["solinas"] }

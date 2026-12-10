@@ -15,7 +15,9 @@ use akita_params::{
 };
 use akita_pcs::{AkitaError, CpuBackend};
 use akita_planner::{find_zk_schedule, find_zk_schedule_offloading_the_root_for_test};
-use akita_zk::{AkitaZkSetup as BackendZkSetup, ResidualAnchorSetup, ZkTailManifestEntry};
+use akita_zk::{
+    AkitaZkSetup as BackendZkSetup, Q128Profile, ResidualAnchorSetup, ZkTailManifestEntry,
+};
 use jolt_akita_verifier::zk::{
     config::{producer_config, Zk, CHUNKING},
     tail::TailPlan,
@@ -191,7 +193,7 @@ pub struct AkitaZkShape {
     tails: Mutex<Vec<(PadLayout, Arc<TailSetup>)>>,
 }
 
-pub(super) type TailSetup = BackendZkSetup<AkitaField, Completion>;
+pub(super) type TailSetup = BackendZkSetup<Q128Profile, Completion>;
 
 impl AkitaZkShape {
     pub fn verifier_shape(&self) -> &Arc<AkitaZkVerifierShape> {
@@ -283,7 +285,7 @@ impl AkitaZkShape {
             self.artifacts.as_deref(),
         )?;
         Ok((
-            BackendZkSetup::new(pad_setup, Some(anchor), sigma, completion)?,
+            TailSetup::new(pad_setup, Some(anchor), sigma, completion)?,
             entry,
         ))
     }
