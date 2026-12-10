@@ -1550,6 +1550,7 @@ mod tests {
             )),
             pre_values: (0..CYCLES as u64).collect(),
             post_values: (1..=CYCLES as u64).collect(),
+            #[cfg(feature = "parallel")]
             first_accesses: None,
         }
     }

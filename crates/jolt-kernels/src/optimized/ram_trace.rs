@@ -335,10 +335,7 @@ pub(crate) struct RamAccessColumns {
     pub pre_values: Vec<u64>,
     /// Post-access word value per cycle (equals the pre-value for reads).
     pub post_values: Vec<u64>,
-    #[cfg_attr(
-        not(feature = "parallel"),
-        expect(dead_code, reason = "parallel-only cache")
-    )]
+    #[cfg(feature = "parallel")]
     pub first_accesses: Option<Vec<u32>>,
 }
 
@@ -381,6 +378,7 @@ impl RamAccessColumns {
             addresses,
             pre_values,
             post_values,
+            #[cfg(feature = "parallel")]
             first_accesses: None,
         }
     }
