@@ -3,7 +3,7 @@ use std::{path::PathBuf, sync::Arc};
 
 use jolt_program::execution::{
     ChunkedExecutionBackend, ExecutionBackend, ExecutionDimensions, ExecutionSummary, JoltProgram,
-    RamAddressBounds, TraceData, TraceError, TraceInputs, TraceOutput,
+    RamAddressBounds, TraceData, TraceError, TraceInputs, TraceOutput, TraceRowBuffer,
 };
 use jolt_program::preprocess::BytecodePreprocessing;
 #[cfg(feature = "field-inline")]
@@ -77,7 +77,7 @@ impl TracerBackend {
                     .collect();
                 (collect_owned_chunks(chunks, &bytecode)?, finished)
             } else {
-                let mut rows = Vec::with_capacity(crate::trace_capacity_reserve());
+                let mut rows = TraceRowBuffer::with_capacity(crate::trace_capacity_reserve());
                 let mut batches = Vec::new();
                 // Twice the bound: the step that crosses it emits a whole
                 // instruction's cycles, and a buffer that grew for them would
@@ -176,7 +176,7 @@ struct ConvertedChunk {
 /// Converts `cycles` into rows appended to `rows`, whose length on entry is
 /// the absolute index of the first cycle (field events record it).
 fn append_rows(
-    rows: &mut Vec<JoltTraceRow>,
+    rows: &mut TraceRowBuffer,
     batches: &mut Vec<ConvertedChunk>,
     cycles: &[Cycle],
     bytecode: &BytecodePreprocessing,
@@ -219,7 +219,7 @@ fn collect_rows(
     cycles: &[Cycle],
     bytecode: &BytecodePreprocessing,
 ) -> Result<(TraceData, ExecutionDimensions), TraceError> {
-    let mut rows = Vec::with_capacity(cycles.len());
+    let mut rows = TraceRowBuffer::with_capacity(cycles.len());
     let mut batches = Vec::new();
     append_rows(&mut rows, &mut batches, cycles, bytecode)?;
     finish_rows(rows, batches)
@@ -256,7 +256,7 @@ fn fill_rows(
 }
 
 fn finish_rows(
-    rows: Vec<JoltTraceRow>,
+    rows: TraceRowBuffer,
     batches: Vec<ConvertedChunk>,
 ) -> Result<(TraceData, ExecutionDimensions), TraceError> {
     let ram_bounds = batches
@@ -265,14 +265,14 @@ fn finish_rows(
             bounds.merge(batch.bounds)
         });
     #[cfg(not(feature = "field-inline"))]
-    let data = TraceData::new(rows);
+    let data = TraceData::from_buffer(rows);
     #[cfg(feature = "field-inline")]
     let data = {
         let mut fields = Vec::with_capacity(batches.iter().map(|batch| batch.fields.len()).sum());
         for batch in batches {
             fields.extend(batch.fields);
         }
-        TraceData::from_parts(rows, fields)?
+        TraceData::from_buffer_and_parts(rows, fields)?
     };
     let dimensions = ExecutionDimensions {
         trace_length: data.proof_len(),
@@ -295,7 +295,7 @@ fn collect_owned_chunks(
     let len = chunks.iter().map(Vec::len).sum();
     let _span =
         tracing::info_span!("trace_rows_from_cycles", cycles = len, mode = "parallel").entered();
-    let mut rows = Vec::<JoltTraceRow>::with_capacity(len);
+    let mut rows = TraceRowBuffer::with_capacity(len);
     let mut spare = &mut rows.spare_capacity_mut()[..len];
     let mut offset = 0;
     let windows: Vec<_> = chunks

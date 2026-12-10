@@ -7,6 +7,11 @@ use crate::execution::TraceError;
 #[cfg(feature = "field-inline")]
 use crate::field_inline::FieldInlineTraceData;
 
+#[cfg(feature = "page-aligned-trace")]
+use super::page_aligned::{TraceRowBuffer, TraceRows, TRACE_ROW_PAGE_BYTES};
+#[cfg(not(feature = "page-aligned-trace"))]
+pub type TraceRowBuffer = Vec<JoltTraceRow>;
+
 #[cfg(feature = "field-inline")]
 #[derive(Clone, Debug)]
 pub struct FieldEvent {
@@ -18,21 +23,46 @@ pub struct FieldEvent {
 /// without reallocating or changing the execution row count.
 #[derive(Debug)]
 pub struct TraceData {
+    #[cfg(feature = "page-aligned-trace")]
+    rows: TraceRows,
+    #[cfg(not(feature = "page-aligned-trace"))]
     rows: Vec<JoltTraceRow>,
     proof_len: usize,
     #[cfg(feature = "field-inline")]
     field_events: Vec<FieldEvent>,
 }
 
+fn compute_proof_len(rows: &[JoltTraceRow]) -> usize {
+    rows.iter()
+        .rposition(|row| *row != JoltTraceRow::default())
+        .map_or(0, |index| index + 1)
+}
+
 impl TraceData {
     /// Takes ownership of collected rows. The proof prefix ends at the last
     /// row that is not canonical padding.
     pub fn new(rows: Vec<JoltTraceRow>) -> Self {
-        let proof_len = rows
-            .iter()
-            .rposition(|row| *row != JoltTraceRow::default())
-            .map_or(0, |index| index + 1);
+        let proof_len = compute_proof_len(&rows);
         Self {
+            #[cfg(feature = "page-aligned-trace")]
+            rows: TraceRows::from_vec(rows),
+            #[cfg(not(feature = "page-aligned-trace"))]
+            rows,
+            proof_len,
+            #[cfg(feature = "field-inline")]
+            field_events: Vec::new(),
+        }
+    }
+
+    /// Takes ownership of rows built in a [`TraceRowBuffer`]. When the
+    /// `page-aligned-trace` feature is enabled, this preserves the whole-page,
+    /// page-aligned allocation for zero-copy GPU mapping.
+    pub fn from_buffer(rows: TraceRowBuffer) -> Self {
+        let proof_len = compute_proof_len(&rows);
+        Self {
+            #[cfg(feature = "page-aligned-trace")]
+            rows: TraceRows::from_buffer(rows),
+            #[cfg(not(feature = "page-aligned-trace"))]
             rows,
             proof_len,
             #[cfg(feature = "field-inline")]
@@ -48,33 +78,62 @@ impl TraceData {
         rows: Vec<JoltTraceRow>,
         field_events: Vec<FieldEvent>,
     ) -> Result<Self, TraceError> {
+        let mut data = Self::new(rows);
+        data.attach_field_events(field_events)?;
+        Ok(data)
+    }
+
+    /// [`Self::from_buffer`] plus sparse field events.
+    #[cfg(feature = "field-inline")]
+    pub fn from_buffer_and_parts(
+        rows: TraceRowBuffer,
+        field_events: Vec<FieldEvent>,
+    ) -> Result<Self, TraceError> {
+        let mut data = Self::from_buffer(rows);
+        data.attach_field_events(field_events)?;
+        Ok(data)
+    }
+
+    #[cfg(feature = "field-inline")]
+    fn attach_field_events(&mut self, field_events: Vec<FieldEvent>) -> Result<(), TraceError> {
+        let row_len = self.len();
         let mut previous = None;
         for event in &field_events {
-            if event.cycle >= rows.len() || previous.is_some_and(|cycle| cycle >= event.cycle) {
+            if event.cycle >= row_len || previous.is_some_and(|cycle| cycle >= event.cycle) {
                 return Err(TraceError::InvalidFieldEvent { cycle: event.cycle });
             }
             previous = Some(event.cycle);
         }
-        let mut data = Self::new(rows);
         if let Some(last) = field_events.last() {
-            data.proof_len = data.proof_len.max(last.cycle + 1);
+            self.proof_len = self.proof_len.max(last.cycle + 1);
         }
-        data.field_events = field_events;
-        Ok(data)
+        self.field_events = field_events;
+        Ok(())
     }
 
+    #[inline]
     pub fn rows(&self) -> &[JoltTraceRow] {
-        &self.rows
+        #[cfg(feature = "page-aligned-trace")]
+        {
+            self.rows.as_slice()
+        }
+        #[cfg(not(feature = "page-aligned-trace"))]
+        {
+            &self.rows
+        }
     }
 
+    #[inline]
     pub fn len(&self) -> usize {
-        self.rows.len()
+        self.rows().len()
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
-        self.rows.is_empty()
+        self.rows().is_empty()
     }
 
+    #[inline]
     pub fn proof_len(&self) -> usize {
         self.proof_len
     }
@@ -85,7 +144,27 @@ impl TraceData {
         let events = self.field_events.capacity() * size_of::<FieldEvent>();
         #[cfg(not(feature = "field-inline"))]
         let events = 0;
-        self.rows.capacity() * size_of::<JoltTraceRow>() + events
+        #[cfg(feature = "page-aligned-trace")]
+        let row_bytes = self.rows.capacity_bytes();
+        #[cfg(not(feature = "page-aligned-trace"))]
+        let row_bytes = self.rows.capacity() * size_of::<JoltTraceRow>();
+        row_bytes + events
+    }
+
+    /// Returns `(ptr, mapped_bytes)` when `self` owns a [`TRACE_ROW_PAGE_BYTES`]-aligned
+    /// whole-page allocation covering `proof_rows()` with no unowned leading or trailing bytes.
+    #[cfg(feature = "page-aligned-trace")]
+    pub fn page_aligned_proof_mapping(&self) -> Option<(*const JoltTraceRow, usize)> {
+        let (ptr, alloc_bytes) = self.rows.page_aligned_allocation()?;
+        if self.proof_len == 0 {
+            return None;
+        }
+        let logical_bytes = self.proof_len.checked_mul(size_of::<JoltTraceRow>())?;
+        let mapped_bytes = logical_bytes.checked_next_multiple_of(TRACE_ROW_PAGE_BYTES)?;
+        if !(ptr as usize).is_multiple_of(TRACE_ROW_PAGE_BYTES) || mapped_bytes > alloc_bytes {
+            return None;
+        }
+        Some((ptr, mapped_bytes))
     }
 
     #[expect(
@@ -94,7 +173,7 @@ impl TraceData {
     )]
     #[inline]
     pub fn proof_rows(&self) -> &[JoltTraceRow] {
-        &self.rows[..self.proof_len]
+        &self.rows()[..self.proof_len]
     }
 
     #[cfg(feature = "field-inline")]
@@ -118,7 +197,7 @@ impl Serialize for TraceData {
         let mut sequence = serializer.serialize_seq(Some(self.len()))?;
         #[cfg(feature = "field-inline")]
         let mut events = self.field_events.iter().peekable();
-        for (cycle, row) in self.rows.iter().enumerate() {
+        for (cycle, row) in self.rows().iter().enumerate() {
             #[cfg(not(feature = "field-inline"))]
             let _ = cycle;
             #[derive(Serialize)]
