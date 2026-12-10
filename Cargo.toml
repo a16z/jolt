@@ -320,18 +320,18 @@ dory = { package = "dory-pcs", version = "0.6.0", features = [
   "disk-persistence",
   "zk",
 ] }
-akita-algebra = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "d50f700fb1a292395a717cef0e6f437c7ce2cdb1", default-features = false }
-akita-config = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "d50f700fb1a292395a717cef0e6f437c7ce2cdb1", default-features = false }
-akita-error = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "d50f700fb1a292395a717cef0e6f437c7ce2cdb1", default-features = false }
-akita-pcs = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "d50f700fb1a292395a717cef0e6f437c7ce2cdb1", default-features = false }
-akita-planner = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "d50f700fb1a292395a717cef0e6f437c7ce2cdb1", default-features = false }
-akita-schedules = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "d50f700fb1a292395a717cef0e6f437c7ce2cdb1", default-features = false }
-akita-challenges = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "d50f700fb1a292395a717cef0e6f437c7ce2cdb1", default-features = false }
-akita-types = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "d50f700fb1a292395a717cef0e6f437c7ce2cdb1", default-features = false }
-akita-params = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "d50f700fb1a292395a717cef0e6f437c7ce2cdb1", default-features = false }
-akita-transcript = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "d50f700fb1a292395a717cef0e6f437c7ce2cdb1", default-features = false }
-akita-prover = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "d50f700fb1a292395a717cef0e6f437c7ce2cdb1", default-features = false }
-akita-verifier = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "d50f700fb1a292395a717cef0e6f437c7ce2cdb1", default-features = false }
+akita-algebra = { git = "https://github.com/0xAndoroid/akita.git", rev = "263a7087fcddcb2bf74c30c1cde98eec58b2813a", default-features = false }
+akita-config = { git = "https://github.com/0xAndoroid/akita.git", rev = "263a7087fcddcb2bf74c30c1cde98eec58b2813a", default-features = false }
+akita-error = { git = "https://github.com/0xAndoroid/akita.git", rev = "263a7087fcddcb2bf74c30c1cde98eec58b2813a", default-features = false }
+akita-pcs = { git = "https://github.com/0xAndoroid/akita.git", rev = "263a7087fcddcb2bf74c30c1cde98eec58b2813a", default-features = false }
+akita-planner = { git = "https://github.com/0xAndoroid/akita.git", rev = "263a7087fcddcb2bf74c30c1cde98eec58b2813a", default-features = false }
+akita-schedules = { git = "https://github.com/0xAndoroid/akita.git", rev = "263a7087fcddcb2bf74c30c1cde98eec58b2813a", default-features = false }
+akita-challenges = { git = "https://github.com/0xAndoroid/akita.git", rev = "263a7087fcddcb2bf74c30c1cde98eec58b2813a", default-features = false }
+akita-types = { git = "https://github.com/0xAndoroid/akita.git", rev = "263a7087fcddcb2bf74c30c1cde98eec58b2813a", default-features = false }
+akita-params = { git = "https://github.com/0xAndoroid/akita.git", rev = "263a7087fcddcb2bf74c30c1cde98eec58b2813a", default-features = false }
+akita-transcript = { git = "https://github.com/0xAndoroid/akita.git", rev = "263a7087fcddcb2bf74c30c1cde98eec58b2813a", default-features = false }
+akita-prover = { git = "https://github.com/0xAndoroid/akita.git", rev = "263a7087fcddcb2bf74c30c1cde98eec58b2813a", default-features = false }
+akita-verifier = { git = "https://github.com/0xAndoroid/akita.git", rev = "263a7087fcddcb2bf74c30c1cde98eec58b2813a", default-features = false }
 
 # Core Utilities
 clap = { version = "4.6.1", features = ["derive"] }
@@ -390,6 +390,7 @@ num-traits = { version = "0.2.19", default-features = false }
 sysinfo = "0.40"
 memory-stats = { version = "1.0.0", features = ["always_use_statm"] }
 libc = "0.2"
+metal = "0.33.0"
 
 # Parallel Processing
 rayon = { version = "^1.12.0" }

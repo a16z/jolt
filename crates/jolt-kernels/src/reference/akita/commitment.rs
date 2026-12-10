@@ -20,11 +20,12 @@ where
 {
     fn commit_witness(
         &self,
-        _session: &mut ProofSession,
+        session: &mut ProofSession,
         witness: &dyn JoltWitnessPlane<F>,
         request: WitnessCommitRequest<'_, PCS>,
     ) -> Result<WitnessCommitment<PCS>, KernelError<F>> {
         let assembled = assemble_one_hot_trace_rows(
+            session,
             witness,
             request.plan(),
             request.shape().ra_layout,
@@ -37,28 +38,31 @@ where
             request.shape().log_t,
             assembled.increments.clone(),
         )?;
-        let fused_inc = super::increments::commit_fused_inc::<F, PCS>(
-            request.setup(),
-            request.shape().log_t,
-            witness,
-        )?;
         let mut group_hints = request.advice_hints().to_vec();
         #[cfg(feature = "field-inline")]
         group_hints.push(&field_inc.hint);
         group_hints.extend(request.program_hints().into_iter().flatten());
-        group_hints.push(&fused_inc.hint);
-        let precommitted_hints = group_hints.as_slice();
-        let committed = PCS::commit_trace_one_hot(
+        // The fused increments are the last auxiliary group; the scheme may
+        // commit them beside the trace.
+        let (fused_inc, committed) = PCS::commit_trace_one_hot_beside(
             request.setup(),
             request.plan().layout_digest(),
             Arc::clone(&assembled.rows) as Arc<dyn TraceOneHotRows>,
-            precommitted_hints,
-        );
+            &group_hints,
+            || {
+                super::increments::commit_fused_inc::<F, PCS>(
+                    request.setup(),
+                    request.shape().log_t,
+                    witness,
+                )
+            },
+            |fused_inc| &fused_inc.hint,
+        )?;
         assembled.rows.check_extraction()?;
         let (commitment, hint) = committed?;
         PCS::release_post_commit_residency(request.setup())?;
         #[cfg(feature = "field-inline")]
-        _session.park(assembled.increments);
+        session.park(assembled.increments);
         Ok(WitnessCommitment {
             fused_inc,
             commitment,

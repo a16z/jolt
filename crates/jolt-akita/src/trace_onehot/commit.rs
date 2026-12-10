@@ -1,3 +1,9 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use std::time::{Duration, Instant};
+
 use akita_algebra::{ring::WideCyclotomicRing, CyclotomicRing};
 use akita_error::AkitaError;
 use akita_pcs::custom_source::CommitInnerPlan;
@@ -6,6 +12,8 @@ use jolt_field::{Fp128x8i32, Zero};
 use rayon::prelude::*;
 
 use super::digit_windows::{flush_digit_accumulators, DigitWindows};
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use super::metal_commit::MetalNttCommit;
 use super::ntt_commit::{PreparedNttCommit, MAX_NTT_POSITIONS};
 use super::source::TraceOneHotColumn;
 use super::traversal::{
@@ -13,6 +21,8 @@ use super::traversal::{
     validate_block_geometry, visit_segment_ring_range, visit_segment_ring_row_range,
     DeferredFp128Ring,
 };
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use super::{commit_matrix, metal_commit};
 use super::{
     COMMIT_TASKS_PER_RAYON_WORKER, K256_ROW_BATCH, MAX_WIDE_ACCUMULATIONS, NO_SELECTED_ROW,
 };
@@ -54,6 +64,37 @@ pub(super) fn commit_columns<const D: usize>(
         .shared_matrix()
         .ring_view::<D>(plan.n_a, active_cols)?;
     let a_rows = a_view.rows().collect::<Vec<_>>();
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    let verified_generation = source.verified_matrix_generation.filter(|_| {
+        a_rows.first().is_some_and(|row| {
+            row.as_ptr().cast::<AkitaField>() == expanded.shared_matrix().as_field_slice().as_ptr()
+        })
+    });
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    if source.prepare_commit_matrix {
+        if let Some(matrix_row) = a_rows
+            .first()
+            .and_then(|row| row.get(..plan.num_positions_per_block))
+            .filter(|row| {
+                verified_generation.is_some()
+                    && metal_commit::enabled()
+                    && PreparedNttCommit::<D>::is_admitted(source, plan)
+                    && !commit_matrix::covers_for_generation::<D>(row.len(), verified_generation)
+            })
+        {
+            let num_columns = source.rows.num_columns();
+            let device = MetalNttCommit::prepare(matrix_row)
+                .and_then(|dev| {
+                    dev.reserve_lanes(num_columns)?;
+                    Ok(dev)
+                })
+                .ok();
+            commit_matrix::store::<D>(matrix_row.len(), device, verified_generation);
+        }
+        return Err(AkitaError::InvalidInput(
+            "a commitment-matrix preparation request computes no commitment".into(),
+        ));
+    }
     let max_per_ring = (D / source.one_hot_k).max(1);
     let prefix_rings = source.nonzero_ring_prefix::<D>()?;
     drop(_prepare_span);
@@ -64,35 +105,131 @@ pub(super) fn commit_columns<const D: usize>(
             blocks_per_column * plan.num_positions_per_block,
             segment_rings
         );
-        // Blocks wholly past the constant suffix hold no work.
-        let mut schedule = trace_block_task_schedule::<D>(
-            source.one_hot_k,
-            plan.num_positions_per_block,
-            prefix_rings.div_ceil(plan.num_positions_per_block),
-            COMMIT_TASKS_PER_RAYON_WORKER,
-        );
-        let num_columns = source.rows.num_columns();
-        let ntt_commit = a_rows
-            .first()
-            .and_then(|row| PreparedNttCommit::new(source, plan, row));
-        if ntt_commit.is_some() {
-            // Splitting inside a reconstruction batch repeats inverse transforms
-            // and leaves each task with a separately reduced partial commitment.
-            schedule = schedule.with_ring_alignment(MAX_NTT_POSITIONS);
-        }
-        let _accumulate_span = tracing::info_span!(
-            "trace_onehot_commit_accumulate",
-            num_blocks,
-            blocks_per_column,
-            task_parts = schedule.parts,
-            tasks = blocks_per_column * schedule.parts,
-            active_columns = num_columns,
-            rows_per_ring = D / source.one_hot_k,
-        )
-        .entered();
-        let partials = (0..blocks_per_column * schedule.parts)
-            .into_par_iter()
-            .map(|task| {
+        let (partials, schedule, num_columns) = std::thread::scope(|scope| {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            let (cached_host, device) = {
+                let (cached_host, cached_device) = a_rows
+                    .first()
+                    .filter(|_| PreparedNttCommit::<D>::is_admitted(source, plan))
+                    .map_or((None, None), |_| {
+                        commit_matrix::lookup_for_generation::<D>(
+                            plan.num_positions_per_block.min(prefix_rings),
+                            verified_generation,
+                        )
+                    });
+                let device = a_rows
+                    .first()
+                    .filter(|_| {
+                        metal_commit::enabled() && PreparedNttCommit::<D>::admits(source, plan)
+                    })
+                    .map(|row| {
+                        let row = &row[..plan.num_positions_per_block.min(prefix_rings)];
+                        scope.spawn(move || {
+                            cached_device
+                                .map_or_else(|| MetalNttCommit::prepare(row).map(Arc::new), Ok)
+                        })
+                    });
+                (cached_host, device)
+            };
+            #[cfg(not(all(feature = "metal", target_os = "macos")))]
+            let _ = scope;
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            let shared_metal_tasks = device.is_some();
+            #[cfg(not(all(feature = "metal", target_os = "macos")))]
+            let shared_metal_tasks = false;
+            const SHARED_TASK_POSITIONS: usize = 128;
+            let tasks_per_worker = if shared_metal_tasks {
+                64 * COMMIT_TASKS_PER_RAYON_WORKER
+            } else {
+                COMMIT_TASKS_PER_RAYON_WORKER
+            };
+            let mut schedule = trace_block_task_schedule::<D>(
+                source.one_hot_k,
+                plan.num_positions_per_block,
+                prefix_rings.div_ceil(plan.num_positions_per_block),
+                tasks_per_worker,
+            );
+            let num_columns = source.rows.num_columns();
+            let ntt_admitted =
+                !a_rows.is_empty() && PreparedNttCommit::<D>::is_admitted(source, plan);
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            let first_row = a_rows.first().copied();
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            let prepare_ntt = move || {
+                let had_cached_host = cached_host.is_some();
+                let ntt = first_row.and_then(|row| {
+                    PreparedNttCommit::new_with_cached(source, plan, row, cached_host)
+                })?;
+                if !had_cached_host {
+                    commit_matrix::attach_host_for_generation::<D>(
+                        ntt.active_coefficients().len(),
+                        verified_generation,
+                        ntt.matrix_arc(),
+                    );
+                }
+                Some(ntt)
+            };
+            #[cfg(not(all(feature = "metal", target_os = "macos")))]
+            let prepare_ntt = || {
+                a_rows
+                    .first()
+                    .and_then(|row| PreparedNttCommit::new(source, plan, row))
+            };
+            if ntt_admitted {
+                schedule = schedule.with_ring_alignment(if shared_metal_tasks {
+                    SHARED_TASK_POSITIONS
+                } else {
+                    MAX_NTT_POSITIONS
+                });
+            }
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            struct CancelPrewire(Arc<(Mutex<bool>, Condvar)>);
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            impl Drop for CancelPrewire {
+                fn drop(&mut self) {
+                    *self.0 .0.lock().unwrap_or_else(PoisonError::into_inner) = true;
+                    self.0 .1.notify_all();
+                }
+            }
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            let _cancel_prewire = (device.is_some() && ntt_admitted && blocks_per_column >= 16)
+                .then(|| {
+                    let cancel = Arc::new((Mutex::new(false), Condvar::new()));
+                    let worker = Arc::clone(&cancel);
+                    let _ = scope.spawn(move || {
+                        // Delay past the IOGPU buffer-unwire window (no Metal/IOGPU event signals unwire
+                        // completion) so the touch wires outer-commitment buffers before the next stage.
+                        let deadline = Instant::now() + Duration::from_millis(180);
+                        let mut cancelled = worker.0.lock().unwrap_or_else(PoisonError::into_inner);
+                        while !*cancelled {
+                            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                                break;
+                            };
+                            cancelled = worker
+                                .1
+                                .wait_timeout(cancelled, rem)
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .0;
+                        }
+                        if !*cancelled {
+                            drop(cancelled);
+                            crate::metal_matvec::prewire_d128_outer();
+                        }
+                    });
+                    CancelPrewire(cancel)
+                });
+            let _accumulate_span = tracing::info_span!(
+                "trace_onehot_commit_accumulate",
+                num_blocks,
+                blocks_per_column,
+                task_parts = schedule.parts,
+                tasks = blocks_per_column * schedule.parts,
+                active_columns = num_columns,
+                rows_per_ring = D / source.one_hot_k,
+            )
+            .entered();
+            let num_tasks = blocks_per_column * schedule.parts;
+            let host_task = |ntt_commit: &Option<PreparedNttCommit<'_, D>>, task: usize| {
                 let trace_block = task / schedule.parts;
                 let part = task % schedule.parts;
                 let block_ring_start = trace_block * plan.num_positions_per_block;
@@ -102,7 +239,7 @@ pub(super) fn commit_columns<const D: usize>(
                 if ring_start >= prefix_rings {
                     return Ok(None);
                 }
-                if let Some(ntt_commit) = &ntt_commit {
+                if let Some(ntt_commit) = ntt_commit {
                     return ntt_commit
                         .commit_part(
                             source,
@@ -260,9 +397,43 @@ pub(super) fn commit_columns<const D: usize>(
                     flush_wide(&mut wide, &mut reduced);
                 }
                 Ok::<_, AkitaError>(Some(reduced))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(_accumulate_span);
+            };
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            let partials = match device {
+                Some(device) if ntt_admitted => metal_commit::commit_tasks_shared(
+                    source,
+                    device,
+                    num_tasks,
+                    schedule.parts,
+                    |task| {
+                        let block_ring_start =
+                            (task / schedule.parts) * plan.num_positions_per_block;
+                        let (part_start, part_end) = schedule.part_range(task % schedule.parts);
+                        let ring_start = (block_ring_start + part_start).min(prefix_rings);
+                        let ring_end = (block_ring_start + part_end).min(prefix_rings);
+                        (block_ring_start, ring_start..ring_end)
+                    },
+                    prepare_ntt,
+                )?,
+                _ => {
+                    let ntt_commit = prepare_ntt();
+                    (0..num_tasks)
+                        .into_par_iter()
+                        .map(|task| host_task(&ntt_commit, task))
+                        .collect::<Result<Vec<_>, _>>()?
+                }
+            };
+            #[cfg(not(all(feature = "metal", target_os = "macos")))]
+            let partials = {
+                let ntt_commit = prepare_ntt();
+                (0..num_tasks)
+                    .into_par_iter()
+                    .map(|task| host_task(&ntt_commit, task))
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            drop(_accumulate_span);
+            Ok::<_, AkitaError>((partials, schedule, num_columns))
+        })?;
         let _merge_span = tracing::info_span!(
             "trace_onehot_commit_merge_partials",
             num_blocks,
@@ -272,31 +443,13 @@ pub(super) fn commit_columns<const D: usize>(
             n_a = plan.n_a,
         )
         .entered();
-        let block_width = plan.n_a * D;
-        let mut coefficients =
-            vec![vec![AkitaField::zero(); blocks_per_column * block_width]; num_columns];
-        for (task, block_rows) in partials.into_iter().enumerate() {
-            let Some(block_rows) = block_rows else {
-                continue;
-            };
-            let trace_block = task / schedule.parts;
-            let part = task % schedule.parts;
-            for (column, coefficients) in coefficients.iter_mut().enumerate() {
-                let start = trace_block * block_width;
-                let dst = &mut coefficients[start..start + block_width];
-                let src = block_rows[column * plan.n_a..(column + 1) * plan.n_a]
-                    .iter()
-                    .flat_map(|ring| ring.coefficients());
-                for (dst, src) in dst.iter_mut().zip(src) {
-                    if part == 0 {
-                        *dst = *src;
-                    } else {
-                        *dst += *src;
-                    }
-                }
-            }
-        }
-        coefficients
+        merge_commit_partials::<D>(
+            &partials,
+            num_columns,
+            blocks_per_column,
+            schedule.parts,
+            plan.n_a,
+        )?
     } else {
         let _accumulate_span = tracing::info_span!(
             "trace_onehot_commit_accumulate_flat",
@@ -340,4 +493,78 @@ pub(super) fn commit_columns<const D: usize>(
         .into_iter()
         .map(|coefficients| RingVec::from_coeffs_with_ring_dim(coefficients, D))
         .collect()
+}
+
+pub(super) fn merge_commit_partials<const D: usize>(
+    partials: &[Option<Vec<CyclotomicRing<AkitaField, D>>>],
+    num_columns: usize,
+    blocks_per_column: usize,
+    task_parts: usize,
+    n_a: usize,
+) -> Result<Vec<Vec<AkitaField>>, AkitaError> {
+    let block_width = n_a * D;
+    let live: Vec<(usize, &[CyclotomicRing<AkitaField, D>])> = partials
+        .iter()
+        .enumerate()
+        .filter_map(|(task, rows)| Some((task / task_parts, rows.as_deref()?)))
+        .collect();
+    let merge_column = |column: usize| {
+        let mut coefficients = vec![AkitaField::zero(); blocks_per_column * block_width];
+        let mut initialized = vec![false; blocks_per_column];
+        for &(trace_block, block_rows) in &live {
+            let dst = &mut coefficients[trace_block * block_width..][..block_width];
+            let col_rings = &block_rows[column * n_a..][..n_a];
+            if !initialized[trace_block] {
+                initialized[trace_block] = true;
+                for (ring, dst_ring) in col_rings.iter().zip(dst.as_chunks_mut::<D>().0) {
+                    dst_ring.copy_from_slice(ring.coefficients());
+                }
+            } else {
+                for (ring, dst_ring) in col_rings.iter().zip(dst.as_chunks_mut::<D>().0) {
+                    for (d, s) in dst_ring.iter_mut().zip(ring.coefficients()) {
+                        *d += *s;
+                    }
+                }
+            }
+        }
+        coefficients
+    };
+    // Dedicated threads avoid waiting behind later stages' head starts on the Rayon pool.
+    let worker_count = 8usize.min(num_columns).max(1);
+    let next_column = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..worker_count)
+            .map(|_| {
+                let (merge_column, next_column) = (&merge_column, &next_column);
+                scope.spawn(move || {
+                    #[cfg(all(feature = "metal", target_os = "macos"))]
+                    metal_commit::raise_lane_priority();
+                    let mut local = Vec::new();
+                    loop {
+                        let column = next_column.fetch_add(1, Ordering::Relaxed);
+                        if column >= num_columns {
+                            break;
+                        }
+                        local.push((column, merge_column(column)));
+                    }
+                    local
+                })
+            })
+            .collect();
+        let mut slots: Vec<Option<Vec<AkitaField>>> = vec![None; num_columns];
+        for thread in threads {
+            let chunk = thread
+                .join()
+                .map_err(|_| AkitaError::Internal("a commitment merge thread panicked".into()))?;
+            for (column, coeffs) in chunk {
+                slots[column] = Some(coeffs);
+            }
+        }
+        slots
+            .into_iter()
+            .map(|s| {
+                s.ok_or_else(|| AkitaError::Internal("commitment merge missed a column".into()))
+            })
+            .collect()
+    })
 }

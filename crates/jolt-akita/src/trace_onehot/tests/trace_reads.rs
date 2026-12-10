@@ -28,6 +28,7 @@ impl TraceOneHotRows for CountingRows {
 
 #[test]
 fn fused_kernels_read_each_trace_row_once() {
+    let _metal_disabled = MetalTraceCommitDisabledGuard::acquire();
     const D: usize = 64;
     const ROWS: usize = 32;
     const NUM_POSITIONS: usize = 4;
@@ -104,6 +105,7 @@ fn fused_kernels_read_each_trace_row_once() {
 
 #[test]
 fn coefficient_packing_reads_each_trace_row_once() {
+    let _metal_disabled = MetalTraceCommitDisabledGuard::acquire();
     const D: usize = 64;
     const ROWS: usize = 32;
     let fills = Arc::new(AtomicUsize::new(0));
@@ -162,6 +164,7 @@ impl TraceOneHotRows for DenseSuffixRows {
 
 #[test]
 fn zero_suffix_commitment_matches_explicit_zero_rows() {
+    let _metal_disabled = MetalTraceCommitDisabledGuard::acquire();
     const D: usize = 64;
     const POSITIONS: usize = 4;
     let setup = AkitaProverSetup::<AkitaField>::generate_with_capacity(

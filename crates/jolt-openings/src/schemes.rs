@@ -203,6 +203,32 @@ pub trait TransparentObjectSetup: CommitmentScheme {
         Self::commit(&Polynomial::new(values), &object_setup)
     }
 
+    /// Commit a bounded object whose prefix evaluations are signed `u64`
+    /// differences `a - b` in `[-(2^64 - 1), 2^64 - 1]`.
+    ///
+    /// Backends that validate coefficient reach before committing can record
+    /// the exact reach while populating the evaluation buffer, avoiding a
+    /// second full-buffer scan.
+    fn commit_bounded_u64_diffs(
+        setup: &Self::ProverSetup,
+        num_vars: usize,
+        prefix_len: usize,
+        diff: impl Fn(usize) -> (u64, u64) + Send + Sync,
+        layout_digest: [u8; 32],
+    ) -> Result<(Self::Output, Self::OpeningHint), OpeningsError> {
+        let values = (0..prefix_len)
+            .map(|index| {
+                let (a, b) = diff(index);
+                if a >= b {
+                    Self::Field::from_u64(a - b)
+                } else {
+                    -Self::Field::from_u64(b - a)
+                }
+            })
+            .collect();
+        Self::commit_bounded_object(setup, num_vars, values, layout_digest)
+    }
+
     /// Commit an arbitrary field-valued object for a later native group-batch opening.
     /// Its source bound is independent of the default object setup's bound.
     /// The object arity must have been admitted and prepared by preprocessing.

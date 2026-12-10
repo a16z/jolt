@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use akita_algebra::{ring::WideCyclotomicRing, CyclotomicRing};
 use akita_error::AkitaError;
 use akita_pcs::custom_source::{RootPolyShape, SubringCoefficientPackingPlan};
@@ -5,7 +7,13 @@ use akita_types::FpExtEncoding;
 use jolt_field::{CanonicalEncoding, ExtField, PseudoMersenne, Unreduced, Zero};
 use rayon::prelude::*;
 
-use super::source::{validate_dimension, TraceOneHotColumn};
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use super::metal_packing::{
+    supports as metal_packing_supports, tasks_shared_batched as metal_packing_tasks_shared_batched,
+    Lane as MetalPackingLane, PositionWeights as MetalPositionWeights,
+    SharedHostPacking as MetalSharedHostPacking, DEVICE_BATCH_TASKS as METAL_PACKING_BATCH_TASKS,
+};
+use super::source::{validate_dimension, PackedCycleRowsView, PackedK16Layout, TraceOneHotColumn};
 use super::{K256_ROW_BATCH, NO_SELECTED_ROW, TASKS_PER_RAYON_WORKER};
 use crate::AkitaField;
 
@@ -233,6 +241,225 @@ pub(super) fn visit_segment_ring_row_range<const D: usize>(
     Ok(())
 }
 
+#[derive(Clone, Copy, Default)]
+struct DeferredSlot {
+    lo: u64,
+    hi: u64,
+    wraps: u32,
+}
+
+impl DeferredSlot {
+    #[inline(always)]
+    fn add(&mut self, w_lo: u64, w_hi: u64) {
+        let (lo, c0) = self.lo.overflowing_add(w_lo);
+        let (hi, c1) = self.hi.carrying_add(w_hi, c0);
+        self.lo = lo;
+        self.hi = hi;
+        self.wraps += u32::from(c1);
+    }
+}
+
+#[inline(always)]
+fn add_nonzero_nibbles_aos<const D: usize>(
+    slots: &mut [[DeferredSlot; D]],
+    col_start: usize,
+    col_count: usize,
+    mut word: u64,
+    r_base: usize,
+    w_lo: u64,
+    w_hi: u64,
+) {
+    if col_count == 0 {
+        return;
+    }
+    if col_count < 16 {
+        word &= (1u64 << (4 * col_count)) - 1;
+    }
+    while word != 0 {
+        let tz = (word.trailing_zeros() as usize) & !3usize;
+        let h = ((word >> tz) & 0xf) as usize;
+        word ^= (h as u64) << tz;
+        let lc = col_count - 1 - (tz >> 2);
+        slots[col_start + lc][r_base + h].add(w_lo, w_hi);
+    }
+}
+
+#[inline(always)]
+fn accumulate_packed_row<const D: usize>(
+    slots: &mut [[DeferredSlot; D]],
+    layout: PackedK16Layout,
+    row: [u64; 4],
+    r_base: usize,
+    weight_limbs: [u64; 2],
+) {
+    let [hi, lo, bc, ram_raw] = row;
+    let [w_lo, w_hi] = weight_limbs;
+    let hi_cols = layout.instruction_cols.saturating_sub(16);
+    let lo_cols = layout.instruction_cols - hi_cols;
+    let bc_start = layout.instruction_cols;
+    let ram_start = bc_start + layout.bytecode_cols;
+    add_nonzero_nibbles_aos(slots, 0, hi_cols, hi, r_base, w_lo, w_hi);
+    add_nonzero_nibbles_aos(slots, hi_cols, lo_cols, lo, r_base, w_lo, w_hi);
+    add_nonzero_nibbles_aos(
+        slots,
+        bc_start,
+        layout.bytecode_cols,
+        bc,
+        r_base,
+        w_lo,
+        w_hi,
+    );
+    if layout.ram_cols > 0 && ram_raw != 0 {
+        let enc = (ram_raw - 1) & ((1u64 << 60) - 1);
+        for lc in 0..layout.ram_cols {
+            let h = ((enc >> (4 * (layout.ram_cols - 1 - lc))) & 0xf) as usize;
+            slots[ram_start + lc][r_base + h].add(w_lo, w_hi);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct DeferredCycleRowsInput<'a> {
+    pub(super) cycle_rows: PackedCycleRowsView<'a>,
+    pub(super) layout: PackedK16Layout,
+    pub(super) nonzero_rows: usize,
+    pub(super) positions_per_block: usize,
+    pub(super) base_pos_weights: &'a [AkitaField],
+}
+
+struct PackedDeferredWorker<const D: usize> {
+    slots: Vec<[DeferredSlot; D]>,
+}
+
+impl<const D: usize> PackedDeferredWorker<D> {
+    fn new(num_columns: usize) -> Self {
+        Self {
+            slots: vec![[DeferredSlot::default(); D]; num_columns],
+        }
+    }
+
+    fn accumulate_range(&mut self, input: &DeferredCycleRowsInput<'_>, rings: Range<usize>) {
+        const ONE_HOT_K: usize = 16;
+        let rows_per_ring = D / ONE_HOT_K;
+        let cycle_rows = input.cycle_rows;
+        let words = cycle_rows.words;
+        let stride_u64 = cycle_rows.stride_u64;
+        let last_rep_base = (cycle_rows.num_reps - 1) * stride_u64;
+        let last_row = [
+            words[last_rep_base + cycle_rows.lookup_hi_off],
+            words[last_rep_base + cycle_rows.lookup_lo_off],
+            words[last_rep_base + cycle_rows.bytecode_off] & cycle_rows.bytecode_mask,
+            words[last_rep_base + cycle_rows.ram_plus_one_off],
+        ];
+
+        let end_ring = rings.end.min(input.nonzero_rows.div_ceil(rows_per_ring));
+        for ring in rings.start..end_ring {
+            let weight_limbs = input.base_pos_weights[ring % input.positions_per_block].to_limbs();
+            let ring_row_base = ring * rows_per_ring;
+            let ring_rows = input
+                .nonzero_rows
+                .saturating_sub(ring_row_base)
+                .min(rows_per_ring);
+            let rep_rows = cycle_rows
+                .num_reps
+                .saturating_sub(ring_row_base)
+                .min(ring_rows);
+            for r in 0..ring_rows {
+                let row = if r < rep_rows {
+                    let base = (ring_row_base + r) * stride_u64;
+                    [
+                        words[base + cycle_rows.lookup_hi_off],
+                        words[base + cycle_rows.lookup_lo_off],
+                        words[base + cycle_rows.bytecode_off] & cycle_rows.bytecode_mask,
+                        words[base + cycle_rows.ram_plus_one_off],
+                    ]
+                } else {
+                    last_row
+                };
+                accumulate_packed_row(
+                    &mut self.slots,
+                    input.layout,
+                    row,
+                    r * ONE_HOT_K,
+                    weight_limbs,
+                );
+            }
+        }
+    }
+
+    fn flush_and_clear<E: ExtField<AkitaField>>(
+        &mut self,
+        packing_weights: &[E],
+        subring_dimension: usize,
+    ) -> Vec<E> {
+        let stride = packing_weights.len();
+        let mut blocks = vec![E::zero(); self.slots.len() * subring_dimension];
+        for (col_slots, col_blocks) in self
+            .slots
+            .iter_mut()
+            .zip(blocks.chunks_exact_mut(subring_dimension))
+        {
+            for (coeff, slot) in col_slots.iter_mut().enumerate() {
+                if slot.lo != 0 || slot.hi != 0 || slot.wraps != 0 {
+                    let s = std::mem::take(slot);
+                    let sum =
+                        AkitaField::from_u128_reduced(u128::from(s.lo) | (u128::from(s.hi) << 64))
+                            + AkitaField::from_u128_reduced(
+                                u128::from(s.wraps) * <AkitaField as PseudoMersenne>::OFFSET,
+                            );
+                    col_blocks[coeff / stride] += packing_weights[coeff % stride].mul_base(sum);
+                }
+            }
+        }
+        blocks
+    }
+}
+
+fn validate_deferred_cycle_rows<const D: usize>(
+    cycle_rows: PackedCycleRowsView<'_>,
+    layout: PackedK16Layout,
+    num_columns: usize,
+    stride: usize,
+    subring_dimension: usize,
+) -> bool {
+    let (s, n) = (cycle_rows.stride_u64, cycle_rows.num_reps);
+    D == 512
+        && stride > 0
+        && stride * subring_dimension == D
+        && layout.is_valid(num_columns)
+        && s > 0
+        && n > 0
+        && cycle_rows.lookup_hi_off < s
+        && cycle_rows.lookup_lo_off < s
+        && cycle_rows.bytecode_off < s
+        && cycle_rows.ram_plus_one_off < s
+        && n.checked_mul(s)
+            .is_some_and(|need| cycle_rows.words.len() >= need)
+}
+
+pub(super) fn pack_cycle_rows_deferred<const D: usize, E: ExtField<AkitaField>>(
+    input: &DeferredCycleRowsInput<'_>,
+    rings: Range<usize>,
+    num_columns: usize,
+    packing_weights: &[E],
+    subring_dimension: usize,
+) -> Option<Vec<E>> {
+    if rings.end < rings.start
+        || !validate_deferred_cycle_rows::<D>(
+            input.cycle_rows,
+            input.layout,
+            num_columns,
+            packing_weights.len(),
+            subring_dimension,
+        )
+    {
+        return None;
+    }
+    let mut worker = PackedDeferredWorker::<D>::new(num_columns);
+    worker.accumulate_range(input, rings);
+    Some(worker.flush_and_clear(packing_weights, subring_dimension))
+}
+
 pub(super) fn coefficient_packing_partials_columns<E, const D: usize>(
     source: &TraceOneHotColumn,
     plan: SubringCoefficientPackingPlan<'_, E>,
@@ -279,110 +506,305 @@ where
     let span = positions_per_block.min(segment_rings);
     let prefix_rings = source.nonzero_ring_prefix::<D>()?;
     let spans = prefix_rings.div_ceil(span);
-    let schedule = trace_block_task_schedule::<D>(
-        source.one_hot_k,
-        span,
-        spans.max(1),
-        TASKS_PER_RAYON_WORKER,
-    );
-    let partials = (0..spans * schedule.parts)
-        .into_par_iter()
-        .filter(|&task| {
-            let (part_start, _) = schedule.part_range(task % schedule.parts);
-            task / schedule.parts * span + part_start < prefix_rings
-        })
-        .map(|task| {
-            let (part_start, part_end) = schedule.part_range(task % schedule.parts);
-            let ring_start = task / schedule.parts * span + part_start;
-            let ring_end = task / schedule.parts * span + part_end;
-            let mut sums = vec![E::zero(); num_columns * D];
-            // segment_ring_elems above checks the logical domain's alignment at D.
-            if source.one_hot_k < D && source.rows.num_rows().is_multiple_of(D / source.one_hot_k) {
-                visit_segment_ring_row_range::<D>(
-                    source,
-                    ring_start,
-                    ring_end,
-                    |ring, selected_rows, masks| {
-                        let weight = position_weights[ring % positions_per_block];
-                        for (row_offset, (row, &mask)) in selected_rows
-                            .chunks_exact(num_columns)
-                            .zip(masks)
-                            .enumerate()
-                        {
-                            for (column, &hot) in row.iter().enumerate() {
-                                if row_is_committed(hot, mask, column) {
-                                    let coefficient =
-                                        row_offset * source.one_hot_k + usize::from(hot);
-                                    sums[column * D + coefficient] += weight;
-                                }
-                            }
-                        }
-                    },
-                )?;
-            } else {
-                let first_position = ring_start % positions_per_block;
-                visit_segment_ring_range::<D>(
-                    source,
-                    ring_start,
-                    ring_end,
-                    |ring, contributions| {
-                        let offset = ring - ring_start;
-                        for &(column, coefficient) in contributions {
-                            sums[column * D + coefficient] +=
-                                position_weights[first_position + offset];
-                        }
-                    },
-                )?;
-            }
-            let mut blocks = vec![E::zero(); num_columns * subring_dimension];
-            for (column_sums, column_blocks) in sums
-                .as_chunks::<D>()
-                .0
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    let device = E::DEGREE == 1
+        && source.one_hot_k < D
+        && source.rows.num_rows().is_multiple_of(D / source.one_hot_k)
+        && metal_packing_supports(source, D);
+    let base_pos_weights = (E::DEGREE == 1)
+        .then(|| {
+            position_weights
                 .iter()
-                .zip(blocks.chunks_exact_mut(subring_dimension))
-            {
-                for (coefficient, sum) in column_sums.iter().enumerate() {
-                    column_blocks[coefficient / stride] +=
-                        *sum * packing_weights[coefficient % stride];
-                }
-            }
-            Ok::<_, AkitaError>((ring_start, blocks))
+                .map(FpExtEncoding::degree_one_base)
+                .collect::<Option<Vec<AkitaField>>>()
         })
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut packed = vec![E::zero(); packed_len * num_columns];
-    for (ring_start, blocks) in partials {
-        for (column, column_blocks) in blocks.chunks_exact(subring_dimension).enumerate() {
-            let block = column * num_blocks + ring_start / positions_per_block;
-            for (dst, value) in packed[block * subring_dimension..][..subring_dimension]
-                .iter_mut()
-                .zip(column_blocks)
-            {
-                *dst += *value;
+        .flatten();
+    let fast_cycle_rows = (E::DEGREE == 1 && source.one_hot_k == 16 && D == 512)
+        .then(|| {
+            Some((
+                source.rows.packed_cycle_rows()?,
+                source.rows.packed_k16_layout()?,
+            ))
+        })
+        .flatten();
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    let tasks_per_worker = if device {
+        TASKS_PER_RAYON_WORKER * METAL_PACKING_BATCH_TASKS
+    } else {
+        TASKS_PER_RAYON_WORKER
+    };
+    #[cfg(not(all(feature = "metal", target_os = "macos")))]
+    let tasks_per_worker = TASKS_PER_RAYON_WORKER;
+    let schedule =
+        trace_block_task_schedule::<D>(source.one_hot_k, span, spans.max(1), tasks_per_worker);
+    let task_rings = |task: usize| {
+        let (part_start, part_end) = schedule.part_range(task % schedule.parts);
+        let span_start = task / schedule.parts * span;
+        (span_start + part_start, span_start + part_end)
+    };
+    let pack_sums = |ring_start: usize, sums: &[E]| {
+        let mut blocks = vec![E::zero(); num_columns * subring_dimension];
+        for (column_sums, column_blocks) in sums
+            .as_chunks::<D>()
+            .0
+            .iter()
+            .zip(blocks.chunks_exact_mut(subring_dimension))
+        {
+            for (coefficient, sum) in column_sums.iter().enumerate() {
+                column_blocks[coefficient / stride] += *sum * packing_weights[coefficient % stride];
             }
         }
-    }
+        (ring_start, blocks)
+    };
+    let host_task = |task: usize| {
+        let (ring_start, ring_end) = task_rings(task);
+        if let (Some((cycle_rows, layout)), Some(base_pos)) =
+            (fast_cycle_rows, base_pos_weights.as_deref())
+        {
+            let input = DeferredCycleRowsInput {
+                cycle_rows,
+                layout,
+                nonzero_rows: source.rows.nonzero_prefix_len(),
+                positions_per_block,
+                base_pos_weights: base_pos,
+            };
+            if let Some(blocks) = pack_cycle_rows_deferred::<D, E>(
+                &input,
+                ring_start..ring_end,
+                num_columns,
+                packing_weights,
+                subring_dimension,
+            ) {
+                return Ok::<_, AkitaError>((ring_start, blocks));
+            }
+        }
+        let mut sums = vec![E::zero(); num_columns * D];
+        // segment_ring_elems above checks the logical domain's alignment at D.
+        if source.one_hot_k < D && source.rows.num_rows().is_multiple_of(D / source.one_hot_k) {
+            visit_segment_ring_row_range::<D>(
+                source,
+                ring_start,
+                ring_end,
+                |ring, selected_rows, masks| {
+                    let weight = position_weights[ring % positions_per_block];
+                    for (row_offset, (row, &mask)) in selected_rows
+                        .chunks_exact(num_columns)
+                        .zip(masks)
+                        .enumerate()
+                    {
+                        for (column, &hot) in row.iter().enumerate() {
+                            if row_is_committed(hot, mask, column) {
+                                let coefficient = row_offset * source.one_hot_k + usize::from(hot);
+                                sums[column * D + coefficient] += weight;
+                            }
+                        }
+                    }
+                },
+            )?;
+        } else {
+            let first_position = ring_start % positions_per_block;
+            visit_segment_ring_range::<D>(source, ring_start, ring_end, |ring, contributions| {
+                let offset = ring - ring_start;
+                for &(column, coefficient) in contributions {
+                    sums[column * D + coefficient] += position_weights[first_position + offset];
+                }
+            })?;
+        }
+        Ok::<_, AkitaError>(pack_sums(ring_start, &sums))
+    };
+    let live_tasks = (0..spans * schedule.parts)
+        .filter(|&task| task_rings(task).0 < prefix_rings)
+        .collect::<Vec<_>>();
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    let device_weights = if device && !live_tasks.is_empty() {
+        match base_pos_weights.as_deref() {
+            Some(w) if u32::try_from(w.len()).is_ok() => MetalPositionWeights::new(w)?,
+            _ => None,
+        }
+    } else {
+        None
+    };
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    let device_partials = if let Some(device_weights) = device_weights {
+        enum HostWorker<E: ExtField<AkitaField>, const D: usize> {
+            Deferred(PackedDeferredWorker<D>),
+            Fallback(Vec<E>),
+        }
+        struct BatchedHost<'a, E: ExtField<AkitaField>, F, R, const D: usize> {
+            live_tasks: &'a [usize],
+            task_rings: R,
+            fast: Option<DeferredCycleRowsInput<'a>>,
+            num_columns: usize,
+            span: usize,
+            packing_weights: &'a [E],
+            subring_dimension: usize,
+            fallback: F,
+        }
+        impl<E, F, R, const D: usize> MetalSharedHostPacking for BatchedHost<'_, E, F, R, D>
+        where
+            E: ExtField<AkitaField>,
+            F: Fn(usize) -> Result<(usize, Vec<E>), AkitaError> + Sync,
+            R: Fn(usize) -> (usize, usize) + Sync,
+        {
+            type Worker = HostWorker<E, D>;
+            type Output = (usize, Vec<E>);
 
+            fn new_worker(&self) -> Self::Worker {
+                if self.fast.is_some() {
+                    HostWorker::Deferred(PackedDeferredWorker::<D>::new(self.num_columns))
+                } else {
+                    HostWorker::Fallback(vec![E::zero(); self.num_columns * self.subring_dimension])
+                }
+            }
+
+            fn accumulate(
+                &self,
+                worker: &mut Self::Worker,
+                task_index: usize,
+            ) -> Result<(), AkitaError> {
+                let task = self.live_tasks[task_index];
+                match (worker, &self.fast) {
+                    (HostWorker::Deferred(d), Some(input)) => {
+                        let (ring_start, ring_end) = (self.task_rings)(task);
+                        d.accumulate_range(input, ring_start..ring_end);
+                    }
+                    (HostWorker::Fallback(acc), _) => {
+                        for (dst, src) in acc.iter_mut().zip((self.fallback)(task)?.1) {
+                            *dst += src;
+                        }
+                    }
+                    _ => unreachable!("worker variant matches fast availability"),
+                }
+                Ok(())
+            }
+
+            fn flush(
+                &self,
+                worker: &mut Self::Worker,
+                group: usize,
+            ) -> Result<Self::Output, AkitaError> {
+                let blocks = match worker {
+                    HostWorker::Deferred(d) => {
+                        d.flush_and_clear(self.packing_weights, self.subring_dimension)
+                    }
+                    HostWorker::Fallback(acc) => std::mem::replace(acc, vec![E::zero(); acc.len()]),
+                };
+                Ok((group * self.span, blocks))
+            }
+        }
+
+        let fast = fast_cycle_rows
+            .zip(base_pos_weights.as_deref())
+            .filter(|&((cr, l), _)| {
+                validate_deferred_cycle_rows::<D>(
+                    cr,
+                    l,
+                    num_columns,
+                    packing_weights.len(),
+                    subring_dimension,
+                )
+            })
+            .map(
+                |((cycle_rows, layout), base_pos_weights)| DeferredCycleRowsInput {
+                    cycle_rows,
+                    layout,
+                    nonzero_rows: source.rows.nonzero_prefix_len(),
+                    positions_per_block,
+                    base_pos_weights,
+                },
+            );
+        let batched_host = BatchedHost::<E, _, _, D> {
+            live_tasks: &live_tasks,
+            task_rings,
+            fast,
+            num_columns,
+            span,
+            packing_weights,
+            subring_dimension,
+            fallback: host_task,
+        };
+        let max_positions = live_tasks
+            .iter()
+            .map(|&t| {
+                let (s, e) = task_rings(t);
+                e - s
+            })
+            .max()
+            .unwrap_or(0)
+            .saturating_mul(METAL_PACKING_BATCH_TASKS)
+            .min(span);
+        let compact_staging = source.packed_staging_format(num_columns).is_some();
+        Some(metal_packing_tasks_shared_batched(
+            live_tasks.len(),
+            |i| live_tasks[i] / schedule.parts,
+            || MetalPackingLane::new_for_source(max_positions, num_columns, compact_staging),
+            |lane, tasks| {
+                let (ring_start, _) = task_rings(live_tasks[tasks.start]);
+                let (_, ring_end) = task_rings(live_tasks[tasks.end - 1]);
+                let blocks = lane.pack_into(
+                    source,
+                    ring_start..ring_end,
+                    ring_start % positions_per_block,
+                    &device_weights,
+                    packing_weights,
+                    subring_dimension,
+                )?;
+                Ok((ring_start, blocks))
+            },
+            &batched_host,
+        )?)
+    } else {
+        None
+    };
+    #[cfg(not(all(feature = "metal", target_os = "macos")))]
+    let device_partials = None::<Vec<(usize, Vec<E>)>>;
+    let partials = match device_partials {
+        Some(partials) => partials,
+        None => live_tasks
+            .into_par_iter()
+            .map(host_task)
+            .collect::<Result<Vec<_>, _>>()?,
+    };
     let partial_width = geometry.partial_base_field_width();
     let output_len = num_blocks.checked_mul(partial_width).ok_or_else(|| {
         AkitaError::InvalidInput("coefficient-packing output length overflow".to_string())
     })?;
-    let mut coordinates = vec![vec![AkitaField::zero(); output_len]; num_columns];
-    for (packed_index, coefficient) in packed.into_iter().enumerate() {
-        let column = packed_index / packed_len;
-        let block = (packed_index % packed_len) / subring_dimension;
-        let subring = packed_index % subring_dimension;
-        let extension_coordinates = coefficient.ext_coords();
-        if extension_coordinates.len() != geometry.extension_degree() {
-            return Err(AkitaError::InvalidSetup(
-                "coefficient-packing extension encoding width mismatch".to_string(),
-            ));
-        }
-        for (extension_coordinate, &coordinate) in extension_coordinates.iter().enumerate() {
-            let local_index =
-                geometry.partial_base_field_coordinate_index(extension_coordinate, subring)?;
-            coordinates[column][block * partial_width + local_index] = coordinate;
-        }
-    }
+    let coordinates = (0..num_columns)
+        .into_par_iter()
+        .map(|column| {
+            let mut col_packed = vec![E::zero(); packed_len];
+            let col_off = column * subring_dimension;
+            for (ring_start, blocks) in &partials {
+                let block = ring_start / positions_per_block;
+                let src = &blocks[col_off..col_off + subring_dimension];
+                for (dst, value) in col_packed[block * subring_dimension..][..subring_dimension]
+                    .iter_mut()
+                    .zip(src)
+                {
+                    *dst += *value;
+                }
+            }
+            let mut col_coords = vec![AkitaField::zero(); output_len];
+            for (block, block_vals) in col_packed.chunks_exact(subring_dimension).enumerate() {
+                for (subring, coefficient) in block_vals.iter().enumerate() {
+                    let extension_coordinates = coefficient.ext_coords();
+                    if extension_coordinates.len() != geometry.extension_degree() {
+                        return Err(AkitaError::InvalidSetup(
+                            "coefficient-packing extension encoding width mismatch".to_string(),
+                        ));
+                    }
+                    for (extension_coordinate, &coordinate) in
+                        extension_coordinates.iter().enumerate()
+                    {
+                        let local_index = geometry
+                            .partial_base_field_coordinate_index(extension_coordinate, subring)?;
+                        col_coords[block * partial_width + local_index] = coordinate;
+                    }
+                }
+            }
+            Ok(col_coords)
+        })
+        .collect::<Result<Vec<_>, AkitaError>>()?;
     Ok(coordinates)
 }
 
