@@ -633,6 +633,7 @@ These come from the internal prototype, are CPU-testable and keep proofs byte-id
 
 - **GPU CI runs on GitHub's hosted T4 GPU larger runner**, on pushes to main and on PRs with a maintainer-applied `gpu` label. a16z IT is provisioning the runner; until A6 merges, PRs paste `scripts/cuda-report.sh` output.
 - **Performance is measured in benchmark campaigns on rented RTX 5090s**, at the milestones in "Benchmark campaigns", not per PR.
+- **`jolt-cuda` owns its driver bindings** rather than depending on `cudarc` (Alternatives, item 3).
 - **The minimum compute capability is 7.5**, checked in `CudaBackend::new`, with one code path per kernel.
 - **Device code lives in a separate `jolt-kernels-cuda` crate.** `jolt-kernels` exports seams through `__device`.
 - **The pilot is a sumcheck, not the PCS:** the registers claim reduction, as a scanner port.
@@ -641,8 +642,7 @@ These come from the internal prototype, are CPU-testable and keep proofs byte-id
 
 ### Open Questions
 
-1. **Driver bindings.** This spec writes its own driver table rather than depending on `cudarc` (Alternatives, item 3). The choice shapes A1 and A2 and is costly to reverse after them, so it is confirmed before A1 starts.
-2. **Upstream hooks.**
+1. **Upstream hooks.**
    - `dory-pcs` routines as values, for the device Dory opening.
    - A public Akita compute-backend interface, for the device Akita commit and opening.
 
