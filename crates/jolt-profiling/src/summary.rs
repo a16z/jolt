@@ -129,6 +129,28 @@ pub struct ProfileSummary {
     /// detail stays in those files and renders in the run's `memory.html`.
     #[serde(default)]
     pub heap: BTreeMap<String, HeapSnapshot>,
+    /// The implementation that served each backend slot call: one entry per
+    /// distinct record, in trace order.
+    #[serde(default)]
+    pub slots: Vec<SlotRecord>,
+}
+
+/// One backend slot call's provenance, read from the `slot`, `prepared_by`
+/// and `kernel` fields of the span around the call (see the taxonomy's slot
+/// provenance section).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SlotRecord {
+    /// The innermost `prove_stage*` span enclosing the call, or carrying the
+    /// record itself; `null` when the call ran outside every stage span.
+    pub stage: Option<String>,
+    /// The `JoltBackend` field the call dispatched through.
+    pub slot: String,
+    /// The type installed in that field.
+    pub prepared_by: String,
+    /// The `SumcheckKernel` that type built; `null` for slots that build
+    /// none.
+    pub kernel: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -432,6 +454,28 @@ pub(crate) struct TraceAggregate {
     pub(crate) counter_points: BTreeMap<String, Vec<(f64, f64)>>,
     /// `heap_snapshot` instant events: snapshot label → absolute trace µs.
     pub(crate) snapshot_instants: Vec<(String, f64)>,
+    pub(crate) slots: Vec<SlotRecord>,
+}
+
+fn is_stage_span(label: &str) -> bool {
+    label.starts_with("prove_stage")
+}
+
+/// The slot record a span's `E` event carries, if any, attributed to the
+/// innermost stage span among the span itself and its open ancestors.
+fn slot_record(args: Option<&Value>, label: &str, ancestors: &[OpenSpan]) -> Option<SlotRecord> {
+    let args = args?.as_object()?;
+    let field = |key: &str| args.get(key).and_then(Value::as_str).map(str::to_string);
+    let stage = std::iter::once(label)
+        .chain(ancestors.iter().rev().map(|open| open.name.as_str()))
+        .find(|label| is_stage_span(label))
+        .map(str::to_string);
+    Some(SlotRecord {
+        stage,
+        slot: field("slot")?,
+        prepared_by: field("prepared_by")?,
+        kernel: field("kernel"),
+    })
 }
 
 /// Replays the chrome events through per-thread span stacks, producing
@@ -448,6 +492,7 @@ pub(crate) fn aggregate_events(events: &[Value], root_span: &str) -> TraceAggreg
     let mut stage_intervals: Vec<(String, Interval)> = Vec::new();
     let mut counter_points: BTreeMap<String, Vec<(f64, f64)>> = BTreeMap::new();
     let mut snapshot_instants: Vec<(String, f64)> = Vec::new();
+    let mut slots: Vec<SlotRecord> = Vec::new();
 
     for event in events {
         let Some(obj) = event.as_object() else {
@@ -488,6 +533,11 @@ pub(crate) fn aggregate_events(events: &[Value], root_span: &str) -> TraceAggreg
                 if let Some(parent) = stack.last_mut() {
                     parent.child_us += dur_us;
                 }
+                if let Some(record) = slot_record(obj.get("args"), &open.name, stack) {
+                    if !slots.contains(&record) {
+                        slots.push(record);
+                    }
+                }
 
                 let entry = spans.entry(open.name.clone()).or_insert(SpanAggregate {
                     count: 0,
@@ -512,7 +562,7 @@ pub(crate) fn aggregate_events(events: &[Value], root_span: &str) -> TraceAggreg
                     }
                     root_exits += 1;
                 }
-                if open.name.starts_with("prove_stage") {
+                if is_stage_span(&open.name) {
                     stage_intervals.push((open.name, interval));
                 }
             }
@@ -556,6 +606,7 @@ pub(crate) fn aggregate_events(events: &[Value], root_span: &str) -> TraceAggreg
         stage_intervals,
         counter_points,
         snapshot_instants,
+        slots,
     }
 }
 
@@ -726,6 +777,7 @@ pub fn build_summary(
         stages,
         counters,
         heap,
+        slots: aggregate.slots,
     }
 }
 

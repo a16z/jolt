@@ -30,8 +30,9 @@ use jolt_sumcheck::CommittedSumcheckWitness;
 use jolt_sumcheck::SumcheckProof;
 use jolt_transcript::{FieldTranscript, ProverTranscript};
 use jolt_verifier::stages::pow::PowSite;
+use tracing::Span;
 
-use crate::stages::grind_pow;
+use crate::stages::{grind_pow, record_slot, slot_span};
 use jolt_verifier::stages::relations::ConcreteSumcheck;
 use jolt_verifier::stages::stage1::Stage1ClearOutput;
 #[cfg(feature = "field-inline")]
@@ -72,7 +73,10 @@ pub struct Stage2ProverOutput<F: JoltField, C> {
 }
 
 /// Prove stage 2 on `transcript` (positioned at the stage-1 boundary).
-#[tracing::instrument(skip_all)]
+#[tracing::instrument(
+    skip_all,
+    fields(slot = tracing::field::Empty, prepared_by = tracing::field::Empty)
+)]
 pub fn prove_stage2<F, PCS, VC, T>(
     backend: &mut KernelContext<'_, F, JoltBackend<F, PCS>>,
     mode: &ProofMode<'_, VC>,
@@ -106,8 +110,12 @@ where
     // Backend-neutral kernel-seam spans at the call boundary, so every
     // `UniskipKernel` implementation inherits them — see the taxonomy's
     // kernel-seam contract.
-    tracing::info_span!("SpartanProductUniskip::prepare")
-        .in_scope(|| backend.prepare_product_uniskip(log_t, &tau_low))?;
+    slot_span!(
+        "SpartanProductUniskip::prepare",
+        backend,
+        spartan_product_uniskip
+    )
+    .in_scope(|| backend.prepare_product_uniskip(log_t, &tau_low))?;
 
     let tau_high_pow_nonce = grind_pow::<F, _>(PowSite::Stage2TauHigh, transcript)?;
     let tau_high: F = draw_spartan_product_tau_high(transcript)?;
@@ -120,8 +128,12 @@ where
     };
     let uniskip_input_claim =
         uniskip_relation.input_claim(&upstream.openings, &NoChallenges::default())?;
-    let uniskip_poly = tracing::info_span!("SpartanProductUniskip::first_round_poly")
-        .in_scope(|| backend.product_uniskip_poly(&[tau_high], &upstream))?;
+    let uniskip_poly = slot_span!(
+        "SpartanProductUniskip::first_round_poly",
+        backend,
+        spartan_product_uniskip
+    )
+    .in_scope(|| backend.product_uniskip_poly(&[tau_high], &upstream))?;
     // The canonical composed lane domain also determines the verifier's uni-skip check.
     let proved_uniskip = mode.prove_uniskip(
         uniskip_poly,
@@ -181,6 +193,7 @@ where
     // assembly the verifier runs.
     let inputs = stage2_batch_input_values_from_upstream(stage1, proved_uniskip.output_claim);
 
+    record_slot!(Span::current(), backend, round_scheduler);
     let mut scheduler = backend.build_round_scheduler();
     let proved = sumchecks.prove(
         backend,

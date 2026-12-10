@@ -21,8 +21,9 @@ use jolt_sumcheck::CommittedSumcheckWitness;
 use jolt_sumcheck::SumcheckProof;
 use jolt_transcript::{FieldTranscript, ProverTranscript};
 use jolt_verifier::stages::pow::PowSite;
+use tracing::Span;
 
-use crate::stages::grind_pow;
+use crate::stages::{grind_pow, record_slot};
 use jolt_verifier::stages::stage4::Stage4ClearOutput;
 use jolt_verifier::stages::stage6b::outputs::Stage6bClearOutput;
 use jolt_verifier::stages::stage7::hamming_weight_claim_reduction::hamming_weight_claim_reduction_dimensions;
@@ -47,7 +48,10 @@ pub struct Stage7ProverOutput<F: JoltField, C> {
 
 /// Prove stage 7 on `transcript` (positioned at the stage-6b boundary).
 #[expect(clippy::too_many_arguments, reason = "the stage's upstream carriers")]
-#[tracing::instrument(skip_all)]
+#[tracing::instrument(
+    skip_all,
+    fields(slot = tracing::field::Empty, prepared_by = tracing::field::Empty)
+)]
 pub fn prove_stage7<F, PCS, VC, T>(
     backend: &mut KernelContext<'_, F, JoltBackend<F, PCS>>,
     mode: &ProofMode<'_, VC>,
@@ -88,6 +92,7 @@ where
     let inputs = stage7_input_values_from_upstream(&sumchecks, stage6b)?;
     let input_points = sumchecks.empty_input_points();
 
+    record_slot!(Span::current(), backend, round_scheduler);
     let mut scheduler = backend.build_round_scheduler();
     let proved = sumchecks.prove(
         backend,

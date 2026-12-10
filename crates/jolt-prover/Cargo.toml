@@ -157,12 +157,15 @@ bincode.workspace = true
 jolt-inlines-keccak256 = { workspace = true, features = ["host"] }
 jolt-inlines-sha2 = { workspace = true, features = ["host"] }
 jolt-platform.workspace = true
+jolt-profiling.workspace = true
 sha2.workspace = true
 sha3.workspace = true
 postcard = { workspace = true, features = ["use-std"] }
 rand_core = { workspace = true, features = ["getrandom"] }
 serde_json = { workspace = true, features = ["std"] }
 tracer = { workspace = true, features = ["test-utils"] }
+tracing-chrome.workspace = true
+tracing-subscriber.workspace = true
 
 [[bin]]
 name = "jolt-prover"

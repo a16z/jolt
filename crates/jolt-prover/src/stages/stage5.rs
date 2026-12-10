@@ -23,8 +23,9 @@ use jolt_sumcheck::CommittedSumcheckWitness;
 use jolt_sumcheck::SumcheckProof;
 use jolt_transcript::{FieldTranscript, ProverTranscript};
 use jolt_verifier::stages::pow::PowSite;
+use tracing::Span;
 
-use crate::stages::grind_pow;
+use crate::stages::{grind_pow, record_slot};
 use jolt_verifier::stages::stage2::outputs::Stage2ClearOutput;
 use jolt_verifier::stages::stage4::outputs::Stage4ClearOutput;
 #[cfg(feature = "field-inline")]
@@ -57,7 +58,10 @@ pub struct Stage5ProverOutput<F: JoltField, C> {
 
 /// Prove stage 5 on `transcript` (positioned at the stage-4 boundary).
 #[expect(clippy::too_many_arguments, reason = "the stage's upstream carriers")]
-#[tracing::instrument(skip_all)]
+#[tracing::instrument(
+    skip_all,
+    fields(slot = tracing::field::Empty, prepared_by = tracing::field::Empty)
+)]
 pub fn prove_stage5<F, PCS, VC, T>(
     backend: &mut KernelContext<'_, F, JoltBackend<F, PCS>>,
     mode: &ProofMode<'_, VC>,
@@ -102,6 +106,7 @@ where
     let input_points =
         stage5_input_points_from_upstream(&stage2.output_points, &stage4.output_points);
 
+    record_slot!(Span::current(), backend, round_scheduler);
     let mut scheduler = backend.build_round_scheduler();
     let proved = sumchecks.prove(
         backend,

@@ -4044,6 +4044,8 @@ dependencies = [
  "thiserror 2.0.21",
  "tracer",
  "tracing",
+ "tracing-chrome",
+ "tracing-subscriber",
 ]
 
 [[package]]

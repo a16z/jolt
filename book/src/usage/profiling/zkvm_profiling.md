@@ -313,7 +313,25 @@ jq '{hardware_counters, root: (.root | {instructions, cycles, perflevel0}),
 jq '.spans | to_entries | map(select(.value.instructions != null))
     | sort_by(-.value.instructions) | .[:10]
     | map({label: .key, count: .value.count, instructions: .value.instructions})' $S
+
+# Which implementation served each backend slot, per stage
+jq -r '.slots[] | [.stage, .slot, .prepared_by, .kernel // "-"] | @tsv' $S
 ```
+
+`slots` records which implementation served each `JoltBackend` slot call,
+one entry per distinct `{stage, slot, prepared_by, kernel}` in trace order.
+`slot` is the registry field the call dispatched through, `prepared_by` the
+type installed in it, and `kernel` the `SumcheckKernel` that type built; both
+are full type paths (`std::any::type_name`). `kernel` is `null` for the
+uni-skip, commit, RAM-initial-opening, joint-opening and round-scheduler
+slots, which build no sumcheck kernel. `stage` is the enclosing
+`prove_stageN` span. A slot has an entry only if it ran: an optional member
+absent from the proof, such as an advice phase without advice or a
+committed-program reduction under full preprocessing, has none. Two factories
+can build the same kernel type, so `prepared_by` is what tells them apart:
+with `--streaming ram`, `ram_ra_virtualization` is prepared by
+`StreamingRamRaVirtualization` instead of `OptimizedBackend`, and both build
+`RamRaVirtualizationKernel`.
 
 Arbitrary ad-hoc queries go through Perfetto's `trace_processor` SQL against
 the trace (the same SQL the Perfetto UI runs, now scriptable). Provision the

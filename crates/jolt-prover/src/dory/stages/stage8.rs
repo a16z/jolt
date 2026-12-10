@@ -51,6 +51,7 @@ use jolt_verifier::stages::stage7::outputs::Stage7ClearOutput;
 use jolt_verifier::stages::stage8::{batch_entries, precommitted_final_openings};
 use jolt_verifier::{CheckedInputs, VerifierError};
 
+use crate::stages::slot_span;
 use crate::{CommittedProgramCandidates, JoltProverPreprocessing, ProverConfig, ProverError};
 
 /// Stage 8's output: the joint PCS opening proof (the last wire component of
@@ -240,8 +241,10 @@ where
     // Backend-neutral kernel-seam span at the call boundary, so every
     // `JointOpeningPolynomials` implementation inherits it — see the
     // taxonomy's kernel-seam contract.
-    let polynomials = tracing::info_span!(
+    let polynomials = slot_span!(
         "JointOpeningPolynomials::prepare",
+        backend,
+        joint_opening,
         polynomials = order.len(),
         total_vars = grid.total_vars
     )
