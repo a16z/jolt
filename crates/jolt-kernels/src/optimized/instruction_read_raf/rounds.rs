@@ -9,7 +9,7 @@ impl<F: JoltField> Drop for OptimizedInstructionReadRafKernel<F> {
         for job in std::mem::take(&mut self.early_column_tables)
             .into_iter()
             .flatten()
-            .chain(self.early_flag_masses.take().and_then(Result::ok))
+            .chain(self.early_flag_masses.take())
         {
             if let Err(payload) = job.join() {
                 if panic_payload.is_none() {
@@ -73,12 +73,11 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
         let v_tables = std::mem::take(&mut self.v_tables);
         let mut early = std::mem::take(&mut self.early_column_tables).into_iter();
         let mut column_tables = Vec::with_capacity(v_tables.len().div_ceil(phases_per_column));
-        let mut spawn_error: Option<SumcheckKernelError<F>> = None;
         let mut panic_payload: Option<Box<dyn Any + Send>> = None;
         for chunk in v_tables.chunks(phases_per_column) {
-            match early.next() {
-                Some(Ok(job)) => match job.join() {
-                    Ok(table) if panic_payload.is_none() && spawn_error.is_none() => {
+            match early.next().flatten() {
+                Some(job) => match job.join() {
+                    Ok(table) if panic_payload.is_none() => {
                         column_tables.push(table);
                     }
                     Ok(_) => {}
@@ -88,17 +87,7 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
                         }
                     }
                 },
-                Some(Err(error)) => {
-                    if spawn_error.is_none() {
-                        spawn_error = Some(SumcheckKernelError::ComputeBackend {
-                            backend: "host",
-                            message: format!(
-                                "failed to spawn read-raf-column-table thread: {error}"
-                            ),
-                        });
-                    }
-                }
-                None if panic_payload.is_none() && spawn_error.is_none() => {
+                None if panic_payload.is_none() => {
                     column_tables.push(Self::column_table(chunk));
                 }
                 None => {}
@@ -113,9 +102,6 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
         }
         if let Some(payload) = panic_payload {
             std::panic::resume_unwind(payload);
-        }
-        if let Some(error) = spawn_error {
-            return Err(error);
         }
         let columns = column_tables.len();
         let chunk_bits = phases_per_column * CHUNK_LEN;
@@ -209,14 +195,18 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
     fn start_column_table(&mut self) {
         let phases_per_column = self.phases_per_column();
         let phases = self.v_tables.len();
-        if !phases.is_multiple_of(phases_per_column) || phases == self.phases() {
+        if !cfg!(feature = "parallel")
+            || !phases.is_multiple_of(phases_per_column)
+            || phases == self.phases()
+        {
             return;
         }
         let v_tables = self.v_tables[phases - phases_per_column..].to_vec();
         self.early_column_tables.push(
             Builder::new()
                 .name("read-raf-column-table".to_owned())
-                .spawn(move || Self::column_table(&v_tables)),
+                .spawn(move || Self::column_table(&v_tables))
+                .ok(),
         );
     }
 
