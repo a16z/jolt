@@ -12,6 +12,7 @@ categories = ["cryptography"]
 workspace = true
 
 [features]
+parallel = ["jolt-akita-verifier?/parallel"]
 # Guest transcript acceleration through the shared claims feature.
 blake2-inline = ["jolt-claims/blake2-inline"]
 # Heap flamegraph visitation of the stage clear-output carriers (profile

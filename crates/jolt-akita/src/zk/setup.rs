@@ -3,15 +3,18 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use akita_config::{policy_of, CommitmentConfig, SetupRequirements, TrustedScheduleCatalog};
+use akita_config::{
+    policy_of, required_setup_prefix_slot_ids_for_schedule, CommitmentConfig, SetupRequirements,
+    TrustedScheduleCatalog,
+};
 use akita_params::{
-    sis::CommittedSourceContract,
+    sis::{CommittedSourceClass, CommittedSourceContract},
     zk::{AdmittedZkSchedule, AkitaZkConfig, ResidualGeometry, ZkOpeningSchedule},
     CommittedGroupBatchProfile, FoldSchedule, GroupCommitPhaseParams, OpeningScheduleSelection,
     PolynomialGroupLayout, ScheduleLookupKey, SetupMatrixCapacity,
 };
-use akita_pcs::AkitaError;
-use akita_planner::find_zk_schedule;
+use akita_pcs::{AkitaError, CpuBackend};
+use akita_planner::{find_zk_schedule, find_zk_schedule_offloading_the_root_for_test};
 use akita_zk::{AkitaZkSetup as BackendZkSetup, ResidualAnchorSetup, ZkTailManifestEntry};
 use jolt_akita_verifier::zk::{
     config::{producer_config, Zk, CHUNKING},
@@ -27,7 +30,7 @@ use jolt_zk::masking::{DenseSource, MaskedOpeningShape, PadLayout, ZkError};
 
 use crate::{
     adapters::{with_backend_pool, AkitaBackendProverSetup},
-    configs::{JoltDenseBounded, JoltDenseFull, JoltOneHotK16Direct, JoltOneHotK256Direct},
+    configs::{JoltDenseBounded, JoltDenseFull, JoltOneHotK16, JoltOneHotK256},
     AkitaField,
 };
 
@@ -210,6 +213,7 @@ impl AkitaZkShape {
             .in_scope(|| with_backend_pool(|| self.plan_tail(layout)))
             .map_err(backend_error)?;
         let tail = Arc::new(tail.0);
+        self.verifier.install_tail(layout, Arc::clone(&tail));
         tails.push((layout.clone(), Arc::clone(&tail)));
         Ok(tail)
     }
@@ -218,11 +222,21 @@ impl AkitaZkShape {
         self.prepare_tail(layout)
     }
 
+    pub fn retain_tail(&self, layout: &PadLayout) -> Result<Arc<impl Send + Sync>, ZkError> {
+        self.prepare_tail(layout)
+    }
+
     pub fn release_tail(&self, layout: &PadLayout) -> Result<(), ZkError> {
-        self.tails
-            .lock()
-            .map_err(|_| poisoned_setup())?
-            .retain(|(cached, _)| cached != layout);
+        let mut tails = self.tails.lock().map_err(|_| poisoned_setup())?;
+        tails.retain(|(cached, tail)| {
+            // Both shapes cache the setup. A proof in progress holds an extra reference.
+            if cached == layout && Arc::strong_count(tail) == 2 {
+                self.verifier.release_tail(layout);
+                false
+            } else {
+                true
+            }
+        });
         Ok(())
     }
 
@@ -262,27 +276,12 @@ impl AkitaZkShape {
                 ));
             }
         }
-        let verification_pad = TailPlan::new(&anchor, layout, row_digest)?;
-        let verification_anchor = ResidualAnchorSetup::new(
-            self.geometry.clone(),
-            Arc::clone(&expanded.expanded),
-            self.witness_len,
-        )?;
         let completion = resolve_completion(
             entry.nu_z,
             entry.nu_aux,
             expanded,
             self.artifacts.as_deref(),
         )?;
-        self.verifier.install_tail(
-            layout,
-            BackendZkSetup::new(
-                verification_pad.pad_setup,
-                Some(verification_anchor),
-                verification_pad.sigma,
-                completion.verifier(),
-            )?,
-        );
         Ok((
             BackendZkSetup::new(pad_setup, Some(anchor), sigma, completion)?,
             entry,
@@ -297,8 +296,8 @@ pub(super) fn poisoned_setup() -> ZkError {
 }
 
 pub(super) enum Opening {
-    K16(PlannedOpening<Zk<JoltOneHotK16Direct>>),
-    K256(PlannedOpening<Zk<JoltOneHotK256Direct>>),
+    K16(PlannedOpening<Zk<JoltOneHotK16>>),
+    K256(PlannedOpening<Zk<JoltOneHotK256>>),
     Bounded(PlannedOpening<Zk<JoltDenseBounded>>),
     FullField(PlannedOpening<Zk<JoltDenseFull>>),
 }
@@ -392,22 +391,21 @@ fn resolve_opening<Cfg: CommitmentConfig<Field = AkitaField, ExtField = AkitaFie
         }
         None => OFFLINE_MATRIX_ELEMENTS,
     };
-    let capacity = requirements.matrix_capacity();
-    let expanded = if capacity.num_field_elements >= min_matrix_len {
-        akita_setup::new_prover_setup(&requirements)?
-    } else if requirements.prefix_slot_ids().is_empty() {
-        AkitaBackendProverSetup::generate_with_capacity(
-            max_vars,
-            max_polys,
-            SetupMatrixCapacity {
-                num_field_elements: min_matrix_len,
-            },
-        )?
-    } else {
-        return Err(AkitaError::InvalidSetup(
-            "Akita ZK tail exceeds the catalog setup capacity".into(),
-        ));
-    };
+    let mut expanded = AkitaBackendProverSetup::generate_with_capacity(
+        max_vars,
+        max_polys,
+        SetupMatrixCapacity {
+            num_field_elements: requirements
+                .matrix_capacity()
+                .num_field_elements
+                .max(min_matrix_len),
+        },
+    )?;
+    let prefix_ids = required_setup_prefix_slot_ids_for_schedule(schedule, &key.opening_layout()?)?;
+    if !prefix_ids.is_empty() {
+        let backend = CpuBackend::<AkitaField, AkitaField>::new(Arc::clone(&expanded.expanded))?;
+        expanded.prefix_slots = backend.export_setup_prefixes(&prefix_ids)?;
+    }
     let pcs = PreparedPcs::new(catalog.clone(), key, row.schedule(), expanded)?;
     Ok(PlannedOpening {
         pcs,
@@ -422,7 +420,22 @@ pub(super) fn planned_catalog<Cfg: CommitmentConfig<Field = AkitaField, ExtField
     contracts: &[CommittedSourceContract],
     zk: ZkOpeningSchedule,
 ) -> Result<TrustedScheduleCatalog<Cfg>, AkitaError> {
-    let schedule = find_zk_schedule(
+    const ZK_OFFLOAD_LOG_T: usize = 22;
+
+    let plan = match Cfg::committed_source_class() {
+        CommittedSourceClass::UnitOneHot { source_chunk_size }
+            if Cfg::recursive_setup_planning()
+                && zk.config().allows_setup_prefix_at(1)
+                && key.final_group.num_vars()
+                    >= ZK_OFFLOAD_LOG_T + source_chunk_size.ilog2() as usize =>
+        {
+            find_zk_schedule_offloading_the_root_for_test
+        }
+        CommittedSourceClass::UnitOneHot { .. } | CommittedSourceClass::BalancedSignedDigit => {
+            find_zk_schedule
+        }
+    };
+    let schedule = plan(
         key,
         Cfg::committed_source_contract()?,
         contracts,

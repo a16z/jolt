@@ -11,9 +11,10 @@ use akita_params::{
     GroupCommitPhaseParams, OpeningScheduleSelection, PolynomialGroupLayout, ScheduleLookupKey,
     ScheduleRowDigest, SetupMode,
 };
-use akita_types::{sample_akita_setup_seed, AkitaSetupDescriptor, SetupPrefixVerifierRegistry};
+use akita_types::AkitaSetupDescriptor;
 use akita_verifier::AkitaVerifier;
 use akita_zk_common::{
+    completion::{AkitaCompletionCommitment, AkitaCompletionProof, CompletionPcsVerifier},
     AkitaZkSetup, CompletionAux2, CompletionZ31, ResidualAnchorSetup, TwoLevelBinaryCompression,
     ZkTailManifestEntry,
 };
@@ -24,7 +25,7 @@ use jolt_zk::masking::{DenseSource, MaskedOpeningShape, PadLayout, ZkError};
 
 use crate::{
     adapters::{AkitaBackendVerifierSetup, AkitaVerifierScheduleArtifacts, BackendVerifierCache},
-    configs::{JoltDenseBounded, JoltDenseFull, JoltOneHotK16Direct, JoltOneHotK256Direct},
+    configs::{JoltDenseBounded, JoltDenseFull, JoltOneHotK16, JoltOneHotK256},
     pool::with_backend_pool,
     AkitaChunkProfile, AkitaField, AkitaVerifierResources, AkitaVerifierSetup, AKITA_ONE_HOT_K16,
     AKITA_ONE_HOT_K256,
@@ -33,6 +34,7 @@ use crate::{
 use super::{
     backend_error,
     config::Zk,
+    opening::TailVerifier,
     pad_schedule::PadScheduleCache,
     tail::{pad_layout_digest, TailPlan},
     AkitaZkFinalGroup, AkitaZkScheduleArtifacts,
@@ -132,8 +134,6 @@ impl AkitaZkVerifierSetup {
     }
 }
 
-type VerifierTail = AkitaZkSetup<AkitaField, AkitaCompletionVerifier<CompletionAux2>>;
-
 pub struct AkitaZkVerifierShape {
     pub(super) groups: MaskedOpeningShape,
     pub(super) final_group: AkitaZkFinalGroup,
@@ -144,7 +144,7 @@ pub struct AkitaZkVerifierShape {
     pub(super) pad_schedules: Mutex<PadScheduleCache>,
     artifacts: Option<Arc<AkitaZkScheduleArtifacts>>,
     witness_len: usize,
-    tails: Mutex<Vec<(PadLayout, Arc<VerifierTail>)>>,
+    tails: Mutex<Vec<(PadLayout, Arc<dyn TailVerifier>)>>,
 }
 
 impl AkitaZkVerifierShape {
@@ -219,11 +219,11 @@ impl AkitaZkVerifierShape {
             return Ok(());
         }
         let tail = with_backend_pool(|| self.resolve_tail(layout)).map_err(backend_error)?;
-        self.install_tail(layout, tail);
+        self.install_tail(layout, Arc::new(tail));
         Ok(())
     }
 
-    pub(super) fn tail(&self, layout: &PadLayout) -> Result<Arc<VerifierTail>, ZkError> {
+    pub(super) fn tail(&self, layout: &PadLayout) -> Result<Arc<dyn TailVerifier>, ZkError> {
         self.tails
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -236,14 +236,34 @@ impl AkitaZkVerifierShape {
     }
 
     #[doc(hidden)]
-    pub fn install_tail(&self, layout: &PadLayout, tail: VerifierTail) {
+    pub fn install_tail<Pcs>(&self, layout: &PadLayout, tail: Arc<AkitaZkSetup<AkitaField, Pcs>>)
+    where
+        Pcs: CompletionPcsVerifier<
+                AkitaField,
+                Commitment = AkitaCompletionCommitment,
+                OpeningProof = AkitaCompletionProof,
+            > + Send
+            + Sync
+            + 'static,
+    {
         let mut tails = self.tails.lock().unwrap_or_else(PoisonError::into_inner);
         if tails.iter().all(|(key, _)| key != layout) {
-            tails.push((layout.clone(), Arc::new(tail)));
+            tails.push((layout.clone(), tail));
         }
     }
 
-    fn resolve_tail(&self, layout: &PadLayout) -> Result<VerifierTail, AkitaError> {
+    #[doc(hidden)]
+    pub fn release_tail(&self, layout: &PadLayout) {
+        self.tails
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(key, _)| key != layout);
+    }
+
+    fn resolve_tail(
+        &self,
+        layout: &PadLayout,
+    ) -> Result<AkitaZkSetup<AkitaField, AkitaCompletionVerifier<CompletionAux2>>, AkitaError> {
         let artifacts = self.artifacts.as_ref().ok_or_else(|| {
             AkitaError::InvalidSetup("Akita ZK verifier tail requires a prepared schedule".into())
         })?;
@@ -283,8 +303,8 @@ impl AkitaZkVerifierShape {
 
 #[doc(hidden)]
 pub enum VerifierOpening {
-    K16(PlannedOpening<Zk<JoltOneHotK16Direct>>),
-    K256(PlannedOpening<Zk<JoltOneHotK256Direct>>),
+    K16(PlannedOpening<Zk<JoltOneHotK16>>),
+    K256(PlannedOpening<Zk<JoltOneHotK256>>),
     Bounded(PlannedOpening<Zk<JoltDenseBounded>>),
     FullField(PlannedOpening<Zk<JoltDenseFull>>),
 }
@@ -344,13 +364,12 @@ impl<Cfg: CommitmentConfig<Field = AkitaField, ExtField = AkitaField>> PlannedOp
                 .max(entry.required_stream_len)
                 .max(artifacts.completion_capacity(entry)?);
         }
-        let setup_seed = sample_akita_setup_seed();
-        let slots = SetupPrefixVerifierRegistry::new(setup_seed.clone());
+        let slots = artifacts.prefixes_for(row.schedule(), &layout)?;
         let expanded = AkitaVerifierResources::derive_matrix(AkitaSetupDescriptor {
             max_num_vars,
             max_num_batched_polys,
             num_field_elements: fields,
-            setup_seed,
+            setup_seed: slots.setup_seed().clone(),
         });
         let setup = AkitaBackendVerifierSetup::from_parts(expanded, slots)?;
         let verifier = AkitaVerifier::for_selection(

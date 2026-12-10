@@ -88,6 +88,17 @@ pub struct PadSchedule {
 type VerifiedPrefix<F, P> = (P, ResidualRelation<F>, FinishedMaskedSession<PadPayload<F>>);
 type Session<'m, F> = MaskedSession<'m, F, PadPayload<F>>;
 
+pub struct ReplayedStages<'m, F: JoltField> {
+    replay: Replay<F>,
+    session: Session<'m, F>,
+}
+
+impl<'m, F: JoltField> ReplayedStages<'m, F> {
+    pub fn into_parts(self) -> (JoltResidual<F>, Session<'m, F>) {
+        (self.replay.residual, self.session)
+    }
+}
+
 impl<'a, PCS, VC> AkitaZkContext<'a, PCS, VC>
 where
     PCS: VerifierCommitmentScheme,
@@ -195,6 +206,14 @@ where
         } else {
             nonces.require_absent(PowSite::Stage8)?;
         }
+        self.opening_claims_from_replay(replay, transcript)
+    }
+
+    fn opening_claims_from_replay<T: FieldTranscript<PCS::Field>>(
+        &self,
+        replay: &Replay<PCS::Field>,
+        transcript: &mut T,
+    ) -> Result<Groups<PCS>, VerifierError> {
         self.groups.claims(
             &self.checked,
             self.preprocessing,
@@ -329,33 +348,29 @@ where
         Ok(MaskedSession::new(pads, MaskedReader::new(tape)))
     }
 
-    /// The prover uses the verifier's replay to recover the same masked claims and rows.
-    pub fn replay_stages<M>(
+    pub fn replay_stages<'m, M>(
         &self,
         shape: &M::Shape,
         schedule: &PadSchedule,
-        tape: &MaskedMessages<PCS::Field>,
+        tape: &'m MaskedMessages<PCS::Field>,
         nonces: &StagePowNonces,
-        narg: &[u8],
-        prover: &mut impl FieldTranscript<PCS::Field>,
-    ) -> Result<(Groups<PCS>, JoltResidual<PCS::Field>), VerifierError>
+        transcript: &mut VerifierState<'_, M::Sponge>,
+    ) -> Result<ReplayedStages<'m, PCS::Field>, VerifierError>
     where
         M: MaskedGroupOpening<PCS::Field, GroupCommitment = PCS::Output>,
         for<'b> VerifierState<'b, M::Sponge>: FieldTranscript<PCS::Field>,
     {
-        let mut transcript =
-            verifier_transcript::<M::Sponge>(&JOLT_SESSION, &self.statement(), narg);
-        let mut session = self.verifier_session::<M>(shape, schedule, tape, &mut transcript)?;
-        let replay = self.replay(nonces, &mut session, &mut transcript)?;
-        let claims = self.groups.claims(
-            &self.checked,
-            self.preprocessing,
-            self.statement,
-            self.trusted_advice,
-            &replay,
-            prover,
-        )?;
-        Ok((claims, replay.residual))
+        let mut session = self.verifier_session::<M>(shape, schedule, tape, transcript)?;
+        let replay = self.replay(nonces, &mut session, transcript)?;
+        Ok(ReplayedStages { replay, session })
+    }
+
+    pub fn prover_opening_claims(
+        &self,
+        stages: &ReplayedStages<'_, PCS::Field>,
+        transcript: &mut impl FieldTranscript<PCS::Field>,
+    ) -> Result<Groups<PCS>, VerifierError> {
+        self.opening_claims_from_replay(&stages.replay, transcript)
     }
 
     pub fn residual_relation<M>(
@@ -370,34 +385,55 @@ where
         M: MaskedGroupOpening<PCS::Field, GroupCommitment = PCS::Output>,
         for<'b> VerifierState<'b, M::Sponge>: FieldTranscript<PCS::Field>,
     {
-        let mut session = self.verifier_session::<M>(shape, schedule, tape, transcript)?;
-        let replay = self.replay(nonces, &mut session, transcript)?;
+        let ReplayedStages {
+            replay,
+            mut session,
+        } = self.replay_stages::<M>(shape, schedule, tape, nonces, transcript)?;
         let claims = self.verify_claims(&replay, nonces, transcript)?;
         let prefix = M::verify_masked(shape, claims, &mut session.pads, transcript)?;
+        let (relation, session) = schedule.finish_relation::<PCS::Field, M>(
+            &replay.residual,
+            &prefix,
+            session,
+            transcript,
+        )?;
+        Ok((prefix, relation, session))
+    }
+}
+
+impl PadSchedule {
+    pub fn finish_relation<F, M>(
+        &self,
+        residual: &JoltResidual<F>,
+        prefix: &M::Prefix,
+        mut session: Session<'_, F>,
+        transcript: &mut VerifierState<'_, M::Sponge>,
+    ) -> Result<(ResidualRelation<F>, FinishedMaskedSession<PadPayload<F>>), VerifierError>
+    where
+        F: JoltField,
+        M: MaskedGroupOpening<F>,
+        for<'b> VerifierState<'b, M::Sponge>: FieldTranscript<F>,
+    {
         let (prefix_values, _) = session
             .channel(transcript)
-            .receive_private(schedule.prefix_auxiliary)?;
-        let suffix_len = schedule
+            .receive_private(self.prefix_auxiliary)?;
+        let suffix_len = self
             .layout
             .auxiliary
             .len()
-            .checked_sub(schedule.prefix_auxiliary)
+            .checked_sub(self.prefix_auxiliary)
             .ok_or(ZkError::InvalidLayout {
-                reason: "Whiteout prefix exceeds the auxiliary block",
+                reason: "Akita ZK prefix exceeds the auxiliary block",
             })?;
         let (suffix_values, slots) = session.channel(transcript).receive_private(suffix_len)?;
         let session = session.finish()?;
-        let mut relation = ResidualRelation::new(schedule.layout.clone(), 1);
-        M::append_prefix_rows(&prefix, &prefix_values, &mut relation)?;
+        let mut relation = ResidualRelation::new(self.layout.clone(), 1);
+        M::append_prefix_rows(prefix, &prefix_values, &mut relation)?;
         let mut rows = RowsDomain::new(&mut relation, &suffix_values, slots)?
             .with_operands(OperandRule::MaskedSlot);
-        replay.residual.check_stages(
-            &mut rows,
-            schedule.layout.auxiliary.start,
-            Opening::affine,
-        )?;
+        residual.check_stages(&mut rows, self.layout.auxiliary.start, Opening::affine)?;
         rows.finish()?;
-        Ok((prefix, relation, session))
+        Ok((relation, session))
     }
 }
 

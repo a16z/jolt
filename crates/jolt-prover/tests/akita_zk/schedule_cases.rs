@@ -21,11 +21,14 @@ fn collect_zk_schedule_cases() {
     let path =
         env::var_os("JOLT_ZK_SCHEDULE_CASES").expect("destination for public schedule inputs");
     let alpha = schedule_alpha();
+    let max_log_t = env::var("JOLT_ZK_SCHEDULE_MAX_LOG_T").map_or(24, |value| {
+        value.parse().expect("maximum Fibonacci trace exponent")
+    });
     super::support::with_zk_stack(move || {
         let schedules =
             AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::new(8, 2));
         let mut cases = Vec::new();
-        let fib = fibonacci(10, 1 << 24);
+        let fib = fibonacci(10, 1 << max_log_t);
         let mut fib_config = config(&fib);
         // These PCS rows cover synthetic K=256 openings below the Jolt trace floor.
         for log_t in 8..MIN_PADDED_TRACE_LENGTH.ilog2() {
@@ -39,11 +42,11 @@ fn collect_zk_schedule_cases() {
                 false,
             ));
         }
-        for log_t in MIN_PADDED_TRACE_LENGTH.ilog2()..=24 {
+        for log_t in MIN_PADDED_TRACE_LENGTH.ilog2()..=max_log_t {
             let config = ProverConfig::from_padded_dimensions::<AkitaField>(
                 1 << log_t,
                 config(&fib).ram_K,
-                1 << 24,
+                1 << max_log_t,
             )
             .expect("Fibonacci pad replay configuration");
             for group in [ZkScheduleGroup::OneHotK16, ZkScheduleGroup::OneHotK256] {

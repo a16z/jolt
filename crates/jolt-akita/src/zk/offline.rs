@@ -7,22 +7,25 @@ use akita_params::{
     ScheduleRowDigest,
 };
 use akita_pcs::AkitaError;
-use akita_types::sample_akita_setup_seed;
+use akita_types::{sample_akita_setup_seed, SetupPrefixVerifierRegistry};
 use akita_zk::{
     completion::{CompletionAux2, CompletionZ31},
     zk_schedule_manifest::AkitaZkScheduleManifest,
 };
 use jolt_akita_verifier::zk::{
     config::{producer_config, Zk, CHUNKING},
-    zk_schedule_artifacts::{policy_binding, AUX2_FILE, MANIFEST_FILE, Z31_FILE},
+    zk_schedule_artifacts::{policy_binding, AUX2_FILE, MANIFEST_FILE, PREFIXES_FILE, Z31_FILE},
 };
 use jolt_zk::masking::{DenseSource, MaskedOpeningShape, PadIndex, PadLayout, PrecommittedShape};
 use serde::{Deserialize, Serialize};
 
-use crate::configs::{JoltDenseBounded, JoltDenseFull};
+use crate::{
+    adapters::serialize_akita,
+    configs::{JoltDenseBounded, JoltDenseFull, JoltOneHotK16, JoltOneHotK256},
+};
 
 use super::{
-    setup::{planned_catalog, planned_completion, Opening},
+    setup::{planned_catalog, planned_completion, with_opening, Opening},
     AkitaZkFinalGroup, AkitaZkSetup,
 };
 
@@ -151,10 +154,8 @@ pub fn generate_zk_schedules(
     config: AkitaZkConfig,
     cases: Vec<ZkScheduleCase>,
 ) -> Result<()> {
-    use crate::configs::{JoltOneHotK16Direct, JoltOneHotK256Direct};
-
-    type K16 = Zk<JoltOneHotK16Direct>;
-    type K256 = Zk<JoltOneHotK256Direct>;
+    type K16 = Zk<JoltOneHotK16>;
+    type K256 = Zk<JoltOneHotK256>;
     type Bounded = Zk<JoltDenseBounded>;
     type Full = Zk<JoltDenseFull>;
 
@@ -166,6 +167,8 @@ pub fn generate_zk_schedules(
     let mut aux = Rows::new();
     let mut tails = BTreeMap::new();
     let mut setups = BTreeMap::new();
+    let seed = sample_akita_setup_seed();
+    let mut prefixes = SetupPrefixVerifierRegistry::new(seed.clone());
     for case in cases {
         if case.cut != 2 && case.cut != config.cut_level() {
             return Err(
@@ -190,6 +193,13 @@ pub fn generate_zk_schedules(
             Opening::K256(opening) => collect(&mut k256, &opening.pcs.catalog),
             Opening::Bounded(opening) => collect(&mut bounded, &opening.pcs.catalog),
             Opening::FullField(opening) => collect(&mut full, &opening.pcs.catalog),
+        }
+        for slot in with_opening!(&shape.opening, |opening| {
+            opening.pcs.expanded.prefix_slots.verifier_slots()
+        }) {
+            if prefixes.get(&slot.id).is_none() {
+                prefixes.insert(slot)?;
+            }
         }
         for producer in &shape.precommitted {
             use super::setup::Precommit;
@@ -226,9 +236,11 @@ pub fn generate_zk_schedules(
     save_opening!(K256, k256);
     save_opening!(Bounded, bounded);
     save_opening!(Full, full);
+    let prefix_bytes = serialize_akita(&prefixes)?;
+    fs::write(directory.join(PREFIXES_FILE), &prefix_bytes)?;
     let manifest = AkitaZkScheduleManifest::new(
-        policy_binding(),
-        &sample_akita_setup_seed(),
+        policy_binding(&prefix_bytes),
+        &seed,
         config,
         opening_catalogs,
         save::<CompletionZ31>(directory, Z31_FILE, z)?,

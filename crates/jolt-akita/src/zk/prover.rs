@@ -435,10 +435,6 @@ impl Completion {
         }
     }
 
-    pub(super) fn verifier(&self) -> AkitaCompletionVerifier<CompletionAux2> {
-        self.verifier.clone()
-    }
-
     pub(super) fn trim_caches(&self) -> Result<(), AkitaError> {
         self.pcs.trim_caches()
     }

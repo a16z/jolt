@@ -25,6 +25,8 @@ field-inline = ["jolt-akita-verifier/field-inline"]
 profiling = ["parallel", "jolt-akita-verifier/profiling"]
 zk = [
   "jolt-akita-verifier/zk",
+  # The pinned planner exposes explicit ZK root offloading through test-support.
+  "akita-planner/test-support",
   "dep:akita-zk-prover",
   "dep:akita-zk",
   "dep:akita-setup",

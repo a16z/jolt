@@ -9,9 +9,10 @@ use akita_types::{
 };
 use akita_verifier::MaskedPrefix;
 use akita_zk_common::{
-    backend::AkitaZkProof as BackendProof,
-    completion::{AkitaCompletionCommitment, AkitaCompletionProof},
-    pad_commit::AkitaZkPadCommitment,
+    backend::{AkitaZkProof as BackendProof, AkitaZkResidualCommitment},
+    completion::{AkitaCompletionCommitment, AkitaCompletionProof, CompletionPcsVerifier},
+    pad_commit::{AkitaZkPadCommitment, PadCommitmentSetup},
+    AkitaZkSetup,
 };
 use akita_zk_verifier::{
     receive_pad_payload, residual_commitment_from_claim, AkitaZkVerifierBackend,
@@ -46,6 +47,52 @@ pub const MAX_TAIL_BYTES: usize = 64 * 1024 * 1024;
 pub(super) type GroupClaim = MaskedGroupClaim<AkitaField, AkitaCommitment>;
 
 pub type AkitaZkProof = BackendProof<AkitaField, AkitaCompletionCommitment, AkitaCompletionProof>;
+
+pub(super) trait TailVerifier: Send + Sync {
+    fn pad_setup(&self) -> &PadCommitmentSetup<AkitaField>;
+
+    fn verify(
+        &self,
+        relation: &ResidualRelation<AkitaField>,
+        commitment: &AkitaZkPadCommitment<AkitaField>,
+        residual: &AkitaZkResidualCommitment<AkitaField>,
+        proof: &AkitaZkProof,
+        transcript: &mut VerifierState<'_, TranscriptSponge>,
+    ) -> Result<(), ZkError>;
+}
+
+impl<Pcs> TailVerifier for AkitaZkSetup<AkitaField, Pcs>
+where
+    Pcs: CompletionPcsVerifier<
+            AkitaField,
+            Commitment = AkitaCompletionCommitment,
+            OpeningProof = AkitaCompletionProof,
+        > + Send
+        + Sync,
+{
+    fn pad_setup(&self) -> &PadCommitmentSetup<AkitaField> {
+        self.pad_setup()
+    }
+
+    fn verify(
+        &self,
+        relation: &ResidualRelation<AkitaField>,
+        commitment: &AkitaZkPadCommitment<AkitaField>,
+        residual: &AkitaZkResidualCommitment<AkitaField>,
+        proof: &AkitaZkProof,
+        transcript: &mut VerifierState<'_, TranscriptSponge>,
+    ) -> Result<(), ZkError> {
+        AkitaZkVerifierBackend::verify_residual_inner(
+            self,
+            relation,
+            &relation.layout,
+            commitment,
+            residual,
+            proof,
+            transcript,
+        )
+    }
+}
 
 /// Opens a batch over one-time pads and proves the resulting residual relation.
 pub struct AkitaZkOpening;
@@ -141,14 +188,16 @@ impl MaskedGroupOpening<AkitaField> for AkitaZkOpening {
         groups: Vec<GroupClaim>,
         pads: &mut CommittedPadsView<P>,
         transcript: &mut VerifierState<'_, Self::Sponge>,
-    ) -> Result<Self::Prefix, ZkError> {
+    ) -> Result<Self::Prefix, ZkError>
+    where
+        P: Send,
+    {
         shape.validate_groups(&groups)?;
         with_opening!(&shape.opening, |opening| opening.replay(
             groups,
             |statement, forms| {
-                opening
-                    .verifier
-                    .verify_masked_prefix(
+                with_backend_pool(|| {
+                    opening.verifier.verify_masked_prefix(
                         transcript,
                         pads,
                         statement,
@@ -156,7 +205,8 @@ impl MaskedGroupOpening<AkitaField> for AkitaZkOpening {
                         &shape.compressor,
                         BasisMode::Lagrange,
                     )
-                    .map_err(backend_error)
+                })
+                .map_err(backend_error)
             }
         ))
     }
@@ -237,10 +287,8 @@ impl MaskedGroupOpening<AkitaField> for AkitaZkOpening {
         let mut tail_transcript =
             verifier_transcript::<TranscriptSponge>(&TAIL_DOMAIN, &context, &[]);
         with_backend_pool(|| {
-            AkitaZkVerifierBackend::verify_residual_inner(
-                &tail,
+            tail.verify(
                 relation,
-                layout,
                 &commitment,
                 &residual,
                 &proof,

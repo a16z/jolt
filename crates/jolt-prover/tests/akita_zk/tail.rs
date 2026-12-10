@@ -1,9 +1,9 @@
 use common::jolt_device::JoltDevice;
-use jolt_akita::{zk::AkitaZkProof, AkitaField, AkitaProverTranscript, AkitaVerifierTranscript};
+use jolt_akita::{zk::AkitaZkProof, AkitaField, AkitaVerifierTranscript};
 use jolt_claims::protocols::jolt::{geometry::ram::val_check_advice_opening, JoltAdviceKind};
 use jolt_field::{CanonicalBytes, One};
 use jolt_prover::akita::{preprocessing::AkitaProverPreprocessing, zk::AkitaZkJoltProof};
-use jolt_transcript::{BytesMsg, NargMessage, ProverInit, VerifierInit};
+use jolt_transcript::{BytesMsg, NargMessage, VerifierInit};
 use jolt_verifier::{stages::zk::akita_zk::AkitaZkContext, JOLT_SESSION};
 use jolt_zk::masking::MaskedGroupOpening;
 
@@ -30,6 +30,9 @@ pub(super) fn decode(
     let schedule = context
         .pad_layout::<AkitaZkOpening>(shape)
         .expect("pad layout");
+    let _tail = prover_shape
+        .retain_tail(&schedule.layout)
+        .expect("tail setup for replay");
     let mut transcript =
         AkitaVerifierTranscript::init(&JOLT_SESSION, &context.statement(), &proof.narg);
     context.absorb_commitments(&mut transcript);
@@ -128,17 +131,21 @@ pub(super) fn staged_advice_slot(
     let schedule = context
         .pad_layout::<AkitaZkOpening>(shape)
         .expect("pad layout");
-    let mut output = AkitaProverTranscript::init(&JOLT_SESSION, &context.statement());
-    let (_, residual) = context
+    let _tail = prover_shape
+        .retain_tail(&schedule.layout)
+        .expect("tail setup for replay");
+    let mut transcript =
+        AkitaVerifierTranscript::init(&JOLT_SESSION, &context.statement(), &proof.narg);
+    let (residual, _) = context
         .replay_stages::<AkitaZkOpening>(
             shape,
             &schedule,
             &proof.masked_messages,
             &proof.nonces,
-            &proof.narg,
-            &mut output,
+            &mut transcript,
         )
-        .expect("replay masked Jolt claims");
+        .expect("replay masked Jolt claims")
+        .into_parts();
     let id = val_check_advice_opening(JoltAdviceKind::Untrusted).into();
     assert!(residual.is_staged(id));
     residual

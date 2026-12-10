@@ -5,11 +5,17 @@ use std::{
     sync::{Arc, LazyLock, Mutex},
 };
 
-use akita_config::{policy_of, CommitmentConfig, TrustedScheduleCatalog};
+use akita_config::{
+    policy_of, required_setup_prefix_slot_ids_for_schedule, CommitmentConfig,
+    TrustedScheduleCatalog,
+};
 use akita_error::AkitaError;
-use akita_params::{digest_descriptor_bytes, zk::AkitaZkConfig, ScheduleRowDigest};
+use akita_params::{
+    digest_descriptor_bytes, zk::AkitaZkConfig, FoldSchedule, OpeningClaimsLayout,
+    ScheduleRowDigest,
+};
 use akita_schedules::policy_digest;
-use akita_types::sample_akita_setup_seed;
+use akita_types::{sample_akita_setup_seed, SetupPrefixVerifierRegistry};
 use akita_zk_common::{
     completion::{CompletionAux2, CompletionZ31},
     zk_schedule_manifest::{AkitaZkScheduleManifest, ZkTailManifestEntry},
@@ -17,8 +23,9 @@ use akita_zk_common::{
 use jolt_openings::OpeningsError;
 
 use crate::{
-    configs::{JoltDenseBounded, JoltDenseFull, JoltOneHotK16Direct, JoltOneHotK256Direct},
-    AkitaScheduleArtifacts,
+    adapters::deserialize_akita,
+    configs::{JoltDenseBounded, JoltDenseFull, JoltOneHotK16, JoltOneHotK256},
+    AkitaField, AkitaScheduleArtifacts,
 };
 
 use super::config::{Zk, CHUNKING};
@@ -29,13 +36,15 @@ pub const MANIFEST_FILE: &str = "jolt-fp128-zk-mode.akzm";
 pub const Z31_FILE: &str = "jolt-fp128-zk-completion-z31.aks";
 #[doc(hidden)]
 pub const AUX2_FILE: &str = "jolt-fp128-zk-completion-aux2.aks";
+#[doc(hidden)]
+pub const PREFIXES_FILE: &str = "jolt-fp128-zk-setup-prefixes.akp";
 
 /// Admitted catalogs and tail parameters for Akita ZK mode.
 pub struct AkitaZkScheduleArtifacts {
     #[doc(hidden)]
-    pub k16: TrustedScheduleCatalog<Zk<JoltOneHotK16Direct>>,
+    pub k16: TrustedScheduleCatalog<Zk<JoltOneHotK16>>,
     #[doc(hidden)]
-    pub k256: TrustedScheduleCatalog<Zk<JoltOneHotK256Direct>>,
+    pub k256: TrustedScheduleCatalog<Zk<JoltOneHotK256>>,
     #[doc(hidden)]
     pub bounded: TrustedScheduleCatalog<Zk<JoltDenseBounded>>,
     #[doc(hidden)]
@@ -44,22 +53,24 @@ pub struct AkitaZkScheduleArtifacts {
     pub z: TrustedScheduleCatalog<CompletionZ31>,
     #[doc(hidden)]
     pub aux: TrustedScheduleCatalog<CompletionAux2>,
+    prefixes: SetupPrefixVerifierRegistry<AkitaField>,
     manifest: AkitaZkScheduleManifest,
     digest: [u8; 32],
 }
 
 #[doc(hidden)]
-pub fn policy_binding() -> [u8; 32] {
+pub fn policy_binding(prefixes: &[u8]) -> [u8; 32] {
     let digests = [
-        policy_digest(&policy_of::<Zk<JoltOneHotK16Direct>>(CHUNKING)),
-        policy_digest(&policy_of::<Zk<JoltOneHotK256Direct>>(CHUNKING)),
+        policy_digest(&policy_of::<Zk<JoltOneHotK16>>(CHUNKING)),
+        policy_digest(&policy_of::<Zk<JoltOneHotK256>>(CHUNKING)),
         policy_digest(&policy_of::<Zk<JoltDenseBounded>>(CHUNKING)),
         policy_digest(&policy_of::<Zk<JoltDenseFull>>(CHUNKING)),
         policy_digest(&policy_of::<CompletionZ31>(CHUNKING)),
         policy_digest(&policy_of::<CompletionAux2>(CHUNKING)),
     ];
-    let mut bytes = b"jolt/akita-zk-catalog-policies/v1".to_vec();
+    let mut bytes = b"jolt/akita-zk-catalog-policies/v2".to_vec();
     bytes.extend(digests.into_iter().flatten());
+    bytes.extend(digest_descriptor_bytes(prefixes));
     digest_descriptor_bytes(&bytes)
 }
 
@@ -128,13 +139,24 @@ impl AkitaZkScheduleArtifacts {
 
     pub fn from_directory(directory: &Path, config: AkitaZkConfig) -> Result<Self, OpeningsError> {
         let bytes = read(directory, MANIFEST_FILE)?;
+        let prefix_bytes = read(directory, PREFIXES_FILE)?;
+        let seed = sample_akita_setup_seed();
         let manifest = AkitaZkScheduleManifest::from_artifact_bytes(
             &bytes,
-            &sample_akita_setup_seed(),
-            policy_binding(),
+            &seed,
+            policy_binding(&prefix_bytes),
             config,
         )
         .map_err(|error| OpeningsError::InvalidSetup(error.to_string()))?;
+        let prefixes: SetupPrefixVerifierRegistry<AkitaField> =
+            deserialize_akita(&prefix_bytes, &()).map_err(|error| {
+                OpeningsError::InvalidSetup(format!("{PREFIXES_FILE}: {error}"))
+            })?;
+        if prefixes.setup_seed() != &seed {
+            return Err(OpeningsError::InvalidSetup(
+                "Akita ZK setup prefixes use a different seed".into(),
+            ));
+        }
         let mut openings = manifest.opening_catalogs.clone();
         let k16 = Self::opening(directory, &mut openings)?;
         let k256 = Self::opening(directory, &mut openings)?;
@@ -154,9 +176,25 @@ impl AkitaZkScheduleArtifacts {
             full,
             z,
             aux,
+            prefixes,
             manifest,
             digest: digest_descriptor_bytes(&bytes),
         })
+    }
+
+    pub(super) fn prefixes_for(
+        &self,
+        schedule: &FoldSchedule,
+        layout: &OpeningClaimsLayout,
+    ) -> Result<SetupPrefixVerifierRegistry<AkitaField>, AkitaError> {
+        let mut prefixes = SetupPrefixVerifierRegistry::new(self.prefixes.setup_seed().clone());
+        for id in required_setup_prefix_slot_ids_for_schedule(schedule, layout)? {
+            let slot = self.prefixes.get(&id).ok_or_else(|| {
+                AkitaError::InvalidSetup("Akita ZK bundle lacks a required setup prefix".into())
+            })?;
+            prefixes.insert(slot.clone())?;
+        }
+        Ok(prefixes)
     }
 
     fn opening<C: CommitmentConfig>(

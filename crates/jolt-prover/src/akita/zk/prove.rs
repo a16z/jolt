@@ -7,7 +7,7 @@ use jolt_akita::{
 };
 use jolt_claims::protocols::jolt::{lattice::OneHotTraceShape, JoltRelationId};
 use jolt_kernels::akita::commitment::WitnessCommitRequest;
-use jolt_transcript::{ProverInit, ProverTranscript, VerifierInit};
+use jolt_transcript::{ProverInit, VerifierInit};
 use jolt_verifier::{
     config::JOLT_VERIFIER_CONFIG,
     stages::{
@@ -19,7 +19,7 @@ use jolt_verifier::{
     validate_inputs_from_parts, ProofTranscriptConfig, VerifierError, JOLT_SESSION,
 };
 use jolt_witness::JoltWitnessPlane;
-use jolt_zk::masking::MaskedMessages;
+use jolt_zk::masking::{MaskedGroupOpening, MaskedMessages, MaskedReader, MaskedSession};
 use rand_core::{CryptoRng, RngCore};
 
 use super::{commit::CommitTrace, preprocessing::commit_advice};
@@ -187,6 +187,9 @@ fn prove_once<R: CryptoRng + RngCore + Send>(
     )?;
     let schedule = tracing::info_span!("akita_zk_pad_layout")
         .in_scope(|| context.pad_layout::<Opening>(shape.verifier_shape()))?;
+    let tail_lease = shape
+        .retain_tail(&schedule.layout)
+        .map_err(VerifierError::from)?;
     let mut transcript = AkitaProverTranscript::init(&JOLT_SESSION, &context.statement());
     context.absorb_commitments(&mut transcript);
     let (mut pads, _) = tracing::info_span!("akita_zk_pad_commit")
@@ -206,6 +209,20 @@ fn prove_once<R: CryptoRng + RngCore + Send>(
         )?
         .nonces()
     };
+    let mut stage_replay = AkitaVerifierTranscript::init(
+        &JOLT_SESSION,
+        &context.statement(),
+        transcript.narg_string(),
+    );
+    let stages = context.replay_stages::<Opening>(
+        shape.verifier_shape(),
+        &schedule,
+        &messages,
+        &nonces,
+        &mut stage_replay,
+    )?;
+    check_replay(&transcript, stage_replay)?;
+
     nonces.set(
         PowSite::Stage8,
         if context.groups.has_selectors() {
@@ -214,15 +231,13 @@ fn prove_once<R: CryptoRng + RngCore + Send>(
             None
         },
     );
-    let narg = transcript.narg_string().to_vec();
-    let (groups, residual) = context.replay_stages::<Opening>(
-        shape.verifier_shape(),
-        &schedule,
-        &messages,
-        &nonces,
-        &narg,
-        &mut transcript,
-    )?;
+    let groups = context.prover_opening_claims(&stages, &mut transcript)?;
+    let (residual, stage_session) = stages.into_parts();
+    stage_session.tape.finish().map_err(VerifierError::from)?;
+    let mut pad_view = stage_session.pads;
+    let prefix_start = transcript.narg_string().len();
+    // This snapshot holds only public coins at the start of the masked opening.
+    let prefix_sponge = transcript.duplex_sponge_state.clone();
 
     let mut hints = advice_hints.into_iter().cloned().collect::<Vec<_>>();
     #[cfg(feature = "field-inline")]
@@ -231,41 +246,46 @@ fn prove_once<R: CryptoRng + RngCore + Send>(
     hints.push(committed.fused_inc.hint);
     hints.push(committed.hint);
     let prefix = tracing::info_span!("akita_zk_masked_prefix")
-        .in_scope(|| shape.prove_masked(groups, hints, &mut pads, &mut transcript))
+        .in_scope(|| shape.prove_masked(groups.clone(), hints, &mut pads, &mut transcript))
         .map_err(VerifierError::from)?;
     shape
         .release_post_commit_residency()
         .map_err(VerifierError::from)?;
     let suffix = schedule.auxiliary_values(&residual, pads.pads())?;
+    let mut auxiliary = MaskedMessages::default();
     let _prefix_slots = pads
-        .send(prefix.auxiliary(), &mut messages, &mut transcript)
+        .send(prefix.auxiliary(), &mut auxiliary, &mut transcript)
         .map_err(VerifierError::from)?;
     let _suffix_slots = pads
-        .send(&suffix, &mut messages, &mut transcript)
+        .send(&suffix, &mut auxiliary, &mut transcript)
         .map_err(VerifierError::from)?;
-    let mut replay = AkitaVerifierTranscript::init(
-        &JOLT_SESSION,
-        &context.statement(),
-        transcript.narg_string(),
-    );
-    let (_, relation, _) = context.residual_relation::<Opening>(
-        shape.verifier_shape(),
-        &schedule,
-        &messages,
-        &nonces,
+    let prefix_bytes =
+        transcript
+            .narg_string()
+            .get(prefix_start..)
+            .ok_or(ProverError::InvariantViolation {
+                reason: "Akita ZK masked opening truncated the prover transcript",
+            })?;
+    let mut replay = AkitaVerifierTranscript::from_parts(prefix_sponge, prefix_bytes);
+    let checked_prefix =
+        Opening::verify_masked(shape.verifier_shape(), groups, &mut pad_view, &mut replay)
+            .map_err(VerifierError::from)?;
+    let (relation, _) = schedule.finish_relation::<_, Opening>(
+        &residual,
+        &checked_prefix,
+        MaskedSession::new(pad_view, MaskedReader::new(&auxiliary)),
         &mut replay,
     )?;
-    let mut next = [0u8; 32];
-    transcript.verifier_message_oracle()(&[], &mut next);
-    if replay.verifier_message::<[u8; 32]>() != next {
-        return Err(ProverError::InvariantViolation {
-            reason: "Whiteout verifier replay diverged from the prover transcript",
-        });
-    }
-    replay.check_eof().map_err(VerifierError::from)?;
+    check_replay(&transcript, replay)?;
+    messages.values.extend(auxiliary.values);
     let tail = tracing::info_span!("akita_zk_tail")
         .in_scope(|| shape.prove_tail(prefix, &relation, pads, &mut transcript, rng));
-    let cleanup = shape.release_tail(&schedule.layout);
+    drop(tail_lease);
+    let cleanup = if std::env::var_os("JOLT_AKITA_ZK_RELEASE_TAIL").is_some() {
+        shape.release_tail(&schedule.layout)
+    } else {
+        Ok(())
+    };
     let (_, timings) = tail.map_err(VerifierError::from)?;
     cleanup.map_err(VerifierError::from)?;
     tracing::debug!(
@@ -295,6 +315,20 @@ fn prove_once<R: CryptoRng + RngCore + Send>(
         masked_messages: messages,
         narg: transcript.narg_string().to_vec(),
     })
+}
+
+fn check_replay(
+    prover: &AkitaProverTranscript,
+    mut replay: AkitaVerifierTranscript<'_>,
+) -> Result<(), ProverError<AkitaField>> {
+    let mut forward = AkitaVerifierTranscript::from_parts(prover.duplex_sponge_state.clone(), &[]);
+    if replay.verifier_message::<[u8; 32]>() != forward.verifier_message::<[u8; 32]>() {
+        return Err(ProverError::InvariantViolation {
+            reason: "Akita ZK verifier replay diverged from the prover transcript",
+        });
+    }
+    replay.check_eof().map_err(VerifierError::from)?;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -99,13 +99,19 @@ preprocessing. The verifier does not impose the packaged fixtures' geometry.
 
 `AkitaZkScheduleArtifacts` loads the six `jolt-fp128-zk-*.aks` catalogs and
 `jolt-fp128-zk-mode.akzm` from `JOLT_AKITA_SCHEDULE_DIR` or this directory.
-The `AKZKMD01` manifest binds the catalog digests, the public matrix seed, and
-the tail parameters for each admitted opening row and pad layout. Prover and
-verifier preprocessing prepare the opening and tail from that bundle.
+Keep `jolt-fp128-zk-setup-prefixes.akp` with those files. The verifier reads
+the setup-prefix commitments for the selected opening row from this file.
+The `AKZKMD01` manifest binds the catalogs, the setup-prefix file, the public
+matrix seed, and the tail parameters for each admitted opening row and pad layout.
+
+The prover caches prepared tails by pad layout. Set
+`JOLT_AKITA_ZK_RELEASE_TAIL=1` to evict a tail after proving when no other proof
+uses it.
 
 The bundle uses rejection parameter `alpha = 32`, seven response digits,
 and residual ring dimension 256. The Fibonacci trace grid uses cut 2 below
-`2^14` cycles and cut 3 from `2^14` through `2^24`. The K256 catalog also
+`2^14` cycles and cut 3 from `2^14` through `2^24`. The one-hot rows
+offload the root setup to level 1 from `2^22` cycles. The K256 catalog also
 includes synthetic opening rows down to `2^8` cycles. Jolt's Akita verifier
 requires at least `2^12` padded cycles, so those rows have no Jolt tail entry.
 
@@ -114,13 +120,18 @@ Fibonacci and SHA-2 pad layouts and regenerate the bundle with the pinned Akita
 revision. The shape collector uses the workspace CLI to link each guest.
 
 ```sh
-/usr/bin/lockf /tmp/macpro-wo-cargo.lock env CARGO_BUILD_JOBS=8 PAGER=cat NEXTEST_NO_PAGER=1 \
+/usr/bin/lockf -t 1800 /tmp/macpro-wo-cargo.lock env CARGO_BUILD_JOBS=8 PAGER=cat NEXTEST_NO_PAGER=1 \
   cargo build --locked --profile ci -p jolt --bin jolt
-/usr/bin/lockf /tmp/macpro-wo-cargo.lock env CARGO_BUILD_JOBS=8 PAGER=cat NEXTEST_NO_PAGER=1 \
+/usr/bin/lockf -t 1800 /tmp/macpro-wo-cargo.lock env CARGO_BUILD_JOBS=8 PAGER=cat NEXTEST_NO_PAGER=1 \
   PATH="$PWD/target/ci:$PATH" JOLT_ZK_SCHEDULE_CASES="$PWD/target/akita-zk-shapes.json" JOLT_ZK_ALPHA=32 \
   cargo nextest run --locked --cargo-profile ci -p jolt-prover --features akita,zk,prover-fixtures \
     --test akita_zk_e2e --run-ignored ignored-only -E 'test(collect_zk_schedule_cases)'
-/usr/bin/lockf /tmp/macpro-wo-cargo.lock env CARGO_BUILD_JOBS=8 PAGER=cat NEXTEST_NO_PAGER=1 \
+/usr/bin/lockf -t 1800 /tmp/macpro-wo-cargo.lock env CARGO_BUILD_JOBS=8 PAGER=cat NEXTEST_NO_PAGER=1 \
   cargo run --locked --profile ci -p jolt-akita --features zk --bin gen_zk_schedules -- \
     target/akita-zk-shapes.json 32 crates/jolt-akita/schedules
 ```
+
+To generate a separate benchmark bundle through `2^26`, set
+`JOLT_ZK_SCHEDULE_MAX_LOG_T=26` when collecting layouts. Copy the Clear
+`.aks` files into the benchmark directory and pass that directory to the ZK
+generator. Point `JOLT_AKITA_SCHEDULE_DIR` at the completed bundle.

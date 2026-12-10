@@ -126,7 +126,7 @@ pub trait MaskedGroupOpening<F: Field> {
     /// # Errors
     ///
     /// [`ZkError`] if a masked level rejects.
-    fn verify_masked<P>(
+    fn verify_masked<P: Send>(
         shape: &Self::Shape,
         groups: Vec<MaskedGroupClaim<F, Self::GroupCommitment>>,
         pads: &mut CommittedPadsView<P>,

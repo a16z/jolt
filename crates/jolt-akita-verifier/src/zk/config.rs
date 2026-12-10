@@ -8,6 +8,7 @@ use akita_params::{
     zk::AkitaZkConfig,
     ChunkedWitnessCfg, DecompositionParams,
 };
+use akita_schedules::SelectionPolicyId;
 
 use crate::AkitaField;
 
@@ -21,6 +22,7 @@ impl<Cfg: CommitmentConfig<Field = AkitaField, ExtField = AkitaField>> Commitmen
 {
     type Field = AkitaField;
     type ExtField = AkitaField;
+    const EXT_DEGREE: usize = Cfg::EXT_DEGREE;
     const RING_DIMENSION_SCHEDULE: RingDimensionSchedule = Cfg::RING_DIMENSION_SCHEDULE;
     const IS_ZK: bool = true;
 
@@ -30,8 +32,8 @@ impl<Cfg: CommitmentConfig<Field = AkitaField, ExtField = AkitaField>> Commitmen
     )]
     fn schedule_family_name() -> &'static str {
         match Cfg::schedule_family_name() {
-            "jolt-fp128-onehot-k16-direct-planner" => "jolt-fp128-zk-onehot-k16",
-            "jolt-fp128-onehot-k256-direct-planner" => "jolt-fp128-zk-onehot-k256",
+            "jolt-fp128-onehot-k16" => "jolt-fp128-zk-onehot-k16",
+            "jolt-fp128-onehot-k256" => "jolt-fp128-zk-onehot-k256",
             "jolt-fp128-dense-bounded" => "jolt-fp128-zk-dense-bounded",
             "jolt-fp128-dense-full" => "jolt-fp128-zk-dense-full",
             unknown => panic!("unknown Akita ZK schedule family {unknown}"),
@@ -54,6 +56,12 @@ impl<Cfg: CommitmentConfig<Field = AkitaField, ExtField = AkitaField>> Commitmen
     }
     fn opening_basis_range() -> (u32, u32) {
         Cfg::opening_basis_range()
+    }
+    fn recursive_setup_planning() -> bool {
+        Cfg::recursive_setup_planning()
+    }
+    fn selection_policy() -> SelectionPolicyId {
+        Cfg::selection_policy()
     }
 }
 
