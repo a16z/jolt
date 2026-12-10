@@ -1550,6 +1550,7 @@ mod tests {
             )),
             pre_values: (0..CYCLES as u64).collect(),
             post_values: (1..=CYCLES as u64).collect(),
+            #[cfg(feature = "parallel")]
             first_accesses: None,
         }
     }
@@ -1570,7 +1571,7 @@ mod tests {
         ] {
             let columns = columns(address);
             let _warm = round0_bind::<Fr>(&columns, r);
-            let (matrix, peak) = peak_above_start(|| round0_bind::<Fr>(&columns, r));
+            let (matrix, peak) = peak_above_start(|| round0_bind::<Fr>(&columns, r)).unwrap();
             assert_eq!(matrix.entries.len(), entries);
             let priced = round0_bind_bytes::<Fr>(CYCLES, log_k).unwrap();
             assert!(
@@ -1599,7 +1600,7 @@ mod tests {
         let old = matrix.entries.capacity() * entry;
         assert!(old <= AddressMajorMatrix::<Fr>::collected_bytes(CYCLES).unwrap());
         let mut val_init = val_init();
-        let ((), peak) = peak_above_start(|| matrix.bind(r, &mut val_init));
+        let ((), peak) = peak_above_start(|| matrix.bind(r, &mut val_init)).unwrap();
         let priced = AddressMajorMatrix::<Fr>::first_bind_bytes(CYCLES)
             .unwrap()
             .max(

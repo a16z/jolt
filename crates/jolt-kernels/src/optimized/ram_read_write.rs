@@ -174,7 +174,6 @@ impl<F: JoltField> Phase<F> {
 }
 
 const LATE_PURGE_CYCLE_ROUNDS: usize = 6;
-/// Above 2^22 field elements per table, keep the address phase sparse.
 const DENSE_ADDRESS_MAX_LOG_K: usize = 22;
 #[cfg(feature = "parallel")]
 const DENSE_ADDRESS_PAR_PAIRS: usize = 2_048;

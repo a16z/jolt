@@ -272,7 +272,6 @@ pub(super) struct InputSums<F: JoltField> {
 }
 
 impl<F: JoltField> InputSums<F> {
-    /// Whether the sums cover matrix column `column`.
     pub(super) fn reads(column: usize) -> bool {
         column == V_FLAG_DO_NOT_UPDATE_UNEXPANDED_PC
             || column == V_FLAG_IS_COMPRESSED

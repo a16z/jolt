@@ -1,5 +1,5 @@
 //! The typed prove-side seam of a batch member: [`SumcheckKernel`] (the
-//! execution object the generated stage drivers run), its extraction error
+//! execution object the generated stage drivers run), its round and extraction error
 //! vocabulary, and [`ProverInputs`] (the prepare-time protocol bundle).
 //! Homed here — with the driver generated into `jolt-prover`, nothing in
 //! `jolt-verifier` needs to name them, and the verifier crate stays
@@ -20,11 +20,9 @@ use jolt_verifier::VerifierError;
 
 use crate::{MaybeAllocative, ProofSession};
 
-/// Extraction/self-check failures a [`SumcheckKernel`] can surface: the
-/// kernel-side error vocabulary the generated prove drivers name. Deliberately
-/// small — compute-level failures (witness access, geometry) belong to
-/// [`KernelError`](crate::KernelError), which wraps this one; only the
-/// failures the *typed extraction seam* can produce live here.
+/// Failures from proving or finishing rounds and extracting claims.
+/// Errors while preparing the kernel, such as unsupported witness geometry,
+/// belong to [`KernelError`](crate::KernelError).
 #[derive(Debug, thiserror::Error)]
 pub enum SumcheckKernelError<F: Field> {
     /// Relation-level failures (claim wiring, point derivation): kernels run

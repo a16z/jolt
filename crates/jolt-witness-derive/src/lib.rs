@@ -4,12 +4,8 @@
 //! consumer's data flow, stated as a type — into a [`WitnessBundle`]:
 //!
 //! - `from_row` composes the fields' `Extract`/`ExtractIndexed` impls, so the
-//!   derivation of every field stays single-sourced in `jolt-witness`;
-//!   a bundle with several fields of the lookup-derived types
-//!   (`LeftInstructionInput`, `RightInstructionInput`, `LeftLookupOperand`,
-//!   `RightLookupOperand`, `LookupOutput`) reads them from one
-//!   `jolt_witness::witnesses::lookup_values` call, which dispatches on the
-//!   instruction once per row instead of once per field;
+//!   derivation of every field stays single-sourced in `jolt-witness`; its
+//!   row context lets the lookup extractors share one instruction decode;
 //! - `annotated_ids` exposes the `#[opening(..)]`-annotated fields' ids (the
 //!   stage-0 validation input);
 //! - a `#[cfg(test)]` consistency test per annotated field pins the field's
@@ -31,7 +27,7 @@
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
-use syn::{parse_macro_input, Attribute, Data, DeriveInput, Fields, Ident, Type};
+use syn::{parse_macro_input, Attribute, Data, DeriveInput, Fields, Ident};
 
 enum OpeningId {
     Virtual {
@@ -84,19 +80,7 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
         .collect::<syn::Result<Vec<_>>>()?;
 
     let name = &input.ident;
-    let shared_lookups = fields
-        .iter()
-        .filter(|field| lookup_component(&field.ty).is_some())
-        .count()
-        >= 2;
-    let lookups = shared_lookups.then(|| {
-        quote! {
-            let __lookups = ::jolt_witness::witnesses::lookup_values(row);
-        }
-    });
-    let from_row_fields = fields
-        .iter()
-        .map(|field| from_row_field(field, shared_lookups));
+    let from_row_fields = fields.iter().map(from_row_field);
     let annotated: Vec<&BundleField> = fields
         .iter()
         .filter(|field| field.opening.is_some())
@@ -116,7 +100,7 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
                 next: ::core::option::Option<&::jolt_witness::__private::TraceRow>,
                 env: &::jolt_witness::witnesses::WitnessEnv<'_>,
             ) -> ::core::result::Result<Self, ::jolt_witness::WitnessError> {
-                #lookups
+                let __context = ::jolt_witness::witnesses::ExtractContext::new(row, next, env);
                 ::core::result::Result::Ok(Self {
                     #(#from_row_fields,)*
                 })
@@ -193,27 +177,12 @@ fn parse_opening(attr: &Attribute) -> syn::Result<OpeningId> {
     }
 }
 
-fn lookup_component(ty: &Type) -> Option<TokenStream2> {
-    let Type::Path(path) = ty else { return None };
-    match path.path.segments.last()?.ident.to_string().as_str() {
-        "LeftInstructionInput" => Some(quote!((__lookups.0).0)),
-        "RightInstructionInput" => Some(quote!((__lookups.0).1)),
-        "LeftLookupOperand" => Some(quote!((__lookups.1).0)),
-        "RightLookupOperand" => Some(quote!((__lookups.1).1)),
-        "LookupOutput" => Some(quote!(__lookups.2)),
-        _ => None,
-    }
-}
-
 /// The field initializer in `from_row`: a payload-carrying annotation binds
 /// the family member through `ExtractIndexed`; everything else goes through
 /// `Extract`.
-fn from_row_field(field: &BundleField, shared_lookups: bool) -> TokenStream2 {
+fn from_row_field(field: &BundleField) -> TokenStream2 {
     let name = &field.name;
     let ty = &field.ty;
-    if let Some(component) = lookup_component(ty).filter(|_| shared_lookups) {
-        return quote! { #name: #ty(#component) };
-    }
     if let Some(OpeningId::Virtual {
         payload: Some(payload),
         ..
@@ -226,7 +195,7 @@ fn from_row_field(field: &BundleField, shared_lookups: bool) -> TokenStream2 {
         }
     } else {
         quote! {
-            #name: <#ty as ::jolt_witness::witnesses::Extract>::extract(row, next, env)?
+            #name: <#ty as ::jolt_witness::witnesses::Extract>::extract_in(&__context)?
         }
     }
 }

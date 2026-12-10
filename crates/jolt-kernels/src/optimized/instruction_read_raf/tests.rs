@@ -434,6 +434,12 @@ fn assert_parity_rows_with_challenges<F: JoltField>(
     let reference_outputs = reference.output_claims(&inputs).unwrap();
     for (slot, mut kernel) in kernels {
         kernel.finish_rounds(round_challenge(rounds - 1)).unwrap();
+        #[cfg(feature = "parallel")]
+        if rayon::current_thread_index().is_some() {
+            assert!(kernel.early_flag_masses.is_none());
+        }
+        #[cfg(not(feature = "parallel"))]
+        assert!(kernel.early_flag_masses.is_none());
         let outputs = kernel.output_claims(&inputs).unwrap();
         assert_eq!(
             reference_outputs.lookup_table_flags, outputs.lookup_table_flags,

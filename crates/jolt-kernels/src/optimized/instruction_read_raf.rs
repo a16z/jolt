@@ -45,7 +45,6 @@ pub(crate) use metal::MetalAddressPhaseSums;
 mod streaming;
 
 use cycle_groups::CyclePairGroups;
-use std::io::Result as IoResult;
 use std::num::NonZeroU16;
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::{Builder, JoinHandle};
@@ -1570,9 +1569,9 @@ pub struct OptimizedInstructionReadRafKernel<F: JoltField> {
     raf_upper_all_ones: RafDecomposition<F>,
     v_tables: Vec<Vec<F>>,
     /// Per finished column of phases, its cycle-rounds table being built
-    /// (`start_column_table`), or the spawn error to surface at cycle entry.
+    /// or `None` if it must be built inline at cycle entry.
     #[cfg_attr(feature = "allocative", allocative(skip))]
-    early_column_tables: Vec<IoResult<JoinHandle<Vec<F>>>>,
+    early_column_tables: Vec<Option<JoinHandle<Vec<F>>>>,
     phase_challenges: Vec<F>,
     cycle_challenges: Vec<F>,
     cycle: Option<CycleState<F>>,
@@ -1584,7 +1583,7 @@ pub struct OptimizedInstructionReadRafKernel<F: JoltField> {
     /// The output claims' flag walk, running since the cycle challenges of
     /// the inner eq factor were bound ([`Self::push_cycle_challenge`]).
     #[cfg_attr(feature = "allocative", allocative(skip))]
-    early_flag_masses: Option<IoResult<JoinHandle<Vec<F>>>>,
+    early_flag_masses: Option<JoinHandle<Vec<F>>>,
     progress: RoundProgress,
     /// The backend installs the address-phase sums through `metal_install_address_phase`.
     #[cfg(all(feature = "metal", target_os = "macos"))]
@@ -1870,21 +1869,25 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
     fn push_cycle_challenge(&mut self, challenge: F) {
         self.cycle_challenges.push(challenge);
         let log_t = self.dimensions.log_t();
-        if self.cycle_challenges.len() != log_t - log_t / 2 {
+        if !cfg!(feature = "parallel") || self.cycle_challenges.len() != log_t - log_t / 2 {
+            return;
+        }
+        #[cfg(feature = "parallel")]
+        if rayon::current_thread_index().is_some() {
+            // The flag scan uses Rayon. Joining it from a pool worker can
+            // block the only thread available to run the scan.
             return;
         }
         let low_point: Vec<F> = self.cycle_challenges.iter().rev().copied().collect();
         let claim_columns = Arc::clone(&self.claim_columns);
-        self.early_flag_masses = Some(
-            Builder::new()
-                .name("read-raf-flag-masses".to_owned())
-                .spawn(move || {
-                    let _span =
-                        tracing::info_span!("InstructionReadRaf::early_flag_masses").entered();
-                    let e_in = eq_table(&low_point);
-                    Self::flag_block_masses(&e_in, &claim_columns)
-                }),
-        );
+        self.early_flag_masses = Builder::new()
+            .name("read-raf-flag-masses".to_owned())
+            .spawn(move || {
+                let _span = tracing::info_span!("InstructionReadRaf::early_flag_masses").entered();
+                let e_in = eq_table(&low_point);
+                Self::flag_block_masses(&e_in, &claim_columns)
+            })
+            .ok();
     }
 
     /// Per `x_out` block of `e_in`, the masses `Σ_{x_in} E_in[x_in] · flag(row)`
@@ -2327,21 +2330,14 @@ impl<F: JoltField> SumcheckKernel<F> for OptimizedInstructionReadRafKernel<F> {
         let r_cycle: Vec<F> = self.cycle_challenges.iter().rev().copied().collect();
         let num_tables = LookupTableKind::<RISCV_XLEN>::COUNT;
         let claim_columns = &self.claim_columns;
-        let masses = match self.early_flag_masses.take() {
-            Some(Ok(job)) => match job.join() {
+        let masses = if let Some(job) = self.early_flag_masses.take() {
+            match job.join() {
                 Ok(masses) => masses,
                 Err(payload) => std::panic::resume_unwind(payload),
-            },
-            Some(Err(error)) => {
-                return Err(SumcheckKernelError::ComputeBackend {
-                    backend: "host",
-                    message: format!("failed to spawn read-raf-flag-masses thread: {error}"),
-                });
             }
-            None => {
-                let e_in = eq_table(&r_cycle[r_cycle.len() / 2..]);
-                Self::flag_block_masses(&e_in, claim_columns)
-            }
+        } else {
+            let e_in = eq_table(&r_cycle[r_cycle.len() / 2..]);
+            Self::flag_block_masses(&e_in, claim_columns)
         };
         let e_out = eq_table(&r_cycle[..r_cycle.len() / 2]);
         let mut flags = vec![F::Accumulator::default(); num_tables + 1];

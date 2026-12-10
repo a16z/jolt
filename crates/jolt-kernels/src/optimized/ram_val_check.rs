@@ -375,6 +375,7 @@ impl<F: JoltField> RamValCheckKernel<F> {
                 addresses: Arc::new(Vec::new().into()),
                 pre_values: Vec::new(),
                 post_values: Vec::new(),
+                #[cfg(feature = "parallel")]
                 first_accesses: None,
             });
             self.inc = match std::mem::replace(&mut self.inc, placeholder) {
@@ -983,6 +984,7 @@ mod tests {
             addresses: Arc::new(RamAddresses::from(addrs)),
             pre_values: pre,
             post_values: post,
+            #[cfg(feature = "parallel")]
             first_accesses: None,
         };
         let log = RamEventLog::from_columns(&columns, log_t, ram_k);

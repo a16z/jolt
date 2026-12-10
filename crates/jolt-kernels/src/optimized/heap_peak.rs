@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use std::sync::{Mutex, PoisonError};
 
 #[cfg(feature = "parallel")]
-use rayon::{ThreadPool, ThreadPoolBuilder};
+use rayon::{ThreadPool, ThreadPoolBuildError, ThreadPoolBuilder};
 
 /// Live and peak heap delta for the single active [`peak_above_start`] scope
 /// (its calling thread and, under `parallel`, its dedicated Rayon pool), with
@@ -103,17 +103,18 @@ impl Drop for TrackGuard {
 }
 
 #[cfg(feature = "parallel")]
-fn measured_pool() -> &'static ThreadPool {
-    static POOL: OnceLock<ThreadPool> = OnceLock::new();
+fn measured_pool() -> Result<&'static ThreadPool, String> {
+    static POOL: OnceLock<Result<ThreadPool, ThreadPoolBuildError>> = OnceLock::new();
     POOL.get_or_init(|| {
-        #[expect(clippy::expect_used, reason = "test measurement pool must start")]
-        let pool = ThreadPoolBuilder::new()
+        ThreadPoolBuilder::new()
             .start_handler(|_| TRACKED.with(|flag| flag.set(true)))
             .build()
-            .expect("heap_peak Rayon pool failed to build");
-        let _ = pool.broadcast(|_| ());
-        pool
+            .inspect(|pool| {
+                let _ = pool.broadcast(|_| ());
+            })
     })
+    .as_ref()
+    .map_err(ToString::to_string)
 }
 
 /// `run`'s result and the most bytes it held at once beyond those live
@@ -121,15 +122,17 @@ fn measured_pool() -> &'static ThreadPool {
 /// `parallel`) a dedicated tracked Rayon pool, serialized only across callers
 /// of [`peak_above_start`], so sibling tests running concurrently under
 /// `cargo test` cannot skew the peak.
-pub(crate) fn peak_above_start<R: Send>(run: impl FnOnce() -> R + Send) -> (R, usize) {
+pub(crate) fn peak_above_start<R: Send>(
+    run: impl FnOnce() -> R + Send,
+) -> Result<(R, usize), String> {
     let _scope = SCOPE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     #[cfg(feature = "parallel")]
-    let pool = measured_pool();
+    let pool = measured_pool()?;
     let guard = TrackGuard::enter();
     #[cfg(feature = "parallel")]
     let result = pool.install(run);
     #[cfg(not(feature = "parallel"))]
     let result = run();
     drop(guard);
-    (result, PEAK.load(Ordering::Acquire).max(0) as usize)
+    Ok((result, PEAK.load(Ordering::Acquire).max(0) as usize))
 }
