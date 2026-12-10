@@ -93,7 +93,7 @@ pub trait ProveRounds<F: Field, Err = SumcheckError<F>> {
 /// The resource a member's next round occupies.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum RoundExecutionDomain {
-    /// The host thread pool.
+    /// Local host computation, whether sequential or on a thread pool.
     #[default]
     Host,
     /// A compute device; the calling thread mostly waits.
