@@ -2,16 +2,19 @@
 //! copies between them.
 //!
 //! A copy between device memory and borrowed host memory waits for its
-//! stream before it returns, under the bind it was enqueued under, so the
-//! borrow covers every access the device makes, even when the host memory is
-//! page-locked and the driver reads or writes it directly. If that wait
-//! fails, the call returns the error without knowing whether the copy ran,
-//! and relies on the driver not touching the host memory of work on a stream
-//! whose synchronization failed, which NVIDIA does not document.
+//! stream before it returns, under the bind it was enqueued under. It waits
+//! even when enqueueing the copy failed, since that error may report earlier
+//! work rather than say the copy was not queued. So the borrow covers every
+//! access the device makes, even when the host memory is page-locked and the
+//! driver reads or writes it directly. If the wait itself fails, the call
+//! returns the error without knowing whether the copy ran, and relies on the
+//! driver not touching the host memory of work on a stream whose
+//! synchronization failed, which NVIDIA does not document.
 //!
 //! The one asynchronous host copy is the staged upload, whose source is the
 //! staging's own page-locked memory. That memory tracks the copies that may
-//! still read it ([`Reads`]), and writing or freeing it waits for them.
+//! still read it ([`Reads`]): writing or freeing it waits for them, and once
+//! nothing can order one of them, the memory is never written or freed again.
 
 use std::ffi::{c_uint, c_void};
 use std::marker::PhantomData;
@@ -203,7 +206,7 @@ impl RawStream {
         let Some(address) = range(dst, "cuMemcpyHtoDAsync_v2", offset, src.len())? else {
             return Ok(());
         };
-        let bound = self.context.bind()?;
+        let bound = self.bind()?;
         // SAFETY: `address` starts `src.len()` bytes of `dst`. `src` stays
         // borrowed until the stream has synchronized under this bind (see
         // the module's note on a failed wait).
@@ -215,8 +218,9 @@ impl RawStream {
                 self.handle,
             )
         };
-        self.driver().check(status, "cuMemcpyHtoDAsync_v2")?;
-        self.synchronize(&bound)
+        let enqueued = self.driver().check(status, "cuMemcpyHtoDAsync_v2");
+        let waited = bound.synchronize();
+        enqueued.and(waited)
     }
 
     /// Copies `dst.len()` bytes of `src` from byte `offset` into `dst`, and
@@ -230,7 +234,7 @@ impl RawStream {
         let Some(address) = range(src, "cuMemcpyDtoHAsync_v2", offset, dst.len())? else {
             return Ok(());
         };
-        let bound = self.context.bind()?;
+        let bound = self.bind()?;
         // SAFETY: `address` starts `dst.len()` bytes of `src`, and any bytes
         // are valid in `dst`. `dst` stays exclusively borrowed until the
         // stream has synchronized under this bind (see the module's note on
@@ -243,8 +247,9 @@ impl RawStream {
                 self.handle,
             )
         };
-        self.driver().check(status, "cuMemcpyDtoHAsync_v2")?;
-        self.synchronize(&bound)
+        let enqueued = self.driver().check(status, "cuMemcpyDtoHAsync_v2");
+        let waited = bound.synchronize();
+        enqueued.and(waited)
     }
 
     /// Copies all of `src` into the start of `dst`, in stream order.
@@ -253,30 +258,26 @@ impl RawStream {
         src: Option<&DeviceAllocation>,
         dst: Option<&DeviceAllocation>,
     ) -> Result<(), CudaError> {
-        let Some(source) = src else {
-            return Ok(());
-        };
-        let Some(target) = range(dst, "cuMemcpyDtoDAsync_v2", 0, source.bytes.get())? else {
+        const OPERATION: &str = "cuMemcpyDtoDAsync_v2";
+        let bytes = src.map_or(0, |src| src.bytes.get());
+        let (Some(from), Some(to)) = (
+            range(src, OPERATION, 0, bytes)?,
+            range(dst, OPERATION, 0, bytes)?,
+        ) else {
             return Ok(());
         };
         let _bound = self.context.bind()?;
-        // SAFETY: `target` starts `source.bytes` bytes of `dst`, and both
-        // are device memory.
-        let status = unsafe {
-            (self.driver().table.cuMemcpyDtoDAsync_v2)(
-                target,
-                source.address,
-                source.bytes.get(),
-                self.handle,
-            )
-        };
-        self.driver().check(status, "cuMemcpyDtoDAsync_v2")
+        // SAFETY: `from` and `to` start `bytes` bytes of `src` and `dst`,
+        // both device memory.
+        let status =
+            unsafe { (self.driver().table.cuMemcpyDtoDAsync_v2)(to, from, bytes, self.handle) };
+        self.driver().check(status, OPERATION)
     }
 
     /// Copies `src` into `dst` from byte `offset` through the two halves of
     /// `staging`: while one half's copy runs, the host fills the other.
-    /// Returns once every copy has completed. A range outside `dst`
-    /// enqueues nothing.
+    /// Returns once every copy has completed. A range outside `dst`, or an
+    /// abandoned `staging`, enqueues nothing.
     pub(crate) fn copy_in_staged(
         &self,
         staging: &mut RawStaging,
@@ -284,9 +285,19 @@ impl RawStream {
         offset: usize,
         src: &[u8],
     ) -> Result<(), CudaError> {
-        let _ = range(dst, "cuMemcpyHtoDAsync_v2", offset, src.len())?;
+        let base = range(dst, "cuMemcpyHtoDAsync_v2", offset, src.len())?;
+        if staging
+            .halves
+            .iter()
+            .any(|half| matches!(half.reads, Reads::Unordered))
+        {
+            return Err(CudaError::StagingAbandoned);
+        }
+        let Some(base) = base else {
+            return Ok(());
+        };
         let [first, second] = &mut staging.halves;
-        let mut target = offset;
+        let mut start = 0usize;
         let mut sent = Ok(());
         for (index, chunk) in src.chunks(staging.stage.get()).enumerate() {
             let half = if index.is_multiple_of(2) {
@@ -294,11 +305,11 @@ impl RawStream {
             } else {
                 &mut *second
             };
-            sent = self.send(half, chunk, dst, target);
+            sent = self.send(half, chunk, base.wrapping_add(start as CUdeviceptr));
             if sent.is_err() {
                 break;
             }
-            target = target.wrapping_add(chunk.len());
+            start = start.wrapping_add(chunk.len());
         }
         let first = first.complete();
         let second = second.complete();
@@ -306,26 +317,28 @@ impl RawStream {
     }
 
     /// Writes `chunk` into `half` once the copies that last read it have
-    /// completed, then enqueues its copy to byte `target` of `dst`.
+    /// completed, then enqueues its copy to `address`, which starts
+    /// `chunk.len()` bytes of device memory.
     fn send(
         &self,
         half: &mut PinnedMemory,
         chunk: &[u8],
-        dst: Option<&DeviceAllocation>,
-        target: usize,
+        address: CUdeviceptr,
     ) -> Result<(), CudaError> {
-        let Some(address) = range(dst, "cuMemcpyHtoDAsync_v2", target, chunk.len())? else {
-            return Ok(());
-        };
         half.write(chunk)?;
-        // Created before the copy, so that once the copy is enqueued only
-        // recording the event, under the same bind, can fail.
+        // Created before the copy is enqueued, so that creating it cannot fail
+        // after.
         let event = RawEvent::new(&self.context)?;
-        let bound = self.context.bind()?;
-        // SAFETY: `address` starts `chunk.len()` bytes of `dst`, and `half`
-        // holds them. `half` stays allocated and unwritten while the copy may
-        // read it: below, `half.reads` comes to cover the copy, and writing
-        // or freeing `half` waits for its reads.
+        let bound = self.bind()?;
+        // Until an event or a wait covers the copy, nothing orders it before
+        // a later write or free of `half`.
+        half.reads = Reads::Unordered;
+        // SAFETY: `address` starts `chunk.len()` bytes of device memory
+        // (`copy_in_staged` checked the whole range), and `half` holds them.
+        // `half` stays allocated and unwritten while the copy may read it:
+        // `half.reads` covers the copy from before it is enqueued, and
+        // writing or freeing `half` waits for its reads, or refuses while
+        // they are unordered.
         let status = unsafe {
             (self.driver().table.cuMemcpyHtoDAsync_v2)(
                 address,
@@ -334,21 +347,26 @@ impl RawStream {
                 self.handle,
             )
         };
-        self.driver().check(status, "cuMemcpyHtoDAsync_v2")?;
-        if let Err(error) = self.record_at(&event, &bound) {
-            // Without the event, only waiting for the stream orders the copy
-            // before a later write or free of `half`.
-            half.reads = match self.synchronize(&bound) {
-                Ok(()) => Reads::Done,
-                Err(wait) => {
-                    tracing::error!(error = %wait, "abandoning a staging half a copy may still read");
-                    Reads::Unordered
+        let ordered = self
+            .driver()
+            .check(status, "cuMemcpyHtoDAsync_v2")
+            .and_then(|()| bound.record(&event));
+        match ordered {
+            Ok(()) => {
+                half.reads = Reads::Before(event);
+                Ok(())
+            }
+            Err(error) => match bound.synchronize() {
+                Ok(()) => {
+                    half.reads = Reads::Done;
+                    Err(error)
                 }
-            };
-            return Err(error);
+                Err(wait) => {
+                    tracing::error!(%error, %wait, "abandoning a staging half a copy may still read");
+                    Err(CudaError::StagingAbandoned)
+                }
+            },
         }
-        half.reads = Reads::Before(event);
-        Ok(())
     }
 }
 
@@ -363,7 +381,8 @@ enum Reads {
 }
 
 /// Page-locked host memory from `cuMemHostAlloc`, freed on drop once the
-/// copies that may read it have completed.
+/// copies that may read it have completed, and leaked if they cannot be
+/// waited for.
 struct PinnedMemory {
     pointer: NonNull<u8>,
     bytes: NonZeroUsize,
@@ -465,7 +484,7 @@ impl Drop for PinnedMemory {
 /// It dereferences to `[T]`. Copies between it and a
 /// [`DeviceBuffer`](crate::DeviceBuffer) through that slice run at the DMA
 /// rate, without the copy through a driver buffer that pageable memory
-/// takes. Each such copy completes before its call returns.
+/// takes. Each such copy has completed when its call returns `Ok`.
 pub struct PinnedBuffer<T> {
     /// `None` when the values take no bytes.
     memory: Option<PinnedMemory>,

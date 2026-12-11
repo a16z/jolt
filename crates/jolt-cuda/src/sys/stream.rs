@@ -45,31 +45,20 @@ impl RawStream {
         self.context.driver
     }
 
-    /// Blocks until every operation enqueued on the stream has completed, or
-    /// returns the error that stopped it. `bound` binds this stream's
-    /// context, so a caller that has just enqueued work waits for it under
-    /// the same bind, with no second bind that could fail first.
-    pub(super) fn synchronize(&self, _bound: &Bound<'_>) -> Result<(), CudaError> {
-        // SAFETY: `handle` is a live stream of the current context.
-        let status = unsafe { (self.driver().table.cuStreamSynchronize)(self.handle) };
-        self.driver().check(status, "cuStreamSynchronize")
+    /// Binds the stream's context on this thread until the guard drops.
+    pub(super) fn bind(&self) -> Result<BoundStream<'_>, CudaError> {
+        Ok(BoundStream {
+            stream: self,
+            _bound: self.context.bind()?,
+        })
     }
 
     /// An event that completes after every operation enqueued on the stream
     /// so far.
     pub(crate) fn record(&self) -> Result<RawEvent, CudaError> {
         let event = RawEvent::new(&self.context)?;
-        let bound = self.context.bind()?;
-        self.record_at(&event, &bound)?;
+        self.bind()?.record(&event)?;
         Ok(event)
-    }
-
-    /// Records `event`, an event of this stream's context, after every
-    /// operation enqueued on the stream so far. `bound` binds that context.
-    pub(super) fn record_at(&self, event: &RawEvent, _bound: &Bound<'_>) -> Result<(), CudaError> {
-        // SAFETY: both handles are live and belong to the current context.
-        let status = unsafe { (self.driver().table.cuEventRecord)(event.handle, self.handle) };
-        self.driver().check(status, "cuEventRecord")
     }
 
     /// Makes every operation enqueued on the stream after this call wait for
@@ -94,6 +83,34 @@ impl Drop for RawStream {
         if let Err(error) = destroyed {
             tracing::error!(%error, "leaking a CUDA stream");
         }
+    }
+}
+
+/// A stream whose context [`RawStream::bind`] made current on this thread,
+/// until the guard drops. Work enqueued under a guard is waited for or
+/// recorded under the same bind, so no second bind can fail in between.
+pub(super) struct BoundStream<'a> {
+    stream: &'a RawStream,
+    _bound: Bound<'a>,
+}
+
+impl BoundStream<'_> {
+    /// Blocks until every operation enqueued on the stream has completed, or
+    /// returns the error that stopped it.
+    pub(super) fn synchronize(&self) -> Result<(), CudaError> {
+        let driver = self.stream.driver();
+        // SAFETY: `handle` is a live stream of the current context.
+        let status = unsafe { (driver.table.cuStreamSynchronize)(self.stream.handle) };
+        driver.check(status, "cuStreamSynchronize")
+    }
+
+    /// Records `event`, an event of the stream's context, after every
+    /// operation enqueued on the stream so far.
+    pub(super) fn record(&self, event: &RawEvent) -> Result<(), CudaError> {
+        let driver = self.stream.driver();
+        // SAFETY: both handles are live and belong to the current context.
+        let status = unsafe { (driver.table.cuEventRecord)(event.handle, self.stream.handle) };
+        driver.check(status, "cuEventRecord")
     }
 }
 

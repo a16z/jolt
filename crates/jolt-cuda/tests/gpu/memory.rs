@@ -248,28 +248,34 @@ fn drop_after_a_handoff_frees_after_a_queued_read() {
 }
 
 /// A dropped buffer is freed on the lane that owns it, after that lane's
-/// queued read. Freed on the other lane instead, its bytes would go at once
-/// to that lane's next allocation, whose overwrite would change the read's
-/// result.
+/// queued read, whichever lane that is. Freed on the other lane instead, its
+/// bytes would go at once to that lane's next allocation, whose overwrite
+/// would change the read's result.
 #[test]
 fn drop_frees_on_the_owning_lane_after_its_queued_read() {
     let context = context(&ContextOptions::default());
-    let (compute, transfer) = (
-        context.stream(Lane::Compute),
-        context.stream(Lane::Transfer),
-    );
-    let first = values(LEN, 15);
-    let mut source = DeviceBuffer::<u64>::alloc(compute, LEN).unwrap();
-    source.copy_in(compute, 0, &first).unwrap();
-    source.hand_to(Lane::Transfer).unwrap();
-    let _busy = occupy(&context, Lane::Transfer);
-    let mut copy = DeviceBuffer::<u64>::alloc(transfer, LEN).unwrap();
-    copy.copy_from(transfer, &source).unwrap();
+    for (owner, other) in [
+        (Lane::Transfer, Lane::Compute),
+        (Lane::Compute, Lane::Transfer),
+    ] {
+        let (owner_stream, other_stream) = (context.stream(owner), context.stream(other));
+        let first = values(LEN, 15);
+        let mut source = DeviceBuffer::<u64>::alloc(other_stream, LEN).unwrap();
+        source.copy_in(other_stream, 0, &first).unwrap();
+        source.hand_to(owner).unwrap();
+        let _busy = occupy(&context, owner);
+        let mut copy = DeviceBuffer::<u64>::alloc(owner_stream, LEN).unwrap();
+        copy.copy_from(owner_stream, &source).unwrap();
 
-    drop(source);
-    let mut reused = DeviceBuffer::<u64>::alloc(compute, LEN).unwrap();
-    reused.copy_in(compute, 0, &values(LEN, 16)).unwrap();
-    assert_same(&read(&copy, &context), &first, "queued read");
+        drop(source);
+        let mut reused = DeviceBuffer::<u64>::alloc(other_stream, LEN).unwrap();
+        reused.copy_in(other_stream, 0, &values(LEN, 16)).unwrap();
+        assert_same(
+            &read(&copy, &context),
+            &first,
+            &format!("queued read on the {owner:?} lane"),
+        );
+    }
 }
 
 /// Each copy given a stream of a lane or context that does not own one of
@@ -378,6 +384,43 @@ fn copies_out_of_range_are_faults_and_enqueue_nothing() {
     );
     assert_same(&read(&buffer, &context), &first, "buffer");
     assert_eq!(host, [0; 2], "host destination");
+}
+
+/// A buffer of no values holds no device memory: copies of nothing at its
+/// start succeed, even with poisoning on, and any other range is out of
+/// bounds. Page-locked memory of no values is an empty slice.
+#[test]
+fn empty_buffers_copy_nothing() {
+    let context = context(&ContextOptions {
+        debug_poison: true,
+        ..ContextOptions::default()
+    });
+    let stream = context.stream(Lane::Compute);
+    let mut empty = DeviceBuffer::<u64>::alloc(stream, 0).unwrap();
+    let other = DeviceBuffer::<u64>::alloc(stream, 0).unwrap();
+    let mut staging = Staging::new(&context, NonZeroUsize::new(4096).unwrap()).unwrap();
+    empty.copy_in(stream, 0, &[]).unwrap();
+    empty.copy_in_staged(stream, 0, &[], &mut staging).unwrap();
+    empty.copy_out(stream, 0, &mut []).unwrap();
+    empty.copy_from(stream, &other).unwrap();
+
+    assert_eq!(
+        violation(empty.copy_in(stream, 0, &[1])),
+        Violation::OutOfBounds {
+            offset: 0,
+            len: 8,
+            capacity: 0,
+        }
+    );
+    assert_eq!(
+        violation(empty.copy_out(stream, 1, &mut [])),
+        Violation::OutOfBounds {
+            offset: 8,
+            len: 0,
+            capacity: 0,
+        }
+    );
+    assert!(PinnedBuffer::<u64>::zeroed(&context, 0).unwrap().is_empty());
 }
 
 #[test]

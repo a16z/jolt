@@ -120,9 +120,11 @@ pub enum CudaError {
     #[error("cuMemHostAlloc returned address {address:#x}, which is null or not aligned to {align} bytes")]
     UnusablePinnedMemory { address: usize, align: usize },
 
-    /// A staged copy was enqueued, but recording an event after it and
-    /// waiting for its lane both failed, so the device may still read the
-    /// [`Staging`](crate::Staging). It is never written or freed again.
+    /// A staged copy may have been enqueued, but neither an event after it
+    /// nor waiting for its lane could order it, so the device may still read
+    /// the half of the [`Staging`](crate::Staging) it copies from. That half
+    /// is never written or freed again, and every later upload through the
+    /// staging fails with this error before enqueueing anything.
     #[error("a staged copy could not be waited for, so its staging is abandoned")]
     StagingAbandoned,
 }
@@ -226,8 +228,8 @@ mod tests {
     }
 
     /// A device without memory pools cannot be used, and a broken contract,
-    /// unusable pinned memory or an abandoned staging is a fault, per the
-    /// error model.
+    /// unusable pinned memory or an abandoned staging is a fault, as the
+    /// README's Errors table gives them.
     #[test]
     fn runtime_errors_have_the_specified_class() {
         let errors = [

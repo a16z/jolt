@@ -62,8 +62,9 @@ the device copies at its DMA rate. `copy_in_staged` copies a pageable slice
 through the two page-locked halves of a `Staging`: while one half's copy runs,
 the host fills the other, waiting first for the copy that last read it. If a
 staged copy can be neither followed by an event nor waited for, the `Staging`
-is abandoned: every later upload through it fails with `StagingAbandoned`, and
-dropping it leaks its halves.
+is abandoned: that upload fails with `StagingAbandoned`, every later upload
+through it fails the same way without enqueueing anything, and dropping it
+leaks the half the copy read.
 Uploads need `T: NoUninit` and downloads `T: Pod` (`bytemuck`); checked
 readback of field elements, whose bytes may not be canonical, comes with the
 field layer. `copy_from` copies between two buffers on the device.

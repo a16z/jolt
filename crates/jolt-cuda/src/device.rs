@@ -118,7 +118,7 @@ impl Display for PciAddress {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DriverVersion {
     pub major: u32,
     pub minor: u32,
