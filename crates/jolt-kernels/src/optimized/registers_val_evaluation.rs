@@ -55,7 +55,8 @@ use super::registers_read_write::{RegisterCycleRow, SharedRdIndices};
 use super::support::triple_product_round_evals;
 use super::support::{
     accumulate_triple_product, collect_rows, drop_on_dedicated_thread, fallible_collect_bytes,
-    pin_derived_term, BundleAccess, BundleStore, RoundProgress, SplitLt,
+    map_reduce_chunks, pin_derived_term, scan_chunk_size, BundleAccess, BundleStore, RoundProgress,
+    SplitLt,
 };
 use crate::{
     KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
@@ -255,7 +256,6 @@ impl<F: JoltField> PrepareKernel<F, RegistersValEvaluation<F>> for OptimizedRegi
 #[cfg(all(feature = "parallel", feature = "akita"))]
 const ROUND0_COMPACT_MIN_LEN: usize = 1 << 16;
 
-#[cfg(feature = "parallel")]
 const PARALLEL_ROUND_THRESHOLD: usize = 4096;
 
 const OFF_THREAD_RELEASE_LEN: usize = 1 << 16;
@@ -1446,22 +1446,29 @@ fn rows_round0_evals<F: JoltField>(
             .flatten()
             .map_or(F::zero(), |k| eq_address[k as usize])
     };
-    let mut acc = [F::Accumulator::default(); 3];
-    for y in 0..half {
-        let wa = (val(2 * y), val(2 * y + 1));
-        if wa.0.is_zero() && wa.1.is_zero() {
-            continue;
-        }
-        let even = access.row(2 * y).map_err(|_| row_unavailable())?;
-        let odd = access.row(2 * y + 1).map_err(|_| row_unavailable())?;
-        accumulate_triple_product(
-            &mut acc,
-            (even.rd_inc.to_field::<F>(), odd.rd_inc.to_field::<F>()),
-            wa,
-            lt.pair(y),
-        );
-    }
-    Ok(acc.map(F::Accumulator::reduce))
+    map_reduce_chunks(
+        half,
+        scan_chunk_size(half).max(PARALLEL_ROUND_THRESHOLD),
+        |range| {
+            let mut acc = [F::Accumulator::default(); 3];
+            for y in range {
+                let wa = (val(2 * y), val(2 * y + 1));
+                if !wa.0.is_zero() || !wa.1.is_zero() {
+                    let even = access.row(2 * y).map_err(|_| row_unavailable())?;
+                    let odd = access.row(2 * y + 1).map_err(|_| row_unavailable())?;
+                    accumulate_triple_product(
+                        &mut acc,
+                        (even.rd_inc.to_field::<F>(), odd.rd_inc.to_field::<F>()),
+                        wa,
+                        lt.pair(y),
+                    );
+                }
+            }
+            Ok(acc.map(F::Accumulator::reduce))
+        },
+        |left, right| Ok(add_evals(left?, right?)),
+        || Ok([F::zero(); 3]),
+    )
 }
 
 fn bind_rows_to_dense<F: JoltField>(
