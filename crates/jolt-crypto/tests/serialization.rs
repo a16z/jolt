@@ -262,3 +262,18 @@ mod bls12_381_golden_and_validation {
         assert_eq!(gt_comp, ark_gt_bytes);
     }
 }
+
+/// A sequence of `NoCommitment` decodes only when empty. An element that
+/// decoded from zero bytes would cost the decoder one step per announced
+/// element with nothing behind the count.
+#[test]
+#[expect(clippy::expect_used, reason = "tests should fail loudly")]
+fn no_commitment_is_never_decoded() {
+    use jolt_crypto::NoCommitment;
+
+    let config = bincode::config::standard();
+    let (empty, consumed): (Vec<NoCommitment>, _) =
+        bincode::serde::decode_from_slice(&[0], config).expect("empty sequence");
+    assert_eq!((empty, consumed), (Vec::new(), 1));
+    assert!(bincode::serde::decode_from_slice::<Vec<NoCommitment>, _>(&[3], config).is_err());
+}
