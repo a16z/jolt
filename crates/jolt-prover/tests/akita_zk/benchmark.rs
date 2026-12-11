@@ -35,6 +35,7 @@ use super::{prepare_verifier, setup, tail, verifier_setup, zk, AkitaZkOpening, O
 struct Timings {
     spans: Vec<(&'static str, Option<Instant>)>,
     ns: BTreeMap<&'static str, u64>,
+    finished: bool,
 }
 
 #[derive(Clone)]
@@ -42,11 +43,14 @@ struct Measurements(Arc<Mutex<Timings>>, bool);
 
 impl Subscriber for Measurements {
     fn enabled(&self, meta: &Metadata<'_>) -> bool {
-        meta.is_event()
+        (meta.is_event()
             || meta.name().starts_with("prove_stage")
             || meta.name().starts_with("akita_stage")
             || meta.name().starts_with("akita_zk_")
-            || meta.name() == "release_retained_memory"
+            || meta.name().starts_with("trace_onehot")
+            || meta.name().starts_with("TraceOneHotColumn")
+            || meta.name() == "release_retained_memory")
+            && !self.0.lock().expect("timings lock").finished
     }
 
     fn new_span(&self, attrs: &Attributes<'_>) -> Id {
@@ -289,26 +293,26 @@ fn measure(name: &str) {
     );
     let witness_ms = witness_start.elapsed().as_secs_f64() * 1e3;
     let timings = Measurements(Arc::default(), memory_phases);
+    // Each workload runs in its own process, and Akita emits spans from worker threads.
+    tracing::subscriber::set_global_default(timings.clone()).expect("benchmark tracing subscriber");
     phase("prove");
     let prove_start = Instant::now();
-    let proof = tracing::subscriber::with_default(timings.clone(), || {
-        #[cfg(feature = "zk")]
-        {
-            zk::prove(
-                &witness,
-                &prep,
-                &prover_setup,
-                &config,
-                None,
-                &io,
-                &mut OsRng,
-            )
-            .expect("benchmark Akita ZK prove")
-        }
-        #[cfg(not(feature = "zk"))]
-        prove_clear(&witness, &prep, &config, &io)
-    });
+    #[cfg(feature = "zk")]
+    let proof = zk::prove(
+        &witness,
+        &prep,
+        &prover_setup,
+        &config,
+        None,
+        &io,
+        &mut OsRng,
+    )
+    .expect("benchmark Akita ZK prove");
+    #[cfg(not(feature = "zk"))]
+    let proof = prove_clear(&witness, &prep, &config, &io);
     let prove_ms = prove_start.elapsed().as_secs_f64() * 1e3;
+    timings.0.lock().expect("timings lock").finished = true;
+    tracing::callsite::rebuild_interest_cache();
     phase("proof_size");
     let bytes = postcard::to_stdvec(&proof)
         .expect("encode benchmark proof")
@@ -335,21 +339,40 @@ fn measure(name: &str) {
     #[cfg(feature = "parallel")]
     println!("{name} rayon_threads={}", rayon::current_num_threads());
     phase("verifier_preprocessing");
-    let verify_prep_start = Instant::now();
     #[cfg(feature = "zk")]
-    let verifier_setup = {
+    let (verifier_setup, verifier_preprocess_cold_ms, verifier_preprocess_warm_ms) = {
+        let cold_start = Instant::now();
         let setup = verifier_setup(&config);
-        let _ = prepare_verifier(&verifier_prep, &setup, &config, (false, false))
-            .expect("Akita ZK verifier preprocessing");
-        setup
+        let prepare = || {
+            prepare_verifier(&verifier_prep, &setup, &config, (false, false))
+                .expect("Akita ZK verifier preprocessing")
+        };
+        let _ = prepare();
+        let cold_ms = cold_start.elapsed().as_secs_f64() * 1e3;
+        let warm_start = Instant::now();
+        let _ = prepare();
+        let warm_ms = warm_start.elapsed().as_secs_f64() * 1e3;
+        (setup, cold_ms, warm_ms)
     };
     #[cfg(not(feature = "zk"))]
-    use jolt_verifier::JoltVerifierPreprocessing;
-    #[cfg(not(feature = "zk"))]
-    let verifier_prep =
-        JoltVerifierPreprocessing::new(verifier_prep.program, verifier_prep.pcs_setup, None)
-            .expect("clear Akita verifier preprocessing");
-    let verifier_preprocess_ms = verify_prep_start.elapsed().as_secs_f64() * 1e3;
+    let (verifier_prep, verifier_preprocess_cold_ms, verifier_preprocess_warm_ms) = {
+        use jolt_verifier::JoltVerifierPreprocessing;
+
+        let program = verifier_prep.program.clone();
+        let pcs_setup = verifier_prep.pcs_setup.clone();
+        let prepare = |program, pcs_setup| {
+            JoltVerifierPreprocessing::new(program, pcs_setup, None)
+                .expect("clear Akita verifier preprocessing")
+        };
+        let cold_start = Instant::now();
+        let cold = prepare(verifier_prep.program, verifier_prep.pcs_setup);
+        let cold_ms = cold_start.elapsed().as_secs_f64() * 1e3;
+        let warm_start = Instant::now();
+        let warm = prepare(program, pcs_setup);
+        let warm_ms = warm_start.elapsed().as_secs_f64() * 1e3;
+        drop(warm);
+        (cold, cold_ms, warm_ms)
+    };
     let iterations = env::var("JOLT_BENCH_VERIFY_ITERS").map_or(5, |value| {
         value
             .parse::<NonZeroUsize>()
@@ -358,6 +381,7 @@ fn measure(name: &str) {
     });
     let pools = [
         NonZeroUsize::MIN,
+        NonZeroUsize::new(10).expect("10 is positive"),
         NonZeroUsize::new(16).expect("16 is positive"),
     ]
     .map(|threads| verifier_pool(threads).expect("build verifier timing pool"));
@@ -423,16 +447,34 @@ fn measure(name: &str) {
         }
         (verify_start.elapsed().as_nanos(), phases)
     };
-    let mut results = [BTreeMap::<&str, Vec<u128>>::new(), BTreeMap::new()];
+    let mut results = pools.each_ref().map(|_| BTreeMap::<&str, Vec<u128>>::new());
     phase("verify");
     for pool in &pools {
         let _ = pool.install(verify);
     }
     for iteration in 0..iterations {
-        for index in [iteration % 2, (iteration + 1) % 2] {
+        let first = iteration % pools.len();
+        for offset in 0..pools.len() {
+            let index = (first + offset) % pools.len();
             let (total, phases) = pools[index].install(verify);
             let samples = &mut results[index];
             samples.entry("total").or_default().push(total);
+            #[cfg(feature = "zk")]
+            {
+                let prefix_ns = [
+                    "stages_replay",
+                    "verify_claims",
+                    "masked_prefix_akita",
+                    "finish_relation",
+                ]
+                .into_iter()
+                .map(|phase| phases[phase])
+                .sum();
+                samples
+                    .entry("stages_and_masked_prefix")
+                    .or_default()
+                    .push(prefix_ns);
+            }
             for (phase, duration) in phases {
                 samples.entry(phase).or_default().push(duration);
             }
@@ -448,7 +490,7 @@ fn measure(name: &str) {
             println!("{name} Verify {threads}T verify_threads={threads} verify_iterations={iterations} phase={phase} min_ms={min:.3} median_ms={median:.3}");
         }
     }
-    println!("{name} T={} proof_bytes={bytes} prover_preprocess_ms={prep_ms:.3} verifier_preprocess_ms={verifier_preprocess_ms:.3} witness_ms={witness_ms:.3} warm_prove_ms={prove_ms:.3}", config.trace_length);
+    println!("{name} T={} proof_bytes={bytes} prover_preprocess_ms={prep_ms:.3} verifier_preprocess_ms={verifier_preprocess_cold_ms:.3} verifier_preprocess_cold_ms={verifier_preprocess_cold_ms:.3} verifier_preprocess_warm_ms={verifier_preprocess_warm_ms:.3} witness_ms={witness_ms:.3} warm_prove_ms={prove_ms:.3}", config.trace_length);
     let timings = timings.0.lock().expect("timings lock");
     assert!(!timings.ns.contains_key("akita_zk_shape_setup"));
     assert!(!timings.ns.contains_key("akita_zk_tail_setup"));

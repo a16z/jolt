@@ -385,18 +385,38 @@ where
         M: MaskedGroupOpening<PCS::Field, GroupCommitment = PCS::Output>,
         for<'b> VerifierState<'b, M::Sponge>: FieldTranscript<PCS::Field>,
     {
+        self.residual_relation_observed::<M>(shape, schedule, tape, nonces, transcript, &mut |_| {})
+    }
+
+    fn residual_relation_observed<M>(
+        &self,
+        shape: &M::Shape,
+        schedule: &PadSchedule,
+        tape: &MaskedMessages<PCS::Field>,
+        nonces: &StagePowNonces,
+        transcript: &mut VerifierState<'_, M::Sponge>,
+        observe: &mut impl FnMut(&'static str),
+    ) -> Result<VerifiedPrefix<PCS::Field, M::Prefix>, VerifierError>
+    where
+        M: MaskedGroupOpening<PCS::Field, GroupCommitment = PCS::Output>,
+        for<'b> VerifierState<'b, M::Sponge>: FieldTranscript<PCS::Field>,
+    {
         let ReplayedStages {
             replay,
             mut session,
         } = self.replay_stages::<M>(shape, schedule, tape, nonces, transcript)?;
+        observe("stages_replay");
         let claims = self.verify_claims(&replay, nonces, transcript)?;
+        observe("verify_claims");
         let prefix = M::verify_masked(shape, claims, &mut session.pads, transcript)?;
+        observe("masked_prefix_akita");
         let (relation, session) = schedule.finish_relation::<PCS::Field, M>(
             &replay.residual,
             &prefix,
             session,
             transcript,
         )?;
+        observe("finish_relation");
         Ok((prefix, relation, session))
     }
 }
@@ -650,14 +670,14 @@ where
     observe("shape_and_pad_layout");
     let mut transcript =
         verifier_transcript::<M::Sponge>(&JOLT_SESSION, &context.statement(), &proof.narg);
-    let (prefix, relation, session) = context.residual_relation::<M>(
+    let (prefix, relation, session) = context.residual_relation_observed::<M>(
         &shape,
         &schedule,
         &proof.masked_messages,
         &proof.nonces,
         &mut transcript,
+        &mut observe,
     )?;
-    observe("stages_and_masked_prefix");
     M::verify_tail(&shape, &prefix, &relation, &session, &mut transcript)?;
     transcript.check_eof()?;
     observe("akita_zk_tail");
