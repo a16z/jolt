@@ -1,23 +1,9 @@
-use std::any::Any;
-
 use super::*;
 use crate::SumcheckKernelError;
 
 impl<F: JoltField> Drop for OptimizedInstructionReadRafKernel<F> {
     fn drop(&mut self) {
-        let mut panic_payload: Option<Box<dyn Any + Send>> = None;
-        for job in std::mem::take(&mut self.early_column_tables)
-            .into_iter()
-            .flatten()
-            .chain(self.early_flag_masses.take())
-        {
-            if let Err(payload) = job.join() {
-                if panic_payload.is_none() {
-                    panic_payload = Some(payload);
-                }
-            }
-        }
-        if let Some(payload) = panic_payload {
+        if let Some(Err(payload)) = self.early_flag_masses.take().map(JoinHandle::join) {
             if !std::thread::panicking() {
                 std::panic::resume_unwind(payload);
             }
@@ -69,41 +55,13 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
         // virtual chunks gather without multiplying; wider ones factor into
         // several columns.
         let phases_per_ra = self.phases() / self.dimensions.num_virtual_ra_polys();
-        let phases_per_column = self.phases_per_column();
+        let phases_per_column = phases_per_ra.min(2);
         let v_tables = std::mem::take(&mut self.v_tables);
-        let mut early = std::mem::take(&mut self.early_column_tables).into_iter();
-        let mut column_tables = Vec::with_capacity(v_tables.len().div_ceil(phases_per_column));
-        let mut panic_payload: Option<Box<dyn Any + Send>> = None;
-        for chunk in v_tables.chunks(phases_per_column) {
-            match early.next().flatten() {
-                Some(job) => match job.join() {
-                    Ok(table) if panic_payload.is_none() => {
-                        column_tables.push(table);
-                    }
-                    Ok(_) => {}
-                    Err(payload) => {
-                        if panic_payload.is_none() {
-                            panic_payload = Some(payload);
-                        }
-                    }
-                },
-                None if panic_payload.is_none() => {
-                    column_tables.push(Self::column_table(chunk));
-                }
-                None => {}
-            }
-        }
-        for job in early.flatten() {
-            if let Err(payload) = job.join() {
-                if panic_payload.is_none() {
-                    panic_payload = Some(payload);
-                }
-            }
-        }
-        if let Some(payload) = panic_payload {
-            std::panic::resume_unwind(payload);
-        }
-        let columns = column_tables.len();
+        let columns = self.phases() / phases_per_column;
+        let column_tables = map_indices(columns, |column| {
+            let start = column * phases_per_column;
+            Self::column_table(&v_tables[start..start + phases_per_column])
+        });
         let chunk_bits = phases_per_column * CHUNK_LEN;
         let factors = phases_per_ra / phases_per_column;
         // Past this handoff the cycle tables own the rows.
@@ -173,11 +131,6 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
         Ok(())
     }
 
-    /// Phases whose `v` tables tensor into one column of the cycle rounds.
-    fn phases_per_column(&self) -> usize {
-        (self.phases() / self.dimensions.num_virtual_ra_polys()).min(2)
-    }
-
     /// `⊗ v_tables`, most significant first.
     fn column_table(v_tables: &[Vec<F>]) -> Vec<F> {
         let mut table = vec![F::one()];
@@ -188,26 +141,6 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
                 .collect();
         }
         table
-    }
-
-    /// Starts the column table the newest phase completes, unless it is the
-    /// last: that one's phase ends at the cycle handoff, which builds it.
-    fn start_column_table(&mut self) {
-        let phases_per_column = self.phases_per_column();
-        let phases = self.v_tables.len();
-        if !cfg!(feature = "parallel")
-            || !phases.is_multiple_of(phases_per_column)
-            || phases == self.phases()
-        {
-            return;
-        }
-        let v_tables = self.v_tables[phases - phases_per_column..].to_vec();
-        self.early_column_tables.push(
-            Builder::new()
-                .name("read-raf-column-table".to_owned())
-                .spawn(move || Self::column_table(&v_tables))
-                .ok(),
-        );
     }
 
     pub(super) fn bind(&mut self, challenge: F) -> Result<(), SumcheckKernelError<F>> {
@@ -233,7 +166,6 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
             if self.phase_challenges.len() == CHUNK_LEN {
                 let phase = self.progress.bound() / CHUNK_LEN;
                 self.v_tables.push(eq_table(&self.phase_challenges));
-                self.start_column_table();
                 for (&index, table) in self.prefix_indices.iter().zip(&self.prefix_tables) {
                     self.prefix_checkpoints[index] = PrefixEval::from(table.evals()[0]);
                 }

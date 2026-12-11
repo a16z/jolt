@@ -1429,10 +1429,6 @@ pub struct OptimizedInstructionReadRafKernel<F: JoltField> {
     raf_identity: RafDecomposition<F>,
     raf_upper_all_ones: RafDecomposition<F>,
     v_tables: Vec<Vec<F>>,
-    /// Per finished column of phases, its cycle-rounds table being built
-    /// or `None` if it must be built inline at cycle entry.
-    #[cfg_attr(feature = "allocative", allocative(skip))]
-    early_column_tables: Vec<Option<JoinHandle<Vec<F>>>>,
     phase_challenges: Vec<F>,
     cycle_challenges: Vec<F>,
     cycle: Option<CycleState<F>>,
@@ -1643,7 +1639,6 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
             raf_identity: RafDecomposition::empty(),
             raf_upper_all_ones: RafDecomposition::empty_product(),
             v_tables: Vec::new(),
-            early_column_tables: Vec::new(),
             phase_challenges: Vec::new(),
             cycle_challenges: Vec::new(),
             cycle: None,
