@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797020566131,
+  "lastUpdate": 1797021566094,
   "repoUrl": "https://github.com/a16z/jolt",
   "entries": {
     "Benchmarks": [
@@ -282370,6 +282370,270 @@ window.BENCHMARK_DATA = {
           {
             "name": "stdlib-mem",
             "value": 888552,
+            "unit": "KB",
+            "extra": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "qvd@andrew.cmu.edu",
+            "name": "Quang Dao",
+            "username": "quangvdao"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "09914aac8bfd62f1af48cbfff49ce2f668c38567",
+          "message": "feat(jolt-dory): parameterize Dory over curve and add BLS12-381 support (#2563)\n\n* feat(jolt-dory): parameterize Dory over curve and add BLS12-381 support\n\nSquash of this branch's own commits, replayed onto main now that the\nBLS12-381 field and curve branches below it are merged:\n\n- chore(temp): patch dory-pcs to BLS12-381 branch (a16z/dory#39)\n- feat(jolt-dory): make Dory PCS generic over BN254 and BLS12-381\n- chore(jolt-dory): sync curve HEAD and enable jolt-transcript/bn254\n- style(jolt-dory): import Sealed cleanly in curve.rs\n- fix(jolt-dory): adapt to #2549 Result routines and address dory-jolt-r1 findings\n- fix(jolt-dory): use direct git dep for dory-pcs and update FS inventory\n\nTwo of the branch's merges of the curve branch (806ca6e9e, 6152baa9a)\ncarried hand conflict resolutions, so the six commits do not replay one by\none; this commit is their combined result. Its tree is the pre-rebase head\n5bdde2a02 with main's later changes merged in, except for\ncrates/jolt-dory/src/routines.rs, which is the branch's version: the\nroutines now live in the per-curve macro in curve.rs, and the next commit\ncarries main's shared G2 table over to it.\n\n* perf(jolt-dory): keep BN254's shared G2 Shamir table in the curve macro\n\nOn main, `JoltG2Routines::fixed_base_vector_scalar_mul` builds one\n256-entry Shamir table for its base and reuses it for every scalar. The\ncurve split moved the routine into `impl_dory_curve!`, where it ran the\none-scalar, many-points kernel once per scalar on both curves, so\nreplaying the split onto main dropped the table.\n\nThe macro now calls `glv_g2::fixed_base_vector_msm_g2`, the G2 counterpart\nof the `glv_g1::fixed_base_vector_msm_g1` hook it already uses, and each\ncurve module supplies it:\n\n- BN254: `glv_four_precompute` once, then `glv_four_scalar_mul` per\n  scalar, as on main.\n- BLS12-381: `glv_four_scalar_mul_online` per scalar, as before this\n  commit.\n\nThe points are identical either way, so proofs do not change.\n\nOther implementations: BLS12-381 is not ported. jolt-crypto's kernel\nalready adds from a joint table of the base's four Frobenius images, at\nmost one addition per doubling, but rebuilds that table for each scalar\n(up to 11 of about 71 additions) and has no variant that shares it across\nscalars. Akita has no counterpart of this routine.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* refactor(jolt-dory): remove the unused value shims next to the Dory aliases\n\nEach BN254 and BLS12-381 alias came with a same-named `const` or\n`const fn`, so that the name still worked as a value the way a unit or\ntuple struct's name does. Nothing uses a name that way: every use outside\nthe crate is in type position, on main and on this branch, and the shims\ndid not bring back tuple-struct patterns (`let DoryCommitment(x) = c`).\nThe two tests only coerced the functions to `fn` pointers.\n\nWithout the constants nothing constructs `DorySchemeOf`, so its marker\nfield is private.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* fix(fuzz): cap input length per target and reject seeds over the cap\n\n`fuzz.py run` passed `-max_len=4096` to every target, and libFuzzer reads\nat most that many bytes of a corpus file. Three of the seeds this branch\nadds for jolt-dory's `deser_commitment` are longer (4,467, 5,253 and\n6,675 bytes), so mutation started from truncated copies and never held a\nvalid verifier setup or BLS12-381 proof.\n\nA target's policy can now set `max-len` (4096 when absent; `--max-len`\nstill overrides it for a run), and `check` rejects a seed or regression\nlonger than its target's cap. `deser_commitment` sets 8192: its seeds then\nload whole, and the edges they cover go from 1,695 to 2,691.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Michael Zhu <mchl.zhu.96@gmail.com>\nCo-authored-by: Claude Fable 5.2 <noreply@anthropic.com>",
+          "timestamp": "2026-12-11T11:24:21-08:00",
+          "tree_id": "6a556ed7844831a5278259c814e6f05f685625eb",
+          "url": "https://github.com/a16z/jolt/commit/09914aac8bfd62f1af48cbfff49ce2f668c38567"
+        },
+        "date": 1797021555672,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "advice-demo-time",
+            "value": 4.5156,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "advice-demo-mem",
+            "value": 889088,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "alloc-time",
+            "value": 1.4604,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "alloc-mem",
+            "value": 463792,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-mem",
+            "value": 464248,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-mem",
+            "value": 464276,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-time",
+            "value": 0.8121,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-mem",
+            "value": 463992,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-mem",
+            "value": 888804,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-time",
+            "value": 1.7795,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-mem",
+            "value": 463848,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-time",
+            "value": 5.2752,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-mem",
+            "value": 463748,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-time",
+            "value": 4.736,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-mem",
+            "value": 131876,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "modinv-time",
+            "value": 1.95,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "modinv-mem",
+            "value": 888320,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-time",
+            "value": 0.6236,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-mem",
+            "value": 463984,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-time",
+            "value": 0.4571,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-mem",
+            "value": 464000,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-time",
+            "value": 25.682,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-mem",
+            "value": 463532,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "random-time",
+            "value": 5.9303,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "random-mem",
+            "value": 463448,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-time",
+            "value": 36.5894,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-mem",
+            "value": 732192,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-time",
+            "value": 17.91,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-mem",
+            "value": 603824,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-time",
+            "value": 73.3224,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-mem",
+            "value": 628784,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-time",
+            "value": 1.8145,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-mem",
+            "value": 463968,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-time",
+            "value": 2.0909,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-mem",
+            "value": 463856,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-time",
+            "value": 17.7466,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-mem",
+            "value": 888256,
             "unit": "KB",
             "extra": ""
           }
