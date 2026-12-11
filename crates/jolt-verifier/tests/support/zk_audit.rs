@@ -6,7 +6,7 @@ use jolt_openings::{
     VerifierAdditivelyHomomorphic, VerifierCommitmentScheme, VerifierZkOpeningScheme,
 };
 use jolt_transcript::{Encoding, FieldTranscript, VerifierInit};
-use jolt_zk::BlindFoldProtocol;
+use jolt_zk::blindfold::BlindFoldProtocol;
 
 use jolt_verifier::{
     preprocessing::JoltVerifierPreprocessing,
