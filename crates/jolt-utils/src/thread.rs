@@ -72,21 +72,6 @@ pub fn par_collect_windows_with_room<V: Copy + Send, E: Send>(
     window: impl Fn(usize) -> Result<V, E> + Send + Sync,
 ) -> Result<Vec<V>, E> {
     let mut out: Vec<V> = Vec::with_capacity(count.saturating_add(room));
-    par_collect_windows_into(&mut out, count, window)?;
-    Ok(out)
-}
-
-/// Overwrites `out` with `count` parallel window results, reusing its
-/// existing allocation whenever `out.capacity() >= count`.
-pub fn par_collect_windows_into<V: Copy + Send, E: Send>(
-    out: &mut Vec<V>,
-    count: usize,
-    window: impl Fn(usize) -> Result<V, E> + Send + Sync,
-) -> Result<(), E> {
-    out.clear();
-    if out.capacity() < count {
-        out.reserve(count);
-    }
     let spare = &mut out.spare_capacity_mut()[..count];
     let error = FirstErrorLatch::new();
     spare
@@ -112,7 +97,7 @@ pub fn par_collect_windows_into<V: Copy + Send, E: Send>(
     // SAFETY: the error latch is empty, so every chunk ran to completion and
     // initialized all `count` slots of the spare capacity above.
     unsafe { out.set_len(count) };
-    Ok(())
+    Ok(out)
 }
 
 /// Concatenate `parts` in order with one parallel copy per part. Rayon's

@@ -42,7 +42,7 @@ mod streaming;
 
 use cycle_groups::CyclePairGroups;
 use std::num::NonZeroU16;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 use std::thread::{Builder, JoinHandle};
 
 use jolt_claims::protocols::jolt::geometry::instruction::{
@@ -76,7 +76,7 @@ use super::constant_suffix::ConstantSuffix;
 use super::lazy_ra::{ChunkIndexSource, LazyFoldedRa, PairedBranchTables};
 use super::streaming::StreamedFoldedRa;
 use super::support::{
-    accumulate_product_grid, collect_par_map_into, map_indices, map_reduce_chunks,
+    accumulate_product_grid, collect_par_map, map_indices, map_reduce_chunks,
     product_grid_scratch_len, repeat_hash, repeats_often, scan_chunk_size, BundleAccess,
     BundleStore, GruenRoundMessage, LowDegreeProductSum, PrefixCycleWeights, RepeatCache,
     RoundProgress, TailFactorProducts,
@@ -238,27 +238,6 @@ impl StreamConsumer for PackRows {
     }
 }
 
-/// Pooling large row buffers avoids faulting their pages again during trace collection.
-const POOLED_INSTRUCTION_ROWS_MIN_CYCLES: usize = 1 << 16;
-
-static SPARE_INSTRUCTION_ROWS: Mutex<Option<Vec<InstructionCycleRow>>> = Mutex::new(None);
-
-fn return_instruction_cycle_rows(rows: Vec<InstructionCycleRow>) {
-    let evicted = if let Ok(mut slot) = SPARE_INSTRUCTION_ROWS.lock() {
-        let replace = slot
-            .as_ref()
-            .is_none_or(|existing| rows.capacity() > existing.capacity());
-        if replace {
-            slot.replace(rows)
-        } else {
-            Some(rows)
-        }
-    } else {
-        Some(rows)
-    };
-    drop(evicted);
-}
-
 impl InstructionCycleRow {
     pub(crate) fn collect<F: JoltField>(
         witness: &dyn JoltWitnessPlane<F>,
@@ -285,19 +264,7 @@ impl InstructionCycleRow {
             .constant_suffix_start(cycles)?
             .saturating_add(1)
             .min(cycles);
-        let pool = cycles >= POOLED_INSTRUCTION_ROWS_MIN_CYCLES;
-        let mut rows = if pool {
-            let taken = SPARE_INSTRUCTION_ROWS
-                .lock()
-                .ok()
-                .and_then(|mut slot| slot.take());
-            taken
-                .filter(|rows| rows.capacity() >= retained)
-                .unwrap_or_else(|| Vec::with_capacity(cycles))
-        } else {
-            Vec::with_capacity(retained)
-        };
-        collect_par_map_into(access, retained, &mut rows, |row: WideInstructionRow| {
+        let rows = collect_par_map(access, retained, |row: WideInstructionRow| {
             Self::new(
                 row.lookup_index.0,
                 row.table_index.0,
@@ -308,15 +275,7 @@ impl InstructionCycleRow {
                 row.fused_inc,
             )
         })?;
-        if pool {
-            Ok(ConstantSuffix::new_pooled(
-                rows,
-                cycles,
-                return_instruction_cycle_rows,
-            ))
-        } else {
-            Ok(ConstantSuffix::new(rows, cycles))
-        }
+        Ok(ConstantSuffix::new(rows, cycles))
     }
 }
 
