@@ -10,7 +10,7 @@ use akita_prover::{prove_masked_prefix, FoldResponseError, ResidualOpening, Secr
 use akita_transcript::TranscriptSponge;
 use akita_types::{OpeningClaims, PolynomialGroupClaims};
 use akita_zk::{
-    backend::{AkitaZkProveTimingsNs, AkitaZkResidualCommitment, AkitaZkResidualWitness},
+    backend::{AkitaZkProveTimingsNs, ResidualCommitment, ResidualWitness},
     completion::{
         AkitaCompletionCommitment, AkitaCompletionHint, AkitaCompletionProof,
         AkitaCompletionProver, AkitaCompletionVerifier, CompletionAux2, CompletionPcsProver,
@@ -55,7 +55,7 @@ pub type AkitaZkProverPads = CommittedPads<AkitaField, AkitaPadOpening>;
 /// Prover state at the cut, including the private auxiliary values to mask.
 pub struct AkitaZkProverPrefix {
     residual: ResidualOpening<AkitaField, AkitaField>,
-    commitment: AkitaZkResidualCommitment<AkitaField>,
+    commitment: ResidualCommitment<AkitaField>,
     auxiliary: SecretFieldVec<AkitaField>,
 }
 
@@ -101,7 +101,7 @@ impl AkitaZkShape {
             || polynomials.iter().any(|poly| poly.num_vars() != num_vars)
         {
             return Err(ZkError::InvalidRelation {
-                reason: "witness polynomials disagree with the Whiteout group shape",
+                reason: "witness polynomials disagree with the Akita ZK group shape",
             });
         }
         let output = with_backend_pool(|| {
@@ -127,7 +127,7 @@ impl AkitaZkShape {
                                     .map_err(backend_error)?
                                     .ok_or(ZkError::InvalidRelation {
                                     reason:
-                                        "Whiteout trace group requires row-major one-hot columns",
+                                        "Akita ZK trace group requires row-major one-hot columns",
                                 })
                             })
                             .collect::<Result<Vec<_>, _>>()?;
@@ -211,7 +211,7 @@ impl AkitaZkShape {
                     .and_then(|bits| 1usize.checked_shl(bits))
         {
             return Err(ZkError::InvalidRelation {
-                reason: "invalid Whiteout trace source shape",
+                reason: "invalid Akita ZK trace source shape",
             });
         }
         let output = with_backend_pool(|| {
@@ -286,14 +286,14 @@ impl AkitaZkShape {
         transcript: &mut AkitaProverTranscript,
     ) -> Result<AkitaZkProverPrefix, ZkError> {
         let tail = self.tail(pads.layout())?;
-        let anchor = tail.anchor_setup().ok_or(ZkError::InvalidLayout {
-            reason: "Akita ZK masked opening requires a residual anchor",
+        let residual_setup = tail.residual_setup().ok_or(ZkError::InvalidLayout {
+            reason: "Akita ZK masked opening requires a residual commitment setup",
         })?;
-        let compressor = PreparedCompression(anchor.u_a_compression());
+        let compressor = PreparedCompression(residual_setup.u_res_compression());
         self.verifier.validate_groups(&groups)?;
         if groups.len() != hints.len() {
             return Err(ZkError::InvalidRelation {
-                reason: "wrong number of Whiteout hints",
+                reason: "wrong number of Akita ZK hints",
             });
         }
         let mut claims = Vec::with_capacity(groups.len());
@@ -302,11 +302,11 @@ impl AkitaZkShape {
         for (group, hint) in groups.into_iter().zip(hints) {
             if group.commitment != hint.commitment {
                 return Err(ZkError::InvalidRelation {
-                    reason: "Whiteout hint differs from its public commitment",
+                    reason: "Akita ZK hint differs from its public commitment",
                 });
             }
             let (commitment, handle) = hint.backend.ok_or(ZkError::InvalidRelation {
-                reason: "Whiteout hint has no backend source",
+                reason: "Akita ZK hint has no backend source",
             })?;
             let evaluations = group
                 .evaluations
@@ -354,7 +354,7 @@ impl AkitaZkShape {
     }
 
     /// Finish the opening over the rows the caller assembled from a prefix
-    /// replay and any Jolt checks. Sends the structured Whiteout proof as
+    /// replay and any Jolt checks. Sends the structured Akita ZK proof as
     /// one framed message in the live NARG.
     pub fn prove_tail<R: RngCore + CryptoRng + Send>(
         &self,
@@ -365,7 +365,7 @@ impl AkitaZkShape {
         rng: &mut R,
     ) -> Result<(AkitaZkProof, AkitaZkProveTimingsNs), ZkError> {
         let tail = self.tail(pads.layout())?;
-        let witness = AkitaZkResidualWitness::from_residual_opening(prefix.residual);
+        let witness = ResidualWitness::from_residual_opening(prefix.residual);
         // The structured proof carries the tail's messages. Replay them on
         // a subtranscript bound to the prefix before absorbing the frame.
         let bridge = transcript.verifier_message::<[u8; 32]>();
@@ -376,8 +376,8 @@ impl AkitaZkShape {
                 &tail,
                 relation,
                 pads,
-                &prefix.commitment,
-                &witness,
+                Some(&prefix.commitment),
+                Some(&witness),
                 &mut tail_transcript,
                 rng,
             )
@@ -387,14 +387,14 @@ impl AkitaZkShape {
         cleanup.map_err(backend_error)?;
         if !tail_transcript.narg_string().is_empty() {
             return Err(ZkError::InvalidRelation {
-                reason: "Whiteout tail wrote unframed proof bytes",
+                reason: "Akita ZK tail wrote unframed proof bytes",
             });
         }
         let bytes = bincode::serde::encode_to_vec(&proof, bincode::config::standard())
             .map_err(backend_error)?;
         if bytes.len() > MAX_TAIL_BYTES {
             return Err(ZkError::InvalidRelation {
-                reason: "Whiteout tail exceeds its wire limit",
+                reason: "Akita ZK tail exceeds its wire limit",
             });
         }
         transcript.send(&BytesMsg(bytes));

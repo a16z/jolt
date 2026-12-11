@@ -15,7 +15,7 @@ use akita_types::AkitaSetupDescriptor;
 use akita_verifier::AkitaVerifier;
 use akita_zk_common::{
     completion::{AkitaCompletionCommitment, AkitaCompletionProof, CompletionPcsVerifier},
-    AkitaZkSetup, CompletionAux2, CompletionZ31, Q128Profile, ResidualAnchorSetup,
+    AkitaZkSetup, CompletionAux2, CompletionZ31, Q128Profile, ResidualCommitmentSetup,
     TwoLevelBinaryCompression, ZkTailManifestEntry,
 };
 use akita_zk_verifier::AkitaCompletionVerifier;
@@ -274,12 +274,12 @@ impl AkitaZkVerifierShape {
             plan.verifier.setup().clone()
         ));
         let entry = artifacts.tail((opening_digest, pad_layout_digest(layout)))?;
-        let anchor = ResidualAnchorSetup::new(
+        let residual = ResidualCommitmentSetup::new(
             self.geometry.clone(),
             Arc::clone(setup.expanded()),
             self.witness_len,
         )?;
-        let plan = TailPlan::new(&anchor, layout, opening_digest)?;
+        let plan = TailPlan::new(&residual, layout, opening_digest)?;
         if plan.entry != *entry {
             return Err(AkitaError::InvalidSetup(
                 "Akita ZK tail parameters differ from the manifest".into(),
@@ -296,7 +296,7 @@ impl AkitaZkVerifierShape {
         )?;
         AkitaZkSetup::<Q128Profile, _>::new(
             plan.pad_setup,
-            Some(anchor),
+            Some(residual),
             plan.sigma,
             AkitaCompletionVerifier::new(Arc::new(verifier)),
         )

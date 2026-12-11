@@ -22,7 +22,7 @@ pub(super) fn decode(
     io: &JoltDevice,
 ) -> Frames {
     let context = AkitaZkContext::new(&preprocessing.verifier, &proof.statement, io, None)
-        .expect("Whiteout context");
+        .expect("Akita ZK context");
     let prover_shape = setup
         .prepare_shape(&context.groups.shape())
         .expect("Akita ZK shape");
@@ -56,7 +56,7 @@ pub(super) fn decode(
     transcript.check_eof().expect("tail is the last frame");
     let (tail, used) =
         bincode::serde::decode_from_slice(bytes.as_slice(), bincode::config::standard())
-            .expect("decode Whiteout tail");
+            .expect("decode Akita ZK tail");
     assert_eq!(used, bytes.as_slice().len());
     let mut tail_frame = Vec::new();
     bytes.write_narg(&mut tail_frame);
@@ -73,7 +73,7 @@ impl Frames {
         type Tamper = (&'static str, fn(&mut AkitaZkProof));
         let cases: [Tamper; 6] = [
             ("Sigma commitment", |proof| {
-                proof.sigma.cm_t_d[0] += AkitaField::one();
+                proof.sigma.cm_t_fm[0] += AkitaField::one();
             }),
             ("projection response", |proof| {
                 proof.completion.packed_projection[0] ^= 1;
@@ -123,7 +123,7 @@ pub(super) fn staged_advice_slot(
     io: &JoltDevice,
 ) -> usize {
     let context = AkitaZkContext::new(&preprocessing.verifier, &proof.statement, io, None)
-        .expect("Whiteout context");
+        .expect("Akita ZK context");
     let prover_shape = setup
         .prepare_shape(&context.groups.shape())
         .expect("Akita ZK shape");

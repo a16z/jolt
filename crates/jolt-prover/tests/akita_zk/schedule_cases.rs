@@ -126,7 +126,7 @@ fn collect(
     }
     let setup = AkitaZkSetup::new_on_demand(
         group.into(),
-        AkitaZkConfig::new(cut, 7, alpha, 256).expect("Whiteout configuration"),
+        AkitaZkConfig::new(cut, 7, alpha, 256).expect("Akita ZK configuration"),
     )
     .expect("offline setup");
     let verifier = if committed {

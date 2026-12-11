@@ -101,7 +101,7 @@ preprocessing. The verifier does not impose the packaged fixtures' geometry.
 `jolt-fp128-zk-mode.akzm` from `JOLT_AKITA_SCHEDULE_DIR` or this directory.
 Keep `jolt-fp128-zk-setup-prefixes.akp` with those files. The verifier reads
 the setup-prefix commitments for the selected opening row from this file.
-The `AKZKMD01` manifest binds the catalogs, the setup-prefix file, the public
+The `AKZKMD02` manifest binds the catalogs, the setup-prefix file, the public
 matrix seed, and the tail parameters for each admitted opening row and pad layout.
 
 The prover caches prepared tails by pad layout. Set

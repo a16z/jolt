@@ -303,7 +303,7 @@ fn measure(name: &str) {
                 &io,
                 &mut OsRng,
             )
-            .expect("benchmark Whiteout prove")
+            .expect("benchmark Akita ZK prove")
         }
         #[cfg(not(feature = "zk"))]
         prove_clear(&witness, &prep, &config, &io)
@@ -394,7 +394,7 @@ fn measure(name: &str) {
                     ("tail_projection", tail.projection),
                     ("tail_product_sumcheck", tail.product_sumcheck),
                     ("tail_fused_sumcheck", tail.fused_sumcheck),
-                    ("tail_side_scan", tail.side_scan),
+                    ("tail_matrix_scan", tail.matrix_scan),
                     ("tail_pad_adjoint", tail.pad_adjoint_eval),
                     ("tail_completion_opening", tail.completion_opening),
                 ]

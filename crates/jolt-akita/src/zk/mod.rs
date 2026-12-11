@@ -1,4 +1,4 @@
-//! Akita's masked opening and Whiteout response proof in Jolt's NARG.
+//! Akita's masked opening and residual response proof in Jolt's NARG.
 
 use jolt_zk::masking::{ErasedSource, ZkError};
 

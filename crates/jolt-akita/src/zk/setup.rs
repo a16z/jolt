@@ -16,7 +16,7 @@ use akita_params::{
 use akita_pcs::{AkitaError, CpuBackend};
 use akita_planner::{find_zk_schedule, find_zk_schedule_offloading_the_root_for_test};
 use akita_zk::{
-    AkitaZkSetup as BackendZkSetup, Q128Profile, ResidualAnchorSetup, ZkTailManifestEntry,
+    AkitaZkSetup as BackendZkSetup, Q128Profile, ResidualCommitmentSetup, ZkTailManifestEntry,
 };
 use jolt_akita_verifier::zk::{
     config::{producer_config, Zk, CHUNKING},
@@ -79,7 +79,7 @@ impl AkitaZkSetup {
     ) -> Result<Self, ZkError> {
         if !matches!(config.residual_ring_dimension(), 256 | 512) {
             return Err(ZkError::InvalidLayout {
-                reason: "Jolt Whiteout requires a residual ring dimension of 256 or 512",
+                reason: "Jolt Akita ZK requires a residual ring dimension of 256 or 512",
             });
         }
         Ok(Self {
@@ -204,7 +204,7 @@ impl AkitaZkShape {
         if layout.auxiliary.start > layout.auxiliary.end || layout.auxiliary.end != layout.num_pads
         {
             return Err(ZkError::InvalidLayout {
-                reason: "Whiteout auxiliary pads must end the pad schedule",
+                reason: "Akita ZK auxiliary pads must end the pad schedule",
             });
         }
         let mut tails = self.tails.lock().map_err(|_| poisoned_setup())?;
@@ -260,7 +260,7 @@ impl AkitaZkShape {
         layout: &PadLayout,
     ) -> Result<(TailSetup, ZkTailManifestEntry), AkitaError> {
         let expanded = with_opening!(&self.opening, |opening| opening.pcs.expanded.clone());
-        let anchor = ResidualAnchorSetup::new(
+        let residual = ResidualCommitmentSetup::new(
             self.geometry.clone(),
             Arc::clone(&expanded.expanded),
             self.witness_len,
@@ -270,7 +270,7 @@ impl AkitaZkShape {
             pad_setup,
             sigma,
             entry,
-        } = TailPlan::new(&anchor, layout, row_digest)?;
+        } = TailPlan::new(&residual, layout, row_digest)?;
         if let Some(artifacts) = &self.artifacts {
             if artifacts.tail(entry.tail_key())? != &entry {
                 return Err(AkitaError::InvalidSetup(
@@ -285,7 +285,7 @@ impl AkitaZkShape {
             self.artifacts.as_deref(),
         )?;
         Ok((
-            TailSetup::new(pad_setup, Some(anchor), sigma, completion)?,
+            TailSetup::new(pad_setup, Some(residual), sigma, completion)?,
             entry,
         ))
     }
@@ -293,7 +293,7 @@ impl AkitaZkShape {
 
 pub(super) fn poisoned_setup() -> ZkError {
     ZkError::InvalidLayout {
-        reason: "Whiteout setup cache lock is poisoned",
+        reason: "Akita ZK setup cache lock is poisoned",
     }
 }
 
@@ -348,7 +348,7 @@ fn resolve_opening<Cfg: CommitmentConfig<Field = AkitaField, ExtField = AkitaFie
     let witness_len = schedule
         .recursive_folds
         .get(geometry.config.cut_level() as usize - 1)
-        .ok_or_else(|| AkitaError::InvalidSetup("missing Whiteout cut fold".into()))?
+        .ok_or_else(|| AkitaError::InvalidSetup("missing Akita ZK cut fold".into()))?
         .output_witness_len;
     let selection = row.selection();
     let mut max_vars = key

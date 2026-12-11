@@ -1,8 +1,8 @@
-//! Whiteout verification requires a checked transcript.
+//! Akita ZK verification requires a checked transcript.
 //!
 //! ```compile_fail,E0277
 //! use akita_zk::{
-//!     backend::{AkitaZkBackend, AkitaZkResidualCommitment, AkitaZkSetup},
+//!     backend::{AkitaZkBackend, AkitaZkSetup, ResidualCommitment},
 //!     completion::{AkitaCompletionVerifier, CompletionAux2},
 //!     pad_commit::AkitaZkPadCommitment,
 //!     Q128Profile,
@@ -16,7 +16,7 @@
 //!     setup: &AkitaZkSetup<Q128Profile, Pcs>,
 //!     relation: &ResidualRelation<F>,
 //!     session: &FinishedMaskedSession<AkitaZkPadCommitment<F>>,
-//!     claim: &AkitaZkResidualCommitment<F>,
+//!     claim: &Option<ResidualCommitment<F>>,
 //!     proof: &AkitaZkProof,
 //!     transcript: &mut ShapeTranscript<Keccak>,
 //! ) {

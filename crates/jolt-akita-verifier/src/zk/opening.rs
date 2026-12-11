@@ -10,10 +10,10 @@ use akita_types::{
 };
 use akita_verifier::MaskedPrefix;
 use akita_zk_common::{
-    backend::{AkitaZkProof as BackendProof, AkitaZkResidualCommitment, ProfileSetup},
+    backend::{AkitaZkProof as BackendProof, ProfileSetup},
     completion::{AkitaCompletionCommitment, AkitaCompletionProof, CompletionPcsVerifier},
     pad_commit::{AkitaZkPadCommitment, PadCommitmentSetup},
-    AkitaZkProfile, Q128Profile,
+    AkitaZkProfile, Q128Profile, ResidualCommitment,
 };
 use akita_zk_verifier::{
     receive_pad_payload, residual_commitment_from_claim, AkitaZkVerifierBackend,
@@ -56,7 +56,7 @@ pub(super) trait TailVerifier: Send + Sync {
         &self,
         relation: &ResidualRelation<AkitaField>,
         commitment: &AkitaZkPadCommitment<AkitaField>,
-        residual: &AkitaZkResidualCommitment<AkitaField>,
+        residual: Option<&ResidualCommitment<AkitaField>>,
         proof: &AkitaZkProof,
         transcript: &mut VerifierState<'_, TranscriptSponge>,
     ) -> Result<(), ZkError>;
@@ -71,6 +71,7 @@ impl<Pcs> TailVerifier
         { Q128Profile::COMPRESSION_D1 },
         { Q128Profile::COMPRESSION_D2 },
         { Q128Profile::CRT_NUM_PRIMES },
+        { Q128Profile::FIRST_MSG_SLICES },
     >
 where
     Pcs: CompletionPcsVerifier<
@@ -88,7 +89,7 @@ where
         &self,
         relation: &ResidualRelation<AkitaField>,
         commitment: &AkitaZkPadCommitment<AkitaField>,
-        residual: &AkitaZkResidualCommitment<AkitaField>,
+        residual: Option<&ResidualCommitment<AkitaField>>,
         proof: &AkitaZkProof,
         transcript: &mut VerifierState<'_, TranscriptSponge>,
     ) -> Result<(), ZkError> {
@@ -116,7 +117,7 @@ impl AkitaZkOpening {
         pads: &mut CommittedPadsView<P>,
         transcript: &mut VerifierState<'_, TranscriptSponge>,
         proved_stage2: &[Stage2OracleWeights<AkitaField>],
-        residual: &AkitaZkResidualCommitment<AkitaField>,
+        residual: &ResidualCommitment<AkitaField>,
     ) -> Result<MaskedPrefix<AkitaField, AkitaField>, ZkError> {
         if proved_stage2.is_empty() {
             return Err(ZkError::InvalidRelation {
@@ -299,7 +300,7 @@ impl MaskedGroupOpening<AkitaField> for AkitaZkOpening {
     ) -> Result<(), ZkError> {
         if masked_auxiliary.len() > relation.layout.auxiliary.len() {
             return Err(ZkError::InvalidLayout {
-                reason: "Whiteout auxiliary block exceeds the relation's auxiliary range",
+                reason: "Akita ZK auxiliary block exceeds the relation's auxiliary range",
             });
         }
         let slots = PadSlots {
@@ -319,7 +320,7 @@ impl MaskedGroupOpening<AkitaField> for AkitaZkOpening {
         let layout = session.pads().layout();
         if &relation.layout != layout || prefix.layout() != layout {
             return Err(ZkError::InvalidLayout {
-                reason: "Whiteout relation, prefix and committed pads require the same layout",
+                reason: "Akita ZK relation, prefix and committed pads require the same layout",
             });
         }
         let tail = shape.tail(layout)?;
@@ -343,7 +344,7 @@ impl MaskedGroupOpening<AkitaField> for AkitaZkOpening {
             tail.verify(
                 relation,
                 &commitment,
-                &residual,
+                Some(&residual),
                 &proof,
                 &mut tail_transcript,
             )
@@ -412,7 +413,7 @@ impl AkitaZkVerifierShape {
         }
         if index != self.groups.precommitted.len() {
             return Err(ZkError::InvalidRelation {
-                reason: "Whiteout group index is out of range",
+                reason: "Akita ZK group index is out of range",
             });
         }
         let (flavor, k) = match self.final_group {
@@ -430,7 +431,7 @@ impl AkitaZkVerifierShape {
     pub fn validate_groups(&self, groups: &[GroupClaim]) -> Result<(), ZkError> {
         if groups.len().checked_sub(1) != Some(self.groups.precommitted.len()) {
             return Err(ZkError::InvalidRelation {
-                reason: "wrong Whiteout group count",
+                reason: "wrong Akita ZK group count",
             });
         }
         for (index, claim) in groups.iter().enumerate() {
@@ -444,7 +445,7 @@ impl AkitaZkVerifierShape {
                 || claim.evaluations.len() != layout.num_polynomials()
             {
                 return Err(ZkError::InvalidRelation {
-                    reason: "commitment or claim metadata disagrees with the Whiteout shape",
+                    reason: "commitment or claim metadata disagrees with the Akita ZK shape",
                 });
             }
         }
@@ -462,7 +463,7 @@ impl<Cfg: CommitmentConfig<Field = AkitaField, ExtField = AkitaField>> PlannedOp
         ) -> Result<R, ZkError>,
     ) -> Result<R, ZkError> {
         let final_group = groups.pop().ok_or(ZkError::InvalidRelation {
-            reason: "missing final Whiteout group",
+            reason: "missing final Akita ZK group",
         })?;
         let precommitted = groups
             .iter()
