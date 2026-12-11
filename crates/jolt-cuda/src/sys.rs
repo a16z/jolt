@@ -20,8 +20,8 @@
 //! that makes it sound. Device memory is opaque to the host, so a device
 //! address never becomes a host reference; host memory the device reads or
 //! writes is either borrowed for a call that returns only after the copy
-//! completes, or pinned memory that tracks its copy in flight
-//! ([`memory`]).
+//! completes, or pinned memory that tracks the copies that may still read
+//! it ([`memory`], which also says what a failed wait relies on).
 
 #![expect(unsafe_code, reason = "the CUDA driver API is a C interface")]
 

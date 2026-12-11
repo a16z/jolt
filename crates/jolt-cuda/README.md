@@ -17,9 +17,12 @@ targets without dynamic loading, such as `wasm32`, are not supported.
 ## Requirements
 
 - Linux with the NVIDIA driver installed, which provides `libcuda.so.1`.
+- A driver of CUDA 11.2 or later, the first to export the stream-ordered
+  memory-pool entry points. An older driver fails to load, with
+  `Unavailable`.
 - A device that supports stream-ordered memory pools
-  (`CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED`, driver 11.2 or later);
-  `Context::new` refuses any other with `Unavailable`.
+  (`CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED`); `Context::new` refuses any
+  other with `Unavailable`.
 - No CUDA toolkit, to build or to run.
 
 `cargo run -p jolt-cuda --example cuda_probe` prints each device's descriptor:
@@ -51,11 +54,16 @@ on one lane, which owns it:
   fails leaks the memory and logs the error; it never panics.
 
 Copies between a buffer and a host slice (`copy_in`, `copy_out`) return once
-they have completed, so a borrowed slice is never touched afterwards. The
+they have completed, so a borrowed slice is never touched afterwards. If
+waiting for the copy fails, the call returns the error; that the driver then
+leaves the slice alone is undocumented behaviour the crate relies on. The
 slice may be pageable memory or a `PinnedBuffer`, page-locked host memory that
 the device copies at its DMA rate. `copy_in_staged` copies a pageable slice
 through the two page-locked halves of a `Staging`: while one half's copy runs,
-the host fills the other, waiting first for the copy that last read it.
+the host fills the other, waiting first for the copy that last read it. If a
+staged copy can be neither followed by an event nor waited for, the `Staging`
+is abandoned: every later upload through it fails with `StagingAbandoned`, and
+dropping it leaks its halves.
 Uploads need `T: NoUninit` and downloads `T: Pod` (`bytemuck`); checked
 readback of field elements, whose bytes may not be canonical, comes with the
 field layer. `copy_from` copies between two buffers on the device.
@@ -88,7 +96,7 @@ driver's name for it.
 |---|---|---|
 | `Unavailable` | no driver, no device, a device without memory pools, or a device that cannot be used now | use a CPU backend |
 | `Transient` | a refusal that leaves the context usable, such as `CUDA_ERROR_OUT_OF_MEMORY` | fail the proof; prove again on the GPU or the CPU |
-| `Fault` | an illegal address, a launch failure or timeout, an uncorrectable ECC error, a call that broke the runtime's contract (a `Violation`), or any other status | fail the proof; prove again on the CPU |
+| `Fault` | an illegal address, a launch failure or timeout, an uncorrectable ECC error, a call that broke the runtime's contract (a `Violation`), unusable page-locked memory from the driver, an abandoned `Staging`, or any other status | fail the proof; prove again on the CPU |
 
 The runtime classifies; it never falls back or retries on its own.
 

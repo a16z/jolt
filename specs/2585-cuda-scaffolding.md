@@ -557,6 +557,7 @@ S1 and A1 can proceed in parallel. After A2, the A3 → A4 chain and A5 proceed 
   - the compile-fail fixture (a definition whose parameters disagree with its declaration) fails in the CUDA lane, and so does a driver-table entry whose signature disagrees with `cuda.h`;
   - editing an included header rebuilds its dependents, adding a `.cu` file builds it, and changing only `JOLT_CUDA_ARCHS` rebuilds the fatbin;
   - a missing symbol surfaces as `Setup` from `Module::load`;
+  - a `gpu::` test shows that `Fence::wait` returns only after the work its lane enqueued before the fence, through a test kernel whose output the host reads without synchronizing the lane (A2 enqueues no such work);
   - `launch_latency` reports launch-plus-sync latency on a GPU.
 
 **A4 — Device field arithmetic and warp primitives.**

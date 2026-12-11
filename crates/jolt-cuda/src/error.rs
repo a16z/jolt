@@ -23,8 +23,9 @@ pub enum ErrorClass {
     Transient,
     /// The device or the work failed: an illegal or misaligned address, a
     /// launch failure or timeout, an uncorrectable ECC error, a call that
-    /// broke the runtime's contract, or any status this crate does not
-    /// single out. Fail the proof, and never retry it on the device
+    /// broke the runtime's contract, page-locked memory the driver returned
+    /// unusable, a staging a failed wait abandoned, or any status this crate
+    /// does not single out. Fail the proof, and never retry it on the device
     /// silently; it may be proved again on the CPU.
     Fault,
 }
@@ -118,6 +119,12 @@ pub enum CudaError {
     /// aligned for the element type.
     #[error("cuMemHostAlloc returned address {address:#x}, which is null or not aligned to {align} bytes")]
     UnusablePinnedMemory { address: usize, align: usize },
+
+    /// A staged copy was enqueued, but recording an event after it and
+    /// waiting for its lane both failed, so the device may still read the
+    /// [`Staging`](crate::Staging). It is never written or freed again.
+    #[error("a staged copy could not be waited for, so its staging is abandoned")]
+    StagingAbandoned,
 }
 
 /// How a call broke the runtime's contract. Each is a bug in the caller,
@@ -154,7 +161,9 @@ impl CudaError {
             | Self::ComputeModeProhibited { .. }
             | Self::NoMemoryPools { .. } => ErrorClass::Unavailable,
             Self::Init { status } | Self::Driver { status, .. } => status.class(),
-            Self::Contract { .. } | Self::UnusablePinnedMemory { .. } => ErrorClass::Fault,
+            Self::Contract { .. } | Self::UnusablePinnedMemory { .. } | Self::StagingAbandoned => {
+                ErrorClass::Fault
+            }
         }
     }
 }
@@ -216,8 +225,9 @@ mod tests {
         }
     }
 
-    /// A device without memory pools cannot be used, and a broken contract
-    /// or unusable pinned memory is a fault, per the error model.
+    /// A device without memory pools cannot be used, and a broken contract,
+    /// unusable pinned memory or an abandoned staging is a fault, per the
+    /// error model.
     #[test]
     fn runtime_errors_have_the_specified_class() {
         let errors = [
@@ -242,6 +252,7 @@ mod tests {
                 },
                 ErrorClass::Fault,
             ),
+            (CudaError::StagingAbandoned, ErrorClass::Fault),
         ];
         for (error, class) in errors {
             assert_eq!(error.class(), class, "{error}");

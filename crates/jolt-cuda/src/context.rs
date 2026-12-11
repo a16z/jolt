@@ -41,8 +41,7 @@ pub struct ContextOptions {
     pub debug_poison: bool,
 }
 
-/// The state a context's buffers share with it. The streams are declared
-/// before `raw`, so they are destroyed before the context.
+/// The state a context's buffers share with it.
 pub(crate) struct ContextInner {
     compute: RawStream,
     transfer: RawStream,

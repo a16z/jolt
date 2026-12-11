@@ -39,7 +39,6 @@ impl<'a> Stream<'a> {
     pub fn record(self) -> Result<Fence, CudaError> {
         Ok(Fence {
             event: self.raw().record()?,
-            lane: self.lane,
         })
     }
 
@@ -54,15 +53,9 @@ impl<'a> Stream<'a> {
 /// wait on it, and it keeps the context's driver state alive until it drops.
 pub struct Fence {
     event: RawEvent,
-    lane: Lane,
 }
 
 impl Fence {
-    /// The lane the fence was recorded on.
-    pub fn lane(&self) -> Lane {
-        self.lane
-    }
-
     /// Blocks the calling thread until every operation enqueued on the
     /// fence's lane before it has completed.
     pub fn wait(&self) -> Result<(), CudaError> {

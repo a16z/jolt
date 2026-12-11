@@ -93,8 +93,12 @@ fn pageable_copies_round_trip() {
     }
 }
 
+/// Copies with page-locked memory, which the device reads and writes
+/// directly, return only once they have completed. Each starts behind
+/// [`occupy`], so the source is overwritten, and the destination read, while
+/// a copy that returned early would still be queued.
 #[test]
-fn pinned_copies_round_trip() {
+fn pinned_copies_complete_before_returning() {
     let context = context(&ContextOptions::default());
     let stream = context.stream(Lane::Transfer);
     let values = values(LEN, 2);
@@ -103,8 +107,11 @@ fn pinned_copies_round_trip() {
     source.copy_from_slice(&values);
 
     let mut buffer = DeviceBuffer::<u64>::alloc(stream, LEN).unwrap();
+    let _busy = occupy(&context, Lane::Transfer);
     buffer.copy_in(stream, 0, &source).unwrap();
+    source.fill(0);
     let mut destination = PinnedBuffer::<u64>::zeroed(&context, LEN).unwrap();
+    let _busy_again = occupy(&context, Lane::Transfer);
     buffer.copy_out(stream, 0, &mut destination).unwrap();
     assert_same(&destination, &values, "pinned destination");
 }
@@ -124,8 +131,8 @@ fn device_copies_round_trip() {
 /// Sources shorter than a stage, one byte either side of whole stages, and
 /// many stages with a remainder, written at an offset that leaves the stage
 /// boundaries unaligned with the buffer's. Each staged copy starts behind
-/// [`occupy`], so the host comes back to each half while the copy that last
-/// read it is still queued.
+/// [`occupy`], so from the third stage on the host comes back to a half
+/// while the copy that last read it is still queued.
 #[test]
 fn staged_copies_round_trip_at_lengths_off_the_stage() {
     const STAGE: usize = 4096;
@@ -133,7 +140,6 @@ fn staged_copies_round_trip_at_lengths_off_the_stage() {
     let context = context(&ContextOptions::default());
     let stream = context.stream(Lane::Transfer);
     let mut staging = Staging::new(&context, NonZeroUsize::new(STAGE).unwrap()).unwrap();
-    assert_eq!(staging.stage_bytes().get(), STAGE);
     for len in [
         0,
         1,
@@ -212,9 +218,9 @@ fn transfer_overwrite_after_a_handoff_waits_for_a_queued_read() {
     assert_same(&read(&copy, &context), &first, "queued read");
 }
 
-/// A buffer dropped right after a handoff is freed on its new lane after
-/// the old lane's queued read. A new allocation on that lane gets the freed
-/// bytes, and overwriting them leaves the read's result intact.
+/// A buffer dropped right after a handoff is freed after the old lane's
+/// queued read: a new allocation on the new lane gets the freed bytes, and
+/// overwriting them leaves the read's result intact.
 #[test]
 fn drop_after_a_handoff_frees_after_a_queued_read() {
     let context = context(&ContextOptions::default());
@@ -238,6 +244,31 @@ fn drop_after_a_handoff_frees_after_a_queued_read() {
         "the allocation reuses the freed bytes",
     );
     reused.copy_in(transfer, 0, &values(LEN, 8)).unwrap();
+    assert_same(&read(&copy, &context), &first, "queued read");
+}
+
+/// A dropped buffer is freed on the lane that owns it, after that lane's
+/// queued read. Freed on the other lane instead, its bytes would go at once
+/// to that lane's next allocation, whose overwrite would change the read's
+/// result.
+#[test]
+fn drop_frees_on_the_owning_lane_after_its_queued_read() {
+    let context = context(&ContextOptions::default());
+    let (compute, transfer) = (
+        context.stream(Lane::Compute),
+        context.stream(Lane::Transfer),
+    );
+    let first = values(LEN, 15);
+    let mut source = DeviceBuffer::<u64>::alloc(compute, LEN).unwrap();
+    source.copy_in(compute, 0, &first).unwrap();
+    source.hand_to(Lane::Transfer).unwrap();
+    let _busy = occupy(&context, Lane::Transfer);
+    let mut copy = DeviceBuffer::<u64>::alloc(transfer, LEN).unwrap();
+    copy.copy_from(transfer, &source).unwrap();
+
+    drop(source);
+    let mut reused = DeviceBuffer::<u64>::alloc(compute, LEN).unwrap();
+    reused.copy_in(compute, 0, &values(LEN, 16)).unwrap();
     assert_same(&read(&copy, &context), &first, "queued read");
 }
 
@@ -294,6 +325,7 @@ fn a_use_off_the_owning_lane_is_a_fault_and_enqueues_nothing() {
 
     assert_eq!(context.transfers(), tally);
     assert_same(&read(&buffer, &context), &first, "buffer");
+    assert_same(&host, &vec![0; LEN], "host destination");
 }
 
 /// Copies past a buffer's end, and device copies between buffers of
@@ -308,6 +340,7 @@ fn copies_out_of_range_are_faults_and_enqueue_nothing() {
     let shorter = DeviceBuffer::<u64>::alloc(stream, LEN - 1).unwrap();
     let mut staging = Staging::new(&context, NonZeroUsize::new(4096).unwrap()).unwrap();
     let tail = values(2, 12);
+    let mut host = [0; 2];
 
     let past_end = Violation::OutOfBounds {
         offset: (LEN - 1) * 8,
@@ -315,12 +348,18 @@ fn copies_out_of_range_are_faults_and_enqueue_nothing() {
         capacity: LEN * 8,
     };
     assert_eq!(violation(buffer.copy_in(stream, LEN - 1, &tail)), past_end);
+    // Two stages, of which only the second runs past the end, so the
+    // first would be copied if the range were checked stage by stage.
     assert_eq!(
-        violation(buffer.copy_in_staged(stream, LEN - 1, &tail, &mut staging)),
-        past_end
+        violation(buffer.copy_in_staged(stream, LEN - 600, &values(1000, 13), &mut staging)),
+        Violation::OutOfBounds {
+            offset: (LEN - 600) * 8,
+            len: 8000,
+            capacity: LEN * 8,
+        }
     );
     assert_eq!(
-        violation(buffer.copy_out(stream, LEN - 1, &mut [0; 2])),
+        violation(buffer.copy_out(stream, LEN - 1, &mut host)),
         past_end
     );
     assert_eq!(
@@ -338,6 +377,7 @@ fn copies_out_of_range_are_faults_and_enqueue_nothing() {
         }
     );
     assert_same(&read(&buffer, &context), &first, "buffer");
+    assert_eq!(host, [0; 2], "host destination");
 }
 
 #[test]
@@ -391,6 +431,5 @@ fn a_fence_outlives_its_context_and_crosses_threads() {
         let _busy = occupy(&context, Lane::Compute);
         send_and_sync(context.stream(Lane::Compute).record().unwrap())
     };
-    assert_eq!(fence.lane(), Lane::Compute);
     thread::spawn(move || fence.wait()).join().unwrap().unwrap();
 }

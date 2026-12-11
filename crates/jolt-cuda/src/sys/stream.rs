@@ -4,7 +4,7 @@ use std::ffi::{c_int, c_uint};
 use std::ptr;
 use std::sync::Arc;
 
-use super::{CUevent, CUstream, Driver, RawContext};
+use super::{Bound, CUevent, CUstream, Driver, RawContext};
 use crate::error::CudaError;
 
 /// `CU_STREAM_NON_BLOCKING`: the stream does not synchronize with the
@@ -45,10 +45,11 @@ impl RawStream {
         self.context.driver
     }
 
-    /// Blocks until every operation enqueued on the stream has completed or
-    /// the context has failed, after which the device runs none of them.
-    pub(crate) fn synchronize(&self) -> Result<(), CudaError> {
-        let _bound = self.context.bind()?;
+    /// Blocks until every operation enqueued on the stream has completed, or
+    /// returns the error that stopped it. `bound` binds this stream's
+    /// context, so a caller that has just enqueued work waits for it under
+    /// the same bind, with no second bind that could fail first.
+    pub(super) fn synchronize(&self, _bound: &Bound<'_>) -> Result<(), CudaError> {
         // SAFETY: `handle` is a live stream of the current context.
         let status = unsafe { (self.driver().table.cuStreamSynchronize)(self.handle) };
         self.driver().check(status, "cuStreamSynchronize")
@@ -58,14 +59,14 @@ impl RawStream {
     /// so far.
     pub(crate) fn record(&self) -> Result<RawEvent, CudaError> {
         let event = RawEvent::new(&self.context)?;
-        self.record_at(&event)?;
+        let bound = self.context.bind()?;
+        self.record_at(&event, &bound)?;
         Ok(event)
     }
 
     /// Records `event`, an event of this stream's context, after every
-    /// operation enqueued on the stream so far.
-    pub(super) fn record_at(&self, event: &RawEvent) -> Result<(), CudaError> {
-        let _bound = self.context.bind()?;
+    /// operation enqueued on the stream so far. `bound` binds that context.
+    pub(super) fn record_at(&self, event: &RawEvent, _bound: &Bound<'_>) -> Result<(), CudaError> {
         // SAFETY: both handles are live and belong to the current context.
         let status = unsafe { (self.driver().table.cuEventRecord)(event.handle, self.handle) };
         self.driver().check(status, "cuEventRecord")
@@ -84,13 +85,14 @@ impl RawStream {
 
 impl Drop for RawStream {
     fn drop(&mut self) {
-        let bound = self.context.bind();
-        // SAFETY: `handle` came from `cuStreamCreateWithPriority` and is
-        // destroyed only here.
-        let status = unsafe { (self.driver().table.cuStreamDestroy_v2)(self.handle) };
-        let destroyed = bound.and_then(|_bound| self.driver().check(status, "cuStreamDestroy_v2"));
+        let destroyed = self.context.bind().and_then(|_bound| {
+            // SAFETY: `handle` came from `cuStreamCreateWithPriority` and is
+            // destroyed only here.
+            let status = unsafe { (self.driver().table.cuStreamDestroy_v2)(self.handle) };
+            self.driver().check(status, "cuStreamDestroy_v2")
+        });
         if let Err(error) = destroyed {
-            tracing::error!(%error, "cannot destroy a CUDA stream");
+            tracing::error!(%error, "leaking a CUDA stream");
         }
     }
 }
@@ -135,14 +137,14 @@ impl RawEvent {
 
 impl Drop for RawEvent {
     fn drop(&mut self) {
-        let bound = self.context.bind();
-        // SAFETY: `handle` came from `cuEventCreate` and is destroyed only
-        // here.
-        let status = unsafe { (self.context.driver.table.cuEventDestroy_v2)(self.handle) };
-        let destroyed =
-            bound.and_then(|_bound| self.context.driver.check(status, "cuEventDestroy_v2"));
+        let destroyed = self.context.bind().and_then(|_bound| {
+            // SAFETY: `handle` came from `cuEventCreate` and is destroyed only
+            // here.
+            let status = unsafe { (self.context.driver.table.cuEventDestroy_v2)(self.handle) };
+            self.context.driver.check(status, "cuEventDestroy_v2")
+        });
         if let Err(error) = destroyed {
-            tracing::error!(%error, "cannot destroy a CUDA event");
+            tracing::error!(%error, "leaking a CUDA event");
         }
     }
 }

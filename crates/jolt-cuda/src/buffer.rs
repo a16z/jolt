@@ -29,7 +29,8 @@ const POISON: u8 = 0xA5;
 /// [`Pod`]. A buffer starts uninitialized: reading it before writing it
 /// yields whatever bytes the memory held.
 pub struct DeviceBuffer<T> {
-    allocation: DeviceAllocation,
+    /// `None` when the values take no bytes.
+    allocation: Option<DeviceAllocation>,
     len: usize,
     owner: Lane,
     context: Rc<ContextInner>,
@@ -44,14 +45,18 @@ impl<T> DeviceBuffer<T> {
         let bytes = byte_len::<T>(OPERATION, len)?;
         let raw = stream.raw();
         let buffer = Self {
-            allocation: raw.allocate(&stream.context.pool, bytes)?,
+            allocation: NonZeroUsize::new(bytes)
+                .map(|bytes| raw.allocate(&stream.context.pool, bytes))
+                .transpose()?,
             len,
             owner: stream.lane(),
             context: Rc::clone(stream.context),
             _element: PhantomData,
         };
         if stream.context.debug_poison {
-            raw.fill(&buffer.allocation, POISON)?;
+            if let Some(allocation) = &buffer.allocation {
+                raw.fill(allocation, POISON)?;
+            }
         }
         Ok(buffer)
     }
@@ -98,7 +103,9 @@ impl<T> DeviceBuffer<T> {
                 },
             });
         }
-        stream.raw().copy_device(&src.allocation, &self.allocation)
+        stream
+            .raw()
+            .copy_device(src.allocation.as_ref(), self.allocation.as_ref())
     }
 
     fn check(&self, operation: &'static str, stream: Stream<'_>) -> Result<(), CudaError> {
@@ -133,9 +140,11 @@ impl<T: NoUninit> DeviceBuffer<T> {
         self.check(OPERATION, stream)?;
         let started = Instant::now();
         let bytes: &[u8] = must_cast_slice(src);
-        stream
-            .raw()
-            .copy_in(&self.allocation, byte_len::<T>(OPERATION, offset)?, bytes)?;
+        stream.raw().copy_in(
+            self.allocation.as_ref(),
+            byte_len::<T>(OPERATION, offset)?,
+            bytes,
+        )?;
         self.context
             .count_transfer(Direction::HostToDevice, bytes.len(), started);
         Ok(())
@@ -166,7 +175,7 @@ impl<T: NoUninit> DeviceBuffer<T> {
         let bytes: &[u8] = must_cast_slice(src);
         stream.raw().copy_in_staged(
             &mut staging.raw,
-            &self.allocation,
+            self.allocation.as_ref(),
             byte_len::<T>(OPERATION, offset)?,
             bytes,
         )?;
@@ -191,9 +200,11 @@ impl<T: Pod> DeviceBuffer<T> {
         let started = Instant::now();
         let bytes: &mut [u8] = must_cast_slice_mut(dst);
         let len = bytes.len();
-        stream
-            .raw()
-            .copy_out(&self.allocation, byte_len::<T>(OPERATION, offset)?, bytes)?;
+        stream.raw().copy_out(
+            self.allocation.as_ref(),
+            byte_len::<T>(OPERATION, offset)?,
+            bytes,
+        )?;
         self.context
             .count_transfer(Direction::DeviceToHost, len, started);
         Ok(())
@@ -202,7 +213,9 @@ impl<T: Pod> DeviceBuffer<T> {
 
 impl<T> Drop for DeviceBuffer<T> {
     fn drop(&mut self) {
-        let allocation = self.allocation.take();
+        let Some(allocation) = self.allocation.take() else {
+            return;
+        };
         if let Err(error) = self.context.stream(self.owner).free(allocation) {
             tracing::error!(%error, "leaking device memory");
         }
@@ -223,11 +236,6 @@ impl Staging {
             raw: RawStaging::new(&context.inner().raw, stage_bytes)?,
             context: Rc::clone(context.inner()),
         })
-    }
-
-    /// The bytes of each half.
-    pub fn stage_bytes(&self) -> NonZeroUsize {
-        self.raw.stage()
     }
 }
 

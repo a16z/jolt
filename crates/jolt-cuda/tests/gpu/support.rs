@@ -1,4 +1,5 @@
 use std::ffi::{c_int, c_uint, c_void};
+use std::mem::size_of;
 use std::ptr;
 
 use jolt_cuda::Device;
@@ -34,6 +35,8 @@ struct PoolProps {
     reserved: [u8; 54],
 }
 
+const _: () = assert!(size_of::<PoolProps>() == 88);
+
 /// Driver calls a test makes itself, to set up and observe the calling
 /// thread's context stack and device 0's memory pools independently of
 /// `jolt-cuda`. Call [`device`] first: it initializes the driver in this
@@ -53,10 +56,11 @@ impl RawDriver {
     ///
     /// # Safety
     ///
-    /// `F` must be the entry point's prototype in `cuda.h`.
+    /// `F` must be the entry point's prototype in `cuda.h`, and the caller
+    /// must not call the returned pointer after `self` drops.
     unsafe fn entry<F: Copy>(&self, name: &[u8]) -> F {
-        // SAFETY: the caller gives the prototype; the library outlives every
-        // call through the returned pointer, since `self` owns it.
+        // SAFETY: the caller gives the prototype and calls the pointer only
+        // while `self`, which owns the library, is alive.
         *unsafe { self.library.get::<F>(name) }.unwrap()
     }
 
