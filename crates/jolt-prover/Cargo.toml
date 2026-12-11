@@ -158,9 +158,11 @@ tracer = { workspace = true, optional = true }
 [dev-dependencies]
 bincode.workspace = true
 jolt-inlines-keccak256 = { workspace = true, features = ["host"] }
+jolt-inlines-p256 = { workspace = true, features = ["host"] }
 jolt-inlines-sha2 = { workspace = true, features = ["host"] }
 jolt-platform.workspace = true
 jolt-profiling = { workspace = true, features = ["summary"] }
+p256 = { version = "0.14", features = ["ecdsa"] }
 sha2.workspace = true
 sha3.workspace = true
 postcard = { workspace = true, features = ["use-std"] }

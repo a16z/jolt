@@ -1,0 +1,26 @@
+[package]
+name = "mdoc-verify-guest"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+guest = []
+
+[dependencies]
+jolt = { package = "jolt-sdk", path = "../../../jolt-sdk" }
+jolt-inlines-p256.workspace = true
+jolt-inlines-sha2.workspace = true
+# The provable function takes `Vec<u8>` arguments, which postcard decodes
+# through serde's `alloc` impls in this `no_std` guest.
+serde = { workspace = true, features = ["alloc"] }
+
+[lib]
+test = false
+doctest = false
+bench = false
+
+[[bin]]
+name = "mdoc-verify-guest"
+path = "src/main.rs"
+test = false
+bench = false

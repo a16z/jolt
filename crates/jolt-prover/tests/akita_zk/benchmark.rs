@@ -28,7 +28,7 @@ use tracing::{
 use super::preprocess;
 #[cfg(not(feature = "zk"))]
 use super::prove_clear;
-use super::{config, fibonacci, muldiv, sha2, sha2_chain, witness_config};
+use super::{config, fibonacci, mdoc::mdoc, muldiv, sha2, sha2_chain, witness_config};
 #[cfg(feature = "zk")]
 use super::{prepare_verifier, setup, tail, verifier_setup, zk, AkitaZkOpening, OsRng};
 
@@ -383,6 +383,7 @@ fn measure(name: &str) {
         "fib20480000" => fibonacci(20_480_000, 1 << 28),
         "sha2" => sha2(),
         "sha2_chain" => sha2_chain(),
+        "mdoc" => mdoc(),
         _ => panic!("unknown benchmark workload {name}"),
     };
     let mut config = config(&run);
@@ -398,8 +399,9 @@ fn measure(name: &str) {
     let prove_iters = iterations("JOLT_BENCH_PROVE_ITERS", 3);
     let verify_iters = iterations("JOLT_BENCH_VERIFY_ITERS", 5);
     println!(
-        "{name} mode={mode} trace_length={} chunk_bits={bits} K={} threads={threads}",
+        "{name} mode={mode} trace_length={} cycles={} chunk_bits={bits} K={} threads={threads}",
         config.trace_length,
+        run.trace.dimensions.trace_length,
         1usize << bits
     );
     let timings = Measurements(Arc::default(), memory_phases);
@@ -411,13 +413,17 @@ fn measure(name: &str) {
     let prep = preprocess(&run, &config);
     #[cfg(feature = "zk")]
     let prover_setup = tracing::info_span!("akita_zk_catalog_load").in_scope(|| setup(&config));
+    // The private-advice flag sizes the committed advice groups. The verifier
+    // receives it as a public shape bit, never the advice itself.
+    #[cfg(feature = "zk")]
+    let untrusted_advice = !run.trace.device.untrusted_advice.is_empty();
     #[cfg(feature = "zk")]
     let prep = zk::preprocess_full(
         &super::clear_schedules(),
         &prover_setup,
         run.preprocessing.clone(),
         &config,
-        false,
+        untrusted_advice,
         false,
     )
     .expect("Akita ZK prover preprocessing");
@@ -470,6 +476,9 @@ fn measure(name: &str) {
     let prove_report = samples.report("Prove", prove_iters);
     timings.0.lock().expect("timings lock").finished = true;
     tracing::callsite::rebuild_interest_cache();
+    // The verifier sees the public input and output, never the advice.
+    let mut io = io;
+    io.untrusted_advice.clear();
     phase("proof_size");
     let bytes = postcard::to_stdvec(&proof)
         .expect("encode benchmark proof")
@@ -499,7 +508,7 @@ fn measure(name: &str) {
         let cold_start = Instant::now();
         let setup = verifier_setup(&config);
         let prepare = || {
-            prepare_verifier(&verifier_prep, &setup, &config, (false, false))
+            prepare_verifier(&verifier_prep, &setup, &config, (untrusted_advice, false))
                 .expect("Akita ZK verifier preprocessing")
         };
         let _ = prepare();

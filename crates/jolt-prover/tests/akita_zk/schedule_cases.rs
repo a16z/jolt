@@ -109,6 +109,36 @@ fn cuts_for(trace_length: usize, cuts: &[u32]) -> Vec<u32> {
     }
 }
 
+/// Records the mDOC presentation's opening shapes. The packaged bundle does
+/// not include them, so the mDOC benchmark runs against a separate bundle:
+/// copy the clear `.aks` files into a directory, run `gen_zk_schedules` on
+/// this test's output with that directory, and point
+/// `JOLT_AKITA_SCHEDULE_DIR` at it (see `examples/mdoc-verify/README.md`).
+#[test]
+#[ignore = "offline input for gen_zk_schedules"]
+fn collect_mdoc_zk_schedule_cases() {
+    let path =
+        env::var_os("JOLT_ZK_SCHEDULE_CASES").expect("destination for public schedule inputs");
+    let alpha = schedule_alpha();
+    let cuts = schedule_cuts();
+    super::support::with_zk_stack(move || {
+        let schedules =
+            AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::new(8, 2));
+        let run = super::mdoc::mdoc();
+        let mut cases = Vec::new();
+        for group in [ZkScheduleGroup::OneHotK16, ZkScheduleGroup::OneHotK256] {
+            for cut in cuts_for(config(&run).trace_length, &cuts) {
+                cases.push(collect(&schedules, &run, config(&run), group, alpha, cut, false));
+            }
+        }
+        fs::write(
+            path,
+            serde_json::to_vec(&cases).expect("serialize public shapes"),
+        )
+        .expect("record public shapes");
+    });
+}
+
 fn collect(
     schedules: &Arc<AkitaScheduleArtifacts>,
     run: &PreparedGuest,
