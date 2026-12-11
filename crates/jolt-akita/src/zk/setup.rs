@@ -8,10 +8,12 @@ use akita_config::{
     TrustedScheduleCatalog,
 };
 use akita_params::{
+    active_setup_field_len,
     sis::{CommittedSourceClass, CommittedSourceContract},
+    suffix_opening_layout,
     zk::{AdmittedZkSchedule, AkitaZkConfig, ResidualGeometry, ZkOpeningSchedule},
     CommittedGroupBatchProfile, FoldSchedule, GroupCommitPhaseParams, OpeningScheduleSelection,
-    PolynomialGroupLayout, ScheduleLookupKey, SetupMatrixCapacity,
+    PlannedFoldSchedule, PolynomialGroupLayout, ScheduleLookupKey, SetupMatrixCapacity,
 };
 use akita_pcs::{AkitaError, CpuBackend};
 use akita_planner::{find_zk_schedule, find_zk_schedule_offloading_the_root_for_test};
@@ -424,29 +426,92 @@ pub(super) fn planned_catalog<Cfg: CommitmentConfig<Field = AkitaField, ExtField
 ) -> Result<TrustedScheduleCatalog<Cfg>, AkitaError> {
     const ZK_OFFLOAD_LOG_T: usize = 22;
 
-    let plan = match Cfg::committed_source_class() {
+    let offload_root = matches!(
+        Cfg::committed_source_class(),
         CommittedSourceClass::UnitOneHot { source_chunk_size }
-            if Cfg::recursive_setup_planning()
-                && zk.config().allows_setup_prefix_at(1)
-                && key.final_group.num_vars()
-                    >= ZK_OFFLOAD_LOG_T + source_chunk_size.ilog2() as usize =>
-        {
-            find_zk_schedule_offloading_the_root_for_test
-        }
-        CommittedSourceClass::UnitOneHot { .. } | CommittedSourceClass::BalancedSignedDigit => {
-            find_zk_schedule
-        }
+            if key.final_group.num_vars() >= ZK_OFFLOAD_LOG_T + source_chunk_size.ilog2() as usize
+    ) && Cfg::recursive_setup_planning()
+        && zk.config().allows_setup_prefix_at(1);
+    let plan = if offload_root {
+        find_zk_schedule_offloading_the_root_for_test
+    } else {
+        find_zk_schedule
     };
-    let schedule = plan(
-        key,
-        Cfg::committed_source_contract()?,
-        contracts,
-        &policy_of::<Cfg>(CHUNKING),
-        Cfg::ring_challenge_config,
-        zk,
-    )?
-    .schedule;
+    let contract = Cfg::committed_source_contract()?;
+    let plan = |policy| {
+        plan(
+            key,
+            contract,
+            contracts,
+            policy,
+            Cfg::ring_challenge_config,
+            zk,
+        )
+    };
+    let policy = policy_of::<Cfg>(CHUNKING);
+    let mut selected = plan(&policy)?;
+    if offload_root
+        && policy
+            .ring_dimension_schedule
+            .potential_a_dimensions
+            .contains(&512)
+    {
+        let mut narrowed = policy;
+        narrowed.ring_dimension_schedule.potential_a_dimensions = &[64, 512];
+        match plan(&narrowed) {
+            Ok(candidate) if prefer_narrowed_root(&selected, &candidate, zk)? => {
+                selected = candidate;
+            }
+            Ok(_) | Err(_) => {}
+        }
+    }
+    let schedule = selected.schedule;
     TrustedScheduleCatalog::try_from_rows([(profiles(key, &schedule), schedule)], CHUNKING)
+}
+
+fn prefer_narrowed_root(
+    baseline: &PlannedFoldSchedule,
+    candidate: &PlannedFoldSchedule,
+    zk: ZkOpeningSchedule,
+) -> Result<bool, AkitaError> {
+    let root_inner_cost = |schedule: &FoldSchedule| {
+        // Price each group's A matrix-vector product once per live block.
+        schedule
+            .root
+            .params
+            .groups()
+            .iter()
+            .map(|group| {
+                let matrix = group.profile.inner.matrix;
+                matrix.output_rank() as u128
+                    * matrix.input_width() as u128
+                    * matrix.ring_dimension() as u128
+                    * group.profile.blocks.live_blocks as u128
+            })
+            .sum::<u128>()
+    };
+    let direct_masked_extent = |schedule: &FoldSchedule| {
+        let folds = &schedule.recursive_folds;
+        folds
+            .iter()
+            .zip(folds.iter().skip(1))
+            .take(zk.cut_level() as usize)
+            .filter(|(_, successor)| successor.incoming_setup_prefix().is_none())
+            .try_fold(0u128, |sum, (fold, _)| {
+                let prefix_len = fold
+                    .incoming_setup_prefix()
+                    .and_then(|prefix| prefix.setup_natural_len);
+                let layout = suffix_opening_layout(fold.input_witness_len, prefix_len)?;
+                Ok::<_, AkitaError>(sum + active_setup_field_len(&fold.params, &layout)? as u128)
+            })
+    };
+    Ok(
+        root_inner_cost(&candidate.schedule) < root_inner_cost(&baseline.schedule)
+            && 100 * candidate.estimate.estimated_proof_payload_bytes()? as u128
+                <= 102 * baseline.estimate.estimated_proof_payload_bytes()? as u128
+            && 100 * direct_masked_extent(&candidate.schedule)?
+                <= 110 * direct_masked_extent(&baseline.schedule)?,
+    )
 }
 
 pub(super) enum Precommit {
