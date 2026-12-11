@@ -124,7 +124,8 @@ pub enum CudaError {
     /// nor waiting for its lane could order it, so the device may still read
     /// the half of the [`Staging`](crate::Staging) it copies from. That half
     /// is never written or freed again, and every later upload through the
-    /// staging fails with this error before enqueueing anything.
+    /// staging fails without enqueueing anything: with this error once the
+    /// upload's contract checks pass.
     #[error("a staged copy could not be waited for, so its staging is abandoned")]
     StagingAbandoned,
 }

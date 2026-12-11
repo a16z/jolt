@@ -104,6 +104,20 @@ impl BoundStream<'_> {
         driver.check(status, "cuStreamSynchronize")
     }
 
+    /// Waits for the stream after an attempt to enqueue work on it,
+    /// `enqueued`. If the wait fails, its error is returned, since it says
+    /// what state the stream is in, and a failed enqueue is logged.
+    pub(super) fn synchronize_after(
+        &self,
+        enqueued: Result<(), CudaError>,
+    ) -> Result<(), CudaError> {
+        let waited = self.synchronize();
+        if let (Err(error), Err(_)) = (&enqueued, &waited) {
+            tracing::error!(%error, "enqueueing failed before a failed wait");
+        }
+        waited.and(enqueued)
+    }
+
     /// Records `event`, an event of the stream's context, after every
     /// operation enqueued on the stream so far.
     pub(super) fn record(&self, event: &RawEvent) -> Result<(), CudaError> {

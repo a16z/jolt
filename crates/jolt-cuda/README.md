@@ -63,8 +63,8 @@ through the two page-locked halves of a `Staging`: while one half's copy runs,
 the host fills the other, waiting first for the copy that last read it. If a
 staged copy can be neither followed by an event nor waited for, the `Staging`
 is abandoned: that upload fails with `StagingAbandoned`, every later upload
-through it fails the same way without enqueueing anything, and dropping it
-leaks the half the copy read.
+through it fails without enqueueing anything, and dropping it leaks every
+half whose copies it cannot wait for, the one the copy read among them.
 Uploads need `T: NoUninit` and downloads `T: Pod` (`bytemuck`); checked
 readback of field elements, whose bytes may not be canonical, comes with the
 field layer. `copy_from` copies between two buffers on the device.

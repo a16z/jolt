@@ -247,35 +247,37 @@ fn drop_after_a_handoff_frees_after_a_queued_read() {
     assert_same(&read(&copy, &context), &first, "queued read");
 }
 
-/// A dropped buffer is freed on the lane that owns it, after that lane's
-/// queued read, whichever lane that is. Freed on the other lane instead, its
-/// bytes would go at once to that lane's next allocation, whose overwrite
-/// would change the read's result.
-#[test]
-fn drop_frees_on_the_owning_lane_after_its_queued_read() {
+/// Drops a buffer that `owner` owns while `owner` has a read of it queued,
+/// then allocates on `other` and overwrites the allocation. The buffer must
+/// be freed on `owner`, after the read: freed on `other` instead, its bytes
+/// would go at once to `other`'s next allocation, whose overwrite would
+/// change the read's result. Each test calls this in a process, and so a
+/// pool, of its own.
+fn drop_frees_on_the_owning_lane(owner: Lane, other: Lane) {
     let context = context(&ContextOptions::default());
-    for (owner, other) in [
-        (Lane::Transfer, Lane::Compute),
-        (Lane::Compute, Lane::Transfer),
-    ] {
-        let (owner_stream, other_stream) = (context.stream(owner), context.stream(other));
-        let first = values(LEN, 15);
-        let mut source = DeviceBuffer::<u64>::alloc(other_stream, LEN).unwrap();
-        source.copy_in(other_stream, 0, &first).unwrap();
-        source.hand_to(owner).unwrap();
-        let _busy = occupy(&context, owner);
-        let mut copy = DeviceBuffer::<u64>::alloc(owner_stream, LEN).unwrap();
-        copy.copy_from(owner_stream, &source).unwrap();
+    let (owner_stream, other_stream) = (context.stream(owner), context.stream(other));
+    let first = values(LEN, 15);
+    let mut source = DeviceBuffer::<u64>::alloc(other_stream, LEN).unwrap();
+    source.copy_in(other_stream, 0, &first).unwrap();
+    source.hand_to(owner).unwrap();
+    let _busy = occupy(&context, owner);
+    let mut copy = DeviceBuffer::<u64>::alloc(owner_stream, LEN).unwrap();
+    copy.copy_from(owner_stream, &source).unwrap();
 
-        drop(source);
-        let mut reused = DeviceBuffer::<u64>::alloc(other_stream, LEN).unwrap();
-        reused.copy_in(other_stream, 0, &values(LEN, 16)).unwrap();
-        assert_same(
-            &read(&copy, &context),
-            &first,
-            &format!("queued read on the {owner:?} lane"),
-        );
-    }
+    drop(source);
+    let mut reused = DeviceBuffer::<u64>::alloc(other_stream, LEN).unwrap();
+    reused.copy_in(other_stream, 0, &values(LEN, 16)).unwrap();
+    assert_same(&read(&copy, &context), &first, "queued read");
+}
+
+#[test]
+fn drop_frees_on_the_transfer_lane_when_it_owns_the_buffer() {
+    drop_frees_on_the_owning_lane(Lane::Transfer, Lane::Compute);
+}
+
+#[test]
+fn drop_frees_on_the_compute_lane_when_it_owns_the_buffer() {
+    drop_frees_on_the_owning_lane(Lane::Compute, Lane::Transfer);
 }
 
 /// Each copy given a stream of a lane or context that does not own one of
@@ -386,11 +388,11 @@ fn copies_out_of_range_are_faults_and_enqueue_nothing() {
     assert_eq!(host, [0; 2], "host destination");
 }
 
-/// A buffer of no values holds no device memory: copies of nothing at its
-/// start succeed, even with poisoning on, and any other range is out of
-/// bounds. Page-locked memory of no values is an empty slice.
+/// A buffer of no values holds no memory: copies of nothing at its start
+/// succeed, even with poisoning on, and any other range is out of bounds.
+/// Page-locked memory of no values is an empty slice.
 #[test]
-fn empty_buffers_copy_nothing() {
+fn empty_buffers_hold_no_memory() {
     let context = context(&ContextOptions {
         debug_poison: true,
         ..ContextOptions::default()
@@ -412,13 +414,15 @@ fn empty_buffers_copy_nothing() {
             capacity: 0,
         }
     );
+    let past_end = Violation::OutOfBounds {
+        offset: 8,
+        len: 0,
+        capacity: 0,
+    };
+    assert_eq!(violation(empty.copy_out(stream, 1, &mut [])), past_end);
     assert_eq!(
-        violation(empty.copy_out(stream, 1, &mut [])),
-        Violation::OutOfBounds {
-            offset: 8,
-            len: 0,
-            capacity: 0,
-        }
+        violation(empty.copy_in_staged(stream, 1, &[], &mut staging)),
+        past_end
     );
     assert!(PinnedBuffer::<u64>::zeroed(&context, 0).unwrap().is_empty());
 }

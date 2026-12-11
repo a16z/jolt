@@ -218,9 +218,7 @@ impl RawStream {
                 self.handle,
             )
         };
-        let enqueued = self.driver().check(status, "cuMemcpyHtoDAsync_v2");
-        let waited = bound.synchronize();
-        enqueued.and(waited)
+        bound.synchronize_after(self.driver().check(status, "cuMemcpyHtoDAsync_v2"))
     }
 
     /// Copies `dst.len()` bytes of `src` from byte `offset` into `dst`, and
@@ -247,9 +245,7 @@ impl RawStream {
                 self.handle,
             )
         };
-        let enqueued = self.driver().check(status, "cuMemcpyDtoHAsync_v2");
-        let waited = bound.synchronize();
-        enqueued.and(waited)
+        bound.synchronize_after(self.driver().check(status, "cuMemcpyDtoHAsync_v2"))
     }
 
     /// Copies all of `src` into the start of `dst`, in stream order.
@@ -276,8 +272,8 @@ impl RawStream {
 
     /// Copies `src` into `dst` from byte `offset` through the two halves of
     /// `staging`: while one half's copy runs, the host fills the other.
-    /// Returns once every copy has completed. A range outside `dst`, or an
-    /// abandoned `staging`, enqueues nothing.
+    /// Returns `Ok` once every copy has completed. A range outside `dst`, or
+    /// an abandoned `staging`, enqueues nothing.
     pub(crate) fn copy_in_staged(
         &self,
         staging: &mut RawStaging,
@@ -305,7 +301,10 @@ impl RawStream {
             } else {
                 &mut *second
             };
-            sent = self.send(half, chunk, base.wrapping_add(start as CUdeviceptr));
+            // SAFETY: `range` checked that `src.len()` bytes from `base` lie
+            // in `dst`, and `chunk` is the `chunk.len()` bytes of `src` from
+            // byte `start`.
+            sent = unsafe { self.send(half, chunk, base.wrapping_add(start as CUdeviceptr)) };
             if sent.is_err() {
                 break;
             }
@@ -317,9 +316,12 @@ impl RawStream {
     }
 
     /// Writes `chunk` into `half` once the copies that last read it have
-    /// completed, then enqueues its copy to `address`, which starts
-    /// `chunk.len()` bytes of device memory.
-    fn send(
+    /// completed, then enqueues its copy to `address`.
+    ///
+    /// # Safety
+    ///
+    /// `address` starts `chunk.len()` bytes of device memory.
+    unsafe fn send(
         &self,
         half: &mut PinnedMemory,
         chunk: &[u8],
@@ -330,15 +332,12 @@ impl RawStream {
         // after.
         let event = RawEvent::new(&self.context)?;
         let bound = self.bind()?;
-        // Until an event or a wait covers the copy, nothing orders it before
-        // a later write or free of `half`.
         half.reads = Reads::Unordered;
-        // SAFETY: `address` starts `chunk.len()` bytes of device memory
-        // (`copy_in_staged` checked the whole range), and `half` holds them.
-        // `half` stays allocated and unwritten while the copy may read it:
-        // `half.reads` covers the copy from before it is enqueued, and
-        // writing or freeing `half` waits for its reads, or refuses while
-        // they are unordered.
+        // SAFETY: `address` starts `chunk.len()` bytes of device memory (the
+        // caller's obligation), and `half` holds them. `half` stays
+        // allocated and unwritten while the copy may read it: `half.reads`
+        // covers the copy from before it is enqueued, and writing or freeing
+        // `half` waits for its reads, or refuses while they are unordered.
         let status = unsafe {
             (self.driver().table.cuMemcpyHtoDAsync_v2)(
                 address,
@@ -375,8 +374,8 @@ enum Reads {
     Done,
     /// Those enqueued before this event.
     Before(RawEvent),
-    /// One enqueued with no event after it, whose stream could not be waited
-    /// for either. The memory is never written or freed again.
+    /// A copy that may have been enqueued and that no event or wait covers
+    /// yet. Once neither can, the memory is never written or freed again.
     Unordered,
 }
 

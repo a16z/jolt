@@ -24,9 +24,10 @@ const POISON: u8 = 0xA5;
 /// [`hand_to`](Self::hand_to) moves the buffer to another lane, and dropping
 /// it frees the memory on its owning lane after every earlier operation.
 ///
-/// A copy to or from host memory returns once it has completed. If waiting
-/// for it fails, the call returns the error and relies on the driver to
-/// leave the host memory alone afterwards, which NVIDIA does not document.
+/// [`copy_in`](Self::copy_in) and [`copy_out`](Self::copy_out) return once
+/// their copy has completed. If waiting for it fails, the call returns that
+/// error and relies on the driver to leave the host memory alone
+/// afterwards, which NVIDIA does not document.
 ///
 /// Values cross to the device as their bytes, so uploads need
 /// [`NoUninit`], and read back as bytes the device wrote, so downloads need
@@ -157,11 +158,12 @@ impl<T: NoUninit> DeviceBuffer<T> {
     /// [`copy_in`](Self::copy_in) through the two page-locked halves of
     /// `staging`, which belongs to `stream`'s context: the host copies each
     /// stage of `src` into one half while the previous stage's copy runs from
-    /// the other. Returns once every copy has completed. Use it for a large
-    /// pageable source, which the driver would otherwise copy through its own
-    /// slower staging. A staged copy that can be neither followed by an event
-    /// nor waited for abandons `staging`: this upload and every later one
-    /// through it fail with [`CudaError::StagingAbandoned`].
+    /// the other. Returns `Ok` once every copy has completed. Use it for a
+    /// large pageable source, which the driver would otherwise copy through
+    /// its own slower staging. A staged copy that can be neither followed by
+    /// an event nor waited for abandons `staging`: this upload fails with
+    /// [`CudaError::StagingAbandoned`], and every later one through it fails
+    /// without enqueueing anything.
     pub fn copy_in_staged(
         &mut self,
         stream: Stream<'_>,
@@ -230,8 +232,7 @@ impl<T> Drop for DeviceBuffer<T> {
 
 /// Two page-locked host buffers of one context, which
 /// [`DeviceBuffer::copy_in_staged`] copies through. Dropping it waits for
-/// their copies, and leaks the half of an abandoned staging that a copy may
-/// still read.
+/// their copies, and leaks a half whose copies it cannot wait for.
 pub struct Staging {
     raw: RawStaging,
     context: Rc<ContextInner>,
