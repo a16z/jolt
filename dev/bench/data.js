@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796943181249,
+  "lastUpdate": 1796947789734,
   "repoUrl": "https://github.com/a16z/jolt",
   "entries": {
     "Benchmarks": [
@@ -281578,6 +281578,270 @@ window.BENCHMARK_DATA = {
           {
             "name": "stdlib-mem",
             "value": 889016,
+            "unit": "KB",
+            "extra": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "8365992+moodlezoup@users.noreply.github.com",
+            "name": "Michael Zhu",
+            "username": "moodlezoup"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e81e51a9a784528cafac5e177839c81c947fe582",
+          "message": "feat(cuda): jolt-cuda driver, devices and the GPU-less CUDA lane (A1) (#2588)\n\n* feat(cuda): add jolt-cuda with the driver table, devices and contexts\n\nA1 of specs/2585-cuda-scaffolding.md. jolt-cuda resolves the CUDA driver\nentry points it calls from libcuda.so.1 with libloading, all together on\nfirst use, so building needs no toolkit and a missing library, entry\npoint or device is an `Unavailable` error rather than a link failure or\na panic. On targets other than Linux nothing is loaded.\n\n- `Device::count` and `Device::open` read a `DeviceDescriptor`: name,\n  compute capability, SM count, memory, PCI address, memory-pool support\n  and driver version.\n- `Context` is a non-primary context per creator, neither Send nor Sync;\n  creating one leaves the thread's context stack as it was.\n- `CudaError` carries the failed entry point and the driver's name for the\n  `CUresult`; `ErrorClass` is Unavailable, Transient or Fault, following\n  jolt-metal's model.\n- `examples/cuda_probe.rs` prints each descriptor and exits 0 with a\n  usable device, 2 when the driver or a device is unavailable, 1 on any\n  other error.\n- `gpu::` integration tests, compiled with the `gpu-tests` feature, open\n  device 0 and create two contexts on it from two threads; without a\n  device they fail.\n\nThe driver table and the context flow follow the internal prototype.\n\nCo-authored-by: Alberto Centelles <centelles.alberto@gmail.com>\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* ci(cuda): add the GPU-less CUDA lane, isolation check and local report\n\n- .github/workflows/cuda.yml runs in the nvidia/cuda 12.8.1 devel\n  image without a GPU: it lints jolt-cuda with its GPU tests, runs the\n  host-only tests, and requires cuda_probe to exit 2. A second job\n  type-checks jolt-cuda for aarch64-apple-darwin. The GPU job comes with\n  its runner.\n- scripts/check-gpu-isolation.sh keeps jolt-cuda, jolt-cuda-build,\n  jolt-kernels-cuda and libloading out of the normal and build graphs of\n  jolt-verifier, jolt-algebra and jolt-field, with a self-test that fails\n  if the pattern stops matching jolt-cuda's own graph. It runs beside\n  check-metal-isolation.sh, which stays as is.\n- rust.yml runs the isolation check, lints jolt-cuda with `gpu-tests`, and\n  documents and doctests jolt-cuda without a toolkit.\n- scripts/cuda-report.sh prints the machine, versions, cuda_probe's\n  output and the `gpu::` test results as Markdown, for PRs to carry until\n  CI has a GPU runner.\n\nThe toolkit lane follows PR #1618's.\n\nCo-authored-by: Ben Hamlin <hamlinb@galois.com>\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(cuda): address review of the driver, probe and isolation check\n\n- Classify a cuInit failure by its status, so a fault left by earlier\n  work in the process is not reported as an unavailable driver.\n- Report memory pools unsupported below driver 11.2 instead of failing\n  the attribute query.\n- Report a compute-prohibited device as unavailable when context\n  creation returns CUDA_ERROR_UNKNOWN; other UNKNOWNs stay faults.\n- Check isolation over the whole workspace with every member's features\n  enabled together, so a feature enabled directly on a verifier\n  dependency is covered, with a transitive self-test.\n- Keep metadata queries from aborting the local report.\n- Test that creating a context keeps the thread's current context.\n- Scope the non-Linux promise to hosts with dynamic loading, fix the\n  operation and probe docs, and drop comments that restate the code.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(cuda): retry cuInit, keep the prohibited-mode status, check every package ID\n\n- `cuInit` runs again on each call until it succeeds once, so a caller\n  may try the GPU again after a transient initialization failure; the\n  library load and its failure are still kept once per process.\n- `ComputeModeProhibited` is classified at the `cuCtxCreate_v2` call and\n  carries the driver status, so a failed pop never lands there.\n- The isolation check inverts the graph on every Cargo.lock version of a\n  forbidden package, and its self-test runs a known positive (jolt-cuda\n  reaching libloading) through the same detection as the real roots.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Alberto Centelles <centelles.alberto@gmail.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: Ben Hamlin <hamlinb@galois.com>",
+          "timestamp": "2026-12-10T14:51:26-08:00",
+          "tree_id": "4ae0265d75b3aefbccc698dbbe0966220ca98a61",
+          "url": "https://github.com/a16z/jolt/commit/e81e51a9a784528cafac5e177839c81c947fe582"
+        },
+        "date": 1796947779036,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "advice-demo-time",
+            "value": 4.1005,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "advice-demo-mem",
+            "value": 888740,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "alloc-time",
+            "value": 1.5626,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "alloc-mem",
+            "value": 464536,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-mem",
+            "value": 464280,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-mem",
+            "value": 463728,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-time",
+            "value": 0.8482,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-mem",
+            "value": 463896,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-mem",
+            "value": 888820,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-time",
+            "value": 1.8637,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-mem",
+            "value": 463920,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-time",
+            "value": 4.978,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-mem",
+            "value": 463860,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-time",
+            "value": 6.178,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-mem",
+            "value": 131612,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "modinv-time",
+            "value": 2.0445,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "modinv-mem",
+            "value": 887852,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-time",
+            "value": 0.6648,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-mem",
+            "value": 463784,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-time",
+            "value": 0.4855,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-mem",
+            "value": 463956,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-time",
+            "value": 26.7442,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-mem",
+            "value": 463848,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "random-time",
+            "value": 5.6766,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "random-mem",
+            "value": 463808,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-time",
+            "value": 38.1607,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-mem",
+            "value": 727072,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-time",
+            "value": 18.6172,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-mem",
+            "value": 603768,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-time",
+            "value": 77.3774,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-mem",
+            "value": 627088,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-time",
+            "value": 1.911,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-mem",
+            "value": 463868,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-time",
+            "value": 2.2032,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-mem",
+            "value": 463764,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-time",
+            "value": 18.6857,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-mem",
+            "value": 889144,
             "unit": "KB",
             "extra": ""
           }
