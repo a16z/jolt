@@ -19,9 +19,11 @@ use jolt_claims::protocols::jolt::{
     JoltOpeningId,
 };
 #[cfg(all(feature = "prover-fixtures", not(feature = "zk")))]
-use jolt_field::{Fr, Ring};
+use jolt_field::Ring;
 #[cfg(all(feature = "prover-fixtures", not(feature = "zk")))]
 use jolt_lookup_tables::XLEN as RISCV_XLEN;
+#[cfg(all(feature = "prover-fixtures", not(feature = "zk")))]
+use jolt_prover::dory::DoryField;
 
 #[test]
 #[cfg(all(feature = "prover-fixtures", not(feature = "zk")))]
@@ -41,7 +43,7 @@ fn tamper_final_opening_claims(base: &verifier_fixtures::VerifierFixtureCase) {
             base,
             |case| {
                 assert!(
-                    offset_opening_claim(&mut case.proof, id, Fr::from_u64(1)),
+                    offset_opening_claim(&mut case.proof, id, DoryField::from_u64(1)),
                     "converted verifier fixture is missing final opening claim {id:?}"
                 );
             },

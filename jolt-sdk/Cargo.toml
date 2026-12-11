@@ -34,6 +34,17 @@ akita = [
   "jolt-verifier?/akita",
   "tracer?/fp128-field-inline",
 ]
+# Dory over BLS12-381 instead of BN254 for the host and guest-verifier
+# aliases. Mutually exclusive with `akita` and `field-inline`.
+bls12-381 = [
+  "jolt-crypto?/bls12-381",
+  "jolt-dory?/bls12-381",
+  "jolt-field?/bls12-381",
+  "jolt-openings?/bls12-381",
+  "jolt-prover?/bls12-381",
+  "jolt-transcript?/bls12-381",
+  "jolt-verifier?/bls12-381",
+]
 field-inline = [
   "jolt-prover?/field-inline",
   "jolt-verifier?/field-inline",

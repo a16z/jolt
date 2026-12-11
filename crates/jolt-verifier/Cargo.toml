@@ -31,6 +31,17 @@ field-inline = [
   "jolt-prover/field-inline",
 ]
 zk = ["jolt-prover/zk"]
+# BLS12-381 Dory instantiation; mutually exclusive with `akita` and
+# `field-inline` (compile error on either combination).
+bls12-381 = [
+  "jolt-claims/bls12-381",
+  "jolt-crypto/bls12-381",
+  "jolt-dory/bls12-381",
+  "jolt-field/bls12-381",
+  "jolt-openings/bls12-381",
+  "jolt-prover/bls12-381",
+  "jolt-transcript/bls12-381",
+]
 # The Akita commitment mode: native one-hot trace columns and auxiliary
 # objects share one batch opening. Mutually exclusive with
 # `zk` — one PIOP per compiled verifier.

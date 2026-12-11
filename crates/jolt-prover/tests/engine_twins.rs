@@ -363,7 +363,6 @@ mod halting {
         SpartanOuterDimensions, SpartanProductDimensions,
     };
     use jolt_claims::NoChallenges;
-    use jolt_dory::DoryScheme;
     use jolt_field::Field as _;
     use jolt_kernels::uniskip::ProductUniskipUpstream;
     use jolt_kernels::{ProverInputs, SumcheckKernel};
@@ -371,15 +370,14 @@ mod halting {
     use jolt_program::expand::{expand_instruction, ExpansionAllocator};
     use jolt_program::preprocess::{compute_min_ram_k, JoltProgramPreprocessing};
     use jolt_prover::dory::stages::stage0::prove_stage0;
+    use jolt_prover::dory::{self, DoryCurveScheme, DoryField, DoryG1, DoryVc};
     use jolt_prover::stages::stage1::{prove_stage1, Stage1ProverOutput};
     use jolt_prover::stages::stage2::prove_stage2;
     use jolt_prover::stages::stage3::prove_stage3;
     use jolt_prover::stages::stage4::prove_stage4;
     use jolt_prover::stages::stage5::prove_stage5;
     use jolt_prover::stages::stage6a::prove_stage6a;
-    use jolt_prover::{
-        dory, JoltBackend, JoltSharedPreprocessing, ProofMode, ProverConfig, ProverError,
-    };
+    use jolt_prover::{JoltBackend, JoltSharedPreprocessing, ProofMode, ProverConfig, ProverError};
     use jolt_riscv::{
         JoltInstructionKind as Kind, JoltInstructionRow, JoltTraceRow, NormalizedOperands,
         RamAccess, RegisterRead, RegisterState, RegisterWrite, SourceInstruction,
@@ -408,7 +406,7 @@ mod halting {
 
     const ENTRY: u64 = RAM_START_ADDRESS;
     const LOG_T: usize = MIN_PADDED_TRACE_LENGTH.ilog2() as usize;
-    type Stage1 = Stage1ProverOutput<Fr, Bn254G1>;
+    type Stage1 = Stage1ProverOutput<DoryField, DoryG1>;
 
     /// The trace's last real rows; every earlier row is `ADDI x0, x0, 0`.
     #[derive(Clone, Copy, Debug)]
@@ -583,8 +581,8 @@ mod halting {
             )
             .unwrap(),
         );
-        let config = ProverConfig::from_padded_dimensions::<Fr>(
-            ProverConfig::padded_trace_length::<Fr>(trace.len()).unwrap(),
+        let config = ProverConfig::from_padded_dimensions::<DoryField>(
+            ProverConfig::padded_trace_length::<DoryField>(trace.len()).unwrap(),
             compute_min_ram_k(
                 preprocessing.ram.min_bytecode_address,
                 preprocessing.ram.bytecode_words.len(),
@@ -640,16 +638,16 @@ mod halting {
     fn prove(
         witness: &TraceBackend,
         optimized: bool,
-    ) -> Result<(Stage1, [u8; 32]), ProverError<Fr>> {
+    ) -> Result<(Stage1, [u8; 32]), ProverError<DoryField>> {
         let backend = if optimized {
             JoltBackend::optimized()
         } else {
             JoltBackend::reference()
         };
         let mut context = backend.with_witness(witness);
-        let mode = ProofMode::<Pedersen<Bn254G1>>::new(None)?;
+        let mode = ProofMode::<DoryVc>::new(None)?;
         let mut transcript = transcript();
-        let output = prove_stage1::<Fr, DoryScheme, Pedersen<Bn254G1>, ProverState<Keccak>>(
+        let output = prove_stage1::<DoryField, DoryCurveScheme, DoryVc, ProverState<Keccak>>(
             &mut context,
             &mode,
             LOG_T,
@@ -661,21 +659,21 @@ mod halting {
     /// A malicious prover's batch member. Where the kernel's round check
     /// fails, it keeps the kernel's actual round polynomial and shifts only
     /// its constant so the endpoints sum to the running claim.
-    struct ForgedEndpoints<R: ConcreteSumcheck<Fr>> {
-        inner: Box<dyn SumcheckKernel<Fr, Relation = R>>,
+    struct ForgedEndpoints<R: ConcreteSumcheck<DoryField>> {
+        inner: Box<dyn SumcheckKernel<DoryField, Relation = R>>,
     }
 
-    impl<R: ConcreteSumcheck<Fr>> ProveRounds<Fr> for ForgedEndpoints<R> {
+    impl<R: ConcreteSumcheck<DoryField>> ProveRounds<DoryField> for ForgedEndpoints<R> {
         fn num_rounds(&self) -> usize {
             self.inner.num_rounds()
         }
 
         fn prove_round(
             &mut self,
-            bind: Option<Fr>,
+            bind: Option<DoryField>,
             round: usize,
-            previous_claim: Fr,
-        ) -> Result<UnivariatePoly<Fr>, SumcheckError<Fr>> {
+            previous_claim: DoryField,
+        ) -> Result<UnivariatePoly<DoryField>, SumcheckError<DoryField>> {
             match self.inner.prove_round(bind, round, previous_claim) {
                 // The kernels bind before checking the endpoints, so the
                 // retry binds nothing.
@@ -684,7 +682,8 @@ mod halting {
                         .inner
                         .prove_round(None, round, actual)?
                         .into_coefficients();
-                    let correction = (previous_claim - actual) * Fr::from_u64(2).inverse().unwrap();
+                    let correction =
+                        (previous_claim - actual) * DoryField::from_u64(2).inverse().unwrap();
                     if let Some(constant) = coefficients.first_mut() {
                         *constant += correction;
                     } else {
@@ -696,7 +695,7 @@ mod halting {
             }
         }
 
-        fn finish_rounds(&mut self, bind: Fr) -> Result<(), SumcheckError<Fr>> {
+        fn finish_rounds(&mut self, bind: DoryField) -> Result<(), SumcheckError<DoryField>> {
             self.inner.finish_rounds(bind)
         }
     }
@@ -704,16 +703,16 @@ mod halting {
     /// Stage 1 by the endpoint-forging prover over the reference kernels: the
     /// uni-skip round, the remainder's round polynomials and the output claims
     /// are the kernels' own over the actual witness.
-    fn prove_stage1_forged(witness: &TraceBackend) -> Result<Stage1, ProverError<Fr>> {
-        let backend = JoltBackend::<Fr, DoryScheme>::reference();
+    fn prove_stage1_forged(witness: &TraceBackend) -> Result<Stage1, ProverError<DoryField>> {
+        let backend = JoltBackend::<DoryField, DoryCurveScheme>::reference();
         let mut context = backend.with_witness(witness);
         let mut transcript = transcript();
         let tau = draw_spartan_outer_tau(&mut transcript, LOG_T)?;
         context.prepare_outer_uniskip(LOG_T, &tau)?;
         let params = UniskipParams::spartan_outer();
-        let uniskip = prove_uniskip_clear::<Fr, _>(
+        let uniskip = prove_uniskip_clear::<DoryField, _>(
             context.outer_uniskip_poly()?,
-            Fr::from_u64(0),
+            DoryField::from_u64(0),
             params.degree(),
             params.domain_size(),
             &mut transcript,
@@ -730,7 +729,7 @@ mod halting {
         let inputs = Stage1BatchInputClaims {
             outer_remainder: outer_remainder_input_values_from_uniskip_output(uniskip.output_claim),
         };
-        let mut recorder = ClearSumcheckRecorder::<Fr>::new();
+        let mut recorder = ClearSumcheckRecorder::<DoryField>::new();
         let (batch, _) =
             sumchecks.begin_batch(&inputs, &challenges, &mut recorder, &mut transcript)?;
         let mut member = ForgedEndpoints {
@@ -743,7 +742,7 @@ mod halting {
         };
         let proved = prove_batch(
             &batch,
-            &mut [&mut member as &mut dyn ProveRounds<Fr>],
+            &mut [&mut member as &mut dyn ProveRounds<DoryField>],
             &mut SequentialRounds,
             &mut recorder,
             &mut transcript,
@@ -773,12 +772,12 @@ mod halting {
     fn replay_stage1(
         stage1: &Stage1,
         transcript: &mut ProverState<Keccak>,
-    ) -> Result<Stage1ClearOutput<Fr>, VerifierError> {
+    ) -> Result<Stage1ClearOutput<DoryField>, VerifierError> {
         let tau = draw_spartan_outer_tau(transcript, LOG_T)?;
         let challenge = uniskip::verify_clear(
             &stage1.uniskip_proof,
             &UniskipParams::spartan_outer(),
-            Fr::from_u64(0),
+            DoryField::from_u64(0),
             stage1.claims.uniskip_output_claim,
             transcript,
         )?;
@@ -824,10 +823,10 @@ mod halting {
     }
 
     struct LaneProof {
-        uniskip_proof: SumcheckProof<Fr, Bn254G1>,
-        uniskip_output_claim: Fr,
-        sumcheck_proof: SumcheckProof<Fr, Bn254G1>,
-        claims: LaneOutputClaims<Fr>,
+        uniskip_proof: SumcheckProof<DoryField, DoryG1>,
+        uniskip_output_claim: DoryField,
+        sumcheck_proof: SumcheckProof<DoryField, DoryG1>,
+        claims: LaneOutputClaims<DoryField>,
     }
 
     /// An honest stage 1, then stage 2's product virtualization under
@@ -838,12 +837,12 @@ mod halting {
     fn prove_lane(
         witness: &TraceBackend,
         claimed_panic: bool,
-    ) -> Result<(Stage1, LaneProof, [u8; 32]), ProverError<Fr>> {
-        let backend = JoltBackend::<Fr, DoryScheme>::optimized();
+    ) -> Result<(Stage1, LaneProof, [u8; 32]), ProverError<DoryField>> {
+        let backend = JoltBackend::<DoryField, DoryCurveScheme>::optimized();
         let mut context = backend.with_witness(witness);
-        let mode = ProofMode::<Pedersen<Bn254G1>>::new(None)?;
+        let mode = ProofMode::<DoryVc>::new(None)?;
         let mut transcript = transcript();
-        let stage1 = prove_stage1::<Fr, DoryScheme, Pedersen<Bn254G1>, ProverState<Keccak>>(
+        let stage1 = prove_stage1::<DoryField, DoryCurveScheme, DoryVc, ProverState<Keccak>>(
             &mut context,
             &mode,
             LOG_T,
@@ -860,7 +859,7 @@ mod halting {
         let input_claim = ProductUniskip::new(dimensions, tau_high, claimed_panic)
             .input_claim(&upstream.openings, &NoChallenges::default())?;
         let params = UniskipParams::spartan_product();
-        let uniskip = prove_uniskip_clear::<Fr, _>(
+        let uniskip = prove_uniskip_clear::<DoryField, _>(
             context.product_uniskip_poly(&[tau_high], &upstream)?,
             input_claim,
             params.degree(),
@@ -882,7 +881,7 @@ mod halting {
                 uniskip.output_claim,
             ),
         };
-        let mut recorder = ClearSumcheckRecorder::<Fr>::new();
+        let mut recorder = ClearSumcheckRecorder::<DoryField>::new();
         let (batch, _) =
             sumchecks.begin_batch(&inputs, &challenges, &mut recorder, &mut transcript)?;
         let mut member = ForgedEndpoints {
@@ -895,7 +894,7 @@ mod halting {
         };
         let proved = prove_batch(
             &batch,
-            &mut [&mut member as &mut dyn ProveRounds<Fr>],
+            &mut [&mut member as &mut dyn ProveRounds<DoryField>],
             &mut SequentialRounds,
             &mut recorder,
             &mut transcript,
@@ -969,7 +968,7 @@ mod halting {
         witness: &TraceBackend,
         config: &ProverConfig,
         claimed_panic: bool,
-    ) -> Result<(), ProverError<Fr>> {
+    ) -> Result<(), ProverError<DoryField>> {
         let preprocessing = dory::from_shared(
             JoltSharedPreprocessing::try_from(Arc::clone(&witness.preprocessing)).unwrap(),
         )
@@ -980,8 +979,8 @@ mod halting {
         };
         let backend = JoltBackend::optimized();
         let mut context = backend.with_witness(witness);
-        let mode = ProofMode::<Pedersen<Bn254G1>>::new(None).unwrap();
-        let stage0 = prove_stage0::<Fr, DoryScheme, Pedersen<Bn254G1>, ProverState<Keccak>>(
+        let mode = ProofMode::<DoryVc>::new(None).unwrap();
+        let stage0 = prove_stage0::<DoryField, DoryCurveScheme, DoryVc, ProverState<Keccak>>(
             &mut context,
             &preprocessing,
             config,

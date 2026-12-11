@@ -36,6 +36,14 @@
 #[cfg(all(feature = "akita", feature = "zk"))]
 compile_error!("the `akita` and `zk` features are mutually exclusive");
 
+// BLS12-381 replaces only the Dory curve. Akita proves over its own lattice
+// field, and the tracer fixes the field-inline unit's modulus to BN254's
+// scalar field on the Dory path.
+#[cfg(all(feature = "bls12-381", feature = "akita"))]
+compile_error!("the `bls12-381` and `akita` features are mutually exclusive");
+#[cfg(all(feature = "bls12-381", feature = "field-inline"))]
+compile_error!("the `bls12-381` and `field-inline` features are mutually exclusive");
+
 #[cfg(feature = "akita")]
 pub mod akita;
 #[cfg(feature = "zk")]

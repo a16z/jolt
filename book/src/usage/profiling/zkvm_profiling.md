@@ -182,7 +182,8 @@ memory.
 
 Artifacts are grouped by run: each invocation writes into
 `benchmark-runs/{timestamp}_{trace_name}/` (with `{trace_name}` =
-`modular_{workload}_{scale}` for Dory or
+`modular_{workload}_{scale}` for BN254 Dory,
+`modular_{workload}_bls12_381_{scale}` for BLS12-381 Dory, or
 `modular_{workload}_akita_{scale}` for Akita, with hyphens in the workload
 mapped to underscores; optimized runs append `_optimized`), and
 `benchmark-runs/latest_{trace_name}` is symlinked to the
@@ -226,10 +227,11 @@ cargo run --release -p jolt-prover --features profiling,akita -- \
 ```
 
 Results accumulate in `benchmark-runs/modular_timings.csv` (per-run CSVs live
-in the run directories). Akita Single rows append `_akita` to the workload
-name; chunked rows also append `_w<chunks>r<levels>`, for example
-`fibonacci_akita_w4r2`. The summary table defaults to Single; select a
-chunked profile with `--protocol akita --akita-chunk-profile w4r2`.
+in the run directories). BLS12-381 Dory rows append `_bls12_381` to the
+workload name (rendered with `--protocol dory-bls12-381`). Akita Single rows
+append `_akita` to the workload name; chunked rows also append
+`_w<chunks>r<levels>`, for example `fibonacci_akita_w4r2`. The summary table
+defaults to Single; select a chunked profile with `--protocol akita --akita-chunk-profile w4r2`.
 `--resume` checks the selected protocol and kernel implementation's
 artifact path. In addition to prover throughput and proof size, the
 CSV records `setup_time_s`, `verifier_parallel_time_s`,

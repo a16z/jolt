@@ -71,6 +71,18 @@ zk = [
   "dep:rand_core",
   "jolt-sumcheck/committed",
 ]
+# Dory over BLS12-381 instead of BN254: `crate::dory`'s curve aliases switch
+# to the BLS12-381 instances. Mutually exclusive with `akita` and
+# `field-inline` (compile error on either combination).
+bls12-381 = [
+  "jolt-claims/bls12-381",
+  "jolt-crypto/bls12-381",
+  "jolt-dory/bls12-381",
+  "jolt-field/bls12-381",
+  "jolt-openings/bls12-381",
+  "jolt-transcript/bls12-381",
+  "jolt-verifier/bls12-381",
+]
 # The profile harness (`[[bin]] jolt-prover`, `profile` subcommand).
 profiling = [
   "dep:bincode",
