@@ -4,10 +4,12 @@
     reason = "benchmarks and tests unwrap successful PCS operations"
 )]
 
-use jolt_dory::{DoryCurve, DorySchemeOf};
+use jolt_crypto::HomomorphicCommitment;
+use jolt_dory::{DoryCommitmentOf, DoryCurve, DorySchemeOf};
 use jolt_field::{Field, Ring};
 use jolt_openings::{
-    AdditivelyHomomorphic, CommitmentScheme, StreamingCommitment, ZkOpeningScheme,
+    AdditivelyHomomorphic, CommitmentScheme, StreamingCommitment, VerifierCommitmentScheme,
+    VerifierZkOpeningScheme, ZkOpeningScheme,
 };
 use jolt_poly::{MultilinearPoly, OneHotPolynomial, Polynomial};
 use jolt_transcript::{protocol_tag, prover_transcript, Blake2b512, FieldTranscript, Keccak};
@@ -350,7 +352,7 @@ fn combine_linear_combination<C: DoryCurve>() {
     let c1 = <C::ScalarField as Field>::random(&mut rng);
     let c2 = <C::ScalarField as Field>::random(&mut rng);
 
-    let combined = DorySchemeOf::<C>::combine(&[commit_a, commit_b], &[c1, c2]);
+    let combined = DoryCommitmentOf::<C>::combine(&[commit_a, commit_b], &[c1, c2]);
 
     let weighted_evals: Vec<C::ScalarField> = poly_a
         .evaluations()
@@ -620,7 +622,7 @@ fn zk_combined_commitment_and_hint_verify<C: DoryCurve>() {
 
     let c1 = <C::ScalarField as Field>::random(&mut rng);
     let c2 = <C::ScalarField as Field>::random(&mut rng);
-    let combined_commitment = DorySchemeOf::<C>::combine(&[commit_a, commit_b], &[c1, c2]);
+    let combined_commitment = DoryCommitmentOf::<C>::combine(&[commit_a, commit_b], &[c1, c2]);
     let combined_hint = DorySchemeOf::<C>::combine_hints(vec![hint_a, hint_b], &[c1, c2]);
 
     let weighted_evals: Vec<C::ScalarField> = poly_a
@@ -743,7 +745,8 @@ fn ragged_hint_combination_verifies<C: DoryCurve>() {
 
     let c1 = <C::ScalarField as Field>::random(&mut rng);
     let c2 = <C::ScalarField as Field>::random(&mut rng);
-    let combined_commitment = DorySchemeOf::<C>::combine(&[wide_commit, narrow_commit], &[c1, c2]);
+    let combined_commitment =
+        DoryCommitmentOf::<C>::combine(&[wide_commit, narrow_commit], &[c1, c2]);
     let combined_hint = DorySchemeOf::<C>::combine_hints(vec![wide_hint, narrow_hint], &[c1, c2]);
 
     let mut narrow_embedded = narrow.evaluations().to_vec();

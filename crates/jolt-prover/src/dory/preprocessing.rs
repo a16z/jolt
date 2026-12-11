@@ -14,7 +14,7 @@ use jolt_field::Ring;
 use jolt_kernels::committed_program::{
     build_committed_bytecode_coeffs, program_image_words_padded,
 };
-use jolt_openings::{CommitmentScheme, StreamingCommitment};
+use jolt_openings::{CommitmentScheme, StreamingCommitment, VerifierCommitmentScheme};
 #[cfg(feature = "zk")]
 use jolt_openings::{ZkOpeningScheme, ZkStreamingCommitment};
 use jolt_program::preprocess::JoltProgramPreprocessing;
@@ -95,7 +95,7 @@ pub fn from_shared(
 
 pub fn from_shared_parts(
     shared: &JoltSharedPreprocessing,
-    pcs_setup: <DoryCurveScheme as CommitmentScheme>::VerifierSetup,
+    pcs_setup: <DoryCurveScheme as VerifierCommitmentScheme>::VerifierSetup,
     vc_setup: Option<PedersenSetup<DoryG1>>,
 ) -> Result<DoryVerifierPreprocessing, PreprocessingError> {
     JoltVerifierPreprocessing::new(

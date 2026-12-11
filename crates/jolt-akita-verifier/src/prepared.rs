@@ -19,11 +19,9 @@
 use std::sync::Arc;
 
 use akita_params::{OpeningScheduleSelection, ScheduleRowDigest};
-use akita_pcs::{
-    build_riscv64_terminal_ntt_cache, AkitaDeserialize, AkitaSerialize, Compress, TrustedBytes,
-    TrustedTerminalCache, Validate,
-};
+use akita_serialization::{AkitaDeserialize, AkitaSerialize, Compress, TrustedBytes, Validate};
 use akita_types::AkitaExpandedSetup;
+use akita_verifier::{build_riscv64_terminal_ntt_cache, TrustedTerminalCache};
 use jolt_openings::OpeningsError;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_bytes::{ByteBuf, Bytes};
@@ -55,7 +53,7 @@ use crate::adapters::{
 /// can still be detached for a guest whose image or statement binds the
 /// bodies. Catalog payloads are audited on load, so any copy serves.
 #[derive(Clone, Debug)]
-pub(crate) enum PreparedBytes {
+pub enum PreparedBytes {
     Owned(Vec<u8>),
     Decoded(Vec<u8>),
     Detached,
@@ -122,17 +120,21 @@ impl PreparedBytes {
 
     /// The payload of a body framed by [`Self::detach`].
     pub(crate) fn payload(body: TrustedBytes) -> Result<TrustedBytes, OpeningsError> {
+        let skew = Self::payload_offset(body.bytes())?;
+        body.skip(skew)
+            .ok_or_else(|| invalid_setup("truncated prepared payload body"))
+    }
+
+    pub(crate) fn payload_offset(body: &[u8]) -> Result<usize, OpeningsError> {
         let skew = usize::from(
             *body
-                .bytes()
                 .first()
                 .ok_or_else(|| invalid_setup("empty prepared payload body"))?,
         );
         if !(1..=8).contains(&skew) {
             return Err(invalid_setup("malformed prepared payload body skew"));
         }
-        body.skip(skew)
-            .ok_or_else(|| invalid_setup("truncated prepared payload body"))
+        Ok(skew)
     }
 }
 
@@ -164,7 +166,7 @@ impl<'de> Deserialize<'de> for PreparedBytes {
 /// Backend verifier state for the schedule row `row_digest` of one flavor.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct PreparedVerifier {
+pub struct PreparedVerifier {
     pub(crate) flavor: AkitaBackendFlavor,
     pub(crate) row_digest: [u8; SCHEDULE_SELECTION_BYTES],
     /// The backend verifier key (public matrix and prefix registry),
@@ -245,7 +247,14 @@ impl AkitaVerifierSetup {
         }
         let (flavor, schedule, catalog) =
             found.ok_or_else(|| invalid_setup("no catalog of this setup contains the row"))?;
-        let key = self.derive_backend_key(flavor)?;
+        let key = match flavor {
+            AkitaBackendFlavor::Dense => self.dense_verifier()?.setup().clone(),
+            AkitaBackendFlavor::OneHot => {
+                with_one_hot_family!(verifier self.one_hot_verifier()?, |verifier| {
+                    verifier.setup().clone()
+                })
+            }
+        };
         let terminal_ntt = build_riscv64_terminal_ntt_cache(&key, &schedule, selection.row_digest)
             .map_err(invalid_setup)?;
         let mut key_bytes = Vec::with_capacity(key.serialized_size(Compress::No));
@@ -395,7 +404,7 @@ impl AkitaVerifierSetup {
             .ok_or_else(|| invalid_setup("truncated key padding"))?;
         let setup = AkitaBackendVerifierSetup::borrow_trusted(key).map_err(invalid_setup)?;
         let verifier = self
-            .one_hot_scheme()?
+            .typed_one_hot_catalog()?
             .verifier_for_selection(
                 setup,
                 proof.selection(),
@@ -420,11 +429,12 @@ mod wire_tests {
     #[test]
     fn current_setup_encoding_decodes_with_optional_payloads() {
         // Frozen transport fixture: small dimensions, digest [3; 32], K16,
-        // OneHot catalog Some(b"abc"), no prepared verifier. Catalog validity
-        // is checked by the backend separately from this wire-format contract.
+        // OneHot catalog Some(b"abc"), no prepared verifier, no setup-prefix
+        // commitments. Catalog validity is checked by the backend separately
+        // from this wire-format contract.
         const BYTES: &[u8] = &[
             2, 1, 1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
-            3, 3, 3, 3, 3, 3, 16, 1, 1, 0, 1, 3, 97, 98, 99, 0,
+            3, 3, 3, 3, 3, 3, 16, 1, 1, 0, 1, 3, 97, 98, 99, 0, 0,
         ];
         let config = bincode::config::standard();
         let (setup, consumed): (AkitaVerifierSetup, _) =
@@ -441,6 +451,7 @@ mod wire_tests {
             }
             .into(),
             prepared: None,
+            setup_prefixes: None,
             backend_cache: Default::default(),
         };
         assert_eq!(consumed, BYTES.len());
@@ -455,10 +466,11 @@ mod wire_tests {
         )
         .is_err());
 
-        let mut prepared_bytes = BYTES[..BYTES.len() - 1].to_vec();
+        let mut prepared_bytes = BYTES[..BYTES.len() - 2].to_vec();
         prepared_bytes.extend_from_slice(&[1, 1]); // Some, OneHot
         prepared_bytes.extend_from_slice(&[4; 32]);
         prepared_bytes.extend_from_slice(&[0, 1, 1, 9, 0]); // None, Some([9]), None
+        prepared_bytes.push(0);
         expected.prepared = Some(PreparedVerifier {
             flavor: AkitaBackendFlavor::OneHot,
             row_digest: [4; 32],

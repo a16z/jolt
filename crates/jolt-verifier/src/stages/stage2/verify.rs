@@ -10,7 +10,7 @@ use jolt_claims::protocols::jolt::{
 use jolt_claims::NoChallenges;
 use jolt_crypto::VectorCommitment;
 use jolt_field::JoltField;
-use jolt_openings::CommitmentScheme;
+use jolt_openings::VerifierCommitmentScheme;
 use jolt_program::preprocess::PublicIoMemory;
 use jolt_transcript::FieldTranscript;
 
@@ -93,7 +93,7 @@ pub fn verify<PCS, VC, T, ZkProof>(
     stage1: &Stage1Output<PCS::Field, VC::Output>,
 ) -> Result<Stage2Output<PCS::Field, VC::Output>, VerifierError>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
     T: FieldTranscript<PCS::Field>,
 {
@@ -273,7 +273,7 @@ fn verify_product_uniskip<PCS, VC, T, ZkProof>(
     stage1: &Stage1Output<PCS::Field, VC::Output>,
 ) -> Result<ProductUniskipStep<PCS::Field, VC::Output>, VerifierError>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
     T: FieldTranscript<PCS::Field>,
 {

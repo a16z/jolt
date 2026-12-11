@@ -315,7 +315,18 @@ jq '{hardware_counters, root: (.root | {instructions, cycles, perflevel0}),
 jq '.spans | to_entries | map(select(.value.instructions != null))
     | sort_by(-.value.instructions) | .[:10]
     | map({label: .key, count: .value.count, instructions: .value.instructions})' $S
+
+# The kernel type each batch member's prepare built
+jq -r '.kernels[] | [.span, .kernel] | @tsv' $S
 ```
+
+`kernels` lists, under each batch member's `<Relation>::prepare` span label,
+the `SumcheckKernel` type (`std::any::type_name`) its prepare built. An
+optional member that is absent from the proof, such as an advice phase when
+the guest takes no advice, has no entry. Two implementations of a relation
+show as different entries only when they are different kernel types: the eager
+and streaming RAM RA virtualization factories build the same type, and
+`run.backend` and `run.streaming_families` tell such runs apart.
 
 Arbitrary ad-hoc queries go through Perfetto's `trace_processor` SQL against
 the trace (the same SQL the Perfetto UI runs, now scriptable). Provision the

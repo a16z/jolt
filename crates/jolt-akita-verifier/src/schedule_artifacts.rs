@@ -4,7 +4,7 @@
 use crate::configs::{AkitaChunkProfile, JoltDenseBounded, JoltDenseFull};
 use crate::one_hot_family::{with_one_hot_family, OneHotFamily};
 use akita_config::{CommitmentConfig, TrustedScheduleCatalog};
-use akita_pcs::{AkitaCommitmentScheme, AkitaError};
+use akita_error::AkitaError;
 use akita_schedules::ValidatedScheduleCatalog;
 use jolt_openings::OpeningsError;
 use serde::{Deserialize, Serialize};
@@ -141,7 +141,7 @@ impl AkitaScheduleArtifacts {
     /// they validate the committed artifacts rather than whatever an override
     /// points at.
     pub fn packaged_directory() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("schedules")
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../jolt-akita/schedules")
     }
 
     /// Host/dev loader in the shared-handle form every setup call takes: the
@@ -180,14 +180,15 @@ impl AkitaScheduleArtifacts {
     }
 
     pub fn dense_catalog(&self) -> Result<ValidatedScheduleCatalog, AkitaError> {
-        self.bounded_dense_scheme()
-            .map(|scheme| scheme.schedules().catalog().clone())
+        self.bounded_dense_catalog()
+            .map(|scheme| scheme.catalog().clone())
     }
 
-    pub(crate) fn bounded_dense_scheme(
+    #[doc(hidden)]
+    pub fn bounded_dense_catalog(
         &self,
-    ) -> Result<AkitaCommitmentScheme<JoltDenseBounded>, AkitaError> {
-        AkitaCommitmentScheme::<JoltDenseBounded>::from_schedule_artifact(
+    ) -> Result<TrustedScheduleCatalog<JoltDenseBounded>, AkitaError> {
+        TrustedScheduleCatalog::<JoltDenseBounded>::from_artifact_bytes(
             &self.dense,
             self.dense_profile.witness_cfg(),
         )
@@ -201,10 +202,11 @@ impl AkitaScheduleArtifacts {
         .map(|catalog| catalog.catalog().clone())
     }
 
-    pub(crate) fn full_dense_scheme(
+    #[doc(hidden)]
+    pub fn full_dense_catalog_binding(
         &self,
-    ) -> Result<AkitaCommitmentScheme<JoltDenseFull>, AkitaError> {
-        AkitaCommitmentScheme::<JoltDenseFull>::from_schedule_artifact(
+    ) -> Result<TrustedScheduleCatalog<JoltDenseFull>, AkitaError> {
+        TrustedScheduleCatalog::<JoltDenseFull>::from_artifact_bytes(
             &self.full_dense,
             self.dense_profile.witness_cfg(),
         )

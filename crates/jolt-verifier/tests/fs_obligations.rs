@@ -133,6 +133,7 @@ fn production_sources(workspace: &Path) -> Vec<PackageSource> {
                     "jolt-verifier"
                         | "jolt-dory"
                         | "jolt-akita"
+                        | "jolt-akita-verifier"
                         | "jolt-spartan-verifier"
                         | "jolt-hyperkzg"
                 )

@@ -102,7 +102,7 @@ pub use curve::{DoryCurveScheme as PCS, DoryField as F};
 #[cfg(feature = "host")]
 pub use jolt_field::JoltField;
 #[cfg(feature = "host")]
-pub use jolt_openings::CommitmentScheme;
+pub use jolt_openings::{CommitmentScheme, VerifierCommitmentScheme};
 #[cfg(feature = "host")]
 pub use jolt_program::preprocess::JoltProgramPreprocessing;
 #[cfg(feature = "host")]

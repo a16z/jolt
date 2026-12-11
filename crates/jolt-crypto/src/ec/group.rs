@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 /// # Invariant: `Default` is the identity
 ///
 /// `Default::default()` must equal [`JoltGroup::identity()`]. Generic
-/// aggregation code (e.g. `combine_commitments` in `jolt_crypto::commitment`)
+/// aggregation code (e.g. the default `HomomorphicCommitment::combine`)
 /// seeds accumulators with `Default::default()`; a non-identity default would
 /// silently offset every aggregate.
 ///

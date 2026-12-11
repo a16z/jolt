@@ -16,7 +16,7 @@ use ark_serialize::CanonicalSerialize;
 #[cfg(all(feature = "prover-fixtures", feature = "zk"))]
 use jolt_field::CanonicalBytes;
 #[cfg(all(feature = "prover-fixtures", feature = "zk"))]
-use jolt_openings::CommitmentScheme;
+use jolt_openings::VerifierCommitmentScheme;
 #[cfg(all(feature = "prover-fixtures", feature = "zk"))]
 use jolt_prover::dory::{DoryCurveScheme, DoryField, DoryG1, DoryVc};
 #[cfg(all(feature = "prover-fixtures", feature = "zk"))]
@@ -31,7 +31,7 @@ use jolt_verifier::JoltProofClaims;
 use jolt_zk::BlindFoldProof;
 
 #[cfg(all(feature = "prover-fixtures", feature = "zk"))]
-type DoryOpeningProof = <DoryCurveScheme as CommitmentScheme>::Proof;
+type DoryOpeningProof = <DoryCurveScheme as VerifierCommitmentScheme>::Proof;
 
 #[cfg(all(feature = "prover-fixtures", feature = "zk"))]
 const DEFAULT_SAMPLES: usize = 64;
