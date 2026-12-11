@@ -28,6 +28,7 @@ members = [
   "crates/jolt-claims",
   "crates/jolt-claims-derive",
   "crates/jolt-akita",
+  "crates/jolt-akita-verifier",
   "crates/jolt-zk",
   "crates/jolt-crypto",
   "crates/jolt-program",
@@ -57,6 +58,7 @@ members = [
   "crates/jolt-kernels-derive",
   "crates/jolt-metal",
   "crates/jolt-prover",
+  "crates/jolt-cuda",
   "tracer",
   "common",
   "jolt-platform",
@@ -91,6 +93,9 @@ members = [
   "examples/sha2-chain/guest",
   "examples/sha3-chain",
   "examples/sha3-chain/guest",
+  "examples/mldsa-verify",
+  "examples/mldsa-verify/guest",
+  "examples/mldsa-verify/verifier",
   "examples/multi-function",
   "examples/multi-function/guest",
   "examples/alloc",
@@ -315,9 +320,8 @@ digest = "0.11"
 spongefish = { version = "=0.8.0", default-features = false }
 jolt-optimizations = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
 dory = { package = "dory-pcs", version = "0.6.0", features = [
-  "backends",
-  "cache",
   "disk-persistence",
+  "prepared-cache",
   "zk",
 ] }
 akita-algebra = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "d50f700fb1a292395a717cef0e6f437c7ce2cdb1", default-features = false }
@@ -326,6 +330,7 @@ akita-error = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "d50f
 akita-pcs = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "d50f700fb1a292395a717cef0e6f437c7ce2cdb1", default-features = false }
 akita-planner = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "d50f700fb1a292395a717cef0e6f437c7ce2cdb1", default-features = false }
 akita-schedules = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "d50f700fb1a292395a717cef0e6f437c7ce2cdb1", default-features = false }
+akita-serialization = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "d50f700fb1a292395a717cef0e6f437c7ce2cdb1" }
 akita-challenges = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "d50f700fb1a292395a717cef0e6f437c7ce2cdb1", default-features = false }
 akita-types = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "d50f700fb1a292395a717cef0e6f437c7ce2cdb1", default-features = false }
 akita-params = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "d50f700fb1a292395a717cef0e6f437c7ce2cdb1", default-features = false }
@@ -379,6 +384,9 @@ objc2 = { version = "0.6.4", default-features = false }
 objc2-foundation = { version = "0.3.2", default-features = false }
 objc2-metal = { version = "0.3.2", default-features = false }
 
+# CUDA driver API, loaded at run time (see crates/jolt-cuda)
+libloading = "0.9.1"
+
 # Numeric
 num = "0.4.3"
 num-integer = { version = "0.1.45", default-features = false }
@@ -427,7 +435,7 @@ ctor = { version = "0.6" }
 hex-literal = "1.1.0"
 inventory = "0.3"
 hex = "0.4.3"
-spinners = { version = "4.2.0", default-features = false }
+spinners = { version = "5.0.0", default-features = false }
 
 # Testing
 criterion = { version = "0.8.2", features = ["html_reports"] }
@@ -459,6 +467,7 @@ secp256k1 = { version = "0.33", features = ["recovery", "rand"] }
 common = { path = "./common", default-features = false }
 tracer = { path = "./tracer", default-features = false }
 jolt-akita = { path = "./crates/jolt-akita" }
+jolt-akita-verifier = { path = "./crates/jolt-akita-verifier", default-features = false }
 jolt-zk = { path = "./crates/jolt-zk" }
 jolt-claim-expr = { path = "./crates/jolt-claim-expr" }
 jolt-claims = { path = "./crates/jolt-claims" }

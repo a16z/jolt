@@ -11,10 +11,11 @@ use akita_types::{
     AkitaVerifierSetup as BackendSetup, SetupPrefixVerifierRegistry,
 };
 use jolt_akita::{
-    AkitaBatchProof, AkitaChunkProfile, AkitaCommitment, AkitaField, AkitaNativeBatching,
-    AkitaScheduleArtifacts, AkitaScheme, AkitaSetupParams, AkitaVerifierResources,
-    AkitaVerifierSetup, TrustedBytes,
+    prepare_verifier_resources, AkitaBatchProof, AkitaChunkProfile, AkitaCommitment, AkitaField,
+    AkitaNativeBatching, AkitaScheduleArtifacts, AkitaScheme, AkitaSetupParams,
+    AkitaVerifierResources, AkitaVerifierSetup, TrustedBytes,
 };
+use jolt_akita_verifier::AkitaVerifierScheme;
 use jolt_field::Ring;
 use jolt_openings::{
     BatchOpeningScheme, CommitmentScheme, EvaluationClaim, VerifierCommitmentScheme,
@@ -160,11 +161,23 @@ impl ScalarFixture {
     }
 
     fn verify(&self, value: AkitaField) -> bool {
+        self.verify_with::<AkitaScheme>(value)
+    }
+
+    fn verify_with<PCS>(&self, value: AkitaField) -> bool
+    where
+        PCS: VerifierCommitmentScheme<
+            Field = AkitaField,
+            Output = AkitaCommitment,
+            Proof = AkitaBatchProof,
+            VerifierSetup = AkitaVerifierSetup,
+        >,
+    {
         let config = bincode::config::standard();
         let encoded = bincode::serde::encode_to_vec(&self.setup, config).unwrap();
         let (transported, _): (AkitaVerifierSetup, _) =
             bincode::serde::decode_from_slice(&encoded, config).unwrap();
-        AkitaScheme::verify(
+        PCS::verify(
             &self.commitment,
             &self.point,
             value,
@@ -200,7 +213,7 @@ fn full_setup_import_verifies_distinct_rows_without_preselection() {
         AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::new(8, 2)),
     ))
     .unwrap();
-    let body = AkitaVerifierResources::prepare([Ok(capacity.clone())])
+    let body = prepare_verifier_resources([Ok(capacity.clone())])
         .unwrap()
         .prepared_setup_bytes()
         .unwrap();
@@ -260,6 +273,9 @@ fn full_setup_import_verifies_offloaded_fold_and_requires_its_prefixes() {
         .recursive_folds
         .iter()
         .any(|fold| fold.params.setup_prefix().is_some()));
+    // The transported setup carries the fold's prefix commitments.
+    assert!(fixture.verify_with::<AkitaVerifierScheme>(fixture.value));
+    assert!(!fixture.verify_with::<AkitaVerifierScheme>(fixture.value + AkitaField::from_u64(1)));
     let body = AkitaVerifierResources::prepare([Ok(fixture.setup.clone())])
         .unwrap()
         .prepared_setup_bytes()
@@ -303,7 +319,7 @@ fn full_setup_import_rejects_wrong_capacity_seed_and_truncated_bodies() {
         Arc::clone(&artifacts),
     ))
     .unwrap();
-    let body = AkitaVerifierResources::prepare([Ok(setup.clone())])
+    let body = prepare_verifier_resources([Ok(setup.clone())])
         .unwrap()
         .prepared_setup_bytes()
         .unwrap();

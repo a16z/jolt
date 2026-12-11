@@ -44,8 +44,10 @@ impl Default for AkitaVerificationContext<'_> {
 
 #[derive(Clone)]
 pub struct InheritedSetupClaims {
-    pub(crate) level: u32,
-    pub(crate) statement: SetupBatchStatement<AkitaField>,
+    #[doc(hidden)]
+    pub level: u32,
+    #[doc(hidden)]
+    pub statement: SetupBatchStatement<AkitaField>,
 }
 
 impl Debug for InheritedSetupClaims {

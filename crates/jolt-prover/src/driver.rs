@@ -40,6 +40,7 @@ use jolt_verifier::stages::relations::{
     SumcheckOutputClaims, SumcheckOutputPoints,
 };
 use jolt_verifier::VerifierError;
+use tracing::field::display;
 use tracing::Span;
 
 use crate::ProverError;
@@ -193,7 +194,8 @@ pub fn mid_stage_flamegraph(
 }
 
 /// Mint one required member's kernel through the source's [`PrepareKernel`]
-/// slot.
+/// slot, and record its type as the `kernel` field of the current span, the
+/// member's `<Relation>::prepare` span.
 pub fn prepare_required<F, R, B>(
     kernels: &mut KernelContext<'_, F, B>,
     relation: &R,
@@ -206,12 +208,14 @@ where
     R: ConcreteSumcheck<F>,
     B: PrepareKernel<F, R> + ?Sized,
 {
-    Ok(kernels.prepare(ProverInputs {
+    let kernel = kernels.prepare(ProverInputs {
         relation,
         claims,
         points,
         challenges,
-    })?)
+    })?;
+    let _ = Span::current().record("kernel", display(kernel.implementation()));
+    Ok(kernel)
 }
 
 /// Mint one `Option` member's kernel when present. Presence must agree across
@@ -317,7 +321,11 @@ macro_rules! __stage_member {
         >
     };
     (prepare required $member:ident, $relation:ident, $source:expr, $batch:expr, $inputs:expr, $points:expr, $challenges:expr) => {
-        ::tracing::info_span!(concat!(stringify!($relation), "::prepare")).in_scope(|| {
+        ::tracing::info_span!(
+            concat!(stringify!($relation), "::prepare"),
+            kernel = ::tracing::field::Empty
+        )
+        .in_scope(|| {
             $crate::driver::prepare_required::<F, $relation<F>, _>(
                 $source,
                 &$batch.$member,
@@ -328,7 +336,11 @@ macro_rules! __stage_member {
         })?
     };
     (prepare optional $member:ident, $relation:ident, $source:expr, $batch:expr, $inputs:expr, $points:expr, $challenges:expr) => {
-        ::tracing::info_span!(concat!(stringify!($relation), "::prepare")).in_scope(|| {
+        ::tracing::info_span!(
+            concat!(stringify!($relation), "::prepare"),
+            kernel = ::tracing::field::Empty
+        )
+        .in_scope(|| {
             $crate::driver::prepare_optional::<F, $relation<F>, _>(
                 $source,
                 $batch.$member.as_ref(),
