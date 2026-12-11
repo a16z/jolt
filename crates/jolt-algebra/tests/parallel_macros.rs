@@ -1,21 +1,16 @@
-//! Serial-vs-parallel equivalence for the `cfg_*!` conditional-parallelism
-//! macros (`solinas::parallel`).
-//!
-//! The macros dispatch on the `parallel` feature at the expansion site, so
-//! this suite exercises the sequential expansions when run without the
-//! feature and the rayon expansions when run with it (`--all-features`);
-//! every assertion compares against an explicitly serial computation, so a
-//! green run in both configurations is the equivalence proof.
+//! The `cfg_*!` macros use the Rayon expansion with `solinas,parallel`
+//! and the sequential expansion with `solinas` alone.
 
 #![cfg(feature = "solinas")]
 
-use jolt_algebra::{Prime64Offset59, Ring, Zero};
+use std::cell::Cell;
 
 #[cfg(feature = "parallel")]
-use jolt_algebra::solinas::parallel::*;
+use jolt_algebra::parallel::*;
+use jolt_algebra::solinas::parallel::cfg_join;
 use jolt_algebra::{
-    cfg_chunks, cfg_chunks_mut, cfg_fold_reduce, cfg_into_iter, cfg_iter, cfg_iter_mut, cfg_join,
-    cfg_try_fold_reduce,
+    cfg_chunks, cfg_chunks_mut, cfg_fold_reduce, cfg_into_iter, cfg_iter, cfg_iter_mut,
+    cfg_try_fold_reduce, Prime64Offset59, Ring, Zero,
 };
 
 type F = Prime64Offset59;
@@ -110,4 +105,20 @@ fn try_fold_reduce_matches_serial_and_propagates_errors() {
         |a: F, b: F| Ok(a + b)
     );
     assert_eq!(failed, Err("sentinel"));
+}
+
+#[test]
+fn try_fold_reduce_evaluates_identity_factory_once() {
+    let evaluations = Cell::new(0);
+    let sum = cfg_try_fold_reduce!(
+        0usize..100,
+        {
+            evaluations.set(evaluations.get() + 1);
+            usize::default
+        },
+        |acc, value| acc.checked_add(value),
+        |lhs, rhs| lhs.checked_add(rhs)
+    );
+    assert_eq!(sum, Some((0usize..100).sum()));
+    assert_eq!(evaluations.get(), 1);
 }
