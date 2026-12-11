@@ -14,7 +14,7 @@ use akita_zk::{
     completion::{
         AkitaCompletionCommitment, AkitaCompletionHint, AkitaCompletionProof,
         AkitaCompletionProver, AkitaCompletionVerifier, CompletionAux2, CompletionPcsProver,
-        CompletionPcsVerifier, CompletionZ31,
+        CompletionPcsVerifier, CompletionZ31, SharedCompletionCoordinates,
     },
     pad_commit::{commit_pad_payload, PadOpening},
 };
@@ -371,7 +371,7 @@ impl AkitaZkShape {
         let bridge = transcript.verifier_message::<[u8; 32]>();
         let context = self.verifier.tail_context(bridge, pads.layout());
         let mut tail_transcript = prover_transcript::<TranscriptSponge>(&TAIL_DOMAIN, &context);
-        let result = with_backend_pool(|| {
+        let (proof, timings) = with_backend_pool(|| {
             prove_with_timings(
                 &tail,
                 relation,
@@ -381,10 +381,7 @@ impl AkitaZkShape {
                 &mut tail_transcript,
                 rng,
             )
-        });
-        let cleanup = tail.completion_pcs().trim_caches();
-        let (proof, timings) = result?;
-        cleanup.map_err(backend_error)?;
+        })?;
         if !tail_transcript.narg_string().is_empty() {
             return Err(ZkError::InvalidRelation {
                 reason: "Akita ZK tail wrote unframed proof bytes",
@@ -456,10 +453,6 @@ impl Completion {
         }
     }
 
-    pub(super) fn trim_caches(&self) -> Result<(), AkitaError> {
-        self.pcs.trim_caches()
-    }
-
     fn prover(
         &self,
     ) -> Result<
@@ -478,9 +471,13 @@ impl Completion {
             self.pcs.catalog.clone(),
             &prover.backend,
             &prover.prefixes,
-            |z, aux, nu_z, nu_aux| {
+            |z: SharedCompletionCoordinates<i32>,
+             aux: SharedCompletionCoordinates<i8>,
+             nu_z,
+             nu_aux| {
                 let backend = &prover.backend;
-                let source_z = backend.import_source(vec![SignedBlockPoly::i32(z, nu_z)?])?;
+                let source_z = backend
+                    .import_source(vec![SignedBlockPoly::shared_i32(z.into_shared(), nu_z)?])?;
                 let z = backend.commit(
                     &self.cat_z,
                     &source_z,
@@ -488,7 +485,8 @@ impl Completion {
                 )?;
                 let profiles =
                     PrecommittedGroupProfiles::from_profiles(vec![*z.committed_group.profile()])?;
-                let source_aux = backend.import_source(vec![SignedBlockPoly::i8(aux, nu_aux)?])?;
+                let source_aux = backend
+                    .import_source(vec![SignedBlockPoly::shared_i8(aux.into_shared(), nu_aux)?])?;
                 let aux = backend.commit(
                     &self.pcs.catalog,
                     &source_aux,
@@ -553,8 +551,18 @@ impl CompletionPcsProver<AkitaField> for Completion {
         nu_z: usize,
         nu_aux: usize,
     ) -> Result<(Self::Commitment, Self::OpeningHint), AkitaError> {
+        self.commit_shared_completion_groups(z.into(), aux.into(), nu_z, nu_aux)
+    }
+
+    fn commit_shared_completion_groups(
+        &self,
+        z: SharedCompletionCoordinates<i32>,
+        aux: SharedCompletionCoordinates<i8>,
+        nu_z: usize,
+        nu_aux: usize,
+    ) -> Result<(Self::Commitment, Self::OpeningHint), AkitaError> {
         self.prover()?
-            .commit_completion_groups(z, aux, nu_z, nu_aux)
+            .commit_shared_completion_groups(z, aux, nu_z, nu_aux)
     }
 
     fn prove_opening(
