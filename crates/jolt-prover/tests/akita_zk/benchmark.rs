@@ -27,7 +27,7 @@ use tracing::{
 use super::preprocess;
 #[cfg(not(feature = "zk"))]
 use super::prove_clear;
-use super::{config, fibonacci, muldiv, sha2, sha2_chain, witness_config};
+use super::{config, fibonacci, mdoc::mdoc, muldiv, sha2, sha2_chain, witness_config};
 #[cfg(feature = "zk")]
 use super::{prepare_verifier, setup, tail, verifier_setup, zk, AkitaZkOpening, OsRng};
 
@@ -250,6 +250,7 @@ fn measure(name: &str) {
         "fib5120000" => fibonacci(5_120_000, 1 << 26),
         "sha2" => sha2(),
         "sha2_chain" => sha2_chain(),
+        "mdoc" => mdoc(),
         _ => panic!("unknown benchmark workload {name}"),
     };
     let config = config(&run);
@@ -261,20 +262,27 @@ fn measure(name: &str) {
         }
         config
     };
-    println!("{name} trace_length={}", config.trace_length);
+    println!(
+        "{name} trace_length={} cycles={}",
+        config.trace_length, run.trace.dimensions.trace_length
+    );
     phase("prover_preprocessing");
     let prep_start = Instant::now();
     #[cfg(not(feature = "zk"))]
     let prep = preprocess(&run, &config);
     #[cfg(feature = "zk")]
     let prover_setup = setup(&config);
+    // The private-advice flag sizes the committed advice groups. The verifier
+    // receives it as a public shape bit, never the advice itself.
+    #[cfg(feature = "zk")]
+    let untrusted_advice = !run.trace.device.untrusted_advice.is_empty();
     #[cfg(feature = "zk")]
     let prep = zk::preprocess_full(
         &super::clear_schedules(),
         &prover_setup,
         run.preprocessing.clone(),
         &config,
-        false,
+        untrusted_advice,
         false,
     )
     .expect("Akita ZK prover preprocessing");
@@ -309,6 +317,9 @@ fn measure(name: &str) {
         prove_clear(&witness, &prep, &config, &io)
     });
     let prove_ms = prove_start.elapsed().as_secs_f64() * 1e3;
+    // The verifier sees the public input and output, never the advice.
+    let mut io = io;
+    io.untrusted_advice.clear();
     phase("proof_size");
     let bytes = postcard::to_stdvec(&proof)
         .expect("encode benchmark proof")
@@ -339,7 +350,7 @@ fn measure(name: &str) {
     #[cfg(feature = "zk")]
     let verifier_setup = {
         let setup = verifier_setup(&config);
-        let _ = prepare_verifier(&verifier_prep, &setup, &config, (false, false))
+        let _ = prepare_verifier(&verifier_prep, &setup, &config, (untrusted_advice, false))
             .expect("Akita ZK verifier preprocessing");
         setup
     };

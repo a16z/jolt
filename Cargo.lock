@@ -4163,6 +4163,7 @@ dependencies = [
  "jolt-field",
  "jolt-host",
  "jolt-inlines-keccak256",
+ "jolt-inlines-p256",
  "jolt-inlines-secp256k1",
  "jolt-inlines-sha2",
  "jolt-kernels",
@@ -4178,6 +4179,7 @@ dependencies = [
  "jolt-verifier",
  "jolt-witness",
  "jolt-zk",
+ "p256",
  "postcard",
  "rand_core 0.6.4",
  "rayon",
@@ -4630,6 +4632,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d1525a2a28c7f4fa0fc98bb91ae755d1e2d1505079e05539e35bc876b5d65ae9"
 dependencies = [
  "regex-automata",
+]
+
+[[package]]
+name = "mdoc-verify-guest"
+version = "0.1.0"
+dependencies = [
+ "jolt-inlines-p256",
+ "jolt-inlines-sha2",
+ "jolt-sdk",
+ "serde",
 ]
 
 [[package]]

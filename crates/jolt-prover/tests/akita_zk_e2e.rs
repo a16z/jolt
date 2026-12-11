@@ -10,10 +10,13 @@
 
 mod support;
 
+extern crate jolt_inlines_p256;
 extern crate jolt_inlines_sha2;
 
 #[path = "akita_zk/benchmark.rs"]
 mod benchmark;
+#[path = "akita_zk/mdoc.rs"]
+mod mdoc;
 #[cfg(feature = "zk")]
 #[path = "akita_zk/schedule_cases.rs"]
 mod schedule_cases;
