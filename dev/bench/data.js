@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797020453879,
+  "lastUpdate": 1797020566131,
   "repoUrl": "https://github.com/a16z/jolt",
   "entries": {
     "Benchmarks": [
@@ -282106,6 +282106,270 @@ window.BENCHMARK_DATA = {
           {
             "name": "stdlib-mem",
             "value": 888688,
+            "unit": "KB",
+            "extra": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "8365992+moodlezoup@users.noreply.github.com",
+            "name": "Michael Zhu",
+            "username": "moodlezoup"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f7afe2b72b1abd04786486d9ab2b78df7f630b41",
+          "message": "feat(profiling): record the kernel each sumcheck member built (S1) (#2589)\n\n* feat(kernels): name the implementation behind every backend slot\n\nEvery slot trait gains `implementation()`, defaulting to the concrete\ntype's `type_name`: `PrepareKernel`, `BuildRoundScheduler`,\n`SumcheckKernel`, `UniskipKernel`, both `CommitWitness` traits,\n`JointOpeningPolynomials` and `RamInitialOpeningEvaluation`.\n\n`#[derive(KernelSlots)]` forwards `implementation()` through each\ndelegating `PrepareKernel` impl, so the registry reports the installed\nfactory instead of `JoltBackend`, and emits a `KernelSlot<F, R>` impl whose\n`NAME` is the registry field's identifier. `KernelContext::registry`\nexposes the registry for the bespoke slots' records.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* feat(prover): record slot provenance into summary.json\n\nThe generated stage drivers record `slot`, `prepared_by` and `kernel` on\neach member's `<Relation>::prepare` span; an absent optional member runs no\nfactory and records nothing. The commit, uni-skip, RAM-initial-opening and\njoint-opening seam spans record `slot` and `prepared_by`, and each\n`prove_stage1`..`prove_stage7` span records its `round_scheduler` factory.\n\njolt-profiling collects the records into `summary.json` as\n`slots: [{stage, slot, prepared_by, kernel}]`, one entry per distinct\nrecord in trace order, and the taxonomy moves to version 6. `declined`\nwaits for `DeviceSlot`, its first producer.\n\nTests: the summary pipeline attributes and deduplicates records; a\njolt-prover test proves fibonacci (full program) and advice_consumer\n(committed program, both advice kinds) and checks the reported slots\nagainst the verifier's stage member lists, and checks that streaming RAM\nnames its own RA virtualization factory; the profiling smoke test asserts\nthe section is present.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* docs(kernels-derive): reflow the crate doc\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* refactor(profiling): reduce slot provenance to the built kernel\n\nEach batch member's prepare span records only the type of the\nSumcheckKernel it built, and summary.json collects those records as\n`kernels`. The kernel type already distinguishes a CPU kernel, a\nscanner port and a full device kernel, and the span label identifies\nthe slot, so the factory name, the KernelSlot trait, implementation()\non the other slot traits, the round-scheduler record and the taxonomy\nbump go. The spec's S1 sections are amended to match.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(profiling): take kernel records from `jolt_` spans only\n\n`summary.json`'s `kernels` read the `kernel` field of every span, so an\noptimized Akita profile of fibonacci at 2^22 cycles also listed two of\nAkita's setup spans (`stage3_setup_coefficient_pass`,\n`stage3_setup_index_pass`). The summary now reads the field only from\nspans whose tracing target starts with `jolt_`.\n\nTests:\n- the summary test's trace has Akita's `stage3_setup_index_pass` span\n  carrying `kernel` (skipped), a `jolt_` span other than a prepare span\n  carrying it (listed), one span with two kernels, one kernel under two\n  spans, a prepare span without the field and a span with another field;\n- a jolt-prover test runs the generated toy stage driver under the\n  profile subscriber stack and checks `kernels` in the resulting summary:\n  the type each present member built, through the required and the\n  optional macro arm, and no entry from an absent optional member. It\n  runs in CI, which the profiling smoke test does not, and makes\n  jolt-profiling a dev-dependency. The dev-dependency names the\n  `summary` feature, so it does not rest on the workspace entry's\n  default features, which #2583 turns off;\n- the smoke test checks that the registers claim reduction's entry names\n  the reference kernel.\n\nDocs: the spec and the book now say that the record tells implementations\napart only when they are different kernel types, with examples of\nfactories that share a type. The spec also covers the wrapper kernel,\nrequires a device-backed implementation to be a different type from its\nCPU fallback, and has the porting checklist and B1's forced-decline test\ncheck it.\nThe book and `taxonomy.rs` say that an absent optional member has no\nrecord. The spec's remaining references to the first version's `slots`\ntable, factory names and per-slot scope follow the `kernels` design, and\nthe telemetry spec lists the new section.\n\nStyle: `driver.rs` uses the imported `Span`.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-11T11:06:36-08:00",
+          "tree_id": "61695bd5ee18a853fc8ddd71898b3dd8b5efb37f",
+          "url": "https://github.com/a16z/jolt/commit/f7afe2b72b1abd04786486d9ab2b78df7f630b41"
+        },
+        "date": 1797020554350,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "advice-demo-time",
+            "value": 4.4774,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "advice-demo-mem",
+            "value": 888412,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "alloc-time",
+            "value": 1.4693,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "alloc-mem",
+            "value": 463944,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-mem",
+            "value": 464420,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-mem",
+            "value": 463848,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-time",
+            "value": 0.8033,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-mem",
+            "value": 464200,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-mem",
+            "value": 888428,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-time",
+            "value": 1.7518,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-mem",
+            "value": 464080,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-time",
+            "value": 4.7371,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-mem",
+            "value": 464376,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-time",
+            "value": 5.4134,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-mem",
+            "value": 122264,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "modinv-time",
+            "value": 1.9966,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "modinv-mem",
+            "value": 888964,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-time",
+            "value": 0.6133,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-mem",
+            "value": 464408,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-time",
+            "value": 0.4503,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-mem",
+            "value": 464264,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-time",
+            "value": 25.6523,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-mem",
+            "value": 463312,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "random-time",
+            "value": 6.1082,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "random-mem",
+            "value": 464080,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-time",
+            "value": 36.5123,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-mem",
+            "value": 727760,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-time",
+            "value": 17.6043,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-mem",
+            "value": 607612,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-time",
+            "value": 71.963,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-mem",
+            "value": 619060,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-time",
+            "value": 1.8203,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-mem",
+            "value": 464052,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-time",
+            "value": 2.1223,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-mem",
+            "value": 464256,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-time",
+            "value": 17.8166,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-mem",
+            "value": 888552,
             "unit": "KB",
             "extra": ""
           }
