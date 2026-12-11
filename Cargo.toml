@@ -219,6 +219,8 @@ ark-serialize = { git = "https://github.com/a16z/arkworks-algebra", branch = "de
 # When Akita depends on a Jolt crate from this Git source, redirect it to the
 # workspace copy so both sides resolve a single package identity and share the
 # same Rust types.
+# jeth's inline crates consume jolt-inlines-sdk from it, and must register
+# with the workspace's tracer.
 [patch."https://github.com/a16z/jolt"]
 jolt-algebra = { path = "crates/jolt-algebra" }
 jolt-claim-expr = { path = "crates/jolt-claim-expr" }
@@ -228,6 +230,7 @@ jolt-sumcheck = { path = "crates/jolt-sumcheck" }
 jolt-transcript = { path = "crates/jolt-transcript" }
 jolt-zk = { path = "crates/jolt-zk" }
 jolt-inlines-ntt = { path = "jolt-inlines/ntt" }
+jolt-inlines-sdk = { path = "jolt-inlines/sdk" }
 
 [workspace.metadata.cargo-machete]
 ignored = ["jolt-sdk"]
@@ -512,3 +515,9 @@ jolt-inlines-bigint = { path = "./jolt-inlines/bigint", default-features = false
 jolt-inlines-secp256k1 = { path = "./jolt-inlines/secp256k1", default-features = false }
 jolt-inlines-grumpkin = { path = "./jolt-inlines/grumpkin", default-features = false }
 jolt-inlines-p256 = { path = "./jolt-inlines/p256", default-features = false }
+# The host side of jeth's own inline instructions. `jolt-prover prepare` builds the
+# `ethereum-block` benchmark guest from Cargo's checkout of this revision, so the three
+# lines move together: scripts/bench/ethereum-block/README.md has the bump procedure.
+jeth-inlines-blake2f = { git = "https://github.com/a16z/jeth", rev = "c1fc8cf1bf15379bf4e3db220da6960aa7d228b4", default-features = false }
+jeth-inlines-bls12-381 = { git = "https://github.com/a16z/jeth", rev = "c1fc8cf1bf15379bf4e3db220da6960aa7d228b4", default-features = false }
+jeth-inlines-bn254 = { git = "https://github.com/a16z/jeth", rev = "c1fc8cf1bf15379bf4e3db220da6960aa7d228b4", default-features = false }
