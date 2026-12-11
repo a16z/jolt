@@ -247,12 +247,11 @@ fn drop_after_a_handoff_frees_after_a_queued_read() {
     assert_same(&read(&copy, &context), &first, "queued read");
 }
 
-/// Drops a buffer that `owner` owns while `owner` has a read of it queued,
-/// then allocates on `other` and overwrites the allocation. The buffer must
-/// be freed on `owner`, after the read: freed on `other` instead, its bytes
-/// would go at once to `other`'s next allocation, whose overwrite would
-/// change the read's result. Each test calls this in a process, and so a
-/// pool, of its own.
+/// A buffer dropped while `owner` has a read of it queued must be freed on
+/// `owner`, after the read: freed on `other` instead, its bytes would go at
+/// once to `other`'s next allocation, whose overwrite would change the
+/// read's result. Each test calls this in a process, and so a pool, of its
+/// own.
 fn drop_frees_on_the_owning_lane(owner: Lane, other: Lane) {
     let context = context(&ContextOptions::default());
     let (owner_stream, other_stream) = (context.stream(owner), context.stream(other));

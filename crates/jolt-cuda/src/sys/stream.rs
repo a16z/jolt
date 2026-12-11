@@ -104,9 +104,10 @@ impl BoundStream<'_> {
         driver.check(status, "cuStreamSynchronize")
     }
 
-    /// Waits for the stream after an attempt to enqueue work on it,
-    /// `enqueued`. If the wait fails, its error is returned, since it says
-    /// what state the stream is in, and a failed enqueue is logged.
+    /// Waits for the stream after an attempt to enqueue work on it, whose
+    /// result is `enqueued`. If the wait fails, returns its error, since it
+    /// says what state the stream is in, and logs a failed `enqueued`;
+    /// otherwise returns `enqueued`.
     pub(super) fn synchronize_after(
         &self,
         enqueued: Result<(), CudaError>,
