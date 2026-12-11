@@ -78,8 +78,8 @@ Each invariant names the mechanism that enforces it.
    - After admission, any device failure is a typed error that fails the proof: no silent retry, and no partial result handed to the CPU.
    - Under `Policy::Strict` a decline is itself an error.
    - *Enforced by:* `DeviceSlot`, the single place this policy is implemented.
-7. **Provenance.** Every slot call records the concrete implementation that served it, including a CPU kernel running a device scanner. Profiles and tests can read the record. Silent fallback is a bug (`specs/clean-slate-prover.md`, "Seam contract" item 5).
-   - *Enforced by:* S1 below, plus Strict-mode e2e tests that assert the expected served-by set.
+7. **Provenance.** Every present batch member's prepare records the type of the kernel it built; these records are a proof's served-by set. A device-backed implementation must be a different kernel type from its CPU fallback, so that the set shows which members a device served: a scanner-generic kernel names its scanner in its type, which distinguishes a CPU kernel running a device scanner from one running the CPU scanner. Profiles and tests can read the set. Silent fallback is a bug (`specs/clean-slate-prover.md`, "Seam contract" item 5). The slots outside the batches join the set when they gain a device implementation (see Provenance (S1)).
+   - *Enforced by:* S1 below, which records the type; Strict-mode e2e tests that assert the expected served-by set; and, for the different-type rule, the porting checklist (step 5) and B1's forced-decline test, in which the pilot's entry names the CPU scanner.
 8. **No panics in device-facing code.** `jolt-cuda` and `jolt-kernels-cuda` non-test code does not `unwrap`, `expect`, `panic!`, `unreachable!` or index without a checked bound. This matches `jolt-metal` invariant 5.
    - *Unsafe confinement:* `unsafe` is confined to `jolt_cuda::sys` (FFI), `jolt_cuda::launch` (the generated launcher body), and each kernel's single typed launcher, whose `SAFETY:` comment names the kernel's documented bounds contract.
    - *Enforced by:* crate-root lints on both crates (`clippy::unwrap_used`, `expect_used`, `panic`, `indexing_slicing`).
@@ -152,9 +152,9 @@ These hold once the A, S and B PRs have merged. Each PR's own criteria are liste
 - [ ] `cargo run -p jolt-cuda --example cuda_probe` prints the device descriptor on a GPU machine (exit 0) and exits 2 elsewhere.
 - [ ] `profile --backend cuda --name fibonacci` writes a `summary.json` with:
   - the device descriptor;
-  - the per-slot served-by table, in which the registers claim reduction is served by the optimized kernel with the CUDA scanner, and every other slot by its optimized kernel;
+  - the served-by set (`kernels`), in which the registers claim reduction is served by the optimized kernel with the CUDA scanner, and every other entry equals the `--backend optimized` run's;
   - transfer totals.
-- [ ] With and without the `cuda` feature, `profile --backend optimized` selects the same implementations (an identical served-by table). In clear builds it also produces identical proof bytes; in `zk` builds the kernel outputs at fixed challenges are equal and the proof verifies (invariant 1).
+- [ ] With and without the `cuda` feature, `profile --backend optimized` builds the same kernel types (an identical served-by set). In clear builds it also produces identical proof bytes; in `zk` builds the kernel outputs at fixed challenges are equal and the proof verifies (invariant 1).
 - [ ] Grep gates: no `cfg(feature = "cuda")` outside the places invariant 4 lists, no `__CUDA_ARCH__` outside `jolt-cuda/include/`, and no `env::var` in device-facing non-test code.
 
 ### Testing Strategy
@@ -187,16 +187,16 @@ No host oracle is kept in production code under `expect(dead_code)`, and no test
 - admission arithmetic, including duplicate ordinals whose combined demand exceeds one device;
 - header freshness;
 - gang ordering and determinism, against a host `WorkerResource` implementation;
-- the provenance report.
+- the served-by set.
 
-**Modes.** E2E arms run Dory clear, Dory ZK (`--features prover-fixtures,zk`) and Akita (`--features akita,prover-fixtures`). The pilot is instantiated for `Fr` and `Fp128`. Field-inline-only slots stay CPU until kernels for them land. The served-by table asserts all of this.
+**Modes.** E2E arms run Dory clear, Dory ZK (`--features prover-fixtures,zk`) and Akita (`--features akita,prover-fixtures`). The pilot is instantiated for `Fr` and `Fp128`. Field-inline-only slots stay CPU until kernels for them land. Each arm's expected served-by set covers all of this.
 
 **Local report.** `scripts/cuda-report.sh` runs everything the GPU lane runs and adds sanitizer and version detail. Until A6's runner exists, PRs that need a GPU paste its output from any GPU of compute capability 7.5 or higher; a rented one is fine. PRs that change an sm_80+ branch in `jolt-cuda/include/` paste its output from an sm_80+ machine.
 
 ### Performance
 
 - **CPU backends:** no change.
-  - The scaffolding adds no code to CPU paths. S1 adds one span field per slot call, and B1 moves the registers claim reduction's two passes behind a scanner trait.
+  - The scaffolding adds no code to CPU paths. S1 adds one span field per batch member's prepare, and B1 moves the registers claim reduction's two passes behind a scanner trait.
   - Check with `profile --backend optimized --name sha2-chain` before and after S1 and B1, within noise.
 - **Transfers:** pinned, double-buffered H2D of the trace reaches at least 80% of the host-to-device bandwidth `cuda_probe --bandwidth` measures on the same machine, at 2^24 rows. `summary.json` reports the measured figure.
 - **Launch overhead:** `examples/launch_latency.rs` (A3, `required-features = ["gpu-tests"]`) reports empty-kernel launch-plus-sync latency. Kernel PRs use it to choose between a scanner port and a full device round loop.
@@ -383,14 +383,14 @@ Uni-skip, commit, joint-opening and RAM-initial-opening slots get the same wrapp
 
 Both are backend-agnostic and ungated, so `jolt-metal` can use them too.
 
-**Provenance (S1).** A slot's record names both the factory that prepared it and the kernel it built, because the kernel type alone is ambiguous: the eager (`OptimizedBackend`) and streaming (`StreamingRamRaVirtualization`) RAM RA virtualization factories both build a `RamRaVirtualizationKernel`.
-- Every slot trait gains `fn implementation(&self) -> &'static str`, defaulting to `std::any::type_name::<Self>()`: `PrepareKernel`, `SumcheckKernel`, `UniskipKernel`, `CommitWitness`, `JointOpeningPolynomials`, `RamInitialOpeningEvaluation` and `BuildRoundScheduler`. A scanner-generic kernel's name includes its scanner type.
-- The generated stage drivers record the factory's and the built kernel's names on each member's existing prepare span. The commit, uni-skip, RAM-initial-opening and joint-opening slots record their factory's name on their existing spans.
-- The round scheduler gets a factory-only record. Each stage declares a scheduler-factory field on its enclosing `prove_stageN` span and records the factory name there when it calls `build_round_scheduler`. The returned `RoundScheduler` needs no name method.
-- `kernel` is present only for slots whose factory returns a `SumcheckKernel`.
-- A record is written only when a slot runs. An optional member whose instance is absent, such as an advice phase in a proof without advice (`prepare_optional` returns `None`), runs no factory and records nothing.
-- `jolt-profiling` collects the fields into `summary.json` as `slots: [{stage, slot, prepared_by, kernel, declined}]`. This is a taxonomy version bump.
-- An admitted `DeviceSlot` reports itself as `prepared_by`. A declining one reports the fallback factory that ran, with the `Decline` in `declined`, so the record shows which path served the slot.
+**Provenance (S1).** Each batch member's `<Relation>::prepare` span records `kernel`, the type of the `SumcheckKernel` it built, from `SumcheckKernel::implementation()` (default `std::any::type_name::<Self>()`). `jolt-profiling` collects the `kernel` field of every span whose tracing target starts with `jolt_` into `summary.json` as `kernels: [{span, kernel}]`, one entry per distinct pair, in trace order. It skips other spans, because Akita's `stage3_setup_*` spans use the same field name. The record tells two implementations apart only when they are different kernel types, so a device-backed implementation must be a different type from its CPU fallback (invariant 7):
+- A scanner-generic kernel names its scanner type, so a scanner port shows the CUDA scanner when its `DeviceSlot` is admitted and the CPU scanner when it declines.
+- A kernel that owns its device round loop is its own type.
+- A kernel that wraps another records its own type, not the one it wraps. `RamAddressKernel` wraps the optimized RAM RAF evaluation and RAM output check kernels when the RAM read-write schedule leaves cycle rounds after its first phase, which only tests configure today; under the default schedule those members record the inner kernel. The PR that ports a wrapped kernel to a device makes the record name the device kernel.
+- A record is written only when a member runs. An optional member whose instance is absent, such as an advice phase in a proof without advice, records nothing.
+- The factory is not recorded, so two factories that build the same kernel type share an entry. Most eager and streaming pairs do: the eager and streaming RAM RA virtualization factories both build a `RamRaVirtualizationKernel`. So do some reference and optimized pairs: both tiers' advice claim-reduction factories build a `CycleReductionKernel`. The summary's `run.backend` and `run.streaming_families` tell such runs apart. The span label identifies the slot, since the registry has one `PrepareKernel` slot per relation.
+- The uni-skip, commit, RAM-initial-opening, joint-opening and round-scheduler slots gain a record in the PR that gives them their first device implementation.
+- B1 adds the decline reason: a declining `DeviceSlot` records its `Decline` on the same span, and the summary's record gains `declined`.
 
 **Configuration.**
 
@@ -435,7 +435,7 @@ The execution backend is a value carried by `JoltBackend`. It is never a PCS typ
 
 #### Observability
 
-- Every device slot call is a span carrying its relation, factory and kernel names, decline (if any), plan bytes and gang size.
+- A device slot call is recorded on the span of the slot it serves, which for a batch member is its `<Relation>::prepare` span: the kernel type (S1) and, from B1, the decline (if any), plan bytes and gang size.
 - `CudaBackend` keeps a per-proof `TransferTally` (bytes and count per direction, plus wall time) in `ProofSession`; there are no global atomics. The profiler writes it to `summary.json`.
 - Kernel timing uses CUDA events on the compute lane where a span would otherwise time an asynchronous call. This lands with the first kernel family that overlaps work.
 - No `diagnostics` feature: diagnostics use tracing levels.
@@ -506,7 +506,7 @@ The two sources against this spec, dimension by dimension:
   - the GPU-test, architecture-branch and report rules;
   - the constant-time non-guarantee.
 - `book/src/dev/cuda.md`: building with `--features cuda`, `JOLT_CUDA_ARCHS`, running `gpu::` tests, `scripts/cuda-report.sh`, running a benchmark campaign with `scripts/cuda-campaign.sh`, the porting checklist, and attribution.
-- `book/src/usage/profiling/zkvm_profiling.md`: `--backend cuda`, `--gpus`, `--cuda-strict`, and the `slots` and `transfers` sections of `summary.json`.
+- `book/src/usage/profiling/zkvm_profiling.md`: `--backend cuda`, `--gpus`, `--cuda-strict`, and the `kernels` and `transfers` sections of `summary.json`.
 - `book/src/dev/testing-gates.md`: the CUDA lanes and the `gpu` label.
 
 ## Execution
@@ -515,7 +515,7 @@ Each PR builds, lints and tests on its own and leaves main shippable. A-series P
 
 | PR | Title | Depends on | Size (non-test lines, approximate) | Co-authors, by source |
 |---|---|---|---|---|
-| S1 | Slot provenance in spans and `summary.json` | — | 300 | — |
+| S1 | Kernel provenance in prepare spans and `summary.json` | — | 100 | — |
 | A1 | `jolt-cuda`: driver, devices, errors, probe, report script, isolation check, GPU-less lane | — | 1,050 | #1618 (GPU-less lane); prototype (driver table) |
 | A2 | `jolt-cuda`: streams, fences, pooled buffers, pinned staging | A1 | 1,200 | #1618 (pool policy, staging); prototype (lanes, fences) |
 | A3 | `jolt-cuda-build`, `kernels!`/`device_abi!`, `Module`, header generation, sanitizer report | A2 | 1,300 | — |
@@ -527,12 +527,12 @@ Each PR builds, lints and tests on its own and leaves main shippable. A-series P
 
 S1 and A1 can proceed in parallel. After A2, the A3 → A4 chain and A5 proceed in parallel. A6 lands once a16z IT has provisioned the runner; nothing before B2 waits for it.
 
-**S1 — Slot provenance.**
-- *Contents:* add `implementation()` to every slot trait, `PrepareKernel` and `BuildRoundScheduler` included (default `type_name`); record the factory and kernel names on the existing spans; collect `slots` into `summary.json`; bump the taxonomy version.
+**S1 — Kernel provenance.**
+- *Contents:* `SumcheckKernel::implementation()` (default `type_name`); the stage drivers record it as `kernel` on each member's `<Relation>::prepare` span; `jolt-profiling` collects `kernels` into `summary.json`; the field is additive, so the taxonomy version is unchanged.
 - *Accept when:*
-  - `profile --backend optimized --streaming ram` lists the streaming RAM factories, and a test asserts that its RAM RA virtualization entry differs from the eager run's;
-  - a `jolt-prover` test proves `fibonacci` and `advice_consumer` under a capturing subscriber. For each proof it checks the reported slots against the dispatches required by that protocol and preprocessing mode, including the round scheduler and any RAM initial openings. It checks that skipped optional members have no entry. Where committed-program preprocessing is supported, one fixture uses it to exercise the bytecode and program-image reduction slots.
-  - `profiling_smoke` asserts that the `slots` section is present;
+  - a `jolt-profiling` test builds `kernels` from a trace, one entry per distinct pair in trace order, and skips a dependency's span that carries a `kernel` field;
+  - a `jolt-prover` test profiles a generated stage driver and finds each present member's kernel type in `kernels`, and no entry from an absent optional member;
+  - `profiling_smoke` asserts that the registers claim reduction's entry names the reference kernel;
   - no proof-byte change.
 
 **A1 — Driver and devices.**
@@ -596,7 +596,7 @@ S1 and A1 can proceed in parallel. After A2, the A3 → A4 chain and A5 proceed 
   - the CUDA scanner's `Q` and fold tables equal the CPU scanner's at 2^10–2^20 cycles on `Fr`, and on `Fp128` in an `akita` build, at gangs `[0]` and `[0, 0]`, on traces whose loads and stores have nonzero addresses, such as the `memory_ops` guest's;
   - the kernel's round polynomials and output claims equal the reference tier's, in clear and `zk` builds;
   - host admission tests decline gang `[0, 0]` when the two workers' combined demand exceeds the card;
-  - a forced `Capacity` decline is recorded and falls back under `Fallback`, and errors under `Strict`;
+  - a forced `Capacity` decline is recorded and falls back under `Fallback`, where the pilot's `kernels` entry names the CPU scanner, and errors under `Strict`;
   - a benchmark campaign on B1's head meets the Performance pilot targets, with its table in the PR body;
   - `profile --backend optimized` is unchanged within noise.
 
@@ -630,7 +630,7 @@ A kernel PR needs no benchmark run. A PR that claims a speedup gives a same-GPU 
 2. Declare its kernels in the family's `abi` module and regenerate headers.
 3. Implement either a scanner (form a, invariant 14; the seam and constructor go through `jolt_kernels::__device`) or a `DeviceKernel` with a pure `plan` and `prepare` (form b).
 4. Add one installer line.
-5. Add tests against the CPU scanner or the reference tier at small sizes, plus the existing Strict e2e.
+5. Add tests against the CPU scanner or the reference tier at small sizes, plus the existing Strict e2e, whose expected served-by set gains the port's kernel type. That type differs from its CPU fallback's (invariant 7).
 6. If the PR claims a speedup, add its same-GPU table.
 7. Add the co-author trailers for each source the port draws on (see Attribution).
 

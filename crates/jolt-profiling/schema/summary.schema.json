@@ -31,6 +31,14 @@
       },
       "default": {}
     },
+    "kernels": {
+      "description": "The kernels the run built: the distinct (span label, `kernel` field)\npairs, in trace order, over spans whose tracing target starts with\n`jolt_`. Batch members' `<Relation>::prepare` spans carry the field.",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/KernelRecord"
+      }
+    },
     "peak_footprint_gib": {
       "description": "Process-lifetime peak physical footprint, in GiB, sampled with\n`peak_rss_gib`. On macOS it counts pages the kernel compressed under\nmemory pressure, which RSS omits (the `peak memory footprint` of\n`/usr/bin/time -l`); elsewhere it equals `peak_rss_gib`.",
       "type": [
@@ -206,6 +214,24 @@
       "required": [
         "total_bytes",
         "roots"
+      ]
+    },
+    "KernelRecord": {
+      "description": "A span label and the `kernel` field one of its instances recorded.",
+      "type": "object",
+      "properties": {
+        "kernel": {
+          "description": "The type of the `SumcheckKernel` the span built.",
+          "type": "string"
+        },
+        "span": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "span",
+        "kernel"
       ]
     },
     "PrivilegeScope": {
