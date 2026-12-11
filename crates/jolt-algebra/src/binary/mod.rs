@@ -60,15 +60,32 @@ pub use f8::F8;
 
 use crate::{CanonicalEncoding, Field};
 
+/// Inverts in `GF(2^n)` as `value^(2^n - 2)` by Itoh-Tsujii.
+///
+/// With `b_k = value^(2^k - 1)`, `b_(j + k) = b_j^(2^k) * b_k`. Walking the
+/// bits of `n - 1` from the top builds `b_(n - 1)` in about `2 log2(n)`
+/// multiplications and `n - 2` squarings; one more squaring gives `2^n - 2`.
 fn inverse<F: Field + CanonicalEncoding>(value: F) -> Option<F> {
     if value.is_zero() {
         return None;
     }
-    // After n - 2 iterations the exponent is 2^(n - 1) - 1; square to 2^n - 2.
+    let target = F::MODULUS_BITS - 2;
+    // `result` is `b_k`, starting from `b_1 = value`.
     let mut result = value;
-    for _ in 0..F::MODULUS_BITS - 3 {
-        result = result.square() * value;
+    let mut k = 1;
+    for bit in (0..target.ilog2()).rev() {
+        let mut shifted = result;
+        for _ in 0..k {
+            shifted = shifted.square();
+        }
+        result = shifted * result;
+        k *= 2;
+        if (target >> bit) & 1 == 1 {
+            result = result.square() * value;
+            k += 1;
+        }
     }
+    debug_assert_eq!(k, target);
     Some(result.square())
 }
 
