@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796947789734,
+  "lastUpdate": 1797020453879,
   "repoUrl": "https://github.com/a16z/jolt",
   "entries": {
     "Benchmarks": [
@@ -281842,6 +281842,270 @@ window.BENCHMARK_DATA = {
           {
             "name": "stdlib-mem",
             "value": 889144,
+            "unit": "KB",
+            "extra": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "taghi.badakhshan@layerzerolabs.org",
+            "name": "Taghi B.",
+            "username": "mtbadakhshan"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "60082ae0df65d03309fec4e4ec62018f4da918c7",
+          "message": "feat(jolt-inlines): NTT256, DOT8 and SHAKE inlines for ML-DSA verification (#2566)\n\n* feat(jolt-inlines): NTT256, DOT8 and SHAKE inlines for ML-DSA verification\n\nAdd the inlines a guest needs to verify ML-DSA (FIPS 204) signatures, and an\nexample that verifies ML-DSA-44/65/87 entirely in the guest:\n\n- jolt-inlines-ntt: NTT256_I32_FORWARD / NTT256_I32_INVERSE (256-point\n  negacyclic NTT in FIPS 204 order, Ntt256Table) and NTT64_I32_POINTWISE_DOT8\n  (eight-product overwrite dot; DotBuilder generalized, DOT6 unchanged).\n- jolt-inlines-keccak256: Shake128/Shake256 over the existing bare\n  Keccak-f[1600] inline, with squeeze_lanes for rejection sampling.\n- examples/mldsa-verify: one guest, software and inline backends, cycle\n  comparison, differential tests against RustCrypto ml-dsa (native in CI,\n  traced through the RISC-V emulator as an ignored test).\n\nML-DSA-87 verification drops from 3,824,971 to 1,732,633 cycles (2.21x).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* feat(mldsa-verify): every FIPS 204 verification interface, checked against NIST ACVP\n\nThe guest takes a typed `Message`: ML-DSA.Verify with a context of at most\n255 bytes, HashML-DSA.Verify with all twelve approved pre-hash functions\ncomputed in the guest, ML-DSA.Verify_internal, and external mu.\n\ntests/acvp.rs runs NIST ACVP-Server vectors (commit c719d09) through both\nbackends: a 66-test sigVer subset covering every parameter set, interface and\nrejection reason, and a 12-test sigGen subset with one valid signature per\npre-hash function, which sigVer alone does not pin. The full 180 sigVer and\n360 sigGen files run via ACVP_MLDSA_SIGVER/ACVP_MLDSA_SIGGEN. The differential\ntest against RustCrypto now covers contexts, Verify_internal and external mu,\nincluding a 256-byte context signed as the M' a wrapped length byte would give.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* refactor(mldsa-verify): move the verifier into the mldsa-verifier crate\n\nThe FIPS 204 verifier moves from the guest crate into a no_std library,\nexamples/mldsa-verify/verifier, with `verify_software` and `verify_inlines`\nas its entry points; the guest keeps only the two #[jolt::provable]\nwrappers. Behavior is unchanged; cycle counts move by under 0.1% from codegen\nacross the crate boundary (ML-DSA-87 inlines: 1,729,132 -> 1,730,642). Tests\nand fuzzing can now depend on the verifier without the Jolt host SDK, and an\naudit has one self-contained crate to review.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(mldsa-verify): address review of #2566\n\n- Cargo.lock: keep main's a16z/arkworks-algebra revision (b8f0f512); adding\n  the example had re-resolved the dev/twist-shout branch. The only remaining\n  existing-package change is ctutils 0.4.6 -> 0.4.9, which ml-dsa 0.1.2\n  requires (^0.4.7).\n- CI: new test-mldsa-traced job runs the 78-vector ACVP subset through both\n  RISC-V guests in the tracer, compiling the inlines' riscv64 asm and running\n  their expansions end to end.\n- Tests: the native and traced backend loops move to tests/common.\n- Docs: name the software baseline's NTT accurately, cite NIST's OID registry\n  for the pre-hash OIDs FIPS 204 does not print, and state the inverse NTT's\n  out-of-domain behavior like the forward one.\n- The NTT table test also checks plain zetas from FIPS 204 Appendix B.\n- The example's cycle table labels the baseline \"No-inline cycles\".\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* test(mldsa-verify): shrink the vendored ACVP subsets from 1.15 MB to 440 KB\n\nsigVer keeps one test per interface and rejection reason, rotating the\nparameter set so that every reason is tested at every set (20 of 180, was 66).\nsigGen keeps the smallest valid signature per pre-hash function (12 of 360).\nInjected OID errors are still caught; the full files remain runnable via\nACVP_MLDSA_SIGVER and ACVP_MLDSA_SIGGEN.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-11T11:05:51-08:00",
+          "tree_id": "2a4c9a5055aae2a7a6babb0846e9e89addd22312",
+          "url": "https://github.com/a16z/jolt/commit/60082ae0df65d03309fec4e4ec62018f4da918c7"
+        },
+        "date": 1797020441167,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "advice-demo-time",
+            "value": 4.5513,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "advice-demo-mem",
+            "value": 888420,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "alloc-time",
+            "value": 1.6075,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "alloc-mem",
+            "value": 464168,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-mem",
+            "value": 464332,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-mem",
+            "value": 463592,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-time",
+            "value": 0.8729,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-mem",
+            "value": 463820,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-mem",
+            "value": 888428,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-time",
+            "value": 1.9435,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-mem",
+            "value": 463888,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-time",
+            "value": 5.1629,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-mem",
+            "value": 463912,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-time",
+            "value": 5.4069,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-mem",
+            "value": 132052,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "modinv-time",
+            "value": 2.1201,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "modinv-mem",
+            "value": 888708,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-time",
+            "value": 0.6649,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-mem",
+            "value": 464144,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-time",
+            "value": 0.49,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-mem",
+            "value": 463952,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-time",
+            "value": 27.5037,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-mem",
+            "value": 463964,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "random-time",
+            "value": 6.3683,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "random-mem",
+            "value": 463424,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-time",
+            "value": 40.0813,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-mem",
+            "value": 731836,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-time",
+            "value": 19.6511,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-mem",
+            "value": 605652,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-time",
+            "value": 81.1261,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-mem",
+            "value": 626956,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-time",
+            "value": 1.9929,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-mem",
+            "value": 464108,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-time",
+            "value": 2.3494,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-mem",
+            "value": 464288,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-time",
+            "value": 19.7934,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-mem",
+            "value": 888688,
             "unit": "KB",
             "extra": ""
           }
