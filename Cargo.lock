@@ -2345,6 +2345,7 @@ version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5000015c337323c27819f7aabe6683850d6c0d2465340a142500924577e04fb2"
 dependencies = [
+ "ark-bls12-381",
  "ark-bn254",
  "ark-ec",
  "ark-ff 0.5.0",
@@ -3586,6 +3587,7 @@ dependencies = [
  "akita-params",
  "akita-pcs",
  "akita-types",
+ "ark-bls12-381",
  "ark-bn254",
  "ark-ec",
  "ark-serialize 0.5.0",
@@ -3604,6 +3606,7 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "tracing",
 ]
 

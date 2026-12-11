@@ -320,9 +320,8 @@ digest = "0.11"
 spongefish = { version = "=0.8.0", default-features = false }
 jolt-optimizations = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
 dory = { package = "dory-pcs", version = "0.6.0", features = [
-  "backends",
-  "cache",
   "disk-persistence",
+  "prepared-cache",
   "zk",
 ] }
 akita-algebra = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "d50f700fb1a292395a717cef0e6f437c7ce2cdb1", default-features = false }
