@@ -1,7 +1,7 @@
 use spongefish::{DuplexSpongeInit, Encoding, VerificationError, VerifierState};
 
 use crate::transcript::draw;
-use crate::transcript::sealed::Sealed;
+use crate::transcript::sealed::{Sealed, SealedField};
 use crate::{
     protocol_tag, verifier_transcript, ChallengeCodec, ChallengeSetSize, FieldTranscript,
     UniformBytes,
@@ -31,7 +31,7 @@ use crate::{
 /// time.
 ///
 /// `FieldTranscript`-generic verifiers (`jolt-sumcheck` and stage verifiers,
-/// which read [`FieldTranscript::CHALLENGE_SET`] and price away proof of work
+/// which read [`FieldTranscript::challenge_set`] and price away proof of work
 /// under this transcript, as well as PCS verifiers, which accept
 /// `FieldTranscript` without consulting that price) still accept
 /// `ShapeTranscript`, so it must never back a proof check.
@@ -86,12 +86,21 @@ impl<H: UniformBytes> Sealed for ShapeTranscript<H> {
     }
 }
 
+impl<H, F> SealedField<F> for ShapeTranscript<H>
+where
+    H: UniformBytes,
+    F: ChallengeCodec,
+{
+}
+
 impl<H, F> FieldTranscript<F> for ShapeTranscript<H>
 where
     H: UniformBytes,
     F: ChallengeCodec,
 {
-    const CHALLENGE_SET: ChallengeSetSize = ChallengeSetSize::power_of_two(256);
+    fn challenge_set() -> ChallengeSetSize {
+        ChallengeSetSize::power_of_two(256)
+    }
 
     fn challenge_vector(&mut self, len: usize) -> Result<Vec<F>, VerificationError> {
         draw::<F, _>(self, len, |tape| F::decode_challenges(tape, len))
@@ -132,17 +141,13 @@ mod tests {
 
     #[test]
     fn challenge_set_requires_zero_pow_bits() {
+        type F = Prime64Offset59;
+        let checked = <VerifierState<'_, Keccak> as FieldTranscript<F>>::challenge_set();
+        let shape = <ShapeTranscript<Keccak> as FieldTranscript<F>>::challenge_set();
         assert_eq!(
-            require_no_pow(
-                <VerifierState<'_, Keccak> as FieldTranscript<Prime64Offset59>>::CHALLENGE_SET
-            ),
-            Err(GrindBitsError::NeedsProofOfWork),
+            require_no_pow(checked),
+            Err(GrindBitsError::NeedsProofOfWork)
         );
-        assert_eq!(
-            require_no_pow(
-                <ShapeTranscript<Keccak> as FieldTranscript<Prime64Offset59>>::CHALLENGE_SET
-            ),
-            Ok(()),
-        );
+        assert_eq!(require_no_pow(shape), Ok(()));
     }
 }

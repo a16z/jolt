@@ -1146,7 +1146,8 @@ jobs:
         run: cargo test -p jolt-poly --doc -q
       # nextest skips doctests. These compile_fail examples verify that
       # ShapeTranscript cannot satisfy CheckedTranscript, cannot be passed
-      # to SpartanKey::verify or BlindFoldProtocol::verify, and that
+      # to SpartanKey::verify or BlindFoldProtocol::verify, that a downstream
+      # crate cannot implement FieldTranscript, and that
       # ProverInit::init_seeded stays test-only.
       - name: Test transcript and standalone verifier doctests
         if: matrix.shard == 0
