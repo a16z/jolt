@@ -140,10 +140,6 @@ jobs:
         run: cargo clippy --all --all-targets --features allocative,host,zk
       - name: cargo clippy --no-default-features
         run: cargo clippy --all --all-targets --no-default-features
-      # The `gpu` test modules compile only with `gpu-tests`. Move this step to
-      # cuda.yml when that feature starts running nvcc.
-      - name: cargo clippy -p jolt-cuda --features gpu-tests
-        run: cargo clippy -p jolt-cuda --all-targets --features gpu-tests
       # jolt-transcript's field codecs and sponge backends sit behind features
       # that no workspace consumer enables together, so lint them all here.
       - name: cargo clippy -p jolt-transcript --all-features
@@ -1168,8 +1164,8 @@ jobs:
       - name: Document and doctest jolt-cuda without a CUDA toolkit
         if: matrix.shard == 0
         run: |
-          RUSTDOCFLAGS='-D warnings' cargo doc --no-deps -p jolt-cuda
-          cargo test -p jolt-cuda --doc -q
+          RUSTDOCFLAGS='-D warnings' cargo doc --no-deps -p jolt-cuda -p jolt-cuda-build
+          cargo test -p jolt-cuda -p jolt-cuda-build --doc -q
       - name: Test isolated external sumcheck consumer
         if: matrix.shard == 0
         run: cargo nextest run --manifest-path crates/jolt-sumcheck/tests/external-consumer/Cargo.toml --locked --cargo-quiet

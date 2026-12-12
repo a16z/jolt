@@ -12,20 +12,19 @@
 //! `CUdevice_attribute` and `CUmemPool_attribute` are C enums with no
 //! negative enumerator, which GCC and Clang give the type `unsigned int`;
 //! `CUdevice` is `int`; `CUdeviceptr` is `unsigned long long`; `CUcontext`,
-//! `CUstream`, `CUevent` and `CUmemoryPool` point to opaque structs.
+//! `CUstream`, `CUevent`, `CUmemoryPool`, `CUmodule` and `CUfunction`
+//! point to opaque structs.
 //!
-//! The handle types here own what they wrap and keep what it needs alive:
-//! streams, events and pinned memory hold their context. Their safe methods
-//! are the crate's only route to the driver, and each states the condition
-//! that makes it sound. Device memory is opaque to the host, so a device
-//! address never becomes a host reference; host memory the device reads or
-//! writes is either borrowed for a call that returns only after the copy
-//! completes, or pinned memory that tracks the copies that may still read
-//! it ([`memory`], which also says what a failed wait relies on).
+//! Handles keep their context alive. Device addresses never become host
+//! references. [`memory`] orders copies against host access and documents
+//! what a failed wait relies on. For kernels the caller of [`Module::load`]
+//! guarantees the image and ABI, and the caller of the generated launcher
+//! establishes bounds and access lifetimes, including for mapped memory.
 
 #![expect(unsafe_code, reason = "the CUDA driver API is a C interface")]
 
 mod memory;
+mod module;
 mod stream;
 
 use std::error::Error;
@@ -41,6 +40,7 @@ use crate::error::{CudaError, DriverStatus};
 
 pub use memory::PinnedBuffer;
 pub(crate) use memory::{byte_len, DeviceAllocation, RawPool, RawStaging};
+pub use module::{Function, Module};
 pub(crate) use stream::{RawEvent, RawStream};
 
 pub(crate) type CUresult = c_uint;
@@ -50,6 +50,18 @@ type CUstream = *mut c_void;
 type CUevent = *mut c_void;
 type CUmemoryPool = *mut c_void;
 type CUdeviceptr = c_ulonglong;
+type CUmodule = *mut c_void;
+type CUfunction = *mut c_void;
+#[expect(
+    non_camel_case_types,
+    reason = "the shared driver table names cuda.h types"
+)]
+type CUdevice_attribute = c_uint;
+#[expect(
+    non_camel_case_types,
+    reason = "the shared driver table names cuda.h types"
+)]
+type CUmemPool_attribute = c_uint;
 
 pub(crate) const CUDA_SUCCESS: CUresult = 0;
 pub(crate) const CUDA_ERROR_OUT_OF_MEMORY: CUresult = 2;
@@ -96,45 +108,7 @@ macro_rules! driver_table {
     };
 }
 
-driver_table! {
-    cuInit: fn(c_uint);
-    cuDriverGetVersion: fn(*mut c_int);
-    cuDeviceGetCount: fn(*mut c_int);
-    cuDeviceGet: fn(*mut CUdevice, c_int);
-    cuDeviceGetName: fn(*mut c_char, c_int, CUdevice);
-    cuDeviceTotalMem_v2: fn(*mut usize, CUdevice);
-    cuDeviceGetAttribute: fn(*mut c_int, c_uint, CUdevice);
-    // CUDA 13's `cuda.h` maps `cuCtxCreate` to `cuCtxCreate_v4` and declares
-    // this prototype only under `__CUDA_API_VERSION_INTERNAL`; the driver
-    // still exports it.
-    cuCtxCreate_v2: fn(*mut CUcontext, c_uint, CUdevice);
-    cuCtxPushCurrent_v2: fn(CUcontext);
-    cuCtxPopCurrent_v2: fn(*mut CUcontext);
-    cuCtxDestroy_v2: fn(CUcontext);
-    cuCtxGetStreamPriorityRange: fn(*mut c_int, *mut c_int);
-    cuGetErrorName: fn(CUresult, *mut *const c_char);
-    cuGetErrorString: fn(CUresult, *mut *const c_char);
-    cuStreamCreateWithPriority: fn(*mut CUstream, c_uint, c_int);
-    cuStreamDestroy_v2: fn(CUstream);
-    cuStreamSynchronize: fn(CUstream);
-    cuStreamWaitEvent: fn(CUstream, CUevent, c_uint);
-    cuEventCreate: fn(*mut CUevent, c_uint);
-    cuEventRecord: fn(CUevent, CUstream);
-    cuEventSynchronize: fn(CUevent);
-    cuEventDestroy_v2: fn(CUevent);
-    cuDeviceGetMemPool: fn(*mut CUmemoryPool, CUdevice);
-    cuDeviceGetDefaultMemPool: fn(*mut CUmemoryPool, CUdevice);
-    cuMemPoolGetAttribute: fn(CUmemoryPool, c_uint, *mut c_void);
-    cuMemPoolSetAttribute: fn(CUmemoryPool, c_uint, *mut c_void);
-    cuMemAllocFromPoolAsync: fn(*mut CUdeviceptr, usize, CUmemoryPool, CUstream);
-    cuMemFreeAsync: fn(CUdeviceptr, CUstream);
-    cuMemsetD8Async: fn(CUdeviceptr, u8, usize, CUstream);
-    cuMemcpyHtoDAsync_v2: fn(CUdeviceptr, *const c_void, usize, CUstream);
-    cuMemcpyDtoHAsync_v2: fn(*mut c_void, CUdeviceptr, usize, CUstream);
-    cuMemcpyDtoDAsync_v2: fn(CUdeviceptr, CUdeviceptr, usize, CUstream);
-    cuMemHostAlloc: fn(*mut *mut c_void, usize, c_uint);
-    cuMemFreeHost: fn(*mut c_void);
-}
+include!("sys/table.rs");
 
 /// The `CUdevice_attribute`s this crate reads, with their `cuda.h` values.
 #[derive(Clone, Copy)]

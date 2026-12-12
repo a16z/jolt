@@ -1,6 +1,18 @@
+pub mod abi;
+
+#[test]
+fn test_kernel_header_is_current() {
+    assert_eq!(
+        include_str!("kernels/generated.cuh"),
+        abi::header(),
+        "regenerate with cargo run -p jolt-cuda --example generate_headers"
+    );
+}
+
 #[cfg(feature = "gpu-tests")]
 #[expect(clippy::unwrap_used, reason = "a device error fails the test")]
 mod gpu {
+    mod launch;
     mod memory;
     mod pool;
     mod support;

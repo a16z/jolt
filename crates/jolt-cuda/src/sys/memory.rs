@@ -114,7 +114,7 @@ impl RawPool {
 
 /// Device memory from a pool, freed only by [`RawStream::free`].
 pub(crate) struct DeviceAllocation {
-    address: CUdeviceptr,
+    pub(crate) address: CUdeviceptr,
     bytes: NonZeroUsize,
 }
 

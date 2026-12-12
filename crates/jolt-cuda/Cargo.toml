@@ -2,11 +2,16 @@
 name = "jolt-cuda"
 version = "0.1.0"
 edition = "2021"
+links = "jolt-cuda"
 license = "MIT OR Apache-2.0"
 description = "Prover-only CUDA runtime for Jolt, over the driver API loaded at run time"
 repository = "https://github.com/a16z/jolt"
 keywords = ["SNARK", "cryptography", "cuda", "gpu"]
 categories = ["cryptography"]
+
+[package.metadata.cargo-machete]
+# --with-metadata checks build dependencies but skips the root build.rs.
+ignored = ["jolt-cuda-build"]
 
 [lints]
 workspace = true
@@ -18,5 +23,16 @@ gpu-tests = []
 [dependencies]
 bytemuck = { workspace = true, features = ["must_cast"] }
 libloading = { workspace = true }
+paste = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+
+[build-dependencies]
+jolt-cuda-build = { workspace = true }
+
+[[example]]
+name = "launch_latency"
+required-features = ["gpu-tests"]
+
+[dev-dependencies]
+bytemuck = { workspace = true, features = ["derive"] }

@@ -7,8 +7,8 @@ Design and invariants:
 [`specs/2585-cuda-scaffolding.md`](../../specs/2585-cuda-scaffolding.md).
 
 The crate never enters a verifier dependency graph;
-`scripts/check-gpu-isolation.sh` enforces this in CI. Building it needs no
-CUDA toolkit: the driver's entry points are resolved from `libcuda.so.1` when
+`scripts/check-gpu-isolation.sh` enforces this in CI. The default build needs no
+CUDA toolkit. The driver's entry points are resolved from `libcuda.so.1` when
 first used, all together, so a missing library or entry point is an
 `Unavailable` error rather than a link failure or a panic. On macOS and
 Windows nothing is loaded and every device query returns `Unavailable`;
@@ -23,7 +23,9 @@ targets without dynamic loading, such as `wasm32`, are not supported.
 - A device that supports stream-ordered memory pools
   (`CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED`); `Context::new` refuses any
   other with `Unavailable`.
-- No CUDA toolkit, to build or to run.
+- Only `gpu-tests` needs the toolkit. Its test kernels require compute
+  capability 7.5 or later. CUDA code makes no constant-time guarantee.
+  Execution time may depend on the witness even in a zero-knowledge proof.
 
 `cargo run -p jolt-cuda --example cuda_probe` prints each device's descriptor:
 name, compute capability, SM count, memory, PCI address, memory-pool support
@@ -96,10 +98,39 @@ driver's name for it.
 | Class | Meaning | Caller may |
 |---|---|---|
 | `Unavailable` | no driver, no device, a device without memory pools, or a device that cannot be used now | use a CPU backend |
+| `Setup` | module load or symbol lookup failure | report the failure and use a CPU backend |
 | `Transient` | a refusal that leaves the context usable, such as `CUDA_ERROR_OUT_OF_MEMORY` | fail the proof; prove again on the GPU or the CPU |
 | `Fault` | an illegal address, a launch failure or timeout, an uncorrectable ECC error, a call that broke the runtime's contract (a `Violation`), unusable page-locked memory from the driver, an abandoned `Staging`, or any other status | fail the proof; prove again on the CPU |
 
 The runtime classifies; it never falls back or retries on its own.
+
+## Building and launching kernels
+
+`jolt-cuda-build` compiles one fatbin per `.cu` file. With `gpu-tests` off it
+writes empty fatbins and never runs nvcc. Only the device tests and the
+latency example embed the test images. Build scripts of dependent crates
+can include headers from `DEP_JOLT_CUDA_INCLUDE`.
+
+The compiler is `NVCC`, then `$CUDA_PATH/bin/nvcc`, then `nvcc` on PATH.
+`JOLT_CUDA_ARCHS` defaults to `75;80;86;89;90;120`, requiring CUDA 12.8 or
+later. Older toolkits can use a shorter list such as `75;80`. Each fatbin
+also contains compute_75 PTX. Cargo watches source directories, compiler
+settings and the files nvcc lists in depfiles.
+
+Declare a family with `kernels!` and its C-layout arguments with `device_abi!`.
+See [the test declarations](tests/abi/mod.rs). Include the generated header
+in each translation unit so nvcc checks the definitions against Rust.
+Regenerate the test header without a toolkit:
+
+```bash
+cargo run -p jolt-cuda --example generate_headers
+```
+
+`Module::load` takes a trusted image and resolves the entire declared family.
+A launcher checks the module context and each buffer's owning stream before
+enqueueing work. Its caller must establish the kernel's bounds and any
+host-memory lifetimes. Measure empty-kernel launch plus synchronization with
+`cargo run --release -p jolt-cuda --features gpu-tests --example launch_latency`.
 
 ## GPU tests
 
@@ -126,5 +157,8 @@ scripts/cuda-report.sh
 ```
 
 It records the machine, the driver and toolchain versions and the output of
-`cuda_probe --bandwidth`, then runs the GPU tests. The output is Markdown;
-paste it into the PR description.
+`cuda_probe --bandwidth` and `launch_latency`. It runs the GPU tests directly
+and under Compute Sanitizer's memcheck, racecheck, initcheck and synccheck.
+Paste its Markdown output into the PR description. Only primitive headers in
+`include/` may branch on `__CUDA_ARCH__`. Changes to an sm_80+ path also need
+a report from a device that exercises it.

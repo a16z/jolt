@@ -17,6 +17,9 @@ use crate::sys::{
 pub enum ErrorClass {
     /// No usable driver or device. Use a CPU backend.
     Unavailable,
+    /// The module or a required symbol could not be loaded. Report the
+    /// setup failure and use a CPU backend.
+    Setup,
     /// The driver refused a request for a reason outside the work itself,
     /// such as device memory another process took, and the context stays
     /// usable. Fail the proof; it may be proved again on the GPU or the CPU.
@@ -102,6 +105,12 @@ pub enum CudaError {
         status: DriverStatus,
     },
 
+    #[error("loading CUDA module failed: {status}")]
+    ModuleLoad { status: DriverStatus },
+
+    #[error("resolving CUDA kernel {name} failed: {status}")]
+    KernelLookup { name: String, status: DriverStatus },
+
     /// The device cannot allocate from stream-ordered memory pools
     /// (`CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED` is 0), which every
     /// [`DeviceBuffer`](crate::DeviceBuffer) needs.
@@ -134,11 +143,13 @@ pub enum CudaError {
 /// classed [`ErrorClass::Fault`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum Violation {
+    #[error("kernel name contains a NUL byte")]
+    InvalidName,
     /// A buffer was used on a lane other than the one that owns it.
     #[error("the buffer belongs to the {owner:?} lane, not the {lane:?} lane")]
     WrongLane { owner: Lane, lane: Lane },
     /// A buffer or staging was used with a stream of another context.
-    #[error("the buffer or staging belongs to another context")]
+    #[error("the argument or module belongs to another context")]
     OtherContext,
     /// Bytes `[offset, offset + len)` do not lie inside a buffer of
     /// `capacity` bytes.
@@ -163,6 +174,7 @@ impl CudaError {
             | Self::NoDevice { .. }
             | Self::ComputeModeProhibited { .. }
             | Self::NoMemoryPools { .. } => ErrorClass::Unavailable,
+            Self::ModuleLoad { .. } | Self::KernelLookup { .. } => ErrorClass::Setup,
             Self::Init { status } | Self::Driver { status, .. } => status.class(),
             Self::Contract { .. } | Self::UnusablePinnedMemory { .. } | Self::StagingAbandoned => {
                 ErrorClass::Fault

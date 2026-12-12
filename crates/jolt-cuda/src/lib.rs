@@ -30,6 +30,8 @@
     clippy::unwrap_used
 )]
 
+pub mod launch;
+
 mod buffer;
 mod context;
 mod device;
@@ -37,9 +39,11 @@ mod error;
 mod stream;
 mod sys;
 
+pub use launch::{AbiType, DevicePtr, DevicePtrMut, Grid};
+
 pub use buffer::{DeviceBuffer, Staging};
 pub use context::{Context, ContextOptions, TransferTally, Transfers};
 pub use device::{ComputeCapability, Device, DeviceDescriptor, DriverVersion, PciAddress};
 pub use error::{CudaError, DriverStatus, ErrorClass, Violation};
 pub use stream::{Fence, Lane, Stream};
-pub use sys::PinnedBuffer;
+pub use sys::{Module, PinnedBuffer};

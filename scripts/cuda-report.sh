@@ -13,9 +13,9 @@ export CARGO_TERM_COLOR=never
 
 cd "$(git rev-parse --show-toplevel)"
 dirty=""
-if ! git diff --quiet HEAD -- crates/jolt-cuda Cargo.toml Cargo.lock ||
-  [[ -n "$(git ls-files --others --exclude-standard crates/jolt-cuda)" ]]; then
-  dirty=" (uncommitted changes in crates/jolt-cuda or the manifests)"
+if ! git diff --quiet HEAD -- crates/jolt-cuda crates/jolt-cuda-build Cargo.toml Cargo.lock ||
+  [[ -n "$(git ls-files --others --exclude-standard crates/jolt-cuda crates/jolt-cuda-build)" ]]; then
+  dirty=" (uncommitted changes in CUDA crates or the manifests)"
 fi
 
 cpu="$(awk '/^model name/ { sub(/^[^:]*:[[:space:]]*/, ""); print; exit }' /proc/cpuinfo)"
@@ -29,9 +29,10 @@ elif query="$(nvidia-smi --query-gpu=name,driver_version,memory.total --format=c
 else
   gpus="nvidia-smi failed (exit $?): ${query%%$'\n'*}"
 fi
-if ! command -v nvcc >/dev/null; then
+compiler="${NVCC:-${CUDA_PATH:+$CUDA_PATH/bin/}nvcc}"
+if ! command -v "$compiler" >/dev/null; then
   nvcc="not found"
-elif version="$(nvcc --version 2>&1)"; then
+elif version="$("$compiler" --version 2>&1)"; then
   nvcc="$(sed -n 's/^Cuda compilation tools, //p' <<<"$version")"
 else
   nvcc="nvcc --version failed (exit $?)"
@@ -61,17 +62,49 @@ if [[ $probe -ne 0 ]]; then
   exit "$probe"
 fi
 
+echo
+echo "#### Launch latency"
+echo
+echo '```'
+cargo run --quiet -p jolt-cuda --features gpu-tests --example launch_latency
+echo '```'
+
 log="$(mktemp)"
-set +e
-cargo nextest run -p jolt-cuda --features gpu-tests --cargo-quiet --no-fail-fast \
-  -E 'test(/(^|::)gpu::/)' >"$log" 2>&1
-status=$?
-set -e
+trap 'rm -f "$log"' EXIT
+tests=(cargo nextest run -p jolt-cuda --features gpu-tests --cargo-quiet --no-fail-fast
+  -E 'test(/(^|::)gpu::/)')
 echo
 echo "#### GPU tests"
 echo
 echo '```'
-grep -E '^ +(PASS|FAIL|SIGABRT|SIGSEGV|TIMEOUT|Summary) ' "$log" || cat "$log"
+if ! "${tests[@]}" >"$log" 2>&1; then
+  cat "$log"
+  echo '```'
+  exit 1
+fi
+grep -E '^ +(PASS|Summary) ' "$log" || cat "$log"
 echo '```'
-rm -f "$log"
+
+echo
+echo "#### Compute Sanitizer"
+echo
+echo '```'
+sanitizer="${CUDA_PATH:+$CUDA_PATH/bin/}compute-sanitizer"
+"$sanitizer" --version
+status=0
+for tool in memcheck racecheck initcheck synccheck; do
+  echo "$tool"
+  options=(--tool "$tool" --target-processes all --error-exitcode 86)
+  if [[ $tool == memcheck ]]; then
+    # The missing-symbol test intentionally fails cuModuleGetFunction.
+    options+=(--track-stream-ordered-races all --report-api-errors no)
+  fi
+  if "$sanitizer" "${options[@]}" "${tests[@]}" --test-threads 1 >"$log" 2>&1; then
+    grep -E 'Summary |SUMMARY: ' "$log" || cat "$log"
+  else
+    cat "$log"
+    status=1
+  fi
+done
+echo '```'
 exit "$status"
