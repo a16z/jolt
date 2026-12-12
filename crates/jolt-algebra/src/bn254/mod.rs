@@ -12,18 +12,10 @@ use crate::prime_field::{
 use crate::{CanonicalBytes, CanonicalEncoding, Field, NaiveAccumulator, Ring, WithAccumulator};
 use ark_bn254::{Fq as ArkFq, Fr as ArkFr, FrConfig};
 use ark_ff::{
-    small_element_montgomery_precomputation, BigInteger, PrimeField, UniformRand,
+    small_element_montgomery_precomputation, BigInt, BigInteger, PrimeField, UniformRand,
     PRECOMP_TABLE_SIZE,
 };
 use rand_core::RngCore;
-#[cfg(any(
-    test,
-    all(feature = "field-inline-guest-bn254", target_arch = "riscv64")
-))]
-use {
-    ark_ff::{BigInt, Fp},
-    core::marker::PhantomData,
-};
 
 pub type WideAccumulator = Wide<Fr>;
 pub type FrSmallScalarAccumulator = SmallScalar<Fr>;
@@ -48,6 +40,17 @@ wrap_ark_field!(
 impl Fr {
     /// The modulus as canonical little-endian limbs.
     pub const MODULUS_LIMBS: [u64; 4] = ArkFr::MODULUS.0;
+    /// Montgomery R² mod p in little-endian limbs, with R = 2^256.
+    pub const R2_LIMBS: [u64; 4] = ArkFr::R2.0;
+    /// −p⁻¹ mod 2^64 for Montgomery reduction.
+    pub const INV: u64 = ArkFr::INV;
+
+    /// Inverse of [`Self::inner_limbs`]. Rejects Montgomery residues ≥ p.
+    #[inline]
+    pub fn from_montgomery_limbs(limbs: [u64; 4]) -> Option<Self> {
+        let raw = BigInt(limbs);
+        (raw < ArkFr::MODULUS).then(|| Self(ArkFr::new_unchecked(raw)))
+    }
 }
 
 impl Precomputed for FrConfig {
@@ -77,15 +80,13 @@ native_ark_arithmetic!(Fr, ArkFr);
 impl Fr {
     #[inline(always)]
     fn from_inline_limbs(limbs: [u64; 4]) -> Self {
-        let raw = BigInt(limbs);
+        use jolt_platform::UnwrapOrSpoilProof;
+
         // Montgomery storage is also canonical: allowing f + p breaks limb
         // operations. The advice rows fix the result only modulo p, so the
         // limbs of p also encode zero. A panic would give a dishonest prover a
         // valid proof of a panicking guest; spoil the proof instead.
-        if raw >= ArkFr::MODULUS {
-            jolt_platform::spoil_proof();
-        }
-        Fr(Fp(raw, PhantomData))
+        Self::from_montgomery_limbs(limbs).unwrap_or_spoil_proof()
     }
 }
 

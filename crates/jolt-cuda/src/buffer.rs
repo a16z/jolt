@@ -3,7 +3,7 @@ use std::num::NonZeroUsize;
 use std::rc::Rc;
 use std::time::Instant;
 
-use bytemuck::{must_cast_slice, must_cast_slice_mut, NoUninit, Pod};
+use bytemuck::{must_cast_slice, must_cast_slice_mut, CheckedBitPattern, NoUninit, Pod};
 
 use crate::context::{Context, ContextInner, Direction};
 use crate::error::{CudaError, Violation};
@@ -31,7 +31,8 @@ const POISON: u8 = 0xA5;
 ///
 /// Values cross to the device as their bytes, so uploads need
 /// [`NoUninit`], and read back as bytes the device wrote, so downloads need
-/// [`Pod`]. A buffer starts uninitialized: reading it before writing it
+/// [`Pod`] or an explicit read of the raw bits via [`Self::copy_out_bits`].
+/// A buffer starts uninitialized: reading it before writing it
 /// yields whatever bytes the memory held.
 pub struct DeviceBuffer<T> {
     /// `None` when the values take no bytes.
@@ -207,6 +208,19 @@ impl<T: Pod> DeviceBuffer<T> {
         stream: Stream<'_>,
         offset: usize,
         dst: &mut [T],
+    ) -> Result<(), CudaError> {
+        self.copy_out_bits(stream, offset, dst)
+    }
+}
+
+impl<T: CheckedBitPattern<Bits: Pod>> DeviceBuffer<T> {
+    /// Copies raw bits without constructing a `T`. For fields, validate
+    /// each result with [`CudaField::read`](crate::CudaField::read).
+    pub fn copy_out_bits(
+        &self,
+        stream: Stream<'_>,
+        offset: usize,
+        dst: &mut [T::Bits],
     ) -> Result<(), CudaError> {
         const OPERATION: &str = "DeviceBuffer::copy_out";
         self.check(OPERATION, stream)?;

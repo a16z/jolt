@@ -124,6 +124,9 @@ pub enum CudaError {
         violation: Violation,
     },
 
+    #[error("device returned a noncanonical {field} element")]
+    InvalidReadback { field: &'static str },
+
     /// `cuMemHostAlloc` succeeded but returned a null pointer or one not
     /// aligned for the element type.
     #[error("cuMemHostAlloc returned address {address:#x}, which is null or not aligned to {align} bytes")]
@@ -176,9 +179,10 @@ impl CudaError {
             | Self::NoMemoryPools { .. } => ErrorClass::Unavailable,
             Self::ModuleLoad { .. } | Self::KernelLookup { .. } => ErrorClass::Setup,
             Self::Init { status } | Self::Driver { status, .. } => status.class(),
-            Self::Contract { .. } | Self::UnusablePinnedMemory { .. } | Self::StagingAbandoned => {
-                ErrorClass::Fault
-            }
+            Self::InvalidReadback { .. }
+            | Self::Contract { .. }
+            | Self::UnusablePinnedMemory { .. }
+            | Self::StagingAbandoned => ErrorClass::Fault,
         }
     }
 }
