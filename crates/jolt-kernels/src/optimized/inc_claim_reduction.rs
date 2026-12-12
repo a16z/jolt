@@ -299,7 +299,7 @@ impl<F: JoltField> IncKernel<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for IncKernel<F> {
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for IncKernel<F> {
     fn num_rounds(&self) -> usize {
         self.progress.total()
     }
@@ -309,7 +309,7 @@ impl<F: JoltField> ProveRounds<F> for IncKernel<F> {
         bind: Option<F>,
         _round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
             self.bind(challenge)?;
         }
@@ -365,8 +365,8 @@ impl<F: JoltField> ProveRounds<F> for IncKernel<F> {
         Ok(round_poly_from_skipped_evals(&evals, previous_claim))
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
-        self.bind(bind)
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
+        Ok(self.bind(bind)?)
     }
 }
 
@@ -516,7 +516,7 @@ mod tests {
             // Keeps a first bind's one-time allocations out of the measurement.
             kernel().bind(challenge).unwrap();
             let mut kernel = kernel();
-            let ((), peak) = peak_above_start(|| kernel.bind(challenge).unwrap());
+            let ((), peak) = peak_above_start(|| kernel.bind(challenge).unwrap()).unwrap();
             let tables = 2 * (1 << (LOG_T - 1)) * size_of::<Fr>();
             assert!(
                 (tables..tables + tables / 8).contains(&peak),

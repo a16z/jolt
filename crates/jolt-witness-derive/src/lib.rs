@@ -4,7 +4,8 @@
 //! consumer's data flow, stated as a type — into a [`WitnessBundle`]:
 //!
 //! - `from_row` composes the fields' `Extract`/`ExtractIndexed` impls, so the
-//!   derivation of every field stays single-sourced in `jolt-witness`;
+//!   derivation of every field stays single-sourced in `jolt-witness`; its
+//!   row context lets the lookup extractors share one instruction decode;
 //! - `annotated_ids` exposes the `#[opening(..)]`-annotated fields' ids (the
 //!   stage-0 validation input);
 //! - a `#[cfg(test)]` consistency test per annotated field pins the field's
@@ -99,6 +100,7 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
                 next: ::core::option::Option<&::jolt_witness::__private::TraceRow>,
                 env: &::jolt_witness::witnesses::WitnessEnv<'_>,
             ) -> ::core::result::Result<Self, ::jolt_witness::WitnessError> {
+                let __context = ::jolt_witness::witnesses::ExtractContext::new(row, next, env);
                 ::core::result::Result::Ok(Self {
                     #(#from_row_fields,)*
                 })
@@ -193,7 +195,7 @@ fn from_row_field(field: &BundleField) -> TokenStream2 {
         }
     } else {
         quote! {
-            #name: <#ty as ::jolt_witness::witnesses::Extract>::extract(row, next, env)?
+            #name: <#ty as ::jolt_witness::witnesses::Extract>::extract_in(&__context)?
         }
     }
 }

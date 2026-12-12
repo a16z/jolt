@@ -4,6 +4,7 @@ use jolt_witness::witnesses::{BytecodePc, LookupIndex, RaChunkSelector, Remapped
 use jolt_witness::{WitnessBundle, WitnessError};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
+use std::ops::Range;
 
 use super::constant_suffix::ConstantSuffix;
 use super::instruction_read_raf::InstructionCycleRow;
@@ -46,6 +47,25 @@ pub(crate) fn pushforwards<F: JoltField>(
     k_chunk: usize,
     omit_digit_zero: bool,
 ) -> Result<Vec<Vec<F>>, WitnessError> {
+    pushforwards_beside(rows, point, selectors, k_chunk, omit_digit_zero, None)
+}
+
+/// Workers share the prefix `0..rows`, which must end before or at the constant suffix.
+/// This caller sums ranges from `claim` until it returns `None`, plus all rows from `rows` onward.
+pub(crate) struct SharedRows<'a> {
+    pub(crate) rows: usize,
+    pub(crate) claim: &'a (dyn Fn() -> Option<Range<usize>> + Sync),
+}
+
+/// Like [`pushforwards`], excluding shared prefix ranges claimed elsewhere.
+pub(crate) fn pushforwards_beside<F: JoltField>(
+    rows: &ConstantSuffix<InstructionCycleRow>,
+    point: &[F],
+    selectors: &FamilySelectors,
+    k_chunk: usize,
+    omit_digit_zero: bool,
+    shared: Option<SharedRows<'_>>,
+) -> Result<Vec<Vec<F>>, WitnessError> {
     debug_assert_eq!(rows.len(), 1usize << point.len());
     pushforward_access(
         |index| {
@@ -61,6 +81,7 @@ pub(crate) fn pushforwards<F: JoltField>(
         selectors,
         k_chunk,
         omit_digit_zero,
+        shared,
     )
 }
 
@@ -78,6 +99,7 @@ pub(crate) fn pushforward_access<F: JoltField>(
     selectors: &FamilySelectors,
     k_chunk: usize,
     omit_digit_zero: bool,
+    shared: Option<SharedRows<'_>>,
 ) -> Result<Vec<Vec<F>>, WitnessError> {
     let instruction = selectors.instruction.len();
     let bytecode = selectors.bytecode.len();
@@ -114,10 +136,12 @@ pub(crate) fn pushforward_access<F: JoltField>(
             }
         }
     };
-    let scatter = |mut state: State<F>, outer: usize| -> Result<State<F>, WitnessError> {
-        let base = outer * in_len;
-        for (inner, &weight) in eq.e_in().iter().take(prefix - base).enumerate() {
-            let row = row_at(base + inner)?;
+    // `block` clips each range to one outer equality block, so every row has the same outer weight.
+    let scatter = |mut state: State<F>, rows: Range<usize>| -> Result<State<F>, WitnessError> {
+        let outer = rows.start / in_len;
+        let weights = &eq.e_in()[rows.start - outer * in_len..];
+        for (index, &weight) in rows.zip(weights) {
+            let row = row_at(index)?;
             state.instruction.add(row.lookup_index.0, weight);
             add_other(&mut state.other, &row, weight);
         }
@@ -140,19 +164,56 @@ pub(crate) fn pushforward_access<F: JoltField>(
         }
         left
     };
-    let blocks = prefix.div_ceil(in_len);
-    #[cfg(feature = "parallel")]
-    let mut sums = (0..blocks)
-        .into_par_iter()
-        .try_fold(zero, scatter)
-        .map(|state| state.map(|state| state.sums))
-        .try_reduce_with(|left, right| Ok(merge(left, right)))
-        .transpose()?
-        .unwrap_or_else(zero_sums);
-    #[cfg(not(feature = "parallel"))]
-    let mut sums = {
-        let _ = merge;
-        (0..blocks).try_fold(zero(), scatter)?.sums
+    let own_start = shared.as_ref().map_or(0, |shared| shared.rows.min(prefix));
+    let block = |outer: usize, rows: &Range<usize>| {
+        rows.start.max(outer * in_len)..rows.end.min((outer + 1) * in_len)
+    };
+    let blocks = |rows: Range<usize>| rows.start / in_len..rows.end.div_ceil(in_len);
+    let own = own_start..prefix;
+    let sum_own = || {
+        #[cfg(feature = "parallel")]
+        let sums = blocks(own.clone())
+            .into_par_iter()
+            .try_fold(zero, |state, outer| scatter(state, block(outer, &own)))
+            .map(|state| state.map(|state| state.sums))
+            .try_reduce_with(|left, right| Ok(merge(left, right)))
+            .transpose()?
+            .unwrap_or_else(zero_sums);
+        #[cfg(not(feature = "parallel"))]
+        let sums = blocks(own.clone())
+            .try_fold(zero(), |state, outer| scatter(state, block(outer, &own)))?
+            .sums;
+        Ok::<_, WitnessError>(sums)
+    };
+    let mut sums = match shared {
+        None => sum_own()?,
+        Some(shared) => {
+            let take_claims = || {
+                let mut state = zero();
+                while let Some(rows) = (shared.claim)() {
+                    for outer in blocks(rows.clone()) {
+                        state = scatter(state, block(outer, &rows))?;
+                    }
+                    // A task holds its worker until the claims run out; let
+                    // other pending work through between them.
+                    #[cfg(feature = "parallel")]
+                    let _ = rayon::yield_now();
+                }
+                Ok::<_, WitnessError>(state.sums)
+            };
+            #[cfg(feature = "parallel")]
+            let (own, claimed) = rayon::join(sum_own, || {
+                (0..rayon::current_num_threads())
+                    .into_par_iter()
+                    .with_max_len(1)
+                    .map(|_| take_claims())
+                    .try_reduce_with(|left, right| Ok(merge(left, right)))
+                    .unwrap_or_else(|| Ok(zero_sums()))
+            });
+            #[cfg(not(feature = "parallel"))]
+            let (own, claimed) = (sum_own(), take_claims());
+            merge(own?, claimed?)
+        }
     };
     let tail = row_at(prefix)?;
     let weight = EqPolynomial::suffix_sum(point, prefix);
@@ -191,7 +252,6 @@ impl<F: JoltField> InstructionHistogram<F> {
     fn new(columns: usize, k_chunk: usize, block_len: usize, omit_zero: bool) -> Self {
         // Blocks need 32 rows per accumulator byte to amortize clearing and
         // marginalizing the tables: 1,024 rows for Fp128 and 4,096 for Fr.
-        // Smaller Fr blocks measured slower than direct digits.
         if omit_zero
             && k_chunk == PAIRED_K_CHUNK
             && columns > 0

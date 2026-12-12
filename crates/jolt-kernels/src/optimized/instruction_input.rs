@@ -35,7 +35,10 @@ use jolt_witness::{JoltWitnessPlane, WitnessBundle, WitnessError};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
-use super::support::{pin_derived_term, BundleStore, GruenRoundMessage, RoundProgress};
+use super::support::{
+    fold_out_in_prefix_with_threshold, pin_derived_term, BundleStore, GruenRoundMessage,
+    RoundProgress,
+};
 use crate::{
     KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
 };
@@ -50,6 +53,28 @@ const LATE_PURGE_ROUNDS: usize = 8;
 
 #[cfg(feature = "parallel")]
 const MATERIALIZE_CHUNK: usize = 1 << 12;
+
+/// Below this pair count, dense sumcheck rounds run serially on the calling
+/// thread to avoid Rayon synchronization against concurrent head-start work.
+const SERIAL_DENSE_PAIR_CUTOFF: usize = 1 << 13;
+
+fn bind_prefix_serial_in_place<F: JoltField>(values: &mut Vec<F>, scalar: F, boundary: F) {
+    let n = values.len();
+    if n == 0 {
+        return;
+    }
+    let pairs = n / 2;
+    for k in 0..pairs {
+        let lo = values[2 * k];
+        let hi = values[2 * k + 1];
+        values[k] = scalar.mul_add(hi - lo, lo);
+    }
+    if !n.is_multiple_of(2) {
+        let lo = values[n - 1];
+        values[pairs] = scalar.mul_add(boundary - lo, lo);
+    }
+    values.truncate(n.div_ceil(2));
+}
 
 /// One cycle's ten operand/flag values as native scalars.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, WitnessBundle)]
@@ -93,7 +118,7 @@ impl InstructionInputRow {
     }
 
     #[inline]
-    fn field_values<F: JoltField>(&self) -> [F; NUM_TABLES] {
+    pub(crate) fn field_values<F: JoltField>(&self) -> [F; NUM_TABLES] {
         [
             self.is_rs1.to_field(),
             self.rs1_value.to_field(),
@@ -285,28 +310,26 @@ impl<F: JoltField> OptimizedInstructionInputKernel<F> {
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
         let pairs = self.prefix_len.div_ceil(2);
-        let coefficients = self.gruen.par_fold_out_in_prefix(
+        let threshold = SERIAL_DENSE_PAIR_CUTOFF + 1;
+        let coefficients = fold_out_in_prefix_with_threshold(
+            &self.gruen,
             pairs,
+            threshold,
             || [F::Accumulator::default(); 4],
             |lanes, row, _x_in, e_in| {
-                // Separate left/right lanes let gamma be applied once per
-                // block, rather than once per row or evaluation point.
                 let mut inner = [F::Accumulator::default(); 4];
                 for pair in 0..5 {
                     let (flag_0, flag_1) = pair_at(2 * pair, row);
                     let (value_0, value_1) = pair_at(2 * pair + 1, row);
-                    let flag_m = flag_1 - flag_0;
-                    let value_m = value_1 - value_0;
                     let offset = if pair < 2 { 0 } else { 2 };
                     inner[offset].fmadd(flag_0, value_0);
-                    inner[offset + 1].fmadd(flag_m, value_m);
+                    inner[offset + 1].fmadd(flag_1 - flag_0, value_1 - value_0);
                 }
                 for (lane, inner) in lanes.iter_mut().zip(inner) {
                     lane.fmadd(e_in, inner.reduce());
                 }
             },
-            |_x_out, e_out, lanes| {
-                let [left_0, left_2, right_0, right_2] = lanes;
+            |_x_out, e_out, [left_0, left_2, right_0, right_2]| {
                 [
                     e_out * (right_0.reduce() + self.gamma * left_0.reduce()),
                     e_out * (right_2.reduce() + self.gamma * left_2.reduce()),
@@ -324,10 +347,11 @@ impl<F: JoltField> OptimizedInstructionInputKernel<F> {
                 previous_claim,
                 round,
                 || {
-                    // Exceptional equality challenges require q(1) explicitly.
                     suffix
-                        + self.gruen.par_fold_out_in_prefix(
+                        + fold_out_in_prefix_with_threshold(
+                            &self.gruen,
                             pairs,
+                            threshold,
                             F::Accumulator::default,
                             |sum, row, _x_in, e_in| {
                                 let values = core::array::from_fn(|i| pair_at(i, row).1);
@@ -504,8 +528,14 @@ impl<F: JoltField> OptimizedInstructionInputKernel<F> {
                 }
             }
             InputState::Dense(tables) => {
-                for (table, tail) in tables.iter_mut().zip(self.tail) {
-                    let _ = bind_prefix_in_place(table, challenge, tail);
+                if self.prefix_len <= 2 * SERIAL_DENSE_PAIR_CUTOFF {
+                    for (table, tail) in tables.iter_mut().zip(self.tail) {
+                        bind_prefix_serial_in_place(table, challenge, tail);
+                    }
+                } else {
+                    for (table, tail) in tables.iter_mut().zip(self.tail) {
+                        let _ = bind_prefix_in_place(table, challenge, tail);
+                    }
                 }
                 if self.progress.bound() + 1 == LATE_PURGE_ROUNDS {
                     purge_retained_memory(self.progress.total());
@@ -534,7 +564,7 @@ impl<F: JoltField> OptimizedInstructionInputKernel<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for OptimizedInstructionInputKernel<F> {
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for OptimizedInstructionInputKernel<F> {
     fn num_rounds(&self) -> usize {
         self.progress.total()
     }
@@ -544,15 +574,15 @@ impl<F: JoltField> ProveRounds<F> for OptimizedInstructionInputKernel<F> {
         bind: Option<F>,
         round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
             self.bind(challenge)?;
         }
-        self.message(round, previous_claim)
+        Ok(self.message(round, previous_claim)?)
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
-        self.bind(bind)
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
+        Ok(self.bind(bind)?)
     }
 }
 

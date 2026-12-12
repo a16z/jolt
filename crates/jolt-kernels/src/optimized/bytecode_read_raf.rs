@@ -55,6 +55,7 @@ use jolt_claims::protocols::jolt::geometry::claim_reductions::bytecode::NUM_BYTE
 use jolt_claims::protocols::jolt::geometry::dimensions::{
     committed_address_chunks, REGISTER_ADDRESS_BITS,
 };
+
 use jolt_claims::protocols::jolt::JoltOpeningId;
 use jolt_claims::OutputClaims;
 use jolt_field::{Accumulator, JoltField};
@@ -63,7 +64,7 @@ use jolt_poly::bind_prefix_in_place;
 use jolt_poly::{
     EqPolynomial, IdentityPolynomial, MultilinearEvaluation, Polynomial, UnivariatePoly,
 };
-use jolt_sumcheck::{ProveRounds, SumcheckError};
+use jolt_sumcheck::ProveRounds;
 use jolt_verifier::stages::relations::{
     ConcreteSumcheck, SumcheckInputClaims, SumcheckOutputClaims,
 };
@@ -147,13 +148,6 @@ fn stage_pushforwards<F: JoltField, R>(
         .chain(weighted_cycle_points)
         .map(|point| eq_table(&point[hi_bits..]))
         .collect::<Vec<_>>();
-
-    // Routing and every worker accumulator are bounded independently of the bytecode
-    // domain. Splitting a high-eq block is valid: its multiplier distributes over
-    // the low-eq sums from each batch and fragment.
-    const TILE_ADDRESSES: usize = 1024;
-    const BATCH_ROWS: usize = 1 << 18;
-    const FRAGMENT_ROWS: usize = 4096;
 
     // Small domains avoid routing overhead. Their direct accumulators share a
     // fixed per-call budget, so adding Rayon workers cannot multiply scratch
@@ -256,6 +250,13 @@ fn stage_pushforwards<F: JoltField, R>(
                 .partial,
         );
     }
+
+    // Routing and every worker accumulator are bounded independently of the bytecode
+    // domain. Splitting a high-eq block is valid: its multiplier distributes over
+    // the low-eq sums from each batch and fragment.
+    const TILE_ADDRESSES: usize = 1024;
+    const BATCH_ROWS: usize = 1 << 18;
+    const FRAGMENT_ROWS: usize = 4096;
 
     struct RoutedRow<F> {
         cycle: usize,
@@ -406,7 +407,14 @@ impl<F: JoltField> PrepareKernel<F, BytecodeReadRafAddressPhase<F>>
         let rows = InstructionCycleRow::shared_for_next_consumer(session, witness, cycles)?;
         let representatives = rows.representatives();
         let push_pc = InstructionCycleRow::bytecode_pc;
-        if representatives.iter().any(|row| push_pc(row) >= addresses) {
+
+        #[cfg(feature = "parallel")]
+        let out_of_domain = representatives
+            .par_iter()
+            .any(|row| push_pc(row) >= addresses);
+        #[cfg(not(feature = "parallel"))]
+        let out_of_domain = representatives.iter().any(|row| push_pc(row) >= addresses);
+        if out_of_domain {
             return Err(KernelError::InvariantViolation {
                 reason: "bytecode index outside the padded bytecode domain",
             });
@@ -767,7 +775,7 @@ impl<F: JoltField> AddressKernel<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for AddressKernel<F> {
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for AddressKernel<F> {
     fn num_rounds(&self) -> usize {
         self.progress.total()
     }
@@ -777,7 +785,7 @@ impl<F: JoltField> ProveRounds<F> for AddressKernel<F> {
         bind: Option<F>,
         _round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
             self.bind(challenge);
         }
@@ -792,7 +800,7 @@ impl<F: JoltField> ProveRounds<F> for AddressKernel<F> {
         Ok(round_poly_from_skipped_evals(&evals, previous_claim))
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
         self.bind(bind);
         Ok(())
     }
@@ -1287,6 +1295,18 @@ struct CycleKernel<F: JoltField> {
     output_openings: Vec<JoltOpeningId>,
 }
 impl<F: JoltField> CycleKernel<F> {
+    fn suffix_endpoints(&self, first_pair: usize, ra_tail: &[F]) -> (F, F) {
+        let (lo, hi) = self.combined.suffix_pair_sums(first_pair);
+        #[cfg(feature = "akita")]
+        let (lo, hi) = {
+            let (fused_lo, fused_hi) = self.fused_combined.suffix_pair_sums(first_pair);
+            let inc = self.rows.fused_inc_tail();
+            (lo + inc * fused_lo, hi + inc * fused_hi)
+        };
+        let ra = ra_tail.iter().copied().product::<F>();
+        (lo * ra, hi * ra)
+    }
+
     fn bind(&mut self, challenge: F) -> Result<(), WitnessError> {
         self.combined.bind(challenge);
         #[cfg(feature = "akita")]
@@ -1521,7 +1541,7 @@ impl<F: JoltField> CycleKernel<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for CycleKernel<F> {
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for CycleKernel<F> {
     fn num_rounds(&self) -> usize {
         self.progress.total()
     }
@@ -1531,7 +1551,7 @@ impl<F: JoltField> ProveRounds<F> for CycleKernel<F> {
         bind: Option<F>,
         _round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
             self.bind(challenge).map_err(rows_unavailable)?;
         }
@@ -1562,16 +1582,8 @@ impl<F: JoltField> ProveRounds<F> for CycleKernel<F> {
             ),
         };
 
-        let (tail_lo, tail_hi) = self.combined.suffix_pair_sums(half);
-        #[cfg(feature = "akita")]
-        let (tail_lo, tail_hi) = {
-            let (fused_lo, fused_hi) = self.fused_combined.suffix_pair_sums(half);
-            let inc = self.rows.fused_inc_tail();
-            (tail_lo + inc * fused_lo, tail_hi + inc * fused_hi)
-        };
-        let ra_tail: F = ra_tail.iter().copied().product();
-        let tail_lo = tail_lo * ra_tail;
-        let tail_step = (tail_hi * ra_tail) - tail_lo;
+        let (tail_lo, tail_hi) = self.suffix_endpoints(half, ra_tail);
+        let tail_step = tail_hi - tail_lo;
         for (slot, value) in evals.iter_mut().enumerate() {
             let t = if slot == 0 { 0 } else { slot + 1 };
             *value += tail_lo + F::from_u64(t as u64) * tail_step;
@@ -1579,8 +1591,8 @@ impl<F: JoltField> ProveRounds<F> for CycleKernel<F> {
         Ok(round_poly_from_skipped_evals(&evals, previous_claim))
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
-        self.bind(bind).map_err(rows_unavailable)
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
+        Ok(self.bind(bind).map_err(rows_unavailable)?)
     }
 }
 

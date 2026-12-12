@@ -85,6 +85,7 @@ mod rw_matrix;
 pub mod spartan_outer;
 pub mod spartan_product;
 pub mod spartan_shift;
+pub(crate) mod stage2_openings;
 mod streaming;
 pub(crate) mod support;
 

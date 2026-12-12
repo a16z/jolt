@@ -1,7 +1,7 @@
 use jolt_claims::protocols::jolt::ReadWriteDimensions;
 use jolt_field::JoltField;
 use jolt_poly::UnivariatePoly;
-use jolt_sumcheck::{ProveRounds, SumcheckError};
+use jolt_sumcheck::ProveRounds;
 use jolt_verifier::stages::relations::{
     ConcreteSumcheck, ConcreteSumcheckChallenges, SumcheckInputClaims, SumcheckInputPoints,
     SumcheckOutputClaims, SumcheckOutputPoints,
@@ -295,7 +295,7 @@ impl<F: JoltField, R: ConcreteSumcheck<F>> RamAddressKernel<F, R> {
         }))
     }
 
-    fn bind(&mut self, challenge: F) -> Result<(), SumcheckError<F>> {
+    fn bind(&mut self, challenge: F) -> Result<(), SumcheckKernelError<F>> {
         match self.active_rounds.binary_search(&self.progress.bound()) {
             Ok(index) if index + 1 == self.active_rounds.len() => {
                 self.inner.finish_rounds(challenge)?;
@@ -311,7 +311,9 @@ impl<F: JoltField, R: ConcreteSumcheck<F>> RamAddressKernel<F, R> {
     }
 }
 
-impl<F: JoltField, R: ConcreteSumcheck<F>> ProveRounds<F> for RamAddressKernel<F, R> {
+impl<F: JoltField, R: ConcreteSumcheck<F>> ProveRounds<F, SumcheckKernelError<F>>
+    for RamAddressKernel<F, R>
+{
     fn num_rounds(&self) -> usize {
         self.progress.total()
     }
@@ -321,7 +323,7 @@ impl<F: JoltField, R: ConcreteSumcheck<F>> ProveRounds<F> for RamAddressKernel<F
         bind: Option<F>,
         round: usize,
         claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
             self.bind(challenge)?;
         }
@@ -336,7 +338,7 @@ impl<F: JoltField, R: ConcreteSumcheck<F>> ProveRounds<F> for RamAddressKernel<F
         }
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
         self.bind(bind)
     }
 }

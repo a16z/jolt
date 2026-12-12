@@ -56,7 +56,7 @@
 //! Cross-stage carry: both prepares share the packed stage-5 rows through
 //! `SharedInstructionRows`, whose docs own the carry protocol.
 
-use crate::optimized::support::eq_round_error;
+use crate::optimized::support::{eq_round_error, fold_out_in_prefix};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -81,6 +81,8 @@ use jolt_verifier::stages::stage6a::booleanity::{
 use jolt_verifier::stages::stage6b::booleanity::{Booleanity, BooleanityCyclePhaseChallenges};
 use jolt_witness::witnesses::RaChunkSelector;
 use jolt_witness::JoltWitnessPlane;
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 
 use super::constant_suffix::ConstantSuffix;
 use super::instruction_read_raf::InstructionCycleRow;
@@ -326,7 +328,7 @@ impl<F: JoltField> OptimizedBooleanityAddressKernel<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for OptimizedBooleanityAddressKernel<F> {
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for OptimizedBooleanityAddressKernel<F> {
     fn num_rounds(&self) -> usize {
         self.progress.total()
     }
@@ -336,7 +338,7 @@ impl<F: JoltField> ProveRounds<F> for OptimizedBooleanityAddressKernel<F> {
         bind: Option<F>,
         round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
             self.bind(challenge);
         }
@@ -376,12 +378,13 @@ impl<F: JoltField> ProveRounds<F> for OptimizedBooleanityAddressKernel<F> {
                 round,
                 expected: previous_claim,
                 actual: round_sum,
-            });
+            }
+            .into());
         }
         Ok(UnivariatePoly::from_evals(&evals))
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
         self.bind(bind);
         Ok(())
     }
@@ -419,29 +422,43 @@ impl<F: JoltField> PrepareKernel<F, Booleanity<F>> for OptimizedBooleanityCycle 
         witness: &dyn JoltWitnessPlane<F>,
         inputs: ProverInputs<'_, F, Booleanity<F>>,
     ) -> Result<Box<dyn SumcheckKernel<F, Relation = Booleanity<F>>>, KernelError<F>> {
-        let dimensions = inputs.relation.dimensions();
-        Ok(Box::new(OptimizedBooleanityCycleKernel::prepare(
-            witness,
-            &inputs,
-            |selectors, tables| {
-                let rows =
-                    InstructionCycleRow::shared(session, witness, 1usize << dimensions.log_t)?;
-                Ok(CycleTables::Lazy(LazyFoldedRa::new(
-                    tables,
-                    BooleanityChunks {
-                        prefix_len: rows.prefix_len(),
-                        rows,
-                        selectors,
-                        instruction_chunks: dimensions.layout.instruction(),
-                        chunk_bits: dimensions.log_k_chunk,
-                    },
-                )))
-            },
+        Ok(Box::new(OptimizedBooleanityCycleKernel::lazy(
+            session, witness, &inputs,
         )?))
     }
 }
 
 impl<F: JoltField> OptimizedBooleanityCycleKernel<F> {
+    fn constant_lane(&self, tail_values: &[F]) -> F {
+        tail_values
+            .iter()
+            .zip(&self.gamma_powers)
+            .take_while(|(_, rho)| !rho.is_zero())
+            .map(|(value, rho)| *value * (*value - *rho))
+            .sum()
+    }
+
+    fn lazy(
+        session: &mut ProofSession,
+        witness: &dyn JoltWitnessPlane<F>,
+        inputs: &ProverInputs<'_, F, Booleanity<F>>,
+    ) -> Result<Self, KernelError<F>> {
+        let dimensions = inputs.relation.dimensions();
+        Self::prepare(witness, inputs, |selectors, tables| {
+            let rows = InstructionCycleRow::shared(session, witness, 1usize << dimensions.log_t)?;
+            Ok(CycleTables::Lazy(LazyFoldedRa::new(
+                tables,
+                BooleanityChunks {
+                    prefix_len: rows.prefix_len(),
+                    rows,
+                    selectors,
+                    instruction_chunks: dimensions.layout.instruction(),
+                    chunk_bits: dimensions.log_k_chunk,
+                },
+            )))
+        })
+    }
+
     /// The kernel over the state `tables(selectors, scale_tables)` builds
     /// from the checked polynomials' selectors and scale tables, in layout
     /// order.
@@ -612,34 +629,45 @@ impl<'a, F: JoltField, S: ChunkIndexSource, const TRIANGULAR: bool>
         let addresses = tables[0].len() / width;
         let radix = addresses + 1;
         let states = radix.pow(width as u32);
-        let products = tables
-            .iter()
-            .zip(rho)
-            .take_while(|(_, rho)| !rho.is_zero())
-            .map(|(table, rho)| {
-                let values: Vec<F> = (0..states)
-                    .map(|mut state| {
-                        let mut value = F::zero();
-                        for branch in 0..width {
-                            let address = state % radix;
-                            state /= radix;
-                            if address < addresses {
-                                value += table[branch * addresses + address];
-                            }
-                        }
-                        value
-                    })
-                    .collect();
-                let constants = values.iter().map(|v| *v * (*v - *rho)).collect();
-                let mut squares = Vec::with_capacity(Self::square_entries(states));
-                for (row, lo) in values.iter().enumerate() {
-                    // (hi - lo)^2 = (lo - hi)^2, including cold RAM categories.
-                    let columns = if TRIANGULAR { row + 1 } else { states };
-                    squares.extend(values[..columns].iter().map(|hi| (*hi - *lo).square()));
-                }
-                (constants, squares)
+        let active = rho.iter().take_while(|rho| !rho.is_zero()).count();
+        let active_tables = &tables[..active.min(tables.len())];
+        // Keep freed table pages from accumulating across Rayon allocator arenas.
+        let square_entries = Self::square_entries(states);
+        let mut products: Vec<_> = (0..active_tables.len())
+            .map(|_| {
+                (
+                    Vec::with_capacity(states),
+                    Vec::with_capacity(square_entries),
+                )
             })
             .collect();
+        let fill = |(family, (constants, squares)): (usize, &mut (Vec<F>, Vec<F>))| {
+            let table = &active_tables[family];
+            let rho = rho[family];
+            let values: Vec<F> = (0..states)
+                .map(|mut state| {
+                    let mut value = F::zero();
+                    for branch in 0..width {
+                        let address = state % radix;
+                        state /= radix;
+                        if address < addresses {
+                            value += table[branch * addresses + address];
+                        }
+                    }
+                    value
+                })
+                .collect();
+            constants.extend(values.iter().map(|v| *v * (*v - rho)));
+            for (row, lo) in values.iter().enumerate() {
+                // (hi - lo)^2 = (lo - hi)^2, including cold RAM categories.
+                let columns = if TRIANGULAR { row + 1 } else { states };
+                squares.extend(values[..columns].iter().map(|hi| (*hi - *lo).square()));
+            }
+        };
+        #[cfg(feature = "parallel")]
+        products.par_iter_mut().enumerate().for_each(fill);
+        #[cfg(not(feature = "parallel"))]
+        products.iter_mut().enumerate().for_each(fill);
         Self {
             source,
             width,
@@ -667,6 +695,26 @@ impl<'a, F: JoltField, S: ChunkIndexSource, const TRIANGULAR: bool>
         }
     }
 
+    /// Pair row `row`'s constant and leading coefficients, summed over the
+    /// families.
+    #[inline]
+    fn pair_coefficients(&self, row: usize) -> [F; 2] {
+        let mut constant = F::Accumulator::default();
+        let mut leading = F::Accumulator::default();
+        self.source.for_each_category_pair(
+            self.width,
+            row,
+            self.radix,
+            self.products.len(),
+            |family, lo, hi| {
+                let (constants, squares) = &self.products[family];
+                constant.add(constants[lo]);
+                leading.add(squares[self.square_index(lo, hi)]);
+            },
+        );
+        [constant.reduce(), leading.reduce()]
+    }
+
     fn lookup(
         &self,
         eq: &GruenSplitEqPolynomial<F>,
@@ -679,23 +727,9 @@ impl<'a, F: JoltField, S: ChunkIndexSource, const TRIANGULAR: bool>
             prefix_pairs,
             || [F::Accumulator::default(); 2],
             |lanes, row, _, weight| {
-                // These are sums of field elements, so defer reduction across
-                // the columns just as the outer lanes defer it across rows.
-                let mut constant = F::Accumulator::default();
-                let mut leading = F::Accumulator::default();
-                self.source.for_each_category_pair(
-                    self.width,
-                    row,
-                    self.radix,
-                    self.products.len(),
-                    |family, lo, hi| {
-                        let (constants, squares) = &self.products[family];
-                        constant.add(constants[lo]);
-                        leading.add(squares[self.square_index(lo, hi)]);
-                    },
-                );
-                lanes[0].fmadd(weight, constant.reduce());
-                lanes[1].fmadd(weight, leading.reduce());
+                let [constant, leading] = self.pair_coefficients(row);
+                lanes[0].fmadd(weight, constant);
+                lanes[1].fmadd(weight, leading);
             },
             |_, weight, lanes| {
                 let mut out = [F::Accumulator::default(); 2];
@@ -738,7 +772,7 @@ impl<'a, F: JoltField, S: ChunkIndexSource, const TRIANGULAR: bool>
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for OptimizedBooleanityCycleKernel<F> {
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for OptimizedBooleanityCycleKernel<F> {
     fn num_rounds(&self) -> usize {
         self.progress.total()
     }
@@ -748,24 +782,18 @@ impl<F: JoltField> ProveRounds<F> for OptimizedBooleanityCycleKernel<F> {
         bind: Option<F>,
         round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
             self.bind(challenge)?;
         }
         let lazy = match &self.tables {
             CycleTables::Lazy(lazy) => lazy,
             CycleTables::Streamed(selectors) => {
-                return self.streamed_round(selectors, round, previous_claim);
+                return Ok(self.streamed_round(selectors, round, previous_claim)?);
             }
         };
         let prefix_pairs = lazy.prefix_len().div_ceil(2);
-        let tail = lazy
-            .tail_values()
-            .iter()
-            .zip(&self.gamma_powers)
-            .take_while(|(_, rho)| !rho.is_zero())
-            .map(|(value, rho)| *value * (*value - *rho))
-            .sum::<F>();
+        let tail = self.constant_lane(lazy.tail_values());
         let tail_mass = self.eq.suffix_weight(prefix_pairs) * tail;
         if let LazyFoldedRa::Lazy {
             tables,
@@ -781,7 +809,7 @@ impl<F: JoltField> ProveRounds<F> for OptimizedBooleanityCycleKernel<F> {
                 if CategoricalProducts::<F, BooleanityChunks, false>::fits_budget(
                     *width, addresses, cycles,
                 ) {
-                    return CategoricalProducts::<F, _, false>::new(
+                    return Ok(CategoricalProducts::<F, _, false>::new(
                         tables,
                         *width,
                         source,
@@ -793,14 +821,14 @@ impl<F: JoltField> ProveRounds<F> for OptimizedBooleanityCycleKernel<F> {
                         previous_claim,
                         prefix_pairs,
                         tail_mass,
-                    );
+                    )?);
                 }
                 // Retain direct indexing whenever the full table fits. The
                 // compact table enables caching without increasing its budget.
                 if CategoricalProducts::<F, BooleanityChunks, true>::fits_budget(
                     *width, addresses, cycles,
                 ) {
-                    return CategoricalProducts::<F, _, true>::new(
+                    return Ok(CategoricalProducts::<F, _, true>::new(
                         tables,
                         *width,
                         source,
@@ -812,7 +840,7 @@ impl<F: JoltField> ProveRounds<F> for OptimizedBooleanityCycleKernel<F> {
                         previous_claim,
                         prefix_pairs,
                         tail_mass,
-                    );
+                    )?);
                 }
             }
         }
@@ -833,7 +861,8 @@ impl<F: JoltField> ProveRounds<F> for OptimizedBooleanityCycleKernel<F> {
         // Per-row products accumulate unreduced, reduce once, and fold into
         // the block lanes by `e_in`; blocks fold by `e_out` (legacy
         // `par_fold_out_in_unreduced`).
-        let block_lanes = self.eq.par_fold_out_in_prefix(
+        let block_lanes = fold_out_in_prefix(
+            &self.eq,
             prefix_pairs,
             || Scratch {
                 lanes: [F::Accumulator::default(); 2],
@@ -867,7 +896,8 @@ impl<F: JoltField> ProveRounds<F> for OptimizedBooleanityCycleKernel<F> {
                 a
             },
         );
-        self.eq
+        Ok(self
+            .eq
             .round()
             .ok_or_else(|| eq_round_error(round))?
             .checked_cubic(
@@ -903,11 +933,11 @@ impl<F: JoltField> ProveRounds<F> for OptimizedBooleanityCycleKernel<F> {
                             |a, b| a + b,
                         )
                 },
-            )
+            )?)
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
-        self.bind(bind)
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
+        Ok(self.bind(bind)?)
     }
 }
 

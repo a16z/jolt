@@ -5,7 +5,7 @@ use jolt_field::{
 use jolt_lookup_tables::LookupQuery;
 use jolt_riscv::JoltTraceRow as TraceRow;
 
-use super::{lookup_query, Extract, ToField, WitnessEnv};
+use super::{lookup_query, Extract, ExtractContext, ToField, WitnessEnv};
 use crate::WitnessError;
 use crate::RV64_XLEN;
 
@@ -46,6 +46,11 @@ impl Extract for LeftLookupOperand {
         let (left, _) = LookupQuery::<RV64_XLEN>::to_lookup_operands(&lookup_query(row));
         Ok(Self(left))
     }
+
+    fn extract_in(context: &ExtractContext<'_>) -> Result<Self, WitnessError> {
+        let (_, (left, _), _) = context.lookups();
+        Ok(Self(left))
+    }
 }
 
 impl ToField for RightLookupOperand {
@@ -61,6 +66,11 @@ impl Extract for RightLookupOperand {
         _env: &WitnessEnv<'_>,
     ) -> Result<Self, WitnessError> {
         let (_, right) = LookupQuery::<RV64_XLEN>::to_lookup_operands(&lookup_query(row));
+        Ok(Self(right))
+    }
+
+    fn extract_in(context: &ExtractContext<'_>) -> Result<Self, WitnessError> {
+        let (_, (_, right), _) = context.lookups();
         Ok(Self(right))
     }
 }
@@ -80,6 +90,11 @@ impl Extract for LeftInstructionInput {
         let (left, _) = LookupQuery::<RV64_XLEN>::to_instruction_inputs(&lookup_query(row));
         Ok(Self(left))
     }
+
+    fn extract_in(context: &ExtractContext<'_>) -> Result<Self, WitnessError> {
+        let ((left, _), _, _) = context.lookups();
+        Ok(Self(left))
+    }
 }
 
 impl ToField for RightInstructionInput {
@@ -95,6 +110,11 @@ impl Extract for RightInstructionInput {
         _env: &WitnessEnv<'_>,
     ) -> Result<Self, WitnessError> {
         let (_, right) = LookupQuery::<RV64_XLEN>::to_instruction_inputs(&lookup_query(row));
+        Ok(Self(right))
+    }
+
+    fn extract_in(context: &ExtractContext<'_>) -> Result<Self, WitnessError> {
+        let ((_, right), _, _) = context.lookups();
         Ok(Self(right))
     }
 }
