@@ -631,36 +631,43 @@ impl<'a, F: JoltField, S: ChunkIndexSource, const TRIANGULAR: bool>
         let states = radix.pow(width as u32);
         let active = rho.iter().take_while(|rho| !rho.is_zero()).count();
         let active_tables = &tables[..active.min(tables.len())];
-        #[cfg(feature = "parallel")]
-        let active_tables = active_tables.par_iter();
-        #[cfg(not(feature = "parallel"))]
-        let active_tables = active_tables.iter();
-        let products = active_tables
-            .zip(rho)
-            .map(|(table, rho)| {
-                let values: Vec<F> = (0..states)
-                    .map(|mut state| {
-                        let mut value = F::zero();
-                        for branch in 0..width {
-                            let address = state % radix;
-                            state /= radix;
-                            if address < addresses {
-                                value += table[branch * addresses + address];
-                            }
-                        }
-                        value
-                    })
-                    .collect();
-                let constants = values.iter().map(|v| *v * (*v - *rho)).collect();
-                let mut squares = Vec::with_capacity(Self::square_entries(states));
-                for (row, lo) in values.iter().enumerate() {
-                    // (hi - lo)^2 = (lo - hi)^2, including cold RAM categories.
-                    let columns = if TRIANGULAR { row + 1 } else { states };
-                    squares.extend(values[..columns].iter().map(|hi| (*hi - *lo).square()));
-                }
-                (constants, squares)
+        // Keep freed table pages from accumulating across Rayon allocator arenas.
+        let square_entries = Self::square_entries(states);
+        let mut products: Vec<_> = (0..active_tables.len())
+            .map(|_| {
+                (
+                    Vec::with_capacity(states),
+                    Vec::with_capacity(square_entries),
+                )
             })
             .collect();
+        let fill = |(family, (constants, squares)): (usize, &mut (Vec<F>, Vec<F>))| {
+            let table = &active_tables[family];
+            let rho = rho[family];
+            let values: Vec<F> = (0..states)
+                .map(|mut state| {
+                    let mut value = F::zero();
+                    for branch in 0..width {
+                        let address = state % radix;
+                        state /= radix;
+                        if address < addresses {
+                            value += table[branch * addresses + address];
+                        }
+                    }
+                    value
+                })
+                .collect();
+            constants.extend(values.iter().map(|v| *v * (*v - rho)));
+            for (row, lo) in values.iter().enumerate() {
+                // (hi - lo)^2 = (lo - hi)^2, including cold RAM categories.
+                let columns = if TRIANGULAR { row + 1 } else { states };
+                squares.extend(values[..columns].iter().map(|hi| (*hi - *lo).square()));
+            }
+        };
+        #[cfg(feature = "parallel")]
+        products.par_iter_mut().enumerate().for_each(fill);
+        #[cfg(not(feature = "parallel"))]
+        products.iter_mut().enumerate().for_each(fill);
         Self {
             source,
             width,
