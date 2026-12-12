@@ -161,13 +161,11 @@ impl OptimizedRegistersValEvaluation {
     /// bind's fallible collect of increment–address pairs at its allowance,
     /// beside the moved `rd` indices, the address eq table, the bound table
     /// over pairs of an address or none that the collect reads, and the LT
-    /// tables at their largest. Later dense binds hold at most one and a half
-    /// pair tables of the collect's length, and the Akita compact rounds at
-    /// most 14 bytes per cycle beside the `rd` indices, both inside the
-    /// collect's allowance. Not counted: the increment row store, the row
-    /// collect `prepare` falls back to when stage 4 parked no indices, the
-    /// `lt_lo` evaluation triples and the compact round's 40 KiB bucket block
-    /// per Rayon worker.
+    /// tables at their largest. The collect allowance also covers later dense
+    /// buffers and the compact Akita tables. Not counted: the increment row
+    /// store, the row collect `prepare` falls back to when stage 4 parked no
+    /// indices, the `lt_lo` evaluation triples and the compact round's 40 KiB
+    /// bucket block per Rayon worker.
     pub fn peak_bytes<F: JoltField>(log_t: usize, prefix_cycles: usize) -> Option<usize> {
         let addresses = 1usize << REGISTER_ADDRESS_BITS;
         [
