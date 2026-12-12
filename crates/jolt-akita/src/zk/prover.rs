@@ -17,7 +17,8 @@ use akita_zk::{
     completion::{
         AkitaCompletionCommitment, AkitaCompletionHint, AkitaCompletionProof,
         AkitaCompletionProver, AkitaCompletionVerifier, CompletionPcsProver, CompletionPcsVerifier,
-        CompletionZ31, SharedCompletionCoordinates, TailMatrixMode, TailSetupQueries,
+        CompletionZ26, CompletionZ27, SharedCompletionCoordinates, TailMatrixMode,
+        TailSetupQueries,
     },
     pad_commit::{commit_pad_payload, PadOpening},
     FusedSumcheckVerification,
@@ -438,15 +439,20 @@ fn dense_sources(
 
 type CompletionHint = AkitaCompletionHint<AkitaField, AkitaBackendHint>;
 
+pub(super) enum ZCatalog {
+    Z26(TrustedScheduleCatalog<CompletionZ26>),
+    Z27(TrustedScheduleCatalog<CompletionZ27>),
+}
+
 pub(super) struct Completion {
-    pub(super) cat_z: TrustedScheduleCatalog<CompletionZ31>,
+    pub(super) cat_z: ZCatalog,
     pub(super) pcs: PreparedPcs<CompletionAux>,
     verifier: AkitaCompletionVerifier<CompletionAux>,
 }
 
 impl Completion {
     pub(super) fn new(
-        cat_z: TrustedScheduleCatalog<CompletionZ31>,
+        cat_z: ZCatalog,
         pcs: PreparedPcs<CompletionAux>,
         verifier: AkitaCompletionVerifier<CompletionAux>,
     ) -> Self {
@@ -482,11 +488,11 @@ impl Completion {
                 let backend = &prover.backend;
                 let source_z = backend
                     .import_source(vec![SignedBlockPoly::shared_i32(z.into_shared(), nu_z)?])?;
-                let z = backend.commit(
-                    &self.cat_z,
-                    &source_z,
-                    GroupContext::scheduler_without_precommitted_groups(),
-                )?;
+                let context = GroupContext::scheduler_without_precommitted_groups();
+                let z = match &self.cat_z {
+                    ZCatalog::Z26(cat) => backend.commit(cat, &source_z, context),
+                    ZCatalog::Z27(cat) => backend.commit(cat, &source_z, context),
+                }?;
                 let profiles =
                     PrecommittedGroupProfiles::from_profiles(vec![*z.committed_group.profile()])?;
                 let source_aux = backend

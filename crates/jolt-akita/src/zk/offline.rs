@@ -9,7 +9,7 @@ use akita_params::{
 use akita_pcs::AkitaError;
 use akita_types::{sample_akita_setup_seed, SetupPrefixVerifierRegistry};
 use akita_zk::{
-    completion::{CompletionAux2, CompletionZ31},
+    completion::{CompletionAux2, CompletionZ26, CompletionZ27},
     zk_schedule_manifest::AkitaZkScheduleManifest,
     CompletionPcsVerifier, Q128Profile,
 };
@@ -17,8 +17,8 @@ use jolt_akita_verifier::zk::{
     config::{producer_config, Zk, CHUNKING},
     tail::CompletionAux,
     zk_schedule_artifacts::{
-        policy_binding, tail_directory, AUX2_FILE, DIRECT_TAIL, MANIFEST_FILE, PREFIXES_FILE,
-        Z31_FILE,
+        policy_binding, tail_directory, z_catalog_digest, AUX2_FILE, MANIFEST_FILE, OFFLOAD_TAIL,
+        PREFIXES_FILE, Z26_FILE, Z27_FILE,
     },
 };
 use jolt_zk::masking::{DenseSource, MaskedOpeningShape, PadIndex, PadLayout, PrecommittedShape};
@@ -30,6 +30,7 @@ use crate::{
 };
 
 use super::{
+    prover::ZCatalog,
     setup::{planned_catalog, resolve_completion, with_opening, Opening},
     AkitaZkFinalGroup, AkitaZkSetup,
 };
@@ -168,7 +169,8 @@ pub fn generate_zk_schedules(
     let mut k256 = Rows::new();
     let mut bounded = Rows::new();
     let mut full = Rows::new();
-    let mut z = Rows::new();
+    let mut z26 = Rows::new();
+    let mut z27 = Rows::new();
     let mut aux = Rows::new();
     let mut domains = BTreeMap::new();
     let mut tails = BTreeMap::new();
@@ -219,18 +221,21 @@ pub fn generate_zk_schedules(
         };
         let (_, plan) = shape.tail_plan(&layout)?;
         domains
-            .entry((plan.nu_z, plan.nu_aux))
+            .entry((plan.width, plan.nu_z, plan.nu_aux))
             .or_insert_with(Vec::new)
             .push((shape, plan));
     }
     // The Aux lookup key omits stream length. One schedule must cover every layout in the domain.
-    for ((nu_z, nu_aux), plans) in domains {
+    for plans in domains.into_values() {
         let Some((shape, largest)) = plans.iter().max_by_key(|(_, plan)| plan.required) else {
             continue;
         };
         let expanded = with_opening!(&shape.opening, |opening| opening.pcs.expanded.clone());
-        let completion = resolve_completion(nu_z, nu_aux, largest.required, expanded, None)?;
-        collect(&mut z, &completion.cat_z);
+        let completion = resolve_completion(largest, expanded, None)?;
+        match &completion.cat_z {
+            ZCatalog::Z26(cat) => collect(&mut z26, cat),
+            ZCatalog::Z27(cat) => collect(&mut z27, cat),
+        }
         collect(&mut aux, &completion.pcs.catalog);
         for slot in completion.pcs.expanded.prefix_slots.verifier_slots() {
             if prefixes.get(&slot.id).is_none() {
@@ -261,10 +266,13 @@ pub fn generate_zk_schedules(
     save_opening!(K256, k256);
     save_opening!(Bounded, bounded);
     save_opening!(Full, full);
-    let z_digest = save::<CompletionZ31>(directory, Z31_FILE, z)?;
+    let z_digest = z_catalog_digest(
+        save::<CompletionZ26>(directory, Z26_FILE, z26)?,
+        save::<CompletionZ27>(directory, Z27_FILE, z27)?,
+    );
     let directory = &tail_directory(directory);
     fs::create_dir_all(directory)?;
-    let aux_digest = if *DIRECT_TAIL {
+    let aux_digest = if !*OFFLOAD_TAIL {
         save::<CompletionAux2>(directory, AUX2_FILE, aux)?
     } else {
         save::<CompletionAux>(directory, AUX2_FILE, aux)?

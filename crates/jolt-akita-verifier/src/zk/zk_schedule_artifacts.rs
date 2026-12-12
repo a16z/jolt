@@ -17,7 +17,7 @@ use akita_params::{
 use akita_schedules::policy_digest;
 use akita_types::{sample_akita_setup_seed, SetupPrefixVerifierRegistry};
 use akita_zk_common::{
-    completion::{CompletionAux2, CompletionZ31},
+    completion::{CompletionAux2, CompletionZ26, CompletionZ27},
     zk_schedule_manifest::{AkitaZkScheduleManifest, ZkTailManifestEntry},
     Q128Profile,
 };
@@ -35,7 +35,8 @@ use super::tail::CompletionAux;
 #[doc(hidden)]
 pub const MANIFEST_FILE: &str = "jolt-fp128-zk-mode.akzm";
 #[doc(hidden)]
-pub const Z31_FILE: &str = "jolt-fp128-zk-completion-z31.aks";
+pub const Z26_FILE: &str = "jolt-fp128-zk-completion-z26.aks";
+pub const Z27_FILE: &str = "jolt-fp128-zk-completion-z27.aks";
 #[doc(hidden)]
 pub const AUX2_FILE: &str = "jolt-fp128-zk-completion-aux2.aks";
 #[doc(hidden)]
@@ -52,7 +53,8 @@ pub struct AkitaZkScheduleArtifacts {
     #[doc(hidden)]
     pub full: TrustedScheduleCatalog<Zk<JoltDenseFull>>,
     #[doc(hidden)]
-    pub z: TrustedScheduleCatalog<CompletionZ31>,
+    pub z26: TrustedScheduleCatalog<CompletionZ26>,
+    pub z27: TrustedScheduleCatalog<CompletionZ27>,
     #[doc(hidden)]
     pub aux: TrustedScheduleCatalog<CompletionAux>,
     prefixes: SetupPrefixVerifierRegistry<AkitaField>,
@@ -61,12 +63,12 @@ pub struct AkitaZkScheduleArtifacts {
 }
 
 #[doc(hidden)]
-pub static DIRECT_TAIL: LazyLock<bool> =
-    LazyLock::new(|| std::env::var("JOLT_ZK_DIRECT_TAIL").as_deref() == Ok("1"));
+pub static OFFLOAD_TAIL: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("JOLT_ZK_OFFLOAD_TAIL").as_deref() == Ok("1"));
 
 pub fn tail_directory(directory: &Path) -> PathBuf {
-    if *DIRECT_TAIL {
-        directory.join("direct")
+    if *OFFLOAD_TAIL {
+        directory.join("offload")
     } else {
         directory.to_owned()
     }
@@ -78,8 +80,9 @@ pub fn policy_binding(prefixes: &[u8]) -> [u8; 32] {
         policy_digest(&policy_of::<Zk<JoltOneHotK256>>(CHUNKING)),
         policy_digest(&policy_of::<Zk<JoltDenseBounded>>(CHUNKING)),
         policy_digest(&policy_of::<Zk<JoltDenseFull>>(CHUNKING)),
-        policy_digest(&policy_of::<CompletionZ31>(CHUNKING)),
-        if *DIRECT_TAIL {
+        policy_digest(&policy_of::<CompletionZ26>(CHUNKING)),
+        policy_digest(&policy_of::<CompletionZ27>(CHUNKING)),
+        if !*OFFLOAD_TAIL {
             policy_digest(&policy_of::<CompletionAux2>(CHUNKING))
         } else {
             policy_digest(&policy_of::<CompletionAux>(CHUNKING))
@@ -97,14 +100,25 @@ fn read(directory: &Path, file: &str) -> Result<Vec<u8>, OpeningsError> {
         .map_err(|error| OpeningsError::InvalidSetup(format!("{}: {error}", path.display())))
 }
 
+fn load<C: CommitmentConfig>(
+    directory: &Path,
+    file: &str,
+) -> Result<TrustedScheduleCatalog<C>, OpeningsError> {
+    TrustedScheduleCatalog::<C>::from_artifact_bytes(&read(directory, file)?, CHUNKING)
+        .map_err(|error| OpeningsError::InvalidSetup(format!("{file}: {error}")))
+}
+
+/// AKZKMD02 has a single Z catalog slot, named completion_z31_digest in Akita.
+pub fn z_catalog_digest(z26: [u8; 32], z27: [u8; 32]) -> [u8; 32] {
+    digest_descriptor_bytes(&[z26, z27].concat())
+}
+
 fn admit<C: CommitmentConfig>(
     directory: &Path,
     file: &str,
     expected: Option<&[u8; 32]>,
 ) -> Result<TrustedScheduleCatalog<C>, OpeningsError> {
-    let catalog =
-        TrustedScheduleCatalog::<C>::from_artifact_bytes(&read(directory, file)?, CHUNKING)
-            .map_err(|error| OpeningsError::InvalidSetup(format!("{file}: {error}")))?;
+    let catalog = load::<C>(directory, file)?;
     if expected != Some(&catalog.catalog_digest()) {
         return Err(OpeningsError::InvalidSetup(format!(
             "{file}: catalog digest mismatch"
@@ -185,9 +199,17 @@ impl AkitaZkScheduleArtifacts {
                 "unexpected Akita ZK opening catalog".into(),
             ));
         }
-        let z = admit(directory, Z31_FILE, Some(&manifest.completion_z31_digest))?;
+        let z26 = load(directory, Z26_FILE)?;
+        let z27 = load(directory, Z27_FILE)?;
+        if z_catalog_digest(z26.catalog_digest(), z27.catalog_digest())
+            != manifest.completion_z31_digest
+        {
+            return Err(OpeningsError::InvalidSetup(
+                "Akita ZK response catalog digest mismatch".into(),
+            ));
+        }
         let expected = Some(&manifest.completion_aux2_digest);
-        let aux = if *DIRECT_TAIL {
+        let aux = if !*OFFLOAD_TAIL {
             // Preserve the direct manifest's transcript binding while using the shared PCS adapter.
             let direct = admit::<CompletionAux2>(&tail_dir, AUX2_FILE, expected)?;
             TrustedScheduleCatalog::<CompletionAux>::try_from_rows(
@@ -205,7 +227,8 @@ impl AkitaZkScheduleArtifacts {
             k256,
             bounded,
             full,
-            z,
+            z26,
+            z27,
             aux,
             prefixes,
             manifest,

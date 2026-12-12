@@ -97,22 +97,26 @@ preprocessing. The verifier does not impose the packaged fixtures' geometry.
 
 ## Akita ZK mode
 
-`AkitaZkScheduleArtifacts` loads the six `jolt-fp128-zk-*.aks` catalogs and
+`AkitaZkScheduleArtifacts` loads the seven `jolt-fp128-zk-*.aks` catalogs and
 `jolt-fp128-zk-mode.akzm` from `JOLT_AKITA_SCHEDULE_DIR` or this directory.
 Keep `jolt-fp128-zk-setup-prefixes.akp` with those files. The verifier reads
 the setup-prefix commitments for the selected opening row from this file.
 The `AKZKMD02` manifest binds the catalogs, the setup-prefix file, the public
 matrix seed, and the tail parameters for each admitted opening row and pad layout.
 
-All packaged Whiteout tails send the two public matrix evaluations to the
-completion root's Stage 3 setup-prefix sumcheck. Layouts with the same Z and
-Aux arities share one Aux row sized for the largest stream in that group.
-This choice is independent of the one-hot opening root's trace threshold.
+The direct tail scans the public matrix by default. Set
+`JOLT_ZK_OFFLOAD_TAIL=1` before starting both processes to send the two matrix
+evaluations to the completion root's Stage 3 setup-prefix sumcheck. This selects
+the Aux catalog, prefix commitments and manifest under `offload/`. The transcript
+binds the manifest, so a proof needs the mode used to produce it.
 
-Set `JOLT_ZK_DIRECT_TAIL=1` before starting both processes to scan the matrix
-directly. This selects the Aux catalog, prefix commitments and manifest under
-`direct/`. The two modes share opening and Z catalogs. The transcript binds
-the manifest, so a proof needs the mode used to produce it.
+Both modes share the opening and Z catalogs. After adjusting for excess residual
+blinding, setup selects the first of Z26 and Z27 covering the response box and
+rejects larger boxes. Each tail digest binds the width. The manifest's Z slot
+binds the digest of the two catalog digests in ascending width order. Layouts
+with the same Z profile and Aux arity share one Aux row sized for the largest
+stream in that group. This choice is independent of the one-hot opening root's
+trace threshold.
 
 The prover caches prepared tails by pad layout. Set
 `JOLT_AKITA_ZK_RELEASE_TAIL=1` to evict a tail after proving when no other proof
@@ -141,7 +145,7 @@ revision. The shape collector uses the workspace CLI to link each guest.
 /usr/bin/lockf -t 1800 /tmp/macpro-wo-cargo.lock env CARGO_BUILD_JOBS=8 PAGER=cat NEXTEST_NO_PAGER=1 \
   cargo build --locked --profile ci -p jolt-akita --features zk --bin gen_zk_schedules
 target/ci/gen_zk_schedules target/akita-zk-shapes.json 32 crates/jolt-akita/schedules
-JOLT_ZK_DIRECT_TAIL=1 target/ci/gen_zk_schedules target/akita-zk-shapes.json 32 crates/jolt-akita/schedules
+JOLT_ZK_OFFLOAD_TAIL=1 target/ci/gen_zk_schedules target/akita-zk-shapes.json 32 crates/jolt-akita/schedules
 ```
 
 Run the offline generator outside the Cargo lock. To generate a separate

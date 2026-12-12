@@ -2,7 +2,7 @@
 
 **All measurements are NOISY.** The 1-minute load exceeded 4 throughout the sampled endpoints. Times are medians in milliseconds, with **1 thread / 16 threads** for verification. Proving used the full pool. Each workload ran in a fresh process with the release `akita_zk_e2e` benchmark `benchmark::clear_vs_akita_zk`, K16, `JOLT_BENCH_PROVE_ITERS=3` and `JOLT_BENCH_VERIFY_ITERS=41`. Proof size is the benchmark's serialized sample. Randomized proofs vary slightly in length.
 
-The main tables use the final workload-grouped run. Base is `1f8b920d6`. Lowered adds only the change from `5dd2ad246`. Both use Akita `65f48afd2` and the same base clear measurement. Clear, direct and offload use `9c19280ea` with Akita `f4a11120f` and the lowering merge `9c8e44baf`. Direct sets `JOLT_ZK_DIRECT_TAIL=1` on that binary. The base and lowered test binaries had distinct SHA-1 hashes starting with `622075f3` and `75829a9e`.
+The main tables use the final workload-grouped run. Base is `1f8b920d6`. Lowered adds only the change from `5dd2ad246`. Both use Akita `65f48afd2` and the same base clear measurement. Clear, direct and offload use `9c19280ea` with Akita `f4a11120f` and the lowering merge `9c8e44baf`. Direct uses the historical matrix-scan override on that binary. Current builds scan by default and select offload with `JOLT_ZK_OFFLOAD_TAIL=1`. The base and lowered test binaries had distinct SHA-1 hashes starting with `622075f3` and `75829a9e`.
 
 ## ZK overhead
 
@@ -14,7 +14,7 @@ Each overhead subtracts the corresponding clear median. Savings subtract offload
 | fib80000 | 2^20 | 9.554 / 5.935 | 8.460 / 4.909 | 8.391 / 4.793 | 8.349 / 5.324 | 0.042 / -0.531 |
 | fib1280000 | 2^24 | 11.844 / 5.812 | 10.317 / 4.529 | 10.673 / 5.378 | 10.218 / 4.945 | 0.454 / 0.433 |
 
-The default offloads every packaged tail from 2^12 through 2^26. The decision prioritizes one-thread latency and accepts about 5% more proof bytes. All three sampled sizes saved one-thread time in the final run, though the 0.042 ms Fib 20 difference is inconclusive. The other sizes are an extrapolation. The Aux lookup groups layouts by their Z and Aux arities, so layouts sharing a row use the largest required stream. The full pool was slower on SHA-2 and Fib 20 in the final run. Use direct mode when prioritizing those full-pool workloads or smaller proofs.
+The measured revision offloaded every packaged tail from 2^12 through 2^26. The decision prioritizes one-thread latency and accepts about 5% more proof bytes. All three sampled sizes saved one-thread time in the final run, though the 0.042 ms Fib 20 difference is inconclusive. The other sizes are an extrapolation. The Aux lookup groups layouts by their Z and Aux arities, so layouts sharing a row use the largest required stream. The full pool was slower on SHA-2 and Fib 20 in the final run. Use direct mode when prioritizing those full-pool workloads or smaller proofs.
 
 At one thread the scan fell from 2.50–2.65 ms to below 0.001 ms. The completion PCS opening rose from 4.23–4.27 ms to 6.36–6.61 ms, consuming most of the savings. Lowering reduced relation construction from 0.87–1.22 ms to 0.33–0.42 ms. Reaching 5 ms of overhead still needs 2.45, 3.35 and 5.22 ms respectively. The completion opening alone exceeds 5 ms. At Fib 24 the masked prefix also costs 13.52 ms against 11.55 ms for clear stage 8. Those are the two main targets for further profiling.
 

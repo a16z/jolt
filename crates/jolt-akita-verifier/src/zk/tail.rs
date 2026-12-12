@@ -16,7 +16,8 @@ use akita_zk_common::{
     pad_commit::{PadCommitmentParams, PadCommitmentSetup, PAD_DIGITS_PER_FIELD_ELEMENT},
     required_zk_shared_matrix_elements,
     sigma::{FirstMessageCommitSetup, ResidualCommitmentSetup, SigmaParams, SigmaWitnessLayout},
-    AkitaZkProfile, CompletionAux2, Q128Profile, TailMatrixMode, ZkTailManifestEntry,
+    AkitaZkProfile, CompletionAux2, CompletionZ26, CompletionZ27, Q128Profile, TailMatrixMode,
+    ZkTailManifestEntry,
 };
 use jolt_zk::masking::PadLayout;
 
@@ -24,7 +25,27 @@ use crate::AkitaField;
 
 pub type CompletionAux = RecursiveCommitmentConfig<CompletionAux2>;
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum ZWidth {
+    Z26 = 26,
+    Z27 = 27,
+}
+
+impl ZWidth {
+    fn select(cap: u64) -> Result<Self, AkitaError> {
+        match u32::try_from(cap) {
+            Ok(bound) if CompletionZ26::covers_response_box(bound) => Ok(Self::Z26),
+            Ok(bound) if CompletionZ27::covers_response_box(bound) => Ok(Self::Z27),
+            _ => Err(AkitaError::InvalidSetup(format!(
+                "Akita ZK response box {cap} exceeds the supported Z presets"
+            ))),
+        }
+    }
+}
+
 pub struct TailPlan {
+    pub width: ZWidth,
     plan: AkitaZkL2Plan,
     pad_params: PadCommitmentParams,
     first_msg_len: usize,
@@ -104,6 +125,7 @@ impl TailPlan {
             }
             plan = adjusted;
         }
+        let width = ZWidth::select(plan.l_box_cap)?;
         let pad_params = PadCommitmentParams::from_l2_plan(&plan, layout)?;
         let first_msg_len =
             SigmaWitnessLayout::required_v_len(Some(residual.geometry()), &pad_params)?;
@@ -128,6 +150,7 @@ impl TailPlan {
         let nu_z = plan.projection.nu_z() as usize;
         let nu_aux = witness.nu_aux;
         Ok(Self {
+            width,
             plan,
             pad_params,
             first_msg_len,
@@ -142,22 +165,23 @@ impl TailPlan {
     }
 
     pub fn entry(&self, mode: TailMatrixMode) -> ZkTailManifestEntry {
+        let digest = compute_zk_tail_digest(
+            &self.plan,
+            &self.pad_params,
+            &self.sigma,
+            self.first_msg_len,
+            self.nu_z,
+            self.nu_aux,
+            self.required,
+            mode,
+        );
         ZkTailManifestEntry {
             opening_row_digest: self.opening_row_digest,
             pad_layout_digest: self.layout_digest,
             nu_z: self.nu_z,
             nu_aux: self.nu_aux,
             required_stream_len: self.required,
-            tail_digest: compute_zk_tail_digest(
-                &self.plan,
-                &self.pad_params,
-                &self.sigma,
-                self.first_msg_len,
-                self.nu_z,
-                self.nu_aux,
-                self.required,
-                mode,
-            ),
+            tail_digest: digest_descriptor_bytes(&[&[self.width as u8][..], &digest].concat()),
         }
     }
 }
@@ -175,4 +199,21 @@ pub(super) fn pad_layout_digest(layout: &PadLayout) -> [u8; 32] {
         .flat_map(|size| (size as u64).to_le_bytes()),
     );
     digest_descriptor_bytes(&bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AkitaError, ZWidth};
+
+    #[test]
+    fn response_box_must_fit_both_signed_endpoints() {
+        assert!(matches!(ZWidth::select((1 << 25) - 1), Ok(ZWidth::Z26)));
+        assert!(matches!(ZWidth::select(1 << 25), Ok(ZWidth::Z27)));
+        for cap in [1 << 26, 1 << 32] {
+            assert!(matches!(
+                ZWidth::select(cap),
+                Err(AkitaError::InvalidSetup(_))
+            ));
+        }
+    }
 }

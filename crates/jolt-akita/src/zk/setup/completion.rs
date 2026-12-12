@@ -4,33 +4,60 @@ use akita_config::{policy_of, CommitmentConfig, SetupRequirements, TrustedSchedu
 use akita_params::{PolynomialGroupLayout, ScheduleLookupKey};
 use akita_pcs::AkitaError;
 use akita_planner::{find_root_setup_batch_schedule, find_schedule};
-use akita_zk::completion::{CompletionAux2, CompletionZ31};
+use akita_zk::completion::{CompletionAux2, CompletionZ26, CompletionZ27};
 
 use jolt_akita_verifier::zk::{
     config::CHUNKING,
     setup::{completion_key, completion_verifier},
-    tail::CompletionAux,
-    zk_schedule_artifacts::DIRECT_TAIL,
+    tail::{CompletionAux, TailPlan, ZWidth},
+    zk_schedule_artifacts::OFFLOAD_TAIL,
 };
 
 use super::{profiles, PreparedPcs};
 use crate::{
     adapters::AkitaBackendProverSetup,
-    zk::{prover::Completion, AkitaZkScheduleArtifacts},
+    zk::{
+        prover::{Completion, ZCatalog},
+        AkitaZkScheduleArtifacts,
+    },
+    AkitaField,
 };
 
 pub(in crate::zk) fn resolve_completion(
-    nu_z: usize,
-    nu_aux: usize,
-    required: usize,
+    plan: &TailPlan,
     expanded: AkitaBackendProverSetup,
     artifacts: Option<&AkitaZkScheduleArtifacts>,
 ) -> Result<Completion, AkitaError> {
-    let (cat_z, cat_aux, expanded) = if let Some(artifacts) = artifacts {
-        (artifacts.z.clone(), artifacts.aux.clone(), expanded)
+    match plan.width {
+        ZWidth::Z26 => resolve::<CompletionZ26>(
+            plan,
+            expanded,
+            artifacts.map(|a| (&a.z26, &a.aux)),
+            ZCatalog::Z26,
+        ),
+        ZWidth::Z27 => resolve::<CompletionZ27>(
+            plan,
+            expanded,
+            artifacts.map(|a| (&a.z27, &a.aux)),
+            ZCatalog::Z27,
+        ),
+    }
+}
+
+fn resolve<C: CommitmentConfig<Field = AkitaField>>(
+    plan: &TailPlan,
+    expanded: AkitaBackendProverSetup,
+    artifacts: Option<(
+        &TrustedScheduleCatalog<C>,
+        &TrustedScheduleCatalog<CompletionAux>,
+    )>,
+    wrap: fn(TrustedScheduleCatalog<C>) -> ZCatalog,
+) -> Result<Completion, AkitaError> {
+    let (cat_z, cat_aux, expanded) = if let Some((z, aux)) = artifacts {
+        (z.clone(), aux.clone(), expanded)
     } else {
-        let (cat_z, cat_aux) = planned_completion(nu_z, nu_aux, required)?;
-        let max_vars = nu_z.max(nu_aux);
+        let (cat_z, cat_aux) = planned_completion::<C>(plan.nu_z, plan.nu_aux, plan.required)?;
+        let max_vars = plan.nu_z.max(plan.nu_aux);
         let requirements = SetupRequirements::from_catalog(&cat_z, max_vars, 2)?
             .union(SetupRequirements::from_catalog(&cat_aux, max_vars, 2)?)?;
         let descriptor = expanded.expanded.descriptor();
@@ -45,32 +72,32 @@ pub(in crate::zk) fn resolve_completion(
         };
         (cat_z, cat_aux, expanded)
     };
-    let key = completion_key(&cat_z, nu_z, nu_aux)?;
+    let key = completion_key(&cat_z, plan)?;
     let row = cat_aux.resolve_key(&key)?;
     let schedule = row.schedule();
     let pcs = PreparedPcs::new(cat_aux.clone(), &key, schedule, expanded)?;
     let verifier = completion_verifier(Arc::clone(&pcs.verifier), row)?;
-    Ok(Completion::new(cat_z, pcs, verifier))
+    Ok(Completion::new(wrap(cat_z), pcs, verifier))
 }
 
-type CompletionCatalogs = (
-    TrustedScheduleCatalog<CompletionZ31>,
+type CompletionCatalogs<C> = (
+    TrustedScheduleCatalog<C>,
     TrustedScheduleCatalog<CompletionAux>,
 );
 
-fn planned_completion(
+fn planned_completion<C: CommitmentConfig>(
     nu_z: usize,
     nu_aux: usize,
     required: usize,
-) -> Result<CompletionCatalogs, AkitaError> {
-    let z_contract = CompletionZ31::committed_source_contract()?;
+) -> Result<CompletionCatalogs<C>, AkitaError> {
+    let z_contract = C::committed_source_contract()?;
     let pre_key = ScheduleLookupKey::single(PolynomialGroupLayout::new(nu_z, 1));
     let pre = find_schedule(
         &pre_key,
         z_contract,
         &[],
-        &policy_of::<CompletionZ31>(CHUNKING),
-        CompletionZ31::ring_challenge_config,
+        &policy_of::<C>(CHUNKING),
+        C::ring_challenge_config,
     )?
     .schedule;
     let pre_profiles = profiles(&pre_key, &pre);
@@ -78,7 +105,7 @@ fn planned_completion(
         precommitteds: vec![pre_profiles.final_group],
         ..ScheduleLookupKey::single(PolynomialGroupLayout::new(nu_aux, 1))
     };
-    let schedule = if *DIRECT_TAIL {
+    let schedule = if !*OFFLOAD_TAIL {
         find_schedule(
             &key,
             CompletionAux2::committed_source_contract()?,

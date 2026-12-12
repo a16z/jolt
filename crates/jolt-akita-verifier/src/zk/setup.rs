@@ -18,7 +18,7 @@ use akita_types::{
 use akita_verifier::AkitaVerifier;
 use akita_zk_common::{
     completion::{AkitaCompletionCommitment, AkitaCompletionProof, CompletionPcsVerifier},
-    AkitaZkSetup, CompletionZ31, Q128Profile, ResidualCommitmentSetup, TwoLevelBinaryCompression,
+    AkitaZkSetup, Q128Profile, ResidualCommitmentSetup, TwoLevelBinaryCompression,
     ZkTailManifestEntry,
 };
 use akita_zk_verifier::AkitaCompletionVerifier;
@@ -39,8 +39,8 @@ use super::{
     config::Zk,
     opening::TailVerifier,
     pad_schedule::PadScheduleCache,
-    tail::{pad_layout_digest, CompletionAux, TailPlan},
-    zk_schedule_artifacts::DIRECT_TAIL,
+    tail::{pad_layout_digest, CompletionAux, TailPlan, ZWidth},
+    zk_schedule_artifacts::OFFLOAD_TAIL,
     AkitaZkFinalGroup, AkitaZkScheduleArtifacts,
 };
 
@@ -401,7 +401,10 @@ impl AkitaZkVerifierShape {
             self.witness_len,
         )?;
         let plan = TailPlan::new(&residual, layout, opening_digest)?;
-        let key = completion_key(&artifacts.z, plan.nu_z, plan.nu_aux)?;
+        let key = match plan.width {
+            ZWidth::Z26 => completion_key(&artifacts.z26, &plan),
+            ZWidth::Z27 => completion_key(&artifacts.z27, &plan),
+        }?;
         let row = artifacts.aux.resolve_key(&key)?;
         let slots = artifacts.prefixes_for(row.schedule(), &key.opening_layout()?)?;
         let verifier = AkitaVerifier::for_selection(
@@ -512,24 +515,23 @@ pub fn completion_verifier(
     row: &ResolvedScheduleRow,
 ) -> Result<AkitaCompletionVerifier<CompletionAux>, AkitaError> {
     let pcs = AkitaCompletionVerifier::new(verifier);
-    if *DIRECT_TAIL {
+    if !*OFFLOAD_TAIL {
         Ok(pcs)
     } else {
         pcs.with_tail_offload(row.selection())
     }
 }
 
-pub fn completion_key(
-    cat_z: &TrustedScheduleCatalog<CompletionZ31>,
-    nu_z: usize,
-    nu_aux: usize,
+pub fn completion_key<C: CommitmentConfig>(
+    cat_z: &TrustedScheduleCatalog<C>,
+    plan: &TailPlan,
 ) -> Result<ScheduleLookupKey, AkitaError> {
     let row = cat_z.resolve_key(&ScheduleLookupKey::single(PolynomialGroupLayout::new(
-        nu_z, 1,
+        plan.nu_z, 1,
     )))?;
     Ok(ScheduleLookupKey {
         precommitteds: vec![row.profiles().final_group],
-        ..ScheduleLookupKey::single(PolynomialGroupLayout::new(nu_aux, 1))
+        ..ScheduleLookupKey::single(PolynomialGroupLayout::new(plan.nu_aux, 1))
     })
 }
 
@@ -560,14 +562,22 @@ impl AkitaZkScheduleArtifacts {
     }
 
     fn completion_capacity(&self, entry: &ZkTailManifestEntry) -> Result<usize, AkitaError> {
-        let key = completion_key(&self.z, entry.nu_z, entry.nu_aux)?;
-        let row = self.aux.resolve_key(&key)?;
-        let cap = verifier_setup_matrix_capacity_for_schedule(
-            row.schedule(),
-            &key.opening_layout()?,
-            SetupMode::Check,
-        )?;
-        Ok(cap.num_field_elements)
+        // Before pad replay the manifest exposes only arities. Reserve for either Z profile.
+        let mut capacity: Option<usize> = None;
+        for row in self.aux.rows() {
+            let profiles = row.profiles();
+            if profiles.final_group.group.num_vars() == entry.nu_aux
+                && matches!(profiles.precommitteds.as_slice(), [z] if z.group.num_vars() == entry.nu_z)
+            {
+                let cap = verifier_setup_matrix_capacity_for_schedule(
+                    row.schedule(),
+                    &profiles.opening_layout()?,
+                    SetupMode::Check,
+                )?;
+                capacity = Some(capacity.unwrap_or_default().max(cap.num_field_elements));
+            }
+        }
+        capacity.ok_or_else(|| AkitaError::InvalidSetup("missing Akita ZK completion row".into()))
     }
 }
 

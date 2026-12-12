@@ -271,13 +271,7 @@ impl AkitaZkShape {
     fn build_tail(&self, layout: &PadLayout) -> Result<TailSetup, AkitaError> {
         let (residual, plan) = self.tail_plan(layout)?;
         let expanded = with_opening!(&self.opening, |opening| opening.pcs.expanded.clone());
-        let completion = resolve_completion(
-            plan.nu_z,
-            plan.nu_aux,
-            plan.required,
-            expanded,
-            self.artifacts.as_deref(),
-        )?;
+        let completion = resolve_completion(&plan, expanded, self.artifacts.as_deref())?;
         if let Some(artifacts) = &self.artifacts {
             let entry = plan.entry(completion.tail_matrix_mode());
             if artifacts.tail(entry.tail_key())? != &entry {
@@ -373,7 +367,12 @@ fn resolve_opening<Cfg: CommitmentConfig<Field = AkitaField, ExtField = AkitaFie
             }
             requirements = requirements
                 .union(SetupRequirements::from_catalog(
-                    &artifacts.z,
+                    &artifacts.z26,
+                    max_vars,
+                    max_polys,
+                )?)?
+                .union(SetupRequirements::from_catalog(
+                    &artifacts.z27,
                     max_vars,
                     max_polys,
                 )?)?
