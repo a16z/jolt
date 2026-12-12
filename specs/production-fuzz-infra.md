@@ -20,16 +20,20 @@ budgets; neither is duplicated here.
 
 ## Contracts
 
-- Fuzz manifests declare targets, focus, feature flags, and positive PR/daily/weekly
-  budgets. Discovery rejects missing sources, duplicate names, missing policies,
-  and policies without targets. Standard TOML syntax is accepted.
+- Fuzz manifests declare targets, focus, feature flags, positive PR/daily/weekly
+  budgets, and optionally an input length cap (4096 bytes by default). Discovery
+  rejects missing sources, duplicate names, missing policies, and policies
+  without targets. Standard TOML syntax is accepted.
 - Each workspace pins its Rust toolchain and commits a lockfile. Resolution uses
   `cargo metadata --locked` and must fail on a nonzero exit. Every selected target
   is compiled with its own declared features, including ZK-only targets.
   Execution uses repository-root cwd and an explicit fuzz manifest directory so
   targets that build guests resolve packages in the main workspace.
-- Every target has a checked-in seed. File presence is mechanically checked;
-  reaching the input parser and the intended oracle requires semantic review.
+- Every target has a checked-in seed, and no seed or regression is longer than
+  its target's input length cap: libFuzzer reads at most that many bytes of a
+  corpus file, so mutation would start from a truncated copy. Both are
+  mechanically checked; reaching the input parser and the intended oracle
+  requires semantic review.
 - Seeds and regressions are immutable inputs. Replay executes each file once
   before mutation. Coverage-guided corpora, crash artifacts, and build products
   stay outside Git.
@@ -90,8 +94,9 @@ bytes quickly does not substitute for reaching later verification stages.
 
 ## Verification
 
-Runner tests cover discovery, TOML syntax, feature propagation, resolution
-failure, replay inputs, target failures, and coverage-directory selection.
+Runner tests cover discovery, TOML syntax, feature propagation, input length
+caps, resolution failure, replay inputs, target failures, and
+coverage-directory selection.
 `check --compile` checks every configured target. Real seed replay checks that
 fixtures deserialize, honest baselines verify, and known mutations reject.
 Regenerate verifier fixtures whenever the proof or preprocessing format changes.

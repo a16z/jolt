@@ -309,7 +309,7 @@ where
     }
 }
 
-impl<F, R> ProveRounds<F> for NaiveSumcheckProver<F, R>
+impl<F, R> ProveRounds<F, SumcheckKernelError<F>> for NaiveSumcheckProver<F, R>
 where
     F: JoltField,
     R: ConcreteSumcheck<F>,
@@ -329,7 +329,7 @@ where
         bind: Option<F>,
         round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
             self.bind_tables(challenge);
         }
@@ -341,31 +341,41 @@ where
         let challenge_values = &self.challenge_values;
         let binding_order = self.binding_order;
 
-        sample_dense_round(half, degree, round, previous_claim, |y, point| {
-            expression.try_evaluate(
-                |id| {
-                    opening_tables
-                        .get(id)
-                        .map(|table| table.sumcheck_round_eval_with_order(y, point, binding_order))
-                        .ok_or(SumcheckError::MissingEvaluationSource { kind: "opening" })
-                },
-                |id| {
-                    challenge_values
-                        .get(id)
-                        .copied()
-                        .ok_or(SumcheckError::MissingEvaluationSource { kind: "challenge" })
-                },
-                |id| {
-                    derived_tables
-                        .get(id)
-                        .map(|table| table.sumcheck_round_eval_with_order(y, point, binding_order))
-                        .ok_or(SumcheckError::MissingEvaluationSource { kind: "derived" })
-                },
-            )
-        })
+        Ok(sample_dense_round(
+            half,
+            degree,
+            round,
+            previous_claim,
+            |y, point| {
+                expression.try_evaluate(
+                    |id| {
+                        opening_tables
+                            .get(id)
+                            .map(|table| {
+                                table.sumcheck_round_eval_with_order(y, point, binding_order)
+                            })
+                            .ok_or(SumcheckError::MissingEvaluationSource { kind: "opening" })
+                    },
+                    |id| {
+                        challenge_values
+                            .get(id)
+                            .copied()
+                            .ok_or(SumcheckError::MissingEvaluationSource { kind: "challenge" })
+                    },
+                    |id| {
+                        derived_tables
+                            .get(id)
+                            .map(|table| {
+                                table.sumcheck_round_eval_with_order(y, point, binding_order)
+                            })
+                            .ok_or(SumcheckError::MissingEvaluationSource { kind: "derived" })
+                    },
+                )
+            },
+        )?)
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
         self.bind_tables(bind);
         Ok(())
     }
@@ -689,7 +699,7 @@ mod tests {
             BindingOrder::HighToLow,
         )
         .unwrap();
-        let mut members: Vec<&mut dyn ProveRounds<Fr>> = vec![&mut naive];
+        let mut members: Vec<&mut dyn ProveRounds<Fr, SumcheckKernelError<Fr>>> = vec![&mut naive];
         let proved = prove_batch(
             &prelude,
             &mut members,
@@ -813,7 +823,7 @@ mod tests {
             BindingOrder::HighToLow,
         )
         .unwrap();
-        let mut members: Vec<&mut dyn ProveRounds<Fr>> = vec![&mut naive];
+        let mut members: Vec<&mut dyn ProveRounds<Fr, SumcheckKernelError<Fr>>> = vec![&mut naive];
         let proved = prove_batch(
             &prelude,
             &mut members,

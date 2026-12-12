@@ -16,6 +16,7 @@ workspace = true
 gpu-tests = []
 
 [dependencies]
+bytemuck = { workspace = true, features = ["must_cast"] }
 libloading = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

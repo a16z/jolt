@@ -59,7 +59,12 @@
 //!
 //! - [`ROOT_SPAN`] carries `trace_length`,
 //! - `prove_batch` carries `num_rounds` and `members`,
-//! - `sumcheck_round` carries `round`.
+//! - `sumcheck_round` carries `round`,
+//! - `<Relation>::prepare` carries `kernel`, the type of the `SumcheckKernel`
+//!   it built; an absent optional member's span builds none and leaves the
+//!   field empty. `summary.json`'s `kernels` lists the `kernel` field of
+//!   every span whose tracing target starts with `jolt_`, so such a span uses
+//!   that field name for nothing else.
 //!
 //! Everything else is label-only; fields are additive (adding one is not a
 //! schema change, removing or renaming one is).

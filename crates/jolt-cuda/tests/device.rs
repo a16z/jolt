@@ -1,12 +1,14 @@
 #[cfg(feature = "gpu-tests")]
 #[expect(clippy::unwrap_used, reason = "a device error fails the test")]
 mod gpu {
+    mod memory;
+    mod pool;
     mod support;
 
     use std::sync::Barrier;
     use std::thread;
 
-    use jolt_cuda::Context;
+    use jolt_cuda::{Context, ContextOptions};
 
     use support::{device, RawDriver};
 
@@ -28,7 +30,7 @@ mod gpu {
         let driver = RawDriver::load();
         let outer = driver.push_new_context();
         assert_eq!(driver.current(), outer);
-        let context = Context::new(&device).unwrap();
+        let context = Context::new(&device, &ContextOptions::default()).unwrap();
         assert_eq!(driver.current(), outer);
         drop(context);
         assert_eq!(driver.current(), outer);
@@ -44,7 +46,7 @@ mod gpu {
         thread::scope(|scope| {
             for _ in 0..2 {
                 let _worker = scope.spawn(|| {
-                    let context = Context::new(&device);
+                    let context = Context::new(&device, &ContextOptions::default());
                     let _leader = both_open.wait();
                     let _context = context.unwrap();
                 });

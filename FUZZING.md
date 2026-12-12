@@ -59,8 +59,10 @@ python3 scripts/fuzz.py coverage                     # coverage data from all co
 `run` takes exactly one of `--profile <pr|daily|weekly>` (each target fuzzes
 for its manifest-declared budget) or `--seconds N` (one explicit duration for
 every selected target). It applies per-input safety limits so one pathological
-input cannot consume a whole campaign: `--max-len 4096`, `--timeout 30`
-(seconds per input), and `--rss-limit-mb 4096` by default. Failing outcomes —
+input cannot consume a whole campaign: the target's
+[input length cap](#input-length-cap) (`--max-len N` overrides it for every
+selected target), `--timeout 30` (seconds per input), and `--rss-limit-mb 4096`
+by default. Failing outcomes —
 crashes, timeouts, out-of-memory, sanitizer findings — land in the workspace's
 `fuzz/artifacts/<target>/` directory, and the failing workspace/target and
 exit status are listed at the end of the run. One broken target does not stop
@@ -93,7 +95,7 @@ Each state directory has a distinct lifecycle and owner:
 
 | Directory | Committed to Git | Purpose |
 |-----------|------------------|---------|
-| `fuzz/seeds/<target>/` | yes | Small, reviewed bootstrap inputs. Every target must have a seed file; `check` enforces file presence, not parser acceptance. Review seed bytes against the target's input format. |
+| `fuzz/seeds/<target>/` | yes | Small, reviewed bootstrap inputs. Every target must have a seed file; `check` enforces file presence and the target's [input length cap](#input-length-cap), not parser acceptance. Review seed bytes against the target's input format. |
 | `fuzz/regressions/<target>/` | yes | Minimized, reviewed reproducers for fixed bugs. Replayed deterministically before any mutation work. |
 | `fuzz/corpus/<target>/` | no (gitignored) | Mutable coverage-guided state. Persisted only by trusted scheduled CI runs; safe to delete locally. |
 | `fuzz/artifacts/<target>/` | no (gitignored) | Raw failure outputs from libFuzzer. Triage material, never committed as-is. |
@@ -163,6 +165,15 @@ Targets that require non-default crate features declare them in the same policy
 block. For example, `jolt-verifier/zk_proof_tamper_must_reject` is compiled and
 run with `cargo-features = ["zk"]`, so the runner builds the ZK verifier path
 without forcing every verifier fuzz target into that feature mode.
+
+### Input length cap
+
+`run` passes libFuzzer `-max_len=4096` unless the target's policy sets `max-len`
+(a positive integer, in bytes). libFuzzer reads at most that many bytes of each
+corpus file, so it would mutate a truncated copy of a longer seed or regression;
+`check` rejects such a file. A target whose valid inputs are longer raises the
+cap: `jolt-dory/deser_commitment` sets `max-len = 8192` because a serialized
+verifier setup and a BLS12-381 proof each exceed 4096 bytes.
 
 ## Interpreting fuzz output
 
@@ -246,7 +257,9 @@ For a non-sensitive failure:
    `[[bin]]` entry with a `focus` and `pr-seconds`/`daily-seconds`/
    `weekly-seconds` budgets (see [Target budgets](#target-budgets)).
 3. Add at least one small seed under `fuzz/seeds/<name>/` that reaches the
-   input parser (and meets any minimum-length gate in the harness).
+   input parser (and meets any minimum-length gate in the harness). A seed
+   longer than 4096 bytes needs a `max-len` in the policy (see
+   [Input length cap](#input-length-cap)).
 4. `python3 scripts/fuzz.py --workspace <crate> check --resolve` — commit the
    `Cargo.lock` update if dependencies changed.
 5. `python3 scripts/fuzz.py --workspace <crate> --target <name> replay`, then

@@ -93,6 +93,9 @@ members = [
   "examples/sha2-chain/guest",
   "examples/sha3-chain",
   "examples/sha3-chain/guest",
+  "examples/mldsa-verify",
+  "examples/mldsa-verify/guest",
+  "examples/mldsa-verify/verifier",
   "examples/multi-function",
   "examples/multi-function/guest",
   "examples/alloc",
@@ -317,9 +320,8 @@ digest = "0.11"
 spongefish = { version = "=0.8.0", default-features = false }
 jolt-optimizations = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
 dory = { package = "dory-pcs", version = "0.6.0", features = [
-  "backends",
-  "cache",
   "disk-persistence",
+  "prepared-cache",
   "zk",
 ] }
 akita-algebra = { git = "https://github.com/LayerZero-Labs/akita.git", rev = "19a5afbc999af9abac41c9fa140ab71ca990ef48", default-features = false }
@@ -487,9 +489,9 @@ jolt-host = { path = "./crates/jolt-host" }
 jolt-openings = { path = "./crates/jolt-openings", default-features = false }
 jolt-verifier = { path = "./crates/jolt-verifier" }
 jolt-verifier-derive = { path = "./crates/jolt-verifier-derive" }
-jolt-kernels = { path = "./crates/jolt-kernels" }
+jolt-kernels = { path = "./crates/jolt-kernels", default-features = false }
 jolt-kernels-derive = { path = "./crates/jolt-kernels-derive" }
-jolt-profiling = { path = "./crates/jolt-profiling" }
+jolt-profiling = { path = "./crates/jolt-profiling", default-features = false }
 jolt-prover = { path = "./crates/jolt-prover" }
 jolt-witness = { path = "./crates/jolt-witness" }
 jolt-witness-derive = { path = "./crates/jolt-witness-derive" }

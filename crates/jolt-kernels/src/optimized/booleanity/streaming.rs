@@ -74,6 +74,7 @@ impl<F: JoltField> PrepareKernel<F, BooleanityAddressPhase<F>> for StreamingBool
                     families,
                     k_chunk,
                     true,
+                    None,
                 )?)
             },
         )?))
