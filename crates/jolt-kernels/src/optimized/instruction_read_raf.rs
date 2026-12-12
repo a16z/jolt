@@ -879,28 +879,6 @@ trait ScanRow {
     fn raf_flag(&self) -> bool;
 }
 
-/// Once scan blocks store the row classes, each phase needs only the 16-byte lookup index.
-#[derive(Clone, Copy)]
-#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-struct ScanLookup(u128);
-
-impl ScanRow for ScanLookup {
-    #[inline(always)]
-    fn lookup_index(&self) -> u128 {
-        self.0
-    }
-
-    #[inline]
-    fn table_index(&self) -> Option<usize> {
-        None
-    }
-
-    #[inline]
-    fn raf_flag(&self) -> bool {
-        false
-    }
-}
-
 impl ScanRow for InstructionCycleRow {
     #[inline(always)]
     fn lookup_index(&self) -> u128 {
@@ -1067,7 +1045,6 @@ enum ScanRows {
     Collected {
         rows: Arc<ConstantSuffix<InstructionCycleRow>>,
         blocks: Vec<ScanBlock>,
-        lookups: Vec<ScanLookup>,
     },
     /// The witness's resident rows, bucketed block by block in every scan,
     /// and the lookup indices of the same rows.
@@ -1327,11 +1304,11 @@ impl<F: JoltField> TableScan<F> {
 impl<F: JoltField> PhaseScan<'_, F> {
     /// Scans the trace in parallel tasks of consecutive blocks, condensing
     /// `u_evals` in place.
-    fn run<R: ScanRow + Sync>(
+    fn run(
         &self,
         blocks: &[ScanBlock],
         range: &mut [Option<RangePrefixSums<F>>],
-        rows: &[R],
+        rows: &[InstructionCycleRow],
         u_evals: &mut [F],
     ) -> PhaseSums<F> {
         let task_blocks = scan_chunk_size(rows.len()).div_ceil(SCAN_TASKS_PER_THREAD * SCAN_BLOCK);
@@ -1358,11 +1335,11 @@ impl<F: JoltField> PhaseScan<'_, F> {
         }
     }
 
-    fn scan<R: ScanRow>(
+    fn scan(
         &self,
         blocks: &[ScanBlock],
         range: &mut [Option<RangePrefixSums<F>>],
-        rows: &[R],
+        rows: &[InstructionCycleRow],
         u_evals: &mut [F],
     ) -> PhaseSums<F> {
         let mut task = TaskScan::new(self);
@@ -1592,8 +1569,9 @@ pub struct OptimizedInstructionReadRafKernel<F: JoltField> {
     /// shared with the combined value's index source — the final flag walk
     /// needs only this byte per cycle.
     claim_columns: Arc<ConstantSuffix<u8>>,
-    /// The output claims' flag walk, running since the cycle challenges of
-    /// the inner eq factor were bound ([`Self::push_cycle_challenge`]).
+    /// The output claims' flag masses over the claim bytes, if
+    /// [`Self::push_cycle_challenge`] started them on a dedicated thread;
+    /// otherwise the output claims compute them inline.
     #[cfg_attr(feature = "allocative", allocative(skip))]
     early_flag_masses: Option<JoinHandle<Vec<F>>>,
     progress: RoundProgress,
@@ -1706,7 +1684,6 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
         };
 
         let scan_rows = &scan_rows[..u_evals.len()];
-        let scan_len = scan_rows.len();
         let blocks = if ScanBlock::should_coalesce(scan_rows) {
             #[cfg(feature = "parallel")]
             let chunks = u_evals.par_chunks_mut(SCAN_BLOCK);
@@ -1741,16 +1718,11 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
                 )
             })
         };
-        let lookups = map_indices(scan_len, |row| ScanLookup(rows[row].lookup_index()));
         let mut kernel = Self::assemble(
             dimensions,
             r_reduction,
             gamma,
-            ScanRows::Collected {
-                lookups,
-                rows,
-                blocks,
-            },
+            ScanRows::Collected { rows, blocks },
             u_evals,
             Arc::new(Vec::new().into()),
             present_tables,
@@ -1872,11 +1844,11 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
         self.dimensions.instruction_address_bits()
     }
 
-    /// Records a bound cycle challenge. The output claims' flag walk reads
-    /// the trace once and needs only the inner factor of
+    /// Records a bound cycle challenge. The output claims' flag masses read
+    /// only the claim bytes and the inner factor of
     /// `eq(r_cycle, j) = E_out[j_out] · E_in[j_in]`, which the low half of the
-    /// challenges fixes: it starts here, beside the remaining (small) rounds,
-    /// instead of after the last one.
+    /// challenges fixes, so under `parallel` and outside a Rayon worker they
+    /// start here on a dedicated thread, beside the remaining rounds.
     fn push_cycle_challenge(&mut self, challenge: F) {
         self.cycle_challenges.push(challenge);
         let log_t = self.dimensions.log_t();
@@ -1983,12 +1955,10 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
             tables: LookupTableKind::<RISCV_XLEN>::iter().collect(),
         };
         Ok(match &self.rows {
-            ScanRows::Collected {
-                blocks, lookups, ..
-            } => scan.run(
+            ScanRows::Collected { rows, blocks } => scan.run(
                 blocks,
                 &mut self.range,
-                &lookups[..self.u_evals.len()],
+                &rows.representatives()[..self.u_evals.len()],
                 &mut self.u_evals,
             ),
             ScanRows::Resident { rows, .. } => {

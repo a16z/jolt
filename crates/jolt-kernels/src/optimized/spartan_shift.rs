@@ -548,6 +548,7 @@ impl OptimizedSpartanShift {
         }))
     }
 }
+
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 enum Phase<F> {
     /// First half of the rounds: the four `(P, Q)` pairs over the prefix

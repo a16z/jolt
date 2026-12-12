@@ -157,19 +157,23 @@ pub struct OptimizedRegistersValEvaluation;
 
 impl OptimizedRegistersValEvaluation {
     /// Reservation over `2^log_t >= 2^8` cycles whose first `prefix_cycles`
-    /// precede the constant suffix, or `None` past `usize::MAX`. The retained
-    /// fallible-collect allowance bounds the increment materialization,
-    /// both retained field columns and a possible binding shrink copy;
-    /// `par_collect_windows` fills its destination directly. Alongside it
-    /// count the moved `rd` indices, the address eq table and the LT tables
-    /// at their largest. Not counted: the increment row store and the row
-    /// collect `prepare` falls back to when stage 4 parked no indices.
+    /// precede the constant suffix, or `None` past `usize::MAX`: the first
+    /// bind's fallible collect of increment–address pairs at its allowance,
+    /// beside the moved `rd` indices, the address eq table, the bound table
+    /// over pairs of an address or none that the collect reads, and the LT
+    /// tables at their largest. The collect allowance also covers later dense
+    /// buffers and the compact Akita tables. Not counted: the increment row
+    /// store, the row collect `prepare` falls back to when stage 4 parked no
+    /// indices, the `lt_lo` evaluation triples and the compact round's 40 KiB
+    /// bucket block per Rayon worker.
     pub fn peak_bytes<F: JoltField>(log_t: usize, prefix_cycles: usize) -> Option<usize> {
+        let addresses = 1usize << REGISTER_ADDRESS_BITS;
         [
             prefix_cycles.checked_mul(size_of::<Option<u8>>())?,
-            (1usize << REGISTER_ADDRESS_BITS) * size_of::<F>(),
+            addresses * size_of::<F>(),
+            (addresses + 1).pow(2) * size_of::<F>(),
             SplitLt::<F>::peak_bytes(log_t)?,
-            fallible_collect_bytes::<F>(prefix_cycles.div_ceil(2))?,
+            fallible_collect_bytes::<RegPair<F>>(prefix_cycles.div_ceil(2))?,
         ]
         .into_iter()
         .try_fold(0usize, usize::checked_add)
@@ -511,8 +515,7 @@ fn row_unavailable<F: JoltField>() -> SumcheckError<F> {
     }
 }
 
-/// Fewest pairs per `lt_hi` entry for split-LT block accumulation: below it
-/// the two multiplies per block outweigh the two saved per pair.
+/// Fewest pairs per `lt_hi` entry for split-LT block accumulation.
 const SPLIT_SUM_BLOCK_PAIRS: usize = 8;
 
 /// Target minimum elements per Rayon task in dense/compact split-LT rounds so
@@ -789,9 +792,16 @@ fn precompute_round0_compact<F: JoltField>(
     };
 
     let quads = prefix_len.max(rd.len()).div_ceil(4);
+    // An odd prefix's last increment pairs with cycle `prefix_len`: its
+    // increment is the zero tail, but its `rd` still weights the pair.
+    let r0_len = if !prefix_len.is_multiple_of(2) && rd.len() > prefix_len {
+        prefix_len + 1
+    } else {
+        prefix_len
+    };
     let mut buf: Vec<RegPair<F>> = Vec::with_capacity(quads);
     let neg_words = (quads * 4).div_ceil(64);
-    let r0_neg_words = prefix_len.div_ceil(64);
+    let r0_neg_words = r0_len.div_ceil(64);
     let mut neg = vec![0u64; neg_words];
 
     let none_u8 = u8::try_from(eq_address.len()).unwrap_or(128);
@@ -803,10 +813,10 @@ fn precompute_round0_compact<F: JoltField>(
     let full = unsafe {
         std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<MaybeUninit<u64>>(), quads * 4)
     };
-    for slot in &mut full[prefix_len..] {
+    for slot in &mut full[r0_len..] {
         *slot = MaybeUninit::new(0);
     }
-    let mag_uninit = &mut full[..prefix_len];
+    let mag_uninit = &mut full[..r0_len];
 
     #[inline(always)]
     fn run_r0_akita_block<F: JoltField>(
@@ -1947,15 +1957,15 @@ mod tests {
     /// Stage 5's side of the `rd` handoff, at 2^13 cycles with Fr, the first
     /// 5000 before the constant suffix: the indices stage 4 parked, moved in
     /// and counted once (10000 bytes), the 128-entry address eq table (4096),
-    /// the split LT tables of 2^6 and twice 2^7 entries with the 2^7-entry
-    /// dense table their switch builds beside them (14336), and 2500
-    /// increments reserved at the conservative 200-byte fallible-collect
-    /// allowance each; direct materialization and in-place binds need less.
+    /// the 129²-entry bound address-pair table (532512), the split LT tables
+    /// of 2^6 and twice 2^7 entries with the 2^7-entry dense table their
+    /// switch builds beside them (14336), and 2500 64-byte increment–address
+    /// pairs reserved at the 360-byte fallible-collect allowance each.
     #[test]
     fn peak_bytes_holds_the_parked_rd_indices_once() {
         assert_eq!(
             OptimizedRegistersValEvaluation::peak_bytes::<Fr>(13, 5000),
-            Some(10_000 + 4_096 + 14_336 + 500_000)
+            Some(10_000 + 4_096 + 532_512 + 14_336 + 900_000)
         );
     }
 
@@ -2013,6 +2023,7 @@ mod tests {
                 Some(-AkitaField::one()),
                 Some((-AkitaField::one(), -AkitaField::one())),
             ),
+            (259, 260, None, None),
         ]
         .into_iter()
         .enumerate()

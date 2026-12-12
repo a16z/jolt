@@ -380,6 +380,7 @@ impl OptimizedRegistersClaimReduction {
         }))
     }
 }
+
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 enum Phase<F> {
     /// First half of the rounds: the P·Q buffers over the prefix variables.

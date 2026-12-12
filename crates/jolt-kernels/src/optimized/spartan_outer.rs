@@ -1825,25 +1825,15 @@ impl<F: JoltField> OuterRemainderKernel<F> {
 
     /// The output claims from the R1CS inputs' values at the bound cycle
     /// point, in `SPARTAN_OUTER_R1CS_INPUTS` order.
-    #[cfg_attr(
-        not(feature = "field-inline"),
-        expect(
-            clippy::useless_conversion,
-            reason = "field-inline selects composed claims and opening ids"
-        )
-    )]
     fn claims_from(
         &self,
         claimed: Vec<F>,
         inputs: &SumcheckInputClaims<F, OuterRemainder<F>>,
     ) -> Result<SumcheckOutputClaims<F, OuterRemainder<F>>, SumcheckKernelError<F>> {
-        let claims: BTreeMap<OpeningIdOf<F, OuterRemainder<F>>, F> = self
-            .opening_ids
-            .iter()
-            .copied()
-            .map(Into::into)
-            .zip(claimed)
-            .collect();
+        let ids = self.opening_ids.iter().copied();
+        #[cfg(feature = "field-inline")]
+        let ids = ids.map(ComposedOpeningId::from);
+        let claims: BTreeMap<OpeningIdOf<F, OuterRemainder<F>>, F> = ids.zip(claimed).collect();
         #[cfg(feature = "field-inline")]
         let claims: BTreeMap<_, _> = claims
             .into_iter()

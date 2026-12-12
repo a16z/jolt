@@ -929,9 +929,9 @@ mod tests {
         let addresses_count = 64usize;
         let trace_addrs: Vec<u32> = (0..65_536)
             .map(|c| match c {
-                c if c % 3 == 0 => (c % 7) as u32,
                 12_345 | 50_000 => 40,
                 65_535 => 63,
+                c if c % 3 == 0 => (c % 7) as u32,
                 c if c % 17 == 1 => (addresses_count + 5) as u32,
                 _ => NO_ACCESS,
             })

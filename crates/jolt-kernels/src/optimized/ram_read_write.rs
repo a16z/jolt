@@ -817,8 +817,8 @@ fn geometry<F: JoltField>(
 }
 
 /// The witness's final RAM values as the read-write kernel read them, carried
-/// to the output check in stage 2's batch to avoid a second trace walk before
-/// the batch's first round.
+/// to the output check in stage 2's batch so it does not materialize them
+/// again before the batch's first round.
 #[cfg_attr(
     feature = "allocative",
     derive(allocative::Allocative),
@@ -1284,28 +1284,30 @@ pub struct RamReadWriteBytes {
 
 impl RamReadWriteBytes {
     /// The read-write kernel's tables for `dimensions` under `prepare`'s
-    /// `ReadWriteOrder` dispatch, with RAF's folded `ra` and unmap tables, or
-    /// `None` past `usize::MAX`. A phase split `prepare` rejects fails with
-    /// the same error.
+    /// `ReadWriteOrder` dispatch, with RAF's folded `ra` table and the final
+    /// values carried to the output check, or `None` past `usize::MAX`. A
+    /// phase split `prepare` rejects fails with the same error.
     ///
     /// Both orders count the increment prefix (at most `prefix_cycles`
     /// entries), `val_init` (at least four slots), the split-eq tables
-    /// ([`GruenSplitEqPolynomial::low_to_high_bytes`]) and RAF's two `K`-entry
-    /// tables. Cycle-first adds one generation of access columns
-    /// ([`ram_access_columns_bytes`]), queued for a background drop only after
-    /// round 0 returns; its first bind adds the round-0 collect at its largest
-    /// entry count (`round0_bind_bytes`), then one half-length copy of a RAF
-    /// table. The increment prefix's first bind stays in its allocation. Address-first adds the eq prefix (at
-    /// most `prefix_cycles` entries) and the matrix at its collected capacity
+    /// ([`GruenSplitEqPolynomial::low_to_high_bytes`]) and two `K`-entry
+    /// tables: RAF's folded `ra` and the final values (`RamValFinalCarry`)
+    /// that `prepare` parks and the output check keeps. Cycle-first adds one
+    /// generation of access columns ([`ram_access_columns_bytes`]), queued
+    /// for a background drop only after round 0 returns; its first bind adds
+    /// the round-0 collect at its largest entry count (`round0_bind_bytes`),
+    /// then RAF's half-length `ra` copy. The increment prefix's first bind
+    /// stays in its allocation. Address-first adds the eq prefix (at most
+    /// `prefix_cycles` entries) and the matrix at its collected capacity
     /// (`AddressMajorMatrix::collected_bytes`), which `prepare` builds beside
     /// one generation of access columns before it drops the value columns;
     /// its first bind keeps the shared address column and holds the larger of
     /// the bind's collect (`AddressMajorMatrix::first_bind_bytes`, the old
     /// entries included) and its bound entries
     /// (`AddressMajorMatrix::bound_bytes`) beside one half-length copy of a
-    /// `K`-entry table: `val_init`'s, or one of RAF's. RAF binds its tables
-    /// one at a time after the read-write kernel under the optimized backend's
-    /// sequential member scheduler. The cycle-table handoff of a two-address
+    /// `K`-entry table: `val_init`'s, or RAF's `ra`. RAF binds its table
+    /// after the read-write kernel under the optimized backend's sequential
+    /// member scheduler. The cycle-table handoff of a two-address
     /// first bind fits in these bytes.
     ///
     /// Not counted: later binds, and the preparation transients other than
@@ -1923,33 +1925,38 @@ mod tests {
 
     #[test]
     fn dense_address_phase_parallel_and_resume_match_reference() {
-        let small = FixtureShape {
+        let shape = FixtureShape {
             log_t: 3,
-            ram_k: 32,
+            ram_k: 8192,
         };
         with_ram_fixture_init(
-            small,
+            shape,
             (0..16)
                 .map(|i| if i % 4 < 2 { 55 } else { i * 17 })
                 .collect(),
             vec![
                 RamOp::Read { word: 3 },
                 RamOp::Write {
-                    word: 20,
+                    word: 2_100,
                     post: 888,
                 },
                 RamOp::Write {
-                    word: 20,
+                    word: 2_100,
                     post: 999,
                 },
-                RamOp::Read { word: 25 },
+                RamOp::Read { word: 4_500 },
+                RamOp::Read { word: 6_100 },
+                RamOp::Write {
+                    word: 7_000,
+                    post: 77,
+                },
             ],
             |witness| {
                 let relation = RamReadWriteChecking::<Fr>::new(
-                    ReadWriteDimensions::new(small.log_t, small.log_k(), small.log_t, 0),
-                    small.log_k(),
-                    random_scalars(small.log_t, 31),
-                    vec![(0, 8), (10, 14)],
+                    ReadWriteDimensions::new(shape.log_t, shape.log_k(), shape.log_t, 0),
+                    shape.log_k(),
+                    random_scalars(shape.log_t, 31),
+                    vec![(0, 8), (10, 14), (6_000, 6_200)],
                 );
                 let claims = RamReadWriteInputClaims {
                     ram_read_value: Fr::from_u64(0),
@@ -1979,7 +1986,7 @@ mod tests {
                 .unwrap();
                 assert!(resumed_k.can_resume_dense_address());
 
-                let cycle_ch = random_scalars(small.log_t, 101);
+                let cycle_ch = random_scalars(shape.log_t, 101);
                 let mut claim = dense_input_claim(witness, &relation, &challenges);
                 for (r, &ch) in cycle_ch.iter().enumerate() {
                     let p_ref = ref_k
@@ -1995,8 +2002,8 @@ mod tests {
                 let inc_s: Fr = eq_c.iter().zip(&inc_o).map(|(&w, &v)| w * v).sum();
                 resumed_k
                     .resume_address_dense(&cycle_ch, inc_s, |ra_dst, val_dst| {
-                        for k in 0..(1usize << small.log_k()) {
-                            let base = k << small.log_t;
+                        for k in 0..(1usize << shape.log_k()) {
+                            let base = k << shape.log_t;
                             ra_dst[k] = eq_c.iter().zip(&ra_o[base..]).map(|(&w, &v)| w * v).sum();
                             val_dst[k] =
                                 eq_c.iter().zip(&val_o[base..]).map(|(&w, &v)| w * v).sum();
@@ -2004,11 +2011,11 @@ mod tests {
                     })
                     .unwrap();
 
-                let addr_ch = random_scalars(small.log_k(), 202);
+                let addr_ch = random_scalars(shape.log_k(), 202);
                 for (i, &ch) in addr_ch.iter().enumerate() {
-                    let round = small.log_t + i;
+                    let round = shape.log_t + i;
                     let prev = Some(if i == 0 {
-                        cycle_ch[small.log_t - 1]
+                        cycle_ch[shape.log_t - 1]
                     } else {
                         addr_ch[i - 1]
                     });

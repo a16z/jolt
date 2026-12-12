@@ -80,7 +80,6 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
         let released = ScanRows::Collected {
             rows: Arc::new(Vec::new().into()),
             blocks: Vec::new(),
-            lookups: Vec::new(),
         };
         let ra = match std::mem::replace(&mut self.rows, released) {
             ScanRows::Collected { rows, .. } => {

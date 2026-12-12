@@ -229,8 +229,9 @@ impl MemoryBudget {
     /// lower bound on the memory a proof needs nor an allocator or RSS figure.
     /// Not reserved:
     ///
-    /// - the unpriced batch members' own tables: the output-check and RA
-    ///   claim-reduction kernels', the instruction read-RAF, and the
+    /// - the unpriced batch members' own tables: the output check's, except
+    ///   the final values [`RamReadWriteBytes`] prices, the RA
+    ///   claim-reduction kernel's, the instruction read-RAF, and the
     ///   field-register kernels, stage 2's field-inline claim reduction
     ///   included;
     /// - the RAM read-write and RAF kernels' later binds and the matrices,
