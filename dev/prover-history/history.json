@@ -2,6 +2,50 @@
   "format_version": 1,
   "runs": [
     {
+      "key": "github-d548ff55b90c947918cb257655953eb818186b01-48932158905-1",
+      "source": {
+        "type": "github",
+        "repository": "a16z/jolt",
+        "commit": "d548ff55b90c947918cb257655953eb818186b01",
+        "run_head_sha": "74c93fc72dc030e8048193ca1c80ab39035cb44b",
+        "run_id": 48932158905,
+        "run_attempt": 1,
+        "event": "pull_request_target",
+        "workflow": "End-to-end benchmark ingest",
+        "workflow_file": ".github/workflows/e2e-bench-ingest.yml",
+        "url": "https://github.com/a16z/jolt/actions/runs/48932158905/attempts/1",
+        "conclusion": "success",
+        "artifact": {
+          "id": 16598258313,
+          "name": "jolt-e2e-48932158905-1",
+          "digest": "sha256:11aa2b2be0bee461999fb3dc9421622ad38704793ab7490a2989a2ea50e60808"
+        },
+        "plan_run_id": 48928976997,
+        "plan_run_attempt": 1,
+        "plan_artifact_id": 16596872977,
+        "plan_sha256": "7cdcdd18b8c9686cfab0c17d6313b00fc5a23a399de9c7a1dc436fbfdcf3fa81",
+        "pr_number": 2583,
+        "base_commit": "74c93fc72dc030e8048193ca1c80ab39035cb44b",
+        "merge_commit": "ec5eb8b54600851bd943c4fb2fb28f842b5cd2aa",
+        "harness_revision": "74c93fc72dc030e8048193ca1c80ab39035cb44b",
+        "label_event_id": 39057852881,
+        "label_actor": "0xAndoroid",
+        "commit_index": 0
+      },
+      "started_at": "2026-12-12T04:07:47+00:00",
+      "tier": "pr",
+      "kind": "comparison",
+      "status": "complete",
+      "publication_status": "ready",
+      "reason": null,
+      "benchmark_schema": 1,
+      "sha256": "460762807926e6790d99191ea80f6b1cfb18887f747453178d50d44915d8b16a",
+      "push_index": null,
+      "push_index_sha256": null,
+      "publisher_revision": "74c93fc72dc030e8048193ca1c80ab39035cb44b",
+      "raw": "runs/github-d548ff55b90c947918cb257655953eb818186b01-48932158905-1.json"
+    },
+    {
       "key": "github-74c93fc72dc030e8048193ca1c80ab39035cb44b-48925636388-1",
       "source": {
         "type": "github",
