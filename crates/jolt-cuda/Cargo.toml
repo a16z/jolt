@@ -9,6 +9,10 @@ repository = "https://github.com/a16z/jolt"
 keywords = ["SNARK", "cryptography", "cuda", "gpu"]
 categories = ["cryptography"]
 
+[package.metadata.cargo-machete]
+# --with-metadata checks build dependencies but skips the root build.rs.
+ignored = ["jolt-cuda-build"]
+
 [lints]
 workspace = true
 
