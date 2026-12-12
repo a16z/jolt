@@ -30,6 +30,11 @@ impl<'a> Stream<'a> {
         Self { context, lane }
     }
 
+    /// Waits for every operation already enqueued on this lane.
+    pub fn synchronize(self) -> Result<(), CudaError> {
+        self.raw().bind()?.synchronize()
+    }
+
     pub fn lane(self) -> Lane {
         self.lane
     }

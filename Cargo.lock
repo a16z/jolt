@@ -1536,6 +1536,9 @@ name = "bytemuck"
 version = "1.25.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
+dependencies = [
+ "bytemuck_derive",
+]
 
 [[package]]
 name = "bytemuck_derive"
@@ -3575,10 +3578,16 @@ name = "jolt-cuda"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "jolt-cuda-build",
  "libloading",
+ "paste",
  "thiserror 2.0.21",
  "tracing",
 ]
+
+[[package]]
+name = "jolt-cuda-build"
+version = "0.1.0"
 
 [[package]]
 name = "jolt-dory"

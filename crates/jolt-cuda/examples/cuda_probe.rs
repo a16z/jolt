@@ -43,7 +43,7 @@ fn main() -> ExitCode {
             println!("error: {error}");
             match error.class() {
                 ErrorClass::Unavailable => ExitCode::from(UNAVAILABLE),
-                ErrorClass::Transient | ErrorClass::Fault => ExitCode::FAILURE,
+                ErrorClass::Setup | ErrorClass::Transient | ErrorClass::Fault => ExitCode::FAILURE,
             }
         }
     }

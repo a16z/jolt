@@ -113,6 +113,11 @@ impl<T> DeviceBuffer<T> {
             .copy_device(src.allocation.as_ref(), self.allocation.as_ref())
     }
 
+    pub(crate) fn address(&self, stream: Stream<'_>) -> Result<u64, CudaError> {
+        self.check("cuLaunchKernel", stream)?;
+        Ok(self.allocation.as_ref().map_or(0, |memory| memory.address))
+    }
+
     fn check(&self, operation: &'static str, stream: Stream<'_>) -> Result<(), CudaError> {
         let violation = if !Rc::ptr_eq(&self.context, stream.context) {
             Violation::OtherContext
