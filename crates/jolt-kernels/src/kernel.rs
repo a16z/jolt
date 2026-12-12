@@ -145,6 +145,12 @@ pub trait SumcheckKernel<F: JoltField>:
     {
         crate::mem::drop_in_background_thread(self);
     }
+
+    /// The concrete kernel type, which the stage drivers record as the
+    /// `kernel` field of the member's `<Relation>::prepare` span.
+    fn implementation(&self) -> &'static str {
+        std::any::type_name::<Self>()
+    }
 }
 
 /// One batch member's prepare-time protocol inputs, bundled: the stage's

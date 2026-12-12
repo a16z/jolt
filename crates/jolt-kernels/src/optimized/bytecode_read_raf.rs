@@ -497,6 +497,108 @@ fn stage_pushforwards<F: JoltField, R>(
         .map(|point| eq_table(&point[hi_bits..]))
         .collect::<Vec<_>>();
 
+    // Small domains avoid routing overhead. Their direct accumulators share a
+    // fixed per-call budget, so adding Rayon workers cannot multiply scratch
+    // without bound even when the whole domain fits in one direct tile.
+    const DIRECT_ADDRESSES: usize = 1 << 16;
+    const SCRATCH_BYTES: usize = 256 << 20;
+    let scratch_per_job = num_stages
+        .saturating_mul(addresses)
+        .saturating_mul(std::mem::size_of::<F>())
+        .saturating_mul(2)
+        .saturating_add(addresses)
+        .saturating_add(addresses.min(in_len) * std::mem::size_of::<usize>())
+        .saturating_add(
+            num_stages
+                .saturating_mul(2)
+                .saturating_mul(std::mem::size_of::<Vec<F>>()),
+        );
+    if addresses <= DIRECT_ADDRESSES && scratch_per_job <= SCRATCH_BYTES {
+        struct Tile<F> {
+            partial: Vec<Vec<F>>,
+            inner: Vec<Vec<F>>,
+            seen: Vec<bool>,
+            touched: Vec<usize>,
+        }
+        let tile = || Tile {
+            partial: (0..num_stages)
+                .map(|_| vec![F::zero(); addresses])
+                .collect(),
+            inner: (0..num_stages)
+                .map(|_| vec![F::zero(); addresses])
+                .collect(),
+            seen: vec![false; addresses],
+            touched: Vec::with_capacity(addresses.min(in_len)),
+        };
+        let accumulate = |mut tile: Tile<F>, hi: usize| -> Result<Tile<F>, WitnessError> {
+            for address in tile.touched.drain(..) {
+                for inner in &mut tile.inner {
+                    inner[address] = F::zero();
+                }
+                tile.seen[address] = false;
+            }
+            for lo in 0..in_len.min(prefix_len - hi * in_len) {
+                let row = row_at(hi * in_len + lo)?;
+                let address = pc(&row);
+                if !tile.seen[address] {
+                    tile.seen[address] = true;
+                    tile.touched.push(address);
+                }
+                let (base, weighted) = tile.inner.split_at_mut(base_stages);
+                for (inner, eq) in base.iter_mut().zip(&e_lo[..base_stages]) {
+                    inner[address] += eq[lo];
+                }
+                if !weighted.is_empty() {
+                    let weight = row_weight(&row);
+                    for (inner, eq) in weighted.iter_mut().zip(&e_lo[base_stages..]) {
+                        inner[address] += eq[lo] * weight;
+                    }
+                }
+            }
+            for &address in &tile.touched {
+                for ((partial, inner), eq) in tile.partial.iter_mut().zip(&tile.inner).zip(&e_hi) {
+                    partial[address] += inner[address] * eq[hi];
+                }
+            }
+            Ok(tile)
+        };
+        #[cfg(feature = "parallel")]
+        {
+            let merge = |mut left: Vec<Vec<F>>, right: Vec<Vec<F>>| {
+                for (left, right) in left.iter_mut().zip(right) {
+                    for (left, right) in left.iter_mut().zip(right) {
+                        *left += right;
+                    }
+                }
+                left
+            };
+            let out_len = prefix_len.div_ceil(in_len);
+            let jobs = rayon::current_num_threads()
+                .min(out_len.max(1))
+                .min(SCRATCH_BYTES / scratch_per_job);
+            let chunk = out_len.div_ceil(jobs).max(1);
+            return finish(
+                (0..out_len)
+                    .into_par_iter()
+                    .step_by(chunk)
+                    .map(|start| {
+                        (start..(start + chunk).min(out_len))
+                            .try_fold(tile(), accumulate)
+                            .map(|tile| tile.partial)
+                    })
+                    .try_reduce_with(|left, right| Ok(merge(left, right)))
+                    .transpose()?
+                    .unwrap_or_else(|| tile().partial),
+            );
+        }
+        #[cfg(not(feature = "parallel"))]
+        return finish(
+            (0..prefix_len.div_ceil(in_len))
+                .try_fold(tile(), accumulate)?
+                .partial,
+        );
+    }
+
     // Routing and every worker accumulator are bounded independently of the bytecode
     // domain. Splitting a high-eq block is valid: its multiplier distributes over
     // the low-eq sums from each batch and fragment.

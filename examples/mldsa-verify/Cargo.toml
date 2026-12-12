@@ -1,0 +1,22 @@
+[package]
+name = "mldsa-verify"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+jolt-sdk = { workspace = true, features = ["host"] }
+tracing-subscriber.workspace = true
+tracing.workspace = true
+jolt-inlines-keccak256 = { workspace = true, features = ["host"] }
+jolt-inlines-ntt = { workspace = true, features = ["host"] }
+guest = { package = "mldsa-verify-guest", path = "./guest" }
+ml-dsa = "0.1.2"
+
+[dev-dependencies]
+hex.workspace = true
+rand = { workspace = true, features = ["std", "std_rng"] }
+serde.workspace = true
+serde_json = { workspace = true, features = ["std"] }
+
+[package.metadata.cargo-machete]
+ignored = ["jolt-inlines-keccak256", "jolt-inlines-ntt"]

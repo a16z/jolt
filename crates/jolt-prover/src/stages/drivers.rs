@@ -179,6 +179,7 @@ mod stage7 {
 #[cfg(test)]
 #[expect(clippy::unwrap_used, clippy::panic)]
 mod twin_tests {
+    use core::any::type_name;
     use core::marker::PhantomData;
 
     use jolt_claims::protocols::jolt::{
@@ -191,6 +192,8 @@ mod twin_tests {
         SumcheckKernel, SumcheckKernelError,
     };
     use jolt_poly::UnivariatePoly;
+    use jolt_profiling::summary::{finalize_trace, KernelRecord, SummaryContext};
+    use jolt_profiling::{setup_tracing_with_trace_path, PeakMemory, TracingFormat};
     use jolt_sumcheck::{
         ClearSumcheckRecorder, CompressedSumcheckProof, ProveRounds, SequentialRounds,
         SumcheckProof,
@@ -1065,6 +1068,48 @@ mod twin_tests {
             .unwrap_err();
         assert!(
             matches!(error, ProverError::Kernel(KernelError::SumcheckKernel(SumcheckKernelError::ComputeBackend { backend: "metal", ref message })) if message == "simulated device timeout")
+        );
+    }
+
+    /// Installs a profile run's process-global subscribers, so this relies on
+    /// nextest's process per test. The proof without beta runs first: anything
+    /// its `ToyBeta::prepare` span recorded would be listed ahead of gamma.
+    #[test]
+    fn profile_lists_the_kernel_type_each_present_member_built() {
+        let dir = std::env::temp_dir().join(format!("jolt_prover_kernels_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let trace_path = dir.join("trace.json");
+        let guards = setup_tracing_with_trace_path(&[TracingFormat::Chrome], &trace_path);
+        let _ = drive(false);
+        let _ = drive(true);
+        drop(guards);
+        let context = SummaryContext {
+            workload: "toy".to_string(),
+            scale_log2: 0,
+            backend: "toy".to_string(),
+            protocol: "toy".to_string(),
+            streaming_families: Vec::new(),
+        };
+        let (_, summary) = finalize_trace(&trace_path, &context, PeakMemory::default()).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let built = |span: &str, kernel: &str| KernelRecord {
+            span: span.to_string(),
+            kernel: kernel.to_string(),
+        };
+        assert_eq!(
+            summary.kernels,
+            [
+                built(
+                    "ToyAlpha::prepare",
+                    type_name::<DenseKernel<ToyAlpha<Fr>>>()
+                ),
+                built(
+                    "ToyGamma::prepare",
+                    type_name::<DenseKernel<ToyGamma<Fr>>>()
+                ),
+                built("ToyBeta::prepare", type_name::<DenseKernel<ToyBeta<Fr>>>()),
+            ]
         );
     }
 }

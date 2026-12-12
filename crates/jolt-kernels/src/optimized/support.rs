@@ -14,7 +14,9 @@ use jolt_poly::{
 };
 use jolt_sumcheck::SumcheckError;
 #[cfg(feature = "parallel")]
-use jolt_utils::{par_collect_windows, par_collect_windows_into};
+use jolt_utils::par_collect_windows;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use jolt_utils::par_collect_windows_into;
 use jolt_verifier::stages::relations::{
     ConcreteSumcheck, ConcreteSumcheckChallenges, DerivedIdOf, SumcheckInputPoints,
     SumcheckOutputPoints,
@@ -146,26 +148,14 @@ pub(crate) fn collect_par_map<B: WitnessBundle, V: Copy + Send>(
     (0..cycles).map(window).collect()
 }
 
+#[cfg(all(feature = "metal", target_os = "macos"))]
 pub(crate) fn collect_par_map_into<B: WitnessBundle, V: Copy + Send>(
     access: &RandomAccessRows,
     cycles: usize,
     out: &mut Vec<V>,
     pack: impl Fn(B) -> V + Send + Sync,
 ) -> Result<(), WitnessError> {
-    let window = |index| access.window::<B>(index).map(&pack);
-    #[cfg(feature = "parallel")]
-    return par_collect_windows_into(out, cycles, window);
-    #[cfg(not(feature = "parallel"))]
-    {
-        out.clear();
-        if out.capacity() < cycles {
-            out.reserve(cycles);
-        }
-        for index in 0..cycles {
-            out.push(window(index)?);
-        }
-        Ok(())
-    }
+    par_collect_windows_into(out, cycles, |index| access.window::<B>(index).map(&pack))
 }
 
 /// `jolt_witness::collect_bundles` with a wider streaming chunk and a

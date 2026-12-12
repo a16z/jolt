@@ -7,7 +7,7 @@ publish = false
 [features]
 guest = [
   "jolt-akita-recursion/akita",
-  "dep:jolt-akita",
+  "dep:jolt-akita-verifier",
   "jolt/guest-std",
   "jolt/stdout",
   "jolt/random",
@@ -17,7 +17,7 @@ guest = [
 [dependencies]
 jolt = { package = "jolt-sdk", path = "../../../jolt-sdk", default-features = false }
 jolt-akita-recursion = { path = ".." }
-jolt-akita = { workspace = true, optional = true }
+jolt-akita-verifier = { workspace = true, optional = true }
 
 
 [lib]

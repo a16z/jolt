@@ -10,17 +10,15 @@ workspace = true
 
 [features]
 default = ["parallel"]
-# Akita's rayon-backed kernels and backend thread pool. A single-core zkVM
-# guest builds without it; Jolt's own prover kernels in this crate still link
-# rayon, which a guest verifier never calls.
-parallel = ["akita-pcs/parallel"]
+# Akita's rayon-backed kernels and backend thread pool.
+parallel = ["akita-pcs/parallel", "jolt-akita-verifier/parallel"]
 # Akita's NTT kernels over the jolt-inlines NTT inline, for a RISC-V guest
 # verifier. Akita runs on Jolt's Keccak transcript sponge, for which
 # jolt-transcript has no guest inline.
-ntt-inline = ["akita-pcs/ntt-inline"]
+ntt-inline = ["jolt-akita-verifier/ntt-inline"]
 # Enables field-inline schedule coverage alongside the prover's field profile.
 field-inline = []
-profiling = ["parallel"]
+profiling = ["parallel", "jolt-akita-verifier/profiling"]
 # GPU execution is macOS-only.
 metal = [
   "parallel",
@@ -43,9 +41,9 @@ akita-planner.workspace = true
 akita-schedules.workspace = true
 akita-transcript.workspace = true
 akita-types.workspace = true
-akita-verifier.workspace = true
 akita-prover.workspace = true
 akita-params.workspace = true
+jolt-akita-verifier.workspace = true
 # Canonical trace geometry without selecting the Akita PIOP feature.
 jolt-claims.workspace = true
 jolt-crypto = { path = "../jolt-crypto", default-features = false, features = [
@@ -58,14 +56,12 @@ jolt-openings = { path = "../jolt-openings", default-features = false, features 
   "parallel",
 ] }
 jolt-poly.workspace = true
-jolt-platform.workspace = true
 jolt-transcript = { path = "../jolt-transcript", default-features = false, features = [
   "prover-entropy",
   "solinas",
 ] }
 rayon.workspace = true
 serde = { workspace = true, features = ["derive"] }
-serde_bytes.workspace = true
 tracing.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]

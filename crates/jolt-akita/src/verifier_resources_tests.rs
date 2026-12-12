@@ -8,10 +8,16 @@ use crate::{
     AkitaBatchProof, AkitaChunkProfile, AkitaCommitment, AkitaScheduleArtifacts, AkitaScheme,
     AkitaSetupParams,
 };
+use akita_config::SetupRequirements;
+use jolt_akita_verifier::one_hot_family::with_one_hot_family;
+use jolt_akita_verifier::verifier_resources::{
+    AkitaVerifierRequirements, Prepared, PreparedRegistry,
+};
 use jolt_field::Ring;
 use jolt_openings::{CommitmentScheme, VerifierCommitmentScheme};
 use jolt_poly::{MultilinearPoly, OneHotPolynomial, Polynomial};
 use jolt_transcript::{protocol_tag, prover_transcript, Blake2b512};
+use std::sync::Arc;
 
 fn params(vars: usize) -> AkitaSetupParams {
     AkitaSetupParams::dense_only(
@@ -75,7 +81,8 @@ impl DenseFixture {
 }
 
 fn prepared(registry: &PreparedRegistry, setups: Vec<AkitaVerifierSetup>) -> Arc<Prepared> {
-    let prepared = Arc::new(Prepared::new(setups.into_iter().map(Ok)).unwrap());
+    let prepared =
+        Arc::new(Prepared::new(setups.into_iter().map(Ok), Some(generate_prefixes)).unwrap());
     registry.publish(&prepared);
     prepared
 }
@@ -134,14 +141,14 @@ fn a_group_wider_than_the_batch_is_rejected() {
     let mut setup = metadata(&params(14));
     setup.max_num_polys_per_commitment_group = setup.max_total_batch_polys + 1;
     assert!(PreparedRegistry::new().attach(&setup).is_err());
-    assert!(AkitaVerifierResources::prepare([Ok(setup)]).is_err());
+    assert!(prepare_verifier_resources([Ok(setup)]).is_err());
 }
 
 #[test]
 fn prepared_setup_verifies_after_the_resources_are_dropped() {
     let fixture = DenseFixture::new(14);
     let setup = metadata(&params(14));
-    let resources = AkitaVerifierResources::prepare([Ok(setup.clone())]).unwrap();
+    let resources = prepare_verifier_resources([Ok(setup.clone())]).unwrap();
     assert!(fixture.verify(&setup, fixture.evaluation));
     drop(resources);
     assert!(fixture.verify(&setup, fixture.evaluation));
@@ -209,7 +216,7 @@ fn prepared_resources_hold_every_required_prefix_and_only_the_verifier_matrix() 
     let requirements = AkitaVerifierRequirements::for_setups(std::slice::from_ref(&setup)).unwrap();
     assert!(!requirements.prefix_slots.is_empty());
     assert!(requirements.prefix_field_elements > requirements.retained_field_elements);
-    let state = Prepared::new([Ok(setup)]).unwrap();
+    let state = Prepared::new([Ok(setup)], None).unwrap();
     let material = &state.material;
     assert_eq!(
         material.expanded().descriptor().num_field_elements,
@@ -232,11 +239,11 @@ fn every_catalog_holds_the_prefixes_of_the_rows_its_state_admits() {
         Arc::clone(&artifacts),
     ));
     let dense = metadata(&AkitaSetupParams::dense_only(30, 1, [0; 32], artifacts));
-    let state = Prepared::new([Ok(one_hot.clone()), Ok(dense)]).unwrap();
+    let state = Prepared::new([Ok(one_hot.clone()), Ok(dense)], Some(generate_prefixes)).unwrap();
     let descriptor = state.material.expanded().descriptor();
-    with_one_hot_family!(scheme one_hot.one_hot_scheme().unwrap(), |scheme| {
+    with_one_hot_family!(scheme one_hot.typed_one_hot_catalog().unwrap(), |scheme| {
         let admitted = SetupRequirements::from_catalog(
-            scheme.schedules(),
+            scheme,
             descriptor.max_num_vars,
             descriptor.max_num_batched_polys,
         )
@@ -259,7 +266,7 @@ fn prepare_stops_at_the_first_error() {
     .chain(std::iter::from_fn(|| -> Option<Result<_, _>> {
         panic!("prepare read past the first error")
     }));
-    assert!(AkitaVerifierResources::prepare(setups).is_err());
+    assert!(prepare_verifier_resources(setups).is_err());
 }
 
 #[test]
@@ -349,9 +356,8 @@ fn transported_setups_verify_a_proof_through_a_setup_prefix_fold() {
     .unwrap();
     drop((prover, polynomial));
     assert!(
-        with_one_hot_family!(scheme verifier.one_hot_scheme().unwrap(), |scheme| {
+        with_one_hot_family!(scheme verifier.typed_one_hot_catalog().unwrap(), |scheme| {
             scheme
-                .schedules()
                 .resolve_selection(proof.selection())
                 .unwrap()
                 .schedule()

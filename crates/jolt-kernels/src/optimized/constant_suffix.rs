@@ -2,14 +2,17 @@ use std::ops::Index;
 
 /// A logical table retaining one representative of its constant suffix.
 #[derive(Debug)]
+#[cfg_attr(not(all(feature = "metal", target_os = "macos")), derive(Clone))]
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 pub(crate) struct ConstantSuffix<T> {
     representatives: Vec<T>,
     len: usize,
+    #[cfg(all(feature = "metal", target_os = "macos"))]
     #[cfg_attr(feature = "allocative", allocative(skip))]
     on_drop: Option<fn(Vec<T>)>,
 }
 
+#[cfg(all(feature = "metal", target_os = "macos"))]
 impl<T: Clone> Clone for ConstantSuffix<T> {
     fn clone(&self) -> Self {
         Self {
@@ -20,6 +23,7 @@ impl<T: Clone> Clone for ConstantSuffix<T> {
     }
 }
 
+#[cfg(all(feature = "metal", target_os = "macos"))]
 impl<T> Drop for ConstantSuffix<T> {
     fn drop(&mut self) {
         if let Some(return_vec) = self.on_drop.take() {
@@ -31,7 +35,7 @@ impl<T> Drop for ConstantSuffix<T> {
 }
 
 impl<T: PartialEq> ConstantSuffix<T> {
-    fn build(mut representatives: Vec<T>, len: usize, on_drop: Option<fn(Vec<T>)>) -> Self {
+    pub(crate) fn new(mut representatives: Vec<T>, len: usize) -> Self {
         assert!(representatives.len() <= len);
         assert_eq!(representatives.is_empty(), len == 0);
         if let Some(last) = representatives.last() {
@@ -40,24 +44,33 @@ impl<T: PartialEq> ConstantSuffix<T> {
                 .rposition(|row| row != last)
                 .map_or(0, |i| i + 1);
             representatives.truncate(prefix + 1);
-            if on_drop.is_none() {
-                representatives.shrink_to_fit();
-            }
+            representatives.shrink_to_fit();
         }
         Self {
             representatives,
             len,
-            on_drop,
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            on_drop: None,
         }
     }
 
-    pub(crate) fn new(representatives: Vec<T>, len: usize) -> Self {
-        Self::build(representatives, len, None)
-    }
-
     /// Retains backing capacity and returns the cleared vector to `on_drop` for reuse.
-    pub(crate) fn new_pooled(representatives: Vec<T>, len: usize, on_drop: fn(Vec<T>)) -> Self {
-        Self::build(representatives, len, Some(on_drop))
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn new_pooled(mut representatives: Vec<T>, len: usize, on_drop: fn(Vec<T>)) -> Self {
+        assert!(representatives.len() <= len);
+        assert_eq!(representatives.is_empty(), len == 0);
+        if let Some(last) = representatives.last() {
+            let prefix = representatives
+                .iter()
+                .rposition(|row| row != last)
+                .map_or(0, |i| i + 1);
+            representatives.truncate(prefix + 1);
+        }
+        Self {
+            representatives,
+            len,
+            on_drop: Some(on_drop),
+        }
     }
 }
 
@@ -74,7 +87,7 @@ impl<T> ConstantSuffix<T> {
         &self.representatives
     }
 
-    #[cfg(all(feature = "akita", feature = "metal", target_os = "macos"))]
+    #[cfg(all(feature = "metal", target_os = "macos"))]
     pub(crate) fn is_pooled(&self) -> bool {
         self.on_drop.is_some()
     }
@@ -100,7 +113,7 @@ impl<T> Index<usize> for ConstantSuffix<T> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "metal", target_os = "macos"))]
 mod tests {
     use std::sync::{Mutex, PoisonError};
 

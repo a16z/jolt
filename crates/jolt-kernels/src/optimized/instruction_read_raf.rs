@@ -45,8 +45,10 @@ pub(crate) use metal::MetalAddressPhaseSums;
 mod streaming;
 
 use cycle_groups::CyclePairGroups;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use pooled_rows::POOLED_INSTRUCTION_ROWS_MIN_CYCLES;
 use std::num::NonZeroU16;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 use std::thread::{Builder, JoinHandle};
 
 use jolt_claims::protocols::jolt::geometry::instruction::{
@@ -80,7 +82,7 @@ use super::constant_suffix::ConstantSuffix;
 use super::lazy_ra::{ChunkIndexSource, LazyFoldedRa, PairedBranchTables};
 use super::streaming::StreamedFoldedRa;
 use super::support::{
-    accumulate_product_grid, collect_par_map_into, map_indices, map_reduce_chunks,
+    accumulate_product_grid, collect_par_map, map_indices, map_reduce_chunks,
     product_grid_scratch_len, repeat_hash, repeats_often, scan_chunk_size, BundleAccess,
     BundleStore, GruenRoundMessage, LowDegreeProductSum, PrefixCycleWeights, RepeatCache,
     RoundProgress, TailFactorProducts,
@@ -299,44 +301,80 @@ impl StreamConsumer for PackRows {
     }
 }
 
-/// Pooling large row buffers avoids faulting their pages again during trace collection.
-const POOLED_INSTRUCTION_ROWS_MIN_CYCLES: usize = 1 << 16;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+mod pooled_rows {
+    use std::sync::Mutex;
 
-static SPARE_INSTRUCTION_ROWS: Mutex<Option<Vec<InstructionCycleRow>>> = Mutex::new(None);
+    use jolt_akita::release_pooled_cycle_rows_pin;
+    use jolt_witness::{RandomAccessRows, WitnessError};
 
-fn drop_instruction_cycle_rows(rows: Vec<InstructionCycleRow>) {
-    #[cfg(all(feature = "akita", feature = "metal", target_os = "macos"))]
-    jolt_akita::release_pooled_cycle_rows_pin(rows.as_ptr() as usize);
-    drop(rows);
-}
+    use super::{ConstantSuffix, InstructionCycleRow, WideInstructionRow};
+    use crate::optimized::support::collect_par_map_into;
 
-fn return_instruction_cycle_rows(rows: Vec<InstructionCycleRow>) {
-    #[cfg(all(feature = "akita", feature = "metal", target_os = "macos"))]
-    jolt_akita::release_pooled_cycle_rows_pin(rows.as_ptr() as usize);
-    let evicted = if let Ok(mut slot) = SPARE_INSTRUCTION_ROWS.lock() {
-        let replace = slot
-            .as_ref()
-            .is_none_or(|existing| rows.capacity() > existing.capacity());
-        if replace {
-            slot.replace(rows)
+    /// Pooling large row buffers avoids faulting their pages again during trace collection.
+    pub(super) const POOLED_INSTRUCTION_ROWS_MIN_CYCLES: usize = 1 << 16;
+
+    static SPARE_INSTRUCTION_ROWS: Mutex<Option<Vec<InstructionCycleRow>>> = Mutex::new(None);
+
+    fn drop_instruction_cycle_rows(rows: Vec<InstructionCycleRow>) {
+        release_pooled_cycle_rows_pin(rows.as_ptr() as usize);
+        drop(rows);
+    }
+
+    fn return_instruction_cycle_rows(rows: Vec<InstructionCycleRow>) {
+        release_pooled_cycle_rows_pin(rows.as_ptr() as usize);
+        let evicted = if let Ok(mut slot) = SPARE_INSTRUCTION_ROWS.lock() {
+            let replace = slot
+                .as_ref()
+                .is_none_or(|existing| rows.capacity() > existing.capacity());
+            if replace {
+                slot.replace(rows)
+            } else {
+                Some(rows)
+            }
         } else {
             Some(rows)
+        };
+        if let Some(evicted) = evicted {
+            drop_instruction_cycle_rows(evicted);
         }
-    } else {
-        Some(rows)
-    };
-    if let Some(evicted) = evicted {
-        drop_instruction_cycle_rows(evicted);
     }
-}
 
-struct PooledRowsGuard(Vec<InstructionCycleRow>);
+    struct PooledRowsGuard(Vec<InstructionCycleRow>);
 
-impl Drop for PooledRowsGuard {
-    fn drop(&mut self) {
-        if self.0.capacity() > 0 {
-            drop_instruction_cycle_rows(std::mem::take(&mut self.0));
+    impl Drop for PooledRowsGuard {
+        fn drop(&mut self) {
+            if self.0.capacity() > 0 {
+                drop_instruction_cycle_rows(std::mem::take(&mut self.0));
+            }
         }
+    }
+
+    pub(super) fn collect(
+        access: &RandomAccessRows,
+        retained: usize,
+        cycles: usize,
+        pack: impl Fn(WideInstructionRow) -> InstructionCycleRow + Send + Sync,
+    ) -> Result<ConstantSuffix<InstructionCycleRow>, WitnessError> {
+        let taken = SPARE_INSTRUCTION_ROWS
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        let rows = match taken {
+            Some(vec) if vec.capacity() >= retained => vec,
+            Some(too_small) => {
+                drop_instruction_cycle_rows(too_small);
+                Vec::with_capacity(cycles)
+            }
+            None => Vec::with_capacity(cycles),
+        };
+        let mut guard = PooledRowsGuard(rows);
+        collect_par_map_into(access, retained, &mut guard.0, pack)?;
+        Ok(ConstantSuffix::new_pooled(
+            std::mem::take(&mut guard.0),
+            cycles,
+            return_instruction_cycle_rows,
+        ))
     }
 }
 
@@ -366,25 +404,7 @@ impl InstructionCycleRow {
             .constant_suffix_start(cycles)?
             .saturating_add(1)
             .min(cycles);
-        let pool = cycles >= POOLED_INSTRUCTION_ROWS_MIN_CYCLES;
-        let rows = if pool {
-            let taken = SPARE_INSTRUCTION_ROWS
-                .lock()
-                .ok()
-                .and_then(|mut slot| slot.take());
-            match taken {
-                Some(vec) if vec.capacity() >= retained => vec,
-                Some(too_small) => {
-                    drop_instruction_cycle_rows(too_small);
-                    Vec::with_capacity(cycles)
-                }
-                None => Vec::with_capacity(cycles),
-            }
-        } else {
-            Vec::with_capacity(retained)
-        };
-        let mut guard = PooledRowsGuard(rows);
-        collect_par_map_into(access, retained, &mut guard.0, |row: WideInstructionRow| {
+        let pack = |row: WideInstructionRow| {
             Self::new(
                 row.lookup_index.0,
                 row.table_index.0,
@@ -394,17 +414,13 @@ impl InstructionCycleRow {
                 #[cfg(feature = "akita")]
                 row.fused_inc,
             )
-        })?;
-        let rows = std::mem::take(&mut guard.0);
-        if pool {
-            Ok(ConstantSuffix::new_pooled(
-                rows,
-                cycles,
-                return_instruction_cycle_rows,
-            ))
-        } else {
-            Ok(ConstantSuffix::new(rows, cycles))
+        };
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if cycles >= POOLED_INSTRUCTION_ROWS_MIN_CYCLES {
+            return Ok(pooled_rows::collect(access, retained, cycles, pack)?);
         }
+        let rows = collect_par_map(access, retained, pack)?;
+        Ok(ConstantSuffix::new(rows, cycles))
     }
 }
 
@@ -1568,10 +1584,6 @@ pub struct OptimizedInstructionReadRafKernel<F: JoltField> {
     raf_identity: RafDecomposition<F>,
     raf_upper_all_ones: RafDecomposition<F>,
     v_tables: Vec<Vec<F>>,
-    /// Per finished column of phases, its cycle-rounds table being built
-    /// or `None` if it must be built inline at cycle entry.
-    #[cfg_attr(feature = "allocative", allocative(skip))]
-    early_column_tables: Vec<Option<JoinHandle<Vec<F>>>>,
     phase_challenges: Vec<F>,
     cycle_challenges: Vec<F>,
     cycle: Option<CycleState<F>>,
@@ -1843,7 +1855,6 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
             raf_identity: RafDecomposition::empty(),
             raf_upper_all_ones: RafDecomposition::empty_product(),
             v_tables: Vec::new(),
-            early_column_tables: Vec::new(),
             phase_challenges: Vec::new(),
             cycle_challenges: Vec::new(),
             cycle: None,
