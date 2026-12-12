@@ -69,7 +69,6 @@ pub struct DeviceGang<R: WorkerResource = Context> {
 
 struct WorkerState<R> {
     id: WorkerId,
-    // Services release their buffers before the worker drops its context.
     services: Vec<Box<dyn Any>>,
     resource: R,
 }
@@ -123,8 +122,10 @@ impl<R: WorkerResource> WorkerThread<R> {
     ) -> Pending<T> {
         let (send, reply) = mpsc::channel();
         let _ = self.jobs.send(Box::new(move |state| {
-            // Keep the services alive until the other workers have replied.
-            // A failed wave retires the gang before any state can be reused.
+            // Catching the panic defers dropping the state until the gang
+            // retires: a service destructor that panics during unwinding aborts
+            // the process. A failed wave retires the gang before any state can
+            // be reused.
             let outcome = catch_unwind(AssertUnwindSafe(|| run(state)))
                 .unwrap_or(Err(CudaError::WorkerStopped));
             let _ = send.send(outcome);
