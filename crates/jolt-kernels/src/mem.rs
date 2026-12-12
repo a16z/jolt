@@ -185,15 +185,14 @@ fn release_retained_memory() -> usize {
 #[cfg(test)]
 mod tests {
     use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
-    use std::sync::mpsc::{channel, RecvTimeoutError};
-    use std::sync::PoisonError;
+    use std::sync::mpsc::channel;
+    use std::sync::{PoisonError, TryLockError};
     use std::thread::{self, Builder, JoinHandle};
-    use std::time::Duration;
 
     use super::BackgroundWork;
 
     #[test]
-    fn concurrent_waiter_waits_for_workers_being_joined() {
+    fn waiter_holds_drain_while_joining_taken_workers() {
         let work = BackgroundWork::new();
         let (panic_now, before_panic) = channel();
         work.track(Builder::new().spawn(move || {
@@ -216,21 +215,10 @@ mod tests {
                 thread::yield_now();
             }
             assert!(panic_now.send(()).is_ok());
-
-            let (returned, observed) = channel();
-            let (started, start) = channel();
-            let work = &work;
-            let second = scope.spawn(move || {
-                assert!(started.send(()).is_ok());
-                work.wait();
-                assert!(returned.send(()).is_ok());
-            });
-            assert!(start.recv().is_ok());
-            let early = observed.recv_timeout(Duration::from_millis(100));
+            let drain_held = matches!(work.drain.try_lock(), Err(TryLockError::WouldBlock));
             assert!(release.send(()).is_ok());
             assert!(matches!(first.join(), Ok(Err(_))));
-            assert!(second.join().is_ok());
-            assert_eq!(early, Err(RecvTimeoutError::Timeout));
+            assert!(drain_held, "the registry was emptied outside the drain");
         });
     }
 

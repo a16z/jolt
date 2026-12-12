@@ -320,8 +320,6 @@ impl<F: JoltField> RamValCheckKernel<F> {
         })
     }
 
-    /// The current round's evaluations, each arm keeping its representation
-    /// branch outside the inner loop.
     fn round_evals(&self) -> [F; 3] {
         let ra = |y: usize| self.ra.lo_hi(0, y);
         let lt = |y: usize| self.lt.pair(y);

@@ -126,32 +126,13 @@ impl<F: JoltField> PrepareKernel<F, SpartanShift<F>> for OptimizedSpartanShift {
                 reason: "Spartan shift eq+1 point has the wrong variable count",
             });
         }
-        let rows = BundleStore::<SpartanShiftRow>::resolve(witness, 1usize << log_t)?;
-        Self::prepare_shift_kernel(
-            log_t,
-            r_outer.to_vec(),
-            r_product.to_vec(),
-            inputs.challenges.gamma,
-            rows,
-        )
-    }
-}
-
-impl OptimizedSpartanShift {
-    fn prepare_shift_kernel<F: JoltField>(
-        log_t: usize,
-        r_outer: Vec<F>,
-        r_product: Vec<F>,
-        gamma: F,
-        rows: BundleStore<SpartanShiftRow>,
-    ) -> Result<Box<dyn SumcheckKernel<F, Relation = SpartanShift<F>>>, KernelError<F>> {
         let cycles = 1usize << log_t;
-        let (r_outer, r_product): (&[F], &[F]) = (&r_outer, &r_product);
+        let rows = BundleStore::<SpartanShiftRow>::resolve(witness, cycles)?;
         let access = rows.access();
         let prefix_cycles = access.constant_suffix_start(cycles)?;
         let tail = access.row(prefix_cycles.min(cycles - 1))?;
 
-        let gamma_powers: [F; 5] = gamma_powers_array(gamma);
+        let gamma_powers: [F; 5] = gamma_powers_array(inputs.challenges.gamma);
 
         let outer = EqPlusOnePrefixSuffix::new(r_outer);
         let product = EqPlusOnePrefixSuffix::new(r_product);
@@ -254,19 +235,16 @@ impl OptimizedSpartanShift {
                 Ok(())
             };
         let mut q_rows = vec![[F::zero(); 4]; 1 << prefix_vars];
-
-        {
-            #[cfg(feature = "parallel")]
-            q_rows
-                .par_chunks_mut(BLOCK)
-                .enumerate()
-                .try_for_each(build_q_block)?;
-            #[cfg(not(feature = "parallel"))]
-            q_rows
-                .chunks_mut(BLOCK)
-                .enumerate()
-                .try_for_each(build_q_block)?;
-        }
+        #[cfg(feature = "parallel")]
+        q_rows
+            .par_chunks_mut(BLOCK)
+            .enumerate()
+            .try_for_each(build_q_block)?;
+        #[cfg(not(feature = "parallel"))]
+        q_rows
+            .chunks_mut(BLOCK)
+            .enumerate()
+            .try_for_each(build_q_block)?;
 
         let [q_0, q_1, q_2, q_3]: [Vec<F>; 4] =
             core::array::from_fn(|pair| q_rows.iter().map(|q| q[pair]).collect());
@@ -289,6 +267,7 @@ impl OptimizedSpartanShift {
         }))
     }
 }
+
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 enum Phase<F> {
     /// First half of the rounds: the four `(P, Q)` pairs over the prefix
@@ -320,9 +299,74 @@ struct ShiftKernel<F: JoltField> {
 }
 
 impl<F: JoltField> ShiftKernel<F> {
-    fn transition_to_dense(&mut self, prefix: [F; 4]) -> Result<(), SumcheckKernelError<F>> {
+    fn transition_to_dense(&mut self, prefix: [F; 4]) -> Result<(), WitnessError> {
         let bound = self.challenges.bound();
         let r_prefix: Vec<F> = self.challenges.as_slice().iter().rev().copied().collect();
+        let eq_prefix = EqPolynomial::<F>::evals(&r_prefix, None);
+        let eq_prefix_shifted: Vec<F> = eq_prefix.iter().map(|eq| eq.mul_pow_2(32)).collect();
+        let chunk = eq_prefix.len();
+        let remaining = 1usize << (self.log_t - bound);
+        let access = self.rows.access();
+        let tail_row = access.row(self.prefix_cycles.min((1usize << self.log_t) - 1))?;
+        let tail = [
+            F::from_u64(tail_row.unexpanded_pc.0),
+            F::from_u64(tail_row.pc.0),
+            F::from_u64(u64::from(tail_row.is_virtual.0)),
+            F::from_u64(u64::from(tail_row.is_first_in_sequence.0)),
+            F::from_u64(u64::from(tail_row.is_noop.0)),
+        ];
+        let boundary_mass = EqPolynomial::<F>::suffix_sum(&r_prefix, self.prefix_cycles % chunk);
+
+        let fold_chunk = |chunk_index: usize| -> Result<[F; 5], WitnessError> {
+            let base = chunk_index * chunk;
+            let live = self.prefix_cycles.saturating_sub(base).min(chunk);
+            if live == 0 {
+                return Ok(tail);
+            }
+            let mut pc_folds = [F::SmallScalarAccumulator::default(); 2];
+            let mut flag_folds = [F::zero(); 3];
+            for (offset, (&eq, &eq_shifted)) in eq_prefix[..live]
+                .iter()
+                .zip(&eq_prefix_shifted[..live])
+                .enumerate()
+            {
+                let row = access.row(base + offset)?;
+                fmadd_u64_split(&mut pc_folds[0], eq, eq_shifted, row.unexpanded_pc.0);
+                fmadd_u64_split(&mut pc_folds[1], eq, eq_shifted, row.pc.0);
+                if row.is_virtual.0 {
+                    flag_folds[0] += eq;
+                }
+                if row.is_first_in_sequence.0 {
+                    flag_folds[1] += eq;
+                }
+                if row.is_noop.0 {
+                    flag_folds[2] += eq;
+                }
+            }
+            let mut values = [
+                pc_folds[0].reduce(),
+                pc_folds[1].reduce(),
+                flag_folds[0],
+                flag_folds[1],
+                flag_folds[2],
+            ];
+            if live < chunk {
+                for (value, tail) in values.iter_mut().zip(tail) {
+                    *value += boundary_mass * tail;
+                }
+            }
+            Ok(values)
+        };
+        #[cfg(feature = "parallel")]
+        let folds: Vec<[F; 5]> = (0..remaining)
+            .into_par_iter()
+            .map(fold_chunk)
+            .collect::<Result<_, _>>()?;
+        #[cfg(not(feature = "parallel"))]
+        let folds: Vec<[F; 5]> = (0..remaining).map(fold_chunk).collect::<Result<_, _>>()?;
+
+        self.rows = BundleStore::Retained(Vec::new());
+
         let recombine = |point: &[F], prefix_0: F, prefix_1: F| -> Vec<F> {
             let suffix = &point[..EqPlusOnePrefixSuffix::<F>::suffix_vars(point.len())];
             let (eq, eq_plus_one) = EqPlusOnePolynomial::evals(suffix, None);
@@ -332,105 +376,14 @@ impl<F: JoltField> ShiftKernel<F> {
                 .collect()
         };
 
-        let (prefolded, eq_plus_one_outer, eq_plus_one_product) = (None::<[Vec<F>; 5]>, None, None);
-
-        let [unexpanded_pc, pc, is_virtual, is_first_in_sequence, is_noop] = if let Some(cols) =
-            prefolded
-        {
-            cols
-        } else {
-            let missing = |_| {
-                SumcheckKernelError::Sumcheck(SumcheckError::MissingEvaluationSource {
-                    kind: "spartan shift row",
-                })
-            };
-            let eq_prefix = EqPolynomial::<F>::evals(&r_prefix, None);
-            let eq_prefix_shifted: Vec<F> = eq_prefix.iter().map(|eq| eq.mul_pow_2(32)).collect();
-            let chunk = eq_prefix.len();
-            let remaining = 1usize << (self.log_t - bound);
-            let access = self.rows.access();
-            let tail_row = access
-                .row(self.prefix_cycles.min((1usize << self.log_t) - 1))
-                .map_err(missing)?;
-            let tail = [
-                F::from_u64(tail_row.unexpanded_pc.0),
-                F::from_u64(tail_row.pc.0),
-                F::from_u64(u64::from(tail_row.is_virtual.0)),
-                F::from_u64(u64::from(tail_row.is_first_in_sequence.0)),
-                F::from_u64(u64::from(tail_row.is_noop.0)),
-            ];
-            let boundary_mass =
-                EqPolynomial::<F>::suffix_sum(&r_prefix, self.prefix_cycles % chunk);
-
-            let fold_chunk = |chunk_index: usize| -> Result<[F; 5], WitnessError> {
-                let base = chunk_index * chunk;
-                let live = self.prefix_cycles.saturating_sub(base).min(chunk);
-                if live == 0 {
-                    return Ok(tail);
-                }
-                let mut pc_folds = [F::SmallScalarAccumulator::default(); 2];
-                let mut flag_folds = [F::zero(); 3];
-                for (offset, (&eq, &eq_shifted)) in eq_prefix[..live]
-                    .iter()
-                    .zip(&eq_prefix_shifted[..live])
-                    .enumerate()
-                {
-                    let row = access.row(base + offset)?;
-                    fmadd_u64_split(&mut pc_folds[0], eq, eq_shifted, row.unexpanded_pc.0);
-                    fmadd_u64_split(&mut pc_folds[1], eq, eq_shifted, row.pc.0);
-                    if row.is_virtual.0 {
-                        flag_folds[0] += eq;
-                    }
-                    if row.is_first_in_sequence.0 {
-                        flag_folds[1] += eq;
-                    }
-                    if row.is_noop.0 {
-                        flag_folds[2] += eq;
-                    }
-                }
-                let mut values = [
-                    pc_folds[0].reduce(),
-                    pc_folds[1].reduce(),
-                    flag_folds[0],
-                    flag_folds[1],
-                    flag_folds[2],
-                ];
-                if live < chunk {
-                    for (value, tail) in values.iter_mut().zip(tail) {
-                        *value += boundary_mass * tail;
-                    }
-                }
-                Ok(values)
-            };
-            #[cfg(feature = "parallel")]
-            let folds: Vec<[F; 5]> = (0..remaining)
-                .into_par_iter()
-                .map(fold_chunk)
-                .collect::<Result<_, _>>()
-                .map_err(missing)?;
-            #[cfg(not(feature = "parallel"))]
-            let folds: Vec<[F; 5]> = (0..remaining)
-                .map(fold_chunk)
-                .collect::<Result<_, _>>()
-                .map_err(missing)?;
-            core::array::from_fn(|i| folds.iter().map(|fold| fold[i]).collect())
-        };
-
-        self.rows = BundleStore::Retained(Vec::new());
-
-        let eq_plus_one_outer =
-            eq_plus_one_outer.unwrap_or_else(|| recombine(&self.r_outer, prefix[0], prefix[1]));
-        let eq_plus_one_product =
-            eq_plus_one_product.unwrap_or_else(|| recombine(&self.r_product, prefix[2], prefix[3]));
-
         self.phase = Phase::Dense {
-            eq_plus_one_outer,
-            eq_plus_one_product,
-            unexpanded_pc,
-            pc,
-            is_virtual,
-            is_first_in_sequence,
-            is_noop,
+            eq_plus_one_outer: recombine(&self.r_outer, prefix[0], prefix[1]),
+            eq_plus_one_product: recombine(&self.r_product, prefix[2], prefix[3]),
+            unexpanded_pc: folds.iter().map(|fold| fold[0]).collect(),
+            pc: folds.iter().map(|fold| fold[1]).collect(),
+            is_virtual: folds.iter().map(|fold| fold[2]).collect(),
+            is_first_in_sequence: folds.iter().map(|fold| fold[3]).collect(),
+            is_noop: folds.iter().map(|fold| fold[4]).collect(),
         };
         Ok(())
     }
@@ -443,7 +396,12 @@ impl<F: JoltField> ShiftKernel<F> {
                     let p = &pairs[i].0;
                     p[0] + r * (p[1] - p[0])
                 });
-                return self.transition_to_dense(prefix);
+                return self.transition_to_dense(prefix).map_err(|_| {
+                    SumcheckError::MissingEvaluationSource {
+                        kind: "spartan shift row",
+                    }
+                    .into()
+                });
             }
         }
         match &mut self.phase {

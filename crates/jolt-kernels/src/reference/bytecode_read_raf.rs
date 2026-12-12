@@ -839,13 +839,12 @@ impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>>
             round,
             previous_claim,
             |y, point| {
-                #[cfg_attr(not(feature = "akita"), expect(unused_mut))]
-                let mut coefficient = self
+                let coefficient = self
                     .coefficient
                     .sumcheck_round_eval_with_order(y, point, order);
                 #[cfg(feature = "akita")]
-                {
-                    coefficient += self
+                let coefficient = coefficient
+                    + self
                         .fused
                         .coefficient
                         .sumcheck_round_eval_with_order(y, point, order)
@@ -853,7 +852,6 @@ impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>>
                             .fused
                             .values
                             .sumcheck_round_eval_with_order(y, point, order);
-                }
                 Ok(self.bytecode_ra.iter().fold(coefficient, |product, table| {
                     product * table.sumcheck_round_eval_with_order(y, point, order)
                 }))

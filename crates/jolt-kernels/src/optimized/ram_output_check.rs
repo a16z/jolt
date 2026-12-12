@@ -69,11 +69,12 @@ impl<F: JoltField> PrepareKernel<F, RamOutputCheck<F>> for OptimizedBackend {
 type OutputCheckKernelBox<F> = Box<dyn SumcheckKernel<F, Relation = RamOutputCheck<F>>>;
 
 impl OptimizedBackend {
-    /// [`PrepareKernel::prepare`] for the output check, split after its one
-    /// read of the witness: the returned job builds the active-range state and
-    /// the kernel. This member's rounds are the batch's last `log K`, so a
-    /// caller that runs the job on another thread keeps that setup off the
-    /// batch's first round.
+    /// [`PrepareKernel::prepare`] for the output check, split after it takes
+    /// the final values (the read-write kernel's carry, else one witness
+    /// read): the returned job builds the active-range state and the kernel.
+    /// This member's rounds are the batch's last `log K`, so a caller that
+    /// runs the job on another thread keeps that setup off the batch's first
+    /// round.
     pub(crate) fn ram_output_check_later<F: JoltField>(
         session: &mut ProofSession,
         witness: &dyn JoltWitnessPlane<F>,
