@@ -2,6 +2,52 @@
   "format_version": 1,
   "runs": [
     {
+      "key": "github-1e49987494d398dc2b340bb912dec379bc7d6e6d-49024717236-1",
+      "source": {
+        "type": "github",
+        "repository": "a16z/jolt",
+        "commit": "1e49987494d398dc2b340bb912dec379bc7d6e6d",
+        "run_head_sha": "1e49987494d398dc2b340bb912dec379bc7d6e6d",
+        "run_id": 49024717236,
+        "run_attempt": 1,
+        "event": "push",
+        "workflow": "End-to-end benchmark ingest",
+        "workflow_file": ".github/workflows/e2e-bench-ingest.yml",
+        "url": "https://github.com/a16z/jolt/actions/runs/49024717236/attempts/1",
+        "conclusion": "success",
+        "artifact": {
+          "id": 16637944607,
+          "name": "jolt-e2e-49024717236-1",
+          "digest": "sha256:838e468d34a61beed20989a4321a6a574f65aaab7a407d489a2b24c6c0d87cac"
+        },
+        "plan_run_id": 49015329573,
+        "plan_run_attempt": 1,
+        "plan_artifact_id": 16634561088,
+        "plan_sha256": "64a15b1d95138ced0e166560ac560e55549819db1dfcecc77ffcd239fe9c16de",
+        "commit_index": 0,
+        "push_range": {
+          "producer_before": "74c93fc72dc030e8048193ca1c80ab39035cb44b",
+          "after": "1e49987494d398dc2b340bb912dec379bc7d6e6d",
+          "ancestry_base": "74c93fc72dc030e8048193ca1c80ab39035cb44b",
+          "ancestry_verified": true,
+          "event_bound_verified": false,
+          "commits": 1
+        }
+      },
+      "started_at": "2026-12-12T19:18:54+00:00",
+      "tier": "main",
+      "kind": "history",
+      "status": "complete",
+      "publication_status": "ready",
+      "reason": null,
+      "benchmark_schema": 1,
+      "sha256": "664727d2f31cfc5870ffbcd33df3ea2a909660bdfb09cc913ba66c1185de8317",
+      "push_index": "runs/github-1e49987494d398dc2b340bb912dec379bc7d6e6d-49024717236-1.index.json",
+      "push_index_sha256": "90f0728ba8faf634b978c23d99b3b99b2556cdaf8ca51d49e89cee29cc95f0b8",
+      "publisher_revision": "1e49987494d398dc2b340bb912dec379bc7d6e6d",
+      "raw": "runs/github-1e49987494d398dc2b340bb912dec379bc7d6e6d-49024717236-1.json"
+    },
+    {
       "key": "github-d96996adc9f038166ba1e46bc18c6e6c1185db5c-49015130558-1",
       "source": {
         "type": "github",
