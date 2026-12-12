@@ -30,6 +30,7 @@ use crate::{
 };
 
 use super::config::{Zk, CHUNKING};
+use super::tail::CompletionAux;
 
 #[doc(hidden)]
 pub const MANIFEST_FILE: &str = "jolt-fp128-zk-mode.akzm";
@@ -53,13 +54,24 @@ pub struct AkitaZkScheduleArtifacts {
     #[doc(hidden)]
     pub z: TrustedScheduleCatalog<CompletionZ31>,
     #[doc(hidden)]
-    pub aux: TrustedScheduleCatalog<CompletionAux2>,
+    pub aux: TrustedScheduleCatalog<CompletionAux>,
     prefixes: SetupPrefixVerifierRegistry<AkitaField>,
     manifest: AkitaZkScheduleManifest,
     digest: [u8; 32],
 }
 
 #[doc(hidden)]
+pub static DIRECT_TAIL: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("JOLT_ZK_DIRECT_TAIL").as_deref() == Ok("1"));
+
+pub fn tail_directory(directory: &Path) -> PathBuf {
+    if *DIRECT_TAIL {
+        directory.join("direct")
+    } else {
+        directory.to_owned()
+    }
+}
+
 pub fn policy_binding(prefixes: &[u8]) -> [u8; 32] {
     let digests = [
         policy_digest(&policy_of::<Zk<JoltOneHotK16>>(CHUNKING)),
@@ -67,7 +79,11 @@ pub fn policy_binding(prefixes: &[u8]) -> [u8; 32] {
         policy_digest(&policy_of::<Zk<JoltDenseBounded>>(CHUNKING)),
         policy_digest(&policy_of::<Zk<JoltDenseFull>>(CHUNKING)),
         policy_digest(&policy_of::<CompletionZ31>(CHUNKING)),
-        policy_digest(&policy_of::<CompletionAux2>(CHUNKING)),
+        if *DIRECT_TAIL {
+            policy_digest(&policy_of::<CompletionAux2>(CHUNKING))
+        } else {
+            policy_digest(&policy_of::<CompletionAux>(CHUNKING))
+        },
     ];
     let mut bytes = b"jolt/akita-zk-catalog-policies/v2".to_vec();
     bytes.extend(digests.into_iter().flatten());
@@ -139,8 +155,9 @@ impl AkitaZkScheduleArtifacts {
     }
 
     pub fn from_directory(directory: &Path, config: AkitaZkConfig) -> Result<Self, OpeningsError> {
-        let bytes = read(directory, MANIFEST_FILE)?;
-        let prefix_bytes = read(directory, PREFIXES_FILE)?;
+        let tail_dir = tail_directory(directory);
+        let bytes = read(&tail_dir, MANIFEST_FILE)?;
+        let prefix_bytes = read(&tail_dir, PREFIXES_FILE)?;
         let seed = sample_akita_setup_seed();
         let manifest = AkitaZkScheduleManifest::from_artifact_bytes::<Q128Profile>(
             &bytes,
@@ -169,7 +186,20 @@ impl AkitaZkScheduleArtifacts {
             ));
         }
         let z = admit(directory, Z31_FILE, Some(&manifest.completion_z31_digest))?;
-        let aux = admit(directory, AUX2_FILE, Some(&manifest.completion_aux2_digest))?;
+        let expected = Some(&manifest.completion_aux2_digest);
+        let aux = if *DIRECT_TAIL {
+            // Preserve the direct manifest's transcript binding while using the shared PCS adapter.
+            let direct = admit::<CompletionAux2>(&tail_dir, AUX2_FILE, expected)?;
+            TrustedScheduleCatalog::<CompletionAux>::try_from_rows(
+                direct
+                    .rows()
+                    .map(|row| (row.profiles().clone(), row.schedule().clone())),
+                CHUNKING,
+            )
+            .map_err(|error| OpeningsError::InvalidSetup(error.to_string()))?
+        } else {
+            admit(&tail_dir, AUX2_FILE, expected)?
+        };
         Ok(Self {
             k16,
             k256,

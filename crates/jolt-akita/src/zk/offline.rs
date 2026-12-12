@@ -11,11 +11,15 @@ use akita_types::{sample_akita_setup_seed, SetupPrefixVerifierRegistry};
 use akita_zk::{
     completion::{CompletionAux2, CompletionZ31},
     zk_schedule_manifest::AkitaZkScheduleManifest,
-    Q128Profile,
+    CompletionPcsVerifier, Q128Profile,
 };
 use jolt_akita_verifier::zk::{
     config::{producer_config, Zk, CHUNKING},
-    zk_schedule_artifacts::{policy_binding, AUX2_FILE, MANIFEST_FILE, PREFIXES_FILE, Z31_FILE},
+    tail::CompletionAux,
+    zk_schedule_artifacts::{
+        policy_binding, tail_directory, AUX2_FILE, DIRECT_TAIL, MANIFEST_FILE, PREFIXES_FILE,
+        Z31_FILE,
+    },
 };
 use jolt_zk::masking::{DenseSource, MaskedOpeningShape, PadIndex, PadLayout, PrecommittedShape};
 use serde::{Deserialize, Serialize};
@@ -26,7 +30,7 @@ use crate::{
 };
 
 use super::{
-    setup::{planned_catalog, planned_completion, with_opening, Opening},
+    setup::{planned_catalog, resolve_completion, with_opening, Opening},
     AkitaZkFinalGroup, AkitaZkSetup,
 };
 
@@ -166,6 +170,7 @@ pub fn generate_zk_schedules(
     let mut full = Rows::new();
     let mut z = Rows::new();
     let mut aux = Rows::new();
+    let mut domains = BTreeMap::new();
     let mut tails = BTreeMap::new();
     let mut setups = BTreeMap::new();
     let seed = sample_akita_setup_seed();
@@ -212,11 +217,30 @@ pub fn generate_zk_schedules(
         let Some(layout) = case.layout()? else {
             continue;
         };
-        let (_, tail) = shape.plan_tail(&layout)?;
-        let (cat_z, cat_aux) = planned_completion(tail.nu_z, tail.nu_aux)?;
-        collect(&mut z, &cat_z);
-        collect(&mut aux, &cat_aux);
-        let _ = tails.insert(tail.tail_key(), tail);
+        let (_, plan) = shape.tail_plan(&layout)?;
+        domains
+            .entry((plan.nu_z, plan.nu_aux))
+            .or_insert_with(Vec::new)
+            .push((shape, plan));
+    }
+    // The Aux lookup key omits stream length. One schedule must cover every layout in the domain.
+    for ((nu_z, nu_aux), plans) in domains {
+        let Some((shape, largest)) = plans.iter().max_by_key(|(_, plan)| plan.required) else {
+            continue;
+        };
+        let expanded = with_opening!(&shape.opening, |opening| opening.pcs.expanded.clone());
+        let completion = resolve_completion(nu_z, nu_aux, largest.required, expanded, None)?;
+        collect(&mut z, &completion.cat_z);
+        collect(&mut aux, &completion.pcs.catalog);
+        for slot in completion.pcs.expanded.prefix_slots.verifier_slots() {
+            if prefixes.get(&slot.id).is_none() {
+                prefixes.insert(slot)?;
+            }
+        }
+        for (_, plan) in plans {
+            let tail = plan.entry(completion.tail_matrix_mode());
+            let _ = tails.insert(tail.tail_key(), tail);
+        }
     }
     if full.is_empty() {
         let key = ScheduleLookupKey::single(PolynomialGroupLayout::new(16, 1));
@@ -237,6 +261,14 @@ pub fn generate_zk_schedules(
     save_opening!(K256, k256);
     save_opening!(Bounded, bounded);
     save_opening!(Full, full);
+    let z_digest = save::<CompletionZ31>(directory, Z31_FILE, z)?;
+    let directory = &tail_directory(directory);
+    fs::create_dir_all(directory)?;
+    let aux_digest = if *DIRECT_TAIL {
+        save::<CompletionAux2>(directory, AUX2_FILE, aux)?
+    } else {
+        save::<CompletionAux>(directory, AUX2_FILE, aux)?
+    };
     let prefix_bytes = serialize_akita(&prefixes)?;
     fs::write(directory.join(PREFIXES_FILE), &prefix_bytes)?;
     let manifest = AkitaZkScheduleManifest::new::<Q128Profile>(
@@ -244,8 +276,8 @@ pub fn generate_zk_schedules(
         &seed,
         config,
         opening_catalogs,
-        save::<CompletionZ31>(directory, Z31_FILE, z)?,
-        save::<CompletionAux2>(directory, AUX2_FILE, aux)?,
+        z_digest,
+        aux_digest,
         tails.into_values().collect(),
     )?;
     fs::write(directory.join(MANIFEST_FILE), manifest.to_artifact_bytes()?)?;

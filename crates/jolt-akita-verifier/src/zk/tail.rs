@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use akita_config::RecursiveCommitmentConfig;
 use akita_error::AkitaError;
 use akita_params::{
     digest_descriptor_bytes,
@@ -15,16 +16,25 @@ use akita_zk_common::{
     pad_commit::{PadCommitmentParams, PadCommitmentSetup, PAD_DIGITS_PER_FIELD_ELEMENT},
     required_zk_shared_matrix_elements,
     sigma::{FirstMessageCommitSetup, ResidualCommitmentSetup, SigmaParams, SigmaWitnessLayout},
-    AkitaZkProfile, Q128Profile, ZkTailManifestEntry,
+    AkitaZkProfile, CompletionAux2, Q128Profile, TailMatrixMode, ZkTailManifestEntry,
 };
 use jolt_zk::masking::PadLayout;
 
 use crate::AkitaField;
 
+pub type CompletionAux = RecursiveCommitmentConfig<CompletionAux2>;
+
 pub struct TailPlan {
+    plan: AkitaZkL2Plan,
+    pad_params: PadCommitmentParams,
+    first_msg_len: usize,
+    opening_row_digest: ScheduleRowDigest,
+    layout_digest: [u8; 32],
+    pub nu_z: usize,
+    pub nu_aux: usize,
+    pub required: usize,
     pub pad_setup: PadCommitmentSetup<AkitaField>,
     pub sigma: SigmaParams,
-    pub entry: ZkTailManifestEntry,
 }
 
 impl TailPlan {
@@ -117,27 +127,38 @@ impl TailPlan {
         let witness = SigmaWitnessLayout::compute(Some(residual), &pad_setup, &first)?;
         let nu_z = plan.projection.nu_z() as usize;
         let nu_aux = witness.nu_aux;
-        let entry = ZkTailManifestEntry {
+        Ok(Self {
+            plan,
+            pad_params,
+            first_msg_len,
             opening_row_digest,
-            pad_layout_digest: pad_layout_digest(layout),
+            layout_digest: pad_layout_digest(layout),
             nu_z,
             nu_aux,
-            required_stream_len: required,
-            tail_digest: compute_zk_tail_digest(
-                &plan,
-                &pad_params,
-                &sigma,
-                first_msg_len,
-                nu_z,
-                nu_aux,
-                required,
-            ),
-        };
-        Ok(Self {
+            required,
             pad_setup,
             sigma,
-            entry,
         })
+    }
+
+    pub fn entry(&self, mode: TailMatrixMode) -> ZkTailManifestEntry {
+        ZkTailManifestEntry {
+            opening_row_digest: self.opening_row_digest,
+            pad_layout_digest: self.layout_digest,
+            nu_z: self.nu_z,
+            nu_aux: self.nu_aux,
+            required_stream_len: self.required,
+            tail_digest: compute_zk_tail_digest(
+                &self.plan,
+                &self.pad_params,
+                &self.sigma,
+                self.first_msg_len,
+                self.nu_z,
+                self.nu_aux,
+                self.required,
+                mode,
+            ),
+        }
     }
 }
 

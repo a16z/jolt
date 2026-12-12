@@ -18,8 +18,8 @@ use akita_types::{
 use akita_verifier::AkitaVerifier;
 use akita_zk_common::{
     completion::{AkitaCompletionCommitment, AkitaCompletionProof, CompletionPcsVerifier},
-    AkitaZkSetup, CompletionAux2, CompletionZ31, Q128Profile, ResidualCommitmentSetup,
-    TwoLevelBinaryCompression, ZkTailManifestEntry,
+    AkitaZkSetup, CompletionZ31, Q128Profile, ResidualCommitmentSetup, TwoLevelBinaryCompression,
+    ZkTailManifestEntry,
 };
 use akita_zk_verifier::AkitaCompletionVerifier;
 use jolt_field::{CanonicalEncoding, Zero};
@@ -39,7 +39,8 @@ use super::{
     config::Zk,
     opening::TailVerifier,
     pad_schedule::PadScheduleCache,
-    tail::{pad_layout_digest, TailPlan},
+    tail::{pad_layout_digest, CompletionAux, TailPlan},
+    zk_schedule_artifacts::DIRECT_TAIL,
     AkitaZkFinalGroup, AkitaZkScheduleArtifacts,
 };
 
@@ -385,8 +386,7 @@ impl AkitaZkVerifierShape {
     fn resolve_tail(
         &self,
         layout: &PadLayout,
-    ) -> Result<AkitaZkSetup<Q128Profile, AkitaCompletionVerifier<CompletionAux2>>, AkitaError>
-    {
+    ) -> Result<AkitaZkSetup<Q128Profile, AkitaCompletionVerifier<CompletionAux>>, AkitaError> {
         let artifacts = self.artifacts.as_ref().ok_or_else(|| {
             AkitaError::InvalidSetup("Akita ZK verifier tail requires a prepared schedule".into())
         })?;
@@ -401,26 +401,23 @@ impl AkitaZkVerifierShape {
             self.witness_len,
         )?;
         let plan = TailPlan::new(&residual, layout, opening_digest)?;
-        if plan.entry != *entry {
+        let key = completion_key(&artifacts.z, plan.nu_z, plan.nu_aux)?;
+        let row = artifacts.aux.resolve_key(&key)?;
+        let slots = artifacts.prefixes_for(row.schedule(), &key.opening_layout()?)?;
+        let verifier = AkitaVerifier::for_selection(
+            AkitaBackendVerifierSetup::from_parts(Arc::clone(setup.expanded()), slots)?,
+            artifacts.aux.clone(),
+            row.selection(),
+            None,
+            SetupMode::Check,
+        )?;
+        let completion = completion_verifier(Arc::new(verifier), row)?;
+        if plan.entry(completion.tail_matrix_mode()) != *entry {
             return Err(AkitaError::InvalidSetup(
                 "Akita ZK tail parameters differ from the manifest".into(),
             ));
         }
-        let key = completion_key(&artifacts.z, entry.nu_z, entry.nu_aux)?;
-        let selection = artifacts.aux.resolve_key(&key)?.selection();
-        let verifier = AkitaVerifier::for_selection(
-            setup,
-            artifacts.aux.clone(),
-            selection,
-            None,
-            SetupMode::Check,
-        )?;
-        AkitaZkSetup::<Q128Profile, _>::new(
-            plan.pad_setup,
-            Some(residual),
-            plan.sigma,
-            AkitaCompletionVerifier::new(Arc::new(verifier)),
-        )
+        AkitaZkSetup::<Q128Profile, _>::new(plan.pad_setup, Some(residual), plan.sigma, completion)
     }
 }
 
@@ -507,6 +504,18 @@ impl<Cfg: CommitmentConfig<Field = AkitaField, ExtField = AkitaField>> PlannedOp
             .ok_or_else(|| AkitaError::InvalidSetup("missing Akita ZK cut fold".into()))?
             .output_witness_len;
         Ok((geometry, witness_len))
+    }
+}
+
+pub fn completion_verifier(
+    verifier: Arc<AkitaVerifier<CompletionAux>>,
+    row: &ResolvedScheduleRow,
+) -> Result<AkitaCompletionVerifier<CompletionAux>, AkitaError> {
+    let pcs = AkitaCompletionVerifier::new(verifier);
+    if *DIRECT_TAIL {
+        Ok(pcs)
+    } else {
+        pcs.with_tail_offload(row.selection())
     }
 }
 

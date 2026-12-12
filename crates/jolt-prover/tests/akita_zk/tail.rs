@@ -71,7 +71,7 @@ pub(super) fn decode(
 impl Frames {
     pub fn tampered(&self, original: &AkitaZkJoltProof) -> Vec<(&'static str, AkitaZkJoltProof)> {
         type Tamper = (&'static str, fn(&mut AkitaZkProof));
-        let cases: [Tamper; 6] = [
+        let cases: [Tamper; 7] = [
             ("Sigma commitment", |proof| {
                 proof.sigma.cm_t_fm[0] += AkitaField::one();
             }),
@@ -98,6 +98,9 @@ impl Frames {
             }),
             ("completion opening", |proof| {
                 proof.completion.opening_proof.proof_bytes[0] ^= 1;
+            }),
+            ("completion Aux setup answer", |proof| {
+                proof.completion.opening_proof.proof_bytes[AkitaField::NUM_BYTES] ^= 1;
             }),
         ];
         cases

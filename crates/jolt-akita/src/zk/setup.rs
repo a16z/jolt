@@ -3,10 +3,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use akita_config::{
-    policy_of, required_setup_prefix_slot_ids_for_schedule, CommitmentConfig, SetupRequirements,
-    TrustedScheduleCatalog,
-};
+use akita_config::{policy_of, CommitmentConfig, SetupRequirements, TrustedScheduleCatalog};
 use akita_params::{
     active_setup_field_len,
     sis::{CommittedSourceClass, CommittedSourceContract},
@@ -15,10 +12,10 @@ use akita_params::{
     CommittedGroupBatchProfile, FoldSchedule, GroupCommitPhaseParams, OpeningScheduleSelection,
     PlannedFoldSchedule, PolynomialGroupLayout, ScheduleLookupKey, SetupMatrixCapacity,
 };
-use akita_pcs::{AkitaError, CpuBackend};
+use akita_pcs::AkitaError;
 use akita_planner::{find_zk_schedule, find_zk_schedule_offloading_the_root_for_test};
 use akita_zk::{
-    AkitaZkSetup as BackendZkSetup, Q128Profile, ResidualCommitmentSetup, ZkTailManifestEntry,
+    AkitaZkSetup as BackendZkSetup, CompletionPcsVerifier, Q128Profile, ResidualCommitmentSetup,
 };
 use jolt_akita_verifier::zk::{
     config::{producer_config, Zk, CHUNKING},
@@ -43,8 +40,8 @@ use super::{backend_error, prover::Completion, AkitaZkScheduleArtifacts};
 mod completion;
 mod metadata;
 mod pcs;
-pub(super) use completion::planned_completion;
-use completion::resolve_completion;
+
+pub(super) use completion::resolve_completion;
 use metadata::OFFLINE_MATRIX_ELEMENTS;
 pub(super) use pcs::PreparedPcs;
 
@@ -214,9 +211,9 @@ impl AkitaZkShape {
             return Ok(Arc::clone(tail));
         }
         let tail = tracing::info_span!("akita_zk_tail_setup")
-            .in_scope(|| with_backend_pool(|| self.plan_tail(layout)))
+            .in_scope(|| with_backend_pool(|| self.build_tail(layout)))
             .map_err(backend_error)?;
-        let tail = Arc::new(tail.0);
+        let tail = Arc::new(tail);
         self.verifier.install_tail(layout, Arc::clone(&tail));
         tails.push((layout.clone(), Arc::clone(&tail)));
         Ok(tail)
@@ -257,39 +254,39 @@ impl AkitaZkShape {
         with_opening!(&self.opening, |opening| opening.pcs.trim_caches()).map_err(backend_error)
     }
 
-    pub(super) fn plan_tail(
+    pub(super) fn tail_plan(
         &self,
         layout: &PadLayout,
-    ) -> Result<(TailSetup, ZkTailManifestEntry), AkitaError> {
+    ) -> Result<(ResidualCommitmentSetup<AkitaField>, TailPlan), AkitaError> {
+        let (expanded, row_digest) = with_opening!(&self.opening, |opening| (
+            Arc::clone(&opening.pcs.expanded.expanded),
+            opening.selection.row_digest
+        ));
+        let residual =
+            ResidualCommitmentSetup::new(self.geometry.clone(), expanded, self.witness_len)?;
+        let plan = TailPlan::new(&residual, layout, row_digest)?;
+        Ok((residual, plan))
+    }
+
+    fn build_tail(&self, layout: &PadLayout) -> Result<TailSetup, AkitaError> {
+        let (residual, plan) = self.tail_plan(layout)?;
         let expanded = with_opening!(&self.opening, |opening| opening.pcs.expanded.clone());
-        let residual = ResidualCommitmentSetup::new(
-            self.geometry.clone(),
-            Arc::clone(&expanded.expanded),
-            self.witness_len,
+        let completion = resolve_completion(
+            plan.nu_z,
+            plan.nu_aux,
+            plan.required,
+            expanded,
+            self.artifacts.as_deref(),
         )?;
-        let row_digest = with_opening!(&self.opening, |opening| opening.selection.row_digest);
-        let TailPlan {
-            pad_setup,
-            sigma,
-            entry,
-        } = TailPlan::new(&residual, layout, row_digest)?;
         if let Some(artifacts) = &self.artifacts {
+            let entry = plan.entry(completion.tail_matrix_mode());
             if artifacts.tail(entry.tail_key())? != &entry {
                 return Err(AkitaError::InvalidSetup(
                     "Akita ZK tail parameters differ from the manifest".into(),
                 ));
             }
         }
-        let completion = resolve_completion(
-            entry.nu_z,
-            entry.nu_aux,
-            expanded,
-            self.artifacts.as_deref(),
-        )?;
-        Ok((
-            TailSetup::new(pad_setup, Some(residual), sigma, completion)?,
-            entry,
-        ))
+        TailSetup::new(plan.pad_setup, Some(residual), plan.sigma, completion)
     }
 }
 
@@ -395,7 +392,7 @@ fn resolve_opening<Cfg: CommitmentConfig<Field = AkitaField, ExtField = AkitaFie
         }
         None => OFFLINE_MATRIX_ELEMENTS,
     };
-    let mut expanded = AkitaBackendProverSetup::generate_with_capacity(
+    let expanded = AkitaBackendProverSetup::generate_with_capacity(
         max_vars,
         max_polys,
         SetupMatrixCapacity {
@@ -405,11 +402,6 @@ fn resolve_opening<Cfg: CommitmentConfig<Field = AkitaField, ExtField = AkitaFie
                 .max(min_matrix_len),
         },
     )?;
-    let prefix_ids = required_setup_prefix_slot_ids_for_schedule(schedule, &key.opening_layout()?)?;
-    if !prefix_ids.is_empty() {
-        let backend = CpuBackend::<AkitaField, AkitaField>::new(Arc::clone(&expanded.expanded))?;
-        expanded.prefix_slots = backend.export_setup_prefixes(&prefix_ids)?;
-    }
     let pcs = PreparedPcs::new(catalog.clone(), key, row.schedule(), expanded)?;
     Ok(PlannedOpening {
         pcs,

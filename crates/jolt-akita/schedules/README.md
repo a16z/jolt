@@ -104,6 +104,16 @@ the setup-prefix commitments for the selected opening row from this file.
 The `AKZKMD02` manifest binds the catalogs, the setup-prefix file, the public
 matrix seed, and the tail parameters for each admitted opening row and pad layout.
 
+All packaged Whiteout tails send the two public matrix evaluations to the
+completion root's Stage 3 setup-prefix sumcheck. Layouts with the same Z and
+Aux arities share one Aux row sized for the largest stream in that group.
+This choice is independent of the one-hot opening root's trace threshold.
+
+Set `JOLT_ZK_DIRECT_TAIL=1` before starting both processes to scan the matrix
+directly. This selects the Aux catalog, prefix commitments and manifest under
+`direct/`. The two modes share opening and Z catalogs. The transcript binds
+the manifest, so a proof needs the mode used to produce it.
+
 The prover caches prepared tails by pad layout. Set
 `JOLT_AKITA_ZK_RELEASE_TAIL=1` to evict a tail after proving when no other proof
 uses it.
@@ -131,6 +141,7 @@ revision. The shape collector uses the workspace CLI to link each guest.
 /usr/bin/lockf -t 1800 /tmp/macpro-wo-cargo.lock env CARGO_BUILD_JOBS=8 PAGER=cat NEXTEST_NO_PAGER=1 \
   cargo build --locked --profile ci -p jolt-akita --features zk --bin gen_zk_schedules
 target/ci/gen_zk_schedules target/akita-zk-shapes.json 32 crates/jolt-akita/schedules
+JOLT_ZK_DIRECT_TAIL=1 target/ci/gen_zk_schedules target/akita-zk-shapes.json 32 crates/jolt-akita/schedules
 ```
 
 Run the offline generator outside the Cargo lock. To generate a separate

@@ -8,19 +8,24 @@ use akita_pcs::{
 };
 use akita_prover::{prove_masked_prefix, FoldResponseError, ResidualOpening, SecretFieldVec};
 use akita_transcript::TranscriptSponge;
-use akita_types::{OpeningClaims, PolynomialGroupClaims};
+use akita_types::{
+    setup_claims::{SetupBatchStatement, SetupPolynomialId},
+    AkitaExpandedSetup, OpeningClaims, PolynomialGroupClaims,
+};
 use akita_zk::{
     backend::{AkitaZkProveTimingsNs, ResidualCommitment, ResidualWitness},
     completion::{
         AkitaCompletionCommitment, AkitaCompletionHint, AkitaCompletionProof,
-        AkitaCompletionProver, AkitaCompletionVerifier, CompletionAux2, CompletionPcsProver,
-        CompletionPcsVerifier, CompletionZ31, SharedCompletionCoordinates,
+        AkitaCompletionProver, AkitaCompletionVerifier, CompletionPcsProver, CompletionPcsVerifier,
+        CompletionZ31, SharedCompletionCoordinates, TailMatrixMode, TailSetupQueries,
     },
     pad_commit::{commit_pad_payload, PadOpening},
+    FusedSumcheckVerification,
 };
 use akita_zk_prover::{prove_with_timings, residual_commitment_from_opening, PreparedCompression};
 use jolt_akita_verifier::zk::{
     opening::{MAX_TAIL_BYTES, TAIL_DOMAIN},
+    tail::CompletionAux,
     AkitaZkOpening, AkitaZkVerifierShape,
 };
 use jolt_poly::MultilinearPoly;
@@ -434,17 +439,17 @@ fn dense_sources(
 type CompletionHint = AkitaCompletionHint<AkitaField, AkitaBackendHint>;
 
 pub(super) struct Completion {
-    cat_z: TrustedScheduleCatalog<CompletionZ31>,
-    pcs: PreparedPcs<CompletionAux2>,
-    verifier: AkitaCompletionVerifier<CompletionAux2>,
+    pub(super) cat_z: TrustedScheduleCatalog<CompletionZ31>,
+    pub(super) pcs: PreparedPcs<CompletionAux>,
+    verifier: AkitaCompletionVerifier<CompletionAux>,
 }
 
 impl Completion {
     pub(super) fn new(
         cat_z: TrustedScheduleCatalog<CompletionZ31>,
-        pcs: PreparedPcs<CompletionAux2>,
+        pcs: PreparedPcs<CompletionAux>,
+        verifier: AkitaCompletionVerifier<CompletionAux>,
     ) -> Self {
-        let verifier = AkitaCompletionVerifier::new(Arc::clone(&pcs.verifier));
         Self {
             cat_z,
             pcs,
@@ -505,6 +510,41 @@ impl Completion {
 impl CompletionPcsVerifier<AkitaField> for Completion {
     type Commitment = AkitaCompletionCommitment;
     type OpeningProof = AkitaCompletionProof;
+
+    fn tail_matrix_mode(&self) -> TailMatrixMode {
+        self.verifier.tail_matrix_mode()
+    }
+
+    fn tail_polynomial(
+        &self,
+        setup: &AkitaExpandedSetup<AkitaField>,
+    ) -> Result<Option<SetupPolynomialId>, AkitaError> {
+        self.verifier.tail_polynomial(setup)
+    }
+
+    fn tail_values(&self, proof: &Self::OpeningProof) -> Result<[AkitaField; 2], AkitaError> {
+        self.verifier.tail_values(proof)
+    }
+
+    fn prepare_opening<'a, T: Transcript>(
+        &'a self,
+        commitment: &'a Self::Commitment,
+        nu_z: usize,
+        nu_aux: usize,
+        transcript: &mut T,
+    ) -> Result<
+        impl FnOnce(
+                &FusedSumcheckVerification<AkitaField>,
+                &Self::OpeningProof,
+                Option<SetupBatchStatement<AkitaField>>,
+                &[u8; 32],
+            ) -> Result<(), AkitaError>
+            + 'a,
+        AkitaError,
+    > {
+        self.verifier
+            .prepare_opening(commitment, nu_z, nu_aux, transcript)
+    }
 
     fn absorb_commitment<T: Transcript>(
         &self,
@@ -572,9 +612,10 @@ impl CompletionPcsProver<AkitaField> for Completion {
         v_z: AkitaField,
         r_aux: &[AkitaField],
         v_aux: AkitaField,
+        tail: Option<TailSetupQueries<AkitaField>>,
         session_tag: &[u8; 32],
     ) -> Result<Self::OpeningProof, AkitaError> {
         self.prover()?
-            .prove_opening(commitment, hint, r_z, v_z, r_aux, v_aux, session_tag)
+            .prove_opening(commitment, hint, r_z, v_z, r_aux, v_aux, tail, session_tag)
     }
 }

@@ -31,11 +31,20 @@ impl<Cfg: CommitmentConfig<Field = AkitaField, ExtField = AkitaField>> PreparedP
         catalog: TrustedScheduleCatalog<Cfg>,
         key: &ScheduleLookupKey,
         schedule: &FoldSchedule,
-        expanded: AkitaBackendProverSetup,
+        mut expanded: AkitaBackendProverSetup,
     ) -> Result<Self, AkitaError> {
         let scheme = AkitaCommitmentScheme::new(catalog.clone());
         let layout = key.opening_layout()?;
         let selection = catalog.resolve_key(key)?.selection();
+        let prefix_ids = required_setup_prefix_slot_ids_for_schedule(schedule, &layout)?;
+        if prefix_ids
+            .iter()
+            .any(|id| expanded.prefix_slots.get(id).is_none())
+        {
+            let backend =
+                CpuBackend::<AkitaField, AkitaField>::new(Arc::clone(&expanded.expanded))?;
+            expanded.prefix_slots = backend.export_setup_prefixes(&prefix_ids)?;
+        }
         let verifier = Arc::new(AkitaVerifier::for_selection(
             scheme.setup_verifier(&expanded)?,
             catalog.clone(),
@@ -43,7 +52,6 @@ impl<Cfg: CommitmentConfig<Field = AkitaField, ExtField = AkitaField>> PreparedP
             None,
             SetupMode::Check,
         )?);
-        let prefix_ids = required_setup_prefix_slot_ids_for_schedule(schedule, &layout)?;
         Ok(Self {
             catalog,
             expanded,
