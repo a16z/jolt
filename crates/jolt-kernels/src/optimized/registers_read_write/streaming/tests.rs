@@ -15,7 +15,7 @@ use crate::optimized::parity::{probe_input_claim, ExceptionalEq};
 use crate::optimized::registers_read_write::test_support::{
     challenge_sequence, structured_fixture, TraceFixture,
 };
-use crate::ReferenceBackend;
+use crate::{ReferenceBackend, SumcheckKernelError};
 
 const ROWS: &str = "register read/write trace rows";
 const DIVERGED: &str = "register frontier fill (entry counts disagree)";
@@ -380,8 +380,10 @@ fn row_failures_and_count_divergence_are_typed_and_publish_no_entries() {
         let bind = round.checked_sub(1).map(|previous| challenges[previous]);
         kernel.prove_round(bind, round, Fr::from_u64(0))
     };
-    let failure = |result: Result<_, SumcheckError<Fr>>| match result {
-        Err(SumcheckError::MissingEvaluationSource { kind }) => Some(kind),
+    let failure = |result: Result<_, SumcheckKernelError<Fr>>| match result {
+        Err(SumcheckKernelError::Sumcheck(SumcheckError::MissingEvaluationSource { kind })) => {
+            Some(kind)
+        }
         _ => None,
     };
     // `fewer` repeats `resident`'s first four cycles and leaves the next four

@@ -6,13 +6,17 @@
     reason = "tests use unwrap on fallible prove paths under assertion"
 )]
 
-use jolt_field::{Fr, Ring};
+use std::rc::Rc;
+
+use jolt_field::{Fr, Ring, Zero};
+use jolt_poly::UnivariatePoly;
 use jolt_transcript::{prover_transcript, Blake2b512, FieldTranscript, ProverState};
 
 use crate::batch::{BatchMember, BatchPrelude};
 use crate::error::SumcheckError;
 use crate::prover::{
-    prove_batch, MemberFinish, MemberRound, ProveRounds, RoundScheduler, SequentialRounds,
+    prove_batch, MemberFinish, MemberRound, ProveRounds, RoundExecutionDomain, RoundScheduler,
+    SequentialRounds,
 };
 use crate::recorder::{ClearSumcheckRecorder, SumcheckRecorder};
 use crate::schedule::DegreeSchedule;
@@ -204,4 +208,48 @@ fn a_rewritten_member_index_is_rejected() {
         ),
         "expected RoundMemberIndexOutOfRange, got {error:?}"
     );
+}
+
+#[test]
+fn accelerator_domain_does_not_make_a_local_member_sendable() {
+    struct LocalRound(Rc<UnivariatePoly<F>>);
+
+    impl ProveRounds<F> for LocalRound {
+        fn num_rounds(&self) -> usize {
+            1
+        }
+
+        fn execution_domain(&self) -> RoundExecutionDomain {
+            RoundExecutionDomain::Accelerator
+        }
+
+        fn prove_round(
+            &mut self,
+            _bind: Option<F>,
+            _round: usize,
+            _previous_claim: F,
+        ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+            Ok((*self.0).clone())
+        }
+
+        fn finish_rounds(&mut self, _bind: F) -> Result<(), SumcheckError<F>> {
+            Ok(())
+        }
+    }
+
+    let claim = F::from_u64(7);
+    let polynomial = Rc::new(UnivariatePoly::new(vec![F::zero(), claim]));
+    let mut local = LocalRound(Rc::clone(&polynomial));
+    let mut work = [MemberRound {
+        index: 0,
+        local_round: 0,
+        bind: None,
+        claim,
+        member: &mut local,
+        message: None,
+    }];
+
+    assert!(work[0].sendable().is_none());
+    SequentialRounds.batch_prove_round(&mut work).unwrap();
+    assert_eq!(work[0].message.as_ref(), Some(polynomial.as_ref()));
 }

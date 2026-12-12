@@ -483,9 +483,9 @@ jolt-host = { path = "./crates/jolt-host" }
 jolt-openings = { path = "./crates/jolt-openings", default-features = false }
 jolt-verifier = { path = "./crates/jolt-verifier" }
 jolt-verifier-derive = { path = "./crates/jolt-verifier-derive" }
-jolt-kernels = { path = "./crates/jolt-kernels" }
+jolt-kernels = { path = "./crates/jolt-kernels", default-features = false }
 jolt-kernels-derive = { path = "./crates/jolt-kernels-derive" }
-jolt-profiling = { path = "./crates/jolt-profiling" }
+jolt-profiling = { path = "./crates/jolt-profiling", default-features = false }
 jolt-prover = { path = "./crates/jolt-prover" }
 jolt-witness = { path = "./crates/jolt-witness" }
 jolt-witness-derive = { path = "./crates/jolt-witness-derive" }

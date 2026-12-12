@@ -761,7 +761,7 @@ impl<F: JoltField> FieldReadWriteKernel<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for FieldReadWriteKernel<F> {
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for FieldReadWriteKernel<F> {
     fn num_rounds(&self) -> usize {
         self.log_t + self.log_k
     }
@@ -771,19 +771,19 @@ impl<F: JoltField> ProveRounds<F> for FieldReadWriteKernel<F> {
         bind: Option<F>,
         round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
             self.bind(challenge)?;
         }
         if self.challenges.bound() < self.log_t {
-            self.cycle_round_message(round, previous_claim)
+            Ok(self.cycle_round_message(round, previous_claim)?)
         } else {
-            self.address.round_message(round, previous_claim)
+            Ok(self.address.round_message(round, previous_claim)?)
         }
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
-        self.bind(bind)
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
+        Ok(self.bind(bind)?)
     }
 }
 
