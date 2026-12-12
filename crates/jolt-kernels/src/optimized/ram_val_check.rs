@@ -71,6 +71,22 @@ impl<F: JoltField> PrepareKernel<F, RamValCheck<F>> for OptimizedBackend {
     }
 }
 
+#[cfg(all(feature = "metal", target_os = "macos"))]
+impl OptimizedBackend {
+    pub(crate) fn ram_val_check_sparse_from_columns<F: JoltField>(
+        log_t: usize,
+        columns: &RamAccessColumns,
+        eq_address: &[F],
+        r_cycle: &[F],
+        gamma: F,
+    ) -> Box<dyn SumcheckKernel<F, Relation = RamValCheck<F>>> {
+        let lt = SplitLt::new_plus_constant(r_cycle, gamma);
+        Box::new(SparseValCheckKernel::from_columns(
+            log_t, columns, eq_address, lt,
+        ))
+    }
+}
+
 /// The value check's geometry, its input point split at the address
 /// variables.
 struct ValueCheckPoint<'a, F> {
@@ -532,7 +548,7 @@ struct SparseValCheckKernel<F: JoltField> {
 }
 
 impl<F: JoltField> SparseValCheckKernel<F> {
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "metal", target_os = "macos")))]
     fn from_columns(
         log_t: usize,
         columns: &RamAccessColumns,

@@ -198,6 +198,11 @@ pub(crate) struct SpartanOuterRow {
     pub(crate) next_is_first_in_sequence: NextIsFirstInSequence,
     pub(crate) lookup_output: LookupOutput,
     pub(crate) circuit_flags: CircuitFlagSet,
+    /// Not R1CS inputs: three stage-2 columns, extracted here for a backend
+    /// that builds stage 2's tables from this pass ([`OuterRowObserver`]).
+    pub(crate) branch_flag: bool,
+    pub(crate) is_noop: bool,
+    pub(crate) next_is_noop: bool,
 }
 
 /// Sees every row the outer uni-skip pass extracts, and may take the sums
@@ -260,6 +265,19 @@ pub(crate) struct BlockPlan {
 }
 
 impl SpartanOuterRow {
+    /// The circuit flags as bits, in `CIRCUIT_FLAGS` order.
+    #[cfg(feature = "metal")]
+    pub(crate) fn circuit_flag_bits(&self) -> u64 {
+        const _: () = {
+            let mut index = 0;
+            while index < CIRCUIT_FLAGS.len() {
+                assert!(CIRCUIT_FLAGS[index] as usize == index);
+                index += 1;
+            }
+        };
+        u64::from(self.circuit_flags.bits())
+    }
+
     fn folded_groups<F: JoltField>(&self, lagrange: &[F]) -> ([F; 2], [F; 2]) {
         let values = self.group_values();
         (
@@ -342,6 +360,9 @@ impl WitnessBundle for SpartanOuterRow {
             ),
             lookup_output: LookupOutput(lookup_output),
             circuit_flags,
+            branch_flag: instruction_flags[InstructionFlags::Branch],
+            is_noop: row.is_noop(),
+            next_is_noop: next.is_none_or(TraceRow::is_noop),
         })
     }
 
@@ -914,6 +935,26 @@ impl OptimizedOuterUniskip {
         )
     }
 
+    #[cfg(feature = "metal")]
+    pub(crate) fn prepare_observed<F: JoltField>(
+        session: &mut ProofSession,
+        log_t: usize,
+        tau: &[F],
+        witness: &dyn JoltWitnessPlane<F>,
+        observer: &dyn OuterRowObserver<F>,
+    ) -> Result<(), KernelError<F>> {
+        let _span = tracing::info_span!("SpartanOuterUniskip::prepare").entered();
+        Self::prepare_from_store(
+            session,
+            log_t,
+            tau,
+            BundleStore::resolve(witness, 1usize << log_t)?,
+            #[cfg(feature = "field-inline")]
+            Self::field_rows(witness)?,
+            Some(observer),
+        )
+    }
+
     #[cfg(feature = "field-inline")]
     fn field_rows<F: JoltField>(
         witness: &dyn JoltWitnessPlane<F>,
@@ -1286,6 +1327,201 @@ impl<F: JoltField> PrepareKernel<F, OuterRemainder<F>> for OptimizedOuterRemaind
     }
 }
 
+#[cfg(feature = "metal")]
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+pub(crate) struct OffloadedOuterRemainder<F: JoltField>(OuterRemainderKernel<F>);
+
+#[cfg(feature = "metal")]
+impl<F: JoltField> OffloadedOuterRemainder<F> {
+    pub(crate) fn unfilled(
+        session: &mut ProofSession,
+        inputs: &ProverInputs<'_, F, OuterRemainder<F>>,
+    ) -> Result<Self, KernelError<F>> {
+        Ok(Self(OuterRemainderKernel::unfilled(
+            take_carry(session)?,
+            inputs,
+        )?))
+    }
+
+    pub(crate) fn elements(&self) -> usize {
+        1 << self.0.challenges.total()
+    }
+
+    pub(crate) const fn prefix_cycles(&self) -> usize {
+        self.0.prefix_cycles
+    }
+
+    pub(crate) fn weights(&self) -> (&[F], &[F]) {
+        (
+            self.0.split_eq.e_in_current(),
+            self.0.split_eq.e_out_current(),
+        )
+    }
+
+    pub(crate) fn fill(&mut self, az: &mut [F], bz: &mut [F]) -> Result<(), KernelError<F>> {
+        if az.len() != self.elements() || bz.len() != az.len() {
+            return Err(KernelError::InvariantViolation {
+                reason: "offloaded outer tables disagree with the round domain",
+            });
+        }
+        let stored = 2 * self.0.prefix_cycles;
+        let (az_prefix, az_suffix) = az.split_at_mut(stored);
+        let (bz_prefix, bz_suffix) = bz.split_at_mut(stored);
+        let (endpoints, az_tail, bz_tail) = self.0.fill_group_tables(az_prefix, bz_prefix)?;
+        for (suffix, tail) in [(az_suffix, az_tail), (bz_suffix, bz_tail)] {
+            for pair in suffix.as_chunks_mut::<2>().0 {
+                pair.copy_from_slice(&tail);
+            }
+        }
+        self.0.tables = OuterTables::Offloaded;
+        self.0.pending_endpoints = Some(endpoints);
+        Ok(())
+    }
+
+    /// `[Az(0), Az(1), Bz(0), Bz(1)]` linear-form weights per `SPARTAN_OUTER_R1CS_INPUTS` entry and constants.
+    pub(crate) fn input_forms(&self) -> (Vec<[F; 4]>, [F; 4]) {
+        let d = &self.0.derived;
+        let weights = (0..d.az_weights[0].len())
+            .map(|i| {
+                [
+                    d.az_weights[0][i],
+                    d.az_weights[1][i],
+                    d.bz_weights[0][i],
+                    d.bz_weights[1][i],
+                ]
+            })
+            .collect();
+        let constants = [
+            d.az_constant[0],
+            d.az_constant[1],
+            d.bz_constant[0],
+            d.bz_constant[1],
+        ];
+        (weights, constants)
+    }
+
+    pub(crate) fn offload_tables(&mut self) {
+        self.0.tables = OuterTables::Offloaded;
+        self.0.pending_endpoints = None;
+    }
+
+    pub(crate) fn has_first_message(&self) -> bool {
+        self.0.pending_endpoints.is_some()
+    }
+
+    pub(crate) fn cycle_point(&self) -> Vec<F> {
+        self.0.challenges.as_slice()[1..]
+            .iter()
+            .rev()
+            .copied()
+            .collect()
+    }
+
+    pub(crate) fn low_cycle_point(&self) -> Option<Vec<F>> {
+        let low_len = self.0.num_rounds().saturating_sub(1) / 2;
+        let bound = self.0.challenges.as_slice();
+        (low_len > 0 && bound.len() > low_len)
+            .then(|| bound[1..=low_len].iter().rev().copied().collect())
+    }
+
+    pub(crate) fn claims_from_inputs(
+        &self,
+        claimed: Vec<F>,
+        inputs: &SumcheckInputClaims<F, OuterRemainder<F>>,
+    ) -> Result<SumcheckOutputClaims<F, OuterRemainder<F>>, SumcheckKernelError<F>> {
+        self.0.challenges.require_complete()?;
+        self.0.claims_from(claimed, inputs)
+    }
+
+    pub(crate) fn into_host(
+        mut self,
+    ) -> Result<Box<dyn SumcheckKernel<F, Relation = OuterRemainder<F>>>, KernelError<F>> {
+        self.0.fill_eager_tables()?;
+        Ok(Box::new(self.0))
+    }
+
+    pub(crate) fn first_message(
+        &mut self,
+        round: usize,
+        previous_claim: F,
+    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+        let (q_zero, q_infinity) =
+            self.0
+                .pending_endpoints
+                .take()
+                .ok_or(SumcheckError::MissingEvaluationSource {
+                    kind: "Spartan outer round-0 endpoints",
+                })?;
+        self.0
+            .split_eq
+            .round()
+            .ok_or_else(|| eq_round_error(round))?
+            .checked_cubic_non_vanishing(
+                q_zero,
+                q_infinity,
+                previous_claim,
+                round,
+                "offloaded Spartan outer round with a vanishing eq factor",
+            )
+    }
+
+    pub(crate) fn bind_offloaded(&mut self, challenge: F) -> Result<(), SumcheckError<F>> {
+        let round = self.0.challenges.bound();
+        self.0
+            .split_eq
+            .round_mut()
+            .ok_or_else(|| eq_round_error(round))?
+            .bind(challenge);
+        self.0.challenges.push(challenge);
+        Ok(())
+    }
+
+    pub(crate) fn message(
+        &self,
+        q_evals: &[F],
+        round: usize,
+        previous_claim: F,
+    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+        self.0
+            .split_eq
+            .round()
+            .ok_or_else(|| eq_round_error(round))?
+            .checked_toom_non_vanishing(
+                q_evals,
+                previous_claim,
+                round,
+                "offloaded Spartan outer round with a vanishing eq factor",
+            )
+    }
+
+    pub(crate) fn restore_dense_with_suffix(
+        &mut self,
+        az: Vec<F>,
+        az_tail: [F; 2],
+        bz: Vec<F>,
+        bz_tail: [F; 2],
+    ) {
+        self.0.tables = OuterTables::Dense {
+            az: PrefixColumn {
+                values: az,
+                tail: az_tail,
+            },
+            bz: PrefixColumn {
+                values: bz,
+                tail: bz_tail,
+            },
+        };
+    }
+
+    pub(crate) fn host(&mut self) -> &mut impl SumcheckKernel<F, Relation = OuterRemainder<F>> {
+        &mut self.0
+    }
+
+    pub(crate) fn host_ref(&self) -> &impl SumcheckKernel<F, Relation = OuterRemainder<F>> {
+        &self.0
+    }
+}
+
 /// The `Az`/`Bz` linear forms folded at both stream values — the closed forms
 /// of the relation's derived leaves after the stream bind, kept for
 /// [`SumcheckKernel::validate_derived_tables`].
@@ -1308,6 +1544,9 @@ enum OuterTables<F: JoltField> {
         az: PrefixColumn<F>,
         bz: PrefixColumn<F>,
     },
+    /// A backend holds the dense tables ([`OffloadedOuterRemainder`]).
+    #[cfg(feature = "metal")]
+    Offloaded,
 }
 
 /// The outer remainder rounds over the joint `(cycle ‖ stream)`
@@ -1803,7 +2042,11 @@ impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for OuterRemainderKern
         }
         match &self.tables {
             OuterTables::Streamed { .. } => Ok(self.streamed_round(round, previous_claim)?),
-
+            #[cfg(feature = "metal")]
+            OuterTables::Offloaded => Err(SumcheckError::MissingEvaluationSource {
+                kind: "Spartan outer tables held by a backend",
+            }
+            .into()),
             OuterTables::Dense { az, bz } => {
                 let gruen_round = self.split_eq.round().ok_or_else(|| eq_round_error(round))?;
                 let (q_zero, q_infinity) = self
@@ -1902,4 +2145,5 @@ impl<F: JoltField> SumcheckKernel<F> for OuterRemainderKernel<F> {
 
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "test module")]
+#[cfg_attr(feature = "metal", expect(clippy::panic, reason = "test module"))]
 mod tests;

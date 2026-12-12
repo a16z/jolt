@@ -12,6 +12,18 @@ impl<F: JoltField> Drop for OptimizedInstructionReadRafKernel<F> {
 }
 
 impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
+    pub(super) fn snap_claim_columns(
+        rows: &ConstantSuffix<InstructionCycleRow>,
+    ) -> Arc<ConstantSuffix<u8>> {
+        let packed = rows.representatives();
+        Arc::new(ConstantSuffix::new(
+            map_indices(packed.len(), |j| {
+                claim_byte(packed[j].table_index(), packed[j].raf_flag())
+            }),
+            rows.len(),
+        ))
+    }
+
     fn init_cycle_rounds(&mut self) -> Result<(), SumcheckKernelError<F>> {
         let gamma_sqr = self.gamma * self.gamma;
         let empty_bits = LookupBits::new(0, 0);
@@ -74,14 +86,10 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
             ScanRows::Collected { rows, .. } => {
                 // Snap the packed output-claim facts first: past this handoff
                 // the final flag walk reads one byte per cycle, not the 40 B
-                // row.
-                let packed = rows.representatives();
-                self.claim_columns = Arc::new(ConstantSuffix::new(
-                    map_indices(packed.len(), |j| {
-                        claim_byte(packed[j].table_index(), packed[j].raf_flag())
-                    }),
-                    rows.len(),
-                ));
+                // Akita row. The Metal backend may have supplied the packed column before the handoff.
+                if self.claim_columns.len() != rows.len() {
+                    self.claim_columns = Self::snap_claim_columns(&rows);
+                }
                 CycleRa::Lazy(LazyFoldedRa::factored(
                     column_tables,
                     factors,

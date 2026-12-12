@@ -99,7 +99,11 @@ Key abstractions:
    Host views and further submissions are rejected for bound buffers when GPU
    completion is uncertain, including after a caught submission exception.
    This restriction is enforced by buffer state, even if the caller ignores
-   the error.
+   the error. A buffer bound with `Binding::read_only_buffer`, which a
+   dispatch accepts only on arguments that pipeline reflection reports
+   read-only, may be held by several batches at once and stays bindable
+   read-only while such a batch is pending; host views and exclusive bindings
+   are rejected until every one of them is confirmed complete.
 7. **Accumulator capacity.** Every accumulator's `CAPACITY` is checked by a
    test at exactly `CAPACITY` worst-case terms (all inputs `p − 1`, or
    `u64::MAX` for scalar terms). Any kernel that accumulates more terms than

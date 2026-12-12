@@ -48,6 +48,8 @@ mod error;
 pub mod field_inline;
 mod kernel;
 pub mod mem;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub mod metal;
 pub mod opening;
 pub mod optimized;
 pub mod precommitted_reduction;

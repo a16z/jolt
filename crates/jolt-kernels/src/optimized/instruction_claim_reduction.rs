@@ -406,6 +406,72 @@ impl<F: JoltField> OptimizedInstructionClaimReductionKernel<F> {
     }
 }
 
+#[cfg(all(feature = "metal", target_os = "macos"))]
+impl<F: JoltField> OptimizedInstructionClaimReductionKernel<F> {
+    /// The five operand weights of the combined table in claim order, then
+    /// the right lookup operand's weight on its high 64 bits: what a backend
+    /// combining the operand columns itself applies.
+    pub(crate) fn operand_weights(gamma: F) -> [F; 6] {
+        let coefficients = CombineCoefficients::new(gamma);
+        let [lookup_output, left_lookup, right_lookup, left_input, right_input] =
+            coefficients.gamma_powers;
+        [
+            lookup_output,
+            left_lookup,
+            right_lookup,
+            left_input,
+            right_input,
+            coefficients.right_lookup_hi,
+        ]
+    }
+
+    pub(crate) fn metal_weights(&self) -> (&[F], &[F]) {
+        (self.gruen.e_in_current(), self.gruen.e_out_current())
+    }
+
+    /// Binds the split-eq state only; the combined table binds on the device.
+    pub(crate) fn metal_bind_offloaded(&mut self, challenge: F) -> Result<(), SumcheckError<F>> {
+        let round = self.progress.bound();
+        self.gruen
+            .round_mut()
+            .ok_or_else(|| eq_round_error(round))?
+            .bind(challenge);
+        self.bound_challenges.push(challenge);
+        self.progress.advance();
+        Ok(())
+    }
+
+    /// The round polynomial from the device's `Σ_y E(y)·(C(1, y) − C(0, y))`:
+    /// the inner sum is linear in `t`, so the previous claim
+    /// `ℓ(0)·q(0) + ℓ(1)·q(1)` fixes `q(0)`.
+    pub(crate) fn metal_message(
+        &self,
+        slope: F,
+        round: usize,
+        previous_claim: F,
+    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+        let gruen = self.gruen.round().ok_or_else(|| eq_round_error(round))?;
+        let (l_zero, l_one) = gruen.linear_evals();
+        let inverse = (l_zero + l_one)
+            .inverse()
+            .ok_or(SumcheckError::RoundCheckFailed {
+                round,
+                expected: previous_claim,
+                actual: F::zero(),
+            })?;
+        let q_zero = (previous_claim - l_one * slope) * inverse;
+        let q_one = q_zero + slope;
+        gruen.checked_round_poly(&mut [q_zero, q_one, q_one + slope], previous_claim, round)
+    }
+
+    pub(crate) fn metal_restore_dense(&mut self, values: Vec<F>) {
+        self.combined = PrefixColumn {
+            values,
+            tail: [F::zero(); 2],
+        };
+    }
+}
+
 impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>>
     for OptimizedInstructionClaimReductionKernel<F>
 {

@@ -6,6 +6,9 @@ on:
     paths:
       - ".github/workflows/metal.yml"
       - "crates/jolt-metal/**"
+      - "crates/jolt-kernels/**"
+      - "crates/jolt-akita/**"
+      - "crates/jolt-prover/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
@@ -15,6 +18,9 @@ on:
     paths:
       - ".github/workflows/metal.yml"
       - "crates/jolt-metal/**"
+      - "crates/jolt-kernels/**"
+      - "crates/jolt-akita/**"
+      - "crates/jolt-prover/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
@@ -50,6 +56,12 @@ jobs:
       # the one CI build of the Objective-C backend.
       - name: Lint the macOS backend
         run: cargo clippy -p jolt-metal --all-targets -- -D warnings
+      - name: Lint Metal kernels
+        run: cargo clippy -p jolt-kernels --features metal,akita --all-targets -- -D warnings
+      - name: Lint Akita Metal code
+        run: cargo clippy -p jolt-akita --features metal --all-targets -- -D warnings
+      - name: Lint the Metal prover
+        run: cargo clippy -p jolt-prover --features akita,metal,profiling --all-targets -- -D warnings
       # Hosted runners are virtual machines whose GPU may be below Apple
       # family 7. The GPU tests then cannot run here, and their results come
       # from the local report posted on the PR (crates/jolt-metal/README.md).

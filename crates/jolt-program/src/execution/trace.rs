@@ -10,10 +10,16 @@ use rayon::prelude::*;
 use super::{ExecutionBackend, TraceError};
 
 mod data;
+#[cfg(feature = "page-aligned-trace")]
+mod page_aligned;
 
 #[cfg(feature = "field-inline")]
 pub use data::FieldEvent;
 pub use data::TraceData;
+#[cfg(not(feature = "page-aligned-trace"))]
+pub use data::TraceRowBuffer;
+#[cfg(feature = "page-aligned-trace")]
+pub use page_aligned::{TraceRowBuffer, TRACE_ROW_PAGE_BYTES};
 
 /// A Jolt-ready program built from an RV64 ELF image.
 ///

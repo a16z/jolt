@@ -25,7 +25,8 @@ const BACKEND_WORKER_STACK_BYTES: usize = 64 * 1024 * 1024;
     clippy::panic,
     reason = "a pool that cannot spawn threads on a threaded platform is an unrecoverable environment failure"
 )]
-fn build_backend_pool(name: &'static str, num_threads: Option<usize>) -> Option<ThreadPool> {
+#[doc(hidden)]
+pub fn build_backend_pool(name: &'static str, num_threads: Option<usize>) -> Option<ThreadPool> {
     let mut builder = ThreadPoolBuilder::new()
         .thread_name(move |index| format!("{name}-{index}"))
         .stack_size(BACKEND_WORKER_STACK_BYTES);
@@ -47,7 +48,8 @@ fn build_backend_pool(name: &'static str, num_threads: Option<usize>) -> Option<
 }
 
 #[cfg(feature = "parallel")]
-fn backend_pool() -> Option<&'static ThreadPool> {
+#[doc(hidden)]
+pub fn backend_pool() -> Option<&'static ThreadPool> {
     static POOL: OnceLock<Option<ThreadPool>> = OnceLock::new();
     POOL.get_or_init(|| build_backend_pool("jolt-akita", None))
         .as_ref()

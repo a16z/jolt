@@ -155,7 +155,7 @@ const PURGE_MIN_LOG_T: usize = 22;
 
 /// Purge after a large allocation generation dies.
 pub fn purge_retained_memory(log_t: usize) {
-    if log_t >= PURGE_MIN_LOG_T {
+    if !cfg!(feature = "metal") && log_t >= PURGE_MIN_LOG_T {
         let _ = release_retained_memory();
     }
 }

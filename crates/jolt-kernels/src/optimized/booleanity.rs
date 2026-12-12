@@ -216,6 +216,41 @@ fn cycle_pushforward<F: JoltField>(
 
 pub struct OptimizedBooleanityAddress;
 
+impl OptimizedBooleanityAddress {
+    /// [`PrepareKernel::prepare`], taking the pushforward masses from `early`
+    /// when it has them for the kernel's reference cycle: one table of
+    /// `2^log_k_chunk` masses per checked polynomial in layout order, whose
+    /// digit-zero entries of the instruction and bytecode chunks are free.
+    pub(crate) fn prepare_with_masses<F: JoltField>(
+        session: &mut ProofSession,
+        witness: &dyn JoltWitnessPlane<F>,
+        inputs: ProverInputs<'_, F, BooleanityAddressPhase<F>>,
+        early: impl FnOnce(&[F]) -> Option<Vec<Vec<F>>>,
+    ) -> Result<Box<dyn SumcheckKernel<F, Relation = BooleanityAddressPhase<F>>>, KernelError<F>>
+    {
+        let dimensions = inputs.relation.dimensions();
+        Ok(Box::new(OptimizedBooleanityAddressKernel::prepare(
+            witness,
+            &inputs,
+            |families, point, k_chunk| {
+                let early = early(point).filter(|masses| {
+                    masses.len() == dimensions.layout.total()
+                        && masses.iter().all(|mass| mass.len() == k_chunk)
+                });
+                if let Some(masses) = early {
+                    return Ok(masses);
+                }
+                let rows = InstructionCycleRow::shared_for_next_consumer(
+                    session,
+                    witness,
+                    1 << dimensions.log_t,
+                )?;
+                Ok(pushforwards(&rows, point, families, k_chunk, true)?)
+            },
+        )?))
+    }
+}
+
 impl<F: JoltField> PrepareKernel<F, BooleanityAddressPhase<F>> for OptimizedBooleanityAddress {
     fn prepare(
         &self,
@@ -224,16 +259,7 @@ impl<F: JoltField> PrepareKernel<F, BooleanityAddressPhase<F>> for OptimizedBool
         inputs: ProverInputs<'_, F, BooleanityAddressPhase<F>>,
     ) -> Result<Box<dyn SumcheckKernel<F, Relation = BooleanityAddressPhase<F>>>, KernelError<F>>
     {
-        let log_t = inputs.relation.dimensions().log_t;
-        Ok(Box::new(OptimizedBooleanityAddressKernel::prepare(
-            witness,
-            &inputs,
-            |families, point, k_chunk| {
-                let rows =
-                    InstructionCycleRow::shared_for_next_consumer(session, witness, 1 << log_t)?;
-                Ok(pushforwards(&rows, point, families, k_chunk, true)?)
-            },
-        )?))
+        Self::prepare_with_masses(session, witness, inputs, |_| None)
     }
 }
 
@@ -533,6 +559,8 @@ struct BooleanityChunks {
 }
 
 mod bulk;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(crate) mod metal;
 mod streaming;
 
 /// The checked polynomials' address-folded rows: the default family, or the

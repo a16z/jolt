@@ -180,6 +180,32 @@ impl<F: JoltField> RaReductionKernel<F> {
     }
 }
 
+#[cfg(all(feature = "metal", target_os = "macos"))]
+type ReductionKernelBox<F> = Box<dyn SumcheckKernel<F, Relation = RamRaClaimReduction<F>>>;
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+impl OptimizedBackend {
+    /// Validates the geometry and address column before returning a job that builds the tables.
+    pub(crate) fn ram_ra_claim_reduction_later<F: JoltField>(
+        session: &mut ProofSession,
+        witness: &dyn JoltWitnessPlane<F>,
+        inputs: &ProverInputs<'_, F, RamRaClaimReduction<F>>,
+    ) -> Result<
+        impl FnOnce() -> Result<ReductionKernelBox<F>, KernelError<F>> + Send + 'static,
+        KernelError<F>,
+    > {
+        let inputs = ReductionInputs::checked(inputs)?;
+        let addresses = SharedRamAddresses::shared(session, witness, inputs.log_t)?;
+        super::ram_trace::validate_addresses(&addresses, 1usize << inputs.ram_log_k)?;
+        Ok(move || {
+            Ok(Box::new(RaReductionKernel::build(
+                &inputs,
+                RamAccesses::Column(addresses),
+            )) as Box<_>)
+        })
+    }
+}
+
 /// Where the reduction reads each accessing cycle's remapped address.
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 enum RamAccesses {

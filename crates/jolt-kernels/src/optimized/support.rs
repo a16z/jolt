@@ -15,6 +15,8 @@ use jolt_poly::{
 use jolt_sumcheck::SumcheckError;
 #[cfg(feature = "parallel")]
 use jolt_utils::par_collect_windows;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use jolt_utils::par_collect_windows_into;
 use jolt_verifier::stages::relations::{
     ConcreteSumcheck, ConcreteSumcheckChallenges, DerivedIdOf, SumcheckInputPoints,
     SumcheckOutputPoints,
@@ -28,6 +30,11 @@ use jolt_witness::{
 use rayon::prelude::*;
 
 use crate::SumcheckKernelError;
+
+#[cfg(feature = "metal")]
+pub(crate) const fn missing_eval_source<F: JoltField>(kind: &'static str) -> SumcheckError<F> {
+    SumcheckError::MissingEvaluationSource { kind }
+}
 
 /// A kernel's bound-round count against its total — the one home of the
 /// "claims only after every round is bound" invariant.
@@ -139,6 +146,16 @@ pub(crate) fn collect_par_map<B: WitnessBundle, V: Copy + Send>(
     return par_collect_windows(cycles, window);
     #[cfg(not(feature = "parallel"))]
     (0..cycles).map(window).collect()
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(crate) fn collect_par_map_into<B: WitnessBundle, V: Copy + Send>(
+    access: &RandomAccessRows,
+    cycles: usize,
+    out: &mut Vec<V>,
+    pack: impl Fn(B) -> V + Send + Sync,
+) -> Result<(), WitnessError> {
+    par_collect_windows_into(out, cycles, |index| access.window::<B>(index).map(&pack))
 }
 
 /// `jolt_witness::collect_bundles` with a wider streaming chunk and a
@@ -728,6 +745,45 @@ pub(crate) trait GruenRoundMessage<F: JoltField> {
         round: usize,
         q_at_zero: impl FnOnce() -> F,
     ) -> Result<UnivariatePoly<F>, SumcheckError<F>>;
+
+    #[cfg(feature = "metal")]
+    fn checked_cubic_non_vanishing(
+        &self,
+        q_zero: F,
+        q_leading: F,
+        previous_claim: F,
+        round: usize,
+        kind: &'static str,
+    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+        let mut vanishing = false;
+        let poly = self.checked_cubic(q_zero, q_leading, previous_claim, round, || {
+            vanishing = true;
+            F::zero()
+        })?;
+        if vanishing {
+            return Err(SumcheckError::MissingEvaluationSource { kind });
+        }
+        Ok(poly)
+    }
+
+    #[cfg(feature = "metal")]
+    fn checked_toom_non_vanishing(
+        &self,
+        q_evals: &[F],
+        previous_claim: F,
+        round: usize,
+        kind: &'static str,
+    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+        let mut vanishing = false;
+        let poly = self.checked_toom(q_evals, previous_claim, round, || {
+            vanishing = true;
+            F::zero()
+        })?;
+        if vanishing {
+            return Err(SumcheckError::MissingEvaluationSource { kind });
+        }
+        Ok(poly)
+    }
 
     #[cfg(feature = "field-inline")]
     fn checked_linear(
@@ -1319,6 +1375,66 @@ pub(crate) fn drop_on_dedicated_thread<T: Send + 'static>(name: &'static str, va
     }
 }
 
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(crate) enum HeadStartQos {
+    Utility,
+    Default,
+}
+
+/// With `parallel`, the utility-QoS pool uses a third of the current pool's threads (at least one)
+/// to leave capacity for the active stage. The job runs inline if the pool is unavailable.
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(crate) fn run_in_background_pool<T: Send>(job: impl FnOnce() -> T + Send) -> T {
+    run_in_head_start_pool(HeadStartQos::Utility, job)
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(crate) fn run_in_head_start_pool<T: Send>(
+    qos: HeadStartQos,
+    job: impl FnOnce() -> T + Send,
+) -> T {
+    #[cfg(feature = "parallel")]
+    let threads = (rayon::current_num_threads() / 3).max(1);
+    #[cfg(not(feature = "parallel"))]
+    let threads = 1;
+    run_in_head_start_pool_with_threads(threads, qos, job)
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(crate) fn run_in_head_start_pool_with_threads<T: Send>(
+    threads: usize,
+    qos: HeadStartQos,
+    job: impl FnOnce() -> T + Send,
+) -> T {
+    #[cfg(feature = "parallel")]
+    {
+        use libc::qos_class_t::{QOS_CLASS_DEFAULT, QOS_CLASS_UTILITY};
+        use rayon::ThreadPoolBuilder;
+
+        let class = match qos {
+            HeadStartQos::Utility => QOS_CLASS_UTILITY,
+            HeadStartQos::Default => QOS_CLASS_DEFAULT,
+        };
+        let builder = ThreadPoolBuilder::new()
+            .num_threads(threads.max(1))
+            .thread_name(|index| format!("head-start-{index}"))
+            .stack_size(64 << 20)
+            .start_handler(move |_| {
+                // SAFETY: changes the calling thread's own scheduling class.
+                let _ = unsafe { libc::pthread_set_qos_class_self_np(class, 0) };
+            });
+        match builder.build() {
+            Ok(pool) => pool.install(job),
+            Err(_) => job(),
+        }
+    }
+    #[cfg(not(feature = "parallel"))]
+    {
+        let _ = (threads, qos);
+        job()
+    }
+}
+
 pub(crate) struct PrefixCycleWeights<F: JoltField> {
     eq: TensorEqTable<F>,
     prefix: usize,
@@ -1415,7 +1531,7 @@ impl<F: JoltField> PrefixCycleWeights<F> {
     /// and within a single outer equality block, returns `(inner_slice, outer)`
     /// so callers can accumulate `inner_slice[offset]` without multiplying per
     /// cycle and apply `outer` once per merged slot.
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "metal", target_os = "macos")))]
     pub(crate) fn single_outer_slice(&self, start: usize, len: usize) -> Option<(&[F], F)> {
         if len == 0 {
             return None;
@@ -1439,7 +1555,7 @@ impl<F: JoltField> PrefixCycleWeights<F> {
 
     /// Invokes `f(offset, weight)` for each row in `start..start + len`,
     /// hoisting the outer equality factor per inner block.
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "metal", target_os = "macos")))]
     pub(crate) fn for_each_in_range(&self, start: usize, len: usize, mut f: impl FnMut(usize, F)) {
         if len == 0 {
             return;

@@ -994,6 +994,83 @@ mod twin_tests {
         assert_eq!(*stage, format!("{:?}", JoltRelationId::RamValCheck));
     }
 
+    #[test]
+    fn backend_round_error_surfaces_compute_backend_message() {
+        use jolt_verifier::stages::relations::SumcheckInputClaims;
+
+        #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+        struct FailingAlpha(usize);
+
+        impl ProveRounds<Fr, SumcheckKernelError<Fr>> for FailingAlpha {
+            fn num_rounds(&self) -> usize {
+                self.0
+            }
+            fn prove_round(
+                &mut self,
+                _: Option<Fr>,
+                _: usize,
+                _: Fr,
+            ) -> Result<UnivariatePoly<Fr>, SumcheckKernelError<Fr>> {
+                Err(SumcheckKernelError::ComputeBackend {
+                    backend: "metal",
+                    message: "simulated device timeout".to_owned(),
+                })
+            }
+            fn finish_rounds(&mut self, _: Fr) -> Result<(), SumcheckKernelError<Fr>> {
+                Ok(())
+            }
+        }
+        impl SumcheckKernel<Fr> for FailingAlpha {
+            type Relation = ToyAlpha<Fr>;
+            fn output_claims(
+                &mut self,
+                _: &SumcheckInputClaims<Fr, Self::Relation>,
+            ) -> Result<SumcheckOutputClaims<Fr, Self::Relation>, SumcheckKernelError<Fr>>
+            {
+                unreachable!("round failure aborts before claim extraction")
+            }
+        }
+        struct FailingPrepare;
+        impl PrepareKernel<Fr, ToyAlpha<Fr>> for FailingPrepare {
+            fn prepare(
+                &self,
+                _: &mut ProofSession,
+                _: &dyn JoltWitnessPlane<Fr>,
+                i: ProverInputs<'_, Fr, ToyAlpha<Fr>>,
+            ) -> Result<Box<dyn SumcheckKernel<Fr, Relation = ToyAlpha<Fr>>>, KernelError<Fr>>
+            {
+                Ok(Box::new(FailingAlpha(i.relation.rounds())))
+            }
+        }
+
+        let (sumchecks, inputs, mut kernels) = (fixture(false), inputs(false), toy_kernels());
+        kernels.alpha = Box::new(FailingPrepare);
+        let mut session = ProofSession::default();
+        session.park(ParkedToyGamma(DenseKernel::with_sum(
+            sumchecks.gamma.rounds(),
+            inputs.gamma.claimed_sum,
+            19,
+        )));
+        let mut transcript =
+            prover_transcript::<Keccak>(&jolt_transcript::protocol_tag(b"prove-driver-twin"), b"");
+        let challenges = sumchecks.draw_challenges(&mut transcript).unwrap();
+        let error = sumchecks
+            .prove(
+                &mut KernelContext::new(&kernels, NoWitness, session),
+                &mut SequentialRounds,
+                &inputs,
+                &sumchecks.empty_input_points(),
+                &challenges,
+                ClearSumcheckRecorder::<Fr>::new(),
+                &mut transcript,
+            )
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            matches!(error, ProverError::Kernel(KernelError::SumcheckKernel(SumcheckKernelError::ComputeBackend { backend: "metal", ref message })) if message == "simulated device timeout")
+        );
+    }
+
     /// Installs a profile run's process-global subscribers, so this relies on
     /// nextest's process per test. The proof without beta runs first: anything
     /// its `ToyBeta::prepare` span recorded would be listed ahead of gamma.

@@ -7,7 +7,9 @@ use std::time::Duration;
 use bytemuck::NoUninit;
 
 use crate::error::MetalError;
-use crate::runtime::buffer::{BufferAccess, DeviceBuffer};
+use crate::runtime::buffer::{
+    BorrowedReadOnlyBuffer, BufferAccess, BufferUse, DeviceBuffer, PinnedReadOnlyBuffer,
+};
 use crate::runtime::device::Device;
 use crate::runtime::library::Pipeline;
 use crate::runtime::sys::{RawBatchOutcome, RawBuffer, RawCommandBatch};
@@ -27,6 +29,7 @@ pub(crate) enum BindingKind<'a> {
     Buffer {
         buffer: &'a RawBuffer,
         access: &'a BufferAccess,
+        usage: BufferUse,
         element_size: usize,
         device_id: u64,
     },
@@ -34,14 +37,60 @@ pub(crate) enum BindingKind<'a> {
 }
 
 impl<'a> Binding<'a> {
-    /// Binds a whole buffer to a `device T*` argument.
     pub fn buffer<T>(buffer: &'a DeviceBuffer<T>) -> Self {
+        Self::raw(
+            &buffer.sys,
+            &buffer.access,
+            BufferUse::Exclusive,
+            size_of::<T>(),
+            buffer.device_id,
+        )
+    }
+
+    pub fn read_only_buffer<T>(buffer: &'a DeviceBuffer<T>) -> Self {
+        Self::raw(
+            &buffer.sys,
+            &buffer.access,
+            BufferUse::ReadOnly,
+            size_of::<T>(),
+            buffer.device_id,
+        )
+    }
+
+    pub fn read_only_borrowed<T>(buffer: &'a BorrowedReadOnlyBuffer<'_, T>) -> Self {
+        Self::raw(
+            &buffer.sys,
+            &buffer.access,
+            BufferUse::ReadOnly,
+            size_of::<T>(),
+            buffer.device_id,
+        )
+    }
+
+    pub fn read_only_pinned<T>(buffer: &'a PinnedReadOnlyBuffer<T>) -> Self {
+        Self::raw(
+            &buffer.sys,
+            &buffer.access,
+            BufferUse::ReadOnly,
+            size_of::<T>(),
+            buffer.device_id,
+        )
+    }
+
+    fn raw(
+        buffer: &'a RawBuffer,
+        access: &'a BufferAccess,
+        usage: BufferUse,
+        element_size: usize,
+        device_id: u64,
+    ) -> Self {
         Self {
             kind: BindingKind::Buffer {
-                buffer: &buffer.sys,
-                access: &buffer.access,
-                element_size: size_of::<T>(),
-                device_id: buffer.device_id,
+                buffer,
+                access,
+                usage,
+                element_size,
+                device_id,
             },
         }
     }
@@ -82,7 +131,7 @@ pub struct Batch<'a> {
     device_id: u64,
     /// Pipeline of every encoded dispatch, for failure attribution.
     dispatched: Vec<Arc<str>>,
-    bound_buffers: Vec<&'a BufferAccess>,
+    bound_buffers: Vec<(&'a BufferAccess, BufferUse)>,
     /// A backend encoding error can leave a partial dispatch in the command
     /// buffer. Such a batch may only be dropped, never submitted.
     encoding_failed: bool,
@@ -154,11 +203,18 @@ impl<'a> Batch<'a> {
             let size = match binding.kind {
                 BindingKind::Buffer {
                     access,
+                    usage,
                     element_size,
                     device_id,
                     ..
                 } => {
-                    access.require_available("GPU dispatch")?;
+                    access.require_bindable(usage)?;
+                    if usage == BufferUse::ReadOnly && !slot.read_only {
+                        return Err(invalid(format!(
+                            "`{}` is bound read-only, but the kernel can write it",
+                            slot.name
+                        )));
+                    }
                     if device_id != self.device_id {
                         return Err(invalid(format!(
                             "buffer for `{}` belongs to a different device",
@@ -210,13 +266,15 @@ impl<'a> Batch<'a> {
         )?;
         self.encoding_failed = false;
         for binding in bindings {
-            if let BindingKind::Buffer { access, .. } = binding.kind {
-                if !self
+            if let BindingKind::Buffer { access, usage, .. } = binding.kind {
+                match self
                     .bound_buffers
-                    .iter()
-                    .any(|bound| std::ptr::eq(*bound, access))
+                    .iter_mut()
+                    .find(|(bound, _)| std::ptr::eq(*bound, access))
                 {
-                    self.bound_buffers.push(access);
+                    Some((_, bound_use)) if usage == BufferUse::Exclusive => *bound_use = usage,
+                    Some(_) => {}
+                    None => self.bound_buffers.push((access, usage)),
                 }
             }
         }
@@ -266,27 +324,25 @@ impl<'a> Batch<'a> {
 /// Bound buffers remain unavailable if this guard is dropped without an
 /// explicit completion confirmation, including during unwinding.
 struct Submission<'a> {
-    buffers: &'a [&'a BufferAccess],
+    buffers: &'a [(&'a BufferAccess, BufferUse)],
 }
 
 impl<'a> Submission<'a> {
-    fn begin(buffers: &'a [&'a BufferAccess]) -> Result<Self, MetalError> {
-        let mut acquired = Vec::with_capacity(buffers.len());
-        for buffer in buffers {
-            if let Err(error) = buffer.begin_submission() {
-                for acquired_buffer in acquired {
-                    BufferAccess::confirm_completion(acquired_buffer);
+    fn begin(buffers: &'a [(&'a BufferAccess, BufferUse)]) -> Result<Self, MetalError> {
+        for (index, (buffer, usage)) in buffers.iter().enumerate() {
+            if let Err(error) = buffer.begin_submission(*usage) {
+                for (acquired, usage) in buffers.iter().take(index) {
+                    acquired.confirm_completion(*usage);
                 }
                 return Err(error);
             }
-            acquired.push(*buffer);
         }
         Ok(Self { buffers })
     }
 
     fn confirm_completion(self) {
-        for buffer in self.buffers {
-            buffer.confirm_completion();
+        for (buffer, usage) in self.buffers {
+            buffer.confirm_completion(*usage);
         }
     }
 }
@@ -299,7 +355,7 @@ mod tests {
     #[test]
     fn uncertain_submission_keeps_buffers_unavailable() {
         let access = BufferAccess::default();
-        let buffers = [&access];
+        let buffers = [(&access, BufferUse::Exclusive)];
         {
             // Simulate successful submission followed by a failure or unwind
             // before completion can be confirmed.
@@ -324,7 +380,7 @@ mod tests {
     #[test]
     fn confirmed_completion_releases_buffers() {
         let access = BufferAccess::default();
-        let buffers = [&access];
+        let buffers = [(&access, BufferUse::Exclusive)];
         Submission::begin(&buffers).unwrap().confirm_completion();
 
         access.require_available("host read").unwrap();
@@ -333,6 +389,9 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     mod gpu {
+        use std::alloc::Layout;
+        use std::process::Command;
+
         use super::*;
 
         #[test]
@@ -340,7 +399,7 @@ mod tests {
             let device = Device::system_default().unwrap();
             let mut buffer = DeviceBuffer::<u32>::zeroed(&device, 1).unwrap();
             {
-                let buffers = [&buffer.access];
+                let buffers = [(&buffer.access, BufferUse::Exclusive)];
                 let _submission = Submission::begin(&buffers).unwrap();
             }
 
@@ -351,6 +410,88 @@ mod tests {
                 })
             ));
         }
+
+        const ABORT_CHILD_ENV: &str = "JOLT_METAL_TEST_UNCERTAIN_ZERO_COPY_DROP";
+
+        #[test]
+        fn uncertain_submission_aborts_on_zero_copy_buffer_drop() {
+            if let Ok(kind) = std::env::var(ABORT_CHILD_ENV) {
+                let device = Device::system_default().unwrap();
+                let page_size = BorrowedReadOnlyBuffer::<u8>::page_size();
+                let layout = Layout::from_size_align(page_size, page_size).unwrap();
+                // SAFETY: `page_size` is a non-zero power of two.
+                let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+                assert!(!ptr.is_null());
+                if kind == "borrowed" {
+                    // SAFETY: `ptr` points to `page_size` initialized bytes for this scope.
+                    let slice = unsafe { std::slice::from_raw_parts(ptr, page_size) };
+                    // SAFETY: `slice` is page-aligned and backed by `page_size` bytes.
+                    let buf = unsafe {
+                        BorrowedReadOnlyBuffer::from_page_aligned_slice(&device, slice, page_size)
+                            .unwrap()
+                    };
+                    {
+                        let buffers = [(&buf.access, BufferUse::ReadOnly)];
+                        let _submission = Submission::begin(&buffers).unwrap();
+                    }
+                    drop(buf);
+                } else {
+                    assert_eq!(kind, "pinned");
+                    // SAFETY: `ptr` is page-aligned and backed by `page_size` bytes.
+                    let buf = unsafe {
+                        PinnedReadOnlyBuffer::from_page_aligned_raw(
+                            &device, ptr, page_size, page_size,
+                        )
+                        .unwrap()
+                    };
+                    {
+                        let buffers = [(&buf.access, BufferUse::ReadOnly)];
+                        let _submission = Submission::begin(&buffers).unwrap();
+                    }
+                    drop(buf);
+                }
+                // SAFETY: matches `alloc_zeroed(layout)` above.
+                unsafe {
+                    std::alloc::dealloc(ptr, layout);
+                }
+                return;
+            }
+
+            let exe = std::env::current_exe().unwrap();
+            for kind in ["borrowed", "pinned"] {
+                let status = Command::new(&exe)
+                    .arg("--exact")
+                    .arg(
+                        "runtime::batch::tests::gpu::uncertain_submission_aborts_on_zero_copy_buffer_drop",
+                    )
+                    .env(ABORT_CHILD_ENV, kind)
+                    .status()
+                    .unwrap();
+                assert!(
+                    !status.success() && status.code().is_none(),
+                    "dropping poisoned {kind} zero-copy buffer must abort with a signal, got {status}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn read_only_submissions_share_a_buffer_and_exclude_writers() {
+        let access = BufferAccess::default();
+        let read_only = [(&access, BufferUse::ReadOnly)];
+        let exclusive = [(&access, BufferUse::Exclusive)];
+        let first = Submission::begin(&read_only).unwrap();
+        let second = Submission::begin(&read_only).unwrap();
+        assert!(Submission::begin(&exclusive).is_err());
+        assert!(access.require_available("host write").is_err());
+
+        first.confirm_completion();
+        assert!(Submission::begin(&exclusive).is_err());
+        second.confirm_completion();
+        let writer = Submission::begin(&exclusive).unwrap();
+        assert!(Submission::begin(&read_only).is_err());
+        writer.confirm_completion();
+        access.require_available("host write").unwrap();
     }
 
     #[test]
@@ -358,11 +499,14 @@ mod tests {
         let ready = BufferAccess::default();
         let poisoned = BufferAccess::default();
         {
-            let poisoned_buffers = [&poisoned];
+            let poisoned_buffers = [(&poisoned, BufferUse::Exclusive)];
             let _submission = Submission::begin(&poisoned_buffers).unwrap();
         }
 
-        let buffers = [&ready, &poisoned];
+        let buffers = [
+            (&ready, BufferUse::Exclusive),
+            (&poisoned, BufferUse::Exclusive),
+        ];
         assert!(Submission::begin(&buffers).is_err());
 
         ready.require_available("host read").unwrap();

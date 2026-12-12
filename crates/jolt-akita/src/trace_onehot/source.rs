@@ -17,6 +17,42 @@ use super::kernels::{trace_commitment_capability, TraceOneHotColumnCommitOperati
 use super::NO_SELECTED_ROW;
 use crate::AkitaField;
 
+/// 4-plane SoA layout for packed K=16 one-hot rows (`lookup_hi`, `lookup_lo`,
+/// `bytecode`, `ram` with bit 63 marking active RAM access).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PackedK16Layout {
+    pub instruction_cols: usize,
+    pub bytecode_cols: usize,
+    pub ram_cols: usize,
+}
+
+impl PackedK16Layout {
+    pub(super) const fn is_valid(self, num_columns: usize) -> bool {
+        num_columns > 0
+            && self.instruction_cols <= 32
+            && self.bytecode_cols <= 16
+            && self.ram_cols <= 15
+            && self.instruction_cols + self.bytecode_cols + self.ram_cols == num_columns
+    }
+}
+
+/// Zero-copy strided `u64` cycle-row view (`ConstantSuffix` layout: row `i`
+/// reads representative `min(i, num_reps - 1)`).
+#[derive(Clone, Copy, Debug)]
+pub struct PackedCycleRowsView<'a> {
+    pub words: &'a [u64],
+    pub stride_u64: usize,
+    pub lookup_hi_off: usize,
+    pub lookup_lo_off: usize,
+    pub bytecode_off: usize,
+    pub bytecode_mask: u64,
+    pub ram_plus_one_off: usize,
+    pub num_reps: usize,
+    /// If `Some(ptr)` (`== words.as_ptr() as usize`), caller releases the pin via
+    /// `release_pooled_cycle_rows_pin(ptr)` before mutating or freeing `words`.
+    pub pooled_backing_ptr: Option<usize>,
+}
+
 /// Row-major source for the native columns in `OneHotTrace`.
 ///
 /// `fill_row` must overwrite all of `selected_rows`. Byte zero means no committed
@@ -55,11 +91,29 @@ pub trait TraceOneHotRows: Send + Sync + 'static {
         self.fill_committed_digit_zero_masks(row_start, masks);
     }
 
-    /// Fills the masks for consecutive rows, overwriting the entire buffer.
     fn fill_committed_digit_zero_masks(&self, row_start: usize, masks: &mut [u64]) {
         for (row_offset, mask) in masks.iter_mut().enumerate() {
             *mask = self.committed_digit_zero_mask(row_start + row_offset);
         }
+    }
+
+    fn packed_k16_layout(&self) -> Option<PackedK16Layout> {
+        None
+    }
+
+    fn fill_packed_k16_planes(
+        &self,
+        _row_start: usize,
+        _lookup_hi: &mut [u64],
+        _lookup_lo: &mut [u64],
+        _bytecode: &mut [u64],
+        _ram: &mut [u64],
+    ) {
+        unreachable!("fill_packed_k16_planes called without packed_k16_layout")
+    }
+
+    fn packed_cycle_rows(&self) -> Option<PackedCycleRowsView<'_>> {
+        None
     }
 }
 
@@ -78,6 +132,10 @@ pub struct TraceOneHotColumn {
     pub(super) one_hot_k: usize,
     pub(super) column_index: usize,
     pub(super) num_vars: usize,
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) prepare_commit_matrix: bool,
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) verified_matrix_generation: Option<u64>,
 }
 
 impl Debug for TraceOneHotColumn {
@@ -92,6 +150,62 @@ impl Debug for TraceOneHotColumn {
 }
 
 impl TraceOneHotColumn {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(super) fn packed_staging_format(&self, num_columns: usize) -> Option<u32> {
+        if num_columns < size_of::<[u64; 4]>() {
+            return None;
+        }
+        let layout = self
+            .rows
+            .packed_k16_layout()
+            .filter(|l| l.is_valid(num_columns))?;
+        Some(
+            (layout.instruction_cols | (layout.bytecode_cols << 8) | (layout.ram_cols << 16))
+                as u32,
+        )
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(super) fn fill_packed_staging(
+        &self,
+        bytes: &mut [u8],
+        block_rows: usize,
+        row_starts: impl ExactSizeIterator<Item = usize>,
+    ) -> Option<()> {
+        let plane_rows = row_starts.len().checked_mul(block_rows)?;
+        let words: &mut [u64] =
+            bytemuck::try_cast_slice_mut(bytes.get_mut(..plane_rows.checked_mul(32)?)?).ok()?;
+        let (p0, rest) = words.split_at_mut(plane_rows);
+        let (p1, rest) = rest.split_at_mut(plane_rows);
+        let (p2, p3) = rest.split_at_mut(plane_rows);
+        let prefix = self.rows.nonzero_prefix_len();
+        for (block, start) in row_starts.enumerate() {
+            let (base, live) = (
+                block * block_rows,
+                prefix.saturating_sub(start).min(block_rows),
+            );
+            let [s0, s1, s2, s3] = [
+                &mut p0[base..][..block_rows],
+                &mut p1[base..][..block_rows],
+                &mut p2[base..][..block_rows],
+                &mut p3[base..][..block_rows],
+            ];
+            if live != 0 {
+                self.rows.fill_packed_k16_planes(
+                    start,
+                    &mut s0[..live],
+                    &mut s1[..live],
+                    &mut s2[..live],
+                    &mut s3[..live],
+                );
+            }
+            for plane in [s0, s1, s2, s3] {
+                plane[live..].fill(0);
+            }
+        }
+        Some(())
+    }
+
     /// Constructs the ordered native column views.
     ///
     /// `construction_ring_d` is metadata matching the configured Akita
@@ -146,6 +260,10 @@ impl TraceOneHotColumn {
                 one_hot_k,
                 column_index,
                 num_vars: total_field_elems.trailing_zeros() as usize,
+                #[cfg(all(feature = "metal", target_os = "macos"))]
+                prepare_commit_matrix: false,
+                #[cfg(all(feature = "metal", target_os = "macos"))]
+                verified_matrix_generation: None,
             })
             .collect())
     }

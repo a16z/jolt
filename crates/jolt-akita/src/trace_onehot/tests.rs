@@ -5,11 +5,15 @@
 )]
 
 use super::*;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::{ops::Range, sync::Arc};
 
 use akita_algebra::CyclotomicRing;
 use akita_challenges::{Challenges, SparseChallenge};
 use akita_params::{BasisMode, SetupMatrixCapacity, SubringCoefficientPackingGeometry};
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use akita_pcs::custom_source::PageAlignedBuffer;
 use akita_pcs::custom_source::{
     CommitInnerPlan, CpuFoldResponses, DecomposeFoldBatchPlan, OneHotBatchView, OpeningBatchKernel,
     RootOpeningSource, RootPolyShape, SourceCoefficients, SubringCoefficientPackingBatchKernel,
@@ -70,7 +74,7 @@ type TestBackend = CpuBackend<AkitaField, AkitaField>;
 
 /// The kernels under test never read the owned setup; the smallest valid
 /// setup only gives them a backend to hang off.
-fn test_backend() -> TestBackend {
+pub(crate) fn test_backend() -> TestBackend {
     let setup = AkitaProverSetup::<AkitaField>::generate_with_capacity(
         1,
         1,
@@ -424,6 +428,7 @@ fn assert_prefix_kernels_match_materialized<const D: usize>(
     prefix: usize,
     subring: Option<usize>,
 ) {
+    let _metal_disabled = MetalTraceCommitDisabledGuard::acquire();
     const COLUMNS: usize = 3;
     let columns = TraceOneHotColumn::new(
         k,
@@ -657,6 +662,7 @@ fn batch_decompose_error<const D: usize>(
     source: &[TraceOneHotColumn],
     plan: DecomposeFoldBatchPlan<'_>,
 ) -> Option<AkitaError> {
+    let _metal_disabled = MetalTraceCommitDisabledGuard::acquire();
     let sources = source.iter().collect::<Vec<_>>();
     let backend = test_backend();
     <TestBackend as OpeningBatchKernel<
@@ -797,6 +803,7 @@ fn batch_decompose_rejects_noncanonical_chunk_ranges() {
 
 #[test]
 fn small_k256_blocks_commit_like_materialized_onehot() {
+    let _metal_disabled = MetalTraceCommitDisabledGuard::acquire();
     const D: usize = 64;
     const K: usize = 256;
     // The native commitment comparison uses the admitted (20, 29) fixture.
@@ -925,6 +932,7 @@ impl TraceOneHotRows for InvalidSelectorRows {
 
 #[test]
 fn coefficient_packing_rejects_invalid_selector() {
+    let _metal_disabled = MetalTraceCommitDisabledGuard::acquire();
     const D: usize = 64;
     let columns = TraceOneHotColumn::new(16, D, Arc::new(InvalidSelectorRows)).unwrap();
     let source = &columns[0];
@@ -943,6 +951,7 @@ mod trace_reads;
 
 #[test]
 fn ntt_trace_commit_matches_materialized_convolution() {
+    let _metal_disabled = MetalTraceCommitDisabledGuard::acquire();
     const D: usize = 512;
     const K: usize = 16;
     const COLUMNS: usize = 3;
@@ -1141,5 +1150,840 @@ fn limb_ntt_commit_preserves_signed_convolution_across_flushes() {
             let scale = AkitaField::from_u64(positions as u64);
             assert_eq!(actual.coeffs, expected.coeffs.map(|value| value * scale));
         }
+    }
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+static METAL_TRACE_COMMIT_LOCK: RwLock<()> = RwLock::new(());
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+struct MetalTraceCommitDisabledGuard {
+    _lock: RwLockReadGuard<'static, ()>,
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+impl MetalTraceCommitDisabledGuard {
+    fn acquire() -> Self {
+        let lock = METAL_TRACE_COMMIT_LOCK
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        assert!(!super::metal_commit::enabled());
+        Self { _lock: lock }
+    }
+}
+
+#[cfg(not(all(feature = "metal", target_os = "macos")))]
+struct MetalTraceCommitDisabledGuard;
+#[cfg(not(all(feature = "metal", target_os = "macos")))]
+impl MetalTraceCommitDisabledGuard {
+    fn acquire() -> Self {
+        Self
+    }
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+struct MetalTraceCommitGuard {
+    _lock: RwLockWriteGuard<'static, ()>,
+    previous: bool,
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+impl MetalTraceCommitGuard {
+    fn lock() -> Self {
+        Self {
+            _lock: METAL_TRACE_COMMIT_LOCK
+                .write()
+                .unwrap_or_else(PoisonError::into_inner),
+            previous: super::metal_commit::enabled(),
+        }
+    }
+    fn set(&mut self, enabled: bool) {
+        let _ = &mut self._lock;
+        set_metal_pcs(enabled);
+    }
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+impl Drop for MetalTraceCommitGuard {
+    fn drop(&mut self) {
+        set_metal_pcs(self.previous);
+    }
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+fn unpack_k16_row(layout: PackedK16Layout, [hi, lo, bc, ram]: [u64; 4], out: &mut [u8]) {
+    let hi_cols = layout.instruction_cols.saturating_sub(16);
+    let mut col = 0;
+    for (word, count) in [
+        (hi, hi_cols),
+        (lo, layout.instruction_cols - hi_cols),
+        (bc, layout.bytecode_cols),
+    ] {
+        for nib in (0..count).rev() {
+            out[col] = ((word >> (4 * nib)) & 15) as u8;
+            col += 1;
+        }
+    }
+    let ram_active = (ram >> 63) != 0;
+    for nib in (0..layout.ram_cols).rev() {
+        out[col] = if ram_active {
+            ((ram >> (4 * nib)) & 15) as u8
+        } else {
+            0
+        };
+        col += 1;
+    }
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+fn ram_zero_mask(layout: PackedK16Layout, ram_word: u64) -> u64 {
+    if (ram_word >> 63) != 0 && layout.ram_cols > 0 {
+        ((1u64 << layout.ram_cols) - 1) << (layout.instruction_cols + layout.bytecode_cols)
+    } else {
+        0
+    }
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[derive(Debug)]
+pub(super) struct PackedTestRows {
+    layout: PackedK16Layout,
+    prefix_len: usize,
+    planes: [Vec<u64>; 4],
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+impl PackedTestRows {
+    pub(super) fn from_planes(
+        layout: PackedK16Layout,
+        lookup_hi: Vec<u64>,
+        lookup_lo: Vec<u64>,
+        bytecode: Vec<u64>,
+        ram: Vec<u64>,
+        prefix_len: usize,
+    ) -> Self {
+        Self {
+            layout,
+            prefix_len,
+            planes: [lookup_hi, lookup_lo, bytecode, ram],
+        }
+    }
+
+    pub(super) fn new_seeded(
+        layout: PackedK16Layout,
+        rows: usize,
+        prefix_len: usize,
+        mut state: u64,
+    ) -> Self {
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            state
+        };
+        let mut planes = std::array::from_fn(|_| vec![0u64; rows]);
+        let bc_mask = if layout.bytecode_cols == 16 {
+            u64::MAX
+        } else {
+            (1u64 << (4 * layout.bytecode_cols)) - 1
+        };
+        let ram_mask = (1u64 << (4 * layout.ram_cols)) - 1;
+        let [lhi, llo, bc, ram] = &mut planes;
+        for row in 0..prefix_len {
+            let pos = row / 32;
+            if pos % 11 == 3 {
+                continue;
+            }
+            lhi[row] = if pos % 7 == 0 {
+                0
+            } else {
+                next() & 0x0f0f_ffff_00ff_ffff
+            };
+            llo[row] = next();
+            bc[row] = next() & bc_mask;
+            if layout.ram_cols > 0 && next() & 3 != 0 {
+                ram[row] = (if row % 5 == 0 { 0 } else { next() & ram_mask }) | (1u64 << 63);
+            }
+        }
+        Self {
+            layout,
+            prefix_len,
+            planes,
+        }
+    }
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+impl TraceOneHotRows for PackedTestRows {
+    fn num_rows(&self) -> usize {
+        self.planes[0].len()
+    }
+    fn nonzero_prefix_len(&self) -> usize {
+        self.prefix_len
+    }
+    fn num_columns(&self) -> usize {
+        self.layout.instruction_cols + self.layout.bytecode_cols + self.layout.ram_cols
+    }
+    fn fill_row(&self, row: usize, out: &mut [u8]) {
+        unpack_k16_row(
+            self.layout,
+            std::array::from_fn(|i| self.planes[i][row]),
+            out,
+        );
+    }
+    fn committed_digit_zero_mask(&self, row: usize) -> u64 {
+        ram_zero_mask(self.layout, self.planes[3][row])
+    }
+    fn packed_k16_layout(&self) -> Option<PackedK16Layout> {
+        Some(self.layout)
+    }
+    fn fill_packed_k16_planes(
+        &self,
+        row_start: usize,
+        lookup_hi: &mut [u64],
+        lookup_lo: &mut [u64],
+        bytecode: &mut [u64],
+        ram: &mut [u64],
+    ) {
+        let len = lookup_hi.len();
+        for (dst, src) in [lookup_hi, lookup_lo, bytecode, ram]
+            .into_iter()
+            .zip(&self.planes)
+        {
+            dst.copy_from_slice(&src[row_start..row_start + len]);
+        }
+    }
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+struct CycleRowsFixture {
+    layout: PackedK16Layout,
+    aligned: Option<PageAlignedBuffer<u64>>,
+    vec: Vec<u64>,
+    offset: usize,
+    num_reps: usize,
+    num_rows: usize,
+    prefix_len: usize,
+    pooled: bool,
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+impl CycleRowsFixture {
+    const STRIDE: usize = 5;
+    const BC_MASK: u64 = (1u64 << 56) - 1;
+
+    fn words_slice(&self) -> &[u64] {
+        let full = self
+            .aligned
+            .as_ref()
+            .map_or(self.vec.as_slice(), PageAlignedBuffer::as_slice);
+        &full[self.offset..self.offset + self.num_reps * Self::STRIDE]
+    }
+
+    fn row_words(&self, row: usize) -> [u64; 4] {
+        if row >= self.prefix_len {
+            return [0; 4];
+        }
+        let w = self.words_slice();
+        let b = row.min(self.num_reps - 1) * Self::STRIDE;
+        let ram = if w[b + 2] != 0 {
+            ((w[b + 2] - 1) & ((1u64 << 60) - 1)) | (1u64 << 63)
+        } else {
+            0
+        };
+        [w[b + 1], w[b], w[b + 4] & Self::BC_MASK, ram]
+    }
+
+    fn build(
+        layout: PackedK16Layout,
+        num_rows: usize,
+        prefix_len: usize,
+        num_reps: usize,
+        unaligned: bool,
+        dense: bool,
+        pooled: bool,
+    ) -> Arc<Self> {
+        let mut raw = vec![0u64; num_reps * Self::STRIDE];
+        for rep in 0..num_reps {
+            let b = rep * Self::STRIDE;
+            let row = if dense {
+                [
+                    0x5555_5566_5555_5566,
+                    0x5555_5555_5555_5555,
+                    1 + 0x0555_5566_5555_5566,
+                    0xdead_beef_cafe_babe,
+                    (0xffu64 << 56) | 0x0055_5566_5555_5566,
+                ]
+            } else {
+                let x = (rep as u64 + 17).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                [
+                    x,
+                    if rep % 3 == 0 { 0 } else { x.rotate_left(19) },
+                    if rep % 2 == 0 {
+                        0
+                    } else {
+                        1 + ((x >> 12) & ((1u64 << 60) - 1))
+                    },
+                    x ^ 0x5a5a_5a5a_5a5a_5a5a,
+                    (0xabu64 << 56) | (x.rotate_right(7) & Self::BC_MASK),
+                ]
+            };
+            raw[b..b + 5].copy_from_slice(&row);
+        }
+        let (aligned, vec, offset) = if unaligned {
+            let mut padded = vec![0x1111_2222_3333_4444u64; 37 + raw.len() + 53];
+            padded[37..37 + raw.len()].copy_from_slice(&raw);
+            (
+                Some(PageAlignedBuffer::<u64>::from_slice(&padded).unwrap()),
+                Vec::new(),
+                37,
+            )
+        } else {
+            (None, raw, 0)
+        };
+        Arc::new(Self {
+            layout,
+            aligned,
+            vec,
+            offset,
+            num_reps,
+            num_rows,
+            prefix_len,
+            pooled,
+        })
+    }
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+impl TraceOneHotRows for CycleRowsFixture {
+    fn num_rows(&self) -> usize {
+        self.num_rows
+    }
+    fn nonzero_prefix_len(&self) -> usize {
+        self.prefix_len
+    }
+    fn num_columns(&self) -> usize {
+        self.layout.instruction_cols + self.layout.bytecode_cols + self.layout.ram_cols
+    }
+    fn fill_row(&self, row: usize, out: &mut [u8]) {
+        unpack_k16_row(self.layout, self.row_words(row), out);
+    }
+    fn committed_digit_zero_mask(&self, row: usize) -> u64 {
+        ram_zero_mask(self.layout, self.row_words(row)[3])
+    }
+    fn packed_k16_layout(&self) -> Option<PackedK16Layout> {
+        Some(self.layout)
+    }
+    fn fill_packed_k16_planes(
+        &self,
+        row_start: usize,
+        lookup_hi: &mut [u64],
+        lookup_lo: &mut [u64],
+        bytecode: &mut [u64],
+        ram: &mut [u64],
+    ) {
+        for i in 0..lookup_hi.len() {
+            [lookup_hi[i], lookup_lo[i], bytecode[i], ram[i]] = self.row_words(row_start + i);
+        }
+    }
+    fn packed_cycle_rows(&self) -> Option<PackedCycleRowsView<'_>> {
+        let words = self.words_slice();
+        Some(PackedCycleRowsView {
+            words,
+            stride_u64: Self::STRIDE,
+            lookup_hi_off: 1,
+            lookup_lo_off: 0,
+            bytecode_off: 4,
+            bytecode_mask: Self::BC_MASK,
+            ram_plus_one_off: 2,
+            num_reps: self.num_reps,
+            pooled_backing_ptr: self.pooled.then_some(words.as_ptr() as usize),
+        })
+    }
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+fn metal_ntt_commit_matches_cpu_commit() {
+    let mut metal_commit = MetalTraceCommitGuard::lock();
+    const D: usize = 512;
+    const POSITIONS: usize = 512;
+    let layout = PackedK16Layout {
+        instruction_cols: 32,
+        bytecode_cols: 4,
+        ram_cols: 4,
+    };
+    let rows = 2 * POSITIONS * 32;
+    let setup = AkitaProverSetup::<AkitaField>::generate_with_capacity(
+        1,
+        1,
+        SetupMatrixCapacity {
+            num_field_elements: D * POSITIONS,
+        },
+    )
+    .unwrap();
+    let plan = CommitInnerPlan {
+        ring_dimension: D,
+        num_live_blocks: 2,
+        n_a: 1,
+        num_positions_per_block: POSITIONS,
+        num_digits_inner: 1,
+        log_basis_inner: 1,
+    };
+    let cols = TraceOneHotColumn::new(
+        16,
+        D,
+        Arc::new(PackedTestRows::new_seeded(
+            layout,
+            rows,
+            rows - 37,
+            0x51a0_c011,
+        )),
+    )
+    .unwrap();
+    metal_commit.set(false);
+    let expected = commit_columns::<D>(&setup.expanded, &cols[0], plan).unwrap();
+    metal_commit.set(true);
+    let shared = commit_columns::<D>(&setup.expanded, &cols[0], plan).unwrap();
+    metal_commit.set(false);
+    for (a, e) in shared.iter().zip(&expected) {
+        assert_eq!(
+            a.as_ring_slice::<D>().unwrap(),
+            e.as_ring_slice::<D>().unwrap()
+        );
+    }
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+fn metal_packing_compact_multi_segment_matches_cpu() {
+    use super::metal_packing::{Lane as MetalPackingLane, PositionWeights as MetalPositionWeights};
+    use jolt_field::{One, Zero};
+
+    const D: usize = 512;
+    const POSITIONS: usize = 4096;
+    let layout = PackedK16Layout {
+        instruction_cols: 32,
+        bytecode_cols: 4,
+        ram_cols: 4,
+    };
+    let packing_weights: [AkitaField; 8] =
+        std::array::from_fn(|i| AkitaField::from_u64((i + 5) as u64));
+    let rows = POSITIONS * 32;
+    let weights: Vec<_> = (0..POSITIONS)
+        .map(|p| match p % 4 {
+            0 => AkitaField::zero(),
+            1 => AkitaField::one(),
+            2 => AkitaField::from_u128(u128::MAX - 2048 - p as u128),
+            _ => AkitaField::from_u128(
+                ((p as u128).wrapping_mul(0x0001_0003_0007_000b) << 64) | u128::from(u64::MAX),
+            ),
+        })
+        .collect();
+    let source_rows: Arc<dyn TraceOneHotRows> =
+        Arc::new(PackedTestRows::new_seeded(layout, rows, rows, 0x51a0_5ac4));
+    let source = &TraceOneHotColumn::new(16, D, Arc::clone(&source_rows)).unwrap()[0];
+    assert!(source.packed_staging_format(40).is_some());
+    let dev_w = MetalPositionWeights::new(&weights).unwrap().unwrap();
+    let mut lane = MetalPackingLane::new_for_source(POSITIONS, 40, true).unwrap();
+    let actual = lane
+        .pack_into(source, 0..POSITIONS, 0, &dev_w, &packing_weights, D / 8)
+        .unwrap();
+
+    let mut expected = vec![AkitaField::zero(); 40 * (D / 8)];
+    let mut selected = vec![0u8; 40];
+    for row in 0..rows {
+        source_rows.fill_row(row, &mut selected);
+        let mask = source_rows.committed_digit_zero_mask(row);
+        let w = weights[row / 32];
+        for (col, &hot) in selected.iter().enumerate() {
+            if hot != 0 || (mask >> col) & 1 != 0 {
+                let c = (row % 32) * 16 + usize::from(hot);
+                expected[col * (D / 8) + c / 8] += w * packing_weights[c % 8];
+            }
+        }
+    }
+    assert_eq!(actual, expected);
+}
+
+#[cfg(all(feature = "metal", feature = "test-utils", target_os = "macos"))]
+#[test]
+fn coefficient_packing_capacity_refusal_falls_back_to_cpu() {
+    use jolt_metal::runtime::Device;
+
+    const D: usize = 512;
+    const POSITIONS: usize = 256;
+    let layout = PackedK16Layout {
+        instruction_cols: 32,
+        bytecode_cols: 4,
+        ram_cols: 4,
+    };
+    let rows = POSITIONS * (D / 16);
+    let columns = TraceOneHotColumn::new(
+        16,
+        D,
+        Arc::new(PackedTestRows::new_seeded(layout, rows, rows, 0xcafe_0503)),
+    )
+    .unwrap();
+    let source = &columns[0];
+    let prepared = packing_tables::<D>(
+        source.num_vars,
+        RootPolyShape::<AkitaField, D>::num_ring_elems(&source),
+        64,
+    );
+    let plan = SubringCoefficientPackingPlan { tables: &prepared };
+
+    let mut metal_guard = MetalTraceCommitGuard::lock();
+    metal_guard.set(false);
+    let cpu_expected = coefficient_packing_partials_columns::<AkitaField, D>(source, plan).unwrap();
+    metal_guard.set(true);
+    let metal_refused = Device::with_test_allocation_limit(0, || {
+        coefficient_packing_partials_columns::<AkitaField, D>(source, plan)
+    })
+    .expect("capacity refusal must fall back to CPU");
+    assert_eq!(metal_refused, cpu_expected);
+}
+
+#[cfg(all(feature = "metal", feature = "test-utils", target_os = "macos"))]
+#[test]
+fn metal_subring_fold_cycle_rows_s4_matches_cpu_edges_and_refusal() {
+    use std::sync::atomic::Ordering;
+
+    use super::metal_fold::{self, FoldShape, LAST_CYCLE_ROWS_USED_U4};
+    use crate::metal_capacity::POOLED_PIN_TEST_LOCK;
+    use akita_challenges::{SparseChallengeCoefficients, SparseChallengePositions};
+    use jolt_metal::runtime::Device;
+
+    const D: usize = 512;
+    let make_s4 = |num_columns: usize, blocks: usize, dense_all: bool| -> Vec<SparseChallenge> {
+        (0..num_columns * blocks)
+            .map(|idx| {
+                if dense_all {
+                    return SparseChallenge {
+                        positions: (0..(D / 4) as u32).map(|k| k * 4).collect(),
+                        coeffs: (0..(D / 4)).map(|_| 1i8).collect(),
+                    };
+                }
+                let mut positions = SparseChallengePositions::new();
+                let mut coeffs = SparseChallengeCoefficients::new();
+                for k in 0..31u32 {
+                    let pos = ((k * 4 + (idx as u32 * 4)) % D as u32) & !3u32;
+                    if !positions.contains(&pos) {
+                        positions.push(pos);
+                        coeffs.push(if (idx + k as usize).is_multiple_of(2) {
+                            1
+                        } else {
+                            -1
+                        });
+                    }
+                }
+                SparseChallenge { positions, coeffs }
+            })
+            .collect()
+    };
+
+    let mut metal_commit = MetalTraceCommitGuard::lock();
+    let _pin_lock = POOLED_PIN_TEST_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    metal_fold::clear_test_pools();
+
+    for (layout, blocks, block_pos, chunks, prefix, reps, unaligned, dense_all, e2e) in [
+        (
+            PackedK16Layout {
+                instruction_cols: 32,
+                bytecode_cols: 3,
+                ram_cols: 5,
+            },
+            4usize,
+            16usize,
+            2usize,
+            900usize,
+            850usize,
+            true,
+            false,
+            true,
+        ),
+        (
+            PackedK16Layout {
+                instruction_cols: 32,
+                bytecode_cols: 16,
+                ram_cols: 15,
+            },
+            16,
+            8,
+            1,
+            16 * 8 * 32,
+            16 * 8 * 32,
+            false,
+            true,
+            false,
+        ),
+    ] {
+        let num_cols = layout.instruction_cols + layout.bytecode_cols + layout.ram_cols;
+        let rows: Arc<dyn TraceOneHotRows> = CycleRowsFixture::build(
+            layout,
+            blocks * block_pos * 32,
+            prefix,
+            reps,
+            unaligned,
+            dense_all,
+            false,
+        );
+        let source = &TraceOneHotColumn::new(16, D, rows).unwrap()[0];
+        let challenges = make_s4(num_cols, blocks, dense_all);
+        let ranges = akita_params::dyadic_block_ranges(blocks, chunks).unwrap();
+        metal_commit.set(false);
+        let expected = decompose_fold_columns_with_mode::<D>(
+            source,
+            &challenges,
+            &ranges,
+            block_pos,
+            1,
+            DecomposeRotationMode::Auto,
+        )
+        .unwrap();
+
+        let mut out = vec![0x5a5a_5a5a_i32; block_pos * chunks * D];
+        LAST_CYCLE_ROWS_USED_U4.store(false, Ordering::Release);
+        assert!(
+            metal_fold::try_fold_all_cycle_rows_direct(
+                source,
+                &challenges,
+                FoldShape {
+                    blocks,
+                    block_positions: block_pos,
+                    num_chunks: chunks
+                },
+                &mut out,
+            )
+            .unwrap()
+            .is_some()
+                && LAST_CYCLE_ROWS_USED_U4.load(Ordering::Acquire)
+        );
+        for pos in 0..block_pos {
+            for c in 0..chunks {
+                assert_eq!(
+                    &out[(pos * chunks + c) * D..][..D],
+                    &expected[c].centered_coeffs_flat()[pos * D..][..D],
+                );
+            }
+        }
+        if e2e {
+            metal_commit.set(true);
+            let actual = decompose_fold_columns_with_mode::<D>(
+                source,
+                &challenges,
+                &ranges,
+                block_pos,
+                1,
+                DecomposeRotationMode::Auto,
+            )
+            .unwrap();
+            metal_commit.set(false);
+            for (a, e) in actual.iter().zip(&expected) {
+                assert_eq!(a.centered_coeffs_flat(), e.centered_coeffs_flat());
+            }
+        }
+    }
+
+    let layout = PackedK16Layout {
+        instruction_cols: 32,
+        bytecode_cols: 4,
+        ram_cols: 4,
+    };
+    let source = &TraceOneHotColumn::new(
+        16,
+        D,
+        CycleRowsFixture::build(
+            layout,
+            2 * 8 * 32,
+            2 * 8 * 32,
+            2 * 8 * 32,
+            true,
+            false,
+            false,
+        ),
+    )
+    .unwrap()[0];
+    let shape = FoldShape {
+        blocks: 2,
+        block_positions: 8,
+        num_chunks: 1,
+    };
+    let sentinel = vec![0x3333_3333_i32; 8 * D];
+    let mut out = sentinel.clone();
+    let mut non_subring = make_s4(40, 2, false);
+    non_subring[0] = SparseChallenge {
+        positions: [1u32].into_iter().collect(),
+        coeffs: [1i8].into_iter().collect(),
+    };
+    assert!(
+        metal_fold::try_fold_all_cycle_rows_direct(source, &non_subring, shape, &mut out)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(out, sentinel);
+    let ok = make_s4(40, 2, false);
+    metal_fold::clear_test_pools();
+    let refused = Device::with_test_allocation_limit(0, || {
+        metal_fold::try_fold_all_cycle_rows_direct(source, &ok, shape, &mut out)
+    });
+    assert!(refused.unwrap().is_none() && out == sentinel);
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+fn metal_cycle_rows_background_prewire_completes_and_releases_before_drop() {
+    use super::metal_fold;
+    use crate::metal_capacity::POOLED_PIN_TEST_LOCK;
+
+    let _metal_commit = MetalTraceCommitGuard::lock();
+    let _pin_guard = POOLED_PIN_TEST_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let layout = PackedK16Layout {
+        instruction_cols: 16,
+        bytecode_cols: 0,
+        ram_cols: 0,
+    };
+    let rows = CycleRowsFixture::build(layout, 4096, 4096, 4096, false, false, true);
+    let backing_ptr = rows.words_slice().as_ptr() as usize;
+    let columns =
+        TraceOneHotColumn::new(16, 512, Arc::clone(&rows) as Arc<dyn TraceOneHotRows>).unwrap();
+    metal_fold::prewire_cycle_rows_with_min_bytes::<512>(&columns[0], 1);
+    crate::release_pooled_cycle_rows_pin(backing_ptr);
+    drop((columns, rows));
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+fn no_production_akita_metal_kernel_outlines_helpers() {
+    use jolt_metal::runtime::{Device, ShaderLibrary};
+
+    use crate::metal_cyclic_quotient::{
+        library_spec as cyclic_quotient_library_spec,
+        prewire_library_spec as cyclic_prewire_library_spec,
+        LOG_D_RANGE as CYCLIC_QUOTIENT_LOG_D_RANGE,
+    };
+    use crate::metal_matvec::{library_spec as matvec_library_spec, LOG_D_RANGE};
+
+    let device = Device::system_default().expect("Metal device required");
+    let mut specs = vec![
+        (
+            "metal_digit_range".to_owned(),
+            crate::metal_digit_range::library_spec(),
+        ),
+        (
+            "metal_relation_prefix".to_owned(),
+            crate::metal_relation_prefix::library_spec(),
+        ),
+        (
+            "metal_commit".to_owned(),
+            super::metal_commit::library_spec(),
+        ),
+        (
+            "metal_packing[AkitaField]".to_owned(),
+            super::metal_packing::library_spec(),
+        ),
+        (
+            "metal_packing_dense[AkitaField]".to_owned(),
+            crate::metal_packing_dense::library_spec(),
+        ),
+        (
+            "metal_decompose_fold".to_owned(),
+            crate::metal_decompose_fold::library_spec(),
+        ),
+        (
+            "metal_stage3[AkitaField]".to_owned(),
+            crate::metal_stage3::library_spec(),
+        ),
+        (
+            "metal_fold[compact]".to_owned(),
+            super::metal_fold::compact_library_spec(),
+        ),
+        (
+            "metal_cyclic_prewire".to_owned(),
+            cyclic_prewire_library_spec(),
+        ),
+    ];
+    for log_d in LOG_D_RANGE {
+        specs.push((
+            format!("metal_matvec[log_d={log_d}]"),
+            matvec_library_spec(log_d),
+        ));
+    }
+    for log_d in CYCLIC_QUOTIENT_LOG_D_RANGE {
+        specs.push((
+            format!("metal_cyclic_quotient[log_d={log_d}]"),
+            cyclic_quotient_library_spec(log_d),
+        ));
+    }
+    let (mut inspected, mut outlined) = (0usize, Vec::new());
+    for (group, spec) in specs {
+        for (kernel, report) in ShaderLibrary::inspect_binary_archives(&device, &spec)
+            .expect("archive inspection failed")
+        {
+            assert!(
+                report.gpu_objects >= 1,
+                "{group}:{kernel} produced zero GPU text objects"
+            );
+            if !report.outlined_text_functions.is_empty() {
+                outlined.push((format!("{group}:{kernel}"), report.outlined_text_functions));
+            }
+            inspected += 1;
+        }
+    }
+    assert_eq!(inspected, 68, "unexpected Akita Metal pipeline count");
+    assert!(
+        outlined.is_empty(),
+        "Akita Metal outlined helpers: {outlined:?}"
+    );
+}
+
+#[test]
+fn merge_commit_partials_handles_sparse_parts_and_matches_scalar_sum() {
+    use akita_algebra::CyclotomicRing;
+    use jolt_field::Zero;
+
+    const D: usize = 16;
+    const COLS: usize = 11;
+    const BLOCKS: usize = 5;
+    const PARTS: usize = 3;
+    const N_A: usize = 2;
+    let mut partials: Vec<Option<Vec<CyclotomicRing<AkitaField, D>>>> = vec![None; BLOCKS * PARTS];
+    for &(b, p, s) in &[(0, 0, 1u64), (0, 2, 3), (1, 1, 4), (3, 2, 6), (4, 0, 7)] {
+        partials[b * PARTS + p] = Some(
+            (0..COLS * N_A)
+                .map(|idx| {
+                    CyclotomicRing::from_coefficients(std::array::from_fn(|j| {
+                        AkitaField::from_u64(s * 131 + (idx as u64) * 17 + j as u64 + 1)
+                    }))
+                })
+                .collect(),
+        );
+    }
+    let actual =
+        super::commit::merge_commit_partials::<D>(&partials, COLS, BLOCKS, PARTS, N_A).unwrap();
+    assert_eq!(actual.len(), COLS);
+    let bw = N_A * D;
+    for (col, actual_col) in actual.iter().enumerate() {
+        let mut expected = vec![AkitaField::zero(); BLOCKS * bw];
+        for (task, rows) in partials
+            .iter()
+            .enumerate()
+            .filter_map(|(t, p)| Some((t, p.as_deref()?)))
+        {
+            let block = task / PARTS;
+            for a in 0..N_A {
+                for (d, s) in expected[block * bw + a * D..][..D]
+                    .iter_mut()
+                    .zip(rows[col * N_A + a].coefficients())
+                {
+                    *d += *s;
+                }
+            }
+        }
+        assert_eq!(actual_col, &expected);
     }
 }

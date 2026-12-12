@@ -45,6 +45,16 @@ pub struct GruenRoundMut<'state, F: Field> {
 }
 
 impl<F: Field> GruenSplitEqPolynomial<F> {
+    /// Returns the unbound `(inner, outer)` tables for the first low-to-high
+    /// round without building the caches for later binds.
+    pub fn low_to_high_first_round_tables(point: &[F]) -> (Vec<F>, Vec<F>) {
+        let (outer, inner) = Self::table_points(point, BindingOrder::LowToHigh);
+        (
+            EqPolynomial::evals(inner, None),
+            EqPolynomial::evals(outer, None),
+        )
+    }
+
     #[track_caller]
     pub fn new<P: PointLike<Coord = F> + ?Sized>(point: &P, binding_order: BindingOrder) -> Self {
         Self::new_with_scaling(point, binding_order, None)

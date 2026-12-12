@@ -21,12 +21,20 @@ akita = [
 ]
 # Shallow heap visitation of the proof session (profile harness flamegraphs).
 allocative = ["dep:allocative", "jolt-field/allocative", "jolt-poly/allocative"]
+metal = [
+  "akita",
+  "parallel",
+  "dep:metal",
+  "jolt-akita/metal",
+  "jolt-program/page-aligned-trace",
+]
 parallel = [
   "dep:rayon",
   "jolt-poly/parallel",
   "jolt-utils/parallel",
   "jolt-witness/parallel",
 ]
+test-utils = []
 # Compile-time ZK mode: witness commitments finish through the hiding
 # streaming paths. Selected by jolt-prover's `zk` feature.
 zk = []
@@ -64,7 +72,11 @@ tracing.workspace = true
 [target.'cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))'.dependencies]
 libc.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+metal = { workspace = true, optional = true }
+
 [dev-dependencies]
+jolt-akita = { path = "../jolt-akita", features = ["test-utils"] }
 jolt-field = { workspace = true, features = ["bn254"] }
 common = { workspace = true, features = ["std"] }
 jolt-claims = { workspace = true, features = ["test-utils"] }
