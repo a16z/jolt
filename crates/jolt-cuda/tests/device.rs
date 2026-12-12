@@ -5,10 +5,10 @@ mod gpu {
     mod pool;
     mod support;
 
-    use std::sync::Barrier;
-    use std::thread;
-
-    use jolt_cuda::{Context, ContextOptions};
+    use jolt_cuda::{
+        Context, ContextOptions, CudaError, DeviceBuffer, DeviceGang, GangService, Lane,
+        ServiceFactory, WorkerId,
+    };
 
     use support::{device, RawDriver};
 
@@ -37,20 +37,40 @@ mod gpu {
         driver.destroy(outer);
     }
 
-    /// Two threads hold contexts on device 0 at once, as two gang workers on
-    /// one ordinal do.
+    struct Cell(DeviceBuffer<u32>);
+
+    struct Cells;
+
+    impl ServiceFactory for Cells {
+        type Service = Cell;
+
+        fn create(&self, worker: WorkerId, context: &Context) -> Result<Cell, CudaError> {
+            let stream = context.stream(Lane::Transfer);
+            let mut buffer = DeviceBuffer::alloc(stream, 1)?;
+            buffer.copy_in(stream, 0, &[worker.index as u32])?;
+            Ok(Cell(buffer))
+        }
+    }
+
+    impl GangService for Cell {
+        type Request = u32;
+        type Reply = u32;
+
+        fn handle(&mut self, context: &Context, value: u32) -> Result<u32, CudaError> {
+            let stream = context.stream(Lane::Transfer);
+            let mut previous = [0];
+            self.0.copy_out(stream, 0, &mut previous)?;
+            self.0.copy_in(stream, 0, &[value])?;
+            Ok(previous[0])
+        }
+    }
+
     #[test]
-    fn threads_open_their_own_contexts_on_one_device() {
-        let device = device();
-        let both_open = Barrier::new(2);
-        thread::scope(|scope| {
-            for _ in 0..2 {
-                let _worker = scope.spawn(|| {
-                    let context = Context::new(&device, &ContextOptions::default());
-                    let _leader = both_open.wait();
-                    let _context = context.unwrap();
-                });
-            }
-        });
+    fn two_workers_keep_independent_buffers_on_one_device() {
+        let ordinal = device().descriptor().ordinal;
+        let mut gang = DeviceGang::new(&[ordinal, ordinal], &ContextOptions::default()).unwrap();
+        let cells = gang.install(Cells).unwrap();
+        assert_eq!(gang.wave(&cells, vec![7, 5]).unwrap(), [0, 1]);
+        assert_eq!(gang.wave(&cells, vec![9, 3]).unwrap(), [7, 5]);
     }
 }

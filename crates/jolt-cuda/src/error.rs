@@ -1,7 +1,9 @@
 use std::fmt::{Display, Formatter, Result as FmtResult};
+use std::io::Error as IoError;
 
 use thiserror::Error;
 
+use crate::gang::WorkerId;
 use crate::stream::Lane;
 use crate::sys::{
     CUDA_ERROR_COMPAT_NOT_SUPPORTED_ON_DEVICE, CUDA_ERROR_DEVICE_NOT_LICENSED,
@@ -12,8 +14,9 @@ use crate::sys::{
 
 /// What a caller may do after a [`CudaError`].
 ///
-/// The runtime classifies; it never falls back or retries on its own.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Ordered from least to most severe for [`DeviceGang`](crate::DeviceGang)
+/// failure selection. The runtime never falls back or retries on its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ErrorClass {
     /// No usable driver or device. Use a CPU backend.
     Unavailable,
@@ -128,6 +131,33 @@ pub enum CudaError {
     /// upload's contract checks pass.
     #[error("a staged copy could not be waited for, so its staging is abandoned")]
     StagingAbandoned,
+
+    #[error("could not start a CUDA gang worker: {source}")]
+    WorkerSpawn { source: IoError },
+
+    #[error("CUDA gang worker panicked or stopped without replying")]
+    WorkerStopped,
+
+    #[error("CUDA gang already retired after a failure")]
+    GangRetired,
+
+    /// All failures from one startup, installation or request wave. The
+    /// most severe class wins, breaking ties by lowest worker index. Keep
+    /// the others because any one of them can be a sticky driver failure.
+    #[error("{primary}")]
+    Wave {
+        #[source]
+        primary: Box<WorkerFailure>,
+        others: Vec<WorkerFailure>,
+    },
+}
+
+#[derive(Debug, Error)]
+#[error("CUDA gang worker {} (device {}): {source}", worker.index, worker.ordinal)]
+pub struct WorkerFailure {
+    pub worker: WorkerId,
+    #[source]
+    pub source: CudaError,
 }
 
 /// How a call broke the runtime's contract. Each is a bug in the caller,
@@ -154,12 +184,21 @@ pub enum Violation {
     /// `len` elements of `element_bytes` bytes overflow `usize`.
     #[error("{len} elements of {element_bytes} bytes overflow usize")]
     TooLarge { len: usize, element_bytes: usize },
+    #[error("a gang needs 1, 2, 4 or 8 workers, got {workers}")]
+    GangSize { workers: usize },
+    #[error("a wave needs one request per worker, got {requests} for {workers} workers")]
+    WaveSize { requests: usize, workers: usize },
+    #[error("the service is not installed on this gang")]
+    UnknownService,
 }
 
 impl CudaError {
     pub fn class(&self) -> ErrorClass {
         match self {
-            Self::NoDriver { .. }
+            Self::Wave { primary, .. } => primary.source.class(),
+            Self::WorkerStopped | Self::GangRetired => ErrorClass::Fault,
+            Self::WorkerSpawn { .. }
+            | Self::NoDriver { .. }
             | Self::NoDevice { .. }
             | Self::ComputeModeProhibited { .. }
             | Self::NoMemoryPools { .. } => ErrorClass::Unavailable,
