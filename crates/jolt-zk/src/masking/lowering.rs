@@ -856,14 +856,14 @@ pub fn lower_sumcheck<F: Field + 'static, D: ClaimDomain<F, Error = ZkError>>(
             .zip(&round.wire)
             .map(|(pad, &masked)| decode(masked, PadIndex(pad)))
             .collect();
-        let coefficients = match format {
+        claim = match format {
             RoundFormat::Compressed => {
                 let weights = BooleanHypercube
                     .round_sum_coefficients(degree)
                     .map_err(|_| ZkError::InvalidRelation {
                         reason: "round degree has no round-sum weights",
                     })?;
-                omitted_coefficient(domain, &claim, sent, &weights, 1)?
+                evaluate_compressed(domain, &claim, sent, &weights, 1, round.challenge)?
             }
             RoundFormat::EqFactored { equality_point } => {
                 let tau =
@@ -878,7 +878,7 @@ pub fn lower_sumcheck<F: Field + 'static, D: ClaimDomain<F, Error = ZkError>>(
                     .map_err(|_| ZkError::InvalidRelation {
                         reason: "round degree has no round-sum weights",
                     })?;
-                omitted_coefficient(domain, &claim, sent, &weights, 0)?
+                evaluate_compressed(domain, &claim, sent, &weights, 0, round.challenge)?
             }
             RoundFormat::Full(sumcheck_domain) => {
                 let weights = sumcheck_domain
@@ -898,65 +898,48 @@ pub fn lower_sumcheck<F: Field + 'static, D: ClaimDomain<F, Error = ZkError>>(
                         domain.add(&sum, &domain.scale(c, w))
                     });
                 domain.check_zero(domain.add(&sum, &domain.scale(&claim, -F::one())))?;
-                sent
+                let mut power = F::one();
+                let mut value = domain.constant(F::zero());
+                for coefficient in &sent {
+                    value = domain.add(&value, &domain.scale(coefficient, power));
+                    power *= round.challenge;
+                }
+                value
             }
         };
-        let mut power = F::one();
-        claim = domain.constant(F::zero());
-        for coefficient in &coefficients {
-            claim = domain.add(&claim, &domain.scale(coefficient, power));
-            power *= round.challenge;
-        }
     }
     Ok(claim)
 }
 
-/// Rebuilds every coefficient from a wire that omits the one at `omitted`
-/// (`[c0, c2, …]` for 1, `[c1, c2, …]` for 0), solving it from
-/// Σ_j w_j c_j = claim.
-fn omitted_coefficient<F: Field, D: ClaimDomain<F>>(
+/// Both compressed formats omit a coefficient of weight one. Substituting
+/// it into q(r) gives r^k · claim + Σ_{j≠k} (r^j − w_j r^k) c_j, so the
+/// growing affine claim is merged only once per round.
+fn evaluate_compressed<F: Field, D: ClaimDomain<F>>(
     domain: &D,
     claim: &D::Value,
     sent: Vec<D::Value>,
     weights: &[F],
     omitted: usize,
-) -> Result<Vec<D::Value>, ZkError> {
-    if weights.len() != sent.len() + 1 || omitted > sent.len() {
+    challenge: F,
+) -> Result<D::Value, ZkError> {
+    if weights.len() != sent.len() + 1 || weights.get(omitted) != Some(&F::one()) {
         return Err(ZkError::InvalidRelation {
-            reason: "round width differs from its weights",
+            reason: "compressed round requires one omitted coefficient of unit weight",
         });
     }
-    let mut known = domain.constant(F::zero());
-    let mut omitted_weight = None;
+    let factor = (0..omitted).fold(F::one(), |power, _| power * challenge);
+    let mut power = F::one();
     let mut sent = sent.into_iter();
-    let mut coefficients = Vec::with_capacity(weights.len());
+    let mut value = domain.constant(F::zero());
     for (index, &weight) in weights.iter().enumerate() {
-        if index == omitted {
-            omitted_weight = Some(weight);
-            coefficients.push(domain.constant(F::zero()));
-        } else {
+        if index != omitted {
             let coefficient = sent.next().ok_or(ZkError::InvalidRelation {
                 reason: "round width differs from its weights",
             })?;
-            known = domain.add(&known, &domain.scale(&coefficient, weight));
-            coefficients.push(coefficient);
+            let scale = power - weight * factor;
+            value = domain.add(&value, &domain.scale(&coefficient, scale));
         }
+        power *= challenge;
     }
-    let inverse =
-        omitted_weight
-            .and_then(|weight| weight.inverse())
-            .ok_or(ZkError::InvalidRelation {
-                reason: "omitted round weight is zero",
-            })?;
-    let solved = domain.scale(
-        &domain.add(claim, &domain.scale(&known, -F::one())),
-        inverse,
-    );
-    let slot = coefficients
-        .get_mut(omitted)
-        .ok_or(ZkError::InvalidRelation {
-            reason: "round width differs from its weights",
-        })?;
-    *slot = solved;
-    Ok(coefficients)
+    Ok(domain.add(&domain.scale(claim, factor), &value))
 }
