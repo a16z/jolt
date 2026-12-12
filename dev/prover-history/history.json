@@ -2,6 +2,50 @@
   "format_version": 1,
   "runs": [
     {
+      "key": "github-34b89323c97e325a3bb001b15b311576e0c38051-49012577832-1",
+      "source": {
+        "type": "github",
+        "repository": "a16z/jolt",
+        "commit": "34b89323c97e325a3bb001b15b311576e0c38051",
+        "run_head_sha": "74c93fc72dc030e8048193ca1c80ab39035cb44b",
+        "run_id": 49012577832,
+        "run_attempt": 1,
+        "event": "pull_request_target",
+        "workflow": "End-to-end benchmark ingest",
+        "workflow_file": ".github/workflows/e2e-bench-ingest.yml",
+        "url": "https://github.com/a16z/jolt/actions/runs/49012577832/attempts/1",
+        "conclusion": "success",
+        "artifact": {
+          "id": 16632891665,
+          "name": "jolt-e2e-49012577832-1",
+          "digest": "sha256:dc280b818b811c6e85422c8a2bcc52ee341222a59e790ec0da85d338f3d2ab3e"
+        },
+        "plan_run_id": 49011472270,
+        "plan_run_attempt": 1,
+        "plan_artifact_id": 16632830780,
+        "plan_sha256": "8c7399e39c58f73dd053547df009db9879a7157cd6734f52f5b95dd28a65440b",
+        "pr_number": 2583,
+        "base_commit": "74c93fc72dc030e8048193ca1c80ab39035cb44b",
+        "merge_commit": "6a77dde08d3b9d8537cee1c97c1abb7ff20958b4",
+        "harness_revision": "74c93fc72dc030e8048193ca1c80ab39035cb44b",
+        "label_event_id": 39057852881,
+        "label_actor": "0xAndoroid",
+        "commit_index": 0
+      },
+      "started_at": "2026-12-12T18:41:10+00:00",
+      "tier": "pr",
+      "kind": "comparison",
+      "status": "incomplete",
+      "publication_status": "ready",
+      "reason": "the planned target job did not produce a root result",
+      "benchmark_schema": 1,
+      "sha256": "6a83113f262e52a3a5e96734aa2ac584671ddcca29e6aa9dd0c6a772ebafba5b",
+      "push_index": null,
+      "push_index_sha256": null,
+      "publisher_revision": "74c93fc72dc030e8048193ca1c80ab39035cb44b",
+      "raw": "runs/github-34b89323c97e325a3bb001b15b311576e0c38051-49012577832-1.json"
+    },
+    {
       "key": "github-74c93fc72dc030e8048193ca1c80ab39035cb44b-48964814051-1",
       "source": {
         "type": "github",
