@@ -1,6 +1,6 @@
 use std::env;
 use std::fs;
-use std::io;
+use std::io::{Error, Result};
 use std::path::PathBuf;
 
 use jolt_cuda_build::Build;
@@ -40,12 +40,12 @@ macro_rules! driver_table {
 
 include!("src/sys/table.rs");
 
-fn main() -> io::Result<()> {
+fn main() -> Result<()> {
     let include = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("include");
     println!("cargo:include={}", include.display());
     println!("cargo:rerun-if-changed=src/sys/table.rs");
     let driver =
-        PathBuf::from(env::var_os("OUT_DIR").ok_or_else(|| io::Error::other("missing OUT_DIR"))?)
+        PathBuf::from(env::var_os("OUT_DIR").ok_or_else(|| Error::other("missing OUT_DIR"))?)
             .join("driver.cpp");
     let source = declarations();
     if fs::read_to_string(&driver).as_ref().ok() != Some(&source) {

@@ -2,10 +2,10 @@
 pub mod abi;
 
 use std::fs;
-use std::io;
+use std::io::Result;
 use std::path::Path;
 
-fn main() -> io::Result<()> {
+fn main() -> Result<()> {
     fs::write(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/kernels/generated.cuh"),
         abi::header(),

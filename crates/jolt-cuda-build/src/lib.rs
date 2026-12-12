@@ -37,7 +37,8 @@ pub struct Build {
 }
 
 impl Build {
-    /// Name this build for diagnostics. By default compile sources in `cuda/`.
+    /// Name this build for diagnostics and tracking its outputs in OUT_DIR.
+    /// By default compile sources in `cuda/`.
     pub fn new(name: &str) -> Self {
         Self {
             name: name.to_owned(),
@@ -95,6 +96,23 @@ impl Build {
             .map(|entry| entry.map(|e| PathBuf::from(e.file_name())))
             .collect::<Result<Vec<_>>>()?;
         files.sort();
+        // Cargo preserves OUT_DIR. A removed source must break an include_bytes!
+        // of its old fatbin, even on an incremental build.
+        for entry in fs::read_dir(&out)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "fatbin")
+                && !self
+                    .dir
+                    .join(entry.file_name())
+                    .with_extension("cu")
+                    .try_exists()?
+                && fs::read_to_string(path.with_added_extension("cmd"))
+                    .is_ok_and(|stamp| stamp.starts_with(&self.owner()))
+            {
+                fs::remove_file(path)?;
+            }
+        }
         for file in files
             .iter()
             .filter(|p| p.extension().is_some_and(|e| e == "cu"))
@@ -103,6 +121,7 @@ impl Build {
             if let Some(flags) = &flags {
                 self.run(&self.dir.join(file), &fatbin, flags)?;
             } else {
+                fs::write(fatbin.with_added_extension("cmd"), self.owner())?;
                 fs::write(fatbin, [])?;
             }
         }
@@ -110,6 +129,10 @@ impl Build {
             self.run(check, &out.join("driver.o"), &["-c", "-arch=sm_75"])?;
         }
         Ok(())
+    }
+
+    fn owner(&self) -> String {
+        format!("jolt-cuda-build {}\n", self.name)
     }
 
     fn run(&self, source: &Path, output: &Path, flags: &[impl AsRef<OsStr>]) -> Result<()> {
@@ -131,7 +154,7 @@ impl Build {
 
         // Cargo reruns the whole script when any header changes. Reuse a family
         // only if its own prerequisites and compiler invocation are unchanged.
-        let invocation = format!("{command:?}");
+        let invocation = format!("{}{command:?}", self.owner());
         let cached = || {
             if output.metadata().ok()?.len() == 0 || fs::read_to_string(&stamp).ok()? != invocation
             {
@@ -149,7 +172,7 @@ impl Build {
         let deps = if let Some(deps) = cached() {
             deps
         } else {
-            fs::write(&stamp, "")?;
+            fs::write(&stamp, self.owner())?;
             let pending = stamp.with_added_extension("pending");
             fs::write(&pending, invocation)?;
             let status = command.status().map_err(|err| {

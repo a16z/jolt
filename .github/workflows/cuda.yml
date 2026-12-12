@@ -6,6 +6,7 @@ on:
     paths:
       - ".github/workflows/cuda.yml"
       - "crates/jolt-cuda/**"
+      - "crates/jolt-cuda-build/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
@@ -15,6 +16,7 @@ on:
     paths:
       - ".github/workflows/cuda.yml"
       - "crates/jolt-cuda/**"
+      - "crates/jolt-cuda-build/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
@@ -63,9 +65,17 @@ jobs:
       - name: Record the toolkit
         run: nvcc --version
       - name: Lint jolt-cuda with its GPU tests
-        run: cargo clippy --locked -p jolt-cuda --all-targets --features gpu-tests
+        run: cargo clippy --locked -p jolt-cuda-build -p jolt-cuda --all-targets --features gpu-tests
+      - name: Reject an incompatible kernel definition
+        run: |
+          if nvcc -std=c++17 -arch=sm_75 --fatbin crates/jolt-cuda/tests/compile-fail/mismatch.cu -o /tmp/bad.fatbin 2> /tmp/nvcc.log; then
+            echo "::error::nvcc accepted an incompatible definition for empty"
+            exit 1
+          fi
+          cat /tmp/nvcc.log
+          grep -Eq 'error: .*"empty".*linkage' /tmp/nvcc.log
       - name: Run host-only tests
-        run: cargo nextest run --locked -p jolt-cuda --features gpu-tests -E 'not test(/(^|::)gpu::/)' --cargo-quiet
+        run: cargo nextest run --locked -p jolt-cuda-build -p jolt-cuda --features gpu-tests -E 'not test(/(^|::)gpu::/)' --cargo-quiet
       - name: Probe reports no device
         run: |
           set +e
@@ -89,4 +99,4 @@ jobs:
       # A cross check: it compiles every target of the crate for macOS but
       # links nothing, so it needs no macOS runner.
       - name: cargo check --target aarch64-apple-darwin
-        run: cargo check --locked -p jolt-cuda --all-targets --features gpu-tests --target aarch64-apple-darwin
+        run: cargo check --locked -p jolt-cuda --all-targets --target aarch64-apple-darwin

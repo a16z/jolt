@@ -2,9 +2,10 @@ use std::fmt::Debug;
 use std::num::NonZeroUsize;
 use std::thread;
 
+use jolt_cuda::launch::Argument;
 use jolt_cuda::{
-    Context, ContextOptions, CudaError, DeviceBuffer, ErrorClass, Fence, Lane, PinnedBuffer,
-    Staging, TransferTally, Violation,
+    Context, ContextOptions, CudaError, DeviceBuffer, DevicePtr, ErrorClass, Fence, Lane,
+    PinnedBuffer, Staging, TransferTally, Violation,
 };
 
 use super::support::device;
@@ -42,6 +43,7 @@ fn occupy(context: &Context, lane: Lane) -> [DeviceBuffer<u8>; 2] {
     let stream = context.stream(lane);
     let mut first = DeviceBuffer::<u8>::alloc(stream, BUSY_BYTES).unwrap();
     let mut second = DeviceBuffer::<u8>::alloc(stream, BUSY_BYTES).unwrap();
+    first.copy_in(stream, 0, &vec![0; BUSY_BYTES]).unwrap();
     for _ in 0..BUSY_COPIES / 2 {
         second.copy_from(stream, &first).unwrap();
         first.copy_from(stream, &second).unwrap();
@@ -236,13 +238,10 @@ fn drop_after_a_handoff_frees_after_a_queued_read() {
     copy.copy_from(compute, &source).unwrap();
 
     source.hand_to(Lane::Transfer).unwrap();
+    let address = DevicePtr::<u64>::pack(&source, transfer).unwrap();
     drop(source);
     let mut reused = DeviceBuffer::<u64>::alloc(transfer, LEN).unwrap();
-    assert_same(
-        &read(&reused, &context),
-        &first,
-        "the allocation reuses the freed bytes",
-    );
+    assert_eq!(DevicePtr::<u64>::pack(&reused, transfer).unwrap(), address);
     reused.copy_in(transfer, 0, &values(LEN, 8)).unwrap();
     assert_same(&read(&copy, &context), &first, "queued read");
 }

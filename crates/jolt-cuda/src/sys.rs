@@ -12,16 +12,14 @@
 //! `CUdevice_attribute` and `CUmemPool_attribute` are C enums with no
 //! negative enumerator, which GCC and Clang give the type `unsigned int`;
 //! `CUdevice` is `int`; `CUdeviceptr` is `unsigned long long`; `CUcontext`,
-//! `CUstream`, `CUevent` and `CUmemoryPool` point to opaque structs.
+//! `CUstream`, `CUevent`, `CUmemoryPool`, `CUmodule` and `CUfunction`
+//! point to opaque structs.
 //!
-//! The handle types here own what they wrap and keep what it needs alive:
-//! streams, events and pinned memory hold their context. Their safe methods
-//! are the crate's only route to the driver, and each states the condition
-//! that makes it sound. Device memory is opaque to the host, so a device
-//! address never becomes a host reference; host memory the device reads or
-//! writes is either borrowed for a call that returns only after the copy
-//! completes, or pinned memory that tracks the copies that may still read
-//! it ([`memory`], which also says what a failed wait relies on).
+//! Handles keep their context alive. Device addresses never become host
+//! references. [`memory`] orders copies against host access and documents
+//! what a failed wait relies on. For kernels the caller of [`Module::load`]
+//! guarantees the image and ABI, and the caller of the generated launcher
+//! establishes bounds and access lifetimes, including for mapped memory.
 
 #![expect(unsafe_code, reason = "the CUDA driver API is a C interface")]
 
