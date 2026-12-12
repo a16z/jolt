@@ -46,12 +46,12 @@ echo "- GPUs (nvidia-smi): $gpus"
 echo "- nvcc: $nvcc"
 echo "- rustc: $(rustc --version)"
 echo
-echo "#### cuda_probe"
+echo "#### cuda_probe --bandwidth"
 echo
 echo '```'
 # The probe writes its report to stdout; Cargo's diagnostics stay on stderr.
 set +e
-cargo run --quiet -p jolt-cuda --example cuda_probe
+cargo run --quiet -p jolt-cuda --example cuda_probe -- --bandwidth
 probe=$?
 set -e
 echo '```'
