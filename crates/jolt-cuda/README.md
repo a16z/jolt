@@ -33,6 +33,23 @@ driver or a device is unavailable, and 1 on any other error. With
 device, eight times each way, and prints the host-to-device and
 device-to-host rates.
 
+## Worker gangs
+
+`DeviceGang::<Context>::new(&[0, 0], &options)` opens two worker threads,
+each with its own context on device 0. A gang accepts 1, 2, 4 or 8 device
+ordinals. Their positions determine worker order, including when they repeat.
+
+`install` calls a `ServiceFactory` on every worker. The returned handle
+selects those `GangService` instances in subsequent calls to `wave`. A wave
+dispatches one owned request per worker and waits for all replies, returning
+them in worker order. Only one wave can run at a time. A wrong request count
+or another gang's handle fails before dispatch and leaves the gang usable.
+
+A worker error or panic during startup, installation or a wave retires the
+gang. The caller drains the replies and joins the threads. `CudaError::Wave`
+reports the most severe error, breaking ties by the lowest worker index,
+and retains every other worker failure for inspection.
+
 ## Streams and memory
 
 A `Context` creates one stream per `Lane`: `Compute`, at the device's greatest
