@@ -43,7 +43,7 @@ jobs:
           components: clippy
           cache: false
       - name: Install nextest
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: nextest
       # The Linux workspace jobs build only the uninhabited backend; this is

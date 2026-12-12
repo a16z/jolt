@@ -109,12 +109,12 @@ use jolt_claims::{
         RegistersReadWriteChallenge, RegistersReadWritePublic, RegistersValEvaluationPublic,
         SpartanOuterPublic, SpartanShiftChallenge, SpartanShiftPublic,
     },
-    Expr, OutputClaims, Source, SymbolicSumcheck, Term,
+    Expr, FactoredExpr, OutputClaims, Source, SymbolicSumcheck, Term,
 };
 use jolt_crypto::VectorCommitment;
 use jolt_field::JoltField;
 use jolt_lookup_tables::{LookupTableKind, XLEN as RISCV_XLEN};
-use jolt_openings::CommitmentScheme;
+use jolt_openings::VerifierCommitmentScheme;
 use jolt_poly::{
     block_selector_mle_msb,
     lagrange::{centered_lagrange_evals, centered_lagrange_kernel},
@@ -214,7 +214,7 @@ pub fn build<PCS, VC, ZkProof>(
     input: BlindFoldInputs<'_, PCS, VC, ZkProof>,
 ) -> Result<BlindFoldProtocol<PCS::Field, VC::Output>, VerifierError>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
     VC::Output: Clone,
 {
@@ -380,7 +380,7 @@ where
 
 /// Lower one symbolic relation into its `(rounds, input, output)` batch tuple.
 /// Generic over the relation's id family: jolt and field-inline relations both
-/// lower through [`map_expr`] into the composite-id [`VerifierExpr`], so the
+/// use the composite-id [`VerifierExpr`] for BlindFold, so the
 /// hidden claim algebra is single-sourced from each family's symbolic
 /// expressions.
 fn relation_claim<F, S>(relation: &S) -> (usize, VerifierExpr<F>, VerifierExpr<F>)
@@ -394,7 +394,7 @@ where
     (
         relation.rounds(),
         map_expr(relation.input_expression::<F>()),
-        map_expr(relation.output_expression::<F>()),
+        map_output_expr(relation.output_expression::<F>()),
     )
 }
 
@@ -424,17 +424,34 @@ where
             .into_iter()
             .map(|term| Term {
                 coefficient: term.coefficient,
-                factors: term
-                    .factors
-                    .into_iter()
-                    .map(|source| match source {
-                        Source::Opening(id) => Source::Opening(id.into()),
-                        Source::Derived(id) => Source::Derived(id.into()),
-                        Source::Challenge(id) => Source::Derived(id.into()),
-                    })
-                    .collect(),
+                factors: term.factors.into_iter().map(map_source).collect(),
             })
             .collect(),
+    }
+}
+
+// BlindFoldStage stores flat Expr claims, which assert_claim_expr_eq lowers
+// monomial by monomial. Keep the expansion here at that boundary.
+fn map_output_expr<F, O, P, C>(expr: FactoredExpr<F, O, P, C>) -> VerifierExpr<F>
+where
+    F: JoltField,
+    O: Into<ComposedOpeningId>,
+    P: Into<VerifierPublicId>,
+    C: Into<VerifierPublicId>,
+{
+    expr.map_sources(map_source).expand()
+}
+
+fn map_source<O, P, C>(source: Source<O, P, C>) -> Source<ComposedOpeningId, VerifierPublicId>
+where
+    O: Into<ComposedOpeningId>,
+    P: Into<VerifierPublicId>,
+    C: Into<VerifierPublicId>,
+{
+    match source {
+        Source::Opening(id) => Source::Opening(id.into()),
+        Source::Derived(id) => Source::Derived(id.into()),
+        Source::Challenge(id) => Source::Derived(id.into()),
     }
 }
 
@@ -530,7 +547,7 @@ fn formula_dimensions<PCS, VC, ZkProof>(
     input: &BlindFoldInputs<'_, PCS, VC, ZkProof>,
 ) -> Result<JoltFormulaDimensions, VerifierError>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
     crate::stages::build_formula_dimensions(
@@ -552,7 +569,7 @@ fn ram_output_publics<PCS, VC, ZkProof>(
     ram_output_address: &[PCS::Field],
 ) -> Result<(PCS::Field, PCS::Field, PCS::Field), VerifierError>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
     let public_memory = PublicIoMemory::new(&input.checked.public_io).map_err(|error| {
@@ -576,7 +593,7 @@ fn ram_val_check_init<F, PCS, VC, ZkProof>(
 ) -> Result<ram::RamValCheckInit<F>, VerifierError>
 where
     F: JoltField,
-    PCS: CommitmentScheme<Field = F>,
+    PCS: VerifierCommitmentScheme<Field = F>,
     VC: VectorCommitment<Field = F>,
 {
     let r_address = ram_val_check_address(input)?;
@@ -604,7 +621,7 @@ fn ram_val_check_address<PCS, VC, ZkProof>(
     input: &BlindFoldInputs<'_, PCS, VC, ZkProof>,
 ) -> Result<Vec<PCS::Field>, VerifierError>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
     let log_k = crate::num::ilog2(input.checked.ram_K);
@@ -626,7 +643,7 @@ fn advice_selector<PCS, VC, ZkProof>(
     r_address: &[PCS::Field],
 ) -> Result<(PCS::Field, Vec<PCS::Field>), VerifierError>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
     let layout = &input.checked.public_io.memory_layout;
@@ -679,7 +696,7 @@ fn advice_source_point<PCS, VC, ZkProof>(
     kind: JoltAdviceKind,
 ) -> Result<Vec<PCS::Field>, VerifierError>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
     let r_address = ram_val_check_address(input)?;
@@ -691,7 +708,7 @@ fn advice_layout<PCS, VC, ZkProof>(
     kind: JoltAdviceKind,
 ) -> Option<AdviceClaimReductionLayout>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
     input.checked.precommitted.advice(kind).cloned()
@@ -713,7 +730,7 @@ fn add_stage6_publics_and_challenges<PCS, VC, ZkProof>(
     inc_rounds: usize,
 ) -> Result<(), VerifierError>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
     let log_t = crate::num::ilog2(input.checked.trace_length);
@@ -1103,7 +1120,7 @@ fn bytecode_reduction_weights<PCS, VC, ZkProof>(
     layout: &BytecodeClaimReductionLayout,
 ) -> Result<BytecodeReductionWeights<PCS::Field>, VerifierError>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
     let eta = input
@@ -1148,7 +1165,7 @@ fn add_bytecode_reduction_cycle_publics<PCS, VC, ZkProof>(
     layout: &BytecodeClaimReductionLayout,
 ) -> Result<(), VerifierError>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
     if layout.dimensions().has_address_phase() {
@@ -1181,7 +1198,7 @@ fn add_bytecode_reduction_address_publics<PCS, VC, ZkProof>(
     sumcheck_point: &[PCS::Field],
 ) -> Result<(), VerifierError>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
     let cycle_phase_variables = input
@@ -1211,7 +1228,7 @@ fn add_program_image_reduction_cycle_publics<PCS, VC, ZkProof>(
     layout: &ProgramImageClaimReductionLayout,
 ) -> Result<(), VerifierError>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
     if layout.dimensions().has_address_phase() {
@@ -1243,7 +1260,7 @@ fn add_program_image_reduction_address_publics<PCS, VC, ZkProof>(
     sumcheck_point: &[PCS::Field],
 ) -> Result<(), VerifierError>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
     let cycle_phase_variables = input
@@ -1270,7 +1287,7 @@ fn add_advice_cycle_publics<PCS, VC, ZkProof>(
     kind: JoltAdviceKind,
 ) -> Result<(), VerifierError>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
     // The cycle-phase relation references `FinalScale` only when the reduction
@@ -1304,7 +1321,7 @@ fn add_advice_address_publics<PCS, VC, ZkProof>(
     sumcheck_point: &[PCS::Field],
 ) -> Result<(), VerifierError>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
     let source_point = advice_source_point(input, kind)?;
@@ -1329,7 +1346,7 @@ fn stage6_virtualization_points<PCS, VC, ZkProof>(
     dimensions: hamming_weight::HammingWeightClaimReductionDimensions,
 ) -> Result<Vec<Vec<PCS::Field>>, VerifierError>
 where
-    PCS: CommitmentScheme,
+    PCS: VerifierCommitmentScheme,
     VC: VectorCommitment<Field = PCS::Field>,
 {
     let output_points = &input.stage6b.output_points;

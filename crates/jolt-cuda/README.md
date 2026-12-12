@@ -1,0 +1,130 @@
+# jolt-cuda
+
+Prover-only CUDA runtime for Jolt. It loads the CUDA driver API at run time,
+enumerates devices and reads their descriptors, creates contexts owned by one
+thread, and moves data between the host and device memory on ordered streams.
+Design and invariants:
+[`specs/2585-cuda-scaffolding.md`](../../specs/2585-cuda-scaffolding.md).
+
+The crate never enters a verifier dependency graph;
+`scripts/check-gpu-isolation.sh` enforces this in CI. Building it needs no
+CUDA toolkit: the driver's entry points are resolved from `libcuda.so.1` when
+first used, all together, so a missing library or entry point is an
+`Unavailable` error rather than a link failure or a panic. On macOS and
+Windows nothing is loaded and every device query returns `Unavailable`;
+targets without dynamic loading, such as `wasm32`, are not supported.
+
+## Requirements
+
+- Linux with the NVIDIA driver installed, which provides `libcuda.so.1`.
+- A driver of CUDA 11.2 or later, the first to export the stream-ordered
+  memory-pool entry points. An older driver fails to load, with
+  `Unavailable`.
+- A device that supports stream-ordered memory pools
+  (`CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED`); `Context::new` refuses any
+  other with `Unavailable`.
+- No CUDA toolkit, to build or to run.
+
+`cargo run -p jolt-cuda --example cuda_probe` prints each device's descriptor:
+name, compute capability, SM count, memory, PCI address, memory-pool support
+and driver version. It exits 0 when every device opens a context, 2 when the
+driver or a device is unavailable, and 1 on any other error. With
+`--bandwidth` it also copies 256 MiB between page-locked host memory and each
+device, eight times each way, and prints the host-to-device and
+device-to-host rates.
+
+## Streams and memory
+
+A `Context` creates one stream per `Lane`: `Compute`, at the device's greatest
+stream priority, and `Transfer`, at its least. Work on one lane runs in the
+order it was enqueued; nothing orders work on different lanes except a buffer
+handoff.
+
+A `DeviceBuffer<T>` is allocated from the device's stream-ordered memory pool
+on one lane, which owns it:
+
+- Every copy takes a `Stream` and accepts a buffer only on its owning lane's
+  stream of its own context. Any other use fails as a `Fault` and enqueues
+  nothing, so every use of a buffer follows its allocation and every earlier
+  use in stream order.
+- `hand_to(lane)` records a fence on the owning lane, makes the new lane wait
+  for it, and only then moves ownership. If either step fails, the buffer
+  stays where it was.
+- Dropping a buffer frees it on its owning lane, after every use. A free that
+  fails leaks the memory and logs the error; it never panics.
+
+Copies between a buffer and a host slice (`copy_in`, `copy_out`) return once
+they have completed, so a borrowed slice is never touched afterwards. If
+waiting for the copy fails, the call returns the error; that the driver then
+leaves the slice alone is undocumented behaviour the crate relies on. The
+slice may be pageable memory or a `PinnedBuffer`, page-locked host memory that
+the device copies at its DMA rate. `copy_in_staged` copies a pageable slice
+through the two page-locked halves of a `Staging`: while one half's copy runs,
+the host fills the other, waiting first for the copy that last read it. If a
+staged copy can be neither followed by an event nor waited for, the `Staging`
+is abandoned: that upload fails with `StagingAbandoned`, every later upload
+through it fails without enqueueing anything, and dropping it leaks every
+half whose copies it cannot wait for, the one the copy read among them.
+Uploads need `T: NoUninit` and downloads `T: Pod` (`bytemuck`); checked
+readback of field elements, whose bytes may not be canonical, comes with the
+field layer. `copy_from` copies between two buffers on the device.
+
+Each context tallies its completed host copies (`Context::transfers`): count,
+bytes and wall time per direction.
+
+`ContextOptions` holds two settings:
+
+- `pool_release_threshold`: the context allocates from the pool its device
+  has when it is created. If the process left that pool as the driver
+  configures it (the device's default pool, with a release threshold of 0,
+  which returns freed memory to the system at every synchronization),
+  `Context::new` sets the threshold to this value, or to three quarters of
+  device memory when it is `None`. A pool the process selected, or whose
+  threshold it set, is left alone; a selected pool must outlive the context.
+- `debug_poison`: fill every new buffer with `0xA5` bytes, for kernel
+  development. The CI mechanism for uninitialized reads is
+  `compute-sanitizer`'s initcheck.
+
+## Errors
+
+Every failure is a `CudaError`. Driver failures carry the operation (the
+driver's exported symbol, followed by the attribute for
+`cuDeviceGetAttribute` and the pool attributes) and the `CUresult` with the
+driver's name for it.
+`CudaError::class()` says what the caller may do:
+
+| Class | Meaning | Caller may |
+|---|---|---|
+| `Unavailable` | no driver, no device, a device without memory pools, or a device that cannot be used now | use a CPU backend |
+| `Transient` | a refusal that leaves the context usable, such as `CUDA_ERROR_OUT_OF_MEMORY` | fail the proof; prove again on the GPU or the CPU |
+| `Fault` | an illegal address, a launch failure or timeout, an uncorrectable ECC error, a call that broke the runtime's contract (a `Violation`), unusable page-locked memory from the driver, an abandoned `Staging`, or any other status | fail the proof; prove again on the CPU |
+
+The runtime classifies; it never falls back or retries on its own.
+
+## GPU tests
+
+Tests that need a device live in modules named `gpu`, compiled only with the
+`gpu-tests` feature. `-E 'test(/(^|::)gpu::/)'` selects them, and its negation
+selects the host-only tests. Without a usable device a GPU test fails; it
+never passes by returning early.
+
+```bash
+cargo nextest run -p jolt-cuda --features gpu-tests -E 'test(/(^|::)gpu::/)'
+```
+
+Run them with nextest, which gives each test a process of its own: the pool
+tests change device 0's memory pools for the whole process.
+
+## Local report
+
+CI has no GPU runner yet, so a PR that changes this crate's device paths
+carries a report from a machine with an NVIDIA GPU of compute capability 7.5
+or later:
+
+```bash
+scripts/cuda-report.sh
+```
+
+It records the machine, the driver and toolchain versions and the output of
+`cuda_probe --bandwidth`, then runs the GPU tests. The output is Markdown;
+paste it into the PR description.

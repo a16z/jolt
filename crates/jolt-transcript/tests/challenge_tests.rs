@@ -1,19 +1,33 @@
 #![cfg(all(
     feature = "transcript-keccak",
-    any(feature = "solinas", feature = "bn254", feature = "binary")
+    any(
+        feature = "solinas",
+        feature = "bn254",
+        feature = "bls12-381",
+        feature = "binary"
+    )
 ))]
 #![expect(clippy::unwrap_used, reason = "tests")]
 
 use jolt_field::CanonicalBytes;
+#[cfg(any(
+    feature = "solinas",
+    all(feature = "bn254", feature = "transcript-blake2b")
+))]
+use jolt_transcript::Transcript;
+#[cfg(any(feature = "bn254", feature = "binary", feature = "bls12-381"))]
+use jolt_transcript::MAX_CHALLENGE_BYTES;
 use jolt_transcript::{
     protocol_tag, prover_transcript, verifier_transcript, BytesMsg, ChallengeCodec,
-    FieldTranscript, ProverTranscript, Transcript, MAX_CHALLENGE_BYTES,
+    FieldTranscript, ProverTranscript,
 };
 use spongefish::instantiations::Keccak;
 #[cfg(feature = "solinas")]
 use spongefish::Encoding;
 use std::fmt::{Debug, Write};
 
+#[cfg(feature = "bls12-381")]
+use jolt_field::{Bls12381Fq, Bls12381Fr};
 #[cfg(feature = "solinas")]
 use jolt_field::{
     Ext2, ExtField, FpExt4, FpExt8, Prime128Offset275, Prime128Offset6A23801F, Prime24Offset3,
@@ -591,4 +605,43 @@ fn append_rejects_a_sub_word_encoding() {
     use jolt_field::Ring;
     let mut transcript = prover_transcript::<Keccak>(&SESSION, &INSTANCE);
     transcript.append(&Prime32Offset99::from_u64(77));
+}
+
+#[cfg(feature = "bls12-381")]
+#[test]
+fn bls12_381_round_trip() {
+    use jolt_field::CanonicalEncoding;
+
+    fn check<F: ChallengeCodec + CanonicalEncoding>(width: usize) {
+        round_trip::<F>();
+        let longest = MAX_CHALLENGE_BYTES / width;
+        assert_eq!(width % 8, 0);
+        assert!(8 * width as u32 >= F::MODULUS_BITS + 159 + longest.next_power_of_two().ilog2());
+        assert_eq!(F::challenge_bytes(longest), Some(longest * width));
+        assert!(F::challenge_bytes(longest + 1).unwrap() > MAX_CHALLENGE_BYTES);
+        assert_eq!(F::challenge_bytes(usize::MAX), None);
+        assert!(F::decode_challenge(&vec![0; width - 1]).is_none());
+        assert!(F::decode_challenge(&vec![0; width + 1]).is_none());
+    }
+    check::<Bls12381Fr>(56);
+    check::<Bls12381Fq>(72);
+}
+
+#[cfg_attr(
+    feature = "keccak256-digests",
+    ignore = "pinned for SHA3-256 digests; keccak256-digests changes the session identifier"
+)]
+#[cfg(feature = "bls12-381")]
+#[test]
+fn bls12_381_known_answers() {
+    known_answer::<Bls12381Fr>(
+        1,
+        "764363b079be3e179af16ba6490a6e1a782a1ffb7107c8ea2eff5aa3d8d3153c",
+        "6f0832afec310e0b705df269fea7021a",
+    );
+    known_answer::<Bls12381Fq>(
+        1,
+        "e2c18e9364abbe52ef8b41f0a8126b9c6afae5fb3ffaf70e31458d30f85011f20dfa19b71e3bcf73dea213473cc40b05",
+        "301b510ce1f141c953d3aed27fb138fe",
+    );
 }

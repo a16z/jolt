@@ -72,7 +72,7 @@ pub use jolt_dory::DoryScheme as PCS;
 #[cfg(feature = "host")]
 pub use jolt_field::{Fr as F, JoltField};
 #[cfg(feature = "host")]
-pub use jolt_openings::CommitmentScheme;
+pub use jolt_openings::{CommitmentScheme, VerifierCommitmentScheme};
 #[cfg(feature = "host")]
 pub use jolt_program::preprocess::JoltProgramPreprocessing;
 #[cfg(feature = "host")]

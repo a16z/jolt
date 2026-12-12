@@ -1,0 +1,264 @@
+use std::fmt::{Display, Formatter, Result as FmtResult};
+
+use thiserror::Error;
+
+use crate::stream::Lane;
+use crate::sys::{
+    CUDA_ERROR_COMPAT_NOT_SUPPORTED_ON_DEVICE, CUDA_ERROR_DEVICE_NOT_LICENSED,
+    CUDA_ERROR_DEVICE_UNAVAILABLE, CUDA_ERROR_INVALID_DEVICE, CUDA_ERROR_NO_DEVICE,
+    CUDA_ERROR_OUT_OF_MEMORY, CUDA_ERROR_STUB_LIBRARY, CUDA_ERROR_SYSTEM_DRIVER_MISMATCH,
+    CUDA_ERROR_SYSTEM_NOT_READY,
+};
+
+/// What a caller may do after a [`CudaError`].
+///
+/// The runtime classifies; it never falls back or retries on its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorClass {
+    /// No usable driver or device. Use a CPU backend.
+    Unavailable,
+    /// The driver refused a request for a reason outside the work itself,
+    /// such as device memory another process took, and the context stays
+    /// usable. Fail the proof; it may be proved again on the GPU or the CPU.
+    Transient,
+    /// The device or the work failed: an illegal or misaligned address, a
+    /// launch failure or timeout, an uncorrectable ECC error, a call that
+    /// broke the runtime's contract, page-locked memory the driver returned
+    /// unusable, a staging a failed wait abandoned, or any status this crate
+    /// does not single out. Fail the proof, and never retry it on the device
+    /// silently; it may be proved again on the CPU.
+    Fault,
+}
+
+/// A `CUresult` other than `CUDA_SUCCESS`, with the driver's name and
+/// description of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DriverStatus {
+    pub code: u32,
+    /// From `cuGetErrorName`, e.g. `CUDA_ERROR_OUT_OF_MEMORY`; `None` when the
+    /// driver does not know the code.
+    pub name: Option<&'static str>,
+    /// From `cuGetErrorString`.
+    pub description: Option<&'static str>,
+}
+
+impl DriverStatus {
+    pub fn class(&self) -> ErrorClass {
+        match self.code {
+            CUDA_ERROR_STUB_LIBRARY
+            | CUDA_ERROR_DEVICE_UNAVAILABLE
+            | CUDA_ERROR_NO_DEVICE
+            | CUDA_ERROR_INVALID_DEVICE
+            | CUDA_ERROR_DEVICE_NOT_LICENSED
+            | CUDA_ERROR_SYSTEM_NOT_READY
+            | CUDA_ERROR_SYSTEM_DRIVER_MISMATCH
+            | CUDA_ERROR_COMPAT_NOT_SUPPORTED_ON_DEVICE => ErrorClass::Unavailable,
+            CUDA_ERROR_OUT_OF_MEMORY => ErrorClass::Transient,
+            _ => ErrorClass::Fault,
+        }
+    }
+}
+
+impl Display for DriverStatus {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        match (self.name, self.description) {
+            (Some(name), Some(description)) => write!(f, "{name} ({}): {description}", self.code),
+            (Some(name), None) => write!(f, "{name} ({})", self.code),
+            (None, _) => write!(f, "CUresult {}", self.code),
+        }
+    }
+}
+
+/// A failure of the CUDA runtime. Every variant has an [`ErrorClass`].
+#[derive(Debug, Error)]
+pub enum CudaError {
+    /// Not Linux, or `libcuda.so.1` or one of the driver entry points this
+    /// crate uses is missing.
+    #[error("CUDA driver unavailable: {reason}")]
+    NoDriver { reason: String },
+
+    /// `cuInit` failed. It can report an error left by earlier asynchronous
+    /// work in the process, so the status decides the class. The next call
+    /// that needs the driver calls `cuInit` again.
+    #[error("cuInit failed: {status}")]
+    Init { status: DriverStatus },
+
+    #[error("no CUDA device has ordinal {ordinal}; the driver reports {count}")]
+    NoDevice { ordinal: u32, count: u32 },
+
+    /// `cuCtxCreate_v2` failed with `status` on a device whose compute mode
+    /// is `CU_COMPUTEMODE_PROHIBITED`, so no context can be created on it.
+    #[error(
+        "cuCtxCreate_v2 failed: {status}; CUDA device {ordinal} is in compute-prohibited mode"
+    )]
+    ComputeModeProhibited { ordinal: u32, status: DriverStatus },
+
+    /// A driver call failed. `operation` is the call's exported symbol,
+    /// followed by the attribute for `cuDeviceGetAttribute` and the pool
+    /// attributes.
+    #[error("{operation} failed: {status}")]
+    Driver {
+        operation: &'static str,
+        status: DriverStatus,
+    },
+
+    /// The device cannot allocate from stream-ordered memory pools
+    /// (`CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED` is 0), which every
+    /// [`DeviceBuffer`](crate::DeviceBuffer) needs.
+    #[error("CUDA device {ordinal} does not support stream-ordered memory pools")]
+    NoMemoryPools { ordinal: u32 },
+
+    /// A call broke the runtime's contract, and enqueued nothing.
+    #[error("{operation}: {violation}")]
+    Contract {
+        operation: &'static str,
+        violation: Violation,
+    },
+
+    /// `cuMemHostAlloc` succeeded but returned a null pointer or one not
+    /// aligned for the element type.
+    #[error("cuMemHostAlloc returned address {address:#x}, which is null or not aligned to {align} bytes")]
+    UnusablePinnedMemory { address: usize, align: usize },
+
+    /// A staged copy may have been enqueued, but neither an event after it
+    /// nor waiting for its lane could order it, so the device may still read
+    /// the half of the [`Staging`](crate::Staging) it copies from. That half
+    /// is never written or freed again, and every later upload through the
+    /// staging fails without enqueueing anything: with this error once the
+    /// upload's contract checks pass.
+    #[error("a staged copy could not be waited for, so its staging is abandoned")]
+    StagingAbandoned,
+}
+
+/// How a call broke the runtime's contract. Each is a bug in the caller,
+/// classed [`ErrorClass::Fault`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+pub enum Violation {
+    /// A buffer was used on a lane other than the one that owns it.
+    #[error("the buffer belongs to the {owner:?} lane, not the {lane:?} lane")]
+    WrongLane { owner: Lane, lane: Lane },
+    /// A buffer or staging was used with a stream of another context.
+    #[error("the buffer or staging belongs to another context")]
+    OtherContext,
+    /// Bytes `[offset, offset + len)` do not lie inside a buffer of
+    /// `capacity` bytes.
+    #[error("bytes {offset}..{offset} + {len} lie outside a {capacity}-byte buffer")]
+    OutOfBounds {
+        offset: usize,
+        len: usize,
+        capacity: usize,
+    },
+    /// A copy between buffers of different lengths, in elements.
+    #[error("the source holds {from} elements and the destination {to}")]
+    LengthMismatch { from: usize, to: usize },
+    /// `len` elements of `element_bytes` bytes overflow `usize`.
+    #[error("{len} elements of {element_bytes} bytes overflow usize")]
+    TooLarge { len: usize, element_bytes: usize },
+}
+
+impl CudaError {
+    pub fn class(&self) -> ErrorClass {
+        match self {
+            Self::NoDriver { .. }
+            | Self::NoDevice { .. }
+            | Self::ComputeModeProhibited { .. }
+            | Self::NoMemoryPools { .. } => ErrorClass::Unavailable,
+            Self::Init { status } | Self::Driver { status, .. } => status.class(),
+            Self::Contract { .. } | Self::UnusablePinnedMemory { .. } | Self::StagingAbandoned => {
+                ErrorClass::Fault
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Codes and names from `cuda.h` (CUDA 12.8), with the class the error
+    /// model in `specs/2585-cuda-scaffolding.md` gives each, whether `cuInit`
+    /// or a later call returns it.
+    #[test]
+    fn driver_statuses_have_the_specified_class() {
+        let header = [
+            ("CUDA_ERROR_STUB_LIBRARY", 34, ErrorClass::Unavailable),
+            ("CUDA_ERROR_DEVICE_UNAVAILABLE", 46, ErrorClass::Unavailable),
+            ("CUDA_ERROR_NO_DEVICE", 100, ErrorClass::Unavailable),
+            ("CUDA_ERROR_INVALID_DEVICE", 101, ErrorClass::Unavailable),
+            (
+                "CUDA_ERROR_DEVICE_NOT_LICENSED",
+                102,
+                ErrorClass::Unavailable,
+            ),
+            ("CUDA_ERROR_SYSTEM_NOT_READY", 802, ErrorClass::Unavailable),
+            (
+                "CUDA_ERROR_SYSTEM_DRIVER_MISMATCH",
+                803,
+                ErrorClass::Unavailable,
+            ),
+            (
+                "CUDA_ERROR_COMPAT_NOT_SUPPORTED_ON_DEVICE",
+                804,
+                ErrorClass::Unavailable,
+            ),
+            ("CUDA_ERROR_OUT_OF_MEMORY", 2, ErrorClass::Transient),
+            ("CUDA_ERROR_INVALID_VALUE", 1, ErrorClass::Fault),
+            ("CUDA_ERROR_NOT_INITIALIZED", 3, ErrorClass::Fault),
+            ("CUDA_ERROR_ECC_UNCORRECTABLE", 214, ErrorClass::Fault),
+            ("CUDA_ERROR_INVALID_CONTEXT", 201, ErrorClass::Fault),
+            ("CUDA_ERROR_ILLEGAL_ADDRESS", 700, ErrorClass::Fault),
+            ("CUDA_ERROR_LAUNCH_TIMEOUT", 702, ErrorClass::Fault),
+            ("CUDA_ERROR_MISALIGNED_ADDRESS", 716, ErrorClass::Fault),
+            ("CUDA_ERROR_LAUNCH_FAILED", 719, ErrorClass::Fault),
+            ("CUDA_ERROR_UNKNOWN", 999, ErrorClass::Fault),
+        ];
+        for (name, code, class) in header {
+            let status = DriverStatus {
+                code,
+                name: None,
+                description: None,
+            };
+            let init = CudaError::Init { status };
+            let call = CudaError::Driver {
+                operation: "cuCtxCreate_v2",
+                status,
+            };
+            assert_eq!(init.class(), class, "cuInit: {name} ({code})");
+            assert_eq!(call.class(), class, "call: {name} ({code})");
+        }
+    }
+
+    /// A device without memory pools cannot be used, and a broken contract,
+    /// unusable pinned memory or an abandoned staging is a fault, as the
+    /// README's Errors table gives them.
+    #[test]
+    fn runtime_errors_have_the_specified_class() {
+        let errors = [
+            (
+                CudaError::NoMemoryPools { ordinal: 0 },
+                ErrorClass::Unavailable,
+            ),
+            (
+                CudaError::Contract {
+                    operation: "DeviceBuffer::copy_in",
+                    violation: Violation::WrongLane {
+                        owner: Lane::Compute,
+                        lane: Lane::Transfer,
+                    },
+                },
+                ErrorClass::Fault,
+            ),
+            (
+                CudaError::UnusablePinnedMemory {
+                    address: 0,
+                    align: 8,
+                },
+                ErrorClass::Fault,
+            ),
+            (CudaError::StagingAbandoned, ErrorClass::Fault),
+        ];
+        for (error, class) in errors {
+            assert_eq!(error.class(), class, "{error}");
+        }
+    }
+}

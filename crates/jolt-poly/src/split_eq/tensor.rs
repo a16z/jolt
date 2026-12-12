@@ -1,3 +1,4 @@
+use super::build_factors;
 use crate::eq::alloc::{check_layout, domain_len, EqAlloc, EqTableError, Global, TableInit};
 use jolt_field::{Accumulator, Field, WithAccumulator};
 #[cfg(feature = "parallel")]
@@ -87,15 +88,11 @@ impl<F: Field> TensorEqTable<F> {
         scale: F,
         policy: A,
     ) -> Result<Self, A::Error> {
-        #[cfg(feature = "parallel")]
-        let (e_out, e_in) = rayon::join(
+        let (e_out, e_in) = build_factors(
+            out_point.num_vars(),
+            in_point.num_vars(),
             || Self::allocate_factor(&out_point, Some(scale), policy),
             || Self::allocate_factor(&in_point, None, policy),
-        );
-        #[cfg(not(feature = "parallel"))]
-        let (e_out, e_in) = (
-            Self::allocate_factor(&out_point, Some(scale), policy),
-            Self::allocate_factor(&in_point, None, policy),
         );
         Ok(Self {
             e_out: e_out?,

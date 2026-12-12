@@ -56,7 +56,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install taplo
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: taplo-cli
       - name: taplo fmt --check
@@ -100,13 +100,15 @@ jobs:
           shared-key: field-stack
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install nextest
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: nextest
       - name: Require one jolt-algebra and one jolt-field identity (no akita-field)
         run: scripts/check-shared-field-identity.sh
       - name: Keep Metal out of the verifier
         run: scripts/check-metal-isolation.sh
+      - name: Keep CUDA out of the verifier
+        run: scripts/check-gpu-isolation.sh
       - name: Check no backend
         run: cargo check -p jolt-algebra --no-default-features
       - name: Check BN254 backend
@@ -116,7 +118,9 @@ jobs:
       - name: Test parallel Solinas backend and device byte views
         run: cargo nextest run -p jolt-algebra --no-default-features --features solinas,parallel,bytemuck --cargo-quiet
       - name: Check combined backends
-        run: cargo check -p jolt-algebra --no-default-features --features bn254,solinas
+        run: cargo check -p jolt-algebra --no-default-features --features bn254,bls12-381,solinas
+      - name: Test BLS12-381 backend
+        run: cargo nextest run -p jolt-algebra --no-default-features --features bls12-381 --cargo-quiet
 
   clippy:
     runs-on: ubuntu-latest
@@ -136,10 +140,20 @@ jobs:
         run: cargo clippy --all --all-targets --features allocative,host,zk
       - name: cargo clippy --no-default-features
         run: cargo clippy --all --all-targets --no-default-features
+      # The `gpu` test modules compile only with `gpu-tests`. Move this step to
+      # cuda.yml when that feature starts running nvcc.
+      - name: cargo clippy -p jolt-cuda --features gpu-tests
+        run: cargo clippy -p jolt-cuda --all-targets --features gpu-tests
       # jolt-transcript's field codecs and sponge backends sit behind features
       # that no workspace consumer enables together, so lint them all here.
       - name: cargo clippy -p jolt-transcript --all-features
         run: cargo clippy -p jolt-transcript --all-targets --all-features
+      # No workspace consumer enables jolt-dory's BLS12-381 instance, so lint it
+      # next to BN254 and on its own (the build without ark-bn254).
+      - name: cargo clippy -p jolt-dory --features bls12-381
+        run: |
+          cargo clippy -p jolt-dory --all-targets --features bls12-381
+          cargo clippy -p jolt-dory --all-targets --no-default-features --features bls12-381,parallel
       # --all-features also selects Keccak-256 digests and every sponge; lint the
       # default sponge with the nonce search on its own.
       - name: cargo clippy -p jolt-transcript --features bn254,solinas,binary,prover-grinding
@@ -150,6 +164,10 @@ jobs:
       # library without the dev-dependency on jolt-prover.
       - name: cargo clippy verifier-only sumcheck and BlindFold
         run: cargo clippy -p jolt-sumcheck -p jolt-zk --all-targets
+      # jolt-zk's `test-support` (uncommitted pads for other crates' tests of
+      # the masked channel) is enabled by no workspace crate.
+      - name: cargo clippy -p jolt-zk --features test-support
+        run: cargo clippy -p jolt-zk --all-targets --features test-support
       - name: cargo clippy -p jolt-verifier --lib
         run: cargo clippy -p jolt-verifier --lib
       - name: Check the verifier graph leaves out the prover's grinding
@@ -159,6 +177,26 @@ jobs:
             echo "jolt-verifier enables the prover's proof-of-work search" >&2
             exit 1
           fi
+      - name: Lint the isolated Akita verifier
+        run: |
+          cargo clippy -p jolt-akita-verifier --lib
+          cargo clippy -p jolt-akita-verifier --lib --no-default-features
+      - name: Check the Akita verifier graph excludes prover dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          forbidden='^(akita-(prover|planner|pcs|setup|constant-time)|prover-entropy|prover-grinding|yolocrypto|getrandom) v|feature "(prover-entropy|prover-grinding|yolocrypto)"'
+          for mode in default no-default; do
+            args=()
+            if [[ "$mode" == no-default ]]; then
+              args+=(--no-default-features)
+            fi
+            tree=$(cargo tree -p jolt-akita-verifier "${args[@]}" -e normal,features --prefix none)
+            if grep -E "$forbidden" <<<"$tree"; then
+              echo "jolt-akita-verifier pulls in prover dependencies ($mode features)" >&2
+              exit 1
+            fi
+          done
       # jolt-poly's and jolt-sumcheck's binary features gate the F8 sumcheck
       # domain. No workspace crate enables them, so build them explicitly.
       - name: cargo clippy -p jolt-poly -p jolt-sumcheck --features binary
@@ -262,6 +300,12 @@ jobs:
           --features host,field-inline
           --
           -D warnings
+      # No workspace crate enables jolt-crypto's bls12-381 feature, so the
+      # workspace-wide invocations above never build the BLS12-381 code.
+      - name: cargo clippy -p jolt-crypto --features bls12-381
+        run: cargo clippy -p jolt-crypto --all-targets --features bls12-381 -- -D warnings
+      - name: cargo clippy -p jolt-crypto --no-default-features --features bls12-381
+        run: cargo clippy -p jolt-crypto --all-targets --no-default-features --features bls12-381 -- -D warnings
 
   machete:
     runs-on: ubuntu-latest
@@ -326,7 +370,7 @@ jobs:
       - name: Build and install jolt CLI
         run: cargo install --path . --locked --force --profile ci --target-dir target
       - name: Install nextest
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: nextest
       - name: Run jolt-prover tests
@@ -382,7 +426,7 @@ jobs:
           save-if: false
           cache-directories: ~/.cache/dory
       - name: Install nextest
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: nextest
       # Guest ELFs link ZeroOS, so building them needs its musl toolchain.
@@ -436,7 +480,7 @@ jobs:
       - name: Build and install jolt CLI
         run: cargo install --path . --locked --force --profile ci --target-dir target
       - name: Install nextest
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: nextest
       - name: Run jolt-prover tests with zk feature
@@ -473,7 +517,7 @@ jobs:
       - name: Build and install jolt CLI
         run: cargo install --path . --locked --force --profile ci --target-dir target
       - name: Install nextest
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: nextest
       # The Akita arm of the guest x mode matrix plus the Akita prover
@@ -518,7 +562,7 @@ jobs:
       - name: Build and install jolt CLI
         run: cargo install --path . --locked --force --profile ci --target-dir target
       - name: Install nextest
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: nextest
       # e2e_matrix selects field_ops, exact_domain, panic_halt, ram_padding,
@@ -569,7 +613,7 @@ jobs:
       - name: Build and install jolt CLI
         run: cargo install --path . --locked --force --profile ci --target-dir target
       - name: Install nextest
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: nextest
       - name: Run field-inline matrix and specialized suites (zk)
@@ -604,7 +648,7 @@ jobs:
       - name: Build and install jolt CLI
         run: cargo install --path . --locked --force --profile ci --target-dir target
       - name: Install nextest
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: nextest
       # The same field-inline matrix table runs over fp128.
@@ -630,7 +674,7 @@ jobs:
           save-if: false
           cache-directories: ~/.cache/dory
       - name: Install nextest
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: nextest
       # akita-planner runs at most three schedule searches at once, a memory
@@ -661,7 +705,7 @@ jobs:
           save-if: false
           cache-directories: ~/.cache/dory
       - name: Install nextest
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: nextest
       # The combined-feature kernels unit suite: the composed Akita field-inline
@@ -684,7 +728,7 @@ jobs:
           save-if: false
           cache-directories: ~/.cache/dory
       - name: Install nextest
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: nextest
       - name: Run jolt-kernels tests with zk feature
@@ -706,7 +750,7 @@ jobs:
           save-if: false
           cache-directories: ~/.cache/dory
       - name: Install nextest
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: nextest
       - name: Test Akita profiling artifact and CSV names
@@ -741,7 +785,7 @@ jobs:
       - name: Build and install jolt CLI
         run: cargo install --path . --locked --force --profile ci --target-dir target
       - name: Install nextest
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: nextest
       # The fixture-driven field-inline suites: valid-fixture acceptance
@@ -780,7 +824,7 @@ jobs:
       - name: Build and install jolt CLI
         run: cargo install --path . --locked --force --profile ci --target-dir target
       - name: Install nextest
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: nextest
       # The fixture-driven akita suites: valid-fixture acceptance
@@ -819,7 +863,7 @@ jobs:
       - name: Build and install jolt CLI
         run: cargo install --path . --locked --force --profile ci --target-dir target
       - name: Install nextest
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: nextest
       - name: Run jolt-verifier with prover-fixtures,field-inline,akita
@@ -854,7 +898,7 @@ jobs:
       - name: Build and install jolt CLI
         run: cargo install --path . --locked --force --profile ci --target-dir target
       - name: Install nextest
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: nextest
       # The jolt-verifier ZK fixture suites (completeness, tampering, FS
@@ -953,7 +997,7 @@ jobs:
           shared-key: release-tests
           save-if: false
           cache-directories: ~/.cache/dory
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '22'
       - name: Build and install jolt CLI
@@ -1020,7 +1064,7 @@ jobs:
           shared-key: dev-tests-${{ matrix.shard }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install nextest
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: nextest
       - name: Discover modular crates
@@ -1066,7 +1110,7 @@ jobs:
       # skips the known answers pinned for the default SHA3-256 digests.
       - name: Test jolt-transcript with every sponge and SHA3-256 digests
         if: matrix.shard == 0
-        run: cargo nextest run -p jolt-transcript --features bn254,solinas,binary,transcript-blake2b,transcript-poseidon,prover-grinding,test-utils --cargo-quiet
+        run: cargo nextest run -p jolt-transcript --features bn254,bls12-381,solinas,binary,transcript-blake2b,transcript-poseidon,prover-grinding,test-utils --cargo-quiet
       - name: Test jolt-transcript with sequential grinding
         if: matrix.shard == 0
         run: cargo nextest run -p jolt-transcript --features bn254,solinas,binary,prover-grinding --cargo-quiet
@@ -1081,6 +1125,15 @@ jobs:
       - name: Test jolt-utils with parallel
         if: matrix.shard == 2
         run: cargo nextest run -p jolt-utils --features parallel --cargo-quiet
+      - name: Test jolt-crypto with bls12-381
+        if: matrix.shard == 1
+        run: |
+          cargo nextest run -p jolt-crypto --features bls12-381 --cargo-quiet
+          cargo nextest run -p jolt-crypto --no-default-features --features bls12-381 --cargo-quiet
+          cargo nextest run -p jolt-crypto --no-default-features --features bls12-381,parallel --cargo-quiet
+      - name: Test jolt-dory with bls12-381
+        if: matrix.shard == 1
+        run: cargo nextest run -p jolt-dory --features bls12-381 --cargo-quiet
       - name: Test jolt-sumcheck with committed proofs
         if: matrix.shard == 0
         run: cargo nextest run -p jolt-sumcheck --features committed,prover --cargo-quiet
@@ -1089,6 +1142,9 @@ jobs:
       - name: Test jolt-zk with its prover
         if: matrix.shard == 0
         run: cargo nextest run -p jolt-zk --features prover --cargo-quiet
+      - name: Test jolt-zk with prover and parallel
+        if: matrix.shard == 0
+        run: cargo nextest run -p jolt-zk --features prover,parallel --cargo-quiet
       - name: Test jolt-poly and jolt-sumcheck with binary fields
         if: matrix.shard == 0
         run: cargo nextest run -p jolt-poly -p jolt-sumcheck --features jolt-poly/binary,jolt-sumcheck/binary,jolt-sumcheck/prover --cargo-quiet
@@ -1097,6 +1153,23 @@ jobs:
       - name: Test jolt-poly doctests
         if: matrix.shard == 0
         run: cargo test -p jolt-poly --doc -q
+      # nextest skips doctests. These compile_fail examples verify that
+      # ShapeTranscript cannot satisfy CheckedTranscript, cannot be passed
+      # to SpartanKey::verify or BlindFoldProtocol::verify, and that
+      # ProverInit::init_seeded stays test-only.
+      - name: Test transcript and standalone verifier doctests
+        if: matrix.shard == 0
+        run: |
+          cargo test -p jolt-transcript -p jolt-spartan-verifier --doc -q
+          cargo test -p jolt-zk --features blindfold --doc -q
+      # The CUDA crates document and test without a CUDA toolkit
+      # (specs/2585-cuda-scaffolding.md, invariant 3). jolt-cuda's
+      # compile_fail examples check that `Context` is neither Send nor Sync.
+      - name: Document and doctest jolt-cuda without a CUDA toolkit
+        if: matrix.shard == 0
+        run: |
+          RUSTDOCFLAGS='-D warnings' cargo doc --no-deps -p jolt-cuda
+          cargo test -p jolt-cuda --doc -q
       - name: Test isolated external sumcheck consumer
         if: matrix.shard == 0
         run: cargo nextest run --manifest-path crates/jolt-sumcheck/tests/external-consumer/Cargo.toml --locked --cargo-quiet
@@ -1162,7 +1235,7 @@ jobs:
       - name: Build and install jolt CLI
         run: cargo install --path . --locked --force --profile ci --target-dir target
       - name: Install nextest
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: nextest
       - name: Run verifier fixtures
@@ -1181,7 +1254,7 @@ jobs:
           shared-key: dev-inlines
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install nextest
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: nextest
       - name: Discover inline crates
@@ -1202,6 +1275,36 @@ jobs:
           for pkg in ${{ steps.discover_inlines.outputs.pkgs }}; do
             cargo nextest run --features host -p "$pkg" --no-tests=pass
           done
+      # Differential tests of the ML-DSA example against RustCrypto, the guest
+      # contracts of the NTT256, DOT8 and SHAKE inlines. Natively the inline
+      # backend runs the portable models; test-mldsa-traced runs the expansions.
+      - name: Test the ML-DSA example against RustCrypto
+        run: cargo nextest run -p mldsa-verify -p mldsa-verifier --cargo-quiet
+
+  # The NIST ACVP subsets through the RISC-V guests in the tracer: the only
+  # lane that compiles the inlines' riscv64 asm and runs their expansions end
+  # to end, on accepted and rejected signatures.
+  test-mldsa-traced:
+    name: Test the ML-DSA guests in the tracer
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+        with:
+          components: rust-src
+          cache: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: release-tests
+          save-if: false
+      - name: Build and install jolt CLI
+        run: cargo install --path . --locked --force --profile ci --target-dir target
+      - name: Install nextest
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2
+        with:
+          tool: nextest
+      - name: Run the ACVP subsets through both traced guests
+        run: cargo nextest run --cargo-profile ci -p mldsa-verify --run-ignored only -E 'test(acvp_subsets_traced)' --cargo-quiet
 
   test-sdk-verifier:
     name: Jolt SDK Verifier Tests
@@ -1219,7 +1322,7 @@ jobs:
       - name: Build and install jolt CLI
         run: cargo install --path . --locked --force --profile ci --target-dir target
       - name: Install nextest
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: nextest
       - name: Generate test fixtures
@@ -1243,7 +1346,7 @@ jobs:
       - name: Build and install jolt CLI
         run: cargo install --path . --locked --force --profile ci --target-dir target
       - name: Install nextest
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: nextest
       - name: Run tracer tests
@@ -1266,7 +1369,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install nextest
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: nextest
       - name: Run extractor tests

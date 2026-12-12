@@ -1,3 +1,4 @@
+use super::build_factors;
 use crate::eq::alloc::{check_layout, domain_len, EqAlloc, Global};
 use crate::{BindingOrder, EqPolynomial, PointLike, Polynomial, HIGH_TO_LOW};
 use jolt_field::Field;
@@ -97,10 +98,12 @@ impl<F: Field> GruenSplitEqPolynomial<F> {
                 EqPolynomial::<F>::allocate_cached::<_, _, false>(part, None, policy)
             }
         };
-        #[cfg(feature = "parallel")]
-        let (e_out_vec, e_in_vec) = rayon::join(|| allocate(out_point), || allocate(in_point));
-        #[cfg(not(feature = "parallel"))]
-        let (e_out_vec, e_in_vec) = (allocate(out_point), allocate(in_point));
+        let (e_out_vec, e_in_vec) = build_factors(
+            out_point.len(),
+            in_point.len(),
+            || allocate(out_point),
+            || allocate(in_point),
+        );
         Ok(Self {
             current_index: match binding_order {
                 BindingOrder::LowToHigh => n,

@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 /// # Invariant: `Default` is the identity
 ///
 /// `Default::default()` must equal [`JoltGroup::identity()`]. Generic
-/// aggregation code (e.g. `combine_commitments` in `jolt_crypto::commitment`)
+/// aggregation code (e.g. the default `HomomorphicCommitment::combine`)
 /// seeds accumulators with `Default::default()`; a non-identity default would
 /// silently offset every aggregate.
 ///
@@ -44,6 +44,9 @@ pub trait JoltGroup:
     + for<'de> Deserialize<'de>
     + Encoding
 {
+    /// Prime-order scalar field whose modulus equals the group order.
+    type ScalarField: JoltField;
+
     #[must_use]
     fn identity() -> Self;
 
@@ -54,7 +57,7 @@ pub trait JoltGroup:
     fn double(&self) -> Self;
 
     #[must_use]
-    fn scalar_mul<F: JoltField>(&self, scalar: &F) -> Self;
+    fn scalar_mul(&self, scalar: &Self::ScalarField) -> Self;
 
     /// Multi-scalar multiplication: `Σᵢ scalars[i] * bases[i]`.
     ///
@@ -63,5 +66,5 @@ pub trait JoltGroup:
     /// Panics if `bases.len() != scalars.len()` (in all build profiles —
     /// backend MSMs silently truncate to the shorter slice otherwise).
     #[must_use]
-    fn msm<F: JoltField>(bases: &[Self], scalars: &[F]) -> Self;
+    fn msm(bases: &[Self], scalars: &[Self::ScalarField]) -> Self;
 }

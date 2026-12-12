@@ -7,7 +7,8 @@
 use jolt_dory::{DoryCommitment, DoryProof, DoryScheme, DoryVerifierSetup};
 use jolt_field::Fr;
 use jolt_openings::{
-    BatchOpeningScheme, HomomorphicBatch, OpeningsError, ZkBatchOpeningScheme, ZkOpeningScheme,
+    BatchOpeningScheme, HomomorphicBatch, OpeningsError, VerifierZkOpeningScheme,
+    ZkBatchOpeningScheme, ZkOpeningScheme,
 };
 use jolt_poly::{Point, Polynomial, HIGH_TO_LOW};
 use jolt_transcript::{prover_transcript, Blake2b512};
@@ -204,7 +205,7 @@ fn verify_zk_fixture(
     point: Point<HIGH_TO_LOW, Fr>,
     commitments: Vec<DoryCommitment>,
     proof: &DoryProof,
-) -> Result<<DoryScheme as ZkOpeningScheme>::HidingCommitment, OpeningsError> {
+) -> Result<<DoryScheme as VerifierZkOpeningScheme>::HidingCommitment, OpeningsError> {
     let mut transcript =
         prover_transcript::<Blake2b512>(&jolt_transcript::protocol_tag(label), b"");
     <HomomorphicDoryBatch as ZkBatchOpeningScheme>::verify_batch_zk(

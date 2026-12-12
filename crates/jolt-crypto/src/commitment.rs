@@ -9,6 +9,8 @@ use jolt_poly::EqPolynomial;
 use jolt_transcript::Encoding;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
+use crate::JoltGroup;
+
 #[cfg(feature = "parallel")]
 const PAR_THRESHOLD: usize = 1024;
 
@@ -190,7 +192,6 @@ pub trait VectorCommitment:
     }
 
     /// Verifies a row-combined opening and returns the evaluation at `entry_point`.
-    ///
     fn verify_committed_rows(
         setup: &Self::Setup,
         row_commitments: &[Self::Output],
@@ -218,7 +219,7 @@ pub trait VectorCommitment:
         }
 
         let row_weights = EqPolynomial::new(row_point.to_vec()).evaluations();
-        let combined_commitment = combine_commitments(row_commitments, &row_weights);
+        let combined_commitment = Self::Output::combine(row_commitments, &row_weights);
         if !Self::verify(
             setup,
             &combined_commitment,
@@ -309,15 +310,25 @@ impl Error for VectorOpeningError {}
 /// # Invariant: `Default` is the additive identity
 ///
 /// `Default::default()` must be the neutral element of `add`:
-/// `add(&C::default(), c) == c` for all `c`. Aggregation
-/// (`combine_commitments`) seeds both its serial fold and its parallel
-/// reduction with `C::default()`, so a non-identity default adds an
-/// unintended offset to every aggregate.
+/// `add(&C::default(), c) == c` for all `c`. The default
+/// [`combine`](Self::combine) seeds its fold with `C::default()`, so a
+/// non-identity default adds an unintended offset to every aggregate.
 ///
-/// Blanket-implemented for [`JoltGroup`](crate::JoltGroup) over any field
+/// Blanket-implemented for [`JoltGroup`](crate::JoltGroup) over its own
+/// [`ScalarField`](crate::JoltGroup::ScalarField)
 /// (via `scalar_mul` + addition; `JoltGroup` requires `Default == identity`).
 /// Non-group commitment types (e.g., lattice vectors) can implement this
 /// trait directly for their native scalar field.
+#[cfg_attr(
+    all(feature = "bn254", feature = "bls12-381"),
+    doc = r"
+```compile_fail,E0271
+use jolt_crypto::{Bls12381G1, HomomorphicCommitment};
+fn assert_homomorphic<C: HomomorphicCommitment<F>, F: jolt_field::JoltField>() {}
+assert_homomorphic::<Bls12381G1, jolt_field::Fr>();
+```
+"
+)]
 pub trait HomomorphicCommitment<F: JoltField>: Clone + Default {
     #[must_use]
     fn add(c1: &Self, c2: &Self) -> Self;
@@ -325,6 +336,26 @@ pub trait HomomorphicCommitment<F: JoltField>: Clone + Default {
     /// Computes `c1 + scalar * c2`.
     #[must_use]
     fn linear_combine(c1: &Self, c2: &Self, scalar: &F) -> Self;
+
+    /// Computes `Σᵢ scalars[i] * commitments[i]`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `commitments.len() != scalars.len()`.
+    #[must_use]
+    fn combine(commitments: &[Self], scalars: &[F]) -> Self {
+        assert_eq!(
+            commitments.len(),
+            scalars.len(),
+            "combine: commitments/scalars length mismatch"
+        );
+        commitments
+            .iter()
+            .zip(scalars)
+            .fold(Self::default(), |acc, (commitment, scalar)| {
+                Self::linear_combine(&acc, commitment, scalar)
+            })
+    }
 }
 
 /// Derives a commitment setup from a source setup (e.g., PCS SRS → Pedersen generators).
@@ -467,40 +498,19 @@ where
     acc.reduce()
 }
 
-fn combine_commitments<F, C>(commitments: &[C], weights: &[F]) -> C
-where
-    F: JoltField,
-    C: HomomorphicCommitment<F> + Copy + Send + Sync,
-{
-    #[cfg(feature = "parallel")]
-    {
-        if commitments.len() >= PAR_THRESHOLD {
-            use rayon::prelude::*;
-
-            return commitments
-                .par_iter()
-                .zip(weights.par_iter())
-                .map(|(commitment, weight)| C::linear_combine(&C::default(), commitment, weight))
-                .reduce(C::default, |left, right| C::add(&left, &right));
-        }
-    }
-
-    commitments
-        .iter()
-        .zip(weights.iter())
-        .fold(C::default(), |acc, (commitment, weight)| {
-            C::linear_combine(&acc, commitment, weight)
-        })
-}
-
-impl<G: crate::JoltGroup, F: JoltField> HomomorphicCommitment<F> for G {
+impl<G: JoltGroup> HomomorphicCommitment<G::ScalarField> for G {
     #[inline]
     fn add(c1: &G, c2: &G) -> G {
         *c1 + c2
     }
 
     #[inline]
-    fn linear_combine(c1: &G, c2: &G, scalar: &F) -> G {
+    fn linear_combine(c1: &G, c2: &G, scalar: &G::ScalarField) -> G {
         *c1 + c2.scalar_mul(scalar)
+    }
+
+    #[inline]
+    fn combine(commitments: &[G], scalars: &[G::ScalarField]) -> G {
+        G::msm(commitments, scalars)
     }
 }

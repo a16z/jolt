@@ -1,24 +1,33 @@
 //! Prover-only operations on `spongefish::ProverState`.
 
-use crate::codec::NargMessage;
+use crate::codec::{FieldValues, NargMessage, WORD_BYTES};
 #[cfg(feature = "prover-coins")]
 pub use crate::coins::{OwnedCoins, ProverCoins};
 #[cfg(feature = "prover-grinding")]
 use crate::pow::{nonce_word, Leb128, SpongePow, CHECK_BYTES};
 #[cfg(feature = "prover-grinding")]
 use crate::transcript::sealed::Sealed;
+#[cfg(feature = "prover-grinding")]
+use crate::Transcript;
 #[cfg(feature = "prover-entropy")]
 use crate::{prover_transcript, ProverState as JoltProverState};
-use crate::{Transcript, TAG_BYTES};
+use crate::{CheckedTranscript, TAG_BYTES};
+use jolt_field::CanonicalBytes;
 #[cfg(feature = "prover-grinding")]
 use spongefish::VerificationError;
 use spongefish::{DuplexSpongeInit, DuplexSpongeInterface, Encoding, ProverState};
 
-/// The prover's side of a [`Transcript`]: messages written to the NARG string
-/// and the proof-of-work nonce searches.
-pub trait ProverTranscript: Transcript {
+/// The prover's side of a [`Transcript`](crate::Transcript): messages written
+/// to the NARG string and the proof-of-work nonce searches.
+pub trait ProverTranscript: CheckedTranscript {
     /// Absorbs `msg`'s [`Encoding`] and appends its NARG form
     /// ([`NargMessage::write_narg`]) for verifier replay.
+    ///
+    /// The absorbed encoding must be a whole number of eight-byte words
+    /// ([`WORD_BYTES`]), matching
+    /// [`Transcript::append`](crate::Transcript::append); values whose
+    /// canonical encodings are shorter than a word go through
+    /// [`send_values`](Self::send_values), which zero-pads once at the end.
     ///
     /// This is not spongefish's inherent `ProverState::prover_message`, which
     /// writes the absorbed encoding to the NARG string: for a [`BytesMsg`]
@@ -26,9 +35,28 @@ pub trait ProverTranscript: Transcript {
     /// read. The distinct name keeps the inherent method from shadowing this
     /// one on a concrete `ProverState`.
     ///
+    /// # Panics
+    /// In debug builds, if the absorbed encoding's length is not a multiple of
+    /// eight.
+    ///
     /// [`BytesMsg`]: crate::BytesMsg
     /// [`FromNarg`]: spongefish::FromNarg
     fn send<M: NargMessage + ?Sized>(&mut self, msg: &M);
+
+    /// Sends `values` as one prover message: canonical little-endian bytes
+    /// concatenated in the NARG string, and absorbed as the same bytes
+    /// zero-padded once at the end to a word (matching
+    /// [`Transcript::append_values`](crate::Transcript::append_values)).
+    ///
+    /// The verifier's schedule must fix `values.len()` from bound data and read
+    /// it with
+    /// [`VerifierTranscript::receive_values`](crate::VerifierTranscript::receive_values).
+    /// An empty slice sends and absorbs nothing.
+    fn send_values<F: CanonicalBytes>(&mut self, values: &[F]) {
+        if !values.is_empty() {
+            self.send(&FieldValues(values));
+        }
+    }
 
     /// Bytes accumulated in the NARG so far.
     fn narg_string(&self) -> &[u8];
@@ -97,8 +125,8 @@ pub trait ProverTranscript: Transcript {
     /// the transcript unchanged.
     ///
     /// The nonce is the least one below `2^(bits + 7)` that passes
-    /// [`check_public_grind`](Transcript::check_public_grind), which is then
-    /// applied to this transcript.
+    /// [`check_public_grind`](crate::Transcript::check_public_grind), which is
+    /// then applied to this transcript.
     ///
     /// # Errors
     /// As [`grind`](Self::grind).
@@ -162,7 +190,15 @@ where
         ProverState::prover_message_with(
             self,
             msg,
-            |msg| msg.encode(),
+            |msg| {
+                let encoded = msg.encode();
+                debug_assert_eq!(
+                    encoded.as_ref().len() % WORD_BYTES,
+                    0,
+                    "ProverTranscript::send needs a whole number of words; pad to a multiple of WORD_BYTES"
+                );
+                encoded
+            },
             |msg, narg| {
                 msg.write_narg(narg);
             },
