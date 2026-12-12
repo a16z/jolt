@@ -1,17 +1,23 @@
+use std::io::Result;
+
 pub mod abi;
 
 #[test]
-fn test_kernel_header_is_current() {
-    assert_eq!(
-        include_str!("kernels/generated.cuh"),
-        abi::header(),
-        "regenerate with cargo run -p jolt-cuda --example generate_headers"
-    );
+fn generated_headers_are_current() -> Result<()> {
+    for (path, contents) in abi::headers() {
+        let actual = std::fs::read_to_string(path)?;
+        assert_eq!(
+            actual, contents,
+            "regenerate {path} with cargo run -p jolt-cuda --example generate_headers"
+        );
+    }
+    Ok(())
 }
 
 #[cfg(feature = "gpu-tests")]
 #[expect(clippy::unwrap_used, reason = "a device error fails the test")]
 mod gpu {
+    mod fields;
     mod launch;
     mod memory;
     mod pool;

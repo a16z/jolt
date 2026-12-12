@@ -30,6 +30,7 @@
     clippy::unwrap_used
 )]
 
+mod field;
 pub mod launch;
 
 mod buffer;
@@ -39,6 +40,7 @@ mod error;
 mod stream;
 mod sys;
 
+pub use field::{Bn254FrLimbs, CudaField};
 pub use launch::{AbiType, DevicePtr, DevicePtrMut, Grid};
 
 pub use buffer::{DeviceBuffer, Staging};

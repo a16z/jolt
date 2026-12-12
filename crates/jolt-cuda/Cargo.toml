@@ -21,7 +21,8 @@ workspace = true
 gpu-tests = []
 
 [dependencies]
-bytemuck = { workspace = true, features = ["must_cast"] }
+bytemuck = { workspace = true, features = ["derive", "must_cast"] }
+jolt-field = { workspace = true, features = ["bn254", "bytemuck", "solinas"] }
 libloading = { workspace = true }
 paste = { workspace = true }
 thiserror = { workspace = true }
@@ -35,4 +36,4 @@ name = "launch_latency"
 required-features = ["gpu-tests"]
 
 [dev-dependencies]
-bytemuck = { workspace = true, features = ["derive"] }
+rand = { workspace = true, features = ["std_rng"] }

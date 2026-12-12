@@ -3579,8 +3579,10 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "jolt-cuda-build",
+ "jolt-field",
  "libloading",
  "paste",
+ "rand 0.8.7",
  "thiserror 2.0.21",
  "tracing",
 ]

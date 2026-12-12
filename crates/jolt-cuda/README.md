@@ -67,9 +67,9 @@ staged copy can be neither followed by an event nor waited for, the `Staging`
 is abandoned: that upload fails with `StagingAbandoned`, every later upload
 through it fails without enqueueing anything, and dropping it leaks every
 half whose copies it cannot wait for, the one the copy read among them.
-Uploads need `T: NoUninit` and downloads `T: Pod` (`bytemuck`); checked
-readback of field elements, whose bytes may not be canonical, comes with the
-field layer. `copy_from` copies between two buffers on the device.
+Uploads need `T: NoUninit` and direct downloads need `T: Pod` (`bytemuck`).
+`copy_out_bits` downloads the raw bits of a `CheckedBitPattern` type.
+`copy_from` copies between two buffers on the device.
 
 Each context tallies its completed host copies (`Context::transfers`): count,
 bytes and wall time per direction.
@@ -86,6 +86,21 @@ bytes and wall time per direction.
 - `debug_poison`: fill every new buffer with `0xA5` bytes, for kernel
   development. The CI mechanism for uninitialized reads is
   `compute-sanitizer`'s initcheck.
+
+## Fields
+
+`CudaField` maps BN254 `Fr` and Akita's `Prime128Offset6A23801F` to
+`jolt::Bn254Fr` and `jolt::Fp128`. Use `AbiType::to_device` to upload a
+scalar. An Akita slice uploads directly. BN254 uploads use `Bn254FrLimbs`,
+the four little-endian Montgomery limbs, because arkworks does not guarantee
+the layout of its Rust storage. Pass each `copy_out_bits` result through
+`CudaField::read`. Noncanonical residues fail with `ErrorClass::Fault`.
+
+The headers in `include/jolt/field/` implement arithmetic and delayed
+reduction. Both `Accumulator<F>` and `SmallScalarAccumulator<F>` accept
+up to `CAPACITY` products, including terms brought in by merging partial
+sums. Reduce before exceeding that bound. The reductions in `jolt/warp.cuh`
+require whole warps. Every lane receives the sum.
 
 ## Errors
 

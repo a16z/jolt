@@ -6,8 +6,9 @@ use std::io::Result;
 use std::path::Path;
 
 fn main() -> Result<()> {
-    fs::write(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/kernels/generated.cuh"),
-        abi::header(),
-    )
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for (path, contents) in abi::headers() {
+        fs::write(root.join(path), contents)?;
+    }
+    Ok(())
 }
