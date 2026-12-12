@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797026590212,
+  "lastUpdate": 1797045429579,
   "repoUrl": "https://github.com/a16z/jolt",
   "entries": {
     "Benchmarks": [
@@ -282898,6 +282898,270 @@ window.BENCHMARK_DATA = {
           {
             "name": "stdlib-mem",
             "value": 909688,
+            "unit": "KB",
+            "extra": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "8365992+moodlezoup@users.noreply.github.com",
+            "name": "Michael Zhu",
+            "username": "moodlezoup"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "74c93fc72dc030e8048193ca1c80ab39035cb44b",
+          "message": "feat(cuda): jolt-cuda streams, pooled buffers and pinned staging (A2) (#2590)\n\n* feat(cuda): jolt-cuda streams, pooled buffers and pinned staging (A2)\n\nA2 of specs/2585-cuda-scaffolding.md, tracked in #2587.\n\n- Lane (Compute at the greatest stream priority, Transfer at the least),\n  Stream and Fence. A Fence is Send + Sync and keeps its context's driver\n  state alive.\n- DeviceBuffer<T> allocates from the device's stream-ordered pool and is\n  owned by one lane. Every copy takes a Stream; a stream of another lane or\n  context, an out-of-range copy and a length mismatch return Fault with a\n  Violation and enqueue nothing. hand_to records an event on the owner and\n  makes the new lane wait on it before moving ownership; Drop frees on the\n  owning lane.\n- Host copies block until complete, so a borrowed slice is never touched\n  afterwards. PinnedBuffer<T> is zeroed page-locked memory; copy_in_staged\n  pipelines a pageable source through a Staging's two halves, waiting on\n  each half's in-flight copy before refilling or freeing it.\n- Context::new takes ContextOptions: it refuses devices without memory\n  pools, sets the pool release threshold only when the process left the\n  default pool at the driver's 0 (#1618's policy), and can poison new\n  buffers with 0xA5.\n- Per-context TransferTally; cuda_probe --bandwidth reports pinned H2D and\n  D2H rates, and cuda-report.sh records it.\n\nCo-authored-by: Ben Hamlin <hamlinb@galois.com>\nCo-authored-by: Alberto Centelles <centelles.alberto@gmail.com>\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(cuda): address review of A2's copies, staging and tests\n\n- copy_in and copy_out wait for the stream under the bind they enqueued\n  under, so a failed second bind can no longer return with a copy still\n  queued on borrowed host memory. What a failed cuStreamSynchronize relies\n  on is stated in sys::memory, the README and the PR.\n- A staged copy whose event cannot be recorded and whose stream cannot be\n  waited for abandons its staging half: later uploads through the staging\n  fail with CudaError::StagingAbandoned (Fault), and dropping it leaks the\n  half instead of freeing memory a copy may still read.\n- Drop paths bind the context before destroying a stream or event or\n  freeing pinned memory, and leak when the bind fails.\n- Typed absence instead of sentinels: Option<DeviceAllocation> with a\n  NonZeroUsize size, and Option<PinnedMemory> in PinnedBuffer.\n- Remove Fence::lane and Staging::stage_bytes, which only tests called,\n  and A1's driver-version gate on the memory-pool query, which loading the\n  CUDA 11.2 pool entry points makes unreachable.\n- Tests: pinned copies complete before returning (behind occupy); a\n  dropped buffer is freed on its owning lane; copy_out and the staged\n  upload's up-front range check enqueue nothing. Test docs no longer claim\n  more than the tests show, and CUmemPoolProps is pinned at 88 bytes.\n- Spec: A3 adds the test that Fence::wait blocks, which needs a test\n  kernel.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(cuda): order staged and host copies even after a failed enqueue\n\n- Host copies wait for their stream even when enqueueing failed, since\n  that error may report earlier work rather than say the copy was not\n  queued. A staging half counts as read by an unordered copy from just\n  before its copy is enqueued until an event or a wait covers it.\n- An abandoned staging is refused up front: the abandoning upload returns\n  StagingAbandoned, and later uploads fail the same way without enqueueing\n  anything through the half that is still usable.\n- RawStream::bind returns a guard scoped to the stream, so synchronizing\n  and recording under the bind a copy was enqueued under no longer takes a\n  guard of any context.\n- copy_in_staged checks the whole range once and hands each stage its\n  address; copy_device range-checks both sides. No unreachable branches\n  remain.\n- DriverVersion drops PartialOrd and Ord, whose only caller was the\n  removed gate.\n- Docs: the public copy docs say what a failed wait relies on, and the\n  staging docs say what abandonment means; README wording corrected.\n- Tests: the owning-lane drop test runs for both lanes, and empty buffers\n  copy nothing and reject any other range.\n- Spec: A3's Fence::wait test reads mapped page-locked memory.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(cuda): keep a failed wait's error, scope copy docs, split drop tests\n\n- copy_in and copy_out return the wait's error when both the enqueue and\n  the wait fail, and log the enqueue error (BoundStream::synchronize_after).\n- send is an unsafe fn whose caller states the device range it checked.\n- Reads::Unordered, StagingAbandoned, Staging and the README say what a\n  later upload and a drop actually do after an abandoned staging.\n- The host-copy note on DeviceBuffer names copy_in and copy_out, and the\n  staged upload returns Ok once its copies complete.\n- The owning-lane drop test is one test per lane, each with its own pool,\n  and the empty-buffer test also covers a staged copy past the end.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* docs(cuda): state synchronize_after's whole contract; drop a narrating test doc\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Ben Hamlin <hamlinb@galois.com>\nCo-authored-by: Alberto Centelles <centelles.alberto@gmail.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-11T17:59:28-08:00",
+          "tree_id": "bd99e71030b0872933bb5e8083bf56e993796e98",
+          "url": "https://github.com/a16z/jolt/commit/74c93fc72dc030e8048193ca1c80ab39035cb44b"
+        },
+        "date": 1797045418897,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "advice-demo-time",
+            "value": 4.4734,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "advice-demo-mem",
+            "value": 888732,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "alloc-time",
+            "value": 1.4755,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "alloc-mem",
+            "value": 464004,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-mem",
+            "value": 464524,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-mem",
+            "value": 463340,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-time",
+            "value": 0.8216,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-mem",
+            "value": 463968,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-mem",
+            "value": 888200,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-time",
+            "value": 1.7829,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-mem",
+            "value": 463776,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-time",
+            "value": 4.7466,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-mem",
+            "value": 463660,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-time",
+            "value": 5.116,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-mem",
+            "value": 132052,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "modinv-time",
+            "value": 1.9421,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "modinv-mem",
+            "value": 888728,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-time",
+            "value": 0.6319,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-mem",
+            "value": 463360,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-time",
+            "value": 0.4645,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-mem",
+            "value": 463896,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-time",
+            "value": 25.6935,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-mem",
+            "value": 463844,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "random-time",
+            "value": 5.3614,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "random-mem",
+            "value": 463656,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-time",
+            "value": 36.815,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-mem",
+            "value": 729068,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-time",
+            "value": 18.0121,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-mem",
+            "value": 604376,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-time",
+            "value": 73.0479,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-mem",
+            "value": 628036,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-time",
+            "value": 1.8236,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-mem",
+            "value": 463768,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-time",
+            "value": 2.105,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-mem",
+            "value": 463492,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-time",
+            "value": 17.7345,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-mem",
+            "value": 888432,
             "unit": "KB",
             "extra": ""
           }
