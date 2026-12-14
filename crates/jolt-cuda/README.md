@@ -2,8 +2,9 @@
 
 Prover-only CUDA runtime for Jolt. It loads the CUDA driver API at run time,
 enumerates devices and reads their descriptors, creates contexts owned by one
-thread, moves data between the host and device memory on ordered streams, and
-loads and launches typed kernel families.
+thread, moves data between the host and device memory on ordered streams,
+loads and launches typed kernel families, and runs typed services on gangs of
+worker threads.
 Design and invariants:
 [`specs/2585-cuda-scaffolding.md`](../../specs/2585-cuda-scaffolding.md).
 
@@ -35,6 +36,28 @@ driver or a device is unavailable, and 1 on any other error. With
 `--bandwidth` it also copies 256 MiB between page-locked host memory and each
 device, eight times each way, and prints the host-to-device and
 device-to-host rates.
+
+## Worker gangs
+
+`DeviceGang::<Context>::new(&[0, 0], &options)` opens two worker threads,
+each with its own context on device 0. A gang accepts 1, 2, 4 or 8 device
+ordinals. Their positions determine worker order, including when they repeat.
+
+`install` calls a `ServiceFactory` on every worker. The returned handle
+selects those `GangService` instances in subsequent calls to `wave`. A wave
+dispatches one owned request per worker and waits for all replies, returning
+them in worker order. Only one wave can run at a time. A wrong request count
+or another gang's handle fails before dispatch and leaves the gang usable.
+Dropping the gang joins its worker threads.
+
+A worker error or panic during startup, installation or a wave retires the
+gang: the failing call drains every reply, drops the successful ones and then
+joins the worker threads before it returns, and every later `install` or
+`wave` fails with `GangRetired`. `CudaError::Wave` reports the failure of the
+most severe class, breaking ties by the lowest worker index, and has that
+failure's class. `Fault` is the most severe class, then `Transient`, then
+`Setup`, then `Unavailable`. The error retains every other worker failure for
+inspection.
 
 ## Streams and memory
 
@@ -98,10 +121,10 @@ driver's name for it.
 
 | Class | Meaning | Caller may |
 |---|---|---|
-| `Unavailable` | no driver, no device, a device without memory pools, a device that cannot be used now, or a module built without device code | use a CPU backend |
+| `Unavailable` | no driver, no device, a device without memory pools, a device that cannot be used now, a module built without device code, or a gang worker thread the system would not start | use a CPU backend |
 | `Setup` | module load or symbol lookup failure, whatever the driver's status | report the failure and use a CPU backend |
 | `Transient` | a refusal that leaves the context usable, such as `CUDA_ERROR_OUT_OF_MEMORY` | fail the proof; prove again on the GPU or the CPU |
-| `Fault` | an illegal address, a launch failure or timeout, an uncorrectable ECC error, a call that broke the runtime's contract (a `Violation`), unusable page-locked memory from the driver, an abandoned `Staging`, or any other status | fail the proof; prove again on the CPU |
+| `Fault` | an illegal address, a launch failure or timeout, an uncorrectable ECC error, a call that broke the runtime's contract (a `Violation`), unusable page-locked memory from the driver, an abandoned `Staging`, a gang worker that panicked or stopped, a call on a retired gang, or any other status | fail the proof; prove again on the CPU |
 
 The runtime classifies; it never falls back or retries on its own.
 

@@ -41,7 +41,7 @@ use jolt_sumcheck::{RoundScheduler, SequentialRounds};
 use crate::backend::{BuildRoundScheduler, ProofSession};
 #[cfg(not(feature = "akita"))]
 use crate::commitment::ModeStreamingCommitment;
-use crate::{CommitWitness, JoltBackend};
+use crate::{CommitWitness, JoltBackend, SumcheckKernelError};
 
 use self::precommitted_reduction::ReferencePrecommittedAddress;
 use self::spartan_outer::ReferenceOuterRemainder;
@@ -105,7 +105,10 @@ pub(crate) fn lattice_shape() -> bool {
 }
 
 impl<F: JoltField> BuildRoundScheduler<F> for ReferenceBackend {
-    fn build(&self, _session: &mut ProofSession) -> Box<dyn RoundScheduler<F>> {
+    fn build(
+        &self,
+        _session: &mut ProofSession,
+    ) -> Box<dyn RoundScheduler<F, SumcheckKernelError<F>>> {
         Box::new(SequentialRounds)
     }
 }

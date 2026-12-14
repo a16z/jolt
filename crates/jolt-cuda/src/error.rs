@@ -1,7 +1,9 @@
 use std::fmt::{Display, Formatter, Result as FmtResult};
+use std::io::Error as IoError;
 
 use thiserror::Error;
 
+use crate::gang::WorkerId;
 use crate::stream::Lane;
 use crate::sys::{
     CUDA_ERROR_COMPAT_NOT_SUPPORTED_ON_DEVICE, CUDA_ERROR_DEVICE_NOT_LICENSED,
@@ -12,11 +14,12 @@ use crate::sys::{
 
 /// What a caller may do after a [`CudaError`].
 ///
-/// The runtime classifies; it never falls back or retries on its own.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Ordered from least to most severe for [`DeviceGang`](crate::DeviceGang)
+/// failure selection. The runtime never falls back or retries on its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ErrorClass {
-    /// No usable driver or device, or a module built without device code.
-    /// Use a CPU backend.
+    /// No usable driver or device, a module built without device code, or a
+    /// gang worker thread the system would not start. Use a CPU backend.
     Unavailable,
     /// The module or a required symbol could not be loaded, whatever status
     /// the driver gave. Report the setup failure and use a CPU backend.
@@ -28,9 +31,10 @@ pub enum ErrorClass {
     /// The device or the work failed: an illegal or misaligned address, a
     /// launch failure or timeout, an uncorrectable ECC error, a call that
     /// broke the runtime's contract, page-locked memory the driver returned
-    /// unusable, a staging a failed wait abandoned, or any status this crate
-    /// does not single out. Fail the proof, and never retry it on the device
-    /// silently; it may be proved again on the CPU.
+    /// unusable, a staging a failed wait abandoned, a gang worker that
+    /// panicked or stopped, a call on a retired gang, or any status this
+    /// crate does not single out. Fail the proof, and never retry it on the
+    /// device silently; it may be proved again on the CPU.
     Fault,
 }
 
@@ -149,6 +153,35 @@ pub enum CudaError {
     /// upload's contract checks pass.
     #[error("a staged copy could not be waited for, so its staging is abandoned")]
     StagingAbandoned,
+
+    #[error("could not start a CUDA gang worker: {source}")]
+    WorkerSpawn { source: IoError },
+
+    #[error("CUDA gang worker panicked or stopped without replying")]
+    WorkerStopped,
+
+    #[error("CUDA gang already retired after a failure")]
+    GangRetired,
+
+    /// All failures from one startup, installation or request wave. The
+    /// most severe class wins, breaking ties by lowest worker index. Keep
+    /// the others because any one of them can be a driver failure that
+    /// every later CUDA call in the process repeats (the "Sticky errors" of
+    /// `specs/2585-cuda-scaffolding.md`).
+    #[error("{primary}")]
+    Wave {
+        #[source]
+        primary: Box<WorkerFailure>,
+        others: Vec<WorkerFailure>,
+    },
+}
+
+#[derive(Debug, Error)]
+#[error("CUDA gang worker {} (device {}): {source}", worker.index, worker.ordinal)]
+pub struct WorkerFailure {
+    pub worker: WorkerId,
+    #[source]
+    pub source: CudaError,
 }
 
 /// How a call broke the runtime's contract. Each is a bug in the caller,
@@ -178,12 +211,21 @@ pub enum Violation {
     /// `len` elements of `element_bytes` bytes overflow `usize`.
     #[error("{len} elements of {element_bytes} bytes overflow usize")]
     TooLarge { len: usize, element_bytes: usize },
+    #[error("a gang needs 1, 2, 4 or 8 workers, got {workers}")]
+    GangSize { workers: usize },
+    #[error("a wave needs one request per worker, got {requests} for {workers} workers")]
+    WaveSize { requests: usize, workers: usize },
+    #[error("the service is not installed on this gang")]
+    UnknownService,
 }
 
 impl CudaError {
     pub fn class(&self) -> ErrorClass {
         match self {
-            Self::NoDriver { .. }
+            Self::Wave { primary, .. } => primary.source.class(),
+            Self::WorkerStopped | Self::GangRetired => ErrorClass::Fault,
+            Self::WorkerSpawn { .. }
+            | Self::NoDriver { .. }
             | Self::NoDevice { .. }
             | Self::ComputeModeProhibited { .. }
             | Self::NoMemoryPools { .. }
@@ -254,10 +296,11 @@ mod tests {
         }
     }
 
-    /// A device without memory pools or a module without device code cannot
-    /// be used, a module that fails to load or lacks a kernel is a setup
-    /// failure, and a broken contract, unusable pinned memory or an abandoned
-    /// staging is a fault, as the README's Errors table gives them.
+    /// A device without memory pools, a module without device code or a
+    /// worker thread that cannot start is unavailable, a module that fails to
+    /// load or lacks a kernel is a setup failure, and a broken contract,
+    /// unusable pinned memory, an abandoned staging or a retired gang is a
+    /// fault, as the README's Errors table gives them.
     #[test]
     fn runtime_errors_have_the_specified_class() {
         // `CUDA_ERROR_NO_BINARY_FOR_GPU` and `CUDA_ERROR_NOT_FOUND`.
@@ -301,6 +344,13 @@ mod tests {
                 ErrorClass::Fault,
             ),
             (CudaError::StagingAbandoned, ErrorClass::Fault),
+            (
+                CudaError::WorkerSpawn {
+                    source: IoError::other("thread limit reached"),
+                },
+                ErrorClass::Unavailable,
+            ),
+            (CudaError::GangRetired, ErrorClass::Fault),
         ];
         for (error, class) in errors {
             assert_eq!(error.class(), class, "{error}");

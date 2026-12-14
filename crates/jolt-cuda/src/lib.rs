@@ -17,8 +17,9 @@
 //! the context tallies them. A [`Fence`] is a recorded point on a lane that
 //! any thread may wait on. [`kernels!`] declares a family of kernels with
 //! typed launchers, and [`Module::load`] resolves it from a fatbin that
-//! `jolt-cuda-build` compiled. Every failure is a [`CudaError`] whose
-//! [`ErrorClass`] says what the caller may do. Design:
+//! `jolt-cuda-build` compiled. [`DeviceGang`] runs a thread per worker, each
+//! with its own context and installed [`GangService`]s. Every failure is a
+//! [`CudaError`] whose [`ErrorClass`] says what the caller may do. Design:
 //! `specs/2585-cuda-scaffolding.md`.
 
 #![deny(
@@ -38,6 +39,7 @@ mod buffer;
 mod context;
 mod device;
 mod error;
+mod gang;
 mod stream;
 mod sys;
 
@@ -46,6 +48,7 @@ pub use launch::{AbiType, DevicePtr, DevicePtrMut, Grid};
 pub use buffer::{DeviceBuffer, Staging};
 pub use context::{Context, ContextOptions, TransferTally, Transfers};
 pub use device::{ComputeCapability, Device, DeviceDescriptor, DriverVersion, PciAddress};
-pub use error::{CudaError, DriverStatus, ErrorClass, Violation};
+pub use error::{CudaError, DriverStatus, ErrorClass, Violation, WorkerFailure};
+pub use gang::{DeviceGang, GangService, ServiceFactory, ServiceHandle, WorkerId, WorkerResource};
 pub use stream::{Fence, Lane, Stream};
 pub use sys::{Module, PinnedBuffer};

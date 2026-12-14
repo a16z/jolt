@@ -169,7 +169,7 @@ Each envelope counts:
 - the instruction claim reduction's construction collect and its storage after
   preparation;
 - the RAM read/write kernel's storage through its first bind, with the RAF
-  evaluation's folded and unmap tables;
+  evaluation's folded table and the final values carried to the output check;
 - the RAM value check's scalar tables at their largest, and the RAM access
   columns that may still be held.
 

@@ -9,10 +9,11 @@
 //! construct them directly. File grouping here is packaging convenience,
 //! not taxonomy — nothing dispatches on modules.
 //!
-//! Extractors recompute from row accessors — no memoization. The two
-//! irreducible non-row inputs are the lookahead window (the `Next*` family
+//! The two non-row inputs are the lookahead window (the `Next*` family
 //! is a function of rows `t` and `t + 1`, with padding semantics at
 //! `T - 1`) and the environment ([`WitnessEnv`]).
+
+use std::cell::OnceCell;
 
 use jolt_field::JoltField;
 use jolt_lookup_tables::{JoltLookupQuery, LookupQuery};
@@ -66,8 +67,40 @@ pub trait ToField {
     fn to_field<F: JoltField>(self) -> F;
 }
 
+type LookupValues = ((u64, i128), (u64, u128), u64);
+
+/// One bundle's row window. Lookup-derived fields share a lazy decode of this row.
+pub struct ExtractContext<'a, R = TraceRow> {
+    row: &'a R,
+    next: Option<&'a R>,
+    env: &'a WitnessEnv<'a>,
+    lookups: OnceCell<LookupValues>,
+}
+
+impl<'a, R> ExtractContext<'a, R> {
+    pub fn new(row: &'a R, next: Option<&'a R>, env: &'a WitnessEnv<'a>) -> Self {
+        Self {
+            row,
+            next,
+            env,
+            lookups: OnceCell::new(),
+        }
+    }
+}
+
+impl ExtractContext<'_> {
+    fn lookups(&self) -> LookupValues {
+        *self.lookups.get_or_init(|| lookup_values(self.row))
+    }
+}
+
 pub trait Extract<R = TraceRow>: Sized {
     fn extract(row: &R, next: Option<&R>, env: &WitnessEnv<'_>) -> Result<Self, WitnessError>;
+
+    /// Extract from a bundle's row window, with the same result as `extract`.
+    fn extract_in(context: &ExtractContext<'_, R>) -> Result<Self, WitnessError> {
+        Self::extract(context.row, context.next, context.env)
+    }
 }
 
 /// [`Extract`] for indexed witness families ([`OpFlag`], [`InstructionFlag`],

@@ -85,6 +85,56 @@ impl<F: JoltField> PairedBranchTables<F> {
         }
     }
 
+    /// Visits every column over `pairs` adjacent branch pairs given their
+    /// `u32` addresses (`no_access` marks a cold row), skipping cold pairs and
+    /// all-cold blocks. Requires 4-bit chunks (`columns <= 8`).
+    #[inline]
+    pub(crate) fn visit_sparse_four_bit_u32<const BRANCHES: usize>(
+        &self,
+        addrs: &[u32],
+        no_access: u32,
+        mut visit: impl FnMut(usize, F),
+    ) {
+        let columns = self.tables.len();
+        let pairs = BRANCHES / 2;
+        let mut active_pairs = [(0usize, 0u32, 0u32); 16];
+        debug_assert!(pairs <= active_pairs.len());
+        let mut active_len = 0usize;
+        for pair in 0..pairs {
+            let a0 = addrs.get(2 * pair).copied().unwrap_or(no_access);
+            let a1 = addrs.get(2 * pair + 1).copied().unwrap_or(no_access);
+            if a0 != no_access || a1 != no_access {
+                active_pairs[active_len] = (pair, a0, a1);
+                active_len += 1;
+            }
+        }
+        if active_len == 0 {
+            for column in 0..columns {
+                visit(column, F::zero());
+            }
+            return;
+        }
+        for column in 0..columns {
+            let table = &self.tables[column];
+            let shift = (columns - 1 - column) * 4;
+            let nibble = |a: u32| {
+                if a == no_access {
+                    PAIR_ADDRESSES
+                } else {
+                    ((a >> shift) & 15) as usize
+                }
+            };
+            let entry = |(pair, a0, a1): (usize, u32, u32)| {
+                table[pair * STATES + nibble(a0) * RADIX + nibble(a1)]
+            };
+            let mut sum = entry(active_pairs[0]);
+            for &pair in &active_pairs[1..active_len] {
+                sum += entry(pair);
+            }
+            visit(column, sum);
+        }
+    }
+
     /// Columns `0..columns` read consecutive 4-bit digits of each branch
     /// row's packed index, column `columns - 1` in the lowest digit.
     /// `packed(branch)` is that row's index with any lower digits shifted out;

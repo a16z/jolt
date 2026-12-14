@@ -31,7 +31,7 @@
 
 use jolt_claims::protocols::jolt::{JoltDerivedId, SpartanShiftPublic};
 use jolt_field::{Accumulator, JoltField};
-use jolt_poly::{EqPlusOnePrefixSuffix, EqPolynomial, Polynomial, UnivariatePoly};
+use jolt_poly::{EqPlusOnePolynomial, EqPlusOnePrefixSuffix, EqPolynomial, UnivariatePoly};
 use jolt_riscv::{CircuitFlags, InstructionFlags};
 use jolt_sumcheck::{ProveRounds, SumcheckError};
 use jolt_verifier::stages::relations::{
@@ -299,7 +299,7 @@ struct ShiftKernel<F: JoltField> {
 }
 
 impl<F: JoltField> ShiftKernel<F> {
-    fn transition_to_dense(&mut self) -> Result<(), WitnessError> {
+    fn transition_to_dense(&mut self, prefix: [F; 4]) -> Result<(), WitnessError> {
         let bound = self.challenges.bound();
         let r_prefix: Vec<F> = self.challenges.as_slice().iter().rev().copied().collect();
         let eq_prefix = EqPolynomial::<F>::evals(&r_prefix, None);
@@ -367,21 +367,18 @@ impl<F: JoltField> ShiftKernel<F> {
 
         self.rows = BundleStore::Retained(Vec::new());
 
-        let recombine = |point: &[F]| -> Vec<F> {
-            let split = EqPlusOnePrefixSuffix::new(point);
-            let prefix_0_eval = Polynomial::new(split.prefix_0).evaluate(&r_prefix);
-            let prefix_1_eval = Polynomial::new(split.prefix_1).evaluate(&r_prefix);
-            split
-                .suffix_0
-                .iter()
-                .zip(split.suffix_1.iter())
-                .map(|(&suffix_0, &suffix_1)| prefix_0_eval * suffix_0 + prefix_1_eval * suffix_1)
+        let recombine = |point: &[F], prefix_0: F, prefix_1: F| -> Vec<F> {
+            let suffix = &point[..EqPlusOnePrefixSuffix::<F>::suffix_vars(point.len())];
+            let (eq, eq_plus_one) = EqPlusOnePolynomial::evals(suffix, None);
+            eq.iter()
+                .zip(&eq_plus_one)
+                .map(|(&suffix_0, &suffix_1)| prefix_0 * suffix_0 + prefix_1 * suffix_1)
                 .collect()
         };
 
         self.phase = Phase::Dense {
-            eq_plus_one_outer: recombine(&self.r_outer),
-            eq_plus_one_product: recombine(&self.r_product),
+            eq_plus_one_outer: recombine(&self.r_outer, prefix[0], prefix[1]),
+            eq_plus_one_product: recombine(&self.r_product, prefix[2], prefix[3]),
             unexpanded_pc: folds.iter().map(|fold| fold[0]).collect(),
             pc: folds.iter().map(|fold| fold[1]).collect(),
             is_virtual: folds.iter().map(|fold| fold[2]).collect(),
@@ -391,14 +388,21 @@ impl<F: JoltField> ShiftKernel<F> {
         Ok(())
     }
 
-    fn bind(&mut self, r: F) -> Result<(), SumcheckError<F>> {
+    fn bind(&mut self, r: F) -> Result<(), SumcheckKernelError<F>> {
         self.challenges.push(r);
-        if matches!(&self.phase, Phase::PrefixSuffix { pairs } if pairs[0].0.len() == 2) {
-            return self.transition_to_dense().map_err(|_| {
-                SumcheckError::MissingEvaluationSource {
-                    kind: "spartan shift row",
-                }
-            });
+        if let Phase::PrefixSuffix { pairs } = &self.phase {
+            if pairs[0].0.len() == 2 {
+                let prefix = core::array::from_fn(|i| {
+                    let p = &pairs[i].0;
+                    p[0] + r * (p[1] - p[0])
+                });
+                return self.transition_to_dense(prefix).map_err(|_| {
+                    SumcheckError::MissingEvaluationSource {
+                        kind: "spartan shift row",
+                    }
+                    .into()
+                });
+            }
         }
         match &mut self.phase {
             Phase::PrefixSuffix { pairs } => {
@@ -433,7 +437,7 @@ impl<F: JoltField> ShiftKernel<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for ShiftKernel<F> {
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for ShiftKernel<F> {
     fn num_rounds(&self) -> usize {
         self.log_t
     }
@@ -443,7 +447,7 @@ impl<F: JoltField> ProveRounds<F> for ShiftKernel<F> {
         bind: Option<F>,
         _round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
             self.bind(challenge)?;
         }
@@ -509,7 +513,7 @@ impl<F: JoltField> ProveRounds<F> for ShiftKernel<F> {
         Ok(UnivariatePoly::from_evals_and_hint(previous_claim, &evals))
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
         self.bind(bind)
     }
 }

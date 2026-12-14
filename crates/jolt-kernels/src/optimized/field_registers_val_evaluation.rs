@@ -24,7 +24,7 @@ use jolt_claims::protocols::field_inline::{
 };
 use jolt_field::JoltField;
 use jolt_poly::{EqPolynomial, UnivariatePoly};
-use jolt_sumcheck::{ProveRounds, SumcheckError};
+use jolt_sumcheck::ProveRounds;
 use jolt_verifier::stages::relations::{
     ConcreteSumcheckChallenges, SumcheckInputClaims, SumcheckInputPoints, SumcheckOutputClaims,
     SumcheckOutputPoints,
@@ -152,7 +152,7 @@ impl<F: JoltField> FieldValEvaluationKernel<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for FieldValEvaluationKernel<F> {
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for FieldValEvaluationKernel<F> {
     fn num_rounds(&self) -> usize {
         self.progress.total()
     }
@@ -162,7 +162,7 @@ impl<F: JoltField> ProveRounds<F> for FieldValEvaluationKernel<F> {
         bind: Option<F>,
         _round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
             self.bind(challenge);
         }
@@ -180,7 +180,7 @@ impl<F: JoltField> ProveRounds<F> for FieldValEvaluationKernel<F> {
         Ok(UnivariatePoly::from_evals_and_hint(previous_claim, &evals))
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
         self.bind(bind);
         Ok(())
     }
