@@ -296,11 +296,21 @@ mod tests {
         }
     }
 
-    /// A device without memory pools, a module without device code or a
-    /// worker thread that cannot start is unavailable, a module that fails to
-    /// load or lacks a kernel is a setup failure, and a broken contract,
-    /// unusable pinned memory, an abandoned staging or a retired gang is a
-    /// fault, as the README's Errors table gives them.
+    /// The order `DeviceGang` ranks a wave's failures by, as the README's
+    /// "Worker gangs" section gives it.
+    #[test]
+    fn classes_rank_from_least_to_most_severe() {
+        let classes = [
+            ErrorClass::Unavailable,
+            ErrorClass::Setup,
+            ErrorClass::Transient,
+            ErrorClass::Fault,
+        ];
+        assert!(classes.is_sorted_by(|lesser, greater| lesser < greater));
+    }
+
+    /// The class of each error the runtime raises itself, as the README's
+    /// Errors table gives it.
     #[test]
     fn runtime_errors_have_the_specified_class() {
         // `CUDA_ERROR_NO_BINARY_FOR_GPU` and `CUDA_ERROR_NOT_FOUND`.
