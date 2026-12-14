@@ -2,7 +2,8 @@
 
 Prover-only CUDA runtime for Jolt. It loads the CUDA driver API at run time,
 enumerates devices and reads their descriptors, creates contexts owned by one
-thread, and moves data between the host and device memory on ordered streams.
+thread, moves data between the host and device memory on ordered streams, and
+runs typed services on gangs of worker threads.
 Design and invariants:
 [`specs/2585-cuda-scaffolding.md`](../../specs/2585-cuda-scaffolding.md).
 
@@ -44,11 +45,15 @@ selects those `GangService` instances in subsequent calls to `wave`. A wave
 dispatches one owned request per worker and waits for all replies, returning
 them in worker order. Only one wave can run at a time. A wrong request count
 or another gang's handle fails before dispatch and leaves the gang usable.
+Dropping the gang joins its worker threads.
 
 A worker error or panic during startup, installation or a wave retires the
-gang. The caller drains the replies and joins the threads. `CudaError::Wave`
-reports the most severe error, breaking ties by the lowest worker index,
-and retains every other worker failure for inspection.
+gang: the failing call drains every reply, drops the successful ones and then
+joins the worker threads before it returns, and every later `install` or
+`wave` fails with `GangRetired`. `CudaError::Wave` reports the failure of the
+most severe class, breaking ties by the lowest worker index, and has that
+failure's class. `Fault` is the most severe class, then `Transient`, then
+`Unavailable`. The error retains every other worker failure for inspection.
 
 ## Streams and memory
 
@@ -112,9 +117,9 @@ driver's name for it.
 
 | Class | Meaning | Caller may |
 |---|---|---|
-| `Unavailable` | no driver, no device, a device without memory pools, or a device that cannot be used now | use a CPU backend |
+| `Unavailable` | no driver, no device, a device without memory pools, a device that cannot be used now, or a gang worker thread the system would not start | use a CPU backend |
 | `Transient` | a refusal that leaves the context usable, such as `CUDA_ERROR_OUT_OF_MEMORY` | fail the proof; prove again on the GPU or the CPU |
-| `Fault` | an illegal address, a launch failure or timeout, an uncorrectable ECC error, a call that broke the runtime's contract (a `Violation`), unusable page-locked memory from the driver, an abandoned `Staging`, or any other status | fail the proof; prove again on the CPU |
+| `Fault` | an illegal address, a launch failure or timeout, an uncorrectable ECC error, a call that broke the runtime's contract (a `Violation`), unusable page-locked memory from the driver, an abandoned `Staging`, a gang worker that panicked or stopped, a call on a retired gang, or any other status | fail the proof; prove again on the CPU |
 
 The runtime classifies; it never falls back or retries on its own.
 

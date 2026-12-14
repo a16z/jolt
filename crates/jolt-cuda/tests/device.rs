@@ -65,10 +65,10 @@ mod gpu {
         }
     }
 
+    /// The workers make this process's first driver calls, concurrently.
     #[test]
     fn two_workers_keep_independent_buffers_on_one_device() {
-        let ordinal = device().descriptor().ordinal;
-        let mut gang = DeviceGang::new(&[ordinal, ordinal], &ContextOptions::default()).unwrap();
+        let mut gang = DeviceGang::new(&[0, 0], &ContextOptions::default()).unwrap();
         let cells = gang.install(Cells).unwrap();
         assert_eq!(gang.wave(&cells, vec![7, 5]).unwrap(), [0, 1]);
         assert_eq!(gang.wave(&cells, vec![9, 3]).unwrap(), [7, 5]);

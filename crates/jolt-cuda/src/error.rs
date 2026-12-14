@@ -18,7 +18,8 @@ use crate::sys::{
 /// failure selection. The runtime never falls back or retries on its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ErrorClass {
-    /// No usable driver or device. Use a CPU backend.
+    /// No usable driver or device, or a gang worker thread the system would
+    /// not start. Use a CPU backend.
     Unavailable,
     /// The driver refused a request for a reason outside the work itself,
     /// such as device memory another process took, and the context stays
@@ -27,9 +28,10 @@ pub enum ErrorClass {
     /// The device or the work failed: an illegal or misaligned address, a
     /// launch failure or timeout, an uncorrectable ECC error, a call that
     /// broke the runtime's contract, page-locked memory the driver returned
-    /// unusable, a staging a failed wait abandoned, or any status this crate
-    /// does not single out. Fail the proof, and never retry it on the device
-    /// silently; it may be proved again on the CPU.
+    /// unusable, a staging a failed wait abandoned, a gang worker that
+    /// panicked or stopped, a call on a retired gang, or any status this
+    /// crate does not single out. Fail the proof, and never retry it on the
+    /// device silently; it may be proved again on the CPU.
     Fault,
 }
 
@@ -143,7 +145,9 @@ pub enum CudaError {
 
     /// All failures from one startup, installation or request wave. The
     /// most severe class wins, breaking ties by lowest worker index. Keep
-    /// the others because any one of them can be a sticky driver failure.
+    /// the others because any one of them can be a driver failure that
+    /// every later CUDA call in the process repeats (the "Sticky errors" of
+    /// `specs/2585-cuda-scaffolding.md`).
     #[error("{primary}")]
     Wave {
         #[source]
@@ -267,9 +271,10 @@ mod tests {
         }
     }
 
-    /// A device without memory pools cannot be used, and a broken contract,
-    /// unusable pinned memory or an abandoned staging is a fault, as the
-    /// README's Errors table gives them.
+    /// A device without memory pools or a worker thread that cannot start is
+    /// unavailable, and a broken contract, unusable pinned memory, an
+    /// abandoned staging or a retired gang is a fault, as the README's Errors
+    /// table gives them.
     #[test]
     fn runtime_errors_have_the_specified_class() {
         let errors = [
@@ -295,6 +300,13 @@ mod tests {
                 ErrorClass::Fault,
             ),
             (CudaError::StagingAbandoned, ErrorClass::Fault),
+            (
+                CudaError::WorkerSpawn {
+                    source: IoError::other("thread limit reached"),
+                },
+                ErrorClass::Unavailable,
+            ),
+            (CudaError::GangRetired, ErrorClass::Fault),
         ];
         for (error, class) in errors {
             assert_eq!(error.class(), class, "{error}");

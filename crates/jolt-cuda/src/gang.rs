@@ -44,7 +44,10 @@ pub trait ServiceFactory<R: WorkerResource = Context>: Send + Sync + 'static {
 
 /// Persistent worker-local state. Only the request and reply cross threads.
 /// A reply signals completion of the handler, so a service that needs to
-/// observe queued device work must wait for it before replying.
+/// observe queued device work must wait for it before replying. A service is
+/// dropped on its worker while the caller waits in a failing call or in the
+/// gang's drop, so its destructor must not wait for anything the caller
+/// holds, such as a reply from an earlier wave.
 pub trait GangService<R: WorkerResource = Context>: 'static {
     type Request: Send + 'static;
     type Reply: Send + 'static;
@@ -60,10 +63,16 @@ pub struct ServiceHandle<S> {
 }
 
 /// One persistent host thread per worker. An installation or request wave
-/// exclusively borrows the gang until all workers have replied. On failure
-/// the gang joins its threads before returning and refuses further work.
+/// exclusively borrows the gang until all workers have replied. When a
+/// worker fails, that call drops the replies it gathered and then joins
+/// every thread before it returns, and the gang refuses further work.
+/// Dropping the gang joins its threads too.
 pub struct DeviceGang<R: WorkerResource = Context> {
-    workers: Option<Vec<WorkerThread<R>>>,
+    workers: Option<Workers<R>>,
+    /// Key `i` belongs to the service at index `i` of every worker's
+    /// `WorkerState::services`. `install` keeps them in step: it adds the
+    /// key only after every worker has pushed its instance, and any failure
+    /// retires the gang.
     services: Vec<Arc<()>>,
 }
 
@@ -86,8 +95,10 @@ impl<R: WorkerResource> WorkerThread<R> {
         let (jobs, incoming) = mpsc::channel::<Job<R>>();
         let (ready, reply) = mpsc::channel();
         let failed = ready.clone();
+        // Linux keeps 15 bytes of a thread name, and this one ends in the
+        // index that tells the workers apart.
         let thread = Builder::new()
-            .name(format!("jolt-cuda-gang-{}", id.index))
+            .name(format!("cuda-gang-{}", id.index))
             .spawn(move || {
                 let resource = match R::open(id.ordinal, options) {
                     Ok(resource) => resource,
@@ -134,37 +145,30 @@ impl<R: WorkerResource> WorkerThread<R> {
     }
 }
 
+/// Dropping the workers joins every thread, after closing every job queue:
+/// a worker runs until its queue closes.
+struct Workers<R>(Vec<WorkerThread<R>>);
+
+impl<R> Drop for Workers<R> {
+    fn drop(&mut self) {
+        let threads: Vec<_> = self.0.drain(..).map(|worker| worker.thread).collect();
+        for thread in threads {
+            if thread.join().is_err() {
+                tracing::error!("CUDA gang worker panicked");
+            }
+        }
+    }
+}
+
 struct Pending<T> {
     id: WorkerId,
     reply: Receiver<Result<T, CudaError>>,
 }
 
-impl<T> Pending<T> {
-    fn gather(pending: Vec<Self>) -> Result<Vec<T>, CudaError> {
-        let mut replies = Vec::with_capacity(pending.len());
-        let mut failures = Vec::new();
-        for Self { id, reply } in pending {
-            match reply.recv().unwrap_or(Err(CudaError::WorkerStopped)) {
-                Ok(value) => replies.push(value),
-                Err(source) => failures.push(WorkerFailure { worker: id, source }),
-            }
-        }
-        failures.sort_by_key(|failure| (Reverse(failure.source.class()), failure.worker.index));
-        let mut failures = failures.into_iter();
-        if let Some(primary) = failures.next() {
-            Err(CudaError::Wave {
-                primary: Box::new(primary),
-                others: failures.collect(),
-            })
-        } else {
-            Ok(replies)
-        }
-    }
-}
-
 impl<R: WorkerResource> DeviceGang<R> {
-    /// Opens 1, 2, 4 or 8 workers in ordinal-list order. Failure to open a
-    /// worker tears down all workers that started successfully.
+    /// Opens 1, 2, 4 or 8 workers, one per ordinal: a worker's index is its
+    /// ordinal's position in the list. The workers open concurrently, and
+    /// failure to open one tears down all that started successfully.
     pub fn new(ordinals: &[u32], options: &R::Options) -> Result<Self, CudaError> {
         if !matches!(ordinals.len(), 1 | 2 | 4 | 8) {
             return Err(CudaError::Contract {
@@ -174,13 +178,13 @@ impl<R: WorkerResource> DeviceGang<R> {
                 },
             });
         }
-        let mut workers = Vec::with_capacity(ordinals.len());
+        let mut workers = Workers(Vec::with_capacity(ordinals.len()));
         let pending = ordinals
             .iter()
             .enumerate()
             .map(|(index, &ordinal)| {
                 let id = WorkerId { index, ordinal };
-                WorkerThread::spawn(id, options.clone(), &mut workers)
+                WorkerThread::spawn(id, options.clone(), &mut workers.0)
             })
             .collect();
         let mut gang = Self {
@@ -200,6 +204,7 @@ impl<R: WorkerResource> DeviceGang<R> {
         let workers = self.workers.as_ref().ok_or(CudaError::GangRetired)?;
         let factory = Arc::new(factory);
         let pending = workers
+            .0
             .iter()
             .map(|worker| {
                 let factory = Arc::clone(&factory);
@@ -237,16 +242,17 @@ impl<R: WorkerResource> DeviceGang<R> {
             .iter()
             .position(|key| Arc::ptr_eq(key, &service.key))
             .ok_or_else(invalid_service)?;
-        if requests.len() != workers.len() {
+        if requests.len() != workers.0.len() {
             return Err(CudaError::Contract {
                 operation: "DeviceGang::wave",
                 violation: Violation::WaveSize {
                     requests: requests.len(),
-                    workers: workers.len(),
+                    workers: workers.0.len(),
                 },
             });
         }
         let pending = workers
+            .0
             .iter()
             .zip(requests)
             .map(|(worker, request)| {
@@ -264,23 +270,29 @@ impl<R: WorkerResource> DeviceGang<R> {
     }
 
     fn finish<T>(&mut self, pending: Vec<Pending<T>>) -> Result<Vec<T>, CudaError> {
-        Pending::gather(pending).inspect_err(|_| self.retire())
-    }
-
-    fn retire(&mut self) {
-        if let Some(workers) = self.workers.take() {
-            let threads: Vec<_> = workers.into_iter().map(|worker| worker.thread).collect();
-            for thread in threads {
-                if thread.join().is_err() {
-                    tracing::error!("CUDA gang worker panicked");
-                }
+        let mut replies = Vec::with_capacity(pending.len());
+        let mut failures = Vec::new();
+        for Pending { id, reply } in pending {
+            match reply.recv().unwrap_or(Err(CudaError::WorkerStopped)) {
+                Ok(value) => replies.push(value),
+                Err(source) => failures.push(WorkerFailure { worker: id, source }),
             }
         }
-    }
-}
-
-impl<R: WorkerResource> Drop for DeviceGang<R> {
-    fn drop(&mut self) {
-        self.retire();
+        failures.sort_by_key(|failure| (Reverse(failure.source.class()), failure.worker.index));
+        let mut failures = failures.into_iter();
+        let Some(primary) = failures.next() else {
+            return Ok(replies);
+        };
+        // Take the workers before the gathered replies drop, so a reply whose
+        // destructor panics cannot leave the gang usable. Join only after
+        // they drop: a service's destructor may wait for them, and nothing
+        // else can drop them.
+        let retired = self.workers.take();
+        drop(replies);
+        drop(retired);
+        Err(CudaError::Wave {
+            primary: Box::new(primary),
+            others: failures.collect(),
+        })
     }
 }
