@@ -3,11 +3,31 @@
 use super::{accepts_word, SpongePow};
 #[cfg(all(feature = "parallel", target_has_atomic = "64"))]
 use rayon::prelude::{IntoParallelIterator, ParallelIterator};
-#[cfg(all(feature = "parallel", target_has_atomic = "64"))]
-use rayon::{ThreadPool, ThreadPoolBuildError, ThreadPoolBuilder};
+#[cfg(all(
+    feature = "parallel",
+    target_has_atomic = "64",
+    not(target_family = "wasm")
+))]
+use rayon::{ThreadPoolBuildError, ThreadPoolBuilder};
+#[cfg(all(
+    feature = "parallel",
+    target_has_atomic = "64",
+    not(target_family = "wasm")
+))]
+use std::error::Error;
+#[cfg(all(
+    feature = "parallel",
+    target_has_atomic = "64",
+    not(target_family = "wasm")
+))]
+use std::panic::AssertUnwindSafe;
 #[cfg(all(feature = "parallel", target_has_atomic = "64"))]
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(all(feature = "parallel", target_has_atomic = "64"))]
+#[cfg(all(
+    feature = "parallel",
+    target_has_atomic = "64",
+    not(target_family = "wasm")
+))]
 use std::sync::OnceLock;
 
 /// Evaluates nonce checks for a prover's search without access to its live transcript.
@@ -73,27 +93,88 @@ fn run<const COUNT: bool>(
     }
 }
 
+#[cfg(all(
+    feature = "parallel",
+    target_has_atomic = "64",
+    not(target_family = "wasm")
+))]
+fn init_global_pool_threads(
+    build_global: impl FnOnce() -> Result<(), ThreadPoolBuildError>,
+    current_num_threads: impl FnOnce() -> usize,
+) -> Option<usize> {
+    match build_global() {
+        Ok(()) => Some(current_num_threads()),
+        // `ThreadPoolBuildError::source()` is `Some(io::Error)` on worker
+        // startup failure and `None` when the global pool was already initialized.
+        Err(err) if Error::source(&err).is_some() => None,
+        Err(_) => std::panic::catch_unwind(AssertUnwindSafe(current_num_threads)).ok(),
+    }
+}
+
+#[cfg(all(
+    feature = "parallel",
+    target_has_atomic = "64",
+    any(test, target_family = "wasm")
+))]
+fn search_in_active_pool_or_serial<const COUNT: bool>(
+    pow: SpongePow,
+    candidates: &(impl Candidates + Sync),
+    first: u64,
+) -> (Option<u64>, u64) {
+    let last = pow.last_nonce();
+    if first > last {
+        return (None, 0);
+    }
+    if pow.bits >= 10 && rayon::current_thread_index().is_some() {
+        let threads = rayon::current_num_threads();
+        if threads > 1 {
+            return pooled::<COUNT>(pow, candidates, first, last, threads);
+        }
+    }
+    sequential::<COUNT>(pow, candidates, first, last)
+}
+
 #[cfg(all(feature = "parallel", target_has_atomic = "64"))]
 fn search_parallel_suffix<const COUNT: bool>(
     pow: SpongePow,
     candidates: &(impl Candidates + Sync),
     first: u64,
 ) -> (Option<u64>, u64) {
-    // Looking up the global pool can panic if Rayon cannot start workers.
-    // Cache a fallible local pool, including failure, for callers outside Rayon.
-    static POOL: OnceLock<Option<ThreadPool>> = OnceLock::new();
-    search_parallel_with_pool::<COUNT>(pow, candidates, first, &POOL, || {
-        ThreadPoolBuilder::new().build()
-    })
+    #[cfg(target_family = "wasm")]
+    {
+        // On Wasm, `build_global()` fails thread creation inside Rayon's global
+        // `Once` and leaves the global registry empty, breaking Rayon's own
+        // single-thread fallback. Use an active pool if the caller installed
+        // one; otherwise search serially without touching global pool init.
+        search_in_active_pool_or_serial::<COUNT>(pow, candidates, first)
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        // Calling `rayon::current_num_threads()` directly outside Rayon can panic
+        // if worker startup fails. Probe the global pool once through `build_global()`
+        // so pre-configured pools (such as `--threads 1`) are respected without
+        // spawning a private all-core pool, and cache startup failure for serial fallback.
+        static GLOBAL_THREADS: OnceLock<Option<usize>> = OnceLock::new();
+        search_parallel_with_pool::<COUNT>(pow, candidates, first, &GLOBAL_THREADS, || {
+            init_global_pool_threads(
+                || ThreadPoolBuilder::new().build_global(),
+                rayon::current_num_threads,
+            )
+        })
+    }
 }
 
-#[cfg(all(feature = "parallel", target_has_atomic = "64"))]
+#[cfg(all(
+    feature = "parallel",
+    target_has_atomic = "64",
+    not(target_family = "wasm")
+))]
 fn search_parallel_with_pool<const COUNT: bool>(
     pow: SpongePow,
     candidates: &(impl Candidates + Sync),
     first: u64,
-    pool: &OnceLock<Option<ThreadPool>>,
-    build_pool: impl FnOnce() -> Result<ThreadPool, ThreadPoolBuildError>,
+    global_threads: &OnceLock<Option<usize>>,
+    resolve_global_threads: impl FnOnce() -> Option<usize>,
 ) -> (Option<u64>, u64) {
     let last = pow.last_nonce();
     if first > last {
@@ -114,8 +195,8 @@ fn search_parallel_with_pool<const COUNT: bool>(
         return search(rayon::current_num_threads());
     }
 
-    match pool.get_or_init(|| build_pool().ok()) {
-        Some(pool) => pool.install(|| search(pool.current_num_threads())),
+    match *global_threads.get_or_init(resolve_global_threads) {
+        Some(threads) => search(threads),
         None => sequential::<COUNT>(pow, candidates, first, last),
     }
 }
