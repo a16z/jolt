@@ -54,7 +54,7 @@ compile_error!("binary_* cfgs disagree with rustc target features; set them thro
 #[cfg(binary_arm_pmull)]
 #[path = "arch/aarch64.rs"]
 mod arch;
-#[cfg(binary_x86_clmul)]
+#[cfg(target_arch = "x86_64")]
 #[path = "arch/x86_64.rs"]
 mod arch;
 

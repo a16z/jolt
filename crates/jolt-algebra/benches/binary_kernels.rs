@@ -63,6 +63,51 @@ fn bench_accumulators<F: Field + WithAccumulator>(c: &mut Criterion, name: &str)
     group.finish();
 }
 
+fn bench_f128_slice_ops(c: &mut Criterion, name: &str) {
+    let mut rng = ChaCha20Rng::seed_from_u64(0x6275_7474_6572_666c);
+    let twiddle = F128::random(&mut rng);
+    for len in [32usize, 1024] {
+        let top_init: Vec<_> = (0..len).map(|_| F128::random(&mut rng)).collect();
+        let bot_init: Vec<_> = (0..len).map(|_| F128::random(&mut rng)).collect();
+        let data_init: Vec<_> = (0..2 * len).map(|_| F128::random(&mut rng)).collect();
+
+        let mut group = c.benchmark_group(format!("{name}/slice_{len}"));
+        let _ = group.throughput(Throughput::Elements(len as u64));
+
+        let mut top = top_init.clone();
+        let mut bot = bot_init.clone();
+        let _ = group.bench_function("butterfly", |bencher| {
+            bencher.iter(|| {
+                F128::butterfly_assign(
+                    black_box(&mut top),
+                    black_box(&mut bot),
+                    black_box(twiddle),
+                );
+            });
+        });
+
+        let mut top = top_init;
+        let mut bot = bot_init;
+        let _ = group.bench_function("transpose_butterfly", |bencher| {
+            bencher.iter(|| {
+                F128::transpose_butterfly_assign(
+                    black_box(&mut top),
+                    black_box(&mut bot),
+                    black_box(twiddle),
+                );
+            });
+        });
+
+        let mut data = data_init;
+        let _ = group.bench_function("fold_adjacent", |bencher| {
+            bencher.iter(|| {
+                F128::fold_adjacent_assign(black_box(&mut data), black_box(twiddle));
+            });
+        });
+        group.finish();
+    }
+}
+
 fn binary_kernels(c: &mut Criterion) {
     let f128_group = if cfg!(feature = "f128-external-mul") {
         "F128 (external test provider)"
@@ -89,6 +134,7 @@ fn binary_kernels(c: &mut Criterion) {
     bench_accumulators::<F192>(c, "F192");
     bench_field(c, "F64", a64, b64);
     bench_field(c, f128_group, a128, b128);
+    bench_f128_slice_ops(c, f128_group);
     bench_field(
         c,
         "F192",

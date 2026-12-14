@@ -62,7 +62,43 @@ pub(super) fn multiply128_word(a: u128, word: u64) -> u128 {
     let a = NativeWord::from_u128(a);
     let b = NativeWord::from_u64(word);
     let [low, middle] = a.word_products128(b);
-    (low ^ middle.low_to_high() ^ middle.tail128()).to_u128()
+    low.xor3(middle.low_to_high(), middle.tail128()).to_u128()
+}
+
+/// Precomputed scalar multiplier `t` for slice kernels, storing `[t_lo, u_lo]`
+/// and `[t_hi, u_hi]` where `u = x^64 * t mod P`. Eliminates the `x^128..x^255`
+/// limb so each multiply-add needs only one `tail128` fold.
+#[cfg(any(
+    test,
+    not(any(feature = "f128-external-mul", feature = "binary-mul-count"))
+))]
+#[derive(Clone, Copy)]
+pub(super) struct PrecomputedScalar128 {
+    k_lo: NativeWord,
+    k_hi: NativeWord,
+}
+
+#[cfg(any(
+    test,
+    not(any(feature = "f128-external-mul", feature = "binary-mul-count"))
+))]
+impl PrecomputedScalar128 {
+    #[inline]
+    pub(super) fn new(scalar: u128) -> Self {
+        let t = NativeWord::from_u128(scalar);
+        let u = t.low_to_high() ^ t.tail128();
+        Self {
+            k_lo: t.zip_lo64(u),
+            k_hi: t.zip_hi64(u),
+        }
+    }
+
+    #[inline]
+    pub(super) fn mul_add_word(self, addend: NativeWord, rhs: NativeWord) -> NativeWord {
+        let low = addend.xor3(rhs.mul_ll(self.k_lo), rhs.mul_hh(self.k_lo));
+        let mid = rhs.mul_ll(self.k_hi) ^ rhs.mul_hh(self.k_hi);
+        low.xor3(mid.low_to_high(), mid.tail128())
+    }
 }
 
 #[inline]
@@ -88,7 +124,7 @@ fn product128_words_with<const KARATSUBA: bool>(a: NativeWord, b: NativeWord) ->
     if KARATSUBA {
         let t0 = a.mul_ll(b);
         let t2 = a.mul_hh(b);
-        [t0, (a ^ a.swap64()).mul_ll(b ^ b.swap64()) ^ t0 ^ t2, t2]
+        [t0, (a ^ a.swap64()).mul_ll(b ^ b.swap64()).xor3(t0, t2), t2]
     } else {
         let [low, cross0, cross1, high] = a.schoolbook128(b);
         [low, cross0 ^ cross1, high]
@@ -97,11 +133,15 @@ fn product128_words_with<const KARATSUBA: bool>(a: NativeWord, b: NativeWord) ->
 
 #[inline]
 pub(super) fn accumulate128(acc: Unreduced128, a: u128, b: u128) -> Unreduced128 {
-    let product = product128_words_with::<{ NativeWord::KARATSUBA_ACCUMULATOR128 }>(
-        NativeWord::from_accumulator_u128(a),
-        NativeWord::from_accumulator_u128(b),
-    );
-    std::array::from_fn(|i| acc[i] ^ product[i])
+    let a = NativeWord::from_accumulator_u128(a);
+    let b = NativeWord::from_accumulator_u128(b);
+    if NativeWord::KARATSUBA_ACCUMULATOR128 {
+        let product = product128_words_with::<true>(a, b);
+        std::array::from_fn(|i| acc[i] ^ product[i])
+    } else {
+        let [low, cross0, cross1, high] = a.schoolbook128(b);
+        [acc[0] ^ low, acc[1].xor3(cross0, cross1), acc[2] ^ high]
+    }
 }
 
 #[inline]
@@ -130,8 +170,8 @@ fn reduce128_with<const SHIFT: bool>([t0, t1, t2]: Unreduced128) -> u128 {
 #[cfg(not(binary_x86_gfni))]
 #[inline]
 pub(super) fn reduce128_products([t0, t1, t2]: Unreduced128) -> u128 {
-    let t1 = t1 ^ t2.low_to_high() ^ t2.tail128();
-    (t0 ^ t1.low_to_high() ^ t1.tail128()).to_u128()
+    let t1 = t1.xor3(t2.low_to_high(), t2.tail128());
+    t0.xor3(t1.low_to_high(), t1.tail128()).to_u128()
 }
 
 #[inline]

@@ -57,6 +57,16 @@ impl F128 {
         unsafe { std::slice::from_raw_parts(elements.as_ptr().cast(), elements.len()) }
     }
 
+    #[cfg(all(
+        any(binary_clmul, target_arch = "x86_64"),
+        not(any(feature = "f128-external-mul", feature = "binary-mul-count"))
+    ))]
+    #[inline]
+    pub(super) fn as_raw_slice_mut(elements: &mut [Self]) -> &mut [u128] {
+        // SAFETY: F128 is transparent over u128, with the same layout and lifetime.
+        unsafe { std::slice::from_raw_parts_mut(elements.as_mut_ptr().cast(), elements.len()) }
+    }
+
     /// Reads process-wide product totals without resetting active measurements.
     /// See [`Self::take_multiplication_counts`] for the order of the counters.
     #[cfg(feature = "binary-mul-count")]

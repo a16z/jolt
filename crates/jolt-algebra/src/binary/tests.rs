@@ -270,3 +270,83 @@ fn f128_raw_slice_preserves_coefficient_order() {
     assert_eq!(F128::as_raw_slice(&fields[1..]), &raw[1..]);
     assert_eq!(F128::as_raw_slice(&[]), [0u128; 0]);
 }
+
+#[test]
+fn f128_exhaustive_basis_products_and_reduction_edge_cases() {
+    use super::reduction::affine_matrix;
+
+    // Cross-64-bit-lane carry, top-bit modulus fold, and second overflow fold.
+    assert_eq!(
+        (F128::from_raw(1u128 << 63) * F128::from_raw(2)).to_raw(),
+        1u128 << 64
+    );
+    assert_eq!(
+        (F128::from_raw(1u128 << 127) * F128::from_raw(2)).to_raw(),
+        0x87
+    );
+    assert_eq!(
+        (F128::from_raw(1u128 << 127) * F128::from_raw(1u128 << 127)).to_raw(),
+        0xc000_0000_0000_0000_0000_0000_0000_1067
+    );
+
+    // Emulates `vgf2p8affineqb` on one 64-bit lane to verify the AVX-512 GFNI
+    // tail reduction algebra on every platform (including ARM64).
+    let gf2p8affine = |lane: u64, matrix: u64| -> u64 {
+        let mut out = 0u64;
+        for byte_idx in 0..8 {
+            let x = ((lane >> (8 * byte_idx)) & 0xff) as u8;
+            let mut y = 0u8;
+            for bit in 0..8 {
+                let row = ((matrix >> ((7 - bit) * 8)) & 0xff) as u8;
+                let parity = (x & row).count_ones() & 1;
+                y |= (parity as u8) << bit;
+            }
+            out |= u64::from(y) << (8 * byte_idx);
+        }
+        out
+    };
+    let mat_lo = affine_matrix::<true>(0, 0);
+    let mat_hi = affine_matrix::<true>(0, 8);
+    let gfni_mul_add_precomputed = |addend: u128, rhs: u128, scalar: u128| -> u128 {
+        let u = super::reduction::reduce128([scalar << 64, scalar >> 64]);
+        let (r_lo, r_hi) = (rhs as u64, (rhs >> 64) as u64);
+        let (t_lo, t_hi) = (scalar as u64, (scalar >> 64) as u64);
+        let (u_lo, u_hi) = (u as u64, (u >> 64) as u64);
+        let low = addend ^ portable::product64(r_lo, t_lo) ^ portable::product64(r_hi, u_lo);
+        let mid = portable::product64(r_lo, t_hi) ^ portable::product64(r_hi, u_hi);
+        let mid_lo = mid as u64;
+        let mid_hi = (mid >> 64) as u64;
+        let img_lo = gf2p8affine(mid_hi, mat_lo);
+        let img_hi = gf2p8affine(mid_hi, mat_hi);
+        let lo_and_mid_lo = u128::from(img_lo) | (u128::from(mid_lo) << 64);
+        let carry = u128::from(img_hi << 8) | (u128::from(img_hi >> 56) << 64);
+        low ^ lo_and_mid_lo ^ carry
+    };
+
+    for i in 0..128 {
+        let a = 1u128 << i;
+        let af = F128::from_raw(a);
+        for j in 0..128 {
+            let b = 1u128 << j;
+            let expected = portable::multiply128(a, b);
+            assert_eq!((af * F128::from_raw(b)).to_raw(), expected);
+            let addend = a ^ b;
+            assert_eq!(gfni_mul_add_precomputed(addend, a, b), addend ^ expected);
+            #[cfg(binary_clmul)]
+            {
+                let product = portable::product128(a, b);
+                for (raw, reduced) in kernels::variants128(a, b) {
+                    assert_eq!(raw, product);
+                    for value in reduced {
+                        assert_eq!(value, expected);
+                    }
+                }
+                let scalar = kernels::PrecomputedScalar128::new(b);
+                let res = scalar
+                    .mul_add_word(NativeWord::from_u128(addend), NativeWord::from_u128(a))
+                    .to_u128();
+                assert_eq!(res, addend ^ expected);
+            }
+        }
+    }
+}

@@ -1,8 +1,33 @@
 #[cfg(binary_x86_gfni)]
 use super::reduction::affine_matrix;
-#[cfg(not(binary_x86_gfni))]
+#[cfg(all(binary_x86_clmul, not(binary_x86_gfni)))]
 use super::reduction::{MODULUS128, MODULUS64};
+#[cfg(binary_x86_clmul)]
 use super::word::Word;
+#[cfg(all(
+    binary_x86_clmul,
+    target_feature = "avx512f",
+    target_feature = "avx512vl"
+))]
+use std::arch::x86_64::_mm_ternarylogic_epi64;
+#[cfg(all(
+    binary_x86_clmul,
+    any(
+        test,
+        not(any(feature = "f128-external-mul", feature = "binary-mul-count"))
+    )
+))]
+use std::arch::x86_64::_mm_unpackhi_epi64;
+#[cfg(all(
+    binary_x86_clmul,
+    any(
+        test,
+        binary_x86_gfni,
+        not(any(feature = "f128-external-mul", feature = "binary-mul-count"))
+    )
+))]
+use std::arch::x86_64::_mm_unpacklo_epi64;
+#[cfg(binary_x86_clmul)]
 use std::arch::x86_64::{
     __m128i, _mm_clmulepi64_si128, _mm_cvtsi128_si64, _mm_cvtsi64_si128, _mm_shuffle_epi32,
     _mm_slli_epi64, _mm_slli_si128, _mm_srli_epi64, _mm_srli_si128, _mm_xor_si128,
@@ -11,7 +36,7 @@ use std::arch::x86_64::{
 #[cfg(binary_x86_gfni)]
 use std::arch::x86_64::{
     _mm_gf2p8affine_epi64_epi8, _mm_set1_epi64x, _mm_set_epi64x, _mm_setzero_si128,
-    _mm_unpacklo_epi64, _mm_unpacklo_epi8,
+    _mm_unpacklo_epi8,
 };
 
 #[cfg(binary_x86_vpclmul)]
@@ -20,9 +45,11 @@ use std::arch::x86_64::{
     _mm256_extracti128_si256, _mm256_permute4x64_epi64,
 };
 
+#[cfg(binary_x86_clmul)]
 #[derive(Clone, Copy)]
 pub(super) struct NativeWord(__m128i);
 
+#[cfg(binary_x86_clmul)]
 impl Word for NativeWord {
     type Unreduced64 = Self;
     const SCALAR_ACCUMULATOR64: bool = false;
@@ -246,6 +273,26 @@ impl Word for NativeWord {
         unsafe { Self(_mm_shuffle_epi32::<0x4e>(self.0)) }
     }
 
+    #[cfg(any(
+        test,
+        not(any(feature = "f128-external-mul", feature = "binary-mul-count"))
+    ))]
+    #[inline]
+    fn zip_lo64(self, rhs: Self) -> Self {
+        // SAFETY: SSE2 is baseline on x86_64.
+        unsafe { Self(_mm_unpacklo_epi64(self.0, rhs.0)) }
+    }
+
+    #[cfg(any(
+        test,
+        not(any(feature = "f128-external-mul", feature = "binary-mul-count"))
+    ))]
+    #[inline]
+    fn zip_hi64(self, rhs: Self) -> Self {
+        // SAFETY: SSE2 is baseline on x86_64.
+        unsafe { Self(_mm_unpackhi_epi64(self.0, rhs.0)) }
+    }
+
     #[inline]
     fn to_u128(self) -> u128 {
         // SAFETY: both types have 128 bits, all bit patterns are valid, and x86_64 is little-endian.
@@ -256,6 +303,19 @@ impl Word for NativeWord {
     fn xor(self, rhs: Self) -> Self {
         // SAFETY: SSE2 is baseline on x86_64.
         unsafe { Self(_mm_xor_si128(self.0, rhs.0)) }
+    }
+
+    #[inline]
+    fn xor3(self, b: Self, c: Self) -> Self {
+        #[cfg(all(target_feature = "avx512f", target_feature = "avx512vl"))]
+        // SAFETY: `avx512f` and `avx512vl` enable 128-bit `vpternlogq`; 0x96 is `a ^ b ^ c`.
+        unsafe {
+            Self(_mm_ternarylogic_epi64::<0x96>(self.0, b.0, c.0))
+        }
+        #[cfg(not(all(target_feature = "avx512f", target_feature = "avx512vl")))]
+        {
+            self ^ b ^ c
+        }
     }
 
     #[inline]
@@ -295,6 +355,7 @@ impl Word for NativeWord {
     }
 }
 
+#[cfg(binary_x86_clmul)]
 impl NativeWord {
     #[cfg(not(binary_x86_vpclmul))]
     #[inline]
@@ -308,5 +369,175 @@ impl NativeWord {
     fn mul_hl(self, rhs: Self) -> Self {
         // SAFETY: the module cfg guarantees pclmulqdq.
         unsafe { Self(_mm_clmulepi64_si128::<0x01>(self.0, rhs.0)) }
+    }
+}
+
+/// Runtime-dispatched 4-wide `F128` slice kernels using AVX-512F + VPCLMULQDQ + GFNI.
+#[cfg(not(any(feature = "f128-external-mul", feature = "binary-mul-count")))]
+pub(super) mod avx512 {
+    use super::super::reduction::{affine_matrix, reduce128};
+    use std::arch::x86_64::{
+        __m512i, _mm512_clmulepi64_epi128, _mm512_gf2p8affine_epi64_epi8, _mm512_loadu_si512,
+        _mm512_set_epi64, _mm512_shuffle_epi32, _mm512_shuffle_i64x2, _mm512_slli_epi64,
+        _mm512_srli_epi64, _mm512_storeu_si512, _mm512_ternarylogic_epi64, _mm512_unpackhi_epi64,
+        _mm512_unpacklo_epi64, _mm512_xor_si512,
+    };
+
+    #[inline]
+    pub(in crate::binary) fn is_available() -> bool {
+        std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("vpclmulqdq")
+            && std::arch::is_x86_feature_detected!("gfni")
+    }
+
+    #[derive(Clone, Copy)]
+    struct PrecomputedScalarX4 {
+        k_lo: __m512i,
+        k_hi: __m512i,
+        mat_tail: __m512i,
+    }
+
+    impl PrecomputedScalarX4 {
+        /// Precomputes `[t_lo, u_lo]` and `[t_hi, u_hi]` where `u = x^64 * t mod P`
+        /// across all four 128-bit lanes, together with the GFNI byte-tail matrices.
+        #[target_feature(enable = "avx512f,vpclmulqdq,gfni")]
+        #[inline]
+        fn new(scalar: u128) -> Self {
+            let u = reduce128([scalar << 64, scalar >> 64]);
+            let t_lo = scalar as u64 as i64;
+            let t_hi = (scalar >> 64) as u64 as i64;
+            let u_lo = u as u64 as i64;
+            let u_hi = (u >> 64) as u64 as i64;
+            let m0 = const { affine_matrix::<true>(0, 0) } as i64;
+            let m8 = const { affine_matrix::<true>(0, 8) } as i64;
+            Self {
+                k_lo: _mm512_set_epi64(u_lo, t_lo, u_lo, t_lo, u_lo, t_lo, u_lo, t_lo),
+                k_hi: _mm512_set_epi64(u_hi, t_hi, u_hi, t_hi, u_hi, t_hi, u_hi, t_hi),
+                mat_tail: _mm512_set_epi64(m8, m0, m8, m0, m8, m0, m8, m0),
+            }
+        }
+    }
+
+    /// Computes `addend + rhs * scalar` across four 128-bit lanes in `F128` using
+    /// `vpclmulqdq`, `vgf2p8affineqb` (reusing `reduction::affine_matrix`), and `vpternlogq`.
+    #[target_feature(enable = "avx512f,vpclmulqdq,gfni")]
+    #[inline]
+    fn mul_add_x4(addend: __m512i, rhs: __m512i, scalar: PrecomputedScalarX4) -> __m512i {
+        let p0 = _mm512_clmulepi64_epi128::<0x00>(rhs, scalar.k_lo);
+        let p1 = _mm512_clmulepi64_epi128::<0x11>(rhs, scalar.k_lo);
+        let p2 = _mm512_clmulepi64_epi128::<0x00>(rhs, scalar.k_hi);
+        let p3 = _mm512_clmulepi64_epi128::<0x11>(rhs, scalar.k_hi);
+        let low = _mm512_ternarylogic_epi64::<0x96>(addend, p0, p1);
+        let mid = _mm512_xor_si512(p2, p3);
+        let mid_hi = _mm512_shuffle_epi32::<0xee>(mid);
+        let image = _mm512_gf2p8affine_epi64_epi8::<0>(mid_hi, scalar.mat_tail);
+        // `[image.lo, mid.lo]` packs the non-carry tail bytes with `mid.low_to_high()`.
+        let lo_and_mid_lo = _mm512_unpacklo_epi64(image, mid);
+        let carry = _mm512_unpackhi_epi64(
+            _mm512_slli_epi64::<8>(image),
+            _mm512_srli_epi64::<56>(image),
+        );
+        _mm512_ternarylogic_epi64::<0x96>(low, lo_and_mid_lo, carry)
+    }
+
+    /// Processes the 4-element-aligned prefix of `butterfly_assign` and returns
+    /// the number of elements handled.
+    ///
+    /// # Safety
+    /// Caller must verify `is_available()` (`avx512f`, `vpclmulqdq`, `gfni`).
+    #[target_feature(enable = "avx512f,vpclmulqdq,gfni")]
+    pub(in crate::binary) unsafe fn butterfly_assign_x4(
+        top: &mut [u128],
+        bot: &mut [u128],
+        twiddle: u128,
+    ) -> usize {
+        let chunks = top.len().min(bot.len()) / 4;
+        if chunks == 0 {
+            return 0;
+        }
+        let scalar = PrecomputedScalarX4::new(twiddle);
+        let top_ptr = top.as_mut_ptr().cast::<__m512i>();
+        let bot_ptr = bot.as_mut_ptr().cast::<__m512i>();
+        for i in 0..chunks {
+            // SAFETY: `i < chunks` guarantees `4 * i + 4 <= top.len().min(bot.len())`.
+            // `top` and `bot` are disjoint `&mut` slices; unaligned loads/stores
+            // do not require 64-byte alignment on `u128` buffers.
+            unsafe {
+                let a = _mm512_loadu_si512(top_ptr.add(i));
+                let b = _mm512_loadu_si512(bot_ptr.add(i));
+                let new_top = mul_add_x4(a, b, scalar);
+                let new_bot = _mm512_xor_si512(b, new_top);
+                _mm512_storeu_si512(top_ptr.add(i), new_top);
+                _mm512_storeu_si512(bot_ptr.add(i), new_bot);
+            }
+        }
+        chunks * 4
+    }
+
+    /// Processes the 4-element-aligned prefix of `transpose_butterfly_assign` and
+    /// returns the number of elements handled.
+    ///
+    /// # Safety
+    /// Caller must verify `is_available()` (`avx512f`, `vpclmulqdq`, `gfni`).
+    #[target_feature(enable = "avx512f,vpclmulqdq,gfni")]
+    pub(in crate::binary) unsafe fn transpose_butterfly_assign_x4(
+        top: &mut [u128],
+        bot: &mut [u128],
+        twiddle: u128,
+    ) -> usize {
+        let chunks = top.len().min(bot.len()) / 4;
+        if chunks == 0 {
+            return 0;
+        }
+        let scalar = PrecomputedScalarX4::new(twiddle);
+        let top_ptr = top.as_mut_ptr().cast::<__m512i>();
+        let bot_ptr = bot.as_mut_ptr().cast::<__m512i>();
+        for i in 0..chunks {
+            // SAFETY: `i < chunks` guarantees `4 * i + 4 <= top.len().min(bot.len())`.
+            // `top` and `bot` are disjoint `&mut` slices; unaligned loads/stores
+            // handle 16-byte-aligned `u128` buffers.
+            unsafe {
+                let a = _mm512_loadu_si512(top_ptr.add(i));
+                let b = _mm512_loadu_si512(bot_ptr.add(i));
+                let new_a = _mm512_xor_si512(a, b);
+                let new_b = mul_add_x4(b, new_a, scalar);
+                _mm512_storeu_si512(top_ptr.add(i), new_a);
+                _mm512_storeu_si512(bot_ptr.add(i), new_b);
+            }
+        }
+        chunks * 4
+    }
+
+    /// Processes the 4-pair-aligned prefix of `fold_adjacent_assign` and returns
+    /// the number of output pairs handled.
+    ///
+    /// # Safety
+    /// Caller must verify `is_available()` (`avx512f`, `vpclmulqdq`, `gfni`).
+    #[target_feature(enable = "avx512f,vpclmulqdq,gfni")]
+    pub(in crate::binary) unsafe fn fold_adjacent_assign_x4(
+        data: &mut [u128],
+        challenge: u128,
+    ) -> usize {
+        let chunks = (data.len() / 2) / 4;
+        if chunks == 0 {
+            return 0;
+        }
+        let scalar = PrecomputedScalarX4::new(challenge);
+        let ptr = data.as_mut_ptr().cast::<__m512i>();
+        for i in 0..chunks {
+            // SAFETY: `i < chunks` guarantees `8 * i + 8 <= data.len()`.
+            // Both input vectors `2 * i` and `2 * i + 1` are loaded into registers
+            // before writing the folded output to `i` (which only overlaps at `i == 0`).
+            unsafe {
+                let v0 = _mm512_loadu_si512(ptr.add(2 * i));
+                let v1 = _mm512_loadu_si512(ptr.add(2 * i + 1));
+                let a = _mm512_shuffle_i64x2::<0x88>(v0, v1);
+                let b = _mm512_shuffle_i64x2::<0xdd>(v0, v1);
+                let diff = _mm512_xor_si512(a, b);
+                let folded = mul_add_x4(a, diff, scalar);
+                _mm512_storeu_si512(ptr.add(i), folded);
+            }
+        }
+        chunks * 4
     }
 }

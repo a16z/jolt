@@ -20,6 +20,10 @@ pub(super) const MODULUS8: u8 = 0x1b;
     test,
     binary_x86_gfni,
     all(
+        target_arch = "x86_64",
+        not(any(feature = "f128-external-mul", feature = "binary-mul-count"))
+    ),
+    all(
         not(binary_clmul),
         not(all(target_arch = "riscv64", feature = "xgf128"))
     )
@@ -36,7 +40,14 @@ pub(super) const fn reduce128([low, high]: [u128; 2]) -> u128 {
 
 /// GFNI affine matrix mapping each input byte at `input_shift` bits above the
 /// field width to its reduced image's byte at `output_shift`.
-#[cfg(binary_x86_gfni)]
+#[cfg(any(
+    test,
+    binary_x86_gfni,
+    all(
+        target_arch = "x86_64",
+        not(any(feature = "f128-external-mul", feature = "binary-mul-count"))
+    )
+))]
 pub(super) const fn affine_matrix<const FIELD128: bool>(
     input_shift: u32,
     output_shift: u32,

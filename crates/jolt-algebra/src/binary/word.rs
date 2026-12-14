@@ -25,11 +25,27 @@ pub(super) trait Word: Copy + Default + BitXor<Output = Self> + BitXorAssign {
     fn into_unreduced64(self) -> Self::Unreduced64;
     fn to_u128(self) -> u128;
     fn xor(self, rhs: Self) -> Self;
+    #[inline]
+    fn xor3(self, b: Self, c: Self) -> Self {
+        self ^ b ^ c
+    }
     /// Carry-less product of the low 64-bit lanes.
     fn mul_ll(self, rhs: Self) -> Self;
     /// Carry-less product of the high 64-bit lanes.
     fn mul_hh(self, rhs: Self) -> Self;
     fn swap64(self) -> Self;
+    /// Packs `[self.lo, rhs.lo]` into the two 64-bit lanes.
+    #[cfg(any(
+        test,
+        not(any(feature = "f128-external-mul", feature = "binary-mul-count"))
+    ))]
+    fn zip_lo64(self, rhs: Self) -> Self;
+    /// Packs `[self.hi, rhs.hi]` into the two 64-bit lanes.
+    #[cfg(any(
+        test,
+        not(any(feature = "f128-external-mul", feature = "binary-mul-count"))
+    ))]
+    fn zip_hi64(self, rhs: Self) -> Self;
     fn low_to_high(self) -> Self;
     fn high_to_low(self) -> Self;
     /// Shifts each 64-bit lane left by `N` in `1..64`.
