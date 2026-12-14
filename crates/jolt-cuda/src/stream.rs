@@ -18,7 +18,7 @@ pub enum Lane {
     Transfer,
 }
 
-/// One lane of one context, where copies are enqueued.
+/// One lane of one context, where copies and kernel launches are enqueued.
 #[derive(Clone, Copy)]
 pub struct Stream<'a> {
     pub(crate) context: &'a Rc<ContextInner>,
@@ -28,6 +28,11 @@ pub struct Stream<'a> {
 impl<'a> Stream<'a> {
     pub(crate) fn new(context: &'a Rc<ContextInner>, lane: Lane) -> Self {
         Self { context, lane }
+    }
+
+    /// Waits for every operation already enqueued on this lane.
+    pub fn synchronize(self) -> Result<(), CudaError> {
+        self.raw().bind()?.synchronize()
     }
 
     pub fn lane(self) -> Lane {

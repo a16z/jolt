@@ -13,8 +13,8 @@ use crate::sys::{RawContext, RawPool, RawStream};
 /// Each [`Context::new`] creates a new non-primary context, so threads that
 /// open the same device each get their own. A `Context` is neither `Send` nor
 /// `Sync`, so it stays on the thread that created it, and so do its buffers.
-/// It is destroyed once it and every buffer, staging and fence made from it
-/// have dropped.
+/// It is destroyed once it and every buffer, staging, fence and kernel set
+/// made from it have dropped.
 ///
 /// ```compile_fail
 /// fn assert_send<T: Send>() {}

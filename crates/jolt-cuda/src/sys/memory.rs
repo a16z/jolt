@@ -114,7 +114,7 @@ impl RawPool {
 
 /// Device memory from a pool, freed only by [`RawStream::free`].
 pub(crate) struct DeviceAllocation {
-    address: CUdeviceptr,
+    pub(crate) address: CUdeviceptr,
     bytes: NonZeroUsize,
 }
 
@@ -466,7 +466,8 @@ impl Drop for PinnedMemory {
             // only here. No borrow of the memory is live, and no copy uses
             // it: `complete` waited for the staged copies that read it, and
             // every other copy finished before its call returned (see the
-            // module's note on a failed wait).
+            // module's note on a failed wait). A kernel given the address
+            // has completed, as its launcher's caller guarantees.
             let status =
                 unsafe { (self.context.driver.table.cuMemFreeHost)(self.pointer.as_ptr().cast()) };
             self.context.driver.check(status, "cuMemFreeHost")
@@ -524,9 +525,11 @@ impl<T: Pod> Deref for PinnedBuffer<T> {
     fn deref(&self) -> &[T] {
         // SAFETY: `elements` is aligned for `T` (checked when allocated, or
         // dangling for no bytes) and holds `len` values. They were zeroed
-        // when created and are written only through these slices or by
-        // copies that complete before their call returns (see the module's
-        // note on a failed wait), and every bit pattern is a valid `T`.
+        // when created and are written only through these slices, by copies
+        // that complete before their call returns (see the module's note on
+        // a failed wait), or by a kernel given their address, whose
+        // launcher's caller keeps the host away until it completes. Every
+        // bit pattern is a valid `T`.
         unsafe { slice::from_raw_parts(self.elements(), self.len) }
     }
 }

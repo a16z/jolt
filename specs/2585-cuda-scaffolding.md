@@ -250,7 +250,7 @@ jolt-prover --cuda--> jolt-kernels-cuda --> jolt-kernels (__device seams), jolt-
 
 - The table starts at about 40 entry points: init, driver version, device and attributes, context, stream with priority, event, `cuMemAllocFromPoolAsync`/`cuMemFreeAsync`, pool attributes, `cuMemHostAlloc`, the copies, module load and get-function, `cuLaunchKernel`, and peer access.
 - Each entry names the exported symbol, versioned where the driver versions it (`cuMemcpyHtoDAsync_v2`).
-- The A3 header generator also emits the table's C prototypes into a translation unit that includes `cuda.h`. The toolkit lane compiles it, so a signature that disagrees with the driver's header fails to compile, as kernel prototypes do.
+- `jolt-cuda`'s build script emits a `static_assert` against `cuda.h` for each entry's prototype and each driver type alias. nvcc compiles that translation unit in a `gpu-tests` build, which the GPU-less CUDA lane runs, so a signature or type that disagrees with the driver's header fails to compile, as kernel prototypes do.
 - Each wrapper maps `CUresult` to `CudaError` at the call.
 
 **Context.** A `Context` is bound to the thread that created it (`!Send`, `!Sync`). Device work happens on gang worker threads, never on rayon threads that might move between devices.
@@ -270,20 +270,23 @@ jolt-prover --cuda--> jolt-kernels-cuda --> jolt-kernels (__device seams), jolt-
 - `PinnedBuffer<T>` is page-locked host memory for staging. `copy_in_staged` pipelines a host slice through two pinned buffers, as both sources do. Before refilling a staging buffer, the host waits on the fence of the copy that last read it.
 - `CudaConfig::debug_poison` fills new allocations with `0xA5` for kernel development. Sanitizer initcheck is the CI mechanism.
 
-**Launch.** A kernel is declared once in a dependency-free `abi` module:
+**Launch.** A kernel is declared once in a dependency-free `abi` module, in the set of kernels that one fatbin provides:
 
 ```rust
 jolt_cuda::kernels! {
-    /// Bounds: reads `values[0..len)`, writes `out[0..len / 2)`.
-    fn fold_halves<F: CudaField>(values: DevicePtr<F>, out: DevicePtrMut<F>, challenge: F, len: u32);
+    pub struct FoldKernels<F: CudaField> {
+        /// Bounds: reads `values[0..len)`, writes `out[0..len / 2)`.
+        fn fold_halves(values: DevicePtr<F>, out: DevicePtrMut<F>, challenge: F, len: u32);
+    }
 }
 ```
 
-The macro emits two things:
-- a typed launcher, `FoldHalves::<F>::launch(&self, stream, grid, args…)`, which is `unsafe` with the bounds contract as its `# Safety` section;
-- the C prototype for each instantiated field: `extern "C" __global__ void fold_halves__bn254_fr(const jolt::Bn254Fr*, jolt::Bn254Fr*, jolt::Bn254Fr, uint32_t);`.
+The macro emits three things:
+- the set, a struct with one field per kernel, which `Module::load::<FoldKernels<F>>` returns;
+- a typed launcher per kernel, `FoldHalves::<F>::launch(&self, stream, grid, args…)`, which is `unsafe`, with the kernel's bounds contract closing its `# Safety` section;
+- the C prototype for each instantiated field: `extern "C" __global__ void fold_halves__bn254_fr(jolt::Bn254Fr const*, jolt::Bn254Fr*, jolt::Bn254Fr, uint32_t);`.
 
-Kernel modules wrap the launcher in a safe function that establishes the bounds, so there is one `unsafe` site per kernel. `Module::load` resolves every declared symbol for the instantiated fields when it loads, which is where invariant 12 is enforced.
+Kernel modules wrap the launcher in a safe function that establishes the bounds, so there is one `unsafe` site per kernel. `Module::load` resolves every symbol of the set for the instantiated field when it loads, which is where invariant 12 is enforced.
 
 **ABI structs.** `device_abi!` declares `#[repr(C)]` structs that cross to the device. It emits `const` offset and size assertions on the Rust side and a C struct with `static_assert(offsetof(...))` on the device side. It serves structs whose fields the declaring crate can see.
 
@@ -324,7 +327,7 @@ A build-dependency of `jolt-cuda`'s test kernels and of `jolt-kernels-cuda`.
 
 - **Sources.** `Build::new("family").sources_in("cuda/").compile()` runs one nvcc invocation per family (a `.cu` file), not one concatenated translation unit. Shared code arrives through `#include` from `DEP_JOLT_CUDA_INCLUDE`, which `jolt-cuda` exports with `links = "jolt-cuda"`.
 - **Architectures.** `JOLT_CUDA_ARCHS` (default `75;80;86;89;90;120`) produces a fatbin holding SASS for each listed architecture plus `compute_75` PTX, so newer GPUs JIT-compile and listed ones load native code. The default list needs nvcc 12.8 or later (for `sm_120`); older toolkits set a shorter list.
-- **Rebuild tracking.** nvcc `-MD -MF` depfiles drive `cargo:rerun-if-changed`, so editing a header rebuilds exactly its dependents; there are no hand-listed headers. A depfile cannot name a file added since the last build, so the helper also emits `rerun-if-changed` for each source directory, which Cargo rescans, and `rerun-if-env-changed` for `JOLT_CUDA_ARCHS`, `NVCC` and `CUDA_PATH`.
+- **Rebuild tracking.** nvcc `-MD -MF` depfiles drive `cargo:rerun-if-changed`, so editing a header rebuilds exactly its dependents; there are no hand-listed headers. A depfile cannot name a file added since the last build, so the helper also emits `rerun-if-changed` for each source directory, which Cargo rescans, and, when device code is enabled, `rerun-if-env-changed` for `JOLT_CUDA_ARCHS`, `NVCC` and `CUDA_PATH`.
 - **Without the feature.** If the consumer's device-code feature (`cuda`, or `gpu-tests` for `jolt-cuda`'s test kernels) is off, the helper writes an empty fatbin and nvcc never runs. If it is on and nvcc is missing, the build fails with a message naming `NVCC` and `CUDA_PATH`.
 
 #### Integration (`jolt-kernels-cuda`)

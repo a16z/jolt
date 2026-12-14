@@ -18,9 +18,12 @@ use crate::sys::{
 /// failure selection. The runtime never falls back or retries on its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ErrorClass {
-    /// No usable driver or device, or a gang worker thread the system would
-    /// not start. Use a CPU backend.
+    /// No usable driver or device, a module built without device code, or a
+    /// gang worker thread the system would not start. Use a CPU backend.
     Unavailable,
+    /// The module or a required symbol could not be loaded, whatever status
+    /// the driver gave. Report the setup failure and use a CPU backend.
+    Setup,
     /// The driver refused a request for a reason outside the work itself,
     /// such as device memory another process took, and the context stays
     /// usable. Fail the proof; it may be proved again on the GPU or the CPU.
@@ -107,6 +110,23 @@ pub enum CudaError {
         status: DriverStatus,
     },
 
+    /// The module image is empty: `jolt-cuda-build` wrote it without running
+    /// nvcc, because its crate's device-code feature was off.
+    #[error("the CUDA module image is empty: its crate was built without device code")]
+    NoDeviceCode,
+
+    /// `cuModuleLoadData` failed. Unlike [`Init`](Self::Init), this and
+    /// [`KernelLookup`](Self::KernelLookup) are `Setup` whatever the status:
+    /// invariant 12 of `specs/2585-cuda-scaffolding.md` has a backend load
+    /// its modules while it is constructed, before any proof work, where the
+    /// caller's recourse for every status is a CPU backend.
+    #[error("loading CUDA module failed: {status}")]
+    ModuleLoad { status: DriverStatus },
+
+    /// `cuModuleGetFunction` failed for the symbol `name`.
+    #[error("resolving CUDA kernel {name} failed: {status}")]
+    KernelLookup { name: String, status: DriverStatus },
+
     /// The device cannot allocate from stream-ordered memory pools
     /// (`CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED` is 0), which every
     /// [`DeviceBuffer`](crate::DeviceBuffer) needs.
@@ -168,11 +188,14 @@ pub struct WorkerFailure {
 /// classed [`ErrorClass::Fault`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum Violation {
+    /// A kernel's symbol, its name with any family suffix, is not a C string.
+    #[error("kernel name contains a NUL byte")]
+    InvalidName,
     /// A buffer was used on a lane other than the one that owns it.
     #[error("the buffer belongs to the {owner:?} lane, not the {lane:?} lane")]
     WrongLane { owner: Lane, lane: Lane },
-    /// A buffer or staging was used with a stream of another context.
-    #[error("the buffer or staging belongs to another context")]
+    /// A buffer, staging or module was used with a stream of another context.
+    #[error("the argument or module belongs to another context")]
     OtherContext,
     /// Bytes `[offset, offset + len)` do not lie inside a buffer of
     /// `capacity` bytes.
@@ -205,7 +228,9 @@ impl CudaError {
             | Self::NoDriver { .. }
             | Self::NoDevice { .. }
             | Self::ComputeModeProhibited { .. }
-            | Self::NoMemoryPools { .. } => ErrorClass::Unavailable,
+            | Self::NoMemoryPools { .. }
+            | Self::NoDeviceCode => ErrorClass::Unavailable,
+            Self::ModuleLoad { .. } | Self::KernelLookup { .. } => ErrorClass::Setup,
             Self::Init { status } | Self::Driver { status, .. } => status.class(),
             Self::Contract { .. } | Self::UnusablePinnedMemory { .. } | Self::StagingAbandoned => {
                 ErrorClass::Fault
@@ -271,16 +296,45 @@ mod tests {
         }
     }
 
-    /// A device without memory pools or a worker thread that cannot start is
-    /// unavailable, and a broken contract, unusable pinned memory, an
-    /// abandoned staging or a retired gang is a fault, as the README's Errors
-    /// table gives them.
+    /// The order `DeviceGang` ranks a wave's failures by, as the README's
+    /// "Worker gangs" section gives it.
+    #[test]
+    fn classes_rank_from_least_to_most_severe() {
+        let classes = [
+            ErrorClass::Unavailable,
+            ErrorClass::Setup,
+            ErrorClass::Transient,
+            ErrorClass::Fault,
+        ];
+        assert!(classes.is_sorted_by(|lesser, greater| lesser < greater));
+    }
+
+    /// The class of each error the runtime raises itself, as the README's
+    /// Errors table gives it.
     #[test]
     fn runtime_errors_have_the_specified_class() {
+        // `CUDA_ERROR_NO_BINARY_FOR_GPU` and `CUDA_ERROR_NOT_FOUND`.
+        let [no_binary, not_found] = [209, 500].map(|code| DriverStatus {
+            code,
+            name: None,
+            description: None,
+        });
         let errors = [
             (
                 CudaError::NoMemoryPools { ordinal: 0 },
                 ErrorClass::Unavailable,
+            ),
+            (CudaError::NoDeviceCode, ErrorClass::Unavailable),
+            (
+                CudaError::ModuleLoad { status: no_binary },
+                ErrorClass::Setup,
+            ),
+            (
+                CudaError::KernelLookup {
+                    name: "absent".to_owned(),
+                    status: not_found,
+                },
+                ErrorClass::Setup,
             ),
             (
                 CudaError::Contract {

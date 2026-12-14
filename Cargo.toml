@@ -59,6 +59,7 @@ members = [
   "crates/jolt-metal",
   "crates/jolt-prover",
   "crates/jolt-cuda",
+  "crates/jolt-cuda-build",
   "tracer",
   "common",
   "jolt-platform",
@@ -473,6 +474,7 @@ jolt-claim-expr = { path = "./crates/jolt-claim-expr" }
 jolt-claims = { path = "./crates/jolt-claims" }
 jolt-claims-derive = { path = "./crates/jolt-claims-derive" }
 jolt-crypto = { path = "./crates/jolt-crypto", default-features = false }
+jolt-cuda-build = { path = "./crates/jolt-cuda-build" }
 jolt-dory = { path = "./crates/jolt-dory" }
 jolt-hyperkzg = { path = "./crates/jolt-hyperkzg" }
 jolt-spartan-verifier = { path = "./crates/jolt-spartan-verifier" }
