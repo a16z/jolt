@@ -96,7 +96,7 @@ jobs:
         with:
           target: aarch64-apple-darwin
           cache: false
-      # A cross check: it compiles every target of the crate for macOS but
-      # links nothing, so it needs no macOS runner.
+      # A cross check: it compiles the crate's toolkit-free targets for macOS
+      # but links nothing, so it needs no macOS runner.
       - name: cargo check --target aarch64-apple-darwin
         run: cargo check --locked -p jolt-cuda --all-targets --target aarch64-apple-darwin

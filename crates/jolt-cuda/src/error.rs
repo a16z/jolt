@@ -15,10 +15,11 @@ use crate::sys::{
 /// The runtime classifies; it never falls back or retries on its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorClass {
-    /// No usable driver or device. Use a CPU backend.
+    /// No usable driver or device, or a module built without device code.
+    /// Use a CPU backend.
     Unavailable,
-    /// The module or a required symbol could not be loaded. Report the
-    /// setup failure and use a CPU backend.
+    /// The module or a required symbol could not be loaded, whatever status
+    /// the driver gave. Report the setup failure and use a CPU backend.
     Setup,
     /// The driver refused a request for a reason outside the work itself,
     /// such as device memory another process took, and the context stays
@@ -105,9 +106,20 @@ pub enum CudaError {
         status: DriverStatus,
     },
 
+    /// The module image is empty: `jolt-cuda-build` wrote it without running
+    /// nvcc, because its crate's device-code feature was off.
+    #[error("the CUDA module image is empty: its crate was built without device code")]
+    NoDeviceCode,
+
+    /// `cuModuleLoadData` failed. Unlike [`Init`](Self::Init), this and
+    /// [`KernelLookup`](Self::KernelLookup) are `Setup` whatever the status:
+    /// invariant 12 of `specs/2585-cuda-scaffolding.md` has a backend load
+    /// its modules while it is constructed, before any proof work, where the
+    /// caller's recourse for every status is a CPU backend.
     #[error("loading CUDA module failed: {status}")]
     ModuleLoad { status: DriverStatus },
 
+    /// `cuModuleGetFunction` failed for the symbol `name`.
     #[error("resolving CUDA kernel {name} failed: {status}")]
     KernelLookup { name: String, status: DriverStatus },
 
@@ -143,12 +155,13 @@ pub enum CudaError {
 /// classed [`ErrorClass::Fault`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum Violation {
+    /// A kernel's symbol, its name with any family suffix, is not a C string.
     #[error("kernel name contains a NUL byte")]
     InvalidName,
     /// A buffer was used on a lane other than the one that owns it.
     #[error("the buffer belongs to the {owner:?} lane, not the {lane:?} lane")]
     WrongLane { owner: Lane, lane: Lane },
-    /// A buffer or staging was used with a stream of another context.
+    /// A buffer, staging or module was used with a stream of another context.
     #[error("the argument or module belongs to another context")]
     OtherContext,
     /// Bytes `[offset, offset + len)` do not lie inside a buffer of
@@ -173,7 +186,8 @@ impl CudaError {
             Self::NoDriver { .. }
             | Self::NoDevice { .. }
             | Self::ComputeModeProhibited { .. }
-            | Self::NoMemoryPools { .. } => ErrorClass::Unavailable,
+            | Self::NoMemoryPools { .. }
+            | Self::NoDeviceCode => ErrorClass::Unavailable,
             Self::ModuleLoad { .. } | Self::KernelLookup { .. } => ErrorClass::Setup,
             Self::Init { status } | Self::Driver { status, .. } => status.class(),
             Self::Contract { .. } | Self::UnusablePinnedMemory { .. } | Self::StagingAbandoned => {
@@ -240,15 +254,34 @@ mod tests {
         }
     }
 
-    /// A device without memory pools cannot be used, and a broken contract,
-    /// unusable pinned memory or an abandoned staging is a fault, as the
-    /// README's Errors table gives them.
+    /// A device without memory pools or a module without device code cannot
+    /// be used, a module that fails to load or lacks a kernel is a setup
+    /// failure, and a broken contract, unusable pinned memory or an abandoned
+    /// staging is a fault, as the README's Errors table gives them.
     #[test]
     fn runtime_errors_have_the_specified_class() {
+        // `CUDA_ERROR_NO_BINARY_FOR_GPU` and `CUDA_ERROR_NOT_FOUND`.
+        let [no_binary, not_found] = [209, 500].map(|code| DriverStatus {
+            code,
+            name: None,
+            description: None,
+        });
         let errors = [
             (
                 CudaError::NoMemoryPools { ordinal: 0 },
                 ErrorClass::Unavailable,
+            ),
+            (CudaError::NoDeviceCode, ErrorClass::Unavailable),
+            (
+                CudaError::ModuleLoad { status: no_binary },
+                ErrorClass::Setup,
+            ),
+            (
+                CudaError::KernelLookup {
+                    name: "absent".to_owned(),
+                    status: not_found,
+                },
+                ErrorClass::Setup,
             ),
             (
                 CudaError::Contract {

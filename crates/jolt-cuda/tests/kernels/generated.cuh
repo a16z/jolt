@@ -12,4 +12,4 @@ static_assert(alignof(PublishParams) == 4);
 static_assert(offsetof(PublishParams, index) == 0);
 static_assert(offsetof(PublishParams, delay) == 4);
 extern "C" __global__ void empty();
-extern "C" __global__ void publish(const uint32_t*, uint32_t*, PublishParams);
+extern "C" __global__ void publish(uint32_t const*, uint32_t*, PublishParams);

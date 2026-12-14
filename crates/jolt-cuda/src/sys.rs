@@ -13,7 +13,8 @@
 //! negative enumerator, which GCC and Clang give the type `unsigned int`;
 //! `CUdevice` is `int`; `CUdeviceptr` is `unsigned long long`; `CUcontext`,
 //! `CUstream`, `CUevent`, `CUmemoryPool`, `CUmodule` and `CUfunction`
-//! point to opaque structs.
+//! point to opaque structs. With `gpu-tests` the build script compiles both
+//! the types and the prototypes against the toolkit's `cuda.h`.
 //!
 //! Handles keep their context alive. Device addresses never become host
 //! references. [`memory`] orders copies against host access and documents
@@ -43,26 +44,6 @@ pub(crate) use memory::{byte_len, DeviceAllocation, RawPool, RawStaging};
 pub use module::{Function, Module};
 pub(crate) use stream::{RawEvent, RawStream};
 
-pub(crate) type CUresult = c_uint;
-pub(crate) type CUdevice = c_int;
-type CUcontext = *mut c_void;
-type CUstream = *mut c_void;
-type CUevent = *mut c_void;
-type CUmemoryPool = *mut c_void;
-type CUdeviceptr = c_ulonglong;
-type CUmodule = *mut c_void;
-type CUfunction = *mut c_void;
-#[expect(
-    non_camel_case_types,
-    reason = "the shared driver table names cuda.h types"
-)]
-type CUdevice_attribute = c_uint;
-#[expect(
-    non_camel_case_types,
-    reason = "the shared driver table names cuda.h types"
-)]
-type CUmemPool_attribute = c_uint;
-
 pub(crate) const CUDA_SUCCESS: CUresult = 0;
 pub(crate) const CUDA_ERROR_OUT_OF_MEMORY: CUresult = 2;
 pub(crate) const CUDA_ERROR_STUB_LIBRARY: CUresult = 34;
@@ -81,6 +62,12 @@ const LIBRARY: &str = "libcuda.so.1";
 
 /// Capacity of the buffer `cuDeviceGetName` writes, NUL included.
 const NAME_CAPACITY: usize = 256;
+
+macro_rules! driver_types {
+    ($($(#[$attr:meta])* $vis:vis $name:ident = $ty:ty;)*) => {
+        $($(#[$attr])* $vis type $name = $ty;)*
+    };
+}
 
 macro_rules! driver_table {
     ($($symbol:ident: fn($($arg:ty),* $(,)?);)*) => {
@@ -354,8 +341,8 @@ fn describe(error: &LibraryError) -> String {
 
 /// A context created by [`Driver::create_context`], destroyed on drop.
 ///
-/// Streams, events and pinned memory of the context hold it in an `Arc`, so
-/// it outlives them, and the last of them may drop on any thread.
+/// Streams, events, pinned memory and modules of the context hold it in an
+/// `Arc`, so it outlives them, and the last of them may drop on any thread.
 pub(crate) struct RawContext {
     handle: CUcontext,
     driver: &'static Driver,
@@ -400,7 +387,8 @@ impl RawContext {
 impl Drop for RawContext {
     fn drop(&mut self) {
         // SAFETY: `handle` came from `cuCtxCreate_v2` and is destroyed only
-        // here, after every stream, event and pinned buffer holding it.
+        // here, after every stream, event, pinned buffer and module holding
+        // it.
         let status = unsafe { (self.driver.table.cuCtxDestroy_v2)(self.handle) };
         if let Err(error) = self.driver.check(status, "cuCtxDestroy_v2") {
             tracing::error!(%error, "cannot destroy a CUDA context");

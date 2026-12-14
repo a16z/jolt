@@ -71,13 +71,13 @@ echo '```'
 
 log="$(mktemp)"
 trap 'rm -f "$log"' EXIT
-tests=(cargo nextest run -p jolt-cuda --features gpu-tests --cargo-quiet --no-fail-fast
-  -E 'test(/(^|::)gpu::/)')
+nextest=(cargo nextest run -p jolt-cuda --features gpu-tests --cargo-quiet --no-fail-fast)
+gpu='test(/(^|::)gpu::/)'
 echo
 echo "#### GPU tests"
 echo
 echo '```'
-if ! "${tests[@]}" >"$log" 2>&1; then
+if ! "${nextest[@]}" -E "$gpu" >"$log" 2>&1; then
   cat "$log"
   echo '```'
   exit 1
@@ -92,19 +92,27 @@ echo '```'
 sanitizer="${CUDA_PATH:+$CUDA_PATH/bin/}compute-sanitizer"
 "$sanitizer" --version
 status=0
-for tool in memcheck racecheck initcheck synccheck; do
-  echo "$tool"
-  options=(--tool "$tool" --target-processes all --error-exitcode 86)
-  if [[ $tool == memcheck ]]; then
-    # The missing-symbol test intentionally fails cuModuleGetFunction.
-    options+=(--track-stream-ordered-races all --report-api-errors no)
-  fi
-  if "$sanitizer" "${options[@]}" "${tests[@]}" --test-threads 1 >"$log" 2>&1; then
+sanitize() {
+  local tool="$1" filter="$2"
+  shift 2
+  if "$sanitizer" --tool "$tool" --target-processes all --error-exitcode 86 "$@" \
+    "${nextest[@]}" -E "$filter" --test-threads 1 >"$log" 2>&1; then
     grep -E 'Summary |SUMMARY: ' "$log" || cat "$log"
   else
     cat "$log"
     status=1
   fi
+}
+# memcheck reports a driver call that fails as an error. This test makes
+# cuModuleGetFunction fail on purpose, so it runs apart, without that report.
+refused='test(=gpu::launch::missing_symbol_fails_during_setup)'
+echo memcheck
+sanitize memcheck "$gpu and not $refused" --track-stream-ordered-races all
+echo "memcheck without API errors, for the refused lookup"
+sanitize memcheck "$refused" --track-stream-ordered-races all --report-api-errors no
+for tool in racecheck initcheck synccheck; do
+  echo "$tool"
+  sanitize "$tool" "$gpu"
 done
 echo '```'
 exit "$status"
