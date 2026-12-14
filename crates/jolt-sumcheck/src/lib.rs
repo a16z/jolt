@@ -154,7 +154,8 @@ pub use prover::prove_uniskip_committed;
 #[cfg(feature = "prover")]
 pub use prover::{
     check_uniskip_round, prove_batch, prove_uniskip_clear, MemberFinish, MemberRound, ProveRounds,
-    ProvedBatch, ProvedUniskip, ProvedUniskipCommitted, RoundScheduler, SequentialRounds,
+    ProvedBatch, ProvedUniskip, ProvedUniskipCommitted, RoundExecutionDomain, RoundScheduler,
+    SequentialRounds,
 };
 #[cfg(feature = "r1cs")]
 pub use r1cs::{

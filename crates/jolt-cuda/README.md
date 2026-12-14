@@ -2,7 +2,9 @@
 
 Prover-only CUDA runtime for Jolt. It loads the CUDA driver API at run time,
 enumerates devices and reads their descriptors, creates contexts owned by one
-thread, and moves data between the host and device memory on ordered streams.
+thread, moves data between the host and device memory on ordered streams,
+loads and launches typed kernel families, and runs typed services on gangs of
+worker threads.
 Design and invariants:
 [`specs/2585-cuda-scaffolding.md`](../../specs/2585-cuda-scaffolding.md).
 
@@ -34,6 +36,28 @@ driver or a device is unavailable, and 1 on any other error. With
 `--bandwidth` it also copies 256 MiB between page-locked host memory and each
 device, eight times each way, and prints the host-to-device and
 device-to-host rates.
+
+## Worker gangs
+
+`DeviceGang::<Context>::new(&[0, 0], &options)` opens two worker threads,
+each with its own context on device 0. A gang accepts 1, 2, 4 or 8 device
+ordinals. Their positions determine worker order, including when they repeat.
+
+`install` calls a `ServiceFactory` on every worker. The returned handle
+selects those `GangService` instances in subsequent calls to `wave`. A wave
+dispatches one owned request per worker and waits for all replies, returning
+them in worker order. Only one wave can run at a time. A wrong request count
+or another gang's handle fails before dispatch and leaves the gang usable.
+Dropping the gang joins its worker threads.
+
+A worker error or panic during startup, installation or a wave retires the
+gang: the failing call drains every reply, drops the successful ones and then
+joins the worker threads before it returns, and every later `install` or
+`wave` fails with `GangRetired`. `CudaError::Wave` reports the failure of the
+most severe class, breaking ties by the lowest worker index, and has that
+failure's class. `Fault` is the most severe class, then `Transient`, then
+`Setup`, then `Unavailable`. The error retains every other worker failure for
+inspection.
 
 ## Streams and memory
 
@@ -112,19 +136,20 @@ driver's name for it.
 
 | Class | Meaning | Caller may |
 |---|---|---|
-| `Unavailable` | no driver, no device, a device without memory pools, or a device that cannot be used now | use a CPU backend |
-| `Setup` | module load or symbol lookup failure | report the failure and use a CPU backend |
+| `Unavailable` | no driver, no device, a device without memory pools, a device that cannot be used now, a module built without device code, or a gang worker thread the system would not start | use a CPU backend |
+| `Setup` | module load or symbol lookup failure, whatever the driver's status | report the failure and use a CPU backend |
 | `Transient` | a refusal that leaves the context usable, such as `CUDA_ERROR_OUT_OF_MEMORY` | fail the proof; prove again on the GPU or the CPU |
-| `Fault` | an illegal address, a launch failure or timeout, an uncorrectable ECC error, a call that broke the runtime's contract (a `Violation`), unusable page-locked memory from the driver, an abandoned `Staging`, or any other status | fail the proof; prove again on the CPU |
+| `Fault` | an illegal address, a launch failure or timeout, an uncorrectable ECC error, a call that broke the runtime's contract (a `Violation`), unusable page-locked memory from the driver, an abandoned `Staging`, a gang worker that panicked or stopped, a call on a retired gang, or any other status | fail the proof; prove again on the CPU |
 
 The runtime classifies; it never falls back or retries on its own.
 
 ## Building and launching kernels
 
-`jolt-cuda-build` compiles one fatbin per `.cu` file. With `gpu-tests` off it
-writes empty fatbins and never runs nvcc. Only the device tests and the
-latency example embed the test images. Build scripts of dependent crates
-can include headers from `DEP_JOLT_CUDA_INCLUDE`.
+`jolt-cuda-build` compiles one fatbin per `.cu` file. This crate enables it
+only with `gpu-tests`; otherwise it writes empty fatbins and never runs nvcc.
+Only the device tests and the latency example embed the test images. Build
+scripts of dependent crates get this crate's header directory, `include/`,
+as `DEP_JOLT_CUDA_INCLUDE`; the directory arrives with its first header.
 
 The compiler is `NVCC`, then `$CUDA_PATH/bin/nvcc`, then `nvcc` on PATH.
 `JOLT_CUDA_ARCHS` defaults to `75;80;86;89;90;120`, requiring CUDA 12.8 or
@@ -142,10 +167,14 @@ cargo run -p jolt-cuda --example generate_headers
 ```
 
 `Module::load` takes a trusted image and resolves the entire declared family.
+It refuses an empty fatbin as `Unavailable` without calling the driver.
 A launcher checks the module context and each buffer's owning stream before
 enqueueing work. Its caller must establish the kernel's bounds and any
-host-memory lifetimes. Measure empty-kernel launch plus synchronization with
-`cargo run --release -p jolt-cuda --features gpu-tests --example launch_latency`.
+host-memory lifetimes. Dropping a kernel set unloads its module; that the
+driver first waits for the module's queued and running kernels is
+undocumented behaviour the crate relies on, and a GPU test checks it. Measure
+empty-kernel launch plus synchronization with
+`cargo run -p jolt-cuda --features gpu-tests --example launch_latency`.
 
 ## GPU tests
 
@@ -175,5 +204,5 @@ It records the machine, the driver and toolchain versions and the output of
 `cuda_probe --bandwidth` and `launch_latency`. It runs the GPU tests directly
 and under Compute Sanitizer's memcheck, racecheck, initcheck and synccheck.
 Paste its Markdown output into the PR description. Only primitive headers in
-`include/` may branch on `__CUDA_ARCH__`. Changes to an sm_80+ path also need
-a report from a device that exercises it.
+this crate's `include/` may branch on `__CUDA_ARCH__`. Changes to an sm_80+
+path also need a report from a device that exercises it.

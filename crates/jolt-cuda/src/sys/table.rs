@@ -1,3 +1,19 @@
+driver_types! {
+    pub(crate) CUresult = c_uint;
+    pub(crate) CUdevice = c_int;
+    CUdeviceptr = c_ulonglong;
+    #[expect(non_camel_case_types, reason = "the name in cuda.h")]
+    CUdevice_attribute = c_uint;
+    #[expect(non_camel_case_types, reason = "the name in cuda.h")]
+    CUmemPool_attribute = c_uint;
+    CUcontext = *mut c_void;
+    CUstream = *mut c_void;
+    CUevent = *mut c_void;
+    CUmemoryPool = *mut c_void;
+    CUmodule = *mut c_void;
+    CUfunction = *mut c_void;
+}
+
 driver_table! {
     cuInit: fn(c_uint);
     cuDriverGetVersion: fn(*mut c_int);

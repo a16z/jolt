@@ -18,7 +18,7 @@ pub enum Lane {
     Transfer,
 }
 
-/// One lane of one context, where copies are enqueued.
+/// One lane of one context, where copies and kernel launches are enqueued.
 #[derive(Clone, Copy)]
 pub struct Stream<'a> {
     pub(crate) context: &'a Rc<ContextInner>,

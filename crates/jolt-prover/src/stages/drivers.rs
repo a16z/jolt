@@ -196,7 +196,7 @@ mod twin_tests {
     use jolt_profiling::{setup_tracing_with_trace_path, PeakMemory, TracingFormat};
     use jolt_sumcheck::{
         ClearSumcheckRecorder, CompressedSumcheckProof, ProveRounds, SequentialRounds,
-        SumcheckError, SumcheckProof,
+        SumcheckProof,
     };
     use jolt_transcript::{prover_transcript, Keccak};
     use jolt_verifier::stages::relations::{ConcreteSumcheck, SumcheckBatch, SumcheckOutputClaims};
@@ -434,7 +434,7 @@ mod twin_tests {
         }
     }
 
-    impl<R> ProveRounds<Fr> for DenseKernel<R> {
+    impl<R> ProveRounds<Fr, SumcheckKernelError<Fr>> for DenseKernel<R> {
         fn num_rounds(&self) -> usize {
             self.num_rounds
         }
@@ -444,7 +444,7 @@ mod twin_tests {
             bind: Option<Fr>,
             _round: usize,
             previous_claim: Fr,
-        ) -> Result<UnivariatePoly<Fr>, SumcheckError<Fr>> {
+        ) -> Result<UnivariatePoly<Fr>, SumcheckKernelError<Fr>> {
             if let Some(challenge) = bind {
                 self.bind(challenge);
             }
@@ -455,7 +455,7 @@ mod twin_tests {
             Ok(UnivariatePoly::new(vec![eval_0, eval_1 - eval_0]))
         }
 
-        fn finish_rounds(&mut self, bind: Fr) -> Result<(), SumcheckError<Fr>> {
+        fn finish_rounds(&mut self, bind: Fr) -> Result<(), SumcheckKernelError<Fr>> {
             self.bind(bind);
             Ok(())
         }

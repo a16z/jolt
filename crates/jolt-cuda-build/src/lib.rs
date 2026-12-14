@@ -61,6 +61,7 @@ impl Build {
     }
 
     /// When disabled, create zero-byte fatbins without invoking nvcc.
+    /// `jolt_cuda::Module::load` reports one as `Unavailable`.
     pub fn enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
         self
@@ -80,8 +81,10 @@ impl Build {
             PathBuf::from(env::var_os("OUT_DIR").ok_or_else(|| Error::other("missing OUT_DIR"))?);
         let mut stdout = io::stdout().lock();
         writeln!(stdout, "cargo:rerun-if-changed={}", self.dir.display())?;
-        for key in ["NVCC", "CUDA_PATH", "JOLT_CUDA_ARCHS"] {
-            writeln!(stdout, "cargo:rerun-if-env-changed={key}")?;
+        if self.enabled {
+            for key in ["NVCC", "CUDA_PATH", "JOLT_CUDA_ARCHS"] {
+                writeln!(stdout, "cargo:rerun-if-env-changed={key}")?;
+            }
         }
         self.includes
             .extend(env::var_os("DEP_JOLT_CUDA_INCLUDE").map(PathBuf::from));
@@ -193,8 +196,15 @@ impl Build {
             fs::rename(pending, stamp)?;
             deps
         };
+        // A prerequisite this build generated into OUT_DIR is newer than the
+        // script's start, so watching it would make Cargo run the script
+        // again on the next build.
+        let generated = output.parent();
         let mut stdout = io::stdout().lock();
-        for path in deps {
+        for path in deps
+            .iter()
+            .filter(|path| generated.is_none_or(|out| !path.starts_with(out)))
+        {
             writeln!(stdout, "cargo:rerun-if-changed={}", path.display())?;
         }
         Ok(())

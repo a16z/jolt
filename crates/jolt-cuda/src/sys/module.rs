@@ -7,7 +7,9 @@ use super::{CUfunction, CUmodule, RawContext, CUDA_SUCCESS};
 use crate::launch::{Grid, KernelSet};
 use crate::{Context, CudaError, Stream, Violation};
 
-/// A CUDA module kept alive by every resolved kernel.
+/// A CUDA module kept alive by every resolved kernel. Dropping the last of
+/// them unloads it. The driver first waits for the module's queued and
+/// running kernels, which NVIDIA does not document.
 pub struct Module {
     handle: CUmodule,
     context: Arc<RawContext>,
@@ -15,22 +17,28 @@ pub struct Module {
 
 impl Module {
     /// Loads a fatbin and resolves the entire set declared by
-    /// [`kernels!`](crate::kernels). A missing kernel fails setup here.
+    /// [`kernels!`](crate::kernels). A missing kernel fails setup here, and
+    /// an empty image, which `jolt-cuda-build` writes when it compiles no
+    /// device code, is [`CudaError::NoDeviceCode`].
     ///
     /// # Safety
     ///
-    /// `image` must be a complete, trusted nvcc fatbin. The driver reads its
-    /// size from the image itself. Every kernel present must match its
-    /// generated declaration and documented contract.
+    /// Unless it is empty, `image` must be a complete, trusted nvcc fatbin.
+    /// The driver reads its size from the image itself. Every kernel present
+    /// must match its generated declaration and documented contract.
     pub unsafe fn load<K: KernelSet>(
         context: &Context,
         image: &'static [u8],
     ) -> Result<K, CudaError> {
+        if image.is_empty() {
+            return Err(CudaError::NoDeviceCode);
+        }
         let raw = &context.inner().raw;
         let _bound = raw.bind()?;
         let mut handle = ptr::null_mut();
-        // SAFETY: the caller guarantees the entire image is accessible.
-        // The context is current and handle is a live out-pointer.
+        // SAFETY: the image is not empty, so the caller guarantees it is a
+        // complete fatbin. The context is current and handle is a live
+        // out-pointer.
         let status =
             unsafe { (raw.driver.table.cuModuleLoadData)(&raw mut handle, image.as_ptr().cast()) };
         if status != CUDA_SUCCESS {
@@ -75,7 +83,10 @@ impl Drop for Module {
     fn drop(&mut self) {
         let unloaded = self.context.bind().and_then(|_bound| {
             let driver = self.context.driver;
-            // SAFETY: this is the last reference to the module, in its context.
+            // SAFETY: this is the last reference to the module, in its
+            // context. Its kernels may still be queued or running, and the
+            // unload relies on the driver waiting for them
+            // (`gpu::launch::unloading_waits_for_queued_kernels`).
             let status = unsafe { (driver.table.cuModuleUnload)(self.handle) };
             driver.check(status, "cuModuleUnload")
         });
@@ -109,7 +120,7 @@ impl Function {
                 violation: Violation::OtherContext,
             });
         }
-        let _bound = raw.bind()?;
+        let _bound = raw.context.bind()?;
         let params = if args.is_empty() {
             ptr::null_mut()
         } else {

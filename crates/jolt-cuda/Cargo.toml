@@ -17,7 +17,9 @@ ignored = ["jolt-cuda-build"]
 workspace = true
 
 [features]
-# Compiles the device tests, the `gpu` test modules.
+# Compiles the device tests, the `gpu` test modules, and runs nvcc on the
+# test kernels that they and the `launch_latency` example load and on the
+# driver table's check against `cuda.h`.
 gpu-tests = []
 
 [dependencies]

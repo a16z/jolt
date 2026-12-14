@@ -174,6 +174,12 @@ impl RandomAccessRows {
         })
     }
 
+    /// The shared execution storage behind the rows, for consumers that read
+    /// its proof rows in place.
+    pub fn trace(&self) -> &Arc<TraceData> {
+        &self.rows
+    }
+
     /// Padded cycle-domain size.
     pub fn cycles(&self) -> usize {
         self.cycles

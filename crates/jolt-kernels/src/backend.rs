@@ -73,7 +73,7 @@ use jolt_sumcheck::RoundScheduler;
 
 #[cfg(feature = "akita")]
 use crate::akita::commitment::WitnessCommitRequest;
-use crate::kernel::{ProverInputs, SumcheckKernel};
+use crate::kernel::{ProverInputs, SumcheckKernel, SumcheckKernelError};
 #[cfg(not(feature = "akita"))]
 use crate::opening::JointOpeningPolynomials;
 use crate::opening::{RamInitialOpening, RamInitialOpeningEvaluation};
@@ -89,7 +89,10 @@ use crate::{CommitWitness, KernelError, WitnessCommitment};
 /// traversal shares the carry its kernels park in `prepare`, and so
 /// per-proof state cannot leak onto the long-lived backend.
 pub trait BuildRoundScheduler<F: JoltField> {
-    fn build(&self, session: &mut ProofSession) -> Box<dyn RoundScheduler<F>>;
+    fn build(
+        &self,
+        session: &mut ProofSession,
+    ) -> Box<dyn RoundScheduler<F, SumcheckKernelError<F>>>;
 }
 
 /// The universal backend trait behind [`JoltBackend`]'s naive-served slots:
@@ -284,7 +287,7 @@ impl<F: JoltField, PCS: CommitmentScheme<Field = F>> JoltBackend<F, PCS> {
 }
 
 impl<F: JoltField, PCS: CommitmentScheme<Field = F>> KernelContext<'_, F, JoltBackend<F, PCS>> {
-    pub fn build_round_scheduler(&mut self) -> Box<dyn RoundScheduler<F>> {
+    pub fn build_round_scheduler(&mut self) -> Box<dyn RoundScheduler<F, SumcheckKernelError<F>>> {
         self.registry.round_scheduler.build(&mut self.session)
     }
 
