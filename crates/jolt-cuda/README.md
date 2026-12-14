@@ -139,7 +139,7 @@ driver's name for it.
 | `Unavailable` | no driver, no device, a device without memory pools, a device that cannot be used now, a module built without device code, or a gang worker thread the system would not start | use a CPU backend |
 | `Setup` | module load or symbol lookup failure, whatever the driver's status | report the failure and use a CPU backend |
 | `Transient` | a refusal that leaves the context usable, such as `CUDA_ERROR_OUT_OF_MEMORY` | fail the proof; prove again on the GPU or the CPU |
-| `Fault` | an illegal address, a launch failure or timeout, an uncorrectable ECC error, a call that broke the runtime's contract (a `Violation`), unusable page-locked memory from the driver, an abandoned `Staging`, a gang worker that panicked or stopped, a call on a retired gang, or any other status | fail the proof; prove again on the CPU |
+| `Fault` | an illegal address, a launch failure or timeout, an uncorrectable ECC error, a call that broke the runtime's contract (a `Violation`), unusable page-locked memory from the driver, an abandoned `Staging`, a noncanonical field element read back from the device, a gang worker that panicked or stopped, a call on a retired gang, or any other status | fail the proof; prove again on the CPU |
 
 The runtime classifies; it never falls back or retries on its own.
 
@@ -149,7 +149,7 @@ The runtime classifies; it never falls back or retries on its own.
 only with `gpu-tests`; otherwise it writes empty fatbins and never runs nvcc.
 Only the device tests and the latency example embed the test images. Build
 scripts of dependent crates get this crate's header directory, `include/`,
-as `DEP_JOLT_CUDA_INCLUDE`; the directory arrives with its first header.
+as `DEP_JOLT_CUDA_INCLUDE`.
 
 The compiler is `NVCC`, then `$CUDA_PATH/bin/nvcc`, then `nvcc` on PATH.
 `JOLT_CUDA_ARCHS` defaults to `75;80;86;89;90;120`, requiring CUDA 12.8 or
@@ -160,7 +160,7 @@ settings and the files nvcc lists in depfiles.
 Declare a family with `kernels!` and its C-layout arguments with `device_abi!`.
 See [the test declarations](tests/abi/mod.rs). Include the generated header
 in each translation unit so nvcc checks the definitions against Rust.
-Regenerate the test header without a toolkit:
+Regenerate the test headers and the field constants without a toolkit:
 
 ```bash
 cargo run -p jolt-cuda --example generate_headers

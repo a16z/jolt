@@ -31,10 +31,11 @@ pub enum ErrorClass {
     /// The device or the work failed: an illegal or misaligned address, a
     /// launch failure or timeout, an uncorrectable ECC error, a call that
     /// broke the runtime's contract, page-locked memory the driver returned
-    /// unusable, a staging a failed wait abandoned, a gang worker that
-    /// panicked or stopped, a call on a retired gang, or any status this
-    /// crate does not single out. Fail the proof, and never retry it on the
-    /// device silently; it may be proved again on the CPU.
+    /// unusable, a staging a failed wait abandoned, a field element the
+    /// device returned in noncanonical form, a gang worker that panicked or
+    /// stopped, a call on a retired gang, or any status this crate does not
+    /// single out. Fail the proof, and never retry it on the device
+    /// silently; it may be proved again on the CPU.
     Fault,
 }
 
