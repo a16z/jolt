@@ -24,6 +24,7 @@ fn collect_zk_schedule_cases() {
     let max_log_t = env::var("JOLT_ZK_SCHEDULE_MAX_LOG_T").map_or(24, |value| {
         value.parse().expect("maximum Fibonacci trace exponent")
     });
+    let cuts = schedule_cuts();
     super::support::with_zk_stack(move || {
         let schedules =
             AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::new(8, 2));
@@ -33,14 +34,17 @@ fn collect_zk_schedule_cases() {
         // These PCS rows cover synthetic K=256 openings below the Jolt trace floor.
         for log_t in 8..MIN_PADDED_TRACE_LENGTH.ilog2() {
             fib_config.trace_length = 1 << log_t;
-            cases.push(collect(
-                &schedules,
-                &fib,
-                fib_config,
-                ZkScheduleGroup::OneHotK256,
-                alpha,
-                false,
-            ));
+            for cut in cuts_for(fib_config.trace_length, &cuts) {
+                cases.push(collect(
+                    &schedules,
+                    &fib,
+                    fib_config,
+                    ZkScheduleGroup::OneHotK256,
+                    alpha,
+                    cut,
+                    false,
+                ));
+            }
         }
         for log_t in MIN_PADDED_TRACE_LENGTH.ilog2()..=max_log_t {
             let config = ProverConfig::from_padded_dimensions::<AkitaField>(
@@ -50,28 +54,36 @@ fn collect_zk_schedule_cases() {
             )
             .expect("Fibonacci pad replay configuration");
             for group in [ZkScheduleGroup::OneHotK16, ZkScheduleGroup::OneHotK256] {
-                cases.push(collect(&schedules, &fib, config, group, alpha, false));
+                for cut in cuts_for(config.trace_length, &cuts) {
+                    cases.push(collect(&schedules, &fib, config, group, alpha, cut, false));
+                }
             }
         }
         for run in [muldiv(), advice(17), sha2(), sha2_chain()] {
+            for cut in cuts_for(config(&run).trace_length, &cuts) {
+                cases.push(collect(
+                    &schedules,
+                    &run,
+                    config(&run),
+                    ZkScheduleGroup::OneHotK16,
+                    alpha,
+                    cut,
+                    false,
+                ));
+            }
+        }
+        let run = committed_advice();
+        for cut in cuts_for(config(&run).trace_length, &cuts) {
             cases.push(collect(
                 &schedules,
                 &run,
                 config(&run),
                 ZkScheduleGroup::OneHotK16,
                 alpha,
-                false,
+                cut,
+                true,
             ));
         }
-        let run = committed_advice();
-        cases.push(collect(
-            &schedules,
-            &run,
-            config(&run),
-            ZkScheduleGroup::OneHotK16,
-            alpha,
-            true,
-        ));
         fs::write(
             path,
             serde_json::to_vec(&cases).expect("serialize public shapes"),
@@ -80,12 +92,35 @@ fn collect_zk_schedule_cases() {
     });
 }
 
+/// The cut levels to plan from `2^14` cycles, from `JOLT_ZK_SCHEDULE_CUTS`
+/// (comma-separated, default `2,3`).
+fn schedule_cuts() -> Vec<u32> {
+    env::var("JOLT_ZK_SCHEDULE_CUTS").map_or_else(
+        |_| vec![2, 3],
+        |cuts| {
+            cuts.split(',')
+                .map(|cut| cut.trim().parse().expect("integer cut level"))
+                .collect()
+        },
+    )
+}
+
+/// Traces below `2^14` cycles get a row at cut level 2 only.
+fn cuts_for(trace_length: usize, cuts: &[u32]) -> Vec<u32> {
+    if trace_length < (1 << 14) {
+        vec![2]
+    } else {
+        cuts.to_vec()
+    }
+}
+
 fn collect(
     schedules: &Arc<AkitaScheduleArtifacts>,
     run: &PreparedGuest,
     mut config: ProverConfig,
     group: ZkScheduleGroup,
     alpha: u32,
+    cut: u32,
     committed: bool,
 ) -> ZkScheduleCase {
     if matches!(group, ZkScheduleGroup::OneHotK256) {
@@ -116,11 +151,6 @@ fn collect(
     )
     .expect("Jolt opening groups");
     let shape = plans.shape();
-    let cut = if config.trace_length < (1 << 14) {
-        2
-    } else {
-        3
-    };
     if config.trace_length < MIN_PADDED_TRACE_LENGTH {
         return ZkScheduleCase::opening_only(group, cut, &shape);
     }

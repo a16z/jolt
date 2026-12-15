@@ -18,7 +18,7 @@ use akita_zk::{
     AkitaZkSetup as BackendZkSetup, CompletionPcsVerifier, Q128Profile, ResidualCommitmentSetup,
 };
 use jolt_akita_verifier::zk::{
-    config::{producer_config, Zk, CHUNKING},
+    config::{opening_row, producer_config, same_parameters_except_cut, Zk, CHUNKING},
     tail::TailPlan,
     AkitaZkFinalGroup,
 };
@@ -334,7 +334,8 @@ fn resolve_opening<Cfg: CommitmentConfig<Field = AkitaField, ExtField = AkitaFie
         Some(catalog) => catalog.clone(),
         None => planned_catalog::<Cfg>(key, contracts, zk)?,
     };
-    let row = tracing::info_span!("akita_schedule_lookup").in_scope(|| catalog.resolve_key(key))?;
+    let row = tracing::info_span!("akita_schedule_lookup")
+        .in_scope(|| opening_row(&catalog, key, zk.cut_level()))?;
     let schedule = row.schedule();
     let admitted = AdmittedZkSchedule::new(schedule, contract, Cfg::EXT_DEGREE)?;
     let geometry = ResidualGeometry::new(admitted, AkitaField::MODULUS_BITS)?;
@@ -360,7 +361,9 @@ fn resolve_opening<Cfg: CommitmentConfig<Field = AkitaField, ExtField = AkitaFie
     let mut requirements = SetupRequirements::from_catalog(&catalog, max_vars, max_polys)?;
     let min_matrix_len = match artifacts {
         Some(artifacts) => {
-            if geometry.config != zk.config() && geometry.config != producer_config(zk.config())? {
+            // The row's cut level may differ from the requested one when the
+            // bundle holds a single row for the shape.
+            if !same_parameters_except_cut(geometry.config, zk.config()) {
                 return Err(AkitaError::InvalidSetup(
                     "Akita ZK opening configuration differs from the manifest".into(),
                 ));
@@ -401,7 +404,7 @@ fn resolve_opening<Cfg: CommitmentConfig<Field = AkitaField, ExtField = AkitaFie
                 .max(min_matrix_len),
         },
     )?;
-    let pcs = PreparedPcs::new(catalog.clone(), key, row.schedule(), expanded)?;
+    let pcs = PreparedPcs::new(catalog.clone(), key, row, expanded)?;
     Ok(PlannedOpening {
         pcs,
         selection,
@@ -535,7 +538,10 @@ impl<Cfg: CommitmentConfig<Field = AkitaField, ExtField = AkitaField>> Producer<
             Some(catalog) => catalog.clone(),
             None => planned_catalog::<Cfg>(&key, &[], zk)?,
         };
-        let profile = catalog.resolve_key(&key)?.profiles().final_group;
+        let profile = catalog
+            .resolve_key_at_cut(&key, zk.cut_level())?
+            .profiles()
+            .final_group;
         Ok(Self { profile, catalog })
     }
 }

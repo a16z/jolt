@@ -3,9 +3,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use akita_config::{
     required_setup_prefix_slot_ids_for_schedule, CommitmentConfig, TrustedScheduleCatalog,
 };
-use akita_params::{FoldSchedule, ScheduleLookupKey, SetupMode, SetupPrefixSlotId};
+use akita_params::{ScheduleLookupKey, SetupMode, SetupPrefixSlotId};
 use akita_pcs::{AkitaCommitmentScheme, AkitaError, AkitaVerifier, CpuBackend};
 use akita_prover::SetupPrefixProverRegistry;
+use akita_schedules::ResolvedScheduleRow;
 
 use crate::{
     adapters::{AkitaBackend, AkitaBackendHint, AkitaBackendProverSetup},
@@ -30,13 +31,13 @@ impl<Cfg: CommitmentConfig<Field = AkitaField, ExtField = AkitaField>> PreparedP
     pub(super) fn new(
         catalog: TrustedScheduleCatalog<Cfg>,
         key: &ScheduleLookupKey,
-        schedule: &FoldSchedule,
+        row: &ResolvedScheduleRow,
         mut expanded: AkitaBackendProverSetup,
     ) -> Result<Self, AkitaError> {
         let scheme = AkitaCommitmentScheme::new(catalog.clone());
         let layout = key.opening_layout()?;
-        let selection = catalog.resolve_key(key)?.selection();
-        let prefix_ids = required_setup_prefix_slot_ids_for_schedule(schedule, &layout)?;
+        let selection = row.selection();
+        let prefix_ids = required_setup_prefix_slot_ids_for_schedule(row.schedule(), &layout)?;
         if prefix_ids
             .iter()
             .any(|id| expanded.prefix_slots.get(id).is_none())

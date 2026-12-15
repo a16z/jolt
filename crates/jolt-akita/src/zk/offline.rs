@@ -6,7 +6,6 @@ use akita_params::{
     CommittedGroupBatchProfile, FoldSchedule, PolynomialGroupLayout, ScheduleLookupKey,
     ScheduleRowDigest,
 };
-use akita_pcs::AkitaError;
 use akita_types::{sample_akita_setup_seed, SetupPrefixVerifierRegistry};
 use akita_zk::{
     completion::{CompletionAux2, CompletionZ26, CompletionZ27},
@@ -178,11 +177,8 @@ pub fn generate_zk_schedules(
     let seed = sample_akita_setup_seed();
     let mut prefixes = SetupPrefixVerifierRegistry::new(seed.clone());
     for case in cases {
-        if case.cut != 2 && case.cut != config.cut_level() {
-            return Err(
-                AkitaError::InvalidSetup("invalid cut in Akita ZK schedule input".into()).into(),
-            );
-        }
+        // Each case names its cut level. The opening catalogs keep one row per
+        // shape and cut level, so a bundle can serve several cut levels.
         let setup =
             setups
                 .entry((case.group as u8, case.cut))

@@ -74,8 +74,7 @@ fn resolve<C: CommitmentConfig<Field = AkitaField>>(
     };
     let key = completion_key(&cat_z, plan)?;
     let row = cat_aux.resolve_key(&key)?;
-    let schedule = row.schedule();
-    let pcs = PreparedPcs::new(cat_aux.clone(), &key, schedule, expanded)?;
+    let pcs = PreparedPcs::new(cat_aux.clone(), &key, row, expanded)?;
     let verifier = completion_verifier(Arc::clone(&pcs.verifier), row)?;
     Ok(Completion::new(wrap(cat_z), pcs, verifier))
 }

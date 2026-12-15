@@ -123,9 +123,20 @@ The prover caches prepared tails by pad layout. Set
 uses it.
 
 The bundle uses rejection parameter `alpha = 32`, seven response digits,
-and residual ring dimension 256. The Fibonacci trace grid uses cut 2 below
-`2^14` cycles and cut 3 from `2^14` through `2^26`. The packaged K16 and K256
-rows cover Fibonacci traces through `2^26` without a schedule override. The one-hot rows
+and residual ring dimension 256. The opening catalogs hold one row per opening
+shape and cut level. The Fibonacci trace grid has rows at cut 2 below `2^14`
+cycles and at cuts 2 and 3 from `2^14` through `2^26`. The manifest records
+cut 3 as the bundle's default.
+
+The caller chooses the cut level through the `AkitaZkConfig` it loads the
+bundle with; the end-to-end tests read it from `JOLT_ZK_CUT`. Loading fails if
+no opening row has that cut level. The prover and verifier resolve each opening
+row by the same rule: a shape with a single row uses that row, so traces below
+`2^14` cycles open at cut 2 whatever the configuration says; a shape with rows
+at several cut levels uses the row at the configuration's cut level.
+Precommitted dense groups always use their cut-2 producer rows.
+
+The packaged K16 and K256 rows cover Fibonacci traces through `2^26` without a schedule override. The one-hot rows
 offload the root setup to level 1 from `2^22` cycles. The K256 catalog also
 includes synthetic opening rows down to `2^8` cycles. Jolt's Akita verifier
 requires at least `2^12` padded cycles, so those rows have no Jolt tail entry.
@@ -139,7 +150,7 @@ revision. The shape collector uses the workspace CLI to link each guest.
   cargo build --locked --profile ci -p jolt --bin jolt
 /usr/bin/lockf -t 1800 /tmp/macpro-wo-cargo.lock env CARGO_BUILD_JOBS=8 PAGER=cat NEXTEST_NO_PAGER=1 \
   PATH="$PWD/target/ci:$PATH" JOLT_ZK_SCHEDULE_CASES="$PWD/target/akita-zk-shapes.json" JOLT_ZK_ALPHA=32 \
-  JOLT_ZK_SCHEDULE_MAX_LOG_T=26 \
+  JOLT_ZK_SCHEDULE_MAX_LOG_T=26 JOLT_ZK_SCHEDULE_CUTS=2,3 \
   cargo nextest run --locked --cargo-profile ci -p jolt-prover --features akita,zk,prover-fixtures \
     --test akita_zk_e2e --run-ignored ignored-only -E 'test(collect_zk_schedule_cases)'
 /usr/bin/lockf -t 1800 /tmp/macpro-wo-cargo.lock env CARGO_BUILD_JOBS=8 PAGER=cat NEXTEST_NO_PAGER=1 \
@@ -148,6 +159,8 @@ target/ci/gen_zk_schedules target/akita-zk-shapes.json 32 crates/jolt-akita/sche
 JOLT_ZK_OFFLOAD_TAIL=1 target/ci/gen_zk_schedules target/akita-zk-shapes.json 32 crates/jolt-akita/schedules
 ```
 
-Run the offline generator outside the Cargo lock. To generate a separate
+`JOLT_ZK_SCHEDULE_CUTS` lists the cut levels the collector plans from `2^14`
+cycles (default `2,3`). Each shape record names its cut level, and the
+generator plans every record it is given. Run the offline generator outside the Cargo lock. To generate a separate
 bundle, copy the Clear `.aks` files into the output directory first and point
 `JOLT_AKITA_SCHEDULE_DIR` at the completed bundle.

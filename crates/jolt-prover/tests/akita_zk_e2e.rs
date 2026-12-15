@@ -168,6 +168,15 @@ fn schedule_alpha() -> u32 {
     std::env::var("JOLT_ZK_ALPHA").map_or(32, |alpha| alpha.parse().expect("integer alpha"))
 }
 
+/// The cut level to prove at, from `JOLT_ZK_CUT`; the bundle must hold rows
+/// at that cut level.
+#[cfg(feature = "zk")]
+fn schedule_cut() -> u32 {
+    std::env::var("JOLT_ZK_CUT").map_or(jolt_akita::zk::DEFAULT_CUT_LEVEL, |cut| {
+        cut.parse().expect("integer cut level")
+    })
+}
+
 #[cfg(feature = "zk")]
 fn schedule_bundle(config: &ProverConfig) -> (AkitaZkFinalGroup, Arc<AkitaZkScheduleArtifacts>) {
     let group = match config.one_hot_config.committed_chunk_bits() {
@@ -175,7 +184,8 @@ fn schedule_bundle(config: &ProverConfig) -> (AkitaZkFinalGroup, Arc<AkitaZkSche
         8 => AkitaZkFinalGroup::OneHotK256,
         bits => unreachable!("invalid Akita chunk width {bits}"),
     };
-    let config = AkitaZkConfig::new(3, 7, schedule_alpha(), 256).expect("Akita ZK configuration");
+    let config = AkitaZkConfig::new(schedule_cut(), 7, schedule_alpha(), 256)
+        .expect("Akita ZK configuration");
     let artifacts = AkitaZkScheduleArtifacts::shared_from_default_directory(config)
         .expect("Akita ZK artifacts");
     (group, artifacts)

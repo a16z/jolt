@@ -36,7 +36,7 @@ use crate::{
 
 use super::{
     backend_error,
-    config::Zk,
+    config::{opening_row, Zk, PRODUCER_CUT_LEVEL},
     opening::TailVerifier,
     pad_schedule::PadScheduleCache,
     tail::{pad_layout_digest, CompletionAux, TailPlan, ZWidth},
@@ -151,11 +151,11 @@ impl AkitaZkVerifierSetup {
                 match group.source {
                     DenseSource::Bounded => artifacts
                         .bounded
-                        .resolve_key(&key)
+                        .resolve_key_at_cut(&key, PRODUCER_CUT_LEVEL)
                         .map(|row| row.profiles().final_group),
                     DenseSource::FullField => artifacts
                         .full
-                        .resolve_key(&key)
+                        .resolve_key_at_cut(&key, PRODUCER_CUT_LEVEL)
                         .map(|row| row.profiles().final_group),
                 }
             })
@@ -469,7 +469,7 @@ impl<Cfg: CommitmentConfig<Field = AkitaField, ExtField = AkitaField>> PlannedOp
         setup: &AkitaZkVerifierSetup,
     ) -> Result<Self, AkitaError> {
         let artifacts = &setup.artifacts;
-        let row = catalog.resolve_key(key)?;
+        let row = opening_row(catalog, key, artifacts.config().cut_level())?;
         let layout = key.opening_layout()?;
         let selection = row.selection();
         let fields = artifacts.opening_capacity(row, &layout)?;
@@ -605,7 +605,7 @@ mod tests {
     use crate::AkitaScheduleArtifacts;
 
     fn setup() -> AkitaZkVerifierSetup {
-        let config = AkitaZkConfig::new(3, 7, 32, 256).unwrap();
+        let config = AkitaZkConfig::new(crate::zk::config::DEFAULT_CUT_LEVEL, 7, 32, 256).unwrap();
         let artifacts = AkitaZkScheduleArtifacts::shared_from_directory(
             &AkitaScheduleArtifacts::packaged_directory(),
             config,
@@ -620,6 +620,21 @@ mod tests {
             .k16
             .rows()
             .filter(|row| row.schedule().root_accumulated_setup_prefix_len == 0)
+            .filter(|row| {
+                // Keep the rows the configured cut level selects.
+                let profiles = row.profiles();
+                let key = ScheduleLookupKey {
+                    root_accumulated_setup_prefix_len: 0,
+                    final_group: profiles.final_group.group,
+                    precommitteds: profiles.precommitteds.clone(),
+                };
+                opening_row(
+                    &setup.artifacts.k16,
+                    &key,
+                    setup.artifacts.config().cut_level(),
+                )
+                .is_ok_and(|selected| selected.selection() == row.selection())
+            })
             .filter_map(|row| {
                 let profiles = row.profiles();
                 let precommitted = profiles
@@ -630,14 +645,14 @@ mod tests {
                         let source = if setup
                             .artifacts
                             .bounded
-                            .resolve_key(&key)
+                            .resolve_key_at_cut(&key, PRODUCER_CUT_LEVEL)
                             .is_ok_and(|row| row.profiles().final_group == *profile)
                         {
                             DenseSource::Bounded
                         } else if setup
                             .artifacts
                             .full
-                            .resolve_key(&key)
+                            .resolve_key_at_cut(&key, PRODUCER_CUT_LEVEL)
                             .is_ok_and(|row| row.profiles().final_group == *profile)
                         {
                             DenseSource::FullField

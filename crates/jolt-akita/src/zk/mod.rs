@@ -9,8 +9,8 @@ mod setup;
 mod tests;
 
 pub use jolt_akita_verifier::zk::{
-    measure_verification, AkitaZkFinalGroup, AkitaZkOpening, AkitaZkProof,
-    AkitaZkScheduleArtifacts, AkitaZkVerifierSetup, AkitaZkVerifierShape,
+    config::DEFAULT_CUT_LEVEL, measure_verification, AkitaZkFinalGroup, AkitaZkOpening,
+    AkitaZkProof, AkitaZkScheduleArtifacts, AkitaZkVerifierSetup, AkitaZkVerifierShape,
 };
 #[doc(hidden)]
 pub use offline::{generate_zk_schedules, ZkScheduleCase, ZkScheduleGroup};

@@ -59,6 +59,9 @@ pub struct AkitaZkScheduleArtifacts {
     pub aux: TrustedScheduleCatalog<CompletionAux>,
     prefixes: SetupPrefixVerifierRegistry<AkitaField>,
     manifest: AkitaZkScheduleManifest,
+    /// The caller's configuration. Its cut level selects the opening row when
+    /// the bundle holds rows for a shape at several cut levels.
+    config: AkitaZkConfig,
     digest: [u8; 32],
 }
 
@@ -168,6 +171,10 @@ impl AkitaZkScheduleArtifacts {
             .map_or_else(AkitaScheduleArtifacts::packaged_directory, PathBuf::from)
     }
 
+    /// Load a schedule bundle generated for `config`'s response digits, `α`
+    /// and residual ring dimension. `config`'s cut level must be one the
+    /// bundle's opening catalogs hold; it may differ from the manifest's
+    /// default cut level.
     pub fn from_directory(directory: &Path, config: AkitaZkConfig) -> Result<Self, OpeningsError> {
         let tail_dir = tail_directory(directory);
         let bytes = read(&tail_dir, MANIFEST_FILE)?;
@@ -198,6 +205,19 @@ impl AkitaZkScheduleArtifacts {
             return Err(OpeningsError::InvalidSetup(
                 "unexpected Akita ZK opening catalog".into(),
             ));
+        }
+        let cut_levels = k16
+            .rows()
+            .chain(k256.rows())
+            .chain(bounded.rows())
+            .chain(full.rows())
+            .filter_map(|row| row.schedule().zk.map(|zk| zk.cut_level()))
+            .collect::<std::collections::BTreeSet<_>>();
+        if !cut_levels.contains(&config.cut_level()) {
+            return Err(OpeningsError::InvalidSetup(format!(
+                "Akita ZK schedule bundle has no rows at cut level {}; it holds cut levels {cut_levels:?}",
+                config.cut_level()
+            )));
         }
         let z26 = load(directory, Z26_FILE)?;
         let z27 = load(directory, Z27_FILE)?;
@@ -232,6 +252,7 @@ impl AkitaZkScheduleArtifacts {
             aux,
             prefixes,
             manifest,
+            config,
             digest: digest_descriptor_bytes(&bytes),
         })
     }
@@ -267,8 +288,16 @@ impl AkitaZkScheduleArtifacts {
         self.digest
     }
 
+    /// The caller's configuration, whose cut level selects opening rows.
     #[doc(hidden)]
     pub fn config(&self) -> AkitaZkConfig {
+        self.config
+    }
+
+    /// The configuration the bundle was generated with; its cut level is the
+    /// bundle's default.
+    #[doc(hidden)]
+    pub fn default_config(&self) -> AkitaZkConfig {
         self.manifest.zk_config
     }
 

@@ -330,9 +330,13 @@ impl AkitaZkShape {
             with_opening!(&self.opening, |opening| {
                 let pcs = &opening.pcs;
                 let prover = pcs.prover().map_err(backend_error)?;
-                let opening_data =
-                    SelectedProverOpeningData::from_committed_claims(claims, handles, &pcs.catalog)
-                        .map_err(backend_error)?;
+                let opening_data = SelectedProverOpeningData::from_committed_claims_with_selection(
+                    claims,
+                    handles,
+                    &pcs.catalog,
+                    opening.selection,
+                )
+                .map_err(backend_error)?;
                 prove_masked_prefix(
                     pcs.expanded.expanded.descriptor(),
                     &pcs.catalog,

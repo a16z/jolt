@@ -2,7 +2,7 @@ use std::{env, error::Error, fs, path::PathBuf};
 
 use akita_params::zk::AkitaZkConfig;
 use jolt_akita::{
-    zk::{generate_zk_schedules, ZkScheduleCase},
+    zk::{generate_zk_schedules, ZkScheduleCase, DEFAULT_CUT_LEVEL},
     AkitaScheduleArtifacts,
 };
 
@@ -23,7 +23,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     if args.next().is_some() {
         return Err("unexpected argument".into());
     }
-    let config = AkitaZkConfig::new(3, 7, alpha, 256)?;
+    // Each shape record names its cut level; this one is the bundle's default.
+    let config = AkitaZkConfig::new(DEFAULT_CUT_LEVEL, 7, alpha, 256)?;
     let cases: Vec<ZkScheduleCase> = serde_json::from_slice(&fs::read(input)?)?;
     generate_zk_schedules(&output, config, cases)
 }
