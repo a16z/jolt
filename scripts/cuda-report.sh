@@ -7,7 +7,9 @@ if [[ "$(uname -s)" != Linux ]]; then
 fi
 export CARGO_TERM_COLOR=never
 
-cd "$(git rev-parse --show-toplevel)"
+root="$(git rev-parse --show-toplevel)"
+cd "$root"
+commit="$(git rev-parse HEAD)"
 dirty=""
 # The GPU tests build the field crates and include Metal's test vectors, so
 # any tracked change counts.
@@ -38,7 +40,7 @@ fi
 
 echo "### jolt-cuda GPU report"
 echo
-echo "- commit: \`$(git rev-parse HEAD)\`$dirty"
+echo "- commit: \`$commit\`$dirty"
 echo "- machine: ${cpu:-unknown CPU}, $(nproc) CPUs, ${memory_gib} GiB"
 echo "- OS: $os, kernel $(uname -r)"
 echo "- GPUs (nvidia-smi): $gpus"

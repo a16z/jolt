@@ -158,4 +158,6 @@ jobs:
       - *nextest
       - name: Run the GPU tests and Compute Sanitizer
         shell: bash
-        run: scripts/cuda-report.sh | tee -a "$GITHUB_STEP_SUMMARY"
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          scripts/cuda-report.sh | tee -a "$GITHUB_STEP_SUMMARY"
