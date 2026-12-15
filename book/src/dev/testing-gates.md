@@ -2,18 +2,21 @@
 
 ## CUDA
 
-The CUDA workflow builds the default architecture list and runs the host
-tests without a GPU. It also checks the toolkit-free macOS build. These jobs
-run on pushes to `main` and on PRs that touch CUDA or its build inputs.
+Pushes to `main` and PRs into `main` share a path filter for CUDA code,
+its build inputs, shared test vectors, the report script and the workflow
+itself. Markdown-only changes are excluded. Matching changes build the
+default architecture list, run the host tests without a GPU and check
+the toolkit-free macOS build.
 
-Every push to `main` runs `scripts/cuda-report.sh` on the hosted Tesla T4
-(`jolt-gpu-t4`). The job summary records the commit, bandwidth, launch
-latency, `gpu::` tests and results from Compute Sanitizer's memcheck,
-racecheck, initcheck and synccheck.
+Matching pushes to `main` also run `scripts/cuda-report.sh` on the hosted
+Tesla T4 (`jolt-gpu-t4`). The job summary records the commit, bandwidth,
+launch latency, `gpu::` tests and results from Compute Sanitizer's
+memcheck, racecheck, initcheck and synccheck.
 
-To run the same job on a PR into `main`, a maintainer or administrator
-applies the `gpu` label. A separate job running code from `main` checks
-the latest label application and the applier's current repository role.
+To run the GPU job on any PR into `main`, regardless of the files changed,
+a maintainer or administrator applies the `gpu` label. A separate job
+running code from `main` checks the latest label application and the
+applier's current repository role.
 The GPU job runs the PR head, including its build scripts, without secrets.
 
 - On a branch in `a16z/jolt`, the label covers later pushes while it remains

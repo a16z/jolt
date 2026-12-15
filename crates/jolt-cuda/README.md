@@ -193,8 +193,8 @@ tests change device 0's memory pools for the whole process.
 
 ## GPU report
 
-CI runs the report on a hosted Tesla T4 on pushes to `main` and on PRs
-admitted by the [`gpu` label](../../book/src/dev/testing-gates.md#cuda).
+CI runs the report on a hosted Tesla T4 for CUDA-related pushes to `main`
+and PRs admitted by the [`gpu` label](../../book/src/dev/testing-gates.md#cuda).
 To reproduce it locally on a GPU of compute capability 7.5 or later, run
 
 ```bash

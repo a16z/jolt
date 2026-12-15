@@ -3,13 +3,9 @@ name: CUDA
 on:
   push:
     branches: [main]
-  pull_request_target:
-    branches: [main]
-    types: [labeled, synchronize]
-  pull_request:
-    branches: [main]
-    paths:
+    paths: &cuda-paths
       - ".github/workflows/cuda.yml"
+      - "scripts/cuda-report.sh"
       - "crates/jolt-cuda/**"
       - "crates/jolt-cuda-build/**"
       - "crates/jolt-algebra/**"
@@ -22,6 +18,12 @@ on:
       - "rust-toolchain.toml"
       - ".cargo/**"
       - "!**/*.md"
+  pull_request:
+    branches: [main]
+    paths: *cuda-paths
+  pull_request_target:
+    branches: [main]
+    types: [labeled, synchronize]
 
 permissions:
   contents: read
