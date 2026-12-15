@@ -456,7 +456,9 @@ pub(super) mod avx512 {
             return 0;
         }
         let scalar = PrecomputedScalarX4::new(twiddle);
+        #[expect(clippy::cast_ptr_alignment, reason = "_mm512_{loadu,storeu}_si512 take *__m512i for unaligned u128 slices")]
         let top_ptr = top.as_mut_ptr().cast::<__m512i>();
+        #[expect(clippy::cast_ptr_alignment, reason = "_mm512_{loadu,storeu}_si512 take *__m512i for unaligned u128 slices")]
         let bot_ptr = bot.as_mut_ptr().cast::<__m512i>();
         for i in 0..chunks {
             // SAFETY: `i < chunks` guarantees `4 * i + 4 <= top.len().min(bot.len())`.
@@ -490,7 +492,9 @@ pub(super) mod avx512 {
             return 0;
         }
         let scalar = PrecomputedScalarX4::new(twiddle);
+        #[expect(clippy::cast_ptr_alignment, reason = "_mm512_{loadu,storeu}_si512 take *__m512i for unaligned u128 slices")]
         let top_ptr = top.as_mut_ptr().cast::<__m512i>();
+        #[expect(clippy::cast_ptr_alignment, reason = "_mm512_{loadu,storeu}_si512 take *__m512i for unaligned u128 slices")]
         let bot_ptr = bot.as_mut_ptr().cast::<__m512i>();
         for i in 0..chunks {
             // SAFETY: `i < chunks` guarantees `4 * i + 4 <= top.len().min(bot.len())`.
@@ -523,6 +527,7 @@ pub(super) mod avx512 {
             return 0;
         }
         let scalar = PrecomputedScalarX4::new(challenge);
+        #[expect(clippy::cast_ptr_alignment, reason = "_mm512_{loadu,storeu}_si512 take *__m512i for unaligned u128 slices")]
         let ptr = data.as_mut_ptr().cast::<__m512i>();
         for i in 0..chunks {
             // SAFETY: `i < chunks` guarantees `8 * i + 8 <= data.len()`.
