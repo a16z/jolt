@@ -4,7 +4,8 @@ Prover-only CUDA runtime for Jolt. It loads the CUDA driver API at run time,
 enumerates devices and reads their descriptors, creates contexts owned by one
 thread, moves data between the host and device memory on ordered streams,
 loads and launches typed kernel families, and runs typed services on gangs of
-worker threads.
+worker threads. Its headers give device code BN254 and Akita field arithmetic
+that matches the host fields.
 Design and invariants:
 [`specs/2585-cuda-scaffolding.md`](../../specs/2585-cuda-scaffolding.md).
 
@@ -91,9 +92,9 @@ staged copy can be neither followed by an event nor waited for, the `Staging`
 is abandoned: that upload fails with `StagingAbandoned`, every later upload
 through it fails without enqueueing anything, and dropping it leaks every
 half whose copies it cannot wait for, the one the copy read among them.
-Uploads need `T: NoUninit` and downloads `T: Pod` (`bytemuck`); checked
-readback of field elements, whose bytes may not be canonical, comes with the
-field layer. `copy_from` copies between two buffers on the device.
+Uploads need `T: NoUninit` and direct downloads need `T: Pod` (`bytemuck`).
+`copy_out_bits` downloads the raw bits of a `CheckedBitPattern` type.
+`copy_from` copies between two buffers on the device.
 
 Each context tallies its completed host copies (`Context::transfers`): count,
 bytes and wall time per direction.
@@ -111,6 +112,21 @@ bytes and wall time per direction.
   development. The CI mechanism for uninitialized reads is
   `compute-sanitizer`'s initcheck.
 
+## Fields
+
+`CudaField` maps BN254 `Fr` and Akita's `Prime128Offset6A23801F` to
+`jolt::Bn254Fr` and `jolt::Fp128`. Use `AbiType::to_device` to upload a
+scalar. An Akita slice uploads directly. BN254 uploads use `Bn254FrLimbs`,
+the four little-endian Montgomery limbs, because arkworks does not guarantee
+the layout of its Rust storage. Pass each `copy_out_bits` result through
+`CudaField::read`. Noncanonical residues fail with `ErrorClass::Fault`.
+
+The headers in `include/jolt/field/` implement arithmetic and delayed
+reduction. Both `Accumulator<F>` and `SmallScalarAccumulator<F>` accept
+up to `CAPACITY` products, including terms brought in by merging partial
+sums. Reduce before exceeding that bound. The reductions in `jolt/warp.cuh`
+require whole warps. Every lane receives the sum.
+
 ## Errors
 
 Every failure is a `CudaError`. Driver failures carry the operation (the
@@ -124,7 +140,7 @@ driver's name for it.
 | `Unavailable` | no driver, no device, a device without memory pools, a device that cannot be used now, a module built without device code, or a gang worker thread the system would not start | use a CPU backend |
 | `Setup` | module load or symbol lookup failure, whatever the driver's status | report the failure and use a CPU backend |
 | `Transient` | a refusal that leaves the context usable, such as `CUDA_ERROR_OUT_OF_MEMORY` | fail the proof; prove again on the GPU or the CPU |
-| `Fault` | an illegal address, a launch failure or timeout, an uncorrectable ECC error, a call that broke the runtime's contract (a `Violation`), unusable page-locked memory from the driver, an abandoned `Staging`, a gang worker that panicked or stopped, a call on a retired gang, or any other status | fail the proof; prove again on the CPU |
+| `Fault` | an illegal address, a launch failure or timeout, an uncorrectable ECC error, a call that broke the runtime's contract (a `Violation`), unusable page-locked memory from the driver, an abandoned `Staging`, a noncanonical field element read back from the device, a gang worker that panicked or stopped, a call on a retired gang, or any other status | fail the proof; prove again on the CPU |
 
 The runtime classifies; it never falls back or retries on its own.
 
@@ -134,7 +150,7 @@ The runtime classifies; it never falls back or retries on its own.
 only with `gpu-tests`; otherwise it writes empty fatbins and never runs nvcc.
 Only the device tests and the latency example embed the test images. Build
 scripts of dependent crates get this crate's header directory, `include/`,
-as `DEP_JOLT_CUDA_INCLUDE`; the directory arrives with its first header.
+as `DEP_JOLT_CUDA_INCLUDE`.
 
 The compiler is `NVCC`, then `$CUDA_PATH/bin/nvcc`, then `nvcc` on PATH.
 `JOLT_CUDA_ARCHS` defaults to `75;80;86;89;90;120`, requiring CUDA 12.8 or
@@ -145,7 +161,7 @@ settings and the files nvcc lists in depfiles.
 Declare a family with `kernels!` and its C-layout arguments with `device_abi!`.
 See [the test declarations](tests/abi/mod.rs). Include the generated header
 in each translation unit so nvcc checks the definitions against Rust.
-Regenerate the test header without a toolkit:
+Regenerate the test headers and the field constants without a toolkit:
 
 ```bash
 cargo run -p jolt-cuda --example generate_headers

@@ -31,10 +31,11 @@ pub enum ErrorClass {
     /// The device or the work failed: an illegal or misaligned address, a
     /// launch failure or timeout, an uncorrectable ECC error, a call that
     /// broke the runtime's contract, page-locked memory the driver returned
-    /// unusable, a staging a failed wait abandoned, a gang worker that
-    /// panicked or stopped, a call on a retired gang, or any status this
-    /// crate does not single out. Fail the proof, and never retry it on the
-    /// device silently; it may be proved again on the CPU.
+    /// unusable, a staging a failed wait abandoned, a field element the
+    /// device returned in noncanonical form, a gang worker that panicked or
+    /// stopped, a call on a retired gang, or any status this crate does not
+    /// single out. Fail the proof, and never retry it on the device
+    /// silently; it may be proved again on the CPU.
     Fault,
 }
 
@@ -140,6 +141,9 @@ pub enum CudaError {
         violation: Violation,
     },
 
+    #[error("device returned a noncanonical {field} element")]
+    InvalidReadback { field: &'static str },
+
     /// `cuMemHostAlloc` succeeded but returned a null pointer or one not
     /// aligned for the element type.
     #[error("cuMemHostAlloc returned address {address:#x}, which is null or not aligned to {align} bytes")]
@@ -232,9 +236,10 @@ impl CudaError {
             | Self::NoDeviceCode => ErrorClass::Unavailable,
             Self::ModuleLoad { .. } | Self::KernelLookup { .. } => ErrorClass::Setup,
             Self::Init { status } | Self::Driver { status, .. } => status.class(),
-            Self::Contract { .. } | Self::UnusablePinnedMemory { .. } | Self::StagingAbandoned => {
-                ErrorClass::Fault
-            }
+            Self::InvalidReadback { .. }
+            | Self::Contract { .. }
+            | Self::UnusablePinnedMemory { .. }
+            | Self::StagingAbandoned => ErrorClass::Fault,
         }
     }
 }
