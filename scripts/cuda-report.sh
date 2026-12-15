@@ -1,10 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Runs the jolt-cuda GPU tests (`gpu::`) on this machine and prints a Markdown
-# report to paste into the PR. Until CI has a GPU runner, this report is the
-# record of their results (crates/jolt-cuda/README.md).
-
 if [[ "$(uname -s)" != Linux ]]; then
   echo "error: the CUDA report runs on Linux only" >&2
   exit 1
@@ -40,7 +36,7 @@ else
   nvcc="nvcc --version failed (exit $?)"
 fi
 
-echo "### jolt-cuda local report"
+echo "### jolt-cuda GPU report"
 echo
 echo "- commit: \`$(git rev-parse HEAD)\`$dirty"
 echo "- machine: ${cpu:-unknown CPU}, $(nproc) CPUs, ${memory_gib} GiB"
