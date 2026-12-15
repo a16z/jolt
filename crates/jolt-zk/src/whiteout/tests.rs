@@ -1161,7 +1161,7 @@ fn fixed_sigma_proofs_keep_their_digests() {
     }
 }
 
-/// The straightforward pre-N7 division loop of `PlaneLayout::integer_digits`,
+/// The straightforward division loop that `PlaneLayout::integer_digits` replaced,
 /// kept as a test oracle.
 fn integer_digits_reference(
     layout: super::response::PlaneLayout,
