@@ -1054,3 +1054,107 @@ fn response_vectors_above_the_priced_variable_count_are_refused() {
         Err(WhiteoutError::ResponseTooLarge { num_vars: 28 })
     );
 }
+
+/// `PlaneLayout::integer_digits` writes, at `index(k, p)`, digit `p` of the
+/// division form: on one block, on many, and where `value − min` needs more
+/// than one word. It refuses a value outside the balanced range.
+#[test]
+fn plane_layout_integer_digits_match_the_division_form() {
+    use super::params::RESPONSE_LOG_BASIS;
+    use super::response::PlaneLayout;
+    use super::segments::balanced_range;
+
+    let mut rng = ChaCha20Rng::seed_from_u64(94);
+    let radix = 1i128 << RESPONSE_LOG_BASIS;
+    for layout in [
+        PlaneLayout::single(70_000, 8),
+        PlaneLayout {
+            width: 64,
+            planes: 8,
+            coefficients: 64 * 7,
+        },
+        PlaneLayout::single(40_000, 16),
+        PlaneLayout::single(128, 17),
+    ] {
+        let (min, top) = balanced_range(RESPONSE_LOG_BASIS, layout.planes).unwrap();
+        let lo = min.max(i128::from(i64::MIN));
+        let hi = top.min(i128::from(i64::MAX));
+        let span = (hi - lo) as u128 + 1;
+        let mut values: Vec<i64> = [lo, lo + 1, -1, 0, 1, hi - 1, hi]
+            .into_iter()
+            .map(|edge| edge as i64)
+            .collect();
+        while values.len() < layout.coefficients {
+            let draw = (u128::from(rng.next_u64()) << 64) | u128::from(rng.next_u64());
+            values.push((lo + (draw % span) as i128) as i64);
+        }
+        let mut expected = vec![0i8; layout.coefficients * layout.planes];
+        for (index, &value) in values.iter().enumerate() {
+            let mut shifted = i128::from(value) - min;
+            for plane in 0..layout.planes {
+                expected[layout.index(index, plane)] = ((shifted % radix) - radix / 2) as i8;
+                shifted /= radix;
+            }
+        }
+        let mut digits = vec![0i8; expected.len()];
+        layout.integer_digits(&values, &mut digits).unwrap();
+        assert_eq!(digits, expected, "{layout:?}");
+        // `recompose_integers` works in `i64`, which holds every partial sum
+        // of fifteen digits or fewer.
+        if layout.planes <= 15 {
+            let mut recomposed = vec![0i64; layout.coefficients];
+            layout.recompose_integers(&digits, &mut recomposed).unwrap();
+            assert_eq!(recomposed, values, "{layout:?}");
+        }
+    }
+
+    let layout = PlaneLayout::single(64, 8);
+    let (min, top) = balanced_range(RESPONSE_LOG_BASIS, layout.planes).unwrap();
+    for outside in [min - 1, top + 1] {
+        let mut values = vec![0i64; layout.coefficients];
+        values[37] = outside as i64;
+        let mut digits = vec![0i8; layout.coefficients * layout.planes];
+        assert!(matches!(
+            layout.integer_digits(&values, &mut digits),
+            Err(WhiteoutError::InvariantViolation(_))
+        ));
+    }
+}
+
+/// The attempt cap read from a built rejection rule is
+/// `SigmaParams::max_attempts`'s.
+#[test]
+fn the_attempt_cap_of_a_built_rejection_rule_is_max_attempts() {
+    fn check<const D: usize>(seed: u64) {
+        let setup = Instance::<D>::new(seed).setup();
+        let rejection = setup.params().rejection().unwrap();
+        assert_eq!(
+            SigmaParams::max_attempts_for(&rejection).unwrap(),
+            setup.params().max_attempts().unwrap()
+        );
+    }
+    check::<64>(92);
+    check::<256>(93);
+}
+
+/// A handle for changes that must leave proofs untouched. The test provers
+/// send `e` in the clear, so the digests of these two fixed proofs cover the
+/// response `z`, its digits and the transcript. With `WHITEOUT_SIGMA_DIGESTS`
+/// set, the digests must equal it; set it to any other text to read them
+/// from the failure.
+#[test]
+fn fixed_sigma_proofs_keep_their_digests() {
+    fn digest<const D: usize>(seed: u64) -> u64 {
+        let instance = Instance::<D>::new(seed);
+        let proof = prove_checked(&instance, seed + 1).unwrap();
+        verify(&instance, &instance.relation, &proof).unwrap();
+        // FNV-1a, 64 bits.
+        proof.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        })
+    }
+    let digests = format!("{:016x} {:016x}", digest::<64>(92), digest::<256>(93));
+    if let Ok(expected) = std::env::var("WHITEOUT_SIGMA_DIGESTS") {
+        assert_eq!(digests, expected);
+    }
+}

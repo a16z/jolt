@@ -256,9 +256,14 @@ impl SigmaParams {
     /// from the rejection rule's realized `M` and `p_𝓑 ≥ 1 − 2^{−20}`.
     #[cfg(feature = "whiteout-prover")]
     pub fn max_attempts(&self) -> Result<usize, WhiteoutError> {
-        Ok(self
-            .rejection()?
-            .max_attempts(BOX_FAILURE_INVERSE, ALL_REJECTED_BITS)?)
+        Self::max_attempts_for(&self.rejection()?)
+    }
+
+    /// [`Self::max_attempts`] from a rejection rule already built by
+    /// [`Self::rejection`], so the prover builds the rule once per proof.
+    #[cfg(feature = "whiteout-prover")]
+    pub(crate) fn max_attempts_for(rejection: &JointRejection) -> Result<usize, WhiteoutError> {
+        Ok(rejection.max_attempts(BOX_FAILURE_INVERSE, ALL_REJECTED_BITS)?)
     }
 }
 

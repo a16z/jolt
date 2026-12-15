@@ -242,37 +242,90 @@ impl PlaneLayout {
     }
 
     /// Writes the balanced radix-16 digits of the integers `values`
-    /// (`planes` each) at their places.
+    /// (`planes` each) at their places: digit `p` of a value is bits
+    /// `[4p, 4p + 4)` of `value − min`, less 8, with `min` the low end of the
+    /// balanced range. Plane by plane and in parallel, as [`Self::transpose`]
+    /// walks the planes.
     #[cfg(feature = "whiteout-prover")]
     pub(crate) fn integer_digits(
         self,
         values: &[i64],
         digits: &mut [i8],
     ) -> Result<(), WhiteoutError> {
-        let radix = 1i128 << RESPONSE_LOG_BASIS;
         let (min, top) = balanced_range(RESPONSE_LOG_BASIS, self.planes)
             .ok_or(WhiteoutError::InvariantViolation("response digit range"))?;
         let offset = -min;
         if values.len() != self.coefficients || digits.len() != values.len() * self.planes {
             return Err(WhiteoutError::InvariantViolation("response digit count"));
         }
-        for (index, &value) in values.iter().enumerate() {
-            let value = i128::from(value);
-            if !(-offset..=top).contains(&value) {
-                return Err(WhiteoutError::InvariantViolation(
-                    "response coefficient outside its digit range",
-                ));
-            }
-            let mut shifted = value + offset;
-            for plane in 0..self.planes {
-                if let Some(digit) = digits.get_mut(self.index(index, plane)) {
-                    *digit = ((shifted % radix) - radix / 2) as i8;
-                }
-                shifted /= radix;
-            }
+        let in_range = |value: i64| (min..=top).contains(&i128::from(value));
+        if values
+            .par_chunks(PLANE_GRAIN)
+            .any(|chunk| chunk.iter().any(|&value| !in_range(value)))
+        {
+            return Err(WhiteoutError::InvariantViolation(
+                "response coefficient outside its digit range",
+            ));
         }
+        if self.planes == 0 {
+            return Ok(());
+        }
+        let log_basis = RESPONSE_LOG_BASIS as usize;
+        let width = self.width.max(1);
+        if !self.coefficients.is_multiple_of(width) {
+            // A ragged last block: one digit at a time through `index`.
+            for (index, &value) in values.iter().enumerate() {
+                let shifted = (i128::from(value) + offset) as u128;
+                for plane in 0..self.planes {
+                    if let Some(digit) = digits.get_mut(self.index(index, plane)) {
+                        *digit = balanced_digit((shifted >> (plane * log_basis)) as u64);
+                    }
+                }
+            }
+            return Ok(());
+        }
+        // `value − min` lies in `[0, top − min]`. When that fits one word, so
+        // does every shift below, and the sum is exact in wrapping arithmetic.
+        let one_word = u64::try_from(top - min).is_ok();
+        let word_offset = u64::try_from(offset).ok().filter(|_| one_word);
+        // Run `c` of `width` digits is plane `c mod planes` of block
+        // `c / planes`: `index(block·width + k, plane) = c·width + k`.
+        digits
+            .par_chunks_mut(width)
+            .enumerate()
+            .for_each(|(run, dst)| {
+                let block = run / self.planes;
+                let shift = (run % self.planes) * log_basis;
+                let src = values
+                    .get(block * width..(block + 1) * width)
+                    .unwrap_or_default();
+                dst.par_chunks_mut(PLANE_GRAIN)
+                    .zip(src.par_chunks(PLANE_GRAIN))
+                    .for_each(|(dst, src)| {
+                        if let Some(word) = word_offset {
+                            for (dst, &value) in dst.iter_mut().zip(src) {
+                                let shifted = (value as u64).wrapping_add(word);
+                                *dst = balanced_digit(shifted >> shift);
+                            }
+                        } else {
+                            for (dst, &value) in dst.iter_mut().zip(src) {
+                                let shifted = (i128::from(value) + offset) as u128;
+                                *dst = balanced_digit((shifted >> shift) as u64);
+                            }
+                        }
+                    });
+            });
         Ok(())
     }
+}
+
+/// The balanced digit whose biased form is the low `RESPONSE_LOG_BASIS` bits
+/// of `bits`.
+#[cfg(feature = "whiteout-prover")]
+#[inline]
+fn balanced_digit(bits: u64) -> i8 {
+    let mask = (1u64 << RESPONSE_LOG_BASIS) - 1;
+    ((bits & mask) as i16 - (1i16 << (RESPONSE_LOG_BASIS - 1))) as i8
 }
 
 /// Digits per parallel task when reading or writing a plane.

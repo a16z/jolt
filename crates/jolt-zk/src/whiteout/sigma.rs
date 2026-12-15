@@ -448,9 +448,10 @@ mod prover {
     };
     use super::super::pad_commitment::LatticePadOpening;
     use super::super::response::{ResponseProver, ResponseStatement, ResponseWitness};
+    use super::super::segments::SegmentMask;
     use super::super::transport::{send_bytes, send_values, ATTEMPT_NONCE_LEN, FORK_SEED_LEN};
     use super::super::WhiteoutError;
-    use super::{attempt_seed, fork_seed, SigmaSetup};
+    use super::{attempt_seed, fork_seed, SigmaParams, SigmaSetup};
     use crate::masking::ZkError;
     use crate::secret::SecretVec;
 
@@ -717,7 +718,7 @@ mod prover {
             v_gaussian: SecretVec::from(vec![0i64; gaussian_len]),
         };
         let rejection = setup.params().rejection()?;
-        let max_attempts = setup.params().max_attempts()?;
+        let max_attempts = SigmaParams::max_attempts_for(&rejection)?;
 
         for attempt in 1..=max_attempts {
             let Some(accepted) = prover.attempt::<P::Sponge, R>(&rejection, rng)? else {
@@ -880,26 +881,35 @@ mod prover {
         fn witness(&self, accepted: &Accepted<F>) -> Result<ResponseWitness, WhiteoutError> {
             let table = self.setup.table();
             let c = accepted.challenge.to_dense_ct()?;
-            let mut z = SecretVec::from(self.y.to_vec());
+            let mut z = SecretVec::from(vec![0i64; table.num_coefficients()]);
+            // Gaussian coordinates: the accepted attempt's `y + c·s`, which
+            // `attempt` left in `z_gaussian`, block-major.
+            let mut offset = 0;
+            for (range, _) in &self.blocks {
+                let accepted_z = self
+                    .z_gaussian
+                    .get(offset..offset + range.len())
+                    .ok_or(WhiteoutError::InvalidRelation("Gaussian buffer"))?;
+                z.get_mut(range.clone())
+                    .ok_or(WhiteoutError::InvalidRelation("segment outside s"))?
+                    .copy_from_slice(accepted_z);
+                offset += range.len();
+            }
+            // Public coordinates: `c·s`, since `y` is zero there.
             for placed in table.placed() {
+                if placed.segment.mask != SegmentMask::Public {
+                    continue;
+                }
                 let range = placed.coefficients();
-                let mut shift = SecretVec::from(vec![0i64; range.len()]);
                 challenge_times_i64_into(
                     &c,
                     placed.segment.native_dim,
                     self.s
                         .get(range.clone())
                         .ok_or(WhiteoutError::InvalidRelation("segment outside s"))?,
-                    &mut shift,
+                    z.get_mut(range)
+                        .ok_or(WhiteoutError::InvalidRelation("segment outside s"))?,
                 )?;
-                for (dst, value) in z
-                    .get_mut(range)
-                    .ok_or(WhiteoutError::InvalidRelation("segment outside s"))?
-                    .iter_mut()
-                    .zip(shift.iter())
-                {
-                    *dst += *value;
-                }
             }
             let c_ring: ChallengeRing<F> = challenge_ring(&c);
             let parts_z = accepted.parts_y.shifted(&c_ring, &self.parts_s);
