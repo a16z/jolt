@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797288317790,
+  "lastUpdate": 1797294475888,
   "repoUrl": "https://github.com/a16z/jolt",
   "entries": {
     "Benchmarks": [
@@ -283690,6 +283690,270 @@ window.BENCHMARK_DATA = {
           {
             "name": "stdlib-mem",
             "value": 889052,
+            "unit": "KB",
+            "extra": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "8365992+moodlezoup@users.noreply.github.com",
+            "name": "Michael Zhu",
+            "username": "moodlezoup"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "568ed5e76b33556edfaf41a498e90255c7a55a9c",
+          "message": "feat(cuda): build and launch typed kernel families (A3) (#2594)\n\n* feat(cuda): build and launch typed kernel families (A3)\n\n* ci(cuda): check kernel signatures and run all four sanitizers in the GPU report\n\n* ci(cuda): account for the build.rs dependency in cargo-machete\n\n* fix(cuda): address review of A3's loading, launch and build checks\n\n- Module::load returns CudaError::NoDeviceCode (Unavailable) for the empty\n  image jolt-cuda-build writes with device code off, instead of handing the\n  driver a dangling pointer.\n- The cuda.h check covers the driver's type aliases, which move into the\n  shared table: a wrong representation, or a handle that is not a pointer,\n  fails a static assertion.\n- cuda-report.sh keeps memcheck's API-error reporting on. The one test that\n  makes a symbol lookup fail on purpose runs apart, without it.\n- jolt-cuda-build no longer has Cargo watch prerequisites generated into\n  OUT_DIR, which reran the script once after every fresh build, and watches\n  the toolkit variables only when it compiles.\n- DevicePtr declares `T const*`, which stays read-only for an element type\n  that is itself a pointer. kernels! and device_abi! name Result, Ok, String\n  and the std macros by path, so a module's own Result alias or format!\n  cannot capture them. The generated launcher allows\n  clippy::too_many_arguments, which a kernel of five parameters trips in\n  the declaring crate.\n- Module's drop states that it relies on the driver waiting for queued and\n  running kernels before unloading, and a GPU test checks both. The\n  launcher's safety section says when the kernel runs, what a driver error\n  leaves open and what each argument's AbiType must hold.\n- Tests: an empty image, a launch on another context's stream, the Setup\n  class of load and lookup failures, and a doctest of the generic kernels!\n  arm.\n- Docs and comments that A3 left stale or imprecise: the holders of a\n  context, what a stream enqueues, who writes pinned memory, the gpu-tests\n  feature, the macOS cross-check, Setup holding for every driver status,\n  and the exported include directory that has no headers yet. The spec's\n  launch sketch and driver-table check describe what shipped, and the\n  README's latency command matches the report's.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* test(cuda): pin the error class order that gang failure selection ranks by\n\nThe merge of A5 made `ErrorClass`'s declaration order the order a wave's\nfailures are ranked by, and A3 adds `Setup` to it. Nothing asserted where\n`Setup` ranks.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Fable 5.2 <noreply@anthropic.com>",
+          "timestamp": "2026-12-14T15:28:33-08:00",
+          "tree_id": "c29b8284c4ff84b4912551de4e2de3220c865c68",
+          "url": "https://github.com/a16z/jolt/commit/568ed5e76b33556edfaf41a498e90255c7a55a9c"
+        },
+        "date": 1797294467423,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "advice-demo-time",
+            "value": 2.3694,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "advice-demo-mem",
+            "value": 903500,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "alloc-time",
+            "value": 0.9224,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "alloc-mem",
+            "value": 463464,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-mem",
+            "value": 464564,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-mem",
+            "value": 463764,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-time",
+            "value": 0.5193,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-mem",
+            "value": 464088,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-mem",
+            "value": 904780,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-time",
+            "value": 1.0943,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-mem",
+            "value": 464148,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-time",
+            "value": 2.8901,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-mem",
+            "value": 464160,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-time",
+            "value": 2.9113,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-mem",
+            "value": 133908,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "modinv-time",
+            "value": 1.2344,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "modinv-mem",
+            "value": 902248,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-time",
+            "value": 0.4028,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-mem",
+            "value": 463932,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-time",
+            "value": 0.295,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-mem",
+            "value": 464100,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-time",
+            "value": 16.1366,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-mem",
+            "value": 463744,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "random-time",
+            "value": 3.8195,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "random-mem",
+            "value": 463888,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-time",
+            "value": 22.585,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-mem",
+            "value": 743080,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-time",
+            "value": 11.0715,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-mem",
+            "value": 615276,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-time",
+            "value": 45.0493,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-mem",
+            "value": 629900,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-time",
+            "value": 1.1339,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-mem",
+            "value": 464060,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-time",
+            "value": 1.2863,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-mem",
+            "value": 463476,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-time",
+            "value": 10.6081,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-mem",
+            "value": 903888,
             "unit": "KB",
             "extra": ""
           }
