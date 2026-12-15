@@ -101,24 +101,24 @@ fn conformance<F: CudaField>(edges: &[F], mut cases: Vec<(F, F, u64)>, largest: 
         }
     }
 
-    // The largest block fills the second level of `block_sum`. The kernel
-    // above uses too many registers per thread for a block of this size.
-    const LARGEST: usize = 1024;
-    let blocks = n / LARGEST;
-    let mut block_sums = DeviceBuffer::alloc(stream, blocks * LARGEST).unwrap();
-    let grid = Grid::new(u32::try_from(blocks).unwrap(), LARGEST as u32);
+    // A 1024-thread block uses every `partials` slot of `block_sum`. BN254's
+    // kernel above needs too many registers per thread to launch one.
+    const FULL_BLOCK: usize = 1024;
+    let blocks = n / FULL_BLOCK;
+    let mut block_sums = DeviceBuffer::alloc(stream, blocks * FULL_BLOCK).unwrap();
+    let grid = Grid::new(u32::try_from(blocks).unwrap(), FULL_BLOCK as u32);
     // SAFETY: 32 complete warps per block. Each thread has an input element
     // and one exclusive output.
     unsafe { kernels.block_sums.launch(stream, grid, &a, &mut block_sums) }.unwrap();
     let results = download::<F>(stream, &block_sums);
-    let chunks = cases.as_chunks::<LARGEST>().0.iter();
-    for (block, (values, sums)) in chunks.zip(results.as_chunks::<LARGEST>().0).enumerate() {
+    let chunks = cases.as_chunks::<FULL_BLOCK>().0.iter();
+    for (block, (values, sums)) in chunks.zip(results.as_chunks::<FULL_BLOCK>().0).enumerate() {
         // Every thread sums the block sums that the block's threads received.
         let expected = values
             .iter()
             .map(|v| v.0)
             .sum::<F>()
-            .mul_u64(LARGEST as u64);
+            .mul_u64(FULL_BLOCK as u64);
         assert!(sums.iter().all(|&sum| sum == expected), "block {block}");
     }
 

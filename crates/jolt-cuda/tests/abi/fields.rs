@@ -7,7 +7,7 @@ kernels! {
         /// Whole warps, one thread per element of each input. The output
         /// holds eleven elements per thread and its indices fit in u32.
         fn operations(a: DevicePtr<F>, b: DevicePtr<F>, scalar: DevicePtr<u64>, out: DevicePtrMut<F>);
-        /// Whole warps, one thread per element of the input and of the output.
+        /// Whole warps. Each thread has an element of the input and of the output.
         fn block_sums(a: DevicePtr<F>, out: DevicePtrMut<F>);
         /// One thread writes two field elements and one count.
         fn capacity(x: F, out: DevicePtrMut<F>, terms: DevicePtrMut<u64>);
