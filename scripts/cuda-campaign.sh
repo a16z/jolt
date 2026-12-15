@@ -33,19 +33,21 @@ sed -i -E 's/__noinline__ void (jac_add|jac_double)\(/__forceinline__ void \1(/'
   "$scratch/baseline/crates/jolt-kernels/src/cuda/kernels/msm.cu"
 
 export JOLT_CUDA_ARCH=sm_120 JOLT_CUDA_ARCHS=120
+# Pin the sha2-chain input sizes used by #1618 at each scale.
+declare -A operations=([22]=1111 [24]=4446)
 for side in candidate baseline; do
   (
     cd "$scratch/$side"
+    target=${CARGO_TARGET_DIR:-target}
     cargo build --locked --release -p jolt-prover --features profiling,cuda
-    cp "${CARGO_TARGET_DIR:-target}/release/jolt-prover" "$scratch/$side-profile"
+    cp "$target/release/jolt-prover" "$scratch/$side-profile"
+    # PR #1618 predates jolt.success. Each guest needs its own SDK and linker script.
+    cargo build --locked -p jolt --bin jolt
+    JOLT_PATH="$target/debug/jolt" "$scratch/$side-profile" prepare --name sha2-chain \
+      --operations "${operations[22]},${operations[24]}" \
+      --guest-target-dir "$PWD/target/campaign-guests" --out "$out/$side"
   )
 done
-# Keep the guest identical across revisions. The profiles choose the input by scale.
-(
-  cd "$scratch/candidate"
-  "$scratch/candidate-profile" prepare --name sha2-chain --operations 1 \
-    --guest-target-dir "$PWD/target/campaign-guests" --out "$out/guest"
-)
 measure() {
   local side=$1 count=$2 scale=$3 rep=$4 backend=optimized
   local -a flags=()
@@ -64,7 +66,8 @@ measure() {
   (
     cd "$scratch/$side"
     "$scratch/$side-profile" profile --format chrome --name sha2-chain --scale "$scale" \
-      --guest-elf "$out/guest/guest.elf" --backend "$backend" "${flags[@]}" | tee "$dest/profile.log"
+      --guest-elf "$out/$side/guest.elf" --input-file "$out/candidate/input-${operations[$scale]}.bin" \
+      --backend "$backend" "${flags[@]}" | tee "$dest/profile.log"
     local latest="benchmark-runs/latest_modular_sha2_chain_${scale}_$backend"
     cp "$latest"/{trace,summary}.json "$dest/"
   )

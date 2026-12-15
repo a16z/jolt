@@ -36,11 +36,15 @@ scripts/cuda-campaign.sh HEAD
 
 Use the report on a machine with Compute Sanitizer. It covers the runtime,
 the scanner, and the ZK and Akita builds. The campaign needs two idle RTX
-5090s, a Jolt CLI and the guest toolchain. It checks out the candidate
-commit and the pinned head of PR #1618 in temporary worktrees. It forces
-the baseline's two Jacobian operations inline to avoid the sm_120 ptxas
-miscompilation. It runs three interleaved repetitions at 2^22 and 2^24
-cycles and writes the traces, summaries and `report.md` under
+5090s and the guest toolchain. Use CUDA 13.1 for this comparison. With
+CUDA 12.8, the pinned head of PR #1618 failed its stage 4 claim check
+on the RTX 5090. The script checks out both commits in temporary worktrees.
+Each builds its own Jolt CLI and guest because #1618 predates the
+`jolt.success` instruction. Both run the same serialized inputs for 1,111
+and 4,446 SHA-256 iterations.
+The script forces the baseline's two Jacobian operations inline to avoid
+the sm_120 ptxas miscompilation. It runs three interleaved repetitions at
+2^22 and 2^24 cycles and writes the traces, summaries and `report.md` under
 `benchmark-runs/cuda-campaign-*/`. Each member time sums prepare, prove
 round, finish rounds and output claims, subtracting any nested trace upload before taking
 the median. Compare the candidate's one-GPU registers time with both the
