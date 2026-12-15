@@ -1,3 +1,5 @@
+// Also compiled into `crates/jolt-cuda/tests/gpu/fields.rs`, so this file
+// uses nothing from jolt-metal or its other test support.
 use jolt_field::PseudoMersenne;
 
 pub fn modulus<F: PseudoMersenne>() -> u128 {

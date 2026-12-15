@@ -8,9 +8,11 @@ __device__ void operations(const F *a, const F *b, const uint64_t *scalar, F *ou
     unsigned i = blockDim.x * blockIdx.x + threadIdx.x;
     F x = a[i], y = b[i];
     uint64_t s = scalar[i];
-    jolt::Accumulator<F> products{};
+    jolt::Accumulator<F> products{}, squares{};
     products.add_product(x, y);
     products.add_product(y, y);
+    squares.add_product(x, x);
+    products.merge(squares);
     jolt::SmallScalarAccumulator<F> small{};
     small.add_product(x, s);
     out += 11 * i;
@@ -29,6 +31,12 @@ __device__ void operations(const F *a, const F *b, const uint64_t *scalar, F *ou
 }
 
 template <class F>
+__device__ void block_sums(const F *a, F *out) {
+    unsigned i = blockDim.x * blockIdx.x + threadIdx.x;
+    out[i] = jolt::block_sum(jolt::block_sum(a[i]));
+}
+
+template <class F>
 __device__ void capacity(F x, F *out, uint64_t *terms) {
     jolt::Accumulator<F> products{};
     jolt::SmallScalarAccumulator<F> small{};
@@ -44,12 +52,15 @@ __device__ void capacity(F x, F *out, uint64_t *terms) {
     out[1] = small.reduce();
     *terms = products.CAPACITY;
 }
-} // namespace
+}
 
 #define FIELD_KERNELS(F, suffix)                                                       \
     extern "C" __global__ void operations__##suffix(                                   \
         const F *a, const F *b, const uint64_t *scalar, F *out) {                       \
         operations(a, b, scalar, out);                                                  \
+    }                                                                                  \
+    extern "C" __global__ void block_sums__##suffix(const F *a, F *out) {               \
+        block_sums(a, out);                                                             \
     }                                                                                  \
     extern "C" __global__ void capacity__##suffix(F x, F *out, uint64_t *terms) {        \
         capacity(x, out, terms);                                                        \

@@ -7,6 +7,8 @@ kernels! {
         /// Whole warps, one thread per element of each input. The output
         /// holds eleven elements per thread and its indices fit in u32.
         fn operations(a: DevicePtr<F>, b: DevicePtr<F>, scalar: DevicePtr<u64>, out: DevicePtrMut<F>);
+        /// Whole warps, one thread per element of the input and of the output.
+        fn block_sums(a: DevicePtr<F>, out: DevicePtrMut<F>);
         /// One thread writes two field elements and one count.
         fn capacity(x: F, out: DevicePtrMut<F>, terms: DevicePtrMut<u64>);
     }
@@ -52,7 +54,7 @@ __device__ constexpr uint64_t BN254_MODULUS_X4[4] = {{{}}};
 __device__ constexpr uint64_t BN254_R2[4] = {{{}}};
 __device__ constexpr uint64_t BN254_INV = 0x{:016x}ull;
 __device__ constexpr uint64_t FP128_C = 0x{:x}ull;
-}} // namespace jolt
+}}
 ",
         limbs(p),
         limbs(double(p)),

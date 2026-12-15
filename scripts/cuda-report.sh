@@ -13,9 +13,11 @@ export CARGO_TERM_COLOR=never
 
 cd "$(git rev-parse --show-toplevel)"
 dirty=""
-if ! git diff --quiet HEAD -- crates/jolt-cuda crates/jolt-cuda-build Cargo.toml Cargo.lock ||
+# The GPU tests build the field crates and include Metal's test vectors, so
+# any tracked change counts.
+if ! git diff --quiet HEAD ||
   [[ -n "$(git ls-files --others --exclude-standard crates/jolt-cuda crates/jolt-cuda-build)" ]]; then
-  dirty=" (uncommitted changes in CUDA crates or the manifests)"
+  dirty=" (uncommitted changes)"
 fi
 
 cpu="$(awk '/^model name/ { sub(/^[^:]*:[[:space:]]*/, ""); print; exit }' /proc/cpuinfo)"

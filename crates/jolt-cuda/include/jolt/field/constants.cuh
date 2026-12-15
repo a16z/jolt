@@ -9,4 +9,4 @@ __device__ constexpr uint64_t BN254_MODULUS_X4[4] = {0x0f87d64fc0000004ull, 0xa0
 __device__ constexpr uint64_t BN254_R2[4] = {0x1bb8e645ae216da7ull, 0x53fe3ab1e35c59e3ull, 0x8c49833d53bb8085ull, 0x0216d0b17f4e44a5ull};
 __device__ constexpr uint64_t BN254_INV = 0xc2e1f593efffffffull;
 __device__ constexpr uint64_t FP128_C = 0x6a23801full;
-} // namespace jolt
+}

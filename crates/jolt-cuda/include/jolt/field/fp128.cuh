@@ -62,4 +62,4 @@ struct Fp128 {
 
 static_assert(sizeof(Fp128) == 16 && alignof(Fp128) == 8);
 
-} // namespace jolt
+}

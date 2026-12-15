@@ -1,3 +1,6 @@
+// Also compiled into `crates/jolt-cuda/tests/gpu/fields.rs`, where
+// `super::field` is `edges.rs` alone: import nothing else from it, and
+// nothing from jolt-metal.
 use jolt_field::PseudoMersenne;
 
 use super::field::modulus;

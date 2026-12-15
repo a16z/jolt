@@ -46,7 +46,7 @@ impl Fr {
     pub const INV: u64 = ArkFr::INV;
 
     /// Inverse of [`Self::inner_limbs`]. Rejects Montgomery residues ≥ p.
-    #[inline]
+    #[inline(always)]
     pub fn from_montgomery_limbs(limbs: [u64; 4]) -> Option<Self> {
         let raw = BigInt(limbs);
         (raw < ArkFr::MODULUS).then(|| Self(ArkFr::new_unchecked(raw)))

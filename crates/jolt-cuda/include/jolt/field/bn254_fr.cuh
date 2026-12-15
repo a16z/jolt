@@ -82,4 +82,4 @@ struct Bn254Fr {
 
 static_assert(sizeof(Bn254Fr) == 32 && alignof(Bn254Fr) == 8);
 
-} // namespace jolt
+}

@@ -209,7 +209,7 @@ impl<T: Pod> DeviceBuffer<T> {
         offset: usize,
         dst: &mut [T],
     ) -> Result<(), CudaError> {
-        self.copy_out_bits(stream, offset, dst)
+        self.download("DeviceBuffer::copy_out", stream, offset, dst)
     }
 }
 
@@ -222,14 +222,23 @@ impl<T: CheckedBitPattern<Bits: Pod>> DeviceBuffer<T> {
         offset: usize,
         dst: &mut [T::Bits],
     ) -> Result<(), CudaError> {
-        const OPERATION: &str = "DeviceBuffer::copy_out";
-        self.check(OPERATION, stream)?;
+        self.download("DeviceBuffer::copy_out_bits", stream, offset, dst)
+    }
+
+    fn download(
+        &self,
+        operation: &'static str,
+        stream: Stream<'_>,
+        offset: usize,
+        dst: &mut [T::Bits],
+    ) -> Result<(), CudaError> {
+        self.check(operation, stream)?;
         let started = Instant::now();
         let bytes: &mut [u8] = must_cast_slice_mut(dst);
         let len = bytes.len();
         stream.raw().copy_out(
             self.allocation.as_ref(),
-            byte_len::<T>(OPERATION, offset)?,
+            byte_len::<T>(operation, offset)?,
             bytes,
         )?;
         self.context

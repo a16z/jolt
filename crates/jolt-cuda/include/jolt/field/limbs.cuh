@@ -53,5 +53,5 @@ struct Wide {
     }
 };
 
-} // namespace detail
-} // namespace jolt
+}
+}

@@ -4,8 +4,8 @@
 namespace jolt {
 
 // Terms are strictly below 2^(64*N). An extra limb holds all carries
-// through CAPACITY terms. Fp128's final fold needs the carry below 2^32.
-// Merge counts the terms of both inputs toward the same limit.
+// through CAPACITY terms, the count each field's reduction states its
+// bounds for. Merge counts the terms of both inputs toward the same limit.
 template <int N>
 struct ProductSum {
     static constexpr uint64_t CAPACITY = 1ull << 32;
@@ -26,4 +26,4 @@ struct SmallScalarAccumulator : ProductSum<F::LIMBS + 1> {
     __device__ F reduce() const { return F::reduce_scalar(this->sum); }
 };
 
-} // namespace jolt
+}

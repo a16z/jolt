@@ -51,4 +51,4 @@ __device__ F block_sum(F x) {
     return result;
 }
 
-} // namespace jolt
+}

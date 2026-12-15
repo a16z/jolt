@@ -4,7 +4,8 @@ Prover-only CUDA runtime for Jolt. It loads the CUDA driver API at run time,
 enumerates devices and reads their descriptors, creates contexts owned by one
 thread, moves data between the host and device memory on ordered streams,
 loads and launches typed kernel families, and runs typed services on gangs of
-worker threads.
+worker threads. Its headers give device code BN254 and Akita field arithmetic
+that matches the host fields.
 Design and invariants:
 [`specs/2585-cuda-scaffolding.md`](../../specs/2585-cuda-scaffolding.md).
 

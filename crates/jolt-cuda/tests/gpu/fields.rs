@@ -8,6 +8,8 @@ use rand::{RngCore, SeedableRng};
 use super::support::device;
 use crate::abi::fields::FieldKernels;
 
+// Metal's Fp128 vectors. `fp128.rs` imports `super::field::modulus`, so
+// the edges take that module name here.
 #[path = "../../../jolt-metal/tests/support/edges.rs"]
 mod field;
 #[path = "../../../jolt-metal/tests/support/fp128.rs"]
@@ -86,7 +88,7 @@ fn conformance<F: CudaField>(edges: &[F], mut cases: Vec<(F, F, u64)>, largest: 
                     F::from_u64(s),
                     x.mul_u64(s),
                     x.mul_u64(s) + y.mul_u64(u64::MAX),
-                    x * y + y.square(),
+                    x * y + y.square() + x.square(),
                     warp_sum,
                     block_sum,
                 ];
@@ -97,6 +99,27 @@ fn conformance<F: CudaField>(edges: &[F], mut cases: Vec<(F, F, u64)>, largest: 
                 );
             }
         }
+    }
+
+    // The largest block fills the second level of `block_sum`. The kernel
+    // above uses too many registers per thread for a block of this size.
+    const LARGEST: usize = 1024;
+    let blocks = n / LARGEST;
+    let mut block_sums = DeviceBuffer::alloc(stream, blocks * LARGEST).unwrap();
+    let grid = Grid::new(u32::try_from(blocks).unwrap(), LARGEST as u32);
+    // SAFETY: 32 complete warps per block. Each thread has an input element
+    // and one exclusive output.
+    unsafe { kernels.block_sums.launch(stream, grid, &a, &mut block_sums) }.unwrap();
+    let results = download::<F>(stream, &block_sums);
+    let chunks = cases.as_chunks::<LARGEST>().0.iter();
+    for (block, (values, sums)) in chunks.zip(results.as_chunks::<LARGEST>().0).enumerate() {
+        // Every thread sums the block sums that the block's threads received.
+        let expected = values
+            .iter()
+            .map(|v| v.0)
+            .sum::<F>()
+            .mul_u64(LARGEST as u64);
+        assert!(sums.iter().all(|&sum| sum == expected), "block {block}");
     }
 
     let mut sums = DeviceBuffer::alloc(stream, 2).unwrap();

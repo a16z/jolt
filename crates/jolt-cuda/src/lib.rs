@@ -18,9 +18,10 @@
 //! any thread may wait on. [`kernels!`] declares a family of kernels with
 //! typed launchers, and [`Module::load`] resolves it from a fatbin that
 //! `jolt-cuda-build` compiled. [`DeviceGang`] runs a thread per worker, each
-//! with its own context and installed [`GangService`]s. Every failure is a
-//! [`CudaError`] whose [`ErrorClass`] says what the caller may do. Design:
-//! `specs/2585-cuda-scaffolding.md`.
+//! with its own context and installed [`GangService`]s. A [`CudaField`] has
+//! matching device arithmetic under `include/jolt/field` and checks every
+//! value read back. Every failure is a [`CudaError`] whose [`ErrorClass`]
+//! says what the caller may do. Design: `specs/2585-cuda-scaffolding.md`.
 
 #![deny(
     unsafe_code,
