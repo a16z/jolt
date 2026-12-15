@@ -50,6 +50,32 @@ round, finish rounds and output claims, subtracting any nested trace upload befo
 the median. Compare the candidate's one-GPU registers time with both the
 CPU and the one-GPU baseline on that host.
 
+### Separating driver calls from GPU work
+
+For the registers pilot, capture a single strict proof with Nsight Systems
+(tested with 2025.4.1). Use the release binary and guest inputs from the
+same revision. Set `campaign` to the directory printed by the campaign
+script and use a fresh output prefix for each capture.
+
+```bash
+cargo build --locked --release -p jolt-prover --features profiling,cuda
+nsys profile --trace=cuda --cuda-trace-all-apis=true --sample=none \
+    --cpuctxsw=none --export=sqlite -o registers \
+    "${CARGO_TARGET_DIR:-target}/release/jolt-prover" profile \
+    --backend cuda --gpus 0 --cuda-strict --format chrome \
+    --name sha2-chain --scale 24 --guest-elf "$campaign/candidate/guest.elf" \
+    --input-file "$campaign/candidate/input-4446.bin"
+python3 scripts/cuda-overhead.py registers.sqlite \
+    benchmark-runs/latest_modular_sha2_chain_24_cuda/summary.json
+```
+
+The report checks the capture interval, kernel sequence and transfer
+bytes. Active H2D bandwidth counts only time the GPU spent copying trace
+chunks. The upload span also includes allocation, host staging and waits.
+Host and GPU intervals overlap. In particular, a readback call can spend
+most of its time waiting for the preceding kernel. Use uninstrumented
+campaign runs for acceptance timings.
+
 ## Adding a kernel family
 
 1. Put a field template under `crates/jolt-kernels-cuda/cuda/`. Reuse the
