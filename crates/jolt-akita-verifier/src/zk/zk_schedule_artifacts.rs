@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex},
@@ -212,7 +212,7 @@ impl AkitaZkScheduleArtifacts {
             .chain(bounded.rows())
             .chain(full.rows())
             .filter_map(|row| row.schedule().zk.map(|zk| zk.cut_level()))
-            .collect::<std::collections::BTreeSet<_>>();
+            .collect::<BTreeSet<_>>();
         if !cut_levels.contains(&config.cut_level()) {
             return Err(OpeningsError::InvalidSetup(format!(
                 "Akita ZK schedule bundle has no rows at cut level {}; it holds cut levels {cut_levels:?}",

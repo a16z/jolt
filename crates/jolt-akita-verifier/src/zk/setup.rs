@@ -602,10 +602,10 @@ mod tests {
     use jolt_zk::masking::PrecommittedShape;
 
     use super::*;
-    use crate::AkitaScheduleArtifacts;
+    use crate::{zk::config::DEFAULT_CUT_LEVEL, AkitaScheduleArtifacts};
 
     fn setup() -> AkitaZkVerifierSetup {
-        let config = AkitaZkConfig::new(crate::zk::config::DEFAULT_CUT_LEVEL, 7, 32, 256).unwrap();
+        let config = AkitaZkConfig::new(DEFAULT_CUT_LEVEL, 7, 32, 256).unwrap();
         let artifacts = AkitaZkScheduleArtifacts::shared_from_directory(
             &AkitaScheduleArtifacts::packaged_directory(),
             config,

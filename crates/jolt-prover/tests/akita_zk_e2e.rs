@@ -40,7 +40,7 @@ use support::{GuestCase, PreparedGuest};
 #[cfg(feature = "zk")]
 use {
     akita_params::zk::AkitaZkConfig,
-    jolt_akita::zk::{AkitaZkScheduleArtifacts, AkitaZkVerifierSetup},
+    jolt_akita::zk::{AkitaZkScheduleArtifacts, AkitaZkVerifierSetup, DEFAULT_CUT_LEVEL},
     jolt_field::One,
     jolt_prover::{
         akita::preprocessing::AkitaVerifierPreprocessing,
@@ -172,7 +172,7 @@ fn schedule_alpha() -> u32 {
 /// at that cut level.
 #[cfg(feature = "zk")]
 fn schedule_cut() -> u32 {
-    std::env::var("JOLT_ZK_CUT").map_or(jolt_akita::zk::DEFAULT_CUT_LEVEL, |cut| {
+    std::env::var("JOLT_ZK_CUT").map_or(DEFAULT_CUT_LEVEL, |cut| {
         cut.parse().expect("integer cut level")
     })
 }
