@@ -12,9 +12,10 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use jolt_algebra::{
-    lift_biased, CanonicalEncoding, CyclotomicRing, Field, WithAccumulator, LIFT_BIAS,
+    lift_biased, CanonicalEncoding, CyclotomicRing, Field, JoltField, WithAccumulator, LIFT_BIAS,
 };
 use jolt_crypto::lattice::{PreparedMatrix, CHALLENGE_RING_DIM};
+use rayon::prelude::*;
 
 use super::WhiteoutError;
 use crate::secret::SecretVec;
@@ -134,51 +135,6 @@ impl<F: Field + CanonicalEncoding, const D: usize> RingLinearMap<F, D> {
             .sum()
     }
 
-    /// `N·x` for centered coefficients `x` laid out like `s`, each at most
-    /// `bound` in magnitude: `bound` must be a hard bound on every input
-    /// (the Gaussian tail cut for a mask), never a statistical one.
-    ///
-    /// Constant time in `x`: the Ajtai map is, and the gadget term is
-    /// branch-free with biased multiplier operands ([`lift_biased`]). `N·x`
-    /// is as secret as `x` (a mask), so it is zeroed when dropped.
-    pub fn apply(
-        &self,
-        x: &[i64],
-        bound: u64,
-    ) -> Result<SecretVec<CyclotomicRing<F, D>>, WhiteoutError> {
-        let mut out = SecretVec::from(vec![CyclotomicRing::zero(); self.num_outputs()]);
-        let mut written = 0;
-        for block in &self.blocks {
-            let input = x
-                .get(block.input.clone())
-                .ok_or(WhiteoutError::InvalidRelation(
-                    "linear block reads outside s",
-                ))?;
-            let mut rows = SecretVec::from(block.matrix.apply_centered(input, bound)?);
-            if let Some(gadget) = &block.gadget {
-                for (row, power, range) in gadget.planes::<F>(D) {
-                    let plane = x
-                        .get(range)
-                        .ok_or(WhiteoutError::InvalidRelation("gadget reads outside s"))?;
-                    let row = rows.get_mut(row).ok_or(WhiteoutError::InvalidRelation(
-                        "gadget rows differ from M's",
-                    ))?;
-                    let bias = F::from_u64(LIFT_BIAS) * power;
-                    for (dst, &value) in row.coefficients_mut().iter_mut().zip(plane) {
-                        *dst += bias - lift_biased::<F>(value) * power;
-                    }
-                }
-            }
-            out.get_mut(written..written + rows.len())
-                .ok_or(WhiteoutError::InvalidRelation(
-                    "a block's image differs from its target",
-                ))?
-                .copy_from_slice(&rows);
-            written += rows.len();
-        }
-        Ok(out)
-    }
-
     /// Adds to `out` (laid out like `s`) the weights of `⟨ω, N·x⟩` for output
     /// weights `weights`, `D` per output ring in [`Self::apply`]'s order.
     pub fn adjoint(&self, weights: &[F], out: &mut [F]) -> Result<(), WhiteoutError> {
@@ -237,6 +193,90 @@ impl<F: Field + CanonicalEncoding, const D: usize> RingLinearMap<F, D> {
         self.blocks
             .iter()
             .map(|block| (block.matrix.shape().rows, &block.target))
+    }
+}
+
+impl<F: JoltField, const D: usize> LinearBlock<F, D> {
+    /// This block's `M·x[input] − G(x[gadget])`, written to `dst`.
+    fn image_into(
+        &self,
+        x: &[i64],
+        bound: u64,
+        dst: &mut [CyclotomicRing<F, D>],
+    ) -> Result<(), WhiteoutError> {
+        let input = x
+            .get(self.input.clone())
+            .ok_or(WhiteoutError::InvalidRelation(
+                "linear block reads outside s",
+            ))?;
+        let mut rows = SecretVec::from(self.matrix.apply_centered(input, bound)?);
+        if let Some(gadget) = &self.gadget {
+            for (row, power, range) in gadget.planes::<F>(D) {
+                let plane = x
+                    .get(range)
+                    .ok_or(WhiteoutError::InvalidRelation("gadget reads outside s"))?;
+                let row = rows.get_mut(row).ok_or(WhiteoutError::InvalidRelation(
+                    "gadget rows differ from M's",
+                ))?;
+                let bias = F::from_u64(LIFT_BIAS) * power;
+                for (dst, &value) in row.coefficients_mut().iter_mut().zip(plane) {
+                    *dst += bias - lift_biased::<F>(value) * power;
+                }
+            }
+        }
+        if rows.len() != dst.len() {
+            return Err(WhiteoutError::InvalidRelation(
+                "a block's image differs from its target",
+            ));
+        }
+        dst.copy_from_slice(&rows);
+        Ok(())
+    }
+}
+
+impl<F: JoltField, const D: usize> RingLinearMap<F, D> {
+    /// `N·x` for centered coefficients `x` laid out like `s`, each at most
+    /// `bound` in magnitude: `bound` must be a hard bound on every input
+    /// (the Gaussian tail cut for a mask), never a statistical one.
+    ///
+    /// Constant time in `x`: the Ajtai map is, and the gadget term is
+    /// branch-free with biased multiplier operands ([`lift_biased`]). Blocks
+    /// run in parallel, each writing its own public range of the output.
+    /// `N·x` is as secret as `x` (a mask), so it is zeroed when dropped.
+    pub fn apply(
+        &self,
+        x: &[i64],
+        bound: u64,
+    ) -> Result<SecretVec<CyclotomicRing<F, D>>, WhiteoutError> {
+        let mut out = SecretVec::from(vec![CyclotomicRing::zero(); self.num_outputs()]);
+        let mut rest: &mut [CyclotomicRing<F, D>] = &mut out;
+        // A matrix builds its transform on its first product, and blocks
+        // that reached it together would each build it. The first block of
+        // every distinct matrix therefore runs in a pass of its own.
+        let (mut first, mut later) = (Vec::new(), Vec::new());
+        for (index, block) in self.blocks.iter().enumerate() {
+            let (dst, tail) = std::mem::take(&mut rest)
+                .split_at_mut_checked(block.matrix.shape().rows)
+                .ok_or(WhiteoutError::InvalidRelation(
+                    "a block's image differs from its target",
+                ))?;
+            rest = tail;
+            let shared = self
+                .blocks
+                .iter()
+                .take(index)
+                .any(|earlier| Arc::ptr_eq(&earlier.matrix, &block.matrix));
+            if shared {
+                later.push((block, dst));
+            } else {
+                first.push((block, dst));
+            }
+        }
+        for pass in [first, later] {
+            pass.into_par_iter()
+                .try_for_each(|(block, dst)| block.image_into(x, bound, dst))?;
+        }
+        Ok(out)
     }
 }
 

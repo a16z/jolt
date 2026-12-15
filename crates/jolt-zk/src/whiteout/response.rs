@@ -25,6 +25,7 @@ use jolt_algebra::balanced_decompose_coefficients_pow2_i8_into;
 use jolt_algebra::ring::cyclotomic::BalancedDecomposePow2Params;
 use rayon::prelude::*;
 use std::ops::Range;
+use std::sync::OnceLock;
 
 use jolt_algebra::{lift_ct, CyclotomicRing, JoltField};
 use jolt_crypto::challenge::SparseChallenge;
@@ -516,6 +517,9 @@ pub struct ResponseStatement<'a, F: JoltField, const D: usize> {
     pub(crate) aggregated: AggregatedRelation<'a, F>,
     /// `cm(t_D)`.
     pub(crate) v_payload: Vec<F>,
+    /// On the prover path, the live immutable witness slice paired with a
+    /// cache filled by [`Self::check_witness`] and read by [`Self::rows`].
+    checked_witness: Option<(&'a [i8], OnceLock<CheckedRows<F>>)>,
 }
 
 /// A compressed image of the statement: where its witness sits in `e`,
@@ -627,7 +631,17 @@ impl<'a, F: JoltField, const D: usize> ResponseStatement<'a, F, D> {
             rho,
             aggregated,
             v_payload,
+            checked_witness: None,
         })
+    }
+
+    /// Binds the prover's live immutable witness slice so a passing
+    /// [`Self::check_witness`] shares its decoded and verified row values with
+    /// a subsequent [`Self::rows`] on the same slice.
+    #[cfg(feature = "whiteout-prover")]
+    pub(crate) fn with_prover_witness(mut self, witness_digits: &'a [i8]) -> Self {
+        self.checked_witness = Some((witness_digits, OnceLock::new()));
+        self
     }
 }
 
@@ -732,7 +746,8 @@ impl<F: JoltField, const D: usize> ResponseStatement<'_, F, D> {
             .0
             .iter()
             .map(|chunk| CyclotomicRing::<F, D>::from_slice(chunk));
-        for ((nz, f), t) in nz.iter().zip(f).zip(self.targets(&decoded)?.iter()) {
+        let targets = self.targets(&decoded)?;
+        for ((nz, f), t) in nz.iter().zip(f).zip(targets.iter()) {
             if *nz != f + challenge_times_ring(&c, t) {
                 return Err(WhiteoutError::ResponseRejected("ring-linear rows"));
             }
@@ -751,11 +766,36 @@ impl<F: JoltField, const D: usize> ResponseStatement<'_, F, D> {
         if lhs != e0 + c_ring * e1 + c_ring * c_ring * h {
             return Err(WhiteoutError::ResponseRejected("ring-quadratic identity"));
         }
-        let product = aggregated.product_polynomial(&c_ring, &parts);
+        let operands = aggregated.product_operands(&c_ring, &parts);
+        let product = AggregatedRelation::product_polynomial_from_operands(&operands);
         if product.get(CHALLENGE_RING_DIM..) != Some(&decoded.theta[..]) {
             return Err(WhiteoutError::ResponseRejected("product quotient θ"));
         }
+        // Every check passed, so each row value below is what `rows` would
+        // compute on this slice. The two length tests say that Item 3's loop
+        // above compared every output of `N`.
+        let complete = nz.len() == targets.len() && v.len() >= nz.len() * D;
+        if let Some(cache) = self.checked_rows(&witness.digits).filter(|_| complete) {
+            let _ = cache.get_or_init(|| {
+                CheckedRows::new(
+                    t_d.len() * CHALLENGE_RING_DIM,
+                    nz.len() * D,
+                    operands,
+                    decoded.theta,
+                )
+            });
+        }
         Ok(())
+    }
+
+    /// The cache of [`Self::check_witness`], when `digits` is the very slice
+    /// the prover bound: the same address and length. The statement borrows
+    /// that slice, so its digits cannot change while the statement lives.
+    fn checked_rows(&self, digits: &[i8]) -> Option<&OnceLock<CheckedRows<F>>> {
+        self.checked_witness
+            .as_ref()
+            .filter(|(expected, _)| std::ptr::eq(digits, *expected))
+            .map(|(_, cache)| cache)
     }
 
     /// The number of rows of each kind, as [`ResponseRows`] holds them.
@@ -774,6 +814,9 @@ impl<F: JoltField, const D: usize> ResponseStatement<'_, F, D> {
     /// is `[H_e](α) + (α^64 + 1)θ(α)`, which equals `Σ_i U_i W_i` exactly
     /// when the product lift (4) holds at `α`.
     pub fn rows(&self, digits: &[i8], alpha: F) -> Result<ResponseRows<F>, WhiteoutError> {
+        if let Some(cached) = self.checked_rows(digits).and_then(|cache| cache.get()) {
+            return Ok(cached.at(alpha));
+        }
         let decoded = self.decode(digits)?;
         let (z, v) = (&decoded.z, &decoded.v);
         let flat = |rings: Vec<CyclotomicRing<F, D>>| -> Vec<F> {
@@ -1033,11 +1076,18 @@ impl<F: JoltField, const D: usize> ResponseStatement<'_, F, D> {
         }
         // Item 1.
         let (min, max) = balanced_range(RESPONSE_LOG_BASIS, 1)
+            .and_then(|(min, max)| i16::try_from(min).ok().zip(i16::try_from(max).ok()))
             .ok_or(WhiteoutError::ResponseRejected("digit alphabet"))?;
-        if digits
-            .iter()
-            .any(|&digit| !(min..=max).contains(&i128::from(digit)))
-        {
+        let outside = digits
+            .par_chunks(PLANE_GRAIN)
+            .map(|chunk| {
+                chunk.iter().fold(0i16, |acc, &digit| {
+                    let digit = i16::from(digit);
+                    acc | max.wrapping_sub(digit) | digit.wrapping_sub(min)
+                })
+            })
+            .reduce(|| 0i16, |a, b| a | b);
+        if outside < 0 {
             return Err(WhiteoutError::ResponseRejected(
                 "digit outside its alphabet",
             ));
@@ -1155,6 +1205,75 @@ impl<F> Decoded<'_, F> {
             .last()
             .map(|image| &image[..])
             .ok_or(WhiteoutError::InvalidRelation("t_D's compression missing"))
+    }
+}
+
+/// Verified row data cached by [`ResponseStatement::check_witness`] for a
+/// subsequent [`ResponseStatement::rows`] on the same witness slice. Every
+/// secret buffer is zeroed when dropped.
+struct CheckedRows<F: JoltField> {
+    v_image_len: usize,
+    linear_len: usize,
+    /// `reduce(Σ μ_i X_i Y_i)`, equal to `H_e` because Item 4 held.
+    h_e: SecretVec<ChallengeRing<F>>,
+    theta: SecretVec<F>,
+    operands_x: SecretVec<ChallengeRing<F>>,
+    operands_y: SecretVec<ChallengeRing<F>>,
+}
+
+impl<F: JoltField> CheckedRows<F> {
+    fn new(
+        v_image_len: usize,
+        linear_len: usize,
+        operands: Vec<(ChallengeRing<F>, ChallengeRing<F>)>,
+        theta: SecretVec<F>,
+    ) -> Self {
+        let h_e = operands
+            .iter()
+            .fold(ChallengeRing::<F>::zero(), |sum, (x, y)| sum + *x * *y);
+        let mut operands_x = Vec::with_capacity(operands.len());
+        let mut operands_y = Vec::with_capacity(operands.len());
+        for (x, y) in operands {
+            operands_x.push(x);
+            operands_y.push(y);
+        }
+        Self {
+            v_image_len,
+            linear_len,
+            h_e: SecretVec::from(vec![h_e]),
+            theta,
+            operands_x: SecretVec::from(operands_x),
+            operands_y: SecretVec::from(operands_y),
+        }
+    }
+
+    fn at(&self, alpha: F) -> ResponseRows<F> {
+        let powers = alpha_powers(alpha);
+        let theta = self
+            .theta
+            .iter()
+            .zip(powers.coefficients())
+            .fold(F::zero(), |sum, (theta, power)| sum + *theta * *power);
+        let h_e = self
+            .h_e
+            .first()
+            .map_or_else(F::zero, |ring| ring.coefficient_inner_product(&powers));
+        ResponseRows {
+            v_image: vec![F::zero(); self.v_image_len],
+            linear: vec![F::zero(); self.linear_len],
+            ct_h: F::zero(),
+            product_target: h_e + (alpha_pow_ring_dim(alpha) + F::one()) * theta,
+            product_x: self
+                .operands_x
+                .iter()
+                .map(|x| x.coefficient_inner_product(&powers))
+                .collect(),
+            product_y: self
+                .operands_y
+                .iter()
+                .map(|y| y.coefficient_inner_product(&powers))
+                .collect(),
+        }
     }
 }
 

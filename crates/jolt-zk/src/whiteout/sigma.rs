@@ -440,7 +440,9 @@ mod prover {
     use spongefish::DuplexSpongeInit;
     use zeroize::Zeroize;
 
-    use super::super::challenge::{challenge_ring, challenge_times_i64_into};
+    use super::super::challenge::{
+        challenge_ring, challenge_times_i64_add_into, challenge_times_i64_into,
+    };
     use super::super::compression::{CompressedImage, ImageCompression};
     use super::super::dit::with_dit;
     use super::super::lift::{
@@ -738,7 +740,8 @@ mod prover {
                 accepted.challenge,
                 rho,
                 accepted.t_d.payload,
-            )?;
+            )?
+            .with_prover_witness(&witness.digits);
             response.prove_response(&statement, &witness, transcript)?;
             return Ok(attempt);
         }
@@ -818,21 +821,15 @@ mod prover {
                         .ok_or(WhiteoutError::InvalidRelation("Gaussian buffer"))?,
                 );
                 offset += range.len();
-                challenge_times_i64_into(
-                    &c,
-                    *native_dim,
-                    self.s
-                        .get(range.clone())
-                        .ok_or(WhiteoutError::InvalidRelation("segment outside s"))?,
-                    v_shift,
-                )?;
+                let s = self
+                    .s
+                    .get(range.clone())
+                    .ok_or(WhiteoutError::InvalidRelation("segment outside s"))?;
                 let y = self
                     .y
                     .get(range.clone())
                     .ok_or(WhiteoutError::InvalidRelation("segment outside s"))?;
-                for ((dst, &y), &shift) in z.iter_mut().zip(y).zip(v_shift.iter()) {
-                    *dst = y + shift;
-                }
+                challenge_times_i64_add_into(&c, *native_dim, s, y, v_shift, z)?;
             }
             let accept = match rejection.accept(&self.z_gaussian, &self.v_gaussian, rng) {
                 Ok(accept) => accept,

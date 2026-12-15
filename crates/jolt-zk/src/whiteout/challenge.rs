@@ -74,6 +74,55 @@ pub(crate) fn challenge_times_i64_into(
     Ok(())
 }
 
+/// `v_out = c(Y^m)·x` and `z_out = y + v_out` for native elements of dimension
+/// `native_dim = 64m`, in one parallel pass over native elements so each shift
+/// element stays in cache for the addition.
+#[cfg(feature = "whiteout-prover")]
+pub(crate) fn challenge_times_i64_add_into(
+    c: &DenseChallenge,
+    native_dim: usize,
+    x: &[i64],
+    y: &[i64],
+    v_out: &mut [i64],
+    z_out: &mut [i64],
+) -> Result<(), WhiteoutError> {
+    let stride = native_dim / CHALLENGE_RING_DIM;
+    if stride == 0
+        || !x.len().is_multiple_of(native_dim)
+        || y.len() != x.len()
+        || v_out.len() != x.len()
+        || z_out.len() != x.len()
+    {
+        return Err(WhiteoutError::InvalidRelation(
+            "challenge product needs whole native elements",
+        ));
+    }
+    x.par_chunks_exact(native_dim)
+        .zip(y.par_chunks_exact(native_dim))
+        .zip(v_out.par_chunks_exact_mut(native_dim))
+        .zip(z_out.par_chunks_exact_mut(native_dim))
+        .for_each(|(((element, y_element), v_target), z_target)| {
+            let mut component = [0i64; CHALLENGE_RING_DIM];
+            let mut product = [0i64; CHALLENGE_RING_DIM];
+            for k in 0..stride {
+                for (dst, &value) in component
+                    .iter_mut()
+                    .zip(element.iter().skip(k).step_by(stride))
+                {
+                    *dst = value;
+                }
+                negacyclic_i64(c, &component, &mut product);
+                for (dst, &value) in v_target.iter_mut().skip(k).step_by(stride).zip(&product) {
+                    *dst = value;
+                }
+            }
+            for ((dst, &y), &shift) in z_target.iter_mut().zip(y_element).zip(v_target.iter()) {
+                *dst = y + shift;
+            }
+        });
+    Ok(())
+}
+
 /// `c(Y^m)·a` for one native ring element over `F`.
 pub(crate) fn challenge_times_ring<F: Field, const D: usize>(
     c: &DenseChallenge,

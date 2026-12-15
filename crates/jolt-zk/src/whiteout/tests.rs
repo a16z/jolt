@@ -19,7 +19,9 @@ use jolt_transcript::{verifier_transcript, Blake2b512, BytesMsg, ProverState, Ve
 use rand_chacha::ChaCha20Rng;
 use rand_core::{RngCore, SeedableRng};
 
-use super::challenge::{challenge_ring, challenge_times_i64_into, challenge_times_ring};
+use super::challenge::{
+    challenge_ring, challenge_times_i64_add_into, challenge_times_i64_into, challenge_times_ring,
+};
 use super::fixture::RawImages;
 use super::fixture::{
     digits, layout, lengths, pad_commitment, residual_matrices, residual_segments, stream,
@@ -1156,5 +1158,220 @@ fn fixed_sigma_proofs_keep_their_digests() {
     let digests = format!("{:016x} {:016x}", digest::<64>(92), digest::<256>(93));
     if let Ok(expected) = std::env::var("WHITEOUT_SIGMA_DIGESTS") {
         assert_eq!(digests, expected);
+    }
+}
+
+/// The straightforward pre-N7 division loop of `PlaneLayout::integer_digits`,
+/// kept as a test oracle.
+fn integer_digits_reference(
+    layout: super::response::PlaneLayout,
+    values: &[i64],
+    digits: &mut [i8],
+) -> Result<(), WhiteoutError> {
+    use super::params::RESPONSE_LOG_BASIS;
+    use super::segments::balanced_range;
+
+    let radix = 1i128 << RESPONSE_LOG_BASIS;
+    let (min, top) = balanced_range(RESPONSE_LOG_BASIS, layout.planes)
+        .ok_or(WhiteoutError::InvariantViolation("response digit range"))?;
+    let offset = -min;
+    if values.len() != layout.coefficients || digits.len() != values.len() * layout.planes {
+        return Err(WhiteoutError::InvariantViolation("response digit count"));
+    }
+    for (index, &value) in values.iter().enumerate() {
+        let value = i128::from(value);
+        if !(-offset..=top).contains(&value) {
+            return Err(WhiteoutError::InvariantViolation(
+                "response coefficient outside its digit range",
+            ));
+        }
+        let mut shifted = value + offset;
+        for plane in 0..layout.planes {
+            if let Some(digit) = digits.get_mut(layout.index(index, plane)) {
+                *digit = ((shifted % radix) - radix / 2) as i8;
+            }
+            shifted /= radix;
+        }
+    }
+    Ok(())
+}
+
+/// `PlaneLayout::integer_digits` matches the division reference on random
+/// inputs at the bound, all zeros, both extremes of the acceptance box and
+/// balanced range, non-chunk-multiple and ragged lengths, and returns the exact
+/// same error on out-of-range coefficients.
+#[test]
+fn integer_digits_matches_reference_at_bounds_extremes_and_non_chunk_lengths() {
+    use super::params::RESPONSE_LOG_BASIS;
+    use super::response::PlaneLayout;
+    use super::segments::balanced_range;
+
+    let mut rng = ChaCha20Rng::seed_from_u64(111);
+    let non_chunk_len = (1 << 14) * 2 + 137;
+    let (min8, top8) = balanced_range(RESPONSE_LOG_BASIS, 8).unwrap();
+    let (min8_i64, top8_i64) = (min8 as i64, top8 as i64);
+    let box_hi = top8_i64;
+    let box_lo = -top8_i64;
+
+    let layouts = [
+        PlaneLayout::single(non_chunk_len, 8),
+        PlaneLayout {
+            width: 64,
+            planes: 8,
+            coefficients: 64 * 3 + 19,
+        },
+        PlaneLayout::single(313, 15),
+        PlaneLayout::single(313, 16),
+    ];
+
+    for layout in layouts {
+        let (min, top) = balanced_range(RESPONSE_LOG_BASIS, layout.planes).unwrap();
+        let lo = min.max(i128::from(i64::MIN));
+        let hi = top.min(i128::from(i64::MAX));
+        let span = (hi - lo) as u128 + 1;
+        let random_values: Vec<i64> = (0..layout.coefficients)
+            .map(|_| {
+                let draw = (u128::from(rng.next_u64()) << 64) | u128::from(rng.next_u64());
+                (lo + (draw % span) as i128) as i64
+            })
+            .collect();
+        let cases: Vec<Vec<i64>> = if layout.planes == 8 {
+            vec![
+                vec![0i64; layout.coefficients],
+                vec![min8_i64; layout.coefficients],
+                vec![top8_i64; layout.coefficients],
+                vec![box_lo; layout.coefficients],
+                vec![box_hi; layout.coefficients],
+                random_values,
+            ]
+        } else {
+            vec![
+                vec![0i64; layout.coefficients],
+                vec![lo as i64; layout.coefficients],
+                vec![hi as i64; layout.coefficients],
+                random_values,
+            ]
+        };
+        for values in &cases {
+            let mut expected = vec![0i8; layout.coefficients * layout.planes];
+            let mut actual = vec![0i8; layout.coefficients * layout.planes];
+            integer_digits_reference(layout, values, &mut expected).unwrap();
+            layout.integer_digits(values, &mut actual).unwrap();
+            assert_eq!(actual, expected, "{layout:?}");
+        }
+    }
+
+    let layout = PlaneLayout::single(non_chunk_len, 8);
+    let expected_err = Err(WhiteoutError::InvariantViolation(
+        "response coefficient outside its digit range",
+    ));
+    for outside in [min8_i64 - 1, top8_i64 + 1, i64::MIN, i64::MAX] {
+        let mut values = vec![0i64; layout.coefficients];
+        values[non_chunk_len - 1] = outside;
+        let mut ref_digits = vec![0i8; layout.coefficients * layout.planes];
+        let mut got_digits = vec![0i8; layout.coefficients * layout.planes];
+        assert_eq!(
+            integer_digits_reference(layout, &values, &mut ref_digits),
+            expected_err
+        );
+        assert_eq!(
+            layout.integer_digits(&values, &mut got_digits),
+            expected_err
+        );
+    }
+}
+
+/// `ResponseStatement::check_witness` shares its verified row data with a
+/// subsequent `ResponseStatement::rows` on the same prover witness slice, and
+/// does not serve cached rows for any other slice.
+#[test]
+fn checked_witness_rows_cache_matches_uncached_rows() {
+    struct CacheCheckingProver;
+
+    impl<const D: usize> ResponseProver<F, D> for CacheCheckingProver {
+        type Sponge = Blake2b512;
+
+        fn compression(&self) -> &dyn ImageCompression<F> {
+            &RawImages
+        }
+
+        #[expect(clippy::panic_in_result_fn, reason = "the checks are the test")]
+        fn prove_response(
+            &self,
+            statement: &ResponseStatement<'_, F, D>,
+            witness: &ResponseWitness,
+            transcript: &mut ProverState<Blake2b512>,
+        ) -> Result<(), ZkError> {
+            let mut rng = ChaCha20Rng::seed_from_u64(112);
+            let alpha = F::random(&mut rng);
+            let before_cache = statement.rows(&witness.digits, alpha)?;
+            statement.check_witness(witness)?;
+            let from_cache = statement.rows(&witness.digits, alpha)?;
+            let cloned = witness.digits.clone();
+            let uncached_copy = statement.rows(&cloned, alpha)?;
+            assert_eq!(from_cache, before_cache);
+            assert_eq!(from_cache, uncached_copy);
+
+            let mut tampered = witness.digits.clone();
+            if let Some(first) = tampered.first_mut() {
+                *first = if *first == 7 { -8 } else { *first + 1 };
+            }
+            let tampered_rows = statement.rows(&tampered, alpha)?;
+            assert_ne!(tampered_rows, from_cache);
+            SendingResponseProver.prove_response(statement, witness, transcript)
+        }
+
+        fn verify_response(
+            &self,
+            statement: &ResponseStatement<'_, F, D>,
+            transcript: &mut VerifierState<'_, Blake2b512>,
+        ) -> Result<(), ZkError> {
+            CheckingResponseProver.verify_response(statement, transcript)
+        }
+    }
+
+    fn check<const D: usize>(seed: u64) {
+        let instance = Instance::<D>::new(seed);
+        let setup = instance.setup();
+        let lifted = setup.lift(&instance.relation, &instance.claims).unwrap();
+        let (proof, _) = prove(
+            &instance,
+            &setup,
+            &lifted,
+            &CacheCheckingProver,
+            SelfChecks::Run,
+            seed + 1,
+        )
+        .unwrap();
+        verify(&instance, &instance.relation, &proof).unwrap();
+    }
+    check::<64>(113);
+    check::<256>(114);
+}
+
+/// `challenge_times_i64_add_into` matches `challenge_times_i64_into` followed
+/// by elementwise addition.
+#[test]
+fn challenge_times_i64_add_into_matches_separate_product_and_add() {
+    let mut rng = ChaCha20Rng::seed_from_u64(115);
+    let mut c = [0i8; CHALLENGE_RING_DIM];
+    for coeff in &mut c {
+        *coeff = (rng.next_u32() % 3) as i8 - 1;
+    }
+    for native_dim in [64usize, 128, 256] {
+        let len = native_dim * 17;
+        let x = digits(&mut rng, len);
+        let y: Vec<i64> = (0..len)
+            .map(|_| (rng.next_u64() as i64) % 1_000_000)
+            .collect();
+        let mut expected_v = vec![0i64; len];
+        challenge_times_i64_into(&c, native_dim, &x, &mut expected_v).unwrap();
+        let expected_z: Vec<i64> = y.iter().zip(&expected_v).map(|(&y, &v)| y + v).collect();
+
+        let mut actual_v = vec![0i64; len];
+        let mut actual_z = vec![0i64; len];
+        challenge_times_i64_add_into(&c, native_dim, &x, &y, &mut actual_v, &mut actual_z).unwrap();
+        assert_eq!(actual_v, expected_v);
+        assert_eq!(actual_z, expected_z);
     }
 }

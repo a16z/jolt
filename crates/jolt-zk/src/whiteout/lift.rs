@@ -963,16 +963,13 @@ impl<F: JoltField> AggregatedRelation<'_, F> {
             .collect()
     }
 
-    /// `Σ_i μ_i [X_i(u, ·)]·[Y_i(u, ·)]` as a polynomial of degree at most
-    /// 126 over `F`, before reduction modulo `X^64 + 1` (the left side of
-    /// Whiteout's product-lift equation (4)).
-    pub(crate) fn product_polynomial(
-        &self,
-        u: &ChallengeRing<F>,
-        parts: &LinearParts<F>,
+    /// `Σ_i [x_i]·[y_i]` as a polynomial of degree at most 126 over `F`,
+    /// before reduction modulo `X^64 + 1`, from precomputed product operands.
+    pub(crate) fn product_polynomial_from_operands(
+        operands: &[(ChallengeRing<F>, ChallengeRing<F>)],
     ) -> Vec<F> {
         let mut out = vec![F::zero(); 2 * CHALLENGE_RING_DIM - 1];
-        for (x, y) in self.product_operands(u, parts) {
+        for (x, y) in operands {
             for (i, a) in x.coefficients().iter().enumerate() {
                 for (dst, b) in out.iter_mut().skip(i).zip(y.coefficients()) {
                     *dst += *a * *b;
@@ -980,6 +977,18 @@ impl<F: JoltField> AggregatedRelation<'_, F> {
             }
         }
         out
+    }
+
+    /// `Σ_i μ_i [X_i(u, ·)]·[Y_i(u, ·)]` as a polynomial of degree at most
+    /// 126 over `F`, before reduction modulo `X^64 + 1` (the left side of
+    /// Whiteout's product-lift equation (4)).
+    #[cfg(feature = "whiteout-prover")]
+    pub(crate) fn product_polynomial(
+        &self,
+        u: &ChallengeRing<F>,
+        parts: &LinearParts<F>,
+    ) -> Vec<F> {
+        Self::product_polynomial_from_operands(&self.product_operands(u, parts))
     }
 
     /// The `s`-linear part of `reduce(Σ μ_i X_i Y_i) − Q_μ(u, ·)` from the
