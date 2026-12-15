@@ -191,7 +191,7 @@ No host oracle is kept in production code under `expect(dead_code)`, and no test
 
 **Modes.** E2E arms run Dory clear, Dory ZK (`--features prover-fixtures,zk`) and Akita (`--features akita,prover-fixtures`). The pilot is instantiated for `Fr` and `Fp128`. Field-inline-only slots stay CPU until kernels for them land. Each arm's expected served-by set covers all of this.
 
-**Local report.** `scripts/cuda-report.sh` runs everything the GPU lane runs and adds sanitizer and version detail. Until A6's runner exists, PRs that need a GPU paste its output from any GPU of compute capability 7.5 or higher; a rented one is fine. PRs that change an sm_80+ branch in `jolt-cuda/include/` paste its output from an sm_80+ machine.
+**Local report.** `scripts/cuda-report.sh` runs the same tests and sanitizer checks as the hosted GPU lane. PRs that change an sm_80+ branch in `jolt-cuda/include/` paste its output from an sm_80+ machine.
 
 ### Performance
 
@@ -578,7 +578,7 @@ S1 and A1 can proceed in parallel. After A2, the A3 → A4 chain and A5 proceed 
   - `gpu::` tests run a two-worker gang on `[0, 0]`.
 
 **A6 — Hosted GPU lane.**
-- *Contents:* a `cuda.yml` GPU job on GitHub's hosted T4 GPU larger runner (NVIDIA GPU-optimized image), triggered on pushes to main and on PRs admitted with the `gpu` label. It runs `scripts/cuda-report.sh` with no secrets, on the admitted SHA. Admission follows the `benchmark` label's rules and reuses their check in `scripts/bench/ci.py`, generalized over the label name, rather than restating it:
+- *Contents:* a `cuda.yml` GPU job on GitHub's hosted T4 GPU larger runner (NVIDIA GPU-optimized image). Pushes to main use the same path filter as the GPU-less lane. PRs admitted with the `gpu` label run regardless of the files changed. The job runs `scripts/cuda-report.sh` with no secrets, on the admitted SHA. Admission follows the `benchmark` label's rules and reuses their check in `scripts/bench/ci.py`, generalized over the label name, rather than restating it:
   - an admission step that runs no PR code checks, through the API, that the latest `gpu` label event came from an actor with the `maintain` or `admin` role; the label's presence alone admits nothing;
   - on a same-repository PR the admission covers later pushes, since pushing to the branch already takes write access;
   - on a fork PR it covers only the head SHA its own `labeled` event names. After a push to the fork, nothing runs on the GPU until a maintainer reviews the new head and removes and re-applies the label.
@@ -676,7 +676,7 @@ These come from the internal prototype, are CPU-testable and keep proofs byte-id
 
 ### Decisions
 
-- **GPU CI runs on GitHub's hosted T4 GPU larger runner**, on pushes to main and on PRs with a maintainer-applied `gpu` label. a16z IT is provisioning the runner; until A6 merges, PRs paste `scripts/cuda-report.sh` output.
+- **GPU CI runs on GitHub's hosted T4 GPU larger runner** (`jolt-gpu-t4`) on CUDA-related pushes to main and on PRs with a maintainer-applied `gpu` label.
 - **Performance is measured in benchmark campaigns on rented RTX 5090s**, at the milestones in "Benchmark campaigns", not per PR.
 - **`jolt-cuda` owns its driver bindings** rather than depending on `cudarc` (Alternatives, item 3).
 - **The minimum compute capability is 7.5**, checked in `CudaBackend::new`, with one code path per kernel.

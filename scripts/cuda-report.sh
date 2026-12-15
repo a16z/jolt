@@ -1,17 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Runs the jolt-cuda GPU tests (`gpu::`) on this machine and prints a Markdown
-# report to paste into the PR. Until CI has a GPU runner, this report is the
-# record of their results (crates/jolt-cuda/README.md).
-
 if [[ "$(uname -s)" != Linux ]]; then
   echo "error: the CUDA report runs on Linux only" >&2
   exit 1
 fi
 export CARGO_TERM_COLOR=never
 
-cd "$(git rev-parse --show-toplevel)"
+root="$(git rev-parse --show-toplevel)"
+cd "$root"
+commit="$(git rev-parse HEAD)"
 dirty=""
 # The GPU tests build the field crates and include Metal's test vectors, so
 # any tracked change counts.
@@ -40,9 +38,9 @@ else
   nvcc="nvcc --version failed (exit $?)"
 fi
 
-echo "### jolt-cuda local report"
+echo "### jolt-cuda GPU report"
 echo
-echo "- commit: \`$(git rev-parse HEAD)\`$dirty"
+echo "- commit: \`$commit\`$dirty"
 echo "- machine: ${cpu:-unknown CPU}, $(nproc) CPUs, ${memory_gib} GiB"
 echo "- OS: $os, kernel $(uname -r)"
 echo "- GPUs (nvidia-smi): $gpus"

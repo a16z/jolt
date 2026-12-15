@@ -191,11 +191,11 @@ cargo nextest run -p jolt-cuda --features gpu-tests -E 'test(/(^|::)gpu::/)'
 Run them with nextest, which gives each test a process of its own: the pool
 tests change device 0's memory pools for the whole process.
 
-## Local report
+## GPU report
 
-CI has no GPU runner yet, so a PR that changes this crate's device paths
-carries a report from a machine with an NVIDIA GPU of compute capability 7.5
-or later:
+CI runs the report on a hosted Tesla T4 for CUDA-related pushes to `main`
+and PRs admitted by the [`gpu` label](../../book/src/dev/testing-gates.md#cuda).
+To reproduce it locally on a GPU of compute capability 7.5 or later, run
 
 ```bash
 scripts/cuda-report.sh
@@ -204,6 +204,6 @@ scripts/cuda-report.sh
 It records the machine, the driver and toolchain versions and the output of
 `cuda_probe --bandwidth` and `launch_latency`. It runs the GPU tests directly
 and under Compute Sanitizer's memcheck, racecheck, initcheck and synccheck.
-Paste its Markdown output into the PR description. Only primitive headers in
-this crate's `include/` may branch on `__CUDA_ARCH__`. Changes to an sm_80+
-path also need a report from a device that exercises it.
+Only primitive headers in this crate's `include/` may branch on
+`__CUDA_ARCH__`. For changes to an sm_80+ path, paste the Markdown report
+from a device that exercises it into the PR description.
