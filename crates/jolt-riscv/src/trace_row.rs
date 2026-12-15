@@ -175,6 +175,7 @@ pub enum TraceRowError {
 /// [`JoltTraceRow::new`] packs them and the [`JoltTraceRow`] accessors read
 /// them back.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "bytemuck", derive(bytemuck::NoUninit))]
 #[repr(C)]
 struct TraceValueSlots {
     slot0: u64,
@@ -185,6 +186,7 @@ struct TraceValueSlots {
 
 /// Compact, copyable proof-facing trace row (balanced packed, 64 bytes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bytemuck", derive(bytemuck::NoUninit))]
 #[repr(C)]
 pub struct JoltTraceRow {
     values: TraceValueSlots,
@@ -201,6 +203,105 @@ pub struct JoltTraceRow {
     rs2_id: u8,
     rd_id: u8,
     control: u8,
+}
+
+use layout::{LOAD, STORE};
+
+/// Physical offsets in the row and the logical decoding shared by native
+/// accessors and device header generators. Only the checked constructor
+/// creates rows, so Load and Store are mutually exclusive.
+#[doc(hidden)]
+pub mod layout {
+    use super::{CircuitFlags, JoltTraceRow, TraceValueSlots};
+    use core::mem::offset_of;
+
+    pub const SIZE: usize = size_of::<JoltTraceRow>();
+    pub const LOAD: u32 = 1 << CircuitFlags::Load as u32;
+    pub const STORE: u32 = 1 << CircuitFlags::Store as u32;
+
+    macro_rules! fields {
+        ($($field:ident),*) => {
+            pub const FIELDS: &[(&str, usize)] = &[
+                $((stringify!($field), offset_of!(JoltTraceRow, $field)),)*
+            ];
+        };
+    }
+
+    fields!(
+        values,
+        unexpanded_pc,
+        imm_abs,
+        bytecode_pc,
+        meta,
+        jolt_tag,
+        virtual_sequence_remaining,
+        rs1_id,
+        rs2_id,
+        rd_id,
+        control
+    );
+
+    #[derive(Clone, Copy)]
+    pub struct Value {
+        pub name: &'static str,
+        pub load: Option<usize>,
+        pub store: Option<usize>,
+        pub other: Option<usize>,
+    }
+
+    macro_rules! offset {
+        (zero) => {
+            None
+        };
+        ($slot:ident) => {
+            Some(offset_of!(JoltTraceRow, values) + offset_of!(TraceValueSlots, $slot))
+        };
+    }
+    macro_rules! read {
+        ($row:ident, zero) => {
+            0
+        };
+        ($row:ident, $slot:ident) => {
+            $row.values.$slot
+        };
+    }
+
+    macro_rules! values {
+        ($($name:ident: $load:ident, $store:ident, $other:ident;)*) => {
+            pub const VALUES: &[Value] = &[$(Value {
+                name: stringify!($name),
+                load: offset!($load),
+                store: offset!($store),
+                other: offset!($other),
+            }),*];
+
+            impl JoltTraceRow {
+                $(
+                    #[inline(always)]
+                    pub fn $name(&self) -> u64 {
+                        if self.is_load() {
+                            read!(self, $load)
+                        } else if self.is_store() {
+                            read!(self, $store)
+                        } else {
+                            read!(self, $other)
+                        }
+                    }
+                )*
+            }
+        };
+    }
+
+    values! {
+        //                 Load   Store  Other
+        rs1_value:         slot0, slot0, slot0;
+        rs2_value:         zero,  slot1, slot1;
+        rd_pre_value:      slot2, zero,  slot2;
+        rd_write_value:    slot3, zero,  slot3;
+        ram_address:       slot1, slot3, zero;
+        ram_read_value:    slot3, slot2, zero;
+        ram_write_value:   slot3, slot1, zero;
+    }
 }
 
 #[cfg(feature = "serialization")]
@@ -386,71 +487,6 @@ impl JoltTraceRow {
         })
     }
 
-    #[inline(always)]
-    pub fn rs1_value(&self) -> u64 {
-        self.values.slot0
-    }
-
-    #[inline(always)]
-    pub fn rs2_value(&self) -> u64 {
-        if self.is_load() {
-            0
-        } else {
-            self.values.slot1
-        }
-    }
-
-    #[inline(always)]
-    pub fn rd_pre_value(&self) -> u64 {
-        if self.is_store() {
-            0
-        } else {
-            self.values.slot2
-        }
-    }
-
-    #[inline(always)]
-    pub fn rd_write_value(&self) -> u64 {
-        if self.is_store() {
-            0
-        } else {
-            self.values.slot3
-        }
-    }
-
-    #[inline(always)]
-    pub fn ram_address(&self) -> u64 {
-        if self.is_load() {
-            self.values.slot1
-        } else if self.is_store() {
-            self.values.slot3
-        } else {
-            0
-        }
-    }
-
-    #[inline(always)]
-    pub fn ram_read_value(&self) -> u64 {
-        if self.is_load() {
-            self.values.slot3
-        } else if self.is_store() {
-            self.values.slot2
-        } else {
-            0
-        }
-    }
-
-    #[inline(always)]
-    pub fn ram_write_value(&self) -> u64 {
-        if self.is_load() {
-            self.values.slot3
-        } else if self.is_store() {
-            self.values.slot1
-        } else {
-            0
-        }
-    }
-
     /// Expanded PC (local bytecode index) as a raw integer.
     #[inline(always)]
     pub fn pc(&self) -> u64 {
@@ -584,12 +620,12 @@ impl JoltTraceRow {
 
     #[inline(always)]
     pub fn is_load(&self) -> bool {
-        self.meta & (1 << CircuitFlags::Load as u32) != 0
+        self.meta & LOAD != 0
     }
 
     #[inline(always)]
     pub fn is_store(&self) -> bool {
-        self.meta & (1 << CircuitFlags::Store as u32) != 0
+        self.meta & STORE != 0
     }
 
     #[inline(always)]

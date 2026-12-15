@@ -3,6 +3,7 @@ use std::io::Error as IoError;
 
 use thiserror::Error;
 
+use crate::device::ComputeCapability;
 use crate::gang::WorkerId;
 use crate::stream::Lane;
 use crate::sys::{
@@ -134,6 +135,12 @@ pub enum CudaError {
     #[error("CUDA device {ordinal} does not support stream-ordered memory pools")]
     NoMemoryPools { ordinal: u32 },
 
+    #[error("CUDA device {ordinal} has compute capability {capability}, need 7.5 or later")]
+    UnsupportedDevice {
+        ordinal: u32,
+        capability: ComputeCapability,
+    },
+
     /// A call broke the runtime's contract, and enqueued nothing.
     #[error("{operation}: {violation}")]
     Contract {
@@ -221,9 +228,37 @@ pub enum Violation {
     WaveSize { requests: usize, workers: usize },
     #[error("the service is not installed on this gang")]
     UnknownService,
+    #[error("the requested allocation is absent from this worker")]
+    MissingAllocation,
 }
 
 impl CudaError {
+    /// CUDA 12.8's cuda.h specifies that these errors poison the entire
+    /// process. A wave can report one behind a different primary failure.
+    pub fn is_sticky(&self) -> bool {
+        self.sticky_status().is_some()
+    }
+
+    pub(crate) fn sticky_status(&self) -> Option<DriverStatus> {
+        match self {
+            Self::Wave { primary, others } => primary.source.sticky_status().or_else(|| {
+                others
+                    .iter()
+                    .find_map(|failure| failure.source.sticky_status())
+            }),
+            Self::Init { status }
+            | Self::Driver { status, .. }
+            | Self::ComputeModeProhibited { status, .. }
+            | Self::ModuleLoad { status }
+            | Self::KernelLookup { status, .. }
+                if matches!(status.code, 226 | 700 | 702 | 714..=719 | 721) =>
+            {
+                Some(*status)
+            }
+            _ => None,
+        }
+    }
+
     pub fn class(&self) -> ErrorClass {
         match self {
             Self::Wave { primary, .. } => primary.source.class(),
@@ -232,6 +267,7 @@ impl CudaError {
             | Self::NoDriver { .. }
             | Self::NoDevice { .. }
             | Self::ComputeModeProhibited { .. }
+            | Self::UnsupportedDevice { .. }
             | Self::NoMemoryPools { .. }
             | Self::NoDeviceCode => ErrorClass::Unavailable,
             Self::ModuleLoad { .. } | Self::KernelLookup { .. } => ErrorClass::Setup,

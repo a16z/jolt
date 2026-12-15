@@ -3,10 +3,13 @@
 ## CUDA
 
 Pushes to `main` and PRs into `main` share a path filter for CUDA code,
-its build inputs, shared test vectors, the report script and the workflow
-itself. Markdown-only changes are excluded. Matching changes build the
-default architecture list, run the host tests without a GPU and check
-the toolkit-free macOS build.
+its build inputs, shared test vectors, the report and campaign scripts
+and the workflow itself. Markdown-only changes are excluded. Matching
+changes build the default architecture list, check the ABI fixture, run
+the host tests without a GPU and check the toolkit-free macOS build.
+The toolkit job lints the [CUDA overlay](cuda.md) and profiler in clear,
+ZK, field-inline and Akita builds. The Rust workflow checks toolkit-free
+documentation and dependency isolation.
 
 Matching pushes to `main` also run `scripts/cuda-report.sh` on the hosted
 Tesla T4 (`jolt-gpu-t4`). The job summary records the commit, bandwidth,

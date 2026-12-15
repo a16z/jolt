@@ -76,6 +76,17 @@ impl Driver {
     }
 }
 
+impl RawContext {
+    pub(crate) fn free_memory(&self) -> Result<u64, CudaError> {
+        let _bound = self.bind()?;
+        let (mut free, mut total) = (0, 0);
+        // SAFETY: the context is current and both out-pointers are live.
+        let status = unsafe { (self.driver.table.cuMemGetInfo_v2)(&raw mut free, &raw mut total) };
+        self.driver.check(status, "cuMemGetInfo_v2")?;
+        Ok(free as u64)
+    }
+}
+
 impl RawPool {
     /// Bytes of freed memory the pool keeps rather than returning to the
     /// system at the next synchronization. The driver's default is 0.

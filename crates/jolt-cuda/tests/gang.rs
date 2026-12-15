@@ -419,6 +419,7 @@ fn a_panic_drains_every_failure_and_retires_the_gang() {
         )
         .unwrap_err();
     assert_eq!(error.class(), ErrorClass::Fault);
+    assert!(error.is_sticky());
     let CudaError::Wave { primary, others } = error else {
         panic!("{error}")
     };
@@ -437,12 +438,12 @@ fn a_panic_drains_every_failure_and_retires_the_gang() {
             status: DriverStatus { code: 700, .. }
         }
     )));
-    assert!(matches!(
-        gang.wave(&service, vec![]),
-        Err(CudaError::GangRetired)
-    ));
+    assert!(gang.wave(&service, vec![]).unwrap_err().is_sticky());
     assert!(matches!(
         gang.install(Counter(0)),
-        Err(CudaError::GangRetired)
+        Err(CudaError::Driver {
+            status: DriverStatus { code: 700, .. },
+            ..
+        })
     ));
 }

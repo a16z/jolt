@@ -375,6 +375,8 @@ fn chunk_profiles_have_distinct_artifact_and_csv_names() {
             scale: Some(20),
             format: OutputFormat::None,
             backend: BackendKind::Optimized,
+            #[cfg(feature = "cuda")]
+            cuda: Default::default(),
             streaming: None,
             guest_elf: None,
             input_file: None,

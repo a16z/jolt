@@ -3886,6 +3886,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "jolt-kernels-cuda"
+version = "0.1.0"
+dependencies = [
+ "allocative 0.4.0",
+ "bytemuck",
+ "jolt-claims",
+ "jolt-cuda",
+ "jolt-cuda-build",
+ "jolt-field",
+ "jolt-kernels",
+ "jolt-openings",
+ "jolt-poly",
+ "jolt-program",
+ "jolt-riscv",
+ "jolt-sumcheck",
+ "jolt-verifier",
+ "jolt-witness",
+ "tracing",
+]
+
+[[package]]
 name = "jolt-kernels-derive"
 version = "0.1.0"
 dependencies = [
@@ -4047,6 +4068,7 @@ dependencies = [
  "jolt-inlines-secp256k1",
  "jolt-inlines-sha2",
  "jolt-kernels",
+ "jolt-kernels-cuda",
  "jolt-lookup-tables",
  "jolt-openings",
  "jolt-platform",
@@ -4085,6 +4107,7 @@ name = "jolt-riscv"
 version = "0.1.0"
 dependencies = [
  "ark-serialize 0.5.0",
+ "bytemuck",
  "serde",
  "serde_json",
  "strum 0.28.0",

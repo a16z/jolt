@@ -14,7 +14,7 @@ dirty=""
 # The GPU tests build the field crates and include Metal's test vectors, so
 # any tracked change counts.
 if ! git diff --quiet HEAD ||
-  [[ -n "$(git ls-files --others --exclude-standard crates/jolt-cuda crates/jolt-cuda-build)" ]]; then
+  [[ -n "$(git ls-files --others --exclude-standard crates/jolt-cuda crates/jolt-cuda-build crates/jolt-kernels-cuda)" ]]; then
   dirty=" (uncommitted changes)"
 fi
 
@@ -71,7 +71,7 @@ echo '```'
 
 log="$(mktemp)"
 trap 'rm -f "$log"' EXIT
-nextest=(cargo nextest run -p jolt-cuda --features gpu-tests --cargo-quiet --no-fail-fast)
+nextest=(cargo nextest run -p jolt-cuda -p jolt-kernels-cuda --features gpu-tests,cuda --cargo-quiet --no-fail-fast)
 gpu='test(/(^|::)gpu::/)'
 echo
 echo "#### GPU tests"
@@ -83,6 +83,15 @@ if ! "${nextest[@]}" -E "$gpu" >"$log" 2>&1; then
   exit 1
 fi
 grep -E '^ +(PASS|Summary) ' "$log" || cat "$log"
+for mode in zk akita; do
+  echo "Registers scanner ($mode)"
+  if ! cargo nextest run -p jolt-kernels-cuda --features "cuda,$mode" --cargo-quiet -E "$gpu" >"$log" 2>&1; then
+    cat "$log"
+    echo '```'
+    exit 1
+  fi
+  grep -E '^ +(PASS|Summary) ' "$log" || cat "$log"
+done
 echo '```'
 
 echo

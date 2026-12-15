@@ -42,6 +42,7 @@ driver_table! {
     cuEventDestroy_v2: fn(CUevent);
     cuDeviceGetMemPool: fn(*mut CUmemoryPool, CUdevice);
     cuDeviceGetDefaultMemPool: fn(*mut CUmemoryPool, CUdevice);
+    cuMemGetInfo_v2: fn(*mut usize, *mut usize);
     cuMemPoolGetAttribute: fn(CUmemoryPool, CUmemPool_attribute, *mut c_void);
     cuMemPoolSetAttribute: fn(CUmemoryPool, CUmemPool_attribute, *mut c_void);
     cuMemAllocFromPoolAsync: fn(*mut CUdeviceptr, usize, CUmemoryPool, CUstream);

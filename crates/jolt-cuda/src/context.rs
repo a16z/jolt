@@ -102,6 +102,16 @@ impl Context {
         self.inner.transfers.get()
     }
 
+    /// Bytes currently free on the device. Admission is a snapshot, not a reservation.
+    pub fn free_memory(&self) -> Result<u64, CudaError> {
+        self.inner.raw.free_memory()
+    }
+
+    /// Attribute transfers to the completed request before serving another proof.
+    pub fn take_transfers(&self) -> TransferTally {
+        self.inner.transfers.take()
+    }
+
     pub(crate) fn inner(&self) -> &Rc<ContextInner> {
         &self.inner
     }
@@ -152,4 +162,18 @@ pub struct Transfers {
     /// completed, so this includes waiting for work enqueued on the lane
     /// before the copy.
     pub wall: Duration,
+}
+
+impl TransferTally {
+    /// Sum worker time (simultaneous transfers on two workers both count).
+    pub fn merge(&mut self, other: Self) {
+        for (total, part) in [
+            (&mut self.host_to_device, other.host_to_device),
+            (&mut self.device_to_host, other.device_to_host),
+        ] {
+            total.bytes = total.bytes.saturating_add(part.bytes);
+            total.count = total.count.saturating_add(part.count);
+            total.wall = total.wall.saturating_add(part.wall);
+        }
+    }
 }

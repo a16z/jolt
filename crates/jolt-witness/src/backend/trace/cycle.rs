@@ -105,34 +105,14 @@ impl RowSource for TraceBackend {
         visitor: &mut ChunkVisitor<'_>,
     ) -> Result<(), WitnessError> {
         let total = checked_pow2(self.config.log_t)?;
-        if range.start > range.end || range.end > total {
-            return Err(WitnessError::InvalidDimensions {
-                label: JOLT_VM_LABEL,
-                reason: format!(
-                    "cycle range [{}, {}) exceeds the domain of {total} cycles",
-                    range.start, range.end
-                ),
-            });
-        }
-        let env = WitnessEnv::new(&self.preprocessing);
-        let physical = self.trace.trace.proof_rows();
-        let padding = TraceRow::default();
-        let mut position = range.start;
-        while position < range.end {
-            let chunk_end = (position + chunk_size).min(range.end);
-            let next_after =
-                (chunk_end < total).then(|| physical.get(chunk_end).unwrap_or(&padding));
-            if chunk_end <= physical.len() {
-                visitor(&physical[position..chunk_end], next_after, &env)?;
-            } else {
-                let mut rows = Vec::with_capacity(chunk_end - position);
-                rows.extend_from_slice(&physical[position.min(physical.len())..]);
-                rows.resize(chunk_end - position, TraceRow::default());
-                visitor(&rows, next_after, &env)?;
-            }
-            position = chunk_end;
-        }
-        Ok(())
+        crate::consumer::visit_trace_chunks(
+            self.trace.trace.proof_rows(),
+            total,
+            &self.preprocessing,
+            range,
+            chunk_size,
+            visitor,
+        )
     }
 }
 

@@ -11,6 +11,13 @@
         "$ref": "#/$defs/CounterSummary"
       }
     },
+    "devices": {
+      "description": "One descriptor per worker, in gang order.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/DeviceSummary"
+      }
+    },
     "hardware_counters": {
       "description": "Hardware counter backend and accounting scope; `null` when unavailable\nor absent from an older summary.",
       "anyOf": [
@@ -93,6 +100,16 @@
       "type": "integer",
       "format": "uint32",
       "minimum": 0
+    },
+    "transfers": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TransferSummary"
+        },
+        {
+          "type": "null"
+        }
+      ]
     }
   },
   "additionalProperties": false,
@@ -159,6 +176,52 @@
         "mean"
       ]
     },
+    "DeviceSummary": {
+      "type": "object",
+      "properties": {
+        "compute_capability": {
+          "type": "string"
+        },
+        "driver_version": {
+          "type": "string"
+        },
+        "memory_pools_supported": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "ordinal": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "pci": {
+          "type": "string"
+        },
+        "sm_count": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "total_memory": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "ordinal",
+        "name",
+        "compute_capability",
+        "sm_count",
+        "total_memory",
+        "pci",
+        "memory_pools_supported",
+        "driver_version"
+      ]
+    },
     "HardwareCounterMetadata": {
       "description": "Scope of the hardware counts in a summary. Counts from different scopes\nare not directly comparable.",
       "type": "object",
@@ -220,9 +283,31 @@
       "description": "A span label and the `kernel` field one of its instances recorded.",
       "type": "object",
       "properties": {
+        "declined": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "gang_size": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
         "kernel": {
           "description": "The type of the `SumcheckKernel` the span built.",
           "type": "string"
+        },
+        "plan_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
         },
         "span": {
           "type": "string"
@@ -513,6 +598,63 @@
           "type": "string",
           "const": "all_process_threads"
         }
+      ]
+    },
+    "TransferStats": {
+      "type": "object",
+      "properties": {
+        "bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "count": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "wall_time_ns": {
+          "description": "Summed over workers, including overlapped transfers.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "count",
+        "bytes",
+        "wall_time_ns"
+      ]
+    },
+    "TransferSummary": {
+      "type": "object",
+      "properties": {
+        "device_to_host": {
+          "$ref": "#/$defs/TransferStats"
+        },
+        "host_to_device": {
+          "$ref": "#/$defs/TransferStats"
+        },
+        "trace_bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "trace_upload_gbps": {
+          "description": "Aggregate decimal GB/s, including staging and synchronization.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "host_to_device",
+        "device_to_host",
+        "trace_bytes"
       ]
     }
   }

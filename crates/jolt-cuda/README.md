@@ -142,7 +142,11 @@ driver's name for it.
 | `Transient` | a refusal that leaves the context usable, such as `CUDA_ERROR_OUT_OF_MEMORY` | fail the proof; prove again on the GPU or the CPU |
 | `Fault` | an illegal address, a launch failure or timeout, an uncorrectable ECC error, a call that broke the runtime's contract (a `Violation`), unusable page-locked memory from the driver, an abandoned `Staging`, a noncanonical field element read back from the device, a gang worker that panicked or stopped, a call on a retired gang, or any other status | fail the proof; prove again on the CPU |
 
-The runtime classifies; it never falls back or retries on its own.
+The runtime leaves fallback decisions to the caller. When
+`CudaError::is_sticky()` is true, CUDA requires a fresh process. A gang
+preserves this status even if a different worker reported the primary
+error. See the [prover integration](../../book/src/dev/cuda.md) for the
+capability floor, admission policy and campaign instructions.
 
 ## Building and launching kernels
 

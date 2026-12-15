@@ -29,13 +29,14 @@ use jolt_profiling::taxonomy::{CONFIG_DERIVATION_SPAN, ROOT_SPAN, TAXONOMY_VERSI
 use jolt_prover::profile::{BackendKind, OutputFormat, ProfileArgs, Workload};
 use serde_json::Value;
 
-#[test]
-fn profile_run_emits_conformant_artifacts() {
-    let artifacts = jolt_prover::profile::run(&ProfileArgs {
+fn fibonacci() -> ProfileArgs {
+    ProfileArgs {
         name: Workload::Fibonacci,
         scale: Some(13),
         format: OutputFormat::Chrome,
         backend: BackendKind::Reference,
+        #[cfg(feature = "cuda")]
+        cuda: Default::default(),
         streaming: None,
         guest_elf: None,
         input_file: None,
@@ -43,9 +44,12 @@ fn profile_run_emits_conformant_artifacts() {
         #[cfg(feature = "akita")]
         akita_chunk_profile: AkitaChunkProfile::new(1, 0),
         memory_budget: None,
-    })
-    .unwrap();
+    }
+}
 
+#[test]
+fn profile_run_emits_conformant_artifacts() {
+    let artifacts = jolt_prover::profile::run(&fibonacci()).unwrap();
     let trace_path = artifacts.trace_path.expect("trace path");
     let summary_path = artifacts.summary_path.expect("summary path");
     let stem = if cfg!(feature = "akita") {
@@ -155,4 +159,28 @@ fn profile_run_emits_conformant_artifacts() {
             .and_then(Value::as_object)
             .is_none_or(|args| !args.keys().any(|k| k.starts_with("counters.")))
     }));
+}
+
+#[cfg(feature = "cuda")]
+mod gpu {
+    use super::*;
+
+    #[test]
+    fn capacity_decline_records_the_cpu_scanner() {
+        let mut args = fibonacci();
+        args.backend = BackendKind::Cuda;
+        args.cuda.cuda_reserve = Some(u64::MAX);
+        let summary = jolt_prover::profile::run(&args).unwrap().summary.unwrap();
+        let pilot = summary
+            .kernels
+            .iter()
+            .find(|record| record.span == "RegistersClaimReduction::prepare")
+            .unwrap();
+        assert!(pilot.kernel.contains("CpuRegistersScanner"));
+        assert!(pilot.declined.as_deref().unwrap().starts_with("Capacity"));
+        assert_eq!(pilot.gang_size, Some(1));
+        assert!(pilot.plan_bytes.unwrap() > 0);
+        assert_eq!(summary.devices.len(), 1);
+        assert!(summary.transfers.is_none());
+    }
 }

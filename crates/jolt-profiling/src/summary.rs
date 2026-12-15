@@ -134,6 +134,43 @@ pub struct ProfileSummary {
     /// `jolt_`. Batch members' `<Relation>::prepare` spans carry the field.
     #[serde(default)]
     pub kernels: Vec<KernelRecord>,
+    /// One descriptor per worker, in gang order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<DeviceSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfers: Option<TransferSummary>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceSummary {
+    pub ordinal: u32,
+    pub name: String,
+    pub compute_capability: String,
+    pub sm_count: u32,
+    pub total_memory: u64,
+    pub pci: String,
+    pub memory_pools_supported: bool,
+    pub driver_version: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TransferSummary {
+    pub host_to_device: TransferStats,
+    pub device_to_host: TransferStats,
+    pub trace_bytes: u64,
+    /// Aggregate decimal GB/s, including staging and synchronization.
+    pub trace_upload_gbps: Option<f64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TransferStats {
+    pub count: u64,
+    pub bytes: u64,
+    /// Summed over workers, including overlapped transfers.
+    pub wall_time_ns: u64,
 }
 
 /// A span label and the `kernel` field one of its instances recorded.
@@ -143,6 +180,12 @@ pub struct KernelRecord {
     pub span: String,
     /// The type of the `SumcheckKernel` the span built.
     pub kernel: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declined: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gang_size: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -447,6 +490,8 @@ pub(crate) struct TraceAggregate {
     /// `heap_snapshot` instant events: snapshot label → absolute trace µs.
     pub(crate) snapshot_instants: Vec<(String, f64)>,
     pub(crate) kernels: Vec<KernelRecord>,
+    devices: Vec<DeviceSummary>,
+    transfers: Option<TransferSummary>,
 }
 
 /// Replays the chrome events through per-thread span stacks, producing
@@ -464,6 +509,8 @@ pub(crate) fn aggregate_events(events: &[Value], root_span: &str) -> TraceAggreg
     let mut counter_points: BTreeMap<String, Vec<(f64, f64)>> = BTreeMap::new();
     let mut snapshot_instants: Vec<(String, f64)> = Vec::new();
     let mut kernels: Vec<KernelRecord> = Vec::new();
+    let mut devices = Vec::new();
+    let mut transfers = None;
 
     for event in events {
         let Some(obj) = event.as_object() else {
@@ -474,6 +521,8 @@ pub(crate) fn aggregate_events(events: &[Value], root_span: &str) -> TraceAggreg
         let ts = obj.get("ts").and_then(Value::as_f64).unwrap_or_default();
         let tid = obj.get("tid").and_then(Value::as_u64).unwrap_or_default();
 
+        let arg = |key| obj.get("args")?.get(key)?.as_str();
+        let number = |key| arg(key)?.parse().ok();
         match ph {
             "B" => stacks.entry(tid).or_default().push(OpenSpan {
                 name: name.to_string(),
@@ -521,6 +570,9 @@ pub(crate) fn aggregate_events(events: &[Value], root_span: &str) -> TraceAggreg
                     let record = KernelRecord {
                         span: open.name.clone(),
                         kernel: kernel.to_string(),
+                        declined: arg("declined").map(str::to_owned),
+                        plan_bytes: number("plan_bytes"),
+                        gang_size: number("gang_size"),
                     };
                     if !kernels.contains(&record) {
                         kernels.push(record);
@@ -567,6 +619,34 @@ pub(crate) fn aggregate_events(events: &[Value], root_span: &str) -> TraceAggreg
                 }
             }
             _ => {
+                if let Some(descriptor) =
+                    arg("cuda_device").and_then(|s| serde_json::from_str(s).ok())
+                {
+                    devices.push(descriptor);
+                }
+                if let Some(trace_bytes) = number("cuda_trace_bytes") {
+                    let stats = |count, bytes, time| {
+                        Some(TransferStats {
+                            count: number(count)?,
+                            bytes: number(bytes)?,
+                            wall_time_ns: number(time)?,
+                        })
+                    };
+                    if let (Some(host_to_device), Some(device_to_host)) = (
+                        stats("h2d_count", "h2d_bytes", "h2d_ns"),
+                        stats("d2h_count", "d2h_bytes", "d2h_ns"),
+                    ) {
+                        transfers = Some(TransferSummary {
+                            host_to_device,
+                            device_to_host,
+                            trace_bytes,
+                            trace_upload_gbps: spans
+                                .get("ResidentTrace::upload")
+                                .filter(|span| span.total_ns > 0)
+                                .map(|span| trace_bytes as f64 / span.total_ns as f64),
+                        });
+                    }
+                }
                 // The driver's `heap_snapshot` instant events carry the
                 // snapshot label in their `snapshot` field. tracing-chrome
                 // records the `&str` through `Debug`, so the value arrives
@@ -595,6 +675,8 @@ pub(crate) fn aggregate_events(events: &[Value], root_span: &str) -> TraceAggreg
         counter_points,
         snapshot_instants,
         kernels,
+        devices,
+        transfers,
     }
 }
 
@@ -766,6 +848,8 @@ pub fn build_summary(
         counters,
         heap,
         kernels: aggregate.kernels,
+        devices: aggregate.devices,
+        transfers: aggregate.transfers,
     }
 }
 
