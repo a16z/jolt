@@ -1,7 +1,9 @@
 use std::fmt::{Display, Formatter, Result as FmtResult};
+use std::io::Error as IoError;
 
 use thiserror::Error;
 
+use crate::gang::WorkerId;
 use crate::stream::Lane;
 use crate::sys::{
     CUDA_ERROR_COMPAT_NOT_SUPPORTED_ON_DEVICE, CUDA_ERROR_DEVICE_NOT_LICENSED,
@@ -12,11 +14,16 @@ use crate::sys::{
 
 /// What a caller may do after a [`CudaError`].
 ///
-/// The runtime classifies; it never falls back or retries on its own.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Ordered from least to most severe for [`DeviceGang`](crate::DeviceGang)
+/// failure selection. The runtime never falls back or retries on its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ErrorClass {
-    /// No usable driver or device. Use a CPU backend.
+    /// No usable driver or device, a module built without device code, or a
+    /// gang worker thread the system would not start. Use a CPU backend.
     Unavailable,
+    /// The module or a required symbol could not be loaded, whatever status
+    /// the driver gave. Report the setup failure and use a CPU backend.
+    Setup,
     /// The driver refused a request for a reason outside the work itself,
     /// such as device memory another process took, and the context stays
     /// usable. Fail the proof; it may be proved again on the GPU or the CPU.
@@ -24,9 +31,10 @@ pub enum ErrorClass {
     /// The device or the work failed: an illegal or misaligned address, a
     /// launch failure or timeout, an uncorrectable ECC error, a call that
     /// broke the runtime's contract, page-locked memory the driver returned
-    /// unusable, a staging a failed wait abandoned, or any status this crate
-    /// does not single out. Fail the proof, and never retry it on the device
-    /// silently; it may be proved again on the CPU.
+    /// unusable, a staging a failed wait abandoned, a gang worker that
+    /// panicked or stopped, a call on a retired gang, or any status this
+    /// crate does not single out. Fail the proof, and never retry it on the
+    /// device silently; it may be proved again on the CPU.
     Fault,
 }
 
@@ -102,6 +110,23 @@ pub enum CudaError {
         status: DriverStatus,
     },
 
+    /// The module image is empty: `jolt-cuda-build` wrote it without running
+    /// nvcc, because its crate's device-code feature was off.
+    #[error("the CUDA module image is empty: its crate was built without device code")]
+    NoDeviceCode,
+
+    /// `cuModuleLoadData` failed. Unlike [`Init`](Self::Init), this and
+    /// [`KernelLookup`](Self::KernelLookup) are `Setup` whatever the status:
+    /// invariant 12 of `specs/2585-cuda-scaffolding.md` has a backend load
+    /// its modules while it is constructed, before any proof work, where the
+    /// caller's recourse for every status is a CPU backend.
+    #[error("loading CUDA module failed: {status}")]
+    ModuleLoad { status: DriverStatus },
+
+    /// `cuModuleGetFunction` failed for the symbol `name`.
+    #[error("resolving CUDA kernel {name} failed: {status}")]
+    KernelLookup { name: String, status: DriverStatus },
+
     /// The device cannot allocate from stream-ordered memory pools
     /// (`CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED` is 0), which every
     /// [`DeviceBuffer`](crate::DeviceBuffer) needs.
@@ -128,17 +153,49 @@ pub enum CudaError {
     /// upload's contract checks pass.
     #[error("a staged copy could not be waited for, so its staging is abandoned")]
     StagingAbandoned,
+
+    #[error("could not start a CUDA gang worker: {source}")]
+    WorkerSpawn { source: IoError },
+
+    #[error("CUDA gang worker panicked or stopped without replying")]
+    WorkerStopped,
+
+    #[error("CUDA gang already retired after a failure")]
+    GangRetired,
+
+    /// All failures from one startup, installation or request wave. The
+    /// most severe class wins, breaking ties by lowest worker index. Keep
+    /// the others because any one of them can be a driver failure that
+    /// every later CUDA call in the process repeats (the "Sticky errors" of
+    /// `specs/2585-cuda-scaffolding.md`).
+    #[error("{primary}")]
+    Wave {
+        #[source]
+        primary: Box<WorkerFailure>,
+        others: Vec<WorkerFailure>,
+    },
+}
+
+#[derive(Debug, Error)]
+#[error("CUDA gang worker {} (device {}): {source}", worker.index, worker.ordinal)]
+pub struct WorkerFailure {
+    pub worker: WorkerId,
+    #[source]
+    pub source: CudaError,
 }
 
 /// How a call broke the runtime's contract. Each is a bug in the caller,
 /// classed [`ErrorClass::Fault`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum Violation {
+    /// A kernel's symbol, its name with any family suffix, is not a C string.
+    #[error("kernel name contains a NUL byte")]
+    InvalidName,
     /// A buffer was used on a lane other than the one that owns it.
     #[error("the buffer belongs to the {owner:?} lane, not the {lane:?} lane")]
     WrongLane { owner: Lane, lane: Lane },
-    /// A buffer or staging was used with a stream of another context.
-    #[error("the buffer or staging belongs to another context")]
+    /// A buffer, staging or module was used with a stream of another context.
+    #[error("the argument or module belongs to another context")]
     OtherContext,
     /// Bytes `[offset, offset + len)` do not lie inside a buffer of
     /// `capacity` bytes.
@@ -154,15 +211,26 @@ pub enum Violation {
     /// `len` elements of `element_bytes` bytes overflow `usize`.
     #[error("{len} elements of {element_bytes} bytes overflow usize")]
     TooLarge { len: usize, element_bytes: usize },
+    #[error("a gang needs 1, 2, 4 or 8 workers, got {workers}")]
+    GangSize { workers: usize },
+    #[error("a wave needs one request per worker, got {requests} for {workers} workers")]
+    WaveSize { requests: usize, workers: usize },
+    #[error("the service is not installed on this gang")]
+    UnknownService,
 }
 
 impl CudaError {
     pub fn class(&self) -> ErrorClass {
         match self {
-            Self::NoDriver { .. }
+            Self::Wave { primary, .. } => primary.source.class(),
+            Self::WorkerStopped | Self::GangRetired => ErrorClass::Fault,
+            Self::WorkerSpawn { .. }
+            | Self::NoDriver { .. }
             | Self::NoDevice { .. }
             | Self::ComputeModeProhibited { .. }
-            | Self::NoMemoryPools { .. } => ErrorClass::Unavailable,
+            | Self::NoMemoryPools { .. }
+            | Self::NoDeviceCode => ErrorClass::Unavailable,
+            Self::ModuleLoad { .. } | Self::KernelLookup { .. } => ErrorClass::Setup,
             Self::Init { status } | Self::Driver { status, .. } => status.class(),
             Self::Contract { .. } | Self::UnusablePinnedMemory { .. } | Self::StagingAbandoned => {
                 ErrorClass::Fault
@@ -228,15 +296,45 @@ mod tests {
         }
     }
 
-    /// A device without memory pools cannot be used, and a broken contract,
-    /// unusable pinned memory or an abandoned staging is a fault, as the
-    /// README's Errors table gives them.
+    /// The order `DeviceGang` ranks a wave's failures by, as the README's
+    /// "Worker gangs" section gives it.
+    #[test]
+    fn classes_rank_from_least_to_most_severe() {
+        let classes = [
+            ErrorClass::Unavailable,
+            ErrorClass::Setup,
+            ErrorClass::Transient,
+            ErrorClass::Fault,
+        ];
+        assert!(classes.is_sorted_by(|lesser, greater| lesser < greater));
+    }
+
+    /// The class of each error the runtime raises itself, as the README's
+    /// Errors table gives it.
     #[test]
     fn runtime_errors_have_the_specified_class() {
+        // `CUDA_ERROR_NO_BINARY_FOR_GPU` and `CUDA_ERROR_NOT_FOUND`.
+        let [no_binary, not_found] = [209, 500].map(|code| DriverStatus {
+            code,
+            name: None,
+            description: None,
+        });
         let errors = [
             (
                 CudaError::NoMemoryPools { ordinal: 0 },
                 ErrorClass::Unavailable,
+            ),
+            (CudaError::NoDeviceCode, ErrorClass::Unavailable),
+            (
+                CudaError::ModuleLoad { status: no_binary },
+                ErrorClass::Setup,
+            ),
+            (
+                CudaError::KernelLookup {
+                    name: "absent".to_owned(),
+                    status: not_found,
+                },
+                ErrorClass::Setup,
             ),
             (
                 CudaError::Contract {
@@ -256,6 +354,13 @@ mod tests {
                 ErrorClass::Fault,
             ),
             (CudaError::StagingAbandoned, ErrorClass::Fault),
+            (
+                CudaError::WorkerSpawn {
+                    source: IoError::other("thread limit reached"),
+                },
+                ErrorClass::Unavailable,
+            ),
+            (CudaError::GangRetired, ErrorClass::Fault),
         ];
         for (error, class) in errors {
             assert_eq!(error.class(), class, "{error}");

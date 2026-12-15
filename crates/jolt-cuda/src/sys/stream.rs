@@ -46,7 +46,7 @@ impl RawStream {
     }
 
     /// Binds the stream's context on this thread until the guard drops.
-    pub(super) fn bind(&self) -> Result<BoundStream<'_>, CudaError> {
+    pub(crate) fn bind(&self) -> Result<BoundStream<'_>, CudaError> {
         Ok(BoundStream {
             stream: self,
             _bound: self.context.bind()?,
@@ -89,7 +89,7 @@ impl Drop for RawStream {
 /// A stream whose context [`RawStream::bind`] made current on this thread,
 /// until the guard drops. Work enqueued under a guard is waited for or
 /// recorded under the same bind, so no second bind can fail in between.
-pub(super) struct BoundStream<'a> {
+pub(crate) struct BoundStream<'a> {
     stream: &'a RawStream,
     _bound: Bound<'a>,
 }
@@ -97,7 +97,7 @@ pub(super) struct BoundStream<'a> {
 impl BoundStream<'_> {
     /// Blocks until every operation enqueued on the stream has completed, or
     /// returns the error that stopped it.
-    pub(super) fn synchronize(&self) -> Result<(), CudaError> {
+    pub(crate) fn synchronize(&self) -> Result<(), CudaError> {
         let driver = self.stream.driver();
         // SAFETY: `handle` is a live stream of the current context.
         let status = unsafe { (driver.table.cuStreamSynchronize)(self.stream.handle) };
