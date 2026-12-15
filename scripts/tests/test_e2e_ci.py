@@ -3,6 +3,7 @@ import contextlib
 import copy
 import fcntl
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -106,11 +107,12 @@ class E2eCiTests(unittest.TestCase):
                'head_sha': pr['head']['sha'], 'run_attempt': 1, 'created_at': applied['created_at']}
         with tempfile.TemporaryDirectory() as directory:
             event, output = Path(directory) / 'event', Path(directory) / 'output'
-            for repo, action, actor, admitted in [
-                    ('a16z/jolt', 'synchronize', 'writer', False),
-                    ('outside/jolt', 'labeled', 'maintainer', True),
-                    ('outside/jolt', 'synchronize', 'maintainer', False),
-                    ('a16z/jolt', 'synchronize', 'maintainer', True)]:
+            for repo, action, actor, run_created, admitted in [
+                    ('a16z/jolt', 'synchronize', 'writer', applied['created_at'], False),
+                    ('outside/jolt', 'labeled', 'maintainer', applied['created_at'], True),
+                    ('outside/jolt', 'labeled', 'maintainer', '2026-11-02T17:59:59Z', False),
+                    ('outside/jolt', 'synchronize', 'maintainer', applied['created_at'], False),
+                    ('a16z/jolt', 'synchronize', 'maintainer', applied['created_at'], True)]:
                 pr['head']['repo']['full_name'] = repo
                 event.write_text(json.dumps({'action': action, 'pull_request': pr, 'label': gpu,
                                              'sender': {'login': actor}}))
@@ -123,15 +125,18 @@ class E2eCiTests(unittest.TestCase):
                         dict(applied, id=14, label=benchmark)],
                     'collaborators/writer/permission': {'role_name': 'write'},
                     'collaborators/maintainer/permission': {'role_name': 'admin'},
-                    'actions/runs/123': run,
+                    'actions/runs/123': dict(run, created_at=run_created),
                 }
-                with self.subTest(repo=repo, action=action, actor=actor), patch.dict(os.environ,
+                with self.subTest(repo=repo, action=action, actor=actor, run_created=run_created), \
+                        patch.dict(os.environ,
                         GITHUB_REPOSITORY='a16z/jolt', GITHUB_REF='refs/heads/main', GITHUB_RUN_ID='123',
                         GITHUB_RUN_ATTEMPT='1', GITHUB_EVENT_NAME='pull_request_target',
                         GITHUB_EVENT_PATH=str(event), GITHUB_OUTPUT=str(output)), \
-                        patch.object(ci, 'github', side_effect=lambda path, **_: responses[path]):
+                        patch.object(ci, 'github', side_effect=lambda path, **_: responses[path]), \
+                        contextlib.redirect_stdout(io.StringIO()) as notice:
                     ci.admit_gpu(None)
                     self.assertEqual(output.read_text(), f'sha={run["head_sha"]}\n' if admitted else '')
+                    self.assertEqual(notice.getvalue().startswith('::notice::GPU run skipped: '), not admitted)
 
     def test_maintainer_label_persists_on_synchronize_and_queue_recheck_is_public(self):
         pr = {'number': 7, 'state': 'open', 'labels': [{'name': 'benchmark'}],
