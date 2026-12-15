@@ -759,14 +759,26 @@ mod prover {
             rejection: &JointRejection,
             rng: &mut R,
         ) -> Result<Option<Accepted<F>>, WhiteoutError> {
+            // Every block's mask in one parallel region: the samples and the
+            // coins taken from `rng` are those of one `fill_parallel` per
+            // block, in block order. The blocks lie in `s` in increasing
+            // order (the segment table's), so `y` splits into them.
+            let mut masks: Vec<&mut [i64]> = Vec::with_capacity(self.blocks.len());
+            let mut rest: &mut [i64] = &mut self.y;
+            let mut consumed = 0usize;
+            let outside = || WhiteoutError::InvalidRelation("block outside s");
             for (range, _) in &self.blocks {
-                self.sampler.fill_parallel(
-                    rng,
-                    self.y
-                        .get_mut(range.clone())
-                        .ok_or(WhiteoutError::InvalidRelation("block outside s"))?,
-                );
+                let skip = range.start.checked_sub(consumed).ok_or_else(outside)?;
+                let len = range.end.checked_sub(range.start).ok_or_else(outside)?;
+                let (_, tail) = std::mem::take(&mut rest)
+                    .split_at_mut_checked(skip)
+                    .ok_or_else(outside)?;
+                let (block, tail) = tail.split_at_mut_checked(len).ok_or_else(outside)?;
+                masks.push(block);
+                rest = tail;
+                consumed = range.end;
             }
+            self.sampler.fill_slices_parallel(rng, &mut masks);
             let parts_y = self
                 .aggregated
                 .linear_parts(&self.tables, &self.y[..], true)?;

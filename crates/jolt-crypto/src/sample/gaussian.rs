@@ -140,6 +140,48 @@ impl GaussianSampler {
     /// The seeds and every chunk's ChaCha20 state are overwritten with
     /// zeros before they are freed.
     pub fn fill_parallel<R: RngCore + CryptoRng>(&self, rng: &mut R, out: &mut [i64]) {
+        self.fill_slices_parallel(rng, &mut [out]);
+    }
+
+    /// [`Self::fill_parallel`] on every slice of `outputs` in order, as one
+    /// parallel region over all their chunks. The seeds are drawn from `rng`
+    /// first, slice by slice and chunk by chunk within a slice, each slice
+    /// cut into chunks of [`FILL_CHUNK`] on its own (its last chunk may be
+    /// short). The outputs and the coins taken from `rng` are therefore
+    /// those of one [`Self::fill_parallel`] call per slice; only the number
+    /// of chunks filled at once differs.
+    ///
+    /// The seeds and every chunk's ChaCha20 state are overwritten with
+    /// zeros before they are freed.
+    pub fn fill_slices_parallel<R: RngCore + CryptoRng>(
+        &self,
+        rng: &mut R,
+        outputs: &mut [&mut [i64]],
+    ) {
+        let chunks: usize = outputs
+            .iter()
+            .map(|out| out.len().div_ceil(FILL_CHUNK))
+            .sum();
+        let mut seeds = Zeroizing::new(vec![[0u8; 32]; chunks]);
+        for seed in seeds.iter_mut() {
+            rng.fill_bytes(seed);
+        }
+        // Chunk `i` of the slices, in order, with seed `i`: a slice of
+        // length `n` yields exactly `n.div_ceil(FILL_CHUNK)` chunks.
+        let jobs: Vec<(&mut [i64], &[u8; 32])> = outputs
+            .iter_mut()
+            .flat_map(|out| out.chunks_mut(FILL_CHUNK))
+            .zip(seeds.iter())
+            .collect();
+        cfg_into_iter!(jobs).for_each(|(chunk, seed)| {
+            self.fill(&mut ChunkRng(ChaCha20Rng::from_seed(*seed)), chunk);
+        });
+    }
+
+    /// [`Self::fill_parallel`] as it was before
+    /// [`Self::fill_slices_parallel`], kept as the tests' oracle.
+    #[cfg(test)]
+    fn fill_parallel_reference<R: RngCore + CryptoRng>(&self, rng: &mut R, out: &mut [i64]) {
         let mut seeds = Zeroizing::new(vec![[0u8; 32]; out.len().div_ceil(FILL_CHUNK)]);
         for seed in seeds.iter_mut() {
             rng.fill_bytes(seed);
@@ -442,6 +484,65 @@ mod tests {
         assert_eq!(out[..3], [-36_633_101_124, 90_967_683_327, 95_312_507_648]);
         assert_eq!(digest(&out), 0x65e3_0452_59ba_2937);
         assert_eq!(rng.next_u64(), 0x057a_91c1_a415_8c59);
+    }
+
+    /// Block lengths of unequal size: empty, one sample, one chunk exactly,
+    /// one short of and one past a chunk, and several chunks with a short
+    /// last one.
+    const BLOCK_LENGTHS: [usize; 7] = [
+        3 * FILL_CHUNK + 5,
+        0,
+        1,
+        FILL_CHUNK,
+        FILL_CHUNK - 1,
+        2 * FILL_CHUNK + 4661,
+        FILL_CHUNK + 1,
+    ];
+
+    /// One region over several blocks gives each block the samples of its
+    /// own `fill_parallel` call, in the same positions, and leaves the
+    /// caller's RNG where the calls in block order left it.
+    #[test]
+    fn slices_fill_matches_one_fill_per_slice() {
+        let sampler = GaussianSampler::new(GaussianWidth::from_multiplier(58_642_511_897).unwrap());
+        let mut expected: Vec<Vec<i64>> = BLOCK_LENGTHS.iter().map(|&len| vec![0; len]).collect();
+        let mut rng = ChaCha20Rng::seed_from_u64(13);
+        for block in &mut expected {
+            sampler.fill_parallel_reference(&mut rng, block);
+        }
+        let expected_next = rng.next_u64();
+
+        let mut actual: Vec<Vec<i64>> = BLOCK_LENGTHS.iter().map(|&len| vec![0; len]).collect();
+        let mut rng = ChaCha20Rng::seed_from_u64(13);
+        let mut slices: Vec<&mut [i64]> = actual.iter_mut().map(Vec::as_mut_slice).collect();
+        sampler.fill_slices_parallel(&mut rng, &mut slices);
+        assert_eq!(actual, expected);
+        assert_eq!(rng.next_u64(), expected_next);
+        // The first block is not all zeros, and blocks differ.
+        assert_ne!(actual[0][..FILL_CHUNK], actual[3][..]);
+
+        // One slice is `fill_parallel`.
+        let mut one = vec![0i64; 2 * FILL_CHUNK + 5];
+        let mut reference = one.clone();
+        sampler.fill_parallel(&mut ChaCha20Rng::seed_from_u64(14), &mut one);
+        sampler.fill_parallel_reference(&mut ChaCha20Rng::seed_from_u64(14), &mut reference);
+        assert_eq!(one, reference);
+    }
+
+    /// A handle for comparing trees: the digest of the blocks' samples and
+    /// the caller RNG's next word. With `GAUSSIAN_BLOCKS_DIGEST` set, they
+    /// must equal it; set it to any other text to read them from the failure.
+    #[test]
+    fn mask_blocks_keep_their_digest() {
+        let sampler = GaussianSampler::new(GaussianWidth::from_multiplier(58_642_511_897).unwrap());
+        let mut blocks: Vec<Vec<i64>> = BLOCK_LENGTHS.iter().map(|&len| vec![0; len]).collect();
+        let mut rng = ChaCha20Rng::seed_from_u64(13);
+        let mut slices: Vec<&mut [i64]> = blocks.iter_mut().map(Vec::as_mut_slice).collect();
+        sampler.fill_slices_parallel(&mut rng, &mut slices);
+        let digests = format!("{:016x} {:016x}", digest(&blocks.concat()), rng.next_u64());
+        if let Ok(expected) = std::env::var("GAUSSIAN_BLOCKS_DIGEST") {
+            assert_eq!(digests, expected);
+        }
     }
 
     #[test]

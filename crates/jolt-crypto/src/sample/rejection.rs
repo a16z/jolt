@@ -6,8 +6,10 @@
 //! `X = Σ_b (V_b − 2S_b)/k_b²`, `S_b = Σ z_i v_i`, `V_b = Σ v_i²`, which this
 //! module evaluates in constant time (`specs/whiteout-gaussian.md` §3).
 
+use jolt_algebra::parallel::*;
 use rand_core::{CryptoRng, RngCore};
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
+use zeroize::Zeroizing;
 
 use super::fixed::{
     ct_floor_div, ct_lt_i128, ct_lt_i64, inverse_repetition_rate, pow2_neg_table, Fix192,
@@ -21,6 +23,9 @@ const MAX_NUMERATOR: u128 = 1 << 126;
 /// Bounds on `α` and `ε_bits`, so computing `M` cannot overflow.
 const MAX_ALPHA: u32 = 1 << 31;
 const MAX_EPSILON_BITS: u32 = 1 << 16;
+/// Coordinates per piece of [`JointRejection::sums`]. A public constant, so
+/// the piece count and boundaries depend on the public block lengths alone.
+const SUMS_CHUNK: usize = 1 << 14;
 
 /// One block of Gaussian-masked coordinates. Public coordinates of `s` are
 /// never part of a block.
@@ -219,31 +224,7 @@ impl JointRejection {
     // runs, whatever the caller's inlining.
     #[inline(never)]
     pub(crate) fn acceptance(&self, z: &[i64], v: &[i64]) -> Acceptance {
-        let mut in_box = Choice::from(1);
-        let mut shift_ok = Choice::from(1);
-        let mut numerator = 0i128;
-        let mut pairs = z.iter().zip(v);
-        for (block, scale) in self.blocks.iter().zip(&self.scales) {
-            let (l, bound) = (block.box_bound as i64, block.shift_bound as i64);
-            let (mut s, mut squares) = (0i128, 0i128);
-            for (&zi, &vi) in pairs.by_ref().take(block.len) {
-                let above = ct_lt_i64(l, zi);
-                let below = ct_lt_i64(zi, -l);
-                in_box &= !(above | below);
-                shift_ok &= !(ct_lt_i64(bound, vi) | ct_lt_i64(vi, -bound));
-                // An out-of-box z is rejected; clamping keeps the sums in
-                // range for it. Wrapping only matters when v is out of range,
-                // which is reported as an error.
-                let clamped = i64::conditional_select(&zi, &l, above);
-                let clamped = i64::conditional_select(&clamped, &-l, below);
-                s = s.wrapping_add(i128::from(clamped).wrapping_mul(i128::from(vi)));
-                squares = squares.wrapping_add(i128::from(vi).wrapping_mul(i128::from(vi)));
-            }
-            let scaled = squares
-                .wrapping_sub(s.wrapping_mul(2))
-                .wrapping_mul(*scale as i128);
-            numerator = numerator.wrapping_add(scaled);
-        }
+        let (in_box, shift_ok, numerator) = self.sums(z, v);
 
         // 2^X/M = 2^{n+1}·2^{−(Q−r)/Q}·M^{−1}, with 2^{−(Q−r)/Q} ∈ [1/2, 1).
         let (n, r) = ct_floor_div(numerator, self.denominator);
@@ -267,6 +248,118 @@ impl JointRejection {
             saturated: positive & overflow,
             threshold: Fix192::conditional_select(&right, &left, positive),
         }
+    }
+
+    /// Whether every `z_i` is in its box, whether every `v_i` is within its
+    /// shift bound, and the numerator `P = Σ_b (V_b − 2S_b)·Q/k_b²` of `X`.
+    ///
+    /// Every block is cut into pieces of [`SUMS_CHUNK`] coordinates, all
+    /// pieces run [`Self::block_sums`] in one parallel region, and their
+    /// results are combined in order. The two bits are conjunctions and `P`
+    /// is a sum in wrapping 128-bit arithmetic, a commutative ring in which
+    /// `(V − 2S)·scale` is additive over the pieces of a block, so the
+    /// result is the one a single pass over the coordinates gives.
+    fn sums(&self, z: &[i64], v: &[i64]) -> (Choice, Choice, i128) {
+        let mut pieces =
+            Vec::with_capacity(self.total_len.div_ceil(SUMS_CHUNK) + self.blocks.len());
+        let (mut z_rest, mut v_rest) = (z, v);
+        for (block, scale) in self.blocks.iter().zip(&self.scales) {
+            let (z_block, z_tail) = z_rest.split_at(block.len.min(z_rest.len()));
+            let (v_block, v_tail) = v_rest.split_at(block.len.min(v_rest.len()));
+            (z_rest, v_rest) = (z_tail, v_tail);
+            pieces.extend(
+                z_block
+                    .chunks(SUMS_CHUNK)
+                    .zip(v_block.chunks(SUMS_CHUNK))
+                    .map(|(z_piece, v_piece)| (z_piece, v_piece, block, *scale)),
+            );
+        }
+        // The partial sums are secret; they are zeroed before they are freed.
+        let partials: Zeroizing<Vec<[i128; 3]>> = Zeroizing::new(
+            cfg_into_iter!(pieces)
+                .map(|(z_piece, v_piece, block, scale)| {
+                    let (in_box, shift_ok, scaled) =
+                        Self::block_sums(z_piece, v_piece, block, scale);
+                    [
+                        i128::from(in_box.unwrap_u8()),
+                        i128::from(shift_ok.unwrap_u8()),
+                        scaled,
+                    ]
+                })
+                .collect(),
+        );
+        let mut in_box = Choice::from(1);
+        let mut shift_ok = Choice::from(1);
+        let mut numerator = 0i128;
+        for &[piece_in_box, piece_shift_ok, scaled] in partials.iter() {
+            in_box &= Choice::from(piece_in_box as u8);
+            shift_ok &= Choice::from(piece_shift_ok as u8);
+            numerator = numerator.wrapping_add(scaled);
+        }
+        (in_box, shift_ok, numerator)
+    }
+
+    /// [`Self::sums`] over coordinates of one block: the two bits, and
+    /// `(V − 2S)·scale` for the coordinates' `S = Σ z_i v_i`, `V = Σ v_i²`.
+    // Kept out of line so the reviewed constant-time code is the code that
+    // runs, whatever the caller's inlining.
+    #[inline(never)]
+    fn block_sums(
+        z: &[i64],
+        v: &[i64],
+        block: &BlockParams,
+        scale: u128,
+    ) -> (Choice, Choice, i128) {
+        let mut in_box = Choice::from(1);
+        let mut shift_ok = Choice::from(1);
+        let (l, bound) = (block.box_bound as i64, block.shift_bound as i64);
+        let (mut s, mut squares) = (0i128, 0i128);
+        for (&zi, &vi) in z.iter().zip(v) {
+            let above = ct_lt_i64(l, zi);
+            let below = ct_lt_i64(zi, -l);
+            in_box &= !(above | below);
+            shift_ok &= !(ct_lt_i64(bound, vi) | ct_lt_i64(vi, -bound));
+            // An out-of-box z is rejected; clamping keeps the sums in
+            // range for it. Wrapping only matters when v is out of range,
+            // which is reported as an error.
+            let clamped = i64::conditional_select(&zi, &l, above);
+            let clamped = i64::conditional_select(&clamped, &-l, below);
+            s = s.wrapping_add(i128::from(clamped).wrapping_mul(i128::from(vi)));
+            squares = squares.wrapping_add(i128::from(vi).wrapping_mul(i128::from(vi)));
+        }
+        let scaled = squares
+            .wrapping_sub(s.wrapping_mul(2))
+            .wrapping_mul(scale as i128);
+        (in_box, shift_ok, scaled)
+    }
+
+    /// [`Self::sums`] as one pass, the loop `acceptance` ran before the
+    /// pieces; kept as the tests' oracle.
+    #[cfg(test)]
+    fn sums_reference(&self, z: &[i64], v: &[i64]) -> (Choice, Choice, i128) {
+        let mut in_box = Choice::from(1);
+        let mut shift_ok = Choice::from(1);
+        let mut numerator = 0i128;
+        let mut pairs = z.iter().zip(v);
+        for (block, scale) in self.blocks.iter().zip(&self.scales) {
+            let (l, bound) = (block.box_bound as i64, block.shift_bound as i64);
+            let (mut s, mut squares) = (0i128, 0i128);
+            for (&zi, &vi) in pairs.by_ref().take(block.len) {
+                let above = ct_lt_i64(l, zi);
+                let below = ct_lt_i64(zi, -l);
+                in_box &= !(above | below);
+                shift_ok &= !(ct_lt_i64(bound, vi) | ct_lt_i64(vi, -bound));
+                let clamped = i64::conditional_select(&zi, &l, above);
+                let clamped = i64::conditional_select(&clamped, &-l, below);
+                s = s.wrapping_add(i128::from(clamped).wrapping_mul(i128::from(vi)));
+                squares = squares.wrapping_add(i128::from(vi).wrapping_mul(i128::from(vi)));
+            }
+            let scaled = squares
+                .wrapping_sub(s.wrapping_mul(2))
+                .wrapping_mul(*scale as i128);
+            numerator = numerator.wrapping_add(scaled);
+        }
+        (in_box, shift_ok, numerator)
     }
 }
 
@@ -682,6 +775,79 @@ mod tests {
         }
         let rule = JointRejection::new(small_blocks(), ALPHA, EPSILON_BITS).unwrap();
         assert!(rule.max_attempts(1, 128).is_err());
+    }
+
+    /// The pieces give the single pass's bits and numerator: blocks of
+    /// unequal length with short last pieces, one piece exactly, an empty
+    /// block, and `z` at, past and far past the box. Then the same with one
+    /// `v` out of range, where the sums wrap.
+    #[test]
+    fn piecewise_sums_match_one_pass() {
+        let lengths = [
+            2 * SUMS_CHUNK + 13,
+            0,
+            SUMS_CHUNK,
+            1,
+            SUMS_CHUNK + 5,
+            SUMS_CHUNK - 1,
+        ];
+        let blocks: Vec<BlockParams> = lengths
+            .iter()
+            .zip([16_080_468u64, 1_005_030].iter().cycle())
+            .map(|(&len, &k)| BlockParams {
+                width: width(k),
+                box_bound: 1 << 27,
+                shift_bound: 1 << 13,
+                len,
+            })
+            .collect();
+        let rule = JointRejection::new(blocks, ALPHA, EPSILON_BITS).unwrap();
+        let mut rng = ChaCha20Rng::seed_from_u64(55);
+        let (l, bound) = (1i64 << 27, 1i64 << 13);
+        let same = |rule: &JointRejection, z: &[i64], v: &[i64]| {
+            let (got, want) = (rule.sums(z, v), rule.sums_reference(z, v));
+            assert_eq!(got.0.unwrap_u8(), want.0.unwrap_u8());
+            assert_eq!(got.1.unwrap_u8(), want.1.unwrap_u8());
+            assert_eq!(got.2, want.2);
+            (bool::from(got.0), bool::from(got.1))
+        };
+
+        let mut z = Vec::with_capacity(rule.total_len);
+        let mut v = Vec::with_capacity(rule.total_len);
+        for _ in 0..rule.total_len {
+            z.push((rng.next_u64() % (2 * l as u64 + 1)) as i64 - l);
+            v.push((rng.next_u64() % (2 * bound as u64 + 1)) as i64 - bound);
+        }
+        assert_eq!(same(&rule, &z, &v), (true, true));
+        z[0] = l;
+        z[SUMS_CHUNK - 1] = -l;
+        v[SUMS_CHUNK] = bound;
+        v[2 * SUMS_CHUNK + 12] = -bound;
+        assert_eq!(same(&rule, &z, &v), (true, true));
+
+        // Out of the box, in the last short piece of the first block and in
+        // the last block: clamped, and the in-box bit drops.
+        for (index, value) in [
+            (2 * SUMS_CHUNK + 12, l + 1),
+            (rule.total_len - 1, -l - 1),
+            (2 * SUMS_CHUNK + 13, i64::MAX),
+            (3 * SUMS_CHUNK + 14, i64::MIN),
+        ] {
+            let kept = z[index];
+            z[index] = value;
+            assert_eq!(same(&rule, &z, &v), (false, true));
+            z[index] = kept;
+        }
+        // A shift out of range: the sums may wrap, and still agree.
+        for value in [bound + 1, -bound - 1, i64::MAX, i64::MIN] {
+            let kept = v[3 * SUMS_CHUNK + 20];
+            v[3 * SUMS_CHUNK + 20] = value;
+            assert_eq!(same(&rule, &z, &v), (true, false));
+            v[3 * SUMS_CHUNK + 20] = kept;
+        }
+        // The decision itself, on the pieces: accepted or not, never an
+        // error, for in-range input.
+        assert!(rule.accept(&z, &v, &mut rng).is_ok());
     }
 
     #[test]
