@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797294475888,
+  "lastUpdate": 1797312477935,
   "repoUrl": "https://github.com/a16z/jolt",
   "entries": {
     "Benchmarks": [
@@ -283954,6 +283954,270 @@ window.BENCHMARK_DATA = {
           {
             "name": "stdlib-mem",
             "value": 903888,
+            "unit": "KB",
+            "extra": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "8365992+moodlezoup@users.noreply.github.com",
+            "name": "Michael Zhu",
+            "username": "moodlezoup"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7c5978b8b713a43b46f619ec639699e45f205697",
+          "message": "feat(cuda): add checked field transfers, arithmetic and reductions (A4) (#2595)\n\n* feat(cuda): build and launch typed kernel families (A3)\n\n* ci(cuda): check kernel signatures and run all four sanitizers in the GPU report\n\n* ci(cuda): account for the build.rs dependency in cargo-machete\n\n* feat(cuda): add checked field transfers, arithmetic and reductions (A4)\n\nGenerate the field constants from jolt-field. Use explicit BN254 Montgomery limbs, share the checked constructor with field-inline, and keep Akita Fp128 transfers in their native layout. Exercise generic CUDA operations, reductions and accumulator capacity against the CPU fields.\n\nCo-authored-by: Ben Hamlin <hamlinb@galois.com>\nCo-authored-by: Alberto Centelles <centelles.alberto@gmail.com>\nCo-authored-by: Justin Thaler <39494992+GUJustin@users.noreply.github.com>\n\n* fix(cuda): align the field layer with A3 as merged\n\nA3 landed with `DevicePtr` declared as `T const*`, so the generated\nfield prototypes change. The README no longer says the header directory\narrives with its first header, names what `generate_headers` writes, and\nlists a noncanonical readback under `Fault`, as the class docs now do.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* fix(cuda): pin merged sums and repeated block sums on the largest block\n\nThe field conformance kernel now merges two different product sums, and\na small `block_sums` kernel takes two block sums back to back on\n1024-thread blocks, which use every `partials` slot. Before, a merge\nthat ignored its argument and a `block_sum` without its final barrier\npassed the suite. So did a `partials` array shorter than 32, which a\nTesla T4 now reports under memcheck. The conformance kernel cannot\nlaunch a block that large itself: for BN254 it needs 110 to 139\nregisters per thread.\n\n`DeviceBuffer::copy_out_bits` reports contract errors under its own\nname. `Fr::from_montgomery_limbs` is `inline(always)`: at guest\noptimization level `z` the field-inline readout had become an\nout-of-line call.\n\nThe GPU tests build `jolt-algebra` and `jolt-field` and include Metal's\ntest vectors, so `cuda-report.sh` marks a report dirty for any tracked\nchange and the CUDA workflow also runs when those crates change.\n\nComments: `accum.cuh` no longer says Fp128's fold needs a carry below\n2^32, which it does not; the shared vectors and the `bytemuck` views\nname jolt-cuda as a consumer; the README and crate docs mention the\nfield layer; namespace end markers are gone.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* fix(cuda): run the CUDA workflow on jolt-utils changes and tighten test docs\n\n`jolt-algebra` depends on `jolt-utils`, so the GPU test build compiles it\ntoo; the CUDA workflow's path filters now list it.\n\nThe `block_sums` contract says what a launch needs: each thread has an\ninput and an output element. The test launches whole 1024-thread blocks\nover a longer input. The crate docs name `CudaField::read` as the check\non values read back. The test's block-size constant is `FULL_BLOCK`,\nsince `largest` in the same function is a field element, and its comment\nsays that the register limit is BN254's.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Ben Hamlin <hamlinb@galois.com>\nCo-authored-by: Alberto Centelles <centelles.alberto@gmail.com>\nCo-authored-by: Justin Thaler <39494992+GUJustin@users.noreply.github.com>\nCo-authored-by: Claude Fable 5.2 <noreply@anthropic.com>",
+          "timestamp": "2026-12-14T20:10:36-08:00",
+          "tree_id": "0ec5eae927a0a172f9c90f96c23d114aded87ec4",
+          "url": "https://github.com/a16z/jolt/commit/7c5978b8b713a43b46f619ec639699e45f205697"
+        },
+        "date": 1797312466697,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "advice-demo-time",
+            "value": 3.8831,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "advice-demo-mem",
+            "value": 888664,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "alloc-time",
+            "value": 1.4568,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "alloc-mem",
+            "value": 463860,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-mem",
+            "value": 463820,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-mem",
+            "value": 464116,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-time",
+            "value": 0.8015,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-mem",
+            "value": 463824,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-mem",
+            "value": 887876,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-time",
+            "value": 1.7831,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-mem",
+            "value": 463640,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-time",
+            "value": 5.6255,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-mem",
+            "value": 463828,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-time",
+            "value": 5.8818,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-mem",
+            "value": 129100,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "modinv-time",
+            "value": 1.9338,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "modinv-mem",
+            "value": 888080,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-time",
+            "value": 0.6218,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-mem",
+            "value": 464176,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-time",
+            "value": 0.4547,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-mem",
+            "value": 464076,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-time",
+            "value": 25.3986,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-mem",
+            "value": 463268,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "random-time",
+            "value": 5.5129,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "random-mem",
+            "value": 463268,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-time",
+            "value": 36.0106,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-mem",
+            "value": 748288,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-time",
+            "value": 17.9946,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-mem",
+            "value": 620440,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-time",
+            "value": 73.1199,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-mem",
+            "value": 629536,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-time",
+            "value": 1.8144,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-mem",
+            "value": 464224,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-time",
+            "value": 2.1177,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-mem",
+            "value": 463960,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-time",
+            "value": 19.3452,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-mem",
+            "value": 888808,
             "unit": "KB",
             "extra": ""
           }
