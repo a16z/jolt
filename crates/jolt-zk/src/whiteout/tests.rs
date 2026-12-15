@@ -31,7 +31,9 @@ use super::labels::RowLabels;
 use super::lift::constant_ring;
 use super::params::EPSILON_BITS;
 use super::placement::{PadPlace, PadPlacement, OPERAND_LEVELS, PAD_LEVELS};
-use super::response::{ResponseProver, ResponseRows, ResponseStatement, ResponseWitness};
+use super::response::{
+    PlaneLayout, ResponseProver, ResponseRows, ResponseStatement, ResponseWitness,
+};
 use super::segments::SegmentRole;
 use super::sigma::{response_num_vars, take_rejected, SelfChecks};
 use super::test_support::{
@@ -1009,7 +1011,6 @@ fn width_range_matches_the_sampler() {
 /// puts `16^p·w_k` at `index(k, p)`, for one block and for many.
 #[test]
 fn plane_layout_readers_and_transpose_follow_its_index() {
-    use super::response::PlaneLayout;
     let mut rng = ChaCha20Rng::seed_from_u64(91);
     for layout in [
         PlaneLayout::single(70_000, 10),
@@ -1063,7 +1064,6 @@ fn response_vectors_above_the_priced_variable_count_are_refused() {
 #[test]
 fn plane_layout_integer_digits_match_the_division_form() {
     use super::params::RESPONSE_LOG_BASIS;
-    use super::response::PlaneLayout;
     use super::segments::balanced_range;
 
     let mut rng = ChaCha20Rng::seed_from_u64(94);
@@ -1164,7 +1164,7 @@ fn fixed_sigma_proofs_keep_their_digests() {
 /// The straightforward division loop that `PlaneLayout::integer_digits` replaced,
 /// kept as a test oracle.
 fn integer_digits_reference(
-    layout: super::response::PlaneLayout,
+    layout: PlaneLayout,
     values: &[i64],
     digits: &mut [i8],
 ) -> Result<(), WhiteoutError> {
@@ -1203,7 +1203,6 @@ fn integer_digits_reference(
 #[test]
 fn integer_digits_matches_reference_at_bounds_extremes_and_non_chunk_lengths() {
     use super::params::RESPONSE_LOG_BASIS;
-    use super::response::PlaneLayout;
     use super::segments::balanced_range;
 
     let mut rng = ChaCha20Rng::seed_from_u64(111);
