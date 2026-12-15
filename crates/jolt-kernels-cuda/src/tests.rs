@@ -159,9 +159,10 @@ mod gpu {
                 ..Default::default()
             })
             .unwrap();
-            for log_t in 10..=20 {
+            let shapes = (10..=20).map(|log_t| (log_t, (1 << log_t) - 13));
+            for (log_t, physical) in shapes.chain([(16, (1 << 14) + 13)]) {
                 let cycles = 1 << log_t;
-                let witness = fixture(log_t, cycles - 13);
+                let witness = fixture(log_t, physical);
                 let cpu = CpuRegistersScanner::new::<Scalar>(&witness, cycles).unwrap();
                 let mut session = ProofSession::default();
                 let plan = PlanContext {

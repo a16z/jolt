@@ -22,6 +22,12 @@ use crate::{Decline, Scalar};
 pub(crate) const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/registers.fatbin"));
 const MIN_CYCLES: usize = 512;
 const THREADS: u32 = 256;
+const MAX_Q_TILES: usize = 64;
+
+// Each worker owns a power-of-two number of high indices, so the tiles divide it exactly.
+fn q_partials(width: usize, high: usize) -> usize {
+    width * high.min(MAX_Q_TILES)
+}
 
 pub(crate) struct Registers;
 type Relation = RegistersClaimReduction<Scalar>;
@@ -48,7 +54,9 @@ impl DeviceKernel<Relation> for Registers {
             return Err(Decline::UnsupportedShape("registers grid does not fit"));
         }
         let local = height / cx.workers;
-        cx.trace((width + 3 * local) * size_of::<<Scalar as AbiType>::Device>())
+        let q = local + q_partials(width, local);
+        let fold = width + 3 * local;
+        cx.trace(q.max(fold) * size_of::<<Scalar as AbiType>::Device>())
     }
 
     fn prepare(
@@ -148,9 +156,9 @@ impl RegistersKernels<Scalar> {
         scan: Scan,
     ) -> Result<Vec<Scalar>, CudaError> {
         let stream = context.stream(Lane::Compute);
-        let (weights, blocks, outputs): (&[Scalar], _, _) = match &scan {
-            Scan::Q { weights, width, .. } => (weights, *width, *width),
-            Scan::Fold { weights, high } => (weights, *high, *high * 3),
+        let weights: &[Scalar] = match &scan {
+            Scan::Q { weights, .. } => weights,
+            Scan::Fold { weights, .. } => weights,
         };
         let dimension = |n| {
             u32::try_from(n).map_err(|_| CudaError::Contract {
@@ -162,33 +170,61 @@ impl RegistersKernels<Scalar> {
             })
         };
         let terms = dimension(weights.len())?;
-        let grid = Grid::new(dimension(blocks)?, THREADS);
         let live = (rows.len() / size_of::<JoltTraceRow>()) as u64;
         let weights: Vec<_> = weights.iter().copied().map(AbiType::to_device).collect();
         let mut eq = DeviceBuffer::alloc(stream, weights.len())?;
         eq.copy_in(stream, 0, &weights)?;
-        let mut out = DeviceBuffer::alloc(stream, outputs)?;
-        match scan {
+        let (out, outputs) = match scan {
             Scan::Q {
-                gamma, gamma_sq, ..
+                width,
+                gamma,
+                gamma_sq,
+                ..
             } => {
-                // SAFETY: live bounds the row loads, terms is eq.len(), and
-                // each full-warp block writes its one element of out.
+                let partials = q_partials(width, weights.len());
+                let tiles = dimension(partials / width)?;
+                let mut out = DeviceBuffer::alloc(stream, partials)?;
+                let grid = Grid::new(dimension(partials.div_ceil(THREADS as usize))?, THREADS);
+                let columns = dimension(width)?;
+                // SAFETY: tiles divide eq.len() exactly. Each thread owns one
+                // (tile, low) partial and live bounds its row reads. The next
+                // launch on this stream reduces disjoint columns in place.
                 unsafe {
                     self.registers_q.launch(
-                        stream, grid, rows, live, &eq, terms, gamma, gamma_sq, &mut out,
+                        stream,
+                        grid,
+                        rows,
+                        live,
+                        &eq,
+                        columns.ilog2(),
+                        tiles,
+                        terms / tiles,
+                        gamma,
+                        gamma_sq,
+                        &mut out,
                     )?;
-                };
+                    self.registers_q_reduce.launch(
+                        stream,
+                        Grid::new(columns.div_ceil(THREADS), THREADS),
+                        columns,
+                        tiles,
+                        &mut out,
+                    )?;
+                }
+                (out, width)
             }
-            Scan::Fold { .. } => {
-                // SAFETY: same live and eq bounds, with three outputs
-                // allocated per full-warp block.
+            Scan::Fold { high, .. } => {
+                let grid = Grid::new(dimension(high)?, THREADS);
+                let mut out = DeviceBuffer::alloc(stream, 3 * high)?;
+                // SAFETY: live bounds the row reads, terms is eq.len(), and
+                // each full-warp block owns three outputs.
                 unsafe {
                     self.registers_fold
                         .launch(stream, grid, rows, live, &eq, terms, &mut out)?;
-                };
+                }
+                (out, 3 * high)
             }
-        }
+        };
         let mut bits = vec![Zeroable::zeroed(); outputs];
         out.copy_out_bits(stream, 0, &mut bits)?;
         bits.into_iter().map(Scalar::read).collect()
