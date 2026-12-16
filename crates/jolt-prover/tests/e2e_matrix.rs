@@ -549,6 +549,11 @@ mod matrix {
         }
     }
 
+    // jolt-kernels-cuda builds its Dory kernels for BN254's scalar field, and
+    // the Dory arm of `mode` proves over `jolt_prover::dory::Curve`.
+    #[cfg(all(feature = "cuda", feature = "bls12-381"))]
+    compile_error!("the CUDA proof matrix cannot combine the `bls12-381` and `cuda` features");
+
     #[cfg(feature = "cuda")]
     mod gpu {
         use std::any::type_name;
