@@ -1,3 +1,4 @@
+use jolt_poly::GruenSplitEqPolynomial;
 use jolt_witness::RandomAccessRows;
 
 use super::super::prefix_product::SpartanRound;
@@ -32,13 +33,16 @@ pub trait ProductScanner<F: JoltField>: Send + MaybeAllocative + 'static {
     ) -> Result<[F; EXTENSION_SIZE], KernelError<F>>;
 
     /// One pair of column factors per cycle, including the constant tail.
-    fn materialize(&self, weights: [F; 4]) -> Result<(), KernelError<F>>;
+    fn materialize(
+        &self,
+        weights: [F; 4],
+        eq: &GruenSplitEqPolynomial<F>,
+    ) -> Result<(), KernelError<F>>;
 
     fn round(
         &self,
         bind: Option<F>,
-        inner: &[F],
-        outer: &[F],
+        pairs: usize,
     ) -> Result<SpartanRound<F>, SumcheckKernelError<F>>;
 
     /// Five instruction operands followed by the five product flags.
@@ -81,7 +85,7 @@ impl OptimizedProductRemainder {
     ) -> Result<Box<dyn SumcheckKernel<F, Relation = ProductRemainder<F>>>, KernelError<F>> {
         let mut host = ProductRemainderKernel::unfilled(take_carry(session)?, &inputs)?;
         host.share_openings(session);
-        scanner.materialize(coefficients(&host.lagrange_weights))?;
+        scanner.materialize(coefficients(&host.lagrange_weights), &host.split_eq)?;
         Ok(Box::new(ScannedProduct { host, scanner }))
     }
 }

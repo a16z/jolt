@@ -9,14 +9,14 @@ use jolt_kernels::__device::{
 };
 use jolt_kernels::uniskip::UniskipKernel;
 use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
-use jolt_poly::{EqPolynomial, UnivariatePoly};
+use jolt_poly::{EqPolynomial, GruenSplitEqPolynomial, UnivariatePoly};
 use jolt_verifier::stages::stage1::outer_remainder::OuterRemainder;
 use jolt_witness::RandomAccessRows;
 
 use crate::resident::ResidentTrace;
-use crate::rounds::{combine, round_error, Factors};
+use crate::rounds::{combine, round_error, Factors, RoundPlan, RoundScratch, THREADS};
 use crate::slot::{device_error, Decline, Kernel, Plan, PlanContext};
-use crate::spartan::{Scan, THREADS};
+use crate::spartan::Scan;
 use crate::uniskip::{Next, Paired};
 use crate::Scalar;
 
@@ -45,7 +45,8 @@ impl Paired for CudaOuter {
         let partials = INPUTS * (1 + blocks.max(outer));
         // Two [Az,Bz] buffers, the second at half size, plus either the
         // linear forms or the largest reduction and split equality factors.
-        let fields = 6 * local + coefficients.max(partials + 5 * inner + outer);
+        let rounds = RoundScratch::fields(log_t + 1, cx.workers);
+        let fields = 6 * local + (coefficients + rounds).max(partials + 5 * inner + outer);
         cx.trace(fields * size_of::<<Scalar as AbiType>::Device>())
     }
 
@@ -131,7 +132,11 @@ impl OuterScanner<Scalar> for CudaOuter {
         .map_err(device_error)
     }
 
-    fn materialize(&self, coefficients: &[[Scalar; 4]]) -> Result<(), KernelError<Scalar>> {
+    fn materialize(
+        &self,
+        coefficients: &[[Scalar; 4]],
+        eq: &GruenSplitEqPolynomial<Scalar>,
+    ) -> Result<(), KernelError<Scalar>> {
         if coefficients.len() != INPUTS + 1 {
             return Err(KernelError::InvariantViolation {
                 reason: "outer column count disagrees with RV64",
@@ -144,11 +149,17 @@ impl OuterScanner<Scalar> for CudaOuter {
             .flat_map(|&w| [w, w * radix])
             .collect();
         let local = self.trace.cycles / self.trace.workers();
-        let requests = self.next.iter().map(|&next| Scan::OuterTables {
-            next,
-            local,
-            weights: Arc::clone(&weights),
-        });
+        let plans = RoundPlan::shards(eq, self.trace.workers()).map_err(device_error)?;
+        let requests = self
+            .next
+            .iter()
+            .zip(plans)
+            .map(|(&next, plan)| Scan::OuterTables {
+                plan,
+                next,
+                local,
+                weights: Arc::clone(&weights),
+            });
         let _ = self.trace.spartan(requests).map_err(device_error)?;
         Ok(())
     }
@@ -156,10 +167,9 @@ impl OuterScanner<Scalar> for CudaOuter {
     fn round(
         &self,
         bind: Option<Scalar>,
-        inner: &[Scalar],
-        outer: &[Scalar],
+        pairs: usize,
     ) -> Result<SpartanRound<Scalar>, SumcheckKernelError<Scalar>> {
-        self.trace.spartan_round(bind, inner, outer)
+        self.trace.spartan_round(bind, pairs)
     }
 
     fn openings(&self, cycle: &[Scalar]) -> Result<Vec<Scalar>, SumcheckKernelError<Scalar>> {

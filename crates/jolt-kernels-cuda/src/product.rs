@@ -8,14 +8,14 @@ use jolt_kernels::__device::{
 };
 use jolt_kernels::uniskip::{ProductUniskipUpstream, UniskipKernel};
 use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
-use jolt_poly::{EqPolynomial, UnivariatePoly};
+use jolt_poly::{EqPolynomial, GruenSplitEqPolynomial, UnivariatePoly};
 use jolt_verifier::stages::stage2::product_remainder::ProductRemainder;
 use jolt_witness::RandomAccessRows;
 
 use crate::resident::ResidentTrace;
-use crate::rounds::{combine, round_error, Factors};
+use crate::rounds::{combine, round_error, Factors, RoundPlan, RoundScratch, THREADS};
 use crate::slot::{device_error, Decline, Kernel, Plan, PlanContext};
-use crate::spartan::{Scan, THREADS};
+use crate::spartan::Scan;
 use crate::uniskip::{Next, Paired};
 use crate::Scalar;
 
@@ -55,7 +55,8 @@ impl Paired for CudaProduct {
         let partials = 3 * (1 + local.div_ceil(THREADS as usize));
         // Factor table and half-sized bind destination plus the largest
         // concurrent scratch, including both batches' folded columns.
-        let scratch = (width + high + partials + 10).max(width + 10 * high);
+        let rounds = RoundScratch::fields(log_t, cx.workers);
+        let scratch = (width + high + partials + 10).max(rounds + width + 10 * high);
         cx.trace((3 * local + scratch) * size_of::<<Scalar as AbiType>::Device>())
     }
 
@@ -125,14 +126,25 @@ impl ProductScanner<Scalar> for CudaProduct {
             .map_err(device_error)
     }
 
-    fn materialize(&self, weights: [Scalar; 4]) -> Result<(), KernelError<Scalar>> {
+    fn materialize(
+        &self,
+        weights: [Scalar; 4],
+        eq: &GruenSplitEqPolynomial<Scalar>,
+    ) -> Result<(), KernelError<Scalar>> {
         let weights = Arc::new(product_weights(weights));
         let local = self.trace.cycles / self.trace.workers();
-        let requests = self.fold.next.iter().map(|&next| Scan::ProductTables {
-            next,
-            local,
-            weights: Arc::clone(&weights),
-        });
+        let plans = RoundPlan::shards(eq, self.trace.workers()).map_err(device_error)?;
+        let requests = self
+            .fold
+            .next
+            .iter()
+            .zip(plans)
+            .map(|(&next, plan)| Scan::ProductTables {
+                plan,
+                next,
+                local,
+                weights: Arc::clone(&weights),
+            });
         let _ = self.trace.spartan(requests).map_err(device_error)?;
         Ok(())
     }
@@ -140,10 +152,9 @@ impl ProductScanner<Scalar> for CudaProduct {
     fn round(
         &self,
         bind: Option<Scalar>,
-        inner: &[Scalar],
-        outer: &[Scalar],
+        pairs: usize,
     ) -> Result<SpartanRound<Scalar>, SumcheckKernelError<Scalar>> {
-        self.trace.spartan_round(bind, inner, outer)
+        self.trace.spartan_round(bind, pairs)
     }
 
     fn openings(&self, point: &[Scalar]) -> Result<[Scalar; 10], SumcheckKernelError<Scalar>> {

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use jolt_cuda::{Context, CudaError, DeviceBuffer, Grid, Lane, Module, Violation};
-use jolt_field::{One, Ring};
+use jolt_field::Ring;
 use jolt_kernels::__device::SpartanRound;
 use jolt_kernels::SumcheckKernelError;
 use jolt_riscv::JoltTraceRow;
@@ -10,11 +10,12 @@ use jolt_riscv::JoltTraceRow;
 use crate::abi::{OuterKernels, ProductKernels};
 use crate::outer::{INPUTS, NODES};
 use crate::resident::ResidentTrace;
-use crate::rounds::{combine, download, round_error, upload, Buffer, Factors, HOST_PAIRS};
+use crate::rounds::{
+    combine, download, round_error, upload, Buffer, Factors, RoundPlan, RoundScratch, HOST_PAIRS,
+    THREADS,
+};
 use crate::uniskip::Next;
 use crate::Scalar;
-
-pub(crate) const THREADS: u32 = 128;
 
 impl Next {
     fn noop(self) -> u32 {
@@ -31,6 +32,7 @@ pub(crate) enum Scan {
     OuterTables {
         next: Next,
         local: usize,
+        plan: RoundPlan,
         weights: Arc<[Scalar]>,
     },
     ProductUniskip {
@@ -41,6 +43,7 @@ pub(crate) enum Scan {
     ProductTables {
         next: Next,
         local: usize,
+        plan: RoundPlan,
         weights: Arc<[Scalar; 5]>,
     },
     ProductFold {
@@ -50,7 +53,7 @@ pub(crate) enum Scan {
     },
     Round {
         bind: Option<Scalar>,
-        eq: Factors,
+        pairs: usize,
     },
 }
 
@@ -58,15 +61,12 @@ impl ResidentTrace {
     pub(crate) fn spartan_round(
         &self,
         bind: Option<Scalar>,
-        inner: &[Scalar],
-        outer: &[Scalar],
+        pairs: usize,
     ) -> Result<SpartanRound<Scalar>, SumcheckKernelError<Scalar>> {
-        let workers = self.workers();
-        let scales = [Scalar::one()];
-        let requests =
-            Factors::shards(inner, outer, &scales, workers).map(|eq| Scan::Round { bind, eq });
+        let pairs = pairs / self.workers();
+        let requests = (0..self.workers()).map(|_| Scan::Round { bind, pairs });
         let shards = self.spartan(requests).map_err(round_error)?;
-        if inner.len() * outer.len() / workers <= HOST_PAIRS {
+        if pairs <= HOST_PAIRS {
             let values = shards
                 .into_iter()
                 .flat_map(|v| v.as_chunks::<2>().0.to_vec())
@@ -86,18 +86,13 @@ impl ResidentTrace {
 pub(crate) struct SpartanWorker {
     outer: OuterKernels<Scalar>,
     product: ProductKernels<Scalar>,
-    tables: HashMap<u64, Workspace>,
-}
-
-enum Workspace {
-    Reserved { data: Buffer, spare: Buffer },
-    Active(Tables),
+    tables: HashMap<u64, Tables>,
 }
 
 struct Tables {
     data: Buffer,
     spare: Buffer,
-    pairs: usize,
+    scratch: Option<RoundScratch>,
 }
 
 impl SpartanWorker {
@@ -128,7 +123,12 @@ impl SpartanWorker {
     }
 
     fn reserved(&mut self, id: u64, pairs: usize) -> Result<(Buffer, Buffer), CudaError> {
-        let Some(Workspace::Reserved { data, spare }) = self.tables.remove(&id) else {
+        let Some(Tables {
+            data,
+            spare,
+            scratch: None,
+        }) = self.tables.remove(&id)
+        else {
             return Err(CudaError::Contract {
                 operation: "Spartan table reservation",
                 violation: Violation::MissingAllocation,
@@ -162,7 +162,7 @@ impl SpartanWorker {
             Scan::OuterRows { eq, uniskip, .. } => {
                 (eq.terms, if *uniskip { NODES } else { INPUTS })
             }
-            Scan::Round { eq, .. } => (eq.terms, 3),
+            Scan::Round { pairs, .. } => (*pairs, 0),
             Scan::OuterTables { local, .. } | Scan::ProductTables { local, .. } => (*local, 0),
             Scan::ProductUniskip { eq, .. } => (eq.terms, 2),
             Scan::ProductFold { high, .. } => (*high, 0),
@@ -179,6 +179,18 @@ impl SpartanWorker {
             _ => (n.div_ceil(THREADS), 1),
         };
         let grid = Grid::new(blocks * groups, THREADS);
+        let reduce = |partials: &Buffer, out: &mut Buffer| {
+            // SAFETY: the preceding kernel wrote one row of blocks per output.
+            unsafe {
+                self.outer.outer_reduce.launch(
+                    stream,
+                    Grid::new(out.len() as u32, THREADS),
+                    partials,
+                    blocks,
+                    out,
+                )
+            }
+        };
         let mut partials = Buffer::alloc(stream, blocks as usize * columns)?;
         let reserve = match &scan {
             Scan::OuterRows { uniskip: true, .. } => Some(terms),
@@ -223,7 +235,13 @@ impl SpartanWorker {
                     }
                 }
             }
-            Scan::OuterTables { next, weights, .. } => {
+            Scan::OuterTables {
+                next,
+                weights,
+                plan,
+                ..
+            } => {
+                let scratch = RoundScratch::new(stream, plan, terms)?;
                 let coefficients = upload(stream, &weights)?;
                 let (mut data, spare) = self.reserved(id, terms)?;
                 // SAFETY: materialize checks the full coefficient count.
@@ -243,11 +261,11 @@ impl SpartanWorker {
                 }
                 let _ = self.tables.insert(
                     id,
-                    Workspace::Active(Tables {
+                    Tables {
                         data,
                         spare,
-                        pairs: terms,
-                    }),
+                        scratch: Some(scratch),
+                    },
                 );
                 return Ok(Vec::new());
             }
@@ -271,7 +289,13 @@ impl SpartanWorker {
                     )?;
                 }
             }
-            Scan::ProductTables { next, weights, .. } => {
+            Scan::ProductTables {
+                next,
+                weights,
+                plan,
+                ..
+            } => {
+                let scratch = RoundScratch::new(stream, plan, terms / 2)?;
                 let coefficients = upload(stream, weights.as_slice())?;
                 let (mut data, spare) = self.reserved(id, terms / 2)?;
                 // SAFETY: live bounds the row reads, weights has five
@@ -290,11 +314,11 @@ impl SpartanWorker {
                 }
                 let _ = self.tables.insert(
                     id,
-                    Workspace::Active(Tables {
+                    Tables {
                         data,
                         spare,
-                        pairs: terms / 2,
-                    }),
+                        scratch: Some(scratch),
+                    },
                 );
                 return Ok(Vec::new());
             }
@@ -318,24 +342,19 @@ impl SpartanWorker {
                 }
                 return download(stream, &out, high * 10);
             }
-            Scan::Round { bind, eq } => {
-                let Some(Workspace::Active(tables)) = self.tables.get_mut(&id) else {
+            Scan::Round { bind, .. } => {
+                let Some(Tables {
+                    data,
+                    spare,
+                    scratch: Some(scratch),
+                }) = self.tables.get_mut(&id)
+                else {
                     return Err(CudaError::Contract {
-                        operation: "Spartan tables",
+                        operation: "Spartan round",
                         violation: Violation::MissingAllocation,
                     });
                 };
-                let expected = terms << usize::from(bind.is_some());
-                if expected != tables.pairs {
-                    return Err(CudaError::Contract {
-                        operation: "Spartan bind",
-                        violation: Violation::LengthMismatch {
-                            from: tables.pairs,
-                            to: expected,
-                        },
-                    });
-                }
-                let weights = upload(stream, &eq.values)?;
+                let eq = scratch.next(terms, bind.is_some())?;
                 // SAFETY: the pair count check bounds the reads and each
                 // bind halves it, so spare fits 4*terms. The buffers are
                 // disjoint. Each block emits three partials.
@@ -343,44 +362,45 @@ impl SpartanWorker {
                     self.outer.outer_round.launch(
                         stream,
                         grid,
-                        &tables.data,
+                        data,
                         n,
                         u32::from(bind.is_some()),
                         bind.unwrap_or_default(),
-                        &mut tables.spare,
-                        &weights,
-                        eq.width as u32,
-                        &mut partials,
+                        spare,
+                        &scratch.weights,
+                        eq.log_width,
+                        eq.inner,
+                        eq.outer,
+                        &mut scratch.partials,
                     )?;
                 }
                 if bind.is_some() {
-                    std::mem::swap(&mut tables.data, &mut tables.spare);
-                    tables.pairs = terms;
+                    std::mem::swap(data, spare);
                 }
                 if terms <= HOST_PAIRS {
-                    let result = download(stream, &tables.data, 4 * terms)?;
+                    let result = download(stream, data, 4 * terms)?;
                     self.release(id);
                     return Ok(result);
                 }
+                reduce(&scratch.partials, &mut scratch.out)?;
+                return download(stream, &scratch.out, scratch.out.len());
             }
         }
         let mut out = Buffer::alloc(stream, columns)?;
-        // SAFETY: the launch above wrote blocks partials per column.
-        unsafe {
-            self.outer.outer_reduce.launch(
-                stream,
-                Grid::new(columns as u32, THREADS),
-                &partials,
-                blocks,
-                &mut out,
-            )?;
-        }
+        reduce(&partials, &mut out)?;
         if let Some(pairs) = reserve {
             // Grow the pool while the uni-skip runs. Both allocations were
             // admitted with the front and share the reduction's stream.
             let data = Buffer::alloc(stream, 4 * pairs)?;
             let spare = Buffer::alloc(stream, 2 * pairs)?;
-            let _ = self.tables.insert(id, Workspace::Reserved { data, spare });
+            let _ = self.tables.insert(
+                id,
+                Tables {
+                    data,
+                    spare,
+                    scratch: None,
+                },
+            );
         }
         download(stream, &out, columns)
     }

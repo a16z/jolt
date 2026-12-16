@@ -1,3 +1,5 @@
+use jolt_poly::GruenSplitEqPolynomial;
+
 use super::super::prefix_product::SpartanRound;
 use super::{
     take_carry, BundleStore, ConcreteSumcheckChallenges, JoltField, KernelError,
@@ -16,15 +18,18 @@ pub trait OuterScanner<F: JoltField>: Send + MaybeAllocative + 'static {
     fn uniskip(&self, cycle: &[F], stream: F) -> Result<[F; EXTENDED_NODE_COUNT], KernelError<F>>;
 
     /// Each coefficient is [A0, B0, A1, B1], constant wire first.
-    fn materialize(&self, coefficients: &[[F; 4]]) -> Result<(), KernelError<F>>;
+    fn materialize(
+        &self,
+        coefficients: &[[F; 4]],
+        eq: &GruenSplitEqPolynomial<F>,
+    ) -> Result<(), KernelError<F>>;
 
     /// Bind the preceding challenge if present, then reduce over pairs
     /// weighted by the tensor product of outer and inner.
     fn round(
         &self,
         bind: Option<F>,
-        inner: &[F],
-        outer: &[F],
+        pairs: usize,
     ) -> Result<SpartanRound<F>, SumcheckKernelError<F>>;
 
     /// Opening values at the cycle point in SPARTAN_OUTER_R1CS_INPUTS order.
@@ -86,7 +91,7 @@ impl OptimizedOuterRemainder {
             ]
         }))
         .collect::<Vec<_>>();
-        scanner.materialize(&coefficients)?;
+        scanner.materialize(&coefficients, &host.split_eq)?;
         Ok(Box::new(ScannedOuter { host, scanner }))
     }
 }

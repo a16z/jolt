@@ -181,8 +181,9 @@ extern "C" __global__ void outer_openings__##suffix(                            
 }                                                                                          \
 extern "C" __global__ void outer_round__##suffix(                                          \
     const F *tables, uint32_t pairs, uint32_t bind, F challenge, F *bound,                 \
-    const F *eq, uint32_t width, F *out) {                                                 \
-    jolt::round(tables, pairs, bind, challenge, bound, eq, width, out);                   \
+    const F *eq, uint32_t log_width, uint32_t inner, uint32_t outer, F *out) {             \
+    jolt::round(tables, pairs, bind, challenge, bound,                                     \
+                jolt::RoundEq<F>{eq + inner, eq + outer, log_width}, out);                  \
 }                                                                                          \
 extern "C" __global__ void outer_reduce__##suffix(                                         \
     const F *partials, uint32_t blocks, F *out) {                                          \

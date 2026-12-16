@@ -929,7 +929,7 @@ impl<F: JoltField> ProductRemainderKernel<F> {
             #[cfg(not(feature = "field-inline"))]
             if let Some(scanner) = scanner {
                 let eq = &self.split_eq;
-                match scanner.round(bind, eq.e_in_current(), eq.e_out_current())? {
+                match scanner.round(bind, eq.e_in_current_len() * eq.e_out_current_len())? {
                     SpartanRound::Endpoints {
                         zero,
                         infinity,
