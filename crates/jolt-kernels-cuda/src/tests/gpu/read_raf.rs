@@ -45,7 +45,11 @@ fn read_raf_matches_reference_across_partial_and_empty_shards() {
         .cycle()
         .take(live)
         .enumerate()
-        .map(|(i, kind)| instruction_row(kind, (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15), 16))
+        .map(|(i, kind)| {
+            let right = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            // Virtual shifts and rotations take a thermometer mask.
+            instruction_row(kind, right, -1i128 << 4)
+        })
         .collect();
         let witness = trace_backend(log_t, rows, Default::default());
         let tau: Vec<_> = (0..log_t)
