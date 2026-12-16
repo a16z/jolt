@@ -2,8 +2,8 @@
 //!
 //! Ported from Sagar Dhawan's `longfellow-jolt` guest. The credential is
 //! untrusted advice, so a zero-knowledge proof hides it; the issuer key, the
-//! session transcript, the current time, and the disclosed attribute digests
-//! are public inputs.
+//! session transcript, the current time, and the disclosed attributes (name
+//! space, identifier, and value) are public inputs.
 //!
 //! The statement checks, in order:
 //! 1. the issuer's ECDSA P-256 signature over the COSE_Sign1 structure that
@@ -12,8 +12,10 @@
 //! 3. the device's ECDSA P-256 signature over the COSE_Sign1 structure that
 //!    carries `DeviceAuthentication` for the session transcript;
 //! 4. the validity window `validFrom <= now <= validUntil`;
-//! 5. each disclosed attribute: its tagged `IssuerSignedItem` hashes to the
-//!    public digest, and that digest appears in the MSO's `valueDigests`.
+//! 5. each disclosed attribute: a hidden tagged `IssuerSignedItem` carries the
+//!    public identifier and value, and it hashes to the digest that the MSO's
+//!    `valueDigests` store under the item's `digestID` in the public name
+//!    space. The item's `digestID`, salt, and digest stay hidden.
 //!
 //! Like the original, the MSO parser matches byte patterns rather than
 //! decoding CBOR in full, so it fixes the layout of the test credential.
@@ -33,11 +35,14 @@ pub const NO_DEVICE_KEY: u32 = 3;
 pub const NOT_YET_VALID: u32 = 5;
 pub const EXPIRED: u32 = 6;
 pub const ATTRIBUTE_COUNT: u32 = 7;
-pub const ATTRIBUTE_DIGEST: u32 = 8;
+pub const ATTRIBUTE_MISMATCH: u32 = 8;
 pub const ATTRIBUTE_NOT_SIGNED: u32 = 9;
 pub const NO_VALIDITY: u32 = 10;
 
 const DOC_TYPE: &[u8] = b"org.iso.18013.5.1.mDL";
+
+/// Nesting bound for the CBOR value of a disclosed attribute.
+const MAX_VALUE_DEPTH: u32 = 8;
 
 /// `["Signature1", h'a10126', h'', bstr .size 2 ...]`: the COSE_Sign1
 /// Sig_structure prefix for ES256 with an MSO of 256 to 65535 bytes.
@@ -91,25 +96,26 @@ fn tagged_date(mso: &[u8], keyword: &[u8]) -> Option<[u8; 20]> {
     Some(date)
 }
 
-/// The 32-byte digests between `valueDigests` and `deviceKeyInfo`.
-fn value_digests(mso: &[u8]) -> Vec<[u8; 32]> {
-    let mut digests = Vec::new();
-    let Some(start) = find(mso, b"valueDigests", 0) else {
-        return digests;
+/// The digest that the MSO's `valueDigests`, a map
+/// `{ name space => { digestID => bstr .size 32 } }`, store under `digest_id`
+/// in `namespace`.
+fn signed_digest(mso: &[u8], namespace: &[u8], digest_id: u64) -> Option<[u8; 32]> {
+    let key = b"\x6CvalueDigests";
+    let mut map = Reader {
+        bytes: mso,
+        at: find(mso, key, 0)? + key.len(),
     };
-    let end = find(mso, b"deviceKeyInfo", start).unwrap_or(mso.len());
-    let mut i = start + 12;
-    while i + 34 <= end {
-        if mso[i] == 0x58 && mso[i + 1] == 0x20 {
-            let mut digest = [0u8; 32];
-            digest.copy_from_slice(&mso[i + 2..i + 34]);
-            digests.push(digest);
-            i += 34;
-        } else {
-            i += 1;
+    for _ in 0..map.expect(5)? {
+        let name = map.string(3)?;
+        for _ in 0..map.expect(5)? {
+            let id = map.expect(0)?;
+            let digest = map.string(2)?;
+            if name == namespace && id == digest_id {
+                return digest.try_into().ok();
+            }
         }
     }
-    digests
+    None
 }
 
 /// The COSE_Key coordinates `-2` (x) and `-3` (y) after `deviceKey`.
@@ -197,6 +203,106 @@ impl<'a> Reader<'a> {
     fn u32(&mut self) -> Option<usize> {
         Some(u32::from_le_bytes(self.array()?) as usize)
     }
+
+    /// The major type and argument of a CBOR item head. Indefinite lengths
+    /// are malformed.
+    fn head(&mut self) -> Option<(u8, u64)> {
+        let [first] = self.array()?;
+        let argument = match first & 0x1F {
+            short @ 0..=23 => u64::from(short),
+            24 => u64::from(u8::from_be_bytes(self.array()?)),
+            25 => u64::from(u16::from_be_bytes(self.array()?)),
+            26 => u64::from(u32::from_be_bytes(self.array()?)),
+            27 => u64::from_be_bytes(self.array()?),
+            _ => return None,
+        };
+        Some((first >> 5, argument))
+    }
+
+    /// The argument of a CBOR head of major type `major`.
+    fn expect(&mut self, major: u8) -> Option<u64> {
+        let (found, argument) = self.head()?;
+        (found == major).then_some(argument)
+    }
+
+    /// The content of a CBOR byte string (`major = 2`) or text string
+    /// (`major = 3`).
+    fn string(&mut self, major: u8) -> Option<&'a [u8]> {
+        let len = self.expect(major)?;
+        self.take(usize::try_from(len).ok()?)
+    }
+
+    /// Skips one CBOR item nested at most `depth` levels deep.
+    fn skip(&mut self, depth: u32) -> Option<()> {
+        let (major, argument) = self.head()?;
+        let children = match major {
+            2 | 3 => {
+                let _ = self.take(usize::try_from(argument).ok()?)?;
+                0
+            }
+            4 => argument,
+            5 => argument.checked_mul(2)?,
+            6 => 1,
+            _ => 0,
+        };
+        for _ in 0..children {
+            self.skip(depth.checked_sub(1)?)?;
+        }
+        Some(())
+    }
+}
+
+/// A disclosed attribute: its name space, its identifier, and the CBOR
+/// encoding of its value.
+struct Attribute<'a> {
+    namespace: &'a [u8],
+    identifier: &'a [u8],
+    value: &'a [u8],
+}
+
+impl Attribute<'_> {
+    /// The `digestID` of `item`, a tagged `IssuerSignedItem`
+    /// `#6.24(bstr .cbor { digestID, random, elementIdentifier, elementValue })`,
+    /// when the item carries this attribute's identifier and value. Fails with
+    /// [`MALFORMED`] or [`ATTRIBUTE_MISMATCH`].
+    fn digest_id(&self, item: &[u8]) -> Result<u64, u32> {
+        let mut tagged = Reader { bytes: item, at: 0 };
+        let parsed = (|| {
+            if tagged.head()? != (6, 24) {
+                return None;
+            }
+            let fields = tagged.string(2)?;
+            let mut map = Reader {
+                bytes: fields,
+                at: 0,
+            };
+            if tagged.at != item.len() || map.head()? != (5, 4) {
+                return None;
+            }
+            let (mut digest_id, mut random, mut identifier, mut value) = (None, None, None, None);
+            for _ in 0..4 {
+                match map.string(3)? {
+                    b"digestID" => digest_id = Some(map.expect(0)?),
+                    b"random" => random = Some(map.string(2)?),
+                    b"elementIdentifier" => identifier = Some(map.string(3)?),
+                    b"elementValue" => {
+                        let start = map.at;
+                        map.skip(MAX_VALUE_DEPTH)?;
+                        value = fields.get(start..map.at);
+                    }
+                    _ => return None,
+                }
+            }
+            // Four entries with four distinct keys: a repeated key leaves another absent.
+            let _ = random?;
+            (map.at == fields.len()).then_some((digest_id?, identifier?, value?))
+        })();
+        let (digest_id, identifier, value) = parsed.ok_or(MALFORMED)?;
+        if identifier != self.identifier || value != self.value {
+            return Err(ATTRIBUTE_MISMATCH);
+        }
+        Ok(digest_id)
+    }
 }
 
 /// Verifies an mDOC presentation and returns [`VALID`] or a failure code.
@@ -208,7 +314,7 @@ impl<'a> Reader<'a> {
 ///
 /// Public input:
 /// `[32: issuer x][32: issuer y][20: now][4: len][session transcript]`
-/// `[2: n][n × 32: disclosed digest]`
+/// `[2: n][n × ([2: len][name space][2: len][identifier][2: len][CBOR value])]`
 ///
 /// Lengths are little-endian.
 #[jolt::provable(
@@ -242,7 +348,17 @@ fn verify_mdoc(credential: UntrustedAdvice<Vec<u8>>, public_input: Vec<u8>) -> u
         let transcript_len = public.u32()?;
         let transcript = public.take(transcript_len)?;
         let disclosed = (0..public.u16()?)
-            .map(|_| public.array::<32>())
+            .map(|_| {
+                let mut field = || {
+                    let len = public.u16()?;
+                    public.take(len)
+                };
+                Some(Attribute {
+                    namespace: field()?,
+                    identifier: field()?,
+                    value: field()?,
+                })
+            })
             .collect::<Option<Vec<_>>>()?;
         Some((
             mso, issuer_sig, device_sig, items, issuer_key, now, transcript, disclosed,
@@ -303,13 +419,12 @@ fn verify_mdoc(credential: UntrustedAdvice<Vec<u8>>, public_input: Vec<u8>) -> u
     if items.len() != disclosed.len() {
         return ATTRIBUTE_COUNT;
     }
-    let signed = value_digests(mso);
-    for (item, expected) in items.iter().zip(&disclosed) {
-        let digest = sha256(item);
-        if digest != *expected {
-            return ATTRIBUTE_DIGEST;
-        }
-        if !signed.contains(&digest) {
+    for (item, attribute) in items.iter().zip(&disclosed) {
+        let digest_id = match attribute.digest_id(item) {
+            Ok(digest_id) => digest_id,
+            Err(code) => return code,
+        };
+        if signed_digest(mso, attribute.namespace, digest_id) != Some(sha256(item)) {
             return ATTRIBUTE_NOT_SIGNED;
         }
     }

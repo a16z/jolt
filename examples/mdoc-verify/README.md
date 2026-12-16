@@ -16,8 +16,9 @@ It follows the statement of Longfellow's mdoc circuit and ports Sagar Dhawan's
    `Sig_structure` that carries `DeviceAuthentication` for the session
    transcript.
 4. The public time `now` lies in the MSO's `validFrom`..`validUntil` window.
-5. Each disclosed `IssuerSignedItem` hashes to its public digest, and the MSO's
-   `valueDigests` contain that digest.
+5. For each disclosed attribute, a hidden `IssuerSignedItem` carries the public
+   identifier and value, and it hashes to the digest that the MSO's
+   `valueDigests` store under the item's `digestID` in the public name space.
 
 A bad signature or an off-curve key spoils the proof. A structural failure
 returns a nonzero code other than `1` (see the constants in
@@ -25,18 +26,20 @@ returns a nonzero code other than `1` (see the constants in
 
 The MSO parser matches byte patterns rather than decoding CBOR in full, as in
 the original guest, so it accepts the layout of the test credential and close
-variants of it.
+variants of it. It decodes `valueDigests` and each `IssuerSignedItem` as CBOR.
 
 ## Inputs
 
 The credential is untrusted advice, so a zero-knowledge proof hides it. The
-issuer key, the session transcript, the time, and the disclosed digests are
-public. All lengths are little-endian.
+issuer key, the session transcript, the time, and each disclosed attribute's
+name space, identifier, and value are public. An item's `digestID`, salt, and
+digest stay hidden, so two presentations of one credential share no public
+value beyond the attributes they disclose. All lengths are little-endian.
 
 | Input | Layout |
 |---|---|
 | Credential (advice) | `[4: mso_len][mso][32: issuer r][32: issuer s][32: device r][32: device s][2: n][n × ([4: len][tagged IssuerSignedItem])]` |
-| Public input | `[32: issuer x][32: issuer y][20: now][4: len][session transcript][2: n][n × 32: digest]` |
+| Public input | `[32: issuer x][32: issuer y][20: now][4: len][session transcript][2: n][n × ([2: len][name space][2: len][identifier][2: len][CBOR value])]` |
 
 Both arguments are `Vec<u8>` encoded with postcard, as for any Jolt guest.
 

@@ -40,7 +40,25 @@ const TRANSCRIPT: &str = concat!(
 const ISSUER_KEY: &str = "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721";
 const DEVICE_KEY: &str = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2";
 const NOW: &[u8; 20] = b"2024-06-01T00:00:00Z";
+const NAMESPACE: &[u8] = b"org.iso.18013.5.1";
+const IDENTIFIER: &[u8] = b"age_over_18";
+const CBOR_TRUE: u8 = 0xF5;
+const CBOR_FALSE: u8 = 0xF4;
+
+/// Result codes of the guest (`examples/mdoc-verify/guest/src/lib.rs`).
 const VALID: u32 = 1;
+const ATTRIBUTE_MISMATCH: u32 = 8;
+const ATTRIBUTE_NOT_SIGNED: u32 = 9;
+
+/// How a presentation of the `age_over_18 = true` credential is built.
+enum Presentation {
+    Valid,
+    /// The public input claims `age_over_18 = false`.
+    ClaimsFalse,
+    /// The issuer signs an MSO that stores the item's digest under `digestID`
+    /// 1 and digest 1 under `digestID` 0, while the item still names 0.
+    DigestUnderOtherId,
+}
 
 fn hex(text: &str) -> Vec<u8> {
     (0..text.len())
@@ -123,9 +141,9 @@ fn patch(mso: &mut [u8], marker: [u8; 3], value: &[u8; 32]) {
     mso[at..at + 32].copy_from_slice(value);
 }
 
-/// The credential (untrusted advice) and public input of a valid
-/// `age_over_18` presentation, in the guest's byte layouts.
-pub fn presentation() -> (Vec<u8>, Vec<u8>) {
+/// The credential (untrusted advice) and public input of a presentation, in
+/// the guest's byte layouts.
+fn presentation(kind: &Presentation) -> (Vec<u8>, Vec<u8>) {
     let (issuer, device) = (key(ISSUER_KEY), key(DEVICE_KEY));
     let (device_x, device_y) = public(&device);
     let mut mso = hex(MSO);
@@ -137,11 +155,17 @@ pub fn presentation() -> (Vec<u8>, Vec<u8>) {
     let untagged = hex(AGE_OVER_18);
     bstr_header(&mut item, untagged.len());
     item.extend_from_slice(&untagged);
-    let disclosed = sha256(&item);
-    assert!(
-        mso.windows(32).any(|w| w == disclosed),
-        "the item digest is digest 0 of the MSO"
-    );
+    let digest = sha256(&item);
+    let at = mso
+        .windows(32)
+        .position(|w| w == digest)
+        .expect("the item digest is digest 0 of the MSO");
+    if matches!(kind, Presentation::DigestUnderOtherId) {
+        // `0: bstr(32), 1: bstr(32)`: three header bytes separate the two digests.
+        assert_eq!(mso[at + 32..at + 35], [0x01, 0x58, 0x20], "digest 1 header");
+        let (first, second) = mso[at..at + 67].split_at_mut(35);
+        first[..32].swap_with_slice(second);
+    }
 
     let mut credential = (mso.len() as u32).to_le_bytes().to_vec();
     credential.extend_from_slice(&mso);
@@ -151,28 +175,51 @@ pub fn presentation() -> (Vec<u8>, Vec<u8>) {
     credential.extend_from_slice(&(item.len() as u32).to_le_bytes());
     credential.extend_from_slice(&item);
 
+    let value = match kind {
+        Presentation::ClaimsFalse => CBOR_FALSE,
+        Presentation::Valid | Presentation::DigestUnderOtherId => CBOR_TRUE,
+    };
     let (issuer_x, issuer_y) = public(&issuer);
     let mut public_input = [issuer_x, issuer_y].concat();
     public_input.extend_from_slice(NOW);
     public_input.extend_from_slice(&(transcript.len() as u32).to_le_bytes());
     public_input.extend_from_slice(&transcript);
     public_input.extend_from_slice(&1u16.to_le_bytes());
-    public_input.extend_from_slice(&disclosed);
+    for field in [NAMESPACE, IDENTIFIER, &[value]] {
+        public_input.extend_from_slice(&(field.len() as u16).to_le_bytes());
+        public_input.extend_from_slice(field);
+    }
     (credential, public_input)
 }
 
-/// Builds and traces the valid presentation. `max_padded_trace_length`
-/// matches the trace's own padded domain of `2^20` cycles.
-pub fn mdoc() -> PreparedGuest {
-    let (credential, public_input) = presentation();
+/// Builds and traces a presentation that the guest must answer with `output`.
+/// `max_padded_trace_length` matches the valid trace's own padded domain of
+/// `2^20` cycles.
+fn prepare(kind: &Presentation, output: u32) -> PreparedGuest {
+    let (credential, public_input) = presentation(kind);
     support::prepare(&GuestCase {
         func: Some("verify_mdoc"),
         stack_size: Some(1 << 16),
         max_untrusted_advice_size: Some(4096),
         inputs: postcard::to_stdvec(&public_input).expect("encode mdoc public input"),
         untrusted_advice: postcard::to_stdvec(&credential).expect("encode mdoc credential"),
-        expected_output: Some(postcard::to_stdvec(&VALID).expect("encode mdoc output")),
+        expected_output: Some(postcard::to_stdvec(&output).expect("encode mdoc output")),
         max_padded_trace_length: Some(1 << 20),
         ..GuestCase::new("mdoc-verify-guest")
     })
+}
+
+/// The valid presentation.
+pub fn mdoc() -> PreparedGuest {
+    prepare(&Presentation::Valid, VALID)
+}
+
+#[test]
+fn mdoc_rejects_a_value_the_signed_item_does_not_carry() {
+    let _ = prepare(&Presentation::ClaimsFalse, ATTRIBUTE_MISMATCH);
+}
+
+#[test]
+fn mdoc_rejects_a_digest_signed_under_another_digest_id() {
+    let _ = prepare(&Presentation::DigestUnderOtherId, ATTRIBUTE_NOT_SIGNED);
 }
