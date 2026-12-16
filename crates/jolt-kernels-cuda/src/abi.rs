@@ -1,4 +1,6 @@
 use jolt_cuda::{kernels, CudaField, DevicePtr, DevicePtrMut};
+use jolt_field::solinas::Prime128Offset6A23801F as Fp128;
+use jolt_field::Fr;
 
 kernels! {
     pub struct ClaimReductionKernels<F: CudaField> {
@@ -44,8 +46,9 @@ kernels! {
         /// One thread per cycle, one partial per extended node per block.
         /// eq holds five width-sized factors followed by cycles/width outer weights.
         fn outer_uniskip(rows: DevicePtr<u8>, live: u64, next_upc: u64, next_bits: u64, cycles: u32, eq: DevicePtr<F>, width: u32, out: DevicePtrMut<F>);
-        /// One thread per cycle, one partial per opening per block.
         /// eq holds two width-sized factors followed by cycles/width outer weights.
+        /// With one group, cover cycles with one thread each. Otherwise launch
+        /// cycles/width blocks per group. Emit one partial per block per wire in its group.
         fn outer_openings(rows: DevicePtr<u8>, live: u64, next_upc: u64, next_bits: u64, cycles: u32, eq: DevicePtr<F>, width: u32, out: DevicePtrMut<F>);
         /// Read 4*pairs entries, or 8*pairs if binding to a distinct 4*pairs
         /// buffer. One block partial per endpoint. eq holds width + pairs/width elements.
@@ -53,4 +56,14 @@ kernels! {
         /// One block per column summing blocks partials from column-major storage.
         fn outer_reduce(partials: DevicePtr<F>, blocks: u32, out: DevicePtrMut<F>);
     }
+}
+
+// BN254 benefits from amortizing reductions over an inner equality table.
+// The smaller Fp128 field is faster processing all wires in a single pass.
+impl OuterKernels<Fr> {
+    pub const OPENING_GROUPS: u32 = 6;
+}
+
+impl OuterKernels<Fp128> {
+    pub const OPENING_GROUPS: u32 = 1;
 }
