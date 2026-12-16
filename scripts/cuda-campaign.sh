@@ -22,13 +22,43 @@ trap cleanup EXIT
   echo "## CUDA campaign on sha2-chain"
   echo
   echo "- Candidate \`$candidate\`"
-  echo "- PR #1618 \`$baseline\` with jac_add and jac_double forced inline for sm_120"
+  echo "- PR #1618 \`$baseline\` with output-claim spans and jac_add and jac_double forced inline for sm_120"
   awk '/^model name/ { sub(/^[^:]*:[[:space:]]*/, ""); print "- CPU " $0; exit }' /proc/cpuinfo
   nvidia-smi --query-gpu=index,name,driver_version --format=csv,noheader | sed 's/^/- GPU /'
   nvcc --version | sed -n 's/^Cuda compilation tools, /- nvcc /p'
 } >"$out/report.md"
 git worktree add --detach "$scratch/candidate" "$candidate"
 git worktree add --detach "$scratch/baseline" "$baseline"
+git -C "$scratch/baseline" apply - <<'PATCH'
+--- a/crates/jolt-prover/src/driver.rs
++++ b/crates/jolt-prover/src/driver.rs
+@@ -387,10 +387,13 @@ macro_rules! __stage_member {
+     };
+-    (extract required $member:ident, $inputs:expr) => {
+-        $member.inner.output_claims(&$inputs.$member)?
++    (extract required $member:ident, $relation:ident, $inputs:expr) => {
++        ::tracing::info_span!(concat!(stringify!($relation), "::output_claims"))
++            .in_scope(|| $member.inner.output_claims(&$inputs.$member))?
+     };
+-    (extract optional $member:ident, $inputs:expr) => {
+-        $crate::driver::extract_optional(
+-            $member.as_mut().map(|__kernel| &mut *__kernel.inner),
+-            $inputs.$member.as_ref(),
+-        )?
++    (extract optional $member:ident, $relation:ident, $inputs:expr) => {
++        ::tracing::info_span!(concat!(stringify!($relation), "::output_claims")).in_scope(|| {
++            $crate::driver::extract_optional(
++                $member.as_mut().map(|__kernel| &mut *__kernel.inner),
++                $inputs.$member.as_ref(),
++            )
++        })?
+     };
+@@ -530,3 +533,3 @@ macro_rules! impl_stage_prover {
+                 let __output_claims = $output_claims {
+-                    $($member: $crate::driver::__stage_member!(extract $presence $member, inputs),)+
++                    $($member: $crate::driver::__stage_member!(extract $presence $member, $relation, inputs),)+
+                 };
+PATCH
 sed -i -E 's/__noinline__ void (jac_add|jac_double)\(/__forceinline__ void \1(/' \
   "$scratch/baseline/crates/jolt-kernels/src/cuda/kernels/msm.cu"
 
@@ -143,6 +173,8 @@ def sample(folder, side, count):
                            for k in summary["kernels"]):
                     raise ValueError(f"{folder} did not run {scanner} on {count} workers")
     for member in scanners:
+        if not member.endswith("Uniskip") and f"{member}::output_claims" not in spans:
+            raise ValueError(f"{folder} missing output claims for {member}")
         if elapsed[member] <= 0:
             raise ValueError(f"{folder} missing member {member}")
     elapsed["Spartan outer"] = elapsed["SpartanOuterUniskip"] + elapsed["OuterRemainder"]
