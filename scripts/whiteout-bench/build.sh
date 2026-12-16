@@ -6,7 +6,7 @@
 #          (Akita branch whiteout/salt-modes, cloned into $WB_OUT/akita-salt
 #          unless AKITA_SALT_DIR names a checkout)
 #   aerie  Aerie's Falcon aggregation benchmark (needs AERIE_DIR: a checkout of
-#          a16z/aerie at branch quang/whiteout-zk-tuning)
+#          a16z/aerie at branch whiteout/e2e)
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
 cd "$JOLT"
@@ -55,7 +55,7 @@ PY
 }
 
 build_aerie() {
-  : "${AERIE_DIR:?set AERIE_DIR to a checkout of a16z/aerie (branch quang/whiteout-zk-tuning)}"
+  : "${AERIE_DIR:?set AERIE_DIR to a checkout of a16z/aerie (branch whiteout/e2e)}"
   cp "$(cd "$AERIE_DIR" && cargo test --locked --release -p aerie-prover --lib --features pcs-bench \
     --no-run --message-format=json | exe_of)" "$BIN/aerie-bench"
   git -C "$AERIE_DIR" rev-parse HEAD > "$BIN/aerie.rev"

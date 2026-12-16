@@ -26,7 +26,7 @@ that regenerates it.
 | [a16z/jolt](https://github.com/a16z/jolt/tree/whiteout/e2e) | `whiteout/e2e` | `9e841d68b33` (Fibonacci); `f234ac87de2` (mDOC and salt) |
 | [LayerZero-Labs/akita](https://github.com/LayerZero-Labs/akita/tree/whiteout/e2e) | `whiteout/e2e` | `4005333a4` |
 | [LayerZero-Labs/akita](https://github.com/LayerZero-Labs/akita/tree/whiteout/salt-modes) | `whiteout/salt-modes` | `ffa781556` (salt comparison only) |
-| [a16z/aerie](https://github.com/a16z/aerie/tree/quang/whiteout-zk-tuning) | `quang/whiteout-zk-tuning` | `e5850ad` (with Whiteout); `8d1f42c` (without) |
+| [a16z/aerie](https://github.com/a16z/aerie/tree/whiteout/e2e) | `whiteout/e2e` | `e5850ad` (with Whiteout); `8d1f42c` (without) |
 | LaZer toolkit | | `51baa16` |
 
 Jolt pins Akita at `4005333a4`. Jolt's workspace patches the a16z/jolt crates
@@ -34,13 +34,12 @@ that Akita uses (jolt-algebra, jolt-field and others) to the copies in this
 repository. A Jolt build therefore uses Jolt's own arithmetic, whatever jolt
 revision Akita pins.
 
-Aerie's `quang/whiteout-zk-tuning` adds two commits to `8d1f42c`, the head
-of `quang/akita-zk-q64`. The first scales the bounds used by the rejection
-step of Aerie's masked projections to the batch size. The second opens
-Falcon-512 and Falcon-1024 aggregates at cut level 2 with residual ring
-dimension 256, which gave the smallest Falcon-512 aggregates in our sweep.
-Because both commits change only the zero-knowledge aggregate, the runs
-without Whiteout used `8d1f42c`.
+On Aerie's `whiteout/e2e`, two commits lead from `8d1f42c` to `e5850ad`. The
+first scales the bounds used by the rejection step of Aerie's masked
+projections to the batch size. The second opens Falcon-512 and Falcon-1024
+aggregates at cut level 2 with residual ring dimension 256, which gave the
+smallest Falcon-512 aggregates in our sweep. Because both commits change only
+the zero-knowledge aggregate, the runs without Whiteout used `8d1f42c`.
 
 Later commits on these branches add this directory, the matrix report, and a
 workaround for a compiler bug (see the next section). They do not change what
@@ -118,7 +117,7 @@ between runs.
 ## Aerie
 
 ```sh
-git clone -b quang/whiteout-zk-tuning https://github.com/a16z/aerie.git
+git clone -b whiteout/e2e https://github.com/a16z/aerie.git
 export AERIE_DIR=$PWD/aerie
 scripts/whiteout-bench/build.sh aerie
 scripts/whiteout-bench/run_aerie.sh

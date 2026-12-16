@@ -147,29 +147,25 @@ offload the root setup to level 1 from `2^22` cycles. The K256 catalog also
 includes synthetic opening rows down to `2^8` cycles. Jolt's Akita verifier
 requires at least `2^12` padded cycles, so those rows have no Jolt tail entry.
 
-On `macpro`, build the workspace CLI under the shared Cargo lock. Then collect the
+Build the workspace CLI. Then collect the
 Fibonacci and SHA-2 pad layouts and regenerate the bundle with the pinned Akita
 revision. The shape collector uses the workspace CLI to link each guest.
 
 ```sh
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
-/usr/bin/lockf -t 1800 /tmp/macpro-wo-cargo.lock env CARGO_BUILD_JOBS=12 PAGER=cat NEXTEST_NO_PAGER=1 \
-  cargo build --locked --profile ci -p jolt --bin jolt
-/usr/bin/lockf -t 1800 /tmp/macpro-wo-cargo.lock env CARGO_BUILD_JOBS=12 PAGER=cat NEXTEST_NO_PAGER=1 \
-  PATH="$CARGO_TARGET_DIR/ci:$PATH" JOLT_ZK_SCHEDULE_CASES="$CARGO_TARGET_DIR/akita-zk-shapes.json" \
+cargo build --locked --profile ci -p jolt --bin jolt
+PATH="$CARGO_TARGET_DIR/ci:$PATH" JOLT_ZK_SCHEDULE_CASES="$CARGO_TARGET_DIR/akita-zk-shapes.json" \
   JOLT_ZK_SCHEDULE_MAX_LOG_T=26 JOLT_ZK_SCHEDULE_CUTS=2,3 \
   cargo nextest run --locked --cargo-profile ci -p jolt-prover --features akita,zk,prover-fixtures \
     --test akita_zk_e2e --run-ignored ignored-only -E 'test(collect_zk_schedule_cases)'
-/usr/bin/lockf -t 1800 /tmp/macpro-wo-cargo.lock env CARGO_BUILD_JOBS=12 PAGER=cat NEXTEST_NO_PAGER=1 \
-  cargo build --locked --profile ci -p jolt-akita --features zk --bin gen_zk_schedules
+cargo build --locked --profile ci -p jolt-akita --features zk --bin gen_zk_schedules
 "$CARGO_TARGET_DIR/ci/gen_zk_schedules" "$CARGO_TARGET_DIR/akita-zk-shapes.json" crates/jolt-akita/schedules
 JOLT_ZK_OFFLOAD_TAIL=1 "$CARGO_TARGET_DIR/ci/gen_zk_schedules" "$CARGO_TARGET_DIR/akita-zk-shapes.json" crates/jolt-akita/schedules
 ```
 
 `JOLT_ZK_SCHEDULE_CUTS` lists the cut levels the collector plans from `2^14`
 cycles (default `2,3`). Each shape record names its cut level, and the
-generator plans every record it is given. Run the offline generator outside the Cargo lock. To generate a separate
-bundle, copy the Clear `.aks` files into the output directory first and point
+generator plans every record it is given. To generate a separate bundle, copy the Clear `.aks` files into the output directory first and point
 `JOLT_AKITA_SCHEDULE_DIR` at the completed bundle.
 
 ## Whiteout matrix report

@@ -6,7 +6,7 @@
 # Summarize with sum_aerie.py $WB_OUT/results/aerie.
 set -uo pipefail
 source "$(dirname "$0")/common.sh"
-: "${AERIE_DIR:?set AERIE_DIR to a checkout of a16z/aerie (branch quang/whiteout-zk-tuning)}"
+: "${AERIE_DIR:?set AERIE_DIR to a checkout of a16z/aerie (branch whiteout/e2e)}"
 R=$WB_OUT/results/aerie; mkdir -p "$R"; cd "$AERIE_DIR"
 if [ "$(uname)" = Darwin ]; then TIME=(/usr/bin/time -l); else TIME=(/usr/bin/time -v); fi
 for round in 0 1 2 3 4; do
