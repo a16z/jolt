@@ -18,7 +18,9 @@
 //! Run explicitly (needs the guest toolchain, like the byte-diff harness):
 //! `cargo nextest run -p jolt-prover --features profiling -E 'binary(profiling_smoke)'`
 //!
-//! `cargo nextest run -p jolt-prover --features profiling,cuda -E 'binary(profiling_smoke) & test(/gpu::/)'`
+//! The `gpu` module proves through the optimized backend with the CUDA overlay
+//! and also needs a CUDA device and toolkit. `scripts/cuda-e2e.sh` runs it,
+//! locally and in CI's Tesla T4 job.
 
 #![cfg(feature = "profiling")]
 #![expect(clippy::unwrap_used, clippy::expect_used)]

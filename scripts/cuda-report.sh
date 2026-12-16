@@ -95,7 +95,7 @@ done
 echo '```'
 
 echo
-echo "#### Strict end-to-end proofs"
+echo "#### End-to-end proofs"
 echo
 echo '```'
 if ! scripts/cuda-e2e.sh >"$log" 2>&1; then

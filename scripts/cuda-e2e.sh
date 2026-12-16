@@ -17,3 +17,8 @@ for features in cuda cuda,zk cuda,akita; do
     --features "prover-fixtures,$features" --run-ignored "$ignored" \
     -E "test(=matrix::gpu::$test_name)" --no-tests fail
 done
+if [[ -z "$*" ]]; then
+  echo "Profiler GPU tests"
+  cargo nextest run --locked -p jolt-prover --cargo-quiet --test profiling_smoke \
+    --features "profiling,cuda" -E 'test(/^gpu::/)' --no-tests fail
+fi

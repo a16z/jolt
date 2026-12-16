@@ -40,10 +40,12 @@ The end-to-end script builds the checkout's Jolt CLI and needs the guest
 toolchain. It proves the same 4,096-row guest with the optimized CPU
 backend and Strict CUDA. It compares proof bytes in Dory clear and Akita,
 verifies Dory ZK proofs, and checks which kernel served every batch member.
-The default run uses one GPU with one worker and then two workers. Use
-`--two-devices` for one worker on each of GPUs 0 and 1.
+The default run uses one GPU with one worker and then two workers, then
+runs the profiler's GPU tests: one admitted run and one capacity decline.
+Use `--two-devices` for one worker on each of GPUs 0 and 1. Neither mode
+runs the Strict CUDA proofs in field-inline builds; CI only lints those.
 
-The report runs the single-card matrix, GPU tests and Compute Sanitizer.
+The report runs the script's default mode, the GPU tests and Compute Sanitizer.
 The campaign runs the two-card matrix on the candidate before timing,
 and saves its output in `strict-e2e.log`. It needs two idle RTX
 5090s and the guest toolchain. Use CUDA 13.1 for this comparison. With
