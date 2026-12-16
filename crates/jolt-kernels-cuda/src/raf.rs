@@ -4,7 +4,7 @@ use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Module, V
 use jolt_field::Zero;
 use jolt_kernels::__device::RamRafScanner;
 use jolt_kernels::{KernelError, ProofSession, ProverInputs};
-use jolt_poly::TensorEqTable;
+use jolt_poly::{EqPolynomial, TensorEqTable};
 use jolt_riscv::JoltTraceRow;
 use jolt_verifier::stages::stage2::ram_raf_evaluation::RamRafEvaluation;
 use jolt_witness::JoltWitnessPlane;
@@ -18,6 +18,11 @@ use crate::Scalar;
 
 pub(crate) struct Raf;
 type Relation = RamRafEvaluation<Scalar>;
+
+// Two equally sized low factors leave the high factor shardable.
+fn low_bits(log_t: usize, local: usize) -> usize {
+    ((log_t + 1) / 3).min(local.ilog2() as usize / 2)
+}
 
 fn sum_slots(words: usize) -> usize {
     words * (2 * size_of::<<Scalar as AbiType>::Device>() / size_of::<u64>()) + 1
@@ -44,7 +49,8 @@ impl DeviceKernel<Relation> for Raf {
             return Err(Decline::UnsupportedShape("RAM RAF grid does not fit"));
         }
         let words = 1usize << log_k;
-        let fields = cycles / outer + outer / cx.workers + words + 1;
+        let width = 1usize << low_bits(log_t, local);
+        let fields = 2 * width + local / (width * width) + words + 1;
         cx.trace(
             fields * size_of::<<Scalar as AbiType>::Device>() + sum_slots(words) * size_of::<u64>(),
         )
@@ -83,11 +89,20 @@ pub(crate) struct RafRequest {
 
 impl RamRafScanner<Scalar> for CudaRafScanner {
     fn fold(self, tau_low: &[Scalar], words: usize) -> Result<Vec<Scalar>, KernelError<Scalar>> {
-        let eq = TensorEqTable::new(tau_low);
         let workers = self.trace.workers();
-        let height = eq.e_out().len() / workers;
-        let requests = eq.e_out().chunks_exact(height).map(|outer| RafRequest {
-            weights: eq.e_in().iter().chain(outer).copied().collect(),
+        let bits = low_bits(tau_low.len(), self.trace.cycles / workers);
+        let (high, low) = tau_low.split_at(tau_low.len() - 2 * bits);
+        let outer = EqPolynomial::<Scalar>::evals(high, None);
+        let eq = TensorEqTable::new(low);
+        let height = outer.len() / workers;
+        let requests = outer.chunks_exact(height).map(|shard| RafRequest {
+            weights: eq
+                .e_in()
+                .iter()
+                .chain(eq.e_out())
+                .chain(shard)
+                .copied()
+                .collect(),
             width: eq.e_in().len(),
             words,
             lowest: self.lowest,
@@ -142,9 +157,9 @@ impl RafKernels<Scalar> {
         } = request;
         let stream = context.stream(Lane::Compute);
         let live = rows.len() / size_of::<JoltTraceRow>();
-        let width = dimension(width)?;
         if !width.is_power_of_two()
-            || weights.len() < width as usize + live.div_ceil(width as usize)
+            || width.ilog2() >= 16
+            || weights.len() < 2 * width + live.div_ceil(width * width)
         {
             return Err(CudaError::Contract {
                 operation: "RAM RAF equality weights",
@@ -157,7 +172,7 @@ impl RafKernels<Scalar> {
         let eq = upload(stream, &weights)?;
         let mut sums = DeviceBuffer::alloc(stream, sum_slots(words))?;
         let mut out = Buffer::alloc(stream, words + 1)?;
-        // SAFETY: live covers complete rows with both factors present. Every
+        // SAFETY: live covers complete rows with all factors present. Every
         // bucket and the trailing status slot are cleared before scattering.
         unsafe {
             self.raf_clear.launch(stream, grid, n, &mut sums)?;

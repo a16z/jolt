@@ -91,11 +91,11 @@ pub mod __device {
     pub use crate::optimized::precommitted_reduction::InitialValue;
     pub use crate::optimized::prefix_product::SpartanRound;
     pub use crate::optimized::ram_output_check::{RamOutputColumns, RamOutputScanner};
+    pub use crate::optimized::ram_ra_claim_reduction::{ram_ra_prefix_vars, RamRaScanner};
     pub use crate::optimized::ram_raf_evaluation::RamRafScanner;
     pub use crate::optimized::ram_read_write::device::{
         DeviceRamReadWrite, RamAddressBind, RamReadWriteScanner,
     };
-    pub use crate::optimized::ram_val_check::device::{RamValScanner, RamValStep};
     pub use crate::optimized::registers_claim_reduction::{
         CpuRegistersScanner, OptimizedRegistersClaimReduction,
     };
@@ -116,4 +116,5 @@ pub mod __device {
     pub use crate::optimized::spartan_shift::{
         CpuShiftScanner, OptimizedSpartanShift, ShiftScanner,
     };
+    pub use crate::optimized::value_scan::{ValueScanner, ValueStep};
 }

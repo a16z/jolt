@@ -253,6 +253,7 @@ mod gpu {
     #[cfg(not(feature = "field-inline"))]
     mod product;
     mod raf;
+    mod ram_ra;
     mod ram_rw;
     mod ram_val;
     mod read_raf;

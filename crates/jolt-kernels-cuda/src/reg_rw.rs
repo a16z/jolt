@@ -331,6 +331,13 @@ impl RegWorker {
         let _ = self.destinations.remove(&id);
     }
 
+    pub(crate) fn take_destinations(&mut self, id: u64) -> Result<DeviceBuffer<u8>, CudaError> {
+        self.destinations.remove(&id).ok_or(CudaError::Contract {
+            operation: "register destinations",
+            violation: Violation::MissingAllocation,
+        })
+    }
+
     #[expect(unsafe_code, reason = "typed register index extraction")]
     pub(crate) fn handle(
         &mut self,
@@ -342,10 +349,7 @@ impl RegWorker {
         let stream = context.stream(Lane::Compute);
         match request {
             RegRequest::Download => {
-                let dest = self.destinations.remove(&id).ok_or(CudaError::Contract {
-                    operation: "register destinations",
-                    violation: Violation::MissingAllocation,
-                })?;
+                let dest = self.take_destinations(id)?;
                 let mut indices = vec![0; dest.len()];
                 dest.copy_out(stream, 0, &mut indices)?;
                 Ok(RegReply::Indices(indices))

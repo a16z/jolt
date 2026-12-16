@@ -13,12 +13,14 @@ use crate::prefix::dimension;
 use crate::ram::RamFinal;
 use crate::resident::{ResidentTrace, Runtime};
 use crate::rounds::{
-    download, round_error, upload, Buffer, RoundPlan, RoundScratch, HOST_PAIRS, TERMS, THREADS,
+    download, round_error, upload, Buffer, RoundPlan, RoundScratch, TERMS, THREADS,
 };
 use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext, TraceUse};
 use crate::Scalar;
 
 type Relation = RamOutputCheck<Scalar>;
+// The host samples only the active IO mask after gathering.
+const HOST_PAIRS: usize = 512;
 const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/output.fatbin"));
 
 pub(crate) struct Output;
@@ -71,14 +73,17 @@ impl DeviceKernel<Relation> for Output {
         let trace = ResidentTrace::acquire(runtime, session, plan)?;
         OptimizedBackend::ram_output_with_scanner(session, witness, inputs, |columns| {
             let request = OutputRequest::tables(columns).map_err(device_error)?;
-            let _ = trace.output(request).map_err(device_error)?;
-            Ok(CudaOutputScanner(trace))
+            let first = trace.output(request).map_err(device_error)?;
+            Ok(CudaOutputScanner { trace, first })
         })
     }
 }
 
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-pub(crate) struct CudaOutputScanner(Arc<ResidentTrace>);
+pub(crate) struct CudaOutputScanner {
+    trace: Arc<ResidentTrace>,
+    first: Vec<Scalar>,
+}
 
 pub(crate) enum OutputRequest {
     Tables {
@@ -90,13 +95,13 @@ pub(crate) enum OutputRequest {
     },
     Round {
         pairs: usize,
-        bind: Option<Scalar>,
+        bind: Scalar,
     },
 }
 
 impl OutputRequest {
     fn tables(columns: RamOutputColumns<'_, Scalar>) -> Result<Self, CudaError> {
-        let plan = RoundPlan::shards(columns.gruen, 1)?
+        let plan = RoundPlan::through(columns.gruen, 1, HOST_PAIRS)?
             .pop()
             .ok_or(CudaError::Contract {
                 operation: "RAM output equality tables",
@@ -114,14 +119,17 @@ impl OutputRequest {
 
 impl RamOutputScanner<Scalar> for CudaOutputScanner {
     fn round(
-        &self,
+        &mut self,
         bind: Option<Scalar>,
         pairs: usize,
     ) -> Result<SpartanRound<Scalar>, SumcheckKernelError<Scalar>> {
-        let values = self
-            .0
-            .output(OutputRequest::Round { pairs, bind })
-            .map_err(round_error)?;
+        let values = match bind {
+            Some(bind) => self
+                .trace
+                .output(OutputRequest::Round { pairs, bind })
+                .map_err(round_error)?,
+            None => std::mem::take(&mut self.first),
+        };
         if pairs <= HOST_PAIRS {
             if values.len() != 4 * pairs {
                 return Err(SumcheckKernelError::InvariantViolation {
@@ -212,6 +220,9 @@ impl OutputWorker {
                         )
                     }
                 })?;
+                if len / 2 <= HOST_PAIRS {
+                    return download(stream, &data, 2 * len);
+                }
                 let _ = self.tables.insert(
                     id,
                     Tables {
@@ -220,9 +231,9 @@ impl OutputWorker {
                         scratch: RoundScratch::new(stream, plan, len / 2)?,
                     },
                 );
-                return Ok(Vec::new());
+                (len / 2, None)
             }
-            OutputRequest::Round { pairs, bind } => (pairs, bind),
+            OutputRequest::Round { pairs, bind } => (pairs, Some(bind)),
         };
         let tables = self.tables.get_mut(&id).ok_or(CudaError::Contract {
             operation: "RAM output round",

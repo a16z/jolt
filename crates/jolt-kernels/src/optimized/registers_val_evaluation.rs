@@ -58,6 +58,7 @@ use super::support::{
     map_reduce_chunks, pin_derived_term, scan_chunk_size, BundleAccess, BundleStore, RoundProgress,
     SplitLt,
 };
+use super::value_scan::{ValueScanner, ValueTail};
 use crate::{
     KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
 };
@@ -180,6 +181,48 @@ impl OptimizedRegistersValEvaluation {
     }
 }
 
+fn evaluation_point<'a, F: JoltField>(
+    inputs: &ProverInputs<'a, F, RegistersValEvaluation<F>>,
+) -> Result<(&'a [F], &'a [F]), KernelError<F>> {
+    let log_t = inputs.relation.trace_dimensions().log_t();
+    if log_t == 0 {
+        return Err(KernelError::Unsupported {
+            reason: "optimized registers val-evaluation requires at least one cycle round",
+        });
+    }
+    if log_t >= usize::BITS as usize {
+        return Err(KernelError::InvariantViolation {
+            reason: "register cycle domain overflows",
+        });
+    }
+    let registers_val_point: &'a [F] = &inputs.points.registers_val;
+    if registers_val_point.len() != REGISTER_ADDRESS_BITS + log_t {
+        return Err(KernelError::InvariantViolation {
+            reason: "registers value-evaluation input point has the wrong variable count",
+        });
+    }
+    Ok(registers_val_point.split_at(REGISTER_ADDRESS_BITS))
+}
+
+fn cycle_count<F: JoltField>(
+    witness: &dyn JoltWitnessPlane<F>,
+    log_t: usize,
+) -> Result<usize, KernelError<F>> {
+    let cycles = 1usize << log_t;
+
+    let rows = witness
+        .shape(rd_inc_val_evaluation().polynomial_id())?
+        .rows();
+    if rows != cycles {
+        return Err(KernelError::TableSizeMismatch {
+            table: format!("{:?}", rd_inc_val_evaluation()),
+            expected: cycles,
+            got: rows,
+        });
+    }
+    Ok(cycles)
+}
+
 impl<F: JoltField> PrepareKernel<F, RegistersValEvaluation<F>> for OptimizedRegistersValEvaluation {
     fn prepare(
         &self,
@@ -188,31 +231,9 @@ impl<F: JoltField> PrepareKernel<F, RegistersValEvaluation<F>> for OptimizedRegi
         inputs: ProverInputs<'_, F, RegistersValEvaluation<F>>,
     ) -> Result<Box<dyn SumcheckKernel<F, Relation = RegistersValEvaluation<F>>>, KernelError<F>>
     {
-        let log_t = inputs.relation.trace_dimensions().log_t();
-        if log_t == 0 {
-            return Err(KernelError::Unsupported {
-                reason: "optimized registers val-evaluation requires at least one cycle round",
-            });
-        }
-        let registers_val_point: &[F] = &inputs.points.registers_val;
-        if registers_val_point.len() != REGISTER_ADDRESS_BITS + log_t {
-            return Err(KernelError::InvariantViolation {
-                reason: "registers value-evaluation input point has the wrong variable count",
-            });
-        }
-        let (r_address, r_cycle) = registers_val_point.split_at(REGISTER_ADDRESS_BITS);
-        let cycles = 1usize << log_t;
-
-        let rows = witness
-            .shape(rd_inc_val_evaluation().polynomial_id())?
-            .rows();
-        if rows != cycles {
-            return Err(KernelError::TableSizeMismatch {
-                table: format!("{:?}", rd_inc_val_evaluation()),
-                expected: cycles,
-                got: rows,
-            });
-        }
+        let (r_address, r_cycle) = evaluation_point(&inputs)?;
+        let log_t = r_cycle.len();
+        let cycles = cycle_count(witness, log_t)?;
         let store: BundleStore<RdIncRow> = BundleStore::resolve(witness, cycles)?;
         let prefix_len = store.access().constant_suffix_start(cycles)?;
         let tail = if prefix_len < cycles {
@@ -507,7 +528,7 @@ enum EvalState<F: JoltField> {
 }
 
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-struct ValEvaluationKernel<F: JoltField> {
+pub(super) struct ValEvaluationKernel<F: JoltField> {
     progress: RoundProgress,
     state: EvalState<F>,
     lt: SplitLt<F>,
@@ -1530,7 +1551,56 @@ fn bind_rows_to_dense<F: JoltField>(
     (0..bound_len).map(bind_entry).collect()
 }
 
+impl<F: JoltField> ValueTail<F> for ValEvaluationKernel<F> {
+    fn progress(&self) -> &RoundProgress {
+        &self.progress
+    }
+
+    fn from_columns(
+        progress: RoundProgress,
+        inc: Vec<F>,
+        ra: Vec<F>,
+        lt: SplitLt<F>,
+    ) -> (Self, [F; 3]) {
+        let pairs: Vec<_> = inc
+            .into_iter()
+            .zip(ra)
+            .map(|(inc, wa)| RegPair { inc, wa })
+            .collect();
+        let inc_tail = F::zero();
+        let evals = dense_message_evals(&pairs, inc_tail, &lt);
+        let state = EvalState::Dense {
+            pairs,
+            scratch: Vec::new(),
+            inc_tail,
+        };
+        (
+            Self {
+                progress,
+                state,
+                lt,
+            },
+            evals,
+        )
+    }
+}
+
 impl<F: JoltField> ValEvaluationKernel<F> {
+    pub(super) fn scan(
+        scanner: impl ValueScanner<F>,
+        session: &mut ProofSession,
+        witness: &dyn JoltWitnessPlane<F>,
+        inputs: ProverInputs<'_, F, RegistersValEvaluation<F>>,
+    ) -> Result<Box<dyn SumcheckKernel<F, Relation = RegistersValEvaluation<F>>>, KernelError<F>>
+    {
+        let (address, cycle) = evaluation_point(&inputs)?;
+        let _ = cycle_count(witness, cycle.len())?;
+        let kernel = Self::start(scanner, address, cycle, F::zero())?;
+        let _ = session.take::<SharedRdIndices>();
+        let _ = session.take::<Box<dyn RegisterDestinations<F>>>();
+        Ok(kernel)
+    }
+
     fn bind_only(&mut self, challenge: F) -> Result<(), SumcheckError<F>> {
         let state = mem::replace(&mut self.state, EvalState::Failed);
         match state {

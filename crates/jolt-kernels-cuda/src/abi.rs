@@ -21,6 +21,17 @@ kernels! {
         /// eq holds width weights, width is below 2^31 (up to two scalar
         /// products per row), and out holds five elements per block.
         fn instruction_fold(rows: DevicePtr<u8>, live: u64, eq: DevicePtr<F>, width: u32, radix: F, out: DevicePtrMut<F>);
+        /// Cover tiles * 2^log_width threads. The two address factors of
+        /// lengths 2^log_addr and words/2^log_addr precede three suffix
+        /// tables of height tiles*tile_rows. Width and height are at most
+        /// 2^16. Live counts complete rows and fits their product.
+        /// Words is a power of two <= 2^31. Write one packed map entry per
+        /// live row and four partials per thread, including the error count.
+        fn ram_ra_q(rows: DevicePtr<u8>, live: u64, lowest: u64, words: u32, log_addr: u32, eq: DevicePtr<F>, log_width: u32, tiles: u32, tile_rows: u32, mapped: DevicePtrMut<u32>, partials: DevicePtrMut<F>);
+        /// One whole-warp block per high index. Read the live map entries
+        /// and the same address factors produced for ram_ra_q, plus width
+        /// prefix weights. Write one output per block.
+        fn ram_ra_fold(mapped: DevicePtr<u32>, live: u64, eq: DevicePtr<F>, log_addr: u32, prefix: DevicePtr<F>, width: u32, out: DevicePtrMut<F>);
     }
 }
 
@@ -176,9 +187,9 @@ kernels! {
         /// Cover words buckets. sums holds two u64 slots per field limb per
         /// bucket and one trailing u64 invalid-address flag.
         fn raf_clear(words: u32, sums: DevicePtrMut<u64>);
-        /// Cover live complete rows. log_width < 32. eq holds 2^log_width
-        /// inner weights, then one outer weight per group of 2^log_width
-        /// rows, including a partial group. sums was cleared by raf_clear.
+        /// Cover live complete rows. log_width < 16. For W = 2^log_width,
+        /// eq holds W low, W middle and ceil(live/W²) high weights.
+        /// sums was cleared by raf_clear.
         fn raf_scatter(rows: DevicePtr<u8>, live: u32, lowest: u64, words: u32, eq: DevicePtr<F>, log_width: u32, sums: DevicePtrMut<u64>);
         /// Cover words buckets in raf_scatter's sums. out receives one
         /// field element per bucket and the invalid-address flag.
@@ -198,7 +209,7 @@ kernels! {
 }
 
 kernels! {
-    pub struct RamValKernels<F: CudaField> {
+    pub struct ValueKernels<F: CudaField> {
         /// Read log_t cycle coordinates at weights[offset..]. Cover
         /// the shard first..first+high and 2^log_low low indices. Write
         /// 2*high + 2^log_low fields. Both axis shifts are below 32.
@@ -221,6 +232,13 @@ kernels! {
         /// per bound row. If gather is nonzero cover that many rows including
         /// padding and emit three fields each; otherwise three partials per block.
         fn val_first(rows: DevicePtr<u8>, live: u32, lowest: u64, words: u32, address: DevicePtr<F>, log_width: u32, lt: DevicePtr<F>, high: u32, log_low: u32, stride: u32, r: F, gather: u32, dst: DevicePtrMut<F>, out: DevicePtrMut<F>);
+        /// As val_native, with a direct address table of words fields.
+        /// rd is either null (decode integer operands from rows), or a
+        /// validated destination byte per live row, 255 for no write.
+        fn val_reg_native(rows: DevicePtr<u8>, live: u32, rd: DevicePtr<u8>, words: u32, address: DevicePtr<F>, lt: DevicePtr<F>, high: u32, log_low: u32, out: DevicePtrMut<F>);
+        /// Same inputs as val_reg_native, with the grid, LT layout and
+        /// disjoint outputs of val_first.
+        fn val_reg_first(rows: DevicePtr<u8>, live: u32, rd: DevicePtr<u8>, words: u32, address: DevicePtr<F>, lt: DevicePtr<F>, high: u32, log_low: u32, stride: u32, r: F, gather: u32, dst: DevicePtrMut<F>, out: DevicePtrMut<F>);
         /// As val_first, reading two fields per live row from a distinct source.
         fn val_bind(src: DevicePtr<F>, live: u32, lt: DevicePtr<F>, high: u32, log_low: u32, stride: u32, r: F, gather: u32, dst: DevicePtrMut<F>, out: DevicePtrMut<F>);
         /// One block of whole warps per result, reducing blocks partials each.

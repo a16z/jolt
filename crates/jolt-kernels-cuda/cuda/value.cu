@@ -1,4 +1,4 @@
-#include "ram_val.cuh"
+#include "value.cuh"
 #include "jolt/ram.cuh"
 #include "jolt/rounds.cuh"
 
@@ -13,7 +13,12 @@ struct Row {
 };
 
 template<class F>
-struct Trace {
+__device__ F increment(uint64_t before, uint64_t after) {
+    return before <= after ? F::from_u64(after-before) : -F::from_u64(before-after);
+}
+
+template<class F>
+struct RamTrace {
     const uint8_t *rows;
     unsigned live;
     uint64_t lowest;
@@ -33,11 +38,30 @@ struct Trace {
             row.ra = address[access.word & (width-1)] * address[width + (access.word >> log_width)];
         }
         // RamInc is defined on stores even when their address is unmapped.
-        if (raw.store()) {
-            const uint64_t a = raw.ram_read_value(), b = raw.ram_write_value();
-            row.inc = a <= b ? F::from_u64(b-a) : -F::from_u64(a-b);
-        }
+        if (raw.store()) row.inc = increment<F>(raw.ram_read_value(), raw.ram_write_value());
         return row;
+    }
+};
+
+template<class F>
+struct RegisterTrace {
+    const uint8_t *rows;
+    unsigned live;
+    const uint8_t *destinations;
+    unsigned words;
+    const F *address;
+    bool invalid{};
+
+    __device__ Row<F> read(uint64_t i) {
+        if (i >= live) return {};
+        const auto &raw = reinterpret_cast<const jolt::TraceRow *>(rows)[i];
+        const unsigned id = destinations ? destinations[i] : raw.rd_index();
+        if (id == (destinations ? UINT8_MAX : UINT32_MAX)) return {};
+        if (id >= words) {
+            invalid = true;
+            return {};
+        }
+        return {increment<F>(raw.rd_pre_value(), raw.rd_write_value()), address[id]};
     }
 };
 
@@ -129,8 +153,8 @@ __device__ void samples(uint64_t i, Row<F> a, Row<F> b, Lt<F> lt, F *out) {
     jolt::partial(s3, 2, out);
 }
 
-template<class F>
-__device__ void native(Trace<F> src, Lt<F> lt, F *out) {
+template<class F, class Source>
+__device__ void native(Source src, Lt<F> lt, F *out) {
     const uint64_t i = 2ull * (blockIdx.x * blockDim.x + threadIdx.x);
     const auto a = src.read(i);
     const auto b = src.read(i+1);
@@ -161,7 +185,7 @@ __device__ void bind(Source src, Lt<F> lt, F r, unsigned gather, F *dst, F *out)
 }
 }
 
-#define RAM_VAL(F, suffix)                                                                    \
+#define VALUE(F, suffix)                                                                      \
 extern "C" __global__ void val_lt__##suffix(                                                  \
     const F *weights, unsigned offset, unsigned log_t, unsigned first,                        \
     unsigned high, unsigned log_low, F gamma, F *table) {                                     \
@@ -175,13 +199,27 @@ extern "C" __global__ void val_lt_bind__##suffix(                               
 extern "C" __global__ void val_native__##suffix(                                              \
     const uint8_t *rows, unsigned live, uint64_t lowest, unsigned words,                      \
     const F *address, unsigned width, const F *lt, unsigned high, unsigned low, F *out) {     \
-    val::native<F>({rows, live, lowest, words, address, width}, {lt, high, low, 1}, out);     \
+    val::native<F>(val::RamTrace<F>{rows, live, lowest, words, address, width},               \
+                   {lt, high, low, 1}, out);                                                  \
 }                                                                                             \
 extern "C" __global__ void val_first__##suffix(                                               \
     const uint8_t *rows, unsigned live, uint64_t lowest, unsigned words,                      \
     const F *address, unsigned width, const F *lt, unsigned high, unsigned low,               \
     unsigned stride, F r, unsigned gather, F *dst, F *out) {                                  \
-    val::bind(val::Trace<F>{rows, live, lowest, words, address, width},                       \
+    val::bind(val::RamTrace<F>{rows, live, lowest, words, address, width},                    \
+              val::Lt<F>{lt, high, low, stride}, r, gather, dst, out);                        \
+}                                                                                             \
+extern "C" __global__ void val_reg_native__##suffix(                                          \
+    const uint8_t *rows, unsigned live, const uint8_t *rd, unsigned words,                    \
+    const F *address, const F *lt, unsigned high, unsigned low, F *out) {                     \
+    val::native<F>(val::RegisterTrace<F>{rows, live, rd, words, address},                     \
+                   {lt, high, low, 1}, out);                                                  \
+}                                                                                             \
+extern "C" __global__ void val_reg_first__##suffix(                                           \
+    const uint8_t *rows, unsigned live, const uint8_t *rd, unsigned words,                    \
+    const F *address, const F *lt, unsigned high, unsigned low, unsigned stride,              \
+    F r, unsigned gather, F *dst, F *out) {                                                   \
+    val::bind(val::RegisterTrace<F>{rows, live, rd, words, address},                          \
               val::Lt<F>{lt, high, low, stride}, r, gather, dst, out);                        \
 }                                                                                             \
 extern "C" __global__ void val_bind__##suffix(                                                \
@@ -194,5 +232,5 @@ extern "C" __global__ void val_reduce__##suffix(                                
     jolt::reduce(partials, blocks, out);                                                      \
 }
 
-RAM_VAL(jolt::Bn254Fr, bn254_fr)
-RAM_VAL(jolt::Fp128, fp128)
+VALUE(jolt::Bn254Fr, bn254_fr)
+VALUE(jolt::Fp128, fp128)

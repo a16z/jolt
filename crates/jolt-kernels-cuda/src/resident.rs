@@ -20,14 +20,15 @@ use crate::lookup::LookupWorker;
 use crate::output::{OutputRequest, OutputWorker};
 use crate::raf::RafRequest;
 use crate::ram::RamFinal;
+use crate::ram_ra::{RaRequest, RaWorker};
 use crate::ram_rw::{RamRequest, RamWorker, ShardRow};
-use crate::ram_val::{ValRequest, ValWorker};
 use crate::read_raf::{ReadRafRequest, ReadRafWorker};
 use crate::reg_rw::{RegReply, RegRequest, RegWorker};
 use crate::shift::Scan as ShiftScan;
 use crate::slot::{device_error, Plan, TraceUse};
 #[cfg(not(feature = "field-inline"))]
 use crate::spartan::{Scan as SpartanScan, SpartanWorker};
+use crate::value::{ValRequest, ValWorker};
 use crate::Scalar;
 
 pub(crate) struct Runtime {
@@ -70,8 +71,9 @@ impl ServiceFactory for Factory {
             lookup: LookupWorker::load(context)?,
             read_raf: ReadRafWorker::load(context)?,
             reg_rw: RegWorker::load(context)?,
+            ram_ra: RaWorker::default(),
             ram_rw: RamWorker::load(context)?,
-            ram_val: ValWorker::load(context)?,
+            value: ValWorker::load(context)?,
             output: OutputWorker::load(context)?,
             final_ram: RamFinal::default(),
             raf: RafKernels::load(context)?,
@@ -91,8 +93,9 @@ struct Worker {
     lookup: LookupWorker,
     read_raf: ReadRafWorker,
     reg_rw: RegWorker,
+    ram_ra: RaWorker,
     ram_rw: RamWorker,
-    ram_val: ValWorker,
+    value: ValWorker,
     output: OutputWorker,
     final_ram: RamFinal,
     raf: RafKernels<Scalar>,
@@ -119,7 +122,8 @@ enum Request {
     Idle,
     Raf(RafRequest),
     Initial(InitialRequest),
-    RamVal(ValRequest),
+    Value(ValRequest),
+    RamRa(RaRequest),
     Release,
 }
 
@@ -155,10 +159,20 @@ impl GangService for Worker {
             Request::Raf(scan) => self
                 .raf
                 .scan(context, Self::rows(&self.traces, id)?, scan)?,
-            Request::RamVal(scan) => {
-                self.ram_val
-                    .scan(context, id, Self::rows(&self.traces, id)?, scan)?
-            }
+            Request::Value(scan) => self.value.scan(
+                context,
+                id,
+                Self::rows(&self.traces, id)?,
+                &mut self.reg_rw,
+                scan,
+            )?,
+            Request::RamRa(scan) => self.ram_ra.scan(
+                context,
+                id,
+                Self::rows(&self.traces, id)?,
+                &self.reductions,
+                scan,
+            )?,
             Request::Lookup => {
                 let tables = self
                     .lookup
@@ -205,8 +219,9 @@ impl GangService for Worker {
             Request::Idle => Vec::new(),
             Request::Release => {
                 self.reg_rw.release(id);
+                self.ram_ra.release(id);
                 self.ram_rw.release(id);
-                self.ram_val.release(id);
+                self.value.release(id);
                 #[cfg(not(feature = "field-inline"))]
                 self.spartan.release(id);
                 self.input.release(id);
@@ -405,11 +420,18 @@ impl ResidentTrace {
         self.wave(scans.map(Request::Raf))
     }
 
-    pub fn ram_val(
+    pub fn ram_ra(
+        &self,
+        scans: impl Iterator<Item = RaRequest>,
+    ) -> Result<Vec<Vec<Scalar>>, CudaError> {
+        self.wave(scans.map(Request::RamRa))
+    }
+
+    pub fn value(
         &self,
         scans: impl Iterator<Item = ValRequest>,
     ) -> Result<Vec<Vec<Scalar>>, CudaError> {
-        self.wave(scans.map(Request::RamVal))
+        self.wave(scans.map(Request::Value))
     }
 
     pub fn ensure_lookup(&self) -> Result<u64, CudaError> {

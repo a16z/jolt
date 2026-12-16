@@ -85,7 +85,7 @@ fn ram_value_binds_odd_prefixes_across_shards() {
     let mut actual = slot
         .prepare(&mut ProofSession::default(), &witness, inputs())
         .unwrap();
-    assert!(actual.implementation().contains("CudaRamValScanner"));
+    assert!(actual.implementation().contains("CudaValueScanner"));
     let mut expected = ReferenceBackend
         .prepare(&mut ProofSession::default(), &witness, inputs())
         .unwrap();
