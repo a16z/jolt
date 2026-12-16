@@ -17,6 +17,7 @@ extern "C" __global__ void outer_reduce__fp128(jolt::Fp128 const*, uint32_t, jol
 
 namespace outer {
 constexpr int domain = 10, wires = 37;
+constexpr int bn254_fr_groups = 6, fp128_groups = 1;
 __device__ constexpr jolt::TraceRow padding = {{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 255, 255, 255, 0}};
 constexpr int virt = 7, first = 12;
 __device__ constexpr int extension[domain-1][domain] = {

@@ -46,7 +46,8 @@ impl Paired for CudaOuter {
         let inner = 1 << (log_t / 2);
         let outer = local / inner;
         let coefficients = 8 * (INPUTS + 1);
-        let partials = INPUTS * (1 + local.div_ceil(THREADS as usize));
+        let blocks = local.div_ceil(THREADS as usize);
+        let partials = INPUTS * (1 + blocks.max(outer));
         // Two [Az,Bz] buffers, the second at half size, plus either the
         // linear forms or the largest reduction and split equality factors.
         let fields = 6 * local + coefficients.max(partials + 5 * inner + outer);
@@ -251,8 +252,14 @@ impl OuterWorker {
             operation: "outer grid",
             violation: Violation::LaunchDimension { len: terms },
         })?;
-        let blocks = n.div_ceil(THREADS);
-        let grid = Grid::new(blocks, THREADS);
+        const GROUPS: u32 = OuterKernels::<Scalar>::OPENING_GROUPS;
+        let (blocks, groups) = match &scan {
+            Scan::Rows {
+                eq, uniskip: false, ..
+            } if GROUPS > 1 => (n / eq.width as u32, GROUPS),
+            _ => (n.div_ceil(THREADS), 1),
+        };
+        let grid = Grid::new(blocks * groups, THREADS);
         let mut partials = Buffer::alloc(stream, blocks as usize * columns)?;
         match scan {
             Scan::Rows { next, eq, uniskip } => {
@@ -260,7 +267,8 @@ impl OuterWorker {
                 let width = eq.width as u32;
                 // SAFETY: live bounds all row reads. Factors::shards supplies
                 // one width per scale and terms/width high weights. Each
-                // full-warp block emits one partial per column.
+                // block emits one partial per column in its group. Grouped
+                // openings have one block per outer weight in each group.
                 unsafe {
                     if uniskip {
                         self.kernels.outer_uniskip.launch(
