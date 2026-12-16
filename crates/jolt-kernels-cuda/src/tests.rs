@@ -20,7 +20,7 @@ use jolt_witness::{JoltVmWitnessConfig, JoltVmWitnessInputs, RowSource, TraceBac
 use crate::slot::{Decline, DeviceKernel, PlanContext};
 use crate::{CudaBackend, CudaConfig, CudaError, Registers, Scalar};
 
-pub(crate) fn fixture(log_t: usize, physical: usize) -> TraceBackend {
+fn fixture(log_t: usize, physical: usize) -> TraceBackend {
     let load = JoltInstructionRow {
         instruction_kind: Kind::LD,
         address: 0x8000_0000,
@@ -198,6 +198,8 @@ fn invalid_gang_size_fails_before_opening_devices() {
 
 #[cfg(feature = "cuda")]
 mod gpu {
+    #[cfg(not(feature = "field-inline"))]
+    mod outer;
     #[cfg(not(feature = "field-inline"))]
     mod product;
 
