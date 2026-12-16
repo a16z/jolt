@@ -365,7 +365,7 @@ mod halting {
     use jolt_claims::NoChallenges;
     use jolt_field::Field as _;
     use jolt_kernels::uniskip::ProductUniskipUpstream;
-    use jolt_kernels::{ProverInputs, SumcheckKernel};
+    use jolt_kernels::{ProverInputs, SumcheckKernel, SumcheckKernelError};
     use jolt_program::execution::{JoltProgram, TraceData, TraceOutput};
     use jolt_program::expand::{expand_instruction, ExpansionAllocator};
     use jolt_program::preprocess::{compute_min_ram_k, JoltProgramPreprocessing};
@@ -663,7 +663,9 @@ mod halting {
         inner: Box<dyn SumcheckKernel<DoryField, Relation = R>>,
     }
 
-    impl<R: ConcreteSumcheck<DoryField>> ProveRounds<DoryField> for ForgedEndpoints<R> {
+    impl<R: ConcreteSumcheck<DoryField>> ProveRounds<DoryField, SumcheckKernelError<DoryField>>
+        for ForgedEndpoints<R>
+    {
         fn num_rounds(&self) -> usize {
             self.inner.num_rounds()
         }
@@ -673,11 +675,14 @@ mod halting {
             bind: Option<DoryField>,
             round: usize,
             previous_claim: DoryField,
-        ) -> Result<UnivariatePoly<DoryField>, SumcheckError<DoryField>> {
+        ) -> Result<UnivariatePoly<DoryField>, SumcheckKernelError<DoryField>> {
             match self.inner.prove_round(bind, round, previous_claim) {
                 // The kernels bind before checking the endpoints, so the
                 // retry binds nothing.
-                Err(SumcheckError::RoundCheckFailed { actual, .. }) => {
+                Err(SumcheckKernelError::Sumcheck(SumcheckError::RoundCheckFailed {
+                    actual,
+                    ..
+                })) => {
                     let mut coefficients = self
                         .inner
                         .prove_round(None, round, actual)?
@@ -695,7 +700,7 @@ mod halting {
             }
         }
 
-        fn finish_rounds(&mut self, bind: DoryField) -> Result<(), SumcheckError<DoryField>> {
+        fn finish_rounds(&mut self, bind: DoryField) -> Result<(), SumcheckKernelError<DoryField>> {
             self.inner.finish_rounds(bind)
         }
     }
@@ -742,7 +747,7 @@ mod halting {
         };
         let proved = prove_batch(
             &batch,
-            &mut [&mut member as &mut dyn ProveRounds<DoryField>],
+            &mut [&mut member as &mut dyn ProveRounds<DoryField, SumcheckKernelError<DoryField>>],
             &mut SequentialRounds,
             &mut recorder,
             &mut transcript,
@@ -894,7 +899,7 @@ mod halting {
         };
         let proved = prove_batch(
             &batch,
-            &mut [&mut member as &mut dyn ProveRounds<DoryField>],
+            &mut [&mut member as &mut dyn ProveRounds<DoryField, SumcheckKernelError<DoryField>>],
             &mut SequentialRounds,
             &mut recorder,
             &mut transcript,

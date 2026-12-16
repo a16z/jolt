@@ -3,23 +3,38 @@ name: CUDA
 on:
   push:
     branches: [main]
-    paths:
+    paths: &cuda-paths
       - ".github/workflows/cuda.yml"
+      - "scripts/cuda-*.sh"
       - "crates/jolt-cuda/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "rust-toolchain.toml"
-      - ".cargo/**"
-  pull_request:
-    branches: [main]
-    paths:
-      - ".github/workflows/cuda.yml"
-      - "crates/jolt-cuda/**"
+      - "crates/jolt-cuda-build/**"
+      - "crates/jolt-kernels-cuda/**"
+      - "crates/jolt-kernels/**"
+      - "crates/jolt-prover/**"
+      - "crates/jolt-riscv/**"
+      - "crates/jolt-witness/**"
+      - "crates/jolt-profiling/**"
+      - "crates/jolt-claims/**"
+      - "crates/jolt-openings/**"
+      - "crates/jolt-poly/**"
+      - "crates/jolt-program/**"
+      - "crates/jolt-verifier/**"
+      - "crates/jolt-algebra/**"
+      - "crates/jolt-field/**"
+      - "crates/jolt-utils/**"
+      - "crates/jolt-metal/tests/support/edges.rs"
+      - "crates/jolt-metal/tests/support/fp128.rs"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
       - ".cargo/**"
       - "!**/*.md"
+  pull_request:
+    branches: [main]
+    paths: *cuda-paths
+  pull_request_target:
+    branches: [main]
+    types: [labeled, synchronize]
 
 permissions:
   contents: read
@@ -29,26 +44,29 @@ env:
   RUSTFLAGS: -D warnings
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.event.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
   toolkit:
+    if: github.event_name != 'pull_request_target'
     name: CUDA toolkit, no GPU
     runs-on: ubuntu-latest
     # Everything that needs the CUDA toolkit builds here, and nothing reaches a
     # GPU. nvcc 12.8 is the oldest that targets sm_120.
     container:
-      image: nvidia/cuda:12.8.1-devel-ubuntu24.04@sha256:520292dbb4f755fd360766059e62956e9379485d9e073bbd2f6e3c20c270ed66
+      image: &cuda-image nvidia/cuda:12.8.1-devel-ubuntu24.04@sha256:520292dbb4f755fd360766059e62956e9379485d9e073bbd2f6e3c20c270ed66
     env:
       CUDA_VISIBLE_DEVICES: ""
     steps:
-      - name: Install build tools
+      - &build-tools
+        name: Install build tools
         run: |
           apt-get update
           apt-get install -y --no-install-recommends build-essential ca-certificates curl git
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+      - &rust
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
         with:
           components: clippy
           cache: false
@@ -56,16 +74,30 @@ jobs:
         with:
           shared-key: cuda-toolkit
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Install nextest
+      - &nextest
+        name: Install nextest
         uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: nextest
       - name: Record the toolkit
         run: nvcc --version
       - name: Lint jolt-cuda with its GPU tests
-        run: cargo clippy --locked -p jolt-cuda --all-targets --features gpu-tests
+        run: cargo clippy --locked -p jolt-cuda-build -p jolt-cuda --all-targets --features gpu-tests
+      - name: Lint the CUDA overlay and profiler across protocols
+        run: |
+          for features in profiling,cuda profiling,cuda,zk profiling,cuda,field-inline profiling,cuda,akita; do
+            cargo clippy --locked -p jolt-kernels-cuda -p jolt-prover --all-targets --features "$features"
+          done
+      - name: Reject an incompatible kernel definition
+        run: |
+          if nvcc -std=c++17 -arch=sm_75 --fatbin crates/jolt-cuda/tests/compile-fail/mismatch.cu -o /tmp/bad.fatbin 2> /tmp/nvcc.log; then
+            echo "::error::nvcc accepted an incompatible definition for empty"
+            exit 1
+          fi
+          cat /tmp/nvcc.log
+          grep -Eq 'error: .*"empty".*linkage' /tmp/nvcc.log
       - name: Run host-only tests
-        run: cargo nextest run --locked -p jolt-cuda --features gpu-tests -E 'not test(/(^|::)gpu::/)' --cargo-quiet
+        run: cargo nextest run --locked -p jolt-cuda-build -p jolt-cuda -p jolt-kernels-cuda --features gpu-tests,cuda -E 'not test(/(^|::)gpu::/)' --cargo-quiet
       - name: Probe reports no device
         run: |
           set +e
@@ -78,6 +110,7 @@ jobs:
           fi
 
   macos:
+    if: github.event_name != 'pull_request_target'
     name: jolt-cuda type-checks for macOS
     runs-on: ubuntu-latest
     steps:
@@ -86,7 +119,63 @@ jobs:
         with:
           target: aarch64-apple-darwin
           cache: false
-      # A cross check: it compiles every target of the crate for macOS but
-      # links nothing, so it needs no macOS runner.
+      # A cross check: it compiles the crate's toolkit-free targets for macOS
+      # but links nothing, so it needs no macOS runner.
       - name: cargo check --target aarch64-apple-darwin
-        run: cargo check --locked -p jolt-cuda --all-targets --features gpu-tests --target aarch64-apple-darwin
+        run: cargo check --locked -p jolt-cuda --all-targets --target aarch64-apple-darwin
+
+  admit:
+    name: Check GPU label
+    if: >-
+      github.repository == 'a16z/jolt' && github.event_name == 'pull_request_target' &&
+      contains(github.event.pull_request.labels.*.name, 'gpu') &&
+      (github.event.action == 'synchronize' || github.event.label.name == 'gpu')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      sha: ${{ steps.admit.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: scripts/bench
+          persist-credentials: false
+      - id: admit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/bench/ci.py admit-gpu
+
+  gpu:
+    name: CUDA on Tesla T4
+    needs: admit
+    if: >-
+      !cancelled() && github.repository == 'a16z/jolt' &&
+      (github.event_name == 'push' || (needs.admit.result == 'success' && needs.admit.outputs.sha != ''))
+    runs-on: jolt-gpu-t4
+    timeout-minutes: 30
+    permissions: {}
+    container:
+      image: *cuda-image
+      options: --gpus all
+    env:
+      JOLT_CUDA_ARCHS: "75"
+    steps:
+      - *build-tools
+      # Fork code runs only at the maintainer-approved SHA on a fresh runner
+      # with no persisted credentials, secrets or shared build cache.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'push' && github.sha || needs.admit.outputs.sha }}
+          allow-unsafe-pr-checkout: true
+          persist-credentials: false
+      - *rust
+      - *nextest
+      - name: Run the GPU tests and Compute Sanitizer
+        shell: bash
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          scripts/cuda-report.sh | tee -a "$GITHUB_STEP_SUMMARY"

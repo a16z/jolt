@@ -7,9 +7,9 @@ use jolt_sumcheck::SumcheckError;
 use jolt_verifier::stages::ids::{VerifierChallengeId, VerifierDerivedId};
 use jolt_verifier::VerifierError;
 use jolt_witness::WitnessError;
-use thiserror::Error;
+use std::error::Error;
 
-#[derive(Debug, Error)]
+#[derive(Debug, thiserror::Error)]
 pub enum KernelError<F: Field> {
     #[error(transparent)]
     Witness(#[from] WitnessError),
@@ -89,4 +89,8 @@ pub enum KernelError<F: Field> {
     /// gap, so never worth retrying against another backend.
     #[error("kernel invariant violated: {reason}")]
     InvariantViolation { reason: &'static str },
+    #[error("device failure: {source}")]
+    Device {
+        source: Box<dyn Error + Send + Sync>,
+    },
 }

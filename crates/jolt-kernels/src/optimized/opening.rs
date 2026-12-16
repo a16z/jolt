@@ -931,7 +931,7 @@ mod tests {
             )
             .unwrap()
         };
-        let (views, held) = peak_above_start(prepare);
+        let (views, held) = peak_above_start(prepare).unwrap();
         assert_eq!(views.len(), ids.len());
         assert!(
             held < 64 * ops / 8,

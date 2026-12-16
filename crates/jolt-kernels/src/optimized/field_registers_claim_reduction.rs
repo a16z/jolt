@@ -235,7 +235,7 @@ impl<F: JoltField> FieldClaimReductionKernel<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for FieldClaimReductionKernel<F> {
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for FieldClaimReductionKernel<F> {
     fn num_rounds(&self) -> usize {
         self.challenges.total()
     }
@@ -245,20 +245,21 @@ impl<F: JoltField> ProveRounds<F> for FieldClaimReductionKernel<F> {
         bind: Option<F>,
         round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
             self.bind(challenge)?;
         }
-        self.gruen
+        Ok(self
+            .gruen
             .round()
             .ok_or_else(|| eq_round_error(round))?
             .checked_linear(self.q_endpoint(true), previous_claim, round, || {
                 self.q_endpoint(false)
-            })
+            })?)
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
-        self.bind(bind)
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
+        Ok(self.bind(bind)?)
     }
 }
 

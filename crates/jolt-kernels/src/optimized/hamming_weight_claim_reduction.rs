@@ -27,9 +27,9 @@ use jolt_claims::protocols::jolt::{JoltOpeningId, JoltRelationId};
 use jolt_claims::OutputClaims;
 use jolt_field::JoltField;
 use jolt_poly::{Polynomial, UnivariatePoly};
-use jolt_sumcheck::{ProveRounds, SumcheckError};
+use jolt_sumcheck::ProveRounds;
 use jolt_verifier::stages::relations::{
-    ConcreteSumcheck, SumcheckInputClaims, SumcheckOutputClaims,
+    ConcreteSumcheck, ConcreteSumcheckChallenges, SumcheckInputClaims, SumcheckOutputClaims,
 };
 use jolt_verifier::stages::stage7::hamming_weight_claim_reduction::HammingWeightClaimReduction;
 use jolt_witness::JoltWitnessPlane;
@@ -92,15 +92,35 @@ impl<F: JoltField> PrepareKernel<F, HammingWeightClaimReduction<F>>
                 &selectors,
                 k_chunk,
                 cfg!(feature = "akita"),
+                None,
             )?
         } else {
             let rows = InstructionCycleRow::shared(session, witness, cycles)?;
             pushforwards(&rows, r_cycle, &selectors, k_chunk, cfg!(feature = "akita"))?
         };
+        Self::kernel_from_pushforwards(relation, inputs.challenges, g_evals)
+    }
+}
+
+impl OptimizedHammingWeightClaimReduction {
+    /// Builds the round kernel from the pushforwards `G_i`, one table of
+    /// `2^log_k_chunk` values per RA polynomial in canonical layout order.
+    /// Callers validate the relation's point shapes first.
+    pub(crate) fn kernel_from_pushforwards<F: JoltField>(
+        relation: &HammingWeightClaimReduction<F>,
+        challenges: &ConcreteSumcheckChallenges<F, HammingWeightClaimReduction<F>>,
+        g_evals: Vec<Vec<F>>,
+    ) -> Result<Box<dyn SumcheckKernel<F, Relation = HammingWeightClaimReduction<F>>>, KernelError<F>>
+    {
+        let dimensions = relation.dimensions();
+        let layout = dimensions.layout;
+        let r_address = relation.r_address();
+        let virtualization_points = relation.virtualization_points();
+        let k_chunk = 1usize << dimensions.log_k_chunk;
         let g_tables = g_evals.into_iter().map(Polynomial::new).collect();
 
         #[cfg(not(feature = "akita"))]
-        let gamma_powers = gamma_powers(inputs.challenges.gamma, 3 * layout.total());
+        let gamma_powers = gamma_powers(challenges.gamma, 3 * layout.total());
         let eq_bool = eq_table(r_address);
         #[cfg(not(feature = "akita"))]
         let weight_tables: Vec<Polynomial<F>> = layout
@@ -135,7 +155,7 @@ impl<F: JoltField> PrepareKernel<F, HammingWeightClaimReduction<F>>
         // commits its digit-zero row and takes unrecentered legs.
         #[cfg(feature = "akita")]
         let weight_tables: Vec<Polynomial<F>> = {
-            let gamma_powers = gamma_powers(inputs.challenges.gamma, 2 * layout.total());
+            let gamma_powers = gamma_powers(challenges.gamma, 2 * layout.total());
             let at_digit_zero = |point: &[F]| {
                 point
                     .iter()
@@ -225,7 +245,7 @@ impl<F: JoltField> HammingWeightKernel<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F> for HammingWeightKernel<F> {
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for HammingWeightKernel<F> {
     fn num_rounds(&self) -> usize {
         self.progress.total()
     }
@@ -235,7 +255,7 @@ impl<F: JoltField> ProveRounds<F> for HammingWeightKernel<F> {
         bind: Option<F>,
         _round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
             self.bind(challenge);
         }
@@ -250,7 +270,7 @@ impl<F: JoltField> ProveRounds<F> for HammingWeightKernel<F> {
         Ok(round_poly_from_skipped_evals(&evals, previous_claim))
     }
 
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckError<F>> {
+    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
         self.bind(bind);
         Ok(())
     }

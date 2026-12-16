@@ -8,15 +8,29 @@
 //! [`ErrorClass::Transient`](crate::ErrorClass::Transient) initialization
 //! failure. The loaded driver is the crate's only process-global state.
 //!
-//! Each entry's type transcribes its prototype in `cuda.h`. `CUresult` and
-//! `CUdevice_attribute` are C enums with no negative enumerator, which GCC
-//! and Clang give the type `unsigned int`; `CUdevice` is `int`; `CUcontext`
-//! points to an opaque struct.
+//! Each entry's type transcribes its prototype in `cuda.h`. `CUresult`,
+//! `CUdevice_attribute` and `CUmemPool_attribute` are C enums with no
+//! negative enumerator, which GCC and Clang give the type `unsigned int`;
+//! `CUdevice` is `int`; `CUdeviceptr` is `unsigned long long`; `CUcontext`,
+//! `CUstream`, `CUevent`, `CUmemoryPool`, `CUmodule` and `CUfunction`
+//! point to opaque structs. With `gpu-tests` the build script compiles both
+//! the types and the prototypes against the toolkit's `cuda.h`.
+//!
+//! Handles keep their context alive. Device addresses never become host
+//! references. [`memory`] orders copies against host access and documents
+//! what a failed wait relies on. For kernels the caller of [`Module::load`]
+//! guarantees the image and ABI, and the caller of the generated launcher
+//! establishes bounds and access lifetimes, including for mapped memory.
 
 #![expect(unsafe_code, reason = "the CUDA driver API is a C interface")]
 
+mod memory;
+mod module;
+mod stream;
+
 use std::error::Error;
-use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
+use std::ffi::{c_char, c_int, c_uint, c_ulonglong, c_void, CStr};
+use std::marker::PhantomData;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
@@ -25,9 +39,10 @@ use libloading::{Error as LibraryError, Library};
 
 use crate::error::{CudaError, DriverStatus};
 
-pub(crate) type CUresult = c_uint;
-pub(crate) type CUdevice = c_int;
-type CUcontext = *mut c_void;
+pub use memory::PinnedBuffer;
+pub(crate) use memory::{byte_len, DeviceAllocation, RawPool, RawStaging};
+pub use module::{Function, Module};
+pub(crate) use stream::{RawEvent, RawStream};
 
 pub(crate) const CUDA_SUCCESS: CUresult = 0;
 pub(crate) const CUDA_ERROR_OUT_OF_MEMORY: CUresult = 2;
@@ -47,6 +62,12 @@ const LIBRARY: &str = "libcuda.so.1";
 
 /// Capacity of the buffer `cuDeviceGetName` writes, NUL included.
 const NAME_CAPACITY: usize = 256;
+
+macro_rules! driver_types {
+    ($($(#[$attr:meta])* $vis:vis $name:ident = $ty:ty;)*) => {
+        $($(#[$attr])* $vis type $name = $ty;)*
+    };
+}
 
 macro_rules! driver_table {
     ($($symbol:ident: fn($($arg:ty),* $(,)?);)*) => {
@@ -74,23 +95,7 @@ macro_rules! driver_table {
     };
 }
 
-driver_table! {
-    cuInit: fn(c_uint);
-    cuDriverGetVersion: fn(*mut c_int);
-    cuDeviceGetCount: fn(*mut c_int);
-    cuDeviceGet: fn(*mut CUdevice, c_int);
-    cuDeviceGetName: fn(*mut c_char, c_int, CUdevice);
-    cuDeviceTotalMem_v2: fn(*mut usize, CUdevice);
-    cuDeviceGetAttribute: fn(*mut c_int, c_uint, CUdevice);
-    // CUDA 13's `cuda.h` maps `cuCtxCreate` to `cuCtxCreate_v4` and declares
-    // this prototype only under `__CUDA_API_VERSION_INTERNAL`; the driver
-    // still exports it.
-    cuCtxCreate_v2: fn(*mut CUcontext, c_uint, CUdevice);
-    cuCtxPopCurrent_v2: fn(*mut CUcontext);
-    cuCtxDestroy_v2: fn(CUcontext);
-    cuGetErrorName: fn(CUresult, *mut *const c_char);
-    cuGetErrorString: fn(CUresult, *mut *const c_char);
-}
+include!("sys/table.rs");
 
 /// The `CUdevice_attribute`s this crate reads, with their `cuda.h` values.
 #[derive(Clone, Copy)]
@@ -335,18 +340,82 @@ fn describe(error: &LibraryError) -> String {
 }
 
 /// A context created by [`Driver::create_context`], destroyed on drop.
+///
+/// Streams, events, pinned memory and modules of the context hold it in an
+/// `Arc`, so it outlives them, and the last of them may drop on any thread.
 pub(crate) struct RawContext {
     handle: CUcontext,
     driver: &'static Driver,
 }
 
+// SAFETY: the driver API is thread-safe, and a context may be current on
+// several threads at once and destroyed from any thread. Every call that
+// needs the context current binds it on the calling thread first
+// (`RawContext::bind`), so no call depends on the thread that created it.
+unsafe impl Send for RawContext {}
+// SAFETY: as for `Send`; `&RawContext` gives access only to driver calls.
+unsafe impl Sync for RawContext {}
+
+impl RawContext {
+    /// Makes the context current on the calling thread until the guard
+    /// drops, which restores the thread's previous current context.
+    pub(crate) fn bind(&self) -> Result<Bound<'_>, CudaError> {
+        // SAFETY: `handle` is a live context (`RawContext` destroys it only
+        // on drop).
+        let status = unsafe { (self.driver.table.cuCtxPushCurrent_v2)(self.handle) };
+        self.driver.check(status, "cuCtxPushCurrent_v2")?;
+        Ok(Bound {
+            context: self,
+            _thread: PhantomData,
+        })
+    }
+
+    /// The least and greatest stream priorities of the context's device.
+    /// The greatest is numerically the lowest.
+    pub(crate) fn stream_priorities(&self) -> Result<(c_int, c_int), CudaError> {
+        let _bound = self.bind()?;
+        let (mut least, mut greatest) = (0, 0);
+        // SAFETY: both are live out-pointers, and the context is current.
+        let status = unsafe {
+            (self.driver.table.cuCtxGetStreamPriorityRange)(&raw mut least, &raw mut greatest)
+        };
+        self.driver.check(status, "cuCtxGetStreamPriorityRange")?;
+        Ok((least, greatest))
+    }
+}
+
 impl Drop for RawContext {
     fn drop(&mut self) {
         // SAFETY: `handle` came from `cuCtxCreate_v2` and is destroyed only
-        // here.
+        // here, after every stream, event, pinned buffer and module holding
+        // it.
         let status = unsafe { (self.driver.table.cuCtxDestroy_v2)(self.handle) };
         if let Err(error) = self.driver.check(status, "cuCtxDestroy_v2") {
             tracing::error!(%error, "cannot destroy a CUDA context");
+        }
+    }
+}
+
+/// A context made current on this thread by [`RawContext::bind`]. Dropping
+/// it pops the context, so binds nest, and it stays on the thread that bound
+/// it.
+pub(crate) struct Bound<'a> {
+    context: &'a RawContext,
+    _thread: PhantomData<*const ()>,
+}
+
+impl Drop for Bound<'_> {
+    fn drop(&mut self) {
+        let mut popped = ptr::null_mut();
+        // SAFETY: `popped` is a live out-pointer, and `bind` pushed a context
+        // that this guard pops.
+        let status = unsafe { (self.context.driver.table.cuCtxPopCurrent_v2)(&raw mut popped) };
+        if let Err(error) = self.context.driver.check(status, "cuCtxPopCurrent_v2") {
+            tracing::error!(%error, "cannot restore the thread's CUDA context");
+        } else if popped != self.context.handle {
+            tracing::error!(
+                "a CUDA context bound later was still current when an earlier bind ended"
+            );
         }
     }
 }

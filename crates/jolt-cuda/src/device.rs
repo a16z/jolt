@@ -4,12 +4,6 @@ use std::fmt::{Display, Formatter, Result as FmtResult};
 use crate::error::CudaError;
 use crate::sys::{self, CUdevice, DeviceAttribute, Driver};
 
-/// Drivers before CUDA 11.2 reject the memory-pool support query.
-const MEMORY_POOLS_DRIVER: DriverVersion = DriverVersion {
-    major: 11,
-    minor: 2,
-};
-
 /// A CUDA device, with the [`DeviceDescriptor`] read when it was opened.
 ///
 /// A `Device` is `Send` and `Sync`; each [`Context`](crate::Context) on it
@@ -45,9 +39,6 @@ impl Device {
                 .device_attribute(handle, attribute)
                 .map(|value| value as u32)
         };
-        let driver_version = DriverVersion::from_raw(driver.driver_version()?);
-        let memory_pools_supported = driver_version >= MEMORY_POOLS_DRIVER
-            && attribute(DeviceAttribute::MemoryPoolsSupported)? != 0;
         let descriptor = DeviceDescriptor {
             ordinal,
             name: driver.device_name(handle)?,
@@ -62,8 +53,8 @@ impl Device {
                 bus: attribute(DeviceAttribute::PciBusId)?,
                 device: attribute(DeviceAttribute::PciDeviceId)?,
             },
-            memory_pools_supported,
-            driver_version,
+            memory_pools_supported: attribute(DeviceAttribute::MemoryPoolsSupported)? != 0,
+            driver_version: DriverVersion::from_raw(driver.driver_version()?),
         };
         Ok(Self {
             driver,
@@ -97,10 +88,18 @@ pub struct DeviceDescriptor {
     pub driver_version: DriverVersion,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ComputeCapability {
     pub major: u32,
     pub minor: u32,
+}
+
+impl ComputeCapability {
+    /// The capability floor of `specs/2585-cuda-scaffolding.md`.
+    /// `jolt-cuda-build` targets no architecture below it. The runtime opens
+    /// a device of any capability; `jolt-kernels-cuda`'s `CudaBackend::new`
+    /// refuses one below the floor with `CudaError::UnsupportedDevice`.
+    pub const FLOOR: Self = Self { major: 7, minor: 5 };
 }
 
 impl Display for ComputeCapability {
@@ -127,7 +126,7 @@ impl Display for PciAddress {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DriverVersion {
     pub major: u32,
     pub minor: u32,

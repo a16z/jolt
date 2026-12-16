@@ -13,6 +13,7 @@ workspace = true
 
 [features]
 default = ["parallel"]
+cuda = ["dep:jolt-kernels-cuda", "jolt-kernels-cuda/cuda"]
 parallel = [
   "jolt-claims/parallel",
   "jolt-openings/parallel",
@@ -32,6 +33,7 @@ prover-fixtures = ["dep:jolt-host"]
 field-inline = [
   "jolt-claims/field-inline",
   "jolt-kernels/field-inline",
+  "jolt-kernels-cuda?/field-inline",
   "jolt-verifier/field-inline",
   "jolt-witness/field-inline",
   # Field-inline Akita integration (inert without `akita`).
@@ -54,6 +56,7 @@ akita = [
   "jolt-claims/akita",
   "jolt-field/solinas",
   "jolt-kernels/akita",
+  "jolt-kernels-cuda?/akita",
   # The Akita axis proves over fp128, so field-inline execution and the value encoding
   # flip with it (inert while field-inline is off; the tracer forward is the
   # same weak edge the field-inline feature uses).
@@ -65,6 +68,7 @@ akita = [
 zk = [
   "jolt-verifier/zk",
   "jolt-kernels/zk",
+  "jolt-kernels-cuda?/zk",
   "dep:jolt-zk",
   "jolt-zk/blindfold",
   "jolt-zk/parallel",
@@ -113,6 +117,7 @@ allocative = [
   "dep:jolt-profiling",
   "jolt-field/allocative",
   "jolt-kernels/allocative",
+  "jolt-kernels-cuda?/allocative",
   "jolt-profiling/allocative",
   "jolt-verifier/allocative",
 ]
@@ -127,6 +132,7 @@ jolt-crypto.workspace = true
 jolt-dory.workspace = true
 jolt-field = { workspace = true, features = ["bn254"] }
 jolt-kernels = { workspace = true, default-features = false }
+jolt-kernels-cuda = { workspace = true, optional = true }
 jolt-lookup-tables.workspace = true
 jolt-openings.workspace = true
 jolt-poly = { workspace = true, default-features = false }

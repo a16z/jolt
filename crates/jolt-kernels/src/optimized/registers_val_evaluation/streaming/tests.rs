@@ -22,7 +22,7 @@ use crate::optimized::registers_read_write::test_support::{
 };
 use crate::optimized::testing::trimmed;
 use crate::reference::views::address_fold;
-use crate::{NaiveSumcheckProver, ReferenceBackend};
+use crate::{NaiveSumcheckProver, ReferenceBackend, SumcheckKernelError};
 
 type Reference<F> = dyn SumcheckKernel<F, Relation = RegistersValEvaluation<F>>;
 
@@ -432,7 +432,9 @@ fn row_failure_names_the_row_source() {
             .unwrap();
         assert!(matches!(
             kernel.prove_round(None, 0, Fr::from_u64(0)),
-            Err(SumcheckError::MissingEvaluationSource { kind: ROWS_LABEL })
+            Err(SumcheckKernelError::Sumcheck(
+                SumcheckError::MissingEvaluationSource { kind: ROWS_LABEL }
+            ))
         ));
     });
 }
