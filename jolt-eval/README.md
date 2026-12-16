@@ -59,12 +59,16 @@ profile --name <workload> --scale <scale> --format chrome` as a subprocess in
 the work dir and reads the metric from
 `benchmark-runs/latest_modular_{workload}_{scale}/summary.json` (through the
 symlink the profile harness flips to the newest successful run).
-Key grammar, pinned:
+The `cuda_prover_time_s` objective enables the `cuda` feature, passes
+`--backend cuda --cuda-strict` to the profiler and reads the separate
+`latest_modular_{workload}_{scale}_cuda` artifact. It requires GPU 0 and the
+[CUDA build prerequisites](../book/src/dev/cuda.md).
 
 ```text
 telemetry:<workload>:<metric>
 <workload> ::= fibonacci | sha2-chain | sha3-chain | btreemap
 <metric>   ::= prover_time_s         (root-span duration, seconds)
+             | cuda_prover_time_s    (Strict CUDA root-span duration, seconds)
              | peak_rss_gib          (process-lifetime getrusage high-water mark)
              | peak_memory_gib       (max over memory samples in the root span)
              | instructions          (hardware instructions retired in the root span)
@@ -83,7 +87,7 @@ normative table in `src/objective/telemetry.rs` (fibonacci 2^16, sha2-chain
 2^22, sha3-chain 2^22, btreemap 2^20). A key referencing a label absent from
 the summary is a **measurement error, never 0.0**. `heap:` metrics build the
 profile subprocess with the `allocative` feature automatically (the
-optimizer's shared per-workload run enables it when any sharer needs it) and
+optimizer's shared reference run enables it when any sharer needs it) and
 report exact bytes; snapshot labels are the flamegraph names
 (`Stage2Batch_prepared`, …) and root frames are the kernel type names from
 the summary's `heap` section. `instructions` metrics read the profile
