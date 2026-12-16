@@ -187,6 +187,17 @@ kernels! {
 }
 
 kernels! {
+    pub struct InitialKernels<F: CudaField> {
+        /// Cover n entries in whole warps. The input holds n coefficients,
+        /// then 2^log_width inner weights and n/2^log_width outer weights.
+        /// The width divides n and log_width < 32. Write one partial per block.
+        fn initial_advice(input: DevicePtr<F>, n: u32, log_width: u32, partials: DevicePtrMut<F>);
+        /// One block of whole warps reads blocks partials and writes one scalar.
+        fn initial_reduce(partials: DevicePtr<F>, blocks: u32, out: DevicePtrMut<F>);
+    }
+}
+
+kernels! {
     pub struct RamValKernels<F: CudaField> {
         /// Cover ceil(live/2) pairs in whole warps. Rows are complete. Words
         /// is a power of two, address holds 2^log_width low and words/2^log_width

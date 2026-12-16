@@ -85,6 +85,7 @@ pub mod __device {
         InstructionInputScan, InstructionInputScanner, InstructionInputTables,
         StreamingInstructionInput,
     };
+    pub use crate::optimized::precommitted_reduction::InitialValue;
     pub use crate::optimized::prefix_product::SpartanRound;
     pub use crate::optimized::ram_output_check::{RamOutputColumns, RamOutputScanner};
     pub use crate::optimized::ram_raf_evaluation::RamRafScanner;

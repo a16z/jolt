@@ -6,7 +6,7 @@ the ordinary RV64 profile. Both profiles accelerate instruction claim
 reduction, RAM read/write, RAM output check and RAM RAF evaluation in
 stage 2, plus Spartan shift, registers claim reduction and instruction
 input in stage 3 and RAM value checking in stage 4. Dory uses BN254 Fr and
-Akita uses Fp128. Commitment and opening run on the host.
+Akita uses Fp128. PCS commitments and openings run on the host.
 
 Each Spartan family admits its uni-skip front and remainder together. The
 scanner evaluates the extension nodes, builds the two factor columns, and
@@ -43,6 +43,10 @@ and computes the next round's samples in one pass. At 128 pairs per worker
 the streaming kernel gathers the columns and finishes with the optimized
 dense rounds on the host.
 
+Stage 4 batches the initial RAM advice evaluations. Workers split the
+trusted and untrusted advice by address and return partial sums in shard
+order. The host evaluates the sparse program image and assembles the
+opening values in request order. This slot needs no trace upload.
 RAM value checking reads the resident rows for the first round and first
 bind. Each worker keeps the bound increment and address selector over its
 physical prefix, then binds and samples both in one pass. The optimized host

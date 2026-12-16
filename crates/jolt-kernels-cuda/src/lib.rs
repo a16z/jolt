@@ -10,6 +10,7 @@
 pub mod abi;
 
 mod claim_reduction;
+mod initial;
 mod input;
 mod instruction;
 #[cfg(not(feature = "field-inline"))]
@@ -146,6 +147,7 @@ impl CudaBackend {
         backend.ram_val_check = self.slot(RamVal, backend.ram_val_check);
         backend.ram_read_write = self.slot(RamRw, backend.ram_read_write);
         backend.ram_output_check = self.slot(Output, backend.ram_output_check);
+        backend.ram_initial_openings = self.initial(backend.ram_initial_openings);
         backend.instruction_input = self.slot(Input, backend.instruction_input);
         backend.instruction_claim_reduction =
             self.slot(Instruction, backend.instruction_claim_reduction);
