@@ -3892,6 +3892,7 @@ version = "0.1.0"
 dependencies = [
  "allocative 0.4.0",
  "bytemuck",
+ "common",
  "jolt-claims",
  "jolt-cuda",
  "jolt-cuda-build",

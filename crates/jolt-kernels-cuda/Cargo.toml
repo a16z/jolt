@@ -37,5 +37,6 @@ tracing.workspace = true
 jolt-cuda-build.workspace = true
 
 [dev-dependencies]
+common = { workspace = true, features = ["std"] }
 jolt-claims = { workspace = true, features = ["test-utils"] }
 jolt-program.workspace = true

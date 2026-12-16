@@ -35,6 +35,30 @@ impl RamFinal {
         Ok(())
     }
 
+    pub(crate) fn for_output<T>(
+        &self,
+        context: &Context,
+        id: u64,
+        values: &[Scalar],
+        use_image: impl FnOnce(&Buffer) -> Result<T, CudaError>,
+    ) -> Result<T, CudaError> {
+        if let Some(image) = self.0.get(&id) {
+            if image.len() != values.len() {
+                return Err(CudaError::Contract {
+                    operation: "output RAM image",
+                    violation: Violation::LengthMismatch {
+                        from: image.len(),
+                        to: values.len(),
+                    },
+                });
+            }
+            use_image(image)
+        } else {
+            let image = upload(context.stream(Lane::Compute), values)?;
+            use_image(&image)
+        }
+    }
+
     pub(crate) fn get(&self, id: u64) -> Result<&Buffer, CudaError> {
         self.0.get(&id).ok_or(CudaError::Contract {
             operation: "final RAM image",

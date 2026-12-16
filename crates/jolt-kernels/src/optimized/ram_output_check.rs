@@ -27,7 +27,6 @@
 //! the zeros literally — matching the reference tier — and the engine's
 //! batched-polynomial trim reproduces the wire bytes.
 
-use crate::optimized::support::eq_round_error;
 use jolt_claims::protocols::jolt::geometry::ram::ram_val_final;
 use jolt_claims::protocols::jolt::{JoltDerivedId, RamOutputCheckPublic};
 use jolt_field::JoltField;
@@ -40,14 +39,18 @@ use jolt_verifier::stages::stage2::ram_output_check::{RamOutputCheck, RamOutputC
 use jolt_witness::JoltWitnessPlane;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
+use std::convert::Infallible;
+use std::ops::Range;
 
+use super::prefix_product::SpartanRound;
 use super::ram_read_write::RamValFinalCarry;
 use super::read_write::RamAddressKernel;
-use super::support::{pin_derived_term, GruenRoundMessage, RoundProgress};
+use super::support::{eq_round_error, pin_derived_term, GruenRoundMessage, RoundProgress};
 use super::OptimizedBackend;
 use crate::reference::views::dense_view;
 use crate::{
-    KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
+    KernelError, MaybeAllocative, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel,
+    SumcheckKernelError,
 };
 
 #[cfg(feature = "parallel")]
@@ -62,29 +65,71 @@ impl<F: JoltField> PrepareKernel<F, RamOutputCheck<F>> for OptimizedBackend {
         witness: &dyn JoltWitnessPlane<F>,
         inputs: ProverInputs<'_, F, RamOutputCheck<F>>,
     ) -> Result<Box<dyn SumcheckKernel<F, Relation = RamOutputCheck<F>>>, KernelError<F>> {
-        Self::ram_output_check_later(session, witness, &inputs)?()
+        Self::ram_output(session, witness, inputs, |columns| {
+            let range = columns.io_mask;
+            let mask = if range.is_empty() {
+                ActiveSlice::empty()
+            } else {
+                ActiveSlice::new(range.start, range.end, vec![F::one(); range.len()])
+            };
+            Ok(Tables::<F, Infallible>::Dense(Dense {
+                mask,
+                val_final: columns.val_final,
+                scratch_val_final: Vec::new(),
+            }))
+        })
+    }
+}
+
+#[doc(hidden)]
+pub struct RamOutputColumns<'a, F: JoltField> {
+    pub val_final: Vec<F>,
+    pub io_mask: Range<usize>,
+    pub io_start: usize,
+    pub val_io: &'a [F],
+    pub gruen: &'a GruenSplitEqPolynomial<F>,
+}
+
+#[doc(hidden)]
+pub trait RamOutputScanner<F: JoltField>: Send + MaybeAllocative + 'static {
+    /// Bind the previous challenge and return weighted endpoints or all
+    /// remaining [mask, final − public IO] entries in address order.
+    fn round(
+        &self,
+        bind: Option<F>,
+        pairs: usize,
+    ) -> Result<SpartanRound<F>, SumcheckKernelError<F>>;
+}
+
+impl<F: JoltField> RamOutputScanner<F> for Infallible {
+    fn round(&self, _: Option<F>, _: usize) -> Result<SpartanRound<F>, SumcheckKernelError<F>> {
+        match *self {}
     }
 }
 
 type OutputCheckKernelBox<F> = Box<dyn SumcheckKernel<F, Relation = RamOutputCheck<F>>>;
 
 impl OptimizedBackend {
-    /// [`PrepareKernel::prepare`] for the output check, split after it takes
-    /// the final values (the read-write kernel's carry, else one witness
-    /// read): the returned job builds the active-range state and the kernel.
-    /// This member's rounds are the batch's last `log K`, so a caller that
-    /// runs the job on another thread keeps that setup off the batch's first
-    /// round.
-    pub(crate) fn ram_output_check_later<F: JoltField>(
+    #[doc(hidden)]
+    pub fn ram_output_with_scanner<F: JoltField, S: RamOutputScanner<F>>(
         session: &mut ProofSession,
         witness: &dyn JoltWitnessPlane<F>,
-        inputs: &ProverInputs<'_, F, RamOutputCheck<F>>,
-    ) -> Result<
-        impl FnOnce() -> Result<OutputCheckKernelBox<F>, KernelError<F>> + Send + 'static,
-        KernelError<F>,
-    > {
-        let relation = inputs.relation.clone();
-        let output_address_challenges = inputs.challenges.output_address.clone();
+        inputs: ProverInputs<'_, F, RamOutputCheck<F>>,
+        scanner: impl FnOnce(RamOutputColumns<'_, F>) -> Result<S, KernelError<F>>,
+    ) -> Result<OutputCheckKernelBox<F>, KernelError<F>> {
+        Self::ram_output(session, witness, inputs, |columns| {
+            scanner(columns).map(Tables::Scan)
+        })
+    }
+
+    fn ram_output<F: JoltField, S: RamOutputScanner<F>>(
+        session: &mut ProofSession,
+        witness: &dyn JoltWitnessPlane<F>,
+        inputs: ProverInputs<'_, F, RamOutputCheck<F>>,
+        build: impl FnOnce(RamOutputColumns<'_, F>) -> Result<Tables<F, S>, KernelError<F>>,
+    ) -> Result<OutputCheckKernelBox<F>, KernelError<F>> {
+        let relation = inputs.relation;
+        let output_address_challenges = &inputs.challenges.output_address;
         let ram_log_k = output_address_challenges.len();
         let dimensions = relation.read_write_dimensions();
         if dimensions.log_k() != ram_log_k {
@@ -92,65 +137,70 @@ impl OptimizedBackend {
                 reason: "RAM output challenges do not match the address dimensions",
             });
         }
-        let val_final = match session
-            .take::<RamValFinalCarry<F>>()
-            .filter(|carry| carry.0.len() == 1usize << ram_log_k)
-        {
+        let addresses =
+            1usize
+                .checked_shl(ram_log_k as u32)
+                .ok_or(KernelError::InvariantViolation {
+                    reason: "RAM output address domain overflows usize",
+                })?;
+        let val_final = match session.take::<RamValFinalCarry<F>>() {
             Some(carry) => carry.0,
             None => dense_view(witness, ram_val_final())?,
         };
-        Ok(move || {
-            let public_memory = relation.public_memory();
-            let addresses = 1usize << ram_log_k;
-            let io_start = usize::try_from(public_memory.io_mask_start)
-                .unwrap_or(addresses)
-                .min(addresses);
-            let io_end = usize::try_from(public_memory.io_mask_end)
-                .unwrap_or(addresses)
-                .min(addresses);
-            let mask = if io_start < io_end {
-                ActiveSlice::new(io_start, io_end, vec![F::one(); io_end - io_start])
-            } else {
-                ActiveSlice::empty()
-            };
-
-            let mut val_io_lo = addresses;
-            let mut val_io_hi = 0usize;
+        if val_final.len() != addresses {
+            return Err(KernelError::InvariantViolation {
+                reason: "RAM final image has the wrong address domain",
+            });
+        }
+        let public_memory = relation.public_memory();
+        let io_start = usize::try_from(public_memory.io_mask_start)
+            .unwrap_or(addresses)
+            .min(addresses);
+        let io_end = usize::try_from(public_memory.io_mask_end)
+            .unwrap_or(addresses)
+            .min(addresses);
+        let mut val_io_lo = addresses;
+        let mut val_io_hi = 0usize;
+        for segment in &public_memory.segments {
+            let start = segment.start_index as usize;
+            let end = start.saturating_add(segment.words.len()).min(addresses);
+            if start < end {
+                val_io_lo = val_io_lo.min(start);
+                val_io_hi = val_io_hi.max(end);
+            }
+        }
+        let val_io = if val_io_lo < val_io_hi {
+            let mut slice = vec![F::zero(); val_io_hi - val_io_lo];
             for segment in &public_memory.segments {
                 let start = segment.start_index as usize;
                 let end = start.saturating_add(segment.words.len()).min(addresses);
-                if start < end {
-                    val_io_lo = val_io_lo.min(start);
-                    val_io_hi = val_io_hi.max(end);
+                for index in start..end {
+                    slice[index - val_io_lo] = F::from_u64(segment.words[index - start]);
                 }
             }
-            let val_io = if val_io_lo < val_io_hi {
-                let mut slice = vec![F::zero(); val_io_hi - val_io_lo];
-                for segment in &public_memory.segments {
-                    let start = segment.start_index as usize;
-                    let end = start.saturating_add(segment.words.len()).min(addresses);
-                    for index in start..end {
-                        slice[index - val_io_lo] = F::from_u64(segment.words[index - start]);
-                    }
-                }
-                ActiveSlice::new(val_io_lo, val_io_hi, slice)
-            } else {
-                ActiveSlice::empty()
-            };
+            ActiveSlice::new(val_io_lo, val_io_hi, slice)
+        } else {
+            ActiveSlice::empty()
+        };
 
-            let kernel = Box::new(OutputCheckKernel {
-                progress: RoundProgress::new(ram_log_k),
-                gruen: GruenSplitEqPolynomial::new(
-                    output_address_challenges.as_slice(),
-                    BindingOrder::LowToHigh,
-                ),
-                mask,
-                val_io,
-                val_final,
-                scratch_val_final: Vec::new(),
-            });
-            RamAddressKernel::wrap(kernel, dimensions, &relation)
-        })
+        let gruen = GruenSplitEqPolynomial::new(
+            output_address_challenges.as_slice(),
+            BindingOrder::LowToHigh,
+        );
+        let tables = build(RamOutputColumns {
+            val_final,
+            io_mask: io_start..io_end,
+            io_start: val_io.lo,
+            val_io: &val_io.values,
+            gruen: &gruen,
+        })?;
+        let kernel = Box::new(OutputCheckKernel {
+            progress: RoundProgress::new(ram_log_k),
+            gruen,
+            tables,
+            val_io,
+        });
+        RamAddressKernel::wrap(kernel, dimensions, relation)
     }
 }
 
@@ -174,6 +224,16 @@ impl<F: JoltField> ActiveSlice<F> {
             values,
             scratch: Vec::new(),
         }
+    }
+
+    fn from_bound_mask(mut values: Vec<F>) -> Self {
+        let Some(lo) = values.iter().position(|x| !x.is_zero()) else {
+            return Self::empty();
+        };
+        let hi = values.iter().rposition(|x| !x.is_zero()).unwrap_or(lo) + 1;
+        values.copy_within(lo..hi, 0);
+        values.truncate(hi - lo);
+        Self::new(lo, hi, values)
     }
 
     #[inline]
@@ -210,11 +270,22 @@ impl<F: JoltField> ActiveSlice<F> {
 }
 
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-struct OutputCheckKernel<F: JoltField> {
+struct OutputCheckKernel<F: JoltField, S> {
     progress: RoundProgress,
     gruen: GruenSplitEqPolynomial<F>,
-    mask: ActiveSlice<F>,
     val_io: ActiveSlice<F>,
+    tables: Tables<F, S>,
+}
+
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+enum Tables<F: JoltField, S> {
+    Scan(S),
+    Dense(Dense<F>),
+}
+
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+struct Dense<F: JoltField> {
+    mask: ActiveSlice<F>,
     val_final: Vec<F>,
     scratch_val_final: Vec<F>,
 }
@@ -252,11 +323,18 @@ fn bind_dense_low_to_high<F: JoltField>(src: &mut Vec<F>, scratch: &mut Vec<F>, 
     src.truncate(half);
 }
 
-impl<F: JoltField> OutputCheckKernel<F> {
-    fn fold_active_outer(&self, x_out: usize, row_lo: usize, row_hi: usize) -> [F; 4] {
+impl<F: JoltField> Dense<F> {
+    fn fold_active_outer(
+        &self,
+        gruen: &GruenSplitEqPolynomial<F>,
+        val_io: &ActiveSlice<F>,
+        x_out: usize,
+        row_lo: usize,
+        row_hi: usize,
+    ) -> [F; 4] {
         const POINTS: usize = 4;
-        let e_in = self.gruen.e_in_current();
-        let e_out = self.gruen.e_out_current();
+        let e_in = gruen.e_in_current();
+        let e_out = gruen.e_out_current();
         let in_len = e_in.len();
         let base = x_out * in_len;
         let in_start = row_lo.saturating_sub(base);
@@ -266,8 +344,8 @@ impl<F: JoltField> OutputCheckKernel<F> {
             let row = base + in_start + offset;
             let mask_0 = self.mask.get(2 * row);
             let mask_1 = self.mask.get(2 * row + 1);
-            let io_0 = self.val_io.get(2 * row);
-            let io_1 = self.val_io.get(2 * row + 1);
+            let io_0 = val_io.get(2 * row);
+            let io_1 = val_io.get(2 * row + 1);
             let final_0 = self.val_final[2 * row];
             let final_1 = self.val_final[2 * row + 1];
             let mut mask = mask_0;
@@ -289,6 +367,8 @@ impl<F: JoltField> OutputCheckKernel<F> {
 
     fn message(
         &self,
+        gruen: &GruenSplitEqPolynomial<F>,
+        val_io: &ActiveSlice<F>,
         round: usize,
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
@@ -303,31 +383,48 @@ impl<F: JoltField> OutputCheckKernel<F> {
         let mut q_evals = if self.mask.lo >= self.mask.hi {
             [F::zero(); POINTS]
         } else {
-            let e_out = self.gruen.e_out_current();
-            let in_len = self.gruen.e_in_current_len();
+            let e_out = gruen.e_out_current();
+            let in_len = gruen.e_in_current_len();
             let (row_lo, row_hi) = (self.mask.lo >> 1, self.mask.hi.div_ceil(2));
             let (out_lo, out_hi) = (row_lo / in_len, row_hi.div_ceil(in_len).min(e_out.len()));
             #[cfg(feature = "parallel")]
             if out_hi - out_lo >= PAR_OUTER_THRESHOLD {
                 (out_lo..out_hi)
                     .into_par_iter()
-                    .map(|x_out| self.fold_active_outer(x_out, row_lo, row_hi))
+                    .map(|x_out| self.fold_active_outer(gruen, val_io, x_out, row_lo, row_hi))
                     .reduce(|| [F::zero(); POINTS], add)
             } else {
                 (out_lo..out_hi).fold([F::zero(); POINTS], |acc, x_out| {
-                    add(acc, self.fold_active_outer(x_out, row_lo, row_hi))
+                    add(
+                        acc,
+                        self.fold_active_outer(gruen, val_io, x_out, row_lo, row_hi),
+                    )
                 })
             }
             #[cfg(not(feature = "parallel"))]
             (out_lo..out_hi).fold([F::zero(); POINTS], |acc, x_out| {
-                add(acc, self.fold_active_outer(x_out, row_lo, row_hi))
+                add(
+                    acc,
+                    self.fold_active_outer(gruen, val_io, x_out, row_lo, row_hi),
+                )
             })
         };
 
-        self.gruen
+        gruen
             .round()
             .ok_or_else(|| eq_round_error(round))?
             .checked_round_poly(&mut q_evals, previous_claim, round)
+    }
+}
+
+impl<F: JoltField, S> OutputCheckKernel<F, S> {
+    fn dense(&self) -> Result<&Dense<F>, SumcheckKernelError<F>> {
+        match &self.tables {
+            Tables::Dense(dense) => Ok(dense),
+            Tables::Scan(_) => Err(SumcheckKernelError::InvariantViolation {
+                reason: "RAM output must gather before the final bind",
+            }),
+        }
     }
 
     fn bind(&mut self, challenge: F) -> Result<(), SumcheckError<F>> {
@@ -336,15 +433,23 @@ impl<F: JoltField> OutputCheckKernel<F> {
             .round_mut()
             .ok_or_else(|| eq_round_error(round))?
             .bind(challenge);
-        self.mask.bind(challenge);
         self.val_io.bind(challenge);
-        bind_dense_low_to_high(&mut self.val_final, &mut self.scratch_val_final, challenge);
+        if let Tables::Dense(tables) = &mut self.tables {
+            tables.mask.bind(challenge);
+            bind_dense_low_to_high(
+                &mut tables.val_final,
+                &mut tables.scratch_val_final,
+                challenge,
+            );
+        }
         self.progress.advance();
         Ok(())
     }
 }
 
-impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for OutputCheckKernel<F> {
+impl<F: JoltField, S: RamOutputScanner<F>> ProveRounds<F, SumcheckKernelError<F>>
+    for OutputCheckKernel<F, S>
+{
     fn num_rounds(&self) -> usize {
         self.progress.total()
     }
@@ -358,15 +463,57 @@ impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for OutputCheckKernel<
         if let Some(challenge) = bind {
             self.bind(challenge)?;
         }
-        Ok(self.message(round, previous_claim)?)
+        if let Tables::Scan(scanner) = &self.tables {
+            let pairs = self.gruen.e_in_current_len() * self.gruen.e_out_current_len();
+            match scanner.round(bind, pairs)? {
+                SpartanRound::Endpoints {
+                    zero,
+                    infinity,
+                    one,
+                } => {
+                    // The second difference of q is twice its quadratic coefficient.
+                    let step = one - zero + infinity + infinity;
+                    let two = one + step;
+                    let three = two + step + infinity + infinity;
+                    let mut samples = [zero, one, two, three];
+                    return Ok(self
+                        .gruen
+                        .round()
+                        .ok_or_else(|| eq_round_error(round))?
+                        .checked_round_poly(&mut samples, previous_claim, round)?);
+                }
+                SpartanRound::Dense(rows) => {
+                    if rows.len() != 2 * pairs {
+                        return Err(SumcheckKernelError::InvariantViolation {
+                            reason: "wrong RAM output gather length",
+                        });
+                    }
+                    // The final image claim includes addresses outside the IO mask.
+                    let (mask, val_final) = rows
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, [mask, diff])| (mask, diff + self.val_io.get(i)))
+                        .unzip();
+                    self.tables = Tables::Dense(Dense {
+                        mask: ActiveSlice::from_bound_mask(mask),
+                        val_final,
+                        scratch_val_final: Vec::new(),
+                    });
+                }
+            }
+        }
+        Ok(self
+            .dense()?
+            .message(&self.gruen, &self.val_io, round, previous_claim)?)
     }
 
     fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
+        self.dense()?;
         Ok(self.bind(bind)?)
     }
 }
 
-impl<F: JoltField> SumcheckKernel<F> for OutputCheckKernel<F> {
+impl<F: JoltField, S: RamOutputScanner<F>> SumcheckKernel<F> for OutputCheckKernel<F, S> {
     type Relation = RamOutputCheck<F>;
 
     fn output_claims(
@@ -375,7 +522,7 @@ impl<F: JoltField> SumcheckKernel<F> for OutputCheckKernel<F> {
     ) -> Result<RamOutputCheckOutputClaims<F>, SumcheckKernelError<F>> {
         self.progress.require_complete()?;
         Ok(RamOutputCheckOutputClaims {
-            val_final: self.val_final[0],
+            val_final: self.dense()?.val_final[0],
         })
     }
 
@@ -392,7 +539,7 @@ impl<F: JoltField> SumcheckKernel<F> for OutputCheckKernel<F> {
         self.progress.require_complete()?;
         for (public, got) in [
             (RamOutputCheckPublic::EqAddress, self.gruen.current_scalar()),
-            (RamOutputCheckPublic::IoMask, self.mask.get(0)),
+            (RamOutputCheckPublic::IoMask, self.dense()?.mask.get(0)),
             (RamOutputCheckPublic::ValIo, self.val_io.get(0)),
         ] {
             let id = JoltDerivedId::from(public);
@@ -610,10 +757,12 @@ mod tests {
             let mut kernel = OutputCheckKernel {
                 progress: RoundProgress::new(log_k),
                 gruen: GruenSplitEqPolynomial::new(&output_address, BindingOrder::LowToHigh),
-                mask: ActiveSlice::new(io_lo, io_hi, vec![Fr::from_u64(1); io_hi - io_lo]),
                 val_io: ActiveSlice::new(0, addresses, val_io.clone()),
-                val_final: val_final.clone(),
-                scratch_val_final: Vec::new(),
+                tables: Tables::<Fr, Infallible>::Dense(Dense {
+                    mask: ActiveSlice::new(io_lo, io_hi, vec![Fr::from_u64(1); io_hi - io_lo]),
+                    val_final: val_final.clone(),
+                    scratch_val_final: Vec::new(),
+                }),
             };
             let mut polys = [
                 Polynomial::new(EqPolynomial::<Fr>::evals(&output_address, None)),
@@ -658,7 +807,11 @@ mod tests {
                 .output_claims(&RamOutputCheckInputClaims::default())
                 .unwrap();
             assert_eq!(
-                (out.val_final, kernel.mask.get(0), kernel.val_io.get(0)),
+                (
+                    out.val_final,
+                    kernel.dense().unwrap().mask.get(0),
+                    kernel.val_io.get(0)
+                ),
                 (
                     polys[2].evals()[0],
                     polys[1].evals()[0],

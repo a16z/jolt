@@ -8,7 +8,6 @@ const PAR_PAIRS_THRESHOLD: usize = 256;
 #[cfg(not(feature = "field-inline"))]
 use crate::SumcheckKernelError;
 
-#[cfg(not(feature = "field-inline"))]
 pub enum SpartanRound<F> {
     Endpoints {
         zero: F,

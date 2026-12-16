@@ -652,6 +652,7 @@ mod matrix {
                 let registers = "RegistersClaimReduction::prepare";
                 let instruction = "InstructionClaimReduction::prepare";
                 let input = "InstructionInput::prepare";
+                let output = "RamOutputCheck::prepare";
                 let raf = "RamRafEvaluation::prepare";
                 let kernel = expected.get_mut(&(raf, "kernel")).expect("CPU RAM RAF");
                 assert!(kernel.contains("RafEvaluationKernel"), "{kernel}");
@@ -729,6 +730,15 @@ mod matrix {
                     type_name::<Scalar>(),
                 );
 
+                let kernel = expected
+                    .get_mut(&(output, "kernel"))
+                    .expect("CPU RAM output");
+                assert!(kernel.contains("OutputCheckKernel"), "{kernel}");
+                *kernel = format!(
+                    "jolt_kernels::optimized::ram_output_check::OutputCheckKernel<{}, jolt_kernels_cuda::output::CudaOutputScanner>",
+                    type_name::<Scalar>(),
+                );
+
                 for devices in gangs {
                     let cuda = CudaBackend::new(CudaConfig {
                         devices: devices.to_vec(),
@@ -742,6 +752,7 @@ mod matrix {
                         instruction,
                         "SpartanShift::prepare",
                         input,
+                        output,
                         raf,
                         #[cfg(not(feature = "field-inline"))]
                         "SpartanOuterUniskip::prepare",

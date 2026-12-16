@@ -65,7 +65,14 @@ pub(crate) struct PlanContext {
     pub resident: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TraceUse {
+    Rows,
+    AddressOnly,
+}
+
 pub(crate) struct Plan {
+    pub trace: TraceUse,
     pub rows: RandomAccessRows,
     pub shards: Vec<Shard>,
 }
@@ -89,13 +96,35 @@ impl PlanContext {
         self.trace_with(|_| scratch_bytes)
     }
 
+    pub(crate) fn worker_zero(self, scratch_bytes: usize) -> Result<Plan, Decline> {
+        self.plan(TraceUse::AddressOnly, |worker| {
+            if worker == 0 {
+                scratch_bytes
+            } else {
+                0
+            }
+        })
+    }
+
     fn trace_with(self, scratch_bytes: impl Fn(usize) -> usize) -> Result<Plan, Decline> {
+        self.plan(TraceUse::Rows, scratch_bytes)
+    }
+
+    fn plan(
+        self,
+        trace: TraceUse,
+        scratch_bytes: impl Fn(usize) -> usize,
+    ) -> Result<Plan, Decline> {
         let shard = self.rows.cycles() / self.workers;
         let physical = self.rows.physical_cycles();
         let mut shards = Vec::with_capacity(self.workers);
         for i in 0..self.workers {
             let range = (i * shard).min(physical)..((i + 1) * shard).min(physical);
-            let count = if self.resident { 0 } else { range.len() };
+            let count = if self.resident || trace == TraceUse::AddressOnly {
+                0
+            } else {
+                range.len()
+            };
             let bytes = count
                 .checked_mul(size_of::<JoltTraceRow>())
                 .and_then(|n| n.checked_add(scratch_bytes(i)))
@@ -104,6 +133,7 @@ impl PlanContext {
             shards.push(Shard { range, bytes });
         }
         Ok(Plan {
+            trace,
             rows: self.rows,
             shards,
         })
@@ -126,7 +156,9 @@ impl CudaConfig {
                 plan(PlanContext {
                     workers,
                     rows,
-                    resident: session.state::<Arc<ResidentTrace>>().is_some(),
+                    resident: session
+                        .state::<Arc<ResidentTrace>>()
+                        .is_some_and(|trace| trace.uploaded()),
                 })
             });
         let decision = match plan {

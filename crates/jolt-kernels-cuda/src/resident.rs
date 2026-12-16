@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use jolt_cuda::{
     Context, ContextOptions, CudaError, DeviceBuffer, DeviceGang, GangService, Lane,
@@ -15,9 +15,11 @@ use jolt_witness::{RandomAccessRows, RowSource};
 use crate::abi::{ClaimReductionKernels, RafKernels, ShiftKernels};
 use crate::claim_reduction::{Reduction, Scan};
 use crate::input::{InputRequest, InputWorker};
+use crate::output::{OutputRequest, OutputWorker};
 use crate::raf::RafRequest;
+use crate::ram::RamFinal;
 use crate::shift::Scan as ShiftScan;
-use crate::slot::{device_error, Plan};
+use crate::slot::{device_error, Plan, TraceUse};
 #[cfg(not(feature = "field-inline"))]
 use crate::spartan::{Scan as SpartanScan, SpartanWorker};
 use crate::Scalar;
@@ -58,6 +60,8 @@ impl ServiceFactory for Factory {
             #[cfg(not(feature = "field-inline"))]
             spartan: SpartanWorker::load(context)?,
             input: InputWorker::load(context)?,
+            output: OutputWorker::load(context)?,
+            final_ram: RamFinal::default(),
             raf: RafKernels::load(context)?,
             traces: HashMap::new(),
             staging: None,
@@ -71,6 +75,8 @@ struct Worker {
     #[cfg(not(feature = "field-inline"))]
     spartan: SpartanWorker,
     input: InputWorker,
+    output: OutputWorker,
+    final_ram: RamFinal,
     raf: RafKernels<Scalar>,
     traces: HashMap<u64, DeviceBuffer<u8>>,
     staging: Option<Staging>,
@@ -86,6 +92,8 @@ enum Request {
     #[cfg(not(feature = "field-inline"))]
     Spartan(SpartanScan),
     Input(InputRequest),
+    Output(OutputRequest),
+    Idle,
     Raf(RafRequest),
     Release,
 }
@@ -109,6 +117,8 @@ impl GangService for Worker {
                 self.reductions
                     .scan(context, Self::rows(&self.traces, id)?, reduction, scan)?
             }
+            Request::Output(request) => self.output.scan(context, id, &self.final_ram, request)?,
+            Request::Idle => Vec::new(),
             Request::Raf(scan) => self
                 .raf
                 .scan(context, Self::rows(&self.traces, id)?, scan)?,
@@ -129,6 +139,8 @@ impl GangService for Worker {
                 #[cfg(not(feature = "field-inline"))]
                 self.spartan.release(id);
                 self.input.release(id);
+                self.output.release(id);
+                self.final_ram.release(id);
                 let _ = self.traces.remove(&id);
                 Vec::new()
             }
@@ -232,7 +244,7 @@ impl Runtime {
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 pub(crate) struct ResidentTrace {
     pub cycles: usize,
-    trace_bytes: usize,
+    trace_bytes: OnceLock<usize>,
     id: u64,
     #[cfg_attr(feature = "allocative", allocative(skip))]
     runtime: Arc<Runtime>,
@@ -246,21 +258,29 @@ impl ResidentTrace {
         session: &mut ProofSession,
         plan: Plan,
     ) -> Result<Arc<Self>, KernelError<Scalar>> {
-        if let Some(trace) = session.state::<Arc<Self>>() {
+        let trace = if let Some(trace) = session.state::<Arc<Self>>() {
             if !Arc::ptr_eq(runtime, &trace.runtime) || trace.cycles != plan.rows.cycles() {
                 return Err(KernelError::InvariantViolation {
                     reason: "resident trace belongs to another gang or domain",
                 });
             }
-            return Ok(Arc::clone(trace));
+            Arc::clone(trace)
+        } else {
+            let trace = Arc::new(Self {
+                cycles: plan.rows.cycles(),
+                trace_bytes: OnceLock::new(),
+                id: runtime.next_id.fetch_add(1, Ordering::Relaxed),
+                runtime: Arc::clone(runtime),
+                transfers: Mutex::default(),
+            });
+            session.park(Arc::clone(&trace));
+            trace
+        };
+        // The first admitted slot may only need an address table. Keep
+        // its transfer tally but defer the row upload until a scan needs it.
+        if plan.trace == TraceUse::AddressOnly || trace.uploaded() {
+            return Ok(trace);
         }
-        let trace = Arc::new(Self {
-            cycles: plan.rows.cycles(),
-            trace_bytes: plan.rows.physical_cycles() * size_of::<JoltTraceRow>(),
-            id: runtime.next_id.fetch_add(1, Ordering::Relaxed),
-            runtime: Arc::clone(runtime),
-            transfers: Mutex::default(),
-        });
         let requests = plan.shards.into_iter().map(|shard| Request::Upload {
             rows: plan.rows.clone(),
             range: shard.range,
@@ -268,8 +288,14 @@ impl ResidentTrace {
         let _ = tracing::info_span!("ResidentTrace::upload")
             .in_scope(|| trace.wave(requests))
             .map_err(device_error)?;
-        session.park(Arc::clone(&trace));
+        let _ = trace
+            .trace_bytes
+            .set(plan.rows.physical_cycles() * size_of::<JoltTraceRow>());
         Ok(trace)
+    }
+
+    pub(crate) fn uploaded(&self) -> bool {
+        self.trace_bytes.get().is_some()
     }
 
     pub fn workers(&self) -> usize {
@@ -313,6 +339,21 @@ impl ResidentTrace {
         self.wave(scans.map(Request::Input))
     }
 
+    pub fn output(&self, request: OutputRequest) -> Result<Vec<Scalar>, CudaError> {
+        self.first(Request::Output(request))
+    }
+
+    fn first(&self, request: Request) -> Result<Vec<Scalar>, CudaError> {
+        let requests = std::iter::once(request).chain((1..self.workers()).map(|_| Request::Idle));
+        self.wave(requests)?
+            .into_iter()
+            .next()
+            .ok_or(CudaError::Contract {
+                operation: "worker zero reply",
+                violation: Violation::MissingAllocation,
+            })
+    }
+
     fn wave(&self, requests: impl Iterator<Item = Request>) -> Result<Vec<Vec<Scalar>>, CudaError> {
         let requests = requests.map(|request| (self.id, request)).collect();
         let replies = self
@@ -340,7 +381,7 @@ impl Drop for ResidentTrace {
             let h2d = tally.host_to_device;
             let d2h = tally.device_to_host;
             tracing::info!(
-                cuda_trace_bytes = self.trace_bytes,
+                cuda_trace_bytes = self.trace_bytes.get().copied().unwrap_or_default(),
                 h2d_count = h2d.count,
                 h2d_bytes = h2d.bytes,
                 h2d_ns = h2d.wall.as_nanos() as u64,
