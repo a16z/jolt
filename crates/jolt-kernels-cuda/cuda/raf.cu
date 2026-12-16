@@ -22,7 +22,9 @@ __device__ void scatter(const uint8_t *bytes, uint32_t live, uint64_t lowest,
     if (address.invalid) atomicExch(slots + 2ull * F::LIMBS * words, 1ull);
     if (!address.mapped) return;
     const uint64_t width = 1ull << log_width;
-    const F w = eq[t & (width - 1)] * eq[width + (t >> log_width)];
+    const auto mid = (t >> log_width) & (width - 1);
+    const F upper = eq[width + mid] * eq[2*width + (t >> (2*log_width))];
+    const F w = eq[t & (width - 1)] * upper;
     // At most 2^32 rows contribute, so each sum of 32-bit halves fits
     // in u64 even if every access hits the same word.
 #pragma unroll

@@ -176,9 +176,9 @@ kernels! {
         /// Cover words buckets. sums holds two u64 slots per field limb per
         /// bucket and one trailing u64 invalid-address flag.
         fn raf_clear(words: u32, sums: DevicePtrMut<u64>);
-        /// Cover live complete rows. log_width < 32. eq holds 2^log_width
-        /// inner weights, then one outer weight per group of 2^log_width
-        /// rows, including a partial group. sums was cleared by raf_clear.
+        /// Cover live complete rows. log_width < 16. For W = 2^log_width,
+        /// eq holds W low, W middle and ceil(live/W²) high weights.
+        /// sums was cleared by raf_clear.
         fn raf_scatter(rows: DevicePtr<u8>, live: u32, lowest: u64, words: u32, eq: DevicePtr<F>, log_width: u32, sums: DevicePtrMut<u64>);
         /// Cover words buckets in raf_scatter's sums. out receives one
         /// field element per bucket and the invalid-address flag.
