@@ -12,7 +12,7 @@ impl<F: JoltField> Drop for OptimizedInstructionReadRafKernel<F> {
 }
 
 impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
-    fn init_cycle_rounds(&mut self) -> Result<(), SumcheckKernelError<F>> {
+    pub(super) fn combined_table(&self) -> Vec<F> {
         let gamma_sqr = self.gamma * self.gamma;
         let empty_bits = LookupBits::new(0, 0);
         let table_values: Vec<F> = LookupTableKind::<RISCV_XLEN>::iter()
@@ -35,7 +35,7 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
             raf_identity += gamma_sqr * self.gamma * self.raf_upper_all_ones.checkpoint;
         }
 
-        let combined_table: Vec<F> = (0..=u8::MAX)
+        (0..=u8::MAX)
             .map(|packed| {
                 let table_value = usize::from(packed & 0x7f)
                     .checked_sub(1)
@@ -48,7 +48,11 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
                 };
                 table_value + raf_value
             })
-            .collect();
+            .collect()
+    }
+
+    fn init_cycle_rounds(&mut self) -> Result<(), SumcheckKernelError<F>> {
+        let combined_table = self.combined_table();
 
         // `ra_i = Π_{phases p of i} v_p[chunk_p]`: phase pairs tensor into
         // 2^16-entry columns over 16-bit lookup-index chunks, so 16-bit
@@ -145,36 +149,8 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
     pub(super) fn bind(&mut self, challenge: F) -> Result<(), SumcheckKernelError<F>> {
         let round = self.progress.bound();
         if self.progress.bound() < self.address_bits() {
-            let bind_dense = |table: &mut Polynomial<F>| {
-                table.bind_with_order(challenge, BindingOrder::HighToLow);
-            };
-            // A phase's tables start at 256 entries and halve every round:
-            // binding sequentially costs less than dispatching a parallel region.
-            self.prefix_tables.iter_mut().for_each(bind_dense);
-            self.suffix_tables
-                .iter_mut()
-                .for_each(|(_, suffixes)| suffixes.iter_mut().for_each(bind_dense));
-            self.raf_left.bind(challenge);
-            self.raf_right.bind(challenge);
-            self.raf_identity.bind(challenge);
-            if CANONICAL_INSTRUCTION_ADDRESS {
-                self.raf_upper_all_ones.bind(challenge);
-            }
-            self.phase_challenges.push(challenge);
-
-            if self.phase_challenges.len() == CHUNK_LEN {
-                let phase = self.progress.bound() / CHUNK_LEN;
-                self.v_tables.push(eq_table(&self.phase_challenges));
-                for (&index, table) in self.prefix_indices.iter().zip(&self.prefix_tables) {
-                    self.prefix_checkpoints[index] = PrefixEval::from(table.evals()[0]);
-                }
-                self.raf_left.checkpoint = self.raf_left.prefix.evals()[0];
-                self.raf_right.checkpoint = self.raf_right.prefix.evals()[0];
-                self.raf_identity.checkpoint = self.raf_identity.prefix.evals()[0];
-                if CANONICAL_INSTRUCTION_ADDRESS {
-                    self.raf_upper_all_ones.checkpoint = self.raf_upper_all_ones.prefix.evals()[0];
-                }
-
+            if self.bind_address(challenge) {
+                let phase = round / CHUNK_LEN;
                 if phase + 1 < self.phases() {
                     self.init_phase(phase + 1).map_err(rows_unavailable)?;
                 } else {
@@ -182,27 +158,69 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
                 }
             }
         } else {
-            let cycle = self
-                .cycle
-                .as_mut()
-                .ok_or(SumcheckError::MissingEvaluationSource { kind: "opening" })?;
-            cycle
-                .gruen
-                .round_mut()
-                .ok_or_else(|| eq_round_error(round))?
-                .bind(challenge);
-            cycle.combined_val.bind(challenge);
-            match &mut cycle.ra {
-                CycleRa::Lazy(ra) => ra.bind(challenge),
-                CycleRa::Streamed(ra) => {
-                    if let Some(dense) = ra.bind(challenge).map_err(rows_unavailable)? {
-                        cycle.ra = CycleRa::Lazy(dense);
-                    }
-                }
-            }
+            self.bind_cycle(challenge)?;
             self.push_cycle_challenge(challenge);
         }
         self.progress.advance();
+        Ok(())
+    }
+
+    pub(super) fn bind_address(&mut self, challenge: F) -> bool {
+        let bind_dense = |table: &mut Polynomial<F>| {
+            table.bind_with_order(challenge, BindingOrder::HighToLow);
+        };
+        // A phase's tables start at 256 entries and halve every round:
+        // binding sequentially costs less than dispatching a parallel region.
+        self.prefix_tables.iter_mut().for_each(bind_dense);
+        self.suffix_tables
+            .iter_mut()
+            .for_each(|(_, suffixes)| suffixes.iter_mut().for_each(bind_dense));
+        self.raf_left.bind(challenge);
+        self.raf_right.bind(challenge);
+        self.raf_identity.bind(challenge);
+        if CANONICAL_INSTRUCTION_ADDRESS {
+            self.raf_upper_all_ones.bind(challenge);
+        }
+        self.phase_challenges.push(challenge);
+
+        if self.phase_challenges.len() == CHUNK_LEN {
+            self.v_tables.push(eq_table(&self.phase_challenges));
+            for (&index, table) in self.prefix_indices.iter().zip(&self.prefix_tables) {
+                self.prefix_checkpoints[index] = PrefixEval::from(table.evals()[0]);
+            }
+            self.raf_left.checkpoint = self.raf_left.prefix.evals()[0];
+            self.raf_right.checkpoint = self.raf_right.prefix.evals()[0];
+            self.raf_identity.checkpoint = self.raf_identity.prefix.evals()[0];
+            if CANONICAL_INSTRUCTION_ADDRESS {
+                self.raf_upper_all_ones.checkpoint = self.raf_upper_all_ones.prefix.evals()[0];
+            }
+
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn bind_cycle(&mut self, challenge: F) -> Result<(), SumcheckKernelError<F>> {
+        let round = self.progress.bound();
+        let cycle = self
+            .cycle
+            .as_mut()
+            .ok_or(SumcheckError::MissingEvaluationSource { kind: "opening" })?;
+        cycle
+            .gruen
+            .round_mut()
+            .ok_or_else(|| eq_round_error(round))?
+            .bind(challenge);
+        cycle.combined_val.bind(challenge);
+        match &mut cycle.ra {
+            CycleRa::Lazy(ra) => ra.bind(challenge),
+            CycleRa::Streamed(ra) => {
+                if let Some(dense) = ra.bind(challenge).map_err(rows_unavailable)? {
+                    cycle.ra = CycleRa::Lazy(dense);
+                }
+            }
+        }
         Ok(())
     }
 }

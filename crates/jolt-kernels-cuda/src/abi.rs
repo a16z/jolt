@@ -262,3 +262,49 @@ kernels! {
         fn reg_reduce(partials: DevicePtr<F>, blocks: u32, out: DevicePtrMut<F>);
     }
 }
+
+kernels! {
+    pub struct LookupKernels {
+        /// Cover live complete trace rows in whole warps. The tag table
+        /// covers every live tag. Write two limbs and one flag per row,
+        /// OR the selected tables into a zeroed word. Disjoint buffers.
+        fn lookup_rows(rows: DevicePtr<u8>, live: u32, tags: DevicePtr<u8>, bits: DevicePtrMut<u64>, flags: DevicePtrMut<u8>, present: DevicePtrMut<u64>);
+    }
+}
+
+kernels! {
+    pub struct ReadRafKernels<F: CudaField> {
+        /// Cover the larger of words sum slots and 65536 histogram entries.
+        fn read_clear(words: u32, sums: DevicePtrMut<u64>, hist: DevicePtrMut<u32>);
+        /// Cover n < 2^31 live rows with whole warps. Two index limbs, one
+        /// flag, rank and weight per row. shift in 0, 8, ..., 120. For shift 120
+        /// supply split eq factors of width 2^log_width (<2^32) covering n,
+        /// otherwise 256 previous-digit weights. Hist has 65536 cleared counts.
+        fn read_count(bits: DevicePtr<u64>, flags: DevicePtr<u8>, n: u32, shift: u32, eq: DevicePtr<F>, log_width: u32, u: DevicePtrMut<F>, rank: DevicePtrMut<u32>, hist: DevicePtrMut<u32>);
+        /// One 256-thread block. Convert counts to offsets in place, write
+        /// the 65537 job boundaries. Each job handles up to 512 rows.
+        fn read_offsets(hist: DevicePtrMut<u32>, jobs: DevicePtrMut<u32>);
+        /// Same rows, shift, ranks and scanned counts as read_count and
+        /// read_offsets. Cover n entries and write their permutation.
+        fn read_sort(bits: DevicePtr<u64>, flags: DevicePtr<u8>, n: u32, shift: u32, hist: DevicePtr<u32>, rank: DevicePtr<u32>, order: DevicePtrMut<u32>);
+        /// One 128-thread block per job. Same permutation, rows, weights and
+        /// offsets as above. Layout has 128 entries, each selected table's
+        /// suffix range lies inside lanes. Clear 2*LIMBS*256*lanes sum slots.
+        fn read_bins(bits: DevicePtr<u64>, n: u32, shift: u32, canonical: u32, hist: DevicePtr<u32>, jobs: DevicePtr<u32>, order: DevicePtr<u32>, u: DevicePtr<F>, layout: DevicePtr<u64>, sums: DevicePtrMut<u64>);
+        /// Read 2*LIMBS halves per output, each summed over at most 2^32 rows.
+        fn read_finish(sums: DevicePtr<u64>, n: u32, out: DevicePtrMut<F>);
+        /// Cover n flags with matching split equality weights (log_width <32).
+        /// Flags hold table+1 in the low bits and RAF in the high bit.
+        /// Clear 2*LIMBS sum slots per table and one additional RAF lane.
+        fn read_flags(flags: DevicePtr<u8>, n: u32, eq: DevicePtr<F>, log_width: u32, tables: u32, sums: DevicePtrMut<u64>);
+        /// Cover ceil(live/2) pairs with whole warps. If binding, live is
+        /// ceil(previous/2) and bound has live*cols entries. The source is
+        /// either the first two-limb index and byte-flag columns, or a
+        /// disjoint dense buffer with previous*cols entries. cols is 2, 3, 5, 9
+        /// or 17. tables holds 17 rows of 256. Split eq covers all pairs at
+        /// the offsets with log_width <32. Emit cols+1 partials per block.
+        fn read_cycle(bits: DevicePtr<u64>, flags: DevicePtr<u8>, tables: DevicePtr<F>, src: DevicePtr<F>, previous: u32, cols: u32, dense: u32, bind: u32, r: F, bound: DevicePtrMut<F>, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, partials: DevicePtrMut<F>);
+        /// One whole-warp block per scalar, reducing blocks partials each.
+        fn read_reduce(partials: DevicePtr<F>, blocks: u32, out: DevicePtrMut<F>);
+    }
+}

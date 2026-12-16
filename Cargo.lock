@@ -3898,6 +3898,7 @@ dependencies = [
  "jolt-cuda-build",
  "jolt-field",
  "jolt-kernels",
+ "jolt-lookup-tables",
  "jolt-openings",
  "jolt-poly",
  "jolt-program",

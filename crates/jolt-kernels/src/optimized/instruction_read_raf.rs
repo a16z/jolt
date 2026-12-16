@@ -38,6 +38,7 @@
 
 use crate::optimized::support::eq_round_error;
 mod cycle_groups;
+pub(crate) mod device;
 mod streaming;
 
 use cycle_groups::CyclePairGroups;
@@ -2117,6 +2118,16 @@ impl<F: JoltField> SumcheckKernel<F> for OptimizedInstructionReadRafKernel<F> {
             instruction_raf_flag += tail_mass;
         }
 
+        Self::final_claims(cycle, lookup_table_flags, instruction_raf_flag)
+    }
+}
+
+impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
+    fn final_claims(
+        cycle: &CycleState<F>,
+        lookup_table_flags: Vec<F>,
+        instruction_raf_flag: F,
+    ) -> Result<InstructionReadRafOutputClaims<F>, SumcheckKernelError<F>> {
         let CycleRa::Lazy(ra) = &cycle.ra else {
             return Err(SumcheckKernelError::InvariantViolation {
                 reason: "cycle tables streamed after full binding",

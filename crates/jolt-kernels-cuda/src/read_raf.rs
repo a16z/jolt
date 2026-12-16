@@ -1,0 +1,705 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use jolt_claims::protocols::jolt::geometry::instruction::CANONICAL_INSTRUCTION_ADDRESS;
+use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Module, Stream, Violation};
+use jolt_field::Zero;
+use jolt_kernels::__device::{
+    ReadRafCycle, ReadRafPhase, ReadRafScanner, ReadRafStep, READ_RAF_CHUNK,
+};
+use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
+use jolt_lookup_tables::{LookupTableKind, XLEN};
+use jolt_poly::TensorEqTable;
+use jolt_verifier::stages::stage5::InstructionReadRaf;
+use jolt_witness::JoltWitnessPlane;
+
+use crate::abi::ReadRafKernels;
+use crate::lookup::Lookup;
+use crate::prefix::dimension;
+use crate::resident::{ResidentTrace, Runtime};
+use crate::rounds::{
+    download, round_error, upload, Buffer, RoundPlan, RoundScratch, HOST_PAIRS, THREADS,
+};
+use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::Scalar;
+
+type Relation = InstructionReadRaf<Scalar>;
+type Kernels = ReadRafKernels<Scalar>;
+type Table = LookupTableKind<XLEN>;
+type Device = <Scalar as AbiType>::Device;
+const FIELD: usize = size_of::<Device>();
+const KEYS: usize = 1 << 16;
+const RAF: usize = 6;
+const DIGITS: usize = 16;
+const CHUNK: usize = READ_RAF_CHUNK;
+const _: () = assert!(CHUNK == 256 && Table::COUNT <= 64 && THREADS == 128);
+
+pub(crate) struct ReadRaf;
+
+pub(crate) struct Layout {
+    words: [u64; 128],
+    count: usize,
+}
+
+impl Layout {
+    fn new(present: u64) -> Self {
+        let mut words = [0; 128];
+        let mut lanes = RAF;
+        for (word, table) in words.iter_mut().skip(1).zip(Table::iter()) {
+            if present & (1 << table.index()) == 0 {
+                continue;
+            }
+            let ops = table.suffixes();
+            *word = ops.len() as u64 | ((lanes as u64) << 3);
+            for (i, op) in ops.iter().enumerate() {
+                *word |= (*op as u64) << (16 + 8 * i);
+            }
+            lanes += ops.len();
+        }
+        Self {
+            words,
+            count: lanes * CHUNK,
+        }
+    }
+}
+
+impl DeviceKernel<Relation> for ReadRaf {
+    fn plan(
+        &self,
+        cx: PlanContext,
+        inputs: &ProverInputs<'_, Scalar, Relation>,
+    ) -> Result<Plan, Decline> {
+        let dims = inputs.relation.dimensions();
+        let log = dims.log_t();
+        let virtuals = dims.num_virtual_ra_polys();
+        let workers = cx.workers;
+        let cycles = cx.rows.cycles();
+        if log > 30
+            || cycles != 1usize << log
+            || dims.instruction_address_bits() != 128
+            || !DIGITS.is_multiple_of(virtuals)
+            || Table::iter().any(|t| {
+                let ops = t.suffixes();
+                ops.len() > 5 || ops.iter().any(|op| *op as u8 >= 66)
+            })
+        {
+            return Err(Decline::UnsupportedShape("instruction read-RAF geometry"));
+        }
+        let columns = virtuals + 1;
+        let local = cycles / workers;
+        let high = 1usize << (log / 2);
+        if local / 2 <= HOST_PAIRS || high < workers {
+            return Err(Decline::BelowMinimumSize);
+        }
+        let eq = cycles / high + high / workers;
+        let count = Layout::new(u64::MAX).count;
+        let physical = cx.rows.physical_cycles();
+        cx.trace_with(|i| {
+            let live = physical.saturating_sub(i * local).min(local);
+            let address = (live + eq.max(CHUNK) + count * 3) * FIELD
+                + (2 * KEYS + 1 + 2 * live) * size_of::<u32>()
+                + 128 * size_of::<u64>();
+            let cycle = (CHUNK * (DIGITS + 1)
+                + RoundScratch::fields_for(log, workers, columns + 1)
+                + columns * (live.div_ceil(2) + live.div_ceil(4)))
+                * FIELD;
+            Lookup::bytes(live) + address.max(cycle)
+        })
+    }
+
+    fn prepare(
+        &self,
+        runtime: &Arc<Runtime>,
+        plan: Plan,
+        session: &mut ProofSession,
+        _witness: &dyn JoltWitnessPlane<Scalar>,
+        inputs: ProverInputs<'_, Scalar, Relation>,
+    ) -> Kernel<Relation> {
+        let live = plan.rows.physical_cycles();
+        let dims = inputs.relation.dimensions();
+        let point = &inputs.points.lookup_output;
+        if point.len() != dims.log_t() {
+            return Err(KernelError::TableSizeMismatch {
+                table: "instruction claim-reduction point".to_owned(),
+                expected: dims.log_t(),
+                got: point.len(),
+            });
+        }
+        let trace = ResidentTrace::acquire(runtime, session, plan)?;
+        let present = trace.ensure_lookup().map_err(device_error)?;
+        let layout = Arc::new(Layout::new(present));
+        let scanner = CudaReadRaf {
+            trace,
+            columns: dims.num_virtual_ra_polys() + 1,
+            count: layout.count,
+        };
+        let requests = scanner.shards(point).map(|eq| ReadRafRequest::Start {
+            layout: Arc::clone(&layout),
+            eq,
+        });
+        let first = scanner.sum(requests, scanner.count).map_err(device_error)?;
+        scanner.prepare(inputs, live, present, ReadRafPhase(first))
+    }
+}
+
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+struct CudaReadRaf {
+    trace: Arc<ResidentTrace>,
+    columns: usize,
+    count: usize,
+}
+
+pub(crate) struct EqShard {
+    values: Vec<Scalar>,
+    log_width: u32,
+}
+
+pub(crate) enum ReadRafRequest {
+    Start {
+        layout: Arc<Layout>,
+        eq: EqShard,
+    },
+    Phase {
+        shift: usize,
+        weights: Arc<[Device]>,
+    },
+    Cycle {
+        pairs: usize,
+        columns: usize,
+        plan: RoundPlan,
+        tables: Arc<[Scalar]>,
+    },
+    Bind {
+        pairs: usize,
+        r: Scalar,
+    },
+    Flags(EqShard),
+}
+
+impl CudaReadRaf {
+    fn shards(&self, point: &[Scalar]) -> impl Iterator<Item = EqShard> {
+        let eq = TensorEqTable::new(point);
+        let height = eq.e_out().len() / self.trace.workers();
+        (0..self.trace.workers()).map(move |worker| EqShard {
+            values: eq
+                .e_in()
+                .iter()
+                .chain(eq.e_out().iter().skip(worker * height).take(height))
+                .copied()
+                .collect(),
+            log_width: eq.e_in().len().ilog2(),
+        })
+    }
+
+    fn sum(
+        &self,
+        requests: impl Iterator<Item = ReadRafRequest>,
+        count: usize,
+    ) -> Result<Vec<Scalar>, CudaError> {
+        let mut results = vec![Scalar::zero(); count];
+        for reply in self.trace.read_raf(requests)? {
+            if reply.len() != count {
+                return Err(invalid());
+            }
+            for (sum, term) in results.iter_mut().zip(reply) {
+                *sum += term;
+            }
+        }
+        Ok(results)
+    }
+}
+
+impl ReadRafScanner<Scalar> for CudaReadRaf {
+    fn phase(
+        &self,
+        suffix_bits: usize,
+        previous: &[Scalar],
+    ) -> Result<ReadRafPhase<Scalar>, SumcheckKernelError<Scalar>> {
+        let weights: Arc<_> = previous
+            .iter()
+            .copied()
+            .map(AbiType::to_device)
+            .collect::<Arc<[_]>>();
+        let requests = (0..self.trace.workers()).map(|_| ReadRafRequest::Phase {
+            shift: suffix_bits,
+            weights: Arc::clone(&weights),
+        });
+        self.sum(requests, self.count)
+            .map(ReadRafPhase)
+            .map_err(round_error)
+    }
+
+    fn cycle(
+        &self,
+        step: ReadRafCycle<'_, Scalar>,
+        pairs: usize,
+    ) -> Result<ReadRafStep<Scalar>, SumcheckKernelError<Scalar>> {
+        let workers = self.trace.workers();
+        if !pairs.is_multiple_of(workers) || pairs < workers {
+            return Err(round_error(invalid()));
+        }
+        let local = pairs / workers;
+        let count = self.columns;
+        let requests: Vec<_> = match step {
+            ReadRafCycle::Start {
+                combined,
+                tail,
+                digits,
+                eq,
+            } => {
+                let tables: Arc<[Scalar]> = combined
+                    .iter()
+                    .chain(digits.iter().flatten())
+                    .chain(tail)
+                    .copied()
+                    .collect();
+                RoundPlan::shards(eq, workers)
+                    .map_err(round_error)?
+                    .into_iter()
+                    .map(|plan| ReadRafRequest::Cycle {
+                        pairs: local,
+                        columns: count,
+                        plan,
+                        tables: Arc::clone(&tables),
+                    })
+                    .collect()
+            }
+            ReadRafCycle::Bind(r) => (0..workers)
+                .map(|_| ReadRafRequest::Bind { pairs: local, r })
+                .collect(),
+        };
+        if local > HOST_PAIRS {
+            return self
+                .sum(requests.into_iter(), count + 1)
+                .map(ReadRafStep::Samples)
+                .map_err(round_error);
+        }
+        let mut columns: Vec<_> = (0..count).map(|_| Vec::with_capacity(2 * pairs)).collect();
+        for shard in self
+            .trace
+            .read_raf(requests.into_iter())
+            .map_err(round_error)?
+        {
+            if shard.len() != 2 * local * count {
+                return Err(round_error(invalid()));
+            }
+            for row in shard.chunks_exact(count) {
+                for (col, x) in columns.iter_mut().zip(row) {
+                    col.push(*x);
+                }
+            }
+        }
+        Ok(ReadRafStep::Columns(columns))
+    }
+
+    fn flags(&self, point: &[Scalar]) -> Result<Vec<Scalar>, SumcheckKernelError<Scalar>> {
+        self.sum(
+            self.shards(point).map(ReadRafRequest::Flags),
+            Table::COUNT + 1,
+        )
+        .map_err(round_error)
+    }
+}
+
+fn invalid() -> CudaError {
+    CudaError::Contract {
+        operation: "instruction read-RAF state",
+        violation: Violation::MissingAllocation,
+    }
+}
+
+pub(crate) struct ReadRafWorker {
+    kernels: Kernels,
+    states: HashMap<u64, State>,
+}
+
+enum State {
+    Address(Address),
+    Cycle(Cycle),
+}
+
+struct Bins {
+    hist: DeviceBuffer<u32>,
+    sums: DeviceBuffer<u64>,
+    out: Buffer,
+}
+
+impl Bins {
+    fn new(stream: Stream<'_>, count: usize) -> Result<Self, CudaError> {
+        Ok(Self {
+            hist: DeviceBuffer::alloc(stream, KEYS)?,
+            sums: DeviceBuffer::alloc(stream, count * (FIELD / 4))?,
+            out: Buffer::alloc(stream, count)?,
+        })
+    }
+
+    #[expect(unsafe_code, reason = "typed histogram initialization")]
+    fn clear(&mut self, kernels: &Kernels, stream: Stream<'_>) -> Result<(), CudaError> {
+        let n = dimension(self.sums.len())?;
+        // SAFETY: one thread per slot in both disjoint arrays.
+        unsafe {
+            kernels.read_clear.launch(
+                stream,
+                Grid::new(n.max(KEYS as u32).div_ceil(THREADS), THREADS),
+                n,
+                &mut self.sums,
+                &mut self.hist,
+            )
+        }
+    }
+
+    #[expect(unsafe_code, reason = "typed reduction of bounded limb sums")]
+    fn finish(&mut self, kernels: &Kernels, stream: Stream<'_>) -> Result<Vec<Scalar>, CudaError> {
+        let n = dimension(self.out.len())?;
+        // SAFETY: new reserves one u64 per 32-bit field digit.
+        unsafe {
+            kernels.read_finish.launch(
+                stream,
+                Grid::new(n.div_ceil(THREADS), THREADS),
+                &self.sums,
+                n,
+                &mut self.out,
+            )?;
+        }
+        download(stream, &self.out, self.out.len())
+    }
+}
+
+struct Address {
+    bins: Bins,
+    rank: DeviceBuffer<u32>,
+    order: DeviceBuffer<u32>,
+    jobs: DeviceBuffer<u32>,
+    layout: DeviceBuffer<u64>,
+    weights: Buffer,
+    u: Buffer,
+    log_width: u32,
+    shift: usize,
+}
+
+impl Address {
+    fn new(
+        stream: Stream<'_>,
+        live: usize,
+        eq: EqShard,
+        layout: &Layout,
+    ) -> Result<Self, CudaError> {
+        if eq.log_width >= 32
+            || eq.values.len() < (1 << eq.log_width) + live.div_ceil(1 << eq.log_width)
+        {
+            return Err(invalid());
+        }
+        let mut words = DeviceBuffer::alloc(stream, layout.words.len())?;
+        words.copy_in(stream, 0, &layout.words)?;
+        let mut values = eq.values;
+        values.resize(values.len().max(CHUNK), Scalar::zero());
+        Ok(Self {
+            bins: Bins::new(stream, layout.count)?,
+            rank: DeviceBuffer::alloc(stream, live)?,
+            order: DeviceBuffer::alloc(stream, live)?,
+            jobs: DeviceBuffer::alloc(stream, KEYS + 1)?,
+            layout: words,
+            weights: upload(stream, &values)?,
+            u: Buffer::alloc(stream, live)?,
+            log_width: eq.log_width,
+            shift: 120,
+        })
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "typed permutation and segmented suffix reductions"
+    )]
+    fn scan(
+        &mut self,
+        kernels: &Kernels,
+        stream: Stream<'_>,
+        lookup: &Lookup,
+    ) -> Result<Vec<Scalar>, CudaError> {
+        let n = dimension(lookup.len())?;
+        if n == 0 {
+            return Ok(vec![Scalar::zero(); self.bins.out.len()]);
+        }
+        if n as usize != self.u.len() || lookup.bits.len() != 2 * lookup.len() {
+            return Err(invalid());
+        }
+        let grid = Grid::new(n.div_ceil(THREADS), THREADS);
+        let shift = dimension(self.shift)?;
+        self.bins.clear(kernels, stream)?;
+        // SAFETY: ranks are unique within each byte-pair bucket. Scanning
+        // counts partitions the n slots. Rounding each nonempty bucket up to
+        // 512 rows adds at most one job per key. Layout covers all live tables.
+        unsafe {
+            kernels.read_count.launch(
+                stream,
+                grid,
+                &lookup.bits,
+                &lookup.flags,
+                n,
+                shift,
+                &self.weights,
+                self.log_width,
+                &mut self.u,
+                &mut self.rank,
+                &mut self.bins.hist,
+            )?;
+            kernels.read_offsets.launch(
+                stream,
+                Grid::new(1, 256),
+                &mut self.bins.hist,
+                &mut self.jobs,
+            )?;
+            kernels.read_sort.launch(
+                stream,
+                grid,
+                &lookup.bits,
+                &lookup.flags,
+                n,
+                shift,
+                &self.bins.hist,
+                &self.rank,
+                &mut self.order,
+            )?;
+            kernels.read_bins.launch(
+                stream,
+                Grid::new(n.div_ceil(512) + KEYS as u32, THREADS),
+                &lookup.bits,
+                n,
+                shift,
+                u32::from(CANONICAL_INSTRUCTION_ADDRESS),
+                &self.bins.hist,
+                &self.jobs,
+                &self.order,
+                &self.u,
+                &self.layout,
+                &mut self.bins.sums,
+            )?;
+        }
+        self.bins.finish(kernels, stream)
+    }
+}
+
+struct Cycle {
+    columns: usize,
+    live: usize,
+    dense: bool,
+    tables: Buffer,
+    tail: Vec<Scalar>,
+    data: Buffer,
+    spare: Buffer,
+    scratch: RoundScratch,
+}
+
+impl Cycle {
+    fn new(
+        stream: Stream<'_>,
+        live: usize,
+        columns: usize,
+        pairs: usize,
+        tables: &[Scalar],
+        plan: RoundPlan,
+    ) -> Result<Self, CudaError> {
+        if !(2..=DIGITS + 1).contains(&columns)
+            || !DIGITS.is_multiple_of(columns - 1)
+            || tables.len() != (DIGITS + 1) * CHUNK + columns
+            || live > pairs * 2
+        {
+            return Err(invalid());
+        }
+        let (tables, tail) = tables.split_at((DIGITS + 1) * CHUNK);
+        Ok(Self {
+            columns,
+            live,
+            dense: false,
+            tables: upload(stream, tables)?,
+            tail: tail.to_vec(),
+            data: Buffer::alloc(stream, columns * live.div_ceil(2))?,
+            spare: Buffer::alloc(stream, columns * live.div_ceil(4))?,
+            scratch: RoundScratch::with_terms(stream, plan, pairs, live.div_ceil(2), columns + 1)?,
+        })
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "typed cycle reductions over decreasing disjoint columns"
+    )]
+    fn sample(
+        &mut self,
+        kernels: &Kernels,
+        stream: Stream<'_>,
+        lookup: &Lookup,
+        pairs: usize,
+        bind: Option<Scalar>,
+    ) -> Result<Vec<Scalar>, CudaError> {
+        let level = self.scratch.next(pairs, bind.is_some())?;
+        let previous = self.live;
+        let live = if bind.is_some() {
+            previous.div_ceil(2)
+        } else {
+            previous
+        };
+        if live > 2 * pairs || (self.dense && bind.is_none()) {
+            return Err(invalid());
+        }
+        if self.dense {
+            std::mem::swap(&mut self.data, &mut self.spare);
+        }
+        let blocks = dimension(live.div_ceil(2))?.div_ceil(THREADS).max(1);
+        // SAFETY: first read uses resident lookup rows. Each bind halves
+        // the previous prefix, writing ceil(previous/2) rows to the other
+        // buffer. Both the checked eq level and scratch cover these pairs.
+        unsafe {
+            kernels.read_cycle.launch(
+                stream,
+                Grid::new(blocks, THREADS),
+                &lookup.bits,
+                &lookup.flags,
+                &self.tables,
+                &self.spare,
+                dimension(previous)?,
+                dimension(self.columns)?,
+                u32::from(self.dense),
+                u32::from(bind.is_some()),
+                bind.unwrap_or_default(),
+                &mut self.data,
+                &self.scratch.weights,
+                level.log_width,
+                level.inner,
+                level.outer,
+                &mut self.scratch.partials,
+            )?;
+        }
+        self.live = live;
+        self.dense = bind.is_some();
+        if pairs <= HOST_PAIRS {
+            if !self.dense {
+                return Err(invalid());
+            }
+            let mut values = download(stream, &self.data, self.columns * live)?;
+            for _ in live..2 * pairs {
+                values.extend_from_slice(&self.tail);
+            }
+            return Ok(values);
+        }
+        let count = self.columns + 1;
+        // SAFETY: one block per lane of the previous launch's partials.
+        unsafe {
+            kernels.read_reduce.launch(
+                stream,
+                Grid::new(dimension(count)?, THREADS),
+                &self.scratch.partials,
+                blocks,
+                &mut self.scratch.out,
+            )?;
+        }
+        download(stream, &self.scratch.out, count)
+    }
+}
+
+impl ReadRafWorker {
+    #[expect(unsafe_code, reason = "load embedded nvcc image")]
+    pub(crate) fn load(context: &Context) -> Result<Self, CudaError> {
+        const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/read_raf.fatbin"));
+        // SAFETY: read_raf.cu includes the generated prototypes for both fields.
+        let kernels = unsafe { Module::load(context, IMAGE)? };
+        Ok(Self {
+            kernels,
+            states: HashMap::new(),
+        })
+    }
+
+    pub(crate) fn release(&mut self, id: u64) {
+        let _ = self.states.remove(&id);
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "typed flag reduction over resident lookup bytes"
+    )]
+    pub(crate) fn handle(
+        &mut self,
+        context: &Context,
+        id: u64,
+        lookup: &Lookup,
+        request: ReadRafRequest,
+    ) -> Result<Vec<Scalar>, CudaError> {
+        let stream = context.stream(Lane::Compute);
+        let kernels = &self.kernels;
+        match request {
+            ReadRafRequest::Start { layout, eq } => {
+                let mut scan = Address::new(stream, lookup.len(), eq, &layout)?;
+                let values = scan.scan(kernels, stream, lookup)?;
+                let _ = self.states.insert(id, State::Address(scan));
+                Ok(values)
+            }
+            ReadRafRequest::Phase { shift, weights } => {
+                let Some(State::Address(scan)) = self.states.get_mut(&id) else {
+                    return Err(invalid());
+                };
+                if scan.shift.checked_sub(8) != Some(shift) || weights.len() != CHUNK {
+                    return Err(invalid());
+                }
+                scan.weights.copy_in(stream, 0, &weights)?;
+                scan.shift = shift;
+                scan.scan(kernels, stream, lookup)
+            }
+            ReadRafRequest::Cycle {
+                pairs,
+                columns,
+                plan,
+                tables,
+            } => {
+                if !matches!(
+                    self.states.remove(&id),
+                    Some(State::Address(Address { shift: 0, .. }))
+                ) {
+                    return Err(invalid());
+                }
+                let mut cycle = Cycle::new(stream, lookup.len(), columns, pairs, &tables, plan)?;
+                let values = cycle.sample(kernels, stream, lookup, pairs, None)?;
+                let _ = self.states.insert(id, State::Cycle(cycle));
+                Ok(values)
+            }
+            ReadRafRequest::Bind { pairs, r } => {
+                let Some(State::Cycle(cycle)) = self.states.get_mut(&id) else {
+                    return Err(invalid());
+                };
+                let values = cycle.sample(kernels, stream, lookup, pairs, Some(r))?;
+                if pairs <= HOST_PAIRS {
+                    self.release(id);
+                }
+                Ok(values)
+            }
+            ReadRafRequest::Flags(eq) => {
+                let n = dimension(lookup.len())?;
+                if n == 0 {
+                    return Ok(vec![Scalar::zero(); Table::COUNT + 1]);
+                }
+                if eq.log_width >= 32
+                    || eq.values.len()
+                        < (1 << eq.log_width) + lookup.len().div_ceil(1 << eq.log_width)
+                {
+                    return Err(invalid());
+                }
+                let weights = upload(stream, &eq.values)?;
+                let mut bins = Bins::new(stream, Table::COUNT + 1)?;
+                bins.clear(kernels, stream)?;
+                // SAFETY: Lookup constructs bytes from validated table
+                // indices. The extra output is the high-bit mass.
+                unsafe {
+                    kernels.read_flags.launch(
+                        stream,
+                        Grid::new(n.div_ceil(THREADS), THREADS),
+                        &lookup.flags,
+                        n,
+                        &weights,
+                        eq.log_width,
+                        dimension(Table::COUNT)?,
+                        &mut bins.sums,
+                    )?;
+                }
+                bins.finish(kernels, stream)
+            }
+        }
+    }
+}
