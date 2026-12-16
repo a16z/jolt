@@ -342,8 +342,12 @@ mod gpu {
         assert_eq!(actual.num_rounds(), expected.num_rounds());
         let mut bind = None;
         for round in 0..expected.num_rounds() {
-            let poly = expected.prove_round(bind, round, claim).unwrap();
-            assert_eq!(actual.prove_round(bind, round, claim).unwrap(), poly);
+            let mut poly = expected.prove_round(bind, round, claim).unwrap();
+            let mut got = actual.prove_round(bind, round, claim).unwrap();
+            // Inactive RAM rounds may omit the reference's trailing zero coefficients.
+            poly.trim_trailing_zeros();
+            got.trim_trailing_zeros();
+            assert_eq!(got, poly, "round {round}");
             let challenge = Scalar::from_u64(291 + round as u64);
             claim = poly.evaluate(challenge);
             bind = Some(challenge);

@@ -8,7 +8,6 @@ use jolt_verifier::stages::stage2::ram_read_write_checking::RamReadWriteChecking
 use jolt_witness::JoltWitnessPlane;
 
 use crate::abi::RamCell;
-use crate::product::Stage2Fold;
 use crate::resident::{ResidentTrace, Runtime};
 use crate::rounds::{combine, round_error, RoundPlan, RoundScratch, TERMS, THREADS};
 use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
@@ -51,9 +50,9 @@ impl DeviceKernel<Relation> for RamRw {
         let field = size_of::<<Scalar as AbiType>::Device>();
         // Product has reserved its factor buffers but only allocates the
         // round scratch after RAM read/write preparation.
-        let fold = Stage2Fold::fields(&cx);
-        let product = if fold > 0 {
-            RoundScratch::fields(log_t, workers) + fold
+        let fold = cx.stage2_fold_fields();
+        let product = if fold > 0 && !cfg!(feature = "field-inline") {
+            RoundScratch::fields(log_t, workers)
         } else {
             0
         };
@@ -79,7 +78,7 @@ impl DeviceKernel<Relation> for RamRw {
                 0
             };
             sparse
-                + (cycles + address + product) * field
+                + (cycles + address + fold + product) * field
                 + 2 * size_of::<u32>()
                 + 2 * ranges * size_of::<u64>()
         })
