@@ -215,7 +215,7 @@ impl RamReadWriteScanner<Scalar> for CudaRamReadWrite {
                         violation: Violation::MissingAllocation,
                     })
                 })?;
-            self.first::<0>(RamRequest::Start {
+            let _ = self.first::<0>(RamRequest::Start {
                 params: self.params.clone(),
                 plan,
                 source: Source::Shards(rows),
