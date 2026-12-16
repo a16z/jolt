@@ -9,7 +9,7 @@
 //! };
 //! use jolt_akita::{zk::AkitaZkProof, AkitaField as F};
 //! use jolt_transcript::{Keccak, ShapeTranscript};
-//! use jolt_zk::masking::{FinishedMaskedSession, ResidualRelation, ZkBackend};
+//! use jolt_zk::masking::{FinishedMaskedSession, ResidualRelation};
 //!
 //! type Pcs = AkitaCompletionVerifier<CompletionAux2>;
 //! fn cannot_verify(

@@ -8,7 +8,7 @@ use akita_params::{
 };
 use akita_types::{sample_akita_setup_seed, SetupPrefixVerifierRegistry};
 use akita_zk::{
-    completion::{CompletionAux2, CompletionZ26, CompletionZ27},
+    completion::{CompletionAux2, CompletionZ19, CompletionZ20},
     zk_schedule_manifest::AkitaZkScheduleManifest,
     CompletionPcsVerifier, Q128Profile,
 };
@@ -17,7 +17,7 @@ use jolt_akita_verifier::zk::{
     tail::CompletionAux,
     zk_schedule_artifacts::{
         policy_binding, tail_directory, z_catalog_digest, AUX2_FILE, MANIFEST_FILE, OFFLOAD_TAIL,
-        PREFIXES_FILE, Z26_FILE, Z27_FILE,
+        PREFIXES_FILE, Z19_FILE, Z20_FILE,
     },
 };
 use jolt_zk::masking::{DenseSource, MaskedOpeningShape, PadIndex, PadLayout, PrecommittedShape};
@@ -168,8 +168,8 @@ pub fn generate_zk_schedules(
     let mut k256 = Rows::new();
     let mut bounded = Rows::new();
     let mut full = Rows::new();
-    let mut z26 = Rows::new();
-    let mut z27 = Rows::new();
+    let mut z19 = Rows::new();
+    let mut z20 = Rows::new();
     let mut aux = Rows::new();
     let mut domains = BTreeMap::new();
     let mut tails = BTreeMap::new();
@@ -187,7 +187,6 @@ pub fn generate_zk_schedules(
                     AkitaZkConfig::new(
                         case.cut,
                         config.response_digits(),
-                        config.rej1_alpha(),
                         config.residual_ring_dimension(),
                     )?,
                 )?);
@@ -229,8 +228,8 @@ pub fn generate_zk_schedules(
         let expanded = with_opening!(&shape.opening, |opening| opening.pcs.expanded.clone());
         let completion = resolve_completion(largest, expanded, None)?;
         match &completion.cat_z {
-            ZCatalog::Z26(cat) => collect(&mut z26, cat),
-            ZCatalog::Z27(cat) => collect(&mut z27, cat),
+            ZCatalog::Z19(cat) => collect(&mut z19, cat),
+            ZCatalog::Z20(cat) => collect(&mut z20, cat),
         }
         collect(&mut aux, &completion.pcs.catalog);
         for slot in completion.pcs.expanded.prefix_slots.verifier_slots() {
@@ -263,8 +262,8 @@ pub fn generate_zk_schedules(
     save_opening!(Bounded, bounded);
     save_opening!(Full, full);
     let z_digest = z_catalog_digest(
-        save::<CompletionZ26>(directory, Z26_FILE, z26)?,
-        save::<CompletionZ27>(directory, Z27_FILE, z27)?,
+        save::<CompletionZ19>(directory, Z19_FILE, z19)?,
+        save::<CompletionZ20>(directory, Z20_FILE, z20)?,
     );
     let directory = &tail_directory(directory);
     fs::create_dir_all(directory)?;

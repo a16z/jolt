@@ -76,11 +76,6 @@ impl AkitaZkSetup {
         final_group: AkitaZkFinalGroup,
         config: AkitaZkConfig,
     ) -> Result<Self, ZkError> {
-        if !matches!(config.residual_ring_dimension(), 256 | 512) {
-            return Err(ZkError::InvalidLayout {
-                reason: "Jolt Akita ZK requires a residual ring dimension of 256 or 512",
-            });
-        }
         Ok(Self {
             final_group,
             config,
@@ -370,12 +365,12 @@ fn resolve_opening<Cfg: CommitmentConfig<Field = AkitaField, ExtField = AkitaFie
             }
             requirements = requirements
                 .union(SetupRequirements::from_catalog(
-                    &artifacts.z26,
+                    &artifacts.z19,
                     max_vars,
                     max_polys,
                 )?)?
                 .union(SetupRequirements::from_catalog(
-                    &artifacts.z27,
+                    &artifacts.z20,
                     max_vars,
                     max_polys,
                 )?)?

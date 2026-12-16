@@ -402,8 +402,8 @@ impl AkitaZkVerifierShape {
         )?;
         let plan = TailPlan::new(&residual, layout, opening_digest)?;
         let key = match plan.width {
-            ZWidth::Z26 => completion_key(&artifacts.z26, &plan),
-            ZWidth::Z27 => completion_key(&artifacts.z27, &plan),
+            ZWidth::Z19 => completion_key(&artifacts.z19, &plan),
+            ZWidth::Z20 => completion_key(&artifacts.z20, &plan),
         }?;
         let row = artifacts.aux.resolve_key(&key)?;
         let slots = artifacts.prefixes_for(row.schedule(), &key.opening_layout()?)?;
@@ -605,7 +605,7 @@ mod tests {
     use crate::{zk::config::DEFAULT_CUT_LEVEL, AkitaScheduleArtifacts};
 
     fn setup() -> AkitaZkVerifierSetup {
-        let config = AkitaZkConfig::new(DEFAULT_CUT_LEVEL, 7, 32, 256).unwrap();
+        let config = AkitaZkConfig::new(DEFAULT_CUT_LEVEL, 7, 256).unwrap();
         let artifacts = AkitaZkScheduleArtifacts::shared_from_directory(
             &AkitaScheduleArtifacts::packaged_directory(),
             config,

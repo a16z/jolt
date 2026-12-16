@@ -4,7 +4,7 @@ use akita_config::{policy_of, CommitmentConfig, SetupRequirements, TrustedSchedu
 use akita_params::{PolynomialGroupLayout, ScheduleLookupKey};
 use akita_pcs::AkitaError;
 use akita_planner::{find_root_setup_batch_schedule, find_schedule};
-use akita_zk::completion::{CompletionAux2, CompletionZ26, CompletionZ27};
+use akita_zk::completion::{CompletionAux2, CompletionZ19, CompletionZ20};
 
 use jolt_akita_verifier::zk::{
     config::CHUNKING,
@@ -29,17 +29,17 @@ pub(in crate::zk) fn resolve_completion(
     artifacts: Option<&AkitaZkScheduleArtifacts>,
 ) -> Result<Completion, AkitaError> {
     match plan.width {
-        ZWidth::Z26 => resolve::<CompletionZ26>(
+        ZWidth::Z19 => resolve::<CompletionZ19>(
             plan,
             expanded,
-            artifacts.map(|a| (&a.z26, &a.aux)),
-            ZCatalog::Z26,
+            artifacts.map(|a| (&a.z19, &a.aux)),
+            ZCatalog::Z19,
         ),
-        ZWidth::Z27 => resolve::<CompletionZ27>(
+        ZWidth::Z20 => resolve::<CompletionZ20>(
             plan,
             expanded,
-            artifacts.map(|a| (&a.z27, &a.aux)),
-            ZCatalog::Z27,
+            artifacts.map(|a| (&a.z20, &a.aux)),
+            ZCatalog::Z20,
         ),
     }
 }

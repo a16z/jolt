@@ -56,7 +56,7 @@ pub struct AkitaZkStatement<C> {
     pub field_inc_commitment: C,
 }
 
-/// The NARG contains the pad commitment, masked Akita opening and Whiteout tail.
+/// The NARG contains the run salt, pad commitment, masked Akita opening and Whiteout tail.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AkitaZkJoltProof<F, C> {
     pub statement: AkitaZkStatement<C>,
@@ -739,7 +739,6 @@ mod tests {
         let mode = serde_json::from_value(serde_json::json!({
             "cut_level": 2,
             "response_digits": 7,
-            "rej1_alpha": 24,
             "residual_ring_dimension": 256,
         }))
         .unwrap();

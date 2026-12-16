@@ -5,19 +5,17 @@ use akita_error::AkitaError;
 use akita_params::{
     digest_descriptor_bytes,
     zk::{
-        AkitaZkL2Input, AkitaZkL2Plan, BLINDING_LOG_BASIS, DEFAULT_BOX_CAP_FAILURE_BITS,
-        DEFAULT_CHALLENGE_OP_NORM, DEFAULT_PROJECTION_HONEST_ABORT_BITS,
-        DEFAULT_WEAK_OPENING_FACTOR, MIN_RESIDUAL_SIGMA_BINDING_RANK,
+        AkitaZkL2Input, AkitaZkL2Plan, DEFAULT_PROJECTION_HONEST_ABORT_BITS,
+        MIN_RESIDUAL_SIGMA_BINDING_RANK,
     },
     ScheduleRowDigest,
 };
 use akita_zk_common::{
-    compute_zk_tail_digest,
-    pad_commit::{PadCommitmentParams, PadCommitmentSetup, PAD_DIGITS_PER_FIELD_ELEMENT},
+    completion_z_width, compute_zk_tail_digest,
+    pad_commit::{PadCommitmentParams, PadCommitmentSetup},
     required_zk_shared_matrix_elements,
     sigma::{FirstMessageCommitSetup, ResidualCommitmentSetup, SigmaParams, SigmaWitnessLayout},
-    AkitaZkProfile, CompletionAux2, CompletionZ26, CompletionZ27, Q128Profile, TailMatrixMode,
-    ZkTailManifestEntry,
+    AkitaZkProfile, CompletionAux2, Q128Profile, TailMatrixMode, ZkTailManifestEntry,
 };
 use jolt_zk::masking::PadLayout;
 
@@ -28,16 +26,16 @@ pub type CompletionAux = RecursiveCommitmentConfig<CompletionAux2>;
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum ZWidth {
-    Z26 = 26,
-    Z27 = 27,
+    Z19 = 19,
+    Z20 = 20,
 }
 
 impl ZWidth {
-    fn select(cap: u64) -> Result<Self, AkitaError> {
-        match u32::try_from(cap) {
-            Ok(bound) if CompletionZ26::covers_response_box(bound) => Ok(Self::Z26),
-            Ok(bound) if CompletionZ27::covers_response_box(bound) => Ok(Self::Z27),
-            _ => Err(AkitaError::InvalidSetup(format!(
+    fn select(cap: u32) -> Result<Self, AkitaError> {
+        match completion_z_width(cap) {
+            Some(19) => Ok(Self::Z19),
+            Some(20) => Ok(Self::Z20),
+            Some(_) | None => Err(AkitaError::InvalidSetup(format!(
                 "Akita ZK response box {cap} exceeds the supported Z presets"
             ))),
         }
@@ -79,35 +77,24 @@ impl TailPlan {
             layout,
         )?;
         let operand_pad_cells = pad_geometry.operand_pad_cols * d;
-        let half = 1u64 << (BLINDING_LOG_BASIS - 1);
-        let config = residual.geometry().config;
         let mut input = AkitaZkL2Input {
             modulus: Q128Profile::MODULUS_PROFILE,
             claim_extension_degree: Q128Profile::EXT_DEGREE,
-            rej1_alpha: config.rej1_alpha(),
             ring_dimension: Some(d),
-            residual_witness_priv_len: residual.w_k_padded_len(),
-            residual_witness_pub_len: 0,
+            residual_witness_len: residual.w_k_padded_len(),
             residual_witness_abs_bound: 1 << (residual.geometry().witness_log_basis - 1),
             residual_block_count: residual.live_blocks(),
             residual_block_cells: residual.block_width() * d,
-            residual_pub_block_count: 0,
             min_inner_rows: residual.inner_image_len() / residual.live_blocks(),
             outer_slices: 1,
             outer_digits: residual.outer_digits(),
             outer_digit_abs_bound: 1 << (residual.outer_log_basis() - 1),
             pad_cells: (pad_geometry.pad_ring_cols + pad_geometry.g_mask_cols) * d,
             operand_pad_cells,
-            operand_pad_l2_sq: (pad_geometry.num_operand_pads as u128)
-                * (PAD_DIGITS_PER_FIELD_ELEMENT as u128)
-                * u128::from(half * half),
-            challenge_op_norm: DEFAULT_CHALLENGE_OP_NORM,
-            weak_opening_factor: DEFAULT_WEAK_OPENING_FACTOR,
             projection_honest_abort_bits: DEFAULT_PROJECTION_HONEST_ABORT_BITS,
-            box_cap_failure_bits: DEFAULT_BOX_CAP_FAILURE_BITS,
         };
         let mut plan = AkitaZkL2Plan::select(&input)?;
-        // Budget the prefix's excess residual blinding as private radix-16 cells.
+        // Budget the prefix's excess residual blinding as radix-16 cells.
         let insufficient_blinding = || {
             AkitaError::InvalidSetup(
                 "Akita ZK residual blinding is shorter than the L2 plan requires".into(),
@@ -125,7 +112,7 @@ impl TailPlan {
             }
             plan = adjusted;
         }
-        let width = ZWidth::select(plan.l_box_cap)?;
+        let width = ZWidth::select(plan.z_linf_bound)?;
         let pad_params = PadCommitmentParams::from_l2_plan(&plan, layout)?;
         let first_msg_len =
             SigmaWitnessLayout::required_v_len(Some(residual.geometry()), &pad_params)?;
@@ -137,7 +124,7 @@ impl TailPlan {
         )?;
         let pad_setup =
             PadCommitmentSetup::from_l2_plan_expanded(Arc::clone(expanded), &plan, layout)?;
-        let sigma = SigmaParams::from_l2_plan(&plan, f64::from(config.rej1_alpha()))?;
+        let sigma = SigmaParams::from_l2_plan(&plan)?;
         let first = FirstMessageCommitSetup::<
             AkitaField,
             { Q128Profile::FIRST_MSG_RING_DIM },
@@ -207,9 +194,10 @@ mod tests {
 
     #[test]
     fn response_box_must_fit_both_signed_endpoints() {
-        assert!(matches!(ZWidth::select((1 << 25) - 1), Ok(ZWidth::Z26)));
-        assert!(matches!(ZWidth::select(1 << 25), Ok(ZWidth::Z27)));
-        for cap in [1 << 26, 1 << 32] {
+        assert!(matches!(ZWidth::select((1 << 18) - 1), Ok(ZWidth::Z19)));
+        assert!(matches!(ZWidth::select(1 << 18), Ok(ZWidth::Z20)));
+        assert!(matches!(ZWidth::select((1 << 19) - 1), Ok(ZWidth::Z20)));
+        for cap in [1 << 19, u32::MAX] {
             assert!(matches!(
                 ZWidth::select(cap),
                 Err(AkitaError::InvalidSetup(_))

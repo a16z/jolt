@@ -43,7 +43,6 @@ pub fn opening_row<'c, Cfg: CommitmentConfig>(
 /// Whether two configurations agree in every parameter except the cut level.
 pub fn same_parameters_except_cut(left: AkitaZkConfig, right: AkitaZkConfig) -> bool {
     left.response_digits() == right.response_digits()
-        && left.rej1_alpha() == right.rej1_alpha()
         && left.residual_ring_dimension() == right.residual_ring_dimension()
 }
 
@@ -102,7 +101,6 @@ pub fn producer_config(config: AkitaZkConfig) -> Result<AkitaZkConfig, AkitaErro
     AkitaZkConfig::new(
         PRODUCER_CUT_LEVEL,
         config.response_digits(),
-        config.rej1_alpha(),
         config.residual_ring_dimension(),
     )
 }

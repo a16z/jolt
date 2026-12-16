@@ -10,9 +10,8 @@ use jolt_verifier::{
 };
 
 use super::{
-    advice, committed_advice, config, fibonacci, muldiv, schedule_alpha, sha2, sha2_chain, zk,
-    AkitaChunkProfile, AkitaField, AkitaScheduleArtifacts, AkitaZkConfig, PreparedGuest,
-    ProverConfig,
+    advice, committed_advice, config, fibonacci, muldiv, sha2, sha2_chain, zk, AkitaChunkProfile,
+    AkitaField, AkitaScheduleArtifacts, AkitaZkConfig, PreparedGuest, ProverConfig,
 };
 
 #[test]
@@ -20,7 +19,6 @@ use super::{
 fn collect_zk_schedule_cases() {
     let path =
         env::var_os("JOLT_ZK_SCHEDULE_CASES").expect("destination for public schedule inputs");
-    let alpha = schedule_alpha();
     let max_log_t = env::var("JOLT_ZK_SCHEDULE_MAX_LOG_T").map_or(24, |value| {
         value.parse().expect("maximum Fibonacci trace exponent")
     });
@@ -40,7 +38,6 @@ fn collect_zk_schedule_cases() {
                     &fib,
                     fib_config,
                     ZkScheduleGroup::OneHotK256,
-                    alpha,
                     cut,
                     false,
                 ));
@@ -55,7 +52,7 @@ fn collect_zk_schedule_cases() {
             .expect("Fibonacci pad replay configuration");
             for group in [ZkScheduleGroup::OneHotK16, ZkScheduleGroup::OneHotK256] {
                 for cut in cuts_for(config.trace_length, &cuts) {
-                    cases.push(collect(&schedules, &fib, config, group, alpha, cut, false));
+                    cases.push(collect(&schedules, &fib, config, group, cut, false));
                 }
             }
         }
@@ -66,7 +63,6 @@ fn collect_zk_schedule_cases() {
                     &run,
                     config(&run),
                     ZkScheduleGroup::OneHotK16,
-                    alpha,
                     cut,
                     false,
                 ));
@@ -79,7 +75,6 @@ fn collect_zk_schedule_cases() {
                 &run,
                 config(&run),
                 ZkScheduleGroup::OneHotK16,
-                alpha,
                 cut,
                 true,
             ));
@@ -119,7 +114,6 @@ fn collect(
     run: &PreparedGuest,
     mut config: ProverConfig,
     group: ZkScheduleGroup,
-    alpha: u32,
     cut: u32,
     committed: bool,
 ) -> ZkScheduleCase {
@@ -156,7 +150,7 @@ fn collect(
     }
     let setup = AkitaZkSetup::new_on_demand(
         group.into(),
-        AkitaZkConfig::new(cut, 7, alpha, 256).expect("Akita ZK configuration"),
+        AkitaZkConfig::new(cut, 7, 256).expect("Akita ZK configuration"),
     )
     .expect("offline setup");
     let verifier = if committed {

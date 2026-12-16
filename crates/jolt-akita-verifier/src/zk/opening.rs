@@ -12,7 +12,7 @@ use akita_verifier::MaskedPrefix;
 use akita_zk_common::{
     backend::{AkitaZkProof as BackendProof, ProfileSetup},
     completion::{AkitaCompletionCommitment, AkitaCompletionProof, CompletionPcsVerifier},
-    pad_commit::{AkitaZkPadCommitment, PadCommitmentSetup},
+    pad_commit::PadCommitmentSetup,
     AkitaZkProfile, Q128Profile, ResidualCommitment,
 };
 use akita_zk_verifier::{
@@ -43,7 +43,7 @@ use super::{
     AkitaZkFinalGroup, AkitaZkVerifierSetup, AkitaZkVerifierShape,
 };
 
-pub const TAIL_DOMAIN: [u8; 32] = protocol_tag(b"jolt-akita-zk/tail/v2");
+pub const TAIL_DOMAIN: [u8; 32] = protocol_tag(b"jolt-akita-zk/tail/v3");
 pub const MAX_TAIL_BYTES: usize = 64 * 1024 * 1024;
 pub(super) type GroupClaim = MaskedGroupClaim<AkitaField, AkitaCommitment>;
 
@@ -55,7 +55,7 @@ pub(super) trait TailVerifier: Send + Sync {
     fn verify(
         &self,
         relation: &ResidualRelation<AkitaField>,
-        commitment: &AkitaZkPadCommitment<AkitaField>,
+        commitment: &[AkitaField],
         residual: Option<&ResidualCommitment<AkitaField>>,
         proof: &AkitaZkProof,
         transcript: &mut VerifierState<'_, TranscriptSponge>,
@@ -88,7 +88,7 @@ where
     fn verify(
         &self,
         relation: &ResidualRelation<AkitaField>,
-        commitment: &AkitaZkPadCommitment<AkitaField>,
+        commitment: &[AkitaField],
         residual: Option<&ResidualCommitment<AkitaField>>,
         proof: &AkitaZkProof,
         transcript: &mut VerifierState<'_, TranscriptSponge>,
@@ -171,7 +171,6 @@ impl Encoding for TailContext<'_> {
         let words = [
             u64::from(self.config.cut_level()),
             u64::from(self.config.response_digits()),
-            u64::from(self.config.rej1_alpha()),
             self.config.residual_ring_dimension() as u64,
             group,
             layout.num_pads as u64,
@@ -335,15 +334,13 @@ impl MaskedGroupOpening<AkitaField> for AkitaZkOpening {
             return Err(ZkError::TranscriptRejected);
         }
         let residual = residual_commitment_from_claim(prefix.residual_claim());
-        let commitment =
-            AkitaZkPadCommitment::from_pad_payload(session.pads().commitment().clone());
         let context = shape.tail_context(bridge, layout);
         let mut tail_transcript =
             verifier_transcript::<TranscriptSponge>(&TAIL_DOMAIN, &context, &[]);
         with_backend_pool(|| {
             tail.verify(
                 relation,
-                &commitment,
+                &session.pads().commitment().payload,
                 Some(&residual),
                 &proof,
                 &mut tail_transcript,

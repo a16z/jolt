@@ -63,7 +63,7 @@ fn geometry() -> &'static Geometry {
         };
         let setup = AkitaZkSetup::new_on_demand(
             AkitaZkFinalGroup::OneHotK256,
-            AkitaZkConfig::new(2, 7, 80, 256).unwrap(),
+            AkitaZkConfig::new(2, 7, 256).unwrap(),
         )
         .unwrap();
         Geometry {
@@ -332,7 +332,7 @@ fn tail_rejects_a_different_config() {
     let geometry = geometry();
     let setup = AkitaZkSetup::new_on_demand(
         AkitaZkFinalGroup::OneHotK256,
-        AkitaZkConfig::new(2, 7, 81, 256).unwrap(),
+        AkitaZkConfig::new(2, 8, 256).unwrap(),
     )
     .unwrap();
     let changed_shape = setup.prepare_shape(&geometry.groups).unwrap();
@@ -366,7 +366,8 @@ fn tamper_tail(proof: &Proof, change: impl FnOnce(&mut AkitaZkProof)) -> Vec<u8>
 fn tampered_openings_reject() {
     let proof = baseline();
     for (name, offset) in [
-        ("pad commitment", 0),
+        ("run salt", 0),
+        ("pad commitment", 32),
         ("masked evaluation", proof.evaluation_offset),
         ("masked auxiliary value", proof.auxiliary_offset),
     ] {

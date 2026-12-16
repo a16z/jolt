@@ -17,7 +17,7 @@ use akita_zk::{
     completion::{
         AkitaCompletionCommitment, AkitaCompletionHint, AkitaCompletionProof,
         AkitaCompletionProver, AkitaCompletionVerifier, CompletionPcsProver, CompletionPcsVerifier,
-        CompletionZ26, CompletionZ27, SharedCompletionCoordinates, TailMatrixMode,
+        CompletionZ19, CompletionZ20, SharedCompletionCoordinates, TailMatrixMode,
         TailSetupQueries,
     },
     pad_commit::{commit_pad_payload, PadOpening},
@@ -444,8 +444,8 @@ fn dense_sources(
 type CompletionHint = AkitaCompletionHint<AkitaField, AkitaBackendHint>;
 
 pub(super) enum ZCatalog {
-    Z26(TrustedScheduleCatalog<CompletionZ26>),
-    Z27(TrustedScheduleCatalog<CompletionZ27>),
+    Z19(TrustedScheduleCatalog<CompletionZ19>),
+    Z20(TrustedScheduleCatalog<CompletionZ20>),
 }
 
 pub(super) struct Completion {
@@ -494,8 +494,8 @@ impl Completion {
                     .import_source(vec![SignedBlockPoly::shared_i32(z.into_shared(), nu_z)?])?;
                 let context = GroupContext::scheduler_without_precommitted_groups();
                 let z = match &self.cat_z {
-                    ZCatalog::Z26(cat) => backend.commit(cat, &source_z, context),
-                    ZCatalog::Z27(cat) => backend.commit(cat, &source_z, context),
+                    ZCatalog::Z19(cat) => backend.commit(cat, &source_z, context),
+                    ZCatalog::Z20(cat) => backend.commit(cat, &source_z, context),
                 }?;
                 let profiles =
                     PrecommittedGroupProfiles::from_profiles(vec![*z.committed_group.profile()])?;

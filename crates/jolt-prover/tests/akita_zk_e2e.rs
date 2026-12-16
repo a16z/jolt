@@ -163,11 +163,6 @@ fn prove_clear(
     .expect("prove clear Akita guest")
 }
 
-#[cfg(feature = "zk")]
-fn schedule_alpha() -> u32 {
-    std::env::var("JOLT_ZK_ALPHA").map_or(32, |alpha| alpha.parse().expect("integer alpha"))
-}
-
 /// The cut level to prove at, from `JOLT_ZK_CUT`; the bundle must hold rows
 /// at that cut level.
 #[cfg(feature = "zk")]
@@ -184,8 +179,7 @@ fn schedule_bundle(config: &ProverConfig) -> (AkitaZkFinalGroup, Arc<AkitaZkSche
         8 => AkitaZkFinalGroup::OneHotK256,
         bits => unreachable!("invalid Akita chunk width {bits}"),
     };
-    let config = AkitaZkConfig::new(schedule_cut(), 7, schedule_alpha(), 256)
-        .expect("Akita ZK configuration");
+    let config = AkitaZkConfig::new(schedule_cut(), 7, 256).expect("Akita ZK configuration");
     let artifacts = AkitaZkScheduleArtifacts::shared_from_default_directory(config)
         .expect("Akita ZK artifacts");
     (group, artifacts)
@@ -341,9 +335,11 @@ fn akita_zk_muldiv_rejects_tampering() {
         let decoded = postcard::from_bytes(&encoded).expect("deserialize proof");
         verify(&decoded, &io).expect("verify decoded Whiteout proof");
 
-        let mut changed = proof.clone();
-        changed.narg[0] ^= 1;
-        assert!(verify(&changed, &io).is_err(), "pad commitment");
+        for (name, offset) in [("run salt", 0), ("pad commitment", 32)] {
+            let mut changed = proof.clone();
+            changed.narg[offset] ^= 1;
+            assert!(verify(&changed, &io).is_err(), "{name}");
+        }
         let mut changed = proof.clone();
         changed.narg.push(0);
         assert!(verify(&changed, &io).is_err(), "trailing NARG data");
@@ -400,6 +396,7 @@ fn akita_zk_private_advice_marginals() {
         let _ = prepare_verifier(&preprocessing.verifier, &verifier, &shape, (true, false))
             .expect("prepare advice verifier");
         let mut public_statement = None;
+        let mut run_salts = BTreeSet::new();
         let mut pad_frames = BTreeSet::new();
         let mut projection_responses = BTreeSet::new();
         let mut bins = [(0u32, 0u32); 2];
@@ -444,7 +441,8 @@ fn akita_zk_private_advice_marginals() {
                     );
                 }
                 let frames = tail::decode(&proof, &preprocessing, &setup, &io);
-                assert!(pad_frames.insert(proof.narg[..frames.pad_len].to_vec()));
+                assert!(run_salts.insert(proof.narg[..32].to_vec()));
+                assert!(pad_frames.insert(proof.narg[32..32 + frames.pad_len].to_vec()));
                 assert!(projection_responses.insert(frames.proof.completion.packed_projection));
                 for value in &proof.masked_messages.values {
                     let mut bytes = [0; AkitaField::NUM_BYTES];

@@ -10,12 +10,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut args = env::args_os().skip(1);
     let input = args
         .next()
-        .ok_or("usage: gen_zk_schedules SHAPES.json ALPHA [DIRECTORY]")?;
-    let alpha = args
-        .next()
-        .ok_or("missing alpha")?
-        .to_string_lossy()
-        .parse()?;
+        .ok_or("usage: gen_zk_schedules SHAPES.json [DIRECTORY]")?;
     let output = args
         .next()
         .or_else(|| env::var_os("JOLT_AKITA_SCHEDULE_DIR"))
@@ -24,7 +19,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("unexpected argument".into());
     }
     // Each shape record names its cut level; this one is the bundle's default.
-    let config = AkitaZkConfig::new(DEFAULT_CUT_LEVEL, 7, alpha, 256)?;
+    let config = AkitaZkConfig::new(DEFAULT_CUT_LEVEL, 7, 256)?;
     let cases: Vec<ZkScheduleCase> = serde_json::from_slice(&fs::read(input)?)?;
     generate_zk_schedules(&output, config, cases)
 }

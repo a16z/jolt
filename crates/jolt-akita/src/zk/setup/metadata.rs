@@ -54,7 +54,7 @@ mod tests {
     fn akita_zk_witness_setup_covers_larger_precommitted_group() {
         let setup = AkitaZkSetup::new_on_demand(
             AkitaZkFinalGroup::OneHotK16,
-            AkitaZkConfig::new(2, 7, 24, 256).unwrap(),
+            AkitaZkConfig::new(2, 7, 256).unwrap(),
         )
         .unwrap();
         let groups = MaskedOpeningShape {
