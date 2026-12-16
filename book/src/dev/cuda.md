@@ -1,17 +1,23 @@
 # CUDA prover kernels
 
 The CUDA backend starts from the optimized prover, including any streaming
-selection. It accelerates stage 1 Spartan outer on the ordinary RV64
+selection. It accelerates stage 1 Spartan outer and stage 2 Spartan product on the ordinary RV64
 profile. Both profiles accelerate stage 2 instruction claim reduction,
 stage 3 Spartan shift, stage 3 registers claim reduction and stage 3 instruction input. Dory uses BN254 Fr and Akita uses Fp128. Commitment
 and opening run on the host.
 
-Spartan outer admits the uni-skip front and remainder together. The scanner
-evaluates the extended nodes, builds Az and Bz, folds them while reducing
-the round endpoints, and evaluates the final R1CS openings. At 128 pairs
-per worker it returns the remaining tables in cycle order. The optimized
-host kernel runs the remaining folds, owns the round polynomials and checks
-derived values. The field-inline profile keeps both slots on the CPU.
+Each Spartan family admits its uni-skip front and remainder together. The
+scanner evaluates the extension nodes, builds the two factor columns, and
+folds them while reducing the round endpoints. At 128 pairs per worker it
+returns the remaining tables in cycle order. The optimized host kernel
+runs the remaining folds, owns the round polynomials and checks derived
+values. The field-inline profile keeps both families on the CPU.
+
+When the GPU serves both stage 2 families, the instruction prefix fold also
+computes the five product flags. The product scanner uses the folded rows
+to recover all ten shared openings at the batch challenge point. If the
+instruction slot declines, the product scanner runs that fold itself and
+publishes the openings for the host instruction kernel.
 
 Instruction input reads resident rows in round zero and builds ten bound
 columns on the device in the first bind. Each later scan binds the columns
@@ -83,8 +89,9 @@ polynomial construction, proof rounds, finalization and output claims.
 Stage times use the stage's wall time. Both exclude any nested trace upload.
 Full prover time includes the upload. The one-GPU comparison counts paired
 wins against optimized CPU and reports the difference from #1618 as a share
-of candidate prover time. Spartan outer combines the front and remainder
-times per run before comparing the family.
+of candidate prover time. For Spartan outer and product, the script adds the
+front and remainder times in each run before comparing the family. The
+shared stage 2 fold counts toward instruction claim reduction.
 
 ### Separating driver calls from GPU work
 

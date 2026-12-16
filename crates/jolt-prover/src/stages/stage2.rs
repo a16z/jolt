@@ -50,6 +50,7 @@ use jolt_verifier::stages::stage2::ram_read_write_checking::RamReadWriteChecking
 use jolt_verifier::stages::stage2::{product_tau_low, stage2_batch_input_values_from_upstream};
 use jolt_verifier::stages::uniskip::draw_spartan_product_tau_high;
 use jolt_verifier::{CheckedInputs, VerifierError};
+use tracing::field::Empty;
 
 use crate::recorder::ProofMode;
 use crate::{ProverConfig, ProverError, StageProver as _};
@@ -106,8 +107,14 @@ where
     // Backend-neutral kernel-seam spans at the call boundary, so every
     // `UniskipKernel` implementation inherits them — see the taxonomy's
     // kernel-seam contract.
-    tracing::info_span!("SpartanProductUniskip::prepare")
-        .in_scope(|| backend.prepare_product_uniskip(log_t, &tau_low))?;
+    tracing::info_span!(
+        "SpartanProductUniskip::prepare",
+        kernel = Empty,
+        gang_size = Empty,
+        plan_bytes = Empty,
+        declined = Empty,
+    )
+    .in_scope(|| backend.prepare_product_uniskip(log_t, &tau_low))?;
 
     let tau_high_pow_nonce = grind_pow::<F, _>(PowSite::Stage2TauHigh, transcript)?;
     let tau_high: F = draw_spartan_product_tau_high(transcript)?;

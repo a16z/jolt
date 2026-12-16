@@ -71,3 +71,19 @@ kernels! {
         fn input_reduce(partials: DevicePtr<F>, blocks: u32, out: DevicePtrMut<F>);
     }
 }
+
+kernels! {
+    pub struct ProductKernels<F: CudaField> {
+        /// One thread per cycle, with live complete rows and a successor bit.
+        /// weights holds two five-element rows, eq holds width + cycles/width
+        /// elements, and each block writes two partials.
+        fn product_uniskip(rows: DevicePtr<u8>, live: u64, next_noop: u32, cycles: u32, weights: DevicePtr<F>, eq: DevicePtr<F>, width: u32, out: DevicePtrMut<F>);
+        /// One thread per cycle, with live complete rows and a successor bit.
+        /// weights holds five elements and tables holds two elements per cycle.
+        fn product_tables(rows: DevicePtr<u8>, live: u64, next_noop: u32, cycles: u32, weights: DevicePtr<F>, tables: DevicePtrMut<F>);
+        /// One block of whole warps per high index. Read live complete rows,
+        /// one successor bit, and width weights with width below 2^31.
+        /// Each block owns ten outputs.
+        fn product_fold(rows: DevicePtr<u8>, live: u64, next_noop: u32, eq: DevicePtr<F>, width: u32, radix: F, out: DevicePtrMut<F>);
+    }
+}

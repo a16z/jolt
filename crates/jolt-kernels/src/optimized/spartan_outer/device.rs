@@ -1,10 +1,11 @@
+use super::super::prefix_product::SpartanRound;
 use super::{
     take_carry, BundleStore, ConcreteSumcheckChallenges, JoltField, KernelError,
     OptimizedOuterRemainder, OptimizedOuterUniskip, OuterRemainder, OuterRemainderKernel,
-    OuterTables, PrefixColumn, ProofSession, ProveRounds, ProverInputs, RandomAccessRows,
-    SpartanOuterCarry, SumcheckInputClaims, SumcheckInputPoints, SumcheckKernel,
-    SumcheckKernelError, SumcheckOutputClaims, SumcheckOutputPoints, UnivariatePoly,
-    EXTENDED_NODE_COUNT, VARIABLE_COUNT,
+    ProofSession, ProveRounds, ProverInputs, RandomAccessRows, SpartanOuterCarry,
+    SumcheckInputClaims, SumcheckInputPoints, SumcheckKernel, SumcheckKernelError,
+    SumcheckOutputClaims, SumcheckOutputPoints, UnivariatePoly, EXTENDED_NODE_COUNT,
+    VARIABLE_COUNT,
 };
 use crate::MaybeAllocative;
 
@@ -24,45 +25,10 @@ pub trait OuterScanner<F: JoltField>: Send + MaybeAllocative + 'static {
         bind: Option<F>,
         inner: &[F],
         outer: &[F],
-    ) -> Result<OuterScan<F>, SumcheckKernelError<F>>;
+    ) -> Result<SpartanRound<F>, SumcheckKernelError<F>>;
 
     /// Opening values at the cycle point in SPARTAN_OUTER_R1CS_INPUTS order.
     fn openings(&self, cycle: &[F]) -> Result<Vec<F>, SumcheckKernelError<F>>;
-}
-
-pub enum OuterScan<F> {
-    Endpoints {
-        zero: F,
-        infinity: F,
-        one: F,
-    },
-    /// Return the remaining [Az, Bz] pairs in domain order and give
-    /// responsibility for this and all subsequent rounds to the host.
-    Dense(Vec<[F; 2]>),
-}
-
-impl<F: JoltField> OuterRemainderKernel<F> {
-    pub(super) fn install_scanned(
-        &mut self,
-        values: Vec<[F; 2]>,
-    ) -> Result<(), SumcheckKernelError<F>> {
-        if values.len() != 2 * self.split_eq.e_in_current_len() * self.split_eq.e_out_current_len()
-        {
-            return Err(SumcheckKernelError::InvariantViolation {
-                reason: "incorrect Spartan outer table length",
-            });
-        }
-        let (az, bz) = values.into_iter().map(|[a, b]| (a, b)).unzip();
-        let column = |values| PrefixColumn {
-            values,
-            tail: [F::zero(); 2],
-        };
-        self.tables = OuterTables::Dense {
-            az: column(az),
-            bz: column(bz),
-        };
-        Ok(())
-    }
 }
 
 impl OptimizedOuterUniskip {
