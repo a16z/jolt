@@ -44,6 +44,7 @@ kernels! {
         /// weights has two entries per input wire (including One) per form.
         fn outer_tables(rows: DevicePtr<u8>, live: u64, next_upc: u64, next_bits: u64, cycles: u32, weights: DevicePtr<F>, tables: DevicePtrMut<F>);
         /// One thread per cycle, one partial per extended node per block.
+        /// Use whole warps. The block size and width must be powers of two.
         /// eq holds five width-sized factors followed by cycles/width outer weights.
         fn outer_uniskip(rows: DevicePtr<u8>, live: u64, next_upc: u64, next_bits: u64, cycles: u32, eq: DevicePtr<F>, width: u32, out: DevicePtrMut<F>);
         /// eq holds two width-sized factors followed by cycles/width outer weights.
