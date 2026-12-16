@@ -562,7 +562,7 @@ mod matrix {
         use jolt_dory::DoryScheme as Scheme;
         #[cfg(not(feature = "akita"))]
         use jolt_field::Fr as Scalar;
-        use jolt_kernels::__device::CpuRegistersScanner;
+        use jolt_kernels::__device::{CpuRegistersScanner, CpuShiftScanner};
         use jolt_kernels_cuda::{CudaBackend, CudaConfig, Policy};
         use jolt_prover::JoltBackend;
         #[cfg(not(feature = "field-inline"))]
@@ -672,6 +672,12 @@ mod matrix {
                     "jolt_kernels::optimized::claim_reduction::ClaimReductionKernel<{}, jolt_kernels_cuda::instruction::CudaInstructionScanner, 5>",
                     type_name::<Scalar>(),
                 );
+                let kernel = expected
+                    .get_mut(&("SpartanShift::prepare", "kernel"))
+                    .unwrap();
+                let scanner = type_name::<CpuShiftScanner>();
+                assert!(kernel.contains(scanner), "{kernel}");
+                *kernel = kernel.replace(scanner, "jolt_kernels_cuda::shift::CudaShiftScanner");
 
                 #[cfg(not(feature = "field-inline"))]
                 {
@@ -713,6 +719,7 @@ mod matrix {
                     for span in [
                         registers,
                         instruction,
+                        "SpartanShift::prepare",
                         input,
                         #[cfg(not(feature = "field-inline"))]
                         "SpartanOuterUniskip::prepare",

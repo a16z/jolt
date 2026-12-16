@@ -92,4 +92,7 @@ pub mod __device {
     pub use crate::optimized::spartan_outer::device::{OuterScan, OuterScanner};
     #[cfg(not(feature = "field-inline"))]
     pub use crate::optimized::spartan_outer::{OptimizedOuterRemainder, OptimizedOuterUniskip};
+    pub use crate::optimized::spartan_shift::{
+        CpuShiftScanner, OptimizedSpartanShift, ShiftScanner,
+    };
 }
