@@ -6,7 +6,7 @@ the ordinary RV64 profile. Both profiles accelerate instruction claim
 reduction, RAM read/write, RAM output check and RAM RAF evaluation in
 stage 2, plus Spartan shift, registers claim reduction and instruction
 input in stage 3, register read/write and RAM value checking in stage 4,
-and register value evaluation in stage 5.
+and RAM RA claim reduction and register value evaluation in stage 5.
 Dory uses BN254 Fr and Akita uses Fp128. PCS commitments and openings
 run on the host.
 
@@ -27,7 +27,7 @@ instruction kernel.
 RAM output check builds the mask and the difference between final and
 public memory on worker zero. It reuses the final image from RAM read/write
 when available and needs no trace upload. The optimized host kernel takes
-over at 128 address pairs.
+over at 512 address pairs.
 
 RAM read/write checking supports cycle-first binding on domains with at
 most 2³⁰ cycles and 2³⁰ words. Workers compact mapped accesses from their
@@ -66,6 +66,12 @@ bind in place, doubling the distance between surviving rows. Register value
 evaluation consumes the destination bytes on device, or reads the integer
 operands directly if the host handled stage 4. The eager stage 5 host
 kernel requests a download only when it needs the bytes.
+
+Stage 5 reduces the RAM read-address claims from RAF evaluation, read/write
+and value checking. Each device computes all three prefix tables in one
+pass over its resident rows. It saves one packed address per physical row
+until the prefix binds, then folds those addresses against the challenges.
+The optimized host kernel runs both sets of rounds and checks the openings.
 
 The first admitted slot that needs trace rows uploads them once per
 proof. Each CUDA worker can reuse two 4 MiB pinned buffers across proofs.

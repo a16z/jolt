@@ -15,6 +15,7 @@ use jolt_witness::JoltWitnessPlane;
 
 use crate::abi::ValueKernels;
 use crate::prefix::dimension;
+use crate::ram::address_eq_fields;
 use crate::reg_rw::RegWorker;
 use crate::resident::{ResidentTrace, Runtime};
 use crate::rounds::{combine, download, round_error, upload, Buffer, HOST_PAIRS, TERMS, THREADS};
@@ -37,10 +38,6 @@ fn partial_fields(live: usize) -> usize {
 
 fn blocks(live: usize) -> usize {
     live.div_ceil(2 * THREADS as usize).max(1)
-}
-
-fn ram_address_fields(log_k: usize) -> usize {
-    (1usize << (log_k / 2)) + (1usize << log_k.div_ceil(2))
 }
 
 fn plan_value(cx: PlanContext, log_t: usize, address: usize) -> Result<Plan, Decline> {
@@ -106,7 +103,7 @@ impl DeviceKernel<RamRelation> for RamVal {
         if log_k >= 32 {
             return Err(Decline::UnsupportedShape("value domain"));
         }
-        let address = ram_address_fields(log_k);
+        let address = address_eq_fields(log_k);
         plan_value(cx, inputs.relation.trace_dimensions().log_t(), address)
     }
 
@@ -330,7 +327,7 @@ impl ValWorker {
                 let (selector, offset) = match source {
                     Source::Ram { lowest, log_k } if log_k < 32 => {
                         let log_width = log_k.div_ceil(2);
-                        let offset = ram_address_fields(log_k);
+                        let offset = address_eq_fields(log_k);
                         (
                             Selector::Ram {
                                 lowest,

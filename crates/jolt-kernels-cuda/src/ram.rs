@@ -6,6 +6,10 @@ use jolt_cuda::{Context, CudaError, Lane, Violation};
 use crate::rounds::{upload, Buffer};
 use crate::Scalar;
 
+pub(crate) fn address_eq_fields(log_k: usize) -> usize {
+    (1usize << (log_k / 2)) + (1usize << log_k.div_ceil(2))
+}
+
 /// Worker zero owns the immutable final image for both stage 2 RAM checks.
 #[derive(Default)]
 pub(crate) struct RamFinal(HashMap<u64, Buffer>);
