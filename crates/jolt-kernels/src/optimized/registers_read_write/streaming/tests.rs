@@ -137,7 +137,7 @@ fn streamed<F: JoltField>(
 ) -> Option<(&StreamedCycleState<F>, &mut StreamedRows)> {
     match &mut kernel.cycle {
         CycleSource::Streamed { state, rows } => Some((state, rows)),
-        CycleSource::Collected { .. } => None,
+        _ => None,
     }
 }
 

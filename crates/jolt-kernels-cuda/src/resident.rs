@@ -21,6 +21,7 @@ use crate::raf::RafRequest;
 use crate::ram::RamFinal;
 use crate::ram_rw::{RamRequest, RamWorker, ShardRow};
 use crate::ram_val::{ValRequest, ValWorker};
+use crate::reg_rw::{RegReply, RegRequest, RegWorker};
 use crate::shift::Scan as ShiftScan;
 use crate::slot::{device_error, Plan, TraceUse};
 #[cfg(not(feature = "field-inline"))]
@@ -64,6 +65,7 @@ impl ServiceFactory for Factory {
             spartan: SpartanWorker::load(context)?,
             initial: InitialKernels::load(context)?,
             input: InputWorker::load(context)?,
+            reg_rw: RegWorker::load(context)?,
             ram_rw: RamWorker::load(context)?,
             ram_val: ValWorker::load(context)?,
             output: OutputWorker::load(context)?,
@@ -82,6 +84,7 @@ struct Worker {
     spartan: SpartanWorker,
     initial: InitialKernels<Scalar>,
     input: InputWorker,
+    reg_rw: RegWorker,
     ram_rw: RamWorker,
     ram_val: ValWorker,
     output: OutputWorker,
@@ -101,6 +104,7 @@ enum Request {
     #[cfg(not(feature = "field-inline"))]
     Spartan(SpartanScan),
     Input(InputRequest),
+    Reg(RegRequest),
     Ram(RamRequest),
     GatherRam(Scalar),
     Output(OutputRequest),
@@ -112,6 +116,7 @@ enum Request {
 }
 
 pub(crate) enum Reply {
+    Reg(RegReply),
     Scalars(Vec<Scalar>),
     RamRow(ShardRow),
     InvalidRamAddress,
@@ -158,6 +163,12 @@ impl GangService for Worker {
                 self.shift
                     .scan(context, Self::rows(&self.traces, id)?, scan)?
             }
+            Request::Reg(request) => {
+                let reply =
+                    self.reg_rw
+                        .handle(context, id, Self::rows(&self.traces, id)?, request)?;
+                return Ok((Reply::Reg(reply), context.take_transfers()));
+            }
             Request::Ram(request) => {
                 let reply = self.ram_rw.handle(
                     context,
@@ -174,6 +185,7 @@ impl GangService for Worker {
             }
             Request::Idle => Vec::new(),
             Request::Release => {
+                self.reg_rw.release(id);
                 self.ram_rw.release(id);
                 self.ram_val.release(id);
                 #[cfg(not(feature = "field-inline"))]
@@ -397,6 +409,22 @@ impl ResidentTrace {
         self.first(Request::Output(request))
     }
 
+    pub fn reg_rw(
+        &self,
+        requests: impl Iterator<Item = RegRequest>,
+    ) -> Result<Vec<RegReply>, CudaError> {
+        self.dispatch(requests.map(Request::Reg))?
+            .into_iter()
+            .map(|reply| match reply {
+                Reply::Reg(result) => Ok(result),
+                _ => Err(CudaError::Contract {
+                    operation: "register worker reply",
+                    violation: Violation::MissingAllocation,
+                }),
+            })
+            .collect()
+    }
+
     pub fn start_ram(
         &self,
         scans: impl Iterator<Item = RamRequest>,
@@ -437,10 +465,12 @@ impl ResidentTrace {
             .into_iter()
             .map(|reply| match reply {
                 Reply::RamRow(row) => Ok(row),
-                Reply::Scalars(_) | Reply::InvalidRamAddress => Err(CudaError::Contract {
-                    operation: "RAM shard gather",
-                    violation: Violation::MissingAllocation,
-                }),
+                Reply::Scalars(_) | Reply::Reg(_) | Reply::InvalidRamAddress => {
+                    Err(CudaError::Contract {
+                        operation: "RAM shard gather",
+                        violation: Violation::MissingAllocation,
+                    })
+                }
             })
             .collect()
     }
@@ -460,10 +490,12 @@ impl ResidentTrace {
             .into_iter()
             .map(|reply| match reply {
                 Reply::Scalars(values) => Ok(values),
-                Reply::RamRow(_) | Reply::InvalidRamAddress => Err(CudaError::Contract {
-                    operation: "scalar worker reply",
-                    violation: Violation::MissingAllocation,
-                }),
+                Reply::RamRow(_) | Reply::Reg(_) | Reply::InvalidRamAddress => {
+                    Err(CudaError::Contract {
+                        operation: "scalar worker reply",
+                        violation: Violation::MissingAllocation,
+                    })
+                }
             })
             .collect()
     }

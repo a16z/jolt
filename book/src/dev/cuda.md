@@ -5,8 +5,9 @@ selection. It accelerates stage 1 Spartan outer and stage 2 Spartan product on
 the ordinary RV64 profile. Both profiles accelerate instruction claim
 reduction, RAM read/write, RAM output check and RAM RAF evaluation in
 stage 2, plus Spartan shift, registers claim reduction and instruction
-input in stage 3 and RAM value checking in stage 4. Dory uses BN254 Fr and
-Akita uses Fp128. PCS commitments and openings run on the host.
+input in stage 3 and register read/write and RAM value checking in stage 4.
+Dory uses BN254 Fr and Akita uses Fp128. PCS commitments and openings
+run on the host.
 
 Each Spartan family admits its uni-skip front and remainder together. The
 scanner evaluates the extension nodes, builds the two factor columns, and
@@ -51,6 +52,11 @@ RAM value checking reads the resident rows for the first round and first
 bind. Each worker keeps the bound increment and address selector over its
 physical prefix, then binds and samples both in one pass. The optimized host
 kernel supplies split less-than weights and resumes at 128 pairs per worker.
+Register read/write supports cycle-first binding. Each worker records
+operand masks for tiles of 32 cycles. The first five rounds reuse those masks
+and the trace. The worker then folds the touched registers in each tile,
+returning two rows to the optimized CPU kernel for the last cycle and
+address rounds. Stage 5 reuses the destination indices from the mask pass.
 
 The first admitted slot that needs trace rows uploads them once per
 proof. Each CUDA worker can reuse two 4 MiB pinned buffers across proofs.

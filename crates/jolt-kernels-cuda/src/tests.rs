@@ -254,6 +254,7 @@ mod gpu {
     mod raf;
     mod ram_rw;
     mod ram_val;
+    mod reg_rw;
 
     use jolt_claims::protocols::jolt::{JoltPolynomialId, JoltVirtualPolynomial};
     use jolt_kernels::__device::{

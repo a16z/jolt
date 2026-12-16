@@ -677,6 +677,15 @@ mod matrix {
                     "jolt_kernels::optimized::ram_val_check::device::ScannedRamVal<{}, jolt_kernels_cuda::ram_val::CudaRamValScanner>",
                     type_name::<Scalar>(),
                 );
+                let reg_rw = "RegistersReadWriteChecking::prepare";
+                let kernel = expected
+                    .get_mut(&(reg_rw, "kernel"))
+                    .expect("CPU register read/write");
+                assert!(kernel.contains("ReadWriteKernel"), "{kernel}");
+                *kernel = format!(
+                    "jolt_kernels::optimized::registers_read_write::ReadWriteKernel<{}, jolt_kernels_cuda::reg_rw::CudaRegisterScanner>",
+                    type_name::<Scalar>(),
+                );
                 let ram_rw = "RamReadWriteChecking::prepare";
                 let kernel = expected
                     .get_mut(&(ram_rw, "kernel"))
@@ -787,6 +796,7 @@ mod matrix {
                         "SpartanShift::prepare",
                         input,
                         value,
+                        reg_rw,
                         ram_rw,
                         output,
                         raf,
