@@ -63,7 +63,7 @@ mod shape;
 mod transcript;
 mod verifier;
 
-pub use challenge::{ChallengeCodec, UniformBytes, MAX_CHALLENGE_BYTES};
+pub use challenge::{ChallengeBytes, ChallengeCodec, UniformBytes, MAX_CHALLENGE_BYTES};
 pub use claim_domain::{ClaimDomain, ClaimMismatch, ClearDomain};
 pub use codec::{protocol_tag, word_padding, BytesMsg, NargMessage, TAG_BYTES, WORD_BYTES};
 pub use digest_hash::{DigestHash, DigestHasher, DIGEST_HASH};
