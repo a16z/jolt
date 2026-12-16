@@ -16,7 +16,7 @@ jolt-poly = { workspace = true }
 jolt-transcript = { workspace = true }
 dory = { workspace = true }
 jolt-optimizations = { workspace = true, optional = true }
-rayon = { workspace = true }
+rayon = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"] }
 tracing.workspace = true
 ark-bls12-381 = { workspace = true, features = ["curve"], optional = true }
@@ -42,7 +42,13 @@ bls12-381 = [
   "dory/bls12-381",
   "dep:ark-bls12-381",
 ]
-parallel = ["jolt-crypto/parallel", "jolt-poly/parallel"]
+# dory's prepared-point cache enables dory's own rayon kernels.
+parallel = [
+  "dep:rayon",
+  "dory/prepared-cache",
+  "jolt-crypto/parallel",
+  "jolt-poly/parallel",
+]
 profiling = ["jolt-akita/profiling"]
 
 [dev-dependencies]

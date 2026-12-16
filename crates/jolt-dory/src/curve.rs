@@ -480,6 +480,7 @@ mod bn254 {
     mod glv_g2 {
         use ark_bn254::{Fr, G2Projective};
         use jolt_optimizations::{glv_four_precompute, glv_four_scalar_mul};
+        #[cfg(feature = "parallel")]
         use rayon::prelude::*;
 
         pub(super) use jolt_optimizations::{
@@ -494,8 +495,11 @@ mod bn254 {
             scalars: &[Fr],
         ) -> Vec<G2Projective> {
             let table = glv_four_precompute(&[*base]);
-            scalars
-                .par_iter()
+            #[cfg(feature = "parallel")]
+            let scalars_iter = scalars.par_iter();
+            #[cfg(not(feature = "parallel"))]
+            let scalars_iter = scalars.iter();
+            scalars_iter
                 .map(|scalar| {
                     #[expect(
                         clippy::indexing_slicing,
@@ -575,6 +579,7 @@ mod bls12_381 {
     mod glv_g2 {
         use ark_bls12_381::{Fr, G2Projective};
         use jolt_crypto::ec::bls12_381::glv::g2;
+        #[cfg(feature = "parallel")]
         use rayon::prelude::*;
 
         /// Runs the online kernel once per scalar: it builds its joint table
@@ -584,8 +589,11 @@ mod bls12_381 {
             base: &G2Projective,
             scalars: &[Fr],
         ) -> Vec<G2Projective> {
-            scalars
-                .par_iter()
+            #[cfg(feature = "parallel")]
+            let scalars_iter = scalars.par_iter();
+            #[cfg(not(feature = "parallel"))]
+            let scalars_iter = scalars.iter();
+            scalars_iter
                 .map(|scalar| {
                     #[expect(
                         clippy::indexing_slicing,

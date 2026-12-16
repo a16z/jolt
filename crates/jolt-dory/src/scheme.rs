@@ -21,6 +21,7 @@ use jolt_openings::{
 use jolt_poly::MultilinearPoly;
 use jolt_transcript::FieldTranscript;
 use rand_core::{CryptoRng, OsRng, RngCore};
+#[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
 use crate::curve::{DoryCurve, Private};
@@ -261,8 +262,11 @@ impl<C: DoryCurve> AdditivelyHomomorphic for DorySchemeOf<C> {
             .map(|(hint, &scalar)| scalar * hint.commit_blind)
             .sum();
 
-        let combined: Vec<C::G1> = (0..num_rows)
-            .into_par_iter()
+        #[cfg(feature = "parallel")]
+        let row_indices = (0..num_rows).into_par_iter();
+        #[cfg(not(feature = "parallel"))]
+        let row_indices = 0..num_rows;
+        let combined: Vec<C::G1> = row_indices
             .map(|row| {
                 let mut acc = C::G1::default();
                 for (hint, scalar) in hints.iter().zip(scalars.iter()) {
@@ -413,7 +417,11 @@ fn commit_rows_dense<C: DoryCurve, P: MultilinearPoly<C::ScalarField> + ?Sized>(
     let mut rows: Vec<Vec<C::ScalarField>> = Vec::new();
     poly.for_each_row(sigma, &mut |_, row| rows.push(row.to_vec()));
 
-    rows.par_iter()
+    #[cfg(feature = "parallel")]
+    let row_iter = rows.par_iter();
+    #[cfg(not(feature = "parallel"))]
+    let row_iter = rows.iter();
+    row_iter
         .map(|row| {
             let scalars: Vec<C::ArkFr> = row.iter().map(C::fr_to_ark).collect();
             C::G1Routines::msm(srs_prefix(g1_bases, scalars.len()), &scalars)
@@ -444,8 +452,11 @@ fn commit_rows_one_hot<C: DoryCurve, P: MultilinearPoly<C::ScalarField> + ?Sized
         cols_per_row[row].push(col);
     });
 
-    cols_per_row
-        .par_iter()
+    #[cfg(feature = "parallel")]
+    let cols_iter = cols_per_row.par_iter();
+    #[cfg(not(feature = "parallel"))]
+    let cols_iter = cols_per_row.iter();
+    cols_iter
         .map(|cols| {
             cols.iter()
                 .fold(<C::ArkG1 as DoryGroup>::identity(), |acc, &col| {
