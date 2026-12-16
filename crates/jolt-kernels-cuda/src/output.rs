@@ -10,13 +10,12 @@ use jolt_witness::JoltWitnessPlane;
 
 use crate::abi::OutputKernels;
 use crate::prefix::dimension;
-use crate::product::Stage2Fold;
 use crate::ram::RamFinal;
 use crate::resident::{ResidentTrace, Runtime};
 use crate::rounds::{
     download, round_error, upload, Buffer, RoundPlan, RoundScratch, HOST_PAIRS, TERMS, THREADS,
 };
-use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext, TraceUse};
 use crate::Scalar;
 
 type Relation = RamOutputCheck<Scalar>;
@@ -50,8 +49,15 @@ impl DeviceKernel<Relation> for Output {
         }
         // Include public words and a temporary image if read/write declined.
         let addresses = 1usize << log_k;
-        let fields = (2 * addresses).max(Stage2Fold::fields(&cx)) + Self::retained_fields(log_k);
-        cx.worker_zero(fields * size_of::<<Scalar as AbiType>::Device>())
+        let fold = cx.stage2_fold_fields();
+        cx.plan(TraceUse::AddressOnly, |worker| {
+            let fields = if worker == 0 {
+                (2 * addresses).max(fold) + Self::retained_fields(log_k)
+            } else {
+                fold
+            };
+            fields * size_of::<<Scalar as AbiType>::Device>()
+        })
     }
 
     fn prepare(
