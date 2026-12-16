@@ -237,11 +237,12 @@ kernels! {
         /// invalid operands. Disjoint buffers.
         fn reg_masks(rows: DevicePtr<u8>, live: u32, masks: DevicePtrMut<u32>, rd: DevicePtrMut<u8>);
         /// Same rows, masks and grid as reg_masks. Width is a power of
-        /// two in 1..=16. Read one triple per width rows if width > 1,
-        /// write one per 2*width rows (round up). low holds width weights
+        /// two in 1..=16. Data holds ceil(live/2) triples, followed by
+        /// ceil(live/4) triples. Successive widths alternate writes to these
+        /// disjoint regions, starting with the first. low holds width weights
         /// and width suffix sums. Split eq factors cover all pairs with
         /// log_width < 32. Write 3 partials per block. Disjoint buffers.
-        fn reg_prefix(rows: DevicePtr<u8>, live: u32, masks: DevicePtr<u32>, width: u32, low: DevicePtr<F>, gamma: F, gamma_sq: F, bind: F, src: DevicePtr<F>, dst: DevicePtrMut<F>, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, partials: DevicePtrMut<F>);
+        fn reg_prefix(rows: DevicePtr<u8>, live: u32, masks: DevicePtr<u32>, width: u32, low: DevicePtr<F>, gamma: F, gamma_sq: F, bind: F, data: DevicePtrMut<F>, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, partials: DevicePtrMut<F>);
         /// Same rows and masks as reg_masks. Header now begins with C
         /// distinct register ids below K covering all touched registers.
         /// C is a multiple of 32 in 32..=K. One C-thread block per group

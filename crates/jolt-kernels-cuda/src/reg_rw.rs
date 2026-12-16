@@ -30,6 +30,7 @@ const K: usize = 1 << REGISTER_ADDRESS_BITS;
 const TILE: usize = 32;
 const EDGES: usize = 3 * K;
 const _: () = assert!(K == 128 && THREADS as usize == K);
+const _: () = assert!(fields(TILE) >= TERMS * (TILE / 2 + TILE / 4));
 
 impl DeviceKernel<Relation> for RegRw {
     fn plan(
@@ -54,11 +55,10 @@ impl DeviceKernel<Relation> for RegRw {
         cx.trace_with(|i| {
             let live = physical.saturating_sub(i * local).min(local);
             let tiles = live.div_ceil(TILE);
-            let prefix = TERMS * live.div_ceil(2);
             let scratch = RoundScratch::fields(log_t, workers) + TERMS * tiles.div_ceil(2).max(1);
             live + (K + EDGES * tiles) * size_of::<u32>()
                 + EDGES * tiles * size_of::<u64>()
-                + (scratch + 2 * TILE + fields(K) * tiles + prefix)
+                + (scratch + 2 * TILE + fields(K) * tiles)
                     * size_of::<<Scalar as AbiType>::Device>()
         })
     }
@@ -300,7 +300,6 @@ impl Tables {
 struct State {
     columns: Vec<u32>,
     data: Tables,
-    prefix: Buffer,
     masks: DeviceBuffer<u32>,
     low: Buffer,
     groups: usize,
@@ -382,7 +381,6 @@ impl RegWorker {
                 masks.copy_in(stream, 0, &columns)?;
                 let state = State {
                     data: Tables::alloc(stream, groups, columns.len())?,
-                    prefix: Buffer::alloc(stream, TERMS * live.div_ceil(2))?,
                     columns,
                     masks,
                     low: Buffer::alloc(stream, 2 * TILE)?,
@@ -464,8 +462,8 @@ impl State {
         let blocks;
         if width < TILE {
             blocks = n.div_ceil(THREADS);
-            // SAFETY: prefix fits one triple per pair. The alternating
-            // buffer holds at least 129 fields per 32 live rows.
+            // SAFETY: the static bound on fields(TILE) covers the largest
+            // two prefix levels in disjoint regions before materialization.
             // Each pair fits the checked eq level.
             unsafe {
                 kernels.reg_prefix.launch(
@@ -479,8 +477,7 @@ impl State {
                     gamma,
                     gamma * gamma,
                     r,
-                    &self.data.data,
-                    &mut self.prefix,
+                    &mut self.data.data,
                     &scratch.weights,
                     eq.log_width,
                     eq.inner,
@@ -488,13 +485,10 @@ impl State {
                     &mut scratch.partials,
                 )?;
             }
-            std::mem::swap(&mut self.data.data, &mut self.prefix);
         } else {
             let threads = dimension(self.columns.len())?;
             let step = width / TILE;
             if width == TILE {
-                // Restore the original allocation after five prefix swaps.
-                std::mem::swap(&mut self.data.data, &mut self.prefix);
                 // SAFETY: packed_columns maps every lane to an id below K;
                 // tables and blocks use the same whole-warp column count.
                 unsafe {

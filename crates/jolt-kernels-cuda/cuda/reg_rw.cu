@@ -86,7 +86,7 @@ __device__ F at(const F *src, F r) {
 template<class F>
 __device__ void prefix(const uint8_t *bytes, unsigned live, const unsigned *masks,
                        unsigned width, const F *low, F gamma, F gamma_sq, F r,
-                       const F *src, F *dst, jolt::RoundEq<F> eq, F *partials) {
+                       F *data, jolt::RoundEq<F> eq, F *partials) {
     const unsigned t = thread(), lane = t % 32, span = width * 2;
     const unsigned i = lane % width, start = lane - lane % span;
     const auto *rows = reinterpret_cast<const Row *>(bytes);
@@ -116,6 +116,10 @@ __device__ void prefix(const uint8_t *bytes, unsigned live, const unsigned *mask
     F q0{}, q1{}, qinf{};
     if (t < live && t % span == 0) {
         const unsigned pair = t / span;
+        F *second = data + 3 * ((uint64_t(live)+1)/2);
+        const bool first = __ffs(width) & 1;
+        const F *src = first ? second : data;
+        F *dst = first ? data : second;
         F values[2]{};
 #pragma unroll
         for (unsigned j = 0; j < 2; ++j) {
@@ -263,8 +267,8 @@ __device__ void samples(unsigned groups, unsigned step, const uint64_t *edges, c
 extern "C" __global__ void reg_masks__##S(const uint8_t *r, unsigned n, unsigned *m, uint8_t *d) { \
     reg::masks(r,n,m,d); \
 } \
-extern "C" __global__ void reg_prefix__##S(const uint8_t *r, unsigned n, const unsigned *m, unsigned w, const F *l, F a, F b, F c, const F *s, F *d, const F *e, unsigned h, unsigned i, unsigned j, F *p) { \
-    reg::prefix(r,n,m,w,l,a,b,c,s,d,jolt::RoundEq<F>{e+i,e+j,h},p); \
+extern "C" __global__ void reg_prefix__##S(const uint8_t *r, unsigned n, const unsigned *m, unsigned w, const F *l, F a, F b, F c, F *d, const F *e, unsigned h, unsigned i, unsigned j, F *p) { \
+    reg::prefix(r,n,m,w,l,a,b,c,d,jolt::RoundEq<F>{e+i,e+j,h},p); \
 } \
 extern "C" __global__ void reg_materialize__##S(const uint8_t *r, unsigned n, const unsigned *m, const F *l, uint64_t *b, F *d) { \
     reg::materialize(r,n,m,l,b,d); \
