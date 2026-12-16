@@ -148,6 +148,9 @@ struct alignas(8) TraceRow {
     static constexpr unsigned RIGHT_RS2 = 0x8u;
     static constexpr unsigned RIGHT_IMM = 0x2u;
     static constexpr unsigned RIGHT_RD = 0x20u;
+    __device__ unsigned rs1_index() const { return read<uint8_t>(control) & 0x10u ? read<uint8_t>(rs1_id) : UINT32_MAX; }
+    __device__ unsigned rs2_index() const { return read<uint8_t>(control) & 0x20u ? read<uint8_t>(rs2_id) : UINT32_MAX; }
+    __device__ unsigned rd_index() const { return read<uint8_t>(control) & 0x40u ? read<uint8_t>(rd_id) : UINT32_MAX; }
     __device__ uint64_t rs1_value() const { return read<uint64_t>(0); }
     __device__ uint64_t rs2_value() const { return load() ? 0 : read<uint64_t>(8); }
     __device__ uint64_t rd_pre_value() const { return store() ? 0 : read<uint64_t>(16); }

@@ -8,9 +8,6 @@ using Row = jolt::TraceRow;
 constexpr unsigned K = 128, STRIDE = 4*K + 1, ALL = 0xffffffffu;
 
 __device__ unsigned thread() { return blockIdx.x * blockDim.x + threadIdx.x; }
-__device__ unsigned index(const Row &row, unsigned slot) {
-    return row.read<uint8_t>(Row::rs1_id + slot);
-}
 
 // The launch uses 128 threads. Each warp owns its bitmaps without atomics.
 __device__ void masks(const uint8_t *bytes, unsigned live, unsigned *out, uint8_t *rd) {
@@ -21,18 +18,23 @@ __device__ void masks(const uint8_t *bytes, unsigned live, unsigned *out, uint8_
     for (unsigned k = lane; k < 3*K; k += 32) tile[k] = 0;
     __syncwarp();
     const auto *rows = reinterpret_cast<const Row *>(bytes);
+    unsigned ids[3] = {UINT32_MAX, UINT32_MAX, UINT32_MAX};
+    if (t < live) {
+        ids[0] = rows[t].rs1_index();
+        ids[1] = rows[t].rs2_index();
+        ids[2] = rows[t].rd_index();
+    }
     bool invalid = false;
-    unsigned id = 0;
 #pragma unroll
     for (unsigned s = 0; s < 3; ++s) {
-        id = t < live ? index(rows[t], s) : 255;
-        invalid |= id >= K && id != 255;
+        unsigned id = ids[s];
+        invalid |= id >= K && id != UINT32_MAX;
         unsigned same = __match_any_sync(ALL, id);
         if (id < K && __ffs(same) == lane + 1) tile[s*K + id] = same;
     }
     __syncwarp();
     for (unsigned k = lane; k < 3*K; k += 32) out[uint64_t(t / 32)*3*K + k] = tile[k];
-    if (t < live) rd[t] = invalid ? K : id;
+    if (t < live) rd[t] = invalid ? K : uint8_t(ids[2]);
 }
 
 template<class F>
@@ -80,7 +82,7 @@ __device__ void prefix(const uint8_t *bytes, unsigned live, const unsigned *mask
     const unsigned t = thread(), lane = t % 32, span = width * 2;
     const unsigned i = lane % width, start = lane - lane % span;
     const auto *rows = reinterpret_cast<const Row *>(bytes);
-    unsigned rd = t < live ? index(rows[t], 2) : 255;
+    unsigned rd = t < live ? rows[t].rd_index() : UINT32_MAX;
     unsigned hot = __ballot_sync(ALL, rd < K);
     F leading{};
     if (rd < K && rows[t].rd_pre_value() != rows[t].rd_write_value()) {
@@ -113,9 +115,9 @@ __device__ void prefix(const uint8_t *bytes, unsigned live, const unsigned *mask
             if (width == 1) {
                 const auto &row = rows[t+j];
                 jolt::SmallScalarAccumulator<F> sum{};
-                sum.add_product(gamma, row.rs1_value());
-                sum.add_product(gamma_sq, row.rs2_value());
-                values[j] = sum.reduce() + F::from_u64(row.rd_write_value());
+                sum.add_product(gamma, row.rs1_index() < K ? row.rs1_value() : 0);
+                sum.add_product(gamma_sq, row.rs2_index() < K ? row.rs2_value() : 0);
+                values[j] = sum.reduce() + F::from_u64(row.rd_index() < K ? row.rd_write_value() : 0);
             } else {
                 values[j] = at(src + 3ull*(2*pair+j), r);
             }
@@ -141,7 +143,7 @@ __device__ void materialize(const uint8_t *bytes, unsigned live, const unsigned 
     auto *out = data + uint64_t(g)*STRIDE;
     if (k < 32) {
         F inc{};
-        if (32*g+k < live && index(rows[k], 2) < K) inc = delta(low[k], rows[k]);
+        if (32*g+k < live && rows[k].rd_index() < K) inc = delta(low[k], rows[k]);
         inc = jolt::warp_sum(inc);
         if (k == 0) out[4*K] = inc;
     }
