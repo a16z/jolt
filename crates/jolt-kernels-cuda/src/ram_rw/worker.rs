@@ -86,7 +86,7 @@ impl RamWorker {
     }
 
     pub(crate) fn release(&mut self, id: u64) {
-        self.states.remove(&id);
+        let _ = self.states.remove(&id);
     }
 
     pub(crate) fn handle(
@@ -112,7 +112,7 @@ impl RamWorker {
                 if let Some(values) = &image {
                     final_ram.upload(context, id, values)?;
                 }
-                self.states.insert(id, Phase::Cycle(Box::new(sparse)));
+                let _ = self.states.insert(id, Phase::Cycle(Box::new(sparse)));
                 Ok(Reply::Scalars(image.unwrap_or_default()))
             }
             RamRequest::Cycle { bind, need_one } => {
@@ -132,7 +132,7 @@ impl RamWorker {
                         sparse.bind(&self.kernels, stream, r)?;
                         let dense = sparse.dense(&self.kernels, stream, final_ram.get(id)?)?;
                         final_ram.release(id);
-                        self.states.insert(id, Phase::Address(Box::new(dense)));
+                        let _ = self.states.insert(id, Phase::Address(Box::new(dense)));
                         None
                     }
                     RamAddressBind::Address(r) => Some(r),

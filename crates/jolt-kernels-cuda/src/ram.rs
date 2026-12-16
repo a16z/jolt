@@ -19,7 +19,7 @@ impl RamFinal {
     ) -> Result<(), CudaError> {
         match self.0.entry(id) {
             Entry::Vacant(entry) => {
-                entry.insert(upload(context.stream(Lane::Compute), values)?);
+                let _ = entry.insert(upload(context.stream(Lane::Compute), values)?);
             }
             Entry::Occupied(entry) if entry.get().len() != values.len() => {
                 return Err(CudaError::Contract {
@@ -43,6 +43,6 @@ impl RamFinal {
     }
 
     pub(crate) fn release(&mut self, id: u64) {
-        self.0.remove(&id);
+        let _ = self.0.remove(&id);
     }
 }
