@@ -269,6 +269,11 @@ impl OutputFormat {
     }
 }
 
+// jolt-kernels-cuda builds its device kernels for BN254's scalar field on the
+// Dory path, so `CudaBackend::install` cannot take a BLS12-381 backend.
+#[cfg(all(feature = "cuda", feature = "bls12-381"))]
+compile_error!("the profile harness cannot combine the `bls12-381` and `cuda` features");
+
 #[cfg(feature = "cuda")]
 #[derive(Debug, Clone, Default, clap::Args)]
 pub struct CudaArgs {
