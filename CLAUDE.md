@@ -114,7 +114,8 @@ cargo nextest run -p jolt-prover --features akita,prover-fixtures --cargo-quiet
 
 # Dory over BLS12-381. CI runs a subset of jolt-prover's tests on this curve and
 # none of the jolt-verifier or jolt-sdk suites, so run them here. jolt-sdk's
-# suite reads fixtures generated for the curve and skips without them.
+# suite reads fixtures generated for one curve at a time and, unless `CI` is
+# set, skips without them.
 cargo nextest run -p jolt-prover --lib --features bls12-381,profiling --cargo-quiet
 cargo nextest run -p jolt-prover --features prover-fixtures,bls12-381 --cargo-quiet
 cargo nextest run -p jolt-prover --features prover-fixtures,bls12-381,zk --cargo-quiet

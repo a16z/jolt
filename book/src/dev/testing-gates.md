@@ -88,10 +88,10 @@ modes, so a guest added to either table gains all three arms at once.
 With `bls12-381`, the Dory arms of the ordinary profile prove over BLS12-381.
 CI's `Test jolt-prover (bls12-381)` job proves four clear guests, a committed
 program, `zk_e2e.rs` and one ZK guest that way. It also runs the jolt-prover
-unit tests built with the feature; of those, the Dory preprocessing and
-profile harness tests follow the curve and the rest name BN254 types. No CI
-job runs the other guests, the `jolt-verifier` suites or the `jolt-sdk` suite
-over BLS12-381, so run them by hand when a change reaches that curve.
+unit tests built with the feature; of those, only the Dory preprocessing and
+profile harness tests follow the curve. No CI job runs the other guests, the
+`jolt-verifier` suites or the `jolt-sdk` suite over BLS12-381, so run them by
+hand when a change reaches that curve.
 Specialized checks (tampering, committed programs, forced one-hot sizes)
 stay in `zk_e2e.rs` and `akita_e2e.rs`; field-inline parity and tampering
 checks stay in `field_inline_e2e.rs` and `akita_field_inline_e2e.rs`; limb

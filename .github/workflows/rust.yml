@@ -506,8 +506,8 @@ jobs:
     name: Test jolt-prover (bls12-381)
     # Dory on BLS12-381. The unit-test step builds jolt-prover's unit tests
     # with the feature: the Dory preprocessing tests and the profile harness's
-    # tests (which pin its artifact names) follow the curve, the others name
-    # BN254 types. Then representative guests. Clear: plain (fibonacci),
+    # tests (which pin its artifact names) follow the curve, and no other unit
+    # test depends on it. Then representative guests. Clear: plain (fibonacci),
     # hashing (sha2), a full padded domain (exact_domain), trusted and
     # untrusted advice (advice_consumer), and a committed program
     # (backend_contract's committed streaming proof). ZK: all of zk_e2e

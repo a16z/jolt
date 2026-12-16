@@ -320,9 +320,9 @@ mod tests {
 
     /// Full preprocessing serializes no curve data, so only the scheme's
     /// instance tag keeps a BLS12-381 key's digest apart from a BN254 key's.
-    /// The frozen bytes pin the tag. Like jolt-verifier's digest goldens they
-    /// also move with the digest domain and with the encoding, here that of
-    /// `single_instruction_program`.
+    /// The frozen bytes pin the tag. They also move with what moves
+    /// jolt-verifier's digest goldens (the digest hash, the domain, the
+    /// encoding) and with `single_instruction_program`.
     #[cfg(feature = "bls12-381")]
     #[test]
     fn bls12_381_full_digest_is_stable_and_differs_from_bn254() {

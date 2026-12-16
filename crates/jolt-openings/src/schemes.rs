@@ -62,13 +62,14 @@ pub trait VerifierCommitmentScheme: Commitment {
     /// Tells this instantiation apart from the others of its scheme, such as
     /// the same scheme over a second curve. A protocol hashes it after the
     /// domain of a digest that two instantiations would otherwise share
-    /// because their inputs encode to the same bytes. Empty for an
-    /// instantiation whose digests must keep the bytes they have without a
-    /// tag; otherwise ASCII graphic bytes, so a protocol can hash it unframed
-    /// before data that never starts with such a byte. Nothing here checks
-    /// the bytes: jolt-verifier's preprocessing digest does, in a const
-    /// block evaluated when it is compiled for the scheme. A prover scheme
-    /// and the verifier-only scheme that checks its proofs share one tag.
+    /// because their inputs encode to the same bytes. An empty tag adds
+    /// nothing to the preimage, so an instantiation whose digests must not
+    /// change keeps it empty. Otherwise ASCII graphic bytes, so a protocol
+    /// can hash it unframed before data that never starts with such a byte.
+    /// Nothing here checks the bytes: jolt-verifier's preprocessing digest
+    /// does, in a const block evaluated when it is compiled for the scheme.
+    /// A prover scheme and the verifier-only scheme that checks its proofs
+    /// share one tag.
     const INSTANCE_TAG: &'static [u8];
 
     fn verify(
