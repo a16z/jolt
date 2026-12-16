@@ -23,6 +23,15 @@ const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/output.fatbin"));
 
 pub(crate) struct Output;
 
+impl Output {
+    pub(crate) fn retained_fields(log_k: usize) -> usize {
+        if log_k == 0 {
+            return 0;
+        }
+        3 * (1usize << log_k) + RoundScratch::fields(log_k, 1)
+    }
+}
+
 impl DeviceKernel<Relation> for Output {
     fn plan(
         &self,
@@ -38,10 +47,9 @@ impl DeviceKernel<Relation> for Output {
                 "RAM output address domain does not fit",
             ));
         }
-        // Immutable final image, public words, two factor columns and
-        // their half-size bind destination, all on worker zero.
+        // Include public words and a temporary image if read/write declined.
         let addresses = 1usize << log_k;
-        let fields = 5 * addresses + RoundScratch::fields(log_k, 1);
+        let fields = 2 * addresses + Self::retained_fields(log_k);
         cx.worker_zero(fields * size_of::<<Scalar as AbiType>::Device>())
     }
 
