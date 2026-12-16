@@ -64,7 +64,9 @@ fn main() {
         emulator.get_mut_cpu().get_mut_mmu().jolt_device = Some(JoltDevice::new(&memory_config));
         // Test ELFs (`tohost`) get the code guards of tracing for a proof too, so
         // ACT4 runs under the rules a Jolt guest is proved under.
-        emulator.protect_code(&elf_content);
+        emulator
+            .protect_code(&elf_content)
+            .unwrap_or_else(|error| panic!("{error}"));
         emulator
     } else {
         // The ELF does not carry the guest's MemoryConfig, so jolt-emu lays
