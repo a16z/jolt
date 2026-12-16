@@ -35,6 +35,26 @@ impl<F: JoltField> PrefixColumn<F> {
         self.tail = [bound; 2];
         shrunk
     }
+
+    pub(super) fn bind_pair(
+        &mut self,
+        other: &mut Self,
+        challenge: F,
+        log_t: usize,
+        purged: &mut bool,
+    ) {
+        let capacity = self.values.capacity();
+        let shrunk = self.bind(challenge);
+        let _ = other.bind(challenge);
+        if shrunk && !*purged {
+            *purged = true;
+            // A streamed or device-backed prefix can be much smaller than
+            // the trace. Trim only after a large host allocation shrinks.
+            let host_log = capacity.next_power_of_two().ilog2() as usize;
+            crate::mem::purge_retained_memory(log_t.min(host_log));
+        }
+    }
+
     pub(crate) fn product_at_one(&self, other: &Self, eq: &GruenSplitEqPolynomial<F>) -> F {
         let prefix_pairs = self.values.len().div_ceil(2);
         eq.par_fold_out_in_prefix(
