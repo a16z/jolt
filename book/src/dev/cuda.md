@@ -3,7 +3,9 @@
 The CUDA backend starts from the optimized prover, including any streaming
 selection, and replaces the stage 3 registers claim reduction. It runs the
 two trace scans on the GPU. The CPU kernel still owns the rounds, output
-claims and derived-table checks. Dory uses BN254 Fr and Akita uses Fp128.
+claims and derived-table checks. Dory uses BN254 Fr and Akita uses Fp128;
+neither the profile harness nor the `e2e_matrix` tests compile with both
+`cuda` and `bls12-381`.
 The commitment and opening paths run on the host.
 
 The first admitted slot that needs trace rows uploads them once per

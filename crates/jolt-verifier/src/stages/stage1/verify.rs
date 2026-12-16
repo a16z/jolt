@@ -98,8 +98,10 @@ where
     }
 
     {
-        // The committed path grinds no stage-1 nonce (ZK runs over BN254 only,
-        // where no site needs one), so the slot must stay empty.
+        // The committed path grinds no stage-1 nonce, so the slot must stay
+        // empty: the committed sumcheck and BlindFold call
+        // `jolt_transcript::require_no_pow`, which rejects any field in which
+        // a site would need one.
         pow_nonces.require_absent(PowSite::Stage1)?;
         let uniskip = uniskip::verify_zk(
             checked,
