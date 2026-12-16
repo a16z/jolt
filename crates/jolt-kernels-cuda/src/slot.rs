@@ -46,6 +46,15 @@ pub(crate) struct Plan {
     pub shards: Vec<Shard>,
 }
 
+impl Plan {
+    pub fn bytes(&self) -> u64 {
+        self.shards
+            .iter()
+            .map(|shard| shard.bytes)
+            .fold(0u64, u64::saturating_add)
+    }
+}
+
 pub(crate) struct Shard {
     pub range: Range<usize>,
     bytes: u64,
@@ -74,6 +83,52 @@ impl PlanContext {
 }
 
 impl CudaConfig {
+    pub(crate) fn admit_trace(
+        &self,
+        runtime: &Runtime,
+        session: &ProofSession,
+        witness: &dyn JoltWitnessPlane<Scalar>,
+        plan: impl FnOnce(PlanContext) -> Result<Plan, Decline>,
+    ) -> Result<Option<Plan>, KernelError<Scalar>> {
+        let workers = self.devices.len();
+        let span = Span::current();
+        let _ = span.record("gang_size", workers);
+        let plan = witness
+            .random_access()
+            .ok_or(Decline::UnsupportedShape("no shared trace rows"))
+            .and_then(|rows| {
+                plan(PlanContext {
+                    workers,
+                    rows,
+                    resident: session.state::<Arc<ResidentTrace>>().is_some(),
+                })
+            });
+        let decision = match plan {
+            Ok(plan) => {
+                let _ = span.record("plan_bytes", plan.bytes());
+                let free = runtime.free_memory().map_err(device_error)?;
+                self.admit(plan.shards.iter().map(|shard| shard.bytes), &free)
+                    .map(|()| plan)
+            }
+            Err(decline) => {
+                runtime.check_active().map_err(device_error)?;
+                Err(decline)
+            }
+        };
+        match decision {
+            Ok(plan) => Ok(Some(plan)),
+            Err(decline) => {
+                let _ = span.record("declined", field::debug(decline));
+                match self.policy {
+                    Policy::Strict => Err(KernelError::Unsupported {
+                        reason: decline.reason(),
+                    }),
+                    Policy::Fallback => Ok(None),
+                }
+            }
+        }
+    }
+
     fn admit(&self, bytes: impl IntoIterator<Item = u64>, free: &[u64]) -> Result<(), Decline> {
         let mut cards = BTreeMap::new();
         for ((&device, demand), &available) in self.devices.iter().zip(bytes).zip(free) {
@@ -123,52 +178,13 @@ impl<K: DeviceKernel<R>, R: ConcreteSumcheck<Scalar>> PrepareKernel<Scalar, R>
         witness: &dyn JoltWitnessPlane<Scalar>,
         inputs: ProverInputs<'_, Scalar, R>,
     ) -> Kernel<R> {
-        let workers = self.config.devices.len();
-        let span = Span::current();
-        let _ = span.record("gang_size", workers);
-        let plan = witness
-            .random_access()
-            .ok_or(Decline::UnsupportedShape("no shared trace rows"))
-            .and_then(|rows| {
-                self.device.plan(
-                    PlanContext {
-                        workers,
-                        rows,
-                        resident: session.state::<Arc<ResidentTrace>>().is_some(),
-                    },
-                    &inputs,
-                )
-            });
-        let decision = match plan {
-            Ok(plan) => {
-                let _ = span.record(
-                    "plan_bytes",
-                    plan.shards
-                        .iter()
-                        .map(|shard| shard.bytes)
-                        .fold(0u64, u64::saturating_add),
-                );
-                let free = self.runtime.free_memory().map_err(device_error)?;
-                self.config
-                    .admit(plan.shards.iter().map(|shard| shard.bytes), &free)
-                    .map(|()| plan)
-            }
-            Err(decline) => {
-                self.runtime.check_active().map_err(device_error)?;
-                Err(decline)
-            }
-        };
-        match decision {
-            Ok(plan) => self.device.prepare(&self.runtime, plan, session, inputs),
-            Err(decline) => {
-                let _ = span.record("declined", field::debug(decline));
-                match self.config.policy {
-                    Policy::Strict => Err(KernelError::Unsupported {
-                        reason: decline.reason(),
-                    }),
-                    Policy::Fallback => self.fallback.prepare(session, witness, inputs),
-                }
-            }
+        match self
+            .config
+            .admit_trace(&self.runtime, session, witness, |cx| {
+                self.device.plan(cx, &inputs)
+            })? {
+            Some(plan) => self.device.prepare(&self.runtime, plan, session, inputs),
+            None => self.fallback.prepare(session, witness, inputs),
         }
     }
 }

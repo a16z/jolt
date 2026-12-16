@@ -1,0 +1,46 @@
+#pragma once
+#include <jolt/warp.cuh>
+
+namespace jolt {
+template<class F>
+__device__ void partial(F value, unsigned column, F *out) {
+    F sum = jolt::block_sum(value);
+    if (threadIdx.x == 0) out[uint64_t(column) * gridDim.x + blockIdx.x] = sum;
+}
+
+template<class F>
+__device__ void reduce(const F *partials, unsigned blocks, F *out) {
+    F sum{};
+    for (uint64_t i = threadIdx.x; i < blocks; i += blockDim.x)
+        sum = sum + partials[uint64_t(blockIdx.x)*blocks+i];
+    sum = jolt::block_sum(sum);
+    if (threadIdx.x == 0) out[blockIdx.x] = sum;
+}
+template<class F>
+__device__ void round(const F *tables, unsigned pairs, unsigned bind, F r,
+                      F *bound, const F *eq, unsigned width, F *out) {
+    const uint64_t t = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    F q0{}, qinf{}, q1{};
+    if (t < pairs) {
+        F v[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            if (bind) {
+                const auto *p = tables + 8*t + 4*(i/2) + i%2;
+                v[i] = p[0] + r * (p[2] - p[0]);
+                bound[4*t+i] = v[i];
+            } else {
+                v[i] = tables[4*t+i];
+            }
+        }
+        F w = eq[t%width] * eq[width+t/width];
+        q0 = w * v[0] * v[1];
+        qinf = w * (v[2]-v[0]) * (v[3]-v[1]);
+        q1 = w * v[2] * v[3];
+    }
+    partial(q0, 0, out);
+    partial(qinf, 1, out);
+    partial(q1, 2, out);
+}
+
+}

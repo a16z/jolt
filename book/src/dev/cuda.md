@@ -1,11 +1,17 @@
 # CUDA prover kernels
 
 The CUDA backend starts from the optimized prover, including any streaming
-selection, and replaces the stage 2 instruction reduction, stage 3 registers
-reduction and Spartan shift. Each runs two scans over the same resident trace. The
-CPU kernels still own the rounds, output claims and derived-table checks.
-Dory uses BN254 Fr and Akita uses Fp128.
-The commitment and opening paths run on the host.
+selection. It accelerates stage 1 Spartan outer on the ordinary RV64
+profile and the stage 2 instruction, stage 3 shift and stage 3 registers claim reductions
+on both profiles. Dory uses BN254 Fr and Akita uses Fp128. Commitment
+and opening run on the host.
+
+Spartan outer admits the uni-skip front and remainder together. The scanner
+evaluates the extended nodes, builds Az and Bz, folds them while reducing
+the round endpoints, and evaluates the final R1CS openings. At 128 pairs
+per worker it returns the remaining tables in cycle order. The optimized
+host kernel runs the remaining folds, owns the round polynomials and checks
+derived values. The field-inline profile keeps both slots on the CPU.
 
 The first admitted slot that needs trace rows uploads them once per
 proof. Each CUDA worker can reuse two 4 MiB pinned buffers across proofs.
@@ -71,7 +77,8 @@ polynomial construction, proof rounds, finalization and output claims.
 Stage times use the stage's wall time. Both exclude any nested trace upload.
 Full prover time includes the upload. The one-GPU comparison counts paired
 wins against optimized CPU and reports the difference from #1618 as a share
-of candidate prover time.
+of candidate prover time. Spartan outer combines the front and remainder
+times per run before comparing the family.
 
 ### Separating driver calls from GPU work
 
@@ -111,7 +118,8 @@ Use uninstrumented campaign runs for acceptance timings.
 3. Use a scanner through `jolt_kernels::__device` for trace passes whose
    rounds stay on the host. A family keeping all rounds on the device
    implements its own kernel. Plan the peak live bytes per worker before
-   any allocation and route admission and fallback through `DeviceSlot`.
+   any allocation. Use `DeviceSlot` for independent members and `paired`
+   for a uni-skip front and its remainder.
 4. Install the slot over its previous factory. Give the device execution
    object a distinct type so the profile identifies the implementation.
 5. Compare scanner tables with the CPU scanner and rounds and claims with
