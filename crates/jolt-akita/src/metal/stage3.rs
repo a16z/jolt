@@ -8,21 +8,21 @@ use akita_pcs::{
 use jolt_metal::runtime::{Batch, Binding, DeviceBuffer, Grid, LibrarySpec};
 use jolt_metal::MetalError;
 
-use crate::metal_capacity::wrap_field_slice;
-use crate::metal_relation_prefix::{
+use crate::metal::capacity::wrap_field_slice;
+use crate::metal::relation_prefix::{
     alloc_opt as shared_alloc_opt, field_library_spec, get_field_runtime, invalid_shape_for,
     metal_error_for, FieldRuntime,
 };
 use crate::AkitaField;
 
 const CONTEXT: &str = "Metal stage3";
-const SHADER: &str = include_str!("metal_stage3.metal");
+const SHADER: &str = include_str!("stage3.metal");
 const KERNELS: [&str; 3] = [
     "jolt_stage3_contract_coeffs",
     "jolt_stage3_contract_coeffs_reduce",
     "jolt_stage3_contract_indices",
 ];
-/// Bounded by `tg_eq[1024]` in `metal_stage3.metal`.
+/// Bounded by `tg_eq[1024]` in `stage3.metal`.
 const MAX_COEFF_LEN: usize = 1024;
 const MIN_OFFLOAD_ELEMS: usize = 1 << 17;
 
@@ -31,7 +31,7 @@ type Runtime = FieldRuntime<3>;
 static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
 
 pub(crate) fn library_spec() -> LibrarySpec {
-    field_library_spec("metal_stage3.metal", SHADER, &KERNELS)
+    field_library_spec("metal/stage3.metal", SHADER, &KERNELS)
 }
 
 fn runtime() -> Result<&'static Runtime, AkitaError> {

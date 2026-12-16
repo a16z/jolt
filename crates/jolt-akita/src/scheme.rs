@@ -382,7 +382,7 @@ impl AkitaScheme {
         };
         #[cfg(all(feature = "metal", target_os = "macos"))]
         if !prepare_matrix {
-            crate::trace_onehot::metal_commit::spawn_background_prewarm();
+            crate::trace_onehot::metal::commit::spawn_background_prewarm();
         }
         #[cfg(all(feature = "metal", target_os = "macos"))]
         let commit_result = if prepare_matrix {
@@ -401,7 +401,7 @@ impl AkitaScheme {
         let commit_result = with_prover_backend_pool(run_commit);
         #[cfg(all(feature = "metal", target_os = "macos"))]
         if !prepare_matrix {
-            crate::trace_onehot::metal_commit::join_background_prewarm();
+            crate::trace_onehot::metal::commit::join_background_prewarm();
         }
         let (backend_commitment, backend_hint) = commit_result.map_err(commit_failed)?;
         Self::package_commitment(

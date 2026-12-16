@@ -19,21 +19,7 @@
 
 mod adapters;
 #[cfg(all(feature = "metal", target_os = "macos"))]
-mod metal_capacity;
-#[cfg(all(feature = "metal", target_os = "macos"))]
-mod metal_cyclic_quotient;
-#[cfg(all(feature = "metal", target_os = "macos"))]
-mod metal_decompose_fold;
-#[cfg(all(feature = "metal", target_os = "macos"))]
-mod metal_digit_range;
-#[cfg(all(feature = "metal", target_os = "macos"))]
-mod metal_matvec;
-#[cfg(all(feature = "metal", target_os = "macos"))]
-mod metal_packing_dense;
-#[cfg(all(feature = "metal", target_os = "macos"))]
-mod metal_relation_prefix;
-#[cfg(all(feature = "metal", target_os = "macos"))]
-mod metal_stage3;
+mod metal;
 mod native_batching;
 pub mod schedule_registry;
 pub mod schedules;
@@ -63,7 +49,7 @@ pub use adapters::{AkitaProverHint, AkitaProverSetup};
 #[cfg(all(feature = "metal", feature = "test-utils", target_os = "macos"))]
 pub use jolt_metal::runtime::{inspect_pipeline_binary_archive, PipelineArchiveInspection};
 #[cfg(all(feature = "metal", target_os = "macos"))]
-pub use metal_capacity::release_pooled_cycle_rows_pin;
+pub use metal::capacity::release_pooled_cycle_rows_pin;
 pub use native_batching::{
     AkitaNativeBatchPolynomials, AkitaNativeBatchStatement, AkitaNativeBatching,
 };

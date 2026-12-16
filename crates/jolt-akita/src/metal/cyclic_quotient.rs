@@ -18,12 +18,12 @@ use jolt_metal::runtime::{
 };
 use jolt_metal::MetalError;
 
-use crate::metal_capacity::optional_allocation;
-use crate::metal_relation_prefix::{invalid_shape_for, metal_error_for, U64_FROM_HALVES_MSL};
+use crate::metal::capacity::optional_allocation;
+use crate::metal::relation_prefix::{invalid_shape_for, metal_error_for, U64_FROM_HALVES_MSL};
 
 const CONTEXT: &str = "Metal cyclic quotient";
-const SHADER: &str = include_str!("metal_cyclic_quotient.metal");
-const PREWIRE_SHADER: &str = include_str!("metal_cyclic_prewire.metal");
+const SHADER: &str = include_str!("cyclic_quotient.metal");
+const PREWIRE_SHADER: &str = include_str!("cyclic_prewire.metal");
 const KERNEL_A: &str = "jolt_cyclic_a_i32";
 const KERNEL_B: &str = "jolt_cyclic_b_multi_slice_i8";
 const KERNEL_SINGLE_I8: &str = "jolt_single_i8_ntt";
@@ -136,7 +136,7 @@ impl Drop for CachedMatrixBuffer {
 
 pub(crate) fn prewire_library_spec() -> LibrarySpec {
     LibrarySpec::new()
-        .source("metal_cyclic_prewire.metal", PREWIRE_SHADER)
+        .source("metal/cyclic_prewire.metal", PREWIRE_SHADER)
         .kernel(KERNEL_PREWIRE)
 }
 
@@ -295,7 +295,7 @@ pub(crate) fn library_spec(log_d: usize) -> LibrarySpec {
     let source = format!("#define JOLT_CYC_LOG_D {log_d}u\n{SHADER}");
     LibrarySpec::new()
         .source("akita_u64.metal", U64_FROM_HALVES_MSL)
-        .source("metal_cyclic_quotient.metal", &source)
+        .source("metal/cyclic_quotient.metal", &source)
         .kernel(KERNEL_A)
         .kernel(KERNEL_B)
         .kernel(KERNEL_SINGLE_I8)

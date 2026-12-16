@@ -14,16 +14,16 @@ use jolt_metal::runtime::{
 };
 use jolt_metal::MetalError;
 
-use super::metal_commit::{
+use super::commit::{
     metal_error, raise_lane_priority, runtime, valid_packed_layout, Runtime, ONE_HOT_K, RING_D,
     ROWS_PER_RING,
 };
-use super::source::TraceOneHotColumn;
-use crate::metal_capacity::{
+use crate::metal::capacity::{
     begin_prewire_job, ensure_pooled_u64_pin, release_pooled_cycle_rows_pin, signal_prewire_done,
     wait_prewire_job, wrap_u64_slice, PrewireDone,
 };
-use crate::metal_relation_prefix::{alloc_opt as shared_alloc_opt, U64_FROM_HALVES_MSL};
+use crate::metal::relation_prefix::{alloc_opt as shared_alloc_opt, U64_FROM_HALVES_MSL};
+use crate::trace_onehot::source::TraceOneHotColumn;
 
 const CONTEXT: &str = "Metal compact trace fold";
 
@@ -42,12 +42,12 @@ const ZERO_I32_KERNEL: &str = "trace_onehot_zero_i32";
 const CYCLE_ROWS_S4_U4_FOLD_KERNEL: &str = "trace_onehot_subring_fold_cycle_rows_s4_u4";
 const PREWIRE_U64_KERNEL: &str = "trace_onehot_prewire_u64";
 
-pub(super) fn compact_library_spec() -> LibrarySpec {
+pub(in crate::trace_onehot) fn compact_library_spec() -> LibrarySpec {
     LibrarySpec::new()
         .source("akita_u64.metal", U64_FROM_HALVES_MSL)
         .source(
-            "trace_onehot/metal_subring_fold.metal",
-            include_str!("metal_subring_fold.metal"),
+            "trace_onehot/metal/subring_fold.metal",
+            include_str!("subring_fold.metal"),
         )
         .kernel(EXPAND_SUBRING_S4_U4_KERNEL)
         .kernel(ZERO_I32_KERNEL)
@@ -119,14 +119,14 @@ fn take_or_alloc<T: Pod>(
 }
 
 #[cfg(test)]
-pub(super) fn clear_test_pools() {
+pub(in crate::trace_onehot) fn clear_test_pools() {
     if let Ok(mut slot) = SPARE_S4_U4_BUF.lock() {
         *slot = None;
     }
     if let Ok(mut slot) = SPARE_CYCLE_ROWS_OUT_BUF.lock() {
         *slot = None;
     }
-    crate::metal_capacity::clear_pooled_cycle_rows_pin_for_test();
+    crate::metal::capacity::clear_pooled_cycle_rows_pin_for_test();
 }
 
 impl Drop for PrewireSignalGuard {
@@ -236,11 +236,13 @@ fn prewire_sender(runtime: &'static Runtime) -> Option<&'static SyncSender<Prewi
         .as_ref()
 }
 
-pub(super) fn prewire_cycle_rows_for_fold<const D: usize>(source: &TraceOneHotColumn) {
+pub(in crate::trace_onehot) fn prewire_cycle_rows_for_fold<const D: usize>(
+    source: &TraceOneHotColumn,
+) {
     prewire_cycle_rows_with_min_bytes::<D>(source, PREWIRE_MIN_BYTES);
 }
 
-pub(super) fn prewire_cycle_rows_with_min_bytes<const D: usize>(
+pub(in crate::trace_onehot) fn prewire_cycle_rows_with_min_bytes<const D: usize>(
     source: &TraceOneHotColumn,
     min_bytes: usize,
 ) {
@@ -311,10 +313,10 @@ pub(super) fn prewire_cycle_rows_with_min_bytes<const D: usize>(
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct FoldShape {
-    pub(super) blocks: usize,
-    pub(super) block_positions: usize,
-    pub(super) num_chunks: usize,
+pub(in crate::trace_onehot) struct FoldShape {
+    pub(in crate::trace_onehot) blocks: usize,
+    pub(in crate::trace_onehot) block_positions: usize,
+    pub(in crate::trace_onehot) num_chunks: usize,
 }
 
 fn pack_subring_s4_u4_challenges(
@@ -428,7 +430,7 @@ fn copy_i32_parallel(dst: &mut [i32], src: &[i32]) -> Result<(), AkitaError> {
 /// Zero-copy direct `InstructionCycleRow` subring fold (`Y = X^4`, unit challenges).
 /// Returns `Ok(None)` cleanly on any shape/layout mismatch or capacity refusal,
 /// leaving `compressed_flat` untouched.
-pub(super) fn try_fold_all_cycle_rows_direct(
+pub(in crate::trace_onehot) fn try_fold_all_cycle_rows_direct(
     source: &TraceOneHotColumn,
     challenges: &[SparseChallenge],
     shape: FoldShape,
@@ -722,7 +724,7 @@ pub(super) fn try_fold_all_cycle_rows_direct(
             .map_err(metal_error)?;
             {
                 let _cyc_prewire = (used_words * size_of::<u64>() >= PREWIRE_MIN_BYTES)
-                    .then(crate::metal_cyclic_quotient::begin_prewire_cached_matrices);
+                    .then(crate::metal::cyclic_quotient::begin_prewire_cached_matrices);
                 let _dev_span =
                     tracing::info_span!("trace_onehot_decompose_metal_device").entered();
                 #[cfg(test)]
@@ -764,7 +766,7 @@ pub(super) fn try_fold_all_cycle_rows_direct(
 static FAIL_NEXT_CYCLE_ROWS_COMMIT: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
-pub(super) static LAST_CYCLE_ROWS_USED_U4: AtomicBool = AtomicBool::new(false);
+pub(in crate::trace_onehot) static LAST_CYCLE_ROWS_USED_U4: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
 #[expect(clippy::unwrap_used, clippy::indexing_slicing, reason = "test module")]
@@ -776,7 +778,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::metal_capacity::POOLED_PIN_TEST_LOCK;
+    use crate::metal::capacity::POOLED_PIN_TEST_LOCK;
     use crate::trace_onehot::source::{
         PackedCycleRowsView, PackedK16Layout, TraceOneHotColumn, TraceOneHotRows,
     };

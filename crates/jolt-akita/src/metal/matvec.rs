@@ -22,9 +22,9 @@ use jolt_metal::runtime::{
 use jolt_metal::MetalError;
 use rayon::prelude::*;
 
-use crate::metal_capacity::{cached_pinned_u8, optional_allocation, recycle_bounded};
+use crate::metal::capacity::{cached_pinned_u8, optional_allocation, recycle_bounded};
 
-const SHADER: &str = include_str!("metal_matvec.metal");
+const SHADER: &str = include_str!("matvec.metal");
 const MATRIX_FP128_KERNEL: &str = "jolt_digit_matvec_matrix_fp128";
 const REDUCE_INTT_KERNEL: &str = "jolt_digit_matvec_reduce_intt";
 const GENERAL_KERNEL: &str = "jolt_digit_matvec_general";
@@ -48,7 +48,7 @@ const WITNESS_COMMIT_RING_DIMENSIONS: [usize; 4] = [64, 128, 256, 512];
 
 /// `[mat_col_start, col_len, digit_start_lo, digit_start_hi]`, matching `TaskDesc`.
 type TaskDesc = [u32; 4];
-/// Matches `struct D128TileDesc` in `metal_matvec.metal` (20 `u32` words).
+/// Matches `struct D128TileDesc` in `matvec.metal` (20 `u32` words).
 type D128TileDesc = [u32; 20];
 
 fn invalid(reason: &str) -> AkitaError {
@@ -89,7 +89,7 @@ struct Runtime {
 pub(crate) fn library_spec(log_d: usize) -> LibrarySpec {
     let source = format!("#define JOLT_MATVEC_LOG_D {log_d}u\n{SHADER}");
     let mut spec = LibrarySpec::new()
-        .source("metal_matvec.metal", &source)
+        .source("metal/matvec.metal", &source)
         .kernel(MATRIX_FP128_KERNEL)
         .kernel(REDUCE_INTT_KERNEL)
         .kernel(GENERAL_KERNEL);

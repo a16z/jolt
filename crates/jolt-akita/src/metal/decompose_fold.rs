@@ -9,14 +9,14 @@ use jolt_field::{CanonicalEncoding, One};
 use jolt_metal::runtime::{Batch, Binding, Device, DeviceBuffer, Grid, LibrarySpec, ShaderLibrary};
 use jolt_metal::MetalError;
 
-use crate::metal_capacity::wrap_field_slice;
-use crate::metal_relation_prefix::{
+use crate::metal::capacity::wrap_field_slice;
+use crate::metal::relation_prefix::{
     alloc_opt as shared_alloc_opt, metal_error_for, U64_FROM_HALVES_MSL,
 };
 use crate::AkitaField;
 
 const CONTEXT: &str = "Metal decompose_fold";
-const SHADER: &str = include_str!("metal_decompose_fold.metal");
+const SHADER: &str = include_str!("decompose_fold.metal");
 const DENSE_KERNEL: &str = "jolt_dense_fp128_decompose_fold";
 const BAND_SIZE: usize = 8;
 const MIN_DENSE_OFFLOAD_COEFFS: usize = 1 << 17;
@@ -33,7 +33,7 @@ static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
 pub(crate) fn library_spec() -> LibrarySpec {
     LibrarySpec::new()
         .source("akita_u64.metal", U64_FROM_HALVES_MSL)
-        .source("metal_decompose_fold.metal", SHADER)
+        .source("metal/decompose_fold.metal", SHADER)
         .kernel(DENSE_KERNEL)
 }
 

@@ -159,7 +159,7 @@ where
             })
             .collect::<Result<Vec<_>, _>>()?;
         #[cfg(all(feature = "metal", target_os = "macos"))]
-        super::metal_fold::prewire_cycle_rows_for_fold::<D>(source.source());
+        super::metal::fold::prewire_cycle_rows_for_fold::<D>(source.source());
         Ok(partials)
     }
 }

@@ -9,15 +9,15 @@ use jolt_metal::runtime::{Batch, Binding, Device, DeviceBuffer, Grid, LibrarySpe
 use jolt_metal::MetalError;
 
 use crate::adapters::AkitaBackend;
-use crate::metal_capacity::optional_allocation;
-use crate::metal_relation_prefix::{
+use crate::metal::capacity::optional_allocation;
+use crate::metal::relation_prefix::{
     dispatch_kernel, ensure_buf, invalid_shape_for, metal_error_for, pinned_packed_binding,
     read_device_fields, read_small_fields, recycle_slot, solinas_library_spec, try_pin_packed,
     validate_eq_split, verify_simd32, write_fields, FieldBits, FieldPair,
 };
 use crate::AkitaField;
 
-const SHADER: &str = include_str!("metal_digit_range.metal");
+const SHADER: &str = include_str!("digit_range.metal");
 const OCTET_KERNEL: &str = "akita_range_octets";
 const MATERIALIZE_KERNEL: &str = "akita_range_materialize";
 const FOLD_KERNEL: &str = "akita_range_fold";
@@ -38,7 +38,7 @@ const MIN_DEVICE_DIGITS: usize = 1 << 21;
 
 pub(crate) fn library_spec() -> LibrarySpec {
     solinas_library_spec(
-        "metal_digit_range.metal",
+        "metal/digit_range.metal",
         SHADER,
         &[
             OCTET_KERNEL,
@@ -179,7 +179,7 @@ pub(crate) fn prewarm() {
 }
 
 pub(crate) fn offer(backend: &AkitaBackend) {
-    if crate::trace_onehot::metal_commit::enabled() || runtime().is_ok() {
+    if crate::trace_onehot::metal::commit::enabled() || runtime().is_ok() {
         backend.offer_range_device(MetalRange::from_digits);
     } else if let Err(error) = runtime() {
         tracing::warn!(%error, "Metal Akita digit range unavailable");

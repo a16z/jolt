@@ -14,18 +14,18 @@ use jolt_metal::MetalError;
 use libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE;
 use rayon::prelude::*;
 
-use super::ntt_commit::PreparedNttCommit;
-use super::source::{PackedK16Layout, TraceOneHotColumn};
-use crate::metal_capacity::{compile_metal_library, recycle_bounded};
-use crate::metal_cyclic_quotient::MetalCyclicQuotient;
-use crate::metal_decompose_fold::MetalDecomposeFold;
-use crate::metal_matvec::{mul_mod, pow_mod, MetalDigitMatVec};
-use crate::metal_packing_dense::MetalCoefficientPacking;
-use crate::metal_stage3::MetalStage3;
+use crate::metal::capacity::{compile_metal_library, recycle_bounded};
+use crate::metal::cyclic_quotient::MetalCyclicQuotient;
+use crate::metal::decompose_fold::MetalDecomposeFold;
+use crate::metal::matvec::{mul_mod, pow_mod, MetalDigitMatVec};
+use crate::metal::packing_dense::MetalCoefficientPacking;
+use crate::metal::stage3::MetalStage3;
+use crate::trace_onehot::ntt_commit::PreparedNttCommit;
+use crate::trace_onehot::source::{PackedK16Layout, TraceOneHotColumn};
 use crate::AkitaField;
 
-pub(super) const RING_D: usize = 512;
-pub(super) const ONE_HOT_K: usize = 16;
+pub(in crate::trace_onehot) const RING_D: usize = 512;
+pub(in crate::trace_onehot) const ONE_HOT_K: usize = 16;
 pub(super) const ROWS_PER_RING: usize = RING_D / ONE_HOT_K;
 const DIGIT_LIMBS: usize = 8;
 const DIGIT_BITS: usize = 16;
@@ -49,7 +49,7 @@ const PACKED_COMMIT_THREADS: usize = RING_D;
 const PACKED_COLUMNS_PER_TG: usize = 4;
 const PACKED_PLANES: usize = 4;
 
-const SHADER: &str = include_str!("metal_commit.metal");
+const SHADER: &str = include_str!("commit.metal");
 const PACKED_KERNEL: &str = "jolt_trace_onehot_ntt_commit_packed";
 const REDUCE_KERNEL: &str = "jolt_trace_onehot_ntt_reduce";
 const MATRIX_KERNEL: &str = "jolt_trace_onehot_matrix_ntt";
@@ -119,7 +119,7 @@ fn to_mont(value: u32) -> u32 {
     ((u64::from(value) << 32) % u64::from(COMMIT_Q)) as u32
 }
 
-/// Builds the 2,561-word `tables` buffer expected by `metal_commit.metal`.
+/// Builds the 2,561-word `tables` buffer expected by `commit.metal`.
 fn commit_kernel_tables() -> Vec<u32> {
     let q = COMMIT_Q;
     let psi_root = pow_mod(COMMIT_GENERATOR, (q - 1) / (2 * RING_D as u32), q);
@@ -146,7 +146,7 @@ fn commit_kernel_tables() -> Vec<u32> {
 }
 
 pub(super) fn metal_error(error: MetalError) -> AkitaError {
-    crate::metal_capacity::metal_error("Metal trace commitment", error)
+    crate::metal::capacity::metal_error("Metal trace commitment", error)
 }
 
 pub(super) struct Runtime {
@@ -157,9 +157,9 @@ pub(super) struct Runtime {
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
 
-pub(super) fn library_spec() -> LibrarySpec {
+pub(in crate::trace_onehot) fn library_spec() -> LibrarySpec {
     LibrarySpec::new()
-        .source("trace_onehot/metal_commit.metal", SHADER)
+        .source("trace_onehot/metal/commit.metal", SHADER)
         .kernel(PACKED_KERNEL)
         .kernel(REDUCE_KERNEL)
         .kernel(MATRIX_KERNEL)
@@ -172,7 +172,7 @@ pub(super) fn runtime() -> Result<&'static Runtime, AkitaError> {
             Ok(Runtime { device, library })
         })
         .as_ref()
-        .map_err(|e| crate::metal_capacity::metal_error("Metal trace commitment", e))
+        .map_err(|e| crate::metal::capacity::metal_error("Metal trace commitment", e))
 }
 
 static BACKGROUND_SHADER_PREWARM: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
@@ -185,8 +185,8 @@ pub(crate) fn spawn_background_prewarm() {
     let () = BACKGROUND_SHADER_PREWARM_STARTED.get_or_init(|| {
         let run_background = || {
             MetalDigitMatVec::prewarm_all();
-            super::metal_packing::prewarm();
-            super::metal_fold::prewarm();
+            super::packing::prewarm();
+            super::fold::prewarm();
             MetalCoefficientPacking::prewarm();
             MetalCoefficientPacking::offer_to_coefficient_packing();
             MetalDecomposeFold::prewarm();
@@ -194,8 +194,8 @@ pub(crate) fn spawn_background_prewarm() {
             MetalStage3::prewarm();
             MetalStage3::offer_to_stage3();
             MetalCyclicQuotient::offer_to_relation_quotient();
-            crate::metal_digit_range::prewarm();
-            crate::metal_relation_prefix::prewarm();
+            crate::metal::digit_range::prewarm();
+            crate::metal::relation_prefix::prewarm();
         };
         match Builder::new()
             .name("jolt-akita-shader-prewarm".to_owned())
@@ -243,7 +243,7 @@ pub(crate) fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
-pub(super) fn raise_lane_priority() {
+pub(in crate::trace_onehot) fn raise_lane_priority() {
     // SAFETY: changes only the calling thread's own QoS class.
     #[expect(unsafe_code, reason = "pthread call on the calling thread")]
     let _ = unsafe { libc::pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
@@ -256,7 +256,7 @@ pub(super) struct Lane {
     out: DeviceBuffer<i64>,
 }
 
-pub(super) struct MetalNttCommit {
+pub(in crate::trace_onehot) struct MetalNttCommit {
     residency: OnceLock<Result<Option<BufferResidency>, MetalError>>,
     runtime: &'static Runtime,
     constants: [DeviceBuffer<u32>; 2],
@@ -265,7 +265,7 @@ pub(super) struct MetalNttCommit {
 }
 
 impl MetalNttCommit {
-    pub(super) fn prepare<const D: usize>(
+    pub(in crate::trace_onehot) fn prepare<const D: usize>(
         matrix_row: &[CyclotomicRing<AkitaField, D>],
     ) -> Result<Self, AkitaError> {
         if D != RING_D {
@@ -422,7 +422,10 @@ impl MetalNttCommit {
         }
     }
 
-    pub(super) fn reserve_lanes(&self, num_columns: usize) -> Result<(), AkitaError> {
+    pub(in crate::trace_onehot) fn reserve_lanes(
+        &self,
+        num_columns: usize,
+    ) -> Result<(), AkitaError> {
         let packed_pipeline = self
             .runtime
             .library
@@ -695,7 +698,7 @@ fn limb_sums_to_part<const D: usize>(sums: &[i64]) -> Part<D> {
         .collect()
 }
 
-pub(super) fn commit_tasks_shared<'a, const D: usize>(
+pub(in crate::trace_onehot) fn commit_tasks_shared<'a, const D: usize>(
     source: &TraceOneHotColumn,
     device: ScopedJoinHandle<'_, Result<Arc<MetalNttCommit>, AkitaError>>,
     num_tasks: usize,
@@ -1052,8 +1055,8 @@ mod tests {
     use akita_pcs::custom_source::CommitInnerPlan;
     use jolt_field::{Fp128x8i32, Unreduced, Zero};
 
-    use super::super::tests::PackedTestRows;
     use super::*;
+    use crate::trace_onehot::tests::PackedTestRows;
 
     fn test_plan(positions: usize, blocks: usize) -> CommitInnerPlan {
         CommitInnerPlan {

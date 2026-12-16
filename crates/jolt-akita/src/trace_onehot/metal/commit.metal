@@ -58,7 +58,7 @@ struct TraceReduceParams {
     uint num_groups;
 };
 
-// `MAX_DISPATCH_GROUPS` in metal_commit.rs; the dispatch checks the size.
+// `MAX_DISPATCH_GROUPS` in commit.rs; the dispatch checks the size.
 struct TraceChunkGroups {
     uint2 chunks[16];
 };
@@ -94,7 +94,7 @@ struct TracePackedCommitParams {
     uint ram_cols;
 };
 
-// `CHUNKS_PER_DISPATCH` in metal_commit.rs; the dispatch checks the size.
+// `CHUNKS_PER_DISPATCH` in commit.rs; the dispatch checks the size.
 struct TraceChunkSlots {
     uint2 slots[32];
 };

@@ -381,8 +381,8 @@ impl AkitaProverSetup {
     pub fn with_resident_ntt_caches(self) -> Self {
         #[cfg(all(feature = "metal", target_os = "macos"))]
         if let Some(backend) = &self.one_hot_cpu_backend {
-            crate::metal_digit_range::offer(backend);
-            crate::metal_relation_prefix::offer(backend);
+            crate::metal::digit_range::offer(backend);
+            crate::metal::relation_prefix::offer(backend);
         }
         #[cfg(all(feature = "metal", target_os = "macos"))]
         let mut previous = self

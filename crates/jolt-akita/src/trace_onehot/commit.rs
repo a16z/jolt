@@ -13,7 +13,9 @@ use rayon::prelude::*;
 
 use super::digit_windows::{flush_digit_accumulators, DigitWindows};
 #[cfg(all(feature = "metal", target_os = "macos"))]
-use super::metal_commit::MetalNttCommit;
+use super::metal;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use super::metal::commit::MetalNttCommit;
 use super::ntt_commit::{PreparedNttCommit, MAX_NTT_POSITIONS};
 use super::source::TraceOneHotColumn;
 use super::traversal::{
@@ -21,8 +23,6 @@ use super::traversal::{
     validate_block_geometry, visit_segment_ring_range, visit_segment_ring_row_range,
     DeferredFp128Ring,
 };
-#[cfg(all(feature = "metal", target_os = "macos"))]
-use super::{commit_matrix, metal_commit};
 use super::{
     COMMIT_TASKS_PER_RAYON_WORKER, K256_ROW_BATCH, MAX_WIDE_ACCUMULATIONS, NO_SELECTED_ROW,
 };
@@ -77,9 +77,12 @@ pub(super) fn commit_columns<const D: usize>(
             .and_then(|row| row.get(..plan.num_positions_per_block))
             .filter(|row| {
                 verified_generation.is_some()
-                    && metal_commit::enabled()
+                    && metal::commit::enabled()
                     && PreparedNttCommit::<D>::is_admitted(source, plan)
-                    && !commit_matrix::covers_for_generation::<D>(row.len(), verified_generation)
+                    && !metal::commit_matrix::covers_for_generation::<D>(
+                        row.len(),
+                        verified_generation,
+                    )
             })
         {
             let num_columns = source.rows.num_columns();
@@ -89,7 +92,7 @@ pub(super) fn commit_columns<const D: usize>(
                     Ok(dev)
                 })
                 .ok();
-            commit_matrix::store::<D>(matrix_row.len(), device, verified_generation);
+            metal::commit_matrix::store::<D>(matrix_row.len(), device, verified_generation);
         }
         return Err(AkitaError::InvalidInput(
             "a commitment-matrix preparation request computes no commitment".into(),
@@ -112,7 +115,7 @@ pub(super) fn commit_columns<const D: usize>(
                     .first()
                     .filter(|_| PreparedNttCommit::<D>::is_admitted(source, plan))
                     .map_or((None, None), |_| {
-                        commit_matrix::lookup_for_generation::<D>(
+                        metal::commit_matrix::lookup_for_generation::<D>(
                             plan.num_positions_per_block.min(prefix_rings),
                             verified_generation,
                         )
@@ -120,7 +123,7 @@ pub(super) fn commit_columns<const D: usize>(
                 let device = a_rows
                     .first()
                     .filter(|_| {
-                        metal_commit::enabled() && PreparedNttCommit::<D>::admits(source, plan)
+                        metal::commit::enabled() && PreparedNttCommit::<D>::admits(source, plan)
                     })
                     .map(|row| {
                         let row = &row[..plan.num_positions_per_block.min(prefix_rings)];
@@ -161,7 +164,7 @@ pub(super) fn commit_columns<const D: usize>(
                     PreparedNttCommit::new_with_cached(source, plan, row, cached_host)
                 })?;
                 if !had_cached_host {
-                    commit_matrix::attach_host_for_generation::<D>(
+                    metal::commit_matrix::attach_host_for_generation::<D>(
                         ntt.active_coefficients().len(),
                         verified_generation,
                         ntt.matrix_arc(),
@@ -213,7 +216,7 @@ pub(super) fn commit_columns<const D: usize>(
                         }
                         if !*cancelled {
                             drop(cancelled);
-                            crate::metal_matvec::prewire_d128_outer();
+                            crate::metal::matvec::prewire_d128_outer();
                         }
                     });
                     CancelPrewire(cancel)
@@ -400,7 +403,7 @@ pub(super) fn commit_columns<const D: usize>(
             };
             #[cfg(all(feature = "metal", target_os = "macos"))]
             let partials = match device {
-                Some(device) if ntt_admitted => metal_commit::commit_tasks_shared(
+                Some(device) if ntt_admitted => metal::commit::commit_tasks_shared(
                     source,
                     device,
                     num_tasks,
@@ -538,7 +541,7 @@ pub(super) fn merge_commit_partials<const D: usize>(
                 let (merge_column, next_column) = (&merge_column, &next_column);
                 scope.spawn(move || {
                     #[cfg(all(feature = "metal", target_os = "macos"))]
-                    metal_commit::raise_lane_priority();
+                    metal::commit::raise_lane_priority();
                     let mut local = Vec::new();
                     loop {
                         let column = next_column.fetch_add(1, Ordering::Relaxed);

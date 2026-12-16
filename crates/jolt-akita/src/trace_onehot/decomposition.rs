@@ -10,9 +10,11 @@ use rayon::prelude::*;
 use tracing::field::Empty;
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
-use super::metal_commit::{self, ONE_HOT_K, RING_D};
-#[cfg(all(feature = "metal", target_os = "macos"))]
-use super::metal_fold::{self, FoldShape};
+use super::metal::{
+    self,
+    commit::{ONE_HOT_K, RING_D},
+    fold::FoldShape,
+};
 use super::source::TraceOneHotColumn;
 use super::traversal::{
     row_is_committed, validate_block_geometry, visit_segment_ring_range,
@@ -907,14 +909,14 @@ pub(super) fn decompose_fold_columns_with_mode<const D: usize>(
     let mut preallocated: Option<CompressedFoldOutput<D>> = None;
     #[cfg(all(feature = "metal", target_os = "macos"))]
     if rotation_mode == DecomposeRotationMode::Auto
-        && metal_commit::enabled()
+        && metal::commit::enabled()
         && D == RING_D
         && source.one_hot_k == ONE_HOT_K
     {
         if let Some(blocks) = blocks_per_column {
             let mut output =
                 allocate_compressed_output::<D>(num_positions, num_chunks, num_digits)?;
-            if metal_fold::try_fold_all_cycle_rows_direct(
+            if metal::fold::try_fold_all_cycle_rows_direct(
                 source,
                 challenges,
                 FoldShape {

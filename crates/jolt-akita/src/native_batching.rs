@@ -186,7 +186,7 @@ impl AkitaNativeBatching {
         let _span = info_span!("AkitaNativeBatching::backend_batched_prove_embedded").entered();
         #[cfg(all(feature = "metal", target_os = "macos"))]
         {
-            crate::trace_onehot::metal_commit::join_background_prewarm();
+            crate::trace_onehot::metal::commit::join_background_prewarm();
             crate::adapters::install_small_work_scopes();
         }
         with_backend_pool(|| {

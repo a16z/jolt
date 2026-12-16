@@ -9,11 +9,11 @@ use jolt_metal::runtime::{Batch, Binding, DeviceBuffer, Grid, LibrarySpec};
 use jolt_metal::MetalError;
 use rayon::prelude::*;
 
-use super::metal_commit::{enabled as metal_commit_enabled, raise_lane_priority};
-use super::source::TraceOneHotColumn;
-use crate::metal_relation_prefix::{
+use super::commit::{enabled as metal_commit_enabled, raise_lane_priority};
+use crate::metal::relation_prefix::{
     alloc_opt, field_library_spec, get_field_runtime, metal_error_for, FieldRuntime,
 };
+use crate::trace_onehot::source::TraceOneHotColumn;
 use crate::AkitaField;
 
 const RING_D: usize = 512;
@@ -23,7 +23,7 @@ const COMPACT_BYTES_PER_ROW: usize = size_of::<[u64; 4]>();
 const SEGMENT_POSITIONS: usize = 2048;
 const LANES: usize = 8;
 const CONTEXT: &str = "Metal coefficient packing";
-const SHADER: &str = include_str!("metal_packing.metal");
+const SHADER: &str = include_str!("packing.metal");
 const KERNELS: [&str; 2] = [
     "jolt_trace_onehot_packing_compact",
     "jolt_trace_onehot_packing_reduce",
@@ -34,8 +34,8 @@ type Runtime = FieldRuntime<2>;
 static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
 static SPARE_LANES: Mutex<Vec<ActiveLane>> = Mutex::new(Vec::new());
 
-pub(super) fn library_spec() -> LibrarySpec {
-    field_library_spec("trace_onehot/metal_packing.metal", SHADER, &KERNELS)
+pub(in crate::trace_onehot) fn library_spec() -> LibrarySpec {
+    field_library_spec("trace_onehot/metal/packing.metal", SHADER, &KERNELS)
 }
 
 fn runtime() -> Result<&'static Runtime, AkitaError> {
@@ -56,13 +56,13 @@ fn invalid_input(reason: &str) -> AkitaError {
     AkitaError::InvalidInput(format!("{CONTEXT} {reason}"))
 }
 
-pub(super) struct PositionWeights {
+pub(in crate::trace_onehot) struct PositionWeights {
     buffer: DeviceBuffer<AkitaField>,
     len: usize,
 }
 
 impl PositionWeights {
-    pub(super) fn new(weights: &[AkitaField]) -> Result<Option<Self>, AkitaError> {
+    pub(in crate::trace_onehot) fn new(weights: &[AkitaField]) -> Result<Option<Self>, AkitaError> {
         if u32::try_from(weights.len()).is_err() {
             return Err(invalid_input("position offset exceeds u32"));
         }
@@ -88,7 +88,7 @@ struct ActiveLane {
     out: DeviceBuffer<AkitaField>,
 }
 
-pub(super) struct Lane {
+pub(in crate::trace_onehot) struct Lane {
     inner: Option<ActiveLane>,
 }
 
@@ -132,7 +132,7 @@ impl Lane {
         Self::new_for_source(positions, num_columns, true)
     }
 
-    pub(super) fn new_for_source(
+    pub(in crate::trace_onehot) fn new_for_source(
         positions: usize,
         num_columns: usize,
         _compact: bool,
@@ -208,7 +208,7 @@ impl Lane {
         drop(evicted);
     }
 
-    pub(super) fn pack_into<E: ExtField<AkitaField>>(
+    pub(in crate::trace_onehot) fn pack_into<E: ExtField<AkitaField>>(
         &mut self,
         source: &TraceOneHotColumn,
         rings: Range<usize>,
@@ -359,7 +359,7 @@ impl Lane {
     }
 }
 
-pub(super) fn supports(source: &TraceOneHotColumn, ring_d: usize) -> bool {
+pub(in crate::trace_onehot) fn supports(source: &TraceOneHotColumn, ring_d: usize) -> bool {
     let num_columns = source.rows.num_columns();
     ring_d == RING_D
         && source.one_hot_k == ONE_HOT_K
@@ -368,9 +368,9 @@ pub(super) fn supports(source: &TraceOneHotColumn, ring_d: usize) -> bool {
         && metal_commit_enabled()
 }
 
-pub(super) const DEVICE_BATCH_TASKS: usize = 32;
+pub(in crate::trace_onehot) const DEVICE_BATCH_TASKS: usize = 32;
 
-pub(super) trait SharedHostPacking: Sync {
+pub(in crate::trace_onehot) trait SharedHostPacking: Sync {
     type Worker;
     type Output: Send;
 
@@ -379,7 +379,7 @@ pub(super) trait SharedHostPacking: Sync {
     fn flush(&self, worker: &mut Self::Worker, group: usize) -> Result<Self::Output, AkitaError>;
 }
 
-pub(super) fn tasks_shared_batched<H: SharedHostPacking>(
+pub(in crate::trace_onehot) fn tasks_shared_batched<H: SharedHostPacking>(
     num_tasks: usize,
     group: impl Fn(usize) -> usize + Sync,
     new_lane: impl Fn() -> Result<Lane, AkitaError> + Sync,
@@ -520,10 +520,10 @@ mod tests {
 
     use jolt_field::{CanonicalEncoding, One, Ring, Zero};
 
-    use super::super::source::{PackedCycleRowsView, PackedK16Layout, TraceOneHotRows};
-    use super::super::tests::PackedTestRows;
-    use super::super::traversal::{pack_cycle_rows_deferred, DeferredCycleRowsInput};
     use super::*;
+    use crate::trace_onehot::source::{PackedCycleRowsView, PackedK16Layout, TraceOneHotRows};
+    use crate::trace_onehot::tests::PackedTestRows;
+    use crate::trace_onehot::traversal::{pack_cycle_rows_deferred, DeferredCycleRowsInput};
 
     const BYTECODE_MASK: u64 = (1u64 << 56) - 1;
 

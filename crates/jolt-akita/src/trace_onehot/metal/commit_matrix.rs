@@ -1,8 +1,8 @@
 use std::any::Any;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use super::metal_commit::MetalNttCommit;
-use super::ntt_commit::MatrixLimbs;
+use super::commit::MetalNttCommit;
+use crate::trace_onehot::ntt_commit::MatrixLimbs;
 
 struct Prepared {
     generation: u64,
@@ -21,14 +21,14 @@ fn lookup<const D: usize>(ring_count: usize, generation: Option<u64>) -> Option<
         .then_some(entry)
 }
 
-pub(super) fn covers_for_generation<const D: usize>(
+pub(in crate::trace_onehot) fn covers_for_generation<const D: usize>(
     ring_count: usize,
     generation: Option<u64>,
 ) -> bool {
     lookup::<D>(ring_count, generation).is_some_and(|entry| entry.device.is_some())
 }
 
-pub(super) fn store<const D: usize>(
+pub(in crate::trace_onehot) fn store<const D: usize>(
     ring_count: usize,
     device: Option<MetalNttCommit>,
     generation: Option<u64>,
@@ -47,7 +47,7 @@ pub(super) fn store<const D: usize>(
     }
 }
 
-pub(super) fn attach_host_for_generation<const D: usize>(
+pub(in crate::trace_onehot) fn attach_host_for_generation<const D: usize>(
     ring_count: usize,
     generation: Option<u64>,
     host: Arc<MatrixLimbs<D>>,
@@ -71,7 +71,7 @@ pub(super) fn attach_host_for_generation<const D: usize>(
     }
 }
 
-pub(super) fn lookup_for_generation<const D: usize>(
+pub(in crate::trace_onehot) fn lookup_for_generation<const D: usize>(
     ring_count: usize,
     generation: Option<u64>,
 ) -> (Option<Arc<MatrixLimbs<D>>>, Option<Arc<MetalNttCommit>>) {

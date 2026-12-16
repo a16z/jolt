@@ -1167,7 +1167,7 @@ impl MetalTraceCommitDisabledGuard {
         let lock = METAL_TRACE_COMMIT_LOCK
             .read()
             .unwrap_or_else(PoisonError::into_inner);
-        assert!(!super::metal_commit::enabled());
+        assert!(!super::metal::commit::enabled());
         Self { _lock: lock }
     }
 }
@@ -1194,7 +1194,7 @@ impl MetalTraceCommitGuard {
             _lock: METAL_TRACE_COMMIT_LOCK
                 .write()
                 .unwrap_or_else(PoisonError::into_inner),
-            previous: super::metal_commit::enabled(),
+            previous: super::metal::commit::enabled(),
         }
     }
     fn set(&mut self, enabled: bool) {
@@ -1557,7 +1557,9 @@ fn metal_ntt_commit_matches_cpu_commit() {
 #[cfg(all(feature = "metal", target_os = "macos"))]
 #[test]
 fn metal_packing_compact_multi_segment_matches_cpu() {
-    use super::metal_packing::{Lane as MetalPackingLane, PositionWeights as MetalPositionWeights};
+    use super::metal::packing::{
+        Lane as MetalPackingLane, PositionWeights as MetalPositionWeights,
+    };
     use jolt_field::{One, Zero};
 
     const D: usize = 512;
@@ -1649,8 +1651,9 @@ fn coefficient_packing_capacity_refusal_falls_back_to_cpu() {
 fn metal_subring_fold_cycle_rows_s4_matches_cpu_edges_and_refusal() {
     use std::sync::atomic::Ordering;
 
-    use super::metal_fold::{self, FoldShape, LAST_CYCLE_ROWS_USED_U4};
-    use crate::metal_capacity::POOLED_PIN_TEST_LOCK;
+    use super::metal;
+    use super::metal::fold::{FoldShape, LAST_CYCLE_ROWS_USED_U4};
+    use crate::metal::capacity::POOLED_PIN_TEST_LOCK;
     use akita_challenges::{SparseChallengeCoefficients, SparseChallengePositions};
     use jolt_metal::runtime::Device;
 
@@ -1686,7 +1689,7 @@ fn metal_subring_fold_cycle_rows_s4_matches_cpu_edges_and_refusal() {
     let _pin_lock = POOLED_PIN_TEST_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    metal_fold::clear_test_pools();
+    metal::fold::clear_test_pools();
 
     for (layout, blocks, block_pos, chunks, prefix, reps, unaligned, dense_all, e2e) in [
         (
@@ -1747,7 +1750,7 @@ fn metal_subring_fold_cycle_rows_s4_matches_cpu_edges_and_refusal() {
         let mut out = vec![0x5a5a_5a5a_i32; block_pos * chunks * D];
         LAST_CYCLE_ROWS_USED_U4.store(false, Ordering::Release);
         assert!(
-            metal_fold::try_fold_all_cycle_rows_direct(
+            metal::fold::try_fold_all_cycle_rows_direct(
                 source,
                 &challenges,
                 FoldShape {
@@ -1819,15 +1822,15 @@ fn metal_subring_fold_cycle_rows_s4_matches_cpu_edges_and_refusal() {
         coeffs: [1i8].into_iter().collect(),
     };
     assert!(
-        metal_fold::try_fold_all_cycle_rows_direct(source, &non_subring, shape, &mut out)
+        metal::fold::try_fold_all_cycle_rows_direct(source, &non_subring, shape, &mut out)
             .unwrap()
             .is_none()
     );
     assert_eq!(out, sentinel);
     let ok = make_s4(40, 2, false);
-    metal_fold::clear_test_pools();
+    metal::fold::clear_test_pools();
     let refused = Device::with_test_allocation_limit(0, || {
-        metal_fold::try_fold_all_cycle_rows_direct(source, &ok, shape, &mut out)
+        metal::fold::try_fold_all_cycle_rows_direct(source, &ok, shape, &mut out)
     });
     assert!(refused.unwrap().is_none() && out == sentinel);
 }
@@ -1835,8 +1838,8 @@ fn metal_subring_fold_cycle_rows_s4_matches_cpu_edges_and_refusal() {
 #[cfg(all(feature = "metal", target_os = "macos"))]
 #[test]
 fn metal_cycle_rows_background_prewire_completes_and_releases_before_drop() {
-    use super::metal_fold;
-    use crate::metal_capacity::POOLED_PIN_TEST_LOCK;
+    use super::metal;
+    use crate::metal::capacity::POOLED_PIN_TEST_LOCK;
 
     let _metal_commit = MetalTraceCommitGuard::lock();
     let _pin_guard = POOLED_PIN_TEST_LOCK
@@ -1851,7 +1854,7 @@ fn metal_cycle_rows_background_prewire_completes_and_releases_before_drop() {
     let backing_ptr = rows.words_slice().as_ptr() as usize;
     let columns =
         TraceOneHotColumn::new(16, 512, Arc::clone(&rows) as Arc<dyn TraceOneHotRows>).unwrap();
-    metal_fold::prewire_cycle_rows_with_min_bytes::<512>(&columns[0], 1);
+    metal::fold::prewire_cycle_rows_with_min_bytes::<512>(&columns[0], 1);
     crate::release_pooled_cycle_rows_pin(backing_ptr);
     drop((columns, rows));
 }
@@ -1861,46 +1864,46 @@ fn metal_cycle_rows_background_prewire_completes_and_releases_before_drop() {
 fn no_production_akita_metal_kernel_outlines_helpers() {
     use jolt_metal::runtime::{Device, ShaderLibrary};
 
-    use crate::metal_cyclic_quotient::{
+    use crate::metal::cyclic_quotient::{
         library_spec as cyclic_quotient_library_spec,
         prewire_library_spec as cyclic_prewire_library_spec,
         LOG_D_RANGE as CYCLIC_QUOTIENT_LOG_D_RANGE,
     };
-    use crate::metal_matvec::{library_spec as matvec_library_spec, LOG_D_RANGE};
+    use crate::metal::matvec::{library_spec as matvec_library_spec, LOG_D_RANGE};
 
     let device = Device::system_default().expect("Metal device required");
     let mut specs = vec![
         (
             "metal_digit_range".to_owned(),
-            crate::metal_digit_range::library_spec(),
+            crate::metal::digit_range::library_spec(),
         ),
         (
             "metal_relation_prefix".to_owned(),
-            crate::metal_relation_prefix::library_spec(),
+            crate::metal::relation_prefix::library_spec(),
         ),
         (
             "metal_commit".to_owned(),
-            super::metal_commit::library_spec(),
+            super::metal::commit::library_spec(),
         ),
         (
             "metal_packing[AkitaField]".to_owned(),
-            super::metal_packing::library_spec(),
+            super::metal::packing::library_spec(),
         ),
         (
             "metal_packing_dense[AkitaField]".to_owned(),
-            crate::metal_packing_dense::library_spec(),
+            crate::metal::packing_dense::library_spec(),
         ),
         (
             "metal_decompose_fold".to_owned(),
-            crate::metal_decompose_fold::library_spec(),
+            crate::metal::decompose_fold::library_spec(),
         ),
         (
             "metal_stage3[AkitaField]".to_owned(),
-            crate::metal_stage3::library_spec(),
+            crate::metal::stage3::library_spec(),
         ),
         (
             "metal_fold[compact]".to_owned(),
-            super::metal_fold::compact_library_spec(),
+            super::metal::fold::compact_library_spec(),
         ),
         (
             "metal_cyclic_prewire".to_owned(),

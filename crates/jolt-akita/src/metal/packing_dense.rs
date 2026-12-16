@@ -13,14 +13,14 @@ use jolt_metal::runtime::{
 };
 use jolt_metal::MetalError;
 
-use crate::metal_capacity::{cached_pinned_u8, wrap_field_slice};
-use crate::metal_relation_prefix::{
+use crate::metal::capacity::{cached_pinned_u8, wrap_field_slice};
+use crate::metal::relation_prefix::{
     alloc_opt as shared_alloc_opt, field_library_spec, get_field_runtime, metal_error_for,
     FieldRuntime,
 };
 use crate::AkitaField;
 
-const SHADER: &str = include_str!("metal_packing_dense.metal");
+const SHADER: &str = include_str!("packing_dense.metal");
 const KERNELS: [&str; 3] = [
     "jolt_dense_coeff_packing",
     "jolt_packed_digits_coeff_packing",
@@ -65,7 +65,7 @@ type Runtime = FieldRuntime<3>;
 static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
 
 pub(crate) fn library_spec() -> LibrarySpec {
-    field_library_spec("metal_packing_dense.metal", SHADER, &KERNELS)
+    field_library_spec("metal/packing_dense.metal", SHADER, &KERNELS)
 }
 
 fn runtime() -> Result<&'static Runtime, AkitaError> {

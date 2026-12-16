@@ -15,11 +15,11 @@ use jolt_metal::MetalError;
 use rayon::prelude::*;
 
 use crate::adapters::AkitaBackend;
-use crate::metal_capacity::{cached_pinned_u8, optional_allocation};
+use crate::metal::capacity::{cached_pinned_u8, optional_allocation};
 use crate::AkitaField;
 
-const FIELD_SHADER: &str = include_str!("../../jolt-kernels/src/metal/solinas/fp128.metal");
-const SHADER: &str = include_str!("metal_relation_prefix.metal");
+const FIELD_SHADER: &str = include_str!("../../../jolt-kernels/src/metal/solinas/fp128.metal");
+const SHADER: &str = include_str!("relation_prefix.metal");
 const LOOKUP_KERNELS: [&str; 4] = [
     "akita_prefix_norm_1",
     "akita_prefix_norm_2",
@@ -91,7 +91,7 @@ pub(crate) fn library_spec() -> LibrarySpec {
         LANE_ROUND_KERNEL,
         FOLD_TAIL_KERNEL,
     ];
-    solinas_library_spec("metal_relation_prefix.metal", SHADER, &kernels)
+    solinas_library_spec("metal/relation_prefix.metal", SHADER, &kernels)
 }
 
 pub(crate) fn field_library_spec(path: &str, shader: &str, kernels: &[&str]) -> LibrarySpec {
@@ -604,7 +604,7 @@ pub(crate) fn prewarm() {
 }
 
 pub(crate) fn offer(backend: &AkitaBackend) {
-    if crate::trace_onehot::metal_commit::enabled() || runtime().is_ok() {
+    if crate::trace_onehot::metal::commit::enabled() || runtime().is_ok() {
         backend.offer_prefix_device(MetalPrefix::from_digits);
     } else if let Err(error) = runtime() {
         tracing::warn!(%error, "Metal Akita relation prefix unavailable");

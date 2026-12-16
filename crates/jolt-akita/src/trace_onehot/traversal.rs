@@ -8,7 +8,7 @@ use jolt_field::{CanonicalEncoding, ExtField, PseudoMersenne, Unreduced, Zero};
 use rayon::prelude::*;
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
-use super::metal_packing::{
+use super::metal::packing::{
     supports as metal_packing_supports, tasks_shared_batched as metal_packing_tasks_shared_batched,
     Lane as MetalPackingLane, PositionWeights as MetalPositionWeights,
     SharedHostPacking as MetalSharedHostPacking, DEVICE_BATCH_TASKS as METAL_PACKING_BATCH_TASKS,

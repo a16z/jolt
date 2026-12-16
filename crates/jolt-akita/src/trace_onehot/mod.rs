@@ -20,17 +20,11 @@ const K256_ROW_BATCH: usize = 1 << 13;
 const _: () = assert!(K256_ROW_BATCH <= i16::MAX as usize);
 
 mod commit;
-#[cfg(all(feature = "metal", target_os = "macos"))]
-mod commit_matrix;
 mod decomposition;
 mod digit_windows;
 mod kernels;
 #[cfg(all(feature = "metal", target_os = "macos"))]
-pub(crate) mod metal_commit;
-#[cfg(all(feature = "metal", target_os = "macos"))]
-mod metal_fold;
-#[cfg(all(feature = "metal", target_os = "macos"))]
-mod metal_packing;
+pub(crate) mod metal;
 mod ntt_commit;
 mod one_hot_ntt;
 mod source;
@@ -40,7 +34,7 @@ mod traversal;
 pub(super) mod tests;
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
-pub use metal_commit::set_metal_pcs;
+pub use metal::commit::set_metal_pcs;
 pub use source::{
     no_selected_row, PackedCycleRowsView, PackedK16Layout, TraceOneHotColumn, TraceOneHotRows,
 };
