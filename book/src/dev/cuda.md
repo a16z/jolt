@@ -35,12 +35,27 @@ witness, including in zero-knowledge mode.
 
 ```bash
 cargo nextest run -p jolt-kernels-cuda --features cuda -E 'test(/(^|::)gpu::/)'
+scripts/cuda-e2e.sh
+scripts/cuda-e2e.sh --two-devices
 scripts/cuda-report.sh
 scripts/cuda-campaign.sh HEAD
 ```
 
-Use the report on a machine with Compute Sanitizer. It covers the runtime,
-the scanner, and the ZK and Akita builds. The campaign needs two idle RTX
+The end-to-end script builds the checkout's Jolt CLI and needs the guest
+toolchain. It proves two entries of the memory-ops guest with the optimized
+CPU backend and Strict CUDA: one whose run fills its 4,096-row domain, and
+one whose run ends past the midpoint of its domain, so two workers both get
+rows and padding rows follow. It compares proof bytes in Dory clear and
+Akita, verifies Dory ZK proofs, and checks which kernel served every batch
+member.
+The default run uses one GPU with one worker and then two workers, then
+runs the profiler's GPU tests: one admitted run and one capacity decline.
+Use `--two-devices` for one worker on each of GPUs 0 and 1. Neither mode
+runs the Strict CUDA proofs in field-inline builds; CI only lints those.
+
+The report runs the script's default mode, the GPU tests and Compute Sanitizer.
+The campaign runs the two-card matrix on the candidate before timing,
+and saves its output in `strict-e2e.log`. It needs two idle RTX
 5090s and the guest toolchain. Use CUDA 13.1 for this comparison. With
 CUDA 12.8, the pinned head of PR #1618 failed its stage 4 claim check
 on the RTX 5090. The script checks out both commits in temporary worktrees.
@@ -98,6 +113,7 @@ Use uninstrumented campaign runs for acceptance timings.
    object a distinct type so the profile identifies the implementation.
 5. Compare scanner tables with the CPU scanner and rounds and claims with
    the reference tier. Include duplicate ordinals, partial shards, both
-   fields and the ZK build. Record which other backends the change affects.
+   fields and the ZK build. Update the expected kernel types in
+   `e2e_matrix.rs`'s `gpu` module. Record which other backends the change affects.
 6. Credit the authors of source code and ideas in commit trailers, following
    the attribution section of [spec 2585](https://github.com/a16z/jolt/blob/main/specs/2585-cuda-scaffolding.md#attribution).
