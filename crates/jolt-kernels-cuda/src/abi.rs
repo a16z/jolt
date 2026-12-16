@@ -221,8 +221,8 @@ kernels! {
 kernels! {
     pub struct RegRwKernels<F: CudaField> {
         /// Cover live aligned TraceRows with 128-thread blocks. K=128.
-        /// A K-word header starts with four zeroed words for the union
-        /// bitmap, followed after the header by 3*K masks per 32 rows
+        /// A K-word header starts with five zeroed words for the union
+        /// bitmap and error flag, followed after the header by 3*K masks per 32 rows
         /// (round up). Write a destination byte per live row, flagging
         /// invalid operands. Disjoint buffers.
         fn reg_masks(rows: DevicePtr<u8>, live: u32, masks: DevicePtrMut<u32>, rd: DevicePtrMut<u8>);

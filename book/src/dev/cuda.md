@@ -56,7 +56,10 @@ Register read/write supports cycle-first binding. Each worker records
 operand masks for tiles of 32 cycles. The first five rounds reuse those masks
 and the trace. The worker then folds the touched registers in each tile,
 returning two rows to the optimized CPU kernel for the last cycle and
-address rounds. Stage 5 reuses the destination indices from the mask pass.
+address rounds. The mask pass also validates register indices and collects
+the live register set. Workers pack these columns in warp multiples and
+bind in place, doubling the distance between surviving rows. The eager
+stage 5 host kernel requests destination bytes only when it needs them.
 
 The first admitted slot that needs trace rows uploads them once per
 proof. Each CUDA worker can reuse two 4 MiB pinned buffers across proofs.

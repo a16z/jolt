@@ -97,7 +97,8 @@ pub mod __device {
         CpuRegistersScanner, OptimizedRegistersClaimReduction,
     };
     pub use crate::optimized::registers_read_write::{
-        BoundRegister, OptimizedRegistersReadWrite, RegisterGroup, RegisterScan, RegisterScanner,
+        BoundRegister, OptimizedRegistersReadWrite, RegisterDestinations, RegisterGroup,
+        RegisterScan, RegisterScanner,
     };
     #[cfg(not(feature = "field-inline"))]
     pub use crate::optimized::spartan_outer::device::OuterScanner;

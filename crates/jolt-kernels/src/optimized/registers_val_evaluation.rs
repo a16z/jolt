@@ -50,7 +50,7 @@ use jolt_witness::{JoltWitnessPlane, WitnessBundle};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
-use super::registers_read_write::{RegisterCycleRow, SharedRdIndices};
+use super::registers_read_write::{RegisterCycleRow, RegisterDestinations, SharedRdIndices};
 #[cfg(feature = "parallel")]
 use super::support::triple_product_round_evals;
 use super::support::{
@@ -223,15 +223,19 @@ impl<F: JoltField> PrepareKernel<F, RegistersValEvaluation<F>> for OptimizedRegi
 
         // Reclaim the rd hot indices the stage-4 kernel parked; collect them
         // from the row source otherwise (reference-only stage 4, tests).
-        let mut rd = match session.take::<SharedRdIndices>() {
-            Some(SharedRdIndices {
-                indices,
-                cycles: rows,
-            }) if rows == cycles => indices,
-            _ => collect_rows::<RegisterCycleRow>(witness, cycles)?
-                .iter()
-                .map(|row| row.rd.map(|(k, ..)| k))
-                .collect(),
+        let mut rd = if let Some(device) = session.take::<Box<dyn RegisterDestinations<F>>>() {
+            device.download(cycles)?
+        } else {
+            match session.take::<SharedRdIndices>() {
+                Some(SharedRdIndices {
+                    indices,
+                    cycles: rows,
+                }) if rows == cycles => indices,
+                _ => collect_rows::<RegisterCycleRow>(witness, cycles)?
+                    .iter()
+                    .map(|row| row.rd.map(|(k, ..)| k))
+                    .collect(),
+            }
         };
         let rd_prefix = rd.iter().rposition(Option::is_some).map_or(0, |i| i + 1);
         rd.truncate(rd_prefix);

@@ -194,6 +194,13 @@ pub enum RegisterScan<F> {
     Groups(Vec<RegisterGroup<F>>),
 }
 
+/// A device scan validates register numbers when producing the destination
+/// column. Only the eager host value kernel needs a copy of that column.
+#[doc(hidden)]
+pub trait RegisterDestinations<F: JoltField>: Send + MaybeAllocative + 'static {
+    fn download(self: Box<Self>, cycles: usize) -> Result<Vec<Option<u8>>, KernelError<F>>;
+}
+
 #[doc(hidden)]
 pub trait RegisterScanner<F: JoltField>: Send + MaybeAllocative + 'static {
     /// Bind the last challenge and return q(0), its leading coefficient
@@ -226,7 +233,7 @@ impl OptimizedRegistersReadWrite {
         prepare: impl FnOnce(
             &mut ProofSession,
             &GruenSplitEqPolynomial<F>,
-        ) -> Result<(S, Vec<Option<u8>>), KernelError<F>>,
+        ) -> Result<(S, Box<dyn RegisterDestinations<F>>), KernelError<F>>,
     ) -> Result<Box<dyn SumcheckKernel<F, Relation = RegistersReadWriteChecking<F>>>, KernelError<F>>
     {
         if read_write_order(&inputs)? != ReadWriteOrder::CycleFirst {
@@ -237,18 +244,7 @@ impl OptimizedRegistersReadWrite {
         let gruen =
             GruenSplitEqPolynomial::new(&inputs.points.rd_write_value, BindingOrder::LowToHigh);
         let (scanner, rd) = prepare(session, &gruen)?;
-        let cycles = gruen.remaining_rounds();
-        let domain = 1usize
-            .checked_shl(cycles as u32)
-            .ok_or(KernelError::InvariantViolation {
-                reason: "register cycle domain overflows",
-            })?;
-        if rd.len() > domain {
-            return Err(KernelError::InvariantViolation {
-                reason: "too many destination indices",
-            });
-        }
-        session.park(SharedRdIndices::new(rd, domain));
+        session.park(rd);
         let cycle = CycleSource::Scanner {
             scanner,
             gamma: inputs.challenges.gamma,

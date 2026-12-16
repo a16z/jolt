@@ -41,7 +41,8 @@ __device__ void masks(const uint8_t *bytes, unsigned live, unsigned *out, uint8_
         if (!lane && used) atomicOr(out + k/32, used);
     }
     for (unsigned k = lane; k < 3*K; k += 32) out[K + uint64_t(t / 32)*3*K + k] = tile[k];
-    if (t < live) rd[t] = invalid ? K : uint8_t(ids[2]);
+    if (invalid) atomicOr(out + K/32, 1u);
+    if (t < live) rd[t] = uint8_t(ids[2]);
 }
 
 template<class F>

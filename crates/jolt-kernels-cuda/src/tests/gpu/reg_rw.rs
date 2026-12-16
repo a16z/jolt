@@ -3,6 +3,7 @@ use std::any::type_name;
 use jolt_claims::protocols::jolt::geometry::dimensions::REGISTER_ADDRESS_BITS;
 use jolt_claims::protocols::jolt::{JoltPolynomialId, JoltVirtualPolynomial, ReadWriteDimensions};
 use jolt_field::Ring;
+use jolt_kernels::__device::RegisterDestinations;
 use jolt_kernels::{KernelError, PrepareKernel, ProofSession, ProverInputs, ReferenceBackend};
 use jolt_poly::Polynomial;
 use jolt_riscv::{
@@ -27,7 +28,7 @@ use crate::{CudaBackend, CudaConfig, Policy, Scalar};
 fn register_window_binds_and_operand_openings_match_reference() {
     let log_t = 9;
     let mut state = [0; 128];
-    let rows = (0..307)
+    let rows: Vec<_> = (0..307)
         .map(|t| {
             #[cfg(feature = "field-inline")]
             if t == 13 {
@@ -84,6 +85,7 @@ fn register_window_binds_and_operand_openings_match_reference() {
             JoltTraceRow::new(instruction, regs, Default::default(), 1).unwrap()
         })
         .collect();
+    let destinations: Vec<_> = rows.iter().map(JoltTraceRow::rd_index).collect();
     let witness = trace_backend(log_t, rows, Default::default());
     let relation = RegistersReadWriteChecking::new(ReadWriteDimensions::new(
         log_t,
@@ -148,9 +150,8 @@ fn register_window_binds_and_operand_openings_match_reference() {
             slot.prepare(&mut ProofSession::default(), &bad, inputs()),
             Err(KernelError::InvariantViolation { .. })
         ));
-        let mut actual = slot
-            .prepare(&mut ProofSession::default(), &witness, inputs())
-            .unwrap();
+        let mut session = ProofSession::default();
+        let mut actual = slot.prepare(&mut session, &witness, inputs()).unwrap();
         assert!(actual
             .implementation()
             .contains(type_name::<CudaRegisterScanner>()));
@@ -159,5 +160,9 @@ fn register_window_binds_and_operand_openings_match_reference() {
             .prepare(&mut ProofSession::default(), &witness, inputs())
             .unwrap();
         check_rounds(actual.as_mut(), expected.as_mut(), &claims, claim);
+        let rd = session
+            .take::<Box<dyn RegisterDestinations<Scalar>>>()
+            .unwrap();
+        assert_eq!(rd.download(1 << log_t).unwrap(), destinations);
     }
 }

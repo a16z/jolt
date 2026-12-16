@@ -5,7 +5,8 @@ use jolt_claims::protocols::jolt::geometry::dimensions::REGISTER_ADDRESS_BITS;
 use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Module, Stream, Violation};
 use jolt_field::Zero;
 use jolt_kernels::__device::{
-    BoundRegister, OptimizedRegistersReadWrite, RegisterGroup, RegisterScan, RegisterScanner,
+    BoundRegister, OptimizedRegistersReadWrite, RegisterDestinations, RegisterGroup, RegisterScan,
+    RegisterScanner,
 };
 use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
 use jolt_poly::EqPolynomial;
@@ -77,38 +78,68 @@ impl DeviceKernel<Relation> for RegRw {
             let requests = plans
                 .into_iter()
                 .map(|plan| RegRequest::Start { plan, local, gamma });
-            let mut rd = Vec::with_capacity(physical);
             for result in trace.reg_rw(requests).map_err(device_error)? {
-                let RegReply::Indices(indices) = result else {
+                if !matches!(result, RegReply::Ready) {
                     return Err(KernelError::InvariantViolation {
-                        reason: "missing register destinations",
-                    });
-                };
-                // Map absence to zero and registers to 1..=K so validation
-                // vectorizes over the whole shard.
-                if indices
-                    .iter()
-                    .map(|index| index.wrapping_add(1))
-                    .max()
-                    .is_some_and(|end| end as usize > K)
-                {
-                    return Err(KernelError::InvariantViolation {
-                        reason: "register index outside the proof domain",
+                        reason: "invalid register operand or worker reply",
                     });
                 }
-                rd.extend(
-                    indices
-                        .into_iter()
-                        .map(|index| (index != u8::MAX).then_some(index)),
-                );
             }
-            if rd.len() != physical {
-                return Err(KernelError::InvariantViolation {
-                    reason: "wrong register destination count",
-                });
-            }
+            let rd = Box::new(Destinations {
+                trace: Arc::clone(&trace),
+                physical,
+            });
             Ok((CudaRegisterScanner(trace), rd))
         })
+    }
+}
+
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+struct Destinations {
+    trace: Arc<ResidentTrace>,
+    physical: usize,
+}
+
+impl RegisterDestinations<Scalar> for Destinations {
+    fn download(self: Box<Self>, cycles: usize) -> Result<Vec<Option<u8>>, KernelError<Scalar>> {
+        let Self { trace, physical } = *self;
+        if trace.cycles != cycles {
+            return Err(KernelError::InvariantViolation {
+                reason: "register destination domain mismatch",
+            });
+        }
+        let requests = (0..trace.workers()).map(|_| RegRequest::Download);
+        let mut rd = Vec::with_capacity(physical);
+        for result in trace.reg_rw(requests).map_err(device_error)? {
+            let RegReply::Indices(indices) = result else {
+                return Err(KernelError::InvariantViolation {
+                    reason: "missing register destinations",
+                });
+            };
+            // Map absence to zero and registers to 1..=K so validation
+            // vectorizes over the whole shard.
+            if indices
+                .iter()
+                .map(|index| index.wrapping_add(1))
+                .max()
+                .is_some_and(|end| end as usize > K)
+            {
+                return Err(KernelError::InvariantViolation {
+                    reason: "register index outside the proof domain",
+                });
+            }
+            rd.extend(
+                indices
+                    .into_iter()
+                    .map(|index| (index != u8::MAX).then_some(index)),
+            );
+        }
+        if rd.len() != physical {
+            return Err(KernelError::InvariantViolation {
+                reason: "wrong register destination count",
+            });
+        }
+        Ok(rd)
     }
 }
 
@@ -116,6 +147,7 @@ impl DeviceKernel<Relation> for RegRw {
 pub(crate) struct CudaRegisterScanner(Arc<ResidentTrace>);
 
 pub(crate) enum RegRequest {
+    Download,
     Start {
         plan: RoundPlan,
         local: usize,
@@ -129,6 +161,8 @@ pub(crate) enum RegRequest {
 }
 
 pub(crate) enum RegReply {
+    Ready,
+    InvalidOperand,
     Indices(Vec<u8>),
     Scan(RegisterScan<Scalar>),
 }
@@ -277,6 +311,7 @@ struct State {
 pub(crate) struct RegWorker {
     kernels: RegRwKernels<Scalar>,
     states: HashMap<u64, State>,
+    destinations: HashMap<u64, DeviceBuffer<u8>>,
 }
 
 impl RegWorker {
@@ -287,11 +322,13 @@ impl RegWorker {
         Ok(Self {
             kernels,
             states: HashMap::new(),
+            destinations: HashMap::new(),
         })
     }
 
     pub(crate) fn release(&mut self, id: u64) {
         let _ = self.states.remove(&id);
+        let _ = self.destinations.remove(&id);
     }
 
     #[expect(unsafe_code, reason = "typed register index extraction")]
@@ -304,15 +341,24 @@ impl RegWorker {
     ) -> Result<RegReply, CudaError> {
         let stream = context.stream(Lane::Compute);
         match request {
+            RegRequest::Download => {
+                let dest = self.destinations.remove(&id).ok_or(CudaError::Contract {
+                    operation: "register destinations",
+                    violation: Violation::MissingAllocation,
+                })?;
+                let mut indices = vec![0; dest.len()];
+                dest.copy_out(stream, 0, &mut indices)?;
+                Ok(RegReply::Indices(indices))
+            }
             RegRequest::Start { plan, local, gamma } => {
                 let live = rows.len() / size_of::<JoltTraceRow>();
                 let groups = live.div_ceil(TILE);
                 let mut masks = DeviceBuffer::alloc(stream, K + groups * EDGES)?;
-                let mut bits = [0u32; K / TILE];
+                let mut header = [0u32; K / TILE + 1];
                 let mut dest = DeviceBuffer::alloc(stream, live)?;
                 if live != 0 {
                     let n = dimension(live)?;
-                    masks.copy_in(stream, 0, &bits)?;
+                    masks.copy_in(stream, 0, &header)?;
                     // SAFETY: one zeroed union bitmap, then three masks per
                     // register per warp and a destination byte per live row.
                     unsafe {
@@ -325,11 +371,13 @@ impl RegWorker {
                             &mut dest,
                         )?;
                     }
-                    masks.copy_out(stream, 0, &mut bits)?;
+                    masks.copy_out(stream, 0, &mut header)?;
                 }
-                let mut indices = vec![0; live];
-                dest.copy_out(stream, 0, &mut indices)?;
-                let columns = packed_columns(bits);
+                let [a, b, c, d, invalid] = header;
+                if invalid != 0 {
+                    return Ok(RegReply::InvalidOperand);
+                }
+                let columns = packed_columns([a, b, c, d]);
                 masks.copy_in(stream, 0, &columns)?;
                 let state = State {
                     data: Tables::alloc(stream, groups, columns.len())?,
@@ -348,7 +396,8 @@ impl RegWorker {
                     )?,
                 };
                 let _ = self.states.insert(id, state);
-                Ok(RegReply::Indices(indices))
+                let _ = self.destinations.insert(id, dest);
+                Ok(RegReply::Ready)
             }
             RegRequest::Round { pairs, bind, low } => {
                 let state = self.states.get_mut(&id).ok_or(CudaError::Contract {
@@ -357,7 +406,7 @@ impl RegWorker {
                 })?;
                 let scan = state.round(&self.kernels, stream, rows, pairs, bind, &low)?;
                 if pairs == 1 {
-                    self.release(id);
+                    let _ = self.states.remove(&id);
                 }
                 Ok(RegReply::Scan(scan))
             }
