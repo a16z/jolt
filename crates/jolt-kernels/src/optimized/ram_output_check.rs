@@ -333,6 +333,7 @@ impl<F: JoltField> Dense<F> {
         row_hi: usize,
     ) -> [F; 4] {
         const POINTS: usize = 4;
+        let current = gruen.round().ok_or_else(|| eq_round_error(round))?;
         let e_in = gruen.e_in_current();
         let e_out = gruen.e_out_current();
         let in_len = e_in.len();
@@ -373,6 +374,7 @@ impl<F: JoltField> Dense<F> {
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
         const POINTS: usize = 4;
+        let current = gruen.round().ok_or_else(|| eq_round_error(round))?;
         let add = |mut a: [F; POINTS], b: [F; POINTS]| {
             for (a, b) in a.iter_mut().zip(&b) {
                 *a += *b;
@@ -410,10 +412,7 @@ impl<F: JoltField> Dense<F> {
             })
         };
 
-        gruen
-            .round()
-            .ok_or_else(|| eq_round_error(round))?
-            .checked_round_poly(&mut q_evals, previous_claim, round)
+        current.checked_round_poly(&mut q_evals, previous_claim, round)
     }
 }
 
