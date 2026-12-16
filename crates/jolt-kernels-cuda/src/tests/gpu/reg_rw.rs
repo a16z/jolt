@@ -29,6 +29,22 @@ fn register_window_binds_and_operand_openings_match_reference() {
     let mut state = [0; 128];
     let rows = (0..307)
         .map(|t| {
+            #[cfg(feature = "field-inline")]
+            if t == 13 {
+                let instruction = JoltInstructionRow {
+                    instruction_kind: Kind::FIELD_ADD,
+                    address: 0x8000_0000,
+                    operands: NormalizedOperands {
+                        rs1: Some(1),
+                        rs2: Some(2),
+                        rd: Some(3),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                return JoltTraceRow::new(instruction, Default::default(), Default::default(), 1)
+                    .unwrap();
+            }
             if t % 13 == 0 {
                 return JoltTraceRow::default();
             }
@@ -138,6 +154,7 @@ fn register_window_binds_and_operand_openings_match_reference() {
         assert!(actual
             .implementation()
             .contains(type_name::<CudaRegisterScanner>()));
+        assert!(actual.prove_round(Some(claim), 1, claim).is_err());
         let mut expected = ReferenceBackend
             .prepare(&mut ProofSession::default(), &witness, inputs())
             .unwrap();

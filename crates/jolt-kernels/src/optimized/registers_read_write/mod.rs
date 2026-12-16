@@ -291,6 +291,7 @@ struct ReadWriteKernel<F: JoltField, S = Infallible> {
     gruen: GruenSplitEqPolynomial<F>,
     address: RegisterAddressState<F>,
     challenges: RoundChallenges<F>,
+    started: bool,
 }
 
 impl<F: JoltField, S: RegisterScanner<F>> ReadWriteKernel<F, S> {
@@ -319,6 +320,7 @@ impl<F: JoltField, S: RegisterScanner<F>> ReadWriteKernel<F, S> {
             gruen,
             address: RegisterAddressState::default(),
             challenges: RoundChallenges::new(dimensions.log_t() + dimensions.log_k()),
+            started: false,
         }
     }
 
@@ -539,23 +541,25 @@ impl<F: JoltField, S: RegisterScanner<F>> ProveRounds<F, SumcheckKernelError<F>>
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if round >= self.num_rounds()
-            || round != self.challenges.bound() + usize::from(bind.is_some())
-            || bind.is_some() != (round != 0)
+            || round != self.challenges.bound() + usize::from(self.started)
+            || bind.is_some() != self.started
         {
             return Err(eq_round_error(round).into());
         }
         if let Some(challenge) = bind {
             self.bind(challenge)?;
         }
-        if self.challenges.bound() < self.dimensions.log_t() {
-            self.cycle_round_message(round, previous_claim)
+        let message = if self.challenges.bound() < self.dimensions.log_t() {
+            self.cycle_round_message(round, previous_claim)?
         } else {
-            Ok(self.address.round_message(round, previous_claim)?)
-        }
+            self.address.round_message(round, previous_claim)?
+        };
+        self.started = true;
+        Ok(message)
     }
 
     fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
-        if self.challenges.bound() + 1 != self.num_rounds() {
+        if !self.started || self.challenges.bound() + 1 != self.num_rounds() {
             return Err(eq_round_error(self.challenges.bound()).into());
         }
         self.bind(bind)

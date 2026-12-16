@@ -5,7 +5,8 @@ use jolt_kernels_cuda::abi::{
     RamRwKernels, RegRwKernels, ShiftKernels,
 };
 use jolt_riscv::trace_row::layout::{
-    instruction_mask, FIELDS, FIRST, IMM_NEGATIVE, LOAD, SIZE, STORE, VALUES, VIRTUAL,
+    instruction_mask, FIELDS, FIRST, IMM_NEGATIVE, INTEGER_MASKS, LOAD, SIZE, STORE, VALUES,
+    VIRTUAL,
 };
 use jolt_riscv::{
     CircuitFlags, Flags, InstructionFlags, JoltInstruction, JoltInstructionKind as Kind,
@@ -139,6 +140,12 @@ struct alignas({}) TraceRow {{
             row,
             "    static constexpr unsigned {name} = {:#x}u;",
             instruction_mask(flag)
+        );
+    }
+    for (name, mask) in ["rs1", "rs2", "rd"].into_iter().zip(INTEGER_MASKS) {
+        let _ = writeln!(
+            row,
+            "    __device__ unsigned {name}_index() const {{ return read<uint8_t>(control) & {mask:#x}u ? read<uint8_t>({name}_id) : UINT32_MAX; }}"
         );
     }
     let read = |offset: Option<usize>| {
