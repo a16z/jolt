@@ -48,7 +48,7 @@ __device__ void uniskip(const uint8_t *bytes, uint64_t live, uint64_t next_upc,
                         uint64_t next_bits, unsigned cycles, const F *eq,
                         unsigned width, F *out) {
     const uint64_t t = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    using Partial = jolt::detail::Wide<F::LIMBS + 2>;
+    using Partial = decltype(jolt::SmallScalarAccumulator<F>::sum);
     __shared__ Partial partials[32][domain-1];
     // Both sizes are powers of two, so wide inner tables keep the
     // outer factor constant across a whole block.
