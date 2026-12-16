@@ -5,32 +5,16 @@
 //! `K`-sized address-eq table and binds four dense tables (eq, mask, val_io,
 //! val_final) through the naive expression interpreter every round.
 //!
-//! Carries forward the former `OutputSumcheckProver` optimizations:
-//!
-//! - **Gruen split-eq factoring**: `eq(r_address, ·)` is held as an
-//!   `E_out ⊗ E_in` tensor plus a per-round linear factor
-//!   ([`GruenSplitEqPolynomial`]) — never materialized as a `K`-sized table,
-//!   never bound. Each round samples `q(t) = Σ_y E(y) · mask(t,y) ·
-//!   (val_final − val_io)(t,y)` at the naive prover's `t = 0..=3` nodes and
-//!   emits `s(t) = ℓ(t) · q(t)` through the same `from_evals` interpolation,
-//!   so the coefficients are byte-identical (the split-eq product is the
-//!   exact partial bind of the dense eq table, and distributing
-//!   `eq·mask·val_final − eq·mask·val_io` into `eq·mask·(val_final − val_io)`
-//!   is exact field algebra).
-//! - **Direct three-table walk**: the summand runs on the mask/final/io
-//!   tables with inline arithmetic instead of the naive tier's per-point
-//!   expression-tree interpretation.
-//!
-//! The legacy prover's leading zero-address shortcut (constant round
-//! polynomials while the pair fold is provably zero) is intentionally not
-//! replicated: those rounds' true polynomials are zero, this kernel computes
-//! the zeros literally — matching the reference tier — and the engine's
-//! batched-polynomial trim reproduces the wire bytes.
+//! `eq(r_address, ·)` stays factored as `E_out ⊗ E_in` times a per-round
+//! linear factor. Both the active-slice fold and the device scanner return
+//! the constant, value at one and leading coefficient of the quadratic
+//! `q = Σ_y E(y) · mask · (val_final − val_io)`. Multiplying by the current
+//! linear factor keeps all four coefficients, including trailing zeros.
 
 use jolt_claims::protocols::jolt::geometry::ram::ram_val_final;
 use jolt_claims::protocols::jolt::{JoltDerivedId, RamOutputCheckPublic};
 use jolt_field::JoltField;
-use jolt_poly::{BindingOrder, GruenSplitEqPolynomial, UnivariatePoly};
+use jolt_poly::{gruen_mul_linear, BindingOrder, GruenSplitEqPolynomial, UnivariatePoly};
 use jolt_sumcheck::{ProveRounds, SumcheckError};
 use jolt_verifier::stages::relations::{
     ConcreteSumcheckChallenges, SumcheckInputClaims, SumcheckInputPoints, SumcheckOutputPoints,
@@ -45,7 +29,7 @@ use std::ops::Range;
 use super::prefix_product::SpartanRound;
 use super::ram_read_write::RamValFinalCarry;
 use super::read_write::RamAddressKernel;
-use super::support::{eq_round_error, pin_derived_term, GruenRoundMessage, RoundProgress};
+use super::support::{eq_round_error, pin_derived_term, RoundProgress};
 use super::OptimizedBackend;
 use crate::reference::views::dense_view;
 use crate::{
@@ -95,14 +79,14 @@ pub trait RamOutputScanner<F: JoltField>: Send + MaybeAllocative + 'static {
     /// Bind the previous challenge and return weighted endpoints or all
     /// remaining [mask, final − public IO] entries in address order.
     fn round(
-        &self,
+        &mut self,
         bind: Option<F>,
         pairs: usize,
     ) -> Result<SpartanRound<F>, SumcheckKernelError<F>>;
 }
 
 impl<F: JoltField> RamOutputScanner<F> for Infallible {
-    fn round(&self, _: Option<F>, _: usize) -> Result<SpartanRound<F>, SumcheckKernelError<F>> {
+    fn round(&mut self, _: Option<F>, _: usize) -> Result<SpartanRound<F>, SumcheckKernelError<F>> {
         match *self {}
     }
 }
@@ -331,32 +315,23 @@ impl<F: JoltField> Dense<F> {
         x_out: usize,
         row_lo: usize,
         row_hi: usize,
-    ) -> [F; 4] {
-        const POINTS: usize = 4;
+    ) -> [F; 3] {
         let e_in = gruen.e_in_current();
         let e_out = gruen.e_out_current();
         let in_len = e_in.len();
         let base = x_out * in_len;
         let in_start = row_lo.saturating_sub(base);
         let in_end = row_hi.saturating_sub(base).min(in_len);
-        let mut inner = [F::zero(); POINTS];
+        let mut inner = [F::zero(); 3];
         for (offset, &e_in_val) in e_in[in_start..in_end].iter().enumerate() {
             let row = base + in_start + offset;
             let mask_0 = self.mask.get(2 * row);
             let mask_1 = self.mask.get(2 * row + 1);
-            let io_0 = val_io.get(2 * row);
-            let io_1 = val_io.get(2 * row + 1);
-            let final_0 = self.val_final[2 * row];
-            let final_1 = self.val_final[2 * row + 1];
-            let mut mask = mask_0;
-            let mask_step = mask_1 - mask_0;
-            let mut diff = final_0 - io_0;
-            let diff_step = (final_1 - io_1) - diff;
-            for value in &mut inner {
-                *value += e_in_val * mask * diff;
-                mask += mask_step;
-                diff += diff_step;
-            }
+            let diff_0 = self.val_final[2 * row] - val_io.get(2 * row);
+            let diff_1 = self.val_final[2 * row + 1] - val_io.get(2 * row + 1);
+            inner[0] += e_in_val * mask_0 * diff_0;
+            inner[1] += e_in_val * mask_1 * diff_1;
+            inner[2] += e_in_val * (mask_1 - mask_0) * (diff_1 - diff_0);
         }
         let e_out_val = e_out[x_out];
         for value in &mut inner {
@@ -365,24 +340,16 @@ impl<F: JoltField> Dense<F> {
         inner
     }
 
-    fn message(
-        &self,
-        gruen: &GruenSplitEqPolynomial<F>,
-        val_io: &ActiveSlice<F>,
-        round: usize,
-        previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
-        const POINTS: usize = 4;
-        let current = gruen.round().ok_or_else(|| eq_round_error(round))?;
-        let add = |mut a: [F; POINTS], b: [F; POINTS]| {
+    fn endpoints(&self, gruen: &GruenSplitEqPolynomial<F>, val_io: &ActiveSlice<F>) -> [F; 3] {
+        let add = |mut a: [F; 3], b: [F; 3]| {
             for (a, b) in a.iter_mut().zip(&b) {
                 *a += *b;
             }
             a
         };
 
-        let mut q_evals = if self.mask.lo >= self.mask.hi {
-            [F::zero(); POINTS]
+        if self.mask.lo >= self.mask.hi {
+            [F::zero(); 3]
         } else {
             let e_out = gruen.e_out_current();
             let in_len = gruen.e_in_current_len();
@@ -393,9 +360,9 @@ impl<F: JoltField> Dense<F> {
                 (out_lo..out_hi)
                     .into_par_iter()
                     .map(|x_out| self.fold_active_outer(gruen, val_io, x_out, row_lo, row_hi))
-                    .reduce(|| [F::zero(); POINTS], add)
+                    .reduce(|| [F::zero(); 3], add)
             } else {
-                (out_lo..out_hi).fold([F::zero(); POINTS], |acc, x_out| {
+                (out_lo..out_hi).fold([F::zero(); 3], |acc, x_out| {
                     add(
                         acc,
                         self.fold_active_outer(gruen, val_io, x_out, row_lo, row_hi),
@@ -403,15 +370,13 @@ impl<F: JoltField> Dense<F> {
                 })
             }
             #[cfg(not(feature = "parallel"))]
-            (out_lo..out_hi).fold([F::zero(); POINTS], |acc, x_out| {
+            (out_lo..out_hi).fold([F::zero(); 3], |acc, x_out| {
                 add(
                     acc,
                     self.fold_active_outer(gruen, val_io, x_out, row_lo, row_hi),
                 )
             })
-        };
-
-        current.checked_round_poly(&mut q_evals, previous_claim, round)
+        }
     }
 }
 
@@ -461,25 +426,34 @@ impl<F: JoltField, S: RamOutputScanner<F>> ProveRounds<F, SumcheckKernelError<F>
         if let Some(challenge) = bind {
             self.bind(challenge)?;
         }
-        if let Tables::Scan(scanner) = &self.tables {
+        let linear = self
+            .gruen
+            .round()
+            .ok_or_else(|| eq_round_error(round))?
+            .linear_evals();
+        let message = |[zero, one, infinity]: [F; 3]| {
+            let actual = linear.0 * zero + linear.1 * one;
+            if actual != previous_claim {
+                return Err(SumcheckError::RoundCheckFailed {
+                    round,
+                    expected: previous_claim,
+                    actual,
+                }
+                .into());
+            }
+            Ok(gruen_mul_linear(
+                linear,
+                &[zero, one - zero - infinity, infinity],
+            ))
+        };
+        if let Tables::Scan(scanner) = &mut self.tables {
             let pairs = self.gruen.e_in_current_len() * self.gruen.e_out_current_len();
             match scanner.round(bind, pairs)? {
                 SpartanRound::Endpoints {
                     zero,
                     infinity,
                     one,
-                } => {
-                    // The second difference of q is twice its quadratic coefficient.
-                    let step = one - zero + infinity + infinity;
-                    let two = one + step;
-                    let three = two + step + infinity + infinity;
-                    let mut samples = [zero, one, two, three];
-                    return Ok(self
-                        .gruen
-                        .round()
-                        .ok_or_else(|| eq_round_error(round))?
-                        .checked_round_poly(&mut samples, previous_claim, round)?);
-                }
+                } => return message([zero, one, infinity]),
                 SpartanRound::Dense(rows) => {
                     if rows.len() != 2 * pairs {
                         return Err(SumcheckKernelError::InvariantViolation {
@@ -500,9 +474,7 @@ impl<F: JoltField, S: RamOutputScanner<F>> ProveRounds<F, SumcheckKernelError<F>
                 }
             }
         }
-        Ok(self
-            .dense()?
-            .message(&self.gruen, &self.val_io, round, previous_claim)?)
+        message(self.dense()?.endpoints(&self.gruen, &self.val_io))
     }
 
     fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
