@@ -283,6 +283,65 @@ impl RandomAccessRows {
     }
 }
 
+impl RowSource for RandomAccessRows {
+    fn visit_chunks(
+        &self,
+        range: Range<usize>,
+        chunk_size: usize,
+        visitor: &mut ChunkVisitor<'_>,
+    ) -> Result<(), WitnessError> {
+        visit_trace_chunks(
+            self.rows.proof_rows(),
+            self.cycles,
+            &self.preprocessing,
+            range,
+            chunk_size,
+            visitor,
+        )
+    }
+
+    fn random_access(&self) -> Option<RandomAccessRows> {
+        Some(self.clone())
+    }
+}
+
+pub(crate) fn visit_trace_chunks(
+    physical: &[TraceRow],
+    total: usize,
+    preprocessing: &JoltProgramPreprocessing,
+    range: Range<usize>,
+    chunk_size: usize,
+    visitor: &mut ChunkVisitor<'_>,
+) -> Result<(), WitnessError> {
+    if chunk_size == 0 || range.start > range.end || range.end > total {
+        return Err(WitnessError::InvalidDimensions {
+            label: JOLT_VM_LABEL,
+            reason: format!(
+                "invalid cycle range [{}, {}) or chunk size {chunk_size} for {total} cycles",
+                range.start, range.end
+            ),
+        });
+    }
+    let env = WitnessEnv::new(preprocessing);
+
+    let padding = TraceRow::default();
+    let mut position = range.start;
+    while position < range.end {
+        let chunk_end = position.saturating_add(chunk_size).min(range.end);
+        let next_after = (chunk_end < total).then(|| physical.get(chunk_end).unwrap_or(&padding));
+        if chunk_end <= physical.len() {
+            visitor(&physical[position..chunk_end], next_after, &env)?;
+        } else {
+            let mut rows = Vec::with_capacity(chunk_end - position);
+            rows.extend_from_slice(&physical[position.min(physical.len())..]);
+            rows.resize(chunk_end - position, TraceRow::default());
+            visitor(&rows, next_after, &env)?;
+        }
+        position = chunk_end;
+    }
+    Ok(())
+}
+
 /// The fused pass: walk `range` once and deliver each chunk to every
 /// consumer in the set.
 #[tracing::instrument(

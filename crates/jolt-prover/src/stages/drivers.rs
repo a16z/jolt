@@ -1096,6 +1096,9 @@ mod twin_tests {
         let built = |span: &str, kernel: &str| KernelRecord {
             span: span.to_string(),
             kernel: kernel.to_string(),
+            declined: None,
+            plan_bytes: None,
+            gang_size: None,
         };
         assert_eq!(
             summary.kernels,

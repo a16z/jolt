@@ -76,3 +76,11 @@ pub use kernel::{ProverInputs, SumcheckKernel, SumcheckKernelError};
 pub use optimized::OptimizedBackend;
 pub use reference::naive::NaiveSumcheckProver;
 pub use reference::ReferenceBackend;
+
+#[doc(hidden)]
+pub mod __device {
+    pub use crate::optimized::registers_claim_reduction::{
+        suffix_vars as registers_suffix_vars, CpuRegistersScanner,
+        OptimizedRegistersClaimReduction, RegistersScanner,
+    };
+}

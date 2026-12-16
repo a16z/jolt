@@ -1,0 +1,261 @@
+use std::collections::HashMap;
+use std::num::NonZeroUsize;
+use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use jolt_cuda::{
+    Context, ContextOptions, CudaError, DeviceBuffer, DeviceGang, GangService, Lane,
+    ServiceFactory, ServiceHandle, Staging, TransferTally, Violation, WorkerId,
+};
+use jolt_kernels::{KernelError, ProofSession};
+use jolt_riscv::JoltTraceRow;
+use jolt_witness::{RandomAccessRows, RowSource};
+
+use crate::abi::RegistersKernels;
+use crate::registers::Scan;
+use crate::slot::{device_error, Plan};
+use crate::Scalar;
+
+pub(crate) struct Runtime {
+    gang: Mutex<DeviceGang>,
+    workers: usize,
+    memory: ServiceHandle<Memory>,
+    service: ServiceHandle<Worker>,
+    next_id: AtomicU64,
+}
+
+struct Memory;
+
+impl ServiceFactory for Memory {
+    type Service = Self;
+    fn create(&self, _: WorkerId, _: &Context) -> Result<Self, CudaError> {
+        Ok(Memory)
+    }
+}
+
+impl GangService for Memory {
+    type Request = ();
+    type Reply = u64;
+    fn handle(&mut self, context: &Context, (): ()) -> Result<u64, CudaError> {
+        context.free_memory()
+    }
+}
+
+struct Factory;
+
+impl ServiceFactory for Factory {
+    type Service = Worker;
+    fn create(&self, _: WorkerId, context: &Context) -> Result<Worker, CudaError> {
+        Ok(Worker {
+            registers: RegistersKernels::load(context)?,
+            traces: HashMap::new(),
+        })
+    }
+}
+
+struct Worker {
+    registers: RegistersKernels<Scalar>,
+    traces: HashMap<u64, DeviceBuffer<u8>>,
+}
+
+enum Request {
+    Upload {
+        rows: RandomAccessRows,
+        range: Range<usize>,
+    },
+    Registers(Scan),
+    Release,
+}
+
+impl GangService for Worker {
+    type Request = (u64, Request);
+    type Reply = (Vec<Scalar>, TransferTally);
+
+    fn handle(
+        &mut self,
+        context: &Context,
+        (id, request): Self::Request,
+    ) -> Result<Self::Reply, CudaError> {
+        let result = match request {
+            Request::Upload { rows, range } => {
+                let _ = self.traces.insert(id, Self::upload(context, rows, range)?);
+                Vec::new()
+            }
+            Request::Registers(scan) => {
+                let rows = self.traces.get(&id).ok_or(CudaError::Contract {
+                    operation: "resident trace lookup",
+                    violation: Violation::MissingAllocation,
+                })?;
+                self.registers.scan(context, rows, scan)?
+            }
+            Request::Release => {
+                let _ = self.traces.remove(&id);
+                Vec::new()
+            }
+        };
+        Ok((result, context.take_transfers()))
+    }
+}
+
+impl Worker {
+    fn upload(
+        context: &Context,
+        rows: RandomAccessRows,
+        range: Range<usize>,
+    ) -> Result<DeviceBuffer<u8>, CudaError> {
+        let stream = context.stream(Lane::Transfer);
+        let bytes = range.len() * size_of::<JoltTraceRow>();
+        let mut buffer = DeviceBuffer::alloc(stream, bytes)?;
+        if let Some(stage) = NonZeroUsize::new(bytes.min(4 << 20)) {
+            let mut staging = Staging::new(context, stage)?;
+            let mut copied = Ok(0);
+            let count = range.len();
+            rows.visit_chunks(range, count, &mut |chunk, _, _| {
+                if let Ok(offset) = copied {
+                    let chunk = bytemuck::must_cast_slice(chunk);
+                    copied = buffer
+                        .copy_in_staged(stream, offset, chunk, &mut staging)
+                        .map(|()| offset + chunk.len());
+                }
+                Ok(())
+            })
+            .map_err(|_| CudaError::Contract {
+                operation: "trace shard",
+                violation: Violation::LengthMismatch {
+                    from: rows.physical_cycles(),
+                    to: count,
+                },
+            })?;
+            let from = copied?;
+            if from != bytes {
+                return Err(CudaError::Contract {
+                    operation: "trace upload",
+                    violation: Violation::LengthMismatch { from, to: bytes },
+                });
+            }
+        }
+        buffer.hand_to(Lane::Compute)?;
+        Ok(buffer)
+    }
+}
+
+impl Runtime {
+    pub fn new(devices: &[u32], options: &ContextOptions) -> Result<Self, CudaError> {
+        let mut gang = DeviceGang::new(devices, options)?;
+        Ok(Self {
+            memory: gang.install(Memory)?,
+            service: gang.install(Factory)?,
+            gang: Mutex::new(gang),
+            workers: devices.len(),
+            next_id: AtomicU64::new(0),
+        })
+    }
+
+    pub fn check_active(&self) -> Result<(), CudaError> {
+        self.gang
+            .lock()
+            .map_err(|_| CudaError::GangRetired)?
+            .check_active()
+    }
+
+    pub fn free_memory(&self) -> Result<Vec<u64>, CudaError> {
+        self.gang
+            .lock()
+            .map_err(|_| CudaError::GangRetired)?
+            .wave(&self.memory, vec![(); self.workers])
+    }
+}
+
+/// Device allocations stay on their owning worker. An id names a live
+/// session, so interleaved proofs on the same backend cannot alias rows.
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+pub(crate) struct ResidentTrace {
+    pub cycles: usize,
+    trace_bytes: usize,
+    id: u64,
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    runtime: Arc<Runtime>,
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    transfers: Mutex<TransferTally>,
+}
+
+impl ResidentTrace {
+    pub fn acquire(
+        runtime: &Arc<Runtime>,
+        session: &mut ProofSession,
+        plan: Plan,
+    ) -> Result<Arc<Self>, KernelError<Scalar>> {
+        if let Some(trace) = session.state::<Arc<Self>>() {
+            if !Arc::ptr_eq(runtime, &trace.runtime) || trace.cycles != plan.rows.cycles() {
+                return Err(KernelError::InvariantViolation {
+                    reason: "resident trace belongs to another gang or domain",
+                });
+            }
+            return Ok(Arc::clone(trace));
+        }
+        let trace = Arc::new(Self {
+            cycles: plan.rows.cycles(),
+            trace_bytes: plan.rows.physical_cycles() * size_of::<JoltTraceRow>(),
+            id: runtime.next_id.fetch_add(1, Ordering::Relaxed),
+            runtime: Arc::clone(runtime),
+            transfers: Mutex::default(),
+        });
+        let requests = plan.shards.into_iter().map(|shard| Request::Upload {
+            rows: plan.rows.clone(),
+            range: shard.range,
+        });
+        let _ = tracing::info_span!("ResidentTrace::upload")
+            .in_scope(|| trace.wave(requests))
+            .map_err(device_error)?;
+        session.park(Arc::clone(&trace));
+        Ok(trace)
+    }
+
+    pub fn workers(&self) -> usize {
+        self.runtime.workers
+    }
+
+    pub fn scan(&self, scans: impl Iterator<Item = Scan>) -> Result<Vec<Vec<Scalar>>, CudaError> {
+        self.wave(scans.map(Request::Registers))
+    }
+
+    fn wave(&self, requests: impl Iterator<Item = Request>) -> Result<Vec<Vec<Scalar>>, CudaError> {
+        let requests = requests.map(|request| (self.id, request)).collect();
+        let replies = self
+            .runtime
+            .gang
+            .lock()
+            .map_err(|_| CudaError::GangRetired)?
+            .wave(&self.runtime.service, requests)?;
+        let mut tally = self.transfers.lock().map_err(|_| CudaError::GangRetired)?;
+        let mut values = Vec::with_capacity(self.workers());
+        for (result, transfers) in replies {
+            tally.merge(transfers);
+            values.push(result);
+        }
+        Ok(values)
+    }
+}
+
+impl Drop for ResidentTrace {
+    fn drop(&mut self) {
+        if let Err(error) = self.wave((0..self.workers()).map(|_| Request::Release)) {
+            tracing::error!(%error, "failed to release CUDA trace");
+        }
+        if let Ok(tally) = self.transfers.get_mut() {
+            let h2d = tally.host_to_device;
+            let d2h = tally.device_to_host;
+            tracing::info!(
+                cuda_trace_bytes = self.trace_bytes,
+                h2d_count = h2d.count,
+                h2d_bytes = h2d.bytes,
+                h2d_ns = h2d.wall.as_nanos() as u64,
+                d2h_count = d2h.count,
+                d2h_bytes = d2h.bytes,
+                d2h_ns = d2h.wall.as_nanos() as u64,
+                "cuda_transfers"
+            );
+        }
+    }
+}

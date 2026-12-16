@@ -74,6 +74,24 @@ for root in "${roots[@]}"; do
     status=1
   done
 done
+# CUDA selects device code and the profiler overlay only. Keep CPU kernels
+# and their scanner seams identical across feature selections.
+if git grep -nE 'feature[[:space:]]*=[[:space:]]*"(cuda|gpu-tests)"' -- '*.rs' \
+  ':!crates/jolt-cuda/build.rs' ':!crates/jolt-cuda/tests/device.rs' \
+  ':!crates/jolt-kernels-cuda/build.rs' ':!crates/jolt-kernels-cuda/src/tests.rs' \
+  ':!crates/jolt-prover/src/profile.rs' ':!crates/jolt-prover/src/profile/tests.rs' \
+  ':!crates/jolt-prover/tests/profiling_smoke.rs'; then
+  echo 'error: unexpected CUDA feature gate' >&2
+  status=1
+fi
+if git grep -n '__CUDA_ARCH__' -- '*.cu' '*.cuh' ':!crates/jolt-cuda/include'; then
+  echo 'error: only runtime primitives may branch on the CUDA architecture' >&2
+  status=1
+fi
+if git grep -nE 'std::env|env::var' -- crates/{jolt-cuda,jolt-kernels-cuda}/src; then
+  echo 'error: configure CUDA through CudaConfig' >&2
+  status=1
+fi
 if [[ $status -eq 0 ]]; then
   echo "no CUDA dependency reachable from ${roots[*]}"
 fi

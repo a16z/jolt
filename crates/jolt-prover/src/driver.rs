@@ -323,7 +323,10 @@ macro_rules! __stage_member {
     (prepare required $member:ident, $relation:ident, $source:expr, $batch:expr, $inputs:expr, $points:expr, $challenges:expr) => {
         ::tracing::info_span!(
             concat!(stringify!($relation), "::prepare"),
-            kernel = ::tracing::field::Empty
+            kernel = ::tracing::field::Empty,
+            declined = ::tracing::field::Empty,
+            plan_bytes = ::tracing::field::Empty,
+            gang_size = ::tracing::field::Empty
         )
         .in_scope(|| {
             $crate::driver::prepare_required::<F, $relation<F>, _>(
@@ -338,7 +341,10 @@ macro_rules! __stage_member {
     (prepare optional $member:ident, $relation:ident, $source:expr, $batch:expr, $inputs:expr, $points:expr, $challenges:expr) => {
         ::tracing::info_span!(
             concat!(stringify!($relation), "::prepare"),
-            kernel = ::tracing::field::Empty
+            kernel = ::tracing::field::Empty,
+            declined = ::tracing::field::Empty,
+            plan_bytes = ::tracing::field::Empty,
+            gang_size = ::tracing::field::Empty
         )
         .in_scope(|| {
             $crate::driver::prepare_optional::<F, $relation<F>, _>(

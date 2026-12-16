@@ -1,5 +1,48 @@
 # Testing gates
 
+## CUDA
+
+Pushes to `main` and PRs into `main` share a path filter for the CUDA
+crates, the workspace crates they and their tests depend on directly,
+`jolt-algebra` and `jolt-utils` beneath those, the prover and profiler,
+the workspace manifest, lockfile, toolchain and Cargo configuration,
+shared test vectors, the report and campaign scripts and the workflow
+itself. Markdown-only changes are excluded. Matching
+changes build the default architecture list, check the ABI fixture, run
+the host tests without a GPU and check the toolkit-free macOS build.
+The toolkit job lints the [CUDA overlay](cuda.md) and profiler in clear,
+ZK, field-inline and Akita builds. The Rust workflow checks toolkit-free
+documentation and dependency isolation.
+
+Matching pushes to `main` also run `scripts/cuda-report.sh` on the hosted
+Tesla T4 (`jolt-gpu-t4`). The job summary records the commit, bandwidth,
+launch latency, `gpu::` tests and results from Compute Sanitizer's
+memcheck, racecheck, initcheck and synccheck.
+
+To run the GPU job on any PR into `main`, regardless of the files changed,
+a maintainer or administrator applies the `gpu` label. A separate job
+running code from `main` checks the latest label application and the
+applier's current repository role. A refused request leaves the GPU job
+skipped, with the reason in a notice on the `Check GPU label` job.
+The GPU job runs the PR head, including its build scripts, without secrets.
+
+- On a branch in `a16z/jolt`, the label covers later pushes while it remains
+  in place. Remove it to stop requesting runs.
+- On a fork, review the exact head before applying the label. After a push,
+  review the new head, then remove and re-apply `gpu`. GitHub applies the
+  label to whichever head is current at that instant, so compare the commit
+  you reviewed with the `ref` in the GPU job's checkout step. The report's
+  own commit line comes from the PR's script.
+
+The label lane needs the repository's Actions event policy to allow
+`pull_request_target` for `.github/workflows/cuda.yml`: GitHub's
+[default public-repository policy blocks that event](https://github.blog/changelog/2026-11-02-pull_request_target-blocked-by-default-december-2/).
+A policy that names the workflow is an allowlist for it, so it also lists
+`push` and `pull_request`.
+
+The T4 covers compute capability 7.5. Changes to an sm_80+ path still need
+the output of `scripts/cuda-report.sh` from a device that exercises it.
+
 ## Guest × mode acceptance matrix
 
 `crates/jolt-prover/tests/e2e_matrix.rs` holds one guest table per instruction

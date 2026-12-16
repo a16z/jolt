@@ -76,6 +76,17 @@ impl Driver {
     }
 }
 
+impl RawContext {
+    pub(crate) fn free_memory(&self) -> Result<u64, CudaError> {
+        let _bound = self.bind()?;
+        let (mut free, mut total) = (0, 0);
+        // SAFETY: the context is current and both out-pointers are live.
+        let status = unsafe { (self.driver.table.cuMemGetInfo_v2)(&raw mut free, &raw mut total) };
+        self.driver.check(status, "cuMemGetInfo_v2")?;
+        Ok(free as u64)
+    }
+}
+
 impl RawPool {
     /// Bytes of freed memory the pool keeps rather than returning to the
     /// system at the next synchronization. The driver's default is 0.
@@ -114,7 +125,7 @@ impl RawPool {
 
 /// Device memory from a pool, freed only by [`RawStream::free`].
 pub(crate) struct DeviceAllocation {
-    address: CUdeviceptr,
+    pub(crate) address: CUdeviceptr,
     bytes: NonZeroUsize,
 }
 
@@ -466,7 +477,8 @@ impl Drop for PinnedMemory {
             // only here. No borrow of the memory is live, and no copy uses
             // it: `complete` waited for the staged copies that read it, and
             // every other copy finished before its call returned (see the
-            // module's note on a failed wait).
+            // module's note on a failed wait). A kernel given the address
+            // has completed, as its launcher's caller guarantees.
             let status =
                 unsafe { (self.context.driver.table.cuMemFreeHost)(self.pointer.as_ptr().cast()) };
             self.context.driver.check(status, "cuMemFreeHost")
@@ -524,9 +536,11 @@ impl<T: Pod> Deref for PinnedBuffer<T> {
     fn deref(&self) -> &[T] {
         // SAFETY: `elements` is aligned for `T` (checked when allocated, or
         // dangling for no bytes) and holds `len` values. They were zeroed
-        // when created and are written only through these slices or by
-        // copies that complete before their call returns (see the module's
-        // note on a failed wait), and every bit pattern is a valid `T`.
+        // when created and are written only through these slices, by copies
+        // that complete before their call returns (see the module's note on
+        // a failed wait), or by a kernel given their address, whose
+        // launcher's caller keeps the host away until it completes. Every
+        // bit pattern is a valid `T`.
         unsafe { slice::from_raw_parts(self.elements(), self.len) }
     }
 }

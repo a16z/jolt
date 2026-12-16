@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Runs the jolt-cuda GPU tests (`gpu::`) on this machine and prints a Markdown
-# report to paste into the PR. Until CI has a GPU runner, this report is the
-# record of their results (crates/jolt-cuda/README.md).
-
 if [[ "$(uname -s)" != Linux ]]; then
   echo "error: the CUDA report runs on Linux only" >&2
   exit 1
 fi
 export CARGO_TERM_COLOR=never
 
-cd "$(git rev-parse --show-toplevel)"
+root="$(git rev-parse --show-toplevel)"
+cd "$root"
+commit="$(git rev-parse HEAD)"
 dirty=""
-if ! git diff --quiet HEAD -- crates/jolt-cuda Cargo.toml Cargo.lock ||
-  [[ -n "$(git ls-files --others --exclude-standard crates/jolt-cuda)" ]]; then
-  dirty=" (uncommitted changes in crates/jolt-cuda or the manifests)"
+# The GPU tests build the field crates and include Metal's test vectors, so
+# any tracked change counts.
+if ! git diff --quiet HEAD ||
+  [[ -n "$(git ls-files --others --exclude-standard crates/jolt-cuda crates/jolt-cuda-build crates/jolt-kernels-cuda)" ]]; then
+  dirty=" (uncommitted changes)"
 fi
 
 cpu="$(awk '/^model name/ { sub(/^[^:]*:[[:space:]]*/, ""); print; exit }' /proc/cpuinfo)"
@@ -29,17 +29,18 @@ elif query="$(nvidia-smi --query-gpu=name,driver_version,memory.total --format=c
 else
   gpus="nvidia-smi failed (exit $?): ${query%%$'\n'*}"
 fi
-if ! command -v nvcc >/dev/null; then
+compiler="${NVCC:-${CUDA_PATH:+$CUDA_PATH/bin/}nvcc}"
+if ! command -v "$compiler" >/dev/null; then
   nvcc="not found"
-elif version="$(nvcc --version 2>&1)"; then
+elif version="$("$compiler" --version 2>&1)"; then
   nvcc="$(sed -n 's/^Cuda compilation tools, //p' <<<"$version")"
 else
   nvcc="nvcc --version failed (exit $?)"
 fi
 
-echo "### jolt-cuda local report"
+echo "### jolt-cuda GPU report"
 echo
-echo "- commit: \`$(git rev-parse HEAD)\`$dirty"
+echo "- commit: \`$commit\`$dirty"
 echo "- machine: ${cpu:-unknown CPU}, $(nproc) CPUs, ${memory_gib} GiB"
 echo "- OS: $os, kernel $(uname -r)"
 echo "- GPUs (nvidia-smi): $gpus"
@@ -61,17 +62,74 @@ if [[ $probe -ne 0 ]]; then
   exit "$probe"
 fi
 
+echo
+echo "#### Launch latency"
+echo
+echo '```'
+cargo run --quiet -p jolt-cuda --features gpu-tests --example launch_latency
+echo '```'
+
 log="$(mktemp)"
-set +e
-cargo nextest run -p jolt-cuda --features gpu-tests --cargo-quiet --no-fail-fast \
-  -E 'test(/(^|::)gpu::/)' >"$log" 2>&1
-status=$?
-set -e
+trap 'rm -f "$log"' EXIT
+nextest=(cargo nextest run -p jolt-cuda -p jolt-kernels-cuda --features gpu-tests,cuda --cargo-quiet --no-fail-fast)
+gpu='test(/(^|::)gpu::/)'
 echo
 echo "#### GPU tests"
 echo
 echo '```'
-grep -E '^ +(PASS|FAIL|SIGABRT|SIGSEGV|TIMEOUT|Summary) ' "$log" || cat "$log"
+if ! "${nextest[@]}" -E "$gpu" >"$log" 2>&1; then
+  cat "$log"
+  echo '```'
+  exit 1
+fi
+grep -E '^ +(PASS|Summary) ' "$log" || cat "$log"
+for mode in zk akita; do
+  echo "Registers scanner ($mode)"
+  if ! cargo nextest run -p jolt-kernels-cuda --features "cuda,$mode" --cargo-quiet -E "$gpu" >"$log" 2>&1; then
+    cat "$log"
+    echo '```'
+    exit 1
+  fi
+  grep -E '^ +(PASS|Summary) ' "$log" || cat "$log"
+done
 echo '```'
-rm -f "$log"
+
+echo
+echo "#### Compute Sanitizer"
+echo
+echo '```'
+sanitizer="${CUDA_PATH:+$CUDA_PATH/bin/}compute-sanitizer"
+"$sanitizer" --version
+status=0
+sanitize() {
+  local tool="$1" filter="$2"
+  shift 2
+  if "$sanitizer" --tool "$tool" --target-processes all --error-exitcode 86 "$@" \
+    "${nextest[@]}" -E "$filter" --test-threads 1 >"$log" 2>&1; then
+    grep -E 'Summary |SUMMARY: ' "$log" || cat "$log"
+  else
+    cat "$log"
+    status=1
+  fi
+}
+# memcheck reports a driver call that fails as an error. This test makes
+# cuModuleGetFunction fail on purpose, so it runs apart, without that report.
+refused='test(=gpu::launch::missing_symbol_fails_during_setup)'
+echo memcheck
+sanitize memcheck "$gpu and not $refused" --track-stream-ordered-races all
+echo "memcheck without API errors, for the refused lookup"
+sanitize memcheck "$refused" --track-stream-ordered-races all --report-api-errors no
+for tool in racecheck initcheck synccheck; do
+  echo "$tool"
+  sanitize "$tool" "$gpu"
+done
+# The sanitizer runs above load only the BN254 registers kernels.
+nextest=(cargo nextest run -p jolt-kernels-cuda --features cuda,akita --cargo-quiet --no-fail-fast)
+echo "memcheck (akita)"
+sanitize memcheck "$gpu" --track-stream-ordered-races all
+for tool in racecheck initcheck synccheck; do
+  echo "$tool (akita)"
+  sanitize "$tool" "$gpu"
+done
+echo '```'
 exit "$status"

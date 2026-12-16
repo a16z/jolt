@@ -1542,6 +1542,9 @@ name = "bytemuck"
 version = "1.25.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
+dependencies = [
+ "bytemuck_derive",
+]
 
 [[package]]
 name = "bytemuck_derive"
@@ -3632,10 +3635,18 @@ name = "jolt-cuda"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "jolt-cuda-build",
+ "jolt-field",
  "libloading",
+ "paste",
+ "rand 0.8.7",
  "thiserror 2.0.21",
  "tracing",
 ]
+
+[[package]]
+name = "jolt-cuda-build"
+version = "0.1.0"
 
 [[package]]
 name = "jolt-dory"
@@ -3933,6 +3944,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "jolt-kernels-cuda"
+version = "0.1.0"
+dependencies = [
+ "allocative 0.4.0",
+ "bytemuck",
+ "jolt-claims",
+ "jolt-cuda",
+ "jolt-cuda-build",
+ "jolt-field",
+ "jolt-kernels",
+ "jolt-openings",
+ "jolt-poly",
+ "jolt-program",
+ "jolt-riscv",
+ "jolt-verifier",
+ "jolt-witness",
+ "tracing",
+]
+
+[[package]]
 name = "jolt-kernels-derive"
 version = "0.1.0"
 dependencies = [
@@ -4094,6 +4125,7 @@ dependencies = [
  "jolt-inlines-secp256k1",
  "jolt-inlines-sha2",
  "jolt-kernels",
+ "jolt-kernels-cuda",
  "jolt-lookup-tables",
  "jolt-openings",
  "jolt-platform",
@@ -4134,6 +4166,7 @@ name = "jolt-riscv"
 version = "0.1.0"
 dependencies = [
  "ark-serialize 0.5.0",
+ "bytemuck",
  "serde",
  "serde_json",
  "strum 0.28.0",

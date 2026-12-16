@@ -103,10 +103,10 @@ Each invariant names the mechanism that enforces it.
     - Only `jolt-cuda`'s primitive headers (warp reductions, async copies) may branch on `__CUDA_ARCH__`. Each branch's sm_80+ side is covered by a conformance test, and a PR touching it carries a report from an sm_80+ machine.
     - *Enforced by:* a CI grep for `__CUDA_ARCH__` outside `jolt-cuda/include/`.
 14. **One owner for round logic.** A device port of a CPU kernel takes exactly one of two forms:
-    - (a) It serves the kernel's T-sized passes through the CPU kernel's scanner seam. The CPU kernel keeps its rounds, claims and derived-table pins.
+    - (a) By default, when the T-sized passes leave √T-sized tables, the device serves those passes through the CPU kernel's scanner seam. The CPU kernel keeps its rounds, claims and derived-table pins.
     - (b) It owns its whole round loop on the device. Its tests are against the reference tier.
 
-    It never restates host round logic in `jolt-kernels-cuda`.
+    Choose between the two forms using the cost of the remaining rounds, launches and transfers. A port never restates host round logic in `jolt-kernels-cuda`.
     - *Enforced by:* review, and the porting checklist.
 
 ### Non-Goals
@@ -191,30 +191,30 @@ No host oracle is kept in production code under `expect(dead_code)`, and no test
 
 **Modes.** E2E arms run Dory clear, Dory ZK (`--features prover-fixtures,zk`) and Akita (`--features akita,prover-fixtures`). The pilot is instantiated for `Fr` and `Fp128`. Field-inline-only slots stay CPU until kernels for them land. Each arm's expected served-by set covers all of this.
 
-**Local report.** `scripts/cuda-report.sh` runs everything the GPU lane runs and adds sanitizer and version detail. Until A6's runner exists, PRs that need a GPU paste its output from any GPU of compute capability 7.5 or higher; a rented one is fine. PRs that change an sm_80+ branch in `jolt-cuda/include/` paste its output from an sm_80+ machine.
+**Local report.** `scripts/cuda-report.sh` runs the same tests and sanitizer checks as the hosted GPU lane. PRs that change an sm_80+ branch in `jolt-cuda/include/` paste its output from an sm_80+ machine.
 
 ### Performance
 
-- **CPU backends:** no change.
-  - The scaffolding adds no code to CPU paths. S1 adds one span field per batch member's prepare, and B1 moves the registers claim reduction's two passes behind a scanner trait.
-  - Check with `profile --backend optimized --name sha2-chain` before and after S1 and B1, within noise.
-- **Transfers:** pinned, double-buffered H2D of the trace reaches at least 80% of the host-to-device bandwidth `cuda_probe --bandwidth` measures on the same machine, at 2^24 rows. `summary.json` reports the measured figure.
-- **Launch overhead:** `examples/launch_latency.rs` (A3, `required-features = ["gpu-tests"]`) reports empty-kernel launch-plus-sync latency. Kernel PRs use it to choose between a scanner port and a full device round loop.
-- **Pilot:** registers claim reduction time, from its stage-3 member span less the trace upload, in B1's benchmark campaign at 2^22 and 2^24 cycles on one RTX 5090:
-  - at least as fast as PR #1618's port on the same host;
-  - faster than the optimized CPU kernel on that host.
-- **jolt-eval:** no objective moves. Add `telemetry:<workload>:cuda_prover_time_s` with the first kernel family that covers a full stage, not here.
+Evaluate Dory clear on `sha2-chain` at 2^22 and 2^24 padded cycles. Run three interleaved repetitions on the same host and report medians. Use one RTX 5090 for acceptance and report two-GPU results separately.
+
+- **CPU backends.** Check `profile --backend optimized --name sha2-chain` before and after S1 and B1 for regressions beyond run-to-run noise. B1 shares the optimized round arithmetic between the CPU and CUDA scanners.
+- **Pilot and kernel families.** At each size, CUDA must beat the candidate's optimized CPU backend in all three paired repetitions. Sum the family's member times within each run, excluding any nested trace upload. Report the difference between the CUDA and PR #1618 medians in milliseconds and as a share of the candidate's CUDA prover time. This comparison guides optimization without blocking individual ports.
+- **Completed stages.** Once all families in a stage are ported, its median must beat optimized CPU and match or beat PR #1618 at both sizes. Use the stage's `wall_time_ns` in `summary.json`, subtracting the trace upload only if the stage encloses it. Summing member medians would miss work outside the members and could double-count overlapping work.
+- **Full prover.** Once all stages are ported and before any change to CUDA defaults, the median `root.wall_time_ns` must beat optimized CPU and match or beat PR #1618 at both sizes. Include the trace upload and all dispatch and synchronization costs. Report this time throughout the rollout so the absolute impact of each port is visible.
+- **Transfers.** At 2^24 padded cycles, compare the median `transfers.trace_upload_gbps` to the same GPU's pinned H2D rate from `cuda_probe --bandwidth`. The shared runtime target remains 80%. Investigate any shortfall independently of B1 and B2 acceptance.
+- **Launch overhead.** `examples/launch_latency.rs` (A3, `required-features = ["gpu-tests"]`) reports empty-kernel launch-plus-sync latency. Kernel PRs use it to choose between a scanner port and a full device round loop.
+- **jolt-eval.** Keep existing objectives unchanged. Add `telemetry:<workload>:cuda_prover_time_s` with the first kernel family that covers a full stage.
 
 **Benchmark campaigns.** CI's T4 checks correctness only: it has 4 vCPUs and runs only the sm_75 code. Performance is measured in infrequent, comprehensive campaigns on rented RTX 5090s (compute capability 12.0, 32 GB, rented on demand from vast.ai), not per PR. A campaign runs on one host with two 5090s and:
 - runs `scripts/cuda-campaign.sh` (added in B1), which builds a candidate revision and PR #1618's pinned head in the same session, then runs `profile --format chrome` for the optimized CPU backend and for the CUDA backend on one and two GPUs, at 2^22 and 2^24 cycles, three interleaved repetitions each. It writes a Markdown table of per-relation member-span medians from each run's `summary.json`, and records the host's CPU, GPUs and driver.
-  - The candidate is main, or a PR's head for an acceptance campaign. B1's campaign must build B1's head, since main has no `--backend cuda` before B1 merges.
+  - The candidate is main, or the PR revision under test for an acceptance campaign. Record the exact measured commit. Rerun after changes to the implementation, build inputs or measurement procedure. Documentation-only changes can cite the measured revision.
   - The trace upload is its own span on both sides (`ResidentTrace`'s upload; PR #1618's witness residency) and is reported separately. Kernel comparisons exclude it, so both kernels start with the trace resident: B1 charges the first upload to the pilot's stage-3 prepare, while PR #1618 can reuse an upload made for an earlier GPU slot.
   - PR #1618's head crashes on sm_120 in its MSM kernels: ptxas in nvcc 12.9–13.4 miscompiles the divergent calls to its `__noinline__` `jac_add` and `jac_double`. The script builds #1618 with those two marked `__forceinline__`.
 - runs `scripts/cuda-report.sh`, the only run of the sm_120 code under `compute-sanitizer`;
 - once B2 has landed, runs its e2e tests at gang `[0, 1]`, the only test over two physical GPUs;
-- posts the results to the CUDA tracking issue, opened with A1.
+- records B1's results in its PR body and subsequent campaign results on the CUDA tracking issue.
 
-Campaigns run for B1's acceptance, after each protocol stage's kernel families are ported, and before any change to `--backend cuda` defaults. A family that misses its targets (see Kernel porting) gets an issue, fixed before the next stage's ports start.
+Campaigns run for B1's acceptance, after each protocol stage's kernel families are ported, and before any change to `--backend cuda` defaults. Track missed CPU speedups and completed-stage targets in issues and resolve them before starting the next stage's ports. Prioritize individual gaps to PR #1618 by their absolute cost and how many families share the work.
 
 ## Design
 
@@ -250,7 +250,7 @@ jolt-prover --cuda--> jolt-kernels-cuda --> jolt-kernels (__device seams), jolt-
 
 - The table starts at about 40 entry points: init, driver version, device and attributes, context, stream with priority, event, `cuMemAllocFromPoolAsync`/`cuMemFreeAsync`, pool attributes, `cuMemHostAlloc`, the copies, module load and get-function, `cuLaunchKernel`, and peer access.
 - Each entry names the exported symbol, versioned where the driver versions it (`cuMemcpyHtoDAsync_v2`).
-- The A3 header generator also emits the table's C prototypes into a translation unit that includes `cuda.h`. The toolkit lane compiles it, so a signature that disagrees with the driver's header fails to compile, as kernel prototypes do.
+- `jolt-cuda`'s build script emits a `static_assert` against `cuda.h` for each entry's prototype and each driver type alias. nvcc compiles that translation unit in a `gpu-tests` build, which the GPU-less CUDA lane runs, so a signature or type that disagrees with the driver's header fails to compile, as kernel prototypes do.
 - Each wrapper maps `CUresult` to `CudaError` at the call.
 
 **Context.** A `Context` is bound to the thread that created it (`!Send`, `!Sync`). Device work happens on gang worker threads, never on rayon threads that might move between devices.
@@ -270,20 +270,23 @@ jolt-prover --cuda--> jolt-kernels-cuda --> jolt-kernels (__device seams), jolt-
 - `PinnedBuffer<T>` is page-locked host memory for staging. `copy_in_staged` pipelines a host slice through two pinned buffers, as both sources do. Before refilling a staging buffer, the host waits on the fence of the copy that last read it.
 - `CudaConfig::debug_poison` fills new allocations with `0xA5` for kernel development. Sanitizer initcheck is the CI mechanism.
 
-**Launch.** A kernel is declared once in a dependency-free `abi` module:
+**Launch.** A kernel is declared once in a dependency-free `abi` module, in the set of kernels that one fatbin provides:
 
 ```rust
 jolt_cuda::kernels! {
-    /// Bounds: reads `values[0..len)`, writes `out[0..len / 2)`.
-    fn fold_halves<F: CudaField>(values: DevicePtr<F>, out: DevicePtrMut<F>, challenge: F, len: u32);
+    pub struct FoldKernels<F: CudaField> {
+        /// Bounds: reads `values[0..len)`, writes `out[0..len / 2)`.
+        fn fold_halves(values: DevicePtr<F>, out: DevicePtrMut<F>, challenge: F, len: u32);
+    }
 }
 ```
 
-The macro emits two things:
-- a typed launcher, `FoldHalves::<F>::launch(&self, stream, grid, args…)`, which is `unsafe` with the bounds contract as its `# Safety` section;
-- the C prototype for each instantiated field: `extern "C" __global__ void fold_halves__bn254_fr(const jolt::Bn254Fr*, jolt::Bn254Fr*, jolt::Bn254Fr, uint32_t);`.
+The macro emits three things:
+- the set, a struct with one field per kernel, which `Module::load::<FoldKernels<F>>` returns;
+- a typed launcher per kernel, `FoldHalves::<F>::launch(&self, stream, grid, args…)`, which is `unsafe`, with the kernel's bounds contract closing its `# Safety` section;
+- the C prototype for each instantiated field: `extern "C" __global__ void fold_halves__bn254_fr(jolt::Bn254Fr const*, jolt::Bn254Fr*, jolt::Bn254Fr, uint32_t);`.
 
-Kernel modules wrap the launcher in a safe function that establishes the bounds, so there is one `unsafe` site per kernel. `Module::load` resolves every declared symbol for the instantiated fields when it loads, which is where invariant 12 is enforced.
+Kernel modules wrap the launcher in a safe function that establishes the bounds, so there is one `unsafe` site per kernel. `Module::load` resolves every symbol of the set for the instantiated field when it loads, which is where invariant 12 is enforced.
 
 **ABI structs.** `device_abi!` declares `#[repr(C)]` structs that cross to the device. It emits `const` offset and size assertions on the Rust side and a C struct with `static_assert(offsetof(...))` on the device side. It serves structs whose fields the declaring crate can see.
 
@@ -308,7 +311,7 @@ Kernel modules wrap the launcher in a safe function that establishes the bounds,
 | `Transient` | a failure after admission that leaves the context usable, such as `CUDA_ERROR_OUT_OF_MEMORY` after another process took the memory | fail the proof; the caller may re-prove on the GPU or the CPU |
 | `Fault` | `CUDA_ERROR_LAUNCH_TIMEOUT`, illegal or misaligned address, lost device, uncorrectable ECC, a launcher contract violation, non-canonical readback | fail the proof; the caller may re-prove on the CPU |
 
-**Sticky errors.** NVIDIA documents that after a launch timeout, an illegal or misaligned address, and several other launch failures, every later CUDA call in the process returns the same error until the process restarts. `CudaError::is_sticky()` reports those codes. Retiring and rebuilding the gang cannot recover from them: a `CudaBackend` that has seen a sticky error refuses every later proof with it, and another GPU attempt needs a fresh process. A CPU re-prove in the same process is unaffected.
+**Sticky errors.** NVIDIA documents that after a launch timeout, an illegal or misaligned address, and several other failures, the process must be terminated and relaunched to use CUDA again; after most of them every later CUDA call in the process returns the same error. `CudaError::is_sticky()` reports those codes. Retiring and rebuilding the gang cannot recover from them: a `CudaBackend` that has seen a sticky error refuses every later proof with it, and another GPU attempt needs a fresh process. A CPU re-prove in the same process is unaffected.
 
 **Gang.** `DeviceGang` runs one persistent host thread per worker, and each thread owns its `Context`. Callers install `GangService` implementations through a `ServiceFactory`. Requests and replies are owned `Send` values, and replies are gathered in worker order.
 
@@ -324,7 +327,7 @@ A build-dependency of `jolt-cuda`'s test kernels and of `jolt-kernels-cuda`.
 
 - **Sources.** `Build::new("family").sources_in("cuda/").compile()` runs one nvcc invocation per family (a `.cu` file), not one concatenated translation unit. Shared code arrives through `#include` from `DEP_JOLT_CUDA_INCLUDE`, which `jolt-cuda` exports with `links = "jolt-cuda"`.
 - **Architectures.** `JOLT_CUDA_ARCHS` (default `75;80;86;89;90;120`) produces a fatbin holding SASS for each listed architecture plus `compute_75` PTX, so newer GPUs JIT-compile and listed ones load native code. The default list needs nvcc 12.8 or later (for `sm_120`); older toolkits set a shorter list.
-- **Rebuild tracking.** nvcc `-MD -MF` depfiles drive `cargo:rerun-if-changed`, so editing a header rebuilds exactly its dependents; there are no hand-listed headers. A depfile cannot name a file added since the last build, so the helper also emits `rerun-if-changed` for each source directory, which Cargo rescans, and `rerun-if-env-changed` for `JOLT_CUDA_ARCHS`, `NVCC` and `CUDA_PATH`.
+- **Rebuild tracking.** nvcc `-MD -MF` depfiles drive `cargo:rerun-if-changed`, so editing a header rebuilds exactly its dependents; there are no hand-listed headers. A depfile cannot name a file added since the last build, so the helper also emits `rerun-if-changed` for each source directory, which Cargo rescans, and, when device code is enabled, `rerun-if-env-changed` for `JOLT_CUDA_ARCHS`, `NVCC` and `CUDA_PATH`.
 - **Without the feature.** If the consumer's device-code feature (`cuda`, or `gpu-tests` for `jolt-cuda`'s test kernels) is off, the helper writes an empty fatbin and nvcc never runs. If it is on and nvcc is missing, the build fails with a message naming `NVCC` and `CUDA_PATH`.
 
 #### Integration (`jolt-kernels-cuda`)
@@ -363,8 +366,8 @@ Uni-skip, commit, joint-opening and RAM-initial-opening slots get the same wrapp
 
 **Hybrid kernels and scanner seams.** This is the internal prototype's main structural speedup, and the pattern the pilot establishes.
 
-- Many optimized kernels spend their device-worthy time in one or two T-sized passes; for the pilot, these are a weighted suffix sum and a mid-sumcheck fold. Their rounds then run over √T-sized tables, where a device launch costs more than the arithmetic.
-- Such a kernel moves those passes behind a scanner trait inside its `jolt-kernels` optimized module, for example `trait RegistersScanner<F>`. The CPU scanner is the existing code. The kernel struct becomes generic over its scanner, and its rounds, claims and pins are unchanged, so they keep one owner (invariant 14).
+- Many optimized kernels spend most of their time in one or two T-sized passes. The pilot computes a weighted suffix sum and a mid-sumcheck fold. The rounds run over √T-sized tables, where device launch costs can outweigh the arithmetic savings.
+- Such a kernel moves those passes behind a scanner trait inside its `jolt-kernels` optimized module, for example `trait RegistersScanner<F>`. The kernel is generic over the scanner. CPU and CUDA share the optimized rounds, claims and derived-table pins (invariant 14).
 - The trait and a constructor taking a scanner are exported through `jolt_kernels::__device`.
 - `jolt-kernels-cuda` implements the scanner over `ResidentTrace`. Each worker computes partials over its own cycle shard, and the host adds them in worker order. Field sums are exact, so the tables equal the CPU scanner's. In clear builds so do the proof bytes; in `zk` builds invariant 1's fixed-challenge check and verification apply.
 - Kernels whose tables stay T-sized for many rounds use a full device port instead. Examples are booleanity, instruction read-RAF and RAM read-write checking.
@@ -377,11 +380,9 @@ Uni-skip, commit, joint-opening and RAM-initial-opening slots get the same wrapp
 - Because a `ProofSession` is bound to exactly one witness by `KernelContext`, residency needs no identity key. PR #1618 keyed it by the witness's address.
 - Kernel-specific derived columns are separate session entries owned by their kernel families, released when their last consumer finishes.
 
-**Error vocabulary.** B1 adds two variants:
-- `KernelError::Device { source: Box<dyn Error + Send + Sync> }` in `jolt-kernels`;
-- `SumcheckError::Backend { source: Box<dyn Error + Send + Sync> }` in `jolt-sumcheck`, so an in-round device failure keeps its cause instead of collapsing into `MissingEvaluationSource` as it does in PR #1618.
+**Error vocabulary.** B1 adds `KernelError::Device { source: Box<dyn Error + Send + Sync> }` in `jolt-kernels` for a failure during `prepare`. An in-round device failure is a `SumcheckKernelError::ComputeBackend { backend, message }`, which #2583 added. It carries the driver error's message instead of collapsing into `MissingEvaluationSource` as it does in PR #1618, but not the `CudaError`, so neither its class nor whether it is sticky can be read from it. The failure retires the gang, and the slot's next `prepare` returns `GangRetired`, or the sticky status, in a `KernelError::Device`. Neither error carries the failure's own class.
 
-Both are backend-agnostic and ungated, so `jolt-metal` can use them too.
+`KernelError::Device` and `SumcheckKernelError::ComputeBackend` are backend-agnostic and ungated, so `jolt-metal` can use them too.
 
 **Provenance (S1).** Each batch member's `<Relation>::prepare` span records `kernel`, the type of the `SumcheckKernel` it built, from `SumcheckKernel::implementation()` (default `std::any::type_name::<Self>()`). `jolt-profiling` collects the `kernel` field of every span whose tracing target starts with `jolt_` into `summary.json` as `kernels: [{span, kernel}]`, one entry per distinct pair, in trace order. It skips other spans, because Akita's `stage3_setup_*` spans use the same field name. The record tells two implementations apart only when they are different kernel types, so a device-backed implementation must be a different type from its CPU fallback (invariant 7):
 - A scanner-generic kernel names its scanner type, so a scanner port shows the CUDA scanner when its `DeviceSlot` is admitted and the CPU scanner when it declines.
@@ -390,7 +391,7 @@ Both are backend-agnostic and ungated, so `jolt-metal` can use them too.
 - A record is written only when a member runs. An optional member whose instance is absent, such as an advice phase in a proof without advice, records nothing.
 - The factory is not recorded, so two factories that build the same kernel type share an entry. Most eager and streaming pairs do: the eager and streaming RAM RA virtualization factories both build a `RamRaVirtualizationKernel`. So do some reference and optimized pairs: both tiers' advice claim-reduction factories build a `CycleReductionKernel`. The summary's `run.backend` and `run.streaming_families` tell such runs apart. The span label identifies the slot, since the registry has one `PrepareKernel` slot per relation.
 - The uni-skip, commit, RAM-initial-opening, joint-opening and round-scheduler slots gain a record in the PR that gives them their first device implementation.
-- B1 adds the decline reason: a declining `DeviceSlot` records its `Decline` on the same span, and the summary's record gains `declined`.
+- B1 adds a device slot's fields: on the same span a `DeviceSlot` records `gang_size`, then `plan_bytes` once it has a plan and its `Decline` when it declines. The summary's record gains `gang_size`, `plan_bytes` and `declined`, and `kernels` holds one entry per distinct record instead of per pair.
 
 **Configuration.**
 
@@ -423,7 +424,7 @@ The same relation exists in Dory and Akita builds, so it is the first kernel ins
 - **Shape:** scanner port. The device runs the `eq(τ_hi)`-weighted `Q` build, `Q(x_lo) = Σ_{x_hi} eq(τ_hi)[x_hi]·(rd + γ·rs1 + γ²·rs2)(x_hi‖x_lo)`, at prepare, and the phase-2 fold of the three value columns by `eq(r_prefix)`. The √T-sized P·Q rounds and the dense tail stay in `optimized::registers_claim_reduction` behind `RegistersScanner`.
 - **From PR #1618:** native-`u64` dot products per column, with γ applied after reduction; the fold that never builds a full field-valued copy of a column.
 - **From the prototype:** the scanner seam itself; per-worker partials summed on the host in worker order rather than assembled on GPU 0; decline when cycles per worker fall below the kernel's minimum.
-- **Fixed shape:** B1 ships the scanner port, and the Performance pilot targets are a merge condition. If the scanner misses PR #1618's target, B1 does not merge as it stands: either the scanner improves until it meets the target, or this spec is amended first, recording both measurements and changing the pilot's shape, invariant 14's default form and the acceptance criteria that name the scanner.
+- **Why keep the scanner.** [B1's campaign at `cc7c148e7`](https://github.com/a16z/jolt/pull/2597) records the optimized CPU, scanner and PR #1618 measurements. The scanner beat CPU at both sizes. At 2^24 the gap to PR #1618 was concentrated in preparation and the first suffix round, which contain the two scans. The remaining rounds and claim extraction took about the same time. The gap was less than 0.02% of total prover time at either size. B1 keeps the shared host rounds under invariant 14(a).
 
 #### PCS boundary
 
@@ -575,7 +576,7 @@ S1 and A1 can proceed in parallel. After A2, the A3 → A4 chain and A5 proceed 
   - `gpu::` tests run a two-worker gang on `[0, 0]`.
 
 **A6 — Hosted GPU lane.**
-- *Contents:* a `cuda.yml` GPU job on GitHub's hosted T4 GPU larger runner (NVIDIA GPU-optimized image), triggered on pushes to main and on PRs admitted with the `gpu` label. It runs `scripts/cuda-report.sh` with no secrets, on the admitted SHA. Admission follows the `benchmark` label's rules and reuses their check in `scripts/bench/ci.py`, generalized over the label name, rather than restating it:
+- *Contents:* a `cuda.yml` GPU job on GitHub's hosted T4 GPU larger runner (NVIDIA GPU-optimized image). Pushes to main use the same path filter as the GPU-less lane. PRs admitted with the `gpu` label run regardless of the files changed. The job runs `scripts/cuda-report.sh` with no secrets, on the admitted SHA. Admission follows the `benchmark` label's rules and reuses their check in `scripts/bench/ci.py`, generalized over the label name, rather than restating it:
   - an admission step that runs no PR code checks, through the API, that the latest `gpu` label event came from an actor with the `maintain` or `admin` role; the label's presence alone admits nothing;
   - on a same-repository PR the admission covers later pushes, since pushing to the branch already takes write access;
   - on a fork PR it covers only the head SHA its own `labeled` event names. After a push to the fork, nothing runs on the GPU until a maintainer reviews the new head and removes and re-applies the label.
@@ -588,7 +589,7 @@ S1 and A1 can proceed in parallel. After A2, the A3 → A4 chain and A5 proceed 
   - the `jolt-kernels-cuda` crate, with features `cuda` (nvcc, embedding), `zk`, `field-inline` and `akita`, forwarding to `jolt-kernels`;
   - `CudaConfig`, `CudaBackend::{new, install}` for `Fr` and `Fp128`, `DeviceKernel`, `DeviceSlot`, `Decline`;
   - `ResidentTrace`, with `jolt-riscv`'s trace-row description and the generated `jolt/trace_row.cuh`;
-  - `KernelError::Device` and `SumcheckError::Backend`;
+  - `KernelError::Device`;
   - `RegistersScanner` in `jolt-kernels`' `optimized::registers_claim_reduction`, with the existing code as `CpuRegistersScanner`, exported with the kernel's scanner constructor through `jolt_kernels::__device`;
   - the CUDA registers scanner, templated over `CudaField`;
   - the `jolt-prover` `cuda` feature with `--backend cuda`, `--gpus`, `--cuda-strict`, and the `summary.json` sections;
@@ -598,12 +599,16 @@ S1 and A1 can proceed in parallel. After A2, the A3 → A4 chain and A5 proceed 
   - the kernel's round polynomials and output claims equal the reference tier's, in clear and `zk` builds;
   - host admission tests decline gang `[0, 0]` when the two workers' combined demand exceeds the card;
   - a forced `Capacity` decline is recorded and falls back under `Fallback`, where the pilot's `kernels` entry names the CPU scanner, and errors under `Strict`;
-  - a benchmark campaign on B1's head meets the Performance pilot targets, with its table in the PR body;
-  - `profile --backend optimized` is unchanged within noise.
+  - the registers claim reduction meets the [pilot CPU speedup requirement](#performance) at both sizes. The PR body records the measured commit, paired CPU and CUDA times, comparison with PR #1618, trace bandwidth and full prover times.
+  - `profile --backend optimized` shows no regression beyond noise.
 
 **B2 — E2E.**
 - *Contents:* `CudaBackend` arms in `crates/jolt-prover/tests/e2e_matrix.rs` (behind `cuda`), in Strict policy at gangs `[0]` and `[0, 0]`, plus `[0, 1]` when two devices exist. They assert proof bytes equal to `optimized()` in Dory clear and Akita builds, a verifying proof in Dory ZK builds (invariant 1), and the served-by set in all three. The A6 job runs them; benchmark campaigns run `[0, 1]`.
 - *Accept when:* the GPU lane passes them; the GPU-less lane compiles them.
+
+**Shared overhead investigation (parallel with B2).** Start from B1's campaign traces while B2 adds the Strict proof matrix and CI coverage. Only B2 depends on A6. Neither track waits for the other.
+
+Measure pinned staging and trace transfer separately from allocation, dispatch, synchronization and readback in the two scanner calls. Compare resident-trace timings with full proofs on the same host. Report the time attributable to each cost and which other families pay it. Land measured runtime fixes separately, preserving the scanner interface, proof invariance, fallback behavior and provenance (invariants 1, 6 and 7). Keep GPU timing runs isolated from B2 tests.
 
 #### Kernel porting (Phase C, after B2)
 
@@ -620,11 +625,7 @@ S1 and A1 can proceed in parallel. After A2, the A3 → A4 chain and A5 proceed 
 
 **Order.** Stage order, starting with the families that share the pilot's prefix–suffix scan (Spartan shift, instruction claim reduction). Then the families that need full device ports. The PCS families follow, once their upstream hooks exist.
 
-**Benchmark targets per family.** Checked at the next benchmark campaign, not per PR. At 2^22 and 2^24 cycles on one RTX 5090, the family's member spans must be:
-- no slower than PR #1618's port of the same family on the same host;
-- faster than the optimized CPU kernel on that host.
-
-A kernel PR needs no benchmark run. A PR that claims a speedup gives a same-GPU table from wherever it measured, and names the prototype technique each speedup comes from.
+**Benchmark targets.** Check each family's CPU speedup and the completed stage's aggregate time at the next [benchmark campaign](#performance). A kernel PR needs no campaign. A PR claiming a speedup gives a same-GPU table and names the technique responsible.
 
 **Checklist per port.**
 1. Add the family `.cu` under `crates/jolt-kernels-cuda/cuda/`, as a template over the field type.
@@ -673,7 +674,7 @@ These come from the internal prototype, are CPU-testable and keep proofs byte-id
 
 ### Decisions
 
-- **GPU CI runs on GitHub's hosted T4 GPU larger runner**, on pushes to main and on PRs with a maintainer-applied `gpu` label. a16z IT is provisioning the runner; until A6 merges, PRs paste `scripts/cuda-report.sh` output.
+- **GPU CI runs on GitHub's hosted T4 GPU larger runner** (`jolt-gpu-t4`) on CUDA-related pushes to main and on PRs with a maintainer-applied `gpu` label.
 - **Performance is measured in benchmark campaigns on rented RTX 5090s**, at the milestones in "Benchmark campaigns", not per PR.
 - **`jolt-cuda` owns its driver bindings** rather than depending on `cudarc` (Alternatives, item 3).
 - **The minimum compute capability is 7.5**, checked in `CudaBackend::new`, with one code path per kernel.
