@@ -89,6 +89,7 @@ fn main() {
             &memory_config,
             None,
         )
+        .unwrap_or_else(|error| panic!("{error}"))
     };
 
     let endcode = emulator.run_test(args.trace.unwrap_or(false), args.disassemble);

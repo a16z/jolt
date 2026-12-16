@@ -104,7 +104,8 @@ pub fn trace(
         trusted_advice,
         memory_config,
         advice_tape,
-    );
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
     // The returned iterator must observe the pristine pre-execution state:
     // the streaming-commitment prover re-executes the program from it.
     let lazy_trace_iter = LazyTraceIterator::new(CheckpointingTracer::new(emulator.clone()));
@@ -212,7 +213,8 @@ pub fn execute(
         trusted_advice,
         memory_config,
         advice_tape,
-    );
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
     while emulator.get_cpu().halted().is_none() && !emulator.get_cpu().has_stalled() {
         let rows = emulator.get_cpu().trace_len;
         emulator.tick(None);
@@ -277,7 +279,7 @@ pub fn trace_lazy(
     memory_config: &MemoryConfig,
     advice_tape: Option<AdviceTape>,
 ) -> LazyTraceIterator {
-    LazyTraceIterator::new(CheckpointingTracer::new(create_emulator(
+    let emulator = create_emulator(
         elf_contents,
         elf_path,
         inputs,
@@ -285,7 +287,9 @@ pub fn trace_lazy(
         trusted_advice,
         memory_config,
         advice_tape,
-    )))
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    LazyTraceIterator::new(CheckpointingTracer::new(emulator))
 }
 
 #[tracing::instrument(skip_all)]
@@ -362,6 +366,7 @@ fn setup_emulator(
         memory_config,
         None,
     )
+    .unwrap_or_else(|error| panic!("{error}"))
 }
 
 #[tracing::instrument(skip_all)]
@@ -370,6 +375,9 @@ fn setup_emulator(
 ///
 /// Public seam for drivers that need to tick the emulator themselves
 /// (mode-equivalence gates, two-pass parallel tracing).
+///
+/// Returns [`TraceError::MemoryLayout`] when the I/O does not fit the layout,
+/// and the errors of [`Emulator::protect_code`].
 pub fn create_emulator(
     elf_contents: &[u8],
     elf_path: Option<&PathBuf>,
@@ -378,7 +386,7 @@ pub fn create_emulator(
     trusted_advice: &[u8],
     memory_config: &MemoryConfig,
     advice_tape: Option<AdviceTape>,
-) -> Emulator {
+) -> Result<Emulator, TraceError> {
     let term = DefaultTerminal::default();
     let mut emulator = Emulator::new(Box::new(term));
     if let Some(tape) = advice_tape {
@@ -386,15 +394,14 @@ pub fn create_emulator(
     }
 
     let jolt_device =
-        JoltDevice::try_with_io(memory_config, inputs, trusted_advice, untrusted_advice)
-            .unwrap_or_else(|error| panic!("{error}"));
+        JoltDevice::try_with_io(memory_config, inputs, trusted_advice, untrusted_advice)?;
     emulator.get_mut_cpu().get_mut_mmu().jolt_device = Some(jolt_device);
     if let Some(elf_path) = elf_path {
         emulator.set_elf_path(elf_path);
     }
     emulator.setup_program(elf_contents);
-    emulator.protect_code(elf_contents);
-    emulator
+    emulator.protect_code(elf_contents)?;
+    Ok(emulator)
 }
 
 pub trait LazyTracer {
