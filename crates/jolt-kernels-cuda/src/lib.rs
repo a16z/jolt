@@ -14,9 +14,11 @@ mod input;
 mod instruction;
 #[cfg(not(feature = "field-inline"))]
 mod outer;
+mod output;
 mod prefix;
 #[cfg(not(feature = "field-inline"))]
 mod product;
+mod ram;
 mod registers;
 mod resident;
 mod rounds;
@@ -47,6 +49,7 @@ use input::Input;
 use instruction::Instruction;
 #[cfg(not(feature = "field-inline"))]
 use outer::CudaOuter;
+use output::Output;
 #[cfg(not(feature = "field-inline"))]
 use product::CudaProduct;
 use registers::Registers;
@@ -134,6 +137,7 @@ impl CudaBackend {
         &self,
         mut backend: JoltBackend<Scalar, PCS>,
     ) -> JoltBackend<Scalar, PCS> {
+        backend.ram_output_check = self.slot(Output, backend.ram_output_check);
         backend.instruction_input = self.slot(Input, backend.instruction_input);
         backend.instruction_claim_reduction =
             self.slot(Instruction, backend.instruction_claim_reduction);

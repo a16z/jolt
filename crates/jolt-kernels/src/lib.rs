@@ -85,8 +85,8 @@ pub mod __device {
         InstructionInputScan, InstructionInputScanner, InstructionInputTables,
         StreamingInstructionInput,
     };
-    #[cfg(not(feature = "field-inline"))]
     pub use crate::optimized::prefix_product::SpartanRound;
+    pub use crate::optimized::ram_output_check::{RamOutputColumns, RamOutputScanner};
     pub use crate::optimized::registers_claim_reduction::{
         CpuRegistersScanner, OptimizedRegistersClaimReduction,
     };

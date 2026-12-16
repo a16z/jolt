@@ -111,3 +111,17 @@ kernels! {
         fn product_fold(rows: DevicePtr<u8>, live: u64, next_noop: u32, eq: DevicePtr<F>, width: u32, radix: F, out: DevicePtrMut<F>);
     }
 }
+
+kernels! {
+    pub struct OutputKernels<F: CudaField> {
+        /// Read `addresses` final words and write two entries per address.
+        /// Public IO has `io_len` entries starting at `io_start`.
+        fn output_tables(values: DevicePtr<F>, addresses: u32, mask_start: u32, mask_end: u32, io: DevicePtr<F>, io_start: u32, io_len: u32, tables: DevicePtrMut<F>);
+        /// Read four entries per pair, or eight if binding into a separate
+        /// four-entry destination. The inner and outer offsets address
+        /// 2^log_width and pairs/2^log_width weights. Emit three partials per block.
+        fn output_round(tables: DevicePtr<F>, pairs: u32, bind: u32, r: F, bound: DevicePtrMut<F>, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, out: DevicePtrMut<F>);
+        /// One block of full warps per endpoint reads `blocks` partials.
+        fn output_reduce(partials: DevicePtr<F>, blocks: u32, out: DevicePtrMut<F>);
+    }
+}

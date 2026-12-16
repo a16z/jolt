@@ -1,10 +1,11 @@
 # CUDA prover kernels
 
 The CUDA backend starts from the optimized prover, including any streaming
-selection. It accelerates stage 1 Spartan outer and stage 2 Spartan product on the ordinary RV64
-profile. Both profiles accelerate stage 2 instruction claim reduction,
-stage 3 Spartan shift, stage 3 registers claim reduction and stage 3 instruction input. Dory uses BN254 Fr and Akita uses Fp128. Commitment
-and opening run on the host.
+selection. It accelerates stage 1 Spartan outer and stage 2 Spartan product on
+the ordinary RV64 profile. Both profiles accelerate instruction claim
+reduction and RAM output check in stage 2, plus Spartan shift, registers
+claim reduction and instruction input in stage 3. Dory uses BN254 Fr and
+Akita uses Fp128. Commitment and opening run on the host.
 
 Each Spartan family admits its uni-skip front and remainder together. The
 scanner evaluates the extension nodes, builds the two factor columns, and
@@ -13,11 +14,17 @@ returns the remaining tables in cycle order. The optimized host kernel
 runs the remaining folds, owns the round polynomials and checks derived
 values. The field-inline profile keeps both families on the CPU.
 
-When the GPU serves both stage 2 families, the instruction prefix fold also
-computes the five product flags. The product scanner uses the folded rows
-to recover all ten shared openings at the batch challenge point. If the
-instruction slot declines, the product scanner runs that fold itself and
-publishes the openings for the host instruction kernel.
+When the GPU serves instruction claim reduction and Spartan product, the
+instruction prefix fold also computes the five product flags. The product
+scanner uses the folded rows to recover all ten shared openings at the
+batch challenge point. If the instruction slot declines, the product
+scanner runs that fold itself and publishes the openings for the host
+instruction kernel.
+
+RAM output check builds the mask and the difference between final and
+public memory on worker zero. It reuses the final image from RAM read/write
+when available and needs no trace upload. The optimized host kernel takes
+over at 128 address pairs.
 
 Instruction input reads resident rows in round zero and builds ten bound
 columns on the device in the first bind. Each later scan binds the columns

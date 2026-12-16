@@ -15,6 +15,8 @@ use jolt_witness::{RandomAccessRows, RowSource};
 use crate::abi::{ClaimReductionKernels, ShiftKernels};
 use crate::claim_reduction::{Reduction, Scan};
 use crate::input::{InputRequest, InputWorker};
+use crate::output::{OutputRequest, OutputWorker};
+use crate::ram::RamFinal;
 use crate::shift::Scan as ShiftScan;
 use crate::slot::{device_error, Plan, TraceUse};
 #[cfg(not(feature = "field-inline"))]
@@ -57,6 +59,8 @@ impl ServiceFactory for Factory {
             #[cfg(not(feature = "field-inline"))]
             spartan: SpartanWorker::load(context)?,
             input: InputWorker::load(context)?,
+            output: OutputWorker::load(context)?,
+            final_ram: RamFinal::default(),
             traces: HashMap::new(),
             staging: None,
         })
@@ -69,6 +73,8 @@ struct Worker {
     #[cfg(not(feature = "field-inline"))]
     spartan: SpartanWorker,
     input: InputWorker,
+    output: OutputWorker,
+    final_ram: RamFinal,
     traces: HashMap<u64, DeviceBuffer<u8>>,
     staging: Option<Staging>,
 }
@@ -83,6 +89,8 @@ enum Request {
     #[cfg(not(feature = "field-inline"))]
     Spartan(SpartanScan),
     Input(InputRequest),
+    Output(OutputRequest),
+    Idle,
     Release,
 }
 
@@ -105,6 +113,8 @@ impl GangService for Worker {
                 self.reductions
                     .scan(context, Self::rows(&self.traces, id)?, reduction, scan)?
             }
+            Request::Output(request) => self.output.scan(context, id, &self.final_ram, request)?,
+            Request::Idle => Vec::new(),
             Request::Input(scan) => {
                 self.input
                     .scan(context, id, Self::rows(&self.traces, id)?, scan)?
@@ -122,6 +132,8 @@ impl GangService for Worker {
                 #[cfg(not(feature = "field-inline"))]
                 self.spartan.release(id);
                 self.input.release(id);
+                self.output.release(id);
+                self.final_ram.release(id);
                 let _ = self.traces.remove(&id);
                 Vec::new()
             }
@@ -311,6 +323,21 @@ impl ResidentTrace {
         scans: impl Iterator<Item = InputRequest>,
     ) -> Result<Vec<Vec<Scalar>>, CudaError> {
         self.wave(scans.map(Request::Input))
+    }
+
+    pub fn output(&self, request: OutputRequest) -> Result<Vec<Scalar>, CudaError> {
+        self.first(Request::Output(request))
+    }
+
+    fn first(&self, request: Request) -> Result<Vec<Scalar>, CudaError> {
+        let requests = std::iter::once(request).chain((1..self.workers()).map(|_| Request::Idle));
+        self.wave(requests)?
+            .into_iter()
+            .next()
+            .ok_or(CudaError::Contract {
+                operation: "worker zero reply",
+                violation: Violation::MissingAllocation,
+            })
     }
 
     fn wave(&self, requests: impl Iterator<Item = Request>) -> Result<Vec<Vec<Scalar>>, CudaError> {
