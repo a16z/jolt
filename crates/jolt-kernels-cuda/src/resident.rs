@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use jolt_cuda::{
     Context, ContextOptions, CudaError, DeviceBuffer, DeviceGang, GangService, Lane,
@@ -16,7 +16,7 @@ use crate::abi::{ClaimReductionKernels, ShiftKernels};
 use crate::claim_reduction::{Reduction, Scan};
 use crate::input::{InputRequest, InputWorker};
 use crate::shift::Scan as ShiftScan;
-use crate::slot::{device_error, Plan};
+use crate::slot::{device_error, Plan, TraceUse};
 #[cfg(not(feature = "field-inline"))]
 use crate::spartan::{Scan as SpartanScan, SpartanWorker};
 use crate::Scalar;
@@ -225,7 +225,7 @@ impl Runtime {
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 pub(crate) struct ResidentTrace {
     pub cycles: usize,
-    trace_bytes: usize,
+    trace_bytes: OnceLock<usize>,
     id: u64,
     #[cfg_attr(feature = "allocative", allocative(skip))]
     runtime: Arc<Runtime>,
@@ -239,21 +239,29 @@ impl ResidentTrace {
         session: &mut ProofSession,
         plan: Plan,
     ) -> Result<Arc<Self>, KernelError<Scalar>> {
-        if let Some(trace) = session.state::<Arc<Self>>() {
+        let trace = if let Some(trace) = session.state::<Arc<Self>>() {
             if !Arc::ptr_eq(runtime, &trace.runtime) || trace.cycles != plan.rows.cycles() {
                 return Err(KernelError::InvariantViolation {
                     reason: "resident trace belongs to another gang or domain",
                 });
             }
-            return Ok(Arc::clone(trace));
+            Arc::clone(trace)
+        } else {
+            let trace = Arc::new(Self {
+                cycles: plan.rows.cycles(),
+                trace_bytes: OnceLock::new(),
+                id: runtime.next_id.fetch_add(1, Ordering::Relaxed),
+                runtime: Arc::clone(runtime),
+                transfers: Mutex::default(),
+            });
+            session.park(Arc::clone(&trace));
+            trace
+        };
+        // The first admitted slot may only need an address table. Keep
+        // its transfer tally but defer the row upload until a scan needs it.
+        if plan.trace == TraceUse::AddressOnly || trace.uploaded() {
+            return Ok(trace);
         }
-        let trace = Arc::new(Self {
-            cycles: plan.rows.cycles(),
-            trace_bytes: plan.rows.physical_cycles() * size_of::<JoltTraceRow>(),
-            id: runtime.next_id.fetch_add(1, Ordering::Relaxed),
-            runtime: Arc::clone(runtime),
-            transfers: Mutex::default(),
-        });
         let requests = plan.shards.into_iter().map(|shard| Request::Upload {
             rows: plan.rows.clone(),
             range: shard.range,
@@ -261,8 +269,14 @@ impl ResidentTrace {
         let _ = tracing::info_span!("ResidentTrace::upload")
             .in_scope(|| trace.wave(requests))
             .map_err(device_error)?;
-        session.park(Arc::clone(&trace));
+        let _ = trace
+            .trace_bytes
+            .set(plan.rows.physical_cycles() * size_of::<JoltTraceRow>());
         Ok(trace)
+    }
+
+    pub(crate) fn uploaded(&self) -> bool {
+        self.trace_bytes.get().is_some()
     }
 
     pub fn workers(&self) -> usize {
@@ -326,7 +340,7 @@ impl Drop for ResidentTrace {
             let h2d = tally.host_to_device;
             let d2h = tally.device_to_host;
             tracing::info!(
-                cuda_trace_bytes = self.trace_bytes,
+                cuda_trace_bytes = self.trace_bytes.get().copied().unwrap_or_default(),
                 h2d_count = h2d.count,
                 h2d_bytes = h2d.bytes,
                 h2d_ns = h2d.wall.as_nanos() as u64,
