@@ -9,7 +9,7 @@ use jolt_kernels::__device::{
 };
 use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
 use jolt_lookup_tables::{LookupTableKind, XLEN};
-use jolt_poly::TensorEqTable;
+use jolt_poly::{GruenSplitEqPolynomial, TensorEqTable};
 use jolt_verifier::stages::stage5::InstructionReadRaf;
 use jolt_witness::JoltWitnessPlane;
 
@@ -36,6 +36,7 @@ const _: () = assert!(CHUNK == 256 && Table::COUNT <= 64 && THREADS == 128);
 
 pub(crate) struct ReadRaf;
 
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 pub(crate) struct Layout {
     words: [u64; 128],
     count: usize,
@@ -96,14 +97,13 @@ impl DeviceKernel<Relation> for ReadRaf {
         let physical = cx.rows.physical_cycles();
         cx.trace_with(|i| {
             let live = physical.saturating_sub(i * local).min(local);
-            let address = (live + eq.max(CHUNK) + count * 3) * FIELD
+            let address = (eq.max(CHUNK * (DIGITS + 1)) + count * 3) * FIELD
                 + (2 * KEYS + 1 + 2 * live) * size_of::<u32>()
                 + 128 * size_of::<u64>();
-            let cycle = (CHUNK * (DIGITS + 1)
-                + RoundScratch::fields_for(log, workers, columns + 1)
+            let cycle = (RoundScratch::fields_for(log, workers, columns + 1)
                 + columns * (live.div_ceil(2) + live.div_ceil(4)))
                 * FIELD;
-            Lookup::bytes(live) + address.max(cycle)
+            Lookup::bytes(live) + address + cycle
         })
     }
 
@@ -131,14 +131,9 @@ impl DeviceKernel<Relation> for ReadRaf {
         let scanner = CudaReadRaf {
             trace,
             columns: dims.num_virtual_ra_polys() + 1,
-            count: layout.count,
+            layout,
         };
-        let requests = scanner.shards(point).map(|eq| ReadRafRequest::Start {
-            layout: Arc::clone(&layout),
-            eq,
-        });
-        let first = scanner.sum(requests, scanner.count).map_err(device_error)?;
-        scanner.prepare(inputs, live, present, ReadRafPhase(first))
+        scanner.prepare(inputs, live, present)
     }
 }
 
@@ -146,7 +141,7 @@ impl DeviceKernel<Relation> for ReadRaf {
 struct CudaReadRaf {
     trace: Arc<ResidentTrace>,
     columns: usize,
-    count: usize,
+    layout: Arc<Layout>,
 }
 
 pub(crate) struct EqShard {
@@ -158,6 +153,7 @@ pub(crate) enum ReadRafRequest {
     Start {
         layout: Arc<Layout>,
         eq: EqShard,
+        cycle: CyclePlan,
     },
     Phase {
         shift: usize,
@@ -165,9 +161,8 @@ pub(crate) enum ReadRafRequest {
     },
     Cycle {
         pairs: usize,
-        columns: usize,
-        plan: RoundPlan,
-        tables: Arc<[Scalar]>,
+        tables: Arc<[Device]>,
+        tail: Arc<[Scalar]>,
     },
     Bind {
         pairs: usize,
@@ -210,6 +205,30 @@ impl CudaReadRaf {
 }
 
 impl ReadRafScanner<Scalar> for CudaReadRaf {
+    fn start(
+        &self,
+        point: &[Scalar],
+        eq: &GruenSplitEqPolynomial<Scalar>,
+    ) -> Result<ReadRafPhase<Scalar>, KernelError<Scalar>> {
+        let workers = self.trace.workers();
+        let plans = RoundPlan::shards(eq, workers).map_err(device_error)?;
+        let requests = self
+            .shards(point)
+            .zip(plans)
+            .map(|(eq, plan)| ReadRafRequest::Start {
+                layout: Arc::clone(&self.layout),
+                eq,
+                cycle: CyclePlan {
+                    columns: self.columns,
+                    pairs: self.trace.cycles / (2 * workers),
+                    plan,
+                },
+            });
+        self.sum(requests, self.layout.count)
+            .map(ReadRafPhase)
+            .map_err(device_error)
+    }
+
     fn phase(
         &self,
         suffix_bits: usize,
@@ -224,7 +243,7 @@ impl ReadRafScanner<Scalar> for CudaReadRaf {
             shift: suffix_bits,
             weights: Arc::clone(&weights),
         });
-        self.sum(requests, self.count)
+        self.sum(requests, self.layout.count)
             .map(ReadRafPhase)
             .map_err(round_error)
     }
@@ -245,22 +264,19 @@ impl ReadRafScanner<Scalar> for CudaReadRaf {
                 combined,
                 tail,
                 digits,
-                eq,
             } => {
-                let tables: Arc<[Scalar]> = combined
+                let tables: Arc<[Device]> = combined
                     .iter()
                     .chain(digits.iter().flatten())
-                    .chain(tail)
                     .copied()
+                    .map(AbiType::to_device)
                     .collect();
-                RoundPlan::shards(eq, workers)
-                    .map_err(round_error)?
-                    .into_iter()
-                    .map(|plan| ReadRafRequest::Cycle {
+                let tail: Arc<[Scalar]> = tail.into();
+                (0..workers)
+                    .map(|_| ReadRafRequest::Cycle {
                         pairs: local,
-                        columns: count,
-                        plan,
                         tables: Arc::clone(&tables),
+                        tail: Arc::clone(&tail),
                     })
                     .collect()
             }
@@ -365,14 +381,23 @@ impl Bins {
     }
 }
 
+pub(crate) struct CyclePlan {
+    columns: usize,
+    pairs: usize,
+    plan: RoundPlan,
+}
+
 struct Address {
-    bins: Bins,
+    bins: Box<Bins>,
     rank: DeviceBuffer<u32>,
     order: DeviceBuffer<u32>,
     jobs: DeviceBuffer<u32>,
     layout: DeviceBuffer<u64>,
     weights: Buffer,
-    u: Buffer,
+    data: Buffer,
+    spare: Buffer,
+    scratch: RoundScratch,
+    columns: usize,
     log_width: u32,
     shift: usize,
 }
@@ -383,7 +408,19 @@ impl Address {
         live: usize,
         eq: EqShard,
         layout: &Layout,
+        cycle: CyclePlan,
     ) -> Result<Self, CudaError> {
+        let CyclePlan {
+            columns,
+            pairs,
+            plan,
+        } = cycle;
+        if !(2..=DIGITS + 1).contains(&columns)
+            || !DIGITS.is_multiple_of(columns - 1)
+            || live > pairs * 2
+        {
+            return Err(invalid());
+        }
         if eq.log_width >= 32
             || eq.values.len() < (1 << eq.log_width) + live.div_ceil(1 << eq.log_width)
         {
@@ -391,16 +428,26 @@ impl Address {
         }
         let mut words = DeviceBuffer::alloc(stream, layout.words.len())?;
         words.copy_in(stream, 0, &layout.words)?;
-        let mut values = eq.values;
-        values.resize(values.len().max(CHUNK), Scalar::zero());
+        let values = eq
+            .values
+            .into_iter()
+            .map(AbiType::to_device)
+            .collect::<Vec<_>>();
+        let mut weights = Buffer::alloc(stream, values.len().max(CHUNK * (DIGITS + 1)))?;
+        weights.copy_in(stream, 0, &values)?;
         Ok(Self {
-            bins: Bins::new(stream, layout.count)?,
+            bins: Box::new(Bins::new(stream, layout.count)?),
             rank: DeviceBuffer::alloc(stream, live)?,
             order: DeviceBuffer::alloc(stream, live)?,
             jobs: DeviceBuffer::alloc(stream, KEYS + 1)?,
             layout: words,
-            weights: upload(stream, &values)?,
-            u: Buffer::alloc(stream, live)?,
+            weights,
+            // Later stage 5 slots admit against free memory. Hold the cycle
+            // buffers now and use the larger one for address prefix weights.
+            columns,
+            data: Buffer::alloc(stream, columns * live.div_ceil(2))?,
+            spare: Buffer::alloc(stream, columns * live.div_ceil(4))?,
+            scratch: RoundScratch::with_terms(stream, plan, pairs, live.div_ceil(2), columns + 1)?,
             log_width: eq.log_width,
             shift: 120,
         })
@@ -420,7 +467,10 @@ impl Address {
         if n == 0 {
             return Ok(vec![Scalar::zero(); self.bins.out.len()]);
         }
-        if n as usize != self.u.len() || lookup.bits.len() != 2 * lookup.len() {
+        if n as usize > self.data.len()
+            || lookup.len() != self.rank.len()
+            || lookup.bits.len() != 2 * lookup.len()
+        {
             return Err(invalid());
         }
         let grid = Grid::new(n.div_ceil(THREADS), THREADS);
@@ -439,7 +489,7 @@ impl Address {
                 shift,
                 &self.weights,
                 self.log_width,
-                &mut self.u,
+                &mut self.data,
                 &mut self.rank,
                 &mut self.bins.hist,
             )?;
@@ -470,7 +520,7 @@ impl Address {
                 &self.bins.hist,
                 &self.jobs,
                 &self.order,
-                &self.u,
+                &self.data,
                 &self.layout,
                 &mut self.bins.sums,
             )?;
@@ -484,41 +534,13 @@ struct Cycle {
     live: usize,
     dense: bool,
     tables: Buffer,
-    tail: Vec<Scalar>,
+    tail: Arc<[Scalar]>,
     data: Buffer,
     spare: Buffer,
     scratch: RoundScratch,
 }
 
 impl Cycle {
-    fn new(
-        stream: Stream<'_>,
-        live: usize,
-        columns: usize,
-        pairs: usize,
-        tables: &[Scalar],
-        plan: RoundPlan,
-    ) -> Result<Self, CudaError> {
-        if !(2..=DIGITS + 1).contains(&columns)
-            || !DIGITS.is_multiple_of(columns - 1)
-            || tables.len() != (DIGITS + 1) * CHUNK + columns
-            || live > pairs * 2
-        {
-            return Err(invalid());
-        }
-        let (tables, tail) = tables.split_at((DIGITS + 1) * CHUNK);
-        Ok(Self {
-            columns,
-            live,
-            dense: false,
-            tables: upload(stream, tables)?,
-            tail: tail.to_vec(),
-            data: Buffer::alloc(stream, columns * live.div_ceil(2))?,
-            spare: Buffer::alloc(stream, columns * live.div_ceil(4))?,
-            scratch: RoundScratch::with_terms(stream, plan, pairs, live.div_ceil(2), columns + 1)?,
-        })
-    }
-
     #[expect(
         unsafe_code,
         reason = "typed cycle reductions over decreasing disjoint columns"
@@ -626,8 +648,8 @@ impl ReadRafWorker {
         let stream = context.stream(Lane::Compute);
         let kernels = &self.kernels;
         match request {
-            ReadRafRequest::Start { layout, eq } => {
-                let mut scan = Address::new(stream, lookup.len(), eq, &layout)?;
+            ReadRafRequest::Start { layout, eq, cycle } => {
+                let mut scan = Address::new(stream, lookup.len(), eq, &layout, cycle)?;
                 let values = scan.scan(kernels, stream, lookup)?;
                 let _ = self.states.insert(id, State::Address(scan));
                 Ok(values)
@@ -645,17 +667,29 @@ impl ReadRafWorker {
             }
             ReadRafRequest::Cycle {
                 pairs,
-                columns,
-                plan,
                 tables,
+                tail,
             } => {
-                if !matches!(
-                    self.states.remove(&id),
-                    Some(State::Address(Address { shift: 0, .. }))
-                ) {
+                let Some(State::Address(mut scan)) = self.states.remove(&id) else {
+                    return Err(invalid());
+                };
+                if scan.shift != 0
+                    || tables.len() != CHUNK * (DIGITS + 1)
+                    || tail.len() != scan.columns
+                {
                     return Err(invalid());
                 }
-                let mut cycle = Cycle::new(stream, lookup.len(), columns, pairs, &tables, plan)?;
+                scan.weights.copy_in(stream, 0, &tables)?;
+                let mut cycle = Cycle {
+                    live: lookup.len(),
+                    columns: scan.columns,
+                    dense: false,
+                    tail,
+                    tables: scan.weights,
+                    data: scan.data,
+                    spare: scan.spare,
+                    scratch: scan.scratch,
+                };
                 let values = cycle.sample(kernels, stream, lookup, pairs, None)?;
                 let _ = self.states.insert(id, State::Cycle(cycle));
                 Ok(values)

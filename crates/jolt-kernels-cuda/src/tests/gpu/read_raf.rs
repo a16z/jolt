@@ -33,6 +33,12 @@ fn read_raf_matches_reference_across_partial_and_empty_shards() {
             Kind::AND,
             Kind::XOR,
             Kind::SLTU,
+            Kind::VirtualXORROTW7,
+            Kind::VirtualXORROT63,
+            Kind::VirtualROTRIW,
+            Kind::VirtualPext,
+            Kind::VirtualSRAI,
+            Kind::VirtualSRLIW,
             Kind::NoOp,
         ]
         .into_iter()

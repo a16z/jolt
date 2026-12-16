@@ -18,7 +18,6 @@ pub enum ReadRafCycle<'a, F: JoltField> {
         combined: &'a [F],
         tail: &'a [F],
         digits: &'a [Vec<F>],
-        eq: &'a GruenSplitEqPolynomial<F>,
     },
     Bind(F),
 }
@@ -31,6 +30,11 @@ pub enum ReadRafStep<F> {
 }
 
 pub trait ReadRafScanner<F: JoltField>: MaybeAllocative + Send + Sized + 'static {
+    fn start(
+        &self,
+        point: &[F],
+        eq: &GruenSplitEqPolynomial<F>,
+    ) -> Result<ReadRafPhase<F>, KernelError<F>>;
     fn phase(
         &self,
         suffix_bits: usize,
@@ -48,7 +52,6 @@ pub trait ReadRafScanner<F: JoltField>: MaybeAllocative + Send + Sized + 'static
         inputs: ProverInputs<'_, F, InstructionReadRaf<F>>,
         live: usize,
         present: u64,
-        first: ReadRafPhase<F>,
     ) -> Result<Box<dyn SumcheckKernel<F, Relation = InstructionReadRaf<F>>>, KernelError<F>> {
         let dimensions = inputs.relation.dimensions();
         OptimizedInstructionReadRafKernel::<F>::check_geometry(dimensions)?;
@@ -72,6 +75,8 @@ pub trait ReadRafScanner<F: JoltField>: MaybeAllocative + Send + Sized + 'static
             Arc::new(Vec::new().into()),
             present,
         )?;
+        let eq = GruenSplitEqPolynomial::new(point, BindingOrder::LowToHigh);
+        let first = self.start(point, &eq)?;
         let padding = EqPolynomial::suffix_sum(point, live);
         inner.install_phase(
             0,
@@ -87,7 +92,7 @@ pub trait ReadRafScanner<F: JoltField>: MaybeAllocative + Send + Sized + 'static
             present,
             live,
             started: false,
-            state: State::Address { padding },
+            state: State::Address { padding, eq },
         }))
     }
 }
@@ -130,6 +135,7 @@ impl<F: JoltField> ReadRafPhase<F> {
 enum State<F: JoltField> {
     Address {
         padding: F,
+        eq: GruenSplitEqPolynomial<F>,
     },
     Device {
         combined: Vec<F>,
@@ -153,7 +159,7 @@ impl<F: JoltField, S: ReadRafScanner<F>> ScannedReadRaf<F, S> {
     fn bind(&mut self, r: F) -> Result<(), SumcheckKernelError<F>> {
         let h = &mut self.inner;
         let round = h.progress.bound();
-        if let State::Address { padding } = &mut self.state {
+        if let State::Address { padding, .. } = &mut self.state {
             if h.bind_address(r) {
                 let phase = round / CHUNK_LEN + 1;
                 if phase < h.phases() {
@@ -168,7 +174,10 @@ impl<F: JoltField, S: ReadRafScanner<F>> ScannedReadRaf<F, S> {
                         })?;
                     h.install_phase(phase, sums);
                 } else {
-                    let eq = GruenSplitEqPolynomial::new(&h.r_reduction, BindingOrder::LowToHigh);
+                    let State::Address { eq, .. } = std::mem::replace(&mut self.state, State::Host)
+                    else {
+                        return Err(eq_round_error(round).into());
+                    };
                     let combined = h.combined_table();
                     let mut tail = vec![combined[0]];
                     for digits in h
@@ -231,7 +240,6 @@ impl<F: JoltField, S: ReadRafScanner<F>> ProveRounds<F, SumcheckKernelError<F>>
                         combined,
                         tail,
                         digits: &h.v_tables,
-                        eq,
                     }
                 };
                 match self.scanner.cycle(step, pairs)? {
