@@ -50,6 +50,7 @@ impl ServiceFactory for Factory {
         Ok(Worker {
             registers: RegistersKernels::load(context)?,
             traces: HashMap::new(),
+            staging: None,
         })
     }
 }
@@ -57,6 +58,7 @@ impl ServiceFactory for Factory {
 struct Worker {
     registers: RegistersKernels<Scalar>,
     traces: HashMap<u64, DeviceBuffer<u8>>,
+    staging: Option<Staging>,
 }
 
 enum Request {
@@ -79,7 +81,8 @@ impl GangService for Worker {
     ) -> Result<Self::Reply, CudaError> {
         let result = match request {
             Request::Upload { rows, range } => {
-                let _ = self.traces.insert(id, Self::upload(context, rows, range)?);
+                let buffer = self.upload(context, rows, range)?;
+                let _ = self.traces.insert(id, buffer);
                 Vec::new()
             }
             Request::Registers(scan) => {
@@ -100,6 +103,7 @@ impl GangService for Worker {
 
 impl Worker {
     fn upload(
+        &mut self,
         context: &Context,
         rows: RandomAccessRows,
         range: Range<usize>,
@@ -107,8 +111,12 @@ impl Worker {
         let stream = context.stream(Lane::Transfer);
         let bytes = range.len() * size_of::<JoltTraceRow>();
         let mut buffer = DeviceBuffer::alloc(stream, bytes)?;
-        if let Some(stage) = NonZeroUsize::new(bytes.min(4 << 20)) {
-            let mut staging = Staging::new(context, stage)?;
+        const STAGE_BYTES: usize = 4 << 20;
+        if let Some(stage) = NonZeroUsize::new(bytes.min(STAGE_BYTES)) {
+            let mut staging = match self.staging.take() {
+                Some(staging) => staging,
+                None => Staging::new(context, stage)?,
+            };
             let mut copied = Ok(0);
             let count = range.len();
             rows.visit_chunks(range, count, &mut |chunk, _, _| {
@@ -133,6 +141,11 @@ impl Worker {
                     operation: "trace upload",
                     violation: Violation::LengthMismatch { from, to: bytes },
                 });
+            }
+            // Each worker handles one request at a time. Only cache full-sized
+            // halves so a small first proof cannot throttle later uploads.
+            if stage.get() == STAGE_BYTES {
+                self.staging = Some(staging);
             }
         }
         buffer.hand_to(Lane::Compute)?;

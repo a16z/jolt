@@ -6,6 +6,11 @@ two trace scans on the GPU. The CPU kernel still owns the rounds, output
 claims and derived-table checks. Dory uses BN254 Fr and Akita uses Fp128.
 The commitment and opening paths run on the host.
 
+The first admitted slot that needs trace rows uploads them once per
+proof. Each CUDA worker can reuse two 4 MiB pinned buffers across proofs.
+The worker overwrites the bytes it will send before each transfer. The
+device rows still belong to a single proof.
+
 ## Build and run
 
 Use Linux, a CUDA driver supporting stream-ordered memory pools, and a GPU
@@ -73,8 +78,9 @@ The report checks the capture interval, kernel sequence and transfer
 bytes. Active H2D bandwidth counts only time the GPU spent copying trace
 chunks. The upload span also includes allocation, host staging and waits.
 Host and GPU intervals overlap. In particular, a readback call can spend
-most of its time waiting for the preceding kernel. Use uninstrumented
-campaign runs for acceptance timings.
+most of its time waiting for the preceding kernel. The driver table covers
+the whole process, including pinned buffers freed at worker shutdown.
+Use uninstrumented campaign runs for acceptance timings.
 
 ## Adding a kernel family
 

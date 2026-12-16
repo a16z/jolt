@@ -1,11 +1,13 @@
 # CUDA shared overhead in B1
 
-**Start with the trace upload.** At 2^24 cycles the first upload took
+**B1 baseline.** At 2^24 cycles the first upload took
 73.7 ms (8.13 GB/s), about 0.6% of the 12.1 s prover time.
 Copying rows into pinned buffers took 43.0 ms, and the first
 device allocation alone took 20.9 ms. Both exceed the entire 13.2 ms
 budget implied by the [80% bandwidth target](2585-cuda-scaffolding.md#performance).
 The two registers scans together took 1.97 ms after upload.
+The [staging experiment](#parallel-staging-and-allocation) reduced the
+first upload to 39.5 ms on the same machine.
 
 ## What repeats
 
@@ -64,11 +66,63 @@ up from 28.3 GB/s at 4 MiB. Gaps grew from 19.9 to 26.5 ms. The resulting
 unprofiled rate rose from 14.7 to 16.0 GB/s, well below 45.36 GB/s.
 Binding the process to the other socket gave 14.7 and 15.9 GB/s.
 
-**Next experiment.** Test parallel fills of the existing bounded staging
-buffers and measure the complete upload. Measure pool and pinned-buffer
-reuse separately across proofs. Keep cold allocation in the single-proof
-comparison and retain admission and buffer lifetime checks. Moving a cost
-outside the upload span alone cannot improve prover time.
+### Parallel staging and allocation
+
+Use write-combined pinned memory for the two 4 MiB upload buffers.
+Up to six threads fill disjoint ranges while the GPU reads the other
+buffer. Each CUDA worker retains up to 8 MiB of pinned memory for later
+proofs. The first upload still pays for allocation and thread creation.
+Freeing the buffers now happens at eviction or worker shutdown.
+
+The table compares the unchanged B1 runtime at `a5c461dac` with this
+change in three paired, alternating runs per size. Each run started
+a fresh process on the same RTX 5090 and verified the proof. Upload
+time fell in all six pairs. The H2D column includes host staging,
+synchronization and both scans' weights. It overlaps the upload span.
+
+| Cycles | Upload, B1 → parallel | H2D, B1 → parallel | Prover, B1 → parallel |
+| --- | ---: | ---: | ---: |
+| 2^22 | 39.57 → 28.64 ms | 11.32 → 3.35 ms | 6.14 → 5.99 s |
+| 2^24 | 73.53 → 39.49 ms | 42.49 → 11.72 ms | 12.33 → 12.06 s |
+
+At 2^24 this saves 34 ms, about 0.28% of B1 prover time. The larger
+change in prover medians cannot be attributed to the upload alone.
+Fresh upload bandwidth rose from 8.15 to 15.17 GB/s.
+
+One additional Nsight run per version at 2^24 showed active copy
+bandwidth rising from 28.1 to 54.3 GB/s. Gaps between copies shrank from
+21.28 to 0.75 ms. B1 freed the buffers in 2.89 ms during upload. The
+new worker spent 7.74 ms freeing them at shutdown, outside the upload
+span. Including that cost, the two profiled uploads took 72.67 and
+53.32 ms. One two-GPU proof per version also verified, with upload
+falling from 89.78 to 47.35 ms.
+
+**Device allocation.** In three fresh-process trials per strategy at
+2^24, the first pooled allocation took 18.48 ms. Using `cuMemAlloc`
+for the trace took 0.21 ms but left 17.84 ms for the first pooled
+scratch allocation. A one-byte warmup plus trace allocation and
+scratch took 18.65 ms. A separate pool took 18.52 ms. Keep the existing
+stream-ordered pool and charge its first use to the proof.
+
+**Worker reuse.** A separate test loaded the same physical rows and
+acquired a new trace in each of 11 successive proof sessions per process.
+The table gives medians over three processes per version for first use
+and 30 subsequent uploads per version for reuse. Host fill measures the
+interval after the previous DMA read completes and before enqueueing
+the next copy from that buffer. It overlaps DMA from the other buffer.
+
+| Cycles | Worker | Host fill, B1 → parallel | Upload, B1 → parallel |
+| --- | --- | ---: | ---: |
+| 2^22 | First | 55.01 → 57.61 ms | 82.33 → 83.23 ms |
+| 2^22 | Reused | 9.89 → 3.18 ms | 18.71 → 3.53 ms |
+| 2^24 | First | 38.54 → 9.76 ms | 70.03 → 36.78 ms |
+| 2^24 | Reused | 37.54 → 9.58 ms | 47.42 → 10.94 ms |
+
+The isolated first-upload slowdown at 2^22 persisted in both versions.
+At 2^24 the first device allocation still took about 20 ms in both.
+Subsequent allocations took under 10 µs at the median. Reusing the
+worker reached 54.74 GB/s on these rows. The 45.36 GB/s target applies
+to fresh full proofs, where the first allocation alone exceeds the budget.
 
 ## Registers claim reduction
 
@@ -112,7 +166,7 @@ copying results back.
 Optimizing the return transfer alone would address very little of the
 time charged to readback.
 
-## Measurement scope
+## Original B1 measurement scope
 
 - B1 `789bab9520b2fa6f0de771d5595eee527dda6d10`, release, Dory clear,
   Strict, one RTX 5090, driver 620.73.04, CUDA 13.1, EPYC 9754 with
