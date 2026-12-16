@@ -49,9 +49,9 @@ trusted and untrusted advice by address and return partial sums in shard
 order. The host evaluates the sparse program image and assembles the
 opening values in request order. This slot needs no trace upload.
 RAM value checking reads the resident rows for the first round and first
-bind. Each worker keeps the bound increment and address selector over its
-physical prefix, then binds and samples both in one pass. The optimized host
-kernel supplies split less-than weights and resumes at 128 pairs per worker.
+bind. Each worker builds and binds split less-than weights on device and
+samples the bound increment and address selector over its physical prefix.
+The optimized host kernel resumes at 32 pairs per worker.
 Register read/write supports cycle-first binding. Each worker records
 operand masks for tiles of 32 cycles. The first five rounds reuse those masks
 and the trace. The worker then folds the touched registers in each tile,

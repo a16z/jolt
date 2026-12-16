@@ -52,16 +52,61 @@ struct Dense {
     }
 };
 
+// At a Boolean index each next more significant bit either selects
+// p * LT or p + (1 - p) * LT for the suffix already evaluated.
+template<class F>
+__device__ void init_lt(const F *point, unsigned log_t, unsigned first,
+                        unsigned high, unsigned log_low, F gamma, F *table) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned top = log_t - log_low;
+    if (i < high) {
+        F lt{}, eq = F::from_u64(1);
+        for (unsigned j = 0; j < top; ++j) {
+            const F p = point[top-1-j];
+            const bool one = ((first+i) >> j) & 1;
+            lt = one ? p*lt : (lt+p)-p*lt;
+            eq = one ? eq*p : eq-eq*p;
+        }
+        table[i] = gamma + lt;
+        table[high+i] = eq;
+    }
+    if (i < (1u << log_low)) {
+        F lt{};
+        for (unsigned j = 0; j < log_low; ++j) {
+            const F p = point[log_t-1-j];
+            lt = (i >> j) & 1 ? p*lt : (lt+p)-p*lt;
+        }
+        table[2*high+i] = lt;
+    }
+}
+
+// Keeping bound values at the left endpoints makes every pair disjoint.
+// The final low bind folds its scalar into every high base in parallel.
+template<class F>
+__device__ void bind_lt(F *table, unsigned high, unsigned low, unsigned terms,
+                        unsigned log_low, unsigned stride, F r) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= terms) return;
+    F *base = table + 2*high;
+    if (stride == 1) {
+        const F x = base[0] + r * (base[low/2] - base[0]);
+        table[i] = table[i] + table[high+i] * x;
+    } else {
+        F *a = (log_low ? base : table) + i*stride;
+        *a = *a + r * (a[stride/2] - *a);
+    }
+}
+
 template<class F>
 struct Lt {
     const F *table;
-    unsigned high, log_low;
+    unsigned high, log_low, stride;
 
     __device__ F read(uint64_t i) const {
-        if (!log_low) return table[i];
+        if (!log_low) return table[i*stride];
         const unsigned upper = i >> log_low;
         const unsigned lower = i & ((1u << log_low)-1);
-        return table[upper] + table[high+upper] * table[2*high+lower];
+        return table[upper] + table[high+upper] * table[2*high+lower*stride];
     }
 };
 
@@ -106,32 +151,47 @@ __device__ void bind(Source src, Lt<F> lt, F r, unsigned gather, F *dst, F *out)
             dst[k] = rows[j].inc;
             dst[k+1] = rows[j].ra;
         }
+        if (i+j < gather) {
+            out[3*(i+j)] = rows[j].inc;
+            out[3*(i+j)+1] = rows[j].ra;
+            out[3*(i+j)+2] = lt.read(i+j);
+        }
     }
     if (!gather) samples(i, rows[0], rows[1], lt, out);
 }
 }
 
-#define RAM_VAL(F, suffix)                                                                 \
-extern "C" __global__ void val_native__##suffix(                                           \
-    const uint8_t *rows, unsigned live, uint64_t lowest, unsigned words,                   \
-    const F *address, unsigned width, const F *lt, unsigned high, unsigned low, F *out) { \
-    val::native<F>({rows, live, lowest, words, address, width}, {lt, high, low}, out);      \
-}                                                                                         \
-extern "C" __global__ void val_first__##suffix(                                            \
-    const uint8_t *rows, unsigned live, uint64_t lowest, unsigned words,                   \
-    const F *address, unsigned width, const F *lt, unsigned high, unsigned low,            \
-    F r, unsigned gather, F *dst, F *out) {                                                \
-    val::bind(val::Trace<F>{rows, live, lowest, words, address, width},                    \
-              val::Lt<F>{lt, high, low}, r, gather, dst, out);                             \
-}                                                                                         \
-extern "C" __global__ void val_bind__##suffix(                                             \
-    const F *src, unsigned live, const F *lt, unsigned high, unsigned low,                 \
-    F r, unsigned gather, F *dst, F *out) {                                                \
-    val::bind(val::Dense<F>{src, live}, val::Lt<F>{lt, high, low}, r, gather, dst, out);   \
-}                                                                                         \
-extern "C" __global__ void val_reduce__##suffix(                                           \
-    const F *partials, unsigned blocks, F *out) {                                          \
-    jolt::reduce(partials, blocks, out);                                                   \
+#define RAM_VAL(F, suffix)                                                                    \
+extern "C" __global__ void val_lt__##suffix(                                                  \
+    const F *weights, unsigned offset, unsigned log_t, unsigned first,                        \
+    unsigned high, unsigned log_low, F gamma, F *table) {                                     \
+    val::init_lt(weights+offset, log_t, first, high, log_low, gamma, table);                  \
+}                                                                                             \
+extern "C" __global__ void val_lt_bind__##suffix(                                             \
+    F *table, unsigned high, unsigned low, unsigned terms, unsigned log_low,                  \
+    unsigned stride, F r) {                                                                   \
+    val::bind_lt(table, high, low, terms, log_low, stride, r);                                \
+}                                                                                             \
+extern "C" __global__ void val_native__##suffix(                                              \
+    const uint8_t *rows, unsigned live, uint64_t lowest, unsigned words,                      \
+    const F *address, unsigned width, const F *lt, unsigned high, unsigned low, F *out) {     \
+    val::native<F>({rows, live, lowest, words, address, width}, {lt, high, low, 1}, out);     \
+}                                                                                             \
+extern "C" __global__ void val_first__##suffix(                                               \
+    const uint8_t *rows, unsigned live, uint64_t lowest, unsigned words,                      \
+    const F *address, unsigned width, const F *lt, unsigned high, unsigned low,               \
+    unsigned stride, F r, unsigned gather, F *dst, F *out) {                                  \
+    val::bind(val::Trace<F>{rows, live, lowest, words, address, width},                       \
+              val::Lt<F>{lt, high, low, stride}, r, gather, dst, out);                        \
+}                                                                                             \
+extern "C" __global__ void val_bind__##suffix(                                                \
+    const F *src, unsigned live, const F *lt, unsigned high, unsigned low,                    \
+    unsigned stride, F r, unsigned gather, F *dst, F *out) {                                  \
+    val::bind(val::Dense<F>{src, live}, val::Lt<F>{lt, high, low, stride}, r, gather, dst, out);\
+}                                                                                             \
+extern "C" __global__ void val_reduce__##suffix(                                              \
+    const F *partials, unsigned blocks, F *out) {                                             \
+    jolt::reduce(partials, blocks, out);                                                      \
 }
 
 RAM_VAL(jolt::Bn254Fr, bn254_fr)

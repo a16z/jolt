@@ -199,6 +199,15 @@ kernels! {
 
 kernels! {
     pub struct RamValKernels<F: CudaField> {
+        /// Read log_t cycle coordinates at weights[offset..]. Cover
+        /// the shard first..first+high and 2^log_low low indices. Write
+        /// 2*high + 2^log_low fields. Both axis shifts are below 32.
+        fn val_lt(weights: DevicePtr<F>, offset: u32, log_t: u32, first: u32, high: u32, log_low: u32, gamma: F, table: DevicePtrMut<F>);
+        /// Cover terms. The LT buffer holds two high tables followed by low
+        /// fields. At stride 1, terms=high, low >= 2 and the last low pair
+        /// collapses into high. Otherwise stride is even and terms*stride
+        /// spans the low table if log_low > 0 and the first high table otherwise.
+        fn val_lt_bind(table: DevicePtrMut<F>, high: u32, low: u32, terms: u32, log_low: u32, stride: u32, r: F);
         /// Cover ceil(live/2) pairs in whole warps. Rows are complete. Words
         /// is a power of two, address holds 2^log_width low and words/2^log_width
         /// high equality weights. LT stores high base and scale tables of height
@@ -207,12 +216,13 @@ kernels! {
         /// including validation.
         fn val_native(rows: DevicePtr<u8>, live: u32, lowest: u64, words: u32, address: DevicePtr<F>, log_width: u32, lt: DevicePtr<F>, high: u32, log_low: u32, out: DevicePtrMut<F>);
         /// As val_native over ceil(live/4) groups, with validated addresses.
-        /// Cover LT pairs over ceil(live/2) bound rows, dense if log_low is zero.
-        /// Write two fields per bound row. Unless gathering, write three partials
-        /// per block.
-        fn val_first(rows: DevicePtr<u8>, live: u32, lowest: u64, words: u32, address: DevicePtr<F>, log_width: u32, lt: DevicePtr<F>, high: u32, log_low: u32, r: F, gather: u32, dst: DevicePtrMut<F>, out: DevicePtrMut<F>);
+        /// Cover LT pairs over ceil(live/2) bound rows, dense if log_low is zero,
+        /// with active table entries at multiples of stride. Write two fields
+        /// per bound row. If gather is nonzero cover that many rows including
+        /// padding and emit three fields each; otherwise three partials per block.
+        fn val_first(rows: DevicePtr<u8>, live: u32, lowest: u64, words: u32, address: DevicePtr<F>, log_width: u32, lt: DevicePtr<F>, high: u32, log_low: u32, stride: u32, r: F, gather: u32, dst: DevicePtrMut<F>, out: DevicePtrMut<F>);
         /// As val_first, reading two fields per live row from a distinct source.
-        fn val_bind(src: DevicePtr<F>, live: u32, lt: DevicePtr<F>, high: u32, log_low: u32, r: F, gather: u32, dst: DevicePtrMut<F>, out: DevicePtrMut<F>);
+        fn val_bind(src: DevicePtr<F>, live: u32, lt: DevicePtr<F>, high: u32, log_low: u32, stride: u32, r: F, gather: u32, dst: DevicePtrMut<F>, out: DevicePtrMut<F>);
         /// One block of whole warps per result, reducing blocks partials each.
         fn val_reduce(partials: DevicePtr<F>, blocks: u32, out: DevicePtrMut<F>);
     }
