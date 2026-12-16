@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use jolt_claims::protocols::jolt::geometry::dimensions::TraceDimensions;
 use jolt_claims::protocols::jolt::JoltOneHotConfig;
+use jolt_cuda::AbiType;
 use jolt_field::Ring;
 use jolt_kernels::ProverInputs;
 use jolt_program::execution::{JoltProgram, TraceData, TraceOutput};
@@ -12,13 +13,16 @@ use jolt_riscv::{
     JoltInstructionKind as Kind, JoltInstructionRow, JoltTraceRow, NormalizedOperands, RamRead,
     RamWrite, RegisterRead, RegisterState, RegisterWrite, RV64IMAC_JOLT,
 };
+use jolt_verifier::stages::stage3::instruction_input::{
+    InstructionInput, InstructionInputChallenges,
+};
 use jolt_verifier::stages::stage3::registers_claim_reduction::{
     RegistersClaimReduction, RegistersClaimReductionChallenges, RegistersClaimReductionInputClaims,
 };
 use jolt_witness::{JoltVmWitnessConfig, JoltVmWitnessInputs, RowSource, TraceBackend};
 
 use crate::slot::{Decline, DeviceKernel, PlanContext};
-use crate::{CudaBackend, CudaConfig, CudaError, Registers, Scalar};
+use crate::{CudaBackend, CudaConfig, CudaError, Input, Registers, Scalar};
 
 fn fixture(log_t: usize, physical: usize) -> TraceBackend {
     let load = JoltInstructionRow {
@@ -194,6 +198,31 @@ fn registers_decline_shards_below_the_minimum() {
 }
 
 #[test]
+fn input_plan_covers_shift_fold_before_gather() {
+    let log_t = 16;
+    let zero = Scalar::from_u64(0);
+    let relation = InstructionInput::new(TraceDimensions::new(log_t), vec![zero; log_t]);
+    let plan = Input
+        .plan(
+            PlanContext {
+                workers: 1,
+                rows: fixture(log_t, 3).random_access().unwrap(),
+                resident: true,
+            },
+            &ProverInputs {
+                relation: &relation,
+                claims: &Default::default(),
+                challenges: &InstructionInputChallenges { gamma: zero },
+                points: &Default::default(),
+            },
+        )
+        .unwrap();
+    // Round 8 retains both ten-column tables and folds 256 high indices.
+    let fields = 10 * (32_768 + 16_384) + 256 + 5 * 256;
+    assert!(plan.bytes() >= (fields * size_of::<<Scalar as AbiType>::Device>()) as u64);
+}
+
+#[test]
 fn invalid_gang_size_fails_before_opening_devices() {
     let result = CudaBackend::new(CudaConfig {
         devices: vec![0; 3],
@@ -224,9 +253,7 @@ mod gpu {
         InstructionClaimReduction, InstructionClaimReductionChallenges,
         InstructionClaimReductionInputClaims,
     };
-    use jolt_verifier::stages::stage3::instruction_input::{
-        InstructionInput, InstructionInputChallenges, InstructionInputInputClaims,
-    };
+    use jolt_verifier::stages::stage3::instruction_input::InstructionInputInputClaims;
     use jolt_witness::JoltWitnessOracle;
     use std::fmt::Debug;
 
@@ -234,7 +261,7 @@ mod gpu {
     use crate::registers::CudaRegistersScanner;
     use crate::resident::ResidentTrace;
     use crate::shift::CudaShiftScanner;
-    use crate::{Input, Instruction, Policy};
+    use crate::{Instruction, Policy};
 
     #[test]
     fn prefix_tables_match_cpu_across_shards() {

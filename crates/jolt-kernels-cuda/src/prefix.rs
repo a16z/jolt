@@ -20,13 +20,28 @@ pub(crate) fn dimension(n: usize) -> Result<u32, CudaError> {
     })
 }
 
+pub(crate) struct PrefixFold {
+    pub suffix_vars: usize,
+    pub columns: usize,
+}
+
+impl PrefixFold {
+    pub(crate) fn fields(&self, cx: &PlanContext, after_pairs: usize) -> usize {
+        let height = 1usize << self.suffix_vars;
+        let local = height / cx.workers;
+        if local <= after_pairs {
+            return 0;
+        }
+        cx.rows.cycles() / height + self.columns * local
+    }
+}
+
 impl PlanContext {
     pub(crate) fn prefix(
         self,
         log_t: usize,
-        suffix_vars: usize,
         q_columns: usize,
-        fold_columns: usize,
+        fold: PrefixFold,
     ) -> Result<Plan, Decline> {
         let cycles = self.rows.cycles();
         if log_t != cycles.ilog2() as usize {
@@ -37,14 +52,14 @@ impl PlanContext {
         if cycles / self.workers < MIN_CYCLES {
             return Err(Decline::BelowMinimumSize);
         }
-        let height = 1usize << suffix_vars;
+        let height = 1usize << fold.suffix_vars;
         let width = cycles / height;
         if width > i32::MAX as usize || height < self.workers || height > i32::MAX as usize {
             return Err(Decline::UnsupportedShape("prefix scan grid does not fit"));
         }
         let local = height / self.workers;
         let q = q_columns * (local + q_partials(width, local));
-        let fold = width + fold_columns * local;
+        let fold = fold.fields(&self, 0);
         self.trace(q.max(fold) * size_of::<<Scalar as AbiType>::Device>())
     }
 }
