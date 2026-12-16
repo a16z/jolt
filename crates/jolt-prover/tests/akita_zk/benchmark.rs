@@ -659,7 +659,7 @@ fn fibonacci_proof_sizes() {
             let (proof, io) = super::prove(run, &prep, &prover, &config, None);
             let frames = tail::decode(&proof, &prep, &prover, &io);
             let verifier = verifier_setup(&config);
-            prepare_verifier(&prep.verifier, &verifier, &config, (false, false))
+            let _schedule = prepare_verifier(&prep.verifier, &verifier, &config, (false, false))
                 .expect("prepare independent verifier");
             zk::verify_akita_zk::<_, _, AkitaZkOpening>(
                 &prep.verifier,

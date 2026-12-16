@@ -363,22 +363,42 @@ fn resolve_opening<Cfg: CommitmentConfig<Field = AkitaField, ExtField = AkitaFie
                     "Akita ZK opening configuration differs from the manifest".into(),
                 ));
             }
-            requirements = requirements
-                .union(SetupRequirements::from_catalog(
+            // Z19 and Z20 need not start at the same arity. A small setup
+            // must cover every reachable producer, but one family can be
+            // entirely above its variable limit. Tail replay still resolves
+            // the exact Z row and the matching joint Aux row.
+            let has_z19 = !artifacts
+                .z19
+                .rows_within_setup_capacity(max_vars, max_polys)?
+                .is_empty();
+            let has_z20 = !artifacts
+                .z20
+                .rows_within_setup_capacity(max_vars, max_polys)?
+                .is_empty();
+            if !has_z19 && !has_z20 {
+                return Err(AkitaError::InvalidSetup(
+                    "no response producer fits the Akita ZK setup".into(),
+                ));
+            }
+            if has_z19 {
+                requirements = requirements.union(SetupRequirements::from_catalog(
                     &artifacts.z19,
                     max_vars,
                     max_polys,
-                )?)?
-                .union(SetupRequirements::from_catalog(
+                )?)?;
+            }
+            if has_z20 {
+                requirements = requirements.union(SetupRequirements::from_catalog(
                     &artifacts.z20,
                     max_vars,
                     max_polys,
-                )?)?
-                .union(SetupRequirements::from_catalog(
-                    &artifacts.aux,
-                    max_vars,
-                    max_polys,
                 )?)?;
+            }
+            requirements = requirements.union(SetupRequirements::from_catalog(
+                &artifacts.aux,
+                max_vars,
+                max_polys,
+            )?)?;
             artifacts
                 .tail_capacity(selection.row_digest)
                 .ok_or_else(|| {
