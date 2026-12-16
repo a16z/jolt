@@ -1579,12 +1579,7 @@ impl<F: JoltField> OuterRemainderKernel<F> {
             .round_mut()
             .ok_or_else(|| eq_round_error(round))?;
         if let OuterTables::Dense { az, bz } = &mut self.tables {
-            let shrunk = az.bind(challenge);
-            let _ = bz.bind(challenge);
-            if shrunk && !self.purged {
-                self.purged = true;
-                crate::mem::purge_retained_memory(self.challenges.total() - 1);
-            }
+            az.bind_pair(bz, challenge, self.challenges.total() - 1, &mut self.purged);
         }
         gruen_round.bind(challenge);
         self.challenges.push(challenge);

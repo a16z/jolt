@@ -148,8 +148,14 @@ impl SpartanWorker {
             operation: "Spartan grid",
             violation: Violation::LaunchDimension { len: terms },
         })?;
-        let blocks = n.div_ceil(THREADS);
-        let grid = Grid::new(blocks, THREADS);
+        const GROUPS: u32 = OuterKernels::<Scalar>::OPENING_GROUPS;
+        let (blocks, groups) = match &scan {
+            Scan::OuterRows {
+                eq, uniskip: false, ..
+            } if GROUPS > 1 => (n / eq.width as u32, GROUPS),
+            _ => (n.div_ceil(THREADS), 1),
+        };
+        let grid = Grid::new(blocks * groups, THREADS);
         let mut partials = Buffer::alloc(stream, blocks as usize * columns)?;
         match scan {
             Scan::OuterRows { next, eq, uniskip } => {
@@ -157,7 +163,8 @@ impl SpartanWorker {
                 let width = eq.width as u32;
                 // SAFETY: live bounds all row reads. Factors::shards supplies
                 // one width per scale and terms/width high weights. Each
-                // full-warp block emits one partial per column.
+                // block emits one partial per column in its group. Grouped
+                // openings have one block per outer weight in each group.
                 unsafe {
                     if uniskip {
                         self.outer.outer_uniskip.launch(

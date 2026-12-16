@@ -87,10 +87,41 @@ __device__ void uniskip(const uint8_t *bytes, uint64_t live, uint64_t next_upc,
     }
 }
 
-template<class F>
+template<int groups, class F>
 __device__ void openings(const uint8_t *bytes, uint64_t live, uint64_t next_upc,
                          uint64_t next_bits, unsigned cycles, const F *eq,
                          unsigned width, F *out) {
+    if constexpr (groups > 1) {
+        static_assert((wires - 1) % groups == 0);
+        constexpr int columns = (wires - 1) / groups;
+        const unsigned blocks = cycles / width;
+        const unsigned group = blockIdx.x / blocks;
+        const unsigned block = blockIdx.x % blocks;
+        // One group fits in registers. Keep the outer weight fixed and
+        // apply it only after reducing the entire inner table.
+        jolt::SmallScalarAccumulator<F> sums[columns]{};
+#pragma unroll
+        for (int g = 0; g < groups; ++g) {
+            if (group != g) continue;
+            for (unsigned j = threadIdx.x; j < width; j += blockDim.x) {
+                const auto row = extract(bytes, live, next_upc, next_bits, uint64_t(block)*width+j);
+                F w = eq[j], high = eq[width + j];
+#pragma unroll
+                for (int i = 0; i < columns; ++i) {
+                    const int wire = 1 + columns * g + i;
+                    add(sums[i], w, row.lo[wire]);
+                    if (row.hi[wire]) add(sums[i], high, row.hi[wire]);
+                }
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < columns; ++i) {
+            F sum = jolt::block_sum(sums[i].reduce());
+            if (threadIdx.x == 0)
+                out[uint64_t(group*columns+i)*blocks + block] = sum * eq[2*width + block];
+        }
+        return;
+    }
     const uint64_t t = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const auto row = extract(bytes, live, next_upc, next_bits, t);
     F outer = t < cycles ? eq[2*width + t/width] : F{};
@@ -120,7 +151,7 @@ extern "C" __global__ void outer_uniskip__##suffix(                             
 extern "C" __global__ void outer_openings__##suffix(                                       \
     const uint8_t *rows, uint64_t live, uint64_t upc, uint64_t bits, uint32_t cycles,      \
     const F *eq, uint32_t width, F *out) {                                                 \
-    outer::openings(rows, live, upc, bits, cycles, eq, width, out);                         \
+    outer::openings<outer::suffix##_groups>(rows, live, upc, bits, cycles, eq, width, out); \
 }                                                                                          \
 extern "C" __global__ void outer_round__##suffix(                                          \
     const F *tables, uint32_t pairs, uint32_t bind, F challenge, F *bound,                 \

@@ -8,6 +8,7 @@ use jolt_claims::protocols::composed::r1cs::{
 };
 use jolt_claims::protocols::jolt::geometry::spartan::SPARTAN_OUTER_R1CS_INPUTS;
 use jolt_claims::protocols::jolt::JoltVirtualPolynomial as Input;
+use jolt_cuda::CudaField;
 use jolt_field::{CanonicalEncoding, Fr, Ring};
 use jolt_kernels_cuda::abi::OuterKernels;
 use jolt_poly::lagrange::{centered_domain_start, centered_lagrange_evals};
@@ -49,9 +50,14 @@ pub(super) fn header() -> String {
         s,
         "
 namespace outer {{
-constexpr int domain = {DOMAIN}, wires = {WIRES};\n__device__ constexpr {row_type} padding = {{{{{bytes}}}}};
+constexpr int domain = {DOMAIN}, wires = {WIRES};
+constexpr int {}_groups = {}, {}_groups = {};\n__device__ constexpr {row_type} padding = {{{{{bytes}}}}};
 constexpr int virt = {}, first = {};
 __device__ constexpr int extension[domain-1][domain] = {{",
+        Fr::SUFFIX,
+        OuterKernels::<Fr>::OPENING_GROUPS,
+        Fp128::SUFFIX,
+        OuterKernels::<Fp128>::OPENING_GROUPS,
         CircuitFlags::VirtualInstruction as usize,
         CircuitFlags::IsFirstInSequence as usize
     );

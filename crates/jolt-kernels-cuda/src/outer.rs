@@ -41,7 +41,8 @@ impl Paired for CudaOuter {
         let inner = 1 << (log_t / 2);
         let outer = local / inner;
         let coefficients = 8 * (INPUTS + 1);
-        let partials = INPUTS * (1 + local.div_ceil(THREADS as usize));
+        let blocks = local.div_ceil(THREADS as usize);
+        let partials = INPUTS * (1 + blocks.max(outer));
         // Two [Az,Bz] buffers, the second at half size, plus either the
         // linear forms or the largest reduction and split equality factors.
         let fields = 6 * local + coefficients.max(partials + 5 * inner + outer);

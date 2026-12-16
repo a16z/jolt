@@ -1,6 +1,10 @@
 use jolt_field::{Accumulator, JoltField};
 use jolt_poly::{bind_prefix_in_place, GruenSplitEqPolynomial};
 
+use super::support::fold_out_in_prefix_with_threshold;
+
+const PAR_PAIRS_THRESHOLD: usize = 256;
+
 #[cfg(not(feature = "field-inline"))]
 use crate::SumcheckKernelError;
 
@@ -67,10 +71,32 @@ impl<F: JoltField> PrefixColumn<F> {
         self.tail = [bound; 2];
         shrunk
     }
+
+    pub(super) fn bind_pair(
+        &mut self,
+        other: &mut Self,
+        challenge: F,
+        log_t: usize,
+        purged: &mut bool,
+    ) {
+        let capacity = self.values.capacity();
+        let shrunk = self.bind(challenge);
+        let _ = other.bind(challenge);
+        if shrunk && !*purged {
+            *purged = true;
+            // A streamed or device-backed prefix can be much smaller than
+            // the trace. Trim only after a large host allocation shrinks.
+            let host_log = capacity.next_power_of_two().ilog2() as usize;
+            crate::mem::purge_retained_memory(log_t.min(host_log));
+        }
+    }
+
     pub(crate) fn product_at_one(&self, other: &Self, eq: &GruenSplitEqPolynomial<F>) -> F {
         let prefix_pairs = self.values.len().div_ceil(2);
-        eq.par_fold_out_in_prefix(
+        fold_out_in_prefix_with_threshold(
+            eq,
             prefix_pairs,
+            PAR_PAIRS_THRESHOLD,
             F::Accumulator::default,
             |sum, row, _, weight| {
                 sum.fmadd(weight * self.pair(row).1, other.pair(row).1);
@@ -82,8 +108,10 @@ impl<F: JoltField> PrefixColumn<F> {
 
     pub(crate) fn product_endpoints(&self, other: &Self, eq: &GruenSplitEqPolynomial<F>) -> (F, F) {
         let prefix_pairs = self.values.len().div_ceil(2);
-        let [zero, infinity] = eq.par_fold_out_in_prefix(
+        let [zero, infinity] = fold_out_in_prefix_with_threshold(
+            eq,
             prefix_pairs,
+            PAR_PAIRS_THRESHOLD,
             || [F::Accumulator::default(); 2],
             |sum, row, _, weight| {
                 let (a0, a1) = self.pair(row);

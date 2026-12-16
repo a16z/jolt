@@ -801,12 +801,7 @@ impl<F: JoltField> ProductRemainderKernel<F> {
             .round_mut()
             .ok_or_else(|| eq_round_error(round))?;
         if let ProductTables::Dense { left, right } = &mut self.tables {
-            let shrunk = left.bind(challenge);
-            let _ = right.bind(challenge);
-            if shrunk && !self.purged {
-                self.purged = true;
-                crate::mem::purge_retained_memory(self.challenges.total());
-            }
+            left.bind_pair(right, challenge, self.challenges.total(), &mut self.purged);
         }
         gruen_round.bind(challenge);
         self.challenges.push(challenge);
