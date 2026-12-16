@@ -119,7 +119,6 @@ fn cuts_for(trace_length: usize, cuts: &[u32]) -> Vec<u32> {
 fn collect_mdoc_zk_schedule_cases() {
     let path =
         env::var_os("JOLT_ZK_SCHEDULE_CASES").expect("destination for public schedule inputs");
-    let alpha = schedule_alpha();
     let cuts = schedule_cuts();
     super::support::with_zk_stack(move || {
         let schedules =
@@ -128,7 +127,7 @@ fn collect_mdoc_zk_schedule_cases() {
         let mut cases = Vec::new();
         for group in [ZkScheduleGroup::OneHotK16, ZkScheduleGroup::OneHotK256] {
             for cut in cuts_for(config(&run).trace_length, &cuts) {
-                cases.push(collect(&schedules, &run, config(&run), group, alpha, cut, false));
+                cases.push(collect(&schedules, &run, config(&run), group, cut, false));
             }
         }
         fs::write(
