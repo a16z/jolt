@@ -673,7 +673,7 @@ mod matrix {
                 );
                 let kernel = expected
                     .get_mut(&("SpartanShift::prepare", "kernel"))
-                    .unwrap();
+                    .expect("CPU shift");
                 let scanner = type_name::<CpuShiftScanner>();
                 assert!(kernel.contains(scanner), "{kernel}");
                 *kernel = kernel.replace(scanner, "jolt_kernels_cuda::shift::CudaShiftScanner");
