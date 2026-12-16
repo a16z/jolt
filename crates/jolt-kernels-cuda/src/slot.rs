@@ -89,6 +89,10 @@ impl PlanContext {
         self.trace_with(|_| scratch_bytes)
     }
 
+    pub(crate) fn worker_zero(self, scratch_bytes: usize) -> Result<Plan, Decline> {
+        self.trace_with(|worker| if worker == 0 { scratch_bytes } else { 0 })
+    }
+
     fn trace_with(self, scratch_bytes: impl Fn(usize) -> usize) -> Result<Plan, Decline> {
         let shard = self.rows.cycles() / self.workers;
         let physical = self.rows.physical_cycles();
