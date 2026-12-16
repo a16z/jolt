@@ -673,7 +673,7 @@ mod matrix {
                 );
                 let kernel = expected
                     .get_mut(&("SpartanShift::prepare", "kernel"))
-                    .unwrap();
+                    .expect("CPU shift");
                 let scanner = type_name::<CpuShiftScanner>();
                 assert!(kernel.contains(scanner), "{kernel}");
                 *kernel = kernel.replace(scanner, "jolt_kernels_cuda::shift::CudaShiftScanner");
@@ -685,7 +685,7 @@ mod matrix {
                         .get_mut(&("SpartanOuterUniskip::prepare", "kernel"))
                         .expect("CPU outer front");
                     assert!(front.contains("OptimizedOuterUniskip"), "{front}");
-                    *front = outer.to_owned();
+                    outer.clone_into(front);
                     let kernel = expected
                         .get_mut(&("OuterRemainder::prepare", "kernel"))
                         .expect("CPU outer");
