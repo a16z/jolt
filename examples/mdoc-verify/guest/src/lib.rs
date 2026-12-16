@@ -22,7 +22,10 @@
 //!
 //! [`verify_mdoc_mldsa`] and [`verify_mdoc_mldsa_plain`] check the same
 //! statement with ML-DSA-44 issuer and device signatures, with and without
-//! inlines.
+//! inlines. Their public input carries the issuer key in expanded form
+//! (`mldsa_verifier::expand_public_key`), which the relying party computes
+//! from the issuer key it trusts, so the guest does not sample the issuer's
+//! matrix `A_hat`. The device key is hidden, so the guest expands it.
 
 #![cfg_attr(feature = "guest", no_std)]
 
@@ -468,6 +471,9 @@ pub const DEVICE_SIGNATURE: u32 = 12;
 /// FIPS 204 Table 2 sizes of an ML-DSA-44 public key and signature.
 pub const MLDSA44_PUBLIC_KEY_BYTES: usize = 1312;
 pub const MLDSA44_SIGNATURE_BYTES: usize = 2420;
+/// Size of an expanded ML-DSA-44 key, `mldsa_verifier::expanded_key_len(44)`:
+/// `tr`, the 4 × 4 matrix `A_hat` and the four rows of `NTT(-t1 * 2^d)`.
+pub const MLDSA44_EXPANDED_KEY_BYTES: usize = 64 + 20 * 1024;
 
 /// The protected header `{1: -48}` (alg ML-DSA-44) as a byte string.
 const MLDSA44_PROTECTED: [u8; 5] = [0x44, 0xA1, 0x01, 0x38, 0x2F];
@@ -479,10 +485,12 @@ const MLDSA44_DEVICE_KEY: [u8; 20] = [
     0x20, 0x59, 0x05, 0x20,
 ];
 
-/// The ML-DSA-44 public key in the MSO's `deviceKeyInfo`.
-fn mldsa44_device_key(mso: &[u8]) -> Option<&[u8]> {
+/// The ML-DSA-44 public key in the MSO's `deviceKeyInfo`, and the MSO bytes
+/// after it.
+fn mldsa44_device_key(mso: &[u8]) -> Option<(&[u8], &[u8])> {
     let at = find(mso, &MLDSA44_DEVICE_KEY, 0)? + MLDSA44_DEVICE_KEY.len();
-    mso.get(at..at + MLDSA44_PUBLIC_KEY_BYTES)
+    let key = mso.get(at..at + MLDSA44_PUBLIC_KEY_BYTES)?;
+    Some((key, &mso[at + MLDSA44_PUBLIC_KEY_BYTES..]))
 }
 
 /// The COSE_Sign1 Sig_structure `["Signature1", h'a101382f', h'', payload]`
@@ -521,11 +529,55 @@ pub fn mldsa44_device_message(transcript: &[u8]) -> Vec<u8> {
     mldsa44_sig_structure(&tagged)
 }
 
+/// A byte string that postcard decodes with one copy. Postcard encodes a
+/// `Vec<u8>` and a byte string alike (a varint length, then the bytes), but
+/// decodes a `Vec<u8>` one element at a time, at about 18 guest cycles per
+/// byte, which the 20 KiB expanded issuer key would make the largest cost
+/// outside the signatures.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Bytes(pub Vec<u8>);
+
+impl core::ops::Deref for Bytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl serde::Serialize for Bytes {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(&self.0)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Bytes {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = Bytes;
+
+            fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                formatter.write_str("a byte string")
+            }
+
+            fn visit_bytes<E: serde::de::Error>(self, bytes: &[u8]) -> Result<Bytes, E> {
+                Ok(Bytes(bytes.to_vec()))
+            }
+        }
+
+        deserializer.deserialize_bytes(Visitor)
+    }
+}
+
 /// The hash and signature primitives, with or without inlines.
 trait Primitives {
     fn sha256(data: &[u8]) -> [u8; 32];
     /// ML-DSA-44 verification with the empty context (FIPS 204 Algorithm 3).
     fn verify_mldsa44(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool;
+    /// [`Primitives::verify_mldsa44`] against an expanded key.
+    fn verify_mldsa44_expanded(expanded: &[u8], msg: &[u8], sig: &[u8]) -> bool;
 }
 
 /// SHA-256, SHAKE, NTT256 and DOT8 inlines.
@@ -539,6 +591,11 @@ impl Primitives for Inlines {
     fn verify_mldsa44(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
         let message = mldsa_verifier::Message::Pure { ctx: &[], msg };
         mldsa_verifier::verify_inlines(44, pk, &message, sig)
+    }
+
+    fn verify_mldsa44_expanded(expanded: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+        let message = mldsa_verifier::Message::Pure { ctx: &[], msg };
+        mldsa_verifier::verify_expanded_inlines(44, expanded, &message, sig)
     }
 }
 
@@ -555,6 +612,11 @@ impl Primitives for Plain {
     fn verify_mldsa44(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
         let message = mldsa_verifier::Message::Pure { ctx: &[], msg };
         mldsa_verifier::verify_plain(44, pk, &message, sig)
+    }
+
+    fn verify_mldsa44_expanded(expanded: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+        let message = mldsa_verifier::Message::Pure { ctx: &[], msg };
+        mldsa_verifier::verify_expanded_plain(44, expanded, &message, sig)
     }
 }
 
@@ -580,7 +642,7 @@ fn verify_mdoc_mldsa44<P: Primitives>(credential: &[u8], public_input: &[u8]) ->
                 cred.take(len)
             })
             .collect::<Option<Vec<_>>>()?;
-        let issuer_key = public.take(MLDSA44_PUBLIC_KEY_BYTES)?;
+        let issuer_key = public.take(MLDSA44_EXPANDED_KEY_BYTES)?;
         let now: [u8; 20] = public.array()?;
         let transcript_len = public.u32()?;
         let transcript = public.take(transcript_len)?;
@@ -598,13 +660,13 @@ fn verify_mdoc_mldsa44<P: Primitives>(credential: &[u8], public_input: &[u8]) ->
 
     jolt::start_cycle_tracking("mldsa_issuer");
     let message = mldsa44_issuer_message(mso);
-    let issuer_ok = P::verify_mldsa44(issuer_key, &message, issuer_sig);
+    let issuer_ok = P::verify_mldsa44_expanded(issuer_key, &message, issuer_sig);
     jolt::end_cycle_tracking("mldsa_issuer");
     if !issuer_ok {
         return ISSUER_SIGNATURE;
     }
 
-    let Some(device_key) = mldsa44_device_key(mso) else {
+    let Some((device_key, after_device_key)) = mldsa44_device_key(mso) else {
         return NO_DEVICE_KEY;
     };
 
@@ -616,9 +678,16 @@ fn verify_mdoc_mldsa44<P: Primitives>(credential: &[u8], public_input: &[u8]) ->
         return DEVICE_SIGNATURE;
     }
 
+    // The guest searches for the validity dates only after the device key,
+    // which is where the MSO CDDL in ISO 18013-5 places `validityInfo`, and
+    // rejects an MSO that orders them the other way. The holder chooses the
+    // device key, and the 32-byte `rho` of an ML-DSA key can hold any bytes,
+    // including a forged `validFrom` date that a search from the start of the
+    // MSO would find first. Skipping the key's 1,312 bytes also saves most of
+    // the search's cycles.
     let (Some(from), Some(until)) = (
-        tagged_date(mso, b"validFrom"),
-        tagged_date(mso, b"validUntil"),
+        tagged_date(after_device_key, b"validFrom"),
+        tagged_date(after_device_key, b"validUntil"),
     ) else {
         return NO_VALIDITY;
     };
@@ -643,26 +712,29 @@ fn verify_mdoc_mldsa44<P: Primitives>(credential: &[u8], public_input: &[u8]) ->
 /// `[2: n][n × ([4: len][tagged IssuerSignedItem])]`
 ///
 /// Public input:
-/// `[1312: issuer public key][20: now][4: len][session transcript]`
-/// `[2: n][n × ([2: len][name space][2: len][identifier][2: len][CBOR value])]`
+/// `[20544: expanded issuer key][20: now][4: len][session transcript]`
+/// `[2: n][n × ([2: len][name space][2: len][identifier][2: len][CBOR value])]`,
+/// where the relying party computes the expanded key from the issuer's public
+/// key with `mldsa_verifier::expand_public_key(44, ..)`.
 #[jolt::provable(
-    max_input_size = 4096,
+    max_input_size = 32768,
     max_untrusted_advice_size = 8192,
     stack_size = 131072,
-    max_trace_length = 4194304
+    max_trace_length = 2097152
 )]
-fn verify_mdoc_mldsa(credential: UntrustedAdvice<Vec<u8>>, public_input: Vec<u8>) -> u32 {
+fn verify_mdoc_mldsa(credential: UntrustedAdvice<Bytes>, public_input: Bytes) -> u32 {
     verify_mdoc_mldsa44::<Inlines>(&credential, &public_input)
 }
 
 /// [`verify_mdoc_mldsa`] with no inlines: RustCrypto SHA-256 and the ML-DSA
-/// verifier's plain backend (`mldsa_verifier::verify_plain`).
+/// verifier's plain backend (`mldsa_verifier::verify_expanded_plain` for
+/// the issuer, `mldsa_verifier::verify_plain` for the device).
 #[jolt::provable(
-    max_input_size = 4096,
+    max_input_size = 32768,
     max_untrusted_advice_size = 8192,
     stack_size = 131072,
-    max_trace_length = 8388608
+    max_trace_length = 4194304
 )]
-fn verify_mdoc_mldsa_plain(credential: UntrustedAdvice<Vec<u8>>, public_input: Vec<u8>) -> u32 {
+fn verify_mdoc_mldsa_plain(credential: UntrustedAdvice<Bytes>, public_input: Bytes) -> u32 {
     verify_mdoc_mldsa44::<Plain>(&credential, &public_input)
 }

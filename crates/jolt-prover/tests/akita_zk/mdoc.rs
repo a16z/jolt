@@ -324,7 +324,13 @@ pub fn mldsa_presentation() -> (Vec<u8>, Vec<u8>) {
     credential.extend_from_slice(&(item.len() as u32).to_le_bytes());
     credential.extend_from_slice(&item);
 
-    let mut public_input = mldsa_public(&issuer);
+    // The relying party expands the issuer key it trusts; the guest takes
+    // the expansion as public input instead of sampling A_hat itself.
+    let mut public_input = vec![0; mldsa_verifier::expanded_key_len(44).expect("ML-DSA-44")];
+    assert!(
+        mldsa_verifier::expand_public_key(44, &mldsa_public(&issuer), &mut public_input),
+        "expand the issuer key"
+    );
     public_input.extend_from_slice(NOW);
     public_input.extend_from_slice(&(transcript.len() as u32).to_le_bytes());
     public_input.extend_from_slice(&transcript);
@@ -343,6 +349,7 @@ fn mldsa_case(func: &'static str, max_padded_trace_length: usize) -> PreparedGue
     support::prepare(&GuestCase {
         func: Some(func),
         stack_size: Some(1 << 17),
+        max_input_size: Some(32768),
         max_untrusted_advice_size: Some(8192),
         inputs: postcard::to_stdvec(&public_input).expect("encode mdoc public input"),
         untrusted_advice: postcard::to_stdvec(&credential).expect("encode mdoc credential"),
@@ -355,11 +362,11 @@ fn mldsa_case(func: &'static str, max_padded_trace_length: usize) -> PreparedGue
 /// The ML-DSA-44 presentation with the SHA-256, SHAKE, NTT256 and DOT8
 /// inlines.
 pub fn mdoc_mldsa() -> PreparedGuest {
-    mldsa_case("verify_mdoc_mldsa", 1 << 21)
+    mldsa_case("verify_mdoc_mldsa", 1 << 20)
 }
 
 /// The ML-DSA-44 presentation with no inlines: RustCrypto SHA-256 and the
 /// ML-DSA verifier's plain backend.
 pub fn mdoc_mldsa_plain() -> PreparedGuest {
-    mldsa_case("verify_mdoc_mldsa_plain", 1 << 22)
+    mldsa_case("verify_mdoc_mldsa_plain", 1 << 21)
 }

@@ -51,10 +51,29 @@ checks with no inlines: RustCrypto SHA-256 and the verifier's plain backend,
 which writes SHAKE, the NTT and the dot product for the guest (see
 `verify_plain`).
 
+ML-DSA verification reads the public key only through three values that
+depend on nothing else: `tr = H(pk)`, the matrix `A_hat = ExpandA(rho)`, and
+`NTT(-t1 * 2^d)`. The relying party trusts the issuer key, so it computes
+these values outside the proof with `mldsa_verifier::expand_public_key` and
+passes them as public input (20,544 bytes for ML-DSA-44). The guest then
+skips hashing the issuer key, sampling its matrix (16 SHAKE128 calls) and
+computing the NTT of its `t1`, which took about 400,000 cycles with inlines
+and 700,000 without. The device key is hidden, so the
+guest still expands it. The relying party must compute the expanded key from
+the issuer key itself and never accept one from the prover.
+
 | Input | Layout |
 |---|---|
 | Credential (advice) | `[4: mso_len][mso][2420: issuer signature][2420: device signature][2: n][n × ([4: len][tagged IssuerSignedItem])]` |
-| Public input | `[1312: issuer public key][20: now][4: len][session transcript][2: n][n × ([2: len][name space][2: len][identifier][2: len][CBOR value])]` |
+| Public input | `[20544: expanded issuer key][20: now][4: len][session transcript][2: n][n × ([2: len][name space][2: len][identifier][2: len][CBOR value])]` |
+
+Both arguments have the type `Bytes`, which postcard encodes exactly like a
+`Vec<u8>` (a varint length, then the bytes) but decodes with one copy
+instead of one byte at a time, about 18 cycles per byte. For the two inputs
+(27 KiB together) this saves about 490,000 cycles.
+
+With the test fixture below, `verify_mdoc_mldsa` takes 1,016,431 cycles
+(padded to 2^20) and `verify_mdoc_mldsa_plain` 1,682,208 (padded to 2^21).
 
 ## Inputs
 
@@ -78,7 +97,7 @@ Both arguments are `Vec<u8>` encoded with postcard, as for any Jolt guest.
 the first example in Longfellow's `mdoc_examples.h`. Longfellow does not
 publish the signing keys, so the fixture writes a fixed test device key into
 the MSO, then signs the MSO and the transcript with fixed test keys. The
-trace has 1,024,731 cycles, which Jolt pads to 2^20.
+trace has 1,018,562 cycles, which Jolt pads to 2^20.
 
 The ML-DSA-44 fixture in the same file keeps the MSO, the item and the
 transcript, replaces the MSO's P-256 device key with an ML-DSA-44 key, and

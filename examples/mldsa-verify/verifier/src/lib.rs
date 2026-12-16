@@ -7,6 +7,12 @@
 //! and [`verify_inlines`] (SHAKE over the Keccak-f[1600] inline, plus the
 //! NTT256 and pointwise-dot inlines). Sampling, decoding and hints are shared,
 //! so the cycle counts isolate what each backend saves.
+//!
+//! Verification reads the public key only through `tr = H(pk)`, the matrix
+//! `A_hat = ExpandA(rho)` and `NTT(-t1 * 2^d)`. A relying party that trusts the
+//! key can compute these once, natively, with [`expand_public_key`], and pass
+//! them to the guest, which then verifies with [`verify_expanded_plain`] or
+//! [`verify_expanded_inlines`] instead of sampling `A_hat` with SHAKE128.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -133,8 +139,15 @@ impl PreHash {
 /// `mu` (FIPS 204 Algorithms 2/4 and 7 line 6) for `message` under `pk`, or
 /// `None` when a context exceeds 255 bytes or an external `mu` is not 64
 /// bytes, both of which make verification return false.
-fn message_representative<B: Backend>(pk: &[u8], message: &Message<'_>) -> Option<[u8; 64]> {
-    let tr = || h64::<B>(&[pk]);
+fn message_representative<B: Backend>(key: Key<'_>, message: &Message<'_>) -> Option<[u8; 64]> {
+    let tr = || match key {
+        Key::Encoded(pk) => h64::<B>(&[pk]),
+        Key::Expanded(expanded) => {
+            let mut tr = [0; 64];
+            tr.copy_from_slice(&expanded[..64]);
+            tr
+        }
+    };
     match *message {
         Message::Pure { ctx, msg } => {
             let ctx_len = u8::try_from(ctx.len()).ok()?;
@@ -227,6 +240,11 @@ impl Params {
         32 + self.k * 320
     }
 
+    /// Length of [`expand_public_key`]'s output.
+    fn expanded_len(&self) -> usize {
+        64 + (self.k * self.l + self.k) * POLY_BYTES
+    }
+
     fn sig_len(&self) -> usize {
         self.c_tilde_bytes + self.l * 32 * self.z_bits() as usize + self.omega + self.k
     }
@@ -238,8 +256,8 @@ struct Poly([i32; N]);
 
 const ZERO: Poly = Poly([0; N]);
 
-// `Poly::pairs`, `lanes_as_bytes` and `BitReader` reinterpret little-endian
-// lanes as smaller words.
+// `Poly::pairs` and `lanes_as_bytes` reinterpret little-endian lanes as
+// smaller words.
 const _: () = assert!(cfg!(target_endian = "little"));
 
 impl Poly {
@@ -256,7 +274,23 @@ impl Poly {
         // SAFETY: as in `pairs`, with the exclusive borrow carried over.
         unsafe { &mut *(self as *mut Poly).cast::<[u64; N / 2]>() }
     }
+
+    /// The coefficients as little-endian `i32` words.
+    fn as_bytes(&self) -> &[u8; POLY_BYTES] {
+        // SAFETY: as in `pairs`; `u8` has no alignment requirement.
+        unsafe { &*(self as *const Poly).cast::<[u8; POLY_BYTES]>() }
+    }
+
+    /// Overwrites the coefficients with little-endian `i32` words, copied
+    /// with one `memcpy` whatever the alignment of `bytes`.
+    fn load(&mut self, bytes: &[u8]) {
+        // SAFETY: as in `as_bytes`, with the exclusive borrow carried over;
+        // every bit pattern is a valid `i32`.
+        unsafe { &mut *(self as *mut Poly).cast::<[u8; POLY_BYTES]>() }.copy_from_slice(bytes);
+    }
 }
+
+const POLY_BYTES: usize = 4 * N;
 
 fn pair(lo: i32, hi: i32) -> u64 {
     u64::from(lo as u32) | (u64::from(hi as u32) << 32)
@@ -268,65 +302,33 @@ fn lanes_as_bytes(lanes: &[u64]) -> &[u8] {
     unsafe { core::slice::from_raw_parts(lanes.as_ptr().cast(), 8 * lanes.len()) }
 }
 
-/// Little-endian bit fields of at most 32 bits, read a doubleword at a time
-/// over the slice's aligned middle (FIPS 204 BitUnpack/SimpleBitUnpack order).
-/// Reading past the end yields zero bits; callers size fields exactly.
-struct BitReader<'a> {
-    head: &'a [u8],
-    lanes: &'a [u64],
-    tail: &'a [u8],
-    high_half: Option<u32>,
-    acc: u64,
-    filled: u32,
-}
-
-impl<'a> BitReader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        // SAFETY: every bit pattern is a valid `u64`.
-        let (head, lanes, tail) = unsafe { bytes.align_to::<u64>() };
-        Self {
-            head,
-            lanes,
-            tail,
-            high_half: None,
-            acc: 0,
-            filled: 0,
+/// Four little-endian `BITS`-bit fields per `GROUP = BITS / 2` bytes, in
+/// the bit order of FIPS 204 SimpleBitPack and BitPack. Each group is read
+/// with byte loads and constant shifts, which suits the guest better than a
+/// general bit reader.
+fn unpack4<const BITS: u32, const GROUP: usize>(
+    bytes: &[u8],
+) -> impl Iterator<Item = [u32; 4]> + '_ {
+    const { assert!(4 * BITS as usize == 8 * GROUP && GROUP <= 16 && 3 * BITS < 64) };
+    let mask = (1u64 << BITS) - 1;
+    bytes.as_chunks::<GROUP>().0.iter().map(move |group| {
+        let (low, high) = group.split_at(GROUP.min(8));
+        let mut lo = 0u64;
+        for (i, &byte) in low.iter().enumerate() {
+            lo |= u64::from(byte) << (8 * i);
         }
-    }
-
-    /// Appends at least 8 bits; `filled` stays below 64 because reads take at
-    /// most 32 bits and refill only while `filled < 32`.
-    fn refill(&mut self) {
-        if let Some((&byte, rest)) = self.head.split_first() {
-            self.head = rest;
-            self.acc |= u64::from(byte) << self.filled;
-            self.filled += 8;
-        } else if let Some(half) = self.high_half.take() {
-            self.acc |= u64::from(half) << self.filled;
-            self.filled += 32;
-        } else if let Some((&lane, rest)) = self.lanes.split_first() {
-            self.lanes = rest;
-            self.acc |= u64::from(lane as u32) << self.filled;
-            self.high_half = Some((lane >> 32) as u32);
-            self.filled += 32;
-        } else {
-            if let Some((&byte, rest)) = self.tail.split_first() {
-                self.tail = rest;
-                self.acc |= u64::from(byte) << self.filled;
-            }
-            self.filled += 8;
+        let mut hi = 0u64;
+        for (i, &byte) in high.iter().enumerate() {
+            hi |= u64::from(byte) << (8 * i);
         }
-    }
-
-    fn read(&mut self, bits: u32) -> u32 {
-        while self.filled < bits {
-            self.refill();
-        }
-        let value = (self.acc & ((1 << bits) - 1)) as u32;
-        self.acc >>= bits;
-        self.filled -= bits;
-        value
-    }
+        [
+            lo & mask,
+            (lo >> BITS) & mask,
+            (lo >> (2 * BITS)) & mask,
+            ((lo >> (3 * BITS)) | (hi << (64 - 3 * BITS))) & mask,
+        ]
+        .map(|value| value as u32)
+    })
 }
 
 /// Packs `bits`-wide values into little-endian lanes (FIPS 204 SimpleBitPack
@@ -983,6 +985,58 @@ fn use_hint(a: i32, hint: bool, gamma2: i32) -> i32 {
     }
 }
 
+/// The public key as verification reads it.
+#[derive(Clone, Copy)]
+enum Key<'a> {
+    /// The encoded key `rho || t1` (FIPS 204 pkEncode); verification samples
+    /// `A_hat` and transforms `t1` itself.
+    Encoded(&'a [u8]),
+    /// The output of [`expand_public_key`].
+    Expanded(&'a [u8]),
+}
+
+impl Key<'_> {
+    fn len_ok(&self, params: &Params) -> bool {
+        match *self {
+            Key::Encoded(pk) => pk.len() == params.pk_len(),
+            Key::Expanded(expanded) => expanded.len() == params.expanded_len(),
+        }
+    }
+}
+
+/// `NTT(-t1 * 2^d)` of one 320-byte row of the encoded `t1`. The input
+/// `-(t1 * 2^d)` lies in `(-q, 0]`, inside the NTT's input domain.
+fn t1_row_ntt<B: Backend>(t1_enc: &[u8], out: &mut Poly) {
+    let pairs = out.pairs_mut().as_chunks_mut::<2>().0;
+    for (pairs, values) in pairs.iter_mut().zip(unpack4::<10, 5>(t1_enc)) {
+        let [a, b, c, d] = values.map(|t1| -((t1 as i32) << D));
+        *pairs = [pair(a, b), pair(c, d)];
+    }
+    B::ntt(out);
+}
+
+/// Unpacks one polynomial of `z` (FIPS 204 BitUnpack with `a = gamma1 - 1`,
+/// `b = gamma1`) and reports whether every coefficient satisfies
+/// `|z| < gamma1 - beta`.
+fn unpack_z<const BITS: u32, const GROUP: usize>(
+    bytes: &[u8],
+    poly: &mut Poly,
+    gamma1: i32,
+    bound: u32,
+) -> bool {
+    let mut in_range = true;
+    let pairs = poly.pairs_mut().as_chunks_mut::<2>().0;
+    for (pairs, values) in pairs.iter_mut().zip(unpack4::<BITS, GROUP>(bytes)) {
+        let [a, b, c, d] = values.map(|value| gamma1 - value as i32);
+        in_range &= (a.unsigned_abs() < bound)
+            & (b.unsigned_abs() < bound)
+            & (c.unsigned_abs() < bound)
+            & (d.unsigned_abs() < bound);
+        *pairs = [pair(a, b), pair(c, d)];
+    }
+    in_range
+}
+
 /// A decoded signature whose hint is well formed and whose `z` satisfies the
 /// verifier's bound.
 struct Signature<'a> {
@@ -1007,20 +1061,18 @@ fn decode_signature<'a>(params: &Params, sig: &'a [u8]) -> Option<Signature<'a>>
     let hint_ends = hint_rows(hint_bytes, params)?;
     let gamma1 = 1 << params.gamma1_bits;
     let bound = (gamma1 - params.beta) as u32;
-    let bits = params.z_bits();
     let mut z = [ZERO; MAX_L];
     let mut in_range = true;
     for (poly, bytes) in z[..params.l]
         .iter_mut()
         .zip(z_bytes.chunks_exact(z_poly_bytes))
     {
-        let mut reader = BitReader::new(bytes);
-        for out in poly.pairs_mut() {
-            let lo = gamma1 - reader.read(bits) as i32;
-            let hi = gamma1 - reader.read(bits) as i32;
-            in_range &= lo.unsigned_abs() < bound && hi.unsigned_abs() < bound;
-            *out = pair(lo, hi);
-        }
+        // FIPS 204 sets gamma1 to 2^17 (ML-DSA-44) or 2^19 (ML-DSA-65, -87).
+        in_range &= if params.gamma1_bits == 17 {
+            unpack_z::<18, 9>(bytes, poly, gamma1, bound)
+        } else {
+            unpack_z::<20, 10>(bytes, poly, gamma1, bound)
+        };
     }
     in_range.then_some(Signature {
         c_tilde,
@@ -1030,17 +1082,17 @@ fn decode_signature<'a>(params: &Params, sig: &'a [u8]) -> Option<Signature<'a>>
     })
 }
 
-/// FIPS 204 verification of `sig` on `message` under `pk` (Algorithm 8 after
-/// the interface's `M'` formatting). `A_hat` is generated one row at a time,
-/// so the working set is `l + 3` polynomials rather than the `k * l` matrix.
-fn verify<B: Backend>(params: &Params, pk: &[u8], message: &Message<'_>, sig: &[u8]) -> bool {
-    if pk.len() != params.pk_len() {
+/// FIPS 204 verification of `sig` on `message` under `key` (Algorithm 8
+/// after the interface's `M'` formatting). `A_hat` is generated or loaded one
+/// row at a time, so the working set is `l + 3` polynomials rather than the
+/// `k * l` matrix.
+fn verify<B: Backend>(params: &Params, key: Key<'_>, message: &Message<'_>, sig: &[u8]) -> bool {
+    if !key.len_ok(params) {
         return false;
     }
-    let l = params.l;
+    let (k, l) = (params.k, params.l);
 
     start_cycle_tracking("decode_and_hash");
-    let (rho, t1_bytes) = pk.split_at(32);
     let Some(Signature {
         c_tilde,
         mut z,
@@ -1051,7 +1103,7 @@ fn verify<B: Backend>(params: &Params, pk: &[u8], message: &Message<'_>, sig: &[
         end_cycle_tracking("decode_and_hash");
         return false;
     };
-    let Some(mu) = message_representative::<B>(pk, message) else {
+    let Some(mu) = message_representative::<B>(key, message) else {
         end_cycle_tracking("decode_and_hash");
         return false;
     };
@@ -1078,23 +1130,34 @@ fn verify<B: Backend>(params: &Params, pk: &[u8], message: &Message<'_>, sig: &[
     let mut a_row = [ZERO; MAX_L];
     let mut neg_t1_hat = ZERO;
     let mut w = ZERO;
-    for (r, t1_enc) in t1_bytes.as_chunks::<320>().0.iter().enumerate() {
+    for r in 0..k {
         start_cycle_tracking("expand_a_row");
-        for (s, poly) in a_row[..l].iter_mut().enumerate() {
-            rej_ntt_poly::<B>(rho, s as u8, r as u8, poly);
+        match key {
+            Key::Encoded(pk) => {
+                for (s, poly) in a_row[..l].iter_mut().enumerate() {
+                    rej_ntt_poly::<B>(&pk[..32], s as u8, r as u8, poly);
+                }
+            }
+            Key::Expanded(expanded) => {
+                let row = &expanded[64 + r * l * POLY_BYTES..];
+                for (poly, bytes) in a_row[..l].iter_mut().zip(row.as_chunks::<POLY_BYTES>().0) {
+                    poly.load(bytes);
+                }
+            }
         }
         end_cycle_tracking("expand_a_row");
 
         start_cycle_tracking("row_arithmetic");
-        // -(t1 * 2^d) lies in (-q, 0], inside the NTT's input domain, so
-        // A_hat * z_hat + c_hat * (-t1_hat * 2^d) is one dot product.
-        let mut reader = BitReader::new(t1_enc);
-        for out in neg_t1_hat.pairs_mut() {
-            let lo = -((reader.read(10) as i32) << D);
-            let hi = -((reader.read(10) as i32) << D);
-            *out = pair(lo, hi);
+        // A_hat * z_hat + c_hat * NTT(-t1 * 2^d) is one dot product.
+        match key {
+            Key::Encoded(pk) => {
+                t1_row_ntt::<B>(&pk[32 + 320 * r..32 + 320 * (r + 1)], &mut neg_t1_hat)
+            }
+            Key::Expanded(expanded) => {
+                let at = 64 + (k * l + r) * POLY_BYTES;
+                neg_t1_hat.load(&expanded[at..at + POLY_BYTES]);
+            }
         }
-        B::ntt(&mut neg_t1_hat);
         let mut lhs = [&ZERO; MAX_L + 1];
         let mut rhs = [&ZERO; MAX_L + 1];
         for j in 0..l {
@@ -1108,22 +1171,28 @@ fn verify<B: Backend>(params: &Params, pk: &[u8], message: &Message<'_>, sig: &[
         end_cycle_tracking("row_arithmetic");
 
         start_cycle_tracking("use_hint_row");
+        // UseHint without a hint is HighBits, and a row's hint indices are
+        // strictly increasing (`hint_rows` rejects any other order), so the
+        // loop takes the hint branch only at the next hinted index.
         let hint_end = hint_ends[r];
-        let mut hinted = [0u64; N / 64];
-        for &i in &hint_indices[hint_start..hint_end] {
-            hinted[usize::from(i) / 64] |= 1 << (i % 64);
-        }
+        let mut hints = hint_indices[hint_start..hint_end].iter();
+        let mut next = hints.next().map_or(N, |&j| usize::from(j));
         hint_start = hint_end;
         for (i, &coefficients) in w.pairs().iter().enumerate() {
-            for (half, a) in [
-                (0, coefficients as u32 as i32),
-                (1, (coefficients >> 32) as i32),
-            ] {
-                let index = 2 * i + half;
-                let hint = (hinted[index / 64] >> (index % 64)) & 1 == 1;
-                let w1 = use_hint(a, hint, params.gamma2);
-                packer.push(w1 as u64, bits);
+            let (lo, hi) = halves(coefficients);
+            let mut w1_lo = high_bits(lo, params.gamma2);
+            let mut w1_hi = high_bits(hi, params.gamma2);
+            if next < 2 * i + 2 {
+                if next == 2 * i {
+                    w1_lo = use_hint(lo, true, params.gamma2);
+                    next = hints.next().map_or(N, |&j| usize::from(j));
+                }
+                if next == 2 * i + 1 {
+                    w1_hi = use_hint(hi, true, params.gamma2);
+                    next = hints.next().map_or(N, |&j| usize::from(j));
+                }
             }
+            packer.push(w1_lo as u64 | ((w1_hi as u64) << bits), 2 * bits);
         }
         end_cycle_tracking("use_hint_row");
     }
@@ -1141,19 +1210,99 @@ fn verify<B: Backend>(params: &Params, pk: &[u8], message: &Message<'_>, sig: &[
 /// Verifies `sig` on `message` under `pk` for ML-DSA-`level` (44, 65 or 87)
 /// with the portable backend; any other `level` verifies false.
 pub fn verify_software(level: u8, pk: &[u8], message: &Message<'_>, sig: &[u8]) -> bool {
-    Params::from_level(level).is_some_and(|params| verify::<Software>(&params, pk, message, sig))
+    Params::from_level(level)
+        .is_some_and(|params| verify::<Software>(&params, Key::Encoded(pk), message, sig))
 }
 
 /// [`verify_software`] with the [`Plain`] backend: no inlines, with SHAKE,
 /// the NTT and the dot product written for the guest.
 pub fn verify_plain(level: u8, pk: &[u8], message: &Message<'_>, sig: &[u8]) -> bool {
-    Params::from_level(level).is_some_and(|params| verify::<Plain>(&params, pk, message, sig))
+    Params::from_level(level)
+        .is_some_and(|params| verify::<Plain>(&params, Key::Encoded(pk), message, sig))
 }
 
 /// [`verify_software`] with the inline backend. Off RISC-V the inlines run
 /// their portable models; the Keccak inline needs its `host` feature there.
 pub fn verify_inlines(level: u8, pk: &[u8], message: &Message<'_>, sig: &[u8]) -> bool {
-    Params::from_level(level).is_some_and(|params| verify::<Inlines>(&params, pk, message, sig))
+    Params::from_level(level)
+        .is_some_and(|params| verify::<Inlines>(&params, Key::Encoded(pk), message, sig))
+}
+
+/// Length of [`expand_public_key`]'s output for ML-DSA-`level`, or `None`
+/// for an unknown level. ML-DSA-44 gives 20,544 bytes.
+pub fn expanded_key_len(level: u8) -> Option<usize> {
+    Params::from_level(level).map(|params| params.expanded_len())
+}
+
+/// Writes the parts of ML-DSA-`level` verification that depend only on the
+/// public key `pk` to `out`: `tr = H(pk, 64)`, then `A_hat = ExpandA(rho)`
+/// row by row, then `NTT(-t1 * 2^d)` row by row, each polynomial as 256
+/// canonical coefficients in little-endian `i32` words. Returns false, and
+/// leaves `out` unspecified, when the level is unknown or a length is wrong.
+///
+/// This runs natively, for a relying party that trusts `pk`. The guest takes
+/// the result as public input and trusts it: an expanded key that did not
+/// come from this function describes no valid key, so the relying party must
+/// compute it from the key itself rather than accept it from the prover.
+pub fn expand_public_key(level: u8, pk: &[u8], out: &mut [u8]) -> bool {
+    let Some(params) = Params::from_level(level) else {
+        return false;
+    };
+    if pk.len() != params.pk_len() || out.len() != params.expanded_len() {
+        return false;
+    }
+    let (tr, polys) = out.split_at_mut(64);
+    tr.copy_from_slice(&h64::<Software>(&[pk]));
+    let (a_hat, t1_hat) = polys.split_at_mut(params.k * params.l * POLY_BYTES);
+    let mut poly = ZERO;
+    for (i, bytes) in a_hat.as_chunks_mut::<POLY_BYTES>().0.iter_mut().enumerate() {
+        let (r, s) = (i / params.l, i % params.l);
+        rej_ntt_poly::<Software>(&pk[..32], s as u8, r as u8, &mut poly);
+        *bytes = *poly.as_bytes();
+    }
+    for (t1_enc, bytes) in pk[32..]
+        .as_chunks::<320>()
+        .0
+        .iter()
+        .zip(t1_hat.as_chunks_mut::<POLY_BYTES>().0)
+    {
+        t1_row_ntt::<Software>(t1_enc, &mut poly);
+        *bytes = *poly.as_bytes();
+    }
+    true
+}
+
+/// [`verify_software`] against an expanded key from [`expand_public_key`].
+pub fn verify_expanded_software(
+    level: u8,
+    expanded: &[u8],
+    message: &Message<'_>,
+    sig: &[u8],
+) -> bool {
+    Params::from_level(level)
+        .is_some_and(|params| verify::<Software>(&params, Key::Expanded(expanded), message, sig))
+}
+
+/// [`verify_plain`] against an expanded key from [`expand_public_key`].
+pub fn verify_expanded_plain(
+    level: u8,
+    expanded: &[u8],
+    message: &Message<'_>,
+    sig: &[u8],
+) -> bool {
+    Params::from_level(level)
+        .is_some_and(|params| verify::<Plain>(&params, Key::Expanded(expanded), message, sig))
+}
+
+/// [`verify_inlines`] against an expanded key from [`expand_public_key`].
+pub fn verify_expanded_inlines(
+    level: u8,
+    expanded: &[u8],
+    message: &Message<'_>,
+    sig: &[u8],
+) -> bool {
+    Params::from_level(level)
+        .is_some_and(|params| verify::<Inlines>(&params, Key::Expanded(expanded), message, sig))
 }
 
 #[cfg(test)]

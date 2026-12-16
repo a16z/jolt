@@ -1,8 +1,11 @@
-use ml_dsa::signature::{SignatureEncoding, Signer};
+use ml_dsa::signature::{Keypair, SignatureEncoding, Signer};
 use ml_dsa::{MlDsa44, MlDsa65, MlDsa87, MlDsaParams, Signature as Reference, SigningKey};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
-use super::{decode_signature, use_hint, Params, Signature, Q};
+use super::{
+    decode_signature, expand_public_key, expanded_key_len, use_hint, verify_expanded_plain,
+    verify_expanded_software, verify_plain, verify_software, Message, Params, Signature, Q,
+};
 
 /// `bytes` copied to an address that is `offset` past an 8-byte boundary, as
 /// the guest sees arguments borrowed from its input region.
@@ -292,4 +295,70 @@ fn plain_arithmetic_matches_software() {
         Software::dot(&mut soft, &lhs, &rhs);
         assert_eq!(plain.0, soft.0, "dot");
     }
+}
+
+fn assert_expanded_agrees<P: MlDsaParams>(level: u8, params: Params, seed: u64) {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let len = expanded_key_len(level).expect("known level");
+    let mut outcomes = [0usize; 2];
+    let mut previous: Option<Vec<u8>> = None;
+    for key in 0..3u8 {
+        let signing_key = SigningKey::<P>::from_seed(&[key; 32].into());
+        let pk = signing_key.verifying_key().encode().to_vec();
+        let mut expanded = vec![0; len];
+        assert!(expand_public_key(level, &pk, &mut expanded));
+        assert!(!expand_public_key(level, &pk[1..], &mut expanded.clone()));
+        assert!(!expand_public_key(level, &pk, &mut expanded[1..].to_vec()));
+        let msg = [key, 7, 9];
+        let message = Message::Pure {
+            ctx: &[],
+            msg: &msg,
+        };
+        let valid = signing_key.sign(&msg).to_bytes().to_vec();
+        assert!(verify_software(level, &pk, &message, &valid));
+        for i in 0..iterations(60) {
+            let mut sig = valid.clone();
+            if i > 0 {
+                mutate(&mut rng, &params, &mut sig);
+            }
+            let expected = verify_software(level, &pk, &message, &sig);
+            let reference = Reference::<P>::try_from(sig.as_slice()).is_ok_and(|sig| {
+                signing_key
+                    .verifying_key()
+                    .verify_with_context(&msg, &[], &sig)
+            });
+            assert_eq!(expected, reference, "sig {}", hex::encode(&sig));
+            assert_eq!(verify_plain(level, &pk, &message, &sig), expected);
+            let (buffer, start) = misaligned(&expanded, rng.gen_range(0..8));
+            let shifted = &buffer[start..start + len];
+            assert_eq!(
+                verify_expanded_software(level, shifted, &message, &sig),
+                expected
+            );
+            assert_eq!(
+                verify_expanded_plain(level, shifted, &message, &sig),
+                expected
+            );
+            outcomes[usize::from(expected)] += 1;
+        }
+        assert!(!verify_expanded_plain(
+            level,
+            &expanded[..len - 1],
+            &message,
+            &valid
+        ));
+        if let Some(other) = &previous {
+            assert!(!verify_expanded_plain(level, other, &message, &valid));
+        }
+        previous = Some(expanded);
+    }
+    assert!(outcomes.iter().all(|&count| count > 0), "{outcomes:?}");
+}
+
+#[test]
+fn expanded_key_verifies_like_the_encoded_key() {
+    assert_eq!(expanded_key_len(44), Some(20_544));
+    assert_expanded_agrees::<MlDsa44>(44, Params::ML_DSA_44, 440);
+    assert_expanded_agrees::<MlDsa65>(65, Params::ML_DSA_65, 650);
+    assert_expanded_agrees::<MlDsa87>(87, Params::ML_DSA_87, 870);
 }
