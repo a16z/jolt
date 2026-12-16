@@ -10,14 +10,14 @@ use super::solinas::{
     MetalError, SolinasMetal, SpareFieldBuffers, TracePlane,
 };
 use super::spartan_outer::metal_error;
-use super::MetalBackend;
+use super::{device_error, device_slot, MetalBackend};
+use crate::device::{Admission, AdmitKernel, Decline};
 use crate::optimized::instruction_input::{
     OptimizedInstructionInput, OptimizedInstructionInputKernel,
 };
 use crate::optimized::support::{eq_round_error, GruenRoundMessage};
 use crate::{
-    JoltBackend, KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel,
-    SumcheckKernelError,
+    JoltBackend, KernelError, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
 };
 use jolt_akita::AkitaField;
 use jolt_field::Zero as _;
@@ -51,8 +51,6 @@ impl Default for InstructionInputMetalConfig {
         }
     }
 }
-
-type KernelBox = Box<dyn SumcheckKernel<AkitaField, Relation = InstructionInput<AkitaField>>>;
 
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 struct LaterStagesStarted;
@@ -152,13 +150,16 @@ pub(super) fn install<PCS>(metal: &MetalBackend, backend: &mut JoltBackend<Akita
 where
     PCS: CommitmentScheme<Field = AkitaField>,
 {
-    backend.instruction_input = Box::new(MetalInstructionInput {
-        context: Arc::clone(&metal.context),
-        config: metal.config.instruction_input,
-        read_raf: metal.config.instruction_read_raf,
-        instruction_ra: metal.config.instruction_ra_virtualization,
-        registers_read_write: metal.config.registers_read_write,
-    });
+    backend.instruction_input = Box::new(device_slot(
+        MetalInstructionInput {
+            context: Arc::clone(&metal.context),
+            config: metal.config.instruction_input,
+            read_raf: metal.config.instruction_read_raf,
+            instruction_ra: metal.config.instruction_ra_virtualization,
+            registers_read_write: metal.config.registers_read_write,
+        },
+        OptimizedInstructionInput,
+    ));
 }
 
 impl MetalInstructionInput {
@@ -204,7 +205,7 @@ impl MetalInstructionInput {
         match prepared {
             Ok(storage) => Ok(Some(storage)),
             Err(error) if error.is_capacity_error() => Ok(None),
-            Err(error) => Err(KernelError::SumcheckKernel(metal_error(&error))),
+            Err(error) => Err(device_error(error)),
         }
     }
 }
@@ -224,12 +225,14 @@ impl MetalInstructionInput {
         witness: &dyn JoltWitnessPlane<AkitaField>,
         cycles: usize,
         prefaulted: Option<InstructionInputSequenceStorage>,
-    ) -> Result<Option<InstructionInputSequence>, KernelError<AkitaField>> {
+    ) -> Result<Result<InstructionInputSequence, Decline>, KernelError<AkitaField>> {
         let Some(access) = witness
             .random_access()
             .filter(|access| access.cycles() == cycles)
         else {
-            return Ok(None);
+            return Ok(Err(Decline::UnsupportedShape(
+                "no shared trace rows of the relation's length",
+            )));
         };
         let mut flag_bits = [0; 5];
         for (bit, flag) in flag_bits.iter_mut().zip(FLAGS) {
@@ -252,22 +255,21 @@ impl MetalInstructionInput {
                 storage.attach(resident)
             });
         match prepared {
-            Ok(sequence) => Ok(Some(sequence)),
-            Err(error) if error.is_capacity_error() || matches!(error, MetalError::EmptyInput) => {
-                Ok(None)
-            }
-            Err(error) => Err(KernelError::SumcheckKernel(metal_error(&error))),
+            Ok(sequence) => Ok(Ok(sequence)),
+            Err(MetalError::EmptyInput) => Ok(Err(Decline::UnsupportedShape("an empty trace"))),
+            Err(error) if error.is_capacity_error() => Ok(Err(Decline::DeviceLimit)),
+            Err(error) => Err(device_error(error)),
         }
     }
 }
 
-impl PrepareKernel<AkitaField, InstructionInput<AkitaField>> for MetalInstructionInput {
-    fn prepare(
+impl AdmitKernel<AkitaField, InstructionInput<AkitaField>> for MetalInstructionInput {
+    fn admit(
         &self,
         session: &mut ProofSession,
         witness: &dyn JoltWitnessPlane<AkitaField>,
         inputs: ProverInputs<'_, AkitaField, InstructionInput<AkitaField>>,
-    ) -> Result<KernelBox, KernelError<AkitaField>> {
+    ) -> Result<Admission<AkitaField, InstructionInput<AkitaField>>, KernelError<AkitaField>> {
         EarlyInstructionReadRaf::start(
             session,
             witness,
@@ -280,36 +282,23 @@ impl PrepareKernel<AkitaField, InstructionInput<AkitaField>> for MetalInstructio
         }
         let r_product = inputs.relation.product_remainder_opening_point();
         let cycles = 1usize << r_product.len();
-        let touched_plane = session.take::<TouchedTracePlane>();
-        if self.admits(cycles) && !r_product.iter().any(AkitaField::is_zero) {
-            let prefaulted = self.spare_storage(session, cycles)?;
-            let _span = tracing::info_span!("MetalInstructionInput::prepare", cycles).entered();
-            let kernel = self.kernel(witness, r_product, inputs.challenges.gamma, prefaulted)?;
-            drop(touched_plane);
-            if let Some(kernel) = kernel {
-                return Ok(Box::new(kernel));
-            }
+        let _touched_plane = session.take::<TouchedTracePlane>();
+        if !self.admits(cycles) {
+            return Ok(Err(Decline::BelowMinimumSize));
         }
-        OptimizedInstructionInput.prepare(session, witness, inputs)
-    }
-}
-
-impl MetalInstructionInput {
-    // A zero `r_product` coordinate makes the equality factor at 1 vanish, ruling out quadratic-only recovery.
-    fn kernel(
-        &self,
-        witness: &dyn JoltWitnessPlane<AkitaField>,
-        r_product: &[AkitaField],
-        gamma: AkitaField,
-        prefaulted: Option<InstructionInputSequenceStorage>,
-    ) -> Result<Option<MetalInstructionInputKernel>, KernelError<AkitaField>> {
+        // A zero coordinate makes the equality factor at 1 vanish, ruling out quadratic-only recovery.
         if r_product.iter().any(AkitaField::is_zero) {
-            return Ok(None);
+            return Ok(Err(Decline::UnsupportedShape(
+                "a product-remainder coordinate is zero",
+            )));
         }
-        let Some(sequence) = self.sequence(witness, 1usize << r_product.len(), prefaulted)? else {
-            return Ok(None);
+        let prefaulted = self.spare_storage(session, cycles)?;
+        let _span = tracing::info_span!("MetalInstructionInput::prepare", cycles).entered();
+        let sequence = match self.sequence(witness, cycles, prefaulted)? {
+            Ok(sequence) => sequence,
+            Err(decline) => return Ok(Err(decline)),
         };
-        Ok(Some(MetalInstructionInputKernel {
+        Ok(Ok(Box::new(MetalInstructionInputKernel {
             sequence: Some(sequence),
             cpu: None,
             gruen: Some(GruenSplitEqPolynomial::new(
@@ -318,10 +307,10 @@ impl MetalInstructionInput {
             )),
             num_rounds: r_product.len(),
             bound_rounds: 0,
-            gamma,
+            gamma: inputs.challenges.gamma,
             cutoff_elements: self.config.cutoff_elements,
             uploaded_e_out_len: None,
-        }))
+        })))
     }
 }
 
@@ -514,7 +503,7 @@ mod tests {
     use crate::optimized::booleanity::testing::{mixed_rows, with_trace_backend};
     use crate::optimized::parity::run_lockstep;
     use crate::reference::views::eq_table;
-    use crate::NaiveSumcheckProver;
+    use crate::{NaiveSumcheckProver, PrepareKernel};
 
     fn check_against_reference_with_points(
         log_t: usize,
@@ -600,17 +589,20 @@ mod tests {
                 "test fixture must have a nonzero input claim"
             );
 
-            let slot = MetalInstructionInput {
-                read_raf: InstructionReadRafMetalConfig::default(),
-                instruction_ra: InstructionRaVirtualizationMetalConfig::default(),
-                registers_read_write: RegistersReadWriteMetalConfig::default(),
-                context: Arc::new(SolinasMetal::for_akita().unwrap()),
-                config: InstructionInputMetalConfig {
-                    trace_cutoff_elements: 1,
-                    cutoff_elements,
-                    ..InstructionInputMetalConfig::default()
+            let slot = device_slot(
+                MetalInstructionInput {
+                    read_raf: InstructionReadRafMetalConfig::default(),
+                    instruction_ra: InstructionRaVirtualizationMetalConfig::default(),
+                    registers_read_write: RegistersReadWriteMetalConfig::default(),
+                    context: Arc::new(SolinasMetal::for_akita().unwrap()),
+                    config: InstructionInputMetalConfig {
+                        trace_cutoff_elements: 1,
+                        cutoff_elements,
+                        ..InstructionInputMetalConfig::default()
+                    },
                 },
-            };
+                OptimizedInstructionInput,
+            );
             let mut session = ProofSession::default();
             let mut metal = slot.prepare(&mut session, witness, prover_inputs).unwrap();
             let expected_domain = if r_product.iter().any(AkitaField::is_zero) {

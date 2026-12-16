@@ -8,13 +8,13 @@ use jolt_witness::JoltWitnessPlane;
 
 use super::pushforward::{self, CHUNK_BITS};
 use super::solinas::{BooleanityRows, MetalError, SolinasMetal};
-use super::spartan_product::metal_error;
-use super::MetalBackend;
+use super::{device_error, device_slot, MetalBackend};
+use crate::device::{Admission, AdmitKernel, Decline};
 use crate::optimized::booleanity::metal::TraceBooleanityRows;
 use crate::optimized::constant_suffix::ConstantSuffix;
 use crate::optimized::hamming_weight_claim_reduction::OptimizedHammingWeightClaimReduction;
 use crate::optimized::instruction_read_raf::InstructionCycleRow;
-use crate::{JoltBackend, KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel};
+use crate::{JoltBackend, KernelError, ProofSession, ProverInputs};
 
 const TRACE_CUTOFF_ELEMENTS: usize = 1 << 18;
 
@@ -29,9 +29,12 @@ where
     if let Err(error) = metal.context.prewarm_booleanity_address_pushforward() {
         tracing::warn!(%error, "Metal pushforward pipeline prewarm failed");
     }
-    backend.hamming_weight_claim_reduction = Box::new(HammingWeightFront {
-        context: Arc::clone(&metal.context),
-    });
+    backend.hamming_weight_claim_reduction = Box::new(device_slot(
+        HammingWeightFront {
+            context: Arc::clone(&metal.context),
+        },
+        OptimizedHammingWeightClaimReduction,
+    ));
 }
 
 impl HammingWeightFront {
@@ -69,14 +72,16 @@ impl HammingWeightFront {
     }
 }
 
-impl PrepareKernel<AkitaField, HammingWeightClaimReduction<AkitaField>> for HammingWeightFront {
-    fn prepare(
+impl AdmitKernel<AkitaField, HammingWeightClaimReduction<AkitaField>> for HammingWeightFront {
+    /// An admitted member gets the CPU round kernel, built from pushforwards
+    /// the device computed.
+    fn admit(
         &self,
         session: &mut ProofSession,
         witness: &dyn JoltWitnessPlane<AkitaField>,
         inputs: ProverInputs<'_, AkitaField, HammingWeightClaimReduction<AkitaField>>,
     ) -> Result<
-        Box<dyn SumcheckKernel<AkitaField, Relation = HammingWeightClaimReduction<AkitaField>>>,
+        Admission<AkitaField, HammingWeightClaimReduction<AkitaField>>,
         KernelError<AkitaField>,
     > {
         let relation = inputs.relation;
@@ -95,14 +100,19 @@ impl PrepareKernel<AkitaField, HammingWeightClaimReduction<AkitaField>> for Hamm
             })
             .zip(InstructionCycleRow::cached(session, witness, cycles));
         let Some((rows, host)) = rows else {
-            return OptimizedHammingWeightClaimReduction.prepare(session, witness, inputs);
+            return Ok(Err(if cycles < TRACE_CUTOFF_ELEMENTS {
+                Decline::BelowMinimumSize
+            } else {
+                Decline::UnsupportedShape("no resident rows for the pushforward")
+            }));
         };
         match self.pushforwards(rows, &host, relation) {
             Ok(g_evals) => OptimizedHammingWeightClaimReduction::kernel_from_pushforwards(
                 relation,
                 inputs.challenges,
                 g_evals,
-            ),
+            )
+            .map(Ok),
             Err(error)
                 if error.is_capacity_error()
                     || matches!(
@@ -111,9 +121,9 @@ impl PrepareKernel<AkitaField, HammingWeightClaimReduction<AkitaField>> for Hamm
                             | MetalError::UnsupportedBooleanityExecutionWidth { .. }
                     ) =>
             {
-                OptimizedHammingWeightClaimReduction.prepare(session, witness, inputs)
+                Ok(Err(Decline::DeviceLimit))
             }
-            Err(error) => Err(KernelError::SumcheckKernel(metal_error(&error))),
+            Err(error) => Err(device_error(error)),
         }
     }
 }

@@ -22,7 +22,8 @@ use super::solinas::{
     PendingInstructionRaGroupMessages, SolinasMetal, SpareFieldBuffers,
     INSTRUCTION_RA_MATERIALIZE_WIDTH,
 };
-use super::MetalBackend;
+use super::{device_error, device_slot, MetalBackend};
+use crate::device::{Admission, AdmitKernel, Decline};
 use crate::optimized::booleanity::metal::DeferredBooleanityRows;
 use crate::optimized::instruction_ra_virtualization::{
     InstructionRaSeed, OptimizedInstructionRaVirtualization,
@@ -32,8 +33,7 @@ use crate::optimized::instruction_read_raf::InstructionCycleRow;
 use crate::optimized::support::run_in_background_pool;
 use crate::reference::views::eq_table;
 use crate::{
-    JoltBackend, KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel,
-    SumcheckKernelError,
+    JoltBackend, KernelError, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -169,10 +169,13 @@ where
     if let Err(error) = metal.context.prewarm_instruction_ra_pipelines() {
         tracing::warn!(%error, "Metal instruction RA pipeline prewarm failed");
     }
-    backend.instruction_ra_virtualization = Box::new(MetalInstructionRaVirtualization {
-        context: metal.context.clone(),
-        config: metal.config.instruction_ra_virtualization,
-    });
+    backend.instruction_ra_virtualization = Box::new(device_slot(
+        MetalInstructionRaVirtualization {
+            context: metal.context.clone(),
+            config: metal.config.instruction_ra_virtualization,
+        },
+        OptimizedInstructionRaVirtualization,
+    ));
 }
 
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
@@ -345,16 +348,16 @@ struct MetalInstructionRaVirtualization {
     config: InstructionRaVirtualizationMetalConfig,
 }
 
-impl PrepareKernel<AkitaField, InstructionRaVirtualization<AkitaField>>
+impl AdmitKernel<AkitaField, InstructionRaVirtualization<AkitaField>>
     for MetalInstructionRaVirtualization
 {
-    fn prepare(
+    fn admit(
         &self,
         session: &mut ProofSession,
         witness: &dyn JoltWitnessPlane<AkitaField>,
         inputs: ProverInputs<'_, AkitaField, InstructionRaVirtualization<AkitaField>>,
     ) -> Result<
-        Box<dyn SumcheckKernel<AkitaField, Relation = InstructionRaVirtualization<AkitaField>>>,
+        Admission<AkitaField, InstructionRaVirtualization<AkitaField>>,
         KernelError<AkitaField>,
     > {
         let relation = inputs.relation;
@@ -369,23 +372,30 @@ impl PrepareKernel<AkitaField, InstructionRaVirtualization<AkitaField>>
                     && early.seed.cycle == relation.instruction_read_raf_cycle()
             })
             .map(|early| early.pending);
-        // The 4-bit GPU path omits q(0), which is needed when an equality coordinate is 1.
-        let offloaded = if relation.committed_chunk_bits() == AKITA_CHUNK_BITS
-            && self.config.admits(trace_elements)
-            && !relation
-                .instruction_read_raf_cycle()
-                .contains(&AkitaField::one())
+        let offloaded = if relation.committed_chunk_bits() != AKITA_CHUNK_BITS {
+            Err(Decline::UnsupportedShape(
+                "committed chunks are not four bits wide",
+            ))
+        } else if !self.config.admits(trace_elements) {
+            Err(Decline::BelowMinimumSize)
+        } else if relation
+            .instruction_read_raf_cycle()
+            .contains(&AkitaField::one())
         {
+            // The 4-bit GPU path omits q(0), which an equality coordinate of 1 needs.
+            Err(Decline::UnsupportedShape("an equality coordinate is one"))
+        } else {
             OptimizedInstructionRaVirtualizationKernel::metal_offloaded(
                 relation,
                 inputs.challenges.gamma,
             )?
-        } else {
-            None
+            .ok_or(Decline::UnsupportedShape(
+                "no offloaded instruction RA table layout",
+            ))
         };
-        let Some((cpu, chunk_tables)) = offloaded else {
-            drop(early);
-            return OptimizedInstructionRaVirtualization.prepare(session, witness, inputs);
+        let (cpu, chunk_tables) = match offloaded {
+            Ok(offloaded) => offloaded,
+            Err(decline) => return Ok(Err(decline)),
         };
 
         let (e_in_capacity, e_out_capacity) = {
@@ -441,19 +451,19 @@ impl PrepareKernel<AkitaField, InstructionRaVirtualization<AkitaField>>
         let sequence = match sequence {
             Ok(sequence) => sequence,
             Err(error) if is_instruction_ra_capacity_error(&error) => {
-                return OptimizedInstructionRaVirtualization.prepare(session, witness, inputs);
+                return Ok(Err(Decline::DeviceLimit));
             }
-            Err(error) => return Err(KernelError::SumcheckKernel(metal_error(&error))),
+            Err(error) => return Err(device_error(error)),
         };
         let host_elements = cpu.metal_num_polys() * self.config.cutoff_elements;
-        Ok(Box::new(MetalInstructionRaVirtualizationKernel {
+        Ok(Ok(Box::new(MetalInstructionRaVirtualizationKernel {
             cpu,
             gamma: inputs.challenges.gamma,
             early,
             sequence: Some(sequence),
             host_tail: vec![AkitaField::zero(); host_elements],
             cutoff_elements: self.config.cutoff_elements,
-        }))
+        })))
     }
 }
 
@@ -619,7 +629,7 @@ mod tests {
     use crate::metal::spartan_outer::{try_checkout_column_pool, ColumnBuffers, ColumnPool};
     use crate::optimized::booleanity::testing::{mixed_rows, with_trace_backend};
     use crate::optimized::parity::{probe_input_claim, run_lockstep};
-    use crate::ReferenceBackend;
+    use crate::{PrepareKernel, ReferenceBackend};
 
     fn point(seed: u64, step: u64, n: usize) -> Vec<AkitaField> {
         (0..n as u64)
@@ -672,7 +682,9 @@ mod tests {
         let mut cpu = OptimizedInstructionRaVirtualization
             .prepare(&mut ProofSession::default(), backend, inputs())
             .unwrap();
-        let mut metal = metal_kernel.prepare(session, backend, inputs()).unwrap();
+        let mut metal = device_slot(metal_kernel, OptimizedInstructionRaVirtualization)
+            .prepare(session, backend, inputs())
+            .unwrap();
         run_lockstep(cpu.as_mut(), metal.as_mut(), claim, binds);
         assert_eq!(
             cpu.output_claims(&claims).unwrap(),
@@ -935,7 +947,7 @@ mod tests {
                     ..Default::default()
                 },
             }
-            .prepare(
+            .admit(
                 &mut ProofSession::default(),
                 backend,
                 ProverInputs {
@@ -947,12 +959,7 @@ mod tests {
             );
             assert!(matches!(
                 result,
-                Err(KernelError::SumcheckKernel(
-                    SumcheckKernelError::ComputeBackend {
-                        backend: "metal",
-                        ..
-                    }
-                ))
+                Err(KernelError::Device { source }) if source.is::<MetalError>()
             ));
             assert_eq!(fail.injected_count(), 1);
         });

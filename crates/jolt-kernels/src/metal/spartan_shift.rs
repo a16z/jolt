@@ -11,7 +11,7 @@ use super::solinas::{
     EarlyStage3FoldsShare, MetalError, SolinasMetal, Stage3FoldShare, TracePlane,
 };
 use super::spartan_outer::metal_error;
-use super::MetalBackend;
+use super::{device_error, MetalBackend};
 use crate::optimized::spartan_shift::{OptimizedSpartanShift, ShiftDenseFoldFn, ShiftFolds};
 use crate::{JoltBackend, KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel};
 
@@ -122,7 +122,7 @@ impl PrepareKernel<AkitaField, SpartanShift<AkitaField>> for DeferredSpartanShif
         let rounds = inputs.relation.rounds();
         let cycles = 1usize.checked_shl(rounds as u32).unwrap_or(0);
         let dense_fold = stage3_trace_plane(&self.context, witness, cycles)
-            .map_err(|error| KernelError::SumcheckKernel(metal_error(&error)))?
+            .map_err(device_error)?
             .map(|plane| {
                 let share = Arc::new(Stage3FoldShare::new(
                     Arc::clone(&self.context),
@@ -145,10 +145,7 @@ impl PrepareKernel<AkitaField, SpartanShift<AkitaField>> for DeferredSpartanShif
             &inputs,
             move || {
                 if let Some(share) = early_gpu {
-                    if let Some(folds) = share
-                        .take_shift()
-                        .map_err(|error| KernelError::SumcheckKernel(metal_error(&error)))?
-                    {
+                    if let Some(folds) = share.take_shift().map_err(device_error)? {
                         return Ok(Some(folds));
                     }
                 }

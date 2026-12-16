@@ -18,7 +18,7 @@ use super::solinas::{
     ProductTablesPool, SolinasMetal,
 };
 use super::spartan_outer::{drop_sequence, metal_error};
-use super::MetalBackend;
+use super::{device_error, MetalBackend};
 use crate::optimized::instruction_claim_reduction::OptimizedInstructionClaimReductionKernel;
 use crate::optimized::stage2_openings::Stage2Openings;
 use crate::optimized::support::BundleStore;
@@ -188,7 +188,7 @@ impl PrepareKernel<AkitaField, InstructionClaimReduction<AkitaField>>
                         }
                         Err(error) => {
                             drop(pair_guard.take());
-                            Err(KernelError::SumcheckKernel(metal_error(&error)))
+                            Err(device_error(error))
                         }
                     }
                 },

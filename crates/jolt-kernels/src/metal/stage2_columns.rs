@@ -22,10 +22,8 @@ use super::solinas::{
     STAGE2_LEFT_OPERAND_IS_INPUT, STAGE2_NEXT_IS_NOOP, STAGE2_NOOP_STEP_DOWN, STAGE2_NOOP_STEP_UP,
     STAGE2_RIGHT_INPUT_NEGATIVE,
 };
-use super::spartan_product::{
-    is_product_capacity_refusal, metal_error, ProductRemainderMetalConfig,
-};
-use super::MetalBackend;
+use super::spartan_product::{is_product_capacity_refusal, ProductRemainderMetalConfig};
+use super::{device_error, MetalBackend};
 #[cfg(not(feature = "field-inline"))]
 use crate::optimized::spartan_product::ProductUniskipSums;
 use crate::optimized::spartan_product::{
@@ -346,7 +344,7 @@ impl UniskipKernel<AkitaField, ProductRemainder<AkitaField>, ProductUniskipUpstr
                     start_stage3_early(session);
                     return OptimizedProductUniskip.prepare(session, log_t, tau_low, witness);
                 }
-                Err(error) => return Err(KernelError::SumcheckKernel(metal_error(&error))),
+                Err(error) => return Err(device_error(error)),
             }
         }
         start_stage3_early(session);
@@ -366,14 +364,14 @@ impl UniskipKernel<AkitaField, ProductRemainder<AkitaField>, ProductUniskipUpstr
             Err(error) if is_product_capacity_refusal(&error) => {
                 return OptimizedProductUniskip.prepare(session, log_t, tau_low, witness);
             }
-            Err(error) => return Err(KernelError::SumcheckKernel(metal_error(&error))),
+            Err(error) => return Err(device_error(error)),
         };
         let rows = match columns.rows_mut() {
             Ok(rows) => rows.as_mut_ptr(),
             Err(error) if is_product_capacity_refusal(&error) => {
                 return OptimizedProductUniskip.prepare(session, log_t, tau_low, witness);
             }
-            Err(error) => return Err(KernelError::SumcheckKernel(metal_error(&error))),
+            Err(error) => return Err(device_error(error)),
         };
         let writer = ColumnWriter {
             rows,
@@ -406,7 +404,6 @@ mod error_propagation_tests {
     use crate::metal::solinas::fault_injection::FailNextCommitGuard;
     use crate::metal::MetalConfig;
     use crate::optimized::testing::{ram_fixture, FixtureShape};
-    use crate::SumcheckKernelError;
 
     #[test]
     fn uniskip_prepare_and_opening_values_propagate_command_failure() {
@@ -434,12 +431,7 @@ mod error_propagation_tests {
             let _fail = FailNextCommitGuard::fail_at(&metal.context, 1);
             assert!(matches!(
                 uniskip.prepare(&mut ProofSession::default(), log_t, &tau_low, &witness),
-                Err(KernelError::SumcheckKernel(
-                    SumcheckKernelError::ComputeBackend {
-                        backend: "metal",
-                        ..
-                    }
-                ))
+                Err(KernelError::Device { source }) if source.is::<MetalError>()
             ));
         }
 

@@ -30,7 +30,8 @@ use super::solinas::registers_read_write::{
 use super::solinas::{MetalError, SolinasMetal};
 use super::spartan_outer::{checkout_column_pool, ColumnPool};
 use super::spartan_product::metal_error;
-use super::MetalBackend;
+use super::{device_error, device_slot, MetalBackend};
+use crate::device::{Admission, AdmitKernel, Decline};
 use crate::optimized::registers_read_write::{
     AlignedPackedRegisterRows, AlignedPackedRegisterRowsError, OptimizedRegistersReadWrite,
     SharedRdIndices,
@@ -39,8 +40,7 @@ use crate::optimized::support::{
     eq_round_error, run_in_head_start_pool_with_threads, GruenRoundMessage, HeadStartQos,
 };
 use crate::{
-    JoltBackend, KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel,
-    SumcheckKernelError,
+    JoltBackend, KernelError, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
 };
 
 const SEQUENCE_LOG_T: RangeInclusive<usize> = 7..=28;
@@ -84,11 +84,14 @@ where
             tracing::warn!(%error, "Metal registers read-write pipeline prewarm failed");
         }
     }
-    backend.registers_read_write = Box::new(MetalRegistersReadWrite {
-        context: Arc::clone(&metal.context),
-        config: metal.config.registers_read_write,
-        outer_workspace: Arc::clone(&metal.outer_workspace),
-    });
+    backend.registers_read_write = Box::new(device_slot(
+        MetalRegistersReadWrite {
+            context: Arc::clone(&metal.context),
+            config: metal.config.registers_read_write,
+            outer_workspace: Arc::clone(&metal.outer_workspace),
+        },
+        OptimizedRegistersReadWrite,
+    ));
 }
 
 /// Holds a head start's device work until stage 2 opens the gate.
@@ -289,34 +292,42 @@ impl Drop for EarlyRegisterRows {
     }
 }
 
-fn fallback_cpu(
+type RegistersAdmission = Admission<AkitaField, RegistersReadWriteChecking<AkitaField>>;
+
+/// The bytecode pushforwards start whether the device or the CPU kernel
+/// proves the member.
+fn decline(
     session: &mut ProofSession,
-    witness: &dyn JoltWitnessPlane<AkitaField>,
-    inputs: ProverInputs<'_, AkitaField, RegistersReadWriteChecking<AkitaField>>,
-) -> Result<KernelBox, KernelError<AkitaField>> {
+    reason: Decline,
+) -> Result<RegistersAdmission, KernelError<AkitaField>> {
     EarlyInstructionReadRaf::begin_bytecode_pushforwards(session);
-    OptimizedRegistersReadWrite.prepare(session, witness, inputs)
+    Ok(Err(reason))
 }
 
-impl PrepareKernel<AkitaField, RegistersReadWriteChecking<AkitaField>> for MetalRegistersReadWrite {
-    fn prepare(
+impl AdmitKernel<AkitaField, RegistersReadWriteChecking<AkitaField>> for MetalRegistersReadWrite {
+    fn admit(
         &self,
         session: &mut ProofSession,
         witness: &dyn JoltWitnessPlane<AkitaField>,
         inputs: ProverInputs<'_, AkitaField, RegistersReadWriteChecking<AkitaField>>,
-    ) -> Result<KernelBox, KernelError<AkitaField>> {
+    ) -> Result<RegistersAdmission, KernelError<AkitaField>> {
         let dimensions = inputs.relation.register_dimensions();
         let log_t = dimensions.log_t();
         let cycles = 1usize << log_t;
-        let admitted = cycles >= self.config.trace_cutoff_elements
-            && SEQUENCE_LOG_T.contains(&log_t)
+        if cycles < self.config.trace_cutoff_elements {
+            return decline(session, Decline::BelowMinimumSize);
+        }
+        let sequenced = SEQUENCE_LOG_T.contains(&log_t)
             && inputs.points.rd_write_value.len() == log_t
             && dimensions.phase1_num_rounds() == log_t;
         let Some(access) = witness
             .random_access()
-            .filter(|access| admitted && cycles <= access.cycles())
+            .filter(|access| sequenced && cycles <= access.cycles())
         else {
-            return fallback_cpu(session, witness, inputs);
+            return decline(
+                session,
+                Decline::UnsupportedShape("no register cycle sequence for this trace"),
+            );
         };
         let _span = tracing::info_span!("MetalRegistersReadWrite::prepare", cycles).entered();
         let physical_rows = access.physical_cycles().min(cycles);
@@ -333,7 +344,10 @@ impl PrepareKernel<AkitaField, RegistersReadWriteChecking<AkitaField>> for Metal
         }) {
             Ok(source) => source,
             Err(EarlyRegisterRowsError::Rows(AlignedPackedRegisterRowsError::Capacity(_))) => {
-                return fallback_cpu(session, witness, inputs);
+                return decline(
+                    session,
+                    Decline::UnsupportedShape("more active registers than the device state holds"),
+                );
             }
             Err(EarlyRegisterRowsError::Rows(AlignedPackedRegisterRowsError::Witness(error))) => {
                 return Err(KernelError::Witness(error));
@@ -342,7 +356,7 @@ impl PrepareKernel<AkitaField, RegistersReadWriteChecking<AkitaField>> for Metal
                 return Err(KernelError::InvariantViolation { reason });
             }
             Err(EarlyRegisterRowsError::Metal(error)) => {
-                return Err(KernelError::SumcheckKernel(metal_error(&error)));
+                return Err(device_error(error));
             }
             Err(EarlyRegisterRowsError::Spawn(error)) => {
                 return Err(KernelError::SumcheckKernel(
@@ -378,9 +392,9 @@ impl PrepareKernel<AkitaField, RegistersReadWriteChecking<AkitaField>> for Metal
         } {
             Ok(sequence) => sequence,
             Err(error) if error.is_capacity_error() => {
-                return fallback_cpu(session, witness, inputs);
+                return decline(session, Decline::DeviceLimit);
             }
-            Err(error) => return Err(KernelError::SumcheckKernel(metal_error(&error))),
+            Err(error) => return Err(device_error(error)),
         };
         session.park(shared_rd);
         if let Some((slot_a, slot_b, lease)) = checkout_column_pool(&self.outer_workspace, |_| true)
@@ -392,7 +406,7 @@ impl PrepareKernel<AkitaField, RegistersReadWriteChecking<AkitaField>> for Metal
         // Start bytecode pushforwards after building `gruen` so their domain
         // scan on the global Rayon pool cannot starve this prepare.
         EarlyInstructionReadRaf::begin_bytecode_pushforwards(session);
-        Ok(Box::new(MetalRegistersReadWriteKernel {
+        Ok(Ok(Box::new(MetalRegistersReadWriteKernel {
             sequence,
             operand_rows,
             continuation: None,
@@ -402,7 +416,7 @@ impl PrepareKernel<AkitaField, RegistersReadWriteChecking<AkitaField>> for Metal
             gamma,
             dimensions,
             finished: false,
-        }))
+        })))
     }
 }
 
@@ -641,7 +655,7 @@ mod tests {
     use crate::metal::solinas::fault_injection::FailNextCommitGuard;
     use crate::optimized::parity::run_lockstep;
     use crate::optimized::registers_read_write::test_support::{structured_fixture, TraceFixture};
-    use crate::ReferenceBackend;
+    use crate::{PrepareKernel, ReferenceBackend};
 
     fn point(len: usize, seed: u64) -> Vec<AkitaField> {
         (0..len as u64)
@@ -759,14 +773,20 @@ mod tests {
                 .map_or_else(ColumnPool::default, |(a, b)| {
                     dirty_workspace_pool(context.device(), a, b)
                 });
-            let slot = MetalRegistersReadWrite {
-                context,
-                config: opts.config,
-                outer_workspace: Arc::clone(&outer_workspace),
-            };
+            let slot = device_slot(
+                MetalRegistersReadWrite {
+                    context,
+                    config: opts.config,
+                    outer_workspace: Arc::clone(&outer_workspace),
+                },
+                OptimizedRegistersReadWrite,
+            );
             let mut session = ProofSession::default();
             if opts.early_start {
-                EarlyRegisterRows::start(&mut session, witness, slot.config, &slot.context);
+                let MetalRegistersReadWrite {
+                    config, context, ..
+                } = &slot.device;
+                EarlyRegisterRows::start(&mut session, witness, *config, context);
                 assert!(EarlyRegisterRows::started(&session));
             }
             let mut metal = slot.prepare(&mut session, witness, inputs()).unwrap();
@@ -978,11 +998,14 @@ mod tests {
             trace_cutoff_elements: 1,
             ..RegistersReadWriteMetalConfig::default()
         };
-        let slot = MetalRegistersReadWrite {
-            context: Arc::clone(&context),
-            config,
-            outer_workspace: ColumnPool::default(),
-        };
+        let slot = device_slot(
+            MetalRegistersReadWrite {
+                context: Arc::clone(&context),
+                config,
+                outer_workspace: ColumnPool::default(),
+            },
+            OptimizedRegistersReadWrite,
+        );
         structured_fixture(600).with_plane(log_t, |witness| {
             let (relation, claims, points, challenges) =
                 zero_inputs(log_t, AkitaField::from_u64(31));
@@ -1001,12 +1024,7 @@ mod tests {
             drop(fail);
             assert!(matches!(
                 err,
-                Some(KernelError::SumcheckKernel(
-                    SumcheckKernelError::ComputeBackend {
-                        backend: "metal",
-                        ..
-                    }
-                ))
+                Some(KernelError::Device { source }) if source.is::<MetalError>()
             ));
             wait_for_background_work();
 

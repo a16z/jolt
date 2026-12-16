@@ -29,7 +29,7 @@ use super::solinas::{
     RamCycleHandoff, RamCyclePrefix, RamCycleSecondLevel, SolinasMetal, ValChunk, VAL_CHUNK_TARGET,
 };
 use super::spartan_product::metal_error;
-use super::MetalBackend;
+use super::{device_error, MetalBackend};
 use crate::optimized::ram_read_write::{CycleMajorEntry, RamReadWriteKernel, NO_ACCESS};
 use crate::optimized::ram_trace::{BesideRamColumns, RamAccessColumns};
 use crate::optimized::support::{
@@ -355,7 +355,10 @@ impl PrepareKernel<AkitaField, RamReadWriteChecking<AkitaField>> for MetalRamRea
             })),
             Ok(None) | Err(PrefixFillError::Metal(MetalError::EmptyInput)) => Ok(Box::new(cpu)),
             Err(PrefixFillError::Metal(error)) if error.is_capacity_error() => Ok(Box::new(cpu)),
-            Err(error) => Err(KernelError::SumcheckKernel(metal_error(&error))),
+            Err(PrefixFillError::Metal(error)) => Err(device_error(error)),
+            Err(error @ PrefixFillError::Spawn(_)) => {
+                Err(KernelError::SumcheckKernel(metal_error(&error)))
+            }
         }
     }
 }

@@ -32,7 +32,7 @@ use super::solinas::{
     ADDRESS_RAF_BINS, ADDRESS_SUFFIX_TABLES,
 };
 use super::spartan_outer::{try_checkout_column_pool, ColumnPool};
-use super::MetalBackend;
+use super::{device_error, MetalBackend};
 use crate::optimized::booleanity::metal::DeferredBooleanityRows;
 use crate::optimized::bytecode_read_raf::{
     BytecodePushforwardSeed, ColumnsPoll, EarlyPushforwards,
@@ -471,7 +471,7 @@ impl MetalInstructionReadRaf {
         let merged = match self.merge_scan_rows(&rows, trace_elements) {
             Ok(merged) => merged,
             Err(error) if is_address_capacity_error(&error) => return Ok(None),
-            Err(error) => return Err(KernelError::SumcheckKernel(metal_error(&error))),
+            Err(error) => return Err(device_error(error)),
         };
         let present_tables = merged
             .selected_tables
@@ -505,21 +505,19 @@ impl MetalInstructionReadRaf {
         {
             Ok(address) => address,
             Err(error) if is_address_capacity_error(&error) => return Ok(None),
-            Err(error) => return Err(KernelError::SumcheckKernel(metal_error(&error))),
+            Err(error) => return Err(device_error(error)),
         };
         let suffix_len =
             OptimizedInstructionReadRafKernel::<AkitaField>::metal_first_phase_suffix_len();
         let sums = address
             .sequence
             .phase(suffix_len as u32, None)
-            .map_err(|error| KernelError::SumcheckKernel(metal_error(&error)))?;
+            .map_err(device_error)?;
         let Some(EarlyPlaneAndClaims {
             plane,
             claim_columns,
             claim_bytes,
-        }) = plane_state
-            .finish()
-            .map_err(|error| KernelError::SumcheckKernel(metal_error(&error)))?
+        }) = plane_state.finish().map_err(device_error)?
         else {
             return Ok(None);
         };
@@ -766,7 +764,7 @@ impl PrepareKernel<AkitaField, InstructionReadRaf<AkitaField>> for MetalInstruct
             match session.take::<EarlyCycleTables>() {
                 Some(EarlyCycleTables::Ready(tables)) => Some(tables),
                 Some(EarlyCycleTables::Failed(error)) => {
-                    return Err(KernelError::SumcheckKernel(metal_error(&error)));
+                    return Err(device_error(error));
                 }
                 None => match self.context.prefault_pooled_product_tables(
                     &self.product_tables_pool,
@@ -775,7 +773,7 @@ impl PrepareKernel<AkitaField, InstructionReadRaf<AkitaField>> for MetalInstruct
                 ) {
                     Ok(tables) => Some(tables),
                     Err(error) if is_product_capacity_error(&error) => None,
-                    Err(error) => return Err(KernelError::SumcheckKernel(metal_error(&error))),
+                    Err(error) => return Err(device_error(error)),
                 },
             }
         } else {
@@ -815,12 +813,12 @@ impl PrepareKernel<AkitaField, InstructionReadRaf<AkitaField>> for MetalInstruct
             let plane = match plane {
                 Ok(plane) => Some(plane),
                 Err(error) if error.is_capacity_error() => None,
-                Err(error) => return Err(KernelError::SumcheckKernel(metal_error(&error))),
+                Err(error) => return Err(device_error(error)),
             };
             let address = match address {
                 Some(Ok(address)) => Some(address),
                 Some(Err(error)) if is_address_capacity_error(&error) => None,
-                Some(Err(error)) => return Err(KernelError::SumcheckKernel(metal_error(&error))),
+                Some(Err(error)) => return Err(device_error(error)),
                 None => None,
             };
             if device_address && address.is_none() {
@@ -849,7 +847,7 @@ impl PrepareKernel<AkitaField, InstructionReadRaf<AkitaField>> for MetalInstruct
             {
                 Ok(Some(storage)) => session.park(storage),
                 Ok(None) => {}
-                Err(error) => return Err(KernelError::SumcheckKernel(metal_error(&error))),
+                Err(error) => return Err(device_error(error)),
             }
         } else {
             // Release the unused spares before preparing the cycle phase to limit peak memory.
@@ -1459,12 +1457,7 @@ mod tests {
         });
         assert!(matches!(
             prepared_err,
-            Some(KernelError::SumcheckKernel(
-                SumcheckKernelError::ComputeBackend {
-                    backend: "metal",
-                    ..
-                }
-            ))
+            Some(KernelError::Device { source }) if source.is::<MetalError>()
         ));
         assert!(injected >= 1);
         Ok(())

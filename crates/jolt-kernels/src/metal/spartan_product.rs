@@ -19,7 +19,7 @@ use super::solinas::{
     ProductSequenceConfig, ProductTablesPool, SolinasMetal, Stage2Columns, Stage2OpeningBlocks,
 };
 use super::spartan_shift::EarlyStage3FoldsSlot;
-use super::MetalBackend;
+use super::{device_error, MetalBackend};
 use crate::mem::drop_in_background_thread;
 use crate::optimized::spartan_product::{OffloadedProductRemainder, OptimizedProductRemainder};
 use crate::{
@@ -169,9 +169,7 @@ impl PrepareKernel<AkitaField, ProductRemainder<AkitaField>> for MetalProductRem
                 Ok(sequence) => {
                     let sequence = sequence?;
                     if cols.is_none() {
-                        sequence
-                            .make_resident()
-                            .map_err(|error| KernelError::SumcheckKernel(metal_error(&error)))?;
+                        sequence.make_resident().map_err(device_error)?;
                     } else {
                         host.offload_tables();
                     }
@@ -185,7 +183,7 @@ impl PrepareKernel<AkitaField, ProductRemainder<AkitaField>> for MetalProductRem
                     }) as Box<_>)
                 }
                 Err(error) if is_product_capacity_refusal(&error) => host.into_host(),
-                Err(error) => Err(KernelError::SumcheckKernel(metal_error(&error))),
+                Err(error) => Err(device_error(error)),
             }
         })
     }

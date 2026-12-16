@@ -28,13 +28,16 @@ mod spartan_shift;
 mod stage2_columns;
 
 use jolt_akita::AkitaField;
+use jolt_verifier::stages::relations::ConcreteSumcheck;
 use jolt_witness::RandomAccessRows;
 #[cfg(target_os = "macos")]
 use libc::qos_class_t::QOS_CLASS_USER_INITIATED;
 
+use crate::device::{DeviceSlot, Policy};
 use crate::optimized::ram_trace::RamAccessColumns;
-use crate::ProofSession;
+use crate::{KernelError, PrepareKernel, ProofSession};
 use instruction_read_raf::EarlyInstructionReadRaf;
+use solinas::MetalError;
 
 pub use backend::{MetalBackend, MetalConfig};
 pub use bytecode_read_raf::BytecodeReadRafMetalConfig;
@@ -43,6 +46,31 @@ pub use instruction_ra_virtualization::InstructionRaVirtualizationMetalConfig;
 pub use instruction_read_raf::InstructionReadRafMetalConfig;
 pub use ram_read_write::RamReadWriteMetalConfig;
 pub use registers_read_write::RegistersReadWriteMetalConfig;
+
+/// A Metal kernel that can decline a whole member, in front of the CPU kernel
+/// it replaces. The policy is fixed: the other Metal slots finish on the CPU
+/// kernel they wrap and cannot decline, so there is no strict mode to offer.
+fn device_slot<K, R>(
+    device: K,
+    fallback: impl PrepareKernel<AkitaField, R> + 'static,
+) -> DeviceSlot<K, AkitaField, R>
+where
+    R: ConcreteSumcheck<AkitaField>,
+{
+    DeviceSlot {
+        device,
+        fallback: Box::new(fallback),
+        policy: Policy::Fallback,
+    }
+}
+
+/// A device failure while a member is prepared. A failure in a round is a
+/// [`SumcheckKernelError::ComputeBackend`](crate::SumcheckKernelError::ComputeBackend).
+fn device_error(error: MetalError) -> KernelError<AkitaField> {
+    KernelError::Device {
+        source: Box::new(error),
+    }
+}
 
 pub(crate) fn begin_stage4_head_starts(metal: &MetalBackend, session: &mut ProofSession) {
     EarlyInstructionReadRaf::begin_cycle_table_fill(metal, session);

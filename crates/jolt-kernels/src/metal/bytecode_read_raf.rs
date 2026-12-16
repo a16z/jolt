@@ -22,7 +22,7 @@ use super::solinas::{
     ProductSequenceConfig, SolinasMetal, SpareProductTables,
 };
 use super::spartan_product::metal_error;
-use super::MetalBackend;
+use super::{device_error, MetalBackend};
 use crate::optimized::bytecode_read_raf::{bytecode_cycle_column, BytecodeCycleHost, ColumnsPoll};
 use crate::optimized::constant_suffix::ConstantSuffix;
 use crate::optimized::instruction_read_raf::InstructionCycleRow;
@@ -379,7 +379,7 @@ impl PrepareKernel<AkitaField, BytecodeReadRafCycle<AkitaField>> for MetalByteco
                 }))
             }
             Err(error) if error.is_capacity_error() => Ok(cpu.into_kernel()),
-            Err(error) => Err(KernelError::SumcheckKernel(metal_error(&error))),
+            Err(error) => Err(device_error(error)),
         }
     }
 }

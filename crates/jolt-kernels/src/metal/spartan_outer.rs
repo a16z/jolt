@@ -48,7 +48,7 @@ use super::solinas::{
 };
 use super::spartan_product::ProductRemainderMetalConfig;
 use super::stage2_columns::SPARTAN_COLUMNS_SUPPORTED;
-use super::MetalBackend;
+use super::{device_error, MetalBackend};
 use crate::mem::drop_in_background_thread;
 use crate::optimized::ram_read_write::EarlyRamValFinal;
 #[cfg(not(feature = "field-inline"))]
@@ -1966,7 +1966,7 @@ impl MetalOuterRemainder {
             (None, None) => match PendingOuterColumns::prefault(&self.context, cycles) {
                 Ok(pending) => Some(pending),
                 Err(error) if error.is_capacity_error() => return Ok(false),
-                Err(error) => return Err(KernelError::SumcheckKernel(metal_error(&error))),
+                Err(error) => return Err(device_error(error)),
             },
         };
         if let Some(early) = &mut early {
@@ -1986,12 +1986,12 @@ impl MetalOuterRemainder {
                 pending
                     .stage1
                     .rows_mut()
-                    .map_err(|error| KernelError::SumcheckKernel(metal_error(&error)))?
+                    .map_err(device_error)?
                     .as_mut_ptr(),
                 pending
                     .stage2
                     .rows_mut()
-                    .map_err(|error| KernelError::SumcheckKernel(metal_error(&error)))?
+                    .map_err(device_error)?
                     .as_mut_ptr(),
             ),
             (None, None) => return Ok(false),
@@ -2098,21 +2098,15 @@ impl MetalOuterRemainder {
                 if pass_overflow {
                     OptimizedOuterUniskip.prepare(session, log_t, tau, witness)?;
                     (None, true, cycles)
-                } else if let Some(device_error) =
+                } else if let Some(share_error) =
                     share.as_ref().and_then(UniskipShare::take_device_error)
                 {
-                    if !device_error.is_capacity_error() {
-                        return Err(KernelError::SumcheckKernel(metal_error(&device_error)));
+                    if !share_error.is_capacity_error() {
+                        return Err(device_error(share_error));
                     }
                     if let Some(columns) = written.as_mut() {
-                        let s1 = columns
-                            .stage1
-                            .rows_mut()
-                            .map_err(|error| KernelError::SumcheckKernel(metal_error(&error)))?;
-                        let s2 = columns
-                            .stage2
-                            .rows_mut()
-                            .map_err(|error| KernelError::SumcheckKernel(metal_error(&error)))?;
+                        let s1 = columns.stage1.rows_mut().map_err(device_error)?;
+                        let s2 = columns.stage2.rows_mut().map_err(device_error)?;
                         let writer = OuterColumnWriter::new(
                             s1.as_mut_ptr(),
                             s2.as_mut_ptr(),
@@ -2268,14 +2262,14 @@ impl PrepareKernel<AkitaField, OuterRemainder<AkitaField>> for MetalOuterRemaind
                     match fill_result {
                         Ok(q_evals) => first_q_evals = Some(q_evals),
                         Err(error) if error.is_capacity_error() => return host.into_host(),
-                        Err(error) => return Err(KernelError::SumcheckKernel(metal_error(&error))),
+                        Err(error) => return Err(device_error(error)),
                     }
                     host.offload_tables();
                 }
                 if !resident {
                     if let Err(error) = sequence.make_resident() {
                         if !error.is_capacity_error() {
-                            return Err(KernelError::SumcheckKernel(metal_error(&error)));
+                            return Err(device_error(error));
                         }
                     }
                 }
@@ -2291,7 +2285,7 @@ impl PrepareKernel<AkitaField, OuterRemainder<AkitaField>> for MetalOuterRemaind
                 }))
             }
             Err(error) if error.is_capacity_error() => host.into_host(),
-            Err(error) => Err(KernelError::SumcheckKernel(metal_error(&error))),
+            Err(error) => Err(device_error(error)),
         }
     }
 }
@@ -2870,10 +2864,7 @@ mod tests {
             assert!(fail.injected_count() >= 1);
             assert!(matches!(
                 err,
-                KernelError::SumcheckKernel(SumcheckKernelError::ComputeBackend {
-                    backend: "metal",
-                    ..
-                })
+                KernelError::Device { source } if source.is::<MetalError>()
             ));
         });
     }

@@ -16,7 +16,7 @@ use rayon::prelude::*;
 use super::deferred::DeferredKernel;
 use super::solinas::{MetalError, RamValIncrementChunk, RamValSequence, RamValSequenceInput};
 use super::spartan_product::metal_error;
-use super::MetalBackend;
+use super::{device_error, MetalBackend};
 use crate::optimized::ram_trace::{validate_addresses, RamAccessColumns};
 use crate::optimized::support::{pin_derived_term, triple_product_round_evals, RoundProgress};
 use crate::optimized::OptimizedBackend;
@@ -111,7 +111,7 @@ impl PrepareKernel<AkitaField, RamValCheck<AkitaField>> for MetalBackend {
                                     MetalError::UnsupportedRamRaExecutionWidth { .. }
                                 ) => {}
                         Err(error) => {
-                            return Err(KernelError::SumcheckKernel(metal_error(&error)));
+                            return Err(device_error(error));
                         }
                     }
                 }
