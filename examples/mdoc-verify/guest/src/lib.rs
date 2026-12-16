@@ -19,6 +19,10 @@
 //!
 //! Like the original, the MSO parser matches byte patterns rather than
 //! decoding CBOR in full, so it fixes the layout of the test credential.
+//!
+//! [`verify_mdoc_mldsa`] and [`verify_mdoc_mldsa_plain`] check the same
+//! statement with ML-DSA-44 issuer and device signatures, with and without
+//! inlines.
 
 #![cfg_attr(feature = "guest", no_std)]
 
@@ -260,7 +264,25 @@ struct Attribute<'a> {
     value: &'a [u8],
 }
 
-impl Attribute<'_> {
+impl<'a> Attribute<'a> {
+    /// The disclosed attributes in the public-input layout
+    /// `[2: n][n × ([2: len][name space][2: len][identifier][2: len][CBOR value])]`.
+    fn read_list(public: &mut Reader<'a>) -> Option<Vec<Self>> {
+        (0..public.u16()?)
+            .map(|_| {
+                let mut field = || {
+                    let len = public.u16()?;
+                    public.take(len)
+                };
+                Some(Attribute {
+                    namespace: field()?,
+                    identifier: field()?,
+                    value: field()?,
+                })
+            })
+            .collect()
+    }
+
     /// The `digestID` of `item`, a tagged `IssuerSignedItem`
     /// `#6.24(bstr .cbor { digestID, random, elementIdentifier, elementValue })`,
     /// when the item carries this attribute's identifier and value. Fails with
@@ -305,6 +327,31 @@ impl Attribute<'_> {
     }
 }
 
+/// Checks that each hidden item carries its disclosed attribute and that the
+/// MSO signs the item's digest, computed by `sha256`, under the item's
+/// `digestID` in the attribute's name space. Returns [`VALID`] or a failure
+/// code.
+fn check_attributes(
+    mso: &[u8],
+    items: &[&[u8]],
+    disclosed: &[Attribute],
+    sha256: impl Fn(&[u8]) -> [u8; 32],
+) -> u32 {
+    if items.len() != disclosed.len() {
+        return ATTRIBUTE_COUNT;
+    }
+    for (item, attribute) in items.iter().zip(disclosed) {
+        let digest_id = match attribute.digest_id(item) {
+            Ok(digest_id) => digest_id,
+            Err(code) => return code,
+        };
+        if signed_digest(mso, attribute.namespace, digest_id) != Some(sha256(item)) {
+            return ATTRIBUTE_NOT_SIGNED;
+        }
+    }
+    VALID
+}
+
 /// Verifies an mDOC presentation and returns [`VALID`] or a failure code.
 /// A bad signature or an off-curve key spoils the proof instead.
 ///
@@ -347,19 +394,7 @@ fn verify_mdoc(credential: UntrustedAdvice<Vec<u8>>, public_input: Vec<u8>) -> u
         let now: [u8; 20] = public.array()?;
         let transcript_len = public.u32()?;
         let transcript = public.take(transcript_len)?;
-        let disclosed = (0..public.u16()?)
-            .map(|_| {
-                let mut field = || {
-                    let len = public.u16()?;
-                    public.take(len)
-                };
-                Some(Attribute {
-                    namespace: field()?,
-                    identifier: field()?,
-                    value: field()?,
-                })
-            })
-            .collect::<Option<Vec<_>>>()?;
+        let disclosed = Attribute::read_list(&mut public)?;
         Some((
             mso, issuer_sig, device_sig, items, issuer_key, now, transcript, disclosed,
         ))
@@ -416,19 +451,218 @@ fn verify_mdoc(credential: UntrustedAdvice<Vec<u8>>, public_input: Vec<u8>) -> u
     jolt::end_cycle_tracking("validity");
 
     jolt::start_cycle_tracking("attributes");
-    if items.len() != disclosed.len() {
-        return ATTRIBUTE_COUNT;
-    }
-    for (item, attribute) in items.iter().zip(&disclosed) {
-        let digest_id = match attribute.digest_id(item) {
-            Ok(digest_id) => digest_id,
-            Err(code) => return code,
-        };
-        if signed_digest(mso, attribute.namespace, digest_id) != Some(sha256(item)) {
-            return ATTRIBUTE_NOT_SIGNED;
-        }
-    }
+    let result = check_attributes(mso, &items, &disclosed, sha256);
     jolt::end_cycle_tracking("attributes");
+    result
+}
 
-    VALID
+// ML-DSA-44 variant. Both signatures are ML-DSA-44 (FIPS 204) with the empty
+// context, as in a post-quantum mdoc. The COSE algorithm identifier of
+// ML-DSA-44 is -48, and the device key is a COSE_Key of key type AKP (7).
+
+/// Result code when the issuer's ML-DSA-44 signature does not verify.
+pub const ISSUER_SIGNATURE: u32 = 11;
+/// Result code when the device's ML-DSA-44 signature does not verify.
+pub const DEVICE_SIGNATURE: u32 = 12;
+
+/// FIPS 204 Table 2 sizes of an ML-DSA-44 public key and signature.
+pub const MLDSA44_PUBLIC_KEY_BYTES: usize = 1312;
+pub const MLDSA44_SIGNATURE_BYTES: usize = 2420;
+
+/// The protected header `{1: -48}` (alg ML-DSA-44) as a byte string.
+const MLDSA44_PROTECTED: [u8; 5] = [0x44, 0xA1, 0x01, 0x38, 0x2F];
+
+/// `deviceKey: {1: 7, 3: -48, -1: bstr .size 1312}`, the text key followed by
+/// the head of an AKP COSE_Key for ML-DSA-44 up to its public key bytes.
+const MLDSA44_DEVICE_KEY: [u8; 20] = [
+    0x69, b'd', b'e', b'v', b'i', b'c', b'e', b'K', b'e', b'y', 0xA3, 0x01, 0x07, 0x03, 0x38, 0x2F,
+    0x20, 0x59, 0x05, 0x20,
+];
+
+/// The ML-DSA-44 public key in the MSO's `deviceKeyInfo`.
+fn mldsa44_device_key(mso: &[u8]) -> Option<&[u8]> {
+    let at = find(mso, &MLDSA44_DEVICE_KEY, 0)? + MLDSA44_DEVICE_KEY.len();
+    mso.get(at..at + MLDSA44_PUBLIC_KEY_BYTES)
+}
+
+/// The COSE_Sign1 Sig_structure `["Signature1", h'a101382f', h'', payload]`
+/// that an ML-DSA-44 signer signs, for a payload of 256 to 65535 bytes.
+fn mldsa44_sig_structure(payload: &[u8]) -> Vec<u8> {
+    let mut input = Vec::with_capacity(payload.len() + 20);
+    input.extend_from_slice(&[0x84, 0x6A]);
+    input.extend_from_slice(b"Signature1");
+    input.extend_from_slice(&MLDSA44_PROTECTED);
+    input.push(0x40);
+    bstr_header(&mut input, payload.len());
+    input.extend_from_slice(payload);
+    input
+}
+
+/// The message the issuer signs: the Sig_structure over the MSO.
+pub fn mldsa44_issuer_message(mso: &[u8]) -> Vec<u8> {
+    mldsa44_sig_structure(mso)
+}
+
+/// The message the device signs: the Sig_structure over
+/// `#6.24(bstr .cbor DeviceAuthentication)` with empty device name spaces.
+pub fn mldsa44_device_message(transcript: &[u8]) -> Vec<u8> {
+    let mut auth = Vec::with_capacity(transcript.len() + 48);
+    auth.extend_from_slice(&[0x84, 0x74]);
+    auth.extend_from_slice(b"DeviceAuthentication");
+    auth.extend_from_slice(transcript);
+    auth.push(0x75);
+    auth.extend_from_slice(DOC_TYPE);
+    auth.extend_from_slice(&[0xD8, 0x18, 0x41, 0xA0]);
+
+    let mut tagged = Vec::with_capacity(auth.len() + 5);
+    tagged.extend_from_slice(&[0xD8, 0x18]);
+    bstr_header(&mut tagged, auth.len());
+    tagged.extend_from_slice(&auth);
+    mldsa44_sig_structure(&tagged)
+}
+
+/// The hash and signature primitives, with or without inlines.
+trait Primitives {
+    fn sha256(data: &[u8]) -> [u8; 32];
+    /// ML-DSA-44 verification with the empty context (FIPS 204 Algorithm 3).
+    fn verify_mldsa44(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool;
+}
+
+/// SHA-256, SHAKE, NTT256 and DOT8 inlines.
+struct Inlines;
+
+impl Primitives for Inlines {
+    fn sha256(data: &[u8]) -> [u8; 32] {
+        sha256(data)
+    }
+
+    fn verify_mldsa44(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+        let message = mldsa_verifier::Message::Pure { ctx: &[], msg };
+        mldsa_verifier::verify_inlines(44, pk, &message, sig)
+    }
+}
+
+/// No inlines: RustCrypto SHA-256, and the ML-DSA verifier's plain backend
+/// (SHAKE, the NTT and the dot product written for the guest).
+struct Plain;
+
+impl Primitives for Plain {
+    fn sha256(data: &[u8]) -> [u8; 32] {
+        use sha2::Digest;
+        sha2::Sha256::digest(data).into()
+    }
+
+    fn verify_mldsa44(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+        let message = mldsa_verifier::Message::Pure { ctx: &[], msg };
+        mldsa_verifier::verify_plain(44, pk, &message, sig)
+    }
+}
+
+/// The checks of [`verify_mdoc`] with ML-DSA-44 signatures. A signature that
+/// does not verify returns [`ISSUER_SIGNATURE`] or [`DEVICE_SIGNATURE`].
+fn verify_mdoc_mldsa44<P: Primitives>(credential: &[u8], public_input: &[u8]) -> u32 {
+    let mut cred = Reader {
+        bytes: credential,
+        at: 0,
+    };
+    let mut public = Reader {
+        bytes: public_input,
+        at: 0,
+    };
+    let Some(parsed) = (|| {
+        let mso_len = cred.u32()?;
+        let mso = cred.take(mso_len)?;
+        let issuer_sig = cred.take(MLDSA44_SIGNATURE_BYTES)?;
+        let device_sig = cred.take(MLDSA44_SIGNATURE_BYTES)?;
+        let items = (0..cred.u16()?)
+            .map(|_| {
+                let len = cred.u32()?;
+                cred.take(len)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let issuer_key = public.take(MLDSA44_PUBLIC_KEY_BYTES)?;
+        let now: [u8; 20] = public.array()?;
+        let transcript_len = public.u32()?;
+        let transcript = public.take(transcript_len)?;
+        let disclosed = Attribute::read_list(&mut public)?;
+        Some((
+            mso, issuer_sig, device_sig, items, issuer_key, now, transcript, disclosed,
+        ))
+    })() else {
+        return MALFORMED;
+    };
+    let (mso, issuer_sig, device_sig, items, issuer_key, now, transcript, disclosed) = parsed;
+    if !(256..65536).contains(&mso.len()) {
+        return MALFORMED;
+    }
+
+    jolt::start_cycle_tracking("mldsa_issuer");
+    let message = mldsa44_issuer_message(mso);
+    let issuer_ok = P::verify_mldsa44(issuer_key, &message, issuer_sig);
+    jolt::end_cycle_tracking("mldsa_issuer");
+    if !issuer_ok {
+        return ISSUER_SIGNATURE;
+    }
+
+    let Some(device_key) = mldsa44_device_key(mso) else {
+        return NO_DEVICE_KEY;
+    };
+
+    jolt::start_cycle_tracking("mldsa_device");
+    let message = mldsa44_device_message(transcript);
+    let device_ok = P::verify_mldsa44(device_key, &message, device_sig);
+    jolt::end_cycle_tracking("mldsa_device");
+    if !device_ok {
+        return DEVICE_SIGNATURE;
+    }
+
+    let (Some(from), Some(until)) = (
+        tagged_date(mso, b"validFrom"),
+        tagged_date(mso, b"validUntil"),
+    ) else {
+        return NO_VALIDITY;
+    };
+    if now < from {
+        return NOT_YET_VALID;
+    }
+    if now > until {
+        return EXPIRED;
+    }
+
+    jolt::start_cycle_tracking("attributes");
+    let result = check_attributes(mso, &items, &disclosed, P::sha256);
+    jolt::end_cycle_tracking("attributes");
+    result
+}
+
+/// [`verify_mdoc`] with ML-DSA-44 issuer and device signatures, using the
+/// SHA-256, SHAKE, NTT256 and DOT8 inlines.
+///
+/// Credential (untrusted advice, hidden):
+/// `[4: mso_len][mso][2420: issuer signature][2420: device signature]`
+/// `[2: n][n × ([4: len][tagged IssuerSignedItem])]`
+///
+/// Public input:
+/// `[1312: issuer public key][20: now][4: len][session transcript]`
+/// `[2: n][n × ([2: len][name space][2: len][identifier][2: len][CBOR value])]`
+#[jolt::provable(
+    max_input_size = 4096,
+    max_untrusted_advice_size = 8192,
+    stack_size = 131072,
+    max_trace_length = 4194304
+)]
+fn verify_mdoc_mldsa(credential: UntrustedAdvice<Vec<u8>>, public_input: Vec<u8>) -> u32 {
+    verify_mdoc_mldsa44::<Inlines>(&credential, &public_input)
+}
+
+/// [`verify_mdoc_mldsa`] with no inlines: RustCrypto SHA-256 and the ML-DSA
+/// verifier's plain backend (`mldsa_verifier::verify_plain`).
+#[jolt::provable(
+    max_input_size = 4096,
+    max_untrusted_advice_size = 8192,
+    stack_size = 131072,
+    max_trace_length = 8388608
+)]
+fn verify_mdoc_mldsa_plain(credential: UntrustedAdvice<Vec<u8>>, public_input: Vec<u8>) -> u32 {
+    verify_mdoc_mldsa44::<Plain>(&credential, &public_input)
 }

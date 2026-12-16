@@ -223,3 +223,143 @@ fn mdoc_rejects_a_value_the_signed_item_does_not_carry() {
 fn mdoc_rejects_a_digest_signed_under_another_digest_id() {
     let _ = prepare(&Presentation::DigestUnderOtherId, ATTRIBUTE_NOT_SIGNED);
 }
+
+// ML-DSA-44 variant for `verify_mdoc_mldsa` and `verify_mdoc_mldsa_plain`:
+// the same MSO, item and transcript, with an ML-DSA-44 device key in the MSO
+// and ML-DSA-44 signatures (empty context) from fixed test seeds.
+
+use ml_dsa::signature::{Keypair, SignatureEncoding, Signer};
+use ml_dsa::{MlDsa44, SigningKey as MlDsaSigningKey};
+
+const MLDSA_ISSUER_SEED: [u8; 32] = [0x11; 32];
+const MLDSA_DEVICE_SEED: [u8; 32] = [0x22; 32];
+/// The protected header `{1: -48}` (alg ML-DSA-44) as a byte string.
+const MLDSA44_PROTECTED: [u8; 5] = [0x44, 0xA1, 0x01, 0x38, 0x2F];
+
+fn mldsa_key(seed: [u8; 32]) -> MlDsaSigningKey<MlDsa44> {
+    MlDsaSigningKey::<MlDsa44>::from_seed(&seed.into())
+}
+
+fn mldsa_public(key: &MlDsaSigningKey<MlDsa44>) -> Vec<u8> {
+    key.verifying_key().encode().to_vec()
+}
+
+fn mldsa_sign(key: &MlDsaSigningKey<MlDsa44>, message: &[u8]) -> Vec<u8> {
+    key.sign(message).to_bytes().to_vec()
+}
+
+fn mldsa_sig_structure(payload: &[u8]) -> Vec<u8> {
+    let mut input = vec![0x84, 0x6A];
+    input.extend_from_slice(b"Signature1");
+    input.extend_from_slice(&MLDSA44_PROTECTED);
+    input.push(0x40);
+    bstr_header(&mut input, payload.len());
+    input.extend_from_slice(payload);
+    input
+}
+
+fn mldsa_device_message(transcript: &[u8]) -> Vec<u8> {
+    let mut auth = vec![0x84, 0x74];
+    auth.extend_from_slice(b"DeviceAuthentication");
+    auth.extend_from_slice(transcript);
+    auth.push(0x75);
+    auth.extend_from_slice(b"org.iso.18013.5.1.mDL");
+    auth.extend_from_slice(&[0xD8, 0x18, 0x41, 0xA0]);
+    let mut tagged = vec![0xD8, 0x18];
+    bstr_header(&mut tagged, auth.len());
+    tagged.extend_from_slice(&auth);
+    mldsa_sig_structure(&tagged)
+}
+
+/// The MSO with its P-256 `deviceKey` replaced by the ML-DSA-44 COSE_Key
+/// `{1: 7 (AKP), 3: -48 (ML-DSA-44), -1: public key}`.
+fn mldsa_mso(device_public: &[u8]) -> Vec<u8> {
+    const EC2_KEY_BYTES: usize = 75;
+    let mso = hex(MSO);
+    let at = mso
+        .windows(10)
+        .position(|w| w == b"\x69deviceKey")
+        .expect("deviceKey in MSO")
+        + 10;
+    assert_eq!(
+        mso[at..at + 8],
+        [0xA4, 0x01, 0x02, 0x20, 0x01, 0x21, 0x58, 0x20],
+        "P-256 COSE_Key"
+    );
+    assert_eq!(mso[at + 40..at + 43], [0x22, 0x58, 0x20], "y coordinate");
+    let mut out = mso[..at].to_vec();
+    out.extend_from_slice(&[0xA3, 0x01, 0x07, 0x03, 0x38, 0x2F, 0x20, 0x59, 0x05, 0x20]);
+    out.extend_from_slice(device_public);
+    out.extend_from_slice(&mso[at + EC2_KEY_BYTES..]);
+    out
+}
+
+/// The credential and public input of a valid `age_over_18` presentation
+/// with ML-DSA-44 issuer and device signatures.
+pub fn mldsa_presentation() -> (Vec<u8>, Vec<u8>) {
+    let (issuer, device) = (mldsa_key(MLDSA_ISSUER_SEED), mldsa_key(MLDSA_DEVICE_SEED));
+    let device_public = mldsa_public(&device);
+    assert_eq!(device_public.len(), 1312, "ML-DSA-44 public key");
+    let mso = mldsa_mso(&device_public);
+    let transcript = hex(TRANSCRIPT);
+
+    let mut item = vec![0xD8, 0x18];
+    let untagged = hex(AGE_OVER_18);
+    bstr_header(&mut item, untagged.len());
+    item.extend_from_slice(&untagged);
+    assert!(
+        mso.windows(32).any(|w| w == sha256(&item)),
+        "the item digest is digest 0 of the MSO"
+    );
+
+    let issuer_sig = mldsa_sign(&issuer, &mldsa_sig_structure(&mso));
+    let device_sig = mldsa_sign(&device, &mldsa_device_message(&transcript));
+    assert_eq!(issuer_sig.len(), 2420, "ML-DSA-44 signature");
+
+    let mut credential = (mso.len() as u32).to_le_bytes().to_vec();
+    credential.extend_from_slice(&mso);
+    credential.extend_from_slice(&issuer_sig);
+    credential.extend_from_slice(&device_sig);
+    credential.extend_from_slice(&1u16.to_le_bytes());
+    credential.extend_from_slice(&(item.len() as u32).to_le_bytes());
+    credential.extend_from_slice(&item);
+
+    let mut public_input = mldsa_public(&issuer);
+    public_input.extend_from_slice(NOW);
+    public_input.extend_from_slice(&(transcript.len() as u32).to_le_bytes());
+    public_input.extend_from_slice(&transcript);
+    public_input.extend_from_slice(&1u16.to_le_bytes());
+    for field in [NAMESPACE, IDENTIFIER, &[CBOR_TRUE]] {
+        public_input.extend_from_slice(&(field.len() as u16).to_le_bytes());
+        public_input.extend_from_slice(field);
+    }
+    (credential, public_input)
+}
+
+/// Traces the ML-DSA-44 presentation through `func`, padded to
+/// `max_padded_trace_length` cycles.
+fn mldsa_case(func: &'static str, max_padded_trace_length: usize) -> PreparedGuest {
+    let (credential, public_input) = mldsa_presentation();
+    support::prepare(&GuestCase {
+        func: Some(func),
+        stack_size: Some(1 << 17),
+        max_untrusted_advice_size: Some(8192),
+        inputs: postcard::to_stdvec(&public_input).expect("encode mdoc public input"),
+        untrusted_advice: postcard::to_stdvec(&credential).expect("encode mdoc credential"),
+        expected_output: Some(postcard::to_stdvec(&VALID).expect("encode mdoc output")),
+        max_padded_trace_length: Some(max_padded_trace_length),
+        ..GuestCase::new("mdoc-verify-guest")
+    })
+}
+
+/// The ML-DSA-44 presentation with the SHA-256, SHAKE, NTT256 and DOT8
+/// inlines.
+pub fn mdoc_mldsa() -> PreparedGuest {
+    mldsa_case("verify_mdoc_mldsa", 1 << 21)
+}
+
+/// The ML-DSA-44 presentation with no inlines: RustCrypto SHA-256 and the
+/// ML-DSA verifier's plain backend.
+pub fn mdoc_mldsa_plain() -> PreparedGuest {
+    mldsa_case("verify_mdoc_mldsa_plain", 1 << 22)
+}

@@ -28,6 +28,34 @@ The MSO parser matches byte patterns rather than decoding CBOR in full, as in
 the original guest, so it accepts the layout of the test credential and close
 variants of it. It decodes `valueDigests` and each `IssuerSignedItem` as CBOR.
 
+## ML-DSA-44 variant
+
+`verify_mdoc_mldsa(credential, public_input)` checks the same statement with
+ML-DSA-44 (FIPS 204, empty context) in place of ECDSA for both the issuer and
+the device, as in a post-quantum mdoc:
+
+1. The issuer's ML-DSA-44 signature verifies on the COSE_Sign1
+   `Sig_structure` that carries the MSO, with the protected header
+   `{1: -48}` (alg ML-DSA-44).
+2. The MSO's `deviceKeyInfo` holds an ML-DSA-44 device key, the COSE_Key
+   `{1: 7 (AKP), 3: -48, -1: public key}`.
+3. The device's ML-DSA-44 signature verifies on the `Sig_structure` that
+   carries `DeviceAuthentication`, with the same protected header.
+4. and 5. are unchanged.
+
+A signature that does not verify returns `ISSUER_SIGNATURE` (11) or
+`DEVICE_SIGNATURE` (12). Signature verification runs
+`examples/mldsa-verify/verifier`. `verify_mdoc_mldsa` uses the SHA-256,
+SHAKE, NTT256 and DOT8 inlines. `verify_mdoc_mldsa_plain` runs the same
+checks with no inlines: RustCrypto SHA-256 and the verifier's plain backend,
+which writes SHAKE, the NTT and the dot product for the guest (see
+`verify_plain`).
+
+| Input | Layout |
+|---|---|
+| Credential (advice) | `[4: mso_len][mso][2420: issuer signature][2420: device signature][2: n][n × ([4: len][tagged IssuerSignedItem])]` |
+| Public input | `[1312: issuer public key][20: now][4: len][session transcript][2: n][n × ([2: len][name space][2: len][identifier][2: len][CBOR value])]` |
+
 ## Inputs
 
 The credential is untrusted advice, so a zero-knowledge proof hides it. The
@@ -51,6 +79,10 @@ the first example in Longfellow's `mdoc_examples.h`. Longfellow does not
 publish the signing keys, so the fixture writes a fixed test device key into
 the MSO, then signs the MSO and the transcript with fixed test keys. The
 trace has 1,024,731 cycles, which Jolt pads to 2^20.
+
+The ML-DSA-44 fixture in the same file keeps the MSO, the item and the
+transcript, replaces the MSO's P-256 device key with an ML-DSA-44 key, and
+signs with ML-DSA-44 keys from fixed test seeds.
 
 ## Benchmark clear and zero-knowledge proofs
 
@@ -98,6 +130,11 @@ once, then point `JOLT_AKITA_SCHEDULE_DIR` at it:
      cargo test --release -p jolt-prover --features akita,zk,prover-fixtures \
      --test akita_zk_e2e benchmark::clear_vs_akita_zk -- --exact --ignored --nocapture
    ```
+
+For the ML-DSA-44 guests, set `JOLT_BENCH_WORKLOAD=mdoc_mldsa` (inlines) or
+`JOLT_BENCH_WORKLOAD=mdoc_mldsa_plain` (no inlines) in every step: the
+shape collector records the shapes of the workload it names, and each
+workload needs its own bundle.
 
 Set `JOLT_BENCH_THREADS` to fix the prover's thread count. Set
 `JOLT_ZK_BENCH_K256` to use the K = 256 one-hot layout; the collector records

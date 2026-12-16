@@ -10,6 +10,8 @@
 
 mod support;
 
+extern crate jolt_inlines_keccak256;
+extern crate jolt_inlines_ntt;
 extern crate jolt_inlines_p256;
 extern crate jolt_inlines_sha2;
 

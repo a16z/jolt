@@ -109,8 +109,10 @@ fn cuts_for(trace_length: usize, cuts: &[u32]) -> Vec<u32> {
     }
 }
 
-/// Records the mDOC presentation's opening shapes. The packaged bundle does
-/// not include them, so the mDOC benchmark runs against a separate bundle:
+/// Records the mDOC presentation's opening shapes, for the ECDSA guest or for
+/// the ML-DSA-44 guest that `JOLT_BENCH_WORKLOAD` selects (`mdoc_mldsa` or
+/// `mdoc_mldsa_plain`). The packaged bundle does not include them, so the
+/// mDOC benchmark runs against a separate bundle:
 /// copy the clear `.aks` files into a directory, run `gen_zk_schedules` on
 /// this test's output with that directory, and point
 /// `JOLT_AKITA_SCHEDULE_DIR` at it (see `examples/mdoc-verify/README.md`).
@@ -123,7 +125,12 @@ fn collect_mdoc_zk_schedule_cases() {
     super::support::with_zk_stack(move || {
         let schedules =
             AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::new(8, 2));
-        let run = super::mdoc::mdoc();
+        let run = match env::var("JOLT_BENCH_WORKLOAD").as_deref() {
+            Err(_) | Ok("mdoc") => super::mdoc::mdoc(),
+            Ok("mdoc_mldsa") => super::mdoc::mdoc_mldsa(),
+            Ok("mdoc_mldsa_plain") => super::mdoc::mdoc_mldsa_plain(),
+            Ok(other) => panic!("no mDOC workload {other}"),
+        };
         let mut cases = Vec::new();
         for group in [ZkScheduleGroup::OneHotK16, ZkScheduleGroup::OneHotK256] {
             for cut in cuts_for(config(&run).trace_length, &cuts) {

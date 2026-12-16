@@ -24,11 +24,12 @@ use tracing::{
     Event, Metadata, Subscriber,
 };
 
+use super::mdoc::{mdoc, mdoc_mldsa, mdoc_mldsa_plain};
 #[cfg(not(feature = "zk"))]
 use super::preprocess;
 #[cfg(not(feature = "zk"))]
 use super::prove_clear;
-use super::{config, fibonacci, mdoc::mdoc, muldiv, sha2, sha2_chain, witness_config};
+use super::{config, fibonacci, muldiv, sha2, sha2_chain, witness_config};
 #[cfg(feature = "zk")]
 use super::{prepare_verifier, setup, tail, verifier_setup, zk, AkitaZkOpening, OsRng};
 
@@ -384,6 +385,8 @@ fn measure(name: &str) {
         "sha2" => sha2(),
         "sha2_chain" => sha2_chain(),
         "mdoc" => mdoc(),
+        "mdoc_mldsa" => mdoc_mldsa(),
+        "mdoc_mldsa_plain" => mdoc_mldsa_plain(),
         _ => panic!("unknown benchmark workload {name}"),
     };
     let mut config = config(&run);
