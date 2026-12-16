@@ -11,12 +11,18 @@ pub mod abi;
 
 mod claim_reduction;
 mod instruction;
+#[cfg(not(feature = "field-inline"))]
+mod outer;
 mod prefix;
 mod registers;
 mod resident;
+#[cfg(not(feature = "field-inline"))]
+mod rounds;
 mod slot;
 #[cfg(test)]
 mod tests;
+#[cfg(not(feature = "field-inline"))]
+mod uniskip;
 
 use std::sync::Arc;
 
@@ -33,6 +39,8 @@ use jolt_verifier::stages::relations::ConcreteSumcheck;
 
 use claim_reduction::IMAGE;
 use instruction::Instruction;
+#[cfg(not(feature = "field-inline"))]
+use outer::CudaOuter;
 use registers::Registers;
 use resident::Runtime;
 use slot::{DeviceKernel, DeviceSlot};
@@ -119,6 +127,16 @@ impl CudaBackend {
     ) -> JoltBackend<Scalar, PCS> {
         backend.instruction_claim_reduction =
             self.slot(Instruction, backend.instruction_claim_reduction);
+        #[cfg(not(feature = "field-inline"))]
+        {
+            (
+                backend.spartan_outer_uniskip,
+                backend.spartan_outer_remainder,
+            ) = self.paired::<CudaOuter>(
+                backend.spartan_outer_uniskip,
+                backend.spartan_outer_remainder,
+            );
+        }
         backend.registers_claim_reduction = self.slot(Registers, backend.registers_claim_reduction);
         backend
     }

@@ -130,6 +130,10 @@ use guard_groups::{GuardEndpointGroup, GuardEndpoints, GUARD_ENDPOINT_ENTRIES};
 #[cfg(not(feature = "field-inline"))]
 use input_groups::{input_forms, InputGroups};
 
+#[cfg(not(feature = "field-inline"))]
+pub(crate) mod device;
+#[cfg(not(feature = "field-inline"))]
+use device::{OuterScan, OuterScanner};
 mod streaming;
 pub use streaming::StreamingOuterRemainder;
 
@@ -1180,16 +1184,19 @@ impl OptimizedOuterUniskip {
             }
         }
 
+        Ok(Self::node_values(extended))
+    }
+
+    fn node_values<F: JoltField>(extended: impl IntoIterator<Item = F>) -> Vec<F> {
         let mut t1_values = vec![F::zero(); EXTENDED_SIZE];
         for (position, value) in EXTENDED_POSITIONS.into_iter().zip(extended) {
             t1_values[position] = value;
         }
-        Ok(t1_values)
+        t1_values
     }
 }
 
 impl<F: JoltField> UniskipKernel<F, OuterRemainder<F>> for OptimizedOuterUniskip {
-    #[tracing::instrument(skip_all, name = "SpartanOuterUniskip::prepare")]
     fn prepare(
         &self,
         session: &mut ProofSession,
@@ -1211,7 +1218,6 @@ impl<F: JoltField> UniskipKernel<F, OuterRemainder<F>> for OptimizedOuterUniskip
         )
     }
 
-    #[tracing::instrument(skip_all, name = "SpartanOuterUniskip::first_round_poly")]
     fn first_round_poly(
         &self,
         session: &mut ProofSession,
@@ -1612,13 +1618,17 @@ impl<F: JoltField> OuterRemainderKernel<F> {
     }
 
     fn cycle_weights(&self) -> PrefixCycleWeights<F> {
-        let reversed: Vec<F> = self.challenges.as_slice()[1..]
+        let reversed = self.cycle_point();
+        let _span = tracing::info_span!("SpartanOuter::claimed_input_weights").entered();
+        PrefixCycleWeights::new(&reversed, self.prefix_cycles)
+    }
+
+    fn cycle_point(&self) -> Vec<F> {
+        self.challenges.as_slice()[1..]
             .iter()
             .rev()
             .copied()
-            .collect();
-        let _span = tracing::info_span!("SpartanOuter::claimed_input_weights").entered();
-        PrefixCycleWeights::new(&reversed, self.prefix_cycles)
+            .collect()
     }
 
     #[tracing::instrument(skip_all, name = "SpartanOuter::claimed_inputs")]
@@ -1772,6 +1782,60 @@ impl<F: JoltField> ClaimAccumulator<F> {
     }
 }
 
+impl<F: JoltField> OuterRemainderKernel<F> {
+    fn advance(
+        &mut self,
+        bind: Option<F>,
+        round: usize,
+        previous_claim: F,
+        #[cfg(not(feature = "field-inline"))] scanner: Option<&dyn OuterScanner<F>>,
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
+        if let Some(challenge) = bind {
+            self.bind(challenge)?;
+        }
+        if let OuterTables::Streamed { dense_round } = self.tables {
+            if self.challenges.bound() == dense_round {
+                self.pending_endpoints = Some(self.fill_tables().map_err(rows_unavailable)?);
+            }
+            #[cfg(not(feature = "field-inline"))]
+            if let Some(scanner) = scanner {
+                let eq = &self.split_eq;
+                match scanner.round(bind, eq.e_in_current(), eq.e_out_current())? {
+                    OuterScan::Endpoints {
+                        zero,
+                        infinity,
+                        one,
+                    } => return self.message(round, previous_claim, (zero, infinity), || one),
+                    OuterScan::Dense(values) => self.install_scanned(values)?,
+                }
+            }
+        }
+        match &self.tables {
+            OuterTables::Streamed { .. } => Ok(self.streamed_round(round, previous_claim)?),
+            OuterTables::Dense { az, bz } => {
+                let endpoints = self
+                    .pending_endpoints
+                    .take()
+                    .unwrap_or_else(|| az.product_endpoints(bz, &self.split_eq));
+                self.message(round, previous_claim, endpoints, || {
+                    az.product_at_one(bz, &self.split_eq)
+                })
+            }
+        }
+    }
+
+    fn message(
+        &self,
+        round: usize,
+        previous_claim: F,
+        (zero, infinity): (F, F),
+        at_one: impl FnOnce() -> F,
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
+        let gruen = self.split_eq.round().ok_or_else(|| eq_round_error(round))?;
+        Ok(gruen.checked_cubic(zero, infinity, previous_claim, round, at_one)?)
+    }
+}
+
 impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for OuterRemainderKernel<F> {
     fn num_rounds(&self) -> usize {
         self.challenges.total()
@@ -1783,30 +1847,13 @@ impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for OuterRemainderKern
         round: usize,
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
-        if let Some(challenge) = bind {
-            self.bind(challenge)?;
-        }
-        if let OuterTables::Streamed { dense_round } = self.tables {
-            if self.challenges.bound() == dense_round {
-                self.pending_endpoints = Some(self.fill_tables().map_err(rows_unavailable)?);
-            }
-        }
-        match &self.tables {
-            OuterTables::Streamed { .. } => Ok(self.streamed_round(round, previous_claim)?),
-
-            OuterTables::Dense { az, bz } => {
-                let gruen_round = self.split_eq.round().ok_or_else(|| eq_round_error(round))?;
-                let (q_zero, q_infinity) = self
-                    .pending_endpoints
-                    .take()
-                    .unwrap_or_else(|| az.product_endpoints(bz, &self.split_eq));
-                Ok(
-                    gruen_round.checked_cubic(q_zero, q_infinity, previous_claim, round, || {
-                        az.product_at_one(bz, &self.split_eq)
-                    })?,
-                )
-            }
-        }
+        self.advance(
+            bind,
+            round,
+            previous_claim,
+            #[cfg(not(feature = "field-inline"))]
+            None,
+        )
     }
 
     fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {

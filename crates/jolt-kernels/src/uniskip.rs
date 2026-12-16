@@ -44,6 +44,11 @@ where
     SumcheckOutputClaims<F, R>: OutputClaims<F, OpeningIdOf<F, R>>,
     ConcreteSumcheckChallenges<F, R>: SumcheckChallenges<F, JoltChallengeId>,
 {
+    /// The serving kernel after admission, for the front's prepare span.
+    fn implementation(&self, _session: &ProofSession) -> &'static str {
+        std::any::type_name::<Self>()
+    }
+
     /// Compute the uni-skip first-round state and park it in the session
     /// under a backend-private key.
     fn prepare(

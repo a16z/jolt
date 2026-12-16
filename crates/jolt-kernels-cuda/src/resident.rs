@@ -14,6 +14,8 @@ use jolt_witness::{RandomAccessRows, RowSource};
 
 use crate::abi::ClaimReductionKernels;
 use crate::claim_reduction::{Reduction, Scan};
+#[cfg(not(feature = "field-inline"))]
+use crate::outer::{OuterWorker, Scan as OuterScan};
 use crate::slot::{device_error, Plan};
 use crate::Scalar;
 
@@ -49,6 +51,8 @@ impl ServiceFactory for Factory {
     fn create(&self, _: WorkerId, context: &Context) -> Result<Worker, CudaError> {
         Ok(Worker {
             reductions: ClaimReductionKernels::load(context)?,
+            #[cfg(not(feature = "field-inline"))]
+            outer: OuterWorker::load(context)?,
             traces: HashMap::new(),
             staging: None,
         })
@@ -57,6 +61,8 @@ impl ServiceFactory for Factory {
 
 struct Worker {
     reductions: ClaimReductionKernels<Scalar>,
+    #[cfg(not(feature = "field-inline"))]
+    outer: OuterWorker,
     traces: HashMap<u64, DeviceBuffer<u8>>,
     staging: Option<Staging>,
 }
@@ -67,6 +73,8 @@ enum Request {
         range: Range<usize>,
     },
     Reduction(Reduction, Scan),
+    #[cfg(not(feature = "field-inline"))]
+    Outer(OuterScan),
     Release,
 }
 
@@ -87,9 +95,16 @@ impl GangService for Worker {
             }
             Request::Reduction(reduction, scan) => {
                 self.reductions
-                    .scan(context, self.rows(id)?, reduction, scan)?
+                    .scan(context, Self::rows(&self.traces, id)?, reduction, scan)?
+            }
+            #[cfg(not(feature = "field-inline"))]
+            Request::Outer(scan) => {
+                self.outer
+                    .scan(context, id, Self::rows(&self.traces, id)?, scan)?
             }
             Request::Release => {
+                #[cfg(not(feature = "field-inline"))]
+                self.outer.release(id);
                 let _ = self.traces.remove(&id);
                 Vec::new()
             }
@@ -99,8 +114,11 @@ impl GangService for Worker {
 }
 
 impl Worker {
-    fn rows(&self, id: u64) -> Result<&DeviceBuffer<u8>, CudaError> {
-        self.traces.get(&id).ok_or(CudaError::Contract {
+    fn rows(
+        traces: &HashMap<u64, DeviceBuffer<u8>>,
+        id: u64,
+    ) -> Result<&DeviceBuffer<u8>, CudaError> {
+        traces.get(&id).ok_or(CudaError::Contract {
             operation: "resident trace lookup",
             violation: Violation::MissingAllocation,
         })
@@ -240,6 +258,14 @@ impl ResidentTrace {
         scans: impl Iterator<Item = Scan>,
     ) -> Result<Vec<Vec<Scalar>>, CudaError> {
         self.wave(scans.map(|scan| Request::Reduction(reduction, scan)))
+    }
+
+    #[cfg(not(feature = "field-inline"))]
+    pub fn outer(
+        &self,
+        scans: impl Iterator<Item = OuterScan>,
+    ) -> Result<Vec<Vec<Scalar>>, CudaError> {
+        self.wave(scans.map(Request::Outer))
     }
 
     fn wave(&self, requests: impl Iterator<Item = Request>) -> Result<Vec<Vec<Scalar>>, CudaError> {

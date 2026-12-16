@@ -29,6 +29,7 @@ use jolt_verifier::stages::stage1::outputs::{
     Stage1BatchInputClaims, Stage1BatchSumchecks, Stage1ClearOutput, Stage1OutputClaims,
 };
 use jolt_verifier::stages::uniskip::draw_spartan_outer_tau;
+use tracing::field::Empty;
 
 use crate::recorder::ProofMode;
 use crate::{ProverError, StageProver as _};
@@ -69,8 +70,14 @@ where
     // Backend-neutral kernel-seam spans at the call boundary, so every
     // `UniskipKernel` implementation inherits them — see the taxonomy's
     // kernel-seam contract.
-    tracing::info_span!("SpartanOuterUniskip::prepare")
-        .in_scope(|| backend.prepare_outer_uniskip(log_t, &tau))?;
+    tracing::info_span!(
+        "SpartanOuterUniskip::prepare",
+        kernel = Empty,
+        gang_size = Empty,
+        plan_bytes = Empty,
+        declined = Empty,
+    )
+    .in_scope(|| backend.prepare_outer_uniskip(log_t, &tau))?;
 
     let uniskip_poly = tracing::info_span!("SpartanOuterUniskip::first_round_poly")
         .in_scope(|| backend.outer_uniskip_poly())?;

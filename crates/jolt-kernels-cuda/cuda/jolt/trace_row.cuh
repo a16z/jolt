@@ -134,8 +134,13 @@ struct alignas(8) TraceRow {
     __device__ bool load() const { return read<uint32_t>(meta) & 0x8u; }
     __device__ bool store() const { return read<uint32_t>(meta) & 0x10u; }
     __device__ bool imm_negative() const { return read<uint8_t>(control) & 0x80u; }
+    __device__ uint32_t pc() const { return read<uint32_t>(bytecode_pc); }
     __device__ uint64_t upc() const { return read<uint64_t>(unexpanded_pc); }
+    __device__ bool is_noop() const { return pc() == 0; }
     __device__ Tag tag() const { return read<Tag>(jolt_tag); }
+    __device__ bool is_branch() const {
+        return tag() == Tag::BEQ || tag() == Tag::BGE || tag() == Tag::BGEU || tag() == Tag::BLT || tag() == Tag::BLTU || tag() == Tag::BNE;
+    }
     __device__ uint64_t rs1_value() const { return read<uint64_t>(0); }
     __device__ uint64_t rs2_value() const { return load() ? 0 : read<uint64_t>(8); }
     __device__ uint64_t rd_pre_value() const { return store() ? 0 : read<uint64_t>(16); }

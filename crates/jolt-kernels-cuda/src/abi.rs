@@ -20,3 +20,23 @@ kernels! {
         fn instruction_fold(rows: DevicePtr<u8>, live: u64, eq: DevicePtr<F>, width: u32, radix: F, out: DevicePtrMut<F>);
     }
 }
+
+kernels! {
+    pub struct OuterKernels<F: CudaField> {
+        /// One thread per local cycle. The row kernels read live complete
+        /// rows plus a lookahead supplied by next_upc and next_bits.
+        /// weights has two entries per input wire (including One) per form.
+        fn outer_tables(rows: DevicePtr<u8>, live: u64, next_upc: u64, next_bits: u64, cycles: u32, weights: DevicePtr<F>, tables: DevicePtrMut<F>);
+        /// One thread per cycle, one partial per extended node per block.
+        /// eq holds five width-sized factors followed by cycles/width outer weights.
+        fn outer_uniskip(rows: DevicePtr<u8>, live: u64, next_upc: u64, next_bits: u64, cycles: u32, eq: DevicePtr<F>, width: u32, out: DevicePtrMut<F>);
+        /// One thread per cycle, one partial per opening per block.
+        /// eq holds two width-sized factors followed by cycles/width outer weights.
+        fn outer_openings(rows: DevicePtr<u8>, live: u64, next_upc: u64, next_bits: u64, cycles: u32, eq: DevicePtr<F>, width: u32, out: DevicePtrMut<F>);
+        /// Read 4*pairs entries, or 8*pairs if binding to a distinct 4*pairs
+        /// buffer. One block partial per endpoint. eq holds width + pairs/width elements.
+        fn outer_round(tables: DevicePtr<F>, pairs: u32, bind: u32, r: F, bound: DevicePtrMut<F>, eq: DevicePtr<F>, width: u32, out: DevicePtrMut<F>);
+        /// One block per column summing blocks partials from column-major storage.
+        fn outer_reduce(partials: DevicePtr<F>, blocks: u32, out: DevicePtrMut<F>);
+    }
+}

@@ -1,0 +1,136 @@
+#include "outer.cuh"
+#include <jolt/field/accum.cuh>
+#include "jolt/rounds.cuh"
+
+namespace outer {
+using jolt::TraceRow;
+using i128 = __int128;
+
+__device__ Row extract(const uint8_t *bytes, uint64_t live, uint64_t next_upc,
+                       uint64_t next_bits, uint64_t cycle) {
+    const auto *rows = reinterpret_cast<const TraceRow *>(bytes);
+    if (cycle + 1 < live) {
+        const auto &next = rows[cycle + 1];
+        next_upc = next.upc();
+        next_bits = uint64_t(next.read<uint32_t>(TraceRow::meta)) << 32 | next.pc();
+    }
+    return Row(cycle < live ? rows[cycle] : padding, next_upc, next_bits);
+}
+
+template<class F>
+__device__ void add(jolt::SmallScalarAccumulator<F> &sum, F weight, i128 x) {
+    sum.add_product(x < 0 ? -weight : weight, uint64_t(x < 0 ? -x : x));
+}
+
+template<class F>
+__device__ void tables(const uint8_t *bytes, uint64_t live, uint64_t next_upc,
+                       uint64_t next_bits, unsigned cycles, const F *weights, F *out) {
+    const uint64_t t = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (t >= cycles) return;
+    const Row row = extract(bytes, live, next_upc, next_bits, t);
+#pragma unroll
+    for (int form = 0; form < 4; ++form) {
+        jolt::SmallScalarAccumulator<F> sum{};
+#pragma unroll
+        for (int i = 0; i < wires; ++i) {
+            if (forms[i] & (1u << form)) {
+                const auto *coefficient = weights + 8 * i + 2 * form;
+                add(sum, coefficient[0], row.lo[i]);
+                if (row.hi[i]) add(sum, coefficient[1], row.hi[i]);
+            }
+        }
+        out[4*t+form] = sum.reduce();
+    }
+}
+
+template<class F>
+__device__ void uniskip(const uint8_t *bytes, uint64_t live, uint64_t next_upc,
+                        uint64_t next_bits, unsigned cycles, const F *eq,
+                        unsigned width, F *out) {
+    const uint64_t t = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    int a0[domain]{}, a1[domain]{};
+    i128 b0[domain]{}, b1[domain]{}, top[domain]{};
+    F w[5]{};
+    if (t < cycles) {
+        extract(bytes, live, next_upc, next_bits, t).groups(a0, a1, b0, b1, top);
+        F outer = eq[5*width + t/width];
+#pragma unroll
+        for (int i = 0; i < 5; ++i)
+            w[i] = eq[i*width + t%width] * outer;
+    }
+    // Same integer bound as optimized::spartan_outer::extended_products.
+    // Each half-product fits in 105 bits. Carry the lower half's signed
+    // high limb into the upper half before weighting its two limbs.
+#pragma unroll
+    for (int node = 0; node < domain-1; ++node) {
+        int x = 0, y = 0;
+        i128 u = 0, v = 0, h = 0;
+#pragma unroll
+        for (int i = 0; i < domain; ++i) {
+            const int c = extension[node][i];
+            x += c * a0[i];
+            y += c * a1[i];
+            u += c * b0[i];
+            v += c * b1[i];
+            h += c * top[i];
+        }
+        u *= x;
+        v *= y;
+        h = h * y + (v >> 64);
+        jolt::SmallScalarAccumulator<F> sum{};
+        sum.add_product(w[0], uint64_t(u));
+        add(sum, w[1], u >> 64);
+        sum.add_product(w[2], uint64_t(v));
+        sum.add_product(w[3], uint64_t(h));
+        add(sum, w[4], h >> 64);
+        jolt::partial(sum.reduce(), node, out);
+    }
+}
+
+template<class F>
+__device__ void openings(const uint8_t *bytes, uint64_t live, uint64_t next_upc,
+                         uint64_t next_bits, unsigned cycles, const F *eq,
+                         unsigned width, F *out) {
+    const uint64_t t = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const auto row = extract(bytes, live, next_upc, next_bits, t);
+    F outer = t < cycles ? eq[2*width + t/width] : F{};
+    F w = eq[t%width] * outer, high = eq[width + t%width] * outer;
+#pragma unroll
+    for (int i = 1; i < wires; ++i) {
+        jolt::SmallScalarAccumulator<F> sum{};
+        add(sum, w, row.lo[i]);
+        if (row.hi[i]) add(sum, high, row.hi[i]);
+        jolt::partial(sum.reduce(), i-1, out);
+    }
+}
+
+}
+
+#define OUTER(F, suffix)                                                                   \
+extern "C" __global__ void outer_tables__##suffix(                                         \
+    const uint8_t *rows, uint64_t live, uint64_t upc, uint64_t bits, uint32_t cycles,      \
+    const F *weights, F *tables) {                                                         \
+    outer::tables(rows, live, upc, bits, cycles, weights, tables);                           \
+}                                                                                          \
+extern "C" __global__ void outer_uniskip__##suffix(                                        \
+    const uint8_t *rows, uint64_t live, uint64_t upc, uint64_t bits, uint32_t cycles,      \
+    const F *eq, uint32_t width, F *out) {                                                 \
+    outer::uniskip(rows, live, upc, bits, cycles, eq, width, out);                          \
+}                                                                                          \
+extern "C" __global__ void outer_openings__##suffix(                                       \
+    const uint8_t *rows, uint64_t live, uint64_t upc, uint64_t bits, uint32_t cycles,      \
+    const F *eq, uint32_t width, F *out) {                                                 \
+    outer::openings(rows, live, upc, bits, cycles, eq, width, out);                         \
+}                                                                                          \
+extern "C" __global__ void outer_round__##suffix(                                          \
+    const F *tables, uint32_t pairs, uint32_t bind, F challenge, F *bound,                 \
+    const F *eq, uint32_t width, F *out) {                                                 \
+    jolt::round(tables, pairs, bind, challenge, bound, eq, width, out);                   \
+}                                                                                          \
+extern "C" __global__ void outer_reduce__##suffix(                                         \
+    const F *partials, uint32_t blocks, F *out) {                                          \
+    jolt::reduce(partials, blocks, out);                                                  \
+}
+
+OUTER(jolt::Bn254Fr, bn254_fr)
+OUTER(jolt::Fp128, fp128)
