@@ -73,7 +73,8 @@ impl OuterKernels<Fp128> {
 kernels! {
     pub struct InputKernels<F: CudaField> {
         /// Cover pairs with full warps. rows has live complete rows, shift is
-        /// the row's instruction flag offset. eq has 2^log_width inner values
+        /// the row's instruction flag offset. log_width is below 32 and
+        /// 2^log_width divides pairs. eq has 2^log_width inner values
         /// and pairs/2^log_width outer values at the supplied offsets.
         /// partials has three entries per block.
         fn input_native(rows: DevicePtr<u8>, live: u64, shift: u32, pairs: u32, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, gamma: F, partials: DevicePtrMut<F>);
@@ -91,6 +92,7 @@ kernels! {
 kernels! {
     pub struct ProductKernels<F: CudaField> {
         /// One thread per cycle, with live complete rows and a successor bit.
+        /// Use whole warps and a nonzero width dividing cycles.
         /// weights holds two five-element rows, eq holds width + cycles/width
         /// elements, and each block writes two partials.
         fn product_uniskip(rows: DevicePtr<u8>, live: u64, next_noop: u32, cycles: u32, weights: DevicePtr<F>, eq: DevicePtr<F>, width: u32, out: DevicePtrMut<F>);
