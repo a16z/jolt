@@ -86,10 +86,12 @@ of every test name (`matrix::clear::sha2`, `matrix::zk::field_ops`,
 `matrix::akita::muldiv`). CI runs each profile table in all three
 modes, so a guest added to either table gains all three arms at once.
 With `bls12-381`, the Dory arms of the ordinary profile prove over BLS12-381.
-CI's `Test jolt-prover (bls12-381)` job runs the jolt-prover unit tests, four
-clear guests, a committed program, `zk_e2e.rs` and one ZK guest that way. No
-CI job runs the `jolt-verifier` or `jolt-sdk` test suites over BLS12-381, so
-run them by hand when a change reaches that curve.
+CI's `Test jolt-prover (bls12-381)` job proves four clear guests, a committed
+program, `zk_e2e.rs` and one ZK guest that way. It also runs the jolt-prover
+unit tests built with the feature; of those, the Dory preprocessing and
+profile harness tests follow the curve and the rest name BN254 types. No CI
+job runs the other guests, the `jolt-verifier` suites or the `jolt-sdk` suite
+over BLS12-381, so run them by hand when a change reaches that curve.
 Specialized checks (tampering, committed programs, forced one-hot sizes)
 stay in `zk_e2e.rs` and `akita_e2e.rs`; field-inline parity and tampering
 checks stay in `field_inline_e2e.rs` and `akita_field_inline_e2e.rs`; limb
@@ -139,9 +141,10 @@ the observed rejection maps to a later phase than documented.
 ## Fiat-Shamir soundness
 
 The `fs-obligations` and `fs-attacks-smoke` jobs protect the Fiat-Shamir
-soundness of `jolt-verifier`. They run independently for BN254 Dory clear,
-BN254 Dory ZK, and Akita clear. Akita ZK is compile-probed and must be added to the matrix as
-soon as that verifier combination becomes supported.
+soundness of `jolt-verifier`. The attack tests run independently for BN254
+Dory clear, BN254 Dory ZK, Akita clear, and Akita with field-inline. Akita ZK
+is compile-probed and must be added to the matrix as soon as that verifier
+combination becomes supported.
 
 An attack test is valid only when all four steps hold:
 

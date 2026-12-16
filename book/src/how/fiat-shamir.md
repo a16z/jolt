@@ -78,9 +78,9 @@ Jolt's statement contains:
   address, and the read-write, one-hot and trace-ordering parameters;
 - the guest's panic flag;
 - which advice commitments are present;
-- the preprocessing digest, which commits to the program, and through its
-  domain to the proof system the key was made for: Dory or Akita, with or
-  without field-inline, and for Dory over BLS12-381 a curve tag;
+- the preprocessing digest, which commits to the program. Its domain names
+  the proof system the verifier was built for (Dory or Akita, with or
+  without field-inline), and a key for Dory over BLS12-381 adds a curve tag;
 - the public inputs and outputs.
 
 The transcript constructors take a session tag and a statement, so no
@@ -250,9 +250,10 @@ Fiat-Shamir checks:
   verifier's dependency closure. A schedule change then shows up as a
   reviewed diff.
 - **Attack tests.** The `fs-attacks` tests, run in CI for BN254 Dory clear,
-  BN254 Dory ZK and Akita clear, make one claim false and show that the verifier accepts it
-  when its challenges are frozen. They then show that the real transcript
-  changes a relevant challenge and rejects.
+  BN254 Dory ZK, Akita clear and Akita with field-inline, make one claim
+  false and show that the verifier accepts it when its challenges are frozen.
+  They then show that the real transcript changes a relevant challenge and
+  rejects.
 - **Symmetry.** The `jolt-eval` invariant
   `transcript_prover_verifier_consistency` checks, for each sponge, that a
   prover and a verifier running the same operations agree on every message

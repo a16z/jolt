@@ -91,8 +91,9 @@ where
         ),
     };
     // The committed path grinds no stage-1 nonce, matching the verifier's ZK
-    // branch: `require_no_pow` rejects committed proofs over any field in
-    // which a site would need one.
+    // branch: the committed sumcheck and BlindFold call
+    // `jolt_transcript::require_no_pow`, which rejects any field in which a
+    // site would need one.
     #[cfg(feature = "zk")]
     let pow_nonce = None;
     #[cfg(not(feature = "zk"))]

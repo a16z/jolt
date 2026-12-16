@@ -504,13 +504,15 @@ jobs:
   test-prover-bls12-381:
     runs-on: ubuntu-latest
     name: Test jolt-prover (bls12-381)
-    # Dory on BLS12-381: the jolt-prover unit tests (with the profile
-    # harness's, which pin its artifact names), then representative
-    # guests. Clear: plain (fibonacci), hashing (sha2), a full padded domain
-    # (exact_domain), trusted and untrusted advice (advice_consumer), and a
-    # committed program (backend_contract's committed streaming proof). ZK:
-    # all of zk_e2e (reference backend, BlindFold tampering, committed program)
-    # and advice_consumer. The BN254 lanes run the full suites.
+    # Dory on BLS12-381. The unit-test step builds jolt-prover's unit tests
+    # with the feature: the Dory preprocessing tests and the profile harness's
+    # tests (which pin its artifact names) follow the curve, the others name
+    # BN254 types. Then representative guests. Clear: plain (fibonacci),
+    # hashing (sha2), a full padded domain (exact_domain), trusted and
+    # untrusted advice (advice_consumer), and a committed program
+    # (backend_contract's committed streaming proof). ZK: all of zk_e2e
+    # (reference backend, BlindFold tampering, committed program) and
+    # advice_consumer. The BN254 lanes run every guest.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
@@ -540,7 +542,7 @@ jobs:
         uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: nextest
-      - name: Run BLS12-381 jolt-prover unit tests
+      - name: Run jolt-prover unit tests with bls12-381
         run: cargo nextest run --cargo-profile ci -p jolt-prover --lib --features bls12-381,profiling --cargo-quiet
       - name: Run BLS12-381 clear end-to-end tests
         run: >-

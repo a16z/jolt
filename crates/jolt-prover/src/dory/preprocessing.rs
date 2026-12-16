@@ -63,18 +63,6 @@ impl<C: DoryCurve> JoltProverPreprocessing<DorySchemeOf<C>, Pedersen<C::G1>> {
     pub fn verifier_preprocessing(&self) -> VerifierPreprocessingOf<C> {
         self.verifier.clone()
     }
-
-    #[cfg(feature = "zk")]
-    #[expect(
-        clippy::expect_used,
-        reason = "the ZK constructor always installs the BlindFold setup"
-    )]
-    pub fn blindfold_setup(&self) -> PedersenSetup<C::G1> {
-        self.verifier
-            .vc_setup
-            .clone()
-            .expect("ZK preprocessing carries a BlindFold setup")
-    }
 }
 
 pub fn from_shared<C: DoryCurve>(
@@ -321,8 +309,8 @@ mod tests {
 
     #[cfg(feature = "bls12-381")]
     const BLS12_381_FULL_DIGEST: [u8; 32] = [
-        82, 129, 75, 92, 139, 130, 112, 150, 163, 219, 223, 141, 138, 243, 70, 25, 45, 227, 173,
-        85, 201, 176, 61, 172, 50, 61, 102, 36, 75, 97, 109, 176,
+        151, 96, 170, 153, 145, 92, 37, 76, 149, 150, 50, 42, 42, 213, 188, 206, 5, 243, 122, 69,
+        232, 152, 34, 26, 87, 209, 98, 215, 218, 95, 142, 47,
     ];
 
     #[test]
@@ -332,8 +320,9 @@ mod tests {
 
     /// Full preprocessing serializes no curve data, so only the scheme's
     /// instance tag keeps a BLS12-381 key's digest apart from a BN254 key's.
-    /// The frozen bytes pin that tag as jolt-verifier's digest goldens pin
-    /// the untagged digests, and change only when those do.
+    /// The frozen bytes pin the tag. Like jolt-verifier's digest goldens they
+    /// also move with the digest domain and with the encoding, here that of
+    /// `single_instruction_program`.
     #[cfg(feature = "bls12-381")]
     #[test]
     fn bls12_381_full_digest_is_stable_and_differs_from_bn254() {
@@ -382,8 +371,13 @@ mod tests {
             vec![entry],
             Vec::new(),
             MemoryLayout::new(&MemoryConfig {
+                max_untrusted_advice_size: 4096,
+                max_trusted_advice_size: 4096,
+                max_input_size: 4096,
+                max_output_size: 4096,
+                stack_size: 4096,
+                heap_size: 65536,
                 program_size: Some(1024),
-                ..Default::default()
             }),
             RAM_START_ADDRESS,
             1 << 12,

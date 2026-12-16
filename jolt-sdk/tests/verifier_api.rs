@@ -5,7 +5,7 @@ mod tests {
     use jolt_field::CanonicalEncoding;
     use jolt_sdk::{
         deserialize_verifier_object, JoltDevice, JoltVerifierPreprocessing, RV64IMACProof,
-        VerifierField, VerifierTranscript,
+        VerifierField, VerifierPCS, VerifierTranscript, VerifierVC,
     };
 
     /// The published order of the scalar field the SDK's aliases must name, as
@@ -66,8 +66,8 @@ mod tests {
         println!("Verifying proof...");
         let result = jolt_sdk::jolt_verifier::verify::<
             VerifierField,
-            jolt_sdk::VerifierPCS,
-            jolt_sdk::VerifierVC,
+            VerifierPCS,
+            VerifierVC,
             VerifierTranscript<'_>,
         >(&preprocessing, &device, &proof, None);
         let duration = start.elapsed();

@@ -99,8 +99,9 @@ where
 
     {
         // The committed path grinds no stage-1 nonce, so the slot must stay
-        // empty: committed proofs are rejected, by `require_no_pow`, over any
-        // field in which a site would need one.
+        // empty: the committed sumcheck and BlindFold call
+        // `jolt_transcript::require_no_pow`, which rejects any field in which
+        // a site would need one.
         pow_nonces.require_absent(PowSite::Stage1)?;
         let uniskip = uniskip::verify_zk(
             checked,
