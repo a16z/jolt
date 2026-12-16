@@ -2,14 +2,13 @@
 
 use std::sync::{Arc, OnceLock};
 
-#[cfg(feature = "allocative")]
-use allocative::{Allocative, Visitor};
 use jolt_field::JoltField;
 
 use super::support::BundleStore;
 use crate::ProofSession;
 
 #[derive(Clone, Copy)]
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 pub(crate) struct Stage2OpeningValues<F> {
     pub(crate) lookup_output: F,
     pub(crate) left_lookup_operand: F,
@@ -23,16 +22,10 @@ pub(crate) struct Stage2OpeningValues<F> {
     pub(crate) virtual_instruction: F,
 }
 
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 pub(crate) struct Stage2Openings<F: JoltField> {
     cycles: usize,
     walked: OnceLock<(Vec<F>, Stage2OpeningValues<F>)>,
-}
-
-#[cfg(feature = "allocative")]
-impl<F: JoltField> Allocative for Stage2Openings<F> {
-    fn visit<'a, 'b: 'a>(&self, visitor: &'a mut Visitor<'b>) {
-        visitor.enter_self_sized::<Self>().exit();
-    }
 }
 
 impl<F: JoltField> Stage2Openings<F> {
@@ -56,6 +49,11 @@ impl<F: JoltField> Stage2Openings<F> {
         });
         session.park(Arc::clone(&shared));
         Some(shared)
+    }
+
+    #[cfg(not(feature = "field-inline"))]
+    pub(crate) fn record(&self, point: Vec<F>, values: Stage2OpeningValues<F>) -> bool {
+        self.walked.set((point, values)).is_ok()
     }
 
     pub(crate) fn at(&self, point: &[F]) -> Option<Stage2OpeningValues<F>> {

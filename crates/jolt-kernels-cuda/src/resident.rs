@@ -14,9 +14,9 @@ use jolt_witness::{RandomAccessRows, RowSource};
 
 use crate::abi::ClaimReductionKernels;
 use crate::claim_reduction::{Reduction, Scan};
-#[cfg(not(feature = "field-inline"))]
-use crate::outer::{OuterWorker, Scan as OuterScan};
 use crate::slot::{device_error, Plan};
+#[cfg(not(feature = "field-inline"))]
+use crate::spartan::{Scan as SpartanScan, SpartanWorker};
 use crate::Scalar;
 
 pub(crate) struct Runtime {
@@ -52,7 +52,7 @@ impl ServiceFactory for Factory {
         Ok(Worker {
             reductions: ClaimReductionKernels::load(context)?,
             #[cfg(not(feature = "field-inline"))]
-            outer: OuterWorker::load(context)?,
+            spartan: SpartanWorker::load(context)?,
             traces: HashMap::new(),
             staging: None,
         })
@@ -62,7 +62,7 @@ impl ServiceFactory for Factory {
 struct Worker {
     reductions: ClaimReductionKernels<Scalar>,
     #[cfg(not(feature = "field-inline"))]
-    outer: OuterWorker,
+    spartan: SpartanWorker,
     traces: HashMap<u64, DeviceBuffer<u8>>,
     staging: Option<Staging>,
 }
@@ -74,7 +74,7 @@ enum Request {
     },
     Reduction(Reduction, Scan),
     #[cfg(not(feature = "field-inline"))]
-    Outer(OuterScan),
+    Spartan(SpartanScan),
     Release,
 }
 
@@ -98,13 +98,13 @@ impl GangService for Worker {
                     .scan(context, Self::rows(&self.traces, id)?, reduction, scan)?
             }
             #[cfg(not(feature = "field-inline"))]
-            Request::Outer(scan) => {
-                self.outer
+            Request::Spartan(scan) => {
+                self.spartan
                     .scan(context, id, Self::rows(&self.traces, id)?, scan)?
             }
             Request::Release => {
                 #[cfg(not(feature = "field-inline"))]
-                self.outer.release(id);
+                self.spartan.release(id);
                 let _ = self.traces.remove(&id);
                 Vec::new()
             }
@@ -261,11 +261,11 @@ impl ResidentTrace {
     }
 
     #[cfg(not(feature = "field-inline"))]
-    pub fn outer(
+    pub fn spartan(
         &self,
-        scans: impl Iterator<Item = OuterScan>,
+        scans: impl Iterator<Item = SpartanScan>,
     ) -> Result<Vec<Vec<Scalar>>, CudaError> {
-        self.wave(scans.map(Request::Outer))
+        self.wave(scans.map(Request::Spartan))
     }
 
     fn wave(&self, requests: impl Iterator<Item = Request>) -> Result<Vec<Vec<Scalar>>, CudaError> {

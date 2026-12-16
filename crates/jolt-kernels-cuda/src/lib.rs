@@ -14,11 +14,15 @@ mod instruction;
 #[cfg(not(feature = "field-inline"))]
 mod outer;
 mod prefix;
+#[cfg(not(feature = "field-inline"))]
+mod product;
 mod registers;
 mod resident;
 #[cfg(not(feature = "field-inline"))]
 mod rounds;
 mod slot;
+#[cfg(not(feature = "field-inline"))]
+mod spartan;
 #[cfg(test)]
 mod tests;
 #[cfg(not(feature = "field-inline"))]
@@ -41,6 +45,8 @@ use claim_reduction::IMAGE;
 use instruction::Instruction;
 #[cfg(not(feature = "field-inline"))]
 use outer::CudaOuter;
+#[cfg(not(feature = "field-inline"))]
+use product::CudaProduct;
 use registers::Registers;
 use resident::Runtime;
 use slot::{DeviceKernel, DeviceSlot};
@@ -135,6 +141,13 @@ impl CudaBackend {
             ) = self.paired::<CudaOuter>(
                 backend.spartan_outer_uniskip,
                 backend.spartan_outer_remainder,
+            );
+            (
+                backend.spartan_product_uniskip,
+                backend.spartan_product_remainder,
+            ) = self.paired::<CudaProduct>(
+                backend.spartan_product_uniskip,
+                backend.spartan_product_remainder,
             );
         }
         backend.registers_claim_reduction = self.slot(Registers, backend.registers_claim_reduction);

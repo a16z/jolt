@@ -81,11 +81,19 @@ pub mod __device {
         suffix_vars as claim_reduction_suffix_vars, ClaimReductionScanner,
     };
     pub use crate::optimized::instruction_claim_reduction::OptimizedInstructionClaimReduction;
+    #[cfg(not(feature = "field-inline"))]
+    pub use crate::optimized::prefix_product::SpartanRound;
     pub use crate::optimized::registers_claim_reduction::{
         CpuRegistersScanner, OptimizedRegistersClaimReduction,
     };
     #[cfg(not(feature = "field-inline"))]
-    pub use crate::optimized::spartan_outer::device::{OuterScan, OuterScanner};
+    pub use crate::optimized::spartan_outer::device::OuterScanner;
     #[cfg(not(feature = "field-inline"))]
     pub use crate::optimized::spartan_outer::{OptimizedOuterRemainder, OptimizedOuterUniskip};
+    #[cfg(not(feature = "field-inline"))]
+    pub use crate::optimized::spartan_product::device::ProductScanner;
+    #[cfg(not(feature = "field-inline"))]
+    pub use crate::optimized::spartan_product::{
+        OptimizedProductRemainder, OptimizedProductUniskip,
+    };
 }

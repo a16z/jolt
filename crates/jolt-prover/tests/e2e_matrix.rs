@@ -688,6 +688,20 @@ mod matrix {
                         "jolt_kernels::optimized::spartan_outer::device::ScannedOuter<{}, {outer}>",
                         type_name::<Scalar>()
                     );
+                    let product = "jolt_kernels_cuda::product::CudaProduct";
+                    let front = expected
+                        .get_mut(&("SpartanProductUniskip::prepare", "kernel"))
+                        .expect("CPU product front");
+                    assert!(front.contains("OptimizedProductUniskip"), "{front}");
+                    *front = product.to_owned();
+                    let kernel = expected
+                        .get_mut(&("ProductRemainder::prepare", "kernel"))
+                        .expect("CPU product");
+                    assert!(kernel.contains("ProductRemainderKernel"), "{kernel}");
+                    *kernel = format!(
+                        "jolt_kernels::optimized::spartan_product::device::ScannedProduct<{}, {product}>",
+                        type_name::<Scalar>()
+                    );
                 }
                 for devices in gangs {
                     let cuda = CudaBackend::new(CudaConfig {
@@ -704,6 +718,10 @@ mod matrix {
                         "SpartanOuterUniskip::prepare",
                         #[cfg(not(feature = "field-inline"))]
                         "OuterRemainder::prepare",
+                        #[cfg(not(feature = "field-inline"))]
+                        "SpartanProductUniskip::prepare",
+                        #[cfg(not(feature = "field-inline"))]
+                        "ProductRemainder::prepare",
                     ] {
                         let _ = expected.insert((span, "gang_size"), devices.len().to_string());
                     }

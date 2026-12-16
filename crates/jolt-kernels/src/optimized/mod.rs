@@ -69,7 +69,7 @@ mod one_hot_histograms;
 #[cfg(not(feature = "akita"))]
 pub mod opening;
 pub mod precommitted_reduction;
-mod prefix_product;
+pub(crate) mod prefix_product;
 mod ram_events;
 pub mod ram_output_check;
 pub mod ram_ra_claim_reduction;

@@ -75,6 +75,13 @@ use crate::{
     KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
 };
 
+#[cfg(not(feature = "field-inline"))]
+pub(crate) mod device;
+#[cfg(not(feature = "field-inline"))]
+use super::prefix_product::SpartanRound;
+#[cfg(not(feature = "field-inline"))]
+use device::ProductScanner;
+
 mod streaming;
 pub use streaming::StreamingProductRemainder;
 
@@ -447,7 +454,6 @@ impl OptimizedProductUniskip {
 impl<F: JoltField> UniskipKernel<F, ProductRemainder<F>, ProductUniskipUpstream<F>>
     for OptimizedProductUniskip
 {
-    #[tracing::instrument(skip_all, name = "SpartanProductUniskip::prepare")]
     fn prepare(
         &self,
         session: &mut ProofSession,
@@ -469,7 +475,6 @@ impl<F: JoltField> UniskipKernel<F, ProductRemainder<F>, ProductUniskipUpstream<
         )
     }
 
-    #[tracing::instrument(skip_all, name = "SpartanProductUniskip::first_round_poly")]
     fn first_round_poly(
         &self,
         session: &mut ProofSession,
@@ -911,16 +916,13 @@ impl<F: JoltField> ProductRemainderKernel<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for ProductRemainderKernel<F> {
-    fn num_rounds(&self) -> usize {
-        self.challenges.total()
-    }
-
-    fn prove_round(
+impl<F: JoltField> ProductRemainderKernel<F> {
+    fn advance(
         &mut self,
         bind: Option<F>,
         round: usize,
         previous_claim: F,
+        #[cfg(not(feature = "field-inline"))] scanner: Option<&dyn ProductScanner<F>>,
     ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         if let Some(challenge) = bind {
             self.bind(challenge)?;
@@ -929,10 +931,33 @@ impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for ProductRemainderKe
             if self.challenges.bound() == dense_round {
                 self.pending_endpoints = Some(self.fill_tables().map_err(rows_unavailable)?);
             }
+            #[cfg(not(feature = "field-inline"))]
+            if let Some(scanner) = scanner {
+                let eq = &self.split_eq;
+                match scanner.round(bind, eq.e_in_current(), eq.e_out_current())? {
+                    SpartanRound::Endpoints {
+                        zero,
+                        infinity,
+                        one,
+                    } => {
+                        let gruen = eq.round().ok_or_else(|| eq_round_error(round))?;
+                        return Ok(gruen.checked_cubic(
+                            zero,
+                            infinity,
+                            previous_claim,
+                            round,
+                            || one,
+                        )?);
+                    }
+                    SpartanRound::Dense(values) => {
+                        let [left, right] = PrefixColumn::scanned(values, eq)?;
+                        self.tables = ProductTables::Dense { left, right };
+                    }
+                }
+            }
         }
         match &self.tables {
             ProductTables::Streamed { .. } => Ok(self.streamed_round(round, previous_claim)?),
-
             ProductTables::Dense { left, right } => {
                 let gruen_round = self.split_eq.round().ok_or_else(|| eq_round_error(round))?;
                 let (q_zero, q_infinity) = self
@@ -946,6 +971,27 @@ impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for ProductRemainderKe
                 )
             }
         }
+    }
+}
+
+impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for ProductRemainderKernel<F> {
+    fn num_rounds(&self) -> usize {
+        self.challenges.total()
+    }
+
+    fn prove_round(
+        &mut self,
+        bind: Option<F>,
+        round: usize,
+        previous_claim: F,
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
+        self.advance(
+            bind,
+            round,
+            previous_claim,
+            #[cfg(not(feature = "field-inline"))]
+            None,
+        )
     }
 
     fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
