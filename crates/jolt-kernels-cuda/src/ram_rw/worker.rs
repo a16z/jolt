@@ -10,6 +10,7 @@ use super::{Params, RamRequest, ShardRow, Source};
 use crate::abi::{RamCell, RamRwKernels};
 use crate::prefix::dimension;
 use crate::ram::RamFinal;
+use crate::resident::Reply;
 use crate::rounds::{download, upload, Buffer, RoundPlan, RoundScratch, THREADS};
 use crate::Scalar;
 
@@ -95,7 +96,7 @@ impl RamWorker {
         rows: &DeviceBuffer<u8>,
         final_ram: &mut RamFinal,
         request: RamRequest,
-    ) -> Result<Vec<Scalar>, CudaError> {
+    ) -> Result<Reply, CudaError> {
         let stream = context.stream(Lane::Compute);
         match request {
             RamRequest::Start {
@@ -103,19 +104,24 @@ impl RamWorker {
                 plan,
                 source,
             } => {
-                let (sparse, image) =
-                    Sparse::new(&self.kernels, stream, rows, params, plan, source)?;
+                let Some((sparse, image)) =
+                    Sparse::new(&self.kernels, stream, rows, params, plan, source)?
+                else {
+                    return Ok(Reply::InvalidRamAddress);
+                };
                 if let Some(values) = &image {
                     final_ram.upload(context, id, values)?;
                 }
                 self.states.insert(id, Phase::Cycle(Box::new(sparse)));
-                Ok(image.unwrap_or_default())
+                Ok(Reply::Scalars(image.unwrap_or_default()))
             }
             RamRequest::Cycle { bind, need_one } => {
                 let Some(Phase::Cycle(sparse)) = self.states.get_mut(&id) else {
                     return Err(missing());
                 };
-                sparse.sample(&self.kernels, stream, bind, need_one)
+                sparse
+                    .sample(&self.kernels, stream, bind, need_one)
+                    .map(Reply::Scalars)
             }
             RamRequest::Address(bind) => {
                 let bind = match bind {
@@ -138,7 +144,7 @@ impl RamWorker {
                 if dense.len == 1 {
                     self.release(id);
                 }
-                Ok(result)
+                Ok(Reply::Scalars(result))
             }
         }
     }
@@ -245,6 +251,8 @@ impl Kernels {
     }
 }
 
+type Loaded = (Sparse, Option<Vec<Scalar>>);
+
 impl Sparse {
     #[expect(unsafe_code, reason = "typed scan of resident rows")]
     fn new(
@@ -254,7 +262,7 @@ impl Sparse {
         params: Params,
         plan: RoundPlan,
         source: Source,
-    ) -> Result<(Self, Option<Vec<Scalar>>), CudaError> {
+    ) -> Result<Option<Loaded>, CudaError> {
         let mut counts = DeviceBuffer::alloc(stream, 2)?;
         let mut intervals = DeviceBuffer::alloc(stream, params.intervals.len())?;
         intervals.copy_in(stream, 0, &params.intervals)?;
@@ -284,7 +292,9 @@ impl Sparse {
                         &mut counts,
                     )?;
                 }
-                let count = Self::read_count(stream, &counts, live)?;
+                let Some(count) = Self::read_count(stream, &counts, live)? else {
+                    return Ok(None);
+                };
                 (cells, count, image)
             }
             Source::Shards(shards) => {
@@ -293,7 +303,7 @@ impl Sparse {
             }
         };
         let rows = cells.inc.len();
-        Ok((
+        Ok(Some((
             Self {
                 cells,
                 spare: Cells::new(stream, count, rows / 2)?,
@@ -307,30 +317,21 @@ impl Sparse {
                 scratch: RoundScratch::with_entries(stream, plan, rows / 2, count)?,
             },
             image,
-        ))
+        )))
     }
 
     fn read_count(
         stream: Stream<'_>,
         counts: &DeviceBuffer<u32>,
         capacity: usize,
-    ) -> Result<usize, CudaError> {
+    ) -> Result<Option<usize>, CudaError> {
         let mut result = [0; 2];
         counts.copy_out(stream, 0, &mut result)?;
         let [count, invalid] = result;
-        if invalid != 0 {
-            return Err(CudaError::Contract {
-                operation: "RAM access outside the word domain",
-                violation: Violation::LengthMismatch {
-                    from: invalid as usize,
-                    to: 0,
-                },
-            });
-        }
         if count as usize > capacity {
             return Err(size_error(count as usize, capacity));
         }
-        Ok(count as usize)
+        Ok((invalid == 0).then_some(count as usize))
     }
 
     #[expect(unsafe_code, reason = "bind into the alternate sparse buffer")]
@@ -362,7 +363,7 @@ impl Sparse {
                 &mut self.counts,
             )?;
         }
-        self.count = Self::read_count(stream, &self.counts, self.count)?;
+        self.count = Self::read_count(stream, &self.counts, self.count)?.ok_or_else(missing)?;
         std::mem::swap(&mut self.cells, &mut self.spare);
         self.rows = pairs;
         Ok(())
