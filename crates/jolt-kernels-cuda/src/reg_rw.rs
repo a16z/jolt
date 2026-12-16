@@ -16,7 +16,9 @@ use jolt_witness::JoltWitnessPlane;
 use crate::abi::RegRwKernels;
 use crate::prefix::dimension;
 use crate::resident::{ResidentTrace, Runtime};
-use crate::rounds::{download, round_error, Buffer, RoundPlan, RoundScratch, TERMS, THREADS};
+use crate::rounds::{
+    download, download_at, round_error, Buffer, RoundPlan, RoundScratch, TERMS, THREADS,
+};
 use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
@@ -51,11 +53,11 @@ impl DeviceKernel<Relation> for RegRw {
         cx.trace_with(|i| {
             let live = physical.saturating_sub(i * local).min(local);
             let tiles = live.div_ceil(TILE);
-            let groups = tiles + tiles.div_ceil(2);
+            let prefix = TERMS * live.div_ceil(2);
             let scratch = RoundScratch::fields(log_t, workers) + TERMS * tiles.div_ceil(2).max(1);
             live + (K + EDGES * tiles) * size_of::<u32>()
-                + EDGES * groups * size_of::<u64>()
-                + (scratch + 2 * TILE + fields(K) * groups)
+                + EDGES * tiles * size_of::<u64>()
+                + (scratch + 2 * TILE + fields(K) * tiles + prefix)
                     * size_of::<<Scalar as AbiType>::Device>()
         })
     }
@@ -219,23 +221,22 @@ impl Tables {
 
     #[expect(
         clippy::indexing_slicing,
-        reason = "chunks hold three boundary and four field columns per packed register, each id below K"
+        reason = "each row holds three boundaries and four fields per packed register, each id below K"
     )]
     fn gather(
         &self,
         stream: Stream<'_>,
         groups: usize,
+        step: usize,
         columns: &[u32],
     ) -> Result<RegisterScan<Scalar>, CudaError> {
         let cols = columns.len();
-        let mut edges = vec![0; groups * 3 * cols];
-        self.edges.copy_out(stream, 0, &mut edges)?;
-        let data = download(stream, &self.data, groups * fields(cols))?;
+        let mut edge = vec![0; 3 * cols];
         let mut rows = Vec::with_capacity(2);
-        for (edge, row) in edges
-            .chunks_exact(3 * cols)
-            .zip(data.chunks_exact(fields(cols)))
-        {
+        for g in 0..groups {
+            let offset = g * step;
+            self.edges.copy_out(stream, offset * 3 * cols, &mut edge)?;
+            let row = download_at(stream, &self.data, offset * fields(cols), fields(cols))?;
             let mut registers: Vec<_> = (0..K).map(|_| None).collect();
             for (k, &id) in columns.iter().enumerate() {
                 if edge[k] != 0 {
@@ -265,7 +266,7 @@ impl Tables {
 struct State {
     columns: Vec<u32>,
     data: Tables,
-    spare: Tables,
+    prefix: Buffer,
     masks: DeviceBuffer<u32>,
     low: Buffer,
     groups: usize,
@@ -333,7 +334,7 @@ impl RegWorker {
                 masks.copy_in(stream, 0, &columns)?;
                 let state = State {
                     data: Tables::alloc(stream, groups, columns.len())?,
-                    spare: Tables::alloc(stream, groups.div_ceil(2), columns.len())?,
+                    prefix: Buffer::alloc(stream, TERMS * live.div_ceil(2))?,
                     columns,
                     masks,
                     low: Buffer::alloc(stream, 2 * TILE)?,
@@ -383,7 +384,7 @@ impl State {
         let eq = self.scratch.next(pairs, bind.is_some())?;
         if live == 0 {
             return if pairs == 1 {
-                self.data.gather(stream, 0, &self.columns)
+                self.data.gather(stream, 0, 1, &self.columns)
             } else {
                 Ok(RegisterScan::Endpoints([Scalar::zero(); 3]))
             };
@@ -414,8 +415,8 @@ impl State {
         let blocks;
         if width < TILE {
             blocks = n.div_ceil(THREADS);
-            // SAFETY: even the smallest spare (one 32-column row per
-            // two tiles) fits the 96 triple entries per 64 live rows.
+            // SAFETY: prefix fits one triple per pair. The alternating
+            // buffer holds at least 129 fields per 32 live rows.
             // Each pair fits the checked eq level.
             unsafe {
                 kernels.reg_prefix.launch(
@@ -430,7 +431,7 @@ impl State {
                     gamma * gamma,
                     r,
                     &self.data.data,
-                    &mut self.spare.data,
+                    &mut self.prefix,
                     &scratch.weights,
                     eq.log_width,
                     eq.inner,
@@ -438,12 +439,13 @@ impl State {
                     &mut scratch.partials,
                 )?;
             }
-            std::mem::swap(&mut self.data, &mut self.spare);
+            std::mem::swap(&mut self.data.data, &mut self.prefix);
         } else {
             let threads = dimension(self.columns.len())?;
+            let step = width / TILE;
             if width == TILE {
-                // Five prefix binds left the larger destination in spare.
-                std::mem::swap(&mut self.data, &mut self.spare);
+                // Restore the original allocation after five prefix swaps.
+                std::mem::swap(&mut self.data.data, &mut self.prefix);
                 // SAFETY: packed_columns maps every lane to an id below K;
                 // tables and blocks use the same whole-warp column count.
                 unsafe {
@@ -460,25 +462,24 @@ impl State {
                 }
             } else {
                 let next = self.groups.div_ceil(2);
-                // SAFETY: the spare fits ceil(groups/2), with the last
-                // odd group paired with an implicit inactive row.
+                // SAFETY: each lane updates its own column in the left
+                // row of a disjoint pair. Doubling the distance preserves
+                // group i at physical tile i * step, before ceil(live/32).
                 unsafe {
                     kernels.reg_bind.launch(
                         stream,
                         Grid::new(dimension(next)?, threads),
                         dimension(self.groups)?,
-                        &self.data.edges,
-                        &self.data.data,
+                        dimension(step / 2)?,
+                        &mut self.data.edges,
+                        &mut self.data.data,
                         r,
-                        &mut self.spare.edges,
-                        &mut self.spare.data,
                     )?;
                 }
-                std::mem::swap(&mut self.data, &mut self.spare);
                 self.groups = next;
             }
             if pairs == 1 {
-                return self.data.gather(stream, self.groups, &self.columns);
+                return self.data.gather(stream, self.groups, step, &self.columns);
             }
             blocks = dimension(self.groups.div_ceil(2))?;
             // SAFETY: groups counts only cycles before the implicit tail.
@@ -488,6 +489,7 @@ impl State {
                     stream,
                     Grid::new(blocks, threads),
                     dimension(self.groups)?,
+                    dimension(step)?,
                     &self.data.edges,
                     &self.data.data,
                     gamma,

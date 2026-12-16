@@ -184,19 +184,21 @@ struct Pair {
     uint64_t first, last;
     bool active;
 
-    __device__ Pair(unsigned groups, const uint64_t *edges, const F *data) {
+    __device__ Pair(unsigned groups, unsigned step, const uint64_t *edges, const F *data) {
         const unsigned g = 2*blockIdx.x, k = threadIdx.x, cols = blockDim.x;
-        const auto *p = edges + uint64_t(g)*3*cols + k;
-        const F *v = data + uint64_t(g)*stride() + k;
-        const bool left = p[0], right = g+1 < groups && p[3*cols];
+        const uint64_t edge_step = uint64_t(step)*3*cols;
+        const uint64_t field_step = uint64_t(step)*stride();
+        const auto *p = edges + g*edge_step + k;
+        const F *v = data + g*field_step + k;
+        const bool left = p[0], right = g+1 < groups && p[edge_step];
         active = left || right;
         if (!active) return;
-        first = left ? p[cols] : p[4*cols];
-        last = right ? p[5*cols] : p[2*cols];
+        first = left ? p[cols] : p[edge_step+cols];
+        last = right ? p[edge_step+2*cols] : p[2*cols];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             if (left) a[j] = v[j*cols];
-            if (right) b[j] = v[stride()+j*cols];
+            if (right) b[j] = v[field_step+j*cols];
         }
         if (!left) a[0] = F::from_u64(first);
         if (!right) b[0] = F::from_u64(last);
@@ -204,12 +206,12 @@ struct Pair {
 };
 
 template<class F>
-__device__ void bind(unsigned groups, const uint64_t *edges, const F *data, F r,
-                     uint64_t *dst_edges, F *dst) {
+__device__ void bind(unsigned groups, unsigned step, uint64_t *edges, F *data, F r) {
     const unsigned g = blockIdx.x, k = threadIdx.x, cols = blockDim.x;
-    const Pair<F> p(groups, edges, data);
-    auto *edge = dst_edges + uint64_t(g)*3*cols + k;
-    auto *out = dst + uint64_t(g)*stride();
+    const Pair<F> p(groups, step, edges, data);
+    const uint64_t left = 2ull*g*step;
+    auto *edge = edges + left*3*cols + k;
+    auto *out = data + left*stride();
     edge[0] = p.active;
     if (p.active) {
         edge[cols] = p.first; edge[2*cols] = p.last;
@@ -222,21 +224,22 @@ __device__ void bind(unsigned groups, const uint64_t *edges, const F *data, F r,
         for (unsigned j = 0; j < 4; ++j) out[j*cols+k] = F{};
     }
     if (k == 0) {
-        const auto *v = data + 2ull*g*stride() + 4*cols;
-        F right = 2*g+1 < groups ? v[stride()] : F{};
-        out[4*cols] = v[0] + r*(right-v[0]);
+        auto *v = out + 4*cols;
+        F right = 2*g+1 < groups ? v[uint64_t(step)*stride()] : F{};
+        v[0] = v[0] + r*(right-v[0]);
     }
 }
 
 template<class F>
-__device__ void samples(unsigned groups, const uint64_t *edges, const F *data,
+__device__ void samples(unsigned groups, unsigned step, const uint64_t *edges, const F *data,
                         F gamma, F gamma_sq, jolt::RoundEq<F> eq, F *partials) {
     const unsigned g = blockIdx.x, cols = blockDim.x;
-    const Pair<F> p(groups, edges, data);
+    const Pair<F> p(groups, step, edges, data);
     F q0{}, qinf{}, q1{};
     if (p.active) {
-        const auto *inc = data + 2ull*g*stride() + 4*cols;
-        F v = inc[0], w = 2*g+1 < groups ? inc[stride()] : F{};
+        const uint64_t distance = uint64_t(step)*stride();
+        const auto *inc = data + 2ull*g*distance + 4*cols;
+        F v = inc[0], w = 2*g+1 < groups ? inc[distance] : F{};
         F a = p.a[3] + gamma*p.a[1] + gamma_sq*p.a[2];
         F b = p.b[3] + gamma*p.b[1] + gamma_sq*p.b[2];
         q0 = a*p.a[0] + p.a[3]*v;
@@ -265,11 +268,11 @@ extern "C" __global__ void reg_prefix__##S(const uint8_t *r, unsigned n, const u
 extern "C" __global__ void reg_materialize__##S(const uint8_t *r, unsigned n, const unsigned *m, const F *l, uint64_t *b, F *d) { \
     reg::materialize(r,n,m,l,b,d); \
 } \
-extern "C" __global__ void reg_bind__##S(unsigned n, const uint64_t *e, const F *d, F r, uint64_t *b, F *o) { \
-    reg::bind(n,e,d,r,b,o); \
+extern "C" __global__ void reg_bind__##S(unsigned n, unsigned step, uint64_t *e, F *d, F r) { \
+    reg::bind(n,step,e,d,r); \
 } \
-extern "C" __global__ void reg_samples__##S(unsigned n, const uint64_t *b, const F *d, F a, F c, const F *e, unsigned h, unsigned i, unsigned j, F *p) { \
-    reg::samples(n,b,d,a,c,jolt::RoundEq<F>{e+i,e+j,h},p); \
+extern "C" __global__ void reg_samples__##S(unsigned n, unsigned step, const uint64_t *b, const F *d, F a, F c, const F *e, unsigned h, unsigned i, unsigned j, F *p) { \
+    reg::samples(n,step,b,d,a,c,jolt::RoundEq<F>{e+i,e+j,h},p); \
 } \
 extern "C" __global__ void reg_reduce__##S(const F *p, unsigned n, F *o) { jolt::reduce(p,n,o); }
 

@@ -49,7 +49,14 @@ fn register_window_binds_and_operand_openings_match_reference() {
                 return JoltTraceRow::default();
             }
             let dst = if t % 3 == 1 { 127 } else { t % 11 };
-            let first = if t % 2 == 1 { dst } else { 127 };
+            // Four workers get different packed widths and an empty shard.
+            let first = if t >= 128 {
+                t % 128
+            } else if t % 2 == 1 {
+                dst
+            } else {
+                127
+            };
             let second = if t % 5 == 1 { first } else { (t + 3) % 11 };
             let read = |i: usize| {
                 Some(RegisterRead {

@@ -239,13 +239,14 @@ kernels! {
         /// Write 3*C boundary words and 4*C+1 fields per group, including
         /// one increment. Disjoint buffers.
         fn reg_materialize(rows: DevicePtr<u8>, live: u32, masks: DevicePtr<u32>, low: DevicePtr<F>, edges: DevicePtrMut<u64>, data: DevicePtrMut<F>);
-        /// Same group layout as reg_materialize, groups > 0. Bind into
-        /// ceil(groups/2) disjoint groups with one C-thread block per pair.
-        fn reg_bind(groups: u32, edges: DevicePtr<u64>, data: DevicePtr<F>, r: F, dst_edges: DevicePtrMut<u64>, dst: DevicePtrMut<F>);
-        /// Same group layout as reg_materialize, groups > 0. Launch
+        /// Same group layout as reg_materialize, groups > 0. Group i maps
+        /// to allocated row i*step, step > 0. Launch ceil(groups/2) C-thread
+        /// blocks, each overwriting its pair's left row. Disjoint buffers.
+        fn reg_bind(groups: u32, step: u32, edges: DevicePtrMut<u64>, data: DevicePtrMut<F>, r: F);
+        /// Same strided groups as reg_bind, groups > 0. Launch
         /// ceil(groups/2) C-thread blocks. Split eq factors cover the pairs
         /// with log_width < 32. Write 3 partials per block to disjoint output.
-        fn reg_samples(groups: u32, edges: DevicePtr<u64>, data: DevicePtr<F>, gamma: F, gamma_sq: F, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, partials: DevicePtrMut<F>);
+        fn reg_samples(groups: u32, step: u32, edges: DevicePtr<u64>, data: DevicePtr<F>, gamma: F, gamma_sq: F, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, partials: DevicePtrMut<F>);
         /// One block of full warps per endpoint, reading blocks partials.
         fn reg_reduce(partials: DevicePtr<F>, blocks: u32, out: DevicePtrMut<F>);
     }
