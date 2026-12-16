@@ -6,6 +6,7 @@ the ordinary RV64 profile. Both profiles accelerate instruction claim
 reduction, RAM read/write, RAM output check and RAM RAF evaluation in
 stage 2, plus Spartan shift, registers claim reduction and instruction
 input in stage 3 and register read/write and RAM value checking in stage 4.
+Stage 5 accelerates instruction read RAF on both profiles.
 Dory uses BN254 Fr and Akita uses Fp128. PCS commitments and openings
 run on the host.
 
@@ -60,6 +61,12 @@ address rounds. The mask pass also validates register indices and collects
 the live register set. Workers pack these columns in warp multiples and
 bind in place, doubling the distance between surviving rows. The eager
 stage 5 host kernel requests destination bytes only when it needs them.
+
+Instruction read RAF derives the 128-bit lookup indices and packed table
+and RAF flags from the resident rows. Each worker keeps its own physical
+prefix and reports which tables are present. The device reduces suffix
+contributions in the address rounds and folds the cycle columns. The host
+assembles the round polynomials and checks the openings.
 
 The first admitted slot that needs trace rows uploads them once per
 proof. Each CUDA worker can reuse two 4 MiB pinned buffers across proofs.
