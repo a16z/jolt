@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797406367143,
+  "lastUpdate": 1797448933578,
   "repoUrl": "https://github.com/a16z/jolt",
   "entries": {
     "Benchmarks": [
@@ -285004,6 +285004,270 @@ window.BENCHMARK_DATA = {
           {
             "name": "stdlib-time",
             "value": 20.0228,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-mem",
+            "value": 889128,
+            "unit": "KB",
+            "extra": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "8365992+moodlezoup@users.noreply.github.com",
+            "name": "Michael Zhu",
+            "username": "moodlezoup"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "86a775434e142f80fa56fef6f17f1f56d643dec9",
+          "message": "perf(cuda): parallelize trace staging and reuse pinned buffers across proofs (#2600)\n\n* feat(cuda): run the registers claim reduction scans on CUDA (B1)\n\nShare the optimized sumcheck across CPU and device scanners. Admit\nper-worker trace shards against each physical device's free memory,\nretain them in the proof session and record service and transfer data\nin the profiler. Add field-generic CUDA kernels, GPU comparisons and\nthe pinned two-device campaign.\n\nCo-authored-by: Ben Hamlin <hamlinb@galois.com>\nCo-authored-by: Alberto Centelles <centelles.alberto@gmail.com>\nCo-authored-by: Justin Thaler <39494992+GUJustin@users.noreply.github.com>\n\n* fix(cuda): build each campaign guest with its matching CLI and SDK\n\nThe pinned prover rejects jolt.success and its guest needs the old entry point. Feed both guest binaries the same serialized sha2-chain inputs at the two campaign scales.\n\n* perf(cuda): tile the registers Q scan across adjacent trace rows\n\nAssign neighboring lanes to consecutive low indices. Split the high\ndimension into up to 64 tiles per worker, then sum their partials\nin place before copying the final Q vector to the host.\n\nInclude the partials in device admission and cover padding that leaves\nan entire worker empty in the scanner parity test.\n\nCo-authored-by: Alberto Centelles <centelles.alberto@gmail.com>\nCo-authored-by: Justin Thaler <39494992+GUJustin@users.noreply.github.com>\nCo-authored-by: Ben Hamlin <hamlinb@galois.com>\n\n* perf(kernels): fuse register binds and recover round messages from one weighted difference\n\nShare the low-to-high Gruen factors between the Q scan and both phases. Accumulate slopes before applying gamma and compact folded triples in place. This changes the rounds used by the optimized CPU and CUDA scanners without changing scanner traffic or verifier claims.\n\n* docs(cuda): evaluate parity at the stage and prover level\n\nKeep CPU speedups as the pilot and family requirement and report the absolute cost of gaps to #1618. Retain the shared registers rounds and investigate upload and dispatch costs alongside B2.\n\n* perf(cuda): separate trace staging and scanner costs in B1\n\nCompare fresh proofs and resident trace scans on one RTX 5090. Document the upload bottleneck and add an analyzer for Nsight Systems captures that distinguishes host call latency from GPU work.\n\n* perf(cuda): fill write-combined staging buffers in parallel and reuse them across proofs\n\nKeep the two pinned halves on their owning CUDA worker. A private pool copies independent stripes after the previous DMA read finishes. The prover workers can remain blocked on the gang without starving the copies.\n\nMedian upload in strict 2^24 SHA-256 proofs on an RTX 5090 fell from 73.53 ms to 39.49 ms. The first device allocation still costs about 20 ms. Document the allocation controls and worker reuse measurements.\n\n* fix(cuda): fence write-combined fills and keep a worker's staging across small uploads\n\n- A worker keeps the first 4 MiB staging it allocates and reuses it for\n  uploads of every size. An upload under 4 MiB used to take the kept pair\n  and free it inside its own upload span, and the next large upload\n  allocated it again.\n- On x86-64 each thread that fills a staging half issues a store fence\n  after its copy; elsewhere the halves are no longer write-combined.\n  Until now jolt-cuda issued no fence. The bytes reached memory before\n  the device read them as a side effect of locked instructions that\n  happen to follow a fill: rayon-core's job latch on a pool thread, and\n  the `Arc` clone in `RawEvent::new` on the calling thread.\n- The fill moves into a private `Fillers` type with a device-free unit\n  test. On a host with four or more CPUs, no jolt-cuda test checked a\n  serial fill longer than 17 bytes (jolt-kernels-cuda's GPU test did,\n  through stagings under 1 MiB).\n- The shared-overhead report no longer says that buffers are freed at\n  eviction or that no runtime change is made, and the scaffolding spec\n  links it.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Ben Hamlin <hamlinb@galois.com>\nCo-authored-by: Alberto Centelles <centelles.alberto@gmail.com>\nCo-authored-by: Justin Thaler <39494992+GUJustin@users.noreply.github.com>\nCo-authored-by: Claude Fable 5.2 <noreply@anthropic.com>",
+          "timestamp": "2026-12-16T10:08:17-08:00",
+          "tree_id": "0de7457e31221e898faea5eb5424d35447d33f92",
+          "url": "https://github.com/a16z/jolt/commit/86a775434e142f80fa56fef6f17f1f56d643dec9"
+        },
+        "date": 1797448921546,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "advice-demo-time",
+            "value": 3.7562,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "advice-demo-mem",
+            "value": 889192,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "alloc-time",
+            "value": 1.3631,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "alloc-mem",
+            "value": 463848,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-mem",
+            "value": 463860,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-mem",
+            "value": 463680,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-time",
+            "value": 0.7172,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-mem",
+            "value": 463804,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-mem",
+            "value": 889424,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-time",
+            "value": 1.6387,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-mem",
+            "value": 464112,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-time",
+            "value": 4.3085,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-mem",
+            "value": 464320,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-time",
+            "value": 4.3532,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-mem",
+            "value": 133644,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "modinv-time",
+            "value": 1.8099,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "modinv-mem",
+            "value": 888880,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-time",
+            "value": 0.5566,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-mem",
+            "value": 464272,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-time",
+            "value": 0.4147,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-mem",
+            "value": 463948,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-time",
+            "value": 23.2868,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-mem",
+            "value": 463808,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "random-time",
+            "value": 5.0457,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "random-mem",
+            "value": 463648,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-time",
+            "value": 32.0451,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-mem",
+            "value": 745896,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-time",
+            "value": 16.1839,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-mem",
+            "value": 617596,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-time",
+            "value": 65.1341,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-mem",
+            "value": 629476,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-time",
+            "value": 1.6356,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-mem",
+            "value": 463756,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-time",
+            "value": 1.8962,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-mem",
+            "value": 464116,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-time",
+            "value": 16.1302,
             "unit": "s",
             "extra": ""
           },
