@@ -18,21 +18,21 @@ use crate::{CudaBackend, CudaConfig, Policy, RamVal, Scalar};
 
 #[test]
 fn ram_value_binds_odd_prefixes_across_shards() {
-    let log_t = 11;
+    let log_t = 15;
     let log_k = 6;
     let relation = RamValCheck::new(
         TraceDimensions::new(log_t),
         log_k,
         RamValCheckInit::full(Scalar::zero()),
     );
-    let rows = (0..1503)
+    let rows = (0..16863)
         .map(|j| match j {
             0 => store(0, 0, u64::MAX),
             1 => store(2, 0, 13),
             23 => store(2, 13, 0),
-            1023 => store(63, 0, 11),
-            1024 => store(0, u64::MAX, 0),
-            1502 => store(63, 11, 0),
+            16383 => store(63, 0, 11),
+            16384 => store(0, u64::MAX, 0),
+            16862 => store(63, 11, 0),
             _ => JoltTraceRow::default(),
         })
         .collect();
