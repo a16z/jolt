@@ -42,19 +42,25 @@ kernels! {
         /// One thread per local cycle. The row kernels read live complete
         /// rows plus a lookahead supplied by next_upc and next_bits.
         /// weights has two entries per input wire (including One) per form.
+        /// `tables` receives four field elements per cycle.
         fn outer_tables(rows: DevicePtr<u8>, live: u64, next_upc: u64, next_bits: u64, cycles: u32, weights: DevicePtr<F>, tables: DevicePtrMut<F>);
         /// One thread per cycle, one partial per extended node per block.
         /// Use whole warps. The block size and width must be powers of two.
-        /// eq holds five width-sized factors followed by cycles/width outer weights.
+        /// `width` divides `cycles` and `5*width` fits u32. `eq` holds five width-sized
+        /// factors followed by `cycles/width` outer weights.
         fn outer_uniskip(rows: DevicePtr<u8>, live: u64, next_upc: u64, next_bits: u64, cycles: u32, eq: DevicePtr<F>, width: u32, out: DevicePtrMut<F>);
+        /// Use whole warps. `width` divides `cycles`, is positive and `2*width` fits u32.
         /// eq holds two width-sized factors followed by cycles/width outer weights.
         /// With one group, cover cycles with one thread each. Otherwise launch
         /// cycles/width blocks per group. Emit one partial per block per wire in its group.
         fn outer_openings(rows: DevicePtr<u8>, live: u64, next_upc: u64, next_bits: u64, cycles: u32, eq: DevicePtr<F>, width: u32, out: DevicePtrMut<F>);
-        /// Read 4*pairs entries, or 8*pairs if binding to a distinct 4*pairs
-        /// buffer. One block partial per endpoint. eq holds width + pairs/width elements.
+        /// Cover pairs with one thread per pair in blocks of whole warps.
+        /// `width` is a positive divisor of `pairs`. `eq` holds `width + pairs/width` elements.
+        /// Read `4*pairs` entries, or `8*pairs` if binding to a distinct `4*pairs`
+        /// buffer. Emit three endpoint partials per block.
         fn outer_round(tables: DevicePtr<F>, pairs: u32, bind: u32, r: F, bound: DevicePtrMut<F>, eq: DevicePtr<F>, width: u32, out: DevicePtrMut<F>);
-        /// One block per column summing blocks partials from column-major storage.
+        /// One block of whole warps per column, summing `blocks` partials
+        /// from column-major storage into one output per column.
         fn outer_reduce(partials: DevicePtr<F>, blocks: u32, out: DevicePtrMut<F>);
     }
 }
