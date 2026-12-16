@@ -20,6 +20,17 @@ cargo run --release -p jolt-prover --features profiling,akita -- \
     profile --name fibonacci --backend optimized --format chrome
 ```
 
+The `bls12-381` feature keeps Dory and moves it from BN254 to BLS12-381:
+
+```bash
+cargo run --release -p jolt-prover --features profiling,bls12-381 -- \
+    profile --name fibonacci --backend optimized --format chrome
+```
+
+It cannot be combined with `akita`, `field-inline` or `cuda`.
+`scripts/bench/run.py` accepts only `dory` and `akita` suite cases, so
+BLS12-381 runs are local.
+
 The `akita` feature selects the protocol for both proving and verification
 at compile time. Jolt's Akita integration currently supports
 non-zero-knowledge proofs only; `akita` and `zk` cannot be enabled together.

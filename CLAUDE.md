@@ -111,6 +111,17 @@ cargo nextest run -p jolt-verifier standard_muldiv --features prover-fixtures --
 cargo nextest run -p jolt-prover --features prover-fixtures --cargo-quiet
 cargo nextest run -p jolt-prover --features prover-fixtures,zk --cargo-quiet
 cargo nextest run -p jolt-prover --features akita,prover-fixtures --cargo-quiet
+
+# Dory over BLS12-381. CI runs the unit tests and a subset of the guests; no CI
+# job runs the jolt-verifier or jolt-sdk suites on this curve, so run them here.
+# jolt-sdk's suite reads fixtures generated for the curve.
+cargo nextest run -p jolt-prover --lib --features bls12-381,profiling --cargo-quiet
+cargo nextest run -p jolt-prover --features prover-fixtures,bls12-381 --cargo-quiet
+cargo nextest run -p jolt-prover --features prover-fixtures,bls12-381,zk --cargo-quiet
+cargo nextest run -p jolt-verifier --features bls12-381,prover-fixtures,fs-audit --cargo-quiet
+cargo nextest run -p jolt-verifier --features bls12-381,prover-fixtures,fs-audit,zk --cargo-quiet
+jolt-sdk/tests/gen-fixtures.sh --features jolt-sdk/bls12-381
+cargo nextest run -p jolt-sdk --features host,bls12-381 --cargo-quiet
 ```
 
 ### Building
@@ -161,7 +172,7 @@ The proof system is split into focused crates under `crates/`. Top-level crates 
 
 Arkworks dependencies use a fork: `a16z/arkworks-algebra` branch `dev/twist-shout`, pinned in the root `Cargo.toml`.
 
-**jolt-prover** — Prover orchestration for the staged Jolt protocol; Dory is the default PCS, `akita` selects the native lattice batching path, and `zk` enables BlindFold.
+**jolt-prover** — Prover orchestration for the staged Jolt protocol; Dory over BN254 is the default PCS and the Dory path takes its curve as a type parameter, `bls12-381` moves the profile harness and the test suites to BLS12-381, `akita` selects the native lattice batching path, and `zk` enables BlindFold.
 
 **jolt-verifier / jolt-claims** — Verifier staging and the symbolic protocol relations shared with the prover.
 
@@ -179,12 +190,13 @@ Arkworks dependencies use a fork: `a16z/arkworks-algebra` branch `dev/twist-shou
 
 **common** — Shared constants (`XLEN`, `REGISTER_COUNT`, thresholds) and `JoltDevice`/`MemoryLayout` types
 
-The SDK's `host` feature enables native build/prove APIs. On `jolt-prover`, `akita` selects the native lattice batching protocol and is mutually exclusive with `zk`.
+The SDK's `host` feature enables native build/prove APIs. On `jolt-prover`, `akita` selects the native lattice batching protocol and is mutually exclusive with `zk`; `bls12-381` is mutually exclusive with `akita` and `field-inline`.
 
 ### Key Type Parameters
 
 The staged prover and verifier are generic over the PCS, vector commitment,
-and transcript. Dory uses `Fr`; the `akita` build uses `AkitaField`.
+and transcript. Dory uses its curve's scalar field (BN254's `Fr`, or
+`Bls12381Fr` with `bls12-381`); the `akita` build uses `AkitaField`.
 
 ```
 PCS: CommitmentScheme
