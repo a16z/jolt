@@ -2109,9 +2109,9 @@ fn zk_error_is_rerunnable_only_for_fold_overflow_and_attempts_exhausted() {
     assert!(ZkError::FoldOverflow { level: 0 }.is_rerunnable());
     assert!(ZkError::AttemptsExhausted.is_rerunnable());
 
-    let whiteout = ZkError::Whiteout(Box::new(ZkError::AttemptsExhausted));
+    let akita_zk = ZkError::Whiteout(Box::new(ZkError::AttemptsExhausted));
     assert!(matches!(
-        whiteout
+        akita_zk
             .source()
             .and_then(|source| source.downcast_ref::<ZkError>()),
         Some(ZkError::AttemptsExhausted)
@@ -2146,7 +2146,7 @@ fn zk_error_is_rerunnable_only_for_fold_overflow_and_attempts_exhausted() {
         ZkError::Sumcheck(Box::new(SumcheckError::<Fr>::ProofOfWorkRejected {
             round: 0,
         })),
-        whiteout,
+        akita_zk,
     ];
     for error in &final_errors {
         assert!(!error.is_rerunnable(), "unexpectedly rerunnable: {error}");

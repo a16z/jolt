@@ -3,7 +3,7 @@ pub mod field_registers_read_write_checking;
 pub mod outputs;
 pub mod ram_val_check;
 pub mod registers_read_write_checking;
-mod verify;
+pub(crate) mod verify;
 
 #[cfg(feature = "field-inline")]
 pub use field_registers_read_write_checking::FieldRegistersReadWriteOutputClaims;

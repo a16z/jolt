@@ -10,6 +10,7 @@ mod support;
 use support::fs_mutations::cancel_dory_final_opening_commitments;
 #[cfg(not(feature = "zk"))]
 use support::fs_mutations::equivocate_stage1_clear;
+#[cfg(any(not(feature = "akita"), not(feature = "zk")))]
 use support::fs_transcript::{record_challenges, replay_challenges, AuditTranscript};
 
 #[cfg(not(feature = "akita"))]
@@ -291,7 +292,7 @@ fn dory_zk_final_opening_batch_requires_commitment_binding() {
     );
 }
 
-#[cfg(feature = "akita")]
+#[cfg(all(feature = "akita", not(feature = "zk")))]
 #[test]
 fn akita_clear_preprocessing_digest_requires_fiat_shamir_binding() {
     use jolt_akita::{AkitaField, AkitaScheme};
@@ -347,7 +348,7 @@ fn akita_clear_preprocessing_digest_requires_fiat_shamir_binding() {
     );
 }
 
-#[cfg(feature = "akita")]
+#[cfg(all(feature = "akita", not(feature = "zk")))]
 #[test]
 fn akita_clear_stage1_sumcheck_requires_fiat_shamir_challenges() {
     use jolt_akita::{AkitaField, AkitaScheme};

@@ -16,6 +16,13 @@
 //! reference-backend parity, committed programs, and other mode-specific checks.
 
 #[cfg(feature = "prover-fixtures")]
+#[cfg_attr(
+    all(feature = "akita", feature = "zk", not(feature = "field-inline")),
+    expect(
+        dead_code,
+        reason = "the separate Whiteout integration target uses the ZK stack helper"
+    )
+)]
 mod support;
 
 #[cfg(feature = "prover-fixtures")]

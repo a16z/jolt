@@ -37,7 +37,7 @@ use crate::{
         JOLT_VERIFIER_CONFIG, JOLT_VERIFIER_INSTRUCTION_PROFILE, MIN_PADDED_TRACE_LENGTH,
     },
     num,
-    preprocessing::JoltVerifierPreprocessing,
+    preprocessing::{JoltVerifierPreprocessing, ProgramPreprocessing},
     proof::{JoltProof, TracePolynomialOrder},
     stages::{
         stage1, stage2, stage3, stage4, stage5, stage6a, stage6b, stage7, stage8,
@@ -237,6 +237,38 @@ where
         + BorrowMut<VerifierState<'a, PCS::Sponge>>
         + Into<VerifierState<'a, PCS::Sponge>>,
 {
+    verify_akita_observed::<F, PCS, VC, T>(
+        preprocessing,
+        public_io,
+        proof,
+        trusted_advice_commitment,
+        context,
+        |_| {},
+    )
+}
+
+/// Reports completed Akita verification phases to a profiler.
+#[cfg(feature = "akita")]
+pub fn verify_akita_observed<'a, F, PCS, VC, T>(
+    preprocessing: &JoltVerifierPreprocessing<PCS, VC>,
+    public_io: &JoltDevice,
+    proof: &'a JoltProof<PCS, VC>,
+    trusted_advice_commitment: Option<&PCS::Output>,
+    context: &mut PCS::VerificationContext<'_>,
+    mut observe: impl FnMut(&'static str),
+) -> Result<(), VerifierError>
+where
+    F: JoltField + Encoding,
+    PCS: VerifierGroupBatchOpening<Field = F>,
+    PCS::Output: Clone + Encoding + OneHotTraceCommitmentMetadata,
+    PCS::VerifierSetup: OneHotTraceSetupMetadata,
+    VC: VectorCommitment<Field = F>,
+    VC::Output: Copy + Encoding,
+    T: FieldTranscript<F>
+        + VerifierInit<'a>
+        + BorrowMut<VerifierState<'a, PCS::Sponge>>
+        + Into<VerifierState<'a, PCS::Sponge>>,
+{
     let (checked, mut transcript) = validate_and_seed_transcript(
         preprocessing,
         public_io,
@@ -255,6 +287,7 @@ where
         JoltRelationId::InstructionReadRaf,
     )?;
 
+    observe("preamble");
     let stage1 = stage1::verify(&checked, proof, &mut transcript)?;
     let stage2 = stage2::verify(&checked, proof, &mut transcript, &stage1)?;
     let stage3 = stage3::verify(&checked, proof, &mut transcript, &stage1, &stage2)?;
@@ -307,6 +340,7 @@ where
         &stage4,
         &stage6b,
     )?;
+    observe("stages_1_to_7");
     // Akita writes its argument into the same string; its end-of-proof check
     // is the whole proof's.
     let pending = stage8::verify(
@@ -322,7 +356,9 @@ where
         context,
     )?;
 
-    PCS::check_eof(pending, transcript.into()).map_err(|_| VerifierError::NargNotConsumed)
+    PCS::check_eof(pending, transcript.into()).map_err(|_| VerifierError::NargNotConsumed)?;
+    observe("stage8");
+    Ok(())
 }
 
 /// The session every Jolt transcript is bound to: a fixed 32-byte tag.
@@ -354,6 +390,8 @@ impl Encoding for JoltStatement<'_> {
         word(match protocol.zk {
             ZkConfig::Transparent => 0,
             ZkConfig::BlindFold => 1,
+            #[cfg(all(feature = "akita", feature = "zk"))]
+            ZkConfig::Whiteout => 2,
         });
         word(match protocol.commitment {
             CommitmentConfig::Homomorphic => 0,
@@ -421,6 +459,13 @@ where
     T: Transcript,
 {
     validate_proof_config(&JOLT_VERIFIER_CONFIG, proof.protocol)?;
+    #[cfg(all(feature = "akita", feature = "zk"))]
+    if JOLT_VERIFIER_CONFIG.zk == ZkConfig::Whiteout {
+        return Err(VerifierError::ProtocolAxisUnimplemented {
+            axis: "zero knowledge",
+            pending: "Whiteout proofs must use verify_akita_zk",
+        });
+    }
     validate_proof_consistency(proof, JOLT_VERIFIER_CONFIG.zk == ZkConfig::BlindFold)?;
     let checked = validate_inputs(
         preprocessing,
@@ -461,6 +506,34 @@ pub struct CheckedInputs {
     pub trusted_advice_commitment_present: bool,
     pub vc_capacity: Option<usize>,
     pub precommitted: PrecommittedSchedule,
+}
+
+pub(crate) fn validate_program_profile<PCS: VerifierCommitmentScheme>(
+    program: &ProgramPreprocessing<PCS>,
+) -> Result<(), VerifierError> {
+    // Full artifacts expose rows for profile and operand checks. A committed Akita
+    // artifact relies on trusted preprocessing for row validity and stage 6 for selector binding.
+    if let Some(full) = program.as_full() {
+        if let Some(row) = full
+            .bytecode
+            .bytecode
+            .iter()
+            .find(|row| !JOLT_VERIFIER_INSTRUCTION_PROFILE.supports_jolt(row.instruction_kind))
+        {
+            return Err(VerifierError::UnsupportedInstruction {
+                kind: row.instruction_kind,
+            });
+        }
+        #[cfg(feature = "field-inline")]
+        for row in &full.bytecode.bytecode {
+            jolt_program::field_inline::validate_field_inline_instruction(row).map_err(
+                |error| VerifierError::InvalidFieldInlineBytecode {
+                    reason: error.to_string(),
+                },
+            )?;
+        }
+    }
+    Ok(())
 }
 
 pub fn validate_inputs<PCS, VC, ZkProof>(
@@ -532,28 +605,7 @@ where
         });
     }
 
-    // Full artifacts expose rows for profile and operand checks. A committed Akita
-    // artifact relies on trusted preprocessing for row validity and stage 6 for selector binding.
-    if let Some(full) = program.as_full() {
-        if let Some(row) = full
-            .bytecode
-            .bytecode
-            .iter()
-            .find(|row| !JOLT_VERIFIER_INSTRUCTION_PROFILE.supports_jolt(row.instruction_kind))
-        {
-            return Err(VerifierError::UnsupportedInstruction {
-                kind: row.instruction_kind,
-            });
-        }
-        #[cfg(feature = "field-inline")]
-        for row in &full.bytecode.bytecode {
-            jolt_program::field_inline::validate_field_inline_instruction(row).map_err(
-                |error| VerifierError::InvalidFieldInlineBytecode {
-                    reason: error.to_string(),
-                },
-            )?;
-        }
-    }
+    validate_program_profile(program)?;
     program.validate_entry_row()?;
     #[cfg(all(feature = "field-inline", not(feature = "akita")))]
     stage6b::field_inline::require_full_program(program.committed().is_some())?;
@@ -923,7 +975,7 @@ pub fn absorb_transcript_commitments<C, T>(
 /// The proof's structural parameters in the [`JoltStatement`]. The modular
 /// prover builds it from its configuration, before it has a finished
 /// [`JoltProof`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProofTranscriptConfig {
     pub rw_config: JoltReadWriteConfig,
     pub one_hot_config: JoltOneHotConfig,
@@ -1151,7 +1203,7 @@ where
         reason = "field-inline selects composed claim and opening types"
     )
 )]
-mod tests {
+pub(super) mod tests {
     use bincode::error::DecodeError;
     use jolt_claims::protocols::jolt::relations::booleanity::BooleanityOutputClaims;
     use postcard::Error as PostcardError;
@@ -1300,10 +1352,21 @@ mod tests {
         ));
         proof.protocol = JOLT_VERIFIER_CONFIG;
         proof.stages.stage1_sumcheck_proof = sumcheck_proof(!is_zk);
-        assert!(matches!(
+        let result =
             validate_and_seed_transcript(&preprocessing, &public_io, &proof, None, |statement| {
                 verifier_transcript::<Keccak>(&JOLT_SESSION, statement, &[])
-            }),
+            });
+        #[cfg(all(feature = "akita", feature = "zk"))]
+        assert!(matches!(
+            result,
+            Err(VerifierError::ProtocolAxisUnimplemented {
+                axis: "zero knowledge",
+                ..
+            })
+        ));
+        #[cfg(not(all(feature = "akita", feature = "zk")))]
+        assert!(matches!(
+            result,
             Err(VerifierError::ExpectedClearProof {
                 field: "stage1_sumcheck_proof"
             } | VerifierError::ExpectedCommittedProof {
@@ -1748,7 +1811,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "zk")]
+    #[cfg(all(feature = "zk", not(feature = "akita")))]
     #[test]
     fn validate_inputs_rejects_missing_zk_vector_commitment_setup() {
         let mut preprocessing = test_preprocessing();
@@ -1765,7 +1828,7 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "zk")]
+    #[cfg(all(feature = "zk", not(feature = "akita")))]
     #[test]
     fn validate_inputs_rejects_small_zk_vector_commitment_setup() {
         let mut preprocessing = test_preprocessing();
@@ -1783,6 +1846,52 @@ mod tests {
             validate_inputs(&preprocessing, &public_io, &proof, false),
             Err(VerifierError::InvalidVectorCommitmentCapacity { got: 1, .. })
         ));
+    }
+
+    #[cfg(all(feature = "akita", feature = "zk"))]
+    #[test]
+    fn akita_zk_admits_preprocessing_without_blindfold_generators() {
+        use jolt_transcript::{verifier_transcript, Keccak};
+
+        let mut preprocessing = test_preprocessing();
+        let public_io = JoltDevice {
+            memory_layout: preprocessing.program.memory_layout().clone(),
+            ..JoltDevice::default()
+        };
+        let proof = proof_with_zk(true, zk_claims());
+        for setup in [
+            None,
+            Some(PedersenSetup::new(
+                vec![Bn254G1::default()],
+                Bn254G1::default(),
+            )),
+        ] {
+            preprocessing.vc_setup = setup;
+            let checked = validate_inputs(&preprocessing, &public_io, &proof, false);
+            assert!(
+                matches!(
+                    checked,
+                    Ok(CheckedInputs {
+                        vc_capacity: None,
+                        ..
+                    })
+                ),
+                "{checked:?}"
+            );
+            assert!(matches!(
+                validate_and_seed_transcript(
+                    &preprocessing,
+                    &public_io,
+                    &proof,
+                    None,
+                    |statement| { verifier_transcript::<Keccak>(&JOLT_SESSION, statement, &[]) }
+                ),
+                Err(VerifierError::ProtocolAxisUnimplemented {
+                    axis: "zero knowledge",
+                    pending: "Whiteout proofs must use verify_akita_zk"
+                })
+            ));
+        }
     }
 
     fn proof_with_zk(is_zk: bool, claims: TestClaims) -> TestProof {
@@ -2111,7 +2220,7 @@ mod tests {
     }
 
     #[expect(clippy::expect_used, reason = "test fixture")]
-    fn test_preprocessing() -> JoltVerifierPreprocessing<TestPcs, Pedersen<Bn254G1>> {
+    pub(crate) fn test_program() -> JoltProgramPreprocessing {
         let entry_row = JoltInstructionRow {
             instruction_kind: JoltInstructionKind::ADDI,
             address: usize::try_from(RAM_START_ADDRESS).expect("RAM start fits usize"),
@@ -2122,7 +2231,7 @@ mod tests {
             },
             ..JoltInstructionRow::default()
         };
-        let program = JoltProgramPreprocessing::new(
+        JoltProgramPreprocessing::new(
             vec![entry_row],
             Vec::new(),
             test_memory_layout(),
@@ -2130,7 +2239,12 @@ mod tests {
             MIN_PADDED_TRACE_LENGTH,
             JOLT_VERIFIER_INSTRUCTION_PROFILE,
         )
-        .expect("test program");
+        .expect("test program")
+    }
+
+    #[expect(clippy::expect_used, reason = "test fixture")]
+    fn test_preprocessing() -> JoltVerifierPreprocessing<TestPcs, Pedersen<Bn254G1>> {
+        let program = test_program();
         #[cfg(feature = "zk")]
         let vc_setup = Some(PedersenSetup::new(
             vec![Bn254G1::default(); MAX_BLINDFOLD_GENERATORS],

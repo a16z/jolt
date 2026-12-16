@@ -61,7 +61,7 @@ fn padding_entries_are_rejected() {
     check(standard_field_inline_eqpoly_case());
 }
 
-#[cfg(all(feature = "zk", not(feature = "field-inline")))]
+#[cfg(all(feature = "zk", not(feature = "akita"), not(feature = "field-inline")))]
 #[test]
 fn zk_padding_entries_are_rejected() {
     use crate::support::verifier_fixtures::{

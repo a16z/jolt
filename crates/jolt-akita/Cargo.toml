@@ -10,8 +10,12 @@ workspace = true
 
 [features]
 default = ["parallel"]
-# Akita's rayon-backed kernels and backend thread pool.
-parallel = ["akita-pcs/parallel", "jolt-akita-verifier/parallel"]
+parallel = [
+  "akita-pcs/parallel",
+  "jolt-akita-verifier/parallel",
+  "akita-zk-prover?/parallel",
+  "akita-zk?/parallel",
+]
 # Akita's NTT kernels over the jolt-inlines NTT inline, for a RISC-V guest
 # verifier. Akita runs on Jolt's Keccak transcript sponge, for which
 # jolt-transcript has no guest inline.
@@ -19,6 +23,22 @@ ntt-inline = ["jolt-akita-verifier/ntt-inline"]
 # Enables field-inline schedule coverage alongside the prover's field profile.
 field-inline = []
 profiling = ["parallel", "jolt-akita-verifier/profiling"]
+zk = [
+  "jolt-akita-verifier/zk",
+  # The pinned planner exposes explicit ZK root offloading through test-support.
+  "akita-planner/test-support",
+  "dep:akita-zk-prover",
+  "dep:akita-zk",
+  "dep:akita-setup",
+  "dep:bincode",
+  "dep:jolt-sumcheck",
+  "dep:jolt-zk",
+  "dep:rand_core",
+  "dep:serde_json",
+  "akita-zk/prover",
+  "akita-zk/simd",
+  "jolt-zk/masking-prover",
+]
 
 [dependencies]
 # Jolt keeps its own catalogs for Jolt-specific trace shapes; Akita's shipped
@@ -34,6 +54,10 @@ akita-transcript.workspace = true
 akita-types.workspace = true
 akita-prover.workspace = true
 akita-params.workspace = true
+akita-setup = { workspace = true, optional = true }
+akita-zk-prover = { workspace = true, optional = true }
+akita-zk = { workspace = true, optional = true }
+bincode = { workspace = true, optional = true }
 jolt-akita-verifier.workspace = true
 # Canonical trace geometry without selecting the Akita PIOP feature.
 jolt-claims.workspace = true
@@ -51,8 +75,13 @@ jolt-transcript = { path = "../jolt-transcript", default-features = false, featu
   "prover-entropy",
   "solinas",
 ] }
+jolt-sumcheck = { workspace = true, optional = true }
+jolt-zk = { workspace = true, optional = true }
+rand_core = { workspace = true, optional = true, features = ["getrandom"] }
 rayon.workspace = true
 serde = { workspace = true, features = ["derive"] }
+serde_bytes.workspace = true
+serde_json = { workspace = true, optional = true, features = ["std"] }
 tracing.workspace = true
 
 [dev-dependencies]
@@ -62,3 +91,15 @@ jolt-transcript = { workspace = true, default-features = false, features = [
   "transcript-blake2b",
 ] }
 serde_json = { workspace = true, features = ["std"] }
+
+[[test]]
+name = "akita_zk_masked_opening"
+required-features = ["zk"]
+
+[[bin]]
+name = "gen_zk_schedules"
+required-features = ["zk"]
+
+[[example]]
+name = "zk_matrix_report"
+required-features = ["zk"]

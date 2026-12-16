@@ -25,7 +25,7 @@ use jolt_kernels::uniskip::ProductUniskipUpstream;
 use jolt_kernels::{JoltBackend, KernelContext};
 use jolt_openings::CommitmentScheme;
 use jolt_program::preprocess::PublicIoMemory;
-#[cfg(feature = "zk")]
+#[cfg(all(feature = "zk", not(feature = "akita")))]
 use jolt_sumcheck::CommittedSumcheckWitness;
 use jolt_sumcheck::SumcheckProof;
 use jolt_transcript::{FieldTranscript, ProverTranscript};
@@ -65,9 +65,9 @@ pub struct Stage2ProverOutput<F: JoltField, C> {
     pub sumcheck_proof: SumcheckProof<F, C>,
     pub claims: Stage2OutputClaims<F>,
     pub clear_output: Stage2ClearOutput<F>,
-    #[cfg(feature = "zk")]
+    #[cfg(all(feature = "zk", not(feature = "akita")))]
     pub uniskip_witness: CommittedSumcheckWitness<F>,
-    #[cfg(feature = "zk")]
+    #[cfg(all(feature = "zk", not(feature = "akita")))]
     pub committed_witness: CommittedSumcheckWitness<F>,
 }
 
@@ -182,18 +182,20 @@ where
     let inputs = stage2_batch_input_values_from_upstream(stage1, proved_uniskip.output_claim);
 
     let mut scheduler = backend.build_round_scheduler();
-    let proved = sumchecks.prove(
-        backend,
-        &mut *scheduler,
-        &inputs,
-        &input_points,
-        &challenges,
-        mode.recorder()?,
-        transcript,
-    )?;
-    #[cfg(feature = "zk")]
+    let proved = mode.with_recorder(|recorder| {
+        sumchecks.prove(
+            backend,
+            &mut *scheduler,
+            &inputs,
+            &input_points,
+            &challenges,
+            recorder,
+            transcript,
+        )
+    })?;
+    #[cfg(all(feature = "zk", not(feature = "akita")))]
     let (sumcheck_proof, committed_witness) = crate::recorder::split_recorded(proved.recorded)?;
-    #[cfg(not(feature = "zk"))]
+    #[cfg(any(not(feature = "zk"), feature = "akita"))]
     let sumcheck_proof = proved.recorded.proof.into();
 
     let claims = Stage2OutputClaims::new(proved_uniskip.output_claim, proved.output_claims.clone());
@@ -208,9 +210,9 @@ where
             output_points: proved.output_points,
             product_tau_low: tau_low,
         },
-        #[cfg(feature = "zk")]
+        #[cfg(all(feature = "zk", not(feature = "akita")))]
         uniskip_witness: proved_uniskip.witness,
-        #[cfg(feature = "zk")]
+        #[cfg(all(feature = "zk", not(feature = "akita")))]
         committed_witness,
     })
 }
@@ -303,7 +305,7 @@ mod field_inline_round_trip {
     }
 }
 
-#[cfg(all(test, feature = "field-inline", feature = "zk"))]
+#[cfg(all(test, feature = "field-inline", feature = "zk", not(feature = "akita")))]
 #[expect(clippy::unwrap_used, reason = "test module")]
 mod field_inline_zk {
     use common::constants::MAX_BLINDFOLD_GENERATORS;

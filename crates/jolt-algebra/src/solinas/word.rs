@@ -88,9 +88,20 @@ macro_rules! define_solinas_prime {
                     let x = v as $word;
                     x.min(x.wrapping_sub(P))
                 } else {
-                    let reduced = v.wrapping_sub(P as $double);
-                    let borrow = reduced >> (<$double>::BITS - 1);
-                    reduced.wrapping_add(borrow.wrapping_neg() & (P as $double)) as $word
+                    // Compare the two words of `v` instead of testing the sign of
+                    // `v - P` in the double word. LLVM turns that sign test into a
+                    // signed double-word compare, and once the two coordinates of
+                    // an extension product are vectorized together, LLVM 23
+                    // (Rust 1.99 and 1.100) lowers the resulting signed
+                    // `<2 x i128>` compare and select incorrectly when AVX-512 is
+                    // enabled. Both forms return the same value for every input.
+                    let lo = v as $word;
+                    let hi = (v >> <$word>::BITS) as $word;
+                    if hi != 0 || lo >= P {
+                        lo.wrapping_sub(P)
+                    } else {
+                        lo
+                    }
                 }
             }
 

@@ -21,6 +21,7 @@ impl AkitaScheme {
     pub(crate) fn verifier_setup_shape(
         params: &AkitaSetupParams,
     ) -> Result<AkitaVerifierSetup, OpeningsError> {
+        let _span = tracing::info_span!("akita_catalog_setup").entered();
         AkitaVerifierSetup::from_params_with(params, |base, dense| match &params.grouped_schedule {
             Some(request) => request
                 .extend_catalog(

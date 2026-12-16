@@ -19,6 +19,18 @@ fn mldsa_verify_software(level: u8, pk: &[u8], message: Message<'_>, sig: &[u8])
     mldsa_verifier::verify_software(level, pk, &message, sig)
 }
 
+/// `mldsa_verify_software` with the plain backend (no inlines, with SHAKE,
+/// the NTT and the dot product written for the guest); same input limits.
+#[jolt::provable(
+    stack_size = 131_072,
+    heap_size = 16_384,
+    max_input_size = 16_384,
+    max_trace_length = 16_777_216
+)]
+fn mldsa_verify_plain(level: u8, pk: &[u8], message: Message<'_>, sig: &[u8]) -> bool {
+    mldsa_verifier::verify_plain(level, pk, &message, sig)
+}
+
 /// `mldsa_verify_software` with the inline backend; same input limits.
 #[jolt::provable(
     stack_size = 131_072,

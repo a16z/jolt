@@ -13,7 +13,7 @@ use jolt_crypto::VectorCommitment;
 use jolt_field::JoltField;
 use jolt_kernels::{JoltBackend, KernelContext};
 use jolt_openings::CommitmentScheme;
-#[cfg(feature = "zk")]
+#[cfg(all(feature = "zk", not(feature = "akita")))]
 use jolt_sumcheck::CommittedSumcheckWitness;
 use jolt_sumcheck::SumcheckProof;
 use jolt_transcript::{FieldTranscript, ProverTranscript};
@@ -40,7 +40,7 @@ pub struct Stage3ProverOutput<F: JoltField, C> {
     pub sumcheck_proof: SumcheckProof<F, C>,
     pub claims: Stage3OutputClaims<F>,
     pub clear_output: Stage3ClearOutput<F>,
-    #[cfg(feature = "zk")]
+    #[cfg(all(feature = "zk", not(feature = "akita")))]
     pub committed_witness: CommittedSumcheckWitness<F>,
 }
 
@@ -80,18 +80,20 @@ where
     let inputs = stage3_input_values_from_upstream(&stage1.output_values, &stage2.output_values);
 
     let mut scheduler = backend.build_round_scheduler();
-    let proved = sumchecks.prove(
-        backend,
-        &mut *scheduler,
-        &inputs,
-        &input_points,
-        &challenges,
-        mode.recorder()?,
-        transcript,
-    )?;
-    #[cfg(feature = "zk")]
+    let proved = mode.with_recorder(|recorder| {
+        sumchecks.prove(
+            backend,
+            &mut *scheduler,
+            &inputs,
+            &input_points,
+            &challenges,
+            recorder,
+            transcript,
+        )
+    })?;
+    #[cfg(all(feature = "zk", not(feature = "akita")))]
     let (sumcheck_proof, committed_witness) = crate::recorder::split_recorded(proved.recorded)?;
-    #[cfg(not(feature = "zk"))]
+    #[cfg(any(not(feature = "zk"), feature = "akita"))]
     let sumcheck_proof = proved.recorded.proof.into();
 
     Ok(Stage3ProverOutput {
@@ -102,7 +104,7 @@ where
             output_values: proved.output_claims,
             output_points: proved.output_points,
         },
-        #[cfg(feature = "zk")]
+        #[cfg(all(feature = "zk", not(feature = "akita")))]
         committed_witness,
     })
 }

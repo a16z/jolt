@@ -8,7 +8,9 @@ use jolt_akita::{
 };
 #[cfg(feature = "field-inline")]
 use jolt_claims::protocols::field_inline::lattice::FieldIncLayout;
-use jolt_claims::protocols::jolt::lattice::{advice_packing_plan, committed_program_packing_plan};
+use jolt_claims::protocols::jolt::lattice::{
+    advice_packing_plan, committed_program_packing_plan, packing::PrecommittedPackingPlan,
+};
 use jolt_claims::protocols::jolt::{JoltAdviceKind, TracePolynomialOrder};
 use jolt_crypto::NoVectorCommitment;
 use jolt_openings::{CommitmentScheme, TransparentObjectSetup};
@@ -22,7 +24,7 @@ use crate::{
 };
 
 use super::one_hot_trace_setup_shape;
-use super::witness::{commit_advice, commit_direct_program, AdviceObject};
+use super::witness::{commit_advice, commit_direct_program, AdviceObject, DirectProgramObjects};
 
 pub type AkitaVc = NoVectorCommitment<AkitaField>;
 pub type AkitaProverPreprocessing = JoltProverPreprocessing<AkitaScheme, AkitaVc>;
@@ -160,6 +162,37 @@ pub fn preprocess_committed_with_advice(
     untrusted_advice: bool,
     trusted_advice: bool,
 ) -> Result<AkitaProverPreprocessing, PreprocessingError> {
+    preprocess_committed_objects(
+        schedule_artifacts,
+        program,
+        config,
+        untrusted_advice,
+        trusted_advice,
+        |program, plan| {
+            commit_direct_program::<AkitaScheme>(
+                schedule_artifacts,
+                program,
+                config.trace_polynomial_order,
+                plan,
+            )
+            .map_err(|error| PreprocessingError::InvalidCommittedProgram {
+                reason: error.to_string(),
+            })
+        },
+    )
+}
+
+pub(super) fn preprocess_committed_objects(
+    schedule_artifacts: &Arc<AkitaScheduleArtifacts>,
+    program: JoltProgramPreprocessing,
+    config: &ProverConfig,
+    untrusted_advice: bool,
+    trusted_advice: bool,
+    commit: impl FnOnce(
+        &JoltProgramPreprocessing,
+        &PrecommittedPackingPlan,
+    ) -> Result<DirectProgramObjects<AkitaScheme>, PreprocessingError>,
+) -> Result<AkitaProverPreprocessing, PreprocessingError> {
     crate::preprocessing::validate_committed_mode(&program)?;
     validate_trace_order(config)?;
     let metadata =
@@ -189,11 +222,7 @@ pub fn preprocess_committed_with_advice(
         trusted_advice,
         &physical_vars,
     )?;
-    let direct_program =
-        commit_direct_program::<AkitaScheme>(schedule_artifacts, &program, trace_order, &plan)
-            .map_err(|error| PreprocessingError::InvalidCommittedProgram {
-                reason: error.to_string(),
-            })?;
+    let direct_program = commit(&program, &plan)?;
     let committed_program = CommittedProgramPreprocessing {
         meta: metadata,
         memory_layout: program.memory_layout.clone(),

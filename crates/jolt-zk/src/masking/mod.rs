@@ -1,5 +1,5 @@
 //! The shared masking front end (Whiteout §3.2 and §4.1;
-//! `specs/whiteout-masking.md`).
+//! `specs/akita-zk-masking.md`).
 //!
 //! Every private field message goes out as m̂ = m + p, with the pads p
 //! committed before the first challenge. The verifier records each masked
@@ -30,8 +30,8 @@ pub use channels::{
     FinishedMaskedSession, MaskedProver, MaskedReader, MaskedSession, MaskedVerifier,
 };
 pub use lowering::{
-    lower_factored, sumcheck_rows, LoweringDomain, OperandShapeDomain, ProductMemo, ProductSum,
-    RoundFormat, RowsDomain, ValuesDomain,
+    lower_factored, lower_sumcheck, sumcheck_rows, LoweringDomain, OperandShapeDomain, ProductMemo,
+    ProductSum, RoundFormat, RowsDomain, ValuesDomain,
 };
 pub use opening::{
     DenseSource, MaskedGroupClaim, MaskedGroupOpening, MaskedOpeningShape, PadPayload,

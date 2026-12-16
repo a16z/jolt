@@ -63,15 +63,8 @@ jobs:
           --test fs_obligations
           --features fs-audit
           --cargo-quiet
-      - name: Probe Akita ZK support
-        shell: bash
-        run: |
-          set -euo pipefail
-          if cargo check -p jolt-verifier --lib --features akita,fs-audit,zk 2>akita-zk.log; then
-            echo "Akita+ZK now builds; add it to the Fiat-Shamir fixture matrix."
-            exit 1
-          fi
-          grep -q "features are mutually exclusive" akita-zk.log
+      - name: Check Akita ZK builds with the Fiat-Shamir audit
+        run: cargo check -p jolt-verifier --lib --features akita,fs-audit,zk
 
   fs-attacks-smoke:
     name: FS attacks (${{ matrix.instance }})

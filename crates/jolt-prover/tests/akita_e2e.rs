@@ -15,6 +15,13 @@ mod backend_contract;
     feature = "akita",
     not(feature = "field-inline")
 ))]
+#[cfg_attr(
+    all(feature = "akita", feature = "zk", not(feature = "field-inline")),
+    expect(
+        dead_code,
+        reason = "the separate Whiteout integration target uses the ZK stack helper"
+    )
+)]
 mod support;
 
 #[cfg(all(

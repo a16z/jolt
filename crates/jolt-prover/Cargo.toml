@@ -23,6 +23,7 @@ parallel = [
   "jolt-crypto/parallel",
   "jolt-kernels/parallel",
   "jolt-sumcheck/parallel",
+  "jolt-verifier/parallel",
   "dep:rayon",
 ]
 prover-fixtures = ["dep:jolt-host"]
@@ -48,7 +49,7 @@ field-inline = [
 # prover proves exactly one protocol: this feature swaps the proof shape to
 # the Akita envelope, so the Dory (elliptic-curve) path `src/dory` is
 # compiled out and the Akita (lattice) path `src/akita` replaces it.
-# Mutually exclusive with `zk` (compile error on the combination).
+# With `zk`, the native opening uses Whiteout.
 akita = [
   "dep:jolt-akita",
   "dep:akita-params",
@@ -71,6 +72,8 @@ zk = [
   "jolt-kernels-cuda?/zk",
   "dep:jolt-zk",
   "jolt-zk/blindfold",
+  "jolt-zk/masking-prover",
+  "jolt-akita?/zk",
   "jolt-zk/parallel",
   "dep:rand_core",
   "jolt-sumcheck/committed",
@@ -161,9 +164,14 @@ tracer = { workspace = true, optional = true }
 [dev-dependencies]
 bincode.workspace = true
 jolt-inlines-keccak256 = { workspace = true, features = ["host"] }
+jolt-inlines-ntt = { workspace = true, features = ["host"] }
+jolt-inlines-p256 = { workspace = true, features = ["host"] }
 jolt-inlines-sha2 = { workspace = true, features = ["host"] }
 jolt-platform.workspace = true
 jolt-profiling = { workspace = true, features = ["summary"] }
+ml-dsa = "0.1.2"
+mldsa-verifier = { path = "../../examples/mldsa-verify/verifier" }
+p256 = { version = "0.14", features = ["ecdsa"] }
 sha2.workspace = true
 sha3.workspace = true
 postcard = { workspace = true, features = ["use-std"] }
