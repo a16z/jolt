@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use jolt_cuda::{AbiType, CudaError, Violation};
 use jolt_kernels::__device::{DeviceRamReadWrite, RamAddressBind, RamReadWriteScanner};
-use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
+use jolt_kernels::{ProofSession, ProverInputs, SumcheckKernelError};
 use jolt_poly::GruenSplitEqPolynomial;
 use jolt_verifier::stages::stage2::ram_read_write_checking::RamReadWriteChecking;
 use jolt_witness::JoltWitnessPlane;
@@ -112,13 +112,7 @@ impl DeviceKernel<Relation> for RamRw {
                     image: image.take(),
                 },
             });
-            let mut replies = trace.ram(requests).map_err(device_error)?.into_iter();
-            let image = replies
-                .next()
-                .filter(|image| image.len() == params.words)
-                .ok_or(KernelError::InvariantViolation {
-                    reason: "missing final RAM image",
-                })?;
+            let image = trace.start_ram(requests, params.words)?;
             Ok((CudaRamReadWrite { trace, params }, image))
         })
     }

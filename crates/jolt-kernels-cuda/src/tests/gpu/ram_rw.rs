@@ -1,6 +1,6 @@
 use jolt_claims::protocols::jolt::{JoltPolynomialId, JoltVirtualPolynomial, ReadWriteDimensions};
 use jolt_field::Ring;
-use jolt_kernels::{PrepareKernel, ProofSession, ProverInputs, ReferenceBackend};
+use jolt_kernels::{KernelError, PrepareKernel, ProofSession, ProverInputs, ReferenceBackend};
 use jolt_poly::Polynomial;
 use jolt_program::preprocess::BytecodePreprocessing;
 use jolt_riscv::{
@@ -114,6 +114,15 @@ fn sparse_ram_binds_and_gather_match_reference() {
         })
         .unwrap();
         let slot = backend.slot(RamRw, Box::new(ReferenceBackend));
+        let invalid = trace_backend(
+            log_t,
+            vec![store(1 << log_k, 0, 0)],
+            BytecodePreprocessing::default(),
+        );
+        assert!(matches!(
+            slot.prepare(&mut ProofSession::default(), &invalid, inputs()),
+            Err(KernelError::InvariantViolation { .. })
+        ));
         let mut expected = ReferenceBackend
             .prepare(&mut ProofSession::default(), &witness, inputs())
             .unwrap();
