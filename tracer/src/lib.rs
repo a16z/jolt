@@ -768,7 +768,7 @@ pub(crate) mod test_utils {
 mod tests {
     use super::*;
     use crate::test_utils::build_muldiv_guest;
-    use common::jolt_device::MemoryConfig;
+    use common::jolt_device::{MemoryConfig, MemoryLayoutError};
     use jolt_riscv::JOLT_SUCCESS_WORD;
 
     fn minimal_elf() -> Vec<u8> {
@@ -802,40 +802,76 @@ mod tests {
         decode(&minimal_elf32());
     }
 
+    fn io_setup_error(
+        inputs: &[u8],
+        untrusted_advice: &[u8],
+        trusted_advice: &[u8],
+        memory_config: &MemoryConfig,
+    ) -> MemoryLayoutError {
+        match create_emulator(
+            &minimal_elf(),
+            None,
+            inputs,
+            untrusted_advice,
+            trusted_advice,
+            memory_config,
+            None,
+        ) {
+            Err(TraceError::MemoryLayout(error)) => error,
+            Err(error) => panic!("expected a memory layout error, got {error}"),
+            Ok(_) => panic!("expected a memory layout error, got an emulator"),
+        }
+    }
+
     #[test]
-    #[should_panic(expected = "Trusted advice too long")]
-    fn panics_when_trusted_advice_exceeds_max() {
-        let elf = minimal_elf();
+    fn rejects_trusted_advice_over_max() {
         let memory_config = MemoryConfig {
             program_size: Some(1024),
             max_trusted_advice_size: 2048,
             ..Default::default()
         };
-        let _ = setup_emulator(&elf, b"[]", &[], &[0u8; 4096], &memory_config);
+        assert_eq!(
+            io_setup_error(b"[]", &[], &[0u8; 4096], &memory_config),
+            MemoryLayoutError::IoTooLong {
+                region: "Trusted advice",
+                len: 4096,
+                max: 2048,
+            }
+        );
     }
 
     #[test]
-    #[should_panic(expected = "Input too long")]
-    fn panics_when_input_exceeds_max() {
-        let elf = minimal_elf();
+    fn rejects_input_over_max() {
         let memory_config = MemoryConfig {
             program_size: Some(1024),
             max_input_size: 64,
             ..Default::default()
         };
-        let _ = setup_emulator(&elf, &[0u8; 128], &[], &[], &memory_config);
+        assert_eq!(
+            io_setup_error(&[0u8; 128], &[], &[], &memory_config),
+            MemoryLayoutError::IoTooLong {
+                region: "Input",
+                len: 128,
+                max: 64,
+            }
+        );
     }
 
     #[test]
-    #[should_panic(expected = "Untrusted advice too long")]
-    fn panics_when_untrusted_advice_exceeds_max() {
-        let elf = minimal_elf();
+    fn rejects_untrusted_advice_over_max() {
         let memory_config = MemoryConfig {
             program_size: Some(1024),
             max_untrusted_advice_size: 128,
             ..Default::default()
         };
-        let _ = setup_emulator(&elf, b"[]", &[0u8; 256], &[], &memory_config);
+        assert_eq!(
+            io_setup_error(b"[]", &[0u8; 256], &[], &memory_config),
+            MemoryLayoutError::IoTooLong {
+                region: "Untrusted advice",
+                len: 256,
+                max: 128,
+            }
+        );
     }
 
     const INPUTS: [u8; 6] = [0xbd, 0xaa, 0xde, 0x5, 0x11, 0x5c];
