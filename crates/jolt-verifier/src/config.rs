@@ -6,6 +6,16 @@
 //! field-register extension — so one compiled verifier runs exactly one
 //! protocol. A proof self-describes its axes and [`validate_proof_config`]
 //! rejects a mismatch fail-closed.
+//!
+//! The Dory curve is not one of these axes. It arrives as the caller's `PCS`
+//! type parameter and no proof field names it. The `bls12-381` feature
+//! forwards to this crate's dependencies, where it enables the curve and
+//! moves the fixture suites onto it; in this crate it only rejects the
+//! feature combinations that curve cannot serve. A key built by
+//! [`JoltVerifierPreprocessing::new`](crate::JoltVerifierPreprocessing::new)
+//! or decoded from bytes carries a digest that binds the curve through
+//! [`INSTANCE_TAG`](jolt_openings::VerifierCommitmentScheme::INSTANCE_TAG),
+//! so the transcripts of two curves differ from their first challenge.
 
 pub use jolt_claims::protocols::field_inline::FieldInlineConfig;
 use jolt_riscv::JoltInstructionProfile;

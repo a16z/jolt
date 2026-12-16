@@ -251,8 +251,19 @@ impl<PCS: VerifierCommitmentScheme> ProgramPreprocessing<PCS> {
     /// bound) without a hand-maintained field list, so a field added to any
     /// preprocessing type enters the digest by construction. A prover and a
     /// separately built verifier must agree on `field-inline` (selects the
-    /// domain tag) and on the PCS (`Committed` carries PCS-specific fields).
+    /// domain tag) and on the PCS: `Committed` carries PCS-specific fields,
+    /// and [`VerifierCommitmentScheme::INSTANCE_TAG`] follows the domain,
+    /// which keeps apart two instantiations whose `Full` views encode alike
+    /// (Dory over BN254 and over BLS12-381).
     pub(crate) fn digest(&self) -> Result<[u8; 32], VerifierError> {
+        // The tag is hashed unframed, so an empty one adds nothing to the
+        // preimage. Tags that differ give different preimages: they differ at
+        // some byte, or one ends first, and there it is followed by the
+        // encoding's leading byte, the program-view tag (0, 1 or 2), where
+        // the other has a graphic byte.
+        const {
+            assert!(is_ascii_graphic(PCS::INSTANCE_TAG));
+        }
         let encoded =
             bincode::serde::encode_to_vec(self, bincode::config::standard()).map_err(|error| {
                 VerifierError::PreprocessingDigestFailed {
@@ -261,11 +272,22 @@ impl<PCS: VerifierCommitmentScheme> ProgramPreprocessing<PCS> {
             })?;
         Ok(
             DigestHasher::new_with_prefix(PROGRAM_PREPROCESSING_DIGEST_DOMAIN)
+                .chain_update(PCS::INSTANCE_TAG)
                 .chain_update(encoded)
                 .finalize()
                 .into(),
         )
     }
+}
+
+const fn is_ascii_graphic(mut bytes: &[u8]) -> bool {
+    while let [byte, rest @ ..] = bytes {
+        if !byte.is_ascii_graphic() {
+            return false;
+        }
+        bytes = rest;
+    }
+    true
 }
 
 /// Verifier inputs for one program: its preprocessing view, the digest that
