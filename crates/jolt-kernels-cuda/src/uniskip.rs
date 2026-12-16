@@ -11,7 +11,7 @@ use jolt_witness::{JoltWitnessPlane, RandomAccessRows};
 use tracing::Span;
 
 use crate::resident::{ResidentTrace, Runtime};
-use crate::slot::{Decline, Kernel, Plan, PlanContext};
+use crate::slot::{Decline, Fallback, Kernel, Plan, PlanContext, TracePlan};
 use crate::{CudaBackend, CudaConfig, Scalar};
 
 #[derive(Clone, Copy)]
@@ -80,7 +80,7 @@ enum Admission<S> {
         workers: usize,
         bytes: u64,
     },
-    Fallback,
+    Fallback(Fallback),
 }
 
 const MISSING_FRONT: KernelError<Scalar> = KernelError::InvariantViolation {
@@ -98,36 +98,39 @@ impl<S: Paired> UniskipKernel<Scalar, S::Relation, S::Inputs> for Uniskip<S> {
         let plan = self
             .config
             .admit_trace(&self.runtime, session, witness, |cx| S::plan(cx, log_t))?;
-        let admission = if let Some(plan) = plan {
-            let rows = plan.rows.clone();
-            let next = plan
-                .shards
-                .iter()
-                .map(|shard| {
-                    let row = rows
-                        .trace()
-                        .proof_rows()
-                        .get(shard.range.end)
-                        .copied()
-                        .unwrap_or_default();
-                    Next {
-                        upc: row.unexpanded_pc(),
-                        bits: (u64::from(row.circuit_flags().bits()) << 32) | row.pc(),
-                    }
-                })
-                .collect();
-            let bytes = plan.bytes();
-            let trace = ResidentTrace::acquire(&self.runtime, session, plan)?;
-            let workers = trace.workers();
-            let scanner = S::begin(session, rows, tau, trace, next)?;
-            Admission::Device {
-                scanner,
-                workers,
-                bytes,
+        let admission = match plan {
+            TracePlan::Admitted(plan) => {
+                let rows = plan.rows.clone();
+                let next = plan
+                    .shards
+                    .iter()
+                    .map(|shard| {
+                        let row = rows
+                            .trace()
+                            .proof_rows()
+                            .get(shard.range.end)
+                            .copied()
+                            .unwrap_or_default();
+                        Next {
+                            upc: row.unexpanded_pc(),
+                            bits: (u64::from(row.circuit_flags().bits()) << 32) | row.pc(),
+                        }
+                    })
+                    .collect();
+                let bytes = plan.bytes();
+                let trace = ResidentTrace::acquire(&self.runtime, session, plan)?;
+                let workers = trace.workers();
+                let scanner = S::begin(session, rows, tau, trace, next)?;
+                Admission::Device {
+                    scanner,
+                    workers,
+                    bytes,
+                }
             }
-        } else {
-            self.fallback.prepare(session, log_t, tau, witness)?;
-            Admission::Fallback
+            TracePlan::Declined(fallback) => {
+                self.fallback.prepare(session, log_t, tau, witness)?;
+                Admission::Fallback(fallback)
+            }
         };
         session.park(admission);
         Ok(())
@@ -141,7 +144,7 @@ impl<S: Paired> UniskipKernel<Scalar, S::Relation, S::Inputs> for Uniskip<S> {
     ) -> Result<UnivariatePoly<Scalar>, KernelError<Scalar>> {
         match session.state::<Admission<S>>().ok_or(MISSING_FRONT)? {
             Admission::Device { .. } => S::first_round(session, tau, inputs),
-            Admission::Fallback => self.fallback.first_round_poly(session, tau, inputs),
+            Admission::Fallback(_) => self.fallback.first_round_poly(session, tau, inputs),
         }
     }
 
@@ -171,7 +174,10 @@ impl<S: Paired> PrepareKernel<Scalar, S::Relation> for Remainder<S> {
                 let _ = span.record("plan_bytes", bytes);
                 scanner.remainder(session, inputs)
             }
-            Admission::Fallback => self.0.prepare(session, witness, inputs),
+            Admission::Fallback(fallback) => {
+                fallback.record();
+                self.0.prepare(session, witness, inputs)
+            }
         }
     }
 }
