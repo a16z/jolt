@@ -379,6 +379,8 @@ fn measure(name: &str) {
         "fib1280000" => fibonacci(1_280_000, 1 << 24),
         "fib2560000" => fibonacci(2_560_000, 1 << 25),
         "fib5120000" => fibonacci(5_120_000, 1 << 26),
+        "fib10240000" => fibonacci(10_240_000, 1 << 27),
+        "fib20480000" => fibonacci(20_480_000, 1 << 28),
         "sha2" => sha2(),
         "sha2_chain" => sha2_chain(),
         _ => panic!("unknown benchmark workload {name}"),
@@ -478,7 +480,7 @@ fn measure(name: &str) {
         let frames = tail::decode(&proof, &prep, &prover_setup, &io);
         let sizes = (
             frames.pad_len,
-            frames.tail_offset - frames.pad_len,
+            frames.tail_offset - 32 - frames.pad_len,
             proof.narg.len() - frames.tail_offset,
             frames.proof.completion.opening_proof.proof_bytes.len(),
             postcard::to_stdvec(&proof.masked_messages)
@@ -627,7 +629,7 @@ fn measure(name: &str) {
     #[cfg(feature = "zk")]
     let sizes = {
         let (pad, prefix, tail, completion, tape) = tail_sizes;
-        json!({"pad":pad,"masked_prefix":prefix,"tail":tail,"completion_opening":completion,"masked_tape":tape})
+        json!({"run_salt":32,"pad":pad,"masked_prefix":prefix,"tail":tail,"completion_opening":completion,"masked_tape":tape})
     };
     #[cfg(not(feature = "zk"))]
     let sizes = json!({"opening_narg":proof.narg.len(),"stages":postcard::to_stdvec(&proof.stages).expect("encode clear stages").len(),"claims":postcard::to_stdvec(&proof.claims).expect("encode clear claims").len()});
