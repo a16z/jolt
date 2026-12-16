@@ -378,6 +378,10 @@ fn setup_emulator(
 ///
 /// Returns [`TraceError::MemoryLayout`] when the I/O does not fit the layout,
 /// and the errors of [`Emulator::protect_code`].
+///
+/// # Panics
+///
+/// [`Emulator::setup_program`] still panics on an ELF it cannot load.
 pub fn create_emulator(
     elf_contents: &[u8],
     elf_path: Option<&PathBuf>,

@@ -255,7 +255,7 @@ impl Emulator {
     /// * `data` Program binary
     #[expect(
         clippy::expect_used,
-        reason = "like protect_code, setup has no error path: a Jolt guest's missing device is a caller bug"
+        reason = "setup has no error path yet: a Jolt guest's missing device is a caller bug"
     )]
     pub fn setup_program(&mut self, data: &[u8]) {
         let analyzer = ElfAnalyzer::new(data);
@@ -371,6 +371,10 @@ impl Emulator {
     ///
     /// Returns [`TraceError::Program`] when jolt-program rejects the ELF and
     /// [`TraceError::Preprocessing`] when its code region is invalid.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no `JoltDevice` is attached.
     #[expect(
         clippy::expect_used,
         reason = "a missing JoltDevice is a caller bug, not a guest fault"
