@@ -75,16 +75,15 @@ zk = [
   "dep:rand_core",
   "jolt-sumcheck/committed",
 ]
-# Dory over BLS12-381 instead of BN254: `crate::dory`'s curve aliases switch
-# to the BLS12-381 instances. Mutually exclusive with `akita` and
-# `field-inline` (compile error on either combination). The profile harness
-# also rejects it with `cuda`, whose device kernels cover BN254 and Akita only.
+# Dory over BLS12-381 instead of BN254: `crate::dory::Curve` and the aliases
+# derived from it switch to the BLS12-381 instances, for the profile harness
+# and the test suites. Mutually exclusive with `akita` and `field-inline`
+# (compile error on either combination). The profile harness also rejects it
+# with `cuda`, whose device kernels cover BN254 and Akita only.
 bls12-381 = [
-  "jolt-claims/bls12-381",
   "jolt-crypto/bls12-381",
   "jolt-dory/bls12-381",
   "jolt-field/bls12-381",
-  "jolt-openings/bls12-381",
   "jolt-transcript/bls12-381",
   "jolt-verifier/bls12-381",
 ]

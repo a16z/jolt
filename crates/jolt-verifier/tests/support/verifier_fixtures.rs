@@ -19,7 +19,7 @@ use jolt_claims::protocols::jolt::TracePolynomialOrder;
 use jolt_host::Program;
 use jolt_program::execution::{JoltProgram, TraceOutput};
 use jolt_prover::dory::{
-    DoryCommitment, DoryCurveScheme, DoryField, DoryProverPreprocessing, DoryVc,
+    DoryCurveCommitment, DoryCurveScheme, DoryField, DoryProverPreprocessing, DoryVc,
     DoryVerifierPreprocessing,
 };
 use jolt_prover::{JoltBackend, JoltSharedPreprocessing, ProverConfig};
@@ -31,8 +31,7 @@ use super::guest_fixtures::{fixture_witness, prepare_guest, PreparedGuest};
 static VERIFIER_FIXTURE_LOCK: Mutex<()> = Mutex::new(());
 // Bump whenever cached proofs stop verifying: cached ZK fixtures load without an
 // acceptance check.
-const FIXTURE_MAGIC: &[u8; 8] = b"JVCF0021";
-// Keeps BN254 and BLS12-381 fixtures in separate cache files.
+const FIXTURE_MAGIC: &[u8; 8] = b"JVCF0022";
 #[cfg(not(feature = "bls12-381"))]
 const FIXTURE_CURVE_SUFFIX: &str = "";
 #[cfg(feature = "bls12-381")]
@@ -129,7 +128,7 @@ pub struct VerifierFixtureCase {
     pub preprocessing: VerifierFixturePreprocessing,
     pub public_io: JoltDevice,
     pub proof: VerifierFixtureProof,
-    pub trusted_advice_commitment: Option<DoryCommitment>,
+    pub trusted_advice_commitment: Option<DoryCurveCommitment>,
 }
 
 #[cfg(not(feature = "zk"))]
@@ -150,7 +149,7 @@ pub struct ZkVerifierFixtureCase {
     pub preprocessing: VerifierFixturePreprocessing,
     pub public_io: JoltDevice,
     pub proof: VerifierFixtureProof,
-    pub trusted_advice_commitment: Option<DoryCommitment>,
+    pub trusted_advice_commitment: Option<DoryCurveCommitment>,
 }
 
 #[cfg(feature = "zk")]
@@ -335,7 +334,7 @@ struct GeneratedVerifierFixture {
     preprocessing: VerifierFixturePreprocessing,
     public_io: JoltDevice,
     proof: VerifierFixtureProof,
-    trusted_advice_commitment: Option<DoryCommitment>,
+    trusted_advice_commitment: Option<DoryCurveCommitment>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

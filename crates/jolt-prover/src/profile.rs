@@ -79,7 +79,7 @@ use rayon::ThreadPoolBuilder;
 use tracer::execution_backend::TracerBackend;
 
 #[cfg(not(feature = "akita"))]
-use crate::dory::{DoryCurveScheme, DoryField, DoryVc};
+use crate::dory::{Curve, DoryCurveScheme, DoryField, DoryVc};
 use crate::JoltBackend;
 use crate::JoltSharedPreprocessing;
 use crate::MemoryBudget;
@@ -1260,7 +1260,7 @@ fn prove_workload(
     let setup_guard = setup_span.enter();
     let setup_now = Instant::now();
     let prover_preprocessing =
-        crate::dory::from_shared(shared_preprocessing).expect("Dory preprocessing");
+        crate::dory::from_shared::<Curve>(shared_preprocessing).expect("Dory preprocessing");
     let setup_duration = setup_now.elapsed();
     drop(setup_guard);
     let program_preprocessing = prover_preprocessing

@@ -8,10 +8,18 @@ use std::{
 
 #[cfg(feature = "host")]
 use common::constants::RAM_START_ADDRESS;
-#[cfg(any(feature = "host", feature = "guest-verifier"))]
-use jolt_crypto::Pedersen;
+#[cfg(feature = "bls12-381")]
+use jolt_crypto::Bls12381;
+#[cfg(not(feature = "bls12-381"))]
+use jolt_crypto::Bn254;
 #[cfg(feature = "host")]
 use jolt_crypto::PedersenSetup;
+#[cfg(any(feature = "host", feature = "guest-verifier"))]
+use jolt_crypto::{PairingGroup, Pedersen};
+#[cfg(feature = "host")]
+use jolt_dory::DoryHintOf;
+#[cfg(any(feature = "host", feature = "guest-verifier"))]
+use jolt_dory::{DoryCommitmentOf, DorySchemeOf};
 #[cfg(all(feature = "host", not(feature = "akita")))]
 use jolt_prover::dory::stages::stage0::TrustedAdviceCommitment;
 #[cfg(feature = "host")]
@@ -42,40 +50,23 @@ use tracer::TracerInlineExpansionProvider;
 #[cfg(feature = "host")]
 pub use jolt_host as host;
 
-/// The Dory instantiation: BN254 by default, BLS12-381 under the `bls12-381`
-/// feature. Guest verifiers do not link jolt-prover, so this mirrors
-/// `jolt_prover::dory`'s selection.
-#[cfg(all(
-    any(feature = "host", feature = "guest-verifier"),
-    not(feature = "bls12-381")
-))]
-mod curve {
-    pub use jolt_crypto::Bn254G1 as DoryG1;
-    #[cfg(feature = "host")]
-    pub use jolt_dory::DoryHint;
-    pub use jolt_dory::{DoryCommitment, DoryScheme as DoryCurveScheme};
-    pub use jolt_field::Fr as DoryField;
-}
+/// The curve of the Dory instantiation: BN254 by default, BLS12-381 under the
+/// `bls12-381` feature. The Dory aliases below derive from it. The SDK passes
+/// it to jolt-prover's Dory helpers as a type parameter and names none of
+/// that crate's curve aliases, so `jolt-prover/bls12-381` enabled by another
+/// crate changes only the re-exported `jolt_prover::dory` aliases, never the
+/// SDK's own types.
+#[cfg(not(feature = "bls12-381"))]
+type Curve = Bn254;
+#[cfg(feature = "bls12-381")]
+type Curve = Bls12381;
 
-#[cfg(all(
-    any(feature = "host", feature = "guest-verifier"),
-    feature = "bls12-381"
-))]
-mod curve {
-    pub use jolt_crypto::Bls12381G1 as DoryG1;
-    #[cfg(feature = "host")]
-    pub use jolt_dory::Bls12381DoryHint as DoryHint;
-    pub use jolt_dory::{
-        Bls12381DoryCommitment as DoryCommitment, Bls12381DoryScheme as DoryCurveScheme,
-    };
-    pub use jolt_field::Bls12381Fr as DoryField;
-}
-
+type DoryCurveScheme = DorySchemeOf<Curve>;
+type DoryCurveCommitment = DoryCommitmentOf<Curve>;
 #[cfg(feature = "host")]
-use curve::DoryHint;
-#[cfg(any(feature = "host", feature = "guest-verifier"))]
-use curve::{DoryCommitment, DoryCurveScheme, DoryField, DoryG1};
-#[cfg(any(feature = "host", feature = "guest-verifier"))]
+type DoryCurveHint = DoryHintOf<Curve>;
+type DoryField = <Curve as PairingGroup>::ScalarField;
+type DoryG1 = <Curve as PairingGroup>::G1;
 type DoryVc = Pedersen<DoryG1>;
 /// The duplex sponge of the Fiat-Shamir transcript: Keccak, or Blake2b512 with
 /// the `transcript-blake2b` feature.
@@ -98,7 +89,9 @@ pub use tracer::TracerBackend;
 
 pub use common::jolt_device::{JoltDevice, MemoryConfig, MemoryLayout};
 #[cfg(feature = "host")]
-pub use curve::{DoryCurveScheme as PCS, DoryField as F};
+pub type PCS = DoryCurveScheme;
+#[cfg(feature = "host")]
+pub type F = DoryField;
 #[cfg(feature = "host")]
 pub use jolt_field::JoltField;
 #[cfg(feature = "host")]
@@ -130,9 +123,9 @@ pub type RV64IMACProof = jolt_verifier::JoltProof<VerifierPCS, VerifierVC>;
 #[cfg(feature = "host")]
 pub type JoltProof = RV64IMACProof;
 #[cfg(feature = "host")]
-pub type VerifierTrustedAdviceCommitment = DoryCommitment;
+pub type VerifierTrustedAdviceCommitment = DoryCurveCommitment;
 #[cfg(feature = "host")]
-pub type TrustedAdviceOpeningHint = DoryHint;
+pub type TrustedAdviceOpeningHint = DoryCurveHint;
 
 #[cfg(feature = "host")]
 pub type BlindfoldSetup = PedersenSetup<DoryG1>;
@@ -185,9 +178,11 @@ pub fn preprocess_program(
 ) -> Result<JoltProverPreprocessing, PreprocessingError> {
     let program = program_preprocessing(source, memory_config, max_trace_length)?;
     match mode {
-        ProgramPreprocessingMode::Committed => jolt_prover::dory::preprocess_committed(program),
+        ProgramPreprocessingMode::Committed => {
+            jolt_prover::dory::preprocess_committed::<Curve>(program)
+        }
         ProgramPreprocessingMode::Full => {
-            JoltSharedPreprocessing::new(program).and_then(jolt_prover::dory::from_shared)
+            JoltSharedPreprocessing::new(program).and_then(jolt_prover::dory::from_shared::<Curve>)
         }
     }
 }
@@ -215,7 +210,7 @@ pub type RV64IMACProof = jolt_verifier::JoltProof<VerifierPCS, VerifierVC>;
 #[cfg(all(feature = "guest-verifier", not(feature = "host")))]
 pub type JoltProof = RV64IMACProof;
 #[cfg(all(feature = "guest-verifier", not(feature = "host")))]
-pub type VerifierTrustedAdviceCommitment = DoryCommitment;
+pub type VerifierTrustedAdviceCommitment = DoryCurveCommitment;
 
 #[cfg(any(feature = "host", feature = "guest-verifier"))]
 pub fn serialize_verifier_object<T: serde::Serialize>(
@@ -301,8 +296,8 @@ pub fn prove_program(
     inputs: &[u8],
     untrusted_advice: &[u8],
     trusted_advice: &[u8],
-    trusted_advice_commitment: Option<DoryCommitment>,
-    trusted_advice_hint: Option<DoryHint>,
+    trusted_advice_commitment: Option<DoryCurveCommitment>,
+    trusted_advice_hint: Option<DoryCurveHint>,
     advice_tape: Option<Vec<u8>>,
 ) -> Result<(RV64IMACProof, JoltDevice), Box<dyn StdError + Send + Sync>> {
     let program = Arc::new(source.build_jolt_program()?);

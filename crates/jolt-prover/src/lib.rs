@@ -23,6 +23,8 @@
 //! the `akita` feature swaps the shared wire types to the Akita envelope,
 //! so exactly one of the two path modules compiles into any given build,
 //! and the `zk` feature swaps the shared recorders to the committed flavor.
+//! The `dory` path takes its curve as a type parameter; `dory::Curve` says
+//! what the `bls12-381` feature selects.
 //!
 //! [`config`]: ProverConfig
 //! [`preprocessing`]: JoltProverPreprocessing

@@ -144,8 +144,8 @@ jobs:
       # that no workspace consumer enables together, so lint them all here.
       - name: cargo clippy -p jolt-transcript --all-features
         run: cargo clippy -p jolt-transcript --all-targets --all-features
-      # No workspace consumer enables jolt-dory's BLS12-381 instance, so lint it
-      # next to BN254 and on its own (the build without ark-bn254).
+      # jolt-dory's BLS12-381 instance, next to BN254 and on its own (the build
+      # without ark-bn254, which no workspace consumer selects).
       - name: cargo clippy -p jolt-dory --features bls12-381
         run: |
           cargo clippy -p jolt-dory --all-targets --features bls12-381
@@ -504,7 +504,8 @@ jobs:
   test-prover-bls12-381:
     runs-on: ubuntu-latest
     name: Test jolt-prover (bls12-381)
-    # Dory on BLS12-381: the jolt-prover unit tests, then representative
+    # Dory on BLS12-381: the jolt-prover unit tests (with the profile
+    # harness's, which pin its artifact names), then representative
     # guests. Clear: plain (fibonacci), hashing (sha2), a full padded domain
     # (exact_domain), trusted and untrusted advice (advice_consumer), and a
     # committed program (backend_contract's committed streaming proof). ZK:
@@ -536,11 +537,11 @@ jobs:
       - name: Build and install jolt CLI
         run: cargo install --path . --locked --force --profile ci --target-dir target
       - name: Install nextest
-        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: nextest
       - name: Run BLS12-381 jolt-prover unit tests
-        run: cargo nextest run --cargo-profile ci -p jolt-prover --lib --features bls12-381 --cargo-quiet
+        run: cargo nextest run --cargo-profile ci -p jolt-prover --lib --features bls12-381,profiling --cargo-quiet
       - name: Run BLS12-381 clear end-to-end tests
         run: >-
           cargo nextest run --cargo-profile ci -p jolt-prover --features prover-fixtures,bls12-381

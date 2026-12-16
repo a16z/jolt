@@ -7,14 +7,21 @@ use jolt_claims::protocols::jolt::geometry::{
     claim_reductions::{bytecode, program_image},
     dimensions::{CommitmentMatrixShape, TracePolynomialOrder},
 };
+#[cfg(feature = "bls12-381")]
+use jolt_crypto::Bls12381;
+#[cfg(not(feature = "bls12-381"))]
+use jolt_crypto::Bn254;
 #[cfg(feature = "zk")]
 use jolt_crypto::DeriveSetup;
-use jolt_crypto::{Pedersen, PedersenSetup};
+use jolt_crypto::{PairingGroup, Pedersen, PedersenSetup};
+use jolt_dory::{
+    DoryCommitmentOf, DoryCurve, DoryHintOf, DoryProverSetupOf, DorySchemeOf, DoryVerifierSetupOf,
+};
 use jolt_field::Ring;
 use jolt_kernels::committed_program::{
     build_committed_bytecode_coeffs, program_image_words_padded,
 };
-use jolt_openings::{CommitmentScheme, StreamingCommitment, VerifierCommitmentScheme};
+use jolt_openings::{CommitmentScheme, StreamingCommitment};
 #[cfg(feature = "zk")]
 use jolt_openings::{ZkOpeningScheme, ZkStreamingCommitment};
 use jolt_program::preprocess::JoltProgramPreprocessing;
@@ -29,33 +36,31 @@ use crate::{
     PreprocessingError,
 };
 
+/// The curve the aliases below name: BN254 by default, BLS12-381 under the
+/// `bls12-381` feature. The profile harness and the test suites prove over
+/// it. The functions of this module take any [`DoryCurve`], so a caller that
+/// selects its own curve does not depend on this feature.
 #[cfg(not(feature = "bls12-381"))]
-mod curve {
-    pub use jolt_crypto::Bn254G1 as DoryG1;
-    pub use jolt_dory::{DoryCommitment, DoryHint, DoryScheme as DoryCurveScheme};
-    pub use jolt_field::Fr as DoryField;
-}
-
+pub type Curve = Bn254;
 #[cfg(feature = "bls12-381")]
-mod curve {
-    pub use jolt_crypto::Bls12381G1 as DoryG1;
-    pub use jolt_dory::{
-        Bls12381DoryCommitment as DoryCommitment, Bls12381DoryHint as DoryHint,
-        Bls12381DoryScheme as DoryCurveScheme,
-    };
-    pub use jolt_field::Bls12381Fr as DoryField;
-}
+pub type Curve = Bls12381;
 
-/// The Dory instantiation this build proves with: BN254 by default,
-/// BLS12-381 under the `bls12-381` feature.
-pub use curve::{DoryCommitment, DoryCurveScheme, DoryField, DoryG1, DoryHint};
+pub type DoryCurveScheme = DorySchemeOf<Curve>;
+pub type DoryCurveCommitment = DoryCommitmentOf<Curve>;
+pub type DoryField = <Curve as PairingGroup>::ScalarField;
+pub type DoryG1 = <Curve as PairingGroup>::G1;
 pub type DoryVc = Pedersen<DoryG1>;
 
-pub type DoryProverPreprocessing = JoltProverPreprocessing<DoryCurveScheme, DoryVc>;
-pub type DoryVerifierPreprocessing = JoltVerifierPreprocessing<DoryCurveScheme, DoryVc>;
+pub type DoryProverPreprocessing = ProverPreprocessingOf<Curve>;
+pub type DoryVerifierPreprocessing = VerifierPreprocessingOf<Curve>;
 
-impl JoltProverPreprocessing<DoryCurveScheme, DoryVc> {
-    pub fn verifier_preprocessing(&self) -> DoryVerifierPreprocessing {
+type ProverPreprocessingOf<C> =
+    JoltProverPreprocessing<DorySchemeOf<C>, Pedersen<<C as PairingGroup>::G1>>;
+type VerifierPreprocessingOf<C> =
+    JoltVerifierPreprocessing<DorySchemeOf<C>, Pedersen<<C as PairingGroup>::G1>>;
+
+impl<C: DoryCurve> JoltProverPreprocessing<DorySchemeOf<C>, Pedersen<C::G1>> {
+    pub fn verifier_preprocessing(&self) -> VerifierPreprocessingOf<C> {
         self.verifier.clone()
     }
 
@@ -64,7 +69,7 @@ impl JoltProverPreprocessing<DoryCurveScheme, DoryVc> {
         clippy::expect_used,
         reason = "the ZK constructor always installs the BlindFold setup"
     )]
-    pub fn blindfold_setup(&self) -> PedersenSetup<DoryG1> {
+    pub fn blindfold_setup(&self) -> PedersenSetup<C::G1> {
         self.verifier
             .vc_setup
             .clone()
@@ -72,19 +77,19 @@ impl JoltProverPreprocessing<DoryCurveScheme, DoryVc> {
     }
 }
 
-pub fn from_shared(
+pub fn from_shared<C: DoryCurve>(
     shared: JoltSharedPreprocessing,
-) -> Result<DoryProverPreprocessing, PreprocessingError> {
+) -> Result<ProverPreprocessingOf<C>, PreprocessingError> {
     let total_vars = setup_total_vars(
         &shared.program.memory_layout,
         &[],
         shared.program.max_padded_trace_length,
     );
-    let pcs_setup = DoryCurveScheme::setup_prover(total_vars);
+    let pcs_setup = DorySchemeOf::<C>::setup_prover(total_vars);
     let verifier = from_shared_parts(
         &shared,
-        DoryCurveScheme::verifier_setup(&pcs_setup),
-        blindfold_setup(&pcs_setup),
+        DorySchemeOf::<C>::verifier_setup(&pcs_setup),
+        blindfold_setup::<C>(&pcs_setup),
     )?;
     Ok(JoltProverPreprocessing {
         verifier,
@@ -93,11 +98,11 @@ pub fn from_shared(
     })
 }
 
-pub fn from_shared_parts(
+pub fn from_shared_parts<C: DoryCurve>(
     shared: &JoltSharedPreprocessing,
-    pcs_setup: <DoryCurveScheme as VerifierCommitmentScheme>::VerifierSetup,
-    vc_setup: Option<PedersenSetup<DoryG1>>,
-) -> Result<DoryVerifierPreprocessing, PreprocessingError> {
+    pcs_setup: DoryVerifierSetupOf<C>,
+    vc_setup: Option<PedersenSetup<C::G1>>,
+) -> Result<VerifierPreprocessingOf<C>, PreprocessingError> {
     JoltVerifierPreprocessing::new(
         ProgramPreprocessing::Full(Arc::clone(&shared.program)),
         pcs_setup,
@@ -106,16 +111,16 @@ pub fn from_shared_parts(
     .map_err(PreprocessingError::from)
 }
 
-pub fn preprocess_committed(
+pub fn preprocess_committed<C: DoryCurve>(
     full: JoltProgramPreprocessing,
-) -> Result<DoryProverPreprocessing, PreprocessingError> {
+) -> Result<ProverPreprocessingOf<C>, PreprocessingError> {
     preprocess_committed_with_order(full, TracePolynomialOrder::CycleMajor)
 }
 
-pub fn preprocess_committed_with_order(
+pub fn preprocess_committed_with_order<C: DoryCurve>(
     full: JoltProgramPreprocessing,
     trace_order: TracePolynomialOrder,
-) -> Result<DoryProverPreprocessing, PreprocessingError> {
+) -> Result<ProverPreprocessingOf<C>, PreprocessingError> {
     crate::preprocessing::validate_committed_mode(&full)?;
     let metadata = full
         .metadata()
@@ -129,15 +134,16 @@ pub fn preprocess_committed_with_order(
             }
         })?;
     let image_candidate = program_image::precommitted_candidate(full.ram.bytecode_words.len());
-    let pcs_setup = DoryCurveScheme::setup_prover(setup_total_vars(
+    let pcs_setup = DorySchemeOf::<C>::setup_prover(setup_total_vars(
         &full.memory_layout,
         &[bytecode_candidate, image_candidate],
         full.max_padded_trace_length,
     ));
 
-    let (bytecode_commitment, bytecode_hint) = commit_bytecode(&full, trace_order, &pcs_setup)?;
+    let (bytecode_commitment, bytecode_hint) =
+        commit_bytecode::<C>(&full, trace_order, &pcs_setup)?;
     let (program_image_commitment, program_image_hint) =
-        commit_program_image(&full, image_candidate, &pcs_setup);
+        commit_program_image::<C>(&full, image_candidate, &pcs_setup);
     let committed_program = CommittedProgramPreprocessing {
         meta: metadata,
         memory_layout: full.memory_layout.clone(),
@@ -148,8 +154,8 @@ pub fn preprocess_committed_with_order(
     };
     let verifier = JoltVerifierPreprocessing::new(
         ProgramPreprocessing::Committed(committed_program),
-        DoryCurveScheme::verifier_setup(&pcs_setup),
-        blindfold_setup(&pcs_setup),
+        DorySchemeOf::<C>::verifier_setup(&pcs_setup),
+        blindfold_setup::<C>(&pcs_setup),
     )?;
     Ok(JoltProverPreprocessing {
         verifier,
@@ -163,10 +169,10 @@ pub fn preprocess_committed_with_order(
     })
 }
 
-pub fn commit_trusted_advice(
-    preprocessing: &DoryProverPreprocessing,
+pub fn commit_trusted_advice<C: DoryCurve>(
+    preprocessing: &ProverPreprocessingOf<C>,
     advice_bytes: &[u8],
-) -> Result<TrustedAdviceCommitment<DoryCurveScheme>, PreprocessingError> {
+) -> Result<TrustedAdviceCommitment<DorySchemeOf<C>>, PreprocessingError> {
     let max_bytes = usize::try_from(
         preprocessing
             .verifier
@@ -183,17 +189,16 @@ pub fn commit_trusted_advice(
                 reason: error.to_string(),
             }
         })?;
-    let evaluations: Vec<DoryField> = words.into_iter().map(DoryField::from_u64).collect();
+    let evaluations: Vec<C::ScalarField> =
+        words.into_iter().map(C::ScalarField::from_u64).collect();
     #[cfg(feature = "zk")]
-    let (commitment, hint) = DoryCurveScheme::commit_zk(&evaluations, &preprocessing.pcs_setup)?;
+    let (commitment, hint) = DorySchemeOf::<C>::commit_zk(&evaluations, &preprocessing.pcs_setup)?;
     #[cfg(not(feature = "zk"))]
-    let (commitment, hint) = DoryCurveScheme::commit(&evaluations, &preprocessing.pcs_setup)?;
+    let (commitment, hint) = DorySchemeOf::<C>::commit(&evaluations, &preprocessing.pcs_setup)?;
     Ok(TrustedAdviceCommitment { commitment, hint })
 }
 
-fn blindfold_setup(
-    setup: &<DoryCurveScheme as CommitmentScheme>::ProverSetup,
-) -> Option<PedersenSetup<DoryG1>> {
+fn blindfold_setup<C: DoryCurve>(setup: &DoryProverSetupOf<C>) -> Option<PedersenSetup<C::G1>> {
     #[cfg(feature = "zk")]
     {
         Some(PedersenSetup::derive(setup, MAX_BLINDFOLD_GENERATORS))
@@ -229,54 +234,55 @@ fn setup_total_vars(
     )
 }
 
-fn commit_table(
-    table: &[DoryField],
+fn commit_table<C: DoryCurve>(
+    table: &[C::ScalarField],
     row_width: usize,
-    setup: &<DoryCurveScheme as CommitmentScheme>::ProverSetup,
-) -> (DoryCommitment, DoryHint) {
-    let mut partial = DoryCurveScheme::begin(setup);
+    setup: &DoryProverSetupOf<C>,
+) -> (DoryCommitmentOf<C>, DoryHintOf<C>) {
+    let mut partial = DorySchemeOf::<C>::begin(setup);
     for row in table.chunks(row_width) {
-        DoryCurveScheme::feed(&mut partial, row, setup);
+        DorySchemeOf::<C>::feed(&mut partial, row, setup);
     }
     #[cfg(feature = "zk")]
     {
-        DoryCurveScheme::finish_zk_with_hint(partial, setup)
+        DorySchemeOf::<C>::finish_zk_with_hint(partial, setup)
     }
     #[cfg(not(feature = "zk"))]
     {
-        DoryCurveScheme::finish_with_hint(partial, setup)
+        DorySchemeOf::<C>::finish_with_hint(partial, setup)
     }
 }
 
-fn commit_bytecode(
+fn commit_bytecode<C: DoryCurve>(
     full: &JoltProgramPreprocessing,
     trace_order: TracePolynomialOrder,
-    setup: &<DoryCurveScheme as CommitmentScheme>::ProverSetup,
-) -> Result<(DoryCommitment, DoryHint), PreprocessingError> {
+    setup: &DoryProverSetupOf<C>,
+) -> Result<(DoryCommitmentOf<C>, DoryHintOf<C>), PreprocessingError> {
     let candidate = bytecode::bytecode_total_vars(full.bytecode.code_size).map_err(|error| {
         PreprocessingError::InvalidCommittedProgram {
             reason: error.to_string(),
         }
     })?;
-    let table = build_committed_bytecode_coeffs::<DoryField>(&full.bytecode.bytecode, trace_order)
-        .map_err(|error| PreprocessingError::InvalidCommittedProgram {
-            reason: error.to_string(),
-        })?;
+    let table =
+        build_committed_bytecode_coeffs::<C::ScalarField>(&full.bytecode.bytecode, trace_order)
+            .map_err(|error| PreprocessingError::InvalidCommittedProgram {
+                reason: error.to_string(),
+            })?;
     let row_width = 1usize << CommitmentMatrixShape::balanced(candidate).column_vars();
-    Ok(commit_table(&table, row_width, setup))
+    Ok(commit_table::<C>(&table, row_width, setup))
 }
 
-fn commit_program_image(
+fn commit_program_image<C: DoryCurve>(
     full: &JoltProgramPreprocessing,
     candidate: usize,
-    setup: &<DoryCurveScheme as CommitmentScheme>::ProverSetup,
-) -> (DoryCommitment, DoryHint) {
-    let evaluations: Vec<DoryField> = program_image_words_padded(&full.ram.bytecode_words)
+    setup: &DoryProverSetupOf<C>,
+) -> (DoryCommitmentOf<C>, DoryHintOf<C>) {
+    let evaluations: Vec<C::ScalarField> = program_image_words_padded(&full.ram.bytecode_words)
         .into_iter()
-        .map(DoryField::from_u64)
+        .map(C::ScalarField::from_u64)
         .collect();
     let row_width = 1usize << CommitmentMatrixShape::balanced(candidate).column_vars();
-    commit_table(&evaluations, row_width, setup)
+    commit_table::<C>(&evaluations, row_width, setup)
 }
 
 #[cfg(test)]
@@ -285,11 +291,63 @@ mod tests {
     use crate::PreprocessingError;
     use common::constants::RAM_START_ADDRESS;
     use common::jolt_device::{MemoryConfig, MemoryLayout};
+    #[cfg(feature = "bls12-381")]
+    use jolt_crypto::{Bls12381, Bn254};
+    #[cfg(feature = "bls12-381")]
+    use jolt_dory::DoryCurve;
+    use jolt_field::CanonicalEncoding;
     use jolt_program::preprocess::JoltProgramPreprocessing;
     use jolt_riscv::{JoltInstructionKind, JoltInstructionRow, NormalizedOperands, RV64IMAC_JOLT};
 
-    use super::{from_shared, preprocess_committed, DoryProverPreprocessing};
+    use super::{from_shared, preprocess_committed, Curve, DoryField, DoryProverPreprocessing};
     use crate::JoltSharedPreprocessing;
+
+    /// The published order of the scalar field the aliases must name, as
+    /// little-endian limbs: BN254's (EIP-197) or BLS12-381's.
+    #[cfg(not(feature = "bls12-381"))]
+    const SCALAR_FIELD_ORDER: [u64; 4] = [
+        0x43e1_f593_f000_0001,
+        0x2833_e848_79b9_7091,
+        0xb850_45b6_8181_585d,
+        0x3064_4e72_e131_a029,
+    ];
+    #[cfg(feature = "bls12-381")]
+    const SCALAR_FIELD_ORDER: [u64; 4] = [
+        0xffff_ffff_0000_0001,
+        0x53bd_a402_fffe_5bfe,
+        0x3339_d808_09a1_d805,
+        0x73ed_a753_299d_7d48,
+    ];
+
+    #[cfg(feature = "bls12-381")]
+    const BLS12_381_FULL_DIGEST: [u8; 32] = [
+        82, 129, 75, 92, 139, 130, 112, 150, 163, 219, 223, 141, 138, 243, 70, 25, 45, 227, 173,
+        85, 201, 176, 61, 172, 50, 61, 102, 36, 75, 97, 109, 176,
+    ];
+
+    #[test]
+    fn curve_aliases_name_the_selected_scalar_field() {
+        assert_eq!(DoryField::CHALLENGE_SET_LIMBS, SCALAR_FIELD_ORDER);
+    }
+
+    /// Full preprocessing serializes no curve data, so only the scheme's
+    /// instance tag keeps a BLS12-381 key's digest apart from a BN254 key's.
+    /// The frozen bytes pin that tag as jolt-verifier's digest goldens pin
+    /// the untagged digests, and change only when those do.
+    #[cfg(feature = "bls12-381")]
+    #[test]
+    fn bls12_381_full_digest_is_stable_and_differs_from_bn254() {
+        fn digest<C: DoryCurve>() -> [u8; 32] {
+            let shared = JoltSharedPreprocessing::new(single_instruction_program()).unwrap();
+            from_shared::<C>(shared)
+                .unwrap()
+                .verifier
+                .preprocessing_digest
+        }
+        let bls12_381 = digest::<Bls12381>();
+        assert_ne!(digest::<Bn254>(), bls12_381);
+        assert_eq!(bls12_381, BLS12_381_FULL_DIGEST);
+    }
 
     fn assert_prover_preprocessing_round_trips(preprocessing: &DoryProverPreprocessing) {
         let encoded =
@@ -337,14 +395,14 @@ mod tests {
     #[test]
     fn full_prover_preprocessing_round_trips() {
         let shared = JoltSharedPreprocessing::new(single_instruction_program()).unwrap();
-        let preprocessing = from_shared(shared).unwrap();
+        let preprocessing = from_shared::<Curve>(shared).unwrap();
         assert_prover_preprocessing_round_trips(&preprocessing);
     }
 
     #[cfg(not(feature = "field-inline"))]
     #[test]
     fn committed_prover_preprocessing_round_trips() {
-        let preprocessing = preprocess_committed(single_instruction_program()).unwrap();
+        let preprocessing = preprocess_committed::<Curve>(single_instruction_program()).unwrap();
         assert_prover_preprocessing_round_trips(&preprocessing);
     }
 
@@ -361,7 +419,7 @@ mod tests {
         noop_entry.bytecode.bytecode[entry_index].instruction_kind = JoltInstructionKind::NoOp;
         for program in [padding_entry, noop_entry] {
             assert!(matches!(
-                preprocess_committed(program),
+                preprocess_committed::<Curve>(program),
                 Err(PreprocessingError::InvalidProgram { .. })
             ));
         }
@@ -380,7 +438,7 @@ mod tests {
         .unwrap();
         full.bytecode.code_size = 4;
         assert!(matches!(
-            preprocess_committed(full),
+            preprocess_committed::<Curve>(full),
             Err(PreprocessingError::InvalidCommittedProgram { .. })
         ));
     }
@@ -398,7 +456,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            preprocess_committed(full),
+            preprocess_committed::<Curve>(full),
             Err(PreprocessingError::InvalidCommittedProgram { .. })
         ));
     }

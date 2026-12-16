@@ -11,7 +11,6 @@ workspace = true
 [features]
 default = []
 bn254 = ["jolt-openings/bn254"]
-bls12-381 = ["jolt-openings/bls12-381"]
 parallel = ["jolt-openings/parallel", "jolt-poly/parallel"]
 akita = []
 # Guest transcript acceleration; layout digests use the protocol DigestHasher.

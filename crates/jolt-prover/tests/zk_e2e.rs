@@ -26,7 +26,7 @@ mod zk {
     use common::jolt_device::JoltDevice;
     use jolt_field::Ring;
     use jolt_prover::dory::{
-        DoryCommitment, DoryCurveScheme, DoryField, DoryProverPreprocessing, DoryVc,
+        DoryCurveCommitment, DoryCurveScheme, DoryField, DoryProverPreprocessing, DoryVc,
     };
     use jolt_prover::{JoltBackend, JoltSharedPreprocessing, ProverConfig};
     use jolt_riscv::JoltTraceRow;
@@ -43,7 +43,7 @@ mod zk {
         preprocessing: DoryProverPreprocessing,
         public_io: JoltDevice,
         proof: Proof,
-        trusted_advice_commitment: Option<DoryCommitment>,
+        trusted_advice_commitment: Option<DoryCurveCommitment>,
     }
 
     fn muldiv_case() -> GuestCase {

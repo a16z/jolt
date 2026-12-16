@@ -7,7 +7,8 @@
 //! Scale 2^13 — fibonacci's minimum guest scale. Label coverage is
 //! scale-independent. Compiled with the `akita` feature the same run drives
 //! the Akita prover and asserts its presence set (and the `_akita`-suffixed
-//! artifact names).
+//! artifact names); compiled with `bls12-381` it asserts the
+//! `_bls12_381`-suffixed names.
 //!
 //! NOT wired into CI yet: the reference backend's naive RAM kernels retain
 //! ~18 GiB regardless of trace length (`ram_K` is priced off the guest's
@@ -17,6 +18,7 @@
 //!
 //! Run explicitly (needs the guest toolchain, like the byte-diff harness):
 //! `cargo nextest run -p jolt-prover --features profiling -E 'binary(profiling_smoke)'`
+//! (add `akita` or `bls12-381` to the features for that arm)
 //!
 //! The `gpu` module also needs a CUDA device and toolkit; no CI lane has both
 //! those and the guest toolchain:
@@ -58,6 +60,8 @@ fn profile_run_emits_conformant_artifacts() {
     let summary_path = artifacts.summary_path.expect("summary path");
     let stem = if cfg!(feature = "akita") {
         "modular_fibonacci_akita_13"
+    } else if cfg!(feature = "bls12-381") {
+        "modular_fibonacci_bls12_381_13"
     } else {
         "modular_fibonacci_13"
     };
