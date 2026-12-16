@@ -18,7 +18,6 @@
 
 use std::ops::Range;
 
-use jolt_claims::protocols::jolt::geometry::dimensions::REGISTER_ADDRESS_BITS;
 use jolt_claims::protocols::jolt::{JoltDerivedId, JoltPolynomialId, RegistersValEvaluationPublic};
 use jolt_field::{Accumulator, JoltField};
 use jolt_poly::{EqPolynomial, UnivariatePoly};
@@ -149,19 +148,8 @@ impl<F: JoltField> StreamingValEvaluationKernel<F> {
         inputs: &ProverInputs<'_, F, RegistersValEvaluation<F>>,
         cap: DenseCap,
     ) -> Result<Self, KernelError<F>> {
-        let log_t = inputs.relation.trace_dimensions().log_t();
-        if log_t == 0 {
-            return Err(KernelError::Unsupported {
-                reason: "optimized registers val-evaluation requires at least one cycle round",
-            });
-        }
-        let registers_val_point: &[F] = &inputs.points.registers_val;
-        if registers_val_point.len() != REGISTER_ADDRESS_BITS + log_t {
-            return Err(KernelError::InvariantViolation {
-                reason: "registers value-evaluation input point has the wrong variable count",
-            });
-        }
-        let (r_address, r_cycle) = registers_val_point.split_at(REGISTER_ADDRESS_BITS);
+        let (r_address, r_cycle) = super::evaluation_point(inputs)?;
+        let log_t = r_cycle.len();
         // `log_t < usize::BITS`: `rows` span `2^log_t` cycles.
         let cycles = 1usize << log_t;
         let access = rows.access();

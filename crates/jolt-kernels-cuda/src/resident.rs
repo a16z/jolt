@@ -20,12 +20,12 @@ use crate::output::{OutputRequest, OutputWorker};
 use crate::raf::RafRequest;
 use crate::ram::RamFinal;
 use crate::ram_rw::{RamRequest, RamWorker, ShardRow};
-use crate::ram_val::{ValRequest, ValWorker};
 use crate::reg_rw::{RegReply, RegRequest, RegWorker};
 use crate::shift::Scan as ShiftScan;
 use crate::slot::{device_error, Plan, TraceUse};
 #[cfg(not(feature = "field-inline"))]
 use crate::spartan::{Scan as SpartanScan, SpartanWorker};
+use crate::value::{ValRequest, ValWorker};
 use crate::Scalar;
 
 pub(crate) struct Runtime {
@@ -67,7 +67,7 @@ impl ServiceFactory for Factory {
             input: InputWorker::load(context)?,
             reg_rw: RegWorker::load(context)?,
             ram_rw: RamWorker::load(context)?,
-            ram_val: ValWorker::load(context)?,
+            value: ValWorker::load(context)?,
             output: OutputWorker::load(context)?,
             final_ram: RamFinal::default(),
             raf: RafKernels::load(context)?,
@@ -86,7 +86,7 @@ struct Worker {
     input: InputWorker,
     reg_rw: RegWorker,
     ram_rw: RamWorker,
-    ram_val: ValWorker,
+    value: ValWorker,
     output: OutputWorker,
     final_ram: RamFinal,
     raf: RafKernels<Scalar>,
@@ -111,7 +111,7 @@ enum Request {
     Idle,
     Raf(RafRequest),
     Initial(InitialRequest),
-    RamVal(ValRequest),
+    Value(ValRequest),
     Release,
 }
 
@@ -146,10 +146,13 @@ impl GangService for Worker {
             Request::Raf(scan) => self
                 .raf
                 .scan(context, Self::rows(&self.traces, id)?, scan)?,
-            Request::RamVal(scan) => {
-                self.ram_val
-                    .scan(context, id, Self::rows(&self.traces, id)?, scan)?
-            }
+            Request::Value(scan) => self.value.scan(
+                context,
+                id,
+                Self::rows(&self.traces, id)?,
+                &mut self.reg_rw,
+                scan,
+            )?,
             Request::Input(scan) => {
                 self.input
                     .scan(context, id, Self::rows(&self.traces, id)?, scan)?
@@ -187,7 +190,7 @@ impl GangService for Worker {
             Request::Release => {
                 self.reg_rw.release(id);
                 self.ram_rw.release(id);
-                self.ram_val.release(id);
+                self.value.release(id);
                 #[cfg(not(feature = "field-inline"))]
                 self.spartan.release(id);
                 self.input.release(id);
@@ -384,11 +387,11 @@ impl ResidentTrace {
         self.wave(scans.map(Request::Raf))
     }
 
-    pub fn ram_val(
+    pub fn value(
         &self,
         scans: impl Iterator<Item = ValRequest>,
     ) -> Result<Vec<Vec<Scalar>>, CudaError> {
-        self.wave(scans.map(Request::RamVal))
+        self.wave(scans.map(Request::Value))
     }
 
     pub fn input(

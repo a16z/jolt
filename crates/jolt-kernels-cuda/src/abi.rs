@@ -198,7 +198,7 @@ kernels! {
 }
 
 kernels! {
-    pub struct RamValKernels<F: CudaField> {
+    pub struct ValueKernels<F: CudaField> {
         /// Read log_t cycle coordinates at weights[offset..]. Cover
         /// the shard first..first+high and 2^log_low low indices. Write
         /// 2*high + 2^log_low fields. Both axis shifts are below 32.
@@ -221,6 +221,13 @@ kernels! {
         /// per bound row. If gather is nonzero cover that many rows including
         /// padding and emit three fields each; otherwise three partials per block.
         fn val_first(rows: DevicePtr<u8>, live: u32, lowest: u64, words: u32, address: DevicePtr<F>, log_width: u32, lt: DevicePtr<F>, high: u32, log_low: u32, stride: u32, r: F, gather: u32, dst: DevicePtrMut<F>, out: DevicePtrMut<F>);
+        /// As val_native, with a direct address table of words fields.
+        /// rd is either null (decode integer operands from rows), or a
+        /// validated destination byte per live row, 255 for no write.
+        fn val_reg_native(rows: DevicePtr<u8>, live: u32, rd: DevicePtr<u8>, words: u32, address: DevicePtr<F>, lt: DevicePtr<F>, high: u32, log_low: u32, out: DevicePtrMut<F>);
+        /// Same inputs as val_reg_native, with the grid, LT layout and
+        /// disjoint outputs of val_first.
+        fn val_reg_first(rows: DevicePtr<u8>, live: u32, rd: DevicePtr<u8>, words: u32, address: DevicePtr<F>, lt: DevicePtr<F>, high: u32, log_low: u32, stride: u32, r: F, gather: u32, dst: DevicePtrMut<F>, out: DevicePtrMut<F>);
         /// As val_first, reading two fields per live row from a distinct source.
         fn val_bind(src: DevicePtr<F>, live: u32, lt: DevicePtr<F>, high: u32, log_low: u32, stride: u32, r: F, gather: u32, dst: DevicePtrMut<F>, out: DevicePtrMut<F>);
         /// One block of whole warps per result, reducing blocks partials each.

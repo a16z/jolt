@@ -6,8 +6,6 @@
 //! `LT + γ` in ~√T space. [`IncColumn`] derives `inc` from raw trace values
 //! for two rounds, then retains an explicit prefix with a zero suffix.
 
-pub(crate) mod device;
-
 use jolt_claims::protocols::jolt::{JoltDerivedId, RamValCheckPublic};
 use jolt_field::{Accumulator, JoltField};
 use jolt_poly::{bind_prefix_in_place, UnivariatePoly};
@@ -29,6 +27,7 @@ use super::support::{
     accumulate_triple_product, bound_pair, map_indices, pin_derived_term,
     triple_product_round_evals, RoundProgress, SplitLt,
 };
+use super::value_scan::{ValueScanner, ValueTail};
 use super::OptimizedBackend;
 use crate::reference::views::eq_table;
 use crate::{
@@ -290,14 +289,52 @@ enum IncColumn<F: JoltField> {
 }
 
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-struct RamValCheckKernel<F: JoltField> {
+pub(super) struct RamValCheckKernel<F: JoltField> {
     progress: RoundProgress,
     inc: IncColumn<F>,
     ra: LazyFoldedRa<F, RamAddressIndices>,
     lt: SplitLt<F>,
 }
 
+impl<F: JoltField> ValueTail<F> for RamValCheckKernel<F> {
+    fn progress(&self) -> &RoundProgress {
+        &self.progress
+    }
+
+    fn from_columns(
+        progress: RoundProgress,
+        inc: Vec<F>,
+        ra: Vec<F>,
+        lt: SplitLt<F>,
+    ) -> (Self, [F; 3]) {
+        let host = Self {
+            progress,
+            lt,
+            inc: IncColumn::Bound(inc),
+            ra: LazyFoldedRa::Prefix {
+                values: vec![ra],
+                tail: vec![F::zero()],
+            },
+        };
+        let evals = host.round_evals();
+        (host, evals)
+    }
+}
+
 impl<F: JoltField> RamValCheckKernel<F> {
+    pub(super) fn scan(
+        scanner: impl ValueScanner<F>,
+        inputs: ProverInputs<'_, F, RamValCheck<F>>,
+    ) -> Result<Box<dyn SumcheckKernel<F, Relation = RamValCheck<F>>>, KernelError<F>> {
+        let point = value_check_point(&inputs)?;
+        Self::start(
+            scanner,
+            point.r_address,
+            point.r_cycle,
+            inputs.challenges.gamma,
+        )
+    }
+
     fn unbound(
         session: &mut ProofSession,
         witness: &dyn JoltWitnessPlane<F>,
