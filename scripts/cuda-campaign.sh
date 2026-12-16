@@ -96,6 +96,7 @@ from statistics import median
 scanners = {
     "RegistersClaimReduction": "CudaRegistersScanner",
     "InstructionClaimReduction": "CudaInstructionScanner",
+    "SpartanShift": "CudaShiftScanner",
 }
 
 def sample(folder, side, count):

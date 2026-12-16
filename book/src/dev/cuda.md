@@ -1,8 +1,8 @@
 # CUDA prover kernels
 
 The CUDA backend starts from the optimized prover, including any streaming
-selection, and replaces the stage 2 instruction and stage 3 registers
-claim reductions. Each runs two scans over the same resident trace. The
+selection, and replaces the stage 2 instruction reduction, stage 3 registers
+reduction and Spartan shift. Each runs two scans over the same resident trace. The
 CPU kernels still own the rounds, output claims and derived-table checks.
 Dory uses BN254 Fr and Akita uses Fp128.
 The commitment and opening paths run on the host.
