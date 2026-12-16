@@ -25,7 +25,6 @@ type Relation = RegistersReadWriteChecking<Scalar>;
 const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/reg_rw.fatbin"));
 const K: usize = 1 << REGISTER_ADDRESS_BITS;
 const TILE: usize = 32;
-const FIELDS: usize = 4 * K + 1;
 const EDGES: usize = 3 * K;
 const _: () = assert!(K == 128 && THREADS as usize == K);
 
@@ -54,8 +53,10 @@ impl DeviceKernel<Relation> for RegRw {
             let tiles = live.div_ceil(TILE);
             let groups = tiles + tiles.div_ceil(2);
             let scratch = RoundScratch::fields(log_t, workers) + TERMS * tiles.div_ceil(2).max(1);
-            live + EDGES * (tiles * size_of::<u32>() + groups * size_of::<u64>())
-                + (scratch + 2 * TILE + FIELDS * groups) * size_of::<<Scalar as AbiType>::Device>()
+            live + (K + EDGES * tiles) * size_of::<u32>()
+                + EDGES * groups * size_of::<u64>()
+                + (scratch + 2 * TILE + fields(K) * groups)
+                    * size_of::<<Scalar as AbiType>::Device>()
         })
     }
 
@@ -190,44 +191,67 @@ struct Tables {
     data: Buffer,
 }
 
+const fn fields(cols: usize) -> usize {
+    4 * cols + 1
+}
+
+fn packed_columns(bits: [u32; K / TILE]) -> Vec<u32> {
+    let mut columns: Vec<_> = (0..K as u32).collect();
+    let mut count = 0;
+    for (word, mut live) in bits.into_iter().enumerate() {
+        while live != 0 {
+            columns.swap(count, word * TILE + live.trailing_zeros() as usize);
+            count += 1;
+            live &= live - 1;
+        }
+    }
+    columns.truncate(count.max(1).next_multiple_of(TILE));
+    columns
+}
+
 impl Tables {
-    fn alloc(stream: Stream<'_>, groups: usize) -> Result<Self, CudaError> {
+    fn alloc(stream: Stream<'_>, groups: usize, cols: usize) -> Result<Self, CudaError> {
         Ok(Self {
-            edges: DeviceBuffer::alloc(stream, EDGES * groups)?,
-            data: Buffer::alloc(stream, FIELDS * groups)?,
+            edges: DeviceBuffer::alloc(stream, 3 * cols * groups)?,
+            data: Buffer::alloc(stream, fields(cols) * groups)?,
         })
     }
 
     #[expect(
         clippy::indexing_slicing,
-        reason = "fixed-size group chunks checked by as_chunks, and k < K"
+        reason = "chunks hold three boundary and four field columns per packed register, each id below K"
     )]
-    fn gather(&self, stream: Stream<'_>, groups: usize) -> Result<RegisterScan<Scalar>, CudaError> {
-        let mut edges = vec![0; groups * EDGES];
+    fn gather(
+        &self,
+        stream: Stream<'_>,
+        groups: usize,
+        columns: &[u32],
+    ) -> Result<RegisterScan<Scalar>, CudaError> {
+        let cols = columns.len();
+        let mut edges = vec![0; groups * 3 * cols];
         self.edges.copy_out(stream, 0, &mut edges)?;
-        let data = download(stream, &self.data, groups * FIELDS)?;
+        let data = download(stream, &self.data, groups * fields(cols))?;
         let mut rows = Vec::with_capacity(2);
-        for (edge, fields) in edges
-            .as_chunks::<EDGES>()
-            .0
-            .iter()
-            .zip(data.as_chunks::<FIELDS>().0)
+        for (edge, row) in edges
+            .chunks_exact(3 * cols)
+            .zip(data.chunks_exact(fields(cols)))
         {
-            let registers = (0..K)
-                .map(|k| {
-                    (edge[k] != 0).then(|| BoundRegister {
-                        value: fields[k],
-                        rs1: fields[k + K],
-                        rs2: fields[k + 2 * K],
-                        wa: fields[k + 3 * K],
-                        before: edge[k + K],
-                        after: edge[k + 2 * K],
-                    })
-                })
-                .collect();
+            let mut registers: Vec<_> = (0..K).map(|_| None).collect();
+            for (k, &id) in columns.iter().enumerate() {
+                if edge[k] != 0 {
+                    registers[id as usize] = Some(BoundRegister {
+                        value: row[k],
+                        rs1: row[k + cols],
+                        rs2: row[k + 2 * cols],
+                        wa: row[k + 3 * cols],
+                        before: edge[k + cols],
+                        after: edge[k + 2 * cols],
+                    });
+                }
+            }
             rows.push(RegisterGroup {
                 registers,
-                inc: fields[4 * K],
+                inc: row[4 * cols],
             });
         }
         rows.resize_with(2, || RegisterGroup {
@@ -239,6 +263,7 @@ impl Tables {
 }
 
 struct State {
+    columns: Vec<u32>,
     data: Tables,
     spare: Tables,
     masks: DeviceBuffer<u32>,
@@ -282,12 +307,14 @@ impl RegWorker {
             RegRequest::Start { plan, local, gamma } => {
                 let live = rows.len() / size_of::<JoltTraceRow>();
                 let groups = live.div_ceil(TILE);
-                let mut masks = DeviceBuffer::alloc(stream, groups * EDGES)?;
+                let mut masks = DeviceBuffer::alloc(stream, K + groups * EDGES)?;
+                let mut bits = [0u32; K / TILE];
                 let mut dest = DeviceBuffer::alloc(stream, live)?;
                 if live != 0 {
                     let n = dimension(live)?;
-                    // SAFETY: every warp owns three masks per register and
-                    // stores only the live lanes' destination bytes.
+                    masks.copy_in(stream, 0, &bits)?;
+                    // SAFETY: one zeroed union bitmap, then three masks per
+                    // register per warp and a destination byte per live row.
                     unsafe {
                         self.kernels.reg_masks.launch(
                             stream,
@@ -298,12 +325,16 @@ impl RegWorker {
                             &mut dest,
                         )?;
                     }
+                    masks.copy_out(stream, 0, &mut bits)?;
                 }
                 let mut indices = vec![0; live];
                 dest.copy_out(stream, 0, &mut indices)?;
+                let columns = packed_columns(bits);
+                masks.copy_in(stream, 0, &columns)?;
                 let state = State {
-                    data: Tables::alloc(stream, groups)?,
-                    spare: Tables::alloc(stream, groups.div_ceil(2))?,
+                    data: Tables::alloc(stream, groups, columns.len())?,
+                    spare: Tables::alloc(stream, groups.div_ceil(2), columns.len())?,
+                    columns,
                     masks,
                     low: Buffer::alloc(stream, 2 * TILE)?,
                     groups,
@@ -352,7 +383,7 @@ impl State {
         let eq = self.scratch.next(pairs, bind.is_some())?;
         if live == 0 {
             return if pairs == 1 {
-                self.data.gather(stream, 0)
+                self.data.gather(stream, 0, &self.columns)
             } else {
                 Ok(RegisterScan::Endpoints([Scalar::zero(); 3]))
             };
@@ -383,8 +414,9 @@ impl State {
         let blocks;
         if width < TILE {
             blocks = n.div_ceil(THREADS);
-            // SAFETY: both factor buffers fit the largest prefix, three
-            // fields per two live rows. Each pair fits the checked eq level.
+            // SAFETY: even the smallest spare (one 32-column row per
+            // two tiles) fits the 96 triple entries per 64 live rows.
+            // Each pair fits the checked eq level.
             unsafe {
                 kernels.reg_prefix.launch(
                     stream,
@@ -408,14 +440,16 @@ impl State {
             }
             std::mem::swap(&mut self.data, &mut self.spare);
         } else {
+            let threads = dimension(self.columns.len())?;
             if width == TILE {
                 // Five prefix binds left the larger destination in spare.
                 std::mem::swap(&mut self.data, &mut self.spare);
-                // SAFETY: each physical tile owns one complete K-column row.
+                // SAFETY: packed_columns maps every lane to an id below K;
+                // tables and blocks use the same whole-warp column count.
                 unsafe {
                     kernels.reg_materialize.launch(
                         stream,
-                        Grid::new(dimension(self.groups)?, THREADS),
+                        Grid::new(dimension(self.groups)?, threads),
                         rows,
                         n,
                         &self.masks,
@@ -431,7 +465,7 @@ impl State {
                 unsafe {
                     kernels.reg_bind.launch(
                         stream,
-                        Grid::new(dimension(next)?, THREADS),
+                        Grid::new(dimension(next)?, threads),
                         dimension(self.groups)?,
                         &self.data.edges,
                         &self.data.data,
@@ -444,7 +478,7 @@ impl State {
                 self.groups = next;
             }
             if pairs == 1 {
-                return self.data.gather(stream, self.groups);
+                return self.data.gather(stream, self.groups, &self.columns);
             }
             blocks = dimension(self.groups.div_ceil(2))?;
             // SAFETY: groups counts only cycles before the implicit tail.
@@ -452,7 +486,7 @@ impl State {
             unsafe {
                 kernels.reg_samples.launch(
                     stream,
-                    Grid::new(blocks, THREADS),
+                    Grid::new(blocks, threads),
                     dimension(self.groups)?,
                     &self.data.edges,
                     &self.data.data,

@@ -5,11 +5,13 @@
 
 namespace reg {
 using Row = jolt::TraceRow;
-constexpr unsigned K = 128, STRIDE = 4*K + 1, ALL = 0xffffffffu;
+constexpr unsigned K = 128, ALL = 0xffffffffu;
 
 __device__ unsigned thread() { return blockIdx.x * blockDim.x + threadIdx.x; }
+__device__ unsigned stride() { return 4*blockDim.x + 1; }
 
-// The launch uses 128 threads. Each warp owns its bitmaps without atomics.
+// The first K words initially hold the union of touched registers. The
+// host replaces it with the packed column-to-register map for materialize.
 __device__ void masks(const uint8_t *bytes, unsigned live, unsigned *out, uint8_t *rd) {
     __shared__ unsigned bits[4][3*K];
     const unsigned t = thread(), lane = t % 32;
@@ -33,7 +35,12 @@ __device__ void masks(const uint8_t *bytes, unsigned live, unsigned *out, uint8_
         if (id < K && __ffs(same) == lane + 1) tile[s*K + id] = same;
     }
     __syncwarp();
-    for (unsigned k = lane; k < 3*K; k += 32) out[uint64_t(t / 32)*3*K + k] = tile[k];
+#pragma unroll
+    for (unsigned k = lane; k < K; k += 32) {
+        unsigned used = __ballot_sync(ALL, tile[k] | tile[k+K] | tile[k+2*K]);
+        if (!lane && used) atomicOr(out + k/32, used);
+    }
+    for (unsigned k = lane; k < 3*K; k += 32) out[K + uint64_t(t / 32)*3*K + k] = tile[k];
     if (t < live) rd[t] = invalid ? K : uint8_t(ids[2]);
 }
 
@@ -86,7 +93,7 @@ __device__ void prefix(const uint8_t *bytes, unsigned live, const unsigned *mask
     unsigned hot = __ballot_sync(ALL, rd < K);
     F leading{};
     if (rd < K && rows[t].rd_pre_value() != rows[t].rd_write_value()) {
-        const auto *tile = masks + uint64_t(t / 32)*3*K + rd;
+        const auto *tile = masks + K + uint64_t(t / 32)*3*K + rd;
         F a = difference(tile[0] >> start, width, low);
         F b = difference(tile[K] >> start, width, low);
         F c = difference(tile[2*K] >> start, width, low);
@@ -137,21 +144,22 @@ __device__ void materialize(const uint8_t *bytes, unsigned live, const unsigned 
                             const F *low, uint64_t *edges, F *data) {
     const unsigned g = blockIdx.x, k = threadIdx.x;
     const auto *rows = reinterpret_cast<const Row *>(bytes) + 32*g;
-    const auto *tile = masks + uint64_t(g)*3*K + k;
+    const auto *tile = masks + K + uint64_t(g)*3*K + masks[k];
     unsigned a = tile[0], b = tile[K], d = tile[2*K], any = a | b | d;
-    auto *edge = edges + uint64_t(g)*3*K + k;
-    auto *out = data + uint64_t(g)*STRIDE;
+    const unsigned cols = blockDim.x;
+    auto *edge = edges + uint64_t(g)*3*cols + k;
+    auto *out = data + uint64_t(g)*stride();
     if (k < 32) {
         F inc{};
         if (32*g+k < live && rows[k].rd_index() < K) inc = delta(low[k], rows[k]);
         inc = jolt::warp_sum(inc);
-        if (k == 0) out[4*K] = inc;
+        if (k == 0) out[4*cols] = inc;
     }
     edge[0] = any;
     if (!any) {
         if (live <= 64) {
-            edge[K] = edge[2*K] = 0;
-            for (unsigned j = 0; j < 4; ++j) out[j*K+k] = F{};
+            edge[cols] = edge[2*cols] = 0;
+            for (unsigned j = 0; j < 4; ++j) out[j*cols+k] = F{};
         }
         return;
     }
@@ -159,15 +167,15 @@ __device__ void materialize(const uint8_t *bytes, unsigned live, const unsigned 
     const Row &row = rows[first];
     uint64_t before = (a >> first) & 1 ? row.rs1_value() :
                       (b >> first) & 1 ? row.rs2_value() : row.rd_pre_value();
-    edge[K] = before;
-    edge[2*K] = d ? rows[31-__clz(d)].rd_write_value() : before;
+    edge[cols] = before;
+    edge[2*cols] = d ? rows[31-__clz(d)].rd_write_value() : before;
     F val = F::from_u64(before);
     for (unsigned bits = d; bits; bits &= bits - 1) {
         unsigned j = __ffs(bits) - 1;
         val = val + delta(low[32+j], rows[j]);
     }
-    out[k] = val; out[K+k] = select(a, low);
-    out[2*K+k] = select(b, low); out[3*K+k] = select(d, low);
+    out[k] = val; out[cols+k] = select(a, low);
+    out[2*cols+k] = select(b, low); out[3*cols+k] = select(d, low);
 }
 
 template<class F>
@@ -177,18 +185,18 @@ struct Pair {
     bool active;
 
     __device__ Pair(unsigned groups, const uint64_t *edges, const F *data) {
-        const unsigned g = 2*blockIdx.x, k = threadIdx.x;
-        const auto *p = edges + uint64_t(g)*3*K + k;
-        const F *v = data + uint64_t(g)*STRIDE + k;
-        const bool left = p[0], right = g+1 < groups && p[3*K];
+        const unsigned g = 2*blockIdx.x, k = threadIdx.x, cols = blockDim.x;
+        const auto *p = edges + uint64_t(g)*3*cols + k;
+        const F *v = data + uint64_t(g)*stride() + k;
+        const bool left = p[0], right = g+1 < groups && p[3*cols];
         active = left || right;
         if (!active) return;
-        first = left ? p[K] : p[4*K];
-        last = right ? p[5*K] : p[2*K];
+        first = left ? p[cols] : p[4*cols];
+        last = right ? p[5*cols] : p[2*cols];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            if (left) a[j] = v[j*K];
-            if (right) b[j] = v[STRIDE+j*K];
+            if (left) a[j] = v[j*cols];
+            if (right) b[j] = v[stride()+j*cols];
         }
         if (!left) a[0] = F::from_u64(first);
         if (!right) b[0] = F::from_u64(last);
@@ -198,37 +206,37 @@ struct Pair {
 template<class F>
 __device__ void bind(unsigned groups, const uint64_t *edges, const F *data, F r,
                      uint64_t *dst_edges, F *dst) {
-    const unsigned g = blockIdx.x, k = threadIdx.x;
+    const unsigned g = blockIdx.x, k = threadIdx.x, cols = blockDim.x;
     const Pair<F> p(groups, edges, data);
-    auto *edge = dst_edges + uint64_t(g)*3*K + k;
-    auto *out = dst + uint64_t(g)*STRIDE;
+    auto *edge = dst_edges + uint64_t(g)*3*cols + k;
+    auto *out = dst + uint64_t(g)*stride();
     edge[0] = p.active;
     if (p.active) {
-        edge[K] = p.first; edge[2*K] = p.last;
+        edge[cols] = p.first; edge[2*cols] = p.last;
 #pragma unroll
         for (unsigned j = 0; j < 4; ++j)
-            out[j*K+k] = p.a[j] + r*(p.b[j] - p.a[j]);
+            out[j*cols+k] = p.a[j] + r*(p.b[j] - p.a[j]);
     }
     if (!p.active && groups <= 4) {
-        edge[K] = edge[2*K] = 0;
-        for (unsigned j = 0; j < 4; ++j) out[j*K+k] = F{};
+        edge[cols] = edge[2*cols] = 0;
+        for (unsigned j = 0; j < 4; ++j) out[j*cols+k] = F{};
     }
     if (k == 0) {
-        const auto *v = data + 2ull*g*STRIDE + 4*K;
-        F right = 2*g+1 < groups ? v[STRIDE] : F{};
-        out[4*K] = v[0] + r*(right-v[0]);
+        const auto *v = data + 2ull*g*stride() + 4*cols;
+        F right = 2*g+1 < groups ? v[stride()] : F{};
+        out[4*cols] = v[0] + r*(right-v[0]);
     }
 }
 
 template<class F>
 __device__ void samples(unsigned groups, const uint64_t *edges, const F *data,
                         F gamma, F gamma_sq, jolt::RoundEq<F> eq, F *partials) {
-    const unsigned g = blockIdx.x;
+    const unsigned g = blockIdx.x, cols = blockDim.x;
     const Pair<F> p(groups, edges, data);
     F q0{}, qinf{}, q1{};
     if (p.active) {
-        const auto *inc = data + 2ull*g*STRIDE + 4*K;
-        F v = inc[0], w = 2*g+1 < groups ? inc[STRIDE] : F{};
+        const auto *inc = data + 2ull*g*stride() + 4*cols;
+        F v = inc[0], w = 2*g+1 < groups ? inc[stride()] : F{};
         F a = p.a[3] + gamma*p.a[1] + gamma_sq*p.a[2];
         F b = p.b[3] + gamma*p.b[1] + gamma_sq*p.b[2];
         q0 = a*p.a[0] + p.a[3]*v;
