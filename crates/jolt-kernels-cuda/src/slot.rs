@@ -96,16 +96,6 @@ impl PlanContext {
         self.trace_with(|_| scratch_bytes)
     }
 
-    pub(crate) fn worker_zero(self, scratch_bytes: usize) -> Result<Plan, Decline> {
-        self.plan(TraceUse::AddressOnly, |worker| {
-            if worker == 0 {
-                scratch_bytes
-            } else {
-                0
-            }
-        })
-    }
-
     pub(crate) fn trace_with(
         self,
         scratch_bytes: impl Fn(usize) -> usize,
@@ -113,7 +103,7 @@ impl PlanContext {
         self.plan(TraceUse::Rows, scratch_bytes)
     }
 
-    fn plan(
+    pub(crate) fn plan(
         self,
         trace: TraceUse,
         scratch_bytes: impl Fn(usize) -> usize,

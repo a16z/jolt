@@ -1,5 +1,6 @@
 use jolt_cuda::{AbiType, CudaError, Violation};
 
+use crate::claim_reduction::Reduction;
 use crate::slot::{Decline, Plan, PlanContext};
 use crate::Scalar;
 
@@ -37,6 +38,23 @@ impl PrefixFold {
 }
 
 impl PlanContext {
+    // The joint fold bounds the instruction-only path when product declined.
+    pub(crate) fn stage2_fold_fields(&self) -> usize {
+        if self.rows.cycles() / self.workers < MIN_CYCLES {
+            return 0;
+        }
+        let instruction = Reduction::Instruction.fold_plan(self.rows.cycles().ilog2() as usize);
+        let fold = if cfg!(feature = "field-inline") {
+            instruction
+        } else {
+            PrefixFold {
+                columns: 10,
+                ..instruction
+            }
+        };
+        fold.fields(self, 0)
+    }
+
     pub(crate) fn prefix(
         self,
         log_t: usize,
