@@ -113,9 +113,12 @@ impl Worker {
         let mut buffer = DeviceBuffer::alloc(stream, bytes)?;
         const STAGE_BYTES: usize = 4 << 20;
         if let Some(stage) = NonZeroUsize::new(bytes.min(STAGE_BYTES)) {
-            let mut staging = match self.staging.take() {
-                Some(staging) => staging,
-                None => Staging::new(context, stage)?,
+            // Only a full-sized staging is kept, so the one a small upload
+            // allocates cannot throttle later uploads. A kept one serves
+            // uploads of every size.
+            let (mut staging, keep) = match self.staging.take() {
+                Some(staging) => (staging, true),
+                None => (Staging::new(context, stage)?, stage.get() == STAGE_BYTES),
             };
             let mut copied = Ok(0);
             let count = range.len();
@@ -142,9 +145,7 @@ impl Worker {
                     violation: Violation::LengthMismatch { from, to: bytes },
                 });
             }
-            // Each worker handles one request at a time. Only cache full-sized
-            // halves so a small first proof cannot throttle later uploads.
-            if stage.get() == STAGE_BYTES {
+            if keep {
                 self.staging = Some(staging);
             }
         }

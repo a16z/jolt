@@ -68,17 +68,23 @@ Binding the process to the other socket gave 14.7 and 15.9 GB/s.
 
 ### Parallel staging and allocation
 
-Use write-combined pinned memory for the two 4 MiB upload buffers.
-Up to six threads fill disjoint ranges while the GPU reads the other
-buffer. Each CUDA worker retains up to 8 MiB of pinned memory for later
-proofs. The first upload still pays for allocation and thread creation.
-Freeing the buffers now happens at eviction or worker shutdown.
+Use write-combined pinned memory, on x86-64, for the two 4 MiB upload
+buffers. Up to six threads fill disjoint ranges while the GPU reads the
+other buffer. On x86-64 each issues a store fence after its range, so the
+bytes are in memory before the copy is enqueued. A CUDA worker keeps the
+first pair of 4 MiB buffers it allocates, 8 MiB of pinned memory, and
+reuses it for every later upload. An upload under 4 MiB on a worker that
+has kept none allocates and frees smaller buffers of its own, and from
+1 MiB a fill pool with them. The first upload of 4 MiB or more still pays
+for allocation and thread creation. Freeing the kept buffers now happens
+at worker shutdown.
 
-The table compares the unchanged B1 runtime at `a5c461dac` with this
-change in three paired, alternating runs per size. Each run started
-a fresh process on the same RTX 5090 and verified the proof. Upload
-time fell in all six pairs. The H2D column includes host staging,
-synchronization and both scans' weights. It overlaps the upload span.
+The table compares the unchanged B1 runtime at `a5c461dac` with the
+staging change at `28707dbd8`, before it issued store fences, in three
+paired, alternating runs per size. Each run started a fresh process on
+the same RTX 5090 and verified the proof. Upload time fell in all six
+pairs. The H2D column includes host staging, synchronization and both
+scans' weights. It overlaps the upload span.
 
 | Cycles | Upload, B1 → parallel | H2D, B1 → parallel | Prover, B1 → parallel |
 | --- | ---: | ---: | ---: |
@@ -185,5 +191,5 @@ time charged to readback.
   three processes with five samples per chunk size and a separate Nsight
   run. Binding controls CPU affinity. It does not verify page placement.
 - Each table reports independent medians. Components need not sum to the
-  total. These are diagnostic measurements on one host. No runtime
-  change or end-to-end speedup is claimed.
+  total. These are diagnostic measurements on one host. No end-to-end
+  speedup is claimed.

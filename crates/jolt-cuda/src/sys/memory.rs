@@ -20,7 +20,7 @@ use std::ffi::{c_uint, c_void};
 use std::marker::PhantomData;
 use std::mem::{align_of, size_of, MaybeUninit};
 use std::num::NonZeroUsize;
-use std::ops::{Deref, DerefMut};
+use std::ops::{Deref, DerefMut, RangeInclusive};
 use std::ptr::{self, NonNull};
 use std::slice;
 use std::sync::Arc;
@@ -37,6 +37,9 @@ use crate::error::{CudaError, Violation};
 const CU_MEMPOOL_ATTR_RELEASE_THRESHOLD: c_uint = 4;
 const CU_MEMHOSTALLOC_WRITECOMBINED: c_uint = 0x04;
 const PARALLEL_FILL_BYTES: usize = 1 << 20;
+/// The sizes a staging's fill pool can have. A process whose available
+/// parallelism is below the range fills on the calling thread.
+const FILL_THREADS: RangeInclusive<usize> = 4..=6;
 
 /// A device's memory pool, borrowed from the driver. A device's default
 /// pool lives as long as the process; a pool the process selects for a
@@ -325,7 +328,7 @@ impl RawStream {
                     half,
                     chunk,
                     base.wrapping_add(start as CUdeviceptr),
-                    staging.fillers.as_ref(),
+                    &staging.fillers,
                 )
             };
             if sent.is_err() {
@@ -349,7 +352,7 @@ impl RawStream {
         half: &mut PinnedMemory,
         chunk: &[u8],
         address: CUdeviceptr,
-        fillers: Option<&ThreadPool>,
+        fillers: &Fillers,
     ) -> Result<(), CudaError> {
         half.write(chunk, fillers)?;
         // Created before the copy is enqueued, so that creating it cannot fail
@@ -461,7 +464,7 @@ impl PinnedMemory {
 
     /// Copies `src` into the start of the memory, once the copies that may
     /// read it have completed.
-    fn write(&mut self, src: &[u8], fillers: Option<&ThreadPool>) -> Result<(), CudaError> {
+    fn write(&mut self, src: &[u8], fillers: &Fillers) -> Result<(), CudaError> {
         if src.len() > self.bytes.get() {
             return Err(CudaError::Contract {
                 operation: "write to pinned memory",
@@ -478,21 +481,7 @@ impl PinnedMemory {
         let dst = unsafe {
             slice::from_raw_parts_mut(self.pointer.as_ptr().cast::<MaybeUninit<u8>>(), src.len())
         };
-        if let Some(pool) = fillers.filter(|_| src.len() >= PARALLEL_FILL_BYTES) {
-            let stripe = src
-                .len()
-                .div_ceil(pool.current_num_threads())
-                .next_multiple_of(64);
-            pool.install(|| {
-                dst.par_chunks_mut(stripe)
-                    .zip_eq(src.par_chunks(stripe))
-                    .for_each(|(dst, src)| {
-                        let _ = dst.write_copy_of_slice(src);
-                    });
-            });
-        } else {
-            let _ = dst.write_copy_of_slice(src);
-        }
+        fillers.copy(src, dst);
         Ok(())
     }
 }
@@ -588,30 +577,82 @@ impl<T: Pod> DerefMut for PinnedBuffer<T> {
 pub(crate) struct RawStaging {
     halves: [PinnedMemory; 2],
     stage: NonZeroUsize,
-    fillers: Option<ThreadPool>,
+    fillers: Fillers,
 }
 
 impl RawStaging {
     pub(crate) fn new(context: &Arc<RawContext>, stage: NonZeroUsize) -> Result<Self, CudaError> {
-        // Only the GPU reads these halves. Keep CPU-readable PinnedBuffer cached.
-        let half = || PinnedMemory::new(context, stage, 1, CU_MEMHOSTALLOC_WRITECOMBINED);
-        // Prover Rayon workers may all be waiting on this gang. Use a bounded
-        // private pool and fall back to the calling thread on small hosts.
-        let fillers = (stage.get() >= PARALLEL_FILL_BYTES)
-            .then(thread::available_parallelism)
-            .and_then(Result::ok)
-            .filter(|n| n.get() >= 4)
-            .and_then(|n| {
-                ThreadPoolBuilder::new()
-                    .num_threads(n.get().min(6))
-                    .build()
-                    .ok()
-            });
+        // Only the device reads these halves, and `Fillers::copy`, their one
+        // writer, fences what each thread stores, so they are write-combined
+        // where that fence exists, on x86-64. `PinnedBuffer` stays ordinary
+        // memory: the host reads it and writes it without a fence.
+        let flags = if cfg!(target_arch = "x86_64") {
+            CU_MEMHOSTALLOC_WRITECOMBINED
+        } else {
+            0
+        };
+        let half = || PinnedMemory::new(context, stage, 1, flags);
         Ok(Self {
             halves: [half()?, half()?],
             stage,
-            fillers,
+            fillers: Fillers::new(stage),
         })
+    }
+}
+
+/// The threads that fill a staging's halves: a private pool, or the calling
+/// thread alone.
+struct Fillers(Option<ThreadPool>);
+
+impl Fillers {
+    fn new(stage: NonZeroUsize) -> Self {
+        // Prover Rayon workers may all be waiting on this gang. Use a bounded
+        // private pool and fall back to the calling thread on small hosts.
+        let pool = (stage.get() >= PARALLEL_FILL_BYTES)
+            .then(thread::available_parallelism)
+            .and_then(Result::ok)
+            .filter(|n| n.get() >= *FILL_THREADS.start())
+            .and_then(|n| {
+                ThreadPoolBuilder::new()
+                    .num_threads(n.get().min(*FILL_THREADS.end()))
+                    .build()
+                    .ok()
+            });
+        Self(pool)
+    }
+
+    /// Copies `src` over `dst`, which has the same length. From
+    /// [`PARALLEL_FILL_BYTES`] up, the pool copies it in as many stripes as
+    /// it has threads. Below that, or without a pool, the calling thread
+    /// copies it. On x86-64 every thread that stored bytes has fenced them
+    /// when this returns.
+    fn copy(&self, src: &[u8], dst: &mut [MaybeUninit<u8>]) {
+        let fill = |(dst, src): (&mut [MaybeUninit<u8>], &[u8])| {
+            let _ = dst.write_copy_of_slice(src);
+            // A processor may hold stores to write-combined memory in its
+            // write-combining buffers, which a device's read of the memory
+            // does not see. A fence drains only the buffers of the processor
+            // that executes it, so each thread fences after its own stores.
+            #[cfg(target_arch = "x86_64")]
+            {
+                // SAFETY: `sfence` needs SSE, which every x86-64 processor has.
+                unsafe { std::arch::x86_64::_mm_sfence() };
+            }
+        };
+        match self.0.as_ref().filter(|_| src.len() >= PARALLEL_FILL_BYTES) {
+            Some(pool) => {
+                let stripe = src
+                    .len()
+                    .div_ceil(pool.current_num_threads())
+                    .next_multiple_of(64);
+                pool.install(|| {
+                    dst.par_chunks_mut(stripe)
+                        .zip_eq(src.par_chunks(stripe))
+                        .for_each(fill);
+                });
+            }
+            None => fill((dst, src)),
+        }
     }
 }
 
@@ -624,4 +665,38 @@ pub(crate) fn byte_len<T>(operation: &'static str, len: usize) -> Result<usize, 
             element_bytes: size_of::<T>(),
         },
     })
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "tests build their own pools")]
+mod tests {
+    use super::*;
+
+    /// Each pool size `Fillers::new` can build, below the threshold and at
+    /// lengths from it up whose stripes divide the length exactly (at four
+    /// threads), leave a short last stripe, or end off a multiple of 64 bytes.
+    #[test]
+    fn fillers_copy_every_byte_at_each_pool_size() {
+        for threads in FILL_THREADS {
+            let pool = ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let fillers = Fillers(Some(pool));
+            for len in [
+                PARALLEL_FILL_BYTES - 1,
+                PARALLEL_FILL_BYTES,
+                PARALLEL_FILL_BYTES + 3,
+            ] {
+                let src: Vec<u8> = (0..len as u64)
+                    .map(|index| (index.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as u8)
+                    .collect();
+                let mut dst: Vec<_> = src.iter().map(|byte| MaybeUninit::new(!byte)).collect();
+                fillers.copy(&src, &mut dst);
+                // SAFETY: every byte was initialized when `dst` was built.
+                let copied = unsafe { dst.assume_init_ref() };
+                assert!(copied == src, "{threads} threads, {len} bytes");
+            }
+        }
+    }
 }

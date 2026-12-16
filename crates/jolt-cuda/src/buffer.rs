@@ -258,10 +258,10 @@ impl<T> Drop for DeviceBuffer<T> {
     }
 }
 
-/// Two write-combined, page-locked buffers used by [`DeviceBuffer::copy_in_staged`].
-/// Large stages can use a private pool of up to six CPU threads to fill a
-/// buffer. Dropping the staging waits for outstanding copies and leaks a
-/// half whose copies it cannot wait for.
+/// Two page-locked buffers used by [`DeviceBuffer::copy_in_staged`],
+/// write-combined on x86-64. Large stages can use a private pool of up to six
+/// CPU threads to fill a buffer. Dropping the staging waits for outstanding
+/// copies and leaks a half whose copies it cannot wait for.
 pub struct Staging {
     raw: RawStaging,
     context: Rc<ContextInner>,
