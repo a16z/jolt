@@ -202,7 +202,6 @@ pub(crate) fn combine<const N: usize>(shards: Vec<Vec<Scalar>>) -> Result<[Scala
     Ok(result)
 }
 
-#[cfg(not(feature = "field-inline"))]
 pub(crate) fn upload(stream: Stream<'_>, values: &[Scalar]) -> Result<Buffer, CudaError> {
     let bits = values
         .iter()

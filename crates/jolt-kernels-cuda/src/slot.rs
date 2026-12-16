@@ -86,6 +86,10 @@ pub(crate) struct Shard {
 
 impl PlanContext {
     pub fn trace(self, scratch_bytes: usize) -> Result<Plan, Decline> {
+        self.trace_with(|_| scratch_bytes)
+    }
+
+    fn trace_with(self, scratch_bytes: impl Fn(usize) -> usize) -> Result<Plan, Decline> {
         let shard = self.rows.cycles() / self.workers;
         let physical = self.rows.physical_cycles();
         let mut shards = Vec::with_capacity(self.workers);
@@ -94,7 +98,7 @@ impl PlanContext {
             let count = if self.resident { 0 } else { range.len() };
             let bytes = count
                 .checked_mul(size_of::<JoltTraceRow>())
-                .and_then(|n| n.checked_add(scratch_bytes))
+                .and_then(|n| n.checked_add(scratch_bytes(i)))
                 .ok_or(Decline::UnsupportedShape("per-worker allocation overflow"))?
                 as u64;
             shards.push(Shard { range, bytes });
@@ -193,6 +197,7 @@ pub(crate) trait DeviceKernel<R: ConcreteSumcheck<Scalar>> {
         runtime: &Arc<Runtime>,
         plan: Plan,
         session: &mut ProofSession,
+        witness: &dyn JoltWitnessPlane<Scalar>,
         inputs: ProverInputs<'_, Scalar, R>,
     ) -> Kernel<R>;
 }
@@ -218,7 +223,10 @@ impl<K: DeviceKernel<R>, R: ConcreteSumcheck<Scalar>> PrepareKernel<Scalar, R>
             .admit_trace(&self.runtime, session, witness, |cx| {
                 self.device.plan(cx, &inputs)
             })? {
-            TracePlan::Admitted(plan) => self.device.prepare(&self.runtime, plan, session, inputs),
+            TracePlan::Admitted(plan) => {
+                self.device
+                    .prepare(&self.runtime, plan, session, witness, inputs)
+            }
             TracePlan::Declined(_) => self.fallback.prepare(session, witness, inputs),
         }
     }
