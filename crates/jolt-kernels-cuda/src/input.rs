@@ -14,11 +14,13 @@ use jolt_riscv::JoltTraceRow;
 use jolt_verifier::stages::stage3::outputs::InstructionInput;
 
 use crate::abi::InputKernels;
+use crate::claim_reduction::Reduction;
 use crate::prefix::dimension;
 use crate::resident::{ResidentTrace, Runtime};
 use crate::rounds::{
     combine, download, round_error, Buffer, RoundPlan, RoundScratch, HOST_PAIRS, TERMS, THREADS,
 };
+use crate::shift::Shift;
 use crate::slot::{Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
@@ -53,7 +55,15 @@ impl DeviceKernel<Relation> for Input {
         }
         let tables = COLUMNS * (local / 2 + local / 4);
         let reduction = RoundScratch::fields(log_t, cx.workers);
-        cx.trace((tables + reduction) * size_of::<<Scalar as AbiType>::Device>())
+        // Stage 3 serializes scans, but both input buffers survive between
+        // rounds. At each fold the preceding round had one pair per high index.
+        let shift = Shift::fold_plan(log_t).fields(&cx, HOST_PAIRS);
+        let registers = Reduction::Registers
+            .fold_plan(log_t)
+            .fields(&cx, HOST_PAIRS);
+        let folds = shift.max(registers);
+        let fields = tables + reduction + folds;
+        cx.trace(fields * size_of::<<Scalar as AbiType>::Device>())
     }
 
     fn prepare(

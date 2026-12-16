@@ -82,7 +82,9 @@ Each builds its own Jolt CLI and guest because #1618 predates the
 `jolt.success` instruction. Both run the same serialized inputs for 1,111
 and 4,446 SHA-256 iterations.
 The script forces the baseline's two Jacobian operations inline to avoid
-the sm_120 ptxas miscompilation. It runs three interleaved repetitions at
+the sm_120 ptxas miscompilation. It also adds the same output-claim timing
+spans to #1618 so both revisions charge opening work to the member that
+performs it. It runs three interleaved repetitions at
 2^22 and 2^24 cycles and writes the traces, summaries and `report.md` under
 `benchmark-runs/cuda-campaign-*/`. Member times sum preparation, first-round
 polynomial construction, proof rounds, finalization and output claims.

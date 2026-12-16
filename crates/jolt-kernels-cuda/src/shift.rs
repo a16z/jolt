@@ -11,7 +11,7 @@ use jolt_verifier::stages::relations::ConcreteSumcheck;
 use jolt_verifier::stages::stage3::spartan_shift::SpartanShift;
 
 use crate::abi::ShiftKernels;
-use crate::prefix::{dimension, q_partials, THREADS};
+use crate::prefix::{dimension, q_partials, PrefixFold, THREADS};
 use crate::resident::{ResidentTrace, Runtime};
 use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
@@ -21,6 +21,15 @@ pub(crate) const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shift.
 pub(crate) struct Shift;
 type Relation = SpartanShift<Scalar>;
 
+impl Shift {
+    pub(crate) fn fold_plan(log_t: usize) -> PrefixFold {
+        PrefixFold {
+            suffix_vars: EqPlusOnePrefixSuffix::<Scalar>::suffix_vars(log_t),
+            columns: 5,
+        }
+    }
+}
+
 impl DeviceKernel<Relation> for Shift {
     fn plan(
         &self,
@@ -28,12 +37,7 @@ impl DeviceKernel<Relation> for Shift {
         inputs: &ProverInputs<'_, Scalar, Relation>,
     ) -> Result<Plan, Decline> {
         let log_t = inputs.relation.rounds();
-        cx.prefix(
-            log_t,
-            EqPlusOnePrefixSuffix::<Scalar>::suffix_vars(log_t),
-            4,
-            5,
-        )
+        cx.prefix(log_t, 4, Self::fold_plan(log_t))
     }
 
     fn prepare(
