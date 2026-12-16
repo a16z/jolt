@@ -1,0 +1,484 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use jolt_claims::protocols::jolt::geometry::dimensions::REGISTER_ADDRESS_BITS;
+use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Module, Stream, Violation};
+use jolt_field::Zero;
+use jolt_kernels::__device::{
+    BoundRegister, OptimizedRegistersReadWrite, RegisterGroup, RegisterScan, RegisterScanner,
+};
+use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
+use jolt_poly::EqPolynomial;
+use jolt_riscv::JoltTraceRow;
+use jolt_verifier::stages::stage4::registers_read_write_checking::RegistersReadWriteChecking;
+use jolt_witness::JoltWitnessPlane;
+
+use crate::abi::RegRwKernels;
+use crate::prefix::dimension;
+use crate::resident::{ResidentTrace, Runtime};
+use crate::rounds::{download, round_error, Buffer, RoundPlan, RoundScratch, TERMS, THREADS};
+use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::Scalar;
+
+pub(crate) struct RegRw;
+type Relation = RegistersReadWriteChecking<Scalar>;
+const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/reg_rw.fatbin"));
+const K: usize = 1 << REGISTER_ADDRESS_BITS;
+const TILE: usize = 32;
+const FIELDS: usize = 4 * K + 1;
+const EDGES: usize = 3 * K;
+const _: () = assert!(K == 128 && THREADS as usize == K);
+
+impl DeviceKernel<Relation> for RegRw {
+    fn plan(
+        &self,
+        cx: PlanContext,
+        inputs: &ProverInputs<'_, Scalar, Relation>,
+    ) -> Result<Plan, Decline> {
+        let cycles = cx.rows.cycles();
+        let log_t = inputs.relation.register_dimensions().log_t();
+        if !OptimizedRegistersReadWrite::supports_scan(inputs)
+            || log_t > 30
+            || cycles != 1usize << log_t
+        {
+            return Err(Decline::UnsupportedShape("register read-write geometry"));
+        }
+        let workers = cx.workers;
+        let local = cycles / workers;
+        if local < 2 * TILE || 1usize << (log_t / 2) < workers {
+            return Err(Decline::BelowMinimumSize);
+        }
+        let physical = cx.rows.physical_cycles();
+        cx.trace_with(|i| {
+            let live = physical.saturating_sub(i * local).min(local);
+            let tiles = live.div_ceil(TILE);
+            let groups = tiles + tiles.div_ceil(2);
+            let scratch = RoundScratch::fields(log_t, workers) + TERMS * tiles.div_ceil(2).max(1);
+            live + EDGES * (tiles * size_of::<u32>() + groups * size_of::<u64>())
+                + (scratch + 2 * TILE + FIELDS * groups) * size_of::<<Scalar as AbiType>::Device>()
+        })
+    }
+
+    fn prepare(
+        &self,
+        runtime: &Arc<Runtime>,
+        plan: Plan,
+        session: &mut ProofSession,
+        _witness: &dyn JoltWitnessPlane<Scalar>,
+        inputs: ProverInputs<'_, Scalar, Relation>,
+    ) -> Kernel<Relation> {
+        let gamma = inputs.challenges.gamma;
+        let physical = plan.rows.physical_cycles();
+        OptimizedRegistersReadWrite::with_scanner(session, inputs, |session, eq| {
+            let trace = ResidentTrace::acquire(runtime, session, plan)?;
+            let local = trace.cycles / trace.workers();
+            let plans = RoundPlan::through(eq, trace.workers(), 1).map_err(device_error)?;
+            let requests = plans
+                .into_iter()
+                .map(|plan| RegRequest::Start { plan, local, gamma });
+            let mut rd = Vec::with_capacity(physical);
+            for result in trace.reg_rw(requests).map_err(device_error)? {
+                let RegReply::Indices(indices) = result else {
+                    return Err(KernelError::InvariantViolation {
+                        reason: "missing register destinations",
+                    });
+                };
+                if indices
+                    .iter()
+                    .any(|&index| index != u8::MAX && index as usize >= K)
+                {
+                    return Err(KernelError::InvariantViolation {
+                        reason: "register index outside the proof domain",
+                    });
+                }
+                rd.extend(
+                    indices
+                        .into_iter()
+                        .map(|index| (index != u8::MAX).then_some(index)),
+                );
+            }
+            if rd.len() != physical {
+                return Err(KernelError::InvariantViolation {
+                    reason: "wrong register destination count",
+                });
+            }
+            Ok((CudaRegisterScanner(trace), rd))
+        })
+    }
+}
+
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+pub(crate) struct CudaRegisterScanner(Arc<ResidentTrace>);
+
+pub(crate) enum RegRequest {
+    Start {
+        plan: RoundPlan,
+        local: usize,
+        gamma: Scalar,
+    },
+    Round {
+        pairs: usize,
+        bind: Option<Scalar>,
+        low: Arc<[Scalar]>,
+    },
+}
+
+pub(crate) enum RegReply {
+    Indices(Vec<u8>),
+    Scan(RegisterScan<Scalar>),
+}
+
+impl RegisterScanner<Scalar> for CudaRegisterScanner {
+    fn scan(
+        &self,
+        challenges: &[Scalar],
+        pairs: usize,
+    ) -> Result<RegisterScan<Scalar>, SumcheckKernelError<Scalar>> {
+        let workers = self.0.workers();
+        let pairs = pairs / workers;
+        let low: Arc<[Scalar]> = if challenges.len() <= TILE.ilog2() as usize {
+            let point: Vec<_> = challenges.iter().rev().copied().collect();
+            let mut values = EqPolynomial::<Scalar>::evals(&point, None);
+            let n = values.len();
+            let mut sum = Scalar::zero();
+            values.resize(2 * n, Scalar::zero());
+            let (eq, tail) = values.split_at_mut(n);
+            for (&x, y) in eq.iter().zip(tail).rev() {
+                *y = sum;
+                sum += x;
+            }
+            values.into()
+        } else {
+            Arc::from([])
+        };
+        let requests = (0..workers).map(|_| RegRequest::Round {
+            pairs,
+            bind: challenges.last().copied(),
+            low: Arc::clone(&low),
+        });
+        let mut endpoints = [Scalar::zero(); TERMS];
+        let mut groups = Vec::new();
+        for reply in self.0.reg_rw(requests).map_err(round_error)? {
+            match reply {
+                RegReply::Scan(RegisterScan::Endpoints(terms)) if pairs > 1 => {
+                    for (sum, x) in endpoints.iter_mut().zip(terms) {
+                        *sum += x;
+                    }
+                }
+                RegReply::Scan(RegisterScan::Groups(rows)) if pairs == 1 => groups.extend(rows),
+                _ => {
+                    return Err(SumcheckKernelError::InvariantViolation {
+                        reason: "unexpected register worker reply",
+                    })
+                }
+            }
+        }
+        if pairs == 1 {
+            Ok(RegisterScan::Groups(groups))
+        } else {
+            Ok(RegisterScan::Endpoints(endpoints))
+        }
+    }
+}
+
+struct Tables {
+    edges: DeviceBuffer<u64>,
+    data: Buffer,
+}
+
+impl Tables {
+    fn alloc(stream: Stream<'_>, groups: usize) -> Result<Self, CudaError> {
+        Ok(Self {
+            edges: DeviceBuffer::alloc(stream, EDGES * groups)?,
+            data: Buffer::alloc(stream, FIELDS * groups)?,
+        })
+    }
+
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "fixed-size group chunks checked by as_chunks, and k < K"
+    )]
+    fn gather(&self, stream: Stream<'_>, groups: usize) -> Result<RegisterScan<Scalar>, CudaError> {
+        let mut edges = vec![0; groups * EDGES];
+        self.edges.copy_out(stream, 0, &mut edges)?;
+        let data = download(stream, &self.data, groups * FIELDS)?;
+        let mut rows = Vec::with_capacity(2);
+        for (edge, fields) in edges
+            .as_chunks::<EDGES>()
+            .0
+            .iter()
+            .zip(data.as_chunks::<FIELDS>().0)
+        {
+            let registers = (0..K)
+                .map(|k| {
+                    (edge[k] != 0).then(|| BoundRegister {
+                        value: fields[k],
+                        rs1: fields[k + K],
+                        rs2: fields[k + 2 * K],
+                        wa: fields[k + 3 * K],
+                        before: edge[k + K],
+                        after: edge[k + 2 * K],
+                    })
+                })
+                .collect();
+            rows.push(RegisterGroup {
+                registers,
+                inc: fields[4 * K],
+            });
+        }
+        rows.resize_with(2, || RegisterGroup {
+            registers: (0..K).map(|_| None).collect(),
+            inc: Scalar::zero(),
+        });
+        Ok(RegisterScan::Groups(rows))
+    }
+}
+
+struct State {
+    data: Tables,
+    spare: Tables,
+    masks: DeviceBuffer<u32>,
+    low: Buffer,
+    groups: usize,
+    width: usize,
+    gamma: Scalar,
+    scratch: RoundScratch,
+}
+
+pub(crate) struct RegWorker {
+    kernels: RegRwKernels<Scalar>,
+    states: HashMap<u64, State>,
+}
+
+impl RegWorker {
+    #[expect(unsafe_code, reason = "load embedded nvcc image")]
+    pub(crate) fn load(context: &Context) -> Result<Self, CudaError> {
+        // SAFETY: reg_rw.cu includes the generated RegRwKernels declarations.
+        let kernels = unsafe { Module::load(context, IMAGE)? };
+        Ok(Self {
+            kernels,
+            states: HashMap::new(),
+        })
+    }
+
+    pub(crate) fn release(&mut self, id: u64) {
+        let _ = self.states.remove(&id);
+    }
+
+    #[expect(unsafe_code, reason = "typed register index extraction")]
+    pub(crate) fn handle(
+        &mut self,
+        context: &Context,
+        id: u64,
+        rows: &DeviceBuffer<u8>,
+        request: RegRequest,
+    ) -> Result<RegReply, CudaError> {
+        let stream = context.stream(Lane::Compute);
+        let live = rows.len() / size_of::<JoltTraceRow>();
+        match request {
+            RegRequest::Start { plan, local, gamma } => {
+                let groups = live.div_ceil(TILE);
+                let mut masks = DeviceBuffer::alloc(stream, groups * EDGES)?;
+                let mut dest = DeviceBuffer::alloc(stream, live)?;
+                if live != 0 {
+                    let n = dimension(live)?;
+                    // SAFETY: every warp owns three masks per register and
+                    // stores only the live lanes' destination bytes.
+                    unsafe {
+                        self.kernels.reg_masks.launch(
+                            stream,
+                            Grid::new(n.div_ceil(THREADS), THREADS),
+                            rows,
+                            n,
+                            &mut masks,
+                            &mut dest,
+                        )?;
+                    }
+                }
+                let mut indices = vec![0; live];
+                dest.copy_out(stream, 0, &mut indices)?;
+                let state = State {
+                    data: Tables::alloc(stream, groups)?,
+                    spare: Tables::alloc(stream, groups.div_ceil(2))?,
+                    masks,
+                    low: Buffer::alloc(stream, 2 * TILE)?,
+                    groups,
+                    width: 1,
+                    gamma,
+                    scratch: RoundScratch::with_entries(
+                        stream,
+                        plan,
+                        local / 2,
+                        groups.div_ceil(2) * K,
+                    )?,
+                };
+                let _ = self.states.insert(id, state);
+                Ok(RegReply::Indices(indices))
+            }
+            RegRequest::Round { pairs, bind, low } => {
+                let state = self.states.get_mut(&id).ok_or(CudaError::Contract {
+                    operation: "register worker state",
+                    violation: Violation::MissingAllocation,
+                })?;
+                let scan = state.round(&self.kernels, stream, rows, live, pairs, bind, &low)?;
+                if pairs == 1 {
+                    self.release(id);
+                }
+                Ok(RegReply::Scan(scan))
+            }
+        }
+    }
+}
+
+impl State {
+    #[expect(
+        unsafe_code,
+        reason = "checked register tiles and disjoint typed bind destinations"
+    )]
+    fn round(
+        &mut self,
+        kernels: &RegRwKernels<Scalar>,
+        stream: Stream<'_>,
+        rows: &DeviceBuffer<u8>,
+        live: usize,
+        pairs: usize,
+        bind: Option<Scalar>,
+        low: &[Scalar],
+    ) -> Result<RegisterScan<Scalar>, CudaError> {
+        let eq = self.scratch.next(pairs, bind.is_some())?;
+        if live == 0 {
+            return if pairs == 1 {
+                self.data.gather(stream, 0)
+            } else {
+                Ok(RegisterScan::Endpoints([Scalar::zero(); 3]))
+            };
+        }
+        let n = dimension(live)?;
+        let width = self.width;
+        self.width *= 2;
+        if width <= TILE {
+            if low.len() != 2 * width {
+                return Err(CudaError::Contract {
+                    operation: "register window weights",
+                    violation: Violation::LengthMismatch {
+                        from: low.len(),
+                        to: 2 * width,
+                    },
+                });
+            }
+            let bits = low
+                .iter()
+                .copied()
+                .map(AbiType::to_device)
+                .collect::<Vec<_>>();
+            self.low.copy_in(stream, 0, &bits)?;
+        }
+        let scratch = &mut self.scratch;
+        let gamma = self.gamma;
+        let r = bind.unwrap_or_default();
+        let blocks;
+        if width < TILE {
+            blocks = n.div_ceil(THREADS);
+            // SAFETY: both factor buffers fit the largest prefix, three
+            // fields per two live rows. Each pair fits the checked eq level.
+            unsafe {
+                kernels.reg_prefix.launch(
+                    stream,
+                    Grid::new(blocks, THREADS),
+                    rows,
+                    n,
+                    &self.masks,
+                    dimension(width)?,
+                    &self.low,
+                    gamma,
+                    gamma * gamma,
+                    r,
+                    &self.data.data,
+                    &mut self.spare.data,
+                    &scratch.weights,
+                    eq.log_width,
+                    eq.inner,
+                    eq.outer,
+                    &mut scratch.partials,
+                )?;
+            }
+            std::mem::swap(&mut self.data, &mut self.spare);
+        } else {
+            if width == TILE {
+                // Five prefix binds left the larger destination in spare.
+                std::mem::swap(&mut self.data, &mut self.spare);
+                // SAFETY: each physical tile owns one complete K-column row.
+                unsafe {
+                    kernels.reg_materialize.launch(
+                        stream,
+                        Grid::new(dimension(self.groups)?, THREADS),
+                        rows,
+                        n,
+                        &self.masks,
+                        &self.low,
+                        &mut self.data.edges,
+                        &mut self.data.data,
+                    )?;
+                }
+            } else {
+                let next = self.groups.div_ceil(2);
+                // SAFETY: the spare fits ceil(groups/2), with the last
+                // odd group paired with an implicit inactive row.
+                unsafe {
+                    kernels.reg_bind.launch(
+                        stream,
+                        Grid::new(dimension(next)?, THREADS),
+                        dimension(self.groups)?,
+                        &self.data.edges,
+                        &self.data.data,
+                        r,
+                        &mut self.spare.edges,
+                        &mut self.spare.data,
+                    )?;
+                }
+                std::mem::swap(&mut self.data, &mut self.spare);
+                self.groups = next;
+            }
+            if pairs == 1 {
+                return self.data.gather(stream, self.groups);
+            }
+            blocks = dimension(self.groups.div_ceil(2))?;
+            // SAFETY: groups counts only cycles before the implicit tail.
+            // Its pairs fit both the checked level and the initial partials.
+            unsafe {
+                kernels.reg_samples.launch(
+                    stream,
+                    Grid::new(blocks, THREADS),
+                    dimension(self.groups)?,
+                    &self.data.edges,
+                    &self.data.data,
+                    gamma,
+                    gamma * gamma,
+                    &scratch.weights,
+                    eq.log_width,
+                    eq.inner,
+                    eq.outer,
+                    &mut scratch.partials,
+                )?;
+            }
+        }
+        // SAFETY: the preceding kernel emitted three rows of blocks partials.
+        unsafe {
+            kernels.reg_reduce.launch(
+                stream,
+                Grid::new(TERMS as u32, THREADS),
+                &scratch.partials,
+                blocks,
+                &mut scratch.out,
+            )?;
+        }
+        let values = download(stream, &scratch.out, TERMS)?;
+        let terms = values
+            .try_into()
+            .map_err(|_: Vec<Scalar>| CudaError::Contract {
+                operation: "register endpoints",
+                violation: Violation::MissingAllocation,
+            })?;
+        Ok(RegisterScan::Endpoints(terms))
+    }
+}

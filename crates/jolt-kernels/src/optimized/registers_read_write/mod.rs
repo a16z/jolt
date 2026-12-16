@@ -17,7 +17,7 @@ use crate::optimized::support::eq_round_error;
 use jolt_claims::protocols::jolt::geometry::dimensions::REGISTER_ADDRESS_BITS;
 use jolt_claims::protocols::jolt::{JoltDerivedId, ReadWriteDimensions, RegistersReadWritePublic};
 use jolt_field::{Accumulator, JoltField};
-use jolt_poly::{BindingOrder, GruenSplitEqPolynomial, UnivariatePoly};
+use jolt_poly::{BindingOrder, EqPolynomial, GruenSplitEqPolynomial, UnivariatePoly};
 use jolt_sumcheck::ProveRounds;
 use jolt_verifier::stages::relations::{
     ConcreteSumcheckChallenges, SumcheckInputClaims, SumcheckInputPoints, SumcheckOutputPoints,
@@ -28,11 +28,13 @@ use jolt_verifier::stages::stage4::registers_read_write_checking::{
 use jolt_witness::{JoltWitnessPlane, WitnessError};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
+use std::convert::Infallible;
 
 use super::read_write::ReadWriteOrder;
 use super::support::{pin_derived_term, GruenRoundMessage, RoundChallenges};
 use crate::{
-    KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
+    KernelError, MaybeAllocative, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel,
+    SumcheckKernelError,
 };
 
 pub(crate) mod address;
@@ -134,7 +136,7 @@ impl OptimizedRegistersReadWrite {
             session.park(SharedRdIndices::new(rd_indices, cycles));
         }
 
-        Ok(Box::new(ReadWriteKernel::new(
+        Ok(Box::new(ReadWriteKernel::<F>::new(
             CycleSource::Collected {
                 state,
                 rs1_indices,
@@ -170,9 +172,103 @@ fn read_write_order<F: JoltField>(
     Ok(order)
 }
 
+#[doc(hidden)]
+pub struct BoundRegister<F> {
+    pub before: u64,
+    pub after: u64,
+    pub value: F,
+    pub rs1: F,
+    pub rs2: F,
+    pub wa: F,
+}
+
+#[doc(hidden)]
+pub struct RegisterGroup<F> {
+    pub inc: F,
+    pub registers: Vec<Option<BoundRegister<F>>>,
+}
+
+#[doc(hidden)]
+pub enum RegisterScan<F> {
+    Endpoints([F; 3]),
+    Groups(Vec<RegisterGroup<F>>),
+}
+
+#[doc(hidden)]
+pub trait RegisterScanner<F: JoltField>: Send + MaybeAllocative + 'static {
+    /// Bind the last challenge and return q(0), its leading coefficient
+    /// and q(1), or hand over every remaining row in cycle order.
+    fn scan(
+        &self,
+        challenges: &[F],
+        pairs: usize,
+    ) -> Result<RegisterScan<F>, SumcheckKernelError<F>>;
+}
+
+impl<F: JoltField> RegisterScanner<F> for Infallible {
+    fn scan(&self, _: &[F], _: usize) -> Result<RegisterScan<F>, SumcheckKernelError<F>> {
+        match *self {}
+    }
+}
+
+impl OptimizedRegistersReadWrite {
+    #[doc(hidden)]
+    pub fn supports_scan<F: JoltField>(
+        inputs: &ProverInputs<'_, F, RegistersReadWriteChecking<F>>,
+    ) -> bool {
+        matches!(read_write_order(inputs), Ok(ReadWriteOrder::CycleFirst))
+    }
+
+    #[doc(hidden)]
+    pub fn with_scanner<F: JoltField, S: RegisterScanner<F>>(
+        session: &mut ProofSession,
+        inputs: ProverInputs<'_, F, RegistersReadWriteChecking<F>>,
+        prepare: impl FnOnce(
+            &mut ProofSession,
+            &GruenSplitEqPolynomial<F>,
+        ) -> Result<(S, Vec<Option<u8>>), KernelError<F>>,
+    ) -> Result<Box<dyn SumcheckKernel<F, Relation = RegistersReadWriteChecking<F>>>, KernelError<F>>
+    {
+        if read_write_order(&inputs)? != ReadWriteOrder::CycleFirst {
+            return Err(KernelError::Unsupported {
+                reason: "register scanner requires cycle-first binding",
+            });
+        }
+        let gruen =
+            GruenSplitEqPolynomial::new(&inputs.points.rd_write_value, BindingOrder::LowToHigh);
+        let (scanner, rd) = prepare(session, &gruen)?;
+        let cycles = gruen.remaining_rounds();
+        let domain = 1usize
+            .checked_shl(cycles as u32)
+            .ok_or(KernelError::InvariantViolation {
+                reason: "register cycle domain overflows",
+            })?;
+        if rd.len() > domain {
+            return Err(KernelError::InvariantViolation {
+                reason: "too many destination indices",
+            });
+        }
+        session.park(SharedRdIndices::new(rd, domain));
+        let cycle = CycleSource::Scanner {
+            scanner,
+            gamma: inputs.challenges.gamma,
+        };
+        Ok(Box::new(ReadWriteKernel::with_eq(cycle, &inputs, gruen)))
+    }
+}
+
 /// The cycle rounds' state beside what the operand openings read.
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-enum CycleSource<F: JoltField> {
+enum CycleSource<F: JoltField, S> {
+    Scanner {
+        scanner: S,
+        gamma: F,
+    },
+    Gathered {
+        state: CycleState<F>,
+        operands: Vec<[F; 2]>,
+        log_rows: usize,
+    },
     /// The trace's sparse entries, collected with its `rs1` and `rs2` index
     /// columns.
     Collected {
@@ -188,30 +284,39 @@ enum CycleSource<F: JoltField> {
 }
 
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-struct ReadWriteKernel<F: JoltField> {
+struct ReadWriteKernel<F: JoltField, S = Infallible> {
     #[cfg_attr(feature = "allocative", allocative(skip))]
     dimensions: ReadWriteDimensions,
-    cycle: CycleSource<F>,
+    cycle: CycleSource<F, S>,
     gruen: GruenSplitEqPolynomial<F>,
     address: RegisterAddressState<F>,
     challenges: RoundChallenges<F>,
 }
 
-impl<F: JoltField> ReadWriteKernel<F> {
+impl<F: JoltField, S: RegisterScanner<F>> ReadWriteKernel<F, S> {
     /// The cycle-first kernel over `cycle`, for inputs that passed
     /// [`read_write_order`].
     fn new(
-        cycle: CycleSource<F>,
+        cycle: CycleSource<F, S>,
         inputs: &ProverInputs<'_, F, RegistersReadWriteChecking<F>>,
+    ) -> Self {
+        Self::with_eq(
+            cycle,
+            inputs,
+            GruenSplitEqPolynomial::new(&inputs.points.rd_write_value, BindingOrder::LowToHigh),
+        )
+    }
+
+    fn with_eq(
+        cycle: CycleSource<F, S>,
+        inputs: &ProverInputs<'_, F, RegistersReadWriteChecking<F>>,
+        gruen: GruenSplitEqPolynomial<F>,
     ) -> Self {
         let dimensions = inputs.relation.register_dimensions();
         Self {
             dimensions,
             cycle,
-            gruen: GruenSplitEqPolynomial::new(
-                &inputs.points.rd_write_value,
-                BindingOrder::LowToHigh,
-            ),
+            gruen,
             address: RegisterAddressState::default(),
             challenges: RoundChallenges::new(dimensions.log_t() + dimensions.log_k()),
         }
@@ -225,32 +330,68 @@ impl<F: JoltField> ReadWriteKernel<F> {
         let e_in = self.gruen.e_in_current();
         let e_out = self.gruen.e_out_current();
         let r = self.challenges.as_slice();
+        if let CycleSource::Scanner { scanner, gamma } = &self.cycle {
+            let pairs = e_in.len() * e_out.len();
+            match scanner.scan(r, pairs)? {
+                RegisterScan::Endpoints([zero, leading, one]) => {
+                    return Ok(self
+                        .gruen
+                        .round()
+                        .ok_or_else(|| eq_round_error(round))?
+                        .checked_cubic(zero, leading, previous_claim, round, || one)?);
+                }
+                RegisterScan::Groups(groups) => {
+                    if groups.len() != pairs * 2
+                        || groups
+                            .iter()
+                            .any(|g| g.registers.len() != 1 << REGISTER_ADDRESS_BITS)
+                    {
+                        return Err(SumcheckKernelError::InvariantViolation {
+                            reason: "register handoff shape mismatch",
+                        });
+                    }
+                    let (state, operands) = CycleState::from_groups(groups, *gamma);
+                    self.cycle = CycleSource::Gathered {
+                        state,
+                        operands,
+                        log_rows: self.gruen.remaining_rounds(),
+                    };
+                }
+            }
+        }
         let quadratic = match &mut self.cycle {
-            CycleSource::Collected { state, .. } => state.quadratic(e_in, e_out),
+            CycleSource::Scanner { .. } => return Err(eq_round_error(round).into()),
+            CycleSource::Gathered { state, .. } | CycleSource::Collected { state, .. } => {
+                state.quadratic(e_in, e_out)
+            }
             CycleSource::Streamed { state, rows } => state.quadratic(rows, e_in, e_out, r)?,
         };
         // A failed streamed `q(1)` pass is held and returned, so its
         // placeholder zero never reaches a round message.
         let mut failure = None;
-        let message = self
-            .gruen
-            .round()
-            .ok_or_else(|| eq_round_error(round))?
-            .checked_cubic(
-                quadratic[0],
-                quadratic[1],
-                previous_claim,
-                round,
-                || match &self.cycle {
-                    CycleSource::Collected { state, .. } => state.q_at_one(e_in, e_out),
-                    CycleSource::Streamed { state, rows } => state
-                        .q_at_one(rows, e_in, e_out, r)
-                        .unwrap_or_else(|error| {
-                            failure = Some(error.into());
-                            F::zero()
-                        }),
-                },
-            );
+        let message =
+            self.gruen
+                .round()
+                .ok_or_else(|| eq_round_error(round))?
+                .checked_cubic(
+                    quadratic[0],
+                    quadratic[1],
+                    previous_claim,
+                    round,
+                    || match &self.cycle {
+                        CycleSource::Scanner { .. } => {
+                            unreachable!("scanner returned endpoints or handed over state")
+                        }
+                        CycleSource::Gathered { state, .. }
+                        | CycleSource::Collected { state, .. } => state.q_at_one(e_in, e_out),
+                        CycleSource::Streamed { state, rows } => state
+                            .q_at_one(rows, e_in, e_out, r)
+                            .unwrap_or_else(|error| {
+                                failure = Some(error.into());
+                                F::zero()
+                            }),
+                    },
+                );
         match failure {
             Some(error) => Err(error),
             None => Ok(message?),
@@ -266,7 +407,10 @@ impl<F: JoltField> ReadWriteKernel<F> {
                 .ok_or_else(|| eq_round_error(round))?
                 .bind(r);
             layout_transitioned = match &mut self.cycle {
-                CycleSource::Collected { state, .. } => state.bind(r),
+                CycleSource::Scanner { .. } => false,
+                CycleSource::Gathered { state, .. } | CycleSource::Collected { state, .. } => {
+                    state.bind(r)
+                }
                 CycleSource::Streamed { state, .. } => state.bind(r),
             };
         } else {
@@ -284,7 +428,10 @@ impl<F: JoltField> ReadWriteKernel<F> {
                 self.address.val,
                 self.address.inc_scalar,
             ) = match &mut self.cycle {
-                CycleSource::Collected { state, .. } => state.take_dense(k),
+                CycleSource::Scanner { .. } => return Err(eq_round_error(round).into()),
+                CycleSource::Gathered { state, .. } | CycleSource::Collected { state, .. } => {
+                    state.take_dense(k)
+                }
                 CycleSource::Streamed { state, .. } => state.take_dense(k)?,
             };
             self.address.eq_scalar = self.gruen.current_scalar();
@@ -318,6 +465,25 @@ impl<F: JoltField> ReadWriteKernel<F> {
             } => (rs1_indices, rs2_indices),
             CycleSource::Streamed { rows, .. } => {
                 return streaming::operand_claims(rows, r_address, r_cycle);
+            }
+            CycleSource::Scanner { .. } => {
+                unreachable!("the address rounds require gathered registers")
+            }
+            CycleSource::Gathered {
+                operands, log_rows, ..
+            } => {
+                let address = EqPolynomial::<F>::evals(r_address, None);
+                let cycles = EqPolynomial::<F>::evals(&r_cycle[..*log_rows], None);
+                let mut x = F::zero();
+                let mut y = F::zero();
+                for (row, weight) in operands.chunks_exact(address.len()).zip(cycles) {
+                    for (&[a, b], &w) in row.iter().zip(&address) {
+                        let factor = w * weight;
+                        x += factor * a;
+                        y += factor * b;
+                    }
+                }
+                return Ok((x, y));
             }
         };
         let eq = OperandEq::new(r_address, r_cycle);
@@ -359,7 +525,9 @@ impl<F: JoltField> ReadWriteKernel<F> {
     }
 }
 
-impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for ReadWriteKernel<F> {
+impl<F: JoltField, S: RegisterScanner<F>> ProveRounds<F, SumcheckKernelError<F>>
+    for ReadWriteKernel<F, S>
+{
     fn num_rounds(&self) -> usize {
         self.dimensions.read_write_rounds()
     }
@@ -370,6 +538,12 @@ impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for ReadWriteKernel<F>
         round: usize,
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
+        if round >= self.num_rounds()
+            || round != self.challenges.bound() + usize::from(bind.is_some())
+            || bind.is_some() != (round != 0)
+        {
+            return Err(eq_round_error(round).into());
+        }
         if let Some(challenge) = bind {
             self.bind(challenge)?;
         }
@@ -381,11 +555,14 @@ impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for ReadWriteKernel<F>
     }
 
     fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
+        if self.challenges.bound() + 1 != self.num_rounds() {
+            return Err(eq_round_error(self.challenges.bound()).into());
+        }
         self.bind(bind)
     }
 }
 
-impl<F: JoltField> SumcheckKernel<F> for ReadWriteKernel<F> {
+impl<F: JoltField, S: RegisterScanner<F>> SumcheckKernel<F> for ReadWriteKernel<F, S> {
     type Relation = RegistersReadWriteChecking<F>;
 
     fn output_claims(

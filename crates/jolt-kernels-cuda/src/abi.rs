@@ -185,3 +185,27 @@ kernels! {
         fn raf_reduce(words: u32, sums: DevicePtr<u64>, out: DevicePtrMut<F>);
     }
 }
+
+kernels! {
+    pub struct RegRwKernels<F: CudaField> {
+        /// One warp per 32 live rows. Write 3*K masks per warp and one
+        /// destination byte per live row, flagging invalid operand indices.
+        fn reg_masks(rows: DevicePtr<u8>, live: u32, masks: DevicePtrMut<u32>, rd: DevicePtrMut<u8>);
+        /// Cover live rows with whole warps. width is a power of two in
+        /// 1..=16. Read one triple per width rows if width > 1, write
+        /// one per 2*width rows. low holds width weights and suffix sums.
+        /// The split eq factors cover all pairs. Write 3 partials per block.
+        fn reg_prefix(rows: DevicePtr<u8>, live: u32, masks: DevicePtr<u32>, width: u32, low: DevicePtr<F>, gamma: F, gamma_sq: F, bind: F, src: DevicePtr<F>, dst: DevicePtrMut<F>, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, partials: DevicePtrMut<F>);
+        /// One K-thread block per group of 32 live rows. low holds 32
+        /// weights and 32 suffix sums. Each group has 3*K boundary words
+        /// and 4*K+1 fields, including one increment.
+        fn reg_materialize(rows: DevicePtr<u8>, live: u32, masks: DevicePtr<u32>, low: DevicePtr<F>, edges: DevicePtrMut<u64>, data: DevicePtrMut<F>);
+        /// Same group layout. Bind groups into ceil(groups/2) disjoint rows.
+        fn reg_bind(groups: u32, edges: DevicePtr<u64>, data: DevicePtr<F>, r: F, dst_edges: DevicePtrMut<u64>, dst: DevicePtrMut<F>);
+        /// One K-thread block per pair, or a single block when empty.
+        /// Split equality factors cover the pairs. Write 3 partials per block.
+        fn reg_samples(groups: u32, edges: DevicePtr<u64>, data: DevicePtr<F>, gamma: F, gamma_sq: F, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, partials: DevicePtrMut<F>);
+        /// One block of full warps per endpoint, reading blocks partials.
+        fn reg_reduce(partials: DevicePtr<F>, blocks: u32, out: DevicePtrMut<F>);
+    }
+}
