@@ -171,3 +171,33 @@ cycles (default `2,3`). Each shape record names its cut level, and the
 generator plans every record it is given. Run the offline generator outside the Cargo lock. To generate a separate
 bundle, copy the Clear `.aks` files into the output directory first and point
 `JOLT_AKITA_SCHEDULE_DIR` at the completed bundle.
+
+## Whiteout matrix report
+
+From the repository root, use the public shapes from the collector above to
+regenerate the direct report. It covers both cuts for K16 at trace lengths
+`2^20`, `2^22` and `2^24`, and K256 at `2^24`.
+
+```sh
+JOLT_ZK_SCHEDULE_CASES="${CARGO_TARGET_DIR:-target}/akita-zk-shapes.json" \
+JOLT_ZK_OFFLOAD_TAIL=0 cargo run --locked --release -p jolt-akita --features zk \
+  --example zk_matrix_report -- --json > crates/jolt-akita/schedules/zk-matrix-report.json
+```
+
+With the shapes, the example checks the full tail entry, including the ordered
+pad layout, against the packaged manifest. Without `JOLT_ZK_SCHEDULE_CASES`,
+it searches for pad counts that reproduce the tail digest. That search checks
+geometry only and can take longer. Both paths check the component totals for
+Groups 0 and 1 against Akita's witness layout. Set `JOLT_ZK_OFFLOAD_TAIL=1`
+and redirect to a different file to inspect the offloaded manifest.
+
+In the JSON, `k` is the one-hot chunk size and `cut_level` is the masked
+cut. The root has separate Z and Aux matrices. Each group's `source_digits`
+describe the commitment and `fold_digits` describe the root fold.
+Matrix sizes describe overlapping views of one setup stream. The pad
+reservation includes the full extra row, of which L uses only the blinding
+columns. The first-message slices reuse one matrix. Each compression level
+uses the widest chain's prefix across all three chains. Application counts
+cover forward prover maps for one successful attempt, with extra applications
+per retry shown separately. They exclude adjoints and clear PCS work after
+the completion root.

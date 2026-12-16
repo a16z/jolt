@@ -99,3 +99,7 @@ required-features = ["zk"]
 [[bin]]
 name = "gen_zk_schedules"
 required-features = ["zk"]
+
+[[example]]
+name = "zk_matrix_report"
+required-features = ["zk"]
