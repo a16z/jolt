@@ -67,7 +67,11 @@ pub fn main() {
     ];
 
     for v in &vectors {
-        for verify in [guest::mldsa_verify_software, guest::mldsa_verify_inlines] {
+        for verify in [
+            guest::mldsa_verify_software,
+            guest::mldsa_verify_plain,
+            guest::mldsa_verify_inlines,
+        ] {
             assert!(verify(v.level, &v.pk, PURE, &v.sig));
             for sig in v.malformed() {
                 assert!(!verify(v.level, &v.pk, PURE, &sig));
@@ -80,17 +84,23 @@ pub fn main() {
     for v in &vectors {
         info!("ML-DSA-{} software", v.level);
         let software = guest::analyze_mldsa_verify_software(v.level, &v.pk, PURE, &v.sig);
+        info!("ML-DSA-{} plain", v.level);
+        let plain = guest::analyze_mldsa_verify_plain(v.level, &v.pk, PURE, &v.sig);
         info!("ML-DSA-{} inlines", v.level);
         let inlines = guest::analyze_mldsa_verify_inlines(v.level, &v.pk, PURE, &v.sig);
-        rows.push((v.level, [software.trace_len(), inlines.trace_len()]));
+        rows.push((
+            v.level,
+            [software.trace_len(), plain.trace_len(), inlines.trace_len()],
+        ));
     }
-    println!("| Parameter set | No-inline cycles | Inline cycles | Saved | Speedup |");
+    println!(
+        "| Parameter set | RustCrypto cycles | Plain cycles | Inline cycles | Inline vs. plain |"
+    );
     println!("|---|---:|---:|---:|---:|");
-    for (level, [software, inline]) in rows {
+    for (level, [software, plain, inline]) in rows {
         println!(
-            "| ML-DSA-{level} | {software} | {inline} | {:.1}% | {:.2}x |",
-            100.0 * (1.0 - inline as f64 / software as f64),
-            software as f64 / inline as f64
+            "| ML-DSA-{level} | {software} | {plain} | {inline} | {:.2}x |",
+            plain as f64 / inline as f64
         );
     }
 

@@ -217,3 +217,79 @@ fn use_hint_matches_fips_algorithms_for_every_residue() {
         }
     }
 }
+
+/// A polynomial with coefficients drawn from `(-q, q)` when `signed`, else
+/// canonical.
+fn random_poly(rng: &mut StdRng, signed: bool) -> super::Poly {
+    let mut poly = super::ZERO;
+    for c in &mut poly.0 {
+        *c = if signed {
+            rng.gen_range(-Q + 1..Q)
+        } else {
+            rng.gen_range(0..Q)
+        };
+    }
+    poly
+}
+
+#[test]
+fn plain_shake_matches_rustcrypto() {
+    use super::{PlainShake, SoftShake, Squeeze, Xof};
+    fn check<const RATE: usize>(rng: &mut StdRng) {
+        for len in [0, 1, 7, 8, 9, RATE - 1, RATE, RATE + 1, 3 * RATE + 5] {
+            let data: Vec<u8> = (0..len).map(|_| rng.gen()).collect();
+            let split = if len == 0 { 0 } else { rng.gen_range(0..=len) };
+            let mut plain = PlainShake::<RATE>::default();
+            plain.absorb(&data[..split]);
+            plain.absorb(&data[split..]);
+            let mut soft = SoftShake::<RATE>::default();
+            soft.absorb(&data);
+            let (mut plain, mut soft) = (plain.finish(), soft.finish());
+            let lanes = plain.squeeze_lanes().to_vec();
+            assert_eq!(lanes, soft.squeeze_lanes(), "lanes, rate {RATE}, len {len}");
+            for out_len in [1, 13, RATE, 2 * RATE + 3] {
+                let mut a = vec![0; out_len];
+                let mut b = vec![0; out_len];
+                plain.squeeze(&mut a);
+                soft.squeeze(&mut b);
+                assert_eq!(a, b, "bytes, rate {RATE}, len {len}");
+            }
+        }
+    }
+    let mut rng = StdRng::seed_from_u64(1);
+    check::<168>(&mut rng);
+    check::<136>(&mut rng);
+}
+
+#[test]
+fn plain_arithmetic_matches_software() {
+    use super::{Backend, Plain, Software};
+    let mut rng = StdRng::seed_from_u64(2);
+    for _ in 0..50 {
+        let input = random_poly(&mut rng, true);
+        let (mut plain, mut soft) = (input, input);
+        Plain::ntt(&mut plain);
+        Software::ntt(&mut soft);
+        assert_eq!(plain.0, soft.0, "ntt");
+
+        let input = random_poly(&mut rng, false);
+        let (mut plain, mut soft) = (input, input);
+        Plain::inv_ntt(&mut plain);
+        Software::inv_ntt(&mut soft);
+        assert_eq!(plain.0, soft.0, "inv_ntt");
+
+        let products = rng.gen_range(1..=8);
+        let lhs: Vec<_> = (0..products)
+            .map(|_| random_poly(&mut rng, false))
+            .collect();
+        let rhs: Vec<_> = (0..products)
+            .map(|_| random_poly(&mut rng, false))
+            .collect();
+        let lhs: Vec<&super::Poly> = lhs.iter().collect();
+        let rhs: Vec<&super::Poly> = rhs.iter().collect();
+        let (mut plain, mut soft) = (super::ZERO, super::ZERO);
+        Plain::dot(&mut plain, &lhs, &rhs);
+        Software::dot(&mut soft, &lhs, &rhs);
+        assert_eq!(plain.0, soft.0, "dot");
+    }
+}

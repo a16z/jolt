@@ -1,11 +1,12 @@
 //! ML-DSA (FIPS 204) signature verification for all three parameter sets and
 //! every verification interface of the standard (ML-DSA.Verify with a context,
 //! HashML-DSA.Verify, ML-DSA.Verify_internal and external mu), written for the
-//! Jolt guest over two interchangeable backends: [`verify_software`]
-//! (RustCrypto SHAKE and a portable Montgomery NTT) and [`verify_inlines`]
-//! (SHAKE over the Keccak-f[1600] inline, plus the NTT256 and pointwise-dot
-//! inlines). Sampling, decoding and hints are shared, so the two cycle counts
-//! isolate what the inlines save.
+//! Jolt guest over three interchangeable backends: [`verify_software`]
+//! (RustCrypto SHAKE and a portable Montgomery NTT), [`verify_plain`] (no
+//! inlines, with SHAKE, the NTT and the dot product written for the guest)
+//! and [`verify_inlines`] (SHAKE over the Keccak-f[1600] inline, plus the
+//! NTT256 and pointwise-dot inlines). Sampling, decoding and hints are shared,
+//! so the cycle counts isolate what each backend saves.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -506,6 +507,308 @@ impl Backend for Software {
     }
 }
 
+/// Plain Rust written for the guest's costs, with no inlines: the SHAKE
+/// sponge of the Keccak inline crate over [`keccak_f1600_plain`], NTT layers
+/// that load and store two coefficients per doubleword, and a dot product
+/// over doublewords. It performs the same arithmetic as [`Software`] in the
+/// same order, so the two backends produce the same words.
+struct Plain;
+
+/// Keccak-f[1600] round constants.
+const KECCAK_RC: [u64; 24] = [
+    0x0000000000000001,
+    0x0000000000008082,
+    0x800000000000808a,
+    0x8000000080008000,
+    0x000000000000808b,
+    0x0000000080000001,
+    0x8000000080008081,
+    0x8000000000008009,
+    0x000000000000008a,
+    0x0000000000000088,
+    0x0000000080008009,
+    0x000000008000000a,
+    0x000000008000808b,
+    0x800000000000008b,
+    0x8000000000008089,
+    0x8000000000008003,
+    0x8000000000008002,
+    0x8000000000000080,
+    0x000000000000800a,
+    0x800000008000000a,
+    0x8000000080008081,
+    0x8000000000008080,
+    0x0000000080000001,
+    0x8000000080008008,
+];
+
+/// Keccak-f[1600] in plain Rust, with each round written out lane by lane so
+/// that the compiler keeps the lanes in registers and the rotation amounts
+/// are constants. `keccak` 0.2.2, which `sha3` and `shake` use here, runs
+/// each round as loops over lane indices instead.
+fn keccak_f1600_plain(state: &mut [u64; 25]) {
+    let mut a = *state;
+    for rc in KECCAK_RC {
+        let c0 = a[0] ^ a[5] ^ a[10] ^ a[15] ^ a[20];
+        let c1 = a[1] ^ a[6] ^ a[11] ^ a[16] ^ a[21];
+        let c2 = a[2] ^ a[7] ^ a[12] ^ a[17] ^ a[22];
+        let c3 = a[3] ^ a[8] ^ a[13] ^ a[18] ^ a[23];
+        let c4 = a[4] ^ a[9] ^ a[14] ^ a[19] ^ a[24];
+        let d0 = c4 ^ c1.rotate_left(1);
+        let d1 = c0 ^ c2.rotate_left(1);
+        let d2 = c1 ^ c3.rotate_left(1);
+        let d3 = c2 ^ c4.rotate_left(1);
+        let d4 = c3 ^ c0.rotate_left(1);
+        let b0 = a[0] ^ d0;
+        let b1 = (a[6] ^ d1).rotate_left(44);
+        let b2 = (a[12] ^ d2).rotate_left(43);
+        let b3 = (a[18] ^ d3).rotate_left(21);
+        let b4 = (a[24] ^ d4).rotate_left(14);
+        let b5 = (a[3] ^ d3).rotate_left(28);
+        let b6 = (a[9] ^ d4).rotate_left(20);
+        let b7 = (a[10] ^ d0).rotate_left(3);
+        let b8 = (a[16] ^ d1).rotate_left(45);
+        let b9 = (a[22] ^ d2).rotate_left(61);
+        let b10 = (a[1] ^ d1).rotate_left(1);
+        let b11 = (a[7] ^ d2).rotate_left(6);
+        let b12 = (a[13] ^ d3).rotate_left(25);
+        let b13 = (a[19] ^ d4).rotate_left(8);
+        let b14 = (a[20] ^ d0).rotate_left(18);
+        let b15 = (a[4] ^ d4).rotate_left(27);
+        let b16 = (a[5] ^ d0).rotate_left(36);
+        let b17 = (a[11] ^ d1).rotate_left(10);
+        let b18 = (a[17] ^ d2).rotate_left(15);
+        let b19 = (a[23] ^ d3).rotate_left(56);
+        let b20 = (a[2] ^ d2).rotate_left(62);
+        let b21 = (a[8] ^ d3).rotate_left(55);
+        let b22 = (a[14] ^ d4).rotate_left(39);
+        let b23 = (a[15] ^ d0).rotate_left(41);
+        let b24 = (a[21] ^ d1).rotate_left(2);
+        a[0] = b0 ^ (!b1 & b2);
+        a[1] = b1 ^ (!b2 & b3);
+        a[2] = b2 ^ (!b3 & b4);
+        a[3] = b3 ^ (!b4 & b0);
+        a[4] = b4 ^ (!b0 & b1);
+        a[5] = b5 ^ (!b6 & b7);
+        a[6] = b6 ^ (!b7 & b8);
+        a[7] = b7 ^ (!b8 & b9);
+        a[8] = b8 ^ (!b9 & b5);
+        a[9] = b9 ^ (!b5 & b6);
+        a[10] = b10 ^ (!b11 & b12);
+        a[11] = b11 ^ (!b12 & b13);
+        a[12] = b12 ^ (!b13 & b14);
+        a[13] = b13 ^ (!b14 & b10);
+        a[14] = b14 ^ (!b10 & b11);
+        a[15] = b15 ^ (!b16 & b17);
+        a[16] = b16 ^ (!b17 & b18);
+        a[17] = b17 ^ (!b18 & b19);
+        a[18] = b18 ^ (!b19 & b15);
+        a[19] = b19 ^ (!b15 & b16);
+        a[20] = b20 ^ (!b21 & b22);
+        a[21] = b21 ^ (!b22 & b23);
+        a[22] = b22 ^ (!b23 & b24);
+        a[23] = b23 ^ (!b24 & b20);
+        a[24] = b24 ^ (!b20 & b21);
+        a[0] ^= rc;
+    }
+    *state = a;
+}
+
+/// Absorbing SHAKE state over [`keccak_f1600_plain`], the sponge of
+/// `jolt_inlines_keccak256::Shake`.
+struct PlainShake<const RATE: usize> {
+    state: [u64; 25],
+    offset: usize,
+}
+
+/// Squeezing state returned by [`Xof::finish`] on a [`PlainShake`].
+struct PlainShakeReader<const RATE: usize> {
+    state: [u64; 25],
+    offset: usize,
+}
+
+impl<const RATE: usize> Default for PlainShake<RATE> {
+    fn default() -> Self {
+        const { assert!(RATE > 0 && RATE < 200 && RATE.is_multiple_of(8)) };
+        Self {
+            state: [0; 25],
+            offset: 0,
+        }
+    }
+}
+
+impl<const RATE: usize> Xof for PlainShake<RATE> {
+    type Reader = PlainShakeReader<RATE>;
+
+    fn absorb(&mut self, mut data: &[u8]) {
+        while !data.is_empty() {
+            let aligned = self.offset.is_multiple_of(8);
+            if let Some((lane, rest)) = data.split_first_chunk::<8>().filter(|_| aligned) {
+                self.state[self.offset / 8] ^= u64::from_le_bytes(*lane);
+                self.offset += 8;
+                data = rest;
+            } else if let Some((&byte, rest)) = data.split_first() {
+                self.state[self.offset / 8] ^= u64::from(byte) << (8 * (self.offset % 8));
+                self.offset += 1;
+                data = rest;
+            }
+            if self.offset == RATE {
+                keccak_f1600_plain(&mut self.state);
+                self.offset = 0;
+            }
+        }
+    }
+
+    fn finish(mut self) -> Self::Reader {
+        self.state[self.offset / 8] ^= 0x1f << (8 * (self.offset % 8));
+        self.state[(RATE - 1) / 8] ^= 0x80 << (8 * ((RATE - 1) % 8));
+        keccak_f1600_plain(&mut self.state);
+        PlainShakeReader {
+            state: self.state,
+            offset: 0,
+        }
+    }
+}
+
+impl<const RATE: usize> Squeeze for PlainShakeReader<RATE> {
+    fn squeeze(&mut self, mut out: &mut [u8]) {
+        while !out.is_empty() {
+            if self.offset == RATE {
+                keccak_f1600_plain(&mut self.state);
+                self.offset = 0;
+            }
+            let lane = self.state[self.offset / 8].to_le_bytes();
+            let start = self.offset % 8;
+            let count = (8 - start).min(RATE - self.offset).min(out.len());
+            let (head, rest) = out.split_at_mut(count);
+            head.copy_from_slice(&lane[start..start + count]);
+            self.offset += count;
+            out = rest;
+        }
+    }
+
+    fn squeeze_lanes(&mut self) -> &[u64] {
+        assert!(
+            self.offset == 0 || self.offset == RATE,
+            "squeeze_lanes requires a block boundary"
+        );
+        if self.offset == RATE {
+            keccak_f1600_plain(&mut self.state);
+        }
+        self.offset = RATE;
+        &self.state[..RATE / 8]
+    }
+}
+
+/// The low and high coefficients of a [`Poly::pairs`] word.
+fn halves(pair: u64) -> (i32, i32) {
+    (pair as i32, (pair >> 32) as i32)
+}
+
+fn mont_mul(zeta: i64, a: i32) -> i32 {
+    montgomery_reduce(zeta * i64::from(a))
+}
+
+impl Backend for Plain {
+    type Shake128 = PlainShake<168>;
+    type Shake256 = PlainShake<136>;
+
+    /// [`Software::ntt`] over pairs. Down to distance 2 a butterfly pair
+    /// spans two words; at distance 1 each word holds one butterfly, and the
+    /// final scaling runs in the same pass.
+    fn ntt(a: &mut Poly) {
+        let pairs = a.pairs_mut();
+        let mut k = 0;
+        // `len` counts coefficients, so a block of `2 * len` of them is
+        // `len` words.
+        let mut len = N / 2;
+        while len > 1 {
+            for block in pairs.chunks_exact_mut(len) {
+                k += 1;
+                let zeta = i64::from(TABLE.zetas[k]);
+                let (top, bottom) = block.split_at_mut(len / 2);
+                for (x, y) in top.iter_mut().zip(bottom) {
+                    let (x0, x1) = halves(*x);
+                    let (y0, y1) = halves(*y);
+                    let t0 = mont_mul(zeta, y0);
+                    let t1 = mont_mul(zeta, y1);
+                    *y = pair(x0 - t0, x1 - t1);
+                    *x = pair(x0 + t0, x1 + t1);
+                }
+            }
+            len >>= 1;
+        }
+        let scale = i64::from(TABLE.forward_scale);
+        for word in pairs.iter_mut() {
+            k += 1;
+            let (a0, a1) = halves(*word);
+            let t = mont_mul(i64::from(TABLE.zetas[k]), a1);
+            *word = pair(
+                caddq(mont_mul(scale, a0 + t)),
+                caddq(mont_mul(scale, a0 - t)),
+            );
+        }
+    }
+
+    /// [`Software::inv_ntt`] over pairs, with the final scaling in the pass
+    /// of the last layer.
+    fn inv_ntt(a: &mut Poly) {
+        let pairs = a.pairs_mut();
+        let mut k = N;
+        for word in pairs.iter_mut() {
+            k -= 1;
+            let (a0, a1) = halves(*word);
+            *word = pair(a0 + a1, mont_mul(i64::from(TABLE.zetas[k]), a1 - a0));
+        }
+        let mut len = 2;
+        while len < N / 2 {
+            for block in pairs.chunks_exact_mut(len) {
+                k -= 1;
+                let zeta = i64::from(TABLE.zetas[k]);
+                let (top, bottom) = block.split_at_mut(len / 2);
+                for (x, y) in top.iter_mut().zip(bottom) {
+                    let (x0, x1) = halves(*x);
+                    let (y0, y1) = halves(*y);
+                    *x = pair(x0 + y0, x1 + y1);
+                    *y = pair(mont_mul(zeta, y0 - x0), mont_mul(zeta, y1 - x1));
+                }
+            }
+            len <<= 1;
+        }
+        let zeta = i64::from(TABLE.zetas[k - 1]);
+        let scale = i64::from(TABLE.inverse_scale);
+        let (top, bottom) = pairs.split_at_mut(N / 4);
+        for (x, y) in top.iter_mut().zip(bottom) {
+            let (x0, x1) = halves(*x);
+            let (y0, y1) = halves(*y);
+            *x = pair(
+                caddq(mont_mul(scale, x0 + y0)),
+                caddq(mont_mul(scale, x1 + y1)),
+            );
+            *y = pair(
+                caddq(mont_mul(scale, mont_mul(zeta, y0 - x0))),
+                caddq(mont_mul(scale, mont_mul(zeta, y1 - x1))),
+            );
+        }
+    }
+
+    fn dot(acc: &mut Poly, lhs: &[&Poly], rhs: &[&Poly]) {
+        for (i, out) in acc.pairs_mut().iter_mut().enumerate() {
+            let (mut sum0, mut sum1) = (0i64, 0i64);
+            for (a, b) in lhs.iter().zip(rhs) {
+                let (a0, a1) = halves(a.pairs()[i]);
+                let (b0, b1) = halves(b.pairs()[i]);
+                sum0 += i64::from(a0) * i64::from(b0);
+                sum1 += i64::from(a1) * i64::from(b1);
+            }
+            *out = pair(
+                caddq(montgomery_reduce(sum0)),
+                caddq(montgomery_reduce(sum1)),
+            );
+        }
+    }
+}
+
 struct Inlines;
 
 #[repr(align(8))]
@@ -839,6 +1142,12 @@ fn verify<B: Backend>(params: &Params, pk: &[u8], message: &Message<'_>, sig: &[
 /// with the portable backend; any other `level` verifies false.
 pub fn verify_software(level: u8, pk: &[u8], message: &Message<'_>, sig: &[u8]) -> bool {
     Params::from_level(level).is_some_and(|params| verify::<Software>(&params, pk, message, sig))
+}
+
+/// [`verify_software`] with the [`Plain`] backend: no inlines, with SHAKE,
+/// the NTT and the dot product written for the guest.
+pub fn verify_plain(level: u8, pk: &[u8], message: &Message<'_>, sig: &[u8]) -> bool {
+    Params::from_level(level).is_some_and(|params| verify::<Plain>(&params, pk, message, sig))
 }
 
 /// [`verify_software`] with the inline backend. Off RISC-V the inlines run
