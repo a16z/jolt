@@ -20,7 +20,7 @@ use jolt_witness::{JoltVmWitnessConfig, JoltVmWitnessInputs, RowSource, TraceBac
 use crate::slot::{Decline, DeviceKernel, PlanContext};
 use crate::{CudaBackend, CudaConfig, CudaError, Registers, Scalar};
 
-pub(crate) fn fixture(log_t: usize, physical: usize) -> TraceBackend {
+fn fixture(log_t: usize, physical: usize) -> TraceBackend {
     let load = JoltInstructionRow {
         instruction_kind: Kind::LD,
         address: 0x8000_0000,
@@ -203,7 +203,12 @@ fn invalid_gang_size_fails_before_opening_devices() {
 }
 
 #[cfg(feature = "cuda")]
-pub(crate) mod gpu {
+mod gpu {
+    #[cfg(not(feature = "field-inline"))]
+    mod outer;
+    #[cfg(not(feature = "field-inline"))]
+    mod product;
+
     use jolt_claims::protocols::jolt::{JoltPolynomialId, JoltVirtualPolynomial};
     use jolt_kernels::__device::{
         claim_reduction_suffix_vars, ClaimReductionScanner, CpuRegistersScanner, CpuShiftScanner,
@@ -294,7 +299,7 @@ pub(crate) mod gpu {
         }
     }
 
-    pub(crate) fn check_rounds<R: ConcreteSumcheck<Scalar>>(
+    fn check_rounds<R: ConcreteSumcheck<Scalar>>(
         actual: &mut dyn SumcheckKernel<Scalar, Relation = R>,
         expected: &mut dyn SumcheckKernel<Scalar, Relation = R>,
         claims: &SumcheckInputClaims<Scalar, R>,
@@ -397,7 +402,7 @@ pub(crate) mod gpu {
         check_instruction(&backend, &mut ProofSession::default(), &witness, &tau, true);
     }
 
-    pub(crate) fn check_instruction(
+    fn check_instruction(
         backend: &CudaBackend,
         session: &mut ProofSession,
         witness: &TraceBackend,
