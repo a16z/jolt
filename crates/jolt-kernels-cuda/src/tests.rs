@@ -221,6 +221,9 @@ mod gpu {
         InstructionClaimReduction, InstructionClaimReductionChallenges,
         InstructionClaimReductionInputClaims,
     };
+    use jolt_verifier::stages::stage3::instruction_input::{
+        InstructionInput, InstructionInputChallenges, InstructionInputInputClaims,
+    };
     use jolt_witness::JoltWitnessOracle;
     use std::fmt::Debug;
 
@@ -228,7 +231,7 @@ mod gpu {
     use crate::registers::CudaRegistersScanner;
     use crate::resident::ResidentTrace;
     use crate::shift::CudaShiftScanner;
-    use crate::{Instruction, Policy};
+    use crate::{Input, Instruction, Policy};
 
     #[test]
     fn prefix_tables_match_cpu_across_shards() {
@@ -423,6 +426,68 @@ mod gpu {
             .prepare(&mut ProofSession::default(), &witness, inputs())
             .unwrap();
         assert!(actual.implementation().contains("CudaInstructionScanner"));
+        check_rounds(
+            actual.as_mut(),
+            expected.as_mut(),
+            &claims,
+            relation.input_claim(&claims, &challenges).unwrap(),
+        );
+    }
+
+    #[test]
+    fn instruction_input_binds_and_gather_match_reference() {
+        let log_t = 12;
+        let rows = [
+            instruction_row(Kind::LD, 0, 0),
+            instruction_row(Kind::AUIPC, 0, -4096),
+            instruction_row(Kind::ADD, u64::MAX, 0),
+            JoltTraceRow::default(),
+            instruction_row(Kind::AUIPC, 0, 4096),
+        ]
+        .into_iter()
+        .cycle()
+        .take(2093)
+        .collect();
+        let witness = trace_backend(log_t, rows, BytecodePreprocessing::default());
+        let tau: Vec<_> = (0..log_t)
+            .rev()
+            .map(|i| Scalar::from_u64(i as u64 * 7))
+            .collect();
+        let evaluate = |id| {
+            let table =
+                JoltWitnessOracle::<Scalar>::oracle_table(&witness, JoltPolynomialId::Virtual(id))
+                    .unwrap();
+            Polynomial::new(table).evaluate(&tau)
+        };
+        let claims = InstructionInputInputClaims {
+            left_instruction_input: evaluate(JoltVirtualPolynomial::LeftInstructionInput),
+            right_instruction_input: evaluate(JoltVirtualPolynomial::RightInstructionInput),
+        };
+        let relation = InstructionInput::new(TraceDimensions::new(log_t), tau);
+        let challenges = InstructionInputChallenges {
+            gamma: Scalar::from_u64(41),
+        };
+        let points = Default::default();
+        let inputs = || ProverInputs {
+            relation: &relation,
+            claims: &claims,
+            challenges: &challenges,
+            points: &points,
+        };
+        let backend = CudaBackend::new(CudaConfig {
+            devices: vec![0, 0],
+            policy: Policy::Strict,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut actual = backend
+            .slot(Input, Box::new(ReferenceBackend))
+            .prepare(&mut ProofSession::default(), &witness, inputs())
+            .unwrap();
+        assert!(actual.implementation().contains("CudaInputScanner"));
+        let mut expected = ReferenceBackend
+            .prepare(&mut ProofSession::default(), &witness, inputs())
+            .unwrap();
         check_rounds(
             actual.as_mut(),
             expected.as_mut(),

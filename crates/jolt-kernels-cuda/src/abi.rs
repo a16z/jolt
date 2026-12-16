@@ -54,3 +54,20 @@ kernels! {
         fn outer_reduce(partials: DevicePtr<F>, blocks: u32, out: DevicePtrMut<F>);
     }
 }
+
+kernels! {
+    pub struct InputKernels<F: CudaField> {
+        /// Cover pairs with full warps. rows has live complete rows, shift is
+        /// the row's instruction flag offset. eq has width + pairs/width
+        /// entries and partials has three entries per block.
+        fn input_native(rows: DevicePtr<u8>, live: u64, shift: u32, pairs: u32, eq: DevicePtr<F>, width: u32, gamma: F, partials: DevicePtrMut<F>);
+        /// As input_native, binding groups of four rows into ten output
+        /// columns of 2 * pairs entries each.
+        fn input_first(rows: DevicePtr<u8>, live: u64, shift: u32, pairs: u32, eq: DevicePtr<F>, width: u32, gamma: F, bind: F, out: DevicePtrMut<F>, partials: DevicePtrMut<F>);
+        /// As input_first, reading ten input columns of 4 * pairs entries
+        /// each instead of rows.
+        fn input_bind(data: DevicePtr<F>, pairs: u32, eq: DevicePtr<F>, width: u32, gamma: F, bind: F, out: DevicePtrMut<F>, partials: DevicePtrMut<F>);
+        /// Three blocks of full warps reduce three rows of blocks partials.
+        fn input_reduce(partials: DevicePtr<F>, blocks: u32, out: DevicePtrMut<F>);
+    }
+}
