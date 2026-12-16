@@ -99,9 +99,10 @@ enum Request {
     Release,
 }
 
-enum Reply {
+pub(crate) enum Reply {
     Scalars(Vec<Scalar>),
     RamRow(ShardRow),
+    InvalidRamAddress,
 }
 
 impl GangService for Worker {
@@ -137,13 +138,16 @@ impl GangService for Worker {
                 self.shift
                     .scan(context, Self::rows(&self.traces, id)?, scan)?
             }
-            Request::Ram(request) => self.ram_rw.handle(
-                context,
-                id,
-                Self::rows(&self.traces, id)?,
-                &mut self.final_ram,
-                request,
-            )?,
+            Request::Ram(request) => {
+                let reply = self.ram_rw.handle(
+                    context,
+                    id,
+                    Self::rows(&self.traces, id)?,
+                    &mut self.final_ram,
+                    request,
+                )?;
+                return Ok((reply, context.take_transfers()));
+            }
             Request::GatherRam(bind) => {
                 let row = self.ram_rw.gather(context, id, bind)?;
                 return Ok((Reply::RamRow(row), context.take_transfers()));
@@ -351,6 +355,30 @@ impl ResidentTrace {
         self.first(Request::Output(request))
     }
 
+    pub fn start_ram(
+        &self,
+        scans: impl Iterator<Item = RamRequest>,
+        words: usize,
+    ) -> Result<Vec<Scalar>, KernelError<Scalar>> {
+        let replies = self
+            .dispatch(scans.map(Request::Ram))
+            .map_err(device_error)?;
+        if replies
+            .iter()
+            .any(|reply| matches!(reply, Reply::InvalidRamAddress))
+        {
+            return Err(KernelError::InvariantViolation {
+                reason: "RAM access address remapped beyond ram_K",
+            });
+        }
+        match replies.into_iter().next() {
+            Some(Reply::Scalars(image)) if image.len() == words => Ok(image),
+            _ => Err(KernelError::InvariantViolation {
+                reason: "missing final RAM image",
+            }),
+        }
+    }
+
     pub fn ram(
         &self,
         scans: impl Iterator<Item = RamRequest>,
@@ -367,7 +395,7 @@ impl ResidentTrace {
             .into_iter()
             .map(|reply| match reply {
                 Reply::RamRow(row) => Ok(row),
-                Reply::Scalars(_) => Err(CudaError::Contract {
+                Reply::Scalars(_) | Reply::InvalidRamAddress => Err(CudaError::Contract {
                     operation: "RAM shard gather",
                     violation: Violation::MissingAllocation,
                 }),
@@ -390,7 +418,7 @@ impl ResidentTrace {
             .into_iter()
             .map(|reply| match reply {
                 Reply::Scalars(values) => Ok(values),
-                Reply::RamRow(_) => Err(CudaError::Contract {
+                Reply::RamRow(_) | Reply::InvalidRamAddress => Err(CudaError::Contract {
                     operation: "scalar worker reply",
                     violation: Violation::MissingAllocation,
                 }),
