@@ -180,9 +180,8 @@ pub enum CudaError {
 
     /// All failures from one startup, installation or request wave. The
     /// most severe class wins, breaking ties by lowest worker index. Keep
-    /// the others because any one of them can be a driver failure that
-    /// every later CUDA call in the process repeats (the "Sticky errors" of
-    /// `specs/2585-cuda-scaffolding.md`).
+    /// the others because any one of them can be a sticky driver failure
+    /// (the "Sticky errors" of `specs/2585-cuda-scaffolding.md`).
     #[error("{primary}")]
     Wave {
         #[source]
@@ -390,8 +389,8 @@ mod tests {
         }
     }
 
-    /// The classes that variants fix themselves, whatever status they
-    /// carry, as the README's Errors table gives them.
+    /// Variants that fix their class themselves, whatever status they carry,
+    /// have the class the README's Errors table gives.
     #[test]
     fn runtime_errors_have_the_specified_class() {
         // `CUDA_ERROR_NO_BINARY_FOR_GPU` and `CUDA_ERROR_NOT_FOUND`.

@@ -75,7 +75,7 @@
 //! `ResidentTrace::upload` span times the upload behind
 //! `transfers.trace_upload_gbps`.
 //!
-//! Every other span is label-only; fields are additive (adding one is not a
+//! Everything else is label-only; fields are additive (adding one is not a
 //! schema change, removing or renaming one is).
 //!
 //! # Evolving the taxonomy

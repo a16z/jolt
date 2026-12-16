@@ -183,6 +183,9 @@ mod gpu {
     fn admitted_run_records_the_cuda_scanner_and_its_transfers() {
         let mut args = fibonacci();
         args.backend = BackendKind::Cuda;
+        // Runs of one workload, scale and backend share a lock and artifact
+        // names, and nextest runs this test beside the decline test.
+        args.scale = Some(14);
         let summary = jolt_prover::profile::run(&args).unwrap().summary.unwrap();
         let pilot = pilot(&summary);
         assert!(pilot.kernel.contains("CudaRegistersScanner"));
@@ -190,6 +193,7 @@ mod gpu {
         let transfers = summary.transfers.unwrap();
         assert!(transfers.trace_bytes > 0);
         assert!(transfers.host_to_device.bytes >= transfers.trace_bytes);
+        assert!(transfers.trace_upload_gbps.is_some());
     }
 
     #[test]

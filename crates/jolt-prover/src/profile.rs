@@ -664,10 +664,11 @@ type ProfileResult<T> = StdResult<T, Box<dyn Error + Send + Sync>>;
 /// ([`ProverError::MemoryBudgetExceeded`](crate::ProverError::MemoryBudgetExceeded)),
 /// a host whose limits `--memory-budget auto` cannot read
 /// ([`MemoryDiscoveryError`](jolt_host::memory::MemoryDiscoveryError)),
-/// under Akita, a PCS setup failure, such as a budgeted setup shape the
-/// matrix limit does not price, and a failed prove. With `--backend cuda`
-/// the errors also cover devices that cannot be opened, a Strict decline
-/// and a device failure; the CUDA flags without that backend are an error.
+/// a failed prove and, under Akita, a PCS setup failure, such as a budgeted
+/// setup shape the matrix limit does not price.
+/// With `--backend cuda` it also returns a backend that cannot be built and,
+/// from the prove, a Strict decline or a device failure; the CUDA flags
+/// without that backend are an error.
 /// Streaming selections cannot be combined with the reference backend or
 /// with a memory budget, whose reservations price only eager kernels.
 ///

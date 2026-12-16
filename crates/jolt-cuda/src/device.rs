@@ -95,9 +95,10 @@ pub struct ComputeCapability {
 }
 
 impl ComputeCapability {
-    /// The oldest capability the runtime supports
-    /// (`specs/2585-cuda-scaffolding.md`); `jolt-cuda-build` targets none
-    /// below it.
+    /// The capability floor of `specs/2585-cuda-scaffolding.md`.
+    /// `jolt-cuda-build` targets no architecture below it. The runtime opens
+    /// a device of any capability; `jolt-kernels-cuda`'s `CudaBackend::new`
+    /// refuses one below the floor with `CudaError::UnsupportedDevice`.
     pub const FLOOR: Self = Self { major: 7, minor: 5 };
 }
 

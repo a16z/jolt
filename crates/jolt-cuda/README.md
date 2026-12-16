@@ -139,7 +139,7 @@ that status with the operation `earlier CUDA wave`.
 
 | Class | Meaning | Caller may |
 |---|---|---|
-| `Unavailable` | no driver, no device, a device without memory pools, a device below compute capability 7.5, a device that cannot be used now, a module built without device code, or a gang worker thread the system would not start | use a CPU backend |
+| `Unavailable` | no driver, no device, a device without memory pools, a device the prover integration refuses for a compute capability below `ComputeCapability::FLOOR`, a device that cannot be used now, a module built without device code, or a gang worker thread the system would not start | use a CPU backend |
 | `Setup` | module load or symbol lookup failure, whatever the driver's status | report the failure and use a CPU backend |
 | `Transient` | a refusal that leaves the context usable, such as `CUDA_ERROR_OUT_OF_MEMORY` | fail the proof; prove again on the GPU or the CPU |
 | `Fault` | an illegal address, a launch failure or timeout, an uncorrectable ECC error, a call that broke the runtime's contract (a `Violation`), unusable page-locked memory from the driver, an abandoned `Staging`, a noncanonical field element read back from the device, a gang worker that panicked or stopped, a call on a retired gang, or any other status | fail the proof; prove again on the CPU |
