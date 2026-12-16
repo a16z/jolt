@@ -55,6 +55,7 @@ members = [
   "crates/jolt-field",
   "crates/jolt-host",
   "crates/jolt-kernels",
+  "crates/jolt-kernels-cuda",
   "crates/jolt-kernels-derive",
   "crates/jolt-metal",
   "crates/jolt-prover",
@@ -474,6 +475,7 @@ jolt-claim-expr = { path = "./crates/jolt-claim-expr" }
 jolt-claims = { path = "./crates/jolt-claims" }
 jolt-claims-derive = { path = "./crates/jolt-claims-derive" }
 jolt-crypto = { path = "./crates/jolt-crypto", default-features = false }
+jolt-cuda = { path = "./crates/jolt-cuda" }
 jolt-cuda-build = { path = "./crates/jolt-cuda-build" }
 jolt-dory = { path = "./crates/jolt-dory" }
 jolt-hyperkzg = { path = "./crates/jolt-hyperkzg" }
@@ -486,6 +488,7 @@ jolt-openings = { path = "./crates/jolt-openings", default-features = false }
 jolt-verifier = { path = "./crates/jolt-verifier" }
 jolt-verifier-derive = { path = "./crates/jolt-verifier-derive" }
 jolt-kernels = { path = "./crates/jolt-kernels", default-features = false }
+jolt-kernels-cuda = { path = "./crates/jolt-kernels-cuda" }
 jolt-kernels-derive = { path = "./crates/jolt-kernels-derive" }
 jolt-profiling = { path = "./crates/jolt-profiling", default-features = false }
 jolt-prover = { path = "./crates/jolt-prover" }

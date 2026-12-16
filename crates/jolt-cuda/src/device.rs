@@ -88,10 +88,18 @@ pub struct DeviceDescriptor {
     pub driver_version: DriverVersion,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ComputeCapability {
     pub major: u32,
     pub minor: u32,
+}
+
+impl ComputeCapability {
+    /// The capability floor of `specs/2585-cuda-scaffolding.md`.
+    /// `jolt-cuda-build` targets no architecture below it. The runtime opens
+    /// a device of any capability; `jolt-kernels-cuda`'s `CudaBackend::new`
+    /// refuses one below the floor with `CudaError::UnsupportedDevice`.
+    pub const FLOOR: Self = Self { major: 7, minor: 5 };
 }
 
 impl Display for ComputeCapability {

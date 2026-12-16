@@ -59,6 +59,10 @@ use jolt_inlines_keccak256 as _;
 use jolt_inlines_secp256k1 as _;
 use jolt_inlines_sha2 as _;
 use jolt_kernels::optimized::StreamingFamilies;
+#[cfg(feature = "cuda")]
+use jolt_kernels_cuda::{CudaBackend, CudaConfig, Policy};
+#[cfg(feature = "cuda")]
+use jolt_profiling::summary::DeviceSummary;
 use jolt_profiling::summary::{finalize_trace, ProfileSummary, SummaryContext};
 use jolt_profiling::{
     format_memory_size, report_stage_boundaries, setup_tracing_with_trace_path, PeakMemory,
@@ -260,6 +264,51 @@ impl OutputFormat {
     }
 }
 
+#[cfg(feature = "cuda")]
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct CudaArgs {
+    /// Comma-separated CUDA ordinals in worker order (default 0).
+    #[arg(long, value_delimiter = ',')]
+    pub gpus: Option<Vec<u32>>,
+    /// Fail when a CUDA slot declines a request.
+    #[arg(long)]
+    pub cuda_strict: bool,
+    /// Bytes to leave free per device at admission.
+    #[arg(long)]
+    pub cuda_reserve: Option<u64>,
+}
+
+#[cfg(feature = "cuda")]
+impl CudaArgs {
+    fn backend(&self) -> ProfileResult<CudaBackend> {
+        let mut config = CudaConfig::default();
+        if let Some(devices) = &self.gpus {
+            config.devices.clone_from(devices);
+        }
+        if self.cuda_strict {
+            config.policy = Policy::Strict;
+        }
+        if let Some(bytes) = self.cuda_reserve {
+            config.reserve_bytes = bytes;
+        }
+        let backend = CudaBackend::new(config)?;
+        for device in backend.descriptors() {
+            let descriptor = DeviceSummary {
+                ordinal: device.ordinal,
+                name: device.name.clone(),
+                compute_capability: device.compute_capability.to_string(),
+                sm_count: device.sm_count,
+                total_memory: device.total_memory,
+                pci: device.pci.to_string(),
+                memory_pools_supported: device.memory_pools_supported,
+                driver_version: device.driver_version.to_string(),
+            };
+            tracing::info!(cuda_device = %serde_json::to_string(&descriptor)?, "cuda_device");
+        }
+        Ok(backend)
+    }
+}
+
 /// Prover backend selector. `reference` is the naive test oracle (absolute
 /// numbers provisional, attribution meaningful relatively); `optimized` is
 /// the performance tier, slotting into the same instrumented seams.
@@ -267,6 +316,8 @@ impl OutputFormat {
 pub enum BackendKind {
     Reference,
     Optimized,
+    #[cfg(feature = "cuda")]
+    Cuda,
 }
 
 impl BackendKind {
@@ -278,6 +329,8 @@ impl BackendKind {
         match self {
             Self::Reference => "reference",
             Self::Optimized => "optimized",
+            #[cfg(feature = "cuda")]
+            Self::Cuda => "cuda",
         }
     }
 
@@ -288,6 +341,8 @@ impl BackendKind {
         match self {
             Self::Reference => "",
             Self::Optimized => "_optimized",
+            #[cfg(feature = "cuda")]
+            Self::Cuda => "_cuda",
         }
     }
 }
@@ -329,12 +384,16 @@ pub struct ProfileArgs {
     #[clap(long, value_enum, default_value = "reference")]
     pub backend: BackendKind,
 
+    #[cfg(feature = "cuda")]
+    #[clap(flatten)]
+    pub cuda: CudaArgs,
+
     /// Comma-separated streaming kernel families: instruction-input, spartan, ram,
     /// registers, instruction-rows. An `akita` build also accepts ring-switch: the
     /// Akita opening transforms the setup-matrix rows of its ring-switch relations
     /// as it reads them instead of caching their NTT form, which lowers the
     /// opening's memory and costs time on large traces.
-    /// Requires --backend optimized. Uses row recomputation or sparse RAM events,
+    /// Requires the optimized or CUDA backend. Uses row recomputation or sparse RAM events,
     /// not a process-memory limit. Cannot be combined with --memory-budget:
     /// its reservations price only eager kernels.
     #[clap(long, value_parser = parse_streaming_selection, conflicts_with = "memory_budget")]
@@ -605,9 +664,12 @@ type ProfileResult<T> = StdResult<T, Box<dyn Error + Send + Sync>>;
 /// ([`ProverError::MemoryBudgetExceeded`](crate::ProverError::MemoryBudgetExceeded)),
 /// a host whose limits `--memory-budget auto` cannot read
 /// ([`MemoryDiscoveryError`](jolt_host::memory::MemoryDiscoveryError)),
-/// and, under Akita, a PCS setup failure, such as a budgeted setup shape the
-/// matrix limit does not price.
-/// Streaming selections require the optimized backend and cannot be combined
+/// a failed prove and, under Akita, a PCS setup failure, such as a budgeted
+/// setup shape the matrix limit does not price.
+/// With `--backend cuda` it also returns a backend that cannot be built and,
+/// from the prove, a Strict decline or a device failure; the CUDA flags
+/// without that backend are an error.
+/// Streaming selections cannot be combined with the reference backend or
 /// with a memory budget, whose reservations price only eager kernels.
 ///
 /// # Panics
@@ -618,12 +680,18 @@ type ProfileResult<T> = StdResult<T, Box<dyn Error + Send + Sync>>;
 /// subscriber-installing format (the global tracing subscriber can only be
 /// set once).
 pub fn run(args: &ProfileArgs) -> ProfileResult<ProfileArtifacts> {
+    #[cfg(feature = "cuda")]
+    if args.backend != BackendKind::Cuda
+        && (args.cuda.gpus.is_some() || args.cuda.cuda_strict || args.cuda.cuda_reserve.is_some())
+    {
+        return Err("--gpus, --cuda-strict and --cuda-reserve require --backend cuda".into());
+    }
     if args.streaming.is_some() {
         if args.memory_budget.is_some() {
             return Err("--streaming cannot be combined with --memory-budget: streaming kernels are not priced".into());
         }
-        if args.backend != BackendKind::Optimized {
-            return Err("--streaming requires --backend optimized".into());
+        if args.backend == BackendKind::Reference {
+            return Err("--streaming cannot be combined with --backend reference".into());
         }
     }
     assert!(
@@ -668,6 +736,10 @@ pub fn run(args: &ProfileArgs) -> ProfileResult<ProfileArtifacts> {
     // The workload's high-water mark, sampled before the flush-time trace
     // parse/rewrite below can inflate it with tooling allocations.
     let peak = PeakMemory::sample();
+
+    // The prover drops its session in the background, and a resident device
+    // trace reports its transfer totals from that drop.
+    jolt_kernels::mem::wait_for_background_work();
 
     // Dropping the guards flushes the chrome trace; only then can the
     // flush-time pipeline parse it.
@@ -1196,6 +1268,11 @@ fn prove_workload(
 
     let backend = match args.backend {
         BackendKind::Reference => JoltBackend::<Fr, DoryScheme>::reference(),
+        #[cfg(feature = "cuda")]
+        BackendKind::Cuda => args.cuda.backend()?.install(
+            JoltBackend::<Fr, DoryScheme>::optimized()
+                .with_streaming(args.streaming.unwrap_or_default().families),
+        ),
         BackendKind::Optimized => JoltBackend::<Fr, DoryScheme>::optimized()
             .with_streaming(args.streaming.unwrap_or_default().families),
     };
@@ -1211,8 +1288,7 @@ fn prove_workload(
         &config,
         None,
         &public_io,
-    )
-    .expect("modular prove");
+    )?;
     let duration = now.elapsed();
 
     let proof_size = bincode::serde::encode_to_vec(&proof, bincode::config::standard())
@@ -1275,6 +1351,10 @@ fn prove_workload(
 
     let backend = match args.backend {
         BackendKind::Reference => JoltBackend::reference(),
+        #[cfg(feature = "cuda")]
+        BackendKind::Cuda => args.cuda.backend()?.install(
+            JoltBackend::optimized().with_streaming(args.streaming.unwrap_or_default().families),
+        ),
         BackendKind::Optimized => {
             JoltBackend::optimized().with_streaming(args.streaming.unwrap_or_default().families)
         }
@@ -1373,8 +1453,7 @@ fn prove_workload(
         &config,
         None,
         &public_io,
-    )
-    .expect("modular Akita prove");
+    )?;
     let duration = now.elapsed();
 
     // Akita's opening is the argument string's suffix, after the stage 1-7

@@ -1,0 +1,131 @@
+#![deny(
+    unsafe_code,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::unreachable
+)]
+#[doc(hidden)]
+pub mod abi;
+
+mod registers;
+mod resident;
+mod slot;
+#[cfg(test)]
+mod tests;
+
+use std::sync::Arc;
+
+use jolt_cuda::{
+    ComputeCapability, Context, ContextOptions, CudaError, Device, DeviceDescriptor, DeviceGang,
+};
+#[cfg(feature = "akita")]
+use jolt_field::solinas::Prime128Offset6A23801F as Scalar;
+#[cfg(not(feature = "akita"))]
+use jolt_field::Fr as Scalar;
+use jolt_kernels::{JoltBackend, PrepareKernel};
+use jolt_openings::CommitmentScheme;
+use jolt_verifier::stages::relations::ConcreteSumcheck;
+
+use registers::{Registers, IMAGE};
+use resident::Runtime;
+use slot::{DeviceKernel, DeviceSlot};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Policy {
+    #[default]
+    Fallback,
+    Strict,
+}
+
+#[derive(Debug, Clone)]
+pub struct CudaConfig {
+    /// Device ordinals in worker order. Repeated ordinals share a memory budget.
+    pub devices: Vec<u32>,
+    pub policy: Policy,
+    /// Bytes to leave free on each physical device at admission.
+    pub reserve_bytes: u64,
+    pub pool_release_threshold: Option<u64>,
+    pub debug_poison: bool,
+}
+
+impl Default for CudaConfig {
+    fn default() -> Self {
+        Self {
+            devices: vec![0],
+            policy: Policy::Fallback,
+            reserve_bytes: 0,
+            pool_release_threshold: None,
+            debug_poison: false,
+        }
+    }
+}
+
+/// Preloaded workers for the compiled protocol (BN254 Fr or Akita Fp128).
+pub struct CudaBackend {
+    config: CudaConfig,
+    descriptors: Vec<DeviceDescriptor>,
+    runtime: Arc<Runtime>,
+}
+
+impl CudaBackend {
+    pub fn new(config: CudaConfig) -> Result<Self, CudaError> {
+        DeviceGang::<Context>::validate_size(config.devices.len())?;
+        if IMAGE.is_empty() {
+            return Err(CudaError::NoDeviceCode);
+        }
+        let options = ContextOptions {
+            pool_release_threshold: config.pool_release_threshold,
+            debug_poison: config.debug_poison,
+        };
+        let descriptors = config
+            .devices
+            .iter()
+            .map(|&ordinal| {
+                let device = Device::open(ordinal)?;
+                let descriptor = device.descriptor();
+                let capability = descriptor.compute_capability;
+                if capability < ComputeCapability::FLOOR {
+                    return Err(CudaError::UnsupportedDevice {
+                        ordinal,
+                        capability,
+                    });
+                }
+                Ok(descriptor.clone())
+            })
+            .collect::<Result<_, _>>()?;
+        let runtime = Arc::new(Runtime::new(&config.devices, &options)?);
+        Ok(Self {
+            config,
+            descriptors,
+            runtime,
+        })
+    }
+
+    pub fn descriptors(&self) -> &[DeviceDescriptor] {
+        &self.descriptors
+    }
+
+    /// Wrap each supported slot, preserving its previous factory for declines.
+    pub fn install<PCS: CommitmentScheme<Field = Scalar>>(
+        &self,
+        mut backend: JoltBackend<Scalar, PCS>,
+    ) -> JoltBackend<Scalar, PCS> {
+        backend.registers_claim_reduction = self.slot(Registers, backend.registers_claim_reduction);
+        backend
+    }
+
+    fn slot<R: ConcreteSumcheck<Scalar> + 'static>(
+        &self,
+        device: impl DeviceKernel<R> + 'static,
+        fallback: Box<dyn PrepareKernel<Scalar, R>>,
+    ) -> Box<dyn PrepareKernel<Scalar, R>> {
+        Box::new(DeviceSlot {
+            device,
+            fallback,
+            config: self.config.clone(),
+            runtime: Arc::clone(&self.runtime),
+        })
+    }
+}

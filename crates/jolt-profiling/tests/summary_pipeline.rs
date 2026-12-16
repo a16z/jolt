@@ -450,6 +450,9 @@ fn jolt_span_kernels_are_listed_once_per_pair_in_trace_order() {
     let record = |span: &str, kernel: &str| KernelRecord {
         span: span.to_string(),
         kernel: kernel.to_string(),
+        declined: None,
+        plan_bytes: None,
+        gang_size: None,
     };
     assert_eq!(
         summary.kernels,
@@ -461,6 +464,23 @@ fn jolt_span_kernels_are_listed_once_per_pair_in_trace_order() {
             record("commit_witness", "DeviceCommit"),
         ]
     );
+}
+
+#[test]
+fn trace_bandwidth_uses_elapsed_upload_time_across_workers() {
+    let summary = fixture_summary(&[
+        serde_json::json!({"ph":"B","name":"ResidentTrace::upload","ts":1}),
+        serde_json::json!({"ph":"E","name":"ResidentTrace::upload","ts":3}),
+        serde_json::json!({"ph":"i","args":{
+            "cuda_trace_bytes":"32000",
+            "h2d_count":"4","h2d_bytes":"32128","h2d_ns":"3800",
+            "d2h_count":"2","d2h_bytes":"512","d2h_ns":"1200"
+        }}),
+    ]);
+    let transfers = summary.transfers.unwrap();
+    assert_eq!(transfers.trace_upload_gbps, Some(16.0));
+    assert_eq!(transfers.host_to_device.bytes, 32128);
+    assert_eq!(transfers.device_to_host.wall_time_ns, 1200);
 }
 
 #[test]

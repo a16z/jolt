@@ -8,7 +8,7 @@ use std::thread::{Builder, JoinHandle};
 
 use crate::context::{Context, ContextOptions};
 use crate::device::Device;
-use crate::error::{CudaError, Violation, WorkerFailure};
+use crate::error::{CudaError, DriverStatus, Violation, WorkerFailure};
 
 /// A worker's position in the gang and its CUDA device. Only the position
 /// has to be unique.
@@ -68,12 +68,26 @@ pub struct ServiceHandle<S> {
 /// every thread before it returns, and the gang refuses further work.
 /// Dropping the gang joins its threads too.
 pub struct DeviceGang<R: WorkerResource = Context> {
-    workers: Option<Workers<R>>,
+    workers: Result<Workers<R>, Retired>,
     /// Key `i` belongs to the service at index `i` of every worker's
     /// `WorkerState::services`. `install` keeps them in step: it adds the
     /// key only after every worker has pushed its instance, and any failure
     /// retires the gang.
     services: Vec<Arc<()>>,
+}
+
+struct Retired(Option<DriverStatus>);
+
+impl Retired {
+    fn error(&self) -> CudaError {
+        match self.0 {
+            Some(status) => CudaError::Driver {
+                operation: "earlier CUDA wave",
+                status,
+            },
+            None => CudaError::GangRetired,
+        }
+    }
 }
 
 struct WorkerState<R> {
@@ -170,14 +184,7 @@ impl<R: WorkerResource> DeviceGang<R> {
     /// ordinal's position in the list. The workers open concurrently, and
     /// failure to open one tears down all that started successfully.
     pub fn new(ordinals: &[u32], options: &R::Options) -> Result<Self, CudaError> {
-        if !matches!(ordinals.len(), 1 | 2 | 4 | 8) {
-            return Err(CudaError::Contract {
-                operation: "DeviceGang::new",
-                violation: Violation::GangSize {
-                    workers: ordinals.len(),
-                },
-            });
-        }
+        Self::validate_size(ordinals.len())?;
         let mut workers = Workers(Vec::with_capacity(ordinals.len()));
         let pending = ordinals
             .iter()
@@ -188,11 +195,28 @@ impl<R: WorkerResource> DeviceGang<R> {
             })
             .collect();
         let mut gang = Self {
-            workers: Some(workers),
+            workers: Ok(workers),
             services: Vec::new(),
         };
         let _ = gang.finish(pending)?;
         Ok(gang)
+    }
+
+    pub fn validate_size(workers: usize) -> Result<(), CudaError> {
+        if matches!(workers, 1 | 2 | 4 | 8) {
+            Ok(())
+        } else {
+            Err(CudaError::Contract {
+                operation: "DeviceGang::new",
+                violation: Violation::GangSize { workers },
+            })
+        }
+    }
+
+    /// Reject a new proof even when its first operation would decline
+    /// without dispatching work.
+    pub fn check_active(&self) -> Result<(), CudaError> {
+        self.workers.as_ref().map(|_| ()).map_err(Retired::error)
     }
 
     /// Installs a new service on every worker. Multiple instances of the
@@ -201,7 +225,7 @@ impl<R: WorkerResource> DeviceGang<R> {
         &mut self,
         factory: F,
     ) -> Result<ServiceHandle<F::Service>, CudaError> {
-        let workers = self.workers.as_ref().ok_or(CudaError::GangRetired)?;
+        let workers = self.workers.as_ref().map_err(Retired::error)?;
         let factory = Arc::new(factory);
         let pending = workers
             .0
@@ -232,7 +256,7 @@ impl<R: WorkerResource> DeviceGang<R> {
         service: &ServiceHandle<S>,
         requests: Vec<S::Request>,
     ) -> Result<Vec<S::Reply>, CudaError> {
-        let workers = self.workers.as_ref().ok_or(CudaError::GangRetired)?;
+        let workers = self.workers.as_ref().map_err(Retired::error)?;
         let invalid_service = || CudaError::Contract {
             operation: "DeviceGang::wave",
             violation: Violation::UnknownService,
@@ -287,12 +311,13 @@ impl<R: WorkerResource> DeviceGang<R> {
         // destructor panics cannot leave the gang usable. Join only after
         // they drop: a service's destructor may wait for them, and nothing
         // else can drop them.
-        let retired = self.workers.take();
-        drop(replies);
-        drop(retired);
-        Err(CudaError::Wave {
+        let error = CudaError::Wave {
             primary: Box::new(primary),
             others: failures.collect(),
-        })
+        };
+        let retired = std::mem::replace(&mut self.workers, Err(Retired(error.sticky_status())));
+        drop(replies);
+        drop(retired);
+        Err(error)
     }
 }

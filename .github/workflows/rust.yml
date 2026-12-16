@@ -1164,8 +1164,8 @@ jobs:
       - name: Document and doctest jolt-cuda without a CUDA toolkit
         if: matrix.shard == 0
         run: |
-          RUSTDOCFLAGS='-D warnings' cargo doc --no-deps -p jolt-cuda -p jolt-cuda-build
-          cargo test -p jolt-cuda -p jolt-cuda-build --doc -q
+          RUSTDOCFLAGS='-D warnings' cargo doc --no-deps -p jolt-cuda -p jolt-cuda-build -p jolt-kernels-cuda
+          cargo test -p jolt-cuda -p jolt-cuda-build -p jolt-kernels-cuda --doc -q
       - name: Test isolated external sumcheck consumer
         if: matrix.shard == 0
         run: cargo nextest run --manifest-path crates/jolt-sumcheck/tests/external-consumer/Cargo.toml --locked --cargo-quiet
