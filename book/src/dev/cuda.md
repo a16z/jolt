@@ -2,7 +2,7 @@
 
 The CUDA backend starts from the optimized prover, including any streaming
 selection. It accelerates stage 1 Spartan outer on the ordinary RV64
-profile and the stage 2 instruction and stage 3 registers claim reductions
+profile and the stage 2 instruction, stage 3 shift and stage 3 registers claim reductions
 on both profiles. Dory uses BN254 Fr and Akita uses Fp128. Commitment
 and opening run on the host.
 

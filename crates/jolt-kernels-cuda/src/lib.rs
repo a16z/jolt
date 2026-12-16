@@ -18,6 +18,7 @@ mod registers;
 mod resident;
 #[cfg(not(feature = "field-inline"))]
 mod rounds;
+mod shift;
 mod slot;
 #[cfg(test)]
 mod tests;
@@ -43,6 +44,7 @@ use instruction::Instruction;
 use outer::CudaOuter;
 use registers::Registers;
 use resident::Runtime;
+use shift::{Shift, IMAGE as SHIFT_IMAGE};
 use slot::{DeviceKernel, DeviceSlot};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -85,7 +87,7 @@ pub struct CudaBackend {
 impl CudaBackend {
     pub fn new(config: CudaConfig) -> Result<Self, CudaError> {
         DeviceGang::<Context>::validate_size(config.devices.len())?;
-        if IMAGE.is_empty() {
+        if IMAGE.is_empty() || SHIFT_IMAGE.is_empty() {
             return Err(CudaError::NoDeviceCode);
         }
         let options = ContextOptions {
@@ -137,6 +139,7 @@ impl CudaBackend {
                 backend.spartan_outer_remainder,
             );
         }
+        backend.spartan_shift = self.slot(Shift, backend.spartan_shift);
         backend.registers_claim_reduction = self.slot(Registers, backend.registers_claim_reduction);
         backend
     }
