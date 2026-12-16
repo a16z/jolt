@@ -3,15 +3,13 @@
 # Usage: build.sh [jolt] [salt] [aerie]      (default: jolt)
 #   jolt   jolt CLI, clear and Whiteout benchmark binaries, schedule generator
 #   salt   the same benchmark and generator with Akita's benchmark-only salt modes
-#          (Akita branch whiteout/salt-modes, cloned into $WB_OUT/akita-salt
-#          unless AKITA_SALT_DIR names a checkout)
+#          (--cfg akita_bench_salt_modes, built in $TARGET/salt-modes)
 #   aerie  Aerie's Falcon aggregation benchmark (needs AERIE_DIR: a checkout of
 #          a16z/aerie at branch whiteout/e2e)
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
 cd "$JOLT"
 TARGET=${CARGO_TARGET_DIR:-$JOLT/target}
-SALT_REV=ffa7815566f3043c3438b571c1682d4ce6139a07
 exe_of() {
   python3 -c "import json,sys; print([j['executable'] for j in map(json.loads,sys.stdin) if j.get('executable')][-1])"
 }
@@ -32,26 +30,14 @@ build_jolt() {
 }
 
 build_salt() {
-  local akita=${AKITA_SALT_DIR:-$WB_OUT/akita-salt}
-  [ -d "$akita/.git" ] || git clone -q https://github.com/LayerZero-Labs/akita.git "$akita"
-  git -C "$akita" cat-file -e "$SALT_REV^{commit}" 2>/dev/null \
-    || git -C "$akita" fetch -q origin whiteout/salt-modes
-  git -C "$akita" checkout -q --detach "$SALT_REV"
-  # Patch every Akita crate in Jolt's lockfile to the salt-mode checkout.
-  python3 - "$akita" > "$WB_OUT/salt-patch.toml" <<'PY'
-import re, sys
-akita = sys.argv[1]
-lock = open("Cargo.lock").read()
-names = sorted(set(re.findall(
-    r'name = "([^"]+)"\nversion = "[^"]+"\nsource = "git\+https://github\.com/LayerZero-Labs/akita\.git', lock)))
-print('[patch."https://github.com/LayerZero-Labs/akita.git"]')
-for n in names:
-    print(f'{n} = {{ path = "{akita}/crates/{n}" }}')
-PY
-  e2e salt-zk akita,zk,prover-fixtures --config "$WB_OUT/salt-patch.toml"
-  cargo --config "$WB_OUT/salt-patch.toml" build --release -p jolt-akita --features zk --bin gen_zk_schedules
-  cp "$TARGET/release/gen_zk_schedules" "$BIN/salt-gen"
-  git checkout -q -- Cargo.lock  # the patch rewrites the lockfile
+  # Akita compiles its benchmark-only salt modes (AKITA_ZK_SALT) only with this
+  # cfg. The separate target directory keeps the main build intact.
+  (
+    export CARGO_TARGET_DIR=$TARGET/salt-modes RUSTFLAGS="--cfg akita_bench_salt_modes"
+    e2e salt-zk akita,zk,prover-fixtures --locked
+    cargo build --locked --release -p jolt-akita --features zk --bin gen_zk_schedules
+    cp "$CARGO_TARGET_DIR/release/gen_zk_schedules" "$BIN/salt-gen"
+  )
 }
 
 build_aerie() {

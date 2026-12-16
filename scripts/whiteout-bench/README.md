@@ -21,29 +21,23 @@ that regenerates it.
 
 ## Code versions
 
-| Repository | Branch | Commit of the paper's measurements |
-|---|---|---|
-| [a16z/jolt](https://github.com/a16z/jolt/tree/whiteout/e2e) | `whiteout/e2e` | `9e841d68b33` (Fibonacci); `f234ac87de2` (mDOC and salt) |
-| [LayerZero-Labs/akita](https://github.com/LayerZero-Labs/akita/tree/whiteout/e2e) | `whiteout/e2e` | `4005333a4` |
-| [LayerZero-Labs/akita](https://github.com/LayerZero-Labs/akita/tree/whiteout/salt-modes) | `whiteout/salt-modes` | `ffa781556` (salt comparison only) |
-| [a16z/aerie](https://github.com/a16z/aerie/tree/whiteout/e2e) | `whiteout/e2e` | `e5850ad` (with Whiteout); `8d1f42c` (without) |
-| LaZer toolkit | | `51baa16` |
+The paper measures one commit of each repository and names it:
 
-Jolt pins Akita at `4005333a4`. Jolt's workspace patches the a16z/jolt crates
-that Akita uses (jolt-algebra, jolt-field and others) to the copies in this
-repository. A Jolt build therefore uses Jolt's own arithmetic, whatever jolt
-revision Akita pins.
+| Repository | Branch |
+|---|---|
+| [a16z/jolt](https://github.com/a16z/jolt/tree/whiteout/e2e) | `whiteout/e2e` |
+| [LayerZero-Labs/akita](https://github.com/LayerZero-Labs/akita/tree/whiteout/e2e) | `whiteout/e2e` |
+| [a16z/aerie](https://github.com/a16z/aerie/tree/whiteout/e2e) | `whiteout/e2e` |
+| LaZer toolkit | commit `51baa16` |
 
-On Aerie's `whiteout/e2e`, two commits lead from `8d1f42c` to `e5850ad`. The
-first scales the bounds used by the rejection step of Aerie's masked
-projections to the batch size. The second opens Falcon-512 and Falcon-1024
-aggregates at cut level 2 with residual ring dimension 256, which gave the
-smallest Falcon-512 aggregates in our sweep. Because both commits change only
-the zero-knowledge aggregate, the runs without Whiteout used `8d1f42c`.
+Jolt and Aerie both pin Akita `5658dae25`. Jolt's workspace patches the
+a16z/jolt crates that Akita uses (jolt-algebra, jolt-field and others) to the
+copies in this repository. A Jolt build therefore uses Jolt's own arithmetic,
+whatever jolt revision Akita pins.
 
-Later commits on these branches add this directory, the matrix report, and a
-workaround for a compiler bug (see the next section). They do not change what
-the provers and verifiers compute.
+The salt comparison uses Akita's benchmark-only salt modes, which Akita
+compiles only with `--cfg akita_bench_salt_modes`. `build.sh salt` sets that
+flag. The `none` mode is not hiding.
 
 ### AVX-512 builds
 
@@ -53,12 +47,10 @@ target-cpu=native` on a Zen 4 or recent Intel processor, `x86-64-v4`, or
 `znver4`). Products in the quadratic extension of that field then come out
 wrong. Commit `7e3fba0e348` on this branch changes the reduction so that
 LLVM no longer produces the miscompiled pattern; the function returns the
-same value as before for every input. Akita's `whiteout/e2e` pins jolt
-`b30f2fe` (branch `fix/fp64-canonicalize-avx512`), which makes the same
-change on top of the jolt revision that Akita used before. Use these commits,
-or a build without AVX-512, for any x86 build. Because Aerie's branches
-still pin the earlier Akita and jolt revisions, build Aerie without AVX-512
-(Cargo's default) on x86. The M4 Max runs are not affected.
+same value as before for every input. Akita's and Aerie's `whiteout/e2e`
+pin jolt `b30f2fe` (branch `fix/fp64-canonicalize-avx512`), which makes the
+same change on top of the jolt revision that they used before. The M4 Max
+runs are not affected.
 
 ## Requirements
 
@@ -74,8 +66,8 @@ directory.
 
 ## Jolt, mDOC and salt
 
-1. Build the binaries. The `salt` part clones Akita's `whiteout/salt-modes`
-   branch into `$WB_OUT/akita-salt` unless `AKITA_SALT_DIR` names a checkout.
+1. Build the binaries. The `salt` part builds the benchmark again with
+   Akita's salt modes, in the target subdirectory `salt-modes`.
 
    ```sh
    scripts/whiteout-bench/build.sh jolt salt
