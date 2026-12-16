@@ -120,15 +120,21 @@ def sample(folder, side, count):
         for event in json.loads((folder / "trace.json").read_text()):
             stack = stacks[event.get("tid")]
             if event["ph"] == "B":
-                stack.append(event["name"])
-            elif event["ph"] == "E" and stack.pop() == upload:
-                for parent in reversed(stack):
+                stack.append(event)
+            elif event["ph"] == "E":
+                start = stack.pop()
+                if start["name"] != upload:
+                    continue
+                duration = round((event["ts"] - start["ts"]) * 1000)
+                for frame in reversed(stack):
+                    parent = frame["name"]
                     if parent.endswith(phases):
-                        elapsed[parent.rsplit("::", 1)[0]] -= elapsed["Trace upload"]
+                        elapsed[parent.rsplit("::", 1)[0]] -= duration
                         break
-                for parent in reversed(stack):
+                for frame in reversed(stack):
+                    parent = frame["name"]
                     if parent in stages:
-                        elapsed[parent] -= elapsed["Trace upload"]
+                        elapsed[parent] -= duration
                         break
         if side == "candidate":
             for member, scanner in scanners.items():

@@ -208,6 +208,23 @@ mod gpu {
         assert_eq!(pilot.gang_size, Some(1));
         assert!(pilot.plan_bytes.unwrap() > 0);
         assert_eq!(summary.devices.len(), 1);
+        #[cfg(not(feature = "field-inline"))]
+        {
+            let record = |slot| {
+                summary
+                    .kernels
+                    .iter()
+                    .find(|entry| entry.span == slot)
+                    .unwrap()
+            };
+            let front = record("SpartanOuterUniskip::prepare");
+            let tail = record("OuterRemainder::prepare");
+            assert!(front.kernel.contains("OptimizedOuterUniskip"));
+            assert!(tail.kernel.contains("OuterRemainderKernel"));
+            assert!(front.declined.as_deref().unwrap().starts_with("Capacity"));
+            assert_eq!(tail.declined, front.declined);
+            assert_eq!(tail.plan_bytes, front.plan_bytes);
+        }
         assert!(summary.transfers.is_none());
     }
 }
