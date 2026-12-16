@@ -6,7 +6,8 @@ use std::{
 };
 
 use jolt_program::execution::{TraceData, TRACE_ROW_PAGE_BYTES};
-use jolt_riscv::{JoltTraceRow, TraceRowDeviceLayout};
+use jolt_riscv::trace_row::layout::{words, WORDS};
+use jolt_riscv::JoltTraceRow;
 use metal::{Buffer, MTLResourceOptions};
 
 use super::runtime::NoCopyBuffer;
@@ -51,8 +52,8 @@ impl TracePlane {
     pub(crate) const fn device_registry_id(&self) -> u64 {
         self.device_registry_id
     }
-    pub(crate) fn padding_words() -> [u64; TraceRowDeviceLayout::WORDS] {
-        TraceRowDeviceLayout::words(&JoltTraceRow::default())
+    pub(crate) fn padding_words() -> [u64; WORDS] {
+        words(&JoltTraceRow::default())
     }
     #[cfg(test)]
     const fn is_no_copy(&self) -> bool {

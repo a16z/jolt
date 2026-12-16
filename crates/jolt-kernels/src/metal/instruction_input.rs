@@ -23,7 +23,8 @@ use jolt_akita::AkitaField;
 use jolt_field::Zero as _;
 use jolt_openings::CommitmentScheme;
 use jolt_poly::{BindingOrder, GruenSplitEqPolynomial, UnivariatePoly};
-use jolt_riscv::{InstructionFlags, TraceRowDeviceLayout};
+use jolt_riscv::trace_row::layout::instruction_flag_bit;
+use jolt_riscv::InstructionFlags;
 use jolt_sumcheck::{ProveRounds, RoundExecutionDomain};
 use jolt_verifier::stages::relations::{
     ConcreteSumcheckChallenges, SumcheckInputClaims, SumcheckInputPoints, SumcheckOutputClaims,
@@ -232,11 +233,9 @@ impl MetalInstructionInput {
         };
         let mut flag_bits = [0; 5];
         for (bit, flag) in flag_bits.iter_mut().zip(FLAGS) {
-            *bit = TraceRowDeviceLayout::instruction_flag_bit(flag).ok_or(
-                KernelError::InvariantViolation {
-                    reason: "an instruction-input flag has no trace-row bit",
-                },
-            )?;
+            *bit = instruction_flag_bit(flag).ok_or(KernelError::InvariantViolation {
+                reason: "an instruction-input flag has no trace-row bit",
+            })?;
         }
         let prepared = self
             .context

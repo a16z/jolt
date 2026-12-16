@@ -27,6 +27,7 @@ metal = [
   "dep:metal",
   "jolt-akita/metal",
   "jolt-program/page-aligned-trace",
+  "jolt-riscv/bytemuck",
 ]
 parallel = [
   "dep:rayon",

@@ -213,12 +213,51 @@ use layout::{LOAD, STORE};
 /// table), so a decoder may test the two flags in either order.
 #[doc(hidden)]
 pub mod layout {
-    use super::{CircuitFlags, JoltTraceRow, TraceValueSlots};
+    use super::{
+        CircuitFlags, InstructionFlags, JoltTraceRow, TraceValueSlots, IMM_NEGATIVE, IS_NOOP_BIT,
+        META_INSTRUCTION_FLAGS_SHIFT,
+    };
     use core::mem::offset_of;
 
     pub const SIZE: usize = size_of::<JoltTraceRow>();
     pub const LOAD: u32 = 1 << CircuitFlags::Load as u32;
     pub const STORE: u32 = 1 << CircuitFlags::Store as u32;
+
+    /// The row as the `u64` words a little-endian device reads in place. A
+    /// flag's bit below is its position in the word that holds its field,
+    /// word `offset / 8`.
+    pub const WORDS: usize = SIZE / size_of::<u64>();
+
+    const fn shift_in_word(offset: usize) -> u32 {
+        (offset % size_of::<u64>()) as u32 * u8::BITS
+    }
+
+    const META_SHIFT: u32 = shift_in_word(offset_of!(JoltTraceRow, meta));
+    pub const LOAD_BIT: u32 = META_SHIFT + LOAD.trailing_zeros();
+    pub const STORE_BIT: u32 = META_SHIFT + STORE.trailing_zeros();
+    pub const IMM_NEGATIVE_BIT: u32 =
+        shift_in_word(offset_of!(JoltTraceRow, control)) + IMM_NEGATIVE.trailing_zeros();
+
+    pub const fn circuit_flag_bit(flag: CircuitFlags) -> u32 {
+        META_SHIFT + flag as u32
+    }
+
+    /// `None` for `IsNoop`, which the row does not store.
+    pub const fn instruction_flag_bit(flag: InstructionFlags) -> Option<u32> {
+        let bit = flag as u32;
+        if bit == IS_NOOP_BIT {
+            None
+        } else if bit < IS_NOOP_BIT {
+            Some(META_SHIFT + META_INSTRUCTION_FLAGS_SHIFT + bit)
+        } else {
+            Some(META_SHIFT + META_INSTRUCTION_FLAGS_SHIFT + bit - 1)
+        }
+    }
+
+    #[cfg(feature = "bytemuck")]
+    pub fn words(row: &JoltTraceRow) -> [u64; WORDS] {
+        bytemuck::must_cast(*row)
+    }
 
     macro_rules! fields {
         ($($field:ident),*) => {
@@ -331,64 +370,6 @@ const _: () = assert!(
     core::mem::size_of::<JoltTraceRow>() == 64,
     "JoltTraceRow must stay 64 bytes; any size change should be intentional and reviewed"
 );
-
-// The device view below reads the row's storage as eight little-endian words.
-#[cfg(target_endian = "little")]
-const _: () = {
-    use core::mem::offset_of;
-    assert!(offset_of!(JoltTraceRow, values) == 0);
-    assert!(offset_of!(TraceValueSlots, slot1) == 8);
-    assert!(offset_of!(TraceValueSlots, slot2) == 16);
-    assert!(offset_of!(TraceValueSlots, slot3) == 24);
-    assert!(offset_of!(JoltTraceRow, unexpanded_pc) == 32);
-    assert!(offset_of!(JoltTraceRow, imm_abs) == 40);
-    assert!(offset_of!(JoltTraceRow, bytecode_pc) == 48);
-    assert!(offset_of!(JoltTraceRow, meta) == 52);
-    assert!(offset_of!(JoltTraceRow, control) == 63);
-};
-
-/// Device word/bit layout of a 64-byte `JoltTraceRow` read in place as `[u64; 8]`.
-pub struct TraceRowDeviceLayout;
-
-impl TraceRowDeviceLayout {
-    pub const WORDS: usize = 8;
-    pub const LOAD_BIT: u32 = Self::circuit_flag_bit(CircuitFlags::Load);
-    pub const STORE_BIT: u32 = Self::circuit_flag_bit(CircuitFlags::Store);
-    pub const IMM_NEGATIVE_BIT: u32 = 56 + IMM_NEGATIVE.trailing_zeros();
-
-    pub const fn words(row: &JoltTraceRow) -> [u64; Self::WORDS] {
-        [
-            row.values.slot0,
-            row.values.slot1,
-            row.values.slot2,
-            row.values.slot3,
-            row.unexpanded_pc,
-            row.imm_abs,
-            row.bytecode_pc as u64 | (row.meta as u64) << 32,
-            row.jolt_tag as u64
-                | (row.virtual_sequence_remaining as u64) << 16
-                | (row.rs1_id as u64) << 32
-                | (row.rs2_id as u64) << 40
-                | (row.rd_id as u64) << 48
-                | (row.control as u64) << 56,
-        ]
-    }
-
-    pub const fn circuit_flag_bit(flag: CircuitFlags) -> u32 {
-        32 + flag as u32
-    }
-
-    pub const fn instruction_flag_bit(flag: InstructionFlags) -> Option<u32> {
-        let bit = flag as u32;
-        if bit == IS_NOOP_BIT {
-            None
-        } else if bit < IS_NOOP_BIT {
-            Some(32 + META_INSTRUCTION_FLAGS_SHIFT + bit)
-        } else {
-            Some(32 + META_INSTRUCTION_FLAGS_SHIFT + bit - 1)
-        }
-    }
-}
 
 impl Default for JoltTraceRow {
     /// The canonical no-op/padding row, whose logical accessors match a

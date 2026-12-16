@@ -445,7 +445,7 @@ pub use row_data::JoltInstructionRowData;
 pub use trace::JoltCycle;
 pub use trace_row::{
     JoltTraceRow, RamAccess, RamRead, RamWrite, RegisterRead, RegisterState, RegisterWrite,
-    TraceRowDeviceLayout, TraceRowError,
+    TraceRowError,
 };
 pub use uncompress::uncompress_rv64_instruction;
 

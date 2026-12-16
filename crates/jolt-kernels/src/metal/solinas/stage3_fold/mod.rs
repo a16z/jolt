@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use jolt_field::{Prime128Offset6A23801F as AkitaField, Ring as _, Zero as _};
 use jolt_poly::{EqPlusOnePrefixSuffix, EqPolynomial};
-use jolt_riscv::{CircuitFlags, JoltTraceRow, TraceRowDeviceLayout};
+use jolt_riscv::trace_row::layout::{circuit_flag_bit, LOAD_BIT, STORE_BIT};
+use jolt_riscv::{CircuitFlags, JoltTraceRow};
 use metal::{
     objc::rc::autoreleasepool, Buffer, CommandBuffer, ComputePipelineState, MTLCommandBufferStatus,
     MTLResourceOptions, MTLSize,
@@ -112,10 +113,10 @@ fn checked_u32(value: usize) -> Result<u32, MetalError> {
 
 fn trace_flag_bits() -> (u32, u32, u32, u32) {
     (
-        TraceRowDeviceLayout::LOAD_BIT,
-        TraceRowDeviceLayout::STORE_BIT,
-        TraceRowDeviceLayout::circuit_flag_bit(CircuitFlags::VirtualInstruction),
-        TraceRowDeviceLayout::circuit_flag_bit(CircuitFlags::IsFirstInSequence),
+        LOAD_BIT,
+        STORE_BIT,
+        circuit_flag_bit(CircuitFlags::VirtualInstruction),
+        circuit_flag_bit(CircuitFlags::IsFirstInSequence),
     )
 }
 

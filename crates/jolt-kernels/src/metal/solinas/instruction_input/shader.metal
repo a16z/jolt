@@ -7,7 +7,7 @@ struct InstructionInputParams {
     uint active_pairs;
 };
 
-// Host trace rows read in place (8 x u64 per row, jolt_riscv::TraceRowDeviceLayout);
+// Host trace rows read in place (8 x u64 per row, jolt_riscv::trace_row::layout);
 // rows from `physical_rows` on decode `padding`.
 struct InstructionInputSource {
     uint reserved0;

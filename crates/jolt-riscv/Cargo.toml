@@ -17,7 +17,10 @@ serialization = ["dep:ark-serialize", "dep:serde"]
 field-inline = []
 
 [dependencies]
-bytemuck = { workspace = true, optional = true, features = ["derive"] }
+bytemuck = { workspace = true, optional = true, features = [
+  "derive",
+  "must_cast",
+] }
 ark-serialize = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 strum = { workspace = true, features = ["derive"] }

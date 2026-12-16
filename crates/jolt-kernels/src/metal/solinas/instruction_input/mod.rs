@@ -6,7 +6,7 @@ use std::{ffi::c_void, mem::size_of, slice};
 use allocative::{Allocative, Key, Visitor};
 use jolt_field::Prime128Offset6A23801F as AkitaField;
 use jolt_field::{One as _, Zero as _};
-use jolt_riscv::TraceRowDeviceLayout;
+use jolt_riscv::trace_row::layout::{IMM_NEGATIVE_BIT, LOAD_BIT, STORE_BIT, WORDS};
 use metal::{
     objc::rc::autoreleasepool, Buffer, ComputeCommandEncoderRef, ComputePipelineState,
     MTLResourceOptions, MTLSize,
@@ -54,7 +54,7 @@ struct InstructionInputSource {
     imm_negative_bit: u32,
     flag_bits: [u32; 5],
     reserved: [u32; 2],
-    padding: [u64; TraceRowDeviceLayout::WORDS],
+    padding: [u64; WORDS],
 }
 
 impl InstructionInputSource {
@@ -98,9 +98,9 @@ impl InstructionInputRows {
                 reserved0: 0,
                 physical_rows: u32::try_from(plane.physical_rows())
                     .map_err(|_| MetalError::InputTooLong(plane.physical_rows()))?,
-                load_bit: TraceRowDeviceLayout::LOAD_BIT,
-                store_bit: TraceRowDeviceLayout::STORE_BIT,
-                imm_negative_bit: TraceRowDeviceLayout::IMM_NEGATIVE_BIT,
+                load_bit: LOAD_BIT,
+                store_bit: STORE_BIT,
+                imm_negative_bit: IMM_NEGATIVE_BIT,
                 flag_bits,
                 reserved: [0; 2],
                 padding: TracePlane::padding_words(),
@@ -1337,10 +1337,11 @@ mod tests {
     use jolt_field::{One as _, Ring as _, Zero as _};
     use jolt_poly::{BindingOrder, GruenSplitEqPolynomial};
     use jolt_program::execution::TraceData;
+    use jolt_riscv::trace_row::layout::instruction_flag_bit;
     use jolt_riscv::{
         InstructionFlags, JoltInstructionKind, JoltInstructionRow, JoltTraceRow,
         NormalizedOperands, RamAccess, RamRead, RamWrite, RegisterRead, RegisterState,
-        RegisterWrite, TraceRowDeviceLayout,
+        RegisterWrite,
     };
 
     use super::{
@@ -1555,7 +1556,7 @@ mod tests {
             InstructionFlags::RightOperandIsImm,
             InstructionFlags::RightOperandIsRdWriteValue,
         ]
-        .map(|flag| TraceRowDeviceLayout::instruction_flag_bit(flag).unwrap());
+        .map(|flag| instruction_flag_bit(flag).unwrap());
 
         let r_product = [
             zero,
