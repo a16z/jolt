@@ -84,22 +84,31 @@ type CompletionCatalogs<C> = (
     TrustedScheduleCatalog<CompletionAux>,
 );
 
-fn planned_completion<C: CommitmentConfig>(
+pub(in crate::zk) fn planned_response<C: CommitmentConfig>(
     nu_z: usize,
-    nu_aux: usize,
-    required: usize,
-) -> Result<CompletionCatalogs<C>, AkitaError> {
-    let z_contract = C::committed_source_contract()?;
+) -> Result<TrustedScheduleCatalog<C>, AkitaError> {
     let pre_key = ScheduleLookupKey::single(PolynomialGroupLayout::new(nu_z, 1));
     let pre = find_schedule(
         &pre_key,
-        z_contract,
+        C::committed_source_contract()?,
         &[],
         &policy_of::<C>(CHUNKING),
         C::ring_challenge_config,
     )?
     .schedule;
     let pre_profiles = profiles(&pre_key, &pre);
+    TrustedScheduleCatalog::try_from_rows([(pre_profiles, pre)], CHUNKING)
+}
+
+fn planned_completion<C: CommitmentConfig>(
+    nu_z: usize,
+    nu_aux: usize,
+    required: usize,
+) -> Result<CompletionCatalogs<C>, AkitaError> {
+    let z_contract = C::committed_source_contract()?;
+    let cat_z = planned_response::<C>(nu_z)?;
+    let pre_key = ScheduleLookupKey::single(PolynomialGroupLayout::new(nu_z, 1));
+    let pre_profiles = cat_z.resolve_key(&pre_key)?.profiles();
     let key = ScheduleLookupKey {
         precommitteds: vec![pre_profiles.final_group],
         ..ScheduleLookupKey::single(PolynomialGroupLayout::new(nu_aux, 1))
@@ -123,7 +132,6 @@ fn planned_completion<C: CommitmentConfig>(
         )
     }?
     .schedule;
-    let cat_z = TrustedScheduleCatalog::try_from_rows([(pre_profiles, pre)], CHUNKING)?;
     let cat_aux =
         TrustedScheduleCatalog::try_from_rows([(profiles(&key, &schedule), schedule)], CHUNKING)?;
     Ok((cat_z, cat_aux))

@@ -41,7 +41,7 @@ mod completion;
 mod metadata;
 mod pcs;
 
-pub(super) use completion::resolve_completion;
+pub(super) use completion::{planned_response, resolve_completion};
 use metadata::OFFLINE_MATRIX_ELEMENTS;
 pub(super) use pcs::PreparedPcs;
 

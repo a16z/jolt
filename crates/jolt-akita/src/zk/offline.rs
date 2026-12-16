@@ -30,7 +30,7 @@ use crate::{
 
 use super::{
     prover::ZCatalog,
-    setup::{planned_catalog, resolve_completion, with_opening, Opening},
+    setup::{planned_catalog, planned_response, resolve_completion, with_opening, Opening},
     AkitaZkFinalGroup, AkitaZkSetup,
 };
 
@@ -220,6 +220,14 @@ pub fn generate_zk_schedules(
             .or_insert_with(Vec::new)
             .push((shape, plan));
     }
+    // Both response catalogs are mandatory and must be nonempty. A workload
+    // may use just one width. Supply a producer at the smallest real arity
+    // for the unused width, without adding an Aux row or a manifest tail.
+    let min_nu_z = domains
+        .keys()
+        .map(|&(_, z, _)| z)
+        .min()
+        .ok_or("no pad layouts for Akita ZK completion")?;
     // The Aux lookup key omits stream length. One schedule must cover every layout in the domain.
     for plans in domains.into_values() {
         let Some((shape, largest)) = plans.iter().max_by_key(|(_, plan)| plan.required) else {
@@ -241,6 +249,12 @@ pub fn generate_zk_schedules(
             let tail = plan.entry(completion.tail_matrix_mode());
             let _ = tails.insert(tail.tail_key(), tail);
         }
+    }
+    if z19.is_empty() {
+        collect(&mut z19, &planned_response::<CompletionZ19>(min_nu_z)?);
+    }
+    if z20.is_empty() {
+        collect(&mut z20, &planned_response::<CompletionZ20>(min_nu_z)?);
     }
     if full.is_empty() {
         let key = ScheduleLookupKey::single(PolynomialGroupLayout::new(16, 1));

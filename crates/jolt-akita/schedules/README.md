@@ -110,13 +110,19 @@ evaluations to the completion root's Stage 3 setup-prefix sumcheck. This selects
 the Aux catalog, prefix commitments and manifest under `offload/`. The transcript
 binds the manifest, so a proof needs the mode used to produce it.
 
-Both modes share the opening and Z catalogs. After adjusting for excess residual
-blinding, setup selects the first of Z19 and Z20 covering the response box and
-rejects larger boxes. Each tail digest binds the width. The manifest's Z slot
-binds the digest of the two catalog digests in ascending width order. Layouts
+Both modes share the opening and Z catalogs. Setup uses the residual ranks
+from the opening row and the pad layout to compute the response box. The norm
+bound counts only live witness digits. The Gaussian dimension and SIS matrix
+widths include the padded coordinates. Setup selects Z19 up to a symmetric
+cap of 262,143 and Z20 up to 524,287. It rejects larger boxes. Each tail
+digest binds the width. The manifest's Z slot binds the digest of the two catalog digests in ascending width order. Layouts
 with the same Z profile and Aux arity share one Aux row sized for the largest
 stream in that group. This choice is independent of the one-hot opening root's
 trace threshold.
+
+A workload that uses just one width still needs both Z catalogs. The generator
+writes one producer row for the unused width at the smallest observed response
+arity. Only actual layouts get an Aux row and an entry in the manifest.
 
 The prover caches prepared tails by pad layout. Set
 `JOLT_AKITA_ZK_RELEASE_TAIL=1` to evict a tail after proving when no other proof

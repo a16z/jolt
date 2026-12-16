@@ -2,14 +2,7 @@ use std::sync::Arc;
 
 use akita_config::RecursiveCommitmentConfig;
 use akita_error::AkitaError;
-use akita_params::{
-    digest_descriptor_bytes,
-    zk::{
-        AkitaZkL2Input, AkitaZkL2Plan, DEFAULT_PROJECTION_HONEST_ABORT_BITS,
-        MIN_RESIDUAL_SIGMA_BINDING_RANK,
-    },
-    ScheduleRowDigest,
-};
+use akita_params::{digest_descriptor_bytes, zk::AkitaZkL2Plan, ScheduleRowDigest};
 use akita_zk_common::{
     completion_z_width, compute_zk_tail_digest,
     pad_commit::{PadCommitmentParams, PadCommitmentSetup},
@@ -62,58 +55,12 @@ impl TailPlan {
         layout: &PadLayout,
         opening_row_digest: ScheduleRowDigest,
     ) -> Result<Self, AkitaError> {
-        if residual.inner_rank() < MIN_RESIDUAL_SIGMA_BINDING_RANK
-            || residual.outer_rank() < MIN_RESIDUAL_SIGMA_BINDING_RANK
-        {
-            return Err(AkitaError::InvalidSetup(
-                "Akita ZK residual ranks are below the residual binding minimum".into(),
-            ));
-        }
-        let d = residual.ring_dim();
-        let pad_geometry = PadCommitmentParams::new(
-            Q128Profile::MODULUS_PROFILE,
-            d,
-            MIN_RESIDUAL_SIGMA_BINDING_RANK,
+        let (plan, pad_params) = PadCommitmentParams::plan_for_residual(
+            residual.geometry(),
+            residual.w_k_len(),
             layout,
         )?;
-        let operand_pad_cells = pad_geometry.operand_pad_cols * d;
-        let mut input = AkitaZkL2Input {
-            modulus: Q128Profile::MODULUS_PROFILE,
-            claim_extension_degree: Q128Profile::EXT_DEGREE,
-            ring_dimension: Some(d),
-            residual_witness_len: residual.w_k_padded_len(),
-            residual_witness_abs_bound: 1 << (residual.geometry().witness_log_basis - 1),
-            residual_block_count: residual.live_blocks(),
-            residual_block_cells: residual.block_width() * d,
-            min_inner_rows: residual.inner_image_len() / residual.live_blocks(),
-            outer_slices: 1,
-            outer_digits: residual.outer_digits(),
-            outer_digit_abs_bound: 1 << (residual.outer_log_basis() - 1),
-            pad_cells: (pad_geometry.pad_ring_cols + pad_geometry.g_mask_cols) * d,
-            operand_pad_cells,
-            projection_honest_abort_bits: DEFAULT_PROJECTION_HONEST_ABORT_BITS,
-        };
-        let mut plan = AkitaZkL2Plan::select(&input)?;
-        // Budget the prefix's excess residual blinding as radix-16 cells.
-        let insufficient_blinding = || {
-            AkitaError::InvalidSetup(
-                "Akita ZK residual blinding is shorter than the L2 plan requires".into(),
-            )
-        };
-        let excess_blinding = residual
-            .r_res_len()
-            .checked_sub(plan.residual_blinding_cols * d)
-            .ok_or_else(insufficient_blinding)?;
-        if excess_blinding != 0 {
-            input.pad_cells += excess_blinding;
-            let adjusted = AkitaZkL2Plan::select(&input)?;
-            if residual.r_res_len() < adjusted.residual_blinding_cols * d {
-                return Err(insufficient_blinding());
-            }
-            plan = adjusted;
-        }
         let width = ZWidth::select(plan.z_linf_bound)?;
-        let pad_params = PadCommitmentParams::from_l2_plan(&plan, layout)?;
         let first_msg_len =
             SigmaWitnessLayout::required_v_len(Some(residual.geometry()), &pad_params)?;
         let expanded = residual.expanded();
@@ -134,6 +81,11 @@ impl TailPlan {
             { Q128Profile::FIRST_MSG_SLICES },
         >::from_expanded(Arc::clone(expanded), first_msg_len)?;
         let witness = SigmaWitnessLayout::compute(Some(residual), &pad_setup, &first)?;
+        if plan.n_z != witness.n_z {
+            return Err(AkitaError::InvalidSetup(
+                "response plan and committed witness lengths differ".into(),
+            ));
+        }
         let nu_z = plan.projection.nu_z() as usize;
         let nu_aux = witness.nu_aux;
         Ok(Self {
