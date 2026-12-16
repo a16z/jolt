@@ -23,18 +23,22 @@ impl Factors {
         scales: &'a [Scalar],
         workers: usize,
     ) -> impl Iterator<Item = Self> + 'a {
-        outer.chunks_exact(outer.len() / workers).map(move |chunk| {
-            let values = scales
-                .iter()
-                .flat_map(|&scale| inner.iter().map(move |&v| scale * v))
-                .chain(chunk.iter().copied())
-                .collect();
-            Self {
-                values,
-                width: inner.len(),
-                terms: inner.len() * chunk.len(),
-            }
-        })
+        // A short outer dimension must produce a typed WaveSize error, never
+        // panic on a zero chunk size. All dimensions here are powers of two.
+        outer
+            .chunks_exact(outer.len().div_ceil(workers).max(1))
+            .map(move |chunk| {
+                let values = scales
+                    .iter()
+                    .flat_map(|&scale| inner.iter().map(move |&v| scale * v))
+                    .chain(chunk.iter().copied())
+                    .collect();
+                Self {
+                    values,
+                    width: inner.len(),
+                    terms: inner.len() * chunk.len(),
+                }
+            })
     }
 }
 
