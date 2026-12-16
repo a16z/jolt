@@ -1,7 +1,9 @@
 #!/bin/bash
-# Build the Whiteout schedule bundles for the mDOC guest and for the salt
+# Build the Whiteout schedule bundles for the mDOC guests and for the salt
 # comparison, then prove each configuration once. The packaged bundle has no
-# row for the mDOC opening shape, and each salt mode changes the shapes.
+# row for the mDOC opening shapes, and each salt mode changes the shapes.
+# The mDOC guests are the ECDSA guest (workload mdoc) and the ML-DSA-44 guest
+# with inlines (mdoc_mldsa) and without (mdoc_mldsa_plain).
 # Run after build.sh jolt salt; rerun after every rebuild.
 # Usage: prep_mdoc_salt.sh            Output: $WB_OUT/prep
 set -uo pipefail
@@ -14,13 +16,17 @@ fail() { echo "FAILED prep: $* $(date +%T)"; exit 1; }
 okrun() { grep -q "test result: ok" "$1" || fail "$(basename "$1")"; }
 copy_clear() { rm -rf "$1"; mkdir -p "$1"; cp "$S"/jolt-fp128-dense-*.aks "$S"/jolt-fp128-onehot-*.aks "$1"/; }
 
-# mDOC: shapes at cut levels 2 and 3, then a bundle with the clear catalogs.
-JOLT_ZK_SCHEDULE_CUTS=2,3 JOLT_ZK_SCHEDULE_CASES=$P/mdoc-shapes.json "$BIN/zk" \
-  --exact schedule_cases::collect_mdoc_zk_schedule_cases --ignored --nocapture > "$P/collect-mdoc.log" 2>&1
-okrun "$P/collect-mdoc.log"
-copy_clear "$P/bundle-mdoc"
-"$BIN/gen_zk_schedules" "$P/mdoc-shapes.json" "$P/bundle-mdoc" > "$P/gen-mdoc.log" 2>&1 || fail gen-mdoc
-echo "mdoc bundle $(date +%T)"
+# mDOC: for each guest, shapes at cut levels 2 and 3, then a bundle with the
+# clear catalogs.
+MDOC=(mdoc mdoc_mldsa mdoc_mldsa_plain)
+for w in "${MDOC[@]}"; do
+  JOLT_BENCH_WORKLOAD=$w JOLT_ZK_SCHEDULE_CUTS=2,3 JOLT_ZK_SCHEDULE_CASES=$P/$w-shapes.json "$BIN/zk" \
+    --exact schedule_cases::collect_mdoc_zk_schedule_cases --ignored --nocapture > "$P/collect-$w.log" 2>&1
+  okrun "$P/collect-$w.log"
+  copy_clear "$P/bundle-$w"
+  "$BIN/gen_zk_schedules" "$P/$w-shapes.json" "$P/bundle-$w" > "$P/gen-$w.log" 2>&1 || fail "gen-$w"
+  echo "$w bundle $(date +%T)"
+done
 
 # Salt comparison: mDOC and Fibonacci at 2^20, cut level 3, one bundle per mode.
 JOLT_AKITA_SCHEDULE_DIR=$S JOLT_ZK_SCHEDULE_CUTS=3 JOLT_ZK_SCHEDULE_MAX_LOG_T=20 \
@@ -44,9 +50,11 @@ smoke() { # NAME BINARY WORKLOAD ENV...
   echo "smoke $name exit=$rc bench_json=$j $(date +%T)"
   [ "$rc" -eq 0 ] && [ "$j" -gt 0 ] || fail "smoke $name"
 }
-smoke mdoc-clear clear mdoc JOLT_AKITA_SCHEDULE_DIR="$P/bundle-mdoc"
-smoke mdoc-k3 zk mdoc JOLT_AKITA_SCHEDULE_DIR="$P/bundle-mdoc" JOLT_ZK_CUT=3
-smoke mdoc-k2 zk mdoc JOLT_AKITA_SCHEDULE_DIR="$P/bundle-mdoc" JOLT_ZK_CUT=2
+for w in "${MDOC[@]}"; do
+  smoke "$w-clear" clear "$w" JOLT_AKITA_SCHEDULE_DIR="$P/bundle-$w"
+  smoke "$w-k3" zk "$w" JOLT_AKITA_SCHEDULE_DIR="$P/bundle-$w" JOLT_ZK_CUT=3
+  smoke "$w-k2" zk "$w" JOLT_AKITA_SCHEDULE_DIR="$P/bundle-$w" JOLT_ZK_CUT=2
+done
 for m in lhl mlwe none; do
   for w in fib80000 mdoc; do
     smoke "salt-$m-$w" salt-zk "$w" AKITA_ZK_SALT=$m AKITA_ZK_SALT_LOG=1 \

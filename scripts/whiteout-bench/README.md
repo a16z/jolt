@@ -8,7 +8,8 @@ scheme. Run them from a checkout of this branch (`whiteout/e2e` of
 | Script | Paper result | Machine we used |
 |---|---|---|
 | `run_jolt.sh t1`, `run_jolt.sh t16` | Jolt on Fibonacci guests, clear and Whiteout at cut levels 2 and 3, trace lengths 2^20 to 2^24 | Apple M4 Max |
-| `run_mdoc_salt.sh mdoc` | mDOC credential presentation | Apple M4 Max |
+| `run_mdoc_salt.sh mdoc` | mDOC credential presentation with ECDSA | Apple M4 Max |
+| `run_mdoc_salt.sh mldsa` | mDOC credential presentation with ML-DSA-44, with and without inlines | Apple M4 Max |
 | `run_mdoc_salt.sh salt` | Statistical (leftover hash lemma) salt against MLWE salt and no salt | Apple M4 Max |
 | `run_aerie.sh` | Falcon-512 aggregation in Aerie | Apple M4 Max |
 | `run_pcs.sh` | Whiteout rows of the LaZer comparison | One pinned core of an AMD EPYC 9554P |
@@ -80,8 +81,8 @@ directory.
    scripts/whiteout-bench/prep_mdoc_salt.sh
    ```
 
-   `prep_mdoc_salt.sh` also builds the schedule bundles for the mDOC guest and
-   for each salt mode. Rerun it after every rebuild.
+   `prep_mdoc_salt.sh` also builds the schedule bundles for the three mDOC
+   guests and for each salt mode. Rerun it after every rebuild.
 
 3. Run the timed blocks on an otherwise idle machine. We ran each block while
    other heavy jobs on the machine were paused.
@@ -90,6 +91,7 @@ directory.
    scripts/whiteout-bench/run_jolt.sh t1
    scripts/whiteout-bench/run_jolt.sh t16
    scripts/whiteout-bench/run_mdoc_salt.sh mdoc
+   scripts/whiteout-bench/run_mdoc_salt.sh mldsa
    scripts/whiteout-bench/run_mdoc_salt.sh salt
    ```
 
@@ -98,6 +100,7 @@ directory.
    ```sh
    python3 scripts/whiteout-bench/sum_jolt.py target/whiteout-bench/results/jolt
    python3 scripts/whiteout-bench/sum_jolt.py target/whiteout-bench/results/mdoc
+   python3 scripts/whiteout-bench/sum_jolt.py target/whiteout-bench/results/mldsa
    python3 scripts/whiteout-bench/sum_salt.py target/whiteout-bench/results/salt
    ```
 
