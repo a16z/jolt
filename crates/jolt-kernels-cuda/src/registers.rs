@@ -10,21 +10,22 @@ use jolt_kernels::__device::{
 };
 use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
 use jolt_riscv::JoltTraceRow;
-use jolt_sumcheck::SumcheckError;
 use jolt_verifier::stages::relations::ConcreteSumcheck;
 use jolt_verifier::stages::stage3::registers_claim_reduction::RegistersClaimReduction;
 
 use crate::abi::RegistersKernels;
 use crate::resident::{ResidentTrace, Runtime};
-use crate::slot::{device_error, DeviceKernel, Kernel, Plan, PlanContext};
-use crate::{Decline, Scalar};
+use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::Scalar;
 
 pub(crate) const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/registers.fatbin"));
 const MIN_CYCLES: usize = 512;
 const THREADS: u32 = 256;
 const MAX_Q_TILES: usize = 64;
 
-// Each worker owns a power-of-two number of high indices, so the tiles divide it exactly.
+// `DeviceGang::validate_size` admits only power-of-two gangs and `plan`
+// declines a height below the gang size, so each worker owns a power-of-two
+// number of high indices and the tiles divide it exactly.
 fn q_partials(width: usize, high: usize) -> usize {
     width * high.min(MAX_Q_TILES)
 }
@@ -129,9 +130,13 @@ impl RegistersScanner<Scalar> for CudaRegistersScanner {
             high,
         });
         let mut folds = Vec::with_capacity(high * trace.workers());
-        for shard in trace.scan(scans).map_err(|error| SumcheckError::Backend {
-            source: Box::new(error),
-        })? {
+        let shards = trace
+            .scan(scans)
+            .map_err(|error| SumcheckKernelError::ComputeBackend {
+                backend: "cuda",
+                message: error.to_string(),
+            })?;
+        for shard in shards {
             folds.extend_from_slice(shard.as_chunks::<3>().0);
         }
         Ok(folds)
@@ -163,10 +168,7 @@ impl RegistersKernels<Scalar> {
         let dimension = |n| {
             u32::try_from(n).map_err(|_| CudaError::Contract {
                 operation: "registers grid",
-                violation: Violation::TooLarge {
-                    len: n,
-                    element_bytes: size_of::<Scalar>(),
-                },
+                violation: Violation::LaunchDimension { len: n },
             })
         };
         let terms = dimension(weights.len())?;

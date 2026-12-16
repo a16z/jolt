@@ -2,17 +2,23 @@
 
 use std::sync::Arc;
 
+use jolt_claims::protocols::jolt::geometry::dimensions::TraceDimensions;
 use jolt_claims::protocols::jolt::JoltOneHotConfig;
+use jolt_field::Ring;
+use jolt_kernels::ProverInputs;
 use jolt_program::execution::{JoltProgram, TraceData, TraceOutput};
 use jolt_program::preprocess::{BytecodePreprocessing, JoltProgramPreprocessing};
 use jolt_riscv::{
     JoltInstructionKind as Kind, JoltInstructionRow, JoltTraceRow, NormalizedOperands, RamRead,
     RamWrite, RegisterRead, RegisterState, RegisterWrite, RV64IMAC_JOLT,
 };
+use jolt_verifier::stages::stage3::registers_claim_reduction::{
+    RegistersClaimReduction, RegistersClaimReductionChallenges, RegistersClaimReductionInputClaims,
+};
 use jolt_witness::{JoltVmWitnessConfig, JoltVmWitnessInputs, RowSource, TraceBackend};
 
-use crate::slot::PlanContext;
-use crate::{CudaBackend, CudaConfig, CudaError};
+use crate::slot::{Decline, DeviceKernel, PlanContext};
+use crate::{CudaBackend, CudaConfig, CudaError, Registers, Scalar};
 
 fn fixture(log_t: usize, physical: usize) -> TraceBackend {
     let load = JoltInstructionRow {
@@ -35,9 +41,20 @@ fn fixture(log_t: usize, physical: usize) -> TraceBackend {
         },
         ..Default::default()
     };
+    let add = JoltInstructionRow {
+        instruction_kind: Kind::ADD,
+        address: load.address + 8,
+        operands: NormalizedOperands {
+            rs1: Some(1),
+            rs2: Some(2),
+            rd: Some(3),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
     let preprocessing = Arc::new(JoltProgramPreprocessing {
         bytecode: BytecodePreprocessing::preprocess(
-            vec![load, store],
+            vec![load, store, add],
             load.address as u64,
             RV64IMAC_JOLT,
         )
@@ -48,7 +65,7 @@ fn fixture(log_t: usize, physical: usize) -> TraceBackend {
     });
     let rows = (0..physical)
         .map(|i| {
-            let address = 0x1000 + (i as u64 / 2) * 8;
+            let address = 0x1000 + (i as u64 / 3) * 8;
             let value = u64::MAX.wrapping_sub(address.wrapping_mul(0x98ab_7654_3210));
             let mut registers = RegisterState {
                 rs1: Some(RegisterRead {
@@ -57,26 +74,37 @@ fn fixture(log_t: usize, physical: usize) -> TraceBackend {
                 }),
                 ..Default::default()
             };
-            if i % 2 == 0 {
+            if i % 3 == 0 {
                 registers.rd = Some(RegisterWrite {
                     register: 2,
                     pre_value: 0,
                     post_value: value,
                 });
                 JoltTraceRow::new(load, registers, RamRead { address, value }.into(), 1)
-            } else {
+            } else if i % 3 == 1 {
                 registers.rs2 = Some(RegisterRead { register: 2, value });
                 JoltTraceRow::new(
                     store,
                     registers,
                     RamWrite {
                         address,
-                        pre_value: value,
+                        pre_value: !value,
                         post_value: value,
                     }
                     .into(),
                     2,
                 )
+            } else {
+                registers.rs2 = Some(RegisterRead {
+                    register: 2,
+                    value: !value,
+                });
+                registers.rd = Some(RegisterWrite {
+                    register: 3,
+                    pre_value: value,
+                    post_value: value ^ address.rotate_left(17),
+                });
+                JoltTraceRow::new(add, registers, Default::default(), 3)
             }
             .unwrap()
         })
@@ -119,6 +147,38 @@ fn shards_stop_at_the_physical_prefix() {
 }
 
 #[test]
+fn registers_decline_shards_below_the_minimum() {
+    let log_t = 10;
+    let witness = fixture(log_t, 1000);
+    let zero = Scalar::from_u64(0);
+    let relation = RegistersClaimReduction::new(TraceDimensions::new(log_t), vec![zero; log_t]);
+    let claims = RegistersClaimReductionInputClaims {
+        rd_write_value: zero,
+        rs1_value: zero,
+        rs2_value: zero,
+    };
+    let challenges = RegistersClaimReductionChallenges { gamma: zero };
+    let points = Default::default();
+    let plan = |workers| {
+        Registers.plan(
+            PlanContext {
+                workers,
+                rows: witness.random_access().unwrap(),
+                resident: false,
+            },
+            &ProverInputs {
+                relation: &relation,
+                claims: &claims,
+                challenges: &challenges,
+                points: &points,
+            },
+        )
+    };
+    assert!(plan(2).is_ok());
+    assert_eq!(plan(4).err(), Some(Decline::BelowMinimumSize));
+}
+
+#[test]
 fn invalid_gang_size_fails_before_opening_devices() {
     let result = CudaBackend::new(CudaConfig {
         devices: vec![0; 3],
@@ -129,26 +189,20 @@ fn invalid_gang_size_fails_before_opening_devices() {
 
 #[cfg(feature = "cuda")]
 mod gpu {
-    use jolt_claims::protocols::jolt::geometry::dimensions::TraceDimensions;
     use jolt_claims::protocols::jolt::{JoltPolynomialId, JoltVirtualPolynomial};
-    use jolt_field::Ring;
     use jolt_kernels::__device::{
         registers_suffix_vars, CpuRegistersScanner, OptimizedRegistersClaimReduction,
         RegistersScanner,
     };
-    use jolt_kernels::{KernelError, PrepareKernel, ProofSession, ProverInputs, ReferenceBackend};
+    use jolt_kernels::{KernelError, PrepareKernel, ProofSession, ReferenceBackend};
     use jolt_poly::{EqPolynomial, Polynomial};
     use jolt_verifier::stages::relations::ConcreteSumcheck;
-    use jolt_verifier::stages::stage3::registers_claim_reduction::{
-        RegistersClaimReduction, RegistersClaimReductionChallenges,
-        RegistersClaimReductionInputClaims,
-    };
     use jolt_witness::JoltWitnessOracle;
 
     use super::*;
     use crate::registers::CudaRegistersScanner;
     use crate::resident::ResidentTrace;
-    use crate::{Policy, Registers, Scalar};
+    use crate::Policy;
 
     #[test]
     fn register_tables_match_cpu_across_shards() {

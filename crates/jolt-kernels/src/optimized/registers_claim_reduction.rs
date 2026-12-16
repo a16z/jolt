@@ -109,6 +109,10 @@ impl<F: JoltField> PrepareKernel<F, RegistersClaimReduction<F>>
     }
 }
 
+/// The kernel in this module is the only production caller. It passes
+/// `gamma_sq` as `gamma` squared and `eq_prefix` as the equality table of
+/// `r_prefix`. A scanner may read either of a pair, and none checks one's
+/// values against the other's.
 #[doc(hidden)]
 pub trait RegistersScanner<F: JoltField>: Send + MaybeAllocative + 'static {
     /// One entry per low index, summing the batched columns over the high indices.
@@ -384,6 +388,8 @@ fn weighted_differences<F: JoltField, const N: usize>(
     };
     #[cfg(feature = "parallel")]
     if weights.len() >= 512 {
+        // The kernel passes `GruenSplitEqPolynomial` tables, whose lengths
+        // are powers of two, so the chunks below divide `weights`.
         const PAIRS: usize = 128;
         let live = &mut rows[..4 * weights.len()];
         let sums = live
@@ -545,13 +551,22 @@ mod tests {
 
     #[test]
     fn fused_bind_compacts_multiple_chunks_in_order() {
-        let row = |x| [Fr::from_u64(x), Fr::from_u64(2 * x), Fr::from_u64(1)];
+        let row = |x: u64| [x, 2 * x, x * x].map(Fr::from_u64);
         let mut rows: Vec<_> = (0..4096).map(row).collect();
-        let weights = vec![Fr::from_u64(1); 1024];
+        let weights: Vec<_> = (1..=1024).map(Fr::from_u64).collect();
         let sums = weighted_differences(&mut rows, &weights, Some(Fr::from_u64(7)));
-        assert_eq!(sums, [2048, 4096, 0].map(Fr::from_u64));
-        for (i, &bound) in rows[..2048].iter().enumerate() {
-            assert_eq!(bound, row(2 * i as u64 + 7));
+        // Bound row j is [2j + 7, 4j + 14, 4j^2 + 28j + 7], so pair i differs
+        // by [2, 4, 16i + 32] and carries weight i + 1.
+        assert_eq!(
+            sums,
+            [1_049_600, 2_099_200, 5_743_411_200].map(Fr::from_u64)
+        );
+        for (j, &bound) in rows[..2048].iter().enumerate() {
+            let j = j as u64;
+            assert_eq!(
+                bound,
+                [2 * j + 7, 4 * j + 14, 4 * j * j + 28 * j + 7].map(Fr::from_u64)
+            );
         }
     }
 

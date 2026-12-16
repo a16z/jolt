@@ -311,7 +311,7 @@ Kernel modules wrap the launcher in a safe function that establishes the bounds,
 | `Transient` | a failure after admission that leaves the context usable, such as `CUDA_ERROR_OUT_OF_MEMORY` after another process took the memory | fail the proof; the caller may re-prove on the GPU or the CPU |
 | `Fault` | `CUDA_ERROR_LAUNCH_TIMEOUT`, illegal or misaligned address, lost device, uncorrectable ECC, a launcher contract violation, non-canonical readback | fail the proof; the caller may re-prove on the CPU |
 
-**Sticky errors.** NVIDIA documents that after a launch timeout, an illegal or misaligned address, and several other launch failures, every later CUDA call in the process returns the same error until the process restarts. `CudaError::is_sticky()` reports those codes. Retiring and rebuilding the gang cannot recover from them: a `CudaBackend` that has seen a sticky error refuses every later proof with it, and another GPU attempt needs a fresh process. A CPU re-prove in the same process is unaffected.
+**Sticky errors.** NVIDIA documents that after a launch timeout, an illegal or misaligned address, and several other failures, the process must be terminated and relaunched to use CUDA again; after most of them every later CUDA call in the process returns the same error. `CudaError::is_sticky()` reports those codes. Retiring and rebuilding the gang cannot recover from them: a `CudaBackend` that has seen a sticky error refuses every later proof with it, and another GPU attempt needs a fresh process. A CPU re-prove in the same process is unaffected.
 
 **Gang.** `DeviceGang` runs one persistent host thread per worker, and each thread owns its `Context`. Callers install `GangService` implementations through a `ServiceFactory`. Requests and replies are owned `Send` values, and replies are gathered in worker order.
 
@@ -380,11 +380,9 @@ Uni-skip, commit, joint-opening and RAM-initial-opening slots get the same wrapp
 - Because a `ProofSession` is bound to exactly one witness by `KernelContext`, residency needs no identity key. PR #1618 keyed it by the witness's address.
 - Kernel-specific derived columns are separate session entries owned by their kernel families, released when their last consumer finishes.
 
-**Error vocabulary.** B1 adds two variants:
-- `KernelError::Device { source: Box<dyn Error + Send + Sync> }` in `jolt-kernels`;
-- `SumcheckError::Backend { source: Box<dyn Error + Send + Sync> }` in `jolt-sumcheck`, so an in-round device failure keeps its cause instead of collapsing into `MissingEvaluationSource` as it does in PR #1618.
+**Error vocabulary.** B1 adds `KernelError::Device { source: Box<dyn Error + Send + Sync> }` in `jolt-kernels` for a failure during `prepare`. An in-round device failure is a `SumcheckKernelError::ComputeBackend { backend, message }`, which #2583 added. It carries the driver error's message instead of collapsing into `MissingEvaluationSource` as it does in PR #1618, but not the `CudaError`, so neither its class nor whether it is sticky can be read from it. The failure retires the gang, and the slot's next `prepare` returns `GangRetired`, or the sticky status, in a `KernelError::Device`. Neither error carries the failure's own class.
 
-Both are backend-agnostic and ungated, so `jolt-metal` can use them too.
+`KernelError::Device` and `SumcheckKernelError::ComputeBackend` are backend-agnostic and ungated, so `jolt-metal` can use them too.
 
 **Provenance (S1).** Each batch member's `<Relation>::prepare` span records `kernel`, the type of the `SumcheckKernel` it built, from `SumcheckKernel::implementation()` (default `std::any::type_name::<Self>()`). `jolt-profiling` collects the `kernel` field of every span whose tracing target starts with `jolt_` into `summary.json` as `kernels: [{span, kernel}]`, one entry per distinct pair, in trace order. It skips other spans, because Akita's `stage3_setup_*` spans use the same field name. The record tells two implementations apart only when they are different kernel types, so a device-backed implementation must be a different type from its CPU fallback (invariant 7):
 - A scanner-generic kernel names its scanner type, so a scanner port shows the CUDA scanner when its `DeviceSlot` is admitted and the CPU scanner when it declines.
@@ -393,7 +391,7 @@ Both are backend-agnostic and ungated, so `jolt-metal` can use them too.
 - A record is written only when a member runs. An optional member whose instance is absent, such as an advice phase in a proof without advice, records nothing.
 - The factory is not recorded, so two factories that build the same kernel type share an entry. Most eager and streaming pairs do: the eager and streaming RAM RA virtualization factories both build a `RamRaVirtualizationKernel`. So do some reference and optimized pairs: both tiers' advice claim-reduction factories build a `CycleReductionKernel`. The summary's `run.backend` and `run.streaming_families` tell such runs apart. The span label identifies the slot, since the registry has one `PrepareKernel` slot per relation.
 - The uni-skip, commit, RAM-initial-opening, joint-opening and round-scheduler slots gain a record in the PR that gives them their first device implementation.
-- B1 adds the decline reason: a declining `DeviceSlot` records its `Decline` on the same span, and the summary's record gains `declined`.
+- B1 adds a device slot's fields: on the same span a `DeviceSlot` records `gang_size`, then `plan_bytes` once it has a plan and its `Decline` when it declines. The summary's record gains `gang_size`, `plan_bytes` and `declined`, and `kernels` holds one entry per distinct record instead of per pair.
 
 **Configuration.**
 
@@ -591,7 +589,7 @@ S1 and A1 can proceed in parallel. After A2, the A3 → A4 chain and A5 proceed 
   - the `jolt-kernels-cuda` crate, with features `cuda` (nvcc, embedding), `zk`, `field-inline` and `akita`, forwarding to `jolt-kernels`;
   - `CudaConfig`, `CudaBackend::{new, install}` for `Fr` and `Fp128`, `DeviceKernel`, `DeviceSlot`, `Decline`;
   - `ResidentTrace`, with `jolt-riscv`'s trace-row description and the generated `jolt/trace_row.cuh`;
-  - `KernelError::Device` and `SumcheckError::Backend`;
+  - `KernelError::Device`;
   - `RegistersScanner` in `jolt-kernels`' `optimized::registers_claim_reduction`, with the existing code as `CpuRegistersScanner`, exported with the kernel's scanner constructor through `jolt_kernels::__device`;
   - the CUDA registers scanner, templated over `CudaField`;
   - the `jolt-prover` `cuda` feature with `--backend cuda`, `--gpus`, `--cuda-strict`, and the `summary.json` sections;

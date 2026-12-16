@@ -105,7 +105,8 @@ pub enum CudaError {
 
     /// A driver call failed. `operation` is the call's exported symbol,
     /// followed by the attribute for `cuDeviceGetAttribute` and the pool
-    /// attributes.
+    /// attributes. A gang retired by a sticky status reports that status
+    /// from every later call with the operation `earlier CUDA wave`.
     #[error("{operation} failed: {status}")]
     Driver {
         operation: &'static str,
@@ -135,7 +136,10 @@ pub enum CudaError {
     #[error("CUDA device {ordinal} does not support stream-ordered memory pools")]
     NoMemoryPools { ordinal: u32 },
 
-    #[error("CUDA device {ordinal} has compute capability {capability}, need 7.5 or later")]
+    #[error(
+        "CUDA device {ordinal} has compute capability {capability}, need {} or later",
+        ComputeCapability::FLOOR
+    )]
     UnsupportedDevice {
         ordinal: u32,
         capability: ComputeCapability,
@@ -176,9 +180,8 @@ pub enum CudaError {
 
     /// All failures from one startup, installation or request wave. The
     /// most severe class wins, breaking ties by lowest worker index. Keep
-    /// the others because any one of them can be a driver failure that
-    /// every later CUDA call in the process repeats (the "Sticky errors" of
-    /// `specs/2585-cuda-scaffolding.md`).
+    /// the others because any one of them can be a sticky driver failure
+    /// (the "Sticky errors" of `specs/2585-cuda-scaffolding.md`).
     #[error("{primary}")]
     Wave {
         #[source]
@@ -222,6 +225,10 @@ pub enum Violation {
     /// `len` elements of `element_bytes` bytes overflow `usize`.
     #[error("{len} elements of {element_bytes} bytes overflow usize")]
     TooLarge { len: usize, element_bytes: usize },
+    /// A grid dimension or kernel argument of `len` exceeds the `u32` that a
+    /// launch passes.
+    #[error("a launch dimension of {len} does not fit in 32 bits")]
+    LaunchDimension { len: usize },
     #[error("a gang needs 1, 2, 4 or 8 workers, got {workers}")]
     GangSize { workers: usize },
     #[error("a wave needs one request per worker, got {requests} for {workers} workers")]
@@ -233,8 +240,9 @@ pub enum Violation {
 }
 
 impl CudaError {
-    /// CUDA 12.8's cuda.h specifies that these errors poison the entire
-    /// process. A wave can report one behind a different primary failure.
+    /// True for each status that CUDA 12.8's cuda.h documents as requiring
+    /// the process to be terminated and relaunched. A wave can report one
+    /// behind a different primary failure.
     pub fn is_sticky(&self) -> bool {
         self.sticky_status().is_some()
     }
@@ -251,7 +259,7 @@ impl CudaError {
             | Self::ComputeModeProhibited { status, .. }
             | Self::ModuleLoad { status }
             | Self::KernelLookup { status, .. }
-                if matches!(status.code, 226 | 700 | 702 | 714..=719 | 721) =>
+                if matches!(status.code, 226 | 700 | 702 | 714..=719 | 721 | 810 | 911) =>
             {
                 Some(*status)
             }
@@ -350,8 +358,39 @@ mod tests {
         assert!(classes.is_sorted_by(|lesser, greater| lesser < greater));
     }
 
-    /// The class of each error the runtime raises itself, as the README's
-    /// Errors table gives it.
+    /// The statuses whose cuda.h (CUDA 12.8) description says the process
+    /// must be terminated and relaunched are sticky in every variant that
+    /// carries a status, and no other status up to `CUDA_ERROR_UNKNOWN` is.
+    #[test]
+    fn restart_statuses_are_sticky() {
+        let restart = [226, 700, 702, 714, 715, 716, 717, 718, 719, 721, 810, 911];
+        for code in 0..=999 {
+            let status = DriverStatus {
+                code,
+                name: None,
+                description: None,
+            };
+            let errors = [
+                CudaError::Init { status },
+                CudaError::ComputeModeProhibited { ordinal: 0, status },
+                CudaError::Driver {
+                    operation: "cuLaunchKernel",
+                    status,
+                },
+                CudaError::ModuleLoad { status },
+                CudaError::KernelLookup {
+                    name: "absent".to_owned(),
+                    status,
+                },
+            ];
+            for error in errors {
+                assert_eq!(error.is_sticky(), restart.contains(&code), "{error}");
+            }
+        }
+    }
+
+    /// Variants that fix their class themselves, whatever status they carry,
+    /// have the class the README's Errors table gives.
     #[test]
     fn runtime_errors_have_the_specified_class() {
         // `CUDA_ERROR_NO_BINARY_FOR_GPU` and `CUDA_ERROR_NOT_FOUND`.
@@ -366,6 +405,13 @@ mod tests {
                 ErrorClass::Unavailable,
             ),
             (CudaError::NoDeviceCode, ErrorClass::Unavailable),
+            (
+                CudaError::UnsupportedDevice {
+                    ordinal: 0,
+                    capability: ComputeCapability { major: 7, minor: 0 },
+                },
+                ErrorClass::Unavailable,
+            ),
             (
                 CudaError::ModuleLoad { status: no_binary },
                 ErrorClass::Setup,

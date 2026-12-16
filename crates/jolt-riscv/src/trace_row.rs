@@ -208,8 +208,9 @@ pub struct JoltTraceRow {
 use layout::{LOAD, STORE};
 
 /// Physical offsets in the row and the logical decoding shared by native
-/// accessors and device header generators. Only the checked constructor
-/// creates rows, so Load and Store are mutually exclusive.
+/// accessors and device header generators. No instruction sets both Load and
+/// Store (the `load_store_exclusive` test in `instructions` pins the flag
+/// table), so a decoder may test the two flags in either order.
 #[doc(hidden)]
 pub mod layout {
     use super::{CircuitFlags, JoltTraceRow, TraceValueSlots};

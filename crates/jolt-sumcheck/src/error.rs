@@ -321,10 +321,6 @@ pub enum SumcheckError<F: Field> {
     /// state returned `None` because every one of its rounds is already bound.
     #[error("round {round}: the equality state has no unbound round")]
     InvalidEqRoundState { round: usize },
-    #[error("backend failure: {source}")]
-    Backend {
-        source: Box<dyn Error + Send + Sync>,
-    },
 }
 
 impl<F: Field> From<VerificationError> for SumcheckError<F> {
