@@ -89,7 +89,10 @@ impl PlanContext {
         self.trace_with(|_| scratch_bytes)
     }
 
-    fn trace_with(self, scratch_bytes: impl Fn(usize) -> usize) -> Result<Plan, Decline> {
+    pub(crate) fn trace_with(
+        self,
+        scratch_bytes: impl Fn(usize) -> usize,
+    ) -> Result<Plan, Decline> {
         let shard = self.rows.cycles() / self.workers;
         let physical = self.rows.physical_cycles();
         let mut shards = Vec::with_capacity(self.workers);
