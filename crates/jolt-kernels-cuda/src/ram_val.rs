@@ -13,6 +13,7 @@ use jolt_witness::JoltWitnessPlane;
 
 use crate::abi::RamValKernels;
 use crate::prefix::dimension;
+use crate::ram::address_eq_fields;
 use crate::resident::{ResidentTrace, Runtime};
 use crate::rounds::{combine, download, round_error, upload, Buffer, HOST_PAIRS, TERMS, THREADS};
 use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
@@ -55,7 +56,7 @@ impl DeviceKernel<Relation> for RamVal {
             return Err(Decline::UnsupportedShape("RAM value LT shard"));
         }
         let lt = low + 2 * (high / cx.workers);
-        let address = (1usize << (log_k / 2)) + (1usize << log_k.div_ceil(2));
+        let address = address_eq_fields(log_k);
         let physical = cx.rows.physical_cycles();
         cx.trace_with(|worker| {
             let live = physical.saturating_sub(worker * local).min(local);

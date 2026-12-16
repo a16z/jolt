@@ -19,6 +19,7 @@ use crate::input::{InputRequest, InputWorker};
 use crate::output::{OutputRequest, OutputWorker};
 use crate::raf::RafRequest;
 use crate::ram::RamFinal;
+use crate::ram_ra::{RaRequest, RaWorker};
 use crate::ram_rw::{RamRequest, RamWorker, ShardRow};
 use crate::ram_val::{ValRequest, ValWorker};
 use crate::reg_rw::{RegReply, RegRequest, RegWorker};
@@ -66,6 +67,7 @@ impl ServiceFactory for Factory {
             initial: InitialKernels::load(context)?,
             input: InputWorker::load(context)?,
             reg_rw: RegWorker::load(context)?,
+            ram_ra: RaWorker::default(),
             ram_rw: RamWorker::load(context)?,
             ram_val: ValWorker::load(context)?,
             output: OutputWorker::load(context)?,
@@ -85,6 +87,7 @@ struct Worker {
     initial: InitialKernels<Scalar>,
     input: InputWorker,
     reg_rw: RegWorker,
+    ram_ra: RaWorker,
     ram_rw: RamWorker,
     ram_val: ValWorker,
     output: OutputWorker,
@@ -112,6 +115,7 @@ enum Request {
     Raf(RafRequest),
     Initial(InitialRequest),
     RamVal(ValRequest),
+    RamRa(RaRequest),
     Release,
 }
 
@@ -146,6 +150,13 @@ impl GangService for Worker {
             Request::Raf(scan) => self
                 .raf
                 .scan(context, Self::rows(&self.traces, id)?, scan)?,
+            Request::RamRa(scan) => self.ram_ra.scan(
+                context,
+                id,
+                Self::rows(&self.traces, id)?,
+                &self.reductions,
+                scan,
+            )?,
             Request::RamVal(scan) => {
                 self.ram_val
                     .scan(context, id, Self::rows(&self.traces, id)?, scan)?
@@ -186,6 +197,7 @@ impl GangService for Worker {
             Request::Idle => Vec::new(),
             Request::Release => {
                 self.reg_rw.release(id);
+                self.ram_ra.release(id);
                 self.ram_rw.release(id);
                 self.ram_val.release(id);
                 #[cfg(not(feature = "field-inline"))]
@@ -382,6 +394,13 @@ impl ResidentTrace {
         scans: impl Iterator<Item = RafRequest>,
     ) -> Result<Vec<Vec<Scalar>>, CudaError> {
         self.wave(scans.map(Request::Raf))
+    }
+
+    pub fn ram_ra(
+        &self,
+        scans: impl Iterator<Item = RaRequest>,
+    ) -> Result<Vec<Vec<Scalar>>, CudaError> {
+        self.wave(scans.map(Request::RamRa))
     }
 
     pub fn ram_val(

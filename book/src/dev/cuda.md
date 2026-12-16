@@ -5,7 +5,8 @@ selection. It accelerates stage 1 Spartan outer and stage 2 Spartan product on
 the ordinary RV64 profile. Both profiles accelerate instruction claim
 reduction, RAM read/write, RAM output check and RAM RAF evaluation in
 stage 2, plus Spartan shift, registers claim reduction and instruction
-input in stage 3 and register read/write and RAM value checking in stage 4.
+input in stage 3, register read/write and RAM value checking in stage 4,
+and RAM RA claim reduction in stage 5.
 Dory uses BN254 Fr and Akita uses Fp128. PCS commitments and openings
 run on the host.
 
@@ -60,6 +61,12 @@ address rounds. The mask pass also validates register indices and collects
 the live register set. Workers pack these columns in warp multiples and
 bind in place, doubling the distance between surviving rows. The eager
 stage 5 host kernel requests destination bytes only when it needs them.
+
+Stage 5 reduces the RAM read-address claims from RAF evaluation, read/write
+and value checking. Each device computes all three prefix tables in one
+pass over its resident rows. It saves one packed address per physical row
+until the prefix binds, then folds those addresses against the challenges.
+The optimized host kernel runs both sets of rounds and checks the openings.
 
 The first admitted slot that needs trace rows uploads them once per
 proof. Each CUDA worker can reuse two 4 MiB pinned buffers across proofs.
