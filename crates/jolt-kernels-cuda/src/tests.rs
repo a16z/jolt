@@ -197,7 +197,10 @@ fn invalid_gang_size_fails_before_opening_devices() {
 }
 
 #[cfg(feature = "cuda")]
-pub(crate) mod gpu {
+mod gpu {
+    #[cfg(not(feature = "field-inline"))]
+    mod product;
+
     use jolt_claims::protocols::jolt::{JoltPolynomialId, JoltVirtualPolynomial};
     use jolt_kernels::__device::{
         claim_reduction_suffix_vars, ClaimReductionScanner, CpuRegistersScanner,
@@ -267,7 +270,7 @@ pub(crate) mod gpu {
         }
     }
 
-    pub(crate) fn check_rounds<R: ConcreteSumcheck<Scalar>>(
+    fn check_rounds<R: ConcreteSumcheck<Scalar>>(
         actual: &mut dyn SumcheckKernel<Scalar, Relation = R>,
         expected: &mut dyn SumcheckKernel<Scalar, Relation = R>,
         claims: &SumcheckInputClaims<Scalar, R>,
@@ -370,7 +373,7 @@ pub(crate) mod gpu {
         check_instruction(&backend, &mut ProofSession::default(), &witness, &tau, true);
     }
 
-    pub(crate) fn check_instruction(
+    fn check_instruction(
         backend: &CudaBackend,
         session: &mut ProofSession,
         witness: &TraceBackend,
