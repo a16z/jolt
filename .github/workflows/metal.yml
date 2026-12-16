@@ -61,7 +61,7 @@ jobs:
       - name: Lint Akita Metal code
         run: cargo clippy -p jolt-akita --features metal --all-targets -- -D warnings
       - name: Lint the Metal prover
-        run: cargo clippy -p jolt-prover --features akita,metal,profiling --all-targets -- -D warnings
+        run: cargo clippy -p jolt-prover --features akita,metal,profiling,prover-fixtures --all-targets -- -D warnings
       # Hosted runners are virtual machines whose GPU may be below Apple
       # family 7. The GPU tests then cannot run here, and their results come
       # from the local report posted on the PR (crates/jolt-metal/README.md).

@@ -549,24 +549,23 @@ mod matrix {
         }
     }
 
-    #[cfg(feature = "cuda")]
-    mod gpu {
-        use std::any::type_name;
+    /// Proofs made under a subscriber that captures which kernel each batch
+    /// member's prepare span reports, and whether its device slot declined.
+    #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
+    mod served {
         use std::collections::BTreeMap;
         use std::fmt::Debug;
         use std::sync::{Arc, Mutex};
 
         #[cfg(feature = "akita")]
-        use jolt_akita::{AkitaField as Scalar, AkitaScheme as Scheme};
+        pub(super) use jolt_akita::AkitaField as Scalar;
+        #[cfg(feature = "akita")]
+        use jolt_akita::AkitaScheme as Scheme;
         #[cfg(not(feature = "akita"))]
         use jolt_dory::DoryScheme as Scheme;
         #[cfg(not(feature = "akita"))]
-        use jolt_field::Fr as Scalar;
-        use jolt_kernels::__device::CpuRegistersScanner;
-        use jolt_kernels_cuda::{CudaBackend, CudaConfig, Policy};
+        pub(super) use jolt_field::Fr as Scalar;
         use jolt_prover::JoltBackend;
-        #[cfg(not(feature = "field-inline"))]
-        use jolt_prover::ProverConfig;
         use tracing::field::Field;
         use tracing::span::{Id, Record};
         use tracing_subscriber::layer::{Context, SubscriberExt};
@@ -574,8 +573,8 @@ mod matrix {
 
         use super::{mode, GuestCase};
 
-        type Backend = JoltBackend<Scalar, Scheme>;
-        type ServedBy = BTreeMap<(&'static str, &'static str), String>;
+        pub(super) type Backend = JoltBackend<Scalar, Scheme>;
+        pub(super) type ServedBy = BTreeMap<(&'static str, &'static str), String>;
 
         #[derive(Clone, Default)]
         struct Capture(Arc<Mutex<ServedBy>>);
@@ -600,7 +599,7 @@ mod matrix {
             }
         }
 
-        fn prove(case: &GuestCase, backend: Backend) -> (Vec<u8>, ServedBy) {
+        pub(super) fn prove(case: &GuestCase, backend: Backend) -> (Vec<u8>, ServedBy) {
             let capture = Capture::default();
             let subscriber = Registry::default().with(capture.clone());
             let proof = tracing::subscriber::with_default(subscriber, || {
@@ -626,6 +625,20 @@ mod matrix {
             let served = std::mem::take(&mut *capture.0.lock().expect("capture"));
             (proof, served)
         }
+    }
+
+    #[cfg(feature = "cuda")]
+    mod gpu {
+        use std::any::type_name;
+
+        use jolt_kernels::__device::CpuRegistersScanner;
+        use jolt_kernels_cuda::{CudaBackend, CudaConfig, Policy};
+        #[cfg(not(feature = "field-inline"))]
+        use jolt_prover::ProverConfig;
+
+        #[cfg(not(feature = "field-inline"))]
+        use super::served::Scalar;
+        use super::served::{prove, Backend};
 
         fn check(gangs: &[&[u32]]) {
             // The exact-domain run has no padding row and is mostly a no-op
@@ -694,6 +707,54 @@ mod matrix {
         #[ignore = "scripts/cuda-campaign.sh requires two physical GPUs"]
         fn strict_two_devices() {
             strict(&[&[0, 1]]);
+        }
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    mod metal {
+        use super::served::{prove, Backend};
+
+        /// The members whose Metal kernel can decline, each with the module of
+        /// the kernel it builds otherwise.
+        const DEVICE_SLOTS: [(&str, &str); 3] = [
+            (
+                "InstructionInput::prepare",
+                "jolt_kernels::metal::instruction_input::",
+            ),
+            (
+                "RegistersReadWriteChecking::prepare",
+                "jolt_kernels::metal::registers_read_write::",
+            ),
+            (
+                "InstructionRaVirtualization::prepare",
+                "jolt_kernels::metal::instruction_ra_virtualization::",
+            ),
+        ];
+
+        /// The 2^18-row trace is above the instruction RA kernel's minimum
+        /// size and below the other two's. The commitment and opening stay on
+        /// the CPU (`jolt_akita::set_metal_pcs` is off), so the proofs can
+        /// differ only through the stage 1-7 kernels.
+        #[test]
+        fn proof_matches_cpu_and_a_cpu_kernel_serves_only_a_recorded_decline() {
+            let case = super::fibonacci_ring_512();
+            let (cpu, cpu_served) = prove(&case, Backend::optimized());
+            let (proof, served) = prove(&case, Backend::metal().expect("open the Metal device"));
+            assert!(proof == cpu, "proof bytes changed on Metal");
+            for (member, device_module) in DEVICE_SLOTS {
+                let kernel = &served[&(member, "kernel")];
+                match served.get(&(member, "declined")) {
+                    Some(decline) => assert_eq!(
+                        kernel,
+                        &cpu_served[&(member, "kernel")],
+                        "{member} declined ({decline}) to a kernel other than the CPU backend's"
+                    ),
+                    None => assert!(
+                        kernel.starts_with(device_module),
+                        "{member} was served by {kernel} with no recorded decline"
+                    ),
+                }
+            }
         }
     }
 
