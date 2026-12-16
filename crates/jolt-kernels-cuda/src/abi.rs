@@ -185,3 +185,24 @@ kernels! {
         fn raf_reduce(words: u32, sums: DevicePtr<u64>, out: DevicePtrMut<F>);
     }
 }
+
+kernels! {
+    pub struct RamValKernels<F: CudaField> {
+        /// Cover ceil(live/2) pairs in whole warps. Rows are complete. Words
+        /// is a power of two, address holds 2^log_width low and words/2^log_width
+        /// high equality weights. LT stores high base and scale tables of height
+        /// high, then 2^log_low low values. Its domain includes the zero partner
+        /// of an odd prefix. Both shifts are below 32. Emit four partials per block
+        /// including validation.
+        fn val_native(rows: DevicePtr<u8>, live: u32, lowest: u64, words: u32, address: DevicePtr<F>, log_width: u32, lt: DevicePtr<F>, high: u32, log_low: u32, out: DevicePtrMut<F>);
+        /// As val_native over ceil(live/4) groups, with validated addresses.
+        /// Cover LT pairs over ceil(live/2) bound rows, dense if log_low is zero.
+        /// Write two fields per bound row. Unless gathering, write three partials
+        /// per block.
+        fn val_first(rows: DevicePtr<u8>, live: u32, lowest: u64, words: u32, address: DevicePtr<F>, log_width: u32, lt: DevicePtr<F>, high: u32, log_low: u32, r: F, gather: u32, dst: DevicePtrMut<F>, out: DevicePtrMut<F>);
+        /// As val_first, reading two fields per live row from a distinct source.
+        fn val_bind(src: DevicePtr<F>, live: u32, lt: DevicePtr<F>, high: u32, log_low: u32, r: F, gather: u32, dst: DevicePtrMut<F>, out: DevicePtrMut<F>);
+        /// One block of whole warps per result, reducing blocks partials each.
+        fn val_reduce(partials: DevicePtr<F>, blocks: u32, out: DevicePtrMut<F>);
+    }
+}

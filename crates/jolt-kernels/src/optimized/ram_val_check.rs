@@ -6,6 +6,8 @@
 //! `LT + γ` in ~√T space. [`IncColumn`] derives `inc` from raw trace values
 //! for two rounds, then retains an explicit prefix with a zero suffix.
 
+pub(crate) mod device;
+
 use jolt_claims::protocols::jolt::{JoltDerivedId, RamValCheckPublic};
 use jolt_field::{Accumulator, JoltField};
 use jolt_poly::{bind_prefix_in_place, UnivariatePoly};

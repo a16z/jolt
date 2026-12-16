@@ -19,6 +19,7 @@ use crate::output::{OutputRequest, OutputWorker};
 use crate::raf::RafRequest;
 use crate::ram::RamFinal;
 use crate::ram_rw::{RamRequest, RamWorker, ShardRow};
+use crate::ram_val::{ValRequest, ValWorker};
 use crate::shift::Scan as ShiftScan;
 use crate::slot::{device_error, Plan, TraceUse};
 #[cfg(not(feature = "field-inline"))]
@@ -62,6 +63,7 @@ impl ServiceFactory for Factory {
             spartan: SpartanWorker::load(context)?,
             input: InputWorker::load(context)?,
             ram_rw: RamWorker::load(context)?,
+            ram_val: ValWorker::load(context)?,
             output: OutputWorker::load(context)?,
             final_ram: RamFinal::default(),
             raf: RafKernels::load(context)?,
@@ -78,6 +80,7 @@ struct Worker {
     spartan: SpartanWorker,
     input: InputWorker,
     ram_rw: RamWorker,
+    ram_val: ValWorker,
     output: OutputWorker,
     final_ram: RamFinal,
     raf: RafKernels<Scalar>,
@@ -100,6 +103,7 @@ enum Request {
     Output(OutputRequest),
     Idle,
     Raf(RafRequest),
+    RamVal(ValRequest),
     Release,
 }
 
@@ -132,6 +136,10 @@ impl GangService for Worker {
             Request::Raf(scan) => self
                 .raf
                 .scan(context, Self::rows(&self.traces, id)?, scan)?,
+            Request::RamVal(scan) => {
+                self.ram_val
+                    .scan(context, id, Self::rows(&self.traces, id)?, scan)?
+            }
             Request::Input(scan) => {
                 self.input
                     .scan(context, id, Self::rows(&self.traces, id)?, scan)?
@@ -162,6 +170,7 @@ impl GangService for Worker {
             Request::Idle => Vec::new(),
             Request::Release => {
                 self.ram_rw.release(id);
+                self.ram_val.release(id);
                 #[cfg(not(feature = "field-inline"))]
                 self.spartan.release(id);
                 self.input.release(id);
@@ -356,6 +365,13 @@ impl ResidentTrace {
         scans: impl Iterator<Item = RafRequest>,
     ) -> Result<Vec<Vec<Scalar>>, CudaError> {
         self.wave(scans.map(Request::Raf))
+    }
+
+    pub fn ram_val(
+        &self,
+        scans: impl Iterator<Item = ValRequest>,
+    ) -> Result<Vec<Vec<Scalar>>, CudaError> {
+        self.wave(scans.map(Request::RamVal))
     }
 
     pub fn input(

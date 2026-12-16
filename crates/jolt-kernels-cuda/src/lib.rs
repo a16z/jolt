@@ -21,6 +21,7 @@ mod product;
 mod raf;
 mod ram;
 mod ram_rw;
+mod ram_val;
 mod registers;
 mod resident;
 mod rounds;
@@ -56,6 +57,7 @@ use output::Output;
 use product::CudaProduct;
 use raf::Raf;
 use ram_rw::RamRw;
+use ram_val::RamVal;
 use registers::Registers;
 use resident::Runtime;
 use shift::{Shift, IMAGE as SHIFT_IMAGE};
@@ -141,6 +143,7 @@ impl CudaBackend {
         &self,
         mut backend: JoltBackend<Scalar, PCS>,
     ) -> JoltBackend<Scalar, PCS> {
+        backend.ram_val_check = self.slot(RamVal, backend.ram_val_check);
         backend.ram_read_write = self.slot(RamRw, backend.ram_read_write);
         backend.ram_output_check = self.slot(Output, backend.ram_output_check);
         backend.instruction_input = self.slot(Input, backend.instruction_input);

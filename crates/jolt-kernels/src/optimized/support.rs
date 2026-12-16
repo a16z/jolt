@@ -1058,7 +1058,7 @@ pub(crate) enum SplitLt<F> {
 impl<F: JoltField> SplitLt<F> {
     /// Variables of `lt_lo` over a `vars`-variable point; `lt_hi` and
     /// `eq_hi` take the rest.
-    const fn lo_vars(vars: usize) -> usize {
+    pub(super) const fn lo_vars(vars: usize) -> usize {
         vars / 2
     }
 
