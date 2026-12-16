@@ -87,6 +87,7 @@ pub mod __device {
     };
     #[cfg(not(feature = "field-inline"))]
     pub use crate::optimized::prefix_product::SpartanRound;
+    pub use crate::optimized::ram_raf_evaluation::RamRafScanner;
     pub use crate::optimized::registers_claim_reduction::{
         CpuRegistersScanner, OptimizedRegistersClaimReduction,
     };

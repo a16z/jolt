@@ -3,7 +3,7 @@ use jolt_cuda::{AbiType, CudaError, Violation};
 use crate::slot::{Decline, Plan, PlanContext};
 use crate::Scalar;
 
-const MIN_CYCLES: usize = 512;
+pub(crate) const MIN_CYCLES: usize = 512;
 const MAX_Q_TILES: usize = 64;
 pub(crate) const THREADS: u32 = 256;
 

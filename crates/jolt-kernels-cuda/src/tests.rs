@@ -26,6 +26,14 @@ use crate::slot::{Decline, DeviceKernel, PlanContext};
 use crate::{CudaBackend, CudaConfig, CudaError, Input, Registers, Scalar};
 
 fn fixture(log_t: usize, physical: usize) -> TraceBackend {
+    fixture_with_addresses(log_t, physical, |i| 0x1000 + (i as u64 / 3) * 8)
+}
+
+fn fixture_with_addresses(
+    log_t: usize,
+    physical: usize,
+    address: impl Fn(usize) -> u64,
+) -> TraceBackend {
     let load = JoltInstructionRow {
         instruction_kind: Kind::LD,
         address: 0x8000_0000,
@@ -65,7 +73,7 @@ fn fixture(log_t: usize, physical: usize) -> TraceBackend {
             if i % 12 == 11 {
                 return JoltTraceRow::default();
             }
-            let address = 0x1000 + (i as u64 / 3) * 8;
+            let address = address(i);
             let value = u64::MAX.wrapping_sub(address.wrapping_mul(0x98ab_7654_3210));
             let mut registers = RegisterState {
                 rs1: Some(RegisterRead {
@@ -123,12 +131,15 @@ fn trace_backend(
     rows: Vec<JoltTraceRow>,
     bytecode: BytecodePreprocessing,
 ) -> TraceBackend {
-    let preprocessing = Arc::new(JoltProgramPreprocessing {
+    let mut preprocessing = JoltProgramPreprocessing {
         bytecode,
         ram: Default::default(),
         memory_layout: Default::default(),
         max_padded_trace_length: 1 << log_t,
-    });
+    };
+    preprocessing.memory_layout.trusted_advice_start = 0x1000;
+    preprocessing.memory_layout.untrusted_advice_start = 0x1000;
+    let preprocessing = Arc::new(preprocessing);
     let inputs = JoltVmWitnessInputs::new(
         &Arc::new(JoltProgram::default()),
         &preprocessing,
@@ -238,6 +249,7 @@ mod gpu {
     mod outer;
     #[cfg(not(feature = "field-inline"))]
     mod product;
+    mod raf;
 
     use jolt_claims::protocols::jolt::{JoltPolynomialId, JoltVirtualPolynomial};
     use jolt_kernels::__device::{

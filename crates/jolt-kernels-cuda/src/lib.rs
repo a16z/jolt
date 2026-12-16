@@ -17,6 +17,7 @@ mod outer;
 mod prefix;
 #[cfg(not(feature = "field-inline"))]
 mod product;
+mod raf;
 mod registers;
 mod resident;
 mod rounds;
@@ -49,6 +50,7 @@ use instruction::Instruction;
 use outer::CudaOuter;
 #[cfg(not(feature = "field-inline"))]
 use product::CudaProduct;
+use raf::Raf;
 use registers::Registers;
 use resident::Runtime;
 use shift::{Shift, IMAGE as SHIFT_IMAGE};
@@ -154,6 +156,7 @@ impl CudaBackend {
                 backend.spartan_product_remainder,
             );
         }
+        backend.ram_raf_evaluation = self.slot(Raf, backend.ram_raf_evaluation);
         backend.spartan_shift = self.slot(Shift, backend.spartan_shift);
         backend.registers_claim_reduction = self.slot(Registers, backend.registers_claim_reduction);
         backend

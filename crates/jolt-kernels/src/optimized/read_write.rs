@@ -346,6 +346,10 @@ impl<F: JoltField, R: ConcreteSumcheck<F>> ProveRounds<F, SumcheckKernelError<F>
 impl<F: JoltField, R: ConcreteSumcheck<F>> SumcheckKernel<F> for RamAddressKernel<F, R> {
     type Relation = R;
 
+    fn implementation(&self) -> &'static str {
+        self.inner.implementation()
+    }
+
     fn output_claims(
         &mut self,
         inputs: &SumcheckInputClaims<F, R>,

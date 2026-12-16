@@ -12,9 +12,10 @@ use jolt_kernels::{KernelError, ProofSession};
 use jolt_riscv::JoltTraceRow;
 use jolt_witness::{RandomAccessRows, RowSource};
 
-use crate::abi::{ClaimReductionKernels, ShiftKernels};
+use crate::abi::{ClaimReductionKernels, RafKernels, ShiftKernels};
 use crate::claim_reduction::{Reduction, Scan};
 use crate::input::{InputRequest, InputWorker};
+use crate::raf::RafRequest;
 use crate::shift::Scan as ShiftScan;
 use crate::slot::{device_error, Plan};
 #[cfg(not(feature = "field-inline"))]
@@ -57,6 +58,7 @@ impl ServiceFactory for Factory {
             #[cfg(not(feature = "field-inline"))]
             spartan: SpartanWorker::load(context)?,
             input: InputWorker::load(context)?,
+            raf: RafKernels::load(context)?,
             traces: HashMap::new(),
             staging: None,
         })
@@ -69,6 +71,7 @@ struct Worker {
     #[cfg(not(feature = "field-inline"))]
     spartan: SpartanWorker,
     input: InputWorker,
+    raf: RafKernels<Scalar>,
     traces: HashMap<u64, DeviceBuffer<u8>>,
     staging: Option<Staging>,
 }
@@ -83,6 +86,7 @@ enum Request {
     #[cfg(not(feature = "field-inline"))]
     Spartan(SpartanScan),
     Input(InputRequest),
+    Raf(RafRequest),
     Release,
 }
 
@@ -105,6 +109,9 @@ impl GangService for Worker {
                 self.reductions
                     .scan(context, Self::rows(&self.traces, id)?, reduction, scan)?
             }
+            Request::Raf(scan) => self
+                .raf
+                .scan(context, Self::rows(&self.traces, id)?, scan)?,
             Request::Input(scan) => {
                 self.input
                     .scan(context, id, Self::rows(&self.traces, id)?, scan)?
@@ -290,6 +297,13 @@ impl ResidentTrace {
         scans: impl Iterator<Item = SpartanScan>,
     ) -> Result<Vec<Vec<Scalar>>, CudaError> {
         self.wave(scans.map(Request::Spartan))
+    }
+
+    pub fn raf(
+        &self,
+        scans: impl Iterator<Item = RafRequest>,
+    ) -> Result<Vec<Vec<Scalar>>, CudaError> {
+        self.wave(scans.map(Request::Raf))
     }
 
     pub fn input(
