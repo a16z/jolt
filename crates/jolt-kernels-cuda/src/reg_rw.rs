@@ -278,9 +278,9 @@ impl RegWorker {
         request: RegRequest,
     ) -> Result<RegReply, CudaError> {
         let stream = context.stream(Lane::Compute);
-        let live = rows.len() / size_of::<JoltTraceRow>();
         match request {
             RegRequest::Start { plan, local, gamma } => {
+                let live = rows.len() / size_of::<JoltTraceRow>();
                 let groups = live.div_ceil(TILE);
                 let mut masks = DeviceBuffer::alloc(stream, groups * EDGES)?;
                 let mut dest = DeviceBuffer::alloc(stream, live)?;
@@ -324,7 +324,7 @@ impl RegWorker {
                     operation: "register worker state",
                     violation: Violation::MissingAllocation,
                 })?;
-                let scan = state.round(&self.kernels, stream, rows, live, pairs, bind, &low)?;
+                let scan = state.round(&self.kernels, stream, rows, pairs, bind, &low)?;
                 if pairs == 1 {
                     self.release(id);
                 }
@@ -344,11 +344,11 @@ impl State {
         kernels: &RegRwKernels<Scalar>,
         stream: Stream<'_>,
         rows: &DeviceBuffer<u8>,
-        live: usize,
         pairs: usize,
         bind: Option<Scalar>,
         low: &[Scalar],
     ) -> Result<RegisterScan<Scalar>, CudaError> {
+        let live = rows.len() / size_of::<JoltTraceRow>();
         let eq = self.scratch.next(pairs, bind.is_some())?;
         if live == 0 {
             return if pairs == 1 {
