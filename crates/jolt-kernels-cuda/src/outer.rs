@@ -206,7 +206,12 @@ impl OuterScanner<Scalar> for CudaOuter {
 
 pub(crate) struct OuterWorker {
     kernels: OuterKernels<Scalar>,
-    tables: HashMap<u64, Tables>,
+    tables: HashMap<u64, Workspace>,
+}
+
+enum Workspace {
+    Reserved { data: Buffer, spare: Buffer },
+    Active(Tables),
 }
 
 struct Tables {
@@ -228,6 +233,24 @@ impl OuterWorker {
 
     pub(crate) fn release(&mut self, id: u64) {
         let _ = self.tables.remove(&id);
+    }
+
+    fn reserved(&mut self, id: u64, pairs: usize) -> Result<(Buffer, Buffer), CudaError> {
+        let Some(Workspace::Reserved { data, spare }) = self.tables.remove(&id) else {
+            return Err(CudaError::Contract {
+                operation: "outer table reservation",
+                violation: Violation::MissingAllocation,
+            });
+        };
+        for (from, to) in [(data.len(), 4 * pairs), (spare.len(), 2 * pairs)] {
+            if from != to {
+                return Err(CudaError::Contract {
+                    operation: "outer table reservation",
+                    violation: Violation::LengthMismatch { from, to },
+                });
+            }
+        }
+        Ok((data, spare))
     }
 
     #[expect(
@@ -261,6 +284,10 @@ impl OuterWorker {
         };
         let grid = Grid::new(blocks * groups, THREADS);
         let mut partials = Buffer::alloc(stream, blocks as usize * columns)?;
+        let reserve = match &scan {
+            Scan::Rows { uniskip: true, .. } => Some(terms),
+            _ => None,
+        };
         match scan {
             Scan::Rows { next, eq, uniskip } => {
                 let weights = upload(stream, &eq.values)?;
@@ -301,8 +328,7 @@ impl OuterWorker {
             }
             Scan::Tables { next, weights, .. } => {
                 let coefficients = upload(stream, &weights)?;
-                let mut data = Buffer::alloc(stream, terms * 4)?;
-                let spare = Buffer::alloc(stream, terms * 2)?;
+                let (mut data, spare) = self.reserved(id, terms)?;
                 // SAFETY: materialize checks the full coefficient count.
                 // live bounds the trace and each thread writes four entries.
                 unsafe {
@@ -320,19 +346,21 @@ impl OuterWorker {
                 }
                 let _ = self.tables.insert(
                     id,
-                    Tables {
+                    Workspace::Active(Tables {
                         data,
                         spare,
                         pairs: terms,
-                    },
+                    }),
                 );
                 return Ok(Vec::new());
             }
             Scan::Round { bind, eq } => {
-                let tables = self.tables.get_mut(&id).ok_or(CudaError::Contract {
-                    operation: "outer tables",
-                    violation: Violation::MissingAllocation,
-                })?;
+                let Some(Workspace::Active(tables)) = self.tables.get_mut(&id) else {
+                    return Err(CudaError::Contract {
+                        operation: "outer tables",
+                        violation: Violation::MissingAllocation,
+                    });
+                };
                 let expected = terms << usize::from(bind.is_some());
                 if expected != tables.pairs {
                     return Err(CudaError::Contract {
@@ -382,6 +410,13 @@ impl OuterWorker {
                 blocks,
                 &mut out,
             )?;
+        }
+        if let Some(pairs) = reserve {
+            // Grow the pool while the uni-skip runs. Both allocations were
+            // admitted with the front and share the reduction's stream.
+            let data = Buffer::alloc(stream, 4 * pairs)?;
+            let spare = Buffer::alloc(stream, 2 * pairs)?;
+            let _ = self.tables.insert(id, Workspace::Reserved { data, spare });
         }
         download(stream, &out, columns)
     }
