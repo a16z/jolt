@@ -45,6 +45,7 @@ use crate::JoltBackend;
 
 pub mod booleanity;
 pub mod bytecode_read_raf;
+pub(crate) mod claim_reduction;
 #[cfg(not(feature = "akita"))]
 pub mod commitment;
 mod constant_suffix;

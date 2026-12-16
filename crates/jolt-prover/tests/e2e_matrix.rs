@@ -649,23 +649,34 @@ mod matrix {
             for case in cases {
                 let guest = case.func.unwrap_or(case.name);
                 let (cpu, mut expected) = prove(&case, Backend::optimized());
-                let ports = [
-                    (
-                        "RegistersClaimReduction::prepare",
-                        type_name::<CpuRegistersScanner>(),
-                        "jolt_kernels_cuda::registers::CudaRegistersScanner",
-                    ),
-                    (
-                        "SpartanShift::prepare",
-                        type_name::<CpuShiftScanner>(),
-                        "jolt_kernels_cuda::shift::CudaShiftScanner",
-                    ),
-                ];
-                for (span, cpu, cuda) in ports {
-                    let kernel = expected.get_mut(&(span, "kernel")).expect(span);
-                    assert!(kernel.contains(cpu), "{kernel}");
-                    *kernel = kernel.replace(cpu, cuda);
-                }
+                let registers = "RegistersClaimReduction::prepare";
+                let instruction = "InstructionClaimReduction::prepare";
+                let kernel = expected
+                    .get_mut(&(registers, "kernel"))
+                    .expect("CPU registers");
+                let scanner = type_name::<CpuRegistersScanner>();
+                assert!(kernel.contains(scanner), "{kernel}");
+                *kernel = kernel.replace(
+                    scanner,
+                    "jolt_kernels_cuda::registers::CudaRegistersScanner",
+                );
+                let kernel = expected
+                    .get_mut(&(instruction, "kernel"))
+                    .expect("CPU instruction");
+                assert!(
+                    kernel.contains("OptimizedInstructionClaimReductionKernel"),
+                    "{kernel}"
+                );
+                *kernel = format!(
+                    "jolt_kernels::optimized::claim_reduction::ClaimReductionKernel<{}, jolt_kernels_cuda::instruction::CudaInstructionScanner, 5>",
+                    type_name::<Scalar>(),
+                );
+                let kernel = expected
+                    .get_mut(&("SpartanShift::prepare", "kernel"))
+                    .unwrap();
+                let scanner = type_name::<CpuShiftScanner>();
+                assert!(kernel.contains(scanner), "{kernel}");
+                *kernel = kernel.replace(scanner, "jolt_kernels_cuda::shift::CudaShiftScanner");
 
                 for devices in gangs {
                     let cuda = CudaBackend::new(CudaConfig {
@@ -675,7 +686,7 @@ mod matrix {
                     })
                     .expect("open CUDA gang");
                     let (proof, served) = prove(&case, cuda.install(Backend::optimized()));
-                    for (span, _, _) in ports {
+                    for span in [registers, instruction, "SpartanShift::prepare"] {
                         let _ = expected.insert((span, "gang_size"), devices.len().to_string());
                     }
                     assert_eq!(served, expected, "{guest}, CUDA gang {devices:?}");

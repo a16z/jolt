@@ -1,8 +1,10 @@
 use jolt_field::solinas::Prime128Offset6A23801F as Fp128;
 use jolt_field::Fr;
-use jolt_kernels_cuda::abi::{RegistersKernels, ShiftKernels};
-use jolt_riscv::trace_row::layout::{FIELDS, FIRST, LOAD, SIZE, STORE, VALUES, VIRTUAL};
-use jolt_riscv::JoltTraceRow;
+use jolt_kernels_cuda::abi::{ClaimReductionKernels, ShiftKernels};
+use jolt_riscv::trace_row::layout::{
+    FIELDS, FIRST, IMM_NEGATIVE, LOAD, SIZE, STORE, VALUES, VIRTUAL,
+};
+use jolt_riscv::{JoltInstructionKind as Kind, JoltTraceRow};
 use std::fmt::Write as _;
 #[cfg(test)]
 use std::io::Result;
@@ -15,8 +17,8 @@ pub fn headers() -> [(&'static str, String); 3] {
         "{GENERATED}#include <jolt/field/bn254_fr.cuh>\n#include <jolt/field/fp128.cuh>\n\n"
     );
     let mut prototypes = includes.clone();
-    prototypes.push_str(&RegistersKernels::<Fr>::prototypes());
-    prototypes.push_str(&RegistersKernels::<Fp128>::prototypes());
+    prototypes.push_str(&ClaimReductionKernels::<Fr>::prototypes());
+    prototypes.push_str(&ClaimReductionKernels::<Fp128>::prototypes());
 
     let mut shift = includes;
     shift.push_str(&ShiftKernels::<Fr>::prototypes());
@@ -27,6 +29,21 @@ pub fn headers() -> [(&'static str, String); 3] {
 #include <string.h>
 
 namespace jolt {{
+enum class Tag : uint16_t {{
+    Noop = {},\n",
+        Kind::NoOp.tag().0
+    );
+    // Both instruction profiles use the same fatbin. Include the field tags
+    // even when this generator is built without field-inline.
+    macro_rules! tags {
+        (instructions: [$($(#[$meta:meta])* $kind:ident => $marker:ident => ($tag:expr, $name:expr)),* $(,)?]) => {
+            $(let _ = writeln!(row, "    {} = {},", stringify!($kind), $tag);)*
+        };
+    }
+    jolt_riscv::for_each_jolt_instruction_kind!(tags);
+    let _ = write!(
+        row,
+        "}};
 struct alignas({}) TraceRow {{
     uint8_t bytes[{}];
 ",
@@ -46,12 +63,14 @@ struct alignas({}) TraceRow {{
     }}
     __device__ bool load() const {{ return read<uint32_t>(meta) & {:#x}u; }}
     __device__ bool store() const {{ return read<uint32_t>(meta) & {:#x}u; }}
+    __device__ bool imm_negative() const {{ return read<uint8_t>(control) & {:#x}u; }}
+    __device__ Tag tag() const {{ return read<Tag>(jolt_tag); }}
     __device__ uint32_t pc() const {{ return read<uint32_t>(bytecode_pc); }}
     __device__ uint64_t upc() const {{ return read<uint64_t>(unexpanded_pc); }}
     __device__ bool is_noop() const {{ return pc() == 0; }}
     __device__ bool is_virtual() const {{ return read<uint32_t>(meta) & {:#x}u; }}
     __device__ bool is_first_in_sequence() const {{ return read<uint32_t>(meta) & {:#x}u; }}",
-        LOAD, STORE, VIRTUAL, FIRST
+        LOAD, STORE, IMM_NEGATIVE, VIRTUAL, FIRST
     );
     let read = |offset: Option<usize>| {
         offset.map_or_else(|| "0".to_owned(), |n| format!("read<uint64_t>({n})"))
@@ -72,7 +91,7 @@ struct alignas({}) TraceRow {{
     }
     let _ = writeln!(row, "}};\nstatic_assert(sizeof(TraceRow) == {});\n}}", SIZE);
     [
-        ("cuda/registers.cuh", prototypes),
+        ("cuda/claim_reduction.cuh", prototypes),
         ("cuda/shift.cuh", shift),
         ("cuda/jolt/trace_row.cuh", row),
     ]
