@@ -212,11 +212,21 @@ use layout::{IMM_NEGATIVE, LOAD, STORE};
 /// table), so a decoder may test the two flags in either order.
 #[doc(hidden)]
 pub mod layout {
-    use super::{CircuitFlags, JoltTraceRow, TraceValueSlots};
+    use super::{
+        pack_meta, CircuitFlags, InstructionFlagSet, InstructionFlags, JoltTraceRow,
+        TraceValueSlots, META_INSTRUCTION_FLAGS_SHIFT,
+    };
     use core::mem::offset_of;
 
     pub const SIZE: usize = size_of::<JoltTraceRow>();
     pub const IMM_NEGATIVE: u8 = 1 << 7;
+    pub const INSTRUCTION_SHIFT: u32 = META_INSTRUCTION_FLAGS_SHIFT;
+
+    /// Bit after removing the profile-dependent offset. IsNoop is not stored.
+    pub fn instruction_mask(flag: InstructionFlags) -> u32 {
+        pack_meta(Default::default(), InstructionFlagSet::default().set(flag)) >> INSTRUCTION_SHIFT
+    }
+
     pub const LOAD: u32 = 1 << CircuitFlags::Load as u32;
     pub const STORE: u32 = 1 << CircuitFlags::Store as u32;
 

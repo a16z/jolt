@@ -11,7 +11,7 @@
 use crate::optimized::support::eq_round_error;
 mod flags;
 mod native;
-mod streaming;
+pub(crate) mod streaming;
 
 use flags::PackedFlags;
 use native::NativePairSums;

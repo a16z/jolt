@@ -14,6 +14,7 @@ use jolt_witness::{RandomAccessRows, RowSource};
 
 use crate::abi::ClaimReductionKernels;
 use crate::claim_reduction::{Reduction, Scan};
+use crate::input::{InputRequest, InputWorker};
 #[cfg(not(feature = "field-inline"))]
 use crate::outer::{OuterWorker, Scan as OuterScan};
 use crate::slot::{device_error, Plan};
@@ -53,6 +54,7 @@ impl ServiceFactory for Factory {
             reductions: ClaimReductionKernels::load(context)?,
             #[cfg(not(feature = "field-inline"))]
             outer: OuterWorker::load(context)?,
+            input: InputWorker::load(context)?,
             traces: HashMap::new(),
             staging: None,
         })
@@ -63,6 +65,7 @@ struct Worker {
     reductions: ClaimReductionKernels<Scalar>,
     #[cfg(not(feature = "field-inline"))]
     outer: OuterWorker,
+    input: InputWorker,
     traces: HashMap<u64, DeviceBuffer<u8>>,
     staging: Option<Staging>,
 }
@@ -75,6 +78,7 @@ enum Request {
     Reduction(Reduction, Scan),
     #[cfg(not(feature = "field-inline"))]
     Outer(OuterScan),
+    Input(InputRequest),
     Release,
 }
 
@@ -97,6 +101,10 @@ impl GangService for Worker {
                 self.reductions
                     .scan(context, Self::rows(&self.traces, id)?, reduction, scan)?
             }
+            Request::Input(scan) => {
+                self.input
+                    .scan(context, id, Self::rows(&self.traces, id)?, scan)?
+            }
             #[cfg(not(feature = "field-inline"))]
             Request::Outer(scan) => {
                 self.outer
@@ -105,6 +113,7 @@ impl GangService for Worker {
             Request::Release => {
                 #[cfg(not(feature = "field-inline"))]
                 self.outer.release(id);
+                self.input.release(id);
                 let _ = self.traces.remove(&id);
                 Vec::new()
             }
@@ -266,6 +275,13 @@ impl ResidentTrace {
         scans: impl Iterator<Item = OuterScan>,
     ) -> Result<Vec<Vec<Scalar>>, CudaError> {
         self.wave(scans.map(Request::Outer))
+    }
+
+    pub fn input(
+        &self,
+        scans: impl Iterator<Item = InputRequest>,
+    ) -> Result<Vec<Vec<Scalar>>, CudaError> {
+        self.wave(scans.map(Request::Input))
     }
 
     fn wave(&self, requests: impl Iterator<Item = Request>) -> Result<Vec<Vec<Scalar>>, CudaError> {

@@ -141,6 +141,11 @@ struct alignas(8) TraceRow {
     __device__ bool is_branch() const {
         return tag() == Tag::BEQ || tag() == Tag::BGE || tag() == Tag::BGEU || tag() == Tag::BLT || tag() == Tag::BLTU || tag() == Tag::BNE;
     }
+    static constexpr unsigned LEFT_RS1 = 0x4u;
+    static constexpr unsigned LEFT_PC = 0x1u;
+    static constexpr unsigned RIGHT_RS2 = 0x8u;
+    static constexpr unsigned RIGHT_IMM = 0x2u;
+    static constexpr unsigned RIGHT_RD = 0x20u;
     __device__ uint64_t rs1_value() const { return read<uint64_t>(0); }
     __device__ uint64_t rs2_value() const { return load() ? 0 : read<uint64_t>(8); }
     __device__ uint64_t rd_pre_value() const { return store() ? 0 : read<uint64_t>(16); }
