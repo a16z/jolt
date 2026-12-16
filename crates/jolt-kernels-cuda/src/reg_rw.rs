@@ -83,9 +83,13 @@ impl DeviceKernel<Relation> for RegRw {
                         reason: "missing register destinations",
                     });
                 };
+                // Map absence to zero and registers to 1..=K so validation
+                // vectorizes over the whole shard.
                 if indices
                     .iter()
-                    .any(|&index| index != u8::MAX && index as usize >= K)
+                    .map(|index| index.wrapping_add(1))
+                    .max()
+                    .is_some_and(|end| end as usize > K)
                 {
                     return Err(KernelError::InvariantViolation {
                         reason: "register index outside the proof domain",
