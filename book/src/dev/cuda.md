@@ -2,7 +2,7 @@
 
 The CUDA backend starts from the optimized prover, including any streaming
 selection. It accelerates stage 1 Spartan outer and stage 2 Spartan product on the ordinary RV64
-profile. Both profiles accelerate stage 2 instruction claim reduction,
+profile. Both profiles accelerate stage 2 instruction claim reduction and RAM read/write checking,
 stage 3 Spartan shift, stage 3 registers claim reduction and stage 3 instruction input. Dory uses BN254 Fr and Akita uses Fp128. Commitment
 and opening run on the host.
 
@@ -13,11 +13,17 @@ returns the remaining tables in cycle order. The optimized host kernel
 runs the remaining folds, owns the round polynomials and checks derived
 values. The field-inline profile keeps both families on the CPU.
 
-When the GPU serves both stage 2 families, the instruction prefix fold also
+When the GPU serves both stage 2 product and instruction reduction, the instruction prefix fold also
 computes the five product flags. The product scanner uses the folded rows
 to recover all ten shared openings at the batch challenge point. If the
 instruction slot declines, the product scanner runs that fold itself and
 publishes the openings for the host instruction kernel.
+
+RAM read/write checking supports cycle-first binding on domains with at
+most 2³⁰ cycles and 2³⁰ words. Workers compact mapped accesses from their
+resident rows and fold the sparse matrix locally. The first worker gathers
+one bound row per shard and completes the cycle and dense address rounds.
+The host reconstructs the round polynomials and checks the derived claims.
 
 Instruction input reads resident rows in round zero and builds ten bound
 columns on the device in the first bind. Each later scan binds the columns

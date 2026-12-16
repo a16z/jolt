@@ -17,6 +17,8 @@ mod outer;
 mod prefix;
 #[cfg(not(feature = "field-inline"))]
 mod product;
+mod ram;
+mod ram_rw;
 mod registers;
 mod resident;
 mod rounds;
@@ -49,6 +51,7 @@ use instruction::Instruction;
 use outer::CudaOuter;
 #[cfg(not(feature = "field-inline"))]
 use product::CudaProduct;
+use ram_rw::RamRw;
 use registers::Registers;
 use resident::Runtime;
 use shift::{Shift, IMAGE as SHIFT_IMAGE};
@@ -134,6 +137,7 @@ impl CudaBackend {
         &self,
         mut backend: JoltBackend<Scalar, PCS>,
     ) -> JoltBackend<Scalar, PCS> {
+        backend.ram_read_write = self.slot(RamRw, backend.ram_read_write);
         backend.instruction_input = self.slot(Input, backend.instruction_input);
         backend.instruction_claim_reduction =
             self.slot(Instruction, backend.instruction_claim_reduction);

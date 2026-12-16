@@ -652,6 +652,15 @@ mod matrix {
                 let registers = "RegistersClaimReduction::prepare";
                 let instruction = "InstructionClaimReduction::prepare";
                 let input = "InstructionInput::prepare";
+                let ram_rw = "RamReadWriteChecking::prepare";
+                let kernel = expected
+                    .get_mut(&(ram_rw, "kernel"))
+                    .expect("CPU RAM read/write");
+                assert!(kernel.contains("RamReadWriteKernel"), "{kernel}");
+                *kernel = format!(
+                    "jolt_kernels::optimized::ram_read_write::device::DeviceRamReadWrite<{}, jolt_kernels_cuda::ram_rw::CudaRamReadWrite>",
+                    type_name::<Scalar>(),
+                );
                 let kernel = expected
                     .get_mut(&(registers, "kernel"))
                     .expect("CPU registers");
@@ -735,6 +744,7 @@ mod matrix {
                         instruction,
                         "SpartanShift::prepare",
                         input,
+                        ram_rw,
                         #[cfg(not(feature = "field-inline"))]
                         "SpartanOuterUniskip::prepare",
                         #[cfg(not(feature = "field-inline"))]
