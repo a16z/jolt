@@ -21,7 +21,7 @@ allocative = ["dep:allocative", "jolt-kernels/allocative"]
 
 [dependencies]
 allocative = { workspace = true, optional = true }
-bytemuck = { workspace = true, features = ["must_cast"] }
+bytemuck = { workspace = true, features = ["derive", "must_cast"] }
 jolt-claims.workspace = true
 jolt-cuda.workspace = true
 jolt-field = { workspace = true, features = ["bn254", "solinas"] }

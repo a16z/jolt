@@ -18,6 +18,7 @@ use crate::input::{InputRequest, InputWorker};
 use crate::output::{OutputRequest, OutputWorker};
 use crate::raf::RafRequest;
 use crate::ram::RamFinal;
+use crate::ram_rw::{RamRequest, RamWorker, ShardRow};
 use crate::shift::Scan as ShiftScan;
 use crate::slot::{device_error, Plan, TraceUse};
 #[cfg(not(feature = "field-inline"))]
@@ -60,6 +61,7 @@ impl ServiceFactory for Factory {
             #[cfg(not(feature = "field-inline"))]
             spartan: SpartanWorker::load(context)?,
             input: InputWorker::load(context)?,
+            ram_rw: RamWorker::load(context)?,
             output: OutputWorker::load(context)?,
             final_ram: RamFinal::default(),
             raf: RafKernels::load(context)?,
@@ -75,6 +77,7 @@ struct Worker {
     #[cfg(not(feature = "field-inline"))]
     spartan: SpartanWorker,
     input: InputWorker,
+    ram_rw: RamWorker,
     output: OutputWorker,
     final_ram: RamFinal,
     raf: RafKernels<Scalar>,
@@ -92,15 +95,22 @@ enum Request {
     #[cfg(not(feature = "field-inline"))]
     Spartan(SpartanScan),
     Input(InputRequest),
+    Ram(RamRequest),
+    GatherRam(Scalar),
     Output(OutputRequest),
     Idle,
     Raf(RafRequest),
     Release,
 }
 
+enum Reply {
+    Scalars(Vec<Scalar>),
+    RamRow(ShardRow),
+}
+
 impl GangService for Worker {
     type Request = (u64, Request);
-    type Reply = (Vec<Scalar>, TransferTally);
+    type Reply = (Reply, TransferTally);
 
     fn handle(
         &mut self,
@@ -118,7 +128,6 @@ impl GangService for Worker {
                     .scan(context, Self::rows(&self.traces, id)?, reduction, scan)?
             }
             Request::Output(request) => self.output.scan(context, id, &self.final_ram, request)?,
-            Request::Idle => Vec::new(),
             Request::Raf(scan) => self
                 .raf
                 .scan(context, Self::rows(&self.traces, id)?, scan)?,
@@ -135,7 +144,20 @@ impl GangService for Worker {
                 self.shift
                     .scan(context, Self::rows(&self.traces, id)?, scan)?
             }
+            Request::Ram(request) => self.ram_rw.handle(
+                context,
+                id,
+                Self::rows(&self.traces, id)?,
+                &mut self.final_ram,
+                request,
+            )?,
+            Request::GatherRam(bind) => {
+                let row = self.ram_rw.gather(context, id, bind)?;
+                return Ok((Reply::RamRow(row), context.take_transfers()));
+            }
+            Request::Idle => Vec::new(),
             Request::Release => {
+                self.ram_rw.release(id);
                 #[cfg(not(feature = "field-inline"))]
                 self.spartan.release(id);
                 self.input.release(id);
@@ -145,7 +167,7 @@ impl GangService for Worker {
                 Vec::new()
             }
         };
-        Ok((result, context.take_transfers()))
+        Ok((Reply::Scalars(result), context.take_transfers()))
     }
 }
 
@@ -343,9 +365,32 @@ impl ResidentTrace {
         self.first(Request::Output(request))
     }
 
+    pub fn ram(
+        &self,
+        scans: impl Iterator<Item = RamRequest>,
+    ) -> Result<Vec<Vec<Scalar>>, CudaError> {
+        self.wave(scans.map(Request::Ram))
+    }
+
+    pub fn ram_first(&self, request: RamRequest) -> Result<Vec<Scalar>, CudaError> {
+        self.first(Request::Ram(request))
+    }
+
+    pub fn gather_ram(&self, bind: Scalar) -> Result<Vec<ShardRow>, CudaError> {
+        self.dispatch((0..self.workers()).map(|_| Request::GatherRam(bind)))?
+            .into_iter()
+            .map(|reply| match reply {
+                Reply::RamRow(row) => Ok(row),
+                Reply::Scalars(_) => Err(CudaError::Contract {
+                    operation: "RAM shard gather",
+                    violation: Violation::MissingAllocation,
+                }),
+            })
+            .collect()
+    }
+
     fn first(&self, request: Request) -> Result<Vec<Scalar>, CudaError> {
-        let requests = std::iter::once(request).chain((1..self.workers()).map(|_| Request::Idle));
-        self.wave(requests)?
+        self.wave(std::iter::once(request).chain((1..self.workers()).map(|_| Request::Idle)))?
             .into_iter()
             .next()
             .ok_or(CudaError::Contract {
@@ -355,6 +400,19 @@ impl ResidentTrace {
     }
 
     fn wave(&self, requests: impl Iterator<Item = Request>) -> Result<Vec<Vec<Scalar>>, CudaError> {
+        self.dispatch(requests)?
+            .into_iter()
+            .map(|reply| match reply {
+                Reply::Scalars(values) => Ok(values),
+                Reply::RamRow(_) => Err(CudaError::Contract {
+                    operation: "scalar worker reply",
+                    violation: Violation::MissingAllocation,
+                }),
+            })
+            .collect()
+    }
+
+    fn dispatch(&self, requests: impl Iterator<Item = Request>) -> Result<Vec<Reply>, CudaError> {
         let requests = requests.map(|request| (self.id, request)).collect();
         let replies = self
             .runtime

@@ -251,6 +251,7 @@ mod gpu {
     #[cfg(not(feature = "field-inline"))]
     mod product;
     mod raf;
+    mod ram_rw;
 
     use jolt_claims::protocols::jolt::{JoltPolynomialId, JoltVirtualPolynomial};
     use jolt_kernels::__device::{

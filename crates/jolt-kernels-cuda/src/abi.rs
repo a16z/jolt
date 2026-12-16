@@ -1,4 +1,5 @@
-use jolt_cuda::{kernels, CudaField, DevicePtr, DevicePtrMut};
+use bytemuck::{Pod, Zeroable};
+use jolt_cuda::{device_abi, kernels, CudaField, DevicePtr, DevicePtrMut};
 use jolt_field::solinas::Prime128Offset6A23801F as Fp128;
 use jolt_field::Fr;
 
@@ -109,6 +110,49 @@ kernels! {
         /// one successor bit, and width weights with width below 2^31.
         /// Each block owns ten outputs.
         fn product_fold(rows: DevicePtr<u8>, live: u64, next_noop: u32, eq: DevicePtr<F>, width: u32, radix: F, out: DevicePtrMut<F>);
+    }
+}
+
+device_abi! {
+    #[derive(Clone, Copy, Pod, Zeroable)]
+    pub struct RamCell(24) {
+        row: u32 = 0,
+        word: u32 = 4,
+        before: u64 = 8,
+        after: u64 = 16,
+    }
+}
+
+kernels! {
+    pub struct RamRwKernels<F: CudaField> {
+        /// Cover len words, all writable.
+        fn rw_clear(len: u32, dst: DevicePtrMut<u32>);
+        /// Cover cycles, reading live complete rows, writing cycles increments,
+        /// min(live, cycles) cells and two fields per cell. Zero two counters first.
+        /// All RAM launches require cycles, words and count at most 2^30.
+        fn rw_trace(rows: DevicePtr<u8>, live: u64, lowest: u64, words: u32, cycles: u32, keys: DevicePtrMut<RamCell>, values: DevicePtrMut<F>, inc: DevicePtrMut<F>, counts: DevicePtrMut<u32>);
+        /// Cover count unique cells. Links holds 3*count zeroed words.
+        fn rw_index(count: u32, keys: DevicePtr<RamCell>, links: DevicePtrMut<u32>);
+        /// Cover count cells in whole warps. Each has two fields and both rows
+        /// in its pair index inc. As in input_native, split eq indexes pairs.
+        /// Links is the rw_index output. Intervals holds 2*ranges entries fitting
+        /// u32. Emit two partials per block, three if need_one.
+        fn rw_samples(count: u32, keys: DevicePtr<RamCell>, values: DevicePtr<F>, inc: DevicePtr<F>, links: DevicePtr<u32>, intervals: DevicePtr<u64>, ranges: u32, gamma: F, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, need_one: u32, partials: DevicePtrMut<F>);
+        /// Cover count cells and pairs increment pairs. Inputs as in rw_samples.
+        /// Write at most count cells, two fields per cell and pairs increments.
+        /// counts holds two zeroed words. Outputs are distinct from inputs.
+        fn rw_bind(count: u32, keys: DevicePtr<RamCell>, values: DevicePtr<F>, inc: DevicePtr<F>, links: DevicePtr<u32>, pairs: u32, bind: F, dst: DevicePtrMut<RamCell>, fields: DevicePtrMut<F>, increments: DevicePtrMut<F>, counts: DevicePtrMut<u32>);
+        /// Cover words final values. Intervals as in rw_samples. Write three fields per word.
+        fn rw_dense(words: u32, image: DevicePtr<F>, intervals: DevicePtr<u64>, ranges: u32, out: DevicePtrMut<F>);
+        /// Cover count single-row cells with two fields each. Distinct word
+        /// indices address three-field records in out.
+        fn rw_scatter(count: u32, keys: DevicePtr<RamCell>, values: DevicePtr<F>, out: DevicePtrMut<F>);
+        /// Cover ceil(len/2) pairs in whole warps. Read len triples, or 2*len
+        /// triples if binding into a separate len-triple output. For len > 1
+        /// (an even length), emit two partials per block.
+        fn rw_address(len: u32, src: DevicePtr<F>, bind: u32, r: F, gamma: F, inc: F, dst: DevicePtrMut<F>, partials: DevicePtrMut<F>);
+        /// One block of whole warps per column of blocks partials, one output per column.
+        fn rw_reduce(partials: DevicePtr<F>, blocks: u32, out: DevicePtrMut<F>);
     }
 }
 
