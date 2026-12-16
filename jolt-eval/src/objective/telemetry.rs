@@ -388,13 +388,22 @@ impl TelemetryObjective {
                 "unsupported summary schema_version {schema_version} (expected {SUPPORTED_SCHEMA_VERSION})"
             )));
         }
+        if self.metric == TelemetryMetric::CudaProverTimeS {
+            if summary.pointer("/run/backend").and_then(Value::as_str) != Some("cuda") {
+                return Err(MeasurementError::new("expected a CUDA profile summary"));
+            }
+            if summary
+                .get("kernels")
+                .and_then(Value::as_array)
+                .is_some_and(|kernels| kernels.iter().any(|kernel| !kernel["declined"].is_null()))
+            {
+                return Err(MeasurementError::new(
+                    "CUDA profile contains a declined kernel",
+                ));
+            }
+        }
         let ns_to_s = |ns: f64| ns / 1e9;
         match self.metric {
-            TelemetryMetric::CudaProverTimeS
-                if summary.pointer("/run/backend").and_then(Value::as_str) != Some("cuda") =>
-            {
-                Err(MeasurementError::new("expected a CUDA profile summary"))
-            }
             TelemetryMetric::ProverTimeS | TelemetryMetric::CudaProverTimeS => summary
                 .pointer("/root/wall_time_ns")
                 .and_then(Value::as_f64)
@@ -531,6 +540,8 @@ mod tests {
         summary["run"]["backend"] = serde_json::json!("cuda");
         assert_eq!(cuda.extract(&summary).unwrap(), 1.5);
         assert_eq!(cuda.units(), Some("s"));
+        summary["kernels"] = serde_json::json!([{}, { "declined": "Capacity" }]);
+        assert!(cuda.extract(&summary).is_err());
     }
 
     #[test]
