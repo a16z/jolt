@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare CUDA driver time with device activity for one Jolt registers profile."""
+"""Compare CUDA driver time with device activity for one Jolt proof."""
 
 import argparse
 import json
@@ -41,17 +41,13 @@ def report(db, summary):
         FROM CUPTI_ACTIVITY_KIND_KERNEL k JOIN StringIds s ON s.id = k.shortName
         ORDER BY k.start
     """).fetchall()
-    names = [k["name"].partition("__")[0] for k in kernels]
-    if names != ["registers_q", "registers_q_reduce", "registers_fold"]:
-        raise ValueError(
-            "expected one registers Q, reduction and fold on a single worker"
-        )
+    if not kernels:
+        raise ValueError("expected a CUDA proof with kernel activity")
     compute = kernels[0]["streamId"]
     if any(k["streamId"] != compute for k in kernels):
         raise ValueError("expected a single compute stream")
 
-    # Trace chunks run on the transfer stream. Both scans upload weights
-    # and read back results on the compute stream.
+    # ResidentTrace is the sole uploader on the transfer stream.
     copies = db.execute("""
         SELECT m.start, m.end, m.bytes, m.streamId, k.name AS direction
         FROM CUPTI_ACTIVITY_KIND_MEMCPY m JOIN ENUM_CUDA_MEMCPY_OPER k ON k.id = m.copyKind
@@ -63,13 +59,9 @@ def report(db, summary):
         if sum(r["bytes"] for r in rows) != transfers[key]["bytes"]:
             raise ValueError(f"{key} bytes disagree with the profiler summary")
     trace = [r for r in uploads if r["streamId"] != compute]
-    weights = [r for r in uploads if r["streamId"] == compute]
-    if (
-        len(weights) != 2
-        or len(downloads) != 2
-        or any(r["streamId"] != compute for r in downloads)
-    ):
-        raise ValueError("expected weights and readback for each of the two scans")
+    inputs = [r for r in uploads if r["streamId"] == compute]
+    if not inputs or not downloads or any(r["streamId"] != compute for r in downloads):
+        raise ValueError("missing compute stream inputs or readbacks")
     if (
         sum(r["bytes"] for r in trace) != transfers["trace_bytes"]
         or len({r["streamId"] for r in trace}) != 1
@@ -120,9 +112,12 @@ def report(db, summary):
 
     print("\nGPU activity                     Count           ms")
     show("Trace H2D", trace)
-    show("Weights H2D", weights)
+    show("Other H2D", inputs)
+    launches = defaultdict(list)
     for kernel in kernels:
-        show(kernel["name"], [kernel])
+        launches[kernel["name"]].append(kernel)
+    for name, group in launches.items():
+        show(name, group)
     show("Readback D2H", downloads)
 
     # Pageable readback can block inside the enqueue call itself. Kernels

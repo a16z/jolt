@@ -93,36 +93,49 @@ from collections import defaultdict
 from pathlib import Path
 from statistics import median
 
+scanners = {
+    "RegistersClaimReduction": "CudaRegistersScanner",
+    "InstructionClaimReduction": "CudaInstructionScanner",
+}
+
 def sample(folder, side, count):
     summary = json.loads((folder / "summary.json").read_text())
     spans = summary["spans"]
     elapsed = defaultdict(int)
-    phases = ("::prepare", "::prove_round", "::finish_rounds", "::output_claims")
+    elapsed["Full prover"] = summary["root"]["wall_time_ns"]
+    stages = {stage["label"]: stage["wall_time_ns"] for stage in summary["stages"]}
+    elapsed.update(stages)
+    phases = ("::first_round_poly", "::prepare", "::prove_round", "::finish_rounds", "::output_claims")
     for label, span in spans.items():
         if label.endswith(phases):
             elapsed[label.rsplit("::", 1)[0]] += span["total_ns"]
     if count:
         upload = "cuda_witness_residency" if side == "baseline" else "ResidentTrace::upload"
         elapsed["Trace upload"] = spans[upload]["total_ns"]
-        # Only charge an upload back to a member if that member enclosed it.
+        # Stage wall times and member totals each include any enclosed upload.
         stacks = defaultdict(list)
         for event in json.loads((folder / "trace.json").read_text()):
             stack = stacks[event.get("tid")]
             if event["ph"] == "B":
-                stack.append(event)
-            elif event["ph"] == "E":
-                first = stack.pop()
-                if first["name"] == upload:
-                    for parent in reversed(stack):
-                        if parent["name"].endswith(phases):
-                            elapsed[parent["name"].rsplit("::", 1)[0]] -= round(
-                                (event["ts"] - first["ts"]) * 1000
-                            )
-                            break
+                stack.append(event["name"])
+            elif event["ph"] == "E" and stack.pop() == upload:
+                for parent in reversed(stack):
+                    if parent.endswith(phases):
+                        elapsed[parent.rsplit("::", 1)[0]] -= elapsed["Trace upload"]
+                        break
+                for parent in reversed(stack):
+                    if parent in stages:
+                        elapsed[parent] -= elapsed["Trace upload"]
+                        break
         if side == "candidate":
-            assert any(k["span"] == "RegistersClaimReduction::prepare" and
-                       "CudaRegistersScanner" in k["kernel"] for k in summary["kernels"])
-    assert elapsed["RegistersClaimReduction"] > 0
+            for member, scanner in scanners.items():
+                if not any(k["span"] == f"{member}::prepare" and scanner in k["kernel"]
+                           and k["gang_size"] == count and not k.get("declined")
+                           for k in summary["kernels"]):
+                    raise ValueError(f"{folder} did not run {scanner} on {count} workers")
+    for member in scanners:
+        if elapsed[member] <= 0:
+            raise ValueError(f"{folder} missing member {member}")
     return elapsed
 
 for scale in (22, 24):
@@ -136,6 +149,14 @@ for scale in (22, 24):
         cells = [f"{median(row[key] for row in column)/1e6:.3f}"
                  if all(key in row for row in column) else "—" for column in runs]
         print("|", key, "|", " | ".join(cells), "|")
+    cpu, baseline, candidate = runs[:3]
+    print("\n| Family ×1 | Faster than CPU | Δ vs #1618 (ms) | Δ / prover |")
+    print("|---|---:|---:|---:|")
+    for key in scanners:
+        wins = sum(g[key] < c[key] for g, c in zip(candidate, cpu))
+        delta = median(g[key] for g in candidate) - median(b[key] for b in baseline)
+        total = median(g["Full prover"] for g in candidate)
+        print(f"| {key} | {wins}/3 | {delta / 1e6:+.3f} | {delta / total:+.3%} |")
 PY
 cat "$out/report.md"
 echo "Campaign artifacts in $out" >&2
