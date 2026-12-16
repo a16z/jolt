@@ -48,15 +48,21 @@ __device__ void uniskip(const uint8_t *bytes, uint64_t live, uint64_t next_upc,
                         uint64_t next_bits, unsigned cycles, const F *eq,
                         unsigned width, F *out) {
     const uint64_t t = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    using Partial = jolt::detail::Wide<F::LIMBS + 2>;
+    __shared__ Partial partials[32][domain-1];
+    // Both sizes are powers of two, so wide inner tables keep the
+    // outer factor constant across a whole block.
+    const bool shared_outer = width >= blockDim.x;
     int a0[domain]{}, a1[domain]{};
     i128 b0[domain]{}, b1[domain]{}, top[domain]{};
     F w[5]{};
     if (t < cycles) {
         extract(bytes, live, next_upc, next_bits, t).groups(a0, a1, b0, b1, top);
-        F outer = eq[5*width + t/width];
 #pragma unroll
-        for (int i = 0; i < 5; ++i)
-            w[i] = eq[i*width + t%width] * outer;
+        for (int i = 0; i < 5; ++i) {
+            w[i] = eq[i*width + t%width];
+            if (!shared_outer) w[i] = w[i] * eq[5*width + t/width];
+        }
     }
     // Same integer bound as optimized::spartan_outer::extended_products.
     // Each half-product fits in 105 bits. Carry the lower half's signed
@@ -83,7 +89,27 @@ __device__ void uniskip(const uint8_t *bytes, uint64_t live, uint64_t next_upc,
         sum.add_product(w[2], uint64_t(v));
         sum.add_product(w[3], uint64_t(h));
         add(sum, w[4], h >> 64);
-        jolt::partial(sum.reduce(), node, out);
+        // At most five products per lane per node, well below the
+        // accumulator capacity even after merging the entire block.
+#pragma unroll
+        for (int step = 16; step > 0; step /= 2) {
+            Partial peer;
+#pragma unroll
+            for (int i = 0; i < F::LIMBS + 2; ++i)
+                peer.w[i] = __shfl_down_sync(0xffffffffu, sum.sum.w[i], step);
+            sum.sum.merge(peer);
+        }
+        if (threadIdx.x % 32 == 0) partials[threadIdx.x/32][node] = sum.sum;
+    }
+    __syncthreads();
+    const unsigned node = threadIdx.x;
+    if (node < domain-1) {
+        Partial total = partials[0][node];
+        for (unsigned warp = 1; warp < blockDim.x/32; ++warp)
+            total.merge(partials[warp][node]);
+        F value = F::reduce_scalar(total);
+        if (shared_outer) value = value * eq[5*width + t/width];
+        out[uint64_t(node)*gridDim.x + blockIdx.x] = value;
     }
 }
 
