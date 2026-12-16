@@ -643,3 +643,57 @@ fn measure(name: &str) {
     });
     eprintln!("BENCH_CHILD {report}");
 }
+
+/// Measure the same serialized samples as the benchmark, without running timers.
+#[cfg(feature = "zk")]
+#[test]
+#[ignore = "prove and verify the Fibonacci size grid"]
+fn fibonacci_proof_sizes() {
+    super::support::with_zk_stack(|| {
+        for (log_t, n) in [(20, 80_000), (22, 320_000), (24, 1_280_000)] {
+            let run = fibonacci(n, 1 << log_t);
+            let config = config(&run);
+            assert_eq!(config.trace_length, 1 << log_t);
+            let prover = setup(&config);
+            let prep = super::preprocess_akita_zk(&run, &config, &prover);
+            let (proof, io) = super::prove(run, &prep, &prover, &config, None);
+            let frames = tail::decode(&proof, &prep, &prover, &io);
+            let verifier = verifier_setup(&config);
+            prepare_verifier(&prep.verifier, &verifier, &config, (false, false))
+                .expect("prepare independent verifier");
+            zk::verify_akita_zk::<_, _, AkitaZkOpening>(
+                &prep.verifier,
+                &verifier,
+                &proof,
+                &io,
+                None,
+            )
+            .expect("verify Fibonacci proof");
+            let c = &frames.proof.completion;
+            let wire = bincode::config::standard();
+            let sigma =
+                bincode::serde::encode_to_vec(&frames.proof.sigma, wire).expect("encode sigma");
+            let product =
+                bincode::serde::encode_to_vec(&c.product_sumcheck, wire).expect("encode product");
+            let fused =
+                bincode::serde::encode_to_vec(&c.fused_sumcheck, wire).expect("encode fused");
+            println!(
+                "GRID {}",
+                json!({
+                    "log_t":log_t,"cut":super::schedule_cut(),
+                    "offload":env::var("JOLT_ZK_OFFLOAD_TAIL").as_deref()==Ok("1"),
+                    "chunk_bits":config.one_hot_config.committed_chunk_bits(),
+                    "proof":postcard::to_stdvec(&proof).expect("serialize proof").len(),
+                    "preprocessing":postcard::to_stdvec(&prep.verifier).expect("serialize preprocessing").len(),
+                    "pcs_setup":postcard::to_stdvec(&prep.verifier.pcs_setup).expect("serialize setup").len(),
+                    "pad":frames.pad_len,"tail":proof.narg.len()-frames.tail_offset,
+                    "opening":c.opening_proof.proof_bytes.len(),"projection":c.packed_projection.len(),
+                    "cm_z":c.root_commitment.cm_z_bytes.len(),"cm_aux":c.root_commitment.cm_aux_bytes.len(),
+                    "sigma":sigma.len(),"product":product.len(),"fused":fused.len(),
+                    "product_rounds":c.product_sumcheck.as_ref().map_or(0,|(_,p)|p.round_polys.len()),
+                    "fused_rounds":c.fused_sumcheck.round_polys.len()
+                })
+            );
+        }
+    });
+}
