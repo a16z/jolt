@@ -37,9 +37,12 @@ scripts/cuda-campaign.sh HEAD
 ```
 
 The end-to-end script builds the checkout's Jolt CLI and needs the guest
-toolchain. It proves the same 4,096-row guest with the optimized CPU
-backend and Strict CUDA. It compares proof bytes in Dory clear and Akita,
-verifies Dory ZK proofs, and checks which kernel served every batch member.
+toolchain. It proves two entries of the memory-ops guest with the optimized
+CPU backend and Strict CUDA: one whose run fills its 4,096-row domain, and
+one whose run ends past the midpoint of its domain, so two workers both get
+rows and padding rows follow. It compares proof bytes in Dory clear and
+Akita, verifies Dory ZK proofs, and checks which kernel served every batch
+member.
 The default run uses one GPU with one worker and then two workers, then
 runs the profiler's GPU tests: one admitted run and one capacity decline.
 Use `--two-devices` for one worker on each of GPUs 0 and 1. Neither mode

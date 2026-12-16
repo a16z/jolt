@@ -193,6 +193,15 @@ mod matrix {
         (map.len() as u128).wrapping_add(u128::from(range_sum))
     }
 
+    #[cfg(not(feature = "field-inline"))]
+    fn memory_ops() -> GuestCase {
+        GuestCase {
+            func: Some("memory_ops"),
+            expected_output: Some(encode(&memory_ops_reference())),
+            ..GuestCase::new("memory-ops-guest")
+        }
+    }
+
     /// Akita's padding floor (`MIN_PADDED_TRACE_LENGTH`), and a power of two
     /// above Dory's, so both prove the exact-domain case with no padding row.
     const EXACT_DOMAIN_ROWS: usize = 1 << 12;
@@ -343,11 +352,7 @@ mod matrix {
                     expected_output: Some(encode(&354_224_848_179_261_915_075u128)),
                     ..GuestCase::new("fibonacci-guest")
                 };
-                memory_ops => GuestCase {
-                    func: Some("memory_ops"),
-                    expected_output: Some(encode(&memory_ops_reference())),
-                    ..GuestCase::new("memory-ops-guest")
-                };
+                memory_ops => super::memory_ops();
                 ram_padding => super::ram_padding();
                 // 127 bytes: one full block through the initial compression,
                 // then a 63-byte tail that needs the two-block padding, so both
@@ -560,6 +565,8 @@ mod matrix {
         use jolt_kernels::__device::CpuRegistersScanner;
         use jolt_kernels_cuda::{CudaBackend, CudaConfig, Policy};
         use jolt_prover::JoltBackend;
+        #[cfg(not(feature = "field-inline"))]
+        use jolt_prover::ProverConfig;
         use tracing::field::Field;
         use tracing::span::{Id, Record};
         use tracing_subscriber::layer::{Context, SubscriberExt};
@@ -621,35 +628,52 @@ mod matrix {
         }
 
         fn check(gangs: &[&[u32]]) {
+            // The exact-domain run has no padding row and is mostly a no-op
+            // sled. The memory-ops run is ordinary guest code that ends past
+            // the midpoint of its domain: both of two workers get rows, and
+            // the padding after them is never uploaded.
             #[cfg(not(feature = "field-inline"))]
-            let case = super::exact_domain();
+            let cases = {
+                let padded = super::memory_ops();
+                let rows = crate::support::program(&padded).execute(&padded.inputs, &[], &[]);
+                let domain =
+                    ProverConfig::padded_trace_length::<Scalar>(rows).expect("padded trace domain");
+                assert!(
+                    domain / 2 < rows && rows < domain,
+                    "{rows} rows must pass the midpoint of the {domain}-row domain and leave padding"
+                );
+                [super::exact_domain(), padded]
+            };
             #[cfg(feature = "field-inline")]
-            let case = crate::support::field_inline::field_ops();
-            let (cpu, mut expected) = prove(&case, Backend::optimized());
-            let pilot = "RegistersClaimReduction::prepare";
-            let kernel = expected.get_mut(&(pilot, "kernel")).expect("CPU pilot");
-            let scanner = type_name::<CpuRegistersScanner>();
-            assert!(kernel.contains(scanner), "{kernel}");
-            *kernel = kernel.replace(
-                scanner,
-                "jolt_kernels_cuda::registers::CudaRegistersScanner",
-            );
+            let cases = [crate::support::field_inline::field_ops()];
+            for case in cases {
+                let guest = case.func.unwrap_or(case.name);
+                let (cpu, mut expected) = prove(&case, Backend::optimized());
+                let pilot = "RegistersClaimReduction::prepare";
+                let kernel = expected.get_mut(&(pilot, "kernel")).expect("CPU pilot");
+                let scanner = type_name::<CpuRegistersScanner>();
+                assert!(kernel.contains(scanner), "{kernel}");
+                *kernel = kernel.replace(
+                    scanner,
+                    "jolt_kernels_cuda::registers::CudaRegistersScanner",
+                );
 
-            for devices in gangs {
-                let cuda = CudaBackend::new(CudaConfig {
-                    devices: devices.to_vec(),
-                    policy: Policy::Strict,
-                    ..CudaConfig::default()
-                })
-                .expect("open CUDA gang");
-                let (proof, served) = prove(&case, cuda.install(Backend::optimized()));
-                let _ = expected.insert((pilot, "gang_size"), devices.len().to_string());
-                assert_eq!(served, expected, "CUDA gang {devices:?}");
-                if !cfg!(feature = "zk") {
-                    assert!(
-                        proof == cpu,
-                        "proof bytes changed for CUDA gang {devices:?}"
-                    );
+                for devices in gangs {
+                    let cuda = CudaBackend::new(CudaConfig {
+                        devices: devices.to_vec(),
+                        policy: Policy::Strict,
+                        ..CudaConfig::default()
+                    })
+                    .expect("open CUDA gang");
+                    let (proof, served) = prove(&case, cuda.install(Backend::optimized()));
+                    let _ = expected.insert((pilot, "gang_size"), devices.len().to_string());
+                    assert_eq!(served, expected, "{guest}, CUDA gang {devices:?}");
+                    if !cfg!(feature = "zk") {
+                        assert!(
+                            proof == cpu,
+                            "{guest}: proof bytes changed for CUDA gang {devices:?}"
+                        );
+                    }
                 }
             }
         }
