@@ -20,9 +20,9 @@
 //! `cargo nextest run -p jolt-prover --features profiling -E 'binary(profiling_smoke)'`
 //! (add `akita` or `bls12-381` to the features for that arm)
 //!
-//! The `gpu` module also needs a CUDA device and toolkit; no CI lane has both
-//! those and the guest toolchain:
-//! `cargo nextest run -p jolt-prover --features profiling,cuda -E 'binary(profiling_smoke) & test(/gpu::/)'`
+//! The `gpu` module proves through the optimized backend with the CUDA overlay
+//! and also needs a CUDA device and toolkit. `scripts/cuda-e2e.sh` runs it,
+//! locally and in CI's Tesla T4 job.
 
 #![cfg(feature = "profiling")]
 #![expect(clippy::unwrap_used, clippy::expect_used)]

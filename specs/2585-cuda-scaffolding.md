@@ -608,7 +608,7 @@ S1 and A1 can proceed in parallel. After A2, the A3 → A4 chain and A5 proceed 
 
 **Shared overhead investigation (parallel with B2).** Start from B1's campaign traces while B2 adds the Strict proof matrix and CI coverage. Only B2 depends on A6. Neither track waits for the other.
 
-Measure pinned staging and trace transfer separately from allocation, dispatch, synchronization and readback in the two scanner calls. Compare resident-trace timings with full proofs on the same host. Report the time attributable to each cost and which other families pay it. Land measured runtime fixes separately, preserving the scanner interface, proof invariance, fallback behavior and provenance (invariants 1, 6 and 7). Keep GPU timing runs isolated from B2 tests.
+Measure pinned staging and trace transfer separately from allocation, dispatch, synchronization and readback in the two scanner calls. Compare resident-trace timings with full proofs on the same host. Report the time attributable to each cost and which other families pay it. Land measured runtime fixes separately, preserving the scanner interface, proof invariance, fallback behavior and provenance (invariants 1, 6 and 7). Keep GPU timing runs isolated from B2 tests. [CUDA shared overhead in B1](2585-cuda-shared-overhead.md) reports the measurements and the first fix: parallel trace staging, with the staging buffers kept across proofs.
 
 #### Kernel porting (Phase C, after B2)
 

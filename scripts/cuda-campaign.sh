@@ -42,7 +42,11 @@ for side in candidate baseline; do
     cargo build --locked --release -p jolt-prover --features profiling,cuda
     cp "$target/release/jolt-prover" "$scratch/$side-profile"
     # PR #1618 predates jolt.success. Each guest needs its own SDK and linker script.
-    cargo build --locked -p jolt --bin jolt
+    if [[ $side == candidate ]]; then
+      scripts/cuda-e2e.sh --two-devices 2>&1 | tee "$out/strict-e2e.log"
+    else
+      cargo build --locked -p jolt --bin jolt
+    fi
     JOLT_PATH="$target/debug/jolt" "$scratch/$side-profile" prepare --name sha2-chain \
       --operations "${operations[22]},${operations[24]}" \
       --guest-target-dir "$PWD/target/campaign-guests" --out "$out/$side"
@@ -58,7 +62,7 @@ measure() {
     elif ((count == 1)); then
       flags=(--gpus 0 --cuda-strict)
     else
-      flags=(--gpus 0,1 --cuda-strict)
+      flags=(--gpus "0,1" --cuda-strict)
     fi
   fi
   local dest="$out/$scale-$side-$count-$rep"

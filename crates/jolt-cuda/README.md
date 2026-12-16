@@ -210,6 +210,9 @@ scripts/cuda-report.sh
 It records the machine, the driver and toolchain versions and the output of
 `cuda_probe --bandwidth` and `launch_latency`. It runs the GPU tests directly
 and under Compute Sanitizer's memcheck, racecheck, initcheck and synccheck.
+It also runs the
+[end-to-end proofs](../../book/src/dev/cuda.md#test-and-benchmark), which
+need the guest toolchain.
 Only primitive headers in this crate's `include/` may branch on
 `__CUDA_ARCH__`. For changes to an sm_80+ path, paste the Markdown report
 from a device that exercises it into the PR description.

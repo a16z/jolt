@@ -182,6 +182,7 @@ postcard = { workspace = true, features = ["use-std"] }
 rand_core = { workspace = true, features = ["getrandom"] }
 serde_json = { workspace = true, features = ["std"] }
 tracer = { workspace = true, features = ["test-utils"] }
+tracing-subscriber.workspace = true
 
 [[bin]]
 name = "jolt-prover"
