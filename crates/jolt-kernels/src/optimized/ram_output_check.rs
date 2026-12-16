@@ -508,7 +508,7 @@ impl<F: JoltField, S: RamOutputScanner<F>> ProveRounds<F, SumcheckKernelError<F>
     }
 
     fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
-        self.dense()?;
+        let _ = self.dense()?;
         Ok(self.bind(bind)?)
     }
 }

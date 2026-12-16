@@ -68,7 +68,7 @@ impl<F: JoltField, S: RamReadWriteScanner<F>> DeviceRamReadWrite<F, S> {
                 reason: "RAM device binding order",
             });
         }
-        IntervalMask::<F>::new(relation.write_protected_word_intervals())?;
+        let _ = IntervalMask::<F>::new(relation.write_protected_word_intervals())?;
         let gruen = GruenSplitEqPolynomial::new(tau, BindingOrder::LowToHigh);
         let image = RamReadWriteKernel::final_values(witness, relation)?;
         let (scanner, image) = scan(session, &gruen, image)?;
