@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797450146670,
+  "lastUpdate": 1797463529694,
   "repoUrl": "https://github.com/a16z/jolt",
   "entries": {
     "Benchmarks": [
@@ -285538,6 +285538,270 @@ window.BENCHMARK_DATA = {
           {
             "name": "stdlib-mem",
             "value": 918092,
+            "unit": "KB",
+            "extra": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "qvd@andrew.cmu.edu",
+            "name": "Quang Dao",
+            "username": "quangvdao"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b29bc5872ab562bfa5ae7c9dd4e29bb060d8df42",
+          "message": "feat(jolt-prover,jolt-verifier,jolt-sdk): wire bls12-381 feature across Dory prover, verifier, and SDK (#2564)\n\n* feat(jolt-crypto): add BLS12-381 GLV, GLS and batch-addition routines\n\n* fix(jolt-crypto): address BLS12-381 GLV review round 1\n\n* feat(jolt-algebra): add BLS12-381 field backend with shared Montgomery kernel\n\n* fix(jolt-algebra): address BLS12-381 field review round 1\n\n* fix(jolt-crypto): address BLS12-381 GLV review round 2\n\n* chore(jolt-crypto): format fuzz manifest with taplo\n\n* fix(jolt-algebra): branchless overflow in small-scalar accumulator\n\n* fix(ci): enable jolt-crypto/bls12-381 in bench-crates and skip curve_routines Criterion flags\n\n* perf(jolt-crypto): close BLS12-381 G1 chunking and sparse-scalar gaps\n\n* fix(jolt-crypto): run BLS12-381 tests in CI and satisfy style import check\n\n* perf(jolt-algebra): keep five-limb small-scalar buckets on BN254 and test BLS12-381 in CI\n\n* fix(jolt-algebra): restore 32-bit scalar bound in BN254 accumulator fuzz target\n\n* feat(jolt-crypto): add BLS12-381 curve wrappers and PairingGroup\n\n* fix(jolt-crypto): address curve-r1 review findings\n\n* fix(jolt-crypto): address curve-r2 review findings\n\n* fix(jolt-crypto): address curve-r3 review findings\n\n* fix(jolt-crypto): address curve-r4 review findings\n\n* chore(temp): patch dory-pcs to BLS12-381 branch (a16z/dory#39)\n\n* fix(jolt-crypto): address curve-r5 review findings\n\n* fix(jolt-crypto): address curve-r6 minor and nit\n\n* feat(jolt-dory): make Dory PCS generic over BN254 and BLS12-381\n\n* chore(jolt-dory): sync curve HEAD and enable jolt-transcript/bn254\n\n* style(jolt-dory): import Sealed cleanly in curve.rs\n\n* fix(jolt-dory): adapt to #2549 Result routines and address dory-jolt-r1 findings\n\n* fix(jolt-dory): use direct git dep for dory-pcs and update FS inventory\n\n* feat(jolt-prover,jolt-verifier,jolt-sdk): wire bls12-381 feature across Dory prover, verifier, and SDK\n\n* fix(jolt-prover,jolt-verifier,ci): resolve prover-bls-r1 findings\n\n* docs,ci: add fs-audit to BLS verifier clippy and clarify profile docs\n\n* feat(jolt-crypto): unify Pedersen and bind JoltGroup to ScalarField\n\n* style(jolt-crypto): run rustfmt\n\n* fix(jolt-prover): reject bls12-381 with cuda in the profile harness\n\nmain's `cuda` feature installs jolt-kernels-cuda's backend, whose device\nkernels are built for BN254's scalar field on the Dory path. With\n`bls12-381` the harness's `CudaBackend::install` call no longer\ntype-checks, so `profile.rs` names the combination in a `compile_error!`.\nThe guard sits in `profile.rs`, the only file that selects the CUDA\nbackend and one of the files `scripts/check-gpu-isolation.sh` allows a\n`cuda` cfg in.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* feat(jolt-openings,jolt-dory,jolt-verifier): bind the PCS instantiation in the preprocessing digest\n\nA full-program preprocessing key serializes no curve data, so its digest\nwas the same bytes for Dory over BN254 and over BLS12-381, and nothing\nelse in the transcript names the curve.\n\n`VerifierCommitmentScheme` gains a required `INSTANCE_TAG` constant, and\n`ProgramPreprocessing::digest` hashes it between the domain and the\nencoding. The tag is empty for BN254 Dory, Akita and HyperKZG, so their\ndigests keep their bytes (the eight goldens in jolt-verifier are\nunchanged). Dory over BLS12-381 uses `/bls12-381`, which `DoryCurve`\nsupplies.\n\nThe tag is hashed unframed. A const block in `digest` requires ASCII\ngraphic bytes, and the encoding starts with the program-view tag (0, 1\nor 2), so two different tags never give the same preimage. The block is\nevaluated when `digest` is compiled for a scheme, so `cargo check` does\nnot report a bad tag; a test or binary build does.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* refactor(jolt-prover,jolt-sdk,jolt-eval): take the Dory curve as a type parameter\n\njolt-prover and jolt-sdk each selected the curve in a cfg module of\ntheir own, and the SDK called jolt-prover's helpers through that crate's\naliases. Enabling one feature without the other failed to compile\n(`cargo check -p jolt-sdk --features host,jolt-prover/bls12-381`).\n\nThe Dory preprocessing functions of jolt-prover (`from_shared`,\n`from_shared_parts`, `preprocess_committed`,\n`preprocess_committed_with_order`, `commit_trusted_advice`) now take any\n`DoryCurve`. jolt-sdk passes its own curve and names none of\njolt-prover's aliases. jolt-prover keeps `dory::Curve` and the aliases\nderived from it for the profile harness and the test suites. jolt-eval\ntakes its proof and preprocessing types from the SDK and drops its\njolt-dory and jolt-crypto dependencies. The `bls12-381` features of\njolt-openings and jolt-claims selected nothing and are removed.\n\nTests:\n- jolt-prover: the curve aliases name the scalar field of the selected\n  curve (published group order), the BLS12-381 full-program digest is\n  frozen and differs from BN254's, and BLS12-381 profile runs get their\n  own artifact and CSV names.\n- jolt-sdk: `tests/verifier_api.rs` checks the SDK's field against the\n  published order at compile time, so CI's BLS12-381 lint step pins the\n  SDK's selection without running the file.\n- `profiling_smoke` reads the BLS12-381 run directory under the feature.\n- `FIXTURE_MAGIC` moves to `JVCF0022`: BLS12-381 digests changed with the\n  instance tag, so ZK fixtures cached by earlier heads are regenerated.\n\nCI's BLS12-381 unit-test step adds `profiling` so the naming test runs.\nComments that described the proof-of-work check, the stage 1 challenge\nand the instruction address bound as BN254-only now cover both curves.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* docs: describe Dory over BLS12-381 and how the curve is bound\n\nThe book, CLAUDE.md, the review skill and the committed-bytecode spec\ndescribed Dory as BN254-only. They now cover both curves: the scalar\nfield and challenge widths, the feature exclusions, the profile artifact\nnames, the instance tag in the preprocessing digest, and the BLS12-381\ncommands CI does not run (jolt-verifier and jolt-sdk suites).\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* fix(jolt-prover): reject bls12-381 with cuda in the CUDA proof matrix\n\n#2601 added a `gpu` module to `tests/e2e_matrix.rs` that installs\njolt-kernels-cuda's backend, whose Dory kernels are built for BN254's\nscalar field. The matrix's Dory arm proves over `jolt_prover::dory::Curve`,\nso with `bls12-381` the module stopped at a type mismatch. It now names\nthe combination in a `compile_error!`, as the profile harness does.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* fix: address review of the BLS12-381 fix commits\n\n- jolt-prover: remove `JoltProverPreprocessing::blindfold_setup`, a public\n  accessor with no caller; the setup stays readable as\n  `verifier.vc_setup`.\n- jolt-prover: the frozen BLS12-381 digest test builds its program with\n  explicit memory sizes, so the default sizes are not part of the frozen\n  bytes, and its comment says what the bytes depend on.\n- Comments and docs state what CI covers on BLS12-381: the unit-test step\n  builds jolt-prover's unit tests with the feature, and only the Dory\n  preprocessing and profile harness tests follow the curve. The\n  Fiat-Shamir attack matrix is listed in full.\n- Comments name where `require_no_pow` is called, scope the digest's\n  injectivity argument to one domain, and describe the digest's inputs in\n  order.\n- jolt-sdk: `tests/verifier_api.rs` imports the SDK types it names.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* docs: tighten the BLS12-381 coverage and instance-tag wording\n\nComments and docs only.\n\n- rust.yml, testing-gates.md: say which jolt-prover unit tests follow the\n  curve without claiming the rest name BN254 types.\n- CLAUDE.md: jolt-sdk's fixtures hold one curve at a time, and the suite\n  skips without them only when `CI` is unset.\n- `VerifierCommitmentScheme::INSTANCE_TAG`: state why an empty tag keeps\n  an instantiation's digests unchanged.\n- The frozen BLS12-381 digest test: name everything that moves the bytes.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Michael Zhu <mchl.zhu.96@gmail.com>\nCo-authored-by: Claude Fable 5.2 <noreply@anthropic.com>",
+          "timestamp": "2026-12-16T14:29:44-08:00",
+          "tree_id": "6cee7acd3dfa7ab1171e2e996a687affac1ea52d",
+          "url": "https://github.com/a16z/jolt/commit/b29bc5872ab562bfa5ae7c9dd4e29bb060d8df42"
+        },
+        "date": 1797463522623,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "advice-demo-time",
+            "value": 2.1616,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "advice-demo-mem",
+            "value": 913964,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "alloc-time",
+            "value": 0.864,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "alloc-mem",
+            "value": 463848,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-mem",
+            "value": 464456,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-mem",
+            "value": 464324,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-time",
+            "value": 0.4598,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-mem",
+            "value": 464140,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-mem",
+            "value": 904720,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-time",
+            "value": 1.0733,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-mem",
+            "value": 463808,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-time",
+            "value": 2.6976,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-mem",
+            "value": 464380,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-time",
+            "value": 3.4793,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-mem",
+            "value": 121172,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "modinv-time",
+            "value": 1.1652,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "modinv-mem",
+            "value": 898308,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-time",
+            "value": 0.3782,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-mem",
+            "value": 463852,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-time",
+            "value": 0.2792,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-mem",
+            "value": 463768,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-time",
+            "value": 14.8731,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-mem",
+            "value": 463800,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "random-time",
+            "value": 3.0489,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "random-mem",
+            "value": 463556,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-time",
+            "value": 20.1144,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-mem",
+            "value": 747100,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-time",
+            "value": 10.9858,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-mem",
+            "value": 626204,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-time",
+            "value": 44.9007,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-mem",
+            "value": 629232,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-time",
+            "value": 1.0647,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-mem",
+            "value": 463788,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-time",
+            "value": 1.2027,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-mem",
+            "value": 464028,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-time",
+            "value": 11.245,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-mem",
+            "value": 913064,
             "unit": "KB",
             "extra": ""
           }
