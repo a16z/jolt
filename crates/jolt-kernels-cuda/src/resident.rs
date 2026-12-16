@@ -114,7 +114,10 @@ impl GangService for Worker {
                 self.outer
                     .scan(context, id, Self::rows(&self.traces, id)?, scan)?
             }
-            Request::Shift(scan) => self.shift.scan(context, Self::rows(&self.traces, id)?, scan)?,
+            Request::Shift(scan) => {
+                self.shift
+                    .scan(context, Self::rows(&self.traces, id)?, scan)?
+            }
             Request::Release => {
                 #[cfg(not(feature = "field-inline"))]
                 self.outer.release(id);
