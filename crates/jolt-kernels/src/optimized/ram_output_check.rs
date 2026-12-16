@@ -333,7 +333,6 @@ impl<F: JoltField> Dense<F> {
         row_hi: usize,
     ) -> [F; 4] {
         const POINTS: usize = 4;
-        let current = gruen.round().ok_or_else(|| eq_round_error(round))?;
         let e_in = gruen.e_in_current();
         let e_out = gruen.e_out_current();
         let in_len = e_in.len();
