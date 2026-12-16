@@ -3,7 +3,7 @@
 The CUDA backend starts from the optimized prover, including any streaming
 selection. It accelerates stage 1 Spartan outer and stage 2 Spartan product on
 the ordinary RV64 profile. Both profiles accelerate instruction claim
-reduction and RAM output check in stage 2, plus Spartan shift, registers
+reduction, RAM read/write and RAM output check in stage 2, plus Spartan shift, registers
 claim reduction and instruction input in stage 3. Dory uses BN254 Fr and
 Akita uses Fp128. Commitment and opening run on the host.
 
@@ -25,6 +25,12 @@ RAM output check builds the mask and the difference between final and
 public memory on worker zero. It reuses the final image from RAM read/write
 when available and needs no trace upload. The optimized host kernel takes
 over at 128 address pairs.
+
+RAM read/write checking supports cycle-first binding on domains with at
+most 2³⁰ cycles and 2³⁰ words. Workers compact mapped accesses from their
+resident rows and fold the sparse matrix locally. The first worker gathers
+one bound row per shard and completes the cycle and dense address rounds.
+The host reconstructs the round polynomials and checks the derived claims.
 
 Instruction input reads resident rows in round zero and builds ten bound
 columns on the device in the first bind. Each later scan binds the columns

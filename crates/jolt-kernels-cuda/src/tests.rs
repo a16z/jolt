@@ -123,12 +123,15 @@ fn trace_backend(
     rows: Vec<JoltTraceRow>,
     bytecode: BytecodePreprocessing,
 ) -> TraceBackend {
-    let preprocessing = Arc::new(JoltProgramPreprocessing {
+    let mut preprocessing = JoltProgramPreprocessing {
         bytecode,
         ram: Default::default(),
         memory_layout: Default::default(),
         max_padded_trace_length: 1 << log_t,
-    });
+    };
+    preprocessing.memory_layout.trusted_advice_start = 0x1000;
+    preprocessing.memory_layout.untrusted_advice_start = 0x1000;
+    let preprocessing = Arc::new(preprocessing);
     let inputs = JoltVmWitnessInputs::new(
         &Arc::new(JoltProgram::default()),
         &preprocessing,
@@ -239,6 +242,7 @@ mod gpu {
     mod output;
     #[cfg(not(feature = "field-inline"))]
     mod product;
+    mod ram_rw;
 
     use jolt_claims::protocols::jolt::{JoltPolynomialId, JoltVirtualPolynomial};
     use jolt_kernels::__device::{

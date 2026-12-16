@@ -106,7 +106,10 @@ impl PlanContext {
         })
     }
 
-    fn trace_with(self, scratch_bytes: impl Fn(usize) -> usize) -> Result<Plan, Decline> {
+    pub(crate) fn trace_with(
+        self,
+        scratch_bytes: impl Fn(usize) -> usize,
+    ) -> Result<Plan, Decline> {
         self.plan(TraceUse::Rows, scratch_bytes)
     }
 
