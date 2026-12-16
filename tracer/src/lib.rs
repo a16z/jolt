@@ -893,7 +893,8 @@ mod tests {
         let config = tiny_guest_config(&elf);
         let (lazy, eager, _, _, _) = trace(&elf, None, &[], &[], &[], &config, None);
         assert_eq!(lazy.collect::<Vec<_>>(), eager);
-        let emulator = create_emulator(&elf, None, &[], &[], &[], &config, None);
+        let emulator =
+            create_emulator(&elf, None, &[], &[], &[], &config, None).expect("emulator setup");
         let (parallel, _) = parallel::run_two_pass(
             emulator,
             &TwoPassConfig {
@@ -923,7 +924,8 @@ mod tests {
             StrtabOrder::GnuLd,
         );
         let config = tiny_guest_config(&elf);
-        let mut emulator = create_emulator(&elf, None, &[], &[], &[], &config, None);
+        let mut emulator =
+            create_emulator(&elf, None, &[], &[], &[], &config, None).expect("emulator setup");
         emulator.tick(None);
         emulator.tick(None);
         let checkpoint = ChunkCheckpoint::capture(&emulator);
@@ -948,7 +950,8 @@ mod tests {
             StrtabOrder::GnuLd,
         );
         let config = tiny_guest_config(&elf);
-        let mut emulator = create_emulator(&elf, None, &[], &[], &[], &config, None);
+        let mut emulator =
+            create_emulator(&elf, None, &[], &[], &[], &config, None).expect("emulator setup");
         emulator.tick(None);
         emulator.tick(None);
         let checkpoint = ChunkCheckpoint::capture(&emulator);
@@ -969,7 +972,8 @@ mod tests {
         let config = tiny_guest_config(&elf);
         for region in 0..4 {
             for changed in [false, true] {
-                let mut emulator = create_emulator(&elf, None, &[], &[], &[], &config, None);
+                let mut emulator = create_emulator(&elf, None, &[], &[], &[], &config, None)
+                    .expect("emulator setup");
                 let layout = &emulator
                     .get_cpu()
                     .mmu
@@ -1024,7 +1028,8 @@ mod tests {
                 let elf = build_elf64(&words, &[], StrtabOrder::GnuLd);
                 let config = tiny_guest_config(&elf);
                 for canary in [false, true] {
-                    let mut emulator = create_emulator(&elf, None, &[], &[], &[], &config, None);
+                    let mut emulator = create_emulator(&elf, None, &[], &[], &[], &config, None)
+                        .expect("emulator setup");
                     let address = if canary {
                         emulator
                             .get_cpu()

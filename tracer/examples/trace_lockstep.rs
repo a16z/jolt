@@ -37,8 +37,10 @@ fn golden_cases() -> Vec<(&'static str, Vec<u8>)> {
 fn run_case(guest: &str, input: &[u8]) -> Result<usize, String> {
     let (elf, _, memory_config) = support::build_guest(guest);
 
-    let mut em_trace = tracer::create_emulator(&elf, None, input, &[], &[], &memory_config, None);
-    let mut em_exec = tracer::create_emulator(&elf, None, input, &[], &[], &memory_config, None);
+    let mut em_trace = tracer::create_emulator(&elf, None, input, &[], &[], &memory_config, None)
+        .expect("emulator setup");
+    let mut em_exec = tracer::create_emulator(&elf, None, input, &[], &[], &memory_config, None)
+        .expect("emulator setup");
 
     let mut rows: Vec<Cycle> = Vec::new();
     let mut tick_idx: usize = 0;
