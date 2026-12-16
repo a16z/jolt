@@ -25,7 +25,7 @@ instruction kernel.
 RAM output check builds the mask and the difference between final and
 public memory on worker zero. It reuses the final image from RAM read/write
 when available and needs no trace upload. The optimized host kernel takes
-over at 128 address pairs.
+over at 512 address pairs.
 
 RAM read/write checking supports cycle-first binding on domains with at
 most 2³⁰ cycles and 2³⁰ words. Workers compact mapped accesses from their
