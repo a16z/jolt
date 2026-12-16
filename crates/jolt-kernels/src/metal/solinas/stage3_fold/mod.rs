@@ -18,7 +18,7 @@ use super::{
     set_inline_bytes, validate_completed_command, Fp128, MetalError, SolinasMetal, TracePlane,
     AKITA_OFFSET_6A23801F,
 };
-use crate::optimized::registers_claim_reduction::ClaimReductionFolds;
+use crate::metal::registers_claim_reduction::ClaimReductionFolds;
 use crate::optimized::spartan_shift::ShiftFolds;
 
 const STAGE3_TRACE_FOLD_PIPELINE: &str = "solinas_stage3_trace_fold";
@@ -877,9 +877,9 @@ mod tests {
     use jolt_witness::RowSource as _;
 
     use super::*;
+    use crate::metal::registers_claim_reduction::folds_later;
     use crate::metal::solinas::fault_injection::FailNextCommitGuard;
     use crate::optimized::booleanity::testing::{mixed_rows, with_trace_backend};
-    use crate::optimized::registers_claim_reduction::OptimizedRegistersClaimReduction;
     use crate::optimized::spartan_shift::OptimizedSpartanShift;
 
     fn verify_fold_case(
@@ -1110,9 +1110,7 @@ mod tests {
 
                 let cpu_shift =
                     OptimizedSpartanShift::folds_later(witness, &tau).unwrap()().unwrap();
-                let cpu_regs = OptimizedRegistersClaimReduction::folds_later(witness, &tau)
-                    .unwrap()()
-                .unwrap();
+                let cpu_regs = folds_later(witness, &tau).unwrap()().unwrap();
                 let (g_tau, g_outer, g_noops) = gpu_shift.parts();
                 let (c_tau, c_outer, c_noops) = cpu_shift.parts();
                 assert_eq!((g_tau, g_outer), (c_tau, c_outer));

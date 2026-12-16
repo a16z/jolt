@@ -39,7 +39,7 @@ use crate::{
 /// the eq folds run on small-scalar fused multiply-adds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-struct RegisterValuesRow([u64; 3]);
+pub(crate) struct RegisterValuesRow(pub(crate) [u64; 3]);
 
 impl WitnessBundle for RegisterValuesRow {
     fn from_row(
@@ -71,131 +71,7 @@ pub const fn suffix_vars(log_t: usize) -> usize {
     log_t / 2
 }
 
-#[cfg(all(feature = "metal", target_os = "macos"))]
-type PreparedClaimReduction<F> =
-    Result<Box<dyn SumcheckKernel<F, Relation = RegistersClaimReduction<F>>>, KernelError<F>>;
-
-#[cfg(all(feature = "metal", target_os = "macos"))]
-pub(crate) struct ClaimReductionFolds<F> {
-    tau: Vec<F>,
-    folds: Vec<[F; 3]>,
-}
-
-#[cfg(all(feature = "metal", target_os = "macos"))]
-impl<F> ClaimReductionFolds<F> {
-    pub(crate) fn from_parts(tau: Vec<F>, folds: Vec<[F; 3]>) -> Self {
-        Self { tau, folds }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn parts(&self) -> (&[F], &[[F; 3]]) {
-        (&self.tau, &self.folds)
-    }
-}
-
-#[cfg(all(feature = "metal", target_os = "macos"))]
-pub(crate) type RegistersDenseFoldFn<F> =
-    Box<dyn Fn(&[F]) -> Result<Option<[Vec<F>; 3]>, SumcheckKernelError<F>> + Send>;
-
 impl OptimizedRegistersClaimReduction {
-    #[cfg(all(feature = "metal", target_os = "macos"))]
-    pub(crate) const fn dense_transition_round(log_t: usize) -> usize {
-        log_t - suffix_vars(log_t)
-    }
-
-    #[cfg(all(feature = "metal", target_os = "macos"))]
-    pub(crate) fn folds_later<F: JoltField>(
-        witness: &dyn JoltWitnessPlane<F>,
-        tau: &[F],
-    ) -> Result<
-        impl FnOnce() -> Result<ClaimReductionFolds<F>, KernelError<F>> + Send + 'static,
-        KernelError<F>,
-    > {
-        let values = BundleStore::<RegisterValuesRow>::resolve(witness, 1usize << tau.len())?;
-        let tau = tau.to_vec();
-        Ok(move || {
-            let log_t = tau.len();
-            let cycles = 1usize << log_t;
-            let access = values.access();
-            let prefix_cycles = access.constant_suffix_start(cycles)?;
-            let (tau_hi, tau_lo) = tau.split_at(suffix_vars(log_t));
-            let prefix_vars = tau_lo.len();
-            let width = 1usize << prefix_vars;
-            const FOLD_TILE: usize = 128;
-            let weights: Vec<[F; 2]> = EqPolynomial::<F>::evals(tau_hi, None)
-                .into_iter()
-                .take(prefix_cycles.div_ceil(width))
-                .map(|weight| [weight, weight.mul_pow_2(32)])
-                .collect();
-
-            let tile_len = width
-                .div_ceil(pool_workers())
-                .next_power_of_two()
-                .min(FOLD_TILE);
-            let mut folds = vec![[F::zero(); 3]; width];
-            let fold_tile = |(tile, output): (usize, &mut [[F; 3]])| -> Result<(), WitnessError> {
-                let first = tile * tile_len;
-                let mut sums = vec![[F::SmallScalarAccumulator::default(); 3]; output.len()];
-                for (x_hi, &[weight, shifted]) in weights.iter().enumerate() {
-                    let first_cycle = (x_hi << prefix_vars) + first;
-                    let live = prefix_cycles.saturating_sub(first_cycle);
-                    for (x_lo, sum) in sums.iter_mut().take(live).enumerate() {
-                        let row = access.row(first_cycle + x_lo)?.0;
-                        for (accumulator, value) in sum.iter_mut().zip(row) {
-                            fmadd_u64_split(accumulator, weight, shifted, value);
-                        }
-                    }
-                }
-                for (output, sum) in output.iter_mut().zip(sums) {
-                    *output = sum.map(Accumulator::reduce);
-                }
-                Ok(())
-            };
-            #[cfg(feature = "parallel")]
-            folds
-                .par_chunks_mut(tile_len)
-                .enumerate()
-                .try_for_each(fold_tile)?;
-            #[cfg(not(feature = "parallel"))]
-            folds
-                .chunks_mut(tile_len)
-                .enumerate()
-                .try_for_each(fold_tile)?;
-            Ok(ClaimReductionFolds { tau, folds })
-        })
-    }
-
-    /// `early` supplies the [`Self::folds_later`] sums, used for Q when they
-    /// were taken at this relation's tau. `dense_fold` supplies the three
-    /// dense columns at the bound prefix. The witness covers whichever is
-    /// missing.
-    #[cfg(all(feature = "metal", target_os = "macos"))]
-    pub(crate) fn prepare_later_with_dense_fold<F: JoltField>(
-        witness: &dyn JoltWitnessPlane<F>,
-        inputs: &ProverInputs<'_, F, RegistersClaimReduction<F>>,
-        early: impl FnOnce() -> Result<Option<ClaimReductionFolds<F>>, KernelError<F>> + Send + 'static,
-        dense_fold: Option<RegistersDenseFoldFn<F>>,
-    ) -> Result<impl FnOnce() -> PreparedClaimReduction<F> + Send + 'static, KernelError<F>> {
-        let (tau, cycles) = Self::domain(inputs)?;
-        let tau = tau.to_vec();
-        let cpu = CpuRegistersScanner::new(witness, cycles)?;
-        let gamma = inputs.challenges.gamma;
-        Ok(move || {
-            let suffix_folds = early()?
-                .filter(|early| early.tau == tau)
-                .map(|early| early.folds);
-            Self::kernel(
-                &tau,
-                gamma,
-                PrefoldedRegistersScanner {
-                    cpu,
-                    suffix_folds,
-                    dense_fold,
-                },
-            )
-        })
-    }
-
     /// Peak table bytes, excluding transient allocations in polynomial evaluation
     /// and parallel collection. Q and the split equality state survive until
     /// the scanner returns the three folded columns.
@@ -279,7 +155,7 @@ impl CpuRegistersScanner {
     /// `suffix_folds`, when supplied, holds per low index the three columns'
     /// `eq_suffix`-weighted sums over the cycles before the constant suffix,
     /// and replaces the scan of the register values.
-    fn q_table<F: JoltField>(
+    pub(crate) fn q_table<F: JoltField>(
         &self,
         eq_suffix: &[F],
         gamma: F,
@@ -441,37 +317,6 @@ impl CpuRegistersScanner {
     }
 }
 
-#[cfg(all(feature = "metal", target_os = "macos"))]
-#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-struct PrefoldedRegistersScanner<F: JoltField> {
-    cpu: CpuRegistersScanner,
-    suffix_folds: Option<Vec<[F; 3]>>,
-    #[cfg_attr(feature = "allocative", allocative(skip))]
-    dense_fold: Option<RegistersDenseFoldFn<F>>,
-}
-
-#[cfg(all(feature = "metal", target_os = "macos"))]
-impl<F: JoltField> RegistersScanner<F> for PrefoldedRegistersScanner<F> {
-    fn build_q(&self, eq_suffix: &[F], gamma: F, gamma_sq: F) -> Result<Vec<F>, KernelError<F>> {
-        self.cpu
-            .q_table(eq_suffix, gamma, gamma_sq, self.suffix_folds.as_deref())
-    }
-
-    fn fold(&self, r_prefix: &[F], eq_prefix: &[F]) -> Result<Vec<[F; 3]>, SumcheckKernelError<F>> {
-        if let Some(dense_fold) = &self.dense_fold {
-            if let Some([rd, rs1, rs2]) = dense_fold(r_prefix)? {
-                return Ok(rd
-                    .into_iter()
-                    .zip(rs1)
-                    .zip(rs2)
-                    .map(|((rd, rs1), rs2)| [rd, rs1, rs2])
-                    .collect());
-            }
-        }
-        self.cpu.fold(r_prefix, eq_prefix)
-    }
-}
-
 impl OptimizedRegistersClaimReduction {
     #[doc(hidden)]
     pub fn with_scanner<F: JoltField, S: RegistersScanner<F>>(
@@ -484,7 +329,7 @@ impl OptimizedRegistersClaimReduction {
     }
 
     /// The relation's tau and the size of its cycle domain.
-    fn domain<'a, F: JoltField>(
+    pub(crate) fn domain<'a, F: JoltField>(
         inputs: &ProverInputs<'a, F, RegistersClaimReduction<F>>,
     ) -> Result<(&'a [F], usize), KernelError<F>> {
         let relation = inputs.relation;
@@ -509,7 +354,7 @@ impl OptimizedRegistersClaimReduction {
     }
 
     /// `tau` and `scanner` cover one [`Self::domain`]-checked cycle domain.
-    fn kernel<F: JoltField, S: RegistersScanner<F>>(
+    pub(crate) fn kernel<F: JoltField, S: RegistersScanner<F>>(
         tau: &[F],
         gamma: F,
         scanner: S,
