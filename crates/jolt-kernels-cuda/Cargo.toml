@@ -26,6 +26,7 @@ jolt-cuda.workspace = true
 jolt-field = { workspace = true, features = ["bn254", "solinas"] }
 jolt-kernels.workspace = true
 jolt-openings.workspace = true
+jolt-poly.workspace = true
 jolt-riscv = { workspace = true, features = ["bytemuck"] }
 jolt-verifier.workspace = true
 jolt-witness.workspace = true
@@ -36,5 +37,4 @@ jolt-cuda-build.workspace = true
 
 [dev-dependencies]
 jolt-claims = { workspace = true, features = ["test-utils"] }
-jolt-poly.workspace = true
 jolt-program.workspace = true

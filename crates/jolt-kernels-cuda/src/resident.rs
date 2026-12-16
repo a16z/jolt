@@ -12,8 +12,9 @@ use jolt_kernels::{KernelError, ProofSession};
 use jolt_riscv::JoltTraceRow;
 use jolt_witness::{RandomAccessRows, RowSource};
 
-use crate::abi::RegistersKernels;
+use crate::abi::{RegistersKernels, ShiftKernels};
 use crate::registers::Scan;
+use crate::shift::Scan as ShiftScan;
 use crate::slot::{device_error, Plan};
 use crate::Scalar;
 
@@ -49,6 +50,7 @@ impl ServiceFactory for Factory {
     fn create(&self, _: WorkerId, context: &Context) -> Result<Worker, CudaError> {
         Ok(Worker {
             registers: RegistersKernels::load(context)?,
+            shift: ShiftKernels::load(context)?,
             traces: HashMap::new(),
             staging: None,
         })
@@ -57,6 +59,7 @@ impl ServiceFactory for Factory {
 
 struct Worker {
     registers: RegistersKernels<Scalar>,
+    shift: ShiftKernels<Scalar>,
     traces: HashMap<u64, DeviceBuffer<u8>>,
     staging: Option<Staging>,
 }
@@ -67,6 +70,7 @@ enum Request {
         range: Range<usize>,
     },
     Registers(Scan),
+    Shift(ShiftScan),
     Release,
 }
 
@@ -85,13 +89,8 @@ impl GangService for Worker {
                 let _ = self.traces.insert(id, buffer);
                 Vec::new()
             }
-            Request::Registers(scan) => {
-                let rows = self.traces.get(&id).ok_or(CudaError::Contract {
-                    operation: "resident trace lookup",
-                    violation: Violation::MissingAllocation,
-                })?;
-                self.registers.scan(context, rows, scan)?
-            }
+            Request::Registers(scan) => self.registers.scan(context, self.rows(id)?, scan)?,
+            Request::Shift(scan) => self.shift.scan(context, self.rows(id)?, scan)?,
             Request::Release => {
                 let _ = self.traces.remove(&id);
                 Vec::new()
@@ -102,6 +101,13 @@ impl GangService for Worker {
 }
 
 impl Worker {
+    fn rows(&self, id: u64) -> Result<&DeviceBuffer<u8>, CudaError> {
+        self.traces.get(&id).ok_or(CudaError::Contract {
+            operation: "resident trace lookup",
+            violation: Violation::MissingAllocation,
+        })
+    }
+
     fn upload(
         &mut self,
         context: &Context,
@@ -232,6 +238,13 @@ impl ResidentTrace {
 
     pub fn scan(&self, scans: impl Iterator<Item = Scan>) -> Result<Vec<Vec<Scalar>>, CudaError> {
         self.wave(scans.map(Request::Registers))
+    }
+
+    pub fn shift(
+        &self,
+        scans: impl Iterator<Item = ShiftScan>,
+    ) -> Result<Vec<Vec<Scalar>>, CudaError> {
+        self.wave(scans.map(Request::Shift))
     }
 
     fn wave(&self, requests: impl Iterator<Item = Request>) -> Result<Vec<Vec<Scalar>>, CudaError> {

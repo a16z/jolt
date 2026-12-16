@@ -219,6 +219,8 @@ pub mod layout {
     pub const SIZE: usize = size_of::<JoltTraceRow>();
     pub const LOAD: u32 = 1 << CircuitFlags::Load as u32;
     pub const STORE: u32 = 1 << CircuitFlags::Store as u32;
+    pub const VIRTUAL: u32 = 1 << CircuitFlags::VirtualInstruction as u32;
+    pub const FIRST: u32 = 1 << CircuitFlags::IsFirstInSequence as u32;
 
     macro_rules! fields {
         ($($field:ident),*) => {

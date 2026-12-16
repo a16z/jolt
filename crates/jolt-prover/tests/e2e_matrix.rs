@@ -562,7 +562,7 @@ mod matrix {
         use jolt_dory::DoryScheme as Scheme;
         #[cfg(not(feature = "akita"))]
         use jolt_field::Fr as Scalar;
-        use jolt_kernels::__device::CpuRegistersScanner;
+        use jolt_kernels::__device::{CpuRegistersScanner, CpuShiftScanner};
         use jolt_kernels_cuda::{CudaBackend, CudaConfig, Policy};
         use jolt_prover::JoltBackend;
         #[cfg(not(feature = "field-inline"))]
@@ -649,14 +649,23 @@ mod matrix {
             for case in cases {
                 let guest = case.func.unwrap_or(case.name);
                 let (cpu, mut expected) = prove(&case, Backend::optimized());
-                let pilot = "RegistersClaimReduction::prepare";
-                let kernel = expected.get_mut(&(pilot, "kernel")).expect("CPU pilot");
-                let scanner = type_name::<CpuRegistersScanner>();
-                assert!(kernel.contains(scanner), "{kernel}");
-                *kernel = kernel.replace(
-                    scanner,
-                    "jolt_kernels_cuda::registers::CudaRegistersScanner",
-                );
+                let ports = [
+                    (
+                        "RegistersClaimReduction::prepare",
+                        type_name::<CpuRegistersScanner>(),
+                        "jolt_kernels_cuda::registers::CudaRegistersScanner",
+                    ),
+                    (
+                        "SpartanShift::prepare",
+                        type_name::<CpuShiftScanner>(),
+                        "jolt_kernels_cuda::shift::CudaShiftScanner",
+                    ),
+                ];
+                for (span, cpu, cuda) in ports {
+                    let kernel = expected.get_mut(&(span, "kernel")).expect(span);
+                    assert!(kernel.contains(cpu), "{kernel}");
+                    *kernel = kernel.replace(cpu, cuda);
+                }
 
                 for devices in gangs {
                     let cuda = CudaBackend::new(CudaConfig {
@@ -666,7 +675,9 @@ mod matrix {
                     })
                     .expect("open CUDA gang");
                     let (proof, served) = prove(&case, cuda.install(Backend::optimized()));
-                    let _ = expected.insert((pilot, "gang_size"), devices.len().to_string());
+                    for (span, _, _) in ports {
+                        let _ = expected.insert((span, "gang_size"), devices.len().to_string());
+                    }
                     assert_eq!(served, expected, "{guest}, CUDA gang {devices:?}");
                     if !cfg!(feature = "zk") {
                         assert!(

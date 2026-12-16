@@ -1,9 +1,7 @@
 use std::sync::Arc;
 
 use bytemuck::Zeroable;
-use jolt_cuda::{
-    AbiType, Context, CudaError, CudaField, DeviceBuffer, Grid, Lane, Module, Violation,
-};
+use jolt_cuda::{AbiType, Context, CudaError, CudaField, DeviceBuffer, Grid, Lane, Module};
 use jolt_field::Zero;
 use jolt_kernels::__device::{
     registers_suffix_vars, OptimizedRegistersClaimReduction, RegistersScanner,
@@ -14,21 +12,12 @@ use jolt_verifier::stages::relations::ConcreteSumcheck;
 use jolt_verifier::stages::stage3::registers_claim_reduction::RegistersClaimReduction;
 
 use crate::abi::RegistersKernels;
+use crate::prefix::{dimension, q_partials, THREADS};
 use crate::resident::{ResidentTrace, Runtime};
 use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 pub(crate) const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/registers.fatbin"));
-const MIN_CYCLES: usize = 512;
-const THREADS: u32 = 256;
-const MAX_Q_TILES: usize = 64;
-
-// `DeviceGang::validate_size` admits only power-of-two gangs and `plan`
-// declines a height below the gang size, so each worker owns a power-of-two
-// number of high indices and the tiles divide it exactly.
-fn q_partials(width: usize, high: usize) -> usize {
-    width * high.min(MAX_Q_TILES)
-}
 
 pub(crate) struct Registers;
 type Relation = RegistersClaimReduction<Scalar>;
@@ -39,25 +28,8 @@ impl DeviceKernel<Relation> for Registers {
         cx: PlanContext,
         inputs: &ProverInputs<'_, Scalar, Relation>,
     ) -> Result<Plan, Decline> {
-        let cycles = cx.rows.cycles();
         let log_t = inputs.relation.rounds();
-        if log_t != cycles.ilog2() as usize {
-            return Err(Decline::UnsupportedShape(
-                "registers domain differs from the trace",
-            ));
-        }
-        if cycles / cx.workers < MIN_CYCLES {
-            return Err(Decline::BelowMinimumSize);
-        }
-        let height = 1usize << registers_suffix_vars(log_t);
-        let width = cycles / height;
-        if width > i32::MAX as usize || height < cx.workers {
-            return Err(Decline::UnsupportedShape("registers grid does not fit"));
-        }
-        let local = height / cx.workers;
-        let q = local + q_partials(width, local);
-        let fold = width + 3 * local;
-        cx.trace(q.max(fold) * size_of::<<Scalar as AbiType>::Device>())
+        cx.prefix(log_t, registers_suffix_vars(log_t), 1, 3)
     }
 
     fn prepare(
@@ -164,12 +136,6 @@ impl RegistersKernels<Scalar> {
         let weights: &[Scalar] = match &scan {
             Scan::Q { weights, .. } => weights,
             Scan::Fold { weights, .. } => weights,
-        };
-        let dimension = |n| {
-            u32::try_from(n).map_err(|_| CudaError::Contract {
-                operation: "registers grid",
-                violation: Violation::LaunchDimension { len: n },
-            })
         };
         let terms = dimension(weights.len())?;
         let live = (rows.len() / size_of::<JoltTraceRow>()) as u64;

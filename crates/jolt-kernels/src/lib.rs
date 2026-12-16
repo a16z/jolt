@@ -81,4 +81,7 @@ pub mod __device {
         suffix_vars as registers_suffix_vars, CpuRegistersScanner,
         OptimizedRegistersClaimReduction, RegistersScanner,
     };
+    pub use crate::optimized::spartan_shift::{
+        CpuShiftScanner, OptimizedSpartanShift, ShiftScanner,
+    };
 }

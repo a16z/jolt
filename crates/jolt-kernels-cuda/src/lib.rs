@@ -9,8 +9,10 @@
 #[doc(hidden)]
 pub mod abi;
 
+mod prefix;
 mod registers;
 mod resident;
+mod shift;
 mod slot;
 #[cfg(test)]
 mod tests;
@@ -28,8 +30,9 @@ use jolt_kernels::{JoltBackend, PrepareKernel};
 use jolt_openings::CommitmentScheme;
 use jolt_verifier::stages::relations::ConcreteSumcheck;
 
-use registers::{Registers, IMAGE};
+use registers::{Registers, IMAGE as REGISTERS_IMAGE};
 use resident::Runtime;
+use shift::{Shift, IMAGE as SHIFT_IMAGE};
 use slot::{DeviceKernel, DeviceSlot};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -72,7 +75,7 @@ pub struct CudaBackend {
 impl CudaBackend {
     pub fn new(config: CudaConfig) -> Result<Self, CudaError> {
         DeviceGang::<Context>::validate_size(config.devices.len())?;
-        if IMAGE.is_empty() {
+        if REGISTERS_IMAGE.is_empty() || SHIFT_IMAGE.is_empty() {
             return Err(CudaError::NoDeviceCode);
         }
         let options = ContextOptions {
@@ -112,6 +115,7 @@ impl CudaBackend {
         &self,
         mut backend: JoltBackend<Scalar, PCS>,
     ) -> JoltBackend<Scalar, PCS> {
+        backend.spartan_shift = self.slot(Shift, backend.spartan_shift);
         backend.registers_claim_reduction = self.slot(Registers, backend.registers_claim_reduction);
         backend
     }
