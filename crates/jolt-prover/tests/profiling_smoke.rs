@@ -18,8 +18,6 @@
 //! Run explicitly (needs the guest toolchain, like the byte-diff harness):
 //! `cargo nextest run -p jolt-prover --features profiling -E 'binary(profiling_smoke)'`
 //!
-//! The `gpu` module also needs a CUDA device and toolkit; no CI lane has both
-//! those and the guest toolchain:
 //! `cargo nextest run -p jolt-prover --features profiling,cuda -E 'binary(profiling_smoke) & test(/gpu::/)'`
 
 #![cfg(feature = "profiling")]

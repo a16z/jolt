@@ -74,13 +74,13 @@ for root in "${roots[@]}"; do
     status=1
   done
 done
-# CUDA selects device code and the profiler overlay only. Keep CPU kernels
+# CUDA selects device code, the profiler overlay and GPU tests. Keep CPU kernels
 # and their scanner seams identical across feature selections.
 if git grep -nE 'feature[[:space:]]*=[[:space:]]*"(cuda|gpu-tests)"' -- '*.rs' \
   ':!crates/jolt-cuda/build.rs' ':!crates/jolt-cuda/tests/device.rs' \
   ':!crates/jolt-kernels-cuda/build.rs' ':!crates/jolt-kernels-cuda/src/tests.rs' \
   ':!crates/jolt-prover/src/profile.rs' ':!crates/jolt-prover/src/profile/tests.rs' \
-  ':!crates/jolt-prover/tests/profiling_smoke.rs'; then
+  ':!crates/jolt-prover/tests/profiling_smoke.rs' ':!crates/jolt-prover/tests/e2e_matrix.rs'; then
   echo 'error: unexpected CUDA feature gate' >&2
   status=1
 fi

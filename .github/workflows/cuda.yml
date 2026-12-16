@@ -83,10 +83,10 @@ jobs:
         run: nvcc --version
       - name: Lint jolt-cuda with its GPU tests
         run: cargo clippy --locked -p jolt-cuda-build -p jolt-cuda --all-targets --features gpu-tests
-      - name: Lint the CUDA overlay and profiler across protocols
+      - name: Lint the CUDA overlay, profiler and proof matrix across protocols
         run: |
-          for features in profiling,cuda profiling,cuda,zk profiling,cuda,field-inline profiling,cuda,akita; do
-            cargo clippy --locked -p jolt-kernels-cuda -p jolt-prover --all-targets --features "$features"
+          for features in cuda cuda,zk cuda,field-inline cuda,akita; do
+            cargo clippy --locked -p jolt-kernels-cuda -p jolt-prover --all-targets --features "profiling,prover-fixtures,$features"
           done
       - name: Reject an incompatible kernel definition
         run: |
@@ -163,6 +163,7 @@ jobs:
       options: --gpus all
     env:
       JOLT_CUDA_ARCHS: "75"
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - *build-tools
       # Fork code runs only at the maintainer-approved SHA on a fresh runner
