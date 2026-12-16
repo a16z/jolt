@@ -193,6 +193,15 @@ mod matrix {
         (map.len() as u128).wrapping_add(u128::from(range_sum))
     }
 
+    #[cfg(not(feature = "field-inline"))]
+    fn memory_ops() -> GuestCase {
+        GuestCase {
+            func: Some("memory_ops"),
+            expected_output: Some(encode(&memory_ops_reference())),
+            ..GuestCase::new("memory-ops-guest")
+        }
+    }
+
     /// Akita's padding floor (`MIN_PADDED_TRACE_LENGTH`), and a power of two
     /// above Dory's, so both prove the exact-domain case with no padding row.
     const EXACT_DOMAIN_ROWS: usize = 1 << 12;
@@ -343,11 +352,7 @@ mod matrix {
                     expected_output: Some(encode(&354_224_848_179_261_915_075u128)),
                     ..GuestCase::new("fibonacci-guest")
                 };
-                memory_ops => GuestCase {
-                    func: Some("memory_ops"),
-                    expected_output: Some(encode(&memory_ops_reference())),
-                    ..GuestCase::new("memory-ops-guest")
-                };
+                memory_ops => super::memory_ops();
                 ram_padding => super::ram_padding();
                 // 127 bytes: one full block through the initial compression,
                 // then a 63-byte tail that needs the two-block padding, so both
@@ -541,6 +546,154 @@ mod matrix {
                 512,
                 "the proof must commit its trace group at ring dimension 512",
             );
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    mod gpu {
+        use std::any::type_name;
+        use std::collections::BTreeMap;
+        use std::fmt::Debug;
+        use std::sync::{Arc, Mutex};
+
+        #[cfg(feature = "akita")]
+        use jolt_akita::{AkitaField as Scalar, AkitaScheme as Scheme};
+        #[cfg(not(feature = "akita"))]
+        use jolt_dory::DoryScheme as Scheme;
+        #[cfg(not(feature = "akita"))]
+        use jolt_field::Fr as Scalar;
+        use jolt_kernels::__device::CpuRegistersScanner;
+        use jolt_kernels_cuda::{CudaBackend, CudaConfig, Policy};
+        use jolt_prover::JoltBackend;
+        #[cfg(not(feature = "field-inline"))]
+        use jolt_prover::ProverConfig;
+        use tracing::field::Field;
+        use tracing::span::{Id, Record};
+        use tracing_subscriber::layer::{Context, SubscriberExt};
+        use tracing_subscriber::{Layer, Registry};
+
+        use super::{mode, GuestCase};
+
+        type Backend = JoltBackend<Scalar, Scheme>;
+        type ServedBy = BTreeMap<(&'static str, &'static str), String>;
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<ServedBy>>);
+
+        impl Layer<Registry> for Capture {
+            fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, Registry>) {
+                let span = ctx.metadata(id).expect("live prepare span");
+                if !span.name().ends_with("::prepare") {
+                    return;
+                }
+                values.record(&mut |field: &Field, value: &dyn Debug| {
+                    if matches!(field.name(), "kernel" | "gang_size" | "declined") {
+                        let key = (span.name(), field.name());
+                        let previous = self
+                            .0
+                            .lock()
+                            .expect("capture")
+                            .insert(key, format!("{value:?}"));
+                        assert!(previous.is_none(), "duplicate {key:?}");
+                    }
+                });
+            }
+        }
+
+        fn prove(case: &GuestCase, backend: Backend) -> (Vec<u8>, ServedBy) {
+            let capture = Capture::default();
+            let subscriber = Registry::default().with(capture.clone());
+            let proof = tracing::subscriber::with_default(subscriber, || {
+                #[cfg(all(not(feature = "field-inline"), not(feature = "akita")))]
+                {
+                    mode::prove_with_config(case, backend, |_| {})
+                }
+                #[cfg(all(not(feature = "field-inline"), feature = "akita"))]
+                {
+                    let (_, proof) =
+                        mode::prove_with_config(case, backend, Default::default(), |_| {});
+                    postcard::to_stdvec(&proof).expect("encode Akita proof")
+                }
+                #[cfg(feature = "field-inline")]
+                {
+                    #[cfg(feature = "akita")]
+                    let proof = mode::prove_with_backend(case, backend).proof;
+                    #[cfg(not(feature = "akita"))]
+                    let proof = mode::prove_with_backend(case, backend);
+                    postcard::to_stdvec(&proof).expect("encode field-inline proof")
+                }
+            });
+            let served = std::mem::take(&mut *capture.0.lock().expect("capture"));
+            (proof, served)
+        }
+
+        fn check(gangs: &[&[u32]]) {
+            // The exact-domain run has no padding row and is mostly a no-op
+            // sled. The memory-ops run is ordinary guest code that ends past
+            // the midpoint of its domain: both of two workers get rows, and
+            // the padding after them is never uploaded.
+            #[cfg(not(feature = "field-inline"))]
+            let cases = {
+                let padded = super::memory_ops();
+                let rows = crate::support::program(&padded).execute(&padded.inputs, &[], &[]);
+                let domain =
+                    ProverConfig::padded_trace_length::<Scalar>(rows).expect("padded trace domain");
+                assert!(
+                    domain / 2 < rows && rows < domain,
+                    "{rows} rows must pass the midpoint of the {domain}-row domain and leave padding"
+                );
+                [super::exact_domain(), padded]
+            };
+            #[cfg(feature = "field-inline")]
+            let cases = [crate::support::field_inline::field_ops()];
+            for case in cases {
+                let guest = case.func.unwrap_or(case.name);
+                let (cpu, mut expected) = prove(&case, Backend::optimized());
+                let pilot = "RegistersClaimReduction::prepare";
+                let kernel = expected.get_mut(&(pilot, "kernel")).expect("CPU pilot");
+                let scanner = type_name::<CpuRegistersScanner>();
+                assert!(kernel.contains(scanner), "{kernel}");
+                *kernel = kernel.replace(
+                    scanner,
+                    "jolt_kernels_cuda::registers::CudaRegistersScanner",
+                );
+
+                for devices in gangs {
+                    let cuda = CudaBackend::new(CudaConfig {
+                        devices: devices.to_vec(),
+                        policy: Policy::Strict,
+                        ..CudaConfig::default()
+                    })
+                    .expect("open CUDA gang");
+                    let (proof, served) = prove(&case, cuda.install(Backend::optimized()));
+                    let _ = expected.insert((pilot, "gang_size"), devices.len().to_string());
+                    assert_eq!(served, expected, "{guest}, CUDA gang {devices:?}");
+                    if !cfg!(feature = "zk") {
+                        assert!(
+                            proof == cpu,
+                            "{guest}: proof bytes changed for CUDA gang {devices:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        fn strict(gangs: &'static [&'static [u32]]) {
+            #[cfg(feature = "zk")]
+            crate::support::with_zk_stack(move || check(gangs));
+            #[cfg(not(feature = "zk"))]
+            check(gangs);
+        }
+
+        #[test]
+        fn strict_one_device() {
+            strict(&[&[0], &[0, 0]]);
+        }
+
+        #[test]
+        #[ignore = "scripts/cuda-campaign.sh requires two physical GPUs"]
+        fn strict_two_devices() {
+            strict(&[&[0, 1]]);
         }
     }
 
@@ -766,6 +919,7 @@ mod matrix {
         use jolt_prover::JoltBackend;
         use jolt_prover::ProverConfig;
         use jolt_transcript::{Keccak, ProverState, VerifierState};
+        use jolt_verifier::proof::JoltProof;
         use jolt_witness::{JoltVmWitnessConfig, JoltVmWitnessInputs, TraceBackend};
 
         use crate::support::{self, GuestCase};
@@ -776,7 +930,7 @@ mod matrix {
                 // The derived configuration binds the read-write checks
                 // cycle-first, the only order in which the streaming register
                 // kernel replaces the default one.
-                let _ = prove_with_config(case, families, |_| {});
+                let _ = prove_with_config(case, JoltBackend::optimized(), families, |_| {});
             }
         }
 
@@ -784,18 +938,19 @@ mod matrix {
             case: &GuestCase,
             families: StreamingFamilies,
         ) -> usize {
-            prove_with_config(case, families, |config| {
+            prove_with_config(case, JoltBackend::optimized(), families, |config| {
                 config.rw_config.ram_rw_phase1_num_rounds = 0;
                 config.rw_config.registers_rw_phase1_num_rounds = 0;
             })
+            .0
         }
 
-        /// Returns the ring dimension of the verified proof's trace commitment.
-        fn prove_with_config(
+        pub(super) fn prove_with_config(
             case: &GuestCase,
+            backend: JoltBackend<AkitaField, AkitaScheme>,
             families: StreamingFamilies,
             configure: impl FnOnce(&mut ProverConfig),
-        ) -> usize {
+        ) -> (usize, JoltProof<AkitaScheme, AkitaVc>) {
             let prepared = support::prepare(case);
             let mut config = ProverConfig::derive_from_dimensions::<AkitaField>(
                 prepared.trace.dimensions,
@@ -846,9 +1001,7 @@ mod matrix {
                 JoltVmWitnessInputs::new(&prepared.program, &program_preprocessing, prepared.trace),
             );
             let proof = akita::prove::<AkitaField, AkitaScheme, AkitaVc, ProverState<Keccak>>(
-                JoltBackend::optimized()
-                    .with_streaming(families)
-                    .with_witness(&witness),
+                backend.with_streaming(families).with_witness(&witness),
                 &preprocessing,
                 &config,
                 trusted.as_ref(),
@@ -880,26 +1033,28 @@ mod matrix {
                     postcard::to_stdvec(&eager).expect("encode eager proof"),
                 );
             }
-            super::trace_ring_dimension(
+            let dimension = super::trace_ring_dimension(
                 &preprocessing.verifier.pcs_setup,
                 &proof.joint_opening_proof,
-            )
+            );
+            (dimension, proof)
         }
     }
     #[cfg(feature = "field-inline")]
     mod mode {
-        use super::StreamingFamilies;
+        use super::{Field, StreamingFamilies};
         #[cfg(feature = "akita")]
-        use jolt_prover::JoltBackend;
+        use jolt_akita::AkitaScheme;
         #[cfg(not(feature = "akita"))]
+        use jolt_dory::DoryScheme;
         use jolt_prover::JoltBackend;
 
         #[cfg(feature = "zk")]
         use crate::support;
         #[cfg(feature = "akita")]
-        use crate::support::field_inline::akita;
+        use crate::support::field_inline::{akita, akita::ProveOutput};
         #[cfg(not(feature = "akita"))]
-        use crate::support::field_inline::dory;
+        use crate::support::field_inline::{dory, dory::Proof};
         use crate::support::GuestCase;
 
         pub fn prove_and_verify(case: &GuestCase, families: StreamingFamilies) {
@@ -915,15 +1070,9 @@ mod matrix {
         fn prove_case(case: &GuestCase, families: StreamingFamilies) {
             #[cfg(not(feature = "akita"))]
             {
-                let (preprocessing, public_io, proof) =
-                    dory::prove(case, JoltBackend::optimized().with_streaming(families));
-                dory::verify_full(&preprocessing, &public_io, &proof)
-                    .expect("field-inline Dory proof must verify");
-                super::assert_rejects_the_opposite_panic_claim(&public_io, |public_io| {
-                    dory::verify_full(&preprocessing, public_io, &proof)
-                });
-                #[cfg(not(feature = "zk"))]
-                if families != StreamingFamilies::default() {
+                let proof =
+                    prove_with_backend(case, JoltBackend::optimized().with_streaming(families));
+                if !cfg!(feature = "zk") && families != StreamingFamilies::default() {
                     let (_, _, eager) = dory::prove(case, JoltBackend::optimized());
                     assert_eq!(
                         postcard::to_stdvec(&proof).expect("encode streaming proof"),
@@ -937,23 +1086,42 @@ mod matrix {
             }
         }
 
-        #[cfg(feature = "akita")]
-        pub(super) fn prove_and_verify_trace_ring(
+        #[cfg(not(feature = "akita"))]
+        pub(super) fn prove_with_backend(
             case: &GuestCase,
-            families: StreamingFamilies,
-        ) -> usize {
-            let (output, ()) = akita::prove(
-                case,
-                None,
-                JoltBackend::optimized().with_streaming(families),
-                |_, _, _| (),
-            );
+            backend: JoltBackend<Field, DoryScheme>,
+        ) -> Proof {
+            let (preprocessing, public_io, proof) = dory::prove(case, backend);
+            dory::verify_full(&preprocessing, &public_io, &proof)
+                .expect("field-inline Dory proof must verify");
+            super::assert_rejects_the_opposite_panic_claim(&public_io, |public_io| {
+                dory::verify_full(&preprocessing, public_io, &proof)
+            });
+            proof
+        }
+
+        #[cfg(feature = "akita")]
+        pub(super) fn prove_with_backend(
+            case: &GuestCase,
+            backend: JoltBackend<Field, AkitaScheme>,
+        ) -> ProveOutput {
+            let (output, ()) = akita::prove(case, None, backend, |_, _, _| ());
             output
                 .verify(&output.public_io, &output.proof)
                 .expect("field-inline Akita proof must verify");
             super::assert_rejects_the_opposite_panic_claim(&output.public_io, |public_io| {
                 output.verify(public_io, &output.proof)
             });
+            output
+        }
+
+        #[cfg(feature = "akita")]
+        pub(super) fn prove_and_verify_trace_ring(
+            case: &GuestCase,
+            families: StreamingFamilies,
+        ) -> usize {
+            let output =
+                prove_with_backend(case, JoltBackend::optimized().with_streaming(families));
             if families != StreamingFamilies::default() {
                 let (eager, ()) = akita::prove(case, None, JoltBackend::optimized(), |_, _, _| ());
                 assert_eq!(

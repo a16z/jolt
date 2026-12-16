@@ -6,6 +6,11 @@ two trace scans on the GPU. The CPU kernel still owns the rounds, output
 claims and derived-table checks. Dory uses BN254 Fr and Akita uses Fp128.
 The commitment and opening paths run on the host.
 
+The first admitted slot that needs trace rows uploads them once per
+proof. Each CUDA worker can reuse two 4 MiB pinned buffers across proofs.
+The worker overwrites the bytes it will send before each transfer. The
+device rows still belong to a single proof.
+
 ## Build and run
 
 Use Linux, a CUDA driver supporting stream-ordered memory pools, and a GPU
@@ -30,12 +35,27 @@ witness, including in zero-knowledge mode.
 
 ```bash
 cargo nextest run -p jolt-kernels-cuda --features cuda -E 'test(/(^|::)gpu::/)'
+scripts/cuda-e2e.sh
+scripts/cuda-e2e.sh --two-devices
 scripts/cuda-report.sh
 scripts/cuda-campaign.sh HEAD
 ```
 
-Use the report on a machine with Compute Sanitizer. It covers the runtime,
-the scanner, and the ZK and Akita builds. The campaign needs two idle RTX
+The end-to-end script builds the checkout's Jolt CLI and needs the guest
+toolchain. It proves two entries of the memory-ops guest with the optimized
+CPU backend and Strict CUDA: one whose run fills its 4,096-row domain, and
+one whose run ends past the midpoint of its domain, so two workers both get
+rows and padding rows follow. It compares proof bytes in Dory clear and
+Akita, verifies Dory ZK proofs, and checks which kernel served every batch
+member.
+The default run uses one GPU with one worker and then two workers, then
+runs the profiler's GPU tests: one admitted run and one capacity decline.
+Use `--two-devices` for one worker on each of GPUs 0 and 1. Neither mode
+runs the Strict CUDA proofs in field-inline builds; CI only lints those.
+
+The report runs the script's default mode, the GPU tests and Compute Sanitizer.
+The campaign runs the two-card matrix on the candidate before timing,
+and saves its output in `strict-e2e.log`. It needs two idle RTX
 5090s and the guest toolchain. Use CUDA 13.1 for this comparison. With
 CUDA 12.8, the pinned head of PR #1618 failed its stage 4 claim check
 on the RTX 5090. The script checks out both commits in temporary worktrees.
@@ -49,6 +69,33 @@ the sm_120 ptxas miscompilation. It runs three interleaved repetitions at
 round, finish rounds and output claims, subtracting any nested trace upload before taking
 the median. Compare the candidate's one-GPU registers time with both the
 CPU and the one-GPU baseline on that host.
+
+### Separating driver calls from GPU work
+
+For the registers pilot, capture a single strict proof with Nsight Systems
+(tested with 2025.4.1). Use the release binary and guest inputs from the
+same revision. Set `campaign` to the directory printed by the campaign
+script and use a fresh output prefix for each capture.
+
+```bash
+cargo build --locked --release -p jolt-prover --features profiling,cuda
+nsys profile --trace=cuda --cuda-trace-all-apis=true --sample=none \
+    --cpuctxsw=none --export=sqlite -o registers \
+    "${CARGO_TARGET_DIR:-target}/release/jolt-prover" profile \
+    --backend cuda --gpus 0 --cuda-strict --format chrome \
+    --name sha2-chain --scale 24 --guest-elf "$campaign/candidate/guest.elf" \
+    --input-file "$campaign/candidate/input-4446.bin"
+python3 scripts/cuda-overhead.py registers.sqlite \
+    benchmark-runs/latest_modular_sha2_chain_24_cuda/summary.json
+```
+
+The report checks the capture interval, kernel sequence and transfer
+bytes. Active H2D bandwidth counts only time the GPU spent copying trace
+chunks. The upload span also includes allocation, host staging and waits.
+Host and GPU intervals overlap. In particular, a readback call can spend
+most of its time waiting for the preceding kernel. The driver table covers
+the whole process, including pinned buffers freed at worker shutdown.
+Use uninstrumented campaign runs for acceptance timings.
 
 ## Adding a kernel family
 
@@ -66,6 +113,7 @@ CPU and the one-GPU baseline on that host.
    object a distinct type so the profile identifies the implementation.
 5. Compare scanner tables with the CPU scanner and rounds and claims with
    the reference tier. Include duplicate ordinals, partial shards, both
-   fields and the ZK build. Record which other backends the change affects.
+   fields and the ZK build. Update the expected kernel types in
+   `e2e_matrix.rs`'s `gpu` module. Record which other backends the change affects.
 6. Credit the authors of source code and ideas in commit trailers, following
    the attribution section of [spec 2585](https://github.com/a16z/jolt/blob/main/specs/2585-cuda-scaffolding.md#attribution).

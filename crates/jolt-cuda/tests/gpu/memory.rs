@@ -137,7 +137,8 @@ fn device_copies_round_trip() {
 /// while the copy that last read it is still queued.
 #[test]
 fn staged_copies_round_trip_at_lengths_off_the_stage() {
-    const STAGE: usize = 4096;
+    // Exercise parallel fills with a partial cache line at the end.
+    const STAGE: usize = (1 << 20) + 3;
     const OFFSET: usize = 3;
     let context = context(&ContextOptions::default());
     let stream = context.stream(Lane::Transfer);
@@ -152,21 +153,19 @@ fn staged_copies_round_trip_at_lengths_off_the_stage() {
         2 * STAGE + 1,
         10 * STAGE + 17,
     ] {
-        let source: Vec<u8> = values(len, len as u64)
-            .into_iter()
-            .map(|value| (value >> 56) as u8)
-            .collect();
+        let words = values(len.div_ceil(size_of::<u64>()), len as u64);
+        let source = &bytemuck::cast_slice::<_, u8>(&words)[..len];
         let mut buffer = DeviceBuffer::<u8>::alloc(stream, OFFSET + len).unwrap();
         buffer.copy_in(stream, 0, &vec![0; OFFSET + len]).unwrap();
         let _busy = occupy(&context, Lane::Transfer);
         buffer
-            .copy_in_staged(stream, OFFSET, &source, &mut staging)
+            .copy_in_staged(stream, OFFSET, source, &mut staging)
             .unwrap();
 
         let mut back = vec![0xFF; OFFSET + len];
         buffer.copy_out(stream, 0, &mut back).unwrap();
         assert_eq!(back[..OFFSET], [0; OFFSET], "len {len}");
-        assert_same(&back[OFFSET..], &source, &format!("len {len}"));
+        assert_same(&back[OFFSET..], source, &format!("len {len}"));
     }
 }
 

@@ -3640,6 +3640,7 @@ dependencies = [
  "libloading",
  "paste",
  "rand 0.8.7",
+ "rayon",
  "thiserror 2.0.21",
  "tracing",
 ]
@@ -4150,6 +4151,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tracer",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

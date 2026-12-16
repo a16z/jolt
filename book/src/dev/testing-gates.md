@@ -6,18 +6,20 @@ Pushes to `main` and PRs into `main` share a path filter for the CUDA
 crates, the workspace crates they and their tests depend on directly,
 `jolt-algebra` and `jolt-utils` beneath those, the prover and profiler,
 the workspace manifest, lockfile, toolchain and Cargo configuration,
-shared test vectors, the report and campaign scripts and the workflow
+shared test vectors, the `scripts/cuda-*.sh` scripts and the workflow
 itself. Markdown-only changes are excluded. Matching
 changes build the default architecture list, check the ABI fixture, run
 the host tests without a GPU and check the toolkit-free macOS build.
-The toolkit job lints the [CUDA overlay](cuda.md) and profiler in clear,
-ZK, field-inline and Akita builds. The Rust workflow checks toolkit-free
-documentation and dependency isolation.
+The toolkit job lints the [CUDA overlay](cuda.md), profiler and proof
+matrix in clear, ZK and Akita builds, each with and without field-inline.
+The Rust workflow checks toolkit-free documentation and dependency
+isolation.
 
 Matching pushes to `main` also run `scripts/cuda-report.sh` on the hosted
 Tesla T4 (`jolt-gpu-t4`). The job summary records the commit, bandwidth,
-launch latency, `gpu::` tests and results from Compute Sanitizer's
-memcheck, racecheck, initcheck and synccheck.
+launch latency, `gpu::` tests, the
+[end-to-end proofs](cuda.md#test-and-benchmark) and results from Compute
+Sanitizer's memcheck, racecheck, initcheck and synccheck.
 
 To run the GPU job on any PR into `main`, regardless of the files changed,
 a maintainer or administrator applies the `gpu` label. A separate job
