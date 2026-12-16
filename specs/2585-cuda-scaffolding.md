@@ -42,7 +42,8 @@ CUDA kernels for Dory and Akita then merge as small independent PRs. Builds with
 | `DeviceGang`, `GangService` | `jolt-cuda` | one persistent worker thread per device worker; typed request/reply |
 | `jolt_cuda_build::Build` | `jolt-cuda-build` | nvcc to fatbin, architecture list, depfile-based rebuild tracking |
 | `CudaConfig`, `CudaBackend` | `jolt-kernels-cuda` | device set, fallback policy, memory reserve; module loading; slot installation |
-| `DeviceKernel`, `DeviceSlot` | `jolt-kernels-cuda` | plan, admit or decline before device work; CPU fallback; provenance |
+| `DeviceSlot`, `AdmitKernel`, `Decline`, `Policy` | `jolt-kernels` (`__device`) | a device kernel in front of the CPU kernel it replaces: typed decline, CPU fallback or Strict error, recorded on the prepare span; the Metal slots that can decline use it too |
+| `DeviceKernel`, `Planned` | `jolt-kernels-cuda` | plan, then admit or decline against free device memory before device work |
 | `ResidentTrace` | `jolt-kernels-cuda` | trace rows uploaded once per proof, sharded per worker, held in `ProofSession` |
 | Scanner seams (e.g. `RegistersScanner`) | `jolt-kernels` (ungated), exported through `jolt_kernels::__device` | a CPU kernel's T-sized passes behind a trait, served by a CPU scanner in every build and by a device scanner from `jolt-kernels-cuda` |
 
@@ -77,7 +78,8 @@ Each invariant names the mechanism that enforces it.
    - A decline names its reason, and the slot's CPU fallback then runs.
    - After admission, any device failure is a typed error that fails the proof: no silent retry, and no partial result handed to the CPU.
    - Under `Policy::Strict` a decline is itself an error.
-   - *Enforced by:* `DeviceSlot`, the single place this policy is implemented.
+   - *Enforced by:* `jolt_kernels::__device::DeviceSlot`, the single place that records a decline and turns it into the fallback or a Strict error, and `Planned`, CUDA's `AdmitKernel`, which decides from the plan and the free memory before it calls the device kernel's `prepare`.
+   - *Metal:* the Metal slots behind `DeviceSlot` hold the first bullet except for `Decline::DeviceLimit`. Metal reports a refused buffer or dispatch size only when asked, so that decline can follow device work, which it discards. They install with `Policy::Fallback`.
 7. **Provenance.** Every present batch member's prepare records the type of the kernel it built; these records are a proof's served-by set. A device-backed implementation must be a different kernel type from its CPU fallback, so that the set shows which members a device served: a scanner-generic kernel names its scanner in its type, which distinguishes a CPU kernel running a device scanner from one running the CPU scanner. Profiles and tests can read the set. Silent fallback is a bug (`specs/clean-slate-prover.md`, "Seam contract" item 5). The slots outside the batches join the set when they gain a device implementation (see Provenance (S1)).
    - *Enforced by:* S1 below, which records the type; Strict-mode e2e tests that assert the expected served-by set; and, for the different-type rule, the porting checklist (step 5) and B1's forced-decline test, in which the pilot's entry names the CPU scanner.
 8. **No panics in device-facing code.** `jolt-cuda` and `jolt-kernels-cuda` non-test code does not `unwrap`, `expect`, `panic!`, `unreachable!` or index without a checked bound. This matches `jolt-metal` invariant 5.
@@ -307,7 +309,7 @@ Kernel modules wrap the launcher in a safe function that establishes the bounds,
 |---|---|---|
 | `Unavailable` | no driver, no device, compute capability below 7.5, built without device code | use a CPU backend |
 | `Setup` | module load, missing symbol | use a CPU backend; report a bug |
-| `Capacity` | admission refused, pool exhausted before work | decline (inside `DeviceSlot`) or re-plan |
+| `Capacity` | admission refused, pool exhausted before work | decline (inside `Planned`) or re-plan |
 | `Transient` | a failure after admission that leaves the context usable, such as `CUDA_ERROR_OUT_OF_MEMORY` after another process took the memory | fail the proof; the caller may re-prove on the GPU or the CPU |
 | `Fault` | `CUDA_ERROR_LAUNCH_TIMEOUT`, illegal or misaligned address, lost device, uncorrectable ECC, a launcher contract violation, non-canonical readback | fail the proof; the caller may re-prove on the CPU |
 
@@ -354,13 +356,15 @@ pub(crate) trait DeviceKernel<F: CudaField + JoltField, R: ConcreteSumcheck<F>> 
 
 A scanner port's `prepare` builds the optimized CPU kernel, through its `__device` constructor, around a device scanner. A full device port's `prepare` returns its own `SumcheckKernel`.
 
-**DeviceSlot<K>.** Its `PrepareKernel::prepare` implements invariant 6, and is the only place that does:
+**DeviceSlot<K, F, R>.** It lives in `jolt-kernels` and is exported through `__device`, so CUDA and Metal share it. `K` is an `AdmitKernel`, whose `admit` returns the member's kernel or a `Decline`. On a decline, `DeviceSlot`'s `PrepareKernel::prepare` records it on the prepare span and either calls the fallback or, under `Policy::Strict`, returns `KernelError::Unsupported`. It is the only place that does.
+
+**Planned<K>.** CUDA's `AdmitKernel`, around a `DeviceKernel`. Its `admit` implements the first bullet of invariant 6:
 
 1. Call `plan`.
 2. Sum the plan's bytes over the workers that share each physical device, and admit only if each device's sum fits within its `free − config.reserve_bytes`. With gang `[0, 0]` and 8 GiB usable on the card, two workers asking 5 GiB each are declined with `Capacity` rather than admitted to fail mid-proof.
-3. If admitted, call `prepare`. Otherwise record the `Decline` (reason, slot) and either call the fallback or, under `Policy::Strict`, return `KernelError::Unsupported`.
+3. If admitted, call `prepare`. Otherwise return the `Decline`.
 
-A `Decline` is a typed enum: `BelowMinimumSize`, `Capacity { needed, free }`, `UnsupportedShape(&'static str)`. It is not a string.
+A `Decline` is a typed enum: `BelowMinimumSize`, `Capacity { needed, free }`, `DeviceLimit`, `UnsupportedShape(&'static str)`. It is not a string. `DeviceLimit` is for a device that reports a refused buffer or dispatch size only when asked, as Metal does; `Planned` never returns it.
 
 Uni-skip, commit, joint-opening and RAM-initial-opening slots get the same wrapper when their first device kernel lands.
 
@@ -382,7 +386,7 @@ Uni-skip, commit, joint-opening and RAM-initial-opening slots get the same wrapp
 
 **Error vocabulary.** B1 adds `KernelError::Device { source: Box<dyn Error + Send + Sync> }` in `jolt-kernels` for a failure during `prepare`. An in-round device failure is a `SumcheckKernelError::ComputeBackend { backend, message }`, which #2583 added. It carries the driver error's message instead of collapsing into `MissingEvaluationSource` as it does in PR #1618, but not the `CudaError`, so neither its class nor whether it is sticky can be read from it. The failure retires the gang, and the slot's next `prepare` returns `GangRetired`, or the sticky status, in a `KernelError::Device`. Neither error carries the failure's own class.
 
-`KernelError::Device` and `SumcheckKernelError::ComputeBackend` are backend-agnostic and ungated, so `jolt-metal` can use them too.
+`KernelError::Device` and `SumcheckKernelError::ComputeBackend` are backend-agnostic and ungated. The Metal kernels use both: a `MetalError` that a slot's `prepare` handles itself is a `KernelError::Device`, and one raised in a helper it shares with the rounds stays a `ComputeBackend`.
 
 **Provenance (S1).** Each batch member's `<Relation>::prepare` span records `kernel`, the type of the `SumcheckKernel` it built, from `SumcheckKernel::implementation()` (default `std::any::type_name::<Self>()`). `jolt-profiling` collects the `kernel` field of every span whose tracing target starts with `jolt_` into `summary.json` as `kernels: [{span, kernel}]`, one entry per distinct pair, in trace order. It skips other spans, because Akita's `stage3_setup_*` spans use the same field name. The record tells two implementations apart only when they are different kernel types, so a device-backed implementation must be a different type from its CPU fallback (invariant 7):
 - A scanner-generic kernel names its scanner type, so a scanner port shows the CUDA scanner when its `DeviceSlot` is admitted and the CPU scanner when it declines.
@@ -391,7 +395,7 @@ Uni-skip, commit, joint-opening and RAM-initial-opening slots get the same wrapp
 - A record is written only when a member runs. An optional member whose instance is absent, such as an advice phase in a proof without advice, records nothing.
 - The factory is not recorded, so two factories that build the same kernel type share an entry. Most eager and streaming pairs do: the eager and streaming RAM RA virtualization factories both build a `RamRaVirtualizationKernel`. So do some reference and optimized pairs: both tiers' advice claim-reduction factories build a `CycleReductionKernel`. The summary's `run.backend` and `run.streaming_families` tell such runs apart. The span label identifies the slot, since the registry has one `PrepareKernel` slot per relation.
 - The uni-skip, commit, RAM-initial-opening, joint-opening and round-scheduler slots gain a record in the PR that gives them their first device implementation.
-- B1 adds a device slot's fields: on the same span a `DeviceSlot` records `gang_size`, then `plan_bytes` once it has a plan and its `Decline` when it declines. The summary's record gains `gang_size`, `plan_bytes` and `declined`, and `kernels` holds one entry per distinct record instead of per pair.
+- B1 adds a device slot's fields: on the same span `Planned` records `gang_size`, then `plan_bytes` once it has a plan, and `DeviceSlot` records the `Decline` when the member is declined. The summary's record gains `gang_size`, `plan_bytes` and `declined`, and `kernels` holds one entry per distinct record instead of per pair.
 
 **Configuration.**
 

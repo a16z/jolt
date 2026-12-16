@@ -5,6 +5,7 @@ use std::sync::Arc;
 use jolt_claims::protocols::jolt::geometry::dimensions::TraceDimensions;
 use jolt_claims::protocols::jolt::JoltOneHotConfig;
 use jolt_field::Ring;
+use jolt_kernels::__device::Decline;
 use jolt_kernels::ProverInputs;
 use jolt_program::execution::{JoltProgram, TraceData, TraceOutput};
 use jolt_program::preprocess::{BytecodePreprocessing, JoltProgramPreprocessing};
@@ -17,7 +18,7 @@ use jolt_verifier::stages::stage3::registers_claim_reduction::{
 };
 use jolt_witness::{JoltVmWitnessConfig, JoltVmWitnessInputs, RowSource, TraceBackend};
 
-use crate::slot::{Decline, DeviceKernel, PlanContext};
+use crate::slot::{DeviceKernel, PlanContext};
 use crate::{CudaBackend, CudaConfig, CudaError, Registers, Scalar};
 
 fn fixture(log_t: usize, physical: usize) -> TraceBackend {

@@ -43,6 +43,7 @@ pub mod akita;
 mod backend;
 mod commitment;
 pub mod committed_program;
+mod device;
 mod error;
 #[cfg(feature = "field-inline")]
 pub mod field_inline;
@@ -79,6 +80,7 @@ pub use reference::ReferenceBackend;
 
 #[doc(hidden)]
 pub mod __device {
+    pub use crate::device::{Admission, AdmitKernel, Decline, DeviceSlot, Policy};
     pub use crate::optimized::registers_claim_reduction::{
         suffix_vars as registers_suffix_vars, CpuRegistersScanner,
         OptimizedRegistersClaimReduction, RegistersScanner,

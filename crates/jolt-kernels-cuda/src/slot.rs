@@ -3,31 +3,15 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use jolt_cuda::CudaError;
-use jolt_kernels::{KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel};
+use jolt_kernels::__device::{Admission, AdmitKernel, Decline};
+use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernel};
 use jolt_riscv::JoltTraceRow;
 use jolt_verifier::stages::relations::ConcreteSumcheck;
 use jolt_witness::{JoltWitnessPlane, RandomAccessRows};
-use tracing::{field, Span};
+use tracing::Span;
 
 use crate::resident::{ResidentTrace, Runtime};
-use crate::{CudaConfig, Policy, Scalar};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Decline {
-    BelowMinimumSize,
-    Capacity { needed: u64, free: u64 },
-    UnsupportedShape(&'static str),
-}
-
-impl Decline {
-    fn reason(self) -> &'static str {
-        match self {
-            Self::BelowMinimumSize => "below the device kernel's minimum cycles per worker",
-            Self::Capacity { .. } => "insufficient free device memory",
-            Self::UnsupportedShape(reason) => reason,
-        }
-    }
-}
+use crate::{CudaConfig, Scalar};
 
 pub(crate) fn device_error(error: CudaError) -> KernelError<Scalar> {
     KernelError::Device {
@@ -107,22 +91,22 @@ pub(crate) trait DeviceKernel<R: ConcreteSumcheck<Scalar>> {
     ) -> Kernel<R>;
 }
 
-pub(crate) struct DeviceSlot<K, R: ConcreteSumcheck<Scalar>> {
+/// Admits a [`DeviceKernel`]'s plan against the gang's free memory before any
+/// device allocation, upload or launch. After admission a device failure is
+/// an error, never a decline.
+pub(crate) struct Planned<K> {
     pub device: K,
-    pub fallback: Box<dyn PrepareKernel<Scalar, R>>,
     pub config: CudaConfig,
     pub runtime: Arc<Runtime>,
 }
 
-impl<K: DeviceKernel<R>, R: ConcreteSumcheck<Scalar>> PrepareKernel<Scalar, R>
-    for DeviceSlot<K, R>
-{
-    fn prepare(
+impl<K: DeviceKernel<R>, R: ConcreteSumcheck<Scalar>> AdmitKernel<Scalar, R> for Planned<K> {
+    fn admit(
         &self,
         session: &mut ProofSession,
         witness: &dyn JoltWitnessPlane<Scalar>,
         inputs: ProverInputs<'_, Scalar, R>,
-    ) -> Kernel<R> {
+    ) -> Result<Admission<Scalar, R>, KernelError<Scalar>> {
         let workers = self.config.devices.len();
         let span = Span::current();
         let _ = span.record("gang_size", workers);
@@ -159,16 +143,11 @@ impl<K: DeviceKernel<R>, R: ConcreteSumcheck<Scalar>> PrepareKernel<Scalar, R>
             }
         };
         match decision {
-            Ok(plan) => self.device.prepare(&self.runtime, plan, session, inputs),
-            Err(decline) => {
-                let _ = span.record("declined", field::debug(decline));
-                match self.config.policy {
-                    Policy::Strict => Err(KernelError::Unsupported {
-                        reason: decline.reason(),
-                    }),
-                    Policy::Fallback => self.fallback.prepare(session, witness, inputs),
-                }
-            }
+            Ok(plan) => self
+                .device
+                .prepare(&self.runtime, plan, session, inputs)
+                .map(Ok),
+            Err(decline) => Ok(Err(decline)),
         }
     }
 }
