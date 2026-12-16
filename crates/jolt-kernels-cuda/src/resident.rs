@@ -16,11 +16,13 @@ use crate::abi::{ClaimReductionKernels, InitialKernels, RafKernels, ShiftKernels
 use crate::claim_reduction::{Reduction, Scan};
 use crate::initial::InitialRequest;
 use crate::input::{InputRequest, InputWorker};
+use crate::lookup::LookupWorker;
 use crate::output::{OutputRequest, OutputWorker};
 use crate::raf::RafRequest;
 use crate::ram::RamFinal;
 use crate::ram_rw::{RamRequest, RamWorker, ShardRow};
 use crate::ram_val::{ValRequest, ValWorker};
+use crate::read_raf::{ReadRafRequest, ReadRafWorker};
 use crate::reg_rw::{RegReply, RegRequest, RegWorker};
 use crate::shift::Scan as ShiftScan;
 use crate::slot::{device_error, Plan, TraceUse};
@@ -65,6 +67,8 @@ impl ServiceFactory for Factory {
             spartan: SpartanWorker::load(context)?,
             initial: InitialKernels::load(context)?,
             input: InputWorker::load(context)?,
+            lookup: LookupWorker::load(context)?,
+            read_raf: ReadRafWorker::load(context)?,
             reg_rw: RegWorker::load(context)?,
             ram_rw: RamWorker::load(context)?,
             ram_val: ValWorker::load(context)?,
@@ -84,6 +88,8 @@ struct Worker {
     spartan: SpartanWorker,
     initial: InitialKernels<Scalar>,
     input: InputWorker,
+    lookup: LookupWorker,
+    read_raf: ReadRafWorker,
     reg_rw: RegWorker,
     ram_rw: RamWorker,
     ram_val: ValWorker,
@@ -104,6 +110,8 @@ enum Request {
     #[cfg(not(feature = "field-inline"))]
     Spartan(SpartanScan),
     Input(InputRequest),
+    Lookup,
+    ReadRaf(ReadRafRequest),
     Reg(RegRequest),
     Ram(RamRequest),
     GatherRam(Scalar),
@@ -117,6 +125,7 @@ enum Request {
 
 pub(crate) enum Reply {
     Reg(RegReply),
+    Tables(u64),
     Scalars(Vec<Scalar>),
     RamRow(ShardRow),
     InvalidRamAddress,
@@ -149,6 +158,16 @@ impl GangService for Worker {
             Request::RamVal(scan) => {
                 self.ram_val
                     .scan(context, id, Self::rows(&self.traces, id)?, scan)?
+            }
+            Request::Lookup => {
+                let tables = self
+                    .lookup
+                    .ensure(context, id, Self::rows(&self.traces, id)?)?;
+                return Ok((Reply::Tables(tables), context.take_transfers()));
+            }
+            Request::ReadRaf(request) => {
+                self.read_raf
+                    .handle(context, id, self.lookup.get(id)?, request)?
             }
             Request::Input(scan) => {
                 self.input
@@ -191,6 +210,8 @@ impl GangService for Worker {
                 #[cfg(not(feature = "field-inline"))]
                 self.spartan.release(id);
                 self.input.release(id);
+                self.read_raf.release(id);
+                self.lookup.release(id);
                 self.output.release(id);
                 self.final_ram.release(id);
                 let _ = self.traces.remove(&id);
@@ -391,6 +412,25 @@ impl ResidentTrace {
         self.wave(scans.map(Request::RamVal))
     }
 
+    pub fn ensure_lookup(&self) -> Result<u64, CudaError> {
+        self.dispatch((0..self.workers()).map(|_| Request::Lookup))?
+            .into_iter()
+            .try_fold(0, |mask, reply| match reply {
+                Reply::Tables(tables) => Ok(mask | tables),
+                _ => Err(CudaError::Contract {
+                    operation: "instruction lookup tables",
+                    violation: Violation::MissingAllocation,
+                }),
+            })
+    }
+
+    pub fn read_raf(
+        &self,
+        requests: impl Iterator<Item = ReadRafRequest>,
+    ) -> Result<Vec<Vec<Scalar>>, CudaError> {
+        self.wave(requests.map(Request::ReadRaf))
+    }
+
     pub fn input(
         &self,
         scans: impl Iterator<Item = InputRequest>,
@@ -465,7 +505,7 @@ impl ResidentTrace {
             .into_iter()
             .map(|reply| match reply {
                 Reply::RamRow(row) => Ok(row),
-                Reply::Scalars(_) | Reply::Reg(_) | Reply::InvalidRamAddress => {
+                Reply::Scalars(_) | Reply::Reg(_) | Reply::Tables(_) | Reply::InvalidRamAddress => {
                     Err(CudaError::Contract {
                         operation: "RAM shard gather",
                         violation: Violation::MissingAllocation,
@@ -490,7 +530,7 @@ impl ResidentTrace {
             .into_iter()
             .map(|reply| match reply {
                 Reply::Scalars(values) => Ok(values),
-                Reply::RamRow(_) | Reply::Reg(_) | Reply::InvalidRamAddress => {
+                Reply::RamRow(_) | Reply::Reg(_) | Reply::Tables(_) | Reply::InvalidRamAddress => {
                     Err(CudaError::Contract {
                         operation: "scalar worker reply",
                         violation: Violation::MissingAllocation,
