@@ -12,6 +12,7 @@ use jolt_poly::{EqPolynomial, GruenSplitEqPolynomial, UnivariatePoly};
 use jolt_verifier::stages::stage2::product_remainder::ProductRemainder;
 use jolt_witness::RandomAccessRows;
 
+use crate::prefix::{PrefixFold, MIN_CYCLES};
 use crate::resident::ResidentTrace;
 use crate::rounds::{combine, round_error, Factors, RoundPlan, RoundScratch, THREADS};
 use crate::slot::{device_error, Decline, Kernel, Plan, PlanContext};
@@ -43,7 +44,7 @@ impl Paired for CudaProduct {
             return Err(Decline::UnsupportedShape("product trace domain mismatch"));
         }
         let local = cycles / cx.workers;
-        if local < 512 {
+        if local < MIN_CYCLES {
             return Err(Decline::BelowMinimumSize);
         }
         let height = 1 << claim_reduction_suffix_vars(log_t);
@@ -56,7 +57,7 @@ impl Paired for CudaProduct {
         // Factor table and half-sized bind destination plus the largest
         // concurrent scratch, including both batches' folded columns.
         let rounds = RoundScratch::fields(log_t, cx.workers);
-        let scratch = (width + high + partials + 10).max(rounds + width + 10 * high);
+        let scratch = (width + high + partials + 10).max(rounds + Stage2Fold::fields(&cx));
         cx.trace((3 * local + scratch) * size_of::<<Scalar as AbiType>::Device>())
     }
 
@@ -185,6 +186,18 @@ impl ProductScanner<Scalar> for CudaProduct {
 }
 
 impl Stage2Fold {
+    // The joint fold also bounds the instruction-only path when product declined.
+    pub(crate) fn fields(cx: &PlanContext) -> usize {
+        if cx.rows.cycles() / cx.workers < MIN_CYCLES {
+            return 0;
+        }
+        PrefixFold {
+            suffix_vars: claim_reduction_suffix_vars(cx.rows.cycles().ilog2() as usize),
+            columns: 10,
+        }
+        .fields(cx, 0)
+    }
+
     fn rows(
         &self,
         trace: &ResidentTrace,

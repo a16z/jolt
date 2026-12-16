@@ -10,6 +10,7 @@ use jolt_witness::JoltWitnessPlane;
 
 use crate::abi::OutputKernels;
 use crate::prefix::dimension;
+use crate::product::Stage2Fold;
 use crate::ram::RamFinal;
 use crate::resident::{ResidentTrace, Runtime};
 use crate::rounds::{
@@ -49,7 +50,7 @@ impl DeviceKernel<Relation> for Output {
         }
         // Include public words and a temporary image if read/write declined.
         let addresses = 1usize << log_k;
-        let fields = 2 * addresses + Self::retained_fields(log_k);
+        let fields = (2 * addresses).max(Stage2Fold::fields(&cx)) + Self::retained_fields(log_k);
         cx.worker_zero(fields * size_of::<<Scalar as AbiType>::Device>())
     }
 
