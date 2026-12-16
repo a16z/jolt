@@ -17,7 +17,9 @@ mod tests;
 
 use std::sync::Arc;
 
-use jolt_cuda::{Context, ContextOptions, CudaError, Device, DeviceDescriptor, DeviceGang};
+use jolt_cuda::{
+    ComputeCapability, Context, ContextOptions, CudaError, Device, DeviceDescriptor, DeviceGang,
+};
 #[cfg(feature = "akita")]
 use jolt_field::solinas::Prime128Offset6A23801F as Scalar;
 #[cfg(not(feature = "akita"))]
@@ -28,7 +30,6 @@ use jolt_verifier::stages::relations::ConcreteSumcheck;
 
 use registers::{Registers, IMAGE};
 use resident::Runtime;
-pub use slot::Decline;
 use slot::{DeviceKernel, DeviceSlot};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -85,7 +86,7 @@ impl CudaBackend {
                 let device = Device::open(ordinal)?;
                 let descriptor = device.descriptor();
                 let capability = descriptor.compute_capability;
-                if (capability.major, capability.minor) < (7, 5) {
+                if capability < ComputeCapability::FLOOR {
                     return Err(CudaError::UnsupportedDevice {
                         ordinal,
                         capability,

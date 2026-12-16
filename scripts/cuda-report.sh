@@ -123,5 +123,13 @@ for tool in racecheck initcheck synccheck; do
   echo "$tool"
   sanitize "$tool" "$gpu"
 done
+# The sanitizer runs above load only the BN254 registers kernels.
+nextest=(cargo nextest run -p jolt-kernels-cuda --features cuda,akita --cargo-quiet --no-fail-fast)
+echo "memcheck (akita)"
+sanitize memcheck "$gpu" --track-stream-ordered-races all
+for tool in racecheck initcheck synccheck; do
+  echo "$tool (akita)"
+  sanitize "$tool" "$gpu"
+done
 echo '```'
 exit "$status"

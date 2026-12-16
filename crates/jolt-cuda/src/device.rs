@@ -88,10 +88,17 @@ pub struct DeviceDescriptor {
     pub driver_version: DriverVersion,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ComputeCapability {
     pub major: u32,
     pub minor: u32,
+}
+
+impl ComputeCapability {
+    /// The oldest capability the runtime supports
+    /// (`specs/2585-cuda-scaffolding.md`); `jolt-cuda-build` targets none
+    /// below it.
+    pub const FLOOR: Self = Self { major: 7, minor: 5 };
 }
 
 impl Display for ComputeCapability {

@@ -664,9 +664,11 @@ type ProfileResult<T> = StdResult<T, Box<dyn Error + Send + Sync>>;
 /// ([`ProverError::MemoryBudgetExceeded`](crate::ProverError::MemoryBudgetExceeded)),
 /// a host whose limits `--memory-budget auto` cannot read
 /// ([`MemoryDiscoveryError`](jolt_host::memory::MemoryDiscoveryError)),
-/// and, under Akita, a PCS setup failure, such as a budgeted setup shape the
-/// matrix limit does not price.
-/// Streaming selections require the optimized backend and cannot be combined
+/// under Akita, a PCS setup failure, such as a budgeted setup shape the
+/// matrix limit does not price, and a failed prove. With `--backend cuda`
+/// the errors also cover devices that cannot be opened, a Strict decline
+/// and a device failure; the CUDA flags without that backend are an error.
+/// Streaming selections cannot be combined with the reference backend or
 /// with a memory budget, whose reservations price only eager kernels.
 ///
 /// # Panics
@@ -688,7 +690,7 @@ pub fn run(args: &ProfileArgs) -> ProfileResult<ProfileArtifacts> {
             return Err("--streaming cannot be combined with --memory-budget: streaming kernels are not priced".into());
         }
         if args.backend == BackendKind::Reference {
-            return Err("--streaming requires --backend optimized".into());
+            return Err("--streaming cannot be combined with --backend reference".into());
         }
     }
     assert!(
@@ -733,6 +735,10 @@ pub fn run(args: &ProfileArgs) -> ProfileResult<ProfileArtifacts> {
     // The workload's high-water mark, sampled before the flush-time trace
     // parse/rewrite below can inflate it with tooling allocations.
     let peak = PeakMemory::sample();
+
+    // The prover drops its session in the background, and a resident device
+    // trace reports its transfer totals from that drop.
+    jolt_kernels::mem::wait_for_background_work();
 
     // Dropping the guards flushes the chrome trace; only then can the
     // flush-time pipeline parse it.

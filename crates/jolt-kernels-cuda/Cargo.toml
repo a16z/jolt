@@ -27,7 +27,6 @@ jolt-field = { workspace = true, features = ["bn254", "solinas"] }
 jolt-kernels.workspace = true
 jolt-openings.workspace = true
 jolt-riscv = { workspace = true, features = ["bytemuck"] }
-jolt-sumcheck = { workspace = true, features = ["prover"] }
 jolt-verifier.workspace = true
 jolt-witness.workspace = true
 tracing.workspace = true

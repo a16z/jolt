@@ -129,9 +129,9 @@ pub struct ProfileSummary {
     /// detail stays in those files and renders in the run's `memory.html`.
     #[serde(default)]
     pub heap: BTreeMap<String, HeapSnapshot>,
-    /// The kernels the run built: the distinct (span label, `kernel` field)
-    /// pairs, in trace order, over spans whose tracing target starts with
-    /// `jolt_`. Batch members' `<Relation>::prepare` spans carry the field.
+    /// The kernels the run built: the distinct records, in trace order, over
+    /// spans whose tracing target starts with `jolt_` and that carry a
+    /// `kernel` field. Batch members' `<Relation>::prepare` spans carry it.
     #[serde(default)]
     pub kernels: Vec<KernelRecord>,
     /// One descriptor per worker, in gang order.
@@ -173,17 +173,21 @@ pub struct TransferStats {
     pub wall_time_ns: u64,
 }
 
-/// A span label and the `kernel` field one of its instances recorded.
+/// A span label with the `kernel` field, and a device slot's fields, that
+/// one of its instances recorded.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct KernelRecord {
     pub span: String,
     /// The type of the `SumcheckKernel` the span built.
     pub kernel: String,
+    /// Why a device slot declined the request and left it to its fallback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declined: Option<String>,
+    /// Device bytes a device slot's plan asked for, summed over its workers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_bytes: Option<u64>,
+    /// The number of workers in a device slot's gang.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gang_size: Option<u64>,
 }

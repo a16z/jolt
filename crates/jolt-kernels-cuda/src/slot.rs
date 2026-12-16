@@ -13,7 +13,7 @@ use crate::resident::{ResidentTrace, Runtime};
 use crate::{CudaConfig, Policy, Scalar};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Decline {
+pub(crate) enum Decline {
     BelowMinimumSize,
     Capacity { needed: u64, free: u64 },
     UnsupportedShape(&'static str),

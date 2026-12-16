@@ -2,9 +2,12 @@
 
 ## CUDA
 
-Pushes to `main` and PRs into `main` share a path filter for CUDA code,
-its build inputs, shared test vectors, the report and campaign scripts
-and the workflow itself. Markdown-only changes are excluded. Matching
+Pushes to `main` and PRs into `main` share a path filter for the CUDA
+crates, the workspace crates they and their tests depend on directly,
+`jolt-algebra` and `jolt-utils` beneath those, the prover and profiler,
+the workspace manifest, lockfile, toolchain and Cargo configuration,
+shared test vectors, the report and campaign scripts and the workflow
+itself. Markdown-only changes are excluded. Matching
 changes build the default architecture list, check the ABI fixture, run
 the host tests without a GPU and check the toolkit-free macOS build.
 The toolkit job lints the [CUDA overlay](cuda.md) and profiler in clear,

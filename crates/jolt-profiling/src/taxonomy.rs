@@ -64,9 +64,18 @@
 //!   it built; an absent optional member's span builds none and leaves the
 //!   field empty. `summary.json`'s `kernels` lists the `kernel` field of
 //!   every span whose tracing target starts with `jolt_`, so such a span uses
-//!   that field name for nothing else.
+//!   that field name for nothing else. A device slot also records
+//!   `gang_size`, then `plan_bytes` once it has a plan and `declined` when it
+//!   declines; `kernels` carries all three.
 //!
-//! Everything else is label-only; fields are additive (adding one is not a
+//! `summary.json`'s `devices` and `transfers` come from two events and one
+//! span's duration: a `cuda_device` event per worker carries its device
+//! descriptor as JSON in `cuda_device`, the `cuda_transfers` event carries
+//! `cuda_trace_bytes` and the `h2d_*` and `d2h_*` totals, and the
+//! `ResidentTrace::upload` span times the upload behind
+//! `transfers.trace_upload_gbps`.
+//!
+//! Every other span is label-only; fields are additive (adding one is not a
 //! schema change, removing or renaming one is).
 //!
 //! # Evolving the taxonomy

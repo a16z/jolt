@@ -128,7 +128,7 @@ fn streaming_rejects_a_memory_budget_or_reference_backend() {
     assert!(run(&args)
         .unwrap_err()
         .to_string()
-        .contains("requires --backend optimized"));
+        .contains("cannot be combined with --backend reference"));
 }
 
 /// A program, its preprocessing and a trace output whose buffers reserve more

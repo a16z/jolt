@@ -54,7 +54,8 @@ Dropping the gang joins its worker threads.
 A worker error or panic during startup, installation or a wave retires the
 gang: the failing call drains every reply, drops the successful ones and then
 joins the worker threads before it returns, and every later `install` or
-`wave` fails with `GangRetired`. `CudaError::Wave` reports the failure of the
+`wave` fails with `GangRetired`, or with the sticky driver status if a
+worker reported one. `CudaError::Wave` reports the failure of the
 most severe class, breaking ties by the lowest worker index, and has that
 failure's class. `Fault` is the most severe class, then `Transient`, then
 `Setup`, then `Unavailable`. The error retains every other worker failure for
@@ -132,12 +133,13 @@ require whole warps. Every lane receives the sum.
 Every failure is a `CudaError`. Driver failures carry the operation (the
 driver's exported symbol, followed by the attribute for
 `cuDeviceGetAttribute` and the pool attributes) and the `CUresult` with the
-driver's name for it.
+driver's name for it. A call on a gang that a sticky status retired carries
+that status with the operation `earlier CUDA wave`.
 `CudaError::class()` says what the caller may do:
 
 | Class | Meaning | Caller may |
 |---|---|---|
-| `Unavailable` | no driver, no device, a device without memory pools, a device that cannot be used now, a module built without device code, or a gang worker thread the system would not start | use a CPU backend |
+| `Unavailable` | no driver, no device, a device without memory pools, a device below compute capability 7.5, a device that cannot be used now, a module built without device code, or a gang worker thread the system would not start | use a CPU backend |
 | `Setup` | module load or symbol lookup failure, whatever the driver's status | report the failure and use a CPU backend |
 | `Transient` | a refusal that leaves the context usable, such as `CUDA_ERROR_OUT_OF_MEMORY` | fail the proof; prove again on the GPU or the CPU |
 | `Fault` | an illegal address, a launch failure or timeout, an uncorrectable ECC error, a call that broke the runtime's contract (a `Violation`), unusable page-locked memory from the driver, an abandoned `Staging`, a noncanonical field element read back from the device, a gang worker that panicked or stopped, a call on a retired gang, or any other status | fail the proof; prove again on the CPU |

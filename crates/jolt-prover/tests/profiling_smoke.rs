@@ -17,6 +17,10 @@
 //!
 //! Run explicitly (needs the guest toolchain, like the byte-diff harness):
 //! `cargo nextest run -p jolt-prover --features profiling -E 'binary(profiling_smoke)'`
+//!
+//! The `gpu` module also needs a CUDA device and toolkit; no CI lane has both
+//! those and the guest toolchain:
+//! `cargo nextest run -p jolt-prover --features profiling,cuda -E 'binary(profiling_smoke) & test(/gpu::/)'`
 
 #![cfg(feature = "profiling")]
 #![expect(clippy::unwrap_used, clippy::expect_used)]
@@ -163,7 +167,30 @@ fn profile_run_emits_conformant_artifacts() {
 
 #[cfg(feature = "cuda")]
 mod gpu {
+    use jolt_profiling::summary::KernelRecord;
+
     use super::*;
+
+    fn pilot(summary: &ProfileSummary) -> &KernelRecord {
+        summary
+            .kernels
+            .iter()
+            .find(|record| record.span == "RegistersClaimReduction::prepare")
+            .unwrap()
+    }
+
+    #[test]
+    fn admitted_run_records_the_cuda_scanner_and_its_transfers() {
+        let mut args = fibonacci();
+        args.backend = BackendKind::Cuda;
+        let summary = jolt_prover::profile::run(&args).unwrap().summary.unwrap();
+        let pilot = pilot(&summary);
+        assert!(pilot.kernel.contains("CudaRegistersScanner"));
+        assert_eq!(pilot.declined, None);
+        let transfers = summary.transfers.unwrap();
+        assert!(transfers.trace_bytes > 0);
+        assert!(transfers.host_to_device.bytes >= transfers.trace_bytes);
+    }
 
     #[test]
     fn capacity_decline_records_the_cpu_scanner() {
@@ -171,11 +198,7 @@ mod gpu {
         args.backend = BackendKind::Cuda;
         args.cuda.cuda_reserve = Some(u64::MAX);
         let summary = jolt_prover::profile::run(&args).unwrap().summary.unwrap();
-        let pilot = summary
-            .kernels
-            .iter()
-            .find(|record| record.span == "RegistersClaimReduction::prepare")
-            .unwrap();
+        let pilot = pilot(&summary);
         assert!(pilot.kernel.contains("CpuRegistersScanner"));
         assert!(pilot.declined.as_deref().unwrap().starts_with("Capacity"));
         assert_eq!(pilot.gang_size, Some(1));
