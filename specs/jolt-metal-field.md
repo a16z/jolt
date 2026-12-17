@@ -80,7 +80,7 @@ Key abstractions:
    tables, and the lazy accumulators are defined once, in `jolt-metal`.
    Consumers include the headers and do not redefine them. Deleting the
    per-kernel copies in #1848 is part of adopting this crate. Exception until
-   the `jolt-kernels` Metal kernels move onto `jolt-metal`:
+   the `jolt-kernels` Metal kernels move onto `jolt-metal` (#2637):
    `crates/jolt-kernels/src/metal/solinas/fp128.metal` is a second copy of the
    Solinas `Fp128` arithmetic, and `simd_reduce.metal` beside it a second copy
    of the simdgroup sums. The `jolt-kernels` Metal kernels compile against
@@ -188,10 +188,9 @@ Key abstractions:
       `unwrap(`, `expect(`, `panic!`, `assert!`, or `unreachable!`, except in
       `const fn`s evaluated only in constants, where a failure is a build
       error (`field.rs` spells MSL type names from `P` this way).
-- [ ] #1848's `solinas/fp128.metal`, `simd_reduce.metal`, `deferred_sum.metal`,
-      and the per-kernel wide accumulators are deleted in favour of
-      `jolt-metal` headers. This is tracked in #1848's rebase, not in this
-      crate's PRs.
+- [ ] `jolt-kernels`' `metal/solinas/fp128.metal` and `simd_reduce.metal`, and
+      the per-kernel wide accumulators, are deleted in favour of `jolt-metal`
+      headers. This is tracked in #2637, not in this crate's PRs.
 
 ### Testing Strategy
 
