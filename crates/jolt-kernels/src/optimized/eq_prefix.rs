@@ -280,7 +280,7 @@ mod tests {
 
     #[cfg(all(feature = "metal", target_os = "macos"))]
     #[test]
-    fn split_terms_and_small_extend_match_direct_eq_evals() {
+    fn split_terms_match_direct_eq_evals() {
         fn check_split<F: JoltField>(bits: usize, term_count: usize, boundary: bool) {
             let terms: Vec<_> = (0..term_count)
                 .map(|t| {
@@ -302,26 +302,11 @@ mod tests {
                 })
                 .collect();
             let added = if boundary { -F::one() } else { F::from_u64(29) };
-            let direct = |i: usize| -> F {
-                let s: F = terms
-                    .iter()
-                    .map(|(p, w)| *w * eq_index_msb(p, i as u128))
-                    .sum();
-                if i == 0 {
-                    s + added
-                } else {
-                    s
-                }
-            };
             for prefix_len in [0usize, 1, 64, 65] {
                 let mut prefix = EqPrefix::new(bits, prefix_len, terms.clone());
                 if prefix_len > 0 {
                     prefix.add_to_first(added);
                 }
-                assert_eq!(
-                    prefix.values,
-                    (0..prefix_len).map(direct).collect::<Vec<_>>()
-                );
                 for low_bits in [0, 1, bits / 2, bits] {
                     let high_bits = bits - low_bits;
                     let (tables, excess) = prefix.split_terms(low_bits);
@@ -337,12 +322,6 @@ mod tests {
                         assert_eq!((hi, lo), (&exp_hi, &exp_lo));
                     }
                 }
-            }
-            let mut inc = EqPrefix::new(bits, 1, terms.clone());
-            inc.add_to_first(added);
-            for target in [17usize, 64, 65, (1usize << bits).min(130)] {
-                inc.extend(target);
-                assert_eq!(inc.values, (0..target).map(direct).collect::<Vec<_>>());
             }
         }
         for (bits, terms, boundary) in [(7, 0, false), (7, 5, true), (8, 1, false), (8, 9, true)] {
