@@ -46,6 +46,14 @@ fn read_raf_matches_reference_across_partial_and_empty_shards() {
         .take(live)
         .enumerate()
         .map(|(i, kind)| {
+            // Keep complete warps in the five-factor case, then end a
+            // zero run just before an all-ones upper byte.
+            if i < 256 {
+                return instruction_row(Kind::VirtualPow2I, 0, (i % 64) as i128);
+            }
+            if i == 256 {
+                return instruction_row(Kind::MUL, 257, 0);
+            }
             let right = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
             // Virtual shifts and rotations take a thermometer mask.
             instruction_row(kind, right, -1i128 << 4)

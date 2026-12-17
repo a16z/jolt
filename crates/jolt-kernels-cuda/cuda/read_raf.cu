@@ -6,13 +6,8 @@
 #include <jolt/field/accum.cuh>
 
 namespace read_raf {
-constexpr unsigned KEYS = 32768;
-constexpr unsigned ZERO_GROUP = 1u << 31;
-
-// Reserve the last 256 keys for the reusable zero-prefix mass.
-__device__ unsigned key(unsigned flag, unsigned digit, bool reuse) {
-    return reuse ? KEYS-256+flag : (flag&63)*512+((flag&128)<<1)+digit;
-}
+constexpr unsigned BUCKETS = 256 + 16;
+constexpr unsigned EQ_OFFSET = 16 * 256;
 
 __device__ unsigned tid() { return blockIdx.x * blockDim.x + threadIdx.x; }
 
@@ -37,38 +32,76 @@ __device__ void store_weight(F *u, uint64_t row, F w) {
         words[i]=make_ulonglong2(w.w[2*i],w.w[2*i+1]);
 }
 
+// The 16 extra buckets hold rows that contribute at digit zero for
+// their first 1..16 phases. Only no-table zero indices can wait for all 16.
+struct Row {
+    ulonglong2 index;
+    unsigned compact, zeros, wait;
+
+    __device__ Row(const uint64_t *bits, unsigned flag, unsigned t,
+                   const uint64_t *layout, uint64_t reuse)
+        : index(reinterpret_cast<const ulonglong2 *>(bits)[t]) {
+        const unsigned code=flag&127;
+        compact=2*unsigned(layout[code])+(flag>>7);
+        zeros=index.y ? __clzll(index.y)/8 : 8+__clzll(index.x)/8;
+        wait=(reuse>>code)&1 ? min(zeros,15u) : 0;
+        // An all-ones upper suffix starts contributing to the canonical
+        // indicator one phase before the first nonzero digit.
+        if ((flag&128) && wait && wait<8 && index.y==(UINT64_MAX>>(8*wait))) --wait;
+        if (!code && zeros==16) wait=16;
+    }
+
+    __device__ unsigned digit(unsigned shift) const {
+        return uint8_t((shift>=64 ? index.y : index.x)>>(shift&63));
+    }
+
+    __device__ unsigned key(unsigned shift,unsigned bins) const {
+        unsigned d=shift==120 && wait ? 255+wait : digit(shift);
+        return d*bins+compact;
+    }
+};
+
+__device__ void count(unsigned *hist,unsigned key) {
+    const unsigned peers=__match_any_sync(__activemask(),key);
+    if ((threadIdx.x&31)==unsigned(__ffs(peers)-1)) atomicAdd(hist+key,__popc(peers));
+}
+
+__device__ unsigned claim(unsigned *cursor,unsigned key) {
+    const unsigned peers=__match_any_sync(__activemask(),key);
+    const unsigned lane=threadIdx.x&31, leader=__ffs(peers)-1;
+    unsigned base=0;
+    if (lane==leader) base=atomicAdd(cursor+key,__popc(peers));
+    return __shfl_sync(peers,base,leader)+__popc(peers&((1u<<lane)-1));
+}
+
 template<class F>
-__device__ void count(const uint64_t *bits, const uint8_t *flags, unsigned base, unsigned n, unsigned shift,
-                      const F *eq, unsigned log_width, uint64_t reuse, F zero_prefix,
-                      F *u, unsigned *rank, unsigned *hist) {
+__device__ void seed(const uint64_t *bits,const uint8_t *flags,unsigned base,unsigned n,
+                     const uint64_t *layout,unsigned bins,uint64_t reuse,unsigned *hist,
+                     unsigned *plan,unsigned shift,const F *eq,unsigned log_width,
+                     F *weights,F *metadata) {
     if (tid()>=n) return;
-    const unsigned t=base+tid();
-    const uint64_t word=bits[2*t+(shift>>6)];
-    const unsigned digit=uint8_t(word>>(shift&63));
-    const unsigned flag=flags[t], code=flag&127;
-    // Reuse through shift 72 requires the canonical upper-word
-    // all-ones indicator to stay false, hence the strict bound.
-    const bool zero=shift>=64 && word<255 && ((reuse>>code)&1);
-    if (zero && shift>64 && shift!=120) {
-        rank[tid()]=ZERO_GROUP;
-        return;
+    const unsigned t=base+tid(),phase=(120-shift)/8;
+    const Row row(bits,flags[t],t,layout,reuse);
+    if (phase==0 || phase>=row.wait) {
+        const unsigned at=claim(plan+2*(BUCKETS*bins+1),row.key(shift,bins));
+        const unsigned width=1u<<log_width;
+        F weight=load_weight(eq,EQ_OFFSET+(t&(width-1)))*
+                 load_weight(eq,EQ_OFFSET+width+(t>>log_width));
+        ulonglong2 meta=row.index;
+        if (phase) {
+            // The previous digit fits above the current suffix. Defer
+            // its factor to the sorted reduction to shorten this chain.
+            meta.y=(meta.y&0x00ffffffffffffffull)|(uint64_t(row.digit(shift+8))<<56);
+            const unsigned start=min(phase-1,row.zeros);
+            if (start) weight=weight*load_weight(eq,257*start-1);
+#pragma unroll 1
+            for (unsigned p=start;p<phase-1;++p)
+                weight=weight*load_weight(eq,257*p+row.digit(120-8*p));
+        }
+        store_weight(weights,at,weight);
+        reinterpret_cast<ulonglong2 *>(metadata)[at]=meta;
     }
-    const unsigned width=1u<<log_width;
-    const F a=shift==120 ? load_weight(eq,t&(width-1)) : load_weight(u,t);
-    const bool group=zero && shift==120;
-    unsigned bucket=key(flag,digit,group);
-    unsigned peers=__match_any_sync(__activemask(),bucket);
-    unsigned leader=__ffs(peers)-1, lane=threadIdx.x&31, first=0;
-    if (lane==leader) first=atomicAdd(hist+bucket,__popc(peers));
-    // At most 2^23 ranks leave room for the digit and group.
-    unsigned offset=__shfl_sync(peers,first,leader)+__popc(peers&((1u<<lane)-1));
-    rank[tid()]=(group?ZERO_GROUP:0)|(digit<<23)|offset;
-    if (shift==120) {
-        store_weight(u,t,a*load_weight(eq,width+(t>>log_width)));
-    } else {
-        const uint8_t previous=shift==56 ? bits[2*t+1] : word>>((shift+8)&63);
-        store_weight(u,t,a*(zero ? zero_prefix : load_weight(eq,previous)));
-    }
+    if (shift && phase+1>=row.wait) count(hist,row.key(shift-8,bins));
 }
 
 // Pack rows low and jobs high. Neither total exceeds the window size.
@@ -85,29 +118,30 @@ __device__ uint64_t inclusive(uint64_t value) {
     return value;
 }
 
-__device__ void offsets(unsigned *hist, unsigned *jobs) {
-    __shared__ uint64_t sums[32];
-    const unsigned lane=threadIdx.x&31, warp=threadIdx.x/32;
-    const unsigned begin=warp*(KEYS/32), end=begin+KEYS/32;
+__device__ void offsets(unsigned keys,unsigned *hist,unsigned *plan) {
+    __shared__ uint64_t sums[8];
+    const unsigned lane=threadIdx.x&31,warp=threadIdx.x/32;
+    const unsigned tiles=keys/32;
+    const unsigned begin=32*(warp*tiles/8),end=32*((warp+1)*tiles/8);
     uint64_t local=0;
-#pragma unroll 4
     for (unsigned i=begin+lane;i<end;i+=32) local+=totals(hist[i]);
     local=inclusive(local);
     if (lane==31) sums[warp]=local;
     __syncthreads();
-    const uint64_t subtotal=sums[lane];
+    const uint64_t subtotal=lane<8?sums[lane]:0;
     uint64_t base=__shfl_sync(0xffffffffu,inclusive(subtotal)-subtotal,warp);
-    for (unsigned i=begin/4+lane;i<end/4;i+=32) {
-        const uint4 chunk=reinterpret_cast<const uint4*>(hist)[i];
-        const uint64_t a=totals(chunk.x), b=a+totals(chunk.y), c=b+totals(chunk.z);
-        const uint64_t x=c+totals(chunk.w), sum=inclusive(x), offset=base+sum-x;
-        reinterpret_cast<uint4*>(hist)[i]=make_uint4(uint32_t(offset),uint32_t(offset+a),
-                                                    uint32_t(offset+b),uint32_t(offset+c));
-        reinterpret_cast<uint4*>(jobs)[i]=make_uint4(offset>>32,(offset+a)>>32,
-                                                    (offset+b)>>32,(offset+c)>>32);
+    auto *jobs=plan+keys+1,*cursor=jobs+keys+1;
+    for (unsigned i=begin+lane;i<end;i+=32) {
+        const uint64_t x=totals(hist[i]), sum=inclusive(x), prefix=base+sum-x;
+        hist[i]=0;
+        plan[i]=cursor[i]=uint32_t(prefix);
+        jobs[i]=prefix>>32;
         base+=__shfl_sync(0xffffffffu,sum,31);
     }
-    if (threadIdx.x==1023) jobs[KEYS]=base>>32;
+    if (threadIdx.x==255) {
+        plan[keys]=uint32_t(base);
+        jobs[keys]=base>>32;
+    }
 }
 
 template<class F>
@@ -139,82 +173,112 @@ __device__ Slot slot(unsigned op, bool identity) {
 }
 
 template<class F>
-__device__ void bins(const uint64_t *bits,unsigned n,unsigned shift,unsigned canonical,unsigned lanes,
-                     const unsigned *hist,const unsigned *jobs,const unsigned *order,
-                     const F *u,const uint64_t *layout,uint64_t *sums) {
-    const unsigned job=blockIdx.x;
-    if (job>=jobs[KEYS]) return;
-    unsigned k=0;
-#pragma unroll
-    for (unsigned step=KEYS/2;step;step>>=1)
-        if (jobs[k+step]<=job) k+=step;
-    const bool group=k>=KEYS-256;
-    const unsigned code=group ? k&127 : k>>9;
-    const unsigned digit=group ? 256*lanes : k&255;
-    const unsigned stride=group ? 1 : 256;
-    const bool identity=k&(group?128:256);
-    const uint64_t spec=layout[code];
-    const unsigned slots=spec&7, base=(spec>>3)&0x1fff;
-    const unsigned start=hist[k]+RUN*(job-jobs[k]);
-    const unsigned end=min(start+RUN,k+1<KEYS?hist[k+1]:n);
-    if (threadIdx.x/32*32+start>=end) return;
-    Slot kinds[5];
-    bool decode=!identity;
-#pragma unroll
-    for (unsigned s=0;s<5;++s) {
-        kinds[s]=slot(uint8_t(spec>>(16+8*s)),identity);
-        if (s<slots && kinds[s]==Slot::Evaluate) decode=true;
-    }
-    jolt::SmallScalarAccumulator<F> left{},right{},suffix[5]{};
-    F mass{},upper{};
-    const u128 mask=sfx_mask(shift);
-    const auto *indices=reinterpret_cast<const ulonglong2 *>(bits);
-    unsigned i=start+threadIdx.x;
-    unsigned row=i<end ? order[i] : 0;
-#pragma unroll 1
-    for (;i<end;i+=blockDim.x) {
-        const F w=load_weight(u,row);
-        const auto index=indices[row];
-        if (i+blockDim.x<end) row=order[i+blockDim.x];
-        const sfx_bits b{(u128(index.y)<<64|index.x)&mask,shift};
-        sfx_bits x{},y{};
-        if (decode) sfx_uninterleave(b,&x,&y);
-        mass=mass+w;
-        if (identity) {
-            left.add_product(w,uint64_t(b.bits));
-            if (shift>64) {
-                right.add_product(w,uint64_t(b.bits>>64));
-                if (canonical && (b.bits>>64)==(mask>>64)) upper=upper+w;
-            }
-        } else {
-            left.add_product(w,uint64_t(x.bits));
-            right.add_product(w,uint64_t(y.bits));
-        }
-#pragma unroll
-        for (unsigned s=0;s<5;++s) if (s<slots && kinds[s]==Slot::Evaluate) {
-            unsigned op=uint8_t(spec>>(16+8*s));
-            suffix[s].add_product(w,sfx_eval(op,b,x,y));
-        }
-    }
-    const F l=left.reduce(), r=right.reduce();
-    if (identity) {
-        emit(mass,3*stride+digit,sums);
-        F v=l;
-        if (shift>64) v=v+r*(F::from_u64(UINT64_MAX)+F::from_u64(1));
-        emit(v,4*stride+digit,sums);
-        if (canonical) emit(shift>64?upper:mass,5*stride+digit,sums);
-    } else {
-        emit(mass,digit,sums);
-        emit(l,stride+digit,sums);
-        emit(r,2*stride+digit,sums);
-    }
-#pragma unroll
-    for (unsigned s=0;s<5;++s) if (s<slots) {
-        F v=kinds[s]==Slot::One ? mass : kinds[s]==Slot::Left ? l :
-            kinds[s]==Slot::Right ? r : suffix[s].reduce();
-        emit(v,(base+s)*stride+digit,sums);
-    }
+struct Strip {
+    const F *weights,*owed;
+    const ulonglong2 *meta;
+    unsigned start,end,step,shift,digit,stride;
+    bool identity,canonical;
+    uint64_t spec;
+    uint64_t *sums;
 
+    // Positive Op specializes a common (One, Op) suffix pair. A table
+    // with no slots shares the same family path. Other layouts stay dynamic.
+    template<int Op>
+    __device__ __forceinline__ void reduce() const {
+        const int slots=Op<0 ? spec&7 : Op==0 ? 0 : 2;
+        const unsigned base=(spec>>3)&0x1fff;
+        Slot kinds[5];
+        bool decode=!identity;
+#pragma unroll
+        for (int s=0;s<5;++s) {
+            const unsigned op=Op<0 ? uint8_t(spec>>(16+8*s)) : s==0 ? 0 : Op;
+            kinds[s]=slot(op,identity);
+            if (s<slots && kinds[s]==Slot::Evaluate) decode=true;
+        }
+        jolt::SmallScalarAccumulator<F> left{},right{},suffix[5]{};
+        F mass{},upper{};
+        const u128 mask=sfx_mask(shift);
+#pragma unroll 1
+        for (unsigned i=start+threadIdx.x;i<end;i+=step) {
+            const auto index=meta[i];
+            F w=load_weight(weights,i);
+            if (owed) w=w*load_weight(owed,index.y>>56);
+            const sfx_bits b{(u128(index.y)<<64|index.x)&mask,shift};
+            sfx_bits x{},y{};
+            if (decode) sfx_uninterleave(b,&x,&y);
+            mass=mass+w;
+            if (identity) {
+                left.add_product(w,uint64_t(b.bits));
+                if (shift>64) {
+                    right.add_product(w,uint64_t(b.bits>>64));
+                    if (canonical && (b.bits>>64)==(mask>>64)) upper=upper+w;
+                }
+            } else {
+                left.add_product(w,uint64_t(x.bits));
+                right.add_product(w,uint64_t(y.bits));
+            }
+#pragma unroll
+            for (int s=0;s<5;++s) if (s<slots && kinds[s]==Slot::Evaluate) {
+                const unsigned op=uint8_t(spec>>(16+8*s));
+                const uint64_t value=Op<0 ? sfx_eval(op,b,x,y) : sfx_value(Op,b,x,y);
+                suffix[s].add_product(w,value);
+            }
+        }
+        const F l=left.reduce(), r=right.reduce();
+        if (identity) {
+            emit(mass,3*stride+digit,sums);
+            F v=l;
+            if (shift>64) v=v+r*(F::from_u64(UINT64_MAX)+F::from_u64(1));
+            emit(v,4*stride+digit,sums);
+            if (canonical) emit(shift>64?upper:mass,5*stride+digit,sums);
+        } else {
+            emit(mass,digit,sums);
+            emit(l,stride+digit,sums);
+            emit(r,2*stride+digit,sums);
+        }
+#pragma unroll
+        for (int s=0;s<5;++s) if (s<slots) {
+            F v=kinds[s]==Slot::One ? mass : kinds[s]==Slot::Left ? l :
+                kinds[s]==Slot::Right ? r : suffix[s].reduce();
+            emit(v,(base+s)*stride+digit,sums);
+        }
+    }
+};
+
+template<class F>
+__device__ void bins(unsigned shift,unsigned canonical,unsigned lanes,unsigned bins,
+                     const unsigned *plan,const F *weights,const F *metadata,
+                     const F *eq,const uint64_t *layout,uint64_t *sums) {
+    const unsigned keys=bins*BUCKETS,job=blockIdx.x;
+    const auto *jobs=plan+keys+1;
+    if (job>=jobs[keys]) return;
+    unsigned k=0,hi=keys;
+    while (hi>k+1) {
+        const unsigned mid=(k+hi)/2;
+        if (jobs[mid]<=job) k=mid; else hi=mid;
+    }
+    const unsigned start=plan[k]+blockDim.x*(job-jobs[k]),end=plan[k+1];
+    if (threadIdx.x/32*32+start>=end) return;
+    const unsigned step=blockDim.x*(jobs[k+1]-jobs[k]);
+    const unsigned bucket=k/bins,compact=k%bins;
+    const unsigned digit=bucket>=256 ? 256*lanes+(bucket-256) : bucket;
+    const uint64_t spec=layout[64+compact/2];
+    const F *owed=shift==120 ? nullptr : eq+257*((112-shift)/8);
+    const Strip<F> strip{weights,owed,reinterpret_cast<const ulonglong2 *>(metadata),
+                         start,end,step,shift,digit,bucket>=256?16u:256u,
+                         bool(compact&1),bool(canonical),spec,sums};
+    if constexpr (F::LIMBS==2) {
+        if (!(spec&7)) return strip.template reduce<0>();
+        if ((spec&7)==2 && uint8_t(spec>>16)==0) {
+#define PAIR(OP) case OP: return strip.template reduce<OP>()
+            switch (uint8_t(spec>>24)) {
+                PAIR(1); PAIR(2); PAIR(3); PAIR(4); PAIR(7); PAIR(8); PAIR(9);
+                PAIR(36); PAIR(37); PAIR(38); PAIR(39); PAIR(45); PAIR(46); PAIR(47);
+            }
+#undef PAIR
+        }
+    }
+    strip.template reduce<-1>();
 }
 
 template<class F>
@@ -242,9 +306,22 @@ __device__ void flags(const uint8_t *flags,unsigned n,const F *eq,unsigned log_w
 template<class F>
 __device__ void table(F *values) {
     const unsigned t=tid();
-    if (t>=8*65536) return;
-    const F *digits=values+256+512*(t>>16);
-    values[17*256+t]=digits[uint8_t(t>>8)]*digits[256+uint8_t(t)];
+    if constexpr (F::LIMBS==2) {
+        // Keep only the two borders of each 256 x 256 pair table in L1.
+        if (t>=16*256) return;
+        const F *digits=values+256+512*(t>>9);
+        values[17*256+t]=digits[(t&256)?uint8_t(t):0]*digits[256+((t&256)?0:uint8_t(t))];
+        if (!t) {
+            F high=values[256];
+#pragma unroll
+            for (unsigned i=2;i<=8;++i) high=high*values[256*i];
+            values[33*256]=high;
+        }
+    } else {
+        if (t>=8*65536) return;
+        const F *digits=values+256+512*(t>>16);
+        values[17*256+t]=digits[uint8_t(t>>8)]*digits[256+uint8_t(t)];
+    }
 }
 
 template<class F>
@@ -259,7 +336,13 @@ struct Source {
         if (col==0) return load_weight(tables,t<live?flags[t]:0);
         if (cols==9) {
             const unsigned digit=t<live ? uint16_t(bits[2*t+(col<=4)]>>(16*((8-col)&3))) : 0;
-            return load_weight(tables,17*256+(col-1)*65536+digit);
+            if constexpr (F::LIMBS==2) {
+                const unsigned a=digit>>8,b=digit&255,base=(col-1)*512;
+                if (!a || !b) return load_weight(tables,17*256+base+(!a ? b : 256+a));
+                return load_weight(tables,256+base+a)*load_weight(tables,512+base+b);
+            } else {
+                return load_weight(tables,17*256+(col-1)*65536+digit);
+            }
         }
         const u128 index=t<live?jolt::lookup_index(bits,t):0;
         const unsigned digits=16/(cols-1), start=(col-1)*digits;
@@ -320,7 +403,7 @@ __device__ void extend(F (&v)[Count], F leading) {
     }
 }
 
-template<class F>
+template<class F,bool Low=false>
 struct Pair {
     Source<F> source;
     unsigned t,width;
@@ -331,8 +414,9 @@ struct Pair {
     __device__ F product(F (&q)[Count]) const {
         F leading;
         if constexpr (D==1) {
-            q[0]=source.value(2*t,First,width,r,bound);
-            leading=source.value(2*t+1,First,width,r,bound)-q[0];
+            constexpr unsigned col=Low && First!=0 ? First+4 : First;
+            q[0]=source.value(2*t,col,width,r,bound);
+            leading=source.value(2*t+1,col,width,r,bound)-q[0];
             if constexpr (First==0) {
                 q[0]=q[0]*weight;
                 leading=leading*weight;
@@ -354,15 +438,48 @@ struct Pair {
 template<class F>
 __device__ __forceinline__ void cycle9(Source<F> source,unsigned width,F r,F *bound,jolt::RoundEq<F> eq,F *partials) {
     const unsigned t=tid();
-    F q[9]{},leading{};
-    if (2ull*width*t<source.live) {
-        source.cols=9;
-        Pair<F> pair{source,t,width,r,eq(t),bound};
-        leading=pair.template product<0,9>(q);
+    const uint64_t start=2ull*width*t;
+    bool low=false;
+    if constexpr (F::LIMBS==2) {
+        if (!source.dense && width<=4) {
+            uint64_t high=0;
+            for (unsigned j=0;j<2*width && start+j<source.live;++j)
+                high|=source.bits[2*(start+j)+1];
+            low=__all_sync(0xffffffffu,!high);
+        }
     }
+    F q[9]{},leading{};
+    if (start<source.live) {
+        source.cols=9;
+        if (low) {
+            // The four high factors are constant through every bind, so
+            // the degree-nine coefficient vanishes without any division.
+            if (bound) {
 #pragma unroll
-    for (unsigned j=0;j<9;++j) jolt::partial(q[j],j,partials);
-    jolt::partial(leading,9,partials);
+                for (unsigned col=1;col<=4;++col) {
+                    F v=load_weight(source.tables,17*256+512*(col-1));
+                    store_weight(bound,uint64_t(2*t)*9+col,v);
+                    if (start+width<source.live) store_weight(bound,uint64_t(2*t+1)*9+col,v);
+                }
+            }
+            Pair<F,true> pair{source,t,width,r,eq(t)*load_weight(source.tables,33*256),bound};
+            pair.template product<0,5>(q);
+        } else {
+            Pair<F> pair{source,t,width,r,eq(t),bound};
+            leading=pair.template product<0,9>(q);
+        }
+    }
+    __shared__ F sums[10][4];
+#pragma unroll
+    for (unsigned j=0;j<10;++j) {
+        const F sum=jolt::warp_sum(j==9?leading:q[j]);
+        if (threadIdx.x%32==0) sums[j][threadIdx.x/32]=sum;
+    }
+    __syncthreads();
+    if (threadIdx.x<10) {
+        const F *v=sums[threadIdx.x];
+        partials[uint64_t(threadIdx.x)*gridDim.x+blockIdx.x]=(v[0]+v[1])+(v[2]+v[3]);
+    }
 }
 
 template<unsigned N,class F>
@@ -391,22 +508,22 @@ __device__ void cycle(Source<F> source,unsigned width,F r,F *bound,jolt::RoundEq
 }
 
 #define READ_RAF(F,S) \
-extern "C" __global__ void read_clear__##S(unsigned n,uint64_t *s,unsigned *h) { \
-    const unsigned t=read_raf::tid(); if (t<n) s[t]=0; if (t<read_raf::KEYS) h[t]=0; \
+extern "C" __global__ void read_clear__##S(unsigned n,uint64_t *s,unsigned count,unsigned *h) { \
+    const unsigned t=read_raf::tid(); if (t<n) s[t]=0; if (t<count) h[t]=0; \
 } \
-extern "C" __global__ void read_count__##S(const uint64_t *b,const uint8_t *f,unsigned base,unsigned n,unsigned shift,const F *e,unsigned l,uint64_t reuse,F zero,F *u,unsigned *r,unsigned *h) { \
-    read_raf::count(b,f,base,n,shift,e,l,reuse,zero,u,r,h); \
+extern "C" __global__ void read_count__##S(const uint64_t *b,const uint8_t *f,unsigned base,unsigned n,const uint64_t *l,unsigned bins,uint64_t reuse,unsigned offset,unsigned *h) { \
+    if (read_raf::tid()>=n) return; \
+    const unsigned t=base+read_raf::tid(); \
+    read_raf::count(h+offset,read_raf::Row(b,f[t],t,l,reuse).key(120,bins)); \
 } \
-extern "C" __global__ void read_offsets__##S(unsigned *h,unsigned *j) { read_raf::offsets(h,j); } \
-extern "C" __global__ void read_sort__##S(const uint8_t *f,unsigned base,unsigned n,unsigned shift,const unsigned *h,const unsigned *r,unsigned *o) { \
-    unsigned t=read_raf::tid(); if (t>=n) return; \
-    unsigned packed=r[t]; bool group=packed&read_raf::ZERO_GROUP; \
-    if (group && shift!=120) return; \
-    unsigned key=read_raf::key(f[base+t],uint8_t(packed>>23),group); \
-    o[h[key]+(packed&0x7fffffu)]=base+t; \
+extern "C" __global__ void read_offsets__##S(unsigned keys,unsigned offset,unsigned *h,unsigned *p) { \
+    read_raf::offsets(keys,h+offset,p); \
 } \
-extern "C" __global__ void read_bins__##S(const uint64_t *b,unsigned n,unsigned shift,unsigned c,unsigned lanes,const unsigned *h,const unsigned *j,const unsigned *o,const F *u,const uint64_t *l,uint64_t *s) { \
-    read_raf::bins(b,n,shift,c,lanes,h,j,o,u,l,s); \
+extern "C" __global__ void read_seed__##S(const uint64_t *b,const uint8_t *f,unsigned base,unsigned n,const uint64_t *l,unsigned bins,uint64_t reuse,unsigned offset,unsigned *h,unsigned *p,unsigned shift,const F *eq,unsigned log_width,F *w,F *m) { \
+    read_raf::seed(b,f,base,n,l,bins,reuse,h+offset,p,shift,eq,log_width,w,m); \
+} \
+extern "C" __global__ void read_bins__##S(unsigned shift,unsigned c,unsigned lanes,unsigned bins,const unsigned *p,const F *w,const F *m,const F *eq,const uint64_t *l,uint64_t *s) { \
+    read_raf::bins(shift,c,lanes,bins,p,w,m,eq,l,s); \
 } \
 extern "C" __global__ void read_finish__##S(const uint64_t *s,unsigned n,F *out) { read_raf::finish(s,n,out); } \
 extern "C" __global__ void read_flags__##S(const uint8_t *f,unsigned n,const F *e,unsigned l,unsigned t,uint64_t *s) { read_raf::flags(f,n,e,l,t,s); } \

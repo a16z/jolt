@@ -108,8 +108,7 @@ __device__ __forceinline__ unsigned long long sfx_rev8w(unsigned long long v) {
 }
 
 // Opcodes use the u8 representation of jolt-lookup-tables Suffixes.
-// Duplicating the switch in each unrolled slot spills registers on SM75.
-__device__ __noinline__ unsigned long long sfx_eval(unsigned int suffix, sfx_bits b,
+__device__ __forceinline__ unsigned long long sfx_value(unsigned int suffix, sfx_bits b,
                                                     sfx_bits x, sfx_bits y) {
     switch (suffix) {
         case 0:  // One
@@ -330,5 +329,10 @@ __device__ __noinline__ unsigned long long sfx_eval(unsigned int suffix, sfx_bit
         default:
             return 0ULL;
     }
+}
+
+// Duplicating the dynamic switch in each unrolled slot spills registers on SM75.
+__device__ __noinline__ uint64_t sfx_eval(unsigned op, sfx_bits b, sfx_bits x, sfx_bits y) {
+    return sfx_value(op,b,x,y);
 }
 }
