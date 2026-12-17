@@ -3,29 +3,24 @@ name: Metal
 on:
   push:
     branches: [main]
-    paths:
+    # This workflow is the only build of the `metal` feature, whose dependency
+    # closure spans the workspace crates under these trees.
+    paths: &metal-paths
       - ".github/workflows/metal.yml"
-      - "crates/jolt-metal/**"
-      - "crates/jolt-kernels/**"
-      - "crates/jolt-akita/**"
-      - "crates/jolt-prover/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "rust-toolchain.toml"
-      - ".cargo/**"
-  pull_request:
-    branches: [main]
-    paths:
-      - ".github/workflows/metal.yml"
-      - "crates/jolt-metal/**"
-      - "crates/jolt-kernels/**"
-      - "crates/jolt-akita/**"
-      - "crates/jolt-prover/**"
+      - "scripts/metal-report.sh"
+      - "crates/**"
+      - "common/**"
+      - "jolt-inlines/**"
+      - "jolt-platform/**"
+      - "tracer/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
       - ".cargo/**"
       - "!**/*.md"
+  pull_request:
+    branches: [main]
+    paths: *metal-paths
 
 permissions:
   contents: read
@@ -58,10 +53,16 @@ jobs:
         run: cargo clippy -p jolt-metal --all-targets -- -D warnings
       - name: Lint Metal kernels
         run: cargo clippy -p jolt-kernels --features metal,akita --all-targets -- -D warnings
+      - name: Lint Metal kernels with field-inline
+        run: cargo clippy -p jolt-kernels --features metal,akita,field-inline --all-targets -- -D warnings
       - name: Lint Akita Metal code
         run: cargo clippy -p jolt-akita --features metal --all-targets -- -D warnings
       - name: Lint the Metal prover
         run: cargo clippy -p jolt-prover --features akita,metal,profiling,prover-fixtures --all-targets -- -D warnings
+      - name: Lint the Metal prover with field-inline
+        run: cargo clippy -p jolt-prover --features akita,metal,field-inline,profiling,prover-fixtures --all-targets -- -D warnings
+      - name: Lint the Metal prover with allocative
+        run: cargo clippy -p jolt-prover --features akita,metal,profiling,allocative --all-targets -- -D warnings
       # Hosted runners are virtual machines whose GPU may be below Apple
       # family 7. The GPU tests then cannot run here, and their results come
       # from the local report posted on the PR (crates/jolt-metal/README.md).
@@ -79,9 +80,23 @@ jobs:
                echo "::notice title=Metal unavailable::GPU tests skipped on this runner; see the PR's local report" ;;
             *) exit "$status" ;;
           esac
-      - name: Run all tests, then again under the validation layers
+      - name: Run jolt-metal tests, then again under the validation layers
         if: steps.probe.outputs.gpu == 'true'
         run: scripts/metal-report.sh | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Run host-only tests
+      - name: Run jolt-metal host-only tests
         if: steps.probe.outputs.gpu == 'false'
         run: cargo nextest run -p jolt-metal --lib -E 'not test(gpu::)' --cargo-quiet
+      # Without a usable GPU, the filters leave out every test that opens a
+      # Metal device.
+      - name: Run jolt-kernels and jolt-akita tests of the Metal build
+        env:
+          GPU: ${{ steps.probe.outputs.gpu }}
+        run: |
+          kernels='all()'
+          akita='all()'
+          if [[ "$GPU" == false ]]; then
+            kernels='not (test(/^metal::/) | test(/::metal::tests::/) | test(metal_booleanity_endpoint_matches_cpu_across_handoffs) | test(metal_bytecode_omits_padding_through_bind_and_cpu_handoff)) | test(pack_trace_row_and_block_match_spartan_outer_row_for_every_instruction)'
+            akita='not (test(/metal/) | test(coefficient_packing_capacity_refusal_falls_back_to_cpu))'
+          fi
+          cargo nextest run -p jolt-kernels --features metal,akita -E "$kernels" --cargo-quiet
+          cargo nextest run -p jolt-akita --features metal -E "$akita" --cargo-quiet
