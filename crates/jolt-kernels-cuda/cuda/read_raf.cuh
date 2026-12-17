@@ -4,21 +4,23 @@
 #include <jolt/field/fp128.cuh>
 
 extern "C" __global__ void read_clear__bn254_fr(uint32_t, uint64_t*, uint32_t*);
-extern "C" __global__ void read_count__bn254_fr(uint64_t const*, uint8_t const*, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr const*, uint32_t, jolt::Bn254Fr*, uint32_t*, uint32_t*);
+extern "C" __global__ void read_count__bn254_fr(uint64_t const*, uint8_t const*, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr const*, uint32_t, uint64_t, jolt::Bn254Fr, jolt::Bn254Fr*, uint32_t*, uint32_t*);
 extern "C" __global__ void read_offsets__bn254_fr(uint32_t*, uint32_t*);
-extern "C" __global__ void read_sort__bn254_fr(uint8_t const*, uint32_t, uint32_t, uint32_t const*, uint32_t const*, uint32_t*);
-extern "C" __global__ void read_bins__bn254_fr(uint64_t const*, uint32_t, uint32_t, uint32_t, uint32_t const*, uint32_t const*, uint32_t const*, jolt::Bn254Fr const*, uint64_t const*, uint64_t*);
+extern "C" __global__ void read_sort__bn254_fr(uint8_t const*, uint32_t, uint32_t, uint32_t, uint32_t const*, uint32_t const*, uint32_t*);
+extern "C" __global__ void read_bins__bn254_fr(uint64_t const*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t const*, uint32_t const*, uint32_t const*, jolt::Bn254Fr const*, uint64_t const*, uint64_t*);
 extern "C" __global__ void read_finish__bn254_fr(uint64_t const*, uint32_t, jolt::Bn254Fr*);
 extern "C" __global__ void read_flags__bn254_fr(uint8_t const*, uint32_t, jolt::Bn254Fr const*, uint32_t, uint32_t, uint64_t*);
+extern "C" __global__ void read_table__bn254_fr(jolt::Bn254Fr*);
 extern "C" __global__ void read_cycle__bn254_fr(uint64_t const*, uint8_t const*, jolt::Bn254Fr const*, jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr, jolt::Bn254Fr*, jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr*);
 extern "C" __global__ void read_reduce__bn254_fr(jolt::Bn254Fr const*, uint32_t, jolt::Bn254Fr*);
 extern "C" __global__ void read_clear__fp128(uint32_t, uint64_t*, uint32_t*);
-extern "C" __global__ void read_count__fp128(uint64_t const*, uint8_t const*, uint32_t, uint32_t, uint32_t, jolt::Fp128 const*, uint32_t, jolt::Fp128*, uint32_t*, uint32_t*);
+extern "C" __global__ void read_count__fp128(uint64_t const*, uint8_t const*, uint32_t, uint32_t, uint32_t, jolt::Fp128 const*, uint32_t, uint64_t, jolt::Fp128, jolt::Fp128*, uint32_t*, uint32_t*);
 extern "C" __global__ void read_offsets__fp128(uint32_t*, uint32_t*);
-extern "C" __global__ void read_sort__fp128(uint8_t const*, uint32_t, uint32_t, uint32_t const*, uint32_t const*, uint32_t*);
-extern "C" __global__ void read_bins__fp128(uint64_t const*, uint32_t, uint32_t, uint32_t, uint32_t const*, uint32_t const*, uint32_t const*, jolt::Fp128 const*, uint64_t const*, uint64_t*);
+extern "C" __global__ void read_sort__fp128(uint8_t const*, uint32_t, uint32_t, uint32_t, uint32_t const*, uint32_t const*, uint32_t*);
+extern "C" __global__ void read_bins__fp128(uint64_t const*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t const*, uint32_t const*, uint32_t const*, jolt::Fp128 const*, uint64_t const*, uint64_t*);
 extern "C" __global__ void read_finish__fp128(uint64_t const*, uint32_t, jolt::Fp128*);
 extern "C" __global__ void read_flags__fp128(uint8_t const*, uint32_t, jolt::Fp128 const*, uint32_t, uint32_t, uint64_t*);
+extern "C" __global__ void read_table__fp128(jolt::Fp128*);
 extern "C" __global__ void read_cycle__fp128(uint64_t const*, uint8_t const*, jolt::Fp128 const*, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, jolt::Fp128, jolt::Fp128*, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, jolt::Fp128*);
 extern "C" __global__ void read_reduce__fp128(jolt::Fp128 const*, uint32_t, jolt::Fp128*);
 namespace read_raf { constexpr unsigned RUN = 4096; }

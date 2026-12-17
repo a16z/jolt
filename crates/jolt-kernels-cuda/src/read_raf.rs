@@ -3,11 +3,12 @@ use std::sync::Arc;
 
 use jolt_claims::protocols::jolt::geometry::instruction::CANONICAL_INSTRUCTION_ADDRESS;
 use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Module, Stream, Violation};
-use jolt_field::Zero;
+use jolt_field::{One, Zero};
 use jolt_kernels::__device::{
     ReadRafCycle, ReadRafPhase, ReadRafScanner, ReadRafStep, READ_RAF_CHUNK,
 };
 use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
+use jolt_lookup_tables::tables::Suffixes;
 use jolt_lookup_tables::{LookupTableKind, XLEN};
 use jolt_poly::{GruenSplitEqPolynomial, TensorEqTable};
 use jolt_verifier::stages::stage5::InstructionReadRaf;
@@ -30,14 +31,19 @@ type Kernels = ReadRafKernels<Scalar>;
 type Table = LookupTableKind<XLEN>;
 type Device = <Scalar as AbiType>::Device;
 const FIELD: usize = size_of::<Device>();
-const KEYS: usize = 1 << 16;
+const KEYS: usize = 1 << 15;
 const RAF: usize = 6;
 const DIGITS: usize = 16;
 const CHUNK: usize = READ_RAF_CHUNK;
-const _: () = assert!(CHUNK == 256 && Table::COUNT <= 64 && THREADS == 128);
+const _: () = assert!(CHUNK == 256 && Table::COUNT <= 62 && THREADS == 128);
 
-const WINDOW: usize = 1 << 24;
-const _: () = assert!(WINDOW <= 1 << 24);
+const WINDOW: usize = 1 << 21;
+const _: () = assert!(WINDOW <= 1 << 23);
+const PRODUCTS: usize = 8 * CHUNK * CHUNK;
+
+fn table_len(columns: usize) -> usize {
+    CHUNK * (DIGITS + 1) + if columns == 9 { PRODUCTS } else { 0 }
+}
 
 fn dense_limit(columns: usize) -> usize {
     dense_rows(columns, 4 << 30)
@@ -49,17 +55,37 @@ pub(crate) struct ReadRaf;
 pub(crate) struct Layout {
     words: [u64; 128],
     count: usize,
+    reuse: u64,
 }
 
 impl Layout {
     fn new(present: u64) -> Self {
         let mut words = [0; 128];
         let mut lanes = RAF;
+        let mut reuse = 1;
         for (word, table) in words.iter_mut().skip(1).zip(Table::iter()) {
             if present & (1 << table.index()) == 0 {
                 continue;
             }
             let ops = table.suffixes();
+            // A zero leading digit leaves these suffixes unchanged down to
+            // 72 bits. Exclude operations sensitive to the remaining width.
+            let code = table.index() + 1;
+            if !ops.iter().any(|op| {
+                matches!(
+                    op,
+                    Suffixes::DivByZero
+                        | Suffixes::RightShift
+                        | Suffixes::RightShiftHelper
+                        | Suffixes::SignExtension
+                        | Suffixes::LeftShift
+                        | Suffixes::LeftShiftWHelper
+                        | Suffixes::XorRotL1Pairs
+                        | Suffixes::TopYBit
+                )
+            }) {
+                reuse |= 1 << code;
+            }
             *word = ops.len() as u64 | ((lanes as u64) << 3);
             for (i, op) in ops.iter().enumerate() {
                 *word |= (*op as u64) << (16 + 8 * i);
@@ -69,6 +95,7 @@ impl Layout {
         Self {
             words,
             count: lanes * CHUNK,
+            reuse,
         }
     }
 }
@@ -102,9 +129,9 @@ impl DeviceKernel<Relation> for ReadRaf {
             return Err(Decline::BelowMinimumSize);
         }
         let eq = cycles / high + high / workers;
-        let count = Layout::new(u64::MAX).count;
+        let count = Layout::new(u64::MAX).count / CHUNK * (CHUNK + 1);
         cx.one_hot_with(HotSource::Lookup, |live| {
-            let address = (eq.max(CHUNK * (DIGITS + 1)) + count * 3) * FIELD
+            let address = (eq.max(table_len(columns)) + count * 3) * FIELD
                 + (2 * KEYS + 1 + 2 * live.min(WINDOW)) * size_of::<u32>()
                 + 128 * size_of::<u64>();
             let len = live.div_ceil(2).min(dense_limit(columns));
@@ -166,7 +193,7 @@ pub(crate) enum ReadRafRequest {
     },
     Phase {
         shift: usize,
-        weights: Arc<[Device]>,
+        weights: Arc<[Scalar; CHUNK]>,
     },
     Cycle {
         pairs: usize,
@@ -243,11 +270,8 @@ impl ReadRafScanner<Scalar> for CudaReadRaf {
         suffix_bits: usize,
         previous: &[Scalar],
     ) -> Result<ReadRafPhase<Scalar>, SumcheckKernelError<Scalar>> {
-        let weights: Arc<_> = previous
-            .iter()
-            .copied()
-            .map(AbiType::to_device)
-            .collect::<Arc<[_]>>();
+        let weights: Arc<[Scalar; CHUNK]> =
+            Arc::new(previous.try_into().map_err(|_| round_error(invalid()))?);
         let requests = (0..self.trace.workers()).map(|_| ReadRafRequest::Phase {
             shift: suffix_bits,
             weights: Arc::clone(&weights),
@@ -418,6 +442,9 @@ struct Address {
     columns: usize,
     log_width: u32,
     shift: usize,
+    reuse: u64,
+    zero_prefix: Scalar,
+    zero_bins: Vec<Scalar>,
 }
 
 impl Address {
@@ -451,11 +478,11 @@ impl Address {
             .into_iter()
             .map(AbiType::to_device)
             .collect::<Vec<_>>();
-        let mut weights = Buffer::alloc(stream, values.len().max(CHUNK * (DIGITS + 1)))?;
+        let mut weights = Buffer::alloc(stream, values.len().max(table_len(columns)))?;
         weights.copy_in(stream, 0, &values)?;
         let len = live.div_ceil(2).min(dense_limit(columns));
         Ok(Self {
-            bins: Box::new(Bins::new(stream, layout.count)?),
+            bins: Box::new(Bins::new(stream, layout.count + layout.count / CHUNK)?),
             rank: DeviceBuffer::alloc(stream, live.min(WINDOW))?,
             order: DeviceBuffer::alloc(stream, live.min(WINDOW))?,
             jobs: DeviceBuffer::alloc(stream, KEYS + 1)?,
@@ -469,6 +496,9 @@ impl Address {
             scratch: RoundScratch::with_terms(stream, plan, pairs, live.div_ceil(2), columns + 1)?,
             log_width: eq.log_width,
             shift: 120,
+            reuse: layout.reuse,
+            zero_prefix: Scalar::one(),
+            zero_bins: Vec::new(),
         })
     }
 
@@ -482,9 +512,10 @@ impl Address {
         stream: Stream<'_>,
         lookup: &Lookup,
     ) -> Result<Vec<Scalar>, CudaError> {
+        let lanes = self.bins.out.len() / (CHUNK + 1);
         let n = dimension(lookup.len())?;
         if n == 0 {
-            return Ok(vec![Scalar::zero(); self.bins.out.len()]);
+            return Ok(vec![Scalar::zero(); lanes * CHUNK]);
         }
         if n as usize > self.data.len()
             || lookup.len().min(WINDOW) != self.rank.len()
@@ -493,16 +524,16 @@ impl Address {
             return Err(invalid());
         }
         let shift = dimension(self.shift)?;
-        let keys = 2 * (lookup.present.count_ones() + 1) * CHUNK as u32;
+        let keys = 2 * (lookup.present.count_ones() + 1) * (CHUNK as u32 + 1);
         for start in (0..lookup.len()).step_by(WINDOW) {
             let n = dimension((lookup.len() - start).min(WINDOW))?;
             let grid = Grid::new(n.div_ceil(THREADS), THREADS);
             let base = dimension(start)?;
             self.bins.clear(kernels, stream, start == 0)?;
             // SAFETY: ranks are unique within each byte-pair bucket. Scanning
-            // counts partitions the n slots. Each present table (or no
-            // table), RAF flag and digit has at most one partial job.
-            // Both vector loads use the base of a CUDA allocation.
+            // counts partitions at most n slots. Each present table (or no
+            // table), RAF flag and digit (plus zero group) has at most one partial job.
+            // Vector accesses begin at aligned CUDA allocation bases.
             unsafe {
                 kernels.read_count.launch(
                     stream,
@@ -514,6 +545,8 @@ impl Address {
                     shift,
                     &self.weights,
                     self.log_width,
+                    self.reuse,
+                    self.zero_prefix,
                     &mut self.data,
                     &mut self.rank,
                     &mut self.bins.hist,
@@ -530,6 +563,7 @@ impl Address {
                     &lookup.flags,
                     base,
                     n,
+                    shift,
                     &self.bins.hist,
                     &self.rank,
                     &mut self.order,
@@ -541,6 +575,7 @@ impl Address {
                     n,
                     shift,
                     u32::from(CANONICAL_INSTRUCTION_ADDRESS),
+                    dimension(lanes)?,
                     &self.bins.hist,
                     &self.jobs,
                     &self.order,
@@ -550,7 +585,23 @@ impl Address {
                 )?;
             }
         }
-        self.bins.finish(kernels, stream)
+        let mut values = self.bins.finish(kernels, stream)?;
+        if self.shift == 120 {
+            self.zero_bins = values.split_off(lanes * CHUNK);
+        } else {
+            values.truncate(lanes * CHUNK);
+        }
+        if self.shift > 64 {
+            for (digits, &sum) in values
+                .as_chunks_mut::<CHUNK>()
+                .0
+                .iter_mut()
+                .zip(&self.zero_bins)
+            {
+                digits[0] += sum * self.zero_prefix;
+            }
+        }
+        Ok(values)
     }
 }
 
@@ -601,7 +652,8 @@ impl Cycle {
         let blocks = dimension(live.div_ceil(2))?.div_ceil(THREADS).max(1);
         // SAFETY: spare holds either width prefix weights or the previous
         // dense table. Store starts only once all live rows fit in data.
-        // Both the checked eq level and scratch cover these pairs.
+        // The checked eq level and scratch cover these pairs. Tables,
+        // data and spare are aligned CUDA allocations of whole scalars.
         unsafe {
             kernels.read_cycle.launch(
                 stream,
@@ -693,10 +745,15 @@ impl ReadRafWorker {
                 let Some(State::Address(scan)) = self.states.get_mut(&id) else {
                     return Err(invalid());
                 };
-                if scan.shift.checked_sub(8) != Some(shift) || weights.len() != CHUNK {
+                if scan.shift.checked_sub(8) != Some(shift) {
                     return Err(invalid());
                 }
-                scan.weights.copy_in(stream, 0, &weights)?;
+                scan.weights
+                    .copy_in(stream, 0, &weights.map(AbiType::to_device))?;
+                if shift >= 64 {
+                    let [zero, ..] = weights.as_ref();
+                    scan.zero_prefix *= *zero;
+                }
                 scan.shift = shift;
                 scan.scan(kernels, stream, lookup)
             }
@@ -715,6 +772,16 @@ impl ReadRafWorker {
                     return Err(invalid());
                 }
                 scan.weights.copy_in(stream, 0, &tables)?;
+                if scan.columns == 9 {
+                    // SAFETY: table_len reserves PRODUCTS entries after the uploaded digits.
+                    unsafe {
+                        kernels.read_table.launch(
+                            stream,
+                            Grid::new(dimension(PRODUCTS)?.div_ceil(THREADS), THREADS),
+                            &mut scan.weights,
+                        )?;
+                    }
+                }
                 let mut cycle = Cycle {
                     live: lookup.len(),
                     columns: scan.columns,

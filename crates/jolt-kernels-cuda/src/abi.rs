@@ -317,24 +317,28 @@ pub const READ_RAF_RUN: u32 = 4096;
 
 kernels! {
     pub struct ReadRafKernels<F: CudaField> {
-        /// Cover the larger of words sum slots and 65536 histogram entries.
+        /// Cover the larger of words sum slots and 32768 histogram entries.
         fn read_clear(words: u32, sums: DevicePtrMut<u64>, hist: DevicePtrMut<u32>);
-        /// Cover [base, base+n) with whole warps, n <= 2^24 and base+n < 2^31. Two index
+        /// Cover [base, base+n) with whole warps, n <= 2^23 and base+n < 2^31. Two index
         /// limbs, flag and weight per row, rank per window entry. shift in 0, 8, ..., 120. For shift 120
         /// supply split eq factors of width 2^log_width (<2^32) covering base+n,
-        /// otherwise 256 previous-digit weights. Hist has 65536 cleared counts.
-        fn read_count(bits: DevicePtr<u64>, flags: DevicePtr<u8>, base: u32, n: u32, shift: u32, eq: DevicePtr<F>, log_width: u32, u: DevicePtrMut<F>, rank: DevicePtrMut<u32>, hist: DevicePtrMut<u32>);
-        /// One 1024-thread block. Convert counts to offsets in place, write
-        /// the 65537 job boundaries. Each job handles up to READ_RAF_RUN rows.
+        /// otherwise 256 previous-digit weights. Hist has 32768 cleared counts.
+        /// Flags encode table codes 0..=62 and RAF in the high bit.
+        /// Prefix weights persist across phases.
+        /// Eq and u must be 16-byte aligned.
+        fn read_count(bits: DevicePtr<u64>, flags: DevicePtr<u8>, base: u32, n: u32, shift: u32, eq: DevicePtr<F>, log_width: u32, reuse: u64, zero_prefix: F, u: DevicePtrMut<F>, rank: DevicePtrMut<u32>, hist: DevicePtrMut<u32>);
+        /// One 1024-thread block. Both buffers must be 16-byte aligned.
+        /// Convert counts to offsets in place, write
+        /// the 32769 job boundaries. Each job handles up to READ_RAF_RUN rows.
         fn read_offsets(hist: DevicePtrMut<u32>, jobs: DevicePtrMut<u32>);
-        /// Same rows, packed ranks and scanned counts as read_count and
-        /// read_offsets. Cover n entries and write absolute row indices.
-        fn read_sort(flags: DevicePtr<u8>, base: u32, n: u32, hist: DevicePtr<u32>, rank: DevicePtr<u32>, order: DevicePtrMut<u32>);
+        /// Same rows, shift, packed ranks and scanned counts as read_count and
+        /// read_offsets. Cover n entries and write absolute indices for active rows.
+        fn read_sort(flags: DevicePtr<u8>, base: u32, n: u32, shift: u32, hist: DevicePtr<u32>, rank: DevicePtr<u32>, order: DevicePtrMut<u32>);
         /// One 128-thread block per job. Same permutation, rows, weights and
         /// offsets as above. bits and u must be 16-byte aligned.
         /// Layout has 128 entries, each selected table's
-        /// suffix range lies inside lanes. Clear 2*LIMBS*256*lanes sums before the first window.
-        fn read_bins(bits: DevicePtr<u64>, n: u32, shift: u32, canonical: u32, hist: DevicePtr<u32>, jobs: DevicePtr<u32>, order: DevicePtr<u32>, u: DevicePtr<F>, layout: DevicePtr<u64>, sums: DevicePtrMut<u64>);
+        /// suffix range lies inside lanes. Clear 2*LIMBS*257*lanes sums before the first window.
+        fn read_bins(bits: DevicePtr<u64>, n: u32, shift: u32, canonical: u32, lanes: u32, hist: DevicePtr<u32>, jobs: DevicePtr<u32>, order: DevicePtr<u32>, u: DevicePtr<F>, layout: DevicePtr<u64>, sums: DevicePtrMut<u64>);
         /// Read 2*LIMBS halves per output, each summed over at most 2^32 rows.
         fn read_finish(sums: DevicePtr<u64>, n: u32, out: DevicePtrMut<F>);
         /// Grid-stride scan of n < 2^31 flags, at most 64 tables. Supply split
@@ -342,12 +346,16 @@ kernels! {
         /// Flags hold table+1 in the low bits and RAF in the high bit.
         /// Clear 2*LIMBS sum slots per table and one additional RAF lane.
         fn read_flags(flags: DevicePtr<u8>, n: u32, eq: DevicePtr<F>, log_width: u32, tables: u32, sums: DevicePtrMut<u64>);
+        /// Cover 8*65536 entries after the 17 initialized rows of 256 in tables.
+        fn read_table(tables: DevicePtrMut<F>);
         /// Cover ceil(live/2) pairs where live = ceil(previous/width).
         /// Store requires live*cols capacity. For native rows, src contains
         /// width weights if width > 2. Dense reads require width=2 and
         /// previous*cols entries in src. cols is 2, 3, 5, 9
-        /// or 17. tables holds 17 rows of 256. Split eq covers all pairs at
+        /// or 17. tables holds 17 rows of 256 and, for 9 columns, the products
+        /// from read_table. Split eq covers all pairs at
         /// the offsets with log_width <32. Emit cols+1 partials per block.
+        /// Tables, src and bound must be 16-byte aligned.
         fn read_cycle(bits: DevicePtr<u64>, flags: DevicePtr<u8>, tables: DevicePtr<F>, src: DevicePtr<F>, previous: u32, cols: u32, dense: u32, width: u32, store: u32, r: F, bound: DevicePtrMut<F>, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, partials: DevicePtrMut<F>);
         /// One whole-warp block per scalar, reducing blocks partials each.
         fn read_reduce(partials: DevicePtr<F>, blocks: u32, out: DevicePtrMut<F>);
