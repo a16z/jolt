@@ -67,6 +67,60 @@ __device__ void fold(const uint8_t *bytes, uint64_t live, const F *eq,
     sums.reduce(radix).write_block_sum(out);
 }
 
+template <class F>
+__device__ void add_delta(jolt::SmallScalarAccumulator<F> &sum, F weight,
+                          uint64_t before, uint64_t after) {
+    if (after >= before) sum.add_product(weight, after - before);
+    else sum.add_product(-weight, before - after);
+}
+
+template <class F>
+struct IncrementSums {
+    jolt::SmallScalarAccumulator<F> ram{}, rd{};
+
+    __device__ void add(const jolt::TraceRow &row, F weight, F) {
+        if (row.store()) add_delta(ram, weight, row.ram_read_value(), row.ram_write_value());
+        if (row.rd_index() != UINT32_MAX)
+            add_delta(rd, weight, row.rd_pre_value(), row.rd_write_value());
+    }
+
+    __device__ Columns<F, 2> reduce(F) const {
+        return {{ram.reduce(), rd.reduce()}};
+    }
+};
+
+template <class F>
+__device__ void increment_q(const uint8_t *bytes, uint64_t live, const F *eq,
+                            unsigned log_width, unsigned tiles, unsigned tile_rows, F *partials) {
+    const uint64_t index = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const unsigned width = 1u << log_width;
+    if (index >= uint64_t(tiles) * width) return;
+    const unsigned tile = index >> log_width;
+    const unsigned low = index & (width - 1);
+    const unsigned height = tiles * tile_rows;
+    const auto *rows = reinterpret_cast<const jolt::TraceRow *>(bytes);
+    jolt::SmallScalarAccumulator<F> sums[4]{};
+    for (unsigned i = 0; i < tile_rows; ++i) {
+        const uint64_t high = tile * tile_rows + i;
+        const uint64_t t = high * width + low;
+        if (t >= live) break;
+        const auto &row = rows[t];
+        if (row.store()) {
+            const auto before = row.ram_read_value(), after = row.ram_write_value();
+            add_delta(sums[0], eq[high], before, after);
+            add_delta(sums[1], eq[high + height], before, after);
+        }
+        if (row.rd_index() != UINT32_MAX) {
+            const auto before = row.rd_pre_value(), after = row.rd_write_value();
+            add_delta(sums[2], eq[high + 2ull * height], before, after);
+            add_delta(sums[3], eq[high + 3ull * height], before, after);
+        }
+    }
+#pragma unroll
+    for (unsigned k = 0; k < 4; ++k)
+        partials[(4ull * tile + k) * width + low] = sums[k].reduce();
+}
+
 template<class F>
 struct AddressEq {
     const F *eq;
@@ -158,6 +212,15 @@ __device__ void ram_fold(const uint32_t *mapped, uint64_t live, AddressEq<F> add
     extern "C" __global__ void instruction_fold__##suffix(                                \
         const uint8_t *rows, uint64_t live, const F *eq, uint32_t width, F radix, F *out) { \
         fold<InstructionSums<F>>(rows, live, eq, width, radix, out);                     \
+    }                                                                                    \
+    extern "C" __global__ void inc_q__##suffix(                                          \
+        const uint8_t *rows, uint64_t live, const F *eq, uint32_t log_width,             \
+        uint32_t tiles, uint32_t tile_rows, F *partials) {                               \
+        increment_q(rows, live, eq, log_width, tiles, tile_rows, partials);              \
+    }                                                                                    \
+    extern "C" __global__ void inc_fold__##suffix(                                       \
+        const uint8_t *rows, uint64_t live, const F *eq, uint32_t width, F *out) {       \
+        fold<IncrementSums<F>>(rows, live, eq, width, F{}, out);                         \
     }                                                                                    \
     extern "C" __global__ void ram_ra_q__##suffix(                                       \
         const uint8_t *rows, uint64_t live, uint64_t lowest, uint32_t words,             \

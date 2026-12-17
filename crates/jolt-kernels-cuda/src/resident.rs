@@ -19,6 +19,7 @@ use crate::booleanity::BooleanityRequest;
 use crate::bytecode::{BytecodeRequest, BytecodeWorker};
 use crate::claim_reduction::{Reduction, Scan};
 use crate::hot::{Domain, HotWorker};
+use crate::inc::IncRequest;
 use crate::initial::InitialRequest;
 use crate::input::{InputRequest, InputWorker};
 use crate::lookup::LookupWorker;
@@ -137,6 +138,7 @@ enum Request {
     Raf(RafRequest),
     Initial(InitialRequest),
     Value(ValRequest),
+    Inc(IncRequest),
     RamRa(RaRequest),
     Release,
 }
@@ -181,6 +183,10 @@ impl GangService for Worker {
                 &mut self.reg_rw,
                 scan,
             )?,
+            Request::Inc(scan) => {
+                self.reductions
+                    .scan_inc(context, Self::rows(&self.traces, id)?, scan)?
+            }
             Request::RamRa(scan) => self.ram_ra.scan(
                 context,
                 id,
@@ -470,6 +476,13 @@ impl ResidentTrace {
         scans: impl Iterator<Item = RafRequest>,
     ) -> Result<Vec<Vec<Scalar>>, CudaError> {
         self.wave(scans.map(Request::Raf))
+    }
+
+    pub fn inc(
+        &self,
+        scans: impl Iterator<Item = IncRequest>,
+    ) -> Result<Vec<Vec<Scalar>>, CudaError> {
+        self.wave(scans.map(Request::Inc))
     }
 
     pub fn ram_ra(

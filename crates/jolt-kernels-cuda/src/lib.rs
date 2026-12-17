@@ -13,6 +13,7 @@ mod booleanity;
 mod bytecode;
 mod claim_reduction;
 mod hot;
+mod inc;
 mod initial;
 mod input;
 mod instruction;
@@ -58,6 +59,7 @@ use jolt_verifier::stages::relations::ConcreteSumcheck;
 use booleanity::BooleanityAddress;
 use bytecode::Bytecode;
 use claim_reduction::IMAGE;
+use inc::Inc;
 use input::Input;
 use instruction::Instruction;
 #[cfg(not(feature = "field-inline"))]
@@ -157,6 +159,7 @@ impl CudaBackend {
         mut backend: JoltBackend<Scalar, PCS>,
     ) -> JoltBackend<Scalar, PCS> {
         backend.bytecode_read_raf_address = self.slot(Bytecode, backend.bytecode_read_raf_address);
+        backend.inc_claim_reduction = self.slot(Inc, backend.inc_claim_reduction);
         backend.ram_ra_claim_reduction = self.slot(RamRa, backend.ram_ra_claim_reduction);
         backend.booleanity_address = self.slot(BooleanityAddress, backend.booleanity_address);
         backend.instruction_read_raf = self.slot(ReadRaf, backend.instruction_read_raf);

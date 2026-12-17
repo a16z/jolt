@@ -94,6 +94,11 @@ resident rows. Instruction and bytecode padding select address zero. RAM
 padding contributes no address. The host combines the per-worker histograms
 and runs the optimized address rounds.
 
+Stage 6b reduces RAM and register increment claims in two passes over
+resident rows. Workers project the signed differences against four cycle
+points, then fold the two increment columns at the prefix challenges.
+The host runs the same split cycle rounds as the RAM read-address reduction.
+
 The first admitted slot that needs trace rows uploads them once per
 proof. Each CUDA worker can reuse two 4 MiB pinned buffers across proofs.
 The worker overwrites the bytes it will send before each transfer. The

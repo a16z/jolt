@@ -85,6 +85,7 @@ pub mod __device {
         suffix_vars as claim_reduction_suffix_vars, ClaimReductionScanner,
     };
     pub use crate::optimized::cycle_reduction::{cycle_prefix_vars, CycleScanner};
+    pub use crate::optimized::inc_claim_reduction::OptimizedIncClaimReduction;
     pub use crate::optimized::instruction_claim_reduction::OptimizedInstructionClaimReduction;
     pub use crate::optimized::instruction_input::streaming::{
         InstructionInputScan, InstructionInputScanner, InstructionInputTables,
