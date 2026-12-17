@@ -48,6 +48,52 @@
       "raw": "runs/github-120f74312d025a9e41253344cbacd03f8569b691-50007769399-1.json"
     },
     {
+      "key": "github-4bb5abd129258139dd56f4bf3a4ac5c36a501d62-50010941823-1",
+      "source": {
+        "type": "github",
+        "repository": "a16z/jolt",
+        "commit": "4bb5abd129258139dd56f4bf3a4ac5c36a501d62",
+        "run_head_sha": "120f74312d025a9e41253344cbacd03f8569b691",
+        "run_id": 50010941823,
+        "run_attempt": 1,
+        "event": "push",
+        "workflow": "End-to-end benchmark ingest",
+        "workflow_file": ".github/workflows/e2e-bench-ingest.yml",
+        "url": "https://github.com/a16z/jolt/actions/runs/50010941823/attempts/1",
+        "conclusion": "success",
+        "artifact": {
+          "id": 17094079390,
+          "name": "jolt-e2e-50010941823-1",
+          "digest": "sha256:e2a02d284c7905d3c1ecac9434c4ca9cb4068367df1dbedddf29b5a647de19d5"
+        },
+        "plan_run_id": 49995224696,
+        "plan_run_attempt": 1,
+        "plan_artifact_id": 17088688445,
+        "plan_sha256": "06b2622f5a5d245c39f49fc72e81c5a45fe729cc7186b0c45e610bc87b5fb431",
+        "commit_index": 0,
+        "push_range": {
+          "producer_before": "b29bc5872ab562bfa5ae7c9dd4e29bb060d8df42",
+          "after": "4bb5abd129258139dd56f4bf3a4ac5c36a501d62",
+          "ancestry_base": "b29bc5872ab562bfa5ae7c9dd4e29bb060d8df42",
+          "ancestry_verified": true,
+          "event_bound_verified": false,
+          "commits": 1
+        }
+      },
+      "started_at": "2026-12-17T06:49:08+00:00",
+      "tier": "main",
+      "kind": "history",
+      "status": "complete",
+      "publication_status": "ready",
+      "reason": null,
+      "benchmark_schema": 1,
+      "sha256": "de54786b316eb565e29b6f243e81bcef99a974a55c000ea230ccae1dfc4631d2",
+      "push_index": "runs/github-4bb5abd129258139dd56f4bf3a4ac5c36a501d62-50010941823-1.index.json",
+      "push_index_sha256": "4bdbfbcd67b6790a5eafb31773bfeb2d7eb3b7af9f377fd4e08e1dc4cd794a4c",
+      "publisher_revision": "120f74312d025a9e41253344cbacd03f8569b691",
+      "raw": "runs/github-4bb5abd129258139dd56f4bf3a4ac5c36a501d62-50010941823-1.json"
+    },
+    {
       "key": "github-b29bc5872ab562bfa5ae7c9dd4e29bb060d8df42-49937459638-1",
       "source": {
         "type": "github",
