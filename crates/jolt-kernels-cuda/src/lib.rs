@@ -67,7 +67,7 @@ use outer::CudaOuter;
 use output::Output;
 #[cfg(not(feature = "field-inline"))]
 use product::CudaProduct;
-use ra::CudaInstructionRa;
+use ra::{CudaInstructionRa, CudaRamRaVirtualization};
 use raf::Raf;
 use ram_ra::RamRa;
 use ram_rw::RamRw;
@@ -162,6 +162,8 @@ impl CudaBackend {
         backend.bytecode_read_raf_address = self.slot(Bytecode, backend.bytecode_read_raf_address);
         backend.ram_ra_claim_reduction = self.slot(RamRa, backend.ram_ra_claim_reduction);
         backend.booleanity_address = self.slot(BooleanityAddress, backend.booleanity_address);
+        backend.ram_ra_virtualization =
+            self.slot(CudaRamRaVirtualization, backend.ram_ra_virtualization);
         backend.instruction_ra_virtualization =
             self.slot(CudaInstructionRa, backend.instruction_ra_virtualization);
         backend.instruction_read_raf = self.slot(ReadRaf, backend.instruction_read_raf);

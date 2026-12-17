@@ -30,7 +30,7 @@ fn ram_ra_virtualization_matches_reference_across_product_degrees(
             if i % 7 == 0 {
                 0
             } else {
-                0x1000 + 8 * ((i * 0x39ad0981) % words) as u64
+                0x1000 + 8 * ((i * 0x39ad_0981) % words) as u64
             }
         });
         let dims = RamRaVirtualizationDimensions::new(log_t, columns);

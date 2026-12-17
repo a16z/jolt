@@ -24,7 +24,7 @@ use crate::input::{InputRequest, InputWorker};
 use crate::lookup::LookupWorker;
 use crate::one_hot::{self, Kernels as OneHot};
 use crate::output::{OutputRequest, OutputWorker};
-use crate::ra::{VirtualRequest, VirtualWorker};
+use crate::ra::{VirtualRequest, VirtualRows, VirtualWorker};
 use crate::raf::RafRequest;
 use crate::ram::RamFinal;
 use crate::ram_ra::{RaRequest, RaWorker};
@@ -135,6 +135,7 @@ enum Request {
     Lookup,
     ReadRaf(ReadRafRequest),
     InstructionRa(VirtualRequest),
+    RamVirtual(VirtualRequest),
     Bytecode(BytecodeRequest),
     Reg(RegRequest),
     Ram(RamRequest),
@@ -232,7 +233,14 @@ impl GangService for Worker {
             Request::InstructionRa(request) => self.virtualization.handle(
                 context,
                 id,
-                self.lookup.get(id)?,
+                VirtualRows::Instruction(self.lookup.get(id)?),
+                &self.one_hot,
+                request,
+            )?,
+            Request::RamVirtual(request) => self.virtualization.handle(
+                context,
+                id,
+                VirtualRows::Ram(self.hot.get(id)?),
                 &self.one_hot,
                 request,
             )?,
@@ -551,6 +559,13 @@ impl ResidentTrace {
         requests: impl Iterator<Item = VirtualRequest>,
     ) -> Result<Vec<Vec<Scalar>>, CudaError> {
         self.wave(requests.map(Request::InstructionRa))
+    }
+
+    pub fn ram_virtual(
+        &self,
+        requests: impl Iterator<Item = VirtualRequest>,
+    ) -> Result<Vec<Vec<Scalar>>, CudaError> {
+        self.wave(requests.map(Request::RamVirtual))
     }
 
     pub fn read_raf(

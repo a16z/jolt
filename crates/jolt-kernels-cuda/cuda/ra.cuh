@@ -4,4 +4,6 @@
 #include <jolt/field/fp128.cuh>
 
 extern "C" __global__ void instruction_ra__bn254_fr(uint64_t const*, uint32_t, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr const*, jolt::Bn254Fr const*, jolt::Bn254Fr*, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr, jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr*);
+extern "C" __global__ void ram_virtual__bn254_fr(uint32_t const*, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr const*, jolt::Bn254Fr const*, jolt::Bn254Fr*, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr, jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr*);
 extern "C" __global__ void instruction_ra__fp128(uint64_t const*, uint32_t, uint32_t, uint32_t, uint32_t, jolt::Fp128 const*, jolt::Fp128 const*, jolt::Fp128*, uint32_t, uint32_t, uint32_t, jolt::Fp128, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, jolt::Fp128*);
+extern "C" __global__ void ram_virtual__fp128(uint32_t const*, uint32_t, uint32_t, uint32_t, jolt::Fp128 const*, jolt::Fp128 const*, jolt::Fp128*, uint32_t, uint32_t, uint32_t, jolt::Fp128, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, jolt::Fp128*);
