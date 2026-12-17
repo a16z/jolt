@@ -77,6 +77,7 @@ type ProofField = AkitaField;
 #[cfg(not(feature = "akita"))]
 use jolt_transcript::{Keccak, ProverState, VerifierState};
 use jolt_witness::{JoltVmWitnessConfig, JoltVmWitnessInputs, TraceBackend};
+#[cfg(any(not(feature = "akita"), all(feature = "metal", target_os = "macos")))]
 use rayon::ThreadPoolBuilder;
 use serde_json::Value;
 use tracer::execution_backend::TracerBackend;
@@ -96,6 +97,7 @@ const CYCLES_PER_SHA3: f64 = 4330.0;
 const CYCLES_PER_BTREEMAP_OP: f64 = 1550.0;
 const CYCLES_PER_FIBONACCI_UNIT: f64 = 12.0;
 const SAFETY_MARGIN: f64 = 0.9;
+#[cfg(all(feature = "metal", target_os = "macos"))]
 const RAYON_WORKER_STACK_BYTES: usize = 64 << 20;
 const LEGACY_TIMINGS_HEADER: &str = "benchmark_name,scale,prover_time_s,trace_length,proving_hz,proof_size,proof_size_compressed,backend";
 const TIMINGS_HEADER: &str = "benchmark_name,scale,prover_time_s,trace_length,proving_hz,proof_size,proof_size_compressed,backend,setup_time_s,verifier_parallel_time_s,verifier_single_thread_time_s,verifier_parallel_threads";
@@ -1251,11 +1253,11 @@ fn prove_with_warmup(
 }
 
 fn run_workload(args: &ProfileArgs, scale: u32, run_dir: &Path) -> ProfileResult<()> {
-    // Rayon workers default to 2 MiB stacks, and a worker that waits in a
-    // nested `join` runs stolen jobs on top of its own frames: a full-size
-    // Metal run aborted with a worker stack overflow before the proof.
-    // Akita's own harness sizes its pool the same way. The stacks are
-    // reserved address space, committed only as they are touched.
+    // A rayon worker waiting in a nested `join` runs stolen jobs on its own
+    // stack, and Metal proofs nest deeply enough to overflow the default
+    // 2 MiB worker stacks. The larger stacks are reserved address space,
+    // committed only as they are touched.
+    #[cfg(all(feature = "metal", target_os = "macos"))]
     if let Err(error) = ThreadPoolBuilder::new()
         .stack_size(RAYON_WORKER_STACK_BYTES)
         .thread_name(|index| format!("jolt-rayon-{index}"))
@@ -1421,10 +1423,11 @@ fn prove_workload(
         JoltVmWitnessInputs::new(jolt_program, &program_preprocessing, trace_output),
     ));
 
-    // Measured window: the full modular prove in cold mode, plus backend
-    // construction and teardown in warm mode (`Instant` is the `--format none`
-    // no-subscriber baseline).
-    let now = Instant::now();
+    // Measured window: the full modular prove; with --warmup, also backend
+    // construction before it and teardown after it. In cold mode the
+    // `jolt_prover::prove` root span covers exactly this interval (`Instant`
+    // is the `--format none` no-subscriber baseline).
+    let warm_start = args.warmup.is_some().then(Instant::now);
     let backend = match args.backend {
         BackendKind::Reference => JoltBackend::<DoryField, DoryCurveScheme>::reference(),
         #[cfg(feature = "cuda")]
@@ -1435,6 +1438,7 @@ fn prove_workload(
         BackendKind::Optimized => JoltBackend::<DoryField, DoryCurveScheme>::optimized()
             .with_streaming(args.streaming.unwrap_or_default().families),
     };
+    let now = warm_start.unwrap_or_else(Instant::now);
     let proof = crate::dory::prove::<DoryField, DoryCurveScheme, DoryVc, ProverState<Keccak>>(
         backend.with_witness(&witness),
         &prover_preprocessing,
@@ -1615,12 +1619,13 @@ fn prove_workload(
         ),
         JoltVmWitnessInputs::new(jolt_program, &program_preprocessing, trace_output),
     );
-    // Measured window: the full Akita prove in cold mode, plus backend
-    // construction, Metal setup preparation, and teardown in warm mode
-    // (`Instant` is the `--format none` baseline).
     #[cfg(all(feature = "metal", target_os = "macos"))]
     let mut prover_preprocessing = prover_preprocessing;
-    let now = Instant::now();
+    // Measured window: the full Akita prove; with --warmup, also backend
+    // construction (for Metal, with setup preparation) and teardown. In cold
+    // mode the `jolt_prover::prove` root span covers exactly this interval
+    // (`Instant` is the `--format none` baseline).
+    let warm_start = args.warmup.is_some().then(Instant::now);
     let backend = match args.backend {
         BackendKind::Reference => JoltBackend::reference(),
         #[cfg(feature = "cuda")]
@@ -1642,6 +1647,7 @@ fn prove_workload(
             }
         }
     };
+    let now = warm_start.unwrap_or_else(Instant::now);
     #[cfg(all(feature = "metal", target_os = "macos"))]
     let mut retained_witness = None;
     #[cfg(all(feature = "metal", target_os = "macos"))]
