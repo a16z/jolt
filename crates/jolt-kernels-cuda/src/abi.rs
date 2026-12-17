@@ -426,7 +426,7 @@ kernels! {
         fn bytecode_sample(src: DevicePtr<F>, pairs: u32, terms: u32, fold: u32, r: F, dst: DevicePtrMut<F>, partials: DevicePtrMut<F>);
         /// Two blocks of whole warps reduce two columns of blocks entries each.
         fn bytecode_reduce(partials: DevicePtr<F>, blocks: u32, out: DevicePtrMut<F>);
-        /// One whole warp or larger, with at least terms threads. Read
+        /// One 1D block of whole warps with at least terms threads. Read
         /// four fields per term and write terms output fields.
         fn bytecode_finish(src: DevicePtr<F>, terms: u32, r: F, out: DevicePtrMut<F>);
     }
