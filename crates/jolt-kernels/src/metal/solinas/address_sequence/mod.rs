@@ -918,8 +918,11 @@ impl AddressPhaseSequence {
         if let Some(table) = previous_phase_table {
             self.context
                 .validate_inputs("resident address condensation table", table)?;
-            // SAFETY: only this sequence holds the `StorageModeShared` buffer,
-            // and `phase(&mut self)` waits for each command it encodes.
+            // SAFETY: `buffer_from_slice` made this buffer and `suffix_params`
+            // as `StorageModeShared` Metal allocations, whose contents are
+            // aligned beyond the 16 bytes `Fp128` and `SuffixParams` need; only
+            // this sequence holds them, and `phase(&mut self)` waits for each
+            // command it encodes.
             unsafe { write_buffer(&self.buffers.previous_phase_table, table)? };
         }
         let phase_idx = (120 - suffix_len) / 8;
@@ -949,8 +952,7 @@ impl AddressPhaseSequence {
             skip_write_weights,
             skip_scale,
         };
-        // SAFETY: as for `previous_phase_table` above; the buffer was created
-        // from one `SuffixParams`.
+        // SAFETY: as for `previous_phase_table` above.
         unsafe {
             write_buffer(&self.buffers.suffix_params, slice::from_ref(&suffix_params))?;
         }
