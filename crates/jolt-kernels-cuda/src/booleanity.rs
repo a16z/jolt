@@ -334,6 +334,11 @@ impl BooleanityKernels<Scalar> {
     }
 }
 
+pub(crate) fn cycle_fields(shape: Shape, log_t: usize, workers: usize) -> Result<usize, Decline> {
+    let layout = shape.plan((1usize << log_t) / workers, 0, BOOLEANITY_BYTES)?;
+    Ok(layout.fields() + layout.shape().columns() + RoundScratch::fields(log_t, workers))
+}
+
 impl DeviceKernel<Cycle> for BooleanityCycle {
     fn preflight(
         &self,
@@ -356,10 +361,7 @@ impl DeviceKernel<Cycle> for BooleanityCycle {
         if local < MIN_CYCLES || 1usize << (dims.log_t / 2) < cx.workers {
             return Err(Decline::BelowMinimumSize);
         }
-        let layout = Shape::from(dims).plan(local, 0, BOOLEANITY_BYTES)?;
-        let fields = layout.fields()
-            + layout.shape().columns()
-            + RoundScratch::fields(dims.log_t, cx.workers);
+        let fields = cycle_fields(Shape::from(dims), dims.log_t, cx.workers)?;
         cx.one_hot(HotSource::Both, fields * FIELD)
     }
 

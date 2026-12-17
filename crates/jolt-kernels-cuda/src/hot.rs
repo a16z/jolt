@@ -80,6 +80,21 @@ pub(crate) enum HotSource {
     Both,
 }
 
+impl HotSource {
+    pub(crate) fn cache_bytes(&self, live: usize, lookup_cached: bool, hot_cached: bool) -> usize {
+        let indices = if !lookup_cached && !matches!(self, Self::Addresses) {
+            Lookup::bytes_without_pc(live)
+        } else {
+            0
+        };
+        // Either cold path produces the PC. RAM validation also needs one flag.
+        let pc = !hot_cached && !lookup_cached;
+        let ram = !hot_cached && !matches!(self, Self::Lookup);
+        let words = usize::from(pc) * live + usize::from(ram) * (live + 1);
+        indices + words * size_of::<u32>()
+    }
+}
+
 impl PlanContext<'_> {
     pub(crate) fn one_hot(self, source: HotSource, scratch: usize) -> Result<Plan, Decline> {
         self.one_hot_with(source, |_| scratch)
@@ -92,19 +107,11 @@ impl PlanContext<'_> {
     ) -> Result<Plan, Decline> {
         let local = self.rows.cycles() / self.workers;
         let physical = self.rows.physical_cycles();
-        let lookup = !self.lookup && !matches!(source, HotSource::Addresses);
-        let ram = !self.hot && !matches!(source, HotSource::Lookup);
-        let pc = !self.hot && !self.lookup;
+        let lookup = self.lookup;
+        let hot = self.hot;
         self.trace_with(|i| {
             let live = physical.saturating_sub(i * local).min(local);
-            let indices = if lookup {
-                Lookup::bytes_without_pc(live)
-            } else {
-                0
-            };
-            // Either cold path produces the PC. RAM validation also needs one flag.
-            let words = usize::from(pc) * live + usize::from(ram) * (live + 1);
-            indices + words * size_of::<u32>() + scratch(live)
+            source.cache_bytes(live, lookup, hot) + scratch(live)
         })
     }
 }

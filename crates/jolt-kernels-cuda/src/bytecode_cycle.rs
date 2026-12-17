@@ -476,10 +476,6 @@ impl BytecodeWorker {
 
 #[test]
 fn full_shard_cycle_tables_fit_alongside_the_hot_cache() -> Result<(), Decline> {
-    use crate::lookup::Lookup;
-    use crate::one_hot::BOOLEANITY_BYTES;
-    use crate::rounds::RoundScratch;
-
     let log_t = 28;
     let local = 1 << log_t;
     let bits = if cfg!(feature = "akita") { 4 } else { 8 };
@@ -493,12 +489,10 @@ fn full_shard_cycle_tables_fit_alongside_the_hot_cache() -> Result<(), Decline> 
     let (width, height) = split(local, 1);
     let cycle = shape(0, all.bytecode, 0).plan(local, EXTRA, BYTECODE_BYTES)?;
     let fields = cycle.cycle_fields(BYTECODE_MAX_DEGREE, width, height)?
-        + all.plan(local, 0, BOOLEANITY_BYTES)?.fields()
-        + all.columns()
-        + RoundScratch::fields(log_t, 1)
+        + crate::booleanity::cycle_fields(all, log_t, 1)?
         + crate::ra::cycle_fields(shape(all.instruction, 0, 0), log_t, 1)?
         + crate::ra::cycle_fields(shape(0, 0, all.ram), log_t, 1)?;
-    let cache = Lookup::bytes(local) + (local + 1) * size_of::<u32>();
+    let cache = HotSource::Both.cache_bytes(local, false, false);
     assert!(fields * FIELD + cache <= 13 << 30);
     Ok(())
 }

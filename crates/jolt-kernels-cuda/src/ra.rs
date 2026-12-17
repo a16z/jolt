@@ -13,7 +13,9 @@ use jolt_witness::JoltWitnessPlane;
 use crate::abi::{SelectorMode, VirtualKernels};
 use crate::hot::{Hot, HotSource};
 use crate::lookup::Lookup;
-use crate::one_hot::{self, Kernels, Layout, Shape, Tables, GATHER_PAIRS};
+use crate::one_hot::{
+    self, Kernels, Layout, Shape, Tables, GATHER_PAIRS, INSTRUCTION_BYTES, RAM_BYTES,
+};
 use crate::prefix::dimension;
 use crate::resident::{ResidentTrace, Runtime};
 use crate::rounds::{round_error, RoundPlan, RoundScratch, THREADS};
@@ -145,9 +147,9 @@ fn factors(shape: Shape) -> usize {
 
 fn layout(shape: Shape, local: usize) -> Result<Layout, Decline> {
     let budget = if shape.ram == 0 {
-        one_hot::INSTRUCTION_BYTES
+        INSTRUCTION_BYTES
     } else {
-        one_hot::RAM_BYTES
+        RAM_BYTES
     };
     shape.plan(local, 0, budget)
 }
