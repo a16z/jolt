@@ -1,4 +1,5 @@
 #include "raf.cuh"
+#include "jolt/buckets.cuh"
 #include "jolt/ram.cuh"
 
 namespace raf {
@@ -25,31 +26,14 @@ __device__ void scatter(const uint8_t *bytes, uint32_t live, uint64_t lowest,
     const auto mid = (t >> log_width) & (width - 1);
     const F upper = eq[width + mid] * eq[2*width + (t >> (2*log_width))];
     const F w = eq[t & (width - 1)] * upper;
-    // At most 2^32 rows contribute, so each sum of 32-bit halves fits
-    // in u64 even if every access hits the same word.
-#pragma unroll
-    for (uint64_t i = 0; i < F::LIMBS; ++i) {
-        auto *bucket = slots + 2*i*words + address.word;
-        atomicAdd(bucket, uint32_t(w.w[i]));
-        atomicAdd(bucket + words, w.w[i] >> 32);
-    }
+    jolt::bucket_add(sums + address.word, w, words);
 }
 
 template<class F>
 __device__ void reduce(uint32_t words, const uint64_t *sums, F *out) {
     const uint64_t k = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (k >= words) return;
-    jolt::detail::Wide<F::LIMBS + 2> total{};
-    uint64_t carry = 0;
-#pragma unroll
-    for (uint64_t i = 0; i < F::LIMBS; ++i) {
-        const auto *bucket = sums + 2*i*words + k;
-        const auto limb = (jolt::detail::u128(bucket[words]) << 32) + bucket[0] + carry;
-        total.w[i] = uint64_t(limb);
-        carry = limb >> 64;
-    }
-    total.w[F::LIMBS] = carry;
-    out[k] = F::reduce_scalar(total);
+    out[k] = jolt::bucket_sum<F>(sums + k, words);
     if (k == 0) out[words] = F::from_u64(sums[2ull * F::LIMBS * words]);
 }
 }

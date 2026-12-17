@@ -1,4 +1,5 @@
 #include "read_raf.cuh"
+#include "jolt/buckets.cuh"
 #include "jolt/lookup.cuh"
 #include "jolt/rounds.cuh"
 #include "jolt/suffixes.cuh"
@@ -59,16 +60,9 @@ __device__ void offsets(unsigned *hist, unsigned *jobs) {
     if (t==255) jobs[KEYS]=b[t];
 }
 
-// At most 2^31 rows contribute to any sum. Each u64 slot holds the
-// carry-free sum of a single 32-bit half-limb.
 template<class F>
 __device__ void scatter(F v, unsigned i, uint64_t *sums) {
-    auto *dst=reinterpret_cast<unsigned long long *>(sums)+i*(2*F::LIMBS);
-#pragma unroll
-    for (int l=0;l<F::LIMBS;++l) {
-        atomicAdd(dst+2*l,uint32_t(v.w[l]));
-        atomicAdd(dst+2*l+1,v.w[l]>>32);
-    }
+    jolt::bucket_add(sums + i*(2*F::LIMBS), v);
 }
 
 template<class F>
@@ -81,16 +75,7 @@ template<class F>
 __device__ void finish(const uint64_t *sums,unsigned n,F *out) {
     const unsigned t=tid();
     if (t>=n) return;
-    auto *src=sums+t*(2*F::LIMBS);
-    jolt::detail::Wide<F::LIMBS+2> total{};
-    uint64_t carry=0;
-#pragma unroll
-    for (int l=0;l<F::LIMBS;++l) {
-        u128 v=(u128(src[2*l+1])<<32)+src[2*l]+carry;
-        total.w[l]=uint64_t(v); carry=v>>64;
-    }
-    total.w[F::LIMBS]=carry;
-    out[t]=F::reduce_scalar(total);
+    out[t] = jolt::bucket_sum<F>(sums + t*(2*F::LIMBS));
 }
 
 template<class F>
