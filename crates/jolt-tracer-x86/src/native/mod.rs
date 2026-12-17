@@ -3,6 +3,7 @@ mod compile;
 pub mod harness;
 mod helpers;
 mod memory;
+mod seed;
 mod state;
 
 use std::sync::Arc;
@@ -10,7 +11,7 @@ use std::sync::Arc;
 use common::jolt_device::JoltDevice;
 use jolt_program::execution::{
     ChunkedExecutionBackend, ExecutionBackend, ExecutionDimensions, ExecutionSummary, JoltProgram,
-    MemoryImage, RamAddressBounds, TraceData, TraceError, TraceInputs, TraceOutput,
+    MemoryImage, TraceData, TraceError, TraceInputs, TraceOutput,
 };
 use jolt_program::preprocess::BytecodePCMapper;
 use jolt_riscv::{
@@ -21,15 +22,19 @@ use tracer::emulator::io_gap::{final_memory_image, IoGapMemory};
 
 use compile::CompiledProgram;
 use memory::MemoryPlane;
+use seed::Replay;
 use state::{ExitReason, GuestState, HostContext, MachineExit, Observation};
 
 /// AOT x86-64 transpiling execution backend.
 ///
 /// Compiles a [`JoltProgram`]'s expanded bytecode to native code on first use
 /// and caches the artifact keyed by the program's identity, so repeated
-/// traces and chunk replays reuse it.
+/// traces and chunk replays reuse it. Retains the last eager trace to recycle
+/// its allocation on the next call when no other owner still needs it.
+/// Drop the backend to release the cached storage.
 pub struct X86TracerBackend {
     cache: Option<CachedProgram>,
+    previous: Option<Arc<TraceData>>,
     /// Minimum target spacing between checkpoint snapshots in [`Self::execute`]
     /// (each carries a memory image; `skip_rows` covers the gap to the
     /// chunk mark). Production default is [`MIN_SPACING_ROWS`]; tests lower it
@@ -43,6 +48,7 @@ impl Default for X86TracerBackend {
     fn default() -> Self {
         Self {
             cache: None,
+            previous: None,
             min_checkpoint_spacing_rows: MIN_SPACING_ROWS,
         }
     }
@@ -130,87 +136,12 @@ impl X86TracerBackend {
             }
         }
         let compiled = Arc::new(CompiledProgram::compile(program)?);
+        self.previous = None;
         self.cache = Some(CachedProgram {
             fingerprint,
             compiled: Arc::clone(&compiled),
         });
         Ok(compiled)
-    }
-
-    /// Recording pass: execute with per-row value capture into an
-    /// observation buffer sized to `expected_rows` (plus slack, so a
-    /// divergence overflows loudly instead of writing out of bounds).
-    fn record_run(
-        &mut self,
-        program: &JoltProgram,
-        inputs: TraceInputs,
-        expected_rows: usize,
-    ) -> Result<RecordRunOutput, TraceError> {
-        let compiled = self.compiled(program)?;
-
-        let device = JoltDevice::try_with_io(
-            &inputs.memory_config,
-            &inputs.inputs,
-            &inputs.trusted_advice,
-            &inputs.untrusted_advice,
-        )?;
-
-        let mut plane = MemoryPlane::for_layout(&device.memory_layout)?;
-        plane.init_from_image(&program.memory_init)?;
-
-        let mut host = HostContext {
-            device,
-            io_gap: IoGapMemory::default(),
-            advice_tape: inputs.advice_tape.clone().unwrap_or_default(),
-            advice_cursor: 0,
-            helper_error: None,
-        };
-
-        let mut observations = vec![Observation::default(); expected_rows + 1];
-        let obs_start = observations.as_mut_ptr();
-        // SAFETY: one-past-the-end of the allocation, only ever compared
-        // against, never dereferenced.
-        let obs_end = unsafe { obs_start.add(observations.len()) };
-
-        let mut guest = Box::new(GuestState {
-            x: [0; common::constants::REGISTER_COUNT as usize],
-            pc: program.entry_address,
-            trace_len: 0,
-            exit: ExitReason::Running as u64,
-            fault_addr: 0,
-            mem_base: plane.base() as u64,
-            mem_size: plane.size() as u64,
-            high_water: GuestState::initial_high_water(
-                &host.device.memory_layout,
-                compiled.code_end(),
-                &plane,
-            ),
-            host: &raw mut host,
-            advice_slots: [0; crate::native::state::ADVICE_SLOTS],
-            advice_jobs: compiled.advice_jobs_ptr(),
-            row_limit: u64::MAX,
-            obs_cursor: obs_start,
-            obs_end,
-            canary_offset: GuestState::canary_offset(&host.device.memory_layout),
-        });
-
-        compiled.run_record(&mut guest)?;
-        guest.check_exit(&mut host, &plane)?.require_halt()?;
-
-        let recorded =
-            (guest.obs_cursor as usize - obs_start as usize) / core::mem::size_of::<Observation>();
-        observations.truncate(recorded);
-
-        Ok(RecordRunOutput {
-            observations,
-            compiled,
-            device: host.device,
-            final_memory: final_memory_image(
-                &host.io_gap,
-                plane.materialized_nonzero_bytes(guest.high_water),
-            ),
-            advice_tape: host.advice_tape,
-        })
     }
 
     /// Runs without materializing trace rows until a halt or PC stall.
@@ -226,7 +157,16 @@ impl X86TracerBackend {
             return Err(TraceError::MissingElfBytes);
         }
         let compiled = self.compiled(program)?;
+        Self::with_machine(program, inputs, &compiled, |guest| compiled.run(guest))
+            .map(|(run, ())| run)
+    }
 
+    fn with_machine<T>(
+        program: &JoltProgram,
+        inputs: TraceInputs,
+        compiled: &CompiledProgram,
+        run: impl FnOnce(&mut GuestState) -> Result<T, TraceError>,
+    ) -> Result<(RunOutput, T), TraceError> {
         let device = JoltDevice::try_with_io(
             &inputs.memory_config,
             &inputs.inputs,
@@ -240,7 +180,7 @@ impl X86TracerBackend {
         let mut host = HostContext {
             device,
             io_gap: IoGapMemory::default(),
-            advice_tape: inputs.advice_tape.clone().unwrap_or_default(),
+            advice_tape: inputs.advice_tape.unwrap_or_default(),
             advice_cursor: 0,
             helper_error: None,
         };
@@ -264,56 +204,60 @@ impl X86TracerBackend {
             row_limit: u64::MAX,
             obs_cursor: core::ptr::null_mut(),
             obs_end: core::ptr::null_mut(),
+            seed_cursor: core::ptr::null_mut(),
+            seed_end: core::ptr::null_mut(),
             canary_offset: GuestState::canary_offset(&host.device.memory_layout),
         });
 
-        compiled.run(&mut guest)?;
+        let output = run(&mut guest)?;
         let exit = guest.check_exit(&mut host, &plane)?;
 
-        Ok(RunOutput {
-            trace_len: guest.trace_len as usize,
-            device: host.device,
-            final_memory: final_memory_image(
-                &host.io_gap,
-                plane.materialized_nonzero_bytes(guest.high_water),
-            ),
-            advice_tape: host.advice_tape,
-            exit,
-        })
+        Ok((
+            RunOutput {
+                trace_len: guest.trace_len as usize,
+                device: host.device,
+                final_memory: final_memory_image(
+                    &host.io_gap,
+                    plane.materialized_nonzero_bytes(guest.high_water),
+                ),
+                advice_tape: host.advice_tape,
+                exit,
+            },
+            output,
+        ))
     }
 }
 
 impl ExecutionBackend for X86TracerBackend {
     type Trace = Arc<TraceData>;
 
-    /// Record mode: a fast pass sizes the observation buffer exactly, then the
-    /// record body fills it and a Rust pass reassembles `JoltTraceRow`s.
-    ///
-    /// Two passes cost about 12% over recording alone (the fast pass runs at
-    /// several hundred MHz) and buy an exactly-sized buffer plus a
-    /// cross-check: if the record body emits a different row count than the
-    /// fast pass counted, the two diverged and that is a bug, caught here
-    /// rather than in a proof.
+    /// Execute once and replay completed windows into disjoint output slices.
     fn trace(
         &mut self,
         program: &JoltProgram,
         inputs: TraceInputs,
     ) -> Result<TraceOutput, TraceError> {
-        let expected = self.run_machine(program, inputs.clone())?.require_halt()?;
-        let record = self.record_run(program, inputs, expected.trace_len)?;
-
-        if record.observations.len() != expected.trace_len {
-            return Err(TraceError::Backend(
-                "record pass emitted a different row count than the fast pass",
-            ));
+        if program.elf_bytes().is_empty() {
+            return Err(TraceError::MissingElfBytes);
         }
-        let (rows, ram_bounds) = Observation::reassemble_rows(
-            &program.expanded_bytecode,
-            record.compiled.pc_map(),
-            record.observations,
-            0,
-        )?;
-        let data = TraceData::new(rows);
+        let compiled = self.compiled(program)?;
+        let mut rows = self
+            .previous
+            .take()
+            .and_then(Arc::into_inner)
+            .map(TraceData::into_rows)
+            .unwrap_or_default();
+        rows.clear();
+        let replay = Replay::new(&compiled, &program.expanded_bytecode);
+        let (run, ram_bounds) = Self::with_machine(program, inputs, &compiled, |guest| {
+            replay.record(guest, &mut rows)
+        })?;
+        let run = run.require_halt()?;
+        if rows.len() != run.trace_len {
+            return Err(TraceError::Backend("seed replay length mismatch"));
+        }
+        let data = Arc::new(TraceData::new(rows));
+        self.previous = Some(Arc::clone(&data));
         let dimensions = ExecutionDimensions {
             trace_length: data.proof_len(),
             ends_in_halt: data
@@ -324,76 +268,53 @@ impl ExecutionBackend for X86TracerBackend {
         };
         Ok(TraceOutput::with_dimensions(
             dimensions,
-            Arc::new(data),
-            record.device,
-            Some(record.final_memory),
-            Some(record.advice_tape),
+            data,
+            run.device,
+            Some(run.final_memory),
+            Some(run.advice_tape),
         ))
     }
 }
 
-struct RecordRunOutput {
-    observations: Vec<Observation>,
-    compiled: Arc<CompiledProgram>,
-    device: JoltDevice,
-    final_memory: MemoryImage,
-    advice_tape: Vec<u8>,
-}
-
 impl Observation {
-    fn reassemble_rows(
+    fn row(
+        &self,
         bytecode: &[JoltInstructionRow],
         pc_map: &BytecodePCMapper,
-        observations: Vec<Self>,
-        skip_rows: usize,
-    ) -> Result<(Vec<JoltTraceRow>, RamAddressBounds), TraceError> {
-        let mut bounds = RamAddressBounds::default();
-        // Consuming the observations lets Vec's in-place collection reuse their
-        // allocation when the row layouts permit it. Conversion remains checked.
-        let rows = observations
-            .into_iter()
-            .skip(skip_rows)
-            .map(|observation| {
-                let row = bytecode
-                    .get(observation.row_index as usize)
-                    .ok_or(TraceError::Backend("observation row index out of range"))?;
-                let pc = pc_map
-                    .get_instruction_pc(row)
-                    .ok_or(TraceError::MissingBytecodePc {
-                        address: row.address as u64,
-                        virtual_sequence_remaining: row.virtual_sequence_remaining,
-                    })?;
-                let pc = u32::try_from(pc).map_err(|_| TraceError::BytecodePcTooWide { pc })?;
-                let operands = row.integer_operands();
-                let access = observation.ram_access(row.instruction_kind);
-                bounds.observe(match access {
-                    RamAccess::Read(read) => read.address,
-                    RamAccess::Write(write) => write.address,
-                    RamAccess::NoOp => 0,
-                });
-                JoltTraceRow::new(
-                    *row,
-                    RegisterState {
-                        rs1: Self::register_read(operands.rs1, observation.rs1),
-                        rs2: Self::register_read(operands.rs2, observation.rs2),
-                        rd: operands.rd.map(|register| RegisterWrite {
-                            register,
-                            // x0 reads as zero on both sides of a write.
-                            pre_value: if register == 0 { 0 } else { observation.rd_pre },
-                            post_value: if register == 0 {
-                                0
-                            } else {
-                                observation.rd_post
-                            },
-                        }),
-                    },
-                    access,
-                    pc,
-                )
-                .map_err(TraceError::from)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok((rows, bounds))
+    ) -> Result<(JoltTraceRow, u64), TraceError> {
+        let row = bytecode
+            .get(self.row_index as usize)
+            .ok_or(TraceError::Backend("observation row index out of range"))?;
+        let pc = pc_map
+            .get_instruction_pc(row)
+            .ok_or(TraceError::MissingBytecodePc {
+                address: row.address as u64,
+                virtual_sequence_remaining: row.virtual_sequence_remaining,
+            })?;
+        let pc = u32::try_from(pc).map_err(|_| TraceError::BytecodePcTooWide { pc })?;
+        let operands = row.integer_operands();
+        let access = self.ram_access(row.instruction_kind);
+        let address = match access {
+            RamAccess::Read(read) => read.address,
+            RamAccess::Write(write) => write.address,
+            RamAccess::NoOp => 0,
+        };
+        let trace_row = JoltTraceRow::new(
+            *row,
+            RegisterState {
+                rs1: Self::register_read(operands.rs1, self.rs1),
+                rs2: Self::register_read(operands.rs2, self.rs2),
+                rd: operands.rd.map(|register| RegisterWrite {
+                    register,
+                    // x0 reads as zero on both sides of a write.
+                    pre_value: if register == 0 { 0 } else { self.rd_pre },
+                    post_value: if register == 0 { 0 } else { self.rd_post },
+                }),
+            },
+            access,
+            pc,
+        )?;
+        Ok((trace_row, address))
     }
 
     fn register_read(register: Option<u8>, value: u64) -> Option<RegisterRead> {
@@ -451,10 +372,6 @@ pub struct X86Checkpoint {
     /// Rows to discard after resuming (the boundary may precede the mark).
     skip_rows: usize,
     take_rows: usize,
-    /// Longest source-instruction group in the program. Replay can only stop
-    /// at a group boundary, so it may overshoot its window by up to this
-    /// much; the observation buffer carries that slack.
-    max_group_rows: usize,
 }
 
 impl X86Checkpoint {
@@ -465,20 +382,6 @@ impl X86Checkpoint {
     #[doc(hidden)]
     pub fn skip_rows(&self) -> usize {
         self.skip_rows
-    }
-
-    fn max_group_rows(bytecode: &[JoltInstructionRow]) -> usize {
-        let mut longest = 1usize;
-        let mut current = 1usize;
-        for pair in bytecode.windows(2) {
-            if pair[0].address == pair[1].address {
-                current += 1;
-                longest = longest.max(current);
-            } else {
-                current = 1;
-            }
-        }
-        longest
     }
 }
 
@@ -576,7 +479,7 @@ impl ChunkedExecutionBackend for X86TracerBackend {
         let mut host = HostContext {
             device,
             io_gap: IoGapMemory::default(),
-            advice_tape: inputs.advice_tape.clone().unwrap_or_default(),
+            advice_tape: inputs.advice_tape.unwrap_or_default(),
             advice_cursor: 0,
             helper_error: None,
         };
@@ -599,12 +502,14 @@ impl ChunkedExecutionBackend for X86TracerBackend {
             row_limit: 0,
             obs_cursor: core::ptr::null_mut(),
             obs_end: core::ptr::null_mut(),
+            seed_cursor: core::ptr::null_mut(),
+            seed_end: core::ptr::null_mut(),
             canary_offset: GuestState::canary_offset(&host.device.memory_layout),
         });
 
         let mut boundaries: Vec<(usize, Arc<Boundary>)> = Vec::new();
         let bytecode = Arc::new(program.expanded_bytecode.clone());
-        let max_group_rows = X86Checkpoint::max_group_rows(&bytecode);
+        let max_group_rows = compiled.max_group_rows;
         boundaries.push((
             0,
             Boundary::capture(&guest, &host, &plane, inputs.memory_config),
@@ -648,7 +553,6 @@ impl ChunkedExecutionBackend for X86TracerBackend {
                 boundary: Arc::clone(boundary),
                 skip_rows: mark - rows_before,
                 take_rows: chunk_size.min(trace_len - mark),
-                max_group_rows,
             });
         }
 
@@ -684,7 +588,8 @@ impl ChunkedExecutionBackend for X86TracerBackend {
         let needed = checkpoint.skip_rows + checkpoint.take_rows;
         // Slack for the overshoot: the row budget is checked at group starts,
         // so a replay stops at the first boundary at or past `needed`.
-        let mut observations = vec![Observation::default(); needed + checkpoint.max_group_rows + 1];
+        let mut observations =
+            vec![Observation::default(); needed + checkpoint.compiled.max_group_rows + 1];
         let obs_start = observations.as_mut_ptr();
         // SAFETY: one past the end of the allocation; compared, never read.
         let obs_end = unsafe { obs_start.add(observations.len()) };
@@ -704,6 +609,8 @@ impl ChunkedExecutionBackend for X86TracerBackend {
             row_limit: needed as u64,
             obs_cursor: obs_start,
             obs_end,
+            seed_cursor: core::ptr::null_mut(),
+            seed_end: core::ptr::null_mut(),
             canary_offset: GuestState::canary_offset(&host.device.memory_layout),
         });
 
@@ -720,12 +627,14 @@ impl ChunkedExecutionBackend for X86TracerBackend {
             ));
         }
         observations.truncate(needed);
-        let (mut rows, _) = Observation::reassemble_rows(
-            &checkpoint.bytecode,
-            checkpoint.compiled.pc_map(),
-            observations,
-            checkpoint.skip_rows,
-        )?;
+        let mut rows = observations
+            .into_iter()
+            .skip(checkpoint.skip_rows)
+            .map(|o| {
+                o.row(&checkpoint.bytecode, checkpoint.compiled.pc_map())
+                    .map(|(row, _)| row)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         // The in-place conversion keeps the buffer sized for the skipped prefix
         // and the overshoot slack; release it so a retained chunk holds only
         // its own rows.

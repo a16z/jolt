@@ -6,7 +6,9 @@
 //! Error protocol: a failing helper writes `GuestState::exit` (and
 //! `HostContext::helper_error` / `fault_addr` as appropriate); generated code
 //! tests `exit` after each helper call and jumps to the exit stub when
-//! nonzero. Return values travel in rax.
+//! nonzero. Return values travel in rax. The store helpers return the
+//! doubleword the store replaces (its pre-value), which only the seed body
+//! reads. A failing helper returns zero.
 
 use common::constants::{RAM_START_ADDRESS, STACK_CANARY_SIZE};
 
@@ -232,6 +234,7 @@ pub extern "sysv64" fn slow_load_doubleword(state: *mut GuestState, address: u64
 
 /// A generated interval guard sends only aligned, in-bounds protected words here.
 /// Same-value stores leave the plane unchanged and still record the RAM access.
+/// Returns the word's value, which is both sides of the access.
 pub extern "sysv64" fn protected_store_doubleword(
     state: *mut GuestState,
     address: u64,
@@ -267,7 +270,7 @@ pub extern "sysv64" fn protected_store_doubleword(
         // SAFETY: the observation cursor points at this row and is in bounds.
         unsafe { (*state.obs_cursor).ram_pre = old };
     }
-    0
+    old
 }
 
 /// Record the pre-value of a slow-path store into the current row's
@@ -285,7 +288,7 @@ fn record_store_pre(state: &mut GuestState, pre: u64) {
 
 /// `Sd`/`VirtualStore*` slow path: device-region, I/O-gap and unaligned
 /// addresses, and RAM at or past the high-water mark, which it raises.
-/// `JoltDevice::store` writes only outputs.
+/// `JoltDevice::store` writes only outputs. Returns the pre-value.
 pub extern "sysv64" fn slow_store_doubleword(
     state: *mut GuestState,
     address: u64,
@@ -310,12 +313,13 @@ pub extern "sysv64" fn slow_store_doubleword(
         };
         state.raise_high_water(offset + 8);
         record_store_pre(state, pre);
-        return 0;
+        return pre;
     }
     if host.device.is_io_gap(address) {
-        record_store_pre(state, host.io_gap.load_doubleword(address));
+        let pre = host.io_gap.load_doubleword(address);
+        record_store_pre(state, pre);
         host.io_gap.store_doubleword(address, value);
-        return 0;
+        return pre;
     }
     if address < host.device.memory_layout.get_lowest_address() {
         return fail(
@@ -324,7 +328,8 @@ pub extern "sysv64" fn slow_store_doubleword(
             format!("Illegal device store: Unknown memory mapping: {address:#X}"),
         );
     }
-    record_store_pre(state, segment_doubleword(&host.device, address));
+    let pre = segment_doubleword(&host.device, address);
+    record_store_pre(state, pre);
     for i in 0..8 {
         let byte_address = address + i;
         let byte = (value >> (i * 8)) as u8;
@@ -349,7 +354,7 @@ pub extern "sysv64" fn slow_store_doubleword(
             );
         }
     }
-    0
+    pre
 }
 
 /// A virtual assert or a floor-addressed row's alignment check failed. The

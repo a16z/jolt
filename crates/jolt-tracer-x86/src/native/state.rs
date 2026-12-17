@@ -43,6 +43,8 @@ pub enum ExitReason {
     HaltedPanic = 8,
     /// Sequential execution reached `pc`, an address with no bytecode row.
     FaultMissingRow = 9,
+    /// Log overflow, underflow, or a replay that would need a host helper.
+    FaultSeedLog = 10,
 }
 
 /// Where a run stopped.
@@ -104,6 +106,12 @@ pub struct GuestState {
     /// Offset of the stack canary from the start of the RAM plane. Generated
     /// stores preserve every doubleword overlapping the canary byte range.
     pub canary_offset: u64,
+    /// Seed and replay bodies: the next seed-log entry. Generated code keeps
+    /// it in a pinned register while it runs and publishes it here on exit.
+    /// Null for the other bodies, which never read it.
+    pub seed_cursor: *mut u64,
+    /// Seed and replay bodies: one past the last usable seed-log entry.
+    pub seed_end: *mut u64,
 }
 
 /// Granularity of a raise of [`GuestState::high_water`]: a guest reaching
@@ -168,6 +176,9 @@ impl GuestState {
             }),
             e if e == ExitReason::FaultObservationOverflow as u64 => Err(TraceError::Backend(
                 "record pass overflowed the observation buffer (row-count divergence)",
+            )),
+            e if e == ExitReason::FaultSeedLog as u64 => Err(TraceError::Backend(
+                "seed pass overflowed its log window (row-count divergence)",
             )),
             _ => {
                 if let Some(message) = host.helper_error.take() {
@@ -286,6 +297,8 @@ pub const OFF_ROW_LIMIT: i32 = OFF_ADVICE_JOBS + 8;
 pub const OFF_OBS_CURSOR: i32 = OFF_ROW_LIMIT + 8;
 pub const OFF_OBS_END: i32 = OFF_OBS_CURSOR + 8;
 pub const OFF_CANARY_OFFSET: i32 = OFF_OBS_END + 8;
+pub const OFF_SEED_CURSOR: i32 = OFF_CANARY_OFFSET + 8;
+pub const OFF_SEED_END: i32 = OFF_SEED_CURSOR + 8;
 
 const _: () = {
     assert!(core::mem::offset_of!(GuestState, x) == OFF_X as usize);
@@ -303,6 +316,8 @@ const _: () = {
     assert!(core::mem::offset_of!(GuestState, obs_cursor) == OFF_OBS_CURSOR as usize);
     assert!(core::mem::offset_of!(GuestState, obs_end) == OFF_OBS_END as usize);
     assert!(core::mem::offset_of!(GuestState, canary_offset) == OFF_CANARY_OFFSET as usize);
+    assert!(core::mem::offset_of!(GuestState, seed_cursor) == OFF_SEED_CURSOR as usize);
+    assert!(core::mem::offset_of!(GuestState, seed_end) == OFF_SEED_END as usize);
 };
 
 #[inline]

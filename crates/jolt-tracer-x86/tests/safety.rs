@@ -1,15 +1,9 @@
 //! Safety properties of the generated code (spec AC11 / invariant 6).
-//!
-//! Two claims that must hold for a backend that executes guest-controlled
-//! data in-process:
-//! 1. the finalized code mapping is never writable and executable at once;
-//! 2. a guest access outside the admitted RAM domain surfaces as a defined
-//!    error, not as undefined behaviour.
 
 #![cfg(all(target_arch = "x86_64", target_os = "linux"))]
 #![expect(clippy::expect_used, clippy::panic)]
 
-use common::constants::{RAM_START_ADDRESS, STACK_CANARY_SIZE};
+use common::constants::{RAM_START_ADDRESS, REGISTER_COUNT, STACK_CANARY_SIZE};
 use common::jolt_device::{JoltDevice, MemoryConfig, MemoryLayout};
 use jolt_platform::JOLT_ADVICE_WRITE_CALL_ID;
 use jolt_program::execution::{
@@ -28,7 +22,7 @@ use jolt_tracer_x86::harness::{
 use jolt_tracer_x86::{RunOutput, X86TracerBackend};
 use tracer::instruction::Instruction;
 
-const REGS: usize = common::constants::REGISTER_COUNT as usize;
+const REGS: usize = REGISTER_COUNT as usize;
 
 fn row(kind: Kind, rs1: Option<u8>, rd: Option<u8>, imm: i128) -> JoltInstructionRow {
     JoltInstructionRow {
@@ -43,6 +37,22 @@ fn row(kind: Kind, rs1: Option<u8>, rd: Option<u8>, imm: i128) -> JoltInstructio
         virtual_sequence_remaining: None,
         is_first_in_sequence: true,
         is_compressed: false,
+    }
+}
+
+#[test]
+fn rejects_register_offsets_outside_the_guest_register_file() {
+    for (rs1, rs2, rd) in [
+        (REGISTER_COUNT, 2, 3),
+        (1, REGISTER_COUNT, 3),
+        (1, 2, REGISTER_COUNT),
+    ] {
+        let mut add = row(Kind::ADD, Some(rs1), Some(rd), 0);
+        add.operands.rs2 = Some(rs2);
+        assert!(matches!(
+            compile_program(&single_row_program(add)),
+            Err(TraceError::Backend("integer register index out of range"))
+        ));
     }
 }
 
