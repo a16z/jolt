@@ -145,6 +145,34 @@ impl RamWorker {
         Ok(Some(map.entries))
     }
 
+    pub(crate) fn count(
+        &mut self,
+        stream: Stream<'_>,
+        rows: &DeviceBuffer<u8>,
+    ) -> Result<usize, CudaError> {
+        let live = rows.len() / size_of::<JoltTraceRow>();
+        self.kernels.clear(stream, &mut self.counter, 1)?;
+        #[expect(unsafe_code, reason = "typed count of resident rows")]
+        // SAFETY: rw_count visits each physical row once and atomically
+        // accumulates at most live into one initialized word.
+        unsafe {
+            self.kernels.rw_count.launch(
+                stream,
+                grid(live)?,
+                rows,
+                dimension(live)?,
+                &mut self.counter,
+            )?;
+        }
+        let mut count = [0];
+        self.counter.copy_out(stream, 0, &mut count)?;
+        let n = count[0] as usize;
+        if n > live {
+            return Err(size_error(n, live));
+        }
+        Ok(n)
+    }
+
     pub(crate) fn handle(
         &mut self,
         context: &Context,
@@ -155,29 +183,6 @@ impl RamWorker {
     ) -> Result<Reply, CudaError> {
         let stream = context.stream(Lane::Compute);
         match request {
-            RamRequest::Count => {
-                let live = rows.len() / size_of::<JoltTraceRow>();
-                self.kernels.clear(stream, &mut self.counter, 1)?;
-                #[expect(unsafe_code, reason = "typed count of resident rows")]
-                // SAFETY: rw_count visits each physical row once and atomically
-                // accumulates at most live into one initialized word.
-                unsafe {
-                    self.kernels.rw_count.launch(
-                        stream,
-                        grid(live)?,
-                        rows,
-                        dimension(live)?,
-                        &mut self.counter,
-                    )?;
-                }
-                let mut count = [0];
-                self.counter.copy_out(stream, 0, &mut count)?;
-                let n = count[0] as usize;
-                if n > live {
-                    return Err(size_error(n, live));
-                }
-                Ok(Reply::RamCount(n))
-            }
             RamRequest::Start {
                 params,
                 plan,

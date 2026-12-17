@@ -59,10 +59,10 @@ impl Fallback {
     }
 }
 
-pub(crate) struct PlanContext {
+pub(crate) struct PlanContext<'a> {
     pub workers: usize,
     pub rows: RandomAccessRows,
-    pub resident: bool,
+    pub ram_counts: Option<&'a [usize]>,
     pub lookup: bool,
     pub hot: bool,
 }
@@ -93,7 +93,7 @@ pub(crate) struct Shard {
     bytes: u64,
 }
 
-impl PlanContext {
+impl PlanContext<'_> {
     pub fn trace(self, scratch_bytes: usize) -> Result<Plan, Decline> {
         self.trace_with(|_| scratch_bytes)
     }
@@ -115,7 +115,7 @@ impl PlanContext {
         let mut shards = Vec::with_capacity(self.workers);
         for i in 0..self.workers {
             let range = (i * shard).min(physical)..((i + 1) * shard).min(physical);
-            let count = if self.resident || trace == TraceUse::AddressOnly {
+            let count = if self.ram_counts.is_some() || trace == TraceUse::AddressOnly {
                 0
             } else {
                 range.len()
@@ -152,7 +152,7 @@ impl CudaConfig {
                 plan(PlanContext {
                     workers,
                     rows,
-                    resident: trace.is_some_and(|trace| trace.uploaded()),
+                    ram_counts: trace.and_then(|trace| trace.ram_counts()),
                     lookup: trace.is_some_and(|trace| trace.lookup.get().is_some()),
                     hot: trace.is_some_and(|trace| trace.hot.get().is_some()),
                 })
@@ -219,23 +219,6 @@ pub(crate) type Kernel<R> =
     Result<Box<dyn SumcheckKernel<Scalar, Relation = R>>, KernelError<Scalar>>;
 
 pub(crate) trait DeviceKernel<R: ConcreteSumcheck<Scalar>> {
-    fn admit(
-        &self,
-        config: &CudaConfig,
-        runtime: &Runtime,
-        session: &ProofSession,
-        witness: &dyn JoltWitnessPlane<Scalar>,
-        inputs: &ProverInputs<'_, Scalar, R>,
-    ) -> Result<TracePlan, KernelError<Scalar>> {
-        let decline = self.preflight(witness)?;
-        config.admit_trace(runtime, session, witness, |cx| {
-            if let Some(decline) = decline {
-                return Err(decline);
-            }
-            self.plan(cx, inputs)
-        })
-    }
-
     fn preflight(
         &self,
         _witness: &dyn JoltWitnessPlane<Scalar>,
@@ -270,10 +253,15 @@ impl<K: DeviceKernel<R>, R: ConcreteSumcheck<Scalar>> PrepareKernel<Scalar, R>
         witness: &dyn JoltWitnessPlane<Scalar>,
         inputs: ProverInputs<'_, Scalar, R>,
     ) -> Kernel<R> {
+        let decline = self.device.preflight(witness)?;
         match self
-            .device
-            .admit(&self.config, &self.runtime, session, witness, &inputs)?
-        {
+            .config
+            .admit_trace(&self.runtime, session, witness, |cx| {
+                if let Some(decline) = decline {
+                    return Err(decline);
+                }
+                self.device.plan(cx, &inputs)
+            })? {
             TracePlan::Admitted(plan) => {
                 self.device
                     .prepare(&self.runtime, plan, session, witness, inputs)

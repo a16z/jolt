@@ -184,7 +184,7 @@ fn shards_stop_at_the_physical_prefix() {
     let plan = PlanContext {
         workers: 4,
         rows,
-        resident: false,
+        ram_counts: None,
         lookup: false,
         hot: false,
     }
@@ -216,7 +216,7 @@ fn registers_decline_shards_below_the_minimum() {
             PlanContext {
                 workers,
                 rows: witness.random_access().unwrap(),
-                resident: false,
+                ram_counts: None,
                 lookup: false,
                 hot: false,
             },
@@ -242,7 +242,7 @@ fn input_plan_covers_shift_fold_before_gather() {
             PlanContext {
                 workers: 1,
                 rows: fixture(log_t, 3).random_access().unwrap(),
-                resident: true,
+                ram_counts: Some(&[0]),
                 lookup: false,
                 hot: false,
             },
@@ -337,7 +337,7 @@ mod gpu {
                 let plan = PlanContext {
                     workers: backend.descriptors().len(),
                     rows: witness.random_access().unwrap(),
-                    resident: false,
+                    ram_counts: None,
                     lookup: false,
                     hot: false,
                 }

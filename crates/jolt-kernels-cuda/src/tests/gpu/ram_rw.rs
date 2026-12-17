@@ -133,14 +133,14 @@ fn sparse_ram_binds_and_gather_match_reference() {
             let plan = PlanContext {
                 workers: 4,
                 rows: witness.random_access().unwrap(),
-                resident: false,
+                ram_counts: None,
                 lookup: false,
                 hot: false,
             }
             .trace(0)
             .unwrap();
             let trace = ResidentTrace::acquire(&backend.runtime, &mut session, plan).unwrap();
-            assert_eq!(trace.count_ram().unwrap(), &[6, 1, 2, 0]);
+            assert_eq!(trace.ram_counts().unwrap(), &[6, 1, 2, 0]);
         }
         let mut actual = slot.prepare(&mut session, &witness, inputs()).unwrap();
         assert!(actual.implementation().contains("CudaRamReadWrite"));

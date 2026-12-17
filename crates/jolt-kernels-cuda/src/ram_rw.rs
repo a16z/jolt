@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use jolt_cuda::{AbiType, CudaError, Violation};
 use jolt_kernels::__device::{DeviceRamReadWrite, RamAddressBind, RamReadWriteScanner};
-use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
+use jolt_kernels::{ProofSession, ProverInputs, SumcheckKernelError};
 use jolt_poly::GruenSplitEqPolynomial;
 use jolt_verifier::stages::stage2::ram_read_write_checking::RamReadWriteChecking;
 use jolt_witness::JoltWitnessPlane;
@@ -11,8 +11,8 @@ use crate::abi::RamCell;
 use crate::output::Output;
 use crate::resident::{ResidentTrace, Runtime};
 use crate::rounds::{combine, round_error, RoundPlan, RoundScratch, TERMS, THREADS};
-use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext, TracePlan};
-use crate::{CudaConfig, Scalar};
+use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::Scalar;
 
 mod worker;
 pub(crate) use worker::RamWorker;
@@ -27,12 +27,13 @@ fn increment_capacity(cycles: usize) -> usize {
     (cycles / INC_WINDOW).max(INC_WINDOW)
 }
 
-impl RamRw {
-    fn plan_sparse(
+impl DeviceKernel<Relation> for RamRw {
+    fn plan(
+        &self,
         cx: PlanContext,
         inputs: &ProverInputs<'_, Scalar, Relation>,
-        counts: &[usize],
     ) -> Result<Plan, Decline> {
+        let counts = cx.ram_counts;
         let relation = inputs.relation;
         let log_t = relation.dimensions().log_t();
         let log_k = relation.ram_log_k();
@@ -72,7 +73,11 @@ impl RamRw {
             } else {
                 0
             };
-            let cells = counts.get(i).copied().unwrap_or(live).max(gathered);
+            let cells = counts
+                .and_then(|c| c.get(i))
+                .copied()
+                .unwrap_or(live)
+                .max(gathered);
             let inc = increment_capacity(local).max(workers);
             let sparse = cells * (2 * size_of::<RamCell>() + 3 * size_of::<u32>() + 4 * field)
                 + 2 * inc * field;
@@ -91,42 +96,6 @@ impl RamRw {
                 + (live + 2) * size_of::<u32>()
                 + 2 * ranges * size_of::<u64>()
         })
-    }
-}
-
-impl DeviceKernel<Relation> for RamRw {
-    fn admit(
-        &self,
-        config: &CudaConfig,
-        runtime: &Runtime,
-        session: &ProofSession,
-        witness: &dyn JoltWitnessPlane<Scalar>,
-        inputs: &ProverInputs<'_, Scalar, Relation>,
-    ) -> Result<TracePlan, KernelError<Scalar>> {
-        // Before upload the only bound is one event per physical row.
-        // A preceding scan lets us price the actual sparse support instead.
-        if let (Some(trace), Some(rows)) = (
-            session
-                .state::<Arc<ResidentTrace>>()
-                .filter(|t| t.uploaded()),
-            witness.random_access(),
-        ) {
-            trace.check_domain(runtime, rows.cycles())?;
-            let counts = trace.count_ram().map_err(device_error)?;
-            config.admit_trace(runtime, session, witness, |cx| {
-                Self::plan_sparse(cx, inputs, counts)
-            })
-        } else {
-            config.admit_trace(runtime, session, witness, |cx| self.plan(cx, inputs))
-        }
-    }
-
-    fn plan(
-        &self,
-        cx: PlanContext,
-        inputs: &ProverInputs<'_, Scalar, Relation>,
-    ) -> Result<Plan, Decline> {
-        Self::plan_sparse(cx, inputs, &[])
     }
 
     fn prepare(
@@ -155,7 +124,12 @@ impl DeviceKernel<Relation> for RamRw {
             let trace = ResidentTrace::acquire(runtime, session, plan)?;
             let workers = trace.workers();
             let plans = RoundPlan::through(eq, workers, 1).map_err(device_error)?;
-            let counts = trace.count_ram().map_err(device_error)?;
+            let counts = trace.ram_counts().ok_or_else(|| {
+                device_error(CudaError::Contract {
+                    operation: "RAM trace upload",
+                    violation: Violation::MissingAllocation,
+                })
+            })?;
             let mut image = Some(image);
             let requests =
                 plans
@@ -208,7 +182,6 @@ pub(crate) enum Source {
 }
 
 pub(crate) enum RamRequest {
-    Count,
     Start {
         params: Params,
         plan: RoundPlan,

@@ -37,7 +37,7 @@ impl PrefixFold {
     }
 }
 
-impl PlanContext {
+impl PlanContext<'_> {
     // The joint fold bounds the instruction-only path when product declined.
     pub(crate) fn stage2_fold_fields(&self) -> usize {
         if self.rows.cycles() / self.workers < MIN_CYCLES {

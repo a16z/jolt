@@ -179,8 +179,9 @@ impl GangService for Worker {
         let result = match request {
             Request::Upload { rows, range } => {
                 let buffer = self.upload(context, rows, range)?;
+                let count = self.ram_rw.count(context.stream(Lane::Compute), &buffer)?;
                 let _ = self.traces.insert(id, buffer);
-                Vec::new()
+                return Ok((Reply::RamCount(count), context.take_transfers()));
             }
             Request::Reduction(reduction, scan) => {
                 self.reductions
@@ -426,13 +427,18 @@ impl Runtime {
     }
 }
 
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+struct Upload {
+    bytes: usize,
+    ram_counts: Vec<usize>,
+}
+
 /// Device allocations stay on their owning worker. An id names a live
 /// session, so interleaved proofs on the same backend cannot alias rows.
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 pub(crate) struct ResidentTrace {
     pub cycles: usize,
-    trace_bytes: OnceLock<usize>,
-    ram_counts: OnceLock<Vec<usize>>,
+    upload: OnceLock<Upload>,
     pub lookup: OnceLock<u64>,
     pub hot: OnceLock<()>,
     id: u64,
@@ -454,8 +460,7 @@ impl ResidentTrace {
         } else {
             let trace = Arc::new(Self {
                 cycles: plan.rows.cycles(),
-                trace_bytes: OnceLock::new(),
-                ram_counts: OnceLock::new(),
+                upload: OnceLock::new(),
                 lookup: OnceLock::new(),
                 hot: OnceLock::new(),
                 id: runtime.next_id.fetch_add(1, Ordering::Relaxed),
@@ -474,17 +479,31 @@ impl ResidentTrace {
             rows: plan.rows.clone(),
             range: shard.range,
         });
-        let _ = tracing::info_span!("ResidentTrace::upload")
-            .in_scope(|| trace.wave(requests))
-            .map_err(device_error)?;
-        let _ = trace
-            .trace_bytes
-            .set(plan.rows.physical_cycles() * size_of::<JoltTraceRow>());
+        // Sparse RAM admission needs the support size before any slot work.
+        let ram_counts = tracing::info_span!("ResidentTrace::upload")
+            .in_scope(|| trace.dispatch(requests))
+            .map_err(device_error)?
+            .into_iter()
+            .map(|reply| match reply {
+                Reply::RamCount(count) => Ok(count),
+                _ => Err(KernelError::InvariantViolation {
+                    reason: "missing RAM count in CUDA upload reply",
+                }),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let _ = trace.upload.set(Upload {
+            bytes: plan.rows.physical_cycles() * size_of::<JoltTraceRow>(),
+            ram_counts,
+        });
         Ok(trace)
     }
 
     pub(crate) fn uploaded(&self) -> bool {
-        self.trace_bytes.get().is_some()
+        self.upload.get().is_some()
+    }
+
+    pub(crate) fn ram_counts(&self) -> Option<&[usize]> {
+        self.upload.get().map(|upload| upload.ram_counts.as_slice())
     }
 
     pub fn workers(&self) -> usize {
@@ -667,36 +686,13 @@ impl ResidentTrace {
             .collect()
     }
 
-    pub(crate) fn check_domain(
-        &self,
-        runtime: &Runtime,
-        cycles: usize,
-    ) -> Result<(), KernelError<Scalar>> {
+    fn check_domain(&self, runtime: &Runtime, cycles: usize) -> Result<(), KernelError<Scalar>> {
         if !std::ptr::eq(runtime, self.runtime.as_ref()) || self.cycles != cycles {
             return Err(KernelError::InvariantViolation {
                 reason: "resident trace belongs to another gang or domain",
             });
         }
         Ok(())
-    }
-
-    pub(crate) fn count_ram(&self) -> Result<&[usize], CudaError> {
-        let missing = || CudaError::Contract {
-            operation: "RAM access counts",
-            violation: Violation::MissingAllocation,
-        };
-        if self.ram_counts.get().is_none() {
-            let counts = self
-                .dispatch((0..self.workers()).map(|_| Request::Ram(RamRequest::Count)))?
-                .into_iter()
-                .map(|reply| match reply {
-                    Reply::RamCount(count) => Ok(count),
-                    _ => Err(missing()),
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let _ = self.ram_counts.set(counts);
-        }
-        self.ram_counts.get().map(Vec::as_slice).ok_or_else(missing)
     }
 
     pub fn start_ram(
@@ -807,7 +803,7 @@ impl Drop for ResidentTrace {
             let h2d = tally.host_to_device;
             let d2h = tally.device_to_host;
             tracing::info!(
-                cuda_trace_bytes = self.trace_bytes.get().copied().unwrap_or_default(),
+                cuda_trace_bytes = self.upload.get().map_or(0, |x| x.bytes),
                 h2d_count = h2d.count,
                 h2d_bytes = h2d.bytes,
                 h2d_ns = h2d.wall.as_nanos() as u64,

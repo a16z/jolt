@@ -80,7 +80,7 @@ pub(crate) enum HotSource {
     Both,
 }
 
-impl PlanContext {
+impl PlanContext<'_> {
     pub(crate) fn one_hot(self, source: HotSource, scratch: usize) -> Result<Plan, Decline> {
         self.one_hot_with(source, |_| scratch)
     }
