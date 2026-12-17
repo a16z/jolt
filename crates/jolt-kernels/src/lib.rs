@@ -92,7 +92,7 @@ pub mod __device {
     pub use crate::optimized::instruction_read_raf::device::{
         ReadRafCycle, ReadRafPhase, ReadRafScanner, ReadRafStep, READ_RAF_CHUNK,
     };
-    pub use crate::optimized::precommitted_reduction::InitialValue;
+    pub use crate::optimized::precommitted_reduction::{InitialValue, PrecommittedCycle};
     pub use crate::optimized::prefix_product::SpartanRound;
     pub use crate::optimized::ram_output_check::{RamOutputColumns, RamOutputScanner};
     pub use crate::optimized::ram_ra_claim_reduction::{ram_ra_prefix_vars, RamRaScanner};
@@ -121,4 +121,5 @@ pub mod __device {
         CpuShiftScanner, OptimizedSpartanShift, ShiftScanner,
     };
     pub use crate::optimized::value_scan::{ValueScanner, ValueStep};
+    pub use crate::precommitted_reduction::device::{PrecommittedScanner, PrecommittedStep};
 }
