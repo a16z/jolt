@@ -63,7 +63,7 @@ __device__ bool ram_four(const jolt::Selectors<F> &s, unsigned row, F (&v)[4]) {
     return active;
 }
 
-template<class F, bool RAM = false>
+template<class F, bool RAM = false, bool TILED = false>
 __device__ void quartics(const jolt::Selectors<F> &s, unsigned active,
                          jolt::RoundEq<F> eq, F *out) {
     unsigned pair = blockIdx.x * blockDim.x + threadIdx.x;
@@ -86,7 +86,13 @@ __device__ void quartics(const jolt::Selectors<F> &s, unsigned active,
         combine(product(lo[0], hi[0], lo[1], hi[1]),
                 product(lo[2], hi[2], lo[3], hi[3]));
     };
-    if constexpr (RAM) {
+    if constexpr (TILED) {
+        jolt::Octet<F> octet(s);
+        __shared__ typename jolt::Octet<F>::template Scratch<5> scratch;
+        octet.template instructions<4>(scratch.tile, accumulate);
+        octet.restore(scratch.totals, q);
+        pair = octet.owner ? octet.pair : s.len;
+    } else if constexpr (RAM) {
         if (pair < s.len / 2) {
             F lo[4]{}, hi[4]{};
             const bool l = ram_four(s, 2*pair, lo);
@@ -110,10 +116,6 @@ __device__ void quartics(const jolt::Selectors<F> &s, unsigned active,
         }
     } else if (s.narrow() && pair < s.len / 2) {
         s.narrow_groups(pair,accumulate);
-    } else if (s.octets()) {
-        jolt::Octet<F> octet(s);
-        octet.instructions(accumulate);
-        pair = octet.owner ? octet.pair : s.len;
     } else if (pair < s.len / 2) {
 #pragma unroll 1
         for (unsigned col = 0; col < s.chunks.columns(); col += 4) {
@@ -171,6 +173,14 @@ __device__ void ram(const jolt::Selectors<F> &s, jolt::RoundEq<F> eq, F *out) {
 extern "C" __global__ void instruction_corners__##suffix(const F *branches, F *dst) {    \
     corners(branches, dst);                                                             \
 }                                                                                       \
+extern "C" __global__ void __launch_bounds__(256) instruction_tile__##suffix(               \
+    const uint64_t *lookup, uint32_t live, uint32_t active, const F *branches, F *dst,      \
+    uint32_t len, uint32_t width, uint32_t mode, const F *eq, uint32_t inner,               \
+    uint32_t outer, uint32_t log_width, F *out) {                                           \
+    const jolt::HotRows rows{lookup, nullptr, nullptr, live};                               \
+    quartics<F,false,true>({rows,{32,0,0,4},branches,nullptr,dst,len,width,mode,F{}},       \
+                            active, {eq+inner,eq+outer,log_width}, out);                    \
+}                                                                                           \
 extern "C" __global__ void instruction_ra__##suffix(                                     \
     const uint64_t *lookup, uint32_t live, uint32_t columns, uint32_t bits,             \
     uint32_t active, const F *branches, const F *src, F *dst, uint32_t len,             \

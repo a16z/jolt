@@ -392,16 +392,19 @@ kernels! {
         /// Cover len/2 pairs in whole warps. Lookup holds two limbs per live
         /// row. columns * bits = 128, bits in 1..=8, four columns per group.
         /// Lazy, fused and materialize read width*columns*2^bits branches.
-        /// Dense reads 2*len*columns fields in src. Octet modes require
-        /// 128-thread blocks, width a power of two in 8..=128, bits = 4,
-        /// eight branch tables and width/8 weights in src when width > 8.
-        /// Pairs reads instruction_corners in dst at width
-        /// one and bits = 4. Dense, fused and both materialization modes
-        /// write len*columns fields in dst. Split equality at the given
-        /// offsets spans every pair (log_width < 32). Five partials per block.
+        /// Dense reads 2*len*columns fields in src. No octet modes.
+        /// Pairs reads instruction_corners in dst at width one and bits = 4.
+        /// Dense, fused and materialize write len*columns fields in dst.
+        /// Split equality at the given offsets spans every pair
+        /// (log_width < 32). Five partials per block.
         fn instruction_ra(lookup: DevicePtr<u64>, live: u32, columns: u32, bits: u32, active: u32, branches: DevicePtr<F>, src: DevicePtr<F>, dst: DevicePtrMut<F>, len: u32, width: u32, mode: u32, r: F, eq: DevicePtr<F>, inner: u32, outer: u32, log_width: u32, out: DevicePtrMut<F>);
+        /// Octet modes only. Same buffers and equality as instruction_ra,
+        /// with 32 four-bit columns, 16-byte aligned lookup and width complete
+        /// branch tables (power of two in 8..=64). Use 256-thread blocks
+        /// covering eight cycles per thread. Only OctetMaterialize writes dst.
+        fn instruction_tile(lookup: DevicePtr<u64>, live: u32, active: u32, branches: DevicePtr<F>, dst: DevicePtrMut<F>, len: u32, width: u32, mode: u32, eq: DevicePtr<F>, inner: u32, outer: u32, log_width: u32, out: DevicePtrMut<F>);
         /// Same table, split equality and launch contract as instruction_ra,
-        /// except no octet or pairs modes. One packed word per live row,
+        /// except no pairs mode. One packed word per live row,
         /// 1..=8 columns, highest chunk shift below 32 and columns + 1
         /// partials per block.
         fn ram_virtual(words: DevicePtr<u32>, live: u32, columns: u32, bits: u32, branches: DevicePtr<F>, src: DevicePtr<F>, dst: DevicePtrMut<F>, len: u32, width: u32, mode: u32, r: F, eq: DevicePtr<F>, inner: u32, outer: u32, log_width: u32, out: DevicePtrMut<F>);
@@ -436,14 +439,17 @@ kernels! {
         /// Cover 32*256 entries, reading 32 tables of 16 fields and 32
         /// powers, writing 32*(256+16) disjoint fields.
         fn booleanity_squares(branches: DevicePtr<F>, gamma: DevicePtr<F>, squares: DevicePtrMut<F>);
+        /// Octet modes only. Same launch and lookup contract as instruction_tile.
+        /// Other columns, equality, gamma and three partials follow booleanity_cycle.
+        fn booleanity_tile(lookup: DevicePtr<u64>, pc: DevicePtr<u32>, mapped: DevicePtr<u32>, live: u32, bytecode: u32, ram: u32, branches: DevicePtr<F>, dst: DevicePtrMut<F>, pairs: u32, width: u32, mode: u32, gamma: DevicePtr<F>, active: u32, need_one: u32, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, partials: DevicePtrMut<F>);
         /// Cover pairs with whole warps. Physical columns and shifts follow
         /// booleanity_scatter. There are columns gamma powers and width
         /// branch tables of columns * 2^bits values. Lazy and materialize
         /// modes cover 2*pairs*width rows, fused twice that, all fitting u32.
-        /// Dense reads 4*pairs*columns from src. Dense, fused and both
-        /// materialization modes write 2*pairs*columns to dst. Split equality
-        /// covers pairs with log_width <32. Octet and pairs modes follow
-        /// instruction_ra with 32 instruction selectors. Pairs reads
+        /// Dense reads 4*pairs*columns from src. Dense, fused and materialize
+        /// write 2*pairs*columns to dst. Split equality covers pairs with
+        /// log_width <32. No octet modes. Pairs requires 32 four-bit
+        /// instruction selectors at width one and reads
         /// booleanity_squares in dst and the remaining branch tables.
         /// Emit three partials per block. No aliasing.
         fn booleanity_cycle(lookup: DevicePtr<u64>, pc: DevicePtr<u32>, mapped: DevicePtr<u32>, live: u32, instruction: u32, bytecode: u32, ram: u32, bits: u32, branches: DevicePtr<F>, src: DevicePtr<F>, dst: DevicePtrMut<F>, pairs: u32, width: u32, mode: u32, r: F, gamma: DevicePtr<F>, active: u32, need_one: u32, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, partials: DevicePtrMut<F>);
@@ -462,6 +468,7 @@ kernels! {
         /// weights. Flag 1 writes len fields (3*len if fused). For fused
         /// increments flag 2 writes len entries to dst (lazy mode only);
         /// flag 4 binds 2*len initialized entries in src (non-dense only).
+        /// Flag 8 reads live 16-byte aligned (pre, post) u64 pairs instead of full rows.
         /// All rows, offsets within a term, and span fit u32. No aliases.
         fn bytecode_factored(pc: DevicePtr<u32>, live: u32, cols: u32, bits: u32, branches: DevicePtr<F>, src: DevicePtr<F>, dst: DevicePtrMut<F>, len: u32, width: u32, mode: u32, r: F, degree: u32, rows: DevicePtr<u8>, eq: DevicePtr<F>, log_width: u32, terms: u32, fused: u32, entry: F, weights: DevicePtr<F>, span: u32, flags: u32, extra: DevicePtrMut<F>, partials: DevicePtrMut<F>);
         /// Cover len/2 pairs in whole warps. Use live PC entries and the branch
@@ -474,7 +481,8 @@ kernels! {
         /// Cover live complete rows with PC < words. Each stage has 2^log_width
         /// and height factors covering live rows. Use log_width < 32 and zeroed
         /// sums of 2*LIMBS*words*stages slots. These sizes must fit u32.
-        fn bytecode_push(rows: DevicePtr<u8>, pc: DevicePtr<u32>, live: u32, words: u32, stages: u32, first: u32, end: u32, eq: DevicePtr<F>, log_width: u32, height: u32, sums: DevicePtrMut<u64>);
+        /// updates is null or 16-byte aligned with space for live pairs of u64 values.
+        fn bytecode_push(rows: DevicePtr<u8>, pc: DevicePtr<u32>, live: u32, words: u32, stages: u32, first: u32, end: u32, eq: DevicePtr<F>, log_width: u32, height: u32, sums: DevicePtrMut<u64>, updates: DevicePtrMut<u8>);
         /// Cover (stages+1)*words cells. Same PC and sums as bytecode_push.
         /// inputs has stages*(words+3) entries. data holds two entries per cell.
         fn bytecode_terms(pc: DevicePtr<u32>, live: u32, words: u32, stages: u32, sums: DevicePtr<u64>, inputs: DevicePtr<F>, first: u32, entry: u32, weight: F, data: DevicePtrMut<F>);

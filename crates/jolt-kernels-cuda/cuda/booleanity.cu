@@ -126,9 +126,10 @@ __device__ void pair_samples(const jolt::Selectors<F> &s, unsigned t, unsigned a
 }
 
 // Gruen recovers q(1) unless the linear equality factor vanishes there.
-template<bool NEED_ONE, class F>
+template<bool NEED_ONE, bool TILED, class F>
 __device__ void cycle(jolt::Selectors<F> selectors, const F *gamma, unsigned active,
-                      jolt::RoundEq<F> eq, F *partials) {
+                      jolt::RoundEq<F> eq, F *partials,
+                      typename jolt::Octet<F>::template Scratch<3> *tile = nullptr) {
     unsigned t = tid();
     F constant{}, leading{}, one{};
     jolt::Accumulator<F> q0{}, qinf{}, q1{};
@@ -144,9 +145,21 @@ __device__ void cycle(jolt::Selectors<F> selectors, const F *gamma, unsigned act
 #pragma unroll
         for (unsigned i = 0; i < 4; ++i) accumulate(col+i, lo[i], hi[i]);
     };
-    if (selectors.octets()) {
+    if constexpr (TILED) {
         jolt::Octet<F> octet(selectors);
-        octet.instructions(group);
+        auto &scratch = *tile;
+        octet.template instructions<2>(scratch.tile, [&](unsigned col, const F (&lo)[2], const F (&hi)[2]) {
+            accumulate(col, lo[0], hi[0]);
+            accumulate(col+1, lo[1], hi[1]);
+        });
+        F lanes[3] = {q0.reduce(), qinf.reduce(), NEED_ONE ? q1.reduce() : F{}};
+        octet.restore(scratch.totals, lanes);
+        constant = lanes[0];
+        leading = lanes[1];
+        one = lanes[2];
+        q0 = {};
+        qinf = {};
+        q1 = {};
         for (unsigned col = 32; col < selectors.chunks.columns(); ++col) {
             F lo, hi;
             octet.tail(col, lo, hi);
@@ -209,6 +222,18 @@ extern "C" __global__ void booleanity_squares__##suffix(                        
     const F *branches, const F *gamma, F *dst) {                                          \
     booleanity::squares(branches, gamma, dst);                                             \
 }                                                                                         \
+extern "C" __global__ void __launch_bounds__(256) booleanity_tile__##suffix(                \
+    const uint64_t *lookup, const uint32_t *pc, const uint32_t *mapped, uint32_t live,      \
+    uint32_t bytecode, uint32_t ram, const F *branches, F *dst, uint32_t pairs,             \
+    uint32_t width, uint32_t mode, const F *gamma, uint32_t active, uint32_t need_one,      \
+    const F *eq, uint32_t log_width, uint32_t inner, uint32_t outer, F *partials) {         \
+    __shared__ jolt::Octet<F>::Scratch<3> scratch;                                          \
+    const jolt::Selectors<F> s{{lookup,pc,mapped,live},{32,bytecode,ram,4},                 \
+                                branches,nullptr,dst,2*pairs,width,mode,F{}};               \
+    const jolt::RoundEq<F> w{eq + inner, eq + outer, log_width};                            \
+    if (need_one) booleanity::cycle<true,true>(s,gamma,active,w,partials,&scratch);         \
+    else booleanity::cycle<false,true>(s,gamma,active,w,partials,&scratch);                 \
+}                                                                                           \
 extern "C" __global__ void booleanity_cycle__##suffix(                                    \
     const uint64_t *lookup, const uint32_t *pc, const uint32_t *mapped, uint32_t live,    \
     uint32_t instruction, uint32_t bytecode, uint32_t ram, uint32_t bits,                 \
@@ -219,8 +244,8 @@ extern "C" __global__ void booleanity_cycle__##suffix(                          
                                        {instruction, bytecode, ram, bits},                \
                                        branches, src, dst, 2*pairs, width, mode, r};      \
     const jolt::RoundEq<F> weights{eq + inner, eq + outer, log_width};                    \
-    if (need_one) booleanity::cycle<true>(selectors, gamma, active, weights, partials);   \
-    else booleanity::cycle<false>(selectors, gamma, active, weights, partials);           \
+    if (need_one) booleanity::cycle<true,false>(selectors, gamma, active, weights, partials);   \
+    else booleanity::cycle<false,false>(selectors, gamma, active, weights, partials);           \
 }
 
 BOOLEANITY(jolt::Bn254Fr, bn254_fr)

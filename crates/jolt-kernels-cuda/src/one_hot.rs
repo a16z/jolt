@@ -1,5 +1,5 @@
 use jolt_cuda::{AbiType, Context, CudaError, Grid, Module, Stream, Violation};
-use jolt_field::{One, Zero};
+use jolt_field::Zero;
 use jolt_kernels::__device::LazyBind;
 
 use crate::abi::{OneHotKernels, SelectorMode};
@@ -12,11 +12,19 @@ pub(crate) type Kernels = OneHotKernels<Scalar>;
 pub(crate) const GATHER_PAIRS: usize = 32;
 const GATHER_ROWS: usize = 2 * GATHER_PAIRS;
 
-// All four dense selector sets can be live together. Allocate the largest
-// share to Booleanity, which covers the other three members' columns.
-pub(crate) const BOOLEANITY_BYTES: usize = 2048 << 20;
+// With 4-bit selectors on a 2^28 shard these budgets write Booleanity
+// at width 64 and instruction RA at width 32, including the bind target.
+pub(crate) const BOOLEANITY_BYTES: usize = if cfg!(feature = "akita") {
+    5 << 30
+} else {
+    2 << 30
+};
 pub(crate) const BYTECODE_BYTES: usize = 1536 << 20;
-pub(crate) const INSTRUCTION_BYTES: usize = 1536 << 20;
+pub(crate) const INSTRUCTION_BYTES: usize = if cfg!(feature = "akita") {
+    6 << 30
+} else {
+    1536 << 20
+};
 pub(crate) const RAM_BYTES: usize = 1024 << 20;
 
 #[expect(unsafe_code, reason = "typed kernel module")]
@@ -109,12 +117,12 @@ impl Layout {
     // A fused bind still needs ordinary branches.
     fn octets(self) -> bool {
         self.lookup_nibbles()
-            && (8..=128).contains(&self.width)
+            && (8..=64).contains(&self.width)
             && self.rows * self.width == self.local
     }
 
     fn branches(self) -> usize {
-        self.base() * if self.octets() { 8 } else { self.width }
+        self.base() * self.width
     }
 
     pub fn dense_fields(self) -> usize {
@@ -147,6 +155,24 @@ fn mismatch(from: usize, to: usize) -> CudaError {
     }
 }
 
+impl Step {
+    pub fn tiled(&self) -> bool {
+        self.mode == SelectorMode::OctetLazy as u32
+            || self.mode == SelectorMode::OctetMaterialize as u32
+    }
+
+    pub fn grid(&self, pairs: usize) -> Result<(u32, u32), CudaError> {
+        let pairs = dimension(pairs)?;
+        if self.tiled() {
+            let threads = 256;
+            let pairs_per_block = threads * 8 / (2 * self.width);
+            Ok((pairs.div_ceil(pairs_per_block), threads))
+        } else {
+            Ok((pairs.div_ceil(THREADS), THREADS))
+        }
+    }
+}
+
 impl Tables {
     pub fn can_tabulate_pairs(&self, fields: usize) -> bool {
         self.len == self.layout.local && self.layout.lookup_nibbles() && self.dst.len() >= fields
@@ -161,11 +187,7 @@ impl Tables {
         let bits: Vec<_> = tables.iter().copied().map(AbiType::to_device).collect();
         branches.copy_in(stream, 0, &bits)?;
         let fields = layout.shape.columns() * layout.rows;
-        let mut src = Buffer::alloc(stream, fields / 2)?;
-        if layout.octets() && layout.width > 8 {
-            // Before dense binding the spare holds the high branch weights.
-            src.copy_in(stream, 0, &[Scalar::one().to_device()])?;
-        }
+        let src = Buffer::alloc(stream, fields / 2)?;
         Ok(Self {
             branches,
             src,
@@ -207,17 +229,13 @@ impl Tables {
         } else {
             let octets = layout.octets() && width >= 8;
             if width > 1 {
-                let (table, n) = if octets && width > 8 {
-                    (&mut self.src, width / 16)
-                } else {
-                    (&mut self.branches, layout.base() * (width / 2))
-                };
+                let table = &mut self.branches;
+                let n = layout.base() * (width / 2);
                 if 2 * n > table.len() {
                     return Err(mismatch(table.len(), 2 * n));
                 }
                 let n = dimension(n)?;
-                // SAFETY: The initialized half doubles in stream order,
-                // starting at the uploaded branches or the single weight.
+                // SAFETY: The initialized half doubles in stream order.
                 unsafe {
                     kernels.one_hot_double.launch(
                         stream,

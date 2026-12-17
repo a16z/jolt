@@ -52,8 +52,6 @@ struct Selectors {
     unsigned len, width, mode;
     F r;
 
-    __device__ bool octets() const { return mode == octet_lazy || mode == octet_materialize; }
-
     __device__ bool grouped() const {
         return (mode == lazy || mode == materialize) && chunks.instruction * chunks.bits == 128;
     }
@@ -183,7 +181,7 @@ struct Selectors {
     }
 };
 
-// Sum at most 32 canonical residues before reducing once.
+// Sum at most 64 canonical residues before reducing once.
 template<class F>
 struct SelectorSum {
     detail::Wide<F::LIMBS + 2> limbs{};
@@ -207,97 +205,140 @@ struct LookupPair {
     }
 };
 
-// Keep eight low branch slots hot across all widths. A warp transposes
-// one octet per row into lane order, so every lane owns a complete pair
-// throughout the subsequent field arithmetic.
+// Each reader owns eight adjacent cycles. The arithmetic lanes instead own
+// adjacent pairs for a single selector group. XOR distributes the writes
+// across banks as we transpose the lookup indices.
+struct CycleLookupTile {
+    static constexpr unsigned block = 256;
+    static constexpr unsigned cycles = 8;
+    uint32_t index[4][block * cycles];
+
+    __device__ static unsigned position(unsigned pair, unsigned offset, unsigned pairs) {
+        return offset * pairs + (pair ^ ((offset / cycles) & (pairs - 1)));
+    }
+
+    __device__ void load(const HotRows &rows, unsigned threads, unsigned pairs) {
+        const unsigned pair = threadIdx.x / threads;
+        const unsigned start = (threadIdx.x % threads) * cycles;
+        const uint64_t first = (uint64_t(blockIdx.x) * block + threadIdx.x) * cycles;
+#pragma unroll
+        for (unsigned k = 0; k < cycles; ++k) {
+            const unsigned row = position(pair, start + k, pairs);
+            const auto *words = reinterpret_cast<const uint4 *>(rows.lookup);
+            const uint4 bits = first + k < rows.live ? words[first + k] : uint4{};
+            index[0][row] = bits.x;
+            index[1][row] = bits.y;
+            index[2][row] = bits.z;
+            index[3][row] = bits.w;
+        }
+        __syncthreads();
+    }
+
+    template<class F, unsigned N>
+    __device__ void values(const Selectors<F> &s, unsigned first, unsigned pair,
+                           unsigned pairs, unsigned side, F (&out)[N]) const {
+        SelectorSum<F> sums[N]{};
+        const unsigned start = side * s.width;
+        const unsigned part = 3 - first / 8;
+        const unsigned stride = 16 * s.chunks.columns();
+        for (unsigned offset = 0; offset < s.width; ++offset) {
+            const unsigned word = index[part][position(pair, start + offset, pairs)];
+#pragma unroll
+            for (unsigned k = 0; k < N; ++k) {
+                const unsigned col = first + k;
+                const unsigned hot = (word >> (28 - 4 * (col % 8))) & 15;
+                sums[k].add(s.branches[offset * stride + 16 * col + hot]);
+            }
+        }
+#pragma unroll
+        for (unsigned k = 0; k < N; ++k) out[k] = F::reduce_scalar(sums[k].limbs);
+    }
+};
+
 template<class F>
 struct Octet {
+    template<unsigned N>
+    union Scratch {
+        CycleLookupTile tile;
+        F totals[N][CycleLookupTile::block];
+    };
+
     const Selectors<F> &s;
-    unsigned pair;
+    unsigned threads, pairs, pair;
     bool owner;
 
     __device__ explicit Octet(const Selectors<F> &selectors)
-        : s(selectors), pair(blockIdx.x * blockDim.x + threadIdx.x),
-          owner(pair < s.len / 2) {}
+        : s(selectors), threads(2 * s.width / CycleLookupTile::cycles),
+          pairs(CycleLookupTile::block / threads),
+          pair(blockIdx.x * pairs + threadIdx.x / threads),
+          owner(pair < s.len / 2 && threadIdx.x % threads == 0) {}
 
-    __device__ void group(const F *table, unsigned col, unsigned row, F (&values)[4]) const {
-        __shared__ unsigned tiles[4][256];
-        unsigned *tile = tiles[threadIdx.x / 32];
-        const unsigned lane = threadIdx.x % 32, slot = lane % 8;
-        const unsigned first = row - 2*lane;
-        const unsigned shift = 112-col*4;
-#pragma unroll 1
-        for (unsigned base = 0; base < s.width; base += 8) {
-#pragma unroll
-            for (unsigned j = 0; j < 32; j += 4) {
-                const unsigned p = j + lane/8;
-                const unsigned t = (first + 2*p)*s.width + base + slot;
-                const uint64_t limb = t < s.rows.live ? s.rows.lookup[2ull*t + (shift >> 6)] : 0;
-                tile[32*slot + (p+4*slot)%32] = unsigned(limb >> (shift & 63));
-            }
-            __syncwarp();
-            unsigned digits[8];
-#pragma unroll
-            for (unsigned i = 0; i < 8; ++i)
-                digits[i] = tile[32*i + (lane + 4*i)%32];
-            __syncwarp();
-            const F scale = s.width > 8 ? s.src[base/8] : F{};
-#pragma unroll
-            for (unsigned j = 0; j < 4; ++j) {
-                SelectorSum<F> sum{};
-#pragma unroll
-                for (unsigned i = 0; i < 8; ++i)
-                    sum.add(table[64*i + 16*j + ((digits[i] >> (12-4*j)) & 15)]);
-                const F x = F::reduce_scalar(sum.limbs);
-                values[j] = s.width == 8 ? x : values[j] + scale*x;
-            }
-        }
-        if (s.mode == octet_materialize && owner) {
-#pragma unroll
-            for (unsigned j = 0; j < 4; ++j)
-                s.dst[uint64_t(col+j)*s.len + row] = values[j];
+    __device__ void keep(unsigned col, unsigned p, F lo, F hi) const {
+        if (s.mode == octet_materialize) {
+            F *dst = s.dst + uint64_t(col) * s.len + 2 * p;
+            dst[0] = lo;
+            dst[1] = hi;
         }
     }
 
-    template<class Consume>
-    __device__ void instructions(Consume consume) const {
-        __shared__ F table[8*4*16];
-        const unsigned stride = s.chunks.columns()*16;
-#pragma unroll 1
-        for (unsigned col = 0; col < 32; col += 4) {
-            __syncthreads();
-            for (unsigned k = threadIdx.x; k < 8*64; k += blockDim.x)
-                table[k] = s.branches[(k/64)*stride + col*16 + k%64];
-            __syncthreads();
-            F lo[4]{}, hi[4]{};
-            group(table, col, 2*pair, lo);
-            group(table, col, 2*pair+1, hi);
-            if (owner) consume(col, lo, hi);
+    template<unsigned N, class Consume>
+    __device__ void instructions(CycleLookupTile &tile, Consume consume) const {
+        tile.load(s.rows, threads, pairs);
+        const unsigned local = threadIdx.x % pairs;
+        const unsigned p = blockIdx.x * pairs + local;
+        if (p >= s.len / 2) return;
+        for (unsigned col = N * (threadIdx.x / pairs); col < 32; col += N * threads) {
+            F lo[N], hi[N];
+            tile.values(s, col, local, pairs, 0, lo);
+            tile.values(s, col, local, pairs, 1, hi);
+#pragma unroll
+            for (unsigned k = 0; k < N; ++k) keep(col+k, p, lo[k], hi[k]);
+            consume(col, lo, hi);
         }
     }
 
-    __device__ F address(unsigned col, unsigned row) const {
-        const unsigned stride = s.chunks.columns()*16;
-        F value{};
-#pragma unroll 1
-        for (unsigned base = 0; base < s.width; base += 8) {
-            SelectorSum<F> sum{};
+    __device__ F down(F x, unsigned offset) const {
+        F other;
 #pragma unroll
-            for (unsigned i = 0; i < 8; ++i) {
-                auto digit = s.rows.get(s.chunks, col, row*s.width+base+i);
-                if (digit.hot) sum.add(s.branches[i*stride + col*16 + digit.value]);
-            }
-            const F x = F::reduce_scalar(sum.limbs);
-            value = s.width == 8 ? x : value + s.src[base/8]*x;
+        for (unsigned i = 0; i < F::LIMBS; ++i)
+            other.w[i] = __shfl_down_sync(0xffffffffu, x.w[i], offset);
+        return other;
+    }
+
+    // Restore octet order for the remaining columns and equality weighting.
+    template<unsigned N>
+    __device__ void restore(F (&totals)[N][CycleLookupTile::block], F (&lanes)[N]) const {
+        __syncthreads();
+        const unsigned dst = (threadIdx.x % pairs) * threads + threadIdx.x / pairs;
+#pragma unroll
+        for (unsigned k = 0; k < N; ++k) totals[k][dst] = lanes[k];
+        __syncthreads();
+#pragma unroll
+        for (unsigned k = 0; k < N; ++k) {
+            F value = totals[k][threadIdx.x];
+            for (unsigned step = threads / 2; step > 0; step >>= 1)
+                value = value + down(value, step);
+            lanes[k] = owner ? value : F{};
         }
-        if (s.mode == octet_materialize && owner)
-            s.dst[uint64_t(col)*s.len + row] = value;
-        return value;
     }
 
     __device__ void tail(unsigned col, F &lo, F &hi) const {
-        lo = address(col, 2*pair);
-        hi = address(col, 2*pair+1);
+        const unsigned start = (threadIdx.x % threads) * CycleLookupTile::cycles;
+        const unsigned stride = s.chunks.columns() * 16;
+        SelectorSum<F> sum{};
+        if (pair < s.len / 2) {
+#pragma unroll
+            for (unsigned k = 0; k < CycleLookupTile::cycles; ++k) {
+                const auto digit = s.rows.get(s.chunks, col, 2 * pair * s.width + start + k);
+                if (digit.hot)
+                    sum.add(s.branches[((start + k) % s.width) * stride + 16 * col + digit.value]);
+            }
+        }
+        lo = F::reduce_scalar(sum.limbs);
+        for (unsigned step = threads / 4; step > 0; step >>= 1)
+            lo = lo + down(lo, step);
+        hi = down(lo, threads / 2);
+        if (owner) keep(col, pair, lo, hi);
     }
 };
 }

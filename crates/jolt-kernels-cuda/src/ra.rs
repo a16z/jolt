@@ -389,7 +389,7 @@ impl VirtualWorker {
                 let scratch = &mut state.scratch;
                 let eq = scratch.next(pairs, bind.is_some())?;
                 let step = tables.step(shared, stream, pairs, bind)?;
-                let blocks = dimension(pairs)?.div_ceil(THREADS);
+                let (blocks, threads) = step.grid(pairs)?;
                 const CORNERS: usize = 16 * 256;
                 let mode = if tables.can_tabulate_pairs(CORNERS) {
                     // SAFETY: The unbound 32 tables have 16 entries each.
@@ -409,11 +409,31 @@ impl VirtualWorker {
                 // SAFETY: Start checks column counts against the selected
                 // source. Tables::step enforces the branch width and disjoint
                 // dense buffers, RoundScratch the weight and partial lengths.
+                // Tiled reads start at the 16-byte aligned lookup allocation base.
                 unsafe {
                     match rows {
+                        VirtualRows::Instruction(lookup) if step.tiled() => {
+                            self.kernels.instruction_tile.launch(
+                                stream,
+                                Grid::new(blocks, threads),
+                                &lookup.bits,
+                                dimension(lookup.len())?,
+                                state.active_groups,
+                                &tables.branches,
+                                &mut tables.dst,
+                                dimension(2 * pairs)?,
+                                step.width,
+                                mode,
+                                &scratch.weights,
+                                eq.inner,
+                                eq.outer,
+                                eq.log_width,
+                                &mut scratch.partials,
+                            )?
+                        }
                         VirtualRows::Instruction(lookup) => self.kernels.instruction_ra.launch(
                             stream,
-                            Grid::new(blocks, THREADS),
+                            Grid::new(blocks, threads),
                             &lookup.bits,
                             dimension(lookup.len())?,
                             dimension(state.shape.instruction)?,
@@ -434,7 +454,7 @@ impl VirtualWorker {
                         )?,
                         VirtualRows::Ram(hot) => self.kernels.ram_virtual.launch(
                             stream,
-                            Grid::new(blocks, THREADS),
+                            Grid::new(blocks, threads),
                             &hot.ram,
                             dimension(hot.len())?,
                             dimension(state.shape.ram)?,
