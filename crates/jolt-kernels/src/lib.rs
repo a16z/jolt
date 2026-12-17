@@ -95,6 +95,7 @@ pub mod __device {
     pub use crate::optimized::lazy_ra::LazyBind;
     pub use crate::optimized::precommitted_reduction::InitialValue;
     pub use crate::optimized::prefix_product::SpartanRound;
+    pub use crate::optimized::ra_scanner::{RaScanner, RaStep};
     pub use crate::optimized::ram_output_check::{RamOutputColumns, RamOutputScanner};
     pub use crate::optimized::ram_ra_claim_reduction::{ram_ra_prefix_vars, RamRaScanner};
     pub use crate::optimized::ram_raf_evaluation::RamRafScanner;
