@@ -6,6 +6,9 @@ struct RamWord {
     uint32_t word;
     bool mapped;
     bool invalid;
+
+    // Callers admit at most 31 address bits, leaving bit zero for presence.
+    __device__ uint32_t packed() const { return (word << 1) | mapped; }
 };
 
 // RemappedRamAddress drops zero and below-base addresses. A mapped address

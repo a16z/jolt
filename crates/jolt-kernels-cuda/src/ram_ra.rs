@@ -15,6 +15,7 @@ use jolt_witness::JoltWitnessPlane;
 use crate::abi::ClaimReductionKernels;
 use crate::prefix::{dimension, q_partials, MIN_CYCLES, THREADS};
 use crate::ram::address_eq_fields;
+use crate::ram_rw::RamWorker;
 use crate::resident::{ResidentTrace, Runtime};
 use crate::rounds::{download, round_error, upload, Buffer};
 use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
@@ -127,7 +128,7 @@ impl RamRaScanner<Scalar> for CudaRaScanner {
         });
         let mut q = std::array::from_fn(|_| vec![Scalar::zero(); width]);
         for shard in self.trace.ram_ra(requests).map_err(device_error)? {
-            if shard.len() != COLUMNS * width {
+            if shard.len() != TERMS * width && shard.len() != COLUMNS * width {
                 return Err(KernelError::InvariantViolation {
                     reason: "wrong RAM RA partial length",
                 });
@@ -186,6 +187,7 @@ impl RaWorker {
         id: u64,
         rows: &DeviceBuffer<u8>,
         kernels: &ClaimReductionKernels<Scalar>,
+        ram: &mut RamWorker,
         request: RaRequest,
     ) -> Result<Vec<Scalar>, CudaError> {
         let stream = context.stream(Lane::Compute);
@@ -214,14 +216,21 @@ impl RaWorker {
                 }
                 let log_addr = addr_width.ilog2();
                 let weights = upload(stream, &weights)?;
-                let mut mapped = DeviceBuffer::alloc(stream, live)?;
+                let map = ram.take_mapped(id, lowest, words, live)?;
+                let cached = map.is_some();
+                let lanes = if cached { TERMS } else { COLUMNS };
+                let mut mapped = match map {
+                    Some(map) => map,
+                    None => DeviceBuffer::alloc(stream, live)?,
+                };
                 let partials = q_partials(width, high);
                 let tiles = partials / width;
-                let mut out = Buffer::alloc(stream, COLUMNS * partials)?;
-                let columns = dimension(COLUMNS * width)?;
-                // SAFETY: the tiles partition the high axis, each thread owns
-                // one low index and four partials. live bounds every row read
-                // and map write. The second launch reduces columns in place.
+                let mut out = Buffer::alloc(stream, lanes * partials)?;
+                let columns = dimension(lanes * width)?;
+                // SAFETY: each thread owns one low index in one tile. A cached
+                // map has the same validated domain and row count. Otherwise
+                // live bounds all trace reads and writes of packed entries.
+                // The extra lane records invalid addresses only on a cold scan.
                 unsafe {
                     kernels.ram_ra_q.launch(
                         stream,
@@ -235,6 +244,7 @@ impl RaWorker {
                         width.ilog2(),
                         dimension(tiles)?,
                         dimension(high / tiles)?,
+                        u32::from(cached),
                         &mut mapped,
                         &mut out,
                     )?;
