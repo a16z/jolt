@@ -753,6 +753,7 @@ impl AkitaScheme {
             one_hot_cpu_backend,
             schedule_artifacts: params.schedule_artifacts,
             verifier: verifier.clone(),
+            resident_ntt_caches: false,
         };
         Ok((prover, verifier))
     }

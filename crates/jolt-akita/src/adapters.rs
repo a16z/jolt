@@ -1,6 +1,5 @@
 #[cfg(all(feature = "metal", target_os = "macos"))]
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::{collections::BTreeMap, sync::Arc, sync::OnceLock};
 
@@ -143,9 +142,8 @@ pub struct AkitaProverSetup {
     pub(crate) one_hot_cpu_backend: Option<Arc<AkitaBackend>>,
     pub(crate) schedule_artifacts: Arc<AkitaScheduleArtifacts>,
     pub(crate) verifier: AkitaVerifierSetup,
+    pub(crate) resident_ntt_caches: bool,
 }
-
-static RESIDENT_NTT_CACHES: AtomicBool = AtomicBool::new(false);
 
 const WARM_NTT_RING_DIMENSIONS: [usize; 3] = [64, 128, 512];
 const WARM_NTT_64_ELEMENTS: usize = 1 << 16;
@@ -353,8 +351,9 @@ impl AkitaProverSetup {
     }
 
     /// Builds the shared-matrix transforms and Metal digit mat-vec device
-    /// prefixes ahead of proving and keeps them resident for the process.
-    pub fn with_resident_ntt_caches(self) -> Self {
+    /// prefixes ahead of proving. Commitments and openings with this setup,
+    /// or a clone of it, keep them instead of trimming them.
+    pub fn with_resident_ntt_caches(mut self) -> Self {
         #[cfg(all(feature = "metal", target_os = "macos"))]
         let retained = self.one_hot_cpu_backend.as_deref().and_then(|backend| {
             let previous = LAST_PUBLIC_MATRIX
@@ -469,7 +468,7 @@ impl AkitaProverSetup {
                 Err(error) => tracing::debug!(%error, "resident matrix holder skipped"),
             }
         }
-        RESIDENT_NTT_CACHES.store(true, Ordering::Relaxed);
+        self.resident_ntt_caches = true;
         self
     }
 
@@ -491,20 +490,17 @@ impl AkitaProverSetup {
         }
     }
 
-    /// Releases transformed setup slots after the trace commitment. Later
-    /// opening work rebuilds the slots on first use.
+    /// Releases transformed setup slots after the trace commitment, unless
+    /// [`Self::with_resident_ntt_caches`] prepared this setup to keep them.
+    /// Later opening work rebuilds released slots on first use.
     pub fn release_post_commit_ntt_residency(&self) -> Result<(), OpeningsError> {
-        if Self::holds_ntt_caches() {
+        if self.resident_ntt_caches {
             return Ok(());
         }
         for backend in self.cpu_backends() {
             let _ = backend.trim_caches().map_err(invalid_setup)?;
         }
         Ok(())
-    }
-
-    pub(crate) fn holds_ntt_caches() -> bool {
-        RESIDENT_NTT_CACHES.load(Ordering::Relaxed)
     }
 
     fn cpu_backends(&self) -> impl Iterator<Item = &AkitaBackend> {

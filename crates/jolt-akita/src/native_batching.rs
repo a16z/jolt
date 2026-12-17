@@ -78,7 +78,9 @@ fn prove_one_hot_opening<'a>(
             session,
             BasisMode::Lagrange,
         ))?;
-        let _ = backend.trim_caches()?;
+        if !setup.resident_ntt_caches {
+            let _ = backend.trim_caches()?;
+        }
         Ok::<_, AkitaError>(proof)
     })
     .map_err(prove_failed)
@@ -205,7 +207,7 @@ impl AkitaNativeBatching {
         .map_err(prove_failed)?;
         #[cfg(all(feature = "metal", target_os = "macos"))]
         setup.retain_proving_transforms();
-        if !AkitaProverSetup::holds_ntt_caches() {
+        if !setup.resident_ntt_caches {
             let _ = with_backend_pool(|| backend.trim_caches()).map_err(prove_failed)?;
         }
         Ok(AkitaBatchProof::new(selection, Vec::new()))
@@ -374,7 +376,9 @@ impl BatchOpeningScheme for AkitaNativeBatching {
                         &session,
                         BasisMode::Lagrange,
                     )?;
-                    let _ = backend.trim_caches()?;
+                    if !setup.resident_ntt_caches {
+                        let _ = backend.trim_caches()?;
+                    }
                     Ok::<_, AkitaError>(proof)
                 })
                 .map_err(prove_failed)?;
