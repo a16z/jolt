@@ -14,8 +14,10 @@ struct Row {
     jolt::Operands op;
     bool branch, noop, next_noop;
 
+    // CUDA 12.8 ptxas for sm_120 corrupts the high limb of the first
+    // BN254 left factor when both uniskip nodes are inlined together.
     template<class F>
-    __device__ void factors(const F *w, F &left, F &right) const {
+    __device__ __noinline__ void factors(const F *w, F &left, F &right) const {
         jolt::SmallScalarAccumulator<F> a{}, b{};
         a.add_product(w[0], op.left_input);
         a.add_product(w[1], op.lookup_output);
@@ -41,12 +43,38 @@ __device__ void uniskip(const uint8_t *bytes, uint64_t live, bool next_noop, uns
                         const F *weights, const F *eq, unsigned width, F *out) {
     const uint64_t t = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     Row row = extract(bytes, live, next_noop, t);
-    F w = t < cycles ? eq[t % width] * eq[width + t / width] : F{};
+    const bool shared_outer = width % blockDim.x == 0;
+    F w = t < cycles ? eq[t % width] : F{};
+    if (t < cycles && !shared_outer) w = w * eq[width + t / width];
+    using Partial = decltype(jolt::Accumulator<F>::sum);
+    __shared__ Partial partials[32][2];
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
         F left, right;
         row.factors(weights + 5*i, left, right);
-        jolt::partial(w * left * right, i, out);
+        // One product per lane fits the wide accumulator through the
+        // whole block. Reduce once, before applying the common outer factor.
+        jolt::Accumulator<F> acc{};
+        acc.add_product(left, w * right);
+#pragma unroll
+        for (int step = 16; step > 0; step /= 2) {
+            Partial peer;
+#pragma unroll
+            for (int j = 0; j < 2*F::LIMBS + 1; ++j)
+                peer.w[j] = __shfl_down_sync(0xffffffffu, acc.sum.w[j], step);
+            acc.sum.merge(peer);
+        }
+        if (threadIdx.x % 32 == 0) partials[threadIdx.x/32][i] = acc.sum;
+    }
+    __syncthreads();
+    const unsigned node = threadIdx.x;
+    if (node < 2) {
+        Partial total = partials[0][node];
+        for (unsigned warp = 1; warp < blockDim.x/32; ++warp)
+            total.merge(partials[warp][node]);
+        F value = F::reduce_products(total);
+        if (shared_outer && t < cycles) value = value * eq[width + t/width];
+        out[uint64_t(node)*gridDim.x + blockIdx.x] = value;
     }
 }
 

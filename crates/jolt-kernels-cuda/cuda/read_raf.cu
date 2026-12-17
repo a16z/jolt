@@ -300,8 +300,9 @@ struct Pair {
     }
 };
 
+// Without inlining, nvcc 12.8 generates an invalid RoundEq pointer load on SM120.
 template<class F>
-__device__ void cycle9(Source<F> source,unsigned width,F r,F *bound,jolt::RoundEq<F> eq,F *partials) {
+__device__ __forceinline__ void cycle9(Source<F> source,unsigned width,F r,F *bound,jolt::RoundEq<F> eq,F *partials) {
     const unsigned t=tid();
     F q[9]{},leading{};
     if (2ull*width*t<source.live) {
