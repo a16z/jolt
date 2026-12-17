@@ -325,6 +325,15 @@ fn gathered_9_factor_suffix_simd_zero_and_coop_transitions_match_oracle() -> Res
         for seq in &mut variants {
             assert_eq!(seq.message(&e_in0, &e_out0)?, m0);
         }
+        for seq in std::iter::once(&full).chain(&variants) {
+            assert!(matches!(
+                seq.read_current_factor_tables(&mut vec![
+                    vec![AkitaField::zero(); cycles];
+                    GATHER_FACTORS
+                ]),
+                Err(MetalError::InvalidProductSequenceTableLength { .. })
+            ));
+        }
         let mut elems = cycles;
         for round in 0..5 {
             let r = -AkitaField::from_u64((round * 101 + 43) as u64);
