@@ -63,9 +63,6 @@ pub(crate) struct BooleanityRowsFill {
     len: usize,
 }
 
-// SAFETY: the Metal buffer is retained and thread-safe, and this handle is its sole writer.
-unsafe impl Send for BooleanityRowsFill {}
-
 impl BooleanityRowsFill {
     pub(crate) fn fill<E>(self, fill: impl FnOnce(&mut [u64]) -> Result<(), E>) -> Result<(), E> {
         // SAFETY: the shared buffer holds `BOOLEANITY_SOURCE_WORDS * len` u64 words;

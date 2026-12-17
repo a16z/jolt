@@ -137,10 +137,6 @@ pub(crate) struct BytecodeMultiPointInFlight {
     covered: Range<usize>,
 }
 
-// SAFETY: moved across threads once; `command_buffer` drops first and waits for completion
-// before any referenced buffer is released, and `status`/`output` are read only after waiting.
-unsafe impl Send for BytecodeMultiPointInFlight {}
-
 pub(crate) enum BytecodeMultiPointFinish {
     Ready(BytecodeMultiPointOutput),
     ExceededCapacity { largest_pc: usize },

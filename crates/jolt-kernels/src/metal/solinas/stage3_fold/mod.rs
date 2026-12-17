@@ -587,11 +587,6 @@ pub(crate) struct PreparedStage3EarlyFolds {
     dispatch: Option<EarlyFoldDispatch>,
 }
 
-// SAFETY: `PreparedStage3EarlyFolds` exclusively owns freshly allocated shared
-// Metal buffers and compiled pipelines, safe to transfer across threads before
-// encoding onto the command queue.
-unsafe impl Send for PreparedStage3EarlyFolds {}
-
 impl PreparedStage3EarlyFolds {
     pub(crate) fn submit(self) -> Result<PendingStage3EarlyFolds, MetalError> {
         let _span = tracing::info_span!("MetalStage3::submit_early_folds").entered();
@@ -671,11 +666,6 @@ pub(crate) struct PendingStage3EarlyFolds {
     width: usize,
     physical_rows: usize,
 }
-
-// SAFETY: `PendingStage3EarlyFolds` exclusively owns its Metal command buffer
-// and freshly allocated shared buffers; Metal command buffers and buffers are
-// safe to move across threads and synchronize via `wait_until_completed`.
-unsafe impl Send for PendingStage3EarlyFolds {}
 
 impl Drop for PendingStage3EarlyFolds {
     fn drop(&mut self) {
