@@ -161,7 +161,7 @@ fn brute_force_cycle_claim(
     total
 }
 
-fn address_parity(log_t: usize, log_k_chunk: u8) {
+fn address_parity(log_t: usize, log_k_chunk: u8, gamma: u64) {
     with_booleanity_backend(log_t, log_k_chunk, |backend, dimensions| {
         let relation = BooleanityAddressPhase::<Fr>::new(
             dimensions,
@@ -172,7 +172,7 @@ fn address_parity(log_t: usize, log_k_chunk: u8) {
         let points = Default::default();
         let challenges = BooleanityAddressPhaseChallenges {
             reference_address: point(700, dimensions.log_k_chunk),
-            gamma: Fr::from_u64(31),
+            gamma: Fr::from_u64(gamma),
         };
         let reference = ReferenceBackend
             .prepare(
@@ -214,17 +214,19 @@ fn address_parity(log_t: usize, log_k_chunk: u8) {
 
 #[test]
 fn address_kernel_matches_reference() {
-    address_parity(2, 4);
+    for gamma in [0, 1, 31] {
+        address_parity(2, 4, gamma);
+    }
 }
 
 #[test]
 fn address_kernel_matches_reference_single_cycle_round() {
-    address_parity(1, 4);
+    address_parity(1, 4, 31);
 }
 
 #[test]
 fn address_kernel_matches_reference_wide_chunk() {
-    address_parity(2, 8);
+    address_parity(2, 8, 31);
 }
 
 fn cycle_parity(log_t: usize, log_k_chunk: u8, carried_indices: bool) {

@@ -61,11 +61,11 @@ fn conformance<F: CudaField>(edges: &[F], mut cases: Vec<(F, F, u64)>, largest: 
         &cases.iter().map(|v| v.1.to_device()).collect::<Vec<_>>(),
     );
     let scalars = upload(stream, &cases.iter().map(|v| v.2).collect::<Vec<_>>());
-    let mut out = DeviceBuffer::alloc(stream, 11 * n).unwrap();
+    let mut out = DeviceBuffer::alloc(stream, 12 * n).unwrap();
     let _ = u32::try_from(out.len()).unwrap();
     let grid = Grid::new(u32::try_from(n / BLOCK).unwrap(), BLOCK as u32);
     // SAFETY: three complete warps per block. Each of n threads has an
-    // element in every input and eleven exclusive outputs with u32 indices.
+    // element in every input and twelve exclusive outputs with u32 indices.
     unsafe {
         kernels
             .operations
@@ -74,6 +74,10 @@ fn conformance<F: CudaField>(edges: &[F], mut cases: Vec<(F, F, u64)>, largest: 
     .unwrap();
     let results = download::<F>(stream, &out);
     for (block, values) in cases.as_chunks::<BLOCK>().0.iter().enumerate() {
+        let mut grouped = [0u64; 2];
+        for (i, &(_, _, s)) in values.iter().enumerate() {
+            grouped[i % 2] += s & u64::from(u32::MAX);
+        }
         let block_sum = values.iter().map(|v| v.0).sum::<F>();
         for (warp, lanes) in values.as_chunks::<32>().0.iter().enumerate() {
             let warp_sum = lanes.iter().map(|v| v.0).sum::<F>();
@@ -91,9 +95,10 @@ fn conformance<F: CudaField>(edges: &[F], mut cases: Vec<(F, F, u64)>, largest: 
                     x * y + y.square() + x.square(),
                     warp_sum,
                     block_sum,
+                    F::from_u64(grouped[i % 2]),
                 ];
                 assert_eq!(
-                    &results[11 * i..11 * i + 11],
+                    &results[12 * i..12 * i + 12],
                     &expected,
                     "case {i}: {x}, {y}, {s}"
                 );

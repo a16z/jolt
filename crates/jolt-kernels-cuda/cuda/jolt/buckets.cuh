@@ -1,5 +1,5 @@
 #pragma once
-#include <jolt/field/limbs.cuh>
+#include <jolt/warp.cuh>
 
 namespace jolt {
 // Each bucket holds one u64 sum per 32-bit half-limb. Up to 2^32
@@ -12,6 +12,17 @@ __device__ void bucket_add(uint64_t *first, F value, uint64_t stride = 1) {
         atomicAdd(slots + 2*i*stride, uint32_t(value.w[i]));
         atomicAdd(slots + (2*i+1)*stride, value.w[i] >> 32);
     }
+}
+
+template<class F>
+__device__ void bucket_add_grouped(uint64_t *first, F value, uint64_t stride = 1) {
+    uint32_t halves[2 * F::LIMBS];
+#pragma unroll
+    for (int i = 0; i < F::LIMBS; ++i) {
+        halves[2*i] = uint32_t(value.w[i]);
+        halves[2*i+1] = value.w[i] >> 32;
+    }
+    warp_add(first, halves, stride);
 }
 
 template<class F>

@@ -29,9 +29,11 @@ impl Lookup {
     }
 
     pub fn bytes(live: usize) -> usize {
-        live * (2 * size_of::<u64>() + size_of::<u32>() + 1)
-            + 2 * size_of::<u64>()
-            + Self::tag_count()
+        Self::bytes_without_pc(live) + live * size_of::<u32>()
+    }
+
+    pub fn bytes_without_pc(live: usize) -> usize {
+        live * (2 * size_of::<u64>() + 1) + 2 * size_of::<u64>() + Self::tag_count()
     }
 
     fn tag_count() -> usize {
