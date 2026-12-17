@@ -54,7 +54,6 @@ fn register_rows(len: usize) -> Vec<JoltTraceRow> {
                 return JoltTraceRow::default();
             }
             let dst = if t % 3 == 1 { 127 } else { t % 11 };
-            // Four workers get a partial shard and an empty shard.
             let first = if t >= 128 {
                 t % 128
             } else if t % 2 == 1 {
