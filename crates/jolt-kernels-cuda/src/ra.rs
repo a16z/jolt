@@ -238,11 +238,25 @@ impl VirtualWorker {
                 scales,
                 active_groups,
             } => {
-                let pairs = layout.local / 2;
+                let shape = layout.shape();
+                let cols = shape.columns();
+                if shape.instruction != cols
+                    || !cols.is_multiple_of(QUARTIC)
+                    || shape.bits * cols != 128
+                {
+                    return Err(CudaError::Contract {
+                        operation: "RA virtualization columns",
+                        violation: Violation::LengthMismatch {
+                            from: cols,
+                            to: 128 / shape.bits,
+                        },
+                    });
+                }
+                let pairs = layout.local() / 2;
                 let state = State {
                     tables: Tables::new(stream, layout, &scales)?,
                     scratch: RoundScratch::with_terms(stream, plan, pairs, pairs, QUARTIC + 1)?,
-                    shape: layout.shape,
+                    shape,
                     active_groups: dimension(active_groups)?,
                 };
                 let _ = self.states.insert(id, state);
@@ -258,7 +272,7 @@ impl VirtualWorker {
                 let eq = scratch.next(pairs, bind.is_some())?;
                 let step = tables.step(shared, stream, pairs, bind)?;
                 let blocks = dimension(pairs)?.div_ceil(THREADS);
-                // SAFETY: admission pins four columns per instruction group.
+                // SAFETY: Start checks four columns per instruction group.
                 // Tables::step checks the branch width and disjoint dense
                 // buffers for this length. RoundScratch checks the weight
                 // offsets and has capacity for the largest pair grid.
