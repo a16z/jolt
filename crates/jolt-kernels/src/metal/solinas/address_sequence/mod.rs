@@ -466,12 +466,13 @@ impl SolinasMetal {
         row_of: impl Fn(u32) -> Result<(u128, u8, usize), MetalError> + Sync,
     ) -> Result<AddressPhasePlanes, MetalError> {
         let invariant_mask = table_invariant_ge64_mask();
+        let slot_counts: Vec<[u32; ADDRESS_PHASE_SUB_SEGMENTS]> =
+            blocks.iter().map(|block| *block_counts(block)).collect();
         let mut totals = [0usize; ADDRESS_PHASE_SUB_SEGMENTS];
         let mut block_starts = Vec::with_capacity(blocks.len());
         let mut rows = 0usize;
-        for block in blocks {
+        for counts in &slot_counts {
             block_starts.push(rows);
-            let counts = block_counts(block);
             let mut block_len = 0usize;
             for (total, &count) in totals.iter_mut().zip(counts) {
                 let count = count as usize;
@@ -510,10 +511,10 @@ impl SolinasMetal {
         });
         let mut running = starts;
         let mut block_ranges = Vec::with_capacity(blocks.len());
-        for block in blocks {
+        for counts in &slot_counts {
             let mut offsets = [0u32; ADDRESS_PHASE_SUB_SEGMENTS];
             let mut limits = [0u32; ADDRESS_PHASE_SUB_SEGMENTS];
-            for (slot, &count) in block_counts(block).iter().enumerate() {
+            for (slot, &count) in counts.iter().enumerate() {
                 let start =
                     u32::try_from(running[slot]).map_err(|_| MetalError::InputTooLong(rows))?;
                 running[slot] += count as usize;
@@ -568,9 +569,12 @@ impl SolinasMetal {
                     let position = offsets[slot] as usize;
                     offsets[slot] += 1;
                     let cycle = block_start + local_idx;
-                    // SAFETY: `offsets..limits` partition `0..rows` across
-                    // blocks and `block_start..block_start + expected_len`
-                    // partition `0..rows`, with both bounds checked above.
+                    // SAFETY: `block_starts` and every block's `offsets..limits`
+                    // come from the single `slot_counts` copy, so the ranges
+                    // partition `0..rows` across blocks whatever `block_counts`
+                    // returns. The checks above keep `position` inside this
+                    // block's slot range and `cycle` inside
+                    // `block_start..block_start + expected_len`.
                     unsafe {
                         let planes = lookups_address as *mut u32;
                         let base = ((position >> 5) << 7) | (position & 31);
