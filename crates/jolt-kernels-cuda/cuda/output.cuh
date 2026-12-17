@@ -3,9 +3,7 @@
 #include <jolt/field/bn254_fr.cuh>
 #include <jolt/field/fp128.cuh>
 
-extern "C" __global__ void output_tables__bn254_fr(jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr const*, uint32_t, uint32_t, jolt::Bn254Fr*);
-extern "C" __global__ void output_round__bn254_fr(jolt::Bn254Fr const*, uint32_t, uint32_t, jolt::Bn254Fr, jolt::Bn254Fr*, jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr*);
-extern "C" __global__ void output_reduce__bn254_fr(jolt::Bn254Fr const*, uint32_t, jolt::Bn254Fr*);
-extern "C" __global__ void output_tables__fp128(jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, jolt::Fp128 const*, uint32_t, uint32_t, jolt::Fp128*);
-extern "C" __global__ void output_round__fp128(jolt::Fp128 const*, uint32_t, uint32_t, jolt::Fp128, jolt::Fp128*, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, jolt::Fp128*);
-extern "C" __global__ void output_reduce__fp128(jolt::Fp128 const*, uint32_t, jolt::Fp128*);
+extern "C" __global__ void output_project__bn254_fr(jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr const*, uint32_t, uint32_t, jolt::Bn254Fr*, jolt::Bn254Fr*);
+extern "C" __global__ void output_fold__bn254_fr(jolt::Bn254Fr const*, uint32_t, jolt::Bn254Fr*);
+extern "C" __global__ void output_project__fp128(jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, jolt::Fp128 const*, uint32_t, uint32_t, jolt::Fp128*, jolt::Fp128*);
+extern "C" __global__ void output_fold__fp128(jolt::Fp128 const*, uint32_t, jolt::Fp128*);

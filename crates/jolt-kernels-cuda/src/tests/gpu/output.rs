@@ -73,10 +73,20 @@ fn output_rounds_and_opening_match_reference_without_trace_upload() {
     };
     let claims = RamOutputCheckInputClaims::<Scalar>::default();
     let points = RamOutputCheckInputClaims::<Vec<Scalar>>::default();
-    for (phase1, phase2) in [(log_t, log_k), (log_t - 1, 1)] {
+    // The nonzero DRAM words at 8 and 520 sit in opposite partial
+    // rows of the 9..519 mask when the low address width is 128.
+    for (phase1, phase2, start, end) in [
+        (log_t, log_k, 0, 4),
+        (log_t - 1, 1, 9, 519),
+        (log_t, log_k, 128, 512),
+        (log_t, log_k, 0, 0),
+    ] {
+        let mut public_memory = public_memory.clone();
+        public_memory.io_mask_start = start;
+        public_memory.io_mask_end = end;
         let relation = RamOutputCheck::<Scalar>::new(
             ReadWriteDimensions::new(log_t, log_k, phase1, phase2),
-            public_memory.clone(),
+            public_memory,
         );
         let inputs = || ProverInputs {
             relation: &relation,
