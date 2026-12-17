@@ -55,7 +55,7 @@ to select Full or Committed. Example `--committed-bytecode` flags take no value.
 Retired serialized identifier slots use uninhabited payloads to preserve live
 tags while rejecting old identifiers. Current preprocessing digest domains are listed below.
 
-- Ordinary Dory uses `jolt/program-preprocessing/dory-whole-bytecode/v4`.
+- Ordinary Dory uses `jolt/program-preprocessing/dory-whole-bytecode/v4`. Dory over BLS12-381 hashes its commitment scheme's instance tag, `/bls12-381`, after that domain; the tag is empty for every other scheme.
 - Field-inline Dory uses `jolt/program-preprocessing/dory-whole-bytecode/field-inline/v4`.
 - Ordinary Akita uses `jolt/program-preprocessing/akita-whole-bytecode/v3`.
 - Akita field-inline uses `jolt/program-preprocessing/akita-whole-bytecode/field-inline/v3` for both views. Full programs have tag 0 and committed programs have tag 2.
