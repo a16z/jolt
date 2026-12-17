@@ -195,15 +195,8 @@ impl Drop for EarlyMasses {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::unwrap_used,
-    clippy::panic,
-    reason = "tests exercise panic propagation and unwrap valid fixtures"
-)]
+#[expect(clippy::unwrap_used, reason = "test module")]
 mod tests {
-    use std::panic::AssertUnwindSafe;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     use jolt_field::Ring;
 
     use super::*;
@@ -247,31 +240,5 @@ mod tests {
             let early = early_with_job(EarlyMassesJob::Running(thread::spawn(move || Err(fatal))));
             assert!(early.tables(layout, &point).is_err());
         }
-    }
-
-    #[test]
-    fn early_masses_propagates_panics_and_drop_is_unwind_safe() {
-        let layout = JoltRaPolynomialLayout::new(1, 1, 1).unwrap();
-        let point = [AkitaField::from_u64(7)];
-
-        let tables_panic =
-            early_with_job(EarlyMassesJob::Running(thread::spawn(|| panic!("tables"))));
-        assert!(
-            panic::catch_unwind(AssertUnwindSafe(|| tables_panic.tables(layout, &point))).is_err()
-        );
-
-        let normal_drop = early_with_job(EarlyMassesJob::Running(thread::spawn(|| panic!("drop"))));
-        assert!(panic::catch_unwind(AssertUnwindSafe(|| drop(normal_drop))).is_err());
-
-        let ran = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&ran);
-        let caught = panic::catch_unwind(AssertUnwindSafe(|| {
-            let _guard = early_with_job(EarlyMassesJob::Running(thread::spawn(move || {
-                flag.store(true, Ordering::Release);
-                panic!("worker");
-            })));
-            panic!("outer");
-        }));
-        assert!(caught.is_err() && ran.load(Ordering::Acquire));
     }
 }

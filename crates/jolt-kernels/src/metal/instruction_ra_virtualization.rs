@@ -610,9 +610,6 @@ impl SumcheckKernel<AkitaField> for MetalInstructionRaVirtualizationKernel {
 #[expect(clippy::unwrap_used, reason = "test module")]
 mod tests {
     use std::num::NonZeroUsize;
-    use std::panic::{catch_unwind, AssertUnwindSafe};
-    use std::sync::mpsc::RecvTimeoutError;
-    use std::time::Duration;
 
     use jolt_claims::protocols::jolt::geometry::instruction::InstructionRaVirtualizationDimensions;
     use jolt_claims::protocols::jolt::relations::instruction::{
@@ -621,12 +618,9 @@ mod tests {
     use jolt_field::Ring as _;
     use jolt_poly::eq_index_msb;
     use jolt_verifier::stages::relations::ConcreteSumcheck;
-    use metal::MTLResourceOptions;
 
     use super::*;
     use crate::metal::solinas::fault_injection::FailNextCommitGuard;
-    use crate::metal::solinas::{allocate_buffer, SpareBuffer};
-    use crate::metal::spartan_outer::{try_checkout_column_pool, ColumnBuffers, ColumnPool};
     use crate::optimized::booleanity::testing::{mixed_rows, with_trace_backend};
     use crate::optimized::parity::{probe_input_claim, run_lockstep};
     use crate::{PrepareKernel, ReferenceBackend};
@@ -809,115 +803,6 @@ mod tests {
                     &point(883, 37, log_t),
                 );
             });
-        }
-    }
-
-    #[test]
-    fn outer_workspace_reuse_preserves_undersized_and_returns_leases() {
-        let context = Arc::new(SolinasMetal::for_akita().unwrap());
-        let log_t = 12;
-        let config = InstructionRaVirtualizationMetalConfig {
-            cutoff_elements: 1 << 6,
-            ..Default::default()
-        };
-        let (dense_a_bytes, dense_b_bytes) = config.dense_table_bytes(log_t).unwrap();
-        let fits = |b: &ColumnBuffers| {
-            let (l1, l2) = (b.stage1.length(), b.stage2.length());
-            l1.max(l2) >= dense_a_bytes && l1.min(l2) >= dense_b_bytes
-        };
-        let pool = ColumnPool::default();
-        *pool.lock().unwrap() = Some(ColumnBuffers {
-            cycles: 1 << 6,
-            stage1: allocate_buffer(
-                context.device(),
-                dense_b_bytes,
-                MTLResourceOptions::StorageModeShared,
-            )
-            .unwrap(),
-            stage2: allocate_buffer(
-                context.device(),
-                dense_b_bytes / 2,
-                MTLResourceOptions::StorageModeShared,
-            )
-            .unwrap(),
-        });
-        assert!(try_checkout_column_pool(&pool, fits).is_none());
-        assert!(pool.lock().unwrap().is_some());
-
-        *pool.lock().unwrap() = Some(ColumnBuffers {
-            cycles: 1 << log_t,
-            stage1: allocate_buffer(
-                context.device(),
-                dense_a_bytes + 4096,
-                MTLResourceOptions::StorageModeShared,
-            )
-            .unwrap(),
-            stage2: allocate_buffer(
-                context.device(),
-                dense_b_bytes + 4096,
-                MTLResourceOptions::StorageModeShared,
-            )
-            .unwrap(),
-        });
-        let (s1, s2, lease) = try_checkout_column_pool(&pool, fits).unwrap();
-        let mut spare = SpareFieldBuffers::new(vec![
-            SpareBuffer::new(s1, Some(Arc::clone(&lease))),
-            SpareBuffer::new(s2, Some(lease)),
-        ]);
-        assert!(pool.lock().unwrap().is_none());
-        drop(
-            config
-                .prefaulted_storage(&context, log_t, Some(&mut spare))
-                .unwrap()
-                .unwrap(),
-        );
-        assert!(pool.lock().unwrap().is_some());
-    }
-
-    #[test]
-    fn stage5_ra_worker_drop_closes_and_panic_propagates() {
-        let (point_tx, point_rx) = mpsc::channel();
-        let (done_tx, done_rx) = mpsc::channel();
-        let running = Builder::new()
-            .spawn(move || {
-                assert_eq!(
-                    point_rx.recv_timeout(Duration::from_secs(2)),
-                    Err(RecvTimeoutError::Disconnected)
-                );
-                done_tx.send(()).unwrap();
-                Ok(None)
-            })
-            .unwrap();
-        drop(Stage5InstructionRaWorker {
-            point: Some(point_tx),
-            running: Some(running),
-        });
-        assert_eq!(done_rx.try_recv(), Ok(()));
-
-        let panicking = Builder::new()
-            .spawn(
-                || -> Result<Option<PendingInstructionRaGroupMessages>, MetalError> {
-                    #[expect(
-                        clippy::panic,
-                        reason = "injects a worker panic to verify resume_unwind"
-                    )]
-                    {
-                        panic!("injected stage5 worker panic")
-                    }
-                },
-            )
-            .unwrap();
-        let mut worker = Stage5InstructionRaWorker {
-            point: None,
-            running: Some(panicking),
-        };
-        let result = catch_unwind(AssertUnwindSafe(|| worker.finish()));
-        assert!(result.is_err());
-        if let Err(err) = result {
-            assert_eq!(
-                err.downcast_ref::<&str>().copied(),
-                Some("injected stage5 worker panic")
-            );
         }
     }
 

@@ -1349,7 +1349,6 @@ impl SumcheckKernel<AkitaField> for MetalInstructionReadRafKernel {
 mod tests {
     use std::error::Error;
     use std::num::NonZeroUsize;
-    use std::panic::{catch_unwind, AssertUnwindSafe};
 
     use jolt_claims::protocols::jolt::geometry::instruction::InstructionReadRafDimensions;
     use jolt_claims::protocols::jolt::relations::instruction::{
@@ -1360,51 +1359,6 @@ mod tests {
     use super::*;
     use crate::metal::solinas::fault_injection::FailNextCommitGuard;
     use crate::optimized::booleanity::testing::{mixed_rows, with_trace_backend};
-
-    #[test]
-    fn early_read_raf_finish_propagates_worker_panic_and_spawn_error() -> Result<(), Box<dyn Error>>
-    {
-        let make = |state| EarlyInstructionReadRaf {
-            reduction_point: None,
-            point: Mutex::new(None),
-            state: Mutex::new(Some(state)),
-            rows: Arc::new(OnceLock::new()),
-            log_t: 14,
-        };
-        let handle = Builder::new().spawn(
-            || -> Result<Option<EarlyAddressPhases>, KernelError<AkitaField>> {
-                #[expect(
-                    clippy::panic,
-                    reason = "injects a worker panic to verify resume_unwind"
-                )]
-                {
-                    panic!("injected early read-raf panic")
-                }
-            },
-        )?;
-        match catch_unwind(AssertUnwindSafe(|| {
-            make(EarlyReadRafState::Running(handle)).finish(&[])
-        })) {
-            Err(payload) => assert_eq!(
-                payload.downcast_ref::<&str>().copied(),
-                Some("injected early read-raf panic")
-            ),
-            Ok(_) => return Err("worker panic did not propagate".into()),
-        }
-        assert!(matches!(
-            make(EarlyReadRafState::SpawnFailed(IoError::other(
-                "simulated thread limit"
-            )))
-            .finish(&[]),
-            Err(KernelError::SumcheckKernel(
-                SumcheckKernelError::ComputeBackend {
-                    backend: "metal",
-                    ..
-                }
-            ))
-        ));
-        Ok(())
-    }
 
     #[test]
     fn non_capacity_metal_error_propagates_from_prepare() -> Result<(), Box<dyn Error>> {

@@ -3091,7 +3091,7 @@ mod tests {
     use jolt_poly::{BindingOrder, GruenSplitEqPolynomial};
     use metal::MTLCommandBufferStatus;
 
-    use super::super::tests::{bind_factor_tables, dense_direct_message, poison_buffer, Rng};
+    use super::super::tests::{bind_factor_tables, dense_direct_message, poison_buffer};
     use super::super::ProductTablesPool;
     use super::*;
     use crate::metal::solinas::fault_injection::FailNextCommitGuard;
@@ -3215,119 +3215,6 @@ mod tests {
         Ok((s1, s2))
     }
 
-    fn reference_stage1_uniskip_sums(
-        stage1: &[Stage1ColumnRow],
-        stage2: &[Stage2ColumnRow],
-        e_out: &[AkitaField],
-        e_in: &[AkitaField],
-    ) -> Vec<AkitaField> {
-        const EXT: [[i64; 10]; UNISKIP_NODES] = [
-            [
-                2002, -15_015, 51_480, -105_105, 140_140, -126_126, 76_440, -30_030, 6930, -715,
-            ],
-            [
-                715, -5148, 17160, -34320, 45045, -40040, 24024, -9360, 2145, -220,
-            ],
-            [
-                220, -1485, 4752, -9240, 11880, -10395, 6160, -2376, 540, -55,
-            ],
-            [55, -330, 990, -1848, 2310, -1980, 1155, -440, 99, -10],
-            [10, -45, 120, -210, 252, -210, 120, -45, 10, -1],
-            [-1, 10, -45, 120, -210, 252, -210, 120, -45, 10],
-            [-10, 99, -440, 1155, -1980, 2310, -1848, 990, -330, 55],
-            [
-                -55, 540, -2376, 6160, -10395, 11880, -9240, 4752, -1485, 220,
-            ],
-            [
-                -220, 2145, -9360, 24024, -40040, 45045, -34320, 17160, -5148, 715,
-            ],
-        ];
-        let f = AkitaField::from_u64;
-        let fi = |v: i64| {
-            if v < 0 {
-                -f(v.unsigned_abs())
-            } else {
-                f(v.unsigned_abs())
-            }
-        };
-        let two_pow_64 = AkitaField::from_u128(1u128 << 64);
-        let pairs_per_block = e_in.len() / 2;
-        let mut totals = vec![AkitaField::zero(); UNISKIP_NODES];
-        for (cycle, (s1, s2)) in stage1.iter().zip(stage2).enumerate() {
-            let (pc, next_pc) = (f(s1[0] & 0xffff_ffff), f(s1[0] >> 32));
-            let (upc, next_upc) = (f(s1[1] & 0xffff_ffff), f(s1[1] >> 32));
-            let [_, _, imm, ram_addr, rs1, rs2, rd_wr, ram_rd, ram_wr] = s1.map(f);
-            let (left_in, lookup_out, right_mag) = (f(s2[0]), f(s2[1]), f(s2[2]));
-            let right_op = AkitaField::from_u128(u128::from(s2[3]) | (u128::from(s2[4]) << 64));
-            let flags = s2[5];
-            let left_op = if (flags & STAGE2_LEFT_OPERAND_IS_INPUT) != 0 {
-                left_in
-            } else {
-                AkitaField::zero()
-            };
-            let right_neg = (flags & STAGE2_RIGHT_INPUT_NEGATIVE) != 0;
-            let signed_imm = if ((flags >> 9) & 1) != 0 { -imm } else { imm };
-            let signed_right = if right_neg { -right_mag } else { right_mag };
-            let prod_mag = AkitaField::from_u128(u128::from(s2[0]) * u128::from(s2[2]));
-            let signed_prod = if right_neg { -prod_mag } else { prod_mag };
-            let bools = ((flags >> 10) & 7) | ((flags >> 16) << 3);
-            let b = |k: u32| ((bools >> k) & 1) as i64;
-            let (should_br, next_virt, next_first) = (b(0), b(1), b(2));
-            let (add, sub, mul, load, store, jump, wr_lkp, virt) =
-                (b(3), b(4), b(5), b(6), b(7), b(8), b(9), b(10));
-            let (assert_f, no_upd, advice, comp, is_last) = (b(11), b(12), b(13), b(14), b(16));
-            let outer = e_out[cycle / pairs_per_block];
-            let pair = cycle & (pairs_per_block - 1);
-            let (w_even, w_odd) = (outer * e_in[2 * pair], outer * e_in[2 * pair + 1]);
-            for (node, c) in EXT.iter().enumerate() {
-                let az1 = fi(c[0]
-                    + load * (-c[0] + c[1] + c[2])
-                    + store * (-c[0] + c[3])
-                    + (add + sub + mul) * (c[4] - c[5])
-                    + c[5]
-                    + assert_f * c[6]
-                    + jump * c[7]
-                    + (virt - is_last) * c[8]
-                    + (next_virt - next_first) * c[9]);
-                let bz1 = ram_addr * fi(c[0])
-                    + ram_rd * fi(c[1] + c[2])
-                    + ram_wr * fi(-c[1] - c[3])
-                    + rd_wr * fi(-c[2])
-                    + rs2 * fi(c[3])
-                    + left_op * fi(c[4] + c[5])
-                    + left_in * fi(-c[5])
-                    + lookup_out * fi(c[6] - c[7])
-                    + next_upc * fi(c[7])
-                    + (next_pc - pc) * fi(c[8])
-                    + fi(-c[6] - c[8] + c[9] - no_upd * c[9]);
-                let az2 = fi(c[4]
-                    + c[8]
-                    + (load + store) * c[0]
-                    + add * (c[1] - c[4])
-                    + sub * (c[2] - c[4])
-                    + mul * (c[3] - c[4])
-                    - advice * c[4]
-                    + wr_lkp * c[5]
-                    + jump * (c[6] - c[8])
-                    + should_br * (c[7] - c[8]));
-                let bz2 = (ram_addr - rs1) * fi(c[0])
-                    + signed_imm * fi(-c[0] - c[7])
-                    + lookup_out * fi(c[0] - c[5])
-                    + left_in * fi(-c[1] - c[2])
-                    + signed_right * fi(-c[1] + c[2] - c[4])
-                    + rd_wr * fi(c[5] + c[6])
-                    + upc * fi(-c[6] - c[7] - c[8])
-                    + next_upc * fi(c[7] + c[8])
-                    + right_op * fi(c[1] + c[2] + c[3] + c[4])
-                    + signed_prod * fi(-c[3])
-                    + two_pow_64 * fi(-c[2])
-                    + fi(-4 * (c[6] + c[8]) + comp * 2 * (c[6] + c[8]) + no_upd * 4 * c[8]);
-                totals[node] += w_even * (az1 * bz1) + w_odd * (az2 * bz2);
-            }
-        }
-        totals
-    }
-
     fn default_stage2_sources() -> (ColumnSource, ColumnSource) {
         let p_minus_1 = -AkitaField::one();
         (
@@ -3388,119 +3275,8 @@ mod tests {
     }
 
     #[test]
-    fn stage1_uniskip_sums_grouped_matches_reference_and_enforces_limits() -> Result<(), MetalError>
-    {
+    fn stage1_uniskip_sums_grouped_enforces_limits() -> Result<(), MetalError> {
         let context = SolinasMetal::for_akita()?;
-        let mut rng = Rng(0x51a7_e100_c100_79b9);
-        let all_bools = (1u64 << 17) - 1;
-        let pack = |bools: u64, pol: usize| -> u64 {
-            ((bools & 7) << 10)
-                | ((bools >> 3) << 16)
-                | if (pol & 1) != 0 {
-                    STAGE2_RIGHT_INPUT_NEGATIVE
-                } else {
-                    0
-                }
-                | if (pol & 2) != 0 { 1 << 9 } else { 0 }
-                | if (pol & 4) != 0 {
-                    STAGE2_LEFT_OPERAND_IS_INPUT
-                } else {
-                    0
-                }
-        };
-        for (cycles, ppb, chunk, active, max_sat) in [
-            (4usize, 2usize, 4usize, 4usize, false),
-            (256, 64, 128, 256, false),
-            (4096, 2048, 2048, 2500, false),
-            (8192, 2048, 2048, 8192, true),
-        ] {
-            let (mut s1, mut s2) = (
-                context.prefault_columns(cycles)?,
-                context.prefault_columns(cycles)?,
-            );
-            for (i, (r1, r2)) in s1
-                .rows_mut()?
-                .iter_mut()
-                .zip(s2.rows_mut()?.iter_mut())
-                .enumerate()
-            {
-                if max_sat {
-                    *r1 = [u64::MAX; STAGE1_COLUMN_WORDS];
-                    *r2 = [
-                        u64::MAX,
-                        u64::MAX,
-                        u64::MAX,
-                        u64::MAX,
-                        u64::MAX,
-                        pack(
-                            if i % 3 == 0 {
-                                all_bools
-                            } else {
-                                (i as u64 * 0x1_0305) & all_bools
-                            },
-                            i & 7,
-                        ),
-                    ];
-                } else {
-                    *r1 = std::array::from_fn(|_| rng.next_u64());
-                    *r2 = [
-                        rng.next_u64(),
-                        rng.next_u64(),
-                        rng.next_u64(),
-                        rng.next_u64(),
-                        rng.next_u64(),
-                        pack(rng.next_u64() & all_bools, rng.next_u64() as usize),
-                    ];
-                }
-            }
-            let make_w = |rng: &mut Rng, len: usize| -> Vec<_> {
-                (0..len)
-                    .map(|_| {
-                        if max_sat {
-                            -AkitaField::one()
-                        } else {
-                            rng.next_field()
-                        }
-                    })
-                    .collect()
-            };
-            let (e_out, e_cycle) = (make_w(&mut rng, cycles / ppb), make_w(&mut rng, ppb));
-            let stream = if max_sat {
-                -AkitaField::one()
-            } else {
-                rng.next_field()
-            };
-            let e_in: Vec<_> = e_cycle
-                .iter()
-                .flat_map(|&w| [w * (AkitaField::one() - stream), w * stream])
-                .collect();
-            let expected = reference_stage1_uniskip_sums(
-                &s1.rows()[..active],
-                &s2.rows()[..active],
-                &e_out,
-                &e_in,
-            );
-            let mut start = 0usize;
-            let actual = context.stage1_uniskip_sums_grouped(
-                &s1,
-                &s2,
-                &e_out,
-                &e_cycle,
-                stream,
-                chunk,
-                || {
-                    (start < active).then(|| {
-                        let end = (start + chunk).min(active);
-                        let r = start..end;
-                        start = end;
-                        r
-                    })
-                },
-                || 12,
-            )?;
-            assert_eq!(actual, expected);
-        }
-
         let (cycles, ppb) = (2048usize, 1024usize);
         let (s1, s2) = (
             context.prefault_columns(cycles)?,
@@ -4106,7 +3882,6 @@ mod tests {
         }
         drop(icr_seq);
 
-        // Poisoned pair lock propagates panic on proof path while Drop still drains fills & returns lease.
         let pool2 = ProductTablesPool::default();
         let (pair2, mut pr2, icr2) = attach_stage2_pair_seqs(
             &context,

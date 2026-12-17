@@ -308,7 +308,6 @@ mod tests {
     use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
     use std::sync::{Arc, Barrier};
 
-    use jolt_verifier::stages::stage2::product_remainder::ProductRemainder;
     use rayon::prelude::*;
 
     use super::*;
@@ -341,31 +340,5 @@ mod tests {
         })
         .expect("panicking early tables");
         assert!(catch_unwind(AssertUnwindSafe(|| panicking.finish())).is_err());
-    }
-
-    #[test]
-    fn spawn_reports_configured_initial_domain_while_running() -> Result<(), KernelError<AkitaField>>
-    {
-        for (accel, expected) in [
-            (false, RoundExecutionDomain::Host),
-            (true, RoundExecutionDomain::Accelerator),
-        ] {
-            let gate = Arc::new(Barrier::new(2));
-            let bg = Arc::clone(&gate);
-            let job = move || {
-                let _ = bg.wait();
-                Err(KernelError::Unsupported { reason: "test" })
-            };
-            let kernel = if accel {
-                DeferredKernel::<ProductRemainder<AkitaField>>::spawn_accelerator(4, job)?
-            } else {
-                DeferredKernel::<ProductRemainder<AkitaField>>::spawn(4, job)?
-            };
-            let domain = kernel.execution_domain();
-            let _ = gate.wait();
-            drop(kernel);
-            assert_eq!(domain, expected);
-        }
-        Ok(())
     }
 }

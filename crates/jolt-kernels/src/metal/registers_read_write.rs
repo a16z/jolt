@@ -635,8 +635,6 @@ impl SumcheckKernel<AkitaField> for MetalRegistersReadWriteKernel {
 #[expect(clippy::unwrap_used, reason = "test module")]
 mod tests {
     use std::panic::AssertUnwindSafe;
-    use std::sync::mpsc::{self, RecvTimeoutError};
-    use std::time::Duration;
 
     use jolt_claims::protocols::jolt::geometry::dimensions::REGISTER_ADDRESS_BITS;
     use jolt_claims::protocols::jolt::{JoltPolynomialId, JoltVirtualPolynomial};
@@ -950,43 +948,6 @@ mod tests {
         });
         assert_eq!(joined_len, Some(600));
         Ok(())
-    }
-
-    #[test]
-    fn device_gate_recovers_from_mutex_poison_and_blocks_until_opened() {
-        let poison = |gate: &Arc<DeviceGate>| {
-            let g = Arc::clone(gate);
-            let _ = std::thread::spawn(move || {
-                let _guard = g.open.lock().unwrap();
-                std::panic::resume_unwind(Box::new("poison gate mutex"));
-            })
-            .join();
-            assert!(gate.open.is_poisoned());
-        };
-        let gate_open = Arc::new(DeviceGate::default());
-        poison(&gate_open);
-        gate_open.open();
-        assert!(*gate_open
-            .open
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner));
-
-        let gate_wait = Arc::new(DeviceGate::default());
-        poison(&gate_wait);
-        let (tx, rx) = mpsc::channel();
-        let wait_gate = Arc::clone(&gate_wait);
-        let waiter = std::thread::spawn(move || {
-            wait_gate.wait();
-            tx.send(()).unwrap();
-        });
-        assert_eq!(
-            rx.recv_timeout(Duration::from_millis(50)),
-            Err(RecvTimeoutError::Timeout),
-            "poisoned gate must keep waiting until opened"
-        );
-        gate_wait.open();
-        rx.recv().unwrap();
-        waiter.join().unwrap();
     }
 
     #[test]

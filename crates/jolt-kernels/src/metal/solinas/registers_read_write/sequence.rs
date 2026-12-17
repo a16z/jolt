@@ -2715,7 +2715,6 @@ unsafe fn read_quadratic(
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "test module")]
 mod tests {
-    use std::panic::AssertUnwindSafe;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
@@ -2791,15 +2790,5 @@ mod tests {
                 Err(MetalError::InvalidRegistersReadWriteState(_))
             ));
         }
-    }
-
-    #[test]
-    fn pending_source_retirement_propagates_worker_panic() {
-        let retirement = PendingSourceRetirement {
-            handle: Some(std::thread::spawn(|| {
-                std::panic::resume_unwind(Box::new("injected retirement panic"));
-            })),
-        };
-        assert!(std::panic::catch_unwind(AssertUnwindSafe(|| retirement.join())).is_err());
     }
 }

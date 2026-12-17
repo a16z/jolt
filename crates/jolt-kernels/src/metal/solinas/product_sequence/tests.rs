@@ -13,10 +13,10 @@ use metal::Buffer;
 
 const POISON_WORD: u32 = 0xDEAD_BEEF;
 
-pub(super) struct Rng(pub(super) u64);
+struct Rng(u64);
 
 impl Rng {
-    pub(super) fn next_u64(&mut self) -> u64 {
+    fn next_u64(&mut self) -> u64 {
         self.0 = self
             .0
             .wrapping_mul(6_364_136_223_846_793_005)
@@ -24,7 +24,7 @@ impl Rng {
         self.0
     }
 
-    pub(super) fn next_field(&mut self) -> AkitaField {
+    fn next_field(&mut self) -> AkitaField {
         let lo = u128::from(self.next_u64());
         let hi = u128::from(self.next_u64() & 0x7fff_ffff_ffff_ffff);
         AkitaField::from_u128((hi << 64) | lo)

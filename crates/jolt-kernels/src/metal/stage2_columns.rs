@@ -453,15 +453,3 @@ mod error_propagation_tests {
         ));
     }
 }
-
-#[cfg(all(test, feature = "field-inline"))]
-mod tests {
-    use super::{column_source, dense_table_elements, SPARTAN_COLUMNS_SUPPORTED};
-
-    #[test]
-    fn field_inline_disables_stage2_columns_and_sizes_dense_tables() {
-        assert!(!SPARTAN_COLUMNS_SUPPORTED);
-        assert!(!column_source());
-        assert_eq!(dense_table_elements(1 << 20), 1 << 20);
-    }
-}

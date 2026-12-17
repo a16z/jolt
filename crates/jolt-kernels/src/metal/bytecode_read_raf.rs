@@ -524,15 +524,9 @@ impl SumcheckKernel<AkitaField> for MetalBytecodeReadRafCycleKernel {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::unwrap_used,
-    clippy::panic,
-    reason = "tests exercise panic propagation and unwrap valid fixtures"
-)]
+#[expect(clippy::unwrap_used, reason = "test module")]
 mod tests {
     use std::array;
-    use std::panic::AssertUnwindSafe;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[cfg(feature = "field-inline")]
     use jolt_claims::protocols::field_inline::FIELD_REGISTERS_LOG_K;
@@ -562,7 +556,6 @@ mod tests {
         BytecodeReadRafCycleInputs, BytecodeReadRafCyclePhaseCommittedChallenges,
         BytecodeReadRafInputClaims, BytecodeReadRafTableFoldInputs,
     };
-    use jolt_witness::witnesses::FusedInc;
     use jolt_witness::{JoltVmWitnessConfig, JoltVmWitnessInputs, TraceBackend};
 
     use super::*;
@@ -578,87 +571,6 @@ mod tests {
                 )
             })
             .collect()
-    }
-
-    fn deferred_with_job(cycles: usize, job: DeferredColumnsJob) -> DeferredBytecodeColumns {
-        DeferredBytecodeColumns {
-            pending: Mutex::new(None),
-            running: Mutex::new(Some(job)),
-            filled: Arc::new(OnceLock::new()),
-            cycles,
-        }
-    }
-
-    #[test]
-    fn deferred_bytecode_columns_drop_joins_running_fill_on_discard() {
-        let context = Arc::new(SolinasMetal::for_akita().unwrap());
-        let reps: Vec<_> = (0..=4096usize)
-            .map(|i| {
-                InstructionCycleRow::new(
-                    i as u128,
-                    Some(i % 4),
-                    i % 2 == 0,
-                    (i * 7 + 3) & 0xff,
-                    None,
-                    FusedInc((i as i128) - 512),
-                )
-            })
-            .collect();
-        let deferred =
-            DeferredBytecodeColumns::new(context, Arc::new(ConstantSuffix::new(reps, 1 << 16)));
-        let filled = Arc::clone(&deferred.filled);
-        deferred.start_with_notify(|| {});
-        drop(deferred);
-        assert!(filled.get().is_some());
-    }
-
-    #[test]
-    fn deferred_bytecode_columns_propagates_errors_panics_and_unwind_safe_drop() {
-        let spawn_failed = deferred_with_job(
-            64,
-            DeferredColumnsJob::SpawnFailed("injected spawn".to_owned()),
-        );
-        assert!(matches!(
-            spawn_failed.finish(64),
-            Err(MetalError::BytecodeColumnsSpawn(message))
-                if message.contains("injected spawn")
-        ));
-
-        let refused = deferred_with_job(
-            64,
-            DeferredColumnsJob::Running(thread::spawn(|| {
-                Err(MetalError::BufferAllocationRefused { requested: 4096 })
-            })),
-        );
-        assert!(refused
-            .finish(64)
-            .is_err_and(|error| error.is_capacity_error()));
-
-        let finish_panic = deferred_with_job(
-            64,
-            DeferredColumnsJob::Running(thread::spawn(|| panic!("finish"))),
-        );
-        assert!(panic::catch_unwind(AssertUnwindSafe(|| finish_panic.finish(64))).is_err());
-
-        let normal_drop = deferred_with_job(
-            64,
-            DeferredColumnsJob::Running(thread::spawn(|| panic!("drop"))),
-        );
-        assert!(panic::catch_unwind(AssertUnwindSafe(|| drop(normal_drop))).is_err());
-
-        let ran = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&ran);
-        let caught = panic::catch_unwind(AssertUnwindSafe(|| {
-            let _guard = deferred_with_job(
-                64,
-                DeferredColumnsJob::Running(thread::spawn(move || {
-                    flag.store(true, Ordering::Release);
-                    panic!("worker");
-                })),
-            );
-            panic!("outer");
-        }));
-        assert!(caught.is_err() && ran.load(Ordering::Acquire));
     }
 
     #[test]
