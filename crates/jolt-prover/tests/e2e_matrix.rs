@@ -722,7 +722,7 @@ mod matrix {
                     (
                         "BooleanityAddressPhase::prepare",
                         "OptimizedBooleanityAddressKernel",
-                        format!("jolt_kernels::optimized::booleanity::OptimizedBooleanityAddressKernel<{scalar}, jolt_kernels_cuda::booleanity::CudaBooleanity>"),
+                        format!("jolt_kernels::optimized::booleanity::OptimizedBooleanityAddressKernel<{scalar}, jolt_kernels_cuda::booleanity::CudaHistogram>"),
                     ),
                     (
                         "Booleanity::prepare",
@@ -754,6 +754,11 @@ mod matrix {
                         "IncClaimReduction::prepare",
                         "IncKernel",
                         format!("jolt_kernels::optimized::cycle_reduction::CycleReduction<{scalar}, jolt_kernels_cuda::inc::CudaIncScanner, 4, 2>"),
+                    ),
+                    (
+                        "HammingWeightClaimReduction::prepare",
+                        "HammingWeightKernel",
+                        format!("jolt_kernels::optimized::hamming_weight_claim_reduction::HammingWeightKernel<{scalar}, jolt_kernels_cuda::booleanity::CudaHistogram>"),
                     ),
                     #[cfg(not(feature = "field-inline"))]
                     (

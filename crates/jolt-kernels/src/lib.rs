@@ -78,7 +78,8 @@ pub use reference::ReferenceBackend;
 #[doc(hidden)]
 pub mod __device {
     pub use crate::optimized::booleanity::{
-        BooleanityCycleScan, BooleanityCycleScanner, BooleanityScanner, OptimizedBooleanityCycle,
+        BooleanityCycleScan, BooleanityCycleScanner, OptimizedBooleanityAddress,
+        OptimizedBooleanityCycle,
     };
     pub use crate::optimized::bytecode_read_raf::address::{
         BytecodeAddressInput, BytecodeAddressScanner,
@@ -89,6 +90,7 @@ pub mod __device {
         suffix_vars as claim_reduction_suffix_vars, ClaimReductionScanner,
     };
     pub use crate::optimized::cycle_reduction::{cycle_prefix_vars, CycleScanner};
+    pub use crate::optimized::hamming_weight_claim_reduction::OptimizedHammingWeightClaimReduction;
     pub use crate::optimized::inc_claim_reduction::OptimizedIncClaimReduction;
     pub use crate::optimized::instruction_claim_reduction::OptimizedInstructionClaimReduction;
     pub use crate::optimized::instruction_input::streaming::{
@@ -99,6 +101,7 @@ pub mod __device {
         ReadRafCycle, ReadRafPhase, ReadRafScanner, ReadRafStep, READ_RAF_CHUNK,
     };
     pub use crate::optimized::lazy_ra::LazyBind;
+    pub use crate::optimized::one_hot_histograms::OneHotScanner;
     pub use crate::optimized::precommitted_reduction::{InitialValue, PrecommittedCycle};
     pub use crate::optimized::prefix_product::SpartanRound;
     pub use crate::optimized::ra_scanner::{RaScanner, RaStep};

@@ -7,7 +7,9 @@ reduction, RAM read/write, RAM output check and RAM RAF evaluation in
 stage 2, plus Spartan shift, registers claim reduction and instruction
 input in stage 3, register read/write and RAM value checking in stage 4,
 and RAM RA claim reduction, register value evaluation and instruction read RAF in stage 5.
-Stage 6a accelerates the bytecode read RAF and Booleanity address phases.
+Stages 6a and 6b accelerate bytecode read RAF and Booleanity, followed by
+read-address virtualization, increment reductions and the stage 7 Hamming
+weight reduction.
 Dory uses BN254 Fr and Akita uses Fp128. PCS commitments and openings
 run on the host.
 
@@ -118,6 +120,12 @@ For scheduled advice and committed program reductions in stages 6b and
 order. The first CUDA worker binds the columns and reduces the samples
 at zero and two. The host handles inactive rounds and passes the reduced
 columns between stages. These slots need no trace upload.
+
+Stage 7 reuses the Booleanity histogram kernel with the new cycle challenge.
+The host adds the workers’ contributions before binding the small address
+tables. Dory recovers the digit-zero bucket for instruction and bytecode
+from the total mass. Akita omits it. Both keep the digit-zero bucket for
+mapped RAM accesses and skip cycles without a memory access.
 
 The first admitted slot that needs trace rows uploads them once per
 proof. Each CUDA worker can reuse two 4 MiB pinned buffers across proofs.

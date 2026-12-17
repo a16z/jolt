@@ -60,7 +60,7 @@ use jolt_kernels::{JoltBackend, PrepareKernel};
 use jolt_openings::CommitmentScheme;
 use jolt_verifier::stages::relations::ConcreteSumcheck;
 
-use booleanity::{BooleanityAddress, BooleanityCycle};
+use booleanity::{BooleanityAddress, BooleanityCycle, CudaHamming};
 use bytecode::Bytecode;
 use bytecode_cycle::BytecodeCycle;
 use claim_reduction::IMAGE;
@@ -187,6 +187,8 @@ impl CudaBackend {
         );
         backend.inc_claim_reduction = self.slot(Inc, backend.inc_claim_reduction);
         backend.ram_ra_claim_reduction = self.slot(RamRa, backend.ram_ra_claim_reduction);
+        backend.hamming_weight_claim_reduction =
+            self.slot(CudaHamming, backend.hamming_weight_claim_reduction);
         backend.booleanity_address = self.slot(BooleanityAddress, backend.booleanity_address);
         backend.ram_ra_virtualization =
             self.slot(CudaRamRaVirtualization, backend.ram_ra_virtualization);

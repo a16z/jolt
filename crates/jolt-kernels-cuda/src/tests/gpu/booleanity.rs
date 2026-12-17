@@ -64,7 +64,7 @@ fn booleanity_phases_match_reference_with_cold_rows_and_shard_padding() {
         });
         let mut session = ProofSession::default();
         let mut actual = slot.prepare(&mut session, &witness, inputs()).unwrap();
-        assert!(actual.implementation().contains("CudaBooleanity"));
+        assert!(actual.implementation().contains("CudaHistogram"));
         let mut expected = ReferenceBackend
             .prepare(&mut ProofSession::default(), &witness, inputs())
             .unwrap();
