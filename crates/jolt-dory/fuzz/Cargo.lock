@@ -598,6 +598,7 @@ dependencies = [
  "ark-bn254",
  "ark-ec",
  "ark-serialize",
+ "ark-std",
  "dory-pcs",
  "jolt-crypto",
  "jolt-field",

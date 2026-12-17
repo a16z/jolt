@@ -479,6 +479,7 @@ mod bn254 {
 
     mod glv_g2 {
         use ark_bn254::{Fr, G2Projective};
+        use ark_std::cfg_iter;
         use jolt_optimizations::{glv_four_precompute, glv_four_scalar_mul};
         #[cfg(feature = "parallel")]
         use rayon::prelude::*;
@@ -495,11 +496,7 @@ mod bn254 {
             scalars: &[Fr],
         ) -> Vec<G2Projective> {
             let table = glv_four_precompute(&[*base]);
-            #[cfg(feature = "parallel")]
-            let scalars_iter = scalars.par_iter();
-            #[cfg(not(feature = "parallel"))]
-            let scalars_iter = scalars.iter();
-            scalars_iter
+            cfg_iter!(scalars)
                 .map(|scalar| {
                     #[expect(
                         clippy::indexing_slicing,
@@ -578,6 +575,7 @@ mod bls12_381 {
 
     mod glv_g2 {
         use ark_bls12_381::{Fr, G2Projective};
+        use ark_std::cfg_iter;
         use jolt_crypto::ec::bls12_381::glv::g2;
         #[cfg(feature = "parallel")]
         use rayon::prelude::*;
@@ -589,11 +587,7 @@ mod bls12_381 {
             base: &G2Projective,
             scalars: &[Fr],
         ) -> Vec<G2Projective> {
-            #[cfg(feature = "parallel")]
-            let scalars_iter = scalars.par_iter();
-            #[cfg(not(feature = "parallel"))]
-            let scalars_iter = scalars.iter();
-            scalars_iter
+            cfg_iter!(scalars)
                 .map(|scalar| {
                     #[expect(
                         clippy::indexing_slicing,

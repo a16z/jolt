@@ -5,6 +5,7 @@
 
 use std::marker::PhantomData;
 
+use ark_std::{cfg_into_iter, cfg_iter};
 use dory::error::DoryError;
 use dory::mode::{Transparent, ZK};
 use dory::primitives::arithmetic::{
@@ -262,11 +263,7 @@ impl<C: DoryCurve> AdditivelyHomomorphic for DorySchemeOf<C> {
             .map(|(hint, &scalar)| scalar * hint.commit_blind)
             .sum();
 
-        #[cfg(feature = "parallel")]
-        let row_indices = (0..num_rows).into_par_iter();
-        #[cfg(not(feature = "parallel"))]
-        let row_indices = 0..num_rows;
-        let combined: Vec<C::G1> = row_indices
+        let combined: Vec<C::G1> = cfg_into_iter!(0..num_rows)
             .map(|row| {
                 let mut acc = C::G1::default();
                 for (hint, scalar) in hints.iter().zip(scalars.iter()) {
@@ -417,11 +414,7 @@ fn commit_rows_dense<C: DoryCurve, P: MultilinearPoly<C::ScalarField> + ?Sized>(
     let mut rows: Vec<Vec<C::ScalarField>> = Vec::new();
     poly.for_each_row(sigma, &mut |_, row| rows.push(row.to_vec()));
 
-    #[cfg(feature = "parallel")]
-    let row_iter = rows.par_iter();
-    #[cfg(not(feature = "parallel"))]
-    let row_iter = rows.iter();
-    row_iter
+    cfg_iter!(rows)
         .map(|row| {
             let scalars: Vec<C::ArkFr> = row.iter().map(C::fr_to_ark).collect();
             C::G1Routines::msm(srs_prefix(g1_bases, scalars.len()), &scalars)
@@ -452,11 +445,7 @@ fn commit_rows_one_hot<C: DoryCurve, P: MultilinearPoly<C::ScalarField> + ?Sized
         cols_per_row[row].push(col);
     });
 
-    #[cfg(feature = "parallel")]
-    let cols_iter = cols_per_row.par_iter();
-    #[cfg(not(feature = "parallel"))]
-    let cols_iter = cols_per_row.iter();
-    cols_iter
+    cfg_iter!(cols_per_row)
         .map(|cols| {
             cols.iter()
                 .fold(<C::ArkG1 as DoryGroup>::identity(), |acc, &col| {
