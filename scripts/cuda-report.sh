@@ -71,6 +71,9 @@ echo '```'
 
 log="$(mktemp)"
 trap 'rm -f "$log"' EXIT
+# Each test process owns CUDA contexts on the same GPU. CPU-count
+# concurrency can exhaust device memory on many-core hosts.
+export NEXTEST_TEST_THREADS="${NEXTEST_TEST_THREADS:-4}"
 nextest=(cargo nextest run -p jolt-cuda -p jolt-kernels-cuda --features "gpu-tests,cuda" --cargo-quiet --no-fail-fast)
 gpu='test(/(^|::)gpu::/)'
 echo
