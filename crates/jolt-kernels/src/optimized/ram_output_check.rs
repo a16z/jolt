@@ -6,8 +6,8 @@
 //! val_final) through the naive expression interpreter every round.
 //!
 //! `eq(r_address, ·)` stays factored as `E_out ⊗ E_in` times a per-round
-//! linear factor. Both the active-slice fold and the device scanner return
-//! the constant, value at one and leading coefficient of the quadratic
+//! linear factor. The active-slice fold computes the constant, value at
+//! one and leading coefficient of the quadratic
 //! `q = Σ_y E(y) · mask · (val_final − val_io)`. Multiplying by the current
 //! linear factor keeps all four coefficients, including trailing zeros.
 
@@ -26,10 +26,9 @@ use rayon::prelude::*;
 use std::convert::Infallible;
 use std::ops::Range;
 
-use super::prefix_product::SpartanRound;
 use super::ram_read_write::RamValFinalCarry;
 use super::read_write::RamAddressKernel;
-use super::support::{eq_round_error, pin_derived_term, RoundProgress};
+use super::support::{eq_round_error, eq_table, pin_derived_term, RoundProgress};
 use super::OptimizedBackend;
 use crate::reference::views::dense_view;
 use crate::{
@@ -51,16 +50,10 @@ impl<F: JoltField> PrepareKernel<F, RamOutputCheck<F>> for OptimizedBackend {
     ) -> Result<Box<dyn SumcheckKernel<F, Relation = RamOutputCheck<F>>>, KernelError<F>> {
         Self::ram_output(session, witness, inputs, |columns| {
             let range = columns.io_mask;
-            let mask = if range.is_empty() {
-                ActiveSlice::empty()
-            } else {
-                ActiveSlice::new(range.start, range.end, vec![F::one(); range.len()])
-            };
-            Ok(Tables::<F, Infallible>::Dense(Dense {
-                mask,
-                val_final: columns.val_final,
-                scratch_val_final: Vec::new(),
-            }))
+            Ok(Tables::<F, Infallible>::Dense(Dense::new(
+                range,
+                columns.val_final,
+            )))
         })
     }
 }
@@ -76,17 +69,12 @@ pub struct RamOutputColumns<'a, F: JoltField> {
 
 #[doc(hidden)]
 pub trait RamOutputScanner<F: JoltField>: Send + MaybeAllocative + 'static {
-    /// Bind the previous challenge and return weighted endpoints or all
-    /// remaining [mask, final − public IO] entries in address order.
-    fn round(
-        &mut self,
-        bind: Option<F>,
-        pairs: usize,
-    ) -> Result<SpartanRound<F>, SumcheckKernelError<F>>;
+    /// Evaluate the low address bits of every row of the full final image.
+    fn fold(&mut self, weights: &[F]) -> Result<Vec<F>, SumcheckKernelError<F>>;
 }
 
 impl<F: JoltField> RamOutputScanner<F> for Infallible {
-    fn round(&mut self, _: Option<F>, _: usize) -> Result<SpartanRound<F>, SumcheckKernelError<F>> {
+    fn fold(&mut self, _: &[F]) -> Result<Vec<F>, SumcheckKernelError<F>> {
         match *self {}
     }
 }
@@ -94,15 +82,55 @@ impl<F: JoltField> RamOutputScanner<F> for Infallible {
 type OutputCheckKernelBox<F> = Box<dyn SumcheckKernel<F, Relation = RamOutputCheck<F>>>;
 
 impl OptimizedBackend {
+    /// The three projections sum high-equality-weighted (final − IO) rows
+    /// between consecutive cuts. Each row has two words per inner pair.
     #[doc(hidden)]
     pub fn ram_output_with_scanner<F: JoltField, S: RamOutputScanner<F>>(
         session: &mut ProofSession,
         witness: &dyn JoltWitnessPlane<F>,
         inputs: ProverInputs<'_, F, RamOutputCheck<F>>,
-        scanner: impl FnOnce(RamOutputColumns<'_, F>) -> Result<S, KernelError<F>>,
+        scanner: impl FnOnce(RamOutputColumns<'_, F>, [usize; 4]) -> Result<(S, Vec<F>), KernelError<F>>,
     ) -> Result<OutputCheckKernelBox<F>, KernelError<F>> {
         Self::ram_output(session, witness, inputs, |columns| {
-            scanner(columns).map(Tables::Scan)
+            let width = 2 * columns.gruen.e_in_current_len();
+            let height = columns.gruen.e_out_current_len();
+            let mask = columns.io_mask.clone();
+            // Every high row has the same low mask within its group. The
+            // first partial row owns a mask contained entirely in one row.
+            let cuts = if mask.is_empty() {
+                [0; 4]
+            } else {
+                let start = mask.start.div_ceil(width);
+                [
+                    mask.start / width,
+                    start,
+                    (mask.end / width).max(start),
+                    mask.end.div_ceil(width),
+                ]
+            };
+            let (scanner, values) = scanner(columns, cuts)?;
+            if values.len() != 3 * width {
+                return Err(KernelError::InvariantViolation {
+                    reason: "wrong RAM output projection length",
+                });
+            }
+            let groups = cuts
+                .windows(2)
+                .zip(values.chunks_exact(width))
+                .filter(|(cut, _)| cut[0] < cut[1])
+                .map(|(cut, values)| {
+                    let base = cut[0] * width;
+                    let low = mask.start.saturating_sub(base)..(mask.end - base).min(width);
+                    ([cut[0], cut[1]], Dense::new(low, values.to_vec()))
+                })
+                .collect();
+            Ok(Tables::Scan(Box::new(Projection {
+                scanner,
+                groups,
+                height,
+                width,
+                challenges: Vec::new(),
+            })))
         })
     }
 
@@ -210,16 +238,6 @@ impl<F: JoltField> ActiveSlice<F> {
         }
     }
 
-    fn from_bound_mask(mut values: Vec<F>) -> Self {
-        let Some(lo) = values.iter().position(|x| !x.is_zero()) else {
-            return Self::empty();
-        };
-        let hi = values.iter().rposition(|x| !x.is_zero()).unwrap_or(lo) + 1;
-        values.copy_within(lo..hi, 0);
-        values.truncate(hi - lo);
-        Self::new(lo, hi, values)
-    }
-
     #[inline]
     fn get(&self, index: usize) -> F {
         if index >= self.lo && index - self.lo < self.values.len() {
@@ -263,8 +281,68 @@ struct OutputCheckKernel<F: JoltField, S> {
 
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 enum Tables<F: JoltField, S> {
-    Scan(S),
+    Scan(Box<Projection<F, S>>),
     Dense(Dense<F>),
+}
+
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+struct Projection<F: JoltField, S> {
+    scanner: S,
+    groups: Vec<([usize; 2], Dense<F>)>,
+    height: usize,
+    width: usize,
+    challenges: Vec<F>,
+}
+
+impl<F: JoltField, S: RamOutputScanner<F>> Projection<F, S> {
+    fn endpoints(&self, inner: &[F]) -> [F; 3] {
+        let mut sums = [F::zero(); 3];
+        for (_, group) in &self.groups {
+            let values = group.fold_inner(
+                inner,
+                &ActiveSlice::empty(),
+                0,
+                group.mask.lo / 2,
+                group.mask.hi.div_ceil(2),
+            );
+            for (sum, value) in sums.iter_mut().zip(values) {
+                *sum += value;
+            }
+        }
+        sums
+    }
+
+    fn bind(&mut self, r: F) -> Result<Option<Dense<F>>, SumcheckKernelError<F>> {
+        for (_, group) in &mut self.groups {
+            group.bind(r);
+        }
+        self.challenges.push(r);
+        if self.challenges.len() < self.width.ilog2() as usize {
+            return Ok(None);
+        }
+        self.challenges.reverse();
+        let val_final = self.scanner.fold(&eq_table(&self.challenges))?;
+        if val_final.len() != self.height {
+            return Err(SumcheckKernelError::InvariantViolation {
+                reason: "wrong RAM output fold length",
+            });
+        }
+        let mut mask = ActiveSlice::empty();
+        if let (Some(([start, _], _)), Some(([_, end], _))) =
+            (self.groups.first(), self.groups.last())
+        {
+            mask.lo = *start;
+            mask.hi = *end;
+            for ([_, end], group) in &self.groups {
+                mask.values.resize(end - mask.lo, group.mask.get(0));
+            }
+        }
+        Ok(Some(Dense {
+            mask,
+            val_final,
+            scratch_val_final: Vec::new(),
+        }))
+    }
 }
 
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
@@ -308,6 +386,24 @@ fn bind_dense_low_to_high<F: JoltField>(src: &mut Vec<F>, scratch: &mut Vec<F>, 
 }
 
 impl<F: JoltField> Dense<F> {
+    fn new(range: Range<usize>, val_final: Vec<F>) -> Self {
+        let mask = if range.is_empty() {
+            ActiveSlice::empty()
+        } else {
+            ActiveSlice::new(range.start, range.end, vec![F::one(); range.len()])
+        };
+        Self {
+            mask,
+            val_final,
+            scratch_val_final: Vec::new(),
+        }
+    }
+
+    fn bind(&mut self, challenge: F) {
+        self.mask.bind(challenge);
+        bind_dense_low_to_high(&mut self.val_final, &mut self.scratch_val_final, challenge);
+    }
+
     fn fold_active_outer(
         &self,
         gruen: &GruenSplitEqPolynomial<F>,
@@ -317,9 +413,23 @@ impl<F: JoltField> Dense<F> {
         row_hi: usize,
     ) -> [F; 3] {
         let e_in = gruen.e_in_current();
-        let e_out = gruen.e_out_current();
+        let mut inner = self.fold_inner(e_in, val_io, x_out * e_in.len(), row_lo, row_hi);
+        let e_out_val = gruen.e_out_current()[x_out];
+        for value in &mut inner {
+            *value *= e_out_val;
+        }
+        inner
+    }
+
+    fn fold_inner(
+        &self,
+        e_in: &[F],
+        val_io: &ActiveSlice<F>,
+        base: usize,
+        row_lo: usize,
+        row_hi: usize,
+    ) -> [F; 3] {
         let in_len = e_in.len();
-        let base = x_out * in_len;
         let in_start = row_lo.saturating_sub(base);
         let in_end = row_hi.saturating_sub(base).min(in_len);
         let mut inner = [F::zero(); 3];
@@ -332,10 +442,6 @@ impl<F: JoltField> Dense<F> {
             inner[0] += e_in_val * mask_0 * diff_0;
             inner[1] += e_in_val * mask_1 * diff_1;
             inner[2] += e_in_val * (mask_1 - mask_0) * (diff_1 - diff_0);
-        }
-        let e_out_val = e_out[x_out];
-        for value in &mut inner {
-            *value *= e_out_val;
         }
         inner
     }
@@ -380,7 +486,7 @@ impl<F: JoltField> Dense<F> {
     }
 }
 
-impl<F: JoltField, S> OutputCheckKernel<F, S> {
+impl<F: JoltField, S: RamOutputScanner<F>> OutputCheckKernel<F, S> {
     fn dense(&self) -> Result<&Dense<F>, SumcheckKernelError<F>> {
         match &self.tables {
             Tables::Dense(dense) => Ok(dense),
@@ -390,20 +496,20 @@ impl<F: JoltField, S> OutputCheckKernel<F, S> {
         }
     }
 
-    fn bind(&mut self, challenge: F) -> Result<(), SumcheckError<F>> {
+    fn bind(&mut self, challenge: F) -> Result<(), SumcheckKernelError<F>> {
         let round = self.progress.bound();
         self.gruen
             .round_mut()
             .ok_or_else(|| eq_round_error(round))?
             .bind(challenge);
         self.val_io.bind(challenge);
-        if let Tables::Dense(tables) = &mut self.tables {
-            tables.mask.bind(challenge);
-            bind_dense_low_to_high(
-                &mut tables.val_final,
-                &mut tables.scratch_val_final,
-                challenge,
-            );
+        match &mut self.tables {
+            Tables::Dense(tables) => tables.bind(challenge),
+            Tables::Scan(prefix) => {
+                if let Some(dense) = prefix.bind(challenge)? {
+                    self.tables = Tables::Dense(dense);
+                }
+            }
         }
         self.progress.advance();
         Ok(())
@@ -446,40 +552,14 @@ impl<F: JoltField, S: RamOutputScanner<F>> ProveRounds<F, SumcheckKernelError<F>
                 &[zero, one - zero - infinity, infinity],
             ))
         };
-        if let Tables::Scan(scanner) = &mut self.tables {
-            let pairs = self.gruen.e_in_current_len() * self.gruen.e_out_current_len();
-            match scanner.round(bind, pairs)? {
-                SpartanRound::Endpoints {
-                    zero,
-                    infinity,
-                    one,
-                } => return message([zero, one, infinity]),
-                SpartanRound::Dense(rows) => {
-                    if rows.len() != 2 * pairs {
-                        return Err(SumcheckKernelError::InvariantViolation {
-                            reason: "wrong RAM output gather length",
-                        });
-                    }
-                    // The final image claim includes addresses outside the IO mask.
-                    let (mask, val_final) = rows
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, [mask, diff])| (mask, diff + self.val_io.get(i)))
-                        .unzip();
-                    self.tables = Tables::Dense(Dense {
-                        mask: ActiveSlice::from_bound_mask(mask),
-                        val_final,
-                        scratch_val_final: Vec::new(),
-                    });
-                }
-            }
-        }
-        message(self.dense()?.endpoints(&self.gruen, &self.val_io))
+        message(match &self.tables {
+            Tables::Scan(prefix) => prefix.endpoints(self.gruen.e_in_current()),
+            Tables::Dense(tables) => tables.endpoints(&self.gruen, &self.val_io),
+        })
     }
 
     fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
-        let _ = self.dense()?;
-        Ok(self.bind(bind)?)
+        self.bind(bind)
     }
 }
 

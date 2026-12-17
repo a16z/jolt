@@ -158,16 +158,17 @@ kernels! {
 
 kernels! {
     pub struct OutputKernels<F: CudaField> {
-        /// Read `addresses` final words and write two entries per address.
-        /// Public IO has `io_len` entries starting at `io_start`.
-        fn output_tables(values: DevicePtr<F>, addresses: u32, mask_start: u32, mask_end: u32, io: DevicePtr<F>, io_start: u32, io_len: u32, tables: DevicePtrMut<F>);
-        /// Cover pairs with whole warps. log_width is below 32 and 2^log_width divides pairs.
-        /// Read four entries per pair, or eight if binding into a separate
-        /// four-entry destination. The inner and outer offsets address
-        /// 2^log_width and pairs/2^log_width weights. Emit three partials per block.
-        fn output_round(tables: DevicePtr<F>, pairs: u32, bind: u32, r: F, bound: DevicePtrMut<F>, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, out: DevicePtrMut<F>);
-        /// One block of full warps per endpoint reads `blocks` partials.
-        fn output_reduce(partials: DevicePtr<F>, blocks: u32, out: DevicePtrMut<F>);
+        /// One whole-warp block per low address. The grid width times
+        /// height is at most 2^31. Values and image each hold that many
+        /// fields. Inputs holds height high weights followed by io_len
+        /// public words. Cuts are ordered in 0..=height with at most one
+        /// row at each boundary. Write three rows of grid width elements
+        /// to out. All buffers are disjoint.
+        fn output_project(values: DevicePtr<F>, height: u32, first: u32, begin: u32, end: u32, past: u32, inputs: DevicePtr<F>, io_start: u32, io_len: u32, image: DevicePtrMut<F>, out: DevicePtrMut<F>);
+        /// One whole-warp block per high address. Image holds grid width
+        /// times width elements, at most 2^31. Scratch is disjoint and
+        /// holds one output per block followed by width input weights.
+        fn output_fold(image: DevicePtr<F>, width: u32, scratch: DevicePtrMut<F>);
     }
 }
 
