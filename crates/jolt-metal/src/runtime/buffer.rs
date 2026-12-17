@@ -229,9 +229,9 @@ impl<T: CheckedBitPattern> DeviceBuffer<T> {
 
 /// # Safety
 /// `ptr` must point to `len` initialized `T`s, and the `backing_bytes` bytes
-/// from `ptr` must belong to one allocation, so that they lie within the single
-/// VM region Metal requires, and stay readable and unmodified until the
-/// returned buffer and every command that bound it are gone.
+/// from `ptr` must belong to one allocation, this crate's reading of Metal's
+/// single-VM-region rule, and stay readable and unmodified until the returned
+/// buffer and every command that bound it are gone.
 unsafe fn map_page_aligned_no_copy<T: NoUninit>(
     device: &Device,
     ptr: *const T,
@@ -263,8 +263,10 @@ unsafe fn map_page_aligned_no_copy<T: NoUninit>(
         NonNull::new(ptr.cast_mut().cast::<c_void>()).ok_or(MetalError::AllocationFailed {
             bytes: backing_bytes,
         })?;
-    // SAFETY: alignment, size, non-nullness, and capacity checked above; one
-    // allocation lies within one VM region; the caller upholds the lifetime.
+    // SAFETY: alignment, size, non-nullness, and capacity checked above; the
+    // caller supplies one contiguous allocation and upholds the lifetime. The
+    // VM-region rule is not checked: XNU maps a large allocation as several
+    // map entries, so `mach_vm_region` would refuse buffers Metal accepts.
     unsafe {
         device
             .sys

@@ -1,6 +1,7 @@
 //! Non-macOS backend: no device can be constructed, so every other type is
 //! uninhabited and its methods are statically unreachable. Only
-//! `host_page_size` runs, and with no memory to map it returns 4096.
+//! `RawDevice::system_default`, which returns `Unavailable`, and
+//! `host_page_size`, which with no memory to map returns 4096, run.
 
 use std::env::consts::OS;
 use std::ffi::c_void;
