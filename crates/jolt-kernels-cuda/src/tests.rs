@@ -34,6 +34,15 @@ fn fixture_with_addresses(
     physical: usize,
     address: impl Fn(usize) -> u64,
 ) -> TraceBackend {
+    fixture_with_ram(log_t, physical, 64, address)
+}
+
+fn fixture_with_ram(
+    log_t: usize,
+    physical: usize,
+    ram_k: usize,
+    address: impl Fn(usize) -> u64,
+) -> TraceBackend {
     let load = JoltInstructionRow {
         instruction_kind: Kind::LD,
         address: 0x8000_0000,
@@ -123,13 +132,22 @@ fn fixture_with_addresses(
         RV64IMAC_JOLT,
     )
     .unwrap();
-    trace_backend(log_t, rows, bytecode)
+    trace_backend_with_ram(log_t, rows, bytecode, ram_k)
 }
 
 fn trace_backend(
     log_t: usize,
     rows: Vec<JoltTraceRow>,
     bytecode: BytecodePreprocessing,
+) -> TraceBackend {
+    trace_backend_with_ram(log_t, rows, bytecode, 64)
+}
+
+fn trace_backend_with_ram(
+    log_t: usize,
+    rows: Vec<JoltTraceRow>,
+    bytecode: BytecodePreprocessing,
+    ram_k: usize,
 ) -> TraceBackend {
     let mut preprocessing = JoltProgramPreprocessing {
         bytecode,
@@ -148,7 +166,7 @@ fn trace_backend(
     TraceBackend::try_new(
         JoltVmWitnessConfig::new(
             log_t,
-            64,
+            ram_k,
             JoltOneHotConfig {
                 log_k_chunk: 4,
                 lookups_ra_virtual_log_k_chunk: 16,
@@ -256,6 +274,7 @@ mod gpu {
     mod product;
     mod raf;
     mod ram_ra;
+    mod ram_ra_virtualization;
     mod ram_rw;
     mod ram_val;
     mod read_raf;
