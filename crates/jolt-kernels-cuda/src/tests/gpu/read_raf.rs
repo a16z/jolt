@@ -53,6 +53,7 @@ fn read_raf_matches_reference_across_partial_and_empty_shards() {
         .collect();
         let witness = trace_backend(log_t, rows, Default::default());
         let tau: Vec<_> = (0..log_t)
+            .rev()
             .map(|i| Scalar::from_u64(33 * i as u64 + u64::from(columns != 8)))
             .collect();
         let evaluate = |id| {
