@@ -3636,8 +3636,6 @@ dependencies = [
  "hex",
  "iai-callgrind",
  "iai-callgrind-runner",
- "jolt-crypto",
- "jolt-dory",
  "jolt-eval-macros",
  "jolt-field",
  "jolt-host",

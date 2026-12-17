@@ -15,10 +15,10 @@
 //! to the round messages: one for each round whose difficulty is positive, in
 //! round order.
 //!
-//! Only clear proofs grind. Committed (zero-knowledge) proofs run over BN254,
-//! whose challenges need no proof of work, and check that with
-//! [`require_no_pow`](jolt_transcript::require_no_pow) instead of carrying
-//! nonces.
+//! Only clear proofs grind. Committed (zero-knowledge) proofs carry no
+//! nonces: they check with [`require_no_pow`](jolt_transcript::require_no_pow)
+//! that the field's challenges need no proof of work, which holds for the
+//! scalar fields of BN254 and BLS12-381.
 
 use jolt_field::Field;
 #[cfg(feature = "prover")]

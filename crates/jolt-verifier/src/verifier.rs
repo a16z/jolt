@@ -1219,6 +1219,8 @@ mod tests {
         type VerifierSetup = ();
         type VerificationContext<'a> = ();
 
+        const INSTANCE_TAG: &'static [u8] = b"";
+
         fn verify(
             _commitment: &Self::Output,
             _point: &[Self::Field],
