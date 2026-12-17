@@ -714,6 +714,11 @@ mod matrix {
                         "OptimizedBooleanityAddressKernel",
                         format!("jolt_kernels::optimized::booleanity::OptimizedBooleanityAddressKernel<{scalar}, jolt_kernels_cuda::booleanity::CudaBooleanity>"),
                     ),
+                    (
+                        "Booleanity::prepare",
+                        "OptimizedBooleanityCycleKernel",
+                        format!("jolt_kernels::optimized::booleanity::OptimizedBooleanityCycleKernel<{scalar}, jolt_kernels_cuda::booleanity::CudaBooleanityCycle>"),
+                    ),
                     #[cfg(not(feature = "field-inline"))]
                     (
                         "SpartanOuterUniskip::prepare",
