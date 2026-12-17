@@ -1,7 +1,7 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// 29-bit NTT prime (1024 | Q - 1, g = 13): balanced base-2^16 digits have
+// 30-bit NTT prime (1024 | Q - 1, g = 13): balanced base-2^16 digits have
 // |d| <= 32768 so 256 * 32 * 32768 < Q/2, and 7 * Q < 2^32 allows lazy [0, 2Q)/[0, 3Q) ops.
 constant uint JOLT_COMMIT_Q = 539489281u;
 constant uint JOLT_COMMIT_Q_2 = 1078978562u;

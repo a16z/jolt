@@ -22,7 +22,8 @@ const SHADER: &str = include_str!("decompose_fold.metal");
 const DENSE_KERNEL: &str = "jolt_dense_fp128_decompose_fold";
 const BAND_SIZE: usize = 8;
 const MIN_DENSE_OFFLOAD_COEFFS: usize = 1 << 17;
-// Keep dense rings larger than 512 coefficients on the CPU to avoid GPU contention with the trace fold.
+/// Bounded by `dig_buf0[512]`/`dig_buf1[512]` in `decompose_fold.metal`, which the
+/// `ring_d`-wide threadgroup indexes by thread id.
 const MAX_DENSE_OFFLOAD_RING_D: usize = 512;
 
 struct Runtime {
@@ -336,7 +337,9 @@ impl MetalDecomposeFold {
             ];
 
             let mut batch = Batch::new(dev).map_err(metal_error)?;
-            // SAFETY: buffer extents, aligned interior ranges, and challenge bounds verified above.
+            // SAFETY: buffer extents, aligned interior ranges, and challenge bounds verified above;
+            // `ring_d <= MAX_DENSE_OFFLOAD_RING_D` (checked above) keeps the thread-id indices of
+            // the kernel's threadgroup digit buffers in bounds.
             unsafe {
                 batch.dispatch_unchecked(
                     pipeline,
@@ -365,8 +368,6 @@ impl MetalDecomposeFold {
 }
 
 impl DecomposeFoldDevice for MetalDecomposeFold {
-    /// # Safety
-    /// See `DecomposeFoldDevice::dense_fp128_decompose_fold`.
     #[expect(
         unsafe_code,
         reason = "implements unsafe DecomposeFoldDevice::dense_fp128_decompose_fold"

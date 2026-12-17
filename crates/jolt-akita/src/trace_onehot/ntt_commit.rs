@@ -252,6 +252,9 @@ impl<'a, const D: usize> PreparedNttCommit<'a, D> {
         if params.pointwise_dot_batch_size() != LIB_DOT_BATCH || params.primes[0].p >= (1 << 30) {
             return None;
         }
+        // Every integer convolution coefficient is bounded by
+        // positions * (D/K) * (2^16-1), so one small prime suffices when we
+        // reconstruct every `MAX_NTT_POSITIONS` positions.
         let coefficient_bound = MAX_NTT_POSITIONS * (D / source.one_hot_k) * 65535;
         if coefficient_bound as u64 >= params.primes[0].p as u64 / 2 {
             return None;
@@ -446,15 +449,15 @@ impl<const D: usize> NttCommitScratch<D> {
             .and_then(|layout| packed_k16_cols(layout, num_columns));
         let packed = packed_cols.is_some();
         let plane_len = usize::from(packed) * DOT_BATCH * rows_per_ring;
-        let legacy_masks_len = usize::from(!packed) * DOT_BATCH * rows_per_ring;
+        let row_buffer_len = usize::from(!packed) * DOT_BATCH * rows_per_ring;
         Self {
             num_columns,
             rows_per_ring,
             one_hot_k: source.one_hot_k,
             packed_cols,
             packed_planes: std::array::from_fn(|_| vec![0u64; plane_len]),
-            rows: vec![0; legacy_masks_len * num_columns],
-            masks: vec![0; legacy_masks_len],
+            rows: vec![0; row_buffer_len * num_columns],
+            masks: vec![0; row_buffer_len],
             populated_rows: [0; DOT_BATCH],
             buffered: 0,
             batch_start: 0,

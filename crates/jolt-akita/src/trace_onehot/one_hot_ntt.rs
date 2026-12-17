@@ -179,8 +179,8 @@ impl OneHotNtt {
     }
 
     // The lane helpers stay out of line and index fixed-length arrays:
-    // inlined into `transform`, LLVM fully unrolls their 32-lane loops before
-    // vectorizing and emits scalar code.
+    // inlined into their callers, LLVM fully unrolls their 32-lane loops
+    // before vectorizing and emits scalar code.
 
     #[inline(never)]
     fn add_terms(&self, lanes: &mut [u32; ROWS], terms: &[u32; ROWS]) {

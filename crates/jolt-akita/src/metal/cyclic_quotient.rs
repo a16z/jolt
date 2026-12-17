@@ -1206,8 +1206,6 @@ impl CyclicQuotientDevice for MetalCyclicQuotient {
         unsafe { Self::run_multi_slice_b(matrix, input, MIN_B_WIDTH) }
     }
 
-    /// # Safety
-    /// See `CyclicQuotientDevice::single_i8_ntt`.
     #[expect(
         unsafe_code,
         reason = "implements unsafe CyclicQuotientDevice::single_i8_ntt contract"

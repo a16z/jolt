@@ -181,6 +181,11 @@ pub(super) fn commit_columns<const D: usize>(
                     .first()
                     .and_then(|row| PreparedNttCommit::new(source, plan, row))
             };
+            // Splitting inside a reconstruction batch repeats inverse transforms
+            // and leaves each task with a separately reduced partial commitment.
+            // Shared Metal tasks can split finer: `commit_tasks_shared`
+            // accumulates consecutive claimed tasks of a block before
+            // reconstructing.
             if ntt_admitted {
                 schedule = schedule.with_ring_alignment(if shared_metal_tasks {
                     SHARED_TASK_POSITIONS

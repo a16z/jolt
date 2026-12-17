@@ -124,6 +124,7 @@ pub trait TraceOneHotRows: Send + Sync + 'static {
         self.fill_committed_digit_zero_masks(row_start, masks);
     }
 
+    /// Fills the masks for consecutive rows, overwriting the entire buffer.
     fn fill_committed_digit_zero_masks(&self, row_start: usize, masks: &mut [u64]) {
         for (row_offset, mask) in masks.iter_mut().enumerate() {
             *mask = self.committed_digit_zero_mask(row_start + row_offset);

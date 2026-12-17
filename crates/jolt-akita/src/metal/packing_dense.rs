@@ -479,8 +479,6 @@ impl MetalCoefficientPacking {
 }
 
 impl CoefficientPackingDevice for MetalCoefficientPacking {
-    /// # Safety
-    /// See `CoefficientPackingDevice::dense_fp128_partials`.
     #[expect(
         unsafe_code,
         reason = "implements unsafe CoefficientPackingDevice::dense_fp128_partials"

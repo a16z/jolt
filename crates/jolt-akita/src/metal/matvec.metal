@@ -72,7 +72,7 @@ MV_INLINE uint mv_add_lazy(uint a, uint b, uint q2) {
     return s >= q2 ? s - q2 : s;
 }
 
-// Branchless 1-mul twist for q < 2^30 and d in [-4, 3], returning [0, 2q).
+// Branchless 1-mul twist for t < q < 2^30 and |d| <= 4 (|d| * t < 4q < 2^32), returning [0, 2q).
 MV_INLINE uint mv_twist_bits3_fast(int d, uint t, uint q2) {
     uint p = uint(d < 0 ? -d : d) * t;
     p = p >= q2 ? p - q2 : p;
