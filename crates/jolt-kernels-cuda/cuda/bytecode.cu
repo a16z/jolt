@@ -1,5 +1,7 @@
 #include "bytecode.cuh"
+#include <jolt/field/accum.cuh>
 #include "jolt/buckets.cuh"
+#include "jolt/one_hot.cuh"
 #include "jolt/rounds.cuh"
 #include "jolt/trace_row.cuh"
 
@@ -94,9 +96,124 @@ __device__ void finish(const F *src, unsigned terms, F r, F *out) {
     }
     jolt::partial(value, 0, out);
 }
+
+template<class F>
+__device__ F coefficient(const F *eq, unsigned j, unsigned log_width,
+                         unsigned height, unsigned terms) {
+    const unsigned width = 1u << log_width;
+    jolt::Accumulator<F> sum{};
+    for (unsigned s = 0; s < terms; ++s) {
+        sum.add_product(eq[j & (width - 1)], eq[width + (j >> log_width)]);
+        eq += width + height;
+    }
+    return sum.reduce();
+}
+
+template<class F>
+__device__ void coefficients(const uint8_t *rows, unsigned live, unsigned len,
+                             const F *eq, unsigned log_width, unsigned terms,
+                             unsigned fused, F entry, F *out) {
+    const unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= len) return;
+    const unsigned height = len >> log_width;
+    F value = coefficient(eq, j, log_width, height, terms);
+    out[j] = j == 0 ? value + entry : value;
+    if (fused) {
+        const auto *point = eq + terms * ((1u << log_width) + height);
+        out[uint64_t(len)+j] = coefficient(point, j, log_width, height, fused);
+        out[2ull*len+j] = j < live ? increment<F>(reinterpret_cast<const jolt::TraceRow *>(rows)[j]) : F{};
+    }
+}
+
+template<class F>
+struct Pair {
+    F lo, hi;
+};
+
+template<class F>
+__device__ Pair<F> pair(const F *src, F *dst, uint64_t index, unsigned fold, F r) {
+    const uint64_t i = 2*index;
+    if (!fold) return {src[i], src[i+1]};
+    Pair<F> p{bind(src + 2*i, r), bind(src + 2*i + 2, r)};
+    dst[i] = p.lo;
+    dst[i+1] = p.hi;
+    return p;
+}
+
+// Evaluate at 0, 2, ..., degree. The gather runs the same binds, but the
+// host samples those columns after concatenating the workers' shards.
+template<int Max, class F>
+__device__ void cycle(jolt::Selectors<F> ra, unsigned degree, bool fused, unsigned fold,
+                      bool gather, const F *extra, F *bound, F *partials) {
+    const unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint64_t pairs = ra.len / 2;
+    F samples[Max]{};
+    if (j < pairs) {
+        auto c = pair(extra, bound, j, fold, ra.r);
+        if (!gather) {
+            samples[0] = c.lo;
+            const F delta = c.hi - c.lo;
+#pragma unroll
+            for (int t = 1; t < Max; ++t) {
+                if (t < degree) samples[t] = c.hi = c.hi + delta;
+            }
+        }
+        if (fused) {
+            auto a = pair(extra, bound, j+pairs, fold, ra.r);
+            auto b = pair(extra, bound, j+2*pairs, fold, ra.r);
+            if (!gather) {
+                samples[0] = samples[0] + a.lo*b.lo;
+                const F da = a.hi-a.lo, db = b.hi-b.lo;
+#pragma unroll
+                for (int t=1; t<Max; ++t) {
+                    if (t < degree) {
+                        a.hi = a.hi + da;
+                        b.hi = b.hi + db;
+                        samples[t] = samples[t] + a.hi*b.hi;
+                    }
+                }
+            }
+        }
+        for (unsigned col = 0; col < ra.chunks.bytecode; ++col) {
+            const F lo = ra.value(col, 2*j);
+            F hi = ra.value(col, 2*j+1);
+            if (!gather) {
+                samples[0] = samples[0] * lo;
+                const F delta = hi-lo;
+#pragma unroll
+                for (int t=1; t<Max; ++t) {
+                    if (t < degree) {
+                        hi = hi + delta;
+                        samples[t] = samples[t] * hi;
+                    }
+                }
+            }
+        }
+    }
+    if (gather) return;
+#pragma unroll
+    for (int t=0; t<Max; ++t) {
+        if (t < degree) jolt::partial(samples[t], t, partials);
+    }
+}
+
 }
 
 #define BYTECODE(F, suffix)                                                                                   \
+    extern "C" __global__ void bytecode_coefficients__##suffix(                                               \
+        const uint8_t *rows, uint32_t live, uint32_t len, const F *eq, uint32_t log_width,                    \
+        uint32_t terms, uint32_t fused, F entry, F *out) {                                                    \
+        bytecode::coefficients(rows,live,len,eq,log_width,terms,fused,entry,out);                             \
+    }                                                                                                         \
+    extern "C" __global__ void bytecode_cycle__##suffix(                                                      \
+        const uint32_t *pc, uint32_t live, uint32_t cols, uint32_t bits, const F *branches,                   \
+        const F *src, F *dst, uint32_t len, uint32_t width, uint32_t mode, F r,                               \
+        uint32_t degree, uint32_t fused, uint32_t fold, uint32_t gather,                                      \
+        const F *extra, F *bound, F *partials) {                                                              \
+        const jolt::Selectors<F> ra{{nullptr,pc,nullptr,live},{0,cols,0,bits},branches,src,dst,               \
+                                      len,width,mode,r};                                                      \
+        bytecode::cycle<bytecode::max_degree>(ra,degree,fused,fold,gather,extra,bound,partials);              \
+    }                                                                                                         \
     extern "C" __global__ void bytecode_clear__##suffix(uint64_t *sums, uint32_t n) {                         \
         const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;                                             \
         if (i < n) sums[i] = 0;                                                                               \

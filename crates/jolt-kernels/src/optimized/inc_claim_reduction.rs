@@ -12,12 +12,15 @@
 use jolt_claims::protocols::jolt::geometry::claim_reductions::increments::{
     ram_inc_reduced, rd_inc_reduced,
 };
-use jolt_claims::protocols::jolt::JoltOpeningId;
+use jolt_claims::protocols::jolt::{IncClaimReductionPublic, JoltDerivedId, JoltOpeningId};
 use jolt_field::JoltField;
 use jolt_poly::{Polynomial, UnivariatePoly};
 use jolt_sumcheck::{ProveRounds, SumcheckError};
 use jolt_utils::unsafe_allocate_zero_vec;
-use jolt_verifier::stages::relations::{ConcreteSumcheck, SumcheckInputClaims};
+use jolt_verifier::stages::relations::{
+    ConcreteSumcheck, ConcreteSumcheckChallenges, SumcheckInputClaims, SumcheckInputPoints,
+    SumcheckOutputPoints,
+};
 use jolt_verifier::stages::stage6b::inc_claim_reduction::{
     IncClaimReduction, IncClaimReductionOutputClaims,
 };
@@ -26,11 +29,12 @@ use jolt_witness::{JoltWitnessPlane, WitnessBundle};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
+use super::cycle_reduction::{CycleReduction, CycleScanner};
 #[cfg(feature = "parallel")]
 use super::support::merge_evals;
 use super::support::{
-    bind_all, eq_table, pair, par_sum_pair_groups, round_poly_from_skipped_evals, scaled_eq_table,
-    BundleStore, RoundProgress,
+    bind_all, eq_table, gamma_powers_array, pair, par_sum_pair_groups, pin_derived_term,
+    round_poly_from_skipped_evals, scaled_eq_table, BundleStore, RoundProgress,
 };
 use crate::{
     KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
@@ -57,41 +61,98 @@ impl<F: JoltField> PrepareKernel<F, IncClaimReduction<F>> for OptimizedIncClaimR
     }
 }
 
+fn validate_shape<F: JoltField>(
+    witness: &dyn JoltWitnessPlane<F>,
+    relation: &IncClaimReduction<F>,
+) -> Result<usize, KernelError<F>> {
+    let cycle_points = relation.cycle_points();
+    for point in cycle_points {
+        if point.len() != relation.rounds() || point.len() >= usize::BITS as usize {
+            return Err(KernelError::InvariantViolation {
+                reason: "increment reduction cycle point has the wrong variable count",
+            });
+        }
+    }
+    let cycles = 1usize << relation.rounds();
+    for id in [ram_inc_reduced(), rd_inc_reduced()] {
+        let rows = witness.shape(id.polynomial_id())?.rows();
+        if rows != cycles {
+            return Err(KernelError::TableSizeMismatch {
+                table: format!("{id:?}"),
+                expected: cycles,
+                got: rows,
+            });
+        }
+    }
+
+    Ok(cycles)
+}
+
+impl OptimizedIncClaimReduction {
+    #[doc(hidden)]
+    pub fn with_scanner<F: JoltField, S: CycleScanner<F, 4, 2>>(
+        witness: &dyn JoltWitnessPlane<F>,
+        inputs: ProverInputs<'_, F, IncClaimReduction<F>>,
+        scanner: S,
+    ) -> Result<Box<dyn SumcheckKernel<F, Relation = IncClaimReduction<F>>>, KernelError<F>> {
+        let _ = validate_shape(witness, inputs.relation)?;
+        Ok(Box::new(CycleReduction::new(
+            inputs.relation.cycle_points(),
+            inputs.challenges.gamma,
+            scanner,
+        )?))
+    }
+}
+
+impl<F: JoltField, S: CycleScanner<F, 4, 2>> SumcheckKernel<F> for CycleReduction<F, S, 4, 2> {
+    type Relation = IncClaimReduction<F>;
+
+    fn output_claims(
+        &mut self,
+        _inputs: &SumcheckInputClaims<F, Self::Relation>,
+    ) -> Result<IncClaimReductionOutputClaims<F>, SumcheckKernelError<F>> {
+        let [ram_inc, rd_inc] = self.outputs()?;
+        Ok(IncClaimReductionOutputClaims { ram_inc, rd_inc })
+    }
+
+    fn validate_derived_tables(
+        &self,
+        relation: &Self::Relation,
+        input_points: &SumcheckInputPoints<F, Self::Relation>,
+        output_points: &SumcheckOutputPoints<F, Self::Relation>,
+        challenges: &ConcreteSumcheckChallenges<F, Self::Relation>,
+    ) -> Result<(), SumcheckKernelError<F>> {
+        let ids = [
+            IncClaimReductionPublic::EqRamReadWrite,
+            IncClaimReductionPublic::EqRamValCheck,
+            IncClaimReductionPublic::EqRegistersReadWrite,
+            IncClaimReductionPublic::EqRegistersValEvaluation,
+        ];
+        for (id, bound) in ids.into_iter().zip(self.bound_eq()?) {
+            pin_derived_term(
+                relation,
+                JoltDerivedId::from(id),
+                input_points,
+                output_points,
+                challenges,
+                bound,
+            )?;
+        }
+        Ok(())
+    }
+}
+
 impl<F: JoltField> IncKernel<F> {
     fn new(
         witness: &dyn JoltWitnessPlane<F>,
         inputs: ProverInputs<'_, F, IncClaimReduction<F>>,
     ) -> Result<Self, KernelError<F>> {
         let relation = inputs.relation;
+        let cycles = validate_shape(witness, relation)?;
         let cycle_points = relation.cycle_points();
-        for point in cycle_points {
-            if point.len() != relation.rounds() {
-                return Err(KernelError::InvariantViolation {
-                    reason: "increment reduction cycle point has the wrong variable count",
-                });
-            }
-        }
-        let cycles = 1usize << relation.rounds();
-        for id in [ram_inc_reduced(), rd_inc_reduced()] {
-            let rows = witness.shape(id.polynomial_id())?.rows();
-            if rows != cycles {
-                return Err(KernelError::TableSizeMismatch {
-                    table: format!("{id:?}"),
-                    expected: cycles,
-                    got: rows,
-                });
-            }
-        }
-
-        let gamma = inputs.challenges.gamma;
-        let gamma_squared = gamma * gamma;
-        let ram_weights = PairedEq::new(cycle_points[0], F::one(), cycle_points[1], gamma);
-        let rd_weights = PairedEq::new(
-            cycle_points[2],
-            gamma_squared,
-            cycle_points[3],
-            gamma_squared * gamma,
-        );
+        let [a, b, c, d] = gamma_powers_array(inputs.challenges.gamma);
+        let ram_weights = PairedEq::new(cycle_points[0], a, cycle_points[1], b);
+        let rd_weights = PairedEq::new(cycle_points[2], c, cycle_points[3], d);
 
         let incs = if relation.rounds() == 0 {
             // No bind occurs on a single-cycle domain.

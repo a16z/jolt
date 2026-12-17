@@ -34,6 +34,15 @@ fn fixture_with_addresses(
     physical: usize,
     address: impl Fn(usize) -> u64,
 ) -> TraceBackend {
+    fixture_with_ram(log_t, physical, 64, address)
+}
+
+fn fixture_with_ram(
+    log_t: usize,
+    physical: usize,
+    ram_k: usize,
+    address: impl Fn(usize) -> u64,
+) -> TraceBackend {
     let load = JoltInstructionRow {
         instruction_kind: Kind::LD,
         address: 0x8000_0000,
@@ -123,13 +132,22 @@ fn fixture_with_addresses(
         RV64IMAC_JOLT,
     )
     .unwrap();
-    trace_backend(log_t, rows, bytecode)
+    trace_backend_with_ram(log_t, rows, bytecode, ram_k)
 }
 
 fn trace_backend(
     log_t: usize,
     rows: Vec<JoltTraceRow>,
     bytecode: BytecodePreprocessing,
+) -> TraceBackend {
+    trace_backend_with_ram(log_t, rows, bytecode, 64)
+}
+
+fn trace_backend_with_ram(
+    log_t: usize,
+    rows: Vec<JoltTraceRow>,
+    bytecode: BytecodePreprocessing,
+    ram_k: usize,
 ) -> TraceBackend {
     let mut preprocessing = JoltProgramPreprocessing {
         bytecode,
@@ -148,7 +166,7 @@ fn trace_backend(
     TraceBackend::try_new(
         JoltVmWitnessConfig::new(
             log_t,
-            64,
+            ram_k,
             JoltOneHotConfig {
                 log_k_chunk: 4,
                 lookups_ra_virtual_log_k_chunk: 16,
@@ -247,6 +265,7 @@ fn invalid_gang_size_fails_before_opening_devices() {
 mod gpu {
     mod booleanity;
     mod bytecode;
+    mod inc;
     mod initial;
     mod lookup;
     #[cfg(not(feature = "field-inline"))]
@@ -254,8 +273,10 @@ mod gpu {
     mod output;
     #[cfg(not(feature = "field-inline"))]
     mod product;
+    mod ra;
     mod raf;
     mod ram_ra;
+    mod ram_ra_virtualization;
     mod ram_rw;
     mod ram_val;
     mod read_raf;
@@ -268,9 +289,11 @@ mod gpu {
     };
     use jolt_kernels::{
         KernelError, PrepareKernel, ProofSession, ReferenceBackend, SumcheckKernel,
+        SumcheckKernelError,
     };
     use jolt_poly::{EqPlusOnePrefixSuffix, EqPolynomial, Polynomial};
     use jolt_riscv::{CircuitFlags, Flags, JoltInstruction, RamAccess};
+    use jolt_sumcheck::SumcheckError;
     use jolt_verifier::stages::relations::{
         ConcreteSumcheck, SumcheckInputClaims, SumcheckOutputClaims,
     };
@@ -349,6 +372,22 @@ mod gpu {
         }
     }
 
+    fn reference_input_claim<R: ConcreteSumcheck<Scalar>>(
+        expected: &mut dyn SumcheckKernel<Scalar, Relation = R>,
+    ) -> Result<Scalar, SumcheckKernelError<Scalar>> {
+        match expected.prove_round(None, 0, Scalar::from_u64(0)) {
+            Ok(_) => Ok(Scalar::from_u64(0)),
+            Err(SumcheckKernelError::Sumcheck(SumcheckError::RoundCheckFailed {
+                actual, ..
+            })) => Ok(actual),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn round_challenge(round: usize) -> Scalar {
+        Scalar::from_u64(291 + round as u64)
+    }
+
     fn check_rounds<R: ConcreteSumcheck<Scalar>>(
         actual: &mut dyn SumcheckKernel<Scalar, Relation = R>,
         expected: &mut dyn SumcheckKernel<Scalar, Relation = R>,
@@ -366,7 +405,7 @@ mod gpu {
             poly.trim_trailing_zeros();
             got.trim_trailing_zeros();
             assert_eq!(got, poly, "round {round}");
-            let challenge = Scalar::from_u64(291 + round as u64);
+            let challenge = round_challenge(round);
             claim = poly.evaluate(challenge);
             bind = Some(challenge);
         }

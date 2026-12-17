@@ -12,18 +12,20 @@ use jolt_kernels::{KernelError, ProofSession};
 use jolt_riscv::JoltTraceRow;
 use jolt_witness::{JoltWitnessPlane, RandomAccessRows, RowSource};
 
-use crate::abi::{
-    BooleanityKernels, ClaimReductionKernels, InitialKernels, RafKernels, ShiftKernels,
-};
-use crate::booleanity::BooleanityRequest;
+use crate::abi::{ClaimReductionKernels, InitialKernels, RafKernels, ShiftKernels};
+use crate::booleanity::{BooleanityRequest, BooleanityWorker};
 use crate::bytecode::{BytecodeRequest, BytecodeWorker};
+use crate::bytecode_cycle::CycleRequest;
 use crate::claim_reduction::{Reduction, Scan};
 use crate::hot::{Domain, HotWorker};
+use crate::inc::IncRequest;
 use crate::initial::InitialRequest;
 use crate::input::{InputRequest, InputWorker};
 use crate::lookup::LookupWorker;
+use crate::one_hot::{self, Kernels as OneHot};
 use crate::output::{OutputRequest, OutputWorker};
 use crate::precommitted::{PrecommittedRequest, PrecommittedWorker};
+use crate::ra::{VirtualRequest, VirtualRows, VirtualWorker};
 use crate::raf::RafRequest;
 use crate::ram::RamFinal;
 use crate::ram_ra::{RaRequest, RaWorker};
@@ -77,9 +79,11 @@ impl ServiceFactory for Factory {
             input: InputWorker::load(context)?,
             bytecode: BytecodeWorker::load(context)?,
             hot: HotWorker::default(),
-            booleanity: BooleanityKernels::load(context)?,
+            booleanity: BooleanityWorker::load(context)?,
             lookup: LookupWorker::load(context)?,
+            one_hot: one_hot::load(context)?,
             read_raf: ReadRafWorker::load(context)?,
+            virtualization: VirtualWorker::load(context)?,
             reg_rw: RegWorker::load(context)?,
             ram_ra: RaWorker::default(),
             ram_rw: RamWorker::load(context)?,
@@ -103,9 +107,11 @@ struct Worker {
     input: InputWorker,
     bytecode: BytecodeWorker,
     hot: HotWorker,
-    booleanity: BooleanityKernels<Scalar>,
+    booleanity: BooleanityWorker,
     lookup: LookupWorker,
+    one_hot: OneHot,
     read_raf: ReadRafWorker,
+    virtualization: VirtualWorker,
     reg_rw: RegWorker,
     ram_ra: RaWorker,
     ram_rw: RamWorker,
@@ -131,7 +137,10 @@ enum Request {
     Booleanity(BooleanityRequest),
     Lookup,
     ReadRaf(ReadRafRequest),
+    InstructionRa(VirtualRequest),
+    RamVirtual(VirtualRequest),
     Bytecode(BytecodeRequest),
+    BytecodeCycle(CycleRequest),
     Reg(RegRequest),
     Ram(RamRequest),
     GatherRam(Scalar),
@@ -141,6 +150,7 @@ enum Request {
     Initial(InitialRequest),
     Precommitted(PrecommittedRequest),
     Value(ValRequest),
+    Inc(IncRequest),
     RamRa(RaRequest),
     Release,
 }
@@ -189,6 +199,10 @@ impl GangService for Worker {
                 &mut self.reg_rw,
                 scan,
             )?,
+            Request::Inc(scan) => {
+                self.reductions
+                    .scan_inc(context, Self::rows(&self.traces, id)?, scan)?
+            }
             Request::RamRa(scan) => self.ram_ra.scan(
                 context,
                 id,
@@ -197,10 +211,14 @@ impl GangService for Worker {
                 &mut self.ram_rw,
                 scan,
             )?,
-            Request::Booleanity(scan) => {
-                self.booleanity
-                    .scan(context, self.hot.get(id)?, self.lookup.get(id)?, scan)?
-            }
+            Request::Booleanity(scan) => self.booleanity.handle(
+                context,
+                id,
+                &self.one_hot,
+                self.hot.get(id)?,
+                self.lookup.get(id)?,
+                scan,
+            )?,
             Request::Hot(domain) => {
                 if !self.hot.ensure(
                     context,
@@ -223,11 +241,33 @@ impl GangService for Worker {
                 )?;
                 return Ok((Reply::Tables(tables), context.take_transfers()));
             }
+            Request::BytecodeCycle(request) => self.bytecode.cycle(
+                context,
+                id,
+                Self::rows(&self.traces, id)?,
+                self.hot.get(id)?,
+                &self.one_hot,
+                request,
+            )?,
             Request::Bytecode(request) => self.bytecode.handle(
                 context,
                 id,
                 Self::rows(&self.traces, id)?,
                 self.hot.get(id)?,
+                request,
+            )?,
+            Request::InstructionRa(request) => self.virtualization.handle(
+                context,
+                id,
+                VirtualRows::Instruction(self.lookup.get(id)?),
+                &self.one_hot,
+                request,
+            )?,
+            Request::RamVirtual(request) => self.virtualization.handle(
+                context,
+                id,
+                VirtualRows::Ram(self.hot.get(id)?),
+                &self.one_hot,
                 request,
             )?,
             Request::ReadRaf(request) => {
@@ -279,7 +319,9 @@ impl GangService for Worker {
                 self.bytecode.release(id);
                 self.precommitted.release(id);
                 self.read_raf.release(id);
+                self.virtualization.release(id);
                 self.lookup.release(id);
+                self.booleanity.release(id);
                 self.hot.release(id);
                 self.output.release(id);
                 self.final_ram.release(id);
@@ -481,6 +523,13 @@ impl ResidentTrace {
         self.wave(scans.map(Request::Raf))
     }
 
+    pub fn inc(
+        &self,
+        scans: impl Iterator<Item = IncRequest>,
+    ) -> Result<Vec<Vec<Scalar>>, CudaError> {
+        self.wave(scans.map(Request::Inc))
+    }
+
     pub fn ram_ra(
         &self,
         scans: impl Iterator<Item = RaRequest>,
@@ -533,11 +582,32 @@ impl ResidentTrace {
             })
     }
 
+    pub fn bytecode_cycle(
+        &self,
+        requests: impl Iterator<Item = CycleRequest>,
+    ) -> Result<Vec<Vec<Scalar>>, CudaError> {
+        self.wave(requests.map(Request::BytecodeCycle))
+    }
+
     pub fn bytecode(
         &self,
         requests: impl Iterator<Item = BytecodeRequest>,
     ) -> Result<Vec<Vec<Scalar>>, CudaError> {
         self.wave(requests.map(Request::Bytecode))
+    }
+
+    pub fn instruction_ra(
+        &self,
+        requests: impl Iterator<Item = VirtualRequest>,
+    ) -> Result<Vec<Vec<Scalar>>, CudaError> {
+        self.wave(requests.map(Request::InstructionRa))
+    }
+
+    pub fn ram_virtual(
+        &self,
+        requests: impl Iterator<Item = VirtualRequest>,
+    ) -> Result<Vec<Vec<Scalar>>, CudaError> {
+        self.wave(requests.map(Request::RamVirtual))
     }
 
     pub fn read_raf(

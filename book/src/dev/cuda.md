@@ -86,13 +86,32 @@ assembles the round polynomials and checks the openings.
 Bytecode read RAF accumulates cycle equality weights at the bytecode PCs.
 Each worker processes its shard and binds the dense address tables on the
 device. The optimized host kernel supplies the stage values and recovers
-the openings from the reduced tables.
+the openings from the reduced tables. In stage 6b the device evaluates
+the lazy bytecode selectors alongside the cycle coefficients. At 32 pairs
+per worker it returns the bound columns to the optimized host rounds.
 
 Booleanity uses the instruction lookup indices, bytecode PCs and packed RAM
 addresses retained by stage 5. A worker builds missing columns from the
 resident rows. Instruction and bytecode padding select address zero. RAM
 padding contributes no address. The host combines the per-worker histograms
-and runs the optimized address rounds.
+and runs the optimized address rounds. In the stage 6b cycle phase the
+workers expand branch weights lazily and fuse binding with evaluation.
+At 32 pairs per worker the host gathers the bound columns and finishes
+the dense rounds. Even columns with zero batching weight are opened.
+
+Instruction read-address virtualization groups four committed selectors
+per virtual column. Workers reuse the lookup indices and evaluate the
+quartic product while binding the selectors. The host combines the
+samples in worker order and finishes at 32 pairs per worker.
+
+RAM read-address virtualization uses the same cycle binds with the
+packed address map. Workers ignore absent addresses and return the
+remaining selector columns in cycle order.
+
+Dory stage 6b reduces RAM and register increment claims in two passes over
+resident rows. Workers project the signed differences against four cycle
+points, then fold the two increment columns at the prefix challenges.
+The host runs the same split cycle rounds as the RAM read-address reduction.
 
 For scheduled advice and committed program reductions in stages 6b and
 7, the optimized kernels arrange the value and equality columns in opening
