@@ -147,6 +147,11 @@ pub trait DoryCurve: PairingGroup<ScalarField: ChallengeCodec> + Default + Seale
     /// The arkworks affine G1 point.
     type G1Affine: Copy + Send + Sync;
 
+    /// The Dory scheme's
+    /// [`INSTANCE_TAG`](jolt_openings::VerifierCommitmentScheme::INSTANCE_TAG)
+    /// over this curve. Empty for BN254: a tag there would change every
+    /// existing BN254 digest.
+    const INSTANCE_TAG: &'static [u8];
     /// Byte-size cap on a serialized proof, checked before any parsing. Each
     /// implementation asserts at compile time that it covers the largest
     /// proof [`max_proof_bytes`] allows.
@@ -186,6 +191,7 @@ pub const fn max_proof_bytes(rounds: usize, fr: usize, g1: usize, g2: usize, gt:
 /// `batch_g1_additions_multi_affine`.
 macro_rules! impl_dory_curve {
     (
+        instance_tag: $instance_tag:expr,
         max_serialized_proof_bytes: $max_bytes:expr,
         fr_bytes: $fr_bytes:expr,
         g1_bytes: $g1_bytes:expr,
@@ -240,6 +246,7 @@ macro_rules! impl_dory_curve {
             type G1Projective = G1Projective;
             type G1Affine = G1Affine;
 
+            const INSTANCE_TAG: &'static [u8] = $instance_tag;
             const MAX_SERIALIZED_PROOF_BYTES: usize = $max_bytes;
             const FR_BYTES: usize = $fr_bytes;
             const G1_BYTES: usize = $g1_bytes;
@@ -501,6 +508,7 @@ mod bn254 {
     }
 
     impl_dory_curve!(
+        instance_tag: b"",
         max_serialized_proof_bytes: 512 * 1024,
         fr_bytes: 32,
         g1_bytes: 32,
@@ -612,6 +620,7 @@ mod bls12_381 {
     // BN254's 512 KiB cap scaled by the GT width ratio 576 / 384, the
     // element that dominates every round.
     impl_dory_curve!(
+        instance_tag: b"/bls12-381",
         max_serialized_proof_bytes: 768 * 1024,
         fr_bytes: 32,
         g1_bytes: 48,

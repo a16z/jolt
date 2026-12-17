@@ -23,14 +23,14 @@ These polynomial commitments tie together the various algebraic claims generated
 
 | | [Dory](../dory.md) | [Akita](../akita.md) |
 |---|---|---|
-| Cryptographic construction | Elliptic curve pairings over BN254 | Lattice commitments |
-| Proof field | BN254 scalar field | 128-bit prime field |
+| Cryptographic construction | Elliptic curve pairings over BN254, or over BLS12-381 with `bls12-381` | Lattice commitments |
+| Proof field | The curve's scalar field | 128-bit prime field |
 | Trace commitments | Separate commitments to witness polynomials | One native `OneHotTrace` commitment group containing the actual trace columns |
 | Final opening | Random linear combination using additive homomorphism | Native grouped opening across trace, advice, and committed-program objects |
 | Zero knowledge in Jolt | Available with `zk` via [BlindFold](../blindfold.md) | Not currently supported |
 | Selection | Default | `akita` Cargo feature |
 
-Both backends use transparent setup and exploit Jolt's small, sparse witness values. They share the sumcheck and lookup architecture, but their commitment layouts and final [opening proofs](../architecture/opening-proof.md) differ. The prover and verifier must be built for the same protocol; `akita` and `zk` are mutually exclusive. See [backend selection](../../usage/quickstart.md#choosing-a-commitment-backend) for commands and SDK availability.
+Both backends use transparent setup and exploit Jolt's small, sparse witness values. They share the sumcheck and lookup architecture, but their commitment layouts and final [opening proofs](../architecture/opening-proof.md) differ. The prover and verifier must be built for the same protocol; `akita` and `zk` are mutually exclusive, and `bls12-381` excludes `akita` and `field-inline`. See [backend selection](../../usage/quickstart.md#choosing-a-commitment-backend) for commands and SDK availability.
 
 ## Further Reading
 

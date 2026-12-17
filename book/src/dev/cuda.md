@@ -99,6 +99,8 @@ device rows still belong to a single proof.
 
 ## Build and run
 
+The profiler and `e2e_matrix` cannot combine `cuda` with `bls12-381`.
+
 Use Linux, a CUDA driver supporting stream-ordered memory pools, and a GPU
 of compute capability 7.5 or newer. The default build targets
 `75;80;86;89;90;120` and needs nvcc 12.8 or later with those targets.
