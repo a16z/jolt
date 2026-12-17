@@ -542,10 +542,11 @@ mod tests {
             num_rows: usize,
             nonzero_prefix: usize,
             num_reps: usize,
+            seed: u64,
         ) -> Arc<dyn TraceOneHotRows> {
             let mut words = Vec::with_capacity(num_reps * 5);
             for i in 0..num_reps {
-                let idx = i as u64;
+                let idx = (seed << 32) | i as u64;
                 let x = idx.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x1234_5678_9abc_def0;
                 let y = idx.wrapping_mul(0xd1b5_4a32_d192_ed03) ^ 0xfedc_ba98_7654_3210;
                 let ram_p1 = match i % 5 {
@@ -770,7 +771,7 @@ mod tests {
             ram_cols: 5,
         };
         let (num_columns, nonzero_prefix) = (41usize, 70_003usize);
-        let rows = SyntheticCycleRows::build(layout, 1 << 17, nonzero_prefix, 50_017);
+        let rows = SyntheticCycleRows::build(layout, 1 << 17, nonzero_prefix, 50_017, 0);
         let cols = TraceOneHotColumn::new(ONE_HOT_K, RING_D, rows).unwrap();
         let source = &cols[0];
         let cycle_rows = source.rows.packed_cycle_rows().unwrap();
@@ -895,6 +896,7 @@ mod tests {
                 positions * ROWS_PER_RING,
                 prefix_rings * ROWS_PER_RING,
                 positions * ROWS_PER_RING,
+                seed,
             );
             let cols = TraceOneHotColumn::new(ONE_HOT_K, RING_D, Arc::clone(&rows)).unwrap();
             let pos_w = make_weights(positions, 53 + seed);

@@ -732,7 +732,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::trace_onehot::tests::{one_hot_trace_proof, test_backend};
+    use crate::trace_onehot::tests::{test_backend, trace_batch_proof};
     use jolt_field::{One, Zero};
 
     static POOL_TEST: Mutex<()> = Mutex::new(());
@@ -748,27 +748,85 @@ mod tests {
             .unwrap()
     }
 
-    static SERVED: AtomicUsize = AtomicUsize::new(0);
+    static BINDS: AtomicUsize = AtomicUsize::new(0);
 
-    fn counting_range(
+    /// Counts served binds of the resident table. Akita binds on a device only
+    /// after it served initialization, rounds 2 and 3, and materialization.
+    struct Served(Box<dyn RangeDevice<AkitaField>>);
+
+    impl RangeDevice<AkitaField> for Served {
+        fn init_resident_prefix(
+            &mut self,
+            e_first: &[AkitaField],
+            e_second: &[AkitaField],
+            tau3: AkitaField,
+            tau2: AkitaField,
+        ) -> Result<Option<Vec<AkitaField>>, AkitaError> {
+            self.0.init_resident_prefix(e_first, e_second, tau3, tau2)
+        }
+
+        fn round2_from_quads(
+            &mut self,
+            quad_values: &[AkitaField],
+        ) -> Result<[AkitaField; 4], AkitaError> {
+            self.0.round2_from_quads(quad_values)
+        }
+
+        fn round3_from_quads(
+            &mut self,
+            quad_values: &[AkitaField],
+            r2: AkitaField,
+        ) -> Result<[AkitaField; 4], AkitaError> {
+            self.0.round3_from_quads(quad_values, r2)
+        }
+
+        fn materialize_resident(
+            &mut self,
+            challenge: AkitaField,
+            eq_first: &[AkitaField],
+            eq_second: &[AkitaField],
+        ) -> Result<Option<[AkitaField; 4]>, AkitaError> {
+            self.0.materialize_resident(challenge, eq_first, eq_second)
+        }
+
+        fn bind(
+            &mut self,
+            challenge: AkitaField,
+            eq_first: &[AkitaField],
+            eq_second: &[AkitaField],
+        ) -> Result<Option<[AkitaField; 4]>, AkitaError> {
+            let sums = self.0.bind(challenge, eq_first, eq_second)?;
+            if sums.is_some() {
+                let _ = BINDS.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(sums)
+        }
+
+        fn live_entries(&self) -> usize {
+            self.0.live_entries()
+        }
+
+        fn into_values(self: Box<Self>) -> Result<Vec<AkitaField>, AkitaError> {
+            self.0.into_values()
+        }
+    }
+
+    fn served_range(
         backing: PackedDigitsBacking<'_>,
         live_digits: usize,
     ) -> Result<Option<Box<dyn RangeDevice<AkitaField>>>, AkitaError> {
-        let device = MetalRange::from_digits_with_min(backing, live_digits, 8)?;
-        if device.is_some() {
-            let _ = SERVED.fetch_add(1, Ordering::Relaxed);
-        }
-        Ok(device)
+        Ok(MetalRange::from_digits_with_min(backing, live_digits, 8)?
+            .map(|device| -> Box<dyn RangeDevice<AkitaField>> { Box::new(Served(device)) }))
     }
 
     #[test]
     fn range_device_proof_matches_cpu_proof() {
         let _pool = POOL_TEST.lock().unwrap();
         assert_eq!(
-            one_hot_trace_proof(|backend| backend.offer_range_device(counting_range)),
-            one_hot_trace_proof(|_| {})
+            trace_batch_proof(|backend| backend.offer_range_device(served_range)),
+            trace_batch_proof(|_| {})
         );
-        assert!(SERVED.load(Ordering::Relaxed) > 0);
+        assert!(BINDS.load(Ordering::Relaxed) > 0);
     }
 
     #[test]

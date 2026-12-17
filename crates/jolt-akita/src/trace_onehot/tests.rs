@@ -30,6 +30,8 @@ use super::digit_windows::{flush_digit_accumulators, DigitWindows};
 use super::ntt_commit::{PreparedNttCommit, MAX_NTT_POSITIONS};
 use super::source::TraceOneHotColumnBatchView;
 use super::traversal::trace_block_task_schedule;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use crate::{adapters::AkitaBackend, AkitaBatchProof};
 use crate::{AkitaChunkProfile, AkitaField, AkitaScheduleArtifacts, AkitaScheme, AkitaSetupParams};
 use jolt_openings::CommitmentScheme;
 use jolt_poly::OneHotPolynomial;
@@ -86,46 +88,61 @@ pub(crate) fn test_backend() -> TestBackend {
     CpuBackend::new(setup.expanded).unwrap()
 }
 
-/// Proves a 2^20-variable trace one-hot opening after `offer` attaches device
-/// hooks to the one-hot backend, with packed digits page-aligned as under
-/// Metal PCS; returns the proof and its argument string.
+/// Proves a trace batch shaped like Jolt's, a 2^20-variable one-hot trace
+/// group beside a 2^21-variable bounded dense group, after `offer` attaches
+/// device hooks to the one-hot backend, with packed digits page-aligned as
+/// under Metal PCS; returns the proof and its argument string. The root
+/// Stage 2 witness has 5,153,792 digits in 80,528 lanes, so a prefix device
+/// serves lane rounds (Akita takes lanes back at 2^16) and a range device
+/// folds its resident table (Akita takes it back at 2^16 entries).
 #[cfg(all(feature = "metal", target_os = "macos"))]
-pub(crate) fn one_hot_trace_proof(
-    offer: impl FnOnce(&crate::adapters::AkitaBackend),
-) -> (crate::AkitaBatchProof, Vec<u8>) {
+pub(crate) fn trace_batch_proof(offer: impl FnOnce(&AkitaBackend)) -> (AkitaBatchProof, Vec<u8>) {
     use akita_params::PolynomialGroupLayout;
     use akita_pcs::custom_source::set_device_shared_buffers;
-    use jolt_openings::{GroupBatchOpening, GroupOpeningClaim};
-    use jolt_poly::MultilinearPoly;
+    use jolt_openings::{
+        CommitmentGroupRole, GroupBatchOpening, GroupOpeningClaim, TaggedGroupOpeningClaim,
+        TransparentObjectSetup,
+    };
+    use jolt_poly::{MultilinearPoly, Polynomial};
     use jolt_transcript::{protocol_tag, prover_transcript, Keccak};
 
-    use crate::{GroupedScheduleParams, AKITA_ONE_HOT_K16};
+    use crate::{DenseGroupLayout, GroupedScheduleParams, AKITA_ONE_HOT_K16};
 
-    const NUM_VARS: usize = 20;
+    const TRACE_VARS: usize = 20;
+    const AUX_VARS: usize = 21;
     set_device_shared_buffers(true);
     let (setup, _) = AkitaScheme::setup(AkitaSetupParams::one_hot_only_grouped(
-        NUM_VARS,
+        TRACE_VARS,
         2,
-        2,
+        3,
         [7; 32],
         AKITA_ONE_HOT_K16,
         Some(GroupedScheduleParams::new(
             None,
             None,
-            Vec::new(),
-            PolynomialGroupLayout::new(NUM_VARS, 2),
+            vec![DenseGroupLayout::Bounded { num_vars: AUX_VARS }],
+            PolynomialGroupLayout::new(TRACE_VARS, 2),
         )),
         AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::new(8, 2)),
     ))
     .unwrap();
     offer(setup.one_hot_backend().unwrap().1);
+    let aux_values: Vec<_> = (0..1u64 << AUX_VARS)
+        .map(|i| AkitaField::from_u64(i.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(17)))
+        .collect();
+    let aux_point: Vec<_> = (0..AUX_VARS)
+        .map(|index| AkitaField::from_u64(11 + 7 * index as u64))
+        .collect();
+    let aux_evaluation = Polynomial::new(aux_values.clone()).evaluate(&aux_point);
+    let (aux_commitment, aux_hint) =
+        AkitaScheme::commit_bounded_object(&setup, AUX_VARS, aux_values, [9; 32]).unwrap();
     let rows = TestRows {
-        rows: 1 << (NUM_VARS - 4),
+        rows: 1 << (TRACE_VARS - 4),
         columns: 2,
         k: AKITA_ONE_HOT_K16,
         committed_zero_column: Some(1),
     };
-    let point: Vec<_> = (0..NUM_VARS)
+    let point: Vec<_> = (0..TRACE_VARS)
         .map(|index| AkitaField::from_u64(2 + 3 * index as u64))
         .collect();
     let evaluations = (0..2)
@@ -143,11 +160,15 @@ pub(crate) fn one_hot_trace_proof(
         })
         .collect();
     let (commitment, hint) =
-        AkitaScheme::commit_trace_one_hot(&setup, [7; 32], Arc::new(rows), &[]).unwrap();
+        AkitaScheme::commit_trace_one_hot(&setup, [7; 32], Arc::new(rows), &[&aux_hint]).unwrap();
+    let aux = TaggedGroupOpeningClaim::new(
+        CommitmentGroupRole::new(1, b"aux", "aux"),
+        GroupOpeningClaim::new(aux_commitment, aux_point, vec![aux_evaluation]),
+    );
     let mut transcript = prover_transcript::<Keccak>(&protocol_tag(b"akita-metal-hook"), b"");
     let proof = AkitaScheme::prove_batch(
         &setup,
-        Vec::new(),
+        vec![(aux, aux_hint)],
         GroupOpeningClaim::new(commitment, point, evaluations),
         hint,
         &mut transcript,

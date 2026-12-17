@@ -1373,7 +1373,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::trace_onehot::tests::{one_hot_trace_proof, test_backend};
+    use crate::trace_onehot::tests::{test_backend, trace_batch_proof};
     use jolt_field::{One, Ring};
 
     static POOL_TEST: Mutex<()> = Mutex::new(());
@@ -1392,28 +1392,109 @@ mod tests {
         MetalPrefix::from_digits_with_min(backing, live_digits, coeff_bits, min_digits)
     }
 
-    static SERVED: AtomicUsize = AtomicUsize::new(0);
+    static SCANS: AtomicUsize = AtomicUsize::new(0);
+    static LANE_ROUNDS: AtomicUsize = AtomicUsize::new(0);
+    static GATHERS: AtomicUsize = AtomicUsize::new(0);
 
-    fn counting_prefix(
+    /// Counts the prefix device calls the proof comparison must reach: served
+    /// initial scans, lane rounds and lane gathers. Akita calls lane rounds
+    /// only after the four norm rounds, the lane bind and an accepted lane phase.
+    struct Served(Box<dyn PrefixDevice<AkitaField>>);
+
+    impl PrefixDevice<AkitaField> for Served {
+        fn initial_scan(
+            &mut self,
+            lane_weights: &[AkitaField],
+            source_segments: &[PrefixSourceSegment<AkitaField>],
+            source_block_count: usize,
+            eq_low: &[AkitaField],
+            eq_high: &[AkitaField],
+            tau2: AkitaField,
+        ) -> Result<Option<PrefixScanOutput<AkitaField>>, AkitaError> {
+            let scan = self.0.initial_scan(
+                lane_weights,
+                source_segments,
+                source_block_count,
+                eq_low,
+                eq_high,
+                tau2,
+            )?;
+            if scan.is_some() {
+                let _ = SCANS.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(scan)
+        }
+
+        fn norm_round(
+            &mut self,
+            lookups: &[AkitaField],
+            first: &[AkitaField],
+            second: &[AkitaField],
+            needs_linear: bool,
+        ) -> Result<[AkitaField; 3], AkitaError> {
+            self.0.norm_round(lookups, first, second, needs_linear)
+        }
+
+        fn into_values(self: Box<Self>) -> Result<Vec<AkitaField>, AkitaError> {
+            self.0.into_values()
+        }
+
+        fn bind_last_for_lane(&mut self, challenge: AkitaField) -> Result<(), AkitaError> {
+            self.0.bind_last_for_lane(challenge)
+        }
+
+        fn enter_lane_phase(&mut self, weights: &[AkitaField]) -> Result<bool, AkitaError> {
+            self.0.enter_lane_phase(weights)
+        }
+
+        fn lane_round(
+            &mut self,
+            challenge: Option<AkitaField>,
+            first: &[AkitaField],
+            second: &[AkitaField],
+            needs_linear: bool,
+        ) -> Result<LaneRoundTotals, AkitaError> {
+            let _ = LANE_ROUNDS.fetch_add(1, Ordering::Relaxed);
+            self.0.lane_round(challenge, first, second, needs_linear)
+        }
+
+        fn gather_lane_witness(
+            &mut self,
+            indices: &[usize],
+            out: &mut Vec<AkitaField>,
+        ) -> Result<(), AkitaError> {
+            let _ = GATHERS.fetch_add(1, Ordering::Relaxed);
+            self.0.gather_lane_witness(indices, out)
+        }
+
+        fn into_lane_values(
+            self: Box<Self>,
+        ) -> Result<(Vec<AkitaField>, Vec<AkitaField>), AkitaError> {
+            self.0.into_lane_values()
+        }
+    }
+
+    fn served_prefix(
         backing: PackedDigitsBacking<'_>,
         live_digits: usize,
         coefficient_bits: usize,
     ) -> Result<Option<Box<dyn PrefixDevice<AkitaField>>>, AkitaError> {
-        let device = MetalPrefix::from_digits_with_min(backing, live_digits, coefficient_bits, 64)?;
-        if device.is_some() {
-            let _ = SERVED.fetch_add(1, Ordering::Relaxed);
-        }
-        Ok(device)
+        Ok(
+            MetalPrefix::from_digits_with_min(backing, live_digits, coefficient_bits, 64)?
+                .map(|device| -> Box<dyn PrefixDevice<AkitaField>> { Box::new(Served(device)) }),
+        )
     }
 
     #[test]
     fn prefix_device_proof_matches_cpu_proof() {
         let _pool = POOL_TEST.lock().unwrap();
         assert_eq!(
-            one_hot_trace_proof(|backend| backend.offer_prefix_device(counting_prefix)),
-            one_hot_trace_proof(|_| {})
+            trace_batch_proof(|backend| backend.offer_prefix_device(served_prefix)),
+            trace_batch_proof(|_| {})
         );
-        assert!(SERVED.load(Ordering::Relaxed) > 0);
+        for served in [&SCANS, &LANE_ROUNDS, &GATHERS] {
+            assert!(served.load(Ordering::Relaxed) > 0);
+        }
     }
 
     #[test]
