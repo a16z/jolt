@@ -271,8 +271,9 @@ impl DeviceKernel<Cycle> for BooleanityCycle {
             return Err(Decline::BelowMinimumSize);
         }
         let layout = Shape::from(dims).plan(local)?;
-        let fields =
-            layout.fields() + layout.shape.columns() + RoundScratch::fields(dims.log_t, cx.workers);
+        let fields = layout.fields()
+            + layout.shape().columns()
+            + RoundScratch::fields(dims.log_t, cx.workers);
         let physical = cx.rows.physical_cycles();
         cx.trace_with(|i| {
             let live = physical.saturating_sub(i * local).min(local);
@@ -404,7 +405,7 @@ impl BooleanityWorker {
                 pairs,
                 plan,
             } => {
-                let shape = layout.shape;
+                let shape = layout.shape();
                 if gamma.len() != shape.columns()
                     || hot.ram.len() != hot.len()
                     || lookup.bits.len() != hot.len() * 2
