@@ -331,6 +331,21 @@ fn streaming_profiles_have_distinct_artifact_and_csv_names() {
     }
 }
 
+#[cfg(feature = "bls12-381")]
+#[test]
+fn bls12_381_runs_have_distinct_artifact_and_csv_names() {
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        args: ProfileArgs,
+    }
+    let args = Cli::try_parse_from(["jolt-prover", "--name", "fibonacci"])
+        .unwrap()
+        .args;
+    assert_eq!(args.benchmark_name(), "fibonacci_bls12_381");
+    assert_eq!(args.trace_name(20), "modular_fibonacci_bls12_381_20");
+}
+
 #[cfg(feature = "akita")]
 #[test]
 fn chunk_profiles_have_distinct_artifact_and_csv_names() {
