@@ -94,6 +94,10 @@ resident rows. Instruction and bytecode padding select address zero. RAM
 padding contributes no address. The host combines the per-worker histograms
 and runs the optimized address rounds.
 
+RAM read-address virtualization uses the same cycle binds with the
+packed address map. Workers ignore absent addresses and return the
+remaining selector columns in cycle order.
+
 The first admitted slot that needs trace rows uploads them once per
 proof. Each CUDA worker can reuse two 4 MiB pinned buffers across proofs.
 The worker overwrites the bytes it will send before each transfer. The
