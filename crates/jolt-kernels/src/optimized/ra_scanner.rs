@@ -1,6 +1,6 @@
 use std::convert::Infallible;
 
-use super::support::{eq_round_error, GruenRoundMessage};
+use super::support::{eq_round_error, GruenRoundMessage, RoundProgress};
 use crate::{KernelError, MaybeAllocative, SumcheckKernelError};
 use jolt_field::JoltField;
 use jolt_poly::{GruenSplitEqPolynomial, Polynomial, UnivariatePoly};
@@ -43,6 +43,36 @@ pub(super) enum RaRound<F: JoltField> {
 }
 
 impl<F: JoltField> RaRound<F> {
+    pub(super) fn begin(
+        progress: &RoundProgress,
+        started: &mut bool,
+        bind: Option<F>,
+        round: usize,
+    ) -> Result<(), SumcheckKernelError<F>> {
+        if *started != bind.is_some()
+            || round != progress.bound() + usize::from(*started)
+            || round >= progress.total()
+        {
+            return Err(SumcheckKernelError::InvariantViolation {
+                reason: "invalid RA virtualization round",
+            });
+        }
+        *started = true;
+        Ok(())
+    }
+
+    pub(super) fn check_final(
+        progress: &RoundProgress,
+        started: bool,
+    ) -> Result<(), SumcheckKernelError<F>> {
+        if !started || progress.bound() + 1 != progress.total() {
+            return Err(SumcheckKernelError::InvariantViolation {
+                reason: "unexpected RA virtualization final bind",
+            });
+        }
+        Ok(())
+    }
+
     pub(super) fn scan(
         scanner: &impl RaScanner<F>,
         eq: &GruenSplitEqPolynomial<F>,
