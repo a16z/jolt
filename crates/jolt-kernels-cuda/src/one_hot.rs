@@ -71,13 +71,21 @@ impl Shape {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Layout {
-    pub shape: Shape,
-    pub local: usize,
+    shape: Shape,
+    local: usize,
     rows: usize,
     width: usize,
 }
 
 impl Layout {
+    pub fn local(self) -> usize {
+        self.local
+    }
+
+    pub fn shape(self) -> Shape {
+        self.shape
+    }
+
     fn base(self) -> usize {
         self.shape.columns() << self.shape.bits
     }
