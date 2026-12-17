@@ -23,12 +23,6 @@ impl Rng {
             .wrapping_add(1_442_695_040_888_963_407);
         self.0
     }
-
-    fn next_field(&mut self) -> AkitaField {
-        let lo = u128::from(self.next_u64());
-        let hi = u128::from(self.next_u64() & 0x7fff_ffff_ffff_ffff);
-        AkitaField::from_u128((hi << 64) | lo)
-    }
 }
 
 fn upload_lookup_plane(
