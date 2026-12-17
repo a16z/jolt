@@ -719,26 +719,6 @@ fn limb_sums_to_part<const D: usize>(sums: &[i64]) -> Part<D> {
         .collect()
 }
 
-pub(in crate::trace_onehot) fn commit_tasks_shared<'a, const D: usize>(
-    source: &TraceOneHotColumn,
-    device: ScopedJoinHandle<'_, Result<Arc<MetalNttCommit>, AkitaError>>,
-    num_tasks: usize,
-    parts_per_block: usize,
-    task_rings: impl Fn(usize) -> (usize, Range<usize>) + Sync,
-    host_prepare: impl FnOnce() -> Option<PreparedNttCommit<'a, D>>,
-) -> Result<Vec<Option<Part<D>>>, AkitaError> {
-    commit_tasks_shared_inner(
-        source,
-        device,
-        num_tasks,
-        parts_per_block,
-        task_rings,
-        host_prepare,
-        #[cfg(test)]
-        None,
-    )
-}
-
 fn sweep_slot_parts(
     num_tasks: usize,
     parts_per_block: usize,
@@ -767,15 +747,19 @@ fn sweep_slot_parts(
     Some(slots)
 }
 
-fn commit_tasks_shared_inner<'a, const D: usize>(
+#[cfg(test)]
+pub(in crate::trace_onehot) static SWEPT_TASKS: AtomicUsize = AtomicUsize::new(0);
+
+pub(in crate::trace_onehot) fn commit_tasks_shared<'a, const D: usize>(
     source: &TraceOneHotColumn,
     device: ScopedJoinHandle<'_, Result<Arc<MetalNttCommit>, AkitaError>>,
     num_tasks: usize,
     parts_per_block: usize,
     task_rings: impl Fn(usize) -> (usize, Range<usize>) + Sync,
     host_prepare: impl FnOnce() -> Option<PreparedNttCommit<'a, D>>,
-    #[cfg(test)] device_batches: Option<&AtomicUsize>,
 ) -> Result<Vec<Option<Part<D>>>, AkitaError> {
+    #[cfg(test)]
+    let swept_before = SWEPT_TASKS.load(Ordering::Acquire);
     let num_columns = source.rows.num_columns();
     let claimed: Vec<_> = (0..num_tasks).map(|_| AtomicBool::new(false)).collect();
     let host_done: Vec<_> = (0..num_tasks).map(|_| AtomicBool::new(false)).collect();
@@ -859,10 +843,6 @@ fn commit_tasks_shared_inner<'a, const D: usize>(
             }
         };
         while let Some((slots, empty)) = pop_sweep(slot_parts) {
-            #[cfg(test)]
-            if let Some(batches) = device_batches {
-                let _ = batches.fetch_add(1, Ordering::AcqRel);
-            }
             for &task in &empty {
                 device_done[task].store(true, Ordering::Relaxed);
             }
@@ -880,6 +860,11 @@ fn commit_tasks_shared_inner<'a, const D: usize>(
             });
             match swept {
                 Ok(()) => {
+                    #[cfg(test)]
+                    let _ = SWEPT_TASKS.fetch_add(
+                        slots.iter().map(|slot| slot.tasks.len()).sum(),
+                        Ordering::AcqRel,
+                    );
                     for slot in &slots {
                         let _ =
                             device_first[slot.block].fetch_min(slot.tasks.start, Ordering::Relaxed);
@@ -947,6 +932,11 @@ fn commit_tasks_shared_inner<'a, const D: usize>(
                 (failed, panicked)
             })
         });
+        // Test builds let the device sweep first, so a parity test cannot pass on host work alone.
+        #[cfg(test)]
+        while SWEPT_TASKS.load(Ordering::Acquire) == swept_before && !device.is_finished() {
+            std::thread::yield_now();
+        }
         let host = host_prepare()
             .ok_or_else(|| AkitaError::InvalidSetup("NTT trace commitment unavailable".into()))?;
         let host_runs: Result<Vec<Vec<(usize, Part<D>)>>, AkitaError> = (0
@@ -1071,8 +1061,6 @@ fn commit_tasks_shared_inner<'a, const D: usize>(
 #[cfg(test)]
 #[expect(clippy::expect_used, reason = "unit test assertions")]
 mod tests {
-    use std::time::{Duration, Instant};
-
     use akita_pcs::custom_source::CommitInnerPlan;
     use jolt_field::{Fp128x8i32, Unreduced, Zero};
 
@@ -1215,28 +1203,24 @@ mod tests {
                 }
             })
             .collect();
-        let device_batches = AtomicUsize::new(0);
+        let swept_before = SWEPT_TASKS.load(Ordering::Acquire);
         let partials = std::thread::scope(|scope| {
             let dev_metal = Arc::clone(&metal);
             let device = scope.spawn(move || Ok(dev_metal));
-            commit_tasks_shared_inner::<RING_D>(
+            commit_tasks_shared::<RING_D>(
                 &source,
                 device,
                 NUM_BLOCKS * PARTS,
                 PARTS,
                 task_rings,
-                || {
-                    let deadline = Instant::now() + Duration::from_secs(5);
-                    while device_batches.load(Ordering::Acquire) < 1 {
-                        assert!(Instant::now() < deadline, "device lanes never swept");
-                        std::thread::yield_now();
-                    }
-                    PreparedNttCommit::<RING_D>::new(&source, plan, &matrix)
-                },
-                Some(&device_batches),
+                || PreparedNttCommit::<RING_D>::new(&source, plan, &matrix),
             )
         })
         .expect("shared commitment");
+        assert!(
+            SWEPT_TASKS.load(Ordering::Acquire) > swept_before,
+            "device lanes never swept"
+        );
         let mut swept = vec![vec![CyclotomicRing::zero(); num_columns]; NUM_BLOCKS];
         for (task, part) in partials.into_iter().enumerate() {
             for (dst, src) in swept[task / PARTS]

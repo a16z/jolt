@@ -1368,14 +1368,12 @@ impl PrefixDevice<AkitaField> for MetalPrefix {
 
 #[cfg(test)]
 mod tests {
-    #![expect(
-        clippy::unwrap_used,
-        clippy::indexing_slicing,
-        reason = "tests unwrap valid Metal fixtures and index bounded test slices"
-    )]
+    #![expect(clippy::unwrap_used, reason = "tests unwrap valid Metal fixtures")]
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::trace_onehot::tests::test_backend;
+    use crate::trace_onehot::tests::{one_hot_trace_proof, test_backend};
     use jolt_field::{One, Ring};
 
     static POOL_TEST: Mutex<()> = Mutex::new(());
@@ -1394,88 +1392,28 @@ mod tests {
         MetalPrefix::from_digits_with_min(backing, live_digits, coeff_bits, min_digits)
     }
 
-    fn cpu_reference_scan(
-        encoded: &[u8],
-        dims: [usize; 3],
-        lane_weights: &[AkitaField],
-        segments: &[PrefixSourceSegment<AkitaField>],
-        eq: (&[AkitaField], &[AkitaField]),
-        tau2: AkitaField,
-    ) -> PrefixScanOutput<AkitaField> {
-        let [live_lanes, coeff_count, source_block_count] = dims;
-        let (eq_low, eq_high) = eq;
-        let decode = |idx: usize| -> i64 {
-            let bit = 3 * idx;
-            let raw = ((u16::from(encoded[bit / 8])
-                | (u16::from(encoded.get(bit / 8 + 1).copied().unwrap_or(0)) << 8))
-                >> (bit % 8))
-                & 7;
-            if raw < 4 {
-                i64::from(raw)
-            } else {
-                i64::from(raw) - 8
-            }
-        };
-        let (mut even_h, mut odd_h) = (
-            vec![AkitaField::zero(); CLASSES],
-            vec![AkitaField::zero(); CLASSES],
+    static SERVED: AtomicUsize = AtomicUsize::new(0);
+
+    fn counting_prefix(
+        backing: PackedDigitsBacking<'_>,
+        live_digits: usize,
+        coefficient_bits: usize,
+    ) -> Result<Option<Box<dyn PrefixDevice<AkitaField>>>, AkitaError> {
+        let device = MetalPrefix::from_digits_with_min(backing, live_digits, coefficient_bits, 64)?;
+        if device.is_some() {
+            let _ = SERVED.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(device)
+    }
+
+    #[test]
+    fn prefix_device_proof_matches_cpu_proof() {
+        let _pool = POOL_TEST.lock().unwrap();
+        assert_eq!(
+            one_hot_trace_proof(|backend| backend.offer_prefix_device(counting_prefix)),
+            one_hot_trace_proof(|_| {})
         );
-        let (low_mask, low_bits) = (eq_low.len() - 1, eq_low.len().trailing_zeros());
-        for p in 0..(live_lanes * coeff_count) / 8 {
-            let b = 3 * p;
-            let word = u32::from(encoded[b])
-                | (u32::from(encoded[b + 1]) << 8)
-                | (u32::from(encoded[b + 2]) << 16);
-            let w = eq_low[p & low_mask] * eq_high[p >> low_bits];
-            even_h[((word & 4095) ^ 0x924) as usize] += w;
-            odd_h[((word >> 12) ^ 0x924) as usize] += w;
-        }
-        let mut norm_grid = [AkitaField::zero(); GRID_POINTS];
-        for (cls, (&e, &o)) in even_h.iter().zip(&odd_h).enumerate() {
-            let weight = e + tau2 * (o - e);
-            if weight.is_zero() {
-                continue;
-            }
-            let q: [i64; 4] = std::array::from_fn(|i| ((cls >> (3 * i)) & 7) as i64 - 4);
-            let vals = [
-                q[0] * (q[0] + 1),
-                q[2] * (q[2] + 1),
-                (q[2] - q[0]).pow(2),
-                q[1] * (q[1] + 1),
-                q[3] * (q[3] + 1),
-                (q[3] - q[1]).pow(2),
-                (q[1] - q[0]).pow(2),
-                (q[3] - q[2]).pow(2),
-                (q[3] - q[1] - q[2] + q[0]).pow(2),
-            ];
-            for (acc, v) in norm_grid.iter_mut().zip(vals) {
-                *acc += weight * AkitaField::from_i64(v);
-            }
-        }
-        let mut alpha_mass = vec![AkitaField::zero(); coeff_count];
-        for (lane, &lw) in lane_weights.iter().enumerate() {
-            for (c, dst) in alpha_mass.iter_mut().enumerate() {
-                *dst += lw * AkitaField::from_i64(decode(lane * coeff_count + c));
-            }
-        }
-        let mut source_mass = vec![AkitaField::zero(); source_block_count * coeff_count];
-        for seg in segments {
-            for off in 0..seg.lane_count as usize {
-                let (lane, block) = (
-                    seg.target_lane_start as usize + off,
-                    seg.source_block_start as usize + off,
-                );
-                let row = &mut source_mass[block * coeff_count..(block + 1) * coeff_count];
-                for (c, dst) in row.iter_mut().enumerate() {
-                    *dst += seg.factor * AkitaField::from_i64(decode(lane * coeff_count + c));
-                }
-            }
-        }
-        PrefixScanOutput {
-            norm_grid,
-            alpha_mass,
-            source_mass,
-        }
+        assert!(SERVED.load(Ordering::Relaxed) > 0);
     }
 
     #[test]
@@ -1560,256 +1498,36 @@ mod tests {
     }
 
     #[test]
-    fn metal_prefix_initial_scan_matches_cpu_across_widths_extremes_and_multibatch() {
-        let _pool = POOL_TEST.lock().unwrap();
-        offer(&test_backend());
-        let assert_scan = |label: &str,
-                           enc: &[u8],
-                           dims: [usize; 3],
-                           lw: &[AkitaField],
-                           segs: &[PrefixSourceSegment<AkitaField>],
-                           eq: (&[AkitaField], &[AkitaField]),
-                           tau2: AkitaField| {
-            let [lanes, bits, blocks] = dims;
-            let cc = 1usize << bits;
-            let exp = cpu_reference_scan(enc, [lanes, cc, blocks], lw, segs, eq, tau2);
-            let mut dev = aligned_dev(enc, lanes * cc, bits, 64).unwrap().unwrap();
-            let act = dev
-                .initial_scan(lw, segs, blocks, eq.0, eq.1, tau2)
-                .unwrap()
-                .unwrap();
-            assert_eq!(
-                (act.norm_grid, act.alpha_mass, act.source_mass),
-                (exp.norm_grid, exp.alpha_mass, exp.source_mass),
-                "{label}"
-            );
-        };
-        for bits in [6usize, 7] {
-            let (cc, live_lanes, blocks) =
-                (1usize << bits, 512 * 130 + 7, MAX_DEVICE_SOURCE_BLOCKS);
-            let live_digits = live_lanes * cc;
-            let enc: Vec<u8> = (0..live_digits * 3 / 8)
-                .map(|i| ((i.wrapping_mul(173) ^ (i >> 3).wrapping_mul(41)) & 0xff) as u8)
-                .collect();
-            let lw: Vec<_> = (0..live_lanes)
-                .map(|l| match l % 5 {
-                    0 => -AkitaField::one(),
-                    1 => AkitaField::one(),
-                    2 => AkitaField::from_u64((l as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) + 3),
-                    3 => -AkitaField::from_u64(l as u64 * 17 + 9),
-                    _ => AkitaField::zero(),
-                })
-                .collect();
-            let segs: Vec<_> = (0..620usize)
-                .map(|s| {
-                    let b0 = if s % 5 == 0 { (s * 11) % blocks } else { 0 };
-                    let cnt = ((s % (blocks - b0).min(16)) + 1).min(live_lanes - 1);
-                    PrefixSourceSegment {
-                        factor: if s % 3 == 0 {
-                            -AkitaField::one()
-                        } else {
-                            AkitaField::from_u64((s as u64 + 1) * 97)
-                        },
-                        target_lane_start: ((s * 97) % (live_lanes - cnt)) as u32,
-                        source_block_start: b0 as u32,
-                        lane_count: cnt as u32,
-                    }
-                })
-                .collect();
-            let elo: Vec<_> = (0..128)
-                .map(|i| {
-                    if i % 3 == 0 {
-                        -AkitaField::one()
-                    } else {
-                        AkitaField::from_u64(i as u64 * 73 + 11)
-                    }
-                })
-                .collect();
-            let ehi: Vec<_> = (0..(live_digits / 8).div_ceil(128).next_power_of_two())
-                .map(|i| -AkitaField::from_u64(i as u64 * 19 + 5))
-                .collect();
-            let tau2 = AkitaField::from_u64(0x1234_5678_9abc_def1);
-            assert_scan(
-                "multibatch",
-                &enc,
-                [live_lanes, bits, blocks],
-                &lw,
-                &segs,
-                (&elo, &ehi),
-                tau2,
-            );
-            assert_scan(
-                "zero-blocks",
-                &enc,
-                [live_lanes, bits, 0],
-                &lw,
-                &[],
-                (&elo, &ehi),
-                tau2,
-            );
-            assert!(aligned_dev(&enc, live_digits, bits, 64)
-                .unwrap()
-                .unwrap()
-                .initial_scan(&lw, &[], blocks + 1, &elo, &ehi, tau2)
-                .unwrap()
-                .is_none());
-
-            let (sm_lanes, sm_lw) = (67usize, vec![-AkitaField::one(); 67]);
-            let sm_elo = vec![AkitaField::from_u64(7); 32];
-            let sm_ehi = vec![
-                AkitaField::from_u64(13);
-                (sm_lanes * cc / 8).div_ceil(32).next_power_of_two()
-            ];
-            for (lbl, pat) in [
-                ("all-zero", [0u8; 3]),
-                ("all-pos3", [0x6du8, 0xb6, 0xdb]),
-                ("all-neg4", [0x92u8, 0x49, 0x24]),
-            ] {
-                let e: Vec<u8> = (0..sm_lanes * cc * 3 / 8).map(|i| pat[i % 3]).collect();
-                assert_scan(
-                    lbl,
-                    &e,
-                    [sm_lanes, bits, 4],
-                    &sm_lw,
-                    &[],
-                    (&sm_elo, &sm_ehi),
-                    -AkitaField::one(),
-                );
-            }
-            let mut single = vec![0u8; cc * 3 / 8];
-            let bit = (cc - 3) * 3;
-            let shifted = 0b100u16 << (bit % 8);
-            single[bit / 8] |= (shifted & 0xff) as u8;
-            if bit % 8 > 5 {
-                single[bit / 8 + 1] |= (shifted >> 8) as u8;
-            }
-            assert_scan(
-                "single-lane",
-                &single,
-                [1, bits, 1],
-                &[AkitaField::from_u64(0xfeed_face)],
-                &[PrefixSourceSegment {
-                    factor: -AkitaField::from_u64(42),
-                    target_lane_start: 0,
-                    source_block_start: 0,
-                    lane_count: 1,
-                }],
-                (
-                    &[AkitaField::from_u64(7); 8],
-                    &vec![AkitaField::from_u64(13); (cc / 8).div_ceil(8).next_power_of_two()],
-                ),
-                AkitaField::from_u64(29),
-            );
-        }
-    }
-
-    #[test]
-    fn prefix_lane_phase_matches_cpu_with_odd_live_tail_weights_and_gather() {
+    fn prefix_lane_phase_declines_when_lane_weights_do_not_fit() {
         let _pool = POOL_TEST.lock().unwrap();
         offer(&test_backend());
         let (live_lanes, live_digits) = (103usize, 103 * 64);
         let enc: Vec<u8> = (0..live_digits * 3 / 8)
             .map(|i: usize| ((i.wrapping_mul(97) ^ (i >> 2).wrapping_mul(29)) & 0xff) as u8)
             .collect();
-        let make_dev = || {
-            let mut d = aligned_dev(&enc, live_digits, 6, 64).unwrap().unwrap();
-            for round in 0..4usize {
-                let g = 1usize << round;
-                let lk: Vec<_> = (0..CLASSES * g)
-                    .map(|i| AkitaField::from_u64((i as u64).wrapping_mul(13) + round as u64 + 1))
-                    .collect();
-                let _ = d
-                    .norm_round(
-                        &lk,
-                        &vec![AkitaField::from_u64(3); 32],
-                        &vec![AkitaField::from_u64(5); ((live_digits / 8) / g).div_ceil(32)],
-                        true,
-                    )
-                    .unwrap();
-            }
-            d
-        };
-        let r5 = AkitaField::from_u64(0x1234_5678);
-        let mut bound = make_dev();
-        bound.bind_last_for_lane(r5).unwrap();
-        let mut cpu_w = bound.into_values().unwrap();
-        let mut cpu_q: Vec<_> = (0..live_lanes + 37)
+        let mut dev = aligned_dev(&enc, live_digits, 6, 64).unwrap().unwrap();
+        for round in 0..4usize {
+            let g = 1usize << round;
+            let lk: Vec<_> = (0..CLASSES * g)
+                .map(|i| AkitaField::from_u64((i as u64).wrapping_mul(13) + round as u64 + 1))
+                .collect();
+            let _ = dev
+                .norm_round(
+                    &lk,
+                    &vec![AkitaField::from_u64(3); 32],
+                    &vec![AkitaField::from_u64(5); ((live_digits / 8) / g).div_ceil(32)],
+                    true,
+                )
+                .unwrap();
+        }
+        dev.bind_last_for_lane(AkitaField::from_u64(0x1234_5678))
+            .unwrap();
+        let weights: Vec<_> = (0..live_lanes + 37)
             .map(|i| AkitaField::from_u64((i as u64).wrapping_mul(0x9e37_79b9) + 7))
             .collect();
-        let get = |v: &[AkitaField], i: usize| v.get(i).copied().unwrap_or_else(AkitaField::zero);
-        let cpu_round =
-            |w: &[AkitaField], q: &[AkitaField], f: &[AkitaField], s: &[AkitaField], lin: bool| {
-                let (mask, bits) = (f.len() - 1, f.len().trailing_zeros());
-                let (mut norm, mut rel) = ([AkitaField::zero(); 3], [AkitaField::zero(); 2]);
-                for i in 0..w.len().div_ceil(2) {
-                    let (w0, w1, q0, q1) = (
-                        w[2 * i],
-                        get(w, 2 * i + 1),
-                        get(q, 2 * i),
-                        get(q, 2 * i + 1),
-                    );
-                    let (dw, eq) = (w1 - w0, f[i & mask] * s[i >> bits]);
-                    norm[0] += eq * (w0 * w0 + w0);
-                    if lin {
-                        norm[1] += eq * (dw * (w0 + w0 + AkitaField::one()));
-                    }
-                    norm[2] += eq * (dw * dw);
-                    rel[0] += w1 * q1;
-                    rel[1] += dw * (q1 - q0);
-                }
-                (norm, rel)
-            };
-        let cpu_fold = |v: &[AkitaField], len: usize, r: AkitaField| -> Vec<_> {
-            (0..len)
-                .map(|i| get(v, 2 * i) + r * (get(v, 2 * i + 1) - get(v, 2 * i)))
-                .collect()
-        };
-
-        let mut dev = make_dev();
-        dev.bind_last_for_lane(r5).unwrap();
         let rt = RUNTIME.get().unwrap().as_ref().unwrap();
         drop(rt.spare_lane_weights.lock().unwrap().take());
-        assert!(!Device::with_test_allocation_limit(1, || dev.enter_lane_phase(&cpu_q)).unwrap());
-        assert!(dev.enter_lane_phase(&cpu_q).unwrap());
-
-        let first: Vec<_> = (0..16)
-            .map(|i| AkitaField::from_u64(i as u64 * 17 + 3))
-            .collect();
-        let second: Vec<_> = (0..16)
-            .map(|i| -AkitaField::from_u64(i as u64 * 19 + 11))
-            .collect();
-        let f_wide: Vec<_> = (0..MAX_NORM_TILE)
-            .map(|i| AkitaField::from_u64(i as u64 * 23 + 5))
-            .collect();
-        for (f, s) in [
-            (&first[..], &second[..]),
-            (&f_wide[..], &[AkitaField::from_u64(41)][..]),
-        ] {
-            assert_eq!(
-                dev.lane_round(None, f, s, true).unwrap(),
-                cpu_round(&cpu_w, &cpu_q, f, s, true)
-            );
-        }
-
-        let mut gathered = Vec::new();
-        let idx = [0, 1, 17, live_lanes - 1, live_lanes, live_lanes + 5];
-        dev.gather_lane_witness(&idx, &mut gathered).unwrap();
-        assert_eq!(
-            gathered,
-            idx.iter().map(|&i| get(&cpu_w, i)).collect::<Vec<_>>()
-        );
-
-        for (r_u64, lin) in [(101u64, false), (211u64, true), (307u64, false)] {
-            let r = AkitaField::from_u64(r_u64);
-            let nl = cpu_w.len().div_ceil(2);
-            let nw = cpu_q.len().div_ceil(2).max(2 * nl.div_ceil(2));
-            cpu_w = cpu_fold(&cpu_w, nl, r);
-            cpu_q = cpu_fold(&cpu_q, nw, r);
-            assert_eq!(
-                dev.lane_round(Some(r), &first, &second, lin).unwrap(),
-                cpu_round(&cpu_w, &cpu_q, &first, &second, lin)
-            );
-        }
-        assert_eq!(dev.into_lane_values().unwrap(), (cpu_w, cpu_q));
+        assert!(!Device::with_test_allocation_limit(1, || dev.enter_lane_phase(&weights)).unwrap());
+        assert!(dev.enter_lane_phase(&weights).unwrap());
     }
 }

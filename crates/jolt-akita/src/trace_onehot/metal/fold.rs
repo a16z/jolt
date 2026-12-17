@@ -239,13 +239,6 @@ fn prewire_sender(runtime: &'static Runtime) -> Option<&'static SyncSender<Prewi
 pub(in crate::trace_onehot) fn prewire_cycle_rows_for_fold<const D: usize>(
     source: &TraceOneHotColumn,
 ) {
-    prewire_cycle_rows_with_min_bytes::<D>(source, PREWIRE_MIN_BYTES);
-}
-
-pub(in crate::trace_onehot) fn prewire_cycle_rows_with_min_bytes<const D: usize>(
-    source: &TraceOneHotColumn,
-    min_bytes: usize,
-) {
     if D != RING_D || source.one_hot_k != ONE_HOT_K {
         return;
     }
@@ -259,7 +252,7 @@ pub(in crate::trace_onehot) fn prewire_cycle_rows_with_min_bytes<const D: usize>
         return;
     };
     if cycle_rows.words.len() < used_words
-        || used_words.saturating_mul(size_of::<u64>()) < min_bytes
+        || used_words.saturating_mul(size_of::<u64>()) < PREWIRE_MIN_BYTES
     {
         return;
     }
@@ -794,9 +787,7 @@ mod tests {
         let _lock = POOLED_PIN_TEST_LOCK
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let Ok(rt) = runtime() else {
-            return;
-        };
+        let rt = runtime().unwrap();
         clear_test_pools();
         let make_done = || -> PrewireDone { Arc::new((Mutex::new(false), Condvar::new())) };
 
@@ -872,9 +863,7 @@ mod tests {
         let _lock = POOLED_PIN_TEST_LOCK
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if runtime().is_err() {
-            return;
-        }
+        let _ = runtime().unwrap();
         clear_test_pools();
         let (blocks, block_positions) = (2usize, 4usize);
         let num_reps = blocks * block_positions * ROWS_PER_RING;

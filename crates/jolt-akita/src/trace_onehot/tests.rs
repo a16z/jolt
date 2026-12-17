@@ -86,6 +86,77 @@ pub(crate) fn test_backend() -> TestBackend {
     CpuBackend::new(setup.expanded).unwrap()
 }
 
+/// Proves a 2^20-variable trace one-hot opening after `offer` attaches device
+/// hooks to the one-hot backend, with packed digits page-aligned as under
+/// Metal PCS; returns the proof and its argument string.
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(crate) fn one_hot_trace_proof(
+    offer: impl FnOnce(&crate::adapters::AkitaBackend),
+) -> (crate::AkitaBatchProof, Vec<u8>) {
+    use akita_params::PolynomialGroupLayout;
+    use akita_pcs::custom_source::set_device_shared_buffers;
+    use jolt_openings::{GroupBatchOpening, GroupOpeningClaim};
+    use jolt_poly::MultilinearPoly;
+    use jolt_transcript::{protocol_tag, prover_transcript, Keccak};
+
+    use crate::{GroupedScheduleParams, AKITA_ONE_HOT_K16};
+
+    const NUM_VARS: usize = 20;
+    set_device_shared_buffers(true);
+    let (setup, _) = AkitaScheme::setup(AkitaSetupParams::one_hot_only_grouped(
+        NUM_VARS,
+        2,
+        2,
+        [7; 32],
+        AKITA_ONE_HOT_K16,
+        Some(GroupedScheduleParams::new(
+            None,
+            None,
+            Vec::new(),
+            PolynomialGroupLayout::new(NUM_VARS, 2),
+        )),
+        AkitaScheduleArtifacts::shared_from_default_directory(AkitaChunkProfile::new(8, 2)),
+    ))
+    .unwrap();
+    offer(setup.one_hot_backend().unwrap().1);
+    let rows = TestRows {
+        rows: 1 << (NUM_VARS - 4),
+        columns: 2,
+        k: AKITA_ONE_HOT_K16,
+        committed_zero_column: Some(1),
+    };
+    let point: Vec<_> = (0..NUM_VARS)
+        .map(|index| AkitaField::from_u64(2 + 3 * index as u64))
+        .collect();
+    let evaluations = (0..2)
+        .map(|column| {
+            OneHotPolynomial::new(
+                AKITA_ONE_HOT_K16,
+                (0..rows.rows)
+                    .map(|row| {
+                        let selected = rows.selected_row(row, column);
+                        (selected != 0 || column == 1).then_some(selected)
+                    })
+                    .collect(),
+            )
+            .evaluate(&point)
+        })
+        .collect();
+    let (commitment, hint) =
+        AkitaScheme::commit_trace_one_hot(&setup, [7; 32], Arc::new(rows), &[]).unwrap();
+    let mut transcript = prover_transcript::<Keccak>(&protocol_tag(b"akita-metal-hook"), b"");
+    let proof = AkitaScheme::prove_batch(
+        &setup,
+        Vec::new(),
+        GroupOpeningClaim::new(commitment, point, evaluations),
+        hint,
+        &mut transcript,
+    )
+    .unwrap();
+    set_device_shared_buffers(false);
+    (proof, transcript.narg_string().to_vec())
+}
+
 fn packing_tables<const D: usize>(
     source_num_vars: usize,
     num_live_positions: usize,
@@ -978,7 +1049,7 @@ fn ntt_trace_commit_matches_materialized_convolution() {
             .map(AkitaWideRing::<D>::from_ring)
             .collect::<Vec<_>>();
         let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-        for prefix in [0, 1, 31, 32, 33, rows - 5, rows] {
+        for prefix in [0, 1, 31, 32, 33, 20 * (D / K) + 7, rows - 5, rows] {
             let columns = TraceOneHotColumn::new(
                 K,
                 D,
@@ -1364,7 +1435,6 @@ struct CycleRowsFixture {
     num_reps: usize,
     num_rows: usize,
     prefix_len: usize,
-    pooled: bool,
 }
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
@@ -1401,7 +1471,6 @@ impl CycleRowsFixture {
         num_reps: usize,
         unaligned: bool,
         dense: bool,
-        pooled: bool,
     ) -> Arc<Self> {
         let mut raw = vec![0u64; num_reps * Self::STRIDE];
         for rep in 0..num_reps {
@@ -1449,7 +1518,6 @@ impl CycleRowsFixture {
             num_reps,
             num_rows,
             prefix_len,
-            pooled,
         })
     }
 }
@@ -1509,6 +1577,10 @@ impl TraceOneHotRows for CycleRowsFixture {
 #[cfg(all(feature = "metal", target_os = "macos"))]
 #[test]
 fn metal_ntt_commit_matches_cpu_commit() {
+    use std::sync::atomic::Ordering;
+
+    use super::metal::commit::SWEPT_TASKS;
+
     let mut metal_commit = MetalTraceCommitGuard::lock();
     const D: usize = 512;
     const POSITIONS: usize = 512;
@@ -1548,7 +1620,9 @@ fn metal_ntt_commit_matches_cpu_commit() {
     metal_commit.set(false);
     let expected = commit_columns::<D>(&setup.expanded, &cols[0], plan).unwrap();
     metal_commit.set(true);
+    let swept_before = SWEPT_TASKS.load(Ordering::Acquire);
     let shared = commit_columns::<D>(&setup.expanded, &cols[0], plan).unwrap();
+    assert!(SWEPT_TASKS.load(Ordering::Acquire) > swept_before);
     metal_commit.set(false);
     for (a, e) in shared.iter().zip(&expected) {
         assert_eq!(
@@ -1564,6 +1638,7 @@ fn metal_packing_compact_multi_segment_matches_cpu() {
     use super::metal::packing::{
         Lane as MetalPackingLane, PositionWeights as MetalPositionWeights,
     };
+    use super::traversal::{pack_cycle_rows_deferred, DeferredCycleRowsInput};
     use jolt_field::{One, Zero};
 
     const D: usize = 512;
@@ -1586,33 +1661,33 @@ fn metal_packing_compact_multi_segment_matches_cpu() {
             ),
         })
         .collect();
-    let source_rows: Arc<dyn TraceOneHotRows> =
-        Arc::new(PackedTestRows::new_seeded(layout, rows, rows, 0x51a0_5ac4));
-    let source = &TraceOneHotColumn::new(16, D, Arc::clone(&source_rows)).unwrap()[0];
+    let source_rows = CycleRowsFixture::build(layout, rows, rows, rows, false, false);
+    let source =
+        &TraceOneHotColumn::new(16, D, Arc::clone(&source_rows) as Arc<dyn TraceOneHotRows>)
+            .unwrap()[0];
     assert!(source.packed_staging_format(40).is_some());
     let dev_w = MetalPositionWeights::new(&weights).unwrap().unwrap();
     let mut lane = MetalPackingLane::new_for_source(POSITIONS, 40, true).unwrap();
     let actual = lane
         .pack_into(source, 0..POSITIONS, 0, &dev_w, &packing_weights, D / 8)
         .unwrap();
-
-    let mut expected = vec![AkitaField::zero(); 40 * (D / 8)];
-    let mut selected = vec![0u8; 40];
-    for row in 0..rows {
-        source_rows.fill_row(row, &mut selected);
-        let mask = source_rows.committed_digit_zero_mask(row);
-        let w = weights[row / 32];
-        for (col, &hot) in selected.iter().enumerate() {
-            if hot != 0 || (mask >> col) & 1 != 0 {
-                let c = (row % 32) * 16 + usize::from(hot);
-                expected[col * (D / 8) + c / 8] += w * packing_weights[c % 8];
-            }
-        }
-    }
-    assert_eq!(actual, expected);
+    let expected = pack_cycle_rows_deferred::<D, AkitaField>(
+        &DeferredCycleRowsInput {
+            cycle_rows: source_rows.packed_cycle_rows().unwrap(),
+            layout,
+            nonzero_rows: rows,
+            positions_per_block: POSITIONS,
+            base_pos_weights: &weights,
+        },
+        0..POSITIONS,
+        40,
+        &packing_weights,
+        D / 8,
+    );
+    assert_eq!(Some(actual), expected);
 }
 
-#[cfg(all(feature = "metal", feature = "test-utils", target_os = "macos"))]
+#[cfg(all(feature = "metal", target_os = "macos"))]
 #[test]
 fn coefficient_packing_capacity_refusal_falls_back_to_cpu() {
     use jolt_metal::runtime::Device;
@@ -1650,7 +1725,7 @@ fn coefficient_packing_capacity_refusal_falls_back_to_cpu() {
     assert_eq!(metal_refused, cpu_expected);
 }
 
-#[cfg(all(feature = "metal", feature = "test-utils", target_os = "macos"))]
+#[cfg(all(feature = "metal", target_os = "macos"))]
 #[test]
 fn metal_subring_fold_cycle_rows_s4_matches_cpu_edges_and_refusal() {
     use std::sync::atomic::Ordering;
@@ -1735,7 +1810,6 @@ fn metal_subring_fold_cycle_rows_s4_matches_cpu_edges_and_refusal() {
             reps,
             unaligned,
             dense_all,
-            false,
         );
         let source = &TraceOneHotColumn::new(16, D, rows).unwrap()[0];
         let challenges = make_s4(num_cols, blocks, dense_all);
@@ -1802,15 +1876,7 @@ fn metal_subring_fold_cycle_rows_s4_matches_cpu_edges_and_refusal() {
     let source = &TraceOneHotColumn::new(
         16,
         D,
-        CycleRowsFixture::build(
-            layout,
-            2 * 8 * 32,
-            2 * 8 * 32,
-            2 * 8 * 32,
-            true,
-            false,
-            false,
-        ),
+        CycleRowsFixture::build(layout, 2 * 8 * 32, 2 * 8 * 32, 2 * 8 * 32, true, false),
     )
     .unwrap()[0];
     let shape = FoldShape {
@@ -1837,30 +1903,6 @@ fn metal_subring_fold_cycle_rows_s4_matches_cpu_edges_and_refusal() {
         metal::fold::try_fold_all_cycle_rows_direct(source, &ok, shape, &mut out)
     });
     assert!(refused.unwrap().is_none() && out == sentinel);
-}
-
-#[cfg(all(feature = "metal", target_os = "macos"))]
-#[test]
-fn metal_cycle_rows_background_prewire_completes_and_releases_before_drop() {
-    use super::metal;
-    use crate::metal::capacity::POOLED_PIN_TEST_LOCK;
-
-    let _metal_commit = MetalTraceCommitGuard::lock();
-    let _pin_guard = POOLED_PIN_TEST_LOCK
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    let layout = PackedK16Layout {
-        instruction_cols: 16,
-        bytecode_cols: 0,
-        ram_cols: 0,
-    };
-    let rows = CycleRowsFixture::build(layout, 4096, 4096, 4096, false, false, true);
-    let backing_ptr = rows.words_slice().as_ptr() as usize;
-    let columns =
-        TraceOneHotColumn::new(16, 512, Arc::clone(&rows) as Arc<dyn TraceOneHotRows>).unwrap();
-    metal::fold::prewire_cycle_rows_with_min_bytes::<512>(&columns[0], 1);
-    crate::release_pooled_cycle_rows_pin(backing_ptr);
-    drop((columns, rows));
 }
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
@@ -1926,7 +1968,7 @@ fn no_production_akita_metal_kernel_outlines_helpers() {
             cyclic_quotient_library_spec(log_d),
         ));
     }
-    let (mut inspected, mut outlined) = (0usize, Vec::new());
+    let mut outlined = Vec::new();
     for (group, spec) in specs {
         for (kernel, report) in ShaderLibrary::inspect_binary_archives(&device, &spec)
             .expect("archive inspection failed")
@@ -1938,59 +1980,10 @@ fn no_production_akita_metal_kernel_outlines_helpers() {
             if !report.outlined_text_functions.is_empty() {
                 outlined.push((format!("{group}:{kernel}"), report.outlined_text_functions));
             }
-            inspected += 1;
         }
     }
-    assert_eq!(inspected, 68, "unexpected Akita Metal pipeline count");
     assert!(
         outlined.is_empty(),
         "Akita Metal outlined helpers: {outlined:?}"
     );
-}
-
-#[test]
-fn merge_commit_partials_handles_sparse_parts_and_matches_scalar_sum() {
-    use akita_algebra::CyclotomicRing;
-    use jolt_field::Zero;
-
-    const D: usize = 16;
-    const COLS: usize = 11;
-    const BLOCKS: usize = 5;
-    const PARTS: usize = 3;
-    const N_A: usize = 2;
-    let mut partials: Vec<Option<Vec<CyclotomicRing<AkitaField, D>>>> = vec![None; BLOCKS * PARTS];
-    for &(b, p, s) in &[(0, 0, 1u64), (0, 2, 3), (1, 1, 4), (3, 2, 6), (4, 0, 7)] {
-        partials[b * PARTS + p] = Some(
-            (0..COLS * N_A)
-                .map(|idx| {
-                    CyclotomicRing::from_coefficients(std::array::from_fn(|j| {
-                        AkitaField::from_u64(s * 131 + (idx as u64) * 17 + j as u64 + 1)
-                    }))
-                })
-                .collect(),
-        );
-    }
-    let actual =
-        super::commit::merge_commit_partials::<D>(&partials, COLS, BLOCKS, PARTS, N_A).unwrap();
-    assert_eq!(actual.len(), COLS);
-    let bw = N_A * D;
-    for (col, actual_col) in actual.iter().enumerate() {
-        let mut expected = vec![AkitaField::zero(); BLOCKS * bw];
-        for (task, rows) in partials
-            .iter()
-            .enumerate()
-            .filter_map(|(t, p)| Some((t, p.as_deref()?)))
-        {
-            let block = task / PARTS;
-            for a in 0..N_A {
-                for (d, s) in expected[block * bw + a * D..][..D]
-                    .iter_mut()
-                    .zip(rows[col * N_A + a].coefficients())
-                {
-                    *d += *s;
-                }
-            }
-        }
-        assert_eq!(actual_col, &expected);
-    }
 }

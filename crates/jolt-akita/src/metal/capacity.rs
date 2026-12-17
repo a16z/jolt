@@ -523,15 +523,12 @@ mod tests {
         drop((a1, a4));
         release_pooled_cycle_rows_pin(ptr);
         assert!(POOLED_CYCLE_ROWS_PIN.lock().unwrap().is_none());
-        #[cfg(feature = "test-utils")]
-        {
-            let refused = Device::with_test_allocation_limit(0, || {
-                // SAFETY: `backing` stays live and immutable until `release_pooled_cycle_rows_pin`.
-                unsafe { wrap_u64_slice(&device, &backing, Some(ptr)) }
-            })
-            .unwrap();
-            assert!(refused.is_none() && POOLED_CYCLE_ROWS_PIN.lock().unwrap().is_none());
-        }
+        let refused = Device::with_test_allocation_limit(0, || {
+            // SAFETY: `backing` stays live and immutable until `release_pooled_cycle_rows_pin`.
+            unsafe { wrap_u64_slice(&device, &backing, Some(ptr)) }
+        })
+        .unwrap();
+        assert!(refused.is_none() && POOLED_CYCLE_ROWS_PIN.lock().unwrap().is_none());
         release_pooled_cycle_rows_pin(ptr);
     }
 

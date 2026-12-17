@@ -524,7 +524,6 @@ mod tests {
 
     use super::*;
     use crate::trace_onehot::source::{PackedCycleRowsView, PackedK16Layout, TraceOneHotRows};
-    use crate::trace_onehot::tests::PackedTestRows;
     use crate::trace_onehot::traversal::{pack_cycle_rows_deferred, DeferredCycleRowsInput};
 
     const BYTECODE_MASK: u64 = (1u64 << 56) - 1;
@@ -660,44 +659,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    fn cpu_pack_ref(
-        source: &TraceOneHotColumn,
-        rings: Range<usize>,
-        positions_per_block: usize,
-        pos_weights: &[AkitaField],
-        pack_weights: &[AkitaField],
-        subring_dim: usize,
-    ) -> Vec<AkitaField> {
-        let (num_columns, stride, nonzero_prefix) = (
-            source.num_columns,
-            RING_D / subring_dim,
-            source.rows.nonzero_prefix_len(),
-        );
-        let (mut expected, mut selected) = (
-            vec![AkitaField::zero(); num_columns * subring_dim],
-            vec![0u8; num_columns],
-        );
-        for ring in rings {
-            let w_pos = pos_weights[ring % positions_per_block];
-            for r in 0..ROWS_PER_RING {
-                let row = ring * ROWS_PER_RING + r;
-                if row >= nonzero_prefix {
-                    break;
-                }
-                source.rows.fill_row(row, &mut selected);
-                let mask = source.rows.committed_digit_zero_mask(row);
-                for (col, &hot) in selected.iter().enumerate() {
-                    if hot != 0 || ((mask >> col) & 1) != 0 {
-                        let coeff = r * ONE_HOT_K + usize::from(hot);
-                        expected[col * subring_dim + coeff / stride] +=
-                            w_pos * pack_weights[coeff % stride];
-                    }
-                }
-            }
-        }
-        expected
     }
 
     #[test]
@@ -839,14 +800,6 @@ mod tests {
                 })
                 .collect();
             let rings = positions_per_block..(2 * positions_per_block);
-            let expected = cpu_pack_ref(
-                source,
-                rings.clone(),
-                positions_per_block,
-                &pos_weights,
-                &pack_weights,
-                subring_dim,
-            );
             let device_weights = PositionWeights::new(&pos_weights).unwrap().unwrap();
             let mut lane = Lane::new(positions_per_block, num_columns).unwrap();
             let got_gpu = lane
@@ -860,7 +813,6 @@ mod tests {
                 )
                 .unwrap();
             lane.recycle();
-            assert_eq!(got_gpu, expected);
             let got_cpu = pack_cycle_rows_deferred::<RING_D, AkitaField>(
                 &DeferredCycleRowsInput {
                     cycle_rows,
@@ -875,7 +827,7 @@ mod tests {
                 subring_dim,
             )
             .unwrap();
-            assert_eq!(got_cpu, expected);
+            assert_eq!(got_gpu, got_cpu);
         }
     }
 
@@ -938,13 +890,13 @@ mod tests {
                 bytecode_cols: bc,
                 ram_cols: ram,
             };
-            let rows: Arc<dyn TraceOneHotRows> = Arc::new(PackedTestRows::new_seeded(
+            let rows = SyntheticCycleRows::build(
                 layout,
                 positions * ROWS_PER_RING,
                 prefix_rings * ROWS_PER_RING,
-                seed + 1,
-            ));
-            let cols = TraceOneHotColumn::new(ONE_HOT_K, RING_D, rows).unwrap();
+                positions * ROWS_PER_RING,
+            );
+            let cols = TraceOneHotColumn::new(ONE_HOT_K, RING_D, Arc::clone(&rows)).unwrap();
             let pos_w = make_weights(positions, 53 + seed);
             let dev_w = PositionWeights::new(&pos_w).unwrap().unwrap();
             let got = lane
@@ -958,14 +910,19 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(
-                got,
-                cpu_pack_ref(
-                    &cols[0],
+                Some(got),
+                pack_cycle_rows_deferred::<RING_D, AkitaField>(
+                    &DeferredCycleRowsInput {
+                        cycle_rows: rows.packed_cycle_rows().unwrap(),
+                        layout,
+                        nonzero_rows: prefix_rings * ROWS_PER_RING,
+                        positions_per_block: positions,
+                        base_pos_weights: &pos_w,
+                    },
                     0..positions,
-                    positions,
-                    &pos_w,
+                    num_columns,
                     &pack_weights,
-                    subring_dim
+                    subring_dim,
                 )
             );
             assert!(ActiveLane::recycle_into_pool(&mut pool, lane.inner.unwrap(), 1).is_none());
