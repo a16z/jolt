@@ -1138,7 +1138,7 @@ impl RamCyclePrefix {
     }
 
     fn write_fields(
-        buffer: &Buffer,
+        buffer: &mut Buffer,
         capacity: usize,
         offset: usize,
         values: &[AkitaField],
@@ -1146,7 +1146,9 @@ impl RamCyclePrefix {
         if offset + values.len() > capacity {
             return Err(MetalError::InputTooLong(values.len()));
         }
-        // SAFETY: buffer holds `capacity` fields and commands are synchronous.
+        // SAFETY: `buffer` holds `capacity` fields and is a `RamCyclePrefix`
+        // field that is never cloned out, so the exclusive borrow excludes every
+        // other host view; each command is waited on before its method returns.
         let fields = unsafe { host_slice::<Fp128>(buffer, capacity) };
         for (slot, value) in fields[offset..].iter_mut().zip(values) {
             *slot = Fp128::from_jolt_field(value);
@@ -1168,7 +1170,7 @@ impl RamCyclePrefix {
     }
 
     pub(crate) fn message(
-        &self,
+        &mut self,
         round: usize,
         tables: [&[AkitaField]; 4],
         e_in: &[AkitaField],
@@ -1190,10 +1192,10 @@ impl RamCyclePrefix {
         }
         let stride = 1 << self.block_bits;
         for (index, table) in tables.into_iter().enumerate() {
-            Self::write_fields(&self.tables, 4 * stride, index * stride, table)?;
+            Self::write_fields(&mut self.tables, 4 * stride, index * stride, table)?;
         }
-        Self::write_fields(&self.e_in, self.weight_capacity, 0, e_in)?;
-        Self::write_fields(&self.e_out, self.weight_capacity, 0, e_out)?;
+        Self::write_fields(&mut self.e_in, self.weight_capacity, 0, e_in)?;
+        Self::write_fields(&mut self.e_out, self.weight_capacity, 0, e_out)?;
         let in_bits = e_in.len().trailing_zeros() as usize;
         let use_inc_direct = round + self.sub_bits < self.block_bits;
         let inc_warps = self.blocks.div_ceil(TILE_LANES);
@@ -1369,7 +1371,7 @@ impl RamCyclePrefix {
             ));
         }
         for (index, table) in tables.into_iter().enumerate() {
-            Self::write_fields(&self.tables, 4 * stride, index * stride, table)?;
+            Self::write_fields(&mut self.tables, 4 * stride, index * stride, table)?;
         }
         let mut outputs = match self.handoff_outputs.take() {
             Some(outputs) if outputs.groups == groups => outputs,

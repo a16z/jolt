@@ -3,6 +3,7 @@ use std::mem::size_of;
 #[cfg(feature = "parallel")]
 use std::mem::MaybeUninit;
 use std::ops::Range;
+use std::slice;
 use std::sync::Arc;
 
 use jolt_field::Prime128Offset6A23801F as AkitaField;
@@ -1090,9 +1091,11 @@ impl RamCycleSecondLevel {
         }
     }
 
-    fn write_tables(&self, tables: [&[AkitaField]; 2]) -> Result<(), MetalError> {
+    fn write_tables(&mut self, tables: [&[AkitaField]; 2]) -> Result<(), MetalError> {
         let stride = 1usize << self.bits;
-        // SAFETY: buffer holds two `stride`-long tables and commands are synchronous.
+        // SAFETY: the buffer holds two `stride`-long tables; `&mut self` excludes
+        // every other host view, and each command is waited on before its
+        // method returns.
         let fields = unsafe { host_slice::<Fp128>(&self.tables, 2 * stride) };
         for (slots, table) in fields.chunks_mut(stride).zip(tables) {
             if table.len() > stride {
@@ -1162,7 +1165,7 @@ impl RamCycleSecondLevel {
     }
 
     pub(crate) fn message(
-        &self,
+        &mut self,
         round: usize,
         tables: [&[AkitaField]; 2],
         e_in: &[AkitaField],
@@ -1178,7 +1181,9 @@ impl RamCycleSecondLevel {
             ));
         }
         self.write_tables(tables)?;
-        // SAFETY: weight buffers hold `weight_capacity` fields and no command is running.
+        // SAFETY: weight buffers hold `weight_capacity` fields; `&mut self`
+        // excludes every other host view, and each command is waited on before
+        // its method returns.
         unsafe {
             for (buffer, weights) in [(&self.e_in, e_in), (&self.e_out, e_out)] {
                 for (slot, value) in host_slice::<Fp128>(buffer, self.weight_capacity)
@@ -1354,7 +1359,7 @@ impl RamCycleSecondLevel {
         )
     }
 
-    pub(crate) fn handoff(&self, tables: [&[AkitaField]; 2]) -> Result<(), MetalError> {
+    pub(crate) fn handoff(&mut self, tables: [&[AkitaField]; 2]) -> Result<(), MetalError> {
         if tables.iter().any(|table| table.len() != 1 << self.bits) {
             return Err(MetalError::InvalidInstructionInputState(
                 "RAM cycle second-level handoff has the wrong table shape",
@@ -1489,8 +1494,16 @@ impl RamCycleSecondLevel {
     }
 
     pub(crate) fn cell_value(&self, index: usize) -> [AkitaField; 2] {
-        // SAFETY: buffer holds two fields per cell and nothing writes it after handoff.
-        let values = unsafe { host_slice::<Fp128>(&self.cell_values, 2 * self.cells.len()) };
+        // SAFETY: the buffer holds two fields per cell. Its writers are the
+        // build's zero fill, which `load` waits for, and `handoff`'s commands,
+        // which complete before that `&mut self` method returns; callers
+        // (`MetalRamReadWriteKernel::leave_second`) read after both.
+        let values = unsafe {
+            slice::from_raw_parts(
+                self.cell_values.contents().cast::<Fp128>(),
+                2 * self.cells.len(),
+            )
+        };
         [
             values[2 * index].into_jolt_field(),
             values[2 * index + 1].into_jolt_field(),

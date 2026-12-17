@@ -889,7 +889,9 @@ impl MetalRamReadWriteKernel {
 
     fn leave_second(&mut self) -> Result<(), SumcheckKernelError<AkitaField>> {
         let Some(Device::Second {
-            level, increments, ..
+            mut level,
+            increments,
+            ..
         }) = self.device.take()
         else {
             return Ok(());
@@ -954,7 +956,7 @@ impl MetalRamReadWriteKernel {
 
     fn second_message(
         &self,
-        level: &RamCycleSecondLevel,
+        level: &mut RamCycleSecondLevel,
         increments: &[AkitaField],
         scales: &[AkitaField],
     ) -> Result<[AkitaField; 2], MetalError> {
@@ -1107,9 +1109,11 @@ impl ProveRounds<AkitaField, SumcheckKernelError<AkitaField>> for MetalRamReadWr
         if let Some(challenge) = bind {
             self.apply_bind(challenge, round)?;
         }
-        let [q_zero, q_leading] = match &self.device {
-            None => return self.cpu.prove_round(None, round, previous_claim),
-            Some(Device::Prefix { prefix, .. }) => {
+        let Some(mut device) = self.device.take() else {
+            return self.cpu.prove_round(None, round, previous_claim);
+        };
+        let quadratic = match &mut device {
+            Device::Prefix { prefix, .. } => {
                 let [eq, suffix, unprotected, protected] = self.prefix_tables();
                 prefix.message(
                     self.challenges.len(),
@@ -1118,13 +1122,14 @@ impl ProveRounds<AkitaField, SumcheckKernelError<AkitaField>> for MetalRamReadWr
                     self.gruen.e_out_current(),
                 )
             }
-            Some(Device::Second {
+            Device::Second {
                 level,
                 increments,
                 scales,
-            }) => self.second_message(level, increments, scales),
-        }
-        .map_err(|error| metal_error(&error))?;
+            } => self.second_message(level, increments, scales),
+        };
+        self.device = Some(device);
+        let [q_zero, q_leading] = quadratic.map_err(|error| metal_error(&error))?;
         let mut unrecoverable = false;
         let message = self
             .gruen
