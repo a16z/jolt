@@ -47,9 +47,10 @@ pub use instruction_read_raf::InstructionReadRafMetalConfig;
 pub use ram_read_write::RamReadWriteMetalConfig;
 pub use registers_read_write::RegistersReadWriteMetalConfig;
 
-/// A Metal kernel that can decline a whole member, in front of the CPU kernel
-/// it replaces. The policy is fixed: the other Metal slots finish on the CPU
-/// kernel they wrap and cannot decline, so there is no strict mode to offer.
+/// A Metal kernel that declines a whole member with a typed reason, in front
+/// of the CPU kernel it replaces. The policy is fixed at `Fallback`: the other
+/// Metal slots leave whole members, or parts of them, to the CPU inside their
+/// own `prepare`, which a strict mode here could not cover.
 fn device_slot<K, R>(
     device: K,
     fallback: impl PrepareKernel<AkitaField, R> + 'static,

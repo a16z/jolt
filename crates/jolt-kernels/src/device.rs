@@ -32,8 +32,8 @@ pub enum Decline {
         free: u64,
     },
     /// The device refused a buffer or dispatch size the member needs. A kernel
-    /// learns this by asking, so unlike the other reasons it can follow device
-    /// work, which the decline discards.
+    /// learns this by asking, so this decline can follow device work, which it
+    /// discards.
     DeviceLimit,
     UnsupportedShape(&'static str),
 }

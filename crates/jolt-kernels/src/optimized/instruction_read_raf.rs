@@ -994,8 +994,6 @@ impl ScanBlock {
                         Self::same_key(&rows[previous], row)
                     });
                 if let Some(previous) = representative {
-                    // Zeroed so a reader of the whole weight vector (the
-                    // Metal address phases) sees each cycle's weight once.
                     let weight = std::mem::take(&mut weights[offset]);
                     weights[previous] += weight;
                 } else {

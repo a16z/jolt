@@ -52,8 +52,12 @@ impl<F> BytecodeCycleGather<F> {
     }
 }
 
-/// Packs `(pc | (neg << 31), magnitude)`; saturates `pc` at `COLUMN_SIGN - 1`
-/// so out-of-range PCs never corrupt the sign bit or alias valid addresses.
+/// Packs `(pc | (neg << 31), magnitude)`, saturating `pc` at `COLUMN_SIGN - 1`
+/// so that no PC sets the sign bit. The cycle-phase gather keeps only the low
+/// address bits, so a PC outside the bytecode domain aliases a valid address:
+/// `OptimizedBytecodeReadRafAddress::prepare` rejects such PCs before the cycle
+/// phase, and the device pushforwards size their domain from the largest PC and
+/// decline above `DIRECT_PUSHFORWARD_ADDRESSES`.
 #[inline]
 pub(crate) fn bytecode_cycle_column(row: &InstructionCycleRow) -> (u32, u64) {
     let (magnitude, negative) = row.fused_inc_parts();
