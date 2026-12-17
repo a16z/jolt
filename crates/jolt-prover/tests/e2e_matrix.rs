@@ -778,23 +778,44 @@ mod matrix {
                     assert!(kernel.contains(previous), "{span} served by {kernel}");
                     *kernel = device;
                 }
-                // An address phase exists only when the cycle phase leaves variables unbound.
-                for span in [
-                    "TrustedAdviceCyclePhase::prepare",
-                    "UntrustedAdviceCyclePhase::prepare",
-                    "BytecodeReductionCyclePhase::prepare",
-                    "ProgramImageReductionCyclePhase::prepare",
-                    "TrustedAdviceAddressPhase::prepare",
-                    "UntrustedAdviceAddressPhase::prepare",
-                    "BytecodeReductionAddressPhase::prepare",
-                    "ProgramImageReductionAddressPhase::prepare",
+                let advice = has_advice && !cfg!(feature = "akita");
+                let committed = cfg!(all(feature = "akita", feature = "field-inline"));
+                for (cycle, address, scheduled) in [
+                    (
+                        "TrustedAdviceCyclePhase::prepare",
+                        "TrustedAdviceAddressPhase::prepare",
+                        advice,
+                    ),
+                    (
+                        "UntrustedAdviceCyclePhase::prepare",
+                        "UntrustedAdviceAddressPhase::prepare",
+                        advice,
+                    ),
+                    (
+                        "BytecodeReductionCyclePhase::prepare",
+                        "BytecodeReductionAddressPhase::prepare",
+                        committed,
+                    ),
+                    (
+                        "ProgramImageReductionCyclePhase::prepare",
+                        "ProgramImageReductionAddressPhase::prepare",
+                        committed,
+                    ),
                 ] {
-                    if let Some(kernel) = expected.get_mut(&(span, "kernel")) {
-                        assert!(
-                            kernel.starts_with("jolt_kernels::precommitted_reduction::"),
-                            "{span} served by {kernel}"
-                        );
-                        *kernel = format!("jolt_kernels::precommitted_reduction::device::DeviceReduction<{scalar}, {kernel}, jolt_kernels_cuda::precommitted::CudaPrecommitted>");
+                    assert_eq!(
+                        expected.contains_key(&(cycle, "kernel")),
+                        scheduled,
+                        "{cycle}"
+                    );
+                    // The address phase exists only if the cycle phase leaves variables unbound.
+                    for span in [cycle, address] {
+                        if let Some(kernel) = expected.get_mut(&(span, "kernel")) {
+                            assert!(
+                                kernel.starts_with("jolt_kernels::precommitted_reduction::"),
+                                "{span} served by {kernel}"
+                            );
+                            *kernel = format!("jolt_kernels::precommitted_reduction::device::DeviceReduction<{scalar}, {kernel}, jolt_kernels_cuda::precommitted::CudaPrecommitted>");
+                        }
                     }
                 }
                 for (span, tail) in [

@@ -17,7 +17,7 @@ use jolt_verifier::stages::stage6b::committed_reduction_cycle_phase::UntrustedAd
 use jolt_verifier::stages::stage7::advice_address_phase::UntrustedAdviceAddressPhase;
 use jolt_witness::{JoltVmWitnessConfig, JoltVmWitnessInputs, TraceBackend};
 
-use super::check_rounds;
+use super::{check_rounds, round_challenge};
 use crate::initial::CudaInitial;
 use crate::resident::ResidentTrace;
 use crate::{
@@ -164,10 +164,10 @@ fn precommitted_inactive_rounds_and_cross_backend_carry_match_reference() {
     let initial = expected.output_claims(&claims).unwrap().untrusted;
     check_rounds(actual.as_mut(), expected.as_mut(), &claims, initial);
     let handoff = expected.output_claims(&claims).unwrap().untrusted;
+    let binds: Vec<_> = (0..actual.num_rounds()).map(round_challenge).collect();
     actual.park_residue(&mut gpu);
     expected.park_residue(&mut cpu);
 
-    let binds: Vec<_> = (0..10).map(|i| Scalar::from_u64(291 + i)).collect();
     let address = UntrustedAdviceAddressPhase::new(
         &layout,
         Some(point),
