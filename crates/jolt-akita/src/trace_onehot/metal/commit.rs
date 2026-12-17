@@ -225,6 +225,9 @@ pub(crate) fn join_background_prewarm() {
 }
 
 /// Routes Akita commitment and opening kernels to Metal when available.
+///
+/// Akita allocates page-aligned, Metal-mappable buffers only after this enables
+/// a usable runtime, so call it before Akita setup and proving.
 pub fn set_metal_pcs(enabled: bool) {
     if enabled {
         static PREWARMED: OnceLock<()> = OnceLock::new();
@@ -236,6 +239,7 @@ pub fn set_metal_pcs(enabled: bool) {
             MetalDigitMatVec::offer_to_witness_commitment();
         });
     }
+    akita_pcs::custom_source::set_device_shared_buffers(enabled && runtime().is_ok());
     ENABLED.store(enabled, Ordering::Relaxed);
 }
 

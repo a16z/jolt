@@ -12,16 +12,12 @@ use crate::deferred::InheritedSetupClaims;
 use crate::AkitaScheduleArtifacts;
 use akita_config::{CommitmentConfig, SetupRequirements};
 use akita_params::{GroupCommitPhaseParams, SetupMatrixCapacity};
-#[cfg(all(feature = "metal", target_os = "macos"))]
-use akita_pcs::PublicMatrixTransforms;
 use akita_pcs::{
     new_prover_setup, AkitaCommitmentScheme, AkitaError, AkitaProverSetup as BackendProverSetup,
     CommitmentHandle, CpuBackend, DensePoly, OneHotPoly,
 };
 use akita_prover::backend::SetupBatchBackend;
 use akita_types::setup_claims::{SetupBatchMemory, SetupPolynomialId, SetupQuery};
-#[cfg(all(feature = "metal", target_os = "macos"))]
-use akita_types::AkitaSetupSeed;
 use akita_types::{derive_public_matrix_prefix, AkitaExpandedSetup, NttTransformDomain};
 use jolt_akita_verifier::one_hot_family::with_one_hot_family;
 use jolt_field::Zero;
@@ -106,8 +102,9 @@ struct BlockedOwnerFold<'a>(&'a mut dyn FnMut());
     unsafe_code,
     reason = "hand-off of a blocked owner's closure; argued below"
 )]
-// SAFETY: runs on one pool thread while the owner blocks in `ThreadPool::install`;
-// Akita's CPU backend fold state holds no thread-affine values.
+// SAFETY: `install` returns after the fold does, and Akita touches the fold's state
+// only after the scope returns (`RECURSIVE_FOLD_SCOPE` contract). The state's only
+// thread-scoped parts, checked-hint sessions and `logging-transcript`, are unused here.
 unsafe impl Send for BlockedOwnerFold<'_> {}
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
@@ -155,8 +152,6 @@ pub struct AkitaProverSetup {
     pub(crate) bounded_object_profile: OnceLock<GroupCommitPhaseParams>,
     #[cfg(all(feature = "metal", target_os = "macos"))]
     pub(crate) verified_matrix_generation: OnceLock<u64>,
-    #[cfg(all(feature = "metal", target_os = "macos"))]
-    pub(crate) one_hot_matrix_seed_key: Option<(AkitaSetupSeed, usize)>,
     pub(crate) bounded_dense_scheme: OnceLock<Arc<AkitaCommitmentScheme<JoltDenseBounded>>>,
     pub(crate) inherited_setup: Option<Arc<InheritedSetupClaims>>,
     pub(crate) full_width: BTreeMap<usize, Arc<FullWidthBackendSetup>>,
@@ -175,10 +170,12 @@ const WARM_NTT_64_ELEMENTS: usize = 1 << 16;
 const WARM_NTT_1024_ELEMENTS: usize = 1 << 11;
 const WITNESS_COMMIT_DEVICE_PREFIXES: [(usize, usize); 2] = [(64, 1 << 16), (512, 1 << 13)];
 
+/// A backend over the one-hot public matrix that only holds its built
+/// transforms across proofs; it never proves.
 #[cfg(all(feature = "metal", target_os = "macos"))]
 struct RetainedPublicMatrix {
     generation: u64,
-    transforms: PublicMatrixTransforms<AkitaField>,
+    holder: AkitaBackend,
 }
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
@@ -262,8 +259,6 @@ impl AkitaProverSetup {
         let mut prover = prover.clone();
         let mut descriptor = prover.expanded.descriptor().clone();
         descriptor.num_field_elements = field_len;
-        #[cfg(all(feature = "metal", target_os = "macos"))]
-        let seed_key = (descriptor.setup_seed.clone(), field_len);
         let matrix = derive_public_matrix_prefix(field_len, &descriptor.setup_seed);
         prover.expanded = Arc::new(
             AkitaExpandedSetup::from_trusted_seed_derived_parts_unchecked(descriptor, matrix),
@@ -282,7 +277,6 @@ impl AkitaProverSetup {
         #[cfg(all(feature = "metal", target_os = "macos"))]
         {
             self.verified_matrix_generation = OnceLock::new();
-            self.one_hot_matrix_seed_key = Some(seed_key);
         }
         self.verifier.prime_backend_cache(None, Some(public))?;
         Ok(self)
@@ -385,60 +379,53 @@ impl AkitaProverSetup {
             crate::metal::relation_prefix::offer(backend);
         }
         #[cfg(all(feature = "metal", target_os = "macos"))]
-        let mut previous = self
-            .one_hot_cpu_backend
-            .is_some()
-            .then(|| {
-                LAST_PUBLIC_MATRIX
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .take()
-            })
-            .flatten();
-        #[cfg(all(feature = "metal", target_os = "macos"))]
-        let mut matched_previous = false;
-        #[cfg(all(feature = "metal", target_os = "macos"))]
-        if let (Some(backend), Some(previous)) =
-            (self.one_hot_cpu_backend.as_deref(), previous.as_mut())
-        {
-            let seed_key = self
-                .one_hot_matrix_seed_key
-                .as_ref()
-                .map(|(seed, len)| (seed, *len));
-            match backend.reuse_public_matrix_transforms_verified_with_seed_key(
-                &mut previous.transforms,
-                seed_key,
-            ) {
-                Ok(matched) => matched_previous = matched,
-                Err(error) => tracing::debug!(%error, "resident matrix reuse skipped"),
+        let retained = self.one_hot_cpu_backend.as_deref().and_then(|backend| {
+            let previous = LAST_PUBLIC_MATRIX
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()?;
+            match backend.adopt_shared_transforms(&previous.holder) {
+                Ok(matched) => matched.then_some(previous),
+                Err(error) => {
+                    tracing::debug!(%error, "resident matrix reuse skipped");
+                    None
+                }
             }
-        }
+        });
         let backends: Vec<&AkitaBackend> = self.cpu_backends().collect();
         #[cfg(all(feature = "metal", target_os = "macos"))]
-        let skip_overlap = matched_previous;
+        let (skip_overlap, adopted) = (
+            retained.is_some(),
+            retained.as_ref().and(self.one_hot_cpu_backend.as_deref()),
+        );
         #[cfg(not(all(feature = "metal", target_os = "macos")))]
-        let skip_overlap = true;
+        let (skip_overlap, adopted) = (true, None::<&AkitaBackend>);
         let prewarm_cpu = || {
             for &backend in &backends {
                 for ring_d in WARM_NTT_RING_DIMENSIONS {
-                    let result = if ring_d == 64 {
-                        let pre =
-                            |d| backend.prewarm_shared_ntt_prefix(64, d, WARM_NTT_64_ELEMENTS);
-                        if skip_overlap {
-                            pre(NttTransformDomain::Negacyclic)
-                                .and_then(|()| pre(NttTransformDomain::Cyclic))
-                        } else {
-                            std::thread::scope(|s| {
-                                let cyc = s.spawn(|| pre(NttTransformDomain::Cyclic));
-                                let neg = pre(NttTransformDomain::Negacyclic);
-                                let cyc_res = cyc
-                                    .join()
-                                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-                                neg.and(cyc_res)
-                            })
-                        }
+                    let (max_ring_elements, sequential) = if ring_d == 64 {
+                        (WARM_NTT_64_ELEMENTS, skip_overlap)
                     } else {
-                        backend.prewarm_shared_ntt(ring_d)
+                        // An adopted backend already holds these slots, so a second
+                        // thread would only spawn to find them cached.
+                        (
+                            usize::MAX,
+                            adopted.is_some_and(|adopted| std::ptr::eq(adopted, backend)),
+                        )
+                    };
+                    let pre = |d| backend.prewarm_shared_ntt_prefix(ring_d, d, max_ring_elements);
+                    let result = if sequential {
+                        pre(NttTransformDomain::Negacyclic)
+                            .and_then(|()| pre(NttTransformDomain::Cyclic))
+                    } else {
+                        std::thread::scope(|s| {
+                            let cyc = s.spawn(|| pre(NttTransformDomain::Cyclic));
+                            let neg = pre(NttTransformDomain::Negacyclic);
+                            let cyc_res = cyc
+                                .join()
+                                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                            neg.and(cyc_res)
+                        })
                     };
                     if let Err(error) = result {
                         tracing::debug!(ring_d, %error, "shared NTT prewarm skipped");
@@ -481,30 +468,50 @@ impl AkitaProverSetup {
                     .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
             });
         }
+        // A match keeps the previous holder, so this window frees no matrix.
         #[cfg(all(feature = "metal", target_os = "macos"))]
-        if let Some(backend) = self.one_hot_cpu_backend.as_deref() {
-            let (generation, previous_transforms) = match previous {
-                Some(prev) if matched_previous => (prev.generation, Some(prev.transforms)),
-                _ => (NEXT_MATRIX_GENERATION.fetch_add(1, Ordering::Relaxed), None),
+        if let Ok((setup, backend)) = self.one_hot_backend() {
+            let retained = match retained {
+                Some(previous) => Ok(previous),
+                None => AkitaBackend::new(Arc::clone(&setup.expanded)).and_then(|holder| {
+                    let _ = holder.adopt_shared_transforms(backend)?;
+                    Ok(RetainedPublicMatrix {
+                        generation: NEXT_MATRIX_GENERATION.fetch_add(1, Ordering::Relaxed),
+                        holder,
+                    })
+                }),
             };
-            match backend.snapshot_public_matrix_transforms_with_seed_key(
-                previous_transforms,
-                self.one_hot_matrix_seed_key.clone(),
-            ) {
-                Ok(transforms) => {
+            match retained {
+                Ok(retained) => {
+                    let generation = retained.generation;
                     *LAST_PUBLIC_MATRIX
                         .lock()
-                        .unwrap_or_else(PoisonError::into_inner) = Some(RetainedPublicMatrix {
-                        generation,
-                        transforms,
-                    });
+                        .unwrap_or_else(PoisonError::into_inner) = Some(retained);
                     if self.verified_matrix_generation.set(generation).is_err() {}
                 }
-                Err(error) => tracing::debug!(%error, "resident matrix snapshot skipped"),
+                Err(error) => tracing::debug!(%error, "resident matrix holder skipped"),
             }
         }
         RESIDENT_NTT_CACHES.store(true, Ordering::Relaxed);
         self
+    }
+
+    /// Hands the transforms the one-hot backend built while proving, such as
+    /// the tiled commit matrix, to the resident holder, so the next proof over
+    /// the same matrix adopts them instead of rebuilding them in its window.
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn retain_proving_transforms(&self) {
+        let Ok((_, backend)) = self.one_hot_backend() else {
+            return;
+        };
+        let resident = LAST_PUBLIC_MATRIX
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(retained) = resident.as_ref() {
+            if let Err(error) = retained.holder.adopt_shared_transforms(backend) {
+                tracing::debug!(%error, "resident matrix refresh skipped");
+            }
+        }
     }
 
     /// Releases transformed setup slots after the trace commitment. Later

@@ -516,9 +516,7 @@ impl NormScratch {
         let d = &runtime.device;
         if let Some(mut s) = runtime.spare_norm.lock().ok().and_then(|mut g| g.take()) {
             ensure_buf(d, &mut s.lookups, lookups, false)?;
-            ensure_buf(d, &mut s.first, first, false)?;
-            ensure_buf(d, &mut s.second, second, false)?;
-            ensure_buf(d, &mut s.partials, partials, true)?;
+            s.fit(d, first, second, partials)?;
             return Ok(s);
         }
         Ok(Self {
@@ -528,6 +526,48 @@ impl NormScratch {
             partials: DeviceBuffer::zeroed_unfaulted(d, (partials + partials.div_ceil(8)).max(5))?,
             totals: DeviceBuffer::zeroed_unfaulted(d, 5)?,
         })
+    }
+
+    fn fit(
+        &mut self,
+        device: &Device,
+        first: usize,
+        second: usize,
+        partials: usize,
+    ) -> Result<(), MetalError> {
+        ensure_buf(device, &mut self.first, first, false)?;
+        ensure_buf(device, &mut self.second, second, false)?;
+        ensure_buf(device, &mut self.partials, partials, true)
+    }
+}
+
+/// The norm scratch one prefix device holds for all its rounds, so a capacity
+/// refusal declines the device in its factory instead of failing a round.
+struct ResidentNormScratch {
+    runtime: &'static Runtime,
+    scratch: Option<NormScratch>,
+}
+
+impl ResidentNormScratch {
+    fn fit(
+        &mut self,
+        first: usize,
+        second: usize,
+        partials: usize,
+    ) -> Result<&mut NormScratch, AkitaError> {
+        let scratch = self.scratch.as_mut().ok_or_else(invalid_shape)?;
+        scratch
+            .fit(&self.runtime.device, first, second, partials)
+            .map_err(metal_error)?;
+        Ok(scratch)
+    }
+}
+
+impl Drop for ResidentNormScratch {
+    fn drop(&mut self) {
+        if let Some(scratch) = self.scratch.take() {
+            recycle_slot(&self.runtime.spare_norm, scratch);
+        }
     }
 }
 
@@ -645,6 +685,7 @@ struct MetalPrefix {
     lane_live: usize,
     lane_weight_len: usize,
     lane_weights: ResidentLaneWeights,
+    norm: ResidentNormScratch,
 }
 
 impl MetalPrefix {
@@ -680,6 +721,23 @@ impl MetalPrefix {
         {
             return Ok(None);
         }
+        // Split-eq tables of an n-variable domain hold at most 2^ceil((n - 1) / 2)
+        // entries; a domain padded past the live digits grows them per round.
+        let n = live_digits.next_power_of_two().trailing_zeros() as usize;
+        let eq_len = 1usize << n.saturating_sub(1).div_ceil(2);
+        let partials = (3 * (live_digits / 8).div_ceil(MAX_NORM_TILE))
+            .max(5 * (live_digits / 64).div_ceil(2).div_ceil(MAX_NORM_TILE));
+        let Some(norm) = optional_allocation(|| {
+            NormScratch::acquire(runtime, CLASSES * 8, eq_len, eq_len, partials)
+        })
+        .map_err(metal_error)?
+        else {
+            return Ok(None);
+        };
+        let norm = ResidentNormScratch {
+            runtime,
+            scratch: Some(norm),
+        };
         let Some(witness) = optional_allocation(|| {
             FieldPair::acquire(
                 &runtime.spare,
@@ -708,6 +766,7 @@ impl MetalPrefix {
                 runtime,
                 weights: None,
             },
+            norm,
         })))
     }
 
@@ -1008,7 +1067,7 @@ impl PrefixDevice<AkitaField> for MetalPrefix {
         first: &[AkitaField],
         second: &[AkitaField],
         needs_linear: bool,
-    ) -> Result<Option<[AkitaField; 3]>, AkitaError> {
+    ) -> Result<[AkitaField; 3], AkitaError> {
         let kernel = *LOOKUP_KERNELS.get(self.round).ok_or_else(invalid_shape)?;
         let group = 1usize << self.round;
         let pairs = (self.live_digits / 8) / group;
@@ -1024,19 +1083,7 @@ impl PrefixDevice<AkitaField> for MetalPrefix {
             u32::from(needs_linear),
         ];
         let reduce_shape = [u32::try_from(groups).map_err(|_| invalid_shape())?, 3u32];
-        let Some(mut scratch) = optional_allocation(|| {
-            NormScratch::acquire(
-                self.runtime,
-                lookups.len(),
-                first.len(),
-                second.len(),
-                3 * groups,
-            )
-        })
-        .map_err(metal_error)?
-        else {
-            return Ok(None);
-        };
+        let scratch = self.norm.fit(first.len(), second.len(), 3 * groups)?;
         write_fields(&mut scratch.lookups, lookups)?;
         write_fields(&mut scratch.first, first)?;
         write_fields(&mut scratch.second, second)?;
@@ -1077,31 +1124,19 @@ impl PrefixDevice<AkitaField> for MetalPrefix {
             read_small_fields(&mut scratch.totals, 3, "noncanonical prefix norm total")?
                 .try_into()
                 .map_err(|_| invalid_shape())?;
-        recycle_slot(&self.runtime.spare_norm, scratch);
         self.round += 1;
-        Ok(Some(totals))
+        Ok(totals)
     }
 
-    #[tracing::instrument(skip_all, name = "akita_metal_prefix_readback", fields(bind = bind.is_some()))]
-    fn into_values(
-        mut self: Box<Self>,
-        bind: Option<AkitaField>,
-    ) -> Result<Vec<AkitaField>, AkitaError> {
+    #[tracing::instrument(skip_all, name = "akita_metal_prefix_readback")]
+    fn into_values(mut self: Box<Self>) -> Result<Vec<AkitaField>, AkitaError> {
         if self.round != LOOKUP_KERNELS.len() {
             return Err(invalid_shape());
         }
-        let count = self.live_digits / 32;
         let len = if self.last_bound {
-            if bind.is_some() {
-                return Err(invalid_shape());
-            }
             self.lane_live
-        } else if let Some(challenge) = bind {
-            self.run_last_bind(challenge, count / 2)?;
-            self.witness_in_bound = true;
-            count / 2
         } else {
-            count
+            self.live_digits / 32
         };
         let values = read_device_fields(
             self.active_witness_mut(),
@@ -1113,7 +1148,7 @@ impl PrefixDevice<AkitaField> for MetalPrefix {
     }
 
     #[tracing::instrument(skip_all, name = "akita_metal_prefix_bind_for_lane")]
-    fn bind_last_for_lane(&mut self, challenge: AkitaField) -> Result<bool, AkitaError> {
+    fn bind_last_for_lane(&mut self, challenge: AkitaField) -> Result<(), AkitaError> {
         if self.round != LOOKUP_KERNELS.len() || self.last_bound {
             return Err(invalid_shape());
         }
@@ -1122,7 +1157,7 @@ impl PrefixDevice<AkitaField> for MetalPrefix {
         self.last_bound = true;
         self.witness_in_bound = true;
         self.lane_live = len;
-        Ok(true)
+        Ok(())
     }
 
     #[tracing::instrument(skip_all, name = "akita_metal_prefix_enter_lane")]
@@ -1156,7 +1191,7 @@ impl PrefixDevice<AkitaField> for MetalPrefix {
         first: &[AkitaField],
         second: &[AkitaField],
         needs_linear: bool,
-    ) -> Result<Option<LaneRoundTotals>, AkitaError> {
+    ) -> Result<LaneRoundTotals, AkitaError> {
         if !self.last_bound || self.lane_live == 0 {
             return Err(invalid_shape());
         }
@@ -1177,31 +1212,21 @@ impl PrefixDevice<AkitaField> for MetalPrefix {
         }
         let low_bits = validate_eq_split(pairs, first, second)?;
         let groups = pairs.div_ceil(MAX_NORM_TILE);
-        let (Ok(g_u32), Ok(p_u32), Ok(il_u32), Ok(iw_u32), Ok(ol_u32), Ok(ow_u32)) = (
-            u32::try_from(groups),
-            u32::try_from(pairs),
-            u32::try_from(self.lane_live),
-            u32::try_from(self.lane_weight_len),
-            u32::try_from(next_live),
-            u32::try_from(next_wlen),
-        ) else {
-            return Ok(None);
-        };
-        let Some(mut lw) = self.lane_weights.weights.take() else {
-            return Ok(None);
-        };
+        let to_u32 = |value: usize| u32::try_from(value).map_err(|_| invalid_shape());
+        let (g_u32, p_u32, il_u32, iw_u32, ol_u32, ow_u32) = (
+            to_u32(groups)?,
+            to_u32(pairs)?,
+            to_u32(self.lane_live)?,
+            to_u32(self.lane_weight_len)?,
+            to_u32(next_live)?,
+            to_u32(next_wlen)?,
+        );
+        let scratch = self.norm.fit(first.len(), second.len(), 5 * groups)?;
+        let mut lw = self.lane_weights.weights.take().ok_or_else(invalid_shape)?;
         if fold && lw.next.len() < next_wlen {
             self.lane_weights.set(lw);
-            return Ok(None);
+            return Err(invalid_shape());
         }
-        let Some(mut scratch) = optional_allocation(|| {
-            NormScratch::acquire(self.runtime, 0, first.len(), second.len(), 5 * groups)
-        })
-        .map_err(metal_error)?
-        else {
-            self.lane_weights.set(lw);
-            return Ok(None);
-        };
         write_fields(&mut scratch.first, first)?;
         write_fields(&mut scratch.second, second)?;
         let shape = [
@@ -1280,7 +1305,6 @@ impl PrefixDevice<AkitaField> for MetalPrefix {
         let &[n0, n1, n2, r0, r1] = totals.as_slice() else {
             return Err(invalid_shape());
         };
-        recycle_slot(&self.runtime.spare_norm, scratch);
         if fold {
             self.witness_in_bound = !self.witness_in_bound;
             mem::swap(&mut lw.live, &mut lw.next);
@@ -1288,20 +1312,16 @@ impl PrefixDevice<AkitaField> for MetalPrefix {
             self.lane_weight_len = next_wlen;
         }
         self.lane_weights.set(lw);
-        Ok(Some(([n0, n1, n2], [r0, r1])))
-    }
-
-    fn lane_live_len(&self) -> usize {
-        self.lane_live
+        Ok(([n0, n1, n2], [r0, r1]))
     }
 
     fn gather_lane_witness(
         &mut self,
         indices: &[usize],
         out: &mut Vec<AkitaField>,
-    ) -> Result<bool, AkitaError> {
+    ) -> Result<(), AkitaError> {
         if !self.last_bound {
-            return Ok(false);
+            return Err(invalid_shape());
         }
         let live = self.lane_live;
         let raw = self
@@ -1326,7 +1346,7 @@ impl PrefixDevice<AkitaField> for MetalPrefix {
             };
             out.push(val);
         }
-        Ok(true)
+        Ok(())
     }
 
     #[tracing::instrument(skip_all, name = "akita_metal_prefix_lane_readback")]
@@ -1466,11 +1486,13 @@ mod tests {
         offer(&test_backend());
         let rt = RUNTIME.get().unwrap().as_ref().unwrap();
         let unaligned = vec![0u8; MIN_DIGITS * 3 / 8];
-        assert!(
-            MetalPrefix::from_digits(PackedDigitsBacking::borrowed(&unaligned), MIN_DIGITS, 6)
-                .unwrap()
-                .is_none()
-        );
+        let unaligned_backing = PackedDigitsBacking {
+            encoded: &unaligned,
+            page_aligned: None,
+        };
+        assert!(MetalPrefix::from_digits(unaligned_backing, MIN_DIGITS, 6)
+            .unwrap()
+            .is_none());
         let aligned = Arc::new(PageAlignedBuffer::zeroed_u8(MIN_DIGITS * 3 / 8).unwrap());
         let backing = || PackedDigitsBacking {
             encoded: &aligned,
@@ -1501,18 +1523,25 @@ mod tests {
             .unwrap()
         };
         for round in 0..4 {
-            assert!(run_zero(warm.as_mut(), round).is_some());
+            let _ = run_zero(warm.as_mut(), round);
         }
-        assert_eq!(warm.into_values(None).unwrap().len(), MIN_DIGITS / 32);
+        assert_eq!(warm.into_values().unwrap().len(), MIN_DIGITS / 32);
 
-        Device::with_test_allocation_limit(32 << 10, || {
-            let mut reused = MetalPrefix::from_digits(backing(), MIN_DIGITS, 6)
-                .unwrap()
-                .unwrap();
-            assert!(run_zero(reused.as_mut(), 0).is_some());
-            drop(rt.spare_norm.lock().unwrap().take());
-            assert!(run_zero(reused.as_mut(), 1).is_none());
-        });
+        let mut reused = Device::with_test_allocation_limit(32 << 10, || {
+            MetalPrefix::from_digits(backing(), MIN_DIGITS, 6)
+        })
+        .unwrap()
+        .unwrap();
+        for round in 0..4 {
+            let _ = run_zero(reused.as_mut(), round);
+        }
+        assert_eq!(reused.into_values().unwrap().len(), MIN_DIGITS / 32);
+        drop(rt.spare_norm.lock().unwrap().take());
+        assert!(Device::with_test_allocation_limit(32 << 10, || {
+            MetalPrefix::from_digits(backing(), MIN_DIGITS, 6)
+        })
+        .unwrap()
+        .is_none());
 
         let mut small = aligned_dev(&vec![0u8; 64 * 64 * 3 / 8], 64 * 64, 6, 64)
             .unwrap()
@@ -1691,20 +1720,21 @@ mod tests {
                 let lk: Vec<_> = (0..CLASSES * g)
                     .map(|i| AkitaField::from_u64((i as u64).wrapping_mul(13) + round as u64 + 1))
                     .collect();
-                assert!(d
+                let _ = d
                     .norm_round(
                         &lk,
                         &vec![AkitaField::from_u64(3); 32],
                         &vec![AkitaField::from_u64(5); ((live_digits / 8) / g).div_ceil(32)],
                         true,
                     )
-                    .unwrap()
-                    .is_some());
+                    .unwrap();
             }
             d
         };
         let r5 = AkitaField::from_u64(0x1234_5678);
-        let mut cpu_w = make_dev().into_values(Some(r5)).unwrap();
+        let mut bound = make_dev();
+        bound.bind_last_for_lane(r5).unwrap();
+        let mut cpu_w = bound.into_values().unwrap();
         let mut cpu_q: Vec<_> = (0..live_lanes + 37)
             .map(|i| AkitaField::from_u64((i as u64).wrapping_mul(0x9e37_79b9) + 7))
             .collect();
@@ -1738,7 +1768,7 @@ mod tests {
         };
 
         let mut dev = make_dev();
-        assert!(dev.bind_last_for_lane(r5).unwrap());
+        dev.bind_last_for_lane(r5).unwrap();
         let rt = RUNTIME.get().unwrap().as_ref().unwrap();
         drop(rt.spare_lane_weights.lock().unwrap().take());
         assert!(!Device::with_test_allocation_limit(1, || dev.enter_lane_phase(&cpu_q)).unwrap());
@@ -1750,11 +1780,6 @@ mod tests {
         let second: Vec<_> = (0..16)
             .map(|i| -AkitaField::from_u64(i as u64 * 19 + 11))
             .collect();
-        drop(rt.spare_norm.lock().unwrap().take());
-        assert!(Device::with_test_allocation_limit(1, || dev
-            .lane_round(None, &first, &second, true))
-        .unwrap()
-        .is_none());
         let f_wide: Vec<_> = (0..MAX_NORM_TILE)
             .map(|i| AkitaField::from_u64(i as u64 * 23 + 5))
             .collect();
@@ -1763,14 +1788,14 @@ mod tests {
             (&f_wide[..], &[AkitaField::from_u64(41)][..]),
         ] {
             assert_eq!(
-                dev.lane_round(None, f, s, true).unwrap().unwrap(),
+                dev.lane_round(None, f, s, true).unwrap(),
                 cpu_round(&cpu_w, &cpu_q, f, s, true)
             );
         }
 
         let mut gathered = Vec::new();
         let idx = [0, 1, 17, live_lanes - 1, live_lanes, live_lanes + 5];
-        assert!(dev.gather_lane_witness(&idx, &mut gathered).unwrap());
+        dev.gather_lane_witness(&idx, &mut gathered).unwrap();
         assert_eq!(
             gathered,
             idx.iter().map(|&i| get(&cpu_w, i)).collect::<Vec<_>>()
@@ -1783,12 +1808,9 @@ mod tests {
             cpu_w = cpu_fold(&cpu_w, nl, r);
             cpu_q = cpu_fold(&cpu_q, nw, r);
             assert_eq!(
-                dev.lane_round(Some(r), &first, &second, lin)
-                    .unwrap()
-                    .unwrap(),
+                dev.lane_round(Some(r), &first, &second, lin).unwrap(),
                 cpu_round(&cpu_w, &cpu_q, &first, &second, lin)
             );
-            assert_eq!(dev.lane_live_len(), cpu_w.len());
         }
         assert_eq!(dev.into_lane_values().unwrap(), (cpu_w, cpu_q));
     }

@@ -7,9 +7,8 @@ use std::thread::Builder;
 use std::time::{Duration, Instant};
 
 use akita_error::AkitaError;
-use akita_pcs::{
-    CyclicMatrixView, CyclicQuotientDevice, MultiSliceCyclicInput, SingleI8NttInput,
-    CYCLIC_QUOTIENT_DEVICE,
+use akita_pcs::custom_source::{
+    CyclicMatrixView, CyclicQuotientDevice, MultiSliceCyclicInput, CYCLIC_QUOTIENT_DEVICE,
 };
 use bytemuck::{NoUninit, Pod};
 use jolt_metal::runtime::{
@@ -438,34 +437,6 @@ struct InteriorZeroCopy<'a, T> {
 }
 
 /// # Safety
-/// If `backing_bytes` is `Some(bytes)`, `src` must have that many initialized,
-/// immutable bytes starting at its pointer for the returned buffer's lifetime.
-#[expect(
-    unsafe_code,
-    reason = "caller supplies the underlying zero-copy allocation extent"
-)]
-unsafe fn wrap_input_slice<'a, T: Pod>(
-    device: &Device,
-    src: &'a [T],
-    backing_bytes: Option<usize>,
-) -> Result<Option<SliceHandle<'a, T>>, MetalError> {
-    if let Some(bytes) = backing_bytes {
-        // SAFETY: caller guarantees the initialized, immutable extent; the wrapper checks page alignment.
-        let borrowed = optional_allocation(|| unsafe {
-            BorrowedReadOnlyBuffer::from_page_aligned_slice(device, src, bytes)
-        })?;
-        return Ok(borrowed.map(SliceHandle::ZeroCopy));
-    }
-    let Some(mut buf) =
-        optional_allocation(|| DeviceBuffer::<T>::zeroed_unfaulted(device, src.len()))?
-    else {
-        return Ok(None);
-    };
-    buf.write()?.copy_from_slice(src);
-    Ok(Some(SliceHandle::Copied(buf)))
-}
-
-/// # Safety
 /// `matrix_limbs` must start on a 16 KiB boundary with `backing_bytes` initialized,
 /// readable bytes. Keep the range allocated, readable, and immutable for the
 /// returned handle's lifetime and until any installed cache value is destroyed,
@@ -604,49 +575,33 @@ fn wrap_interior_zero_copy<'a, T: Pod>(
 }
 
 /// # Safety
-/// Uphold the matrix backing and cache lifetime contract of [`CyclicQuotientDevice::single_i8_ntt`].
+/// Uphold the [`CyclicMatrixView`] contract for `matrix_limbs`, `backing_bytes` and `cache`.
 #[expect(
     unsafe_code,
-    reason = "upholds SingleI8NttInput zero-copy and interior page-aligned borrow invariants"
+    reason = "upholds the CyclicMatrixView zero-copy and cache lifetime invariants"
 )]
 unsafe fn wrap_single_matrix_i32<'a>(
     device: &Device,
     matrix_limbs: &'a [i32],
-    matrix_backing_bytes: Option<usize>,
-    matrix_device_cache: Option<&'a OnceLock<Box<dyn Any + Send + Sync>>>,
+    backing_bytes: usize,
+    cache: Option<&'a OnceLock<Box<dyn Any + Send + Sync>>>,
 ) -> Result<Option<InteriorZeroCopy<'a, i32>>, MetalError> {
-    let page = BorrowedReadOnlyBuffer::<i32>::page_size();
-    let Some(limb_bytes) = matrix_limbs.len().checked_mul(size_of::<i32>()) else {
+    // SAFETY: the caller guarantees the aligned range outlives the handle and cached value.
+    let Some(backing) =
+        (unsafe { get_or_pin_matrix(device, matrix_limbs, backing_bytes, cache, false)? })
+    else {
         return Ok(None);
     };
-    if let Some(bytes) = matrix_backing_bytes {
-        if bytes >= limb_bytes
-            && bytes > 0
-            && bytes.is_multiple_of(page)
-            && (matrix_limbs.as_ptr() as usize).is_multiple_of(page)
-        {
-            // SAFETY: alignment and length are checked above; the caller guarantees
-            // that the declared range outlives the handle and cached value.
-            let Some(backing) = (unsafe {
-                get_or_pin_matrix(device, matrix_limbs, bytes, matrix_device_cache, false)?
-            }) else {
-                return Ok(None);
-            };
-            let Some(edge_buf) =
-                optional_allocation(|| DeviceBuffer::from_slice(device, &[0i32; 4]))?
-            else {
-                return Ok(None);
-            };
-            return Ok(Some(InteriorZeroCopy {
-                backing,
-                edge_buf,
-                aligned_start: 0,
-                aligned_end: matrix_limbs.len(),
-            }));
-        }
-    }
-    // Require 16-byte (`int4`) alignment for boundaries so `read_matrix_int4` never straddles.
-    wrap_interior_zero_copy(device, matrix_limbs, 16, 4)
+    let Some(edge_buf) = optional_allocation(|| DeviceBuffer::from_slice(device, &[0i32; 4]))?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(InteriorZeroCopy {
+        backing,
+        edge_buf,
+        aligned_start: 0,
+        aligned_end: matrix_limbs.len(),
+    }))
 }
 
 fn ensure_scratch(
@@ -790,11 +745,7 @@ fn execute_cyclic(
     }
 }
 
-fn views_cover_cyclic_dispatch<T>(
-    matrix: &CyclicMatrixView<'_>,
-    rhs: &[T],
-    rhs_backing_bytes: Option<usize>,
-) -> bool {
+fn matrix_view_covers_dispatch(matrix: &CyclicMatrixView<'_>) -> bool {
     matrix
         .num_rows
         .checked_mul(matrix.width)
@@ -802,27 +753,30 @@ fn views_cover_cyclic_dispatch<T>(
         .and_then(|len| len.checked_mul(matrix.ring_d))
         .is_some_and(|len| matrix.matrix_limbs.len() >= len)
         && matrix.matrix_backing_bytes >= size_of_val(matrix.matrix_limbs)
-        && rhs_backing_bytes.is_none_or(|bytes| bytes >= size_of_val(rhs))
 }
 
+/// Dispatches `spec.kernel` with `header` followed by the RHS aligned range
+/// `[start lo, start hi, end lo, end hi]` as its `N` parameter words.
+///
 /// # Safety
-/// The caller must uphold the matrix and RHS backing contracts of
-/// [`CyclicQuotientDevice::centered_i32_cyclic`] or [`CyclicQuotientDevice::multi_slice_i8_cyclic`]
-/// and validate the RHS length, grid, and parameters for `spec.kernel`.
+/// The caller must uphold the [`CyclicMatrixView`] contract and validate the RHS
+/// length, grid, and parameters for `spec.kernel`.
 #[expect(
     unsafe_code,
     reason = "wraps caller-owned buffers and dispatches the validated cyclic kernel"
 )]
-unsafe fn run_view_kernel<T: Pod, P: NoUninit>(
+unsafe fn run_view_kernel<T: Pod, const N: usize>(
     matrix: &CyclicMatrixView<'_>,
     rhs: &[T],
-    rhs_backing_bytes: Option<usize>,
-    params: &P,
+    header: &[u32],
     grid: Grid,
     spec: &DispatchSpec<'_>,
     scratch_slot: impl FnOnce(&SharedState) -> &Mutex<Vec<DispatchScratch>>,
-) -> Result<Option<Vec<i32>>, AkitaError> {
-    if !views_cover_cyclic_dispatch(matrix, rhs, rhs_backing_bytes) {
+) -> Result<Option<Vec<i32>>, AkitaError>
+where
+    [u32; N]: NoUninit,
+{
+    if !matrix_view_covers_dispatch(matrix) {
         return Ok(None);
     }
 
@@ -842,10 +796,13 @@ unsafe fn run_view_kernel<T: Pod, P: NoUninit>(
     else {
         return Ok(None);
     };
-    // SAFETY: caller guarantees the optional RHS mapping extent for the duration of this call.
-    let Some(rhs_handle) = (unsafe { wrap_input_slice(&state.device, rhs, rhs_backing_bytes) })
-        .map_err(metal_error)?
+    let Some(rhs_input) = wrap_interior_zero_copy(&state.device, rhs, 1, 1).map_err(metal_error)?
     else {
+        return Ok(None);
+    };
+    let (rs, re) = (rhs_input.aligned_start as u64, rhs_input.aligned_end as u64);
+    let rhs_range = [rs as u32, (rs >> 32) as u32, re as u32, (re >> 32) as u32];
+    let Ok(params) = <[u32; N]>::try_from([header, &rhs_range].concat()) else {
         return Ok(None);
     };
     execute_cyclic(
@@ -856,9 +813,10 @@ unsafe fn run_view_kernel<T: Pod, P: NoUninit>(
             let bindings = [
                 Binding::read_only_buffer(tables),
                 matrix_handle.binding(),
-                rhs_handle.binding(),
+                rhs_input.backing.binding(),
+                Binding::read_only_buffer(&rhs_input.edge_buf),
                 Binding::buffer(out),
-                Binding::value(params),
+                Binding::value(&params),
             ];
             // SAFETY: the matrix extent is checked above and the caller validated the RHS,
             // grid, and parameters. Scratch allocation covers the tables and output.
@@ -873,15 +831,14 @@ pub struct MetalCyclicQuotient;
 
 impl MetalCyclicQuotient {
     /// # Safety
-    /// Uphold the matrix and RHS backing contracts of [`CyclicQuotientDevice::centered_i32_cyclic`].
+    /// Uphold the [`CyclicMatrixView`] contract.
     #[expect(
         unsafe_code,
-        reason = "forwards caller-owned backing extents to the Metal kernel"
+        reason = "forwards the caller-owned matrix view to the Metal kernel"
     )]
     unsafe fn run_centered_a(
         matrix: &CyclicMatrixView<'_>,
         z_flat: &[i32],
-        z_backing_bytes: Option<usize>,
         max_allowed_abs: u64,
         min_width: usize,
     ) -> Option<Result<Vec<i32>, AkitaError>> {
@@ -906,7 +863,7 @@ impl MetalCyclicQuotient {
             .checked_mul(matrix.num_primes)?
             .checked_mul(matrix.ring_d)?;
         let total_groups = (num_segments as usize).checked_mul(matrix.num_primes)?;
-        let params: [u32; 7] = [
+        let header: [u32; 7] = [
             u32::try_from(matrix.num_primes).ok()?,
             u32::try_from(matrix.num_rows).ok()?,
             u32::try_from(matrix.width).ok()?,
@@ -928,21 +885,17 @@ impl MetalCyclicQuotient {
             oob_error: None,
         };
         let grid = Grid::linear(total_groups.checked_mul(matrix.ring_d)?, matrix.ring_d);
-        // SAFETY: the caller guarantees the backing ranges and cached-value lifetime;
-        // RHS length, grid, and params are checked above.
-        unsafe {
-            run_view_kernel(matrix, z_flat, z_backing_bytes, &params, grid, &spec, |s| {
-                &s.a_scratch
-            })
-        }
-        .transpose()
+        // SAFETY: the caller guarantees the matrix view contract; RHS length, grid,
+        // and params are checked above.
+        unsafe { run_view_kernel::<_, 11>(matrix, z_flat, &header, grid, &spec, |s| &s.a_scratch) }
+            .transpose()
     }
 
     /// # Safety
-    /// Uphold the matrix and RHS backing contracts of [`CyclicQuotientDevice::multi_slice_i8_cyclic`].
+    /// Uphold the [`CyclicMatrixView`] contract.
     #[expect(
         unsafe_code,
-        reason = "forwards caller-owned backing extents to the Metal kernel"
+        reason = "forwards the caller-owned matrix view to the Metal kernel"
     )]
     unsafe fn run_multi_slice_b(
         matrix: &CyclicMatrixView<'_>,
@@ -1017,8 +970,8 @@ impl MetalCyclicQuotient {
             u32::try_from(input.digit_bound).ok()?,
             u32::try_from(out_len).ok()?,
         ];
-        let mut params = [0u32; 10 + 2 * MAX_SLICES];
-        for (dst, src) in params.iter_mut().zip(
+        let mut fixed = [0u32; 10 + 2 * MAX_SLICES];
+        for (dst, src) in fixed.iter_mut().zip(
             header
                 .into_iter()
                 .chain(slice_plane_start)
@@ -1039,14 +992,13 @@ impl MetalCyclicQuotient {
             oob_error: Some("multi-slice B t_hat contains digits outside its log_basis range"),
         };
         let grid = Grid::linear(total_groups.checked_mul(matrix.ring_d)?, matrix.ring_d);
-        // SAFETY: the caller guarantees the backing ranges and cached-value lifetime.
-        // RHS length, slice bounds, and grid are checked above; `params` uses that geometry.
+        // SAFETY: the caller guarantees the matrix view contract. RHS length, slice
+        // bounds, and grid are checked above; `fixed` uses that geometry.
         unsafe {
-            run_view_kernel(
+            run_view_kernel::<_, { 14 + 2 * MAX_SLICES }>(
                 matrix,
                 input.t_hat_flat,
-                input.t_hat_backing_bytes,
-                &params,
+                &fixed,
                 grid,
                 &spec,
                 |s| &s.b_scratch,
@@ -1056,75 +1008,72 @@ impl MetalCyclicQuotient {
     }
 
     /// # Safety
-    /// Uphold the matrix backing and cache lifetime contract of [`CyclicQuotientDevice::single_i8_ntt`].
+    /// Uphold the [`CyclicMatrixView`] contract.
     #[expect(
         unsafe_code,
-        reason = "upholds CyclicQuotientDevice::single_i8_ntt contract"
+        reason = "forwards the caller-owned matrix view to the Metal kernel"
     )]
     unsafe fn run_single_i8_ntt(
-        input: &SingleI8NttInput<'_>,
+        matrix: &CyclicMatrixView<'_>,
+        digits_flat: &[i8],
+        digit_bound: u64,
         min_width: usize,
     ) -> Option<Result<Vec<i32>, AkitaError>> {
-        if input.width < min_width
-            || input.num_rows == 0
-            || input.num_rows > MAX_SINGLE_I8_ROWS
-            || input.digit_bound == 0
-            || input.digit_bound > 128
-            || input.digits_flat.len() != input.width.checked_mul(input.ring_d)?
-            || input.matrix_limbs.len()
-                != input
-                    .num_rows
-                    .checked_mul(input.width)?
-                    .checked_mul(input.num_primes)?
-                    .checked_mul(input.ring_d)?
+        if matrix.width < min_width
+            || matrix.num_rows == 0
+            || matrix.num_rows > MAX_SINGLE_I8_ROWS
+            || digit_bound == 0
+            || digit_bound > 128
+            || digits_flat.len() != matrix.width.checked_mul(matrix.ring_d)?
+            || !matrix_view_covers_dispatch(matrix)
         {
             return None;
         }
-        let log_d = log_d_for(input.ring_d)?;
+        let log_d = log_d_for(matrix.ring_d)?;
         let (tables_host, table_stride) = build_prime_tables(
-            input.ring_d,
-            input.num_primes,
-            input.primes,
-            input.fwd_twiddles,
+            matrix.ring_d,
+            matrix.num_primes,
+            matrix.primes,
+            matrix.fwd_twiddles,
         )?;
-        let (seg_cols, num_segments) = segment_plan(input.width, TARGET_SEGMENTS_SINGLE)?;
+        let (seg_cols, num_segments) = segment_plan(matrix.width, TARGET_SEGMENTS_SINGLE)?;
         let out_len = (num_segments as usize)
-            .checked_mul(input.num_rows)?
-            .checked_mul(input.num_primes)?
-            .checked_mul(input.ring_d)?;
+            .checked_mul(matrix.num_rows)?
+            .checked_mul(matrix.num_primes)?
+            .checked_mul(matrix.ring_d)?;
         let total_groups = (num_segments as usize)
-            .checked_mul(input.num_rows)?
-            .checked_mul(input.num_primes)?;
+            .checked_mul(matrix.num_rows)?
+            .checked_mul(matrix.num_primes)?;
         let total_out_len = out_len.checked_add(total_groups)?;
-        let total_threads = total_groups.checked_mul(input.ring_d)?;
+        let total_threads = total_groups.checked_mul(matrix.ring_d)?;
         let _ = u32::try_from(total_threads).ok()?;
         let header = [
-            u32::try_from(input.num_primes).ok()?,
-            u32::try_from(input.num_rows).ok()?,
-            u32::try_from(input.width).ok()?,
+            u32::try_from(matrix.num_primes).ok()?,
+            u32::try_from(matrix.num_rows).ok()?,
+            u32::try_from(matrix.width).ok()?,
             seg_cols,
             num_segments,
-            u32::try_from(input.digit_bound).ok()?,
+            u32::try_from(digit_bound).ok()?,
             u32::try_from(table_stride).ok()?,
             u32::try_from(out_len).ok()?,
         ];
 
         let _span = tracing::info_span!(
             "metal_single_i8_ntt",
-            ring_d = input.ring_d,
-            rows = input.num_rows,
-            width = input.width,
+            ring_d = matrix.ring_d,
+            rows = matrix.num_rows,
+            width = matrix.width,
         )
         .entered();
         (|| -> Result<Option<Vec<i32>>, AkitaError> {
             let state = shared_state()?;
-            // SAFETY: the caller guarantees the matrix backing outlives the handle and cached value.
+            // SAFETY: the caller guarantees the matrix view contract.
             let Some(matrix_input) = (unsafe {
                 wrap_single_matrix_i32(
                     &state.device,
-                    input.matrix_limbs,
-                    input.matrix_backing_bytes,
-                    input.matrix_device_cache,
+                    matrix.matrix_limbs,
+                    matrix.matrix_backing_bytes,
+                    matrix.matrix_device_cache,
                 )
             })
             .map_err(metal_error)?
@@ -1132,8 +1081,7 @@ impl MetalCyclicQuotient {
                 return Ok(None);
             };
             let Some(digits_input) =
-                wrap_interior_zero_copy(&state.device, input.digits_flat, 1, 1)
-                    .map_err(metal_error)?
+                wrap_interior_zero_copy(&state.device, digits_flat, 1, 1).map_err(metal_error)?
             else {
                 return Ok(None);
             };
@@ -1163,7 +1111,7 @@ impl MetalCyclicQuotient {
                 de as u32,
                 (de >> 32) as u32,
             ];
-            let grid = Grid::linear(total_threads, input.ring_d);
+            let grid = Grid::linear(total_threads, matrix.ring_d);
             let spec = DispatchSpec {
                 log_d,
                 kernel: KERNEL_SINGLE_I8,
@@ -1171,9 +1119,9 @@ impl MetalCyclicQuotient {
                 out_len,
                 total_out_len,
                 num_segments: num_segments as usize,
-                total_rings: input.num_rows,
-                primes: input.primes,
-                ring_d: input.ring_d,
+                total_rings: matrix.num_rows,
+                primes: matrix.primes,
+                ring_d: matrix.ring_d,
                 oob_error: Some("single-i8 NTT vector contains digits outside its log_basis range"),
             };
             execute_cyclic(
@@ -1242,19 +1190,10 @@ impl CyclicQuotientDevice for MetalCyclicQuotient {
         &self,
         matrix: &CyclicMatrixView<'_>,
         z_flat: &[i32],
-        z_backing_bytes: Option<usize>,
         max_allowed_abs: u64,
     ) -> Option<Result<Vec<i32>, AkitaError>> {
-        // SAFETY: the caller guarantees the matrix and RHS ranges and the cached-value lifetime.
-        unsafe {
-            Self::run_centered_a(
-                matrix,
-                z_flat,
-                z_backing_bytes,
-                max_allowed_abs,
-                MIN_A_WIDTH,
-            )
-        }
+        // SAFETY: the caller guarantees the matrix view contract.
+        unsafe { Self::run_centered_a(matrix, z_flat, max_allowed_abs, MIN_A_WIDTH) }
     }
 
     #[expect(unsafe_code, reason = "implements the unsafe cyclic B device contract")]
@@ -1263,7 +1202,7 @@ impl CyclicQuotientDevice for MetalCyclicQuotient {
         matrix: &CyclicMatrixView<'_>,
         input: &MultiSliceCyclicInput<'_>,
     ) -> Option<Result<Vec<i32>, AkitaError>> {
-        // SAFETY: the caller guarantees the matrix and RHS ranges and the cached-value lifetime.
+        // SAFETY: the caller guarantees the matrix view contract.
         unsafe { Self::run_multi_slice_b(matrix, input, MIN_B_WIDTH) }
     }
 
@@ -1275,10 +1214,12 @@ impl CyclicQuotientDevice for MetalCyclicQuotient {
     )]
     unsafe fn single_i8_ntt(
         &self,
-        input: &SingleI8NttInput<'_>,
+        matrix: &CyclicMatrixView<'_>,
+        digits: &[i8],
+        digit_bound: u64,
     ) -> Option<Result<Vec<i32>, AkitaError>> {
-        // SAFETY: the caller guarantees the matrix backing and cached-value lifetime.
-        unsafe { Self::run_single_i8_ntt(input, MIN_SINGLE_I8_WIDTH) }
+        // SAFETY: the caller guarantees the matrix view contract.
+        unsafe { Self::run_single_i8_ntt(matrix, digits, digit_bound, MIN_SINGLE_I8_WIDTH) }
     }
 }
 
@@ -1322,12 +1263,6 @@ mod tests {
         }
         CyclotomicRing::from_coefficients(out)
     }
-
-    type MatrixBacking<'a> = (
-        &'a [i32],
-        Option<usize>,
-        Option<&'a OnceLock<Box<dyn Any + Send + Sync>>>,
-    );
 
     struct CyclicFixture<const D: usize> {
         params: CrtNttParamSet<i32, Q128_NUM_PRIMES, D>,
@@ -1387,28 +1322,6 @@ mod tests {
             }
         }
 
-        fn single_i8_input<'a>(
-            &'a self,
-            tw: &'a [&'a [i32]],
-            mat: MatrixBacking<'a>,
-            digits_flat: &'a [i8],
-            digit_bound: u64,
-        ) -> SingleI8NttInput<'a> {
-            SingleI8NttInput {
-                ring_d: D,
-                num_primes: Q128_NUM_PRIMES,
-                num_rows: self.num_rows,
-                width: self.width,
-                primes: &self.primes,
-                fwd_twiddles: tw,
-                matrix_limbs: mat.0,
-                matrix_backing_bytes: mat.1,
-                matrix_device_cache: mat.2,
-                digits_flat,
-                digit_bound,
-            }
-        }
-
         fn decode(&self, limbs: &[i32], ring_idx: usize) -> CyclotomicRing<F, D> {
             let mut crt = CyclotomicCrtNtt::<i32, Q128_NUM_PRIMES, D>::zero();
             for (k, dst) in crt.limbs.iter_mut().enumerate() {
@@ -1459,21 +1372,23 @@ mod tests {
             .iter()
             .map(|r| CyclotomicRing::from_coefficients(r.map(|v| f_i64(i64::from(v)))))
             .collect();
-        let z_aligned = PageAlignedBuffer::from_slice(z.as_flattened()).unwrap();
-        let (zs, zb) = if D == 64 {
-            (z.as_flattened(), None)
-        } else {
-            (z_aligned.as_slice(), Some(z_aligned.backing_bytes()))
-        };
-        // SAFETY: the cache value stays in its cell, which drops before `fx.aligned`; `zb` describes `z_aligned` when set.
-        let limbs = unsafe { MetalCyclicQuotient::run_centered_a(&view, zs, zb, 65_535, 1) }
-            .unwrap()
-            .unwrap();
+        // Start Z 5 limbs past a page boundary: a Z longer than a page then
+        // spans both edge regions and the zero-copy interior.
+        let z_len = z.as_flattened().len();
+        let mut z_pad = vec![0i32; 5 + z_len];
+        z_pad[5..].copy_from_slice(z.as_flattened());
+        let z_pad = PageAlignedBuffer::from_slice(&z_pad).unwrap();
+        // SAFETY: the cache value stays in its cell, which drops before `fx.aligned`.
+        let limbs = unsafe {
+            MetalCyclicQuotient::run_centered_a(&view, &z_pad.as_slice()[5..], 65_535, 1)
+        }
+        .unwrap()
+        .unwrap();
         fx.assert_dot_matches(&limbs, &z_rings);
         let mut oob = z.as_flattened().to_vec();
         *oob.last_mut().unwrap() = -70_000;
-        // SAFETY: the cache value stays in its cell, which drops before `fx.aligned`; the RHS is copied.
-        let refused = unsafe { MetalCyclicQuotient::run_centered_a(&view, &oob, None, 65_535, 1) };
+        // SAFETY: the cache value stays in its cell, which drops before `fx.aligned`.
+        let refused = unsafe { MetalCyclicQuotient::run_centered_a(&view, &oob, 65_535, 1) };
         assert!(refused.is_none());
     }
 
@@ -1514,22 +1429,21 @@ mod tests {
                 }
             })
             .collect();
-        let t_aligned = PageAlignedBuffer::from_slice(t_hat.as_flattened()).unwrap();
-        let (ts, tb) = if num_slices == 2 {
-            (t_hat.as_flattened(), None)
-        } else {
-            (t_aligned.as_slice(), Some(t_aligned.backing_bytes()))
-        };
+        // Start t_hat 23 bytes past a page boundary: a t_hat longer than a page
+        // then spans both edge regions and the zero-copy interior.
+        let t_len = t_hat.as_flattened().len();
+        let mut t_pad = vec![0i8; 23 + t_len];
+        t_pad[23..].copy_from_slice(t_hat.as_flattened());
+        let t_pad = PageAlignedBuffer::from_slice(&t_pad).unwrap();
         let base_in = MultiSliceCyclicInput {
-            t_hat_flat: ts,
-            t_hat_backing_bytes: tb,
+            t_hat_flat: &t_pad.as_slice()[23..],
             planes_per_claim: planes,
             per_block,
             max_blocks,
             slice_block_ranges: &ranges,
             digit_bound: 64,
         };
-        // SAFETY: the cache value stays in its cell, which drops before `fx.aligned`; `tb` describes `t_aligned` when set.
+        // SAFETY: the cache value stays in its cell, which drops before `fx.aligned`.
         let limbs = unsafe { MetalCyclicQuotient::run_multi_slice_b(&view, &base_in, 1) }
             .unwrap()
             .unwrap();
@@ -1552,21 +1466,15 @@ mod tests {
             *oob.last_mut().unwrap() = bad;
             let oob_in = MultiSliceCyclicInput {
                 t_hat_flat: &oob,
-                t_hat_backing_bytes: None,
                 ..base_in
             };
-            // SAFETY: the cache value stays in its cell, which drops before `fx.aligned`; the RHS is copied.
+            // SAFETY: the cache value stays in its cell, which drops before `fx.aligned`.
             let res = unsafe { MetalCyclicQuotient::run_multi_slice_b(&view, &oob_in, 1) };
             assert!(matches!(res.unwrap(), Err(AkitaError::InvalidInput(_))));
         }
     }
 
-    fn check_single_i8<const D: usize>(
-        num_rows: usize,
-        width: usize,
-        digit_bound: u64,
-        unaligned: bool,
-    ) {
+    fn check_single_i8<const D: usize>(num_rows: usize, width: usize, digit_bound: u64) {
         let mut seed = 0x1234_5678_9abc_def0u64 ^ (D as u64) ^ ((num_rows as u64) << 16);
         let mut next = || {
             seed = seed
@@ -1589,44 +1497,23 @@ mod tests {
             })
             .collect();
         let tw = fx.twiddles();
-        let (raw_mat, raw_dig) = (fx.aligned.as_slice(), digits.as_flattened());
-        let (mat_pad, dig_pad);
-        let (mat, dig_s) = if unaligned {
-            let mut mp = vec![0i32; 16 + raw_mat.len() + 32];
-            mp[16..16 + raw_mat.len()].copy_from_slice(raw_mat);
-            mat_pad = PageAlignedBuffer::from_slice(&mp).unwrap();
-            let mut dp = vec![0i8; 23 + raw_dig.len() + 37];
-            dp[23..23 + raw_dig.len()].copy_from_slice(raw_dig);
-            dig_pad = PageAlignedBuffer::from_slice(&dp).unwrap();
-            (
-                (&mat_pad.as_slice()[16..16 + raw_mat.len()], None, None),
-                &dig_pad.as_slice()[23..23 + raw_dig.len()],
-            )
-        } else {
-            dig_pad = PageAlignedBuffer::from_slice(raw_dig).unwrap();
-            (
-                (
-                    raw_mat,
-                    Some(fx.aligned.backing_bytes()),
-                    Some(fx.aligned.device_cache()),
-                ),
-                dig_pad.as_slice(),
-            )
-        };
-        let input = fx.single_i8_input(&tw, mat, dig_s, digit_bound);
-        // SAFETY: when `matrix_backing_bytes` is `Some`, `fx.aligned` is page-aligned and
-        // destroys the cached value before freeing its pages.
-        let limbs = unsafe { MetalCyclicQuotient::run_single_i8_ntt(&input, 1) }
+        let view = fx.view(&tw, Some(fx.aligned.device_cache()));
+        let raw_dig = digits.as_flattened();
+        let mut dp = vec![0i8; 23 + raw_dig.len() + 37];
+        dp[23..23 + raw_dig.len()].copy_from_slice(raw_dig);
+        let dig_pad = PageAlignedBuffer::from_slice(&dp).unwrap();
+        let dig_s = &dig_pad.as_slice()[23..23 + raw_dig.len()];
+        // SAFETY: `fx.aligned` is page-aligned and destroys the cached value before freeing its pages.
+        let limbs = unsafe { MetalCyclicQuotient::run_single_i8_ntt(&view, dig_s, digit_bound, 1) }
             .unwrap()
             .unwrap();
-        if mat.2.is_some() {
-            assert!(fx.aligned.device_cache().get().is_some());
-            // SAFETY: when mapped, `fx.aligned` destroys the cached value before freeing the aligned pages.
-            let cached_limbs = unsafe { MetalCyclicQuotient::run_single_i8_ntt(&input, 1) }
+        assert!(fx.aligned.device_cache().get().is_some());
+        // SAFETY: `fx.aligned` destroys the cached value before freeing the aligned pages.
+        let cached_limbs =
+            unsafe { MetalCyclicQuotient::run_single_i8_ntt(&view, dig_s, digit_bound, 1) }
                 .unwrap()
                 .unwrap();
-            assert_eq!(cached_limbs, limbs);
-        }
+        assert_eq!(cached_limbs, limbs);
         let d_rings: Vec<_> = digits
             .iter()
             .map(|r| CyclotomicRing::from_coefficients(r.map(|v| f_i64(i64::from(v)))))
@@ -1637,13 +1524,10 @@ mod tests {
                 let mut bad_d = dig_s.to_vec();
                 let mid = bad_d.len() / 2;
                 bad_d[mid] = bad;
-                let bad_input = SingleI8NttInput {
-                    digits_flat: &bad_d,
-                    ..input
+                // SAFETY: `fx.aligned` destroys the cached value before freeing the aligned pages.
+                let res = unsafe {
+                    MetalCyclicQuotient::run_single_i8_ntt(&view, &bad_d, digit_bound, 1)
                 };
-                // SAFETY: when `matrix_backing_bytes` is `Some`, `fx.aligned` destroys the
-                // cached value before freeing the aligned pages.
-                let res = unsafe { MetalCyclicQuotient::run_single_i8_ntt(&bad_input, 1) };
                 assert!(matches!(res.unwrap(), Err(AkitaError::InvalidInput(_))));
             }
         }
@@ -1660,12 +1544,12 @@ mod tests {
         check_multi_slice_b::<64>(2, 8, 2, 23, 12);
         check_multi_slice_b::<128>(1, 2, 3, 7, 2);
         check_multi_slice_b::<512>(1, 4, 1, 10, 2);
-        check_single_i8::<64>(2, 130, 8, false);
-        check_single_i8::<128>(8, 70, 128, false);
-        check_single_i8::<512>(1, 75, 4, true);
+        check_single_i8::<64>(2, 130, 8);
+        check_single_i8::<128>(8, 70, 128);
+        check_single_i8::<512>(1, 75, 4);
         // Shrinking pooled scratch reuse must not leak stale output or OOB flags.
-        check_single_i8::<128>(4, 320, 8, false);
-        check_single_i8::<128>(1, 48, 8, false);
+        check_single_i8::<128>(4, 320, 8);
+        check_single_i8::<128>(1, 48, 8);
 
         let q = (-F::one()).to_u128_checked().unwrap() + 1;
         let half = F::from_u128_reduced((q - 1) / 2);
@@ -1674,20 +1558,11 @@ mod tests {
             CyclotomicRing::from_coefficients([extremes[i % 3]; 64])
         });
         let tw = fx.twiddles();
+        let view = fx.view(&tw, Some(fx.aligned.device_cache()));
         for d_val in [0i8, -128i8, 127i8] {
             let digits = vec![d_val; 8 * 64];
-            let input = fx.single_i8_input(
-                &tw,
-                (
-                    fx.aligned.as_slice(),
-                    Some(fx.aligned.backing_bytes()),
-                    Some(fx.aligned.device_cache()),
-                ),
-                &digits,
-                128,
-            );
-            // SAFETY: when mapped, `fx.aligned` destroys the cached value before freeing the aligned pages.
-            let limbs = unsafe { MetalCyclicQuotient::run_single_i8_ntt(&input, 1) }
+            // SAFETY: `fx.aligned` destroys the cached value before freeing the aligned pages.
+            let limbs = unsafe { MetalCyclicQuotient::run_single_i8_ntt(&view, &digits, 128, 1) }
                 .unwrap()
                 .unwrap();
             let rhs = vec![CyclotomicRing::from_coefficients([f_i64(i64::from(d_val)); 64]); 8];
@@ -1708,40 +1583,23 @@ mod tests {
         let ranges = [(0usize, 2usize), (2usize, 4usize)];
         let b_in = MultiSliceCyclicInput {
             t_hat_flat: t.as_slice(),
-            t_hat_backing_bytes: Some(t.backing_bytes()),
             planes_per_claim: 8,
             per_block: 2,
             max_blocks: 2,
             slice_block_ranges: &ranges,
             digit_bound: 64,
         };
-        let s_in = fx.single_i8_input(
-            &tw,
-            (
-                fx.aligned.as_slice(),
-                Some(fx.aligned.backing_bytes()),
-                None,
-            ),
-            &t.as_slice()[..8 * 64],
-            64,
-        );
         Device::with_test_allocation_limit(0, || {
-            // SAFETY: the allocations are page-aligned, live, and shared for these calls;
-            // the matrix has no pin cache.
-            let a = unsafe {
-                MetalCyclicQuotient::run_centered_a(
-                    &view,
-                    z.as_slice(),
-                    Some(z.backing_bytes()),
-                    65_535,
-                    1,
-                )
-            };
+            // SAFETY: the matrix allocation is page-aligned and live, and has no pin cache.
+            let a = unsafe { MetalCyclicQuotient::run_centered_a(&view, z.as_slice(), 65_535, 1) };
             assert!(a.is_none());
-            // SAFETY: `t` supplies the immutable RHS backing range; the matrix has no cache.
+            // SAFETY: the matrix allocation is page-aligned and live, and has no pin cache.
             assert!(unsafe { MetalCyclicQuotient::run_multi_slice_b(&view, &b_in, 1) }.is_none());
-            // SAFETY: `s_in` has `matrix_device_cache: None` and valid page-aligned backing.
-            assert!(unsafe { MetalCyclicQuotient::run_single_i8_ntt(&s_in, 1) }.is_none());
+            // SAFETY: the matrix allocation is page-aligned and live, and has no pin cache.
+            let single = unsafe {
+                MetalCyclicQuotient::run_single_i8_ntt(&view, &t.as_slice()[..8 * 64], 64, 1)
+            };
+            assert!(single.is_none());
         });
     }
 
@@ -1753,20 +1611,19 @@ mod tests {
         view.matrix_limbs = &view.matrix_limbs[..view.matrix_limbs.len() - 1];
 
         let z = [0i32; 8 * 64];
-        // SAFETY: the prefix still starts at the live aligned allocation, and the RHS is copied.
-        assert!(unsafe { MetalCyclicQuotient::run_centered_a(&view, &z, None, 1, 1) }.is_none());
+        // SAFETY: the prefix still starts at the live aligned allocation.
+        assert!(unsafe { MetalCyclicQuotient::run_centered_a(&view, &z, 1, 1) }.is_none());
 
         let digits = [0i8; 16 * 64];
         let b = MultiSliceCyclicInput {
             t_hat_flat: &digits,
-            t_hat_backing_bytes: None,
             planes_per_claim: 8,
             per_block: 1,
             max_blocks: 4,
             slice_block_ranges: &[(0, 4), (4, 8)],
             digit_bound: 1,
         };
-        // SAFETY: the same live matrix allocation is borrowed, and the digit RHS is copied.
+        // SAFETY: the same live matrix allocation is borrowed.
         assert!(unsafe { MetalCyclicQuotient::run_multi_slice_b(&view, &b, 1) }.is_none());
     }
 
@@ -1775,29 +1632,9 @@ mod tests {
         let fx = CyclicFixture::<64>::new(1, 16, |_| CyclotomicRing::zero());
         let tw = fx.twiddles();
         let mut view = fx.view(&tw, None);
-        let rhs = [0i32; 16 * 64];
-        assert!(views_cover_cyclic_dispatch(&view, &rhs, None));
+        assert!(matrix_view_covers_dispatch(&view));
         view.matrix_backing_bytes = BorrowedReadOnlyBuffer::<i32>::page_size();
-        assert!(!views_cover_cyclic_dispatch(&view, &rhs, None));
-    }
-
-    #[test]
-    fn cyclic_dispatch_declines_short_rhs_backing_extent() {
-        let fx = CyclicFixture::<64>::new(1, 128, |_| CyclotomicRing::zero());
-        let tw = fx.twiddles();
-        let view = fx.view(&tw, None);
-        let rhs = PageAlignedBuffer::from_slice(&vec![0i32; 128 * 64]).unwrap();
-        assert!(views_cover_cyclic_dispatch(
-            &view,
-            rhs.as_slice(),
-            Some(rhs.backing_bytes()),
-        ));
-        let one_page = BorrowedReadOnlyBuffer::<i32>::page_size();
-        assert!(!views_cover_cyclic_dispatch(
-            &view,
-            rhs.as_slice(),
-            Some(one_page),
-        ));
+        assert!(!matrix_view_covers_dispatch(&view));
     }
 
     #[test]
@@ -1830,7 +1667,7 @@ mod tests {
             wrap_single_matrix_i32(
                 &state.device,
                 buf.as_slice(),
-                Some(buf.backing_bytes()),
+                buf.backing_bytes(),
                 Some(buf.device_cache()),
             )
         }

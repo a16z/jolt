@@ -740,19 +740,10 @@ impl AkitaScheme {
             .collect::<Vec<_>>();
         verifier.store_setup_prefixes(&built, generate_prefixes)?;
         verifier.prime_backend_cache(backend_verifier_setup, one_hot_backend_verifier_setup)?;
-        #[cfg(all(feature = "metal", target_os = "macos"))]
-        let one_hot_matrix_seed_key = one_hot_backend_prover_setup.as_ref().map(|setup| {
-            (
-                setup.expanded.descriptor().setup_seed.clone(),
-                setup.expanded.shared_matrix().num_field_elements(),
-            )
-        });
         let prover = AkitaProverSetup {
             bounded_object_profile: Default::default(),
             #[cfg(all(feature = "metal", target_os = "macos"))]
             verified_matrix_generation: Default::default(),
-            #[cfg(all(feature = "metal", target_os = "macos"))]
-            one_hot_matrix_seed_key,
             bounded_dense_scheme: Default::default(),
             inherited_setup: None,
             full_width,

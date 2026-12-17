@@ -12,12 +12,14 @@ using namespace metal;
 
 struct CyclicAParams {
     uint num_primes, num_rows, width, seg_cols, num_segments, max_allowed_abs, oob_offset;
+    uint z_aligned_start_lo, z_aligned_start_hi, z_aligned_end_lo, z_aligned_end_hi;
 };
 
 struct CyclicBParams {
     uint num_primes, num_rows, width, seg_cols, num_segments;
     uint num_slices, stride_per_poly, planes_per_claim, digit_bound, oob_offset;
     uint slice_plane_start[8], slice_live_planes[8];
+    uint t_hat_aligned_start_lo, t_hat_aligned_start_hi, t_hat_aligned_end_lo, t_hat_aligned_end_hi;
 };
 
 struct SingleI8NttParams {
@@ -186,8 +188,9 @@ CYC_INLINE uint cyc_reduce_4slots(
     return cyc_mul(sum, r_squared, q, q_neg_inv);
 }
 
-CYC_INLINE char read_digit_elem(
-    device const char *digits, device const char *digits_edge,
+template <typename T>
+CYC_INLINE T read_digit_elem(
+    device const T *digits, device const T *digits_edge,
     ulong idx, ulong d_start, ulong d_end)
 {
     if (idx >= d_start && idx < d_end) {
@@ -211,8 +214,9 @@ kernel void jolt_cyclic_a_i32(
     device const uint *tables [[buffer(0)]],
     device const int *matrix [[buffer(1)]],
     device const int *z_flat [[buffer(2)]],
-    device uint *out [[buffer(3)]],
-    constant CyclicAParams &params [[buffer(4)]],
+    device const int *z_edge [[buffer(3)]],
+    device uint *out [[buffer(4)]],
+    constant CyclicAParams &params [[buffer(5)]],
     uint tid [[thread_position_in_threadgroup]],
     uint tgid [[threadgroup_position_in_grid]])
 {
@@ -239,6 +243,8 @@ kernel void jolt_cyclic_a_i32(
     uint first_high = forward[g + quarter];
     uint first_second = forward[2u * g];
     uint quarter_turn = forward[quarter];
+    ulong z_start = akita_u64(params.z_aligned_start_lo, params.z_aligned_start_hi);
+    ulong z_end = akita_u64(params.z_aligned_end_lo, params.z_aligned_end_hi);
 
     uint acc[JOLT_CYC_MAX_ROWS * 4u];
     for (uint idx = 0u; idx < JOLT_CYC_MAX_ROWS * 4u; ++idx) {
@@ -256,10 +262,10 @@ kernel void jolt_cyclic_a_i32(
         if (active) {
             uint col = seg_start + start + slot;
             ulong base = (ulong)col * JOLT_CYC_D + g;
-            int z0 = z_flat[base];
-            int z1 = z_flat[base + quarter];
-            int z2 = z_flat[base + 2u * quarter];
-            int z3 = z_flat[base + 3u * quarter];
+            int z0 = read_digit_elem(z_flat, z_edge, base, z_start, z_end);
+            int z1 = read_digit_elem(z_flat, z_edge, base + quarter, z_start, z_end);
+            int z2 = read_digit_elem(z_flat, z_edge, base + 2u * quarter, z_start, z_end);
+            int z3 = read_digit_elem(z_flat, z_edge, base + 3u * quarter, z_start, z_end);
             uint m = max(max(cyc_uabs(z0), cyc_uabs(z1)), max(cyc_uabs(z2), cyc_uabs(z3)));
             out_of_bounds |= (m > params.max_allowed_abs ? 1u : 0u);
             cyc_stage1_store(
@@ -295,8 +301,9 @@ kernel void jolt_cyclic_b_multi_slice_i8(
     device const uint *tables [[buffer(0)]],
     device const int *matrix [[buffer(1)]],
     device const char *t_hat [[buffer(2)]],
-    device uint *out [[buffer(3)]],
-    constant CyclicBParams &params [[buffer(4)]],
+    device const char *t_hat_edge [[buffer(3)]],
+    device uint *out [[buffer(4)]],
+    constant CyclicBParams &params [[buffer(5)]],
     uint tid [[thread_position_in_threadgroup]],
     uint tgid [[threadgroup_position_in_grid]])
 {
@@ -336,6 +343,8 @@ kernel void jolt_cyclic_b_multi_slice_i8(
     uint first_high = forward[g + quarter];
     uint first_second = forward[2u * g];
     uint quarter_turn = forward[quarter];
+    ulong t_start = akita_u64(params.t_hat_aligned_start_lo, params.t_hat_aligned_start_hi);
+    ulong t_end = akita_u64(params.t_hat_aligned_end_lo, params.t_hat_aligned_end_hi);
 
     uint acc[JOLT_CYC_MAX_ROWS * 4u];
     for (uint idx = 0u; idx < JOLT_CYC_MAX_ROWS * 4u; ++idx) {
@@ -358,10 +367,10 @@ kernel void jolt_cyclic_b_multi_slice_i8(
         if (active) {
             ulong plane = (ulong)poly * params.planes_per_claim + s_plane_start + off;
             ulong base = plane * JOLT_CYC_D + g;
-            char c0 = t_hat[base];
-            char c1 = t_hat[base + quarter];
-            char c2 = t_hat[base + 2u * quarter];
-            char c3 = t_hat[base + 3u * quarter];
+            char c0 = read_digit_elem(t_hat, t_hat_edge, base, t_start, t_end);
+            char c1 = read_digit_elem(t_hat, t_hat_edge, base + quarter, t_start, t_end);
+            char c2 = read_digit_elem(t_hat, t_hat_edge, base + 2u * quarter, t_start, t_end);
+            char c3 = read_digit_elem(t_hat, t_hat_edge, base + 3u * quarter, t_start, t_end);
             out_of_bounds |= cyc_i8_oob(c0, c1, c2, c3, params.digit_bound);
             cyc_stage1_store(
                 cyc_from_i32(int(c0), q), cyc_from_i32(int(c1), q),

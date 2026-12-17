@@ -2,15 +2,12 @@ use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::sync::{Arc, OnceLock};
 
 use akita_error::AkitaError;
-use akita_pcs::{
+use akita_pcs::custom_source::{
     CoefficientPackingDevice, DensePackingInput, PackedDigitsPackingInput,
     COEFFICIENT_PACKING_DEVICE,
 };
 use jolt_field::Zero;
-use jolt_metal::runtime::{
-    Batch, Binding, BorrowedReadOnlyBuffer, DeviceBuffer, Grid, LibrarySpec, PinnedReadOnlyBuffer,
-    Pipeline,
-};
+use jolt_metal::runtime::{Batch, Binding, DeviceBuffer, Grid, LibrarySpec, Pipeline};
 use jolt_metal::MetalError;
 
 use crate::metal::capacity::{cached_pinned_u8, wrap_field_slice};
@@ -78,20 +75,6 @@ fn metal_error(error: MetalError) -> AkitaError {
 
 fn alloc_opt<T>(f: impl FnOnce() -> Result<T, MetalError>) -> Result<Option<T>, AkitaError> {
     shared_alloc_opt(CONTEXT, f)
-}
-
-enum ByteInput<'a> {
-    Cached(&'a PinnedReadOnlyBuffer<u8>),
-    Borrowed(BorrowedReadOnlyBuffer<'a, u8>),
-}
-
-impl ByteInput<'_> {
-    fn binding(&self) -> Binding<'_> {
-        match self {
-            Self::Cached(buf) => Binding::read_only_pinned(buf),
-            Self::Borrowed(buf) => Binding::read_only_borrowed(buf),
-        }
-    }
 }
 
 struct DispatchGeometry {
@@ -317,37 +300,39 @@ impl MetalCoefficientPacking {
         input: &DensePackingInput<'_>,
         min_coeffs: usize,
     ) -> Option<Result<Vec<AkitaField>, AkitaError>> {
-        if input.live_coeff_len == 0 {
+        if input.shape.live_coeff_len == 0 {
             return Some(Ok(vec![
                 AkitaField::zero();
                 input
+                    .shape
                     .num_live_blocks
-                    .checked_mul(input.subring_dimension)?
+                    .checked_mul(input.shape.subring_dimension)?
             ]));
         }
-        if input.live_coeff_len < min_coeffs
-            || input.live_coeff_len > input.coeffs.len()
-            || input.position_weights.len() != input.positions_per_block
+        if input.shape.live_coeff_len < min_coeffs
+            || input.shape.live_coeff_len > input.coeffs.len()
+            || input.shape.position_weights.len() != input.shape.positions_per_block
             || input
+                .shape
                 .packing_weights
                 .len()
-                .checked_mul(input.subring_dimension)
-                != Some(input.ring_d)
+                .checked_mul(input.shape.subring_dimension)
+                != Some(input.shape.ring_d)
         {
             return None;
         }
         let shape = [
-            input.ring_d,
-            input.subring_dimension,
-            input.positions_per_block,
-            input.num_live_blocks,
-            input.num_live_positions,
+            input.shape.ring_d,
+            input.shape.subring_dimension,
+            input.shape.positions_per_block,
+            input.shape.num_live_blocks,
+            input.shape.num_live_positions,
         ];
         let _span = tracing::info_span!(
             "metal_dense_coeff_packing",
-            live_coeffs = input.live_coeff_len,
-            ring_d = input.ring_d,
-            blocks = input.num_live_blocks,
+            live_coeffs = input.shape.live_coeff_len,
+            ring_d = input.shape.ring_d,
+            blocks = input.shape.num_live_blocks,
         )
         .entered();
         (|| -> Result<Option<Vec<AkitaField>>, AkitaError> {
@@ -357,7 +342,7 @@ impl MetalCoefficientPacking {
                 return Ok(None);
             };
             // Cache the pin only for rings of at most 512 coefficients, so the GPU decomposition fold can reuse it.
-            let pin_cache = (input.ring_d <= 512)
+            let pin_cache = (input.shape.ring_d <= 512)
                 .then_some(input.device_cache)
                 .flatten();
             // SAFETY: Caller upholds `DensePackingInput::device_cache` lifetime contract.
@@ -372,7 +357,7 @@ impl MetalCoefficientPacking {
                 shape,
                 0,
                 [
-                    input.live_coeff_len as u64,
+                    input.shape.live_coeff_len as u64,
                     0,
                     coeffs_buf.aligned_start as u64,
                     coeffs_buf.aligned_end as u64,
@@ -384,7 +369,7 @@ impl MetalCoefficientPacking {
                     (stage1, stage2),
                     coeffs_buf.binding(),
                     Some(Binding::read_only_buffer(&coeffs_buf.edge_buf)),
-                    (input.position_weights, input.packing_weights),
+                    (input.shape.position_weights, input.shape.packing_weights),
                     &geom,
                     &params,
                 )
@@ -393,62 +378,58 @@ impl MetalCoefficientPacking {
         .transpose()
     }
 
-    /// # Safety
-    /// Caller must uphold `PackedDigitsPackingInput`'s page alignment, `backing_bytes`, and cache drop order.
     #[expect(
         unsafe_code,
-        reason = "zero-copy wrap upholds caller's PackedDigitsPackingInput contract"
+        reason = "maps PageAlignedBuffer pages and dispatches bounds-checked stages"
     )]
-    unsafe fn run_packed_digits_unchecked(
+    fn run_packed_digits(
         &self,
         input: &PackedDigitsPackingInput<'_>,
         min_coeffs: usize,
     ) -> Option<Result<Vec<AkitaField>, AkitaError>> {
-        if input.live_coeff_len == 0 {
+        if input.shape.live_coeff_len == 0 {
             return Some(Ok(vec![
                 AkitaField::zero();
                 input
+                    .shape
                     .num_live_blocks
-                    .checked_mul(input.subring_dimension)?
+                    .checked_mul(input.shape.subring_dimension)?
             ]));
         }
-        if input.live_coeff_len < min_coeffs
+        if input.shape.live_coeff_len < min_coeffs
             || !(1..=8).contains(&input.bit_width)
-            || input.position_weights.len() != input.positions_per_block
+            || input.shape.position_weights.len() != input.shape.positions_per_block
             || input
+                .shape
                 .packing_weights
                 .len()
-                .checked_mul(input.subring_dimension)
-                != Some(input.ring_d)
+                .checked_mul(input.shape.subring_dimension)
+                != Some(input.shape.ring_d)
         {
             return None;
         }
+        let storage = input.page_aligned.as_slice();
         let required_bytes = input
+            .shape
             .live_coeff_len
             .checked_mul(usize::from(input.bit_width))?
             .div_ceil(8);
-        let page = BorrowedReadOnlyBuffer::<u8>::page_size();
-        if required_bytes > input.storage.len()
-            || input.backing_bytes < input.storage.len()
-            || input.backing_bytes == 0
-            || !input.backing_bytes.is_multiple_of(page)
-            || !(input.storage.as_ptr() as usize).is_multiple_of(page)
-        {
+        if required_bytes > storage.len() {
             return None;
         }
         let shape = [
-            input.ring_d,
-            input.subring_dimension,
-            input.positions_per_block,
-            input.num_live_blocks,
-            input.num_live_positions,
+            input.shape.ring_d,
+            input.shape.subring_dimension,
+            input.shape.positions_per_block,
+            input.shape.num_live_blocks,
+            input.shape.num_live_positions,
         ];
         let _span = tracing::info_span!(
             "metal_packed_digits_coeff_packing",
-            live_coeffs = input.live_coeff_len,
+            live_coeffs = input.shape.live_coeff_len,
             bit_width = input.bit_width,
-            ring_d = input.ring_d,
-            blocks = input.num_live_blocks,
+            ring_d = input.shape.ring_d,
+            blocks = input.shape.num_live_blocks,
         )
         .entered();
         (|| -> Result<Option<Vec<AkitaField>>, AkitaError> {
@@ -457,42 +438,26 @@ impl MetalCoefficientPacking {
             else {
                 return Ok(None);
             };
-            let byte_input = if let Some(cache) = input.device_cache {
-                // SAFETY: Caller guarantees 16 KiB alignment, `backing_bytes`, and cache drop order.
-                let Some(pinned) = unsafe {
-                    cached_pinned_u8(
-                        &self.runtime.device,
-                        input.storage,
-                        input.backing_bytes,
-                        cache,
-                    )
-                }
-                .map_err(metal_error)?
-                else {
-                    return Ok(None);
-                };
-                ByteInput::Cached(pinned)
-            } else {
-                // SAFETY: Caller guarantees 16 KiB alignment and `backing_bytes` initialized bytes.
-                let Some(borrowed) = alloc_opt(|| unsafe {
-                    BorrowedReadOnlyBuffer::from_page_aligned_slice(
-                        &self.runtime.device,
-                        input.storage,
-                        input.backing_bytes,
-                    )
-                })?
-                else {
-                    return Ok(None);
-                };
-                ByteInput::Borrowed(borrowed)
+            // SAFETY: `PageAlignedBuffer<u8>` guarantees 16 KiB alignment, immutability, and drop order.
+            let Some(pinned) = unsafe {
+                cached_pinned_u8(
+                    &self.runtime.device,
+                    storage,
+                    input.page_aligned.backing_bytes(),
+                    input.page_aligned.device_cache(),
+                )
+            }
+            .map_err(metal_error)?
+            else {
+                return Ok(None);
             };
             let params = encode_params(
                 &geom,
                 shape,
                 u32::from(input.bit_width),
                 [
-                    input.live_coeff_len as u64,
-                    input.storage.len() as u64,
+                    input.shape.live_coeff_len as u64,
+                    storage.len() as u64,
                     0,
                     0,
                 ],
@@ -501,9 +466,9 @@ impl MetalCoefficientPacking {
             unsafe {
                 self.execute_stages(
                     (stage1, stage2),
-                    byte_input.binding(),
+                    Binding::read_only_pinned(pinned),
                     None,
-                    (input.position_weights, input.packing_weights),
+                    (input.shape.position_weights, input.shape.packing_weights),
                     &geom,
                     &params,
                 )
@@ -528,18 +493,11 @@ impl CoefficientPackingDevice for MetalCoefficientPacking {
         unsafe { self.run_dense_unchecked(input, MIN_DENSE_OFFLOAD_COEFFS) }
     }
 
-    /// # Safety
-    /// See `CoefficientPackingDevice::packed_digits_fp128_partials`.
-    #[expect(
-        unsafe_code,
-        reason = "implements unsafe CoefficientPackingDevice::packed_digits_fp128_partials"
-    )]
-    unsafe fn packed_digits_fp128_partials(
+    fn packed_digits_fp128_partials(
         &self,
         input: &PackedDigitsPackingInput<'_>,
     ) -> Option<Result<Vec<AkitaField>, AkitaError>> {
-        // SAFETY: Caller upholds `CoefficientPackingDevice::packed_digits_fp128_partials` contract.
-        unsafe { self.run_packed_digits_unchecked(input, MIN_PACKED_DIGITS_OFFLOAD_COEFFS) }
+        self.run_packed_digits(input, MIN_PACKED_DIGITS_OFFLOAD_COEFFS)
     }
 }
 
@@ -554,29 +512,30 @@ mod tests {
     use std::any::Any;
     use std::mem::size_of;
 
-    use akita_pcs::custom_source::PageAlignedBuffer;
+    use akita_pcs::custom_source::{CoefficientPackingShape, PageAlignedBuffer};
     use jolt_field::{CanonicalEncoding, One, PseudoMersenne, Ring};
-    use jolt_metal::runtime::Device;
+    use jolt_metal::runtime::{BorrowedReadOnlyBuffer, Device};
 
     use super::*;
 
     fn cpu_reference_dense(input: &DensePackingInput<'_>) -> Vec<AkitaField> {
-        let stride = input.ring_d / input.subring_dimension;
-        let mut out = vec![AkitaField::zero(); input.num_live_blocks * input.subring_dimension];
-        for block in 0..input.num_live_blocks {
-            let first_pos = block * input.positions_per_block;
-            let live_in_block = input
+        let shape = &input.shape;
+        let stride = shape.ring_d / shape.subring_dimension;
+        let mut out = vec![AkitaField::zero(); shape.num_live_blocks * shape.subring_dimension];
+        for block in 0..shape.num_live_blocks {
+            let first_pos = block * shape.positions_per_block;
+            let live_in_block = shape
                 .num_live_positions
                 .saturating_sub(first_pos)
-                .min(input.positions_per_block);
+                .min(shape.positions_per_block);
             for p in 0..live_in_block {
-                let (pos, w_pos) = (first_pos + p, input.position_weights[p]);
-                for sub in 0..input.subring_dimension {
+                let (pos, w_pos) = (first_pos + p, shape.position_weights[p]);
+                for sub in 0..shape.subring_dimension {
                     for j in 0..stride {
-                        let flat_idx = pos * input.ring_d + sub * stride + j;
-                        if flat_idx < input.live_coeff_len {
-                            out[block * input.subring_dimension + sub] +=
-                                (w_pos * input.packing_weights[j]) * input.coeffs[flat_idx];
+                        let flat_idx = pos * shape.ring_d + sub * stride + j;
+                        if flat_idx < shape.live_coeff_len {
+                            out[block * shape.subring_dimension + sub] +=
+                                (w_pos * shape.packing_weights[j]) * input.coeffs[flat_idx];
                         }
                     }
                 }
@@ -605,44 +564,41 @@ mod tests {
         shape: [usize; 5],
         weights: (&'a [AkitaField], &'a [AkitaField]),
     ) -> DensePackingInput<'a> {
-        let [ring_d, subring_dimension, positions_per_block, num_live_positions, live_coeff_len] =
-            shape;
         DensePackingInput {
             coeffs,
             device_cache,
-            live_coeff_len,
-            num_live_positions,
+            shape: packing_shape(shape, weights),
+        }
+    }
+
+    fn packing_shape<'a>(
+        shape: [usize; 5],
+        weights: (&'a [AkitaField], &'a [AkitaField]),
+    ) -> CoefficientPackingShape<'a> {
+        let [ring_d, subring_dimension, positions_per_block, num_live_positions, live_coeff_len] =
+            shape;
+        CoefficientPackingShape {
             ring_d,
             subring_dimension,
             positions_per_block,
             num_live_blocks: num_live_positions.div_ceil(positions_per_block),
+            num_live_positions,
+            live_coeff_len,
             position_weights: weights.0,
             packing_weights: weights.1,
         }
     }
 
     fn packed_input<'a>(
-        buf: &'a PageAlignedBuffer<u8>,
-        cached: bool,
+        page_aligned: &'a PageAlignedBuffer<u8>,
         bit_width: u8,
         shape: [usize; 5],
         weights: (&'a [AkitaField], &'a [AkitaField]),
     ) -> PackedDigitsPackingInput<'a> {
-        let [ring_d, subring_dimension, positions_per_block, num_live_positions, live_coeff_len] =
-            shape;
         PackedDigitsPackingInput {
-            storage: buf.as_slice(),
-            backing_bytes: buf.backing_bytes(),
-            device_cache: cached.then(|| buf.device_cache()),
+            page_aligned,
             bit_width,
-            live_coeff_len,
-            num_live_positions,
-            ring_d,
-            subring_dimension,
-            positions_per_block,
-            num_live_blocks: num_live_positions.div_ceil(positions_per_block),
-            position_weights: weights.0,
-            packing_weights: weights.1,
+            shape: packing_shape(shape, weights),
         }
     }
 
@@ -819,16 +775,11 @@ mod tests {
                 .collect();
             let expected =
                 cpu_reference_dense(&dense_input(&dense_coeffs, None, shape, (&pos_w, &pack_w)));
-            for cached in [true, true, false] {
-                let inp = packed_input(&aligned, cached, bit_width, shape, (&pos_w, &pack_w));
-                // SAFETY: `PageAlignedBuffer` upholds alignment, `backing_bytes`, and cache drop order.
-                let got = unsafe { device.run_packed_digits_unchecked(&inp, 1) }
-                    .unwrap()
-                    .unwrap();
+            for _ in 0..2 {
+                let inp = packed_input(&aligned, bit_width, shape, (&pos_w, &pack_w));
+                let got = device.run_packed_digits(&inp, 1).unwrap().unwrap();
                 assert_eq!(got, expected);
-                if cached {
-                    assert!(aligned.device_cache().get().is_some());
-                }
+                assert!(aligned.device_cache().get().is_some());
             }
         }
 
@@ -839,24 +790,12 @@ mod tests {
             [AkitaField::one(); 2],
             [64, 32, 64, 64, 4096],
         );
-        let inp = packed_input(&aligned, true, 4, small, (&ones_p, &ones_k));
-        // SAFETY: `PageAlignedBuffer` upholds alignment, `backing_bytes`, and cache drop order.
-        let before = unsafe { device.run_packed_digits_unchecked(&inp, 1) }
-            .unwrap()
-            .unwrap();
-        let bad = PackedDigitsPackingInput {
-            backing_bytes: aligned.backing_bytes() - 1,
-            ..inp
-        };
-        // SAFETY: `run_packed_digits_unchecked` validates `backing_bytes` before wrapping.
-        assert!(unsafe { device.run_packed_digits_unchecked(&bad, 1) }.is_none());
+        let inp = packed_input(&aligned, 4, small, (&ones_p, &ones_k));
+        let before = device.run_packed_digits(&inp, 1).unwrap().unwrap();
         aligned.as_mut_slice().fill(0);
         assert!(aligned.device_cache().get().is_none());
-        let inp_after = packed_input(&aligned, true, 4, small, (&ones_p, &ones_k));
-        // SAFETY: `PageAlignedBuffer` upholds alignment, `backing_bytes`, and cache drop order.
-        let after = unsafe { device.run_packed_digits_unchecked(&inp_after, 1) }
-            .unwrap()
-            .unwrap();
+        let inp_after = packed_input(&aligned, 4, small, (&ones_p, &ones_k));
+        let after = device.run_packed_digits(&inp_after, 1).unwrap().unwrap();
         assert_ne!(before, after);
         assert!(after.iter().all(|v| *v == AkitaField::zero()));
     }
@@ -875,12 +814,11 @@ mod tests {
         let dense_inp = dense_input(&ones_c, None, small, (&ones_p, &ones_k));
         let aligned =
             PageAlignedBuffer::<u8>::from_slice(&pack_signed_digits(&vec![1i8; 4096], 3)).unwrap();
-        let packed_inp = packed_input(&aligned, false, 3, small, (&ones_p, &ones_k));
+        let packed_inp = packed_input(&aligned, 3, small, (&ones_p, &ones_k));
         Device::with_test_allocation_limit(0, || {
-            // SAFETY: `device_cache` is `None` and `aligned` upholds backing invariants.
+            // SAFETY: `device_cache` is `None`.
             assert!(unsafe { device.run_dense_unchecked(&dense_inp, 1) }.is_none());
-            // SAFETY: `aligned` upholds alignment and `backing_bytes`.
-            assert!(unsafe { device.run_packed_digits_unchecked(&packed_inp, 1) }.is_none());
+            assert!(device.run_packed_digits(&packed_inp, 1).is_none());
         });
 
         assert!(compute_geometry(64, 32, 1 << 20, 4097, 4097usize * (1 << 20), 256).is_none());

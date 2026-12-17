@@ -2,9 +2,7 @@ use std::mem;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use akita_error::AkitaError;
-use akita_pcs::custom_source::{
-    PackedDigitsBacking, PageAlignedBuffer, RangeDevice, RangeDeviceRound,
-};
+use akita_pcs::custom_source::{PackedDigitsBacking, PageAlignedBuffer, RangeDevice};
 use jolt_metal::runtime::{Batch, Binding, Device, DeviceBuffer, Grid, LibrarySpec, ShaderLibrary};
 use jolt_metal::MetalError;
 
@@ -53,8 +51,6 @@ pub(crate) fn library_spec() -> LibrarySpec {
         ],
     )
 }
-
-type ResidentPrefixWeights = (Vec<AkitaField>, Vec<[AkitaField; 2]>);
 
 struct HistScratch {
     first: DeviceBuffer<FieldBits>,
@@ -338,6 +334,8 @@ struct MetalRange {
     entries: usize,
     table: RangeTable,
     prefix_hist: ResidentHist,
+    /// Round-3 scratch, acquired at init so round 3 cannot decline.
+    round3: Option<Round<'static>>,
     terms_ready: bool,
 }
 
@@ -374,6 +372,7 @@ impl MetalRange {
                 runtime,
                 hist: None,
             },
+            round3: None,
             terms_ready: false,
         })))
     }
@@ -419,6 +418,11 @@ impl RangeDevice<AkitaField> for MetalRange {
         })
         .map_err(metal_error)?
         else {
+            return Ok(None);
+        };
+        let Some(round3) = Round::new(self.runtime, self.entries, self.entries, e_first, e_second)?
+        else {
+            recycle_slot(&self.runtime.spare_hist, scratch);
             return Ok(None);
         };
         write_fields(&mut scratch.first, e_first)?;
@@ -477,6 +481,7 @@ impl RangeDevice<AkitaField> for MetalRange {
             "noncanonical quad weights",
         )?;
         self.prefix_hist.set(scratch);
+        self.round3 = Some(round3);
         self.terms_ready = false;
         Ok(Some(quad_weights))
     }
@@ -485,13 +490,11 @@ impl RangeDevice<AkitaField> for MetalRange {
     fn round2_from_quads(
         &mut self,
         quad_values: &[AkitaField],
-    ) -> Result<Option<[AkitaField; 4]>, AkitaError> {
+    ) -> Result<[AkitaField; 4], AkitaError> {
         if quad_values.len() != QUAD_CLASS_COUNT {
             return Err(invalid_shape());
         }
-        let Some(mut hist) = self.prefix_hist.hist.take() else {
-            return Ok(None);
-        };
+        let mut hist = self.prefix_hist.hist.take().ok_or_else(invalid_shape)?;
         write_fields(&mut hist.quad_weights, quad_values)?;
         let reduce_shape = [CLASS_GROUPS as u32, 0u32];
         let lib = &self.runtime.library;
@@ -529,7 +532,7 @@ impl RangeDevice<AkitaField> for MetalRange {
         let _ = batch.commit_and_wait().map_err(metal_error)?;
         let sums = read_totals4(&mut hist.totals)?;
         self.prefix_hist.set(hist);
-        Ok(Some(sums))
+        Ok(sums)
     }
 
     #[tracing::instrument(skip_all, name = "akita_metal_range_round3")]
@@ -537,28 +540,14 @@ impl RangeDevice<AkitaField> for MetalRange {
         &mut self,
         quad_values: &[AkitaField],
         r2: AkitaField,
-        eq_first: &[AkitaField],
-        eq_second: &[AkitaField],
-    ) -> Result<Option<[AkitaField; 4]>, AkitaError> {
+    ) -> Result<[AkitaField; 4], AkitaError> {
         if quad_values.len() != QUAD_CLASS_COUNT {
             return Err(invalid_shape());
-        }
-        if self.prefix_hist.hist.is_none() {
-            return Ok(None);
         }
         let RangeTable::Packed(packed) = &self.table else {
             return Err(invalid_shape());
         };
-        let Some(round) = Round::new(
-            self.runtime,
-            self.entries,
-            self.entries,
-            eq_first,
-            eq_second,
-        )?
-        else {
-            return Ok(None);
-        };
+        let round = self.round3.take().ok_or_else(invalid_shape)?;
         let mut hist = self.prefix_hist.hist.take().ok_or_else(invalid_shape)?;
         write_fields(&mut hist.quad_weights, quad_values)?;
         let reduce_shape = [
@@ -618,7 +607,7 @@ impl RangeDevice<AkitaField> for MetalRange {
         let _ = batch.commit_and_wait().map_err(metal_error)?;
         self.prefix_hist.set(hist);
         self.terms_ready = true;
-        round.finish().map(Some)
+        round.finish()
     }
 
     #[tracing::instrument(skip_all, name = "akita_metal_range_materialize")]
@@ -682,38 +671,13 @@ impl RangeDevice<AkitaField> for MetalRange {
         round.finish().map(Some)
     }
 
-    fn export_resident_prefix_weights(
-        &mut self,
-    ) -> Result<Option<ResidentPrefixWeights>, AkitaError> {
-        let Some(mut hist) = self.prefix_hist.hist.take() else {
-            return Ok(None);
-        };
-        self.terms_ready = false;
-        let class_weights = read_small_fields(
-            &mut hist.class_weights,
-            CLASS_COUNT,
-            "noncanonical class weights",
-        )?;
-        let pair_flat = read_small_fields(
-            &mut hist.pair_weights,
-            CLASS_COUNT * 2,
-            "noncanonical pair weights",
-        )?;
-        let pair_weights = pair_flat.as_chunks::<2>().0.to_vec();
-        recycle_slot(&self.runtime.spare_hist, hist);
-        Ok(Some((class_weights, pair_weights)))
-    }
-
     #[tracing::instrument(skip_all, name = "akita_metal_range_round")]
-    fn round(
+    fn bind(
         &mut self,
-        input: RangeDeviceRound<'_, AkitaField>,
+        challenge: AkitaField,
         eq_first: &[AkitaField],
         eq_second: &[AkitaField],
     ) -> Result<Option<[AkitaField; 4]>, AkitaError> {
-        let RangeDeviceRound::Bind(challenge) = input else {
-            return Ok(None);
-        };
         let RangeTable::Fields(fields) = &mut self.table else {
             return Err(invalid_shape());
         };
@@ -900,12 +864,15 @@ mod tests {
             None
         );
         let unaligned = vec![0u8; MIN_DEVICE_DIGITS * 3 / 8];
-        assert!(MetalRange::from_digits(
-            PackedDigitsBacking::borrowed(&unaligned),
-            MIN_DEVICE_DIGITS
-        )
-        .unwrap()
-        .is_none());
+        let unaligned_backing = PackedDigitsBacking {
+            encoded: &unaligned,
+            page_aligned: None,
+        };
+        assert!(
+            MetalRange::from_digits(unaligned_backing, MIN_DEVICE_DIGITS)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -990,85 +957,75 @@ mod tests {
                 "{label}"
             );
 
-            if matches!(label, "mixed-decoupled-tile" | "mixed-single-high-tile") {
-                let mut exp_r2 = [AkitaField::zero(); 4];
-                for (cls, &w) in exp_cls.iter().enumerate() {
-                    taylor_add(
-                        &mut exp_r2,
-                        quad_values[cls & 255],
-                        quad_values[cls >> 8] - quad_values[cls & 255],
-                        w,
-                    );
-                }
-                assert_eq!(
-                    dev.round2_from_quads(&quad_values).unwrap().unwrap(),
-                    exp_r2
-                );
-
-                let octet_vals: Vec<_> = (0..CLASS_COUNT)
-                    .map(|c| {
-                        quad_values[c & 255] + r2 * (quad_values[c >> 8] - quad_values[c & 255])
-                    })
-                    .collect();
-                let exp_r3_lin: AkitaField = exp_pair
-                    .iter()
-                    .enumerate()
-                    .map(|(c, &[e, o])| {
-                        let x = octet_vals[c];
-                        x * (x - AkitaField::from_u64(2))
-                            * (x - AkitaField::from_u64(6))
-                            * (x - AkitaField::from_u64(12))
-                            * (o - e)
-                    })
-                    .sum();
-                let stream: Vec<_> = (0..live_octets)
-                    .map(|i| octet_vals[decode_octet_class(encoded, i)])
-                    .collect();
-                let mut exp_r3 = cpu_taylor_round(&stream, &e_first, &e_second);
-                exp_r3[0] = exp_r3_lin;
-                assert_eq!(
-                    dev.round3_from_quads(&quad_values, r2, &e_first, &e_second)
-                        .unwrap()
-                        .unwrap(),
-                    exp_r3
-                );
-
-                let bind_cpu = |v: &[AkitaField], r: AkitaField| -> Vec<_> {
-                    (0..v.len().div_ceil(2))
-                        .map(|i| {
-                            v[2 * i]
-                                + r * (v.get(2 * i + 1).copied().unwrap_or_else(AkitaField::zero)
-                                    - v[2 * i])
-                        })
-                        .collect()
-                };
-                let mat = bind_cpu(&stream, r3);
-                assert_eq!(
-                    dev.materialize_resident(r3, &e_first, &e_second)
-                        .unwrap()
-                        .unwrap(),
-                    cpu_taylor_round(&mat, &e_first, &e_second)
-                );
-                let bound = bind_cpu(&mat, r4);
-                assert_eq!(
-                    dev.round(RangeDeviceRound::Bind(r4), &e_first, &e_second)
-                        .unwrap()
-                        .unwrap(),
-                    cpu_taylor_round(&bound, &e_first, &e_second)
-                );
-                assert_eq!(dev.into_values().unwrap(), bound);
-            } else {
-                assert_eq!(
-                    dev.export_resident_prefix_weights().unwrap().unwrap(),
-                    (exp_cls, exp_pair),
-                    "{label}"
+            let mut exp_r2 = [AkitaField::zero(); 4];
+            for (cls, &w) in exp_cls.iter().enumerate() {
+                taylor_add(
+                    &mut exp_r2,
+                    quad_values[cls & 255],
+                    quad_values[cls >> 8] - quad_values[cls & 255],
+                    w,
                 );
             }
+            assert_eq!(
+                dev.round2_from_quads(&quad_values).unwrap(),
+                exp_r2,
+                "{label}"
+            );
+
+            let octet_vals: Vec<_> = (0..CLASS_COUNT)
+                .map(|c| quad_values[c & 255] + r2 * (quad_values[c >> 8] - quad_values[c & 255]))
+                .collect();
+            let exp_r3_lin: AkitaField = exp_pair
+                .iter()
+                .enumerate()
+                .map(|(c, &[e, o])| {
+                    let x = octet_vals[c];
+                    x * (x - AkitaField::from_u64(2))
+                        * (x - AkitaField::from_u64(6))
+                        * (x - AkitaField::from_u64(12))
+                        * (o - e)
+                })
+                .sum();
+            let stream: Vec<_> = (0..live_octets)
+                .map(|i| octet_vals[decode_octet_class(encoded, i)])
+                .collect();
+            let mut exp_r3 = cpu_taylor_round(&stream, &e_first, &e_second);
+            exp_r3[0] = exp_r3_lin;
+            assert_eq!(
+                dev.round3_from_quads(&quad_values, r2).unwrap(),
+                exp_r3,
+                "{label}"
+            );
+
+            let bind_cpu = |v: &[AkitaField], r: AkitaField| -> Vec<_> {
+                (0..v.len().div_ceil(2))
+                    .map(|i| {
+                        v[2 * i]
+                            + r * (v.get(2 * i + 1).copied().unwrap_or_else(AkitaField::zero)
+                                - v[2 * i])
+                    })
+                    .collect()
+            };
+            let mat = bind_cpu(&stream, r3);
+            assert_eq!(
+                dev.materialize_resident(r3, &e_first, &e_second)
+                    .unwrap()
+                    .unwrap(),
+                cpu_taylor_round(&mat, &e_first, &e_second),
+                "{label}"
+            );
+            let bound = bind_cpu(&mat, r4);
+            assert_eq!(
+                dev.bind(r4, &e_first, &e_second).unwrap().unwrap(),
+                cpu_taylor_round(&bound, &e_first, &e_second),
+                "{label}"
+            );
+            assert_eq!(dev.into_values().unwrap(), bound, "{label}");
         }
     }
 
     #[test]
-    fn digit_range_capacity_refusals_preserve_export_and_decline_cleanly() {
+    fn digit_range_capacity_refusals_decline_cleanly() {
         let _pool = POOL_TEST.lock().unwrap();
         offer(&test_backend());
         let encoded = vec![0x5au8; 512 * 3];
@@ -1092,37 +1049,30 @@ mod tests {
         .unwrap()
         .is_none());
 
+        let init = |dev: &mut Box<dyn RangeDevice<AkitaField>>| {
+            dev.init_resident_prefix(&e_first, &e_second, AkitaField::one(), AkitaField::zero())
+        };
         drop(rt.spare_hist.lock().unwrap().take());
         let mut dev = aligned_dev(&encoded, 512);
         assert!(
-            Device::with_test_allocation_limit(32 << 10, || dev.init_resident_prefix(
-                &e_first,
-                &e_second,
-                AkitaField::one(),
-                AkitaField::zero()
-            ))
-            .unwrap()
-            .is_none()
+            Device::with_test_allocation_limit(32 << 10, || init(&mut dev))
+                .unwrap()
+                .is_none()
         );
-        assert!(dev
-            .init_resident_prefix(&e_first, &e_second, AkitaField::one(), AkitaField::zero())
-            .unwrap()
-            .is_some());
+        assert!(init(&mut dev).unwrap().is_some());
+
+        drop(dev);
         drop(rt.spare_round.lock().unwrap().take());
-        assert!(
-            Device::with_test_allocation_limit(128, || dev.round3_from_quads(
-                &quad_values,
-                AkitaField::one(),
-                &e_first,
-                &e_second
-            ))
+        let mut dev = aligned_dev(&encoded, 512);
+        assert!(Device::with_test_allocation_limit(128, || init(&mut dev))
             .unwrap()
-            .is_none()
-        );
-        assert!(dev
-            .round3_from_quads(&quad_values, AkitaField::one(), &e_first, &e_second)
-            .unwrap()
-            .is_some());
+            .is_none());
+        assert!(rt.spare_hist.lock().unwrap().is_some());
+        assert!(init(&mut dev).unwrap().is_some());
+        let _ = dev.round2_from_quads(&quad_values).unwrap();
+        let _ = dev
+            .round3_from_quads(&quad_values, AkitaField::one())
+            .unwrap();
         drop(rt.spare_round.lock().unwrap().take());
         assert!(
             Device::with_test_allocation_limit(128, || dev.materialize_resident(
@@ -1133,17 +1083,9 @@ mod tests {
             .unwrap()
             .is_none()
         );
-        let (exp_pair, exp_cls, _) = cpu_reference_histograms(
-            &encoded,
-            512,
-            &e_first,
-            &e_second,
-            AkitaField::one(),
-            AkitaField::zero(),
-        );
-        assert_eq!(
-            dev.export_resident_prefix_weights().unwrap().unwrap(),
-            (exp_cls, exp_pair)
-        );
+        assert!(dev
+            .materialize_resident(AkitaField::one(), &e_first, &e_second)
+            .unwrap()
+            .is_some());
     }
 }

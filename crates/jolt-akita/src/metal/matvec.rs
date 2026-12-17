@@ -11,10 +11,11 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use akita_error::AkitaError;
-use akita_pcs::{
+use akita_pcs::custom_source::{
     DigitMatVecDevice, DigitMatVecFieldMatrix, PackedZeroCopyInput, DIGIT_MAT_VEC_FIELD_DEVICE,
 };
 use bytemuck::{NoUninit, Pod};
+use jolt_field::PseudoMersenne;
 use jolt_metal::runtime::{
     Batch, Binding, BorrowedReadOnlyBuffer, Device, DeviceBuffer, Grid, LibrarySpec,
     PinnedReadOnlyBuffer, Pipeline, ShaderLibrary,
@@ -23,6 +24,7 @@ use jolt_metal::MetalError;
 use rayon::prelude::*;
 
 use crate::metal::capacity::{cached_pinned_u8, optional_allocation, recycle_bounded};
+use crate::AkitaField;
 
 const SHADER: &str = include_str!("matvec.metal");
 const MATRIX_FP128_KERNEL: &str = "jolt_digit_matvec_matrix_fp128";
@@ -200,7 +202,6 @@ fn prime_table(q: u32, d: usize) -> Option<Vec<u32>> {
 
 enum DigitSource<'a> {
     Cached(&'a PinnedReadOnlyBuffer<u8>),
-    Borrowed(BorrowedReadOnlyBuffer<'a, u8>),
     Copied(&'a DeviceBuffer<u8>),
 }
 
@@ -208,7 +209,6 @@ impl DigitSource<'_> {
     fn binding(&self) -> Binding<'_> {
         match self {
             Self::Cached(buf) => Binding::read_only_pinned(buf),
-            Self::Borrowed(buf) => Binding::read_only_borrowed(buf),
             Self::Copied(buf) => Binding::read_only_buffer(buf),
         }
     }
@@ -567,23 +567,7 @@ impl MetalDigitMatVec {
             digit_bytes
         };
 
-        let poisoned = || AkitaError::InvalidSetup("Metal digit mat-vec lane panicked".into());
-        let spare = {
-            let mut pool = self.digits_pool.lock().map_err(|_| poisoned())?;
-            pool.iter()
-                .position(|buf| buf.len() >= digit_bytes)
-                .map(|idx| pool.swap_remove(idx))
-        };
-        let mut digits_buf = match spare {
-            Some(buf) => buf,
-            // Pre-fault headroom pages on initial allocation so wider subsequent calls avoid page faults.
-            None if alloc_bytes > digit_bytes => {
-                DeviceBuffer::<u8>::zeroed(&self.runtime.device, alloc_bytes)
-                    .map_err(metal_error)?
-            }
-            None => DeviceBuffer::<u8>::zeroed_unfaulted(&self.runtime.device, alloc_bytes)
-                .map_err(metal_error)?,
-        };
+        let mut digits_buf = self.take_digits_buffer(digit_bytes, alloc_bytes)?;
         {
             let slice = &mut digits_buf.write().map_err(metal_error)?[..digit_bytes];
             if packed.is_some() {
@@ -603,19 +587,33 @@ impl MetalDigitMatVec {
             .ok_or_else(|| AkitaError::InvalidSetup("Metal digit mat-vec capacity refused".into()))
     }
 
-    /// Zero-copy packed mat-vec over a 16 KiB-aligned backing buffer.
-    ///
-    /// # Safety
-    ///
-    /// - `input.storage.as_ptr()` must be 16 KiB-aligned and backed by at least
-    ///   `input.backing_bytes` initialized, immutable bytes (a multiple of 16 KiB).
-    /// - If `input.device_cache` is `Some(cache)`, `cache` must belong exclusively
-    ///   to that backing allocation and drop strictly before mutation or free.
-    #[expect(
-        unsafe_code,
-        reason = "zero-copy Metal buffer wrap requires caller-upheld alignment and cache lifetime"
-    )]
-    pub(crate) unsafe fn mat_vec_packed_zero_copy(
+    /// A pooled digit buffer of at least `digit_bytes`, else a new one of `alloc_bytes`.
+    fn take_digits_buffer(
+        &self,
+        digit_bytes: usize,
+        alloc_bytes: usize,
+    ) -> Result<DeviceBuffer<u8>, AkitaError> {
+        let poisoned = || AkitaError::InvalidSetup("Metal digit mat-vec lane panicked".into());
+        let spare = {
+            let mut pool = self.digits_pool.lock().map_err(|_| poisoned())?;
+            pool.iter()
+                .position(|buf| buf.len() >= digit_bytes)
+                .map(|idx| pool.swap_remove(idx))
+        };
+        match spare {
+            Some(buf) => Ok(buf),
+            // Pre-fault headroom pages on initial allocation so wider subsequent calls avoid page faults.
+            None if alloc_bytes > digit_bytes => {
+                DeviceBuffer::<u8>::zeroed(&self.runtime.device, alloc_bytes).map_err(metal_error)
+            }
+            None => DeviceBuffer::<u8>::zeroed_unfaulted(&self.runtime.device, alloc_bytes)
+                .map_err(metal_error),
+        }
+    }
+
+    /// Packed mat-vec that maps `input.page_aligned` when the bytes it reads
+    /// lie inside that buffer, and copies `input.storage` otherwise.
+    pub(crate) fn mat_vec_packed(
         &self,
         input: &PackedZeroCopyInput<'_>,
     ) -> Result<Option<Vec<u32>>, AkitaError> {
@@ -625,6 +623,8 @@ impl MetalDigitMatVec {
         let d = self.ring_dimension;
         let mut task_descs = Vec::with_capacity(input.tasks.len());
         let mut total_columns = 0usize;
+        // The shaders read one byte past each task's last digit byte.
+        let mut read_bytes = 0usize;
         for (cols, digit_start) in input.tasks {
             if cols.start > cols.end || cols.end > input.num_cols {
                 return Err(invalid("a task reaches past the matrix width"));
@@ -632,18 +632,16 @@ impl MetalDigitMatVec {
             let col_len = cols.len();
             total_columns = total_columns.saturating_add(col_len);
             if col_len > 0 {
-                let Some(max_byte) = col_len
+                let Some(task_bytes) = col_len
                     .checked_mul(d)
                     .and_then(|count| digit_start.checked_add(count))
                     .and_then(|end| end.checked_sub(1))
                     .and_then(|last| last.checked_mul(usize::from(input.bit_width)))
-                    .map(|last_bit| (last_bit >> 3).saturating_add(1))
+                    .and_then(|last_bit| (last_bit >> 3).checked_add(2))
                 else {
                     return Ok(None);
                 };
-                if max_byte >= input.storage.len() || max_byte >= input.backing_bytes {
-                    return Ok(None);
-                }
+                read_bytes = read_bytes.max(task_bytes);
             }
             task_descs.push(task_desc(
                 u32::try_from(cols.start).map_err(|_| invalid("column index overflow"))?,
@@ -656,45 +654,58 @@ impl MetalDigitMatVec {
                 self.validate_geometry(input.num_rows, input.num_cols, input.tasks.len())?;
             return Ok(Some(vec![0u32; out_len]));
         }
-        let digit_source = if let Some(cache) = input.device_cache {
-            // SAFETY: caller upholds page alignment, backing_bytes, and cache drop order.
-            let Some(cached) = unsafe {
+        if let Some(page) = input
+            .page_aligned
+            .filter(|page| read_bytes <= page.as_slice().len())
+        {
+            #[expect(
+                unsafe_code,
+                reason = "cached zero-copy view tied to PageAlignedBuffer drop order"
+            )]
+            // SAFETY: `PageAlignedBuffer<u8>` guarantees 16 KiB alignment, immutability, and drop order.
+            let pinned = unsafe {
                 cached_pinned_u8(
                     &self.runtime.device,
-                    input.storage,
-                    input.backing_bytes,
-                    cache,
+                    page.as_slice(),
+                    page.backing_bytes(),
+                    page.device_cache(),
                 )
             }
-            .map_err(metal_error)?
-            else {
-                return Ok(None);
-            };
-            DigitSource::Cached(cached)
-        } else {
-            let Some(borrowed) = optional_allocation(|| {
-                // SAFETY: caller upholds page alignment and backing_bytes for this call.
-                unsafe {
-                    BorrowedReadOnlyBuffer::from_page_aligned_slice(
-                        &self.runtime.device,
-                        input.storage,
-                        input.backing_bytes,
-                    )
-                }
-            })
-            .map_err(metal_error)?
-            else {
-                return Ok(None);
-            };
-            DigitSource::Borrowed(borrowed)
-        };
-        self.dispatch_tasks(
+            .map_err(metal_error)?;
+            if let Some(pinned) = pinned {
+                return self.dispatch_tasks(
+                    input.num_rows,
+                    input.num_cols,
+                    &task_descs,
+                    Some(input.bit_width),
+                    DigitSource::Cached(pinned),
+                );
+            }
+        }
+        let mut digits_buf = self.take_digits_buffer(read_bytes, read_bytes)?;
+        {
+            let dst = &mut digits_buf.write().map_err(metal_error)?[..read_bytes];
+            let stored = read_bytes.min(input.storage.len());
+            let (head, tail) = dst.split_at_mut(stored);
+            let src = &input.storage[..stored];
+            if stored >= (1 << 18) {
+                head.par_chunks_mut(1 << 16)
+                    .zip(src.par_chunks(1 << 16))
+                    .for_each(|(d, s)| d.copy_from_slice(s));
+            } else {
+                head.copy_from_slice(src);
+            }
+            tail.fill(0);
+        }
+        let result = self.dispatch_tasks(
             input.num_rows,
             input.num_cols,
             &task_descs,
             Some(input.bit_width),
-            digit_source,
-        )
+            DigitSource::Copied(&digits_buf),
+        );
+        recycle_bounded(&self.digits_pool, digits_buf, 2, DeviceBuffer::len);
+        result
     }
 
     fn validate_geometry(
@@ -1051,8 +1062,8 @@ impl MetalDigitMatVec {
                 match Self::prepare_field(
                     matrix.ring_d,
                     matrix.primes,
-                    matrix.field_modulus,
-                    matrix.coeffs_words,
+                    0u128.wrapping_sub(<AkitaField as PseudoMersenne>::OFFSET),
+                    bytemuck::cast_slice(matrix.coeffs),
                 ) {
                     Ok(device) => {
                         let device = Arc::new(device);
@@ -1081,39 +1092,11 @@ impl DigitMatVecDevice for MetalDigitMatVec {
         self.product_copied(num_rows, num_cols, tasks, None, fill)
     }
 
-    fn mat_vec_packed(
-        &self,
-        num_rows: usize,
-        num_cols: usize,
-        tasks: &[Range<usize>],
-        bit_width: u8,
-        fill: &mut dyn FnMut(&mut [u8]),
-    ) -> Option<Result<Vec<u32>, AkitaError>> {
-        Some(
-            self.product_copied(num_rows, num_cols, tasks, Some(bit_width), |digits| {
-                fill(bytemuck::cast_slice_mut(digits));
-            }),
-        )
-    }
-
-    /// # Safety
-    ///
-    /// Caller must uphold [`DigitMatVecDevice::mat_vec_packed_zero_copy`] alignment,
-    /// byte-extent, and cache drop-order invariants.
-    #[expect(
-        unsafe_code,
-        reason = "implements unsafe DigitMatVecDevice::mat_vec_packed_zero_copy"
-    )]
-    unsafe fn mat_vec_packed_zero_copy(
+    fn mat_vec_packed_zero_copy(
         &self,
         input: &PackedZeroCopyInput<'_>,
     ) -> Option<Result<Vec<u32>, AkitaError>> {
-        // SAFETY: caller upholds `DigitMatVecDevice::mat_vec_packed_zero_copy` invariants.
-        match unsafe { MetalDigitMatVec::mat_vec_packed_zero_copy(self, input) } {
-            Ok(Some(values)) => Some(Ok(values)),
-            Ok(None) => None,
-            Err(error) => Some(Err(error)),
-        }
+        self.mat_vec_packed(input).transpose()
     }
 }
 
@@ -1225,10 +1208,6 @@ mod tests {
         packed
     }
 
-    #[expect(
-        unsafe_code,
-        reason = "PageAlignedBuffer upholds alignment and cache drop order"
-    )]
     fn call_zc(
         metal: &MetalDigitMatVec,
         rows: usize,
@@ -1236,19 +1215,18 @@ mod tests {
         tasks: &[(Range<usize>, usize)],
         bits: u8,
         buf: &PageAlignedBuffer<u8>,
-        use_cache: bool,
+        map_pages: bool,
     ) -> Option<Vec<u32>> {
-        let input = PackedZeroCopyInput {
-            num_rows: rows,
-            num_cols: width,
-            storage: buf.as_slice(),
-            backing_bytes: buf.backing_bytes(),
-            device_cache: use_cache.then(|| buf.device_cache()),
-            bit_width: bits,
-            tasks,
-        };
-        // SAFETY: `buf` is a live immutable `PageAlignedBuffer<u8>` whose drop invalidates `device_cache`.
-        unsafe { metal.mat_vec_packed_zero_copy(&input) }.unwrap()
+        metal
+            .mat_vec_packed(&PackedZeroCopyInput {
+                num_rows: rows,
+                num_cols: width,
+                storage: buf.as_slice(),
+                page_aligned: map_pages.then_some(buf),
+                bit_width: bits,
+                tasks,
+            })
+            .unwrap()
     }
 
     fn run_zc(
@@ -1258,7 +1236,7 @@ mod tests {
         tasks: &[Range<usize>],
         bits: u8,
         digits: &[i8],
-        use_cache: bool,
+        map_pages: bool,
     ) -> (Option<Vec<u32>>, PageAlignedBuffer<u8>) {
         let packed = pack_digits(digits, u32::from(bits));
         let mut buf = PageAlignedBuffer::zeroed_u8(packed.len() + 16).unwrap();
@@ -1272,7 +1250,7 @@ mod tests {
                 (r.clone(), s)
             })
             .collect();
-        let res = call_zc(metal, rows, width, &zc_tasks, bits, &buf, use_cache);
+        let res = call_zc(metal, rows, width, &zc_tasks, bits, &buf, map_pages);
         (res, buf)
     }
 
@@ -1325,7 +1303,7 @@ mod tests {
                     .iter()
                     .map(|&v| v.wrapping_shl(8 - u32::from(bits)) >> (8 - u32::from(bits)))
                     .collect();
-                let (actual_zc, _) = run_zc(&metal, rows, width, &tasks, bits, &narrowed, false);
+                let (actual_zc, _) = run_zc(&metal, rows, width, &tasks, bits, &narrowed, true);
                 assert_eq!(
                     actual_zc.unwrap(),
                     schoolbook_ref(d, rows, width, primes, &residues, &tasks, &narrowed),
@@ -1358,14 +1336,8 @@ mod tests {
                     .collect()
             };
             let expected = schoolbook_ref(d, rows, width, &Q128_PRIMES, &residues, &tasks, &digits);
-            let packed = pack_digits(&digits, 3);
-            let actual_copied =
-                DigitMatVecDevice::mat_vec_packed(&metal, rows, width, &tasks, 3, &mut |dst| {
-                    dst.copy_from_slice(&packed);
-                })
-                .unwrap()
-                .unwrap();
-            assert_eq!(actual_copied, expected, "fast packed D={d}");
+            let (actual_copied, _) = run_zc(&metal, rows, width, &tasks, 3, &digits, false);
+            assert_eq!(actual_copied.unwrap(), expected, "fast packed D={d}");
             let (actual, mut buf) = run_zc(&metal, rows, width, &tasks, 3, &digits, true);
             assert_eq!(actual.unwrap(), expected, "fast zc D={d}");
             if d == 64 {
@@ -1389,10 +1361,18 @@ mod tests {
                     )
                 );
                 let fresh = PageAlignedBuffer::zeroed_u8(packed_b.len() + 16).unwrap();
-                let declined = Device::with_test_allocation_limit(0, || {
-                    call_zc(&metal, rows, width, &zc_tasks, 3, &fresh, true)
+                let refused = Device::with_test_allocation_limit(0, || {
+                    metal.mat_vec_packed(&PackedZeroCopyInput {
+                        num_rows: rows,
+                        num_cols: width,
+                        storage: fresh.as_slice(),
+                        page_aligned: Some(&fresh),
+                        bit_width: 3,
+                        tasks: &zc_tasks,
+                    })
                 });
-                assert!(declined.is_none() && fresh.device_cache().get().is_none());
+                assert!(fresh.device_cache().get().is_none());
+                assert!(!matches!(refused, Ok(Some(values)) if values.iter().any(|&v| v != 0)));
             }
         }
     }

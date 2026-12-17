@@ -199,6 +199,8 @@ impl AkitaNativeBatching {
             ))
         })
         .map_err(prove_failed)?;
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        setup.retain_proving_transforms();
         if !AkitaProverSetup::holds_ntt_caches() {
             let _ = with_backend_pool(|| backend.trim_caches()).map_err(prove_failed)?;
         }

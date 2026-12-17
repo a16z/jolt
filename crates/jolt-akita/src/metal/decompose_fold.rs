@@ -4,7 +4,9 @@ use std::sync::{Arc, OnceLock};
 use akita_algebra::ring::cyclotomic::decompose_centering_threshold;
 use akita_challenges::SparseChallenge;
 use akita_error::AkitaError;
-use akita_pcs::{DecomposeFoldDevice, DenseDecomposeFoldInput, DECOMPOSE_FOLD_DEVICE};
+use akita_pcs::custom_source::{
+    DecomposeFoldDevice, DenseDecomposeFoldInput, DECOMPOSE_FOLD_DEVICE,
+};
 use jolt_field::{CanonicalEncoding, One};
 use jolt_metal::runtime::{Batch, Binding, Device, DeviceBuffer, Grid, LibrarySpec, ShaderLibrary};
 use jolt_metal::MetalError;

@@ -1,10 +1,11 @@
-use std::fmt::{Debug, Formatter, Result as FmtResult};
-use std::sync::{Arc, OnceLock};
+use std::any::Any;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use akita_error::AkitaError;
-use akita_pcs::{
+use akita_pcs::custom_source::{
     Stage3ContractCoeffsInput, Stage3ContractIndicesInput, Stage3SetupDevice, STAGE3_SETUP_DEVICE,
 };
+use akita_types::AkitaExpandedSetup;
 use jolt_metal::runtime::{Batch, Binding, DeviceBuffer, Grid, LibrarySpec};
 use jolt_metal::MetalError;
 
@@ -61,17 +62,27 @@ fn encode_params(fields: [usize; 6], aligned: [u64; 2]) -> Option<[u32; 10]> {
     ])
 }
 
-pub(crate) struct MetalStage3 {
-    runtime: &'static Runtime,
+/// Device pin of one setup's shared matrix. The cache is declared first, so it
+/// drops before the owner that keeps the immutable matrix alive.
+struct SetupPin {
+    cache: OnceLock<Box<dyn Any + Send + Sync>>,
+    owner: Arc<AkitaExpandedSetup<AkitaField>>,
 }
 
-impl Debug for MetalStage3 {
-    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
-        f.debug_struct("MetalStage3").finish()
-    }
+pub(crate) struct MetalStage3 {
+    runtime: &'static Runtime,
+    /// The last setup's pin, reused while Stage 3 keeps naming that setup.
+    last_pin: Mutex<Option<Arc<SetupPin>>>,
 }
 
 impl MetalStage3 {
+    fn new(runtime: &'static Runtime) -> Self {
+        Self {
+            runtime,
+            last_pin: Mutex::new(None),
+        }
+    }
+
     pub(crate) fn prewarm() {
         if let Err(error) = runtime() {
             tracing::warn!(%error, "Metal stage3 unavailable");
@@ -85,19 +96,40 @@ impl MetalStage3 {
         match runtime() {
             Ok(runtime) => {
                 let _offered = STAGE3_SETUP_DEVICE
-                    .set(Arc::new(Self { runtime }) as Arc<dyn Stage3SetupDevice>);
+                    .set(Arc::new(Self::new(runtime)) as Arc<dyn Stage3SetupDevice>);
             }
             Err(error) => tracing::warn!(%error, "Metal stage3 unavailable"),
         }
     }
 
-    /// # Safety
-    /// Caller must uphold `Stage3ContractCoeffsInput::device_cache`'s backing lifetime and immutability contract.
+    /// The pin of `setup_coeffs` when it is the whole shared matrix of `owner`.
+    fn setup_pin(
+        &self,
+        setup_coeffs: &[AkitaField],
+        owner: Option<&Arc<AkitaExpandedSetup<AkitaField>>>,
+    ) -> Option<Arc<SetupPin>> {
+        let owner = owner?;
+        let matrix = owner.shared_matrix().as_field_slice();
+        if matrix.as_ptr() != setup_coeffs.as_ptr() || matrix.len() != setup_coeffs.len() {
+            return None;
+        }
+        let mut slot = self.last_pin.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(pin) = slot.as_ref().filter(|pin| Arc::ptr_eq(&pin.owner, owner)) {
+            return Some(Arc::clone(pin));
+        }
+        let pin = Arc::new(SetupPin {
+            cache: OnceLock::new(),
+            owner: Arc::clone(owner),
+        });
+        *slot = Some(Arc::clone(&pin));
+        Some(pin)
+    }
+
     #[expect(
         unsafe_code,
-        reason = "upholds Stage3ContractCoeffsInput::device_cache lifetime contract"
+        reason = "wraps the setup matrix and dispatches validated kernels"
     )]
-    unsafe fn run_contract_coeffs(
+    fn run_contract_coeffs(
         &self,
         input: &Stage3ContractCoeffsInput<'_>,
         min_elems: usize,
@@ -164,10 +196,14 @@ impl MetalStage3 {
                 return Ok(None);
             }
 
-            // SAFETY: Caller upholds `Stage3ContractCoeffsInput::device_cache` contract.
-            let Some(setup_buf) =
-                unsafe { wrap_field_slice(dev, input.setup_coeffs, input.device_cache) }
-                    .map_err(metal_error)?
+            let pin = self.setup_pin(input.setup_coeffs, input.owner);
+            // SAFETY: a pin's cache belongs to its owner's shared matrix, which is
+            // `setup_coeffs`; the owner keeps that immutable matrix alive and drops
+            // after the cache.
+            let Some(setup_buf) = unsafe {
+                wrap_field_slice(dev, input.setup_coeffs, pin.as_ref().map(|pin| &pin.cache))
+            }
+            .map_err(metal_error)?
             else {
                 return Ok(None);
             };
@@ -242,13 +278,11 @@ impl MetalStage3 {
         .transpose()
     }
 
-    /// # Safety
-    /// Caller must uphold `Stage3ContractIndicesInput::device_cache`'s backing lifetime and immutability contract.
     #[expect(
         unsafe_code,
-        reason = "upholds Stage3ContractIndicesInput::device_cache lifetime contract"
+        reason = "wraps the setup matrix and dispatches validated kernels"
     )]
-    unsafe fn run_contract_indices(
+    fn run_contract_indices(
         &self,
         input: &Stage3ContractIndicesInput<'_>,
         min_elems: usize,
@@ -296,10 +330,12 @@ impl MetalStage3 {
                 return Ok(None);
             }
 
-            // SAFETY: Caller upholds `Stage3ContractIndicesInput::device_cache` contract.
-            let Some(setup_buf) =
-                unsafe { wrap_field_slice(dev, input.setup_coeffs, input.device_cache) }
-                    .map_err(metal_error)?
+            let pin = self.setup_pin(input.setup_coeffs, input.owner);
+            // SAFETY: as in `run_contract_coeffs`.
+            let Some(setup_buf) = unsafe {
+                wrap_field_slice(dev, input.setup_coeffs, pin.as_ref().map(|pin| &pin.cache))
+            }
+            .map_err(metal_error)?
             else {
                 return Ok(None);
             };
@@ -352,32 +388,18 @@ impl MetalStage3 {
 }
 
 impl Stage3SetupDevice for MetalStage3 {
-    /// # Safety
-    /// See `Stage3SetupDevice::contract_coefficients`.
-    #[expect(
-        unsafe_code,
-        reason = "implements unsafe Stage3SetupDevice::contract_coefficients"
-    )]
-    unsafe fn contract_coefficients(
+    fn contract_coefficients(
         &self,
         input: &Stage3ContractCoeffsInput<'_>,
     ) -> Option<Result<Vec<AkitaField>, AkitaError>> {
-        // SAFETY: Caller upholds `Stage3SetupDevice::contract_coefficients` contract.
-        unsafe { self.run_contract_coeffs(input, MIN_OFFLOAD_ELEMS) }
+        self.run_contract_coeffs(input, MIN_OFFLOAD_ELEMS)
     }
 
-    /// # Safety
-    /// See `Stage3SetupDevice::contract_indices`.
-    #[expect(
-        unsafe_code,
-        reason = "implements unsafe Stage3SetupDevice::contract_indices"
-    )]
-    unsafe fn contract_indices(
+    fn contract_indices(
         &self,
         input: &Stage3ContractIndicesInput<'_>,
     ) -> Option<Result<Vec<AkitaField>, AkitaError>> {
-        // SAFETY: Caller upholds `Stage3SetupDevice::contract_indices` contract.
-        unsafe { self.run_contract_indices(input, MIN_OFFLOAD_ELEMS) }
+        self.run_contract_indices(input, MIN_OFFLOAD_ELEMS)
     }
 }
 
@@ -385,11 +407,12 @@ impl Stage3SetupDevice for MetalStage3 {
 #[expect(
     clippy::unwrap_used,
     clippy::indexing_slicing,
-    unsafe_code,
     reason = "tests validate Metal stage3 contractions against CPU reference"
 )]
 mod tests {
+    use akita_params::SetupMatrixCapacity;
     use akita_pcs::custom_source::PageAlignedBuffer;
+    use akita_pcs::AkitaProverSetup;
     use jolt_field::{CanonicalEncoding, One, PseudoMersenne, Ring, Zero};
     use jolt_metal::runtime::Device;
 
@@ -430,10 +453,8 @@ mod tests {
     }
 
     #[test]
-    fn metal_stage3_contractions_match_cpu_across_dims_cache_and_extremes() {
-        let device = MetalStage3 {
-            runtime: runtime().unwrap(),
-        };
+    fn metal_stage3_contractions_match_cpu_across_dims_and_extremes() {
+        let device = MetalStage3::new(runtime().unwrap());
         let p_minus_1 = AkitaField::zero() - AkitaField::one();
         let max_offset = AkitaField::from_u128_reduced(<AkitaField as PseudoMersenne>::OFFSET);
         let mut seed = 0x51a3_0001_u64;
@@ -489,17 +510,16 @@ mod tests {
             } else {
                 &raw_setup[..]
             };
-            let cache = OnceLock::new();
             let coeff_input = Stage3ContractCoeffsInput {
                 setup_coeffs: setup_slice,
-                device_cache: Some(&cache),
+                owner: None,
                 coefficient_len: coeff_len,
                 required_rows,
                 index_weights: &weights,
             };
             let idx_input = Stage3ContractIndicesInput {
                 setup_coeffs: setup_slice,
-                device_cache: Some(&cache),
+                owner: None,
                 coefficient_len: coeff_len,
                 rows,
                 coefficient_eq: &eq,
@@ -508,30 +528,77 @@ mod tests {
                 cpu_contract_coeffs(setup_slice, coeff_len, required_rows, &weights),
                 cpu_contract_indices(setup_slice, coeff_len, rows, &eq),
             );
-            for _ in 0..2 {
-                // SAFETY: `cache` is dropped below before `setup_slice`.
-                let got_c = unsafe { device.run_contract_coeffs(&coeff_input, 1) }
+            assert_eq!(
+                device
+                    .run_contract_coeffs(&coeff_input, 1)
                     .unwrap()
-                    .unwrap();
-                assert_eq!(got_c, exp_c);
-                // SAFETY: `cache` is dropped below before `setup_slice`.
-                let got_i = unsafe { device.run_contract_indices(&idx_input, 1) }
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(got_i, exp_i);
-            }
-            if unaligned_interior && total >= 2048 {
-                assert!(cache.get().is_some());
-            }
-            drop(cache);
+                    .unwrap(),
+                exp_c
+            );
+            assert_eq!(
+                device.run_contract_indices(&idx_input, 1).unwrap().unwrap(),
+                exp_i
+            );
         }
     }
 
     #[test]
-    fn metal_stage3_handles_uniform_extremes_capacity_refusal_and_invalid_shapes() {
-        let device = MetalStage3 {
-            runtime: runtime().unwrap(),
+    fn metal_stage3_pins_an_owned_setup_once() {
+        let device = MetalStage3::new(runtime().unwrap());
+        let setup = AkitaProverSetup::<AkitaField>::generate_with_capacity(
+            1,
+            1,
+            SetupMatrixCapacity {
+                num_field_elements: 1 << 13,
+            },
+        )
+        .unwrap();
+        let owner = Some(&setup.expanded);
+        let matrix = setup.expanded.shared_matrix().as_field_slice();
+        let (coeff_len, rows) = (64, matrix.len() / 64);
+        let weights: Vec<_> = (0..rows)
+            .map(|i| AkitaField::from_u64(3 * i as u64 + 1))
+            .collect();
+        let eq: Vec<_> = (0..coeff_len)
+            .map(|i| AkitaField::from_u64(5 * i as u64 + 2))
+            .collect();
+        let pinned = || device.last_pin.lock().unwrap().clone().unwrap();
+
+        let coeff_input = Stage3ContractCoeffsInput {
+            setup_coeffs: matrix,
+            owner,
+            coefficient_len: coeff_len,
+            required_rows: rows,
+            index_weights: &weights,
         };
+        assert_eq!(
+            device
+                .run_contract_coeffs(&coeff_input, 1)
+                .unwrap()
+                .unwrap(),
+            cpu_contract_coeffs(matrix, coeff_len, rows, &weights)
+        );
+        let pin = pinned();
+        assert!(pin.cache.get().is_some());
+
+        let idx_input = Stage3ContractIndicesInput {
+            setup_coeffs: matrix,
+            owner,
+            coefficient_len: coeff_len,
+            rows,
+            coefficient_eq: &eq,
+        };
+        assert_eq!(
+            device.run_contract_indices(&idx_input, 1).unwrap().unwrap(),
+            cpu_contract_indices(matrix, coeff_len, rows, &eq)
+        );
+        assert!(Arc::ptr_eq(&pin, &pinned()));
+        assert!(device.setup_pin(&matrix[1..], owner).is_none());
+    }
+
+    #[test]
+    fn metal_stage3_handles_uniform_extremes_capacity_refusal_and_invalid_shapes() {
+        let device = MetalStage3::new(runtime().unwrap());
         let p_minus_1 = AkitaField::zero() - AkitaField::one();
         fn make_inputs<'a>(
             setup: &'a [AkitaField],
@@ -546,14 +613,14 @@ mod tests {
             (
                 Stage3ContractCoeffsInput {
                     setup_coeffs: setup,
-                    device_cache: None,
+                    owner: None,
                     coefficient_len: coeff_len,
                     required_rows: rows,
                     index_weights: weights,
                 },
                 Stage3ContractIndicesInput {
                     setup_coeffs: setup,
-                    device_cache: None,
+                    owner: None,
                     coefficient_len: coeff_len,
                     rows,
                     coefficient_eq: eq,
@@ -565,25 +632,21 @@ mod tests {
         for val in [AkitaField::zero(), p_minus_1] {
             let setup = vec![val; 130 * 128];
             let (ci, ii) = make_inputs(&setup, 128, 130, &weights, &eq);
-            // SAFETY: `device_cache` is `None`.
-            let got_c = unsafe { device.run_contract_coeffs(&ci, 1) }
-                .unwrap()
-                .unwrap();
-            assert_eq!(got_c, cpu_contract_coeffs(&setup, 128, 130, &weights));
-            // SAFETY: `device_cache` is `None`.
-            let got_i = unsafe { device.run_contract_indices(&ii, 1) }
-                .unwrap()
-                .unwrap();
-            assert_eq!(got_i, cpu_contract_indices(&setup, 128, 130, &eq));
+            assert_eq!(
+                device.run_contract_coeffs(&ci, 1).unwrap().unwrap(),
+                cpu_contract_coeffs(&setup, 128, 130, &weights)
+            );
+            assert_eq!(
+                device.run_contract_indices(&ii, 1).unwrap().unwrap(),
+                cpu_contract_indices(&setup, 128, 130, &eq)
+            );
         }
 
         let setup = vec![AkitaField::from_u64(5); 64 * 64];
         let (ci, ii) = make_inputs(&setup, 64, 64, &weights[..64], &eq[..64]);
         Device::with_test_allocation_limit(0, || {
-            // SAFETY: `device_cache` is `None`.
-            assert!(unsafe { device.run_contract_coeffs(&ci, 1) }.is_none());
-            // SAFETY: `device_cache` is `None`.
-            assert!(unsafe { device.run_contract_indices(&ii, 1) }.is_none());
+            assert!(device.run_contract_coeffs(&ci, 1).is_none());
+            assert!(device.run_contract_indices(&ii, 1).is_none());
         });
 
         for bad_len in [2048usize, 96usize] {
@@ -592,10 +655,8 @@ mod tests {
                 vec![AkitaField::one(); bad_len],
             );
             let (bad_ci, bad_ii) = make_inputs(&bad_setup, bad_len, 1, &weights[..1], &bad_eq);
-            // SAFETY: `device_cache` is `None`.
-            assert!(unsafe { device.run_contract_coeffs(&bad_ci, 1) }.is_none());
-            // SAFETY: `device_cache` is `None`.
-            assert!(unsafe { device.run_contract_indices(&bad_ii, 1) }.is_none());
+            assert!(device.run_contract_coeffs(&bad_ci, 1).is_none());
+            assert!(device.run_contract_indices(&bad_ii, 1).is_none());
         }
     }
 }
