@@ -17,6 +17,7 @@ on:
       - "Cargo.lock"
       - "rust-toolchain.toml"
       - ".cargo/**"
+      - ".config/**"
       - "!**/*.md"
   pull_request:
     branches: [main]
