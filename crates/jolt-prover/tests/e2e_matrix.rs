@@ -747,7 +747,7 @@ mod matrix {
         /// is not called), so the proofs can differ only through the stage 1-7
         /// kernels.
         #[test]
-        fn proof_matches_cpu_and_a_cpu_kernel_serves_only_a_recorded_decline() {
+        fn proof_matches_cpu_and_each_device_slot_records_its_kernel_or_decline() {
             let case = super::fibonacci_ring_512();
             let (cpu, cpu_served) = prove(&case, Backend::optimized());
             let (proof, served) = prove(&case, Backend::metal().expect("open the Metal device"));
