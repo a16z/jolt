@@ -146,8 +146,8 @@ pub fn host_parallel_verifier_threads() -> usize {
 /// the Akita prover at trace-scale shapes. Backend setup, commit, prove and
 /// verify calls run on this pool, with three exceptions in `jolt-akita`: once
 /// `AkitaScheme::predict_bounded_object_profile` has cached a profile, the
-/// last auxiliary commitment runs on its beside pool; in `metal` builds,
-/// recursive folds from the third on run on its small-fold pool (both pools
+/// last auxiliary commitment runs on its beside pool; in `metal` builds on
+/// macOS, recursive folds from the third on run on its small-fold pool (both pools
 /// come from `build_backend_pool`, with the same worker stacks); and
 /// `AkitaProverSetup::with_resident_ntt_caches` prewarms transforms on scoped
 /// threads outside any backend pool. Nested calls on this pool run inline.

@@ -3,8 +3,9 @@ name: Metal
 on:
   push:
     branches: [main]
-    # This workflow is the only build of the `metal` feature, whose dependency
-    # closure spans the workspace crates under these trees.
+    # This workflow is the only build of the Metal code (the `metal` feature on
+    # macOS), whose dependency closure spans the workspace crates under these
+    # trees.
     paths: &metal-paths
       - ".github/workflows/metal.yml"
       - "scripts/metal-report.sh"
@@ -96,8 +97,8 @@ jobs:
           kernels='all()'
           akita='all()'
           if [[ "$GPU" == false ]]; then
-            kernels='not (test(/^metal::/) | test(/::metal::tests::/) | test(metal_booleanity_endpoint_matches_cpu_across_handoffs) | test(metal_bytecode_omits_padding_through_bind_and_cpu_handoff)) | test(pack_trace_row_and_block_match_spartan_outer_row_for_every_instruction)'
-            akita='not (test(/metal/) | test(coefficient_packing_capacity_refusal_falls_back_to_cpu))'
+            kernels='not (test(/^metal::/) | test(/::metal::tests::/) | test(metal_booleanity_endpoint_matches_cpu_across_handoffs) | test(metal_bytecode_omits_padding_through_bind_and_cpu_handoff)) | test(pack_trace_row_and_block_match_spartan_outer_row_for_every_instruction) | test(rows_interior_is_the_largest_run_of_whole_rows_inside_pages) | test(nil_buffer_is_an_allocation_refusal) | test(nil_command_object_is_not_a_capacity_refusal) | test(sort_mapped_keys_matches_unstable_sort_across_spans) | test(/uniskip_share_/) | test(handoff_checks_and_tile_metas_enforce_u32_bounds)'
+            akita='not (test(/metal/) | test(coefficient_packing_capacity_refusal_falls_back_to_cpu)) | test(reduce_wide_i64_matches_chunked_fp128x8i32_reduction)'
           fi
           cargo nextest run -p jolt-kernels --features metal,akita -E "$kernels" --cargo-quiet
           cargo nextest run -p jolt-akita --features metal -E "$akita" --cargo-quiet

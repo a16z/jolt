@@ -23,8 +23,9 @@
 
 > **Addendum (2026-12-17):** two closure crates admit feature-gated unsafe code for
 > the Metal prover. `jolt-program` forbids `unsafe_code` except under
-> `page-aligned-trace`, and `jolt-akita` except under `metal`; with its feature on,
-> each crate denies `unsafe_code` and `unsafe_op_in_unsafe_fn` instead, so every
+> `page-aligned-trace`, and `jolt-akita` except under `metal` on macOS; with its
+> feature on (and, for `jolt-akita`, a macOS target), each crate denies
+> `unsafe_code` and `unsafe_op_in_unsafe_fn` instead, so every
 > unsafe site carries `#[expect(unsafe_code)]`. Only the `metal` features of
 > `jolt-kernels` and `jolt-prover` turn these features on, and no `jolt-verifier`
 > feature does, so verifier builds keep both crates under `#![forbid(unsafe_code)]`.

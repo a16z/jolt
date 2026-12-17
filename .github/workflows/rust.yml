@@ -193,8 +193,9 @@ jobs:
               exit 1
             fi
           done
-      # Only jolt-kernels' `metal` feature, which no Linux job builds, enables
-      # jolt-program's page-aligned trace storage and tracer's use of it.
+      # Only jolt-kernels' `metal` feature enables jolt-program's page-aligned
+      # trace storage, and the Linux metal lint below builds jolt-program and
+      # tracer only as libraries; lint their own targets with it here.
       - name: cargo clippy -p jolt-program -p tracer --features page-aligned-trace
         run: cargo clippy -p jolt-program -p tracer --all-targets --features jolt-program/page-aligned-trace
       # jolt-poly's and jolt-sumcheck's binary features gate the F8 sumcheck
