@@ -87,14 +87,6 @@ pub(crate) struct DeviceColumns<const W: usize> {
     lease: Option<Arc<dyn Any + Send + Sync>>,
 }
 
-// SAFETY: `buffer` is plain shared memory accessible only through this handle
-// (when unpooled) or while `lease` keeps it checked out of the column pool;
-// `fill` is only waited on, and `lease` is `Send + Sync`.
-unsafe impl<const W: usize> Send for DeviceColumns<W> {}
-// SAFETY: `&self` only reads `buffer`; mutable host access requires `&mut self`,
-// which cannot coexist with shared `Arc<Self>` readers.
-unsafe impl<const W: usize> Sync for DeviceColumns<W> {}
-
 #[cfg(feature = "allocative")]
 impl<const W: usize> Allocative for DeviceColumns<W> {
     fn visit<'a, 'b: 'a>(&self, visitor: &'a mut Visitor<'b>) {
@@ -153,6 +145,8 @@ impl<const W: usize> DeviceColumns<W> {
     }
 
     /// Retains `Arc<Self>` inside [`SpareBuffer`] so pooled leases stay checked out until spare consumers drop.
+    /// The spare aliases these rows: its consumer must not write it until every
+    /// [`rows`](Self::rows) reader of this column set has returned.
     pub(crate) fn spare_buffer(self: &Arc<Self>) -> SpareBuffer {
         SpareBuffer::new(
             self.buffer.clone(),
@@ -180,9 +174,16 @@ impl<const W: usize> DeviceColumns<W> {
             return &[];
         }
         // SAFETY: `self.buffer` holds at least `self.cycles` rows of plain
-        // words, the fill has completed, `lease` keeps the allocation checked
-        // out, and stage ordering ensures no spare consumer writes these pages
-        // while stage 1/2 column reads run.
+        // words and `lease` keeps the allocation checked out. Every caller
+        // rejects a pending `fill` in release before calling. The only host
+        // writer reachable through `&self` is `spare_buffer`'s consumer: its
+        // sole caller, `MetalOuterRemainderKernel::park_residue`, parks these
+        // pages for `MetalInstructionInput::spare_storage` (stage 3) or
+        // `MetalInstructionReadRaf::prepare` (stage 5), which the stage
+        // drivers run only after stage 2's last reader,
+        // `stage2_columns::opening_values` in
+        // `MetalProductRemainderKernel::output_claims`, has returned. No type
+        // enforces that ordering.
         unsafe { slice::from_raw_parts(self.buffer.contents().cast::<[u64; W]>(), self.cycles) }
     }
 }
@@ -2303,7 +2304,7 @@ impl Stage2OpeningBlocks {
         (write_lookup_output_bit, virtual_instruction_bit): (u32, u32),
     ) -> Result<Vec<AkitaField>, MetalError> {
         let covered = e_high.len().saturating_mul(self.low_len);
-        if covered != stage2.cycles {
+        if covered != stage2.cycles || stage2.fill.is_some() {
             return Err(MetalError::ProductSequenceStorageLength {
                 expected: stage2.cycles,
                 got: covered,
