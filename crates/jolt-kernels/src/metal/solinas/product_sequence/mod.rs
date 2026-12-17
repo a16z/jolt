@@ -1698,13 +1698,7 @@ impl ProductSequence {
             });
         }
         let n = self.current_elements;
-        // SAFETY: the source buffer holds at least `self.factors * n` values and the last command completed.
-        let values = unsafe {
-            slice::from_raw_parts(
-                self.source_buffer().contents().cast::<Fp128>(),
-                self.factors * n,
-            )
-        };
+        let values = self.resident_values()?;
         if let Some(live) = self.bytecode_prefix {
             if let Some(bad) = output.iter().find(|t| t.len() != live) {
                 return Err(MetalError::ProductSequenceStorageLength {
@@ -1714,12 +1708,6 @@ impl ProductSequence {
             }
             if let Some((gather, r0)) = self.hybrid_r1_state() {
                 return self.read_hybrid_r1_factors(gather, r0, values, live, live, output);
-            }
-            if self.gather.is_some() {
-                return Err(MetalError::InvalidProductSequenceTableLength {
-                    minimum: self.initial_elements,
-                    got: 0,
-                });
             }
             for (factor, table) in output.iter_mut().enumerate() {
                 self.read_dense_row(
@@ -1806,13 +1794,7 @@ impl ProductSequence {
         } else {
             (n, vec![[AkitaField::zero(); 2]; self.factors])
         };
-        // SAFETY: the source buffer holds at least `self.factors * n` values and the last command completed.
-        let values = unsafe {
-            slice::from_raw_parts(
-                self.source_buffer().contents().cast::<Fp128>(),
-                self.factors * n,
-            )
-        };
+        let values = self.resident_values()?;
         tails
             .into_iter()
             .enumerate()
@@ -1837,6 +1819,38 @@ impl ProductSequence {
         let gather = self.gather.as_ref()?;
         let r0 = gather.fused_ra.as_ref()?.r0_challenge?;
         Some((gather, r0))
+    }
+
+    /// The source tables: `factors` rows of `current_elements` values.
+    fn resident_values(&self) -> Result<&[Fp128], MetalError> {
+        // Before its first bind a gathered sequence reads its gather sources;
+        // the dense tables are sized for the bound round and hold no values.
+        if self.gather.is_some() && self.hybrid_r1_state().is_none() {
+            return Err(MetalError::InvalidProductSequenceTableLength {
+                minimum: self.initial_elements,
+                got: 0,
+            });
+        }
+        let count = self
+            .factors
+            .checked_mul(self.current_elements)
+            .ok_or(MetalError::InputTooLong(self.current_elements))?;
+        let available = self.source_buffer().length() as usize / size_of::<Fp128>();
+        if count > available {
+            return Err(MetalError::ProductSequenceStorageLength {
+                expected: count,
+                got: available,
+            });
+        }
+        let source = self.source_buffer().contents().cast::<Fp128>();
+        // SAFETY: `count` values fit in the source buffer (checked above), and
+        // every command that writes it has completed: an ungathered sequence's
+        // `prepare_prefaulted_product_sequence_in_place` waits for the storage
+        // fill, a gathered sequence's first bind waits for it, each round
+        // waits for its own dispatch before returning, and `make_resident`
+        // runs only on a sequence its preparer still holds alone. `&self`
+        // excludes a concurrent round.
+        Ok(unsafe { slice::from_raw_parts(source, count) })
     }
 
     copy_field_getters! { pub, { current_elements: usize }}
