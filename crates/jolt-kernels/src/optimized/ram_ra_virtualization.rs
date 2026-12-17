@@ -673,15 +673,7 @@ impl<F: JoltField, S: RaScanner<F>> ProveRounds<F, SumcheckKernelError<F>>
         round: usize,
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
-        if self.started != bind.is_some()
-            || round != self.progress.bound() + usize::from(self.started)
-            || round >= self.progress.total()
-        {
-            return Err(SumcheckKernelError::InvariantViolation {
-                reason: "invalid RAM virtualization round",
-            });
-        }
-        self.started = true;
+        RaRound::begin(&self.progress, &mut self.started, bind, round)?;
         if let Some(challenge) = bind {
             self.bind(challenge)?;
         }
@@ -705,11 +697,7 @@ impl<F: JoltField, S: RaScanner<F>> ProveRounds<F, SumcheckKernelError<F>>
     }
 
     fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
-        if !self.started || self.progress.bound() + 1 != self.progress.total() {
-            return Err(SumcheckKernelError::InvariantViolation {
-                reason: "unexpected RAM virtualization final bind",
-            });
-        }
+        RaRound::check_final(&self.progress, self.started)?;
         let _ = self.tables()?;
         Ok(self.bind(bind)?)
     }
