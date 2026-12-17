@@ -86,8 +86,8 @@ Key abstractions:
    of the simdgroup sums. The `jolt-kernels` Metal kernels compile against
    both, and `jolt-akita`'s relation-prefix and digit-range kernels
    (`solinas_library_spec` in `crates/jolt-akita/src/metal/relation_prefix.rs`)
-   compile `fp128.metal` beside the `jolt-metal` headers. A change to
-   `jolt-metal`'s field headers does not reach them.
+   compile `fp128.metal` in place of the `jolt-metal` field headers. A
+   change to `jolt-metal`'s field headers does not reach them.
 3. **Verifier isolation.** `jolt-metal` is never a dependency, direct or
    transitive, of `jolt-verifier`, `akita-verifier`, or `jolt-field`. It is a
    separate crate, not a feature of `jolt-field`, because Cargo feature
