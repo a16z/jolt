@@ -177,7 +177,7 @@ impl BytecodeCycleScanner<Scalar> for CudaBytecodeCycle {
         let requests = (0..workers).map(|_| CycleRequest::Step { pairs, bind });
         let shards = self.trace.bytecode_cycle(requests).map_err(round_error)?;
         if pairs == GATHER_PAIRS {
-            one_hot::columns(shards, self.layout.shape.bytecode + EXTRA)
+            one_hot::columns(shards, self.layout.shape().bytecode + EXTRA)
                 .map(BytecodeCycleStep::Columns)
         } else {
             one_hot::sum(shards, self.degree).map(BytecodeCycleStep::Samples)
@@ -222,9 +222,9 @@ impl BytecodeWorker {
                 eq,
                 chunks,
             } => {
-                let local = layout.local;
-                if layout.shape.instruction != 0
-                    || layout.shape.ram != 0
+                let local = layout.local();
+                if layout.shape().instruction != 0
+                    || layout.shape().ram != 0
                     || hot.len() > local
                     || hot.len() != rows.len() / size_of::<JoltTraceRow>()
                     || !(1..=BYTECODE_MAX_DEGREE).contains(&degree)
@@ -261,7 +261,7 @@ impl BytecodeWorker {
                 }
                 let state = CycleTables {
                     selectors,
-                    shape: layout.shape,
+                    shape: layout.shape(),
                     coefficients,
                     bound: Buffer::alloc(stream, EXTRA * (local / 2))?,
                     partials: Buffer::alloc(
