@@ -691,11 +691,14 @@ const _: () = assert!(size_of::<PairedFinalizeParams>() == 8);
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "tests")]
 mod tests {
+    use std::sync::Arc;
+
     use jolt_field::{Prime128Offset6A23801F as AkitaField, Ring};
     use jolt_witness::witnesses::FusedInc;
 
     use super::*;
     use crate::metal::solinas::BooleanityRow;
+    use crate::optimized::booleanity::metal::DeferredBooleanityRows;
     use crate::optimized::constant_suffix::ConstantSuffix;
     use crate::optimized::instruction_read_raf::InstructionCycleRow;
     use crate::optimized::one_hot_histograms::{
@@ -755,19 +758,13 @@ mod tests {
     }
 
     fn resident(ctx: &SolinasMetal, rows: &[InstructionCycleRow]) -> BooleanityRows {
-        let rows: Vec<_> = rows
-            .iter()
-            .map(|row| {
-                BooleanityRow::new(
-                    row.lookup_index(),
-                    Some(row.bytecode_pc() as u64),
-                    row.remapped_ram_address(),
-                    0,
-                )
-                .unwrap()
-            })
-            .collect();
-        ctx.prepare_booleanity_rows(&rows).unwrap()
+        let deferred = DeferredBooleanityRows::new(
+            ctx,
+            Arc::new(ConstantSuffix::new(rows.to_vec(), rows.len())),
+        )
+        .unwrap();
+        deferred.start();
+        deferred.written_rows(rows.len()).unwrap()
     }
 
     fn cpu_selectors((lookup, bc, ram): (u32, u32, u32)) -> FamilySelectors {

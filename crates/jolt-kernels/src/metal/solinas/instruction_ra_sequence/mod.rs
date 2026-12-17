@@ -1485,6 +1485,7 @@ mod tests {
         lookup_words: InstructionRaLookupWords,
         chunk_tables: &[AkitaField],
         spare: Option<&mut SpareFieldBuffers>,
+        host_partial_reduce_threshold: usize,
     ) -> (Vec<[AkitaField; SAMPLES]>, Vec<AkitaField>) {
         let (e_in_cap, e_out_cap) = weight_capacities(rows);
         let mut storage = context
@@ -1498,6 +1499,7 @@ mod tests {
             .expect("prepare storage");
         storage.prefault().expect("prefault");
         let mut seq = storage.attach(lookup_words, chunk_tables).expect("attach");
+        seq.host_partial_reduce_threshold = host_partial_reduce_threshold;
         let mut e_in: Vec<_> = (0..e_in_cap)
             .map(|i| AkitaField::from_u64(i as u64 * 7 + 3))
             .collect();
@@ -1570,9 +1572,17 @@ mod tests {
                 rows,
                 words.clone(),
                 &chunk_tables,
-                Some(&mut spares)
+                Some(&mut spares),
+                HOST_PARTIAL_REDUCE_THRESHOLD,
             ),
-            run_sequence(&context, rows, words.clone(), &chunk_tables, None)
+            run_sequence(
+                &context,
+                rows,
+                words.clone(),
+                &chunk_tables,
+                None,
+                HOST_PARTIAL_REDUCE_THRESHOLD,
+            )
         );
         for (buf, logical) in [(&check_a, dense_a_bytes), (&check_b, dense_b_bytes)] {
             // SAFETY: buffer is resident and `attach` already waited for `prefault`.
@@ -1603,6 +1613,38 @@ mod tests {
             Err(MetalError::CommandFailed(_))
         ));
         assert_eq!(fail.injected_count(), 1);
+    }
+
+    #[test]
+    fn gpu_partial_reduction_matches_host_reduction() {
+        let context = SolinasMetal::for_akita().expect("Metal context");
+        let (rows, prefix_rows) = (1024usize, 613usize);
+        let pad_lookup = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210u128;
+        let lookups: Vec<u128> = (0..rows)
+            .map(|i| {
+                if i < prefix_rows {
+                    ((i as u128).wrapping_mul(0x9e37_79b9_7f4a_7c15) << 64)
+                        | (i as u128).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+                } else {
+                    pad_lookup
+                }
+            })
+            .collect();
+        let chunk_tables: Vec<_> = (0..FACTORS * BINS)
+            .map(|i| AkitaField::from_u64(i as u64 * 23 + 1))
+            .collect();
+        let words = upload_test_lookups(&context, &lookups).with_suffix(prefix_rows, pad_lookup);
+        assert_eq!(
+            run_sequence(&context, rows, words.clone(), &chunk_tables, None, 0),
+            run_sequence(
+                &context,
+                rows,
+                words,
+                &chunk_tables,
+                None,
+                HOST_PARTIAL_REDUCE_THRESHOLD,
+            )
+        );
     }
 
     #[test]
