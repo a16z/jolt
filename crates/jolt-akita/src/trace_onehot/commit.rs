@@ -1,6 +1,9 @@
+#[cfg(all(feature = "metal", target_os = "macos"))]
 use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(all(feature = "metal", target_os = "macos"))]
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use std::thread::Builder;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 use std::time::{Duration, Instant};
 
@@ -532,42 +535,52 @@ pub(super) fn merge_commit_partials<const D: usize>(
         }
         coefficients
     };
+    #[cfg(not(all(feature = "metal", target_os = "macos")))]
+    let merged = (0..num_columns).into_par_iter().map(merge_column).collect();
     // Dedicated threads avoid waiting behind later stages' head starts on the Rayon pool.
-    let worker_count = 8usize.min(num_columns).max(1);
-    let next_column = AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        let threads: Vec<_> = (0..worker_count)
-            .map(|_| {
-                let (merge_column, next_column) = (&merge_column, &next_column);
-                scope.spawn(move || {
-                    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    let merged = {
+        let next_column = AtomicUsize::new(0);
+        let merge_claimed = || {
+            let mut local = Vec::new();
+            loop {
+                let column = next_column.fetch_add(1, Ordering::Relaxed);
+                if column >= num_columns {
+                    break;
+                }
+                local.push((column, merge_column(column)));
+            }
+            local
+        };
+        std::thread::scope(|scope| {
+            let mut threads = Vec::new();
+            let mut chunks = Vec::new();
+            for _ in 0..8usize.min(num_columns).max(1) {
+                let Ok(thread) = Builder::new().spawn_scoped(scope, || {
                     metal::commit::raise_lane_priority();
-                    let mut local = Vec::new();
-                    loop {
-                        let column = next_column.fetch_add(1, Ordering::Relaxed);
-                        if column >= num_columns {
-                            break;
-                        }
-                        local.push((column, merge_column(column)));
-                    }
-                    local
-                })
-            })
-            .collect();
-        let mut slots: Vec<Option<Vec<AkitaField>>> = vec![None; num_columns];
-        for thread in threads {
-            let chunk = thread
-                .join()
-                .map_err(|_| AkitaError::Internal("a commitment merge thread panicked".into()))?;
-            for (column, coeffs) in chunk {
+                    merge_claimed()
+                }) else {
+                    chunks.push(merge_claimed());
+                    break;
+                };
+                threads.push(thread);
+            }
+            for thread in threads {
+                chunks.push(thread.join().map_err(|_| {
+                    AkitaError::Internal("a commitment merge thread panicked".into())
+                })?);
+            }
+            let mut slots: Vec<Option<Vec<AkitaField>>> = vec![None; num_columns];
+            for (column, coeffs) in chunks.into_iter().flatten() {
                 slots[column] = Some(coeffs);
             }
-        }
-        slots
-            .into_iter()
-            .map(|s| {
-                s.ok_or_else(|| AkitaError::Internal("commitment merge missed a column".into()))
-            })
-            .collect()
-    })
+            slots
+                .into_iter()
+                .map(|s| {
+                    s.ok_or_else(|| AkitaError::Internal("commitment merge missed a column".into()))
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })?
+    };
+    Ok(merged)
 }
