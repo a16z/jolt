@@ -103,6 +103,7 @@ enum Selectors<F: JoltField, S> {
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 pub struct OptimizedInstructionRaVirtualizationKernel<F: JoltField, S = Infallible> {
     progress: RoundProgress,
+    started: bool,
     num_committed_per_virtual: usize,
     /// Inverse batch weights for active columns, and one for disabled columns
     /// retained unscaled so their final opening values remain available.
@@ -237,6 +238,7 @@ impl<F: JoltField, S: RaScanner<F>> OptimizedInstructionRaVirtualizationKernel<F
 
         Ok(Self {
             progress: RoundProgress::new(log_t),
+            started: false,
             num_committed_per_virtual,
             opening_unscale,
             active_virtuals,
@@ -502,6 +504,7 @@ impl<F: JoltField, S: RaScanner<F>> ProveRounds<F, SumcheckKernelError<F>>
         round: usize,
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
+        RaRound::begin(&self.progress, &mut self.started, bind, round)?;
         if let Some(challenge) = bind {
             self.bind(challenge)?;
         }
@@ -526,6 +529,7 @@ impl<F: JoltField, S: RaScanner<F>> ProveRounds<F, SumcheckKernelError<F>>
     }
 
     fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
+        RaRound::check_final(&self.progress, self.started)?;
         Ok(self.bind(bind)?)
     }
 }
