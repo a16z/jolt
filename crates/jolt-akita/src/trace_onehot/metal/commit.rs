@@ -224,23 +224,39 @@ pub(crate) fn join_background_prewarm() {
     }
 }
 
-/// Routes Akita commitment and opening kernels to Metal when available.
+/// Turns on Akita's Metal kernels for commitments and openings (stages 0 and
+/// 8) for the rest of the process when a usable Metal runtime exists;
+/// otherwise it logs a warning and leaves them on the CPU. Jolt's trace
+/// kernels and Akita's digit mat-vec switch at once; Akita's other device
+/// hooks are installed during the next trace commitment or trace opening.
 ///
-/// Akita allocates page-aligned, Metal-mappable buffers only after this enables
-/// a usable runtime, so call it before Akita setup and proving.
-pub fn set_metal_pcs(enabled: bool) {
-    if enabled {
-        static PREWARMED: OnceLock<()> = OnceLock::new();
-        let () = PREWARMED.get_or_init(|| {
-            if let Err(error) = runtime() {
-                tracing::warn!(%error, "Metal trace commitment unavailable");
-                return;
-            }
+/// Nothing turns them off again: Akita keeps its device hooks in set-once
+/// `OnceLock`s (a16z/jolt#2604), so make CPU reference proofs in another
+/// process. Akita allocates page-aligned, Metal-mappable buffers only after
+/// this call, so call it before Akita setup and proving.
+pub fn enable_metal_pcs() {
+    match runtime() {
+        Ok(_) => {
             MetalDigitMatVec::offer_to_witness_commitment();
-        });
+            akita_pcs::custom_source::set_device_shared_buffers(true);
+            ENABLED.store(true, Ordering::Relaxed);
+        }
+        Err(error) => {
+            tracing::warn!(%error, "Metal unavailable; Akita commitment and opening stay on the CPU");
+        }
     }
-    akita_pcs::custom_source::set_device_shared_buffers(enabled && runtime().is_ok());
-    ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+/// Flips only the switch that the trace-onehot Metal kernels read per call
+/// and Akita's page-aligned allocation; installed Akita hooks stay.
+#[cfg(test)]
+pub(in crate::trace_onehot) fn set_enabled_for_test(enabled: bool) {
+    if enabled {
+        enable_metal_pcs();
+    } else {
+        akita_pcs::custom_source::set_device_shared_buffers(false);
+        ENABLED.store(false, Ordering::Relaxed);
+    }
 }
 
 pub(crate) fn enabled() -> bool {

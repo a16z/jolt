@@ -175,10 +175,8 @@ pub(crate) fn prewarm() {
 }
 
 pub(crate) fn offer(backend: &AkitaBackend) {
-    if crate::trace_onehot::metal::commit::enabled() || runtime().is_ok() {
+    if runtime().is_ok() {
         backend.offer_range_device(MetalRange::from_digits);
-    } else if let Err(error) = runtime() {
-        tracing::warn!(%error, "Metal Akita digit range unavailable");
     }
 }
 

@@ -1199,14 +1199,14 @@ impl MetalTraceCommitGuard {
     }
     fn set(&mut self, enabled: bool) {
         let _ = &mut self._lock;
-        set_metal_pcs(enabled);
+        super::metal::commit::set_enabled_for_test(enabled);
     }
 }
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
 impl Drop for MetalTraceCommitGuard {
     fn drop(&mut self) {
-        set_metal_pcs(self.previous);
+        super::metal::commit::set_enabled_for_test(self.previous);
     }
 }
 

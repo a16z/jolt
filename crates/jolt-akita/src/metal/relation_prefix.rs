@@ -644,10 +644,8 @@ pub(crate) fn prewarm() {
 }
 
 pub(crate) fn offer(backend: &AkitaBackend) {
-    if crate::trace_onehot::metal::commit::enabled() || runtime().is_ok() {
+    if runtime().is_ok() {
         backend.offer_prefix_device(MetalPrefix::from_digits);
-    } else if let Err(error) = runtime() {
-        tracing::warn!(%error, "Metal Akita relation prefix unavailable");
     }
 }
 

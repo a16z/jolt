@@ -1514,7 +1514,7 @@ fn prove_workload(
 
     #[cfg(all(feature = "metal", target_os = "macos"))]
     let cold_metal = if args.warmup.is_none() && args.backend == BackendKind::Metal {
-        jolt_akita::set_metal_pcs(true);
+        jolt_akita::enable_metal_pcs();
         Some(JoltBackend::metal_for_trace(
             trace_output.trace.proof_len().next_power_of_two(),
         )?)
@@ -1632,7 +1632,7 @@ fn prove_workload(
             if let Some(backend) = cold_metal {
                 backend
             } else {
-                jolt_akita::set_metal_pcs(true);
+                jolt_akita::enable_metal_pcs();
                 let backend = JoltBackend::metal_for_trace(config.trace_length)?;
                 prover_preprocessing.pcs_setup =
                     prepare_metal_pcs(prover_preprocessing.pcs_setup, &config, bytecode_len);

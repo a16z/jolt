@@ -55,7 +55,7 @@ pub use native_batching::{
 };
 pub use scheme::{AkitaProverTranscript, AkitaScheme, TraceOneHotCommitment};
 #[cfg(all(feature = "metal", target_os = "macos"))]
-pub use trace_onehot::set_metal_pcs;
+pub use trace_onehot::enable_metal_pcs;
 pub use trace_onehot::{
     no_selected_row, PackedCycleRowsView, PackedK16Layout, TraceOneHotColumn, TraceOneHotRows,
 };

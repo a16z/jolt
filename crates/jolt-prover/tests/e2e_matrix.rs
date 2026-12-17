@@ -739,8 +739,8 @@ mod matrix {
 
         /// The 2^18-row trace is above the instruction RA kernel's minimum
         /// size and below the other two's. The commitment and opening stay on
-        /// the CPU (`jolt_akita::set_metal_pcs` is off), so the proofs can
-        /// differ only through the stage 1-7 kernels.
+        /// the CPU (`jolt_akita::enable_metal_pcs` is not called), so the
+        /// proofs can differ only through the stage 1-7 kernels.
         #[test]
         fn proof_matches_cpu_and_a_cpu_kernel_serves_only_a_recorded_decline() {
             let case = super::fibonacci_ring_512();

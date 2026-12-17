@@ -187,6 +187,10 @@ impl AkitaNativeBatching {
         #[cfg(all(feature = "metal", target_os = "macos"))]
         {
             crate::trace_onehot::metal::commit::join_background_prewarm();
+            if crate::trace_onehot::metal::commit::enabled() {
+                crate::metal::digit_range::offer(backend);
+                crate::metal::relation_prefix::offer(backend);
+            }
             crate::adapters::install_small_work_scopes();
         }
         with_backend_pool(|| {

@@ -42,10 +42,10 @@ fn runtime() -> Result<&'static Runtime, AkitaError> {
     get_field_runtime(&RUNTIME, CONTEXT, library_spec, KERNELS)
 }
 
-// Best-effort prewarm; device/library errors are reported on the proof path
-// (`PositionWeights::new` and `Lane::new_for_source`).
 pub(super) fn prewarm() {
-    drop(runtime());
+    if let Err(error) = runtime() {
+        tracing::warn!(%error, "Metal coefficient packing unavailable");
+    }
 }
 
 fn metal_error(error: MetalError) -> AkitaError {
@@ -66,7 +66,9 @@ impl PositionWeights {
         if u32::try_from(weights.len()).is_err() {
             return Err(invalid_input("position offset exceeds u32"));
         }
-        let runtime = runtime()?;
+        let Ok(runtime) = runtime() else {
+            return Ok(None);
+        };
         let Some(buffer) = alloc_opt(CONTEXT, || {
             DeviceBuffer::from_slice(&runtime.device, weights)
         })?

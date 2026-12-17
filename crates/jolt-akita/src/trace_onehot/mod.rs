@@ -34,7 +34,7 @@ mod traversal;
 pub(super) mod tests;
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
-pub use metal::commit::set_metal_pcs;
+pub use metal::commit::enable_metal_pcs;
 pub use source::{
     no_selected_row, PackedCycleRowsView, PackedK16Layout, TraceOneHotColumn, TraceOneHotRows,
 };

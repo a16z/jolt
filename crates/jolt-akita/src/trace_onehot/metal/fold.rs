@@ -66,11 +66,11 @@ fn compact_library(runtime: &'static Runtime) -> Result<&'static ShaderLibrary, 
         .map_err(|error| AkitaError::InvalidSetup(format!("{CONTEXT}: {error}")))
 }
 
-// Best-effort background prewarm; failures are ignored here because the proof path
-// (`try_fold_all_cycle_rows_direct`) reports runtime/library errors directly.
 pub(super) fn prewarm() {
     if let Ok(runtime) = runtime() {
-        drop(compact_library(runtime));
+        if let Err(error) = compact_library(runtime) {
+            tracing::warn!(%error, "Metal subring fold unavailable");
+        }
         let _ = prewire_sender(runtime);
     }
 }
@@ -158,8 +158,9 @@ fn finish_prewire_commit(
     }
 }
 
-// Best-effort background prewire; setup errors are ignored here because the proof path
-// (`try_fold_all_cycle_rows_direct`) reports device/library/pipeline failures directly.
+// Best-effort background prewire; setup errors are ignored here because `prewarm`
+// reports a library that fails to compile and the proof path
+// (`try_fold_all_cycle_rows_direct`) reports pipeline failures.
 fn prewire_sender(runtime: &'static Runtime) -> Option<&'static SyncSender<PrewireTask>> {
     static SENDER: OnceLock<Option<SyncSender<PrewireTask>>> = OnceLock::new();
     SENDER
@@ -508,8 +509,12 @@ pub(in crate::trace_onehot) fn try_fold_all_cycle_rows_direct(
         return Ok(None);
     }
 
-    let runtime = runtime()?;
-    let lib = compact_library(runtime)?;
+    let Ok(runtime) = runtime() else {
+        return Ok(None);
+    };
+    let Ok(lib) = compact_library(runtime) else {
+        return Ok(None);
+    };
     let expand_pipeline = lib
         .pipeline(EXPAND_SUBRING_S4_U4_KERNEL)
         .map_err(metal_error)?;

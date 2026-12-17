@@ -356,11 +356,6 @@ impl AkitaProverSetup {
     /// prefixes ahead of proving and keeps them resident for the process.
     pub fn with_resident_ntt_caches(self) -> Self {
         #[cfg(all(feature = "metal", target_os = "macos"))]
-        if let Some(backend) = &self.one_hot_cpu_backend {
-            crate::metal::digit_range::offer(backend);
-            crate::metal::relation_prefix::offer(backend);
-        }
-        #[cfg(all(feature = "metal", target_os = "macos"))]
         let retained = self.one_hot_cpu_backend.as_deref().and_then(|backend| {
             let previous = LAST_PUBLIC_MATRIX
                 .lock()
