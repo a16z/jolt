@@ -125,7 +125,8 @@ CLAUDE.md owns these rules; probe each one the change reaches.
 - **Protocol ownership:** prover, verifier and BlindFold consume `jolt-claims`' relation
   expressions; a parallel claim formula for any mode is a finding.
 - **Wire formats:** serialized enums stay append-only; fixtures and digests change only on purpose.
-- **Modes:** clear, ZK, Akita and field-inline can break alone; test each one the change reaches.
+- **Modes:** clear, ZK, Akita, field-inline and Dory over BLS12-381 can break alone; test each one
+  the change reaches.
 - **Prover hot paths:** one pass over the trace; profile a suspected regression (CLAUDE.md).
 - **Other backends:** for each optimization the change adds, find the other implementations of
   the same work in the tree and decide from their code whether it applies. CLAUDE.md's Performance

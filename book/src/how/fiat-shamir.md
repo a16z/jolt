@@ -11,7 +11,7 @@ one of them:
 
 | Configuration | Field | Opening | Zero knowledge |
 |---------------|-------|---------|----------------|
-| Dory | BN254 scalar field | [Dory](./dory.md) | optional ([BlindFold](./blindfold.md)) |
+| Dory | BN254 scalar field, or BLS12-381's with `bls12-381` | [Dory](./dory.md) | optional ([BlindFold](./blindfold.md)) |
 | Akita | 128-bit prime field | [Akita](./akita.md) | not supported |
 
 In both configurations, one transcript runs from the statement through the
@@ -78,7 +78,9 @@ Jolt's statement contains:
   address, and the read-write, one-hot and trace-ordering parameters;
 - the guest's panic flag;
 - which advice commitments are present;
-- the preprocessing digest, which commits to the program;
+- the preprocessing digest, which commits to the program. Its domain names
+  the proof system the verifier was built for (Dory or Akita, with or
+  without field-inline), and a key for Dory over BLS12-381 adds a curve tag;
 - the public inputs and outputs.
 
 The transcript constructors take a session tag and a statement, so no
@@ -90,8 +92,9 @@ to the caller: in Jolt, the prover and the verifier both build it in
 protocol's schedule fixes what the next message is, so a message's position
 identifies it. The transcript's methods absorb whole 8-byte words:
 
-- Jolt's field elements (32 bytes on BN254, 16 on Akita's field) and
-  compressed group elements have fixed widths that are multiples of 8 bytes.
+- Jolt's field elements (32 bytes on BN254 and BLS12-381, 16 on Akita's
+  field) and compressed group elements have fixed widths that are multiples
+  of 8 bytes.
   `append` takes one such value. A narrower encoding, such as a 4-byte field
   element, trips a debug assertion.
 - Integers and counts are one `u64` little-endian word.
@@ -144,6 +147,8 @@ statistical distance $2^{-161}$ of uniform:
 - **BN254** (`Fr`, `Fq`): each challenge reduces 56 squeezed bytes modulo
   $p$, which leaves each element within $2^{-196}$ of uniform over the whole
   field. These are *full-width* challenges.
+- **BLS12-381**: the scalar field reduces 56 squeezed bytes and the base
+  field 72, which leaves each element within $2^{-195}$ of uniform.
 - **Pseudo-Mersenne fields**, including Akita's: rejection sampling from a
   pool of candidates. The pool is sized so that it runs out with probability
   at most $2^{-161}$. If it does run out, the draw fails and so does the
@@ -167,8 +172,8 @@ false claim through when its challenge lands in a bad set of $L$ values, and
 challenges are uniform on a set $C$. Then each attempt succeeds with
 probability $L / |C|$.
 
-- On BN254, $|C| \approx 2^{254}$. Every loss Jolt prices leaves this far
-  below $2^{-128}$.
+- On BN254, $|C| \approx 2^{254}$, and on BLS12-381, $2^{255}$. Every loss
+  Jolt prices leaves this far below $2^{-128}$.
 - On a 128-bit field it does not. A degree-$d$ sumcheck round gives only
   about $128 - \log_2 d$ bits per hash call.
 
@@ -204,13 +209,14 @@ unchanged. The search runs only under the `prover-grinding` feature, which
 Protocols that carry no nonces check their challenge set when they start:
 they refuse a field whose challenges would need proof of work at any loss up
 to $2^{64}$. The committed sumcheck and BlindFold do this. Both exist only in
-ZK builds, which run on BN254 and pass the check. A 128-bit field fails it.
+ZK builds, which run on BN254 or BLS12-381 and pass the check. A 128-bit
+field fails it.
 
 ### Where Jolt grinds
 
 Jolt grinds only where a challenge set is too small on its own, which today
-means Akita's 128-bit field. Every BN254 site prices to 0 bits, so a Dory
-proof carries no nonces. Jolt carries its nonces in the proof structure and
+means Akita's 128-bit field. Every BN254 and BLS12-381 site prices to 0
+bits, so a Dory proof carries no nonces. Jolt carries its nonces in the proof structure and
 absorbs them as public messages.
 
 - **Sumcheck rounds.** Each round of a clear sumcheck grinds after its round
@@ -243,10 +249,11 @@ Fiat-Shamir checks:
   every absorb site, challenge site, and serialized verifier input in the
   verifier's dependency closure. A schedule change then shows up as a
   reviewed diff.
-- **Attack tests.** The `fs-attacks` tests, run for Dory clear, Dory ZK and
-  Akita clear, make one claim false and show that the verifier accepts it
-  when its challenges are frozen. They then show that the real transcript
-  changes a relevant challenge and rejects.
+- **Attack tests.** The `fs-attacks` tests, run in CI for BN254 Dory clear,
+  BN254 Dory ZK, Akita clear and Akita with field-inline, make one claim
+  false and show that the verifier accepts it when its challenges are frozen.
+  They then show that the real transcript changes a relevant challenge and
+  rejects.
 - **Symmetry.** The `jolt-eval` invariant
   `transcript_prover_verifier_consistency` checks, for each sponge, that a
   prover and a verifier running the same operations agree on every message
