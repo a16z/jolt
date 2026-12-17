@@ -3,6 +3,9 @@ use std::sync::Arc;
 use jolt_akita::AkitaField;
 use jolt_field::Zero;
 use jolt_openings::CommitmentScheme;
+use jolt_poly::UnivariatePoly;
+use jolt_sumcheck::ProveRounds;
+use jolt_verifier::stages::relations::{SumcheckInputClaims, SumcheckOutputClaims};
 use jolt_verifier::stages::stage7::hamming_weight_claim_reduction::HammingWeightClaimReduction;
 use jolt_witness::JoltWitnessPlane;
 
@@ -14,7 +17,9 @@ use crate::optimized::booleanity::metal::TraceBooleanityRows;
 use crate::optimized::constant_suffix::ConstantSuffix;
 use crate::optimized::hamming_weight_claim_reduction::OptimizedHammingWeightClaimReduction;
 use crate::optimized::instruction_read_raf::InstructionCycleRow;
-use crate::{JoltBackend, KernelError, ProofSession, ProverInputs};
+use crate::{
+    JoltBackend, KernelError, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
+};
 
 const TRACE_CUTOFF_ELEMENTS: usize = 1 << 18;
 
@@ -107,12 +112,14 @@ impl AdmitKernel<AkitaField, HammingWeightClaimReduction<AkitaField>> for Hammin
             }));
         };
         match self.pushforwards(rows, &host, relation) {
-            Ok(g_evals) => OptimizedHammingWeightClaimReduction::kernel_from_pushforwards(
-                relation,
-                inputs.challenges,
-                g_evals,
-            )
-            .map(Ok),
+            Ok(g_evals) => {
+                let kernel = OptimizedHammingWeightClaimReduction::kernel_from_pushforwards(
+                    relation,
+                    inputs.challenges,
+                    g_evals,
+                )?;
+                Ok(Ok(Box::new(MetalHammingWeightKernel(kernel))))
+            }
             Err(error)
                 if error.is_capacity_error()
                     || matches!(
@@ -125,5 +132,43 @@ impl AdmitKernel<AkitaField, HammingWeightClaimReduction<AkitaField>> for Hammin
             }
             Err(error) => Err(device_error(error)),
         }
+    }
+}
+
+/// The CPU round kernel of an admitted member, under a type of its own so the
+/// member's served-by record tells device service from a decline.
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+struct MetalHammingWeightKernel(
+    Box<dyn SumcheckKernel<AkitaField, Relation = HammingWeightClaimReduction<AkitaField>>>,
+);
+
+impl ProveRounds<AkitaField, SumcheckKernelError<AkitaField>> for MetalHammingWeightKernel {
+    fn num_rounds(&self) -> usize {
+        self.0.num_rounds()
+    }
+
+    fn prove_round(
+        &mut self,
+        bind: Option<AkitaField>,
+        round: usize,
+        previous_claim: AkitaField,
+    ) -> Result<UnivariatePoly<AkitaField>, SumcheckKernelError<AkitaField>> {
+        self.0.prove_round(bind, round, previous_claim)
+    }
+
+    fn finish_rounds(&mut self, bind: AkitaField) -> Result<(), SumcheckKernelError<AkitaField>> {
+        self.0.finish_rounds(bind)
+    }
+}
+
+impl SumcheckKernel<AkitaField> for MetalHammingWeightKernel {
+    type Relation = HammingWeightClaimReduction<AkitaField>;
+
+    fn output_claims(
+        &mut self,
+        inputs: &SumcheckInputClaims<AkitaField, Self::Relation>,
+    ) -> Result<SumcheckOutputClaims<AkitaField, Self::Relation>, SumcheckKernelError<AkitaField>>
+    {
+        self.0.output_claims(inputs)
     }
 }

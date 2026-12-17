@@ -720,9 +720,9 @@ mod matrix {
     mod metal {
         use super::served::{prove, Backend};
 
-        /// The members whose Metal kernel can decline, each with the module of
-        /// the kernel it builds otherwise.
-        const DEVICE_SLOTS: [(&str, &str); 3] = [
+        /// The members whose Metal kernel declines through `DeviceSlot`, each
+        /// with the module of the kernel it builds when admitted.
+        const DEVICE_SLOTS: [(&str, &str); 4] = [
             (
                 "InstructionInput::prepare",
                 "jolt_kernels::metal::instruction_input::",
@@ -735,12 +735,17 @@ mod matrix {
                 "InstructionRaVirtualization::prepare",
                 "jolt_kernels::metal::instruction_ra_virtualization::",
             ),
+            (
+                "HammingWeightClaimReduction::prepare",
+                "jolt_kernels::metal::hamming_weight_claim_reduction::",
+            ),
         ];
 
-        /// The 2^18-row trace is above the instruction RA kernel's minimum
-        /// size and below the other two's. The commitment and opening stay on
-        /// the CPU (`jolt_akita::enable_metal_pcs` is not called), so the
-        /// proofs can differ only through the stage 1-7 kernels.
+        /// The 2^18-row trace meets the instruction RA and Hamming-weight
+        /// kernels' minimum sizes and is below the other two's. The
+        /// commitment and opening stay on the CPU (`jolt_akita::enable_metal_pcs`
+        /// is not called), so the proofs can differ only through the stage 1-7
+        /// kernels.
         #[test]
         fn proof_matches_cpu_and_a_cpu_kernel_serves_only_a_recorded_decline() {
             let case = super::fibonacci_ring_512();
