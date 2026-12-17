@@ -95,38 +95,20 @@ pub(crate) fn with_beside_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
 }
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
-struct BlockedOwnerFold<'a>(&'a mut dyn FnMut());
-
-#[cfg(all(feature = "metal", target_os = "macos"))]
-#[expect(
-    unsafe_code,
-    reason = "hand-off of a blocked owner's closure; argued below"
-)]
-// SAFETY: `install` returns after the fold does, and Akita touches the fold's state
-// only after the scope returns (`RECURSIVE_FOLD_SCOPE` contract). The state's only
-// thread-scoped parts, checked-hint sessions and `logging-transcript`, are unused here.
-unsafe impl Send for BlockedOwnerFold<'_> {}
-
-#[cfg(all(feature = "metal", target_os = "macos"))]
 pub(crate) fn install_small_work_scopes() {
-    use akita_prover::protocol::execution::RECURSIVE_FOLD_SCOPE;
+    use akita_prover::protocol::execution::{RecursiveFold, RECURSIVE_FOLD_SCOPE};
     fn pool() -> Option<&'static ThreadPool> {
         static POOL: OnceLock<Option<ThreadPool>> = OnceLock::new();
         POOL.get_or_init(|| build_backend_pool("jolt-akita-small-fold", Some(6)))
             .as_ref()
     }
-    fn fold_scope(index: usize, fold: &mut dyn FnMut()) {
+    fn fold_scope(index: usize, fold: RecursiveFold<'_>) {
         if index >= 2 {
             if let Some(pool) = pool() {
-                let work = BlockedOwnerFold(fold);
-                pool.install(move || {
-                    let work = work;
-                    (work.0)();
-                });
-                return;
+                return pool.install(move || fold.run());
             }
         }
-        fold();
+        fold.run();
     }
     if pool().is_some() && RECURSIVE_FOLD_SCOPE.set(fold_scope).is_err() {}
 }
