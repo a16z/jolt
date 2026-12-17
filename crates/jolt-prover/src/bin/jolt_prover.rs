@@ -59,6 +59,7 @@ fn configure_metal_allocator() {
         let _ = mi_option_get(MI_OPTION_PURGE_DELAY);
         mi_option_set_default(MI_OPTION_PURGE_DELAY, -1);
     }
+    jolt_kernels::mem::disable_retained_memory_purge();
 }
 
 #[expect(
