@@ -11,6 +11,7 @@ use crate::abi::LookupKernels;
 use crate::prefix::dimension;
 use crate::ram_rw::RamWorker;
 use crate::rounds::THREADS;
+use crate::slot::Decline;
 use crate::Scalar;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -21,13 +22,17 @@ pub(crate) struct Domain {
 }
 
 impl Domain {
-    pub fn new(witness: &dyn JoltWitnessPlane<Scalar>) -> Result<Self, KernelError<Scalar>> {
-        let program = witness.program_preprocessing();
-        let log_k = witness
+    fn ram_bits(witness: &dyn JoltWitnessPlane<Scalar>) -> Result<usize, KernelError<Scalar>> {
+        Ok(witness
             .shape(JoltPolynomialId::Virtual(
                 JoltVirtualPolynomial::RamValFinal,
             ))?
-            .log_rows;
+            .log_rows)
+    }
+
+    pub fn new(witness: &dyn JoltWitnessPlane<Scalar>) -> Result<Self, KernelError<Scalar>> {
+        let program = witness.program_preprocessing();
+        let log_k = Self::ram_bits(witness)?;
         let bytecode = program.bytecode.bytecode.len();
         if log_k >= 32 || !bytecode.is_power_of_two() {
             return Err(KernelError::InvariantViolation {
@@ -49,6 +54,16 @@ pub(crate) struct Hot {
 }
 
 impl Hot {
+    pub fn preflight(
+        witness: &dyn JoltWitnessPlane<Scalar>,
+    ) -> Result<Option<Decline>, KernelError<Scalar>> {
+        Ok(
+            (Domain::ram_bits(witness)? >= 32).then_some(Decline::UnsupportedShape(
+                "RAM word and presence bit must fit a one-hot row",
+            )),
+        )
+    }
+
     pub fn len(&self) -> usize {
         self.pc.len()
     }

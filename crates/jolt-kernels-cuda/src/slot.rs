@@ -216,6 +216,13 @@ pub(crate) type Kernel<R> =
     Result<Box<dyn SumcheckKernel<Scalar, Relation = R>>, KernelError<Scalar>>;
 
 pub(crate) trait DeviceKernel<R: ConcreteSumcheck<Scalar>> {
+    fn preflight(
+        &self,
+        _witness: &dyn JoltWitnessPlane<Scalar>,
+    ) -> Result<Option<Decline>, KernelError<Scalar>> {
+        Ok(None)
+    }
+
     fn plan(&self, cx: PlanContext, inputs: &ProverInputs<'_, Scalar, R>) -> Result<Plan, Decline>;
     fn prepare(
         &self,
@@ -243,9 +250,13 @@ impl<K: DeviceKernel<R>, R: ConcreteSumcheck<Scalar>> PrepareKernel<Scalar, R>
         witness: &dyn JoltWitnessPlane<Scalar>,
         inputs: ProverInputs<'_, Scalar, R>,
     ) -> Kernel<R> {
+        let decline = self.device.preflight(witness)?;
         match self
             .config
             .admit_trace(&self.runtime, session, witness, |cx| {
+                if let Some(decline) = decline {
+                    return Err(decline);
+                }
                 self.device.plan(cx, &inputs)
             })? {
             TracePlan::Admitted(plan) => {
