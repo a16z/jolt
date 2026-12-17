@@ -158,9 +158,8 @@ fn finish_prewire_commit(
     }
 }
 
-// Best-effort background prewire; setup errors are ignored here because `prewarm`
-// reports a library that fails to compile and the proof path
-// (`try_fold_all_cycle_rows_direct`) reports pipeline failures.
+// Prewire is an optimisation: without its pipeline or a device it is skipped.
+// `prewarm` reports a library that fails to compile.
 fn prewire_sender(runtime: &'static Runtime) -> Option<&'static SyncSender<PrewireTask>> {
     static SENDER: OnceLock<Option<SyncSender<PrewireTask>>> = OnceLock::new();
     SENDER

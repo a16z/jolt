@@ -247,8 +247,9 @@ pub fn enable_metal_pcs() {
     }
 }
 
-/// Flips only the switch that the trace-onehot Metal kernels read per call
-/// and Akita's page-aligned allocation; installed Akita hooks stay.
+/// `true` calls [`enable_metal_pcs`]; `false` clears only the switch that the
+/// trace-onehot Metal kernels read per call and Akita's page-aligned
+/// allocation, and leaves every installed Akita hook in place.
 #[cfg(test)]
 pub(in crate::trace_onehot) fn set_enabled_for_test(enabled: bool) {
     if enabled {
