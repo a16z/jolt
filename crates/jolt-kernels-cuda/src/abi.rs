@@ -369,20 +369,31 @@ pub enum SelectorMode {
     Materialize,
     Fused,
     Dense,
+    OctetLazy,
+    OctetMaterialize,
+    Pairs,
 }
 
 kernels! {
     pub struct VirtualKernels<F: CudaField> {
-        /// Cover len/2 pairs in whole warps. lookup holds two limbs per live
+        /// Cover 16*256 entries, reading 32 tables of 16 fields and writing
+        /// the products of each adjacent pair to a disjoint 16*256 fields.
+        fn instruction_corners(branches: DevicePtr<F>, corners: DevicePtrMut<F>);
+        /// Cover len/2 pairs in whole warps. Lookup holds two limbs per live
         /// row. columns * bits = 128, bits in 1..=8, four columns per group.
-        /// Non-dense modes read width*columns*2^bits branches. Dense reads
-        /// 2*len*columns fields in src. All but lazy write len*columns
-        /// disjoint fields in dst. Split equality at the given offsets spans
-        /// every pair (log_width < 32). Emit five partials per block.
+        /// Lazy, fused and materialize read width*columns*2^bits branches.
+        /// Dense reads 2*len*columns fields in src. Octet modes require
+        /// 128-thread blocks, width a power of two in 8..=128, bits = 4,
+        /// eight branch tables and width/8 weights in src when width > 8.
+        /// Pairs reads instruction_corners in dst at width
+        /// one and bits = 4. Dense, fused and both materialization modes
+        /// write len*columns fields in dst. Split equality at the given
+        /// offsets spans every pair (log_width < 32). Five partials per block.
         fn instruction_ra(lookup: DevicePtr<u64>, live: u32, columns: u32, bits: u32, active: u32, branches: DevicePtr<F>, src: DevicePtr<F>, dst: DevicePtrMut<F>, len: u32, width: u32, mode: u32, r: F, eq: DevicePtr<F>, inner: u32, outer: u32, log_width: u32, out: DevicePtrMut<F>);
         /// Same table, split equality and launch contract as instruction_ra,
-        /// with one packed word per live row, 1..=8 columns, the highest
-        /// chunk shift below 32 and columns + 1 partials per block.
+        /// except no octet or pairs modes. One packed word per live row,
+        /// 1..=8 columns, highest chunk shift below 32 and columns + 1
+        /// partials per block.
         fn ram_virtual(words: DevicePtr<u32>, live: u32, columns: u32, bits: u32, branches: DevicePtr<F>, src: DevicePtr<F>, dst: DevicePtrMut<F>, len: u32, width: u32, mode: u32, r: F, eq: DevicePtr<F>, inner: u32, outer: u32, log_width: u32, out: DevicePtrMut<F>);
     }
 }
@@ -412,13 +423,19 @@ kernels! {
         fn booleanity_scatter(lookup: DevicePtr<u64>, pc: DevicePtr<u32>, mapped: DevicePtr<u32>, live: u32, instruction: u32, bytecode: u32, ram: u32, bits: u32, eq: DevicePtr<F>, log_width: u32, stripes: u32, sums: DevicePtrMut<u64>);
         /// One thread per output bucket. Input is the scatter's sums buffer.
         fn booleanity_reduce(sums: DevicePtr<u64>, buckets: u32, stripes: u32, out: DevicePtrMut<F>);
+        /// Cover 32*256 entries, reading 32 tables of 16 fields and 32
+        /// powers, writing 32*(256+16) disjoint fields.
+        fn booleanity_squares(branches: DevicePtr<F>, gamma: DevicePtr<F>, squares: DevicePtrMut<F>);
         /// Cover pairs with whole warps. Physical columns and shifts follow
         /// booleanity_scatter. There are columns gamma powers and width
         /// branch tables of columns * 2^bits values. Lazy and materialize
         /// modes cover 2*pairs*width rows, fused twice that, all fitting u32.
-        /// Dense reads 4*pairs*columns from src. All but lazy write
-        /// 2*pairs*columns to dst. Split equality at inner/outer covers
-        /// pairs with log_width <32. Emit three partials per block. No aliasing.
+        /// Dense reads 4*pairs*columns from src. Dense, fused and both
+        /// materialization modes write 2*pairs*columns to dst. Split equality
+        /// covers pairs with log_width <32. Octet and pairs modes follow
+        /// instruction_ra with 32 instruction selectors. Pairs reads
+        /// booleanity_squares in dst and the remaining branch tables.
+        /// Emit three partials per block. No aliasing.
         fn booleanity_cycle(lookup: DevicePtr<u64>, pc: DevicePtr<u32>, mapped: DevicePtr<u32>, live: u32, instruction: u32, bytecode: u32, ram: u32, bits: u32, branches: DevicePtr<F>, src: DevicePtr<F>, dst: DevicePtrMut<F>, pairs: u32, width: u32, mode: u32, r: F, gamma: DevicePtr<F>, active: u32, need_one: u32, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, partials: DevicePtrMut<F>);
     }
 }

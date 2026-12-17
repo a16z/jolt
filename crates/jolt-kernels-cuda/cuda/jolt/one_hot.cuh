@@ -52,8 +52,56 @@ struct Selectors {
     unsigned len, width, mode;
     F r;
 
+    __device__ bool octets() const { return mode == octet_lazy || mode == octet_materialize; }
+
     __device__ bool grouped() const {
         return (mode == lazy || mode == materialize) && chunks.instruction * chunks.bits == 128;
+    }
+
+
+    __device__ bool narrow() const {
+        return mode == lazy && chunks.instruction == 32 && chunks.bits == 4 &&
+               (width == 2 || width == 4);
+    }
+
+    // Four or eight cycles per pair. Keep half of their 128-bit lookup
+    // indices in registers while consuming its sixteen selectors.
+    template<class Consume>
+    __device__ void narrow_groups(unsigned pair, Consume consume) const {
+        const unsigned stride = chunks.columns()*16;
+#pragma unroll 1
+        for (unsigned part = 0; part < 2; ++part) {
+            uint64_t low[4], high[4];
+            auto load = [&](unsigned row, unsigned k) {
+                const unsigned t = row*width+k;
+                return k < width && t < rows.live ? rows.lookup[2ull*t+1-part] : 0;
+            };
+#pragma unroll
+            for (unsigned k = 0; k < 4; ++k) {
+                low[k] = load(2*pair,k);
+                high[k] = load(2*pair+1,k);
+            }
+#pragma unroll 1
+            for (unsigned offset = 0; offset < 16; offset += 4) {
+                const unsigned col = 16*part + offset;
+                F lo[4], hi[4];
+#pragma unroll
+                for (unsigned i = 0; i < 4; ++i) {
+                    const F *table = branches + (col+i)*16;
+                    const unsigned shift = 60-4*(offset+i);
+                    auto get = [&](const uint64_t (&digits)[4], unsigned k) {
+                        return table[k*stride + ((digits[k] >> shift) & 15)];
+                    };
+                    lo[i] = get(low,0) + get(low,1);
+                    hi[i] = get(high,0) + get(high,1);
+                    if (width == 4) {
+                        lo[i] = lo[i] + (get(low,2) + get(low,3));
+                        hi[i] = hi[i] + (get(high,2) + get(high,3));
+                    }
+                }
+                consume(col,lo,hi);
+            }
+        }
     }
 
     // Four aligned instruction digits fit wholly in a single limb for every
@@ -120,7 +168,7 @@ struct Selectors {
     }
 
     __device__ F value(unsigned col, unsigned row) const {
-        if (mode == lazy) return gather(col, row);
+        if (mode == lazy || mode == pairs) return gather(col, row);
         const uint64_t j = uint64_t(col) * len + row;
         F x;
         if (mode == materialize) {
@@ -132,6 +180,124 @@ struct Selectors {
         }
         dst[j] = x;
         return x;
+    }
+};
+
+// Sum at most 32 canonical residues before reducing once.
+template<class F>
+struct SelectorSum {
+    detail::Wide<F::LIMBS + 2> limbs{};
+
+    __device__ void add(F x) {
+        uint64_t carry = 0;
+#pragma unroll
+        for (unsigned i = 0; i < F::LIMBS; ++i)
+            limbs.w[i] = detail::adc(limbs.w[i], x.w[i], carry);
+        limbs.w[F::LIMBS] += carry;
+    }
+};
+
+struct LookupPair {
+    uint64_t lo, hi;
+
+    __device__ LookupPair(HotRows rows, unsigned pair, unsigned part) {
+        const uint64_t first = uint64_t(pair)*4 + (1-part);
+        lo = 2*pair < rows.live ? rows.lookup[first] : 0;
+        hi = 2*pair+1 < rows.live ? rows.lookup[first+2] : 0;
+    }
+};
+
+// Keep eight low branch slots hot across all widths. A warp transposes
+// one octet per row into lane order, so every lane owns a complete pair
+// throughout the subsequent field arithmetic.
+template<class F>
+struct Octet {
+    const Selectors<F> &s;
+    unsigned pair;
+    bool owner;
+
+    __device__ explicit Octet(const Selectors<F> &selectors)
+        : s(selectors), pair(blockIdx.x * blockDim.x + threadIdx.x),
+          owner(pair < s.len / 2) {}
+
+    __device__ void group(const F *table, unsigned col, unsigned row, F (&values)[4]) const {
+        __shared__ unsigned tiles[4][256];
+        unsigned *tile = tiles[threadIdx.x / 32];
+        const unsigned lane = threadIdx.x % 32, slot = lane % 8;
+        const unsigned first = row - 2*lane;
+        const unsigned shift = 112-col*4;
+#pragma unroll 1
+        for (unsigned base = 0; base < s.width; base += 8) {
+#pragma unroll
+            for (unsigned j = 0; j < 32; j += 4) {
+                const unsigned p = j + lane/8;
+                const unsigned t = (first + 2*p)*s.width + base + slot;
+                const uint64_t limb = t < s.rows.live ? s.rows.lookup[2ull*t + (shift >> 6)] : 0;
+                tile[32*slot + (p+4*slot)%32] = unsigned(limb >> (shift & 63));
+            }
+            __syncwarp();
+            unsigned digits[8];
+#pragma unroll
+            for (unsigned i = 0; i < 8; ++i)
+                digits[i] = tile[32*i + (lane + 4*i)%32];
+            __syncwarp();
+            const F scale = s.width > 8 ? s.src[base/8] : F{};
+#pragma unroll
+            for (unsigned j = 0; j < 4; ++j) {
+                SelectorSum<F> sum{};
+#pragma unroll
+                for (unsigned i = 0; i < 8; ++i)
+                    sum.add(table[64*i + 16*j + ((digits[i] >> (12-4*j)) & 15)]);
+                const F x = F::reduce_scalar(sum.limbs);
+                values[j] = s.width == 8 ? x : values[j] + scale*x;
+            }
+        }
+        if (s.mode == octet_materialize && owner) {
+#pragma unroll
+            for (unsigned j = 0; j < 4; ++j)
+                s.dst[uint64_t(col+j)*s.len + row] = values[j];
+        }
+    }
+
+    template<class Consume>
+    __device__ void instructions(Consume consume) const {
+        __shared__ F table[8*4*16];
+        const unsigned stride = s.chunks.columns()*16;
+#pragma unroll 1
+        for (unsigned col = 0; col < 32; col += 4) {
+            __syncthreads();
+            for (unsigned k = threadIdx.x; k < 8*64; k += blockDim.x)
+                table[k] = s.branches[(k/64)*stride + col*16 + k%64];
+            __syncthreads();
+            F lo[4]{}, hi[4]{};
+            group(table, col, 2*pair, lo);
+            group(table, col, 2*pair+1, hi);
+            if (owner) consume(col, lo, hi);
+        }
+    }
+
+    __device__ F address(unsigned col, unsigned row) const {
+        const unsigned stride = s.chunks.columns()*16;
+        F value{};
+#pragma unroll 1
+        for (unsigned base = 0; base < s.width; base += 8) {
+            SelectorSum<F> sum{};
+#pragma unroll
+            for (unsigned i = 0; i < 8; ++i) {
+                auto digit = s.rows.get(s.chunks, col, row*s.width+base+i);
+                if (digit.hot) sum.add(s.branches[i*stride + col*16 + digit.value]);
+            }
+            const F x = F::reduce_scalar(sum.limbs);
+            value = s.width == 8 ? x : value + s.src[base/8]*x;
+        }
+        if (s.mode == octet_materialize && owner)
+            s.dst[uint64_t(col)*s.len + row] = value;
+        return value;
+    }
+
+    __device__ void tail(unsigned col, F &lo, F &hi) const {
+        lo = address(col, 2*pair);
+        hi = address(col, 2*pair+1);
     }
 };
 }

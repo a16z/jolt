@@ -73,11 +73,15 @@ pub fn headers() -> [(&'static str, String); 18] {
         one_hot,
         "namespace jolt {{
 constexpr unsigned lazy = {}, materialize = {}, fused = {}, dense = {};
+constexpr unsigned octet_lazy = {}, octet_materialize = {}, pairs = {};
 }}",
         SelectorMode::Lazy as u32,
         SelectorMode::Materialize as u32,
         SelectorMode::Fused as u32,
         SelectorMode::Dense as u32,
+        SelectorMode::OctetLazy as u32,
+        SelectorMode::OctetMaterialize as u32,
+        SelectorMode::Pairs as u32,
     );
     let mut booleanity = includes.clone();
     booleanity.push_str(&BooleanityKernels::<Fr>::prototypes());

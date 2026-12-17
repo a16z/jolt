@@ -19,13 +19,102 @@ __device__ Quadratic<F> product(F a, F b, F c, F d) {
 }
 
 template<class F>
+__device__ void corners(const F *branches, F *dst) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 16*256) return;
+    const F *left = branches + 32*(i/256);
+    dst[i] = left[(i >> 4) & 15] * left[16 + (i & 15)];
+}
+
+template<class F>
+__device__ Quadratic<F> from_corners(const F *table, unsigned lo, unsigned hi) {
+    const F zero = table[lo], one = table[hi];
+    const F cross = table[(lo & 240) | (hi & 15)] + table[(hi & 240) | (lo & 15)];
+    return {zero, one, zero + one - cross};
+}
+
+template<class F>
+__device__ bool ram_four(const jolt::Selectors<F> &s, unsigned row, F (&v)[4]) {
+    if (s.mode != jolt::lazy && s.mode != jolt::materialize) {
+#pragma unroll
+        for (unsigned k = 0; k < 4; ++k) v[k] = s.value(k,row);
+        return true;
+    }
+    const unsigned bits = s.chunks.bits;
+    const unsigned mask = (1u << bits) - 1;
+    bool active = false;
+#pragma unroll 1
+    for (unsigned i = 0; i < s.width; ++i) {
+        const unsigned t = row*s.width + i;
+        if (t >= s.rows.live) break;
+        const unsigned packed = s.rows.ram[t];
+        if (!(packed & 1)) continue;
+        active = true;
+#pragma unroll
+        for (unsigned k = 0; k < 4; ++k) {
+            const unsigned digit = ((packed >> 1) >> ((3-k)*bits)) & mask;
+            v[k] = v[k] + s.branches[((4*i+k) << bits) + digit];
+        }
+    }
+    if (s.mode == jolt::materialize) {
+#pragma unroll
+        for (unsigned k = 0; k < 4; ++k) s.dst[uint64_t(k)*s.len+row] = v[k];
+    }
+    return active;
+}
+
+template<class F, bool RAM = false>
 __device__ void quartics(const jolt::Selectors<F> &s, unsigned active,
                          jolt::RoundEq<F> eq, F *out) {
-    const unsigned pair = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned pair = blockIdx.x * blockDim.x + threadIdx.x;
     F q[5]{};
-    if (pair < s.len / 2) {
+    auto combine = [&](Quadratic<F> a, Quadratic<F> b) {
         // Each pair of selectors has a constant second difference. Extrapolate
         // its values at two and three before multiplying the two quadratics.
+        q[0] = q[0] + a.zero * b.zero;
+        q[1] = q[1] + a.one * b.one;
+        q[4] = q[4] + a.leading * b.leading;
+#pragma unroll
+        for (unsigned i = 2; i < 4; ++i) {
+            a = {a.one, a.next(), a.leading};
+            b = {b.one, b.next(), b.leading};
+            q[i] = q[i] + a.one * b.one;
+        }
+    };
+    auto accumulate = [&](unsigned col, const F (&lo)[4], const F (&hi)[4]) {
+        if (col / 4 >= active) return;
+        combine(product(lo[0], hi[0], lo[1], hi[1]),
+                product(lo[2], hi[2], lo[3], hi[3]));
+    };
+    if constexpr (RAM) {
+        if (pair < s.len / 2) {
+            F lo[4]{}, hi[4]{};
+            const bool l = ram_four(s, 2*pair, lo);
+            const bool h = ram_four(s, 2*pair+1, hi);
+            if (l || h) accumulate(0, lo, hi);
+            else pair = s.len;
+        }
+    } else if (s.mode == jolt::pairs && pair < s.len / 2) {
+        for (unsigned part = 0; part < 2; ++part) {
+            jolt::LookupPair bits(s.rows, pair, part);
+#pragma unroll 1
+            for (unsigned i = 0; i < 4; ++i) {
+                const unsigned group = 4*part + i;
+                if (group >= active) break;
+                const F *table = s.dst + group*512;
+                const unsigned a = unsigned(bits.lo >> (48-16*i)) & 65535;
+                const unsigned b = unsigned(bits.hi >> (48-16*i)) & 65535;
+                combine(from_corners(table, a >> 8, b >> 8),
+                        from_corners(table + 256, a & 255, b & 255));
+            }
+        }
+    } else if (s.narrow() && pair < s.len / 2) {
+        s.narrow_groups(pair,accumulate);
+    } else if (s.octets()) {
+        jolt::Octet<F> octet(s);
+        octet.instructions(accumulate);
+        pair = octet.owner ? octet.pair : s.len;
+    } else if (pair < s.len / 2) {
 #pragma unroll 1
         for (unsigned col = 0; col < s.chunks.columns(); col += 4) {
             F lo[4]{}, hi[4]{};
@@ -39,19 +128,10 @@ __device__ void quartics(const jolt::Selectors<F> &s, unsigned active,
                     hi[i] = s.value(col + i, 2 * pair + 1);
                 }
             }
-            if (col / 4 >= active) continue;
-            auto a = product(lo[0], hi[0], lo[1], hi[1]);
-            auto b = product(lo[2], hi[2], lo[3], hi[3]);
-            q[0] = q[0] + a.zero * b.zero;
-            q[1] = q[1] + a.one * b.one;
-            q[4] = q[4] + a.leading * b.leading;
-#pragma unroll
-            for (unsigned i = 2; i < 4; ++i) {
-                a = {a.one, a.next(), a.leading};
-                b = {b.one, b.next(), b.leading};
-                q[i] = q[i] + a.one * b.one;
-            }
+            accumulate(col, lo, hi);
         }
+    }
+    if (pair < s.len / 2) {
         const F weight = eq(pair);
 #pragma unroll
         for (auto &value : q) value = value * weight;
@@ -63,7 +143,7 @@ __device__ void quartics(const jolt::Selectors<F> &s, unsigned active,
 template<class F>
 __device__ void ram(const jolt::Selectors<F> &s, jolt::RoundEq<F> eq, F *out) {
     const unsigned n = s.chunks.ram;
-    if (n == 4) return quartics(s, 1, eq, out);
+    if (n == 4) return quartics<F,true>(s, 1, eq, out);
     const unsigned pair = blockIdx.x * blockDim.x + threadIdx.x;
     F q[9]{};
     if (pair < s.len / 2) {
@@ -88,6 +168,9 @@ __device__ void ram(const jolt::Selectors<F> &s, jolt::RoundEq<F> eq, F *out) {
 }
 
 #define RA(F, suffix)                                                                   \
+extern "C" __global__ void instruction_corners__##suffix(const F *branches, F *dst) {    \
+    corners(branches, dst);                                                             \
+}                                                                                       \
 extern "C" __global__ void instruction_ra__##suffix(                                     \
     const uint64_t *lookup, uint32_t live, uint32_t columns, uint32_t bits,             \
     uint32_t active, const F *branches, const F *src, F *dst, uint32_t len,             \

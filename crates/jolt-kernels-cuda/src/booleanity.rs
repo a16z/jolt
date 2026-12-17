@@ -18,7 +18,7 @@ use jolt_verifier::stages::stage6b::booleanity::Booleanity;
 use jolt_verifier::stages::stage7::hamming_weight_claim_reduction::HammingWeightClaimReduction;
 use jolt_witness::JoltWitnessPlane;
 
-use crate::abi::BooleanityKernels;
+use crate::abi::{BooleanityKernels, SelectorMode};
 use crate::hot::{Hot, HotSource};
 use crate::lookup::Lookup;
 use crate::one_hot::{
@@ -547,6 +547,23 @@ impl CycleState {
         let step = self.tables.step(common, stream, pairs, bind)?;
         let blocks = dimension(pairs)?.div_ceil(THREADS);
         let shape = self.shape;
+        const SQUARES: usize = 32 * 256;
+        let mode = if self.tables.can_tabulate_pairs(SQUARES + 32 * 16) {
+            // SAFETY: The first 32 tables have 16 entries and a matching
+            // gamma power each. dst holds all squares and endpoint terms.
+            unsafe {
+                kernels.booleanity_squares.launch(
+                    stream,
+                    Grid::new(dimension(SQUARES)?.div_ceil(THREADS), THREADS),
+                    &self.tables.branches,
+                    &self.gamma,
+                    &mut self.tables.dst,
+                )?;
+            }
+            SelectorMode::Pairs as u32
+        } else {
+            step.mode
+        };
         // SAFETY: Start checked physical column lengths and gamma. The
         // selector step fixes the disjoint buffers and row count. The
         // matching scratch level covers these pairs and all three partials.
@@ -567,7 +584,7 @@ impl CycleState {
                 &mut self.tables.dst,
                 dimension(pairs)?,
                 step.width,
-                step.mode,
+                mode,
                 step.r,
                 &self.gamma,
                 self.active,

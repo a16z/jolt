@@ -1,5 +1,5 @@
 use jolt_cuda::{AbiType, Context, CudaError, Grid, Module, Stream, Violation};
-use jolt_field::Zero;
+use jolt_field::{One, Zero};
 use jolt_kernels::__device::LazyBind;
 
 use crate::abi::{OneHotKernels, SelectorMode};
@@ -102,12 +102,27 @@ impl Layout {
         self.shape.columns() << self.shape.bits
     }
 
+    fn lookup_nibbles(self) -> bool {
+        self.shape.bits == 4 && self.shape.instruction == 32
+    }
+
+    // A fused bind still needs ordinary branches.
+    fn octets(self) -> bool {
+        self.lookup_nibbles()
+            && (8..=128).contains(&self.width)
+            && self.rows * self.width == self.local
+    }
+
+    fn branches(self) -> usize {
+        self.base() * if self.octets() { 8 } else { self.width }
+    }
+
     pub fn dense_fields(self) -> usize {
         (self.rows + self.rows / 2) * self.shape.columns()
     }
 
     pub fn fields(self) -> usize {
-        self.base() * self.width + self.dense_fields()
+        self.branches() + self.dense_fields()
     }
 }
 
@@ -133,18 +148,27 @@ fn mismatch(from: usize, to: usize) -> CudaError {
 }
 
 impl Tables {
+    pub fn can_tabulate_pairs(&self, fields: usize) -> bool {
+        self.len == self.layout.local && self.layout.lookup_nibbles() && self.dst.len() >= fields
+    }
+
     pub fn new(stream: Stream<'_>, layout: Layout, tables: &[Scalar]) -> Result<Self, CudaError> {
         let base = layout.base();
         if tables.len() != base {
             return Err(mismatch(tables.len(), base));
         }
-        let mut branches = Buffer::alloc(stream, base * layout.width)?;
+        let mut branches = Buffer::alloc(stream, layout.branches())?;
         let bits: Vec<_> = tables.iter().copied().map(AbiType::to_device).collect();
         branches.copy_in(stream, 0, &bits)?;
         let fields = layout.shape.columns() * layout.rows;
+        let mut src = Buffer::alloc(stream, fields / 2)?;
+        if layout.octets() && layout.width > 8 {
+            // Before dense binding the spare holds the high branch weights.
+            src.copy_in(stream, 0, &[Scalar::one().to_device()])?;
+        }
         Ok(Self {
             branches,
-            src: Buffer::alloc(stream, fields / 2)?,
+            src,
             dst: Buffer::alloc(stream, fields)?,
             layout,
             len: 0,
@@ -181,24 +205,34 @@ impl Tables {
             width /= 2;
             SelectorMode::Fused
         } else {
+            let octets = layout.octets() && width >= 8;
             if width > 1 {
-                let n = dimension(layout.base() * (width / 2))?;
-                // SAFETY: width <= layout.width. The initialized first half
-                // expands into the second half at offset n, in stream order.
+                let (table, n) = if octets && width > 8 {
+                    (&mut self.src, width / 16)
+                } else {
+                    (&mut self.branches, layout.base() * (width / 2))
+                };
+                if 2 * n > table.len() {
+                    return Err(mismatch(table.len(), 2 * n));
+                }
+                let n = dimension(n)?;
+                // SAFETY: The initialized half doubles in stream order,
+                // starting at the uploaded branches or the single weight.
                 unsafe {
                     kernels.one_hot_double.launch(
                         stream,
                         Grid::new(n.div_ceil(THREADS), THREADS),
-                        &mut self.branches,
+                        table,
                         n,
                         r,
                     )?;
                 }
             }
-            if self.len == layout.rows {
-                SelectorMode::Materialize
-            } else {
-                SelectorMode::Lazy
+            match (octets, self.len == layout.rows) {
+                (true, false) => SelectorMode::OctetLazy,
+                (true, true) => SelectorMode::OctetMaterialize,
+                (false, false) => SelectorMode::Lazy,
+                (false, true) => SelectorMode::Materialize,
             }
         };
         Ok(Step {

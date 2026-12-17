@@ -10,7 +10,7 @@ use jolt_verifier::stages::stage6b::instruction_ra_virtualization::InstructionRa
 use jolt_verifier::stages::stage6b::ram_ra_virtualization::RamRaVirtualization;
 use jolt_witness::JoltWitnessPlane;
 
-use crate::abi::VirtualKernels;
+use crate::abi::{SelectorMode, VirtualKernels};
 use crate::hot::{Hot, HotSource};
 use crate::lookup::Lookup;
 use crate::one_hot::{self, Kernels, Layout, Shape, Tables, GATHER_PAIRS};
@@ -388,6 +388,22 @@ impl VirtualWorker {
                 let eq = scratch.next(pairs, bind.is_some())?;
                 let step = tables.step(shared, stream, pairs, bind)?;
                 let blocks = dimension(pairs)?.div_ceil(THREADS);
+                const CORNERS: usize = 16 * 256;
+                let mode = if tables.can_tabulate_pairs(CORNERS) {
+                    // SAFETY: The unbound 32 tables have 16 entries each.
+                    // dst fits all 16 corner tables and is idle until materialization.
+                    unsafe {
+                        self.kernels.instruction_corners.launch(
+                            stream,
+                            Grid::new(dimension(CORNERS)?.div_ceil(THREADS), THREADS),
+                            &tables.branches,
+                            &mut tables.dst,
+                        )?;
+                    }
+                    SelectorMode::Pairs as u32
+                } else {
+                    step.mode
+                };
                 // SAFETY: Start checks column counts against the selected
                 // source. Tables::step enforces the branch width and disjoint
                 // dense buffers, RoundScratch the weight and partial lengths.
@@ -406,7 +422,7 @@ impl VirtualWorker {
                             &mut tables.dst,
                             dimension(2 * pairs)?,
                             step.width,
-                            step.mode,
+                            mode,
                             step.r,
                             &scratch.weights,
                             eq.inner,
