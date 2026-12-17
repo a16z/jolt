@@ -11,6 +11,7 @@ use std::any::{Any, TypeId};
 #[cfg(all(feature = "metal", target_os = "macos"))]
 use crate::metal::MetalBackend;
 use std::collections::HashMap;
+#[cfg(all(feature = "allocative", feature = "field-inline"))]
 use std::sync::Arc;
 
 #[cfg(feature = "allocative")]
@@ -79,7 +80,6 @@ use crate::kernel::{ProverInputs, SumcheckKernel, SumcheckKernelError};
 #[cfg(not(feature = "akita"))]
 use crate::opening::JointOpeningPolynomials;
 use crate::opening::{RamInitialOpening, RamInitialOpeningEvaluation};
-use crate::optimized::stage2_openings::Stage2Openings;
 use crate::uniskip::{ProductUniskipUpstream, UniskipKernel};
 #[cfg(all(feature = "field-inline", not(feature = "akita")))]
 use crate::FieldInlineWitnessCommitment;
@@ -259,6 +259,8 @@ impl<'a, F: JoltField, B: ?Sized> KernelContext<'a, F, B> {
         crate::mem::drop_in_background_thread(self.session);
     }
 
+    /// Makes [`Self::open_and_finish`] drop the bound witness before the
+    /// opening runs; [`Self::finish`] ignores it.
     pub fn release_witness_before_opening(mut self) -> Self {
         self.release_witness_before_opening = true;
         self
@@ -276,12 +278,8 @@ impl<'a, F: JoltField, B: ?Sized> KernelContext<'a, F, B> {
         }
 
         let Self {
-            witness,
-            mut session,
-            ..
+            witness, session, ..
         } = self;
-        // The stage-2 memo retains the trace despite having no opening consumer.
-        drop(session.take::<Arc<Stage2Openings<F>>>());
         drop(witness);
         let proof = open(&session)?;
         crate::mem::drop_in_background_thread(session);
