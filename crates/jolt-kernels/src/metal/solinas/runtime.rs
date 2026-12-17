@@ -22,6 +22,7 @@ use super::{
 };
 #[cfg(feature = "allocative")]
 use allocative::{Allocative, Key, Visitor};
+use block::ConcreteBlock;
 use libc::qos_class_t::QOS_CLASS_UTILITY;
 use metal::{
     foreign_types::{ForeignType, ForeignTypeRef},
@@ -45,24 +46,12 @@ use rayon::ThreadPoolBuilder;
 type PipelineCache = Arc<Mutex<HashMap<String, ComputePipelineState>>>;
 type SpecializedPipelineCache =
     Arc<Mutex<HashMap<(&'static str, Vec<(u64, PipelineConstant)>), ComputePipelineState>>>;
-type NoCopyBufferCacheHandle = Arc<Mutex<Vec<(usize, u64, Weak<NoCopyBuffer>)>>>;
+type NoCopyBufferCacheHandle = Arc<Mutex<Vec<(usize, u64, Weak<Buffer>)>>>;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(super) enum PipelineConstant {
     Bool(bool),
     UInt(u32),
-}
-
-pub(super) struct NoCopyBuffer {
-    buffer: Buffer,
-    _owner: Arc<dyn Any + Send + Sync>,
-}
-
-impl Deref for NoCopyBuffer {
-    type Target = Buffer;
-    fn deref(&self) -> &Buffer {
-        &self.buffer
-    }
 }
 
 pub(crate) fn set_inline_bytes<T>(encoder: &ComputeCommandEncoderRef, index: u64, value: &T) {
@@ -423,19 +412,21 @@ impl SolinasMetal {
         })
     }
 
-    /// Wraps `pointer..pointer + bytes` without copying while retaining `owner`.
-    /// Weak cache entries deduplicate overlapping live callers without extending `owner`'s lifetime.
+    /// Wraps `pointer..pointer + bytes` without copying, holding `owner` as
+    /// `allocate_no_copy_buffer` does. Weak cache entries deduplicate
+    /// overlapping live callers without extending the buffer's lifetime.
     ///
     /// # Safety
-    /// `pointer` and `bytes` must describe a page-aligned mapping owned by
-    /// `owner`; host access must respect the device's access to that mapping.
+    /// `pointer` and `bytes` must describe a page-aligned mapping that `owner`
+    /// keeps mapped until it drops; host access must respect the device's
+    /// access to that mapping.
     pub(super) unsafe fn shared_no_copy_buffer_with_options<T: Any + Send + Sync>(
         &self,
         owner: Arc<T>,
         pointer: *mut c_void,
         bytes: u64,
         options: MTLResourceOptions,
-    ) -> Result<(Arc<NoCopyBuffer>, bool), MetalError> {
+    ) -> Result<(Arc<Buffer>, bool), MetalError> {
         self.validate_buffer_length(bytes)?;
         let address = pointer as usize;
         let mut cache = self
@@ -450,12 +441,10 @@ impl SolinasMetal {
         {
             return Ok((buffer, true));
         }
-        // SAFETY: the caller supplies a page-aligned mapping within `owner`;
-        // the returned NoCopyBuffer keeps that owner alive.
-        let buffer = unsafe { allocate_no_copy_buffer(&self.device, pointer, bytes, options)? };
-        let buffer = Arc::new(NoCopyBuffer {
-            buffer,
-            _owner: owner,
+        // SAFETY: the caller supplies a page-aligned mapping that `owner`
+        // keeps mapped, and the buffer holds `owner` until Metal frees it.
+        let buffer = Arc::new(unsafe {
+            allocate_no_copy_buffer(&self.device, pointer, bytes, options, Some(owner))?
         });
         cache.push((address, bytes, Arc::downgrade(&buffer)));
         Ok((buffer, false))
@@ -1134,24 +1123,39 @@ pub(super) fn buffer_from_slice<T>(device: &DeviceRef, values: &[T]) -> Result<B
     }
 }
 
+/// Wraps `pointer..pointer + bytes` without copying. Metal releases `owner`
+/// only when it frees the buffer, and command buffers from
+/// `create_command_buffer` retain the buffer until they complete.
+///
 /// # Safety
 /// The page-aligned range must remain mapped and obey Metal's aliasing rules
-/// for as long as any buffer reference, including an in-flight command, uses it.
+/// for as long as any buffer reference, including an in-flight command, uses
+/// it. An `owner` that keeps the range mapped until it drops discharges the
+/// lifetime part.
 pub(super) unsafe fn allocate_no_copy_buffer(
     device: &DeviceRef,
     pointer: *mut c_void,
     bytes: u64,
     options: MTLResourceOptions,
+    owner: Option<Arc<dyn Any + Send + Sync>>,
 ) -> Result<Buffer, MetalError> {
     static SELECTOR: OnceLock<Sel> = OnceLock::new();
     let selector = *SELECTOR
         .get_or_init(|| Sel::register("newBufferWithBytesNoCopy:length:options:deallocator:"));
-    // SAFETY: the caller owns the mapped range and no deallocator is installed.
+    let deallocator = owner.map(|owner| {
+        ConcreteBlock::new(move |_: *mut c_void, _: u64| {
+            let _ = &owner;
+        })
+        .copy()
+    });
+    // SAFETY: the caller owns the mapped range. Metal copies `deallocator`
+    // and releases it, dropping `owner`, after it frees the buffer, possibly
+    // on another thread, which `owner: Send + Sync` allows.
     unsafe {
         send_buffer_allocation(
             device,
             selector,
-            (pointer, bytes, options.bits(), std::ptr::null::<c_void>()),
+            (pointer, bytes, options.bits(), deallocator.as_deref()),
             bytes,
         )
     }

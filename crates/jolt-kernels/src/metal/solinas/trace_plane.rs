@@ -10,7 +10,6 @@ use jolt_riscv::trace_row::layout::{words, WORDS};
 use jolt_riscv::JoltTraceRow;
 use metal::{Buffer, MTLResourceOptions};
 
-use super::runtime::NoCopyBuffer;
 use super::{allocate_buffer, MetalError, SolinasMetal};
 
 fn os_page_size() -> Result<usize, MetalError> {
@@ -25,7 +24,7 @@ fn os_page_size() -> Result<usize, MetalError> {
 
 #[derive(Clone)]
 enum TracePlaneBuffer {
-    NoCopy(Arc<NoCopyBuffer>),
+    NoCopy(Arc<Buffer>),
     Owned(Buffer),
 }
 
@@ -82,8 +81,8 @@ impl SolinasMetal {
                 && mapped_bytes >= expected
                 && mapped_bytes == logical_bytes.next_multiple_of(TRACE_ROW_PAGE_BYTES)
             {
-                // SAFETY: the mapping comes from `trace`; its aligned rows and
-                // tail page remain immutable for the device mapping's lifetime.
+                // SAFETY: the mapping comes from `trace`, whose aligned rows and
+                // tail page stay mapped and immutable while the buffer holds it.
                 let (buffer, _) = unsafe {
                     self.shared_no_copy_buffer_with_options(
                         Arc::clone(trace),
@@ -162,8 +161,6 @@ mod tests {
             .unwrap();
         drop((reused, trace));
         assert!(weak.upgrade().is_some());
-        drop(plane);
-        assert!(weak.upgrade().is_none());
 
         let vec_trace = Arc::new(TraceData::new(source));
         let proof = vec_trace.proof_rows();

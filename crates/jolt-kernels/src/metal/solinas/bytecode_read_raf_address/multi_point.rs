@@ -4,7 +4,7 @@ use jolt_field::Prime128Offset6A23801F as AkitaField;
 use metal::{objc::rc::autoreleasepool, Buffer, MTLResourceOptions, MTLSize, NSRange};
 
 use crate::metal::solinas::booleanity::{byte_length, write_fields};
-use crate::metal::solinas::runtime::{InFlightCommand, NoCopyBuffer};
+use crate::metal::solinas::runtime::InFlightCommand;
 use crate::metal::solinas::{
     allocate_buffer, commit_command_buffer, create_blit_encoder, create_command_buffer,
     create_compute_encoder, set_inline_bytes, validate_completed_command, Fp128, FusedColumns,
@@ -118,7 +118,7 @@ impl RowsInterior {
 }
 
 enum MultiPointInputOwner {
-    Rows(Arc<NoCopyBuffer>),
+    Rows(Arc<Buffer>),
     Columns(FusedColumns),
 }
 
@@ -463,7 +463,7 @@ impl SolinasMetal {
         let interior = RowsInterior::of(rows.representatives().as_ptr() as usize, prefix_len)
             .ok_or(MetalError::EmptyInput)?;
         // SAFETY: RowsInterior::of bounds the aligned range to immutable rows
-        // owned by the Arc. BytecodeMultiPointInFlight drains before dropping its input.
+        // owned by `rows`, which the buffer holds until Metal frees it.
         let (mapped, _) = unsafe {
             self.shared_no_copy_buffer_with_options(
                 Arc::clone(&rows),

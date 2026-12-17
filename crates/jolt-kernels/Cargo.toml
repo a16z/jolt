@@ -24,6 +24,7 @@ allocative = ["dep:allocative", "jolt-field/allocative", "jolt-poly/allocative"]
 metal = [
   "akita",
   "parallel",
+  "dep:block",
   "dep:metal",
   "jolt-akita/metal",
   "jolt-program/page-aligned-trace",
@@ -74,6 +75,7 @@ tracing.workspace = true
 libc.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block = { workspace = true, optional = true }
 metal = { workspace = true, optional = true }
 
 [dev-dependencies]

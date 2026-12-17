@@ -401,6 +401,7 @@ sysinfo = "0.40"
 memory-stats = { version = "1.0.0", features = ["always_use_statm"] }
 libc = "0.2"
 metal = "0.33.0"
+block = "0.1.6"
 
 # Parallel Processing
 rayon = { version = "^1.12.0" }

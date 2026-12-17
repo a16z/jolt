@@ -1066,6 +1066,7 @@ impl SolinasMetal {
                 view.as_ptr().cast_mut().cast::<c_void>(),
                 bytes,
                 MTLResourceOptions::StorageModeShared,
+                None,
             )?
         };
         self.touch_pages_prefix_private(&buffer, bytes)?;
@@ -1241,6 +1242,7 @@ impl SolinasMetal {
                     rows.as_ptr().cast_mut().cast::<c_void>(),
                     source_bytes as u64,
                     MTLResourceOptions::StorageModeShared,
+                    None,
                 )?
             },
         };
