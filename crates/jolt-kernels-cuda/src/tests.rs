@@ -268,9 +268,11 @@ mod gpu {
     };
     use jolt_kernels::{
         KernelError, PrepareKernel, ProofSession, ReferenceBackend, SumcheckKernel,
+        SumcheckKernelError,
     };
     use jolt_poly::{EqPlusOnePrefixSuffix, EqPolynomial, Polynomial};
     use jolt_riscv::{CircuitFlags, Flags, JoltInstruction, RamAccess};
+    use jolt_sumcheck::SumcheckError;
     use jolt_verifier::stages::relations::{
         ConcreteSumcheck, SumcheckInputClaims, SumcheckOutputClaims,
     };
@@ -346,6 +348,18 @@ mod gpu {
                     cpu.fold(lo, &prefix).unwrap()
                 );
             }
+        }
+    }
+
+    fn reference_input_claim<R: ConcreteSumcheck<Scalar>>(
+        expected: &mut dyn SumcheckKernel<Scalar, Relation = R>,
+    ) -> Result<Scalar, SumcheckKernelError<Scalar>> {
+        match expected.prove_round(None, 0, Scalar::from_u64(0)) {
+            Ok(_) => Ok(Scalar::from_u64(0)),
+            Err(SumcheckKernelError::Sumcheck(SumcheckError::RoundCheckFailed {
+                actual, ..
+            })) => Ok(actual),
+            Err(error) => Err(error),
         }
     }
 

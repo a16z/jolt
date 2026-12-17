@@ -9,7 +9,6 @@ use jolt_field::Ring;
 use jolt_kernels::{
     PrepareKernel, ProofSession, ProverInputs, ReferenceBackend, SumcheckKernelError,
 };
-use jolt_sumcheck::SumcheckError;
 use jolt_verifier::stages::stage6a::bytecode_read_raf::{
     BytecodeReadRafAddressPhase, BytecodeStagePoints,
 };
@@ -17,7 +16,7 @@ use jolt_verifier::stages::stage6a::bytecode_read_raf::{
 use jolt_verifier::stages::stage6a::field_inline::FieldInlineBytecodeReadRafGeometry;
 use jolt_witness::ProgramSource;
 
-use super::{check_rounds, fixture_with_addresses};
+use super::{check_rounds, fixture_with_addresses, reference_input_claim};
 use crate::{Bytecode, CudaBackend, CudaConfig, Policy, Scalar};
 
 #[test]
@@ -84,13 +83,7 @@ fn bytecode_address_matches_reference_with_padding_and_committed_values(
             .prepare(&mut ProofSession::default(), &witness, inputs())
             .unwrap();
         assert!(actual.implementation().contains("CudaBytecodeAddress"));
-        let claim = match expected.prove_round(None, 0, Scalar::from_u64(0)) {
-            Ok(_) => Scalar::from_u64(0),
-            Err(SumcheckKernelError::Sumcheck(SumcheckError::RoundCheckFailed {
-                actual, ..
-            })) => actual,
-            Err(error) => return Err(error),
-        };
+        let claim = reference_input_claim(expected.as_mut())?;
         check_rounds(actual.as_mut(), expected.as_mut(), &claims, claim);
     }
     Ok(())
