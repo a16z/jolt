@@ -37,7 +37,7 @@ struct RoundEq {
 
 template<class F>
 __device__ void endpoints(const F (&v)[4], uint64_t t, unsigned pairs,
-                          F *bound, RoundEq<F> eq, F *out) {
+                          F *bound, RoundEq<F> eq, bool need_one, F *out) {
     F q0{}, qinf{}, q1{};
     if (t < pairs) {
         if (bound) {
@@ -47,16 +47,16 @@ __device__ void endpoints(const F (&v)[4], uint64_t t, unsigned pairs,
         F w = eq(t);
         q0 = w * v[0] * v[1];
         qinf = w * (v[2]-v[0]) * (v[3]-v[1]);
-        q1 = w * v[2] * v[3];
+        if (need_one) q1 = w * v[2] * v[3];
     }
     partial(q0, 0, out);
     partial(qinf, 1, out);
-    partial(q1, 2, out);
+    if (need_one) partial(q1, 2, out);
 }
 
 template<class F>
 __device__ void round(const F *tables, unsigned pairs, F r,
-                      F *bound, RoundEq<F> eq, F *out) {
+                      F *bound, RoundEq<F> eq, bool need_one, F *out) {
     const uint64_t t = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     F v[4];
     if (t < pairs) {
@@ -66,6 +66,6 @@ __device__ void round(const F *tables, unsigned pairs, F r,
             v[i] = p[0] + r * (p[2] - p[0]);
         }
     }
-    endpoints(v, t, pairs, bound, eq, out);
+    endpoints(v, t, pairs, bound, eq, need_one, out);
 }
 }

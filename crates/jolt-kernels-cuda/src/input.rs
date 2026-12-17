@@ -19,8 +19,8 @@ use crate::claim_reduction::Reduction;
 use crate::prefix::dimension;
 use crate::resident::{ResidentTrace, Runtime};
 use crate::rounds::{
-    combine, download, reduction_chunks, round_error, BindPrefix, Buffer, RoundPlan, RoundScratch,
-    HOST_PAIRS, REDUCE_THREADS, TERMS, THREADS,
+    combine, dense_rows, download, reduction_chunks, round_error, BindPrefix, Buffer, RoundPlan,
+    RoundScratch, HOST_PAIRS, REDUCE_THREADS, TERMS, THREADS,
 };
 use crate::shift::Shift;
 use crate::slot::{Decline, DeviceKernel, Kernel, Plan, PlanContext};
@@ -29,9 +29,9 @@ use crate::Scalar;
 const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/input.fatbin"));
 const COLUMNS: usize = 10;
 
-// Ten columns plus the half-size bind target occupy 3.75 GiB in Fp128
-// and 7.5 GiB in BN254. A 2^28 shard fills on its fourth bind.
-const DENSE_ROWS: usize = 1 << 24;
+fn dense_limit() -> usize {
+    dense_rows(COLUMNS, 8 << 30)
+}
 
 struct Capacity {
     data: usize,
@@ -40,7 +40,7 @@ struct Capacity {
 
 impl Capacity {
     fn new(local: usize, live: usize) -> Self {
-        let width = local / (local / 2).min(DENSE_ROWS);
+        let width = local / (local / 2).min(dense_limit());
         // Empty shards still return a zero pair. All ten projections vanish on padding.
         let pairs = live.div_ceil(2 * width).max(1);
         Self {
@@ -302,7 +302,7 @@ impl InputWorker {
             }
             (Some(bind), Some(prefix)) => {
                 let width = prefix.advance(stream, &mut tables.spare, bind)?;
-                let store = 2 * pairs <= DENSE_ROWS;
+                let store = 2 * pairs <= dense_limit();
                 // SAFETY: live bounds the original rows. Only a window wider
                 // than two reads the weights just copied into spare.
                 unsafe {

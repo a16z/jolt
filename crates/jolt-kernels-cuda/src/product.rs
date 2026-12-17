@@ -14,7 +14,7 @@ use jolt_witness::RandomAccessRows;
 
 use crate::prefix::MIN_CYCLES;
 use crate::resident::ResidentTrace;
-use crate::rounds::{combine, round_error, Factors, RoundPlan, RoundScratch, THREADS};
+use crate::rounds::{combine, round_error, Factors, RoundScratch, THREADS};
 use crate::slot::{device_error, Decline, Kernel, Plan, PlanContext};
 use crate::spartan::{dense_cycles, Scan, Source};
 use crate::uniskip::{Next, Paired};
@@ -133,21 +133,9 @@ impl ProductScanner<Scalar> for CudaProduct {
         eq: &GruenSplitEqPolynomial<Scalar>,
     ) -> Result<(), KernelError<Scalar>> {
         let weights = Arc::new(product_weights(weights));
-        let local = self.trace.cycles / self.trace.workers();
-        let plans = RoundPlan::shards(eq, self.trace.workers()).map_err(device_error)?;
-        let requests = self
-            .fold
-            .next
-            .iter()
-            .zip(plans)
-            .map(|(&next, plan)| Scan::Prepare {
-                plan,
-                next,
-                local,
-                source: Source::Product(Arc::clone(&weights)),
-            });
-        let _ = self.trace.spartan(requests).map_err(device_error)?;
-        Ok(())
+        self.trace
+            .prepare_spartan(eq, &self.fold.next, Source::Product(weights))
+            .map_err(device_error)
     }
 
     fn round(

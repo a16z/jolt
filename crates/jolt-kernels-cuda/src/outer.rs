@@ -16,8 +16,7 @@ use jolt_witness::RandomAccessRows;
 use crate::abi::OuterKernels;
 use crate::resident::ResidentTrace;
 use crate::rounds::{
-    combine, dense_rows, reduction_chunks, round_error, Factors, RoundPlan, RoundScratch, TERMS,
-    THREADS,
+    combine, dense_rows, reduction_chunks, round_error, Factors, RoundScratch, TERMS, THREADS,
 };
 use crate::slot::{device_error, Decline, Kernel, Plan, PlanContext};
 use crate::spartan::{self, Scan, Source};
@@ -180,20 +179,9 @@ impl OuterScanner<Scalar> for CudaOuter {
             .iter()
             .map(|&[a, b, c, d]| [a, a * radix, b, b * radix, c, c * radix, d, d * radix])
             .collect();
-        let local = self.trace.cycles / self.trace.workers();
-        let plans = RoundPlan::shards(eq, self.trace.workers()).map_err(device_error)?;
-        let requests = self
-            .next
-            .iter()
-            .zip(plans)
-            .map(|(&next, plan)| Scan::Prepare {
-                plan,
-                next,
-                local,
-                source: Source::Outer(Arc::clone(&weights)),
-            });
-        let _ = self.trace.spartan(requests).map_err(device_error)?;
-        Ok(())
+        self.trace
+            .prepare_spartan(eq, &self.next, Source::Outer(weights))
+            .map_err(device_error)
     }
 
     fn round(

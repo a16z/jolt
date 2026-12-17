@@ -4,19 +4,19 @@
 #include <jolt/field/fp128.cuh>
 #include "jolt/operands.cuh"
 
-extern "C" __global__ void outer_tables__bn254_fr(uint8_t const*, uint64_t, uint64_t, uint64_t, uint32_t, jolt::Bn254Fr const*, uint32_t, uint32_t, jolt::Bn254Fr*, jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr*);
-extern "C" __global__ void outer_cache__bn254_fr(uint8_t const*, uint64_t, uint64_t, uint64_t, uint32_t, jolt::Bn254Fr*, jolt::Bn254Fr*, jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr*);
-extern "C" __global__ void outer_cached_bind__bn254_fr(jolt::Bn254Fr const*, uint32_t, jolt::Bn254Fr, jolt::Bn254Fr*, jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr*);
+extern "C" __global__ void outer_tables__bn254_fr(uint8_t const*, uint64_t, uint64_t, uint64_t, uint32_t, jolt::Bn254Fr const*, uint32_t, uint32_t, jolt::Bn254Fr*, jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr*);
+extern "C" __global__ void outer_cache__bn254_fr(uint8_t const*, uint64_t, uint64_t, uint64_t, uint32_t, jolt::Bn254Fr*, jolt::Bn254Fr*, jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr*);
+extern "C" __global__ void outer_cached_bind__bn254_fr(jolt::Bn254Fr const*, uint32_t, jolt::Bn254Fr, jolt::Bn254Fr*, jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr*);
 extern "C" __global__ void outer_uniskip__bn254_fr(uint8_t const*, uint64_t, uint64_t, uint64_t, uint32_t, jolt::Bn254Fr const*, uint32_t, jolt::Bn254Fr*);
 extern "C" __global__ void outer_openings__bn254_fr(uint8_t const*, uint64_t, uint64_t, uint64_t, uint32_t, jolt::Bn254Fr const*, uint32_t, jolt::Bn254Fr*);
-extern "C" __global__ void outer_round__bn254_fr(jolt::Bn254Fr const*, uint32_t, jolt::Bn254Fr, jolt::Bn254Fr*, jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr*);
+extern "C" __global__ void outer_round__bn254_fr(jolt::Bn254Fr const*, uint32_t, jolt::Bn254Fr, jolt::Bn254Fr*, jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr*);
 extern "C" __global__ void outer_reduce__bn254_fr(jolt::Bn254Fr const*, uint32_t, uint32_t, jolt::Bn254Fr*);
-extern "C" __global__ void outer_tables__fp128(uint8_t const*, uint64_t, uint64_t, uint64_t, uint32_t, jolt::Fp128 const*, uint32_t, uint32_t, jolt::Fp128*, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, jolt::Fp128*);
-extern "C" __global__ void outer_cache__fp128(uint8_t const*, uint64_t, uint64_t, uint64_t, uint32_t, jolt::Fp128*, jolt::Fp128*, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, jolt::Fp128*);
-extern "C" __global__ void outer_cached_bind__fp128(jolt::Fp128 const*, uint32_t, jolt::Fp128, jolt::Fp128*, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, jolt::Fp128*);
+extern "C" __global__ void outer_tables__fp128(uint8_t const*, uint64_t, uint64_t, uint64_t, uint32_t, jolt::Fp128 const*, uint32_t, uint32_t, jolt::Fp128*, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, uint32_t, jolt::Fp128*);
+extern "C" __global__ void outer_cache__fp128(uint8_t const*, uint64_t, uint64_t, uint64_t, uint32_t, jolt::Fp128*, jolt::Fp128*, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, uint32_t, jolt::Fp128*);
+extern "C" __global__ void outer_cached_bind__fp128(jolt::Fp128 const*, uint32_t, jolt::Fp128, jolt::Fp128*, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, uint32_t, jolt::Fp128*);
 extern "C" __global__ void outer_uniskip__fp128(uint8_t const*, uint64_t, uint64_t, uint64_t, uint32_t, jolt::Fp128 const*, uint32_t, jolt::Fp128*);
 extern "C" __global__ void outer_openings__fp128(uint8_t const*, uint64_t, uint64_t, uint64_t, uint32_t, jolt::Fp128 const*, uint32_t, jolt::Fp128*);
-extern "C" __global__ void outer_round__fp128(jolt::Fp128 const*, uint32_t, jolt::Fp128, jolt::Fp128*, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, jolt::Fp128*);
+extern "C" __global__ void outer_round__fp128(jolt::Fp128 const*, uint32_t, jolt::Fp128, jolt::Fp128*, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, uint32_t, jolt::Fp128*);
 extern "C" __global__ void outer_reduce__fp128(jolt::Fp128 const*, uint32_t, uint32_t, jolt::Fp128*);
 
 namespace outer {

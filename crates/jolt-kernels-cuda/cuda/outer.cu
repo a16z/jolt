@@ -31,7 +31,7 @@ __device__ void evaluate(const uint8_t *bytes, uint64_t live, uint64_t next_upc,
 template<class F>
 __device__ void tables(const uint8_t *bytes, uint64_t live, uint64_t next_upc,
                        uint64_t next_bits, unsigned pairs, const F *weights,
-                       unsigned width, F *bound, jolt::RoundEq<F> eq, F *out) {
+                       unsigned width, F *bound, jolt::RoundEq<F> eq, bool need_one, F *out) {
     const uint64_t t = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     F v[4];
     if (t < pairs) {
@@ -44,7 +44,7 @@ __device__ void tables(const uint8_t *bytes, uint64_t live, uint64_t next_upc,
                             width/2, weights, v + 2*bit);
         }
     }
-    jolt::endpoints(v, t, pairs, bound, eq, out);
+    jolt::endpoints(v, t, pairs, bound, eq, need_one, out);
 }
 
 // The generated forms mark at most 14 Boolean inputs to Az. The two
@@ -56,7 +56,7 @@ static_assert(coefficients + 2*guard_entries + 1024*sizeof(uint16_t)/sizeof(Fp12
 template<class F>
 __device__ void cache_rows(const uint8_t *bytes, uint64_t live, uint64_t next_upc,
                            uint64_t next_bits, unsigned pairs, F *cache, F *bz,
-                           jolt::RoundEq<F> eq, F *out) {
+                           jolt::RoundEq<F> eq, bool need_one, F *out) {
     const uint64_t t = uint64_t(blockIdx.x)*blockDim.x + threadIdx.x;
     F *lut = cache + coefficients;
     if (t < guard_entries) {
@@ -102,12 +102,12 @@ __device__ void cache_rows(const uint8_t *bytes, uint64_t live, uint64_t next_up
             bz[2*t+stream] = v[2*stream+1] = b.reduce();
         }
     }
-    jolt::endpoints<F>(v, t, pairs, nullptr, eq, out);
+    jolt::endpoints<F>(v, t, pairs, nullptr, eq, need_one, out);
 }
 
 template<class F>
 __device__ void cached_bind(const F *cache, unsigned pairs, F r, F *data,
-                            jolt::RoundEq<F> eq, F *out) {
+                            jolt::RoundEq<F> eq, bool need_one, F *out) {
     const uint64_t t = uint64_t(blockIdx.x)*blockDim.x + threadIdx.x;
     F v[4];
     if (t < pairs) {
@@ -124,7 +124,7 @@ __device__ void cached_bind(const F *cache, unsigned pairs, F r, F *data,
             v[2*i+1] = b + r*(data[2*cycle+1] - b);
         }
     }
-    jolt::endpoints(v, t, pairs, data, eq, out);
+    jolt::endpoints(v, t, pairs, data, eq, need_one, out);
 }
 
 template<class F>
@@ -244,22 +244,22 @@ __device__ void openings(const uint8_t *bytes, uint64_t live, uint64_t next_upc,
 extern "C" __global__ void outer_tables__##suffix(                                         \
     const uint8_t *rows, uint64_t live, uint64_t upc, uint64_t bits, uint32_t pairs,       \
     const F *weights, uint32_t width, uint32_t write, F *bound, const F *eq,               \
-    uint32_t log_width, uint32_t inner, uint32_t outer, F *out) {                          \
+    uint32_t log_width, uint32_t inner, uint32_t outer, uint32_t need_one, F *out) {       \
     outer::tables(rows, live, upc, bits, pairs, weights, width, write ? bound : nullptr,   \
-                  jolt::RoundEq<F>{eq + inner, eq + outer, log_width}, out);               \
+                  jolt::RoundEq<F>{eq + inner, eq + outer, log_width}, need_one, out);     \
 }                                                                                          \
 extern "C" __global__ void outer_cache__##suffix(                                          \
     const uint8_t *rows, uint64_t live, uint64_t upc, uint64_t bits, uint32_t pairs,       \
     F *cache, F *bz, const F *eq, uint32_t log_width, uint32_t inner, uint32_t outer,      \
-    F *out) {                                                                              \
+    uint32_t need_one, F *out) {                                                           \
     outer::cache_rows(rows, live, upc, bits, pairs, cache, bz,                             \
-                      jolt::RoundEq<F>{eq + inner, eq + outer, log_width}, out);           \
+                      jolt::RoundEq<F>{eq + inner, eq + outer, log_width}, need_one, out); \
 }                                                                                          \
 extern "C" __global__ void outer_cached_bind__##suffix(                                    \
     const F *cache, uint32_t pairs, F challenge, F *data, const F *eq,                     \
-    uint32_t log_width, uint32_t inner, uint32_t outer, F *out) {                          \
+    uint32_t log_width, uint32_t inner, uint32_t outer, uint32_t need_one, F *out) {       \
     outer::cached_bind(cache, pairs, challenge, data,                                      \
-                       jolt::RoundEq<F>{eq + inner, eq + outer, log_width}, out);          \
+                       jolt::RoundEq<F>{eq + inner, eq + outer, log_width}, need_one, out);\
 }                                                                                          \
 extern "C" __global__ void outer_uniskip__##suffix(                                        \
     const uint8_t *rows, uint64_t live, uint64_t upc, uint64_t bits, uint32_t cycles,      \
@@ -273,9 +273,10 @@ extern "C" __global__ void outer_openings__##suffix(                            
 }                                                                                          \
 extern "C" __global__ void outer_round__##suffix(                                          \
     const F *tables, uint32_t pairs, F challenge, F *bound,                                \
-    const F *eq, uint32_t log_width, uint32_t inner, uint32_t outer, F *out) {             \
+    const F *eq, uint32_t log_width, uint32_t inner, uint32_t outer,                       \
+    uint32_t need_one, F *out) {                                                           \
     jolt::round(tables, pairs, challenge, bound,                                           \
-                jolt::RoundEq<F>{eq + inner, eq + outer, log_width}, out);                  \
+                jolt::RoundEq<F>{eq + inner, eq + outer, log_width}, need_one, out);       \
 }                                                                                          \
 extern "C" __global__ void outer_reduce__##suffix(                                         \
     const F *partials, uint32_t blocks, uint32_t chunks, F *out) {                         \

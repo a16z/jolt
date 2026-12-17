@@ -63,14 +63,14 @@ kernels! {
         /// width is at most 64. Weights has 8 entries per wire at width 1,
         /// otherwise 4 per wire per offset in width/2. Grid, eq and out
         /// match outer_round. If write is set, bound holds 4*pairs entries.
-        fn outer_tables(rows: DevicePtr<u8>, live: u64, next_upc: u64, next_bits: u64, pairs: u32, weights: DevicePtr<F>, width: u32, write: u32, bound: DevicePtrMut<F>, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, out: DevicePtrMut<F>);
+        fn outer_tables(rows: DevicePtr<u8>, live: u64, next_upc: u64, next_bits: u64, pairs: u32, weights: DevicePtr<F>, width: u32, write: u32, bound: DevicePtrMut<F>, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, need_one: u32, out: DevicePtrMut<F>);
         /// Same rows, pair coverage and partials as outer_tables at width 1.
         /// Cache has pairs >= 1024 fields, starting with 8 coefficients per wire.
         /// Write two Bz values per pair and guard tables and masks in the cache.
-        fn outer_cache(rows: DevicePtr<u8>, live: u64, next_upc: u64, next_bits: u64, pairs: u32, cache: DevicePtrMut<F>, bz: DevicePtrMut<F>, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, out: DevicePtrMut<F>);
+        fn outer_cache(rows: DevicePtr<u8>, live: u64, next_upc: u64, next_bits: u64, pairs: u32, cache: DevicePtrMut<F>, bz: DevicePtrMut<F>, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, need_one: u32, out: DevicePtrMut<F>);
         /// Consume outer_cache at half its pair count. Bind 4*pairs Bz entries
         /// in place into 4*pairs Az/Bz entries. Grid, eq and out match outer_round.
-        fn outer_cached_bind(cache: DevicePtr<F>, pairs: u32, r: F, data: DevicePtrMut<F>, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, out: DevicePtrMut<F>);
+        fn outer_cached_bind(cache: DevicePtr<F>, pairs: u32, r: F, data: DevicePtrMut<F>, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, need_one: u32, out: DevicePtrMut<F>);
         /// One thread per cycle, one partial per extended node per block.
         /// Use whole warps, 256 threads for Fp128. Block size and width must be
         /// powers of two. `width` divides `cycles` and `5*width` fits u32.
@@ -86,9 +86,9 @@ kernels! {
         /// Cover pairs with one thread per pair in blocks of whole warps.
         /// log_width is below 32 and 2^log_width divides pairs. eq has 2^log_width
         /// inner elements at inner and pairs/2^log_width outer elements at outer.
-        /// Bind 8*pairs entries to a distinct 4*pairs buffer. Emit three
-        /// endpoint partials per block.
-        fn outer_round(tables: DevicePtr<F>, pairs: u32, r: F, bound: DevicePtrMut<F>, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, out: DevicePtrMut<F>);
+        /// Bind 8*pairs entries to a distinct 4*pairs buffer. Emit two
+        /// endpoint partials per block and a third when need_one is set.
+        fn outer_round(tables: DevicePtr<F>, pairs: u32, r: F, bound: DevicePtrMut<F>, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, need_one: u32, out: DevicePtrMut<F>);
         /// Launch chunks whole-warp blocks per column, reducing blocks
         /// partials to chunks sums in disjoint column-major storage.
         fn outer_reduce(partials: DevicePtr<F>, blocks: u32, chunks: u32, out: DevicePtrMut<F>);
@@ -133,7 +133,7 @@ kernels! {
         /// Read live complete rows with a successor bit. Weights holds
         /// 5*width elements with width in 1..=64. Grid, eq and out match
         /// outer_round. If write is set, bound holds 4*pairs entries.
-        fn product_tables(rows: DevicePtr<u8>, live: u64, next_noop: u32, pairs: u32, weights: DevicePtr<F>, width: u32, write: u32, bound: DevicePtrMut<F>, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, out: DevicePtrMut<F>);
+        fn product_tables(rows: DevicePtr<u8>, live: u64, next_noop: u32, pairs: u32, weights: DevicePtr<F>, width: u32, write: u32, bound: DevicePtrMut<F>, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, need_one: u32, out: DevicePtrMut<F>);
         /// One block of whole warps per high index. Read live complete rows,
         /// one successor bit, and width weights with width below 2^31.
         /// Each block owns ten outputs.
@@ -364,11 +364,14 @@ kernels! {
         /// previous*cols entries in src. cols is 2, 3, 5, 9
         /// or 17. tables holds 17 rows of 256 and, for 9 columns, the products
         /// from read_table. Split eq covers all pairs at
-        /// the offsets with log_width <32. Emit cols+1 partials per block.
+        /// the offsets with log_width <32. Emit cols+1 partials per block,
+        /// or cols without q(0) for compact (native Fp128, 9 columns,
+        /// width 1, 2 or 4 with r the latest low-to-high bind).
         /// Tables, src and bound must be 16-byte aligned.
-        fn read_cycle(bits: DevicePtr<u64>, flags: DevicePtr<u8>, tables: DevicePtr<F>, src: DevicePtr<F>, previous: u32, cols: u32, dense: u32, width: u32, store: u32, r: F, bound: DevicePtrMut<F>, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, partials: DevicePtrMut<F>);
-        /// One whole-warp block per scalar, reducing blocks partials each.
-        fn read_reduce(partials: DevicePtr<F>, blocks: u32, out: DevicePtrMut<F>);
+        fn read_cycle(bits: DevicePtr<u64>, flags: DevicePtr<u8>, tables: DevicePtr<F>, src: DevicePtr<F>, previous: u32, cols: u32, dense: u32, width: u32, store: u32, compact: u32, r: F, bound: DevicePtrMut<F>, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, partials: DevicePtrMut<F>);
+        /// Launch chunks whole-warp blocks per sample to reduce blocks
+        /// partials to chunks sums per sample in disjoint storage.
+        fn read_reduce(partials: DevicePtr<F>, blocks: u32, chunks: u32, out: DevicePtrMut<F>);
     }
 }
 

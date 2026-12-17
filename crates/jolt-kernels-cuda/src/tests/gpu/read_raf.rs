@@ -26,7 +26,7 @@ fn read_raf_matches_reference_across_partial_and_empty_shards() {
     })
     .unwrap();
     let slot = backend.slot(ReadRaf, Box::new(ReferenceBackend));
-    for (columns, live) in [(4, 2021), (8, 963), (16, 1025)] {
+    for (columns, live, last) in [(4, 2021, 1), (8, 963, 0), (8, 1023, 1), (16, 1025, 1)] {
         let rows = [
             Kind::ADD,
             Kind::SUB,
@@ -62,7 +62,7 @@ fn read_raf_matches_reference_across_partial_and_empty_shards() {
         let witness = trace_backend(log_t, rows, Default::default());
         let tau: Vec<_> = (0..log_t)
             .rev()
-            .map(|i| Scalar::from_u64(33 * i as u64 + u64::from(columns != 8)))
+            .map(|i| Scalar::from_u64(33 * i as u64 + last))
             .collect();
         let evaluate = |id| {
             let table =

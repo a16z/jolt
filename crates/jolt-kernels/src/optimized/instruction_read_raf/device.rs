@@ -24,6 +24,7 @@ pub enum ReadRafCycle<'a, F: JoltField> {
 
 pub enum ReadRafStep<F> {
     /// q(0), ..., q(number of factors - 1), and the leading coefficient.
+    /// The q(0) entry is unused when Gruen recovers it from the claim.
     Samples(Vec<F>),
     /// Combined value followed by the virtual RAs, one column per factor.
     Columns(Vec<Vec<F>>),

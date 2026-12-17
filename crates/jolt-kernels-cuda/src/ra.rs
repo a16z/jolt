@@ -429,7 +429,7 @@ impl VirtualWorker {
                                 eq.outer,
                                 eq.log_width,
                                 &mut scratch.partials,
-                            )?
+                            )?;
                         }
                         VirtualRows::Instruction(lookup) => self.kernels.instruction_ra.launch(
                             stream,

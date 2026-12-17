@@ -20,8 +20,8 @@ use crate::lookup::Lookup;
 use crate::prefix::dimension;
 use crate::resident::{ResidentTrace, Runtime};
 use crate::rounds::{
-    dense_rows, download, round_error, upload, BindPrefix, Buffer, RoundPlan, RoundScratch,
-    HOST_PAIRS, THREADS,
+    dense_rows, download, reduction_chunks, round_error, upload, BindPrefix, Buffer, RoundPlan,
+    RoundScratch, HOST_PAIRS, REDUCE_THREADS, THREADS,
 };
 use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
@@ -206,6 +206,9 @@ impl DeviceKernel<Relation> for ReadRaf {
         let scanner = CudaReadRaf {
             trace,
             columns: dims.num_virtual_ra_polys() + 1,
+            // checked_toom recovers q(0) from the claim unless the active
+            // equality coordinate is one. A zero prefix scalar needs neither endpoint.
+            needs_zero: point.contains(&Scalar::one()),
             layout,
         };
         scanner.prepare(inputs, live, present)
@@ -214,6 +217,7 @@ impl DeviceKernel<Relation> for ReadRaf {
 
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 struct CudaReadRaf {
+    needs_zero: bool,
     trace: Arc<ResidentTrace>,
     columns: usize,
     layout: Arc<Layout>,
@@ -235,6 +239,7 @@ pub(crate) enum ReadRafRequest {
         weights: Arc<[Scalar; CHUNK]>,
     },
     Cycle {
+        needs_zero: bool,
         pairs: usize,
         tables: Arc<[Device]>,
         tail: Arc<[Scalar]>,
@@ -346,6 +351,7 @@ impl ReadRafScanner<Scalar> for CudaReadRaf {
                 let tail: Arc<[Scalar]> = tail.into();
                 (0..workers)
                     .map(|_| ReadRafRequest::Cycle {
+                        needs_zero: self.needs_zero,
                         pairs: local,
                         tables: Arc::clone(&tables),
                         tail: Arc::clone(&tail),
@@ -674,6 +680,7 @@ impl Address {
 }
 
 struct Cycle {
+    needs_zero: bool,
     columns: usize,
     live: usize,
     prefix: Option<BindPrefix>,
@@ -716,6 +723,11 @@ impl Cycle {
             (None, Some(_)) => 2,
             (_, None) => 1,
         };
+        let compact = cfg!(feature = "akita")
+            && self.columns == 9
+            && !dense
+            && width <= 4
+            && !self.needs_zero;
         let store = bind.is_some() && live <= dense_limit(self.columns);
         let blocks = dimension(live.div_ceil(2))?.div_ceil(THREADS).max(1);
         // SAFETY: spare holds either width prefix weights or the previous
@@ -735,6 +747,7 @@ impl Cycle {
                 u32::from(dense),
                 width,
                 u32::from(store),
+                u32::from(compact),
                 bind.unwrap_or_default(),
                 &mut self.data,
                 &self.scratch.weights,
@@ -758,18 +771,43 @@ impl Cycle {
             }
             return Ok(values);
         }
-        let count = self.columns + 1;
-        // SAFETY: one block per lane of the previous launch's partials.
-        unsafe {
-            kernels.read_reduce.launch(
-                stream,
-                Grid::new(dimension(count)?, THREADS),
-                &self.scratch.partials,
-                blocks,
-                &mut self.scratch.out,
-            )?;
+        let count = self.columns + usize::from(!compact);
+        let terms = dimension(count)?;
+        let chunks = reduction_chunks(blocks);
+        let mut samples = if blocks == 1 {
+            download(stream, &self.scratch.partials, count)?
+        } else {
+            let reduce = |src: &Buffer, n, parts, dst: &mut Buffer| {
+                if dst.len() < (terms * parts) as usize {
+                    return Err(invalid());
+                }
+                // SAFETY: each initialized row of n partials is covered
+                // by parts whole-warp blocks writing one sum apiece.
+                unsafe {
+                    kernels.read_reduce.launch(
+                        stream,
+                        Grid::new(terms * parts, REDUCE_THREADS),
+                        src,
+                        n,
+                        parts,
+                        dst,
+                    )
+                }
+            };
+            if chunks > 1 {
+                // The cycle launch has consumed the prefix weights or
+                // previous dense rows on this stream. Only data survives.
+                reduce(&self.scratch.partials, blocks, chunks, &mut self.spare)?;
+                reduce(&self.spare, chunks, 1, &mut self.scratch.out)?;
+            } else {
+                reduce(&self.scratch.partials, blocks, 1, &mut self.scratch.out)?;
+            }
+            download(stream, &self.scratch.out, count)?
+        };
+        if compact {
+            samples.insert(0, Scalar::zero());
         }
-        download(stream, &self.scratch.out, count)
+        Ok(samples)
     }
 }
 
@@ -828,6 +866,7 @@ impl ReadRafWorker {
                 scan.scan(kernels, stream, lookup)
             }
             ReadRafRequest::Cycle {
+                needs_zero,
                 pairs,
                 tables,
                 tail,
@@ -853,6 +892,7 @@ impl ReadRafWorker {
                     }
                 }
                 let mut cycle = Cycle {
+                    needs_zero,
                     live: lookup.len(),
                     columns: scan.columns,
                     prefix: Some(BindPrefix::default()),

@@ -2,9 +2,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Module, Stream, Violation};
-use jolt_field::Ring;
+use jolt_field::{Ring, Zero};
 use jolt_kernels::__device::SpartanRound;
 use jolt_kernels::SumcheckKernelError;
+use jolt_poly::GruenSplitEqPolynomial;
 use jolt_riscv::JoltTraceRow;
 
 use crate::abi::{OuterKernels, ProductKernels};
@@ -12,7 +13,7 @@ use crate::outer::{self, INPUTS, NODES};
 use crate::resident::ResidentTrace;
 use crate::rounds::{
     combine, dense_rows, download, reduction_chunks, round_error, upload, BindPrefix, Buffer,
-    Factors, RoundPlan, RoundScratch, HOST_PAIRS, REDUCE_THREADS, THREADS,
+    Factors, RoundPlan, RoundScratch, HOST_PAIRS, REDUCE_THREADS, TERMS, THREADS,
 };
 use crate::uniskip::Next;
 use crate::Scalar;
@@ -30,6 +31,7 @@ pub(crate) fn dense_cycles(local: usize) -> usize {
     local.min(dense_rows(2, PRODUCT_BYTES))
 }
 
+#[derive(Clone)]
 pub(crate) enum Source {
     Outer(Arc<[[Scalar; 8]]>),
     Product(Arc<[Scalar; 5]>),
@@ -99,6 +101,7 @@ pub(crate) enum Scan {
         local: usize,
         plan: RoundPlan,
         source: Source,
+        need_one: bool,
     },
     ProductUniskip {
         next: Next,
@@ -117,6 +120,31 @@ pub(crate) enum Scan {
 }
 
 impl ResidentTrace {
+    pub(crate) fn prepare_spartan(
+        &self,
+        eq: &GruenSplitEqPolynomial<Scalar>,
+        next: &[Next],
+        source: Source,
+    ) -> Result<(), CudaError> {
+        // The all-ones entries multiply the remaining coordinates. If
+        // any is zero, retain q(1) for the entire scan. A later zero
+        // running scalar makes Gruen return the zero polynomial directly.
+        let need_one = eq.round().is_none_or(|round| round.coordinate().is_zero())
+            || eq.e_in_current().last().is_some_and(Zero::is_zero)
+            || eq.e_out_current().last().is_some_and(Zero::is_zero);
+        let local = self.cycles / self.workers();
+        let plans = RoundPlan::shards(eq, self.workers())?;
+        let requests = next.iter().zip(plans).map(|(&next, plan)| Scan::Prepare {
+            plan,
+            next,
+            local,
+            need_one,
+            source: source.clone(),
+        });
+        let _ = self.spartan(requests)?;
+        Ok(())
+    }
+
     pub(crate) fn spartan_round(
         &self,
         bind: Option<Scalar>,
@@ -312,6 +340,7 @@ impl SpartanWorker {
                 source,
                 plan,
                 local,
+                need_one,
             } => {
                 let Some(tables) = self.tables.get_mut(&id).filter(|t| t.rounds.is_none()) else {
                     return Err(CudaError::Contract {
@@ -335,7 +364,13 @@ impl SpartanWorker {
                     }
                 }
                 tables.rounds = Some(Rounds {
-                    scratch: RoundScratch::new(stream, plan, pairs)?,
+                    scratch: RoundScratch::with_terms(
+                        stream,
+                        plan,
+                        pairs,
+                        pairs,
+                        if need_one { TERMS } else { 2 },
+                    )?,
                     stage: Stage::Prefix(Prefix {
                         next,
                         source,
@@ -397,6 +432,7 @@ impl SpartanWorker {
                     });
                 };
                 let eq = scratch.next(terms, bind.is_some())?;
+                let need_one = u32::from(scratch.out.len() == TERMS);
                 if let Stage::Prefix(front) = stage {
                     let write = data.len() == 4 * terms;
                     let cache = cfg!(feature = "akita")
@@ -430,6 +466,7 @@ impl SpartanWorker {
                                 eq.log_width,
                                 eq.inner,
                                 eq.outer,
+                                need_one,
                                 &mut scratch.partials,
                             )?,
                             Source::Outer(_) => self.outer.outer_tables.launch(
@@ -448,6 +485,7 @@ impl SpartanWorker {
                                 eq.log_width,
                                 eq.inner,
                                 eq.outer,
+                                need_one,
                                 &mut scratch.partials,
                             )?,
                             Source::Product(_) => self.product.product_tables.launch(
@@ -465,6 +503,7 @@ impl SpartanWorker {
                                 eq.log_width,
                                 eq.inner,
                                 eq.outer,
+                                need_one,
                                 &mut scratch.partials,
                             )?,
                         }
@@ -495,6 +534,7 @@ impl SpartanWorker {
                                 eq.log_width,
                                 eq.inner,
                                 eq.outer,
+                                need_one,
                                 &mut scratch.partials,
                             )?;
                         }
@@ -514,6 +554,7 @@ impl SpartanWorker {
                                 eq.log_width,
                                 eq.inner,
                                 eq.outer,
+                                need_one,
                                 &mut scratch.partials,
                             )?;
                         }
@@ -527,7 +568,9 @@ impl SpartanWorker {
                 }
                 let temp = (!matches!(stage, Stage::Cached)).then_some(spare);
                 reduce(&scratch.partials, &mut scratch.out, temp)?;
-                return download(stream, &scratch.out, scratch.out.len());
+                let mut values = download(stream, &scratch.out, scratch.out.len())?;
+                values.resize(TERMS, Scalar::zero());
+                return Ok(values);
             }
         }
         let mut out = Buffer::alloc(stream, columns)?;

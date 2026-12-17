@@ -30,16 +30,19 @@ fn product_uniskip_rounds_and_openings_match_reference() {
         ProductUniskipUpstream<Scalar>,
     > = &ReferenceBackend;
     let log_t = 11;
-    let tau: Vec<_> = (0..log_t)
+    let mut tau: Vec<_> = (0..log_t)
         .map(|i| Scalar::from_u64(13 * i as u64 + 37))
         .collect();
     let high = Scalar::from_u64(71);
     let r = Scalar::from_u64(89);
-    let relation =
-        ProductRemainder::new(SpartanProductDimensions::new(log_t), r, high, tau.clone());
-    for (physical, product_gpu, instruction_gpu) in
-        [(1024, true, false), (1733, false, true), (1733, true, true)]
-    {
+    for (physical, product_gpu, instruction_gpu, low) in [
+        (1024, true, false, 0),
+        (1733, false, true, 167),
+        (1733, true, true, 167),
+    ] {
+        *tau.get_mut(log_t - 1).unwrap() = Scalar::from_u64(low);
+        let relation =
+            ProductRemainder::new(SpartanProductDimensions::new(log_t), r, high, tau.clone());
         backend.config.reserve_bytes = if product_gpu { 0 } else { u64::MAX };
         let (front, remainder) = backend.paired::<CudaProduct>(
             Box::new(OptimizedProductUniskip),

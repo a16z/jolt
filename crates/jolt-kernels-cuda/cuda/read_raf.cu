@@ -331,18 +331,22 @@ struct Source {
     const F *tables,*src;
     unsigned live,cols;
     bool dense;
+    __device__ F factor(unsigned col,unsigned digit) const {
+        if constexpr (F::LIMBS==2) {
+            const unsigned a=digit>>8,b=digit&255,base=(col-1)*512;
+            if (!a || !b) return load_weight(tables,17*256+base+(!a ? b : 256+a));
+            return load_weight(tables,256+base+a)*load_weight(tables,512+base+b);
+        } else {
+            return load_weight(tables,17*256+(col-1)*65536+digit);
+        }
+    }
+
     __device__ F get(unsigned t,unsigned col) const {
         if (dense && t<live) return load_weight(src,uint64_t(t)*cols+col);
         if (col==0) return load_weight(tables,t<live?flags[t]:0);
         if (cols==9) {
             const unsigned digit=t<live ? uint16_t(bits[2*t+(col<=4)]>>(16*((8-col)&3))) : 0;
-            if constexpr (F::LIMBS==2) {
-                const unsigned a=digit>>8,b=digit&255,base=(col-1)*512;
-                if (!a || !b) return load_weight(tables,17*256+base+(!a ? b : 256+a));
-                return load_weight(tables,256+base+a)*load_weight(tables,512+base+b);
-            } else {
-                return load_weight(tables,17*256+(col-1)*65536+digit);
-            }
+            return factor(col,digit);
         }
         const u128 index=t<live?jolt::lookup_index(bits,t):0;
         const unsigned digits=16/(cols-1), start=(col-1)*digits;
@@ -403,30 +407,87 @@ __device__ void extend(F (&v)[Count], F leading) {
     }
 }
 
-template<class F,bool Low=false>
+// Keep a pair's native lookup indices and flags in registers across all
+// nine factors. Width is the number of original rows in a bound entry.
+template<int Width>
+struct Window {
+    ulonglong2 rows[2*Width];
+    uint64_t flags=0;
+
+    template<class F>
+    __device__ bool load(Source<F> source,uint64_t start) {
+        uint64_t high=0;
+#pragma unroll
+        for (unsigned i=0;i<2*Width;++i) {
+            const uint64_t j=start+i;
+            rows[i]=j<source.live ? reinterpret_cast<const ulonglong2 *>(source.bits)[j] :
+                make_ulonglong2(0,0);
+            if (j<source.live) flags|=uint64_t(source.flags[j])<<(8*i);
+            high|=rows[i].y;
+        }
+        return __all_sync(0xffffffffu,!high);
+    }
+
+    template<unsigned Col,class F>
+    __device__ F get(Source<F> source,unsigned i) const {
+        if constexpr (!Col) return load_weight(source.tables,uint8_t(flags>>(8*i)));
+        else {
+            const uint64_t word=Col<=4 ? rows[i].y : rows[i].x;
+            return source.factor(Col,uint16_t(word>>(16*((8-Col)&3))));
+        }
+    }
+};
+template<> struct Window<0> {};
+
+template<class F,int Width,bool Low=false>
 struct Pair {
     Source<F> source;
     unsigned t,width;
     F r,weight;
     F *bound;
+    const Window<Width> &window;
+
+    template<unsigned Col,unsigned Side>
+    __device__ F endpoint() const {
+        const unsigned row=2*t+Side;
+        if constexpr (!Width) return source.value(row,Col,width,r,bound);
+        else {
+            constexpr unsigned i=Side*Width;
+            F v=window.template get<Col>(source,i);
+            if constexpr (Width==2) v=v+r*(window.template get<Col>(source,i+1)-v);
+            if constexpr (Width==4) {
+                // Sum the odd prefix weights to recover the low-bit bind.
+                const F low=source.src[1]+source.src[3];
+                F b=window.template get<Col>(source,i+2);
+                v=v+low*(window.template get<Col>(source,i+1)-v);
+                b=b+low*(window.template get<Col>(source,i+3)-b);
+                v=v+r*(b-v);
+            }
+            if (bound && uint64_t(row)*Width<source.live)
+                store_weight(bound,uint64_t(row)*9+Col,v);
+            return v;
+        }
+    }
 
     template<int First,int D,int Count>
     __device__ F product(F (&q)[Count]) const {
         F leading;
         if constexpr (D==1) {
             constexpr unsigned col=Low && First!=0 ? First+4 : First;
-            q[0]=source.value(2*t,col,width,r,bound);
-            leading=source.value(2*t+1,col,width,r,bound)-q[0];
+            const F a=endpoint<col,0>(),b=endpoint<col,1>();
+            q[0]=Width ? b : a;
+            leading=b-a;
             if constexpr (First==0) {
                 q[0]=q[0]*weight;
                 leading=leading*weight;
             }
         } else {
-            F left[D],right[D];
+            constexpr int N=Count<D?Count:D;
+            F left[N],right[N];
             const F a=product<First,D/2>(left);
             const F b=product<First+D/2,D-D/2>(right);
 #pragma unroll
-            for (int i=0;i<D;++i) q[i]=left[i]*right[i];
+            for (int i=0;i<N;++i) q[i]=left[i]*right[i];
             leading=a*b;
         }
         if constexpr (D<Count) extend<D>(q,leading);
@@ -435,20 +496,16 @@ struct Pair {
 };
 
 // Without inlining, nvcc 12.8 generates an invalid RoundEq pointer load on SM120.
-template<class F>
+template<int Width,class F>
 __device__ __forceinline__ void cycle9(Source<F> source,unsigned width,F r,F *bound,jolt::RoundEq<F> eq,F *partials) {
     const unsigned t=tid();
+    constexpr int Count=Width?8:9;
+    if constexpr (Width) width=Width;
     const uint64_t start=2ull*width*t;
+    Window<Width> window;
     bool low=false;
-    if constexpr (F::LIMBS==2) {
-        if (!source.dense && width<=4) {
-            uint64_t high=0;
-            for (unsigned j=0;j<2*width && start+j<source.live;++j)
-                high|=source.bits[2*(start+j)+1];
-            low=__all_sync(0xffffffffu,!high);
-        }
-    }
-    F q[9]{},leading{};
+    if constexpr (Width) low=window.load(source,start);
+    F q[Count]{},leading{};
     if (start<source.live) {
         source.cols=9;
         if (low) {
@@ -462,24 +519,36 @@ __device__ __forceinline__ void cycle9(Source<F> source,unsigned width,F r,F *bo
                     if (start+width<source.live) store_weight(bound,uint64_t(2*t+1)*9+col,v);
                 }
             }
-            Pair<F,true> pair{source,t,width,r,eq(t)*load_weight(source.tables,33*256),bound};
+            Pair<F,Width,true> pair{source,t,width,r,eq(t)*load_weight(source.tables,33*256),bound,window};
             pair.template product<0,5>(q);
         } else {
-            Pair<F> pair{source,t,width,r,eq(t),bound};
+            Pair<F,Width> pair{source,t,width,r,eq(t),bound,window};
             leading=pair.template product<0,9>(q);
         }
     }
-    __shared__ F sums[10][4];
+    __shared__ F sums[Count+1][4];
 #pragma unroll
-    for (unsigned j=0;j<10;++j) {
-        const F sum=jolt::warp_sum(j==9?leading:q[j]);
+    for (unsigned j=0;j<=Count;++j) {
+        const F sum=jolt::warp_sum(j==Count?leading:q[j]);
         if (threadIdx.x%32==0) sums[j][threadIdx.x/32]=sum;
     }
     __syncthreads();
-    if (threadIdx.x<10) {
+    if (threadIdx.x<=Count) {
         const F *v=sums[threadIdx.x];
         partials[uint64_t(threadIdx.x)*gridDim.x+blockIdx.x]=(v[0]+v[1])+(v[2]+v[3]);
     }
+}
+
+template<class F>
+__device__ __forceinline__ void dispatch9(Source<F> source,unsigned width,bool compact,F r,F *bound,jolt::RoundEq<F> eq,F *partials) {
+    if constexpr (F::LIMBS==2) {
+        if (compact) {
+            if (width==1) return cycle9<1>(source,width,r,bound,eq,partials);
+            if (width==2) return cycle9<2>(source,width,r,bound,eq,partials);
+            return cycle9<4>(source,width,r,bound,eq,partials);
+        }
+    }
+    cycle9<0>(source,width,r,bound,eq,partials);
 }
 
 template<unsigned N,class F>
@@ -528,13 +597,13 @@ extern "C" __global__ void read_bins__##S(unsigned shift,unsigned c,unsigned lan
 extern "C" __global__ void read_finish__##S(const uint64_t *s,unsigned n,F *out) { read_raf::finish(s,n,out); } \
 extern "C" __global__ void read_flags__##S(const uint8_t *f,unsigned n,const F *e,unsigned l,unsigned t,uint64_t *s) { read_raf::flags(f,n,e,l,t,s); } \
 extern "C" __global__ void read_table__##S(F *v) { read_raf::table(v); } \
-extern "C" __global__ void read_cycle__##S(const uint64_t *b,const uint8_t *f,const F *v,const F *src,unsigned n,unsigned cols,unsigned dense,unsigned width,unsigned store,F r,F *dst,const F *e,unsigned l,unsigned i,unsigned j,F *p) { \
+extern "C" __global__ void read_cycle__##S(const uint64_t *b,const uint8_t *f,const F *v,const F *src,unsigned n,unsigned cols,unsigned dense,unsigned width,unsigned store,unsigned compact,F r,F *dst,const F *e,unsigned l,unsigned i,unsigned j,F *p) { \
     read_raf::Source<F> source{b,f,v,src,n,cols,bool(dense)}; \
     jolt::RoundEq<F> eq{e+i,e+j,l}; \
     if (cols<=5) read_raf::cycle<5>(source,width,r,store?dst:nullptr,eq,p); \
-    else if (cols==9) read_raf::cycle9(source,width,r,store?dst:nullptr,eq,p); \
+    else if (cols==9) read_raf::dispatch9(source,width,compact,r,store?dst:nullptr,eq,p); \
     else read_raf::cycle<17>(source,width,r,store?dst:nullptr,eq,p); \
 } \
-extern "C" __global__ void read_reduce__##S(const F *p,unsigned n,F *out) { jolt::reduce(p,n,out); }
+extern "C" __global__ void read_reduce__##S(const F *p,unsigned n,unsigned chunks,F *out) { jolt::reduce_chunks(p,n,chunks,out); }
 READ_RAF(jolt::Bn254Fr,bn254_fr)
 READ_RAF(jolt::Fp128,fp128)
