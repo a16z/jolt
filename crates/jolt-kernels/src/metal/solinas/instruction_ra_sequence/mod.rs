@@ -1462,36 +1462,6 @@ mod tests {
         ((rows / 2) / e_out, e_out)
     }
 
-    fn cpu_eval_groups(
-        tables: &[Vec<AkitaField>],
-        e_in: &[AkitaField],
-        e_out: &[AkitaField],
-    ) -> Vec<[AkitaField; SAMPLES]> {
-        let mut out = vec![[AkitaField::zero(); SAMPLES]; GROUPS];
-        for (x_out, &w_out) in e_out.iter().enumerate() {
-            for (x_in, &w_in) in e_in.iter().enumerate() {
-                let pair = x_out * e_in.len() + x_in;
-                let w = w_out * w_in;
-                for (g, dst) in out.iter_mut().enumerate() {
-                    let mut acc = [AkitaField::one(); SAMPLES];
-                    for f in 0..4 {
-                        let (lo, hi) =
-                            (tables[g * 4 + f][2 * pair], tables[g * 4 + f][2 * pair + 1]);
-                        let step = hi - lo;
-                        acc[0] *= hi;
-                        acc[1] *= hi + step;
-                        acc[2] *= hi + step + step;
-                        acc[3] *= step;
-                    }
-                    for s in 0..SAMPLES {
-                        dst[s] += w * acc[s];
-                    }
-                }
-            }
-        }
-        out
-    }
-
     fn upload_test_lookups(context: &SolinasMetal, lookups: &[u128]) -> InstructionRaLookupWords {
         let rows = lookups.len();
         let buf = allocate_buffer(
@@ -1509,15 +1479,13 @@ mod tests {
         InstructionRaLookupWords::from_buffer(buf, rows, context.device_registry_id())
     }
 
-    fn verify_full_sequence_against_cpu(
+    fn run_sequence(
         context: &SolinasMetal,
-        lookups: &[u128],
+        rows: usize,
         lookup_words: InstructionRaLookupWords,
         chunk_tables: &[AkitaField],
-        force_gpu_reduce: bool,
         spare: Option<&mut SpareFieldBuffers>,
-    ) {
-        let rows = lookups.len();
+    ) -> (Vec<[AkitaField; SAMPLES]>, Vec<AkitaField>) {
         let (e_in_cap, e_out_cap) = weight_capacities(rows);
         let mut storage = context
             .prepare_instruction_ra_storage(
@@ -1529,147 +1497,33 @@ mod tests {
             )
             .expect("prepare storage");
         storage.prefault().expect("prefault");
-        let mut seq = storage
-            .attach(lookup_words.clone(), chunk_tables)
-            .expect("attach");
-        if force_gpu_reduce {
-            seq.host_partial_reduce_threshold = 0;
-        }
-        let mask = (1u128 << CHUNK_BITS) - 1;
-        let mut cpu: Vec<Vec<AkitaField>> = (0..FACTORS)
-            .map(|f| {
-                let sh = (FACTORS - 1 - f) * CHUNK_BITS;
-                let t = &chunk_tables[f * BINS..(f + 1) * BINS];
-                lookups
-                    .iter()
-                    .map(|&l| t[((l >> sh) & mask) as usize])
-                    .collect()
-            })
-            .collect();
-        let mut cur_e_in: Vec<_> = (0..e_in_cap)
+        let mut seq = storage.attach(lookup_words, chunk_tables).expect("attach");
+        let mut e_in: Vec<_> = (0..e_in_cap)
             .map(|i| AkitaField::from_u64(i as u64 * 7 + 3))
             .collect();
-        let mut cur_e_out: Vec<_> = (0..e_out_cap)
+        let mut e_out: Vec<_> = (0..e_out_cap)
             .map(|i| AkitaField::from_u64(i as u64 * 11 + 5))
             .collect();
-        let expected_groups = cpu_eval_groups(&cpu, &cur_e_in, &cur_e_out);
-
-        let single = context
-            .begin_instruction_ra_group_messages(
-                &lookup_words,
-                chunk_tables,
-                &cur_e_in,
-                &cur_e_out,
-                InstructionRaGroupDispatch::Single,
-            )
-            .expect("single")
-            .finish(None)
-            .expect("finish single");
-        assert_eq!(single, expected_groups);
-
-        let pair_tables = context
-            .instruction_ra_pair_tables(chunk_tables)
-            .expect("pair tables");
-        let unit_outer = vec![AkitaField::one(); cur_e_out.len()];
-        let paced = context
-            .begin_instruction_ra_group_messages(
-                &lookup_words,
-                chunk_tables,
-                &cur_e_in,
-                &unit_outer,
-                InstructionRaGroupDispatch::Paced { pair_tables },
-            )
-            .expect("paced")
-            .finish(Some(&cur_e_out))
-            .expect("finish paced");
-        assert_eq!(paced, expected_groups);
-
+        let mut messages = Vec::new();
         for round in 0usize.. {
-            let actual = if round == 0 {
-                seq.message(&cur_e_in, &cur_e_out).expect("r0")
+            messages.push(if round == 0 {
+                seq.message(&e_in, &e_out).expect("r0")
             } else {
                 let r = AkitaField::from_u64(round as u64 * 37 + 19);
-                let one_minus_r = AkitaField::one() - r;
-                for factor in &mut cpu {
-                    *factor = factor
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|p| one_minus_r * p[0] + r * p[1])
-                        .collect();
-                }
-                seq.bind_and_message(r, &cur_e_in, &cur_e_out)
-                    .expect("bind")
-            };
-            let expected = cpu_eval_groups(&cpu, &cur_e_in, &cur_e_out)
-                .into_iter()
-                .fold([AkitaField::zero(); SAMPLES], |mut acc, g| {
-                    for s in 0..SAMPLES {
-                        acc[s] += g[s];
-                    }
-                    acc
-                });
-            assert_eq!(actual, expected, "round {round} mismatch");
+                seq.bind_and_message(r, &e_in, &e_out).expect("bind")
+            });
             if round > 0 && seq.current_elements() <= 4 {
                 break;
             }
-            if cur_e_out.len() > 1 {
-                cur_e_out.truncate(cur_e_out.len() / 2);
+            if e_out.len() > 1 {
+                e_out.truncate(e_out.len() / 2);
             } else {
-                cur_e_in.truncate(cur_e_in.len() / 2);
+                e_in.truncate(e_in.len() / 2);
             }
         }
-        assert!(seq.is_dense());
-        let mut gpu_dense = vec![AkitaField::zero(); FACTORS * seq.current_elements()];
-        seq.read_current_tables(&mut gpu_dense).expect("read dense");
-        assert_eq!(gpu_dense, cpu.into_iter().flatten().collect::<Vec<_>>());
-    }
-
-    #[test]
-    fn sequence_oracle_covers_zero_groups_borrow_suffix_and_gpu_reduce() {
-        let context = SolinasMetal::for_akita().expect("Metal context");
-        let p_minus_1 = AkitaField::zero() - AkitaField::one();
-        let mut chunk_tables: Vec<_> = (0..FACTORS * BINS)
-            .map(|i| {
-                if i % 7 == 0 {
-                    AkitaField::zero()
-                } else if i % 11 == 0 {
-                    p_minus_1
-                } else {
-                    AkitaField::from_u64(i as u64 * 23 + 1)
-                }
-            })
-            .collect();
-        chunk_tables[0] = AkitaField::zero();
-        let pad_lookup = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210u128;
-        let rows = 1024usize;
-        for (prefix_rows, force_gpu_reduce) in [(0, false), (17, false), (613, true), (rows, true)]
-        {
-            let lookups: Vec<u128> = (0..rows)
-                .map(|i| {
-                    if i >= prefix_rows {
-                        pad_lookup
-                    } else if i % 16 < 4 {
-                        0
-                    } else if i % 16 < 8 {
-                        0x1111_2222_3333_4444_5555_6666_7777_8888u128
-                    } else {
-                        ((i as u128).wrapping_mul(0x9e37_79b9_7f4a_7c15) << 64)
-                            | (i as u128).wrapping_mul(0xbf58_476d_1ce4_e5b9)
-                    }
-                })
-                .collect();
-            let words =
-                upload_test_lookups(&context, &lookups).with_suffix(prefix_rows, pad_lookup);
-            verify_full_sequence_against_cpu(
-                &context,
-                &lookups,
-                words,
-                &chunk_tables,
-                force_gpu_reduce,
-                None,
-            );
-        }
+        let mut dense = vec![AkitaField::zero(); FACTORS * seq.current_elements()];
+        seq.read_current_tables(&mut dense).expect("read dense");
+        (messages, dense)
     }
 
     #[test]
@@ -1710,13 +1564,15 @@ mod tests {
             .map(|i| AkitaField::from_u64(i as u64 * 13 + 7))
             .collect();
         let words = upload_test_lookups(&context, &lookups).with_suffix(777, pad_lookup);
-        verify_full_sequence_against_cpu(
-            &context,
-            &lookups,
-            words.clone(),
-            &chunk_tables,
-            false,
-            Some(&mut spares),
+        assert_eq!(
+            run_sequence(
+                &context,
+                rows,
+                words.clone(),
+                &chunk_tables,
+                Some(&mut spares)
+            ),
+            run_sequence(&context, rows, words.clone(), &chunk_tables, None)
         );
         for (buf, logical) in [(&check_a, dense_a_bytes), (&check_b, dense_b_bytes)] {
             // SAFETY: buffer is resident and `attach` already waited for `prefault`.

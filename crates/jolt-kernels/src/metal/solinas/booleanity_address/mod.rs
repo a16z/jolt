@@ -692,9 +692,15 @@ const _: () = assert!(size_of::<PairedFinalizeParams>() == 8);
 #[expect(clippy::unwrap_used, reason = "tests")]
 mod tests {
     use jolt_field::{Prime128Offset6A23801F as AkitaField, Ring};
+    use jolt_witness::witnesses::FusedInc;
 
     use super::*;
     use crate::metal::solinas::BooleanityRow;
+    use crate::optimized::constant_suffix::ConstantSuffix;
+    use crate::optimized::instruction_read_raf::InstructionCycleRow;
+    use crate::optimized::one_hot_histograms::{
+        pushforwards, pushforwards_beside, FamilySelectors, SharedRows,
+    };
 
     fn family_selectors(lookup: u32, bc: u32, ram: u32) -> Vec<BooleanitySelector> {
         (0..lookup)
@@ -744,42 +750,40 @@ mod tests {
             .collect()
     }
 
-    fn oracle(
-        rows: &[BooleanityRow],
-        selectors: &[BooleanitySelector],
-        e_in: &[AkitaField],
-        e_out: &[AkitaField],
+    fn cycle_row(lookup: u128, pc: usize, ram: Option<u64>) -> InstructionCycleRow {
+        InstructionCycleRow::new(lookup, None, false, pc, ram, FusedInc(0))
+    }
+
+    fn resident(ctx: &SolinasMetal, rows: &[InstructionCycleRow]) -> BooleanityRows {
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                BooleanityRow::new(
+                    row.lookup_index(),
+                    Some(row.bytecode_pc() as u64),
+                    row.remapped_ram_address(),
+                    0,
+                )
+                .unwrap()
+            })
+            .collect();
+        ctx.prepare_booleanity_rows(&rows).unwrap()
+    }
+
+    fn cpu_selectors((lookup, bc, ram): (u32, u32, u32)) -> FamilySelectors {
+        FamilySelectors::new::<AkitaField>((lookup as usize, bc as usize, ram as usize), 4).unwrap()
+    }
+
+    /// The host pushforward that the device kernel replaces, over the same rows.
+    fn cpu_masses(
+        rows: &[InstructionCycleRow],
+        counts: (u32, u32, u32),
+        point: &[AkitaField],
     ) -> Vec<AkitaField> {
-        let mut output = vec![AkitaField::zero(); selectors.len() * 16];
-        for (row_index, row) in rows.iter().copied().enumerate() {
-            let weight = e_out[row_index / e_in.len()] * e_in[row_index % e_in.len()];
-            let w = row.words();
-            for (sel_idx, sel) in selectors.iter().copied().enumerate() {
-                let (hot, keep_zero) = match sel {
-                    BooleanitySelector::Lookup { shift } => (
-                        Some(
-                            ((if shift < 64 { w[0] } else { w[1] } >> (shift & 63)) & 0xf) as usize,
-                        ),
-                        false,
-                    ),
-                    BooleanitySelector::Bytecode { shift } => {
-                        let p1 = w[4] & 0x00ff_ffff_ffff_ffff;
-                        (
-                            (p1 != 0).then(|| (((p1 - 1) >> shift) & 0xf) as usize),
-                            false,
-                        )
-                    }
-                    BooleanitySelector::Ram { shift } => (
-                        (w[2] != 0).then(|| (((w[2] - 1) >> shift) & 0xf) as usize),
-                        true,
-                    ),
-                };
-                if let Some(d) = hot.filter(|&d| d != 0 || keep_zero) {
-                    output[sel_idx * 16 + d] += weight;
-                }
-            }
-        }
-        output
+        let host = ConstantSuffix::new(rows.to_vec(), rows.len());
+        pushforwards(&host, point, &cpu_selectors(counts), 16, true)
+            .unwrap()
+            .concat()
     }
 
     fn prepare_with(
@@ -805,10 +809,32 @@ mod tests {
         .unwrap()
     }
 
+    fn prepare_at(
+        ctx: &SolinasMetal,
+        resident: BooleanityRows,
+        (lookup, bc, ram): (u32, u32, u32),
+        point: &[AkitaField],
+        inner_log2: usize,
+        tile_threads: usize,
+    ) -> BooleanityAddressPushforward {
+        ctx.prepare_booleanity_address_pushforward(
+            resident,
+            &family_selectors(lookup, bc, ram),
+            4,
+            point,
+            BooleanityAddressPushforwardConfig {
+                inner_log2,
+                tile_threads_per_threadgroup: Some(tile_threads),
+                finalize_threads_per_threadgroup: Some(256),
+            },
+        )
+        .unwrap()
+    }
+
     #[test]
     fn paired_kernels_match_cpu_across_shapes_tg_widths_sub_simd_and_multiblock() {
         let ctx = SolinasMetal::for_akita().unwrap();
-        let selectors = family_selectors(32, 5, 7);
+        let counts = (32, 5, 7);
         let test_rows: Vec<_> = (0..(1usize << 15))
             .map(|i| {
                 let (sg, lane) = (i / 32, (i & 31) as u64);
@@ -819,9 +845,9 @@ mod tests {
                     _ => None,
                 };
                 let pc = match sg % 3 {
-                    0 => Some(0x0002_0500 | lane),
-                    1 => (lane % 2 == 0).then_some(0x0000_0300 | lane),
-                    _ => None,
+                    0 => 0x0002_0500 | lane,
+                    1 if lane % 2 == 0 => 0x0000_0300 | lane,
+                    _ => 0,
                 };
                 let lookup = if sg % 5 == 0 {
                     0u128
@@ -834,25 +860,15 @@ mod tests {
                         .wrapping_add(29);
                     (u128::from(hi) << 64) | u128::from(lo)
                 };
-                BooleanityRow::new(lookup, pc, ram, 0).unwrap()
+                cycle_row(lookup, pc as usize, ram)
             })
             .collect();
-        let resident = ctx.prepare_booleanity_rows(&test_rows).unwrap();
-        let (e_in, e_out) = (
-            fields(64, 0x1122_3344_5566_7788),
-            fields(512, 0x99aa_bbcc_ddee_ff01),
-        );
-        let expected = oracle(&test_rows, &selectors, &e_in, &e_out);
+        let resident_rows = resident(&ctx, &test_rows);
+        let point = fields(15, 0x1122_3344_5566_7788);
+        let expected = cpu_masses(&test_rows, counts, &point);
 
         for tile_threads in [64, 512] {
-            let inv = prepare_with(
-                &ctx,
-                resident.clone(),
-                &selectors,
-                &e_in,
-                &e_out,
-                tile_threads,
-            );
+            let inv = prepare_at(&ctx, resident_rows.clone(), counts, &point, 6, tile_threads);
             inv.execute().unwrap();
             assert_eq!(
                 inv.read_masses().unwrap(),
@@ -861,37 +877,56 @@ mod tests {
             );
         }
 
-        let inv = prepare_with(&ctx, resident.clone(), &selectors, &e_in, &e_out, 256);
+        let shared_rows = 259 * 64;
+        let inv = prepare_at(&ctx, resident_rows, counts, &point, 6, 256);
         inv.execute_beside(&BlockClaims::new(259)).unwrap();
-        assert_eq!(
-            inv.read_masses().unwrap(),
-            oracle(&test_rows[..259 * 64], &selectors, &e_in, &e_out[..259])
-        );
+        let host = pushforwards_beside(
+            &ConstantSuffix::new(test_rows.clone(), test_rows.len()),
+            &point,
+            &cpu_selectors(counts),
+            16,
+            true,
+            Some(SharedRows {
+                rows: shared_rows,
+                claim: &|| None::<Range<usize>>,
+            }),
+        )
+        .unwrap();
+        let merged: Vec<_> = inv
+            .read_masses()
+            .unwrap()
+            .into_iter()
+            .zip(host.into_iter().flatten())
+            .map(|(device, host)| device + host)
+            .collect();
+        assert_eq!(merged, expected);
 
-        let sub_res = ctx.prepare_booleanity_rows(&test_rows[..2048]).unwrap();
+        let sub_rows = &test_rows[..2048];
+        let sub_res = resident(&ctx, sub_rows);
+        let sub_point = &point[4..];
         for (bc, ram) in [(1, 1), (4, 5), (5, 7), (8, 8)] {
-            let sel = family_selectors(0, bc, ram);
-            let inv = prepare_with(&ctx, sub_res.clone(), &sel, &e_in, &e_out[..32], 256);
+            let inv = prepare_at(&ctx, sub_res.clone(), (0, bc, ram), sub_point, 6, 256);
             inv.execute().unwrap();
             assert_eq!(
                 inv.read_masses().unwrap(),
-                oracle(&test_rows[..2048], &sel, &e_in, &e_out[..32])
+                cpu_masses(sub_rows, (0, bc, ram), sub_point)
             );
         }
 
-        let tiny_sel = family_selectors(0, 2, 3);
-        let inv = prepare_with(
+        let tiny_rows = &test_rows[..16];
+        let tiny_point = &point[11..];
+        let inv = prepare_at(
             &ctx,
-            ctx.prepare_booleanity_rows(&test_rows[..16]).unwrap(),
-            &tiny_sel,
-            &e_in[..4],
-            &e_out[..4],
+            resident(&ctx, tiny_rows),
+            (0, 2, 3),
+            tiny_point,
+            2,
             256,
         );
         inv.execute().unwrap();
         assert_eq!(
             inv.read_masses().unwrap(),
-            oracle(&test_rows[..16], &tiny_sel, &e_in[..4], &e_out[..4])
+            cpu_masses(tiny_rows, (0, 2, 3), tiny_point)
         );
     }
 
@@ -899,30 +934,32 @@ mod tests {
     fn paired_specialized_kernels_handle_maximal_carry_single_hot_bin() {
         let ctx = SolinasMetal::for_akita().unwrap();
         let near_modulus = AkitaField::from_u128(u128::MAX - 0x6a23_801f);
-        let selectors = family_selectors(32, 5, 7);
+        let counts = (32, 5, 7);
         // Hits c1 = c3 = 65,535 in the packed 16-bit SoA-5 carry word (`e_in = 65,536`).
-        let hot_row = BooleanityRow::new(
+        let hot_row = cycle_row(
             0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10u128,
-            Some(0x0001_0203),
+            0x0001_0203,
             Some(5),
-            0,
-        )
-        .unwrap();
+        );
         let test_rows = vec![hot_row; 1 << 16];
         let (e_in, e_out) = (vec![near_modulus; 1 << 16], vec![near_modulus]);
         let inv = prepare_with(
             &ctx,
-            ctx.prepare_booleanity_rows(&test_rows).unwrap(),
-            &selectors,
+            resident(&ctx, &test_rows),
+            &family_selectors(counts.0, counts.1, counts.2),
             &e_in,
             &e_out,
             256,
         );
         inv.execute().unwrap();
-        assert_eq!(
-            inv.read_masses().unwrap(),
-            oracle(&test_rows, &selectors, &e_in, &e_out)
-        );
+        // Every row is the hot row, so the masses are the row's unit-weight
+        // pushforward scaled by the total weight 2^16 * near_modulus^2.
+        let scale = AkitaField::from_u64(1 << 16) * near_modulus * near_modulus;
+        let expected: Vec<_> = cpu_masses(&[hot_row; 2], counts, &[AkitaField::zero()])
+            .into_iter()
+            .map(|mass| mass * scale)
+            .collect();
+        assert_eq!(inv.read_masses().unwrap(), expected);
     }
 
     #[test]
