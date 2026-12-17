@@ -42,7 +42,7 @@ CUDA kernels for Dory and Akita then merge as small independent PRs. Builds with
 | `DeviceGang`, `GangService` | `jolt-cuda` | one persistent worker thread per device worker; typed request/reply |
 | `jolt_cuda_build::Build` | `jolt-cuda-build` | nvcc to fatbin, architecture list, depfile-based rebuild tracking |
 | `CudaConfig`, `CudaBackend` | `jolt-kernels-cuda` | device set, fallback policy, memory reserve; module loading; slot installation |
-| `DeviceSlot`, `AdmitKernel`, `Decline`, `Policy` | `jolt-kernels` (`__device`) | a device kernel in front of the CPU kernel it replaces: typed decline, CPU fallback or Strict error, recorded on the prepare span; the Metal slots that can decline use it too |
+| `DeviceSlot`, `AdmitKernel`, `Decline`, `Policy` | `jolt-kernels` (`__device`) | a device kernel in front of the CPU kernel it replaces: typed decline, CPU fallback or Strict error, recorded on the prepare span; the Metal slots that decline a whole member with a typed reason use it too |
 | `DeviceKernel`, `Planned` | `jolt-kernels-cuda` | plan, then admit or decline against free device memory before device work |
 | `ResidentTrace` | `jolt-kernels-cuda` | trace rows uploaded once per proof, sharded per worker, held in `ProofSession` |
 | Scanner seams (e.g. `RegistersScanner`) | `jolt-kernels` (ungated), exported through `jolt_kernels::__device` | a CPU kernel's T-sized passes behind a trait, served by a CPU scanner in every build and by a device scanner from `jolt-kernels-cuda` |
