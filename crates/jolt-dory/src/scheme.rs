@@ -126,6 +126,8 @@ impl<C: DoryCurve> VerifierCommitmentScheme for DorySchemeOf<C> {
     type VerifierSetup = DoryVerifierSetupOf<C>;
     type VerificationContext<'a> = ();
 
+    const INSTANCE_TAG: &'static [u8] = C::INSTANCE_TAG;
+
     #[tracing::instrument(skip_all, name = "DoryScheme::verify")]
     fn verify(
         commitment: &Self::Output,
