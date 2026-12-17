@@ -94,6 +94,12 @@ resident rows. Instruction and bytecode padding select address zero. RAM
 padding contributes no address. The host combines the per-worker histograms
 and runs the optimized address rounds.
 
+For scheduled advice and committed program reductions in stages 6b and
+7, the optimized kernels arrange the value and equality columns in opening
+order. The first CUDA worker binds the columns and reduces the samples
+at zero and two. The host handles inactive rounds and passes the reduced
+columns between stages. These slots need no trace upload.
+
 The first admitted slot that needs trace rows uploads them once per
 proof. Each CUDA worker can reuse two 4 MiB pinned buffers across proofs.
 The worker overwrites the bytes it will send before each transfer. The

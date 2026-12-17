@@ -556,6 +556,8 @@ mod matrix {
         use std::fmt::Debug;
         use std::sync::{Arc, Mutex};
 
+        #[cfg(all(feature = "akita", feature = "field-inline"))]
+        use jolt_akita::AkitaChunkProfile;
         #[cfg(feature = "akita")]
         use jolt_akita::{AkitaField as Scalar, AkitaScheme as Scheme};
         #[cfg(not(feature = "akita"))]
@@ -618,7 +620,9 @@ mod matrix {
                 #[cfg(feature = "field-inline")]
                 {
                     #[cfg(feature = "akita")]
-                    let proof = mode::prove_with_backend(case, backend).proof;
+                    let proof =
+                        mode::prove_with_backend(case, backend, Some(AkitaChunkProfile::new(1, 0)))
+                            .proof;
                     #[cfg(not(feature = "akita"))]
                     let proof = mode::prove_with_backend(case, backend);
                     postcard::to_stdvec(&proof).expect("encode field-inline proof")
@@ -747,6 +751,25 @@ mod matrix {
                     let kernel = expected.get_mut(&(span, "kernel")).expect("CPU kernel");
                     assert!(kernel.contains(previous), "{span} served by {kernel}");
                     *kernel = device;
+                }
+                // An address phase exists only when the cycle phase leaves variables unbound.
+                for span in [
+                    "TrustedAdviceCyclePhase::prepare",
+                    "UntrustedAdviceCyclePhase::prepare",
+                    "BytecodeReductionCyclePhase::prepare",
+                    "ProgramImageReductionCyclePhase::prepare",
+                    "TrustedAdviceAddressPhase::prepare",
+                    "UntrustedAdviceAddressPhase::prepare",
+                    "BytecodeReductionAddressPhase::prepare",
+                    "ProgramImageReductionAddressPhase::prepare",
+                ] {
+                    if let Some(kernel) = expected.get_mut(&(span, "kernel")) {
+                        assert!(
+                            kernel.starts_with("jolt_kernels::precommitted_reduction::"),
+                            "{span} served by {kernel}"
+                        );
+                        *kernel = format!("jolt_kernels::precommitted_reduction::device::DeviceReduction<{scalar}, {kernel}, jolt_kernels_cuda::precommitted::CudaPrecommitted>");
+                    }
                 }
                 for (span, tail) in [
                     ("RamValCheck::prepare", "RamValCheckKernel"),
@@ -1171,7 +1194,7 @@ mod matrix {
     mod mode {
         use super::{Field, StreamingFamilies};
         #[cfg(feature = "akita")]
-        use jolt_akita::AkitaScheme;
+        use jolt_akita::{AkitaChunkProfile, AkitaScheme};
         #[cfg(not(feature = "akita"))]
         use jolt_dory::DoryScheme;
         use jolt_prover::JoltBackend;
@@ -1231,8 +1254,9 @@ mod matrix {
         pub(super) fn prove_with_backend(
             case: &GuestCase,
             backend: JoltBackend<Field, AkitaScheme>,
+            committed_profile: Option<AkitaChunkProfile>,
         ) -> ProveOutput {
-            let (output, ()) = akita::prove(case, None, backend, |_, _, _| ());
+            let (output, ()) = akita::prove(case, committed_profile, backend, |_, _, _| ());
             output
                 .verify(&output.public_io, &output.proof)
                 .expect("field-inline Akita proof must verify");
@@ -1247,8 +1271,11 @@ mod matrix {
             case: &GuestCase,
             families: StreamingFamilies,
         ) -> usize {
-            let output =
-                prove_with_backend(case, JoltBackend::optimized().with_streaming(families));
+            let output = prove_with_backend(
+                case,
+                JoltBackend::optimized().with_streaming(families),
+                None,
+            );
             if families != StreamingFamilies::default() {
                 let (eager, ()) = akita::prove(case, None, JoltBackend::optimized(), |_, _, _| ());
                 assert_eq!(
