@@ -8,14 +8,23 @@ __device__ void partial(F value, unsigned column, F *out) {
     if (threadIdx.x == 0) out[uint64_t(column) * gridDim.x + blockIdx.x] = sum;
 }
 
-template<class F>
-__device__ void reduce(const F *partials, unsigned blocks, F *out) {
+template <class F>
+__device__ void reduce_chunks(const F *partials, unsigned blocks, unsigned chunks, F *out) {
+    const unsigned term = blockIdx.x / chunks;
+    const unsigned chunk = blockIdx.x % chunks;
     F sum{};
-    for (uint64_t i = threadIdx.x; i < blocks; i += blockDim.x)
-        sum = sum + partials[uint64_t(blockIdx.x)*blocks+i];
+    for (uint64_t i = uint64_t(chunk) * blockDim.x + threadIdx.x; i < blocks;
+         i += uint64_t(chunks) * blockDim.x)
+        sum = sum + partials[uint64_t(term) * blocks + i];
     sum = jolt::block_sum(sum);
     if (threadIdx.x == 0) out[blockIdx.x] = sum;
 }
+
+template<class F>
+__device__ void reduce(const F *partials, unsigned blocks, F *out) {
+    reduce_chunks(partials, blocks, 1, out);
+}
+
 template<class F>
 struct RoundEq {
     const F *inner, *outer;

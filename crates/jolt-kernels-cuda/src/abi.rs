@@ -100,18 +100,19 @@ kernels! {
     pub struct InputKernels<F: CudaField> {
         /// Cover pairs with full warps. rows has live complete rows, shift is
         /// the row's instruction flag offset. log_width is below 32 and
-        /// 2^log_width divides pairs. eq has 2^log_width inner values
-        /// and pairs/2^log_width outer values at the supplied offsets.
-        /// partials has three entries per block.
-        fn input_native(rows: DevicePtr<u8>, live: u64, shift: u32, pairs: u32, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, gamma: F, partials: DevicePtrMut<F>);
+        /// eq has 2^log_width inner values and ceil(pairs/2^log_width)
+        /// outer values at the supplied offsets. Write two partials per
+        /// block, three if need_one. All outputs are distinct from inputs.
+        fn input_native(rows: DevicePtr<u8>, live: u64, shift: u32, pairs: u32, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, gamma: F, need_one: u32, partials: DevicePtrMut<F>);
         /// As input_native, binding pairs of windows of width >= 2. Supply
         /// width weights for width > 2. If store, write ten columns of 2*pairs entries.
-        fn input_first(rows: DevicePtr<u8>, live: u64, shift: u32, pairs: u32, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, gamma: F, bind: F, weights: DevicePtr<F>, width: u32, store: u32, out: DevicePtrMut<F>, partials: DevicePtrMut<F>);
-        /// As input_first, reading ten input columns of 4 * pairs entries
-        /// each instead of rows.
-        fn input_bind(data: DevicePtr<F>, pairs: u32, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, gamma: F, bind: F, out: DevicePtrMut<F>, partials: DevicePtrMut<F>);
-        /// Three blocks of full warps reduce three rows of blocks partials.
-        fn input_reduce(partials: DevicePtr<F>, blocks: u32, out: DevicePtrMut<F>);
+        fn input_first(rows: DevicePtr<u8>, live: u64, shift: u32, pairs: u32, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, gamma: F, bind: F, weights: DevicePtr<F>, width: u32, store: u32, need_one: u32, out: DevicePtrMut<F>, partials: DevicePtrMut<F>);
+        /// As input_first with store, reading ten columns of 2 * source_pairs
+        /// entries each. Cover ceil(source_pairs/2) output pairs.
+        fn input_bind(data: DevicePtr<F>, source_pairs: u32, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, gamma: F, bind: F, need_one: u32, out: DevicePtrMut<F>, partials: DevicePtrMut<F>);
+        /// For each row of blocks partials, launch chunks > 0 whole-warp
+        /// blocks and write chunks partial sums into a distinct buffer.
+        fn input_reduce(partials: DevicePtr<F>, blocks: u32, chunks: u32, out: DevicePtrMut<F>);
     }
 }
 

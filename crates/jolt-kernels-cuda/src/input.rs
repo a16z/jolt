@@ -19,8 +19,8 @@ use crate::claim_reduction::Reduction;
 use crate::prefix::dimension;
 use crate::resident::{ResidentTrace, Runtime};
 use crate::rounds::{
-    combine, dense_rows, download, round_error, BindPrefix, Buffer, RoundPlan, RoundScratch,
-    HOST_PAIRS, TERMS, THREADS,
+    combine, download, reduction_chunks, round_error, BindPrefix, Buffer, RoundPlan, RoundScratch,
+    HOST_PAIRS, REDUCE_THREADS, TERMS, THREADS,
 };
 use crate::shift::Shift;
 use crate::slot::{Decline, DeviceKernel, Kernel, Plan, PlanContext};
@@ -29,8 +29,25 @@ use crate::Scalar;
 const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/input.fatbin"));
 const COLUMNS: usize = 10;
 
-fn dense_limit() -> usize {
-    dense_rows(COLUMNS, 8 << 30)
+// Ten columns plus the half-size bind target occupy 3.75 GiB in Fp128
+// and 7.5 GiB in BN254. A 2^28 shard fills on its fourth bind.
+const DENSE_ROWS: usize = 1 << 24;
+
+struct Capacity {
+    data: usize,
+    spare: usize,
+}
+
+impl Capacity {
+    fn new(local: usize, live: usize) -> Self {
+        let width = local / (local / 2).min(DENSE_ROWS);
+        // Empty shards still return a zero pair. All ten projections vanish on padding.
+        let pairs = live.div_ceil(2 * width).max(1);
+        Self {
+            data: COLUMNS * 2 * pairs,
+            spare: (COLUMNS * 2 * pairs.div_ceil(2)).max(width),
+        }
+    }
 }
 
 pub(crate) struct Input;
@@ -59,8 +76,6 @@ impl DeviceKernel<Relation> for Input {
                 "instruction input grid does not fit",
             ));
         }
-        let rows = (local / 2).min(dense_limit());
-        let tables = COLUMNS * (rows + rows / 2);
         let reduction = RoundScratch::fields(log_t, cx.workers);
         // Stage 3 serializes scans, but both input buffers survive between
         // rounds. At each fold the preceding round had one pair per high index.
@@ -69,8 +84,13 @@ impl DeviceKernel<Relation> for Input {
             .fold_plan(log_t)
             .fields(&cx, HOST_PAIRS);
         let folds = shift.max(registers);
-        let fields = tables + reduction + folds;
-        cx.trace(fields * size_of::<<Scalar as AbiType>::Device>())
+        let physical = cx.rows.physical_cycles();
+        cx.trace_with(|worker| {
+            let live = physical.saturating_sub(worker * local).min(local);
+            let capacity = Capacity::new(local, live);
+            (capacity.data + capacity.spare + reduction + folds)
+                * size_of::<<Scalar as AbiType>::Device>()
+        })
     }
 
     fn prepare(
@@ -101,6 +121,7 @@ pub(crate) struct InputRequest {
     pass: Pass,
     gamma: Scalar,
     pairs: usize,
+    need_one: bool,
 }
 
 impl InstructionInputScanner<Scalar> for CudaInputScanner {
@@ -119,7 +140,18 @@ impl InstructionInputScanner<Scalar> for CudaInputScanner {
             });
         }
         let pairs = inner.len() * outer.len() / workers;
-        let request = |pass| InputRequest { pass, gamma, pairs };
+        let round = gruen
+            .round()
+            .ok_or(SumcheckKernelError::InvariantViolation {
+                reason: "instruction input exhausted its equality point",
+            })?;
+        let need_one = round.linear_evals().1.is_zero();
+        let request = |pass| InputRequest {
+            pass,
+            gamma,
+            pairs,
+            need_one,
+        };
         let mut shards = if let Some(&r) = challenges.last() {
             self.0.input((0..workers).map(|_| request(Pass::Bind(r))))
         } else {
@@ -131,14 +163,21 @@ impl InstructionInputScanner<Scalar> for CudaInputScanner {
         let dense = if pairs <= HOST_PAIRS {
             let mut columns = std::array::from_fn(|_| Vec::with_capacity(2 * pairs * workers));
             for shard in &mut shards {
-                if shard.len() != TERMS + COLUMNS * 2 * pairs {
+                let rows = shard.len().saturating_sub(TERMS) / COLUMNS;
+                if rows == 0
+                    || !rows.is_multiple_of(2)
+                    || rows > 2 * pairs
+                    || shard.len() != TERMS + COLUMNS * rows
+                {
                     return Err(SumcheckKernelError::InvariantViolation {
                         reason: "wrong instruction input table length",
                     });
                 }
                 let (_, tables) = shard.split_at(TERMS);
-                for (column, values) in columns.iter_mut().zip(tables.chunks_exact(2 * pairs)) {
+                for (column, values) in columns.iter_mut().zip(tables.chunks_exact(rows)) {
+                    let end = column.len() + 2 * pairs;
                     column.extend_from_slice(values);
+                    column.resize(end, Scalar::zero());
                 }
                 shard.truncate(TERMS);
             }
@@ -162,6 +201,7 @@ pub(crate) struct InputWorker {
 struct Tables {
     scratch: RoundScratch,
     prefix: Option<BindPrefix>,
+    active: u32,
     data: Buffer,
     spare: Buffer,
 }
@@ -189,22 +229,36 @@ impl InputWorker {
         rows: &DeviceBuffer<u8>,
         request: InputRequest,
     ) -> Result<Vec<Scalar>, CudaError> {
-        let InputRequest { pass, gamma, pairs } = request;
+        let InputRequest {
+            pass,
+            gamma,
+            pairs,
+            need_one,
+        } = request;
         let stream = context.stream(Lane::Compute);
-        let live = (rows.len() / size_of::<JoltTraceRow>()) as u64;
-        let n = dimension(pairs)?;
-        let blocks = n.div_ceil(THREADS);
-        let grid = Grid::new(blocks, THREADS);
+        let live = rows.len() / size_of::<JoltTraceRow>();
         let bind = match pass {
             Pass::Native(plan) => {
-                let scratch = RoundScratch::new(stream, plan, pairs)?;
+                let active = live.div_ceil(2).max(1);
+                if active > pairs {
+                    return Err(CudaError::Contract {
+                        operation: "instruction input physical pairs",
+                        violation: Violation::LengthMismatch {
+                            from: active,
+                            to: pairs,
+                        },
+                    });
+                }
+                let scratch = RoundScratch::with_entries(stream, plan, pairs, active)?;
+                let capacity = Capacity::new(2 * pairs, live);
                 let _ = self.tables.insert(
                     id,
                     Tables {
                         scratch,
                         prefix: Some(BindPrefix::default()),
-                        data: Buffer::alloc(stream, COLUMNS * pairs.min(dense_limit()))?,
-                        spare: Buffer::alloc(stream, COLUMNS * pairs.min(dense_limit()) / 2)?,
+                        active: dimension(active)?,
+                        data: Buffer::alloc(stream, capacity.data)?,
+                        spare: Buffer::alloc(stream, capacity.spare)?,
                     },
                 );
                 None
@@ -217,6 +271,14 @@ impl InputWorker {
         })?;
         let scratch = &mut tables.scratch;
         let eq = scratch.next(pairs, bind.is_some())?;
+        let live = live as u64;
+        let source_pairs = tables.active;
+        if bind.is_some() {
+            tables.active = source_pairs.div_ceil(2);
+        }
+        let n = tables.active;
+        let blocks = n.div_ceil(THREADS);
+        let grid = Grid::new(blocks, THREADS);
         match (bind, &mut tables.prefix) {
             (None, _) => {
                 // SAFETY: live bounds all row reads, including a padded odd row.
@@ -233,13 +295,14 @@ impl InputWorker {
                         eq.inner,
                         eq.outer,
                         gamma,
+                        u32::from(need_one),
                         &mut scratch.partials,
                     )?;
                 }
             }
             (Some(bind), Some(prefix)) => {
                 let width = prefix.advance(stream, &mut tables.spare, bind)?;
-                let store = 2 * pairs <= dense_limit();
+                let store = 2 * pairs <= DENSE_ROWS;
                 // SAFETY: live bounds the original rows. Only a window wider
                 // than two reads the weights just copied into spare.
                 unsafe {
@@ -259,6 +322,7 @@ impl InputWorker {
                         &tables.spare,
                         width,
                         u32::from(store),
+                        u32::from(need_one),
                         &mut tables.data,
                         &mut scratch.partials,
                     )?;
@@ -268,20 +332,21 @@ impl InputWorker {
                 }
             }
             (Some(bind), None) => {
-                // SAFETY: The prior round wrote 4*pairs rows. The spare
-                // buffer fits half that many, and never aliases the source.
+                // SAFETY: Each source column has 2 * source_pairs rows.
+                // Capacity rounds the next pair count up for an odd source.
                 unsafe {
                     self.kernels.input_bind.launch(
                         stream,
                         grid,
                         &tables.data,
-                        n,
+                        source_pairs,
                         &scratch.weights,
                         eq.log_width,
                         eq.inner,
                         eq.outer,
                         gamma,
                         bind,
+                        u32::from(need_one),
                         &mut tables.spare,
                         &mut scratch.partials,
                     )?;
@@ -289,23 +354,52 @@ impl InputWorker {
                 std::mem::swap(&mut tables.data, &mut tables.spare);
             }
         }
-        // SAFETY: one full-warp block per term, each reading blocks partials.
-        unsafe {
-            self.kernels.input_reduce.launch(
-                stream,
-                Grid::new(TERMS as u32, THREADS),
-                &scratch.partials,
-                blocks,
-                &mut scratch.out,
-            )?;
-        }
-        let mut values = download(stream, &scratch.out, TERMS)?;
+        let terms = if need_one { TERMS as u32 } else { 2 };
+        let reduce = |src: &Buffer, count, chunks, dst: &mut Buffer| {
+            let needed = (terms * chunks) as usize;
+            if dst.len() < needed {
+                return Err(CudaError::Contract {
+                    operation: "instruction input reduction",
+                    violation: Violation::LengthMismatch {
+                        from: dst.len(),
+                        to: needed,
+                    },
+                });
+            }
+            // SAFETY: Each initialized row of count partials is covered by
+            // chunks whole-warp blocks writing one sum apiece.
+            unsafe {
+                self.kernels.input_reduce.launch(
+                    stream,
+                    Grid::new(terms * chunks, REDUCE_THREADS),
+                    src,
+                    count,
+                    chunks,
+                    dst,
+                )
+            }
+        };
+        let chunks = reduction_chunks(blocks);
+        let mut values = if blocks == 1 {
+            download(stream, &scratch.partials, terms as usize)?
+        } else {
+            if chunks > 1 {
+                // Only data survives the bind. Any weights in spare were
+                // consumed earlier on this stream.
+                reduce(&scratch.partials, blocks, chunks, &mut tables.spare)?;
+                reduce(&tables.spare, chunks, 1, &mut scratch.out)?;
+            } else {
+                reduce(&scratch.partials, blocks, 1, &mut scratch.out)?;
+            }
+            download(stream, &scratch.out, terms as usize)?
+        };
+        values.resize(TERMS, Scalar::zero());
         if pairs <= HOST_PAIRS {
             let tables = self.tables.remove(&id).ok_or(CudaError::Contract {
                 operation: "instruction input gather",
                 violation: Violation::MissingAllocation,
             })?;
-            values.extend(download(stream, &tables.data, COLUMNS * 2 * pairs)?);
+            values.extend(download(stream, &tables.data, COLUMNS * 2 * n as usize)?);
         }
         Ok(values)
     }

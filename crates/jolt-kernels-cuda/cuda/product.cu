@@ -124,8 +124,14 @@ __device__ void fold(const uint8_t *bytes, uint64_t live, bool next_noop,
         if (successor(rows, live, next_noop, t)) flags.values[3] = flags.values[3] + w;
         if (circuit & virtual_flag) flags.values[4] = flags.values[4] + w;
     }
-    sums.reduce(radix).template write_block_sum<10>(out);
-    flags.template write_block_sum<10>(out + 5);
+    const auto instruction = sums.reduce(radix);
+    jolt::Columns<F, 10> columns;
+#pragma unroll
+    for (unsigned i = 0; i < 5; ++i) {
+        columns.values[i] = instruction.values[i];
+        columns.values[i + 5] = flags.values[i];
+    }
+    columns.write_block_sum(out);
 }
 }
 

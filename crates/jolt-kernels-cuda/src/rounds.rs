@@ -61,6 +61,11 @@ impl BindPrefix {
 
 pub(crate) const THREADS: u32 = 128;
 pub(crate) const TERMS: usize = 3;
+pub(crate) const REDUCE_THREADS: u32 = 256;
+
+pub(crate) fn reduction_chunks(blocks: u32) -> u32 {
+    blocks.div_ceil(4 * REDUCE_THREADS)
+}
 
 pub(crate) struct Level {
     pairs: usize,

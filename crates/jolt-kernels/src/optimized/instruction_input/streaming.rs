@@ -104,8 +104,9 @@ impl<F: JoltField> PrepareKernel<F, InstructionInput<F>> for StreamingInstructio
 
 #[doc(hidden)]
 pub trait InstructionInputScanner<F: JoltField>: Send + MaybeAllocative + 'static {
-    /// Return the constant and leading coefficients of the weighted quadratic
-    /// and its value at one. At crossover also return the current columns.
+    /// Return the constant and leading coefficients of the weighted quadratic.
+    /// Its value at one is required only when the linear equality factor
+    /// vanishes there. At crossover also return the current columns.
     fn scan(
         &self,
         challenges: &[F],
