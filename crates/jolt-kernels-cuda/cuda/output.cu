@@ -1,34 +1,54 @@
 #include "output.cuh"
-#include "jolt/rounds.cuh"
+#include <jolt/warp.cuh>
 
 namespace output {
 template<class F>
-__device__ void tables(const F *values, unsigned addresses, unsigned mask_start,
-                       unsigned mask_end, const F *io, unsigned io_start,
-                       unsigned io_len, F *out) {
-    const uint64_t t = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (t >= addresses) return;
-    const F word = t >= io_start && t - io_start < io_len ? io[t - io_start] : F{};
-    out[2*t] = t >= mask_start && t < mask_end ? F::from_u64(1) : F{};
-    out[2*t+1] = values[t] - word;
+__device__ void project(const F *values, unsigned height, unsigned first, unsigned begin,
+                        unsigned end, unsigned past, const F *inputs, unsigned io_start,
+                        unsigned io_len, F *image, F *out) {
+    const unsigned low = blockIdx.x, width = gridDim.x;
+    F sum{};
+    for (unsigned h = threadIdx.x; h < height; h += blockDim.x) {
+        const unsigned t = h * width + low;
+        const F word = values[t];
+        // RAM read/write may release its image before the low challenges arrive.
+        image[t] = word;
+        if (h < first || h >= past) continue;
+        const F io = t >= io_start && t - io_start < io_len ? inputs[height + t - io_start] : F{};
+        const F term = inputs[h] * (word - io);
+        if (h < begin) out[low] = term;
+        else if (h >= end) out[2 * width + low] = term;
+        else sum = sum + term;
+    }
+    sum = jolt::block_sum(sum);
+    if (threadIdx.x == 0) {
+        if (first == begin) out[low] = F{};
+        out[width + low] = sum;
+        if (end == past) out[2 * width + low] = F{};
+    }
+}
+
+template<class F>
+__device__ void fold(const F *image, unsigned width, F *scratch) {
+    F sum{};
+    for (unsigned low = threadIdx.x; low < width; low += blockDim.x)
+        sum = sum + image[blockIdx.x * width + low] * scratch[gridDim.x + low];
+    sum = jolt::block_sum(sum);
+    if (threadIdx.x == 0) scratch[blockIdx.x] = sum;
 }
 }
 
-#define OUTPUT(F, suffix)                                                               \
-extern "C" __global__ void output_tables__##suffix(                                      \
-    const F *values, uint32_t addresses, uint32_t mask_start, uint32_t mask_end,         \
-    const F *io, uint32_t io_start, uint32_t io_len, F *out) {                           \
-    output::tables(values, addresses, mask_start, mask_end, io, io_start, io_len, out);  \
-}                                                                                        \
-extern "C" __global__ void output_round__##suffix(                                       \
-    const F *tables, uint32_t pairs, uint32_t bind, F challenge, F *bound,               \
-    const F *eq, uint32_t log_width, uint32_t inner, uint32_t outer, F *out) {            \
-    jolt::round(tables, pairs, bind, challenge, bound,                                   \
-                jolt::RoundEq<F>{eq + inner, eq + outer, log_width}, out);                \
-}                                                                                        \
-extern "C" __global__ void output_reduce__##suffix(                                      \
-    const F *partials, uint32_t blocks, F *out) {                                         \
-    jolt::reduce(partials, blocks, out);                                                  \
+#define OUTPUT(F, suffix)                                                              \
+extern "C" __global__ void output_project__##suffix(                                    \
+    const F *values, uint32_t height, uint32_t first, uint32_t begin, uint32_t end,     \
+    uint32_t past, const F *inputs, uint32_t io_start, uint32_t io_len,                  \
+    F *image, F *out) {                                                                 \
+    output::project(values, height, first, begin, end, past, inputs, io_start, io_len,   \
+                    image, out);                                                         \
+}                                                                                       \
+extern "C" __global__ void output_fold__##suffix(                                       \
+    const F *image, uint32_t width, F *scratch) {                                        \
+    output::fold(image, width, scratch);                                                 \
 }
 
 OUTPUT(jolt::Bn254Fr, bn254_fr)
