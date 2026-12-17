@@ -17,6 +17,10 @@ struct Backend(Keccak);
 
 #[cfg(not(target_arch = "riscv64"))]
 impl Calls for Backend {
+    fn permute(&mut self, state: &mut [u64; 25]) {
+        self.0.with_f1600(|permute| permute(state));
+    }
+
     fn absorb_rate(&mut self, state: &mut [u64; 25], block: &[u64; 17]) {
         for (lane, word) in state.iter_mut().zip(block) {
             *lane ^= word;

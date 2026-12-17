@@ -88,6 +88,36 @@ fn assert_matches_reference<D: Digest>(
     }
 }
 
+#[derive(Default)]
+struct CountingCalls {
+    inner: SoftwareCalls,
+    permutes: usize,
+    absorbs: usize,
+}
+
+impl Calls for CountingCalls {
+    fn permute(&mut self, state: &mut [u64; 25]) {
+        self.permutes += 1;
+        self.inner.0.with_f1600(|permute| permute(state));
+    }
+
+    fn absorb_rate(&mut self, state: &mut [u64; 25], block: &[u64; 17]) {
+        self.absorbs += 1;
+        self.inner.absorb_rate(state, block);
+    }
+
+    fn sha3_node(&mut self, left: &[u64; 4], right: &[u64; 4]) -> [u64; 4] {
+        self.inner.sha3_node(left, right)
+    }
+
+    fn keccak_node(&mut self, left: &[u64; 4], right: &[u64; 4]) -> [u64; 4] {
+        self.inner.keccak_node(left, right)
+    }
+}
+
+#[repr(align(8))]
+struct AlignedBuffer([u8; 3 * RATE_BYTES + 16]);
+
 #[test]
 fn sha3_256_matches_reference_at_every_length() {
     assert_matches_reference::<Sha3_256>(Hasher::sha3_256, hash::sha3_256, hash::sha3_256_words);
@@ -99,6 +129,81 @@ fn keccak256_matches_reference_at_every_length() {
         Hasher::keccak256,
         hash::keccak256,
         hash::keccak256_words,
+    );
+}
+
+#[test]
+fn matches_reference_at_every_alignment_offset() {
+    let mut raw = AlignedBuffer([0; 3 * RATE_BYTES + 16]);
+    for (i, byte) in raw.0.iter_mut().enumerate() {
+        *byte = (37 * i + i / 7) as u8;
+    }
+
+    for offset in 0..8 {
+        for len in 0..=(2 * RATE_BYTES + 9) {
+            let message = &raw.0[offset..offset + len];
+            let expected_keccak = Keccak256::digest(message);
+            let expected_sha3 = Sha3_256::digest(message);
+
+            let mut default_calls = SoftwareCalls::default();
+            let mut counting_calls = CountingCalls::default();
+            assert_eq!(
+                digest_bytes(hash::keccak256(&mut default_calls, message)).as_slice(),
+                expected_keccak.as_slice(),
+                "default permute fallback keccak256 offset={offset} len={len}"
+            );
+            assert_eq!(
+                digest_bytes(hash::keccak256(&mut counting_calls, message)).as_slice(),
+                expected_keccak.as_slice(),
+                "overridden permute keccak256 offset={offset} len={len}"
+            );
+            assert_eq!(
+                digest_bytes(hash::sha3_256(&mut counting_calls, message)).as_slice(),
+                expected_sha3.as_slice(),
+                "overridden permute sha3_256 offset={offset} len={len}"
+            );
+
+            let mut stream = Hasher::keccak256(CountingCalls::default());
+            let mid = len / 2;
+            stream.update(&message[..mid]);
+            stream.update(&message[mid..]);
+            assert_eq!(
+                digest_bytes(stream.finalize()).as_slice(),
+                expected_keccak.as_slice(),
+                "streaming offset={offset} len={len}"
+            );
+        }
+    }
+}
+
+#[test]
+fn counting_calls_uses_permute_and_aligned_absorb_rate() {
+    let mut raw = AlignedBuffer([0x5a; 3 * RATE_BYTES + 16]);
+    let mut single = CountingCalls::default();
+    let _ = hash::keccak256(&mut single, &raw.0[..32]);
+    assert_eq!((single.permutes, single.absorbs), (1, 0));
+
+    let mut aligned_two_block = CountingCalls::default();
+    let mut h = Hasher::keccak256(&mut aligned_two_block);
+    h.update(&raw.0[..RATE_BYTES]);
+    let _ = h.finalize();
+    #[cfg(target_endian = "little")]
+    assert_eq!(
+        (aligned_two_block.absorbs, aligned_two_block.permutes),
+        (1, 1)
+    );
+    #[cfg(not(target_endian = "little"))]
+    assert_eq!(
+        (aligned_two_block.absorbs, aligned_two_block.permutes),
+        (0, 2)
+    );
+
+    raw.0[1] = 0x33;
+    let mut unaligned_two_block = CountingCalls::default();
+    let _ = hash::keccak256(&mut unaligned_two_block, &raw.0[1..1 + RATE_BYTES]);
+    assert_eq!(
+        (unaligned_two_block.absorbs, unaligned_two_block.permutes),
+        (0, 2)
     );
 }
 
