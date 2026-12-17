@@ -826,7 +826,7 @@ impl MetalDigitMatVec {
             return Ok(None);
         };
         let primes = self.primes.len();
-        if task_descs.is_empty() || primes == 0 || width == 0 || width > self.num_rings {
+        if width > self.num_rings {
             return Ok(None);
         }
         let (Ok(pass1_pipe), Ok(pass2_pipe)) = (
@@ -844,9 +844,6 @@ impl MetalDigitMatVec {
         let Some((tiles, max_tile_cols)) = pack_d128_tiles(width, task_descs) else {
             return Ok(None);
         };
-        if max_tile_cols == 0 {
-            return Ok(Some(vec![0u32; out_len]));
-        }
         let min_segs = max_tile_cols.div_ceil(D128_MAX_SEG_COLS).max(1);
         let num_segs = max_tile_cols.div_ceil(D128_TARGET_SEG_COLS).max(min_segs);
         let seg_cols = max_tile_cols.div_ceil(num_segs).max(1);
@@ -901,8 +898,15 @@ impl MetalDigitMatVec {
         let d128_params = [nr, np, w, nt, ntiles, ns, sc, 0];
         let pass2_params = [nr, np, 1, w, nt, ns, sc, mc, 0];
         #[expect(unsafe_code, reason = "bounds checked above")]
-        // SAFETY: every tile's `mat_col_start + col_len <= width <= num_rings`,
-        // `seg_out_len = num_tasks * primes * num_segs * 128`, `seg_cols <= 1024`.
+        // SAFETY: (1) `width <= num_rings` (checked above) and `pack_d128_tiles` keeps every
+        // task's `mat_col_start + col_len <= width`, so matrix reads stay inside `num_rings`
+        // columns. (2) `dispatch_tasks` takes this path only with `packed == None`, which only
+        // `product_copied` passes: `digits` then holds at least `sum(col_len) * 128` bytes and
+        // each task's `digit_start` is its prefix column count times 128, so the reads at
+        // `digit_start + col * 128 + g + {0, 32, 64, 96}` (`col < col_len`, `g < 32`) stay in
+        // bounds. (3) `run_two_pass` binds a lane whose `desc`, `seg_out` and `out` hold at
+        // least `num_tiles`, `seg_out_len` and `out_len` entries, and the `pass1_threads` and
+        // `pass2_threads` grids index only those.
         unsafe {
             self.run_two_pass(
                 &d128.lanes,
