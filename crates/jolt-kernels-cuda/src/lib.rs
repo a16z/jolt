@@ -9,6 +9,7 @@
 #[doc(hidden)]
 pub mod abi;
 
+mod booleanity;
 mod claim_reduction;
 mod hot;
 mod initial;
@@ -53,6 +54,7 @@ use jolt_kernels::{JoltBackend, PrepareKernel};
 use jolt_openings::CommitmentScheme;
 use jolt_verifier::stages::relations::ConcreteSumcheck;
 
+use booleanity::BooleanityAddress;
 use claim_reduction::IMAGE;
 use input::Input;
 use instruction::Instruction;
@@ -153,6 +155,7 @@ impl CudaBackend {
         mut backend: JoltBackend<Scalar, PCS>,
     ) -> JoltBackend<Scalar, PCS> {
         backend.ram_ra_claim_reduction = self.slot(RamRa, backend.ram_ra_claim_reduction);
+        backend.booleanity_address = self.slot(BooleanityAddress, backend.booleanity_address);
         backend.instruction_read_raf = self.slot(ReadRaf, backend.instruction_read_raf);
         backend.ram_val_check = self.slot(RamVal, backend.ram_val_check);
         backend.registers_val_evaluation = self.slot(RegVal, backend.registers_val_evaluation);

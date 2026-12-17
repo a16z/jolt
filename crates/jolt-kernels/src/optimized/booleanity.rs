@@ -48,16 +48,15 @@
 //!   scaling factor, mirroring the reference's `EqAddressCycle` derived
 //!   table exactly.
 //!
-//! The address phase's round loop runs over the `2^log_k_chunk`-point chunk
-//! domain (16–256 points) — negligible next to the `T`-scale table
-//! construction — so it reuses the reference kernel's explicit four-point
-//! sampling verbatim; only the table construction is replaced.
+//! The address phase batches the masses with `γ^{2i}` before the first
+//! bind, then samples the same four points as the reference tier.
 //!
 //! Cross-stage carry: both prepares share the packed stage-5 rows through
 //! `SharedInstructionRows`, whose docs own the carry protocol.
 
 use crate::optimized::support::{eq_round_error, fold_out_in_prefix};
 use std::collections::BTreeMap;
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 use streaming::{rows_unavailable, ResidentChunks};
@@ -195,8 +194,8 @@ impl BooleanityColumns {
 }
 
 /// Canonical-layout masses `G_i[k] = Σ_{j : hot_i(j) = k} eq(point, j)` from
-/// `pushforward`'s, which omit digit zero. Instruction and bytecode
-/// digit-zero masses follow from total weight one; RAM may be cold, so every
+/// `pushforward`. Instruction and bytecode digit-zero masses follow
+/// from total weight one. RAM may be cold, so every
 /// RAM bucket is accumulated directly.
 fn cycle_pushforward<F: JoltField>(
     layout: JoltRaPolynomialLayout,
@@ -208,6 +207,11 @@ fn cycle_pushforward<F: JoltField>(
         k_chunk.trailing_zeros() as usize,
     )?;
     let mut masses = pushforward(&families)?;
+    if masses.len() != layout.total() || masses.iter().any(|mass| mass.len() != k_chunk) {
+        return Err(KernelError::InvariantViolation {
+            reason: "booleanity pushforward shape",
+        });
+    }
     for mass in &mut masses[..layout.instruction() + layout.bytecode()] {
         mass[0] = F::one() - mass[1..].iter().copied().sum::<F>();
     }
@@ -225,7 +229,7 @@ impl<F: JoltField> PrepareKernel<F, BooleanityAddressPhase<F>> for OptimizedBool
     ) -> Result<Box<dyn SumcheckKernel<F, Relation = BooleanityAddressPhase<F>>>, KernelError<F>>
     {
         let log_t = inputs.relation.dimensions().log_t;
-        Ok(Box::new(OptimizedBooleanityAddressKernel::prepare(
+        Ok(Box::new(OptimizedBooleanityAddressKernel::<F>::prepare(
             witness,
             &inputs,
             |families, point, k_chunk| {
@@ -237,26 +241,50 @@ impl<F: JoltField> PrepareKernel<F, BooleanityAddressPhase<F>> for OptimizedBool
     }
 }
 
-/// The address-phase kernel: the reference kernel's round machinery over
-/// pushforward-built tables. The linear term binds `A_i[k] = G_i[k]` as a
-/// plain multilinear; the squared term binds `B_i[k]` (same initial masses)
-/// with squared weights, because binding squares the one-hot's accumulated
-/// eq factor. The initial `A = B` makes the input claim exactly zero.
-#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-struct OptimizedBooleanityAddressKernel<F: JoltField> {
+/// Per-column equality masses in committed RA order. The host recovers
+/// digit zero of each always-hot column before batching.
+pub trait BooleanityScanner<F: JoltField>: Sized + 'static {
+    fn masses(
+        self,
+        witness: &dyn JoltWitnessPlane<F>,
+        point: &[F],
+        dimensions: BooleanityDimensions,
+    ) -> Result<Vec<Vec<F>>, KernelError<F>>;
+
+    fn prepare(
+        self,
+        witness: &dyn JoltWitnessPlane<F>,
+        inputs: ProverInputs<'_, F, BooleanityAddressPhase<F>>,
+    ) -> Result<Box<dyn SumcheckKernel<F, Relation = BooleanityAddressPhase<F>>>, KernelError<F>>
+    {
+        let dimensions = inputs.relation.dimensions();
+        Ok(Box::new(
+            OptimizedBooleanityAddressKernel::<F, Self>::prepare(
+                witness,
+                &inputs,
+                |_, point, _| self.masses(witness, point, dimensions),
+            )?,
+        ))
+    }
+}
+
+#[cfg_attr(
+    feature = "allocative",
+    derive(allocative::Allocative),
+    allocative(bound = "F: JoltField, S")
+)]
+struct OptimizedBooleanityAddressKernel<F: JoltField, S = ()> {
+    scanner: PhantomData<fn() -> S>,
     progress: RoundProgress,
-    /// Per checked polynomial, its `γ^{2i}` batching weight, in the layout's
-    /// canonical order.
-    gamma_weights: Vec<F>,
-    linear: Vec<Polynomial<F>>,
-    /// Raw vectors because the squared-weight bind is not a multilinear bind.
-    squared: Vec<Vec<F>>,
+    linear: Polynomial<F>,
+    squared: Vec<F>,
     eq_address: Polynomial<F>,
 }
 
-impl<F: JoltField> OptimizedBooleanityAddressKernel<F> {
+impl<F: JoltField, S> OptimizedBooleanityAddressKernel<F, S> {
     /// The kernel over the masses `pushforward(selectors, point, k_chunk)`
-    /// accumulates at the reference cycle `point`, omitting digit zero.
+    /// accumulates at the reference cycle `point`, omitting digit zero
+    /// only for instruction and bytecode columns.
     fn prepare(
         witness: &dyn JoltWitnessPlane<F>,
         inputs: &ProverInputs<'_, F, BooleanityAddressPhase<F>>,
@@ -291,19 +319,21 @@ impl<F: JoltField> OptimizedBooleanityAddressKernel<F> {
     }
 
     fn new(rounds: usize, gamma: F, reference_address: &[F], masses: Vec<Vec<F>>) -> Self {
-        let linear: Vec<Polynomial<F>> = masses.into_iter().map(Polynomial::new).collect();
-        let squared: Vec<Vec<F>> = linear.iter().map(|table| table.evals().to_vec()).collect();
-        let mut gamma_weights = Vec::with_capacity(linear.len());
-        let mut weight = F::one();
-        let gamma_sqr = gamma * gamma;
-        for _ in 0..linear.len() {
-            gamma_weights.push(weight);
-            weight *= gamma_sqr;
+        // Both binds are linear in the initial masses, even though the
+        // squared bind uses squared challenge weights. The sole opening
+        // consumes their batched difference, so combine the columns once.
+        let mut sums = vec![F::Accumulator::default(); 1 << rounds];
+        let weights = gamma_powers(gamma * gamma, masses.len());
+        for (weight, mass) in weights.into_iter().zip(masses) {
+            for (sum, value) in sums.iter_mut().zip(mass) {
+                sum.fmadd(weight, value);
+            }
         }
+        let squared: Vec<F> = sums.into_iter().map(|sum| sum.reduce()).collect();
         Self {
+            scanner: PhantomData,
             progress: RoundProgress::new(rounds),
-            gamma_weights,
-            linear,
+            linear: Polynomial::new(squared.clone()),
             squared,
             eq_address: Polynomial::new(eq_table(reference_address)),
         }
@@ -312,23 +342,23 @@ impl<F: JoltField> OptimizedBooleanityAddressKernel<F> {
     fn bind(&mut self, challenge: F) {
         let one_minus_sqr = (F::one() - challenge) * (F::one() - challenge);
         let challenge_sqr = challenge * challenge;
-        for table in &mut self.linear {
-            table.bind_with_order(challenge, BindingOrder::LowToHigh);
+        self.linear
+            .bind_with_order(challenge, BindingOrder::LowToHigh);
+        let half = self.squared.len() / 2;
+        for k in 0..half {
+            self.squared[k] =
+                one_minus_sqr * self.squared[2 * k] + challenge_sqr * self.squared[2 * k + 1];
         }
-        for table in &mut self.squared {
-            let half = table.len() / 2;
-            for k in 0..half {
-                table[k] = one_minus_sqr * table[2 * k] + challenge_sqr * table[2 * k + 1];
-            }
-            table.truncate(half);
-        }
+        self.squared.truncate(half);
         self.eq_address
             .bind_with_order(challenge, BindingOrder::LowToHigh);
         self.progress.advance();
     }
 }
 
-impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for OptimizedBooleanityAddressKernel<F> {
+impl<F: JoltField, S> ProveRounds<F, SumcheckKernelError<F>>
+    for OptimizedBooleanityAddressKernel<F, S>
+{
     fn num_rounds(&self) -> usize {
         self.progress.total()
     }
@@ -339,6 +369,14 @@ impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for OptimizedBooleanit
         round: usize,
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
+        if round >= self.progress.total()
+            || bind.is_some() != (round != 0)
+            || self.progress.bound() + usize::from(bind.is_some()) != round
+        {
+            return Err(SumcheckKernelError::InvariantViolation {
+                reason: "invalid booleanity address round",
+            });
+        }
         if let Some(challenge) = bind {
             self.bind(challenge);
         }
@@ -350,19 +388,12 @@ impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for OptimizedBooleanit
             let one_minus_sqr = (F::one() - point) * (F::one() - point);
             let mut sum = F::zero();
             for y in 0..half {
-                let mut inner = F::zero();
-                for ((weight, linear), squared) in self
-                    .gamma_weights
-                    .iter()
-                    .zip(&self.linear)
-                    .zip(&self.squared)
-                {
-                    let squared_ext =
-                        one_minus_sqr * squared[2 * y] + point_sqr * squared[2 * y + 1];
-                    let linear_ext =
-                        linear.sumcheck_round_eval_with_order(y, point, BindingOrder::LowToHigh);
-                    inner += *weight * (squared_ext - linear_ext);
-                }
+                let squared_ext =
+                    one_minus_sqr * self.squared[2 * y] + point_sqr * self.squared[2 * y + 1];
+                let linear_ext =
+                    self.linear
+                        .sumcheck_round_eval_with_order(y, point, BindingOrder::LowToHigh);
+                let inner = squared_ext - linear_ext;
                 sum += self.eq_address.sumcheck_round_eval_with_order(
                     y,
                     point,
@@ -385,12 +416,17 @@ impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for OptimizedBooleanit
     }
 
     fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
+        if self.progress.bound() + 1 != self.progress.total() {
+            return Err(SumcheckKernelError::InvariantViolation {
+                reason: "unexpected booleanity address final bind",
+            });
+        }
         self.bind(bind);
         Ok(())
     }
 }
 
-impl<F: JoltField> SumcheckKernel<F> for OptimizedBooleanityAddressKernel<F> {
+impl<F: JoltField, S: 'static> SumcheckKernel<F> for OptimizedBooleanityAddressKernel<F, S> {
     type Relation = BooleanityAddressPhase<F>;
 
     fn output_claims(
@@ -398,15 +434,7 @@ impl<F: JoltField> SumcheckKernel<F> for OptimizedBooleanityAddressKernel<F> {
         _inputs: &SumcheckInputClaims<F, Self::Relation>,
     ) -> Result<BooleanityAddressPhaseOutputClaims<F>, SumcheckKernelError<F>> {
         self.progress.require_complete()?;
-        let mut inner = F::zero();
-        for ((weight, linear), squared) in self
-            .gamma_weights
-            .iter()
-            .zip(&self.linear)
-            .zip(&self.squared)
-        {
-            inner += *weight * (squared[0] - linear.evals()[0]);
-        }
+        let inner = self.squared[0] - self.linear.evals()[0];
         Ok(BooleanityAddressPhaseOutputClaims {
             intermediate: self.eq_address.evals()[0] * inner,
         })

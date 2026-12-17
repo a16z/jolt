@@ -52,7 +52,7 @@ impl<F: JoltField> PrepareKernel<F, BooleanityAddressPhase<F>> for StreamingBool
     ) -> Result<Box<dyn SumcheckKernel<F, Relation = BooleanityAddressPhase<F>>>, KernelError<F>>
     {
         let log_t = inputs.relation.dimensions().log_t;
-        Ok(Box::new(OptimizedBooleanityAddressKernel::prepare(
+        Ok(Box::new(OptimizedBooleanityAddressKernel::<F>::prepare(
             witness,
             &inputs,
             |families, point, k_chunk| {

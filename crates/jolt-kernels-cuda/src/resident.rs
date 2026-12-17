@@ -12,7 +12,10 @@ use jolt_kernels::{KernelError, ProofSession};
 use jolt_riscv::JoltTraceRow;
 use jolt_witness::{JoltWitnessPlane, RandomAccessRows, RowSource};
 
-use crate::abi::{ClaimReductionKernels, InitialKernels, RafKernels, ShiftKernels};
+use crate::abi::{
+    BooleanityKernels, ClaimReductionKernels, InitialKernels, RafKernels, ShiftKernels,
+};
+use crate::booleanity::BooleanityRequest;
 use crate::claim_reduction::{Reduction, Scan};
 use crate::hot::{Domain, HotWorker};
 use crate::initial::InitialRequest;
@@ -70,6 +73,7 @@ impl ServiceFactory for Factory {
             initial: InitialKernels::load(context)?,
             input: InputWorker::load(context)?,
             hot: HotWorker::default(),
+            booleanity: BooleanityKernels::load(context)?,
             lookup: LookupWorker::load(context)?,
             read_raf: ReadRafWorker::load(context)?,
             reg_rw: RegWorker::load(context)?,
@@ -93,6 +97,7 @@ struct Worker {
     initial: InitialKernels<Scalar>,
     input: InputWorker,
     hot: HotWorker,
+    booleanity: BooleanityKernels<Scalar>,
     lookup: LookupWorker,
     read_raf: ReadRafWorker,
     reg_rw: RegWorker,
@@ -117,6 +122,7 @@ enum Request {
     Spartan(SpartanScan),
     Input(InputRequest),
     Hot(Domain),
+    Booleanity(BooleanityRequest),
     Lookup,
     ReadRaf(ReadRafRequest),
     Reg(RegRequest),
@@ -179,6 +185,10 @@ impl GangService for Worker {
                 &mut self.ram_rw,
                 scan,
             )?,
+            Request::Booleanity(scan) => {
+                self.booleanity
+                    .scan(context, self.hot.get(id)?, self.lookup.get(id)?, scan)?
+            }
             Request::Hot(domain) => {
                 if !self.hot.ensure(
                     context,
@@ -434,6 +444,13 @@ impl ResidentTrace {
         scans: impl Iterator<Item = SpartanScan>,
     ) -> Result<Vec<Vec<Scalar>>, CudaError> {
         self.wave(scans.map(Request::Spartan))
+    }
+
+    pub fn booleanity(
+        &self,
+        scans: impl Iterator<Item = BooleanityRequest>,
+    ) -> Result<Vec<Vec<Scalar>>, CudaError> {
+        self.wave(scans.map(Request::Booleanity))
     }
 
     pub fn raf(

@@ -332,3 +332,20 @@ kernels! {
         fn read_reduce(partials: DevicePtr<F>, blocks: u32, out: DevicePtrMut<F>);
     }
 }
+
+kernels! {
+    pub struct BooleanityKernels<F: CudaField> {
+        /// Clear one u64 per slot.
+        fn booleanity_clear(slots: u32, sums: DevicePtrMut<u64>);
+        /// Cover live rows in whole warps. Each row has two index limbs, a
+        /// PC and a packed RAM word. High-first chunks of 1..=8 bits have
+        /// shifts below 128, 32 and 32 respectively. Split equality starts
+        /// with 2^log_width weights (log_width <32) and covers live rows.
+        /// For buckets = (instruction + bytecode + ram) * 2^bits, sums has
+        /// 2*LIMBS*buckets*stripes cleared slots, stripes a power of two.
+        /// Products fit u32. All buffers are disjoint.
+        fn booleanity_scatter(lookup: DevicePtr<u64>, pc: DevicePtr<u32>, mapped: DevicePtr<u32>, live: u32, instruction: u32, bytecode: u32, ram: u32, bits: u32, eq: DevicePtr<F>, log_width: u32, stripes: u32, sums: DevicePtrMut<u64>);
+        /// One thread per output bucket. Input is the scatter's sums buffer.
+        fn booleanity_reduce(sums: DevicePtr<u64>, buckets: u32, stripes: u32, out: DevicePtrMut<F>);
+    }
+}
