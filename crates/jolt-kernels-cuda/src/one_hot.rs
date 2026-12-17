@@ -20,6 +20,7 @@ pub(crate) fn load(context: &Context) -> Result<Kernels, CudaError> {
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 pub(crate) struct Shape {
     pub instruction: usize,
     pub bytecode: usize,
@@ -71,7 +72,7 @@ impl Shape {
 #[derive(Clone, Copy)]
 pub(crate) struct Layout {
     pub shape: Shape,
-    local: usize,
+    pub local: usize,
     rows: usize,
     width: usize,
 }
@@ -237,7 +238,7 @@ pub(crate) fn columns(
         if shard.len() != count * GATHER_ROWS {
             return Err(mismatch(shard.len(), count * GATHER_ROWS));
         }
-        for (column, part) in result.iter_mut().zip(shard.chunks_exact(GATHER_ROWS)) {
+        for (column, part) in result.iter_mut().zip(shard.as_chunks::<GATHER_ROWS>().0) {
             column.extend_from_slice(part);
         }
     }

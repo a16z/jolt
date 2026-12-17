@@ -272,6 +272,7 @@ mod gpu {
     mod output;
     #[cfg(not(feature = "field-inline"))]
     mod product;
+    mod ra;
     mod raf;
     mod ram_ra;
     mod ram_ra_virtualization;

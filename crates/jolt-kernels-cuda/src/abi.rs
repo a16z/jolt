@@ -343,6 +343,18 @@ pub enum SelectorMode {
 }
 
 kernels! {
+    pub struct VirtualKernels<F: CudaField> {
+        /// Cover len/2 pairs in whole warps. lookup holds two limbs per live
+        /// row. columns * bits = 128, bits in 1..=8, four columns per group.
+        /// Non-dense modes read width*columns*2^bits branches. Dense reads
+        /// 2*len*columns fields in src. All but lazy write len*columns
+        /// disjoint fields in dst. Split equality at the given offsets spans
+        /// every pair (log_width < 32). Emit five partials per block.
+        fn instruction_ra(lookup: DevicePtr<u64>, live: u32, columns: u32, bits: u32, active: u32, branches: DevicePtr<F>, src: DevicePtr<F>, dst: DevicePtrMut<F>, len: u32, width: u32, mode: u32, r: F, eq: DevicePtr<F>, inner: u32, outer: u32, log_width: u32, out: DevicePtrMut<F>);
+    }
+}
+
+kernels! {
     pub struct OneHotKernels<F: CudaField> {
         /// Cover len entries in a buffer of at least 2*len fields.
         fn one_hot_double(branches: DevicePtrMut<F>, len: u32, r: F);

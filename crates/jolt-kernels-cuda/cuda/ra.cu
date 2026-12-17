@@ -1,0 +1,70 @@
+#include "ra.cuh"
+#include "jolt/one_hot.cuh"
+#include "jolt/rounds.cuh"
+
+namespace {
+template<class F>
+struct Quadratic {
+    F zero, one, leading;
+
+    __device__ F next() const {
+        const F x = one + leading;
+        return x + x - zero;
+    }
+};
+
+template<class F>
+__device__ Quadratic<F> product(const jolt::Selectors<F> &s, unsigned col, unsigned row) {
+    const F a = s.value(col, row);
+    const F b = s.value(col, row + 1);
+    const F c = s.value(col + 1, row);
+    const F d = s.value(col + 1, row + 1);
+    return {a * c, b * d, (b - a) * (d - c)};
+}
+
+template<class F>
+__device__ void quartics(const jolt::Selectors<F> &s, unsigned active,
+                         jolt::RoundEq<F> eq, F *out) {
+    const unsigned pair = blockIdx.x * blockDim.x + threadIdx.x;
+    F q[5]{};
+    if (pair < s.len / 2) {
+        // Each pair of selectors has a constant second difference. Extrapolate
+        // its values at two and three before multiplying the two quadratics.
+#pragma unroll 1
+        for (unsigned col = 0; col < s.chunks.columns(); col += 4) {
+            auto a = product(s, col, 2 * pair);
+            auto b = product(s, col + 2, 2 * pair);
+            if (col / 4 >= active) continue;
+            q[0] = q[0] + a.zero * b.zero;
+            q[1] = q[1] + a.one * b.one;
+            q[4] = q[4] + a.leading * b.leading;
+#pragma unroll
+            for (unsigned i = 2; i < 4; ++i) {
+                a = {a.one, a.next(), a.leading};
+                b = {b.one, b.next(), b.leading};
+                q[i] = q[i] + a.one * b.one;
+            }
+        }
+        const F weight = eq(pair);
+#pragma unroll
+        for (auto &value : q) value = value * weight;
+    }
+#pragma unroll
+    for (unsigned i = 0; i < 5; ++i) jolt::partial(q[i], i, out);
+}
+}
+
+#define RA(F, suffix)                                                                   \
+extern "C" __global__ void instruction_ra__##suffix(                                     \
+    const uint64_t *lookup, uint32_t live, uint32_t columns, uint32_t bits,             \
+    uint32_t active, const F *branches, const F *src, F *dst, uint32_t len,             \
+    uint32_t width, uint32_t mode, F r, const F *eq, uint32_t inner,                    \
+    uint32_t outer, uint32_t log_width, F *out) {                                      \
+    const jolt::HotRows rows{lookup, nullptr, nullptr, live};                           \
+    const jolt::Chunks chunks{columns, 0, 0, bits};                                    \
+    quartics<F>({rows, chunks, branches, src, dst, len, width, mode, r},                \
+                active, {eq + inner, eq + outer, log_width}, out);                     \
+}
+
+RA(jolt::Bn254Fr, bn254_fr)
+RA(jolt::Fp128, fp128)
