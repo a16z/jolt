@@ -60,32 +60,30 @@ pub use f8::F8;
 
 use crate::{CanonicalEncoding, Field};
 
-/// Inverts in `GF(2^n)` as `value^(2^n - 2)` by Itoh-Tsujii.
-///
-/// With `b_k = value^(2^k - 1)`, `b_(j + k) = b_j^(2^k) * b_k`. Walking the
-/// bits of `n - 1` from the top builds `b_(n - 1)` in about `2 log2(n)`
-/// multiplications and `n - 2` squarings; one more squaring gives `2^n - 2`.
+/// Itoh–Tsujii inversion in `GF(2^n)`. For `b_k = value^(2^k - 1)`,
+/// `b_(j+k) = b_j^(2^k) * b_k`. The bits of `n - 1` give an addition chain
+/// for `b_(n-1)`, whose square is `value^(2^n - 2)`.
 fn inverse<F: Field + CanonicalEncoding>(value: F) -> Option<F> {
     if value.is_zero() {
         return None;
     }
+    // The field order 2^n has n + 1 bits.
     let target = F::MODULUS_BITS - 2;
-    // `result` is `b_k`, starting from `b_1 = value`.
     let mut result = value;
-    let mut k = 1;
     for bit in (0..target.ilog2()).rev() {
+        // The processed prefix k gives result = b_k. For a set bit, form
+        // b_(k+1) alongside the remaining squarings of b_k.
+        let k = target >> (bit + 1);
         let mut shifted = result;
+        if (target >> bit) & 1 == 1 {
+            shifted = shifted.square();
+            result = shifted * value;
+        }
         for _ in 0..k {
             shifted = shifted.square();
         }
-        result = shifted * result;
-        k *= 2;
-        if (target >> bit) & 1 == 1 {
-            result = result.square() * value;
-            k += 1;
-        }
+        result *= shifted;
     }
-    debug_assert_eq!(k, target);
     Some(result.square())
 }
 
