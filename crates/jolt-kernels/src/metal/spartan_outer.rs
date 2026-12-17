@@ -738,9 +738,6 @@ struct FaulterParts {
 // SAFETY: `stage1_ptr`/`stage2_ptr` point into the owning `PendingOuterColumns`
 // buffers, and `jobs` joins all faulter threads before those buffers drop.
 unsafe impl Send for BackgroundColumnFaulter {}
-// SAFETY: `BackgroundColumnFaulter` is accessed only via `&mut self` on the
-// owning `PendingOuterColumns`.
-unsafe impl Sync for BackgroundColumnFaulter {}
 
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 struct PendingOuterColumns {
@@ -1262,8 +1259,17 @@ impl Drop for ShareAbortGuard<'_> {
     }
 }
 
-// SAFETY: every cycle is written by exactly one caller (`OuterRowObserver`'s
-// contract), so the raw writes never alias.
+// SAFETY: the column pointers are used only by `OuterRowObserver`'s unsafe
+// methods, whose `# Safety` contracts (upheld by `extended_t1_values`, and one
+// pass per writer by `OptimizedOuterUniskip::prepare_observed`'s callers here)
+// keep the pass's writes on distinct cycles, its reads on finished ones, and
+// `suffix` after both. `plan` keeps the pass off `EarlyBlocks`' background
+// writer: `EarlyBlocks::written` claims a block with `take(index, PASS_TAKEN)`
+// before the pass writes it, and reports it held only once the writer's
+// `EARLY_TAKEN` claim ended `WRITTEN`. That writer packs only whole blocks
+// inside the physical trace, which `constant_suffix_start` never cuts, so never
+// the pass's trailing partial block, which `plan` is not asked about. The other
+// fields are atomics and `Sync` references.
 unsafe impl Sync for OuterColumnWriter<'_> {}
 
 struct RowPackInput {
@@ -1284,7 +1290,6 @@ struct RowPackInput {
     next_is_first: bool,
 }
 
-/// Layout must match `columns.metal`.
 #[inline(always)]
 fn fast_lookup_values(
     row: &JoltTraceRow,
@@ -1463,6 +1468,7 @@ fn fast_lookup_values(
     }
 }
 
+/// Layout must match `columns.metal`.
 #[inline(always)]
 fn pack_column_words(input: RowPackInput) -> ((Stage1ColumnRow, Stage2ColumnRow), bool) {
     let [pc, next_pc, unexpanded_pc, next_unexpanded_pc] = input.pcs;
@@ -1738,10 +1744,11 @@ impl<'a> OuterColumnWriter<'a> {
 }
 
 impl OuterRowObserver<AkitaField> for OuterColumnWriter<'_> {
-    fn row(&self, cycle: usize, row: &SpartanOuterRow) {
+    unsafe fn row(&self, cycle: usize, row: &SpartanOuterRow) {
         if cycle < self.cycles {
             let (a, b) = self.pack(row);
-            // SAFETY: in bounds, and no other caller writes this cycle.
+            // SAFETY: in bounds, and the caller's contract gives this cycle no
+            // other write or read.
             unsafe {
                 self.stage1.add(cycle).write(a);
                 self.stage2.add(cycle).write(b);
@@ -1749,7 +1756,7 @@ impl OuterRowObserver<AkitaField> for OuterColumnWriter<'_> {
         }
     }
 
-    fn suffix(&self, start: usize, row: &SpartanOuterRow) {
+    unsafe fn suffix(&self, start: usize, row: &SpartanOuterRow) {
         fn fill_chunks<const N: usize>(slice: &mut [[u64; N]], value: [u64; N]) {
             const SUFFIX_FILL_CHUNK: usize = 1 << 14;
             let is_zero = value == [0u64; N];
@@ -1771,8 +1778,9 @@ impl OuterRowObserver<AkitaField> for OuterColumnWriter<'_> {
         let start = start.min(self.cycles);
         self.prefix_cycles.store(start, Ordering::Relaxed);
         let (a, b) = self.pack(row);
-        // SAFETY: `start..self.cycles` is disjoint from `0..start` written by
-        // `EarlyBlocks` and `row()`, and this runs synchronously before
+        // SAFETY: `start..self.cycles` is disjoint from `0..start`, which holds
+        // every `row` and `pack_deferred_block` write (the caller's contract)
+        // and every `EarlyBlocks` block, and this runs synchronously before
         // `extended_t1_values` returns.
         let (stage1, stage2) = unsafe {
             (
@@ -1793,24 +1801,26 @@ impl OuterRowObserver<AkitaField> for OuterColumnWriter<'_> {
         }
     }
 
-    fn held_row(&self, cycle: usize) -> Result<SpartanOuterRow, WitnessError> {
+    unsafe fn held_row(&self, cycle: usize) -> Result<SpartanOuterRow, WitnessError> {
         if cycle >= self.cycles {
             return Err(WitnessError::InvalidDimensions {
                 label: "Metal stage-1 columns",
                 reason: format!("cycle {cycle} is past the columns"),
             });
         }
-        // SAFETY: in bounds, and `plan` held the cycle's block: its rows
-        // are written and nobody writes them again.
+        // SAFETY: in bounds, and the caller's contract puts the cycle in a
+        // block `plan` held, whose `WRITTEN` state `EarlyBlocks::written`
+        // acquired from the writer, or in a reclaimed block the joined pass
+        // wrote; nobody writes either again.
         Ok(unsafe { unpack_row(&*self.stage1.add(cycle), &*self.stage2.add(cycle)) })
     }
 
-    fn pack_deferred_block(&self, cycles: Range<usize>, access: &RandomAccessRows) -> bool {
+    unsafe fn pack_deferred_block(&self, cycles: Range<usize>, access: &RandomAccessRows) -> bool {
         if cycles.end > self.cycles {
             return false;
         }
-        // SAFETY: `cycles` is within `0..self.cycles` and each deferred block is
-        // owned by one pass worker with no overlapping writes.
+        // SAFETY: `cycles` is within `0..self.cycles`, and the caller's contract
+        // gives its cycles no other write or read.
         let unfit = unsafe { pack_trace_block(access, cycles, self.stage1, self.stage2) };
         if unfit {
             self.overflow.store(true, Ordering::Relaxed);
@@ -2060,8 +2070,10 @@ impl MetalOuterRemainder {
                     early_blocks,
                 );
                 let mut abort_guard = ShareAbortGuard::new(share);
-                let prepared =
-                    OptimizedOuterUniskip::prepare_observed(session, log_t, tau, witness, &writer);
+                // SAFETY: `writer` is a local passed to this one pass.
+                let prepared = unsafe {
+                    OptimizedOuterUniskip::prepare_observed(session, log_t, tau, witness, &writer)
+                };
                 if prepared.is_ok() {
                     abort_guard.disarm();
                     share.end_pass();
@@ -2114,9 +2126,12 @@ impl MetalOuterRemainder {
                             None,
                             None,
                         );
-                        OptimizedOuterUniskip::prepare_observed(
-                            session, log_t, tau, witness, &writer,
-                        )?;
+                        // SAFETY: `writer` is a local passed to this one pass.
+                        unsafe {
+                            OptimizedOuterUniskip::prepare_observed(
+                                session, log_t, tau, witness, &writer,
+                            )
+                        }?;
                         (
                             written,
                             writer.overflow.into_inner(),
@@ -2135,7 +2150,10 @@ impl MetalOuterRemainder {
                 let early_blocks = early.as_ref().and_then(EarlyOuterColumns::blocks);
                 let writer =
                     OuterColumnWriter::new(stage1_rows, stage2_rows, cycles, None, early_blocks);
-                OptimizedOuterUniskip::prepare_observed(session, log_t, tau, witness, &writer)?;
+                // SAFETY: `writer` is a local passed to this one pass.
+                unsafe {
+                    OptimizedOuterUniskip::prepare_observed(session, log_t, tau, witness, &writer)
+                }?;
                 let overflow = writer.overflow.into_inner();
                 let prefix_cycles = writer.prefix_cycles.into_inner();
                 (finish_columns(early, pending), overflow, prefix_cycles)

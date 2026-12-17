@@ -116,12 +116,18 @@ pub struct SpartanProductRow {
 }
 
 pub(crate) trait ProductRowObserver: Sync {
-    /// A cycle before the trace's constant suffix. Called once per cycle,
-    /// from the pass's worker threads.
-    fn row(&self, cycle: usize, row: &SpartanProductRow);
+    /// A cycle before the trace's constant suffix, from the pass's worker threads.
+    ///
+    /// # Safety
+    /// Each `cycle` at most once per observer, below the `start` later passed
+    /// to [`suffix`](Self::suffix), and never concurrently with or after it.
+    unsafe fn row(&self, cycle: usize, row: &SpartanProductRow);
 
     /// The row every cycle from `start` on repeats.
-    fn suffix(&self, start: usize, row: &SpartanProductRow);
+    ///
+    /// # Safety
+    /// At most once per observer, after every [`row`](Self::row) call has returned.
+    unsafe fn suffix(&self, start: usize, row: &SpartanProductRow);
 }
 
 impl SpartanProductRow {
@@ -357,7 +363,11 @@ fn extension_t1_values<F: JoltField>(
             let t = x_out * in_len + x_in;
             let row = rows.row(t)?;
             if let Some(observer) = observer {
-                observer.row(t, &row);
+                // SAFETY: `try_par_sum_vecs` runs each `x_out` once and the
+                // observer has no other pass (`prepare_observed`'s contract), so
+                // `t` is fresh; `t < prefix_cycles`, and `suffix` runs after the
+                // pass joins.
+                unsafe { observer.row(t, &row) };
             }
             #[cfg(feature = "field-inline")]
             if let Some(field_row) = field_cursor.advance(t) {
@@ -389,7 +399,8 @@ fn extension_t1_values<F: JoltField>(
         let mass = EqPolynomial::suffix_sum(tau_low, prefix_cycles);
         let tail = rows.row(prefix_cycles)?;
         if let Some(observer) = observer {
-            observer.suffix(prefix_cycles, &tail);
+            // SAFETY: once, after `try_par_sum_vecs` joined every `row` call.
+            unsafe { observer.suffix(prefix_cycles, &tail) };
         }
         let products = extension_products(&tail, &coefficients);
         for (value, product) in values.iter_mut().zip(products) {
@@ -473,8 +484,10 @@ impl OptimizedProductUniskip {
         Ok(())
     }
 
+    /// # Safety
+    /// `observer` is passed to no other `prepare_observed` call.
     #[cfg(feature = "metal")]
-    pub(crate) fn prepare_observed<F: JoltField>(
+    pub(crate) unsafe fn prepare_observed<F: JoltField>(
         session: &mut ProofSession,
         log_t: usize,
         tau_low: &[F],

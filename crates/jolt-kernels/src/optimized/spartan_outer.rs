@@ -209,10 +209,19 @@ pub(crate) struct SpartanOuterRow {
 /// of whole blocks of cycles off the pass.
 pub(crate) trait OuterRowObserver<F>: Sync {
     /// Receives each individually extracted prefix row; worker threads may call this concurrently.
-    fn row(&self, cycle: usize, row: &SpartanOuterRow);
+    ///
+    /// # Safety
+    /// Across `row` and `pack_deferred_block`, each cycle at most once per
+    /// observer, outside every block `plan` reported held, below the `start`
+    /// later passed to `suffix`, and never concurrently with or after it.
+    unsafe fn row(&self, cycle: usize, row: &SpartanOuterRow);
 
     /// The row every cycle from `start` on repeats.
-    fn suffix(&self, start: usize, row: &SpartanOuterRow);
+    ///
+    /// # Safety
+    /// At most once per observer, after every `row` and `pack_deferred_block`
+    /// call has returned.
+    unsafe fn suffix(&self, start: usize, row: &SpartanOuterRow);
 
     /// How the pass treats `cycles`, one full `x_out` block. Asked once per
     /// block, before its rows.
@@ -222,7 +231,11 @@ pub(crate) trait OuterRowObserver<F>: Sync {
     }
 
     /// A row of a block the observer [holds](BlockPlan::held).
-    fn held_row(&self, cycle: usize) -> Result<SpartanOuterRow, WitnessError> {
+    ///
+    /// # Safety
+    /// `cycle` lies in a block `plan` reported held, or in a block `reclaim`
+    /// returned after every `row` and `pack_deferred_block` call had returned.
+    unsafe fn held_row(&self, cycle: usize) -> Result<SpartanOuterRow, WitnessError> {
         Err(WitnessError::InvalidDimensions {
             label: "Spartan outer row observer",
             reason: format!("the observer holds no row for cycle {cycle}"),
@@ -232,7 +245,14 @@ pub(crate) trait OuterRowObserver<F>: Sync {
     /// Packs a deferred block's rows directly from compact trace storage when
     /// the observer supports it. Returning `true` skips per-cycle bundle
     /// extraction (`row()`) for `cycles`.
-    fn pack_deferred_block(&self, _cycles: Range<usize>, _access: &RandomAccessRows) -> bool {
+    ///
+    /// # Safety
+    /// As for `row`, for every cycle of `cycles`.
+    unsafe fn pack_deferred_block(
+        &self,
+        _cycles: Range<usize>,
+        _access: &RandomAccessRows,
+    ) -> bool {
         false
     }
 
@@ -935,8 +955,10 @@ impl OptimizedOuterUniskip {
         )
     }
 
+    /// # Safety
+    /// `observer` is passed to no other `prepare_observed` call.
     #[cfg(feature = "metal")]
-    pub(crate) fn prepare_observed<F: JoltField>(
+    pub(crate) unsafe fn prepare_observed<F: JoltField>(
         session: &mut ProofSession,
         log_t: usize,
         tau: &[F],
@@ -1045,9 +1067,9 @@ impl OptimizedOuterUniskip {
             let block_pairs = pairs_per_block.min(prefix_cycles - x_out * pairs_per_block);
             let block = x_out * pairs_per_block..x_out * pairs_per_block + block_pairs;
             #[cfg(feature = "field-inline")]
-            let plan = {
-                let _ = reclaimed;
-                BlockPlan::default()
+            let plan = BlockPlan {
+                held: reclaimed,
+                deferred: false,
             };
             #[cfg(not(feature = "field-inline"))]
             let plan = if reclaimed {
@@ -1065,14 +1087,18 @@ impl OptimizedOuterUniskip {
                 if let Some(observer) = observer {
                     if !plan.held {
                         let packed = match rows {
-                            BundleAccess::View(access) => {
+                            // SAFETY: as for the undeferred `row` call below; only
+                            // the pass asks `plan`, which deferred this full block
+                            // without holding it.
+                            BundleAccess::View(access) => unsafe {
                                 observer.pack_deferred_block(block.clone(), access)
-                            }
+                            },
                             BundleAccess::Retained(_) => false,
                         };
                         if !packed {
                             for t in block.clone() {
-                                observer.row(t, &rows.row(t)?);
+                                // SAFETY: as above; nothing packed these cycles.
+                                unsafe { observer.row(t, &rows.row(t)?) };
                             }
                         }
                     }
@@ -1098,11 +1124,19 @@ impl OptimizedOuterUniskip {
             for pair in 0..block_pairs {
                 let t = x_out * pairs_per_block + pair;
                 let row = if let Some(observer) = held {
-                    observer.held_row(t)?
+                    // SAFETY: `plan` reported this block held, or `reclaim`
+                    // returned it after the pass joined.
+                    unsafe { observer.held_row(t)? }
                 } else {
                     let row = rows.row(t)?;
                     if let Some(observer) = observer {
-                        observer.row(t, &row);
+                        // SAFETY: reclaimed blocks are held, so this runs in the
+                        // pass, on a block `plan` did not hold. The pass visits
+                        // each `x_out` once (`try_par_sum_vecs`) and the observer
+                        // has no other pass (`prepare_observed`'s contract), so
+                        // `t` is fresh; `t < prefix_cycles`, and `suffix` runs
+                        // after the pass joins.
+                        unsafe { observer.row(t, &row) };
                     }
                     row
                 };
@@ -1186,7 +1220,9 @@ impl OptimizedOuterUniskip {
             extended.resize(EXTENDED_NODE_COUNT, F::zero());
         }
         if let Some((tail, observer)) = tail_row.as_ref().zip(observer) {
-            observer.suffix(prefix_cycles, tail);
+            // SAFETY: once, after `try_par_sum_vecs` joined every `row` and
+            // `pack_deferred_block` call.
+            unsafe { observer.suffix(prefix_cycles, tail) };
         }
         while let Some(cycles) = observer.and_then(|observer| observer.reclaim()) {
             let first = cycles.start / pairs_per_block;

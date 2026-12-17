@@ -7,7 +7,7 @@ use jolt_field::One;
 use jolt_field::Ring;
 use jolt_openings::CommitmentScheme;
 use jolt_poly::{EqPolynomial, UnivariatePoly};
-use jolt_riscv::{CircuitFlags, CIRCUIT_FLAGS};
+use jolt_riscv::CircuitFlags;
 use jolt_verifier::stages::stage2::product_remainder::ProductRemainder;
 use jolt_witness::JoltWitnessPlane;
 use rayon::prelude::*;
@@ -117,19 +117,12 @@ pub(super) const fn dense_table_elements(cycles: usize) -> usize {
     }
 }
 
-fn flag_bits() -> (u32, u32) {
-    let bit = |flag: CircuitFlags| {
-        STAGE1_CIRCUIT_FLAG_SHIFT
-            + CIRCUIT_FLAGS
-                .iter()
-                .position(|&listed| listed == flag)
-                .unwrap_or_default() as u32
-    };
-    (
-        bit(CircuitFlags::WriteLookupOutputToRD),
-        bit(CircuitFlags::VirtualInstruction),
-    )
-}
+/// The flag-word bits of `WriteLookupOutputToRD` and `VirtualInstruction`:
+/// `CircuitFlagSet` bits above `STAGE1_CIRCUIT_FLAG_SHIFT`, as `pack_column_words` writes them.
+const FLAG_BITS: (u32, u32) = (
+    STAGE1_CIRCUIT_FLAG_SHIFT + CircuitFlags::WriteLookupOutputToRD as u32,
+    STAGE1_CIRCUIT_FLAG_SHIFT + CircuitFlags::VirtualInstruction as u32,
+);
 
 pub(super) fn opening_values(
     context: &SolinasMetal,
@@ -141,12 +134,12 @@ pub(super) fn opening_values(
     let (high, low) = point.split_at(point.len() - point.len().div_ceil(2));
     let e_high = EqPolynomial::<AkitaField>::evals(high, None);
     let sums = match blocks {
-        Some(blocks) => blocks.finish(columns, &e_high, flag_bits())?,
+        Some(blocks) => blocks.finish(columns, &e_high, FLAG_BITS)?,
         None => context.stage2_opening_sums(
             columns,
             &e_high,
             &EqPolynomial::<AkitaField>::evals(low, None),
-            flag_bits(),
+            FLAG_BITS,
         )?,
     };
     let &[left_instruction_input, lookup_output, left_lookup_operand, right_instruction_input, operand_low, operand_high, branch_flag, is_noop, next_is_noop, write_lookup_output_to_rd, virtual_instruction] =
@@ -183,7 +176,7 @@ pub(super) fn begin_opening_blocks(
     let _span = tracing::info_span!("MetalStage2Columns::begin_opening_blocks").entered();
     let weights = EqPolynomial::<AkitaField>::evals(&bound_point[start..], None);
     context
-        .begin_stage2_opening_blocks(columns, &weights, flag_bits())
+        .begin_stage2_opening_blocks(columns, &weights, FLAG_BITS)
         .map(Some)
 }
 
@@ -243,7 +236,10 @@ struct ColumnWriter {
     overflow: AtomicBool,
 }
 
-// SAFETY: `ProductRowObserver` calls each cycle once, so raw writes never alias.
+// SAFETY: `rows` is written only by `ProductRowObserver::{row, suffix}`, whose
+// `# Safety` contracts (upheld by `extension_t1_values`, and one pass per writer
+// by `MetalProductUniskip::prepare`) keep the writes disjoint; the other fields
+// are atomics.
 unsafe impl Sync for ColumnWriter {}
 
 impl ColumnWriter {
@@ -258,7 +254,7 @@ impl ColumnWriter {
         if left_operand != 0 && left_operand != left_input {
             self.overflow.store(true, Ordering::Relaxed);
         }
-        let (write_lookup_output, virtual_instruction) = flag_bits();
+        let (write_lookup_output, virtual_instruction) = FLAG_BITS;
         let mut flags = match row.noop_step() {
             1 => STAGE2_NOOP_STEP_UP,
             -1 => STAGE2_NOOP_STEP_DOWN,
@@ -289,18 +285,20 @@ impl ColumnWriter {
 }
 
 impl ProductRowObserver for ColumnWriter {
-    fn row(&self, cycle: usize, row: &SpartanProductRow) {
+    unsafe fn row(&self, cycle: usize, row: &SpartanProductRow) {
         if cycle < self.cycles {
-            // SAFETY: in bounds, and no other caller writes this cycle.
+            // SAFETY: in bounds, and the caller's contract gives this cycle no
+            // other write.
             unsafe { self.rows.add(cycle).write(self.pack(row)) };
         }
     }
 
-    fn suffix(&self, start: usize, row: &SpartanProductRow) {
+    unsafe fn suffix(&self, start: usize, row: &SpartanProductRow) {
         let start = start.min(self.cycles);
         self.prefix_cycles.store(start, Ordering::Relaxed);
         let packed = self.pack(row);
-        // SAFETY: in bounds; prior cycles are finished and suffix cycles are disjoint.
+        // SAFETY: in bounds, and the caller's contract puts every `row` write
+        // below `start` and finished.
         let suffix =
             unsafe { std::slice::from_raw_parts_mut(self.rows.add(start), self.cycles - start) };
         suffix.par_iter_mut().for_each(|slot| *slot = packed);
@@ -379,7 +377,10 @@ impl UniskipKernel<AkitaField, ProductRemainder<AkitaField>, ProductUniskipUpstr
             prefix_cycles: AtomicUsize::new(cycles),
             overflow: AtomicBool::new(false),
         };
-        OptimizedProductUniskip::prepare_observed(session, log_t, tau_low, witness, &writer)?;
+        // SAFETY: `writer` is a local passed to this one pass.
+        unsafe {
+            OptimizedProductUniskip::prepare_observed(session, log_t, tau_low, witness, &writer)
+        }?;
         if !writer.overflow.into_inner() {
             columns.set_prefix_cycles(writer.prefix_cycles.into_inner());
             share(session, Arc::new(columns));
