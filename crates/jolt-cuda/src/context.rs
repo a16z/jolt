@@ -107,6 +107,12 @@ impl Context {
         self.inner.raw.free_memory()
     }
 
+    /// Unused bytes retained by this context's allocation pool. The driver
+    /// excludes these from `free_memory`. Contexts sharing a pool see the same credit.
+    pub fn reusable_memory(&self) -> Result<u64, CudaError> {
+        self.inner.pool.reusable_memory()
+    }
+
     /// Attribute transfers to the completed request before serving another proof.
     pub fn take_transfers(&self) -> TransferTally {
         self.inner.transfers.take()

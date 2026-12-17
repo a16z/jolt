@@ -156,7 +156,7 @@ impl CudaConfig {
             });
         let decision = match plan {
             Ok(plan) => {
-                let free = runtime.free_memory().map_err(device_error)?;
+                let free = runtime.allocation_capacity().map_err(device_error)?;
                 match self.admit(plan.shards.iter().map(|shard| shard.bytes), &free) {
                     Ok(()) => TracePlan::Admitted(plan),
                     Err(decline) => TracePlan::Declined(Fallback {

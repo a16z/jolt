@@ -60,7 +60,9 @@ impl GangService for Memory {
     type Request = ();
     type Reply = u64;
     fn handle(&mut self, context: &Context, (): ()) -> Result<u64, CudaError> {
-        context.free_memory()
+        Ok(context
+            .free_memory()?
+            .saturating_add(context.reusable_memory()?))
     }
 }
 
@@ -415,7 +417,7 @@ impl Runtime {
             .check_active()
     }
 
-    pub fn free_memory(&self) -> Result<Vec<u64>, CudaError> {
+    pub fn allocation_capacity(&self) -> Result<Vec<u64>, CudaError> {
         self.gang
             .lock()
             .map_err(|_| CudaError::GangRetired)?
