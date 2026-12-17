@@ -31,7 +31,7 @@ use rayon::prelude::*;
 
 use crate::SumcheckKernelError;
 
-#[cfg(feature = "metal")]
+#[cfg(all(feature = "metal", target_os = "macos"))]
 pub(crate) const fn missing_eval_source<F: JoltField>(kind: &'static str) -> SumcheckError<F> {
     SumcheckError::MissingEvaluationSource { kind }
 }
@@ -746,7 +746,7 @@ pub(crate) trait GruenRoundMessage<F: JoltField> {
         q_at_zero: impl FnOnce() -> F,
     ) -> Result<UnivariatePoly<F>, SumcheckError<F>>;
 
-    #[cfg(feature = "metal")]
+    #[cfg(all(feature = "metal", target_os = "macos"))]
     fn checked_cubic_non_vanishing(
         &self,
         q_zero: F,
@@ -766,7 +766,7 @@ pub(crate) trait GruenRoundMessage<F: JoltField> {
         Ok(poly)
     }
 
-    #[cfg(feature = "metal")]
+    #[cfg(all(feature = "metal", target_os = "macos"))]
     fn checked_toom_non_vanishing(
         &self,
         q_evals: &[F],

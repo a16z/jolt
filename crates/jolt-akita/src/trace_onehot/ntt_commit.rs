@@ -20,7 +20,11 @@ const DIGIT_LIMBS: usize = 8;
 const DIGIT_BITS: usize = 16;
 pub(super) const MAX_NTT_POSITIONS: usize = 252;
 const LIB_DOT_BATCH: usize = 6;
-const DOT_BATCH: usize = if cfg!(all(feature = "metal", target_arch = "aarch64")) {
+const DOT_BATCH: usize = if cfg!(all(
+    feature = "metal",
+    target_os = "macos",
+    target_arch = "aarch64"
+)) {
     12
 } else {
     LIB_DOT_BATCH
@@ -101,7 +105,7 @@ fn center_ring<const D: usize>(ring: &mut [MontCoeff<i32>; D], p: i32) {
     }
 }
 
-#[cfg(all(feature = "metal", target_arch = "aarch64"))]
+#[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
 #[expect(
     unsafe_code,
     reason = "NEON centered pointwise dot (1..=12 products); slice bounds and D % 8 == 0 checked below"
@@ -705,14 +709,14 @@ impl<const D: usize> NttCommitScratch<D> {
         for (limb, matrix) in prepared.matrix.iter().enumerate() {
             let matrix = &matrix[self.batch_start..self.batch_start + self.buffered];
             for (&column, transformed) in columns.iter().zip(&self.transformed) {
-                #[cfg(all(feature = "metal", target_arch = "aarch64"))]
+                #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
                 add_assign_pointwise_dot_centered(
                     &mut self.accumulators[column][limb],
                     matrix,
                     &transformed[..self.buffered],
                     &prepared.params,
                 );
-                #[cfg(not(all(feature = "metal", target_arch = "aarch64")))]
+                #[cfg(not(all(feature = "metal", target_os = "macos", target_arch = "aarch64")))]
                 self.accumulators[column][limb].add_assign_pointwise_dot(
                     matrix,
                     &transformed[..self.buffered],

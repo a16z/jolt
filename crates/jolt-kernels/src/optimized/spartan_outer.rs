@@ -286,7 +286,7 @@ pub(crate) struct BlockPlan {
 
 impl SpartanOuterRow {
     /// The circuit flags as bits, in `CIRCUIT_FLAGS` order.
-    #[cfg(feature = "metal")]
+    #[cfg(all(feature = "metal", target_os = "macos"))]
     pub(crate) fn circuit_flag_bits(&self) -> u64 {
         const _: () = {
             let mut index = 0;
@@ -957,7 +957,7 @@ impl OptimizedOuterUniskip {
 
     /// # Safety
     /// `observer` is passed to no other `prepare_observed` call.
-    #[cfg(feature = "metal")]
+    #[cfg(all(feature = "metal", target_os = "macos"))]
     pub(crate) unsafe fn prepare_observed<F: JoltField>(
         session: &mut ProofSession,
         log_t: usize,
@@ -1363,11 +1363,11 @@ impl<F: JoltField> PrepareKernel<F, OuterRemainder<F>> for OptimizedOuterRemaind
     }
 }
 
-#[cfg(feature = "metal")]
+#[cfg(all(feature = "metal", target_os = "macos"))]
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 pub(crate) struct OffloadedOuterRemainder<F: JoltField>(OuterRemainderKernel<F>);
 
-#[cfg(feature = "metal")]
+#[cfg(all(feature = "metal", target_os = "macos"))]
 impl<F: JoltField> OffloadedOuterRemainder<F> {
     pub(crate) fn unfilled(
         session: &mut ProofSession,
@@ -1581,7 +1581,7 @@ enum OuterTables<F: JoltField> {
         bz: PrefixColumn<F>,
     },
     /// A backend holds the dense tables ([`OffloadedOuterRemainder`]).
-    #[cfg(feature = "metal")]
+    #[cfg(all(feature = "metal", target_os = "macos"))]
     Offloaded,
 }
 
@@ -2068,7 +2068,7 @@ impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for OuterRemainderKern
         }
         match &self.tables {
             OuterTables::Streamed { .. } => Ok(self.streamed_round(round, previous_claim)?),
-            #[cfg(feature = "metal")]
+            #[cfg(all(feature = "metal", target_os = "macos"))]
             OuterTables::Offloaded => Err(SumcheckError::MissingEvaluationSource {
                 kind: "Spartan outer tables held by a backend",
             }
@@ -2171,5 +2171,8 @@ impl<F: JoltField> SumcheckKernel<F> for OuterRemainderKernel<F> {
 
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "test module")]
-#[cfg_attr(feature = "metal", expect(clippy::panic, reason = "test module"))]
+#[cfg_attr(
+    all(feature = "metal", target_os = "macos"),
+    expect(clippy::panic, reason = "test module")
+)]
 mod tests;

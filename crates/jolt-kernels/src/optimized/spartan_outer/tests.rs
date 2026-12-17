@@ -424,7 +424,7 @@ fn parity_case_with_eq(
                     }
                 }
                 OuterTables::Streamed { .. } => assert!(round < depth),
-                #[cfg(feature = "metal")]
+                #[cfg(all(feature = "metal", target_os = "macos"))]
                 OuterTables::Offloaded => panic!("the optimized kernel keeps its tables"),
             }
         }

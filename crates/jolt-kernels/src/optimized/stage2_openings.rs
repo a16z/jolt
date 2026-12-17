@@ -58,7 +58,7 @@ impl<F: JoltField> Stage2Openings<F> {
         Some(shared)
     }
 
-    #[cfg(feature = "metal")]
+    #[cfg(all(feature = "metal", target_os = "macos"))]
     pub(crate) fn provide(&self, point: Vec<F>, values: Stage2OpeningValues<F>) {
         let _ = self.walked.set((point, values));
     }

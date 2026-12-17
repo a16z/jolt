@@ -238,6 +238,10 @@ jobs:
         run: cargo clippy -p jolt-prover --all-targets --features akita,profiling
       - name: cargo clippy -p jolt-prover --features akita,profiling,allocative
         run: cargo clippy -p jolt-prover --all-targets --features akita,profiling,allocative
+      # metal.yml lints the metal feature on macOS only. Off macOS it compiles
+      # no Metal code and must stay warning-free.
+      - name: cargo clippy -p jolt-kernels -p jolt-akita --features metal
+        run: cargo clippy -p jolt-kernels -p jolt-akita --all-targets --features jolt-kernels/metal
       # The field-inline feature is not enabled by host/zk/default, so the
       # workspace-wide invocations above never build it. Lint the crates that
       # define it explicitly so the feature keeps compiling.

@@ -62,7 +62,7 @@ use rayon::prelude::*;
 use super::prefix_product::PrefixColumn;
 #[cfg(feature = "field-inline")]
 use super::spartan_outer::{FieldInlineRowCursor, FieldSpartanCarry};
-#[cfg(feature = "metal")]
+#[cfg(all(feature = "metal", target_os = "macos"))]
 use super::stage2_openings::Stage2OpeningValues;
 use super::stage2_openings::Stage2Openings;
 #[cfg(feature = "field-inline")]
@@ -294,7 +294,7 @@ struct SpartanProductCarry<F: JoltField> {
 /// The weighted sums the uni-skip extension nodes are formed from: `LI·RI`,
 /// `LO·RI` and `RI` over all rows, and per `(BR, NS)` group — index
 /// `3·BR + NS + 1` — the summed weight, `LI` and `LO`.
-#[cfg(all(feature = "metal", not(feature = "field-inline")))]
+#[cfg(all(feature = "metal", target_os = "macos", not(feature = "field-inline")))]
 pub(crate) struct ProductUniskipSums<F> {
     pub(crate) left_input_right_input: F,
     pub(crate) lookup_output_right_input: F,
@@ -302,7 +302,7 @@ pub(crate) struct ProductUniskipSums<F> {
     pub(crate) groups: [(F, F, F); 6],
 }
 
-#[cfg(all(feature = "metal", not(feature = "field-inline")))]
+#[cfg(all(feature = "metal", target_os = "macos", not(feature = "field-inline")))]
 impl<F: JoltField> ProductUniskipSums<F> {
     fn extension_values(
         &self,
@@ -459,7 +459,7 @@ impl OptimizedProductUniskip {
 
     /// [`UniskipKernel::prepare`] from the pass's sums, for a backend that
     /// formed them over the whole cycle domain itself.
-    #[cfg(all(feature = "metal", not(feature = "field-inline")))]
+    #[cfg(all(feature = "metal", target_os = "macos", not(feature = "field-inline")))]
     pub(crate) fn prepare_from_sums<F: JoltField>(
         session: &mut ProofSession,
         log_t: usize,
@@ -486,7 +486,7 @@ impl OptimizedProductUniskip {
 
     /// # Safety
     /// `observer` is passed to no other `prepare_observed` call.
-    #[cfg(feature = "metal")]
+    #[cfg(all(feature = "metal", target_os = "macos"))]
     pub(crate) unsafe fn prepare_observed<F: JoltField>(
         session: &mut ProofSession,
         log_t: usize,
@@ -681,11 +681,11 @@ impl<F: JoltField> PrepareKernel<F, ProductRemainder<F>> for OptimizedProductRem
     }
 }
 
-#[cfg(feature = "metal")]
+#[cfg(all(feature = "metal", target_os = "macos"))]
 type PreparedProductRemainder<F> =
     Result<Box<dyn SumcheckKernel<F, Relation = ProductRemainder<F>>>, KernelError<F>>;
 
-#[cfg(feature = "metal")]
+#[cfg(all(feature = "metal", target_os = "macos"))]
 impl OptimizedProductRemainder {
     pub(crate) fn prepare_tables_later<F: JoltField>(
         session: &mut ProofSession,
@@ -700,11 +700,11 @@ impl OptimizedProductRemainder {
     }
 }
 
-#[cfg(feature = "metal")]
+#[cfg(all(feature = "metal", target_os = "macos"))]
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 pub(crate) struct OffloadedProductRemainder<F: JoltField>(ProductRemainderKernel<F>);
 
-#[cfg(feature = "metal")]
+#[cfg(all(feature = "metal", target_os = "macos"))]
 impl<F: JoltField> OffloadedProductRemainder<F> {
     pub(crate) fn unfilled(
         session: &mut ProofSession,
@@ -868,7 +868,7 @@ enum ProductTables<F: JoltField> {
         right: PrefixColumn<F>,
     },
     /// A backend holds the dense tables ([`OffloadedProductRemainder`]).
-    #[cfg(feature = "metal")]
+    #[cfg(all(feature = "metal", target_os = "macos"))]
     Offloaded,
 }
 
@@ -1217,7 +1217,7 @@ impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for ProductRemainderKe
         }
         match &self.tables {
             ProductTables::Streamed { .. } => Ok(self.streamed_round(round, previous_claim)?),
-            #[cfg(feature = "metal")]
+            #[cfg(all(feature = "metal", target_os = "macos"))]
             ProductTables::Offloaded => Err(SumcheckError::MissingEvaluationSource {
                 kind: "Spartan product tables held by a backend",
             }
@@ -1328,7 +1328,10 @@ impl<F: JoltField> SumcheckKernel<F> for ProductRemainderKernel<F> {
 
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "test module")]
-#[cfg_attr(feature = "metal", expect(clippy::panic, reason = "test module"))]
+#[cfg_attr(
+    all(feature = "metal", target_os = "macos"),
+    expect(clippy::panic, reason = "test module")
+)]
 mod tests {
     use crate::optimized::parity::ExceptionalEq;
     #[cfg(feature = "field-inline")]
@@ -1777,7 +1780,7 @@ mod tests {
                         }
                     }
                     ProductTables::Streamed { .. } => assert!(round < depth),
-                    #[cfg(feature = "metal")]
+                    #[cfg(all(feature = "metal", target_os = "macos"))]
                     ProductTables::Offloaded => panic!("the optimized kernel keeps its tables"),
                 }
             }
