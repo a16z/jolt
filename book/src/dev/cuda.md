@@ -7,6 +7,7 @@ reduction, RAM read/write, RAM output check and RAM RAF evaluation in
 stage 2, plus Spartan shift, registers claim reduction and instruction
 input in stage 3, register read/write and RAM value checking in stage 4,
 and RAM RA claim reduction, register value evaluation and instruction read RAF in stage 5.
+Stage 6a accelerates the Booleanity address phase.
 Dory uses BN254 Fr and Akita uses Fp128. PCS commitments and openings
 run on the host.
 
@@ -81,6 +82,12 @@ and RAF flags from the resident rows. Each worker keeps its own physical
 prefix and reports which tables are present. The device reduces suffix
 contributions in the address rounds and folds the cycle columns. The host
 assembles the round polynomials and checks the openings.
+
+Booleanity uses the instruction lookup indices, bytecode PCs and packed RAM
+addresses retained by stage 5. A worker builds missing columns from the
+resident rows. Instruction and bytecode padding select address zero. RAM
+padding contributes no address. The host combines the per-worker histograms
+and runs the optimized address rounds.
 
 The first admitted slot that needs trace rows uploads them once per
 proof. Each CUDA worker can reuse two 4 MiB pinned buffers across proofs.
