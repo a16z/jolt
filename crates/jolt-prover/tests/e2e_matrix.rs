@@ -707,7 +707,7 @@ mod matrix {
                     (
                         "RamRaClaimReduction::prepare",
                         "HostRamRa",
-                        format!("jolt_kernels::optimized::ram_ra_claim_reduction::RaReductionKernel<{scalar}, jolt_kernels_cuda::ram_ra::CudaRaScanner>"),
+                        format!("jolt_kernels::optimized::cycle_reduction::CycleReduction<{scalar}, jolt_kernels_cuda::ram_ra::CudaRaScanner, 3, 1>"),
                     ),
                     (
                         "BooleanityAddressPhase::prepare",

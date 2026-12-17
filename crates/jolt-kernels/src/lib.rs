@@ -84,6 +84,7 @@ pub mod __device {
     pub use crate::optimized::claim_reduction::{
         suffix_vars as claim_reduction_suffix_vars, ClaimReductionScanner,
     };
+    pub use crate::optimized::cycle_reduction::{cycle_prefix_vars, CycleScanner};
     pub use crate::optimized::instruction_claim_reduction::OptimizedInstructionClaimReduction;
     pub use crate::optimized::instruction_input::streaming::{
         InstructionInputScan, InstructionInputScanner, InstructionInputTables,
@@ -95,7 +96,6 @@ pub mod __device {
     pub use crate::optimized::precommitted_reduction::InitialValue;
     pub use crate::optimized::prefix_product::SpartanRound;
     pub use crate::optimized::ram_output_check::{RamOutputColumns, RamOutputScanner};
-    pub use crate::optimized::ram_ra_claim_reduction::{ram_ra_prefix_vars, RamRaScanner};
     pub use crate::optimized::ram_raf_evaluation::RamRafScanner;
     pub use crate::optimized::ram_read_write::device::{
         DeviceRamReadWrite, RamAddressBind, RamReadWriteScanner,
