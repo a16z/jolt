@@ -333,6 +333,25 @@ kernels! {
     }
 }
 
+#[repr(u32)]
+#[derive(Clone, Copy)]
+pub enum SelectorMode {
+    Lazy,
+    Materialize,
+    Fused,
+    Dense,
+}
+
+kernels! {
+    pub struct OneHotKernels<F: CudaField> {
+        /// Cover len entries in a buffer of at least 2*len fields.
+        fn one_hot_double(branches: DevicePtrMut<F>, len: u32, r: F);
+        /// One block of whole warps per output, each reading a disjoint
+        /// column of blocks partials. Output and input buffers do not alias.
+        fn one_hot_reduce(partials: DevicePtr<F>, blocks: u32, out: DevicePtrMut<F>);
+    }
+}
+
 kernels! {
     pub struct BooleanityKernels<F: CudaField> {
         /// Clear one u64 per slot.

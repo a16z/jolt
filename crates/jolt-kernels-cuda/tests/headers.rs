@@ -2,8 +2,8 @@ use jolt_field::solinas::Prime128Offset6A23801F as Fp128;
 use jolt_field::Fr;
 use jolt_kernels_cuda::abi::{
     BooleanityKernels, BytecodeKernels, ClaimReductionKernels, InitialKernels, InputKernels,
-    LookupKernels, OutputKernels, ProductKernels, RafKernels, RamCell, RamRwKernels,
-    ReadRafKernels, RegRwKernels, ShiftKernels, ValueKernels,
+    LookupKernels, OneHotKernels, OutputKernels, ProductKernels, RafKernels, RamCell, RamRwKernels,
+    ReadRafKernels, RegRwKernels, SelectorMode, ShiftKernels, ValueKernels,
 };
 use jolt_riscv::trace_row::layout::{
     instruction_mask, FIELDS, FIRST, IMM_NEGATIVE, INTEGER_MASKS, LOAD, SIZE, STORE, VALUES,
@@ -60,6 +60,19 @@ pub fn headers() -> [(&'static str, String); 16] {
     let lookup = format!(
         "{GENERATED}#include <stdint.h>\n\n{}",
         LookupKernels::prototypes()
+    );
+    let mut one_hot = includes.clone();
+    one_hot.push_str(&OneHotKernels::<Fr>::prototypes());
+    one_hot.push_str(&OneHotKernels::<Fp128>::prototypes());
+    let _ = writeln!(
+        one_hot,
+        "namespace jolt {{
+constexpr unsigned lazy = {}, materialize = {}, fused = {}, dense = {};
+}}",
+        SelectorMode::Lazy as u32,
+        SelectorMode::Materialize as u32,
+        SelectorMode::Fused as u32,
+        SelectorMode::Dense as u32,
     );
     let mut booleanity = includes.clone();
     booleanity.push_str(&BooleanityKernels::<Fr>::prototypes());
@@ -194,6 +207,7 @@ struct alignas({}) TraceRow {{
         ("cuda/outer.cuh", outer::header()),
         ("cuda/initial.cuh", initial),
         ("cuda/lookup.cuh", lookup),
+        ("cuda/one_hot.cuh", one_hot),
         ("cuda/booleanity.cuh", booleanity),
         ("cuda/input.cuh", input),
         ("cuda/output.cuh", output),
