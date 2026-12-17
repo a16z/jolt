@@ -366,6 +366,14 @@ kernels! {
         fn booleanity_scatter(lookup: DevicePtr<u64>, pc: DevicePtr<u32>, mapped: DevicePtr<u32>, live: u32, instruction: u32, bytecode: u32, ram: u32, bits: u32, eq: DevicePtr<F>, log_width: u32, stripes: u32, sums: DevicePtrMut<u64>);
         /// One thread per output bucket. Input is the scatter's sums buffer.
         fn booleanity_reduce(sums: DevicePtr<u64>, buckets: u32, stripes: u32, out: DevicePtrMut<F>);
+        /// Cover pairs with whole warps. Physical columns and shifts follow
+        /// booleanity_scatter. There are columns gamma powers and width
+        /// branch tables of columns * 2^bits values. Lazy and materialize
+        /// modes cover 2*pairs*width rows, fused twice that, all fitting u32.
+        /// Dense reads 4*pairs*columns from src. All but lazy write
+        /// 2*pairs*columns to dst. Split equality at inner/outer covers
+        /// pairs with log_width <32. Emit three partials per block. No aliasing.
+        fn booleanity_cycle(lookup: DevicePtr<u64>, pc: DevicePtr<u32>, mapped: DevicePtr<u32>, live: u32, instruction: u32, bytecode: u32, ram: u32, bits: u32, branches: DevicePtr<F>, src: DevicePtr<F>, dst: DevicePtrMut<F>, pairs: u32, width: u32, mode: u32, r: F, gamma: DevicePtr<F>, active: u32, need_one: u32, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, partials: DevicePtrMut<F>);
     }
 }
 

@@ -15,8 +15,8 @@ use jolt_verifier::stages::stage6b::booleanity::Booleanity;
 use jolt_witness::{JoltWitnessPlane, WitnessError};
 
 use super::{
-    ColumnSelector, CycleTables, OptimizedBooleanityAddressKernel, OptimizedBooleanityCycleKernel,
-    SelectedValues,
+    BooleanityCycleScanner, ColumnSelector, CycleTables, OptimizedBooleanityAddressKernel,
+    OptimizedBooleanityCycleKernel, SelectedValues,
 };
 use crate::optimized::one_hot_histograms::{pushforward_access, HistogramRow};
 use crate::optimized::streaming::{DenseCap, RowIndexSource, StreamedFoldedRa, DENSE_CAP};
@@ -139,7 +139,7 @@ impl<F: JoltField> OptimizedBooleanityCycleKernel<F> {
         cap: DenseCap,
     ) -> Result<Self, KernelError<F>> {
         let log_t = inputs.relation.dimensions().log_t;
-        Self::prepare(witness, inputs, |selectors, tables| {
+        Self::prepare(witness, inputs, |selectors, tables, _, _| {
             let selectors =
                 StreamedFoldedRa::new(tables, ResidentChunks { selectors }, rows, log_t, cap)?;
             // A one-cycle domain has no bind to materialize at.
@@ -149,7 +149,9 @@ impl<F: JoltField> OptimizedBooleanityCycleKernel<F> {
             })
         })
     }
+}
 
+impl<F: JoltField, S: BooleanityCycleScanner<F>> OptimizedBooleanityCycleKernel<F, S> {
     /// A round before the rows materialize: the default round's constant and
     /// leading coefficients of `q`, from the family's pair sums. A failed
     /// `q(1)` pass is held and returned, so its placeholder zero never reaches

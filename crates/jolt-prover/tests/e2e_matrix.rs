@@ -715,6 +715,11 @@ mod matrix {
                         format!("jolt_kernels::optimized::booleanity::OptimizedBooleanityAddressKernel<{scalar}, jolt_kernels_cuda::booleanity::CudaBooleanity>"),
                     ),
                     (
+                        "Booleanity::prepare",
+                        "OptimizedBooleanityCycleKernel",
+                        format!("jolt_kernels::optimized::booleanity::OptimizedBooleanityCycleKernel<{scalar}, jolt_kernels_cuda::booleanity::CudaBooleanityCycle>"),
+                    ),
+                    (
                         "BytecodeReadRafAddressPhase::prepare",
                         "bytecode_read_raf::AddressKernel",
                         format!("jolt_kernels::optimized::bytecode_read_raf::address::DeviceBytecodeAddress<{scalar}, jolt_kernels_cuda::bytecode::CudaBytecodeAddress>"),

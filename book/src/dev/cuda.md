@@ -94,7 +94,10 @@ Booleanity uses the instruction lookup indices, bytecode PCs and packed RAM
 addresses retained by stage 5. A worker builds missing columns from the
 resident rows. Instruction and bytecode padding select address zero. RAM
 padding contributes no address. The host combines the per-worker histograms
-and runs the optimized address rounds.
+and runs the optimized address rounds. In the stage 6b cycle phase the
+workers expand branch weights lazily and fuse binding with evaluation.
+At 32 pairs per worker the host gathers the bound columns and finishes
+the dense rounds. Even columns with zero batching weight are opened.
 
 The first admitted slot that needs trace rows uploads them once per
 proof. Each CUDA worker can reuse two 4 MiB pinned buffers across proofs.
