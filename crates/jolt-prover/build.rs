@@ -41,8 +41,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let header = fs::read_to_string(&header_path)?;
     let declarations = header.split_whitespace().collect::<Vec<_>>().join(" ");
     for prototype in [
-        "long mi_option_get(mi_option_t option);",
-        "void mi_option_set_default(mi_option_t option, long value);",
+        "mi_decl_export long mi_option_get(mi_option_t option);",
+        "mi_decl_export void mi_option_set_default(mi_option_t option, long value);",
     ] {
         if !declarations.contains(prototype) {
             return Err(format!("`{prototype}` not declared in {}", header_path.display()).into());
