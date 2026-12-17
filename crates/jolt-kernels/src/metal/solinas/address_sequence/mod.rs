@@ -1564,9 +1564,11 @@ mod tests {
 
     use jolt_field::Ring as _;
     use jolt_lookup_tables::LookupBits;
+    use jolt_witness::witnesses::FusedInc;
 
     use super::*;
     use crate::metal::solinas::fault_injection::FailNextCommitGuard;
+    use crate::optimized::instruction_read_raf::{InstructionCycleRow, MetalAddressPhaseSums};
 
     fn test_phase_table(seed: AkitaField) -> [Fp128; ADDRESS_RAF_BINS] {
         std::array::from_fn(|i| {
@@ -1684,57 +1686,33 @@ mod tests {
         suffix_len: u32,
         actual: &AddressPhaseSums,
     ) {
-        let mut expected_raf = vec![AkitaField::zero(); ADDRESS_RAF_LANES * ADDRESS_RAF_BINS];
-        let mut table_rows = vec![Vec::new(); ADDRESS_SUFFIX_TABLES];
-        let suffix_mask = if suffix_len == 0 {
-            0u128
-        } else {
-            (1u128 << suffix_len) - 1
-        };
-        let upper_mask = if suffix_len > 64 {
-            (1u64 << (suffix_len - 64)) - 1
-        } else {
-            0u64
-        };
-        for (row, (scan, _)) in sources.iter().enumerate() {
-            if let Some(t) = scan.table {
-                table_rows[t].push(row);
-            }
-            let chunk = ((scan.lookup >> suffix_len) as usize) & (ADDRESS_RAF_BINS - 1);
-            let masked = scan.lookup & suffix_mask;
-            let w = host_weights[row];
-            if !scan.raf {
-                let (x, y) = LookupBits::new(scan.lookup, suffix_len as usize).uninterleave();
-                expected_raf[chunk] += w;
-                expected_raf[ADDRESS_RAF_BINS + chunk] += w * AkitaField::from_u64(u64::from(x));
-                expected_raf[2 * ADDRESS_RAF_BINS + chunk] +=
-                    w * AkitaField::from_u64(u64::from(y));
-            } else {
-                expected_raf[3 * ADDRESS_RAF_BINS + chunk] += w;
-                expected_raf[4 * ADDRESS_RAF_BINS + chunk] += w * AkitaField::from_u128(masked);
-                if suffix_len <= 64 || ((masked >> 64) as u64) == upper_mask {
-                    expected_raf[5 * ADDRESS_RAF_BINS + chunk] += w;
-                }
-            }
-        }
-        let raf_fp: Vec<_> = expected_raf.iter().map(Fp128::from_jolt_field).collect();
+        let rows: Vec<_> = sources
+            .iter()
+            .map(|(scan, _)| {
+                InstructionCycleRow::new(scan.lookup, scan.table, scan.raf, 0, None, FusedInc(0))
+            })
+            .collect();
+        let host = MetalAddressPhaseSums::from_host_scan(&rows, host_weights, suffix_len as usize);
         let raf = actual.raf();
-        for (i, lane) in [
-            raf.shift_half(),
-            raf.left(),
-            raf.right(),
-            raf.shift_full(),
-            raf.identity(),
-            raf.upper_all_ones(),
+        for (i, (lane, host)) in [
+            (raf.shift_half(), host.shift_half),
+            (raf.left(), host.left),
+            (raf.right(), host.right),
+            (raf.shift_full(), host.shift_full),
+            (raf.identity(), host.identity),
+            (raf.upper_all_ones(), host.upper_all_ones),
         ]
         .into_iter()
         .enumerate()
         {
-            assert_eq!(
-                lane,
-                &raf_fp[i * ADDRESS_RAF_BINS..(i + 1) * ADDRESS_RAF_BINS],
-                "{label} raf[{i}] @ {suffix_len}"
-            );
+            let host: Vec<_> = host.iter().map(Fp128::from_jolt_field).collect();
+            assert_eq!(lane, host.as_slice(), "{label} raf[{i}] @ {suffix_len}");
+        }
+        let mut table_rows = vec![Vec::new(); ADDRESS_SUFFIX_TABLES];
+        for (row, (scan, _)) in sources.iter().enumerate() {
+            if let Some(t) = scan.table {
+                table_rows[t].push(row);
+            }
         }
         for table in tables {
             let actual_tbl = actual.suffix().table(table.index()).unwrap();
@@ -1780,7 +1758,7 @@ mod tests {
     }
 
     #[test]
-    fn latest_suffix_abi_and_all_specializations_match_cpu_oracle() {
+    fn suffix_abi_and_all_specializations_match_cpu_oracle() {
         let tables: Vec<_> = LookupTableKind::<RISCV_XLEN>::iter().collect();
         let lookups = boundary_lookups();
         let mut sources = Vec::new();

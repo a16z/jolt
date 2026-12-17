@@ -1299,7 +1299,21 @@ impl<F: JoltField> TableScan<F> {
     }
 }
 
-impl<F: JoltField> PhaseScan<'_, F> {
+impl<'a, F: JoltField> PhaseScan<'a, F> {
+    fn new(condense: Option<(usize, &'a [F])>, suffix_len: usize, address_bits: usize) -> Self {
+        Self {
+            condense,
+            suffix_len,
+            suffix_mask: if suffix_len == 128 {
+                u128::MAX
+            } else {
+                (1u128 << suffix_len) - 1
+            },
+            upper_suffix_bits: suffix_len.saturating_sub(address_bits / 2),
+            tables: LookupTableKind::<RISCV_XLEN>::iter().collect(),
+        }
+    }
+
     /// Scans the trace in parallel tasks of consecutive blocks, condensing
     /// `u_evals` in place.
     fn run(
@@ -1941,17 +1955,11 @@ impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
         let previous = phase
             .checked_sub(1)
             .map(|previous| (previous, self.suffix_len(previous)));
-        let scan = PhaseScan {
-            condense: previous.map(|(previous, shift)| (shift, self.v_tables[previous].as_slice())),
+        let scan = PhaseScan::new(
+            previous.map(|(previous, shift)| (shift, self.v_tables[previous].as_slice())),
             suffix_len,
-            suffix_mask: if suffix_len == 128 {
-                u128::MAX
-            } else {
-                (1u128 << suffix_len) - 1
-            },
-            upper_suffix_bits: suffix_len.saturating_sub(self.address_bits() / 2),
-            tables: LookupTableKind::<RISCV_XLEN>::iter().collect(),
-        };
+            self.address_bits(),
+        );
         Ok(match &self.rows {
             ScanRows::Collected { rows, blocks } => scan.run(
                 blocks,

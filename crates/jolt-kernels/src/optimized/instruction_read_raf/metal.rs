@@ -11,6 +11,36 @@ pub(crate) struct MetalAddressPhaseSums<F> {
     pub(crate) suffixes: Vec<Option<Vec<F>>>,
 }
 
+#[cfg(test)]
+impl<F: JoltField> MetalAddressPhaseSums<F> {
+    /// One address phase of the production host scan over `rows` at the
+    /// already condensed `weights`: the oracle of the Metal address-phase tests.
+    pub(crate) fn from_host_scan(
+        rows: &[InstructionCycleRow],
+        weights: &[F],
+        suffix_len: usize,
+    ) -> Self {
+        let blocks: Vec<_> = rows.chunks(SCAN_BLOCK).map(ScanBlock::new).collect();
+        let mut range: Vec<_> = blocks.iter().map(|_| None).collect();
+        let mut u_evals = weights.to_vec();
+        let PhaseSums { raf, suffixes } = PhaseScan::new(None, suffix_len, 2 * RISCV_XLEN).run(
+            &blocks,
+            &mut range,
+            rows,
+            &mut u_evals,
+        );
+        Self {
+            shift_half: raf.shift_half,
+            left: raf.left,
+            right: raf.right,
+            shift_full: raf.shift_full,
+            identity: raf.identity,
+            upper_all_ones: raf.upper_all_ones,
+            suffixes,
+        }
+    }
+}
+
 pub(crate) struct CycleGather<'a, F> {
     pub(crate) val: &'a [F],
     /// One table per 16-bit lookup-index chunk, most-significant first.
