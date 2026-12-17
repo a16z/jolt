@@ -371,6 +371,16 @@ kernels! {
 
 kernels! {
     pub struct BytecodeKernels<F: CudaField> {
+        /// Cover len cycles, with live <= len physical rows. 2^log_width divides
+        /// len and log_width < 32. eq holds terms+fused pairs of factors of
+        /// lengths 2^log_width and len/2^log_width. Output one len-column, or
+        /// three when fused is positive.
+        fn bytecode_coefficients(rows: DevicePtr<u8>, live: u32, len: u32, eq: DevicePtr<F>, log_width: u32, terms: u32, fused: u32, entry: F, out: DevicePtrMut<F>);
+        /// Cover len/2 pairs in whole warps. Use live PC entries and the branch
+        /// and dense tables from one_hot::Tables::step. Read one extra column
+        /// (three for fused) of len rows, or 2*len when folding into bound.
+        /// Emit degree <= BYTECODE_MAX_DEGREE partials per block unless gathering.
+        fn bytecode_cycle(pc: DevicePtr<u32>, live: u32, cols: u32, bits: u32, branches: DevicePtr<F>, src: DevicePtr<F>, dst: DevicePtrMut<F>, len: u32, width: u32, mode: u32, r: F, degree: u32, fused: u32, fold: u32, gather: u32, extra: DevicePtr<F>, bound: DevicePtrMut<F>, partials: DevicePtrMut<F>);
         /// Cover n u64 slots of sums.
         fn bytecode_clear(sums: DevicePtrMut<u64>, n: u32);
         /// Cover live complete rows with PC < words. Each stage has 2^log_width
@@ -390,3 +400,5 @@ kernels! {
         fn bytecode_finish(src: DevicePtr<F>, terms: u32, r: F, out: DevicePtrMut<F>);
     }
 }
+
+pub const BYTECODE_MAX_DEGREE: usize = 10;

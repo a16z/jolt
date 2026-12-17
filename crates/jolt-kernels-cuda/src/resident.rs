@@ -17,6 +17,7 @@ use crate::abi::{
 };
 use crate::booleanity::BooleanityRequest;
 use crate::bytecode::{BytecodeRequest, BytecodeWorker};
+use crate::bytecode_cycle::CycleRequest;
 use crate::claim_reduction::{Reduction, Scan};
 use crate::hot::{Domain, HotWorker};
 use crate::initial::InitialRequest;
@@ -132,6 +133,7 @@ enum Request {
     Lookup,
     ReadRaf(ReadRafRequest),
     Bytecode(BytecodeRequest),
+    BytecodeCycle(CycleRequest),
     Reg(RegRequest),
     Ram(RamRequest),
     GatherRam(Scalar),
@@ -218,6 +220,14 @@ impl GangService for Worker {
                 )?;
                 return Ok((Reply::Tables(tables), context.take_transfers()));
             }
+            Request::BytecodeCycle(request) => self.bytecode.cycle(
+                context,
+                id,
+                Self::rows(&self.traces, id)?,
+                self.hot.get(id)?,
+                &self.one_hot,
+                request,
+            )?,
             Request::Bytecode(request) => self.bytecode.handle(
                 context,
                 id,
@@ -525,6 +535,13 @@ impl ResidentTrace {
                     violation: Violation::MissingAllocation,
                 }),
             })
+    }
+
+    pub fn bytecode_cycle(
+        &self,
+        requests: impl Iterator<Item = CycleRequest>,
+    ) -> Result<Vec<Vec<Scalar>>, CudaError> {
+        self.wave(requests.map(Request::BytecodeCycle))
     }
 
     pub fn bytecode(

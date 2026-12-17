@@ -81,6 +81,8 @@ pub mod __device {
     pub use crate::optimized::bytecode_read_raf::address::{
         BytecodeAddressInput, BytecodeAddressScanner,
     };
+    pub use crate::optimized::bytecode_read_raf::cycle::{BytecodeCycleScanner, BytecodeCycleStep};
+    pub use crate::optimized::bytecode_read_raf::BytecodeCycleInput;
     pub use crate::optimized::claim_reduction::{
         suffix_vars as claim_reduction_suffix_vars, ClaimReductionScanner,
     };

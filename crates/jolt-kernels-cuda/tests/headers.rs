@@ -3,7 +3,7 @@ use jolt_field::Fr;
 use jolt_kernels_cuda::abi::{
     BooleanityKernels, BytecodeKernels, ClaimReductionKernels, InitialKernels, InputKernels,
     LookupKernels, OneHotKernels, OutputKernels, ProductKernels, RafKernels, RamCell, RamRwKernels,
-    ReadRafKernels, RegRwKernels, SelectorMode, ShiftKernels, ValueKernels,
+    ReadRafKernels, RegRwKernels, SelectorMode, ShiftKernels, ValueKernels, BYTECODE_MAX_DEGREE,
 };
 use jolt_riscv::trace_row::layout::{
     instruction_mask, FIELDS, FIRST, IMM_NEGATIVE, INTEGER_MASKS, LOAD, SIZE, STORE, VALUES,
@@ -34,6 +34,10 @@ pub fn headers() -> [(&'static str, String); 17] {
     let mut bytecode = includes.clone();
     bytecode.push_str(&BytecodeKernels::<Fr>::prototypes());
     bytecode.push_str(&BytecodeKernels::<Fp128>::prototypes());
+    let _ = writeln!(
+        bytecode,
+        "namespace bytecode {{ constexpr unsigned max_degree = {BYTECODE_MAX_DEGREE}; }}"
+    );
 
     let mut shift = includes.clone();
     shift.push_str(&ShiftKernels::<Fr>::prototypes());
