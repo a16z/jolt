@@ -134,11 +134,13 @@ pub(crate) enum BooleanityRequest {
         pairs: usize,
         plan: RoundPlan,
     },
-    Round {
-        pairs: usize,
-        bind: Option<Scalar>,
-        need_one: bool,
-    },
+    Round(CycleRound),
+}
+
+pub(crate) struct CycleRound {
+    pairs: usize,
+    bind: Option<Scalar>,
+    need_one: bool,
 }
 
 impl BooleanityScanner<Scalar> for CudaBooleanity {
@@ -332,10 +334,12 @@ impl BooleanityCycleScanner<Scalar> for CudaBooleanityCycle {
     ) -> Result<BooleanityCycleScan<Scalar>, SumcheckKernelError<Scalar>> {
         let workers = self.trace.workers();
         let pairs = pairs / workers;
-        let requests = (0..workers).map(|_| BooleanityRequest::Round {
-            pairs,
-            bind,
-            need_one,
+        let requests = (0..workers).map(|_| {
+            BooleanityRequest::Round(CycleRound {
+                pairs,
+                bind,
+                need_one,
+            })
         });
         let shards = self.trace.booleanity(requests).map_err(round_error)?;
         if pairs == GATHER_PAIRS {
@@ -421,26 +425,14 @@ impl BooleanityWorker {
                 let _ = self.cycles.insert(id, state);
                 Ok(Vec::new())
             }
-            BooleanityRequest::Round {
-                pairs,
-                bind,
-                need_one,
-            } => {
+            BooleanityRequest::Round(round) => {
                 let state = self.cycles.get_mut(&id).ok_or(CudaError::Contract {
                     operation: "booleanity cycle round",
                     violation: Violation::MissingAllocation,
                 })?;
-                let result = state.round(
-                    stream,
-                    &self.kernels,
-                    common,
-                    hot,
-                    lookup,
-                    pairs,
-                    bind,
-                    need_one,
-                )?;
-                if pairs == GATHER_PAIRS {
+                let gather = round.pairs == GATHER_PAIRS;
+                let result = state.round(stream, &self.kernels, common, hot, lookup, round)?;
+                if gather {
                     self.release(id);
                 }
                 Ok(result)
@@ -461,10 +453,13 @@ impl CycleState {
         common: &OneHot,
         hot: &Hot,
         lookup: &Lookup,
-        pairs: usize,
-        bind: Option<Scalar>,
-        need_one: bool,
+        round: CycleRound,
     ) -> Result<Vec<Scalar>, CudaError> {
+        let CycleRound {
+            pairs,
+            bind,
+            need_one,
+        } = round;
         let level = self.scratch.next(pairs, bind.is_some())?;
         let step = self.tables.step(common, stream, pairs, bind)?;
         let blocks = dimension(pairs)?.div_ceil(THREADS);
