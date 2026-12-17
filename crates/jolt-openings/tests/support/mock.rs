@@ -59,6 +59,8 @@ where
     type VerifierSetup = ();
     type VerificationContext<'a> = ();
 
+    const INSTANCE_TAG: &'static [u8] = b"";
+
     fn verify(
         commitment: &Self::Output,
         point: &[Self::Field],

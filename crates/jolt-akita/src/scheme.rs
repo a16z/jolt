@@ -545,6 +545,8 @@ impl VerifierCommitmentScheme for AkitaScheme {
     type VerifierSetup = AkitaVerifierSetup;
     type VerificationContext<'a> = AkitaVerificationContext<'a>;
 
+    const INSTANCE_TAG: &'static [u8] = AkitaVerifierScheme::INSTANCE_TAG;
+
     fn verify(
         commitment: &Self::Output,
         point: &[Self::Field],
