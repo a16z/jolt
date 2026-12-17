@@ -1,9 +1,8 @@
 use std::collections::HashMap;
-use std::ops::Range;
 use std::sync::Arc;
 
 use jolt_cuda::{AbiType, Context, CudaError, Grid, Lane, Module, Violation};
-use jolt_kernels::__device::{RamOutputColumns, RamOutputScanner, SpartanRound};
+use jolt_kernels::__device::{RamOutputColumns, RamOutputScanner};
 use jolt_kernels::{OptimizedBackend, ProofSession, ProverInputs, SumcheckKernelError};
 use jolt_verifier::stages::stage2::ram_output_check::RamOutputCheck;
 use jolt_witness::JoltWitnessPlane;
@@ -12,15 +11,11 @@ use crate::abi::OutputKernels;
 use crate::prefix::dimension;
 use crate::ram::RamFinal;
 use crate::resident::{ResidentTrace, Runtime};
-use crate::rounds::{
-    download, round_error, upload, Buffer, RoundPlan, RoundScratch, TERMS, THREADS,
-};
+use crate::rounds::{download, round_error, upload, Buffer, THREADS};
 use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext, TraceUse};
 use crate::Scalar;
 
 type Relation = RamOutputCheck<Scalar>;
-// The host samples only the active IO mask after gathering.
-const HOST_PAIRS: usize = 512;
 const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/output.fatbin"));
 
 pub(crate) struct Output;
@@ -30,7 +25,7 @@ impl Output {
         if log_k == 0 {
             return 0;
         }
-        3 * (1usize << log_k) + RoundScratch::fields(log_k, 1)
+        (1usize << log_k) + 3 * (1usize << log_k.div_ceil(2))
     }
 }
 
@@ -54,7 +49,7 @@ impl DeviceKernel<Relation> for Output {
         let fold = cx.stage2_fold_fields();
         cx.plan(TraceUse::AddressOnly, |worker| {
             let fields = if worker == 0 {
-                (2 * addresses).max(fold) + Self::retained_fields(log_k)
+                (2 * addresses + (1usize << (log_k / 2))).max(fold) + Self::retained_fields(log_k)
             } else {
                 fold
             };
@@ -71,10 +66,10 @@ impl DeviceKernel<Relation> for Output {
         inputs: ProverInputs<'_, Scalar, Relation>,
     ) -> Kernel<Relation> {
         let trace = ResidentTrace::acquire(runtime, session, plan)?;
-        OptimizedBackend::ram_output_with_scanner(session, witness, inputs, |columns| {
-            let request = OutputRequest::tables(columns).map_err(device_error)?;
-            let first = trace.output(request).map_err(device_error)?;
-            Ok(CudaOutputScanner { trace, first })
+        OptimizedBackend::ram_output_with_scanner(session, witness, inputs, |columns, cuts| {
+            let request = OutputRequest::project(columns, cuts);
+            let sums = trace.output(request).map_err(device_error)?;
+            Ok((CudaOutputScanner { trace }, sums))
         })
     }
 }
@@ -82,80 +77,51 @@ impl DeviceKernel<Relation> for Output {
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 pub(crate) struct CudaOutputScanner {
     trace: Arc<ResidentTrace>,
-    first: Vec<Scalar>,
 }
 
 pub(crate) enum OutputRequest {
-    Tables {
-        plan: RoundPlan,
+    Project {
         image: Vec<Scalar>,
-        mask: Range<usize>,
-        io: Vec<Scalar>,
+        cuts: [usize; 4],
+        height: usize,
+        inputs: Vec<Scalar>,
         io_start: usize,
     },
-    Round {
-        pairs: usize,
-        bind: Scalar,
-    },
+    Fold(Vec<Scalar>),
 }
 
 impl OutputRequest {
-    fn tables(columns: RamOutputColumns<'_, Scalar>) -> Result<Self, CudaError> {
-        let plan = RoundPlan::through(columns.gruen, 1, HOST_PAIRS)?
-            .pop()
-            .ok_or(CudaError::Contract {
-                operation: "RAM output equality tables",
-                violation: Violation::MissingAllocation,
-            })?;
-        Ok(Self::Tables {
-            plan,
+    fn project(columns: RamOutputColumns<'_, Scalar>, cuts: [usize; 4]) -> Self {
+        let high = columns.gruen.e_out_current();
+        Self::Project {
             image: columns.val_final,
-            mask: columns.io_mask,
-            io: columns.val_io.to_vec(),
+            cuts,
+            height: high.len(),
+            inputs: [high, columns.val_io].concat(),
             io_start: columns.io_start,
-        })
+        }
     }
 }
 
 impl RamOutputScanner<Scalar> for CudaOutputScanner {
-    fn round(
-        &mut self,
-        bind: Option<Scalar>,
-        pairs: usize,
-    ) -> Result<SpartanRound<Scalar>, SumcheckKernelError<Scalar>> {
-        let values = match bind {
-            Some(bind) => self
-                .trace
-                .output(OutputRequest::Round { pairs, bind })
-                .map_err(round_error)?,
-            None => std::mem::take(&mut self.first),
-        };
-        if pairs <= HOST_PAIRS {
-            if values.len() != 4 * pairs {
-                return Err(SumcheckKernelError::InvariantViolation {
-                    reason: "invalid RAM output factor count",
-                });
-            }
-            return Ok(SpartanRound::Dense(values.as_chunks::<2>().0.to_vec()));
-        }
-        let [zero, infinity, one] =
-            values
-                .try_into()
-                .map_err(|_| SumcheckKernelError::InvariantViolation {
-                    reason: "invalid RAM output endpoint count",
-                })?;
-        Ok(SpartanRound::Endpoints {
-            zero,
-            infinity,
-            one,
-        })
+    fn fold(&mut self, weights: &[Scalar]) -> Result<Vec<Scalar>, SumcheckKernelError<Scalar>> {
+        self.trace
+            .output(OutputRequest::Fold(weights.to_vec()))
+            .map_err(round_error)
     }
 }
 
 struct Tables {
-    data: Buffer,
-    spare: Buffer,
-    scratch: RoundScratch,
+    image: Buffer,
+    scratch: Buffer,
+    width: usize,
+}
+
+fn invalid() -> CudaError {
+    CudaError::Contract {
+        operation: "RAM output projection",
+        violation: Violation::MissingAllocation,
+    }
 }
 
 pub(crate) struct OutputWorker {
@@ -190,96 +156,93 @@ impl OutputWorker {
         request: OutputRequest,
     ) -> Result<Vec<Scalar>, CudaError> {
         let stream = context.stream(Lane::Compute);
-        let (pairs, bind) = match request {
-            OutputRequest::Tables {
-                plan,
+        match request {
+            OutputRequest::Project {
                 image,
-                mask,
-                io,
+                cuts,
+                height,
+                inputs,
                 io_start,
             } => {
                 let len = image.len();
-                let n = dimension(len)?;
-                let mut data = Buffer::alloc(stream, 2 * len)?;
-                let io = upload(stream, &io)?;
+                let [first, begin, end, past] = cuts;
+                if !len.is_power_of_two()
+                    || len > 1 << 31
+                    || height != 1 << (len.ilog2() / 2)
+                    || inputs.len() < height
+                    || io_start > len
+                    || inputs.len() - height > len - io_start
+                    || !(first <= begin && begin <= end && end <= past && past <= height)
+                    || begin - first > 1
+                    || past - end > 1
+                {
+                    return Err(invalid());
+                }
+                let width = len / height;
+                let mut data = Buffer::alloc(stream, len)?;
+                let mut scratch = Buffer::alloc(stream, 3 * width)?;
+                let args = upload(stream, &inputs)?;
                 final_ram.for_output(context, id, &image, |values| {
-                    // SAFETY: for_output checks the image length. The kernel guards
-                    // the IO read by its slice length and emits two fields per word.
+                    // SAFETY: for_output checks len = height × width. Cuts
+                    // partition a subset of height rows. Inputs pack height
+                    // weights before the public slice, scratch holds three rows.
                     unsafe {
-                        self.kernels.output_tables.launch(
+                        self.kernels.output_project.launch(
                             stream,
-                            Grid::new(n.div_ceil(THREADS), THREADS),
+                            Grid::new(dimension(width)?, THREADS),
                             values,
-                            n,
-                            dimension(mask.start)?,
-                            dimension(mask.end)?,
-                            &io,
+                            dimension(height)?,
+                            dimension(first)?,
+                            dimension(begin)?,
+                            dimension(end)?,
+                            dimension(past)?,
+                            &args,
                             dimension(io_start)?,
-                            dimension(io.len())?,
+                            dimension(inputs.len() - height)?,
                             &mut data,
+                            &mut scratch,
                         )
                     }
                 })?;
-                if len / 2 <= HOST_PAIRS {
-                    return download(stream, &data, 2 * len);
-                }
+                let sums = download(stream, &scratch, scratch.len())?;
                 let _ = self.tables.insert(
                     id,
                     Tables {
-                        data,
-                        spare: Buffer::alloc(stream, len)?,
-                        scratch: RoundScratch::new(stream, plan, len / 2)?,
+                        image: data,
+                        scratch,
+                        width,
                     },
                 );
-                (len / 2, None)
+                Ok(sums)
             }
-            OutputRequest::Round { pairs, bind } => (pairs, Some(bind)),
-        };
-        let tables = self.tables.get_mut(&id).ok_or(CudaError::Contract {
-            operation: "RAM output round",
-            violation: Violation::MissingAllocation,
-        })?;
-        let scratch = &mut tables.scratch;
-        let eq = scratch.next(pairs, bind.is_some())?;
-        let n = dimension(pairs)?;
-        let blocks = n.div_ceil(THREADS);
-        // SAFETY: next checks the factor and weight dimensions. A bind
-        // halves the number of rows into a disjoint buffer. Each block
-        // writes three partials within the initial round's capacity.
-        unsafe {
-            self.kernels.output_round.launch(
-                stream,
-                Grid::new(blocks, THREADS),
-                &tables.data,
-                n,
-                u32::from(bind.is_some()),
-                bind.unwrap_or_default(),
-                &mut tables.spare,
-                &scratch.weights,
-                eq.log_width,
-                eq.inner,
-                eq.outer,
-                &mut scratch.partials,
-            )?;
+            OutputRequest::Fold(weights) => {
+                let Tables {
+                    image,
+                    mut scratch,
+                    width,
+                } = self.tables.remove(&id).ok_or_else(invalid)?;
+                let height = image.len() / width;
+                if weights.len() != width {
+                    return Err(invalid());
+                }
+                let bits = weights
+                    .into_iter()
+                    .map(AbiType::to_device)
+                    .collect::<Vec<_>>();
+                scratch.copy_in(stream, height, &bits)?;
+                // SAFETY: height <= width. The row outputs and the low
+                // weights fit disjointly in the three-row projection scratch.
+                unsafe {
+                    self.kernels.output_fold.launch(
+                        stream,
+                        Grid::new(dimension(height)?, THREADS),
+                        &image,
+                        dimension(width)?,
+                        &mut scratch,
+                    )?;
+                }
+                download(stream, &scratch, height)
+            }
         }
-        if bind.is_some() {
-            std::mem::swap(&mut tables.data, &mut tables.spare);
-        }
-        if pairs <= HOST_PAIRS {
-            let values = download(stream, &tables.data, 4 * pairs)?;
-            self.release(id);
-            return Ok(values);
-        }
-        // SAFETY: one block per endpoint reads the partials just produced.
-        unsafe {
-            self.kernels.output_reduce.launch(
-                stream,
-                Grid::new(TERMS as u32, THREADS),
-                &scratch.partials,
-                blocks,
-                &mut scratch.out,
-            )?;
-        }
-        download(stream, &scratch.out, TERMS)
     }
 }
