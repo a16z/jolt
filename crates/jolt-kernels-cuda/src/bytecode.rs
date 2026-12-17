@@ -17,7 +17,7 @@ use crate::abi::BytecodeKernels;
 use crate::bytecode_cycle::CycleTables;
 use crate::hot::{Hot, HotSource};
 use crate::prefix::{dimension, MIN_CYCLES};
-use crate::resident::{CycleRows, ResidentTrace, Runtime};
+use crate::resident::{DeviceRows, ResidentTrace, Runtime};
 use crate::rounds::{combine, download, round_error, upload, Buffer, THREADS};
 use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
@@ -112,10 +112,7 @@ impl DeviceKernel<Relation> for Bytecode {
             + shape.slots() * size_of::<u64>();
         let rounds = ProductTables::scratch(shape.cells(), STAGES + 1) * size_of::<Device>();
         let scratch = 2 * shape.cells() * size_of::<Device>() + scatter.max(rounds);
-        let project = CycleRows::project(local, cx.lookup);
-        cx.one_hot_with(HotSource::Addresses, |live| {
-            scratch + CycleRows::update_bytes(project, live)
-        })
+        cx.one_hot(HotSource::Addresses, scratch)
     }
 
     fn prepare(
@@ -142,7 +139,6 @@ struct CudaBytecodeAddress {
 pub(crate) enum BytecodeRequest {
     Start {
         shape: Shape,
-        project: bool,
         fused: Range<usize>,
         eq: Vec<Scalar>,
         inputs: Arc<Vec<Device>>,
@@ -200,10 +196,6 @@ impl BytecodeAddressScanner<Scalar> for CudaBytecodeAddress {
             .enumerate()
             .map(|(worker, eq)| BytecodeRequest::Start {
                 shape,
-                project: CycleRows::project(
-                    self.trace.cycles / workers,
-                    self.trace.lookup.get().is_some(),
-                ),
                 eq,
                 inputs: Arc::clone(&inputs),
                 fused: input.fused.clone(),
@@ -392,7 +384,7 @@ impl BytecodeWorker {
         &mut self,
         context: &Context,
         id: u64,
-        rows: &mut CycleRows,
+        rows: &DeviceRows,
         hot: &Hot,
         request: BytecodeRequest,
     ) -> Result<Vec<Scalar>, CudaError> {
@@ -400,7 +392,6 @@ impl BytecodeWorker {
         match request {
             BytecodeRequest::Start {
                 shape,
-                project,
                 fused,
                 eq,
                 inputs,
@@ -436,8 +427,6 @@ impl BytecodeWorker {
                 let mut src = Buffer::alloc(stream, 2 * cells)?;
                 {
                     let mut sums = DeviceBuffer::alloc(stream, n as usize)?;
-                    let mut updates =
-                        DeviceBuffer::alloc(stream, CycleRows::update_bytes(project, live))?;
                     let live = dimension(live)?;
                     let eq = upload(stream, &eq)?;
                     let mut data = Buffer::alloc(stream, inputs.len())?;
@@ -445,7 +434,6 @@ impl BytecodeWorker {
                     // SAFETY: Hot validated PC < the program length and
                     // AddressGeometry checked that length against words.
                     // Each stage owns a disjoint range of words buckets.
-                    // The output is null or an aligned device allocation for live update pairs.
                     unsafe {
                         self.kernels.bytecode_clear.launch(
                             stream,
@@ -457,7 +445,9 @@ impl BytecodeWorker {
                             self.kernels.bytecode_push.launch(
                                 stream,
                                 Grid::new(live.div_ceil(THREADS), THREADS),
-                                rows.full()?,
+                                &rows.values,
+                                &rows.ids,
+                                &rows.tails,
                                 &hot.pc,
                                 live,
                                 dimension(words)?,
@@ -468,11 +458,7 @@ impl BytecodeWorker {
                                 width.ilog2(),
                                 dimension(height)?,
                                 &mut sums,
-                                &mut updates,
                             )?;
-                        }
-                        if project {
-                            *rows = CycleRows::Updates(updates);
                         }
                         self.kernels.bytecode_terms.launch(
                             stream,

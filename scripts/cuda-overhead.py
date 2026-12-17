@@ -70,10 +70,15 @@ def report(db, summary):
 
     pools = calls["cuMemAllocFromPoolAsync"]
     first_copy = trace[0]["start"]
-    trace_alloc = [r for r in pools if r["start"] < first_copy]
-    scratch = [r for r in pools if r["start"] >= first_copy]
+    last_copy = trace[-1]["start"]
+    # DeviceRows allocates values and IDs immediately before upload, then
+    # tails during upload. Legacy captures have one allocation and no tails.
+    before = [r for r in pools if r["start"] < first_copy]
+    during = [r for r in pools if first_copy <= r["start"] < last_copy]
+    initial = 2 if during else 1
     if (
-        len(trace_alloc) != 1
+        len(before) < initial
+        or len(during) > 1
         or not calls["cuMemHostAlloc"]
         or not calls["cuMemFreeHost"]
         or len(calls["cuMemcpyDtoHAsync"]) != len(downloads)
@@ -96,8 +101,9 @@ def report(db, summary):
         print(f"{label:<32} {len(rows):5} {elapsed(rows) / 1e6:12.4f}")
 
     print("Host driver calls                Count           ms")
-    show("Trace allocation", trace_alloc)
-    show("Scratch allocations", scratch)
+    show("Setup allocations", before[:-initial])
+    show("Trace allocation", before[-initial:] + during)
+    show("Scratch allocations", [r for r in pools if r["start"] >= last_copy])
     for name in (
         "cuMemHostAlloc",
         "cuMemFreeHost",

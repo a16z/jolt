@@ -6,14 +6,13 @@ use jolt_field::Zero;
 use jolt_kernels::__device::{OptimizedSpartanShift, ShiftScanner};
 use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
 use jolt_poly::EqPlusOnePrefixSuffix;
-use jolt_riscv::JoltTraceRow;
 use jolt_verifier::stages::relations::ConcreteSumcheck;
 use jolt_verifier::stages::stage3::spartan_shift::SpartanShift;
 use jolt_witness::JoltWitnessPlane;
 
 use crate::abi::ShiftKernels;
 use crate::prefix::{dimension, q_partials, PrefixFold, THREADS};
-use crate::resident::{ResidentTrace, Runtime};
+use crate::resident::{DeviceRows, ResidentTrace, Runtime};
 use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
@@ -136,7 +135,7 @@ impl ShiftKernels<Scalar> {
     pub(crate) fn scan(
         &self,
         context: &Context,
-        rows: &DeviceBuffer<u8>,
+        rows: &DeviceRows,
         scan: Scan,
     ) -> Result<Vec<Scalar>, CudaError> {
         let stream = context.stream(Lane::Compute);
@@ -145,7 +144,7 @@ impl ShiftKernels<Scalar> {
             Scan::Fold { weights, .. } => (weights, weights.len()),
         };
         let terms = dimension(terms)?;
-        let live = (rows.len() / size_of::<JoltTraceRow>()) as u64;
+        let live = rows.len() as u64;
         let weights: Vec<_> = weights.iter().copied().map(AbiType::to_device).collect();
         let mut eq = DeviceBuffer::alloc(stream, weights.len())?;
         eq.copy_in(stream, 0, &weights)?;
@@ -168,7 +167,9 @@ impl ShiftKernels<Scalar> {
                     self.shift_q.launch(
                         stream,
                         grid,
-                        rows,
+                        &rows.values,
+                        &rows.ids,
+                        &rows.tails,
                         live,
                         &eq,
                         columns.ilog2(),
@@ -196,8 +197,17 @@ impl ShiftKernels<Scalar> {
                 // SAFETY: live bounds the row reads, terms is eq.len(), and
                 // each full-warp block owns five outputs.
                 unsafe {
-                    self.shift_fold
-                        .launch(stream, grid, rows, live, &eq, terms, &mut out)?;
+                    self.shift_fold.launch(
+                        stream,
+                        grid,
+                        &rows.values,
+                        &rows.ids,
+                        &rows.tails,
+                        live,
+                        &eq,
+                        terms,
+                        &mut out,
+                    )?;
                 }
                 (out, 5 * high)
             }

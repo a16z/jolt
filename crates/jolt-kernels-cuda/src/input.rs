@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Module, Violation};
+use jolt_cuda::{AbiType, Context, CudaError, Grid, Lane, Module, Violation};
 use jolt_field::Zero;
 use jolt_kernels::__device::{
     InstructionInputScan, InstructionInputScanner, InstructionInputTables,
@@ -10,14 +10,13 @@ use jolt_kernels::__device::{
 use jolt_kernels::{ProofSession, ProverInputs, SumcheckKernelError};
 use jolt_poly::GruenSplitEqPolynomial;
 use jolt_riscv::trace_row::layout::INSTRUCTION_SHIFT;
-use jolt_riscv::JoltTraceRow;
 use jolt_verifier::stages::stage3::outputs::InstructionInput;
 use jolt_witness::JoltWitnessPlane;
 
 use crate::abi::InputKernels;
 use crate::claim_reduction::Reduction;
 use crate::prefix::dimension;
-use crate::resident::{ResidentTrace, Runtime};
+use crate::resident::{DeviceRows, ResidentTrace, Runtime};
 use crate::rounds::{
     combine, dense_rows, download, reduction_chunks, round_error, BindPrefix, Buffer, RoundPlan,
     RoundScratch, HOST_PAIRS, REDUCE_THREADS, TERMS, THREADS,
@@ -226,7 +225,7 @@ impl InputWorker {
         &mut self,
         context: &Context,
         id: u64,
-        rows: &DeviceBuffer<u8>,
+        rows: &DeviceRows,
         request: InputRequest,
     ) -> Result<Vec<Scalar>, CudaError> {
         let InputRequest {
@@ -236,7 +235,7 @@ impl InputWorker {
             need_one,
         } = request;
         let stream = context.stream(Lane::Compute);
-        let live = rows.len() / size_of::<JoltTraceRow>();
+        let live = rows.len();
         let bind = match pass {
             Pass::Native(plan) => {
                 let active = live.div_ceil(2).max(1);
@@ -286,7 +285,9 @@ impl InputWorker {
                     self.kernels.input_native.launch(
                         stream,
                         grid,
-                        rows,
+                        &rows.values,
+                        &rows.ids,
+                        &rows.tails,
                         live,
                         INSTRUCTION_SHIFT,
                         n,
@@ -309,7 +310,9 @@ impl InputWorker {
                     self.kernels.input_first.launch(
                         stream,
                         grid,
-                        rows,
+                        &rows.values,
+                        &rows.ids,
+                        &rows.tails,
                         live,
                         INSTRUCTION_SHIFT,
                         n,

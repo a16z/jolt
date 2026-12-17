@@ -1,7 +1,6 @@
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 
-use crate::resident::CycleRows;
 use jolt_claims::protocols::jolt::{JoltPolynomialId, JoltVirtualPolynomial};
 use jolt_cuda::{Context, CudaError, DeviceBuffer, Grid, Lane, Stream, Violation};
 use jolt_kernels::KernelError;
@@ -11,6 +10,7 @@ use crate::abi::LookupKernels;
 use crate::lookup::Lookup;
 use crate::prefix::dimension;
 use crate::ram_rw::RamWorker;
+use crate::resident::DeviceRows;
 use crate::rounds::THREADS;
 use crate::slot::{Decline, Plan, PlanContext};
 use crate::Scalar;
@@ -179,7 +179,7 @@ impl HotWorker {
         &mut self,
         context: &Context,
         id: u64,
-        rows: &CycleRows,
+        rows: &DeviceRows,
         kernels: &LookupKernels,
         ram: &mut RamWorker,
         domain: Domain,
@@ -216,7 +216,9 @@ impl HotWorker {
                 kernels.hot_rows.launch(
                     stream,
                     Grid::new(n.div_ceil(THREADS), THREADS),
-                    rows.full()?,
+                    &rows.values,
+                    &rows.ids,
+                    &rows.tails,
                     n,
                     domain.bytecode as u64,
                     domain.lowest,

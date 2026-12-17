@@ -112,8 +112,9 @@ enum class Tag : uint16_t {
     FIELD_LOAD_ACCUMULATE_FROM_MEMORY = 264,
     FIELD_ADVICE_LIMB = 265,
 };
-struct alignas(8) TraceRow {
-    uint8_t bytes[64];
+struct TraceRow {
+    const uint8_t *slots, *tail;
+    static constexpr unsigned half = 32;
     static constexpr unsigned values = 0;
     static constexpr unsigned unexpanded_pc = 32;
     static constexpr unsigned imm_abs = 40;
@@ -126,20 +127,25 @@ struct alignas(8) TraceRow {
     static constexpr unsigned rd_id = 62;
     static constexpr unsigned control = 63;
 
-    template <class T> __device__ T read(unsigned offset) const {
+    static_assert(values == 0 && unexpanded_pc == half);
+    template <class T, unsigned offset> __device__ __forceinline__ T read() const {
+        static_assert(offset < 2 * half && offset % half + sizeof(T) <= half);
+        static_assert(offset % alignof(T) == 0);
+        const auto *base = static_cast<const uint8_t *>(
+            __builtin_assume_aligned(offset < half ? slots : tail, alignof(T)));
         T value;
-        memcpy(&value, bytes + offset, sizeof(T));
+        memcpy(&value, base + offset % half, sizeof(T));
         return value;
     }
-    __device__ bool load() const { return read<uint32_t>(meta) & 0x8u; }
-    __device__ bool store() const { return read<uint32_t>(meta) & 0x10u; }
-    __device__ bool imm_negative() const { return read<uint8_t>(control) & 0x80u; }
-    __device__ Tag tag() const { return read<Tag>(jolt_tag); }
-    __device__ uint32_t pc() const { return read<uint32_t>(bytecode_pc); }
-    __device__ uint64_t upc() const { return read<uint64_t>(unexpanded_pc); }
+    __device__ bool load() const { return read<uint32_t, meta>() & 0x8u; }
+    __device__ bool store() const { return read<uint32_t, meta>() & 0x10u; }
+    __device__ bool imm_negative() const { return read<uint8_t, control>() & 0x80u; }
+    __device__ Tag tag() const { return read<Tag, jolt_tag>(); }
+    __device__ uint32_t pc() const { return read<uint32_t, bytecode_pc>(); }
+    __device__ uint64_t upc() const { return read<uint64_t, unexpanded_pc>(); }
     __device__ bool is_noop() const { return pc() == 0; }
-    __device__ bool is_virtual() const { return read<uint32_t>(meta) & 0x80u; }
-    __device__ bool is_first_in_sequence() const { return read<uint32_t>(meta) & 0x1000u; }
+    __device__ bool is_virtual() const { return read<uint32_t, meta>() & 0x80u; }
+    __device__ bool is_first_in_sequence() const { return read<uint32_t, meta>() & 0x1000u; }
     __device__ bool is_branch() const {
         return tag() == Tag::BEQ || tag() == Tag::BGE || tag() == Tag::BGEU || tag() == Tag::BLT || tag() == Tag::BLTU || tag() == Tag::BNE;
     }
@@ -148,16 +154,24 @@ struct alignas(8) TraceRow {
     static constexpr unsigned RIGHT_RS2 = 0x8u;
     static constexpr unsigned RIGHT_IMM = 0x2u;
     static constexpr unsigned RIGHT_RD = 0x20u;
-    __device__ unsigned rs1_index() const { return read<uint8_t>(control) & 0x10u ? read<uint8_t>(rs1_id) : UINT32_MAX; }
-    __device__ unsigned rs2_index() const { return read<uint8_t>(control) & 0x20u ? read<uint8_t>(rs2_id) : UINT32_MAX; }
-    __device__ unsigned rd_index() const { return read<uint8_t>(control) & 0x40u ? read<uint8_t>(rd_id) : UINT32_MAX; }
-    __device__ uint64_t rs1_value() const { return read<uint64_t>(0); }
-    __device__ uint64_t rs2_value() const { return load() ? 0 : read<uint64_t>(8); }
-    __device__ uint64_t rd_pre_value() const { return store() ? 0 : read<uint64_t>(16); }
-    __device__ uint64_t rd_write_value() const { return store() ? 0 : read<uint64_t>(24); }
-    __device__ uint64_t ram_address() const { return load() ? read<uint64_t>(8) : store() ? read<uint64_t>(24) : 0; }
-    __device__ uint64_t ram_read_value() const { return load() ? read<uint64_t>(24) : store() ? read<uint64_t>(16) : 0; }
-    __device__ uint64_t ram_write_value() const { return load() ? read<uint64_t>(24) : store() ? read<uint64_t>(8) : 0; }
+    __device__ unsigned rs1_index() const { return read<uint8_t, control>() & 0x10u ? read<uint8_t, rs1_id>() : UINT32_MAX; }
+    __device__ unsigned rs2_index() const { return read<uint8_t, control>() & 0x20u ? read<uint8_t, rs2_id>() : UINT32_MAX; }
+    __device__ unsigned rd_index() const { return read<uint8_t, control>() & 0x40u ? read<uint8_t, rd_id>() : UINT32_MAX; }
+    __device__ uint64_t rs1_value() const { return read<uint64_t, 0>(); }
+    __device__ uint64_t rs2_value() const { return load() ? 0 : read<uint64_t, 8>(); }
+    __device__ uint64_t rd_pre_value() const { return store() ? 0 : read<uint64_t, 16>(); }
+    __device__ uint64_t rd_write_value() const { return store() ? 0 : read<uint64_t, 24>(); }
+    __device__ uint64_t ram_address() const { return load() ? read<uint64_t, 8>() : store() ? read<uint64_t, 24>() : 0; }
+    __device__ uint64_t ram_read_value() const { return load() ? read<uint64_t, 24>() : store() ? read<uint64_t, 16>() : 0; }
+    __device__ uint64_t ram_write_value() const { return load() ? read<uint64_t, 24>() : store() ? read<uint64_t, 8>() : 0; }
 };
-static_assert(sizeof(TraceRow) == 64);
+struct TraceRows {
+    const uint8_t *values;
+    const uint32_t *ids;
+    const uint8_t *tails;
+
+    __device__ __forceinline__ TraceRow operator[](uint64_t i) const {
+        return {values + i * TraceRow::half, tails + uint64_t(ids[i]) * TraceRow::half};
+    }
+};
 }

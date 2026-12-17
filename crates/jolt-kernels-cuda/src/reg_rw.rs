@@ -10,13 +10,12 @@ use jolt_kernels::__device::{
 };
 use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
 use jolt_poly::EqPolynomial;
-use jolt_riscv::JoltTraceRow;
 use jolt_verifier::stages::stage4::registers_read_write_checking::RegistersReadWriteChecking;
 use jolt_witness::JoltWitnessPlane;
 
 use crate::abi::RegRwKernels;
 use crate::prefix::dimension;
-use crate::resident::{ResidentTrace, Runtime};
+use crate::resident::{DeviceRows, ResidentTrace, Runtime};
 use crate::rounds::{
     download, download_at, round_error, Buffer, RoundPlan, RoundScratch, TERMS, THREADS,
 };
@@ -395,11 +394,11 @@ impl RegWorker {
         &mut self,
         context: &Context,
         id: u64,
-        rows: &DeviceBuffer<u8>,
+        rows: &DeviceRows,
         request: RegRequest,
     ) -> Result<RegReply, CudaError> {
         let stream = context.stream(Lane::Compute);
-        let live = rows.len() / size_of::<JoltTraceRow>();
+        let live = rows.len();
         match request {
             RegRequest::Download => {
                 let dest = self
@@ -432,7 +431,9 @@ impl RegWorker {
                         self.kernels.reg_masks.launch(
                             stream,
                             Grid::new(n.div_ceil(THREADS), THREADS),
-                            rows,
+                            &rows.values,
+                            &rows.ids,
+                            &rows.tails,
                             n,
                             &mut masks,
                             &mut dest,
@@ -494,7 +495,7 @@ impl State {
         &mut self,
         kernels: &RegRwKernels<Scalar>,
         stream: Stream<'_>,
-        rows: &DeviceBuffer<u8>,
+        rows: &DeviceRows,
         round: &RegRound,
     ) -> Result<RegisterScan<Scalar>, CudaError> {
         let RegRound {
@@ -503,7 +504,7 @@ impl State {
             need_one,
             ref low,
         } = *round;
-        let live = rows.len() / size_of::<JoltTraceRow>();
+        let live = rows.len();
         let width = self.width;
         self.width *= 2;
         if width == 1 && live != 0 {
@@ -578,7 +579,9 @@ impl State {
                     kernels.reg_prefix.launch(
                         stream,
                         Grid::new(blocks, THREADS),
-                        rows,
+                        &rows.values,
+                        &rows.ids,
+                        &rows.tails,
                         n,
                         dimension(width)?,
                         &self.low,
@@ -593,7 +596,9 @@ impl State {
                     kernels.reg_windows.launch(
                         stream,
                         Grid::new(blocks, THREADS),
-                        rows,
+                        &rows.values,
+                        &rows.ids,
+                        &rows.tails,
                         n,
                         dimension(width)?,
                         &self.low,
@@ -616,7 +621,9 @@ impl State {
                     kernels.reg_materialize.launch(
                         stream,
                         Grid::new(dimension(self.groups)?, threads),
-                        rows,
+                        &rows.values,
+                        &rows.ids,
+                        &rows.tails,
                         n,
                         &self.header,
                         dimension(width)?,

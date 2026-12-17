@@ -6,7 +6,7 @@
 #include "jolt/trace_row.cuh"
 
 namespace bytecode {
-struct alignas(16) Update {
+struct Update {
     uint64_t pre, post;
 };
 
@@ -24,17 +24,14 @@ __device__ F increment(Update change) {
 }
 
 template<class F>
-__device__ void push(const uint8_t *rows, const uint32_t *pc, unsigned live,
+__device__ void push(jolt::TraceRows rows, const uint32_t *pc, unsigned live,
                      unsigned words, unsigned stages, unsigned first, unsigned end,
-                     const F *eq, unsigned log_width, unsigned height, uint64_t *sums, Update *updates) {
+                     const F *eq, unsigned log_width, unsigned height, uint64_t *sums) {
     const uint64_t j = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (j >= live) return;
     const unsigned k = pc[j];
     const unsigned width = 1u << log_width;
-    const auto change = first == end && !updates ? Update{} :
-        update(reinterpret_cast<const jolt::TraceRow *>(rows)[j]);
-    if (updates) updates[j] = change;
-    const auto delta = increment<F>(change);
+    const F delta = first == end ? F{} : increment<F>(update(rows[j]));
     for (unsigned s = 0; s < stages; ++s) {
         const auto *w = eq + uint64_t(s) * (width + height);
         F value = w[j & (width - 1)] * w[width + (j >> log_width)];
@@ -157,8 +154,7 @@ struct Dense {
 
 template<class F>
 struct Factored {
-    const uint8_t *rows;
-    bool projected;
+    jolt::TraceRows rows;
     unsigned live, len;
     const F *eq;
     unsigned log_width, terms, fused;
@@ -169,11 +165,6 @@ struct Factored {
     const F *previous;
     F *cache;
     F r;
-
-    __device__ Update change(unsigned j) const {
-        return projected ? reinterpret_cast<const Update *>(rows)[j]
-                         : update(reinterpret_cast<const jolt::TraceRow *>(rows)[j]);
-    }
 
     // Each low-to-high bind halves the low equality axis. Increment rows
     // have no tensor structure, so gather them with the same branch weights.
@@ -188,11 +179,11 @@ struct Factored {
             return coefficient(point, j, log_width, height, fused);
         } else {
             if (previous) return bind(previous + 2ull*j, r);
-            if (span == 1) return j < live ? increment<F>(change(j)) : F{};
+            if (span == 1) return j < live ? increment<F>(update(rows[j])) : F{};
             const unsigned start = j * span;
             jolt::SmallScalarAccumulator<F> sum{};
             for (unsigned k = 0; k < span && start + k < live; ++k) {
-                const auto [pre, post] = change(start+k);
+                const auto [pre, post] = update(rows[start+k]);
                 if (post > pre) sum.add_product(weights[k], post - pre);
                 else if (pre > post) sum.add_product(-weights[k], pre - post);
             }
@@ -285,12 +276,13 @@ __device__ void cycle(jolt::Selectors<F> ra, unsigned degree, bool fused,
     extern "C" __global__ void bytecode_factored__##suffix(                                                  \
         const uint32_t *pc, uint32_t live, uint32_t cols, uint32_t bits, const F *branches,                  \
         const F *src, F *dst, uint32_t len, uint32_t width, uint32_t mode, F r,                              \
-        uint32_t degree, const uint8_t *rows, const F *eq, uint32_t log_width, uint32_t terms,               \
-        uint32_t fused, F entry, const F *weights, uint32_t span, uint32_t flags,                            \
+        uint32_t degree, const uint8_t *slots, const uint32_t *ids, const uint8_t *tails,                     \
+        const F *eq, uint32_t log_width, uint32_t terms, uint32_t fused, F entry,                             \
+        const F *weights, uint32_t span, uint32_t flags,                                                      \
         F *extra, F *partials) {                                                                             \
         const jolt::Selectors<F> ra{{nullptr,pc,nullptr,live},{0,cols,0,bits},branches,src,dst,              \
                                       len,width,mode,r};                                                     \
-        const bytecode::Factored<F> factors{rows,(flags & 8) != 0,live,                                      \
+        const bytecode::Factored<F> factors{{slots, ids, tails},live,                                         \
                                             len,eq,log_width,terms,fused,entry,weights,span,                 \
                                             flags & 1 ? extra : nullptr, flags & 4 ? src : nullptr,          \
                                             flags & 2 ? dst : nullptr, r};                                   \
@@ -311,11 +303,12 @@ __device__ void cycle(jolt::Selectors<F> ra, unsigned degree, bool fused,
         if (i < n) sums[i] = 0;                                                                               \
     }                                                                                                         \
     extern "C" __global__ void bytecode_push__##suffix(                                                       \
-        const uint8_t *rows, const uint32_t *pc, uint32_t live, uint32_t words,                               \
+        const uint8_t *slots, const uint32_t *ids, const uint8_t *tails,                                      \
+        const uint32_t *pc, uint32_t live, uint32_t words,                                                    \
         uint32_t stages, uint32_t first, uint32_t end, const F *eq,                                           \
-        uint32_t log_width, uint32_t height, uint64_t *sums, uint8_t *updates) {                              \
-        bytecode::push(rows, pc, live, words, stages, first, end, eq, log_width, height, sums,                \
-                       reinterpret_cast<bytecode::Update *>(updates));                                       \
+        uint32_t log_width, uint32_t height, uint64_t *sums) {                                                \
+        bytecode::push({slots, ids, tails}, pc, live, words, stages, first, end,                              \
+                       eq, log_width, height, sums);                                                          \
     }                                                                                                         \
     extern "C" __global__ void bytecode_terms__##suffix(                                                      \
         const uint32_t *pc, uint32_t live, uint32_t words, uint32_t stages,                                   \

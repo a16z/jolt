@@ -4,25 +4,27 @@
 #include <jolt/field/fp128.cuh>
 #include "jolt/operands.cuh"
 
-extern "C" __global__ void outer_tables__bn254_fr(uint8_t const*, uint64_t, uint64_t, uint64_t, uint32_t, jolt::Bn254Fr const*, uint32_t, uint32_t, jolt::Bn254Fr*, jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr*);
-extern "C" __global__ void outer_cache__bn254_fr(uint8_t const*, uint64_t, uint64_t, uint64_t, uint32_t, jolt::Bn254Fr*, jolt::Bn254Fr*, jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr*);
+extern "C" __global__ void outer_tables__bn254_fr(uint8_t const*, uint32_t const*, uint8_t const*, uint64_t, uint64_t, uint64_t, uint32_t, jolt::Bn254Fr const*, uint32_t, uint32_t, jolt::Bn254Fr*, jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr*);
+extern "C" __global__ void outer_cache__bn254_fr(uint8_t const*, uint32_t const*, uint8_t const*, uint64_t, uint64_t, uint64_t, uint32_t, jolt::Bn254Fr*, jolt::Bn254Fr*, jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr*);
 extern "C" __global__ void outer_cached_bind__bn254_fr(jolt::Bn254Fr const*, uint32_t, jolt::Bn254Fr, jolt::Bn254Fr*, jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr*);
-extern "C" __global__ void outer_uniskip__bn254_fr(uint8_t const*, uint64_t, uint64_t, uint64_t, uint32_t, jolt::Bn254Fr const*, uint32_t, jolt::Bn254Fr*);
-extern "C" __global__ void outer_openings__bn254_fr(uint8_t const*, uint64_t, uint64_t, uint64_t, uint32_t, jolt::Bn254Fr const*, uint32_t, jolt::Bn254Fr*);
+extern "C" __global__ void outer_uniskip__bn254_fr(uint8_t const*, uint32_t const*, uint8_t const*, uint64_t, uint64_t, uint64_t, uint32_t, jolt::Bn254Fr const*, uint32_t, jolt::Bn254Fr*);
+extern "C" __global__ void outer_openings__bn254_fr(uint8_t const*, uint32_t const*, uint8_t const*, uint64_t, uint64_t, uint64_t, uint32_t, jolt::Bn254Fr const*, uint32_t, jolt::Bn254Fr*);
 extern "C" __global__ void outer_round__bn254_fr(jolt::Bn254Fr const*, uint32_t, jolt::Bn254Fr, jolt::Bn254Fr*, jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr*);
 extern "C" __global__ void outer_reduce__bn254_fr(jolt::Bn254Fr const*, uint32_t, uint32_t, jolt::Bn254Fr*);
-extern "C" __global__ void outer_tables__fp128(uint8_t const*, uint64_t, uint64_t, uint64_t, uint32_t, jolt::Fp128 const*, uint32_t, uint32_t, jolt::Fp128*, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, uint32_t, jolt::Fp128*);
-extern "C" __global__ void outer_cache__fp128(uint8_t const*, uint64_t, uint64_t, uint64_t, uint32_t, jolt::Fp128*, jolt::Fp128*, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, uint32_t, jolt::Fp128*);
+extern "C" __global__ void outer_tables__fp128(uint8_t const*, uint32_t const*, uint8_t const*, uint64_t, uint64_t, uint64_t, uint32_t, jolt::Fp128 const*, uint32_t, uint32_t, jolt::Fp128*, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, uint32_t, jolt::Fp128*);
+extern "C" __global__ void outer_cache__fp128(uint8_t const*, uint32_t const*, uint8_t const*, uint64_t, uint64_t, uint64_t, uint32_t, jolt::Fp128*, jolt::Fp128*, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, uint32_t, jolt::Fp128*);
 extern "C" __global__ void outer_cached_bind__fp128(jolt::Fp128 const*, uint32_t, jolt::Fp128, jolt::Fp128*, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, uint32_t, jolt::Fp128*);
-extern "C" __global__ void outer_uniskip__fp128(uint8_t const*, uint64_t, uint64_t, uint64_t, uint32_t, jolt::Fp128 const*, uint32_t, jolt::Fp128*);
-extern "C" __global__ void outer_openings__fp128(uint8_t const*, uint64_t, uint64_t, uint64_t, uint32_t, jolt::Fp128 const*, uint32_t, jolt::Fp128*);
+extern "C" __global__ void outer_uniskip__fp128(uint8_t const*, uint32_t const*, uint8_t const*, uint64_t, uint64_t, uint64_t, uint32_t, jolt::Fp128 const*, uint32_t, jolt::Fp128*);
+extern "C" __global__ void outer_openings__fp128(uint8_t const*, uint32_t const*, uint8_t const*, uint64_t, uint64_t, uint64_t, uint32_t, jolt::Fp128 const*, uint32_t, jolt::Fp128*);
 extern "C" __global__ void outer_round__fp128(jolt::Fp128 const*, uint32_t, jolt::Fp128, jolt::Fp128*, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, uint32_t, jolt::Fp128*);
 extern "C" __global__ void outer_reduce__fp128(jolt::Fp128 const*, uint32_t, uint32_t, jolt::Fp128*);
 
 namespace outer {
+using jolt::TraceRow;
 constexpr int domain = 10, wires = 37;
 constexpr int bn254_fr_groups = 6, fp128_groups = 2;
-__device__ constexpr jolt::TraceRow padding = {{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 255, 255, 255, 0}};
+alignas(16) __device__ constexpr uint8_t padding[] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 255, 255, 255, 0};
+static_assert(sizeof(padding) == 2 * TraceRow::half);
 constexpr int virt = 7, first = 12;
 __device__ constexpr int extension[domain-1][domain] = {
     {2002, -15015, 51480, -105105, 140140, -126126, 76440, -30030, 6930, -715},
@@ -37,11 +39,11 @@ __device__ constexpr int extension[domain-1][domain] = {
 };
 struct Row {
     __int128 lo[wires]{}, hi[wires]{};
-    __device__ Row(const jolt::TraceRow &r, uint64_t next_upc, uint64_t next_bits) {
+    __device__ Row(const TraceRow &r, uint64_t next_upc, uint64_t next_bits) {
         const auto op = jolt::operands(r);
         const auto product = op.left_input * op.right_input_abs;
         const auto sign = op.right_input_negative ? -1 : 1;
-        const auto flags = r.read<uint32_t>(jolt::TraceRow::meta);
+        const auto flags = r.read<uint32_t, TraceRow::meta>();
         lo[0] = 1;
         lo[1] = op.left_input;
         lo[2] = sign * __int128(uint64_t(op.right_input_abs));
@@ -51,7 +53,7 @@ struct Row {
         lo[4] = r.is_branch() && op.lookup_output == 1;
         lo[5] = r.pc();
         lo[6] = r.upc();
-        lo[7] = (r.imm_negative() ? -1 : 1) * __int128(r.read<uint64_t>(jolt::TraceRow::imm_abs));
+        lo[7] = (r.imm_negative() ? -1 : 1) * __int128(r.read<uint64_t, TraceRow::imm_abs>());
         lo[8] = r.ram_address();
         lo[9] = r.rs1_value();
         lo[10] = r.rs2_value();

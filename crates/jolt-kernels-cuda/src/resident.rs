@@ -1,16 +1,19 @@
+mod rows;
+
 use std::collections::HashMap;
-use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use jolt_cuda::{
-    Context, ContextOptions, CudaError, DeviceBuffer, DeviceGang, GangService, Lane,
-    ServiceFactory, ServiceHandle, Staging, TransferTally, Violation, WorkerId,
+    Context, ContextOptions, CudaError, DeviceGang, GangService, Lane, ServiceFactory,
+    ServiceHandle, TransferTally, Violation, WorkerId,
 };
 use jolt_kernels::{KernelError, ProofSession};
-use jolt_riscv::JoltTraceRow;
-use jolt_witness::{JoltWitnessPlane, RandomAccessRows, RowSource};
+use jolt_witness::{JoltWitnessPlane, RandomAccessRows};
+
+pub(crate) use rows::DeviceRows;
+use rows::Staging;
 
 use crate::abi::{ClaimReductionKernels, InitialKernels, RafKernels, ShiftKernels};
 use crate::booleanity::{BooleanityRequest, BooleanityWorker};
@@ -99,46 +102,6 @@ impl ServiceFactory for Factory {
     }
 }
 
-pub(crate) enum CycleRows {
-    Full(DeviceBuffer<u8>),
-    Updates(DeviceBuffer<u8>),
-}
-
-impl CycleRows {
-    const UPDATE_BYTES: usize = size_of::<[u64; 2]>();
-
-    // Akita folds updates into bytecode. Once lookup and address columns
-    // exist, its remaining stages never need the other trace fields.
-    pub fn project(local: usize, lookup: bool) -> bool {
-        cfg!(feature = "akita") && lookup && local >= 1 << 28
-    }
-
-    pub fn update_bytes(project: bool, live: usize) -> usize {
-        if project {
-            live * Self::UPDATE_BYTES
-        } else {
-            0
-        }
-    }
-
-    pub fn full(&self) -> Result<&DeviceBuffer<u8>, CudaError> {
-        match self {
-            Self::Full(rows) => Ok(rows),
-            Self::Updates(_) => Err(CudaError::Contract {
-                operation: "raw trace requested after bytecode projection",
-                violation: Violation::MissingAllocation,
-            }),
-        }
-    }
-
-    pub fn len(&self) -> usize {
-        match self {
-            Self::Full(rows) => rows.len() / size_of::<JoltTraceRow>(),
-            Self::Updates(updates) => updates.len() / Self::UPDATE_BYTES,
-        }
-    }
-}
-
 struct Worker {
     reductions: ClaimReductionKernels<Scalar>,
     shift: ShiftKernels<Scalar>,
@@ -161,7 +124,7 @@ struct Worker {
     output: OutputWorker,
     final_ram: RamFinal,
     raf: RafKernels<Scalar>,
-    traces: HashMap<u64, CycleRows>,
+    traces: HashMap<u64, DeviceRows>,
     staging: Option<Staging>,
 }
 
@@ -202,7 +165,7 @@ pub(crate) enum Reply {
     Tables(u64),
     Scalars(Vec<Scalar>),
     RamRow(ShardRow),
-    RamCount(usize),
+    Uploaded { count: usize, bytes: usize },
     InvalidRamAddress,
     InvalidHotRow,
 }
@@ -218,10 +181,11 @@ impl GangService for Worker {
     ) -> Result<Self::Reply, CudaError> {
         let result = match request {
             Request::Upload { rows, range } => {
-                let buffer = self.upload(context, rows, range)?;
+                let buffer = DeviceRows::upload(context, &mut self.staging, &rows, range)?;
+                let bytes = buffer.storage_bytes();
                 let count = self.ram_rw.count(context.stream(Lane::Compute), &buffer)?;
-                let _ = self.traces.insert(id, CycleRows::Full(buffer));
-                return Ok((Reply::RamCount(count), context.take_transfers()));
+                let _ = self.traces.insert(id, buffer);
+                return Ok((Reply::Uploaded { count, bytes }, context.take_transfers()));
             }
             Request::Reduction(reduction, scan) => {
                 self.reductions
@@ -267,7 +231,7 @@ impl GangService for Worker {
                 if !self.hot.ensure(
                     context,
                     id,
-                    self.traces.get(&id).ok_or_else(Self::missing_trace)?,
+                    Self::rows(&self.traces, id)?,
                     &self.lookup.kernels,
                     &mut self.ram_rw,
                     domain,
@@ -288,7 +252,7 @@ impl GangService for Worker {
             Request::BytecodeCycle(request) => self.bytecode.cycle(
                 context,
                 id,
-                self.traces.get(&id).ok_or_else(Self::missing_trace)?,
+                Self::rows(&self.traces, id)?,
                 self.hot.get(id)?,
                 &self.one_hot,
                 request,
@@ -296,7 +260,7 @@ impl GangService for Worker {
             Request::Bytecode(request) => self.bytecode.handle(
                 context,
                 id,
-                self.traces.get_mut(&id).ok_or_else(Self::missing_trace)?,
+                Self::rows(&self.traces, id)?,
                 self.hot.get(id)?,
                 request,
             )?,
@@ -378,66 +342,11 @@ impl GangService for Worker {
 }
 
 impl Worker {
-    fn missing_trace() -> CudaError {
-        CudaError::Contract {
+    fn rows(traces: &HashMap<u64, DeviceRows>, id: u64) -> Result<&DeviceRows, CudaError> {
+        traces.get(&id).ok_or(CudaError::Contract {
             operation: "resident trace lookup",
             violation: Violation::MissingAllocation,
-        }
-    }
-
-    fn rows(traces: &HashMap<u64, CycleRows>, id: u64) -> Result<&DeviceBuffer<u8>, CudaError> {
-        traces.get(&id).ok_or_else(Self::missing_trace)?.full()
-    }
-
-    fn upload(
-        &mut self,
-        context: &Context,
-        rows: RandomAccessRows,
-        range: Range<usize>,
-    ) -> Result<DeviceBuffer<u8>, CudaError> {
-        let stream = context.stream(Lane::Transfer);
-        let bytes = range.len() * size_of::<JoltTraceRow>();
-        let mut buffer = DeviceBuffer::alloc(stream, bytes)?;
-        const STAGE_BYTES: usize = 4 << 20;
-        if let Some(stage) = NonZeroUsize::new(bytes.min(STAGE_BYTES)) {
-            // Only a full-sized staging is kept, so the one a small upload
-            // allocates cannot throttle later uploads. A kept one serves
-            // uploads of every size.
-            let (mut staging, keep) = match self.staging.take() {
-                Some(staging) => (staging, true),
-                None => (Staging::new(context, stage)?, stage.get() == STAGE_BYTES),
-            };
-            let mut copied = Ok(0);
-            let count = range.len();
-            rows.visit_chunks(range, count, &mut |chunk, _, _| {
-                if let Ok(offset) = copied {
-                    let chunk = bytemuck::must_cast_slice(chunk);
-                    copied = buffer
-                        .copy_in_staged(stream, offset, chunk, &mut staging)
-                        .map(|()| offset + chunk.len());
-                }
-                Ok(())
-            })
-            .map_err(|_| CudaError::Contract {
-                operation: "trace shard",
-                violation: Violation::LengthMismatch {
-                    from: rows.physical_cycles(),
-                    to: count,
-                },
-            })?;
-            let from = copied?;
-            if from != bytes {
-                return Err(CudaError::Contract {
-                    operation: "trace upload",
-                    violation: Violation::LengthMismatch { from, to: bytes },
-                });
-            }
-            if keep {
-                self.staging = Some(staging);
-            }
-        }
-        buffer.hand_to(Lane::Compute)?;
-        Ok(buffer)
+        })
     }
 }
 
@@ -521,21 +430,22 @@ impl ResidentTrace {
             range: shard.range,
         });
         // Sparse RAM admission needs the support size before any slot work.
+        let mut bytes = 0;
         let ram_counts = tracing::info_span!("ResidentTrace::upload")
             .in_scope(|| trace.dispatch(requests))
             .map_err(device_error)?
             .into_iter()
             .map(|reply| match reply {
-                Reply::RamCount(count) => Ok(count),
+                Reply::Uploaded { count, bytes: size } => {
+                    bytes += size;
+                    Ok(count)
+                }
                 _ => Err(KernelError::InvariantViolation {
                     reason: "missing RAM count in CUDA upload reply",
                 }),
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let _ = trace.upload.set(Upload {
-            bytes: plan.rows.physical_cycles() * size_of::<JoltTraceRow>(),
-            ram_counts,
-        });
+        let _ = trace.upload.set(Upload { bytes, ram_counts });
         Ok(trace)
     }
 
@@ -778,7 +688,7 @@ impl ResidentTrace {
                 Reply::RamRow(row) => Ok(row),
                 Reply::Scalars(_)
                 | Reply::Reg(_)
-                | Reply::RamCount(_)
+                | Reply::Uploaded { .. }
                 | Reply::Tables(_)
                 | Reply::InvalidRamAddress
                 | Reply::InvalidHotRow => Err(CudaError::Contract {
@@ -806,7 +716,7 @@ impl ResidentTrace {
                 Reply::Scalars(values) => Ok(values),
                 Reply::RamRow(_)
                 | Reply::Reg(_)
-                | Reply::RamCount(_)
+                | Reply::Uploaded { .. }
                 | Reply::Tables(_)
                 | Reply::InvalidRamAddress
                 | Reply::InvalidHotRow => Err(CudaError::Contract {

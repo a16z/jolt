@@ -1,16 +1,15 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Module, Stream, Violation};
+use jolt_cuda::{AbiType, Context, CudaError, Grid, Lane, Module, Stream, Violation};
 use jolt_field::{Ring, Zero};
 use jolt_kernels::__device::SpartanRound;
 use jolt_kernels::SumcheckKernelError;
 use jolt_poly::GruenSplitEqPolynomial;
-use jolt_riscv::JoltTraceRow;
 
 use crate::abi::{OuterKernels, ProductKernels};
 use crate::outer::{self, INPUTS, NODES};
-use crate::resident::ResidentTrace;
+use crate::resident::{DeviceRows, ResidentTrace};
 use crate::rounds::{
     combine, dense_rows, download, reduction_chunks, round_error, upload, BindPrefix, Buffer,
     Factors, RoundPlan, RoundScratch, HOST_PAIRS, REDUCE_THREADS, TERMS, THREADS,
@@ -228,11 +227,11 @@ impl SpartanWorker {
         &mut self,
         context: &Context,
         id: u64,
-        rows: &DeviceBuffer<u8>,
+        rows: &DeviceRows,
         scan: Scan,
     ) -> Result<Vec<Scalar>, CudaError> {
         let stream = context.stream(Lane::Compute);
-        let live = (rows.len() / size_of::<JoltTraceRow>()) as u64;
+        let live = rows.len() as u64;
         let (terms, columns) = match &scan {
             Scan::OuterRows { eq, uniskip, .. } => {
                 (eq.terms, if *uniskip { NODES } else { INPUTS })
@@ -310,7 +309,9 @@ impl SpartanWorker {
                         self.outer.outer_uniskip.launch(
                             stream,
                             grid,
-                            rows,
+                            &rows.values,
+                            &rows.ids,
+                            &rows.tails,
                             live,
                             next.upc,
                             next.bits,
@@ -323,7 +324,9 @@ impl SpartanWorker {
                         self.outer.outer_openings.launch(
                             stream,
                             grid,
-                            rows,
+                            &rows.values,
+                            &rows.ids,
+                            &rows.tails,
                             live,
                             next.upc,
                             next.bits,
@@ -388,7 +391,9 @@ impl SpartanWorker {
                     self.product.product_uniskip.launch(
                         stream,
                         grid,
-                        rows,
+                        &rows.values,
+                        &rows.ids,
+                        &rows.tails,
                         live,
                         next.noop(),
                         n,
@@ -408,7 +413,9 @@ impl SpartanWorker {
                     self.product.product_fold.launch(
                         stream,
                         Grid::new(n, THREADS),
-                        rows,
+                        &rows.values,
+                        &rows.ids,
+                        &rows.tails,
                         live,
                         next.noop(),
                         &weights,
@@ -455,7 +462,9 @@ impl SpartanWorker {
                             Source::Outer(_) if cache => self.outer.outer_cache.launch(
                                 stream,
                                 grid,
-                                rows,
+                                &rows.values,
+                                &rows.ids,
+                                &rows.tails,
                                 live,
                                 next.upc,
                                 next.bits,
@@ -472,7 +481,9 @@ impl SpartanWorker {
                             Source::Outer(_) => self.outer.outer_tables.launch(
                                 stream,
                                 grid,
-                                rows,
+                                &rows.values,
+                                &rows.ids,
+                                &rows.tails,
                                 live,
                                 next.upc,
                                 next.bits,
@@ -491,7 +502,9 @@ impl SpartanWorker {
                             Source::Product(_) => self.product.product_tables.launch(
                                 stream,
                                 grid,
-                                rows,
+                                &rows.values,
+                                &rows.ids,
+                                &rows.tails,
                                 live,
                                 next.noop(),
                                 n,

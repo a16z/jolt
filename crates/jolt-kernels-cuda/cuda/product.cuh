@@ -3,12 +3,12 @@
 #include <jolt/field/bn254_fr.cuh>
 #include <jolt/field/fp128.cuh>
 
-extern "C" __global__ void product_uniskip__bn254_fr(uint8_t const*, uint64_t, uint32_t, uint32_t, jolt::Bn254Fr const*, jolt::Bn254Fr const*, uint32_t, jolt::Bn254Fr*);
-extern "C" __global__ void product_tables__bn254_fr(uint8_t const*, uint64_t, uint32_t, uint32_t, jolt::Bn254Fr const*, uint32_t, uint32_t, jolt::Bn254Fr*, jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr*);
-extern "C" __global__ void product_fold__bn254_fr(uint8_t const*, uint64_t, uint32_t, jolt::Bn254Fr const*, uint32_t, jolt::Bn254Fr, jolt::Bn254Fr*);
-extern "C" __global__ void product_uniskip__fp128(uint8_t const*, uint64_t, uint32_t, uint32_t, jolt::Fp128 const*, jolt::Fp128 const*, uint32_t, jolt::Fp128*);
-extern "C" __global__ void product_tables__fp128(uint8_t const*, uint64_t, uint32_t, uint32_t, jolt::Fp128 const*, uint32_t, uint32_t, jolt::Fp128*, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, uint32_t, jolt::Fp128*);
-extern "C" __global__ void product_fold__fp128(uint8_t const*, uint64_t, uint32_t, jolt::Fp128 const*, uint32_t, jolt::Fp128, jolt::Fp128*);
+extern "C" __global__ void product_uniskip__bn254_fr(uint8_t const*, uint32_t const*, uint8_t const*, uint64_t, uint32_t, uint32_t, jolt::Bn254Fr const*, jolt::Bn254Fr const*, uint32_t, jolt::Bn254Fr*);
+extern "C" __global__ void product_tables__bn254_fr(uint8_t const*, uint32_t const*, uint8_t const*, uint64_t, uint32_t, uint32_t, jolt::Bn254Fr const*, uint32_t, uint32_t, jolt::Bn254Fr*, jolt::Bn254Fr const*, uint32_t, uint32_t, uint32_t, uint32_t, jolt::Bn254Fr*);
+extern "C" __global__ void product_fold__bn254_fr(uint8_t const*, uint32_t const*, uint8_t const*, uint64_t, uint32_t, jolt::Bn254Fr const*, uint32_t, jolt::Bn254Fr, jolt::Bn254Fr*);
+extern "C" __global__ void product_uniskip__fp128(uint8_t const*, uint32_t const*, uint8_t const*, uint64_t, uint32_t, uint32_t, jolt::Fp128 const*, jolt::Fp128 const*, uint32_t, jolt::Fp128*);
+extern "C" __global__ void product_tables__fp128(uint8_t const*, uint32_t const*, uint8_t const*, uint64_t, uint32_t, uint32_t, jolt::Fp128 const*, uint32_t, uint32_t, jolt::Fp128*, jolt::Fp128 const*, uint32_t, uint32_t, uint32_t, uint32_t, jolt::Fp128*);
+extern "C" __global__ void product_fold__fp128(uint8_t const*, uint32_t const*, uint8_t const*, uint64_t, uint32_t, jolt::Fp128 const*, uint32_t, jolt::Fp128, jolt::Fp128*);
 namespace product {
 constexpr unsigned write_flag = 0x40u, virtual_flag = 0x80u;
 }

@@ -5,13 +5,12 @@ use jolt_field::Zero;
 use jolt_kernels::__device::RamRafScanner;
 use jolt_kernels::{KernelError, ProofSession, ProverInputs};
 use jolt_poly::{EqPolynomial, TensorEqTable};
-use jolt_riscv::JoltTraceRow;
 use jolt_verifier::stages::stage2::ram_raf_evaluation::RamRafEvaluation;
 use jolt_witness::JoltWitnessPlane;
 
 use crate::abi::RafKernels;
 use crate::prefix::{dimension, MIN_CYCLES};
-use crate::resident::{ResidentTrace, Runtime};
+use crate::resident::{DeviceRows, ResidentTrace, Runtime};
 use crate::rounds::{download, upload, Buffer, THREADS};
 use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
@@ -146,7 +145,7 @@ impl RafKernels<Scalar> {
     pub(crate) fn scan(
         &self,
         context: &Context,
-        rows: &DeviceBuffer<u8>,
+        rows: &DeviceRows,
         request: RafRequest,
     ) -> Result<Vec<Scalar>, CudaError> {
         let RafRequest {
@@ -156,7 +155,7 @@ impl RafKernels<Scalar> {
             lowest,
         } = request;
         let stream = context.stream(Lane::Compute);
-        let live = rows.len() / size_of::<JoltTraceRow>();
+        let live = rows.len();
         if !width.is_power_of_two()
             || width.ilog2() >= 16
             || weights.len() < 2 * width + live.div_ceil(width * width)
@@ -180,7 +179,9 @@ impl RafKernels<Scalar> {
                 self.raf_scatter.launch(
                     stream,
                     Grid::new(live.div_ceil(THREADS), THREADS),
-                    rows,
+                    &rows.values,
+                    &rows.ids,
+                    &rows.tails,
                     live,
                     lowest,
                     n,

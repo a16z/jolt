@@ -14,7 +14,7 @@ use crate::bytecode::{split, BytecodeWorker, STAGES};
 use crate::hot::{Hot, HotSource};
 use crate::one_hot::{self, Kernels, Layout, Shape, Tables, BYTECODE_BYTES, GATHER_PAIRS};
 use crate::prefix::dimension;
-use crate::resident::{CycleRows, ResidentTrace, Runtime};
+use crate::resident::{DeviceRows, ResidentTrace, Runtime};
 use crate::rounds::{dense_rows, download, round_error, upload, Buffer, THREADS};
 use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
@@ -285,7 +285,7 @@ impl BytecodeWorker {
         &mut self,
         context: &Context,
         id: u64,
-        rows: &CycleRows,
+        rows: &DeviceRows,
         hot: &Hot,
         kernels: &Kernels,
         request: CycleRequest,
@@ -391,14 +391,9 @@ impl BytecodeWorker {
                     {
                         return Err(invalid());
                     }
-                    let (rows, projected) = match rows {
-                        CycleRows::Full(rows) => (rows, false),
-                        CycleRows::Updates(updates) => (updates, true),
-                    };
                     let writes = u32::from(materialize)
                         | (u32::from(cache) << 1)
-                        | (u32::from(factors.cached_inc) << 2)
-                        | (u32::from(projected) << 3);
+                        | (u32::from(factors.cached_inc) << 2);
                     // SAFETY: Tables::step checks both selector strides. Only
                     // live rows supply increments. Factors cover len rows with
                     // span weights apiece. Cache writes and selector writes
@@ -419,7 +414,9 @@ impl BytecodeWorker {
                             step.mode,
                             step.r,
                             degree,
-                            rows,
+                            &rows.values,
+                            &rows.ids,
+                            &rows.tails,
                             &factors.eq,
                             factors.width.ilog2(),
                             dimension(factors.terms)?,
@@ -480,8 +477,6 @@ impl BytecodeWorker {
 
 #[test]
 fn full_shard_cycle_tables_fit_alongside_the_hot_cache() -> Result<(), Decline> {
-    use jolt_riscv::JoltTraceRow;
-
     let log_t = 28;
     let local = 1 << log_t;
     let bits = if cfg!(feature = "akita") { 4 } else { 8 };
@@ -499,12 +494,7 @@ fn full_shard_cycle_tables_fit_alongside_the_hot_cache() -> Result<(), Decline> 
         + crate::ra::cycle_fields(shape(all.instruction, 0, 0), log_t, 1)?
         + crate::ra::cycle_fields(shape(0, 0, all.ram), log_t, 1)?;
     let cache = HotSource::Both.cache_bytes(local, false, false);
-    let projected = CycleRows::project(local, true);
-    let retained = if projected {
-        CycleRows::update_bytes(true, local)
-    } else {
-        local * size_of::<JoltTraceRow>()
-    };
+    let retained = DeviceRows::bytes(local, 1 << (all.bytecode * bits));
     assert!(fields * FIELD + cache + retained <= 29 << 30);
     Ok(())
 }

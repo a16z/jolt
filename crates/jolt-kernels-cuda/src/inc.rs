@@ -1,17 +1,16 @@
 use std::sync::Arc;
 
-use jolt_cuda::{Context, CudaError, DeviceBuffer, Grid, Lane};
+use jolt_cuda::{Context, CudaError, Grid, Lane};
 use jolt_field::Zero;
 use jolt_kernels::__device::{cycle_prefix_vars, CycleScanner, OptimizedIncClaimReduction};
 use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
-use jolt_riscv::JoltTraceRow;
 use jolt_verifier::stages::relations::ConcreteSumcheck;
 use jolt_verifier::stages::stage6b::inc_claim_reduction::IncClaimReduction;
 use jolt_witness::JoltWitnessPlane;
 
 use crate::abi::ClaimReductionKernels;
 use crate::prefix::{dimension, q_partials, PrefixFold, THREADS};
-use crate::resident::{ResidentTrace, Runtime};
+use crate::resident::{DeviceRows, ResidentTrace, Runtime};
 use crate::rounds::{download, round_error, upload, Buffer};
 use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
@@ -121,11 +120,11 @@ impl ClaimReductionKernels<Scalar> {
     pub(crate) fn scan_inc(
         &self,
         context: &Context,
-        rows: &DeviceBuffer<u8>,
+        rows: &DeviceRows,
         scan: IncRequest,
     ) -> Result<Vec<Scalar>, CudaError> {
         let stream = context.stream(Lane::Compute);
-        let live = (rows.len() / size_of::<JoltTraceRow>()) as u64;
+        let live = rows.len() as u64;
         match scan {
             IncRequest::Q { weights, width } => {
                 let high = weights.len() / 4;
@@ -141,7 +140,9 @@ impl ClaimReductionKernels<Scalar> {
                     self.inc_q.launch(
                         stream,
                         Grid::new(dimension(partials)?.div_ceil(THREADS), THREADS),
-                        rows,
+                        &rows.values,
+                        &rows.ids,
+                        &rows.tails,
                         live,
                         &eq,
                         width.ilog2(),
@@ -168,7 +169,9 @@ impl ClaimReductionKernels<Scalar> {
                     self.inc_fold.launch(
                         stream,
                         Grid::new(dimension(high)?, THREADS),
-                        rows,
+                        &rows.values,
+                        &rows.ids,
+                        &rows.tails,
                         live,
                         &eq,
                         dimension(eq.len())?,

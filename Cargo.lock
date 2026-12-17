@@ -3904,6 +3904,7 @@ dependencies = [
  "jolt-sumcheck",
  "jolt-verifier",
  "jolt-witness",
+ "rayon",
  "tracing",
 ]
 

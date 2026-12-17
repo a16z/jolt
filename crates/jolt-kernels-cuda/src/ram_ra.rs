@@ -8,7 +8,6 @@ use jolt_kernels::{
     KernelError, OptimizedBackend, ProofSession, ProverInputs, SumcheckKernelError,
 };
 use jolt_poly::TensorEqTable;
-use jolt_riscv::JoltTraceRow;
 use jolt_verifier::stages::stage5::ram_ra_claim_reduction::RamRaClaimReduction;
 use jolt_witness::JoltWitnessPlane;
 
@@ -16,7 +15,7 @@ use crate::abi::ClaimReductionKernels;
 use crate::prefix::{dimension, q_partials, MIN_CYCLES, THREADS};
 use crate::ram::address_eq_fields;
 use crate::ram_rw::RamWorker;
-use crate::resident::{ResidentTrace, Runtime};
+use crate::resident::{DeviceRows, ResidentTrace, Runtime};
 use crate::rounds::{download, round_error, upload, Buffer};
 use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
@@ -187,13 +186,13 @@ impl RaWorker {
         &mut self,
         context: &Context,
         id: u64,
-        rows: &DeviceBuffer<u8>,
+        rows: &DeviceRows,
         kernels: &ClaimReductionKernels<Scalar>,
         ram: &mut RamWorker,
         request: RaRequest,
     ) -> Result<Vec<Scalar>, CudaError> {
         let stream = context.stream(Lane::Compute);
-        let live = rows.len() / size_of::<JoltTraceRow>();
+        let live = rows.len();
         match request {
             RaRequest::Q {
                 lowest,
@@ -237,7 +236,9 @@ impl RaWorker {
                     kernels.ram_ra_q.launch(
                         stream,
                         Grid::new(dimension(partials)?.div_ceil(THREADS), THREADS),
-                        rows,
+                        &rows.values,
+                        &rows.ids,
+                        &rows.tails,
                         live as u64,
                         lowest,
                         dimension(words)?,

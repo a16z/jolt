@@ -5,12 +5,12 @@ use jolt_cuda::{Context, CudaError, DeviceBuffer, Grid, Lane, Module, Violation}
 use jolt_lookup_tables::{InstructionLookupTable, LookupTableKind, XLEN};
 use jolt_riscv::{
     Flags, InterleavedBitsMarker, JoltInstruction, JoltInstructionKind as Kind, JoltInstructionRow,
-    JoltTraceRow,
 };
 
 use crate::abi::LookupKernels;
 use crate::hot::HotWorker;
 use crate::prefix::dimension;
+use crate::resident::DeviceRows;
 use crate::rounds::THREADS;
 
 const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lookup.fatbin"));
@@ -64,12 +64,12 @@ impl Lookup {
     fn build(
         context: &Context,
         kernels: &LookupKernels,
-        rows: &DeviceBuffer<u8>,
+        rows: &DeviceRows,
         id: u64,
         hot: &mut HotWorker,
     ) -> Result<Self, CudaError> {
         let stream = context.stream(Lane::Compute);
-        let live = rows.len() / size_of::<JoltTraceRow>();
+        let live = rows.len();
         let n = dimension(live)?;
         let mut bits = DeviceBuffer::alloc(stream, 2 * live)?;
         let mut flags = DeviceBuffer::alloc(stream, live)?;
@@ -81,13 +81,15 @@ impl Lookup {
             let mut mask = DeviceBuffer::alloc(stream, 2)?;
             mask.copy_in(stream, 0, &[0; 2])?;
             hot.capture_pc(stream, id, live, |pc| {
-                // SAFETY: resident rows were uploaded as JoltTraceRow values. Their
-                // tags come from Kind::ALL, and each row has two limbs and one byte.
+                // SAFETY: DeviceRows retains the original instruction tags from
+                // Kind::ALL. The outputs cover two limbs and one byte per row.
                 unsafe {
                     kernels.lookup_rows.launch(
                         stream,
                         Grid::new(n.div_ceil(THREADS), THREADS),
-                        rows,
+                        &rows.values,
+                        &rows.ids,
+                        &rows.tails,
                         n,
                         &meta,
                         &mut bits,
@@ -131,7 +133,7 @@ impl LookupWorker {
         &mut self,
         context: &Context,
         id: u64,
-        rows: &DeviceBuffer<u8>,
+        rows: &DeviceRows,
         hot: &mut HotWorker,
     ) -> Result<u64, CudaError> {
         let lookup = match self.shards.entry(id) {

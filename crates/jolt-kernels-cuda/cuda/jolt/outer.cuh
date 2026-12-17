@@ -8,15 +8,15 @@ using jolt::Fp128;
 using jolt::TraceRow;
 using i128 = __int128;
 
-__device__ Row extract(const uint8_t *bytes, uint64_t live, uint64_t next_upc,
+__device__ Row extract(jolt::TraceRows rows, uint64_t live, uint64_t next_upc,
                        uint64_t next_bits, uint64_t cycle) {
-    const auto *rows = reinterpret_cast<const TraceRow *>(bytes);
     if (cycle + 1 < live) {
         const auto &next = rows[cycle + 1];
         next_upc = next.upc();
-        next_bits = uint64_t(next.read<uint32_t>(TraceRow::meta)) << 32 | next.pc();
+        next_bits = uint64_t(next.read<uint32_t, TraceRow::meta>()) << 32 | next.pc();
     }
-    return Row(cycle < live ? rows[cycle] : padding, next_upc, next_bits);
+    const TraceRow pad{padding, padding + TraceRow::half};
+    return Row(cycle < live ? rows[cycle] : pad, next_upc, next_bits);
 }
 
 template<class F>
@@ -112,7 +112,7 @@ __device__ void partials(const Fp128 (&values)[lanes], Fp128 (&stash)[lanes][8],
     }
 }
 
-__device__ void uniskip(const uint8_t *bytes, uint64_t live, uint64_t next_upc,
+__device__ void uniskip(jolt::TraceRows rows, uint64_t live, uint64_t next_upc,
                         uint64_t next_bits, unsigned cycles, const Fp128 *eq,
                         unsigned width, Fp128 *out) {
     constexpr int nodes = domain-1;
@@ -121,7 +121,7 @@ __device__ void uniskip(const uint8_t *bytes, uint64_t live, uint64_t next_upc,
     if (t < cycles) {
         int a[2][domain]{};
         i128 b[2][domain]{}, high[domain]{};
-        extract(bytes, live, next_upc, next_bits, t).groups(a[0], a[1], b[0], b[1], high);
+        extract(rows, live, next_upc, next_bits, t).groups(a[0], a[1], b[0], b[1], high);
         int az0[nodes], az1[nodes];
         i128 bz0[nodes];
         extend(a[0], az0);
@@ -160,7 +160,7 @@ __device__ void uniskip(const uint8_t *bytes, uint64_t live, uint64_t next_upc,
 // Two blocks share a row range. Grouping by wire type keeps the
 // four signed/wide terms and Boolean selects apart from word products.
 template<bool mixed_group>
-__device__ void claims(const uint8_t *bytes, uint64_t live, uint64_t next_upc,
+__device__ void claims(jolt::TraceRows rows, uint64_t live, uint64_t next_upc,
                        uint64_t next_bits, unsigned cycles, const Fp128 *eq,
                        unsigned width, Fp128 *out) {
     constexpr int lanes = (mixed_group ? sizeof(mixed) : sizeof(words)) / sizeof(unsigned);
@@ -169,7 +169,7 @@ __device__ void claims(const uint8_t *bytes, uint64_t live, uint64_t next_upc,
     Fp128 values[lanes]{};
     for (uint64_t t = uint64_t(block)*blockDim.x + threadIdx.x; t < cycles;
          t += uint64_t(blocks)*blockDim.x) {
-        const auto row = extract(bytes, live, next_upc, next_bits, t);
+        const auto row = extract(rows, live, next_upc, next_bits, t);
         const auto weight = eq[t%width] * eq[2*width + t/width];
 #pragma unroll
         for (int i = 0; i < lanes; ++i) {

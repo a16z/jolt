@@ -293,7 +293,7 @@ Kernel modules wrap the launcher in a safe function that establishes the bounds,
 **The trace row.** `JoltTraceRow` is a 64-byte `#[repr(C)]` row in `jolt-riscv`, but its fields are private and its four value slots are aliased: what a slot means depends on the row's class. A load keeps its RAM address in slot 1, so its logical `rs2` value is 0; a store keeps its address in slot 3, so its logical `rd` write value is 0. `jolt-kernels-cuda` therefore cannot pin the row with `offset_of!`, and reading a slot as a register value would change the sumcheck. `jolt-riscv` owns both the layout and the decoding:
 - B1 adds a `#[doc(hidden)]` const description of the row to `jolt-riscv`: its size, each field's offset (computed there with `offset_of!`), where the load and store class flags live, and a table mapping each `(logical value, row class)` pair to a slot or to zero, over the classes load, store and other. A single slot per value would not do: the RAM values switch slots by class (`ram_address` is slot 1 on a load, slot 3 on a store and zero otherwise; the RAM read and write values switch too).
 - The row's own accessors are written over that description, so host and device decode from one owner.
-- `jolt-kernels-cuda`'s header generator emits `jolt/trace_row.cuh` from it: the offsets, a size `static_assert`, and one device accessor per logical value.
+- `jolt-kernels-cuda`'s header generator emits `jolt/trace_row.cuh` from it: the field offsets, compile-time checks on the split and alignment, and one device accessor per logical value.
 
 **Field layer.**
 - `include/jolt/field/bn254_fr.cuh` holds four-limb Montgomery arithmetic; `fp128.cuh` holds the Solinas `2^128 − C` arithmetic; `accum.cuh` holds accumulators with a stated `CAPACITY`, including the small-scalar `u64 × F` multiply-accumulate the pilot uses.
@@ -374,7 +374,8 @@ Uni-skip, commit, joint-opening and RAM-initial-opening slots get the same wrapp
 
 **Residency.** `ResidentTrace` is `ProofSession` state, created by the first admitted slot that needs the trace.
 
-- It uploads the unpadded `JoltTraceRow`s once, through `RowSource::visit_chunks` and pinned staging, sharded into equal power-of-two cycle ranges, one per worker. It reads raw rows rather than re-extracted columns, as the prototype does.
+- Each worker reads the physical prefix of its power-of-two cycle shard once from `RandomAccessRows`. During pinned staging it splits each `JoltTraceRow` into four value slots (32 bytes) and a 32-byte metadata block. It interns the complete block in a per-shard dictionary. The bytecode PC accelerates lookup, but rows with the same PC can differ in their capture bits.
+- The device holds 32 bytes of values and a four-byte dictionary index per live cycle, plus 32 bytes per dictionary entry. Bounded lookup caches can leave repeated entries for sparse PCs. Before the first scan, capacity planning allows for all blocks to be distinct. The upload span includes packing and transfer. `cuda_trace_bytes` counts the three buffers actually sent.
 - It records the padded length. Kernels synthesize padding rows on the device; the host never materializes them.
 - The upload is its own span, nested in the prepare span of the slot that created the residency, so benchmarks can report it separately.
 - Because a `ProofSession` is bound to exactly one witness by `KernelContext`, residency needs no identity key. PR #1618 keyed it by the witness's address.
@@ -411,7 +412,7 @@ pub struct CudaConfig {
 
 Stage 3's registers claim reduction is the pilot. It is the smallest sumcheck that exercises every scaffolding layer:
 
-- residency and the row decoding, because it reads the logical `rd` write, `rs1` and `rs2` values straight from resident `JoltTraceRow`s;
+- residency and the row decoding, because it reads the logical `rd` write, `rs1` and `rs2` values through the generated device accessors;
 - the field layer and small-scalar accumulators;
 - gang sharding, with worker-order partial sums;
 - admission and decline;
@@ -473,7 +474,7 @@ The two sources against this spec, dimension by dimension:
    - its PCS path requires a forked Akita;
    - its `cuda` feature changes CPU behaviour.
 
-   Its driver binding, gang, lanes, fences, decline/retire rule, canonical readback, scanner seams, raw-row residency and duplicate-ordinal testing are kept.
+   Its driver binding, gang, lanes, fences, decline/retire rule, canonical readback, scanner seams, split trace residency and duplicate-ordinal testing are kept.
 3. **`cudarc` instead of our own driver bindings** (PR #1618 uses 0.19 with the driver, NVRTC and dynamic loading). `cudarc` offers bindgen-generated signatures for CUDA 11.4 through 13.3, handles whose drop errors are recorded on the context rather than panicking, pinned host memory, and NVRTC, cuBLAS and NCCL should a kernel need them. Rejected, whether we use its safe API or only its raw `sys` module:
    - its loader panics: a missing `libcuda` panics inside the first driver call, `CudaContext::new` included, and a missing symbol panics at its first call. `is_culib_present()` checks only the library.
    - its safe API makes choices our runtime reverses:
@@ -496,7 +497,7 @@ The two sources against this spec, dimension by dimension:
    - GitHub's only hosted GPU runner is a T4 (7.5);
    - the prototype uses sm_80-only instructions in just two headers: warp `__reduce_*_sync`, which `jolt/warp.cuh` covers with a fallback, and `cp.async` in an Akita commitment kernel, which is out of scope here;
    - PR #1618 already targets sm_75.
-8. **A packed host-side trace ABI** (PR #1618) instead of uploading `JoltTraceRow`. Repacking is a second host pass over the trace. The 64-byte `#[repr(C)]` row already exists and uploads as is. Device code then decodes the row through `jolt-riscv`'s description, so a row-layout change regenerates the header and fails the build until kernels follow.
+8. **A separate packed host trace** (PR #1618). Materializing another trace for upload would require another pass and another trace-sized allocation. Instead, the worker packs the existing rows directly into bounded pinned buffers as it uploads each shard. Device code decodes both halves through `jolt-riscv`'s layout description.
 9. **A CUDA feature that selects the backend at compile time.** Rejected by `specs/clean-slate-prover.md` ("Cargo features never select among compiled-in backends; they may gate linkage"). `cuda` gates linkage; `--backend cuda` selects.
 
 ## Documentation
@@ -616,7 +617,7 @@ Measure pinned staging and trace transfer separately from allocation, dispatch, 
 - Port the Dory kernels from PR #1618 onto this scaffolding, family by family.
 - For each family, read the prototype's kernel for the same relation and adopt its techniques wherever they apply over BN254:
   - the scanner shape;
-  - raw-row residency;
+  - split trace residency;
   - per-worker partials gathered in worker order;
   - fused passes, and fewer synchronizations per round;
   - per-stage release of derived columns.

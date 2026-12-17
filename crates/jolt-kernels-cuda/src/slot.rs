@@ -4,12 +4,11 @@ use std::sync::Arc;
 
 use jolt_cuda::CudaError;
 use jolt_kernels::{KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel};
-use jolt_riscv::JoltTraceRow;
 use jolt_verifier::stages::relations::ConcreteSumcheck;
 use jolt_witness::{JoltWitnessPlane, RandomAccessRows};
 use tracing::{field, Span};
 
-use crate::resident::{ResidentTrace, Runtime};
+use crate::resident::{DeviceRows, ResidentTrace, Runtime};
 use crate::{CudaConfig, Policy, Scalar};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,9 +119,14 @@ impl PlanContext<'_> {
             } else {
                 range.len()
             };
-            let bytes = count
-                .checked_mul(size_of::<JoltTraceRow>())
-                .and_then(|n| n.checked_add(scratch_bytes(i)))
+            if count > u32::MAX as usize {
+                return Err(Decline::UnsupportedShape(
+                    "trace shard exceeds u32 tail IDs",
+                ));
+            }
+            // Until upload, assume every physical row needs a distinct tail.
+            let bytes = DeviceRows::bytes(count, count)
+                .checked_add(scratch_bytes(i))
                 .ok_or(Decline::UnsupportedShape("per-worker allocation overflow"))?
                 as u64;
             shards.push(Shard { range, bytes });

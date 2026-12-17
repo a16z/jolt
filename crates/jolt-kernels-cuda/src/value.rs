@@ -8,7 +8,6 @@ use jolt_field::Zero;
 use jolt_kernels::__device::{ValueScanner, ValueStep};
 use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
 use jolt_poly::{EqPolynomial, TensorEqTable};
-use jolt_riscv::JoltTraceRow;
 use jolt_verifier::stages::stage4::ram_val_check::RamValCheck;
 use jolt_verifier::stages::stage5::registers_val_evaluation::RegistersValEvaluation;
 use jolt_witness::JoltWitnessPlane;
@@ -17,7 +16,7 @@ use crate::abi::ValueKernels;
 use crate::prefix::dimension;
 use crate::ram::address_eq_fields;
 use crate::reg_rw::RegWorker;
-use crate::resident::{ResidentTrace, Runtime};
+use crate::resident::{DeviceRows, ResidentTrace, Runtime};
 use crate::rounds::{
     combine, dense_rows, download, round_error, upload, BindPrefix, Buffer, HOST_PAIRS, TERMS,
     THREADS,
@@ -313,7 +312,7 @@ impl ValWorker {
         &mut self,
         context: &Context,
         id: u64,
-        trace: &DeviceBuffer<u8>,
+        trace: &DeviceRows,
         registers: &mut RegWorker,
         request: ValRequest,
     ) -> Result<Vec<Scalar>, CudaError> {
@@ -326,7 +325,7 @@ impl ValWorker {
                 high,
                 gamma,
             } => {
-                let live = trace.len() / size_of::<JoltTraceRow>();
+                let live = trace.len();
                 if !high.is_power_of_two() {
                     return Err(invalid());
                 }
@@ -406,7 +405,9 @@ impl ValWorker {
                         } => self.kernels.val_native.launch(
                             stream,
                             grid,
-                            trace,
+                            &trace.values,
+                            &trace.ids,
+                            &trace.tails,
                             dimension(live)?,
                             *lowest,
                             *words,
@@ -420,7 +421,9 @@ impl ValWorker {
                         Selector::Registers(rd) => self.kernels.val_reg_native.launch(
                             stream,
                             grid,
-                            trace,
+                            &trace.values,
+                            &trace.ids,
+                            &trace.tails,
                             dimension(live)?,
                             rd,
                             dimension(REGISTERS)?,
@@ -466,7 +469,7 @@ impl Tables {
         &mut self,
         kernels: &Kernels,
         stream: Stream<'_>,
-        trace: &DeviceBuffer<u8>,
+        trace: &DeviceRows,
         r: Scalar,
         rows: usize,
     ) -> Result<Vec<Scalar>, CudaError> {
@@ -506,7 +509,7 @@ impl Tables {
         // padding into the reserved three-field rows in partials.
         unsafe {
             if let Some(native) = self.native.as_mut() {
-                let physical = dimension(trace.len() / size_of::<JoltTraceRow>())?;
+                let physical = dimension(trace.len())?;
                 let width = native.prefix.advance(stream, &mut self.spare, r)?;
                 let store = 2 * bound <= self.data.len();
                 match &native.selector {
@@ -517,7 +520,9 @@ impl Tables {
                     } => kernels.val_first.launch(
                         stream,
                         grid,
-                        trace,
+                        &trace.values,
+                        &trace.ids,
+                        &trace.tails,
                         physical,
                         *lowest,
                         *words,
@@ -538,7 +543,9 @@ impl Tables {
                     Selector::Registers(rd) => kernels.val_reg_first.launch(
                         stream,
                         grid,
-                        trace,
+                        &trace.values,
+                        &trace.ids,
+                        &trace.tails,
                         physical,
                         rd,
                         dimension(REGISTERS)?,

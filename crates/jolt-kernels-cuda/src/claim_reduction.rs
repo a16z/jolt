@@ -5,11 +5,10 @@ use jolt_cuda::{AbiType, Context, CudaError, CudaField, DeviceBuffer, Grid, Lane
 use jolt_field::{Ring, Zero};
 use jolt_kernels::__device::claim_reduction_suffix_vars;
 use jolt_kernels::{KernelError, SumcheckKernelError};
-use jolt_riscv::JoltTraceRow;
 
 use crate::abi::ClaimReductionKernels;
 use crate::prefix::{dimension, q_partials, PrefixFold, THREADS};
-use crate::resident::ResidentTrace;
+use crate::resident::{DeviceRows, ResidentTrace};
 use crate::slot::{device_error, Decline, Plan, PlanContext};
 use crate::Scalar;
 
@@ -125,7 +124,7 @@ impl ClaimReductionKernels<Scalar> {
     pub(crate) fn scan(
         &self,
         context: &Context,
-        rows: &DeviceBuffer<u8>,
+        rows: &DeviceRows,
         reduction: Reduction,
         scan: Scan,
     ) -> Result<Vec<Scalar>, CudaError> {
@@ -136,7 +135,7 @@ impl ClaimReductionKernels<Scalar> {
         };
         let radix = Scalar::from_u128(1 << 64);
         let terms = dimension(weights.len())?;
-        let live = (rows.len() / size_of::<JoltTraceRow>()) as u64;
+        let live = rows.len() as u64;
         let weights: Vec<_> = weights.iter().copied().map(AbiType::to_device).collect();
         let mut eq = DeviceBuffer::alloc(stream, weights.len())?;
         eq.copy_in(stream, 0, &weights)?;
@@ -160,7 +159,9 @@ impl ClaimReductionKernels<Scalar> {
                         Reduction::Registers => self.registers_q.launch(
                             stream,
                             grid,
-                            rows,
+                            &rows.values,
+                            &rows.ids,
+                            &rows.tails,
                             live,
                             &eq,
                             columns.ilog2(),
@@ -173,7 +174,9 @@ impl ClaimReductionKernels<Scalar> {
                         Reduction::Instruction => self.instruction_q.launch(
                             stream,
                             grid,
-                            rows,
+                            &rows.values,
+                            &rows.ids,
+                            &rows.tails,
                             live,
                             &eq,
                             columns.ilog2(),
@@ -203,12 +206,29 @@ impl ClaimReductionKernels<Scalar> {
                 // each full-warp block owns one row of reduction.columns() outputs.
                 unsafe {
                     match reduction {
-                        Reduction::Registers => self
-                            .registers_fold
-                            .launch(stream, grid, rows, live, &eq, terms, &mut out)?,
-                        Reduction::Instruction => self
-                            .instruction_fold
-                            .launch(stream, grid, rows, live, &eq, terms, radix, &mut out)?,
+                        Reduction::Registers => self.registers_fold.launch(
+                            stream,
+                            grid,
+                            &rows.values,
+                            &rows.ids,
+                            &rows.tails,
+                            live,
+                            &eq,
+                            terms,
+                            &mut out,
+                        )?,
+                        Reduction::Instruction => self.instruction_fold.launch(
+                            stream,
+                            grid,
+                            &rows.values,
+                            &rows.ids,
+                            &rows.tails,
+                            live,
+                            &eq,
+                            terms,
+                            radix,
+                            &mut out,
+                        )?,
                     }
                 }
                 (out, outputs)

@@ -4,7 +4,6 @@ use bytemuck::Zeroable;
 use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Module, Stream, Violation};
 use jolt_field::Zero;
 use jolt_kernels::__device::RamAddressBind;
-use jolt_riscv::JoltTraceRow;
 
 use super::{
     increment_capacity, Params, RamRequest, ShardRow, Source, INC_WINDOW, MAX_LOG_DIMENSION,
@@ -12,7 +11,7 @@ use super::{
 use crate::abi::{RamCell, RamRwKernels};
 use crate::prefix::dimension;
 use crate::ram::RamFinal;
-use crate::resident::Reply;
+use crate::resident::{DeviceRows, Reply};
 use crate::rounds::{download, upload, BindPrefix, Buffer, RoundPlan, RoundScratch, THREADS};
 use crate::Scalar;
 
@@ -150,9 +149,9 @@ impl RamWorker {
     pub(crate) fn count(
         &mut self,
         stream: Stream<'_>,
-        rows: &DeviceBuffer<u8>,
+        rows: &DeviceRows,
     ) -> Result<usize, CudaError> {
-        let live = rows.len() / size_of::<JoltTraceRow>();
+        let live = rows.len();
         // Other slots can admit shards beyond the RAM kernel's index range.
         if live == 0 || live > 1 << MAX_LOG_DIMENSION {
             return Ok(live);
@@ -165,7 +164,9 @@ impl RamWorker {
             self.kernels.rw_count.launch(
                 stream,
                 grid(live)?,
-                rows,
+                &rows.values,
+                &rows.ids,
+                &rows.tails,
                 dimension(live)?,
                 &mut self.counter,
             )?;
@@ -183,7 +184,7 @@ impl RamWorker {
         &mut self,
         context: &Context,
         id: u64,
-        rows: &DeviceBuffer<u8>,
+        rows: &DeviceRows,
         final_ram: &mut RamFinal,
         request: RamRequest,
     ) -> Result<Reply, CudaError> {
@@ -352,7 +353,7 @@ impl Sparse {
     fn new(
         kernels: &Kernels,
         stream: Stream<'_>,
-        trace: &DeviceBuffer<u8>,
+        trace: &DeviceRows,
         params: Params,
         plan: RoundPlan,
         source: Source,
@@ -367,7 +368,7 @@ impl Sparse {
                 cycles,
                 image,
             } => {
-                let live = trace.len() / size_of::<JoltTraceRow>();
+                let live = trace.len();
                 if live > cycles {
                     return Err(size_error(live, cycles));
                 }
@@ -383,7 +384,9 @@ impl Sparse {
                     kernels.rw_trace.launch(
                         stream,
                         grid(live)?,
-                        trace,
+                        &trace.values,
+                        &trace.ids,
+                        &trace.tails,
                         live as u64,
                         lowest,
                         dimension(params.words)?,
@@ -495,7 +498,7 @@ impl Sparse {
         &mut self,
         kernels: &Kernels,
         stream: Stream<'_>,
-        trace: &DeviceBuffer<u8>,
+        trace: &DeviceRows,
         live: u32,
     ) -> Result<u32, CudaError> {
         let Some(low) = self.low.as_ref() else {
@@ -522,7 +525,9 @@ impl Sparse {
             kernels.rw_increments.launch(
                 stream,
                 grid(self.rows)?,
-                trace,
+                &trace.values,
+                &trace.ids,
+                &trace.tails,
                 live,
                 width,
                 &self.spare.inc,
@@ -539,7 +544,7 @@ impl Sparse {
         &mut self,
         kernels: &Kernels,
         stream: Stream<'_>,
-        trace: &DeviceBuffer<u8>,
+        trace: &DeviceRows,
         bind: Option<Scalar>,
         need_one: bool,
     ) -> Result<Vec<Scalar>, CudaError> {
@@ -547,7 +552,7 @@ impl Sparse {
             self.bind(kernels, stream, r)?;
         }
         let eq = self.scratch.next(self.rows / 2, bind.is_some())?;
-        let live = dimension(trace.len() / size_of::<JoltTraceRow>())?;
+        let live = dimension(trace.len())?;
         let width = self.prepare_increments(kernels, stream, trace, live)?;
         let n = dimension(self.count)?;
         let blocks = n.max(1).div_ceil(THREADS);
@@ -564,7 +569,9 @@ impl Sparse {
             kernels.rw_samples.launch(
                 stream,
                 grid,
-                trace,
+                &trace.values,
+                &trace.ids,
+                &trace.tails,
                 live,
                 width,
                 n,
