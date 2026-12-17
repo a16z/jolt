@@ -7,6 +7,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").ok_or("OUT_DIR not set")?);
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
         && env::var_os("CARGO_FEATURE_PROFILING").is_some()
+        && env::var_os("CARGO_FEATURE_METAL").is_some()
     {
         // Fixed CFBundleIdentifier gives Metal a dedicated shader cache directory.
         let plist_path = out_dir.join("jolt-prover-info.plist");
@@ -38,14 +39,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     let header_path = PathBuf::from(include_dir).join("mimalloc.h");
     println!("cargo:rerun-if-changed={}", header_path.display());
     let header = fs::read_to_string(&header_path)?;
-    if !header.contains("mi_option_get(mi_option_t")
-        || !header.contains("mi_option_set_default(mi_option_t")
-    {
-        return Err(format!(
-            "missing mi_option declarations in {}",
-            header_path.display()
-        )
-        .into());
+    let declarations = header.split_whitespace().collect::<Vec<_>>().join(" ");
+    for prototype in [
+        "long mi_option_get(mi_option_t option);",
+        "void mi_option_set_default(mi_option_t option, long value);",
+    ] {
+        if !declarations.contains(prototype) {
+            return Err(format!("`{prototype}` not declared in {}", header_path.display()).into());
+        }
     }
     let purge_delay = parse_option_discriminant(&header, "mi_option_purge_delay")
         .ok_or("mi_option_purge_delay not found in mimalloc.h")?;

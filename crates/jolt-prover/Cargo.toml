@@ -185,8 +185,8 @@ serde_json = { workspace = true, features = ["std"], optional = true }
 tracer = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-mimalloc = { version = "0.1", optional = true, default-features = false }
-libmimalloc-sys = { version = "0.1", optional = true, default-features = false }
+mimalloc = { workspace = true, optional = true }
+libmimalloc-sys = { workspace = true, optional = true }
 
 [dev-dependencies]
 bincode.workspace = true

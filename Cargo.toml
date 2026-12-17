@@ -402,6 +402,8 @@ memory-stats = { version = "1.0.0", features = ["always_use_statm"] }
 libc = "0.2"
 metal = "0.33.0"
 block = "0.1.6"
+mimalloc = { version = "0.1", default-features = false }
+libmimalloc-sys = { version = "0.1", default-features = false }
 
 # Parallel Processing
 rayon = { version = "^1.12.0" }
