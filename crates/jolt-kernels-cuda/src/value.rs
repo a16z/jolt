@@ -5,7 +5,7 @@ use std::sync::Arc;
 use jolt_claims::protocols::jolt::geometry::dimensions::REGISTER_ADDRESS_BITS;
 use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Module, Stream, Violation};
 use jolt_field::Zero;
-use jolt_kernels::__device::{RegisterDestinations, ValueScanner, ValueStep};
+use jolt_kernels::__device::{ValueScanner, ValueStep};
 use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
 use jolt_poly::{EqPolynomial, TensorEqTable};
 use jolt_riscv::JoltTraceRow;
@@ -83,11 +83,7 @@ impl DeviceKernel<RegRelation> for RegVal {
     ) -> Kernel<RegRelation> {
         CudaValueScanner {
             trace: ResidentTrace::acquire(runtime, session, plan)?,
-            source: Source::Registers {
-                retained: session
-                    .state::<Box<dyn RegisterDestinations<Scalar>>>()
-                    .is_some(),
-            },
+            source: Source::Registers,
         }
         .prepare_registers(session, witness, inputs)
     }
@@ -139,7 +135,7 @@ struct CudaValueScanner {
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 pub(crate) enum Source {
     Ram { lowest: u64, log_k: usize },
-    Registers { retained: bool },
+    Registers,
 }
 
 pub(crate) enum ValRequest {
@@ -174,7 +170,7 @@ impl ValueScanner<Scalar> for CudaValueScanner {
                     .copied()
                     .collect()
             }
-            Source::Registers { .. } => {
+            Source::Registers => {
                 let mut eq = EqPolynomial::<Scalar>::evals(address, None);
                 eq.extend_from_slice(cycle);
                 eq.into()
@@ -197,7 +193,7 @@ impl ValueScanner<Scalar> for CudaValueScanner {
             return Err(KernelError::InvariantViolation {
                 reason: match self.source {
                     Source::Ram { .. } => "RAM access address remapped beyond ram_K",
-                    Source::Registers { .. } => "register destination outside the proof domain",
+                    Source::Registers => "register destination outside the proof domain",
                 },
             });
         }
@@ -338,16 +334,11 @@ impl ValWorker {
                         )
                     }
                     Source::Ram { .. } => return Err(invalid()),
-                    Source::Registers { retained } => {
-                        let rd = if retained {
-                            let rd = registers.take_destinations(id)?;
-                            if rd.len() != live {
-                                return Err(invalid());
-                            }
-                            rd
-                        } else {
-                            // A zero-length buffer passes a null device address.
-                            DeviceBuffer::alloc(stream, 0)?
+                    Source::Registers => {
+                        let rd = match registers.take_destinations(id, live)? {
+                            Some(rd) => rd,
+                            // A null device address selects the resident trace.
+                            None => DeviceBuffer::alloc(stream, 0)?,
                         };
                         (Selector::Registers(rd), REGISTERS)
                     }
