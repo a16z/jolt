@@ -3,7 +3,10 @@
 // In the jolt-verifier runtime closure: stricter panic and unsafe discipline
 // than the workspace lints (specs/verifier-closure-lints.md).
 #![cfg_attr(not(all(feature = "metal", target_os = "macos")), forbid(unsafe_code))]
-#![cfg_attr(all(feature = "metal", target_os = "macos"), deny(unsafe_code))]
+#![cfg_attr(
+    all(feature = "metal", target_os = "macos"),
+    deny(unsafe_code, unsafe_op_in_unsafe_fn)
+)]
 #![deny(
     clippy::indexing_slicing,
     clippy::get_unwrap,

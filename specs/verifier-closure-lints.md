@@ -21,6 +21,16 @@
 > `jolt-akita`. CI checks its normal dependency graph with and without default
 > features to keep prover code and entropy out of the verifier crate.
 
+> **Addendum (2026-12-17):** two closure crates admit feature-gated unsafe code for
+> the Metal prover. `jolt-program` forbids `unsafe_code` except under
+> `page-aligned-trace`, and `jolt-akita` except under `metal`; with its feature on,
+> each crate denies `unsafe_code` and `unsafe_op_in_unsafe_fn` instead, so every
+> unsafe site carries `#[expect(unsafe_code)]`. Only the `metal` features of
+> `jolt-kernels` and `jolt-prover` turn these features on, and no `jolt-verifier`
+> feature does, so verifier builds keep both crates under `#![forbid(unsafe_code)]`.
+> No lint confines the sites to a module: review keeps `jolt-program`'s in
+> `execution::trace::page_aligned`.
+
 ## Summary
 
 `jolt-verifier` is the protocol-defining crate and consumes untrusted proof bytes; in WASM and embedded deployments a panic is a denial of service. The workspace lints already deny `panic!`/`unwrap`/`expect`/`todo!`/`unimplemented!` and undocumented unsafe, but leave the remaining panic and UB sources unconstrained: slice indexing (`a[i]`), `unreachable!`, silently wrapping release-mode arithmetic, and `unsafe` itself. This spec adds mechanically enforced, per-crate lint discipline over the verifier's runtime crate set, and fixes or explicitly justifies every existing violation. Survey (2026-07-26, clippy 1.95, lib targets only):

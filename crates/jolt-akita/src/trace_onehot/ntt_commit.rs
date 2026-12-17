@@ -132,54 +132,59 @@ fn add_assign_pointwise_dot_centered<const D: usize>(
         p: i32,
         pinv: i32,
     ) {
-        let p_d = vdup_n_s32(p);
-        let pinv_d = vdup_n_s32(pinv);
-        let vp = vdupq_n_s32(p);
-        let vnegp = vdupq_n_s32(-p);
-        let mut i = 0usize;
-        // Both operands are centered in [-(p-1)/2, (p-1)/2] with p < 2^30:
-        //   |sum| <= 12 * (p/2)^2 < 3 * 2^60
-        //   |sum - corr * p| < 3 * 2^60 + 2^31 * p < 5 * 2^60 < i64::MAX
-        //   |res| = |(sum - corr * p) >> 32| <= 1.25 * p < 2 * p < 2^31
-        // One conditional +/- p maps `res` into (-p, p), and a second maps
-        // `acc + res` in (-2p, 2p) back into (-p, p).
-        while i + 8 <= d {
-            let mut lo0 = vdupq_n_s64(0);
-            let mut hi0 = vdupq_n_s64(0);
-            let mut lo1 = vdupq_n_s64(0);
-            let mut hi1 = vdupq_n_s64(0);
-            for prod in 0..COUNT {
-                let l0 = vld1q_s32(lhs[prod].add(i));
-                let r0 = vld1q_s32(rhs[prod].add(i));
-                let l1 = vld1q_s32(lhs[prod].add(i + 4));
-                let r1 = vld1q_s32(rhs[prod].add(i + 4));
-                lo0 = vmlal_s32(lo0, vget_low_s32(l0), vget_low_s32(r0));
-                hi0 = vmlal_high_s32(hi0, l0, r0);
-                lo1 = vmlal_s32(lo1, vget_low_s32(l1), vget_low_s32(r1));
-                hi1 = vmlal_high_s32(hi1, l1, r1);
+        // SAFETY: NEON is part of the aarch64 baseline, and every load and
+        // store covers 4 lanes at offset `i` or `i + 4` with `i + 8 <= d`,
+        // inside the extents this function's contract guarantees.
+        unsafe {
+            let p_d = vdup_n_s32(p);
+            let pinv_d = vdup_n_s32(pinv);
+            let vp = vdupq_n_s32(p);
+            let vnegp = vdupq_n_s32(-p);
+            let mut i = 0usize;
+            // Both operands are centered in [-(p-1)/2, (p-1)/2] with p < 2^30:
+            //   |sum| <= 12 * (p/2)^2 < 3 * 2^60
+            //   |sum - corr * p| < 3 * 2^60 + 2^31 * p < 5 * 2^60 < i64::MAX
+            //   |res| = |(sum - corr * p) >> 32| <= 1.25 * p < 2 * p < 2^31
+            // One conditional +/- p maps `res` into (-p, p), and a second maps
+            // `acc + res` in (-2p, 2p) back into (-p, p).
+            while i + 8 <= d {
+                let mut lo0 = vdupq_n_s64(0);
+                let mut hi0 = vdupq_n_s64(0);
+                let mut lo1 = vdupq_n_s64(0);
+                let mut hi1 = vdupq_n_s64(0);
+                for prod in 0..COUNT {
+                    let l0 = vld1q_s32(lhs[prod].add(i));
+                    let r0 = vld1q_s32(rhs[prod].add(i));
+                    let l1 = vld1q_s32(lhs[prod].add(i + 4));
+                    let r1 = vld1q_s32(rhs[prod].add(i + 4));
+                    lo0 = vmlal_s32(lo0, vget_low_s32(l0), vget_low_s32(r0));
+                    hi0 = vmlal_high_s32(hi0, l0, r0);
+                    lo1 = vmlal_s32(lo1, vget_low_s32(l1), vget_low_s32(r1));
+                    hi1 = vmlal_high_s32(hi1, l1, r1);
+                }
+                for (off, lo, hi) in [(i, lo0, hi0), (i + 4, lo1, hi1)] {
+                    let lc = vmull_s32(vmul_s32(vmovn_s64(lo), pinv_d), p_d);
+                    let hc = vmull_s32(vmul_s32(vmovn_s64(hi), pinv_d), p_d);
+                    let res = vcombine_s32(
+                        vshrn_n_s64::<32>(vsubq_s64(lo, lc)),
+                        vshrn_n_s64::<32>(vsubq_s64(hi, hc)),
+                    );
+                    let res = vsubq_s32(
+                        res,
+                        vandq_s32(vreinterpretq_s32_u32(vcgeq_s32(res, vp)), vp),
+                    );
+                    let res = vaddq_s32(
+                        res,
+                        vandq_s32(vreinterpretq_s32_u32(vcleq_s32(res, vnegp)), vp),
+                    );
+                    let a = vld1q_s32(acc.add(off));
+                    let s = vaddq_s32(a, res);
+                    let s = vsubq_s32(s, vandq_s32(vreinterpretq_s32_u32(vcgeq_s32(s, vp)), vp));
+                    let s = vaddq_s32(s, vandq_s32(vreinterpretq_s32_u32(vcleq_s32(s, vnegp)), vp));
+                    vst1q_s32(acc.add(off), s);
+                }
+                i += 8;
             }
-            for (off, lo, hi) in [(i, lo0, hi0), (i + 4, lo1, hi1)] {
-                let lc = vmull_s32(vmul_s32(vmovn_s64(lo), pinv_d), p_d);
-                let hc = vmull_s32(vmul_s32(vmovn_s64(hi), pinv_d), p_d);
-                let res = vcombine_s32(
-                    vshrn_n_s64::<32>(vsubq_s64(lo, lc)),
-                    vshrn_n_s64::<32>(vsubq_s64(hi, hc)),
-                );
-                let res = vsubq_s32(
-                    res,
-                    vandq_s32(vreinterpretq_s32_u32(vcgeq_s32(res, vp)), vp),
-                );
-                let res = vaddq_s32(
-                    res,
-                    vandq_s32(vreinterpretq_s32_u32(vcleq_s32(res, vnegp)), vp),
-                );
-                let a = vld1q_s32(acc.add(off));
-                let s = vaddq_s32(a, res);
-                let s = vsubq_s32(s, vandq_s32(vreinterpretq_s32_u32(vcgeq_s32(s, vp)), vp));
-                let s = vaddq_s32(s, vandq_s32(vreinterpretq_s32_u32(vcleq_s32(s, vnegp)), vp));
-                vst1q_s32(acc.add(off), s);
-            }
-            i += 8;
         }
     }
 

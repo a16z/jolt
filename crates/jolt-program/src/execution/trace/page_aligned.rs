@@ -140,7 +140,6 @@ enum StorageKind {
     PageAligned,
 }
 
-/// Branchless owned storage for `TraceData` supporting either `Vec` or `TraceRowBuffer`.
 pub(crate) struct TraceRows {
     ptr: NonNull<JoltTraceRow>,
     len: usize,
