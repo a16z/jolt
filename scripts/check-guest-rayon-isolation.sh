@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 set -euo pipefail
-shopt -s inherit_errexit
 
 # Keeps rayon's thread pool out of guest verifier builds (#2018).
 #
@@ -38,8 +37,8 @@ graph() {
 dependents() {
   local package=$1
   shift
-  tree --format '{p}' --invert "$package" --depth 1 "$@" | cut -d' ' -f1 |
-    sort -u | grep -vx "$package"
+  tree --format '{p}' --invert "$package" --depth 1 "$@" |
+    awk -v self="$package" '$1 != self { print $1 }' | sort -u
 }
 
 cd "$(git rev-parse --show-toplevel)"
@@ -73,15 +72,17 @@ for target in "${targets[@]}"; do
       if ! grep -q "^$pool " <<<"$resolved"; then
         continue
       fi
-      for dependent in $(dependents "$pool" "${selection[@]}"); do
-        if [[ $pool == rayon-core && $dependent == rayon ]]; then
+      # A standalone assignment, so that `set -e` sees a failing `cargo tree`.
+      parents=$(dependents "$pool" "${selection[@]}")
+      while IFS= read -r dependent; do
+        if [[ -z $dependent || ($pool == rayon-core && $dependent == rayon) ]]; then
           continue
         fi
         if ! printf '%s\n' "${allowed[@]}" | grep -qx "$dependent"; then
           echo "error: $label: $dependent depends on $pool" >&2
           status=1
         fi
-      done
+      done <<<"$parents"
     done
   done
 done
