@@ -10,6 +10,7 @@
 pub mod abi;
 
 mod claim_reduction;
+mod hot;
 mod initial;
 mod input;
 mod instruction;

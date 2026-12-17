@@ -286,9 +286,13 @@ kernels! {
 kernels! {
     pub struct LookupKernels {
         /// Cover live complete trace rows in whole warps. The tag table
-        /// covers every live tag. Write two limbs and one flag per row,
-        /// OR the selected tables into a zeroed word. Disjoint buffers.
-        fn lookup_rows(rows: DevicePtr<u8>, live: u32, tags: DevicePtr<u8>, bits: DevicePtrMut<u64>, flags: DevicePtrMut<u8>, present: DevicePtrMut<u64>);
+        /// covers every live tag. Write two limbs, a PC and one flag per row.
+        /// Two zeroed metadata words collect the selected tables and maximum
+        /// PC respectively. All buffers are disjoint.
+        fn lookup_rows(rows: DevicePtr<u8>, live: u32, tags: DevicePtr<u8>, bits: DevicePtrMut<u64>, flags: DevicePtrMut<u8>, meta: DevicePtrMut<u64>, pc: DevicePtrMut<u32>);
+        /// Cover live complete trace rows. PC and RAM each hold live entries.
+        /// Words is at most 2^31. Invalid is one cleared word. Disjoint buffers.
+        fn hot_rows(rows: DevicePtr<u8>, live: u32, bytecode: u64, lowest: u64, words: u32, has_pc: u32, has_ram: u32, pc: DevicePtrMut<u32>, ram: DevicePtrMut<u32>, invalid: DevicePtrMut<u32>);
     }
 }
 

@@ -24,7 +24,9 @@ fn lookup_indices_and_flags_match_witness_for_all_tags() {
     buffer
         .copy_in(stream, 0, bytemuck::cast_slice(&rows))
         .unwrap();
-    let present = worker.ensure(&context, 1, &buffer).unwrap();
+    let present = worker
+        .ensure(&context, 1, &buffer, &mut Default::default())
+        .unwrap();
     let shard = worker.get(1).unwrap();
     let mut bits = vec![0; 2 * rows.len()];
     let mut flags = vec![0; rows.len()];
