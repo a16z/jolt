@@ -11,7 +11,7 @@ use jolt_witness::JoltWitnessPlane;
 
 use crate::abi::VirtualKernels;
 use crate::lookup::Lookup;
-use crate::one_hot::{self, Layout, Shape, Tables, GATHER_PAIRS};
+use crate::one_hot::{self, Kernels, Layout, Shape, Tables, GATHER_PAIRS};
 use crate::prefix::dimension;
 use crate::resident::{ResidentTrace, Runtime};
 use crate::rounds::{round_error, RoundPlan, RoundScratch, THREADS};
@@ -227,7 +227,7 @@ impl VirtualWorker {
         context: &Context,
         id: u64,
         lookup: &Lookup,
-        shared: &one_hot::Kernels,
+        shared: &Kernels,
         request: VirtualRequest,
     ) -> Result<Vec<Scalar>, CudaError> {
         let stream = context.stream(Lane::Compute);
