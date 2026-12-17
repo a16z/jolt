@@ -12,10 +12,8 @@ use jolt_kernels::{KernelError, ProofSession};
 use jolt_riscv::JoltTraceRow;
 use jolt_witness::{JoltWitnessPlane, RandomAccessRows, RowSource};
 
-use crate::abi::{
-    BooleanityKernels, ClaimReductionKernels, InitialKernels, RafKernels, ShiftKernels,
-};
-use crate::booleanity::BooleanityRequest;
+use crate::abi::{ClaimReductionKernels, InitialKernels, RafKernels, ShiftKernels};
+use crate::booleanity::{BooleanityRequest, BooleanityWorker};
 use crate::claim_reduction::{Reduction, Scan};
 use crate::hot::{Domain, HotWorker};
 use crate::initial::InitialRequest;
@@ -74,7 +72,7 @@ impl ServiceFactory for Factory {
             initial: InitialKernels::load(context)?,
             input: InputWorker::load(context)?,
             hot: HotWorker::default(),
-            booleanity: BooleanityKernels::load(context)?,
+            booleanity: BooleanityWorker::load(context)?,
             lookup: LookupWorker::load(context)?,
             one_hot: one_hot::load(context)?,
             read_raf: ReadRafWorker::load(context)?,
@@ -99,7 +97,7 @@ struct Worker {
     initial: InitialKernels<Scalar>,
     input: InputWorker,
     hot: HotWorker,
-    booleanity: BooleanityKernels<Scalar>,
+    booleanity: BooleanityWorker,
     lookup: LookupWorker,
     one_hot: OneHot,
     read_raf: ReadRafWorker,
@@ -188,10 +186,14 @@ impl GangService for Worker {
                 &mut self.ram_rw,
                 scan,
             )?,
-            Request::Booleanity(scan) => {
-                self.booleanity
-                    .scan(context, self.hot.get(id)?, self.lookup.get(id)?, scan)?
-            }
+            Request::Booleanity(scan) => self.booleanity.handle(
+                context,
+                id,
+                &self.one_hot,
+                self.hot.get(id)?,
+                self.lookup.get(id)?,
+                scan,
+            )?,
             Request::Hot(domain) => {
                 if !self.hot.ensure(
                     context,
@@ -262,6 +264,7 @@ impl GangService for Worker {
                 self.input.release(id);
                 self.read_raf.release(id);
                 self.lookup.release(id);
+                self.booleanity.release(id);
                 self.hot.release(id);
                 self.output.release(id);
                 self.final_ram.release(id);

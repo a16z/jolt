@@ -1,24 +1,33 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use jolt_claims::protocols::jolt::geometry::booleanity::BooleanityDimensions;
-use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Module, Violation};
+use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Module, Stream, Violation};
 use jolt_field::Zero;
-use jolt_kernels::__device::BooleanityScanner;
-use jolt_kernels::{KernelError, ProofSession, ProverInputs};
+use jolt_kernels::__device::{
+    BooleanityCycleScan, BooleanityCycleScanner, BooleanityScanner, OptimizedBooleanityCycle,
+};
+use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
 use jolt_poly::TensorEqTable;
 use jolt_verifier::stages::stage6a::booleanity::BooleanityAddressPhase;
+use jolt_verifier::stages::stage6b::booleanity::Booleanity;
 use jolt_witness::JoltWitnessPlane;
 
 use crate::abi::BooleanityKernels;
 use crate::hot::Hot;
 use crate::lookup::Lookup;
+use crate::one_hot::{self, Kernels as OneHot, Layout, Shape, Tables, GATHER_PAIRS};
 use crate::prefix::{dimension, MIN_CYCLES};
 use crate::resident::{ResidentTrace, Runtime};
-use crate::rounds::{download, upload, Buffer, THREADS};
+use crate::rounds::{
+    combine, download, round_error, upload, Buffer, RoundPlan, RoundScratch, THREADS,
+};
 use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 pub(crate) struct BooleanityAddress;
+pub(crate) struct BooleanityCycle;
+type Cycle = Booleanity<Scalar>;
 type Relation = BooleanityAddressPhase<Scalar>;
 const FIELD: usize = size_of::<<Scalar as AbiType>::Device>();
 
@@ -28,18 +37,24 @@ struct Histogram {
     stripes: usize,
 }
 
+impl From<BooleanityDimensions> for Shape {
+    fn from(dims: BooleanityDimensions) -> Self {
+        Self {
+            instruction: dims.layout.instruction(),
+            bytecode: dims.layout.bytecode(),
+            ram: dims.layout.ram(),
+            bits: dims.log_k_chunk,
+        }
+    }
+}
+
 impl Histogram {
     fn new(dims: BooleanityDimensions, live: usize) -> Option<Self> {
-        let bits = dims.log_k_chunk;
-        let layout = dims.layout;
-        if !(1..=8).contains(&bits)
-            || layout.instruction() > 128usize.div_ceil(bits)
-            || layout.bytecode() > 32usize.div_ceil(bits)
-            || layout.ram() > 32usize.div_ceil(bits)
-        {
+        let shape = Shape::from(dims);
+        if !shape.valid() {
             return None;
         }
-        let buckets = layout.total() << bits;
+        let buckets = shape.columns() << shape.bits;
         Some(Self {
             buckets,
             stripes: live.div_ceil(128).clamp(1, 128).next_power_of_two(),
@@ -106,10 +121,24 @@ struct CudaBooleanity {
     trace: Arc<ResidentTrace>,
 }
 
-pub(crate) struct BooleanityRequest {
-    dims: BooleanityDimensions,
-    weights: Vec<Scalar>,
-    width: usize,
+pub(crate) enum BooleanityRequest {
+    Address {
+        dims: BooleanityDimensions,
+        weights: Vec<Scalar>,
+        width: usize,
+    },
+    Start {
+        tables: Arc<[Scalar]>,
+        gamma: Arc<[Scalar]>,
+        layout: Layout,
+        pairs: usize,
+        plan: RoundPlan,
+    },
+    Round {
+        pairs: usize,
+        bind: Option<Scalar>,
+        need_one: bool,
+    },
 }
 
 impl BooleanityScanner<Scalar> for CudaBooleanity {
@@ -126,48 +155,36 @@ impl BooleanityScanner<Scalar> for CudaBooleanity {
         let requests = eq
             .e_out()
             .chunks_exact(height)
-            .map(|outer| BooleanityRequest {
+            .map(|outer| BooleanityRequest::Address {
                 dims,
                 width: eq.e_in().len(),
                 weights: [eq.e_in(), outer].concat(),
             });
         let k = 1 << dims.log_k_chunk;
-        let mut masses = vec![vec![Scalar::zero(); k]; dims.layout.total()];
-        for shard in self.trace.booleanity(requests).map_err(device_error)? {
-            if shard.len() != masses.len() * k {
-                return Err(KernelError::InvariantViolation {
-                    reason: "wrong booleanity shard length",
-                });
-            }
-            for (sum, mass) in masses.iter_mut().flatten().zip(shard) {
-                *sum += mass;
-            }
-        }
-        Ok(masses)
+        let shards = self.trace.booleanity(requests).map_err(device_error)?;
+        let masses = one_hot::sum(shards, dims.layout.total() * k).map_err(device_error)?;
+        Ok(masses.chunks_exact(k).map(<[_]>::to_vec).collect())
     }
 }
 
 impl BooleanityKernels<Scalar> {
     #[expect(unsafe_code, reason = "typed kernel module")]
-    pub(crate) fn load(context: &Context) -> Result<Self, CudaError> {
+    fn load(context: &Context) -> Result<Self, CudaError> {
         const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/booleanity.fatbin"));
         // SAFETY: booleanity.cu includes the generated BooleanityKernels ABI for both fields.
         unsafe { Module::load(context, IMAGE) }
     }
 
     #[expect(unsafe_code, reason = "typed launches over checked dimensions")]
-    pub(crate) fn scan(
+    fn address(
         &self,
         context: &Context,
         hot: &Hot,
         lookup: &Lookup,
-        request: BooleanityRequest,
+        dims: BooleanityDimensions,
+        weights: &[Scalar],
+        width: usize,
     ) -> Result<Vec<Scalar>, CudaError> {
-        let BooleanityRequest {
-            dims,
-            weights,
-            width,
-        } = request;
         let live = hot.len();
         let invalid = || CudaError::Contract {
             operation: "booleanity histogram shape",
@@ -186,7 +203,7 @@ impl BooleanityKernels<Scalar> {
             return Ok(vec![Scalar::zero(); hist.buckets]);
         }
         let stream = context.stream(Lane::Compute);
-        let eq = upload(stream, &weights)?;
+        let eq = upload(stream, weights)?;
         let mut sums = DeviceBuffer::alloc(stream, hist.slots())?;
         let mut out = Buffer::alloc(stream, hist.buckets)?;
         let grid = |len: u32| Grid::new(len.div_ceil(THREADS), THREADS);
@@ -226,5 +243,274 @@ impl BooleanityKernels<Scalar> {
             )?;
         }
         download(stream, &out, hist.buckets)
+    }
+}
+
+impl DeviceKernel<Cycle> for BooleanityCycle {
+    fn preflight(
+        &self,
+        witness: &dyn JoltWitnessPlane<Scalar>,
+    ) -> Result<Option<Decline>, KernelError<Scalar>> {
+        Hot::preflight(witness)
+    }
+
+    fn plan(
+        &self,
+        cx: PlanContext,
+        inputs: &ProverInputs<'_, Scalar, Cycle>,
+    ) -> Result<Plan, Decline> {
+        let dims = inputs.relation.dimensions();
+        let cycles = cx.rows.cycles();
+        if dims.log_t > 31 || cycles != 1usize << dims.log_t {
+            return Err(Decline::UnsupportedShape("booleanity cycle domain"));
+        }
+        let local = cycles / cx.workers;
+        if local < MIN_CYCLES || 1usize << (dims.log_t / 2) < cx.workers {
+            return Err(Decline::BelowMinimumSize);
+        }
+        let layout = Shape::from(dims).plan(local)?;
+        let fields =
+            layout.fields() + layout.shape.columns() + RoundScratch::fields(dims.log_t, cx.workers);
+        let physical = cx.rows.physical_cycles();
+        cx.trace_with(|i| {
+            let live = physical.saturating_sub(i * local).min(local);
+            Hot::bytes(live) + Lookup::bytes_without_pc(live) + fields * FIELD
+        })
+    }
+
+    fn prepare(
+        &self,
+        runtime: &Arc<Runtime>,
+        plan: Plan,
+        session: &mut ProofSession,
+        witness: &dyn JoltWitnessPlane<Scalar>,
+        inputs: ProverInputs<'_, Scalar, Cycle>,
+    ) -> Kernel<Cycle> {
+        let shape = Shape::from(inputs.relation.dimensions());
+        let trace = ResidentTrace::acquire(runtime, session, plan)?;
+        let local = trace.cycles / trace.workers();
+        let layout = shape
+            .plan(local)
+            .map_err(|_| KernelError::InvariantViolation {
+                reason: "unsupported booleanity cycle shape after admission",
+            })?;
+        OptimizedBooleanityCycle::with_scanner(witness, inputs, |tables, gamma, eq| {
+            let _ = trace.ensure_lookup().map_err(device_error)?;
+            trace.ensure_hot(witness)?;
+            let tables: Arc<[Scalar]> = tables.into_iter().flatten().collect();
+            let gamma: Arc<[Scalar]> = gamma.into();
+            let plans =
+                RoundPlan::through(eq, trace.workers(), GATHER_PAIRS).map_err(device_error)?;
+            let requests = plans.into_iter().map(|plan| BooleanityRequest::Start {
+                layout,
+                plan,
+                pairs: local / 2,
+                tables: Arc::clone(&tables),
+                gamma: Arc::clone(&gamma),
+            });
+            let _ = trace.booleanity(requests).map_err(device_error)?;
+            Ok(CudaBooleanityCycle {
+                trace,
+                columns: shape.columns(),
+            })
+        })
+    }
+}
+
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+struct CudaBooleanityCycle {
+    trace: Arc<ResidentTrace>,
+    columns: usize,
+}
+
+impl BooleanityCycleScanner<Scalar> for CudaBooleanityCycle {
+    fn scan(
+        &self,
+        bind: Option<Scalar>,
+        pairs: usize,
+        need_one: bool,
+    ) -> Result<BooleanityCycleScan<Scalar>, SumcheckKernelError<Scalar>> {
+        let workers = self.trace.workers();
+        let pairs = pairs / workers;
+        let requests = (0..workers).map(|_| BooleanityRequest::Round {
+            pairs,
+            bind,
+            need_one,
+        });
+        let shards = self.trace.booleanity(requests).map_err(round_error)?;
+        if pairs == GATHER_PAIRS {
+            Ok(BooleanityCycleScan::Columns(
+                one_hot::columns(shards, self.columns).map_err(round_error)?,
+            ))
+        } else {
+            Ok(BooleanityCycleScan::Samples(
+                combine(shards).map_err(round_error)?,
+            ))
+        }
+    }
+}
+
+pub(crate) struct BooleanityWorker {
+    kernels: BooleanityKernels<Scalar>,
+    cycles: HashMap<u64, CycleState>,
+}
+
+struct CycleState {
+    scratch: RoundScratch,
+    tables: Tables,
+    gamma: Buffer,
+    active: u32,
+    shape: Shape,
+}
+
+impl BooleanityWorker {
+    pub fn load(context: &Context) -> Result<Self, CudaError> {
+        Ok(Self {
+            kernels: BooleanityKernels::load(context)?,
+            cycles: HashMap::new(),
+        })
+    }
+
+    pub fn release(&mut self, id: u64) {
+        let _ = self.cycles.remove(&id);
+    }
+
+    pub fn handle(
+        &mut self,
+        context: &Context,
+        id: u64,
+        common: &OneHot,
+        hot: &Hot,
+        lookup: &Lookup,
+        request: BooleanityRequest,
+    ) -> Result<Vec<Scalar>, CudaError> {
+        let stream = context.stream(Lane::Compute);
+        match request {
+            BooleanityRequest::Address {
+                dims,
+                weights,
+                width,
+            } => self
+                .kernels
+                .address(context, hot, lookup, dims, &weights, width),
+            BooleanityRequest::Start {
+                tables,
+                gamma,
+                layout,
+                pairs,
+                plan,
+            } => {
+                let shape = layout.shape;
+                if gamma.len() != shape.columns()
+                    || hot.ram.len() != hot.len()
+                    || lookup.bits.len() != hot.len() * 2
+                    || hot.len() > 2 * pairs
+                {
+                    return Err(CudaError::Contract {
+                        operation: "booleanity cycle columns",
+                        violation: Violation::LaunchDimension { len: hot.len() },
+                    });
+                }
+                let state = CycleState {
+                    shape,
+                    scratch: RoundScratch::new(stream, plan, pairs)?,
+                    tables: Tables::new(stream, layout, &tables)?,
+                    gamma: upload(stream, &gamma)?,
+                    active: dimension(gamma.iter().take_while(|v| !v.is_zero()).count())?,
+                };
+                let _ = self.cycles.insert(id, state);
+                Ok(Vec::new())
+            }
+            BooleanityRequest::Round {
+                pairs,
+                bind,
+                need_one,
+            } => {
+                let state = self.cycles.get_mut(&id).ok_or(CudaError::Contract {
+                    operation: "booleanity cycle round",
+                    violation: Violation::MissingAllocation,
+                })?;
+                let result = state.round(
+                    stream,
+                    &self.kernels,
+                    common,
+                    hot,
+                    lookup,
+                    pairs,
+                    bind,
+                    need_one,
+                )?;
+                if pairs == GATHER_PAIRS {
+                    self.release(id);
+                }
+                Ok(result)
+            }
+        }
+    }
+}
+
+impl CycleState {
+    #[expect(
+        unsafe_code,
+        reason = "typed launch over checked selector and equality dimensions"
+    )]
+    fn round(
+        &mut self,
+        stream: Stream<'_>,
+        kernels: &BooleanityKernels<Scalar>,
+        common: &OneHot,
+        hot: &Hot,
+        lookup: &Lookup,
+        pairs: usize,
+        bind: Option<Scalar>,
+        need_one: bool,
+    ) -> Result<Vec<Scalar>, CudaError> {
+        let level = self.scratch.next(pairs, bind.is_some())?;
+        let step = self.tables.step(common, stream, pairs, bind)?;
+        let blocks = dimension(pairs)?.div_ceil(THREADS);
+        let shape = self.shape;
+        // SAFETY: Start checked physical column lengths and gamma. The
+        // selector step fixes the disjoint buffers and row count. The
+        // matching scratch level covers these pairs and all three partials.
+        unsafe {
+            kernels.booleanity_cycle.launch(
+                stream,
+                Grid::new(blocks, THREADS),
+                &lookup.bits,
+                &hot.pc,
+                &hot.ram,
+                dimension(hot.len())?,
+                dimension(shape.instruction)?,
+                dimension(shape.bytecode)?,
+                dimension(shape.ram)?,
+                dimension(shape.bits)?,
+                &self.tables.branches,
+                &self.tables.src,
+                &mut self.tables.dst,
+                dimension(pairs)?,
+                step.width,
+                step.mode,
+                step.r,
+                &self.gamma,
+                self.active,
+                u32::from(need_one),
+                &self.scratch.weights,
+                level.log_width,
+                level.inner,
+                level.outer,
+                &mut self.scratch.partials,
+            )?;
+        }
+        if pairs == GATHER_PAIRS {
+            self.tables.download(stream)
+        } else {
+            one_hot::reduce(
+                common,
+                stream,
+                &self.scratch.partials,
+                blocks,
+                &mut self.scratch.out,
+            )
+        }
     }
 }

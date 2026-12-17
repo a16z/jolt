@@ -237,7 +237,7 @@ pub(crate) fn columns(
         if shard.len() != count * GATHER_ROWS {
             return Err(mismatch(shard.len(), count * GATHER_ROWS));
         }
-        for (column, part) in result.iter_mut().zip(shard.chunks_exact(GATHER_ROWS)) {
+        for (column, part) in result.iter_mut().zip(shard.as_chunks::<GATHER_ROWS>().0) {
             column.extend_from_slice(part);
         }
     }
