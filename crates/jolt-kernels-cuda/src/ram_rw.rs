@@ -21,6 +21,7 @@ pub(crate) struct RamRw;
 type Relation = RamReadWriteChecking<Scalar>;
 type DeviceKernelImpl = DeviceRamReadWrite<Scalar, CudaRamReadWrite>;
 
+const MAX_LOG_DIMENSION: usize = 30;
 const INC_WINDOW: usize = 16;
 
 fn increment_capacity(cycles: usize) -> usize {
@@ -41,8 +42,8 @@ impl DeviceKernel<Relation> for RamRw {
         // Cell indexing, the hash scratch (three words per entry) and
         // dense address triples all use u32 offsets.
         if !DeviceKernelImpl::supports(relation)
-            || log_t > 30
-            || log_k > 30
+            || log_t > MAX_LOG_DIMENSION
+            || log_k > MAX_LOG_DIMENSION
             || ranges > u32::MAX as usize / 2
             || cx.rows.cycles() != 1usize << log_t
         {

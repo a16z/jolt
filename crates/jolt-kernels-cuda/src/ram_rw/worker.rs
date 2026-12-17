@@ -6,7 +6,9 @@ use jolt_field::Zero;
 use jolt_kernels::__device::RamAddressBind;
 use jolt_riscv::JoltTraceRow;
 
-use super::{increment_capacity, Params, RamRequest, ShardRow, Source, INC_WINDOW};
+use super::{
+    increment_capacity, Params, RamRequest, ShardRow, Source, INC_WINDOW, MAX_LOG_DIMENSION,
+};
 use crate::abi::{RamCell, RamRwKernels};
 use crate::prefix::dimension;
 use crate::ram::RamFinal;
@@ -151,6 +153,10 @@ impl RamWorker {
         rows: &DeviceBuffer<u8>,
     ) -> Result<usize, CudaError> {
         let live = rows.len() / size_of::<JoltTraceRow>();
+        // Other slots can admit shards beyond the RAM kernel's index range.
+        if live == 0 || live > 1 << MAX_LOG_DIMENSION {
+            return Ok(live);
+        }
         self.kernels.clear(stream, &mut self.counter, 1)?;
         #[expect(unsafe_code, reason = "typed count of resident rows")]
         // SAFETY: rw_count visits each physical row once and atomically
