@@ -1230,9 +1230,9 @@ impl<F: JoltField> BytecodeCycleInput<F> {
             selectors,
             terms,
             entry,
-            output_openings,
             #[cfg(feature = "akita")]
             fused_terms,
+            output_openings,
         })
     }
 }
