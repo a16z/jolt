@@ -135,6 +135,7 @@ fn fixture_with_ram(
     trace_backend_with_ram(log_t, rows, bytecode, ram_k)
 }
 
+#[cfg(feature = "cuda")]
 fn trace_backend(
     log_t: usize,
     rows: Vec<JoltTraceRow>,
