@@ -184,7 +184,7 @@ const WORD_BYTES: u64 = 4;
 
 /// Keeps the Apple GPU out of idle power states while it lives: a thread runs a
 /// one-page touch kernel over its own buffers on a dedicated queue, then sleeps
-/// 1 ms, until drop.
+/// 1 ms, until drop or the first failed allocation or dispatch.
 pub(crate) struct DeviceKeepAlive {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
