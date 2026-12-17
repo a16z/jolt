@@ -4,7 +4,7 @@ use jolt_field::Prime128Offset6A23801F as AkitaField;
 use metal::{objc::rc::autoreleasepool, Buffer, MTLResourceOptions, MTLSize, NSRange};
 
 use crate::metal::solinas::booleanity::{byte_length, write_fields};
-use crate::metal::solinas::runtime::InFlightCommand;
+use crate::metal::solinas::runtime::PendingFill;
 use crate::metal::solinas::{
     allocate_buffer, commit_command_buffer, create_blit_encoder, create_command_buffer,
     create_compute_encoder, set_inline_bytes, validate_completed_command, Fp128, FusedColumns,
@@ -124,7 +124,7 @@ enum MultiPointInputOwner {
 
 /// `command_buffer` is declared first so `Drop` waits for completion before releasing inputs.
 pub(crate) struct BytecodeMultiPointInFlight {
-    command_buffer: InFlightCommand,
+    command_buffer: PendingFill,
     _input: MultiPointInputOwner,
     _e_in: Buffer,
     _e_out: Buffer,
@@ -431,7 +431,7 @@ impl SolinasMetal {
         })?;
 
         Ok(BytecodeMultiPointInFlight {
-            command_buffer: InFlightCommand::new(commit_command_buffer(queue, command_buffer)),
+            command_buffer: PendingFill::new(commit_command_buffer(queue, command_buffer)),
             _input: input,
             _e_in: e_in_buffer,
             _e_out: e_out_buffer,

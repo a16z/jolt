@@ -182,8 +182,9 @@ const FAULT_PAGES_PIPELINE: &str = "solinas_fault_pages";
 const PAGE_BYTES: u64 = 1 << 14;
 const WORD_BYTES: u64 = 4;
 
-/// Keeps the Apple GPU out of idle power states during host-bound spans via a
-/// 1 ms page-touch dispatch on a dedicated queue.
+/// Keeps the Apple GPU out of idle power states while it lives: a thread runs a
+/// one-page touch kernel over its own buffers on a dedicated queue, then sleeps
+/// 1 ms, until drop.
 pub(crate) struct DeviceKeepAlive {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -1372,8 +1373,6 @@ pub(super) fn commit_command_buffer(
 /// while the GPU is still active. It must drop before the backing storage does.
 #[derive(Default)]
 pub(super) struct PendingFill(Option<CommandBuffer>);
-
-pub(super) type InFlightCommand = PendingFill;
 
 impl PendingFill {
     pub(super) fn new(command_buffer: CommandBuffer) -> Self {

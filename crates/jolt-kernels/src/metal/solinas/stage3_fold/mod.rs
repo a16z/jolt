@@ -12,7 +12,7 @@ use metal::{
     MTLResourceOptions, MTLSize,
 };
 
-use super::runtime::InFlightCommand;
+use super::runtime::PendingFill;
 use super::{
     allocate_buffer, commit_command_buffer, create_command_buffer, create_compute_encoder,
     set_inline_bytes, validate_completed_command, Fp128, MetalError, SolinasMetal, TracePlane,
@@ -374,7 +374,7 @@ impl SolinasMetal {
                     MTLSize::new(threads as u64, 1, 1),
                 );
                 encoder.end_encoding();
-                Ok::<_, MetalError>(InFlightCommand::new(commit_command_buffer(
+                Ok::<_, MetalError>(PendingFill::new(commit_command_buffer(
                     &self.queue,
                     command_buffer,
                 )))

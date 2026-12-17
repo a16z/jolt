@@ -100,7 +100,6 @@ where
         instruction_ra: metal.config.instruction_ra_virtualization,
         product_tables_pool: metal.product_tables_pool.clone(),
         outer_workspace: Arc::clone(&metal.outer_workspace),
-        // Started at backend install so the GPU stays warm during guest tracing.
         _keep_alive: DeviceKeepAlive::start(&metal.context).map(Arc::new),
     });
 }

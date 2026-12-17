@@ -65,7 +65,6 @@ impl MetalBackend {
         if background_prewarm {
             context.defer_background_prewarm();
         } else {
-            // Pipeline compilation belongs to backend construction, not to a proof.
             let pipelines = context.prewarm_pipelines();
             tracing::debug!(pipelines, "prewarmed Metal pipelines");
         }

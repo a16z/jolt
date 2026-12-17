@@ -1,4 +1,5 @@
-//! Canonical 128-bit Solinas-field arithmetic on Metal.
+//! Metal runtime, 128-bit Solinas-field shader arithmetic and the device sumcheck kernels
+//! behind `JoltBackend::metal`.
 
 use jolt_field::{CanonicalBytes, CanonicalEncoding};
 use metal::MTLCommandBufferStatus;
@@ -107,11 +108,10 @@ pub(crate) use product_sequence::{
     STAGE2_RIGHT_INPUT_NEGATIVE,
 };
 pub use product_sequence::{ProductSequence, ProductSequenceConfig};
-#[cfg(test)]
-pub(crate) use ram_cycle_prefix::RAM_CYCLE_PREFIX_MAX_BLOCK_BITS;
 pub(crate) use ram_cycle_prefix::{
     BuiltRamCyclePrefix, IncSubBlock, PrefixBuildConfig, PrefixFillBatch, PrefixGroup,
-    RamCycleHandoff, RamCyclePrefix, RamCycleSecondLevel, ValChunk, VAL_CHUNK_TARGET,
+    RamCycleHandoff, RamCyclePrefix, RamCycleSecondLevel, ValChunk,
+    RAM_CYCLE_PREFIX_MAX_BLOCK_BITS, VAL_CHUNK_TARGET,
 };
 pub(crate) use ram_val_sequence::{RamValIncrementChunk, RamValSequence, RamValSequenceInput};
 pub(crate) use stage3_fold::{EarlyStage3FoldsShare, Stage3FoldShare};

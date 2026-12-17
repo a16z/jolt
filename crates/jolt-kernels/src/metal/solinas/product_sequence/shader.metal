@@ -46,8 +46,6 @@ SOLINAS_INLINE SolinasFp128 product_sequence_simd_shuffle_down(SolinasFp128 v, u
     return { simd_shuffle_down(v.limb, off) };
 }
 
-// Fold factors one at a time and unroll early factor selection to avoid thread-local
-// register spilling in the gathered and fused transition kernels.
 SOLINAS_INLINE void product_sequence_open(
     thread SolinasFp128* products,
     SolinasFp128 at_one,
@@ -1336,7 +1334,7 @@ kernel void solinas_product_sequence_fused_gather_message(
     step = solinas_sub(bound_1, bound_0);
 
 // Hybrid round-1 transition: materializes only dense factors 0..2 at N/2 and
-// leaves RA chunk factors gathered for round 2 (saving 4/7 of R1 dense writes).
+// leaves RA chunk factors gathered for round 2.
 #if !defined(SOLINAS_PS_UNIT) || SOLINAS_PS_UNIT == 7
 kernel void solinas_product_sequence_fused_gather_hybrid_transition(
     device const uint* packed [[buffer(0)]],

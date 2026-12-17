@@ -147,7 +147,6 @@ where
     backend.registers_claim_reduction = Box::new(DeferredRegistersClaimReduction);
 }
 
-// Stage 3 computes the folds from the witness if prewarming does not supply them.
 pub(super) fn start_early_folds(
     session: &mut ProofSession,
     witness: &dyn JoltWitnessPlane<AkitaField>,
@@ -201,7 +200,6 @@ impl PrepareKernel<AkitaField, RegistersClaimReduction<AkitaField>>
         let tau = tau.to_vec();
         let cpu = CpuRegistersScanner::new(witness, cycles)?;
         let gamma = inputs.challenges.gamma;
-        // The folds stand in for the Q scan only when taken at this relation's tau.
         let job = move || {
             let device_folds = match early_gpu {
                 Some(share) => share.take_registers().map_err(device_error)?,

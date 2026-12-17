@@ -26,7 +26,8 @@ use super::instruction_input::LaterStagesHeadStart;
 use super::registers_read_write::DeviceGate;
 use super::solinas::{
     BuiltRamCyclePrefix, IncSubBlock, MetalError, PrefixBuildConfig, PrefixFillBatch, PrefixGroup,
-    RamCycleHandoff, RamCyclePrefix, RamCycleSecondLevel, SolinasMetal, ValChunk, VAL_CHUNK_TARGET,
+    RamCycleHandoff, RamCyclePrefix, RamCycleSecondLevel, SolinasMetal, ValChunk,
+    RAM_CYCLE_PREFIX_MAX_BLOCK_BITS, VAL_CHUNK_TARGET,
 };
 use super::spartan_product::metal_error;
 use super::{device_error, MetalBackend};
@@ -41,12 +42,12 @@ use crate::{
 };
 
 const BLOCK_BITS: usize = 12;
+const _: () = assert!(BLOCK_BITS <= RAM_CYCLE_PREFIX_MAX_BLOCK_BITS);
 const SECOND_LEVEL_BITS: usize = 14;
 const FILL_CYCLES: usize = 1 << 18;
 
 fn block_bits(cycles: usize) -> Option<usize> {
-    let bits = BLOCK_BITS.min(cycles.checked_ilog2()?.checked_sub(2)? as usize);
-    (bits >= BLOCK_BITS).then_some(bits)
+    (cycles.checked_ilog2()? as usize >= BLOCK_BITS + 2).then_some(BLOCK_BITS)
 }
 
 fn second_level_bits(cycles: usize, block_bits: usize) -> usize {
@@ -1199,7 +1200,6 @@ mod tests {
     };
 
     use super::*;
-    use crate::metal::solinas::RAM_CYCLE_PREFIX_MAX_BLOCK_BITS;
     use crate::optimized::testing::{ram_fixture, trimmed, FixtureShape, RamOp};
     use crate::ReferenceBackend;
 
@@ -1238,7 +1238,6 @@ mod tests {
     }
 
     fn check_ram_case(case: RamCase) {
-        const _: () = assert!(BLOCK_BITS <= RAM_CYCLE_PREFIX_MAX_BLOCK_BITS);
         let fixture = ram_fixture(case.shape, Vec::new(), case.ops);
         let witness: &dyn JoltWitnessPlane<AkitaField> = &fixture;
         let log_k = case.shape.log_k();
