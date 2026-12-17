@@ -918,7 +918,9 @@ impl AddressPhaseSequence {
         if let Some(table) = previous_phase_table {
             self.context
                 .validate_inputs("resident address condensation table", table)?;
-            write_buffer(&self.buffers.previous_phase_table, table);
+            // SAFETY: only this sequence holds the `StorageModeShared` buffer,
+            // and `phase(&mut self)` waits for each command it encodes.
+            unsafe { write_buffer(&self.buffers.previous_phase_table, table)? };
         }
         let phase_idx = (120 - suffix_len) / 8;
         let (skip_active, next_scale, skip_scale) =
@@ -936,20 +938,22 @@ impl AddressPhaseSequence {
             };
         let skip_write_weights = u32::from(suffix_len == 0 && previous_phase_table.is_some());
 
-        write_value(
-            &self.buffers.suffix_params,
-            SuffixParams {
-                suffix_len,
-                job_count: self.suffix_jobs as u32,
-                output_elements: (self.suffix_slots * ADDRESS_SUFFIX_BINS) as u32,
-                condense: u32::from(previous_phase_table.is_some()),
-                _pad: 0,
-                phase: phase_idx,
-                skip_active: u32::from(skip_active),
-                skip_write_weights,
-                skip_scale,
-            },
-        );
+        let suffix_params = SuffixParams {
+            suffix_len,
+            job_count: self.suffix_jobs as u32,
+            output_elements: (self.suffix_slots * ADDRESS_SUFFIX_BINS) as u32,
+            condense: u32::from(previous_phase_table.is_some()),
+            _pad: 0,
+            phase: phase_idx,
+            skip_active: u32::from(skip_active),
+            skip_write_weights,
+            skip_scale,
+        };
+        // SAFETY: as for `previous_phase_table` above; the buffer was created
+        // from one `SuffixParams`.
+        unsafe {
+            write_buffer(&self.buffers.suffix_params, slice::from_ref(&suffix_params))?;
+        }
 
         let fused = &self.fused;
         let raf_fin_params = RafFinalizeParams {
@@ -1524,15 +1528,18 @@ pub(super) fn to_u32(value: usize) -> Result<u32, MetalError> {
     u32::try_from(value).map_err(|_| MetalError::InputTooLong(value))
 }
 
-fn write_buffer<T: Copy>(buffer: &Buffer, values: &[T]) {
-    // SAFETY: callers allocate the shared buffer for this exact fixed-size
-    // value array and wait for the previous command before overwriting it.
+/// # Safety
+/// `buffer` must be shared storage whose host mapping is aligned for `T`, and
+/// no GPU command or other host view may access it during this call.
+unsafe fn write_buffer<T: Copy>(buffer: &Buffer, values: &[T]) -> Result<(), MetalError> {
+    if byte_length::<T>(values.len())? > buffer.length() {
+        return Err(MetalError::InputTooLong(values.len()));
+    }
+    // SAFETY: the buffer holds `values.len()` elements of `T` (checked above);
+    // the caller's contract covers storage mode, alignment and exclusive access.
     let output = unsafe { slice::from_raw_parts_mut(buffer.contents().cast::<T>(), values.len()) };
     output.copy_from_slice(values);
-}
-
-fn write_value<T: Copy>(buffer: &Buffer, value: T) {
-    write_buffer(buffer, slice::from_ref(&value));
+    Ok(())
 }
 
 pub(super) fn byte_length<T>(elements: usize) -> Result<u64, MetalError> {
