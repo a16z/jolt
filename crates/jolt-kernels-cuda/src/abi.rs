@@ -359,8 +359,9 @@ kernels! {
         fn read_table(tables: DevicePtrMut<F>);
         /// Cover ceil(live/2) pairs with 128 threads per block, where
         /// live = ceil(previous/width).
-        /// Store requires live*cols capacity. For native rows, src contains
-        /// width weights if width > 2. Dense reads require width=2 and
+        /// Store requires live*cols capacity. Native mode reads previous flags
+        /// and previous 16-byte indices (16-byte aligned for compact), plus
+        /// width weights in src if width > 2. Dense reads require width=2 and
         /// previous*cols entries in src. cols is 2, 3, 5, 9
         /// or 17. tables holds 17 rows of 256 and, for 9 columns, the products
         /// from read_table. Split eq covers all pairs at
