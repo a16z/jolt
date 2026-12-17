@@ -12,14 +12,10 @@ use support::fs_mutations::cancel_dory_final_opening_commitments;
 use support::fs_mutations::equivocate_stage1_clear;
 use support::fs_transcript::{record_challenges, replay_challenges, AuditTranscript};
 
-#[cfg(not(feature = "akita"))]
-use jolt_crypto::{Bn254G1, Pedersen};
-#[cfg(not(feature = "akita"))]
-use jolt_dory::DoryScheme;
-#[cfg(not(feature = "akita"))]
-use jolt_field::Fr;
 #[cfg(all(not(feature = "akita"), not(feature = "zk")))]
 use jolt_field::Ring;
+#[cfg(not(feature = "akita"))]
+use jolt_prover::dory::{DoryCurveScheme, DoryField, DoryVc};
 
 #[cfg(all(not(feature = "akita"), not(feature = "zk")))]
 #[test]
@@ -27,8 +23,8 @@ fn dory_clear_preprocessing_digest_requires_fiat_shamir_binding() {
     use support::verifier_fixtures::standard_muldiv_case;
 
     let case = standard_muldiv_case();
-    let (honest, tape) = record_challenges::<Fr, _>(|| {
-        jolt_verifier::verify::<Fr, DoryScheme, Pedersen<Bn254G1>, AuditTranscript<'_, Fr>>(
+    let (honest, tape) = record_challenges::<DoryField, _>(|| {
+        jolt_verifier::verify::<DoryField, DoryCurveScheme, DoryVc, AuditTranscript<'_, DoryField>>(
             &case.preprocessing,
             &case.public_io,
             &case.proof,
@@ -43,7 +39,7 @@ fn dory_clear_preprocessing_digest_requires_fiat_shamir_binding() {
     let mut preprocessing = case.preprocessing.clone();
     preprocessing.preprocessing_digest[0] ^= 1;
     let frozen = replay_challenges(&tape, || {
-        jolt_verifier::verify::<Fr, DoryScheme, Pedersen<Bn254G1>, AuditTranscript<'_, Fr>>(
+        jolt_verifier::verify::<DoryField, DoryCurveScheme, DoryVc, AuditTranscript<'_, DoryField>>(
             &preprocessing,
             &case.public_io,
             &case.proof,
@@ -57,8 +53,8 @@ fn dory_clear_preprocessing_digest_requires_fiat_shamir_binding() {
     );
     assert_eq!(frozen.consumed, frozen.expected);
 
-    let (production, mutated_tape) = record_challenges::<Fr, _>(|| {
-        jolt_verifier::verify::<Fr, DoryScheme, Pedersen<Bn254G1>, AuditTranscript<'_, Fr>>(
+    let (production, mutated_tape) = record_challenges::<DoryField, _>(|| {
+        jolt_verifier::verify::<DoryField, DoryCurveScheme, DoryVc, AuditTranscript<'_, DoryField>>(
             &preprocessing,
             &case.public_io,
             &case.proof,
@@ -81,8 +77,8 @@ fn dory_clear_stage1_sumcheck_requires_fiat_shamir_challenges() {
     use support::verifier_fixtures::standard_muldiv_case;
 
     let case = standard_muldiv_case();
-    let (honest, tape) = record_challenges::<Fr, _>(|| {
-        jolt_verifier::verify::<Fr, DoryScheme, Pedersen<Bn254G1>, AuditTranscript<'_, Fr>>(
+    let (honest, tape) = record_challenges::<DoryField, _>(|| {
+        jolt_verifier::verify::<DoryField, DoryCurveScheme, DoryVc, AuditTranscript<'_, DoryField>>(
             &case.preprocessing,
             &case.public_io,
             &case.proof,
@@ -95,9 +91,9 @@ fn dory_clear_stage1_sumcheck_requires_fiat_shamir_challenges() {
     );
 
     let mut proof = case.proof.clone();
-    equivocate_stage1_clear(&mut proof, &tape, Fr::from_u64(1));
+    equivocate_stage1_clear(&mut proof, &tape, DoryField::from_u64(1));
     let frozen = replay_challenges(&tape, || {
-        jolt_verifier::verify::<Fr, DoryScheme, Pedersen<Bn254G1>, AuditTranscript<'_, Fr>>(
+        jolt_verifier::verify::<DoryField, DoryCurveScheme, DoryVc, AuditTranscript<'_, DoryField>>(
             &case.preprocessing,
             &case.public_io,
             &proof,
@@ -111,8 +107,8 @@ fn dory_clear_stage1_sumcheck_requires_fiat_shamir_challenges() {
     );
     assert_eq!(frozen.consumed, frozen.expected);
 
-    let (production, mutated_tape) = record_challenges::<Fr, _>(|| {
-        jolt_verifier::verify::<Fr, DoryScheme, Pedersen<Bn254G1>, AuditTranscript<'_, Fr>>(
+    let (production, mutated_tape) = record_challenges::<DoryField, _>(|| {
+        jolt_verifier::verify::<DoryField, DoryCurveScheme, DoryVc, AuditTranscript<'_, DoryField>>(
             &case.preprocessing,
             &case.public_io,
             &proof,
@@ -135,8 +131,8 @@ fn dory_clear_final_opening_batch_requires_commitment_binding() {
     use support::verifier_fixtures::standard_muldiv_case;
 
     let case = standard_muldiv_case();
-    let (honest, tape) = record_challenges::<Fr, _>(|| {
-        jolt_verifier::verify::<Fr, DoryScheme, Pedersen<Bn254G1>, AuditTranscript<'_, Fr>>(
+    let (honest, tape) = record_challenges::<DoryField, _>(|| {
+        jolt_verifier::verify::<DoryField, DoryCurveScheme, DoryVc, AuditTranscript<'_, DoryField>>(
             &case.preprocessing,
             &case.public_io,
             &case.proof,
@@ -151,7 +147,7 @@ fn dory_clear_final_opening_batch_requires_commitment_binding() {
     let mut proof = case.proof.clone();
     cancel_dory_final_opening_commitments(&mut proof, &tape);
     let frozen = replay_challenges(&tape, || {
-        jolt_verifier::verify::<Fr, DoryScheme, Pedersen<Bn254G1>, AuditTranscript<'_, Fr>>(
+        jolt_verifier::verify::<DoryField, DoryCurveScheme, DoryVc, AuditTranscript<'_, DoryField>>(
             &case.preprocessing,
             &case.public_io,
             &proof,
@@ -165,8 +161,8 @@ fn dory_clear_final_opening_batch_requires_commitment_binding() {
     );
     assert_eq!(frozen.consumed, frozen.expected);
 
-    let (production, mutated_tape) = record_challenges::<Fr, _>(|| {
-        jolt_verifier::verify::<Fr, DoryScheme, Pedersen<Bn254G1>, AuditTranscript<'_, Fr>>(
+    let (production, mutated_tape) = record_challenges::<DoryField, _>(|| {
+        jolt_verifier::verify::<DoryField, DoryCurveScheme, DoryVc, AuditTranscript<'_, DoryField>>(
             &case.preprocessing,
             &case.public_io,
             &proof,
@@ -189,8 +185,8 @@ fn dory_zk_preprocessing_digest_requires_fiat_shamir_binding() {
     use support::verifier_fixtures::zk_muldiv_case;
 
     let case = zk_muldiv_case();
-    let (honest, tape) = record_challenges::<Fr, _>(|| {
-        jolt_verifier::verify::<Fr, DoryScheme, Pedersen<Bn254G1>, AuditTranscript<'_, Fr>>(
+    let (honest, tape) = record_challenges::<DoryField, _>(|| {
+        jolt_verifier::verify::<DoryField, DoryCurveScheme, DoryVc, AuditTranscript<'_, DoryField>>(
             &case.preprocessing,
             &case.public_io,
             &case.proof,
@@ -205,7 +201,7 @@ fn dory_zk_preprocessing_digest_requires_fiat_shamir_binding() {
     let mut preprocessing = case.preprocessing.clone();
     preprocessing.preprocessing_digest[0] ^= 1;
     let frozen = replay_challenges(&tape, || {
-        jolt_verifier::verify::<Fr, DoryScheme, Pedersen<Bn254G1>, AuditTranscript<'_, Fr>>(
+        jolt_verifier::verify::<DoryField, DoryCurveScheme, DoryVc, AuditTranscript<'_, DoryField>>(
             &preprocessing,
             &case.public_io,
             &case.proof,
@@ -219,8 +215,8 @@ fn dory_zk_preprocessing_digest_requires_fiat_shamir_binding() {
     );
     assert_eq!(frozen.consumed, frozen.expected);
 
-    let (production, mutated_tape) = record_challenges::<Fr, _>(|| {
-        jolt_verifier::verify::<Fr, DoryScheme, Pedersen<Bn254G1>, AuditTranscript<'_, Fr>>(
+    let (production, mutated_tape) = record_challenges::<DoryField, _>(|| {
+        jolt_verifier::verify::<DoryField, DoryCurveScheme, DoryVc, AuditTranscript<'_, DoryField>>(
             &preprocessing,
             &case.public_io,
             &case.proof,
@@ -243,8 +239,8 @@ fn dory_zk_final_opening_batch_requires_commitment_binding() {
     use support::verifier_fixtures::zk_muldiv_case;
 
     let case = zk_muldiv_case();
-    let (honest, tape) = record_challenges::<Fr, _>(|| {
-        jolt_verifier::verify::<Fr, DoryScheme, Pedersen<Bn254G1>, AuditTranscript<'_, Fr>>(
+    let (honest, tape) = record_challenges::<DoryField, _>(|| {
+        jolt_verifier::verify::<DoryField, DoryCurveScheme, DoryVc, AuditTranscript<'_, DoryField>>(
             &case.preprocessing,
             &case.public_io,
             &case.proof,
@@ -259,7 +255,7 @@ fn dory_zk_final_opening_batch_requires_commitment_binding() {
     let mut proof = case.proof.clone();
     cancel_dory_final_opening_commitments(&mut proof, &tape);
     let frozen = replay_challenges(&tape, || {
-        jolt_verifier::verify::<Fr, DoryScheme, Pedersen<Bn254G1>, AuditTranscript<'_, Fr>>(
+        jolt_verifier::verify::<DoryField, DoryCurveScheme, DoryVc, AuditTranscript<'_, DoryField>>(
             &case.preprocessing,
             &case.public_io,
             &proof,
@@ -273,8 +269,8 @@ fn dory_zk_final_opening_batch_requires_commitment_binding() {
     );
     assert_eq!(frozen.consumed, frozen.expected);
 
-    let (production, mutated_tape) = record_challenges::<Fr, _>(|| {
-        jolt_verifier::verify::<Fr, DoryScheme, Pedersen<Bn254G1>, AuditTranscript<'_, Fr>>(
+    let (production, mutated_tape) = record_challenges::<DoryField, _>(|| {
+        jolt_verifier::verify::<DoryField, DoryCurveScheme, DoryVc, AuditTranscript<'_, DoryField>>(
             &case.preprocessing,
             &case.public_io,
             &proof,
