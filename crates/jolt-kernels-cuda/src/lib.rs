@@ -11,6 +11,7 @@ pub mod abi;
 
 mod booleanity;
 mod bytecode;
+mod bytecode_cycle;
 mod claim_reduction;
 mod hot;
 mod initial;
@@ -57,8 +58,9 @@ use jolt_kernels::{JoltBackend, PrepareKernel};
 use jolt_openings::CommitmentScheme;
 use jolt_verifier::stages::relations::ConcreteSumcheck;
 
-use booleanity::BooleanityAddress;
+use booleanity::{BooleanityAddress, BooleanityCycle};
 use bytecode::Bytecode;
+use bytecode_cycle::BytecodeCycle;
 use claim_reduction::IMAGE;
 use input::Input;
 use instruction::Instruction;
@@ -159,6 +161,7 @@ impl CudaBackend {
         &self,
         mut backend: JoltBackend<Scalar, PCS>,
     ) -> JoltBackend<Scalar, PCS> {
+        backend.bytecode_read_raf_cycle = self.slot(BytecodeCycle, backend.bytecode_read_raf_cycle);
         backend.bytecode_read_raf_address = self.slot(Bytecode, backend.bytecode_read_raf_address);
         backend.ram_ra_claim_reduction = self.slot(RamRa, backend.ram_ra_claim_reduction);
         backend.booleanity_address = self.slot(BooleanityAddress, backend.booleanity_address);
@@ -166,6 +169,7 @@ impl CudaBackend {
             self.slot(CudaRamRaVirtualization, backend.ram_ra_virtualization);
         backend.instruction_ra_virtualization =
             self.slot(CudaInstructionRa, backend.instruction_ra_virtualization);
+        backend.booleanity_cycle = self.slot(BooleanityCycle, backend.booleanity_cycle);
         backend.instruction_read_raf = self.slot(ReadRaf, backend.instruction_read_raf);
         backend.ram_val_check = self.slot(RamVal, backend.ram_val_check);
         backend.registers_val_evaluation = self.slot(RegVal, backend.registers_val_evaluation);

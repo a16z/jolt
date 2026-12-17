@@ -383,6 +383,10 @@ mod gpu {
         }
     }
 
+    fn round_challenge(round: usize) -> Scalar {
+        Scalar::from_u64(291 + round as u64)
+    }
+
     fn check_rounds<R: ConcreteSumcheck<Scalar>>(
         actual: &mut dyn SumcheckKernel<Scalar, Relation = R>,
         expected: &mut dyn SumcheckKernel<Scalar, Relation = R>,
@@ -400,7 +404,7 @@ mod gpu {
             poly.trim_trailing_zeros();
             got.trim_trailing_zeros();
             assert_eq!(got, poly, "round {round}");
-            let challenge = Scalar::from_u64(291 + round as u64);
+            let challenge = round_challenge(round);
             claim = poly.evaluate(challenge);
             bind = Some(challenge);
         }

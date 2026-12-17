@@ -12,11 +12,10 @@ use jolt_kernels::{KernelError, ProofSession};
 use jolt_riscv::JoltTraceRow;
 use jolt_witness::{JoltWitnessPlane, RandomAccessRows, RowSource};
 
-use crate::abi::{
-    BooleanityKernels, ClaimReductionKernels, InitialKernels, RafKernels, ShiftKernels,
-};
-use crate::booleanity::BooleanityRequest;
+use crate::abi::{ClaimReductionKernels, InitialKernels, RafKernels, ShiftKernels};
+use crate::booleanity::{BooleanityRequest, BooleanityWorker};
 use crate::bytecode::{BytecodeRequest, BytecodeWorker};
+use crate::bytecode_cycle::CycleRequest;
 use crate::claim_reduction::{Reduction, Scan};
 use crate::hot::{Domain, HotWorker};
 use crate::initial::InitialRequest;
@@ -77,7 +76,7 @@ impl ServiceFactory for Factory {
             input: InputWorker::load(context)?,
             bytecode: BytecodeWorker::load(context)?,
             hot: HotWorker::default(),
-            booleanity: BooleanityKernels::load(context)?,
+            booleanity: BooleanityWorker::load(context)?,
             lookup: LookupWorker::load(context)?,
             one_hot: one_hot::load(context)?,
             read_raf: ReadRafWorker::load(context)?,
@@ -104,7 +103,7 @@ struct Worker {
     input: InputWorker,
     bytecode: BytecodeWorker,
     hot: HotWorker,
-    booleanity: BooleanityKernels<Scalar>,
+    booleanity: BooleanityWorker,
     lookup: LookupWorker,
     one_hot: OneHot,
     read_raf: ReadRafWorker,
@@ -137,6 +136,7 @@ enum Request {
     InstructionRa(VirtualRequest),
     RamVirtual(VirtualRequest),
     Bytecode(BytecodeRequest),
+    BytecodeCycle(CycleRequest),
     Reg(RegRequest),
     Ram(RamRequest),
     GatherRam(Scalar),
@@ -197,10 +197,14 @@ impl GangService for Worker {
                 &mut self.ram_rw,
                 scan,
             )?,
-            Request::Booleanity(scan) => {
-                self.booleanity
-                    .scan(context, self.hot.get(id)?, self.lookup.get(id)?, scan)?
-            }
+            Request::Booleanity(scan) => self.booleanity.handle(
+                context,
+                id,
+                &self.one_hot,
+                self.hot.get(id)?,
+                self.lookup.get(id)?,
+                scan,
+            )?,
             Request::Hot(domain) => {
                 if !self.hot.ensure(
                     context,
@@ -223,6 +227,14 @@ impl GangService for Worker {
                 )?;
                 return Ok((Reply::Tables(tables), context.take_transfers()));
             }
+            Request::BytecodeCycle(request) => self.bytecode.cycle(
+                context,
+                id,
+                Self::rows(&self.traces, id)?,
+                self.hot.get(id)?,
+                &self.one_hot,
+                request,
+            )?,
             Request::Bytecode(request) => self.bytecode.handle(
                 context,
                 id,
@@ -294,6 +306,7 @@ impl GangService for Worker {
                 self.read_raf.release(id);
                 self.virtualization.release(id);
                 self.lookup.release(id);
+                self.booleanity.release(id);
                 self.hot.release(id);
                 self.output.release(id);
                 self.final_ram.release(id);
@@ -545,6 +558,13 @@ impl ResidentTrace {
                     violation: Violation::MissingAllocation,
                 }),
             })
+    }
+
+    pub fn bytecode_cycle(
+        &self,
+        requests: impl Iterator<Item = CycleRequest>,
+    ) -> Result<Vec<Vec<Scalar>>, CudaError> {
+        self.wave(requests.map(Request::BytecodeCycle))
     }
 
     pub fn bytecode(
