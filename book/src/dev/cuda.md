@@ -86,7 +86,9 @@ assembles the round polynomials and checks the openings.
 Bytecode read RAF accumulates cycle equality weights at the bytecode PCs.
 Each worker processes its shard and binds the dense address tables on the
 device. The optimized host kernel supplies the stage values and recovers
-the openings from the reduced tables.
+the openings from the reduced tables. In stage 6b the device evaluates
+the lazy bytecode selectors alongside the cycle coefficients. At 32 pairs
+per worker it returns the bound columns to the optimized host rounds.
 
 Booleanity uses the instruction lookup indices, bytecode PCs and packed RAM
 addresses retained by stage 5. A worker builds missing columns from the
