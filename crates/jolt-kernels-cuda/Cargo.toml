@@ -41,3 +41,4 @@ jolt-cuda-build.workspace = true
 common = { workspace = true, features = ["std"] }
 jolt-claims = { workspace = true, features = ["test-utils"] }
 jolt-program.workspace = true
+jolt-sumcheck.workspace = true

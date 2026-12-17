@@ -245,6 +245,7 @@ fn invalid_gang_size_fails_before_opening_devices() {
 
 #[cfg(feature = "cuda")]
 mod gpu {
+    mod bytecode;
     mod initial;
     mod lookup;
     #[cfg(not(feature = "field-inline"))]

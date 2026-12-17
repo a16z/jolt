@@ -40,6 +40,7 @@
 //! column: the pushforward slot and the committed one-hot hot index are the
 //! same value on every row.
 
+pub(crate) mod address;
 mod streaming;
 
 #[cfg(feature = "field-inline")]
@@ -49,7 +50,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use jolt_claims::protocols::jolt::geometry::bytecode::{
-    self, read_raf_stage_values, BytecodeReadRafStageValueInputs,
+    self, read_raf_stage_values, BytecodeReadRafStageValueInputs, LATTICE_FUSED_INC_STAGES,
 };
 use jolt_claims::protocols::jolt::geometry::claim_reductions::bytecode::NUM_BYTECODE_VAL_STAGES;
 use jolt_claims::protocols::jolt::geometry::dimensions::{
@@ -434,17 +435,22 @@ impl<F: JoltField> PrepareKernel<F, BytecodeReadRafAddressPhase<F>>
     }
 }
 
-impl<F: JoltField> AddressKernel<F> {
-    /// `row_at` serves the cycles up to `prefix_len`, whose row every later
-    /// cycle of the domain repeats. `pc` is a row's bytecode index, below the
-    /// relation's address count, and `row_weight` its fused increment.
-    fn new<R>(
+struct AddressGeometry<'a, F: JoltField> {
+    addresses: usize,
+    stage_cycle_points: &'a [Vec<F>],
+    fused_cycle_points: &'a [Vec<F>],
+    values: Vec<Polynomial<F>>,
+    stage_values: Vec<StageVal>,
+    gamma_powers: Vec<F>,
+    raf_weights: Vec<F>,
+    #[cfg(feature = "field-inline")]
+    active_legs: Vec<(usize, Polynomial<F>, Vec<F>)>,
+}
+
+impl<'a, F: JoltField> AddressGeometry<'a, F> {
+    fn new(
         witness: &dyn JoltWitnessPlane<F>,
-        inputs: &ProverInputs<'_, F, BytecodeReadRafAddressPhase<F>>,
-        row_at: impl Fn(usize) -> Result<R, WitnessError> + Sync,
-        prefix_len: usize,
-        pc: impl Fn(&R) -> usize + Sync,
-        row_weight: impl Fn(&R) -> F + Sync,
+        inputs: &ProverInputs<'a, F, BytecodeReadRafAddressPhase<F>>,
     ) -> Result<Self, KernelError<F>> {
         let relation = inputs.relation;
         let dimensions = relation.dimensions();
@@ -456,6 +462,13 @@ impl<F: JoltField> AddressKernel<F> {
                 table: "bytecode stage values".to_owned(),
                 expected: addresses,
                 got: program.bytecode.bytecode.len(),
+            });
+        }
+        if relation.register_read_write_point().len() < REGISTER_ADDRESS_BITS
+            || relation.register_val_evaluation_point().len() < REGISTER_ADDRESS_BITS
+        {
+            return Err(KernelError::InvariantViolation {
+                reason: "bytecode register opening point is too short",
             });
         }
         let stage_gammas = inputs.challenges.stage_gamma_powers();
@@ -544,6 +557,71 @@ impl<F: JoltField> AddressKernel<F> {
                 })
                 .collect::<Vec<_>>()
         };
+        let values = (0..NUM_BYTECODE_VAL_STAGES)
+            .map(|stage| Polynomial::new(stage_values.iter().map(|row| row[stage]).collect()))
+            .collect::<Vec<_>>();
+        let mut stage_values = (0..base_stages).map(StageVal::Table).collect::<Vec<_>>();
+        if !fused_cycle_points.is_empty() {
+            if fused_cycle_points.len() != LATTICE_FUSED_INC_STAGES
+                || NUM_BYTECODE_VAL_STAGES != base_stages + 1
+            {
+                return Err(KernelError::InvariantViolation {
+                    reason: "packed bytecode read-raf stage shape is inconsistent",
+                });
+            }
+            stage_values.extend([
+                StageVal::Table(base_stages),
+                StageVal::Table(base_stages),
+                StageVal::Complement(base_stages),
+                StageVal::Complement(base_stages),
+            ]);
+        }
+        let mut raf_weights = vec![F::zero(); num_stages];
+        raf_weights[0] = gamma_powers[num_stages];
+        raf_weights[2] = gamma_powers[num_stages - 1];
+        Ok(Self {
+            addresses,
+            stage_cycle_points,
+            fused_cycle_points,
+            values,
+            stage_values,
+            gamma_powers,
+            raf_weights,
+            #[cfg(feature = "field-inline")]
+            active_legs,
+        })
+    }
+}
+
+impl<F: JoltField> AddressKernel<F> {
+    /// `row_at` serves the cycles up to `prefix_len`, whose row every later
+    /// cycle of the domain repeats. `pc` is a row's bytecode index, below the
+    /// relation's address count, and `row_weight` its fused increment.
+    fn new<R>(
+        witness: &dyn JoltWitnessPlane<F>,
+        inputs: &ProverInputs<'_, F, BytecodeReadRafAddressPhase<F>>,
+        row_at: impl Fn(usize) -> Result<R, WitnessError> + Sync,
+        prefix_len: usize,
+        pc: impl Fn(&R) -> usize + Sync,
+        row_weight: impl Fn(&R) -> F + Sync,
+    ) -> Result<Self, KernelError<F>> {
+        let AddressGeometry {
+            addresses,
+            stage_cycle_points,
+            fused_cycle_points,
+            values,
+            stage_values,
+            gamma_powers,
+            raf_weights,
+            #[cfg(feature = "field-inline")]
+            active_legs,
+        } = AddressGeometry::new(witness, inputs)?;
+        let relation = inputs.relation;
+        let entry_bytecode_index = relation.entry_bytecode_index();
+        #[cfg(feature = "field-inline")]
+        let base_stages = stage_cycle_points.len();
+        let num_stages = stage_values.len();
+
         #[cfg(feature = "field-inline")]
         let composed_points: Vec<Vec<F>> = stage_cycle_points
             .iter()
@@ -582,28 +660,6 @@ impl<F: JoltField> AddressKernel<F> {
             .into_iter()
             .map(Polynomial::new)
             .collect::<Vec<_>>();
-        let values = (0..NUM_BYTECODE_VAL_STAGES)
-            .map(|stage| Polynomial::new(stage_values.iter().map(|row| row[stage]).collect()))
-            .collect::<Vec<_>>();
-        let mut stage_values = (0..base_stages).map(StageVal::Table).collect::<Vec<_>>();
-        if !fused_cycle_points.is_empty() {
-            if fused_cycle_points.len() != bytecode::LATTICE_FUSED_INC_STAGES
-                || NUM_BYTECODE_VAL_STAGES != base_stages + 1
-            {
-                return Err(KernelError::InvariantViolation {
-                    reason: "packed bytecode read-raf stage shape is inconsistent",
-                });
-            }
-            stage_values.extend([
-                StageVal::Table(base_stages),
-                StageVal::Table(base_stages),
-                StageVal::Complement(base_stages),
-                StageVal::Complement(base_stages),
-            ]);
-        }
-        let mut raf_weights = vec![F::zero(); num_stages];
-        raf_weights[0] = gamma_powers[num_stages];
-        raf_weights[2] = gamma_powers[num_stages - 1];
         let int_table = Polynomial::new((0..addresses).map(|k| F::from_u64(k as u64)).collect());
         let one_hot = |index: usize| {
             let mut table = vec![F::zero(); addresses];

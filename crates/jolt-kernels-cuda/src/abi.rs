@@ -332,3 +332,25 @@ kernels! {
         fn read_reduce(partials: DevicePtr<F>, blocks: u32, out: DevicePtrMut<F>);
     }
 }
+
+kernels! {
+    pub struct BytecodeKernels<F: CudaField> {
+        /// Cover n u64 slots of sums.
+        fn bytecode_clear(sums: DevicePtrMut<u64>, n: u32);
+        /// Cover live complete rows with PC < words. Each stage has 2^log_width
+        /// and height factors covering live rows. Use log_width < 32 and zeroed
+        /// sums of 2*LIMBS*words*stages slots. These sizes must fit u32.
+        fn bytecode_push(rows: DevicePtr<u8>, pc: DevicePtr<u32>, live: u32, words: u32, stages: u32, first: u32, end: u32, eq: DevicePtr<F>, log_width: u32, height: u32, sums: DevicePtrMut<u64>);
+        /// Cover (stages+1)*words cells. Same PC and sums as bytecode_push.
+        /// inputs has stages*(words+3) entries. data holds two entries per cell.
+        fn bytecode_terms(pc: DevicePtr<u32>, live: u32, words: u32, stages: u32, sums: DevicePtr<u64>, inputs: DevicePtr<F>, first: u32, entry: u32, weight: F, data: DevicePtrMut<F>);
+        /// Cover terms*pairs cells with whole warps. Read four fields per cell,
+        /// or bind eight into four in dst. Write two partials per block.
+        fn bytecode_sample(src: DevicePtr<F>, pairs: u32, terms: u32, fold: u32, r: F, dst: DevicePtrMut<F>, partials: DevicePtrMut<F>);
+        /// Two blocks of whole warps reduce two columns of blocks entries each.
+        fn bytecode_reduce(partials: DevicePtr<F>, blocks: u32, out: DevicePtrMut<F>);
+        /// One whole warp or larger, with at least terms threads. Read
+        /// four fields per term and write terms output fields.
+        fn bytecode_finish(src: DevicePtr<F>, terms: u32, r: F, out: DevicePtrMut<F>);
+    }
+}

@@ -64,6 +64,10 @@ impl Hot {
         )
     }
 
+    pub fn bytecode_len(&self) -> usize {
+        self.domain.bytecode
+    }
+
     pub fn len(&self) -> usize {
         self.pc.len()
     }

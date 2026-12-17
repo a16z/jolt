@@ -13,6 +13,7 @@ use jolt_riscv::JoltTraceRow;
 use jolt_witness::{JoltWitnessPlane, RandomAccessRows, RowSource};
 
 use crate::abi::{ClaimReductionKernels, InitialKernels, RafKernels, ShiftKernels};
+use crate::bytecode::{BytecodeRequest, BytecodeWorker};
 use crate::claim_reduction::{Reduction, Scan};
 use crate::hot::{Domain, HotWorker};
 use crate::initial::InitialRequest;
@@ -69,6 +70,7 @@ impl ServiceFactory for Factory {
             spartan: SpartanWorker::load(context)?,
             initial: InitialKernels::load(context)?,
             input: InputWorker::load(context)?,
+            bytecode: BytecodeWorker::load(context)?,
             hot: HotWorker::default(),
             lookup: LookupWorker::load(context)?,
             read_raf: ReadRafWorker::load(context)?,
@@ -92,6 +94,7 @@ struct Worker {
     spartan: SpartanWorker,
     initial: InitialKernels<Scalar>,
     input: InputWorker,
+    bytecode: BytecodeWorker,
     hot: HotWorker,
     lookup: LookupWorker,
     read_raf: ReadRafWorker,
@@ -119,6 +122,7 @@ enum Request {
     Hot(Domain),
     Lookup,
     ReadRaf(ReadRafRequest),
+    Bytecode(BytecodeRequest),
     Reg(RegRequest),
     Ram(RamRequest),
     GatherRam(Scalar),
@@ -201,6 +205,13 @@ impl GangService for Worker {
                 )?;
                 return Ok((Reply::Tables(tables), context.take_transfers()));
             }
+            Request::Bytecode(request) => self.bytecode.handle(
+                context,
+                id,
+                Self::rows(&self.traces, id)?,
+                self.hot.get(id)?,
+                request,
+            )?,
             Request::ReadRaf(request) => {
                 self.read_raf
                     .handle(context, id, self.lookup.get(id)?, request)?
@@ -247,6 +258,7 @@ impl GangService for Worker {
                 #[cfg(not(feature = "field-inline"))]
                 self.spartan.release(id);
                 self.input.release(id);
+                self.bytecode.release(id);
                 self.read_raf.release(id);
                 self.lookup.release(id);
                 self.hot.release(id);
@@ -493,6 +505,13 @@ impl ResidentTrace {
                     violation: Violation::MissingAllocation,
                 }),
             })
+    }
+
+    pub fn bytecode(
+        &self,
+        requests: impl Iterator<Item = BytecodeRequest>,
+    ) -> Result<Vec<Vec<Scalar>>, CudaError> {
+        self.wave(requests.map(Request::Bytecode))
     }
 
     pub fn read_raf(

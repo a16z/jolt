@@ -9,6 +9,7 @@
 #[doc(hidden)]
 pub mod abi;
 
+mod bytecode;
 mod claim_reduction;
 mod hot;
 mod initial;
@@ -53,6 +54,7 @@ use jolt_kernels::{JoltBackend, PrepareKernel};
 use jolt_openings::CommitmentScheme;
 use jolt_verifier::stages::relations::ConcreteSumcheck;
 
+use bytecode::Bytecode;
 use claim_reduction::IMAGE;
 use input::Input;
 use instruction::Instruction;
@@ -152,6 +154,7 @@ impl CudaBackend {
         &self,
         mut backend: JoltBackend<Scalar, PCS>,
     ) -> JoltBackend<Scalar, PCS> {
+        backend.bytecode_read_raf_address = self.slot(Bytecode, backend.bytecode_read_raf_address);
         backend.ram_ra_claim_reduction = self.slot(RamRa, backend.ram_ra_claim_reduction);
         backend.instruction_read_raf = self.slot(ReadRaf, backend.instruction_read_raf);
         backend.ram_val_check = self.slot(RamVal, backend.ram_val_check);
