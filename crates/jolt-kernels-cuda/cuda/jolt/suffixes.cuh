@@ -125,28 +125,23 @@ __device__ __forceinline__ unsigned long long sfx_rev8w(unsigned long long v) {
 }
 
 // Opcodes use the u8 representation of jolt-lookup-tables Suffixes.
-__device__ unsigned long long sfx_eval(unsigned int suffix, sfx_bits b) {
-    sfx_bits x, y;
+// Duplicating the switch in each unrolled slot spills registers on SM75.
+__device__ __noinline__ unsigned long long sfx_eval(unsigned int suffix, sfx_bits b,
+                                                    sfx_bits x, sfx_bits y) {
     switch (suffix) {
         case 0:  // One
             return 1ULL;
         case 1:  // And
-            sfx_uninterleave(b, &x, &y);
             return sfx_u64(x) & sfx_u64(y);
         case 2:  // AndNot
-            sfx_uninterleave(b, &x, &y);
             return sfx_u64(x) & ~sfx_u64(y);
         case 3:  // Xor
-            sfx_uninterleave(b, &x, &y);
             return sfx_u64(x) ^ sfx_u64(y);
         case 4:  // Or
-            sfx_uninterleave(b, &x, &y);
             return sfx_u64(x) | sfx_u64(y);
         case 5:  // RightOperand
-            sfx_uninterleave(b, &x, &y);
             return sfx_u64(y);
         case 6:  // RightOperandW
-            sfx_uninterleave(b, &x, &y);
             return (unsigned long long)(unsigned int)sfx_u64(y);
         case 7:  // UpperWord
             return (unsigned long long)(b.bits >> SFX_XLEN);
@@ -155,24 +150,18 @@ __device__ unsigned long long sfx_eval(unsigned int suffix, sfx_bits b) {
         case 9:  // LowerHalfWord
             return (unsigned long long)(b.bits & sfx_mask(SFX_XLEN / 2));
         case 10:  // LessThan
-            sfx_uninterleave(b, &x, &y);
             return sfx_u64(x) < sfx_u64(y) ? 1ULL : 0ULL;
         case 11:  // GreaterThan
-            sfx_uninterleave(b, &x, &y);
             return sfx_u64(x) > sfx_u64(y) ? 1ULL : 0ULL;
         case 12:  // Eq
-            sfx_uninterleave(b, &x, &y);
             return (x.bits == y.bits) ? 1ULL : 0ULL;
         case 13:  // LeftOperandIsZero
-            sfx_uninterleave(b, &x, &y);
             return sfx_u64(x) == 0 ? 1ULL : 0ULL;
         case 14:  // RightOperandIsZero
-            sfx_uninterleave(b, &x, &y);
             return sfx_u64(y) == 0 ? 1ULL : 0ULL;
         case 15:  // Lsb
             return b.len == 0 ? 1ULL : (unsigned long long)(b.bits & 1);
         case 16: {  // DivByZero
-            sfx_uninterleave(b, &x, &y);
             bool divisor_zero = sfx_u64(x) == 0;
             unsigned long long ones = sfx_shl_u64(1ULL, y.len) - 1ULL;
             return (divisor_zero && sfx_u64(y) == ones) ? 1ULL : 0ULL;
@@ -198,13 +187,10 @@ __device__ unsigned long long sfx_eval(unsigned int suffix, sfx_bits b) {
             return sfx_shl_u64(1ULL, SFX_XLEN - 1u - (unsigned int)sfx_u64(shift));
         }
         case 21:  // RightShift
-            sfx_uninterleave(b, &x, &y);
             return sfx_shr_u64(sfx_u64(x), sfx_trailing_zeros(y));
         case 22:  // RightShiftHelper
-            sfx_uninterleave(b, &x, &y);
             return sfx_shl_u64(1ULL, sfx_leading_ones(y));
         case 23: {  // SignExtension
-            sfx_uninterleave(b, &x, &y);
             unsigned int tz = sfx_ctz128(y.bits, 128);
             unsigned int padding = tz < y.len ? tz : y.len;
             u128 full = ((u128)1 << SFX_XLEN);
@@ -212,7 +198,6 @@ __device__ unsigned long long sfx_eval(unsigned int suffix, sfx_bits b) {
             return (unsigned long long)(full - keep);
         }
         case 24: {  // LeftShift
-            sfx_uninterleave(b, &x, &y);
             unsigned long long xv = sfx_u64(x) & ~sfx_u64(y);
             return sfx_shl_u64(xv, sfx_leading_ones(y));
         }
@@ -241,23 +226,19 @@ __device__ unsigned long long sfx_eval(unsigned int suffix, sfx_bits b) {
             return 1ULL;
         }
         case 27: {  // RightShiftW
-            sfx_uninterleave(b, &x, &y);
             unsigned int tz = sfx_trailing_zeros(y);
             unsigned int limit = SFX_XLEN / 2;
             unsigned int shift = tz < limit ? tz : limit;
             return (unsigned long long)sfx_shr_u32((unsigned int)sfx_u64(x), shift);
         }
         case 28: {  // RightShiftWHelper
-            sfx_uninterleave(b, &x, &y);
             unsigned int y_len = y.len < (SFX_XLEN / 2) ? y.len : (SFX_XLEN / 2);
             sfx_bits y_trunc = sfx_new(y.bits, y_len);
             return sfx_shl_u64(1ULL, sfx_leading_ones(y_trunc));
         }
         case 29:  // LeftShiftWHelper
-            sfx_uninterleave(b, &x, &y);
             return (unsigned long long)sfx_shl_u32(1u, sfx_leading_ones(y));
         case 30: {  // LeftShiftW
-            sfx_uninterleave(b, &x, &y);
             unsigned int y_len = y.len < (SFX_XLEN / 2) ? y.len : (SFX_XLEN / 2);
             sfx_bits y_trunc = sfx_new(y.bits, y_len);
             unsigned int xv = (unsigned int)sfx_u64(x);
@@ -272,7 +253,6 @@ __device__ unsigned long long sfx_eval(unsigned int suffix, sfx_bits b) {
         case 34:
         case 35: {  // XorRot16 / 24 / 32 / 63
             const unsigned int rots[4] = {16u, 24u, 32u, 63u};
-            sfx_uninterleave(b, &x, &y);
             unsigned long long xr = sfx_u64(x) ^ sfx_u64(y);
             unsigned long long out;
             sfx_rotr_u64(xr, rots[suffix - 32], &out);
@@ -283,14 +263,12 @@ __device__ unsigned long long sfx_eval(unsigned int suffix, sfx_bits b) {
         case 38:
         case 39: {  // XorRotW16 / W12 / W8 / W7
             const unsigned int rots[4] = {16u, 12u, 8u, 7u};
-            sfx_uninterleave(b, &x, &y);
             unsigned int xr = (unsigned int)sfx_u64(x) ^ (unsigned int)sfx_u64(y);
             return (unsigned long long)sfx_rotr_u32(xr, rots[suffix - 36]);
         }
         case 40:  // Pow2OffsetW
             return b.len < 3 ? 1ULL : 1ULL << (32u * ((sfx_u64(b) >> 2) & 1u));
         case 41: {  // Pext
-            sfx_uninterleave(b, &x, &y);
             unsigned long long mask = sfx_u64(y), value = sfx_u64(x), out = 0ULL;
             unsigned int count = 0;
             while (mask != 0ULL) {
@@ -301,11 +279,9 @@ __device__ unsigned long long sfx_eval(unsigned int suffix, sfx_bits b) {
             return out;
         }
         case 42:  // PextHelper
-            sfx_uninterleave(b, &x, &y);
             return sfx_shl_u64(1ULL, __popcll(sfx_u64(y)));
         case 43:  // WindowSign
         case 44: {  // WindowSignPow2
-            sfx_uninterleave(b, &x, &y);
             unsigned long long mask = sfx_u64(y);
             unsigned long long sign = mask == 0ULL ? 0ULL : ((sfx_u64(x) >> (63 - __clzll(mask))) & 1ULL);
             return suffix == 43 ? sign : sfx_shl_u64(sign, __popcll(mask));
@@ -314,12 +290,10 @@ __device__ unsigned long long sfx_eval(unsigned int suffix, sfx_bits b) {
         case 46:
         case 47: {  // XorRotW22 / W19 / W6
             const unsigned int rots[3] = {22u, 19u, 6u};
-            sfx_uninterleave(b, &x, &y);
             return sfx_rotr_u32((unsigned int)sfx_u64(x) ^ (unsigned int)sfx_u64(y), rots[suffix - 45]);
         }
         case 48: {  // SignExtensionW
             if (b.len == 0) return 0ULL;
-            sfx_uninterleave(b, &x, &y);
             unsigned long long fill = 0ULL;
             if (b.len >= 64) {
                 if (((sfx_u64(x) >> 31) & 1ULL) == 0) return 0ULL;
@@ -334,7 +308,6 @@ __device__ unsigned long long sfx_eval(unsigned int suffix, sfx_bits b) {
         }
         case 49:  // X31Y0
             if (b.len < 64) return 0ULL;
-            sfx_uninterleave(b, &x, &y);
             return ((sfx_u64(x) >> 31) & 1ULL) * (sfx_u64(y) & 1ULL);
         case 50: return 1ULL << (8u * (sfx_u64(b) & 7u));  // Pow2OffsetB
         case 51: return 1ULL << (8u * (sfx_u64(b) & 6u));  // Pow2OffsetH
@@ -342,7 +315,6 @@ __device__ unsigned long long sfx_eval(unsigned int suffix, sfx_bits b) {
         case 53:
         case 54: {  // ShiftDataB / H / W
             unsigned int eighths = 1u << (suffix - 52);
-            sfx_uninterleave(b, &x, &y);
             unsigned long long lane = sfx_u64(x) & ((1ULL << (8u * eighths)) - 1ULL);
             return lane << (8u * (sfx_u64(y) & (8u - eighths)));
         }
@@ -350,29 +322,24 @@ __device__ unsigned long long sfx_eval(unsigned int suffix, sfx_bits b) {
         case 56:
         case 57: {  // OffsetScaleB / H / W
             unsigned int mask = 8u - (1u << (suffix - 55));
-            sfx_uninterleave(b, &x, &y);
             return 1ULL << (8u * (sfx_u64(y) & mask));
         }
         case 58: {  // XorRotL1Pairs
             unsigned int pairs = b.len / 2;
-            sfx_uninterleave(b, &x, &y);
             unsigned long long value = sfx_u64(x) ^ (sfx_u64(y) << 1);
             if (pairs == 64) return value ^ (sfx_u64(y) >> 63);
             return value & ((1ULL << pairs) - 1ULL) & ~1ULL;
         }
         case 59:  // TopYBit
             if (b.len < 2) return 0ULL;
-            sfx_uninterleave(b, &x, &y);
             return (sfx_u64(y) >> (b.len / 2 - 1)) & 1ULL;
         case 60:  // BottomXBit
-            sfx_uninterleave(b, &x, &y);
             return sfx_u64(x) & 1ULL;
         case 61: return sfx_u64(b) & 7ULL;  // AddressOffsetB
         case 62: return sfx_u64(b) & 6ULL;  // AddressOffsetH
         case 63: return sfx_u64(b) & 4ULL;  // AddressOffsetW
         case 64:  // XorRot2
         case 65: {  // XorRot61
-            sfx_uninterleave(b, &x, &y);
             unsigned long long out;
             sfx_rotr_u64(sfx_u64(x) ^ sfx_u64(y), suffix == 64 ? 2 : 61, &out);
             return out;

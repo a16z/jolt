@@ -28,6 +28,7 @@ impl Lookup {
         self.flags.len()
     }
 
+    #[cfg(test)]
     pub fn bytes(live: usize) -> usize {
         Self::bytes_without_pc(live) + live * size_of::<u32>()
     }

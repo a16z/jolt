@@ -52,10 +52,23 @@ __device__ void uniskip(const uint8_t *bytes, uint64_t live, bool next_noop, uns
 
 template<class F>
 __device__ void tables(const uint8_t *bytes, uint64_t live, bool next_noop,
-                       unsigned cycles, const F *weights, F *out) {
+                       unsigned pairs, const F *weights, unsigned width,
+                       F *bound, jolt::RoundEq<F> eq, F *out) {
     const uint64_t t = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (t < cycles)
-        extract(bytes, live, next_noop, t).factors(weights, out[2*t], out[2*t+1]);
+    F v[4]{};
+    if (t < pairs) {
+#pragma unroll
+        for (int bit = 0; bit < 2; ++bit) {
+            for (unsigned j = 0; j < width; ++j) {
+                F left, right;
+                extract(bytes, live, next_noop, (2*t + bit)*width + j)
+                    .factors(weights + 5*j, left, right);
+                v[2*bit] = v[2*bit] + left;
+                v[2*bit+1] = v[2*bit+1] + right;
+            }
+        }
+    }
+    jolt::endpoints(v, t, pairs, bound, eq, out);
 }
 
 // The instruction prefix fold visits the same rows at the same point.
@@ -95,9 +108,11 @@ extern "C" __global__ void product_uniskip__##suffix(                           
     product::uniskip(rows, live, next, cycles, weights, eq, width, out);                      \
 }                                                                                            \
 extern "C" __global__ void product_tables__##suffix(                                         \
-    const uint8_t *rows, uint64_t live, uint32_t next, uint32_t cycles, const F *weights,    \
-    F *out) {                                                                               \
-    product::tables(rows, live, next, cycles, weights, out);                                 \
+    const uint8_t *rows, uint64_t live, uint32_t next, uint32_t pairs, const F *weights,   \
+    uint32_t width, uint32_t write, F *bound, const F *eq, uint32_t log_width,             \
+    uint32_t inner, uint32_t outer, F *out) {                                              \
+    product::tables(rows, live, next, pairs, weights, width, write ? bound : nullptr,      \
+                    jolt::RoundEq<F>{eq + inner, eq + outer, log_width}, out);             \
 }                                                                                            \
 extern "C" __global__ void product_fold__##suffix(                                           \
     const uint8_t *rows, uint64_t live, uint32_t next, const F *eq, uint32_t width,          \

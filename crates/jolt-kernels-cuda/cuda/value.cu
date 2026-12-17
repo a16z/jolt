@@ -163,17 +163,28 @@ __device__ void native(Source src, Lt<F> lt, F *out) {
 }
 
 template<class F, class Source>
-__device__ void bind(Source src, Lt<F> lt, F r, unsigned gather, F *dst, F *out) {
+__device__ void bind(Source src, Lt<F> lt, F r, unsigned gather, F *dst, F *out,
+                     const F *weights = nullptr, unsigned width = 2) {
     const uint64_t i = 2ull * (blockIdx.x * blockDim.x + threadIdx.x);
     Row<F> rows[2]{};
 #pragma unroll
     for (unsigned j = 0; j < 2; ++j) {
-        const uint64_t k = 2*(i+j);
+        const uint64_t k = width*(i+j);
         if (k < src.live) {
-            const auto a = src.read(k);
-            rows[j] = a.bind(src.read(k+1), r);
-            dst[k] = rows[j].inc;
-            dst[k+1] = rows[j].ra;
+            if (width == 2) {
+                const auto a = src.read(k);
+                rows[j] = a.bind(src.read(k+1), r);
+            } else {
+                for (unsigned h = 0; h < width; ++h) {
+                    const auto row = src.read(k+h);
+                    rows[j].inc = rows[j].inc + weights[h] * row.inc;
+                    rows[j].ra = rows[j].ra + weights[h] * row.ra;
+                }
+            }
+            if (dst) {
+                dst[2*(i+j)] = rows[j].inc;
+                dst[2*(i+j)+1] = rows[j].ra;
+            }
         }
         if (i+j < gather) {
             out[3*(i+j)] = rows[j].inc;
@@ -205,9 +216,9 @@ extern "C" __global__ void val_native__##suffix(                                
 extern "C" __global__ void val_first__##suffix(                                               \
     const uint8_t *rows, unsigned live, uint64_t lowest, unsigned words,                      \
     const F *address, unsigned width, const F *lt, unsigned high, unsigned low,               \
-    unsigned stride, F r, unsigned gather, F *dst, F *out) {                                  \
+    unsigned stride, F r, const F *weights, unsigned window, unsigned store, unsigned gather, F *dst, F *out) {                                  \
     val::bind(val::RamTrace<F>{rows, live, lowest, words, address, width},                    \
-              val::Lt<F>{lt, high, low, stride}, r, gather, dst, out);                        \
+              val::Lt<F>{lt, high, low, stride}, r, gather, store ? dst : nullptr, out, weights, window);                        \
 }                                                                                             \
 extern "C" __global__ void val_reg_native__##suffix(                                          \
     const uint8_t *rows, unsigned live, const uint8_t *rd, unsigned words,                    \
@@ -218,9 +229,9 @@ extern "C" __global__ void val_reg_native__##suffix(                            
 extern "C" __global__ void val_reg_first__##suffix(                                           \
     const uint8_t *rows, unsigned live, const uint8_t *rd, unsigned words,                    \
     const F *address, const F *lt, unsigned high, unsigned low, unsigned stride,              \
-    F r, unsigned gather, F *dst, F *out) {                                                   \
+    F r, const F *weights, unsigned window, unsigned store, unsigned gather, F *dst, F *out) {                                                   \
     val::bind(val::RegisterTrace<F>{rows, live, rd, words, address},                          \
-              val::Lt<F>{lt, high, low, stride}, r, gather, dst, out);                        \
+              val::Lt<F>{lt, high, low, stride}, r, gather, store ? dst : nullptr, out, weights, window);                        \
 }                                                                                             \
 extern "C" __global__ void val_bind__##suffix(                                                \
     const F *src, unsigned live, const F *lt, unsigned high, unsigned low,                    \

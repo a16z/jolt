@@ -4,7 +4,7 @@ use jolt_kernels_cuda::abi::{
     BooleanityKernels, BytecodeKernels, ClaimReductionKernels, InitialKernels, InputKernels,
     LookupKernels, OneHotKernels, OutputKernels, ProductKernels, RafKernels, RamCell, RamRwKernels,
     ReadRafKernels, RegRwKernels, SelectorMode, ShiftKernels, ValueKernels, VirtualKernels,
-    BYTECODE_MAX_DEGREE,
+    BYTECODE_MAX_DEGREE, READ_RAF_RUN,
 };
 use jolt_riscv::trace_row::layout::{
     instruction_mask, FIELDS, FIRST, IMM_NEGATIVE, INTEGER_MASKS, LOAD, SIZE, STORE, VALUES,
@@ -88,6 +88,10 @@ constexpr unsigned lazy = {}, materialize = {}, fused = {}, dense = {};
     let mut read_raf = includes.clone();
     read_raf.push_str(&ReadRafKernels::<Fr>::prototypes());
     read_raf.push_str(&ReadRafKernels::<Fp128>::prototypes());
+    let _ = writeln!(
+        read_raf,
+        "namespace read_raf {{ constexpr unsigned RUN = {READ_RAF_RUN}; }}"
+    );
     let mut reg_rw = includes.clone();
     reg_rw.push_str(&RegRwKernels::<Fr>::prototypes());
     reg_rw.push_str(&RegRwKernels::<Fp128>::prototypes());

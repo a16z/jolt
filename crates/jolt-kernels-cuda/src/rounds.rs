@@ -4,13 +4,60 @@ use bytemuck::Zeroable;
 use jolt_cuda::{AbiType, CudaError, CudaField, DeviceBuffer, Stream, Violation};
 use jolt_field::Zero;
 use jolt_kernels::SumcheckKernelError;
-use jolt_poly::GruenSplitEqPolynomial;
+use jolt_poly::{EqPolynomial, GruenSplitEqPolynomial};
 
 use crate::prefix::dimension;
 use crate::Scalar;
 
 pub(crate) type Buffer = DeviceBuffer<<Scalar as AbiType>::Device>;
 pub(crate) const HOST_PAIRS: usize = 128;
+
+/// Largest power-of-two row count fitting the columns and a half-size
+/// bind target. Returns zero if even one complete pair would not fit.
+pub(crate) fn dense_rows(columns: usize, budget_bytes: usize) -> usize {
+    let fields = budget_bytes / size_of::<<Scalar as AbiType>::Device>();
+    let pairs = fields / columns / 3;
+    if pairs == 0 {
+        0
+    } else {
+        2 << pairs.ilog2()
+    }
+}
+
+/// Reconstruct a bound entry from a window of original rows until the
+/// dense tables fit. The spare buffer is idle before the first dense bind.
+#[derive(Default)]
+pub(crate) struct BindPrefix(Vec<Scalar>);
+
+impl BindPrefix {
+    pub fn bind(&mut self, next: Scalar) {
+        // Cycles bind low-to-high, while evals takes the highest bit first.
+        self.0.insert(0, next);
+    }
+
+    pub fn weights(&self) -> Vec<Scalar> {
+        EqPolynomial::evals(self.0.as_slice(), None)
+    }
+
+    pub fn advance(
+        &mut self,
+        stream: Stream<'_>,
+        spare: &mut Buffer,
+        next: Scalar,
+    ) -> Result<u32, CudaError> {
+        self.bind(next);
+        if self.0.len() == 1 {
+            return Ok(2);
+        }
+        let weights = self
+            .weights()
+            .into_iter()
+            .map(AbiType::to_device)
+            .collect::<Vec<_>>();
+        spare.copy_in(stream, 0, &weights)?;
+        dimension(weights.len())
+    }
+}
 
 pub(crate) const THREADS: u32 = 128;
 pub(crate) const TERMS: usize = 3;

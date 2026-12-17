@@ -16,7 +16,7 @@ use jolt_witness::RandomAccessRows;
 use crate::resident::ResidentTrace;
 use crate::rounds::{combine, round_error, Factors, RoundPlan, RoundScratch, THREADS};
 use crate::slot::{device_error, Decline, Kernel, Plan, PlanContext};
-use crate::spartan::Scan;
+use crate::spartan::{dense_cycles, Scan, Source};
 use crate::uniskip::{Next, Paired};
 use crate::Scalar;
 
@@ -40,13 +40,12 @@ impl Paired for CudaOuter {
         }
         let inner = 1 << (log_t / 2);
         let outer = local / inner;
-        let coefficients = 8 * (INPUTS + 1);
         let blocks = local.div_ceil(THREADS as usize);
-        let partials = INPUTS * (1 + blocks.max(outer));
-        // Two [Az,Bz] buffers, the second at half size, plus either the
-        // linear forms or the largest reduction and split equality factors.
+        let front = NODES * (blocks + 1) + 5 * inner + outer;
         let rounds = RoundScratch::fields(log_t + 1, cx.workers);
-        let fields = 6 * local + (coefficients + rounds).max(partials + 5 * inner + outer);
+        // Openings run after the last dense table has been released.
+        let openings = INPUTS * (1 + blocks.max(outer)) + 2 * inner + outer;
+        let fields = (6 * dense_cycles(local) + rounds.max(front)).max(openings);
         cx.trace(fields * size_of::<<Scalar as AbiType>::Device>())
     }
 
@@ -143,10 +142,9 @@ impl OuterScanner<Scalar> for CudaOuter {
             });
         }
         let radix = Scalar::from_u128(1 << 64);
-        let weights: Arc<[Scalar]> = coefficients
+        let weights: Arc<[[Scalar; 8]]> = coefficients
             .iter()
-            .flatten()
-            .flat_map(|&w| [w, w * radix])
+            .map(|&[a, b, c, d]| [a, a * radix, b, b * radix, c, c * radix, d, d * radix])
             .collect();
         let local = self.trace.cycles / self.trace.workers();
         let plans = RoundPlan::shards(eq, self.trace.workers()).map_err(device_error)?;
@@ -154,11 +152,11 @@ impl OuterScanner<Scalar> for CudaOuter {
             .next
             .iter()
             .zip(plans)
-            .map(|(&next, plan)| Scan::OuterTables {
+            .map(|(&next, plan)| Scan::Prepare {
                 plan,
                 next,
                 local,
-                weights: Arc::clone(&weights),
+                source: Source::Outer(Arc::clone(&weights)),
             });
         let _ = self.trace.spartan(requests).map_err(device_error)?;
         Ok(())

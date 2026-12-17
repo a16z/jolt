@@ -52,6 +52,60 @@ struct Selectors {
     unsigned len, width, mode;
     F r;
 
+    __device__ bool grouped() const {
+        return (mode == lazy || mode == materialize) && chunks.instruction * chunks.bits == 128;
+    }
+
+    // Four aligned instruction digits fit wholly in a single limb for every
+    // supported partition of 128 bits. Read each strided lookup index just once.
+    __device__ void instruction_four(unsigned col, unsigned row, F (&group)[4]) const {
+        const unsigned shift = (chunks.instruction - col - 4) * chunks.bits;
+        const unsigned mask = (1u << chunks.bits) - 1;
+        const unsigned stride = chunks.columns() << chunks.bits;
+        const F *column = branches + (col << chunks.bits);
+        auto load = [&](unsigned t) {
+            const uint64_t limb = t < rows.live ? rows.lookup[2ull * t + (shift >> 6)] : 0;
+            return unsigned(limb >> (shift & 63));
+        };
+        auto add = [&](unsigned slot, unsigned digits) {
+#pragma unroll
+            for (unsigned i = 0; i < 4; ++i) {
+                const auto digit = (digits >> ((3 - i) * chunks.bits)) & mask;
+                group[i] = group[i] + column[slot * stride + (i << chunks.bits) + digit];
+            }
+        };
+        if (width >= 32 && width % 8 == 0 && len % 64 == 0 && blockDim.x <= 128) {
+            // A warp owns 32 pairs. Load eight adjacent slots per row,
+            // then transpose into lane order with a bank rotation per slot.
+            __shared__ unsigned tiles[4][8*32];
+            unsigned *tile = tiles[threadIdx.x / 32];
+            const unsigned lane = threadIdx.x % 32, slot = lane % 8;
+            const unsigned first = row - 2*lane;
+#pragma unroll 1
+            for (unsigned base = 0; base < width; base += 8) {
+#pragma unroll
+                for (unsigned j = 0; j < 32; j += 4) {
+                    const unsigned p = j + lane / 8;
+                    tile[slot*32 + (p + slot*4)%32] =
+                        load((first + 2*p)*width + base + slot);
+                }
+                __syncwarp();
+#pragma unroll
+                for (unsigned j = 0; j < 8; ++j)
+                    add(base + j, tile[j*32 + (lane + j*4)%32]);
+                __syncwarp();
+            }
+        } else {
+#pragma unroll 1
+            for (unsigned slot = 0; slot < width; ++slot)
+                add(slot, load(row * width + slot));
+        }
+        if (mode == materialize) {
+#pragma unroll
+            for (unsigned i = 0; i < 4; ++i) dst[uint64_t(col + i) * len + row] = group[i];
+        }
+    }
+
     __device__ F gather(unsigned col, unsigned row) const {
         const unsigned stride = chunks.columns() << chunks.bits;
         const unsigned start = row * width;

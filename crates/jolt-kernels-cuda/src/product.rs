@@ -16,7 +16,7 @@ use crate::prefix::MIN_CYCLES;
 use crate::resident::ResidentTrace;
 use crate::rounds::{combine, round_error, Factors, RoundPlan, RoundScratch, THREADS};
 use crate::slot::{device_error, Decline, Kernel, Plan, PlanContext};
-use crate::spartan::Scan;
+use crate::spartan::{dense_cycles, Scan, Source};
 use crate::uniskip::{Next, Paired};
 use crate::Scalar;
 
@@ -58,7 +58,7 @@ impl Paired for CudaProduct {
         // concurrent scratch, including both batches' folded columns.
         let rounds = RoundScratch::fields(log_t, cx.workers);
         let scratch = (width + high + partials + 10).max(rounds + cx.stage2_fold_fields());
-        cx.trace((3 * local + scratch) * size_of::<<Scalar as AbiType>::Device>())
+        cx.trace((3 * dense_cycles(local) + scratch) * size_of::<<Scalar as AbiType>::Device>())
     }
 
     fn begin(
@@ -140,11 +140,11 @@ impl ProductScanner<Scalar> for CudaProduct {
             .next
             .iter()
             .zip(plans)
-            .map(|(&next, plan)| Scan::ProductTables {
+            .map(|(&next, plan)| Scan::Prepare {
                 plan,
                 next,
                 local,
-                weights: Arc::clone(&weights),
+                source: Source::Product(Arc::clone(&weights)),
             });
         let _ = self.trace.spartan(requests).map_err(device_error)?;
         Ok(())

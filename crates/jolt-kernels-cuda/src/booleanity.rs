@@ -19,9 +19,11 @@ use jolt_verifier::stages::stage7::hamming_weight_claim_reduction::HammingWeight
 use jolt_witness::JoltWitnessPlane;
 
 use crate::abi::BooleanityKernels;
-use crate::hot::Hot;
+use crate::hot::{Hot, HotSource};
 use crate::lookup::Lookup;
-use crate::one_hot::{self, Kernels as OneHot, Layout, Shape, Tables, GATHER_PAIRS};
+use crate::one_hot::{
+    self, Kernels as OneHot, Layout, Shape, Tables, BOOLEANITY_BYTES, GATHER_PAIRS,
+};
 use crate::prefix::{dimension, MIN_CYCLES};
 use crate::resident::{ResidentTrace, Runtime};
 use crate::rounds::{
@@ -87,13 +89,10 @@ impl Histogram {
         let hist = Histogram::new(shape, local.min(physical))
             .ok_or(Decline::UnsupportedShape("one-hot chunk dimensions"))?;
         let fields = cycles / high + high / cx.workers + hist.buckets;
-        cx.trace_with(|i| {
-            let live = physical.saturating_sub(i * local).min(local);
-            Hot::bytes(live)
-                + Lookup::bytes_without_pc(live)
-                + fields * FIELD
-                + hist.slots() * size_of::<u64>()
-        })
+        cx.one_hot(
+            HotSource::Both,
+            fields * FIELD + hist.slots() * size_of::<u64>(),
+        )
     }
 
     fn slots(self) -> usize {
@@ -298,12 +297,17 @@ impl BooleanityKernels<Scalar> {
         let slots = dimension(hist.slots())?;
         // SAFETY: the columns and split equality table cover every physical
         // row. Histogram bounds the shifts and allocates all striped limbs.
+        // Eight passes cap the shared bins at 8 * THREADS contributions.
         unsafe {
             self.booleanity_clear
                 .launch(stream, grid(slots), slots, &mut sums)?;
             self.booleanity_scatter.launch(
                 stream,
-                grid(live),
+                grid(if live < 1 << 19 {
+                    live
+                } else {
+                    live.div_ceil(8)
+                }),
                 &lookup.bits,
                 &hot.pc,
                 &hot.ram,
@@ -352,15 +356,11 @@ impl DeviceKernel<Cycle> for BooleanityCycle {
         if local < MIN_CYCLES || 1usize << (dims.log_t / 2) < cx.workers {
             return Err(Decline::BelowMinimumSize);
         }
-        let layout = Shape::from(dims).plan(local)?;
+        let layout = Shape::from(dims).plan(local, 0, BOOLEANITY_BYTES)?;
         let fields = layout.fields()
             + layout.shape().columns()
             + RoundScratch::fields(dims.log_t, cx.workers);
-        let physical = cx.rows.physical_cycles();
-        cx.trace_with(|i| {
-            let live = physical.saturating_sub(i * local).min(local);
-            Hot::bytes(live) + Lookup::bytes_without_pc(live) + fields * FIELD
-        })
+        cx.one_hot(HotSource::Both, fields * FIELD)
     }
 
     fn prepare(
@@ -374,11 +374,11 @@ impl DeviceKernel<Cycle> for BooleanityCycle {
         let shape = Shape::from(inputs.relation.dimensions());
         let trace = ResidentTrace::acquire(runtime, session, plan)?;
         let local = trace.cycles / trace.workers();
-        let layout = shape
-            .plan(local)
-            .map_err(|_| KernelError::InvariantViolation {
+        let layout = shape.plan(local, 0, BOOLEANITY_BYTES).map_err(|_| {
+            KernelError::InvariantViolation {
                 reason: "unsupported booleanity cycle shape after admission",
-            })?;
+            }
+        })?;
         OptimizedBooleanityCycle::with_scanner(witness, inputs, |tables, gamma, eq| {
             let _ = trace.ensure_lookup().map_err(device_error)?;
             trace.ensure_hot(witness)?;

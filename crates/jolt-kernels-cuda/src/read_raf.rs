@@ -13,12 +13,14 @@ use jolt_poly::{GruenSplitEqPolynomial, TensorEqTable};
 use jolt_verifier::stages::stage5::InstructionReadRaf;
 use jolt_witness::JoltWitnessPlane;
 
-use crate::abi::ReadRafKernels;
+use crate::abi::{ReadRafKernels, READ_RAF_RUN};
+use crate::hot::HotSource;
 use crate::lookup::Lookup;
 use crate::prefix::dimension;
 use crate::resident::{ResidentTrace, Runtime};
 use crate::rounds::{
-    download, round_error, upload, Buffer, RoundPlan, RoundScratch, HOST_PAIRS, THREADS,
+    dense_rows, download, round_error, upload, BindPrefix, Buffer, RoundPlan, RoundScratch,
+    HOST_PAIRS, THREADS,
 };
 use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
@@ -33,6 +35,13 @@ const RAF: usize = 6;
 const DIGITS: usize = 16;
 const CHUNK: usize = READ_RAF_CHUNK;
 const _: () = assert!(CHUNK == 256 && Table::COUNT <= 64 && THREADS == 128);
+
+const WINDOW: usize = 1 << 24;
+const _: () = assert!(WINDOW <= 1 << 24);
+
+fn dense_limit(columns: usize) -> usize {
+    dense_rows(columns, 4 << 30)
+}
 
 pub(crate) struct ReadRaf;
 
@@ -94,16 +103,16 @@ impl DeviceKernel<Relation> for ReadRaf {
         }
         let eq = cycles / high + high / workers;
         let count = Layout::new(u64::MAX).count;
-        let physical = cx.rows.physical_cycles();
-        cx.trace_with(|i| {
-            let live = physical.saturating_sub(i * local).min(local);
+        cx.one_hot_with(HotSource::Lookup, |live| {
             let address = (eq.max(CHUNK * (DIGITS + 1)) + count * 3) * FIELD
-                + (2 * KEYS + 1 + 2 * live) * size_of::<u32>()
+                + (2 * KEYS + 1 + 2 * live.min(WINDOW)) * size_of::<u32>()
                 + 128 * size_of::<u64>();
+            let len = live.div_ceil(2).min(dense_limit(columns));
             let cycle = (RoundScratch::fields_for(log, workers, columns + 1)
-                + columns * (live.div_ceil(2) + live.div_ceil(4)))
+                + live.max(columns * len)
+                + columns * len.div_ceil(2))
                 * FIELD;
-            Lookup::bytes(live) + address + cycle
+            address + cycle
         })
     }
 
@@ -350,8 +359,17 @@ impl Bins {
     }
 
     #[expect(unsafe_code, reason = "typed histogram initialization")]
-    fn clear(&mut self, kernels: &Kernels, stream: Stream<'_>) -> Result<(), CudaError> {
-        let n = dimension(self.sums.len())?;
+    fn clear(
+        &mut self,
+        kernels: &Kernels,
+        stream: Stream<'_>,
+        reset_sums: bool,
+    ) -> Result<(), CudaError> {
+        let n = if reset_sums {
+            dimension(self.sums.len())?
+        } else {
+            0
+        };
         // SAFETY: one thread per slot in both disjoint arrays.
         unsafe {
             kernels.read_clear.launch(
@@ -435,18 +453,19 @@ impl Address {
             .collect::<Vec<_>>();
         let mut weights = Buffer::alloc(stream, values.len().max(CHUNK * (DIGITS + 1)))?;
         weights.copy_in(stream, 0, &values)?;
+        let len = live.div_ceil(2).min(dense_limit(columns));
         Ok(Self {
             bins: Box::new(Bins::new(stream, layout.count)?),
-            rank: DeviceBuffer::alloc(stream, live)?,
-            order: DeviceBuffer::alloc(stream, live)?,
+            rank: DeviceBuffer::alloc(stream, live.min(WINDOW))?,
+            order: DeviceBuffer::alloc(stream, live.min(WINDOW))?,
             jobs: DeviceBuffer::alloc(stream, KEYS + 1)?,
             layout: words,
             weights,
             // Later stage 5 slots admit against free memory. Hold the cycle
             // buffers now and use the larger one for address prefix weights.
             columns,
-            data: Buffer::alloc(stream, columns * live.div_ceil(2))?,
-            spare: Buffer::alloc(stream, columns * live.div_ceil(4))?,
+            data: Buffer::alloc(stream, live.max(columns * len))?,
+            spare: Buffer::alloc(stream, columns * len.div_ceil(2))?,
             scratch: RoundScratch::with_terms(stream, plan, pairs, live.div_ceil(2), columns + 1)?,
             log_width: eq.log_width,
             shift: 120,
@@ -468,62 +487,68 @@ impl Address {
             return Ok(vec![Scalar::zero(); self.bins.out.len()]);
         }
         if n as usize > self.data.len()
-            || lookup.len() != self.rank.len()
+            || lookup.len().min(WINDOW) != self.rank.len()
             || lookup.bits.len() != 2 * lookup.len()
         {
             return Err(invalid());
         }
-        let grid = Grid::new(n.div_ceil(THREADS), THREADS);
         let shift = dimension(self.shift)?;
-        self.bins.clear(kernels, stream)?;
-        // SAFETY: ranks are unique within each byte-pair bucket. Scanning
-        // counts partitions the n slots. Rounding each nonempty bucket up to
-        // 512 rows adds at most one job per key. Layout covers all live tables.
-        unsafe {
-            kernels.read_count.launch(
-                stream,
-                grid,
-                &lookup.bits,
-                &lookup.flags,
-                n,
-                shift,
-                &self.weights,
-                self.log_width,
-                &mut self.data,
-                &mut self.rank,
-                &mut self.bins.hist,
-            )?;
-            kernels.read_offsets.launch(
-                stream,
-                Grid::new(1, 256),
-                &mut self.bins.hist,
-                &mut self.jobs,
-            )?;
-            kernels.read_sort.launch(
-                stream,
-                grid,
-                &lookup.bits,
-                &lookup.flags,
-                n,
-                shift,
-                &self.bins.hist,
-                &self.rank,
-                &mut self.order,
-            )?;
-            kernels.read_bins.launch(
-                stream,
-                Grid::new(n.div_ceil(512) + KEYS as u32, THREADS),
-                &lookup.bits,
-                n,
-                shift,
-                u32::from(CANONICAL_INSTRUCTION_ADDRESS),
-                &self.bins.hist,
-                &self.jobs,
-                &self.order,
-                &self.data,
-                &self.layout,
-                &mut self.bins.sums,
-            )?;
+        let keys = 2 * (lookup.present.count_ones() + 1) * CHUNK as u32;
+        for start in (0..lookup.len()).step_by(WINDOW) {
+            let n = dimension((lookup.len() - start).min(WINDOW))?;
+            let grid = Grid::new(n.div_ceil(THREADS), THREADS);
+            let base = dimension(start)?;
+            self.bins.clear(kernels, stream, start == 0)?;
+            // SAFETY: ranks are unique within each byte-pair bucket. Scanning
+            // counts partitions the n slots. Each present table (or no
+            // table), RAF flag and digit has at most one partial job.
+            // Both vector loads use the base of a CUDA allocation.
+            unsafe {
+                kernels.read_count.launch(
+                    stream,
+                    grid,
+                    &lookup.bits,
+                    &lookup.flags,
+                    base,
+                    n,
+                    shift,
+                    &self.weights,
+                    self.log_width,
+                    &mut self.data,
+                    &mut self.rank,
+                    &mut self.bins.hist,
+                )?;
+                kernels.read_offsets.launch(
+                    stream,
+                    Grid::new(1, 1024),
+                    &mut self.bins.hist,
+                    &mut self.jobs,
+                )?;
+                kernels.read_sort.launch(
+                    stream,
+                    grid,
+                    &lookup.flags,
+                    base,
+                    n,
+                    &self.bins.hist,
+                    &self.rank,
+                    &mut self.order,
+                )?;
+                kernels.read_bins.launch(
+                    stream,
+                    Grid::new((n.div_ceil(READ_RAF_RUN) + keys).min(n), THREADS),
+                    &lookup.bits,
+                    n,
+                    shift,
+                    u32::from(CANONICAL_INSTRUCTION_ADDRESS),
+                    &self.bins.hist,
+                    &self.jobs,
+                    &self.order,
+                    &self.data,
+                    &self.layout,
+                    &mut self.bins.sums,
+                )?;
+            }
         }
         self.bins.finish(kernels, stream)
     }
@@ -532,7 +557,7 @@ impl Address {
 struct Cycle {
     columns: usize,
     live: usize,
-    dense: bool,
+    prefix: Option<BindPrefix>,
     tables: Buffer,
     tail: Arc<[Scalar]>,
     data: Buffer,
@@ -560,16 +585,23 @@ impl Cycle {
         } else {
             previous
         };
-        if live > 2 * pairs || (self.dense && bind.is_none()) {
+        let dense = self.prefix.is_none();
+        if live > 2 * pairs || (dense && bind.is_none()) {
             return Err(invalid());
         }
-        if self.dense {
+        if dense {
             std::mem::swap(&mut self.data, &mut self.spare);
         }
+        let width = match (self.prefix.as_mut(), bind) {
+            (Some(prefix), Some(r)) => prefix.advance(stream, &mut self.spare, r)?,
+            (None, Some(_)) => 2,
+            (_, None) => 1,
+        };
+        let store = bind.is_some() && live <= dense_limit(self.columns);
         let blocks = dimension(live.div_ceil(2))?.div_ceil(THREADS).max(1);
-        // SAFETY: first read uses resident lookup rows. Each bind halves
-        // the previous prefix, writing ceil(previous/2) rows to the other
-        // buffer. Both the checked eq level and scratch cover these pairs.
+        // SAFETY: spare holds either width prefix weights or the previous
+        // dense table. Store starts only once all live rows fit in data.
+        // Both the checked eq level and scratch cover these pairs.
         unsafe {
             kernels.read_cycle.launch(
                 stream,
@@ -578,10 +610,11 @@ impl Cycle {
                 &lookup.flags,
                 &self.tables,
                 &self.spare,
-                dimension(previous)?,
+                dimension(if dense { previous } else { lookup.len() })?,
                 dimension(self.columns)?,
-                u32::from(self.dense),
-                u32::from(bind.is_some()),
+                u32::from(dense),
+                width,
+                u32::from(store),
                 bind.unwrap_or_default(),
                 &mut self.data,
                 &self.scratch.weights,
@@ -592,9 +625,11 @@ impl Cycle {
             )?;
         }
         self.live = live;
-        self.dense = bind.is_some();
+        if store {
+            self.prefix = None;
+        }
         if pairs <= HOST_PAIRS {
-            if !self.dense {
+            if !store {
                 return Err(invalid());
             }
             let mut values = download(stream, &self.data, self.columns * live)?;
@@ -683,7 +718,7 @@ impl ReadRafWorker {
                 let mut cycle = Cycle {
                     live: lookup.len(),
                     columns: scan.columns,
-                    dense: false,
+                    prefix: Some(BindPrefix::default()),
                     tail,
                     tables: scan.weights,
                     data: scan.data,
@@ -717,13 +752,13 @@ impl ReadRafWorker {
                 }
                 let weights = upload(stream, &eq.values)?;
                 let mut bins = Bins::new(stream, Table::COUNT + 1)?;
-                bins.clear(kernels, stream)?;
+                bins.clear(kernels, stream, true)?;
                 // SAFETY: Lookup constructs bytes from validated table
                 // indices. The extra output is the high-bit mass.
                 unsafe {
                     kernels.read_flags.launch(
                         stream,
-                        Grid::new(n.div_ceil(THREADS), THREADS),
+                        Grid::new(n.div_ceil(THREADS).min(8192), THREADS),
                         &lookup.flags,
                         n,
                         &weights,

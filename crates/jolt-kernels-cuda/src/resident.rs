@@ -162,6 +162,7 @@ pub(crate) enum Reply {
     Tables(u64),
     Scalars(Vec<Scalar>),
     RamRow(ShardRow),
+    RamCount(usize),
     InvalidRamAddress,
     InvalidHotRow,
 }
@@ -431,6 +432,9 @@ impl Runtime {
 pub(crate) struct ResidentTrace {
     pub cycles: usize,
     trace_bytes: OnceLock<usize>,
+    ram_counts: OnceLock<Vec<usize>>,
+    pub lookup: OnceLock<u64>,
+    pub hot: OnceLock<()>,
     id: u64,
     #[cfg_attr(feature = "allocative", allocative(skip))]
     runtime: Arc<Runtime>,
@@ -445,16 +449,15 @@ impl ResidentTrace {
         plan: Plan,
     ) -> Result<Arc<Self>, KernelError<Scalar>> {
         let trace = if let Some(trace) = session.state::<Arc<Self>>() {
-            if !Arc::ptr_eq(runtime, &trace.runtime) || trace.cycles != plan.rows.cycles() {
-                return Err(KernelError::InvariantViolation {
-                    reason: "resident trace belongs to another gang or domain",
-                });
-            }
+            trace.check_domain(runtime, plan.rows.cycles())?;
             Arc::clone(trace)
         } else {
             let trace = Arc::new(Self {
                 cycles: plan.rows.cycles(),
                 trace_bytes: OnceLock::new(),
+                ram_counts: OnceLock::new(),
+                lookup: OnceLock::new(),
+                hot: OnceLock::new(),
                 id: runtime.next_id.fetch_add(1, Ordering::Relaxed),
                 runtime: Arc::clone(runtime),
                 transfers: Mutex::default(),
@@ -569,11 +572,16 @@ impl ResidentTrace {
                 }
             }
         }
+        let _ = self.hot.set(());
         Ok(())
     }
 
     pub fn ensure_lookup(&self) -> Result<u64, CudaError> {
-        self.dispatch((0..self.workers()).map(|_| Request::Lookup))?
+        if let Some(&tables) = self.lookup.get() {
+            return Ok(tables);
+        }
+        let tables = self
+            .dispatch((0..self.workers()).map(|_| Request::Lookup))?
             .into_iter()
             .try_fold(0, |mask, reply| match reply {
                 Reply::Tables(tables) => Ok(mask | tables),
@@ -581,7 +589,9 @@ impl ResidentTrace {
                     operation: "instruction lookup tables",
                     violation: Violation::MissingAllocation,
                 }),
-            })
+            })?;
+        let _ = self.lookup.set(tables);
+        Ok(tables)
     }
 
     pub fn bytecode_cycle(
@@ -657,6 +667,38 @@ impl ResidentTrace {
             .collect()
     }
 
+    pub(crate) fn check_domain(
+        &self,
+        runtime: &Runtime,
+        cycles: usize,
+    ) -> Result<(), KernelError<Scalar>> {
+        if !std::ptr::eq(runtime, self.runtime.as_ref()) || self.cycles != cycles {
+            return Err(KernelError::InvariantViolation {
+                reason: "resident trace belongs to another gang or domain",
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn count_ram(&self) -> Result<&[usize], CudaError> {
+        let missing = || CudaError::Contract {
+            operation: "RAM access counts",
+            violation: Violation::MissingAllocation,
+        };
+        if self.ram_counts.get().is_none() {
+            let counts = self
+                .dispatch((0..self.workers()).map(|_| Request::Ram(RamRequest::Count)))?
+                .into_iter()
+                .map(|reply| match reply {
+                    Reply::RamCount(count) => Ok(count),
+                    _ => Err(missing()),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let _ = self.ram_counts.set(counts);
+        }
+        self.ram_counts.get().map(Vec::as_slice).ok_or_else(missing)
+    }
+
     pub fn start_ram(
         &self,
         scans: impl Iterator<Item = RamRequest>,
@@ -699,6 +741,7 @@ impl ResidentTrace {
                 Reply::RamRow(row) => Ok(row),
                 Reply::Scalars(_)
                 | Reply::Reg(_)
+                | Reply::RamCount(_)
                 | Reply::Tables(_)
                 | Reply::InvalidRamAddress
                 | Reply::InvalidHotRow => Err(CudaError::Contract {
@@ -726,6 +769,7 @@ impl ResidentTrace {
                 Reply::Scalars(values) => Ok(values),
                 Reply::RamRow(_)
                 | Reply::Reg(_)
+                | Reply::RamCount(_)
                 | Reply::Tables(_)
                 | Reply::InvalidRamAddress
                 | Reply::InvalidHotRow => Err(CudaError::Contract {

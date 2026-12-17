@@ -20,29 +20,47 @@ __device__ bool protected_word(unsigned word, const uint64_t *intervals, unsigne
     return false;
 }
 
+__device__ void count(const uint8_t *bytes, unsigned live, unsigned *total) {
+    const unsigned i = thread();
+    const auto *rows = reinterpret_cast<const jolt::TraceRow *>(bytes);
+    const unsigned mask = __ballot_sync(0xffffffffu, i < live && rows[i].ram_address() != 0);
+    if (!(i % 32) && mask) atomicAdd(total, __popc(mask));
+}
+
 template<class F>
 __device__ void trace(const uint8_t *bytes, uint64_t live, uint64_t lowest, unsigned words,
-                      unsigned cycles, RamCell *keys, F *values, F *inc, unsigned *counts,
+                      unsigned capacity, RamCell *keys, F *values, unsigned *counts,
                       uint32_t *mapped) {
     const unsigned i = thread();
-    if (i >= cycles) return;
-    if (i >= live) {
-        inc[i] = F{};
-        return;
-    }
+    if (i >= live) return;
     const auto &row = reinterpret_cast<const jolt::TraceRow *>(bytes)[i];
     const auto address = jolt::ram_word(row, lowest, words);
     mapped[i] = address.packed();
-    const uint64_t before = row.ram_read_value(), after = row.ram_write_value();
-    // Even a store outside the remapped image contributes to RamInc.
-    inc[i] = row.store() ? F::from_u64(after) - F::from_u64(before) : F{};
     if (address.invalid) atomicExch(counts+1, 1u);
     if (address.mapped) {
         const unsigned j = atomicAdd(counts, 1u);
-        keys[j] = {i, address.word, before, after};
+        if (j >= capacity) return;
+        const uint64_t before = row.ram_read_value();
+        keys[j] = {i, address.word, before, row.ram_write_value()};
         values[2*j] = F::from_u64(before);
         values[2*j+1] = F::from_u64(1);
     }
+}
+
+// A store outside the remapped image contributes to RamInc too.
+template<class F>
+__device__ F increment(const uint8_t *bytes, unsigned live, unsigned width,
+                       const F *weights, unsigned row) {
+    if (!width) return weights[row];
+    const auto *rows = reinterpret_cast<const jolt::TraceRow *>(bytes);
+    F value{};
+    for (unsigned j = 0; j < width; ++j) {
+        const unsigned t = row*width + j;
+        if (t >= live || !rows[t].store()) continue;
+        F change = F::from_u64(rows[t].ram_write_value()) - F::from_u64(rows[t].ram_read_value());
+        value = value + change * weights[j];
+    }
+    return value;
 }
 
 // Unique (row, word) keys imply at most two entries per (row/2, word).
@@ -103,7 +121,8 @@ struct Pair {
 };
 
 template<class F>
-__device__ void samples(unsigned n, const RamCell *keys, const F *values, const F *inc,
+__device__ void samples(const uint8_t *bytes, unsigned live, unsigned width,
+                        unsigned n, const RamCell *keys, const F *values, const F *inc,
                         const unsigned *links, const uint64_t *intervals, unsigned ranges,
                         F gamma, jolt::RoundEq<F> eq, unsigned need_one, F *partials) {
     const unsigned i = thread();
@@ -112,7 +131,8 @@ __device__ void samples(unsigned n, const RamCell *keys, const F *values, const 
         const Pair<F> p(i, keys, values, links[i]);
         const unsigned row = p.key.row;
         const F weight = eq(row);
-        const F a = inc[2*row], b = inc[2*row+1];
+        const F a = increment(bytes, live, width, inc, 2*row);
+        const F b = increment(bytes, live, width, inc, 2*row+1);
         const F g2 = gamma * gamma;
         const F beta = protected_word(p.key.word, intervals, ranges) ? gamma + g2 : gamma;
         const F count = g2 * gamma;
@@ -200,22 +220,32 @@ __device__ void address(unsigned len, const F *src, unsigned bind, F r, F gamma,
 extern "C" __global__ void rw_clear__##suffix(unsigned n, unsigned *dst) {                \
     if (thread() < n) dst[thread()] = 0;                                                 \
 }                                                                                        \
+extern "C" __global__ void rw_count__##suffix(                                          \
+    const uint8_t *rows, unsigned live, unsigned *total) {                              \
+    count(rows, live, total);                                                           \
+}                                                                                        \
 extern "C" __global__ void rw_trace__##suffix(                                           \
     const uint8_t *rows, uint64_t live, uint64_t lowest, unsigned words,                \
-    unsigned cycles, RamCell *keys, F *values, F *inc, unsigned *counts,                \
-    uint32_t *mapped) {                                                                 \
-    trace(rows, live, lowest, words, cycles, keys, values, inc, counts, mapped);         \
+    unsigned capacity, RamCell *keys, F *values, unsigned *counts, uint32_t *mapped) {   \
+    trace(rows, live, lowest, words, capacity, keys, values, counts, mapped);            \
+}                                                                                        \
+extern "C" __global__ void rw_increments__##suffix(                                      \
+    const uint8_t *rows, unsigned live, unsigned width, const F *weights,               \
+    unsigned n, F *dst) {                                                               \
+    const unsigned i = thread();                                                        \
+    if (i < n) dst[i] = increment(rows, live, width, weights, i);                       \
 }                                                                                        \
 extern "C" __global__ void rw_index__##suffix(                                           \
     unsigned n, const RamCell *keys, unsigned *links) {                                  \
     index_pairs(n, keys, links);                                                         \
 }                                                                                        \
 extern "C" __global__ void rw_samples__##suffix(                                         \
+    const uint8_t *rows, unsigned live, unsigned width,                                 \
     unsigned n, const RamCell *keys, const F *values, const F *inc,                     \
     const unsigned *links, const uint64_t *intervals, unsigned ranges, F gamma,         \
     const F *eq, unsigned log_width, unsigned inner, unsigned outer,                    \
     unsigned need_one, F *partials) {                                                    \
-    samples(n, keys, values, inc, links, intervals, ranges, gamma,                       \
+    samples(rows, live, width, n, keys, values, inc, links, intervals, ranges, gamma,    \
             jolt::RoundEq<F>{eq+inner, eq+outer, log_width}, need_one, partials);         \
 }                                                                                        \
 extern "C" __global__ void rw_bind__##suffix(                                            \

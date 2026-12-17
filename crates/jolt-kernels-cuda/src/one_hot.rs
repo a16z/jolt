@@ -4,13 +4,20 @@ use jolt_kernels::__device::LazyBind;
 
 use crate::abi::{OneHotKernels, SelectorMode};
 use crate::prefix::dimension;
-use crate::rounds::{self, Buffer, THREADS};
+use crate::rounds::{self, dense_rows, Buffer, THREADS};
 use crate::slot::Decline;
 use crate::Scalar;
 
 pub(crate) type Kernels = OneHotKernels<Scalar>;
 pub(crate) const GATHER_PAIRS: usize = 32;
 const GATHER_ROWS: usize = 2 * GATHER_PAIRS;
+
+// All four dense selector sets can be live together. Allocate the largest
+// share to Booleanity, which covers the other three members' columns.
+pub(crate) const BOOLEANITY_BYTES: usize = 2048 << 20;
+pub(crate) const BYTECODE_BYTES: usize = 1536 << 20;
+pub(crate) const INSTRUCTION_BYTES: usize = 1536 << 20;
+pub(crate) const RAM_BYTES: usize = 1024 << 20;
 
 #[expect(unsafe_code, reason = "typed kernel module")]
 pub(crate) fn load(context: &Context) -> Result<Kernels, CudaError> {
@@ -41,13 +48,14 @@ impl Shape {
             && self.columns() != 0
     }
 
-    pub fn plan(self, local: usize) -> Result<Layout, Decline> {
+    pub fn plan(self, local: usize, extra: usize, budget: usize) -> Result<Layout, Decline> {
         if !self.valid() || !local.is_power_of_two() || local > u32::MAX as usize {
             return Err(Decline::UnsupportedShape("one-hot selector dimensions"));
         }
         if local <= GATHER_ROWS {
             return Err(Decline::BelowMinimumSize);
         }
+        let max_rows = dense_rows(self.columns() + extra, budget);
         let mut width = 1;
         let rows = loop {
             let rows = local / (2 * width);
@@ -56,10 +64,14 @@ impl Shape {
                 break rows;
             }
             width *= 2;
-            if bind == LazyBind::DoubleThenMaterialize || rows == GATHER_ROWS {
+            if (bind == LazyBind::DoubleThenMaterialize && rows <= max_rows) || rows == GATHER_ROWS
+            {
                 break rows;
             }
         };
+        if rows > max_rows {
+            return Err(Decline::UnsupportedShape("one-hot dense table budget"));
+        }
         Ok(Layout {
             shape: self,
             local,
@@ -90,8 +102,12 @@ impl Layout {
         self.shape.columns() << self.shape.bits
     }
 
+    pub fn dense_fields(self) -> usize {
+        (self.rows + self.rows / 2) * self.shape.columns()
+    }
+
     pub fn fields(self) -> usize {
-        self.base() * self.width + (self.rows + self.rows / 2) * self.shape.columns()
+        self.base() * self.width + self.dense_fields()
     }
 }
 

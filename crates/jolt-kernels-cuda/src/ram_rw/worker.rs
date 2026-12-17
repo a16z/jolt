@@ -1,17 +1,17 @@
 use std::collections::HashMap;
 
 use bytemuck::Zeroable;
-use jolt_cuda::{Context, CudaError, DeviceBuffer, Grid, Lane, Module, Stream, Violation};
+use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Module, Stream, Violation};
 use jolt_field::Zero;
 use jolt_kernels::__device::RamAddressBind;
 use jolt_riscv::JoltTraceRow;
 
-use super::{Params, RamRequest, ShardRow, Source};
+use super::{increment_capacity, Params, RamRequest, ShardRow, Source, INC_WINDOW};
 use crate::abi::{RamCell, RamRwKernels};
 use crate::prefix::dimension;
 use crate::ram::RamFinal;
 use crate::resident::Reply;
-use crate::rounds::{download, upload, Buffer, RoundPlan, RoundScratch, THREADS};
+use crate::rounds::{download, upload, BindPrefix, Buffer, RoundPlan, RoundScratch, THREADS};
 use crate::Scalar;
 
 const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ram_rw.fatbin"));
@@ -19,6 +19,7 @@ type Kernels = RamRwKernels<Scalar>;
 
 pub(crate) struct RamWorker {
     kernels: Kernels,
+    counter: DeviceBuffer<u32>,
     states: HashMap<u64, Phase>,
     // Retain the physical map across the shard gather and dense address
     // rounds for stage 5. Only the initial trace launch writes it.
@@ -47,6 +48,7 @@ struct Sparse {
     spare: Cells,
     count: usize,
     rows: usize,
+    low: Option<BindPrefix>,
     links: DeviceBuffer<u32>,
     indexed: bool,
     counts: DeviceBuffer<u32>,
@@ -90,6 +92,7 @@ impl RamWorker {
         let kernels = unsafe { Module::load(context, IMAGE)? };
         Ok(Self {
             kernels,
+            counter: DeviceBuffer::alloc(context.stream(Lane::Compute), 1)?,
             states: HashMap::new(),
             mapped: HashMap::new(),
         })
@@ -152,6 +155,29 @@ impl RamWorker {
     ) -> Result<Reply, CudaError> {
         let stream = context.stream(Lane::Compute);
         match request {
+            RamRequest::Count => {
+                let live = rows.len() / size_of::<JoltTraceRow>();
+                self.kernels.clear(stream, &mut self.counter, 1)?;
+                #[expect(unsafe_code, reason = "typed count of resident rows")]
+                // SAFETY: rw_count visits each physical row once and atomically
+                // accumulates at most live into one initialized word.
+                unsafe {
+                    self.kernels.rw_count.launch(
+                        stream,
+                        grid(live)?,
+                        rows,
+                        dimension(live)?,
+                        &mut self.counter,
+                    )?;
+                }
+                let mut count = [0];
+                self.counter.copy_out(stream, 0, &mut count)?;
+                let n = count[0] as usize;
+                if n > live {
+                    return Err(size_error(n, live));
+                }
+                Ok(Reply::RamCount(n))
+            }
             RamRequest::Start {
                 params,
                 plan,
@@ -177,7 +203,7 @@ impl RamWorker {
                     return Err(missing());
                 };
                 sparse
-                    .sample(&self.kernels, stream, bind, need_one)
+                    .sample(&self.kernels, stream, rows, bind, need_one)
                     .map(Reply::Scalars)
             }
             RamRequest::Address(bind) => {
@@ -323,9 +349,10 @@ impl Sparse {
         let mut counts = DeviceBuffer::alloc(stream, 2)?;
         let mut intervals = DeviceBuffer::alloc(stream, params.intervals.len())?;
         intervals.copy_in(stream, 0, &params.intervals)?;
-        let (cells, count, loaded) = match source {
+        let (cells, rows, count, loaded) = match source {
             Source::Trace {
                 lowest,
+                capacity,
                 cycles,
                 image,
             } => {
@@ -333,29 +360,30 @@ impl Sparse {
                 if live > cycles {
                     return Err(size_error(live, cycles));
                 }
-                let mut cells = Cells::new(stream, live, cycles)?;
+                if capacity > live {
+                    return Err(size_error(capacity, live));
+                }
+                let mut cells = Cells::new(stream, capacity, increment_capacity(cycles))?;
                 let mut entries = DeviceBuffer::alloc(stream, live)?;
                 kernels.clear(stream, &mut counts, 2)?;
-                // SAFETY: each live row writes its map entry and emits at
-                // most one cell. Padding only writes its own increment.
-                // Admission caps the RAM domain at 30 bits.
+                // SAFETY: mapped addresses are nonzero. The launch also
+                // checks capacity before writing either cell array.
                 unsafe {
                     kernels.rw_trace.launch(
                         stream,
-                        grid(cycles)?,
+                        grid(live)?,
                         trace,
                         live as u64,
                         lowest,
                         dimension(params.words)?,
-                        dimension(cycles)?,
+                        dimension(capacity)?,
                         &mut cells.keys,
                         &mut cells.values,
-                        &mut cells.inc,
                         &mut counts,
                         &mut entries,
                     )?;
                 }
-                let Some(count) = Self::read_count(stream, &counts, live)? else {
+                let Some(count) = Self::read_count(stream, &counts, capacity)? else {
                     return Ok(None);
                 };
                 let map = Mapped {
@@ -363,18 +391,21 @@ impl Sparse {
                     words: params.words,
                     entries,
                 };
-                (cells, count, Some((map, image)))
+                (cells, cycles, count, Some((map, image)))
             }
             Source::Shards(shards) => {
                 let (cells, count) = Cells::join(stream, shards, params.words)?;
-                (cells, count, None)
+                let rows = cells.inc.len();
+                (cells, rows, count, None)
             }
         };
-        let rows = cells.inc.len();
+        let low = loaded.as_ref().map(|_| BindPrefix::default());
+        let spare = Cells::new(stream, count, cells.inc.len())?;
         Ok(Some((
             Self {
                 cells,
-                spare: Cells::new(stream, count, rows / 2)?,
+                spare,
+                low,
                 count,
                 rows,
                 links: DeviceBuffer::alloc(stream, 3 * count)?,
@@ -408,22 +439,31 @@ impl Sparse {
             return Err(missing());
         }
         let pairs = self.rows / 2;
-        if pairs == 0 || pairs > self.spare.inc.len() {
-            return Err(size_error(pairs, self.spare.inc.len()));
+        if pairs == 0 {
+            return Err(missing());
         }
+        let increments = if let Some(low) = &mut self.low {
+            low.bind(r);
+            0
+        } else {
+            if pairs > self.spare.inc.len() || self.rows > self.cells.inc.len() {
+                return Err(size_error(pairs, self.spare.inc.len()));
+            }
+            pairs
+        };
         kernels.clear(stream, &mut self.counts, 2)?;
         // SAFETY: each linked group emits one cell, so support cannot grow.
         // Both buffers fit the original count, and inc halves at each bind.
         unsafe {
             kernels.rw_bind.launch(
                 stream,
-                grid(self.count.max(pairs))?,
+                grid(self.count.max(increments))?,
                 dimension(self.count)?,
                 &self.cells.keys,
                 &self.cells.values,
                 &self.cells.inc,
                 &self.links,
-                dimension(pairs)?,
+                dimension(increments)?,
                 r,
                 &mut self.spare.keys,
                 &mut self.spare.values,
@@ -437,11 +477,58 @@ impl Sparse {
         Ok(())
     }
 
+    // Only the sparse pairs need increments during the first binds. The
+    // two increment buffers hold low weights until the folded column fits.
+    #[expect(unsafe_code, reason = "checked RAM increment materialization")]
+    fn prepare_increments(
+        &mut self,
+        kernels: &Kernels,
+        stream: Stream<'_>,
+        trace: &DeviceBuffer<u8>,
+        live: u32,
+    ) -> Result<u32, CudaError> {
+        let Some(low) = self.low.as_ref() else {
+            return Ok(0);
+        };
+        let low = low.weights();
+        let bits = low
+            .iter()
+            .copied()
+            .map(AbiType::to_device)
+            .collect::<Vec<_>>();
+        let width = dimension(low.len())?;
+        if low.len() < INC_WINDOW && self.rows > 2 {
+            self.cells.inc.copy_in(stream, 0, &bits)?;
+            return Ok(width);
+        }
+        if self.rows > self.cells.inc.len() {
+            return Err(size_error(self.rows, self.cells.inc.len()));
+        }
+        self.spare.inc.copy_in(stream, 0, &bits)?;
+        // SAFETY: width weights are in spare. Each row covers one disjoint
+        // window, clipped to live; the destination has at least rows fields.
+        unsafe {
+            kernels.rw_increments.launch(
+                stream,
+                grid(self.rows)?,
+                trace,
+                live,
+                width,
+                &self.spare.inc,
+                dimension(self.rows)?,
+                &mut self.cells.inc,
+            )?;
+        }
+        self.low = None;
+        Ok(0)
+    }
+
     #[expect(unsafe_code, reason = "typed sparse pair and sum launches")]
     fn sample(
         &mut self,
         kernels: &Kernels,
         stream: Stream<'_>,
+        trace: &DeviceBuffer<u8>,
         bind: Option<Scalar>,
         need_one: bool,
     ) -> Result<Vec<Scalar>, CudaError> {
@@ -449,6 +536,8 @@ impl Sparse {
             self.bind(kernels, stream, r)?;
         }
         let eq = self.scratch.next(self.rows / 2, bind.is_some())?;
+        let live = dimension(trace.len() / size_of::<JoltTraceRow>())?;
+        let width = self.prepare_increments(kernels, stream, trace, live)?;
         let n = dimension(self.count)?;
         let blocks = n.max(1).div_ceil(THREADS);
         let grid = Grid::new(blocks, THREADS);
@@ -464,6 +553,9 @@ impl Sparse {
             kernels.rw_samples.launch(
                 stream,
                 grid,
+                trace,
+                live,
+                width,
                 n,
                 &self.cells.keys,
                 &self.cells.values,

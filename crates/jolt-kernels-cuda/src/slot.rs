@@ -63,6 +63,8 @@ pub(crate) struct PlanContext {
     pub workers: usize,
     pub rows: RandomAccessRows,
     pub resident: bool,
+    pub lookup: bool,
+    pub hot: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -146,12 +148,13 @@ impl CudaConfig {
             .random_access()
             .ok_or(Decline::UnsupportedShape("no shared trace rows"))
             .and_then(|rows| {
+                let trace = session.state::<Arc<ResidentTrace>>();
                 plan(PlanContext {
                     workers,
                     rows,
-                    resident: session
-                        .state::<Arc<ResidentTrace>>()
-                        .is_some_and(|trace| trace.uploaded()),
+                    resident: trace.is_some_and(|trace| trace.uploaded()),
+                    lookup: trace.is_some_and(|trace| trace.lookup.get().is_some()),
+                    hot: trace.is_some_and(|trace| trace.hot.get().is_some()),
                 })
             });
         let decision = match plan {
@@ -216,6 +219,23 @@ pub(crate) type Kernel<R> =
     Result<Box<dyn SumcheckKernel<Scalar, Relation = R>>, KernelError<Scalar>>;
 
 pub(crate) trait DeviceKernel<R: ConcreteSumcheck<Scalar>> {
+    fn admit(
+        &self,
+        config: &CudaConfig,
+        runtime: &Runtime,
+        session: &ProofSession,
+        witness: &dyn JoltWitnessPlane<Scalar>,
+        inputs: &ProverInputs<'_, Scalar, R>,
+    ) -> Result<TracePlan, KernelError<Scalar>> {
+        let decline = self.preflight(witness)?;
+        config.admit_trace(runtime, session, witness, |cx| {
+            if let Some(decline) = decline {
+                return Err(decline);
+            }
+            self.plan(cx, inputs)
+        })
+    }
+
     fn preflight(
         &self,
         _witness: &dyn JoltWitnessPlane<Scalar>,
@@ -250,15 +270,10 @@ impl<K: DeviceKernel<R>, R: ConcreteSumcheck<Scalar>> PrepareKernel<Scalar, R>
         witness: &dyn JoltWitnessPlane<Scalar>,
         inputs: ProverInputs<'_, Scalar, R>,
     ) -> Kernel<R> {
-        let decline = self.device.preflight(witness)?;
         match self
-            .config
-            .admit_trace(&self.runtime, session, witness, |cx| {
-                if let Some(decline) = decline {
-                    return Err(decline);
-                }
-                self.device.plan(cx, &inputs)
-            })? {
+            .device
+            .admit(&self.config, &self.runtime, session, witness, &inputs)?
+        {
             TracePlan::Admitted(plan) => {
                 self.device
                     .prepare(&self.runtime, plan, session, witness, inputs)

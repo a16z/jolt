@@ -30,9 +30,9 @@ use crate::{CudaBackend, CudaConfig, Policy, Scalar};
     clippy::indexing_slicing,
     reason = "fixture indices are in the 128-register domain"
 )]
-fn register_rows() -> Vec<JoltTraceRow> {
+fn register_rows(len: usize) -> Vec<JoltTraceRow> {
     let mut state = [0; 128];
-    (0..307)
+    (0..len)
         .map(|t| {
             #[cfg(feature = "field-inline")]
             if t == 13 {
@@ -54,7 +54,7 @@ fn register_rows() -> Vec<JoltTraceRow> {
                 return JoltTraceRow::default();
             }
             let dst = if t % 3 == 1 { 127 } else { t % 11 };
-            // Four workers get different packed widths and an empty shard.
+            // Four workers get a partial shard and an empty shard.
             let first = if t >= 128 {
                 t % 128
             } else if t % 2 == 1 {
@@ -117,45 +117,44 @@ fn invalid_destination(log_t: usize) -> TraceBackend {
 
 #[test]
 fn register_window_binds_and_operand_openings_match_reference() {
-    let log_t = 9;
-    let witness = trace_backend(log_t, register_rows(), Default::default());
-    let relation = RegistersReadWriteChecking::new(ReadWriteDimensions::new(
-        log_t,
-        REGISTER_ADDRESS_BITS,
-        log_t,
-        REGISTER_ADDRESS_BITS,
-    ));
-    let point: Vec<_> = (0..log_t)
-        .rev()
-        .map(|i| Scalar::from_u64(i as u64 * 71))
-        .collect();
-    let evaluate = |id| {
-        let table =
-            JoltWitnessOracle::<Scalar>::oracle_table(&witness, JoltPolynomialId::Virtual(id))
-                .unwrap();
-        Polynomial::new(table).evaluate(&point)
-    };
-    let claims = RegistersReadWriteInputClaims {
-        rd_write_value: evaluate(JoltVirtualPolynomial::RdWriteValue),
-        rs1_value: evaluate(JoltVirtualPolynomial::Rs1Value),
-        rs2_value: evaluate(JoltVirtualPolynomial::Rs2Value),
-    };
-    let points = RegistersReadWriteInputClaims {
-        rd_write_value: point.clone(),
-        rs1_value: point.clone(),
-        rs2_value: point,
-    };
-    let challenges = RegistersReadWriteChallenges {
-        gamma: Scalar::from_u64(0xe725_8ab2_2abf_77bd),
-    };
-    let inputs = || ProverInputs {
-        relation: &relation,
-        claims: &claims,
-        points: &points,
-        challenges: &challenges,
-    };
-    let claim = relation.input_claim(&claims, &challenges).unwrap();
-    for workers in [1, 4] {
+    for (log_t, physical, workers) in [(12, 2651, 1), (9, 307, 4)] {
+        let witness = trace_backend(log_t, register_rows(physical), Default::default());
+        let relation = RegistersReadWriteChecking::new(ReadWriteDimensions::new(
+            log_t,
+            REGISTER_ADDRESS_BITS,
+            log_t,
+            REGISTER_ADDRESS_BITS,
+        ));
+        let point: Vec<_> = (0..log_t)
+            .rev()
+            .map(|i| Scalar::from_u64(i as u64 * 71))
+            .collect();
+        let evaluate = |id| {
+            let table =
+                JoltWitnessOracle::<Scalar>::oracle_table(&witness, JoltPolynomialId::Virtual(id))
+                    .unwrap();
+            Polynomial::new(table).evaluate(&point)
+        };
+        let claims = RegistersReadWriteInputClaims {
+            rd_write_value: evaluate(JoltVirtualPolynomial::RdWriteValue),
+            rs1_value: evaluate(JoltVirtualPolynomial::Rs1Value),
+            rs2_value: evaluate(JoltVirtualPolynomial::Rs2Value),
+        };
+        let points = RegistersReadWriteInputClaims {
+            rd_write_value: point.clone(),
+            rs1_value: point.clone(),
+            rs2_value: point,
+        };
+        let challenges = RegistersReadWriteChallenges {
+            gamma: Scalar::from_u64(0xe725_8ab2_2abf_77bd),
+        };
+        let inputs = || ProverInputs {
+            relation: &relation,
+            claims: &claims,
+            points: &points,
+            challenges: &challenges,
+        };
+        let claim = relation.input_claim(&claims, &challenges).unwrap();
         let mut backend = CudaBackend::new(CudaConfig {
             devices: vec![0; workers],
             policy: Policy::Strict,
@@ -206,7 +205,7 @@ fn register_value_reads_rows_without_a_device_handoff() {
     })
     .unwrap();
     let log_t = 10;
-    let witness = trace_backend(log_t, register_rows(), Default::default());
+    let witness = trace_backend(log_t, register_rows(307), Default::default());
     check_register_value(&backend, &mut ProofSession::default(), &witness, log_t);
 }
 

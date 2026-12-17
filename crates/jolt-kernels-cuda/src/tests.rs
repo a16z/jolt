@@ -185,6 +185,8 @@ fn shards_stop_at_the_physical_prefix() {
         workers: 4,
         rows,
         resident: false,
+        lookup: false,
+        hot: false,
     }
     .trace(0)
     .unwrap();
@@ -215,6 +217,8 @@ fn registers_decline_shards_below_the_minimum() {
                 workers,
                 rows: witness.random_access().unwrap(),
                 resident: false,
+                lookup: false,
+                hot: false,
             },
             &ProverInputs {
                 relation: &relation,
@@ -239,6 +243,8 @@ fn input_plan_covers_shift_fold_before_gather() {
                 workers: 1,
                 rows: fixture(log_t, 3).random_access().unwrap(),
                 resident: true,
+                lookup: false,
+                hot: false,
             },
             &ProverInputs {
                 relation: &relation,
@@ -332,6 +338,8 @@ mod gpu {
                     workers: backend.descriptors().len(),
                     rows: witness.random_access().unwrap(),
                     resident: false,
+                    lookup: false,
+                    hot: false,
                 }
                 .trace(0)
                 .unwrap();

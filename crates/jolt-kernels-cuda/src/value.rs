@@ -18,7 +18,10 @@ use crate::prefix::dimension;
 use crate::ram::address_eq_fields;
 use crate::reg_rw::RegWorker;
 use crate::resident::{ResidentTrace, Runtime};
-use crate::rounds::{combine, download, round_error, upload, Buffer, HOST_PAIRS, TERMS, THREADS};
+use crate::rounds::{
+    combine, dense_rows, download, round_error, upload, BindPrefix, Buffer, HOST_PAIRS, TERMS,
+    THREADS,
+};
 use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
@@ -31,6 +34,11 @@ type Kernels = ValueKernels<Scalar>;
 type Device = <Scalar as AbiType>::Device;
 const FIRST_TERMS: usize = TERMS + 1;
 const GATHER_ROWS: usize = 64;
+
+// Value tables overlap RW in stage 4 and read-RAF in stage 5.
+fn dense_len(live: usize) -> usize {
+    live.div_ceil(2).min(dense_rows(2, 1 << 30))
+}
 
 fn partial_fields(live: usize) -> usize {
     (FIRST_TERMS * blocks(live)).max(3 * GATHER_ROWS)
@@ -58,7 +66,8 @@ fn plan_value(cx: PlanContext, log_t: usize, address: usize) -> Result<Plan, Dec
     let physical = cx.rows.physical_cycles();
     cx.trace_with(|worker| {
         let live = physical.saturating_sub(worker * local).min(local);
-        let tables = 2 * (live.div_ceil(2) + live.div_ceil(4));
+        let len = dense_len(live);
+        let tables = 2 * (len + len.div_ceil(2));
         let reduction = partial_fields(live) + FIRST_TERMS;
         (tables + reduction + lt + address + log_t) * size_of::<Device>()
     })
@@ -246,6 +255,7 @@ pub(crate) struct ValWorker {
 }
 
 struct Native {
+    prefix: BindPrefix,
     address: Buffer,
     selector: Selector,
 }
@@ -359,6 +369,7 @@ impl ValWorker {
                     return Err(invalid());
                 }
                 let native = Native {
+                    prefix: BindPrefix::default(),
                     address: upload(stream, &weights)?,
                     selector,
                 };
@@ -429,8 +440,8 @@ impl ValWorker {
                     high,
                     low,
                     partials,
-                    data: Buffer::alloc(stream, 2 * live.div_ceil(2))?,
-                    spare: Buffer::alloc(stream, 2 * live.div_ceil(4))?,
+                    data: Buffer::alloc(stream, 2 * dense_len(live))?,
+                    spare: Buffer::alloc(stream, 2 * dense_len(live).div_ceil(2))?,
                     out: Buffer::alloc(stream, FIRST_TERMS)?,
                 };
                 let values = tables.reduce(&self.kernels, stream, n, FIRST_TERMS)?;
@@ -490,12 +501,14 @@ impl Tables {
         let bound = self.live.div_ceil(2);
         let grid = Grid::new(dimension(blocks(bound.max(gather)))?, THREADS);
         let live = dimension(self.live)?;
-        // SAFETY: each bind writes ceil(live/2) rows in a separate buffer
-        // and the rows shrink monotonically. The first pass validated every
-        // address. Gather writes three fields per row, including padding,
-        // in the reserved partials buffer.
+        // SAFETY: the native pass validated every address. Each window
+        // produces one row, stored only once it fits. Gather also emits
+        // padding into the reserved three-field rows in partials.
         unsafe {
-            if let Some(native) = self.native.take() {
+            if let Some(native) = self.native.as_mut() {
+                let physical = dimension(trace.len() / size_of::<JoltTraceRow>())?;
+                let width = native.prefix.advance(stream, &mut self.spare, r)?;
+                let store = 2 * bound <= self.data.len();
                 match &native.selector {
                     Selector::Ram {
                         lowest,
@@ -505,7 +518,7 @@ impl Tables {
                         stream,
                         grid,
                         trace,
-                        live,
+                        physical,
                         *lowest,
                         *words,
                         &native.address,
@@ -515,6 +528,9 @@ impl Tables {
                         log_low,
                         stride,
                         r,
+                        &self.spare,
+                        width,
+                        u32::from(store),
                         dimension(gather)?,
                         &mut self.data,
                         &mut self.partials,
@@ -523,7 +539,7 @@ impl Tables {
                         stream,
                         grid,
                         trace,
-                        live,
+                        physical,
                         rd,
                         dimension(REGISTERS)?,
                         &native.address,
@@ -532,10 +548,16 @@ impl Tables {
                         log_low,
                         stride,
                         r,
+                        &self.spare,
+                        width,
+                        u32::from(store),
                         dimension(gather)?,
                         &mut self.data,
                         &mut self.partials,
                     )?,
+                }
+                if store {
+                    self.native = None;
                 }
             } else {
                 kernels.val_bind.launch(

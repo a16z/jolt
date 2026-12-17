@@ -11,7 +11,7 @@ use jolt_verifier::stages::stage6b::ram_ra_virtualization::RamRaVirtualization;
 use jolt_witness::JoltWitnessPlane;
 
 use crate::abi::VirtualKernels;
-use crate::hot::Hot;
+use crate::hot::{Hot, HotSource};
 use crate::lookup::Lookup;
 use crate::one_hot::{self, Kernels, Layout, Shape, Tables, GATHER_PAIRS};
 use crate::prefix::dimension;
@@ -54,7 +54,7 @@ impl DeviceKernel<Instruction> for CudaInstructionRa {
         {
             return Err(Decline::UnsupportedShape("instruction RA virtualization"));
         }
-        admit(cx, shape, dims.log_t(), Lookup::bytes)
+        admit(cx, shape, dims.log_t())
     }
 
     fn prepare(
@@ -113,7 +113,7 @@ impl DeviceKernel<Ram> for CudaRamRaVirtualization {
         if !(1..=8).contains(&shape.ram) {
             return Err(Decline::UnsupportedShape("RAM RA virtualization degree"));
         }
-        admit(cx, shape, inputs.relation.dimensions().log_t(), Hot::bytes)
+        admit(cx, shape, inputs.relation.dimensions().log_t())
     }
 
     fn prepare(
@@ -143,24 +143,32 @@ fn factors(shape: Shape) -> usize {
     }
 }
 
-fn admit(
-    cx: PlanContext,
-    shape: Shape,
-    log_t: usize,
-    source_bytes: fn(usize) -> usize,
-) -> Result<Plan, Decline> {
+fn layout(shape: Shape, local: usize) -> Result<Layout, Decline> {
+    let budget = if shape.ram == 0 {
+        one_hot::INSTRUCTION_BYTES
+    } else {
+        one_hot::RAM_BYTES
+    };
+    shape.plan(local, 0, budget)
+}
+
+pub(crate) fn cycle_fields(shape: Shape, log_t: usize, workers: usize) -> Result<usize, Decline> {
+    let layout = layout(shape, (1usize << log_t) / workers)?;
+    Ok(layout.fields() + RoundScratch::fields_for(log_t, workers, factors(shape) + 1))
+}
+
+fn admit(cx: PlanContext, shape: Shape, log_t: usize) -> Result<Plan, Decline> {
     let cycles = cx.rows.cycles();
     if log_t > 32 || cycles != 1usize << log_t {
         return Err(Decline::UnsupportedShape("RA virtualization domain"));
     }
-    let local = cycles / cx.workers;
-    let layout = shape.plan(local)?;
-    let fields = layout.fields() + RoundScratch::fields_for(log_t, cx.workers, factors(shape) + 1);
-    let physical = cx.rows.physical_cycles();
-    cx.trace_with(|worker| {
-        let live = physical.saturating_sub(worker * local).min(local);
-        source_bytes(live) + fields * size_of::<Device>()
-    })
+    let fields = cycle_fields(shape, log_t, cx.workers)?;
+    let source = if shape.ram == 0 {
+        HotSource::Lookup
+    } else {
+        HotSource::Addresses
+    };
+    cx.one_hot(source, fields * size_of::<Device>())
 }
 
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
@@ -179,7 +187,7 @@ impl<S: Family> RaScanner<Scalar> for CudaRa<S> {
     ) -> Result<(), KernelError<Scalar>> {
         let workers = self.trace.workers();
         let shape = self.shape;
-        let layout = shape.plan(self.trace.cycles / workers).map_err(|_| {
+        let layout = layout(shape, self.trace.cycles / workers).map_err(|_| {
             KernelError::InvariantViolation {
                 reason: "invalid admitted RA shape",
             }
