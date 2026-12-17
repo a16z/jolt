@@ -25,9 +25,10 @@ kernels! {
         /// lengths 2^log_addr and words/2^log_addr precede three suffix
         /// tables of height tiles*tile_rows. Width and height are at most
         /// 2^16. Live counts complete rows and fits their product.
-        /// Words is a power of two <= 2^31. Write one packed map entry per
-        /// live row and four partials per thread, including the error count.
-        fn ram_ra_q(rows: DevicePtr<u8>, live: u64, lowest: u64, words: u32, log_addr: u32, eq: DevicePtr<F>, log_width: u32, tiles: u32, tile_rows: u32, mapped: DevicePtrMut<u32>, partials: DevicePtrMut<F>);
+        /// Words is a power of two <= 2^31. If cached, read live packed
+        /// entries validated by rw_trace and write three partials per thread.
+        /// Otherwise build the map and add a fourth partial for invalid addresses.
+        fn ram_ra_q(rows: DevicePtr<u8>, live: u64, lowest: u64, words: u32, log_addr: u32, eq: DevicePtr<F>, log_width: u32, tiles: u32, tile_rows: u32, cached: u32, mapped: DevicePtrMut<u32>, partials: DevicePtrMut<F>);
         /// One whole-warp block per high index. Read the live map entries
         /// and the same address factors produced for ram_ra_q, plus width
         /// prefix weights. Write one output per block.
@@ -138,10 +139,10 @@ kernels! {
     pub struct RamRwKernels<F: CudaField> {
         /// Cover len words, all writable.
         fn rw_clear(len: u32, dst: DevicePtrMut<u32>);
-        /// Cover cycles, reading live complete rows, writing cycles increments,
+        /// Cover cycles, reading live complete rows, writing live packed mappings, cycles increments,
         /// min(live, cycles) cells and two fields per cell. Zero two counters first.
         /// All RAM launches require cycles, words and count at most 2^30.
-        fn rw_trace(rows: DevicePtr<u8>, live: u64, lowest: u64, words: u32, cycles: u32, keys: DevicePtrMut<RamCell>, values: DevicePtrMut<F>, inc: DevicePtrMut<F>, counts: DevicePtrMut<u32>);
+        fn rw_trace(rows: DevicePtr<u8>, live: u64, lowest: u64, words: u32, cycles: u32, keys: DevicePtrMut<RamCell>, values: DevicePtrMut<F>, inc: DevicePtrMut<F>, counts: DevicePtrMut<u32>, mapped: DevicePtrMut<u32>);
         /// Cover count unique cells. Links holds 3*count zeroed words.
         fn rw_index(count: u32, keys: DevicePtr<RamCell>, links: DevicePtrMut<u32>);
         /// Cover count cells in whole warps. Each has two fields and both rows

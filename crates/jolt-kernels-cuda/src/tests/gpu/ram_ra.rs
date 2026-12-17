@@ -1,16 +1,19 @@
 use jolt_claims::protocols::jolt::geometry::dimensions::TraceDimensions;
-use jolt_claims::protocols::jolt::{JoltPolynomialId, JoltVirtualPolynomial};
+use jolt_claims::protocols::jolt::{JoltPolynomialId, JoltVirtualPolynomial, ReadWriteDimensions};
 use jolt_field::Ring;
 use jolt_kernels::{KernelError, PrepareKernel, ProofSession, ProverInputs, ReferenceBackend};
 use jolt_poly::Polynomial;
 use jolt_verifier::stages::relations::ConcreteSumcheck;
+use jolt_verifier::stages::stage2::ram_read_write_checking::{
+    RamReadWriteChallenges, RamReadWriteChecking,
+};
 use jolt_verifier::stages::stage5::ram_ra_claim_reduction::{
     RamRaClaimReduction, RamRaClaimReductionChallenges, RamRaClaimReductionInputClaims,
 };
 use jolt_witness::JoltWitnessOracle;
 
 use super::{check_rounds, fixture_with_addresses};
-use crate::{CudaBackend, CudaConfig, Policy, RamRa, Scalar};
+use crate::{CudaBackend, CudaConfig, Policy, RamRa, RamRw, Scalar};
 
 #[test]
 fn ram_ra_prefix_and_suffix_match_reference_across_shards() {
@@ -64,17 +67,41 @@ fn ram_ra_prefix_and_suffix_match_reference_across_shards() {
         slot.prepare(&mut ProofSession::default(), &invalid, inputs()),
         Err(KernelError::InvariantViolation { .. })
     ));
-    let mut actual = slot
-        .prepare(&mut ProofSession::default(), &witness, inputs())
-        .unwrap();
-    assert!(actual.implementation().contains("CudaRaScanner"));
-    let mut expected = ReferenceBackend
-        .prepare(&mut ProofSession::default(), &witness, inputs())
-        .unwrap();
-    check_rounds(
-        actual.as_mut(),
-        expected.as_mut(),
-        &claims,
-        relation.input_claim(&claims, &challenges).unwrap(),
-    );
+    for reuse in [false, true] {
+        let mut session = ProofSession::default();
+        if reuse {
+            let rw = RamReadWriteChecking::new(
+                ReadWriteDimensions::new(log_t, log_k, log_t, log_k),
+                log_k,
+                points.raf.iter().skip(log_k).copied().collect(),
+                Vec::new(),
+            );
+            let _prepared = backend
+                .slot(RamRw, Box::new(ReferenceBackend))
+                .prepare(
+                    &mut session,
+                    &witness,
+                    ProverInputs {
+                        relation: &rw,
+                        claims: &Default::default(),
+                        points: &Default::default(),
+                        challenges: &RamReadWriteChallenges {
+                            gamma: challenges.gamma,
+                        },
+                    },
+                )
+                .unwrap();
+        }
+        let mut actual = slot.prepare(&mut session, &witness, inputs()).unwrap();
+        assert!(actual.implementation().contains("CudaRaScanner"));
+        let mut expected = ReferenceBackend
+            .prepare(&mut ProofSession::default(), &witness, inputs())
+            .unwrap();
+        check_rounds(
+            actual.as_mut(),
+            expected.as_mut(),
+            &claims,
+            relation.input_claim(&claims, &challenges).unwrap(),
+        );
+    }
 }
