@@ -143,8 +143,14 @@ pub fn host_parallel_verifier_threads() -> usize {
 /// (the bridge splitter re-splits whenever a job migrates to a stealing
 /// worker, and the fold kernels carry large frames), which overflows rayon's
 /// default 2 MiB worker stacks nondeterministically — observed as SIGABRT in
-/// the Akita prover at trace-scale shapes. Every backend setup/commit/
-/// prove/verify entry funnels through this pool. Nested calls reuse it.
+/// the Akita prover at trace-scale shapes. Backend setup, commit, prove and
+/// verify calls run on this pool, with three exceptions in `jolt-akita`: once
+/// `AkitaScheme::predict_bounded_object_profile` has cached a profile, the
+/// last auxiliary commitment runs on its beside pool; in `metal` builds,
+/// recursive folds from the third on run on its small-fold pool (both pools
+/// come from `build_backend_pool`, with the same worker stacks); and
+/// `AkitaProverSetup::with_resident_ntt_caches` prewarms transforms on scoped
+/// threads outside any backend pool. Nested calls on this pool run inline.
 ///
 /// Without `parallel` (a single-core zkVM guest) `f` runs inline. Where the
 /// platform cannot spawn threads (wasm32), no dedicated pool can exist: `f`
