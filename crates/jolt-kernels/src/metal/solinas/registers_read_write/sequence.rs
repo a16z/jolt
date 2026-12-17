@@ -1058,8 +1058,9 @@ impl SolinasMetal {
         let view = rows.device_view();
         let bytes = view.allocation_bytes() as u64;
         self.validate_buffer_length(bytes)?;
-        // SAFETY: the packed rows own the page-aligned immutable mapping;
-        // the prefault waits, and the returned source retains those rows.
+        // SAFETY: the packed rows own the page-aligned immutable mapping, one
+        // allocation; the prefault waits, and the returned source retains
+        // those rows.
         let buffer = unsafe {
             allocate_no_copy_buffer(
                 &self.device,
@@ -1234,8 +1235,9 @@ impl SolinasMetal {
         self.validate_additional_working_set(checked_u64(base_bytes)?)?;
         let source = match primed {
             Some(source) => source,
-            // SAFETY: geometry checks above validate the mapping, and the
-            // sequence retains its owner until the GPU is done reading it.
+            // SAFETY: geometry checks above validate the mapping, which is
+            // the packed rows' one allocation, and the sequence retains its
+            // owner until the GPU is done reading it.
             None => unsafe {
                 allocate_no_copy_buffer(
                     &self.device,

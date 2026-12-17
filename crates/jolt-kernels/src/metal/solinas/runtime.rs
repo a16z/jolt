@@ -417,9 +417,9 @@ impl SolinasMetal {
     /// overlapping live callers without extending the buffer's lifetime.
     ///
     /// # Safety
-    /// `pointer` and `bytes` must describe a page-aligned mapping that `owner`
-    /// keeps mapped until it drops; host access must respect the device's
-    /// access to that mapping.
+    /// `pointer` and `bytes` must describe a page-aligned range within one
+    /// allocation that `owner` keeps mapped until it drops; host access must
+    /// respect the device's access to that mapping.
     pub(super) unsafe fn shared_no_copy_buffer_with_options<T: Any + Send + Sync>(
         &self,
         owner: Arc<T>,
@@ -441,8 +441,9 @@ impl SolinasMetal {
         {
             return Ok((buffer, true));
         }
-        // SAFETY: the caller supplies a page-aligned mapping that `owner`
-        // keeps mapped, and the buffer holds `owner` until Metal frees it.
+        // SAFETY: the caller supplies a page-aligned range within one
+        // allocation that `owner` keeps mapped, and the buffer holds `owner`
+        // until Metal frees it.
         let buffer = Arc::new(unsafe {
             allocate_no_copy_buffer(&self.device, pointer, bytes, options, Some(owner))?
         });
@@ -1124,14 +1125,16 @@ pub(super) fn buffer_from_slice<T>(device: &DeviceRef, values: &[T]) -> Result<B
 }
 
 /// Wraps `pointer..pointer + bytes` without copying. Metal releases `owner`
-/// only when it frees the buffer, and command buffers from
-/// `create_command_buffer` retain the buffer until they complete.
+/// only when it frees the buffer; command buffers from `create_command_buffer`
+/// keep the buffer, and so `owner`, alive while they exist, at least until
+/// they complete.
 ///
 /// # Safety
-/// The page-aligned range must remain mapped and obey Metal's aliasing rules
-/// for as long as any buffer reference, including an in-flight command, uses
-/// it. An `owner` that keeps the range mapped until it drops discharges the
-/// lifetime part.
+/// The page-aligned range must belong to one allocation, standing in for
+/// Metal's single-VM-region rule, and remain mapped and obey Metal's aliasing
+/// rules for as long as any buffer reference, including an in-flight command,
+/// uses it. An `owner` that keeps the range mapped until it drops discharges
+/// the lifetime part.
 pub(super) unsafe fn allocate_no_copy_buffer(
     device: &DeviceRef,
     pointer: *mut c_void,
@@ -1181,6 +1184,11 @@ unsafe fn send_metal_object<A: MessageArguments>(
     })
 }
 
+/// The returned handle is the object's only reference outside Metal: the
+/// autoreleased one drains here, because on a thread without a pool it would
+/// keep a command buffer, the no-copy buffers it binds and their owners alive
+/// until the thread exits.
+///
 /// # Safety
 /// The message must satisfy `send_metal_object` and return a valid +0 object
 /// of type `T` or nil.
@@ -1192,10 +1200,12 @@ unsafe fn retain_command_object<T: ForeignType, A: MessageArguments>(
 where
     T::Ref: ToOwned<Owned = T>,
 {
-    // SAFETY: the caller guarantees the message ABI and the result's type.
-    let raw = unsafe { send_metal_object(receiver, selector, args)? };
-    // SAFETY: the checked pointer is live; retain it before returning from this call.
-    Ok(unsafe { T::Ref::from_ptr(raw.as_ptr().cast()) }.to_owned())
+    autoreleasepool(|| {
+        // SAFETY: the caller guarantees the message ABI and the result's type.
+        let raw = unsafe { send_metal_object(receiver, selector, args)? };
+        // SAFETY: the checked pointer is live; retain it before the pool drains.
+        Ok(unsafe { T::Ref::from_ptr(raw.as_ptr().cast()) }.to_owned())
+    })
 }
 
 pub(super) fn create_command_queue(device: &DeviceRef) -> Result<CommandQueue, MetalError> {

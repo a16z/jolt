@@ -81,8 +81,9 @@ impl SolinasMetal {
                 && mapped_bytes >= expected
                 && mapped_bytes == logical_bytes.next_multiple_of(TRACE_ROW_PAGE_BYTES)
             {
-                // SAFETY: the mapping comes from `trace`, whose aligned rows and
-                // tail page stay mapped and immutable while the buffer holds it.
+                // SAFETY: the mapping lies within `trace`'s one row allocation,
+                // whose aligned rows and tail page stay mapped and immutable
+                // while the buffer holds `trace`.
                 let (buffer, _) = unsafe {
                     self.shared_no_copy_buffer_with_options(
                         Arc::clone(trace),
@@ -129,7 +130,10 @@ impl SolinasMetal {
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "test module")]
 mod tests {
-    use std::slice;
+    use std::{
+        slice, thread,
+        time::{Duration, Instant},
+    };
 
     use jolt_program::execution::{TraceData, TraceRowBuffer, TRACE_ROW_PAGE_BYTES};
     use metal::foreign_types::ForeignType as _;
@@ -161,6 +165,14 @@ mod tests {
             .unwrap();
         drop((reused, trace));
         assert!(weak.upgrade().is_some());
+        drop(plane);
+        // Metal may drop its last reference to the touch command after
+        // `waitUntilCompleted` returns, freeing the buffer asynchronously.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while weak.strong_count() != 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(weak.strong_count(), 0);
 
         let vec_trace = Arc::new(TraceData::new(source));
         let proof = vec_trace.proof_rows();

@@ -462,8 +462,9 @@ impl SolinasMetal {
         }
         let interior = RowsInterior::of(rows.representatives().as_ptr() as usize, prefix_len)
             .ok_or(MetalError::EmptyInput)?;
-        // SAFETY: RowsInterior::of bounds the aligned range to immutable rows
-        // owned by `rows`, which the buffer holds until Metal frees it.
+        // SAFETY: RowsInterior::of bounds the aligned range to the immutable
+        // representatives allocation owned by `rows`, which the buffer holds
+        // until Metal frees it.
         let (mapped, _) = unsafe {
             self.shared_no_copy_buffer_with_options(
                 Arc::clone(&rows),
