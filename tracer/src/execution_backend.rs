@@ -695,7 +695,7 @@ mod chunked_tests {
             assert_eq!(output.dimensions, dimensions, "chunk_cycles {chunk_cycles}");
             assert_eq!(
                 output.trace.heap_bytes(),
-                size_of_val(whole.rows()),
+                whole.heap_bytes(),
                 "chunk_cycles {chunk_cycles}"
             );
         }

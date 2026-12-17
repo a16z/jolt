@@ -271,16 +271,16 @@ mod tests {
                 .pages
                 .as_mut_ptr()
                 .cast::<u8>()
-                .write_bytes(0xA5, TRACE_ROW_PAGE_BYTES)
-        };
+                .write_bytes(0xA5, TRACE_ROW_PAGE_BYTES);
+        }
         for (slot, &row) in buffer.spare_capacity_mut().iter_mut().zip(&rows) {
             let _ = slot.write(row);
         }
         #[expect(unsafe_code, reason = "test initialized 3 slots")]
         // SAFETY: 3 slots initialized above.
         unsafe {
-            buffer.set_len(3)
-        };
+            buffer.set_len(3);
+        }
         buffer.reserve(ROWS_PER_PAGE * 3);
         assert_eq!((buffer.as_ptr() as usize) % TRACE_ROW_PAGE_BYTES, 0);
         buffer.shrink_to_fit();
