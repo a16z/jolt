@@ -94,6 +94,11 @@ resident rows. Instruction and bytecode padding select address zero. RAM
 padding contributes no address. The host combines the per-worker histograms
 and runs the optimized address rounds.
 
+Instruction read-address virtualization groups four committed selectors
+per virtual column. Workers reuse the lookup indices and evaluate the
+quartic product while binding the selectors. The host combines the
+samples in worker order and finishes at 32 pairs per worker.
+
 The first admitted slot that needs trace rows uploads them once per
 proof. Each CUDA worker can reuse two 4 MiB pinned buffers across proofs.
 The worker overwrites the bytes it will send before each transfer. The

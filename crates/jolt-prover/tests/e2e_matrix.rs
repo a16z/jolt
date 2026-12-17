@@ -719,6 +719,11 @@ mod matrix {
                         "bytecode_read_raf::AddressKernel",
                         format!("jolt_kernels::optimized::bytecode_read_raf::address::DeviceBytecodeAddress<{scalar}, jolt_kernels_cuda::bytecode::CudaBytecodeAddress>"),
                     ),
+                    (
+                        "InstructionRaVirtualization::prepare",
+                        "OptimizedInstructionRaVirtualizationKernel",
+                        format!("jolt_kernels::optimized::instruction_ra_virtualization::OptimizedInstructionRaVirtualizationKernel<{scalar}, jolt_kernels_cuda::ra::CudaRa<jolt_kernels_cuda::ra::CudaInstructionRa>>"),
+                    ),
                     #[cfg(not(feature = "field-inline"))]
                     (
                         "SpartanOuterUniskip::prepare",
