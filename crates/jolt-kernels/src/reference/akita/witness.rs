@@ -497,9 +497,11 @@ impl TraceOneHotRows for OneHotTraceRows {
             return None;
         }
         let words = InstructionCycleRow::as_u64_words_slice(reps);
-        // SAFETY: a pooled `ConstantSuffix` hands its rows to `drop_instruction_cycle_rows` or
-        // `return_instruction_cycle_rows` (optimized/instruction_read_raf.rs), which call
-        // `release_pooled_cycle_rows_pin` before the rows are freed or refilled.
+        // SAFETY: the only pooled rows that reach `cycle_rows`, through
+        // `attach_committed_trace_cycle_rows`, come from `pooled_rows::collect`
+        // (optimized/instruction_read_raf.rs). Its drop hook `return_instruction_cycle_rows` and
+        // every eviction through `drop_instruction_cycle_rows` call `release_pooled_cycle_rows_pin`
+        // before the rows are refilled or freed.
         let pooled = cycle_rows
             .is_pooled()
             .then(|| unsafe { PooledCycleRows::new(words) });
