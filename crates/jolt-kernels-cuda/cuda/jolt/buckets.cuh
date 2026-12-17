@@ -14,6 +14,29 @@ __device__ void bucket_add(uint64_t *first, F value, uint64_t stride = 1) {
     }
 }
 
+// On 1-D blocks, combine repeated addresses within each warp. Hardware
+// warp sums wrap at 32 bits, so reduce each half-limb in two 16-bit parts.
+template<class F>
+__device__ void bucket_add_grouped(uint64_t *first, F value, uint64_t stride = 1) {
+#if __CUDA_ARCH__ >= 800
+    const auto address = reinterpret_cast<unsigned long long>(first);
+    const unsigned peers = __match_any_sync(__activemask(), address);
+    if (__popc(peers) >= 4) {
+        const bool leader = (threadIdx.x & 31) == unsigned(__ffs(peers) - 1);
+        auto *slots = reinterpret_cast<unsigned long long *>(first);
+#pragma unroll
+        for (int i = 0; i < 2 * F::LIMBS; ++i) {
+            const uint32_t half = value.w[i/2] >> (32 * (i%2));
+            const auto lo = __reduce_add_sync(peers, half & 0xffffu);
+            const auto hi = __reduce_add_sync(peers, half >> 16);
+            if (leader) atomicAdd(slots + i*stride, lo + (uint64_t(hi) << 16));
+        }
+        return;
+    }
+#endif
+    bucket_add(first, value, stride);
+}
+
 template<class F>
 __device__ F bucket_sum(const uint64_t *first, uint64_t stride = 1) {
     detail::Wide<F::LIMBS + 2> total{};
