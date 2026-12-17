@@ -265,23 +265,27 @@ kernels! {
 kernels! {
     pub struct RegRwKernels<F: CudaField> {
         /// Cover live aligned TraceRows with 128-thread blocks. Header holds
-        /// K=128 words, the first five zeroed. Write a byte per live row.
-        fn reg_masks(rows: DevicePtr<u8>, live: u32, header: DevicePtrMut<u32>, rd: DevicePtrMut<u8>);
+        /// K=128 words, the first five zeroed. Write a byte per live row
+        /// and three partials per block. Split eq covers ceil(live/2)
+        /// pairs at the given offsets with log_width < 32.
+        fn reg_masks(rows: DevicePtr<u8>, live: u32, header: DevicePtrMut<u32>, rd: DevicePtrMut<u8>, gamma: F, gamma_sq: F, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, partials: DevicePtrMut<F>);
         /// Same rows and 128-thread blocks as reg_masks. Cover one row per
-        /// thread, two at width 1.
-        /// Width is a power of two in 1..=16. Low holds width weights, suffix
-        /// sums and the weights scaled by gamma and gamma^2. Split eq factors
+        /// thread. Width is a power of two in 2..=32. Low holds width weights, suffix
+        /// sums and the weights scaled by gamma and gamma^2, then subset sums
+        /// of each of the three weights (one table per up to 8 rows, with
+        /// 2^n sums for n rows). Split eq factors
         /// cover all pairs with log_width < 32. Write 2 partials per block,
         /// 3 when need_one.
         fn reg_prefix(rows: DevicePtr<u8>, live: u32, width: u32, low: DevicePtr<F>, need_one: u32, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, partials: DevicePtrMut<F>);
-        /// Same weights and outputs as reg_prefix. One 128-thread block per
-        /// pair of windows of power-of-two width in 32..=256 (round up).
+        /// Same weights (without subset sums) and outputs as reg_prefix.
+        /// One 128-thread block per
+        /// pair of windows of power-of-two width in 64..=256 (round up).
         fn reg_windows(rows: DevicePtr<u8>, live: u32, width: u32, low: DevicePtr<F>, need_one: u32, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, partials: DevicePtrMut<F>);
         /// One C-thread block per window of power-of-two width in 32..=512
         /// (round up). Header begins with C distinct register ids below K
         /// covering all touched registers. C is a multiple of 32 in 32..=K.
-        /// Low holds width weights and width suffix sums. Write 3*C boundary
-        /// words and 4*C+1 fields per group.
+        /// Low holds width weights and width suffix sums. Write 2*C boundary
+        /// words, C/32 occupancy masks and 4*C+1 fields per group.
         fn reg_materialize(rows: DevicePtr<u8>, live: u32, header: DevicePtr<u32>, width: u32, low: DevicePtr<F>, edges: DevicePtrMut<u64>, data: DevicePtrMut<F>);
         /// Same group layout as reg_materialize, groups > 0. Group i maps
         /// to allocated row i*step, step > 0. Launch ceil(groups/2) C-thread

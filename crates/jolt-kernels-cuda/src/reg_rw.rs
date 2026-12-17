@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use jolt_claims::protocols::jolt::geometry::dimensions::REGISTER_ADDRESS_BITS;
 use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Module, Stream, Violation};
-use jolt_field::Zero;
+use jolt_field::{One, Zero};
 use jolt_kernels::__device::{
     BoundRegister, OptimizedRegistersReadWrite, RegisterDestinations, RegisterGroup, RegisterScan,
     RegisterScanner,
@@ -29,14 +29,33 @@ const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/reg_rw.fatbin"));
 const K: usize = 1 << REGISTER_ADDRESS_BITS;
 const TILE: usize = 32;
 const MAX_WINDOW: usize = 512;
+const CHUNK: usize = 8;
+const PREFIX_FIELDS: usize = 4 * TILE + 3 * TILE.div_ceil(CHUNK) * (1 << CHUNK);
 const _: () = assert!(K == 128 && THREADS as usize == K);
 
-fn window(local: usize) -> usize {
-    MAX_WINDOW.min(local / 2)
+fn boundaries(cols: usize) -> usize {
+    2 * cols + cols / TILE
+}
+
+fn table_bytes(cols: usize, groups: usize) -> usize {
+    groups
+        * (boundaries(cols) * size_of::<u64>()
+            + fields(cols) * size_of::<<Scalar as AbiType>::Device>())
+}
+
+// Keep the register tables below 10.1 GiB at 2^28, leaving room for
+// the resident trace, mapped RAM, destination column and concurrent RAM Val.
+fn window(local: usize, live: usize, cols: usize) -> usize {
+    let limit = MAX_WINDOW.min(local / 2);
+    let mut width = 128.min(limit);
+    while width < limit && table_bytes(cols, live.div_ceil(width)) > (10 << 30) + (64 << 20) {
+        width *= 2;
+    }
+    width
 }
 
 fn partials(live: usize) -> usize {
-    live.div_ceil(2 * TILE).max(1)
+    live.div_ceil(THREADS as usize).max(1)
 }
 
 impl DeviceKernel<Relation> for RegRw {
@@ -61,12 +80,15 @@ impl DeviceKernel<Relation> for RegRw {
         let physical = cx.rows.physical_cycles();
         cx.trace_with(|i| {
             let live = physical.saturating_sub(i * local).min(local);
-            let width = window(local);
-            let groups = live.div_ceil(width);
+            // A narrower column set can move the transition earlier.
+            let tables = (TILE..=K).step_by(TILE).fold(0, |peak, cols| {
+                let width = window(local, live, cols);
+                peak.max(table_bytes(cols, live.div_ceil(width)))
+            });
             let scratch = RoundScratch::fields(log_t, workers) + TERMS * partials(live);
             live + K * size_of::<u32>()
-                + 3 * K * groups * size_of::<u64>()
-                + (scratch + 2 * width + fields(K) * groups)
+                + tables
+                + (scratch + PREFIX_FIELDS.max(2 * MAX_WINDOW))
                     * size_of::<<Scalar as AbiType>::Device>()
         })
     }
@@ -190,22 +212,21 @@ impl RegisterScanner<Scalar> for CudaRegisterScanner {
     ) -> Result<RegisterScan<Scalar>, SumcheckKernelError<Scalar>> {
         let workers = self.0.workers();
         let pairs = pairs / workers;
-        let low: Arc<[Scalar]> =
-            if challenges.len() <= window(self.0.cycles / workers).ilog2() as usize {
-                let point: Vec<_> = challenges.iter().rev().copied().collect();
-                let mut values = EqPolynomial::<Scalar>::evals(&point, None);
-                let n = values.len();
-                let mut sum = Scalar::zero();
-                values.resize(2 * n, Scalar::zero());
-                let (eq, tail) = values.split_at_mut(n);
-                for (&x, y) in eq.iter().zip(tail).rev() {
-                    *y = sum;
-                    sum += x;
-                }
-                values.into()
-            } else {
-                Arc::from([])
-            };
+        let low: Arc<[Scalar]> = if challenges.len() <= MAX_WINDOW.ilog2() as usize {
+            let point: Vec<_> = challenges.iter().rev().copied().collect();
+            let mut values = EqPolynomial::<Scalar>::evals(&point, None);
+            let n = values.len();
+            let mut sum = Scalar::zero();
+            values.resize(2 * n, Scalar::zero());
+            let (eq, tail) = values.split_at_mut(n);
+            for (&x, y) in eq.iter().zip(tail).rev() {
+                *y = sum;
+                sum += x;
+            }
+            values.into()
+        } else {
+            Arc::from([])
+        };
         let round = RegRound {
             pairs,
             bind: challenges.last().copied(),
@@ -264,14 +285,14 @@ fn packed_columns(bits: [u32; K / TILE]) -> Vec<u32> {
 impl Tables {
     fn alloc(stream: Stream<'_>, groups: usize, cols: usize) -> Result<Self, CudaError> {
         Ok(Self {
-            edges: DeviceBuffer::alloc(stream, 3 * cols * groups)?,
+            edges: DeviceBuffer::alloc(stream, boundaries(cols) * groups)?,
             data: Buffer::alloc(stream, fields(cols) * groups)?,
         })
     }
 
     #[expect(
         clippy::indexing_slicing,
-        reason = "each row holds three boundaries and four fields per packed register, each id below K"
+        reason = "each row holds two boundaries and four fields per column plus one mask per warp"
     )]
     fn gather(
         &self,
@@ -281,22 +302,23 @@ impl Tables {
         columns: &[u32],
     ) -> Result<RegisterScan<Scalar>, CudaError> {
         let cols = columns.len();
-        let mut edge = vec![0; 3 * cols];
+        let mut edge = vec![0; boundaries(cols)];
         let mut rows = Vec::with_capacity(2);
         for g in 0..groups {
             let offset = g * step;
-            self.edges.copy_out(stream, offset * 3 * cols, &mut edge)?;
+            self.edges
+                .copy_out(stream, offset * boundaries(cols), &mut edge)?;
             let row = download_at(stream, &self.data, offset * fields(cols), fields(cols))?;
             let mut registers: Vec<_> = (0..K).map(|_| None).collect();
             for (k, &id) in columns.iter().enumerate() {
-                if edge[k] != 0 {
+                if edge[2 * cols + k / TILE] & (1 << (k % TILE)) != 0 {
                     registers[id as usize] = Some(BoundRegister {
                         value: row[k],
                         rs1: row[k + cols],
                         rs2: row[k + 2 * cols],
                         wa: row[k + 3 * cols],
-                        before: edge[k + cols],
-                        after: edge[k + 2 * cols],
+                        before: edge[k],
+                        after: edge[k + cols],
                     });
                 }
             }
@@ -391,16 +413,21 @@ impl RegWorker {
                 Ok(RegReply::Indices(indices))
             }
             RegRequest::Start { plan, local, gamma } => {
-                let window = window(local);
-                let groups = live.div_ceil(window);
                 let mut masks = DeviceBuffer::alloc(stream, K)?;
                 let mut header = [0u32; K / TILE + 1];
                 let mut dest = DeviceBuffer::alloc(stream, live)?;
+                let mut scratch = RoundScratch::with_entries(
+                    stream,
+                    plan,
+                    local / 2,
+                    partials(live) * THREADS as usize,
+                )?;
                 if live != 0 {
+                    let eq = scratch.next(local / 2, false)?;
                     let n = dimension(live)?;
                     masks.copy_in(stream, 0, &header)?;
-                    // SAFETY: the bitmap and error word are zeroed, and each
-                    // live row writes a single destination byte.
+                    // SAFETY: the bitmap and error word are zeroed. The first
+                    // level covers all pairs, with three partials per block.
                     unsafe {
                         self.kernels.reg_masks.launch(
                             stream,
@@ -409,6 +436,13 @@ impl RegWorker {
                             n,
                             &mut masks,
                             &mut dest,
+                            gamma,
+                            gamma * gamma,
+                            &scratch.weights,
+                            eq.log_width,
+                            eq.inner,
+                            eq.outer,
+                            &mut scratch.partials,
                         )?;
                     }
                     masks.copy_out(stream, 0, &mut header)?;
@@ -418,22 +452,19 @@ impl RegWorker {
                     return Ok(RegReply::InvalidOperand);
                 }
                 let columns = packed_columns([a, b, c, d]);
+                let window = window(local, live, columns.len());
+                let groups = live.div_ceil(window);
                 masks.copy_in(stream, 0, &columns)?;
                 let state = State {
                     data: Tables::alloc(stream, groups, columns.len())?,
                     columns,
                     header: masks,
                     window,
-                    low: Buffer::alloc(stream, 2 * window)?,
+                    low: Buffer::alloc(stream, PREFIX_FIELDS.max(2 * window))?,
                     groups,
                     width: 1,
                     gamma,
-                    scratch: RoundScratch::with_entries(
-                        stream,
-                        plan,
-                        local / 2,
-                        partials(live) * THREADS as usize,
-                    )?,
+                    scratch,
                 };
                 let _ = self.states.insert(id, state);
                 let _ = self.destinations.insert(id, dest);
@@ -473,6 +504,11 @@ impl State {
             ref low,
         } = *round;
         let live = rows.len() / size_of::<JoltTraceRow>();
+        let width = self.width;
+        self.width *= 2;
+        if width == 1 && live != 0 {
+            return self.endpoints(kernels, stream, dimension(partials(live))?, need_one);
+        }
         let eq = self.scratch.next(pairs, bind.is_some())?;
         if live == 0 {
             return if pairs == 1 {
@@ -482,8 +518,6 @@ impl State {
             };
         }
         let n = dimension(live)?;
-        let width = self.width;
-        self.width *= 2;
         if width <= self.window {
             if low.len() != 2 * width {
                 return Err(CudaError::Contract {
@@ -494,14 +528,34 @@ impl State {
                     },
                 });
             }
-            let mut bits = Vec::with_capacity(2 * low.len());
+            let mut bits = Vec::with_capacity(self.low.len());
             bits.extend(low.iter().copied().map(AbiType::to_device));
-            // Before materialization 4*width fits the same buffer as the
-            // final weights and suffix sums. Keep raw selectors for openings.
             if width < self.window {
                 let (weights, _) = low.split_at(width);
                 for scale in [self.gamma, self.gamma * self.gamma] {
                     bits.extend(weights.iter().map(|w| (*w * scale).to_device()));
+                }
+                if width <= TILE {
+                    // Each byte of a per-register access mask indexes the
+                    // sum of the corresponding selector weights.
+                    let mut sums = [Scalar::zero(); 1 << CHUNK];
+                    for scale in [Scalar::one(), self.gamma, self.gamma * self.gamma] {
+                        for chunk in weights.chunks(CHUNK) {
+                            for (bit, &value) in chunk.iter().enumerate() {
+                                let (lo, hi) = sums.split_at_mut(1 << bit);
+                                let x = scale * value;
+                                for (out, &sum) in hi.iter_mut().zip(lo.iter()) {
+                                    *out = sum + x;
+                                }
+                            }
+                            bits.extend(
+                                sums.iter()
+                                    .take(1 << chunk.len())
+                                    .copied()
+                                    .map(AbiType::to_device),
+                            );
+                        }
+                    }
                 }
             }
             self.low.copy_in(stream, 0, &bits)?;
@@ -511,16 +565,14 @@ impl State {
         let r = bind.unwrap_or_default();
         let blocks;
         if width < self.window {
-            let prefix = width < TILE;
-            blocks = if width == 1 {
-                n.div_ceil(2 * THREADS)
-            } else if prefix {
+            let prefix = width <= TILE;
+            blocks = if prefix {
                 n.div_ceil(THREADS)
             } else {
                 n.div_ceil(dimension(2 * width)?)
             };
             // SAFETY: both scans consume the checked window weights. Each
-            // partial covers at least 64 cycles, except at the physical tail.
+            // partial covers at least 128 cycles, except at the physical tail.
             unsafe {
                 if prefix {
                     kernels.reg_prefix.launch(
@@ -616,12 +668,24 @@ impl State {
                 )?;
             }
         }
+        self.endpoints(kernels, stream, blocks, need_one)
+    }
+
+    #[expect(unsafe_code, reason = "typed register endpoint reduction")]
+    fn endpoints(
+        &mut self,
+        kernels: &RegRwKernels<Scalar>,
+        stream: Stream<'_>,
+        blocks: u32,
+        need_one: bool,
+    ) -> Result<RegisterScan<Scalar>, CudaError> {
+        let scratch = &mut self.scratch;
         let count = if need_one { TERMS } else { TERMS - 1 };
-        // SAFETY: the preceding kernel emitted count rows of blocks partials.
+        // SAFETY: each scan emitted at least count rows of blocks partials.
         unsafe {
             kernels.reg_reduce.launch(
                 stream,
-                Grid::new(count as u32, THREADS),
+                Grid::new(count as u32, 1024),
                 &scratch.partials,
                 blocks,
                 &mut scratch.out,
