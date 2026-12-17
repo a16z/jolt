@@ -23,10 +23,11 @@ batch challenge point. If the instruction slot declines, the product
 scanner runs that fold itself and publishes the openings for the host
 instruction kernel.
 
-RAM output check builds the mask and the difference between final and
-public memory on worker zero. It reuses the final image from RAM read/write
-when available and needs no trace upload. The optimized host kernel takes
-over at 512 address pairs.
+RAM output check reuses the final image from RAM read/write when available
+and needs no trace upload. Worker zero sums high-address rows with identical
+IO masks, keeping the two possible partial rows separate. The host runs the
+low-address rounds on these sums. A second scan folds the entire final image
+at the low challenges for the remaining rounds and the final opening.
 
 RAM read/write checking supports cycle-first binding on domains with at
 most 2³⁰ cycles and 2³⁰ words. Workers compact mapped accesses from their
