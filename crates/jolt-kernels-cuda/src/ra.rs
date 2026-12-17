@@ -332,7 +332,7 @@ impl VirtualWorker {
                 scales,
                 active_groups,
             } => {
-                let shape = layout.shape;
+                let shape = layout.shape();
                 let cols = shape.columns();
                 let supported = match rows {
                     VirtualRows::Instruction(_) => {
@@ -354,7 +354,7 @@ impl VirtualWorker {
                         },
                     });
                 }
-                let pairs = layout.local / 2;
+                let pairs = layout.local() / 2;
                 let state = State {
                     tables: Tables::new(stream, layout, &scales)?,
                     scratch: RoundScratch::with_terms(
@@ -364,7 +364,7 @@ impl VirtualWorker {
                         pairs,
                         factors(shape) + 1,
                     )?,
-                    shape: layout.shape,
+                    shape,
                     active_groups: dimension(active_groups)?,
                 };
                 let _ = states.insert(id, state);
