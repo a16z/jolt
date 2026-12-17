@@ -171,7 +171,7 @@ pub(super) fn gather_pairs_by_index<F: JoltField, S: ChunkIndexSource>(
 
 /// How [`LazyFoldedRa::bind`] proceeds from `width` branches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum LazyBind {
+pub enum LazyBind {
     /// Double the branch tables and stay lazy.
     Double,
     /// Double the branch tables, then materialize at twice the width.
@@ -183,6 +183,18 @@ pub(super) enum LazyBind {
 }
 
 impl LazyBind {
+    /// With one table of equal size per selector, both alternatives scale
+    /// by the same number of columns, so one column determines the step.
+    pub fn uniform(width: usize, cycles: usize, addresses: usize) -> Self {
+        Self::new(
+            width,
+            DEFAULT_MAX_WIDTH,
+            1,
+            cycles,
+            std::iter::once(width * addresses),
+        )
+    }
+
     /// The step for branch tables of `table_lens` entries, in polynomial
     /// order with `factors` tables per polynomial (only each polynomial's
     /// first table doubles), over `cycles` cycles at `width` of at most

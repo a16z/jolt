@@ -77,10 +77,14 @@ pub use reference::ReferenceBackend;
 
 #[doc(hidden)]
 pub mod __device {
-    pub use crate::optimized::booleanity::BooleanityScanner;
+    pub use crate::optimized::booleanity::{
+        BooleanityCycleScan, BooleanityCycleScanner, BooleanityScanner, OptimizedBooleanityCycle,
+    };
     pub use crate::optimized::bytecode_read_raf::address::{
         BytecodeAddressInput, BytecodeAddressScanner,
     };
+    pub use crate::optimized::bytecode_read_raf::cycle::{BytecodeCycleScanner, BytecodeCycleStep};
+    pub use crate::optimized::bytecode_read_raf::BytecodeCycleInput;
     pub use crate::optimized::claim_reduction::{
         suffix_vars as claim_reduction_suffix_vars, ClaimReductionScanner,
     };
@@ -94,9 +98,12 @@ pub mod __device {
     pub use crate::optimized::instruction_read_raf::device::{
         ReadRafCycle, ReadRafPhase, ReadRafScanner, ReadRafStep, READ_RAF_CHUNK,
     };
+    pub use crate::optimized::lazy_ra::LazyBind;
     pub use crate::optimized::precommitted_reduction::InitialValue;
     pub use crate::optimized::prefix_product::SpartanRound;
+    pub use crate::optimized::ra_scanner::{RaScanner, RaStep};
     pub use crate::optimized::ram_output_check::{RamOutputColumns, RamOutputScanner};
+    pub use crate::optimized::ram_ra_virtualization::RamRaVirtualizationKernel;
     pub use crate::optimized::ram_raf_evaluation::RamRafScanner;
     pub use crate::optimized::ram_read_write::device::{
         DeviceRamReadWrite, RamAddressBind, RamReadWriteScanner,

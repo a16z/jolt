@@ -11,6 +11,7 @@ pub mod abi;
 
 mod booleanity;
 mod bytecode;
+mod bytecode_cycle;
 mod claim_reduction;
 mod hot;
 mod inc;
@@ -18,12 +19,14 @@ mod initial;
 mod input;
 mod instruction;
 mod lookup;
+mod one_hot;
 #[cfg(not(feature = "field-inline"))]
 mod outer;
 mod output;
 mod prefix;
 #[cfg(not(feature = "field-inline"))]
 mod product;
+mod ra;
 mod raf;
 mod ram;
 mod ram_ra;
@@ -56,8 +59,9 @@ use jolt_kernels::{JoltBackend, PrepareKernel};
 use jolt_openings::CommitmentScheme;
 use jolt_verifier::stages::relations::ConcreteSumcheck;
 
-use booleanity::BooleanityAddress;
+use booleanity::{BooleanityAddress, BooleanityCycle};
 use bytecode::Bytecode;
+use bytecode_cycle::BytecodeCycle;
 use claim_reduction::IMAGE;
 use inc::Inc;
 use input::Input;
@@ -67,6 +71,7 @@ use outer::CudaOuter;
 use output::Output;
 #[cfg(not(feature = "field-inline"))]
 use product::CudaProduct;
+use ra::{CudaInstructionRa, CudaRamRaVirtualization};
 use raf::Raf;
 use ram_ra::RamRa;
 use ram_rw::RamRw;
@@ -158,10 +163,16 @@ impl CudaBackend {
         &self,
         mut backend: JoltBackend<Scalar, PCS>,
     ) -> JoltBackend<Scalar, PCS> {
+        backend.bytecode_read_raf_cycle = self.slot(BytecodeCycle, backend.bytecode_read_raf_cycle);
         backend.bytecode_read_raf_address = self.slot(Bytecode, backend.bytecode_read_raf_address);
         backend.inc_claim_reduction = self.slot(Inc, backend.inc_claim_reduction);
         backend.ram_ra_claim_reduction = self.slot(RamRa, backend.ram_ra_claim_reduction);
         backend.booleanity_address = self.slot(BooleanityAddress, backend.booleanity_address);
+        backend.ram_ra_virtualization =
+            self.slot(CudaRamRaVirtualization, backend.ram_ra_virtualization);
+        backend.instruction_ra_virtualization =
+            self.slot(CudaInstructionRa, backend.instruction_ra_virtualization);
+        backend.booleanity_cycle = self.slot(BooleanityCycle, backend.booleanity_cycle);
         backend.instruction_read_raf = self.slot(ReadRaf, backend.instruction_read_raf);
         backend.ram_val_check = self.slot(RamVal, backend.ram_val_check);
         backend.registers_val_evaluation = self.slot(RegVal, backend.registers_val_evaluation);

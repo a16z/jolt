@@ -340,6 +340,41 @@ kernels! {
     }
 }
 
+#[repr(u32)]
+#[derive(Clone, Copy)]
+pub enum SelectorMode {
+    Lazy,
+    Materialize,
+    Fused,
+    Dense,
+}
+
+kernels! {
+    pub struct VirtualKernels<F: CudaField> {
+        /// Cover len/2 pairs in whole warps. lookup holds two limbs per live
+        /// row. columns * bits = 128, bits in 1..=8, four columns per group.
+        /// Non-dense modes read width*columns*2^bits branches. Dense reads
+        /// 2*len*columns fields in src. All but lazy write len*columns
+        /// disjoint fields in dst. Split equality at the given offsets spans
+        /// every pair (log_width < 32). Emit five partials per block.
+        fn instruction_ra(lookup: DevicePtr<u64>, live: u32, columns: u32, bits: u32, active: u32, branches: DevicePtr<F>, src: DevicePtr<F>, dst: DevicePtrMut<F>, len: u32, width: u32, mode: u32, r: F, eq: DevicePtr<F>, inner: u32, outer: u32, log_width: u32, out: DevicePtrMut<F>);
+        /// Same table, split equality and launch contract as instruction_ra,
+        /// with one packed word per live row, 1..=8 columns, the highest
+        /// chunk shift below 32 and columns + 1 partials per block.
+        fn ram_virtual(words: DevicePtr<u32>, live: u32, columns: u32, bits: u32, branches: DevicePtr<F>, src: DevicePtr<F>, dst: DevicePtrMut<F>, len: u32, width: u32, mode: u32, r: F, eq: DevicePtr<F>, inner: u32, outer: u32, log_width: u32, out: DevicePtrMut<F>);
+    }
+}
+
+kernels! {
+    pub struct OneHotKernels<F: CudaField> {
+        /// Cover len entries in a buffer of at least 2*len fields.
+        fn one_hot_double(branches: DevicePtrMut<F>, len: u32, r: F);
+        /// One block of whole warps per output, each reading a disjoint
+        /// column of blocks partials. Output and input buffers do not alias.
+        fn one_hot_reduce(partials: DevicePtr<F>, blocks: u32, out: DevicePtrMut<F>);
+    }
+}
+
 kernels! {
     pub struct BooleanityKernels<F: CudaField> {
         /// Clear one u64 per slot.
@@ -354,11 +389,29 @@ kernels! {
         fn booleanity_scatter(lookup: DevicePtr<u64>, pc: DevicePtr<u32>, mapped: DevicePtr<u32>, live: u32, instruction: u32, bytecode: u32, ram: u32, bits: u32, eq: DevicePtr<F>, log_width: u32, stripes: u32, sums: DevicePtrMut<u64>);
         /// One thread per output bucket. Input is the scatter's sums buffer.
         fn booleanity_reduce(sums: DevicePtr<u64>, buckets: u32, stripes: u32, out: DevicePtrMut<F>);
+        /// Cover pairs with whole warps. Physical columns and shifts follow
+        /// booleanity_scatter. There are columns gamma powers and width
+        /// branch tables of columns * 2^bits values. Lazy and materialize
+        /// modes cover 2*pairs*width rows, fused twice that, all fitting u32.
+        /// Dense reads 4*pairs*columns from src. All but lazy write
+        /// 2*pairs*columns to dst. Split equality at inner/outer covers
+        /// pairs with log_width <32. Emit three partials per block. No aliasing.
+        fn booleanity_cycle(lookup: DevicePtr<u64>, pc: DevicePtr<u32>, mapped: DevicePtr<u32>, live: u32, instruction: u32, bytecode: u32, ram: u32, bits: u32, branches: DevicePtr<F>, src: DevicePtr<F>, dst: DevicePtrMut<F>, pairs: u32, width: u32, mode: u32, r: F, gamma: DevicePtr<F>, active: u32, need_one: u32, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, partials: DevicePtrMut<F>);
     }
 }
 
 kernels! {
     pub struct BytecodeKernels<F: CudaField> {
+        /// Cover len cycles, with live <= len physical rows. 2^log_width divides
+        /// len and log_width < 32. eq holds terms+fused pairs of factors of
+        /// lengths 2^log_width and len/2^log_width. Output one len-column, or
+        /// three when fused is positive.
+        fn bytecode_coefficients(rows: DevicePtr<u8>, live: u32, len: u32, eq: DevicePtr<F>, log_width: u32, terms: u32, fused: u32, entry: F, out: DevicePtrMut<F>);
+        /// Cover len/2 pairs in whole warps. Use live PC entries and the branch
+        /// and dense tables from one_hot::Tables::step. Read one extra column
+        /// (three for fused) of len rows, or 2*len when folding into bound.
+        /// Emit degree <= BYTECODE_MAX_DEGREE partials per block unless gathering.
+        fn bytecode_cycle(pc: DevicePtr<u32>, live: u32, cols: u32, bits: u32, branches: DevicePtr<F>, src: DevicePtr<F>, dst: DevicePtrMut<F>, len: u32, width: u32, mode: u32, r: F, degree: u32, fused: u32, fold: u32, gather: u32, extra: DevicePtr<F>, bound: DevicePtrMut<F>, partials: DevicePtrMut<F>);
         /// Cover n u64 slots of sums.
         fn bytecode_clear(sums: DevicePtrMut<u64>, n: u32);
         /// Cover live complete rows with PC < words. Each stage has 2^log_width
@@ -378,3 +431,5 @@ kernels! {
         fn bytecode_finish(src: DevicePtr<F>, terms: u32, r: F, out: DevicePtrMut<F>);
     }
 }
+
+pub const BYTECODE_MAX_DEGREE: usize = 10;

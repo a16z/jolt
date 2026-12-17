@@ -15,6 +15,7 @@ use jolt_verifier::stages::stage6a::bytecode_read_raf::BytecodeReadRafAddressPha
 use jolt_witness::JoltWitnessPlane;
 
 use crate::abi::BytecodeKernels;
+use crate::bytecode_cycle::CycleTables;
 use crate::hot::Hot;
 use crate::prefix::{dimension, MIN_CYCLES};
 use crate::resident::{ResidentTrace, Runtime};
@@ -26,9 +27,9 @@ type Device = <Scalar as AbiType>::Device;
 type Relation = BytecodeReadRafAddressPhase<Scalar>;
 
 #[cfg(feature = "field-inline")]
-const STAGES: usize = READ_RAF_CYCLE_STAGES + FieldBytecodeLeg::ORDER.len();
+pub(crate) const STAGES: usize = READ_RAF_CYCLE_STAGES + FieldBytecodeLeg::ORDER.len();
 #[cfg(not(feature = "field-inline"))]
-const STAGES: usize = READ_RAF_CYCLE_STAGES;
+pub(crate) const STAGES: usize = READ_RAF_CYCLE_STAGES;
 const HALVES: usize = size_of::<Device>() / size_of::<u32>();
 const _: () = assert!(STAGES < THREADS as usize);
 
@@ -42,14 +43,19 @@ pub(crate) struct Shape {
     height: usize,
 }
 
+pub(crate) fn split(cycles: usize, workers: usize) -> (usize, usize) {
+    let outer = 1usize << (cycles.ilog2() / 2);
+    (cycles / outer, outer / workers)
+}
+
 impl Shape {
     fn new(words: usize, stages: usize, cycles: usize, workers: usize) -> Self {
-        let outer = 1usize << (cycles.ilog2() / 2);
+        let (width, height) = split(cycles, workers);
         Self {
             words,
             stages,
-            width: cycles / outer,
-            height: outer / workers,
+            width,
+            height,
         }
     }
 
@@ -260,7 +266,8 @@ struct Tables {
 }
 
 pub(crate) struct BytecodeWorker {
-    kernels: BytecodeKernels<Scalar>,
+    pub(super) kernels: BytecodeKernels<Scalar>,
+    pub(super) cycles: HashMap<u64, CycleTables>,
     tables: HashMap<u64, Tables>,
 }
 
@@ -280,11 +287,13 @@ impl BytecodeWorker {
         Ok(Self {
             kernels,
             tables: HashMap::new(),
+            cycles: HashMap::new(),
         })
     }
 
     pub fn release(&mut self, id: u64) {
         let _ = self.tables.remove(&id);
+        let _ = self.cycles.remove(&id);
     }
 
     #[expect(unsafe_code, reason = "typed launches on checked bytecode tables")]
