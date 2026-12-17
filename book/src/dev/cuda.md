@@ -63,9 +63,11 @@ bind in place, doubling the distance between surviving rows. The eager
 stage 5 host kernel requests destination bytes only when it needs them.
 
 Stage 5 reduces the RAM read-address claims from RAF evaluation, read/write
-and value checking. Each device computes all three prefix tables in one
-pass over its resident rows. It saves one packed address per physical row
-until the prefix binds, then folds those addresses against the challenges.
+and value checking. RAM read/write retains a packed address per physical
+row on each worker. The reduction computes all three prefix tables from
+these addresses, then folds them against the prefix challenges. When RAM
+read/write ran on the host, the reduction builds the same map from the
+resident rows in the prefix scan.
 The optimized host kernel runs both sets of rounds and checks the openings.
 
 The first admitted slot that needs trace rows uploads them once per

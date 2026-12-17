@@ -80,7 +80,7 @@ struct AddressEq {
 
 // A tile is a contiguous strip of high indices. Each low-index thread
 // reuses its address weight in all three cycle projections.
-template<class F>
+template<bool Cached, class F>
 __device__ void ram_q(const uint8_t *bytes, uint64_t live, uint64_t lowest, unsigned words,
                       AddressEq<F> address, unsigned log_width, unsigned tiles,
                       unsigned tile_rows, uint32_t *mapped, F *partials) {
@@ -98,21 +98,25 @@ __device__ void ram_q(const uint8_t *bytes, uint64_t live, uint64_t lowest, unsi
         const unsigned high = first+i;
         const uint64_t t = uint64_t(high) * width + low;
         if (t >= live) break;
-        const auto access = jolt::ram_word(rows[t], lowest, words);
-        invalid |= access.invalid;
-        // The domain uses at most 31 address bits. Preserve the mapped bit
-        // alongside the index so the suffix fold never revisits trace rows.
-        mapped[t] = (access.word << 1) | access.mapped;
-        if (!access.mapped) continue;
-        const F h = address(access.word);
+        uint32_t entry;
+        if constexpr (Cached) {
+            entry = mapped[t];
+        } else {
+            const auto access = jolt::ram_word(rows[t], lowest, words);
+            invalid |= access.invalid;
+            mapped[t] = entry = access.packed();
+        }
+        if (entry & 1) {
+            const F h = address(entry >> 1);
 #pragma unroll
-        for (int k = 0; k < 3; ++k)
-            sums[k].add_product(h, suffix[k * tiles * tile_rows + high]);
+            for (int k = 0; k < 3; ++k)
+                sums[k].add_product(h, suffix[k * tiles * tile_rows + high]);
+        }
     }
-    F *dest = partials + uint64_t(tile) * 4 * width + low;
+    F *dest = partials + uint64_t(tile) * (Cached ? 3 : 4) * width + low;
 #pragma unroll
     for (int k = 0; k < 3; ++k) dest[k * width] = sums[k].reduce();
-    dest[3 * width] = invalid ? F::from_u64(1) : F{};
+    if constexpr (!Cached) dest[3 * width] = invalid ? F::from_u64(1) : F{};
 }
 
 template<class F>
@@ -158,9 +162,12 @@ __device__ void ram_fold(const uint32_t *mapped, uint64_t live, AddressEq<F> add
     extern "C" __global__ void ram_ra_q__##suffix(                                       \
         const uint8_t *rows, uint64_t live, uint64_t lowest, uint32_t words,             \
         uint32_t log_addr, const F *eq, uint32_t log_width, uint32_t tiles,              \
-        uint32_t tile_rows, uint32_t *mapped, F *partials) {                             \
-        ram_q(rows, live, lowest, words, AddressEq<F>{eq, log_addr}, log_width,          \
-              tiles, tile_rows, mapped, partials);                                       \
+        uint32_t tile_rows, uint32_t cached, uint32_t *mapped, F *partials) {            \
+        const AddressEq<F> address{eq, log_addr};                                        \
+        if (cached) ram_q<true>(rows, live, lowest, words, address, log_width,           \
+                                tiles, tile_rows, mapped, partials);                     \
+        else ram_q<false>(rows, live, lowest, words, address, log_width,                 \
+                          tiles, tile_rows, mapped, partials);                           \
     }                                                                                    \
     extern "C" __global__ void ram_ra_fold__##suffix(                                    \
         const uint32_t *mapped, uint64_t live, const F *eq, uint32_t log_addr,           \

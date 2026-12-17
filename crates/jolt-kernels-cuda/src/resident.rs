@@ -155,6 +155,7 @@ impl GangService for Worker {
                 id,
                 Self::rows(&self.traces, id)?,
                 &self.reductions,
+                &mut self.ram_rw,
                 scan,
             )?,
             Request::RamVal(scan) => {
