@@ -719,6 +719,7 @@ mod matrix {
                         "bytecode_read_raf::AddressKernel",
                         format!("jolt_kernels::optimized::bytecode_read_raf::address::DeviceBytecodeAddress<{scalar}, jolt_kernels_cuda::bytecode::CudaBytecodeAddress>"),
                     ),
+                    #[cfg(not(feature = "akita"))]
                     (
                         "IncClaimReduction::prepare",
                         "IncKernel",
