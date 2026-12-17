@@ -1,14 +1,14 @@
 use jolt_claims::protocols::jolt::geometry::ra::JoltRaPolynomialLayout;
 use jolt_field::Ring;
 use jolt_kernels::{
-    PrepareKernel, ProofSession, ProverInputs, ReferenceBackend, SumcheckKernelError,
+    KernelError, PrepareKernel, ProofSession, ProverInputs, ReferenceBackend, SumcheckKernelError,
 };
 use jolt_verifier::stages::stage7::hamming_weight_claim_reduction::{
     HammingWeightClaimReduction, HammingWeightClaimReductionChallenges,
     HammingWeightClaimReductionDimensions,
 };
 
-use super::{check_rounds, fixture_with_addresses, reference_input_claim};
+use super::{check_rounds, fixture_with_addresses, fixture_with_ram, reference_input_claim};
 use crate::{CudaBackend, CudaConfig, CudaHamming, Policy, Scalar};
 
 #[test]
@@ -53,8 +53,13 @@ fn hamming_matches_reference_with_cold_padded_rows() -> Result<(), SumcheckKerne
         ..Default::default()
     })
     .unwrap();
-    let mut actual = backend
-        .slot(CudaHamming, Box::new(ReferenceBackend))
+    let slot = backend.slot(CudaHamming, Box::new(ReferenceBackend));
+    let wider = fixture_with_ram(log_t, 1, 512, |_| 0);
+    assert!(matches!(
+        slot.prepare(&mut ProofSession::default(), &wider, inputs()),
+        Err(KernelError::InvariantViolation { .. })
+    ));
+    let mut actual = slot
         .prepare(&mut ProofSession::default(), &witness, inputs())
         .unwrap();
     assert!(actual.implementation().contains("CudaHistogram"));

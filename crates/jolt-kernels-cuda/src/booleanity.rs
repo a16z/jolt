@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use jolt_claims::protocols::jolt::geometry::booleanity::BooleanityDimensions;
+use jolt_claims::protocols::jolt::geometry::committed_openings;
 use jolt_claims::protocols::jolt::geometry::ra::JoltRaPolynomialLayout;
+use jolt_claims::protocols::jolt::{JoltCommittedPolynomial, JoltPolynomialId};
 use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Module, Stream, Violation};
 use jolt_field::Zero;
 use jolt_kernels::__device::{
@@ -202,6 +204,35 @@ impl OneHotScanner<Scalar> for CudaHistogram {
         layout: JoltRaPolynomialLayout,
         chunk_bits: usize,
     ) -> Result<Vec<Vec<Scalar>>, KernelError<Scalar>> {
+        // The number of digits fixes the significance of each column. Even
+        // omitting a valid trailing column would change the selector shifts.
+        let is_ra = |id: &JoltCommittedPolynomial| {
+            matches!(
+                id,
+                JoltCommittedPolynomial::InstructionRa(_)
+                    | JoltCommittedPolynomial::BytecodeRa(_)
+                    | JoltCommittedPolynomial::RamRa(_)
+            )
+        };
+        let expected = committed_openings::proof_commitment_order(layout);
+        if witness
+            .committed_order()?
+            .into_iter()
+            .filter(is_ra)
+            .ne(expected.into_iter().filter(is_ra))
+        {
+            return Err(KernelError::InvariantViolation {
+                reason: "one-hot histogram layout disagrees with the witness",
+            });
+        }
+        for id in layout.committed_polynomials() {
+            if witness.shape(JoltPolynomialId::Committed(id))?.log_rows != point.len() + chunk_bits
+            {
+                return Err(KernelError::InvariantViolation {
+                    reason: "one-hot histogram dimensions disagree with the witness",
+                });
+            }
+        }
         let _ = self.trace.ensure_lookup().map_err(device_error)?;
         self.trace.ensure_hot(witness)?;
         let eq = TensorEqTable::new(point);
