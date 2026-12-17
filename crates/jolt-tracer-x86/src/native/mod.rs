@@ -30,7 +30,7 @@ use state::{ExitReason, GuestState, HostContext, MachineExit, Observation};
 /// traces and chunk replays reuse it.
 pub struct X86TracerBackend {
     cache: Option<CachedProgram>,
-    /// Minimum row distance between checkpoint snapshots in [`Self::execute`]
+    /// Minimum target spacing between checkpoint snapshots in [`Self::execute`]
     /// (each carries a memory image; `skip_rows` covers the gap to the
     /// chunk mark). Production default is [`MIN_SPACING_ROWS`]; tests lower it
     /// to force the pause/resume machinery on small guests.
@@ -610,12 +610,16 @@ impl ChunkedExecutionBackend for X86TracerBackend {
             Boundary::capture(&guest, &host, &plane, inputs.memory_config),
         ));
 
-        // Run in increments, capturing a boundary at each pause. Checkpoints
-        // carry a memory image, so they are spaced at least this far apart
-        // regardless of how small chunk_size is; `skip_rows` covers the gap.
+        // A group can overshoot a pause by at most its length minus one.
+        // Aim that far before each absolute mark. Measuring from the last
+        // pause accumulates drift and can force almost a whole chunk of replay.
         let spacing = chunk_size.max(self.min_checkpoint_spacing_rows);
         loop {
-            guest.row_limit = (guest.trace_len as usize + spacing) as u64;
+            guest.row_limit = if max_group_rows <= spacing {
+                boundaries.len().saturating_mul(spacing) - (max_group_rows - 1)
+            } else {
+                (guest.trace_len as usize).saturating_add(spacing)
+            } as u64;
             compiled.run_pausable(&mut guest)?;
             if guest.exit == ExitReason::Paused as u64 {
                 guest.exit = ExitReason::Running as u64;
