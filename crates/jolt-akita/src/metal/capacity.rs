@@ -363,11 +363,13 @@ pub(crate) fn clear_pooled_cycle_rows_pin_for_test() {
     *lock_unpoison(&POOLED_CYCLE_ROWS_PIN) = None;
 }
 
+/// Returns `None` unless `words` starts at `backing_ptr`.
+///
 /// # Safety
 ///
-/// `backing_ptr` must equal `words.as_ptr() as usize`, and the owner must call
+/// The owner of the allocation starting at `backing_ptr` must call
 /// [`release_pooled_cycle_rows_pin`] strictly before mutating, freeing, or
-/// reallocating that backing allocation.
+/// reallocating it.
 #[expect(
     unsafe_code,
     reason = "upholds caller's pooled backing lifetime contract"
@@ -422,11 +424,14 @@ pub(crate) unsafe fn ensure_pooled_u64_pin(
 pub(crate) type InteriorZeroCopyU64s<'a> =
     InteriorZeroCopy<'a, u64, Arc<PinnedReadOnlyBuffer<u64>>>;
 
+/// Caches the no-copy pin past this borrow only when `pooled_backing_ptr` is
+/// `Some(words.as_ptr() as usize)`.
+///
 /// # Safety
 ///
-/// When `pooled_backing_ptr` is `Some(ptr)`, `ptr` must equal `words.as_ptr() as usize`,
-/// and the owner must call [`release_pooled_cycle_rows_pin`] strictly before freeing or
-/// reallocating that memory, and must not mutate it while in use.
+/// When `pooled_backing_ptr` is `Some(ptr)`, the owner of the allocation starting at `ptr`
+/// must call [`release_pooled_cycle_rows_pin`] strictly before mutating, freeing, or
+/// reallocating it.
 #[expect(
     unsafe_code,
     reason = "upholds caller's pooled backing lifetime contract when Some"

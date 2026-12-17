@@ -7,9 +7,9 @@ use crate::optimized::constant_suffix::ConstantSuffix;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 use crate::optimized::instruction_read_raf::InstructionCycleRow;
 use crate::{KernelError, ProofSession};
-#[cfg(all(feature = "metal", target_os = "macos"))]
-use jolt_akita::PackedCycleRowsView;
 use jolt_akita::{no_selected_row, PackedK16Layout, TraceOneHotRows};
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use jolt_akita::{PackedCycleRowsView, PooledCycleRows};
 use jolt_claims::protocols::jolt::geometry::ra::JoltRaPolynomialLayout;
 use jolt_claims::protocols::jolt::lattice::strategy::OneHotTraceLayoutPlan;
 use jolt_field::JoltField;
@@ -496,8 +496,15 @@ impl TraceOneHotRows for OneHotTraceRows {
         if reps.is_empty() {
             return None;
         }
+        let words = InstructionCycleRow::as_u64_words_slice(reps);
+        // SAFETY: a pooled `ConstantSuffix` hands its rows to `drop_instruction_cycle_rows` or
+        // `return_instruction_cycle_rows` (optimized/instruction_read_raf.rs), which call
+        // `release_pooled_cycle_rows_pin` before the rows are freed or refilled.
+        let pooled = cycle_rows
+            .is_pooled()
+            .then(|| unsafe { PooledCycleRows::new(words) });
         Some(PackedCycleRowsView {
-            words: InstructionCycleRow::as_u64_words_slice(reps),
+            words,
             stride_u64: InstructionCycleRow::AKITA_STRIDE_U64,
             lookup_hi_off: InstructionCycleRow::AKITA_LOOKUP_HI_OFF,
             lookup_lo_off: InstructionCycleRow::AKITA_LOOKUP_LO_OFF,
@@ -505,7 +512,7 @@ impl TraceOneHotRows for OneHotTraceRows {
             bytecode_mask: InstructionCycleRow::AKITA_BYTECODE_MASK,
             ram_plus_one_off: InstructionCycleRow::AKITA_RAM_PLUS_ONE_OFF,
             num_reps: reps.len(),
-            pooled_backing_ptr: cycle_rows.is_pooled().then_some(reps.as_ptr() as usize),
+            pooled,
         })
     }
 }

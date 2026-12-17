@@ -1,3 +1,5 @@
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use std::marker::PhantomData;
 use std::{
     borrow::Cow,
     fmt::{Debug, Formatter, Result as FmtResult},
@@ -48,9 +50,40 @@ pub struct PackedCycleRowsView<'a> {
     pub bytecode_mask: u64,
     pub ram_plus_one_off: usize,
     pub num_reps: usize,
-    /// If `Some(ptr)` (`== words.as_ptr() as usize`), caller releases the pin via
-    /// `release_pooled_cycle_rows_pin(ptr)` before mutating or freeing `words`.
-    pub pooled_backing_ptr: Option<usize>,
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub pooled: Option<PooledCycleRows<'a>>,
+}
+
+/// The release promise of a pooled cycle-row allocation, which lets Metal keep
+/// a no-copy mapping of its pages after the view is gone.
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[derive(Clone, Copy, Debug)]
+pub struct PooledCycleRows<'a> {
+    backing_ptr: usize,
+    /// Ties the promise to the borrow of `words`: safe code cannot replay it
+    /// over a later allocation at the same address.
+    words: PhantomData<&'a [u64]>,
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+impl<'a> PooledCycleRows<'a> {
+    /// # Safety
+    ///
+    /// `words` starts a pooled allocation whose owner calls
+    /// [`release_pooled_cycle_rows_pin`](crate::release_pooled_cycle_rows_pin)
+    /// with `words.as_ptr() as usize` strictly before it mutates, frees or
+    /// reallocates that allocation.
+    #[expect(unsafe_code, reason = "declares the pooled-pin release contract")]
+    pub unsafe fn new(words: &'a [u64]) -> Self {
+        Self {
+            backing_ptr: words.as_ptr() as usize,
+            words: PhantomData,
+        }
+    }
+
+    pub(crate) fn backing_ptr(self) -> usize {
+        self.backing_ptr
+    }
 }
 
 /// Row-major source for the native columns in `OneHotTrace`.

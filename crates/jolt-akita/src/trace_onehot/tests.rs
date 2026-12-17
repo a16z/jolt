@@ -1488,6 +1488,10 @@ impl TraceOneHotRows for CycleRowsFixture {
     }
     fn packed_cycle_rows(&self) -> Option<PackedCycleRowsView<'_>> {
         let words = self.words_slice();
+        #[expect(unsafe_code, reason = "pooled fixtures release their pin before drop")]
+        // SAFETY: the one test that builds a pooled fixture calls
+        // `release_pooled_cycle_rows_pin` before dropping it.
+        let pooled = self.pooled.then(|| unsafe { PooledCycleRows::new(words) });
         Some(PackedCycleRowsView {
             words,
             stride_u64: Self::STRIDE,
@@ -1497,7 +1501,7 @@ impl TraceOneHotRows for CycleRowsFixture {
             bytecode_mask: Self::BC_MASK,
             ram_plus_one_off: 2,
             num_reps: self.num_reps,
-            pooled_backing_ptr: self.pooled.then_some(words.as_ptr() as usize),
+            pooled,
         })
     }
 }

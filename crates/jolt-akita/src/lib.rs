@@ -54,11 +54,11 @@ pub use native_batching::{
     AkitaNativeBatchPolynomials, AkitaNativeBatchStatement, AkitaNativeBatching,
 };
 pub use scheme::{AkitaProverTranscript, AkitaScheme, TraceOneHotCommitment};
-#[cfg(all(feature = "metal", target_os = "macos"))]
-pub use trace_onehot::enable_metal_pcs;
 pub use trace_onehot::{
     no_selected_row, PackedCycleRowsView, PackedK16Layout, TraceOneHotColumn, TraceOneHotRows,
 };
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub use trace_onehot::{enable_metal_pcs, PooledCycleRows};
 
 /// Jolt↔Akita basis-order bridging for adapter and backend benchmarks.
 #[doc(hidden)]

@@ -632,7 +632,7 @@ mod tests {
                 bytecode_mask: BYTECODE_MASK,
                 ram_plus_one_off: 2,
                 num_reps: self.num_reps,
-                pooled_backing_ptr: None,
+                pooled: None,
             })
         }
         fn fill_packed_k16_planes(

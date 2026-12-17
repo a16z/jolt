@@ -23,7 +23,7 @@ use crate::metal::capacity::{
     wait_prewire_job, wrap_u64_slice, PrewireDone,
 };
 use crate::metal::relation_prefix::{alloc_opt as shared_alloc_opt, U64_FROM_HALVES_MSL};
-use crate::trace_onehot::source::TraceOneHotColumn;
+use crate::trace_onehot::source::{PooledCycleRows, TraceOneHotColumn};
 
 const CONTEXT: &str = "Metal compact trace fold";
 
@@ -252,7 +252,7 @@ pub(in crate::trace_onehot) fn prewire_cycle_rows_with_min_bytes<const D: usize>
     let Some(cycle_rows) = source.rows.packed_cycle_rows() else {
         return;
     };
-    let Some(backing_ptr) = cycle_rows.pooled_backing_ptr else {
+    let Some(backing_ptr) = cycle_rows.pooled.map(PooledCycleRows::backing_ptr) else {
         return;
     };
     let Some(used_words) = cycle_rows.num_reps.checked_mul(cycle_rows.stride_u64) else {
@@ -284,10 +284,10 @@ pub(in crate::trace_onehot) fn prewire_cycle_rows_with_min_bytes<const D: usize>
 
     #[expect(
         unsafe_code,
-        reason = "upholds PackedCycleRowsView pooled pin contract"
+        reason = "upholds the PooledCycleRows::new release contract"
     )]
-    // SAFETY: `backing_ptr` is `Some` only for pooled `ConstantSuffix<InstructionCycleRow>`
-    // whose drop/return path calls `release_pooled_cycle_rows_pin` before mutating or freeing.
+    // SAFETY: `backing_ptr` comes from `PooledCycleRows::new`: the owner of the allocation it
+    // starts releases the pin strictly before mutating, freeing or reallocating it.
     let Ok(Some(pin)) = (unsafe {
         ensure_pooled_u64_pin(
             &runtime.device,
@@ -467,7 +467,8 @@ pub(in crate::trace_onehot) fn try_fold_all_cycle_rows_direct(
             }
         }
     }
-    let _release_pin = ReleasePinOnDrop(cycle_rows.pooled_backing_ptr);
+    let pooled_backing_ptr = cycle_rows.pooled.map(PooledCycleRows::backing_ptr);
+    let _release_pin = ReleasePinOnDrop(pooled_backing_ptr);
 
     let (stride_u64, num_reps) = (cycle_rows.stride_u64, cycle_rows.num_reps);
     let Some(used_words) = num_reps.checked_mul(stride_u64) else {
@@ -553,19 +554,20 @@ pub(in crate::trace_onehot) fn try_fold_all_cycle_rows_direct(
     };
 
     // Wait for background pre-wire after host packing and small uploads to maximize overlap.
-    wait_prewire_job(cycle_rows.pooled_backing_ptr);
+    wait_prewire_job(pooled_backing_ptr);
 
     #[expect(
         unsafe_code,
-        reason = "upholds PackedCycleRowsView pooled pin contract"
+        reason = "upholds the PooledCycleRows::new release contract"
     )]
-    // SAFETY: `pooled_backing_ptr`, when `Some`, upholds the `release_pooled_cycle_rows_pin`
-    // contract, and `_release_pin` drops strictly after `wrapped_words`.
+    // SAFETY: `pooled_backing_ptr`, when `Some`, comes from `PooledCycleRows::new`: the owner of
+    // the allocation it starts releases the pin strictly before mutating, freeing or
+    // reallocating it. `_release_pin` drops strictly after `wrapped_words`.
     let Some(wrapped_words) = (unsafe {
         wrap_u64_slice(
             &runtime.device,
             &cycle_rows.words[..used_words],
-            cycle_rows.pooled_backing_ptr,
+            pooled_backing_ptr,
         )
     })
     .map_err(metal_error)?
@@ -862,7 +864,7 @@ mod tests {
                     bytecode_mask: 0,
                     ram_plus_one_off: 3,
                     num_reps: self.num_reps,
-                    pooled_backing_ptr: None,
+                    pooled: None,
                 })
             }
         }
