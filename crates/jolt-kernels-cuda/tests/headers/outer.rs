@@ -170,6 +170,37 @@ __device__ constexpr int extension[domain-1][domain] = {{",
             }
         }
     }
+    let mut flags = Vec::new();
+    let mut wide = Vec::new();
+    let mut small = Vec::new();
+    for (i, input) in SPARTAN_OUTER_R1CS_INPUTS.iter().take(WIRES - 1).enumerate() {
+        let is_bit = matches!(
+            input,
+            Input::ShouldBranch
+                | Input::NextIsVirtual
+                | Input::NextIsFirstInSequence
+                | Input::OpFlags(_)
+        );
+        if masks[i + 1] & 5 != 0 {
+            assert!(is_bit, "a cached Az guard must be Boolean");
+        }
+        let group = if is_bit {
+            &mut flags
+        } else if matches!(
+            input,
+            Input::RightInstructionInput | Input::Product | Input::Imm | Input::RightLookupOperand
+        ) {
+            &mut wide
+        } else {
+            &mut small
+        };
+        group.push((i + 1).to_string());
+    }
+    assert!(masks[1..].iter().filter(|&&m| m & 5 != 0).count() <= 14);
+    let wide_count = wide.len();
+    wide.extend(flags);
+    let mixed = wide.join(", ");
+    let words = small.join(", ");
     let masks = masks
         .iter()
         .map(u8::to_string)
@@ -177,7 +208,7 @@ __device__ constexpr int extension[domain-1][domain] = {{",
         .join(", ");
     let _ = writeln!(
         s,
-        "    }}\n}};\n__device__ constexpr unsigned forms[wires] = {{{masks}}};\n}}"
+        "    }}\n}};\n__device__ constexpr unsigned forms[wires] = {{{masks}}};\nconstexpr int wide = {wide_count};\n__device__ constexpr unsigned mixed[] = {{{mixed}}}, words[] = {{{words}}};\n}}"
     );
     s
 }

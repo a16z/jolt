@@ -64,15 +64,24 @@ kernels! {
         /// otherwise 4 per wire per offset in width/2. Grid, eq and out
         /// match outer_round. If write is set, bound holds 4*pairs entries.
         fn outer_tables(rows: DevicePtr<u8>, live: u64, next_upc: u64, next_bits: u64, pairs: u32, weights: DevicePtr<F>, width: u32, write: u32, bound: DevicePtrMut<F>, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, out: DevicePtrMut<F>);
+        /// Same rows, pair coverage and partials as outer_tables at width 1.
+        /// Cache has pairs >= 1024 fields, starting with 8 coefficients per wire.
+        /// Write two Bz values per pair and guard tables and masks in the cache.
+        fn outer_cache(rows: DevicePtr<u8>, live: u64, next_upc: u64, next_bits: u64, pairs: u32, cache: DevicePtrMut<F>, bz: DevicePtrMut<F>, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, out: DevicePtrMut<F>);
+        /// Consume outer_cache at half its pair count. Bind 4*pairs Bz entries
+        /// in place into 4*pairs Az/Bz entries. Grid, eq and out match outer_round.
+        fn outer_cached_bind(cache: DevicePtr<F>, pairs: u32, r: F, data: DevicePtrMut<F>, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, out: DevicePtrMut<F>);
         /// One thread per cycle, one partial per extended node per block.
-        /// Use whole warps. The block size and width must be powers of two.
-        /// `width` divides `cycles` and `5*width` fits u32. `eq` holds five width-sized
+        /// Use whole warps, 256 threads for Fp128. Block size and width must be
+        /// powers of two. `width` divides `cycles` and `5*width` fits u32.
+        /// `eq` holds five width-sized
         /// factors followed by `cycles/width` outer weights.
         fn outer_uniskip(rows: DevicePtr<u8>, live: u64, next_upc: u64, next_bits: u64, cycles: u32, eq: DevicePtr<F>, width: u32, out: DevicePtrMut<F>);
         /// Use whole warps. `width` divides `cycles`, is positive and `2*width` fits u32.
         /// eq holds two width-sized factors followed by cycles/width outer weights.
-        /// With one group, cover cycles with one thread each. Otherwise launch
-        /// cycles/width blocks per group. Emit one partial per block per wire in its group.
+        /// BN254 uses cycles/width blocks per group. Fp128 interleaves two
+        /// groups on an even grid of 256-thread blocks. Emit one partial
+        /// per block per wire in its group.
         fn outer_openings(rows: DevicePtr<u8>, live: u64, next_upc: u64, next_bits: u64, cycles: u32, eq: DevicePtr<F>, width: u32, out: DevicePtrMut<F>);
         /// Cover pairs with one thread per pair in blocks of whole warps.
         /// log_width is below 32 and 2^log_width divides pairs. eq has 2^log_width
@@ -80,20 +89,18 @@ kernels! {
         /// Bind 8*pairs entries to a distinct 4*pairs buffer. Emit three
         /// endpoint partials per block.
         fn outer_round(tables: DevicePtr<F>, pairs: u32, r: F, bound: DevicePtrMut<F>, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, out: DevicePtrMut<F>);
-        /// One block of whole warps per column, summing `blocks` partials
-        /// from column-major storage into one output per column.
-        fn outer_reduce(partials: DevicePtr<F>, blocks: u32, out: DevicePtrMut<F>);
+        /// Launch chunks whole-warp blocks per column, reducing blocks
+        /// partials to chunks sums in disjoint column-major storage.
+        fn outer_reduce(partials: DevicePtr<F>, blocks: u32, chunks: u32, out: DevicePtrMut<F>);
     }
 }
 
-// BN254 benefits from amortizing reductions over an inner equality table.
-// The smaller Fp128 field is faster processing all wires in a single pass.
 impl OuterKernels<Fr> {
     pub const OPENING_GROUPS: u32 = 6;
 }
 
 impl OuterKernels<Fp128> {
-    pub const OPENING_GROUPS: u32 = 1;
+    pub const OPENING_GROUPS: u32 = 2;
 }
 
 kernels! {

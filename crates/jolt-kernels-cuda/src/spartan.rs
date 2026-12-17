@@ -8,11 +8,11 @@ use jolt_kernels::SumcheckKernelError;
 use jolt_riscv::JoltTraceRow;
 
 use crate::abi::{OuterKernels, ProductKernels};
-use crate::outer::{INPUTS, NODES};
+use crate::outer::{self, INPUTS, NODES};
 use crate::resident::ResidentTrace;
 use crate::rounds::{
-    combine, dense_rows, download, round_error, upload, BindPrefix, Buffer, Factors, RoundPlan,
-    RoundScratch, HOST_PAIRS, THREADS,
+    combine, dense_rows, download, reduction_chunks, round_error, upload, BindPrefix, Buffer,
+    Factors, RoundPlan, RoundScratch, HOST_PAIRS, REDUCE_THREADS, THREADS,
 };
 use crate::uniskip::Next;
 use crate::Scalar;
@@ -24,7 +24,6 @@ impl Next {
 }
 
 // Product keeps one [L,R] row per cycle plus a half-size bind target.
-// Outer has two streams, with twice the budget and the same prefix depth.
 const PRODUCT_BYTES: usize = 3 << 30;
 
 pub(crate) fn dense_cycles(local: usize) -> usize {
@@ -157,7 +156,13 @@ struct Tables {
 
 struct Rounds {
     scratch: RoundScratch,
-    prefix: Option<Prefix>,
+    stage: Stage,
+}
+
+enum Stage {
+    Prefix(Prefix),
+    Cached,
+    Dense,
 }
 
 impl SpartanWorker {
@@ -213,29 +218,54 @@ impl SpartanWorker {
             operation: "Spartan grid",
             violation: Violation::LaunchDimension { len: terms },
         })?;
-        const GROUPS: u32 = OuterKernels::<Scalar>::OPENING_GROUPS;
-        let (blocks, groups) = match &scan {
-            Scan::OuterRows {
-                eq, uniskip: false, ..
-            } if GROUPS > 1 => (n / eq.width as u32, GROUPS),
-            _ => (n.div_ceil(THREADS), 1),
+        let (blocks, groups, threads) = match &scan {
+            Scan::OuterRows { eq, uniskip, .. } => outer::grid(n, eq.width as u32, *uniskip),
+            _ => (n.div_ceil(THREADS), 1, THREADS),
         };
-        let grid = Grid::new(blocks * groups, THREADS);
-        let reduce = |partials: &Buffer, out: &mut Buffer| {
-            // SAFETY: the preceding kernel wrote one row of blocks per output.
-            unsafe {
-                self.outer.outer_reduce.launch(
-                    stream,
-                    Grid::new(out.len() as u32, THREADS),
-                    partials,
-                    blocks,
-                    out,
-                )
+        let grid = Grid::new(blocks * groups, threads);
+        let reduce = |partials: &Buffer, out: &mut Buffer, spare: Option<&mut Buffer>| {
+            let columns = out.len() as u32;
+            let pass = |src: &Buffer, count: u32, chunks: u32, dst: &mut Buffer| {
+                let needed = (columns * chunks) as usize;
+                if dst.len() < needed {
+                    return Err(CudaError::Contract {
+                        operation: "Spartan reduction",
+                        violation: Violation::LengthMismatch {
+                            from: dst.len(),
+                            to: needed,
+                        },
+                    });
+                }
+                // SAFETY: the preceding kernel wrote one row of count
+                // partials per column. Each chunk produces one field.
+                unsafe {
+                    self.outer.outer_reduce.launch(
+                        stream,
+                        Grid::new(columns * chunks, REDUCE_THREADS),
+                        src,
+                        count,
+                        chunks,
+                        dst,
+                    )
+                }
+            };
+            let chunks = reduction_chunks(blocks);
+            if chunks == 1 {
+                return pass(partials, blocks, 1, out);
             }
+            let mut temp;
+            let intermediate = if let Some(spare) = spare {
+                spare
+            } else {
+                temp = Buffer::alloc(stream, (columns * chunks) as usize)?;
+                &mut temp
+            };
+            pass(partials, blocks, chunks, intermediate)?;
+            pass(intermediate, chunks, 1, out)
         };
         let mut partials = Buffer::alloc(stream, blocks as usize * columns)?;
         let reserve = match &scan {
-            Scan::OuterRows { uniskip: true, .. } => Some(dense_cycles(terms)),
+            Scan::OuterRows { uniskip: true, .. } => Some(outer::dense_cycles(terms)),
             Scan::ProductUniskip { .. } => Some(dense_cycles(terms) / 2),
             _ => None,
         };
@@ -245,8 +275,8 @@ impl SpartanWorker {
                 let width = eq.width as u32;
                 // SAFETY: live bounds all row reads. Factors::shards supplies
                 // one width per scale and terms/width high weights. Each
-                // block emits one partial per column in its group. Grouped
-                // openings have one block per outer weight in each group.
+                // block emits one partial per column in its group. Fp128
+                // uses two interleaved groups of 256-thread blocks.
                 unsafe {
                     if uniskip {
                         self.outer.outer_uniskip.launch(
@@ -289,10 +319,9 @@ impl SpartanWorker {
                         violation: Violation::MissingAllocation,
                     });
                 };
-                let dense = dense_cycles(local);
                 let (pairs, dense) = match source {
-                    Source::Outer(_) => (local, dense),
-                    Source::Product(_) => (local / 2, dense / 2),
+                    Source::Outer(_) => (local, outer::dense_cycles(local)),
+                    Source::Product(_) => (local / 2, dense_cycles(local) / 2),
                 };
                 for (from, to) in [
                     (tables.data.len(), 4 * dense),
@@ -307,7 +336,7 @@ impl SpartanWorker {
                 }
                 tables.rounds = Some(Rounds {
                     scratch: RoundScratch::new(stream, plan, pairs)?,
-                    prefix: Some(Prefix {
+                    stage: Stage::Prefix(Prefix {
                         next,
                         source,
                         point: BindPrefix::default(),
@@ -359,7 +388,7 @@ impl SpartanWorker {
                 let Some(Tables {
                     data,
                     spare,
-                    rounds: Some(Rounds { scratch, prefix }),
+                    rounds: Some(Rounds { scratch, stage }),
                 }) = self.tables.get_mut(&id)
                 else {
                     return Err(CudaError::Contract {
@@ -368,8 +397,13 @@ impl SpartanWorker {
                     });
                 };
                 let eq = scratch.next(terms, bind.is_some())?;
-                if let Some(front) = prefix {
+                if let Stage::Prefix(front) = stage {
                     let write = data.len() == 4 * terms;
+                    let cache = cfg!(feature = "akita")
+                        && matches!(front.source, Source::Outer(_))
+                        && bind.is_none()
+                        && terms >= 1024
+                        && data.len() == 2 * terms;
                     let width = front.coefficients(stream, spare, bind)?;
                     let next = front.next;
                     // SAFETY: local is a power of two below 2^32, so the
@@ -377,8 +411,27 @@ impl SpartanWorker {
                     // materialize checks the wire count. coefficients packs
                     // one scaled row per offset. live bounds all trace reads.
                     // RoundScratch::next validates the pair and factor ranges.
+                    // At depth one, spare has terms fields, enough for
+                    // 8*(INPUTS+1) coefficients, 512 guard entries and
+                    // one u16 mask per cycle. Data fits both Bz values.
                     unsafe {
                         match front.source {
+                            Source::Outer(_) if cache => self.outer.outer_cache.launch(
+                                stream,
+                                grid,
+                                rows,
+                                live,
+                                next.upc,
+                                next.bits,
+                                n,
+                                spare,
+                                data,
+                                &scratch.weights,
+                                eq.log_width,
+                                eq.inner,
+                                eq.outer,
+                                &mut scratch.partials,
+                            )?,
                             Source::Outer(_) => self.outer.outer_tables.launch(
                                 stream,
                                 grid,
@@ -417,48 +470,73 @@ impl SpartanWorker {
                         }
                     }
                     if write {
-                        *prefix = None;
+                        *stage = Stage::Dense;
+                    } else if cache {
+                        *stage = Stage::Cached;
                     }
                 } else {
                     let r = bind.ok_or(CudaError::Contract {
                         operation: "Spartan dense bind",
                         violation: Violation::MissingAllocation,
                     })?;
-                    // SAFETY: each bind halves the previous pair count.
-                    // The prefix initialized data and spare fits 4*terms.
-                    unsafe {
-                        self.outer.outer_round.launch(
-                            stream,
-                            grid,
-                            data,
-                            n,
-                            r,
-                            spare,
-                            &scratch.weights,
-                            eq.log_width,
-                            eq.inner,
-                            eq.outer,
-                            &mut scratch.partials,
-                        )?;
+                    if matches!(stage, Stage::Cached) {
+                        // SAFETY: the cache transition occurs exactly once,
+                        // after outer_cache wrote two Bz values and a guard
+                        // mask per cycle. Each thread owns two cycles.
+                        unsafe {
+                            self.outer.outer_cached_bind.launch(
+                                stream,
+                                grid,
+                                spare,
+                                n,
+                                r,
+                                data,
+                                &scratch.weights,
+                                eq.log_width,
+                                eq.inner,
+                                eq.outer,
+                                &mut scratch.partials,
+                            )?;
+                        }
+                        *stage = Stage::Dense;
+                    } else {
+                        // SAFETY: each bind halves the previous pair count.
+                        // The prefix initialized data and spare fits 4*terms.
+                        unsafe {
+                            self.outer.outer_round.launch(
+                                stream,
+                                grid,
+                                data,
+                                n,
+                                r,
+                                spare,
+                                &scratch.weights,
+                                eq.log_width,
+                                eq.inner,
+                                eq.outer,
+                                &mut scratch.partials,
+                            )?;
+                        }
+                        std::mem::swap(data, spare);
                     }
-                    std::mem::swap(data, spare);
                 }
                 if terms <= HOST_PAIRS {
                     let result = download(stream, data, 4 * terms)?;
                     self.release(id);
                     return Ok(result);
                 }
-                reduce(&scratch.partials, &mut scratch.out)?;
+                let temp = (!matches!(stage, Stage::Cached)).then_some(spare);
+                reduce(&scratch.partials, &mut scratch.out, temp)?;
                 return download(stream, &scratch.out, scratch.out.len());
             }
         }
         let mut out = Buffer::alloc(stream, columns)?;
-        reduce(&partials, &mut out)?;
         if let Some(pairs) = reserve {
             // Grow the pool while the uni-skip runs. Both allocations were
             // admitted with the front and share the reduction's stream.
             let data = Buffer::alloc(stream, 4 * pairs)?;
-            let spare = Buffer::alloc(stream, 2 * pairs)?;
+            let mut spare = Buffer::alloc(stream, 2 * pairs)?;
+            reduce(&partials, &mut out, Some(&mut spare))?;
             let _ = self.tables.insert(
                 id,
                 Tables {
@@ -467,6 +545,8 @@ impl SpartanWorker {
                     rounds: None,
                 },
             );
+        } else {
+            reduce(&partials, &mut out, None)?;
         }
         download(stream, &out, columns)
     }
