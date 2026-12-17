@@ -1,6 +1,7 @@
 //! Platform backends. `macos` wraps Metal; `unsupported` has the same
 //! crate-internal surface with uninhabited types, so every public type
-//! compiles everywhere and only `Device::system_default` can be reached.
+//! compiles everywhere and only `Device::system_default` and
+//! `host_page_size` can be reached.
 
 use std::time::Duration;
 

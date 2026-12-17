@@ -436,7 +436,8 @@ impl MetalDigitMatVec {
         .then(|| {
             #[expect(unsafe_code, reason = "zero-copy Metal mapping of page-aligned slice")]
             // SAFETY: `coeffs_words` is page-aligned with page-multiple byte length
-            // and stays immutable for the synchronous dispatch below.
+            // and stays immutable for the synchronous dispatch below; the handle
+            // drops, never leaked, when this call returns.
             unsafe {
                 BorrowedReadOnlyBuffer::from_page_aligned_slice(
                     &runtime.device,

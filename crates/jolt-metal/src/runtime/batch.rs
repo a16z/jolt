@@ -37,6 +37,8 @@ pub(crate) enum BindingKind<'a> {
 }
 
 impl<'a> Binding<'a> {
+    /// Binds the whole buffer to a `device T*` argument. The batch holds it
+    /// exclusively until its completion is confirmed.
     pub fn buffer<T>(buffer: &'a DeviceBuffer<T>) -> Self {
         Self::raw(
             &buffer.sys,
@@ -47,6 +49,9 @@ impl<'a> Binding<'a> {
         )
     }
 
+    /// Binds the whole buffer to a `device const T*` argument, which several
+    /// batches may share. A dispatch rejects it unless pipeline reflection
+    /// reports the argument read-only.
     pub fn read_only_buffer<T>(buffer: &'a DeviceBuffer<T>) -> Self {
         Self::raw(
             &buffer.sys,
@@ -57,6 +62,7 @@ impl<'a> Binding<'a> {
         )
     }
 
+    /// Binds a zero-copy host view as [`Binding::read_only_buffer`] does.
     pub fn read_only_borrowed<T>(buffer: &'a BorrowedReadOnlyBuffer<'_, T>) -> Self {
         Self::raw(
             &buffer.sys,
@@ -67,6 +73,7 @@ impl<'a> Binding<'a> {
         )
     }
 
+    /// Binds a pinned zero-copy host view as [`Binding::read_only_buffer`] does.
     pub fn read_only_pinned<T>(buffer: &'a PinnedReadOnlyBuffer<T>) -> Self {
         Self::raw(
             &buffer.sys,
@@ -154,11 +161,14 @@ impl<'a> Batch<'a> {
 
     /// Encodes `pipeline` over `grid` with `bindings`.
     ///
-    /// The bindings are checked against the kernel's reflected signature
-    /// before anything is encoded: one binding per buffer argument, buffer
-    /// element size equal to the argument's pointee size, and inline values
-    /// of exactly the argument's size. A dispatch rejected by those checks
-    /// leaves the batch unchanged. A grid of zero threads encodes nothing.
+    /// Before anything is encoded, the dispatch is checked: the pipeline and
+    /// every bound buffer belong to the batch's device, and the bindings match
+    /// the kernel's reflected signature, with one binding per buffer argument,
+    /// buffer element size equal to the argument's pointee size, inline values
+    /// of exactly the argument's size, and read-only bindings only on
+    /// arguments that reflection reports read-only. A dispatch rejected by
+    /// those checks leaves the batch unchanged. A grid of zero threads encodes
+    /// nothing.
     ///
     /// # Safety
     ///
@@ -173,6 +183,13 @@ impl<'a> Batch<'a> {
     /// reflection validates argument types, but cannot validate access bounds
     /// or the shader's memory behavior. Validation failures leave the batch
     /// unchanged. A backend error during encoding makes the batch unusable.
+    ///
+    /// The kernel must not write through an argument bound with
+    /// [`Binding::read_only_buffer`], [`Binding::read_only_borrowed`] or
+    /// [`Binding::read_only_pinned`], including by casting away `const`:
+    /// reflection sees only the declaration, and such a binding may alias host
+    /// memory that Rust reads as `&[T]` or that other batches read at the same
+    /// time.
     pub unsafe fn dispatch_unchecked(
         &mut self,
         pipeline: &Pipeline,
@@ -321,8 +338,11 @@ impl<'a> Batch<'a> {
     }
 }
 
-/// Bound buffers remain unavailable if this guard is dropped without an
-/// explicit completion confirmation, including during unwinding.
+/// If this guard drops without a completion confirmation, including during
+/// unwinding, every buffer it holds keeps its pending submission: exclusively
+/// bound buffers refuse host views and all further bindings, and read-only
+/// bound buffers refuse host views and exclusive bindings but stay bindable
+/// read-only.
 struct Submission<'a> {
     buffers: &'a [(&'a BufferAccess, BufferUse)],
 }

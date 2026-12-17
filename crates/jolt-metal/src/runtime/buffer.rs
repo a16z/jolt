@@ -72,7 +72,19 @@ impl BufferAccess {
     }
 }
 
-/// Shared-storage Metal buffer holding `len` values of `T`.
+/// A shared-storage Metal buffer holding `len` values of `T`.
+/// Zero-sized element types are rejected at construction.
+///
+/// # Host and GPU access
+///
+/// A [`Batch`](crate::runtime::Batch) borrows the buffers it binds for its
+/// whole lifetime, and the GPU runs the batch only inside
+/// [`Batch::commit_and_wait`](crate::runtime::Batch::commit_and_wait), which
+/// blocks until the GPU finishes. Host views need `&mut self`, so the borrow
+/// checker rules out a host view while the call is active. If the runtime
+/// cannot confirm a batch's completion, every buffer the batch bound refuses
+/// host views and exclusive bindings from then on; one it bound only
+/// read-only stays bindable read-only.
 pub struct DeviceBuffer<T> {
     pub(crate) sys: RawBuffer,
     pub(crate) access: BufferAccess,
@@ -95,6 +107,10 @@ impl<T> DeviceBuffer<T> {
         self.len == 0
     }
 
+    /// Adds the buffer to a residency set on `device`'s queue and requests
+    /// residency. `Ok(None)` below macOS 15, which has no residency sets. The
+    /// handle keeps the buffer's Metal allocation resident, and alive, until
+    /// it drops.
     pub fn attach_residency(&self, device: &Device) -> Result<Option<BufferResidency>, MetalError> {
         if self.device_id != device.registry_id {
             return Err(MetalError::Unavailable {
@@ -135,6 +151,7 @@ impl<T> DeviceBuffer<T> {
 }
 
 impl<T: NoUninit> DeviceBuffer<T> {
+    /// Copies `data` into a new device buffer.
     pub fn from_slice(device: &Device, data: &[T]) -> Result<Self, MetalError> {
         let byte_len = Self::byte_len(device, data.len())?;
         let sys = device
@@ -143,6 +160,7 @@ impl<T: NoUninit> DeviceBuffer<T> {
         Ok(Self::from_sys(device, sys, data.len(), byte_len))
     }
 
+    /// A new device buffer of `len` all-zero values.
     pub fn zeroed(device: &Device, len: usize) -> Result<Self, MetalError>
     where
         T: Zeroable,
@@ -164,6 +182,9 @@ impl<T: NoUninit> DeviceBuffer<T> {
 }
 
 impl<T: Pod> DeviceBuffer<T> {
+    /// Views the buffer's contents for writing. Fails with
+    /// [`MetalError::BufferUnavailable`] while a batch that bound the buffer
+    /// has unconfirmed completion.
     pub fn write(&mut self) -> Result<&mut [T], MetalError> {
         self.access.require_available("host write")?;
         let byte_len = self.byte_len;
@@ -180,6 +201,9 @@ impl<T: Pod> DeviceBuffer<T> {
 }
 
 impl<T: CheckedBitPattern> DeviceBuffer<T> {
+    /// Views the buffer's contents after checking that every element is a
+    /// valid `T`. A kernel that wrote an invalid value (for a field element,
+    /// a non-canonical one) yields [`MetalError::InvalidReadback`].
     pub fn read(&mut self) -> Result<&[T], MetalError> {
         self.access.require_available("host read")?;
         let byte_len = self.byte_len;
@@ -204,7 +228,10 @@ impl<T: CheckedBitPattern> DeviceBuffer<T> {
 }
 
 /// # Safety
-/// `ptr` must be backed by `backing_bytes` initialized immutable bytes outliving the buffer.
+/// `ptr` must point to `len` initialized `T`s, and the `backing_bytes` bytes
+/// from `ptr` must belong to one allocation, so that they lie within the single
+/// VM region Metal requires, and stay readable and unmodified until the
+/// returned buffer and every command that bound it are gone.
 unsafe fn map_page_aligned_no_copy<T: NoUninit>(
     device: &Device,
     ptr: *const T,
@@ -236,7 +263,8 @@ unsafe fn map_page_aligned_no_copy<T: NoUninit>(
         NonNull::new(ptr.cast_mut().cast::<c_void>()).ok_or(MetalError::AllocationFailed {
             bytes: backing_bytes,
         })?;
-    // SAFETY: alignment, size, non-nullness, and capacity checked above; caller upholds lifetime.
+    // SAFETY: alignment, size, non-nullness, and capacity checked above; one
+    // allocation lies within one VM region; the caller upholds the lifetime.
     unsafe {
         device
             .sys
@@ -246,12 +274,16 @@ unsafe fn map_page_aligned_no_copy<T: NoUninit>(
 
 fn abort_if_in_flight(access: &BufferAccess) {
     if access.require_available("buffer drop").is_err() {
-        // Abort rather than freeing host pages while a GPU command may still DMA from them.
+        // Abort rather than let `'a` end, or the owner free the pages, while an
+        // uncertain GPU command may still read them; the constructors'
+        // contracts forbid leaking the buffer, which would skip this.
         std::process::abort();
     }
 }
 
 /// Read-only zero-copy Metal view over a borrowed page-aligned host slice.
+/// Dropping it while a batch that bound it has unconfirmed completion aborts
+/// the process.
 pub struct BorrowedReadOnlyBuffer<'a, T> {
     pub(crate) sys: RawBuffer,
     pub(crate) access: BufferAccess,
@@ -267,13 +299,21 @@ impl<'a, T: NoUninit> BorrowedReadOnlyBuffer<'a, T> {
     }
 
     /// # Safety
-    /// `data`'s backing allocation must have at least `backing_bytes` immutable readable bytes for `'a`.
+    /// The `backing_bytes` bytes from `data`'s start must belong to `data`'s
+    /// allocation (Metal requires a single VM region) and stay readable and
+    /// unmodified for `'a`. The caller must not leak the buffer (`mem::forget`,
+    /// a reference cycle) while the borrow of `data` can end: only its `Drop`,
+    /// which aborts while completion is unconfirmed, keeps a GPU read inside
+    /// `'a`.
     pub unsafe fn from_page_aligned_slice(
         device: &Device,
         data: &'a [T],
         backing_bytes: usize,
     ) -> Result<Self, MetalError> {
-        // SAFETY: caller guarantees backing bytes live and immutable for `'a`.
+        // SAFETY: `data` holds `data.len()` initialized `T`s; the caller keeps
+        // the backing bytes in one allocation and unmodified for `'a` and never
+        // leaks the buffer, whose `Drop` aborts before `'a` ends while a
+        // command that bound it is unconfirmed.
         let sys =
             unsafe { map_page_aligned_no_copy(device, data.as_ptr(), data.len(), backing_bytes)? };
         Ok(Self {
@@ -302,6 +342,8 @@ impl<T> Drop for BorrowedReadOnlyBuffer<'_, T> {
 }
 
 /// `'static` read-only zero-copy Metal view over a page-aligned host allocation.
+/// Dropping it while a batch that bound it has unconfirmed completion aborts
+/// the process.
 pub struct PinnedReadOnlyBuffer<T> {
     pub(crate) sys: RawBuffer,
     pub(crate) access: BufferAccess,
@@ -312,14 +354,19 @@ pub struct PinnedReadOnlyBuffer<T> {
 
 impl<T: NoUninit> PinnedReadOnlyBuffer<T> {
     /// # Safety
-    /// `ptr` must be page-aligned with `backing_bytes >= len * size_of::<T>()` immutable bytes outliving `self`.
+    /// `ptr` must point to `len` initialized `T`s, and the `backing_bytes`
+    /// bytes from `ptr` must belong to one allocation (Metal requires a single
+    /// VM region) and stay readable and unmodified until `self` drops, which
+    /// is never if it is leaked.
     pub unsafe fn from_page_aligned_raw(
         device: &Device,
         ptr: *const T,
         len: usize,
         backing_bytes: usize,
     ) -> Result<Self, MetalError> {
-        // SAFETY: caller guarantees `ptr` backing bytes outlive this buffer.
+        // SAFETY: the caller upholds the initialized prefix, the single
+        // allocation, and the lifetime; `Drop` aborts before `self` is gone
+        // while a command that bound it is unconfirmed.
         let sys = unsafe { map_page_aligned_no_copy(device, ptr, len, backing_bytes)? };
         Ok(Self {
             sys,

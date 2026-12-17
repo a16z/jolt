@@ -68,8 +68,8 @@ struct CachedPinned<T> {
 /// # Safety
 ///
 /// `ptr` must be 16 KiB-aligned, backed by `backing_bytes` initialized immutable
-/// bytes (a multiple of 16 KiB) covering `len` elements, and `cache` must drop
-/// strictly before that backing allocation is mutated or freed.
+/// bytes of one allocation (a multiple of 16 KiB) covering `len` elements, and
+/// `cache` must drop strictly before that backing allocation is mutated or freed.
 #[expect(
     unsafe_code,
     reason = "cached zero-copy wrap tied to caller's backing-allocation drop order"
@@ -111,8 +111,8 @@ unsafe fn cached_pinned<'a, T: NoUninit + Send + Sync + 'static>(
 /// # Safety
 ///
 /// `storage.as_ptr()` must be 16 KiB-aligned, backed by `backing_bytes`
-/// initialized immutable bytes (a multiple of 16 KiB), and `cache` must drop
-/// strictly before the backing allocation is mutated or freed.
+/// initialized immutable bytes of one allocation (a multiple of 16 KiB), and
+/// `cache` must drop strictly before the backing allocation is mutated or freed.
 #[expect(
     unsafe_code,
     reason = "cached zero-copy wrap tied to PageAlignedBuffer drop order"
@@ -196,7 +196,9 @@ fn wrap_interior_slice<'a, T: NoUninit + Copy, P>(
             Some(Some(pinned)) => InteriorBacking::Pinned(pinned),
             Some(None) => return Ok(None),
             None => {
-                // SAFETY: `aligned` is page-aligned with positive page-multiple byte length.
+                // SAFETY: `aligned` is a page-aligned subslice with positive
+                // page-multiple byte length, borrowed for `'a`; the handle is
+                // dropped, never leaked, before that borrow ends.
                 let Some(borrowed) = optional_allocation(|| unsafe {
                     BorrowedReadOnlyBuffer::from_page_aligned_slice(
                         device,

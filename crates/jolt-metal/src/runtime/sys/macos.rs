@@ -165,8 +165,10 @@ impl RawDevice {
     }
 
     /// # Safety
-    /// `ptr` must be page-aligned with `backing_bytes` (nonzero multiple of page size)
-    /// immutable bytes outliving the returned buffer and all commands using it.
+    /// `ptr` must be page-aligned, and the `backing_bytes` bytes from it (a
+    /// nonzero multiple of the page size) must lie within a single VM region,
+    /// as Metal requires, and stay readable and unmodified until the returned
+    /// buffer and all commands using it are gone.
     pub(crate) unsafe fn new_buffer_with_bytes_no_copy(
         &self,
         ptr: NonNull<c_void>,
@@ -180,7 +182,8 @@ impl RawDevice {
         }
         let raw: Option<Retained<ProtocolObject<dyn MTLBuffer>>> =
             objc("newBufferWithBytesNoCopy", || {
-                // SAFETY: caller upholds page alignment, backing_bytes, and lifetime.
+                // SAFETY: caller upholds page alignment, backing_bytes, the
+                // single VM region, and lifetime.
                 unsafe {
                     msg_send![
                         &*self.raw,
@@ -372,8 +375,9 @@ pub(crate) struct RawBuffer {
 // and `contents` stays valid for the buffer's lifetime wherever it is used.
 // Host access to the contents needs `&mut self`.
 unsafe impl Send for RawBuffer {}
-// SAFETY: a shared reference only binds the buffer to a command encoder,
-// which Metal allows from several threads at once.
+// SAFETY: a shared reference binds the buffer to a command encoder, or
+// retains it and adds it to a residency set that `attach_residency` creates
+// for that call alone; Metal allows both from several threads at once.
 unsafe impl Sync for RawBuffer {}
 
 impl RawBuffer {

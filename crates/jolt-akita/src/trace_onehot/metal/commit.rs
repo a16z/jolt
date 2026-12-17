@@ -316,7 +316,8 @@ impl MetalNttCommit {
                 reason = "zero-copy Metal mapping of page-aligned matrix row"
             )]
             // SAFETY: `CyclotomicRing<AkitaField, 512>` is 512 contiguous 2-word field
-            // elements, page-aligned with page-multiple length, immutable during dispatch.
+            // elements, page-aligned with page-multiple length, immutable during dispatch;
+            // the handle drops, never leaked, before `prepare` returns.
             unsafe {
                 let words = std::slice::from_raw_parts(matrix_ptr, flat_u64_len);
                 BorrowedReadOnlyBuffer::from_page_aligned_slice(&runtime.device, words, flat_bytes)

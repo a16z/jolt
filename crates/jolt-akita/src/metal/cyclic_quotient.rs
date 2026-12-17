@@ -438,9 +438,10 @@ struct InteriorZeroCopy<'a, T> {
 
 /// # Safety
 /// `matrix_limbs` must start on a 16 KiB boundary with `backing_bytes` initialized,
-/// readable bytes. Keep the range allocated, readable, and immutable for the
-/// returned handle's lifetime and until any installed cache value is destroyed,
-/// even if moved out of `cache`. The cache belongs exclusively to this allocation.
+/// readable bytes of its allocation. Keep the range allocated, readable, and
+/// immutable for the returned handle's lifetime and until any installed cache
+/// value is destroyed, even if moved out of `cache`. The cache belongs exclusively
+/// to this allocation.
 #[expect(
     unsafe_code,
     reason = "cached zero-copy wrap requires the pin to drop before its backing allocation"
@@ -490,7 +491,8 @@ unsafe fn get_or_pin_matrix<'a>(
             return Ok(Some(hit));
         }
     }
-    // SAFETY: the caller guarantees alignment and the immutable extent for the returned handle.
+    // SAFETY: the caller guarantees alignment and the immutable extent within one
+    // allocation for the returned handle's whole lifetime, even if it is leaked.
     let transient = optional_allocation(|| unsafe {
         BorrowedReadOnlyBuffer::from_page_aligned_slice(device, matrix_limbs, backing_bytes)
     })?;
@@ -523,7 +525,9 @@ fn wrap_interior_zero_copy<'a, T: Pod>(
                     unsafe_code,
                     reason = "zero-copy wrap strictly inside a page-aligned interior of live immutable input"
                 )]
-                // SAFETY: `aligned_slice` is page-aligned in pointer and byte length.
+                // SAFETY: `aligned_slice` is a page-aligned, page-multiple subslice
+                // borrowed for `'a`; the handle is dropped, never leaked, before that
+                // borrow ends.
                 let Some(borrowed) = optional_allocation(|| unsafe {
                     BorrowedReadOnlyBuffer::from_page_aligned_slice(
                         device,
