@@ -7,7 +7,7 @@ reduction, RAM read/write, RAM output check and RAM RAF evaluation in
 stage 2, plus Spartan shift, registers claim reduction and instruction
 input in stage 3, register read/write and RAM value checking in stage 4,
 and RAM RA claim reduction, register value evaluation and instruction read RAF in stage 5.
-Stage 6a accelerates the Booleanity address phase.
+Stage 6a accelerates the bytecode read RAF and Booleanity address phases.
 Dory uses BN254 Fr and Akita uses Fp128. PCS commitments and openings
 run on the host.
 
@@ -82,6 +82,11 @@ and RAF flags from the resident rows. Each worker keeps its own physical
 prefix and reports which tables are present. The device reduces suffix
 contributions in the address rounds and folds the cycle columns. The host
 assembles the round polynomials and checks the openings.
+
+Bytecode read RAF accumulates cycle equality weights at the bytecode PCs.
+Each worker processes its shard and binds the dense address tables on the
+device. The optimized host kernel supplies the stage values and recovers
+the openings from the reduced tables.
 
 Booleanity uses the instruction lookup indices, bytecode PCs and packed RAM
 addresses retained by stage 5. A worker builds missing columns from the
