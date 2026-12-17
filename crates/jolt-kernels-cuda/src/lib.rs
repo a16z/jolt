@@ -16,6 +16,7 @@ mod initial;
 mod input;
 mod instruction;
 mod lookup;
+mod one_hot;
 #[cfg(not(feature = "field-inline"))]
 mod outer;
 mod output;
