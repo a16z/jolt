@@ -96,19 +96,19 @@ pub(crate) fn with_beside_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub(crate) fn install_small_work_scopes() {
-    use akita_prover::protocol::execution::{RecursiveFold, RECURSIVE_FOLD_SCOPE};
+    use akita_prover::protocol::execution::RECURSIVE_FOLD_SCOPE;
     fn pool() -> Option<&'static ThreadPool> {
         static POOL: OnceLock<Option<ThreadPool>> = OnceLock::new();
         POOL.get_or_init(|| build_backend_pool("jolt-akita-small-fold", Some(6)))
             .as_ref()
     }
-    fn fold_scope(index: usize, fold: RecursiveFold<'_>) {
+    fn fold_scope(index: usize, fold: &mut (dyn FnMut() + Send)) {
         if index >= 2 {
             if let Some(pool) = pool() {
-                return pool.install(move || fold.run());
+                return pool.install(fold);
             }
         }
-        fold.run();
+        fold();
     }
     if pool().is_some() && RECURSIVE_FOLD_SCOPE.set(fold_scope).is_err() {}
 }
