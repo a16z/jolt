@@ -262,6 +262,15 @@ impl VirtualWorker {
                 Ok(Vec::new())
             }
             VirtualRequest::Scan { pairs, bind } => {
+                if lookup.bits.len() != 2 * lookup.len() {
+                    return Err(CudaError::Contract {
+                        operation: "RA virtualization lookup",
+                        violation: Violation::LengthMismatch {
+                            from: lookup.bits.len(),
+                            to: 2 * lookup.len(),
+                        },
+                    });
+                }
                 let state = self.states.get_mut(&id).ok_or(CudaError::Contract {
                     operation: "RA virtualization",
                     violation: Violation::MissingAllocation,
@@ -271,7 +280,8 @@ impl VirtualWorker {
                 let eq = scratch.next(pairs, bind.is_some())?;
                 let step = tables.step(shared, stream, pairs, bind)?;
                 let blocks = dimension(pairs)?.div_ceil(THREADS);
-                // SAFETY: Start checks four columns per instruction group.
+                // SAFETY: Start checks four columns per instruction group, and
+                // the lookup holds two limbs per live row, checked above.
                 // Tables::step checks the branch width and disjoint dense
                 // buffers for this length. RoundScratch checks the weight
                 // offsets and has capacity for the largest pair grid.
