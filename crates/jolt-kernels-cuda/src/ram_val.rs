@@ -13,6 +13,7 @@ use jolt_witness::JoltWitnessPlane;
 
 use crate::abi::RamValKernels;
 use crate::prefix::dimension;
+use crate::ram::address_eq_fields;
 use crate::resident::{ResidentTrace, Runtime};
 use crate::rounds::{combine, download, round_error, upload, Buffer, HOST_PAIRS, TERMS, THREADS};
 use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
@@ -31,6 +32,14 @@ fn partial_fields(live: usize) -> usize {
 
 fn blocks(live: usize) -> usize {
     live.div_ceil(2 * THREADS as usize).max(1)
+}
+
+fn lt_fields(high: usize, low: usize) -> usize {
+    2 * high + low
+}
+
+fn table_fields(live: usize) -> [usize; 2] {
+    [2 * live.div_ceil(2), 2 * live.div_ceil(4)]
 }
 
 impl DeviceKernel<Relation> for RamVal {
@@ -54,14 +63,14 @@ impl DeviceKernel<Relation> for RamVal {
         if high < cx.workers || local > u32::MAX as usize {
             return Err(Decline::UnsupportedShape("RAM value LT shard"));
         }
-        let lt = low + 2 * (high / cx.workers);
-        let address = (1usize << (log_k / 2)) + (1usize << log_k.div_ceil(2));
+        let lt = lt_fields(high / cx.workers, low);
+        let address = address_eq_fields(log_k);
         let physical = cx.rows.physical_cycles();
         cx.trace_with(|worker| {
             let live = physical.saturating_sub(worker * local).min(local);
-            let tables = 2 * (live.div_ceil(2) + live.div_ceil(4));
+            let [data, spare] = table_fields(live);
             let reduction = partial_fields(live) + FIRST_TERMS;
-            (tables + reduction + lt + address + log_t) * size_of::<Device>()
+            (data + spare + reduction + lt + address + log_t) * size_of::<Device>()
         })
     }
 
@@ -275,7 +284,7 @@ impl ValWorker {
                     words: dimension(words)?,
                     log_width: width.ilog2(),
                 };
-                let mut lt = Buffer::alloc(stream, 2 * high + low)?;
+                let mut lt = Buffer::alloc(stream, lt_fields(high, low))?;
                 let n = blocks(live);
                 let mut partials = Buffer::alloc(stream, partial_fields(live))?;
                 let high = dimension(high)?;
@@ -314,6 +323,7 @@ impl ValWorker {
                         &mut partials,
                     )?;
                 }
+                let [data, spare] = table_fields(live);
                 let mut tables = Tables {
                     native: Some(native),
                     live,
@@ -322,8 +332,8 @@ impl ValWorker {
                     high,
                     low,
                     partials,
-                    data: Buffer::alloc(stream, 2 * live.div_ceil(2))?,
-                    spare: Buffer::alloc(stream, 2 * live.div_ceil(4))?,
+                    data: Buffer::alloc(stream, data)?,
+                    spare: Buffer::alloc(stream, spare)?,
                     out: Buffer::alloc(stream, FIRST_TERMS)?,
                 };
                 let values = tables.reduce(&self.kernels, stream, n, FIRST_TERMS)?;
