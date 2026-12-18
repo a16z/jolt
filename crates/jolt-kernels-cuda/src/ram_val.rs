@@ -215,10 +215,17 @@ struct Tables {
     out: Buffer,
 }
 
-fn invalid() -> CudaError {
+fn missing() -> CudaError {
     CudaError::Contract {
         operation: "RAM value tables",
         violation: Violation::MissingAllocation,
+    }
+}
+
+fn size_error(from: usize, to: usize) -> CudaError {
+    CudaError::Contract {
+        operation: "RAM value dimensions",
+        violation: Violation::LengthMismatch { from, to },
     }
 }
 
@@ -261,22 +268,28 @@ impl ValWorker {
                 gamma,
             } => {
                 let live = trace.len() / size_of::<JoltTraceRow>();
-                if !width.is_power_of_two()
-                    || !words.is_power_of_two()
-                    || width > words
-                    || !high.is_power_of_two()
+                if let Some(n) = [width, words, high]
+                    .into_iter()
+                    .find(|n| !n.is_power_of_two())
                 {
-                    return Err(invalid());
+                    return Err(size_error(n, n.next_power_of_two()));
+                }
+                if width > words {
+                    return Err(size_error(width, words));
                 }
                 let offset = width + words / width;
-                let log_t = weights.len().checked_sub(offset).ok_or_else(invalid)?;
+                let log_t = weights.len().saturating_sub(offset);
                 if !(2..=32).contains(&log_t) {
-                    return Err(invalid());
+                    return Err(size_error(weights.len(), offset + log_t.clamp(2, 32)));
                 }
                 let low = 1usize << CudaRamValScanner::low_vars(log_t);
                 let rows = high * low;
-                if live > rows || first + high > (1usize << log_t) / low {
-                    return Err(invalid());
+                let domain = (1usize << log_t) / low;
+                if live > rows {
+                    return Err(size_error(live, rows));
+                }
+                if first + high > domain {
+                    return Err(size_error(first + high, domain));
                 }
                 let native = Native {
                     address: upload(stream, &weights)?,
@@ -341,7 +354,7 @@ impl ValWorker {
                 Ok(values)
             }
             ValRequest::Bind { r, rows } => {
-                let tables = self.tables.get_mut(&id).ok_or_else(invalid)?;
+                let tables = self.tables.get_mut(&id).ok_or_else(missing)?;
                 let result = tables.bind(&self.kernels, stream, trace, r, rows)?;
                 if rows <= GATHER_ROWS {
                     self.release(id);
@@ -362,8 +375,11 @@ impl Tables {
         r: Scalar,
         rows: usize,
     ) -> Result<Vec<Scalar>, CudaError> {
-        if rows < 2 || self.rows != 2 * rows {
-            return Err(invalid());
+        if rows < 2 {
+            return Err(size_error(rows, 2));
+        }
+        if self.rows != 2 * rows {
+            return Err(size_error(2 * rows, self.rows));
         }
         let gather = if rows <= GATHER_ROWS { rows } else { 0 };
         let size = dimension(rows)?;
