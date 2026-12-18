@@ -96,6 +96,7 @@ pub(crate) struct InputRequest {
     pass: Pass,
     gamma: Scalar,
     eq: Factors,
+    gather: bool,
 }
 
 impl InstructionInputScanner<Scalar> for CudaInputScanner {
@@ -119,14 +120,16 @@ impl InstructionInputScanner<Scalar> for CudaInputScanner {
             [.., r] => Pass::Bind(*r),
         };
         let pairs = inner.len() * outer.len() / workers;
+        let gather = pairs <= HOST_PAIRS;
         let scale = [Scalar::one()];
         let scans = Factors::shards(inner, outer, &scale, workers).map(|eq| InputRequest {
             pass,
             gamma,
             eq,
+            gather,
         });
         let mut shards = self.0.input(scans).map_err(round_error)?;
-        let dense = if pairs <= HOST_PAIRS {
+        let dense = if gather {
             let mut columns = std::array::from_fn(|_| Vec::with_capacity(2 * pairs * workers));
             for shard in &mut shards {
                 if shard.len() != TERMS + COLUMNS * 2 * pairs {
@@ -186,7 +189,12 @@ impl InputWorker {
         rows: &DeviceBuffer<u8>,
         request: InputRequest,
     ) -> Result<Vec<Scalar>, CudaError> {
-        let InputRequest { pass, gamma, eq } = request;
+        let InputRequest {
+            pass,
+            gamma,
+            eq,
+            gather,
+        } = request;
         let stream = context.stream(Lane::Compute);
         let live = (rows.len() / size_of::<JoltTraceRow>()) as u64;
         let width = dimension(eq.width)?;
@@ -285,7 +293,7 @@ impl InputWorker {
             )?;
         }
         let mut values = download(stream, &out, TERMS)?;
-        if pairs <= HOST_PAIRS {
+        if gather {
             let tables = self.tables.remove(&id).ok_or(CudaError::Contract {
                 operation: "instruction input gather",
                 violation: Violation::MissingAllocation,
