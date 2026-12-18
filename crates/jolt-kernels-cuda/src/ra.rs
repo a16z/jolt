@@ -24,6 +24,7 @@ type Instruction = InstructionRaVirtualization<Scalar>;
 type Ram = RamRaVirtualization<Scalar>;
 type Device = <Scalar as AbiType>::Device;
 const QUARTIC: usize = 4;
+const MAX_RAM_FACTORS: usize = 8;
 
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 pub(crate) struct CudaInstructionRa;
@@ -110,7 +111,7 @@ impl DeviceKernel<Ram> for CudaRamRaVirtualization {
         inputs: &ProverInputs<'_, Scalar, Ram>,
     ) -> Result<Plan, Decline> {
         let shape = Self::shape(inputs.relation);
-        if !(1..=8).contains(&shape.ram) {
+        if !(1..=MAX_RAM_FACTORS).contains(&shape.ram) {
             return Err(Decline::UnsupportedShape("RAM RA virtualization degree"));
         }
         admit(cx, shape, inputs.relation.dimensions().log_t(), Hot::bytes)
@@ -340,7 +341,9 @@ impl VirtualWorker {
                             && cols.is_multiple_of(QUARTIC)
                             && shape.bits * cols == 128
                     }
-                    VirtualRows::Ram(_) => shape.ram == cols && (1..=8).contains(&cols),
+                    VirtualRows::Ram(_) => {
+                        shape.ram == cols && (1..=MAX_RAM_FACTORS).contains(&cols)
+                    }
                 };
                 if !supported {
                     return Err(CudaError::Contract {
@@ -349,7 +352,7 @@ impl VirtualWorker {
                             from: cols,
                             to: match rows {
                                 VirtualRows::Instruction(_) => 128 / shape.bits,
-                                VirtualRows::Ram(_) => shape.ram.min(8),
+                                VirtualRows::Ram(_) => shape.ram.min(MAX_RAM_FACTORS),
                             },
                         },
                     });
@@ -381,8 +384,11 @@ impl VirtualWorker {
                 let step = tables.step(shared, stream, pairs, bind)?;
                 let blocks = dimension(pairs)?.div_ceil(THREADS);
                 // SAFETY: Start checks column counts against the selected
-                // source. Tables::step enforces the branch width and disjoint
-                // dense buffers, RoundScratch the weight and partial lengths.
+                // source, and the layout from Shape::plan keeps the highest
+                // RAM chunk shift below 32. The RAM launch bounds row reads
+                // by its own word column. Tables::step enforces the branch
+                // width and disjoint dense buffers, RoundScratch the weight
+                // and partial lengths.
                 unsafe {
                     match rows {
                         VirtualRows::Instruction(lookup) => self.kernels.instruction_ra.launch(
@@ -410,7 +416,7 @@ impl VirtualWorker {
                             stream,
                             Grid::new(blocks, THREADS),
                             &hot.ram,
-                            dimension(hot.len())?,
+                            dimension(hot.ram.len())?,
                             dimension(state.shape.ram)?,
                             dimension(state.shape.bits)?,
                             &tables.branches,
