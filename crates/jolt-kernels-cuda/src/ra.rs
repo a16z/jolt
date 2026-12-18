@@ -212,12 +212,17 @@ impl<S: Family> RaScanner<Scalar> for CudaRa<S> {
     ) -> Result<RaStep<Scalar>, SumcheckKernelError<Scalar>> {
         let workers = self.trace.workers();
         let local = pairs / workers;
-        let requests = (0..workers).map(|_| VirtualRequest::Scan { pairs: local, bind });
+        let gather = local == GATHER_PAIRS;
+        let requests = (0..workers).map(|_| VirtualRequest::Scan {
+            pairs: local,
+            bind,
+            gather,
+        });
         let shards = self
             .family
             .wave(&self.trace, requests)
             .map_err(round_error)?;
-        if local == GATHER_PAIRS {
+        if gather {
             one_hot::columns(shards, self.shape.columns())
                 .map(RaStep::Columns)
                 .map_err(round_error)
@@ -291,6 +296,7 @@ pub(crate) enum VirtualRequest {
     Scan {
         pairs: usize,
         bind: Option<Scalar>,
+        gather: bool,
     },
 }
 
@@ -388,7 +394,11 @@ impl VirtualWorker {
                 let _ = states.insert(id, state);
                 Ok(Vec::new())
             }
-            VirtualRequest::Scan { pairs, bind } => {
+            VirtualRequest::Scan {
+                pairs,
+                bind,
+                gather,
+            } => {
                 if let VirtualRows::Instruction(lookup) = rows {
                     if lookup.bits.len() != 2 * lookup.len() {
                         return Err(CudaError::Contract {
@@ -497,7 +507,7 @@ impl VirtualWorker {
                         )?,
                     }
                 }
-                if pairs == GATHER_PAIRS {
+                if gather {
                     let columns = tables.download(stream)?;
                     let _ = states.remove(&id);
                     Ok(columns)
