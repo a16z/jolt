@@ -42,9 +42,29 @@ pub(crate) struct Shape {
     height: usize,
 }
 
+fn outer_vars(cycles: usize) -> usize {
+    cycles.ilog2() as usize / 2
+}
+
 pub(crate) fn split(cycles: usize, workers: usize) -> (usize, usize) {
-    let outer = 1usize << (cycles.ilog2() / 2);
+    let outer = 1usize << outer_vars(cycles);
     (cycles / outer, outer / workers)
+}
+
+/// Appends `scale * eq(point, ·)` to each worker's factors as `split` sizes
+/// them: the inner table, then that worker's rows of the outer table.
+pub(crate) fn extend_factors(
+    factors: &mut [Vec<Scalar>],
+    point: &[Scalar],
+    scale: Scalar,
+    cycles: usize,
+) {
+    let (_, height) = split(cycles, factors.len());
+    let eq = TensorEqTable::new_with_scaling_and_split(point, scale, outer_vars(cycles));
+    for (part, high) in factors.iter_mut().zip(eq.e_out().chunks_exact(height)) {
+        part.extend_from_slice(eq.e_in());
+        part.extend_from_slice(high);
+    }
 }
 
 impl Shape {
@@ -174,14 +194,7 @@ impl BytecodeAddressScanner<Scalar> for CudaBytecodeAddress {
             .collect::<Vec<_>>();
         let mut columns = Vec::with_capacity(shape.columns());
         for (stage, term) in input.terms.iter().enumerate() {
-            let eq = TensorEqTable::new(term.cycle);
-            for (part, high) in factors
-                .iter_mut()
-                .zip(eq.e_out().chunks_exact(shape.height))
-            {
-                part.extend_from_slice(eq.e_in());
-                part.extend_from_slice(high);
-            }
+            extend_factors(&mut factors, term.cycle, Scalar::one(), self.trace.cycles);
             let padding = if input.fused.contains(&stage) {
                 Scalar::zero()
             } else {
