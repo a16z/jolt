@@ -568,7 +568,7 @@ mod matrix {
         use jolt_dory::DoryScheme as Scheme;
         #[cfg(not(feature = "akita"))]
         use jolt_field::Fr as Scalar;
-        use jolt_kernels::__device::CpuRegistersScanner;
+        use jolt_kernels::__device::{CpuRegistersScanner, CpuShiftScanner};
         use jolt_kernels_cuda::{CudaBackend, CudaConfig, Policy};
         use jolt_prover::JoltBackend;
         #[cfg(not(feature = "field-inline"))]
@@ -677,6 +677,12 @@ mod matrix {
                     "jolt_kernels::optimized::claim_reduction::ClaimReductionKernel<{}, jolt_kernels_cuda::instruction::CudaInstructionScanner, 5>",
                     type_name::<Scalar>(),
                 );
+                let kernel = expected
+                    .get_mut(&("SpartanShift::prepare", "kernel"))
+                    .expect("CPU shift");
+                let scanner = type_name::<CpuShiftScanner>();
+                assert!(kernel.contains(scanner), "{kernel}");
+                *kernel = kernel.replace(scanner, "jolt_kernels_cuda::shift::CudaShiftScanner");
 
                 for devices in gangs {
                     let cuda = CudaBackend::new(CudaConfig {
@@ -686,7 +692,7 @@ mod matrix {
                     })
                     .expect("open CUDA gang");
                     let (proof, served) = prove(&case, cuda.install(Backend::optimized()));
-                    for span in [registers, instruction] {
+                    for span in [registers, instruction, "SpartanShift::prepare"] {
                         let _ = expected.insert((span, "gang_size"), devices.len().to_string());
                     }
                     assert_eq!(served, expected, "{guest}, CUDA gang {devices:?}");

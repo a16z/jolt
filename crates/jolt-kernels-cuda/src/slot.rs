@@ -3,7 +3,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use jolt_cuda::CudaError;
-use jolt_kernels::{KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel};
+use jolt_kernels::{
+    KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
+};
 use jolt_riscv::JoltTraceRow;
 use jolt_verifier::stages::relations::ConcreteSumcheck;
 use jolt_witness::{JoltWitnessPlane, RandomAccessRows};
@@ -26,6 +28,13 @@ impl Decline {
             Self::Capacity { .. } => "insufficient free device memory",
             Self::UnsupportedShape(reason) => reason,
         }
+    }
+}
+
+pub(crate) fn round_error(error: CudaError) -> SumcheckKernelError<Scalar> {
+    SumcheckKernelError::ComputeBackend {
+        backend: "cuda",
+        message: error.to_string(),
     }
 }
 

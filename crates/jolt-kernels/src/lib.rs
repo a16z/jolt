@@ -84,4 +84,7 @@ pub mod __device {
     pub use crate::optimized::registers_claim_reduction::{
         CpuRegistersScanner, OptimizedRegistersClaimReduction,
     };
+    pub use crate::optimized::spartan_shift::{
+        CpuShiftScanner, OptimizedSpartanShift, ShiftScanner,
+    };
 }

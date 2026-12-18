@@ -12,8 +12,9 @@ use jolt_kernels::{KernelError, ProofSession};
 use jolt_riscv::JoltTraceRow;
 use jolt_witness::{RandomAccessRows, RowSource};
 
-use crate::abi::ClaimReductionKernels;
+use crate::abi::{ClaimReductionKernels, ShiftKernels};
 use crate::claim_reduction::{Reduction, Scan};
+use crate::shift::Scan as ShiftScan;
 use crate::slot::{device_error, Plan};
 use crate::Scalar;
 
@@ -49,6 +50,7 @@ impl ServiceFactory for Factory {
     fn create(&self, _: WorkerId, context: &Context) -> Result<Worker, CudaError> {
         Ok(Worker {
             reductions: ClaimReductionKernels::load(context)?,
+            shift: ShiftKernels::load(context)?,
             traces: HashMap::new(),
             staging: None,
         })
@@ -57,6 +59,7 @@ impl ServiceFactory for Factory {
 
 struct Worker {
     reductions: ClaimReductionKernels<Scalar>,
+    shift: ShiftKernels<Scalar>,
     traces: HashMap<u64, DeviceBuffer<u8>>,
     staging: Option<Staging>,
 }
@@ -67,6 +70,7 @@ enum Request {
         range: Range<usize>,
     },
     Reduction(Reduction, Scan),
+    Shift(ShiftScan),
     Release,
 }
 
@@ -89,6 +93,7 @@ impl GangService for Worker {
                 self.reductions
                     .scan(context, self.rows(id)?, reduction, scan)?
             }
+            Request::Shift(scan) => self.shift.scan(context, self.rows(id)?, scan)?,
             Request::Release => {
                 let _ = self.traces.remove(&id);
                 Vec::new()
@@ -240,6 +245,13 @@ impl ResidentTrace {
         scans: impl Iterator<Item = Scan>,
     ) -> Result<Vec<Vec<Scalar>>, CudaError> {
         self.wave(scans.map(|scan| Request::Reduction(reduction, scan)))
+    }
+
+    pub fn shift(
+        &self,
+        scans: impl Iterator<Item = ShiftScan>,
+    ) -> Result<Vec<Vec<Scalar>>, CudaError> {
+        self.wave(scans.map(Request::Shift))
     }
 
     fn wave(&self, requests: impl Iterator<Item = Request>) -> Result<Vec<Vec<Scalar>>, CudaError> {
