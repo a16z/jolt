@@ -410,10 +410,15 @@ pub enum SelectorMode {
     Pairs,
 }
 
+pub const RA_MAX_RAM_FACTORS: usize = 8;
+pub const RA_CORNER_TABLE: usize = 256;
+pub const RA_CORNERS: usize = 16 * RA_CORNER_TABLE;
+
 kernels! {
     pub struct VirtualKernels<F: CudaField> {
-        /// Cover 16*256 entries, reading 32 tables of 16 fields and writing
-        /// the products of each adjacent pair to a disjoint 16*256 fields.
+        /// Cover RA_CORNERS entries, reading 32 tables of 16 fields and writing
+        /// the products of each adjacent pair, RA_CORNER_TABLE fields each, to
+        /// a disjoint RA_CORNERS fields.
         fn instruction_corners(branches: DevicePtr<F>, corners: DevicePtrMut<F>);
         /// Cover len/2 pairs in whole warps. Lookup holds two limbs per live
         /// row. columns * bits = 128, bits in 1..=8, four columns per group.
@@ -431,8 +436,8 @@ kernels! {
         fn instruction_tile(lookup: DevicePtr<u64>, live: u32, active: u32, branches: DevicePtr<F>, dst: DevicePtrMut<F>, len: u32, width: u32, mode: u32, eq: DevicePtr<F>, inner: u32, outer: u32, log_width: u32, out: DevicePtrMut<F>);
         /// Same table, split equality and launch contract as instruction_ra,
         /// except no pairs mode. One packed word per live row,
-        /// 1..=8 columns, highest chunk shift below 32 and columns + 1
-        /// partials per block.
+        /// 1..=RA_MAX_RAM_FACTORS columns, highest chunk shift below 32 and
+        /// columns + 1 partials per block.
         fn ram_virtual(words: DevicePtr<u32>, live: u32, columns: u32, bits: u32, branches: DevicePtr<F>, src: DevicePtr<F>, dst: DevicePtrMut<F>, len: u32, width: u32, mode: u32, r: F, eq: DevicePtr<F>, inner: u32, outer: u32, log_width: u32, out: DevicePtrMut<F>);
     }
 }

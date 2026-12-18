@@ -4,7 +4,8 @@ use jolt_kernels_cuda::abi::{
     BooleanityKernels, BytecodeKernels, ClaimReductionKernels, InitialKernels, InputKernels,
     LookupKernels, OneHotKernels, OutputKernels, ProductKernels, RafKernels, RamCell, RamRwKernels,
     ReadRafKernels, RegRwKernels, SelectorMode, ShiftKernels, ValueKernels, VirtualKernels,
-    BYTECODE_MAX_DEGREE, READ_RAF_RUN, READ_RAF_SLOTS,
+    BYTECODE_MAX_DEGREE, RA_CORNERS, RA_CORNER_TABLE, RA_MAX_RAM_FACTORS, READ_RAF_RUN,
+    READ_RAF_SLOTS,
 };
 use jolt_lookup_tables::tables::suffixes::ALL_SUFFIXES;
 use jolt_riscv::trace_row::layout::{
@@ -89,6 +90,10 @@ constexpr unsigned octet_lazy = {}, octet_materialize = {}, pairs = {};
     let mut ra = includes.clone();
     ra.push_str(&VirtualKernels::<Fr>::prototypes());
     ra.push_str(&VirtualKernels::<Fp128>::prototypes());
+    let _ = writeln!(
+        ra,
+        "namespace ra {{ constexpr unsigned max_ram_factors = {RA_MAX_RAM_FACTORS}, corner_table = {RA_CORNER_TABLE}, corners = {RA_CORNERS}; }}"
+    );
     let mut read_raf = includes.clone();
     read_raf.push_str(&ReadRafKernels::<Fr>::prototypes());
     read_raf.push_str(&ReadRafKernels::<Fp128>::prototypes());

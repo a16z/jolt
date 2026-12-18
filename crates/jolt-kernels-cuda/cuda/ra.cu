@@ -21,8 +21,8 @@ __device__ Quadratic<F> product(F a, F b, F c, F d) {
 template<class F>
 __device__ void corners(const F *branches, F *dst) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= 16*256) return;
-    const F *left = branches + 32*(i/256);
+    if (i >= ra::corners) return;
+    const F *left = branches + 32*(i/ra::corner_table);
     dst[i] = left[(i >> 4) & 15] * left[16 + (i & 15)];
 }
 
@@ -107,11 +107,11 @@ __device__ void quartics(const jolt::Selectors<F> &s, unsigned active,
             for (unsigned i = 0; i < 4; ++i) {
                 const unsigned group = 4*part + i;
                 if (group >= active) break;
-                const F *table = s.dst + group*512;
+                const F *table = s.dst + group*2*ra::corner_table;
                 const unsigned a = unsigned(bits.lo >> (48-16*i)) & 65535;
                 const unsigned b = unsigned(bits.hi >> (48-16*i)) & 65535;
                 combine(from_corners(table, a >> 8, b >> 8),
-                        from_corners(table + 256, a & 255, b & 255));
+                        from_corners(table + ra::corner_table, a & 255, b & 255));
             }
         }
     } else if (s.narrow() && pair < s.len / 2) {
@@ -147,8 +147,7 @@ __device__ void ram(const jolt::Selectors<F> &s, jolt::RoundEq<F> eq, F *out) {
     const unsigned n = s.chunks.ram;
     if (n == 4) return quartics<F,true>(s, 1, eq, out);
     const unsigned pair = blockIdx.x * blockDim.x + threadIdx.x;
-    // MAX_RAM_FACTORS in ra.rs bounds n, so q holds all n + 1 partials.
-    F q[9]{};
+    F q[ra::max_ram_factors + 1]{};
     if (pair < s.len / 2) {
         const F weight = eq(pair);
 #pragma unroll
@@ -158,14 +157,14 @@ __device__ void ram(const jolt::Selectors<F> &s, jolt::RoundEq<F> eq, F *out) {
             F t = s.value(col, 2 * pair);
             const F slope = s.value(col, 2 * pair + 1) - t;
 #pragma unroll
-            for (unsigned i = 0; i < 9; ++i) {
+            for (unsigned i = 0; i <= ra::max_ram_factors; ++i) {
                 if (i <= n) q[i] = q[i] * (i == n ? slope : t);
                 t = t + slope;
             }
         }
     }
 #pragma unroll
-    for (unsigned i = 0; i < 9; ++i)
+    for (unsigned i = 0; i <= ra::max_ram_factors; ++i)
         if (i <= n) jolt::partial(q[i], i, out);
 }
 }

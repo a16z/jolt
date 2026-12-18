@@ -11,7 +11,7 @@ use jolt_verifier::stages::stage6b::instruction_ra_virtualization::InstructionRa
 use jolt_verifier::stages::stage6b::ram_ra_virtualization::RamRaVirtualization;
 use jolt_witness::JoltWitnessPlane;
 
-use crate::abi::{SelectorMode, VirtualKernels};
+use crate::abi::{SelectorMode, VirtualKernels, RA_CORNERS, RA_MAX_RAM_FACTORS};
 use crate::hot::{Hot, HotSource};
 use crate::lookup::Lookup;
 use crate::one_hot::{
@@ -27,7 +27,6 @@ type Instruction = InstructionRaVirtualization<Scalar>;
 type Ram = RamRaVirtualization<Scalar>;
 type Device = <Scalar as AbiType>::Device;
 const QUARTIC: usize = 4;
-const MAX_RAM_FACTORS: usize = 8;
 
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 pub(crate) struct CudaInstructionRa;
@@ -114,7 +113,7 @@ impl DeviceKernel<Ram> for CudaRamRaVirtualization {
         inputs: &ProverInputs<'_, Scalar, Ram>,
     ) -> Result<Plan, Decline> {
         let shape = Self::shape(inputs.relation);
-        if !(1..=MAX_RAM_FACTORS).contains(&shape.ram) {
+        if !(1..=RA_MAX_RAM_FACTORS).contains(&shape.ram) {
             return Err(Decline::UnsupportedShape("RAM RA virtualization degree"));
         }
         admit::<Self>(cx, shape, inputs.relation.dimensions().log_t())
@@ -378,8 +377,8 @@ impl VirtualWorker {
                         if shape.ram != cols {
                             return Err(size_error(cols, shape.ram));
                         }
-                        if !(1..=MAX_RAM_FACTORS).contains(&cols) {
-                            return Err(size_error(cols, cols.clamp(1, MAX_RAM_FACTORS)));
+                        if !(1..=RA_MAX_RAM_FACTORS).contains(&cols) {
+                            return Err(size_error(cols, cols.clamp(1, RA_MAX_RAM_FACTORS)));
                         }
                     }
                 }
@@ -422,14 +421,13 @@ impl VirtualWorker {
                 let eq = scratch.next(pairs, bind.is_some())?;
                 let step = tables.step(shared, stream, pairs, bind)?;
                 let (blocks, threads) = step.grid(pairs)?;
-                const CORNERS: usize = 16 * 256;
-                let mode = if tables.can_tabulate_pairs(CORNERS) {
+                let mode = if tables.can_tabulate_pairs(RA_CORNERS) {
                     // SAFETY: The unbound 32 tables have 16 entries each.
-                    // dst fits all 16 corner tables and is idle until materialization.
+                    // dst fits RA_CORNERS fields and is idle until materialization.
                     unsafe {
                         self.kernels.instruction_corners.launch(
                             stream,
-                            Grid::new(dimension(CORNERS)?.div_ceil(THREADS), THREADS),
+                            Grid::new(dimension(RA_CORNERS)?.div_ceil(THREADS), THREADS),
                             &tables.branches,
                             &mut tables.dst,
                         )?;
