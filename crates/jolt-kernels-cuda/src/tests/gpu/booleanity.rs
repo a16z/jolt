@@ -35,8 +35,7 @@ fn booleanity_phases_match_reference_with_cold_rows_and_shard_padding() {
         let relation = BooleanityAddressPhase::new(
             BooleanityDimensions::new(layout, log_t, 4),
             point(900, 4),
-            // Seed 0 zeroes the first-bound cycle coordinate, so the device also samples q(1).
-            point(seed, log_t).into_iter().rev().collect(),
+            point(seed, log_t),
         );
         let challenges = BooleanityAddressPhaseChallenges {
             reference_address: point(700, 4),
