@@ -10,13 +10,16 @@ use jolt_cuda::{
 };
 use jolt_kernels::{KernelError, ProofSession};
 use jolt_riscv::JoltTraceRow;
-use jolt_witness::{RandomAccessRows, RowSource};
+use jolt_witness::{JoltWitnessPlane, RandomAccessRows, RowSource};
 
 use crate::abi::{ClaimReductionKernels, InitialKernels, RafKernels, ShiftKernels};
+use crate::booleanity::{BooleanityRequest, BooleanityWorker};
 use crate::claim_reduction::{Reduction, Scan};
+use crate::hot::{Domain, HotWorker};
 use crate::initial::InitialRequest;
 use crate::input::{InputRequest, InputWorker};
 use crate::lookup::LookupWorker;
+use crate::one_hot::Kernels as OneHot;
 use crate::output::{OutputRequest, OutputWorker};
 use crate::raf::RafRequest;
 use crate::ram::RamFinal;
@@ -68,7 +71,10 @@ impl ServiceFactory for Factory {
             spartan: SpartanWorker::load(context)?,
             initial: InitialKernels::load(context)?,
             input: InputWorker::load(context)?,
+            hot: HotWorker::default(),
+            booleanity: BooleanityWorker::load(context)?,
             lookup: LookupWorker::load(context)?,
+            one_hot: OneHot::load(context)?,
             read_raf: ReadRafWorker::load(context)?,
             reg_rw: RegWorker::load(context)?,
             ram_ra: RaWorker::default(),
@@ -90,7 +96,10 @@ struct Worker {
     spartan: SpartanWorker,
     initial: InitialKernels<Scalar>,
     input: InputWorker,
+    hot: HotWorker,
+    booleanity: BooleanityWorker,
     lookup: LookupWorker,
+    one_hot: OneHot,
     read_raf: ReadRafWorker,
     reg_rw: RegWorker,
     ram_ra: RaWorker,
@@ -113,6 +122,8 @@ enum Request {
     #[cfg(not(feature = "field-inline"))]
     Spartan(SpartanScan),
     Input(InputRequest),
+    Hot(Domain),
+    Booleanity(BooleanityRequest),
     Lookup,
     ReadRaf(ReadRafRequest),
     Reg(RegRequest),
@@ -133,6 +144,7 @@ pub(crate) enum Reply {
     Scalars(Vec<Scalar>),
     RamRow(ShardRow),
     InvalidRamAddress,
+    InvalidHotRow,
 }
 
 impl GangService for Worker {
@@ -174,10 +186,34 @@ impl GangService for Worker {
                 &mut self.ram_rw,
                 scan,
             )?,
+            Request::Booleanity(scan) => self.booleanity.handle(
+                context,
+                id,
+                &self.one_hot,
+                self.hot.get(id)?,
+                self.lookup.get(id)?,
+                scan,
+            )?,
+            Request::Hot(domain) => {
+                if !self.hot.ensure(
+                    context,
+                    id,
+                    Self::rows(&self.traces, id)?,
+                    &self.lookup.kernels,
+                    &mut self.ram_rw,
+                    domain,
+                )? {
+                    return Ok((Reply::InvalidHotRow, context.take_transfers()));
+                }
+                Vec::new()
+            }
             Request::Lookup => {
-                let tables = self
-                    .lookup
-                    .ensure(context, id, Self::rows(&self.traces, id)?)?;
+                let tables = self.lookup.ensure(
+                    context,
+                    id,
+                    Self::rows(&self.traces, id)?,
+                    &mut self.hot,
+                )?;
                 return Ok((Reply::Tables(tables), context.take_transfers()));
             }
             Request::ReadRaf(request) => {
@@ -228,6 +264,8 @@ impl GangService for Worker {
                 self.input.release(id);
                 self.read_raf.release(id);
                 self.lookup.release(id);
+                self.booleanity.release(id);
+                self.hot.release(id);
                 self.output.release(id);
                 self.final_ram.release(id);
                 let _ = self.traces.remove(&id);
@@ -414,6 +452,13 @@ impl ResidentTrace {
         self.wave(scans.map(Request::Spartan))
     }
 
+    pub fn booleanity(
+        &self,
+        scans: impl Iterator<Item = BooleanityRequest>,
+    ) -> Result<Vec<Vec<Scalar>>, CudaError> {
+        self.wave(scans.map(Request::Booleanity))
+    }
+
     pub fn raf(
         &self,
         scans: impl Iterator<Item = RafRequest>,
@@ -433,6 +478,32 @@ impl ResidentTrace {
         scans: impl Iterator<Item = ValRequest>,
     ) -> Result<Vec<Vec<Scalar>>, CudaError> {
         self.wave(scans.map(Request::Value))
+    }
+
+    pub fn ensure_hot(
+        &self,
+        witness: &dyn JoltWitnessPlane<Scalar>,
+    ) -> Result<(), KernelError<Scalar>> {
+        let domain = Domain::new(witness)?;
+        for reply in self
+            .dispatch((0..self.workers()).map(|_| Request::Hot(domain)))
+            .map_err(device_error)?
+        {
+            match reply {
+                Reply::Scalars(values) if values.is_empty() => {}
+                Reply::InvalidHotRow => {
+                    return Err(KernelError::InvariantViolation {
+                        reason: "row outside the RAM or bytecode address domain",
+                    })
+                }
+                _ => {
+                    return Err(KernelError::InvariantViolation {
+                        reason: "unexpected one-hot worker response",
+                    })
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn ensure_lookup(&self) -> Result<u64, CudaError> {
@@ -528,12 +599,14 @@ impl ResidentTrace {
             .into_iter()
             .map(|reply| match reply {
                 Reply::RamRow(row) => Ok(row),
-                Reply::Scalars(_) | Reply::Reg(_) | Reply::Tables(_) | Reply::InvalidRamAddress => {
-                    Err(CudaError::Contract {
-                        operation: "RAM shard gather",
-                        violation: Violation::MissingAllocation,
-                    })
-                }
+                Reply::Scalars(_)
+                | Reply::Reg(_)
+                | Reply::Tables(_)
+                | Reply::InvalidRamAddress
+                | Reply::InvalidHotRow => Err(CudaError::Contract {
+                    operation: "RAM shard gather",
+                    violation: Violation::MissingAllocation,
+                }),
             })
             .collect()
     }
@@ -553,12 +626,14 @@ impl ResidentTrace {
             .into_iter()
             .map(|reply| match reply {
                 Reply::Scalars(values) => Ok(values),
-                Reply::RamRow(_) | Reply::Reg(_) | Reply::Tables(_) | Reply::InvalidRamAddress => {
-                    Err(CudaError::Contract {
-                        operation: "scalar worker reply",
-                        violation: Violation::MissingAllocation,
-                    })
-                }
+                Reply::RamRow(_)
+                | Reply::Reg(_)
+                | Reply::Tables(_)
+                | Reply::InvalidRamAddress
+                | Reply::InvalidHotRow => Err(CudaError::Contract {
+                    operation: "scalar worker reply",
+                    violation: Violation::MissingAllocation,
+                }),
             })
             .collect()
     }

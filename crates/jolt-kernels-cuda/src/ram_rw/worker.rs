@@ -100,6 +100,23 @@ impl RamWorker {
         let _ = self.mapped.remove(&id);
     }
 
+    pub(crate) fn retain_mapped(
+        &mut self,
+        id: u64,
+        lowest: u64,
+        words: usize,
+        entries: DeviceBuffer<u32>,
+    ) {
+        let _ = self.mapped.insert(
+            id,
+            Mapped {
+                lowest,
+                words,
+                entries,
+            },
+        );
+    }
+
     pub(crate) fn take_mapped(
         &mut self,
         id: u64,

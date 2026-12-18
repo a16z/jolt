@@ -673,148 +673,122 @@ mod matrix {
                     assert!(kernel.contains("OptimizedPrecommittedCycle"), "{kernel}");
                     "jolt_kernels_cuda::initial::CudaInitial".clone_into(kernel);
                 }
-                let read_raf = "InstructionReadRaf::prepare";
-                let kernel = expected
-                    .get_mut(&(read_raf, "kernel"))
-                    .expect("CPU instruction read RAF");
-                assert!(
-                    kernel.contains("OptimizedInstructionReadRafKernel"),
-                    "{kernel}"
-                );
-                *kernel = format!(
-                    "jolt_kernels::optimized::instruction_read_raf::device::ScannedReadRaf<{}, jolt_kernels_cuda::read_raf::CudaReadRaf>",
-                    type_name::<Scalar>(),
-                );
-                let registers = "RegistersClaimReduction::prepare";
-                let instruction = "InstructionClaimReduction::prepare";
-                let input = "InstructionInput::prepare";
-                let ram_val = "RamValCheck::prepare";
-                let reg_val = "RegistersValEvaluation::prepare";
+                let scalar = type_name::<Scalar>();
+                for (span, previous, device) in [
+                    (
+                        "InstructionClaimReduction::prepare",
+                        "OptimizedInstructionClaimReductionKernel",
+                        format!("jolt_kernels::optimized::claim_reduction::ClaimReductionKernel<{scalar}, jolt_kernels_cuda::instruction::CudaInstructionScanner, 5>"),
+                    ),
+                    (
+                        "RamReadWriteChecking::prepare",
+                        "RamReadWriteKernel",
+                        format!("jolt_kernels::optimized::ram_read_write::device::DeviceRamReadWrite<{scalar}, jolt_kernels_cuda::ram_rw::CudaRamReadWrite>"),
+                    ),
+                    (
+                        "RamRafEvaluation::prepare",
+                        "RafEvaluationKernel",
+                        format!("jolt_kernels::optimized::ram_raf_evaluation::RafEvaluationKernel<{scalar}, jolt_kernels_cuda::raf::CudaRafScanner>"),
+                    ),
+                    (
+                        "RamOutputCheck::prepare",
+                        "OutputCheckKernel",
+                        format!("jolt_kernels::optimized::ram_output_check::OutputCheckKernel<{scalar}, jolt_kernels_cuda::output::CudaOutputScanner>"),
+                    ),
+                    (
+                        "InstructionInput::prepare",
+                        "OptimizedInstructionInputKernel",
+                        format!("jolt_kernels::optimized::instruction_input::streaming::StreamingInstructionInputKernel<{scalar}, jolt_kernels_cuda::input::CudaInputScanner>"),
+                    ),
+                    (
+                        "RegistersReadWriteChecking::prepare",
+                        "ReadWriteKernel",
+                        format!("jolt_kernels::optimized::registers_read_write::ReadWriteKernel<{scalar}, jolt_kernels_cuda::reg_rw::CudaRegisterScanner>"),
+                    ),
+                    (
+                        "InstructionReadRaf::prepare",
+                        "OptimizedInstructionReadRafKernel",
+                        format!("jolt_kernels::optimized::instruction_read_raf::device::ScannedReadRaf<{scalar}, jolt_kernels_cuda::read_raf::CudaReadRaf>"),
+                    ),
+                    (
+                        "RamRaClaimReduction::prepare",
+                        "HostRamRa",
+                        format!("jolt_kernels::optimized::ram_ra_claim_reduction::RaReductionKernel<{scalar}, jolt_kernels_cuda::ram_ra::CudaRaScanner>"),
+                    ),
+                    (
+                        "BooleanityAddressPhase::prepare",
+                        "OptimizedBooleanityAddressKernel",
+                        format!("jolt_kernels::optimized::booleanity::OptimizedBooleanityAddressKernel<{scalar}, jolt_kernels_cuda::booleanity::CudaBooleanity>"),
+                    ),
+                    (
+                        "Booleanity::prepare",
+                        "OptimizedBooleanityCycleKernel",
+                        format!("jolt_kernels::optimized::booleanity::OptimizedBooleanityCycleKernel<{scalar}, jolt_kernels_cuda::booleanity::CudaBooleanityCycle>"),
+                    ),
+                    #[cfg(not(feature = "field-inline"))]
+                    (
+                        "SpartanOuterUniskip::prepare",
+                        "OptimizedOuterUniskip",
+                        "jolt_kernels_cuda::outer::CudaOuter".to_owned(),
+                    ),
+                    #[cfg(not(feature = "field-inline"))]
+                    (
+                        "OuterRemainder::prepare",
+                        "OuterRemainderKernel",
+                        format!("jolt_kernels::optimized::spartan_outer::device::ScannedOuter<{scalar}, jolt_kernels_cuda::outer::CudaOuter>"),
+                    ),
+                    #[cfg(not(feature = "field-inline"))]
+                    (
+                        "SpartanProductUniskip::prepare",
+                        "OptimizedProductUniskip",
+                        "jolt_kernels_cuda::product::CudaProduct".to_owned(),
+                    ),
+                    #[cfg(not(feature = "field-inline"))]
+                    (
+                        "ProductRemainder::prepare",
+                        "ProductRemainderKernel",
+                        format!("jolt_kernels::optimized::spartan_product::device::ScannedProduct<{scalar}, jolt_kernels_cuda::product::CudaProduct>"),
+                    ),
+                ] {
+                    let kernel = expected.get_mut(&(span, "kernel")).expect("CPU kernel");
+                    assert!(kernel.contains(previous), "{span} served by {kernel}");
+                    *kernel = device;
+                }
                 for (span, tail) in [
-                    (ram_val, "RamValCheckKernel"),
-                    (reg_val, "ValEvaluationKernel"),
+                    ("RamValCheck::prepare", "RamValCheckKernel"),
+                    ("RegistersValEvaluation::prepare", "ValEvaluationKernel"),
                 ] {
                     let kernel = expected
                         .get_mut(&(span, "kernel"))
                         .expect("CPU value kernel");
                     assert!(kernel.contains(tail), "{kernel}");
                     *kernel = format!(
-                        "jolt_kernels::optimized::value_scan::ScannedValue<{}, jolt_kernels_cuda::value::CudaValueScanner, {kernel}>",
-                        type_name::<Scalar>(),
+                        "jolt_kernels::optimized::value_scan::ScannedValue<{scalar}, jolt_kernels_cuda::value::CudaValueScanner, {kernel}>"
                     );
                 }
-                let ram_ra = "RamRaClaimReduction::prepare";
-                let kernel = expected.get_mut(&(ram_ra, "kernel")).expect("CPU RAM RA");
-                assert!(kernel.contains("HostRamRa"), "{kernel}");
-                *kernel = format!(
-                    "jolt_kernels::optimized::ram_ra_claim_reduction::RaReductionKernel<{}, jolt_kernels_cuda::ram_ra::CudaRaScanner>",
-                    type_name::<Scalar>(),
-                );
-                let reg_rw = "RegistersReadWriteChecking::prepare";
-                let kernel = expected
-                    .get_mut(&(reg_rw, "kernel"))
-                    .expect("CPU register read/write");
-                assert!(kernel.contains("ReadWriteKernel"), "{kernel}");
-                *kernel = format!(
-                    "jolt_kernels::optimized::registers_read_write::ReadWriteKernel<{}, jolt_kernels_cuda::reg_rw::CudaRegisterScanner>",
-                    type_name::<Scalar>(),
-                );
-                let ram_rw = "RamReadWriteChecking::prepare";
-                let kernel = expected
-                    .get_mut(&(ram_rw, "kernel"))
-                    .expect("CPU RAM read/write");
-                assert!(kernel.contains("RamReadWriteKernel"), "{kernel}");
-                *kernel = format!(
-                    "jolt_kernels::optimized::ram_read_write::device::DeviceRamReadWrite<{}, jolt_kernels_cuda::ram_rw::CudaRamReadWrite>",
-                    type_name::<Scalar>(),
-                );
-                let output = "RamOutputCheck::prepare";
-                let raf = "RamRafEvaluation::prepare";
-                let kernel = expected.get_mut(&(raf, "kernel")).expect("CPU RAM RAF");
-                assert!(kernel.contains("RafEvaluationKernel"), "{kernel}");
-                *kernel = format!(
-                    "jolt_kernels::optimized::ram_raf_evaluation::RafEvaluationKernel<{}, jolt_kernels_cuda::raf::CudaRafScanner>",
-                    type_name::<Scalar>(),
-                );
-                let kernel = expected
-                    .get_mut(&(registers, "kernel"))
-                    .expect("CPU registers");
-                let scanner = type_name::<CpuRegistersScanner>();
-                assert!(kernel.contains(scanner), "{kernel}");
-                *kernel = kernel.replace(
-                    scanner,
-                    "jolt_kernels_cuda::registers::CudaRegistersScanner",
-                );
-                let kernel = expected
-                    .get_mut(&(instruction, "kernel"))
-                    .expect("CPU instruction");
-                assert!(
-                    kernel.contains("OptimizedInstructionClaimReductionKernel"),
-                    "{kernel}"
-                );
-                *kernel = format!(
-                    "jolt_kernels::optimized::claim_reduction::ClaimReductionKernel<{}, jolt_kernels_cuda::instruction::CudaInstructionScanner, 5>",
-                    type_name::<Scalar>(),
-                );
-                let kernel = expected
-                    .get_mut(&("SpartanShift::prepare", "kernel"))
-                    .expect("CPU shift");
-                let scanner = type_name::<CpuShiftScanner>();
-                assert!(kernel.contains(scanner), "{kernel}");
-                *kernel = kernel.replace(scanner, "jolt_kernels_cuda::shift::CudaShiftScanner");
-
-                #[cfg(not(feature = "field-inline"))]
-                {
-                    let outer = "jolt_kernels_cuda::outer::CudaOuter";
-                    let front = expected
-                        .get_mut(&("SpartanOuterUniskip::prepare", "kernel"))
-                        .expect("CPU outer front");
-                    assert!(front.contains("OptimizedOuterUniskip"), "{front}");
-                    outer.clone_into(front);
-                    let kernel = expected
-                        .get_mut(&("OuterRemainder::prepare", "kernel"))
-                        .expect("CPU outer");
-                    assert!(kernel.contains("OuterRemainderKernel"), "{kernel}");
-                    *kernel = format!(
-                        "jolt_kernels::optimized::spartan_outer::device::ScannedOuter<{}, {outer}>",
-                        type_name::<Scalar>()
-                    );
-                    let product = "jolt_kernels_cuda::product::CudaProduct";
-                    let front = expected
-                        .get_mut(&("SpartanProductUniskip::prepare", "kernel"))
-                        .expect("CPU product front");
-                    assert!(front.contains("OptimizedProductUniskip"), "{front}");
-                    product.clone_into(front);
-                    let kernel = expected
-                        .get_mut(&("ProductRemainder::prepare", "kernel"))
-                        .expect("CPU product");
-                    assert!(kernel.contains("ProductRemainderKernel"), "{kernel}");
-                    *kernel = format!(
-                        "jolt_kernels::optimized::spartan_product::device::ScannedProduct<{}, {product}>",
-                        type_name::<Scalar>()
-                    );
+                for (span, scanner, device) in [
+                    (
+                        "RegistersClaimReduction::prepare",
+                        type_name::<CpuRegistersScanner>(),
+                        "jolt_kernels_cuda::registers::CudaRegistersScanner",
+                    ),
+                    (
+                        "SpartanShift::prepare",
+                        type_name::<CpuShiftScanner>(),
+                        "jolt_kernels_cuda::shift::CudaShiftScanner",
+                    ),
+                ] {
+                    let kernel = expected.get_mut(&(span, "kernel")).expect("CPU scanner");
+                    assert!(kernel.contains(scanner), "{kernel}");
+                    *kernel = kernel.replace(scanner, device);
                 }
-                let kernel = expected
-                    .get_mut(&(input, "kernel"))
-                    .expect("CPU instruction input");
-                assert!(
-                    kernel.contains("OptimizedInstructionInputKernel"),
-                    "{kernel}"
-                );
-                *kernel = format!(
-                    "jolt_kernels::optimized::instruction_input::streaming::StreamingInstructionInputKernel<{}, jolt_kernels_cuda::input::CudaInputScanner>",
-                    type_name::<Scalar>(),
-                );
 
-                let kernel = expected
-                    .get_mut(&(output, "kernel"))
-                    .expect("CPU RAM output");
-                assert!(kernel.contains("OutputCheckKernel"), "{kernel}");
-                *kernel = format!(
-                    "jolt_kernels::optimized::ram_output_check::OutputCheckKernel<{}, jolt_kernels_cuda::output::CudaOutputScanner>",
-                    type_name::<Scalar>(),
-                );
-
+                let device_spans: Vec<_> = expected
+                    .iter()
+                    .filter_map(|(&(span, field), value)| {
+                        (field == "kernel" && value.contains("jolt_kernels_cuda::")).then_some(span)
+                    })
+                    .collect();
                 for devices in gangs {
                     let cuda = CudaBackend::new(CudaConfig {
                         devices: devices.to_vec(),
@@ -823,32 +797,8 @@ mod matrix {
                     })
                     .expect("open CUDA gang");
                     let (proof, served) = prove(&case, cuda.install(Backend::optimized()));
-                    for span in [
-                        read_raf,
-                        registers,
-                        instruction,
-                        "SpartanShift::prepare",
-                        input,
-                        ram_val,
-                        reg_val,
-                        ram_ra,
-                        reg_rw,
-                        ram_rw,
-                        output,
-                        raf,
-                        #[cfg(not(feature = "field-inline"))]
-                        "SpartanOuterUniskip::prepare",
-                        #[cfg(not(feature = "field-inline"))]
-                        "OuterRemainder::prepare",
-                        #[cfg(not(feature = "field-inline"))]
-                        "SpartanProductUniskip::prepare",
-                        #[cfg(not(feature = "field-inline"))]
-                        "ProductRemainder::prepare",
-                    ] {
+                    for &span in &device_spans {
                         let _ = expected.insert((span, "gang_size"), devices.len().to_string());
-                    }
-                    if has_advice {
-                        let _ = expected.insert((INITIAL, "gang_size"), devices.len().to_string());
                     }
                     assert_eq!(served, expected, "{guest}, CUDA gang {devices:?}");
                     if !cfg!(feature = "zk") {

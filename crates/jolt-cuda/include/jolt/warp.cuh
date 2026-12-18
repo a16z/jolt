@@ -3,6 +3,30 @@
 
 namespace jolt {
 
+// Atomically add N u32 values into strided u64 sums. Any subset of a
+// 1-D warp may participate. Lanes sharing a destination must agree on stride.
+template <int N>
+__device__ void warp_add(uint64_t *dst, const uint32_t (&values)[N], uint64_t stride) {
+    auto *slots = reinterpret_cast<unsigned long long *>(dst);
+#if __CUDA_ARCH__ >= 800
+    const auto address = reinterpret_cast<unsigned long long>(dst);
+    const unsigned peers = __match_any_sync(__activemask(), address);
+    if (__popc(peers) >= 4) {
+        const bool leader = (threadIdx.x & 31) == unsigned(__ffs(peers) - 1);
+        // A hardware warp sum wraps at 32 bits. Both 16-bit parts fit.
+#pragma unroll
+        for (int i = 0; i < N; ++i) {
+            const auto lo = __reduce_add_sync(peers, values[i] & 0xffffu);
+            const auto hi = __reduce_add_sync(peers, values[i] >> 16);
+            if (leader) atomicAdd(slots + i * stride, lo + (uint64_t(hi) << 16));
+        }
+        return;
+    }
+#endif
+#pragma unroll
+    for (int i = 0; i < N; ++i) atomicAdd(slots + i * stride, values[i]);
+}
+
 // Every lane of a full warp participates and receives the sum.
 template <class F>
 __device__ F warp_sum(F x) {

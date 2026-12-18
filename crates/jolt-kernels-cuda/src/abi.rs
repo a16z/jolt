@@ -296,9 +296,13 @@ kernels! {
 kernels! {
     pub struct LookupKernels {
         /// Cover live complete trace rows in whole warps. The tag table
-        /// covers every live tag. Write two limbs and one flag per row,
-        /// OR the selected tables into a zeroed word. Disjoint buffers.
-        fn lookup_rows(rows: DevicePtr<u8>, live: u32, tags: DevicePtr<u8>, bits: DevicePtrMut<u64>, flags: DevicePtrMut<u8>, present: DevicePtrMut<u64>);
+        /// covers every live tag. Write two limbs, a PC and one flag per row.
+        /// Two zeroed metadata words collect the selected tables and maximum
+        /// PC respectively. All buffers are disjoint.
+        fn lookup_rows(rows: DevicePtr<u8>, live: u32, tags: DevicePtr<u8>, bits: DevicePtrMut<u64>, flags: DevicePtrMut<u8>, meta: DevicePtrMut<u64>, pc: DevicePtrMut<u32>);
+        /// Cover live complete trace rows. PC and RAM each hold live entries.
+        /// Words is at most 2^31. Invalid is one cleared word. Disjoint buffers.
+        fn hot_rows(rows: DevicePtr<u8>, live: u32, bytecode: u64, lowest: u64, words: u32, has_pc: u32, has_ram: u32, pc: DevicePtrMut<u32>, ram: DevicePtrMut<u32>, invalid: DevicePtrMut<u32>);
     }
 }
 
@@ -342,5 +346,49 @@ kernels! {
         fn read_cycle(bits: DevicePtr<u64>, flags: DevicePtr<u8>, tables: DevicePtr<F>, src: DevicePtr<F>, previous: u32, cols: u32, dense: u32, bind: u32, r: F, bound: DevicePtrMut<F>, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, partials: DevicePtrMut<F>);
         /// One whole-warp block per scalar, reducing blocks partials each.
         fn read_reduce(partials: DevicePtr<F>, blocks: u32, out: DevicePtrMut<F>);
+    }
+}
+
+#[repr(u32)]
+#[derive(Clone, Copy)]
+pub enum SelectorMode {
+    Lazy,
+    Materialize,
+    Fused,
+    Dense,
+}
+
+kernels! {
+    pub struct OneHotKernels<F: CudaField> {
+        /// Cover len entries in a buffer of at least 2*len fields.
+        fn one_hot_double(branches: DevicePtrMut<F>, len: u32, r: F);
+        /// One block of whole warps per output, each reading a disjoint
+        /// column of blocks partials. Output and input buffers do not alias.
+        fn one_hot_reduce(partials: DevicePtr<F>, blocks: u32, out: DevicePtrMut<F>);
+    }
+}
+
+kernels! {
+    pub struct BooleanityKernels<F: CudaField> {
+        /// Clear one u64 per slot.
+        fn booleanity_clear(slots: u32, sums: DevicePtrMut<u64>);
+        /// Cover live rows in whole warps. Each row has two index limbs, a
+        /// PC and a packed RAM word. High-first chunks of 1..=8 bits have
+        /// shifts below 128, 32 and 32 respectively. Split equality starts
+        /// with 2^log_width weights (log_width <32) and covers live rows.
+        /// For buckets = (instruction + bytecode + ram) * 2^bits, sums has
+        /// 2*LIMBS*buckets*stripes cleared slots, stripes a power of two.
+        /// Products fit u32. All buffers are disjoint.
+        fn booleanity_scatter(lookup: DevicePtr<u64>, pc: DevicePtr<u32>, mapped: DevicePtr<u32>, live: u32, instruction: u32, bytecode: u32, ram: u32, bits: u32, eq: DevicePtr<F>, log_width: u32, stripes: u32, sums: DevicePtrMut<u64>);
+        /// One thread per output bucket. Input is the scatter's sums buffer.
+        fn booleanity_reduce(sums: DevicePtr<u64>, buckets: u32, stripes: u32, out: DevicePtrMut<F>);
+        /// Cover pairs with whole warps. Physical columns and shifts follow
+        /// booleanity_scatter. There are columns gamma powers and width
+        /// branch tables of columns * 2^bits values. Lazy and materialize
+        /// modes cover 2*pairs*width rows, fused twice that, all fitting u32.
+        /// Dense reads 4*pairs*columns from src. All but lazy write
+        /// 2*pairs*columns to dst. Split equality at inner/outer covers
+        /// pairs with log_width <32. Emit three partials per block. No aliasing.
+        fn booleanity_cycle(lookup: DevicePtr<u64>, pc: DevicePtr<u32>, mapped: DevicePtr<u32>, live: u32, instruction: u32, bytecode: u32, ram: u32, bits: u32, branches: DevicePtr<F>, src: DevicePtr<F>, dst: DevicePtrMut<F>, pairs: u32, width: u32, mode: u32, r: F, gamma: DevicePtr<F>, active: u32, need_one: u32, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, partials: DevicePtrMut<F>);
     }
 }

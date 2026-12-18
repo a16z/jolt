@@ -12,7 +12,7 @@ use jolt_witness::JoltWitnessPlane;
 use crate::abi::RafKernels;
 use crate::prefix::{dimension, MIN_CYCLES};
 use crate::resident::{ResidentTrace, Runtime};
-use crate::rounds::{download, upload, Buffer, THREADS};
+use crate::rounds::{download, upload, Buffer, BUCKET_SLOTS, THREADS};
 use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
@@ -25,7 +25,7 @@ fn low_bits(log_t: usize, local: usize) -> usize {
 }
 
 fn sum_slots(words: usize) -> usize {
-    words * (2 * size_of::<<Scalar as AbiType>::Device>() / size_of::<u64>()) + 1
+    words * BUCKET_SLOTS + 1
 }
 
 impl DeviceKernel<Relation> for Raf {

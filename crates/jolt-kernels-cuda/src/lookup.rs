@@ -10,6 +10,7 @@ use jolt_riscv::{
 };
 
 use crate::abi::LookupKernels;
+use crate::hot::HotWorker;
 use crate::prefix::dimension;
 use crate::rounds::THREADS;
 
@@ -29,7 +30,11 @@ impl Lookup {
     }
 
     pub fn bytes(live: usize) -> usize {
-        live * (2 * size_of::<u64>() + 1) + size_of::<u64>() + Self::tag_count()
+        Self::bytes_without_pc(live) + live * size_of::<u32>()
+    }
+
+    pub fn bytes_without_pc(live: usize) -> usize {
+        live * (2 * size_of::<u64>() + 1) + 2 * size_of::<u64>() + Self::tag_count()
     }
 
     fn tag_count() -> usize {
@@ -64,6 +69,8 @@ impl Lookup {
         context: &Context,
         kernels: &LookupKernels,
         rows: &DeviceBuffer<u8>,
+        id: u64,
+        hot: &mut HotWorker,
     ) -> Result<Self, CudaError> {
         let stream = context.stream(Lane::Compute);
         let live = rows.len() / size_of::<JoltTraceRow>();
@@ -73,25 +80,34 @@ impl Lookup {
         let mut present = 0;
         if n != 0 {
             let tags = Self::tags();
-            let mut meta = DeviceBuffer::alloc(stream, tags.len())?;
-            meta.copy_in(stream, 0, &tags)?;
-            let mut mask = DeviceBuffer::alloc(stream, 1)?;
-            mask.copy_in(stream, 0, &[0])?;
-            // SAFETY: resident rows were uploaded as JoltTraceRow values. Their
-            // tags come from Kind::ALL, and each row has two limbs and one byte.
-            unsafe {
-                kernels.lookup_rows.launch(
-                    stream,
-                    Grid::new(n.div_ceil(THREADS), THREADS),
-                    rows,
-                    n,
-                    &meta,
-                    &mut bits,
-                    &mut flags,
-                    &mut mask,
-                )?;
-            }
-            mask.copy_out(stream, 0, std::slice::from_mut(&mut present))?;
+            let mut tag_table = DeviceBuffer::alloc(stream, tags.len())?;
+            tag_table.copy_in(stream, 0, &tags)?;
+            let mut meta = DeviceBuffer::alloc(stream, 2)?;
+            meta.copy_in(stream, 0, &[0; 2])?;
+            hot.capture_pc(stream, id, live, |pc| {
+                // SAFETY: resident rows were uploaded as JoltTraceRow values. Their
+                // tags come from Kind::ALL. bits, flags and pc hold two limbs, one
+                // byte and one PC per row (capture_pc supplies live PC entries), and
+                // meta holds two zeroed words.
+                unsafe {
+                    kernels.lookup_rows.launch(
+                        stream,
+                        Grid::new(n.div_ceil(THREADS), THREADS),
+                        rows,
+                        n,
+                        &tag_table,
+                        &mut bits,
+                        &mut flags,
+                        &mut meta,
+                        pc,
+                    )?;
+                }
+                let mut metadata = [0; 2];
+                meta.copy_out(stream, 0, &mut metadata)?;
+                let [tables, max] = metadata;
+                present = tables;
+                Ok(max)
+            })?;
         }
         Ok(Self {
             bits,
@@ -102,7 +118,7 @@ impl Lookup {
 }
 
 pub(crate) struct LookupWorker {
-    kernels: LookupKernels,
+    pub kernels: LookupKernels,
     shards: HashMap<u64, Lookup>,
 }
 
@@ -122,9 +138,12 @@ impl LookupWorker {
         context: &Context,
         id: u64,
         rows: &DeviceBuffer<u8>,
+        hot: &mut HotWorker,
     ) -> Result<u64, CudaError> {
         let lookup = match self.shards.entry(id) {
-            Entry::Vacant(entry) => entry.insert(Lookup::build(context, &self.kernels, rows)?),
+            Entry::Vacant(entry) => {
+                entry.insert(Lookup::build(context, &self.kernels, rows, id, hot)?)
+            }
             Entry::Occupied(entry) => entry.into_mut(),
         };
         Ok(lookup.present)

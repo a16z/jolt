@@ -156,6 +156,8 @@ impl RamRaScanner<Scalar> for CudaRaScanner {
 }
 
 struct Tables {
+    lowest: u64,
+    words: usize,
     mapped: DeviceBuffer<u32>,
     weights: Buffer,
     log_addr: u32,
@@ -255,6 +257,8 @@ impl RaWorker {
                 let _ = self.0.insert(
                     id,
                     Tables {
+                        lowest,
+                        words,
                         mapped,
                         weights,
                         log_addr,
@@ -298,7 +302,9 @@ impl RaWorker {
                         &mut tables.folded,
                     )?;
                 }
-                download(stream, &tables.folded, height)
+                let values = download(stream, &tables.folded, height)?;
+                ram.retain_mapped(id, tables.lowest, tables.words, tables.mapped);
+                Ok(values)
             }
         }
     }
