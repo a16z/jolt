@@ -464,8 +464,9 @@ impl<F: JoltField> OptimizedBooleanityCycleKernel<F> {
 
 #[doc(hidden)]
 pub enum BooleanityCycleScan<F> {
-    /// Constant and quadratic coefficients, plus q(1) if requested.
-    Samples([F; 3]),
+    /// Constant and quadratic coefficients, and q(1) exactly when
+    /// `need_one` requests it.
+    Samples([F; 2], Option<F>),
     /// All remaining rows after binding, in committed column order.
     Columns(Vec<Vec<F>>),
 }
@@ -868,14 +869,21 @@ impl<F: JoltField, S: BooleanityCycleScanner<F>> ProveRounds<F, SumcheckKernelEr
         if let CycleTables::Scan(scanner) = &self.tables {
             let eq = self.eq.round().ok_or_else(|| eq_round_error(round))?;
             let pairs = 1usize << (self.eq.remaining_rounds() - 1);
-            match scanner.scan(bind, pairs, eq.linear_evals().1.is_zero())? {
-                BooleanityCycleScan::Samples([constant, leading, one]) => {
+            let need_one = eq.linear_evals().1.is_zero();
+            match scanner.scan(bind, pairs, need_one)? {
+                BooleanityCycleScan::Samples([constant, leading], one) => {
+                    if one.is_some() != need_one {
+                        return Err(SumcheckKernelError::InvariantViolation {
+                            reason:
+                                "booleanity scanner must return q(1) exactly for a singular hint",
+                        });
+                    }
                     return Ok(eq.checked_cubic(
                         constant,
                         leading,
                         previous_claim,
                         round,
-                        || one,
+                        || one.unwrap_or_else(F::zero),
                     )?);
                 }
                 BooleanityCycleScan::Columns(columns) => {

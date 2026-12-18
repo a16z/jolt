@@ -197,6 +197,7 @@ __device__ void cycle(jolt::Selectors<F> selectors, const F *gamma, unsigned act
     }
     jolt::partial(constant, 0, partials);
     jolt::partial(leading, 1, partials);
+    // The worker reduces all three columns and drops the third unless NEED_ONE.
     if constexpr (NEED_ONE) jolt::partial(one, 2, partials);
     else if (!threadIdx.x) partials[2*gridDim.x + blockIdx.x] = F{};
 }

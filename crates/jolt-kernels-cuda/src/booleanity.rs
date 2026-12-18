@@ -27,7 +27,8 @@ use crate::one_hot::{
 use crate::prefix::{dimension, MIN_CYCLES};
 use crate::resident::{ResidentTrace, Runtime};
 use crate::rounds::{
-    combine, download, upload, Buffer, RoundPlan, RoundScratch, BUCKET_SLOTS, THREADS,
+    combine_endpoints, download, upload, Buffer, RoundPlan, RoundScratch, BUCKET_SLOTS, TERMS,
+    THREADS,
 };
 use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
@@ -448,9 +449,8 @@ impl BooleanityCycleScanner<Scalar> for CudaBooleanityCycle {
                 one_hot::columns(shards, self.columns).map_err(round_error)?,
             ))
         } else {
-            Ok(BooleanityCycleScan::Samples(
-                combine(shards).map_err(round_error)?,
-            ))
+            let (terms, one) = combine_endpoints(shards, need_one).map_err(round_error)?;
+            Ok(BooleanityCycleScan::Samples(terms, one))
         }
     }
 }
@@ -651,13 +651,15 @@ impl CycleState {
         if gather {
             self.tables.download(stream)
         } else {
-            one_hot::reduce(
+            let mut terms = one_hot::reduce(
                 common,
                 stream,
                 &self.scratch.partials,
                 blocks,
                 &mut self.scratch.out,
-            )
+            )?;
+            terms.truncate(if need_one { TERMS } else { TERMS - 1 });
+            Ok(terms)
         }
     }
 }

@@ -291,6 +291,20 @@ pub(crate) fn combine<const N: usize>(shards: Vec<Vec<Scalar>>) -> Result<[Scala
     Ok(result)
 }
 
+/// Sums each shard's q(0) and leading coefficient, followed by q(1) exactly
+/// when `need_one` requested it.
+pub(crate) fn combine_endpoints(
+    shards: Vec<Vec<Scalar>>,
+    need_one: bool,
+) -> Result<([Scalar; 2], Option<Scalar>), CudaError> {
+    if need_one {
+        let [zero, leading, one] = combine(shards)?;
+        Ok(([zero, leading], Some(one)))
+    } else {
+        Ok((combine(shards)?, None))
+    }
+}
+
 pub(crate) fn upload(stream: Stream<'_>, values: &[Scalar]) -> Result<Buffer, CudaError> {
     let bits = values
         .iter()
