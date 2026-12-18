@@ -134,6 +134,7 @@ scanners = {
     "InstructionInput": "CudaInputScanner",
     "RamReadWriteChecking": "CudaRamReadWrite",
     "RamOutputCheck": "CudaOutputScanner",
+    "RamRafEvaluation": "CudaRafScanner",
 }
 
 def sample(folder, side, count):
@@ -200,7 +201,7 @@ for scale in (22, 24):
     cpu, baseline, candidate = runs[:3]
     print("\n| Family ×1 | Faster than CPU | Δ vs #1618 (ms) | Δ / prover |")
     print("|---|---:|---:|---:|")
-    for key in ("Spartan outer", "Spartan product", "RegistersClaimReduction", "InstructionClaimReduction", "SpartanShift", "InstructionInput", "RamReadWriteChecking", "RamOutputCheck"):
+    for key in ("Spartan outer", "Spartan product", "RegistersClaimReduction", "InstructionClaimReduction", "SpartanShift", "InstructionInput", "RamReadWriteChecking", "RamOutputCheck", "RamRafEvaluation"):
         wins = sum(g[key] < c[key] for g, c in zip(candidate, cpu))
         delta = median(g[key] for g in candidate) - median(b[key] for b in baseline)
         total = median(g["Full prover"] for g in candidate)

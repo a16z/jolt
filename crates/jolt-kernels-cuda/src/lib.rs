@@ -18,6 +18,7 @@ mod output;
 mod prefix;
 #[cfg(not(feature = "field-inline"))]
 mod product;
+mod raf;
 mod ram;
 mod ram_rw;
 mod registers;
@@ -53,6 +54,7 @@ use outer::CudaOuter;
 use output::Output;
 #[cfg(not(feature = "field-inline"))]
 use product::CudaProduct;
+use raf::Raf;
 use ram_rw::RamRw;
 use registers::Registers;
 use resident::Runtime;
@@ -161,6 +163,7 @@ impl CudaBackend {
                 backend.spartan_product_remainder,
             );
         }
+        backend.ram_raf_evaluation = self.slot(Raf, backend.ram_raf_evaluation);
         backend.spartan_shift = self.slot(Shift, backend.spartan_shift);
         backend.registers_claim_reduction = self.slot(Registers, backend.registers_claim_reduction);
         backend

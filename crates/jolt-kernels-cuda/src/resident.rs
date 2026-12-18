@@ -12,10 +12,11 @@ use jolt_kernels::{KernelError, ProofSession};
 use jolt_riscv::JoltTraceRow;
 use jolt_witness::{RandomAccessRows, RowSource};
 
-use crate::abi::{ClaimReductionKernels, ShiftKernels};
+use crate::abi::{ClaimReductionKernels, RafKernels, ShiftKernels};
 use crate::claim_reduction::{Reduction, Scan};
 use crate::input::{InputRequest, InputWorker};
 use crate::output::{OutputRequest, OutputWorker};
+use crate::raf::RafRequest;
 use crate::ram::RamFinal;
 use crate::ram_rw::{RamRequest, RamWorker, ShardRow};
 use crate::shift::Scan as ShiftScan;
@@ -63,6 +64,7 @@ impl ServiceFactory for Factory {
             ram_rw: RamWorker::load(context)?,
             output: OutputWorker::load(context)?,
             final_ram: RamFinal::default(),
+            raf: RafKernels::load(context)?,
             traces: HashMap::new(),
             staging: None,
         })
@@ -78,6 +80,7 @@ struct Worker {
     ram_rw: RamWorker,
     output: OutputWorker,
     final_ram: RamFinal,
+    raf: RafKernels<Scalar>,
     traces: HashMap<u64, DeviceBuffer<u8>>,
     staging: Option<Staging>,
 }
@@ -96,6 +99,7 @@ enum Request {
     GatherRam(Scalar),
     Output(OutputRequest),
     Idle,
+    Raf(RafRequest),
     Release,
 }
 
@@ -125,6 +129,9 @@ impl GangService for Worker {
                     .scan(context, Self::rows(&self.traces, id)?, reduction, scan)?
             }
             Request::Output(request) => self.output.scan(context, id, &self.final_ram, request)?,
+            Request::Raf(scan) => self
+                .raf
+                .scan(context, Self::rows(&self.traces, id)?, scan)?,
             Request::Input(scan) => {
                 self.input
                     .scan(context, id, Self::rows(&self.traces, id)?, scan)?
@@ -342,6 +349,13 @@ impl ResidentTrace {
         scans: impl Iterator<Item = SpartanScan>,
     ) -> Result<Vec<Vec<Scalar>>, CudaError> {
         self.wave(scans.map(Request::Spartan))
+    }
+
+    pub fn raf(
+        &self,
+        scans: impl Iterator<Item = RafRequest>,
+    ) -> Result<Vec<Vec<Scalar>>, CudaError> {
+        self.wave(scans.map(Request::Raf))
     }
 
     pub fn input(

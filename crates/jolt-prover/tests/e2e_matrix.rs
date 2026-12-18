@@ -668,6 +668,13 @@ mod matrix {
                     type_name::<Scalar>(),
                 );
                 let output = "RamOutputCheck::prepare";
+                let raf = "RamRafEvaluation::prepare";
+                let kernel = expected.get_mut(&(raf, "kernel")).expect("CPU RAM RAF");
+                assert!(kernel.contains("RafEvaluationKernel"), "{kernel}");
+                *kernel = format!(
+                    "jolt_kernels::optimized::ram_raf_evaluation::RafEvaluationKernel<{}, jolt_kernels_cuda::raf::CudaRafScanner>",
+                    type_name::<Scalar>(),
+                );
                 let kernel = expected
                     .get_mut(&(registers, "kernel"))
                     .expect("CPU registers");
@@ -762,6 +769,7 @@ mod matrix {
                         input,
                         ram_rw,
                         output,
+                        raf,
                         #[cfg(not(feature = "field-inline"))]
                         "SpartanOuterUniskip::prepare",
                         #[cfg(not(feature = "field-inline"))]

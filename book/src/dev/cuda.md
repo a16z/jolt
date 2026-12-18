@@ -3,8 +3,9 @@
 The CUDA backend starts from the optimized prover, including any streaming
 selection. It accelerates stage 1 Spartan outer and stage 2 Spartan product on
 the ordinary RV64 profile. Both profiles accelerate instruction claim
-reduction, RAM read/write and RAM output check in stage 2, plus Spartan shift, registers
-claim reduction and instruction input in stage 3. Dory uses BN254 Fr and
+reduction, RAM read/write, RAM output check and RAM RAF evaluation in
+stage 2, plus Spartan shift, registers claim reduction and instruction
+input in stage 3. Dory uses BN254 Fr and
 Akita uses Fp128. Commitment and opening run on the host.
 
 Each claim reduction runs two scans over the same resident trace, and the
@@ -39,24 +40,29 @@ resident rows and fold the sparse matrix locally. The first worker gathers
 one bound row per shard and completes the cycle and dense address rounds.
 The host reconstructs the round polynomials and checks the derived claims.
 
+RAM RAF evaluation folds the resident rows into one table per worker.
+Each mapped access contributes its cycle weight to its word. The host
+adds the shards in worker order and reuses the optimized address rounds.
+
 Instruction input reads resident rows in round zero and builds ten bound
 columns on the device in the first bind. Each later scan binds the columns
 and computes the next round's samples in one pass. At 128 pairs per worker
 the streaming kernel gathers the columns and finishes with the optimized
 dense rounds on the host.
 
-Five scanner seams are device-only. The optimized CPU kernels of the
+Six scanner seams are device-only. The optimized CPU kernels of the
 instruction reduction, Spartan outer, Spartan product, RAM read/write
-checking and RAM output check keep their own passes, so no CPU scanner
-implements the five-column `ClaimReductionScanner`, `OuterScanner`,
-`ProductScanner`, `RamReadWriteScanner` or `RamOutputScanner`. Only the GPU
-tests `instruction_rounds_and_claims_match_reference_for_all_tags`,
+checking, RAM output check and RAM RAF evaluation keep their own passes,
+so no CPU scanner implements the five-column `ClaimReductionScanner`,
+`OuterScanner`, `ProductScanner`, `RamReadWriteScanner`, `RamOutputScanner`
+or `RamRafScanner`. Only the GPU tests
+`instruction_rounds_and_claims_match_reference_for_all_tags`,
 `outer_front_rounds_and_openings_match_reference`,
 `product_uniskip_rounds_and_openings_match_reference`,
-`sparse_ram_binds_and_gather_match_reference` and
-`output_rounds_and_opening_match_reference_without_trace_upload`, which
-compare them with the reference tier, and the Strict end-to-end proofs
-check them.
+`sparse_ram_binds_and_gather_match_reference`,
+`output_rounds_and_opening_match_reference_without_trace_upload` and
+`ram_raf_matches_reference_with_collisions_across_shards`, which compare
+them with the reference tier, and the Strict end-to-end proofs check them.
 
 The first admitted slot that needs trace rows uploads them once per
 proof. Each CUDA worker can reuse two 4 MiB pinned buffers across proofs.
