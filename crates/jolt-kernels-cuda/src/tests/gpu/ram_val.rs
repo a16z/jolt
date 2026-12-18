@@ -13,11 +13,22 @@ use jolt_verifier::stages::stage4::ram_val_check::{
 use jolt_witness::JoltWitnessOracle;
 
 use super::ram_rw::store;
-use super::{check_rounds, trace_backend};
+use super::{cap_dense_rows, check_rounds, trace_backend};
 use crate::{CudaBackend, CudaConfig, Policy, RamVal, Scalar};
 
 #[test]
 fn ram_value_binds_odd_prefixes_across_shards() {
+    check_ram_value();
+}
+
+#[test]
+fn ram_value_tables_deferred_to_width_64_match_reference() {
+    // The first worker's 2^14 cycles store 256-row tables at prefix width 64.
+    cap_dense_rows(256);
+    check_ram_value();
+}
+
+fn check_ram_value() {
     let log_t = 15;
     let log_k = 6;
     let relation = RamValCheck::new(

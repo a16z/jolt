@@ -1,3 +1,5 @@
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::vec::IntoIter;
 
 use bytemuck::Zeroable;
@@ -12,11 +14,21 @@ use crate::Scalar;
 pub(crate) type Buffer = DeviceBuffer<<Scalar as AbiType>::Device>;
 pub(crate) const HOST_PAIRS: usize = 128;
 
+/// Caps every dense table budget at this many rows. Tests lower it so
+/// traces of a few thousand cycles reach the deferred prefix widths and late
+/// table writes that the production budgets leave to shards of millions of
+/// cycles. nextest runs each test in its own process, so a cap set by one
+/// test never reaches another.
+#[cfg(test)]
+pub(crate) static DENSE_ROW_CAP: AtomicUsize = AtomicUsize::new(usize::MAX);
+
 /// Largest power-of-two row count fitting the columns and a half-size
 /// bind target. Returns zero if even one complete pair would not fit.
 pub(crate) fn dense_rows(columns: usize, budget_bytes: usize) -> usize {
     let fields = budget_bytes / size_of::<<Scalar as AbiType>::Device>();
     let pairs = fields / columns / 3;
+    #[cfg(test)]
+    let pairs = pairs.min(DENSE_ROW_CAP.load(Ordering::Relaxed) / 2);
     if pairs == 0 {
         0
     } else {

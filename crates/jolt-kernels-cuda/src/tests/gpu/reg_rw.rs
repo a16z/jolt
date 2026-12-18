@@ -21,7 +21,7 @@ use jolt_verifier::stages::stage5::registers_val_evaluation::{
 };
 use jolt_witness::{JoltWitnessOracle, TraceBackend};
 
-use super::{check_rounds, trace_backend};
+use super::{cap_dense_rows, check_rounds, trace_backend};
 use crate::reg_rw::{CudaRegisterScanner, RegRw};
 use crate::value::RegVal;
 use crate::{CudaBackend, CudaConfig, Policy, Scalar};
@@ -210,6 +210,22 @@ fn register_value_reads_rows_without_a_device_handoff() {
     .unwrap();
     let log_t = 10;
     let witness = trace_backend(log_t, register_rows(307), Default::default());
+    check_register_value(&backend, &mut ProofSession::default(), &witness, log_t);
+}
+
+#[test]
+fn register_value_tables_deferred_to_width_64_match_reference() {
+    // The first worker's 2^14 cycles store 256-row tables at prefix width 64.
+    cap_dense_rows(256);
+    let backend = CudaBackend::new(CudaConfig {
+        devices: vec![0, 0],
+        policy: Policy::Strict,
+        debug_poison: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let log_t = 15;
+    let witness = trace_backend(log_t, register_rows((1 << 14) + 4093), Default::default());
     check_register_value(&backend, &mut ProofSession::default(), &witness, log_t);
 }
 

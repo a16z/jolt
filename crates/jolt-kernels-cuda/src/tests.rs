@@ -312,10 +312,12 @@ mod gpu {
     use jolt_verifier::stages::stage3::instruction_input::InstructionInputInputClaims;
     use jolt_witness::JoltWitnessOracle;
     use std::fmt::Debug;
+    use std::sync::atomic::Ordering;
 
     use super::*;
     use crate::registers::CudaRegistersScanner;
     use crate::resident::ResidentTrace;
+    use crate::rounds::DENSE_ROW_CAP;
     use crate::shift::CudaShiftScanner;
     use crate::{Instruction, Policy};
 
@@ -396,6 +398,10 @@ mod gpu {
 
     fn round_challenge(round: usize) -> Scalar {
         Scalar::from_u64(291 + round as u64)
+    }
+
+    fn cap_dense_rows(rows: usize) {
+        DENSE_ROW_CAP.store(rows, Ordering::Relaxed);
     }
 
     fn check_rounds<R: ConcreteSumcheck<Scalar>>(
@@ -556,7 +562,18 @@ mod gpu {
 
     #[test]
     fn instruction_input_binds_and_gather_match_reference() {
-        let log_t = 12;
+        check_input(12, 2093);
+    }
+
+    #[test]
+    fn instruction_input_tables_deferred_to_width_64_match_reference() {
+        // 512-row tables store at prefix width 64 for 2^15 cycles per
+        // worker, then take one dense bind on the device.
+        cap_dense_rows(512);
+        check_input(16, (1 << 15) + 9013);
+    }
+
+    fn check_input(log_t: usize, live: usize) {
         let rows = [
             instruction_row(Kind::LD, 0, 0),
             instruction_row(Kind::AUIPC, 0, -4096),
@@ -566,7 +583,7 @@ mod gpu {
         ]
         .into_iter()
         .cycle()
-        .take(2093)
+        .take(live)
         .collect();
         let witness = trace_backend(log_t, rows, BytecodePreprocessing::default());
         let tau: Vec<_> = (0..log_t)

@@ -13,12 +13,23 @@ use jolt_verifier::stages::relations::ConcreteSumcheck;
 use jolt_verifier::stages::stage5::InstructionReadRaf;
 use jolt_witness::JoltWitnessOracle;
 
-use super::{check_rounds, instruction_row, trace_backend};
+use super::{cap_dense_rows, check_rounds, instruction_row, trace_backend};
 use crate::{CudaBackend, CudaConfig, Policy, ReadRaf, Scalar};
 
 #[test]
 fn read_raf_matches_reference_across_partial_and_empty_shards() {
-    let log_t = 11;
+    check_read_raf(11, &[(4, 2021), (8, 963), (16, 1025)]);
+}
+
+#[test]
+fn read_raf_tables_deferred_to_width_64_match_reference() {
+    // 512-row tables store at prefix width 64 for 2^15 cycles per worker,
+    // then take one dense bind on the device.
+    cap_dense_rows(512);
+    check_read_raf(16, &[(8, (1 << 15) + 9731)]);
+}
+
+fn check_read_raf(log_t: usize, cases: &[(usize, usize)]) {
     let backend = CudaBackend::new(CudaConfig {
         devices: vec![0, 0],
         policy: Policy::Strict,
@@ -26,7 +37,7 @@ fn read_raf_matches_reference_across_partial_and_empty_shards() {
     })
     .unwrap();
     let slot = backend.slot(ReadRaf, Box::new(ReferenceBackend));
-    for (columns, live) in [(4, 2021), (8, 963), (16, 1025)] {
+    for &(columns, live) in cases {
         let rows = [
             Kind::ADD,
             Kind::SUB,

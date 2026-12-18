@@ -12,12 +12,26 @@ use jolt_verifier::stages::stage2::product_remainder::{
 };
 use jolt_verifier::stages::stage2::product_uniskip::ProductUniskipInputClaims;
 
-use super::{check_instruction, check_rounds, fixture};
+use super::{cap_dense_rows, check_instruction, check_rounds, fixture};
 use crate::product::CudaProduct;
 use crate::{CudaBackend, CudaConfig, Policy, Scalar};
 
 #[test]
 fn product_uniskip_rounds_and_openings_match_reference() {
+    check_product(
+        11,
+        &[(1024, true, false), (1733, false, true), (1733, true, true)],
+    );
+}
+
+#[test]
+fn product_tables_deferred_to_width_64_match_reference() {
+    // 512-cycle tables write at prefix width 64 for 2^15 cycles per worker.
+    cap_dense_rows(512);
+    check_product(16, &[((1 << 15) + 12_345, true, true)]);
+}
+
+fn check_product(log_t: usize, cases: &[(usize, bool, bool)]) {
     let mut backend = CudaBackend::new(CudaConfig {
         devices: vec![0, 0],
         policy: Policy::Fallback,
@@ -29,7 +43,6 @@ fn product_uniskip_rounds_and_openings_match_reference() {
         ProductRemainder<Scalar>,
         ProductUniskipUpstream<Scalar>,
     > = &ReferenceBackend;
-    let log_t = 11;
     let tau: Vec<_> = (0..log_t)
         .map(|i| Scalar::from_u64(13 * i as u64 + 37))
         .collect();
@@ -37,9 +50,7 @@ fn product_uniskip_rounds_and_openings_match_reference() {
     let r = Scalar::from_u64(89);
     let relation =
         ProductRemainder::new(SpartanProductDimensions::new(log_t), r, high, tau.clone());
-    for (physical, product_gpu, instruction_gpu) in
-        [(1024, true, false), (1733, false, true), (1733, true, true)]
-    {
+    for &(physical, product_gpu, instruction_gpu) in cases {
         backend.config.reserve_bytes = if product_gpu { 0 } else { u64::MAX };
         let (front, remainder) = backend.paired::<CudaProduct>(
             Box::new(OptimizedProductUniskip),

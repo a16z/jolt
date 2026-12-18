@@ -12,14 +12,27 @@ use jolt_verifier::stages::stage1::outer_remainder::{
     outer_remainder_input_values_from_uniskip_output, OuterRemainder,
 };
 
+use super::cap_dense_rows;
 use crate::outer::CudaOuter;
 use crate::tests::fixture;
 use crate::{CudaBackend, CudaConfig, Policy, Scalar};
 
 #[test]
 fn outer_front_rounds_and_openings_match_reference() {
+    check_outer(11, 2, &[1003, 1733]);
+}
+
+#[test]
+fn outer_tables_deferred_to_width_64_match_reference() {
+    // 4096-row tables write at prefix width 64 for 2^18 cycles. At 2048
+    // rows, spare could not hold the width-64 prefix coefficients.
+    cap_dense_rows(4096);
+    check_outer(18, 1, &[200_003]);
+}
+
+fn check_outer(log_t: usize, workers: usize, physicals: &[usize]) {
     let backend = CudaBackend::new(CudaConfig {
-        devices: vec![0, 0],
+        devices: vec![0; workers],
         policy: Policy::Strict,
         ..Default::default()
     })
@@ -29,7 +42,6 @@ fn outer_front_rounds_and_openings_match_reference() {
         Box::new(ReferenceOuterRemainder),
     );
     let reference: &dyn UniskipKernel<Scalar, OuterRemainder<Scalar>> = &ReferenceBackend;
-    let log_t = 11;
     let tau: Vec<_> = (0..log_t + 2)
         .map(|i| Scalar::from_u64(13 * i as u64 + 37))
         .collect();
@@ -37,7 +49,7 @@ fn outer_front_rounds_and_openings_match_reference() {
     // at the first base node, but need not satisfy the complete R1CS.
     let r = Scalar::from_i64(centered_domain_start(SPARTAN_OUTER_UNISKIP_DOMAIN_SIZE).unwrap());
     let relation = OuterRemainder::new(SpartanOuterDimensions::rv64(log_t), tau.clone(), r);
-    for physical in [1003, 1733] {
+    for &physical in physicals {
         let witness = fixture(log_t, physical);
         let mut cpu = ProofSession::default();
         let mut gpu = ProofSession::default();

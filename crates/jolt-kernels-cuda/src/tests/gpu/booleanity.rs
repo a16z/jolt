@@ -11,12 +11,23 @@ use jolt_verifier::stages::stage6b::booleanity::{
     Booleanity, BooleanityCyclePhaseChallenges, BooleanityInputClaims,
 };
 
-use super::{check_rounds, fixture_with_addresses, round_challenge};
+use super::{cap_dense_rows, check_rounds, fixture_with_addresses, round_challenge};
 use crate::{BooleanityAddress, BooleanityCycle, CudaBackend, CudaConfig, Policy, Scalar};
 
 #[test]
 fn booleanity_phases_match_reference_with_cold_rows_and_shard_padding() {
-    let log_t = 11;
+    check_booleanity(11, &[(937, 0, 300), (1913, 37, 0)]);
+}
+
+#[test]
+fn booleanity_tables_deferred_to_fused_width_32_match_reference() {
+    // 512-row tables move materialization from width 16 to a fused bind
+    // at width 32 for 2^15 cycles per worker.
+    cap_dense_rows(512);
+    check_booleanity(16, &[((1 << 15) + 4099, 37, 0)]);
+}
+
+fn check_booleanity(log_t: usize, cases: &[(usize, u64, u64)]) {
     let layout = JoltRaPolynomialLayout::new(32, 1, 2).unwrap();
     let point = |seed, len| {
         (0..len)
@@ -32,7 +43,7 @@ fn booleanity_phases_match_reference_with_cold_rows_and_shard_padding() {
     .unwrap();
     let slot = backend.slot(BooleanityAddress, Box::new(ReferenceBackend));
     let cycle = backend.slot(BooleanityCycle, Box::new(ReferenceBackend));
-    for (live, gamma, seed) in [(937, 0, 300), (1913, 37, 0)] {
+    for &(live, gamma, seed) in cases {
         let relation = BooleanityAddressPhase::new(
             BooleanityDimensions::new(layout, log_t, 4),
             point(900, 4),
