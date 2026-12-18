@@ -123,7 +123,7 @@ impl<'a> Replay<'a> {
     ) -> Result<RamAddressBounds, TraceError> {
         let capacity = rows.capacity();
         let mut remaining = rows.spare_capacity_mut();
-        let workers = thread::available_parallelism()
+        let mut workers = thread::available_parallelism()
             .map_or(1, usize::from)
             .saturating_sub(1)
             .clamp(1, 24);
@@ -133,6 +133,7 @@ impl<'a> Replay<'a> {
             let mut next = 0;
             let mut bounds = RamAddressBounds::default();
             let mut local = Vec::new();
+            let mut stopped = false;
             while let Some(window) =
                 windows.next_if(|w| w.as_ref().map_or(true, |w| w.rows <= remaining.len()))
             {
@@ -140,43 +141,61 @@ impl<'a> Replay<'a> {
                 let Some(dst) = remaining.split_off_mut(..window.rows) else {
                     return Err(TraceError::Backend("short replay destination"));
                 };
-                if workers == 1 || (sends.is_empty() && window.exit != ExitReason::Paused as u64) {
+                let remote =
+                    workers > 1 && (!sends.is_empty() || window.exit == ExitReason::Paused as u64);
+                if remote && sends.len() < workers {
+                    let (tx, rx) = mpsc::sync_channel::<Job>(1);
+                    let spawned = Builder::new().spawn_scoped(scope, move || {
+                        let mut scratch = Vec::new();
+                        let mut bounds = RamAddressBounds::default();
+                        for (window, dst) in rx {
+                            bounds = bounds.merge(self.write(&window, dst, &mut scratch)?);
+                            let _ = recycle.send(window.seeds);
+                        }
+                        Ok::<_, TraceError>(bounds)
+                    });
+                    if let Ok(handle) = spawned {
+                        sends.push(tx);
+                        handles.push(handle);
+                    } else {
+                        // Out of threads: keep the workers already running,
+                        // or replay here if there are none.
+                        workers = sends.len().max(1);
+                        next = 0;
+                    }
+                }
+                if !remote || workers == 1 {
                     bounds = bounds.merge(self.write(&window, dst, &mut local)?);
                     let _ = recycle.send(window.seeds);
                     continue;
                 }
-                if sends.len() < workers {
-                    let (tx, rx) = mpsc::sync_channel::<Job>(1);
-                    sends.push(tx);
-                    handles.push(
-                        Builder::new()
-                            .spawn_scoped(scope, move || {
-                                let mut scratch = Vec::new();
-                                let mut bounds = RamAddressBounds::default();
-                                for (window, dst) in rx {
-                                    bounds =
-                                        bounds.merge(self.write(&window, dst, &mut scratch)?);
-                                    let _ = recycle.send(window.seeds);
-                                }
-                                Ok::<_, TraceError>(bounds)
-                            })
-                            .map_err(|_| TraceError::Backend("failed to spawn replay worker"))?,
-                    );
+                // A send fails only after its worker failed; the join reports why.
+                if sends[next].send((window, dst)).is_err() {
+                    stopped = true;
+                    break;
                 }
-                sends[next]
-                    .send((window, dst))
-                    .map_err(|_| TraceError::Backend("replay worker stopped"))?;
                 next = (next + 1) % workers;
             }
             drop(sends);
+            let mut failure = None;
             for handle in handles {
-                bounds = bounds.merge(
-                    handle
-                        .join()
-                        .map_err(|_| TraceError::Backend("replay worker panicked"))??,
-                );
+                let error = match handle.join() {
+                    Ok(Ok(worker)) => {
+                        bounds = bounds.merge(worker);
+                        continue;
+                    }
+                    Ok(Err(error)) => error,
+                    Err(_) => TraceError::Backend("replay worker panicked"),
+                };
+                if failure.is_none() {
+                    failure = Some(error);
+                }
             }
-            Ok(bounds)
+            match failure {
+                Some(error) => Err(error),
+                None if stopped => Err(TraceError::Backend("replay worker stopped")),
+                None => Ok(bounds),
+            }
         })?;
         let written = capacity - remaining.len();
         // SAFETY: each disjoint slice was filled by write and all workers
