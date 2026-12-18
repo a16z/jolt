@@ -74,13 +74,14 @@ fn output_rounds_and_opening_match_reference_without_trace_upload() {
     let claims = RamOutputCheckInputClaims::<Scalar>::default();
     let points = RamOutputCheckInputClaims::<Vec<Scalar>>::default();
     // With a low address width of 128, the nonzero DRAM words at 8 and
-    // 520 sit in opposite partial rows of the 9..519 mask, and 1..100
-    // stays inside one row from an unaligned start.
+    // 520 sit in opposite partial rows of the 9..519 mask, and 9..100
+    // stays inside one row from an unaligned start. No mask covers either
+    // word, so every input claim is zero.
     for (phase1, phase2, start, end) in [
         (log_t, log_k, 0, 4),
         (log_t - 1, 1, 9, 519),
         (log_t, log_k, 128, 512),
-        (log_t, log_k, 1, 100),
+        (log_t, log_k, 9, 100),
         (log_t, log_k, 0, 0),
     ] {
         let mut public_memory = public_memory.clone();
