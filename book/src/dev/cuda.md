@@ -113,11 +113,13 @@ resident rows. Workers project the signed differences against four cycle
 points, then fold the two increment columns at the prefix challenges.
 The host runs the same split cycle rounds as the RAM read-address reduction.
 
-For scheduled advice and committed program reductions in stages 6b and
-7, the optimized kernels arrange the value and equality columns in opening
-order. The first CUDA worker binds the columns and reduces the samples
-at zero and two. The host handles inactive rounds and passes the reduced
-columns between stages. These slots need no trace upload.
+For scheduled advice and committed-program reductions in stage 6b, the
+optimized kernels arrange the value and equality columns in opening order.
+The first CUDA worker reduces the samples at zero and two and binds the
+columns while more than 128 pairs remain. The host handles inactive
+rounds, finishes the remaining rounds and passes the bound columns to
+stage 7. These slots need no trace upload. A stage 7 address phase has
+at most eight variables, or 128 pairs, so the host runs it.
 
 The first admitted slot that needs trace rows uploads them once per
 proof. Each CUDA worker can reuse two 4 MiB pinned buffers across proofs.

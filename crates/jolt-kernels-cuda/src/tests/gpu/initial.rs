@@ -20,9 +20,7 @@ use jolt_witness::{JoltVmWitnessConfig, JoltVmWitnessInputs, TraceBackend};
 use super::{check_rounds, round_challenge};
 use crate::initial::CudaInitial;
 use crate::resident::ResidentTrace;
-use crate::{
-    CudaBackend, CudaConfig, Policy, PrecommittedAddressSlot, PrecommittedCycleSlot, Scalar,
-};
+use crate::{CudaBackend, CudaConfig, Policy, PrecommittedCycleSlot, Scalar};
 
 fn advice_fixture() -> TraceBackend {
     let device = JoltDevice {
@@ -181,15 +179,9 @@ fn precommitted_inactive_rounds_and_cross_backend_carry_match_reference() {
         points: &points,
         challenges: &challenges,
     };
-    let reference = || ReferencePrecommittedAddress::new("missing untrusted advice");
-    let mut expected = reference().prepare(&mut gpu, &witness, inputs()).unwrap();
-    let mut actual = backend
-        .slot(PrecommittedAddressSlot, Box::new(reference()))
-        .prepare(&mut cpu, &witness, inputs())
-        .unwrap();
-    assert!(actual.implementation().contains("CudaPrecommitted"));
+    let reference = ReferencePrecommittedAddress::new("missing untrusted advice");
+    let mut expected = reference.prepare(&mut cpu, &witness, inputs()).unwrap();
+    let mut actual = reference.prepare(&mut gpu, &witness, inputs()).unwrap();
     check_rounds(actual.as_mut(), expected.as_mut(), &claims, handoff);
-    for session in [&cpu, &gpu] {
-        assert!(!session.state::<Arc<ResidentTrace>>().unwrap().uploaded());
-    }
+    assert!(!gpu.state::<Arc<ResidentTrace>>().unwrap().uploaded());
 }

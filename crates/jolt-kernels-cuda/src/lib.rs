@@ -70,7 +70,7 @@ use instruction::Instruction;
 #[cfg(not(feature = "field-inline"))]
 use outer::CudaOuter;
 use output::Output;
-use precommitted::{PrecommittedAddressSlot, PrecommittedCycleSlot};
+use precommitted::PrecommittedCycleSlot;
 #[cfg(not(feature = "field-inline"))]
 use product::CudaProduct;
 use ra::{CudaInstructionRa, CudaRamRaVirtualization};
@@ -175,16 +175,6 @@ impl CudaBackend {
             self.slot(PrecommittedCycleSlot, backend.bytecode_reduction_cycle);
         backend.program_image_reduction_cycle =
             self.slot(PrecommittedCycleSlot, backend.program_image_reduction_cycle);
-        backend.trusted_advice_address =
-            self.slot(PrecommittedAddressSlot, backend.trusted_advice_address);
-        backend.untrusted_advice_address =
-            self.slot(PrecommittedAddressSlot, backend.untrusted_advice_address);
-        backend.bytecode_reduction_address =
-            self.slot(PrecommittedAddressSlot, backend.bytecode_reduction_address);
-        backend.program_image_reduction_address = self.slot(
-            PrecommittedAddressSlot,
-            backend.program_image_reduction_address,
-        );
         backend.inc_claim_reduction = self.slot(Inc, backend.inc_claim_reduction);
         backend.ram_ra_claim_reduction = self.slot(RamRa, backend.ram_ra_claim_reduction);
         backend.booleanity_address = self.slot(BooleanityAddress, backend.booleanity_address);

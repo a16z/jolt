@@ -786,42 +786,25 @@ mod matrix {
                 }
                 let advice = has_advice && !cfg!(feature = "akita");
                 let committed = cfg!(all(feature = "akita", feature = "field-inline"));
-                for (cycle, address, scheduled) in [
-                    (
-                        "TrustedAdviceCyclePhase::prepare",
-                        "TrustedAdviceAddressPhase::prepare",
-                        advice,
-                    ),
-                    (
-                        "UntrustedAdviceCyclePhase::prepare",
-                        "UntrustedAdviceAddressPhase::prepare",
-                        advice,
-                    ),
-                    (
-                        "BytecodeReductionCyclePhase::prepare",
-                        "BytecodeReductionAddressPhase::prepare",
-                        committed,
-                    ),
-                    (
-                        "ProgramImageReductionCyclePhase::prepare",
-                        "ProgramImageReductionAddressPhase::prepare",
-                        committed,
-                    ),
+                let cpu_kernel = format!(
+                    "jolt_kernels::precommitted_reduction::CycleReductionKernel<{scalar}, "
+                );
+                for (cycle, scheduled) in [
+                    ("TrustedAdviceCyclePhase::prepare", advice),
+                    ("UntrustedAdviceCyclePhase::prepare", advice),
+                    ("BytecodeReductionCyclePhase::prepare", committed),
+                    ("ProgramImageReductionCyclePhase::prepare", committed),
                 ] {
-                    assert_eq!(
-                        expected.contains_key(&(cycle, "kernel")),
-                        scheduled,
-                        "{cycle}"
-                    );
-                    // The address phase exists only if the cycle phase leaves variables unbound.
-                    for span in [cycle, address] {
-                        if let Some(kernel) = expected.get_mut(&(span, "kernel")) {
-                            assert!(
-                                kernel.starts_with("jolt_kernels::precommitted_reduction::"),
-                                "{span} served by {kernel}"
-                            );
-                            *kernel = format!("jolt_kernels::precommitted_reduction::device::DeviceReduction<{scalar}, {kernel}, jolt_kernels_cuda::precommitted::CudaPrecommitted>");
-                        }
+                    let kernel = expected.get_mut(&(cycle, "kernel"));
+                    assert_eq!(kernel.is_some(), scheduled, "{cycle}");
+                    if let Some(kernel) = kernel {
+                        let Some(relation) = kernel
+                            .strip_prefix(&cpu_kernel)
+                            .and_then(|relation| relation.strip_suffix('>'))
+                        else {
+                            panic!("{cycle} served by {kernel}");
+                        };
+                        *kernel = format!("jolt_kernels::precommitted_reduction::device::DeviceReduction<{scalar}, {relation}, jolt_kernels_cuda::precommitted::CudaPrecommitted>");
                     }
                 }
                 for (span, tail) in [

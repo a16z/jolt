@@ -4,9 +4,8 @@ use std::sync::Arc;
 
 use jolt_cuda::{AbiType, Context, CudaError, Lane, Violation};
 use jolt_kernels::__device::{PrecommittedCycle, PrecommittedScanner, PrecommittedStep};
-use jolt_kernels::precommitted_reduction::{AddressReductionKernel, CycleReductionKernel};
+use jolt_kernels::precommitted_reduction::CycleReductionKernel;
 use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError};
-use jolt_verifier::stages::relations::ConcreteSumcheck;
 use jolt_witness::JoltWitnessPlane;
 
 use crate::abi::BytecodeKernels;
@@ -19,26 +18,6 @@ use crate::Scalar;
 type Device = <Scalar as AbiType>::Device;
 
 pub(crate) struct PrecommittedCycleSlot;
-pub(crate) struct PrecommittedAddressSlot;
-
-fn plan(cx: PlanContext, vars: usize) -> Result<Plan, Decline> {
-    if vars == 0 {
-        return Err(Decline::BelowMinimumSize);
-    }
-    // ProductTables indexes both packed columns with u32 offsets.
-    if vars > 30 {
-        return Err(Decline::UnsupportedShape("precommitted table offsets"));
-    }
-    let words = 1usize << vars;
-    let fields = 2 * words + ProductTables::scratch(words, 1);
-    cx.plan(TraceUse::AddressOnly, |i| {
-        if i == 0 {
-            fields * size_of::<Device>()
-        } else {
-            0
-        }
-    })
-}
 
 impl<R> DeviceKernel<R> for PrecommittedCycleSlot
 where
@@ -50,7 +29,20 @@ where
         if schedule.cycle_phase_rounds().is_empty() {
             return Err(Decline::BelowMinimumSize);
         }
-        plan(cx, schedule.poly_opening_round_permutation_be().len())
+        let vars = schedule.poly_opening_round_permutation_be().len();
+        // ProductTables indexes both packed columns with u32 offsets.
+        if vars > 30 {
+            return Err(Decline::UnsupportedShape("precommitted table offsets"));
+        }
+        let words = 1usize << vars;
+        let fields = 2 * words + ProductTables::scratch(words, 1);
+        cx.plan(TraceUse::AddressOnly, |i| {
+            if i == 0 {
+                fields * size_of::<Device>()
+            } else {
+                0
+            }
+        })
     }
 
     fn prepare(
@@ -66,37 +58,6 @@ where
             kind: TypeId::of::<R>(),
         }
         .cycle(witness, inputs.relation)
-    }
-}
-
-impl<R> DeviceKernel<R> for PrecommittedAddressSlot
-where
-    R: ConcreteSumcheck<Scalar> + 'static,
-    AddressReductionKernel<Scalar, R>: SumcheckKernel<Scalar, Relation = R>,
-{
-    fn plan(&self, cx: PlanContext, inputs: &ProverInputs<'_, Scalar, R>) -> Result<Plan, Decline> {
-        let vars = inputs
-            .relation
-            .round_degrees()
-            .into_iter()
-            .filter(|&degree| degree != 0)
-            .count();
-        plan(cx, vars)
-    }
-
-    fn prepare(
-        &self,
-        runtime: &Arc<Runtime>,
-        plan: Plan,
-        session: &mut ProofSession,
-        _witness: &dyn JoltWitnessPlane<Scalar>,
-        inputs: ProverInputs<'_, Scalar, R>,
-    ) -> Kernel<R> {
-        CudaPrecommitted {
-            trace: ResidentTrace::acquire(runtime, session, plan)?,
-            kind: TypeId::of::<R>(),
-        }
-        .address(session, inputs.relation)
     }
 }
 
