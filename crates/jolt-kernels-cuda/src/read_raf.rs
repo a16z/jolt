@@ -34,7 +34,8 @@ const FIELD: usize = size_of::<Device>();
 const RAF: usize = 6;
 const DIGITS: usize = 16;
 const CHUNK: usize = READ_RAF_CHUNK;
-const _: () = assert!(CHUNK == 256 && Table::COUNT < 64 && THREADS == 128);
+// read_raf.cu spells the digit and chunk sizes as literals.
+const _: () = assert!(CHUNK == 256 && DIGITS == 16 && Table::COUNT < 64 && THREADS == 128);
 
 const WINDOW: usize = 1 << 23;
 const BUCKETS: usize = CHUNK + DIGITS;
