@@ -2,6 +2,7 @@ use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 
 use jolt_cuda::{Context, CudaError, DeviceBuffer, Grid, Lane, Module, Violation};
+use jolt_kernels::__device::read_raf_claim_byte;
 use jolt_lookup_tables::{InstructionLookupTable, LookupTableKind, XLEN};
 use jolt_riscv::{
     Flags, InterleavedBitsMarker, JoltInstruction, JoltInstructionKind as Kind, JoltInstructionRow,
@@ -53,8 +54,7 @@ impl Lookup {
             });
             let table = InstructionLookupTable::<XLEN>::lookup_table(&instruction);
             let raf = !instruction.circuit_flags().is_interleaved_operands();
-            tags[usize::from(kind.tag().0)] =
-                table.map_or(0, |t| t.index() as u8 + 1) | (u8::from(raf) << 7);
+            tags[usize::from(kind.tag().0)] = read_raf_claim_byte(table.map(|t| t.index()), raf);
         }
         tags
     }
