@@ -390,7 +390,7 @@ impl ProductTables {
         pairs: usize,
     ) -> Result<Vec<Scalar>, CudaError> {
         if !self.started {
-            return Err(table_mismatch(usize::from(self.started), 1));
+            return Err(table_mismatch(0, 1));
         }
         let expected = (2 * self.pairs).max(1);
         if pairs != expected {
