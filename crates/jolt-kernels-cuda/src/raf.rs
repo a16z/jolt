@@ -156,13 +156,20 @@ impl RafKernels<Scalar> {
         } = request;
         let stream = context.stream(Lane::Compute);
         let live = rows.len() / size_of::<JoltTraceRow>();
-        if !width.is_power_of_two()
-            || width.ilog2() >= 16
-            || weights.len() < 2 * width + live.div_ceil(width * width)
-        {
+        if !width.is_power_of_two() || width.ilog2() >= 16 {
+            return Err(CudaError::Contract {
+                operation: "RAM RAF equality factor width",
+                violation: Violation::LaunchDimension { len: width },
+            });
+        }
+        let needed = 2 * width + live.div_ceil(width * width);
+        if weights.len() < needed {
             return Err(CudaError::Contract {
                 operation: "RAM RAF equality weights",
-                violation: Violation::LaunchDimension { len: live },
+                violation: Violation::LengthMismatch {
+                    from: weights.len(),
+                    to: needed,
+                },
             });
         }
         let live = dimension(live)?;
