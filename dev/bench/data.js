@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797604850171,
+  "lastUpdate": 1797610853519,
   "repoUrl": "https://github.com/a16z/jolt",
   "entries": {
     "Benchmarks": [
@@ -291346,6 +291346,270 @@ window.BENCHMARK_DATA = {
           {
             "name": "stdlib-mem",
             "value": 892580,
+            "unit": "KB",
+            "extra": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "8365992+moodlezoup@users.noreply.github.com",
+            "name": "Michael Zhu",
+            "username": "moodlezoup"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "13b9e814e7c545e8643142376f4c9732e7c45bd4",
+          "message": "feat(cuda): port instruction read-address virtualization (#2622)\n\n* Let RA scans hand bound selectors back to the instruction kernel\n\n* Share reference claim extraction across CUDA parity tests\n\n* Evaluate grouped instruction selectors over resident lookup indices\n\nCarry every committed selector through the canonical lazy schedule, including columns disabled by a zero challenge. Use paired quadratics for degree-four samples and hand the reduced tables to the optimized Gruen rounds.\n\n* Require the instruction virtualization scanner in Strict proofs and timings\n\n* Import the shared selector kernels at the launch boundary\n\n* Check instruction virtualization round order before consuming a bind\n\n* refactor(jolt-kernels): give the RA round order one owner\n\nRaRound::begin and RaRound::check_final were associated functions on the\nround-result enum that never used its values, and took the kernel's\nprogress and started flag as two separate arguments. The progress and the\nflag now live together in RoundOrder, next to RoundProgress in support.rs,\nwhich checks a round and the final bind as methods on that state.\n\nThe instruction RA kernel now records a round only after its message\nsucceeds, as registers read/write does. A failed unbound round 0 therefore\nleaves the CPU kernel replayable from round 0, as before this port added\nthe guard. Honest drivers see the same rounds and proof bytes.\n\n* fix(jolt-kernels): report RA selectors still held by the device scanner\n\nThe device variant of the instruction RA selectors was reported through\nthe streaming family's words. message() returned an invalid eq round\nstate for it, and the folded_ra field doc listed only the lazy and\nstreamed families.\n\nmessage() now returns an invariant violation naming the scanner that did\nnot hand over its columns. finish_rounds rejects a surviving device\nvariant before the final bind, as Booleanity and the RAM value scan do, so\noutput_claims can only see a streamed family there. The field doc names\nthe device state.\n\n* refactor(cuda): reach the RA kernel constructor through __device\n\nThe CUDA RA scanner imported OptimizedInstructionRaVirtualizationKernel\nfrom jolt_kernels::optimized to call its hidden with_scanner constructor.\nThe porting checklist routes every scanner seam and constructor through\njolt_kernels::__device, which every other port follows, so __device now\nre-exports the kernel and ra.rs imports it from there.\n\n* fix(cuda): check the lookup limbs before the RA launch\n\nThe instruction RA kernel reads two lookup limbs for every live row, as\nits ABI contract states, but the launcher passed lookup.len() as the live\ncount without checking that the limb buffer holds 2 * len entries. The\nbound held only because Lookup::build is the sole constructor. The scan\nnow returns a contract error when the counts disagree, as read RAF and\nBooleanity do over the same buffer, and the SAFETY comment names the\ncheck.\n\n* docs(cuda): list the stage 6b families in the CUDA overview\n\nThe opening summary of the CUDA page stopped at the stage 6a address\nphases although stage 6b now runs the bytecode and Booleanity cycle\nphases and instruction read-address virtualization on the device. The\nvirtualization paragraph also omitted that workers build the lookup\nindices from the resident rows when stage 5 ran on the host.\n\n* docs(cuda): record the device-only instruction RA virtualization seam\n\nRaScanner has no CPU scanner: the eager and streaming optimized CPU selections build OptimizedInstructionRaVirtualizationKernel over lazy or streamed selectors that they serve from the lookup indices themselves, and name the seam only through the kernel's default Infallible scanner parameter. List it with the other device-only seams in spec invariants 4 and 14(a), the hybrid kernels section and the CUDA book page. Describe what with_scanner passes to RaScanner::start, what the CUDA scanner returns before and at the 32-pair gather, and that the kernel keeps the round polynomials, dense rounds, output claims and derived-table pin. Name the GPU test and Strict e2e arms that cover it.\n\n* test(jolt-kernels): probe only the reference RA kernel for the input claim\n\nThe streaming parity test probes only the reference kernel's input claim.\nThe optimized kernel recovers q(0) from the claim through the Gruen hint, so\na zero-claim round 0 succeeds on it and records the round. probe_input_claim\nreads the domain sum off a kernel's own round check, which only the\nreference tier performs. The RoundOrder doc states the property without a\nprobe example.\n\n* docs(cuda): say only the device supplies a live RA scanner\n\n* docs(jolt-kernels): say when each round counts in the RA round order\n\n---------\n\nCo-authored-by: Ben Hamlin <hamlinb@galois.com>\nCo-authored-by: Alberto Centelles <centelles.alberto@gmail.com>\nCo-authored-by: Justin Thaler <39494992+GUJustin@users.noreply.github.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-18T07:22:28-08:00",
+          "tree_id": "d89e62a8aba28109a7599b6250d12570ce79c8db",
+          "url": "https://github.com/a16z/jolt/commit/13b9e814e7c545e8643142376f4c9732e7c45bd4"
+        },
+        "date": 1797610844281,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "advice-demo-time",
+            "value": 2.3294,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "advice-demo-mem",
+            "value": 904024,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "alloc-time",
+            "value": 0.8976,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "alloc-mem",
+            "value": 463948,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-mem",
+            "value": 464104,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-mem",
+            "value": 463340,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-time",
+            "value": 0.4873,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-mem",
+            "value": 464112,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-mem",
+            "value": 894648,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-time",
+            "value": 1.0647,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-mem",
+            "value": 464260,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-time",
+            "value": 2.817,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-mem",
+            "value": 463428,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-time",
+            "value": 2.7652,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-mem",
+            "value": 129836,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "modinv-time",
+            "value": 1.1479,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "modinv-mem",
+            "value": 904728,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-time",
+            "value": 0.3774,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-mem",
+            "value": 463916,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-time",
+            "value": 0.2778,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-mem",
+            "value": 464136,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-time",
+            "value": 15.3616,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-mem",
+            "value": 464080,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "random-time",
+            "value": 3.5013,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "random-mem",
+            "value": 463660,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-time",
+            "value": 21.272,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-mem",
+            "value": 743804,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-time",
+            "value": 10.1128,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-mem",
+            "value": 601700,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-time",
+            "value": 43.0754,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-mem",
+            "value": 629548,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-time",
+            "value": 1.0637,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-mem",
+            "value": 464032,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-time",
+            "value": 1.1963,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-mem",
+            "value": 463904,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-time",
+            "value": 11.0583,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-mem",
+            "value": 906148,
             "unit": "KB",
             "extra": ""
           }
