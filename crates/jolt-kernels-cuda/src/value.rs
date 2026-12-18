@@ -349,7 +349,18 @@ impl ValWorker {
                         },
                         address_eq_fields(log_k),
                     ),
-                    Source::Ram { log_k, .. } => return Err(size_error(log_k, 31)),
+                    // Unreachable: RamVal::plan declines log_k >= 32.
+                    Source::Ram { log_k, .. } => {
+                        let words = u32::try_from(log_k)
+                            .ok()
+                            .and_then(|k| 1usize.checked_shl(k));
+                        return Err(CudaError::Contract {
+                            operation: "RAM value word count",
+                            violation: Violation::LaunchDimension {
+                                len: words.unwrap_or(usize::MAX),
+                            },
+                        });
+                    }
                     Source::Registers => {
                         let rd = match registers.take_destinations(id, live)? {
                             Some(rd) => rd,
