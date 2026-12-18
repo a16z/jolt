@@ -30,8 +30,9 @@ pub(crate) struct PrefixFold {
 }
 
 impl PrefixFold {
-    /// The fold's fields per worker, or none to a scan whose `last` device
-    /// round precedes the fold.
+    /// The fold's fields per worker: zero when `last` is reached at the fold's
+    /// pair count, since the scan has handed off before it; always counted
+    /// for `None`.
     pub(crate) fn fields(&self, cx: &PlanContext, last: Option<LastRound>) -> usize {
         let height = 1usize << self.suffix_vars;
         let local = height / cx.workers;

@@ -209,8 +209,9 @@ pub enum Violation {
         len: usize,
         capacity: usize,
     },
-    /// A length or dimension `from` where its use expects `to`, exactly or as
-    /// a bound, such as a copy's source length against its destination's.
+    /// A length or dimension `from` where its use expects `to`, exactly, as a
+    /// bound or as a divisor, such as a copy's source length against its
+    /// destination's.
     #[error("held {from}, expected {to}")]
     LengthMismatch { from: usize, to: usize },
     /// `len` elements of `element_bytes` bytes overflow `usize`.
