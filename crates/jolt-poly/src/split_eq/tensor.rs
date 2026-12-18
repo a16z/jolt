@@ -1,4 +1,4 @@
-use super::build_factors;
+use super::{build_factors, split_eq_vars};
 use crate::eq::alloc::{check_layout, domain_len, EqAlloc, EqTableError, Global, TableInit};
 use jolt_field::{Accumulator, Field, WithAccumulator};
 #[cfg(feature = "parallel")]
@@ -23,7 +23,8 @@ impl<F: Field> TensorEqTable<F> {
 
     #[track_caller]
     pub fn new_with_scaling<P: PointLike<Coord = F> + ?Sized>(point: &P, scale: F) -> Self {
-        Self::new_with_scaling_and_split(point, scale, point.num_vars() / 2)
+        let (outer_vars, _) = split_eq_vars(point.num_vars());
+        Self::new_with_scaling_and_split(point, scale, outer_vars)
     }
 
     /// Factors `scale * eq(point, x)` with `split` most-significant variables
