@@ -53,6 +53,14 @@ impl<'a> Replay<'a> {
         let mut bounds = self.fill(rows, &mut windows, &recycle)?;
         if windows.peek().is_some() {
             let tail = windows.collect::<Result<Vec<_>, _>>()?;
+            // The owner reports a fault or stall from the exit. Reserving the
+            // whole trace first could replace that error with an allocation
+            // failure.
+            if guest.exit != ExitReason::HaltedSuccess as u64
+                && guest.exit != ExitReason::HaltedPanic as u64
+            {
+                return Ok(bounds);
+            }
             rows.try_reserve_exact(guest.trace_len as usize - rows.len())
                 .map_err(|_| TraceError::Backend("unable to allocate trace rows"))?;
             let mut windows = tail.into_iter().map(Ok).peekable();
