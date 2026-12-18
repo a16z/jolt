@@ -61,15 +61,16 @@ and address selector over its physical prefix. The optimized host kernel
 resumes at 32 pairs per worker.
 
 Register read/write supports cycle-first binding. Each worker records
-operand masks for tiles of 32 cycles. The first five rounds reuse those masks
-and the trace. The worker then folds the touched registers in each tile,
-returning two rows to the optimized CPU kernel for the last cycle and
-address rounds. The mask pass also validates register indices and collects
-the live register set. Workers pack these columns in warp multiples and
-bind in place, doubling the distance between surviving rows. Register value
-evaluation consumes the destination bytes on device, or reads the integer
-operands directly if the host handled stage 4. The eager stage 5 host
-kernel requests a download only when it needs the bytes.
+operand masks for tiles of 32 cycles in a pass that also computes the first
+round. The next five rounds reuse those masks and the trace. The worker then
+folds the touched registers in each tile, returning two rows to the
+optimized CPU kernel for the last cycle and address rounds. The mask pass
+also validates register indices and collects the live register set. Workers
+pack these columns in warp multiples and bind in place, doubling the
+distance between surviving rows. Register value evaluation consumes the
+destination bytes on device, or reads the integer operands directly if the
+host handled stage 4. The eager stage 5 host kernel requests a download only
+when it needs the bytes.
 
 Stage 5 reduces the RAM read-address claims from RAF evaluation, read/write
 and value checking. RAM read/write retains a packed address per physical
