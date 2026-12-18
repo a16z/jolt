@@ -14,7 +14,7 @@ use jolt_witness::{JoltWitnessPlane, RandomAccessRows, RowSource};
 
 use crate::abi::{ClaimReductionKernels, InitialKernels, RafKernels, ShiftKernels};
 use crate::booleanity::{BooleanityRequest, BooleanityWorker};
-use crate::bytecode::{BytecodeRequest, BytecodeWorker};
+use crate::bytecode::{AddressRequest, BytecodeWorker};
 use crate::bytecode_cycle::CycleRequest;
 use crate::claim_reduction::{Reduction, Scan};
 use crate::hot::{Domain, HotWorker};
@@ -130,7 +130,7 @@ enum Request {
     Booleanity(BooleanityRequest),
     Lookup,
     ReadRaf(ReadRafRequest),
-    Bytecode(BytecodeRequest),
+    BytecodeAddress(AddressRequest),
     BytecodeCycle(CycleRequest),
     Reg(RegRequest),
     Ram(RamRequest),
@@ -230,7 +230,7 @@ impl GangService for Worker {
                 &self.one_hot,
                 request,
             )?,
-            Request::Bytecode(request) => self.bytecode.handle(
+            Request::BytecodeAddress(request) => self.bytecode.address(
                 context,
                 id,
                 Self::rows(&self.traces, id)?,
@@ -547,11 +547,11 @@ impl ResidentTrace {
         self.wave(requests.map(Request::BytecodeCycle))
     }
 
-    pub fn bytecode(
+    pub fn bytecode_address(
         &self,
-        requests: impl Iterator<Item = BytecodeRequest>,
+        requests: impl Iterator<Item = AddressRequest>,
     ) -> Result<Vec<Vec<Scalar>>, CudaError> {
-        self.wave(requests.map(Request::Bytecode))
+        self.wave(requests.map(Request::BytecodeAddress))
     }
 
     pub fn read_raf(

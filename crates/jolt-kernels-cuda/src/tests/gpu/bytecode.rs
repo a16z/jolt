@@ -26,7 +26,7 @@ use jolt_verifier::stages::stage6b::bytecode_read_raf::{
 use jolt_witness::ProgramSource;
 
 use super::{check_rounds, fixture_with_addresses};
-use crate::{Bytecode, BytecodeCycle, CudaBackend, CudaConfig, Policy, Scalar};
+use crate::{BytecodeAddress, BytecodeCycle, CudaBackend, CudaConfig, Policy, Scalar};
 
 fn probe<R: ConcreteSumcheck<Scalar>>(
     expected: &mut dyn SumcheckKernel<Scalar, Relation = R>,
@@ -56,7 +56,7 @@ fn bytecode_phases_match_reference_with_padding_and_committed_values(
         ..Default::default()
     })
     .unwrap();
-    let slot = backend.slot(Bytecode, Box::new(ReferenceBackend));
+    let slot = backend.slot(BytecodeAddress, Box::new(ReferenceBackend));
     for (live, gamma) in [(2057, 3), (517, 0)] {
         let witness = fixture_with_addresses(log_t, live, |i| 0x1000 + (i % 64) as u64 * 8);
         let bytecode = &witness.program_preprocessing().bytecode.bytecode;

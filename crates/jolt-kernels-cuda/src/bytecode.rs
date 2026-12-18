@@ -32,7 +32,7 @@ pub(crate) const STAGES: usize = READ_RAF_CYCLE_STAGES + FieldBytecodeLeg::ORDER
 pub(crate) const STAGES: usize = READ_RAF_CYCLE_STAGES;
 const _: () = assert!(STAGES < THREADS as usize);
 
-pub(crate) struct Bytecode;
+pub(crate) struct BytecodeAddress;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Shape {
@@ -99,7 +99,7 @@ impl Shape {
     }
 }
 
-impl DeviceKernel<Relation> for Bytecode {
+impl DeviceKernel<Relation> for BytecodeAddress {
     fn preflight(
         &self,
         witness: &dyn JoltWitnessPlane<Scalar>,
@@ -163,7 +163,7 @@ struct CudaBytecodeAddress {
     physical: usize,
 }
 
-pub(crate) enum BytecodeRequest {
+pub(crate) enum AddressRequest {
     Start {
         shape: Shape,
         fused: Range<usize>,
@@ -214,7 +214,7 @@ impl BytecodeAddressScanner<Scalar> for CudaBytecodeAddress {
         let requests = factors
             .into_iter()
             .enumerate()
-            .map(|(worker, eq)| BytecodeRequest::Start {
+            .map(|(worker, eq)| AddressRequest::Start {
                 shape,
                 eq,
                 inputs: Arc::clone(&inputs),
@@ -223,7 +223,10 @@ impl BytecodeAddressScanner<Scalar> for CudaBytecodeAddress {
                 entry: input.entry_index,
                 entry_weight: input.entry_weight,
             });
-        let _ = self.trace.bytecode(requests).map_err(device_error)?;
+        let _ = self
+            .trace
+            .bytecode_address(requests)
+            .map_err(device_error)?;
         Ok(())
     }
 
@@ -232,18 +235,18 @@ impl BytecodeAddressScanner<Scalar> for CudaBytecodeAddress {
         bind: Option<Scalar>,
         pairs: usize,
     ) -> Result<[Scalar; 2], SumcheckKernelError<Scalar>> {
-        let requests = (0..self.trace.workers()).map(|_| BytecodeRequest::Sample { pairs, bind });
+        let requests = (0..self.trace.workers()).map(|_| AddressRequest::Sample { pairs, bind });
         self.trace
-            .bytecode(requests)
+            .bytecode_address(requests)
             .and_then(combine)
             .map_err(round_error)
     }
 
     fn finish(&self, bind: Scalar) -> Result<Vec<Scalar>, SumcheckKernelError<Scalar>> {
-        let requests = (0..self.trace.workers()).map(|_| BytecodeRequest::Finish(bind));
+        let requests = (0..self.trace.workers()).map(|_| AddressRequest::Finish(bind));
         let mut shards = self
             .trace
-            .bytecode(requests)
+            .bytecode_address(requests)
             .map_err(round_error)?
             .into_iter();
         let invalid = SumcheckKernelError::InvariantViolation {
@@ -309,17 +312,17 @@ impl BytecodeWorker {
     }
 
     #[expect(unsafe_code, reason = "typed launches on checked bytecode tables")]
-    pub fn handle(
+    pub fn address(
         &mut self,
         context: &Context,
         id: u64,
         rows: &DeviceBuffer<u8>,
         hot: &Hot,
-        request: BytecodeRequest,
+        request: AddressRequest,
     ) -> Result<Vec<Scalar>, CudaError> {
         let stream = context.stream(Lane::Compute);
         match request {
-            BytecodeRequest::Start {
+            AddressRequest::Start {
                 shape,
                 fused,
                 eq,
@@ -415,7 +418,7 @@ impl BytecodeWorker {
                 let _ = self.tables.insert(id, state);
                 Ok(Vec::new())
             }
-            BytecodeRequest::Sample { pairs, bind } => {
+            AddressRequest::Sample { pairs, bind } => {
                 let tables = self.tables.get_mut(&id).ok_or_else(invalid)?;
                 if tables.started != bind.is_some() || pairs == 0 || pairs != tables.pairs {
                     return Err(invalid());
@@ -450,7 +453,7 @@ impl BytecodeWorker {
                 tables.pairs /= 2;
                 download(stream, &tables.out, 2)
             }
-            BytecodeRequest::Finish(bind) => {
+            AddressRequest::Finish(bind) => {
                 let mut tables = self.tables.remove(&id).ok_or_else(invalid)?;
                 if tables.pairs != 0 {
                     return Err(invalid());
