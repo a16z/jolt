@@ -7,7 +7,8 @@ reduction, RAM read/write, RAM output check and RAM RAF evaluation in
 stage 2, plus Spartan shift, registers claim reduction and instruction
 input in stage 3, register read/write and RAM value checking in stage 4,
 and RAM RA claim reduction, register value evaluation and instruction read RAF in stage 5.
-Stage 6a accelerates the bytecode read RAF and Booleanity address phases.
+Stage 6a accelerates the bytecode read RAF and Booleanity address phases,
+and stage 6b their cycle phases and instruction read-address virtualization.
 Dory uses BN254 Fr and Akita uses Fp128. PCS commitments and openings
 run on the host.
 
@@ -100,9 +101,10 @@ At 32 pairs per worker the host gathers the bound columns and finishes
 the dense rounds. Even columns with zero batching weight are opened.
 
 Instruction read-address virtualization groups four committed selectors
-per virtual column. Workers reuse the lookup indices and evaluate the
-quartic product while binding the selectors. The host combines the
-samples in worker order and finishes at 32 pairs per worker.
+per virtual column. Workers reuse the lookup indices retained by stage 5,
+or build them from the resident rows, and evaluate the quartic product
+while binding the selectors. The host combines the samples in worker
+order and finishes at 32 pairs per worker.
 
 The first admitted slot that needs trace rows uploads them once per
 proof. Each CUDA worker can reuse two 4 MiB pinned buffers across proofs.
