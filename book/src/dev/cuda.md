@@ -1,7 +1,7 @@
 # CUDA prover kernels
 
 The CUDA backend starts from the optimized prover, including any streaming
-selection. It accelerates stage 1 Spartan outer on the ordinary RV64
+selection. It accelerates stage 1 Spartan outer and stage 2 Spartan product on the ordinary RV64
 profile. Both profiles accelerate stage 2 instruction claim reduction,
 stage 3 Spartan shift, stage 3 registers claim reduction and stage 3 instruction input. Dory uses BN254 Fr and Akita uses Fp128. Commitment
 and opening run on the host.
@@ -12,12 +12,18 @@ checks. For instruction, that host kernel is the prefix–suffix kernel that
 registers also uses, while CPU instruction proofs run an eager
 combined-table kernel.
 
-Spartan outer admits the uni-skip front and remainder together. The scanner
-evaluates the extended nodes, builds Az and Bz, folds them while reducing
-the round endpoints, and evaluates the final R1CS openings. At 128 pairs
-per worker it returns the remaining tables in cycle order. The optimized
-host kernel runs the remaining folds, owns the round polynomials and checks
-derived values. The field-inline profile keeps both slots on the CPU.
+Each Spartan family admits its uni-skip front and remainder together. The
+scanner evaluates the extension nodes, builds the two factor columns, and
+folds them while reducing the round endpoints. At 128 pairs per worker it
+returns the remaining tables in cycle order. The optimized host kernel
+runs the remaining folds, owns the round polynomials and checks derived
+values. The field-inline profile keeps both families on the CPU.
+
+When the GPU serves both stage 2 families, the instruction prefix fold also
+computes the five product flags. The product scanner uses the folded rows
+to recover all ten shared openings at the batch challenge point. If the
+instruction slot declines, the product scanner runs that fold itself and
+publishes the openings for the host instruction kernel.
 
 Instruction input reads resident rows in round zero and builds ten bound
 columns on the device in the first bind. Each later scan binds the columns
@@ -25,13 +31,14 @@ and computes the next round's samples in one pass. At 128 pairs per worker
 the streaming kernel gathers the columns and finishes with the optimized
 dense rounds on the host.
 
-Two scanner seams are device-only. The optimized CPU kernels of the
-instruction reduction and Spartan outer keep their own passes, so no CPU
-scanner implements the five-column `ClaimReductionScanner` or
-`OuterScanner`. Only the GPU tests
-`instruction_rounds_and_claims_match_reference_for_all_tags` and
-`outer_front_rounds_and_openings_match_reference`, which compare them with
-the reference tier, and the Strict end-to-end proofs check them.
+Three scanner seams are device-only. The optimized CPU kernels of the
+instruction reduction, Spartan outer and Spartan product keep their own
+passes, so no CPU scanner implements the five-column
+`ClaimReductionScanner`, `OuterScanner` or `ProductScanner`. Only the GPU
+tests `instruction_rounds_and_claims_match_reference_for_all_tags`,
+`outer_front_rounds_and_openings_match_reference` and
+`product_uniskip_rounds_and_openings_match_reference`, which compare them
+with the reference tier, and the Strict end-to-end proofs check them.
 
 The first admitted slot that needs trace rows uploads them once per
 proof. Each CUDA worker can reuse two 4 MiB pinned buffers across proofs.
@@ -102,8 +109,9 @@ polynomial construction, proof rounds, finalization and output claims.
 Stage times use the stage's wall time. Both exclude any nested trace upload.
 Full prover time includes the upload. The one-GPU comparison counts paired
 wins against optimized CPU and reports the difference from #1618 as a share
-of candidate prover time. Spartan outer combines the front and remainder
-times per run before comparing the family.
+of candidate prover time. For Spartan outer and product, the script adds the
+front and remainder times in each run before comparing the family. The
+shared stage 2 fold counts toward instruction claim reduction.
 
 ### Separating driver calls from GPU work
 

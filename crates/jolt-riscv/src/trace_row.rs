@@ -231,6 +231,7 @@ pub mod layout {
     pub const STORE: u32 = 1 << CircuitFlags::Store as u32;
     pub const VIRTUAL: u32 = 1 << CircuitFlags::VirtualInstruction as u32;
     pub const FIRST: u32 = 1 << CircuitFlags::IsFirstInSequence as u32;
+    pub const WRITE_LOOKUP_OUTPUT: u32 = 1 << CircuitFlags::WriteLookupOutputToRD as u32;
     pub const NOOP_PC: u32 = 0;
 
     macro_rules! fields {

@@ -21,6 +21,7 @@ use jolt_verifier::stages::stage3::registers_claim_reduction::{
 };
 use jolt_witness::{JoltVmWitnessConfig, JoltVmWitnessInputs, RowSource, TraceBackend};
 
+use crate::rounds::RoundScratch;
 use crate::slot::{Decline, DeviceKernel, PlanContext};
 use crate::{CudaBackend, CudaConfig, CudaError, Input, Registers, Scalar};
 
@@ -218,7 +219,7 @@ fn input_plan_covers_shift_fold_before_gather() {
         )
         .unwrap();
     // Round 8 retains both ten-column tables and folds 256 high indices.
-    let fields = 10 * (32_768 + 16_384) + 256 + 5 * 256;
+    let fields = 10 * (32_768 + 16_384) + 256 + 5 * 256 + RoundScratch::fields(log_t, 1);
     assert!(plan.bytes() >= (fields * size_of::<<Scalar as AbiType>::Device>()) as u64);
 }
 
@@ -235,6 +236,8 @@ fn invalid_gang_size_fails_before_opening_devices() {
 mod gpu {
     #[cfg(not(feature = "field-inline"))]
     mod outer;
+    #[cfg(not(feature = "field-inline"))]
+    mod product;
 
     use jolt_claims::protocols::jolt::{JoltPolynomialId, JoltVirtualPolynomial};
     use jolt_kernels::__device::{
@@ -418,11 +421,27 @@ mod gpu {
             .collect();
         let witness = trace_backend(log_t, rows, BytecodePreprocessing::default());
         let tau: Vec<_> = (0..log_t).map(|i| Scalar::from_u64(i as u64 + 7)).collect();
+        let backend = CudaBackend::new(CudaConfig {
+            devices: vec![0, 0],
+            policy: Policy::Strict,
+            ..Default::default()
+        })
+        .unwrap();
+        check_instruction(&backend, &mut ProofSession::default(), &witness, &tau, true);
+    }
+
+    fn check_instruction(
+        backend: &CudaBackend,
+        session: &mut ProofSession,
+        witness: &TraceBackend,
+        tau: &[Scalar],
+        on_device: bool,
+    ) {
         let evaluate = |id| {
             let table =
-                JoltWitnessOracle::<Scalar>::oracle_table(&witness, JoltPolynomialId::Virtual(id))
+                JoltWitnessOracle::<Scalar>::oracle_table(witness, JoltPolynomialId::Virtual(id))
                     .unwrap();
-            Polynomial::new(table).evaluate(&tau)
+            Polynomial::new(table).evaluate(tau)
         };
         let claims = InstructionClaimReductionInputClaims {
             lookup_output: evaluate(JoltVirtualPolynomial::LookupOutput),
@@ -431,7 +450,8 @@ mod gpu {
             left_instruction_input: evaluate(JoltVirtualPolynomial::LeftInstructionInput),
             right_instruction_input: evaluate(JoltVirtualPolynomial::RightInstructionInput),
         };
-        let relation = InstructionClaimReduction::new(TraceDimensions::new(log_t), tau);
+        let relation =
+            InstructionClaimReduction::new(TraceDimensions::new(tau.len()), tau.to_vec());
         let challenges = InstructionClaimReductionChallenges {
             gamma: Scalar::from_u64(37),
         };
@@ -443,19 +463,14 @@ mod gpu {
             points: &points,
         };
         let mut expected = ReferenceBackend
-            .prepare(&mut ProofSession::default(), &witness, inputs())
+            .prepare(&mut ProofSession::default(), witness, inputs())
             .unwrap();
-        let backend = CudaBackend::new(CudaConfig {
-            devices: vec![0, 0],
-            policy: Policy::Strict,
-            ..Default::default()
-        })
-        .unwrap();
         let slot = backend.slot(Instruction, Box::new(OptimizedInstructionClaimReduction));
-        let mut actual = slot
-            .prepare(&mut ProofSession::default(), &witness, inputs())
-            .unwrap();
-        assert!(actual.implementation().contains("CudaInstructionScanner"));
+        let mut actual = slot.prepare(session, witness, inputs()).unwrap();
+        assert_eq!(
+            actual.implementation().contains("CudaInstructionScanner"),
+            on_device
+        );
         check_rounds(
             actual.as_mut(),
             expected.as_mut(),

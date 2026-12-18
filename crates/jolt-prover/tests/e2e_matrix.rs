@@ -701,6 +701,20 @@ mod matrix {
                         "jolt_kernels::optimized::spartan_outer::device::ScannedOuter<{}, {outer}>",
                         type_name::<Scalar>()
                     );
+                    let product = "jolt_kernels_cuda::product::CudaProduct";
+                    let front = expected
+                        .get_mut(&("SpartanProductUniskip::prepare", "kernel"))
+                        .expect("CPU product front");
+                    assert!(front.contains("OptimizedProductUniskip"), "{front}");
+                    product.clone_into(front);
+                    let kernel = expected
+                        .get_mut(&("ProductRemainder::prepare", "kernel"))
+                        .expect("CPU product");
+                    assert!(kernel.contains("ProductRemainderKernel"), "{kernel}");
+                    *kernel = format!(
+                        "jolt_kernels::optimized::spartan_product::device::ScannedProduct<{}, {product}>",
+                        type_name::<Scalar>()
+                    );
                 }
                 let kernel = expected
                     .get_mut(&(input, "kernel"))
@@ -731,6 +745,10 @@ mod matrix {
                         "SpartanOuterUniskip::prepare",
                         #[cfg(not(feature = "field-inline"))]
                         "OuterRemainder::prepare",
+                        #[cfg(not(feature = "field-inline"))]
+                        "SpartanProductUniskip::prepare",
+                        #[cfg(not(feature = "field-inline"))]
+                        "ProductRemainder::prepare",
                     ] {
                         let _ = expected.insert((span, "gang_size"), devices.len().to_string());
                     }

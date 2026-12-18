@@ -62,9 +62,11 @@
 //! - `sumcheck_round` carries `round`,
 //! - `<Relation>::prepare` carries `kernel`, the type of the `SumcheckKernel`
 //!   it built; an absent optional member's span builds none and leaves the
-//!   field empty. `SpartanOuterUniskip::prepare` carries `kernel` too: the
+//!   field empty. `SpartanOuterUniskip::prepare` and
+//!   `SpartanProductUniskip::prepare` carry `kernel` too: the
 //!   `UniskipKernel::implementation` serving the front, which
-//!   `KernelContext::prepare_outer_uniskip` records for every backend.
+//!   `KernelContext::prepare_outer_uniskip` and
+//!   `KernelContext::prepare_product_uniskip` record for every backend.
 //!   `summary.json`'s `kernels` lists the `kernel` field of
 //!   every span whose tracing target starts with `jolt_`, so such a span uses
 //!   that field name for nothing else. A device slot, and both prepare spans

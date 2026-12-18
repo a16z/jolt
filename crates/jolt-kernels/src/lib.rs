@@ -85,12 +85,19 @@ pub mod __device {
         InstructionInputScan, InstructionInputScanner, InstructionInputTables,
         StreamingInstructionInput,
     };
+    #[cfg(not(feature = "field-inline"))]
+    pub use crate::optimized::prefix_product::SpartanRound;
     pub use crate::optimized::registers_claim_reduction::{
         CpuRegistersScanner, OptimizedRegistersClaimReduction,
     };
     #[cfg(not(feature = "field-inline"))]
-    pub use crate::optimized::spartan_outer::device::{OuterScan, OuterScanner};
+    pub use crate::optimized::spartan_outer::device::OuterScanner;
     pub use crate::optimized::spartan_outer::{OptimizedOuterRemainder, OptimizedOuterUniskip};
+    #[cfg(not(feature = "field-inline"))]
+    pub use crate::optimized::spartan_product::device::ProductScanner;
+    pub use crate::optimized::spartan_product::{
+        OptimizedProductRemainder, OptimizedProductUniskip,
+    };
     pub use crate::optimized::spartan_shift::{
         CpuShiftScanner, OptimizedSpartanShift, ShiftScanner,
     };

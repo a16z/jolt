@@ -48,10 +48,10 @@ __device__ F bind_pair(const F *column, F r) {
 }
 
 template <class F>
-__device__ void sample(F zero, F leading, F one, const F *eq,
-                       unsigned width, unsigned pairs, uint64_t i, F *partials) {
+__device__ void sample(F zero, F leading, F one, jolt::RoundEq<F> eq,
+                       unsigned pairs, uint64_t i, F *partials) {
     F weight{};
-    if (i < pairs) weight = eq[i % width] * eq[width + i / width];
+    if (i < pairs) weight = eq(i);
     jolt::partial(weight * zero, 0, partials);
     jolt::partial(weight * leading, 1, partials);
     jolt::partial(weight * one, 2, partials);
@@ -59,7 +59,7 @@ __device__ void sample(F zero, F leading, F one, const F *eq,
 
 template <class F>
 __device__ void first_samples(const uint8_t *bytes, uint64_t live, unsigned shift,
-                              unsigned pairs, const F *eq, unsigned width,
+                              unsigned pairs, jolt::RoundEq<F> eq,
                               F gamma, F *partials) {
     const uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const auto *rows = reinterpret_cast<const TraceRow *>(bytes);
@@ -83,12 +83,12 @@ __device__ void first_samples(const uint8_t *bytes, uint64_t live, unsigned shif
                 leading = leading + (a.selected ? x - y : y - x);
         }
     }
-    sample(zero, leading, one, eq, width, pairs, i, partials);
+    sample(zero, leading, one, eq, pairs, i, partials);
 }
 
 template <bool First, class F>
 __device__ void bind_samples(const uint8_t *bytes, uint64_t live, unsigned shift,
-                             const F *data, unsigned pairs, const F *eq, unsigned width,
+                             const F *data, unsigned pairs, jolt::RoundEq<F> eq,
                              F gamma, F bind, F *out, F *partials) {
     const uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const uint64_t stride = 2ull * pairs;
@@ -123,31 +123,37 @@ __device__ void bind_samples(const uint8_t *bytes, uint64_t live, unsigned shift
             one = one + b.flag * b.value;
         }
     }
-    sample(zero, leading, one, eq, width, pairs, i, partials);
+    sample(zero, leading, one, eq, pairs, i, partials);
 }
 }
 
-#define INPUT(F, suffix)                                                               \
+#define INPUT(F, suffix)                                                                \
     extern "C" __global__ void input_native__##suffix(                                  \
-        const uint8_t *rows, uint64_t live, uint32_t shift, uint32_t pairs,            \
-        const F *eq, uint32_t width, F gamma, F *partials) {                           \
-        first_samples(rows, live, shift, pairs, eq, width, gamma, partials);            \
-    }                                                                                  \
+        const uint8_t *rows, uint64_t live, uint32_t shift, uint32_t pairs,             \
+        const F *eq, uint32_t log_width, uint32_t inner, uint32_t outer,                \
+        F gamma, F *partials) {                                                         \
+        first_samples(rows, live, shift, pairs,                                         \
+                      jolt::RoundEq<F>{eq + inner, eq + outer, log_width},              \
+                      gamma, partials);                                                 \
+    }                                                                                   \
     extern "C" __global__ void input_first__##suffix(                                   \
-        const uint8_t *rows, uint64_t live, uint32_t shift, uint32_t pairs,            \
-        const F *eq, uint32_t width, F gamma, F bind, F *out, F *partials) {            \
-        bind_samples<true, F>(rows, live, shift, nullptr, pairs, eq, width,             \
-                              gamma, bind, out, partials);                             \
-    }                                                                                  \
+        const uint8_t *rows, uint64_t live, uint32_t shift, uint32_t pairs,             \
+        const F *eq, uint32_t log_width, uint32_t inner, uint32_t outer,                \
+        F gamma, F bind, F *out, F *partials) {                                         \
+        bind_samples<true, F>(rows, live, shift, nullptr, pairs,                        \
+                              jolt::RoundEq<F>{eq + inner, eq + outer, log_width},      \
+                              gamma, bind, out, partials);                              \
+    }                                                                                   \
     extern "C" __global__ void input_bind__##suffix(                                    \
-        const F *data, uint32_t pairs, const F *eq, uint32_t width,                    \
-        F gamma, F bind, F *out, F *partials) {                                        \
-        bind_samples<false>(nullptr, 0, 0, data, pairs, eq, width,                      \
-                            gamma, bind, out, partials);                               \
-    }                                                                                  \
+        const F *data, uint32_t pairs, const F *eq, uint32_t log_width,                 \
+        uint32_t inner, uint32_t outer, F gamma, F bind, F *out, F *partials) {         \
+        bind_samples<false>(nullptr, 0, 0, data, pairs,                                 \
+                            jolt::RoundEq<F>{eq + inner, eq + outer, log_width},        \
+                            gamma, bind, out, partials);                                \
+    }                                                                                   \
     extern "C" __global__ void input_reduce__##suffix(                                  \
         const F *partials, uint32_t blocks, F *out) {                                   \
-        jolt::reduce(partials, blocks, out);                                           \
+        jolt::reduce(partials, blocks, out);                                            \
     }
 
 INPUT(jolt::Bn254Fr, bn254_fr)

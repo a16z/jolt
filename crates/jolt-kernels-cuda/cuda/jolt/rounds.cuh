@@ -17,8 +17,18 @@ __device__ void reduce(const F *partials, unsigned blocks, F *out) {
     if (threadIdx.x == 0) out[blockIdx.x] = sum;
 }
 template<class F>
+struct RoundEq {
+    const F *inner, *outer;
+    unsigned log_width;
+
+    __device__ F operator()(uint64_t t) const {
+        return inner[t & ((1u << log_width) - 1)] * outer[t >> log_width];
+    }
+};
+
+template<class F>
 __device__ void round(const F *tables, unsigned pairs, unsigned bind, F r,
-                      F *bound, const F *eq, unsigned width, F *out) {
+                      F *bound, RoundEq<F> eq, F *out) {
     const uint64_t t = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     F q0{}, qinf{}, q1{};
     if (t < pairs) {
@@ -33,7 +43,7 @@ __device__ void round(const F *tables, unsigned pairs, unsigned bind, F r,
                 v[i] = tables[4*t+i];
             }
         }
-        F w = eq[t%width] * eq[width+t/width];
+        F w = eq(t);
         q0 = w * v[0] * v[1];
         qinf = w * (v[2]-v[0]) * (v[3]-v[1]);
         q1 = w * v[2] * v[3];

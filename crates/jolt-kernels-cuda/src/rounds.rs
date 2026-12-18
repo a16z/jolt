@@ -1,20 +1,154 @@
+use std::vec::IntoIter;
+
 use bytemuck::Zeroable;
 use jolt_cuda::{AbiType, CudaError, CudaField, DeviceBuffer, Stream, Violation};
 use jolt_field::Zero;
+use jolt_poly::GruenSplitEqPolynomial;
 
+use crate::prefix::dimension;
 use crate::Scalar;
 
 pub(crate) type Buffer = DeviceBuffer<<Scalar as AbiType>::Device>;
 pub(crate) const HOST_PAIRS: usize = 128;
 
+pub(crate) const THREADS: u32 = 128;
+pub(crate) const TERMS: usize = 3;
+
+pub(crate) struct Level {
+    pairs: usize,
+    pub log_width: u32,
+    pub inner: u32,
+    pub outer: u32,
+}
+
+/// Every low-to-high bind halves one of the two tables. Copy the unchanged
+/// table only once, retaining its offset for the rounds that reuse it.
+pub(crate) struct RoundPlan {
+    values: Vec<<Scalar as AbiType>::Device>,
+    levels: Vec<Level>,
+}
+
+impl RoundPlan {
+    pub(crate) fn shards(
+        eq: &GruenSplitEqPolynomial<Scalar>,
+        workers: usize,
+    ) -> Result<Vec<Self>, CudaError> {
+        let mut shards: Vec<_> = (0..workers)
+            .map(|_| Self {
+                values: Vec::with_capacity(
+                    2 * (eq.e_in_current_len() + eq.e_out_current_len() / workers),
+                ),
+                levels: Vec::with_capacity(eq.remaining_rounds()),
+            })
+            .collect();
+        for (inner, outer) in (0..).map_while(|binds| eq.remaining_tables_after(binds)) {
+            let high = outer.len() / workers;
+            if high == 0 || !outer.len().is_multiple_of(workers) {
+                return Err(CudaError::Contract {
+                    operation: "split equality shards",
+                    violation: Violation::LengthMismatch {
+                        from: outer.len(),
+                        to: workers,
+                    },
+                });
+            }
+            let pairs = inner.len() * high;
+            let log_width = inner.len().ilog2();
+            for (shard, chunk) in shards.iter_mut().zip(outer.chunks_exact(high)) {
+                let previous = shard.levels.last();
+                let mut append = |table: &[Scalar]| {
+                    let offset = dimension(shard.values.len())?;
+                    shard
+                        .values
+                        .extend(table.iter().copied().map(AbiType::to_device));
+                    Ok::<_, CudaError>(offset)
+                };
+                let inner = match previous {
+                    Some(level) if level.log_width == log_width => level.inner,
+                    _ => append(inner)?,
+                };
+                let outer = match previous {
+                    Some(level) if level.pairs >> level.log_width == high => level.outer,
+                    _ => append(chunk)?,
+                };
+                shard.levels.push(Level {
+                    pairs,
+                    log_width,
+                    inner,
+                    outer,
+                });
+            }
+            if pairs <= HOST_PAIRS {
+                break;
+            }
+        }
+        Ok(shards)
+    }
+}
+
+pub(crate) struct RoundScratch {
+    pairs: usize,
+    pub weights: Buffer,
+    pub partials: Buffer,
+    pub out: Buffer,
+    levels: IntoIter<Level>,
+}
+
+impl RoundScratch {
+    pub(crate) fn fields(rounds: usize, workers: usize) -> usize {
+        let outer = 1usize << (rounds / 2);
+        let pairs = 1usize << (rounds - 1);
+        let weights = 2 * (pairs / outer + outer / workers);
+        weights + TERMS * (1 + (pairs / workers).div_ceil(THREADS as usize))
+    }
+
+    pub(crate) fn new(
+        stream: Stream<'_>,
+        plan: RoundPlan,
+        pairs: usize,
+    ) -> Result<Self, CudaError> {
+        let mut weights = Buffer::alloc(stream, plan.values.len())?;
+        weights.copy_in(stream, 0, &plan.values)?;
+        Ok(Self {
+            pairs,
+            weights,
+            partials: Buffer::alloc(stream, TERMS * pairs.div_ceil(THREADS as usize))?,
+            out: Buffer::alloc(stream, TERMS)?,
+            levels: plan.levels.into_iter(),
+        })
+    }
+
+    pub(crate) fn next(&mut self, pairs: usize, bind: bool) -> Result<Level, CudaError> {
+        let level = self.levels.next().ok_or(CudaError::Contract {
+            operation: "split equality round",
+            violation: Violation::MissingAllocation,
+        })?;
+        for expected in [self.pairs >> usize::from(bind), level.pairs] {
+            if expected != pairs {
+                return Err(CudaError::Contract {
+                    operation: "split equality round",
+                    violation: Violation::LengthMismatch {
+                        from: pairs,
+                        to: expected,
+                    },
+                });
+            }
+        }
+        self.pairs = pairs;
+        Ok(level)
+    }
+}
+
 /// One inner table per scale, then the worker's contiguous outer weights.
 /// The outer table must split exactly across the power-of-two gang.
+#[cfg(not(feature = "field-inline"))]
 pub(crate) struct Factors {
     pub values: Vec<Scalar>,
     pub width: usize,
     pub terms: usize,
 }
 
+#[cfg(not(feature = "field-inline"))]
 impl Factors {
     pub(crate) fn shards<'a>(
         inner: &'a [Scalar],
@@ -60,6 +194,7 @@ pub(crate) fn combine<const N: usize>(shards: Vec<Vec<Scalar>>) -> Result<[Scala
     Ok(result)
 }
 
+#[cfg(not(feature = "field-inline"))]
 pub(crate) fn upload(stream: Stream<'_>, values: &[Scalar]) -> Result<Buffer, CudaError> {
     let bits = values
         .iter()
@@ -79,4 +214,55 @@ pub(crate) fn download(
     let mut bits = vec![Zeroable::zeroed(); count];
     buffer.copy_out_bits(stream, 0, &mut bits)?;
     bits.into_iter().map(Scalar::read).collect()
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::unwrap_used,
+    reason = "missing rounds or weights fail the test"
+)]
+mod tests {
+    use jolt_cuda::AbiType;
+    use jolt_field::Ring;
+    use jolt_poly::{BindingOrder, GruenSplitEqPolynomial};
+
+    use super::{RoundPlan, RoundScratch, HOST_PAIRS, TERMS, THREADS};
+    use crate::Scalar;
+
+    #[test]
+    fn packed_shards_track_binds_across_the_split() {
+        for log in [18, 19] {
+            let point = (2..log + 2)
+                .map(|i| Scalar::from_u128(i as u128))
+                .collect::<Vec<_>>();
+            let mut eq = GruenSplitEqPolynomial::new(&point, BindingOrder::LowToHigh);
+            let plans = RoundPlan::shards(&eq, 2).unwrap();
+            for plan in &plans {
+                let pairs = plan.levels.first().unwrap().pairs;
+                let blocks = pairs.div_ceil(THREADS as usize);
+                assert!(plan.values.len() + TERMS * (blocks + 1) <= RoundScratch::fields(log, 2));
+            }
+            for round in 0.. {
+                let inner = eq.e_in_current();
+                let high = eq.e_out_current_len() / 2;
+                for (plan, outer) in plans.iter().zip(eq.e_out_current().chunks_exact(high)) {
+                    let level = plan.levels.get(round).unwrap();
+                    assert_eq!(level.pairs, inner.len() * outer.len());
+                    assert_eq!(1 << level.log_width, inner.len());
+                    for (base, table) in [(level.inner, inner), (level.outer, outer)] {
+                        let start = base as usize;
+                        let actual = plan.values.get(start..start + table.len()).unwrap();
+                        assert!(actual
+                            .iter()
+                            .copied()
+                            .eq(table.iter().copied().map(AbiType::to_device)));
+                    }
+                }
+                if inner.len() * high <= HOST_PAIRS {
+                    break;
+                }
+                eq.round_mut().unwrap().bind(Scalar::from_u128(37));
+            }
+        }
+    }
 }
