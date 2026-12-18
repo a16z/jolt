@@ -124,13 +124,14 @@ resident rows. Workers project the signed differences against four cycle
 points, then fold the two increment columns at the prefix challenges.
 The host runs the same split cycle rounds as the RAM read-address reduction.
 
-Fourteen scanner seams are device-only. The optimized CPU kernels of the
-instruction reduction, Spartan outer, Spartan product, RAM read/write
-checking, RAM output check, RAM RAF evaluation, RAM value checking,
-register read/write checking, register value evaluation, instruction read
-RAF, both phases of Booleanity and bytecode read RAF, and instruction and
-RAM read-address virtualization keep their own passes, so no CPU scanner
-implements the five-column `ClaimReductionScanner`, `OuterScanner`,
+Fifteen scanner seams are device-only. The optimized CPU kernels of the
+instruction reduction, the increment reduction, Spartan outer, Spartan
+product, RAM read/write checking, RAM output check, RAM RAF evaluation,
+RAM value checking, register read/write checking, register value
+evaluation, instruction read RAF, both phases of Booleanity and bytecode
+read RAF, and instruction and RAM read-address virtualization keep their
+own passes, so no CPU scanner implements the five-column
+`ClaimReductionScanner`, the two-column `CycleScanner`, `OuterScanner`,
 `ProductScanner`, `RamReadWriteScanner`, `RamOutputScanner`,
 `RamRafScanner`, `RegisterScanner`, `ReadRafScanner`,
 `BooleanityScanner`, `BooleanityCycleScanner`, `BytecodeAddressScanner`,
@@ -149,10 +150,13 @@ register value evaluation share. Only the GPU tests
 `read_raf_matches_reference_across_partial_and_empty_shards`,
 `booleanity_phases_match_reference_with_cold_rows_and_shard_padding`,
 `bytecode_phases_match_reference_with_padding_and_committed_values`,
-`instruction_ra_matches_reference_including_disabled_groups` and
-`ram_ra_virtualization_matches_reference_across_product_degrees`, which
-compare them with the reference tier, and the Strict end-to-end proofs
-check them.
+`instruction_ra_matches_reference_including_disabled_groups`,
+`ram_ra_virtualization_matches_reference_across_product_degrees` and
+`increment_rounds_match_reference_with_signed_deltas_and_shard_padding`,
+which compare them with the reference tier, and the Strict end-to-end
+proofs check them. The one exception is the two-column `CycleScanner`: the
+CPU test `shared_cycle_rounds_match_reference` also drives its host rounds
+with a dense test scanner.
 
 The first admitted slot that needs trace rows uploads them once per
 proof. Each CUDA worker can reuse two 4 MiB pinned buffers across proofs.
