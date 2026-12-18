@@ -746,8 +746,9 @@ impl ScanRow for InstructionCycleRow {
 
 /// The packed output-claim facts of one cycle: `table_index + 1` in bits
 /// `0..=6` (0 for none) and the RAF flag in bit 7.
+#[doc(hidden)]
 #[inline]
-fn claim_byte(table_index: Option<usize>, raf_flag: bool) -> u8 {
+pub fn claim_byte(table_index: Option<usize>, raf_flag: bool) -> u8 {
     const {
         assert!(
             LookupTableKind::<RISCV_XLEN>::COUNT < 0x7f,

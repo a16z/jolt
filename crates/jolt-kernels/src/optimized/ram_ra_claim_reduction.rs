@@ -88,6 +88,16 @@ impl<F: JoltField> PrepareKernel<F, RamRaClaimReduction<F>> for StreamingRamRaCl
     }
 }
 
+impl StreamingRamRaClaimReduction {
+    /// Called by a device slot that serves stage 5 in this slot's place, so
+    /// the log that streaming host kernels in stages 2 and 4 parked does not
+    /// outlive its last consumer.
+    #[doc(hidden)]
+    pub fn release_event_log(session: &mut ProofSession) {
+        let _ = session.take::<RamEventLog>();
+    }
+}
+
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 struct HostRamRa<F> {
     accesses: RamAccesses,

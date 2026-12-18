@@ -2,8 +2,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use jolt_cuda::{AbiType, Context, CudaError, Grid, Lane, Module, Violation};
-use jolt_kernels::__device::{RaScanner, RaStep, RamRaVirtualizationKernel};
-use jolt_kernels::optimized::instruction_ra_virtualization::OptimizedInstructionRaVirtualizationKernel;
+use jolt_kernels::__device::{
+    OptimizedInstructionRaVirtualizationKernel, RaScanner, RaStep, RamRaVirtualizationKernel,
+};
 use jolt_kernels::{KernelError, MaybeAllocative, ProofSession, ProverInputs, SumcheckKernelError};
 use jolt_poly::GruenSplitEqPolynomial;
 use jolt_verifier::stages::stage6b::instruction_ra_virtualization::InstructionRaVirtualization;
@@ -16,14 +17,15 @@ use crate::lookup::Lookup;
 use crate::one_hot::{self, Kernels, Layout, Shape, Tables, GATHER_PAIRS};
 use crate::prefix::dimension;
 use crate::resident::{ResidentTrace, Runtime};
-use crate::rounds::{round_error, RoundPlan, RoundScratch, THREADS};
-use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::rounds::{RoundPlan, RoundScratch, THREADS};
+use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 type Instruction = InstructionRaVirtualization<Scalar>;
 type Ram = RamRaVirtualization<Scalar>;
 type Device = <Scalar as AbiType>::Device;
 const QUARTIC: usize = 4;
+const MAX_RAM_FACTORS: usize = 8;
 
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 pub(crate) struct CudaInstructionRa;
@@ -54,7 +56,7 @@ impl DeviceKernel<Instruction> for CudaInstructionRa {
         {
             return Err(Decline::UnsupportedShape("instruction RA virtualization"));
         }
-        admit(cx, shape, dims.log_t(), Lookup::bytes)
+        admit::<Self>(cx, shape, dims.log_t(), Lookup::bytes)
     }
 
     fn prepare(
@@ -110,10 +112,10 @@ impl DeviceKernel<Ram> for CudaRamRaVirtualization {
         inputs: &ProverInputs<'_, Scalar, Ram>,
     ) -> Result<Plan, Decline> {
         let shape = Self::shape(inputs.relation);
-        if !(1..=8).contains(&shape.ram) {
+        if !(1..=MAX_RAM_FACTORS).contains(&shape.ram) {
             return Err(Decline::UnsupportedShape("RAM RA virtualization degree"));
         }
-        admit(cx, shape, inputs.relation.dimensions().log_t(), Hot::bytes)
+        admit::<Self>(cx, shape, inputs.relation.dimensions().log_t(), Hot::bytes)
     }
 
     fn prepare(
@@ -135,15 +137,7 @@ impl DeviceKernel<Ram> for CudaRamRaVirtualization {
     }
 }
 
-fn factors(shape: Shape) -> usize {
-    if shape.ram == 0 {
-        QUARTIC
-    } else {
-        shape.ram
-    }
-}
-
-fn admit(
+fn admit<S: Family>(
     cx: PlanContext,
     shape: Shape,
     log_t: usize,
@@ -155,7 +149,8 @@ fn admit(
     }
     let local = cycles / cx.workers;
     let layout = shape.plan(local)?;
-    let fields = layout.fields() + RoundScratch::fields_for(log_t, cx.workers, factors(shape) + 1);
+    let fields =
+        layout.fields() + RoundScratch::fields_for(log_t, cx.workers, S::factors(shape) + 1);
     let physical = cx.rows.physical_cycles();
     cx.trace_with(|worker| {
         let live = physical.saturating_sub(worker * local).min(local);
@@ -186,7 +181,7 @@ impl<S: Family> RaScanner<Scalar> for CudaRa<S> {
         })?;
         if tables.len() != shape.columns()
             || tables.iter().any(|table| table.len() != 1 << shape.bits)
-            || !(1..=shape.columns() / factors(shape)).contains(&active_groups)
+            || !(1..=shape.columns() / S::factors(shape)).contains(&active_groups)
         {
             return Err(KernelError::InvariantViolation {
                 reason: "invalid RA scale tables",
@@ -224,7 +219,7 @@ impl<S: Family> RaScanner<Scalar> for CudaRa<S> {
                 .map(RaStep::Columns)
                 .map_err(round_error)
         } else {
-            one_hot::sum(shards, factors(self.shape) + 1)
+            one_hot::sum(shards, S::factors(self.shape) + 1)
                 .map(RaStep::Samples)
                 .map_err(round_error)
         }
@@ -232,6 +227,8 @@ impl<S: Family> RaScanner<Scalar> for CudaRa<S> {
 }
 
 trait Family: MaybeAllocative + Send + Sync + 'static {
+    fn factors(shape: Shape) -> usize;
+
     fn wave(
         &self,
         trace: &ResidentTrace,
@@ -240,6 +237,10 @@ trait Family: MaybeAllocative + Send + Sync + 'static {
 }
 
 impl Family for CudaInstructionRa {
+    fn factors(_: Shape) -> usize {
+        QUARTIC
+    }
+
     fn wave(
         &self,
         trace: &ResidentTrace,
@@ -250,6 +251,10 @@ impl Family for CudaInstructionRa {
 }
 
 impl Family for CudaRamRaVirtualization {
+    fn factors(shape: Shape) -> usize {
+        shape.ram
+    }
+
     fn wave(
         &self,
         trace: &ResidentTrace,
@@ -340,7 +345,9 @@ impl VirtualWorker {
                             && cols.is_multiple_of(QUARTIC)
                             && shape.bits * cols == 128
                     }
-                    VirtualRows::Ram(_) => shape.ram == cols && (1..=8).contains(&cols),
+                    VirtualRows::Ram(_) => {
+                        shape.ram == cols && (1..=MAX_RAM_FACTORS).contains(&cols)
+                    }
                 };
                 if !supported {
                     return Err(CudaError::Contract {
@@ -349,21 +356,19 @@ impl VirtualWorker {
                             from: cols,
                             to: match rows {
                                 VirtualRows::Instruction(_) => 128 / shape.bits,
-                                VirtualRows::Ram(_) => shape.ram.min(8),
+                                VirtualRows::Ram(_) => shape.ram.min(MAX_RAM_FACTORS),
                             },
                         },
                     });
                 }
+                let factors = match rows {
+                    VirtualRows::Instruction(_) => CudaInstructionRa::factors(shape),
+                    VirtualRows::Ram(_) => CudaRamRaVirtualization::factors(shape),
+                };
                 let pairs = layout.local() / 2;
                 let state = State {
                     tables: Tables::new(stream, layout, &scales)?,
-                    scratch: RoundScratch::with_terms(
-                        stream,
-                        plan,
-                        pairs,
-                        pairs,
-                        factors(shape) + 1,
-                    )?,
+                    scratch: RoundScratch::with_terms(stream, plan, pairs, pairs, factors + 1)?,
                     shape,
                     active_groups: dimension(active_groups)?,
                 };
@@ -371,6 +376,17 @@ impl VirtualWorker {
                 Ok(Vec::new())
             }
             VirtualRequest::Scan { pairs, bind } => {
+                if let VirtualRows::Instruction(lookup) = rows {
+                    if lookup.bits.len() != 2 * lookup.len() {
+                        return Err(CudaError::Contract {
+                            operation: "RA virtualization lookup",
+                            violation: Violation::LengthMismatch {
+                                from: lookup.bits.len(),
+                                to: 2 * lookup.len(),
+                            },
+                        });
+                    }
+                }
                 let state = states.get_mut(&id).ok_or(CudaError::Contract {
                     operation: "RA virtualization",
                     violation: Violation::MissingAllocation,
@@ -381,8 +397,12 @@ impl VirtualWorker {
                 let step = tables.step(shared, stream, pairs, bind)?;
                 let blocks = dimension(pairs)?.div_ceil(THREADS);
                 // SAFETY: Start checks column counts against the selected
-                // source. Tables::step enforces the branch width and disjoint
-                // dense buffers, RoundScratch the weight and partial lengths.
+                // source, and the layout from Shape::plan keeps the highest
+                // RAM chunk shift below 32. The instruction lookup holds two
+                // limbs per live row, checked above, and the RAM launch
+                // bounds row reads by its own word column. Tables::step
+                // enforces the branch width and disjoint dense buffers,
+                // RoundScratch the weight and partial lengths.
                 unsafe {
                     match rows {
                         VirtualRows::Instruction(lookup) => self.kernels.instruction_ra.launch(
@@ -410,7 +430,7 @@ impl VirtualWorker {
                             stream,
                             Grid::new(blocks, THREADS),
                             &hot.ram,
-                            dimension(hot.len())?,
+                            dimension(hot.ram.len())?,
                             dimension(state.shape.ram)?,
                             dimension(state.shape.bits)?,
                             &tables.branches,

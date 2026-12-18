@@ -18,17 +18,25 @@ use crate::{
 
 pub enum ValueStep<F> {
     Samples([F; 3]),
-    Columns { inc: Vec<F>, ra: Vec<F>, lt: Vec<F> },
+    Columns {
+        inc: Vec<F>,
+        selector: Vec<F>,
+        lt: Vec<F>,
+    },
 }
 
-/// Samples at 0, 2 and 3, then the bound increment, selector and LT in
-/// cycle order for the optimized kernel's dense tail.
+/// Samples at 0, 2 and 3 until, no later than the bind that leaves two
+/// rows, it returns the bound increment, selector and
+/// `LT(·, r_cycle) + lt_offset` columns in cycle order for the optimized
+/// kernel's dense tail.
 pub trait ValueScanner<F: JoltField>: MaybeAllocative + Send + Sized + 'static {
     fn low_vars(log_t: usize) -> usize {
         SplitLt::<F>::lo_vars(log_t)
     }
 
-    fn start(&self, address: &[F], cycle: &[F], gamma: F) -> Result<[F; 3], KernelError<F>>;
+    /// `lt_offset` is added to every LT value: RAM passes its γ challenge
+    /// and registers pass zero.
+    fn start(&self, address: &[F], cycle: &[F], lt_offset: F) -> Result<[F; 3], KernelError<F>>;
 
     fn bind(&self, challenge: F, rows: usize) -> Result<ValueStep<F>, SumcheckKernelError<F>>;
 
@@ -56,7 +64,7 @@ pub(super) trait ValueTail<F: JoltField>: SumcheckKernel<F> + Sized + 'static {
     fn from_columns(
         progress: RoundProgress,
         inc: Vec<F>,
-        ra: Vec<F>,
+        selector: Vec<F>,
         lt: SplitLt<F>,
     ) -> (Self, [F; 3]);
 
@@ -64,9 +72,9 @@ pub(super) trait ValueTail<F: JoltField>: SumcheckKernel<F> + Sized + 'static {
         scanner: S,
         address: &[F],
         cycle: &[F],
-        constant: F,
+        lt_offset: F,
     ) -> Result<Box<dyn SumcheckKernel<F, Relation = Self::Relation>>, KernelError<F>> {
-        let first = scanner.start(address, cycle, constant)?;
+        let first = scanner.start(address, cycle, lt_offset)?;
         Ok(Box::new(ScannedValue::<F, S, Self>::Scan {
             scanner,
             progress: RoundProgress::new(cycle.len()),
@@ -148,17 +156,17 @@ impl<F: JoltField, S: ValueScanner<F>, H: ValueTail<F>> ProveRounds<F, SumcheckK
         };
         progress.advance();
         let rows = 1usize << (progress.total() - progress.bound());
-        let (inc, ra, lt) = match scanner.bind(r, rows)? {
+        let (inc, selector, lt) = match scanner.bind(r, rows)? {
             ValueStep::Samples(samples) => {
                 return Ok(UnivariatePoly::from_evals_and_hint(
                     previous_claim,
                     &samples,
                 ))
             }
-            ValueStep::Columns { inc, ra, lt }
-                if inc.len() == rows && ra.len() == rows && lt.len() == rows =>
+            ValueStep::Columns { inc, selector, lt }
+                if inc.len() == rows && selector.len() == rows && lt.len() == rows =>
             {
-                (inc, ra, lt)
+                (inc, selector, lt)
             }
             ValueStep::Columns { .. } => {
                 return Err(SumcheckKernelError::InvariantViolation {
@@ -169,7 +177,7 @@ impl<F: JoltField, S: ValueScanner<F>, H: ValueTail<F>> ProveRounds<F, SumcheckK
         let (host, evals) = H::from_columns(
             std::mem::replace(progress, RoundProgress::new(0)),
             inc,
-            ra,
+            selector,
             SplitLt::Dense(lt),
         );
         *self = Self::Host(Box::new(host));

@@ -4,13 +4,21 @@ The CUDA backend starts from the optimized prover, including any streaming
 selection. It accelerates stage 1 Spartan outer and stage 2 Spartan product on
 the ordinary RV64 profile. Both profiles accelerate instruction claim
 reduction, RAM read/write, RAM output check and RAM RAF evaluation in
-stage 2, plus Spartan shift, registers claim reduction and instruction
-input in stage 3, register read/write and RAM value checking in stage 4,
-and RAM RA claim reduction, register value evaluation and instruction read RAF in stage 5.
-Stages 6a and 6b accelerate bytecode read RAF and Booleanity, followed by
-read-address virtualization and the Dory increment reduction.
-Dory uses BN254 Fr and Akita uses Fp128. PCS commitments and openings
-run on the host.
+stage 2, Spartan shift, registers claim reduction and instruction input
+in stage 3, the initial RAM advice evaluation, register read/write and RAM
+value checking in stage 4, and RAM RA claim reduction, register value
+evaluation and instruction read RAF in stage 5. Stages 6a and 6b
+accelerate the address and cycle phases of bytecode read RAF and
+Booleanity, and stage 6b also accelerates instruction and RAM
+read-address virtualization and the Dory increment reduction. Dory uses
+BN254 Fr and Akita uses Fp128. PCS commitments and openings run on the
+host.
+
+The instruction and registers claim reductions each run two scans over the
+same resident trace, and the optimized host kernel owns their rounds, output
+claims and derived-table checks. For instruction, that host kernel is the
+prefix–suffix kernel that registers also uses, while CPU instruction proofs
+run an eager combined-table kernel.
 
 Each Spartan family admits its uni-skip front and remainder together. The
 scanner evaluates the extension nodes, builds the two factor columns, and
@@ -81,8 +89,9 @@ The optimized host kernel runs both sets of rounds and checks the openings.
 Instruction read RAF derives the 128-bit lookup indices and packed table
 and RAF flags from the resident rows. Each worker keeps its own physical
 prefix and reports which tables are present. The device reduces suffix
-contributions in the address rounds and folds the cycle columns. The host
-assembles the round polynomials and checks the openings.
+contributions in the address rounds and folds the cycle columns. It also
+reduces the table and RAF flag openings. The host assembles the round
+polynomials and computes the RA openings from the folded columns.
 
 Bytecode read RAF accumulates cycle equality weights at the bytecode PCs.
 Each worker processes its shard and binds the dense address tables on the
@@ -101,9 +110,10 @@ At 32 pairs per worker the host gathers the bound columns and finishes
 the dense rounds. Even columns with zero batching weight are opened.
 
 Instruction read-address virtualization groups four committed selectors
-per virtual column. Workers reuse the lookup indices and evaluate the
-quartic product while binding the selectors. The host combines the
-samples in worker order and finishes at 32 pairs per worker.
+per virtual column. Workers reuse the lookup indices retained by stage 5,
+or build them from the resident rows, and evaluate the quartic product
+while binding the selectors. The host combines the samples in worker
+order and finishes at 32 pairs per worker.
 
 RAM read-address virtualization uses the same cycle binds with the
 packed address map. Workers ignore absent addresses and return the
@@ -113,6 +123,36 @@ Dory stage 6b reduces RAM and register increment claims in two passes over
 resident rows. Workers project the signed differences against four cycle
 points, then fold the two increment columns at the prefix challenges.
 The host runs the same split cycle rounds as the RAM read-address reduction.
+
+Fourteen scanner seams are device-only. The optimized CPU kernels of the
+instruction reduction, Spartan outer, Spartan product, RAM read/write
+checking, RAM output check, RAM RAF evaluation, RAM value checking,
+register read/write checking, register value evaluation, instruction read
+RAF, both phases of Booleanity and bytecode read RAF, and instruction and
+RAM read-address virtualization keep their own passes, so no CPU scanner
+implements the five-column `ClaimReductionScanner`, `OuterScanner`,
+`ProductScanner`, `RamReadWriteScanner`, `RamOutputScanner`,
+`RamRafScanner`, `RegisterScanner`, `ReadRafScanner`,
+`BooleanityScanner`, `BooleanityCycleScanner`, `BytecodeAddressScanner`,
+`BytecodeCycleScanner`, the `RaScanner` that both read-address
+virtualizations share, or the `ValueScanner` that RAM value checking and
+register value evaluation share. Only the GPU tests
+`instruction_rounds_and_claims_match_reference_for_all_tags`,
+`outer_front_rounds_and_openings_match_reference`,
+`product_uniskip_rounds_and_openings_match_reference`,
+`sparse_ram_binds_and_gather_match_reference`,
+`output_rounds_and_opening_match_reference_without_trace_upload`,
+`ram_raf_matches_reference_with_collisions_across_shards`,
+`ram_value_binds_odd_prefixes_across_shards`,
+`register_window_binds_and_operand_openings_match_reference`,
+`register_value_reads_rows_without_a_device_handoff`,
+`read_raf_matches_reference_across_partial_and_empty_shards`,
+`booleanity_phases_match_reference_with_cold_rows_and_shard_padding`,
+`bytecode_phases_match_reference_with_padding_and_committed_values`,
+`instruction_ra_matches_reference_including_disabled_groups` and
+`ram_ra_virtualization_matches_reference_across_product_degrees`, which
+compare them with the reference tier, and the Strict end-to-end proofs
+check them.
 
 The first admitted slot that needs trace rows uploads them once per
 proof. Each CUDA worker can reuse two 4 MiB pinned buffers across proofs.
@@ -155,15 +195,17 @@ The end-to-end script builds the checkout's Jolt CLI and needs the guest
 toolchain. It proves two entries of the memory-ops guest with the optimized
 CPU backend and Strict CUDA: one whose run fills its 4,096-row domain, and
 one whose run ends past the midpoint of its domain, so two workers both get
-rows and padding rows follow. It compares proof bytes in Dory clear and
+rows and padding rows follow. The second carries trusted and untrusted
+advice, so stage 4's advice evaluation runs on the device. It compares proof bytes in Dory clear and
 Akita, verifies Dory ZK proofs, and checks which kernel served every batch
-member.
+member. Its field-inline build proves the `field_ops` guest the same way in
+Dory clear.
 The default run uses one GPU with one worker and then two workers, then
 runs the profiler's GPU tests: one admitted run and one capacity decline.
-Use `--two-devices` for one worker on each of GPUs 0 and 1. Neither mode
-runs the Strict CUDA proofs in field-inline builds; CI only lints those.
+Use `--two-devices` for one worker on each of GPUs 0 and 1.
 
 The report runs the script's default mode, the GPU tests and Compute Sanitizer.
+It repeats the kernel GPU tests in ZK, Akita and field-inline builds.
 The campaign runs the two-card matrix on the candidate before timing,
 and saves its output in `strict-e2e.log`. It needs two idle RTX
 5090s and the guest toolchain. Use CUDA 13.1 for this comparison. With
