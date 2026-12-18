@@ -353,8 +353,9 @@ Use uninstrumented campaign runs for acceptance timings.
 4. Install the slot over its previous factory. Give the device execution
    object a distinct type so the profile identifies the implementation.
 5. Compare scanner tables with the CPU scanner where the seam has one, and
-   rounds and claims with the reference tier. Include duplicate ordinals, partial shards, both
-   fields and the ZK build. Update the expected kernel types in
-   `e2e_matrix.rs`'s `gpu` module. Record which other backends the change affects.
+   rounds and claims with the reference tier. Include duplicate ordinals,
+   partial shards, both fields and the ZK build. Update the expected kernel
+   types in `e2e_matrix.rs`'s `gpu` module. Record which other backends the
+   change affects.
 6. Credit the authors of source code and ideas in commit trailers, following
    the attribution section of [spec 2585](https://github.com/a16z/jolt/blob/main/specs/2585-cuda-scaffolding.md#attribution).
