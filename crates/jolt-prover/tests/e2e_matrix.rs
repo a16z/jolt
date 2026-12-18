@@ -798,12 +798,10 @@ mod matrix {
                     let kernel = expected.get_mut(&(cycle, "kernel"));
                     assert_eq!(kernel.is_some(), scheduled, "{cycle}");
                     if let Some(kernel) = kernel {
-                        let Some(relation) = kernel
+                        let relation = kernel
                             .strip_prefix(&cpu_kernel)
                             .and_then(|relation| relation.strip_suffix('>'))
-                        else {
-                            panic!("{cycle} served by {kernel}");
-                        };
+                            .expect("CPU precommitted cycle kernel");
                         *kernel = format!("jolt_kernels::precommitted_reduction::device::DeviceReduction<{scalar}, {relation}, jolt_kernels_cuda::precommitted::CudaPrecommitted>");
                     }
                 }
