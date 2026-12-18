@@ -34,7 +34,7 @@ __device__ void push(jolt::TraceRows rows, const uint32_t *pc, unsigned live,
     const F delta = first == end ? F{} : increment<F>(update(rows[j]));
     for (unsigned s = 0; s < stages; ++s) {
         const auto *w = eq + uint64_t(s) * (width + height);
-        F value = w[j & (width - 1)] * w[width + (j >> log_width)];
+        F value = jolt::RoundEq<F>{w, w + width, log_width}(j);
         if (s >= first && s < end) value = value * delta;
         jolt::bucket_add(sums + s*words + k, value, stages*words);
     }
@@ -112,7 +112,8 @@ __device__ F coefficient(const F *eq, unsigned j, unsigned log_width,
     const unsigned width = 1u << log_width;
     jolt::Accumulator<F> sum{};
     for (unsigned s = 0; s < terms; ++s) {
-        sum.add_product(eq[j & (width - 1)], eq[width + (j >> log_width)]);
+        const jolt::RoundEq<F> split{eq, eq + width, log_width};
+        sum.add_product(*split.inner_at(j), *split.outer_at(j));
         eq += width + height;
     }
     return sum.reduce();

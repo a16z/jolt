@@ -84,9 +84,8 @@ __device__ void seed(const uint64_t *bits,const uint8_t *flags,unsigned base,uns
     const Row row(bits,flags[t],t,layout,reuse);
     if (phase==0 || phase>=row.wait) {
         const unsigned at=claim(plan+2*(BUCKETS*bins+1),row.key(shift,bins));
-        const unsigned width=1u<<log_width;
-        F weight=load_weight(eq,EQ_OFFSET+(t&(width-1)))*
-                 load_weight(eq,EQ_OFFSET+width+(t>>log_width));
+        const jolt::RoundEq<F> split{eq+EQ_OFFSET,eq+EQ_OFFSET+(1u<<log_width),log_width};
+        F weight=load_weight(split.inner_at(t),0)*load_weight(split.outer_at(t),0);
         ulonglong2 meta=row.index;
         if (phase) {
             // The previous digit fits above the current suffix. Defer
@@ -285,7 +284,7 @@ __device__ void bins(unsigned shift,unsigned canonical,unsigned lanes,unsigned b
 }
 
 template<class F>
-__device__ void flags(const uint8_t *flags,unsigned n,const F *eq,unsigned log_width,
+__device__ void flags(const uint8_t *flags,unsigned n,jolt::RoundEq<F> eq,
                       unsigned tables,uint64_t *sums) {
     // Common opcodes collide even across blocks. Accumulate their half-limb
     // sums locally before publishing a single contribution per block.
@@ -296,7 +295,7 @@ __device__ void flags(const uint8_t *flags,unsigned n,const F *eq,unsigned log_w
     for (unsigned t=tid();t<n;t+=blockDim.x*gridDim.x) {
         const uint8_t flag=flags[t];
         if (!flag) continue;
-        const F weight=eq[t&((1u<<log_width)-1)]*eq[(1u<<log_width)+(t>>log_width)];
+        const F weight=eq(t);
         const unsigned table=flag&127;
         if (table) scatter(weight,table-1,local);
         if (flag&128) scatter(weight,tables,local);
@@ -598,7 +597,7 @@ extern "C" __global__ void read_bins__##S(unsigned shift,unsigned c,unsigned lan
     read_raf::bins(shift,c,lanes,bins,p,w,m,eq,l,s); \
 } \
 extern "C" __global__ void read_finish__##S(const uint64_t *s,unsigned n,F *out) { read_raf::finish(s,n,out); } \
-extern "C" __global__ void read_flags__##S(const uint8_t *f,unsigned n,const F *e,unsigned l,unsigned t,uint64_t *s) { read_raf::flags(f,n,e,l,t,s); } \
+extern "C" __global__ void read_flags__##S(const uint8_t *f,unsigned n,const F *e,unsigned l,unsigned t,uint64_t *s) { read_raf::flags<F>(f,n,{e,e+(1u<<l),l},t,s); } \
 extern "C" __global__ void read_table__##S(F *v) { read_raf::table(v); } \
 extern "C" __global__ void read_cycle__##S(const uint64_t *b,const uint8_t *f,const F *v,const F *src,unsigned n,unsigned cols,unsigned dense,unsigned width,unsigned store,unsigned compact,F r,F *dst,const F *e,unsigned l,unsigned i,unsigned j,F *p) { \
     read_raf::Source<F> source{b,f,v,src,n,cols,bool(dense)}; \
