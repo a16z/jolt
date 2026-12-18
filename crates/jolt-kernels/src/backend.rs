@@ -10,6 +10,7 @@ use std::any::{Any, TypeId};
 use std::collections::HashMap;
 #[cfg(all(feature = "allocative", feature = "field-inline"))]
 use std::sync::Arc;
+use tracing::Span;
 
 #[cfg(feature = "allocative")]
 use allocative::{Allocative, Key, Visitor};
@@ -310,12 +311,13 @@ impl<F: JoltField, PCS: CommitmentScheme<Field = F>> KernelContext<'_, F, JoltBa
     }
 
     pub fn prepare_outer_uniskip(&mut self, log_t: usize, tau: &[F]) -> Result<(), KernelError<F>> {
-        self.registry.spartan_outer_uniskip.prepare(
-            &mut self.session,
-            log_t,
-            tau,
-            self.witness.as_ref(),
-        )
+        let front = &self.registry.spartan_outer_uniskip;
+        front.prepare(&mut self.session, log_t, tau, self.witness.as_ref())?;
+        let _ = Span::current().record(
+            "kernel",
+            tracing::field::display(front.implementation(&self.session)),
+        );
+        Ok(())
     }
 
     pub fn prepare_product_uniskip(

@@ -347,11 +347,15 @@ optional member that is absent from the proof, such as an advice phase when
 the guest takes no advice, has no entry. Two implementations of a relation
 show as different entries only when they are different kernel types: the eager
 and streaming RAM RA virtualization factories build the same type, and
-`run.backend` and `run.streaming_families` tell such runs apart.
+`run.backend` and `run.streaming_families` tell such runs apart. The
+`SpartanOuterUniskip::prepare` entry names the `UniskipKernel` serving the
+uni-skip front instead, such as `OptimizedOuterUniskip` or, when the CUDA
+front is admitted, `CudaOuter`.
 
 A CUDA slot also records `gang_size`, the total `plan_bytes` if a plan
-was formed, and `declined` on fallback. For example, a capacity decline
-names the CPU scanner in `kernel` and reports the requested and available
+was formed, and `declined` on fallback. Spartan outer records them on both
+its uni-skip and remainder prepare spans. For example, a capacity decline
+names the CPU fallback in `kernel` and reports the requested and available
 bytes in `declined`. `devices` lists the descriptors in worker order.
 For an uploaded trace, `transfers` reports `host_to_device` and
 `device_to_host` counts, bytes and summed worker wall time in nanoseconds.
@@ -580,6 +584,9 @@ microbenchmark counts are available through the opt-in iai-callgrind lane
 ```bash
 cargo run -p jolt-eval --bin measure-objectives -- \
     --objective telemetry:fibonacci:prover_time_s
+# Strict CUDA on GPU 0, including trace upload
+cargo run -p jolt-eval --bin measure-objectives -- \
+    --objective telemetry:fibonacci:cuda_prover_time_s
 # Heap attribution as an objective (builds the profile run with allocative;
 # exact bytes; the root frame after the snapshot label is verbatim):
 cargo run -p jolt-eval --bin measure-objectives -- \
