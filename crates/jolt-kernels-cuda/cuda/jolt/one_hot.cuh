@@ -1,6 +1,7 @@
 #pragma once
 #include "../one_hot.cuh"
 #include "lookup.cuh"
+#include "ram.cuh"
 #include "trace_row.cuh"
 
 namespace jolt {
@@ -13,17 +14,6 @@ struct Chunks {
 struct Digit {
     unsigned value;
     bool hot;
-};
-
-// A packed RAM word holds a presence bit below its high-first chunks.
-struct RamWord {
-    unsigned packed;
-
-    __device__ bool hot() const { return packed & 1; }
-
-    __device__ unsigned digit(unsigned shift, unsigned mask) const {
-        return ((packed >> 1) >> shift) & mask;
-    }
 };
 
 // JoltRaPolynomialLayout orders families and RaChunkSelector takes the high chunk first.
@@ -48,8 +38,8 @@ struct HotRows {
             return {(index >> shift) & mask, true};
         }
         const unsigned shift = (chunks.columns() - 1 - col) * chunks.bits;
-        const RamWord word{row < live ? ram[row] : 0};
-        return {word.digit(shift, mask), word.hot()};
+        const uint32_t packed = row < live ? ram[row] : 0;
+        return {(RamWord::word_in(packed) >> shift) & mask, RamWord::mapped_in(packed)};
     }
 };
 

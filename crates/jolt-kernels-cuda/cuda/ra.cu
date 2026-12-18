@@ -47,12 +47,12 @@ __device__ bool ram_four(const jolt::Selectors<F> &s, unsigned row, F (&v)[4]) {
     for (unsigned i = 0; i < s.width; ++i) {
         const unsigned t = row*s.width + i;
         if (t >= s.rows.live) break;
-        const jolt::RamWord word{s.rows.ram[t]};
-        if (!word.hot()) continue;
+        const uint32_t packed = s.rows.ram[t];
+        if (!jolt::RamWord::mapped_in(packed)) continue;
         active = true;
 #pragma unroll
         for (unsigned k = 0; k < 4; ++k) {
-            const unsigned digit = word.digit((3-k)*bits, mask);
+            const unsigned digit = (jolt::RamWord::word_in(packed) >> ((3-k)*bits)) & mask;
             v[k] = v[k] + s.branches[((4*i+k) << bits) + digit];
         }
     }

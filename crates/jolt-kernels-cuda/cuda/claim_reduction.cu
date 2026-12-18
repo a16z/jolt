@@ -146,8 +146,8 @@ __device__ void ram_q(jolt::TraceRows rows, uint64_t live, uint64_t lowest, unsi
             invalid |= access.invalid;
             mapped[t] = entry = access.packed();
         }
-        if (entry & 1) {
-            const F h = address(entry >> 1);
+        if (jolt::RamWord::mapped_in(entry)) {
+            const F h = address(jolt::RamWord::word_in(entry));
 #pragma unroll
             for (int k = 0; k < 3; ++k)
                 sums[k].add_product(h, suffix[k * tiles * tile_rows + high]);
@@ -166,7 +166,8 @@ __device__ void ram_fold(const uint32_t *mapped, uint64_t live, jolt::RoundEq<F>
     jolt::Accumulator<F> sum{};
     for (unsigned i = threadIdx.x; i < width && base + i < live; i += blockDim.x) {
         const auto entry = mapped[base+i];
-        if (entry & 1) sum.add_product(address(entry >> 1), prefix[i]);
+        if (jolt::RamWord::mapped_in(entry))
+            sum.add_product(address(jolt::RamWord::word_in(entry)), prefix[i]);
     }
     const F value = jolt::block_sum(sum.reduce());
     if (threadIdx.x == 0) out[blockIdx.x] = value;
