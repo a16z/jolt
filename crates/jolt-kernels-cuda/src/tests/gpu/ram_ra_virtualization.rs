@@ -40,9 +40,7 @@ fn ram_ra_virtualization_matches_reference_across_product_degrees(
                 .collect::<Vec<_>>()
         };
         let mut cycle = point(log_t, 41);
-        if bits == 13 {
-            *cycle.last_mut().unwrap() = Scalar::from_u64(1);
-        }
+        *cycle.last_mut().unwrap() = Scalar::from_u64(1);
         let short = RamRaVirtualization::new(dims, point(5, 73), cycle.clone(), 4);
         let relation = RamRaVirtualization::new(dims, point(bits, 73), cycle, 4);
         let claims = RamRaVirtualizationInputClaims::default();

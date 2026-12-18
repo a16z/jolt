@@ -11,8 +11,8 @@ use jolt_witness::JoltWitnessPlane;
 use crate::abi::ClaimReductionKernels;
 use crate::prefix::{dimension, q_partials, PrefixFold, THREADS};
 use crate::resident::{DeviceRows, ResidentTrace, Runtime};
-use crate::rounds::{download, round_error, upload, Buffer};
-use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::rounds::{download, upload, Buffer};
+use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 pub(crate) struct Inc;

@@ -144,6 +144,8 @@ __device__ void offsets(unsigned keys,unsigned *hist,unsigned *plan) {
     }
 }
 
+// Every sum takes at most one contribution per row, and ReadRaf::plan
+// declines traces above 2^30 cycles, inside bucket_add's 2^32 capacity.
 template<class F>
 __device__ void scatter(F v, unsigned i, uint64_t *sums) {
     jolt::bucket_add(sums + i*(2*F::LIMBS), v);
@@ -166,9 +168,10 @@ __device__ void finish(const uint64_t *sums,unsigned n,F *out) {
 enum class Slot { One, Left, Right, Evaluate };
 
 __device__ Slot slot(unsigned op, bool identity) {
-    if (op==0) return Slot::One;
-    if (identity && op==8) return Slot::Left; // LowerWord
-    if (identity ? op==7 : op==5) return Slot::Right; // UpperWord or RightOperand
+    const Suffix suffix = Suffix(op);
+    if (suffix==Suffix::One) return Slot::One;
+    if (identity && suffix==Suffix::LowerWord) return Slot::Left;
+    if (identity ? suffix==Suffix::UpperWord : suffix==Suffix::RightOperand) return Slot::Right;
     return Slot::Evaluate;
 }
 
@@ -185,17 +188,17 @@ struct Strip {
     // with no slots shares the same family path. Other layouts stay dynamic.
     template<int Op>
     __device__ __forceinline__ void reduce() const {
-        const int slots=Op<0 ? spec&7 : Op==0 ? 0 : 2;
+        const unsigned slots=Op<0 ? spec&7 : Op==0 ? 0 : 2;
         const unsigned base=(spec>>3)&0x1fff;
-        Slot kinds[5];
+        Slot kinds[SLOTS];
         bool decode=!identity;
 #pragma unroll
-        for (int s=0;s<5;++s) {
+        for (unsigned s=0;s<SLOTS;++s) {
             const unsigned op=Op<0 ? uint8_t(spec>>(16+8*s)) : s==0 ? 0 : Op;
             kinds[s]=slot(op,identity);
             if (s<slots && kinds[s]==Slot::Evaluate) decode=true;
         }
-        jolt::SmallScalarAccumulator<F> left{},right{},suffix[5]{};
+        jolt::SmallScalarAccumulator<F> left{},right{},suffix[SLOTS]{};
         F mass{},upper{};
         const u128 mask=sfx_mask(shift);
 #pragma unroll 1
@@ -218,7 +221,7 @@ struct Strip {
                 right.add_product(w,uint64_t(y.bits));
             }
 #pragma unroll
-            for (int s=0;s<5;++s) if (s<slots && kinds[s]==Slot::Evaluate) {
+            for (unsigned s=0;s<SLOTS;++s) if (s<slots && kinds[s]==Slot::Evaluate) {
                 const unsigned op=uint8_t(spec>>(16+8*s));
                 const uint64_t value=Op<0 ? sfx_eval(op,b,x,y) : sfx_value(Op,b,x,y);
                 suffix[s].add_product(w,value);
@@ -237,7 +240,7 @@ struct Strip {
             emit(r,2*stride+digit,sums);
         }
 #pragma unroll
-        for (int s=0;s<5;++s) if (s<slots) {
+        for (unsigned s=0;s<SLOTS;++s) if (s<slots) {
             F v=kinds[s]==Slot::One ? mass : kinds[s]==Slot::Left ? l :
                 kinds[s]==Slot::Right ? r : suffix[s].reduce();
             emit(v,(base+s)*stride+digit,sums);

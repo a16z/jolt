@@ -14,8 +14,8 @@ use jolt_witness::RandomAccessRows;
 
 use crate::prefix::MIN_CYCLES;
 use crate::resident::ResidentTrace;
-use crate::rounds::{combine, round_error, Factors, RoundScratch, THREADS};
-use crate::slot::{device_error, Decline, Kernel, Plan, PlanContext};
+use crate::rounds::{combine, Factors, RoundScratch, THREADS};
+use crate::slot::{device_error, round_error, Decline, Kernel, Plan, PlanContext};
 use crate::spartan::{dense_cycles, Scan, Source};
 use crate::uniskip::{Next, Paired};
 use crate::Scalar;
@@ -55,7 +55,8 @@ impl Paired for CudaProduct {
         let high = height / cx.workers;
         let partials = 3 * (1 + local.div_ceil(THREADS as usize));
         // Factor table and half-sized bind destination plus the largest
-        // concurrent scratch, including both batches' folded columns.
+        // concurrent scratch, including the ten-column stage 2 fold shared
+        // with instruction claim reduction.
         let rounds = RoundScratch::fields(log_t, cx.workers);
         let scratch = (width + high + partials + 10).max(rounds + cx.stage2_fold_fields());
         cx.trace((3 * dense_cycles(local) + scratch) * size_of::<<Scalar as AbiType>::Device>())
@@ -142,8 +143,9 @@ impl ProductScanner<Scalar> for CudaProduct {
         &self,
         bind: Option<Scalar>,
         pairs: usize,
+        need_one: bool,
     ) -> Result<SpartanRound<Scalar>, SumcheckKernelError<Scalar>> {
-        self.trace.spartan_round(bind, pairs)
+        self.trace.spartan_round(bind, pairs, need_one)
     }
 
     fn openings(&self, point: &[Scalar]) -> Result<[Scalar; 10], SumcheckKernelError<Scalar>> {

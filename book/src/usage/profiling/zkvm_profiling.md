@@ -337,27 +337,38 @@ jq '.spans | to_entries | map(select(.value.instructions != null))
     | sort_by(-.value.instructions) | .[:10]
     | map({label: .key, count: .value.count, instructions: .value.instructions})' $S
 
-# The kernel type each batch member's prepare built
+# The kernel or evaluator type recorded on each span
 jq -r '.kernels[] | [.span, .kernel] | @tsv' $S
 ```
 
 `kernels` lists, under each batch member's `<Relation>::prepare` span label,
-the `SumcheckKernel` type (`std::any::type_name`) its prepare built. An
+the `SumcheckKernel` type (`std::any::type_name`) its prepare built. Under
+`RamInitialOpeningEvaluation::evaluate` it lists the
+`RamInitialOpeningEvaluation` type that evaluated stage 4's initial RAM
+openings, present when the proof has advice or a committed program image. An
 optional member that is absent from the proof, such as an advice phase when
 the guest takes no advice, has no entry. Two implementations of a relation
 show as different entries only when they are different kernel types: the eager
 and streaming RAM RA virtualization factories build the same type, and
-`run.backend` and `run.streaming_families` tell such runs apart.
+`run.backend` and `run.streaming_families` tell such runs apart. The
+`SpartanOuterUniskip::prepare` and `SpartanProductUniskip::prepare` entries
+name the `UniskipKernel` serving the uni-skip front instead, such as
+`OptimizedOuterUniskip` or, when the CUDA front is admitted, `CudaOuter`
+(`OptimizedProductUniskip` and `CudaProduct` for product).
 
 A CUDA slot also records `gang_size`, the total `plan_bytes` if a plan
-was formed, and `declined` on fallback. For example, a capacity decline
-names the CPU scanner in `kernel` and reports the requested and available
-bytes in `declined`. `devices` lists the descriptors in worker order.
-For an uploaded trace, `transfers` reports `host_to_device` and
+was formed, and `declined` on fallback. Spartan outer and product record them
+on both their uni-skip and remainder prepare spans. The stage 4 evaluator
+records them only for a batch with advice. For example, a capacity
+decline names the CPU fallback in `kernel` and reports the requested and
+available bytes in `declined`. `devices` lists the descriptors in worker order.
+Once a device slot is admitted, `transfers` reports `host_to_device` and
 `device_to_host` counts, bytes and summed worker wall time in nanoseconds.
 `trace_upload_gbps` divides `trace_bytes`, the value slots, dictionary IDs
 and dictionary sent for the physical rows, by the elapsed time of
 `ResidentTrace::upload` in decimal GB/s. Implicit padding costs no transfer.
+If no admitted slot needed trace rows, `trace_bytes` is 0 and
+`trace_upload_gbps` is `null`.
 
 Arbitrary ad-hoc queries go through Perfetto's `trace_processor` SQL against
 the trace (the same SQL the Perfetto UI runs, now scriptable). Provision the

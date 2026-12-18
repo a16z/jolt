@@ -46,7 +46,7 @@ pub trait BytecodeCycleScanner<F: JoltField>: MaybeAllocative + Send + Sized + '
 enum State<F: JoltField, S> {
     Device {
         scanner: S,
-        #[cfg_attr(feature="allocative",allocative(visit=crate::backend::visit_heap_free_elements))]
+        #[cfg_attr(feature = "allocative", allocative(visit = crate::backend::visit_heap_free_elements))]
         output_openings: Vec<JoltOpeningId>,
     },
     Host(Box<CycleKernel<F>>),

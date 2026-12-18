@@ -11,7 +11,7 @@ use jolt_witness::JoltWitnessPlane;
 use crate::abi::RafKernels;
 use crate::prefix::{dimension, MIN_CYCLES};
 use crate::resident::{DeviceRows, ResidentTrace, Runtime};
-use crate::rounds::{download, upload, Buffer, THREADS};
+use crate::rounds::{download, upload, Buffer, BUCKET_SLOTS, THREADS};
 use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
@@ -24,7 +24,7 @@ fn low_bits(log_t: usize, local: usize) -> usize {
 }
 
 fn sum_slots(words: usize) -> usize {
-    words * (2 * size_of::<<Scalar as AbiType>::Device>() / size_of::<u64>()) + 1
+    words * BUCKET_SLOTS + 1
 }
 
 impl DeviceKernel<Relation> for Raf {
@@ -43,8 +43,7 @@ impl DeviceKernel<Relation> for Raf {
         if local < MIN_CYCLES {
             return Err(Decline::BelowMinimumSize);
         }
-        let outer = 1usize << (log_t / 2);
-        if local > u32::MAX as usize || outer < cx.workers || log_k >= 32 {
+        if local > u32::MAX as usize || log_k >= 32 {
             return Err(Decline::UnsupportedShape("RAM RAF grid does not fit"));
         }
         let words = 1usize << log_k;
@@ -91,10 +90,10 @@ impl RamRafScanner<Scalar> for CudaRafScanner {
         let workers = self.trace.workers();
         let bits = low_bits(tau_low.len(), self.trace.cycles / workers);
         let (high, low) = tau_low.split_at(tau_low.len() - 2 * bits);
-        let outer = EqPolynomial::<Scalar>::evals(high, None);
+        let high_eq = EqPolynomial::<Scalar>::evals(high, None);
         let eq = TensorEqTable::new(low);
-        let height = outer.len() / workers;
-        let requests = outer.chunks_exact(height).map(|shard| RafRequest {
+        let height = high_eq.len() / workers;
+        let requests = high_eq.chunks_exact(height).map(|shard| RafRequest {
             weights: eq
                 .e_in()
                 .iter()
@@ -156,13 +155,20 @@ impl RafKernels<Scalar> {
         } = request;
         let stream = context.stream(Lane::Compute);
         let live = rows.len();
-        if !width.is_power_of_two()
-            || width.ilog2() >= 16
-            || weights.len() < 2 * width + live.div_ceil(width * width)
-        {
+        if !width.is_power_of_two() || width.ilog2() >= 16 {
+            return Err(CudaError::Contract {
+                operation: "RAM RAF equality factor width",
+                violation: Violation::LaunchDimension { len: width },
+            });
+        }
+        let needed = 2 * width + live.div_ceil(width * width);
+        if weights.len() < needed {
             return Err(CudaError::Contract {
                 operation: "RAM RAF equality weights",
-                violation: Violation::LaunchDimension { len: live },
+                violation: Violation::LengthMismatch {
+                    from: weights.len(),
+                    to: needed,
+                },
             });
         }
         let live = dimension(live)?;

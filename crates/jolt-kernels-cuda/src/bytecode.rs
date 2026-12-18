@@ -18,8 +18,8 @@ use crate::bytecode_cycle::CycleTables;
 use crate::hot::{Hot, HotSource};
 use crate::prefix::{dimension, MIN_CYCLES};
 use crate::resident::{DeviceRows, ResidentTrace, Runtime};
-use crate::rounds::{combine, download, round_error, upload, Buffer, THREADS};
-use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::rounds::{combine, download, upload, Buffer, BUCKET_SLOTS, THREADS};
+use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 type Device = <Scalar as AbiType>::Device;
@@ -29,10 +29,9 @@ type Relation = BytecodeReadRafAddressPhase<Scalar>;
 pub(crate) const STAGES: usize = READ_RAF_CYCLE_STAGES + FieldBytecodeLeg::ORDER.len();
 #[cfg(not(feature = "field-inline"))]
 pub(crate) const STAGES: usize = READ_RAF_CYCLE_STAGES;
-const HALVES: usize = size_of::<Device>() / size_of::<u32>();
 const _: () = assert!(STAGES < THREADS as usize);
 
-pub(crate) struct Bytecode;
+pub(crate) struct BytecodeAddress;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Shape {
@@ -42,9 +41,29 @@ pub(crate) struct Shape {
     height: usize,
 }
 
+fn outer_vars(cycles: usize) -> usize {
+    cycles.ilog2() as usize / 2
+}
+
 pub(crate) fn split(cycles: usize, workers: usize) -> (usize, usize) {
-    let outer = 1usize << (cycles.ilog2() / 2);
+    let outer = 1usize << outer_vars(cycles);
     (cycles / outer, outer / workers)
+}
+
+/// Appends `scale * eq(point, ·)` to each worker's factors as `split` sizes
+/// them: the inner table, then that worker's rows of the outer table.
+pub(crate) fn extend_factors(
+    factors: &mut [Vec<Scalar>],
+    point: &[Scalar],
+    scale: Scalar,
+    cycles: usize,
+) {
+    let (_, height) = split(cycles, factors.len());
+    let eq = TensorEqTable::new_with_scaling_and_split(point, scale, outer_vars(cycles));
+    for (part, high) in factors.iter_mut().zip(eq.e_out().chunks_exact(height)) {
+        part.extend_from_slice(eq.e_in());
+        part.extend_from_slice(high);
+    }
 }
 
 impl Shape {
@@ -59,7 +78,7 @@ impl Shape {
     }
 
     fn slots(self) -> usize {
-        self.stages * self.words * HALVES
+        self.stages * self.words * BUCKET_SLOTS
     }
 
     fn factors(self) -> usize {
@@ -75,7 +94,7 @@ impl Shape {
     }
 }
 
-impl DeviceKernel<Relation> for Bytecode {
+impl DeviceKernel<Relation> for BytecodeAddress {
     fn preflight(
         &self,
         witness: &dyn JoltWitnessPlane<Scalar>,
@@ -105,7 +124,11 @@ impl DeviceKernel<Relation> for Bytecode {
             return Err(Decline::BelowMinimumSize);
         }
         let shape = Shape::new(words, STAGES, cx.rows.cycles(), cx.workers);
-        if shape.height == 0 || local > u32::MAX as usize || shape.slots() > u32::MAX as usize {
+        if shape.height == 0
+            || local > u32::MAX as usize
+            || shape.slots() > u32::MAX as usize
+            || !ProductTables::fits(words, STAGES + 1)
+        {
             return Err(Decline::UnsupportedShape("bytecode address grid"));
         }
         let scatter = (shape.columns() + shape.factors()) * size_of::<Device>()
@@ -136,7 +159,7 @@ struct CudaBytecodeAddress {
     physical: usize,
 }
 
-pub(crate) enum BytecodeRequest {
+pub(crate) enum AddressRequest {
     Start {
         shape: Shape,
         fused: Range<usize>,
@@ -167,14 +190,7 @@ impl BytecodeAddressScanner<Scalar> for CudaBytecodeAddress {
             .collect::<Vec<_>>();
         let mut columns = Vec::with_capacity(shape.columns());
         for (stage, term) in input.terms.iter().enumerate() {
-            let eq = TensorEqTable::new(term.cycle);
-            for (part, high) in factors
-                .iter_mut()
-                .zip(eq.e_out().chunks_exact(shape.height))
-            {
-                part.extend_from_slice(eq.e_in());
-                part.extend_from_slice(high);
-            }
+            extend_factors(&mut factors, term.cycle, Scalar::one(), self.trace.cycles);
             let padding = if input.fused.contains(&stage) {
                 Scalar::zero()
             } else {
@@ -194,7 +210,7 @@ impl BytecodeAddressScanner<Scalar> for CudaBytecodeAddress {
         let requests = factors
             .into_iter()
             .enumerate()
-            .map(|(worker, eq)| BytecodeRequest::Start {
+            .map(|(worker, eq)| AddressRequest::Start {
                 shape,
                 eq,
                 inputs: Arc::clone(&inputs),
@@ -203,7 +219,10 @@ impl BytecodeAddressScanner<Scalar> for CudaBytecodeAddress {
                 entry: input.entry_index,
                 entry_weight: input.entry_weight,
             });
-        let _ = self.trace.bytecode(requests).map_err(device_error)?;
+        let _ = self
+            .trace
+            .bytecode_address(requests)
+            .map_err(device_error)?;
         Ok(())
     }
 
@@ -212,18 +231,18 @@ impl BytecodeAddressScanner<Scalar> for CudaBytecodeAddress {
         bind: Option<Scalar>,
         pairs: usize,
     ) -> Result<[Scalar; 2], SumcheckKernelError<Scalar>> {
-        let requests = (0..self.trace.workers()).map(|_| BytecodeRequest::Sample { pairs, bind });
+        let requests = (0..self.trace.workers()).map(|_| AddressRequest::Sample { pairs, bind });
         self.trace
-            .bytecode(requests)
+            .bytecode_address(requests)
             .and_then(combine)
             .map_err(round_error)
     }
 
     fn finish(&self, bind: Scalar) -> Result<Vec<Scalar>, SumcheckKernelError<Scalar>> {
-        let requests = (0..self.trace.workers()).map(|_| BytecodeRequest::Finish(bind));
+        let requests = (0..self.trace.workers()).map(|_| AddressRequest::Finish(bind));
         let mut shards = self
             .trace
-            .bytecode(requests)
+            .bytecode_address(requests)
             .map_err(round_error)?
             .into_iter();
         let invalid = SumcheckKernelError::InvariantViolation {
@@ -266,23 +285,27 @@ impl ProductTables {
         cells + Self::partials(cells) + terms.max(2)
     }
 
+    /// Whether `new` accepts `terms` column pairs of `words` rows. The
+    /// launches index the `2 * words * terms` source fields with u32 offsets.
+    pub(super) fn fits(words: usize, terms: usize) -> bool {
+        words >= 2
+            && words.is_power_of_two()
+            && (1..=STAGES + 1).contains(&terms)
+            && words
+                .checked_mul(2 * terms)
+                .is_some_and(|fields| fields <= u32::MAX as usize)
+    }
+
     pub(super) fn new(
         stream: Stream<'_>,
         src: Buffer,
         words: usize,
         terms: usize,
     ) -> Result<Self, CudaError> {
-        if words < 2
-            || !words.is_power_of_two()
-            || words > u32::MAX as usize
-            || !(1..=STAGES + 1).contains(&terms)
-        {
+        if !Self::fits(words, terms) || src.len() != 2 * words * terms {
             return Err(invalid());
         }
         let cells = words * terms;
-        if src.len() != 2 * cells || src.len() > u32::MAX as usize {
-            return Err(invalid());
-        }
         Ok(Self {
             src,
             dst: Buffer::alloc(stream, cells)?,
@@ -306,8 +329,15 @@ impl ProductTables {
             return Err(invalid());
         }
         let blocks = dimension(pairs * self.terms)?.div_ceil(THREADS);
-        // SAFETY: the first call reads two rows per pair. Later
-        // calls halve the current table into the alternate buffer.
+        // SAFETY: the sample launch reads 4 * pairs * terms fields of `src`,
+        // or 8 * pairs * terms when it folds them into the first
+        // 4 * pairs * terms of `dst`, and writes two partials per block.
+        // `new` sized `src` for the first call, `dst` for the first fold and
+        // `partials` for the first call's blocks, and `fits` kept every
+        // offset below 2^32. `pairs == self.pairs` keeps each later call
+        // inside the table the previous call left in `src`. The two-block
+        // reduce writes `out[0]` and `out[1]`, so `new` allocates two
+        // outputs even for one term.
         unsafe {
             kernels.bytecode_sample.launch(
                 stream,
@@ -380,17 +410,17 @@ impl BytecodeWorker {
     }
 
     #[expect(unsafe_code, reason = "typed launches on checked bytecode tables")]
-    pub fn handle(
+    pub fn address(
         &mut self,
         context: &Context,
         id: u64,
         rows: &DeviceRows,
         hot: &Hot,
-        request: BytecodeRequest,
+        request: AddressRequest,
     ) -> Result<Vec<Scalar>, CudaError> {
         let stream = context.stream(Lane::Compute);
         match request {
-            BytecodeRequest::Start {
+            AddressRequest::Start {
                 shape,
                 fused,
                 eq,
@@ -480,11 +510,11 @@ impl BytecodeWorker {
                 let _ = self.tables.insert(id, state);
                 Ok(Vec::new())
             }
-            BytecodeRequest::Sample { pairs, bind } => {
+            AddressRequest::Sample { pairs, bind } => {
                 let tables = self.tables.get_mut(&id).ok_or_else(invalid)?;
                 tables.sample(&self.kernels, stream, pairs, bind)
             }
-            BytecodeRequest::Finish(bind) => {
+            AddressRequest::Finish(bind) => {
                 let mut tables = self.tables.remove(&id).ok_or_else(invalid)?;
                 if tables.pairs != 0 {
                     return Err(invalid());

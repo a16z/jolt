@@ -9,7 +9,7 @@ use jolt_kernels::{KernelError, SumcheckKernelError};
 use crate::abi::ClaimReductionKernels;
 use crate::prefix::{dimension, q_partials, PrefixFold, THREADS};
 use crate::resident::{DeviceRows, ResidentTrace};
-use crate::slot::{device_error, Decline, Plan, PlanContext};
+use crate::slot::{device_error, round_error, Decline, Plan, PlanContext};
 use crate::Scalar;
 
 pub(crate) const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/claim_reduction.fatbin"));
@@ -96,13 +96,7 @@ impl Reduction {
             high,
         });
         let mut folds = Vec::with_capacity(high * trace.workers());
-        let shards =
-            trace
-                .scan(self, scans)
-                .map_err(|error| SumcheckKernelError::ComputeBackend {
-                    backend: "cuda",
-                    message: error.to_string(),
-                })?;
+        let shards = trace.scan(self, scans).map_err(round_error)?;
         for shard in shards {
             folds.extend_from_slice(shard.as_chunks::<N>().0);
         }

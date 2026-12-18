@@ -10,6 +10,7 @@ on:
       - "crates/jolt-cuda-build/**"
       - "crates/jolt-kernels-cuda/**"
       - "crates/jolt-kernels/**"
+      - "crates/jolt-lookup-tables/**"
       - "crates/jolt-prover/**"
       - "crates/jolt-riscv/**"
       - "crates/jolt-witness/**"
@@ -17,11 +18,13 @@ on:
       - "crates/jolt-claims/**"
       - "crates/jolt-openings/**"
       - "crates/jolt-poly/**"
+      - "crates/jolt-sumcheck/**"
       - "crates/jolt-program/**"
       - "crates/jolt-verifier/**"
       - "crates/jolt-algebra/**"
       - "crates/jolt-field/**"
       - "crates/jolt-utils/**"
+      - "common/**"
       - "crates/jolt-metal/tests/support/edges.rs"
       - "crates/jolt-metal/tests/support/fp128.rs"
       - "Cargo.toml"
@@ -97,7 +100,9 @@ jobs:
           cat /tmp/nvcc.log
           grep -Eq 'error: .*"empty".*linkage' /tmp/nvcc.log
       - name: Run host-only tests
-        run: cargo nextest run --locked -p jolt-cuda-build -p jolt-cuda -p jolt-kernels-cuda --features gpu-tests,cuda -E 'not test(/(^|::)gpu::/)' --cargo-quiet
+        run: |
+          cargo nextest run --locked -p jolt-cuda-build -p jolt-cuda -p jolt-kernels-cuda --features gpu-tests,cuda -E 'not test(/(^|::)gpu::/)' --cargo-quiet
+          cargo nextest run --locked -p jolt-kernels-cuda --features cuda,akita -E 'not test(/(^|::)gpu::/)' --cargo-quiet
       - name: Probe reports no device
         run: |
           set +e

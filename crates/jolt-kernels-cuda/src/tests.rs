@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use jolt_claims::protocols::jolt::geometry::dimensions::TraceDimensions;
-use jolt_claims::protocols::jolt::JoltOneHotConfig;
+use jolt_claims::protocols::jolt::{JoltOneHotConfig, ReadWriteDimensions};
 use jolt_cuda::AbiType;
 use jolt_field::Ring;
 use jolt_kernels::ProverInputs;
@@ -12,6 +12,9 @@ use jolt_program::preprocess::{BytecodePreprocessing, JoltProgramPreprocessing};
 use jolt_riscv::{
     JoltInstructionKind as Kind, JoltInstructionRow, JoltTraceRow, NormalizedOperands, RamRead,
     RamWrite, RegisterRead, RegisterState, RegisterWrite, RV64IMAC_JOLT,
+};
+use jolt_verifier::stages::stage2::ram_read_write_checking::{
+    RamReadWriteChallenges, RamReadWriteChecking,
 };
 use jolt_verifier::stages::stage3::instruction_input::{
     InstructionInput, InstructionInputChallenges,
@@ -23,7 +26,9 @@ use jolt_witness::{JoltVmWitnessConfig, JoltVmWitnessInputs, RowSource, TraceBac
 
 use crate::rounds::RoundScratch;
 use crate::slot::{Decline, DeviceKernel, PlanContext};
-use crate::{CudaBackend, CudaConfig, CudaError, Input, Registers, Scalar};
+use crate::{CudaBackend, CudaConfig, CudaError, Input, RamRw, Registers, Scalar};
+
+const RAM_K: usize = 64;
 
 fn fixture(log_t: usize, physical: usize) -> TraceBackend {
     fixture_with_addresses(log_t, physical, |i| 0x1000 + (i as u64 / 3) * 8)
@@ -34,7 +39,7 @@ fn fixture_with_addresses(
     physical: usize,
     address: impl Fn(usize) -> u64,
 ) -> TraceBackend {
-    fixture_with_ram(log_t, physical, 64, address)
+    fixture_with_ram(log_t, physical, RAM_K, address)
 }
 
 fn fixture_with_ram(
@@ -135,15 +140,6 @@ fn fixture_with_ram(
     trace_backend_with_ram(log_t, rows, bytecode, ram_k)
 }
 
-#[cfg(feature = "cuda")]
-fn trace_backend(
-    log_t: usize,
-    rows: Vec<JoltTraceRow>,
-    bytecode: BytecodePreprocessing,
-) -> TraceBackend {
-    trace_backend_with_ram(log_t, rows, bytecode, 64)
-}
-
 fn trace_backend_with_ram(
     log_t: usize,
     rows: Vec<JoltTraceRow>,
@@ -233,6 +229,40 @@ fn registers_decline_shards_below_the_minimum() {
 }
 
 #[test]
+fn ram_read_write_declines_address_first_binding() {
+    let log_t = 10;
+    let log_k = 6;
+    let witness = fixture(log_t, 1000);
+    let zero = Scalar::from_u64(0);
+    let challenges = RamReadWriteChallenges { gamma: zero };
+    let plan = |phase1_num_rounds| {
+        let relation = RamReadWriteChecking::new(
+            ReadWriteDimensions::new(log_t, log_k, phase1_num_rounds, log_k),
+            log_k,
+            vec![zero; log_t],
+            Vec::new(),
+        );
+        RamRw.plan(
+            PlanContext {
+                workers: 1,
+                rows: witness.random_access().unwrap(),
+                ram_counts: None,
+                lookup: false,
+                hot: false,
+            },
+            &ProverInputs {
+                relation: &relation,
+                claims: &Default::default(),
+                challenges: &challenges,
+                points: &Default::default(),
+            },
+        )
+    };
+    assert!(plan(log_t).is_ok());
+    assert!(matches!(plan(0), Err(Decline::UnsupportedShape(_))));
+}
+
+#[test]
 fn input_plan_covers_shift_fold_before_gather() {
     let log_t = 16;
     let zero = Scalar::from_u64(0);
@@ -313,12 +343,22 @@ mod gpu {
     use jolt_verifier::stages::stage3::instruction_input::InstructionInputInputClaims;
     use jolt_witness::JoltWitnessOracle;
     use std::fmt::Debug;
+    use std::sync::atomic::Ordering;
 
     use super::*;
     use crate::registers::CudaRegistersScanner;
     use crate::resident::ResidentTrace;
+    use crate::rounds::DENSE_ROW_CAP;
     use crate::shift::CudaShiftScanner;
     use crate::{Instruction, Policy};
+
+    fn trace_backend(
+        log_t: usize,
+        rows: Vec<JoltTraceRow>,
+        bytecode: BytecodePreprocessing,
+    ) -> TraceBackend {
+        trace_backend_with_ram(log_t, rows, bytecode, RAM_K)
+    }
 
     #[test]
     fn prefix_tables_match_cpu_across_shards() {
@@ -399,6 +439,10 @@ mod gpu {
         Scalar::from_u64(291 + round as u64)
     }
 
+    fn cap_dense_rows(rows: usize) {
+        DENSE_ROW_CAP.store(rows, Ordering::Relaxed);
+    }
+
     fn check_rounds<R: ConcreteSumcheck<Scalar>>(
         actual: &mut dyn SumcheckKernel<Scalar, Relation = R>,
         expected: &mut dyn SumcheckKernel<Scalar, Relation = R>,
@@ -412,7 +456,8 @@ mod gpu {
         for round in 0..expected.num_rounds() {
             let mut poly = expected.prove_round(bind, round, claim).unwrap();
             let mut got = actual.prove_round(bind, round, claim).unwrap();
-            // Inactive RAM rounds may omit the reference's trailing zero coefficients.
+            // The reference samples every round at the relation degree; RAM's address
+            // rounds are quadratics and `RamAddressKernel`'s inactive rounds are constants.
             poly.trim_trailing_zeros();
             got.trim_trailing_zeros();
             assert_eq!(got, poly, "round {round}");
@@ -557,7 +602,19 @@ mod gpu {
 
     #[test]
     fn instruction_input_binds_and_gather_match_reference() {
-        let log_t = 12;
+        // The second shard binds 11 physical pairs into six.
+        check_input(12, 2089);
+    }
+
+    #[test]
+    fn instruction_input_tables_deferred_to_width_64_match_reference() {
+        // 512-row tables store at prefix width 64 for 2^15 cycles per
+        // worker, then take one dense bind on the device.
+        cap_dense_rows(512);
+        check_input(16, (1 << 15) + 9013);
+    }
+
+    fn check_input(log_t: usize, live: usize) {
         let rows = [
             instruction_row(Kind::LD, 0, 0),
             instruction_row(Kind::AUIPC, 0, -4096),
@@ -567,11 +624,11 @@ mod gpu {
         ]
         .into_iter()
         .cycle()
-        .take(2089)
+        .take(live)
         .collect();
         let witness = trace_backend(log_t, rows, BytecodePreprocessing::default());
-        // The second shard binds 11 physical pairs into six. The three
-        // low zeros require q(1) from the native, first and dense scans.
+        // The three low zeros require q(1) from the native, first and
+        // dense scans.
         let tau: Vec<_> = (0..log_t)
             .rev()
             .map(|i| Scalar::from_u64(if i < 3 { 0 } else { i as u64 * 7 }))

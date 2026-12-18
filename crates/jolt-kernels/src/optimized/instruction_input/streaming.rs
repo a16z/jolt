@@ -1,18 +1,20 @@
 //! Streaming instruction input virtualization: the eager kernel's rounds
-//! after a crossover, preceded by rounds that read the witness's resident
-//! rows in task-partitioned passes instead of materializing the eager
-//! kernel's first-bind state at `T/2` (five operand tables and the packed
-//! flag words). Round 0 evaluates native integer row pairs. Round `j ≥ 1`
+//! after a crossover, preceded by rounds an [`InstructionInputScanner`]
+//! serves without materializing the eager kernel's first-bind state at
+//! `T/2` (five operand tables and the packed flag words). The scanner picks
+//! the crossover round, whose scan also returns the tables the eager kernel
+//! binds from there.
+//!
+//! The CPU scanner reads the witness's resident rows in task-partitioned
+//! passes. Round 0 evaluates native integer row pairs. Round `j ≥ 1`
 //! contracts each column over the low and high halves of its
 //! `2^(j+1)`-cycle pairs with `eq(r_1..r_j, ·)` (LowToHigh binding gives
 //! `f^(j)(y) = Σ_b eq(r, b)·f(2^j·y + b)`). The first round whose tables fit
-//! the kernel's [`DenseCap`] fills them in the pass that yields its message,
-//! and the eager kernel binds them from there.
-//!
-//! The passes and the tables stop at the rows' constant suffix, as the eager
-//! kernel's do: a pass visits the pairs of the split-eq groups that hold a
-//! cycle before the suffix and weighs the later pairs once, and the eager
-//! kernel reads the suffix as its tail.
+//! the scanner's [`DenseCap`] fills them in the pass that yields its
+//! message. The CPU scanner's passes and tables stop at the rows' constant
+//! suffix, as the eager kernel's do: a pass visits the pairs of the split-eq
+//! groups that hold a cycle before the suffix and weighs the later pairs
+//! once, and the eager kernel reads the suffix as its tail.
 
 use jolt_claims::protocols::jolt::relations::instruction::InstructionInputOutputClaims;
 use jolt_field::JoltField;
@@ -104,14 +106,20 @@ impl<F: JoltField> PrepareKernel<F, InstructionInput<F>> for StreamingInstructio
 
 #[doc(hidden)]
 pub trait InstructionInputScanner<F: JoltField>: Send + MaybeAllocative + 'static {
-    /// Return the constant and leading coefficients of the weighted quadratic.
-    /// Its value at one is required only when the linear equality factor
-    /// vanishes there. At crossover also return the current columns.
+    /// Return the constant and leading coefficients of the weighted quadratic,
+    /// and its value at one when `need_one` is set. At crossover also return
+    /// the current columns.
+    ///
+    /// The scanner picks the crossover. The kernel calls `scan` once per
+    /// round, in round order, and not again once it has returned columns.
+    /// `challenges` holds every bound challenge, so a scanner that keeps
+    /// bound tables between calls needs only the last.
     fn scan(
         &self,
         challenges: &[F],
         gamma: F,
         gruen: &GruenSplitEqPolynomial<F>,
+        need_one: bool,
     ) -> Result<InstructionInputScan<F>, SumcheckKernelError<F>>;
 }
 
@@ -123,8 +131,12 @@ pub struct InstructionInputScan<F> {
 
 #[doc(hidden)]
 pub struct InstructionInputTables<F> {
-    /// Interleaved flag and operand columns in output claim order.
+    /// Interleaved flag and operand columns in output claim order:
+    /// equal-length prefixes, in cycle order, of the current round's
+    /// `2·|e_in|·|e_out|` entries. The kernel rejects longer or unequal
+    /// columns.
     pub columns: [Vec<F>; NUM_TABLES],
+    /// The value of every entry past the prefix.
     pub tail: [F; NUM_TABLES],
 }
 
@@ -288,6 +300,7 @@ impl<F: JoltField> InstructionInputScanner<F> for CpuInputScanner<F> {
         challenges: &[F],
         gamma: F,
         gruen: &GruenSplitEqPolynomial<F>,
+        _need_one: bool,
     ) -> Result<InstructionInputScan<F>, SumcheckKernelError<F>> {
         let mut columns =
             (challenges.len() == self.dense_round).then(|| core::array::from_fn(|_| Vec::new()));
@@ -385,6 +398,10 @@ impl<F: JoltField, S: InstructionInputScanner<F>> StreamingInstructionInputKerne
             Phase::Dense(kernel) => return Ok(kernel.message(round, previous_claim)?),
             Phase::Streamed(streamed) => streamed,
         };
+        let gruen = streamed
+            .gruen
+            .round()
+            .ok_or_else(|| eq_round_error(round))?;
         let InstructionInputScan {
             terms: q_terms,
             dense,
@@ -392,12 +409,10 @@ impl<F: JoltField, S: InstructionInputScanner<F>> StreamingInstructionInputKerne
             streamed.challenges.as_slice(),
             streamed.gamma,
             &streamed.gruen,
+            gruen.linear_evals().1.is_zero(),
         )?;
-        let poly = streamed
-            .gruen
-            .round()
-            .ok_or_else(|| eq_round_error(round))?
-            .checked_cubic(q_terms[0], q_terms[1], previous_claim, round, || q_terms[2])?;
+        let poly =
+            gruen.checked_cubic(q_terms[0], q_terms[1], previous_claim, round, || q_terms[2])?;
         if let Some(InstructionInputTables { columns, tail }) = dense {
             let prefix_len = columns[0].len();
             let rows = 2 * streamed.gruen.e_in_current_len() * streamed.gruen.e_out_current_len();

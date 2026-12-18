@@ -14,16 +14,16 @@ use jolt_poly::{GruenSplitEqPolynomial, TensorEqTable};
 use jolt_verifier::stages::stage5::InstructionReadRaf;
 use jolt_witness::JoltWitnessPlane;
 
-use crate::abi::{ReadRafKernels, READ_RAF_RUN};
+use crate::abi::{ReadRafKernels, READ_RAF_RUN, READ_RAF_SLOTS};
 use crate::hot::HotSource;
 use crate::lookup::Lookup;
 use crate::prefix::dimension;
 use crate::resident::{ResidentTrace, Runtime};
 use crate::rounds::{
-    dense_rows, download, reduction_chunks, round_error, upload, BindPrefix, Buffer, RoundPlan,
-    RoundScratch, HOST_PAIRS, REDUCE_THREADS, THREADS,
+    dense_rows, download, reduction_chunks, upload, BindPrefix, Buffer, RoundPlan, RoundScratch,
+    BUCKET_SLOTS, HOST_PAIRS, REDUCE_THREADS, THREADS,
 };
-use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 type Relation = InstructionReadRaf<Scalar>;
@@ -34,7 +34,9 @@ const FIELD: usize = size_of::<Device>();
 const RAF: usize = 6;
 const DIGITS: usize = 16;
 const CHUNK: usize = READ_RAF_CHUNK;
-const _: () = assert!(CHUNK == 256 && Table::COUNT < 64 && THREADS == 128);
+// read_raf.cu spells the digit and chunk sizes as literals.
+const _: () = assert!(CHUNK == 256 && DIGITS == 16 && Table::COUNT < 64 && THREADS == 128);
+const _: () = assert!(16 + 8 * READ_RAF_SLOTS <= 64);
 
 const WINDOW: usize = 1 << 23;
 const BUCKETS: usize = CHUNK + DIGITS;
@@ -52,6 +54,79 @@ fn table_len(columns: usize) -> usize {
 
 fn dense_limit(columns: usize) -> usize {
     dense_rows(columns, 4 << 30)
+}
+
+/// Whether the suffix is unchanged for every remaining width >= 8, so a row
+/// may wait behind its leading zero bytes.
+fn width_invariant(op: Suffixes) -> bool {
+    match op {
+        Suffixes::DivByZero
+        | Suffixes::RightShift
+        | Suffixes::RightShiftHelper
+        | Suffixes::SignExtension
+        | Suffixes::LeftShift
+        | Suffixes::SignExtensionUpperHalf
+        | Suffixes::SignExtensionRightOperand
+        | Suffixes::RightShiftW
+        | Suffixes::RightShiftWHelper
+        | Suffixes::LeftShiftWHelper
+        | Suffixes::LeftShiftW
+        | Suffixes::SignExtensionW
+        | Suffixes::XorRotL1Pairs
+        | Suffixes::TopYBit => false,
+        Suffixes::One
+        | Suffixes::And
+        | Suffixes::AndNot
+        | Suffixes::Xor
+        | Suffixes::Or
+        | Suffixes::RightOperand
+        | Suffixes::RightOperandW
+        | Suffixes::UpperWord
+        | Suffixes::LowerWord
+        | Suffixes::LowerHalfWord
+        | Suffixes::LessThan
+        | Suffixes::GreaterThan
+        | Suffixes::Eq
+        | Suffixes::LeftOperandIsZero
+        | Suffixes::RightOperandIsZero
+        | Suffixes::Lsb
+        | Suffixes::Pow2
+        | Suffixes::Pow2W
+        | Suffixes::Rev8W
+        | Suffixes::RightShiftPadding
+        | Suffixes::OverflowBitsZero
+        | Suffixes::XorRot16
+        | Suffixes::XorRot24
+        | Suffixes::XorRot32
+        | Suffixes::XorRot63
+        | Suffixes::XorRotW16
+        | Suffixes::XorRotW12
+        | Suffixes::XorRotW8
+        | Suffixes::XorRotW7
+        | Suffixes::Pow2OffsetW
+        | Suffixes::Pext
+        | Suffixes::PextHelper
+        | Suffixes::WindowSign
+        | Suffixes::WindowSignPow2
+        | Suffixes::XorRotW22
+        | Suffixes::XorRotW19
+        | Suffixes::XorRotW6
+        | Suffixes::X31Y0
+        | Suffixes::Pow2OffsetB
+        | Suffixes::Pow2OffsetH
+        | Suffixes::ShiftDataB
+        | Suffixes::ShiftDataH
+        | Suffixes::ShiftDataW
+        | Suffixes::OffsetScaleB
+        | Suffixes::OffsetScaleH
+        | Suffixes::OffsetScaleW
+        | Suffixes::BottomXBit
+        | Suffixes::AddressOffsetB
+        | Suffixes::AddressOffsetH
+        | Suffixes::AddressOffsetW
+        | Suffixes::XorRot2
+        | Suffixes::XorRot61 => true,
+    }
 }
 
 pub(crate) struct ReadRaf;
@@ -80,29 +155,8 @@ impl Layout {
             *compact = tables as u64;
             tables += 1;
             let ops = table.suffixes();
-            // A row may wait behind its leading zero bytes only if the
-            // suffixes are unchanged for every remaining width >= 8.
-            let code = table.index() + 1;
-            if !ops.iter().any(|op| {
-                matches!(
-                    op,
-                    Suffixes::DivByZero
-                        | Suffixes::RightShift
-                        | Suffixes::RightShiftHelper
-                        | Suffixes::SignExtension
-                        | Suffixes::LeftShift
-                        | Suffixes::SignExtensionUpperHalf
-                        | Suffixes::SignExtensionRightOperand
-                        | Suffixes::RightShiftW
-                        | Suffixes::RightShiftWHelper
-                        | Suffixes::LeftShiftWHelper
-                        | Suffixes::LeftShiftW
-                        | Suffixes::SignExtensionW
-                        | Suffixes::XorRotL1Pairs
-                        | Suffixes::TopYBit
-                )
-            }) {
-                reuse |= 1 << code;
+            if ops.iter().copied().all(width_invariant) {
+                reuse |= 1 << (table.index() + 1);
             }
             *word = ops.len() as u64 | ((lanes as u64) << 3);
             for (i, op) in ops.iter().enumerate() {
@@ -158,10 +212,7 @@ impl DeviceKernel<Relation> for ReadRaf {
             || cycles != 1usize << log
             || dims.instruction_address_bits() != 128
             || !DIGITS.is_multiple_of(virtuals)
-            || Table::iter().any(|t| {
-                let ops = t.suffixes();
-                ops.len() > 5 || ops.iter().any(|op| *op as u8 >= 66)
-            })
+            || Table::iter().any(|t| t.suffixes().len() > READ_RAF_SLOTS)
         {
             return Err(Decline::UnsupportedShape("instruction read-RAF geometry"));
         }
@@ -206,9 +257,6 @@ impl DeviceKernel<Relation> for ReadRaf {
         let scanner = CudaReadRaf {
             trace,
             columns: dims.num_virtual_ra_polys() + 1,
-            // checked_toom recovers q(0) from the claim unless the active
-            // equality coordinate is one. A zero prefix scalar needs neither endpoint.
-            needs_zero: point.contains(&Scalar::one()),
             layout,
         };
         scanner.prepare(inputs, live, present)
@@ -217,7 +265,6 @@ impl DeviceKernel<Relation> for ReadRaf {
 
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 struct CudaReadRaf {
-    needs_zero: bool,
     trace: Arc<ResidentTrace>,
     columns: usize,
     layout: Arc<Layout>,
@@ -239,12 +286,13 @@ pub(crate) enum ReadRafRequest {
         weights: Arc<[Scalar; CHUNK]>,
     },
     Cycle {
-        needs_zero: bool,
+        need_zero: bool,
         pairs: usize,
         tables: Arc<[Device]>,
         tail: Arc<[Scalar]>,
     },
     Bind {
+        need_zero: bool,
         pairs: usize,
         r: Scalar,
     },
@@ -329,6 +377,7 @@ impl ReadRafScanner<Scalar> for CudaReadRaf {
         &self,
         step: ReadRafCycle<'_, Scalar>,
         pairs: usize,
+        need_zero: bool,
     ) -> Result<ReadRafStep<Scalar>, SumcheckKernelError<Scalar>> {
         let workers = self.trace.workers();
         if !pairs.is_multiple_of(workers) || pairs < workers {
@@ -351,7 +400,7 @@ impl ReadRafScanner<Scalar> for CudaReadRaf {
                 let tail: Arc<[Scalar]> = tail.into();
                 (0..workers)
                     .map(|_| ReadRafRequest::Cycle {
-                        needs_zero: self.needs_zero,
+                        need_zero,
                         pairs: local,
                         tables: Arc::clone(&tables),
                         tail: Arc::clone(&tail),
@@ -359,7 +408,11 @@ impl ReadRafScanner<Scalar> for CudaReadRaf {
                     .collect()
             }
             ReadRafCycle::Bind(r) => (0..workers)
-                .map(|_| ReadRafRequest::Bind { pairs: local, r })
+                .map(|_| ReadRafRequest::Bind {
+                    need_zero,
+                    pairs: local,
+                    r,
+                })
                 .collect(),
         };
         if local > HOST_PAIRS {
@@ -422,7 +475,7 @@ impl Bins {
     fn new(stream: Stream<'_>, count: usize, counters: usize) -> Result<Self, CudaError> {
         Ok(Self {
             hist: DeviceBuffer::alloc(stream, counters)?,
-            sums: DeviceBuffer::alloc(stream, count * (FIELD / 4))?,
+            sums: DeviceBuffer::alloc(stream, count * BUCKET_SLOTS)?,
             out: Buffer::alloc(stream, count)?,
         })
     }
@@ -656,10 +709,10 @@ impl Address {
             // The last RAF lane tests the upper suffix for all ones. For
             // waiting rows this first holds when that suffix is empty.
             if CANONICAL_INSTRUCTION_ADDRESS {
-                let [_, _, _, identity, _, top, ..] = waiting else {
+                let [_, _, _, shift_full, _, upper_all_ones, ..] = waiting else {
                     return Err(invalid());
                 };
-                for (v, &mass) in top.iter_mut().zip(identity.iter()).skip(7) {
+                for (v, &mass) in upper_all_ones.iter_mut().zip(shift_full.iter()).skip(7) {
                     *v = mass;
                 }
             }
@@ -680,7 +733,6 @@ impl Address {
 }
 
 struct Cycle {
-    needs_zero: bool,
     columns: usize,
     live: usize,
     prefix: Option<BindPrefix>,
@@ -703,6 +755,7 @@ impl Cycle {
         lookup: &Lookup,
         pairs: usize,
         bind: Option<Scalar>,
+        need_zero: bool,
     ) -> Result<Vec<Scalar>, CudaError> {
         let level = self.scratch.next(pairs, bind.is_some())?;
         let previous = self.live;
@@ -723,11 +776,8 @@ impl Cycle {
             (None, Some(_)) => 2,
             (_, None) => 1,
         };
-        let compact = cfg!(feature = "akita")
-            && self.columns == 9
-            && !dense
-            && width <= 4
-            && !self.needs_zero;
+        let compact =
+            cfg!(feature = "akita") && self.columns == 9 && !dense && width <= 4 && !need_zero;
         let store = bind.is_some() && live <= dense_limit(self.columns);
         let blocks = dimension(live.div_ceil(2))?.div_ceil(THREADS).max(1);
         // SAFETY: spare holds either width prefix weights or the previous
@@ -866,7 +916,7 @@ impl ReadRafWorker {
                 scan.scan(kernels, stream, lookup)
             }
             ReadRafRequest::Cycle {
-                needs_zero,
+                need_zero,
                 pairs,
                 tables,
                 tail,
@@ -892,7 +942,6 @@ impl ReadRafWorker {
                     }
                 }
                 let mut cycle = Cycle {
-                    needs_zero,
                     live: lookup.len(),
                     columns: scan.columns,
                     prefix: Some(BindPrefix::default()),
@@ -902,15 +951,19 @@ impl ReadRafWorker {
                     spare: scan.spare,
                     scratch: scan.scratch,
                 };
-                let values = cycle.sample(kernels, stream, lookup, pairs, None)?;
+                let values = cycle.sample(kernels, stream, lookup, pairs, None, need_zero)?;
                 let _ = self.states.insert(id, State::Cycle(cycle));
                 Ok(values)
             }
-            ReadRafRequest::Bind { pairs, r } => {
+            ReadRafRequest::Bind {
+                need_zero,
+                pairs,
+                r,
+            } => {
                 let Some(State::Cycle(cycle)) = self.states.get_mut(&id) else {
                     return Err(invalid());
                 };
-                let values = cycle.sample(kernels, stream, lookup, pairs, Some(r))?;
+                let values = cycle.sample(kernels, stream, lookup, pairs, Some(r), need_zero)?;
                 if pairs <= HOST_PAIRS {
                     self.release(id);
                 }

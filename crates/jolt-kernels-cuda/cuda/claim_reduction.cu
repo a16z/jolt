@@ -1,6 +1,7 @@
 #include "claim_reduction.cuh"
 #include "jolt/instruction.cuh"
 #include "jolt/ram.cuh"
+#include "jolt/rounds.cuh"
 
 namespace {
 using jolt::Columns;
@@ -76,10 +77,16 @@ template <class F>
 struct IncrementSums {
     jolt::SmallScalarAccumulator<F> ram{}, rd{};
 
-    __device__ void add(const jolt::TraceRow &row, F weight, F) {
-        if (row.store()) add_delta(ram, weight, row.ram_read_value(), row.ram_write_value());
+    __device__ void add_weighted(const jolt::TraceRow &row, const F &ram_weight,
+                                 const F &rd_weight) {
+        if (row.store())
+            add_delta(ram, ram_weight, row.ram_read_value(), row.ram_write_value());
         if (row.rd_index() != UINT32_MAX)
-            add_delta(rd, weight, row.rd_pre_value(), row.rd_write_value());
+            add_delta(rd, rd_weight, row.rd_pre_value(), row.rd_write_value());
+    }
+
+    __device__ void add(const jolt::TraceRow &row, F weight, F) {
+        add_weighted(row, weight, weight);
     }
 
     __device__ Columns<F, 2> reduce(F) const {
@@ -96,44 +103,27 @@ __device__ void increment_q(jolt::TraceRows rows, uint64_t live, const F *eq,
     const unsigned tile = index >> log_width;
     const unsigned low = index & (width - 1);
     const unsigned height = tiles * tile_rows;
-    jolt::SmallScalarAccumulator<F> sums[4]{};
+    IncrementSums<F> read_write, val;
     for (unsigned i = 0; i < tile_rows; ++i) {
         const uint64_t high = tile * tile_rows + i;
         const uint64_t t = high * width + low;
         if (t >= live) break;
         const auto &row = rows[t];
-        if (row.store()) {
-            const auto before = row.ram_read_value(), after = row.ram_write_value();
-            add_delta(sums[0], eq[high], before, after);
-            add_delta(sums[1], eq[high + height], before, after);
-        }
-        if (row.rd_index() != UINT32_MAX) {
-            const auto before = row.rd_pre_value(), after = row.rd_write_value();
-            add_delta(sums[2], eq[high + 2ull * height], before, after);
-            add_delta(sums[3], eq[high + 3ull * height], before, after);
-        }
+        read_write.add_weighted(row, eq[high], eq[high + 2ull * height]);
+        val.add_weighted(row, eq[high + height], eq[high + 3ull * height]);
     }
-#pragma unroll
-    for (unsigned k = 0; k < 4; ++k)
-        partials[(4ull * tile + k) * width + low] = sums[k].reduce();
+    F *dest = partials + 4ull * tile * width + low;
+    dest[0] = read_write.ram.reduce();
+    dest[width] = val.ram.reduce();
+    dest[2ull * width] = read_write.rd.reduce();
+    dest[3ull * width] = val.rd.reduce();
 }
-
-template<class F>
-struct AddressEq {
-    const F *eq;
-    unsigned log_width;
-
-    __device__ F operator()(uint32_t word) const {
-        const unsigned width = 1u << log_width;
-        return eq[word & (width-1)] * eq[width + (word >> log_width)];
-    }
-};
 
 // A tile is a contiguous strip of high indices. Each low-index thread
 // reuses its address weight in all three cycle projections.
 template<bool Cached, class F>
 __device__ void ram_q(jolt::TraceRows rows, uint64_t live, uint64_t lowest, unsigned words,
-                      AddressEq<F> address, unsigned log_width, unsigned tiles,
+                      jolt::RoundEq<F> address, unsigned log_width, unsigned tiles,
                       unsigned tile_rows, uint32_t *mapped, F *partials) {
     const uint64_t index = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const unsigned width = 1u << log_width;
@@ -141,7 +131,7 @@ __device__ void ram_q(jolt::TraceRows rows, uint64_t live, uint64_t lowest, unsi
     const unsigned tile = index >> log_width;
     const unsigned low = index & (width-1);
     const unsigned first = tile * tile_rows;
-    const F *suffix = address.eq + (1u << address.log_width) + (words >> address.log_width);
+    const F *suffix = address.outer + (words >> address.log_width);
     jolt::Accumulator<F> sums[3]{};
     bool invalid = false;
     for (unsigned i = 0; i < tile_rows; ++i) {
@@ -170,7 +160,7 @@ __device__ void ram_q(jolt::TraceRows rows, uint64_t live, uint64_t lowest, unsi
 }
 
 template<class F>
-__device__ void ram_fold(const uint32_t *mapped, uint64_t live, AddressEq<F> address,
+__device__ void ram_fold(const uint32_t *mapped, uint64_t live, jolt::RoundEq<F> address,
                          const F *prefix, unsigned width, F *out) {
     const uint64_t base = uint64_t(blockIdx.x) * width;
     jolt::Accumulator<F> sum{};
@@ -230,7 +220,7 @@ __device__ void ram_fold(const uint32_t *mapped, uint64_t live, AddressEq<F> add
         uint64_t live, uint64_t lowest, uint32_t words,                                  \
         uint32_t log_addr, const F *eq, uint32_t log_width, uint32_t tiles,              \
         uint32_t tile_rows, uint32_t cached, uint32_t *mapped, F *partials) {            \
-        const AddressEq<F> address{eq, log_addr};                                        \
+        const jolt::RoundEq<F> address{eq, eq + (1u << log_addr), log_addr};             \
         if (cached) ram_q<true>({slots, ids, tails}, live, lowest, words, address,       \
                                 log_width, tiles, tile_rows, mapped, partials);          \
         else ram_q<false>({slots, ids, tails}, live, lowest, words, address, log_width,  \
@@ -239,7 +229,8 @@ __device__ void ram_fold(const uint32_t *mapped, uint64_t live, AddressEq<F> add
     extern "C" __global__ void ram_ra_fold__##suffix(                                    \
         const uint32_t *mapped, uint64_t live, const F *eq, uint32_t log_addr,           \
         const F *prefix, uint32_t width, F *out) {                                       \
-        ram_fold(mapped, live, AddressEq<F>{eq, log_addr}, prefix, width, out);          \
+        const jolt::RoundEq<F> address{eq, eq + (1u << log_addr), log_addr};             \
+        ram_fold(mapped, live, address, prefix, width, out);                             \
     }
 
 CLAIM_REDUCTION(jolt::Bn254Fr, bn254_fr)

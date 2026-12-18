@@ -1,3 +1,8 @@
+#![expect(
+    clippy::indexing_slicing,
+    reason = "fixture indices are in the 128-register domain"
+)]
+
 use std::any::type_name;
 
 use jolt_claims::protocols::jolt::geometry::dimensions::{TraceDimensions, REGISTER_ADDRESS_BITS};
@@ -21,15 +26,11 @@ use jolt_verifier::stages::stage5::registers_val_evaluation::{
 };
 use jolt_witness::{JoltWitnessOracle, TraceBackend};
 
-use super::{check_rounds, trace_backend};
+use super::{cap_dense_rows, check_rounds, trace_backend};
 use crate::reg_rw::{CudaRegisterScanner, RegRw};
 use crate::value::RegVal;
 use crate::{CudaBackend, CudaConfig, Policy, Scalar};
 
-#[expect(
-    clippy::indexing_slicing,
-    reason = "fixture indices are in the 128-register domain"
-)]
 fn register_rows(len: usize) -> Vec<JoltTraceRow> {
     let mut state = [0; 128];
     (0..len)
@@ -124,9 +125,14 @@ fn register_window_binds_and_operand_openings_match_reference() {
             log_t,
             REGISTER_ADDRESS_BITS,
         ));
+        // A zero coordinate makes the host request q(1). At 2^12 cycles,
+        // rounds 0, 2, 6 and 10 reach the mask, prefix, window and sample scans.
         let point: Vec<_> = (0..log_t)
             .rev()
-            .map(|i| Scalar::from_u64(i as u64 * 71))
+            .map(|i| match i {
+                2 | 6 | 10 => Scalar::from_u64(0),
+                _ => Scalar::from_u64(i as u64 * 71),
+            })
             .collect();
         let evaluate = |id| {
             let table =
@@ -205,6 +211,22 @@ fn register_value_reads_rows_without_a_device_handoff() {
     .unwrap();
     let log_t = 10;
     let witness = trace_backend(log_t, register_rows(307), Default::default());
+    check_register_value(&backend, &mut ProofSession::default(), &witness, log_t);
+}
+
+#[test]
+fn register_value_tables_deferred_to_width_64_match_reference() {
+    // The first worker's 2^14 cycles store 256-row tables at prefix width 64.
+    cap_dense_rows(256);
+    let backend = CudaBackend::new(CudaConfig {
+        devices: vec![0, 0],
+        policy: Policy::Strict,
+        debug_poison: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let log_t = 15;
+    let witness = trace_backend(log_t, register_rows((1 << 14) + 4093), Default::default());
     check_register_value(&backend, &mut ProofSession::default(), &witness, log_t);
 }
 

@@ -17,7 +17,7 @@ use rows::Staging;
 
 use crate::abi::{ClaimReductionKernels, InitialKernels, RafKernels, ShiftKernels};
 use crate::booleanity::{BooleanityRequest, BooleanityWorker};
-use crate::bytecode::{BytecodeRequest, BytecodeWorker};
+use crate::bytecode::{AddressRequest, BytecodeWorker};
 use crate::bytecode_cycle::CycleRequest;
 use crate::claim_reduction::{Reduction, Scan};
 use crate::hot::{Domain, HotWorker};
@@ -25,7 +25,7 @@ use crate::inc::IncRequest;
 use crate::initial::InitialRequest;
 use crate::input::{InputRequest, InputWorker};
 use crate::lookup::LookupWorker;
-use crate::one_hot::{self, Kernels as OneHot};
+use crate::one_hot::Kernels as OneHot;
 use crate::output::{OutputRequest, OutputWorker};
 use crate::precommitted::{PrecommittedRequest, PrecommittedWorker};
 use crate::ra::{VirtualRequest, VirtualRows, VirtualWorker};
@@ -86,7 +86,7 @@ impl ServiceFactory for Factory {
             hot: HotWorker::default(),
             booleanity: BooleanityWorker::load(context)?,
             lookup: LookupWorker::load(context)?,
-            one_hot: one_hot::load(context)?,
+            one_hot: OneHot::load(context)?,
             read_raf: ReadRafWorker::load(context)?,
             virtualization: VirtualWorker::load(context)?,
             reg_rw: RegWorker::load(context)?,
@@ -144,7 +144,7 @@ enum Request {
     ReadRaf(ReadRafRequest),
     InstructionRa(VirtualRequest),
     RamVirtual(VirtualRequest),
-    Bytecode(BytecodeRequest),
+    BytecodeAddress(AddressRequest),
     BytecodeCycle(CycleRequest),
     Reg(RegRequest),
     Ram(RamRequest),
@@ -257,7 +257,7 @@ impl GangService for Worker {
                 &self.one_hot,
                 request,
             )?,
-            Request::Bytecode(request) => self.bytecode.handle(
+            Request::BytecodeAddress(request) => self.bytecode.address(
                 context,
                 id,
                 Self::rows(&self.traces, id)?,
@@ -571,11 +571,11 @@ impl ResidentTrace {
         self.wave(requests.map(Request::BytecodeCycle))
     }
 
-    pub fn bytecode(
+    pub fn bytecode_address(
         &self,
-        requests: impl Iterator<Item = BytecodeRequest>,
+        requests: impl Iterator<Item = AddressRequest>,
     ) -> Result<Vec<Vec<Scalar>>, CudaError> {
-        self.wave(requests.map(Request::Bytecode))
+        self.wave(requests.map(Request::BytecodeAddress))
     }
 
     pub fn instruction_ra(

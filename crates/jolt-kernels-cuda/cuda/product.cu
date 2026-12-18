@@ -3,8 +3,6 @@
 #include "jolt/rounds.cuh"
 
 namespace product {
-using jolt::TraceRow;
-
 __device__ bool successor(jolt::TraceRows rows, uint64_t live, bool next_noop, uint64_t t) {
     if (t + 1 < live) return rows[t + 1].is_noop();
     return t >= live || next_noop;
@@ -115,12 +113,11 @@ __device__ void fold(jolt::TraceRows rows, uint64_t live, bool next_noop,
         }
         const auto &row = rows[t];
         sums.add(row, w, radix);
-        const unsigned circuit = row.read<uint32_t, TraceRow::meta>();
         if (row.is_noop()) flags.values[0] = flags.values[0] + w;
-        if (circuit & write_flag) flags.values[1] = flags.values[1] + w;
+        if (row.writes_lookup_output()) flags.values[1] = flags.values[1] + w;
         if (row.is_branch()) flags.values[2] = flags.values[2] + w;
         if (successor(rows, live, next_noop, t)) flags.values[3] = flags.values[3] + w;
-        if (circuit & virtual_flag) flags.values[4] = flags.values[4] + w;
+        if (row.is_virtual()) flags.values[4] = flags.values[4] + w;
     }
     const auto instruction = sums.reduce(radix);
     jolt::Columns<F, 10> columns;

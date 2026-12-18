@@ -146,6 +146,7 @@ struct TraceRow {
     __device__ bool is_noop() const { return pc() == 0; }
     __device__ bool is_virtual() const { return read<uint32_t, meta>() & 0x80u; }
     __device__ bool is_first_in_sequence() const { return read<uint32_t, meta>() & 0x1000u; }
+    __device__ bool writes_lookup_output() const { return read<uint32_t, meta>() & 0x40u; }
     __device__ bool is_branch() const {
         return tag() == Tag::BEQ || tag() == Tag::BGE || tag() == Tag::BGEU || tag() == Tag::BLT || tag() == Tag::BLTU || tag() == Tag::BNE;
     }

@@ -45,7 +45,8 @@ pub struct DeviceBuffer<T> {
 
 impl<T> DeviceBuffer<T> {
     /// Allocates room for `len` values, in order on `stream`. The buffer
-    /// belongs to `stream`'s lane.
+    /// belongs to `stream`'s lane. A buffer of zero bytes allocates nothing
+    /// and passes a null pointer to kernels.
     pub fn alloc(stream: Stream<'_>, len: usize) -> Result<Self, CudaError> {
         const OPERATION: &str = "DeviceBuffer::alloc";
         let bytes = byte_len::<T>(OPERATION, len)?;

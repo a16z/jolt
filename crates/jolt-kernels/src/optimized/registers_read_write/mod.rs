@@ -204,7 +204,8 @@ pub trait RegisterDestinations<F: JoltField>: Send + MaybeAllocative + 'static {
 #[doc(hidden)]
 pub trait RegisterScanner<F: JoltField>: Send + MaybeAllocative + 'static {
     /// Bind the last challenge and return q(0), its leading coefficient
-    /// and (for a singular hint) q(1), or hand over every remaining row.
+    /// and (for a singular hint) q(1), or hand over every remaining row in
+    /// cycle order.
     fn scan(
         &self,
         challenges: &[F],

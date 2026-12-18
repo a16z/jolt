@@ -13,12 +13,26 @@ use jolt_verifier::stages::relations::ConcreteSumcheck;
 use jolt_verifier::stages::stage5::InstructionReadRaf;
 use jolt_witness::JoltWitnessOracle;
 
-use super::{check_rounds, instruction_row, trace_backend};
+use super::{cap_dense_rows, check_rounds, instruction_row, trace_backend};
 use crate::{CudaBackend, CudaConfig, Policy, ReadRaf, Scalar};
 
 #[test]
 fn read_raf_matches_reference_across_partial_and_empty_shards() {
-    let log_t = 11;
+    check_read_raf(
+        11,
+        &[(4, 2021, 1), (8, 963, 0), (8, 1023, 1), (16, 1025, 1)],
+    );
+}
+
+#[test]
+fn read_raf_tables_deferred_to_width_64_match_reference() {
+    // 512-row tables store at prefix width 64 for 2^15 cycles per worker,
+    // then take one dense bind on the device.
+    cap_dense_rows(512);
+    check_read_raf(16, &[(8, (1 << 15) + 9731, 0)]);
+}
+
+fn check_read_raf(log_t: usize, cases: &[(usize, usize, u64)]) {
     let backend = CudaBackend::new(CudaConfig {
         devices: vec![0, 0],
         policy: Policy::Strict,
@@ -26,39 +40,39 @@ fn read_raf_matches_reference_across_partial_and_empty_shards() {
     })
     .unwrap();
     let slot = backend.slot(ReadRaf, Box::new(ReferenceBackend));
-    for (columns, live, last) in [(4, 2021, 1), (8, 963, 0), (8, 1023, 1), (16, 1025, 1)] {
-        let rows = [
-            Kind::ADD,
-            Kind::SUB,
-            Kind::AND,
-            Kind::XOR,
-            Kind::SLTU,
-            Kind::VirtualXORROTW7,
-            Kind::VirtualXORROT63,
-            Kind::VirtualROTRIW,
-            Kind::VirtualPext,
-            Kind::VirtualSRAI,
-            Kind::VirtualSRLIW,
-            Kind::NoOp,
-        ]
-        .into_iter()
-        .cycle()
-        .take(live)
-        .enumerate()
-        .map(|(i, kind)| {
-            // Keep complete warps in the five-factor case, then end a
-            // zero run just before an all-ones upper byte.
-            if i < 256 {
-                return instruction_row(Kind::VirtualPow2I, 0, (i % 64) as i128);
-            }
-            if i == 256 {
-                return instruction_row(Kind::MUL, 257, 0);
-            }
-            let right = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            // Virtual shifts and rotations take a thermometer mask.
-            instruction_row(kind, right, -1i128 << 4)
-        })
-        .collect();
+    for &(columns, live, last) in cases {
+        let rows = Kind::ALL
+            .iter()
+            .cycle()
+            .take(live)
+            .enumerate()
+            .map(|(i, &kind)| {
+                // Keep complete warps in the five-factor case, then end a
+                // zero run just before an all-ones upper byte.
+                if i < 256 {
+                    return instruction_row(Kind::VirtualPow2I, 0, (i % 64) as i128);
+                }
+                if i == 256 {
+                    return instruction_row(Kind::MUL, 257, 0);
+                }
+                let right = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                // The shift and rotation tables decompose only on thermometer masks, and the
+                // W shifts only on word-sized ones.
+                let mask = u64::MAX << (i % 64);
+                let word = u64::from(u32::MAX << (i % 32));
+                let (right, imm) = match kind {
+                    Kind::VirtualSRA | Kind::VirtualSRL => (mask, 0),
+                    Kind::VirtualSRAW | Kind::VirtualSRLW => (word, 0),
+                    Kind::VirtualSRAI
+                    | Kind::VirtualSRLI
+                    | Kind::VirtualROTRI
+                    | Kind::VirtualROTRIW => (right, i128::from(mask)),
+                    Kind::VirtualSRAIW | Kind::VirtualSRLIW => (right, i128::from(word)),
+                    _ => (right, (i % 64) as i128 - 32),
+                };
+                instruction_row(kind, right, imm)
+            })
+            .collect();
         let witness = trace_backend(log_t, rows, Default::default());
         let tau: Vec<_> = (0..log_t)
             .rev()

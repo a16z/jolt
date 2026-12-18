@@ -12,7 +12,6 @@ pub enum SpartanRound<F> {
     Endpoints {
         zero: F,
         infinity: F,
-        /// Only read when the equality factor at one vanishes.
         one: F,
     },
     /// Return the remaining [left, right] pairs in domain order and give

@@ -27,11 +27,13 @@ pub(crate) const INSTRUCTION_BYTES: usize = if cfg!(feature = "akita") {
 };
 pub(crate) const RAM_BYTES: usize = 1024 << 20;
 
-#[expect(unsafe_code, reason = "typed kernel module")]
-pub(crate) fn load(context: &Context) -> Result<Kernels, CudaError> {
-    const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/one_hot.fatbin"));
-    // SAFETY: one_hot.cu includes the generated declarations for both fields.
-    unsafe { Module::load(context, IMAGE) }
+impl Kernels {
+    #[expect(unsafe_code, reason = "typed kernel module")]
+    pub(crate) fn load(context: &Context) -> Result<Self, CudaError> {
+        const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/one_hot.fatbin"));
+        // SAFETY: one_hot.cu includes the generated declarations for both fields.
+        unsafe { Module::load(context, IMAGE) }
+    }
 }
 
 #[derive(Clone, Copy)]
