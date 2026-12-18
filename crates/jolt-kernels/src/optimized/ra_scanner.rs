@@ -13,12 +13,23 @@ pub enum RaStep<F> {
 }
 
 pub trait RaScanner<F: JoltField>: Send + Sync + MaybeAllocative + 'static {
+    /// Called once, before any `step`, with the committed chunks' equality
+    /// tables in committed order, each product group's batching weight folded
+    /// into its first table, the number of leading groups whose weight is
+    /// nonzero, and the kernel's unbound split eq. The kernel binds `eq` by
+    /// exactly the challenges it later passes to `step`, so a scanner may plan
+    /// every round's eq tables here.
     fn start(
         &self,
         tables: Vec<Vec<F>>,
         active_groups: usize,
         eq: &GruenSplitEqPolynomial<F>,
     ) -> Result<(), KernelError<F>>;
+    /// Called once per round, in round order: `bind` is the challenge that
+    /// closed the previous round, `None` only on the first call, and `pairs`
+    /// is the round's pair count over the whole cycle domain. After a
+    /// `Columns` result the kernel calls `step` no more, and it fails the
+    /// final bind of a scanner that never returned them.
     fn step(&self, bind: Option<F>, pairs: usize) -> Result<RaStep<F>, SumcheckKernelError<F>>;
 }
 

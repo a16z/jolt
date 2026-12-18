@@ -113,7 +113,9 @@ pub trait InstructionInputScanner<F: JoltField>: Send + MaybeAllocative + 'stati
     /// The scanner picks the crossover. The kernel calls `scan` once per
     /// round, in round order, and not again once it has returned columns.
     /// `challenges` holds every bound challenge, so a scanner that keeps
-    /// bound tables between calls needs only the last.
+    /// bound tables between calls needs only the last. `gruen` is the
+    /// kernel's split eq bound by exactly `challenges`, so a scanner may plan
+    /// every round's split-eq tables from the first call's `gruen`.
     fn scan(
         &self,
         challenges: &[F],

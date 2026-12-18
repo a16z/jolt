@@ -463,6 +463,14 @@ pub enum BooleanityCycleScan<F> {
 
 #[doc(hidden)]
 pub trait BooleanityCycleScanner<F: JoltField>: Send + MaybeAllocative + 'static {
+    /// The kernel calls `scan` once per round, in round order: `bind` is the
+    /// challenge that closed the previous round, `None` only on the first
+    /// call, and `pairs` is the round's pair count over the whole cycle
+    /// domain. The split eq that `with_scanner`'s `start` received is bound
+    /// by exactly those challenges, so a scanner may plan every round's eq
+    /// tables there. After a `Columns` result the kernel calls `scan` no
+    /// more, and it fails the final bind of a scanner that never returned
+    /// them.
     fn scan(
         &self,
         bind: Option<F>,
