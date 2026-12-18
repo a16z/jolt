@@ -275,6 +275,25 @@ pub(crate) struct EqShard {
     log_width: u32,
 }
 
+impl EqShard {
+    fn validate(&self, rows: usize) -> Result<(), CudaError> {
+        if self.log_width >= 32 {
+            return Err(CudaError::Contract {
+                operation: "instruction read-RAF equality width",
+                violation: Violation::LaunchDimension {
+                    len: 1usize.checked_shl(self.log_width).unwrap_or(usize::MAX),
+                },
+            });
+        }
+        let width = 1 << self.log_width;
+        let needed = width + rows.div_ceil(width);
+        if self.values.len() < needed {
+            return Err(size_error(self.values.len(), needed));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct CycleRound {
     need_zero: bool,
@@ -327,7 +346,7 @@ impl CudaReadRaf {
         let mut results = vec![Scalar::zero(); count];
         for reply in self.trace.read_raf(requests)? {
             if reply.len() != count {
-                return Err(invalid());
+                return Err(size_error(reply.len(), count));
             }
             for (sum, term) in results.iter_mut().zip(reply) {
                 *sum += term;
@@ -367,8 +386,11 @@ impl ReadRafScanner<Scalar> for CudaReadRaf {
         suffix_bits: usize,
         previous: &[Scalar],
     ) -> Result<ReadRafPhase<Scalar>, SumcheckKernelError<Scalar>> {
-        let weights: Arc<[Scalar; CHUNK]> =
-            Arc::new(previous.try_into().map_err(|_| round_error(invalid()))?);
+        let weights: Arc<[Scalar; CHUNK]> = Arc::new(
+            previous
+                .try_into()
+                .map_err(|_| round_error(size_error(previous.len(), CHUNK)))?,
+        );
         let requests = (0..self.trace.workers()).map(|_| ReadRafRequest::Phase {
             shift: suffix_bits,
             weights: Arc::clone(&weights),
@@ -386,7 +408,8 @@ impl ReadRafScanner<Scalar> for CudaReadRaf {
     ) -> Result<ReadRafStep<Scalar>, SumcheckKernelError<Scalar>> {
         let workers = self.trace.workers();
         if !pairs.is_multiple_of(workers) || pairs < workers {
-            return Err(round_error(invalid()));
+            let to = pairs.next_multiple_of(workers).max(workers);
+            return Err(round_error(size_error(pairs, to)));
         }
         let local = pairs / workers;
         let round = CycleRound {
@@ -433,7 +456,7 @@ impl ReadRafScanner<Scalar> for CudaReadRaf {
             .map_err(round_error)?
         {
             if shard.len() != 2 * local * count {
-                return Err(round_error(invalid()));
+                return Err(round_error(size_error(shard.len(), 2 * local * count)));
             }
             for row in shard.chunks_exact(count) {
                 for (col, x) in columns.iter_mut().zip(row) {
@@ -453,10 +476,17 @@ impl ReadRafScanner<Scalar> for CudaReadRaf {
     }
 }
 
-fn invalid() -> CudaError {
+fn missing() -> CudaError {
     CudaError::Contract {
         operation: "instruction read-RAF state",
         violation: Violation::MissingAllocation,
+    }
+}
+
+fn size_error(from: usize, to: usize) -> CudaError {
+    CudaError::Contract {
+        operation: "instruction read-RAF dimensions",
+        violation: Violation::LengthMismatch { from, to },
     }
 }
 
@@ -564,17 +594,17 @@ impl Address {
             pairs,
             plan,
         } = cycle;
-        if !(2..=DIGITS + 1).contains(&columns)
-            || !DIGITS.is_multiple_of(columns - 1)
-            || live > pairs * 2
-        {
-            return Err(invalid());
+        if !(2..=DIGITS + 1).contains(&columns) {
+            return Err(size_error(columns, columns.clamp(2, DIGITS + 1)));
         }
-        if eq.log_width >= 32
-            || eq.values.len() < (1 << eq.log_width) + live.div_ceil(1 << eq.log_width)
-        {
-            return Err(invalid());
+        let virtuals = columns - 1;
+        if !DIGITS.is_multiple_of(virtuals) {
+            return Err(size_error(virtuals, virtuals.next_power_of_two()));
         }
+        if live > pairs * 2 {
+            return Err(size_error(live, pairs * 2));
+        }
+        eq.validate(live)?;
         let mut words = DeviceBuffer::alloc(stream, layout.words.len())?;
         words.copy_in(stream, 0, &layout.words)?;
         let values = eq
@@ -619,12 +649,19 @@ impl Address {
             return Ok(vec![Scalar::zero(); lanes * CHUNK]);
         }
         let keys = self.table_bins * BUCKETS;
-        if live.min(WINDOW) > self.data.len()
-            || live.min(WINDOW) * 16 > self.spare.len() * FIELD
-            || live.div_ceil(WINDOW) * keys != self.bins.hist.len()
-            || lookup.bits.len() != 2 * live
-        {
-            return Err(invalid());
+        let rows = live.min(WINDOW);
+        if rows > self.data.len() {
+            return Err(size_error(rows, self.data.len()));
+        }
+        if rows * 16 > self.spare.len() * FIELD {
+            return Err(size_error(rows * 16, self.spare.len() * FIELD));
+        }
+        let counters = live.div_ceil(WINDOW) * keys;
+        if counters != self.bins.hist.len() {
+            return Err(size_error(counters, self.bins.hist.len()));
+        }
+        if lookup.bits.len() != 2 * live {
+            return Err(size_error(lookup.bits.len(), 2 * live));
         }
         let shift = dimension(self.shift)?;
         let tables = dimension(self.table_bins)?;
@@ -715,7 +752,7 @@ impl Address {
             // waiting rows this first holds when that suffix is empty.
             if CANONICAL_INSTRUCTION_ADDRESS {
                 let [_, _, _, shift_full, _, upper_all_ones, ..] = waiting else {
-                    return Err(invalid());
+                    return Err(size_error(waiting.len(), RAF));
                 };
                 for (v, &mass) in upper_all_ones.iter_mut().zip(shift_full.iter()).skip(7) {
                     *v = mass;
@@ -731,7 +768,10 @@ impl Address {
             .iter_mut()
             .zip(self.zero_bins.as_chunks::<DIGITS>().0)
         {
-            *first += *waiting.get(phase).ok_or_else(invalid)? * self.zero_prefix;
+            let digit = waiting
+                .get(phase)
+                .ok_or_else(|| size_error(phase + 1, DIGITS))?;
+            *first += *digit * self.zero_prefix;
         }
         Ok(values)
     }
@@ -775,8 +815,11 @@ impl Cycle {
         };
         let dense = self.prefix.is_none();
         let store = bind.is_some() && live <= dense_limit(self.columns);
-        if live > 2 * pairs || (dense && bind.is_none()) || (gather && !store) {
-            return Err(invalid());
+        if live > 2 * pairs {
+            return Err(size_error(live, 2 * pairs));
+        }
+        if (dense && bind.is_none()) || (gather && !store) {
+            return Err(missing());
         }
         if dense {
             std::mem::swap(&mut self.data, &mut self.spare);
@@ -835,7 +878,7 @@ impl Cycle {
         } else {
             let reduce = |src: &Buffer, n, parts, dst: &mut Buffer| {
                 if dst.len() < (terms * parts) as usize {
-                    return Err(invalid());
+                    return Err(size_error(dst.len(), (terms * parts) as usize));
                 }
                 // SAFETY: each initialized row of n partials is covered
                 // by parts whole-warp blocks writing one sum apiece.
@@ -905,10 +948,10 @@ impl ReadRafWorker {
             }
             ReadRafRequest::Phase { shift, weights } => {
                 let Some(State::Address(scan)) = self.states.get_mut(&id) else {
-                    return Err(invalid());
+                    return Err(missing());
                 };
                 if scan.shift.checked_sub(8) != Some(shift) {
-                    return Err(invalid());
+                    return Err(size_error(shift.saturating_add(8), scan.shift));
                 }
                 let [zero, ..] = weights.as_ref();
                 scan.zero_prefix *= *zero;
@@ -927,13 +970,16 @@ impl ReadRafWorker {
                 tail,
             } => {
                 let Some(State::Address(mut scan)) = self.states.remove(&id) else {
-                    return Err(invalid());
+                    return Err(missing());
                 };
-                if scan.shift != 0
-                    || tables.len() != CHUNK * (DIGITS + 1)
-                    || tail.len() != scan.columns
-                {
-                    return Err(invalid());
+                if scan.shift != 0 {
+                    return Err(size_error(scan.shift, 0));
+                }
+                if tables.len() != CHUNK * (DIGITS + 1) {
+                    return Err(size_error(tables.len(), CHUNK * (DIGITS + 1)));
+                }
+                if tail.len() != scan.columns {
+                    return Err(size_error(tail.len(), scan.columns));
                 }
                 scan.weights.copy_in(stream, 0, &tables)?;
                 if scan.columns == 9 {
@@ -962,7 +1008,7 @@ impl ReadRafWorker {
             }
             ReadRafRequest::Bind { round, r } => {
                 let Some(State::Cycle(cycle)) = self.states.get_mut(&id) else {
-                    return Err(invalid());
+                    return Err(missing());
                 };
                 let values = cycle.sample(kernels, stream, lookup, round, Some(r))?;
                 if round.gather {
@@ -975,12 +1021,7 @@ impl ReadRafWorker {
                 if n == 0 {
                     return Ok(vec![Scalar::zero(); Table::COUNT + 1]);
                 }
-                if eq.log_width >= 32
-                    || eq.values.len()
-                        < (1 << eq.log_width) + lookup.len().div_ceil(1 << eq.log_width)
-                {
-                    return Err(invalid());
-                }
+                eq.validate(lookup.len())?;
                 let weights = upload(stream, &eq.values)?;
                 let mut bins = Bins::new(stream, Table::COUNT + 1, 0)?;
                 bins.clear(kernels, stream, true)?;
