@@ -60,14 +60,29 @@ pub use f8::F8;
 
 use crate::{CanonicalEncoding, Field};
 
+/// Itoh–Tsujii inversion in `GF(2^n)`. For `b_k = value^(2^k - 1)`,
+/// `b_(j+k) = b_j^(2^k) * b_k`. The bits of `n - 1` give an addition chain
+/// for `b_(n-1)`, whose square is `value^(2^n - 2)`.
 fn inverse<F: Field + CanonicalEncoding>(value: F) -> Option<F> {
     if value.is_zero() {
         return None;
     }
-    // After n - 2 iterations the exponent is 2^(n - 1) - 1; square to 2^n - 2.
+    // The field order 2^n has n + 1 bits.
+    let target = F::MODULUS_BITS - 2;
     let mut result = value;
-    for _ in 0..F::MODULUS_BITS - 3 {
-        result = result.square() * value;
+    for bit in (0..target.ilog2()).rev() {
+        // The processed prefix k gives result = b_k. For a set bit, form
+        // b_(k+1) alongside the remaining squarings of b_k.
+        let k = target >> (bit + 1);
+        let mut shifted = result;
+        if (target >> bit) & 1 == 1 {
+            shifted = shifted.square();
+            result = shifted * value;
+        }
+        for _ in 0..k {
+            shifted = shifted.square();
+        }
+        result *= shifted;
     }
     Some(result.square())
 }
