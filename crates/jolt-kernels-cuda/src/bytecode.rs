@@ -479,7 +479,10 @@ impl BytecodeWorker {
                     return Err(size_error(words, 2));
                 }
                 if words > u32::MAX as usize {
-                    return Err(size_error(words, u32::MAX as usize));
+                    return Err(CudaError::Contract {
+                        operation: "bytecode address dimensions",
+                        violation: Violation::LaunchDimension { len: words },
+                    });
                 }
                 if !(1..=STAGES).contains(&stages) {
                     return Err(size_error(stages, stages.clamp(1, STAGES)));
