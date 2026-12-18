@@ -80,28 +80,30 @@ impl Lookup {
         let mut present = 0;
         if n != 0 {
             let tags = Self::tags();
-            let mut meta = DeviceBuffer::alloc(stream, tags.len())?;
-            meta.copy_in(stream, 0, &tags)?;
-            let mut mask = DeviceBuffer::alloc(stream, 2)?;
-            mask.copy_in(stream, 0, &[0; 2])?;
+            let mut tag_table = DeviceBuffer::alloc(stream, tags.len())?;
+            tag_table.copy_in(stream, 0, &tags)?;
+            let mut meta = DeviceBuffer::alloc(stream, 2)?;
+            meta.copy_in(stream, 0, &[0; 2])?;
             hot.capture_pc(stream, id, live, |pc| {
                 // SAFETY: resident rows were uploaded as JoltTraceRow values. Their
-                // tags come from Kind::ALL, and each row has two limbs and one byte.
+                // tags come from Kind::ALL. bits, flags and pc hold two limbs, one
+                // byte and one PC per row (capture_pc supplies live PC entries), and
+                // meta holds two zeroed words.
                 unsafe {
                     kernels.lookup_rows.launch(
                         stream,
                         Grid::new(n.div_ceil(THREADS), THREADS),
                         rows,
                         n,
-                        &meta,
+                        &tag_table,
                         &mut bits,
                         &mut flags,
-                        &mut mask,
+                        &mut meta,
                         pc,
                     )?;
                 }
                 let mut metadata = [0; 2];
-                mask.copy_out(stream, 0, &mut metadata)?;
+                meta.copy_out(stream, 0, &mut metadata)?;
                 let [tables, max] = metadata;
                 present = tables;
                 Ok(max)
