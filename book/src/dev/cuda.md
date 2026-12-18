@@ -179,7 +179,10 @@ five-column `ClaimReductionScanner`, the two-column `CycleScanner`,
 the Booleanity address phase and the Hamming weight reduction share, the
 `RaScanner` that both read-address virtualizations share, or the
 `ValueScanner` that RAM value checking and register value evaluation
-share. Only the GPU tests
+share. A declined slot runs that optimized CPU kernel, and the profile
+records a type that names no scanner, such as `IncKernel`, or carries a
+placeholder scanner type, `()` or the uninhabited `Infallible`. Only the
+GPU tests
 `instruction_rounds_and_claims_match_reference_for_all_tags`,
 `outer_front_rounds_and_openings_match_reference`,
 `outer_tables_deferred_to_width_64_match_reference`,
@@ -339,8 +342,8 @@ Use uninstrumented campaign runs for acceptance timings.
    for a uni-skip front and its remainder.
 4. Install the slot over its previous factory. Give the device execution
    object a distinct type so the profile identifies the implementation.
-5. Compare scanner tables with the CPU scanner and rounds and claims with
-   the reference tier. Include duplicate ordinals, partial shards, both
+5. Compare scanner tables with the CPU scanner where the seam has one, and
+   rounds and claims with the reference tier. Include duplicate ordinals, partial shards, both
    fields and the ZK build. Update the expected kernel types in
    `e2e_matrix.rs`'s `gpu` module. Record which other backends the change affects.
 6. Credit the authors of source code and ideas in commit trailers, following
