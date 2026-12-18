@@ -11,8 +11,9 @@ pub enum RamValStep<F> {
     Columns { inc: Vec<F>, ra: Vec<F>, lt: Vec<F> },
 }
 
-/// Samples at 0, 2 and 3, then the bound increment, selector and LT in
-/// cycle order for the optimized kernel's dense tail.
+/// Samples at 0, 2 and 3 until, no later than the bind that leaves two
+/// rows, it returns the bound increment, selector and `LT(·, r_cycle) + γ`
+/// columns in cycle order for the optimized kernel's dense tail.
 pub trait RamValScanner<F: JoltField>: MaybeAllocative + Send + Sized + 'static {
     fn low_vars(log_t: usize) -> usize {
         SplitLt::<F>::lo_vars(log_t)
