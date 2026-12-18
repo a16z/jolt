@@ -360,8 +360,12 @@ impl VirtualWorker {
                     operation: "RA virtualization columns",
                     violation: Violation::LengthMismatch { from, to },
                 };
-                // Unreachable past CudaInstructionRa::plan's instruction * bits == 128 and
-                // CudaRamRaVirtualization::plan's 1..=RA_MAX_RAM_FACTORS; guards the column
+                // Unreachable past CudaInstructionRa::plan, which admits
+                // QUARTIC committed polynomials per virtual one
+                // (num_committed_per_virtual, so cols = QUARTIC * num_virtual)
+                // and instruction * bits == 128, and past
+                // CudaRamRaVirtualization::plan's 1..=RA_MAX_RAM_FACTORS; each
+                // family's shape holds only its own columns. Guards the column
                 // contracts of the instruction_ra and ram_virtual launches in Scan.
                 match rows {
                     VirtualRows::Instruction(_) => {
