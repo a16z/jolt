@@ -96,11 +96,9 @@ pub mod __device {
     };
     #[cfg(not(feature = "field-inline"))]
     pub use crate::optimized::spartan_outer::device::OuterScanner;
-    #[cfg(not(feature = "field-inline"))]
     pub use crate::optimized::spartan_outer::{OptimizedOuterRemainder, OptimizedOuterUniskip};
     #[cfg(not(feature = "field-inline"))]
     pub use crate::optimized::spartan_product::device::ProductScanner;
-    #[cfg(not(feature = "field-inline"))]
     pub use crate::optimized::spartan_product::{
         OptimizedProductRemainder, OptimizedProductUniskip,
     };

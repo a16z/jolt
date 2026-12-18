@@ -5,11 +5,12 @@ use jolt_kernels_cuda::abi::{
     RamRwKernels, ShiftKernels,
 };
 use jolt_riscv::trace_row::layout::{
-    instruction_mask, FIELDS, FIRST, IMM_NEGATIVE, LOAD, SIZE, STORE, VALUES, VIRTUAL,
+    instruction_mask, FIELDS, FIRST, IMM_NEGATIVE, LOAD, NOOP_PC, SIZE, STORE, VALUES, VIRTUAL,
+    WRITE_LOOKUP_OUTPUT,
 };
 use jolt_riscv::{
-    CircuitFlags, Flags, InstructionFlags, JoltInstruction, JoltInstructionKind as Kind,
-    JoltInstructionRow, JoltTraceRow,
+    Flags, InstructionFlags, JoltInstruction, JoltInstructionKind as Kind, JoltInstructionRow,
+    JoltTraceRow,
 };
 use std::fmt::Write as _;
 #[cfg(test)]
@@ -45,21 +46,13 @@ pub fn headers() -> [(&'static str, String); 9] {
     raf.push_str(&RafKernels::<Fr>::prototypes());
     raf.push_str(&RafKernels::<Fp128>::prototypes());
 
+    let mut product = includes.clone();
+    product.push_str(&ProductKernels::<Fr>::prototypes());
+    product.push_str(&ProductKernels::<Fp128>::prototypes());
+
     let mut input = includes;
     input.push_str(&InputKernels::<Fr>::prototypes());
     input.push_str(&InputKernels::<Fp128>::prototypes());
-
-    let mut product = format!(
-        "{GENERATED}#include <jolt/field/bn254_fr.cuh>\n#include <jolt/field/fp128.cuh>\n\n"
-    );
-    product.push_str(&ProductKernels::<Fr>::prototypes());
-    product.push_str(&ProductKernels::<Fp128>::prototypes());
-    let _ = writeln!(
-        product,
-        "namespace product {{\nconstexpr unsigned write_flag = {:#x}u, virtual_flag = {:#x}u;\n}}",
-        1u32 << CircuitFlags::WriteLookupOutputToRD as usize,
-        1u32 << CircuitFlags::VirtualInstruction as usize
-    );
     let mut row = format!(
         "{GENERATED}#include <stdint.h>
 #include <string.h>
@@ -103,11 +96,12 @@ struct alignas({}) TraceRow {{
     __device__ Tag tag() const {{ return read<Tag>(jolt_tag); }}
     __device__ uint32_t pc() const {{ return read<uint32_t>(bytecode_pc); }}
     __device__ uint64_t upc() const {{ return read<uint64_t>(unexpanded_pc); }}
-    __device__ bool is_noop() const {{ return pc() == 0; }}
+    __device__ bool is_noop() const {{ return pc() == {NOOP_PC}; }}
     __device__ bool is_virtual() const {{ return read<uint32_t>(meta) & {:#x}u; }}
     __device__ bool is_first_in_sequence() const {{ return read<uint32_t>(meta) & {:#x}u; }}
+    __device__ bool writes_lookup_output() const {{ return read<uint32_t>(meta) & {:#x}u; }}
     __device__ bool is_branch() const {{",
-        LOAD, STORE, IMM_NEGATIVE, VIRTUAL, FIRST
+        LOAD, STORE, IMM_NEGATIVE, VIRTUAL, FIRST, WRITE_LOOKUP_OUTPUT
     );
     // The instruction flag offset varies across profiles, but tags are stable.
     let mut branches = Vec::new();

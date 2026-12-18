@@ -44,7 +44,7 @@ CUDA kernels for Dory and Akita then merge as small independent PRs. Builds with
 | `CudaConfig`, `CudaBackend` | `jolt-kernels-cuda` | device set, fallback policy, memory reserve; module loading; slot installation |
 | `DeviceKernel`, `DeviceSlot` | `jolt-kernels-cuda` | plan, admit or decline before device work; CPU fallback; provenance |
 | `ResidentTrace` | `jolt-kernels-cuda` | trace rows uploaded once per proof, sharded per worker, held in `ProofSession` |
-| Scanner seams (e.g. `RegistersScanner`) | `jolt-kernels` (ungated), exported through `jolt_kernels::__device` | a CPU kernel's T-sized passes behind a trait, served by a CPU scanner in every build and by a device scanner from `jolt-kernels-cuda` |
+| Scanner seams (e.g. `ClaimReductionScanner<F, N>`) | `jolt-kernels` (ungated), exported through `jolt_kernels::__device` | an optimized kernel's T-sized passes behind a trait, served by a device scanner from `jolt-kernels-cuda` and, except for the device-only seams of invariants 4 and 14(a), by a CPU scanner in every build |
 
 ### Invariants
 
@@ -65,7 +65,7 @@ Each invariant names the mechanism that enforces it.
    - Enabling `cuda` changes no CPU code path: a `cuda` build running `--backend optimized` runs the same kernels as a build without it, and in clear builds produces the same bytes.
    - `cfg(feature = "cuda")` appears only in `jolt-kernels-cuda`'s build script, module loading and `gpu` test modules, and in `jolt-prover`'s backend selection and its CUDA e2e arms (B2).
    - `cfg(feature = "gpu-tests")` appears only in `jolt-cuda`'s build script and `gpu` test modules.
-   - `jolt-kernels` has no CUDA feature, dependency or cfg. Its scanner seams are ungated, and CPU scanners serve them in every build.
+   - `jolt-kernels` has no CUDA feature, dependency or cfg. Its scanner seams are ungated. A CPU scanner serves a seam in every build when the optimized CPU kernel runs its own passes through it. A device-only seam leaves the optimized CPU kernel's fused passes untouched, so its host code runs only behind a device scanner: the instruction claim reduction's five-column `ClaimReductionScanner`, Spartan outer's `OuterScanner`, Spartan product's `ProductScanner`, RAM read/write checking's `RamReadWriteScanner`, the RAM output check's `RamOutputScanner` and RAM RAF evaluation's `RamRafScanner` (invariant 14(a)). Their GPU kernel tests against the reference tier and the Strict e2e arms are their only checks.
    - *Enforced by:* review, and a CI grep that rejects the cfg elsewhere.
 5. **Explicit selection, no ambient state.**
    - The device set, fallback policy, memory reserve and tuning live in a `CudaConfig` value owned by the `CudaBackend` the caller constructs.
@@ -77,7 +77,7 @@ Each invariant names the mechanism that enforces it.
    - A decline names its reason, and the slot's CPU fallback then runs.
    - After admission, any device failure is a typed error that fails the proof: no silent retry, and no partial result handed to the CPU.
    - Under `Policy::Strict` a decline is itself an error.
-   - *Enforced by:* `DeviceSlot`, the single place this policy is implemented.
+   - *Enforced by:* `CudaConfig::admit_trace`, the single place this policy is implemented. Every device slot's `prepare` calls it before device work: `DeviceSlot` for an independent member, and the uni-skip front that `CudaBackend::paired` builds for a front and its remainder. A paired remainder never admits on its own; it takes the `Admission` its front parked.
 7. **Provenance.** Every present batch member's prepare records the type of the kernel it built; these records are a proof's served-by set. A device-backed implementation must be a different kernel type from its CPU fallback, so that the set shows which members a device served: a scanner-generic kernel names its scanner in its type, which distinguishes a CPU kernel running a device scanner from one running the CPU scanner. Profiles and tests can read the set. Silent fallback is a bug (`specs/clean-slate-prover.md`, "Seam contract" item 5). The slots outside the batches join the set when they gain a device implementation (see Provenance (S1)).
    - *Enforced by:* S1 below, which records the type; Strict-mode e2e tests that assert the expected served-by set; and, for the different-type rule, the porting checklist (step 5) and B1's forced-decline test, in which the pilot's entry names the CPU scanner.
 8. **No panics in device-facing code.** `jolt-cuda` and `jolt-kernels-cuda` non-test code does not `unwrap`, `expect`, `panic!`, `unreachable!` or index without a checked bound. This matches `jolt-metal` invariant 5.
@@ -104,6 +104,18 @@ Each invariant names the mechanism that enforces it.
     - *Enforced by:* a CI grep for `__CUDA_ARCH__` outside `jolt-cuda/include/`.
 14. **One owner for round logic.** A device port of a CPU kernel takes exactly one of two forms:
     - (a) By default, when the T-sized passes leave √T-sized tables, the device serves those passes through the CPU kernel's scanner seam. The CPU kernel keeps its rounds, claims and derived-table pins.
+      - The instruction claim reduction departs from this form. Its CPU kernel binds one eager γ-combined table and has no scanner seam. Its device port instead runs the prefix–suffix kernel that the CPU registers reduction runs with `N = 3`: `OptimizedInstructionClaimReduction::with_scanner` builds `ClaimReductionKernel<F, S, 5>` in `optimized::claim_reduction`, and only `jolt-kernels-cuda` implements `ClaimReductionScanner<F, 5>`. CPU proofs and the slot's declines run the eager kernel, which the port left unchanged: no CPU 5-column scanner has been measured against it.
+      - No host test builds the `N = 5` kernel. On the T4 lane, the GPU test `instruction_rounds_and_claims_match_reference_for_all_tags` checks its rounds and output claims against the reference tier, and the Strict e2e arms check its proofs.
+      - Spartan outer's port takes this form through a device-only seam on the ordinary RV64 profile. Its optimized CPU kernel keeps its fused passes and calls no scanner. `OptimizedOuterUniskip::with_scanner` and `OptimizedOuterRemainder::with_scanner` route the extended-node evaluation, the Az and Bz build, their folds and round endpoints, and the final openings through `OuterScanner`, which only `jolt-kernels-cuda` implements. `OuterRemainderKernel` keeps the Gruen rounds, the dense tail, the claims and the derived-table pins.
+      - No host test builds `ScannedOuter`. On the T4 lane, the GPU test `outer_front_rounds_and_openings_match_reference` checks its uni-skip polynomial, rounds and output claims against the reference tier, and the Strict e2e arms check its proofs.
+      - Spartan product's port takes the same form through a device-only seam on the ordinary RV64 profile. Its optimized CPU kernel keeps its own passes and calls no scanner. `OptimizedProductUniskip::with_scanner` and `OptimizedProductRemainder::with_scanner` route the extension-node evaluation, the left and right factor build, their folds and round endpoints, and the ten shared stage 2 openings through `ProductScanner`, which only `jolt-kernels-cuda` implements. `ProductRemainderKernel` keeps the Gruen rounds, the dense tail, the claims and the derived-table pins.
+      - No host test builds `ScannedProduct`. On the T4 lane, the GPU test `product_uniskip_rounds_and_openings_match_reference` checks its uni-skip polynomial, rounds and output claims against the reference tier, and the Strict e2e arms check its proofs.
+      - RAM read/write checking's cycle-first port also departs from this form. Its passes leave no √T-sized tables, so the device scanner holds the sparse cycle matrix and then the dense address tables through the last bind, while the round logic stays on the host behind a device-only seam. Its optimized CPU kernel, `RamReadWriteKernel`, keeps its own passes and calls no scanner. `DeviceRamReadWrite` in `optimized::ram_read_write::device` keeps the Gruen cycle rounds, the address round polynomials, the output claims and the derived-table pins, and only `jolt-kernels-cuda` implements its `RamReadWriteScanner`.
+      - No host test builds `DeviceRamReadWrite`. On the T4 lane, the GPU test `sparse_ram_binds_and_gather_match_reference` checks its rounds and output claims against the reference tier, and the Strict e2e arms check its proofs.
+      - The RAM output check's port takes this form through a device-only seam. Its optimized CPU kernel binds the dense final image and calls no scanner. `OptimizedBackend::ram_output_with_scanner` routes the projection of the final image, less the public words, onto three rows of low-address sums, and the fold of the whole final image at the low-address challenges, through `RamOutputScanner`, which only `jolt-kernels-cuda` implements. `OutputCheckKernel` keeps the Gruen rounds, the output claim and the derived-table pins.
+      - No host test builds `OutputCheckKernel` around a scanner. On the T4 lane, the GPU test `output_rounds_and_opening_match_reference_without_trace_upload` checks its rounds and output claim against the reference tier, and the Strict e2e arms check its proofs.
+      - RAM RAF evaluation's port takes this form through a device-only seam. Its T-sized pass leaves a table with one entry per RAM word. The eager and streaming optimized CPU kernels build that table inline and call no scanner. `RamRafScanner::prepare` instead routes the fold, which adds each cycle's `eq(τ_low)` weight to its remapped word, through `RamRafScanner`, which only `jolt-kernels-cuda` implements. `RafEvaluationKernel` keeps the address rounds, the output claim and the derived-table pin.
+      - No host test runs `RamRafScanner::prepare`. On the T4 lane, the GPU test `ram_raf_matches_reference_with_collisions_across_shards` checks its rounds and output claim against the reference tier, and the Strict e2e arms check its proofs.
     - (b) It owns its whole round loop on the device. Its tests are against the reference tier.
 
     Choose between the two forms using the cost of the remaining rounds, launches and transfers. A port never restates host round logic in `jolt-kernels-cuda`.
@@ -354,7 +366,7 @@ pub(crate) trait DeviceKernel<F: CudaField + JoltField, R: ConcreteSumcheck<F>> 
 
 A scanner port's `prepare` builds the optimized CPU kernel, through its `__device` constructor, around a device scanner. A full device port's `prepare` returns its own `SumcheckKernel`.
 
-**DeviceSlot<K>.** Its `PrepareKernel::prepare` implements invariant 6, and is the only place that does:
+**DeviceSlot<K>.** Its `PrepareKernel::prepare` runs invariant 6's policy through `CudaConfig::admit_trace`, which the paired uni-skip front also calls:
 
 1. Call `plan`.
 2. Sum the plan's bytes over the workers that share each physical device, and admit only if each device's sum fits within its `free − config.reserve_bytes`. With gang `[0, 0]` and 8 GiB usable on the card, two workers asking 5 GiB each are declined with `Capacity` rather than admitted to fail mid-proof.
@@ -362,21 +374,21 @@ A scanner port's `prepare` builds the optimized CPU kernel, through its `__devic
 
 A `Decline` is a typed enum: `BelowMinimumSize`, `Capacity { needed, free }`, `UnsupportedShape(&'static str)`. It is not a string.
 
-Uni-skip, commit, joint-opening and RAM-initial-opening slots get the same wrapper when their first device kernel lands.
+Commit, joint-opening and RAM-initial-opening slots get the same admission when their first device kernel lands. A uni-skip front and its remainder exchange private state across a transcript challenge, so `paired` admits the peak of both once in the front's `prepare`, and the remainder replays that decision.
 
 **Hybrid kernels and scanner seams.** This is the internal prototype's main structural speedup, and the pattern the pilot establishes.
 
 - Many optimized kernels spend most of their time in one or two T-sized passes. The pilot computes a weighted suffix sum and a mid-sumcheck fold. The rounds run over √T-sized tables, where device launch costs can outweigh the arithmetic savings.
-- Such a kernel moves those passes behind a scanner trait inside its `jolt-kernels` optimized module, for example `trait RegistersScanner<F>`. The kernel is generic over the scanner. CPU and CUDA share the optimized rounds, claims and derived-table pins (invariant 14).
+- Such a kernel moves those passes behind a scanner trait in `jolt-kernels`' optimized tier, for example `trait ClaimReductionScanner<F, N>` in `optimized::claim_reduction`, which the registers (`N = 3`) and instruction (`N = 5`) claim reductions share. The kernel is generic over the scanner. CPU and CUDA share the optimized rounds, claims and derived-table pins (invariant 14). Six seams have no CPU scanner (invariant 14(a)): CPU instruction proofs keep the eager combined-table kernel, so only the device scanner instantiates `N = 5`, and the optimized CPU kernels of Spartan outer, Spartan product, RAM read/write checking, the RAM output check and RAM RAF evaluation keep their own passes, so only the device implements `OuterScanner`, `ProductScanner`, `RamReadWriteScanner`, `RamOutputScanner` and `RamRafScanner`.
 - The trait and a constructor taking a scanner are exported through `jolt_kernels::__device`.
 - `jolt-kernels-cuda` implements the scanner over `ResidentTrace`. Each worker computes partials over its own cycle shard, and the host adds them in worker order. Field sums are exact, so the tables equal the CPU scanner's. In clear builds so do the proof bytes; in `zk` builds invariant 1's fixed-challenge check and verification apply.
-- Kernels whose tables stay T-sized for many rounds use a full device port instead. Examples are booleanity, instruction read-RAF and RAM read-write checking.
+- Kernels whose tables stay T-sized for many rounds use a full device port instead. Examples are booleanity and instruction read-RAF. RAM read-write checking's tables also stay with its device scanner, but `DeviceRamReadWrite` keeps its rounds, claims and derived-table pins on the host behind a device-only seam (invariant 14(a)).
 
-**Residency.** `ResidentTrace` is `ProofSession` state, created by the first admitted slot that needs the trace.
+**Residency.** `ResidentTrace` is `ProofSession` state, created by the first admitted device slot. A slot that plans `TraceUse::AddressOnly`, such as the RAM output check, creates it without uploading rows.
 
 - It uploads the unpadded `JoltTraceRow`s once, through `RowSource::visit_chunks` and pinned staging, sharded into equal power-of-two cycle ranges, one per worker. It reads raw rows rather than re-extracted columns, as the prototype does.
 - It records the padded length. Kernels synthesize padding rows on the device; the host never materializes them.
-- The upload is its own span, nested in the prepare span of the slot that created the residency, so benchmarks can report it separately.
+- The upload is its own span, nested in the prepare span of the first admitted slot that needs rows, so benchmarks can report it separately.
 - Because a `ProofSession` is bound to exactly one witness by `KernelContext`, residency needs no identity key. PR #1618 keyed it by the witness's address.
 - Kernel-specific derived columns are separate session entries owned by their kernel families, released when their last consumer finishes.
 
@@ -421,7 +433,7 @@ Stage 3's registers claim reduction is the pilot. It is the smallest sumcheck th
 
 The same relation exists in Dory and Akita builds, so it is the first kernel instantiated for both `Fr` and `Fp128`. Its prefix–suffix scan is shared with the Spartan shift and the instruction claim reduction, which port next.
 
-- **Shape:** scanner port. The device runs the `eq(τ_hi)`-weighted `Q` build, `Q(x_lo) = Σ_{x_hi} eq(τ_hi)[x_hi]·(rd + γ·rs1 + γ²·rs2)(x_hi‖x_lo)`, at prepare, and the phase-2 fold of the three value columns by `eq(r_prefix)`. The √T-sized P·Q rounds and the dense tail stay in `optimized::registers_claim_reduction` behind `RegistersScanner`.
+- **Shape:** scanner port. The device runs the `eq(τ_hi)`-weighted `Q` build, `Q(x_lo) = Σ_{x_hi} eq(τ_hi)[x_hi]·(rd + γ·rs1 + γ²·rs2)(x_hi‖x_lo)`, at prepare, and the phase-2 fold of the three value columns by `eq(r_prefix)`. The √T-sized P·Q rounds and the dense tail stay on the host in `optimized::claim_reduction`, behind `ClaimReductionScanner<F, 3>`.
 - **From PR #1618:** native-`u64` dot products per column, with γ applied after reduction; the fold that never builds a full field-valued copy of a column.
 - **From the prototype:** the scanner seam itself; per-worker partials summed on the host in worker order rather than assembled on GPU 0; decline when cycles per worker fall below the kernel's minimum.
 - **Why keep the scanner.** [B1's campaign at `cc7c148e7`](https://github.com/a16z/jolt/pull/2597) records the optimized CPU, scanner and PR #1618 measurements. The scanner beat CPU at both sizes. At 2^24 the gap to PR #1618 was concentrated in preparation and the first suffix round, which contain the two scans. The remaining rounds and claim extraction took about the same time. The gap was less than 0.02% of total prover time at either size. B1 keeps the shared host rounds under invariant 14(a).

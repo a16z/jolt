@@ -55,6 +55,7 @@ kernels! {
         /// With one group, cover cycles with one thread each. Otherwise launch
         /// cycles/width blocks per group. Emit one partial per block per wire in its group.
         fn outer_openings(rows: DevicePtr<u8>, live: u64, next_upc: u64, next_bits: u64, cycles: u32, eq: DevicePtr<F>, width: u32, out: DevicePtrMut<F>);
+        /// Shared by the Spartan outer and product rounds.
         /// Cover pairs with one thread per pair in blocks of whole warps.
         /// log_width is below 32 and 2^log_width divides pairs. eq has 2^log_width
         /// inner elements at inner and pairs/2^log_width outer elements at outer.
@@ -96,6 +97,8 @@ kernels! {
     }
 }
 
+// Product rounds and reductions launch OuterKernels::outer_round and
+// outer_reduce.
 kernels! {
     pub struct ProductKernels<F: CudaField> {
         /// One thread per cycle, with live complete rows and a successor bit.
@@ -160,11 +163,11 @@ kernels! {
     pub struct OutputKernels<F: CudaField> {
         /// One whole-warp block per low address. The grid width times
         /// height is at most 2^31. Values and image each hold that many
-        /// fields. Inputs holds height high weights followed by io_len
+        /// fields. Inputs holds height high weights followed by val_io_len
         /// public words. Cuts are ordered in 0..=height with at most one
         /// row at each boundary. Write three rows of grid width elements
         /// to out. All buffers are disjoint.
-        fn output_project(values: DevicePtr<F>, height: u32, first: u32, begin: u32, end: u32, past: u32, inputs: DevicePtr<F>, io_start: u32, io_len: u32, image: DevicePtrMut<F>, out: DevicePtrMut<F>);
+        fn output_project(values: DevicePtr<F>, height: u32, first: u32, begin: u32, end: u32, past: u32, inputs: DevicePtr<F>, val_io_start: u32, val_io_len: u32, image: DevicePtrMut<F>, out: DevicePtrMut<F>);
         /// One whole-warp block per high address. Image holds grid width
         /// times width elements, at most 2^31. Scratch is disjoint and
         /// holds one output per block followed by width input weights.

@@ -131,7 +131,8 @@ pub struct ProfileSummary {
     pub heap: BTreeMap<String, HeapSnapshot>,
     /// The kernels the run built: the distinct records, in trace order, over
     /// spans whose tracing target starts with `jolt_` and that carry a
-    /// `kernel` field. Batch members' `<Relation>::prepare` spans carry it.
+    /// `kernel` field. Batch members' `<Relation>::prepare` spans and the
+    /// uni-skip fronts' prepare spans carry it.
     #[serde(default)]
     pub kernels: Vec<KernelRecord>,
     /// One descriptor per worker, in gang order.
@@ -179,7 +180,7 @@ pub struct TransferStats {
 #[serde(deny_unknown_fields)]
 pub struct KernelRecord {
     pub span: String,
-    /// The type of the `SumcheckKernel` the span built.
+    /// The type of the `SumcheckKernel` the span built, or a uni-skip front's implementation.
     pub kernel: String,
     /// Why a device slot declined the request and left it to its fallback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
