@@ -23,6 +23,7 @@ use crate::input::{InputRequest, InputWorker};
 use crate::lookup::LookupWorker;
 use crate::one_hot::Kernels as OneHot;
 use crate::output::{OutputRequest, OutputWorker};
+use crate::ra::{VirtualRequest, VirtualWorker};
 use crate::raf::RafRequest;
 use crate::ram::RamFinal;
 use crate::ram_ra::{RaRequest, RaWorker};
@@ -79,6 +80,7 @@ impl ServiceFactory for Factory {
             lookup: LookupWorker::load(context)?,
             one_hot: OneHot::load(context)?,
             read_raf: ReadRafWorker::load(context)?,
+            virtualization: VirtualWorker::load(context)?,
             reg_rw: RegWorker::load(context)?,
             ram_ra: RaWorker::default(),
             ram_rw: RamWorker::load(context)?,
@@ -105,6 +107,7 @@ struct Worker {
     lookup: LookupWorker,
     one_hot: OneHot,
     read_raf: ReadRafWorker,
+    virtualization: VirtualWorker,
     reg_rw: RegWorker,
     ram_ra: RaWorker,
     ram_rw: RamWorker,
@@ -130,6 +133,7 @@ enum Request {
     Booleanity(BooleanityRequest),
     Lookup,
     ReadRaf(ReadRafRequest),
+    InstructionRa(VirtualRequest),
     BytecodeAddress(AddressRequest),
     BytecodeCycle(CycleRequest),
     Reg(RegRequest),
@@ -237,6 +241,13 @@ impl GangService for Worker {
                 self.hot.get(id)?,
                 request,
             )?,
+            Request::InstructionRa(request) => self.virtualization.handle(
+                context,
+                id,
+                self.lookup.get(id)?,
+                &self.one_hot,
+                request,
+            )?,
             Request::ReadRaf(request) => {
                 self.read_raf
                     .handle(context, id, self.lookup.get(id)?, request)?
@@ -285,6 +296,7 @@ impl GangService for Worker {
                 self.input.release(id);
                 self.bytecode.release(id);
                 self.read_raf.release(id);
+                self.virtualization.release(id);
                 self.lookup.release(id);
                 self.booleanity.release(id);
                 self.hot.release(id);
@@ -552,6 +564,13 @@ impl ResidentTrace {
         requests: impl Iterator<Item = AddressRequest>,
     ) -> Result<Vec<Vec<Scalar>>, CudaError> {
         self.wave(requests.map(Request::BytecodeAddress))
+    }
+
+    pub fn instruction_ra(
+        &self,
+        requests: impl Iterator<Item = VirtualRequest>,
+    ) -> Result<Vec<Vec<Scalar>>, CudaError> {
+        self.wave(requests.map(Request::InstructionRa))
     }
 
     pub fn read_raf(

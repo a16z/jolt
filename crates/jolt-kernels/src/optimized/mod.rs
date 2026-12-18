@@ -70,6 +70,7 @@ mod one_hot_histograms;
 pub mod opening;
 pub mod precommitted_reduction;
 pub(crate) mod prefix_product;
+pub(crate) mod ra_scanner;
 mod ram_events;
 pub mod ram_output_check;
 pub mod ram_ra_claim_reduction;

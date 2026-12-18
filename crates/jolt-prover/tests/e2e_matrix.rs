@@ -735,6 +735,11 @@ mod matrix {
                         "bytecode_read_raf::CycleKernel",
                         format!("jolt_kernels::optimized::bytecode_read_raf::cycle::DeviceBytecodeCycle<{scalar}, jolt_kernels_cuda::bytecode_cycle::CudaBytecodeCycle>"),
                     ),
+                    (
+                        "InstructionRaVirtualization::prepare",
+                        "OptimizedInstructionRaVirtualizationKernel",
+                        format!("jolt_kernels::optimized::instruction_ra_virtualization::OptimizedInstructionRaVirtualizationKernel<{scalar}, jolt_kernels_cuda::ra::CudaRa<jolt_kernels_cuda::ra::CudaInstructionRa>>"),
+                    ),
                     #[cfg(not(feature = "field-inline"))]
                     (
                         "SpartanOuterUniskip::prepare",

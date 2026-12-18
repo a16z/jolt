@@ -22,6 +22,7 @@ impl Kernels {
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 pub(crate) struct Shape {
     pub instruction: usize,
     pub bytecode: usize,

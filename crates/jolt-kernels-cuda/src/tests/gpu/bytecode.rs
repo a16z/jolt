@@ -7,13 +7,10 @@ use jolt_claims::protocols::jolt::geometry::dimensions::REGISTER_ADDRESS_BITS;
 use jolt_claims::protocols::jolt::relations::bytecode::BytecodeReadRafAddressPhaseChallenges;
 use jolt_field::Ring;
 use jolt_kernels::{
-    PrepareKernel, ProofSession, ProverInputs, ReferenceBackend, SumcheckKernel,
-    SumcheckKernelError,
+    PrepareKernel, ProofSession, ProverInputs, ReferenceBackend, SumcheckKernelError,
 };
-use jolt_sumcheck::SumcheckError;
 #[cfg(feature = "field-inline")]
 use jolt_verifier::stages::field_inline_bytecode::FieldInlineBytecodeFold;
-use jolt_verifier::stages::relations::ConcreteSumcheck;
 use jolt_verifier::stages::stage6a::bytecode_read_raf::{
     BytecodeReadRafAddressPhase, BytecodeStagePoints,
 };
@@ -25,20 +22,8 @@ use jolt_verifier::stages::stage6b::bytecode_read_raf::{
 };
 use jolt_witness::ProgramSource;
 
-use super::{check_rounds, fixture_with_addresses};
+use super::{check_rounds, fixture_with_addresses, reference_input_claim};
 use crate::{BytecodeAddress, BytecodeCycle, CudaBackend, CudaConfig, Policy, Scalar};
-
-fn probe<R: ConcreteSumcheck<Scalar>>(
-    expected: &mut dyn SumcheckKernel<Scalar, Relation = R>,
-) -> Result<Scalar, SumcheckKernelError<Scalar>> {
-    match expected.prove_round(None, 0, Scalar::from_u64(0)) {
-        Ok(_) => Ok(Scalar::from_u64(0)),
-        Err(SumcheckKernelError::Sumcheck(SumcheckError::RoundCheckFailed { actual, .. })) => {
-            Ok(actual)
-        }
-        Err(error) => Err(error),
-    }
-}
 
 #[test]
 fn bytecode_phases_match_reference_with_padding_and_committed_values(
@@ -107,7 +92,7 @@ fn bytecode_phases_match_reference_with_padding_and_committed_values(
             .prepare(&mut ProofSession::default(), &witness, inputs())
             .unwrap();
         assert!(actual.implementation().contains("CudaBytecodeAddress"));
-        let claim = probe(expected.as_mut())?;
+        let claim = reference_input_claim(expected.as_mut())?;
         check_rounds(actual.as_mut(), expected.as_mut(), &claims, claim);
 
         let stage_gammas = challenges.stage_gamma_powers();
@@ -155,7 +140,7 @@ fn bytecode_phases_match_reference_with_padding_and_committed_values(
             .prepare(&mut ProofSession::default(), &witness, inputs())
             .unwrap();
         assert!(actual.implementation().contains("CudaBytecodeCycle"));
-        let claim = probe(expected.as_mut())?;
+        let claim = reference_input_claim(expected.as_mut())?;
         check_rounds(actual.as_mut(), expected.as_mut(), &claims, claim);
     }
     Ok(())
