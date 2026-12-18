@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797590713591,
+  "lastUpdate": 1797592990854,
   "repoUrl": "https://github.com/a16z/jolt",
   "entries": {
     "Benchmarks": [
@@ -290026,6 +290026,270 @@ window.BENCHMARK_DATA = {
           {
             "name": "stdlib-mem",
             "value": 889344,
+            "unit": "KB",
+            "extra": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "8365992+moodlezoup@users.noreply.github.com",
+            "name": "Michael Zhu",
+            "username": "moodlezoup"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c2b4d269260c44069964f178e56b09d0fba58d4b",
+          "message": "feat(cuda): reduce RAM RA claims over resident shards (#2617)\n\n* Reduce stage 5 RAM RA claims over resident CUDA trace shards\n\nFuse address remapping and the three high-cycle projections. Retain packed indices for the prefix fold, then release them at the suffix transition. Eager, streaming and CUDA scanners share the factored host rounds and their quadratic coefficients.\n\n* Factor the three RAM RA cycle equalities in the shared reduction rounds\n\nReuse the scanner suffix weights from the cached MSB levels. Consume one level per round and accumulate both value endpoints against the same pair weight before applying the current coordinate. Only the Q columns and the folded selector need dense field binds.\n\n* Reuse the validated read/write address map for RAM RA reduction\n\n* refactor(cuda): read RAM address weights through jolt::RoundEq\n\nThe RAM RA kernels added a private AddressEq that repeated the\ninner/outer equality lookup jolt::RoundEq already owns, and RAM value\nchecking open-coded the same lookup. Both now build a RoundEq over the\npacked [e_in, e_out] table, and ram_q finds its suffix columns from the\nouter factor.\n\nOn the host, ram.rs gains address_eq_weights next to address_eq_fields,\nso the RAM RA and RAM value scanners share one packing of the address\ntable instead of each concatenating e_in and e_out. Kernel signatures,\ngenerated headers and results are unchanged.\n\n* docs(cuda): name both sources of the RAM RA map in the fold SAFETY comment\n\nThe fold launch claimed that Q wrote the map. On the cached path rw_trace\nwrote it in stage 2 and ram_ra_q only reads it. The comment now states\nwhat holds on both paths: every live entry was packed through ram_word,\nwhich marks only in-domain words present, so lookups stay inside the\nweights Q checked, and take_mapped matched a cached map's base, domain\nand length.\n\n* fix(cuda): release the streaming RAM event log when the device serves RAM RA\n\nUnder --streaming ram, the host RAM read/write, RAF and value-check\nkernels park the RamEventLog in the session, and the streaming stage 5\nRA reduction takes it as the log's last consumer. When CUDA RAM RA is\nadmitted after one of those slots fell back to the host, nothing took\nthe log, so it stayed resident through stages 6 to 8.\n\nStreamingRamRaClaimReduction gains a doc(hidden) release_event_log,\nexported through __device, and the CUDA RamRa slot calls it before\nbuilding its scanner. The eager path never parks the log, so the call is\na no-op there. Proof bytes are unchanged.\n\n---------\n\nCo-authored-by: Ben Hamlin <hamlinb@galois.com>\nCo-authored-by: Alberto Centelles <centelles.alberto@gmail.com>\nCo-authored-by: Justin Thaler <39494992+GUJustin@users.noreply.github.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-18T02:02:21-08:00",
+          "tree_id": "53f720e5c1c2c6f06611e6ebe07407e7afde4b8f",
+          "url": "https://github.com/a16z/jolt/commit/c2b4d269260c44069964f178e56b09d0fba58d4b"
+        },
+        "date": 1797592979312,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "advice-demo-time",
+            "value": 4.6624,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "advice-demo-mem",
+            "value": 888728,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "alloc-time",
+            "value": 1.4822,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "alloc-mem",
+            "value": 463804,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-mem",
+            "value": 463256,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-mem",
+            "value": 464124,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-time",
+            "value": 0.8154,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-mem",
+            "value": 464040,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-mem",
+            "value": 889112,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-time",
+            "value": 1.7748,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-mem",
+            "value": 464020,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-time",
+            "value": 5.4215,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-mem",
+            "value": 464084,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-time",
+            "value": 4.7167,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-mem",
+            "value": 131036,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "modinv-time",
+            "value": 1.9363,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "modinv-mem",
+            "value": 888076,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-time",
+            "value": 0.6294,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-mem",
+            "value": 463892,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-time",
+            "value": 0.463,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-mem",
+            "value": 463872,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-time",
+            "value": 25.5139,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-mem",
+            "value": 463800,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "random-time",
+            "value": 5.4227,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "random-mem",
+            "value": 463624,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-time",
+            "value": 35.8784,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-mem",
+            "value": 741868,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-time",
+            "value": 18.0245,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-mem",
+            "value": 604860,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-time",
+            "value": 72.2782,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-mem",
+            "value": 629344,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-time",
+            "value": 1.8187,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-mem",
+            "value": 463828,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-time",
+            "value": 2.1132,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-mem",
+            "value": 464200,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-time",
+            "value": 19.1167,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-mem",
+            "value": 888552,
             "unit": "KB",
             "extra": ""
           }
