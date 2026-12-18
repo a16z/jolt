@@ -221,28 +221,45 @@ impl RamWorker {
                     .map(Reply::Scalars)
             }
             RamRequest::Address(bind) => {
-                let bind = match bind {
-                    RamAddressBind::FinalCycle(r) => {
-                        let Some(Phase::Cycle(mut sparse)) = self.states.remove(&id) else {
-                            return Err(missing());
-                        };
-                        sparse.bind(&self.kernels, stream, r)?;
-                        let dense = sparse.dense(&self.kernels, stream, final_ram.get(id)?)?;
-                        final_ram.release(id);
-                        let _ = self.states.insert(id, Phase::Address(Box::new(dense)));
-                        None
-                    }
-                    RamAddressBind::Address(r) => Some(r),
-                };
+                let bind = self.address_bind(stream, id, final_ram, bind)?;
                 let Some(Phase::Address(dense)) = self.states.get_mut(&id) else {
                     return Err(missing());
                 };
-                let result = dense.sample(&self.kernels, stream, bind)?;
-                if dense.len == 1 {
-                    let _ = self.states.remove(&id);
-                }
-                Ok(Reply::Scalars(result))
+                dense.round(&self.kernels, stream, bind).map(Reply::Scalars)
             }
+            RamRequest::Finish(bind) => {
+                let bind = self.address_bind(stream, id, final_ram, bind)?;
+                let Some(Phase::Address(dense)) = self.states.remove(&id) else {
+                    return Err(missing());
+                };
+                dense
+                    .finish(&self.kernels, stream, bind)
+                    .map(Reply::Scalars)
+            }
+        }
+    }
+
+    /// The challenge the dense tables still bind. The final cycle bind
+    /// instead binds the sparse cells and moves them into dense tables.
+    fn address_bind(
+        &mut self,
+        stream: Stream<'_>,
+        id: u64,
+        final_ram: &mut RamFinal,
+        bind: RamAddressBind<Scalar>,
+    ) -> Result<Option<Scalar>, CudaError> {
+        match bind {
+            RamAddressBind::FinalCycle(r) => {
+                let Some(Phase::Cycle(mut sparse)) = self.states.remove(&id) else {
+                    return Err(missing());
+                };
+                sparse.bind(&self.kernels, stream, r)?;
+                let dense = sparse.dense(&self.kernels, stream, final_ram.get(id)?)?;
+                final_ram.release(id);
+                let _ = self.states.insert(id, Phase::Address(Box::new(dense)));
+                Ok(None)
+            }
+            RamAddressBind::Address(r) => Ok(Some(r)),
         }
     }
 
@@ -656,16 +673,53 @@ impl Sparse {
 }
 
 impl Dense {
+    fn bound_len(&self, bind: Option<Scalar>) -> usize {
+        if bind.is_some() {
+            self.len / 2
+        } else {
+            self.len
+        }
+    }
+
+    /// The final bind writes no partials, so a round must leave a pair.
+    fn round(
+        &mut self,
+        kernels: &Kernels,
+        stream: Stream<'_>,
+        bind: Option<Scalar>,
+    ) -> Result<Vec<Scalar>, CudaError> {
+        let len = self.bound_len(bind);
+        if len < 2 {
+            return Err(size_error(len, 2));
+        }
+        let blocks = self.sample(kernels, stream, bind)?;
+        kernels.reduce(stream, &self.partials, blocks, &mut self.out, 2)
+    }
+
+    fn finish(
+        mut self: Box<Self>,
+        kernels: &Kernels,
+        stream: Stream<'_>,
+        bind: Option<Scalar>,
+    ) -> Result<Vec<Scalar>, CudaError> {
+        let len = self.bound_len(bind);
+        if len != 1 {
+            return Err(size_error(len, 1));
+        }
+        let _ = self.sample(kernels, stream, bind)?;
+        let mut claims = download(stream, &self.data, 3)?;
+        claims.insert(2, self.inc);
+        Ok(claims)
+    }
+
     #[expect(unsafe_code, reason = "typed address bind and evaluation")]
     fn sample(
         &mut self,
         kernels: &Kernels,
         stream: Stream<'_>,
         bind: Option<Scalar>,
-    ) -> Result<Vec<Scalar>, CudaError> {
-        if bind.is_some() {
-            self.len /= 2;
-        }
+    ) -> Result<u32, CudaError> {
+        self.len = self.bound_len(bind);
         let blocks = dimension(self.len)?.div_ceil(2 * THREADS);
         // SAFETY: the source consists of triples, the distinct spare fits the
         // halved result, and each block writes two partials until the final bind.
@@ -686,11 +740,6 @@ impl Dense {
         if bind.is_some() {
             std::mem::swap(&mut self.data, &mut self.spare);
         }
-        if self.len == 1 {
-            let mut claims = download(stream, &self.data, 3)?;
-            claims.insert(2, self.inc);
-            return Ok(claims);
-        }
-        kernels.reduce(stream, &self.partials, blocks, &mut self.out, 2)
+        Ok(blocks)
     }
 }

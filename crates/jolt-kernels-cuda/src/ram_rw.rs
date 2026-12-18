@@ -193,6 +193,8 @@ pub(crate) enum RamRequest {
         need_one: bool,
     },
     Address(RamAddressBind<Scalar>),
+    /// The final bind, which leaves one dense triple.
+    Finish(RamAddressBind<Scalar>),
 }
 
 impl CudaRamReadWrite {
@@ -269,6 +271,6 @@ impl RamReadWriteScanner<Scalar> for CudaRamReadWrite {
         &self,
         bind: RamAddressBind<Scalar>,
     ) -> Result<[Scalar; 4], SumcheckKernelError<Scalar>> {
-        self.first(RamRequest::Address(bind))
+        self.first(RamRequest::Finish(bind))
     }
 }
