@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797597744876,
+  "lastUpdate": 1797601143833,
   "repoUrl": "https://github.com/a16z/jolt",
   "entries": {
     "Benchmarks": [
@@ -290818,6 +290818,270 @@ window.BENCHMARK_DATA = {
           {
             "name": "stdlib-mem",
             "value": 889400,
+            "unit": "KB",
+            "extra": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "8365992+moodlezoup@users.noreply.github.com",
+            "name": "Michael Zhu",
+            "username": "moodlezoup"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5131afd3a9f170049b2ccda451c5bf20da2799ad",
+          "message": "feat(cuda): port Booleanity address and cycle rounds (#2620)\n\n* Require the CUDA Booleanity address kernel in Strict proofs and campaign profiles\n\n* Keep compact bytecode PCs and mapped RAM words for one-hot passes\n\nEmit the PC and its shard maximum alongside the lookup index. Return the RAM RA map for reuse after the prefix fold. Validate both domains before using these columns and build any absent columns from resident rows after a CPU fallback.\n\n* Share CUDA field bucket accumulation and one-hot row selection\n\nUse the same carry bounds for strided RAM words and contiguous lookup sums. Read each committed digit from the resident index, PC or mapped RAM word, with protocol padding for rows outside the physical shard.\n\n* Check one-hot RAM width from witness shapes before CUDA admission\n\n* Coalesce contended Booleanity bucket updates by warp\n\nUse native warp sums on SM80 and later for groups hitting one address. Independent 16-bit sums carry into u64 only after reduction. Sparse groups and T4 workers keep direct atomics.\n\n* Keep grouped warp atomics in the CUDA primitive library\n\nExtend the Fr and Fp128 conformance vectors with two independent destinations per block. Use u64 host sums to detect lost carries across the hardware reduction and tests on older workers exercise the per-lane fallback.\n\n* Scatter Booleanity address masses on resident CUDA workers\n\nStripe split-equality histograms over compact lookup, PC and mapped RAM rows. Reduce shard outputs in fixed order and recover always-hot zero buckets on the host. Batch the initial masses once before the linear and squared binds, sharing the address rounds with both optimized CPU paths.\n\n* Share low-first lazy selector tables across CUDA cycle kernels\n\nUse LazyBind per worker to size branch and alternating dense tables. Expand weights in place and fuse binding or materialization with the cycle samples. Gathering at 32 local pairs leaves canonical dense columns for the optimized host tail.\n\n* Bind and sample Booleanity cycle rows on CUDA workers\n\nShare the optimized scale tables, Gruen reconstruction, opening order and CPU tail. Fuse the lazy gather and dense binds with a deferred reduction over the active columns, while retaining every opening when the batching challenge is zero. Return the last 32 pairs per worker in cycle order.\n\n* Require the Booleanity cycle scanner in Strict proofs and campaigns\n\n* Bound default CUDA report concurrency on many-core hosts\n\nThe 46-test overlay and driver suite exhausted 32 GiB during context creation on the dual 5090 host. Keep the sanitizer serial and allow explicit nextest overrides.\n\n* Pass the Booleanity round request intact to the worker state\n\n* Keep selector allocation dimensions tied to the planned branch widths\n\n* docs(cuda): describe both Booleanity phases and the cycle scanner seam\n\nThe CUDA book overview named only the stage 6a address phase, although\nthis change also serves the stage 6b cycle phase. The spec's scanner-seam\nsection still cited Booleanity, instruction read-RAF and RAM read-write\nchecking as full device ports; all three keep the scanner seam with host\nrounds and claims, so the bullet now points at invariant 14's cost rule\nand says so.\n\nThe optimized cycle kernel's prepare doc still described a two-argument\ntable builder, and the CycleTables doc omitted the device scanner variant.\nBoth now match the code.\n\n* refactor(cuda): name the lookup_rows buffers after their ABI parameters\n\nlookup_rows now writes a PC per row and collects the table mask and the\nmaximum PC in two metadata words, but its SAFETY comment still described\ntwo limbs and one byte per row. It now names the PC column that\ncapture_pc supplies with live entries and the two zeroed metadata words.\n\nThe device tag table was bound to a local called `meta` and the metadata\nwords to one called `mask`, so each local crossed the kernel parameter it\nfed. They are now `tag_table` and `meta`.\n\n* refactor(cuda): load the one-hot kernels through an inherent method\n\none_hot::load was a free function with a side effect and a single caller,\nwhile every other kernel family loads through a method on its own type.\nIt is now OneHotKernels::load, called as OneHot::load from the resident\nworker.\n\n* refactor(cuda): size carry-free field buckets from one host constant\n\njolt/buckets.cuh now owns the device layout of the carry-free field\nbuckets that RAM RAF, instruction read-RAF and the Booleanity histogram\nshare, but the host sized that layout with three separate expressions.\nrounds::BUCKET_SLOTS states the per-bucket u64 count once, and the three\nallocations use it. The values are unchanged.\n\n* test(jolt-kernels): drop the redundant gamma = 1 address parity case\n\nWith gamma = 1 every batching weight is one, so the case cannot catch a\nmissed squaring or a weight-order error, and every defect it would catch\nalso shows at gamma = 31. gamma = 0 stays, since it isolates the first\ncolumn. The cycle parity tests already use [0, 31].\n\n* test(cuda): reach Materialize and the q(1) sample in the Booleanity GPU test\n\nThe GPU test ran only log_t = 11 on two workers, where the selector\nschedule goes Lazy, Fused, Dense and never takes SelectorMode::Materialize,\nthe mode every shard of 8192 rows or more uses. Its only zero cycle\ncoordinate was bound in the last round, on the CPU, so the device never\nran the NEED_ONE lane that samples q(1).\n\nThe partially filled case now runs at log_t = 14 with 9217 rows, which\nsteps through Materialize, and its reference cycle is reversed so the zero\ncoordinate is bound in round 0 on the device. The invalid-address probe\nmoves to the first load row of the second worker's shard at that size.\nBoth phases are still compared with the reference tier.\n\n* test(cuda): keep the Booleanity GPU test's reference cycle unreversed\n\nThe previous commit reversed the stage 6a cycle point to put a zero\ncoordinate in the first device round. That point was already there:\nBooleanityAddressPhase::reference_cycle returns the stage 5 instruction\ncycle reversed, and the stage 6b relation stores it unchanged. The cycle\nkernel's LowToHigh split eq binds the last reference coordinate first,\nwhich is instruction_r_cycle[0], the zero that seed 0 produces. Without\nthe reversal, round 0 of the cycle phase has l(1) = 0 and runs the device\nlane that samples q(1). With it, the zero moved to the last round, which\nruns on the CPU, and the test lost that coverage.\n\nThe point is unreversed again and the comment is gone. The log_t = 14 case\nstays: it reaches Materialize and still puts the zero in device round 0.\n\n* docs(cuda): drop the bytecode ordering note from capture_pc\n\nThe comment on HotWorker::capture_pc said the lookup scan may follow\nbytecode validation when bytecode was the first admitted slot. No\nbytecode slot exists at this point in the stack: both Booleanity prepares\nbuild the lookup shard, which captures the PC column, before ensure_hot.\nThe note returns with the bytecode slot that makes it true.\n\n* refactor(cuda): keep the one-hot kernel loader crate-private\n\nOneHotKernels lives in the public, doc-hidden abi module, so a pub\ninherent load widened the crate's public API, where the free function it\nreplaced was crate-private. It is now pub(crate), like the other kernel\nloaders.\n\n* docs(cuda): record the device-only Booleanity seams\n\nBooleanityScanner and BooleanityCycleScanner have no CPU scanner: the eager\nand streaming optimized CPU kernels of both phases build their equality\nmasses and folded selector tables themselves, and the only non-device\nimplementation of the cycle seam is the uninhabited Infallible default of\nOptimizedBooleanityCycleKernel. List both with the other device-only seams\nin spec invariants 4 and 14(a), the hybrid kernels section and the CUDA\nbook page, describe what the host keeps and what the CUDA scanners return,\nand name the GPU test and Strict e2e arms that cover them. The book's\nBooleanity paragraph moves above the seam summary it now feeds.\n\n* docs(jolt-kernels): hide the booleanity scanner seam from the docs\n\n---------\n\nCo-authored-by: Ben Hamlin <hamlinb@galois.com>\nCo-authored-by: Alberto Centelles <centelles.alberto@gmail.com>\nCo-authored-by: Justin Thaler <39494992+GUJustin@users.noreply.github.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-18T04:29:06-08:00",
+          "tree_id": "3d3019e283b632e0a3e26670cd99141132db7fd3",
+          "url": "https://github.com/a16z/jolt/commit/5131afd3a9f170049b2ccda451c5bf20da2799ad"
+        },
+        "date": 1797601132653,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "advice-demo-time",
+            "value": 3.8446,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "advice-demo-mem",
+            "value": 890140,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "alloc-time",
+            "value": 1.2913,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "alloc-mem",
+            "value": 464124,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-mem",
+            "value": 464272,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-mem",
+            "value": 464448,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-time",
+            "value": 0.6827,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-mem",
+            "value": 463964,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-mem",
+            "value": 888408,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-time",
+            "value": 1.5305,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-mem",
+            "value": 463812,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-time",
+            "value": 4.9979,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-mem",
+            "value": 464336,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-time",
+            "value": 5.0445,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-mem",
+            "value": 133580,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "modinv-time",
+            "value": 1.719,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "modinv-mem",
+            "value": 889276,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-time",
+            "value": 0.526,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-mem",
+            "value": 464152,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-time",
+            "value": 0.3908,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-mem",
+            "value": 464360,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-time",
+            "value": 22.1075,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-mem",
+            "value": 463420,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "random-time",
+            "value": 4.708,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "random-mem",
+            "value": 463860,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-time",
+            "value": 31.3541,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-mem",
+            "value": 746600,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-time",
+            "value": 15.6006,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-mem",
+            "value": 607916,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-time",
+            "value": 64.0897,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-mem",
+            "value": 628180,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-time",
+            "value": 1.5912,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-mem",
+            "value": 462152,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-time",
+            "value": 1.8193,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-mem",
+            "value": 462076,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-time",
+            "value": 14.9829,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-mem",
+            "value": 889572,
             "unit": "KB",
             "extra": ""
           }
