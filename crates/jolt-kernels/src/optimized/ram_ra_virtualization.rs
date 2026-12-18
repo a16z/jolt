@@ -115,6 +115,10 @@ impl<F: JoltField> RamRaVirtualizationKernel<F> {
 }
 
 impl<F: JoltField, S: RaScanner<F>> RamRaVirtualizationKernel<F, S> {
+    /// The caller must already have range-checked the scanner's addresses
+    /// against the `2^log_rows` words of `RamValFinal`, as jolt-kernels-cuda
+    /// does in `ResidentTrace::ensure_hot`. This constructor checks only that
+    /// the relation's address width equals that `log_rows`.
     #[doc(hidden)]
     pub fn with_scanner(
         session: &mut ProofSession,
@@ -122,7 +126,6 @@ impl<F: JoltField, S: RaScanner<F>> RamRaVirtualizationKernel<F, S> {
         relation: &RamRaVirtualization<F>,
         scanner: S,
     ) -> Result<Box<dyn SumcheckKernel<F, Relation = RamRaVirtualization<F>>>, KernelError<F>> {
-        // The device map was validated against the witness RAM domain.
         let shape = witness.shape(JoltPolynomialId::Virtual(
             JoltVirtualPolynomial::RamValFinal,
         ))?;
@@ -344,8 +347,9 @@ pub struct RamRaVirtualizationKernel<F: JoltField, S = Infallible> {
     started: bool,
     /// Address-folded committed RA selectors, one per committed chunk:
     /// `folded[i][j] = eq(r_chunk_i, chunk_i(address_j))`, 0 on no-access
-    /// cycles, served lazily off the shared columns for the first four
-    /// binds instead of `N × T` dense.
+    /// cycles, served lazily instead of `N × T` dense: off the shared address
+    /// column for the first four binds ([`Selectors::Lazy`]), or bound by the
+    /// scanner until it returns them as dense columns ([`Selectors::Device`]).
     folded_ra: Selectors<F, S>,
     gruen: GruenSplitEqPolynomial<F>,
 }
