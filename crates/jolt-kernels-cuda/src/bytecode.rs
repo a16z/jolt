@@ -124,11 +124,11 @@ impl DeviceKernel<Relation> for BytecodeAddress {
             return Err(Decline::BelowMinimumSize);
         }
         let shape = Shape::new(words, STAGES, cx.rows.cycles(), cx.workers);
-        if shape.height == 0
-            || local > u32::MAX as usize
-            || shape.slots() > u32::MAX as usize
-            || !ProductTables::fits(words, STAGES + 1)
-        {
+        // Unreachable past MIN_CYCLES with at most 8 workers; guards extend_factors' chunks_exact.
+        if shape.height == 0 {
+            return Err(Decline::UnsupportedShape("bytecode address grid"));
+        }
+        if local > u32::MAX as usize || shape.slots() > u32::MAX as usize {
             return Err(Decline::UnsupportedShape("bytecode address grid"));
         }
         let scatter = (shape.columns() + shape.factors()) * size_of::<Device>()
