@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Violation};
 use jolt_field::Zero;
-use jolt_kernels::__device::{ram_ra_prefix_vars, RamRaScanner};
+use jolt_kernels::__device::{ram_ra_prefix_vars, RamRaScanner, StreamingRamRaClaimReduction};
 use jolt_kernels::{
     KernelError, OptimizedBackend, ProofSession, ProverInputs, SumcheckKernelError,
 };
@@ -67,6 +67,7 @@ impl DeviceKernel<Relation> for RamRa {
         witness: &dyn JoltWitnessPlane<Scalar>,
         inputs: ProverInputs<'_, Scalar, Relation>,
     ) -> Kernel<Relation> {
+        StreamingRamRaClaimReduction::release_event_log(session);
         OptimizedBackend::ram_ra_with_scanner(inputs, |_, address| {
             Ok(CudaRaScanner {
                 trace: ResidentTrace::acquire(runtime, session, plan)?,
