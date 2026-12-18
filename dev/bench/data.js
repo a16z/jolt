@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797618094561,
+  "lastUpdate": 1797620637313,
   "repoUrl": "https://github.com/a16z/jolt",
   "entries": {
     "Benchmarks": [
@@ -291874,6 +291874,270 @@ window.BENCHMARK_DATA = {
           {
             "name": "stdlib-mem",
             "value": 888756,
+            "unit": "KB",
+            "extra": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "8365992+moodlezoup@users.noreply.github.com",
+            "name": "Michael Zhu",
+            "username": "moodlezoup"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "060d6253aeba3e83a1e1b57c30e7c43e4d3c921f",
+          "message": "feat(cuda): reduce RAM and register increment claims (#2624)\n\n* Share projected cycle rounds between single and paired column reductions\n\n* Project signed RAM and register increments on each CUDA worker\n\n* Require the increment slot only for proofs that schedule it\n\n* refactor(cuda): give the increment row rule one owner\n\nincrement_q open-coded the rule that IncrementSums::add already held:\nstores contribute the RAM read and write values, and rows that write rd\ncontribute the rd pre and write values. The Q pass and the fold pass feed\nthe two halves of one sumcheck, so the copies had to agree exactly.\n\nIncrementSums now takes separate RAM and rd weights in add_weighted, and\nthe fold's add forwards one weight to both. increment_q keeps one\nIncrementSums for the read-write points and one for the value points and\nwrites their four sums in the same partial order as before. The weights\nare passed by reference, so a row still loads only the weights of the\nincrements it carries.\n\n* test(cuda): cover multi-row tiles in the increment projection\n\nAt 2^13 cycles on two workers each worker has 64 high indices and 64 Q\ntiles, so every inc_q thread summed exactly one row and the tile\nindexing (tile * tile_rows + i and the eq offsets) never ran with i > 0.\nProduction sizes use 16 to 64 rows per tile.\n\nThe device test now runs a 2^15-cycle domain with 17,333 physical rows,\nas the RAM read-address test does. Each worker then has two rows per\ntile, the second shard stays partial and ends inside a tile, and the\nsigned register deltas are unchanged.\n\n* docs(cuda): list the stage 6b slots in the book's summary\n\nThe CUDA page's opening summary stopped at the stage 6a address phases,\nso it omitted the stage 6b cycle phases and the increment reduction this\nchange serves on the device. It now names both stages and their slots.\n\n* test(jolt-kernels): run the two-column cycle rounds on the CPU\n\nThe optimized CPU slot for the increment reduction keeps IncKernel, and\nthe only CycleScanner<F, 4, 2> is the CUDA one. So the two-column suffix\nmap, the per-column suffix bind, the increment output claims and the\nfour equality-factor pins ran only on a GPU runner. A change to the\nshared rounds that kept the single-column RAM read-address case intact\ncould pass every CPU test.\n\nA test scanner now projects and folds the dense RamInc and RdInc oracle\ncolumns, and a jolt-kernels test drives OptimizedIncClaimReduction's\nwith_scanner kernel against the reference tier through assert_parity.\nThat compares every round and both openings and runs\nvalidate_derived_tables on a 2^11 domain that the trace fills only\npartly.\n\n* docs(cuda): record the device-only increment reduction seam\n\nThe increment claim reduction's device port runs CycleReduction<F, S, 4, 2>\nthrough OptimizedIncClaimReduction::with_scanner, and only the CUDA\nscanner implements CycleScanner<F, 4, 2>: the eager and streaming CPU\nselections keep IncKernel, which has no scanner seam. The single-column\ninstance keeps its CPU scanner in the RAM RA claim reduction, so the\ntwo-column instance is a device-only seam like the instruction\nreduction's five-column ClaimReductionScanner.\n\nList it with the device-only seams in spec invariants 4 and 14(a), the\nhybrid kernels section and the CUDA book page, raising the count to\nfifteen. Describe what with_scanner checks, what the CUDA scanner returns\nand what CycleReduction keeps, and name the checks that cover it: the\njolt-kernels test shared_cycle_rounds_match_reference with its dense test\nscanner, the GPU test\nincrement_rounds_match_reference_with_signed_deltas_and_shard_padding and\nthe Dory Strict e2e arms.\n\n* docs(cuda): scope the two-column cycle scanner claim to production code\n\n---------\n\nCo-authored-by: Ben Hamlin <hamlinb@galois.com>\nCo-authored-by: Alberto Centelles <centelles.alberto@gmail.com>\nCo-authored-by: Justin Thaler <39494992+GUJustin@users.noreply.github.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-18T10:06:21-08:00",
+          "tree_id": "ab91cae1d19806f958a8630f02ca1eee34415c71",
+          "url": "https://github.com/a16z/jolt/commit/060d6253aeba3e83a1e1b57c30e7c43e4d3c921f"
+        },
+        "date": 1797620628692,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "advice-demo-time",
+            "value": 2.3358,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "advice-demo-mem",
+            "value": 900936,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "alloc-time",
+            "value": 0.8813,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "alloc-mem",
+            "value": 464012,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-mem",
+            "value": 463620,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-mem",
+            "value": 464052,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-time",
+            "value": 0.513,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-mem",
+            "value": 463740,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-mem",
+            "value": 901476,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-time",
+            "value": 1.0522,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-mem",
+            "value": 463212,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-time",
+            "value": 2.9568,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-mem",
+            "value": 463840,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-time",
+            "value": 2.9304,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-mem",
+            "value": 127788,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "modinv-time",
+            "value": 1.1997,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "modinv-mem",
+            "value": 910076,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-time",
+            "value": 0.383,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-mem",
+            "value": 464200,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-time",
+            "value": 0.2821,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-mem",
+            "value": 464356,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-time",
+            "value": 15.4151,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-mem",
+            "value": 463608,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "random-time",
+            "value": 3.2131,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "random-mem",
+            "value": 463544,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-time",
+            "value": 21.1817,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-mem",
+            "value": 749460,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-time",
+            "value": 9.5669,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-mem",
+            "value": 608068,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-time",
+            "value": 43.924,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-mem",
+            "value": 621524,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-time",
+            "value": 1.0941,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-mem",
+            "value": 463876,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-time",
+            "value": 1.2579,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-mem",
+            "value": 464680,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-time",
+            "value": 10.2024,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-mem",
+            "value": 905336,
             "unit": "KB",
             "extra": ""
           }
