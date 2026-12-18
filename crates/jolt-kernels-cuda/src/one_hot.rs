@@ -51,8 +51,12 @@ impl Shape {
     }
 
     pub fn check(self) -> Result<(), CudaError> {
+        let size_error = |from, to| CudaError::Contract {
+            operation: "one-hot shape",
+            violation: Violation::LengthMismatch { from, to },
+        };
         if !(1..=8).contains(&self.bits) {
-            return Err(mismatch(self.bits, self.bits.clamp(1, 8)));
+            return Err(size_error(self.bits, self.bits.clamp(1, 8)));
         }
         for (columns, max) in [
             (self.instruction, 128usize.div_ceil(self.bits)),
@@ -60,11 +64,11 @@ impl Shape {
             (self.ram, 32usize.div_ceil(self.bits)),
         ] {
             if columns > max {
-                return Err(mismatch(columns, max));
+                return Err(size_error(columns, max));
             }
         }
         if self.columns() == 0 {
-            return Err(mismatch(0, 1));
+            return Err(size_error(0, 1));
         }
         Ok(())
     }
