@@ -11,7 +11,7 @@ esac
 cargo build --quiet --locked -p jolt --bin jolt
 export JOLT_PATH
 JOLT_PATH="$(realpath "${CARGO_TARGET_DIR:-target}/debug/jolt")"
-for features in cuda cuda,zk cuda,akita; do
+for features in cuda cuda,zk cuda,akita cuda,field-inline; do
   echo "Strict CUDA proofs ($features)"
   cargo nextest run --locked -p jolt-prover --cargo-quiet --test e2e_matrix \
     --features "prover-fixtures,$features" --run-ignored "$ignored" \
