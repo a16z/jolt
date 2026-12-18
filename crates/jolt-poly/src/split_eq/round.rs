@@ -156,7 +156,7 @@ impl<F: Field> GruenRoundMut<'_, F> {
     }
 
     pub fn bind(self, challenge: F) {
-        let (split, _) = split_eq_vars(self.state.point.len());
+        let split = split_eq_vars(self.state.point.len()).high;
         match self.state.binding_order {
             BindingOrder::LowToHigh => {
                 let point = self.coordinate;

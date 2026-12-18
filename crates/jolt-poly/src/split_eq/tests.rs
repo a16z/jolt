@@ -35,7 +35,9 @@ fn gruen_prefix_and_suffix_cover_the_remaining_equality_domain() {
 }
 
 use super::*;
-use crate::{eq_index, split_eq_vars, Endianness, PointRef, TensorEqTable, LOW_TO_HIGH};
+use crate::{
+    eq_index, split_eq_vars, Endianness, PointRef, SplitEqVars, TensorEqTable, LOW_TO_HIGH,
+};
 
 fn random_point(len: usize, seed: u64) -> Vec<Fr> {
     let mut rng = ChaCha20Rng::seed_from_u64(seed);
@@ -76,7 +78,7 @@ fn tensor_eq_table_factors_full_eq_table() {
 fn split_eq_vars_sizes_each_constructor_factor() {
     for vars in 0..=9 {
         let point = random_point(vars, 700 + vars as u64);
-        let (high, low) = split_eq_vars(vars);
+        let SplitEqVars { high, low } = split_eq_vars(vars);
         let tensor = TensorEqTable::new(&point);
         assert_eq!(
             (tensor.e_out().len(), tensor.e_in().len()),

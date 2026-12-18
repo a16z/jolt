@@ -53,7 +53,7 @@ impl DeviceKernel<Relation> for RamRw {
         }
         let workers = cx.workers;
         let local = cx.rows.cycles() / workers;
-        if local < 2 || 1usize << split_eq_vars(log_t).0 < workers {
+        if local < 2 || 1usize << split_eq_vars(log_t).high < workers {
             return Err(Decline::BelowMinimumSize);
         }
         let words = 1usize << log_k;

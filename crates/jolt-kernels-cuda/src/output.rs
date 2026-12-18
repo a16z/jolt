@@ -28,7 +28,7 @@ impl Output {
         if log_k == 0 {
             return 0;
         }
-        (1usize << log_k) + 3 * (1usize << split_eq_vars(log_k).1)
+        (1usize << log_k) + 3 * (1usize << split_eq_vars(log_k).low)
     }
 }
 
@@ -49,7 +49,7 @@ impl DeviceKernel<Relation> for Output {
         }
         // Include public words and a temporary image if read/write declined.
         let addresses = 1usize << log_k;
-        let height = 1usize << split_eq_vars(log_k).0;
+        let height = 1usize << split_eq_vars(log_k).high;
         let fold = cx.stage2_fold_fields();
         cx.plan(TraceUse::AddressOnly, |worker| {
             let fields = if worker == 0 {

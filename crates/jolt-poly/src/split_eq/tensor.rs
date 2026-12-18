@@ -23,7 +23,7 @@ impl<F: Field> TensorEqTable<F> {
 
     #[track_caller]
     pub fn new_with_scaling<P: PointLike<Coord = F> + ?Sized>(point: &P, scale: F) -> Self {
-        let (outer_vars, _) = split_eq_vars(point.num_vars());
+        let outer_vars = split_eq_vars(point.num_vars()).high;
         Self::new_with_scaling_and_split(point, scale, outer_vars)
     }
 

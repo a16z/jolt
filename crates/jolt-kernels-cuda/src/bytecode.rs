@@ -42,7 +42,7 @@ pub(crate) struct Shape {
 }
 
 fn outer_vars(cycles: usize) -> usize {
-    split_eq_vars(cycles.ilog2() as usize).0
+    split_eq_vars(cycles.ilog2() as usize).high
 }
 
 pub(crate) fn split(cycles: usize, workers: usize) -> (usize, usize) {

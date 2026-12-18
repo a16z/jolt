@@ -1,4 +1,4 @@
-use super::{build_factors, split_eq_vars};
+use super::{build_factors, split_eq_vars, SplitEqVars};
 use crate::eq::alloc::{check_layout, domain_len, EqAlloc, Global};
 use crate::{BindingOrder, EqPolynomial, PointLike, Polynomial, HIGH_TO_LOW};
 use jolt_field::Field;
@@ -122,7 +122,7 @@ impl<F: Field> GruenSplitEqPolynomial<F> {
         if point.is_empty() {
             return (point, point);
         }
-        let (split, _) = split_eq_vars(point.len());
+        let split = split_eq_vars(point.len()).high;
         match binding_order {
             BindingOrder::LowToHigh => {
                 let head = &point[..point.len() - 1];
@@ -139,13 +139,13 @@ impl<F: Field> GruenSplitEqPolynomial<F> {
     /// Bytes [`Self::new`] requests for a nonempty `vars`-variable point bound
     /// [`BindingOrder::LowToHigh`], or `None` past `usize::MAX`: the copied
     /// point and the [`EqPolynomial::evals_cached_msb`] tables over the point
-    /// without its last variable, split as [`split_eq_vars`] returns
-    /// `(high, low)` into `2P - 1` out entries for `P = 2^high` and `H - 1` in
+    /// without its last variable, split as [`split_eq_vars`] returns `high`
+    /// and `low` into `2P - 1` out entries for `P = 2^high` and `H - 1` in
     /// entries for `H = 2^low`, with their `vars + 1` `Vec` headers. The empty
     /// point's layout differs. Excludes allocator slack.
     pub fn low_to_high_bytes(vars: usize) -> Option<usize> {
         let pow2 = |bits: usize| 1usize.checked_shl(u32::try_from(bits).ok()?);
-        let (high, low) = split_eq_vars(vars);
+        let SplitEqVars { high, low } = split_eq_vars(vars);
         let out = pow2(high)?;
         let inner = pow2(low)?;
         vars.checked_add(out.checked_mul(2)?)?
@@ -231,7 +231,7 @@ impl<F: Field> GruenSplitEqPolynomial<F> {
 
         let window_size = core::cmp::min(window_size, self.current_index);
         let head_len = self.current_index.saturating_sub(window_size);
-        let (split, _) = split_eq_vars(self.point.len());
+        let split = split_eq_vars(self.point.len()).high;
 
         let head_out_bits = core::cmp::min(head_len, split);
         let head_in_bits = head_len.saturating_sub(head_out_bits);

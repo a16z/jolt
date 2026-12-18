@@ -56,7 +56,7 @@ struct AdviceShard {
 
 impl AdviceShard {
     fn new(vars: usize, workers: usize) -> Self {
-        let (high, _) = split_eq_vars(vars);
+        let high = split_eq_vars(vars).high;
         let split = high.max(workers.ilog2() as usize).min(vars);
         let outer = 1usize << split;
         let active = workers.min(outer);

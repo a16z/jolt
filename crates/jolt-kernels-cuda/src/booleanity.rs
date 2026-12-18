@@ -83,7 +83,7 @@ impl Histogram {
         if local < MIN_CYCLES {
             return Err(Decline::BelowMinimumSize);
         }
-        let high = 1usize << split_eq_vars(log_t).0;
+        let high = 1usize << split_eq_vars(log_t).high;
         // Unreachable past MIN_CYCLES with at most 8 workers; guards masses' chunks_exact.
         if high < cx.workers {
             return Err(Decline::BelowMinimumSize);

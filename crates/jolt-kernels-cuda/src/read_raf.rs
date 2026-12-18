@@ -218,7 +218,7 @@ impl DeviceKernel<Relation> for ReadRaf {
         }
         let columns = virtuals + 1;
         let local = cycles / workers;
-        let high = 1usize << split_eq_vars(log).0;
+        let high = 1usize << split_eq_vars(log).high;
         if LastRound::HOST.reached(local / 2) {
             return Err(Decline::BelowMinimumSize);
         }

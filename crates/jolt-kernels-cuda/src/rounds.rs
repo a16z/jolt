@@ -190,7 +190,7 @@ impl RoundScratch {
     }
 
     pub(crate) fn fields_for(rounds: usize, workers: usize, terms: usize) -> usize {
-        let outer = 1usize << split_eq_vars(rounds).0;
+        let outer = 1usize << split_eq_vars(rounds).high;
         let pairs = 1usize << (rounds - 1);
         let weights = 2 * (pairs / outer + outer / workers);
         weights + terms * (1 + (pairs / workers).div_ceil(THREADS as usize))

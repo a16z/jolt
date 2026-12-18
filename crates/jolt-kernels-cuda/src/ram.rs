@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use jolt_cuda::{Context, CudaError, Lane, Violation};
-use jolt_poly::{split_eq_vars, TensorEqTable};
+use jolt_poly::{split_eq_vars, SplitEqVars, TensorEqTable};
 
 use crate::rounds::{upload, Buffer};
 use crate::Scalar;
@@ -9,11 +9,11 @@ use crate::Scalar;
 /// Inner variables of the RAM address equality table, which the value scan
 /// indexes on the device.
 pub(crate) fn address_log_width(log_k: usize) -> usize {
-    split_eq_vars(log_k).1
+    split_eq_vars(log_k).low
 }
 
 pub(crate) fn address_eq_fields(log_k: usize) -> usize {
-    let (high, low) = split_eq_vars(log_k);
+    let SplitEqVars { high, low } = split_eq_vars(log_k);
     (1usize << low) + (1usize << high)
 }
 

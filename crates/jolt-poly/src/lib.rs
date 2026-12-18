@@ -98,7 +98,7 @@ pub use one_hot::{OneHotIndexOrder, OneHotPolynomial};
 pub use point::{Endianness, Point, PointLike, PointRef, HIGH_TO_LOW, LOW_TO_HIGH};
 pub use split_eq::{
     gruen_mul_linear, gruen_recover_endpoint, split_eq_vars, GruenRound, GruenRoundMut,
-    GruenSplitEqPolynomial, PreparedLinearRecovery, TensorEqTable,
+    GruenSplitEqPolynomial, PreparedLinearRecovery, SplitEqVars, TensorEqTable,
 };
 pub use univariate::{UnivariatePoly, UnivariatePolynomial};
 
