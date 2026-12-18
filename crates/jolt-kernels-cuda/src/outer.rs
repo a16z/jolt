@@ -18,8 +18,8 @@ use jolt_witness::RandomAccessRows;
 
 use crate::abi::OuterKernels;
 use crate::resident::ResidentTrace;
-use crate::rounds::{combine, download, round_error, upload, Buffer, Factors, HOST_PAIRS};
-use crate::slot::{device_error, Decline, Kernel, Plan, PlanContext};
+use crate::rounds::{combine, download, upload, Buffer, Factors, HOST_PAIRS};
+use crate::slot::{device_error, round_error, Decline, Kernel, Plan, PlanContext};
 use crate::uniskip::{Next, Paired};
 use crate::Scalar;
 
@@ -93,7 +93,7 @@ pub(crate) enum Scan {
     Rows {
         next: Next,
         eq: Factors,
-        uniskip: bool,
+        kernel: RowKernel,
     },
     Tables {
         next: Next,
@@ -106,22 +106,62 @@ pub(crate) enum Scan {
     },
 }
 
+/// A row kernel with the inner-factor scales that its `eq` layout holds.
+#[derive(Clone, Copy)]
+pub(crate) enum RowKernel {
+    Uniskip([Scalar; 5]),
+    Openings([Scalar; 2]),
+}
+
+impl RowKernel {
+    fn scales(&self) -> &[Scalar] {
+        match self {
+            Self::Uniskip(scales) => scales,
+            Self::Openings(scales) => scales,
+        }
+    }
+
+    fn columns(&self) -> usize {
+        match self {
+            Self::Uniskip(_) => NODES,
+            Self::Openings(_) => INPUTS,
+        }
+    }
+
+    /// The bounds contract of `outer_uniskip` and `outer_openings`: one
+    /// `width`-sized table per scale, then one outer weight per `width` terms.
+    fn check(&self, eq: &Factors) -> Result<(), CudaError> {
+        let layout = (eq.width > 0 && eq.terms.is_multiple_of(eq.width))
+            .then(|| self.scales().len() * eq.width + eq.terms / eq.width);
+        if layout == Some(eq.values.len()) {
+            return Ok(());
+        }
+        Err(CudaError::Contract {
+            operation: "outer row factors",
+            violation: Violation::LengthMismatch {
+                from: eq.values.len(),
+                to: layout.unwrap_or_default(),
+            },
+        })
+    }
+}
+
 impl CudaOuter {
     fn rows<const N: usize>(
         &self,
         cycle: &[Scalar],
-        scales: &[Scalar],
+        kernel: RowKernel,
     ) -> Result<[Scalar; N], CudaError> {
         let (outer, inner) = cycle.split_at(cycle.len().div_ceil(2));
         let outer = EqPolynomial::evals(outer, None);
         let inner = EqPolynomial::evals(inner, None);
-        let factors = Factors::shards(&inner, &outer, scales, self.trace.workers());
+        let factors = Factors::shards(&inner, &outer, kernel.scales(), self.trace.workers());
         combine(
             self.trace
                 .outer(self.next.iter().zip(factors).map(|(&next, eq)| Scan::Rows {
                     next,
                     eq,
-                    uniskip: N == NODES,
+                    kernel,
                 }))?,
         )
     }
@@ -135,17 +175,15 @@ impl OuterScanner<Scalar> for CudaOuter {
     ) -> Result<[Scalar; NODES], KernelError<Scalar>> {
         let radix = Scalar::from_u128(1 << 64);
         let first = Scalar::one() - stream;
-        self.rows(
-            cycle,
-            &[
-                first,
-                first * radix,
-                stream,
-                stream * radix,
-                stream * radix * radix,
-            ],
-        )
-        .map_err(device_error)
+        let scales = [
+            first,
+            first * radix,
+            stream,
+            stream * radix,
+            stream * radix * radix,
+        ];
+        self.rows(cycle, RowKernel::Uniskip(scales))
+            .map_err(device_error)
     }
 
     fn materialize(&self, coefficients: &[[Scalar; 4]]) -> Result<(), KernelError<Scalar>> {
@@ -197,9 +235,9 @@ impl OuterScanner<Scalar> for CudaOuter {
         }
     }
 
-    fn openings(&self, cycle: &[Scalar]) -> Result<Vec<Scalar>, SumcheckKernelError<Scalar>> {
-        self.rows::<INPUTS>(cycle, &[Scalar::one(), Scalar::from_u128(1 << 64)])
-            .map(Vec::from)
+    fn openings(&self, cycle: &[Scalar]) -> Result<[Scalar; INPUTS], SumcheckKernelError<Scalar>> {
+        let scales = [Scalar::one(), Scalar::from_u128(1 << 64)];
+        self.rows(cycle, RowKernel::Openings(scales))
             .map_err(round_error)
     }
 }
@@ -267,7 +305,10 @@ impl OuterWorker {
         let stream = context.stream(Lane::Compute);
         let live = (rows.len() / size_of::<JoltTraceRow>()) as u64;
         let (terms, columns) = match &scan {
-            Scan::Rows { eq, uniskip, .. } => (eq.terms, if *uniskip { NODES } else { INPUTS }),
+            Scan::Rows { eq, kernel, .. } => {
+                kernel.check(eq)?;
+                (eq.terms, kernel.columns())
+            }
             Scan::Round { eq, .. } => (eq.terms, 3),
             Scan::Tables { local, .. } => (*local, 0),
         };
@@ -278,27 +319,34 @@ impl OuterWorker {
         const GROUPS: u32 = OuterKernels::<Scalar>::OPENING_GROUPS;
         let (blocks, groups) = match &scan {
             Scan::Rows {
-                eq, uniskip: false, ..
+                eq,
+                kernel: RowKernel::Openings(_),
+                ..
             } if GROUPS > 1 => (n / eq.width as u32, GROUPS),
             _ => (n.div_ceil(THREADS), 1),
         };
         let grid = Grid::new(blocks * groups, THREADS);
         let mut partials = Buffer::alloc(stream, blocks as usize * columns)?;
         let reserve = match &scan {
-            Scan::Rows { uniskip: true, .. } => Some(terms),
+            Scan::Rows {
+                kernel: RowKernel::Uniskip(_),
+                ..
+            } => Some(terms),
             _ => None,
         };
         match scan {
-            Scan::Rows { next, eq, uniskip } => {
+            Scan::Rows { next, eq, kernel } => {
                 let weights = upload(stream, &eq.values)?;
                 let width = eq.width as u32;
-                // SAFETY: live bounds all row reads. Factors::shards supplies
-                // one width per scale and terms/width high weights. Each
-                // block emits one partial per column in its group. Grouped
-                // openings have one block per outer weight in each group.
+                // SAFETY: live bounds all row reads. RowKernel::check gave eq
+                // the five (uni-skip) or two (openings) width-sized factors
+                // the launched kernel reads, then terms/width high weights.
+                // Each block emits one partial per column in its group.
+                // Grouped openings have one block per outer weight in each
+                // group.
                 unsafe {
-                    if uniskip {
-                        self.kernels.outer_uniskip.launch(
+                    match kernel {
+                        RowKernel::Uniskip(_) => self.kernels.outer_uniskip.launch(
                             stream,
                             grid,
                             rows,
@@ -309,9 +357,8 @@ impl OuterWorker {
                             &weights,
                             width,
                             &mut partials,
-                        )?;
-                    } else {
-                        self.kernels.outer_openings.launch(
+                        )?,
+                        RowKernel::Openings(_) => self.kernels.outer_openings.launch(
                             stream,
                             grid,
                             rows,
@@ -322,7 +369,7 @@ impl OuterWorker {
                             &weights,
                             width,
                             &mut partials,
-                        )?;
+                        )?,
                     }
                 }
             }

@@ -17,9 +17,9 @@ use crate::abi::InputKernels;
 use crate::claim_reduction::Reduction;
 use crate::prefix::dimension;
 use crate::resident::{ResidentTrace, Runtime};
-use crate::rounds::{combine, download, round_error, upload, Buffer, Factors, HOST_PAIRS};
+use crate::rounds::{combine, download, upload, Buffer, Factors, HOST_PAIRS};
 use crate::shift::Shift;
-use crate::slot::{Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::slot::{round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/input.fatbin"));
