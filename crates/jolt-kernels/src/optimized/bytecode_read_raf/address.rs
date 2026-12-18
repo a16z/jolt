@@ -6,7 +6,7 @@ use super::{
     JoltWitnessPlane, KernelError, MultilinearEvaluation, ProveRounds, ProverInputs, StageVal,
     SumcheckInputClaims, SumcheckKernel, SumcheckKernelError, SumcheckOutputClaims, UnivariatePoly,
 };
-use crate::optimized::support::RoundOrder;
+use crate::optimized::support::{RoundChallenges, RoundOrder};
 use crate::MaybeAllocative;
 use std::ops::Range;
 
@@ -101,8 +101,7 @@ pub trait BytecodeAddressScanner<F: JoltField>: Send + MaybeAllocative + Sized +
             scanner: self,
             count,
             openings,
-            rounds: RoundOrder::new(inputs.relation.rounds()),
-            challenges: Vec::new(),
+            rounds: RoundOrder::with_challenges(inputs.relation.rounds()),
             bound: None,
         }))
     }
@@ -113,8 +112,7 @@ struct DeviceBytecodeAddress<F: JoltField, S> {
     scanner: S,
     count: usize,
     openings: Vec<Option<(usize, F)>>,
-    rounds: RoundOrder,
-    challenges: Vec<F>,
+    rounds: RoundOrder<RoundChallenges<F>>,
     bound: Option<Vec<F>>,
 }
 
@@ -136,8 +134,7 @@ impl<F: JoltField, S: BytecodeAddressScanner<F>> ProveRounds<F, SumcheckKernelEr
             .scanner
             .sample(bind, 1 << (self.num_rounds() - round - 1))?;
         if let Some(r) = bind {
-            self.challenges.push(r);
-            self.rounds.advance();
+            self.rounds.push(r);
         }
         self.rounds.record_message();
         Ok(round_poly_from_skipped_evals(&evals, previous_claim))
@@ -151,10 +148,8 @@ impl<F: JoltField, S: BytecodeAddressScanner<F>> ProveRounds<F, SumcheckKernelEr
                 reason: "wrong number of bound bytecode stage terms",
             });
         }
-        self.challenges.push(bind);
-        self.challenges.reverse();
         self.bound = Some(bound);
-        self.rounds.advance();
+        self.rounds.push(bind);
         Ok(())
     }
 }
@@ -181,7 +176,15 @@ impl<F: JoltField, S: BytecodeAddressScanner<F>> SumcheckKernel<F> for DeviceByt
             })?;
         // Weights multiply the pushforwards only. Subtracting RAF recovers
         // the committed raw values even if the batching gamma was zero.
-        let int = IdentityPolynomial::new(self.num_rounds()).evaluate(&self.challenges);
+        let point: Vec<F> = self
+            .rounds
+            .progress()
+            .as_slice()
+            .iter()
+            .rev()
+            .copied()
+            .collect();
+        let int = IdentityPolynomial::new(self.num_rounds()).evaluate(&point);
         let val_stages = self
             .openings
             .iter()
