@@ -4,20 +4,19 @@ use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Violation
 use jolt_field::Zero;
 use jolt_kernels::__device::{BytecodeCycleInput, BytecodeCycleScanner, BytecodeCycleStep};
 use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
-use jolt_poly::TensorEqTable;
 use jolt_riscv::JoltTraceRow;
 use jolt_verifier::stages::relations::ConcreteSumcheck;
 use jolt_verifier::stages::stage6b::bytecode_read_raf::BytecodeReadRafCycle;
 use jolt_witness::JoltWitnessPlane;
 
 use crate::abi::BYTECODE_MAX_DEGREE;
-use crate::bytecode::{split, BytecodeWorker, STAGES};
+use crate::bytecode::{extend_factors, split, BytecodeWorker, STAGES};
 use crate::hot::Hot;
 use crate::one_hot::{self, Kernels, Layout, Shape, Tables, GATHER_PAIRS};
 use crate::prefix::dimension;
 use crate::resident::{ResidentTrace, Runtime};
-use crate::rounds::{download, round_error, upload, Buffer, THREADS};
-use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::rounds::{download, upload, Buffer, THREADS};
+use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 pub(crate) struct BytecodeCycle;
@@ -143,11 +142,7 @@ impl BytecodeCycleScanner<Scalar> for CudaBytecodeCycle {
             .map(|_| Vec::with_capacity((terms + fused.len()) * (width + height)))
             .collect::<Vec<_>>();
         for (point, weight) in input.terms.iter().chain(fused) {
-            let eq = TensorEqTable::new_with_scaling(point, *weight);
-            for (part, high) in factors.iter_mut().zip(eq.e_out().chunks_exact(height)) {
-                part.extend_from_slice(eq.e_in());
-                part.extend_from_slice(high);
-            }
+            extend_factors(&mut factors, point, *weight, self.trace.cycles);
         }
         let chunks: Arc<[Scalar]> = input.chunk_eqs.iter().flatten().copied().collect();
         let requests = factors

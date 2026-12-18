@@ -11,8 +11,10 @@ use jolt_witness::JoltWitnessPlane;
 use crate::abi::BytecodeKernels;
 use crate::bytecode::ProductTables;
 use crate::resident::{ResidentTrace, Runtime};
-use crate::rounds::{round_error, Buffer, HOST_PAIRS};
-use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext, TraceUse};
+use crate::rounds::{Buffer, HOST_PAIRS};
+use crate::slot::{
+    device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext, TraceUse,
+};
 use crate::Scalar;
 
 type Device = <Scalar as AbiType>::Device;
