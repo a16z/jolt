@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797576708951,
+  "lastUpdate": 1797582971805,
   "repoUrl": "https://github.com/a16z/jolt",
   "entries": {
     "Benchmarks": [
@@ -288706,6 +288706,270 @@ window.BENCHMARK_DATA = {
           {
             "name": "stdlib-mem",
             "value": 888732,
+            "unit": "KB",
+            "extra": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "8365992+moodlezoup@users.noreply.github.com",
+            "name": "Michael Zhu",
+            "username": "moodlezoup"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e1f6c6446a1ddb1d9ad88ed934973d18011d8765",
+          "message": "feat(cuda): share the final RAM image with the output check (#2612)\n\n* Charge the output check workspace to the worker holding final RAM\n\n* Use the resident final image and defer trace upload for address-only checks\n\n* Run RAM output-check folds over the final image on worker zero\n\nBuild the mask and final-minus-public columns once, reuse split-eq and fused bind kernels, then hand the bound rows to the optimized host kernel for the sparse tail, final opening and derived checks. A standalone output check admits only address scratch. Exercise both schedules on a fresh session and register the scanner in strict proofs and the campaign.\n\n* Include live output tables in the RAM gather peak\n\n* Make the output completion check explicit\n\n* Account for the deferred shared fold and check output rounds before table access\n\n* Keep the output round check at the message boundary\n\n* Count deferred folds for every worker sharing an output device\n\n* Use direct cubic coefficients for RAM output checks\n\nSample the two endpoints and the quadratic term in the active-slice CPU fold, matching the CUDA scan. Check the endpoint sum and multiply by the Gruen factor without factorial inversions. Start the first GPU sample when preparing the tables and return up to 512 pairs for the active-slice tail.\n\n* Project RAM output rows before binding low addresses on the host\n\nA contiguous IO mask has at most two partial rows at the split-eq boundary. Sum high-weighted differences within each mask class on the device, reuse the active-slice rounds on the resulting columns, and fold the full final image once at the low challenges. Keep an independent image for the opening after RAM read/write releases its copy.\n\n* refactor(cuda): name the public-word offset val_io_start\n\nRamOutputColumns carried the start of the public-word slice as io_start,\nassigned from val_io.lo right beside io_mask, whose start is the IO mask\nstart. The two differ whenever the first public segment does not begin\nat the mask start, for example a guest with no inputs. Rename the field,\nthe projection request field, the output_project ABI parameters and the\nkernel parameters to val_io_start and val_io_len so the offset of the\nval_io slice cannot be mistaken for the mask start. The generated header\nlists parameter types only and is unchanged.\n\n* fix(cuda): report RAM output contract failures by their cause\n\nEvery RAM output contract failure used to read \"RAM output projection:\nthe requested allocation is absent from this worker\", including image\nand height mismatches, an oversized public slice, malformed row cuts and\na fold whose weights do not match the table width. Split the projection\nguard so each check returns LengthMismatch with the failing pair under\nthe projection, public-word or row-cut operation, and give the fold its\nown operation, keeping MissingAllocation for absent fold tables only.\n\nThe projection SAFETY comment credited for_output with checking\nlen = height x width. for_output only compares the resident image length\nwith the host image or uploads it; the factorization comes from the\nguard in scan. Name the guard and state each buffer bound the launch\nrelies on.\n\n* fix(cuda): check RAM output geometry structurally\n\nThe projection guard required height == 2^floor(log2 len / 2), which\nrestates jolt-poly's LowToHigh Gruen split. If that split ever moved the\nodd variable, every CUDA RAM output projection would abort after\nadmission while the CPU path kept working. The launches need only\nstructural facts: len and height are powers of two, len is at most 2^31,\nand height is at most twice width = len / height so the fold's row\noutputs and weights fit in the three-row scratch. The host already\nrejects a projection whose length differs from three of its own widths.\nCheck exactly those facts and state the fold's bound in its SAFETY\ncomment. Honest shapes pass both forms of the guard.\n\n* test(cuda): cover a RAM output mask inside one unaligned row\n\nThe GPU output test's masks gave the same row cuts with or without the\nclamp in ram_output_with_scanner that keeps a mask contained in one row\nfrom producing end < begin. Add the mask 1..100 at width 128, whose cuts\nare [0, 1, 1, 1] with the clamp and [0, 1, 0, 1] without it. The case\nholds the nonzero DRAM word at 8 and the output word, and the reference\nbackend remains the oracle for its rounds and opening.\n\n* docs(cuda): describe residency created by an address-only slot\n\nTraceUse::AddressOnly lets the RAM output check create and park\nResidentTrace without uploading rows, so the slot that creates the\nresidency is no longer always the one that uploads. The scaffolding spec\nsaid the upload span nests in the creating slot's prepare span, and the\nshared-overhead record said the first consumer uploads the rows. Say\nthat the first admitted slot that needs rows uploads them. The profiling\nguide also only described transfers for an uploaded trace; an\naddress-only session still reports transfers, with trace_bytes 0 and no\ntrace_upload_gbps.\n\n* docs(cuda): describe the RAM output seam and its round comparison accurately\n\nThe merged spec said RamOutputScanner routes the projection and that only\njolt-kernels-cuda implements it. The projection comes from the device\nslot's callback passed to ram_output_with_scanner, the scanner only folds,\nand the CPU kernel names the seam through the uninhabited Infallible. The\ncheck_rounds comment covered only RAM read/write's quadratic rounds, while\nthe output test also compares RamAddressKernel's constant inactive rounds.\nA summary without uploads serializes trace_upload_gbps as null.\n\n* test(cuda): keep the in-row RAM output mask off the nonzero words\n\nThe 1..100 mask covered DRAM word 8, so its input claim was nonzero while\nthe test checked the rounds against a zero claim. Use 9..100, and add\ncommon to the CUDA path filter since the test now depends on it.\n\n---------\n\nCo-authored-by: Ben Hamlin <hamlinb@galois.com>\nCo-authored-by: Alberto Centelles <centelles.alberto@gmail.com>\nCo-authored-by: Justin Thaler <39494992+GUJustin@users.noreply.github.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-17T23:16:11-08:00",
+          "tree_id": "ed525b07398369fe45445d3216e72b8f78368bbc",
+          "url": "https://github.com/a16z/jolt/commit/e1f6c6446a1ddb1d9ad88ed934973d18011d8765"
+        },
+        "date": 1797582960809,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "advice-demo-time",
+            "value": 3.9807,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "advice-demo-mem",
+            "value": 888388,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "alloc-time",
+            "value": 1.4819,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "alloc-mem",
+            "value": 464240,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-mem",
+            "value": 464084,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-mem",
+            "value": 463916,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-time",
+            "value": 0.8043,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-mem",
+            "value": 464040,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-mem",
+            "value": 887856,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-time",
+            "value": 1.7834,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-mem",
+            "value": 464068,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-time",
+            "value": 4.7562,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-mem",
+            "value": 463572,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-time",
+            "value": 5.6621,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-mem",
+            "value": 131132,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "modinv-time",
+            "value": 1.9409,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "modinv-mem",
+            "value": 888796,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-time",
+            "value": 0.6249,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-mem",
+            "value": 463408,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-time",
+            "value": 0.4579,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-mem",
+            "value": 463756,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-time",
+            "value": 25.5473,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-mem",
+            "value": 463788,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "random-time",
+            "value": 5.6214,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "random-mem",
+            "value": 463780,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-time",
+            "value": 35.6789,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-mem",
+            "value": 746984,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-time",
+            "value": 17.7496,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-mem",
+            "value": 605852,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-time",
+            "value": 73.2556,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-mem",
+            "value": 621108,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-time",
+            "value": 1.8269,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-mem",
+            "value": 464096,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-time",
+            "value": 2.1115,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-mem",
+            "value": 464288,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-time",
+            "value": 19.1704,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-mem",
+            "value": 888324,
             "unit": "KB",
             "extra": ""
           }
