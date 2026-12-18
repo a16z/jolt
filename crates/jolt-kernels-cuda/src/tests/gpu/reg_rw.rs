@@ -1,3 +1,8 @@
+#![expect(
+    clippy::indexing_slicing,
+    reason = "fixture indices are in the 128-register domain"
+)]
+
 use std::any::type_name;
 
 use jolt_claims::protocols::jolt::geometry::dimensions::REGISTER_ADDRESS_BITS;
@@ -21,10 +26,6 @@ use crate::reg_rw::{CudaRegisterScanner, RegRw};
 use crate::{CudaBackend, CudaConfig, Policy, Scalar};
 
 #[test]
-#[expect(
-    clippy::indexing_slicing,
-    reason = "fixture indices are in the 128-register domain"
-)]
 fn register_window_binds_and_operand_openings_match_reference() {
     let log_t = 9;
     let mut state = [0; 128];

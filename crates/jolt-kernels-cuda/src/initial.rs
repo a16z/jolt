@@ -38,19 +38,50 @@ impl CudaBackend {
 struct Advice {
     values: Vec<Scalar>,
     eq: TensorEqTable<Scalar>,
+    shard: AdviceShard,
 }
 
 pub(crate) struct InitialRequest {
     advice: Arc<[Advice]>,
     worker: usize,
-    workers: usize,
+}
+
+#[derive(Clone, Copy)]
+struct AdviceShard {
+    split: usize,
+    width: usize,
+    high: usize,
+    active: usize,
+}
+
+impl AdviceShard {
+    fn new(vars: usize, workers: usize) -> Self {
+        let split = (vars / 2).max(workers.ilog2() as usize).min(vars);
+        let outer = 1usize << split;
+        let active = workers.min(outer);
+        Self {
+            split,
+            width: 1usize << (vars - split),
+            high: outer / active,
+            active,
+        }
+    }
+
+    fn words(self) -> usize {
+        self.width * self.high
+    }
+
+    fn blocks(self) -> usize {
+        self.words().div_ceil(THREADS as usize)
+    }
+
+    /// The device scalars `InitialKernels::evaluate` allocates for one shard.
+    fn fields(self) -> usize {
+        self.words() + self.width + self.high + self.blocks() + 1
+    }
 }
 
 impl Advice {
-    fn split(vars: usize, workers: usize) -> usize {
-        (vars / 2).max(workers.ilog2() as usize).min(vars)
-    }
-
     fn plan(cx: PlanContext, vars: usize) -> Result<Plan, Decline> {
         if vars >= u32::BITS as usize {
             return Err(Decline::UnsupportedShape(
@@ -59,16 +90,11 @@ impl Advice {
         }
         // Each worker evaluates its shards sequentially. The largest domain
         // bounds both the active worker set and every local buffer.
-        let split = Self::split(vars, cx.workers);
-        let outer = 1usize << split;
-        let width = 1usize << (vars - split);
-        let active = cx.workers.min(outer);
-        let high = outer / active;
-        let words = width * high;
-        let fields = words + width + high + words.div_ceil(THREADS as usize) + 1;
+        let shard = AdviceShard::new(vars, cx.workers);
+        let bytes = shard.fields() * size_of::<<Scalar as AbiType>::Device>();
         cx.plan(TraceUse::AddressOnly, |worker| {
-            if worker < active {
-                fields * size_of::<<Scalar as AbiType>::Device>()
+            if worker < shard.active {
+                bytes
             } else {
                 0
             }
@@ -122,10 +148,15 @@ impl RamInitialOpeningEvaluation<Scalar> for CudaInitial {
             results.push(match opening.resolve(witness)? {
                 InitialValue::Image(value) => Some(value),
                 InitialValue::Advice { table, point } => {
-                    let split = Advice::split(point.len(), workers);
+                    let shard = AdviceShard::new(point.len(), workers);
                     advice.push(Advice {
                         values: table,
-                        eq: TensorEqTable::new_with_scaling_and_split(point, Scalar::one(), split),
+                        eq: TensorEqTable::new_with_scaling_and_split(
+                            point,
+                            Scalar::one(),
+                            shard.split,
+                        ),
+                        shard,
                     });
                     None
                 }
@@ -136,7 +167,6 @@ impl RamInitialOpeningEvaluation<Scalar> for CudaInitial {
         let requests = (0..workers).map(|worker| InitialRequest {
             advice: Arc::clone(&advice),
             worker,
-            workers,
         });
         let mut sums = vec![Scalar::zero(); advice.len()];
         for shard in trace.initial(requests).map_err(device_error)? {
@@ -180,26 +210,30 @@ impl InitialKernels<Scalar> {
     ) -> Result<Vec<Scalar>, CudaError> {
         let stream = context.stream(Lane::Compute);
         let mut answers = Vec::with_capacity(request.advice.len());
+        let mismatch = |from: usize, to: usize| CudaError::Contract {
+            operation: "initial RAM advice shard",
+            violation: Violation::LengthMismatch { from, to },
+        };
         for advice in request.advice.iter() {
-            let inner = advice.eq.e_in();
-            let outer = advice.eq.e_out();
-            let high = outer.len().div_ceil(request.workers);
-            let Some(chunk) = outer.chunks_exact(high).nth(request.worker) else {
+            let shard = advice.shard;
+            if request.worker >= shard.active {
                 answers.push(Scalar::zero());
                 continue;
-            };
-            let words = inner.len() * high;
+            }
+            let inner = advice.eq.e_in();
+            let outer = advice.eq.e_out();
+            if inner.len() != shard.width {
+                return Err(mismatch(inner.len(), shard.width));
+            }
+            let chunk = outer
+                .chunks_exact(shard.high)
+                .nth(request.worker)
+                .ok_or_else(|| mismatch(outer.len(), shard.active * shard.high))?;
             let values = advice
                 .values
-                .chunks_exact(words)
+                .chunks_exact(shard.words())
                 .nth(request.worker)
-                .ok_or(CudaError::Contract {
-                    operation: "initial RAM advice shard",
-                    violation: Violation::LengthMismatch {
-                        from: advice.values.len(),
-                        to: inner.len() * outer.len(),
-                    },
-                })?;
+                .ok_or_else(|| mismatch(advice.values.len(), shard.active * shard.words()))?;
             let packed: Vec<_> = values
                 .iter()
                 .chain(inner)
@@ -209,9 +243,9 @@ impl InitialKernels<Scalar> {
                 .collect();
             let mut input = Buffer::alloc(stream, packed.len())?;
             input.copy_in(stream, 0, &packed)?;
-            let n = dimension(words)?;
-            let blocks = n.div_ceil(THREADS);
-            let mut partials = Buffer::alloc(stream, blocks as usize)?;
+            let n = dimension(shard.words())?;
+            let blocks = dimension(shard.blocks())?;
+            let mut partials = Buffer::alloc(stream, shard.blocks())?;
             let mut out = Buffer::alloc(stream, 1)?;
             // SAFETY: inner and chunk are power-of-two factors of this
             // coefficient slice. Each block writes one distinct partial.
@@ -235,5 +269,25 @@ impl InitialKernels<Scalar> {
             answers.extend(download(stream, &out, 1)?);
         }
         Ok(answers)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AdviceShard;
+
+    #[test]
+    fn advice_shards_cover_the_domain_and_the_largest_bounds_smaller_ones() {
+        for workers in [1, 2, 4, 8] {
+            for vars in 0..u32::BITS as usize {
+                let shard = AdviceShard::new(vars, workers);
+                assert_eq!(shard.active * shard.words(), 1usize << vars);
+                assert_eq!(shard.active * shard.high, 1usize << shard.split);
+                for smaller in (0..vars).map(|small| AdviceShard::new(small, workers)) {
+                    assert!(smaller.active <= shard.active);
+                    assert!(smaller.fields() <= shard.fields());
+                }
+            }
+        }
     }
 }

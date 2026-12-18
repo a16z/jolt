@@ -172,20 +172,23 @@ extern "C" __global__ void val_lt_bind__##suffix(                               
 }                                                                                             \
 extern "C" __global__ void val_native__##suffix(                                              \
     const uint8_t *rows, unsigned live, uint64_t lowest, unsigned words,                      \
-    const F *address, unsigned width, const F *lt, unsigned high, unsigned low, F *out) {     \
-    val::native<F>({rows, live, lowest, words, address, width}, {lt, high, low, 1}, out);     \
+    const F *address, unsigned log_width, const F *lt, unsigned high, unsigned log_low,       \
+    F *out) {                                                                                 \
+    val::native<F>({rows, live, lowest, words, address, log_width}, {lt, high, log_low, 1},   \
+                   out);                                                                      \
 }                                                                                             \
 extern "C" __global__ void val_first__##suffix(                                               \
     const uint8_t *rows, unsigned live, uint64_t lowest, unsigned words,                      \
-    const F *address, unsigned width, const F *lt, unsigned high, unsigned low,               \
+    const F *address, unsigned log_width, const F *lt, unsigned high, unsigned log_low,       \
     unsigned stride, F r, unsigned gather, F *dst, F *out) {                                  \
-    val::bind(val::Trace<F>{rows, live, lowest, words, address, width},                       \
-              val::Lt<F>{lt, high, low, stride}, r, gather, dst, out);                        \
+    val::bind(val::Trace<F>{rows, live, lowest, words, address, log_width},                   \
+              val::Lt<F>{lt, high, log_low, stride}, r, gather, dst, out);                    \
 }                                                                                             \
 extern "C" __global__ void val_bind__##suffix(                                                \
-    const F *src, unsigned live, const F *lt, unsigned high, unsigned low,                    \
+    const F *src, unsigned live, const F *lt, unsigned high, unsigned log_low,                \
     unsigned stride, F r, unsigned gather, F *dst, F *out) {                                  \
-    val::bind(val::Dense<F>{src, live}, val::Lt<F>{lt, high, low, stride}, r, gather, dst, out);\
+    val::bind(val::Dense<F>{src, live}, val::Lt<F>{lt, high, log_low, stride}, r, gather,     \
+              dst, out);                                                                      \
 }                                                                                             \
 extern "C" __global__ void val_reduce__##suffix(                                              \
     const F *partials, unsigned blocks, F *out) {                                             \

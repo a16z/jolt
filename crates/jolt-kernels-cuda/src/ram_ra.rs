@@ -17,8 +17,8 @@ use crate::prefix::{dimension, q_partials, MIN_CYCLES, THREADS};
 use crate::ram::{address_eq_fields, address_eq_weights};
 use crate::ram_rw::RamWorker;
 use crate::resident::{ResidentTrace, Runtime};
-use crate::rounds::{download, round_error, upload, Buffer};
-use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::rounds::{download, upload, Buffer};
+use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 pub(crate) struct RamRa;
