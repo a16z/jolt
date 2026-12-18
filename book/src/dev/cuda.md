@@ -114,18 +114,18 @@ or build them from the resident rows, and evaluate the quartic product
 while binding the selectors. The host combines the samples in worker
 order and finishes at 32 pairs per worker.
 
-Thirteen scanner seams are device-only. The optimized CPU kernels of the
+Fourteen scanner seams are device-only. The optimized CPU kernels of the
 instruction reduction, Spartan outer, Spartan product, RAM read/write
 checking, RAM output check, RAM RAF evaluation, RAM value checking,
 register read/write checking, register value evaluation, instruction read
-RAF and both phases of Booleanity and bytecode read RAF keep their own
-passes, so no CPU scanner implements the five-column
-`ClaimReductionScanner`, `OuterScanner`, `ProductScanner`,
-`RamReadWriteScanner`, `RamOutputScanner`, `RamRafScanner`,
-`RegisterScanner`, `ReadRafScanner`, `BooleanityScanner`,
-`BooleanityCycleScanner`, `BytecodeAddressScanner`,
-`BytecodeCycleScanner` or the `ValueScanner` that RAM value checking and
-register value evaluation share. Only the GPU tests
+RAF, both phases of Booleanity and bytecode read RAF, and instruction
+read-address virtualization keep their own passes, so no CPU scanner
+implements the five-column `ClaimReductionScanner`, `OuterScanner`,
+`ProductScanner`, `RamReadWriteScanner`, `RamOutputScanner`,
+`RamRafScanner`, `RegisterScanner`, `ReadRafScanner`,
+`BooleanityScanner`, `BooleanityCycleScanner`, `BytecodeAddressScanner`,
+`BytecodeCycleScanner`, `RaScanner` or the `ValueScanner` that RAM value
+checking and register value evaluation share. Only the GPU tests
 `instruction_rounds_and_claims_match_reference_for_all_tags`,
 `outer_front_rounds_and_openings_match_reference`,
 `product_uniskip_rounds_and_openings_match_reference`,
@@ -136,8 +136,9 @@ register value evaluation share. Only the GPU tests
 `register_window_binds_and_operand_openings_match_reference`,
 `register_value_reads_rows_without_a_device_handoff`,
 `read_raf_matches_reference_across_partial_and_empty_shards`,
-`booleanity_phases_match_reference_with_cold_rows_and_shard_padding` and
-`bytecode_phases_match_reference_with_padding_and_committed_values`, which
+`booleanity_phases_match_reference_with_cold_rows_and_shard_padding`,
+`bytecode_phases_match_reference_with_padding_and_committed_values` and
+`instruction_ra_matches_reference_including_disabled_groups`, which
 compare them with the reference tier, and the Strict end-to-end proofs
 check them.
 
