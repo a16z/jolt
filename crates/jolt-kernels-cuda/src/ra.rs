@@ -13,8 +13,8 @@ use crate::lookup::Lookup;
 use crate::one_hot::{self, Kernels, Layout, Shape, Tables, GATHER_PAIRS};
 use crate::prefix::dimension;
 use crate::resident::{ResidentTrace, Runtime};
-use crate::rounds::{round_error, RoundPlan, RoundScratch, THREADS};
-use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::rounds::{RoundPlan, RoundScratch, THREADS};
+use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 type Instruction = InstructionRaVirtualization<Scalar>;

@@ -86,7 +86,7 @@ if ! "${nextest[@]}" -E "$gpu" >"$log" 2>&1; then
   exit 1
 fi
 grep -E '^ +(PASS|Summary) ' "$log" || cat "$log"
-for mode in zk akita; do
+for mode in zk akita field-inline; do
   echo "Kernel overlay ($mode)"
   if ! cargo nextest run -p jolt-kernels-cuda --features "cuda,$mode" --cargo-quiet -E "$gpu" >"$log" 2>&1; then
     cat "$log"
@@ -119,9 +119,12 @@ status=0
 sanitize() {
   local tool="$1" filter="$2"
   shift 2
+  # Compute Sanitizer can crash inside its own library and kill a test
+  # process without reporting an error, so each test gets one retry. A
+  # reported error still makes the sanitizer exit 86.
   if "$sanitizer" --tool "$tool" --target-processes all --error-exitcode 86 "$@" \
-    "${nextest[@]}" -E "$filter" --test-threads 1 >"$log" 2>&1; then
-    grep -E 'Summary |SUMMARY: ' "$log" || cat "$log"
+    "${nextest[@]}" -E "$filter" --test-threads 1 --retries 1 >"$log" 2>&1; then
+    grep -E 'Summary |SUMMARY: |FLAKY |TRY [0-9]+ ' "$log" || cat "$log"
   else
     cat "$log"
     status=1

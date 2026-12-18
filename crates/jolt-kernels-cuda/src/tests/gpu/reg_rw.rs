@@ -1,3 +1,8 @@
+#![expect(
+    clippy::indexing_slicing,
+    reason = "fixture indices are in the 128-register domain"
+)]
+
 use std::any::type_name;
 
 use jolt_claims::protocols::jolt::geometry::dimensions::{TraceDimensions, REGISTER_ADDRESS_BITS};
@@ -26,10 +31,6 @@ use crate::reg_rw::{CudaRegisterScanner, RegRw};
 use crate::value::RegVal;
 use crate::{CudaBackend, CudaConfig, Policy, Scalar};
 
-#[expect(
-    clippy::indexing_slicing,
-    reason = "fixture indices are in the 128-register domain"
-)]
 fn register_rows() -> Vec<JoltTraceRow> {
     let mut state = [0; 128];
     (0..307)
