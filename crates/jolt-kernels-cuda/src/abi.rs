@@ -392,3 +392,37 @@ kernels! {
         fn booleanity_cycle(lookup: DevicePtr<u64>, pc: DevicePtr<u32>, mapped: DevicePtr<u32>, live: u32, instruction: u32, bytecode: u32, ram: u32, bits: u32, branches: DevicePtr<F>, src: DevicePtr<F>, dst: DevicePtrMut<F>, pairs: u32, width: u32, mode: u32, r: F, gamma: DevicePtr<F>, active: u32, need_one: u32, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, partials: DevicePtrMut<F>);
     }
 }
+
+kernels! {
+    pub struct BytecodeKernels<F: CudaField> {
+        /// Cover len cycles, with live <= len physical rows. 2^log_width divides
+        /// len and log_width < 32. eq holds terms+fused pairs of factors of
+        /// lengths 2^log_width and len/2^log_width. Output one len-column, or
+        /// three when fused is positive.
+        fn bytecode_coefficients(rows: DevicePtr<u8>, live: u32, len: u32, eq: DevicePtr<F>, log_width: u32, terms: u32, fused: u32, entry: F, out: DevicePtrMut<F>);
+        /// Cover len/2 pairs in whole warps. Use live PC entries and the branch
+        /// and dense tables from one_hot::Tables::step. Read one extra column
+        /// (three for fused) of len rows, or 2*len when folding into bound.
+        /// Emit degree <= BYTECODE_MAX_DEGREE partials per block unless gathering.
+        fn bytecode_cycle(pc: DevicePtr<u32>, live: u32, cols: u32, bits: u32, branches: DevicePtr<F>, src: DevicePtr<F>, dst: DevicePtrMut<F>, len: u32, width: u32, mode: u32, r: F, degree: u32, fused: u32, fold: u32, gather: u32, extra: DevicePtr<F>, bound: DevicePtrMut<F>, partials: DevicePtrMut<F>);
+        /// Cover n u64 slots of sums.
+        fn bytecode_clear(sums: DevicePtrMut<u64>, n: u32);
+        /// Cover live complete rows with PC < words. Each stage has 2^log_width
+        /// and height factors covering live rows. Use log_width < 32 and zeroed
+        /// sums of 2*LIMBS*words*stages slots. These sizes must fit u32.
+        fn bytecode_push(rows: DevicePtr<u8>, pc: DevicePtr<u32>, live: u32, words: u32, stages: u32, first: u32, end: u32, eq: DevicePtr<F>, log_width: u32, height: u32, sums: DevicePtrMut<u64>);
+        /// Cover (stages+1)*words cells. Same PC and sums as bytecode_push.
+        /// inputs has stages*(words+3) entries. data holds two entries per cell.
+        fn bytecode_terms(pc: DevicePtr<u32>, live: u32, words: u32, stages: u32, sums: DevicePtr<u64>, inputs: DevicePtr<F>, first: u32, entry: u32, weight: F, data: DevicePtrMut<F>);
+        /// Cover terms*pairs cells with whole warps. Read four fields per cell,
+        /// or bind eight into four in dst. Write two partials per block.
+        fn bytecode_sample(src: DevicePtr<F>, pairs: u32, terms: u32, fold: u32, r: F, dst: DevicePtrMut<F>, partials: DevicePtrMut<F>);
+        /// Two blocks of whole warps reduce two columns of blocks entries each.
+        fn bytecode_reduce(partials: DevicePtr<F>, blocks: u32, out: DevicePtrMut<F>);
+        /// One 1D block of whole warps with at least terms threads. Read
+        /// four fields per term and write terms output fields.
+        fn bytecode_finish(src: DevicePtr<F>, terms: u32, r: F, out: DevicePtrMut<F>);
+    }
+}
+
+pub const BYTECODE_MAX_DEGREE: usize = 10;

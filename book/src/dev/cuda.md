@@ -8,8 +8,9 @@ stage 2, Spartan shift, registers claim reduction and instruction input
 in stage 3, the initial RAM advice evaluation, register read/write and RAM
 value checking in stage 4, and RAM RA claim reduction, register value
 evaluation and instruction read RAF in stage 5. Stages 6a and 6b
-accelerate the Booleanity address and cycle phases. Dory uses BN254 Fr and
-Akita uses Fp128. PCS commitments and openings run on the host.
+accelerate the address and cycle phases of bytecode read RAF and
+Booleanity. Dory uses BN254 Fr and Akita uses Fp128. PCS commitments and
+openings run on the host.
 
 The instruction and registers claim reductions each run two scans over the
 same resident trace, and the optimized host kernel owns their rounds, output
@@ -90,6 +91,13 @@ contributions in the address rounds and folds the cycle columns. It also
 reduces the table and RAF flag openings. The host assembles the round
 polynomials and computes the RA openings from the folded columns.
 
+Bytecode read RAF accumulates cycle equality weights at the bytecode PCs.
+Each worker processes its shard and binds the dense address tables on the
+device. The optimized host kernel supplies the stage values and recovers
+the openings from the reduced tables. In stage 6b the device evaluates
+the lazy bytecode selectors alongside the cycle coefficients. At 32 pairs
+per worker it returns the bound columns to the optimized host rounds.
+
 Booleanity uses the instruction lookup indices, bytecode PCs and packed RAM
 addresses retained by stage 5. A worker builds missing columns from the
 resident rows. Instruction and bytecode padding select address zero. RAM
@@ -99,15 +107,17 @@ workers expand branch weights lazily and fuse binding with evaluation.
 At 32 pairs per worker the host gathers the bound columns and finishes
 the dense rounds. Even columns with zero batching weight are opened.
 
-Eleven scanner seams are device-only. The optimized CPU kernels of the
+Thirteen scanner seams are device-only. The optimized CPU kernels of the
 instruction reduction, Spartan outer, Spartan product, RAM read/write
 checking, RAM output check, RAM RAF evaluation, RAM value checking,
 register read/write checking, register value evaluation, instruction read
-RAF and both Booleanity phases keep their own passes, so no CPU scanner
-implements the five-column `ClaimReductionScanner`, `OuterScanner`,
-`ProductScanner`, `RamReadWriteScanner`, `RamOutputScanner`,
-`RamRafScanner`, `RegisterScanner`, `ReadRafScanner`, `BooleanityScanner`,
-`BooleanityCycleScanner` or the `ValueScanner` that RAM value checking and
+RAF and both phases of Booleanity and bytecode read RAF keep their own
+passes, so no CPU scanner implements the five-column
+`ClaimReductionScanner`, `OuterScanner`, `ProductScanner`,
+`RamReadWriteScanner`, `RamOutputScanner`, `RamRafScanner`,
+`RegisterScanner`, `ReadRafScanner`, `BooleanityScanner`,
+`BooleanityCycleScanner`, `BytecodeAddressScanner`,
+`BytecodeCycleScanner` or the `ValueScanner` that RAM value checking and
 register value evaluation share. Only the GPU tests
 `instruction_rounds_and_claims_match_reference_for_all_tags`,
 `outer_front_rounds_and_openings_match_reference`,
@@ -118,10 +128,11 @@ register value evaluation share. Only the GPU tests
 `ram_value_binds_odd_prefixes_across_shards`,
 `register_window_binds_and_operand_openings_match_reference`,
 `register_value_reads_rows_without_a_device_handoff`,
-`read_raf_matches_reference_across_partial_and_empty_shards` and
-`booleanity_phases_match_reference_with_cold_rows_and_shard_padding`, which
-compare them with the reference tier, and the Strict end-to-end proofs check
-them.
+`read_raf_matches_reference_across_partial_and_empty_shards`,
+`booleanity_phases_match_reference_with_cold_rows_and_shard_padding` and
+`bytecode_phases_match_reference_with_padding_and_committed_values`, which
+compare them with the reference tier, and the Strict end-to-end proofs
+check them.
 
 The first admitted slot that needs trace rows uploads them once per
 proof. Each CUDA worker can reuse two 4 MiB pinned buffers across proofs.

@@ -3901,6 +3901,7 @@ dependencies = [
  "jolt-poly",
  "jolt-program",
  "jolt-riscv",
+ "jolt-sumcheck",
  "jolt-verifier",
  "jolt-witness",
  "tracing",

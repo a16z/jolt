@@ -14,6 +14,8 @@ use jolt_witness::{JoltWitnessPlane, RandomAccessRows, RowSource};
 
 use crate::abi::{ClaimReductionKernels, InitialKernels, RafKernels, ShiftKernels};
 use crate::booleanity::{BooleanityRequest, BooleanityWorker};
+use crate::bytecode::{AddressRequest, BytecodeWorker};
+use crate::bytecode_cycle::CycleRequest;
 use crate::claim_reduction::{Reduction, Scan};
 use crate::hot::{Domain, HotWorker};
 use crate::initial::InitialRequest;
@@ -71,6 +73,7 @@ impl ServiceFactory for Factory {
             spartan: SpartanWorker::load(context)?,
             initial: InitialKernels::load(context)?,
             input: InputWorker::load(context)?,
+            bytecode: BytecodeWorker::load(context)?,
             hot: HotWorker::default(),
             booleanity: BooleanityWorker::load(context)?,
             lookup: LookupWorker::load(context)?,
@@ -96,6 +99,7 @@ struct Worker {
     spartan: SpartanWorker,
     initial: InitialKernels<Scalar>,
     input: InputWorker,
+    bytecode: BytecodeWorker,
     hot: HotWorker,
     booleanity: BooleanityWorker,
     lookup: LookupWorker,
@@ -126,6 +130,8 @@ enum Request {
     Booleanity(BooleanityRequest),
     Lookup,
     ReadRaf(ReadRafRequest),
+    BytecodeAddress(AddressRequest),
+    BytecodeCycle(CycleRequest),
     Reg(RegRequest),
     Ram(RamRequest),
     GatherRam(Scalar),
@@ -216,6 +222,21 @@ impl GangService for Worker {
                 )?;
                 return Ok((Reply::Tables(tables), context.take_transfers()));
             }
+            Request::BytecodeCycle(request) => self.bytecode.cycle(
+                context,
+                id,
+                Self::rows(&self.traces, id)?,
+                self.hot.get(id)?,
+                &self.one_hot,
+                request,
+            )?,
+            Request::BytecodeAddress(request) => self.bytecode.address(
+                context,
+                id,
+                Self::rows(&self.traces, id)?,
+                self.hot.get(id)?,
+                request,
+            )?,
             Request::ReadRaf(request) => {
                 self.read_raf
                     .handle(context, id, self.lookup.get(id)?, request)?
@@ -262,6 +283,7 @@ impl GangService for Worker {
                 #[cfg(not(feature = "field-inline"))]
                 self.spartan.release(id);
                 self.input.release(id);
+                self.bytecode.release(id);
                 self.read_raf.release(id);
                 self.lookup.release(id);
                 self.booleanity.release(id);
@@ -516,6 +538,20 @@ impl ResidentTrace {
                     violation: Violation::MissingAllocation,
                 }),
             })
+    }
+
+    pub fn bytecode_cycle(
+        &self,
+        requests: impl Iterator<Item = CycleRequest>,
+    ) -> Result<Vec<Vec<Scalar>>, CudaError> {
+        self.wave(requests.map(Request::BytecodeCycle))
+    }
+
+    pub fn bytecode_address(
+        &self,
+        requests: impl Iterator<Item = AddressRequest>,
+    ) -> Result<Vec<Vec<Scalar>>, CudaError> {
+        self.wave(requests.map(Request::BytecodeAddress))
     }
 
     pub fn read_raf(

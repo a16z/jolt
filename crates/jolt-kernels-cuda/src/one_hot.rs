@@ -79,6 +79,10 @@ pub(crate) struct Layout {
 }
 
 impl Layout {
+    pub fn local(self) -> usize {
+        self.local
+    }
+
     pub fn shape(self) -> Shape {
         self.shape
     }

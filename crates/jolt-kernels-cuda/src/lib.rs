@@ -10,6 +10,8 @@
 pub mod abi;
 
 mod booleanity;
+mod bytecode;
+mod bytecode_cycle;
 mod claim_reduction;
 mod hot;
 mod initial;
@@ -56,6 +58,8 @@ use jolt_openings::CommitmentScheme;
 use jolt_verifier::stages::relations::ConcreteSumcheck;
 
 use booleanity::{BooleanityAddress, BooleanityCycle};
+use bytecode::BytecodeAddress;
+use bytecode_cycle::BytecodeCycle;
 use claim_reduction::IMAGE;
 use input::Input;
 use instruction::Instruction;
@@ -155,6 +159,9 @@ impl CudaBackend {
         &self,
         mut backend: JoltBackend<Scalar, PCS>,
     ) -> JoltBackend<Scalar, PCS> {
+        backend.bytecode_read_raf_cycle = self.slot(BytecodeCycle, backend.bytecode_read_raf_cycle);
+        backend.bytecode_read_raf_address =
+            self.slot(BytecodeAddress, backend.bytecode_read_raf_address);
         backend.ram_ra_claim_reduction = self.slot(RamRa, backend.ram_ra_claim_reduction);
         backend.booleanity_address = self.slot(BooleanityAddress, backend.booleanity_address);
         backend.booleanity_cycle = self.slot(BooleanityCycle, backend.booleanity_cycle);

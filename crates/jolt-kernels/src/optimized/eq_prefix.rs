@@ -137,7 +137,6 @@ impl<F: JoltField> EqPrefix<F> {
             })
     }
 
-    #[cfg(test)]
     pub(crate) fn from_evals(values: Vec<F>) -> Self {
         assert!(values.len().is_power_of_two());
         Self {

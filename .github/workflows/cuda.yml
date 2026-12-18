@@ -18,6 +18,7 @@ on:
       - "crates/jolt-claims/**"
       - "crates/jolt-openings/**"
       - "crates/jolt-poly/**"
+      - "crates/jolt-sumcheck/**"
       - "crates/jolt-program/**"
       - "crates/jolt-verifier/**"
       - "crates/jolt-algebra/**"
