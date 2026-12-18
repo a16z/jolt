@@ -231,3 +231,45 @@ kernels! {
         fn val_reduce(partials: DevicePtr<F>, blocks: u32, out: DevicePtrMut<F>);
     }
 }
+
+kernels! {
+    pub struct RegRwKernels<F: CudaField> {
+        /// Cover live aligned TraceRows with 128-thread blocks. K=128.
+        /// A K-word header starts with five zeroed words for the union
+        /// bitmap and error flag, followed after the header by 3*K masks per 32 rows
+        /// (round up). Write a destination byte per live row, flagging
+        /// invalid operands. Disjoint buffers.
+        fn reg_masks(rows: DevicePtr<u8>, live: u32, masks: DevicePtrMut<u32>, rd: DevicePtrMut<u8>);
+        /// Same rows, masks and grid as reg_masks. Width is a power of
+        /// two in 1..=16. Data holds ceil(live/2) triples, followed by
+        /// ceil(live/4) triples. Successive widths alternate writes to these
+        /// disjoint regions, starting with the first. low holds width weights
+        /// and width suffix sums. Split eq factors cover all pairs with
+        /// log_width < 32. Write 3 partials per block. Disjoint buffers.
+        fn reg_prefix(rows: DevicePtr<u8>, live: u32, masks: DevicePtr<u32>, width: u32, low: DevicePtr<F>, gamma: F, gamma_sq: F, bind: F, data: DevicePtrMut<F>, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, partials: DevicePtrMut<F>);
+        /// Same rows and masks as reg_masks. Header now begins with C
+        /// distinct register ids below K covering all touched registers.
+        /// C is a multiple of 32 in 32..=K. One C-thread block per group
+        /// of 32 rows (round up). low holds 32 weights and 32 suffix sums.
+        /// Each group has 3*C boundary words and 4*C+1 fields, including
+        /// one increment. Write the increment, all C occupancy words, and
+        /// the other boundaries and fields of occupied columns. Zero those
+        /// of unoccupied columns only if live <= 64: the host reads groups
+        /// back whole, with canonical checks, right after this launch only
+        /// at 64 rows per worker. Disjoint buffers.
+        fn reg_materialize(rows: DevicePtr<u8>, live: u32, masks: DevicePtr<u32>, low: DevicePtr<F>, edges: DevicePtrMut<u64>, data: DevicePtrMut<F>);
+        /// Same group layout as reg_materialize, groups > 0. Group i maps
+        /// to allocated row i*step, step > 0. Launch ceil(groups/2) C-thread
+        /// blocks, each overwriting its pair's left row as reg_materialize
+        /// writes a group. Zero unoccupied columns only if groups <= 4, the
+        /// most groups a bind followed by a whole-group readback receives.
+        /// Disjoint buffers.
+        fn reg_bind(groups: u32, step: u32, edges: DevicePtrMut<u64>, data: DevicePtrMut<F>, r: F);
+        /// Same strided groups as reg_bind, groups > 0. Launch
+        /// ceil(groups/2) C-thread blocks. Split eq factors cover the pairs
+        /// with log_width < 32. Write 3 partials per block to disjoint output.
+        fn reg_samples(groups: u32, step: u32, edges: DevicePtr<u64>, data: DevicePtr<F>, gamma: F, gamma_sq: F, eq: DevicePtr<F>, log_width: u32, inner: u32, outer: u32, partials: DevicePtrMut<F>);
+        /// One block of full warps per endpoint, reading blocks partials.
+        fn reg_reduce(partials: DevicePtr<F>, blocks: u32, out: DevicePtrMut<F>);
+    }
+}

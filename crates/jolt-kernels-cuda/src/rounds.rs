@@ -227,8 +227,17 @@ pub(crate) fn download(
     buffer: &Buffer,
     count: usize,
 ) -> Result<Vec<Scalar>, CudaError> {
+    download_at(stream, buffer, 0, count)
+}
+
+pub(crate) fn download_at(
+    stream: Stream<'_>,
+    buffer: &Buffer,
+    offset: usize,
+    count: usize,
+) -> Result<Vec<Scalar>, CudaError> {
     let mut bits = vec![Zeroable::zeroed(); count];
-    buffer.copy_out_bits(stream, 0, &mut bits)?;
+    buffer.copy_out_bits(stream, offset, &mut bits)?;
     bits.into_iter().map(Scalar::read).collect()
 }
 

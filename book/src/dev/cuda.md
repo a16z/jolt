@@ -5,9 +5,9 @@ selection. It accelerates stage 1 Spartan outer and stage 2 Spartan product on
 the ordinary RV64 profile. Both profiles accelerate instruction claim
 reduction, RAM read/write, RAM output check and RAM RAF evaluation in
 stage 2, Spartan shift, registers claim reduction and instruction input
-in stage 3, and the initial RAM advice evaluation and RAM value checking
-in stage 4. Dory uses BN254 Fr and Akita uses Fp128. PCS commitments and
-openings run on the host.
+in stage 3, and the initial RAM advice evaluation, register read/write and
+RAM value checking in stage 4. Dory uses BN254 Fr and Akita uses Fp128.
+PCS commitments and openings run on the host.
 
 Each claim reduction runs two scans over the same resident trace, and the
 optimized host kernel owns its rounds, output claims and derived-table
@@ -59,22 +59,31 @@ RAM value checking reads the resident rows for the first round and first
 bind. Each worker builds and binds split less-than weights on device and
 samples the bound increment and address selector over its physical prefix.
 The optimized host kernel resumes at 32 pairs per worker.
+Register read/write supports cycle-first binding. Each worker records
+operand masks for tiles of 32 cycles. The first five rounds reuse those masks
+and the trace. The worker then folds the touched registers in each tile,
+returning two rows to the optimized CPU kernel for the last cycle and
+address rounds. The mask pass also validates register indices and collects
+the live register set. Workers pack these columns in warp multiples and
+bind in place, doubling the distance between surviving rows. The eager
+stage 5 host kernel requests destination bytes only when it needs them.
 
-Seven scanner seams are device-only. The optimized CPU kernels of the
+Eight scanner seams are device-only. The optimized CPU kernels of the
 instruction reduction, Spartan outer, Spartan product, RAM read/write
-checking, RAM output check, RAM RAF evaluation and RAM value checking keep
-their own passes, so no CPU scanner implements the five-column
-`ClaimReductionScanner`, `OuterScanner`, `ProductScanner`,
-`RamReadWriteScanner`, `RamOutputScanner`, `RamRafScanner` or
-`RamValScanner`. Only the GPU tests
+checking, RAM output check, RAM RAF evaluation, RAM value checking and
+register read/write checking keep their own passes, so no CPU scanner
+implements the five-column `ClaimReductionScanner`, `OuterScanner`,
+`ProductScanner`, `RamReadWriteScanner`, `RamOutputScanner`,
+`RamRafScanner`, `RamValScanner` or `RegisterScanner`. Only the GPU tests
 `instruction_rounds_and_claims_match_reference_for_all_tags`,
 `outer_front_rounds_and_openings_match_reference`,
 `product_uniskip_rounds_and_openings_match_reference`,
 `sparse_ram_binds_and_gather_match_reference`,
 `output_rounds_and_opening_match_reference_without_trace_upload`,
-`ram_raf_matches_reference_with_collisions_across_shards` and
-`ram_value_binds_odd_prefixes_across_shards`, which compare them with the
-reference tier, and the Strict end-to-end proofs check them.
+`ram_raf_matches_reference_with_collisions_across_shards`,
+`ram_value_binds_odd_prefixes_across_shards` and
+`register_window_binds_and_operand_openings_match_reference`, which compare
+them with the reference tier, and the Strict end-to-end proofs check them.
 
 The first admitted slot that needs trace rows uploads them once per
 proof. Each CUDA worker can reuse two 4 MiB pinned buffers across proofs.
