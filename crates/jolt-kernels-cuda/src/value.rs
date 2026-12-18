@@ -66,7 +66,7 @@ fn plan_value(cx: PlanContext, log_t: usize, address: usize) -> Result<Plan, Dec
     }
     let low = 1usize << CudaValueScanner::low_vars(log_t);
     let high = cycles / low;
-    if high < cx.workers || local > u32::MAX as usize {
+    if local > u32::MAX as usize {
         return Err(Decline::UnsupportedShape("value LT shard"));
     }
     let lt = lt_fields(high / cx.workers, low);
