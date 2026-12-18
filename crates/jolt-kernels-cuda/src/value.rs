@@ -388,9 +388,9 @@ impl ValWorker {
                 // pair, including an odd prefix's implicit zero partner. The
                 // address weights hold offset fields. RAM rows index both
                 // factors only for mapped words below words, and register
-                // rows index them only for destinations below words. rd is
-                // null (an empty buffer) or holds one byte per live row,
-                // which RegWorker::take_destinations checks.
+                // rows index the weights only for destinations below words.
+                // rd is null (an empty buffer) or holds one byte per live
+                // row, which RegWorker::take_destinations checks.
                 unsafe {
                     let grid = Grid::new(dimension(n)?, THREADS);
                     match &native.selector {
