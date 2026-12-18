@@ -1952,3 +1952,43 @@ mod prefix_cycle_weights_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod round_order_tests {
+    use jolt_field::Fr;
+
+    use super::RoundOrder;
+    use crate::SumcheckKernelError;
+
+    fn accepts(order: &RoundOrder, bind: bool, round: usize) -> bool {
+        order.check_round::<Fr>(bind, round).is_ok()
+    }
+
+    /// `ProveRounds`' contract: no bind on round 0, the previous round's
+    /// challenge on each later round, then one final bind.
+    #[test]
+    fn accepts_only_the_driver_order() {
+        assert!(RoundOrder::new(1).check_final_bind::<Fr>().is_err());
+
+        let mut order = RoundOrder::new(2);
+        assert!(!accepts(&order, true, 0));
+        assert!(!accepts(&order, true, 1));
+        assert!(accepts(&order, false, 0));
+        order.record_message();
+        assert!(!accepts(&order, false, 0));
+        assert!(!accepts(&order, false, 1));
+        assert!(order.check_final_bind::<Fr>().is_err());
+        assert!(accepts(&order, true, 1));
+        order.advance();
+        order.record_message();
+        assert!(!accepts(&order, true, 2));
+        assert!(matches!(
+            order.progress().require_complete::<Fr>(),
+            Err(SumcheckKernelError::NotFullyBound { remaining: 1 })
+        ));
+        assert!(order.check_final_bind::<Fr>().is_ok());
+        order.advance();
+        assert!(order.check_final_bind::<Fr>().is_err());
+        assert!(order.progress().require_complete::<Fr>().is_ok());
+    }
+}
