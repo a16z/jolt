@@ -10,6 +10,8 @@ use crate::prefix::dimension;
 use crate::Scalar;
 
 pub(crate) type Buffer = DeviceBuffer<<Scalar as AbiType>::Device>;
+/// u64 slots per field bucket of `jolt/buckets.cuh`: one per 32-bit half-limb.
+pub(crate) const BUCKET_SLOTS: usize = size_of::<<Scalar as AbiType>::Device>() / size_of::<u32>();
 pub(crate) const HOST_PAIRS: usize = 128;
 
 pub(crate) const THREADS: u32 = 128;
