@@ -14,9 +14,9 @@ use super::deferred::{DeferredKernel, EarlyTables};
 use super::spartan_product::metal_error;
 use super::spartan_shift::{EarlyStage3FoldsSlot, Stage3FoldShareSlot};
 use super::{device_error, MetalBackend};
+use crate::optimized::claim_reduction::{suffix_vars, ClaimReductionScanner};
 use crate::optimized::registers_claim_reduction::{
-    suffix_vars, CpuRegistersScanner, OptimizedRegistersClaimReduction, RegisterValuesRow,
-    RegistersScanner,
+    CpuRegistersScanner, OptimizedRegistersClaimReduction, RegisterValuesRow,
 };
 use crate::optimized::support::{fmadd_u64_split, pool_workers, BundleStore};
 use crate::{
@@ -117,7 +117,7 @@ struct PrefoldedRegistersScanner<F: JoltField> {
     dense_fold: Option<RegistersDenseFoldFn<F>>,
 }
 
-impl<F: JoltField> RegistersScanner<F> for PrefoldedRegistersScanner<F> {
+impl<F: JoltField> ClaimReductionScanner<F, 3> for PrefoldedRegistersScanner<F> {
     fn build_q(&self, eq_suffix: &[F], gamma: F, gamma_sq: F) -> Result<Vec<F>, KernelError<F>> {
         self.cpu
             .q_table(eq_suffix, gamma, gamma_sq, self.suffix_folds.as_deref())

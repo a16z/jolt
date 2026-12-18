@@ -1,0 +1,52 @@
+use jolt_cuda::{AbiType, CudaError, Violation};
+use jolt_kernels::__device::Decline;
+
+use crate::slot::{Plan, PlanContext};
+use crate::Scalar;
+
+const MIN_CYCLES: usize = 512;
+const MAX_Q_TILES: usize = 64;
+pub(crate) const THREADS: u32 = 256;
+
+// `DeviceGang::validate_size` admits only power-of-two gangs and
+// `PlanContext::prefix` declines a height below the gang size, so each worker
+// owns a power-of-two number of high indices and the tiles divide it exactly.
+pub(crate) fn q_partials(width: usize, high: usize) -> usize {
+    width * high.min(MAX_Q_TILES)
+}
+
+pub(crate) fn dimension(n: usize) -> Result<u32, CudaError> {
+    u32::try_from(n).map_err(|_| CudaError::Contract {
+        operation: "prefix scan grid",
+        violation: Violation::LaunchDimension { len: n },
+    })
+}
+
+impl PlanContext {
+    pub(crate) fn prefix(
+        self,
+        log_t: usize,
+        suffix_vars: usize,
+        q_columns: usize,
+        fold_columns: usize,
+    ) -> Result<Plan, Decline> {
+        let cycles = self.rows.cycles();
+        if log_t != cycles.ilog2() as usize {
+            return Err(Decline::UnsupportedShape(
+                "prefix scan domain differs from the trace",
+            ));
+        }
+        if cycles / self.workers < MIN_CYCLES {
+            return Err(Decline::BelowMinimumSize);
+        }
+        let height = 1usize << suffix_vars;
+        let width = cycles / height;
+        if width > i32::MAX as usize || height < self.workers || height > i32::MAX as usize {
+            return Err(Decline::UnsupportedShape("prefix scan grid does not fit"));
+        }
+        let local = height / self.workers;
+        let q = q_columns * (local + q_partials(width, local));
+        let fold = width + fold_columns * local;
+        self.trace(q.max(fold) * size_of::<<Scalar as AbiType>::Device>())
+    }
+}

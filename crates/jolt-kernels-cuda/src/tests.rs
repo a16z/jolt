@@ -53,17 +53,6 @@ fn fixture(log_t: usize, physical: usize) -> TraceBackend {
         },
         ..Default::default()
     };
-    let preprocessing = Arc::new(JoltProgramPreprocessing {
-        bytecode: BytecodePreprocessing::preprocess(
-            vec![load, store, add],
-            load.address as u64,
-            RV64IMAC_JOLT,
-        )
-        .unwrap(),
-        ram: Default::default(),
-        memory_layout: Default::default(),
-        max_padded_trace_length: 1 << log_t,
-    });
     let rows = (0..physical)
         .map(|i| {
             let address = 0x1000 + (i as u64 / 3) * 8;
@@ -110,6 +99,26 @@ fn fixture(log_t: usize, physical: usize) -> TraceBackend {
             .unwrap()
         })
         .collect();
+    let bytecode = BytecodePreprocessing::preprocess(
+        vec![load, store, add],
+        load.address as u64,
+        RV64IMAC_JOLT,
+    )
+    .unwrap();
+    trace_backend(log_t, rows, bytecode)
+}
+
+fn trace_backend(
+    log_t: usize,
+    rows: Vec<JoltTraceRow>,
+    bytecode: BytecodePreprocessing,
+) -> TraceBackend {
+    let preprocessing = Arc::new(JoltProgramPreprocessing {
+        bytecode,
+        ram: Default::default(),
+        memory_layout: Default::default(),
+        max_padded_trace_length: 1 << log_t,
+    });
     let inputs = JoltVmWitnessInputs::new(
         &Arc::new(JoltProgram::default()),
         &preprocessing,
@@ -192,18 +201,28 @@ fn invalid_gang_size_fails_before_opening_devices() {
 mod gpu {
     use jolt_claims::protocols::jolt::{JoltPolynomialId, JoltVirtualPolynomial};
     use jolt_kernels::__device::{
-        registers_suffix_vars, CpuRegistersScanner, OptimizedRegistersClaimReduction,
-        RegistersScanner,
+        claim_reduction_suffix_vars, ClaimReductionScanner, CpuRegistersScanner,
+        OptimizedInstructionClaimReduction, OptimizedRegistersClaimReduction,
     };
-    use jolt_kernels::{KernelError, PrepareKernel, ProofSession, ReferenceBackend};
+    use jolt_kernels::{
+        KernelError, PrepareKernel, ProofSession, ReferenceBackend, SumcheckKernel,
+    };
     use jolt_poly::{EqPolynomial, Polynomial};
-    use jolt_verifier::stages::relations::ConcreteSumcheck;
+    use jolt_riscv::{CircuitFlags, Flags, JoltInstruction, RamAccess};
+    use jolt_verifier::stages::relations::{
+        ConcreteSumcheck, SumcheckInputClaims, SumcheckOutputClaims,
+    };
+    use jolt_verifier::stages::stage2::instruction_claim_reduction::{
+        InstructionClaimReduction, InstructionClaimReductionChallenges,
+        InstructionClaimReductionInputClaims,
+    };
     use jolt_witness::JoltWitnessOracle;
+    use std::fmt::Debug;
 
     use super::*;
     use crate::registers::CudaRegistersScanner;
     use crate::resident::ResidentTrace;
-    use crate::Policy;
+    use crate::{Instruction, Policy};
 
     #[test]
     fn register_tables_match_cpu_across_shards() {
@@ -234,7 +253,7 @@ mod gpu {
                 let point: Vec<_> = (1..=log_t)
                     .map(|i| Scalar::from_u64(13 * i as u64))
                     .collect();
-                let (hi, lo) = point.split_at(registers_suffix_vars(log_t));
+                let (hi, lo) = point.split_at(claim_reduction_suffix_vars(log_t));
                 let suffix = EqPolynomial::evals(hi, None);
                 let prefix = EqPolynomial::evals(lo, None);
                 assert_eq!(
@@ -247,6 +266,146 @@ mod gpu {
                 );
             }
         }
+    }
+
+    fn check_rounds<R: ConcreteSumcheck<Scalar>>(
+        actual: &mut dyn SumcheckKernel<Scalar, Relation = R>,
+        expected: &mut dyn SumcheckKernel<Scalar, Relation = R>,
+        claims: &SumcheckInputClaims<Scalar, R>,
+        mut claim: Scalar,
+    ) where
+        SumcheckOutputClaims<Scalar, R>: Debug + PartialEq,
+    {
+        assert_eq!(actual.num_rounds(), expected.num_rounds());
+        let mut bind = None;
+        for round in 0..expected.num_rounds() {
+            let poly = expected.prove_round(bind, round, claim).unwrap();
+            assert_eq!(actual.prove_round(bind, round, claim).unwrap(), poly);
+            let challenge = Scalar::from_u64(291 + round as u64);
+            claim = poly.evaluate(challenge);
+            bind = Some(challenge);
+        }
+        actual.finish_rounds(bind.unwrap()).unwrap();
+        expected.finish_rounds(bind.unwrap()).unwrap();
+        assert_eq!(
+            actual.output_claims(claims).unwrap(),
+            expected.output_claims(claims).unwrap()
+        );
+    }
+
+    fn instruction_row(kind: Kind, right: u64, imm: i128) -> JoltTraceRow {
+        if kind == Kind::NoOp {
+            return JoltTraceRow::default();
+        }
+        let instruction = JoltInstructionRow {
+            instruction_kind: kind,
+            address: 0x8000_0014,
+            operands: NormalizedOperands {
+                rs1: Some(1),
+                rs2: Some(2),
+                rd: Some(3),
+                imm,
+            },
+            ..Default::default()
+        };
+        let flags = JoltInstruction::from(instruction).circuit_flags();
+        let operands = instruction.integer_operands();
+        let mut registers = RegisterState {
+            rs1: operands.rs1.map(|register| RegisterRead {
+                register,
+                value: 0xfedc_ba98_7654_3210,
+            }),
+            rs2: operands.rs2.map(|register| RegisterRead {
+                register,
+                value: right,
+            }),
+            rd: operands.rd.map(|register| RegisterWrite {
+                register,
+                pre_value: 5,
+                post_value: 0x9876_5432,
+            }),
+        };
+        let ram = if flags[CircuitFlags::Load] {
+            registers.rs2 = None;
+            RamAccess::Read(RamRead {
+                address: 0x1000,
+                value: registers.rd.map_or(0, |rd| rd.post_value),
+            })
+        } else if flags[CircuitFlags::Store] {
+            registers.rd = None;
+            RamAccess::Write(RamWrite {
+                address: 0x2000,
+                pre_value: 1,
+                post_value: right,
+            })
+        } else {
+            RamAccess::NoOp
+        };
+        JoltTraceRow::new(instruction, registers, ram, 1).unwrap()
+    }
+
+    #[test]
+    fn instruction_rounds_and_claims_match_reference_for_all_tags() {
+        let log_t = 11;
+        // ShiftData adds the immediate to rs2. Exercise both a carry above
+        // bit 63 and a negative input, as well as a partial final fold.
+        let rows = Kind::ALL
+            .iter()
+            .flat_map(|&kind| {
+                [
+                    instruction_row(kind, u64::MAX, 16),
+                    instruction_row(kind, 1, -8),
+                ]
+            })
+            .cycle()
+            .take(1733)
+            .collect();
+        let witness = trace_backend(log_t, rows, BytecodePreprocessing::default());
+        let tau: Vec<_> = (0..log_t).map(|i| Scalar::from_u64(i as u64 + 7)).collect();
+        let evaluate = |id| {
+            let table =
+                JoltWitnessOracle::<Scalar>::oracle_table(&witness, JoltPolynomialId::Virtual(id))
+                    .unwrap();
+            Polynomial::new(table).evaluate(&tau)
+        };
+        let claims = InstructionClaimReductionInputClaims {
+            lookup_output: evaluate(JoltVirtualPolynomial::LookupOutput),
+            left_lookup_operand: evaluate(JoltVirtualPolynomial::LeftLookupOperand),
+            right_lookup_operand: evaluate(JoltVirtualPolynomial::RightLookupOperand),
+            left_instruction_input: evaluate(JoltVirtualPolynomial::LeftInstructionInput),
+            right_instruction_input: evaluate(JoltVirtualPolynomial::RightInstructionInput),
+        };
+        let relation = InstructionClaimReduction::new(TraceDimensions::new(log_t), tau);
+        let challenges = InstructionClaimReductionChallenges {
+            gamma: Scalar::from_u64(37),
+        };
+        let points = Default::default();
+        let inputs = || ProverInputs {
+            relation: &relation,
+            claims: &claims,
+            challenges: &challenges,
+            points: &points,
+        };
+        let mut expected = ReferenceBackend
+            .prepare(&mut ProofSession::default(), &witness, inputs())
+            .unwrap();
+        let backend = CudaBackend::new(CudaConfig {
+            devices: vec![0, 0],
+            policy: Policy::Strict,
+            ..Default::default()
+        })
+        .unwrap();
+        let slot = backend.slot(Instruction, Box::new(OptimizedInstructionClaimReduction));
+        let mut actual = slot
+            .prepare(&mut ProofSession::default(), &witness, inputs())
+            .unwrap();
+        assert!(actual.implementation().contains("CudaInstructionScanner"));
+        check_rounds(
+            actual.as_mut(),
+            expected.as_mut(),
+            &claims,
+            relation.input_claim(&claims, &challenges).unwrap(),
+        );
     }
 
     #[test]
@@ -289,20 +448,11 @@ mod gpu {
         let mut expected = ReferenceBackend
             .prepare(&mut ProofSession::default(), &witness, inputs())
             .unwrap();
-        let mut claim = relation.input_claim(&claims, &challenges).unwrap();
-        let mut bind = None;
-        for round in 0..log_t {
-            let poly = expected.prove_round(bind, round, claim).unwrap();
-            assert_eq!(actual.prove_round(bind, round, claim).unwrap(), poly);
-            let challenge = Scalar::from_u64(291 + round as u64);
-            claim = poly.evaluate(challenge);
-            bind = Some(challenge);
-        }
-        actual.finish_rounds(bind.unwrap()).unwrap();
-        expected.finish_rounds(bind.unwrap()).unwrap();
-        assert_eq!(
-            actual.output_claims(&claims).unwrap(),
-            expected.output_claims(&claims).unwrap()
+        check_rounds(
+            actual.as_mut(),
+            expected.as_mut(),
+            &claims,
+            relation.input_claim(&claims, &challenges).unwrap(),
         );
 
         backend.config.reserve_bytes = u64::MAX;

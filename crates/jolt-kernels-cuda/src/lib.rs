@@ -9,6 +9,9 @@
 #[doc(hidden)]
 pub mod abi;
 
+mod claim_reduction;
+mod instruction;
+mod prefix;
 mod registers;
 mod resident;
 mod slot;
@@ -30,7 +33,9 @@ use jolt_kernels::{JoltBackend, PrepareKernel};
 use jolt_openings::CommitmentScheme;
 use jolt_verifier::stages::relations::ConcreteSumcheck;
 
-use registers::{Registers, IMAGE};
+use claim_reduction::IMAGE;
+use instruction::Instruction;
+use registers::Registers;
 use resident::Runtime;
 use slot::{DeviceKernel, Planned};
 
@@ -107,6 +112,8 @@ impl CudaBackend {
         &self,
         mut backend: JoltBackend<Scalar, PCS>,
     ) -> JoltBackend<Scalar, PCS> {
+        backend.instruction_claim_reduction =
+            self.slot(Instruction, backend.instruction_claim_reduction);
         backend.registers_claim_reduction = self.slot(Registers, backend.registers_claim_reduction);
         backend
     }

@@ -81,8 +81,11 @@ pub use reference::ReferenceBackend;
 #[doc(hidden)]
 pub mod __device {
     pub use crate::device::{Admission, AdmitKernel, Decline, DeviceSlot, Policy};
+    pub use crate::optimized::claim_reduction::{
+        suffix_vars as claim_reduction_suffix_vars, ClaimReductionScanner,
+    };
+    pub use crate::optimized::instruction_claim_reduction::OptimizedInstructionClaimReduction;
     pub use crate::optimized::registers_claim_reduction::{
-        suffix_vars as registers_suffix_vars, CpuRegistersScanner,
-        OptimizedRegistersClaimReduction, RegistersScanner,
+        CpuRegistersScanner, OptimizedRegistersClaimReduction,
     };
 }

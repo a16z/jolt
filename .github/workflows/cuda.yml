@@ -10,6 +10,7 @@ on:
       - "crates/jolt-cuda-build/**"
       - "crates/jolt-kernels-cuda/**"
       - "crates/jolt-kernels/**"
+      - "crates/jolt-lookup-tables/**"
       - "crates/jolt-prover/**"
       - "crates/jolt-riscv/**"
       - "crates/jolt-witness/**"
