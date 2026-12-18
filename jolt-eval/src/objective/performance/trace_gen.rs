@@ -54,7 +54,7 @@ impl<G: GuestConfig> TraceGenObjective<G> {
         Self { guest, name }
     }
 
-    /// One eager trace with the AOT x86-64 backend (record mode).
+    /// One eager trace with the AOT x86-64 backend.
     ///
     /// Only present on x86_64 Linux; elsewhere `NativeBackend` is the
     /// interpreter and this arm would duplicate `run_reference`.
@@ -64,6 +64,10 @@ impl<G: GuestConfig> TraceGenObjective<G> {
     /// the one-time AOT compile inside the measured region, which for the
     /// small guests is on the order of the fast pass itself. Callers warm
     /// the cache with one un-timed run (the phase3_baseline pattern).
+    ///
+    /// The output is dropped here, so the backend recycles its row buffer on
+    /// the next call. Repeated calls time that warm path, without the row
+    /// allocation and first touch `run_reference` pays on every call.
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     pub fn run_x86(&self, backend: &mut X86TracerBackend, setup: &TraceGenSetup) -> usize {
         let output = setup
