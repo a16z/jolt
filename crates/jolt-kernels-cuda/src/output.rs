@@ -167,7 +167,8 @@ impl OutputWorker {
                 let len = image.len();
                 if !len.is_power_of_two()
                     || len > 1 << 31
-                    || height != 1 << (len.ilog2() / 2)
+                    || !height.is_power_of_two()
+                    || len / height < height / 2
                 {
                     return Err(mismatch("RAM output projection", len, height));
                 }
@@ -246,8 +247,9 @@ impl OutputWorker {
                     .map(AbiType::to_device)
                     .collect::<Vec<_>>();
                 scratch.copy_in(stream, height, &bits)?;
-                // SAFETY: height <= width. The row outputs and the low
-                // weights fit disjointly in the three-row projection scratch.
+                // SAFETY: Project stores tables only after checking
+                // height ≤ 2 × width, so the row outputs and the low weights
+                // fit disjointly in the three-row projection scratch.
                 unsafe {
                     self.kernels.output_fold.launch(
                         stream,
