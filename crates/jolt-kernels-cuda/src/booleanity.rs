@@ -20,7 +20,7 @@ use crate::one_hot::{self, Kernels as OneHot, Layout, Shape, Tables, GATHER_PAIR
 use crate::prefix::{dimension, MIN_CYCLES};
 use crate::resident::{ResidentTrace, Runtime};
 use crate::rounds::{
-    combine, download, round_error, upload, Buffer, RoundPlan, RoundScratch, THREADS,
+    combine, download, round_error, upload, Buffer, RoundPlan, RoundScratch, BUCKET_SLOTS, THREADS,
 };
 use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
@@ -62,7 +62,7 @@ impl Histogram {
     }
 
     fn slots(self) -> usize {
-        self.buckets * self.stripes * (FIELD / size_of::<u32>())
+        self.buckets * self.stripes * BUCKET_SLOTS
     }
 }
 

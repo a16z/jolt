@@ -18,7 +18,8 @@ use crate::lookup::Lookup;
 use crate::prefix::dimension;
 use crate::resident::{ResidentTrace, Runtime};
 use crate::rounds::{
-    download, round_error, upload, Buffer, RoundPlan, RoundScratch, HOST_PAIRS, THREADS,
+    download, round_error, upload, Buffer, RoundPlan, RoundScratch, BUCKET_SLOTS, HOST_PAIRS,
+    THREADS,
 };
 use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
@@ -344,7 +345,7 @@ impl Bins {
     fn new(stream: Stream<'_>, count: usize) -> Result<Self, CudaError> {
         Ok(Self {
             hist: DeviceBuffer::alloc(stream, KEYS)?,
-            sums: DeviceBuffer::alloc(stream, count * (FIELD / 4))?,
+            sums: DeviceBuffer::alloc(stream, count * BUCKET_SLOTS)?,
             out: Buffer::alloc(stream, count)?,
         })
     }

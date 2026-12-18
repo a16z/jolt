@@ -14,6 +14,8 @@ pub(crate) const HOST_PAIRS: usize = 128;
 
 pub(crate) const THREADS: u32 = 128;
 pub(crate) const TERMS: usize = 3;
+/// `u64` slots per `jolt/buckets.cuh` bucket: one per 32-bit half-limb.
+pub(crate) const BUCKET_SLOTS: usize = size_of::<<Scalar as AbiType>::Device>() / size_of::<u32>();
 
 pub(crate) struct Level {
     pairs: usize,

@@ -19,7 +19,7 @@ use crate::bytecode_cycle::CycleTables;
 use crate::hot::Hot;
 use crate::prefix::{dimension, MIN_CYCLES};
 use crate::resident::{ResidentTrace, Runtime};
-use crate::rounds::{combine, download, round_error, upload, Buffer, THREADS};
+use crate::rounds::{combine, download, round_error, upload, Buffer, BUCKET_SLOTS, THREADS};
 use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
@@ -30,7 +30,6 @@ type Relation = BytecodeReadRafAddressPhase<Scalar>;
 pub(crate) const STAGES: usize = READ_RAF_CYCLE_STAGES + FieldBytecodeLeg::ORDER.len();
 #[cfg(not(feature = "field-inline"))]
 pub(crate) const STAGES: usize = READ_RAF_CYCLE_STAGES;
-const HALVES: usize = size_of::<Device>() / size_of::<u32>();
 const _: () = assert!(STAGES < THREADS as usize);
 
 pub(crate) struct Bytecode;
@@ -60,7 +59,7 @@ impl Shape {
     }
 
     fn slots(self) -> usize {
-        self.stages * self.words * HALVES
+        self.stages * self.words * BUCKET_SLOTS
     }
 
     fn factors(self) -> usize {
