@@ -227,8 +227,17 @@ impl Tables {
         } else {
             self.len / 4
         };
-        if pairs < GATHER_PAIRS || pairs != expected || bind.is_some() != (self.len != 0) {
+        if pairs != expected {
             return Err(mismatch(pairs, expected));
+        }
+        if pairs < GATHER_PAIRS {
+            return Err(mismatch(pairs, GATHER_PAIRS));
+        }
+        if bind.is_some() != (self.len != 0) {
+            return Err(mismatch(
+                usize::from(bind.is_some()),
+                usize::from(self.len != 0),
+            ));
         }
         self.len = 2 * pairs;
         let r = bind.unwrap_or_default();
