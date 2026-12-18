@@ -33,6 +33,14 @@ impl RoundPlan {
         eq: &GruenSplitEqPolynomial<Scalar>,
         workers: usize,
     ) -> Result<Vec<Self>, CudaError> {
+        Self::through(eq, workers, HOST_PAIRS)
+    }
+
+    pub(crate) fn through(
+        eq: &GruenSplitEqPolynomial<Scalar>,
+        workers: usize,
+        last_pairs: usize,
+    ) -> Result<Vec<Self>, CudaError> {
         let mut shards: Vec<_> = (0..workers)
             .map(|_| Self {
                 values: Vec::with_capacity(
@@ -78,7 +86,7 @@ impl RoundPlan {
                     outer,
                 });
             }
-            if pairs <= HOST_PAIRS {
+            if pairs <= last_pairs {
                 break;
             }
         }
@@ -107,12 +115,21 @@ impl RoundScratch {
         plan: RoundPlan,
         pairs: usize,
     ) -> Result<Self, CudaError> {
+        Self::with_entries(stream, plan, pairs, pairs)
+    }
+
+    pub(crate) fn with_entries(
+        stream: Stream<'_>,
+        plan: RoundPlan,
+        pairs: usize,
+        entries: usize,
+    ) -> Result<Self, CudaError> {
         let mut weights = Buffer::alloc(stream, plan.values.len())?;
         weights.copy_in(stream, 0, &plan.values)?;
         Ok(Self {
             pairs,
             weights,
-            partials: Buffer::alloc(stream, TERMS * pairs.div_ceil(THREADS as usize))?,
+            partials: Buffer::alloc(stream, TERMS * entries.max(1).div_ceil(THREADS as usize))?,
             out: Buffer::alloc(stream, TERMS)?,
             levels: plan.levels.into_iter(),
         })
@@ -194,7 +211,6 @@ pub(crate) fn combine<const N: usize>(shards: Vec<Vec<Scalar>>) -> Result<[Scala
     Ok(result)
 }
 
-#[cfg(not(feature = "field-inline"))]
 pub(crate) fn upload(stream: Stream<'_>, values: &[Scalar]) -> Result<Buffer, CudaError> {
     let bits = values
         .iter()

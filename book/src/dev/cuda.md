@@ -2,7 +2,7 @@
 
 The CUDA backend starts from the optimized prover, including any streaming
 selection. It accelerates stage 1 Spartan outer and stage 2 Spartan product on the ordinary RV64
-profile. Both profiles accelerate stage 2 instruction claim reduction,
+profile. Both profiles accelerate stage 2 instruction claim reduction and RAM read/write checking,
 stage 3 Spartan shift, stage 3 registers claim reduction and stage 3 instruction input. Dory uses BN254 Fr and Akita uses Fp128. Commitment
 and opening run on the host.
 
@@ -19,11 +19,17 @@ returns the remaining tables in cycle order. The optimized host kernel
 runs the remaining folds, owns the round polynomials and checks derived
 values. The field-inline profile keeps both families on the CPU.
 
-When the GPU serves both stage 2 families, the instruction prefix fold also
+When the GPU serves both stage 2 product and instruction reduction, the instruction prefix fold also
 computes the five product flags. The product scanner uses the folded rows
 to recover all ten shared openings at the batch challenge point. If the
 instruction slot declines, the product scanner runs that fold itself and
 publishes the openings for the host instruction kernel.
+
+RAM read/write checking supports cycle-first binding on domains with at
+most 2³⁰ cycles and 2³⁰ words. Workers compact mapped accesses from their
+resident rows and fold the sparse matrix locally. The first worker gathers
+one bound row per shard and completes the cycle and dense address rounds.
+The host reconstructs the round polynomials and checks the derived claims.
 
 Instruction input reads resident rows in round zero and builds ten bound
 columns on the device in the first bind. Each later scan binds the columns
@@ -31,14 +37,16 @@ and computes the next round's samples in one pass. At 128 pairs per worker
 the streaming kernel gathers the columns and finishes with the optimized
 dense rounds on the host.
 
-Three scanner seams are device-only. The optimized CPU kernels of the
-instruction reduction, Spartan outer and Spartan product keep their own
-passes, so no CPU scanner implements the five-column
-`ClaimReductionScanner`, `OuterScanner` or `ProductScanner`. Only the GPU
-tests `instruction_rounds_and_claims_match_reference_for_all_tags`,
-`outer_front_rounds_and_openings_match_reference` and
-`product_uniskip_rounds_and_openings_match_reference`, which compare them
-with the reference tier, and the Strict end-to-end proofs check them.
+Four scanner seams are device-only. The optimized CPU kernels of the
+instruction reduction, Spartan outer, Spartan product and RAM read/write
+checking keep their own passes, so no CPU scanner implements the
+five-column `ClaimReductionScanner`, `OuterScanner`, `ProductScanner` or
+`RamReadWriteScanner`. Only the GPU tests
+`instruction_rounds_and_claims_match_reference_for_all_tags`,
+`outer_front_rounds_and_openings_match_reference`,
+`product_uniskip_rounds_and_openings_match_reference` and
+`sparse_ram_binds_and_gather_match_reference`, which compare them with the
+reference tier, and the Strict end-to-end proofs check them.
 
 The first admitted slot that needs trace rows uploads them once per
 proof. Each CUDA worker can reuse two 4 MiB pinned buffers across proofs.

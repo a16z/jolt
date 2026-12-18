@@ -9,6 +9,7 @@ use jolt_poly::EqPlusOnePrefixSuffix;
 use jolt_riscv::JoltTraceRow;
 use jolt_verifier::stages::relations::ConcreteSumcheck;
 use jolt_verifier::stages::stage3::spartan_shift::SpartanShift;
+use jolt_witness::JoltWitnessPlane;
 
 use crate::abi::ShiftKernels;
 use crate::prefix::{dimension, q_partials, PrefixFold, THREADS};
@@ -45,6 +46,7 @@ impl DeviceKernel<Relation> for Shift {
         runtime: &Arc<Runtime>,
         plan: Plan,
         session: &mut ProofSession,
+        _witness: &dyn JoltWitnessPlane<Scalar>,
         inputs: ProverInputs<'_, Scalar, Relation>,
     ) -> Kernel<Relation> {
         OptimizedSpartanShift::with_scanner(inputs, |_| {

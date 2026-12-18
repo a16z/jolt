@@ -12,6 +12,7 @@ use jolt_poly::{EqPolynomial, GruenSplitEqPolynomial, UnivariatePoly};
 use jolt_verifier::stages::stage2::product_remainder::ProductRemainder;
 use jolt_witness::RandomAccessRows;
 
+use crate::prefix::MIN_CYCLES;
 use crate::resident::ResidentTrace;
 use crate::rounds::{combine, Factors, RoundPlan, RoundScratch, THREADS};
 use crate::slot::{device_error, round_error, Decline, Kernel, Plan, PlanContext};
@@ -43,7 +44,7 @@ impl Paired for CudaProduct {
             return Err(Decline::UnsupportedShape("product trace domain mismatch"));
         }
         let local = cycles / cx.workers;
-        if local < 512 {
+        if local < MIN_CYCLES {
             return Err(Decline::BelowMinimumSize);
         }
         let height = 1 << claim_reduction_suffix_vars(log_t);
@@ -57,7 +58,7 @@ impl Paired for CudaProduct {
         // concurrent scratch, including the ten-column stage 2 fold shared
         // with instruction claim reduction.
         let rounds = RoundScratch::fields(log_t, cx.workers);
-        let scratch = (width + high + partials + 10).max(rounds + width + 10 * high);
+        let scratch = (width + high + partials + 10).max(rounds + cx.stage2_fold_fields());
         cx.trace((3 * local + scratch) * size_of::<<Scalar as AbiType>::Device>())
     }
 

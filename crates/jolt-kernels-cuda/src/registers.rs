@@ -4,6 +4,7 @@ use jolt_kernels::__device::{ClaimReductionScanner, OptimizedRegistersClaimReduc
 use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
 use jolt_verifier::stages::relations::ConcreteSumcheck;
 use jolt_verifier::stages::stage3::registers_claim_reduction::RegistersClaimReduction;
+use jolt_witness::JoltWitnessPlane;
 
 use crate::claim_reduction::Reduction;
 use crate::resident::{ResidentTrace, Runtime};
@@ -27,6 +28,7 @@ impl DeviceKernel<Relation> for Registers {
         runtime: &Arc<Runtime>,
         plan: Plan,
         session: &mut ProofSession,
+        _witness: &dyn JoltWitnessPlane<Scalar>,
         inputs: ProverInputs<'_, Scalar, Relation>,
     ) -> Kernel<Relation> {
         OptimizedRegistersClaimReduction::with_scanner(inputs, |_| {

@@ -12,6 +12,7 @@ use jolt_poly::GruenSplitEqPolynomial;
 use jolt_riscv::trace_row::layout::INSTRUCTION_SHIFT;
 use jolt_riscv::JoltTraceRow;
 use jolt_verifier::stages::stage3::outputs::InstructionInput;
+use jolt_witness::JoltWitnessPlane;
 
 use crate::abi::InputKernels;
 use crate::claim_reduction::Reduction;
@@ -71,6 +72,7 @@ impl DeviceKernel<Relation> for Input {
         runtime: &Arc<Runtime>,
         plan: Plan,
         session: &mut ProofSession,
+        _witness: &dyn JoltWitnessPlane<Scalar>,
         inputs: ProverInputs<'_, Scalar, Relation>,
     ) -> Kernel<Relation> {
         let trace = ResidentTrace::acquire(runtime, session, plan)?;
