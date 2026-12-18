@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797584722043,
+  "lastUpdate": 1797585769469,
   "repoUrl": "https://github.com/a16z/jolt",
   "entries": {
     "Benchmarks": [
@@ -289234,6 +289234,270 @@ window.BENCHMARK_DATA = {
           {
             "name": "stdlib-mem",
             "value": 888548,
+            "unit": "KB",
+            "extra": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "8365992+moodlezoup@users.noreply.github.com",
+            "name": "Michael Zhu",
+            "username": "moodlezoup"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "980625c19c0a457d43f0feb7e45bc2788261f099",
+          "message": "feat(cuda): evaluate initial RAM advice on address shards (#2614)\n\n* Batch stage 4 initial RAM advice evaluations across CUDA workers\n\nShare the sparse program image evaluator and checked advice geometry with the optimized backend. Fuse the weighted products and reductions per address shard and report the evaluator that served each optional batch.\n\n* Document stage 4 advice and sparse image placement\n\n* refactor(cuda): give the initial RAM advice shard one geometry owner\n\nAdvice::plan and InitialKernels::evaluate each derived a worker's advice\nshard: the plan as outer / active and the evaluation as\nouter.div_ceil(workers), with the per-worker buffer sizes written out\nseparately in each. AdviceShard now owns the split, the inner width, the\nouter weights per worker and the active worker count, plus the device\nscalars one shard allocates. The plan charges AdviceShard::fields for the\nlargest domain, and the evaluation chunks, launches and allocates its\npartials from the shard stored with each advice table, returning zero on\nidle workers. A host test checks that the shards cover each domain\nexactly and that the largest domain bounds every smaller one's active\nworkers and buffers, which the plan relies on.\n\nThe shard sizes, kernel arguments and results are unchanged for every\ngang of 1, 2, 4 or 8 workers and every domain below 2^32.\n\n* test(cuda): cover an image-only initial RAM batch under Strict\n\nA batch with only the program image needs no device work, so CudaInitial\nhands it to its fallback without admission, even under Policy::Strict.\nThe GPU test now evaluates that batch on a fresh session and checks the\nreference value, that the fallback's type is reported as the serving\nevaluator, and that no resident trace state was created.\n\n* docs(profiling): document the stage 4 initial RAM evaluator record\n\nThe stage 4 RamInitialOpeningEvaluation::evaluate span now records the\nevaluator that served the batch in `kernel`, and a device evaluator adds\nthe device slot fields. The taxonomy's required fields, the summary's\n`kernels` and `KernelRecord::kernel` docs, the checked-in schema and the\nprofiling book described only `<Relation>::prepare` spans naming a\nSumcheckKernel. They now cover this record. Fields are added, not renamed,\nso the taxonomy version stays.\n\n* docs(cuda): name admit_trace as the admission point in spec 2585\n\nInvariant 6 said DeviceSlot is the single place that implements the\ndecline policy, and the slot section said the RAM-initial-opening slot\nwould get the same wrapper. DeviceSlot, the uni-skip pair and CudaInitial\nall admit through CudaConfig::admit_trace, and CudaInitial is its own\nwrapper over the previous evaluator. The spec now names admit_trace as\nthe enforcement point and describes CudaInitial, including that an\nimage-only batch runs the previous evaluator under every policy.\n\n* docs(cuda): list the stage 4 advice evaluation and its provenance record\n\nThe CUDA book's slot list and end-to-end description omitted the initial\nRAM advice evaluation this PR adds, the spec still listed the uni-skip and\nRAM-initial-opening slots as gaining a record later, and the profiling page\ndid not say the stage 4 evaluator records device-slot fields only for a\nbatch with advice.\n\n---------\n\nCo-authored-by: Ben Hamlin <hamlinb@galois.com>\nCo-authored-by: Alberto Centelles <centelles.alberto@gmail.com>\nCo-authored-by: Justin Thaler <39494992+GUJustin@users.noreply.github.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-18T00:16:18-08:00",
+          "tree_id": "07cd9705c0c5a6528650f230b6e7a1fffadcd8bc",
+          "url": "https://github.com/a16z/jolt/commit/980625c19c0a457d43f0feb7e45bc2788261f099"
+        },
+        "date": 1797585759059,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "advice-demo-time",
+            "value": 3.5898,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "advice-demo-mem",
+            "value": 889244,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "alloc-time",
+            "value": 1.2056,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "alloc-mem",
+            "value": 463752,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-mem",
+            "value": 463972,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-mem",
+            "value": 463988,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-time",
+            "value": 0.6623,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-mem",
+            "value": 464068,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-mem",
+            "value": 888244,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-time",
+            "value": 1.4556,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-mem",
+            "value": 463604,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-time",
+            "value": 3.8892,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-mem",
+            "value": 463680,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-time",
+            "value": 3.8708,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-mem",
+            "value": 133416,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "modinv-time",
+            "value": 1.5865,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "modinv-mem",
+            "value": 888596,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-time",
+            "value": 0.5148,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-mem",
+            "value": 464020,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-time",
+            "value": 0.3815,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-mem",
+            "value": 464428,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-time",
+            "value": 20.873,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-mem",
+            "value": 463528,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "random-time",
+            "value": 4.4359,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "random-mem",
+            "value": 464120,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-time",
+            "value": 29.0203,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-mem",
+            "value": 746748,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-time",
+            "value": 14.1504,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-mem",
+            "value": 605024,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-time",
+            "value": 59.6377,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-mem",
+            "value": 630000,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-time",
+            "value": 1.5005,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-mem",
+            "value": 463636,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-time",
+            "value": 1.7346,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-mem",
+            "value": 463956,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-time",
+            "value": 15.5284,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-mem",
+            "value": 889176,
             "unit": "KB",
             "extra": ""
           }
