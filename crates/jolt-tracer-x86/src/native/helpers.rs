@@ -1,7 +1,7 @@
 //! `extern "C"` helpers called from generated code.
 //!
 //! ABI: sysv64, first argument is always `*mut GuestState`. Pinned registers
-//! (r12–r15) are callee-saved, so helpers preserve them for free.
+//! (r12–r15, rbx, rbp) are callee-saved, so helpers preserve them for free.
 //!
 //! Error protocol: a failing helper writes `GuestState::exit` (and
 //! `HostContext::helper_error` / `fault_addr` as appropriate); generated code
@@ -145,8 +145,8 @@ fn read_host_call_bytes(
 /// `VirtualHostIO`: call id in a0 (x10), args in a1–a3 (x11–x13). No rd
 /// write, no RAM-access row (matches the interpreter). Like the interpreter's
 /// handlers, it never fails: it logs and ignores an unknown event or an
-/// unreadable range. Both passes run it, so a print or warning appears once
-/// per pass.
+/// unreadable range. Every body but replay runs it, so an eager trace prints
+/// once and each chunk replay that passes the call prints again.
 pub extern "sysv64" fn host_io(state: *mut GuestState) -> u64 {
     let (state, host) = host_context(state);
     let mut memory = HostIoMemory {

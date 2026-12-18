@@ -248,8 +248,6 @@ impl Emitter {
         self.pause_stubs.push((stub, address));
     }
 
-    /// The out-of-line halves of the pause checks: each loads its group's
-    /// address and joins the shared `->pause` exit.
     pub(super) fn emit_pause_stubs(&mut self) {
         for (stub, address) in core::mem::take(&mut self.pause_stubs) {
             dynasm!(self.ops
@@ -714,7 +712,7 @@ impl Emitter {
         self.call_helper(helpers::advice_compute as *const () as usize);
     }
 
-    /// Record mode: load the observation cursor into r10 and bounds-check it.
+    /// Observing bodies: load the observation cursor into r10 and bounds-check it.
     /// Kept live only within one row's emission (helper calls clobber r10).
     fn obs_open(&mut self, row_index: usize) {
         dynasm!(self.ops
@@ -767,7 +765,7 @@ impl Emitter {
         }
     }
 
-    /// Record mode: store a statically known rd post-value (control-flow rows
+    /// Observing bodies: store a statically known rd post-value (control-flow rows
     /// write their observation before transferring, so their post-value must be
     /// known without executing the template; for Jal/Jalr it is the link).
     fn obs_rd_post_static(&mut self, row: &JoltInstructionRow, value: i64) {
@@ -836,11 +834,11 @@ impl DynasmEmitter {
 
         dynasm!(e.ops ; .arch x64 ; inc r14);
 
-        // Record mode brackets each row's template with value capture. Rows that
-        // transfer control never reach code emitted after their template, so
-        // theirs is written up front: branches have no destination, and Jal/Jalr
-        // post-values are the statically known link.
-        let record = e.mode.observes();
+        // Observing bodies bracket each row's template with value capture. Rows
+        // that transfer control never reach code emitted after their template,
+        // so theirs is written up front: branches have no destination, and
+        // Jal/Jalr post-values are the statically known link.
+        let observes = e.mode.observes();
         let transfers_control = matches!(
             row.instruction_kind,
             K::Beq(_)
@@ -854,7 +852,7 @@ impl DynasmEmitter {
                 | K::Success(_)
                 | K::Panic(_)
         );
-        if record {
+        if observes {
             e.obs_open(e.row_index);
             e.obs_registers_pre(row);
             if transfers_control {
@@ -1415,7 +1413,7 @@ impl DynasmEmitter {
             | K::FieldLoadAccumulateFromMemory(_)
             | K::FieldAdviceLimb(_) => return Ok(EmitOutcome::Unsupported),
         }
-        if record && !transfers_control {
+        if observes && !transfers_control {
             e.obs_rd_post(row);
             e.obs_close();
         }

@@ -31,8 +31,8 @@ pub enum ExitReason {
     FaultBadJumpTarget = 3,
     /// A host helper reported an error (e.g. device access violation).
     FaultHelper = 4,
-    /// Record mode ran out of observation slots (the record pass emitted more
-    /// rows than the fast pass counted, i.e. the two diverged).
+    /// An observing body ran out of observation slots, which are sized from
+    /// a row count an earlier execution established, so the two diverged.
     FaultObservationOverflow = 5,
     /// Paused at a group boundary having reached `row_limit`; `pc` holds the
     /// resume point, so calling the body again continues the execution.
@@ -95,13 +95,13 @@ pub struct GuestState {
     /// Per-program advice-job table (borrowed from the compiled artifact);
     /// generated code passes a job index, helpers dereference it.
     pub advice_jobs: *const AdviceJob,
-    /// Pause once `trace_len` reaches this, at the next group boundary (the
-    /// only place a resumable PC is statically known). `u64::MAX` disables
-    /// pausing, which is what the eager paths use.
+    /// Pausable bodies read this on entry and pause once `trace_len` reaches
+    /// it, at the next group boundary (the only place a resumable PC is
+    /// statically known). The non-pausable fast body ignores it.
     pub row_limit: u64,
-    /// Record mode: next observation slot, bumped per emitted row.
+    /// Record and replay bodies: next observation slot, bumped per emitted row.
     pub obs_cursor: *mut Observation,
-    /// Record mode: one past the last writable slot.
+    /// Record and replay bodies: one past the last writable slot.
     pub obs_end: *mut Observation,
     /// Offset of the stack canary from the start of the RAM plane. Generated
     /// stores preserve every doubleword overlapping the canary byte range.
@@ -216,7 +216,7 @@ fn first_row_sequence_position(word: u32, address: u64) -> Option<u16> {
     JoltInstructionRow::from(*rows.first()?).virtual_sequence_remaining
 }
 
-/// One row's dynamic values, written by generated code in record mode.
+/// One row's dynamic values, written by the record and replay bodies.
 /// Rust adds static bytecode fields and validates the final `JoltTraceRow`.
 /// The 64-byte size keeps cursor bumps cheap.
 #[derive(Debug, Clone, Copy, Default)]

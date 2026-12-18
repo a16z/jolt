@@ -35,7 +35,7 @@ struct CompiledBody {
     jump_table: Vec<usize>,
 }
 
-/// Each execution mode has its own branch targets, with a shared advice-job table.
+/// Each compiled body has its own branch targets, with a shared advice-job table.
 pub struct CompiledProgram {
     fast: CompiledBody,
     seed: CompiledBody,
@@ -225,7 +225,7 @@ pub struct Emitter {
     pub mode: EmitMode,
     pub pausable: bool,
     /// Index of the row being emitted into `expanded_bytecode`; recorded in
-    /// each observation so the reassembly pass can recover the static half.
+    /// each observation so `Observation::row` can recover the static half.
     pub row_index: usize,
     pub ops: Assembler,
     /// Advice jobs collected so far (index = the job id in generated code).

@@ -456,8 +456,10 @@ impl ChunkedExecutionBackend for X86TracerBackend {
     type Checkpoint = X86Checkpoint;
 
     /// Fast pass with checkpoint capture: run in row-bounded increments,
-    /// pausing at the first group boundary at or past each mark and
-    /// snapshotting the state there.
+    /// pausing at a group boundary at most `max_group_rows - 1` rows before
+    /// each spacing mark and snapshotting the state there. When a group is
+    /// longer than the spacing, each pause instead comes at least one spacing
+    /// after the previous one.
     fn execute(
         &mut self,
         program: &JoltProgram,
