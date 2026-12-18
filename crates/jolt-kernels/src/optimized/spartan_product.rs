@@ -925,12 +925,18 @@ impl<F: JoltField> ProductRemainderKernel<F> {
                         infinity,
                         one,
                     } => {
+                        if one.is_some() != need_one {
+                            return Err(SumcheckKernelError::InvariantViolation {
+                                reason:
+                                    "product scanner must return q(1) exactly for a singular hint",
+                            });
+                        }
                         return Ok(gruen.checked_cubic(
                             zero,
                             infinity,
                             previous_claim,
                             round,
-                            || one,
+                            || one.unwrap_or_else(F::zero),
                         )?);
                     }
                     SpartanRound::Dense(values) => {

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use jolt_cuda::{AbiType, Context, CudaError, Grid, Lane, Module, Stream, Violation};
-use jolt_field::{Ring, Zero};
+use jolt_field::Ring;
 use jolt_kernels::__device::SpartanRound;
 use jolt_kernels::SumcheckKernelError;
 use jolt_poly::GruenSplitEqPolynomial;
@@ -12,7 +12,7 @@ use crate::abi::{OuterKernels, ProductKernels};
 use crate::outer::{self, RowKernel};
 use crate::resident::{DeviceRows, ResidentTrace};
 use crate::rounds::{
-    combine, dense_rows, download, reduction_chunks, upload, BindPrefix, Buffer, Factors,
+    combine_endpoints, dense_rows, download, reduction_chunks, upload, BindPrefix, Buffer, Factors,
     RoundPlan, RoundScratch, HOST_PAIRS, REDUCE_THREADS, TERMS, THREADS,
 };
 use crate::slot::round_error;
@@ -162,7 +162,8 @@ impl ResidentTrace {
                 .collect();
             Ok(SpartanRound::Dense(values))
         } else {
-            let [zero, infinity, one] = combine(shards).map_err(round_error)?;
+            let ([zero, infinity], one) =
+                combine_endpoints(shards, need_one).map_err(round_error)?;
             Ok(SpartanRound::Endpoints {
                 zero,
                 infinity,
@@ -603,9 +604,7 @@ impl SpartanWorker {
                 }
                 let temp = (!matches!(stage, Stage::Cached)).then_some(spare);
                 reduce(&scratch.partials, count as u32, &mut scratch.out, temp)?;
-                let mut values = download(stream, &scratch.out, count)?;
-                values.resize(TERMS, Scalar::zero());
-                return Ok(values);
+                return download(stream, &scratch.out, count);
             }
         }
         let mut out = Buffer::alloc(stream, columns)?;

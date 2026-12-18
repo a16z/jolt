@@ -9,10 +9,11 @@ const PAR_PAIRS_THRESHOLD: usize = 256;
 use crate::SumcheckKernelError;
 
 pub enum SpartanRound<F> {
+    /// `one` is q(1), present exactly when the round requested it.
     Endpoints {
         zero: F,
         infinity: F,
-        one: F,
+        one: Option<F>,
     },
     /// Return the remaining [left, right] pairs in domain order and give
     /// responsibility for this and all subsequent rounds to the host.
