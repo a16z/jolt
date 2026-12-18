@@ -80,7 +80,8 @@ impl DeviceKernel<Relation> for BytecodeCycle {
             return Err(Decline::UnsupportedShape("bytecode cycle dimensions"));
         }
         let (width, height) = split(cycles, cx.workers);
-        // Unreachable past Shape::plan's local > 64 with at most 8 workers; guards extend_factors.
+        // Unreachable past Shape::plan's local > one_hot::GATHER_ROWS with at most 8 workers;
+        // guards extend_factors' chunks_exact.
         if height == 0 {
             return Err(Decline::BelowMinimumSize);
         }

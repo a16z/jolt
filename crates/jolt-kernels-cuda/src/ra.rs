@@ -360,7 +360,9 @@ impl VirtualWorker {
                     operation: "RA virtualization columns",
                     violation: Violation::LengthMismatch { from, to },
                 };
-                // Unreachable past the plans' shape checks; guards the Scan launches below.
+                // Unreachable past CudaInstructionRa::plan's instruction * bits == 128 and
+                // CudaRamRaVirtualization::plan's 1..=RA_MAX_RAM_FACTORS; guards the column
+                // contracts of the instruction_ra and ram_virtual launches in Scan.
                 match rows {
                     VirtualRows::Instruction(_) => {
                         if shape.instruction != cols {
