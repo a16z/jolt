@@ -357,28 +357,31 @@ impl VirtualWorker {
             } => {
                 let shape = layout.shape();
                 let cols = shape.columns();
+                let size_error = |from, to| CudaError::Contract {
+                    operation: "RA virtualization columns",
+                    violation: Violation::LengthMismatch { from, to },
+                };
                 // Unreachable past the plans' shape checks; guards the Scan launches below.
-                let supported = match rows {
+                match rows {
                     VirtualRows::Instruction(_) => {
-                        shape.instruction == cols
-                            && cols.is_multiple_of(QUARTIC)
-                            && shape.bits * cols == 128
+                        if shape.instruction != cols {
+                            return Err(size_error(cols, shape.instruction));
+                        }
+                        if !cols.is_multiple_of(QUARTIC) {
+                            return Err(size_error(cols, cols.next_multiple_of(QUARTIC)));
+                        }
+                        if shape.bits * cols != 128 {
+                            return Err(size_error(shape.bits * cols, 128));
+                        }
                     }
                     VirtualRows::Ram(_) => {
-                        shape.ram == cols && (1..=MAX_RAM_FACTORS).contains(&cols)
+                        if shape.ram != cols {
+                            return Err(size_error(cols, shape.ram));
+                        }
+                        if !(1..=MAX_RAM_FACTORS).contains(&cols) {
+                            return Err(size_error(cols, cols.clamp(1, MAX_RAM_FACTORS)));
+                        }
                     }
-                };
-                if !supported {
-                    return Err(CudaError::Contract {
-                        operation: "RA virtualization columns",
-                        violation: Violation::LengthMismatch {
-                            from: cols,
-                            to: match rows {
-                                VirtualRows::Instruction(_) => 128 / shape.bits,
-                                VirtualRows::Ram(_) => shape.ram.min(MAX_RAM_FACTORS),
-                            },
-                        },
-                    });
                 }
                 let factors = match rows {
                     VirtualRows::Instruction(_) => CudaInstructionRa::factors(shape),
