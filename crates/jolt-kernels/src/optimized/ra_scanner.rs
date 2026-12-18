@@ -14,11 +14,14 @@ pub enum RaStep<F> {
 
 pub trait RaScanner<F: JoltField>: Send + Sync + MaybeAllocative + 'static {
     /// Called once, before any `step`, with the committed chunks' equality
-    /// tables in committed order, each product group's batching weight folded
-    /// into its first table, the number of leading groups whose weight is
-    /// nonzero, and the kernel's unbound split eq. The kernel binds `eq` by
-    /// exactly the challenges it later passes to `step`, so a scanner may plan
-    /// every round's eq tables here.
+    /// tables in committed order, the number of leading product groups whose
+    /// batching weight is nonzero, and the kernel's unbound split eq. Each of
+    /// those active groups carries its weight folded into its first table;
+    /// later groups keep unscaled tables so that their openings stay
+    /// available. `Samples` sum only the active groups, and `Columns` returns
+    /// every selector. The kernel binds `eq` by exactly the challenges it
+    /// later passes to `step`, so a scanner may plan every round's eq tables
+    /// here.
     fn start(
         &self,
         tables: Vec<Vec<F>>,
