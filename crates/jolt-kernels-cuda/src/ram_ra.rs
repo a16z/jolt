@@ -14,7 +14,7 @@ use jolt_witness::JoltWitnessPlane;
 
 use crate::abi::ClaimReductionKernels;
 use crate::prefix::{dimension, q_partials, MIN_CYCLES, THREADS};
-use crate::ram::address_eq_fields;
+use crate::ram::{address_eq_fields, address_eq_weights};
 use crate::ram_rw::RamWorker;
 use crate::resident::{ResidentTrace, Runtime};
 use crate::rounds::{download, round_error, upload, Buffer};
@@ -109,22 +109,15 @@ impl RamRaScanner<Scalar> for CudaRaScanner {
         let workers = self.trace.workers();
         let high = self.trace.cycles / workers / width;
         let [raf, rw, val] = eq_hi.each_ref().map(|table| table.chunks_exact(high));
-        let requests = raf.zip(rw).zip(val).map(|((raf, rw), val)| {
-            let mut weights =
-                Vec::with_capacity(address.e_in().len() + address.e_out().len() + TERMS * high);
-            weights.extend_from_slice(address.e_in());
-            weights.extend_from_slice(address.e_out());
-            for column in [raf, rw, val] {
-                weights.extend_from_slice(column);
-            }
-            RaRequest::Q {
-                lowest: self.lowest,
-                words: address.len(),
-                addr_width: address.e_in().len(),
-                weights,
-                width,
-                high,
-            }
+        let requests = raf.zip(rw).zip(val).map(|((raf, rw), val)| RaRequest::Q {
+            lowest: self.lowest,
+            words: address.len(),
+            addr_width: address.e_in().len(),
+            weights: address_eq_weights(address)
+                .chain(raf.iter().chain(rw).chain(val).copied())
+                .collect(),
+            width,
+            high,
         });
         let mut q = std::array::from_fn(|_| vec![Scalar::zero(); width]);
         for shard in self.trace.ram_ra(requests).map_err(device_error)? {

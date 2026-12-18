@@ -2,12 +2,17 @@ use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 
 use jolt_cuda::{Context, CudaError, Lane, Violation};
+use jolt_poly::TensorEqTable;
 
 use crate::rounds::{upload, Buffer};
 use crate::Scalar;
 
 pub(crate) fn address_eq_fields(log_k: usize) -> usize {
     (1usize << (log_k / 2)) + (1usize << log_k.div_ceil(2))
+}
+
+pub(crate) fn address_eq_weights(eq: &TensorEqTable<Scalar>) -> impl Iterator<Item = Scalar> + '_ {
+    eq.e_in().iter().chain(eq.e_out()).copied()
 }
 
 /// Worker zero owns the immutable final image for both stage 2 RAM checks.

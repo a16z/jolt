@@ -13,7 +13,7 @@ use jolt_witness::JoltWitnessPlane;
 
 use crate::abi::RamValKernels;
 use crate::prefix::dimension;
-use crate::ram::address_eq_fields;
+use crate::ram::{address_eq_fields, address_eq_weights};
 use crate::resident::{ResidentTrace, Runtime};
 use crate::rounds::{combine, download, round_error, upload, Buffer, HOST_PAIRS, TERMS, THREADS};
 use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
@@ -116,12 +116,8 @@ impl RamValScanner<Scalar> for CudaRamValScanner {
     ) -> Result<[Scalar; TERMS], KernelError<Scalar>> {
         let eq = TensorEqTable::new(address);
         let width = eq.e_in().len();
-        let weights: Arc<[Scalar]> = eq
-            .e_in()
-            .iter()
-            .chain(eq.e_out())
-            .chain(cycle)
-            .copied()
+        let weights: Arc<[Scalar]> = address_eq_weights(&eq)
+            .chain(cycle.iter().copied())
             .collect();
         let high = (self.trace.cycles >> Self::low_vars(cycle.len())) / self.trace.workers();
         let requests = (0..self.trace.workers()).map(|worker| ValRequest::Start {
