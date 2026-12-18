@@ -704,9 +704,12 @@ impl State {
         }
         let terms = values
             .try_into()
-            .map_err(|_: Vec<Scalar>| CudaError::Contract {
+            .map_err(|values: Vec<Scalar>| CudaError::Contract {
                 operation: "register endpoints",
-                violation: Violation::MissingAllocation,
+                violation: Violation::LengthMismatch {
+                    from: values.len(),
+                    to: TERMS,
+                },
             })?;
         Ok(RegisterScan::Endpoints(terms))
     }
