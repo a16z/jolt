@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797536598925,
+  "lastUpdate": 1797563533599,
   "repoUrl": "https://github.com/a16z/jolt",
   "entries": {
     "Benchmarks": [
@@ -286594,6 +286594,270 @@ window.BENCHMARK_DATA = {
           {
             "name": "stdlib-mem",
             "value": 888772,
+            "unit": "KB",
+            "extra": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "8365992+moodlezoup@users.noreply.github.com",
+            "name": "Michael Zhu",
+            "username": "moodlezoup"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9e963eb54e3c33e4d609589527622e4b190cef7c",
+          "message": "perf(tracer): stream x86 trace replay and align checkpoint boundaries (#2635)\n\n* Align x86 checkpoint pauses to chunk starts without accumulating overshoot\n\n* Stream x86 execution logs into disjoint trace slices and recycle unshared rows\n\n* fix(tracer-x86): report a late guest fault before reserving the trace\n\nOn the first trace, or one that outgrows the recycled buffer, the seed\npass collects every remaining window and then reserves the full trace\nand replays it. A guest that faulted or stalled after the first window\nstill reached that reservation and replay, so a failed allocation (or an\nout-of-memory kill during replay) replaced the guest's own error, which\nthe machine's owner reports only after record returns.\n\nRecord now returns as soon as the tail is collected unless the guest\nhalted. check_exit then reports the fault and trace's require_halt\nreports the stall, with nothing trace-sized reserved or replayed.\n\n* fix(tracer-x86): keep replay worker errors and survive thread exhaustion\n\nA replay worker returns on its first error and drops its receiver. The\nnext round-robin send to it then failed with \"replay worker stopped\" and\nleft the scope before the join loop, so the worker's own error (a replay\ndivergence or a row construction error) was discarded, and a panicked\nworker made thread::scope panic instead of reporting. A failed send now\nstops dispatch, every handle is joined, and the first worker error is\nreturned; \"replay worker stopped\" remains only as the fallback.\n\nA failed spawn_scoped aborted the trace with \"failed to spawn replay\nworker\", although the calling thread can replay windows itself and the\nworkers already running can take the rest. The fill now caps the worker\ncount at the workers it has, or replays locally when it has none.\n\n* fix(tracer-x86): release a recycled row buffer far larger than the trace\n\nThe eager trace reuses the previous trace's row buffer and only ever\ngrows it, so after one long trace every shorter trace on the same program\nkept the long allocation. TraceData::heap_bytes, which the prover's\nmemory budget reads, kept reporting the largest trace, and the spare\ncapacity kept that trace's rows (register, RAM and advice values) in\nmemory until a program change or backend drop.\n\nThe buffer is now shrunk to the trace when it is more than twice the\ntrace's length. Repeated traces of a similar size still reuse their\nfaulted pages.\n\n* docs(tracer-x86): describe the seed and replay bodies where docs still assumed two passes\n\nThe streaming change left several docs describing the old fast-then-record\neager trace. The execute doc said pauses land at or past each mark; they\nnow land at or before it, within max_group_rows - 1 rows. The host_io doc\nsaid both passes print; the replay body skips the call, so an eager trace\nprints once. The row_limit doc said the eager paths disable pausing with\nu64::MAX; the seed and replay bodies are pausable and read the limit on\nentry. The observation fields, the overflow exit and the Observation doc\nnow name the replay body alongside record, the emitter's local `record`\nflag is renamed `observes`, the pinned-register list in the helper ABI\nincludes rbx and rbp, and the CompiledProgram and row_index docs name\ncompiled bodies and Observation::row instead of execution modes and a\nremoved reassembly pass. The doc on emit_pause_stubs only restated its\nbody and is removed.\n\n* docs(jolt-eval): say the x86 trace bench times the recycled row buffer\n\nThe trace_gen benches share one X86TracerBackend across iterations for\nits compile cache. Since the backend now recycles the previous trace's\nrow buffer whenever the caller has dropped it, and run_x86 drops its\noutput, every timed x86 sample reuses already-faulted rows, while the\nreference ids allocate and first-touch a buffer on every iteration. The\nrun_x86 doc and the bench comments now say so, and the stale \"record\nmode\" label is gone.\n\n* test(tracer-x86): trace advice-tape reads through the seed and replay bodies\n\nNo trace() test read the advice tape: the guests compared against the\nreference never do, and the VirtualAdviceLoad cases in the per-instruction\nand safety tests run the fast body. A wrong value logged by the seed body\nor taken by the replay body would therefore pass every test, since the\nlog cursor check compares only entry counts.\n\nThe new test traces 1, 2, 4 and 8 byte VirtualAdviceLoad rows over a\nseeded tape and checks each destination against the tape's little-endian\nbytes, plus the captured tape.\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-17T17:56:21-08:00",
+          "tree_id": "911761f3a18a8ceed7f40112bb24c0f7265edeee",
+          "url": "https://github.com/a16z/jolt/commit/9e963eb54e3c33e4d609589527622e4b190cef7c"
+        },
+        "date": 1797563522470,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "advice-demo-time",
+            "value": 3.0554,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "advice-demo-mem",
+            "value": 889460,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "alloc-time",
+            "value": 1.2113,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "alloc-mem",
+            "value": 463420,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-mem",
+            "value": 464172,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-mem",
+            "value": 463968,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-time",
+            "value": 0.663,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-mem",
+            "value": 464252,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-mem",
+            "value": 888344,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-time",
+            "value": 1.4601,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-mem",
+            "value": 463700,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-time",
+            "value": 3.878,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-mem",
+            "value": 464192,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-time",
+            "value": 4.836,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-mem",
+            "value": 123936,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "modinv-time",
+            "value": 1.603,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "modinv-mem",
+            "value": 888616,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-time",
+            "value": 0.5198,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-mem",
+            "value": 463752,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-time",
+            "value": 0.3955,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-mem",
+            "value": 463860,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-time",
+            "value": 21.1922,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-mem",
+            "value": 463640,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "random-time",
+            "value": 4.4943,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "random-mem",
+            "value": 463440,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-time",
+            "value": 29.5052,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-mem",
+            "value": 743956,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-time",
+            "value": 14.6006,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-mem",
+            "value": 602432,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-time",
+            "value": 60.068,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-mem",
+            "value": 620796,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-time",
+            "value": 1.52,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-mem",
+            "value": 463836,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-time",
+            "value": 1.7386,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-mem",
+            "value": 464144,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-time",
+            "value": 14.667,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-mem",
+            "value": 888364,
             "unit": "KB",
             "extra": ""
           }
