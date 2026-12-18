@@ -29,14 +29,14 @@ fn outer_front_rounds_and_openings_match_reference() {
         Box::new(ReferenceOuterRemainder),
     );
     let reference: &dyn UniskipKernel<Scalar, OuterRemainder<Scalar>> = &ReferenceBackend;
-    let log_t = 11;
-    let mut tau: Vec<_> = (0..log_t + 2)
-        .map(|i| Scalar::from_u64(13 * i as u64 + 37))
-        .collect();
     // These extraction fixtures satisfy the pair of RAM-address constraints
     // at the first base node, but need not satisfy the complete R1CS.
     let r = Scalar::from_i64(centered_domain_start(SPARTAN_OUTER_UNISKIP_DOMAIN_SIZE).unwrap());
-    for (physical, low) in [(1003, 0), (1733, 167)] {
+    // 2^10 cycles leave 512 per worker, below the Fp128 cached first bind.
+    for (log_t, physical, low) in [(11, 1003, 0), (11, 1733, 167), (10, 1003, 167)] {
+        let mut tau: Vec<_> = (0..log_t + 2)
+            .map(|i| Scalar::from_u64(13 * i as u64 + 37))
+            .collect();
         *tau.get_mut(log_t - 1).unwrap() = Scalar::from_u64(low);
         let relation = OuterRemainder::new(SpartanOuterDimensions::rv64(log_t), tau.clone(), r);
         let witness = fixture(log_t, physical);
