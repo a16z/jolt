@@ -12,8 +12,8 @@ use crate::abi::{OuterKernels, ProductKernels};
 use crate::outer::{self, RowKernel};
 use crate::resident::{DeviceRows, ResidentTrace};
 use crate::rounds::{
-    combine_endpoints, dense_rows, download, reduction_chunks, upload, BindPrefix, Buffer, Factors,
-    RoundPlan, RoundScratch, HOST_PAIRS, REDUCE_THREADS, TERMS, THREADS,
+    combine_endpoints, dense_rows, download, endpoint_terms, reduction_chunks, upload, BindPrefix,
+    Buffer, Factors, RoundPlan, RoundScratch, HOST_PAIRS, REDUCE_THREADS, THREADS,
 };
 use crate::slot::round_error;
 use crate::uniskip::Next;
@@ -450,7 +450,7 @@ impl SpartanWorker {
                     });
                 };
                 let eq = scratch.next(terms, bind.is_some())?;
-                let count = if need_one { TERMS } else { TERMS - 1 };
+                let count = endpoint_terms(need_one);
                 let need_one = u32::from(need_one);
                 if let Stage::Prefix(front) = stage {
                     let write = data.len() == 4 * terms;

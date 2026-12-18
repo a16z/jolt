@@ -18,8 +18,8 @@ use crate::claim_reduction::Reduction;
 use crate::prefix::dimension;
 use crate::resident::{DeviceRows, ResidentTrace, Runtime};
 use crate::rounds::{
-    combine_endpoints, dense_rows, download, reduction_chunks, BindPrefix, Buffer, RoundPlan,
-    RoundScratch, HOST_PAIRS, REDUCE_THREADS, TERMS, THREADS,
+    combine_endpoints, dense_rows, download, endpoint_terms, reduction_chunks, BindPrefix, Buffer,
+    RoundPlan, RoundScratch, HOST_PAIRS, REDUCE_THREADS, THREADS,
 };
 use crate::shift::Shift;
 use crate::slot::{round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
@@ -157,7 +157,7 @@ impl InstructionInputScanner<Scalar> for CudaInputScanner {
         }
         .map_err(round_error)?;
         let dense = if gather {
-            let count = if need_one { TERMS } else { TERMS - 1 };
+            let count = endpoint_terms(need_one);
             let mut columns = std::array::from_fn(|_| Vec::with_capacity(2 * pairs * workers));
             for shard in &mut shards {
                 let rows = shard.len().saturating_sub(count) / COLUMNS;
@@ -356,7 +356,7 @@ impl InputWorker {
                 std::mem::swap(&mut tables.data, &mut tables.spare);
             }
         }
-        let terms = if need_one { TERMS as u32 } else { 2 };
+        let terms = endpoint_terms(need_one) as u32;
         let reduce = |src: &Buffer, count, chunks, dst: &mut Buffer| {
             let needed = (terms * chunks) as usize;
             if dst.len() < needed {

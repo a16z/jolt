@@ -12,7 +12,9 @@ use crate::abi::{RamCell, RamRwKernels};
 use crate::prefix::dimension;
 use crate::ram::RamFinal;
 use crate::resident::{DeviceRows, Reply};
-use crate::rounds::{download, upload, BindPrefix, Buffer, RoundPlan, RoundScratch, THREADS};
+use crate::rounds::{
+    download, endpoint_terms, upload, BindPrefix, Buffer, RoundPlan, RoundScratch, THREADS,
+};
 use crate::Scalar;
 
 const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ram_rw.fatbin"));
@@ -595,7 +597,7 @@ impl Sparse {
             &self.scratch.partials,
             blocks,
             &mut self.scratch.out,
-            if need_one { 3 } else { 2 },
+            endpoint_terms(need_one),
         )?;
         self.indexed = true;
         Ok(terms)

@@ -291,18 +291,54 @@ pub(crate) fn combine<const N: usize>(shards: Vec<Vec<Scalar>>) -> Result<[Scala
     Ok(result)
 }
 
-/// Sums each shard's q(0) and leading coefficient, followed by q(1) exactly
-/// when `need_one` requested it.
+/// Terms a cycle round's endpoint reduction yields: q(0) and the leading
+/// coefficient, then q(1) when `need_one` requested it.
+pub(crate) const fn endpoint_terms(need_one: bool) -> usize {
+    if need_one {
+        TERMS
+    } else {
+        TERMS - 1
+    }
+}
+
+/// Reads one reply's [`endpoint_terms`] as q(0) and the leading coefficient,
+/// with q(1) exactly when `need_one` requested it. `None` if the reply holds
+/// any other number of terms.
+pub(crate) fn split_endpoints(
+    values: &[Scalar],
+    need_one: bool,
+) -> Option<([Scalar; 2], Option<Scalar>)> {
+    match (values, need_one) {
+        (&[zero, leading], false) => Some(([zero, leading], None)),
+        (&[zero, leading, one], true) => Some(([zero, leading], Some(one))),
+        _ => None,
+    }
+}
+
+/// Sums the shards' [`split_endpoints`].
 pub(crate) fn combine_endpoints(
     shards: Vec<Vec<Scalar>>,
     need_one: bool,
 ) -> Result<([Scalar; 2], Option<Scalar>), CudaError> {
-    if need_one {
-        let [zero, leading, one] = combine(shards)?;
-        Ok(([zero, leading], Some(one)))
-    } else {
-        Ok((combine(shards)?, None))
+    let mut terms = [Scalar::zero(); 2];
+    let mut one = need_one.then(Scalar::zero);
+    for shard in shards {
+        let (shard_terms, shard_one) =
+            split_endpoints(&shard, need_one).ok_or(CudaError::Contract {
+                operation: "gang reduction",
+                violation: Violation::LengthMismatch {
+                    from: shard.len(),
+                    to: endpoint_terms(need_one),
+                },
+            })?;
+        for (sum, x) in terms.iter_mut().zip(shard_terms) {
+            *sum += x;
+        }
+        for (sum, x) in one.iter_mut().zip(shard_one) {
+            *sum += x;
+        }
     }
+    Ok((terms, one))
 }
 
 pub(crate) fn upload(stream: Stream<'_>, values: &[Scalar]) -> Result<Buffer, CudaError> {

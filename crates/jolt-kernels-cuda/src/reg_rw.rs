@@ -16,7 +16,10 @@ use jolt_witness::JoltWitnessPlane;
 use crate::abi::RegRwKernels;
 use crate::prefix::dimension;
 use crate::resident::{DeviceRows, ResidentTrace, Runtime};
-use crate::rounds::{download, download_at, Buffer, RoundPlan, RoundScratch, TERMS, THREADS};
+use crate::rounds::{
+    download, download_at, endpoint_terms, split_endpoints, Buffer, RoundPlan, RoundScratch, TERMS,
+    THREADS,
+};
 use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
@@ -696,7 +699,7 @@ impl State {
         need_one: bool,
     ) -> Result<RegisterScan<Scalar>, CudaError> {
         let scratch = &mut self.scratch;
-        let count = if need_one { TERMS } else { TERMS - 1 };
+        let count = endpoint_terms(need_one);
         // SAFETY: each scan emitted at least count rows of blocks partials.
         unsafe {
             kernels.reg_reduce.launch(
@@ -707,18 +710,14 @@ impl State {
                 &mut scratch.out,
             )?;
         }
-        match (download(stream, &scratch.out, count)?.as_slice(), need_one) {
-            (&[zero, leading], false) => Ok(RegisterScan::Endpoints([zero, leading], None)),
-            (&[zero, leading, one], true) => {
-                Ok(RegisterScan::Endpoints([zero, leading], Some(one)))
-            }
-            (values, _) => Err(CudaError::Contract {
-                operation: "register endpoints",
-                violation: Violation::LengthMismatch {
-                    from: values.len(),
-                    to: count,
-                },
-            }),
-        }
+        let values = download(stream, &scratch.out, count)?;
+        let (terms, one) = split_endpoints(&values, need_one).ok_or(CudaError::Contract {
+            operation: "register endpoints",
+            violation: Violation::LengthMismatch {
+                from: values.len(),
+                to: count,
+            },
+        })?;
+        Ok(RegisterScan::Endpoints(terms, one))
     }
 }

@@ -27,8 +27,8 @@ use crate::one_hot::{
 use crate::prefix::{dimension, MIN_CYCLES};
 use crate::resident::{ResidentTrace, Runtime};
 use crate::rounds::{
-    combine_endpoints, download, upload, Buffer, RoundPlan, RoundScratch, BUCKET_SLOTS, TERMS,
-    THREADS,
+    combine_endpoints, download, endpoint_terms, upload, Buffer, RoundPlan, RoundScratch,
+    BUCKET_SLOTS, THREADS,
 };
 use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
@@ -658,7 +658,7 @@ impl CycleState {
                 blocks,
                 &mut self.scratch.out,
             )?;
-            terms.truncate(if need_one { TERMS } else { TERMS - 1 });
+            terms.truncate(endpoint_terms(need_one));
             Ok(terms)
         }
     }

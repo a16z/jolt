@@ -10,7 +10,7 @@ use jolt_witness::JoltWitnessPlane;
 use crate::abi::RamCell;
 use crate::output::Output;
 use crate::resident::{ResidentTrace, Runtime};
-use crate::rounds::{combine_endpoints, RoundPlan, RoundScratch, TERMS, THREADS};
+use crate::rounds::{combine_endpoints, split_endpoints, RoundPlan, RoundScratch, TERMS, THREADS};
 use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
@@ -252,13 +252,9 @@ impl RamReadWriteScanner<Scalar> for CudaRamReadWrite {
                 .trace
                 .ram_first(RamRequest::Cycle { bind, need_one })
                 .map_err(round_error)?;
-            match (terms.as_slice(), need_one) {
-                (&[zero, leading], false) => Ok(([zero, leading], None)),
-                (&[zero, leading, one], true) => Ok(([zero, leading], Some(one))),
-                _ => Err(SumcheckKernelError::InvariantViolation {
-                    reason: "wrong RAM round result length",
-                }),
-            }
+            split_endpoints(&terms, need_one).ok_or(SumcheckKernelError::InvariantViolation {
+                reason: "wrong RAM round result length",
+            })
         }
     }
 
