@@ -248,12 +248,19 @@ kernels! {
         /// distinct register ids below K covering all touched registers.
         /// C is a multiple of 32 in 32..=K. One C-thread block per group
         /// of 32 rows (round up). low holds 32 weights and 32 suffix sums.
-        /// Write 3*C boundary words and 4*C+1 fields per group, including
-        /// one increment. Disjoint buffers.
+        /// Each group has 3*C boundary words and 4*C+1 fields, including
+        /// one increment. Write the increment, all C occupancy words, and
+        /// the other boundaries and fields of occupied columns. Zero those
+        /// of unoccupied columns only if live <= 64: the host reads groups
+        /// back whole, with canonical checks, right after this launch only
+        /// at 64 rows per worker. Disjoint buffers.
         fn reg_materialize(rows: DevicePtr<u8>, live: u32, masks: DevicePtr<u32>, low: DevicePtr<F>, edges: DevicePtrMut<u64>, data: DevicePtrMut<F>);
         /// Same group layout as reg_materialize, groups > 0. Group i maps
         /// to allocated row i*step, step > 0. Launch ceil(groups/2) C-thread
-        /// blocks, each overwriting its pair's left row. Disjoint buffers.
+        /// blocks, each overwriting its pair's left row as reg_materialize
+        /// writes a group. Zero unoccupied columns only if groups <= 4, the
+        /// most groups a bind followed by a whole-group readback receives.
+        /// Disjoint buffers.
         fn reg_bind(groups: u32, step: u32, edges: DevicePtrMut<u64>, data: DevicePtrMut<F>, r: F);
         /// Same strided groups as reg_bind, groups > 0. Launch
         /// ceil(groups/2) C-thread blocks. Split eq factors cover the pairs
