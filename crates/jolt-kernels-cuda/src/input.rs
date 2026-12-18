@@ -8,7 +8,7 @@ use jolt_kernels::__device::{
     StreamingInstructionInput,
 };
 use jolt_kernels::{ProofSession, ProverInputs, SumcheckKernelError};
-use jolt_poly::{split_eq_vars, GruenSplitEqPolynomial};
+use jolt_poly::GruenSplitEqPolynomial;
 use jolt_riscv::trace_row::layout::INSTRUCTION_SHIFT;
 use jolt_verifier::stages::stage3::outputs::InstructionInput;
 use jolt_witness::JoltWitnessPlane;
@@ -69,8 +69,7 @@ impl DeviceKernel<Relation> for Input {
         if local / 2 <= HOST_PAIRS {
             return Err(Decline::BelowMinimumSize);
         }
-        let outer = 1usize << split_eq_vars(log_t).0;
-        if local > u32::MAX as usize || outer < cx.workers {
+        if local > u32::MAX as usize {
             return Err(Decline::UnsupportedShape(
                 "instruction input grid does not fit",
             ));

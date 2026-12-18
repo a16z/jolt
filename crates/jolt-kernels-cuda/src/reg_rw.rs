@@ -9,7 +9,7 @@ use jolt_kernels::__device::{
     RegisterScanner,
 };
 use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
-use jolt_poly::{split_eq_vars, EqPolynomial};
+use jolt_poly::EqPolynomial;
 use jolt_verifier::stages::stage4::registers_read_write_checking::RegistersReadWriteChecking;
 use jolt_witness::JoltWitnessPlane;
 
@@ -71,7 +71,7 @@ impl DeviceKernel<Relation> for RegRw {
         }
         let workers = cx.workers;
         let local = cycles / workers;
-        if local < 2 * TILE || 1usize << split_eq_vars(log_t).0 < workers {
+        if local < 2 * TILE {
             return Err(Decline::BelowMinimumSize);
         }
         let physical = cx.rows.physical_cycles();
