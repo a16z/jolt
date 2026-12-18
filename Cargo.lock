@@ -4038,7 +4038,7 @@ dependencies = [
  "common",
  "hex",
  "jolt-riscv",
- "object 0.41.0",
+ "object 0.41.1",
  "rayon",
  "serde",
  "serde_json",
@@ -5034,9 +5034,9 @@ dependencies = [
 
 [[package]]
 name = "object"
-version = "0.41.0"
+version = "0.41.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11dbdb66876026054e4ffc8d757d862bdf5df5aebd5c0b95a41f17832a94f7d2"
+checksum = "61d294bc254b94d6535104c15fed6c315463ff2fd097f2c8ee4786c70431001b"
 dependencies = [
  "crc32fast",
  "hashbrown 0.17.0",
@@ -7258,7 +7258,7 @@ dependencies = [
  "jolt-platform",
  "jolt-program",
  "jolt-riscv",
- "object 0.41.0",
+ "object 0.41.1",
  "paste",
  "postcard",
  "rand 0.8.7",
