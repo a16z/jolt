@@ -275,6 +275,13 @@ pub(crate) struct EqShard {
     log_width: u32,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct CycleRound {
+    need_zero: bool,
+    pairs: usize,
+    gather: bool,
+}
+
 pub(crate) enum ReadRafRequest {
     Start {
         layout: Arc<Layout>,
@@ -286,14 +293,12 @@ pub(crate) enum ReadRafRequest {
         weights: Arc<[Scalar; CHUNK]>,
     },
     Cycle {
-        need_zero: bool,
-        pairs: usize,
+        round: CycleRound,
         tables: Arc<[Device]>,
         tail: Arc<[Scalar]>,
     },
     Bind {
-        need_zero: bool,
-        pairs: usize,
+        round: CycleRound,
         r: Scalar,
     },
     Flags(EqShard),
@@ -384,6 +389,11 @@ impl ReadRafScanner<Scalar> for CudaReadRaf {
             return Err(round_error(invalid()));
         }
         let local = pairs / workers;
+        let round = CycleRound {
+            need_zero,
+            pairs: local,
+            gather: local <= HOST_PAIRS,
+        };
         let count = self.columns;
         let requests: Vec<_> = match step {
             ReadRafCycle::Start {
@@ -400,22 +410,17 @@ impl ReadRafScanner<Scalar> for CudaReadRaf {
                 let tail: Arc<[Scalar]> = tail.into();
                 (0..workers)
                     .map(|_| ReadRafRequest::Cycle {
-                        need_zero,
-                        pairs: local,
+                        round,
                         tables: Arc::clone(&tables),
                         tail: Arc::clone(&tail),
                     })
                     .collect()
             }
             ReadRafCycle::Bind(r) => (0..workers)
-                .map(|_| ReadRafRequest::Bind {
-                    need_zero,
-                    pairs: local,
-                    r,
-                })
+                .map(|_| ReadRafRequest::Bind { round, r })
                 .collect(),
         };
-        if local > HOST_PAIRS {
+        if !round.gather {
             return self
                 .sum(requests.into_iter(), count + 1)
                 .map(ReadRafStep::Samples)
@@ -753,10 +758,14 @@ impl Cycle {
         kernels: &Kernels,
         stream: Stream<'_>,
         lookup: &Lookup,
-        pairs: usize,
+        round: CycleRound,
         bind: Option<Scalar>,
-        need_zero: bool,
     ) -> Result<Vec<Scalar>, CudaError> {
+        let CycleRound {
+            need_zero,
+            pairs,
+            gather,
+        } = round;
         let level = self.scratch.next(pairs, bind.is_some())?;
         let previous = self.live;
         let live = if bind.is_some() {
@@ -765,7 +774,8 @@ impl Cycle {
             previous
         };
         let dense = self.prefix.is_none();
-        if live > 2 * pairs || (dense && bind.is_none()) {
+        let store = bind.is_some() && live <= dense_limit(self.columns);
+        if live > 2 * pairs || (dense && bind.is_none()) || (gather && !store) {
             return Err(invalid());
         }
         if dense {
@@ -778,7 +788,6 @@ impl Cycle {
         };
         let compact =
             cfg!(feature = "akita") && self.columns == 9 && !dense && width <= 4 && !need_zero;
-        let store = bind.is_some() && live <= dense_limit(self.columns);
         let blocks = dimension(live.div_ceil(2))?.div_ceil(THREADS).max(1);
         // SAFETY: spare holds either width prefix weights or the previous
         // dense table. Store starts only once all live rows fit in data.
@@ -811,10 +820,7 @@ impl Cycle {
         if store {
             self.prefix = None;
         }
-        if pairs <= HOST_PAIRS {
-            if !store {
-                return Err(invalid());
-            }
+        if gather {
             let mut values = download(stream, &self.data, self.columns * live)?;
             for _ in live..2 * pairs {
                 values.extend_from_slice(&self.tail);
@@ -916,8 +922,7 @@ impl ReadRafWorker {
                 scan.scan(kernels, stream, lookup)
             }
             ReadRafRequest::Cycle {
-                need_zero,
-                pairs,
+                round,
                 tables,
                 tail,
             } => {
@@ -951,20 +956,16 @@ impl ReadRafWorker {
                     spare: scan.spare,
                     scratch: scan.scratch,
                 };
-                let values = cycle.sample(kernels, stream, lookup, pairs, None, need_zero)?;
+                let values = cycle.sample(kernels, stream, lookup, round, None)?;
                 let _ = self.states.insert(id, State::Cycle(cycle));
                 Ok(values)
             }
-            ReadRafRequest::Bind {
-                need_zero,
-                pairs,
-                r,
-            } => {
+            ReadRafRequest::Bind { round, r } => {
                 let Some(State::Cycle(cycle)) = self.states.get_mut(&id) else {
                     return Err(invalid());
                 };
-                let values = cycle.sample(kernels, stream, lookup, pairs, Some(r), need_zero)?;
-                if pairs <= HOST_PAIRS {
+                let values = cycle.sample(kernels, stream, lookup, round, Some(r))?;
+                if round.gather {
                     self.release(id);
                 }
                 Ok(values)
