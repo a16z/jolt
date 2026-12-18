@@ -302,8 +302,9 @@ impl ValWorker {
                 let mut partials = Buffer::alloc(stream, partial_fields(live))?;
                 let high = dimension(high)?;
                 let low = dimension(low)?;
-                // SAFETY: the cycle point follows the two address factors.
-                // Each shard covers a contiguous range of high indices.
+                // SAFETY: address holds offset + log_t fields and lt the
+                // 2*high + low fields the kernel writes. The checks above keep
+                // first + high inside the high domain and both shifts below 32.
                 unsafe {
                     self.kernels.val_lt.launch(
                         stream,
@@ -318,8 +319,11 @@ impl ValWorker {
                         &mut lt,
                     )?;
                 }
-                // SAFETY: the validated factors cover both rows in each live
-                // pair, including an odd prefix's implicit zero partner.
+                // SAFETY: trace holds live complete rows. address holds
+                // width + words/width weights for power-of-two width <= words,
+                // and ram_word maps only indices below words. live <= high*low,
+                // an even count, keeps every LT read in the table, including an
+                // odd prefix's zero partner. partials holds four fields per block.
                 unsafe {
                     self.kernels.val_native.launch(
                         stream,
@@ -411,8 +415,9 @@ impl Tables {
         let live = dimension(self.live)?;
         // SAFETY: each bind writes ceil(live/2) rows in a separate buffer
         // and the rows shrink monotonically. The first pass validated every
-        // address. Gather writes three fields per row, including padding,
-        // in the reserved partials buffer.
+        // address, and val_first reads them through the same ram_word bound.
+        // Gather writes three fields per row, including padding, in the
+        // reserved partials buffer.
         unsafe {
             if let Some(native) = self.native.take() {
                 kernels.val_first.launch(
