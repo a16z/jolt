@@ -128,7 +128,10 @@ impl DeviceKernel<Relation> for BytecodeAddress {
         if shape.height == 0 {
             return Err(Decline::UnsupportedShape("bytecode address grid"));
         }
-        if local > u32::MAX as usize || shape.slots() > u32::MAX as usize {
+        if local > u32::MAX as usize
+            || shape.slots() > u32::MAX as usize
+            || ProductTables::check(words, STAGES + 1).is_err()
+        {
             return Err(Decline::UnsupportedShape("bytecode address grid"));
         }
         let scatter = (shape.columns() + shape.factors()) * size_of::<Device>()
