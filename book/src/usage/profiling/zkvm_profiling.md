@@ -363,7 +363,7 @@ Once a device slot is admitted, `transfers` reports `host_to_device` and
 `trace_upload_gbps` divides the physical trace bytes by the elapsed time of
 `ResidentTrace::upload` in decimal GB/s. Implicit padding costs no transfer.
 If no admitted slot needed trace rows, `trace_bytes` is 0 and
-`trace_upload_gbps` is absent.
+`trace_upload_gbps` is `null`.
 
 Arbitrary ad-hoc queries go through Perfetto's `trace_processor` SQL against
 the trace (the same SQL the Perfetto UI runs, now scriptable). Provision the
