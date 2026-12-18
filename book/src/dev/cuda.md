@@ -7,7 +7,7 @@ reduction, RAM read/write, RAM output check and RAM RAF evaluation in
 stage 2, plus Spartan shift, registers claim reduction and instruction
 input in stage 3, register read/write and RAM value checking in stage 4,
 and RAM RA claim reduction, register value evaluation and instruction read RAF in stage 5.
-Stage 6a accelerates the bytecode read RAF and Booleanity address phases.
+Stages 6a and 6b accelerate bytecode read RAF and Booleanity.
 Dory uses BN254 Fr and Akita uses Fp128. PCS commitments and openings
 run on the host.
 
