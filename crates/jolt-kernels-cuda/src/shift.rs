@@ -14,7 +14,7 @@ use jolt_witness::JoltWitnessPlane;
 use crate::abi::ShiftKernels;
 use crate::prefix::{dimension, q_partials, PrefixFold, THREADS};
 use crate::resident::{ResidentTrace, Runtime};
-use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 pub(crate) const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shift.fatbin"));
@@ -109,12 +109,7 @@ impl ShiftScanner<Scalar> for CudaShiftScanner {
             high,
         });
         let mut folds = Vec::with_capacity(high * trace.workers());
-        let shards = trace
-            .shift(scans)
-            .map_err(|error| SumcheckKernelError::ComputeBackend {
-                backend: "cuda",
-                message: error.to_string(),
-            })?;
+        let shards = trace.shift(scans).map_err(round_error)?;
         for shard in shards {
             folds.extend_from_slice(shard.as_chunks::<5>().0);
         }

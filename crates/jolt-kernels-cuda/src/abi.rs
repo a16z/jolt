@@ -55,6 +55,7 @@ kernels! {
         /// With one group, cover cycles with one thread each. Otherwise launch
         /// cycles/width blocks per group. Emit one partial per block per wire in its group.
         fn outer_openings(rows: DevicePtr<u8>, live: u64, next_upc: u64, next_bits: u64, cycles: u32, eq: DevicePtr<F>, width: u32, out: DevicePtrMut<F>);
+        /// Shared by the Spartan outer and product rounds.
         /// Cover pairs with one thread per pair in blocks of whole warps.
         /// log_width is below 32 and 2^log_width divides pairs. eq has 2^log_width
         /// inner elements at inner and pairs/2^log_width outer elements at outer.
@@ -96,6 +97,8 @@ kernels! {
     }
 }
 
+// Product rounds and reductions launch OuterKernels::outer_round and
+// outer_reduce.
 kernels! {
     pub struct ProductKernels<F: CudaField> {
         /// One thread per cycle, with live complete rows and a successor bit.

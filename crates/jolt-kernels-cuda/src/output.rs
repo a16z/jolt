@@ -11,8 +11,10 @@ use crate::abi::OutputKernels;
 use crate::prefix::dimension;
 use crate::ram::RamFinal;
 use crate::resident::{ResidentTrace, Runtime};
-use crate::rounds::{download, round_error, upload, Buffer, THREADS};
-use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext, TraceUse};
+use crate::rounds::{download, upload, Buffer, THREADS};
+use crate::slot::{
+    device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext, TraceUse,
+};
 use crate::Scalar;
 
 type Relation = RamOutputCheck<Scalar>;
