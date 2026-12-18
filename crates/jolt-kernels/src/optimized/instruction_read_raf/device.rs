@@ -95,7 +95,6 @@ pub trait ReadRafScanner<F: JoltField>: MaybeAllocative + Send + Sized + 'static
             scanner: self,
             present,
             live,
-            started: false,
             state: State::Address { padding, eq },
         }))
     }
@@ -155,14 +154,13 @@ struct ScannedReadRaf<F: JoltField, S> {
     scanner: S,
     present: u64,
     live: usize,
-    started: bool,
     state: State<F>,
 }
 
 impl<F: JoltField, S: ReadRafScanner<F>> ScannedReadRaf<F, S> {
     fn bind(&mut self, r: F) -> Result<(), SumcheckKernelError<F>> {
         let h = &mut self.inner;
-        let round = h.progress.bound();
+        let round = h.rounds.progress().bound();
         if let State::Address { padding, .. } = &mut self.state {
             if h.bind_address(r) {
                 let phase = round / CHUNK_LEN + 1;
@@ -203,34 +201,15 @@ impl<F: JoltField, S: ReadRafScanner<F>> ScannedReadRaf<F, S> {
             }
             h.cycle_challenges.push(r);
         }
-        h.progress.advance();
+        h.rounds.advance();
         Ok(())
     }
-}
 
-impl<F: JoltField, S: ReadRafScanner<F>> ProveRounds<F, SumcheckKernelError<F>>
-    for ScannedReadRaf<F, S>
-{
-    fn num_rounds(&self) -> usize {
-        self.inner.progress.total()
-    }
-
-    fn prove_round(
+    fn round_message(
         &mut self,
-        bind: Option<F>,
         round: usize,
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
-        if round >= self.num_rounds()
-            || round != self.inner.progress.bound() + usize::from(self.started)
-            || bind.is_some() != self.started
-        {
-            return Err(eq_round_error(round).into());
-        }
-        if let Some(r) = bind {
-            self.bind(r)?;
-        }
-        self.started = true;
         let h = &mut self.inner;
         match &self.state {
             State::Address { .. } => return Ok(h.address_message(previous_claim)),
@@ -296,12 +275,36 @@ impl<F: JoltField, S: ReadRafScanner<F>> ProveRounds<F, SumcheckKernelError<F>>
         }
         Ok(h.cycle_message(round, previous_claim)?)
     }
+}
+
+impl<F: JoltField, S: ReadRafScanner<F>> ProveRounds<F, SumcheckKernelError<F>>
+    for ScannedReadRaf<F, S>
+{
+    fn num_rounds(&self) -> usize {
+        self.inner.rounds.progress().total()
+    }
+
+    fn prove_round(
+        &mut self,
+        bind: Option<F>,
+        round: usize,
+        previous_claim: F,
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
+        self.inner.rounds.check_round(bind.is_some(), round)?;
+        if let Some(r) = bind {
+            self.bind(r)?;
+        }
+        let message = self.round_message(round, previous_claim)?;
+        self.inner.rounds.record_message();
+        Ok(message)
+    }
 
     fn finish_rounds(&mut self, r: F) -> Result<(), SumcheckKernelError<F>> {
-        if !matches!(self.state, State::Host)
-            || self.inner.progress.bound() + 1 != self.num_rounds()
-        {
-            return Err(eq_round_error(self.inner.progress.bound()).into());
+        self.inner.rounds.check_final_bind()?;
+        if !matches!(self.state, State::Host) {
+            return Err(SumcheckKernelError::InvariantViolation {
+                reason: "instruction read-RAF scanner kept its columns through the final bind",
+            });
         }
         self.bind(r)
     }
@@ -314,7 +317,7 @@ impl<F: JoltField, S: ReadRafScanner<F>> SumcheckKernel<F> for ScannedReadRaf<F,
         &mut self,
         _: &SumcheckInputClaims<F, Self::Relation>,
     ) -> Result<InstructionReadRafOutputClaims<F>, SumcheckKernelError<F>> {
-        self.inner.progress.require_complete()?;
+        self.inner.rounds.progress().require_complete()?;
         let cycle = self
             .inner
             .cycle
