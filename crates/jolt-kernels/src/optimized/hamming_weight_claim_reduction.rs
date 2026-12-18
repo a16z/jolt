@@ -36,7 +36,7 @@ use jolt_verifier::stages::relations::{
 use jolt_verifier::stages::stage7::hamming_weight_claim_reduction::HammingWeightClaimReduction;
 use jolt_witness::JoltWitnessPlane;
 
-use super::instruction_read_raf::{InstructionCycleRow, SharedInstructionRows};
+use super::instruction_read_raf::InstructionCycleRow;
 use super::one_hot_histograms::{
     checked_masses, pushforward_access, pushforwards, FamilySelectors, HistogramRow, OneHotScanner,
 };
@@ -132,8 +132,7 @@ impl OptimizedHammingWeightClaimReduction {
     {
         let relation = inputs.relation;
         Self::validate(relation)?;
-        // This is the final consumer of any rows parked by a host RA kernel.
-        drop(session.take::<SharedInstructionRows>());
+        InstructionCycleRow::release_carry(session);
         let dims = relation.dimensions();
         let masses = scanner.masses(witness, relation.r_cycle(), dims.layout, dims.log_k_chunk)?;
         let tables = checked_masses(
