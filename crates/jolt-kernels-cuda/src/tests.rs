@@ -344,7 +344,7 @@ mod gpu {
         for round in 0..expected.num_rounds() {
             let mut poly = expected.prove_round(bind, round, claim).unwrap();
             let mut got = actual.prove_round(bind, round, claim).unwrap();
-            // Inactive RAM rounds may omit the reference's trailing zero coefficients.
+            // The reference samples RAM's quadratic address rounds at the relation degree.
             poly.trim_trailing_zeros();
             got.trim_trailing_zeros();
             assert_eq!(got, poly, "round {round}");
