@@ -355,7 +355,8 @@ names the CPU scanner in `kernel` and reports the requested and available
 bytes in `declined`. `devices` lists the descriptors in worker order.
 For an uploaded trace, `transfers` reports `host_to_device` and
 `device_to_host` counts, bytes and summed worker wall time in nanoseconds.
-`trace_upload_gbps` divides the physical trace bytes by the elapsed time of
+`trace_upload_gbps` divides `trace_bytes`, the value slots, dictionary IDs
+and dictionary sent for the physical rows, by the elapsed time of
 `ResidentTrace::upload` in decimal GB/s. Implicit padding costs no transfer.
 
 Arbitrary ad-hoc queries go through Perfetto's `trace_processor` SQL against

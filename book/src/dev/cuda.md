@@ -128,9 +128,15 @@ from the total mass. Akita omits it. Both keep the digit-zero bucket for
 mapped RAM accesses and skip cycles without a memory access.
 
 The first admitted slot that needs trace rows uploads them once per
-proof. Each CUDA worker can reuse two 4 MiB pinned buffers across proofs.
-The worker overwrites the bytes it will send before each transfer. The
-device rows still belong to a single proof.
+proof. Each worker splits every row of its shard into 32 bytes of value
+slots and a 32-byte metadata block, which it interns in a per-shard
+dictionary. The device holds the slots, a 4-byte dictionary ID per live
+row and the dictionary. For a shard of more than 2^18 rows, the worker
+fills one of two pinned halves, each 8 MiB of slots and 1 MiB of IDs,
+while the GPU copies the other, and keeps both halves across proofs. A
+worker without kept halves packs a smaller shard into pinned buffers of
+the shard's size, freed after the upload. The device rows still belong
+to a single proof.
 
 ## Build and run
 
