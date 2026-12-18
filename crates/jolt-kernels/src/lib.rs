@@ -106,6 +106,7 @@ pub mod __device {
     pub use crate::optimized::ram_ra_claim_reduction::{
         ram_ra_prefix_vars, RamRaScanner, StreamingRamRaClaimReduction,
     };
+    pub use crate::optimized::ram_ra_virtualization::RamRaVirtualizationKernel;
     pub use crate::optimized::ram_raf_evaluation::RamRafScanner;
     pub use crate::optimized::ram_read_write::device::{
         DeviceRamReadWrite, RamAddressBind, RamReadWriteScanner,

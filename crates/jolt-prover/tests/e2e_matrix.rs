@@ -740,6 +740,11 @@ mod matrix {
                         "OptimizedInstructionRaVirtualizationKernel",
                         format!("jolt_kernels::optimized::instruction_ra_virtualization::OptimizedInstructionRaVirtualizationKernel<{scalar}, jolt_kernels_cuda::ra::CudaRa<jolt_kernels_cuda::ra::CudaInstructionRa>>"),
                     ),
+                    (
+                        "RamRaVirtualization::prepare",
+                        "RamRaVirtualizationKernel",
+                        format!("jolt_kernels::optimized::ram_ra_virtualization::RamRaVirtualizationKernel<{scalar}, jolt_kernels_cuda::ra::CudaRa<jolt_kernels_cuda::ra::CudaRamRaVirtualization>>"),
+                    ),
                     #[cfg(not(feature = "field-inline"))]
                     (
                         "SpartanOuterUniskip::prepare",

@@ -367,6 +367,10 @@ kernels! {
         /// disjoint fields in dst. Split equality at the given offsets spans
         /// every pair (log_width < 32). Emit five partials per block.
         fn instruction_ra(lookup: DevicePtr<u64>, live: u32, columns: u32, bits: u32, active: u32, branches: DevicePtr<F>, src: DevicePtr<F>, dst: DevicePtrMut<F>, len: u32, width: u32, mode: u32, r: F, eq: DevicePtr<F>, inner: u32, outer: u32, log_width: u32, out: DevicePtrMut<F>);
+        /// Same table, split equality and launch contract as instruction_ra,
+        /// with one packed word per live row, 1..=8 columns, the highest
+        /// chunk shift below 32 and columns + 1 partials per block.
+        fn ram_virtual(words: DevicePtr<u32>, live: u32, columns: u32, bits: u32, branches: DevicePtr<F>, src: DevicePtr<F>, dst: DevicePtrMut<F>, len: u32, width: u32, mode: u32, r: F, eq: DevicePtr<F>, inner: u32, outer: u32, log_width: u32, out: DevicePtrMut<F>);
     }
 }
 

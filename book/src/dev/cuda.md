@@ -9,9 +9,9 @@ in stage 3, the initial RAM advice evaluation, register read/write and RAM
 value checking in stage 4, and RAM RA claim reduction, register value
 evaluation and instruction read RAF in stage 5. Stages 6a and 6b
 accelerate the address and cycle phases of bytecode read RAF and
-Booleanity, and stage 6b also accelerates instruction read-address
-virtualization. Dory uses BN254 Fr and Akita uses Fp128. PCS commitments
-and openings run on the host.
+Booleanity, and stage 6b also accelerates instruction and RAM
+read-address virtualization. Dory uses BN254 Fr and Akita uses Fp128.
+PCS commitments and openings run on the host.
 
 The instruction and registers claim reductions each run two scans over the
 same resident trace, and the optimized host kernel owns their rounds, output
@@ -114,18 +114,23 @@ or build them from the resident rows, and evaluate the quartic product
 while binding the selectors. The host combines the samples in worker
 order and finishes at 32 pairs per worker.
 
+RAM read-address virtualization uses the same cycle binds with the
+packed address map. Workers ignore absent addresses and return the
+remaining selector columns in cycle order.
+
 Fourteen scanner seams are device-only. The optimized CPU kernels of the
 instruction reduction, Spartan outer, Spartan product, RAM read/write
 checking, RAM output check, RAM RAF evaluation, RAM value checking,
 register read/write checking, register value evaluation, instruction read
-RAF, both phases of Booleanity and bytecode read RAF, and instruction
-read-address virtualization keep their own passes, so no CPU scanner
+RAF, both phases of Booleanity and bytecode read RAF, and instruction and
+RAM read-address virtualization keep their own passes, so no CPU scanner
 implements the five-column `ClaimReductionScanner`, `OuterScanner`,
 `ProductScanner`, `RamReadWriteScanner`, `RamOutputScanner`,
 `RamRafScanner`, `RegisterScanner`, `ReadRafScanner`,
 `BooleanityScanner`, `BooleanityCycleScanner`, `BytecodeAddressScanner`,
-`BytecodeCycleScanner`, `RaScanner` or the `ValueScanner` that RAM value
-checking and register value evaluation share. Only the GPU tests
+`BytecodeCycleScanner`, the `RaScanner` that both read-address
+virtualizations share, or the `ValueScanner` that RAM value checking and
+register value evaluation share. Only the GPU tests
 `instruction_rounds_and_claims_match_reference_for_all_tags`,
 `outer_front_rounds_and_openings_match_reference`,
 `product_uniskip_rounds_and_openings_match_reference`,
@@ -137,8 +142,9 @@ checking and register value evaluation share. Only the GPU tests
 `register_value_reads_rows_without_a_device_handoff`,
 `read_raf_matches_reference_across_partial_and_empty_shards`,
 `booleanity_phases_match_reference_with_cold_rows_and_shard_padding`,
-`bytecode_phases_match_reference_with_padding_and_committed_values` and
-`instruction_ra_matches_reference_including_disabled_groups`, which
+`bytecode_phases_match_reference_with_padding_and_committed_values`,
+`instruction_ra_matches_reference_including_disabled_groups` and
+`ram_ra_virtualization_matches_reference_across_product_degrees`, which
 compare them with the reference tier, and the Strict end-to-end proofs
 check them.
 

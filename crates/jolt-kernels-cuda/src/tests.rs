@@ -28,6 +28,8 @@ use crate::rounds::RoundScratch;
 use crate::slot::{Decline, DeviceKernel, PlanContext};
 use crate::{CudaBackend, CudaConfig, CudaError, Input, RamRw, Registers, Scalar};
 
+const RAM_K: usize = 64;
+
 fn fixture(log_t: usize, physical: usize) -> TraceBackend {
     fixture_with_addresses(log_t, physical, |i| 0x1000 + (i as u64 / 3) * 8)
 }
@@ -35,6 +37,15 @@ fn fixture(log_t: usize, physical: usize) -> TraceBackend {
 fn fixture_with_addresses(
     log_t: usize,
     physical: usize,
+    address: impl Fn(usize) -> u64,
+) -> TraceBackend {
+    fixture_with_ram(log_t, physical, RAM_K, address)
+}
+
+fn fixture_with_ram(
+    log_t: usize,
+    physical: usize,
+    ram_k: usize,
     address: impl Fn(usize) -> u64,
 ) -> TraceBackend {
     let load = JoltInstructionRow {
@@ -126,13 +137,14 @@ fn fixture_with_addresses(
         RV64IMAC_JOLT,
     )
     .unwrap();
-    trace_backend(log_t, rows, bytecode)
+    trace_backend_with_ram(log_t, rows, bytecode, ram_k)
 }
 
-fn trace_backend(
+fn trace_backend_with_ram(
     log_t: usize,
     rows: Vec<JoltTraceRow>,
     bytecode: BytecodePreprocessing,
+    ram_k: usize,
 ) -> TraceBackend {
     let mut preprocessing = JoltProgramPreprocessing {
         bytecode,
@@ -151,7 +163,7 @@ fn trace_backend(
     TraceBackend::try_new(
         JoltVmWitnessConfig::new(
             log_t,
-            64,
+            ram_k,
             JoltOneHotConfig {
                 log_k_chunk: 4,
                 lookups_ra_virtual_log_k_chunk: 16,
@@ -292,6 +304,7 @@ mod gpu {
     mod ra;
     mod raf;
     mod ram_ra;
+    mod ram_ra_virtualization;
     mod ram_rw;
     mod ram_val;
     mod read_raf;
@@ -325,6 +338,14 @@ mod gpu {
     use crate::resident::ResidentTrace;
     use crate::shift::CudaShiftScanner;
     use crate::{Instruction, Policy};
+
+    fn trace_backend(
+        log_t: usize,
+        rows: Vec<JoltTraceRow>,
+        bytecode: BytecodePreprocessing,
+    ) -> TraceBackend {
+        trace_backend_with_ram(log_t, rows, bytecode, RAM_K)
+    }
 
     #[test]
     fn prefix_tables_match_cpu_across_shards() {
