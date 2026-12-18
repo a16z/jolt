@@ -15,6 +15,17 @@ struct Digit {
     bool hot;
 };
 
+// A packed RAM word holds a presence bit below its high-first chunks.
+struct RamWord {
+    unsigned packed;
+
+    __device__ bool hot() const { return packed & 1; }
+
+    __device__ unsigned digit(unsigned shift, unsigned mask) const {
+        return ((packed >> 1) >> shift) & mask;
+    }
+};
+
 // JoltRaPolynomialLayout orders families and RaChunkSelector takes the high chunk first.
 // Padded rows select lookup index zero, the no-op PC and no RAM word.
 struct HotRows {
@@ -37,8 +48,8 @@ struct HotRows {
             return {(index >> shift) & mask, true};
         }
         const unsigned shift = (chunks.columns() - 1 - col) * chunks.bits;
-        const unsigned entry = row < live ? ram[row] : 0;
-        return {((entry >> 1) >> shift) & mask, bool(entry & 1)};
+        const RamWord word{row < live ? ram[row] : 0};
+        return {word.digit(shift, mask), word.hot()};
     }
 };
 
