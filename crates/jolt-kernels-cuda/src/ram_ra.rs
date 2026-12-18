@@ -45,6 +45,7 @@ impl DeviceKernel<Relation> for RamRa {
         }
         let width = 1usize << cycle_prefix_vars(log_t);
         let high = local / width;
+        // Unreachable past MIN_CYCLES with at most 8 workers; guards build_q's chunks_exact.
         if high == 0 {
             return Err(Decline::UnsupportedShape("RAM RA shard splits a prefix"));
         }

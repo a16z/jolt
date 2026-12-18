@@ -8,10 +8,10 @@ pub(crate) const MIN_CYCLES: usize = 512;
 const MAX_Q_TILES: usize = 64;
 pub(crate) const THREADS: u32 = 256;
 
-// `DeviceGang::validate_size` admits only power-of-two gangs, and
-// `PlanContext::prefix` and `RamRa::plan` decline a worker shard without a
-// whole high index, so each worker owns a power-of-two number of high indices
-// and the tiles divide it exactly.
+// Prefix scans and RAM RA give each worker 2^vars / workers high indices.
+// Gangs hold 1, 2, 4 or 8 workers (`DeviceGang::validate_size`) and
+// `MIN_CYCLES` per worker keeps that count at least 8, so it is a power of
+// two and the tiles divide it exactly.
 pub(crate) fn q_partials(width: usize, high: usize) -> usize {
     width * high.min(MAX_Q_TILES)
 }
@@ -74,7 +74,11 @@ impl PlanContext<'_> {
         }
         let height = 1usize << fold.suffix_vars;
         let width = cycles / height;
-        if width > i32::MAX as usize || height < self.workers || height > i32::MAX as usize {
+        if width > i32::MAX as usize || height > i32::MAX as usize {
+            return Err(Decline::UnsupportedShape("prefix scan grid does not fit"));
+        }
+        // Unreachable past MIN_CYCLES with at most 8 workers; guards each build_q's chunks_exact.
+        if height < self.workers {
             return Err(Decline::UnsupportedShape("prefix scan grid does not fit"));
         }
         let local = height / self.workers;
