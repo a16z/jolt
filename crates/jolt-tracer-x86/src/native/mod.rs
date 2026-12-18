@@ -256,6 +256,12 @@ impl ExecutionBackend for X86TracerBackend {
         if rows.len() != run.trace_len {
             return Err(TraceError::Backend("seed replay length mismatch"));
         }
+        // The prover's memory budget reads capacity through
+        // `TraceData::heap_bytes`, and spare capacity holds rows of an earlier,
+        // longer trace. Release a recycled buffer over twice this trace's size.
+        if rows.capacity() / 2 > rows.len() {
+            rows.shrink_to_fit();
+        }
         let data = Arc::new(TraceData::new(rows));
         self.previous = Some(Arc::clone(&data));
         let dimensions = ExecutionDimensions {
