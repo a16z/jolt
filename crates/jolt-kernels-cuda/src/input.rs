@@ -396,10 +396,14 @@ impl InputWorker {
         };
         values.resize(TERMS, Scalar::zero());
         if gather {
-            let tables = self.tables.remove(&id).ok_or(CudaError::Contract {
-                operation: "instruction input gather",
-                violation: Violation::MissingAllocation,
-            })?;
+            let tables = self
+                .tables
+                .remove(&id)
+                .filter(|tables| tables.prefix.is_none())
+                .ok_or(CudaError::Contract {
+                    operation: "instruction input gather",
+                    violation: Violation::MissingAllocation,
+                })?;
             values.extend(download(stream, &tables.data, COLUMNS * 2 * n as usize)?);
         }
         Ok(values)
