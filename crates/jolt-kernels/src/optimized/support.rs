@@ -67,13 +67,31 @@ impl RoundProgress {
     }
 }
 
-/// [`RoundProgress`] plus the driver's round order: round 0 comes without a
+/// A bound-round count against its total, as [`RoundOrder`] reads it.
+pub(crate) trait RoundCount {
+    fn bound(&self) -> usize;
+    fn total(&self) -> usize;
+}
+
+impl RoundCount for RoundProgress {
+    fn bound(&self) -> usize {
+        self.bound
+    }
+
+    fn total(&self) -> usize {
+        self.total
+    }
+}
+
+/// A bound-round count plus the driver's round order: round 0 comes without a
 /// bind and each later round binds the round before it. Round 0 counts once
 /// its message is recorded, so an unbound round 0 whose message fails leaves
 /// the order unchanged; a later round counts once its bind advances the order.
+/// A kernel that revisits its challenges keeps them in the order as
+/// [`RoundChallenges`], so their number is its one bound-round count.
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-pub(crate) struct RoundOrder {
-    progress: RoundProgress,
+pub(crate) struct RoundOrder<P = RoundProgress> {
+    progress: P,
     started: bool,
 }
 
@@ -85,12 +103,28 @@ impl RoundOrder {
         }
     }
 
-    pub(crate) fn progress(&self) -> &RoundProgress {
-        &self.progress
-    }
-
     pub(crate) fn advance(&mut self) {
         self.progress.advance();
+    }
+}
+
+impl<F: JoltField> RoundOrder<RoundChallenges<F>> {
+    pub(crate) fn with_challenges(total: usize) -> Self {
+        Self {
+            progress: RoundChallenges::new(total),
+            started: false,
+        }
+    }
+
+    /// Advances the order, keeping the bound round's `challenge`.
+    pub(crate) fn push(&mut self, challenge: F) {
+        self.progress.push(challenge);
+    }
+}
+
+impl<P: RoundCount> RoundOrder<P> {
+    pub(crate) fn progress(&self) -> &P {
+        &self.progress
     }
 
     pub(crate) fn check_round<F: JoltField>(
@@ -99,8 +133,8 @@ impl RoundOrder {
         round: usize,
     ) -> Result<(), SumcheckKernelError<F>> {
         if bind != self.started
-            || round != self.progress.bound + usize::from(self.started)
-            || round >= self.progress.total
+            || round != self.progress.bound() + usize::from(self.started)
+            || round >= self.progress.total()
         {
             return Err(SumcheckKernelError::InvariantViolation {
                 reason: "sumcheck round out of order",
@@ -114,7 +148,7 @@ impl RoundOrder {
     }
 
     pub(crate) fn check_final_bind<F: JoltField>(&self) -> Result<(), SumcheckKernelError<F>> {
-        if !self.started || self.progress.bound + 1 != self.progress.total {
+        if !self.started || self.progress.bound() + 1 != self.progress.total() {
             return Err(SumcheckKernelError::InvariantViolation {
                 reason: "final bind out of order",
             });
@@ -697,6 +731,16 @@ impl<F: JoltField> RoundChallenges<F> {
                 remaining: self.total - self.challenges.len(),
             })
         }
+    }
+}
+
+impl<F> RoundCount for RoundChallenges<F> {
+    fn bound(&self) -> usize {
+        self.challenges.len()
+    }
+
+    fn total(&self) -> usize {
+        self.total
     }
 }
 

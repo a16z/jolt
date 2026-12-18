@@ -31,7 +31,7 @@ use rayon::prelude::*;
 use std::convert::Infallible;
 
 use super::read_write::ReadWriteOrder;
-use super::support::{pin_derived_term, GruenRoundMessage, RoundOrder};
+use super::support::{pin_derived_term, GruenRoundMessage, RoundChallenges, RoundOrder};
 use crate::{
     KernelError, MaybeAllocative, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel,
     SumcheckKernelError,
@@ -288,9 +288,7 @@ struct ReadWriteKernel<F: JoltField, S = Infallible> {
     cycle: CycleSource<F, S>,
     gruen: GruenSplitEqPolynomial<F>,
     address: RegisterAddressState<F>,
-    /// The bound challenges, in binding order.
-    challenges: Vec<F>,
-    rounds: RoundOrder,
+    rounds: RoundOrder<RoundChallenges<F>>,
 }
 
 impl<F: JoltField, S: RegisterScanner<F>> ReadWriteKernel<F, S> {
@@ -318,8 +316,7 @@ impl<F: JoltField, S: RegisterScanner<F>> ReadWriteKernel<F, S> {
             cycle,
             gruen,
             address: RegisterAddressState::default(),
-            challenges: Vec::with_capacity(dimensions.read_write_rounds()),
-            rounds: RoundOrder::new(dimensions.read_write_rounds()),
+            rounds: RoundOrder::with_challenges(dimensions.read_write_rounds()),
         }
     }
 
@@ -330,7 +327,7 @@ impl<F: JoltField, S: RegisterScanner<F>> ReadWriteKernel<F, S> {
     ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         let e_in = self.gruen.e_in_current();
         let e_out = self.gruen.e_out_current();
-        let r = self.challenges.as_slice();
+        let r = self.rounds.progress().as_slice();
         if let CycleSource::Scanner { scanner, gamma } = &self.cycle {
             let pairs = e_in.len() * e_out.len();
             let eq = self.gruen.round().ok_or_else(|| eq_round_error(round))?;
@@ -422,8 +419,7 @@ impl<F: JoltField, S: RegisterScanner<F>> ReadWriteKernel<F, S> {
         } else {
             self.address.bind(r);
         }
-        self.challenges.push(r);
-        self.rounds.advance();
+        self.rounds.push(r);
 
         if self.rounds.progress().bound() == self.dimensions.log_t() {
             let k = 1usize << self.dimensions.log_k();
@@ -574,7 +570,7 @@ impl<F: JoltField, S: RegisterScanner<F>> SumcheckKernel<F> for ReadWriteKernel<
         self.rounds.progress().require_complete()?;
         let point = self
             .dimensions
-            .read_write_opening_point(&self.challenges)
+            .read_write_opening_point(self.rounds.progress().as_slice())
             .map_err(|_| SumcheckKernelError::InvariantViolation {
                 reason: "invalid register read/write opening point",
             })?;
