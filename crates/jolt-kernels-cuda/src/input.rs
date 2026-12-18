@@ -19,7 +19,7 @@ use crate::prefix::dimension;
 use crate::resident::{DeviceRows, ResidentTrace, Runtime};
 use crate::rounds::{
     combine_endpoints, dense_rows, download, endpoint_terms, reduction_chunks, state_error,
-    BindPrefix, Buffer, LastRound, RoundPlan, RoundScratch, HOST_PAIRS, REDUCE_THREADS, THREADS,
+    BindPrefix, Buffer, LastRound, RoundPlan, RoundScratch, REDUCE_THREADS, THREADS,
 };
 use crate::shift::Shift;
 use crate::slot::{round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
@@ -77,10 +77,10 @@ impl DeviceKernel<Relation> for Input {
         let reduction = RoundScratch::fields(log_t, cx.workers);
         // Stage 3 serializes scans, but both input buffers survive between
         // rounds. At each fold the preceding round had one pair per high index.
-        let shift = Shift::fold_plan(log_t).fields(&cx, HOST_PAIRS);
+        let shift = Shift::fold_plan(log_t).fields(&cx, Some(LastRound::HOST));
         let registers = Reduction::Registers
             .fold_plan(log_t)
-            .fields(&cx, HOST_PAIRS);
+            .fields(&cx, Some(LastRound::HOST));
         let folds = shift.max(registers);
         let physical = cx.rows.physical_cycles();
         cx.trace_with(|worker| {

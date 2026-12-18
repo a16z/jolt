@@ -1,6 +1,7 @@
 use jolt_cuda::{AbiType, CudaError, Violation};
 
 use crate::claim_reduction::Reduction;
+use crate::rounds::LastRound;
 use crate::slot::{Decline, Plan, PlanContext};
 use crate::Scalar;
 
@@ -29,10 +30,12 @@ pub(crate) struct PrefixFold {
 }
 
 impl PrefixFold {
-    pub(crate) fn fields(&self, cx: &PlanContext, after_pairs: usize) -> usize {
+    /// The fold's fields per worker, or none to a scan whose `last` device
+    /// round precedes the fold.
+    pub(crate) fn fields(&self, cx: &PlanContext, last: Option<LastRound>) -> usize {
         let height = 1usize << self.suffix_vars;
         let local = height / cx.workers;
-        if local <= after_pairs {
+        if last.is_some_and(|last| last.reached(local)) {
             return 0;
         }
         cx.rows.cycles() / height + self.columns * local
@@ -54,7 +57,7 @@ impl PlanContext<'_> {
                 ..instruction
             }
         };
-        fold.fields(self, 0)
+        fold.fields(self, None)
     }
 
     pub(crate) fn prefix(
@@ -83,7 +86,7 @@ impl PlanContext<'_> {
         }
         let local = height / self.workers;
         let q = q_columns * (local + q_partials(width, local));
-        let fold = fold.fields(&self, 0);
+        let fold = fold.fields(&self, None);
         self.trace(q.max(fold) * size_of::<<Scalar as AbiType>::Device>())
     }
 }

@@ -78,7 +78,7 @@ impl Shape {
         if self.check().is_err() || !local.is_power_of_two() || local > u32::MAX as usize {
             return Err(Decline::UnsupportedShape("one-hot selector dimensions"));
         }
-        if local <= GATHER_ROWS {
+        if LAST_ROUND.reached(local / 2) {
             return Err(Decline::BelowMinimumSize);
         }
         let max_rows = dense_rows(self.columns() + extra, budget);
