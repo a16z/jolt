@@ -318,8 +318,15 @@ impl ProductTables {
             return Err(invalid());
         }
         let blocks = dimension(pairs * self.terms)?.div_ceil(THREADS);
-        // SAFETY: the first call reads two rows per pair. Later
-        // calls halve the current table into the alternate buffer.
+        // SAFETY: the sample launch reads 4 * pairs * terms fields of `src`,
+        // or 8 * pairs * terms when it folds them into the first
+        // 4 * pairs * terms of `dst`, and writes two partials per block.
+        // `new` sized `src` for the first call, `dst` for the first fold and
+        // `partials` for the first call's blocks, and `fits` kept every
+        // offset below 2^32. `pairs == self.pairs` keeps each later call
+        // inside the table the previous call left in `src`. The two-block
+        // reduce writes `out[0]` and `out[1]`, so `new` allocates two
+        // outputs even for one term.
         unsafe {
             kernels.bytecode_sample.launch(
                 stream,
