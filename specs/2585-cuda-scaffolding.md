@@ -389,7 +389,7 @@ A scanner port's `prepare` builds the optimized CPU kernel, through its `__devic
 **DeviceSlot<K>.** Its `PrepareKernel::prepare` runs invariant 6's policy through `CudaConfig::admit_trace`, which the paired uni-skip front and `CudaInitial` also call:
 
 1. Call `plan`.
-2. Sum the plan's bytes over the workers that share each physical device, and admit only if each device's sum fits within its `free − config.reserve_bytes`. With gang `[0, 0]` and 8 GiB usable on the card, two workers asking 5 GiB each are declined with `Capacity` rather than admitted to fail mid-proof.
+2. Sum the plan's bytes over the workers that share each physical device, and admit only if each device's sum fits within its `free − config.reserve_bytes`. `free` is the driver's free memory plus the bytes the device's stream-ordered pool has reserved but not handed out, which the driver does not report as free; it is credited once per physical device. With gang `[0, 0]` and 8 GiB usable on the card, two workers asking 5 GiB each are declined with `Capacity` rather than admitted to fail mid-proof.
 3. If admitted, call `prepare`. Otherwise record the `Decline` (reason, slot) and either call the fallback or, under `Policy::Strict`, return `KernelError::Unsupported`.
 
 A `Decline` is a typed enum: `BelowMinimumSize`, `Capacity { needed, free }`, `UnsupportedShape(&'static str)`. It is not a string.
