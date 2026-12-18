@@ -101,7 +101,6 @@ pub(crate) enum Scan {
         local: usize,
         plan: RoundPlan,
         source: Source,
-        need_one: bool,
     },
     ProductUniskip {
         next: Next,
@@ -116,6 +115,7 @@ pub(crate) enum Scan {
     Round {
         bind: Option<Scalar>,
         pairs: usize,
+        need_one: bool,
     },
 }
 
@@ -126,19 +126,12 @@ impl ResidentTrace {
         next: &[Next],
         source: Source,
     ) -> Result<(), CudaError> {
-        // The all-ones entries multiply the remaining coordinates. If
-        // any is zero, retain q(1) for the entire scan. A later zero
-        // running scalar makes Gruen return the zero polynomial directly.
-        let need_one = eq.round().is_none_or(|round| round.coordinate().is_zero())
-            || eq.e_in_current().last().is_some_and(Zero::is_zero)
-            || eq.e_out_current().last().is_some_and(Zero::is_zero);
         let local = self.cycles / self.workers();
         let plans = RoundPlan::shards(eq, self.workers())?;
         let requests = next.iter().zip(plans).map(|(&next, plan)| Scan::Prepare {
             plan,
             next,
             local,
-            need_one,
             source: source.clone(),
         });
         let _ = self.spartan(requests)?;
@@ -149,9 +142,14 @@ impl ResidentTrace {
         &self,
         bind: Option<Scalar>,
         pairs: usize,
+        need_one: bool,
     ) -> Result<SpartanRound<Scalar>, SumcheckKernelError<Scalar>> {
         let pairs = pairs / self.workers();
-        let requests = (0..self.workers()).map(|_| Scan::Round { bind, pairs });
+        let requests = (0..self.workers()).map(|_| Scan::Round {
+            bind,
+            pairs,
+            need_one,
+        });
         let shards = self.spartan(requests).map_err(round_error)?;
         if pairs <= HOST_PAIRS {
             let values = shards
@@ -251,10 +249,9 @@ impl SpartanWorker {
             _ => (n.div_ceil(THREADS), 1, THREADS),
         };
         let grid = Grid::new(blocks * groups, threads);
-        let reduce = |partials: &Buffer, out: &mut Buffer, spare: Option<&mut Buffer>| {
-            let columns = out.len() as u32;
+        let reduce = |sums: &Buffer, cols: u32, out: &mut Buffer, spare: Option<&mut Buffer>| {
             let pass = |src: &Buffer, count: u32, chunks: u32, dst: &mut Buffer| {
-                let needed = (columns * chunks) as usize;
+                let needed = (cols * chunks) as usize;
                 if dst.len() < needed {
                     return Err(CudaError::Contract {
                         operation: "Spartan reduction",
@@ -269,7 +266,7 @@ impl SpartanWorker {
                 unsafe {
                     self.outer.outer_reduce.launch(
                         stream,
-                        Grid::new(columns * chunks, REDUCE_THREADS),
+                        Grid::new(cols * chunks, REDUCE_THREADS),
                         src,
                         count,
                         chunks,
@@ -279,16 +276,16 @@ impl SpartanWorker {
             };
             let chunks = reduction_chunks(blocks);
             if chunks == 1 {
-                return pass(partials, blocks, 1, out);
+                return pass(sums, blocks, 1, out);
             }
             let mut temp;
             let intermediate = if let Some(spare) = spare {
                 spare
             } else {
-                temp = Buffer::alloc(stream, (columns * chunks) as usize)?;
+                temp = Buffer::alloc(stream, (cols * chunks) as usize)?;
                 &mut temp
             };
-            pass(partials, blocks, chunks, intermediate)?;
+            pass(sums, blocks, chunks, intermediate)?;
             pass(intermediate, chunks, 1, out)
         };
         let mut partials = Buffer::alloc(stream, blocks as usize * columns)?;
@@ -340,7 +337,6 @@ impl SpartanWorker {
                 source,
                 plan,
                 local,
-                need_one,
             } => {
                 let Some(tables) = self.tables.get_mut(&id).filter(|t| t.rounds.is_none()) else {
                     return Err(CudaError::Contract {
@@ -364,13 +360,7 @@ impl SpartanWorker {
                     }
                 }
                 tables.rounds = Some(Rounds {
-                    scratch: RoundScratch::with_terms(
-                        stream,
-                        plan,
-                        pairs,
-                        pairs,
-                        if need_one { TERMS } else { 2 },
-                    )?,
+                    scratch: RoundScratch::new(stream, plan, pairs)?,
                     stage: Stage::Prefix(Prefix {
                         next,
                         source,
@@ -419,7 +409,7 @@ impl SpartanWorker {
                 }
                 return download(stream, &out, high * 10);
             }
-            Scan::Round { bind, .. } => {
+            Scan::Round { bind, need_one, .. } => {
                 let Some(Tables {
                     data,
                     spare,
@@ -432,7 +422,8 @@ impl SpartanWorker {
                     });
                 };
                 let eq = scratch.next(terms, bind.is_some())?;
-                let need_one = u32::from(scratch.out.len() == TERMS);
+                let count = if need_one { TERMS } else { TERMS - 1 };
+                let need_one = u32::from(need_one);
                 if let Stage::Prefix(front) = stage {
                     let write = data.len() == 4 * terms;
                     let cache = cfg!(feature = "akita")
@@ -567,8 +558,8 @@ impl SpartanWorker {
                     return Ok(result);
                 }
                 let temp = (!matches!(stage, Stage::Cached)).then_some(spare);
-                reduce(&scratch.partials, &mut scratch.out, temp)?;
-                let mut values = download(stream, &scratch.out, scratch.out.len())?;
+                reduce(&scratch.partials, count as u32, &mut scratch.out, temp)?;
+                let mut values = download(stream, &scratch.out, count)?;
                 values.resize(TERMS, Scalar::zero());
                 return Ok(values);
             }
@@ -579,7 +570,7 @@ impl SpartanWorker {
             // admitted with the front and share the reduction's stream.
             let data = Buffer::alloc(stream, 4 * pairs)?;
             let mut spare = Buffer::alloc(stream, 2 * pairs)?;
-            reduce(&partials, &mut out, Some(&mut spare))?;
+            reduce(&partials, columns as u32, &mut out, Some(&mut spare))?;
             let _ = self.tables.insert(
                 id,
                 Tables {
@@ -589,7 +580,7 @@ impl SpartanWorker {
                 },
             );
         } else {
-            reduce(&partials, &mut out, None)?;
+            reduce(&partials, columns as u32, &mut out, None)?;
         }
         download(stream, &out, columns)
     }

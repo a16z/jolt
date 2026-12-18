@@ -130,6 +130,7 @@ impl InstructionInputScanner<Scalar> for CudaInputScanner {
         challenges: &[Scalar],
         gamma: Scalar,
         gruen: &GruenSplitEqPolynomial<Scalar>,
+        need_one: bool,
     ) -> Result<InstructionInputScan<Scalar>, SumcheckKernelError<Scalar>> {
         let workers = self.0.workers();
         let inner = gruen.e_in_current();
@@ -140,12 +141,6 @@ impl InstructionInputScanner<Scalar> for CudaInputScanner {
             });
         }
         let pairs = inner.len() * outer.len() / workers;
-        let round = gruen
-            .round()
-            .ok_or(SumcheckKernelError::InvariantViolation {
-                reason: "instruction input exhausted its equality point",
-            })?;
-        let need_one = round.linear_evals().1.is_zero();
         let request = |pass| InputRequest {
             pass,
             gamma,

@@ -188,8 +188,9 @@ impl OuterScanner<Scalar> for CudaOuter {
         &self,
         bind: Option<Scalar>,
         pairs: usize,
+        need_one: bool,
     ) -> Result<SpartanRound<Scalar>, SumcheckKernelError<Scalar>> {
-        self.trace.spartan_round(bind, pairs)
+        self.trace.spartan_round(bind, pairs, need_one)
     }
 
     fn openings(&self, cycle: &[Scalar]) -> Result<Vec<Scalar>, SumcheckKernelError<Scalar>> {

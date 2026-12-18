@@ -39,10 +39,12 @@ pub trait ProductScanner<F: JoltField>: Send + MaybeAllocative + 'static {
         eq: &GruenSplitEqPolynomial<F>,
     ) -> Result<(), KernelError<F>>;
 
+    /// q(1) is required only when `need_one` is set.
     fn round(
         &self,
         bind: Option<F>,
         pairs: usize,
+        need_one: bool,
     ) -> Result<SpartanRound<F>, SumcheckKernelError<F>>;
 
     /// Five instruction operands followed by the five product flags.

@@ -25,11 +25,13 @@ pub trait OuterScanner<F: JoltField>: Send + MaybeAllocative + 'static {
     ) -> Result<(), KernelError<F>>;
 
     /// Bind the preceding challenge if present, then reduce over pairs
-    /// weighted by the tensor product of outer and inner.
+    /// weighted by the tensor product of outer and inner. q(1) is required
+    /// only when `need_one` is set.
     fn round(
         &self,
         bind: Option<F>,
         pairs: usize,
+        need_one: bool,
     ) -> Result<SpartanRound<F>, SumcheckKernelError<F>>;
 
     /// Opening values at the cycle point in SPARTAN_OUTER_R1CS_INPUTS order.

@@ -142,8 +142,9 @@ impl ProductScanner<Scalar> for CudaProduct {
         &self,
         bind: Option<Scalar>,
         pairs: usize,
+        need_one: bool,
     ) -> Result<SpartanRound<Scalar>, SumcheckKernelError<Scalar>> {
-        self.trace.spartan_round(bind, pairs)
+        self.trace.spartan_round(bind, pairs, need_one)
     }
 
     fn openings(&self, point: &[Scalar]) -> Result<[Scalar; 10], SumcheckKernelError<Scalar>> {

@@ -104,14 +104,15 @@ impl<F: JoltField> PrepareKernel<F, InstructionInput<F>> for StreamingInstructio
 
 #[doc(hidden)]
 pub trait InstructionInputScanner<F: JoltField>: Send + MaybeAllocative + 'static {
-    /// Return the constant and leading coefficients of the weighted quadratic.
-    /// Its value at one is required only when the linear equality factor
-    /// vanishes there. At crossover also return the current columns.
+    /// Return the constant and leading coefficients of the weighted quadratic,
+    /// and its value at one when `need_one` is set. At crossover also return
+    /// the current columns.
     fn scan(
         &self,
         challenges: &[F],
         gamma: F,
         gruen: &GruenSplitEqPolynomial<F>,
+        need_one: bool,
     ) -> Result<InstructionInputScan<F>, SumcheckKernelError<F>>;
 }
 
@@ -288,6 +289,7 @@ impl<F: JoltField> InstructionInputScanner<F> for CpuInputScanner<F> {
         challenges: &[F],
         gamma: F,
         gruen: &GruenSplitEqPolynomial<F>,
+        _need_one: bool,
     ) -> Result<InstructionInputScan<F>, SumcheckKernelError<F>> {
         let mut columns =
             (challenges.len() == self.dense_round).then(|| core::array::from_fn(|_| Vec::new()));
@@ -385,6 +387,10 @@ impl<F: JoltField, S: InstructionInputScanner<F>> StreamingInstructionInputKerne
             Phase::Dense(kernel) => return Ok(kernel.message(round, previous_claim)?),
             Phase::Streamed(streamed) => streamed,
         };
+        let gruen = streamed
+            .gruen
+            .round()
+            .ok_or_else(|| eq_round_error(round))?;
         let InstructionInputScan {
             terms: q_terms,
             dense,
@@ -392,12 +398,10 @@ impl<F: JoltField, S: InstructionInputScanner<F>> StreamingInstructionInputKerne
             streamed.challenges.as_slice(),
             streamed.gamma,
             &streamed.gruen,
+            gruen.linear_evals().1.is_zero(),
         )?;
-        let poly = streamed
-            .gruen
-            .round()
-            .ok_or_else(|| eq_round_error(round))?
-            .checked_cubic(q_terms[0], q_terms[1], previous_claim, round, || q_terms[2])?;
+        let poly =
+            gruen.checked_cubic(q_terms[0], q_terms[1], previous_claim, round, || q_terms[2])?;
         if let Some(InstructionInputTables { columns, tail }) = dense {
             let prefix_len = columns[0].len();
             let rows = 2 * streamed.gruen.e_in_current_len() * streamed.gruen.e_out_current_len();

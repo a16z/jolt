@@ -206,9 +206,6 @@ impl DeviceKernel<Relation> for ReadRaf {
         let scanner = CudaReadRaf {
             trace,
             columns: dims.num_virtual_ra_polys() + 1,
-            // checked_toom recovers q(0) from the claim unless the active
-            // equality coordinate is one. A zero prefix scalar needs neither endpoint.
-            needs_zero: point.contains(&Scalar::one()),
             layout,
         };
         scanner.prepare(inputs, live, present)
@@ -217,7 +214,6 @@ impl DeviceKernel<Relation> for ReadRaf {
 
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 struct CudaReadRaf {
-    needs_zero: bool,
     trace: Arc<ResidentTrace>,
     columns: usize,
     layout: Arc<Layout>,
@@ -239,12 +235,13 @@ pub(crate) enum ReadRafRequest {
         weights: Arc<[Scalar; CHUNK]>,
     },
     Cycle {
-        needs_zero: bool,
+        need_zero: bool,
         pairs: usize,
         tables: Arc<[Device]>,
         tail: Arc<[Scalar]>,
     },
     Bind {
+        need_zero: bool,
         pairs: usize,
         r: Scalar,
     },
@@ -329,6 +326,7 @@ impl ReadRafScanner<Scalar> for CudaReadRaf {
         &self,
         step: ReadRafCycle<'_, Scalar>,
         pairs: usize,
+        need_zero: bool,
     ) -> Result<ReadRafStep<Scalar>, SumcheckKernelError<Scalar>> {
         let workers = self.trace.workers();
         if !pairs.is_multiple_of(workers) || pairs < workers {
@@ -351,7 +349,7 @@ impl ReadRafScanner<Scalar> for CudaReadRaf {
                 let tail: Arc<[Scalar]> = tail.into();
                 (0..workers)
                     .map(|_| ReadRafRequest::Cycle {
-                        needs_zero: self.needs_zero,
+                        need_zero,
                         pairs: local,
                         tables: Arc::clone(&tables),
                         tail: Arc::clone(&tail),
@@ -359,7 +357,11 @@ impl ReadRafScanner<Scalar> for CudaReadRaf {
                     .collect()
             }
             ReadRafCycle::Bind(r) => (0..workers)
-                .map(|_| ReadRafRequest::Bind { pairs: local, r })
+                .map(|_| ReadRafRequest::Bind {
+                    need_zero,
+                    pairs: local,
+                    r,
+                })
                 .collect(),
         };
         if local > HOST_PAIRS {
@@ -680,7 +682,6 @@ impl Address {
 }
 
 struct Cycle {
-    needs_zero: bool,
     columns: usize,
     live: usize,
     prefix: Option<BindPrefix>,
@@ -703,6 +704,7 @@ impl Cycle {
         lookup: &Lookup,
         pairs: usize,
         bind: Option<Scalar>,
+        need_zero: bool,
     ) -> Result<Vec<Scalar>, CudaError> {
         let level = self.scratch.next(pairs, bind.is_some())?;
         let previous = self.live;
@@ -723,11 +725,8 @@ impl Cycle {
             (None, Some(_)) => 2,
             (_, None) => 1,
         };
-        let compact = cfg!(feature = "akita")
-            && self.columns == 9
-            && !dense
-            && width <= 4
-            && !self.needs_zero;
+        let compact =
+            cfg!(feature = "akita") && self.columns == 9 && !dense && width <= 4 && !need_zero;
         let store = bind.is_some() && live <= dense_limit(self.columns);
         let blocks = dimension(live.div_ceil(2))?.div_ceil(THREADS).max(1);
         // SAFETY: spare holds either width prefix weights or the previous
@@ -866,7 +865,7 @@ impl ReadRafWorker {
                 scan.scan(kernels, stream, lookup)
             }
             ReadRafRequest::Cycle {
-                needs_zero,
+                need_zero,
                 pairs,
                 tables,
                 tail,
@@ -892,7 +891,6 @@ impl ReadRafWorker {
                     }
                 }
                 let mut cycle = Cycle {
-                    needs_zero,
                     live: lookup.len(),
                     columns: scan.columns,
                     prefix: Some(BindPrefix::default()),
@@ -902,15 +900,19 @@ impl ReadRafWorker {
                     spare: scan.spare,
                     scratch: scan.scratch,
                 };
-                let values = cycle.sample(kernels, stream, lookup, pairs, None)?;
+                let values = cycle.sample(kernels, stream, lookup, pairs, None, need_zero)?;
                 let _ = self.states.insert(id, State::Cycle(cycle));
                 Ok(values)
             }
-            ReadRafRequest::Bind { pairs, r } => {
+            ReadRafRequest::Bind {
+                need_zero,
+                pairs,
+                r,
+            } => {
                 let Some(State::Cycle(cycle)) = self.states.get_mut(&id) else {
                     return Err(invalid());
                 };
-                let values = cycle.sample(kernels, stream, lookup, pairs, Some(r))?;
+                let values = cycle.sample(kernels, stream, lookup, pairs, Some(r), need_zero)?;
                 if pairs <= HOST_PAIRS {
                     self.release(id);
                 }
