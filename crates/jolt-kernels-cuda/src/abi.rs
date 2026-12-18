@@ -21,6 +21,13 @@ kernels! {
         /// eq holds width weights, width is below 2^31 (up to two scalar
         /// products per row), and out holds five elements per block.
         fn instruction_fold(rows: DevicePtr<u8>, live: u64, eq: DevicePtr<F>, width: u32, radix: F, out: DevicePtrMut<F>);
+        /// Cover tiles * 2^log_width threads producing four partials apiece.
+        /// Read live complete rows and four tables of tiles * tile_rows weights.
+        /// Width and height are powers of two below 2^31.
+        fn inc_q(rows: DevicePtr<u8>, live: u64, eq: DevicePtr<F>, log_width: u32, tiles: u32, tile_rows: u32, partials: DevicePtrMut<F>);
+        /// One whole-warp block per high index. Read live complete rows and
+        /// width < 2^31 weights. Write two values per block.
+        fn inc_fold(rows: DevicePtr<u8>, live: u64, eq: DevicePtr<F>, width: u32, out: DevicePtrMut<F>);
         /// Cover tiles * 2^log_width threads. The two address factors of
         /// lengths 2^log_addr and words/2^log_addr precede three suffix
         /// tables of height tiles*tile_rows. Width and height are at most

@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Violation};
 use jolt_field::Zero;
-use jolt_kernels::__device::{ram_ra_prefix_vars, RamRaScanner, StreamingRamRaClaimReduction};
+use jolt_kernels::__device::{cycle_prefix_vars, CycleScanner, StreamingRamRaClaimReduction};
 use jolt_kernels::{
     KernelError, OptimizedBackend, ProofSession, ProverInputs, SumcheckKernelError,
 };
@@ -44,7 +44,7 @@ impl DeviceKernel<Relation> for RamRa {
         if local < MIN_CYCLES {
             return Err(Decline::BelowMinimumSize);
         }
-        let width = 1usize << ram_ra_prefix_vars(log_t);
+        let width = 1usize << cycle_prefix_vars(log_t);
         let high = local / width;
         if high == 0 {
             return Err(Decline::UnsupportedShape("RAM RA shard splits a prefix"));
@@ -100,7 +100,7 @@ pub(crate) enum RaRequest {
     Fold(Arc<[Device]>),
 }
 
-impl RamRaScanner<Scalar> for CudaRaScanner {
+impl CycleScanner<Scalar, TERMS, 1> for CudaRaScanner {
     fn build_q(
         &self,
         eq_hi: &[Vec<Scalar>; TERMS],
@@ -144,14 +144,14 @@ impl RamRaScanner<Scalar> for CudaRaScanner {
         self,
         eq_prefix: &[Scalar],
         height: usize,
-    ) -> Result<Vec<Scalar>, SumcheckKernelError<Scalar>> {
+    ) -> Result<[Vec<Scalar>; 1], SumcheckKernelError<Scalar>> {
         let prefix: Arc<[Device]> = eq_prefix.iter().copied().map(AbiType::to_device).collect();
         let requests = (0..self.trace.workers()).map(|_| RaRequest::Fold(Arc::clone(&prefix)));
         let mut h = Vec::with_capacity(height);
         for shard in self.trace.ram_ra(requests).map_err(round_error)? {
             h.extend(shard);
         }
-        Ok(h)
+        Ok([h])
     }
 }
 

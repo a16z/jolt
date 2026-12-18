@@ -49,6 +49,7 @@ pub(crate) mod claim_reduction;
 #[cfg(not(feature = "akita"))]
 pub mod commitment;
 mod constant_suffix;
+pub(crate) mod cycle_reduction;
 mod eq_prefix;
 #[cfg(feature = "field-inline")]
 pub mod field_registers_claim_reduction;

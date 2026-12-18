@@ -23,8 +23,6 @@ use std::sync::Arc;
 
 use jolt_claims::protocols::jolt::{JoltDerivedId, RamRaClaimReductionPublic};
 use jolt_field::{Accumulator, JoltField};
-use jolt_poly::{EqPolynomial, UnivariatePoly};
-use jolt_sumcheck::ProveRounds;
 #[cfg(feature = "parallel")]
 use jolt_utils::unsafe_allocate_zero_vec;
 use jolt_verifier::stages::relations::{
@@ -37,14 +35,14 @@ use jolt_witness::JoltWitnessPlane;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
+use super::cycle_reduction::{CycleReduction, CycleScanner};
 use super::ram_events::{RamEvent, RamEventLog};
 use super::ram_trace::{RamAddresses, SharedRamAddresses, NO_ACCESS};
-use super::support::{bind_pairs, map_reduce_chunks, pin_derived_term, RoundProgress};
+use super::support::pin_derived_term;
 use super::OptimizedBackend;
 use crate::reference::views::eq_table;
 use crate::{
-    KernelError, MaybeAllocative, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel,
-    SumcheckKernelError,
+    KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
 };
 
 /// The three consumed claims (RAF, read-write, val-check), in γ-power order.
@@ -100,30 +98,13 @@ impl StreamingRamRaClaimReduction {
     }
 }
 
-#[doc(hidden)]
-pub const fn ram_ra_prefix_vars(log_t: usize) -> usize {
-    log_t / 2
-}
-
-/// The three prefix tables are in RAF, read-write and val-check order.
-/// The second pass returns the folded selector in high-cycle order.
-#[doc(hidden)]
-pub trait RamRaScanner<F: JoltField>: Send + MaybeAllocative + 'static {
-    fn build_q(
-        &self,
-        eq_hi: &[Vec<F>; TERMS],
-        width: usize,
-    ) -> Result<[Vec<F>; TERMS], KernelError<F>>;
-    fn fold(self, eq_prefix: &[F], height: usize) -> Result<Vec<F>, SumcheckKernelError<F>>;
-}
-
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 struct HostRamRa<F> {
     accesses: RamAccesses,
     eq_address: Vec<F>,
 }
 
-impl<F: JoltField> RamRaScanner<F> for HostRamRa<F> {
+impl<F: JoltField> CycleScanner<F, TERMS, 1> for HostRamRa<F> {
     fn build_q(
         &self,
         eq_hi: &[Vec<F>; TERMS],
@@ -137,18 +118,18 @@ impl<F: JoltField> RamRaScanner<F> for HostRamRa<F> {
         ))
     }
 
-    fn fold(self, eq_prefix: &[F], height: usize) -> Result<Vec<F>, SumcheckKernelError<F>> {
+    fn fold(self, eq_prefix: &[F], height: usize) -> Result<[Vec<F>; 1], SumcheckKernelError<F>> {
         let h = gather_h_prime(&self.accesses, &self.eq_address, eq_prefix, height);
         if self.eq_address.len() >= (1 << 16) {
             super::support::drop_on_dedicated_thread("ram-ra-claim-drop", self);
         }
-        Ok(h)
+        Ok([h])
     }
 }
 
 impl OptimizedBackend {
     #[doc(hidden)]
-    pub fn ram_ra_with_scanner<F: JoltField, S: RamRaScanner<F>>(
+    pub fn ram_ra_with_scanner<F: JoltField, S: CycleScanner<F, TERMS, 1>>(
         inputs: ProverInputs<'_, F, RamRaClaimReduction<F>>,
         scanner: impl FnOnce(usize, &[F]) -> Result<S, KernelError<F>>,
     ) -> Result<Box<dyn SumcheckKernel<F, Relation = RamRaClaimReduction<F>>>, KernelError<F>> {
@@ -169,68 +150,13 @@ impl OptimizedBackend {
         }
         // derive_opening_points requires a shared address prefix.
         let scanner = scanner(log_t, &points[1][..ram_log_k])?;
-        let gamma = inputs.challenges.gamma;
-        let gamma_powers = [F::one(), gamma, gamma * gamma];
-
-        let prefix_bits = ram_ra_prefix_vars(log_t);
-        let suffix_bits = log_t - prefix_bits;
         let cycle_points = points.map(|p| &p[ram_log_k..]);
-        // Each cached level supplies the equality weights above the current
-        // pair. The top suffix level goes directly to the scanner.
-        let mut eq = cycle_points.map(|point| CycleEq {
-            levels: EqPolynomial::evals_cached_msb(&point[..suffix_bits], None),
-            point: point.to_vec(),
-            bound: F::one(),
-        });
-        let eq_hi = eq
-            .each_mut()
-            .map(|term| term.levels.swap_remove(suffix_bits));
-
-        let phase = if prefix_bits == 0 {
-            Phase::Suffix(checked_fold(scanner, &[F::one()], 1 << suffix_bits)?)
-        } else {
-            let width = 1 << prefix_bits;
-            let q = scanner.build_q(&eq_hi, width)?;
-            if q.iter().any(|column| column.len() != width) {
-                return Err(KernelError::InvariantViolation {
-                    reason: "wrong RAM RA prefix column length",
-                });
-            }
-            drop(eq_hi);
-            for term in &mut eq {
-                term.levels.extend(EqPolynomial::evals_cached_msb(
-                    &term.point[suffix_bits..log_t - 1],
-                    None,
-                ));
-            }
-            Phase::Prefix {
-                q,
-                scanner,
-                challenges: Vec::with_capacity(prefix_bits),
-            }
-        };
-
-        Ok(Box::new(RaReductionKernel {
-            progress: RoundProgress::new(log_t),
-            gamma_powers,
-            eq,
-            phase,
-        }))
+        Ok(Box::new(CycleReduction::new(
+            cycle_points,
+            inputs.challenges.gamma,
+            scanner,
+        )?))
     }
-}
-
-fn checked_fold<F: JoltField, S: RamRaScanner<F>>(
-    scanner: S,
-    eq_prefix: &[F],
-    height: usize,
-) -> Result<Vec<F>, SumcheckKernelError<F>> {
-    let h = scanner.fold(eq_prefix, height)?;
-    if h.len() != height {
-        return Err(SumcheckKernelError::InvariantViolation {
-            reason: "wrong RAM RA suffix length",
-        });
-    }
-    Ok(h)
 }
 
 /// Where the reduction reads each accessing cycle's remapped address.
@@ -522,172 +448,17 @@ fn gather_h_prime<F: JoltField>(
     }
 }
 
-#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-enum Phase<F: JoltField, S> {
-    Prefix {
-        q: [Vec<F>; TERMS],
-        scanner: S,
-        challenges: Vec<F>,
-    },
-    Suffix(Vec<F>),
-}
-
-#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-struct CycleEq<F> {
-    levels: Vec<Vec<F>>,
-    point: Vec<F>,
-    bound: F,
-}
-
-#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-struct RaReductionKernel<F: JoltField, S> {
-    progress: RoundProgress,
-    #[cfg_attr(feature = "allocative", allocative(skip))]
-    gamma_powers: [F; TERMS],
-    eq: [CycleEq<F>; TERMS],
-    phase: Phase<F, S>,
-}
-
-impl<F: JoltField, S: RamRaScanner<F>> RaReductionKernel<F, S> {
-    fn bind(&mut self, r: F) -> Result<(), SumcheckKernelError<F>> {
-        self.progress.advance();
-        let remaining = self.progress.total() - self.progress.bound();
-        for term in &mut self.eq {
-            let t = term.point[remaining];
-            term.bound *= (F::one() - t) * (F::one() - r) + t * r;
-            let _ = term.levels.pop();
-        }
-        match &mut self.phase {
-            Phase::Prefix { q, challenges, .. } => {
-                challenges.push(r);
-                if q[0].len() == 2 {
-                    self.transition_to_suffix(1 << remaining)?;
-                } else {
-                    #[cfg(feature = "parallel")]
-                    if q[0].len() >= 1024 {
-                        q.par_iter_mut().for_each(|table| bind_pairs(table, r));
-                        return Ok(());
-                    }
-                    for table in q {
-                        bind_pairs(table, r);
-                    }
-                }
-            }
-            Phase::Suffix(h) => bind_pairs(h, r),
-        }
-        Ok(())
-    }
-
-    fn transition_to_suffix(&mut self, height: usize) -> Result<(), SumcheckKernelError<F>> {
-        let Phase::Prefix {
-            scanner,
-            mut challenges,
-            ..
-        } = core::mem::replace(&mut self.phase, Phase::Suffix(Vec::new()))
-        else {
-            return Err(SumcheckKernelError::InvariantViolation {
-                reason: "RAM RA prefix already bound",
-            });
-        };
-        // Low-to-high challenges reversed give the big-endian prefix point.
-        challenges.reverse();
-        self.phase = Phase::Suffix(checked_fold(scanner, &eq_table(&challenges), height)?);
-        Ok(())
-    }
-
-    fn message(&self, previous_claim: F) -> UnivariatePoly<F> {
-        let index = self.progress.total() - self.progress.bound() - 1;
-        let tables = match &self.phase {
-            Phase::Prefix { q, .. } => q.each_ref().map(Vec::as_slice),
-            Phase::Suffix(h) => [h.as_slice(); TERMS],
-        };
-        // The three current eq factors have different coordinates, so the
-        // aggregate claim alone cannot recover their individual slopes.
-        // Accumulate both endpoints before applying (1-t) + (2t-1)X.
-        let eq = &self.eq;
-        let powers = self.gamma_powers;
-        let [zero, leading] = map_reduce_chunks(
-            tables[0].len() / 2,
-            256,
-            |range| {
-                let mut zero = F::zero();
-                let mut leading = F::zero();
-                for ((term, gamma), values) in eq.iter().zip(powers).zip(tables) {
-                    let mut lo = F::Accumulator::default();
-                    let mut hi = F::Accumulator::default();
-                    let weights = &term.levels[index][range.clone()];
-                    for (&[a, b], &w) in
-                        values.as_chunks::<2>().0[range.clone()].iter().zip(weights)
-                    {
-                        lo.fmadd(a, w);
-                        hi.fmadd(b, w);
-                    }
-                    let a = lo.reduce();
-                    let t = term.point[index];
-                    let scale = gamma * term.bound;
-                    zero += scale * (F::one() - t) * a;
-                    leading += scale * (t + t - F::one()) * (hi.reduce() - a);
-                }
-                [zero, leading]
-            },
-            |[a, b], [c, d]| [a + c, b + d],
-            || [F::zero(); 2],
-        );
-        UnivariatePoly::new(vec![zero, previous_claim - zero - zero - leading, leading])
-    }
-}
-
-impl<F: JoltField, S: RamRaScanner<F>> ProveRounds<F, SumcheckKernelError<F>>
-    for RaReductionKernel<F, S>
+impl<F: JoltField, S: CycleScanner<F, TERMS, 1>> SumcheckKernel<F>
+    for CycleReduction<F, S, TERMS, 1>
 {
-    fn num_rounds(&self) -> usize {
-        self.progress.total()
-    }
-
-    fn prove_round(
-        &mut self,
-        bind: Option<F>,
-        round: usize,
-        previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
-        if round >= self.num_rounds()
-            || round != self.progress.bound() + usize::from(bind.is_some())
-            || bind.is_some() != (round != 0)
-        {
-            return Err(SumcheckKernelError::InvariantViolation {
-                reason: "invalid RAM RA reduction round",
-            });
-        }
-        if let Some(challenge) = bind {
-            self.bind(challenge)?;
-        }
-        Ok(self.message(previous_claim))
-    }
-
-    fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
-        if self.progress.bound() + 1 != self.num_rounds() {
-            return Err(SumcheckKernelError::InvariantViolation {
-                reason: "RAM RA reduction expected its final challenge",
-            });
-        }
-        self.bind(bind)
-    }
-}
-
-impl<F: JoltField, S: RamRaScanner<F>> SumcheckKernel<F> for RaReductionKernel<F, S> {
     type Relation = RamRaClaimReduction<F>;
 
     fn output_claims(
         &mut self,
         _inputs: &SumcheckInputClaims<F, Self::Relation>,
     ) -> Result<RamRaClaimReductionOutputClaims<F>, SumcheckKernelError<F>> {
-        self.progress.require_complete()?;
-        let Phase::Suffix(h) = &self.phase else {
-            return Err(SumcheckKernelError::InvariantViolation {
-                reason: "RAM RA claim-reduction fully bound but still in the prefix phase",
-            });
-        };
-        Ok(RamRaClaimReductionOutputClaims { ram_ra: h[0] })
+        let [ram_ra] = self.outputs()?;
+        Ok(RamRaClaimReductionOutputClaims { ram_ra })
     }
 
     /// Pin each independently bound equality factor to the verifier's scalar path.
@@ -698,20 +469,19 @@ impl<F: JoltField, S: RamRaScanner<F>> SumcheckKernel<F> for RaReductionKernel<F
         output_points: &SumcheckOutputPoints<F, Self::Relation>,
         challenges: &ConcreteSumcheckChallenges<F, Self::Relation>,
     ) -> Result<(), SumcheckKernelError<F>> {
-        self.progress.require_complete()?;
         let ids = [
             RamRaClaimReductionPublic::EqCycleRaf,
             RamRaClaimReductionPublic::EqCycleReadWrite,
             RamRaClaimReductionPublic::EqCycleValCheck,
         ];
-        for (x, public_id) in ids.into_iter().enumerate() {
+        for (public_id, bound) in ids.into_iter().zip(self.bound_eq()?) {
             pin_derived_term(
                 relation,
                 JoltDerivedId::from(public_id),
                 input_points,
                 output_points,
                 challenges,
-                self.eq[x].bound,
+                bound,
             )?;
         }
         Ok(())

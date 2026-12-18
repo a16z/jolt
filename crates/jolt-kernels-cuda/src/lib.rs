@@ -14,6 +14,7 @@ mod bytecode;
 mod bytecode_cycle;
 mod claim_reduction;
 mod hot;
+mod inc;
 mod initial;
 mod input;
 mod instruction;
@@ -62,6 +63,7 @@ use booleanity::{BooleanityAddress, BooleanityCycle};
 use bytecode::BytecodeAddress;
 use bytecode_cycle::BytecodeCycle;
 use claim_reduction::IMAGE;
+use inc::Inc;
 use input::Input;
 use instruction::Instruction;
 #[cfg(not(feature = "field-inline"))]
@@ -164,6 +166,7 @@ impl CudaBackend {
         backend.bytecode_read_raf_cycle = self.slot(BytecodeCycle, backend.bytecode_read_raf_cycle);
         backend.bytecode_read_raf_address =
             self.slot(BytecodeAddress, backend.bytecode_read_raf_address);
+        backend.inc_claim_reduction = self.slot(Inc, backend.inc_claim_reduction);
         backend.ram_ra_claim_reduction = self.slot(RamRa, backend.ram_ra_claim_reduction);
         backend.booleanity_address = self.slot(BooleanityAddress, backend.booleanity_address);
         backend.ram_ra_virtualization =

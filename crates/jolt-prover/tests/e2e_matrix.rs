@@ -713,7 +713,7 @@ mod matrix {
                     (
                         "RamRaClaimReduction::prepare",
                         "HostRamRa",
-                        format!("jolt_kernels::optimized::ram_ra_claim_reduction::RaReductionKernel<{scalar}, jolt_kernels_cuda::ram_ra::CudaRaScanner>"),
+                        format!("jolt_kernels::optimized::cycle_reduction::CycleReduction<{scalar}, jolt_kernels_cuda::ram_ra::CudaRaScanner, 3, 1>"),
                     ),
                     (
                         "BooleanityAddressPhase::prepare",
@@ -744,6 +744,12 @@ mod matrix {
                         "RamRaVirtualization::prepare",
                         "RamRaVirtualizationKernel",
                         format!("jolt_kernels::optimized::ram_ra_virtualization::RamRaVirtualizationKernel<{scalar}, jolt_kernels_cuda::ra::CudaRa<jolt_kernels_cuda::ra::CudaRamRaVirtualization>>"),
+                    ),
+                    #[cfg(not(feature = "akita"))]
+                    (
+                        "IncClaimReduction::prepare",
+                        "IncKernel",
+                        format!("jolt_kernels::optimized::cycle_reduction::CycleReduction<{scalar}, jolt_kernels_cuda::inc::CudaIncScanner, 4, 2>"),
                     ),
                     #[cfg(not(feature = "field-inline"))]
                     (

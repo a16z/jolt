@@ -10,8 +10,9 @@ value checking in stage 4, and RAM RA claim reduction, register value
 evaluation and instruction read RAF in stage 5. Stages 6a and 6b
 accelerate the address and cycle phases of bytecode read RAF and
 Booleanity, and stage 6b also accelerates instruction and RAM
-read-address virtualization. Dory uses BN254 Fr and Akita uses Fp128.
-PCS commitments and openings run on the host.
+read-address virtualization and the Dory increment reduction. Dory uses
+BN254 Fr and Akita uses Fp128. PCS commitments and openings run on the
+host.
 
 The instruction and registers claim reductions each run two scans over the
 same resident trace, and the optimized host kernel owns their rounds, output
@@ -118,13 +119,19 @@ RAM read-address virtualization uses the same cycle binds with the
 packed address map. Workers ignore absent addresses and return the
 remaining selector columns in cycle order.
 
-Fourteen scanner seams are device-only. The optimized CPU kernels of the
-instruction reduction, Spartan outer, Spartan product, RAM read/write
-checking, RAM output check, RAM RAF evaluation, RAM value checking,
-register read/write checking, register value evaluation, instruction read
-RAF, both phases of Booleanity and bytecode read RAF, and instruction and
-RAM read-address virtualization keep their own passes, so no CPU scanner
-implements the five-column `ClaimReductionScanner`, `OuterScanner`,
+Dory stage 6b reduces RAM and register increment claims in two passes over
+resident rows. Workers project the signed differences against four cycle
+points, then fold the two increment columns at the prefix challenges.
+The host runs the same split cycle rounds as the RAM read-address reduction.
+
+Fifteen scanner seams are device-only. The optimized CPU kernels of the
+instruction reduction, the increment reduction, Spartan outer, Spartan
+product, RAM read/write checking, RAM output check, RAM RAF evaluation,
+RAM value checking, register read/write checking, register value
+evaluation, instruction read RAF, both phases of Booleanity and bytecode
+read RAF, and instruction and RAM read-address virtualization keep their
+own passes, so no CPU scanner implements the five-column
+`ClaimReductionScanner`, the two-column `CycleScanner`, `OuterScanner`,
 `ProductScanner`, `RamReadWriteScanner`, `RamOutputScanner`,
 `RamRafScanner`, `RegisterScanner`, `ReadRafScanner`,
 `BooleanityScanner`, `BooleanityCycleScanner`, `BytecodeAddressScanner`,
@@ -143,10 +150,13 @@ register value evaluation share. Only the GPU tests
 `read_raf_matches_reference_across_partial_and_empty_shards`,
 `booleanity_phases_match_reference_with_cold_rows_and_shard_padding`,
 `bytecode_phases_match_reference_with_padding_and_committed_values`,
-`instruction_ra_matches_reference_including_disabled_groups` and
-`ram_ra_virtualization_matches_reference_across_product_degrees`, which
-compare them with the reference tier, and the Strict end-to-end proofs
-check them.
+`instruction_ra_matches_reference_including_disabled_groups`,
+`ram_ra_virtualization_matches_reference_across_product_degrees` and
+`increment_rounds_match_reference_with_signed_deltas_and_shard_padding`,
+which compare them with the reference tier, and the Strict end-to-end
+proofs check them. The one exception is the two-column `CycleScanner`: the
+CPU test `shared_cycle_rounds_match_reference` also drives its host rounds
+with a dense test scanner.
 
 The first admitted slot that needs trace rows uploads them once per
 proof. Each CUDA worker can reuse two 4 MiB pinned buffers across proofs.
