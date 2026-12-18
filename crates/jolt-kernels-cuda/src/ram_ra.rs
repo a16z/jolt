@@ -233,10 +233,16 @@ impl RaWorker {
                 let tiles = partials / width;
                 let mut out = Buffer::alloc(stream, lanes * partials)?;
                 let columns = dimension(lanes * width)?;
-                // SAFETY: each thread owns one low index in one tile. A cached
-                // map has the same validated domain and row count. Otherwise
-                // live bounds all trace reads and writes of packed entries.
-                // The extra lane records invalid addresses only on a cold scan.
+                // SAFETY: each of the tiles*width threads owns one low index
+                // in one tile. Trace reads and map writes stay below live:
+                // mapped is a fresh live-entry buffer or a cached map whose
+                // base, words and length take_mapped matched. ram_word, which
+                // packed every entry, marks only words below words, so address
+                // reads stay in the addr_width + words/addr_width factor fields
+                // of weights, and tiles*tile_rows = high keeps suffix reads in
+                // the 3*high fields after them. out holds lanes*partials
+                // fields; the extra lane records invalid addresses only on a
+                // cold scan.
                 unsafe {
                     kernels.ram_ra_q.launch(
                         stream,
