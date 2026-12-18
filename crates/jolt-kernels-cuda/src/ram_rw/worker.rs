@@ -229,7 +229,7 @@ impl RamWorker {
             }
             RamRequest::Finish(bind) => {
                 let bind = self.address_bind(stream, id, final_ram, bind)?;
-                let Some(Phase::Address(dense)) = self.states.remove(&id) else {
+                let Some(Phase::Address(mut dense)) = self.states.remove(&id) else {
                     return Err(missing());
                 };
                 dense
@@ -697,7 +697,7 @@ impl Dense {
     }
 
     fn finish(
-        mut self: Box<Self>,
+        &mut self,
         kernels: &Kernels,
         stream: Stream<'_>,
         bind: Option<Scalar>,
