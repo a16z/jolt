@@ -351,6 +351,7 @@ impl VirtualWorker {
             } => {
                 let shape = layout.shape();
                 let cols = shape.columns();
+                // Unreachable past the plans' shape checks; guards the Scan launches below.
                 let supported = match rows {
                     VirtualRows::Instruction(_) => {
                         shape.instruction == cols
