@@ -170,8 +170,8 @@ CPU test `shared_cycle_rounds_match_reference` also drives its host rounds
 with a dense test scanner. The precommitted GPU test covers untrusted
 advice. The Strict proofs schedule the advice members only in Dory builds
 and commit a program only in the Akita field-inline build, which the
-end-to-end script does not run, so no GPU run covers the bytecode or
-program-image members.
+end-to-end script does not run, so neither the GPU tests nor the
+end-to-end script cover the bytecode or program-image members.
 
 The first admitted slot that needs trace rows uploads them once per
 proof. Each CUDA worker can reuse two 4 MiB pinned buffers across proofs.
