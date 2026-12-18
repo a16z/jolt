@@ -44,7 +44,7 @@ CUDA kernels for Dory and Akita then merge as small independent PRs. Builds with
 | `CudaConfig`, `CudaBackend` | `jolt-kernels-cuda` | device set, fallback policy, memory reserve; module loading; slot installation |
 | `DeviceKernel`, `DeviceSlot` | `jolt-kernels-cuda` | plan, admit or decline before device work; CPU fallback; provenance |
 | `ResidentTrace` | `jolt-kernels-cuda` | trace rows uploaded once per proof, sharded per worker, held in `ProofSession` |
-| Scanner seams (e.g. `RegistersScanner`) | `jolt-kernels` (ungated), exported through `jolt_kernels::__device` | a CPU kernel's T-sized passes behind a trait, served by a CPU scanner in every build and by a device scanner from `jolt-kernels-cuda` |
+| Scanner seams (e.g. `RegistersScanner`) | `jolt-kernels` (ungated), exported through `jolt_kernels::__device` | a CPU kernel's T-sized passes behind a trait, served by a device scanner from `jolt-kernels-cuda` and, except for invariant 4's device-only seams, by a CPU scanner in every build |
 
 ### Invariants
 
@@ -65,7 +65,7 @@ Each invariant names the mechanism that enforces it.
    - Enabling `cuda` changes no CPU code path: a `cuda` build running `--backend optimized` runs the same kernels as a build without it, and in clear builds produces the same bytes.
    - `cfg(feature = "cuda")` appears only in `jolt-kernels-cuda`'s build script, module loading and `gpu` test modules, and in `jolt-prover`'s backend selection and its CUDA e2e arms (B2).
    - `cfg(feature = "gpu-tests")` appears only in `jolt-cuda`'s build script and `gpu` test modules.
-   - `jolt-kernels` has no CUDA feature, dependency or cfg. Its scanner seams are ungated, and CPU scanners serve them in every build.
+   - `jolt-kernels` has no CUDA feature, dependency or cfg. Its scanner seams are ungated. A CPU scanner serves a seam in every build when the optimized CPU kernel runs its own passes through it. A device-only seam leaves the optimized CPU kernel's fused passes untouched, so its host code runs only behind a device scanner: the instruction claim reduction's five-column `ClaimReductionScanner` and Spartan outer's `OuterScanner`. Their GPU kernel tests against the reference tier and the Strict e2e arms are their only checks.
    - *Enforced by:* review, and a CI grep that rejects the cfg elsewhere.
 5. **Explicit selection, no ambient state.**
    - The device set, fallback policy, memory reserve and tuning live in a `CudaConfig` value owned by the `CudaBackend` the caller constructs.
@@ -77,7 +77,7 @@ Each invariant names the mechanism that enforces it.
    - A decline names its reason, and the slot's CPU fallback then runs.
    - After admission, any device failure is a typed error that fails the proof: no silent retry, and no partial result handed to the CPU.
    - Under `Policy::Strict` a decline is itself an error.
-   - *Enforced by:* `DeviceSlot`, the single place this policy is implemented.
+   - *Enforced by:* `CudaConfig::admit_trace`, the single place this policy is implemented. Every device slot's `prepare` calls it before device work: `DeviceSlot` for an independent member, and the uni-skip front that `CudaBackend::paired` builds for a front and its remainder. A paired remainder never admits on its own; it takes the `Admission` its front parked.
 7. **Provenance.** Every present batch member's prepare records the type of the kernel it built; these records are a proof's served-by set. A device-backed implementation must be a different kernel type from its CPU fallback, so that the set shows which members a device served: a scanner-generic kernel names its scanner in its type, which distinguishes a CPU kernel running a device scanner from one running the CPU scanner. Profiles and tests can read the set. Silent fallback is a bug (`specs/clean-slate-prover.md`, "Seam contract" item 5). The slots outside the batches join the set when they gain a device implementation (see Provenance (S1)).
    - *Enforced by:* S1 below, which records the type; Strict-mode e2e tests that assert the expected served-by set; and, for the different-type rule, the porting checklist (step 5) and B1's forced-decline test, in which the pilot's entry names the CPU scanner.
 8. **No panics in device-facing code.** `jolt-cuda` and `jolt-kernels-cuda` non-test code does not `unwrap`, `expect`, `panic!`, `unreachable!` or index without a checked bound. This matches `jolt-metal` invariant 5.
@@ -354,7 +354,7 @@ pub(crate) trait DeviceKernel<F: CudaField + JoltField, R: ConcreteSumcheck<F>> 
 
 A scanner port's `prepare` builds the optimized CPU kernel, through its `__device` constructor, around a device scanner. A full device port's `prepare` returns its own `SumcheckKernel`.
 
-**DeviceSlot<K>.** Its `PrepareKernel::prepare` implements invariant 6, and is the only place that does:
+**DeviceSlot<K>.** Its `PrepareKernel::prepare` runs invariant 6's policy through `CudaConfig::admit_trace`, which the paired uni-skip front also calls:
 
 1. Call `plan`.
 2. Sum the plan's bytes over the workers that share each physical device, and admit only if each device's sum fits within its `free − config.reserve_bytes`. With gang `[0, 0]` and 8 GiB usable on the card, two workers asking 5 GiB each are declined with `Capacity` rather than admitted to fail mid-proof.
@@ -362,7 +362,7 @@ A scanner port's `prepare` builds the optimized CPU kernel, through its `__devic
 
 A `Decline` is a typed enum: `BelowMinimumSize`, `Capacity { needed, free }`, `UnsupportedShape(&'static str)`. It is not a string.
 
-Uni-skip, commit, joint-opening and RAM-initial-opening slots get the same wrapper when their first device kernel lands.
+Commit, joint-opening and RAM-initial-opening slots get the same admission when their first device kernel lands. A uni-skip front and its remainder exchange private state across a transcript challenge, so `paired` admits the peak of both once in the front's `prepare`, and the remainder replays that decision.
 
 **Hybrid kernels and scanner seams.** This is the internal prototype's main structural speedup, and the pattern the pilot establishes.
 
