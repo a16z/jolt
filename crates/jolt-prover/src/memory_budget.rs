@@ -418,10 +418,10 @@ mod tests {
 
     /// The stage-3 state after the first bind: the instruction input's five
     /// operand tables and packed flag words at `PREFIX / 2` entries each and
-    /// its four-value flag table, beside the shift's eight prefix–suffix
-    /// tables of `2^ceil(log_t/2)` entries each and the register claim
-    /// reduction's `Q` table and split-equality tables, which together hold
-    /// at least two tables of that size. The session keeps the `u32` RAM
+    /// its four-value flag table. Shift keeps six prefix and four suffix
+    /// columns, each suffix at least half as long as a prefix, beside
+    /// the register reduction's `Q` and split-equality tables, which together
+    /// hold at least two prefix columns. The session keeps the `u32` RAM
     /// address column, and the two `u64` value columns stage 2 queued for a
     /// background drop stay reserved as an outstanding generation, `PREFIX`
     /// entries each when the last proof row accesses RAM.

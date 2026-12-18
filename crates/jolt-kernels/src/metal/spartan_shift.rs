@@ -130,9 +130,9 @@ impl PrepareKernel<AkitaField, SpartanShift<AkitaField>> for DeferredSpartanShif
                     rounds,
                 ));
                 session.park(Stage3FoldShareSlot(Arc::clone(&share)));
-                Box::new(move |r_prefix: &[AkitaField], overlap: &mut dyn FnMut()| {
+                Box::new(move |r_prefix: &[AkitaField]| {
                     share
-                        .take_shift_with_overlap(r_prefix, overlap)
+                        .take_shift_with_overlap(r_prefix, &mut || {})
                         .map_err(|error| metal_error(&error))
                 }) as ShiftDenseFoldFn<AkitaField>
             });

@@ -29,9 +29,12 @@
 //!   accumulation** (u32-split `fmadd_u64`) for the phase-2 PC folds, and
 //!   ring-accumulator `fmadd` for the field-by-field `Q` products.
 
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use std::sync::{Mutex, PoisonError};
+
 use jolt_claims::protocols::jolt::{JoltDerivedId, SpartanShiftPublic};
 use jolt_field::{Accumulator, JoltField};
-use jolt_poly::{EqPlusOnePolynomial, EqPlusOnePrefixSuffix, EqPolynomial, UnivariatePoly};
+use jolt_poly::{EqPlusOnePrefixSuffix, EqPolynomial, UnivariatePoly};
 use jolt_riscv::{CircuitFlags, InstructionFlags};
 use jolt_sumcheck::{ProveRounds, SumcheckError};
 use jolt_verifier::stages::relations::{
@@ -45,11 +48,12 @@ use jolt_witness::{JoltWitnessPlane, WitnessBundle, WitnessError};
 use rayon::prelude::*;
 
 use super::support::{
-    bind_pairs, fmadd_u64_split, gamma_powers_array, pin_derived_term, pool_workers, BundleStore,
+    fmadd_u64_split, gamma_powers_array, pin_derived_term, pool_workers, BundleStore,
     RoundChallenges,
 };
 use crate::{
-    KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError,
+    KernelError, MaybeAllocative, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel,
+    SumcheckKernelError,
 };
 
 /// Per-cycle shift columns as native small scalars: the two PCs plus the
@@ -157,10 +161,8 @@ impl<F: JoltField> ShiftFolds<F> {
 }
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
-pub(crate) type ShiftDenseFoldFn<F> = Box<
-    dyn FnOnce(&[F], &mut dyn FnMut()) -> Result<Option<[Vec<F>; 5]>, SumcheckKernelError<F>>
-        + Send,
->;
+pub(crate) type ShiftDenseFoldFn<F> =
+    Box<dyn FnOnce(&[F]) -> Result<Option<[Vec<F>; 5]>, SumcheckKernelError<F>> + Send>;
 
 /// Prefix entries per Q-build block.
 const BLOCK: usize = 32;
@@ -168,15 +170,12 @@ const BLOCK: usize = 32;
 impl OptimizedSpartanShift {
     /// Peak bytes of the kernel over `2^log_t` cycles, or `None` past
     /// `usize::MAX`, with `P` prefix and `S` suffix entries
-    /// ([`EqPlusOnePrefixSuffix::suffix_vars`]). Preparation holds both `eq+1`
-    /// decompositions (`2P + 2S` each), the `4S` suffix rows and the `4P` Q
-    /// rows while the pool's Q blocks fold, then adds the four Q tables
-    /// (`4P`). The dense transition holds the eight prefix–suffix tables at
-    /// their `8P` capacity, the `2P` prefix eq tables and the `5S` folds beside
-    /// one recombined decomposition and the tables recombined so far, then the
-    /// seven `S`-entry dense tables. Not counted: transients inside `jolt-poly`
-    /// constructors and evaluations, and the parallel collect's partial
-    /// buffers.
+    /// ([`EqPlusOnePrefixSuffix::suffix_vars`]). Preparation holds two
+    /// decompositions (`4P + 4S`), `4S` suffix entries and `4P` Q entries,
+    /// first alongside the Q blocks and then beside the `6P` prefix rows.
+    /// The dense transition holds `6P` prefix capacity, `4S` suffix entries,
+    /// up to `2P` prefix equality weights, `5S` folds and `7S` dense entries.
+    /// Excludes temporaries in polynomial builders and parallel collects.
     pub fn peak_bytes<F: JoltField>(log_t: usize) -> Option<usize> {
         let suffix_vars = EqPlusOnePrefixSuffix::<F>::suffix_vars(log_t);
         let (p, s) = (1usize << (log_t - suffix_vars), 1usize << suffix_vars);
@@ -189,8 +188,8 @@ impl OptimizedSpartanShift {
                 .checked_mul(size_of::<F>())
         };
         Some(
-            bytes(12, 8)?
-                .max(bytes(10, 12)?)
+            bytes(14, 8)?
+                .max(bytes(8, 16)?)
                 .max(bytes(8, 8)?.checked_add(scratch)?),
         )
     }
@@ -305,23 +304,24 @@ impl OptimizedSpartanShift {
         early: impl FnOnce() -> Result<Option<ShiftFolds<F>>, KernelError<F>> + Send + 'static,
         dense_fold: Option<ShiftDenseFoldFn<F>>,
     ) -> Result<impl FnOnce() -> PreparedShift<F> + Send + 'static, KernelError<F>> {
-        let log_t = inputs.relation.rounds();
-        if log_t == 0 {
-            return Err(KernelError::Unsupported {
-                reason: "optimized Spartan shift requires at least one cycle round",
-            });
-        }
+        let (log_t, cycles) = Self::domain(inputs.relation)?;
         let r_outer = inputs.relation.product_uniskip_tau_low().to_vec();
         let r_product = inputs.relation.product_remainder_opening_point().to_vec();
-        if r_outer.len() != log_t || r_product.len() != log_t {
-            return Err(KernelError::InvariantViolation {
-                reason: "Spartan shift eq+1 point has the wrong variable count",
-            });
-        }
-        let rows = BundleStore::<SpartanShiftRow>::resolve(witness, 1usize << log_t)?;
+        let cpu = CpuShiftScanner::new(witness, cycles)?;
         let gamma = inputs.challenges.gamma;
         Ok(move || {
-            Self::prepare_shift_kernel(log_t, r_outer, r_product, gamma, rows, early()?, dense_fold)
+            let early = early()?.filter(|e| e.r_outer == r_outer && e.noops.is_some());
+            Self::kernel(
+                log_t,
+                &r_outer,
+                &r_product,
+                gamma,
+                PrefoldedShiftScanner {
+                    cpu,
+                    early: Mutex::new(early),
+                    dense_fold: Mutex::new(dense_fold),
+                },
+            )
         })
     }
 }
@@ -333,57 +333,103 @@ impl<F: JoltField> PrepareKernel<F, SpartanShift<F>> for OptimizedSpartanShift {
         witness: &dyn JoltWitnessPlane<F>,
         inputs: ProverInputs<'_, F, SpartanShift<F>>,
     ) -> Result<Box<dyn SumcheckKernel<F, Relation = SpartanShift<F>>>, KernelError<F>> {
-        let relation = inputs.relation;
-        let log_t = relation.rounds();
-        if log_t == 0 {
-            return Err(KernelError::Unsupported {
-                reason: "optimized Spartan shift requires at least one cycle round",
-            });
-        }
-        let r_outer: &[F] = relation.product_uniskip_tau_low();
-        let r_product: &[F] = relation.product_remainder_opening_point();
-        if r_outer.len() != log_t || r_product.len() != log_t {
+        Self::with_scanner(inputs, |cycles| CpuShiftScanner::new(witness, cycles))
+    }
+}
+
+#[doc(hidden)]
+pub trait ShiftScanner<F: JoltField>: Send + MaybeAllocative + 'static {
+    /// One row of outer and product Q pairs per low index.
+    fn build_q(
+        &self,
+        suffix_rows: &[[F; 4]],
+        gamma_powers: [F; 5],
+    ) -> Result<Vec<[F; 4]>, KernelError<F>>;
+
+    /// One `[unexpanded PC, PC, virtual, first, noop]` row per high index.
+    /// The kernel supplies the equality table of `r_prefix` in `eq_prefix`.
+    fn fold(&self, r_prefix: &[F], eq_prefix: &[F]) -> Result<Vec<[F; 5]>, SumcheckKernelError<F>>;
+}
+
+#[doc(hidden)]
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+pub struct CpuShiftScanner {
+    rows: BundleStore<SpartanShiftRow>,
+    cycles: usize,
+    prefix_cycles: usize,
+}
+
+impl CpuShiftScanner {
+    pub fn new<F: JoltField>(
+        witness: &dyn JoltWitnessPlane<F>,
+        cycles: usize,
+    ) -> Result<Self, KernelError<F>> {
+        if !cycles.is_power_of_two() {
             return Err(KernelError::InvariantViolation {
-                reason: "Spartan shift eq+1 point has the wrong variable count",
+                reason: "Spartan shift cycle domain must be a power of two",
             });
         }
-        let rows = BundleStore::<SpartanShiftRow>::resolve(witness, 1usize << log_t)?;
-        Self::prepare_shift_kernel(
-            log_t,
-            r_outer.to_vec(),
-            r_product.to_vec(),
-            inputs.challenges.gamma,
+        let rows = BundleStore::<SpartanShiftRow>::resolve(witness, cycles)?;
+        let access = rows.access();
+        let prefix_cycles = access.constant_suffix_start(cycles)?;
+        Ok(Self {
             rows,
-            #[cfg(all(feature = "metal", target_os = "macos"))]
-            None,
+            cycles,
+            prefix_cycles,
+        })
+    }
+}
+
+impl<F: JoltField> ShiftScanner<F> for CpuShiftScanner {
+    fn build_q(
+        &self,
+        suffix_rows: &[[F; 4]],
+        gamma_powers: [F; 5],
+    ) -> Result<Vec<[F; 4]>, KernelError<F>> {
+        self.q_rows(
+            suffix_rows,
+            gamma_powers,
             #[cfg(all(feature = "metal", target_os = "macos"))]
             None,
         )
     }
+
+    fn fold(&self, r_prefix: &[F], eq_prefix: &[F]) -> Result<Vec<[F; 5]>, SumcheckKernelError<F>> {
+        if !eq_prefix.len().is_power_of_two()
+            || eq_prefix.len() > self.cycles
+            || eq_prefix.len().ilog2() as usize != r_prefix.len()
+        {
+            return Err(SumcheckKernelError::InvariantViolation {
+                reason: "invalid Spartan shift prefix length",
+            });
+        }
+        self.fold_rows(r_prefix, eq_prefix).map_err(|_| {
+            SumcheckError::MissingEvaluationSource {
+                kind: "spartan shift row",
+            }
+            .into()
+        })
+    }
 }
 
-impl OptimizedSpartanShift {
-    fn prepare_shift_kernel<F: JoltField>(
-        log_t: usize,
-        r_outer: Vec<F>,
-        r_product: Vec<F>,
-        gamma: F,
-        rows: BundleStore<SpartanShiftRow>,
+impl CpuShiftScanner {
+    /// The Q rows, scanned from the trace or fused from `early` folds.
+    fn q_rows<F: JoltField>(
+        &self,
+        suffix_rows: &[[F; 4]],
+        gamma_powers: [F; 5],
         #[cfg(all(feature = "metal", target_os = "macos"))] early: Option<ShiftFolds<F>>,
-        #[cfg(all(feature = "metal", target_os = "macos"))] dense_fold: Option<ShiftDenseFoldFn<F>>,
-    ) -> Result<Box<dyn SumcheckKernel<F, Relation = SpartanShift<F>>>, KernelError<F>> {
-        let cycles = 1usize << log_t;
-        let (r_outer, r_product): (&[F], &[F]) = (&r_outer, &r_product);
-        let access = rows.access();
-        let prefix_cycles = access.constant_suffix_start(cycles)?;
-        let tail = access.row(prefix_cycles.min(cycles - 1))?;
-
-        let gamma_powers: [F; 5] = gamma_powers_array(gamma);
-
-        let outer = EqPlusOnePrefixSuffix::new(r_outer);
-        let product = EqPlusOnePrefixSuffix::new(r_product);
-        let prefix_vars = outer.prefix_0.len().trailing_zeros() as usize;
-        let width = 1usize << prefix_vars;
+    ) -> Result<Vec<[F; 4]>, KernelError<F>> {
+        if !suffix_rows.len().is_power_of_two() || suffix_rows.len() > self.cycles {
+            return Err(KernelError::InvariantViolation {
+                reason: "invalid Spartan shift suffix length",
+            });
+        }
+        let access = self.rows.access();
+        let prefix_cycles = self.prefix_cycles;
+        let tail = access.row(prefix_cycles.min(self.cycles - 1))?;
+        let width = self.cycles / suffix_rows.len();
+        let prefix_vars = width.ilog2() as usize;
         let live_high = prefix_cycles.div_ceil(width);
         let partial = prefix_cycles % width;
         let tail_outer = F::from_u64(tail.unexpanded_pc.0)
@@ -399,16 +445,6 @@ impl OptimizedSpartanShift {
                 F::zero()
             };
 
-        let suffix_rows: Vec<[F; 4]> = (0..outer.suffix_0.len())
-            .map(|x_hi| {
-                [
-                    outer.suffix_0[x_hi],
-                    outer.suffix_1[x_hi],
-                    product.suffix_0[x_hi],
-                    product.suffix_1[x_hi],
-                ]
-            })
-            .collect();
         // A live prefix cuts each strided Q column at one of two high indices.
         let tail_weights: [F; 4] =
             core::array::from_fn(|i| suffix_rows[live_high..].iter().map(|row| row[i]).sum());
@@ -482,8 +518,8 @@ impl OptimizedSpartanShift {
             };
         let mut q_rows = vec![[F::zero(); 4]; 1 << prefix_vars];
         #[cfg(all(feature = "metal", target_os = "macos"))]
-        if let Some(early) = early.filter(|e| e.r_outer == r_outer && e.noops.is_some()) {
-            let folds = early.fused(&gamma_powers, &suffix_rows, prefix_cycles, prefix_vars);
+        if let Some(early) = early {
+            let folds = early.fused(&gamma_powers, suffix_rows, prefix_cycles, prefix_vars);
             for (x_lo, (q, fold)) in q_rows.iter_mut().zip(folds).enumerate() {
                 let weights: [F; 4] = core::array::from_fn(|i| {
                     tail_weights[i]
@@ -525,237 +561,395 @@ impl OptimizedSpartanShift {
                 .try_for_each(build_q_block)?;
         }
 
-        let [q_0, q_1, q_2, q_3]: [Vec<F>; 4] =
-            core::array::from_fn(|pair| q_rows.iter().map(|q| q[pair]).collect());
-        let pairs = [
-            (outer.prefix_0, q_0),
-            (outer.prefix_1, q_1),
-            (product.prefix_0, q_2),
-            (product.prefix_1, q_3),
-        ];
+        Ok(q_rows)
+    }
 
+    fn fold_rows<F: JoltField>(
+        &self,
+        r_prefix: &[F],
+        eq_prefix: &[F],
+    ) -> Result<Vec<[F; 5]>, WitnessError> {
+        let eq_prefix_shifted: Vec<F> = eq_prefix.iter().map(|eq| eq.mul_pow_2(32)).collect();
+        let chunk = eq_prefix.len();
+        let remaining = self.cycles / chunk;
+        let access = self.rows.access();
+        let tail_row = access.row(self.prefix_cycles.min(self.cycles - 1))?;
+        let tail = [
+            F::from_u64(tail_row.unexpanded_pc.0),
+            F::from_u64(tail_row.pc.0),
+            F::from_u64(u64::from(tail_row.is_virtual.0)),
+            F::from_u64(u64::from(tail_row.is_first_in_sequence.0)),
+            F::from_u64(u64::from(tail_row.is_noop.0)),
+        ];
+        let boundary_mass = EqPolynomial::<F>::suffix_sum(r_prefix, self.prefix_cycles % chunk);
+
+        let fold_chunk = |chunk_index: usize| -> Result<[F; 5], WitnessError> {
+            let base = chunk_index * chunk;
+            let live = self.prefix_cycles.saturating_sub(base).min(chunk);
+            if live == 0 {
+                return Ok(tail);
+            }
+            let mut pc_folds = [F::SmallScalarAccumulator::default(); 2];
+            let mut flag_folds = [F::zero(); 3];
+            for (offset, (&eq, &eq_shifted)) in eq_prefix[..live]
+                .iter()
+                .zip(&eq_prefix_shifted[..live])
+                .enumerate()
+            {
+                let row = access.row(base + offset)?;
+                fmadd_u64_split(&mut pc_folds[0], eq, eq_shifted, row.unexpanded_pc.0);
+                fmadd_u64_split(&mut pc_folds[1], eq, eq_shifted, row.pc.0);
+                if row.is_virtual.0 {
+                    flag_folds[0] += eq;
+                }
+                if row.is_first_in_sequence.0 {
+                    flag_folds[1] += eq;
+                }
+                if row.is_noop.0 {
+                    flag_folds[2] += eq;
+                }
+            }
+            let mut values = [
+                pc_folds[0].reduce(),
+                pc_folds[1].reduce(),
+                flag_folds[0],
+                flag_folds[1],
+                flag_folds[2],
+            ];
+            if live < chunk {
+                for (value, tail) in values.iter_mut().zip(tail) {
+                    *value += boundary_mass * tail;
+                }
+            }
+            Ok(values)
+        };
+        #[cfg(feature = "parallel")]
+        let folds: Vec<[F; 5]> = (0..remaining)
+            .into_par_iter()
+            .map(fold_chunk)
+            .collect::<Result<_, _>>()?;
+        #[cfg(not(feature = "parallel"))]
+        let folds: Vec<[F; 5]> = (0..remaining).map(fold_chunk).collect::<Result<_, _>>()?;
+
+        Ok(folds)
+    }
+}
+
+/// The CPU scanner behind stage 3's Metal prefolds: Q rows fused from early
+/// folds and a device dense fold, each used once and each falling back to the
+/// trace scan.
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+struct PrefoldedShiftScanner<F: JoltField> {
+    cpu: CpuShiftScanner,
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    early: Mutex<Option<ShiftFolds<F>>>,
+    #[cfg_attr(feature = "allocative", allocative(skip))]
+    dense_fold: Mutex<Option<ShiftDenseFoldFn<F>>>,
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+impl<F: JoltField> ShiftScanner<F> for PrefoldedShiftScanner<F> {
+    fn build_q(
+        &self,
+        suffix_rows: &[[F; 4]],
+        gamma_powers: [F; 5],
+    ) -> Result<Vec<[F; 4]>, KernelError<F>> {
+        let early = self
+            .early
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        self.cpu.q_rows(suffix_rows, gamma_powers, early)
+    }
+
+    fn fold(&self, r_prefix: &[F], eq_prefix: &[F]) -> Result<Vec<[F; 5]>, SumcheckKernelError<F>> {
+        let dense_fold = self
+            .dense_fold
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(fold) = dense_fold {
+            if let Some([unexpanded_pc, pc, is_virtual, is_first_in_sequence, is_noop]) =
+                fold(r_prefix)?
+            {
+                return Ok(unexpanded_pc
+                    .into_iter()
+                    .zip(pc)
+                    .zip(is_virtual)
+                    .zip(is_first_in_sequence)
+                    .zip(is_noop)
+                    .map(|((((unexpanded_pc, pc), is_virtual), first), is_noop)| {
+                        [unexpanded_pc, pc, is_virtual, first, is_noop]
+                    })
+                    .collect());
+            }
+        }
+        self.cpu.fold(r_prefix, eq_prefix)
+    }
+}
+
+impl OptimizedSpartanShift {
+    #[doc(hidden)]
+    pub fn with_scanner<F: JoltField, S: ShiftScanner<F>>(
+        inputs: ProverInputs<'_, F, SpartanShift<F>>,
+        scanner: impl FnOnce(usize) -> Result<S, KernelError<F>>,
+    ) -> Result<Box<dyn SumcheckKernel<F, Relation = SpartanShift<F>>>, KernelError<F>> {
+        let relation = inputs.relation;
+        let (log_t, cycles) = Self::domain(relation)?;
+        Self::kernel(
+            log_t,
+            relation.product_uniskip_tau_low(),
+            relation.product_remainder_opening_point(),
+            inputs.challenges.gamma,
+            scanner(cycles)?,
+        )
+    }
+
+    /// The relation's round count and the size of its cycle domain.
+    fn domain<F: JoltField>(relation: &SpartanShift<F>) -> Result<(usize, usize), KernelError<F>> {
+        let log_t = relation.rounds();
+        if log_t == 0 {
+            return Err(KernelError::Unsupported {
+                reason: "optimized Spartan shift requires at least one cycle round",
+            });
+        }
+        let r_outer: &[F] = relation.product_uniskip_tau_low();
+        let r_product: &[F] = relation.product_remainder_opening_point();
+        if r_outer.len() != log_t || r_product.len() != log_t {
+            return Err(KernelError::InvariantViolation {
+                reason: "Spartan shift eq+1 point has the wrong variable count",
+            });
+        }
+        let cycles = 1usize
+            .checked_shl(log_t as u32)
+            .ok_or(KernelError::InvalidGeometry {
+                reason: "Spartan shift cycle domain overflows usize".into(),
+            })?;
+        Ok((log_t, cycles))
+    }
+
+    /// `r_outer`, `r_product` and `scanner` cover one [`Self::domain`]-checked
+    /// cycle domain.
+    fn kernel<F: JoltField, S: ShiftScanner<F>>(
+        log_t: usize,
+        r_outer: &[F],
+        r_product: &[F],
+        gamma: F,
+        scanner: S,
+    ) -> Result<Box<dyn SumcheckKernel<F, Relation = SpartanShift<F>>>, KernelError<F>> {
+        let gamma_powers: [F; 5] = gamma_powers_array(gamma);
+
+        #[cfg(feature = "parallel")]
+        let (outer, product) = rayon::join(
+            || EqPlusOnePrefixSuffix::new(r_outer),
+            || EqPlusOnePrefixSuffix::new(r_product),
+        );
+        #[cfg(not(feature = "parallel"))]
+        let (outer, product) = (
+            EqPlusOnePrefixSuffix::new(r_outer),
+            EqPlusOnePrefixSuffix::new(r_product),
+        );
+        let suffix: Vec<[F; 4]> = (0..outer.suffix_0.len())
+            .map(|i| {
+                [
+                    outer.suffix_0[i],
+                    outer.suffix_1[i],
+                    product.suffix_0[i],
+                    product.suffix_1[i],
+                ]
+            })
+            .collect();
+        let q = scanner.build_q(&suffix, gamma_powers)?;
+        if q.len() != outer.prefix_0.len() {
+            return Err(KernelError::InvariantViolation {
+                reason: "wrong Spartan shift Q length",
+            });
+        }
+        let carry = [outer.prefix_1[0], product.prefix_1[0]];
+        let rows = outer
+            .prefix_0
+            .into_iter()
+            .zip(product.prefix_0)
+            .zip(q)
+            .map(|((outer, product), values)| Row {
+                outer,
+                product,
+                values,
+            })
+            .collect();
         Ok(Box::new(ShiftKernel {
             log_t,
-            prefix_cycles,
             gamma_powers,
-            r_outer: r_outer.to_vec(),
-            r_product: r_product.to_vec(),
-            rows,
-            phase: Phase::PrefixSuffix { pairs },
+            phase: Phase::PrefixSuffix {
+                rows,
+                carry,
+                suffix,
+                scanner,
+            },
             challenges: RoundChallenges::new(log_t),
-            #[cfg(all(feature = "metal", target_os = "macos"))]
-            dense_fold,
         }))
     }
 }
 
+#[derive(Clone, Copy)]
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-enum Phase<F> {
-    /// First half of the rounds: the four `(P, Q)` pairs over the prefix
-    /// variables (outer 0/1, product 0/1 — product Qs carry the γ⁴ scale).
-    PrefixSuffix { pairs: [(Vec<F>, Vec<F>); 4] },
-    /// Remaining rounds: the two `eq+1` tables and the five columns, dense.
-    Dense {
-        eq_plus_one_outer: Vec<F>,
-        eq_plus_one_product: Vec<F>,
-        unexpanded_pc: Vec<F>,
-        pc: Vec<F>,
-        is_virtual: Vec<F>,
-        is_first_in_sequence: Vec<F>,
-        is_noop: Vec<F>,
-    },
+struct Row<F, const N: usize> {
+    outer: F,
+    product: F,
+    values: [F; N],
 }
 
-#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
-struct ShiftKernel<F: JoltField> {
-    log_t: usize,
-    prefix_cycles: usize,
-    #[cfg_attr(feature = "allocative", allocative(skip))]
-    gamma_powers: [F; 5],
-    r_outer: Vec<F>,
-    r_product: Vec<F>,
-    rows: BundleStore<SpartanShiftRow>,
-    phase: Phase<F>,
-    challenges: RoundChallenges<F>,
-    #[cfg(all(feature = "metal", target_os = "macos"))]
-    #[cfg_attr(feature = "allocative", allocative(skip))]
-    dense_fold: Option<ShiftDenseFoldFn<F>>,
-}
+impl<F: JoltField, const N: usize> Row<F, N> {
+    #[inline]
+    fn bind(self, high: Self, r: F) -> Self {
+        Self {
+            outer: r.mul_add(high.outer - self.outer, self.outer),
+            product: r.mul_add(high.product - self.product, self.product),
+            values: std::array::from_fn(|i| {
+                r.mul_add(high.values[i] - self.values[i], self.values[i])
+            }),
+        }
+    }
 
-impl<F: JoltField> ShiftKernel<F> {
-    fn transition_to_dense(&mut self, prefix: [F; 4]) -> Result<(), SumcheckKernelError<F>> {
-        let bound = self.challenges.bound();
-        let r_prefix: Vec<F> = self.challenges.as_slice().iter().rev().copied().collect();
-        let recombine = |point: &[F], prefix_0: F, prefix_1: F| -> Vec<F> {
-            let suffix = &point[..EqPlusOnePrefixSuffix::<F>::suffix_vars(point.len())];
-            let (eq, eq_plus_one) = EqPlusOnePolynomial::evals(suffix, None);
-            eq.iter()
-                .zip(&eq_plus_one)
-                .map(|(&suffix_0, &suffix_1)| prefix_0 * suffix_0 + prefix_1 * suffix_1)
-                .collect()
-        };
-        #[cfg(all(feature = "metal", target_os = "macos"))]
-        let (mut eq_plus_one_outer, mut eq_plus_one_product) = (None, None);
-        #[cfg(all(feature = "metal", target_os = "macos"))]
-        let prefolded = match self.dense_fold.take() {
-            Some(fold) => {
-                let mut overlap = || {
-                    eq_plus_one_outer = Some(recombine(&self.r_outer, prefix[0], prefix[1]));
-                    eq_plus_one_product = Some(recombine(&self.r_product, prefix[2], prefix[3]));
-                };
-                fold(&r_prefix, &mut overlap)?
-            }
-            None => None,
-        };
-        #[cfg(not(all(feature = "metal", target_os = "macos")))]
-        let (prefolded, eq_plus_one_outer, eq_plus_one_product) = (None::<[Vec<F>; 5]>, None, None);
-
-        let [unexpanded_pc, pc, is_virtual, is_first_in_sequence, is_noop] = if let Some(cols) =
-            prefolded
-        {
-            cols
-        } else {
-            let missing = |_| {
-                SumcheckKernelError::Sumcheck(SumcheckError::MissingEvaluationSource {
-                    kind: "spartan shift row",
-                })
-            };
-            let eq_prefix = EqPolynomial::<F>::evals(&r_prefix, None);
-            let eq_prefix_shifted: Vec<F> = eq_prefix.iter().map(|eq| eq.mul_pow_2(32)).collect();
-            let chunk = eq_prefix.len();
-            let remaining = 1usize << (self.log_t - bound);
-            let access = self.rows.access();
-            let tail_row = access
-                .row(self.prefix_cycles.min((1usize << self.log_t) - 1))
-                .map_err(missing)?;
-            let tail = [
-                F::from_u64(tail_row.unexpanded_pc.0),
-                F::from_u64(tail_row.pc.0),
-                F::from_u64(u64::from(tail_row.is_virtual.0)),
-                F::from_u64(u64::from(tail_row.is_first_in_sequence.0)),
-                F::from_u64(u64::from(tail_row.is_noop.0)),
-            ];
-            let boundary_mass =
-                EqPolynomial::<F>::suffix_sum(&r_prefix, self.prefix_cycles % chunk);
-
-            let fold_chunk = |chunk_index: usize| -> Result<[F; 5], WitnessError> {
-                let base = chunk_index * chunk;
-                let live = self.prefix_cycles.saturating_sub(base).min(chunk);
-                if live == 0 {
-                    return Ok(tail);
-                }
-                let mut pc_folds = [F::SmallScalarAccumulator::default(); 2];
-                let mut flag_folds = [F::zero(); 3];
-                for (offset, (&eq, &eq_shifted)) in eq_prefix[..live]
-                    .iter()
-                    .zip(&eq_prefix_shifted[..live])
-                    .enumerate()
+    /// The constant and quadratic coefficients of a product of two lines
+    /// are `p(0)q(0)` and `Δp·Δq`. Fuse a pending bind with that dot product.
+    fn coefficients<const K: usize>(
+        rows: &mut Vec<Self>,
+        bind: Option<F>,
+        terms: impl Fn(&Self) -> [(F, F); K] + Sync,
+    ) -> [[F; 2]; K] {
+        let chunk_sums = |chunk: &mut [Self]| {
+            let mut sums = [[F::Accumulator::default(); 2]; K];
+            let mut add = |lo: &Self, hi: &Self| {
+                for (sum, ((p, q), (u, v))) in
+                    sums.iter_mut().zip(terms(lo).into_iter().zip(terms(hi)))
                 {
-                    let row = access.row(base + offset)?;
-                    fmadd_u64_split(&mut pc_folds[0], eq, eq_shifted, row.unexpanded_pc.0);
-                    fmadd_u64_split(&mut pc_folds[1], eq, eq_shifted, row.pc.0);
-                    if row.is_virtual.0 {
-                        flag_folds[0] += eq;
-                    }
-                    if row.is_first_in_sequence.0 {
-                        flag_folds[1] += eq;
-                    }
-                    if row.is_noop.0 {
-                        flag_folds[2] += eq;
-                    }
+                    sum[0].fmadd(p, q);
+                    sum[1].fmadd(u - p, v - q);
                 }
-                let mut values = [
-                    pc_folds[0].reduce(),
-                    pc_folds[1].reduce(),
-                    flag_folds[0],
-                    flag_folds[1],
-                    flag_folds[2],
-                ];
-                if live < chunk {
-                    for (value, tail) in values.iter_mut().zip(tail) {
-                        *value += boundary_mass * tail;
-                    }
-                }
-                Ok(values)
             };
-            #[cfg(feature = "parallel")]
-            let folds: Vec<[F; 5]> = (0..remaining)
-                .into_par_iter()
-                .map(fold_chunk)
-                .collect::<Result<_, _>>()
-                .map_err(missing)?;
-            #[cfg(not(feature = "parallel"))]
-            let folds: Vec<[F; 5]> = (0..remaining)
-                .map(fold_chunk)
-                .collect::<Result<_, _>>()
-                .map_err(missing)?;
-            core::array::from_fn(|i| folds.iter().map(|fold| fold[i]).collect())
-        };
-
-        self.rows = BundleStore::Retained(Vec::new());
-
-        let eq_plus_one_outer =
-            eq_plus_one_outer.unwrap_or_else(|| recombine(&self.r_outer, prefix[0], prefix[1]));
-        let eq_plus_one_product =
-            eq_plus_one_product.unwrap_or_else(|| recombine(&self.r_product, prefix[2], prefix[3]));
-
-        self.phase = Phase::Dense {
-            eq_plus_one_outer,
-            eq_plus_one_product,
-            unexpanded_pc,
-            pc,
-            is_virtual,
-            is_first_in_sequence,
-            is_noop,
-        };
-        Ok(())
-    }
-
-    fn bind(&mut self, r: F) -> Result<(), SumcheckKernelError<F>> {
-        self.challenges.push(r);
-        if let Phase::PrefixSuffix { pairs } = &self.phase {
-            if pairs[0].0.len() == 2 {
-                let prefix = core::array::from_fn(|i| {
-                    let p = &pairs[i].0;
-                    p[0] + r * (p[1] - p[0])
-                });
-                return self.transition_to_dense(prefix);
-            }
-        }
-        match &mut self.phase {
-            Phase::PrefixSuffix { pairs } => {
-                for (p, q) in pairs {
-                    bind_pairs(p, r);
-                    bind_pairs(q, r);
+            if let Some(r) = bind {
+                for i in 0..chunk.len() / 4 {
+                    let [a, b, c, d] = chunk.as_chunks::<4>().0[i];
+                    let lo = a.bind(b, r);
+                    let hi = c.bind(d, r);
+                    add(&lo, &hi);
+                    chunk[2 * i] = lo;
+                    chunk[2 * i + 1] = hi;
+                }
+            } else {
+                for [lo, hi] in chunk.as_chunks::<2>().0 {
+                    add(lo, hi);
                 }
             }
-            Phase::Dense {
-                eq_plus_one_outer,
-                eq_plus_one_product,
-                unexpanded_pc,
-                pc,
-                is_virtual,
-                is_first_in_sequence,
-                is_noop,
-            } => {
-                for table in [
-                    eq_plus_one_outer,
-                    eq_plus_one_product,
-                    unexpanded_pc,
-                    pc,
-                    is_virtual,
-                    is_first_in_sequence,
-                    is_noop,
-                ] {
-                    bind_pairs(table, r);
+            sums.map(|sum| sum.map(Accumulator::reduce))
+        };
+        #[cfg(feature = "parallel")]
+        let sums = if rows.len() >= 512 {
+            const CHUNK: usize = 128;
+            let sums = rows.par_chunks_exact_mut(CHUNK).map(chunk_sums).reduce(
+                || [[F::zero(); 2]; K],
+                |a, b| std::array::from_fn(|j| [a[j][0] + b[j][0], a[j][1] + b[j][1]]),
+            );
+            if bind.is_some() {
+                // Each power-of-two chunk holds bound rows in its first half.
+                for start in (CHUNK..rows.len()).step_by(CHUNK) {
+                    rows.copy_within(start..start + CHUNK / 2, start / 2);
                 }
             }
+            sums
+        } else {
+            chunk_sums(rows)
+        };
+        #[cfg(not(feature = "parallel"))]
+        let sums = chunk_sums(rows);
+        if bind.is_some() {
+            rows.truncate(rows.len() / 2);
         }
-        Ok(())
+        sums
     }
 }
 
-impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for ShiftKernel<F> {
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+enum Phase<F, S> {
+    PrefixSuffix {
+        rows: Vec<Row<F, 4>>,
+        // P₁ is supported only at index zero even after partial binding.
+        carry: [F; 2],
+        suffix: Vec<[F; 4]>,
+        scanner: S,
+    },
+    Dense(Vec<Row<F, 5>>),
+}
+
+#[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
+struct ShiftKernel<F: JoltField, S> {
+    log_t: usize,
+    gamma_powers: [F; 5],
+    phase: Phase<F, S>,
+    challenges: RoundChallenges<F>,
+}
+
+impl<F: JoltField, S: ShiftScanner<F>> ShiftKernel<F, S> {
+    fn advance(&mut self, r: F) -> Result<Option<F>, SumcheckKernelError<F>> {
+        self.challenges.push(r);
+        let Phase::PrefixSuffix {
+            rows,
+            carry,
+            suffix,
+            scanner,
+        } = &mut self.phase
+        else {
+            return Ok(Some(r));
+        };
+        for p in carry.iter_mut() {
+            *p *= F::one() - r;
+        }
+        if rows.len() != 2 {
+            return Ok(Some(r));
+        }
+        let prefix = rows[0].bind(rows[1], r);
+        let r_prefix: Vec<F> = self.challenges.as_slice().iter().rev().copied().collect();
+        let eq_prefix = EqPolynomial::<F>::evals(&r_prefix, None);
+        let folds = scanner.fold(&r_prefix, &eq_prefix)?;
+        if folds.len() != suffix.len() {
+            return Err(SumcheckKernelError::InvariantViolation {
+                reason: "wrong Spartan shift fold length",
+            });
+        }
+        let recombine = |(&[s0, s1, t0, t1], &values): (&[F; 4], &[F; 5])| Row {
+            outer: prefix.outer.mul_add(s0, carry[0] * s1),
+            product: prefix.product.mul_add(t0, carry[1] * t1),
+            values,
+        };
+        #[cfg(feature = "parallel")]
+        let rows = suffix
+            .par_iter()
+            .zip_eq(&folds)
+            .with_min_len(128)
+            .map(recombine)
+            .collect();
+        #[cfg(not(feature = "parallel"))]
+        let rows = suffix.iter().zip(&folds).map(recombine).collect();
+        self.phase = Phase::Dense(rows);
+        Ok(None)
+    }
+
+    fn final_row(&self) -> Result<&Row<F, 5>, SumcheckKernelError<F>> {
+        self.challenges.require_complete()?;
+        let Phase::Dense(rows) = &self.phase else {
+            return Err(SumcheckKernelError::InvariantViolation {
+                reason: "Spartan shift must finish in the dense phase",
+            });
+        };
+        Ok(&rows[0])
+    }
+}
+
+impl<F: JoltField, S: ShiftScanner<F>> ProveRounds<F, SumcheckKernelError<F>>
+    for ShiftKernel<F, S>
+{
     fn num_rounds(&self) -> usize {
         self.log_t
     }
@@ -766,103 +960,75 @@ impl<F: JoltField> ProveRounds<F, SumcheckKernelError<F>> for ShiftKernel<F> {
         _round: usize,
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
-        if let Some(challenge) = bind {
-            self.bind(challenge)?;
-        }
-
-        // Degree-2 member: evals at t = 0 and t = 2; s(1) from the hint.
-        let evals: [F; 2] = match &self.phase {
-            Phase::PrefixSuffix { pairs } => {
-                let mut acc = [F::Accumulator::default(); 2];
-                for (p, q) in pairs {
-                    for y in 0..p.len() / 2 {
-                        let (p_0, p_1) = (p[2 * y], p[2 * y + 1]);
-                        let (q_0, q_1) = (q[2 * y], q[2 * y + 1]);
-                        acc[0].fmadd(p_0, q_0);
-                        acc[1].fmadd(p_1 + p_1 - p_0, q_1 + q_1 - q_0);
-                    }
+        let bind = match bind {
+            Some(r) => self.advance(r)?,
+            None => None,
+        };
+        let [a, c] = match &mut self.phase {
+            Phase::PrefixSuffix { rows, carry, .. } => {
+                let [outer, product] = Row::coefficients(rows, bind, |row| {
+                    [(row.outer, row.values[0]), (row.product, row.values[2])]
+                });
+                let mut a = outer[0] + product[0];
+                let mut c = outer[1] + product[1];
+                for (p, j) in carry.iter().zip([1, 3]) {
+                    let q = rows[0].values[j];
+                    a += *p * q;
+                    c += *p * (q - rows[1].values[j]);
                 }
-                acc.map(F::Accumulator::reduce)
+                [a, c]
             }
-            Phase::Dense {
-                eq_plus_one_outer,
-                eq_plus_one_product,
-                unexpanded_pc,
-                pc,
-                is_virtual,
-                is_first_in_sequence,
-                is_noop,
-            } => {
-                let mut acc = [F::Accumulator::default(); 2];
-                let pair = |table: &[F], y: usize| (table[2 * y], table[2 * y + 1]);
-                let extend = |(lo, hi): (F, F)| hi + hi - lo;
-                for y in 0..eq_plus_one_outer.len() / 2 {
-                    let eq1o = pair(eq_plus_one_outer, y);
-                    let eq1p = pair(eq_plus_one_product, y);
-                    let upc = pair(unexpanded_pc, y);
-                    let pcs = pair(pc, y);
-                    let virt = pair(is_virtual, y);
-                    let first = pair(is_first_in_sequence, y);
-                    let noop = pair(is_noop, y);
-                    acc[0].fmadd(
-                        eq1o.0,
-                        upc.0
-                            + self.gamma_powers[1] * pcs.0
-                            + self.gamma_powers[2] * virt.0
-                            + self.gamma_powers[3] * first.0,
-                    );
-                    acc[0].fmadd(eq1p.0, self.gamma_powers[4] * (F::one() - noop.0));
-                    acc[1].fmadd(
-                        extend(eq1o),
-                        extend(upc)
-                            + self.gamma_powers[1] * extend(pcs)
-                            + self.gamma_powers[2] * extend(virt)
-                            + self.gamma_powers[3] * extend(first),
-                    );
-                    acc[1].fmadd(
-                        extend(eq1p),
-                        self.gamma_powers[4] * (F::one() - extend(noop)),
-                    );
+            Phase::Dense(rows) => {
+                let sums = Row::coefficients(rows, bind, |row| {
+                    let [upc, pc, virt, first, noop] = row.values;
+                    [
+                        (row.outer, upc),
+                        (row.outer, pc),
+                        (row.outer, virt),
+                        (row.outer, first),
+                        (row.product, F::one() - noop),
+                    ]
+                });
+                let mut total = sums[0];
+                for (power, sum) in self.gamma_powers.iter().zip(sums).skip(1) {
+                    total[0] += *power * sum[0];
+                    total[1] += *power * sum[1];
                 }
-                acc.map(F::Accumulator::reduce)
+                total
             }
         };
-
-        Ok(UnivariatePoly::from_evals_and_hint(previous_claim, &evals))
+        Ok(UnivariatePoly::new(vec![a, previous_claim - a - a - c, c]))
     }
 
     fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
-        self.bind(bind)
+        if let Some(r) = self.advance(bind)? {
+            let Phase::Dense(rows) = &mut self.phase else {
+                return Err(SumcheckKernelError::InvariantViolation {
+                    reason: "Spartan shift must finish in the dense phase",
+                });
+            };
+            rows[0] = rows[0].bind(rows[1], r);
+            rows.truncate(1);
+        }
+        Ok(())
     }
 }
 
-impl<F: JoltField> SumcheckKernel<F> for ShiftKernel<F> {
+impl<F: JoltField, S: ShiftScanner<F>> SumcheckKernel<F> for ShiftKernel<F, S> {
     type Relation = SpartanShift<F>;
 
     fn output_claims(
         &mut self,
         _inputs: &SumcheckInputClaims<F, Self::Relation>,
     ) -> Result<SpartanShiftOutputClaims<F>, SumcheckKernelError<F>> {
-        self.challenges.require_complete()?;
-        let Phase::Dense {
+        let [unexpanded_pc, pc, is_virtual, is_first_in_sequence, is_noop] =
+            self.final_row()?.values;
+        Ok(SpartanShiftOutputClaims {
             unexpanded_pc,
             pc,
             is_virtual,
             is_first_in_sequence,
             is_noop,
-            ..
-        } = &self.phase
-        else {
-            return Err(SumcheckKernelError::InvariantViolation {
-                reason: "Spartan shift must finish in the dense phase",
-            });
-        };
-        Ok(SpartanShiftOutputClaims {
-            unexpanded_pc: unexpanded_pc[0],
-            pc: pc[0],
-            is_virtual: is_virtual[0],
-            is_first_in_sequence: is_first_in_sequence[0],
-            is_noop: is_noop[0],
         })
     }
 
@@ -875,20 +1041,10 @@ impl<F: JoltField> SumcheckKernel<F> for ShiftKernel<F> {
         output_points: &SumcheckOutputPoints<F, Self::Relation>,
         challenges: &ConcreteSumcheckChallenges<F, Self::Relation>,
     ) -> Result<(), SumcheckKernelError<F>> {
-        self.challenges.require_complete()?;
-        let Phase::Dense {
-            eq_plus_one_outer,
-            eq_plus_one_product,
-            ..
-        } = &self.phase
-        else {
-            return Err(SumcheckKernelError::InvariantViolation {
-                reason: "Spartan shift must finish in the dense phase",
-            });
-        };
+        let row = self.final_row()?;
         for (public, got) in [
-            (SpartanShiftPublic::EqPlusOneOuter, eq_plus_one_outer[0]),
-            (SpartanShiftPublic::EqPlusOneProduct, eq_plus_one_product[0]),
+            (SpartanShiftPublic::EqPlusOneOuter, row.outer),
+            (SpartanShiftPublic::EqPlusOneProduct, row.product),
         ] {
             pin_derived_term(
                 relation,
@@ -930,6 +1086,7 @@ mod tests {
         assert_kernel_parity, assert_nontrivial, challenge_sequence,
     };
     use super::OptimizedSpartanShift;
+    use crate::PrepareKernel;
 
     fn instruction(
         address: usize,
@@ -1018,6 +1175,15 @@ mod tests {
     }
 
     fn run_parity(log_t: usize, seed: u64, prefix: Option<usize>) {
+        run_parity_with(&OptimizedSpartanShift, log_t, seed, prefix);
+    }
+
+    fn run_parity_with(
+        slot: &dyn PrepareKernel<Fr, SpartanShift<Fr>>,
+        log_t: usize,
+        seed: u64,
+        prefix: Option<usize>,
+    ) {
         let real_rows = prefix.unwrap_or(if log_t == 1 {
             2
         } else {
@@ -1073,7 +1239,7 @@ mod tests {
 
             let round_challenges = challenge_sequence(log_t, seed);
             assert_kernel_parity(
-                &OptimizedSpartanShift,
+                slot,
                 backend as &dyn JoltWitnessPlane<Fr>,
                 &relation,
                 &SpartanShiftInputClaims::default(),
@@ -1108,6 +1274,78 @@ mod tests {
     fn padding_at_prefix_and_fold_boundaries_matches_reference() {
         for prefix in [0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64] {
             run_parity(6, 233 + prefix as u64, Some(prefix));
+        }
+    }
+
+    /// The seam the Metal backend prepares through, fed from the host: Q rows
+    /// fused from early folds and a dense fold handed back by column.
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    mod prefolded {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        use jolt_field::Fr;
+        use jolt_poly::EqPolynomial;
+        use jolt_verifier::stages::relations::ConcreteSumcheck;
+        use jolt_verifier::stages::stage3::spartan_shift::SpartanShift;
+        use jolt_witness::JoltWitnessPlane;
+
+        use super::super::{
+            CpuShiftScanner, OptimizedSpartanShift, ShiftDenseFoldFn, ShiftScanner,
+        };
+        use super::run_parity_with;
+        use crate::{KernelError, PrepareKernel, ProofSession, ProverInputs, SumcheckKernel};
+
+        #[derive(Default)]
+        struct Prefolded {
+            dense_folded: Arc<AtomicBool>,
+        }
+
+        impl PrepareKernel<Fr, SpartanShift<Fr>> for Prefolded {
+            fn prepare(
+                &self,
+                _session: &mut ProofSession,
+                witness: &dyn JoltWitnessPlane<Fr>,
+                inputs: ProverInputs<'_, Fr, SpartanShift<Fr>>,
+            ) -> Result<Box<dyn SumcheckKernel<Fr, Relation = SpartanShift<Fr>>>, KernelError<Fr>>
+            {
+                let relation = inputs.relation;
+                let early = OptimizedSpartanShift::folds_later(
+                    witness,
+                    relation.product_uniskip_tau_low(),
+                )?()?;
+                assert!(early.parts().2.is_some(), "the fixture's no-op list fits");
+                let scanner = CpuShiftScanner::new(witness, 1 << relation.rounds())?;
+                let dense_folded = Arc::clone(&self.dense_folded);
+                let dense_fold: ShiftDenseFoldFn<Fr> = Box::new(move |r_prefix| {
+                    let folds = scanner.fold(r_prefix, &EqPolynomial::evals(r_prefix, None))?;
+                    dense_folded.store(true, Ordering::Relaxed);
+                    Ok(Some(std::array::from_fn(|column| {
+                        folds.iter().map(|fold| fold[column]).collect()
+                    })))
+                });
+                OptimizedSpartanShift::prepare_later_with_dense_fold(
+                    witness,
+                    &inputs,
+                    move || Ok(Some(early)),
+                    Some(dense_fold),
+                )?()
+            }
+        }
+
+        #[test]
+        fn host_prefolds_match_reference() {
+            for (log_t, prefix) in [
+                (1, None),
+                (5, None),
+                (6, Some(0)),
+                (6, Some(17)),
+                (6, Some(64)),
+            ] {
+                let slot = Prefolded::default();
+                run_parity_with(&slot, log_t, 239 + log_t as u64, prefix);
+                assert!(slot.dense_folded.load(Ordering::Relaxed));
+            }
         }
     }
 }

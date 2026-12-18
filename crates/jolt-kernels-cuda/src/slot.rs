@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use jolt_cuda::CudaError;
 use jolt_kernels::__device::{Admission, AdmitKernel, Decline};
-use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernel};
+use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernel, SumcheckKernelError};
 use jolt_riscv::JoltTraceRow;
 use jolt_verifier::stages::relations::ConcreteSumcheck;
 use jolt_witness::{JoltWitnessPlane, RandomAccessRows};
@@ -12,6 +12,13 @@ use tracing::Span;
 
 use crate::resident::{ResidentTrace, Runtime};
 use crate::{CudaConfig, Scalar};
+
+pub(crate) fn round_error(error: CudaError) -> SumcheckKernelError<Scalar> {
+    SumcheckKernelError::ComputeBackend {
+        backend: "cuda",
+        message: error.to_string(),
+    }
+}
 
 pub(crate) fn device_error(error: CudaError) -> KernelError<Scalar> {
     KernelError::Device {

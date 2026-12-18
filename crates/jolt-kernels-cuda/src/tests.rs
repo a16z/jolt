@@ -25,6 +25,8 @@ fn fixture(log_t: usize, physical: usize) -> TraceBackend {
     let load = JoltInstructionRow {
         instruction_kind: Kind::LD,
         address: 0x8000_0000,
+        virtual_sequence_remaining: Some(1),
+        is_first_in_sequence: true,
         operands: NormalizedOperands {
             rs1: Some(1),
             rd: Some(2),
@@ -34,7 +36,8 @@ fn fixture(log_t: usize, physical: usize) -> TraceBackend {
     };
     let store = JoltInstructionRow {
         instruction_kind: Kind::SD,
-        address: load.address + 4,
+        address: load.address,
+        virtual_sequence_remaining: Some(0),
         operands: NormalizedOperands {
             rs1: Some(1),
             rs2: Some(2),
@@ -44,7 +47,7 @@ fn fixture(log_t: usize, physical: usize) -> TraceBackend {
     };
     let add = JoltInstructionRow {
         instruction_kind: Kind::ADD,
-        address: load.address + 8,
+        address: load.address + 4,
         operands: NormalizedOperands {
             rs1: Some(1),
             rs2: Some(2),
@@ -55,6 +58,9 @@ fn fixture(log_t: usize, physical: usize) -> TraceBackend {
     };
     let rows = (0..physical)
         .map(|i| {
+            if i % 12 == 11 {
+                return JoltTraceRow::default();
+            }
             let address = 0x1000 + (i as u64 / 3) * 8;
             let value = u64::MAX.wrapping_sub(address.wrapping_mul(0x98ab_7654_3210));
             let mut registers = RegisterState {
@@ -201,13 +207,13 @@ fn invalid_gang_size_fails_before_opening_devices() {
 mod gpu {
     use jolt_claims::protocols::jolt::{JoltPolynomialId, JoltVirtualPolynomial};
     use jolt_kernels::__device::{
-        claim_reduction_suffix_vars, ClaimReductionScanner, CpuRegistersScanner,
-        OptimizedInstructionClaimReduction, OptimizedRegistersClaimReduction,
+        claim_reduction_suffix_vars, ClaimReductionScanner, CpuRegistersScanner, CpuShiftScanner,
+        OptimizedInstructionClaimReduction, OptimizedRegistersClaimReduction, ShiftScanner,
     };
     use jolt_kernels::{
         KernelError, PrepareKernel, ProofSession, ReferenceBackend, SumcheckKernel,
     };
-    use jolt_poly::{EqPolynomial, Polynomial};
+    use jolt_poly::{EqPlusOnePrefixSuffix, EqPolynomial, Polynomial};
     use jolt_riscv::{CircuitFlags, Flags, JoltInstruction, RamAccess};
     use jolt_verifier::stages::relations::{
         ConcreteSumcheck, SumcheckInputClaims, SumcheckOutputClaims,
@@ -222,10 +228,11 @@ mod gpu {
     use super::*;
     use crate::registers::CudaRegistersScanner;
     use crate::resident::ResidentTrace;
+    use crate::shift::CudaShiftScanner;
     use crate::{Instruction, Policy};
 
     #[test]
-    fn register_tables_match_cpu_across_shards() {
+    fn prefix_tables_match_cpu_across_shards() {
         for devices in [vec![0], vec![0, 0]] {
             let backend = CudaBackend::new(CudaConfig {
                 devices,
@@ -234,7 +241,7 @@ mod gpu {
             })
             .unwrap();
             let shapes = (10..=20).map(|log_t| (log_t, (1 << log_t) - 13));
-            for (log_t, physical) in shapes.chain([(16, (1 << 14) + 13)]) {
+            for (log_t, physical) in shapes.chain([(10, 1 << 10), (16, (1 << 14) + 13)]) {
                 let cycles = 1 << log_t;
                 let witness = fixture(log_t, physical);
                 let cpu = CpuRegistersScanner::new::<Scalar>(&witness, cycles).unwrap();
@@ -246,9 +253,8 @@ mod gpu {
                 }
                 .trace(0)
                 .unwrap();
-                let gpu = CudaRegistersScanner(
-                    ResidentTrace::acquire(&backend.runtime, &mut session, plan).unwrap(),
-                );
+                let trace = ResidentTrace::acquire(&backend.runtime, &mut session, plan).unwrap();
+                let gpu = CudaRegistersScanner(Arc::clone(&trace));
                 let gamma = Scalar::from_u64(73);
                 let point: Vec<_> = (1..=log_t)
                     .map(|i| Scalar::from_u64(13 * i as u64))
@@ -259,6 +265,24 @@ mod gpu {
                 assert_eq!(
                     gpu.build_q(&suffix, gamma, gamma * gamma).unwrap(),
                     cpu.build_q(&suffix, gamma, gamma * gamma).unwrap()
+                );
+                assert_eq!(
+                    gpu.fold(lo, &prefix).unwrap(),
+                    cpu.fold(lo, &prefix).unwrap()
+                );
+
+                let cpu = CpuShiftScanner::new::<Scalar>(&witness, cycles).unwrap();
+                let gpu = CudaShiftScanner(trace);
+                let high = EqPlusOnePrefixSuffix::<Scalar>::suffix_vars(log_t);
+                let (_, lo) = point.split_at(high);
+                let prefix = EqPolynomial::evals(lo, None);
+                let suffix: Vec<_> = (0..1 << high)
+                    .map(|i| std::array::from_fn(|j| Scalar::from_u64((4 * i + j + 1) as u64)))
+                    .collect();
+                let powers = std::array::from_fn(|i| Scalar::from_u64(73u64.pow(i as u32)));
+                assert_eq!(
+                    gpu.build_q(&suffix, powers).unwrap(),
+                    cpu.build_q(&suffix, powers).unwrap()
                 );
                 assert_eq!(
                     gpu.fold(lo, &prefix).unwrap(),
