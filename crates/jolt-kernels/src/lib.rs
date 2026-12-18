@@ -93,6 +93,7 @@ pub mod __device {
         InstructionInputScan, InstructionInputScanner, InstructionInputTables,
         StreamingInstructionInput,
     };
+    pub use crate::optimized::instruction_ra_virtualization::OptimizedInstructionRaVirtualizationKernel;
     pub use crate::optimized::instruction_read_raf::device::{
         ReadRafCycle, ReadRafPhase, ReadRafScanner, ReadRafStep, READ_RAF_CHUNK,
     };

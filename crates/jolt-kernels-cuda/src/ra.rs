@@ -2,8 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use jolt_cuda::{AbiType, Context, CudaError, Grid, Lane, Module, Violation};
-use jolt_kernels::__device::{RaScanner, RaStep};
-use jolt_kernels::optimized::instruction_ra_virtualization::OptimizedInstructionRaVirtualizationKernel;
+use jolt_kernels::__device::{OptimizedInstructionRaVirtualizationKernel, RaScanner, RaStep};
 use jolt_kernels::{KernelError, MaybeAllocative, ProofSession, ProverInputs, SumcheckKernelError};
 use jolt_poly::GruenSplitEqPolynomial;
 use jolt_verifier::stages::stage6b::instruction_ra_virtualization::InstructionRaVirtualization;
