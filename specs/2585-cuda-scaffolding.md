@@ -77,7 +77,7 @@ Each invariant names the mechanism that enforces it.
    - A decline names its reason, and the slot's CPU fallback then runs.
    - After admission, any device failure is a typed error that fails the proof: no silent retry, and no partial result handed to the CPU.
    - Under `Policy::Strict` a decline is itself an error.
-   - *Enforced by:* `DeviceSlot`, the single place this policy is implemented.
+   - *Enforced by:* `CudaConfig::admit_trace`, the single place that plans, admits, records a decline and turns a `Policy::Strict` decline into an error. `DeviceSlot`, the uni-skip pair and `CudaInitial` call it before any device work and run their fallback on a decline.
 7. **Provenance.** Every present batch member's prepare records the type of the kernel it built; these records are a proof's served-by set. A device-backed implementation must be a different kernel type from its CPU fallback, so that the set shows which members a device served: a scanner-generic kernel names its scanner in its type, which distinguishes a CPU kernel running a device scanner from one running the CPU scanner. Profiles and tests can read the set. Silent fallback is a bug (`specs/clean-slate-prover.md`, "Seam contract" item 5). The slots outside the batches join the set when they gain a device implementation (see Provenance (S1)).
    - *Enforced by:* S1 below, which records the type; Strict-mode e2e tests that assert the expected served-by set; and, for the different-type rule, the porting checklist (step 5) and B1's forced-decline test, in which the pilot's entry names the CPU scanner.
 8. **No panics in device-facing code.** `jolt-cuda` and `jolt-kernels-cuda` non-test code does not `unwrap`, `expect`, `panic!`, `unreachable!` or index without a checked bound. This matches `jolt-metal` invariant 5.
@@ -338,7 +338,7 @@ A build-dependency of `jolt-cuda`'s test kernels and of `jolt-kernels-cuda`.
 3. loads every family's module on every worker;
 4. records the device descriptors.
 
-`CudaBackend::install` is implemented per concrete field, for `JoltBackend<Fr, PCS>` (Dory) and `JoltBackend<Fp128, PCS>` (Akita). It never checks a `TypeId` at run time. It overwrites the slots that have device support, each with a `DeviceSlot` that wraps the device path and the slot's previous `Box<dyn PrepareKernel>` as the fallback. Callers write `cuda.install(JoltBackend::optimized())`. This composes with `with_streaming`: a CUDA slot falls back to whatever was installed before it.
+`CudaBackend::install` is implemented per concrete field, for `JoltBackend<Fr, PCS>` (Dory) and `JoltBackend<Fp128, PCS>` (Akita). It never checks a `TypeId` at run time. It overwrites the slots that have device support, each with a wrapper that runs the device path and keeps the slot's previous implementation as the fallback: a `DeviceSlot` around a batch member's `Box<dyn PrepareKernel>`, or one of the other slots' wrappers described below. Callers write `cuda.install(JoltBackend::optimized())`. This composes with `with_streaming`: a CUDA slot falls back to whatever was installed before it.
 
 **DeviceKernel.**
 
@@ -354,7 +354,7 @@ pub(crate) trait DeviceKernel<F: CudaField + JoltField, R: ConcreteSumcheck<F>> 
 
 A scanner port's `prepare` builds the optimized CPU kernel, through its `__device` constructor, around a device scanner. A full device port's `prepare` returns its own `SumcheckKernel`.
 
-**DeviceSlot<K>.** Its `PrepareKernel::prepare` implements invariant 6, and is the only place that does:
+**DeviceSlot<K>.** Its `PrepareKernel::prepare` implements invariant 6 through `CudaConfig::admit_trace`:
 
 1. Call `plan`.
 2. Sum the plan's bytes over the workers that share each physical device, and admit only if each device's sum fits within its `free − config.reserve_bytes`. With gang `[0, 0]` and 8 GiB usable on the card, two workers asking 5 GiB each are declined with `Capacity` rather than admitted to fail mid-proof.
@@ -362,7 +362,7 @@ A scanner port's `prepare` builds the optimized CPU kernel, through its `__devic
 
 A `Decline` is a typed enum: `BelowMinimumSize`, `Capacity { needed, free }`, `UnsupportedShape(&'static str)`. It is not a string.
 
-Uni-skip, commit, joint-opening and RAM-initial-opening slots get the same wrapper when their first device kernel lands.
+`DeviceSlot` wraps a `PrepareKernel`, so a slot outside the sumcheck batches gets its own wrapper, admitted through the same `admit_trace`. `CudaBackend::paired` wraps a uni-skip front and its remainder. `CudaInitial` wraps the RAM-initial-opening evaluator: it admits a batch that holds advice and reports the evaluator that served the batch through `RamInitialOpeningEvaluation::evaluate_with_implementation`. A batch with only the program image needs no device work, so `CudaInitial` runs the previous evaluator without admission under every policy, `Policy::Strict` included, and reports that evaluator's type. Commit and joint-opening slots follow the same pattern when their first device kernel lands.
 
 **Hybrid kernels and scanner seams.** This is the internal prototype's main structural speedup, and the pattern the pilot establishes.
 
