@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797620637313,
+  "lastUpdate": 1797626108011,
   "repoUrl": "https://github.com/a16z/jolt",
   "entries": {
     "Benchmarks": [
@@ -292138,6 +292138,270 @@ window.BENCHMARK_DATA = {
           {
             "name": "stdlib-mem",
             "value": 905336,
+            "unit": "KB",
+            "extra": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "8365992+moodlezoup@users.noreply.github.com",
+            "name": "Michael Zhu",
+            "username": "moodlezoup"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "03b82d5e562ee5242816cdfd18313c1f264c7c23",
+          "message": "feat(cuda): port precommitted sumcheck reductions (#2625)\n\n* Check scheduled advice and committed program reductions in Strict proofs\n\n* Run the precommitted cycle and address product scans on CUDA\n\nReuse the bytecode product kernel with one term per independent advice, bytecode, or image reduction. Share optimized table construction, interpolation, inactive scaling, and the CPU-compatible carry across both phases.\n\n* Require the optional reductions in the proof cases that exercise them\n\n* fix(cuda): keep the precommitted address phases on the host\n\nA stage 7 precommitted address phase carries at most log_k_chunk\nvariables, and the prover picks a chunk of 4 or 8 bits, so its table has\nat most 128 pairs. The device reduction hands every table of that size\nstraight back to the host, so the four address slots only uploaded the\ncolumns, ran one sample scan and downloaded two values before the host\ntook over. Remove PrecommittedAddressSlot and its installs; the optimized\naddress kernels reclaim the device cycle phase's carry as before.\n\nWithout the address phase, the device reduction wraps only the cycle\nkernel. Drop the scanner's address entry point, its private carry\nreclaim and schedule check, and the Phase trait, and hold the\nCycleReductionKernel directly. The served-by name now carries the\nrelation rather than the CPU kernel type, so the Strict e2e expectation\nderives it from the CPU kernel name and keeps the CPU address kernels.\nThe GPU test finishes both carries on the reference address kernel. The\nbook now describes the stage 6b worker and its 128-pair handoff.\n\n* fix(cuda): give product-table admission one owner and name schedule declines\n\nThe precommitted plan restated ProductTables::new's u32 offset limit as\nthe literal `vars > 30`. Add ProductTables::fits, the predicate `new`\nchecks, and call it from both plans, so admission cannot drift from the\nworker's check. The bytecode plan's slot bound already implied it.\n\nA precommitted cycle phase with no active cycle rounds declined as\nBelowMinimumSize, whose reason names a per-worker cycle minimum that no\ntrace length can meet. Decline it as an unsupported shape that names the\nempty schedule instead. Fallback behaviour is unchanged.\n\n* docs(cuda): state the bounds contract of the product-table launches\n\nProductTables::sample now serves precommitted tables with one term, and\nonly `new`'s two-element `out` keeps the two-block reduce in bounds for\nthem. Spell out what the sample and reduce launches read and write and\nwhich checks in `new`, `fits` and `sample` establish each bound.\n\n* docs(cuda): list the stage 6b families in the CUDA book summary\n\nThe summary stopped at stage 6a, although the backend also serves the\nstage 6b read-address virtualization, increment and advice and\ncommitted-program reductions. List them, using the wording a later stack\nPR adopts for the same sentence.\n\n* fix(jolt-prover): drop the panic from the Strict precommitted check\n\nThe Strict e2e check that rewrites each scheduled precommitted cycle\nkernel to its device type used a let-else with panic!. The workspace\ndenies clippy::panic, and the matrix module only expects\nclippy::expect_used, so every cuda lint combination in cuda.yml would\nfail. Unwrap the stripped relation with expect instead, which the module\nalready permits and which keeps the same borrow pattern.\n\n* style(cuda): format the precommitted cycle-round decline\n\nThe decline for a schedule with no active cycle rounds exceeded\nrustfmt's call width, so cargo fmt --check would fail. Split the call\nthe way the pinned rustfmt formats it.\n\n* docs(cuda): record the device-only precommitted reduction seam\n\nThe stage 6b cycle phases of the advice and committed-program claim\nreductions reach the device through PrecommittedScanner, which wraps the\nCycleReductionKernel that the reference and optimized tiers share in\nDeviceReduction. Only the CUDA scanner implements it: CPU proofs build\nCycleReductionKernel, which binds its own columns and calls no scanner.\n\nList it with the device-only seams in spec invariants 4 and 14(a), the\nhybrid kernels section and the CUDA book page, raising the count to\nsixteen. Describe what DeviceReduction routes through the scanner, what\nthe CUDA scanner returns and what CycleReductionKernel keeps, and name\nthe checks that cover it: the GPU test\nprecommitted_inactive_rounds_and_cross_backend_carry_match_reference,\nwhich runs untrusted advice, and the Dory Strict e2e arms for the advice\nmembers. Only the Akita field-inline matrix build, which\nscripts/cuda-e2e.sh does not run, commits a program, so state that no\nscripted GPU run covers the bytecode or program-image members. The book's\nend-to-end paragraph now says the advice case also runs the stage 6b\nadvice reductions on the device in Dory builds.\n\n* docs(cuda): state the precommitted reduction's coverage and short-phase path accurately\n\n---------\n\nCo-authored-by: Ben Hamlin <hamlinb@galois.com>\nCo-authored-by: Alberto Centelles <centelles.alberto@gmail.com>\nCo-authored-by: Justin Thaler <39494992+GUJustin@users.noreply.github.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-18T11:16:20-08:00",
+          "tree_id": "3eb1682925ff2230ab468cd1aef5d0d87f795a86",
+          "url": "https://github.com/a16z/jolt/commit/03b82d5e562ee5242816cdfd18313c1f264c7c23"
+        },
+        "date": 1797626095916,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "advice-demo-time",
+            "value": 4.6239,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "advice-demo-mem",
+            "value": 888328,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "alloc-time",
+            "value": 1.4987,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "alloc-mem",
+            "value": 463800,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-mem",
+            "value": 464060,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-mem",
+            "value": 463424,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-time",
+            "value": 0.807,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-mem",
+            "value": 463892,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-mem",
+            "value": 887956,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-time",
+            "value": 1.773,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-mem",
+            "value": 463340,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-time",
+            "value": 4.7351,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-mem",
+            "value": 464004,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-time",
+            "value": 4.7368,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-mem",
+            "value": 138260,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "modinv-time",
+            "value": 1.9429,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "modinv-mem",
+            "value": 888160,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-time",
+            "value": 0.6221,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-mem",
+            "value": 463848,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-time",
+            "value": 0.4583,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-mem",
+            "value": 464116,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-time",
+            "value": 25.6345,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-mem",
+            "value": 463628,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "random-time",
+            "value": 5.7641,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "random-mem",
+            "value": 463728,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-time",
+            "value": 35.6479,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-mem",
+            "value": 749600,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-time",
+            "value": 17.9863,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-mem",
+            "value": 620168,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-time",
+            "value": 73.1732,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-mem",
+            "value": 629584,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-time",
+            "value": 1.8267,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-mem",
+            "value": 462848,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-time",
+            "value": 2.1178,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-mem",
+            "value": 462760,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-time",
+            "value": 17.4455,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-mem",
+            "value": 888764,
             "unit": "KB",
             "extra": ""
           }
