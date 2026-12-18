@@ -124,7 +124,7 @@ pub trait SparseDenseSuffix: 'static + Sync {
 
 pub type SuffixEval<F> = F;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, strum::EnumCount)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, strum::EnumCount, strum::VariantArray)]
 #[repr(u8)]
 pub enum Suffixes {
     One,
@@ -196,6 +196,9 @@ pub enum Suffixes {
     XorRot2,
     XorRot61,
 }
+
+/// All suffix variants in discriminant order.
+pub const ALL_SUFFIXES: &[Suffixes] = <Suffixes as strum::VariantArray>::VARIANTS;
 
 impl Suffixes {
     /// Returns `true` if this suffix's output is guaranteed to be in {0, 1}.

@@ -42,7 +42,7 @@ use super::ra_scanner::{RaRound, RaScanner};
 use super::ram_trace::{RamAddresses, SharedRamAddresses, NO_ACCESS};
 use super::support::{
     accumulate_product_grid, fold_out_in_prefix, pin_derived_term, product_grid_scratch_len,
-    GruenRoundMessage, RoundProgress, MAX_GRID_FACTORS,
+    GruenRoundMessage, RoundOrder, MAX_GRID_FACTORS,
 };
 use super::OptimizedBackend;
 use crate::reference::views::eq_table;
@@ -186,8 +186,7 @@ impl<F: JoltField, S: RaScanner<F>> RamRaVirtualizationKernel<F, S> {
         let gruen = GruenSplitEqPolynomial::new(ram_reduced_cycle, BindingOrder::LowToHigh);
         let folded_ra = selectors(chunk_tables, &gruen)?;
         Ok(Box::new(Self {
-            progress: RoundProgress::new(log_t),
-            started: false,
+            rounds: RoundOrder::new(log_t),
             folded_ra,
             gruen,
         }))
@@ -343,8 +342,7 @@ enum Selectors<F: JoltField, S> {
 
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 pub struct RamRaVirtualizationKernel<F: JoltField, S = Infallible> {
-    progress: RoundProgress,
-    started: bool,
+    rounds: RoundOrder,
     /// Address-folded committed RA selectors, one per committed chunk:
     /// `folded[i][j] = eq(r_chunk_i, chunk_i(address_j))`, 0 on no-access
     /// cycles, served lazily instead of `N × T` dense: off the shared address
@@ -651,7 +649,7 @@ impl<F: JoltField, S: RaScanner<F>> RamRaVirtualizationKernel<F, S> {
     }
 
     fn bind(&mut self, challenge: F) -> Result<(), SumcheckError<F>> {
-        let round = self.progress.bound();
+        let round = self.rounds.progress().bound();
         self.gruen
             .round_mut()
             .ok_or_else(|| eq_round_error(round))?
@@ -659,7 +657,7 @@ impl<F: JoltField, S: RaScanner<F>> RamRaVirtualizationKernel<F, S> {
         if let Selectors::Lazy(tables) = &mut self.folded_ra {
             tables.bind(challenge);
         }
-        self.progress.advance();
+        self.rounds.advance();
         Ok(())
     }
 }
@@ -668,7 +666,7 @@ impl<F: JoltField, S: RaScanner<F>> ProveRounds<F, SumcheckKernelError<F>>
     for RamRaVirtualizationKernel<F, S>
 {
     fn num_rounds(&self) -> usize {
-        self.progress.total()
+        self.rounds.progress().total()
     }
 
     fn prove_round(
@@ -677,12 +675,12 @@ impl<F: JoltField, S: RaScanner<F>> ProveRounds<F, SumcheckKernelError<F>>
         round: usize,
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
-        RaRound::begin(&self.progress, &mut self.started, bind, round)?;
+        self.rounds.check_round(bind.is_some(), round)?;
         if let Some(challenge) = bind {
             self.bind(challenge)?;
         }
-        if let Selectors::Device { scanner, columns } = &self.folded_ra {
-            match RaRound::scan(
+        let message = match &self.folded_ra {
+            Selectors::Device { scanner, columns } => match RaRound::scan(
                 scanner,
                 &self.gruen,
                 bind,
@@ -691,17 +689,20 @@ impl<F: JoltField, S: RaScanner<F>> ProveRounds<F, SumcheckKernelError<F>>
                 *columns,
                 *columns,
             )? {
-                RaRound::Message(poly) => return Ok(poly),
+                RaRound::Message(poly) => poly,
                 RaRound::Dense(values) => {
                     self.folded_ra = Selectors::Lazy(LazyFoldedRa::Dense(values));
+                    self.message(self.tables()?, round, previous_claim)?
                 }
-            }
-        }
-        Ok(self.message(self.tables()?, round, previous_claim)?)
+            },
+            Selectors::Lazy(tables) => self.message(tables, round, previous_claim)?,
+        };
+        self.rounds.record_message();
+        Ok(message)
     }
 
     fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
-        RaRound::check_final(&self.progress, self.started)?;
+        self.rounds.check_final_bind()?;
         let _ = self.tables()?;
         Ok(self.bind(bind)?)
     }
@@ -714,7 +715,7 @@ impl<F: JoltField, S: RaScanner<F>> SumcheckKernel<F> for RamRaVirtualizationKer
         &mut self,
         _inputs: &SumcheckInputClaims<F, Self::Relation>,
     ) -> Result<RamRaVirtualizationOutputClaims<F>, SumcheckKernelError<F>> {
-        self.progress.require_complete()?;
+        self.rounds.progress().require_complete()?;
         Ok(RamRaVirtualizationOutputClaims {
             ram_ra: self.tables()?.final_values(),
         })
@@ -730,7 +731,7 @@ impl<F: JoltField, S: RaScanner<F>> SumcheckKernel<F> for RamRaVirtualizationKer
         output_points: &SumcheckOutputPoints<F, Self::Relation>,
         challenges: &ConcreteSumcheckChallenges<F, Self::Relation>,
     ) -> Result<(), SumcheckKernelError<F>> {
-        self.progress.require_complete()?;
+        self.rounds.progress().require_complete()?;
         pin_derived_term(
             relation,
             JoltDerivedId::from(RamRaVirtualizationPublic::EqCycle),

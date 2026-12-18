@@ -51,7 +51,7 @@ use super::lazy_ra::LazyFoldedRa;
 use super::streaming::StreamedFoldedRa;
 use super::support::{
     accumulate_product_grid, fold_out_in_prefix, map_indices, pin_derived_term,
-    product_grid_scratch_len, GruenRoundMessage, RoundProgress, MAX_GRID_FACTORS,
+    product_grid_scratch_len, GruenRoundMessage, RoundOrder, MAX_GRID_FACTORS,
 };
 use crate::reference::views::eq_table;
 use crate::{
@@ -92,6 +92,8 @@ impl<F: JoltField> PrepareKernel<F, InstructionRaVirtualization<F>>
     }
 }
 
+const UNGATHERED: &str = "instruction RA scanner did not hand over its columns";
+
 /// Streaming and device scans hand their bound columns to the default family.
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 enum Selectors<F: JoltField, S> {
@@ -102,8 +104,7 @@ enum Selectors<F: JoltField, S> {
 
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 pub struct OptimizedInstructionRaVirtualizationKernel<F: JoltField, S = Infallible> {
-    progress: RoundProgress,
-    started: bool,
+    rounds: RoundOrder,
     num_committed_per_virtual: usize,
     /// Inverse batch weights for active columns, and one for disabled columns
     /// retained unscaled so their final opening values remain available.
@@ -113,9 +114,10 @@ pub struct OptimizedInstructionRaVirtualizationKernel<F: JoltField, S = Infallib
     /// `folded[i][j] = eq(r_chunk_i, chunk_i(k_j))` — with each virtual
     /// batch's first table pre-scaled by `γ^v` so the round loop needs no
     /// batching multiplies — served lazily instead of `N × T` dense: off the
-    /// shared rows for the first four binds ([`Selectors::Lazy`]), or
-    /// gathered from the witness's resident rows until the streaming
-    /// family's materializing bind ([`Selectors::Streamed`]).
+    /// shared rows for the first four binds ([`Selectors::Lazy`]), gathered
+    /// from the witness's resident rows until the streaming family's
+    /// materializing bind ([`Selectors::Streamed`]), or held by the device
+    /// scanner until it returns the bound columns ([`Selectors::Device`]).
     folded_ra: Selectors<F, S>,
     gruen: GruenSplitEqPolynomial<F>,
 }
@@ -237,8 +239,7 @@ impl<F: JoltField, S: RaScanner<F>> OptimizedInstructionRaVirtualizationKernel<F
         let folded_ra = selectors(chunk_tables, active_virtuals, &gruen)?;
 
         Ok(Self {
-            progress: RoundProgress::new(log_t),
-            started: false,
+            rounds: RoundOrder::new(log_t),
             num_committed_per_virtual,
             opening_unscale,
             active_virtuals,
@@ -259,17 +260,19 @@ impl<F: JoltField, S: RaScanner<F>> OptimizedInstructionRaVirtualizationKernel<F
         &self,
         round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         let folded_ra = match &self.folded_ra {
             Selectors::Lazy(folded_ra) => folded_ra,
-            Selectors::Device(_) => return Err(eq_round_error(round)),
+            Selectors::Device(_) => {
+                return Err(SumcheckKernelError::InvariantViolation { reason: UNGATHERED })
+            }
             Selectors::Streamed(selectors) => {
-                return self.streamed_message(selectors, round, previous_claim);
+                return Ok(self.streamed_message(selectors, round, previous_claim)?);
             }
         };
         let n = self.num_committed_per_virtual;
         if n < 2 {
-            return self.message_single_factor(folded_ra, round, previous_claim);
+            return Ok(self.message_single_factor(folded_ra, round, previous_claim)?);
         }
         let num_committed = folded_ra.num_polys();
         let paired = folded_ra.paired_lo_hi(num_committed);
@@ -382,7 +385,8 @@ impl<F: JoltField, S: RaScanner<F>> OptimizedInstructionRaVirtualizationKernel<F
         for value in q_evals.iter_mut().take(n - 1) {
             *value += tail_mass;
         }
-        self.gruen
+        Ok(self
+            .gruen
             .round()
             .ok_or_else(|| eq_round_error(round))?
             .checked_toom(&q_evals, previous_claim, round, || {
@@ -410,7 +414,7 @@ impl<F: JoltField, S: RaScanner<F>> OptimizedInstructionRaVirtualizationKernel<F
                         |_, weight, (_, sum)| weight * sum.reduce(),
                         |a, b| a + b,
                     )
-            })
+            })?)
     }
 
     /// Degenerate `N = 1` geometry (virtual = committed): the grid recovery
@@ -472,7 +476,7 @@ impl<F: JoltField, S: RaScanner<F>> OptimizedInstructionRaVirtualizationKernel<F
     }
 
     fn bind(&mut self, challenge: F) -> Result<(), SumcheckError<F>> {
-        let round = self.progress.bound();
+        let round = self.rounds.progress().bound();
         self.gruen
             .round_mut()
             .ok_or_else(|| eq_round_error(round))?
@@ -486,7 +490,7 @@ impl<F: JoltField, S: RaScanner<F>> OptimizedInstructionRaVirtualizationKernel<F
                 }
             }
         }
-        self.progress.advance();
+        self.rounds.advance();
         Ok(())
     }
 }
@@ -495,7 +499,7 @@ impl<F: JoltField, S: RaScanner<F>> ProveRounds<F, SumcheckKernelError<F>>
     for OptimizedInstructionRaVirtualizationKernel<F, S>
 {
     fn num_rounds(&self) -> usize {
-        self.progress.total()
+        self.rounds.progress().total()
     }
 
     fn prove_round(
@@ -504,32 +508,40 @@ impl<F: JoltField, S: RaScanner<F>> ProveRounds<F, SumcheckKernelError<F>>
         round: usize,
         previous_claim: F,
     ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
-        RaRound::begin(&self.progress, &mut self.started, bind, round)?;
+        self.rounds.check_round(bind.is_some(), round)?;
         if let Some(challenge) = bind {
             self.bind(challenge)?;
         }
-        if let Selectors::Device(scanner) = &self.folded_ra {
-            let n = self.num_committed_per_virtual;
-            match RaRound::scan(
-                scanner,
-                &self.gruen,
-                bind,
-                round,
-                previous_claim,
-                n,
-                self.opening_unscale.len() * n,
-            )? {
-                RaRound::Message(poly) => return Ok(poly),
-                RaRound::Dense(values) => {
-                    self.folded_ra = Selectors::Lazy(LazyFoldedRa::Dense(values));
+        let message = match &self.folded_ra {
+            Selectors::Device(scanner) => {
+                let n = self.num_committed_per_virtual;
+                match RaRound::scan(
+                    scanner,
+                    &self.gruen,
+                    bind,
+                    round,
+                    previous_claim,
+                    n,
+                    self.opening_unscale.len() * n,
+                )? {
+                    RaRound::Message(poly) => poly,
+                    RaRound::Dense(values) => {
+                        self.folded_ra = Selectors::Lazy(LazyFoldedRa::Dense(values));
+                        self.message(round, previous_claim)?
+                    }
                 }
             }
-        }
-        Ok(self.message(round, previous_claim)?)
+            Selectors::Lazy(_) | Selectors::Streamed(_) => self.message(round, previous_claim)?,
+        };
+        self.rounds.record_message();
+        Ok(message)
     }
 
     fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
-        RaRound::check_final(&self.progress, self.started)?;
+        self.rounds.check_final_bind()?;
+        if matches!(self.folded_ra, Selectors::Device(_)) {
+            return Err(SumcheckKernelError::InvariantViolation { reason: UNGATHERED });
+        }
         Ok(self.bind(bind)?)
     }
 }
@@ -543,7 +555,7 @@ impl<F: JoltField, S: RaScanner<F>> SumcheckKernel<F>
         &mut self,
         _inputs: &SumcheckInputClaims<F, Self::Relation>,
     ) -> Result<InstructionRaVirtualizationOutputClaims<F>, SumcheckKernelError<F>> {
-        self.progress.require_complete()?;
+        self.rounds.progress().require_complete()?;
         let Selectors::Lazy(folded_ra) = &self.folded_ra else {
             return Err(SumcheckKernelError::InvariantViolation {
                 reason: "streamed instruction RA selectors outlived their last bind",
@@ -572,7 +584,7 @@ impl<F: JoltField, S: RaScanner<F>> SumcheckKernel<F>
         output_points: &SumcheckOutputPoints<F, Self::Relation>,
         challenges: &ConcreteSumcheckChallenges<F, Self::Relation>,
     ) -> Result<(), SumcheckKernelError<F>> {
-        self.progress.require_complete()?;
+        self.rounds.progress().require_complete()?;
         let id = JoltDerivedId::from(InstructionRaVirtualizationPublic::EqCycle);
         pin_derived_term(
             relation,

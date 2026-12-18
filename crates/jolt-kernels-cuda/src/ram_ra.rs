@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Violation};
 use jolt_field::Zero;
-use jolt_kernels::__device::{ram_ra_prefix_vars, RamRaScanner};
+use jolt_kernels::__device::{ram_ra_prefix_vars, RamRaScanner, StreamingRamRaClaimReduction};
 use jolt_kernels::{
     KernelError, OptimizedBackend, ProofSession, ProverInputs, SumcheckKernelError,
 };
@@ -14,11 +14,11 @@ use jolt_witness::JoltWitnessPlane;
 
 use crate::abi::ClaimReductionKernels;
 use crate::prefix::{dimension, q_partials, MIN_CYCLES, THREADS};
-use crate::ram::address_eq_fields;
+use crate::ram::{address_eq_fields, address_eq_weights};
 use crate::ram_rw::RamWorker;
 use crate::resident::{ResidentTrace, Runtime};
-use crate::rounds::{download, round_error, upload, Buffer};
-use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::rounds::{download, upload, Buffer};
+use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 pub(crate) struct RamRa;
@@ -67,6 +67,7 @@ impl DeviceKernel<Relation> for RamRa {
         witness: &dyn JoltWitnessPlane<Scalar>,
         inputs: ProverInputs<'_, Scalar, Relation>,
     ) -> Kernel<Relation> {
+        StreamingRamRaClaimReduction::release_event_log(session);
         OptimizedBackend::ram_ra_with_scanner(inputs, |_, address| {
             Ok(CudaRaScanner {
                 trace: ResidentTrace::acquire(runtime, session, plan)?,
@@ -109,22 +110,15 @@ impl RamRaScanner<Scalar> for CudaRaScanner {
         let workers = self.trace.workers();
         let high = self.trace.cycles / workers / width;
         let [raf, rw, val] = eq_hi.each_ref().map(|table| table.chunks_exact(high));
-        let requests = raf.zip(rw).zip(val).map(|((raf, rw), val)| {
-            let mut weights =
-                Vec::with_capacity(address.e_in().len() + address.e_out().len() + TERMS * high);
-            weights.extend_from_slice(address.e_in());
-            weights.extend_from_slice(address.e_out());
-            for column in [raf, rw, val] {
-                weights.extend_from_slice(column);
-            }
-            RaRequest::Q {
-                lowest: self.lowest,
-                words: address.len(),
-                addr_width: address.e_in().len(),
-                weights,
-                width,
-                high,
-            }
+        let requests = raf.zip(rw).zip(val).map(|((raf, rw), val)| RaRequest::Q {
+            lowest: self.lowest,
+            words: address.len(),
+            addr_width: address.e_in().len(),
+            weights: address_eq_weights(address)
+                .chain(raf.iter().chain(rw).chain(val).copied())
+                .collect(),
+            width,
+            high,
         });
         let mut q = std::array::from_fn(|_| vec![Scalar::zero(); width]);
         for shard in self.trace.ram_ra(requests).map_err(device_error)? {
@@ -290,8 +284,11 @@ impl RaWorker {
                 }
                 tables.prefix.copy_in(stream, 0, &prefix)?;
                 let height = tables.folded.len();
-                // SAFETY: Q wrote the complete map and marked only valid words
-                // present. One block owns each high index of the same partition.
+                // SAFETY: the cold Q scan or rw_trace packed every live map
+                // entry through ram_word, which marks only words below `words`
+                // present, so each lookup stays in the weights Q checked.
+                // take_mapped matched a cached map's base, domain and length.
+                // One block owns each high index.
                 unsafe {
                     kernels.ram_ra_fold.launch(
                         stream,

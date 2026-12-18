@@ -2,8 +2,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use jolt_cuda::{AbiType, Context, CudaError, Grid, Lane, Module, Violation};
-use jolt_kernels::__device::{RaScanner, RaStep, RamRaVirtualizationKernel};
-use jolt_kernels::optimized::instruction_ra_virtualization::OptimizedInstructionRaVirtualizationKernel;
+use jolt_kernels::__device::{
+    OptimizedInstructionRaVirtualizationKernel, RaScanner, RaStep, RamRaVirtualizationKernel,
+};
 use jolt_kernels::{KernelError, MaybeAllocative, ProofSession, ProverInputs, SumcheckKernelError};
 use jolt_poly::GruenSplitEqPolynomial;
 use jolt_verifier::stages::stage6b::instruction_ra_virtualization::InstructionRaVirtualization;
@@ -16,8 +17,8 @@ use crate::lookup::Lookup;
 use crate::one_hot::{self, Kernels, Layout, Shape, Tables, GATHER_PAIRS};
 use crate::prefix::dimension;
 use crate::resident::{ResidentTrace, Runtime};
-use crate::rounds::{round_error, RoundPlan, RoundScratch, THREADS};
-use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::rounds::{RoundPlan, RoundScratch, THREADS};
+use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 type Instruction = InstructionRaVirtualization<Scalar>;
@@ -375,6 +376,17 @@ impl VirtualWorker {
                 Ok(Vec::new())
             }
             VirtualRequest::Scan { pairs, bind } => {
+                if let VirtualRows::Instruction(lookup) = rows {
+                    if lookup.bits.len() != 2 * lookup.len() {
+                        return Err(CudaError::Contract {
+                            operation: "RA virtualization lookup",
+                            violation: Violation::LengthMismatch {
+                                from: lookup.bits.len(),
+                                to: 2 * lookup.len(),
+                            },
+                        });
+                    }
+                }
                 let state = states.get_mut(&id).ok_or(CudaError::Contract {
                     operation: "RA virtualization",
                     violation: Violation::MissingAllocation,
@@ -386,10 +398,11 @@ impl VirtualWorker {
                 let blocks = dimension(pairs)?.div_ceil(THREADS);
                 // SAFETY: Start checks column counts against the selected
                 // source, and the layout from Shape::plan keeps the highest
-                // RAM chunk shift below 32. The RAM launch bounds row reads
-                // by its own word column. Tables::step enforces the branch
-                // width and disjoint dense buffers, RoundScratch the weight
-                // and partial lengths.
+                // RAM chunk shift below 32. The instruction lookup holds two
+                // limbs per live row, checked above, and the RAM launch
+                // bounds row reads by its own word column. Tables::step
+                // enforces the branch width and disjoint dense buffers,
+                // RoundScratch the weight and partial lengths.
                 unsafe {
                     match rows {
                         VirtualRows::Instruction(lookup) => self.kernels.instruction_ra.launch(

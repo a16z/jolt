@@ -57,6 +57,7 @@ impl<F: JoltField> PrepareKernel<F, RamRafEvaluation<F>> for OptimizedBackend {
 
 /// Fold each cycle's equality weight into the bucket of its remapped RAM
 /// word. The address rounds consume the result and retain no scanner state.
+#[doc(hidden)]
 pub trait RamRafScanner<F: JoltField>: Sized + 'static {
     fn fold(self, tau_low: &[F], words: usize) -> Result<Vec<F>, KernelError<F>>;
 

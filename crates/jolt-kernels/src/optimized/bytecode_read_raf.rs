@@ -1085,6 +1085,7 @@ impl<F: JoltField> CycleRows<F> {
     }
 }
 
+#[doc(hidden)]
 pub struct BytecodeCycleInput<F> {
     pub chunk_eqs: Vec<Vec<F>>,
     selectors: Vec<RaChunkSelector>,

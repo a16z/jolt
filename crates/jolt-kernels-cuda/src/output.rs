@@ -11,8 +11,10 @@ use crate::abi::OutputKernels;
 use crate::prefix::dimension;
 use crate::ram::RamFinal;
 use crate::resident::{ResidentTrace, Runtime};
-use crate::rounds::{download, round_error, upload, Buffer, THREADS};
-use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext, TraceUse};
+use crate::rounds::{download, upload, Buffer, THREADS};
+use crate::slot::{
+    device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext, TraceUse,
+};
 use crate::Scalar;
 
 type Relation = RamOutputCheck<Scalar>;
@@ -85,7 +87,7 @@ pub(crate) enum OutputRequest {
         cuts: [usize; 4],
         height: usize,
         inputs: Vec<Scalar>,
-        io_start: usize,
+        val_io_start: usize,
     },
     Fold(Vec<Scalar>),
 }
@@ -98,7 +100,7 @@ impl OutputRequest {
             cuts,
             height: high.len(),
             inputs: [high, columns.val_io].concat(),
-            io_start: columns.io_start,
+            val_io_start: columns.val_io_start,
         }
     }
 }
@@ -117,10 +119,10 @@ struct Tables {
     width: usize,
 }
 
-fn invalid() -> CudaError {
+fn mismatch(operation: &'static str, from: usize, to: usize) -> CudaError {
     CudaError::Contract {
-        operation: "RAM output projection",
-        violation: Violation::MissingAllocation,
+        operation,
+        violation: Violation::LengthMismatch { from, to },
     }
 }
 
@@ -162,30 +164,41 @@ impl OutputWorker {
                 cuts,
                 height,
                 inputs,
-                io_start,
+                val_io_start,
             } => {
                 let len = image.len();
-                let [first, begin, end, past] = cuts;
                 if !len.is_power_of_two()
                     || len > 1 << 31
-                    || height != 1 << (len.ilog2() / 2)
-                    || inputs.len() < height
-                    || io_start > len
-                    || inputs.len() - height > len - io_start
-                    || !(first <= begin && begin <= end && end <= past && past <= height)
+                    || !height.is_power_of_two()
+                    || len / height < height / 2
+                {
+                    return Err(mismatch("RAM output projection", len, height));
+                }
+                let width = len / height;
+                let Some(val_io_len) = inputs.len().checked_sub(height) else {
+                    return Err(mismatch("RAM output public words", inputs.len(), height));
+                };
+                let room = len.saturating_sub(val_io_start);
+                if val_io_len > room {
+                    return Err(mismatch("RAM output public words", val_io_len, room));
+                }
+                let [first, begin, end, past] = cuts;
+                if !(first <= begin && begin <= end && end <= past && past <= height)
                     || begin - first > 1
                     || past - end > 1
                 {
-                    return Err(invalid());
+                    return Err(mismatch("RAM output row cuts", past, height));
                 }
-                let width = len / height;
                 let mut data = Buffer::alloc(stream, len)?;
                 let mut scratch = Buffer::alloc(stream, 3 * width)?;
                 let args = upload(stream, &inputs)?;
                 final_ram.for_output(context, id, &image, |values| {
-                    // SAFETY: for_output checks len = height × width. Cuts
-                    // partition a subset of height rows. Inputs pack height
-                    // weights before the public slice, scratch holds three rows.
+                    // SAFETY: the checks above make len = height × width a
+                    // power of two of at most 2^31. values, length-checked or
+                    // uploaded by for_output, and data hold len words, and
+                    // scratch holds three rows of width. The cuts lie in
+                    // 0..=height with at most one row at each boundary. inputs
+                    // holds height weights then val_io_len public words.
                     unsafe {
                         self.kernels.output_project.launch(
                             stream,
@@ -197,8 +210,8 @@ impl OutputWorker {
                             dimension(end)?,
                             dimension(past)?,
                             &args,
-                            dimension(io_start)?,
-                            dimension(inputs.len() - height)?,
+                            dimension(val_io_start)?,
+                            dimension(val_io_len)?,
                             &mut data,
                             &mut scratch,
                         )
@@ -216,22 +229,29 @@ impl OutputWorker {
                 Ok(sums)
             }
             OutputRequest::Fold(weights) => {
-                let Tables {
+                let Some(Tables {
                     image,
                     mut scratch,
                     width,
-                } = self.tables.remove(&id).ok_or_else(invalid)?;
+                }) = self.tables.remove(&id)
+                else {
+                    return Err(CudaError::Contract {
+                        operation: "RAM output fold",
+                        violation: Violation::MissingAllocation,
+                    });
+                };
                 let height = image.len() / width;
                 if weights.len() != width {
-                    return Err(invalid());
+                    return Err(mismatch("RAM output fold", weights.len(), width));
                 }
                 let bits = weights
                     .into_iter()
                     .map(AbiType::to_device)
                     .collect::<Vec<_>>();
                 scratch.copy_in(stream, height, &bits)?;
-                // SAFETY: height <= width. The row outputs and the low
-                // weights fit disjointly in the three-row projection scratch.
+                // SAFETY: Project stores tables only after checking
+                // height ≤ 2 × width, so the row outputs and the low weights
+                // fit disjointly in the three-row projection scratch.
                 unsafe {
                     self.kernels.output_fold.launch(
                         stream,
