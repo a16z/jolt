@@ -80,7 +80,7 @@ struct Dense {
 // p * LT or p + (1 - p) * LT for the suffix already evaluated.
 template<class F>
 __device__ void init_lt(const F *point, unsigned log_t, unsigned first,
-                        unsigned high, unsigned log_low, F gamma, F *table) {
+                        unsigned high, unsigned log_low, F lt_offset, F *table) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned top = log_t - log_low;
     if (i < high) {
@@ -91,7 +91,7 @@ __device__ void init_lt(const F *point, unsigned log_t, unsigned first,
             lt = one ? p*lt : (lt+p)-p*lt;
             eq = one ? eq*p : eq-eq*p;
         }
-        table[i] = gamma + lt;
+        table[i] = lt_offset + lt;
         table[high+i] = eq;
     }
     if (i < (1u << log_low)) {
@@ -188,8 +188,8 @@ __device__ void bind(Source src, Lt<F> lt, F r, unsigned gather, F *dst, F *out)
 #define VALUE(F, suffix)                                                                      \
 extern "C" __global__ void val_lt__##suffix(                                                  \
     const F *weights, unsigned offset, unsigned log_t, unsigned first,                        \
-    unsigned high, unsigned log_low, F gamma, F *table) {                                     \
-    val::init_lt(weights+offset, log_t, first, high, log_low, gamma, table);                  \
+    unsigned high, unsigned log_low, F lt_offset, F *table) {                                 \
+    val::init_lt(weights+offset, log_t, first, high, log_low, lt_offset, table);              \
 }                                                                                             \
 extern "C" __global__ void val_lt_bind__##suffix(                                             \
     F *table, unsigned high, unsigned low, unsigned terms, unsigned log_low,                  \

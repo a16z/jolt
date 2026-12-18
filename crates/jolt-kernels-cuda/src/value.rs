@@ -142,7 +142,7 @@ pub(crate) enum ValRequest {
     Start {
         source: Source,
         weights: Arc<[Scalar]>,
-        gamma: Scalar,
+        lt_offset: Scalar,
         high: usize,
         first: usize,
     },
@@ -158,7 +158,7 @@ impl ValueScanner<Scalar> for CudaValueScanner {
         &self,
         address: &[Scalar],
         cycle: &[Scalar],
-        gamma: Scalar,
+        lt_offset: Scalar,
     ) -> Result<[Scalar; TERMS], KernelError<Scalar>> {
         let weights: Arc<[Scalar]> = match self.source {
             Source::Ram { .. } => {
@@ -187,7 +187,7 @@ impl ValueScanner<Scalar> for CudaValueScanner {
             weights: Arc::clone(&weights),
             high,
             first: worker * high,
-            gamma,
+            lt_offset,
         });
         let [zero, two, three, invalid] = self
             .trace
@@ -227,7 +227,7 @@ impl ValueScanner<Scalar> for CudaValueScanner {
             return Ok(ValueStep::Samples(combine(shards).map_err(round_error)?));
         }
         let mut inc = Vec::with_capacity(rows);
-        let mut ra = Vec::with_capacity(rows);
+        let mut selector = Vec::with_capacity(rows);
         let mut lt = Vec::with_capacity(rows);
         for shard in shards {
             if shard.len() != 3 * local {
@@ -235,13 +235,13 @@ impl ValueScanner<Scalar> for CudaValueScanner {
                     reason: "wrong value shard length",
                 });
             }
-            for &[i, a, l] in shard.as_chunks::<3>().0 {
+            for &[i, s, l] in shard.as_chunks::<3>().0 {
                 inc.push(i);
-                ra.push(a);
+                selector.push(s);
                 lt.push(l);
             }
         }
-        Ok(ValueStep::Columns { inc, ra, lt })
+        Ok(ValueStep::Columns { inc, selector, lt })
     }
 }
 
@@ -319,7 +319,7 @@ impl ValWorker {
                 weights,
                 first,
                 high,
-                gamma,
+                lt_offset,
             } => {
                 let live = trace.len() / size_of::<JoltTraceRow>();
                 if !high.is_power_of_two() {
@@ -380,7 +380,7 @@ impl ValWorker {
                         dimension(first)?,
                         high,
                         low.ilog2(),
-                        gamma,
+                        lt_offset,
                         &mut lt,
                     )?;
                 }

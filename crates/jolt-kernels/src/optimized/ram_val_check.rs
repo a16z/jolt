@@ -304,7 +304,7 @@ impl<F: JoltField> ValueTail<F> for RamValCheckKernel<F> {
     fn from_columns(
         progress: RoundProgress,
         inc: Vec<F>,
-        ra: Vec<F>,
+        selector: Vec<F>,
         lt: SplitLt<F>,
     ) -> (Self, [F; 3]) {
         let host = Self {
@@ -312,7 +312,7 @@ impl<F: JoltField> ValueTail<F> for RamValCheckKernel<F> {
             lt,
             inc: IncColumn::Bound(inc),
             ra: LazyFoldedRa::Prefix {
-                values: vec![ra],
+                values: vec![selector],
                 tail: vec![F::zero()],
             },
         };

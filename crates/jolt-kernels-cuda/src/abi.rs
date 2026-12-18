@@ -215,7 +215,7 @@ kernels! {
         /// Read log_t cycle coordinates at weights[offset..]. Cover
         /// the shard first..first+high and 2^log_low low indices. Write
         /// 2*high + 2^log_low fields. Both axis shifts are below 32.
-        fn val_lt(weights: DevicePtr<F>, offset: u32, log_t: u32, first: u32, high: u32, log_low: u32, gamma: F, table: DevicePtrMut<F>);
+        fn val_lt(weights: DevicePtr<F>, offset: u32, log_t: u32, first: u32, high: u32, log_low: u32, lt_offset: F, table: DevicePtrMut<F>);
         /// Cover terms. The LT buffer holds two high tables followed by low
         /// fields. At stride 1, terms=high, low >= 2 and the last low pair
         /// collapses into high. Otherwise stride is even and terms*stride
