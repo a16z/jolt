@@ -55,7 +55,7 @@ impl DeviceKernel<Instruction> for CudaInstructionRa {
         {
             return Err(Decline::UnsupportedShape("instruction RA virtualization"));
         }
-        admit(cx, shape, dims.log_t(), Lookup::bytes)
+        admit::<Self>(cx, shape, dims.log_t(), Lookup::bytes)
     }
 
     fn prepare(
@@ -114,7 +114,7 @@ impl DeviceKernel<Ram> for CudaRamRaVirtualization {
         if !(1..=MAX_RAM_FACTORS).contains(&shape.ram) {
             return Err(Decline::UnsupportedShape("RAM RA virtualization degree"));
         }
-        admit(cx, shape, inputs.relation.dimensions().log_t(), Hot::bytes)
+        admit::<Self>(cx, shape, inputs.relation.dimensions().log_t(), Hot::bytes)
     }
 
     fn prepare(
@@ -136,15 +136,7 @@ impl DeviceKernel<Ram> for CudaRamRaVirtualization {
     }
 }
 
-fn factors(shape: Shape) -> usize {
-    if shape.ram == 0 {
-        QUARTIC
-    } else {
-        shape.ram
-    }
-}
-
-fn admit(
+fn admit<S: Family>(
     cx: PlanContext,
     shape: Shape,
     log_t: usize,
@@ -156,7 +148,8 @@ fn admit(
     }
     let local = cycles / cx.workers;
     let layout = shape.plan(local)?;
-    let fields = layout.fields() + RoundScratch::fields_for(log_t, cx.workers, factors(shape) + 1);
+    let fields =
+        layout.fields() + RoundScratch::fields_for(log_t, cx.workers, S::factors(shape) + 1);
     let physical = cx.rows.physical_cycles();
     cx.trace_with(|worker| {
         let live = physical.saturating_sub(worker * local).min(local);
@@ -187,7 +180,7 @@ impl<S: Family> RaScanner<Scalar> for CudaRa<S> {
         })?;
         if tables.len() != shape.columns()
             || tables.iter().any(|table| table.len() != 1 << shape.bits)
-            || !(1..=shape.columns() / factors(shape)).contains(&active_groups)
+            || !(1..=shape.columns() / S::factors(shape)).contains(&active_groups)
         {
             return Err(KernelError::InvariantViolation {
                 reason: "invalid RA scale tables",
@@ -225,7 +218,7 @@ impl<S: Family> RaScanner<Scalar> for CudaRa<S> {
                 .map(RaStep::Columns)
                 .map_err(round_error)
         } else {
-            one_hot::sum(shards, factors(self.shape) + 1)
+            one_hot::sum(shards, S::factors(self.shape) + 1)
                 .map(RaStep::Samples)
                 .map_err(round_error)
         }
@@ -233,6 +226,8 @@ impl<S: Family> RaScanner<Scalar> for CudaRa<S> {
 }
 
 trait Family: MaybeAllocative + Send + Sync + 'static {
+    fn factors(shape: Shape) -> usize;
+
     fn wave(
         &self,
         trace: &ResidentTrace,
@@ -241,6 +236,10 @@ trait Family: MaybeAllocative + Send + Sync + 'static {
 }
 
 impl Family for CudaInstructionRa {
+    fn factors(_: Shape) -> usize {
+        QUARTIC
+    }
+
     fn wave(
         &self,
         trace: &ResidentTrace,
@@ -251,6 +250,10 @@ impl Family for CudaInstructionRa {
 }
 
 impl Family for CudaRamRaVirtualization {
+    fn factors(shape: Shape) -> usize {
+        shape.ram
+    }
+
     fn wave(
         &self,
         trace: &ResidentTrace,
@@ -357,16 +360,14 @@ impl VirtualWorker {
                         },
                     });
                 }
+                let factors = match rows {
+                    VirtualRows::Instruction(_) => CudaInstructionRa::factors(shape),
+                    VirtualRows::Ram(_) => CudaRamRaVirtualization::factors(shape),
+                };
                 let pairs = layout.local() / 2;
                 let state = State {
                     tables: Tables::new(stream, layout, &scales)?,
-                    scratch: RoundScratch::with_terms(
-                        stream,
-                        plan,
-                        pairs,
-                        pairs,
-                        factors(shape) + 1,
-                    )?,
+                    scratch: RoundScratch::with_terms(stream, plan, pairs, pairs, factors + 1)?,
                     shape,
                     active_groups: dimension(active_groups)?,
                 };
