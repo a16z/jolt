@@ -8,7 +8,7 @@ use jolt_kernels::{KernelError, SumcheckKernelError};
 use jolt_riscv::JoltTraceRow;
 
 use crate::abi::ClaimReductionKernels;
-use crate::prefix::{dimension, q_partials, THREADS};
+use crate::prefix::{dimension, q_partials, PrefixFold, THREADS};
 use crate::resident::ResidentTrace;
 use crate::slot::{device_error, round_error, Decline, Plan, PlanContext};
 use crate::Scalar;
@@ -29,8 +29,15 @@ impl Reduction {
         }
     }
 
+    pub(crate) fn fold_plan(self, log_t: usize) -> PrefixFold {
+        PrefixFold {
+            suffix_vars: claim_reduction_suffix_vars(log_t),
+            columns: self.columns(),
+        }
+    }
+
     pub(crate) fn plan(self, cx: PlanContext, log_t: usize) -> Result<Plan, Decline> {
-        cx.prefix(log_t, claim_reduction_suffix_vars(log_t), 1, self.columns())
+        cx.prefix(log_t, 1, self.fold_plan(log_t))
     }
 }
 

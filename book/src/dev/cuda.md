@@ -2,8 +2,8 @@
 
 The CUDA backend starts from the optimized prover, including any streaming
 selection. It accelerates stage 1 Spartan outer on the ordinary RV64
-profile and the stage 2 instruction, stage 3 shift and stage 3 registers claim reductions
-on both profiles. Dory uses BN254 Fr and Akita uses Fp128. Commitment
+profile. Both profiles accelerate stage 2 instruction claim reduction,
+stage 3 Spartan shift, stage 3 registers claim reduction and stage 3 instruction input. Dory uses BN254 Fr and Akita uses Fp128. Commitment
 and opening run on the host.
 
 Each claim reduction runs two scans over the same resident trace, and the
@@ -18,6 +18,12 @@ the round endpoints, and evaluates the final R1CS openings. At 128 pairs
 per worker it returns the remaining tables in cycle order. The optimized
 host kernel runs the remaining folds, owns the round polynomials and checks
 derived values. The field-inline profile keeps both slots on the CPU.
+
+Instruction input reads resident rows in round zero and builds ten bound
+columns on the device in the first bind. Each later scan binds the columns
+and computes the next round's samples in one pass. At 128 pairs per worker
+the streaming kernel gathers the columns and finishes with the optimized
+dense rounds on the host.
 
 Two scanner seams are device-only. The optimized CPU kernels of the
 instruction reduction and Spartan outer keep their own passes, so no CPU
