@@ -2,8 +2,9 @@
 //!
 //! Implements the `jolt-program` execution seam (`ExecutionBackend`,
 //! `ChunkedExecutionBackend`) by compiling a `JoltProgram`'s expanded bytecode
-//! to native x86-64 once per program (via dynasm-rs) and executing it in two
-//! modes: a fast checkpointing pass and a per-chunk recording pass.
+//! to native x86-64 once per program (via dynasm-rs). Eager tracing streams
+//! execution windows to replay workers. Chunked execution captures independent
+//! checkpoints for later replay in any order.
 //!
 //! Native codegen is gated to `x86_64`-Linux (the SP1/ZisK precedent). On
 //! every other target this crate still compiles, and [`NativeBackend`]
