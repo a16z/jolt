@@ -54,6 +54,79 @@ fn dense_limit(columns: usize) -> usize {
     dense_rows(columns, 4 << 30)
 }
 
+/// Whether the suffix is unchanged for every remaining width >= 8, so a row
+/// may wait behind its leading zero bytes.
+fn width_invariant(op: Suffixes) -> bool {
+    match op {
+        Suffixes::DivByZero
+        | Suffixes::RightShift
+        | Suffixes::RightShiftHelper
+        | Suffixes::SignExtension
+        | Suffixes::LeftShift
+        | Suffixes::SignExtensionUpperHalf
+        | Suffixes::SignExtensionRightOperand
+        | Suffixes::RightShiftW
+        | Suffixes::RightShiftWHelper
+        | Suffixes::LeftShiftWHelper
+        | Suffixes::LeftShiftW
+        | Suffixes::SignExtensionW
+        | Suffixes::XorRotL1Pairs
+        | Suffixes::TopYBit => false,
+        Suffixes::One
+        | Suffixes::And
+        | Suffixes::AndNot
+        | Suffixes::Xor
+        | Suffixes::Or
+        | Suffixes::RightOperand
+        | Suffixes::RightOperandW
+        | Suffixes::UpperWord
+        | Suffixes::LowerWord
+        | Suffixes::LowerHalfWord
+        | Suffixes::LessThan
+        | Suffixes::GreaterThan
+        | Suffixes::Eq
+        | Suffixes::LeftOperandIsZero
+        | Suffixes::RightOperandIsZero
+        | Suffixes::Lsb
+        | Suffixes::Pow2
+        | Suffixes::Pow2W
+        | Suffixes::Rev8W
+        | Suffixes::RightShiftPadding
+        | Suffixes::OverflowBitsZero
+        | Suffixes::XorRot16
+        | Suffixes::XorRot24
+        | Suffixes::XorRot32
+        | Suffixes::XorRot63
+        | Suffixes::XorRotW16
+        | Suffixes::XorRotW12
+        | Suffixes::XorRotW8
+        | Suffixes::XorRotW7
+        | Suffixes::Pow2OffsetW
+        | Suffixes::Pext
+        | Suffixes::PextHelper
+        | Suffixes::WindowSign
+        | Suffixes::WindowSignPow2
+        | Suffixes::XorRotW22
+        | Suffixes::XorRotW19
+        | Suffixes::XorRotW6
+        | Suffixes::X31Y0
+        | Suffixes::Pow2OffsetB
+        | Suffixes::Pow2OffsetH
+        | Suffixes::ShiftDataB
+        | Suffixes::ShiftDataH
+        | Suffixes::ShiftDataW
+        | Suffixes::OffsetScaleB
+        | Suffixes::OffsetScaleH
+        | Suffixes::OffsetScaleW
+        | Suffixes::BottomXBit
+        | Suffixes::AddressOffsetB
+        | Suffixes::AddressOffsetH
+        | Suffixes::AddressOffsetW
+        | Suffixes::XorRot2
+        | Suffixes::XorRot61 => true,
+    }
+}
+
 pub(crate) struct ReadRaf;
 
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
@@ -80,29 +153,8 @@ impl Layout {
             *compact = tables as u64;
             tables += 1;
             let ops = table.suffixes();
-            // A row may wait behind its leading zero bytes only if the
-            // suffixes are unchanged for every remaining width >= 8.
-            let code = table.index() + 1;
-            if !ops.iter().any(|op| {
-                matches!(
-                    op,
-                    Suffixes::DivByZero
-                        | Suffixes::RightShift
-                        | Suffixes::RightShiftHelper
-                        | Suffixes::SignExtension
-                        | Suffixes::LeftShift
-                        | Suffixes::SignExtensionUpperHalf
-                        | Suffixes::SignExtensionRightOperand
-                        | Suffixes::RightShiftW
-                        | Suffixes::RightShiftWHelper
-                        | Suffixes::LeftShiftWHelper
-                        | Suffixes::LeftShiftW
-                        | Suffixes::SignExtensionW
-                        | Suffixes::XorRotL1Pairs
-                        | Suffixes::TopYBit
-                )
-            }) {
-                reuse |= 1 << code;
+            if ops.iter().copied().all(width_invariant) {
+                reuse |= 1 << (table.index() + 1);
             }
             *word = ops.len() as u64 | ((lanes as u64) << 3);
             for (i, op) in ops.iter().enumerate() {
