@@ -15,8 +15,9 @@ pub enum RamAddressBind<F> {
     Address(F),
 }
 
-/// Cycle-first device implementation. The worker keeps the entire sparse
-/// matrix and the dense address tables through the last bind.
+/// Cycle-first device implementation. The scanner holds the sparse cycle
+/// matrix and then the dense address tables through the last bind; no table
+/// returns to this kernel.
 pub trait RamReadWriteScanner<F: JoltField>: Send + MaybeAllocative + 'static {
     /// Returns q(0), the quadratic coefficient and q(1) for a singular hint.
     fn cycle(
