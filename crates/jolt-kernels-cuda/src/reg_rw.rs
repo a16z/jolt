@@ -158,7 +158,7 @@ pub(crate) enum RegRequest {
     Round {
         pairs: usize,
         bind: Option<Scalar>,
-        low: Arc<[Scalar]>,
+        low: Option<Arc<[Scalar]>>,
     },
 }
 
@@ -177,7 +177,7 @@ impl RegisterScanner<Scalar> for CudaRegisterScanner {
     ) -> Result<RegisterScan<Scalar>, SumcheckKernelError<Scalar>> {
         let workers = self.0.workers();
         let pairs = pairs / workers;
-        let low: Arc<[Scalar]> = if challenges.len() <= TILE.ilog2() as usize {
+        let low: Option<Arc<[Scalar]>> = if challenges.len() <= TILE.ilog2() as usize {
             let point: Vec<_> = challenges.iter().rev().copied().collect();
             let mut values = EqPolynomial::<Scalar>::evals(&point, None);
             let n = values.len();
@@ -188,14 +188,14 @@ impl RegisterScanner<Scalar> for CudaRegisterScanner {
                 *y = sum;
                 sum += x;
             }
-            values.into()
+            Some(values.into())
         } else {
-            Arc::from([])
+            None
         };
         let requests = (0..workers).map(|_| RegRequest::Round {
             pairs,
             bind: challenges.last().copied(),
-            low: Arc::clone(&low),
+            low: low.clone(),
         });
         let mut endpoints = [Scalar::zero(); TERMS];
         let mut groups = Vec::new();
@@ -403,7 +403,7 @@ impl RegWorker {
                     operation: "register worker state",
                     violation: Violation::MissingAllocation,
                 })?;
-                let scan = state.round(&self.kernels, stream, rows, pairs, bind, &low)?;
+                let scan = state.round(&self.kernels, stream, rows, pairs, bind, low.as_deref())?;
                 if pairs == 1 {
                     let _ = self.states.remove(&id);
                 }
@@ -425,7 +425,7 @@ impl State {
         rows: &DeviceBuffer<u8>,
         pairs: usize,
         bind: Option<Scalar>,
-        low: &[Scalar],
+        low: Option<&[Scalar]>,
     ) -> Result<RegisterScan<Scalar>, CudaError> {
         let live = rows.len() / size_of::<JoltTraceRow>();
         let eq = self.scratch.next(pairs, bind.is_some())?;
@@ -439,16 +439,17 @@ impl State {
         let n = dimension(live)?;
         let width = self.width;
         self.width *= 2;
-        if width <= TILE {
-            if low.len() != 2 * width {
-                return Err(CudaError::Contract {
-                    operation: "register window weights",
-                    violation: Violation::LengthMismatch {
-                        from: low.len(),
-                        to: 2 * width,
-                    },
-                });
-            }
+        let expected = (width <= TILE).then_some(2 * width);
+        if low.map(<[Scalar]>::len) != expected {
+            return Err(CudaError::Contract {
+                operation: "register window weights",
+                violation: Violation::LengthMismatch {
+                    from: low.map_or(0, <[Scalar]>::len),
+                    to: expected.unwrap_or(0),
+                },
+            });
+        }
+        if let Some(low) = low {
             let bits = low
                 .iter()
                 .copied()
