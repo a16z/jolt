@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797566701915,
+  "lastUpdate": 1797567752115,
   "repoUrl": "https://github.com/a16z/jolt",
   "entries": {
     "Benchmarks": [
@@ -287380,6 +287380,270 @@ window.BENCHMARK_DATA = {
           {
             "name": "stdlib-time",
             "value": 19.4312,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-mem",
+            "value": 889116,
+            "unit": "KB",
+            "extra": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "8365992+moodlezoup@users.noreply.github.com",
+            "name": "Michael Zhu",
+            "username": "moodlezoup"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3871f62259f16475a1a5b45f3fae3acede3d3d73",
+          "message": "feat(cuda): prove Spartan outer over resident trace rows (#2608)\n\n* feat(cuda): prove the Spartan outer front and remainder over resident rows\n\nAdmit both slots together, generate ordinary R1CS operations from jolt-claims, and reuse the optimized host round loop. CUDA workers evaluate extended nodes, fold Az/Bz down to a short host tail, and reduce openings. Test fixed challenges against the reference kernel and record both slots in Strict proofs and the acceptance campaign.\n\n* Record paired admission declines on both Spartan slots\n\nKeep the single front decision visible in the remainder profile as well. Guard the shared split-equality helper so undersized outer tables reach the gang’s typed wave-size error.\n\n* feat(eval): measure strict CUDA prover time as a telemetry objective\n\nKeep each backend’s artifacts and optimizer reuse separate. Existing telemetry keys retain the reference profile and paths.\n\n* test(cuda): keep Spartan outer under the shared GPU test gate\n\n* perf(cuda): factor BN254 Spartan openings over groups of input wires\n\nAccumulate six wires at a time across one inner equality table, then weight each reduced partial by its shared outer factor. Keep Fp128 on its faster per-cycle path.\n\n* perf(kernels): base Spartan heap trimming on the bound host columns\n\nA scanner can return a tiny suffix of a large domain. A shrink in that suffix should not purge the allocator across the whole process. Preserve the logical trace cap, including the extra stream in outer, and bound it by the pre-shrink host allocation.\n\n* perf(kernels): fold small Spartan products on the calling thread\n\nUse the existing split-equality fold threshold for endpoints and the exceptional evaluation at one. Keep parallel processing for 256 pairs and larger.\n\n* Reserve the outer tables while the uni-skip runs\n\n* perf(cuda): reduce Spartan uni-skip nodes once per block\n\nMerge the unreduced small-scalar accumulators across each warp and combine their subtotals in one barrier across all nodes. Apply a shared outer equality factor only after reduction when the block fits inside an inner table.\n\n* Use the field accumulator's own subtotal type\n\n* Document outer launch bounds and reject declined kernels in Strict CUDA telemetry\n\n* fix(jolt-kernels): return the outer openings as a fixed-size array\n\nOuterScanner::openings returned a Vec, which ScannedOuter::output_claims\nzipped with the opening ids without a length check. A scanner returning too\nmany values had the extra ones dropped silently, and one returning too few\nfailed later as a missing opening for an unrelated id. The seam now returns\n[F; VARIABLE_COUNT], like the sibling uniskip method, so the opening count\nis fixed by the type. CudaOuter returns its combined array directly.\n\n* fix(cuda): select the outer row kernel together with its factor layout\n\nThe outer row scan picked outer_uniskip or outer_openings from the result\nlength (N == NODES) while the caller passed the inner-factor scales as a\nseparate slice. The two launches read five or two width-sized factor tables,\nand nothing reconciled the choice with the buffer before the unsafe launch,\nso a mismatched call would read past the factor buffer on the device.\n\nA RowKernel value now carries both the kernel choice and its scales\n([Scalar; 5] for the uni-skip, [Scalar; 2] for the openings), and the same\nvalue picks the launch, the column count, the grouping and the table\nreservation. Before any launch the worker checks that the factor buffer\nholds one width-sized table per scale and one outer weight per width terms,\nand returns a typed LengthMismatch otherwise. The SAFETY comment names that\ncheck.\n\n* test(cuda): reach the shared outer factor branch of the outer uni-skip\n\nouter_uniskip applies the outer equality factor once per block when the\ninner table is at least as wide as the block, which with 128 threads first\nhappens at 2^14 cycles. The GPU test only ran 2^11, so no test reached that\nbranch, and its Fp128 instantiation ran nowhere. The test now also proves a\n2^14 trace whose second shard is partly padding, comparing the uni-skip\npolynomial, every round and the openings with the reference tier. The\nexisting cuda,akita overlay run covers Fp128.\n\n* test(cuda): pin the outer header sizes to the ordinary R1CS constants\n\nThe outer header generator restates the uni-skip domain law and the input\ncount from the RV64 constants instead of the composed ones, because one\nchecked-in header serves every profile and field-inline extends the composed\nsizes. Nothing tied the restatement to jolt-claims, so an ordinary circuit\nflag appended after HaltPanic would have been dropped from the device row\nwhile the freshness test still passed. A comment now records why the\ngenerator restates them, and a compile-time assertion checks in ordinary\nbuilds that the restated domain and wire count equal\nSPARTAN_OUTER_UNISKIP_DOMAIN_SIZE and NUM_R1CS_INPUTS + 1.\n\n* refactor(jolt-kernels): drop the field-inline gate on the outer slot re-export\n\nOptimizedOuterUniskip and OptimizedOuterRemainder are defined in every\nbuild, and a pub use in the public __device module never warns, so the\nre-export needs no cfg. Only the OuterScan and OuterScanner seam is\nordinary-only.\n\n* docs(profiling): document the uni-skip front's kernels record\n\nKernelContext::prepare_outer_uniskip now records the serving\nUniskipKernel implementation as `kernel` on SpartanOuterUniskip::prepare\nfor every backend, and the paired CUDA front and remainder record the\ndevice-slot fields on both prepare spans. The taxonomy's required fields\nand the profiling book still described `kernels` as batch members'\nSumcheckKernel types only, and the book said a capacity decline names the\nCPU scanner, which is not what the outer pair records. Both now describe\nthe uni-skip entry and say a decline names the CPU fallback.\n\n* docs(cuda): name admit_trace and the device-only seams in the spec\n\nInvariant 6 still named DeviceSlot as the single place the admission\npolicy lives. This PR moved it into CudaConfig::admit_trace, which\nDeviceSlot and the paired uni-skip front both call, while a paired\nremainder replays the decision its front parked. The invariant, the\nDeviceSlot section and the note on later slots now say so.\n\nInvariant 4 and the seam table said CPU scanners serve every scanner seam\nin every build. Spartan outer's OuterScanner, like the instruction claim\nreduction's five-column ClaimReductionScanner, has no CPU scanner: the\noptimized CPU kernel keeps its fused passes, so the seam's host code runs\nonly behind a device scanner. The spec now states that exception and names\nthe GPU kernel tests against the reference tier and the Strict e2e arms as\nthe only checks of such seams.\n\n* docs(jolt-eval): restore the pinned key grammar label\n\nThe cuda_prover_time_s paragraph replaced the \"Key grammar, pinned:\" line\ninstead of preceding it, so the grammar block read as part of the CUDA\nparagraph. The label is back on its own line before the block.\n\n---------\n\nCo-authored-by: Ben Hamlin <hamlinb@galois.com>\nCo-authored-by: Alberto Centelles <centelles.alberto@gmail.com>\nCo-authored-by: Justin Thaler <39494992+GUJustin@users.noreply.github.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-17T19:14:12-08:00",
+          "tree_id": "0229e76e7ec8f7d5b73de5cd74d5ca395703188a",
+          "url": "https://github.com/a16z/jolt/commit/3871f62259f16475a1a5b45f3fae3acede3d3d73"
+        },
+        "date": 1797567741785,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "advice-demo-time",
+            "value": 3.2493,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "advice-demo-mem",
+            "value": 889220,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "alloc-time",
+            "value": 1.21,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "alloc-mem",
+            "value": 464124,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-mem",
+            "value": 463728,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-mem",
+            "value": 463864,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-time",
+            "value": 0.6565,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-mem",
+            "value": 463980,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-mem",
+            "value": 889024,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-time",
+            "value": 1.4613,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-mem",
+            "value": 464016,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-time",
+            "value": 3.8894,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-mem",
+            "value": 463876,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-time",
+            "value": 4.4785,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-mem",
+            "value": 133892,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "modinv-time",
+            "value": 1.5892,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "modinv-mem",
+            "value": 888944,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-time",
+            "value": 0.5141,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-mem",
+            "value": 463856,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-time",
+            "value": 0.3753,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-mem",
+            "value": 463788,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-time",
+            "value": 20.886,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-mem",
+            "value": 463672,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "random-time",
+            "value": 4.4407,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "random-mem",
+            "value": 464012,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-time",
+            "value": 29.1099,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-mem",
+            "value": 744204,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-time",
+            "value": 14.8063,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-mem",
+            "value": 617500,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-time",
+            "value": 58.8335,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-mem",
+            "value": 629336,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-time",
+            "value": 1.4936,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-mem",
+            "value": 463944,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-time",
+            "value": 1.7237,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-mem",
+            "value": 463844,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-time",
+            "value": 15.5088,
             "unit": "s",
             "extra": ""
           },
