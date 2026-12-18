@@ -5,7 +5,7 @@ use std::sync::Arc;
 #[cfg(feature = "field-inline")]
 use jolt_claims::protocols::field_inline::geometry::bytecode::FieldBytecodeLeg;
 use jolt_claims::protocols::jolt::geometry::bytecode::READ_RAF_CYCLE_STAGES;
-use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Module, Violation};
+use jolt_cuda::{AbiType, Context, CudaError, DeviceBuffer, Grid, Lane, Module, Stream, Violation};
 use jolt_field::{One, Zero};
 use jolt_kernels::__device::{BytecodeAddressInput, BytecodeAddressScanner};
 use jolt_kernels::{KernelError, ProofSession, ProverInputs, SumcheckKernelError};
@@ -93,10 +93,6 @@ impl Shape {
     fn cells(self) -> usize {
         (self.stages + 1) * self.words
     }
-
-    fn partials(self) -> usize {
-        2 * (self.cells() / 2).div_ceil(THREADS as usize)
-    }
 }
 
 impl DeviceKernel<Relation> for BytecodeAddress {
@@ -129,12 +125,16 @@ impl DeviceKernel<Relation> for BytecodeAddress {
             return Err(Decline::BelowMinimumSize);
         }
         let shape = Shape::new(words, STAGES, cx.rows.cycles(), cx.workers);
-        if shape.height == 0 || local > u32::MAX as usize || shape.slots() > u32::MAX as usize {
+        if shape.height == 0
+            || local > u32::MAX as usize
+            || shape.slots() > u32::MAX as usize
+            || !ProductTables::fits(words, STAGES + 1)
+        {
             return Err(Decline::UnsupportedShape("bytecode address grid"));
         }
         let scatter = (shape.columns() + shape.factors()) * size_of::<Device>()
             + shape.slots() * size_of::<u64>();
-        let rounds = (shape.cells() + shape.partials() + STAGES + 1) * size_of::<Device>();
+        let rounds = ProductTables::scratch(shape.cells(), STAGES + 1) * size_of::<Device>();
         let scratch = 2 * shape.cells() * size_of::<Device>() + scatter.max(rounds);
         let physical = cx.rows.physical_cycles();
         cx.trace_with(|worker| {
@@ -270,7 +270,7 @@ impl BytecodeAddressScanner<Scalar> for CudaBytecodeAddress {
     }
 }
 
-struct Tables {
+pub(super) struct ProductTables {
     src: Buffer,
     dst: Buffer,
     partials: Buffer,
@@ -280,15 +280,117 @@ struct Tables {
     started: bool,
 }
 
+impl ProductTables {
+    fn partials(cells: usize) -> usize {
+        2 * (cells / 2).div_ceil(THREADS as usize)
+    }
+
+    pub(super) fn scratch(cells: usize, terms: usize) -> usize {
+        cells + Self::partials(cells) + terms.max(2)
+    }
+
+    /// Whether `new` accepts `terms` column pairs of `words` rows. The
+    /// launches index the `2 * words * terms` source fields with u32 offsets.
+    pub(super) fn fits(words: usize, terms: usize) -> bool {
+        words >= 2
+            && words.is_power_of_two()
+            && (1..=STAGES + 1).contains(&terms)
+            && words
+                .checked_mul(2 * terms)
+                .is_some_and(|fields| fields <= u32::MAX as usize)
+    }
+
+    pub(super) fn new(
+        stream: Stream<'_>,
+        src: Buffer,
+        words: usize,
+        terms: usize,
+    ) -> Result<Self, CudaError> {
+        if !Self::fits(words, terms) || src.len() != 2 * words * terms {
+            return Err(invalid());
+        }
+        let cells = words * terms;
+        Ok(Self {
+            src,
+            dst: Buffer::alloc(stream, cells)?,
+            partials: Buffer::alloc(stream, Self::partials(cells))?,
+            out: Buffer::alloc(stream, terms.max(2))?,
+            terms,
+            pairs: words / 2,
+            started: false,
+        })
+    }
+
+    #[expect(unsafe_code, reason = "typed launch on checked product tables")]
+    pub(super) fn sample(
+        &mut self,
+        kernels: &BytecodeKernels<Scalar>,
+        stream: Stream<'_>,
+        pairs: usize,
+        bind: Option<Scalar>,
+    ) -> Result<Vec<Scalar>, CudaError> {
+        if self.started != bind.is_some() || pairs == 0 || pairs != self.pairs {
+            return Err(invalid());
+        }
+        let blocks = dimension(pairs * self.terms)?.div_ceil(THREADS);
+        // SAFETY: the sample launch reads 4 * pairs * terms fields of `src`,
+        // or 8 * pairs * terms when it folds them into the first
+        // 4 * pairs * terms of `dst`, and writes two partials per block.
+        // `new` sized `src` for the first call, `dst` for the first fold and
+        // `partials` for the first call's blocks, and `fits` kept every
+        // offset below 2^32. `pairs == self.pairs` keeps each later call
+        // inside the table the previous call left in `src`. The two-block
+        // reduce writes `out[0]` and `out[1]`, so `new` allocates two
+        // outputs even for one term.
+        unsafe {
+            kernels.bytecode_sample.launch(
+                stream,
+                Grid::new(blocks, THREADS),
+                &self.src,
+                dimension(pairs)?,
+                dimension(self.terms)?,
+                u32::from(bind.is_some()),
+                bind.unwrap_or_default(),
+                &mut self.dst,
+                &mut self.partials,
+            )?;
+            kernels.bytecode_reduce.launch(
+                stream,
+                Grid::new(2, THREADS),
+                &self.partials,
+                blocks,
+                &mut self.out,
+            )?;
+        }
+        if bind.is_some() {
+            std::mem::swap(&mut self.src, &mut self.dst);
+        }
+        self.started = true;
+        self.pairs /= 2;
+        download(stream, &self.out, 2)
+    }
+
+    pub(super) fn columns(
+        &self,
+        stream: Stream<'_>,
+        pairs: usize,
+    ) -> Result<Vec<Scalar>, CudaError> {
+        if !self.started || pairs != (2 * self.pairs).max(1) {
+            return Err(invalid());
+        }
+        download(stream, &self.src, 4 * pairs * self.terms)
+    }
+}
+
 pub(crate) struct BytecodeWorker {
     pub(super) kernels: BytecodeKernels<Scalar>,
+    tables: HashMap<u64, ProductTables>,
     pub(super) cycles: HashMap<u64, CycleTables>,
-    tables: HashMap<u64, Tables>,
 }
 
 fn invalid() -> CudaError {
     CudaError::Contract {
-        operation: "bytecode address tables",
+        operation: "address product tables",
         violation: Violation::MissingAllocation,
     }
 }
@@ -406,52 +508,13 @@ impl BytecodeWorker {
                         )?;
                     }
                 }
-                let state = Tables {
-                    src,
-                    dst: Buffer::alloc(stream, cells)?,
-                    partials: Buffer::alloc(stream, shape.partials())?,
-                    out: Buffer::alloc(stream, terms)?,
-                    terms,
-                    pairs: words / 2,
-                    started: false,
-                };
+                let state = ProductTables::new(stream, src, words, terms)?;
                 let _ = self.tables.insert(id, state);
                 Ok(Vec::new())
             }
             AddressRequest::Sample { pairs, bind } => {
                 let tables = self.tables.get_mut(&id).ok_or_else(invalid)?;
-                if tables.started != bind.is_some() || pairs == 0 || pairs != tables.pairs {
-                    return Err(invalid());
-                }
-                let blocks = dimension(pairs * tables.terms)?.div_ceil(THREADS);
-                // SAFETY: the first call reads two rows per pair. Later
-                // calls halve the current table into the alternate buffer.
-                unsafe {
-                    self.kernels.bytecode_sample.launch(
-                        stream,
-                        Grid::new(blocks, THREADS),
-                        &tables.src,
-                        dimension(pairs)?,
-                        dimension(tables.terms)?,
-                        u32::from(bind.is_some()),
-                        bind.unwrap_or_default(),
-                        &mut tables.dst,
-                        &mut tables.partials,
-                    )?;
-                    self.kernels.bytecode_reduce.launch(
-                        stream,
-                        Grid::new(2, THREADS),
-                        &tables.partials,
-                        blocks,
-                        &mut tables.out,
-                    )?;
-                }
-                if bind.is_some() {
-                    std::mem::swap(&mut tables.src, &mut tables.dst);
-                }
-                tables.started = true;
-                tables.pairs /= 2;
-                download(stream, &tables.out, 2)
+                tables.sample(&self.kernels, stream, pairs, bind)
             }
             AddressRequest::Finish(bind) => {
                 let mut tables = self.tables.remove(&id).ok_or_else(invalid)?;

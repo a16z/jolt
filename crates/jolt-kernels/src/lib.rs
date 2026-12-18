@@ -101,7 +101,7 @@ pub mod __device {
         ReadRafCycle, ReadRafPhase, ReadRafScanner, ReadRafStep, READ_RAF_CHUNK,
     };
     pub use crate::optimized::lazy_ra::LazyBind;
-    pub use crate::optimized::precommitted_reduction::InitialValue;
+    pub use crate::optimized::precommitted_reduction::{InitialValue, PrecommittedCycle};
     pub use crate::optimized::prefix_product::SpartanRound;
     pub use crate::optimized::ra_scanner::{RaScanner, RaStep};
     pub use crate::optimized::ram_output_check::{RamOutputColumns, RamOutputScanner};
@@ -130,4 +130,5 @@ pub mod __device {
         CpuShiftScanner, OptimizedSpartanShift, ShiftScanner,
     };
     pub use crate::optimized::value_scan::{ValueScanner, ValueStep};
+    pub use crate::precommitted_reduction::device::{PrecommittedScanner, PrecommittedStep};
 }

@@ -24,6 +24,7 @@ use crate::input::{InputRequest, InputWorker};
 use crate::lookup::LookupWorker;
 use crate::one_hot::Kernels as OneHot;
 use crate::output::{OutputRequest, OutputWorker};
+use crate::precommitted::{PrecommittedRequest, PrecommittedWorker};
 use crate::ra::{VirtualRequest, VirtualRows, VirtualWorker};
 use crate::raf::RafRequest;
 use crate::ram::RamFinal;
@@ -74,6 +75,7 @@ impl ServiceFactory for Factory {
             #[cfg(not(feature = "field-inline"))]
             spartan: SpartanWorker::load(context)?,
             initial: InitialKernels::load(context)?,
+            precommitted: PrecommittedWorker::default(),
             input: InputWorker::load(context)?,
             bytecode: BytecodeWorker::load(context)?,
             hot: HotWorker::default(),
@@ -101,6 +103,7 @@ struct Worker {
     #[cfg(not(feature = "field-inline"))]
     spartan: SpartanWorker,
     initial: InitialKernels<Scalar>,
+    precommitted: PrecommittedWorker,
     input: InputWorker,
     bytecode: BytecodeWorker,
     hot: HotWorker,
@@ -145,6 +148,7 @@ enum Request {
     Idle,
     Raf(RafRequest),
     Initial(InitialRequest),
+    Precommitted(PrecommittedRequest),
     Value(ValRequest),
     Inc(IncRequest),
     RamRa(RaRequest),
@@ -180,6 +184,10 @@ impl GangService for Worker {
                     .scan(context, Self::rows(&self.traces, id)?, reduction, scan)?
             }
             Request::Initial(request) => self.initial.evaluate(context, request)?,
+            Request::Precommitted(request) => {
+                self.precommitted
+                    .handle(context, id, &self.bytecode.kernels, request)?
+            }
             Request::Output(request) => self.output.scan(context, id, &self.final_ram, request)?,
             Request::Raf(scan) => self
                 .raf
@@ -309,6 +317,7 @@ impl GangService for Worker {
                 self.spartan.release(id);
                 self.input.release(id);
                 self.bytecode.release(id);
+                self.precommitted.release(id);
                 self.read_raf.release(id);
                 self.virtualization.release(id);
                 self.lookup.release(id);
@@ -620,6 +629,10 @@ impl ResidentTrace {
         requests: impl Iterator<Item = InitialRequest>,
     ) -> Result<Vec<Vec<Scalar>>, CudaError> {
         self.wave(requests.map(Request::Initial))
+    }
+
+    pub fn precommitted(&self, request: PrecommittedRequest) -> Result<Vec<Scalar>, CudaError> {
+        self.first(Request::Precommitted(request))
     }
 
     pub fn output(&self, request: OutputRequest) -> Result<Vec<Scalar>, CudaError> {

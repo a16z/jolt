@@ -34,6 +34,8 @@
 //! expected-output algebra encodes; reproduce it exactly, do not "fix" it to
 //! the unpadded true polynomial.
 
+pub(crate) mod device;
+
 use std::marker::PhantomData;
 
 use jolt_claims::protocols::jolt::relations::claim_reductions::bytecode::BytecodeReductionIntermediateClaims;
@@ -132,6 +134,10 @@ impl<F: JoltField> PrecommittedTables<F> {
         };
         #[cfg(not(feature = "parallel"))]
         let [eval_0, eval_2] = (0..half).fold([F::zero(); 2], |acc, j| accumulate(acc, term(j)));
+        self.interpolate([eval_0, eval_2], previous_claim)
+    }
+
+    fn interpolate(&self, [eval_0, eval_2]: [F; 2], previous_claim: F) -> UnivariatePoly<F> {
         let eval_1 = previous_claim * self.scale_inv - eval_0;
         let c2 = (eval_0 - eval_1 - eval_1 + eval_2) * self.two_inv;
         let c1 = eval_1 - eval_0 - c2;
