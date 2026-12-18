@@ -69,9 +69,8 @@ impl RoundProgress {
 
 /// [`RoundProgress`] plus the driver's round order: round 0 comes without a
 /// bind and each later round binds the round before it. A round counts once
-/// its message is recorded, so a failed unbound round 0, such as the
-/// input-claim probe in `parity` on a nonzero claim, leaves the order
-/// unchanged.
+/// its message is recorded, so an unbound round 0 whose message fails leaves
+/// the order unchanged.
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 pub(crate) struct RoundOrder {
     progress: RoundProgress,
