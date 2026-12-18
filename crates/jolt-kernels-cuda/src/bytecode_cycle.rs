@@ -140,6 +140,7 @@ pub(crate) enum CycleRequest {
     Step {
         pairs: usize,
         bind: Option<Scalar>,
+        gather: bool,
     },
 }
 
@@ -183,9 +184,14 @@ impl BytecodeCycleScanner<Scalar> for CudaBytecodeCycle {
     ) -> Result<BytecodeCycleStep<Scalar>, SumcheckKernelError<Scalar>> {
         let workers = self.trace.workers();
         let pairs = pairs / workers;
-        let requests = (0..workers).map(|_| CycleRequest::Step { pairs, bind });
+        let gather = pairs == GATHER_PAIRS;
+        let requests = (0..workers).map(|_| CycleRequest::Step {
+            pairs,
+            bind,
+            gather,
+        });
         let shards = self.trace.bytecode_cycle(requests).map_err(round_error)?;
-        if pairs == GATHER_PAIRS {
+        if gather {
             one_hot::columns(shards, self.layout.shape().bytecode + EXTRA)
                 .map(BytecodeCycleStep::Columns)
         } else {
@@ -346,11 +352,14 @@ impl BytecodeWorker {
                 let _ = self.cycles.insert(id, state);
                 Ok(Vec::new())
             }
-            CycleRequest::Step { pairs, bind } => {
+            CycleRequest::Step {
+                pairs,
+                bind,
+                gather,
+            } => {
                 let state = self.cycles.get_mut(&id).ok_or_else(invalid)?;
                 let ra = &mut state.selectors;
                 let step = ra.step(kernels, stream, pairs, bind)?;
-                let gather = pairs == GATHER_PAIRS;
                 let blocks = dimension(pairs)?.div_ceil(THREADS);
                 let degree = dimension(state.out.len())?;
                 let len = 2 * pairs;
