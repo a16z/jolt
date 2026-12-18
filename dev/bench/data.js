@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797563533599,
+  "lastUpdate": 1797564086116,
   "repoUrl": "https://github.com/a16z/jolt",
   "entries": {
     "Benchmarks": [
@@ -286858,6 +286858,270 @@ window.BENCHMARK_DATA = {
           {
             "name": "stdlib-mem",
             "value": 888364,
+            "unit": "KB",
+            "extra": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "8365992+moodlezoup@users.noreply.github.com",
+            "name": "Michael Zhu",
+            "username": "moodlezoup"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "da5304d10c92edabf9a83f40b54feafa509733cc",
+          "message": "feat(cuda): reduce instruction claims over the resident trace (#2607)\n\n* feat(cuda): scan instruction claims on the resident trace\n\nShare the prefix and suffix rounds with registers and fold all five instruction operands directly from the device rows. Check every instruction tag against the reference kernel and require both scanners in Strict proofs.\n\n* Account for each enclosed upload separately in stage timings\n\nPR #1618 can upload more than once in a single stage with two workers. Subtract only the duration of the current event from its enclosing member and stage.\n\n* Time output claims on the pinned CUDA campaign baseline\n\n* docs(cuda): name where the prefix tile invariant is enforced\n\nThe q_partials comment moved from registers.rs to prefix.rs and lost the\ntwo checks that make the Q tiles divide each worker's high indices:\nDeviceGang::validate_size admits only power-of-two gangs, and\nPlanContext::prefix declines a height below the gang size. Without the\nsecond check a worker could own zero high indices, so the comment names\nboth again.\n\n* docs(cuda): name the shared claim-reduction scanner seam\n\nThis PR replaced RegistersScanner with ClaimReductionScanner<F, N> and moved\nthe shared prefix-suffix rounds into optimized::claim_reduction, but the\nCUDA scaffolding spec still used the removed trait as its example seam and\nplaced the registers rounds in optimized::registers_claim_reduction. The\nspec now names the generic trait, its module and the registers\ninstantiation. B1's delivered-contents list keeps the old name as history.\n\nThe instruction module doc described only the eager combined-table kernel.\nIt now says that with_scanner binds the five columns through the\nprefix-suffix kernel instead.\n\n* ci(cuda): run the CUDA lanes when jolt-lookup-tables changes\n\noperands.cuh now restates each instruction's LookupQuery operands and\noutput from jolt-lookup-tables, and the all-tags GPU test is the only check\nthat the two agree. The cuda-paths filter did not list that crate, so a\nchange to its lookup semantics ran neither the toolkit job nor the T4 job\non the pull request or on the push to main.\n\n* docs(cuda): list jolt-lookup-tables in the CUDA path filter description\n\nThe cuda-paths filter now matches jolt-lookup-tables, which is not a\ndirect dependency of either CUDA crate or their tests, so the testing-gates\npage no longer described every path the filter covers. Name the crate and\nwhy it is there: the device decoder restates its lookup operands and\noutputs.\n\n* docs(cuda): record the device-only instruction claim-reduction seam\n\nSpec invariants 4 and 14(a), the component table, the scanner-seam section\nand the CUDA book page said that a CPU scanner serves every scanner seam and\nthat CPU and CUDA share the optimized rounds. For the instruction claim\nreduction neither holds: only CudaInstructionScanner implements\nClaimReductionScanner<F, 5>, so ClaimReductionKernel<F, S, 5> runs only on\nthe CUDA path, while CPU proofs and declines keep the eager combined-table\nkernel.\n\nName that seam as device-only in each place, state that the port left the\neager CPU kernel unchanged without a CPU comparison, and name the coverage\nthat remains: no host test builds the five-column kernel, and the T4 lane's\nall-tags GPU test and Strict e2e arms check it against the reference tier.\n\n* test(cuda): run the kernel GPU tests and Strict proofs in field-inline builds\n\nField-inline builds install the CUDA instruction and registers slots, and\nthe device operand decoder has an arm for each field-inline instruction,\nbut no GPU run enabled field-inline. Add it to the report's kernel overlay\nmodes, so the all-tags instruction test covers the field-inline kinds, and\nto the end-to-end script, which proves the field_ops guest with Strict\nCUDA and compares its proof bytes with the optimized CPU backend.\n\n* fix(jolt-kernels): build the field register kernel without the parallel feature\n\n`pair_aligned_bounds` and `PARALLEL_THRESHOLD` are used only under\n`cfg(feature = \"parallel\")`, so a field-inline build of jolt-kernels\nwithout its default `parallel` feature fails under `-D warnings`.\njolt-kernels-cuda builds jolt-kernels that way, and its field-inline\nGPU tests now run on the T4. Gate both items with their users.\n\n* docs(cuda): reflow the testing-gates path-filter paragraph\n\n---------\n\nCo-authored-by: Ben Hamlin <hamlinb@galois.com>\nCo-authored-by: Alberto Centelles <centelles.alberto@gmail.com>\nCo-authored-by: Justin Thaler <39494992+GUJustin@users.noreply.github.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-17T18:03:34-08:00",
+          "tree_id": "cfba70d2f5620721c3ece1cb7028983b8b8dddcd",
+          "url": "https://github.com/a16z/jolt/commit/da5304d10c92edabf9a83f40b54feafa509733cc"
+        },
+        "date": 1797564074158,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "advice-demo-time",
+            "value": 3.8289,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "advice-demo-mem",
+            "value": 887852,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "alloc-time",
+            "value": 1.4498,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "alloc-mem",
+            "value": 464880,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "backtrace-mem",
+            "value": 464268,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "btreemap-mem",
+            "value": 463688,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-time",
+            "value": 0.7924,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "fibonacci-mem",
+            "value": 464012,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-time",
+            "value": 0,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "large-alloc-mem",
+            "value": 889300,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-time",
+            "value": 1.7948,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "memory-ops-mem",
+            "value": 464324,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-time",
+            "value": 5.2367,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-mem",
+            "value": 463984,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-time",
+            "value": 4.8394,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "merkle-tree-save-mem",
+            "value": 130736,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "modinv-time",
+            "value": 1.9696,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "modinv-mem",
+            "value": 888824,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-time",
+            "value": 0.6114,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "muldiv-mem",
+            "value": 464076,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-time",
+            "value": 0.4521,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "multi-function-mem",
+            "value": 464112,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-time",
+            "value": 25.7198,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "p256-ecdsa-verify-mem",
+            "value": 464088,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "random-time",
+            "value": 5.6234,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "random-mem",
+            "value": 463876,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-time",
+            "value": 35.872,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "recover-ecdsa-mem",
+            "value": 745928,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-time",
+            "value": 17.8179,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "secp256k1-ecdsa-verify-mem",
+            "value": 607644,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-time",
+            "value": 72.1283,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-chain-mem",
+            "value": 629424,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-time",
+            "value": 1.8297,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha2-ex-mem",
+            "value": 463448,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-time",
+            "value": 2.1114,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "sha3-ex-mem",
+            "value": 464212,
+            "unit": "KB",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-time",
+            "value": 17.2554,
+            "unit": "s",
+            "extra": ""
+          },
+          {
+            "name": "stdlib-mem",
+            "value": 888132,
             "unit": "KB",
             "extra": ""
           }
