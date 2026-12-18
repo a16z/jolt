@@ -710,10 +710,10 @@ impl Address {
             // The last RAF lane tests the upper suffix for all ones. For
             // waiting rows this first holds when that suffix is empty.
             if CANONICAL_INSTRUCTION_ADDRESS {
-                let [_, _, _, identity, _, top, ..] = waiting else {
+                let [_, _, _, shift_full, _, upper_all_ones, ..] = waiting else {
                     return Err(invalid());
                 };
-                for (v, &mass) in top.iter_mut().zip(identity.iter()).skip(7) {
+                for (v, &mass) in upper_all_ones.iter_mut().zip(shift_full.iter()).skip(7) {
                     *v = mass;
                 }
             }
