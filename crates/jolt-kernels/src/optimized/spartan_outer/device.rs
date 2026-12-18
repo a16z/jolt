@@ -17,7 +17,9 @@ pub trait OuterScanner<F: JoltField>: Send + MaybeAllocative + 'static {
     /// Values of t1 at the extended nodes, ordered by increasing coordinate.
     fn uniskip(&self, cycle: &[F], stream: F) -> Result<[F; EXTENDED_NODE_COUNT], KernelError<F>>;
 
-    /// Each coefficient is [A0, B0, A1, B1], constant wire first.
+    /// Each coefficient is [A0, B0, A1, B1], constant wire first. The host
+    /// binds `eq` once per round afterwards, so a scanner may plan every
+    /// round's split-eq tables from it.
     fn materialize(
         &self,
         coefficients: &[[F; 4]],
@@ -25,7 +27,8 @@ pub trait OuterScanner<F: JoltField>: Send + MaybeAllocative + 'static {
     ) -> Result<(), KernelError<F>>;
 
     /// Bind the preceding challenge if present, then reduce over pairs
-    /// weighted by the tensor product of outer and inner.
+    /// weighted by `eq` from materialize, bound by every challenge so far.
+    /// `pairs` is its current `e_in * e_out` count.
     fn round(
         &self,
         bind: Option<F>,
