@@ -232,12 +232,13 @@ than the shard length. Admission compares each plan with the device's
 free memory plus the unused bytes its stream-ordered pool retains,
 counted once per physical device.
 
-Derived columns that a later stage reads stay on the device too: RAM
-read/write's packed addresses until the one-hot columns adopt them, the
-register destination bytes until stage 5 takes them, and the one-hot
-columns and lookup indices until the proof ends. A column whose consumer
-declines, or runs on the host without taking it, also stays until the
-proof ends, and later slots admit against the memory it holds.
+Derived columns that a later stage reads stay on the device too: the
+packed RAM addresses, built by RAM read/write or else by the stage 5 RAM
+RA reduction, until the one-hot columns adopt them, the register
+destination bytes until stage 5 takes them, and the one-hot columns and
+lookup indices until the proof ends. A column whose consumer declines,
+or runs on the host without taking it, also stays until the proof ends,
+and later slots admit against the memory it holds.
 
 ## Build and run
 
