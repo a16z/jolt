@@ -402,7 +402,7 @@ A `Decline` is a typed enum: `BelowMinimumSize`, `Capacity { needed, free }`, `U
 - `RamAddressKernel` schedules RAM output and RAF address rounds when cycle rounds remain after the first phase. It forwards the wrapped kernel’s implementation name so provenance distinguishes CPU and device execution under either schedule.
 - A record is written only when a member runs. An optional member whose instance is absent, such as an advice phase in a proof without advice, records nothing.
 - The factory is not recorded, so two factories that build the same kernel type share an entry. Most eager and streaming pairs do: the eager and streaming RAM RA virtualization factories both build a `RamRaVirtualizationKernel`. So do some reference and optimized pairs: both tiers' advice claim-reduction factories build a `CycleReductionKernel`. The summary's `run.backend` and `run.streaming_families` tell such runs apart. The span label identifies the slot, since the registry has one `PrepareKernel` slot per relation.
-- The uni-skip, commit, RAM-initial-opening, joint-opening and round-scheduler slots gain a record in the PR that gives them their first device implementation.
+- The uni-skip fronts record on their `prepare` spans and the RAM-initial-opening evaluator on `RamInitialOpeningEvaluation::evaluate`. The commit, joint-opening and round-scheduler slots gain a record in the PR that gives them their first device implementation.
 - B1 adds a device slot's fields: on the same span a `DeviceSlot` records `gang_size`, then `plan_bytes` once it has a plan and its `Decline` when it declines. The summary's record gains `gang_size`, `plan_bytes` and `declined`, and `kernels` holds one entry per distinct record instead of per pair.
 
 **Configuration.**
