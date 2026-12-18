@@ -21,6 +21,7 @@ mod prefix;
 mod product;
 mod raf;
 mod ram;
+mod ram_ra;
 mod ram_rw;
 mod ram_val;
 mod reg_rw;
@@ -58,6 +59,7 @@ use output::Output;
 #[cfg(not(feature = "field-inline"))]
 use product::CudaProduct;
 use raf::Raf;
+use ram_ra::RamRa;
 use ram_rw::RamRw;
 use ram_val::RamVal;
 use reg_rw::RegRw;
@@ -146,6 +148,7 @@ impl CudaBackend {
         &self,
         mut backend: JoltBackend<Scalar, PCS>,
     ) -> JoltBackend<Scalar, PCS> {
+        backend.ram_ra_claim_reduction = self.slot(RamRa, backend.ram_ra_claim_reduction);
         backend.ram_val_check = self.slot(RamVal, backend.ram_val_check);
         backend.registers_read_write = self.slot(RegRw, backend.registers_read_write);
         backend.ram_read_write = self.slot(RamRw, backend.ram_read_write);

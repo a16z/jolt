@@ -5,15 +5,15 @@ selection. It accelerates stage 1 Spartan outer and stage 2 Spartan product on
 the ordinary RV64 profile. Both profiles accelerate instruction claim
 reduction, RAM read/write, RAM output check and RAM RAF evaluation in
 stage 2, Spartan shift, registers claim reduction and instruction input
-in stage 3, and the initial RAM advice evaluation, register read/write and
-RAM value checking in stage 4. Dory uses BN254 Fr and Akita uses Fp128.
-PCS commitments and openings run on the host.
+in stage 3, the initial RAM advice evaluation, register read/write and RAM
+value checking in stage 4, and RAM RA claim reduction in stage 5. Dory uses
+BN254 Fr and Akita uses Fp128. PCS commitments and openings run on the host.
 
-Each claim reduction runs two scans over the same resident trace, and the
-optimized host kernel owns its rounds, output claims and derived-table
-checks. For instruction, that host kernel is the prefix–suffix kernel that
-registers also uses, while CPU instruction proofs run an eager
-combined-table kernel.
+The instruction and registers claim reductions each run two scans over the
+same resident trace, and the optimized host kernel owns their rounds, output
+claims and derived-table checks. For instruction, that host kernel is the
+prefix–suffix kernel that registers also uses, while CPU instruction proofs
+run an eager combined-table kernel.
 
 Each Spartan family admits its uni-skip front and remainder together. The
 scanner evaluates the extension nodes, builds the two factor columns, and
@@ -67,6 +67,14 @@ address rounds. The mask pass also validates register indices and collects
 the live register set. Workers pack these columns in warp multiples and
 bind in place, doubling the distance between surviving rows. The eager
 stage 5 host kernel requests destination bytes only when it needs them.
+
+Stage 5 reduces the RAM read-address claims from RAF evaluation, read/write
+and value checking. RAM read/write retains a packed address per physical
+row on each worker. The reduction computes all three prefix tables from
+these addresses, then folds them against the prefix challenges. When RAM
+read/write ran on the host, the reduction builds the same map from the
+resident rows in the prefix scan.
+The optimized host kernel runs both sets of rounds and checks the openings.
 
 Eight scanner seams are device-only. The optimized CPU kernels of the
 instruction reduction, Spartan outer, Spartan product, RAM read/write

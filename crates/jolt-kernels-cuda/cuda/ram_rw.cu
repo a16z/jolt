@@ -22,7 +22,8 @@ __device__ bool protected_word(unsigned word, const uint64_t *intervals, unsigne
 
 template<class F>
 __device__ void trace(const uint8_t *bytes, uint64_t live, uint64_t lowest, unsigned words,
-                      unsigned cycles, RamCell *keys, F *values, F *inc, unsigned *counts) {
+                      unsigned cycles, RamCell *keys, F *values, F *inc, unsigned *counts,
+                      uint32_t *mapped) {
     const unsigned i = thread();
     if (i >= cycles) return;
     if (i >= live) {
@@ -31,6 +32,7 @@ __device__ void trace(const uint8_t *bytes, uint64_t live, uint64_t lowest, unsi
     }
     const auto &row = reinterpret_cast<const jolt::TraceRow *>(bytes)[i];
     const auto address = jolt::ram_word(row, lowest, words);
+    mapped[i] = address.packed();
     const uint64_t before = row.ram_read_value(), after = row.ram_write_value();
     // Even a store outside the remapped image contributes to RamInc.
     inc[i] = row.store() ? F::from_u64(after) - F::from_u64(before) : F{};
@@ -200,8 +202,9 @@ extern "C" __global__ void rw_clear__##suffix(unsigned n, unsigned *dst) {      
 }                                                                                        \
 extern "C" __global__ void rw_trace__##suffix(                                           \
     const uint8_t *rows, uint64_t live, uint64_t lowest, unsigned words,                \
-    unsigned cycles, RamCell *keys, F *values, F *inc, unsigned *counts) {              \
-    trace(rows, live, lowest, words, cycles, keys, values, inc, counts);                 \
+    unsigned cycles, RamCell *keys, F *values, F *inc, unsigned *counts,                \
+    uint32_t *mapped) {                                                                 \
+    trace(rows, live, lowest, words, cycles, keys, values, inc, counts, mapped);         \
 }                                                                                        \
 extern "C" __global__ void rw_index__##suffix(                                           \
     unsigned n, const RamCell *keys, unsigned *links) {                                  \

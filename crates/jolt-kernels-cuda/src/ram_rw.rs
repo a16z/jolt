@@ -82,7 +82,7 @@ impl DeviceKernel<Relation> for RamRw {
             };
             sparse
                 + (cycles + address + fold + product) * field
-                + 2 * size_of::<u32>()
+                + (live + 2) * size_of::<u32>()
                 + 2 * ranges * size_of::<u64>()
         })
     }

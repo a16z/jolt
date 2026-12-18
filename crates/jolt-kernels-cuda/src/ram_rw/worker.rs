@@ -20,6 +20,15 @@ type Kernels = RamRwKernels<Scalar>;
 pub(crate) struct RamWorker {
     kernels: Kernels,
     states: HashMap<u64, Phase>,
+    // Retain the physical map across the shard gather and dense address
+    // rounds for stage 5. Only the initial trace launch writes it.
+    mapped: HashMap<u64, Mapped>,
+}
+
+struct Mapped {
+    lowest: u64,
+    words: usize,
+    entries: DeviceBuffer<u32>,
 }
 
 enum Phase {
@@ -82,11 +91,38 @@ impl RamWorker {
         Ok(Self {
             kernels,
             states: HashMap::new(),
+            mapped: HashMap::new(),
         })
     }
 
     pub(crate) fn release(&mut self, id: u64) {
         let _ = self.states.remove(&id);
+        let _ = self.mapped.remove(&id);
+    }
+
+    pub(crate) fn take_mapped(
+        &mut self,
+        id: u64,
+        lowest: u64,
+        words: usize,
+        live: usize,
+    ) -> Result<Option<DeviceBuffer<u32>>, CudaError> {
+        let Some(map) = self.mapped.remove(&id) else {
+            return Ok(None);
+        };
+        if map.lowest != lowest {
+            return Err(CudaError::Contract {
+                operation: "RAM map for requested base address",
+                violation: Violation::MissingAllocation,
+            });
+        }
+        if map.words != words {
+            return Err(size_error(map.words, words));
+        }
+        if map.entries.len() != live {
+            return Err(size_error(map.entries.len(), live));
+        }
+        Ok(Some(map.entries))
     }
 
     pub(crate) fn handle(
@@ -104,11 +140,15 @@ impl RamWorker {
                 plan,
                 source,
             } => {
-                let Some((sparse, image)) =
+                let Some((sparse, loaded)) =
                     Sparse::new(&self.kernels, stream, rows, params, plan, source)?
                 else {
                     return Ok(Reply::InvalidRamAddress);
                 };
+                let image = loaded.and_then(|(map, image)| {
+                    let _ = self.mapped.insert(id, map);
+                    image
+                });
                 if let Some(values) = &image {
                     final_ram.upload(context, id, values)?;
                 }
@@ -142,7 +182,7 @@ impl RamWorker {
                 };
                 let result = dense.sample(&self.kernels, stream, bind)?;
                 if dense.len == 1 {
-                    self.release(id);
+                    let _ = self.states.remove(&id);
                 }
                 Ok(Reply::Scalars(result))
             }
@@ -251,7 +291,7 @@ impl Kernels {
     }
 }
 
-type Loaded = (Sparse, Option<Vec<Scalar>>);
+type Loaded = (Sparse, Option<(Mapped, Option<Vec<Scalar>>)>);
 
 impl Sparse {
     #[expect(unsafe_code, reason = "typed scan of resident rows")]
@@ -266,17 +306,22 @@ impl Sparse {
         let mut counts = DeviceBuffer::alloc(stream, 2)?;
         let mut intervals = DeviceBuffer::alloc(stream, params.intervals.len())?;
         intervals.copy_in(stream, 0, &params.intervals)?;
-        let (cells, count, image) = match source {
+        let (cells, count, loaded) = match source {
             Source::Trace {
                 lowest,
                 cycles,
                 image,
             } => {
                 let live = trace.len() / size_of::<JoltTraceRow>();
+                if live > cycles {
+                    return Err(size_error(live, cycles));
+                }
                 let mut cells = Cells::new(stream, live, cycles)?;
+                let mut entries = DeviceBuffer::alloc(stream, live)?;
                 kernels.clear(stream, &mut counts, 2)?;
-                // SAFETY: each live row emits at most one cell. Padded lanes
-                // only write their own increment.
+                // SAFETY: each live row writes its map entry and emits at
+                // most one cell. Padding only writes its own increment.
+                // Admission caps the RAM domain at 30 bits.
                 unsafe {
                     kernels.rw_trace.launch(
                         stream,
@@ -290,12 +335,18 @@ impl Sparse {
                         &mut cells.values,
                         &mut cells.inc,
                         &mut counts,
+                        &mut entries,
                     )?;
                 }
                 let Some(count) = Self::read_count(stream, &counts, live)? else {
                     return Ok(None);
                 };
-                (cells, count, image)
+                let map = Mapped {
+                    lowest,
+                    words: params.words,
+                    entries,
+                };
+                (cells, count, Some((map, image)))
             }
             Source::Shards(shards) => {
                 let (cells, count) = Cells::join(stream, shards, params.words)?;
@@ -316,7 +367,7 @@ impl Sparse {
                 gamma: params.gamma,
                 scratch: RoundScratch::with_entries(stream, plan, rows / 2, count)?,
             },
-            image,
+            loaded,
         )))
     }
 

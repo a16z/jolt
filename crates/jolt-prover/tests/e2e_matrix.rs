@@ -683,6 +683,13 @@ mod matrix {
                     "jolt_kernels::optimized::ram_val_check::device::ScannedRamVal<{}, jolt_kernels_cuda::ram_val::CudaRamValScanner>",
                     type_name::<Scalar>(),
                 );
+                let ram_ra = "RamRaClaimReduction::prepare";
+                let kernel = expected.get_mut(&(ram_ra, "kernel")).expect("CPU RAM RA");
+                assert!(kernel.contains("HostRamRa"), "{kernel}");
+                *kernel = format!(
+                    "jolt_kernels::optimized::ram_ra_claim_reduction::RaReductionKernel<{}, jolt_kernels_cuda::ram_ra::CudaRaScanner>",
+                    type_name::<Scalar>(),
+                );
                 let reg_rw = "RegistersReadWriteChecking::prepare";
                 let kernel = expected
                     .get_mut(&(reg_rw, "kernel"))
@@ -802,6 +809,7 @@ mod matrix {
                         "SpartanShift::prepare",
                         input,
                         value,
+                        ram_ra,
                         reg_rw,
                         ram_rw,
                         output,
