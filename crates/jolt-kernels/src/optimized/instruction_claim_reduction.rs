@@ -1,8 +1,10 @@
 //! Optimized instruction claim reduction (stage 2).
 //!
-//! Combines five operands into `C(j) = Σ_i γ^i·o_i(j)` and binds only `C`.
-//! Gruen factoring avoids a dense eq table. One split-eq row walk recovers
-//! the five output claims at the bound point.
+//! The eager kernel combines five operands into `C(j) = Σ_i γ^i·o_i(j)` and
+//! binds only `C`. Gruen factoring avoids a dense eq table. One split-eq row
+//! walk recovers the five output claims at the bound point. `with_scanner`
+//! instead binds the five columns through the prefix–suffix kernel in
+//! `optimized::claim_reduction`.
 
 use crate::optimized::support::eq_round_error;
 use jolt_claims::protocols::jolt::relations::claim_reductions::instruction::InstructionClaimReductionOutputClaims;

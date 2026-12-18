@@ -15,8 +15,8 @@ use crate::abi::RamValKernels;
 use crate::prefix::dimension;
 use crate::ram::address_eq_fields;
 use crate::resident::{ResidentTrace, Runtime};
-use crate::rounds::{combine, download, round_error, upload, Buffer, HOST_PAIRS, TERMS, THREADS};
-use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::rounds::{combine, download, upload, Buffer, HOST_PAIRS, TERMS, THREADS};
+use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 pub(crate) struct RamVal;
