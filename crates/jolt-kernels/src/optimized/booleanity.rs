@@ -245,6 +245,7 @@ impl<F: JoltField> PrepareKernel<F, BooleanityAddressPhase<F>> for OptimizedBool
 
 /// Per-column equality masses in committed RA order. The host recovers
 /// digit zero of each always-hot column before batching.
+#[doc(hidden)]
 pub trait BooleanityScanner<F: JoltField>: Sized + 'static {
     fn masses(
         self,
