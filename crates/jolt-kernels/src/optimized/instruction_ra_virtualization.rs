@@ -92,6 +92,8 @@ impl<F: JoltField> PrepareKernel<F, InstructionRaVirtualization<F>>
     }
 }
 
+const UNGATHERED: &str = "instruction RA scanner did not hand over its columns";
+
 /// Streaming and device scans hand their bound columns to the default family.
 #[cfg_attr(feature = "allocative", derive(allocative::Allocative))]
 enum Selectors<F: JoltField, S> {
@@ -112,9 +114,10 @@ pub struct OptimizedInstructionRaVirtualizationKernel<F: JoltField, S = Infallib
     /// `folded[i][j] = eq(r_chunk_i, chunk_i(k_j))` — with each virtual
     /// batch's first table pre-scaled by `γ^v` so the round loop needs no
     /// batching multiplies — served lazily instead of `N × T` dense: off the
-    /// shared rows for the first four binds ([`Selectors::Lazy`]), or
-    /// gathered from the witness's resident rows until the streaming
-    /// family's materializing bind ([`Selectors::Streamed`]).
+    /// shared rows for the first four binds ([`Selectors::Lazy`]), gathered
+    /// from the witness's resident rows until the streaming family's
+    /// materializing bind ([`Selectors::Streamed`]), or held by the device
+    /// scanner until it returns the bound columns ([`Selectors::Device`]).
     folded_ra: Selectors<F, S>,
     gruen: GruenSplitEqPolynomial<F>,
 }
@@ -257,17 +260,19 @@ impl<F: JoltField, S: RaScanner<F>> OptimizedInstructionRaVirtualizationKernel<F
         &self,
         round: usize,
         previous_claim: F,
-    ) -> Result<UnivariatePoly<F>, SumcheckError<F>> {
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
         let folded_ra = match &self.folded_ra {
             Selectors::Lazy(folded_ra) => folded_ra,
-            Selectors::Device(_) => return Err(eq_round_error(round)),
+            Selectors::Device(_) => {
+                return Err(SumcheckKernelError::InvariantViolation { reason: UNGATHERED })
+            }
             Selectors::Streamed(selectors) => {
-                return self.streamed_message(selectors, round, previous_claim);
+                return Ok(self.streamed_message(selectors, round, previous_claim)?);
             }
         };
         let n = self.num_committed_per_virtual;
         if n < 2 {
-            return self.message_single_factor(folded_ra, round, previous_claim);
+            return Ok(self.message_single_factor(folded_ra, round, previous_claim)?);
         }
         let num_committed = folded_ra.num_polys();
         let paired = folded_ra.paired_lo_hi(num_committed);
@@ -380,7 +385,8 @@ impl<F: JoltField, S: RaScanner<F>> OptimizedInstructionRaVirtualizationKernel<F
         for value in q_evals.iter_mut().take(n - 1) {
             *value += tail_mass;
         }
-        self.gruen
+        Ok(self
+            .gruen
             .round()
             .ok_or_else(|| eq_round_error(round))?
             .checked_toom(&q_evals, previous_claim, round, || {
@@ -408,7 +414,7 @@ impl<F: JoltField, S: RaScanner<F>> OptimizedInstructionRaVirtualizationKernel<F
                         |_, weight, (_, sum)| weight * sum.reduce(),
                         |a, b| a + b,
                     )
-            })
+            })?)
     }
 
     /// Degenerate `N = 1` geometry (virtual = committed): the grid recovery
@@ -533,6 +539,9 @@ impl<F: JoltField, S: RaScanner<F>> ProveRounds<F, SumcheckKernelError<F>>
 
     fn finish_rounds(&mut self, bind: F) -> Result<(), SumcheckKernelError<F>> {
         self.rounds.check_final_bind()?;
+        if matches!(self.folded_ra, Selectors::Device(_)) {
+            return Err(SumcheckKernelError::InvariantViolation { reason: UNGATHERED });
+        }
         Ok(self.bind(bind)?)
     }
 }
