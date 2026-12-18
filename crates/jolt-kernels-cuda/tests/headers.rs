@@ -2,7 +2,7 @@ use jolt_field::solinas::Prime128Offset6A23801F as Fp128;
 use jolt_field::Fr;
 use jolt_kernels_cuda::abi::{ClaimReductionKernels, ShiftKernels};
 use jolt_riscv::trace_row::layout::{
-    FIELDS, FIRST, IMM_NEGATIVE, LOAD, SIZE, STORE, VALUES, VIRTUAL,
+    FIELDS, FIRST, IMM_NEGATIVE, LOAD, NOOP_PC, SIZE, STORE, VALUES, VIRTUAL,
 };
 use jolt_riscv::{JoltInstructionKind as Kind, JoltTraceRow};
 use std::fmt::Write as _;
@@ -67,7 +67,7 @@ struct alignas({}) TraceRow {{
     __device__ Tag tag() const {{ return read<Tag>(jolt_tag); }}
     __device__ uint32_t pc() const {{ return read<uint32_t>(bytecode_pc); }}
     __device__ uint64_t upc() const {{ return read<uint64_t>(unexpanded_pc); }}
-    __device__ bool is_noop() const {{ return pc() == 0; }}
+    __device__ bool is_noop() const {{ return pc() == {NOOP_PC}; }}
     __device__ bool is_virtual() const {{ return read<uint32_t>(meta) & {:#x}u; }}
     __device__ bool is_first_in_sequence() const {{ return read<uint32_t>(meta) & {:#x}u; }}",
         LOAD, STORE, IMM_NEGATIVE, VIRTUAL, FIRST

@@ -204,7 +204,7 @@ pub struct JoltTraceRow {
     control: u8,
 }
 
-use layout::{IMM_NEGATIVE, LOAD, STORE};
+use layout::{IMM_NEGATIVE, LOAD, NOOP_PC, STORE};
 
 /// Physical offsets in the row and the logical decoding shared by native
 /// accessors and device header generators. No instruction sets both Load and
@@ -221,6 +221,7 @@ pub mod layout {
     pub const STORE: u32 = 1 << CircuitFlags::Store as u32;
     pub const VIRTUAL: u32 = 1 << CircuitFlags::VirtualInstruction as u32;
     pub const FIRST: u32 = 1 << CircuitFlags::IsFirstInSequence as u32;
+    pub const NOOP_PC: u32 = 0;
 
     macro_rules! fields {
         ($($field:ident),*) => {
@@ -346,7 +347,7 @@ impl Default for JoltTraceRow {
             JoltInstructionRow::default(),
             RegisterState::default(),
             RamAccess::NoOp,
-            0,
+            NOOP_PC,
         )
         .expect("the canonical no-op satisfies the checked row contract")
     }
@@ -372,10 +373,10 @@ impl JoltTraceRow {
         let circuit_flags = lowered.circuit_flags();
         let instruction_flags = lowered.instruction_flags();
         let is_noop = instruction_flags.get(InstructionFlags::IsNoop);
-        // `is_noop` and `instruction_flags` derive `IsNoop` from `bytecode_pc == 0`,
+        // `is_noop` and `instruction_flags` derive `IsNoop` from `bytecode_pc == NOOP_PC`,
         // which this check makes exact; `new` is the only constructor (`Default`
         // calls it).
-        if is_noop != (bytecode_pc == 0) {
+        if is_noop != (bytecode_pc == NOOP_PC) {
             return Err(TraceRowError::InvalidBytecodePc {
                 kind,
                 pc: bytecode_pc,
@@ -633,7 +634,7 @@ impl JoltTraceRow {
 
     #[inline(always)]
     pub fn is_noop(&self) -> bool {
-        self.bytecode_pc == 0
+        self.bytecode_pc == NOOP_PC
     }
 
     /// Stable final-row identity, reconstructed from the cached tag.
