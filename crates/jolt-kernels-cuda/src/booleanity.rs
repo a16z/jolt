@@ -20,9 +20,9 @@ use crate::one_hot::{self, Kernels as OneHot, Layout, Shape, Tables, GATHER_PAIR
 use crate::prefix::{dimension, MIN_CYCLES};
 use crate::resident::{ResidentTrace, Runtime};
 use crate::rounds::{
-    combine, download, round_error, upload, Buffer, RoundPlan, RoundScratch, BUCKET_SLOTS, THREADS,
+    combine, download, upload, Buffer, RoundPlan, RoundScratch, BUCKET_SLOTS, THREADS,
 };
-use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 pub(crate) struct BooleanityAddress;

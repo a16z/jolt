@@ -19,8 +19,8 @@ use crate::bytecode_cycle::CycleTables;
 use crate::hot::Hot;
 use crate::prefix::{dimension, MIN_CYCLES};
 use crate::resident::{ResidentTrace, Runtime};
-use crate::rounds::{combine, download, round_error, upload, Buffer, BUCKET_SLOTS, THREADS};
-use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::rounds::{combine, download, upload, Buffer, BUCKET_SLOTS, THREADS};
+use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 type Device = <Scalar as AbiType>::Device;

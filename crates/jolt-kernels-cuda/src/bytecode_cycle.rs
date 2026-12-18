@@ -15,8 +15,8 @@ use crate::hot::Hot;
 use crate::one_hot::{self, Kernels, Layout, Shape, Tables, GATHER_PAIRS};
 use crate::prefix::dimension;
 use crate::resident::{ResidentTrace, Runtime};
-use crate::rounds::{download, round_error, upload, Buffer, THREADS};
-use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::rounds::{download, upload, Buffer, THREADS};
+use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 pub(crate) struct BytecodeCycle;

@@ -13,15 +13,14 @@ use jolt_poly::{GruenSplitEqPolynomial, TensorEqTable};
 use jolt_verifier::stages::stage5::InstructionReadRaf;
 use jolt_witness::JoltWitnessPlane;
 
-use crate::abi::ReadRafKernels;
+use crate::abi::{ReadRafKernels, READ_RAF_RUN, READ_RAF_SLOTS};
 use crate::lookup::Lookup;
 use crate::prefix::dimension;
 use crate::resident::{ResidentTrace, Runtime};
 use crate::rounds::{
-    download, round_error, upload, Buffer, RoundPlan, RoundScratch, BUCKET_SLOTS, HOST_PAIRS,
-    THREADS,
+    download, upload, Buffer, RoundPlan, RoundScratch, BUCKET_SLOTS, HOST_PAIRS, THREADS,
 };
-use crate::slot::{device_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
+use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
 type Relation = InstructionReadRaf<Scalar>;
@@ -34,6 +33,7 @@ const RAF: usize = 6;
 const DIGITS: usize = 16;
 const CHUNK: usize = READ_RAF_CHUNK;
 const _: () = assert!(CHUNK == 256 && Table::COUNT <= 64 && THREADS == 128);
+const _: () = assert!(16 + 8 * READ_RAF_SLOTS <= 64);
 
 pub(crate) struct ReadRaf;
 
@@ -80,10 +80,7 @@ impl DeviceKernel<Relation> for ReadRaf {
             || cycles != 1usize << log
             || dims.instruction_address_bits() != 128
             || !DIGITS.is_multiple_of(virtuals)
-            || Table::iter().any(|t| {
-                let ops = t.suffixes();
-                ops.len() > 5 || ops.iter().any(|op| *op as u8 >= 66)
-            })
+            || Table::iter().any(|t| t.suffixes().len() > READ_RAF_SLOTS)
         {
             return Err(Decline::UnsupportedShape("instruction read-RAF geometry"));
         }
@@ -479,7 +476,8 @@ impl Address {
         self.bins.clear(kernels, stream)?;
         // SAFETY: ranks are unique within each byte-pair bucket. Scanning
         // counts partitions the n slots. Rounding each nonempty bucket up to
-        // 512 rows adds at most one job per key. Layout covers all live tables.
+        // READ_RAF_RUN rows adds at most one job per key. Layout covers all
+        // live tables.
         unsafe {
             kernels.read_count.launch(
                 stream,
@@ -513,7 +511,7 @@ impl Address {
             )?;
             kernels.read_bins.launch(
                 stream,
-                Grid::new(n.div_ceil(512) + KEYS as u32, THREADS),
+                Grid::new(n.div_ceil(READ_RAF_RUN) + KEYS as u32, THREADS),
                 &lookup.bits,
                 n,
                 shift,

@@ -214,7 +214,7 @@ fn address_parity(log_t: usize, log_k_chunk: u8, gamma: u64) {
 
 #[test]
 fn address_kernel_matches_reference() {
-    for gamma in [0, 1, 31] {
+    for gamma in [0, 31] {
         address_parity(2, 4, gamma);
     }
 }

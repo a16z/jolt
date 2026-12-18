@@ -12,11 +12,13 @@ pub(crate) type Kernels = OneHotKernels<Scalar>;
 pub(crate) const GATHER_PAIRS: usize = 32;
 const GATHER_ROWS: usize = 2 * GATHER_PAIRS;
 
-#[expect(unsafe_code, reason = "typed kernel module")]
-pub(crate) fn load(context: &Context) -> Result<Kernels, CudaError> {
-    const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/one_hot.fatbin"));
-    // SAFETY: one_hot.cu includes the generated declarations for both fields.
-    unsafe { Module::load(context, IMAGE) }
+impl Kernels {
+    #[expect(unsafe_code, reason = "typed kernel module")]
+    pub(crate) fn load(context: &Context) -> Result<Self, CudaError> {
+        const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/one_hot.fatbin"));
+        // SAFETY: one_hot.cu includes the generated declarations for both fields.
+        unsafe { Module::load(context, IMAGE) }
+    }
 }
 
 #[derive(Clone, Copy)]

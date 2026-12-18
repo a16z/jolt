@@ -3,19 +3,18 @@ use std::vec::IntoIter;
 use bytemuck::Zeroable;
 use jolt_cuda::{AbiType, CudaError, CudaField, DeviceBuffer, Stream, Violation};
 use jolt_field::Zero;
-use jolt_kernels::SumcheckKernelError;
 use jolt_poly::GruenSplitEqPolynomial;
 
 use crate::prefix::dimension;
 use crate::Scalar;
 
 pub(crate) type Buffer = DeviceBuffer<<Scalar as AbiType>::Device>;
+/// u64 slots per field bucket of `jolt/buckets.cuh`: one per 32-bit half-limb.
+pub(crate) const BUCKET_SLOTS: usize = size_of::<<Scalar as AbiType>::Device>() / size_of::<u32>();
 pub(crate) const HOST_PAIRS: usize = 128;
 
 pub(crate) const THREADS: u32 = 128;
 pub(crate) const TERMS: usize = 3;
-/// `u64` slots per `jolt/buckets.cuh` bucket: one per 32-bit half-limb.
-pub(crate) const BUCKET_SLOTS: usize = size_of::<<Scalar as AbiType>::Device>() / size_of::<u32>();
 
 pub(crate) struct Level {
     pairs: usize,
@@ -206,13 +205,6 @@ impl Factors {
                     terms: inner.len() * chunk.len(),
                 }
             })
-    }
-}
-
-pub(crate) fn round_error(error: CudaError) -> SumcheckKernelError<Scalar> {
-    SumcheckKernelError::ComputeBackend {
-        backend: "cuda",
-        message: error.to_string(),
     }
 }
 

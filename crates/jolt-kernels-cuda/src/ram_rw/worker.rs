@@ -480,7 +480,7 @@ impl Sparse {
                 &mut self.scratch.partials,
             )?;
         }
-        let mut terms = kernels.reduce(
+        let terms = kernels.reduce(
             stream,
             &self.scratch.partials,
             blocks,
@@ -488,9 +488,6 @@ impl Sparse {
             if need_one { 3 } else { 2 },
         )?;
         self.indexed = true;
-        if !need_one {
-            terms.push(Scalar::zero());
-        }
         Ok(terms)
     }
 
