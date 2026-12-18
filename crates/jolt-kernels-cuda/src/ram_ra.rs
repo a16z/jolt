@@ -168,6 +168,13 @@ struct Tables {
 #[derive(Default)]
 pub(crate) struct RaWorker(HashMap<u64, Tables>);
 
+fn size_error(from: usize, to: usize) -> CudaError {
+    CudaError::Contract {
+        operation: "RAM RA dimensions",
+        violation: Violation::LengthMismatch { from, to },
+    }
+}
+
 impl RaWorker {
     pub(crate) fn release(&mut self, id: u64) {
         let _ = self.0.remove(&id);
@@ -197,18 +204,21 @@ impl RaWorker {
                 width,
                 high,
             } => {
-                if !words.is_power_of_two()
-                    || !addr_width.is_power_of_two()
-                    || addr_width > words
-                    || !width.is_power_of_two()
-                    || !high.is_power_of_two()
-                    || weights.len() != addr_width + words / addr_width + TERMS * high
-                    || live > width * high
+                if let Some(n) = [words, addr_width, width, high]
+                    .into_iter()
+                    .find(|n| !n.is_power_of_two())
                 {
-                    return Err(CudaError::Contract {
-                        operation: "RAM RA scan shape",
-                        violation: Violation::LaunchDimension { len: live },
-                    });
+                    return Err(size_error(n, n.next_power_of_two()));
+                }
+                if addr_width > words {
+                    return Err(size_error(addr_width, words));
+                }
+                let needed = addr_width + words / addr_width + TERMS * high;
+                if weights.len() != needed {
+                    return Err(size_error(weights.len(), needed));
+                }
+                if live > width * high {
+                    return Err(size_error(live, width * high));
                 }
                 let log_addr = addr_width.ilog2();
                 let weights = upload(stream, &weights)?;
