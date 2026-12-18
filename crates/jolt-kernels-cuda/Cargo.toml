@@ -26,6 +26,7 @@ jolt-claims.workspace = true
 jolt-cuda.workspace = true
 jolt-field = { workspace = true, features = ["bn254", "solinas"] }
 jolt-kernels.workspace = true
+jolt-lookup-tables.workspace = true
 jolt-openings.workspace = true
 jolt-poly.workspace = true
 jolt-riscv = { workspace = true, features = ["bytemuck"] }

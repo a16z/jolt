@@ -38,6 +38,7 @@
 
 use crate::optimized::support::eq_round_error;
 mod cycle_groups;
+pub(crate) mod device;
 mod streaming;
 
 use cycle_groups::CyclePairGroups;
@@ -745,8 +746,9 @@ impl ScanRow for InstructionCycleRow {
 
 /// The packed output-claim facts of one cycle: `table_index + 1` in bits
 /// `0..=6` (0 for none) and the RAF flag in bit 7.
+#[doc(hidden)]
 #[inline]
-fn claim_byte(table_index: Option<usize>, raf_flag: bool) -> u8 {
+pub fn claim_byte(table_index: Option<usize>, raf_flag: bool) -> u8 {
     const {
         assert!(
             LookupTableKind::<RISCV_XLEN>::COUNT < 0x7f,
@@ -2117,6 +2119,16 @@ impl<F: JoltField> SumcheckKernel<F> for OptimizedInstructionReadRafKernel<F> {
             instruction_raf_flag += tail_mass;
         }
 
+        Self::final_claims(cycle, lookup_table_flags, instruction_raf_flag)
+    }
+}
+
+impl<F: JoltField> OptimizedInstructionReadRafKernel<F> {
+    fn final_claims(
+        cycle: &CycleState<F>,
+        lookup_table_flags: Vec<F>,
+        instruction_raf_flag: F,
+    ) -> Result<InstructionReadRafOutputClaims<F>, SumcheckKernelError<F>> {
         let CycleRa::Lazy(ra) = &cycle.ra else {
             return Err(SumcheckKernelError::InvariantViolation {
                 reason: "cycle tables streamed after full binding",

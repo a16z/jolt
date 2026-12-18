@@ -85,6 +85,10 @@ pub mod __device {
         InstructionInputScan, InstructionInputScanner, InstructionInputTables,
         StreamingInstructionInput,
     };
+    pub use crate::optimized::instruction_read_raf::claim_byte as read_raf_claim_byte;
+    pub use crate::optimized::instruction_read_raf::device::{
+        ReadRafCycle, ReadRafPhase, ReadRafScanner, ReadRafStep, READ_RAF_CHUNK,
+    };
     pub use crate::optimized::precommitted_reduction::InitialValue;
     pub use crate::optimized::prefix_product::SpartanRound;
     pub use crate::optimized::ram_output_check::{RamOutputColumns, RamOutputScanner};

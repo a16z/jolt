@@ -673,6 +673,18 @@ mod matrix {
                     assert!(kernel.contains("OptimizedPrecommittedCycle"), "{kernel}");
                     "jolt_kernels_cuda::initial::CudaInitial".clone_into(kernel);
                 }
+                let read_raf = "InstructionReadRaf::prepare";
+                let kernel = expected
+                    .get_mut(&(read_raf, "kernel"))
+                    .expect("CPU instruction read RAF");
+                assert!(
+                    kernel.contains("OptimizedInstructionReadRafKernel"),
+                    "{kernel}"
+                );
+                *kernel = format!(
+                    "jolt_kernels::optimized::instruction_read_raf::device::ScannedReadRaf<{}, jolt_kernels_cuda::read_raf::CudaReadRaf>",
+                    type_name::<Scalar>(),
+                );
                 let registers = "RegistersClaimReduction::prepare";
                 let instruction = "InstructionClaimReduction::prepare";
                 let input = "InstructionInput::prepare";
@@ -812,6 +824,7 @@ mod matrix {
                     .expect("open CUDA gang");
                     let (proof, served) = prove(&case, cuda.install(Backend::optimized()));
                     for span in [
+                        read_raf,
                         registers,
                         instruction,
                         "SpartanShift::prepare",

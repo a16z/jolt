@@ -104,10 +104,14 @@ pub(crate) struct RoundScratch {
 
 impl RoundScratch {
     pub(crate) fn fields(rounds: usize, workers: usize) -> usize {
+        Self::fields_for(rounds, workers, TERMS)
+    }
+
+    pub(crate) fn fields_for(rounds: usize, workers: usize, terms: usize) -> usize {
         let outer = 1usize << (rounds / 2);
         let pairs = 1usize << (rounds - 1);
         let weights = 2 * (pairs / outer + outer / workers);
-        weights + TERMS * (1 + (pairs / workers).div_ceil(THREADS as usize))
+        weights + terms * (1 + (pairs / workers).div_ceil(THREADS as usize))
     }
 
     pub(crate) fn new(
@@ -124,13 +128,23 @@ impl RoundScratch {
         pairs: usize,
         entries: usize,
     ) -> Result<Self, CudaError> {
+        Self::with_terms(stream, plan, pairs, entries, TERMS)
+    }
+
+    pub(crate) fn with_terms(
+        stream: Stream<'_>,
+        plan: RoundPlan,
+        pairs: usize,
+        entries: usize,
+        terms: usize,
+    ) -> Result<Self, CudaError> {
         let mut weights = Buffer::alloc(stream, plan.values.len())?;
         weights.copy_in(stream, 0, &plan.values)?;
         Ok(Self {
             pairs,
             weights,
-            partials: Buffer::alloc(stream, TERMS * entries.max(1).div_ceil(THREADS as usize))?,
-            out: Buffer::alloc(stream, TERMS)?,
+            partials: Buffer::alloc(stream, terms * entries.max(1).div_ceil(THREADS as usize))?,
+            out: Buffer::alloc(stream, terms)?,
             levels: plan.levels.into_iter(),
         })
     }

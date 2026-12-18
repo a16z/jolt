@@ -281,6 +281,7 @@ fn invalid_gang_size_fails_before_opening_devices() {
 #[cfg(feature = "cuda")]
 mod gpu {
     mod initial;
+    mod lookup;
     #[cfg(not(feature = "field-inline"))]
     mod outer;
     mod output;
@@ -290,6 +291,7 @@ mod gpu {
     mod ram_ra;
     mod ram_rw;
     mod ram_val;
+    mod read_raf;
     mod reg_rw;
 
     use jolt_claims::protocols::jolt::{JoltPolynomialId, JoltVirtualPolynomial};

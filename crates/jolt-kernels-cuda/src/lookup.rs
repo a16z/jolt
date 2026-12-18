@@ -1,0 +1,143 @@
+use std::collections::hash_map::Entry;
+use std::collections::HashMap;
+
+use jolt_cuda::{Context, CudaError, DeviceBuffer, Grid, Lane, Module, Violation};
+use jolt_kernels::__device::read_raf_claim_byte;
+use jolt_lookup_tables::{InstructionLookupTable, LookupTableKind, XLEN};
+use jolt_riscv::{
+    Flags, InterleavedBitsMarker, JoltInstruction, JoltInstructionKind as Kind, JoltInstructionRow,
+    JoltTraceRow,
+};
+
+use crate::abi::LookupKernels;
+use crate::prefix::dimension;
+use crate::rounds::THREADS;
+
+const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lookup.fatbin"));
+const _: () = assert!(LookupTableKind::<XLEN>::COUNT <= u64::BITS as usize);
+
+/// Only physical cycles are stored. Padded cycles have zero index and flags.
+pub(crate) struct Lookup {
+    pub bits: DeviceBuffer<u64>,
+    pub flags: DeviceBuffer<u8>,
+    pub present: u64,
+}
+
+impl Lookup {
+    pub fn len(&self) -> usize {
+        self.flags.len()
+    }
+
+    pub fn bytes(live: usize) -> usize {
+        live * (2 * size_of::<u64>() + 1) + size_of::<u64>() + Self::tag_count()
+    }
+
+    fn tag_count() -> usize {
+        Kind::ALL
+            .iter()
+            .map(|kind| usize::from(kind.tag().0))
+            .max()
+            .unwrap_or(0)
+            + 1
+    }
+
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "tag_count covers every tag in Kind::ALL"
+    )]
+    fn tags() -> Vec<u8> {
+        let mut tags = vec![0; Self::tag_count()];
+        for &kind in Kind::ALL {
+            let instruction = JoltInstruction::from(JoltInstructionRow {
+                instruction_kind: kind,
+                ..Default::default()
+            });
+            let table = InstructionLookupTable::<XLEN>::lookup_table(&instruction);
+            let raf = !instruction.circuit_flags().is_interleaved_operands();
+            tags[usize::from(kind.tag().0)] = read_raf_claim_byte(table.map(|t| t.index()), raf);
+        }
+        tags
+    }
+
+    #[expect(unsafe_code, reason = "typed lookup index extraction")]
+    fn build(
+        context: &Context,
+        kernels: &LookupKernels,
+        rows: &DeviceBuffer<u8>,
+    ) -> Result<Self, CudaError> {
+        let stream = context.stream(Lane::Compute);
+        let live = rows.len() / size_of::<JoltTraceRow>();
+        let n = dimension(live)?;
+        let mut bits = DeviceBuffer::alloc(stream, 2 * live)?;
+        let mut flags = DeviceBuffer::alloc(stream, live)?;
+        let mut present = 0;
+        if n != 0 {
+            let tags = Self::tags();
+            let mut meta = DeviceBuffer::alloc(stream, tags.len())?;
+            meta.copy_in(stream, 0, &tags)?;
+            let mut mask = DeviceBuffer::alloc(stream, 1)?;
+            mask.copy_in(stream, 0, &[0])?;
+            // SAFETY: resident rows were uploaded as JoltTraceRow values. Their
+            // tags come from Kind::ALL, and each row has two limbs and one byte.
+            unsafe {
+                kernels.lookup_rows.launch(
+                    stream,
+                    Grid::new(n.div_ceil(THREADS), THREADS),
+                    rows,
+                    n,
+                    &meta,
+                    &mut bits,
+                    &mut flags,
+                    &mut mask,
+                )?;
+            }
+            mask.copy_out(stream, 0, std::slice::from_mut(&mut present))?;
+        }
+        Ok(Self {
+            bits,
+            flags,
+            present,
+        })
+    }
+}
+
+pub(crate) struct LookupWorker {
+    kernels: LookupKernels,
+    shards: HashMap<u64, Lookup>,
+}
+
+impl LookupWorker {
+    #[expect(unsafe_code, reason = "load embedded nvcc image")]
+    pub fn load(context: &Context) -> Result<Self, CudaError> {
+        // SAFETY: lookup.cu includes the generated LookupKernels prototypes.
+        let kernels = unsafe { Module::load(context, IMAGE)? };
+        Ok(Self {
+            kernels,
+            shards: HashMap::new(),
+        })
+    }
+
+    pub fn ensure(
+        &mut self,
+        context: &Context,
+        id: u64,
+        rows: &DeviceBuffer<u8>,
+    ) -> Result<u64, CudaError> {
+        let lookup = match self.shards.entry(id) {
+            Entry::Vacant(entry) => entry.insert(Lookup::build(context, &self.kernels, rows)?),
+            Entry::Occupied(entry) => entry.into_mut(),
+        };
+        Ok(lookup.present)
+    }
+
+    pub fn get(&self, id: u64) -> Result<&Lookup, CudaError> {
+        self.shards.get(&id).ok_or(CudaError::Contract {
+            operation: "instruction lookup rows",
+            violation: Violation::MissingAllocation,
+        })
+    }
+
+    pub fn release(&mut self, id: u64) {
+        let _ = self.shards.remove(&id);
+    }
+}
