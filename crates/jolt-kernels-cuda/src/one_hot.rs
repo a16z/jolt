@@ -50,16 +50,27 @@ impl Shape {
         self.instruction + self.bytecode + self.ram
     }
 
-    pub fn valid(self) -> bool {
-        (1..=8).contains(&self.bits)
-            && self.instruction <= 128usize.div_ceil(self.bits)
-            && self.bytecode <= 32usize.div_ceil(self.bits)
-            && self.ram <= 32usize.div_ceil(self.bits)
-            && self.columns() != 0
+    pub fn check(self) -> Result<(), CudaError> {
+        if !(1..=8).contains(&self.bits) {
+            return Err(mismatch(self.bits, self.bits.clamp(1, 8)));
+        }
+        for (columns, max) in [
+            (self.instruction, 128usize.div_ceil(self.bits)),
+            (self.bytecode, 32usize.div_ceil(self.bits)),
+            (self.ram, 32usize.div_ceil(self.bits)),
+        ] {
+            if columns > max {
+                return Err(mismatch(columns, max));
+            }
+        }
+        if self.columns() == 0 {
+            return Err(mismatch(0, 1));
+        }
+        Ok(())
     }
 
     pub fn plan(self, local: usize, extra: usize, budget: usize) -> Result<Layout, Decline> {
-        if !self.valid() || !local.is_power_of_two() || local > u32::MAX as usize {
+        if self.check().is_err() || !local.is_power_of_two() || local > u32::MAX as usize {
             return Err(Decline::UnsupportedShape("one-hot selector dimensions"));
         }
         if local <= GATHER_ROWS {

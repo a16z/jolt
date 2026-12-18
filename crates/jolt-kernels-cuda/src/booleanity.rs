@@ -64,12 +64,10 @@ impl Shape {
 }
 
 impl Histogram {
-    fn new(shape: Shape, live: usize) -> Option<Self> {
-        if !shape.valid() {
-            return None;
-        }
+    fn new(shape: Shape, live: usize) -> Result<Self, CudaError> {
+        shape.check()?;
         let buckets = shape.columns() << shape.bits;
-        Some(Self {
+        Ok(Self {
             buckets,
             stripes: live.div_ceil(128).clamp(1, 128).next_power_of_two(),
         })
@@ -91,7 +89,7 @@ impl Histogram {
         }
         let physical = cx.rows.physical_cycles();
         let hist = Histogram::new(shape, local.min(physical))
-            .ok_or(Decline::UnsupportedShape("one-hot chunk dimensions"))?;
+            .map_err(|_| Decline::UnsupportedShape("one-hot chunk dimensions"))?;
         let fields = cycles / high + high / cx.workers + hist.buckets;
         cx.one_hot(
             HotSource::Both,
@@ -275,18 +273,29 @@ impl BooleanityKernels<Scalar> {
         width: usize,
     ) -> Result<Vec<Scalar>, CudaError> {
         let live = hot.len();
-        let invalid = || CudaError::Contract {
-            operation: "one-hot histogram shape",
-            violation: Violation::LaunchDimension { len: live },
+        let size_error = |from, to| CudaError::Contract {
+            operation: "one-hot histogram dimensions",
+            violation: Violation::LengthMismatch { from, to },
         };
-        let hist = Histogram::new(shape, live).ok_or_else(invalid)?;
-        if hot.ram.len() != live
-            || lookup.bits.len() != 2 * live
-            || !width.is_power_of_two()
-            || width.ilog2() >= 32
-            || weights.len() < width + live.div_ceil(width)
-        {
-            return Err(invalid());
+        let hist = Histogram::new(shape, live)?;
+        if hot.ram.len() != live {
+            return Err(size_error(hot.ram.len(), live));
+        }
+        if lookup.bits.len() != 2 * live {
+            return Err(size_error(lookup.bits.len(), 2 * live));
+        }
+        if !width.is_power_of_two() {
+            return Err(size_error(width, width.next_power_of_two()));
+        }
+        if width.ilog2() >= 32 {
+            return Err(CudaError::Contract {
+                operation: "one-hot histogram equality width",
+                violation: Violation::LaunchDimension { len: width },
+            });
+        }
+        let needed = width + live.div_ceil(width);
+        if weights.len() < needed {
+            return Err(size_error(weights.len(), needed));
         }
         if live == 0 {
             return Ok(vec![Scalar::zero(); hist.buckets]);
@@ -497,15 +506,21 @@ impl BooleanityWorker {
                 plan,
             } => {
                 let shape = layout.shape();
-                if gamma.len() != shape.columns()
-                    || hot.ram.len() != hot.len()
-                    || lookup.bits.len() != hot.len() * 2
-                    || hot.len() > 2 * pairs
-                {
-                    return Err(CudaError::Contract {
-                        operation: "booleanity cycle columns",
-                        violation: Violation::LaunchDimension { len: hot.len() },
-                    });
+                let size_error = |from, to| CudaError::Contract {
+                    operation: "booleanity cycle dimensions",
+                    violation: Violation::LengthMismatch { from, to },
+                };
+                for (from, to) in [
+                    (gamma.len(), shape.columns()),
+                    (hot.ram.len(), hot.len()),
+                    (lookup.bits.len(), 2 * hot.len()),
+                ] {
+                    if from != to {
+                        return Err(size_error(from, to));
+                    }
+                }
+                if hot.len() > 2 * pairs {
+                    return Err(size_error(hot.len(), 2 * pairs));
                 }
                 let state = CycleState {
                     shape,
