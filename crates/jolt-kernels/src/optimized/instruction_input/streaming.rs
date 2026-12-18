@@ -415,14 +415,14 @@ impl<F: JoltField, S: InstructionInputScanner<F>> StreamingInstructionInputKerne
             &streamed.gruen,
             need_one,
         )?;
-        if one.is_some() != need_one {
-            return Err(SumcheckKernelError::InvariantViolation {
-                reason: "instruction input scanner must return q(1) exactly for a singular hint",
-            });
-        }
-        let poly = gruen.checked_cubic(zero, leading, previous_claim, round, || {
-            one.unwrap_or_else(F::zero)
-        })?;
+        let poly = gruen.checked_scanned_cubic(
+            zero,
+            leading,
+            one,
+            previous_claim,
+            round,
+            "instruction input scanner must return q(1) exactly for a singular hint",
+        )?;
         if let Some(InstructionInputTables { columns, tail }) = dense {
             let prefix_len = columns[0].len();
             let rows = 2 * streamed.gruen.e_in_current_len() * streamed.gruen.e_out_current_len();

@@ -336,14 +336,14 @@ impl<F: JoltField, S: RegisterScanner<F>> ReadWriteKernel<F, S> {
             let need_one = eq.linear_evals().1.is_zero();
             match scanner.scan(r, pairs, need_one)? {
                 RegisterScan::Endpoints([zero, leading], one) => {
-                    if one.is_some() != need_one {
-                        return Err(SumcheckKernelError::InvariantViolation {
-                            reason: "register scanner must return q(1) exactly for a singular hint",
-                        });
-                    }
-                    return Ok(eq.checked_cubic(zero, leading, previous_claim, round, || {
-                        one.unwrap_or_else(F::zero)
-                    })?);
+                    return eq.checked_scanned_cubic(
+                        zero,
+                        leading,
+                        one,
+                        previous_claim,
+                        round,
+                        "register scanner must return q(1) exactly for a singular hint",
+                    );
                 }
                 RegisterScan::Groups(groups) => {
                     if groups.len() != pairs * 2

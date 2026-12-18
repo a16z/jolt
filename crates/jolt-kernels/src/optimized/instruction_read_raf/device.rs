@@ -250,12 +250,6 @@ impl<F: JoltField, S: ReadRafScanner<F>> ProveRounds<F, SumcheckKernelError<F>>
                 let need_zero = gruen.linear_evals().0.is_zero();
                 match self.scanner.cycle(step, pairs, need_zero)? {
                     ReadRafStep::Samples(zero, mut samples) if samples.len() == tail.len() => {
-                        if zero.is_some() != need_zero {
-                            return Err(SumcheckKernelError::InvariantViolation {
-                                reason:
-                                    "read-RAF scanner must return q(0) exactly for a singular hint",
-                            });
-                        }
                         let prefix_pairs =
                             self.live.div_ceil(1usize << (h.cycle_challenges.len() + 1));
                         let mass =
@@ -266,9 +260,13 @@ impl<F: JoltField, S: ReadRafScanner<F>> ProveRounds<F, SumcheckKernelError<F>>
                                 *v += mass;
                             }
                         }
-                        return Ok(gruen.checked_toom(&samples, previous_claim, round, || {
-                            zero.unwrap_or_else(F::zero)
-                        })?);
+                        return gruen.checked_scanned_toom(
+                            &samples,
+                            zero,
+                            previous_claim,
+                            round,
+                            "read-RAF scanner must return q(0) exactly for a singular hint",
+                        );
                     }
                     ReadRafStep::Columns(mut columns)
                         if columns.len() == tail.len()

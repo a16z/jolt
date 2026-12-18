@@ -872,19 +872,14 @@ impl<F: JoltField, S: BooleanityCycleScanner<F>> ProveRounds<F, SumcheckKernelEr
             let need_one = eq.linear_evals().1.is_zero();
             match scanner.scan(bind, pairs, need_one)? {
                 BooleanityCycleScan::Samples([constant, leading], one) => {
-                    if one.is_some() != need_one {
-                        return Err(SumcheckKernelError::InvariantViolation {
-                            reason:
-                                "booleanity scanner must return q(1) exactly for a singular hint",
-                        });
-                    }
-                    return Ok(eq.checked_cubic(
+                    return eq.checked_scanned_cubic(
                         constant,
                         leading,
+                        one,
                         previous_claim,
                         round,
-                        || one.unwrap_or_else(F::zero),
-                    )?);
+                        "booleanity scanner must return q(1) exactly for a singular hint",
+                    );
                 }
                 BooleanityCycleScan::Columns(columns) => {
                     if columns.len() != self.openings.len()

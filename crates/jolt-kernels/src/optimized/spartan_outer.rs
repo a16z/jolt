@@ -1806,15 +1806,14 @@ impl<F: JoltField> OuterRemainderKernel<F> {
                         infinity,
                         one,
                     } => {
-                        if one.is_some() != need_one {
-                            return Err(SumcheckKernelError::InvariantViolation {
-                                reason:
-                                    "outer scanner must return q(1) exactly for a singular hint",
-                            });
-                        }
-                        return self.message(round, previous_claim, (zero, infinity), || {
-                            one.unwrap_or_else(F::zero)
-                        });
+                        return gruen.checked_scanned_cubic(
+                            zero,
+                            infinity,
+                            one,
+                            previous_claim,
+                            round,
+                            "outer scanner must return q(1) exactly for a singular hint",
+                        );
                     }
                     SpartanRound::Dense(values) => {
                         let [az, bz] = PrefixColumn::scanned(values, eq)?;

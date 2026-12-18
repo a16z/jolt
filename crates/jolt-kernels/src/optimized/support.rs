@@ -785,6 +785,31 @@ pub(crate) trait GruenRoundMessage<F: JoltField> {
         q_at_zero: impl FnOnce() -> F,
     ) -> Result<UnivariatePoly<F>, SumcheckError<F>>;
 
+    /// [`Self::checked_cubic`] with `q(1)` from a scanner, which must return it
+    /// exactly when `ℓ(1) = 0`, the only case that reads it. Any other
+    /// presence is a [`SumcheckKernelError::InvariantViolation`] with `reason`.
+    fn checked_scanned_cubic(
+        &self,
+        q_zero: F,
+        q_leading: F,
+        q_one: Option<F>,
+        previous_claim: F,
+        round: usize,
+        reason: &'static str,
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>>;
+
+    /// [`Self::checked_toom`] with `q(0)` from a scanner, which must return it
+    /// exactly when `ℓ(0) = 0`, the only case that reads it. Any other
+    /// presence is a [`SumcheckKernelError::InvariantViolation`] with `reason`.
+    fn checked_scanned_toom(
+        &self,
+        q_evals: &[F],
+        q_zero: Option<F>,
+        previous_claim: F,
+        round: usize,
+        reason: &'static str,
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>>;
+
     #[cfg(feature = "field-inline")]
     fn checked_linear(
         &self,
@@ -851,6 +876,41 @@ impl<F: JoltField> GruenRoundMessage<F> for GruenRound<'_, F> {
                 expected: previous_claim,
                 actual,
             })
+    }
+
+    fn checked_scanned_cubic(
+        &self,
+        q_zero: F,
+        q_leading: F,
+        q_one: Option<F>,
+        previous_claim: F,
+        round: usize,
+        reason: &'static str,
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
+        if q_one.is_some() != self.linear_evals().1.is_zero() {
+            return Err(SumcheckKernelError::InvariantViolation { reason });
+        }
+        self.checked_cubic(q_zero, q_leading, previous_claim, round, || {
+            q_one.unwrap_or_else(F::zero)
+        })
+        .map_err(Into::into)
+    }
+
+    fn checked_scanned_toom(
+        &self,
+        q_evals: &[F],
+        q_zero: Option<F>,
+        previous_claim: F,
+        round: usize,
+        reason: &'static str,
+    ) -> Result<UnivariatePoly<F>, SumcheckKernelError<F>> {
+        if q_zero.is_some() != self.linear_evals().0.is_zero() {
+            return Err(SumcheckKernelError::InvariantViolation { reason });
+        }
+        self.checked_toom(q_evals, previous_claim, round, || {
+            q_zero.unwrap_or_else(F::zero)
+        })
+        .map_err(Into::into)
     }
 
     #[cfg(feature = "field-inline")]

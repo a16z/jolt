@@ -925,19 +925,14 @@ impl<F: JoltField> ProductRemainderKernel<F> {
                         infinity,
                         one,
                     } => {
-                        if one.is_some() != need_one {
-                            return Err(SumcheckKernelError::InvariantViolation {
-                                reason:
-                                    "product scanner must return q(1) exactly for a singular hint",
-                            });
-                        }
-                        return Ok(gruen.checked_cubic(
+                        return gruen.checked_scanned_cubic(
                             zero,
                             infinity,
+                            one,
                             previous_claim,
                             round,
-                            || one.unwrap_or_else(F::zero),
-                        )?);
+                            "product scanner must return q(1) exactly for a singular hint",
+                        );
                     }
                     SpartanRound::Dense(values) => {
                         let [left, right] = PrefixColumn::scanned(values, eq)?;

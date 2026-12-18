@@ -129,14 +129,14 @@ impl<F: JoltField, S: RamReadWriteScanner<F>> ProveRounds<F, SumcheckKernelError
             let eq = self.gruen.round().ok_or_else(|| eq_round_error(round))?;
             let need_one = eq.linear_evals().1.is_zero();
             let ([zero, leading], one) = self.scanner.cycle(bind, &self.gruen, need_one)?;
-            if one.is_some() != need_one {
-                return Err(SumcheckKernelError::InvariantViolation {
-                    reason: "RAM scanner must return q(1) exactly for a singular hint",
-                });
-            }
-            let poly = eq.checked_cubic(zero, leading, previous_claim, round, || {
-                one.unwrap_or_else(F::zero)
-            })?;
+            let poly = eq.checked_scanned_cubic(
+                zero,
+                leading,
+                one,
+                previous_claim,
+                round,
+                "RAM scanner must return q(1) exactly for a singular hint",
+            )?;
             self.next_round += 1;
             return Ok(poly);
         }
