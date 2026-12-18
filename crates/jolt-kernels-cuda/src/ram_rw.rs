@@ -10,7 +10,7 @@ use jolt_witness::JoltWitnessPlane;
 use crate::abi::RamCell;
 use crate::output::Output;
 use crate::resident::{ResidentTrace, Runtime};
-use crate::rounds::{combine, RoundPlan, RoundScratch, TERMS, THREADS};
+use crate::rounds::{combine_endpoints, RoundPlan, RoundScratch, TERMS, THREADS};
 use crate::slot::{device_error, round_error, Decline, DeviceKernel, Kernel, Plan, PlanContext};
 use crate::Scalar;
 
@@ -220,14 +220,10 @@ impl RamReadWriteScanner<Scalar> for CudaRamReadWrite {
         let workers = self.trace.workers();
         let rounds = gruen.remaining_rounds();
         let shared = workers.ilog2() as usize;
-        let terms = if rounds > shared {
+        if rounds > shared {
             let scans = (0..workers).map(|_| RamRequest::Cycle { bind, need_one });
             let shards = self.trace.ram(scans).map_err(round_error)?;
-            if need_one {
-                Vec::from(combine::<3>(shards).map_err(round_error)?)
-            } else {
-                Vec::from(combine::<2>(shards).map_err(round_error)?)
-            }
+            combine_endpoints(shards, need_one).map_err(round_error)
         } else {
             let bind = if rounds == shared {
                 let r = bind.ok_or(SumcheckKernelError::InvariantViolation {
@@ -252,16 +248,17 @@ impl RamReadWriteScanner<Scalar> for CudaRamReadWrite {
             } else {
                 bind
             };
-            self.trace
+            let terms = self
+                .trace
                 .ram_first(RamRequest::Cycle { bind, need_one })
-                .map_err(round_error)?
-        };
-        match (terms.as_slice(), need_one) {
-            (&[zero, leading], false) => Ok(([zero, leading], None)),
-            (&[zero, leading, one], true) => Ok(([zero, leading], Some(one))),
-            _ => Err(SumcheckKernelError::InvariantViolation {
-                reason: "wrong RAM round result length",
-            }),
+                .map_err(round_error)?;
+            match (terms.as_slice(), need_one) {
+                (&[zero, leading], false) => Ok(([zero, leading], None)),
+                (&[zero, leading, one], true) => Ok(([zero, leading], Some(one))),
+                _ => Err(SumcheckKernelError::InvariantViolation {
+                    reason: "wrong RAM round result length",
+                }),
+            }
         }
     }
 
